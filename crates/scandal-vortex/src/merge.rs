@@ -1,0 +1,146 @@
+//! Sans-IO $K$-way Vortex LSM `Merge` opener (`#[cfg(feature = "merge")]`).
+
+use std::ops::Range;
+use std::sync::Arc;
+
+use vortex_array::dtype::FieldPath;
+use vortex_array::scalar::PValue;
+use vortex_array::stats::{Precision, Stat};
+use vortex_error::VortexResult;
+use vortex_file::Footer;
+use vortex_session::VortexSession;
+
+use scandal::io::{IoScheduler, ObjectId, ReadTarget};
+use scandal::kernel::{MergePolicy, SortOrder, ZoneKeySpan};
+use scandal::merge::{Merge, MergeKey, RunZoneSpanDecoder};
+use scandal::plan::{ColMask, FieldId, Plan};
+
+use crate::sorted_probe::{VortexSemiJoinZones, VortexZoneMetaSpec};
+
+/// Descriptor for opening a sorted Vortex file run in [`VortexMergeExt::open_vortex_runs`].
+#[derive(Clone, Debug)]
+pub struct VortexMergeRun {
+    pub footer: Footer,
+    pub plan: Arc<Plan>,
+    pub object_id: ObjectId,
+    pub session: VortexSession,
+}
+
+/// Extension trait opening a sans-IO $K$-way [`Merge<K>`] over sorted Vortex file runs.
+pub trait VortexMergeExt<K: MergeKey>: Sized {
+    /// Opens a sans-IO $K$-way `Merge` over sorted Vortex files (`0..K`, oldest -> newest),
+    /// coalescing all $K$ `ZonedLayout` statistics-table reads into a single `Priority::Pioneer` wave!
+    fn open_vortex_runs(
+        vortex_runs: Vec<VortexMergeRun>,
+        key_col: FieldId,
+        proj_cols: ColMask,
+        order: SortOrder,
+        policy: MergePolicy,
+        scheduler: Arc<IoScheduler>,
+    ) -> VortexResult<Self>;
+}
+
+impl<K: MergeKey> VortexMergeExt<K> for Merge<K> {
+    fn open_vortex_runs(
+        vortex_runs: Vec<VortexMergeRun>,
+        key_col: FieldId,
+        proj_cols: ColMask,
+        order: SortOrder,
+        policy: MergePolicy,
+        scheduler: Arc<IoScheduler>,
+    ) -> VortexResult<Self> {
+        let plain_runs: Vec<(Arc<Plan>, Option<Vec<(Range<u64>, ZoneKeySpan<K>)>>)> = vortex_runs
+            .iter()
+            .map(|vr| (Arc::clone(&vr.plan), None))
+            .collect();
+        let merge = Merge::open_runs(plain_runs, key_col, proj_cols, order, policy, scheduler);
+
+        let mut fetches: Vec<(usize, ReadTarget, RunZoneSpanDecoder<K>)> = Vec::new();
+        for (run_idx, vr) in vortex_runs.into_iter().enumerate() {
+            if let Some((spec, force_has_nulls)) =
+                prepare_vortex_merge_zone_spec(&vr.footer, key_col, vr.object_id, &vr.session)?
+            {
+                let target = spec.target;
+                let decoder: RunZoneSpanDecoder<K> = Box::new(move |handle, ord| {
+                    let mut spans_opt = VortexSemiJoinZones::decode_spec::<K>(&spec, handle, ord)?;
+                    if force_has_nulls && let Some(ref mut spans) = spans_opt {
+                        for (_, sp) in spans {
+                            if let ZoneKeySpan::Bounded { has_nulls, .. } = sp {
+                                *has_nulls = true;
+                            }
+                        }
+                    }
+                    Ok(spans_opt)
+                });
+                fetches.push((run_idx, target, decoder));
+            }
+        }
+        Ok(merge.with_pending_zone_fetches(fetches))
+    }
+}
+
+fn prepare_vortex_merge_zone_spec(
+    footer: &Footer,
+    key_col: FieldId,
+    object_id: ObjectId,
+    session: &VortexSession,
+) -> VortexResult<Option<(VortexZoneMetaSpec, bool)>> {
+    let Some(spec) = VortexSemiJoinZones::resolve_spec(footer, key_col, object_id, session)? else {
+        return Ok(None);
+    };
+    let root = footer.layout();
+    let field_layout = if root.dtype().is_struct() {
+        let Some(fl) = root.slot(key_col.0 + 1)? else {
+            return Ok(None);
+        };
+        fl
+    } else {
+        root.clone()
+    };
+
+    let has_zone_nc_col = spec
+        .stats_layout
+        .dtype()
+        .as_struct_fields_opt()
+        .is_some_and(|sf| {
+            (0..sf.nfields()).any(|i| {
+                sf.field_name(i).is_some_and(|n| {
+                    let s = n.as_ref();
+                    s == Stat::NullCount.name() || s.contains("null_count")
+                })
+            })
+        });
+    let file_proven_zero_nulls = if !field_layout.dtype().is_nullable() {
+        true
+    } else if let Some(fs) = footer.statistics() {
+        let fpath = if let Some(sf) = root.dtype().as_struct_fields_opt()
+            && let Some(fname) = sf.field_name(key_col.0)
+        {
+            Some(FieldPath::from_name(fname.clone()))
+        } else if key_col.0 == 0 {
+            Some(FieldPath::root())
+        } else {
+            None
+        };
+        fpath
+            .and_then(|p| fs.get_by_path(&p))
+            .zip(Stat::NullCount.aggregate_fn())
+            .is_some_and(|((agg_st, _), nc_fn)| match agg_st.get(&nc_fn) {
+                Precision::Exact(sc) => sc
+                    .as_primitive_opt()
+                    .and_then(|ps| ps.pvalue())
+                    .is_some_and(|pv| {
+                        matches!(
+                            pv,
+                            PValue::U64(0) | PValue::U32(0) | PValue::I64(0) | PValue::I32(0)
+                        )
+                    }),
+                _ => false,
+            })
+    } else {
+        false
+    };
+    let force_has_nulls =
+        field_layout.dtype().is_nullable() && !has_zone_nc_col && !file_proven_zero_nulls;
+    Ok(Some((spec, force_has_nulls)))
+}

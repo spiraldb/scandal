@@ -1,0 +1,49 @@
+[package]
+name = "scandal-parquet"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = ["probe"]
+probe = ["scandal/probe"]
+semi-join = ["probe"]
+
+[dependencies]
+scandal = { path = "../scandal", default-features = false }
+parquet = { workspace = true, features = ["experimental", "variant_experimental", "arrow_canonical_extension_types"] }
+arrow-array.workspace = true
+arrow-buffer.workspace = true
+arrow-cast.workspace = true
+arrow-data.workspace = true
+arrow-ord.workspace = true
+arrow-row.workspace = true
+arrow-schema = { workspace = true, features = ["canonical_extension_types"] }
+arrow-select.workspace = true
+vortex-array.workspace = true
+vortex-arrow.workspace = true
+vortex-buffer = { workspace = true, features = ["arrow"] }
+vortex-error.workspace = true
+vortex-expr.workspace = true
+vortex-functions.workspace = true
+vortex-parquet-variant.workspace = true
+vortex-session.workspace = true
+vortex-temporal.workspace = true
+vortex-uuid.workspace = true
+object_store.workspace = true
+futures.workspace = true
+bytes.workspace = true
+parking_lot.workspace = true
+rustc-hash.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true
+
+[[test]]
+name = "parquet_semi_join_e2e"
+required-features = ["probe"]

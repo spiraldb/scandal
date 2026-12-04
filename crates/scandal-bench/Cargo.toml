@@ -9,7 +9,12 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-scandal = { workspace = true, features = ["parquet", "vortex", "iceberg", "orc"] }
+scandal = { workspace = true, features = ["arrow", "probe", "merge"] }
+scandal-vortex = { workspace = true }
+scandal-parquet = { workspace = true }
+scandal-iceberg = { workspace = true }
+scandal-orc = { workspace = true }
+scandal-postgres = { workspace = true }
 scandal-datafusion = { workspace = true }
 datafusion = { workspace = true, features = ["sql", "string_expressions"] }
 vortex-datafusion = { workspace = true }
@@ -32,9 +37,14 @@ tokio = { workspace = true, features = ["time", "fs", "rt-multi-thread", "net", 
 vortex = { git = "https://github.com/vortex-data/vortex", rev = "abf3b3aaf7e5978f3d8700039669816aadf6632a", default-features = false, features = ["files", "zstd"] }
 vortex-array = { workspace = true }
 vortex-arrow = { workspace = true }
+vortex-buffer = { workspace = true }
+vortex-error = { workspace = true }
+vortex-expr = { workspace = true }
 vortex-file = { workspace = true, features = ["object_store", "tokio", "zstd"] }
+vortex-functions = { workspace = true }
 vortex-io = { workspace = true }
 vortex-layout = { workspace = true }
+vortex-scan = { workspace = true }
 vortex-session = { workspace = true }
 
 [[bench]]

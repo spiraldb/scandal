@@ -18,7 +18,7 @@
         <a href="#sec-morsel">2. Bisect-on-Steal</a>
         <a href="#sec-rowset">3. RowSpace &amp; RowSet</a>
         <a href="#sec-io">4. Sans-IO Scheduler</a>
-        <a href="#sec-drivers">5. Peer Drivers &amp; Benches</a>
+        <a href="#sec-drivers">5. Scan · Probe · Merge</a>
       </nav>
       <button id="theme-toggle" class="theme-btn" type="button" aria-label="Toggle dark mode">◐ Theme</button>
     </div>
@@ -44,8 +44,8 @@
           <span class="lbl">Zero-Arrow Parquet speedup vs <code>parquet-rs</code> (14/14 sweep)</span>
         </div>
         <div class="stat-pill">
-          <span class="num">3 vs 106 GETs</span>
-          <span class="lbl">ClickBench S3 scan (<code>53×</code> smaller TCP fault blast radius)</span>
+          <span class="num">17/17 S3 Sweep</span>
+          <span class="lbl">DataFusion 56 SQL: up to <code>12.13×</code> faster (<code>4,103 → 13</code> GETs on Q9)</span>
         </div>
         <div class="stat-pill">
           <span class="num">0 Syscalls</span>
@@ -285,19 +285,22 @@
     </section>
 
     <!-- ================================================================
-         SECTION 5: Peer Drivers & Verified M5 Max Benchmarks
+         SECTION 5: 3 Storage Access Patterns & Verified M5 Max Benchmarks
          ================================================================ -->
     <section id="sec-drivers" class="chapter">
       <div class="prose">
-        <span class="section-num">Section 05 · Beyond Scanning &amp; Empirical Proof</span>
-        <h2>Peer Drivers (<code>SemiJoin</code> &amp; <code>Merge</code>) + Apple M5 Max Benchmark Explorer</h2>
+        <span class="section-num">Section 05 · Unified Access Taxonomy &amp; Empirical Proof</span>
+        <h2>The 3 Storage Access Patterns: <code>Scan</code>, <code>Probe</code> (<code>Sorted</code> &amp; <code>Random</code>), and <code>Merge</code></h2>
         <p>
-          Because <code>Plan</code> separates physical zone navigation and compressed leaf access from sequential scan iteration,
-          <strong><code>Scan</code> is just one of three peer drivers</strong> atop the exact same core:
+          Because <code>Plan</code> separates physical zone navigation, delete masks, and compressed leaf access from sequential iteration,
+          every analytical, lakehouse, vector-search, and compaction workload reduces to <strong>three peer access patterns</strong> sharing the
+          exact same <code>IoScheduler</code>, <code>SegmentBudget</code>, and format crates (<code>Scan</code> stays lean via optional Cargo features):
         </p>
         <ul>
-          <li><strong><code>SemiJoinDriver</code>:</strong> RLE-collapses sorted build keys via <code>KeyRunEncoder</code>, exponentially gallops monotonic <code>ZoneSource</code> bounds (skipping <code>99.2%</code> of zones on 6M-row Lineitem), and binary-searches compressed <code>ALP</code> / <code>FoR</code> / <code>FSST</code> / <code>BitPacked</code> chunks directly.</li>
-          <li><strong><code>MergeDriver</code>:</strong> Runs an 8-way vectorized <code>SliceMerger</code> with 4-byte <code>MergeRecipePlan</code> commands. Non-overlapping SST zones emit via <strong>0-decode <code>PassthroughZone</code> slices</strong> (<code>68%</code> of zones!), while <code>LastWriteWins</code> skips Stage-2 value-column I/O for superseded keys (<code>14.3×</code> fewer bytes read).</li>
+          <li><strong><code>Scan</code> (Sequential / Filtered / Dynamic-Bloom):</strong> Bisect-on-steal <code>Cursor</code>s + 3-stage late materialization + runtime <code>DynamicBloom</code> / <code>InSet</code> pushdown across 16+ partitions.</li>
+          <li><strong><code>Probe::Sorted</code> (<code>SortedProbe</code> — Semi-Join &amp; Anti-Join):</strong> RLE-collapses sorted build keys via <code>KeyRunEncoder</code>, exponentially gallops monotonic <code>ZoneSource</code> bounds (skipping <code>99.2%</code> of zones on 6M-row Lineitem), binary-searches compressed <code>ALP</code> / <code>FoR</code> / <code>FSST</code> / <code>BitPacked</code> chunks directly, and supports both <code>MatchMode::Include</code> (semi-join) and <code>MatchMode::Exclude</code> (anti-join complement keeping disjoint zones in <em>O(1)</em>).</li>
+          <li><strong><code>Probe::Random</code> (<code>Probe</code> + <code>S3FifoCache</code> + <code>ProbeRouter</code>):</strong> Serves unsorted streaming waves of physical row addresses (Iceberg v3 <code>_row_id</code> / ANN vector hits) or logical <code>CompositeKey</code>s with <code>CoalesceConfig::point_probe()</code> (<code>32 KiB</code> gap, <strong>zero sequential read-ahead</strong>), scan-resistant <code>S3FifoCache</code> with a protected <code>CacheTier::Pinned(Footer | ZoneMap | Bloom | DictValues)</code> reserve (<code>≥ 90%</code> warm hit rate, <code>0</code> GETs under Zipfian + cold-burst load), and <code>ProbeRouter</code> Jump Consistent Hash + bounded-load spillover as the cluster-affinity dual of <code>Scan::splitter</code>.</li>
+          <li><strong><code>Merge</code> (<code>MergeDriver</code>):</strong> Runs an 8-way vectorized <code>SliceMerger</code> with 4-byte <code>MergeRecipePlan</code> commands. Non-overlapping SST zones emit via <strong>0-decode <code>PassthroughZone</code> slices</strong> (<code>68%</code> of zones!), while <code>LastWriteWins</code> skips Stage-2 value-column I/O for superseded keys (<code>14.4×</code> fewer bytes read).</li>
         </ul>
       </div>
 
@@ -305,15 +308,17 @@
       <div class="lab-card" id="lab-drivers">
         <div class="lab-header">
           <div class="lab-title">
-            <span class="lab-tag">Driver Walkthrough</span>
-            <span>How <code>SemiJoin</code> &amp; <code>Merge</code> Exploit Compressed Zones</span>
+            <span class="lab-tag">3-Pattern Walkthrough</span>
+            <span>Interactive <code>Probe::Sorted</code>, <code>Probe::Random</code> &amp; <code>Merge</code> Explorer</span>
           </div>
           <div class="control-group">
-            <button id="drv-tab-semijoin" class="btn primary" type="button">Sorted SemiJoin (Gallop + ALP/FoR Probe)</button>
-            <button id="drv-tab-merge" class="btn" type="button">8-Way Merge (68% 0-Decode Passthrough + LWW)</button>
+            <button id="drv-tab-semijoin" class="btn primary" type="button">Probe::Sorted (Gallop + Include/Exclude)</button>
+            <button id="drv-tab-probe-random" class="btn" type="button">Probe::Random (S3-FIFO + ProbeRouter)</button>
+            <button id="drv-tab-merge" class="btn" type="button">Merge (68% 0-Decode + LWW)</button>
           </div>
         </div>
         <div class="lab-body">
+          <div class="controls-row" id="drv-subcontrols" style="margin-bottom:0.85rem;padding-bottom:0.75rem;"></div>
           <div class="svg-stage" id="drv-svg-wrap"></div>
           <div id="drv-caption" style="font-size:0.83rem;color:var(--ink-muted);margin-top:0.75rem;"></div>
         </div>
@@ -349,7 +354,7 @@
     </section>
 
     <footer>
-      <span><strong>vortex-scandal</strong> · Sans-IO Composable Scan, SemiJoin &amp; Merge Engine</span>
+      <span><strong>vortex-scandal</strong> · Sans-IO Composable <code>Scan</code>, <code>Probe</code> &amp; <code>Merge</code> Engine</span>
       <span>Standalone zero-CDN explainer · Benchmark data in <code>docs/explainer/data.js</code></span>
     </footer>
   </main>

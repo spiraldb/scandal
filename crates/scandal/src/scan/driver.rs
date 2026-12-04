@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use vortex_array::ArrayRef;
+use vortex_session::VortexSession;
 
 use crate::compile::Blueprint;
 use crate::host::DynamicFilter as RuntimeDynamicFilter;
@@ -43,6 +44,7 @@ pub struct Scan {
     blueprint: Arc<Blueprint>,
     frontier: Arc<Frontier>,
     scheduler: Arc<IoScheduler>,
+    session: VortexSession,
     canonical_slots: Arc<CanonicalSlots>,
     ewma: Arc<ConjunctEwmaTable>,
     dynamic_filter: Arc<DynamicFilter>,
@@ -93,6 +95,7 @@ impl Scan {
             blueprint,
             frontier,
             scheduler,
+            session: super::worker::WORKER_SESSION.clone(),
             canonical_slots: Arc::new(CanonicalSlots::new()),
             ewma: Arc::new(ConjunctEwmaTable::new()),
             dynamic_filter: Arc::new(DynamicFilter::new()),
@@ -131,6 +134,19 @@ impl Scan {
         self
     }
 
+    /// Overrides the [`VortexSession`] used by scan workers and Arrow host streams.
+    #[must_use]
+    pub fn with_session(mut self, session: VortexSession) -> Self {
+        self.session = session;
+        self
+    }
+
+    /// Returns the [`VortexSession`] configured on this `Scan`.
+    #[must_use]
+    pub fn session(&self) -> &VortexSession {
+        &self.session
+    }
+
     /// Creates a `Splitter` to partition `plan` into `n` distributed splits.
     #[must_use]
     pub fn splitter(plan: Arc<Plan>, n: usize) -> Splitter {
@@ -144,6 +160,7 @@ impl Scan {
             Arc::clone(&self.frontier),
             Arc::clone(&self.blueprint),
             &self.scheduler,
+            self.session.clone(),
             Arc::clone(&self.canonical_slots),
             Arc::clone(&self.ewma),
             self.order_buffer.clone(),

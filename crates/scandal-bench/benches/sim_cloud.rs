@@ -42,8 +42,6 @@ use parquet::arrow::arrow_reader::{ArrowPredicateFn, ArrowReaderOptions, RowFilt
 use parquet::arrow::async_reader::{ParquetObjectReader, ParquetRecordBatchStreamBuilder};
 use parquet::file::metadata::PageIndexPolicy;
 use scandal::compile::{Blueprint, CompareMode, CompareOp, PredicateExpr};
-use scandal::formats::parquet::{ParquetPlanBuilder, ParquetSession};
-use scandal::formats::vortex::VortexPlanBuilder;
 use scandal::io::ReadBatchBuilder;
 use scandal::{
     ByteRead, CanonicalSlots, CoalesceConfig, ColMask, ConjunctEwmaTable, DynamicFilter, EvalCx,
@@ -55,6 +53,8 @@ use scandal_bench::{
     ClientMetrics, DatasetGen, DatasetKind, HttpRangeObjectStore, HttpRangeProxyServer,
     ScandalRunner, SimObjectStore, ToxicConfig,
 };
+use scandal_parquet::{ParquetPlanBuilder, ParquetSession};
+use scandal_vortex::VortexPlanBuilder;
 use vortex::VortexSessionDefault;
 use vortex::buffer::ByteBuffer;
 use vortex::error::{VortexResult, vortex_err};

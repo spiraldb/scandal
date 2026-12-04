@@ -42,17 +42,12 @@ use roaring::RoaringTreemap;
 use rustc_hash::{FxHashMap, FxHashSet};
 use scandal::budget::SegmentBudget;
 use scandal::compile::{Blueprint, ZoneStats};
-use scandal::formats::iceberg::{PosDeleteSource, PuffinDv};
-use scandal::formats::orc::{OrcBlockCache, OrcBlockKey, OrcRowIndexZoneSource, OrcStripeLayout};
-use scandal::formats::parquet::{ParquetPlanBuilder, ParquetSession};
-use scandal::formats::vortex::VortexPlanBuilder;
 use scandal::host::{HostIoDriver, ObjectStoreDriver, RecordBatchStream, SyncPullScanner};
 use scandal::io::{PhysicalRead, ReadBatchBuilder, ReadBatchStep, ReadTarget};
 use scandal::plan::{
     AggOp, AggSpec, EvalCx, LeafNode, ReadBuffers, SeekGranularity, StatExpr, Summary, ZoneBounds,
     ZoneMask, ZoneSource,
 };
-use scandal::semi_join::vortex_zones::VortexSemiJoinZones;
 use scandal::{
     ByteRead, CoalesceConfig, ColMask, FieldId, IoCx, IoIntent, IoLimits, IoRequest, IoRequestId,
     IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, OrderMode, Plan, Priority, Progress,
@@ -60,6 +55,10 @@ use scandal::{
 };
 use scandal_bench::ThrottledObjectStore;
 use scandal_bench::runner::pread_exact_uninit;
+use scandal_iceberg::{PosDeleteSource, PuffinDv};
+use scandal_orc::{OrcBlockCache, OrcBlockKey, OrcRowIndexZoneSource, OrcStripeLayout};
+use scandal_parquet::{ParquetPlanBuilder, ParquetSession};
+use scandal_vortex::{VortexPlanBuilder, VortexSemiJoinZones};
 use vortex::VortexSessionDefault;
 use vortex::buffer::Alignment;
 use vortex::scalar::Scalar;

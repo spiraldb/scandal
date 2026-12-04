@@ -25,12 +25,12 @@ use parquet::arrow::ProjectionMask;
 #[allow(deprecated)]
 use parquet::arrow::async_reader::{ParquetObjectReader, ParquetRecordBatchStreamBuilder};
 use scandal::compile::Blueprint;
-use scandal::formats::vortex::{ObjectStoreIoPump, VortexPlanBuilder};
 use scandal::{
     ByteRead, ColMask, FieldId, IoCx, IoLimits, IoScheduler, ObjectSpec, OrderMode, Progress,
     ReadResult, RowSpace, Scan, WorkerStats,
 };
 use scandal_bench::{DatasetGen, DatasetKind, RunMetrics, ThrottledObjectStore};
+use scandal_vortex::{ObjectStoreIoPump, VortexPlanBuilder};
 use vortex::VortexSessionDefault;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::stream::ArrayStreamAdapter;

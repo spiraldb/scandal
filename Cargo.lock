@@ -3334,44 +3334,28 @@ version = "0.1.0"
 dependencies = [
  "arc-swap",
  "arrow-array",
- "arrow-buffer",
- "arrow-cast",
- "arrow-data",
- "arrow-ord",
- "arrow-row",
  "arrow-schema",
- "arrow-select",
  "bytes",
  "divan",
- "flatbuffers",
  "futures",
  "hashbrown 0.17.2",
  "loom",
  "memchr",
  "object_store",
  "parking_lot 0.12.5",
- "parquet",
  "roaring",
  "rustc-hash",
  "smallvec",
- "tempfile",
  "tokio",
  "vortex-array",
  "vortex-arrow",
  "vortex-buffer",
  "vortex-error",
  "vortex-expr",
- "vortex-file",
  "vortex-functions",
- "vortex-io",
- "vortex-layout",
  "vortex-mask",
- "vortex-parquet-variant",
- "vortex-scan",
  "vortex-session",
- "vortex-temporal",
  "vortex-utils",
- "vortex-uuid",
 ]
 
 [[package]]
@@ -3395,15 +3379,25 @@ dependencies = [
  "rustc-hash",
  "scandal",
  "scandal-datafusion",
+ "scandal-iceberg",
+ "scandal-orc",
+ "scandal-parquet",
+ "scandal-postgres",
+ "scandal-vortex",
  "tempfile",
  "tokio",
  "vortex",
  "vortex-array",
  "vortex-arrow",
+ "vortex-buffer",
  "vortex-datafusion",
+ "vortex-error",
+ "vortex-expr",
  "vortex-file",
+ "vortex-functions",
  "vortex-io",
  "vortex-layout",
+ "vortex-scan",
  "vortex-session",
 ]
 
@@ -3423,6 +3417,8 @@ dependencies = [
  "parquet",
  "rustc-hash",
  "scandal",
+ "scandal-parquet",
+ "scandal-vortex",
  "tempfile",
  "tokio",
  "vortex",
@@ -3441,6 +3437,105 @@ dependencies = [
  "vortex-session",
  "vortex-temporal",
  "vortex-uuid",
+]
+
+[[package]]
+name = "scandal-iceberg"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "roaring",
+ "scandal",
+ "tokio",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-session",
+]
+
+[[package]]
+name = "scandal-orc"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "futures",
+ "parking_lot 0.12.5",
+ "rustc-hash",
+ "scandal",
+ "tokio",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+]
+
+[[package]]
+name = "scandal-parquet"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "arrow-buffer",
+ "arrow-cast",
+ "arrow-data",
+ "arrow-ord",
+ "arrow-row",
+ "arrow-schema",
+ "arrow-select",
+ "bytes",
+ "futures",
+ "object_store",
+ "parking_lot 0.12.5",
+ "parquet",
+ "rustc-hash",
+ "scandal",
+ "tempfile",
+ "tokio",
+ "vortex-array",
+ "vortex-arrow",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-expr",
+ "vortex-functions",
+ "vortex-parquet-variant",
+ "vortex-session",
+ "vortex-temporal",
+ "vortex-uuid",
+]
+
+[[package]]
+name = "scandal-postgres"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "scandal",
+ "tokio",
+ "vortex-array",
+ "vortex-error",
+]
+
+[[package]]
+name = "scandal-vortex"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "bytes",
+ "futures",
+ "object_store",
+ "parking_lot 0.12.5",
+ "rustc-hash",
+ "scandal",
+ "tempfile",
+ "tokio",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-expr",
+ "vortex-file",
+ "vortex-functions",
+ "vortex-io",
+ "vortex-layout",
+ "vortex-mask",
+ "vortex-scan",
+ "vortex-session",
 ]
 
 [[package]]

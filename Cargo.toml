@@ -2,6 +2,11 @@
 resolver = "3"
 members = [
     "crates/scandal",
+    "crates/scandal-vortex",
+    "crates/scandal-parquet",
+    "crates/scandal-iceberg",
+    "crates/scandal-orc",
+    "crates/scandal-postgres",
     "crates/scandal-datafusion",
     "crates/scandal-bench",
 ]
@@ -69,6 +74,11 @@ tempfile = "3"
 
 # Internal
 scandal = { path = "crates/scandal" }
+scandal-vortex = { path = "crates/scandal-vortex" }
+scandal-parquet = { path = "crates/scandal-parquet" }
+scandal-iceberg = { path = "crates/scandal-iceberg" }
+scandal-orc = { path = "crates/scandal-orc" }
+scandal-postgres = { path = "crates/scandal-postgres" }
 scandal-datafusion = { path = "crates/scandal-datafusion" }
 
 [profile.release]

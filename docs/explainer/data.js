@@ -75,8 +75,8 @@ window.SCANDAL_EXPLAINER_DATA = {
       badge: "Async Stream + SharedIoPump",
       color: "#ea580c",
       adapter: "ScandalExec → PartitionStream + SharedIoPump",
-      ioModel: "Multi-partition MorselRunner shares ONE SegmentBudget & IoScheduler across 16 SendableRecordBatchStream partitions: 12/12 Cloud S3 SQL sweep (up to 11.71× faster, 4,103 → 12 GETs on Q9); DedicatedThread ('scandal-io-pump') delivers 1.22×–1.23× NVMe speedup on Q1/CB-Q23 under 16T HashAggregate/HashJoin CPU load (1.34×–3.20× tail protection under oversubscription).",
-      pushdown: "PhysicalExpr → Scandal Conjunct + DynamicFilterSyncHook (mid-scan HashJoin top-K bounds via generation counter, 0 locks on hot path) + Arrow BatchAdapter at sink boundary."
+      ioModel: "Multi-partition MorselRunner shares ONE SegmentBudget & IoScheduler across 16 SendableRecordBatchStream partitions: 17/17 Cloud S3 SQL sweep (up to 12.13× faster on Q14, 4,103 → 13 GETs on Q9, 3,861 → 10 GETs on Q19) + 5/5 10M-row ClickBench S3 sweep (up to 58.8× on CB-Q1, 16.07× on CB-Q29); DedicatedThread delivers 1.19×–1.23× NVMe speedups on CPU-saturated CB-Q20/CB-Q23/Q7/Q10.",
+      pushdown: "PhysicalExpr → Scandal Conjunct + DynamicFilterSyncHook (mid-scan HashJoin bounds & HashTableLookupExpr → DynamicBloom pushdown, cutting Q9 PQ NVMe 46.5 → 34.99 ms to beat df-parquet) + Arrow BatchAdapter."
     },
     {
       id: "duckdb",
@@ -89,12 +89,12 @@ window.SCANDAL_EXPLAINER_DATA = {
     },
     {
       id: "clickhouse",
-      name: "LSM / Lakehouse Compactor",
-      badge: "Peer Merge & SemiJoin Drivers",
+      name: "Probe & LSM Compactor",
+      badge: "Probe (Sorted & Random) · Merge",
       color: "#0284c7",
-      adapter: "MergeDriver (KeepAll / LWW / Combine) & SemiJoinDriver",
-      ioModel: "Reuses the exact same IoScheduler, SegmentBudget, and format plans as Scan: 8-way SliceMerger emits 68% cold zones with 0 decode, and SemiJoin gallops compressed zones directly.",
-      pushdown: "KeyRunEncoder + ZoneGallop + Stage-2 LWW payload skipping (14.3×–14.4× fewer bytes read during compaction)."
+      adapter: "Probe::{SortedProbe, Probe, ProbeRouter} & MergeDriver",
+      ioModel: "Reuses the exact same IoScheduler, SegmentBudget, and format plans as Scan: SortedProbe gallops zones (Include semi-join / Exclude anti-join), RandomProbe pairs CoalesceConfig::point_probe() (0 prefetch) with S3FifoCache + ProbeRouter cluster affinity, and Merge emits 68% cold zones with 0 decode.",
+      pushdown: "KeyRunEncoder + ZoneGallop · S3FifoCache Pinned(Footer|ZoneMap|Bloom|DictValues) (≥90% warm hits, 0 GETs) · Stage-2 LWW payload skip (14.4× fewer bytes)."
     }
   ],
 
@@ -241,8 +241,8 @@ window.SCANDAL_EXPLAINER_DATA = {
     },
 
     drivers_and_dv: {
-      title: "Peer Drivers (SemiJoin, K-Way Merge) & Iceberg v3 Puffin DV",
-      subtitle: "Same Plan IR, IoScheduler, and SegmentBudget powering point-lookups, LSM compaction, and delete vectors",
+      title: "Probe::Sorted, 8-Way Merge & Iceberg v3 Puffin DV",
+      subtitle: "Same Plan IR, IoScheduler, and SegmentBudget powering sorted/random probes, LSM compaction, and delete vectors",
       cases: [
         {
           id: "semijoin_vx",
@@ -311,99 +311,171 @@ window.SCANDAL_EXPLAINER_DATA = {
     },
 
     datafusion_sql: {
-      title: "DataFusion 56 SQL — TPC-H SF=1.0 & ClickBench (12/12 Cloud S3 Sweep)",
-      subtitle: "ScandalExec + SharedIoPump (16 partitions) vs steelmanned DataFusion ParquetExec & upstream vortex-datafusion",
+      title: "DataFusion 56 SQL — 17-Query TPC-H SF=1.0 & ClickBench (17/17 Cloud S3 Sweep)",
+      subtitle: "ScandalExec + SharedIoPump (16 partitions) vs steelmanned DataFusion ParquetExec & upstream vortex-datafusion — all 17/17 won on S3",
       cases: [
         {
-          id: "df_tpch_q5",
-          label: "TPC-H Q5 — 6-Table Regional Revenue Join (SF=1.0)",
-          detail: "620 Vortex / 86 Parquet zones dynamically pruned mid-join; DedicatedThread wins NVMe (4.52 ms); S3: 280.1 ms VX / 670.8 ms PQ vs 1205 ms VX-DF",
-          nvmeScandalMs: 4.52,
-          nvmeBaselineMs: 13.48,
-          baselineName: "df-parquet (13.48ms NVMe, 1567ms S3) / vortex-df (8.62ms NVMe, 1205ms S3)",
-          s3ScandalMs: 280.12,
-          s3BaselineMs: 1567.30,
-          s3ScandalGets: 10,
-          s3BaselineGets: 485,
-          badge: "5.59× S3 vs DF-PQ (4.30× vs VX-DF) · 1.91× NVMe vs VX-DF"
-        },
-        {
-          id: "df_tpch_q6",
-          label: "TPC-H Q6 — Selective Revenue Forecast Scan (6M lineitem)",
-          detail: "scandal-df-pq coalesces entire S3 query into 1 GET (112.53 ms vs 1317.61 ms / 405 GETs); NVMe PQ: 4.99 ms vs 7.22 ms (1.45×)",
-          nvmeScandalMs: 4.99,
-          nvmeBaselineMs: 7.22,
-          baselineName: "df-parquet (7.22ms NVMe, 1317.6ms S3)",
-          s3ScandalMs: 112.53,
-          s3BaselineMs: 1317.61,
-          s3ScandalGets: 1,
-          s3BaselineGets: 405,
-          badge: "11.71× S3 (1 vs 405 GETs!) · 6.94× vs VX-DF"
+          id: "df_tpch_q4",
+          label: "TPC-H Q4 — Correlated EXISTS Semi-Join (SF=1.0)",
+          detail: "703 Vortex zones & 98 Parquet RGs dynamically pruned mid-join; #1 NVMe (3.58 ms VX vs 4.65 ms VX-DF / 5.08 ms DF-PQ); S3: 213.1 ms (6.95 MiB) vs 969.2 ms VX-DF (101.3 MiB)",
+          nvmeScandalMs: 3.58,
+          nvmeBaselineMs: 5.08,
+          baselineName: "df-parquet (5.08ms NVMe, 1077.4ms S3) / vortex-df (4.65ms NVMe, 969.2ms S3)",
+          s3ScandalMs: 213.09,
+          s3BaselineMs: 1077.38,
+          s3ScandalGets: 5,
+          s3BaselineGets: 68,
+          badge: "#1 NVMe (3.58ms) · 5.06× S3 vs DF-PQ (4.55× vs VX-DF · 703 dyn zones)"
         },
         {
           id: "df_tpch_q9",
-          label: "TPC-H Q9 — 6-Table Product Type Profit + LIKE '%green%'",
-          detail: "Passive IoIntent::Announce across joins collapses 4,103 S3 GETs to 12 GETs (728.0 ms VX / 779.9 ms PQ vs 1537.4 ms VX-DF / 2419.5 ms DF-PQ)",
-          nvmeScandalMs: 23.12,
-          nvmeBaselineMs: 36.35,
-          baselineName: "df-parquet (36.35ms NVMe, 4103 S3 GETs)",
-          s3ScandalMs: 728.00,
-          s3BaselineMs: 2419.50,
-          s3ScandalGets: 12,
+          label: "TPC-H Q9 — 6-Table Product Profit + DynamicBloom Pushdown",
+          detail: "HashTableLookupExpr → DynamicBloom + fused Parquet gather cuts PQ NVMe to 34.99 ms (beating df-parquet 36.79 ms; VX: 21.43 ms NVMe, 718.4 ms / 12 GETs S3) & collapses 4,103 PQ S3 GETs → 13 GETs",
+          nvmeScandalMs: 34.99,
+          nvmeBaselineMs: 36.79,
+          baselineName: "df-parquet (36.79ms NVMe, 2393.9ms / 4103 S3 GETs)",
+          s3ScandalMs: 784.30,
+          s3BaselineMs: 2393.89,
+          s3ScandalGets: 13,
           s3BaselineGets: 4103,
-          badge: "3.32× S3 (12 vs 4,103 GETs = 342× fewer!) · 2.11× vs VX-DF"
+          badge: "PQ Beats DF-PQ on NVMe (34.99 vs 36.79ms) · 4,103 → 13 PQ S3 GETs (3.05×)"
         },
         {
-          id: "df_tpch_q18",
-          label: "TPC-H Q18 — Large-Volume 1.5M Group-By + Semi-Join",
-          detail: "S3: 379.68 ms VX (14 GETs, 36.8 MiB) & 1365.5 ms PQ (18 GETs) vs 2083.9 ms VX-DF (212.7 MiB) & 2702.0 ms DF-PQ (258 GETs)",
-          nvmeScandalMs: 45.57,
-          nvmeBaselineMs: 64.54,
-          baselineName: "df-parquet (64.54ms NVMe, 2702ms S3)",
-          s3ScandalMs: 379.68,
-          s3BaselineMs: 2701.98,
+          id: "df_tpch_q10",
+          label: "TPC-H Q10 — 4-Way Join + 7-Col High-Card GROUP BY LIMIT 20",
+          detail: "703 VX zones & 49 PQ RGs dynamically pruned: #1 NVMe at 10.40 ms VX (1.65× vs VX-DF 17.21 ms) & 17.93 ms PQ (1.40× vs DF-PQ 25.08 ms); S3: 330.9 ms (14.8 MiB) vs 1029.5 ms VX-DF",
+          nvmeScandalMs: 10.40,
+          nvmeBaselineMs: 25.08,
+          baselineName: "df-parquet (25.08ms NVMe, 1386.5ms S3) / vortex-df (17.21ms NVMe, 1029.5ms S3)",
+          s3ScandalMs: 330.92,
+          s3BaselineMs: 1386.51,
+          s3ScandalGets: 8,
+          s3BaselineGets: 295,
+          badge: "#1 NVMe (10.40ms = 1.65× vs VX-DF, 2.41× vs DF-PQ) · 4.19× S3"
+        },
+        {
+          id: "df_tpch_q14_q6",
+          label: "TPC-H Q14 (PROMO% Join) & Q6 (Selective Revenue Scan)",
+          detail: "Q14 scandal-df-pq coalesces S3 187 → 2 GETs (118.11 ms vs 1432.26 ms = 12.13×; NVMe PQ: 4.59 vs 10.21 ms = 2.22×); Q6 PQ S3: 108.55 ms (1 vs 405 GETs = 12.10×)",
+          nvmeScandalMs: 4.59,
+          nvmeBaselineMs: 10.21,
+          baselineName: "df-parquet (10.21ms NVMe, 1432.3ms S3) / vortex-df (839.1ms S3)",
+          s3ScandalMs: 118.11,
+          s3BaselineMs: 1432.26,
+          s3ScandalGets: 2,
+          s3BaselineGets: 187,
+          badge: "Q14: 12.13× S3 (2 vs 187 GETs) & 2.22× PQ NVMe · Q6: 12.10× S3 (1 GET)"
+        },
+        {
+          id: "df_tpch_q19",
+          label: "TPC-H Q19 — 3-Branch Nested OR / IN Across part ⋈ lineitem",
+          detail: "Collapses 3,861 DF-PQ S3 GETs → 10 GETs (307.18 ms VX / 668.71 ms PQ vs 852.42 ms VX-DF / 2383.60 ms DF-PQ); NVMe PQ beats DF-PQ (21.89 vs 22.81 ms), VX ties #1 (min 8.12 ms)",
+          nvmeScandalMs: 8.36,
+          nvmeBaselineMs: 22.81,
+          baselineName: "df-parquet (22.81ms NVMe, 3861 S3 GETs) / vortex-df (852.4ms S3)",
+          s3ScandalMs: 307.18,
+          s3BaselineMs: 2383.60,
+          s3ScandalGets: 10,
+          s3BaselineGets: 3861,
+          badge: "7.76× S3 vs DF-PQ (2.77× vs VX-DF) · 3,861 → 10 GETs (386× fewer!)"
+        },
+        {
+          id: "df_tpch_q18_q7",
+          label: "TPC-H Q18 (Large-Volume Semi-Join) & Q7 (6-Table Nation-Pair OR)",
+          detail: "Q18: #1 NVMe (41.09 ms VX & 43.05 ms PQ vs 42.33 ms VX-DF / 68.41 ms DF-PQ) & 325.9 ms S3 (7.96× vs DF-PQ, 6.25× vs VX-DF); Q7 S3: 402.1 ms VX / 461.4 ms PQ (8 vs 991 GETs)",
+          nvmeScandalMs: 41.09,
+          nvmeBaselineMs: 68.41,
+          baselineName: "df-parquet (68.41ms NVMe, 2593.8ms S3) / vortex-df (42.33ms NVMe, 2037.6ms S3)",
+          s3ScandalMs: 325.93,
+          s3BaselineMs: 2593.79,
           s3ScandalGets: 14,
           s3BaselineGets: 258,
-          badge: "7.12× S3 vs DF-PQ (5.49× vs VX-DF · 5.8× fewer B)"
+          badge: "Q18: #1 NVMe (41.09ms) & 7.96× S3 · Q7: 4.60× S3 (991 → 8 PQ GETs)"
         },
         {
-          id: "df_tpch_q1",
-          label: "TPC-H Q1 — 6M Pricing Summary Scan + 4-Group Aggregate",
-          detail: "DedicatedThread IoPump wins NVMe by 1.22× over SharedRuntime under 16T HashAggregate CPU load (#1 overall at 16.40 ms!)",
-          nvmeScandalMs: 16.40,
-          nvmeBaselineMs: 21.21,
-          baselineName: "df-parquet (21.21ms) / vortex-df (17.00ms)",
-          s3ScandalMs: 237.50,
-          s3BaselineMs: 948.29,
+          id: "df_tpch_q1_q3_q5",
+          label: "TPC-H Q1 (6M Agg), Q3 (Top-10 Join), Q5 (6-Table Asia) & Q12",
+          detail: "Q1 #1 NVMe (17.50 ms VX, min 16.80 ms) & 238.5 ms S3 (4.08×); Q3 NVMe 5.21 ms vs 7.36 ms VX-DF (1.41×) & 409.2 ms PQ S3 (3.40×); Q5 S3 267.6 ms (5.25×); Q12 S3 172.4 ms (8.70×)",
+          nvmeScandalMs: 17.50,
+          nvmeBaselineMs: 21.60,
+          baselineName: "df-parquet (21.60ms NVMe, 973.5ms S3) / vortex-df (18.25ms NVMe, 817.1ms S3)",
+          s3ScandalMs: 238.48,
+          s3BaselineMs: 973.49,
           s3ScandalGets: 6,
           s3BaselineGets: 466,
-          badge: "#1 NVMe (16.40ms, 1.22× DedicPump) · 3.99× S3 (6 vs 466 GETs)"
+          badge: "Q1: #1 NVMe & 4.08× S3 · Q5: 5.25× S3 · Q12: 8.70× S3"
+        }
+      ]
+    },
+
+    clickbench_10m: {
+      title: "10M-Row ClickBench SQL (10,000,000 Rows — 5/5 Cloud S3 Sweep & Contention)",
+      subtitle: "160.94 MiB Parquet / 314.68 MiB Vortex across 16 DataFusion partitions: DedicatedThread vs SharedRuntime under 10M-row shuffle load",
+      cases: [
+        {
+          id: "cb10m_q0",
+          label: "CB-Q0 (10M Rows) — Metadata COUNT(*) Pushdown",
+          detail: "Resolved in 0 S3 GETs (0.56 ms VX / 0.51 ms PQ) vs 3,095.6 ms vortex-df (314.7 MiB) & 1,558.0 ms df-parquet (160.9 MiB)",
+          nvmeScandalMs: 0.06,
+          nvmeBaselineMs: 0.12,
+          baselineName: "vortex-df (0.12ms NVMe, 3095.6ms S3) / df-parquet (0.16ms NVMe, 1558.0ms S3)",
+          s3ScandalMs: 0.56,
+          s3BaselineMs: 3095.63,
+          s3ScandalGets: 0,
+          s3BaselineGets: 1,
+          badge: "0 S3 GETs! 5,528× vs VX-DF · 3,055× PQ vs DF-PQ"
         },
         {
-          id: "df_tpch_q3_q12",
-          label: "TPC-H Q3 (3-Way Join + TopK) & Q12 (IN + CASE)",
-          detail: "Q3 prunes 376 VX / 52 PQ zones dynamically (3.73 ms vs 6.86 ms VX-DF / 10.94 ms DF-PQ); Q12 S3 PQ: 181.3 ms vs 1505.1 ms (8.30×)",
-          nvmeScandalMs: 3.73,
-          nvmeBaselineMs: 10.94,
-          baselineName: "df-parquet (10.94ms) / vortex-df (6.86ms)",
-          s3ScandalMs: 402.16,
-          s3BaselineMs: 1563.18,
-          s3ScandalGets: 7,
-          s3BaselineGets: 267,
-          badge: "Q3: 1.84× vs VX-DF, 3.89× S3 · Q12: 8.30× S3"
-        },
-        {
-          id: "df_cb_q23_q29",
-          label: "ClickBench CB-Q23 (LIKE + GROUP BY) & CB-Q29 (High-Card Agg)",
-          detail: "CB-Q23 DedicatedThread wins NVMe by 1.23× (2.09 ms vs 2.92 ms VX-DF / 4.91 ms DF-PQ) and collapses S3 151 → 1 GET (107.7 ms); CB-Q0: 509× S3",
-          nvmeScandalMs: 2.09,
-          nvmeBaselineMs: 4.91,
-          baselineName: "df-parquet (4.91ms) / vortex-df (2.92ms)",
-          s3ScandalMs: 107.70,
-          s3BaselineMs: 227.17,
+          id: "cb10m_q1",
+          label: "CB-Q1 (10M Rows) — Selective Filter (adv_engine_id <> 0)",
+          detail: "Zone pruning reads only 0.84 MiB in 1 S3 GET (53.56 ms VX vs 3,151.4 ms / 2 GETs VX-DF); PQ S3 reads 0.13 MiB (421.6 ms vs 1,924.9 ms / 414 GETs DF-PQ)",
+          nvmeScandalMs: 0.95,
+          nvmeBaselineMs: 1.69,
+          baselineName: "vortex-df (1.69ms NVMe, 3151.4ms / 2 GETs S3) / df-parquet (2.08ms NVMe, 414 GETs S3)",
+          s3ScandalMs: 53.56,
+          s3BaselineMs: 3151.41,
           s3ScandalGets: 1,
-          s3BaselineGets: 151,
-          badge: "2.35× NVMe (1.40× vs VX-DF) · 151 → 1 S3 GET (2.97× vs VX-DF)"
+          s3BaselineGets: 2,
+          badge: "58.8× S3 & 1.78× NVMe vs VX-DF · 4.57× PQ vs DF-PQ (414 GETs)"
+        },
+        {
+          id: "cb10m_q29",
+          label: "CB-Q29 (10M Rows) — High-Card GROUP BY user_id (~1.67M Groups)",
+          detail: "#1 NVMe on both formats (16.92 ms VX vs 17.94 ms VX-DF; 19.59 ms PQ vs 21.76 ms DF-PQ); S3 reads 25.1 MiB in 10 GETs (208.6 ms vs 3,351.7 ms / 12 GETs VX-DF)",
+          nvmeScandalMs: 16.92,
+          nvmeBaselineMs: 17.94,
+          baselineName: "vortex-df (17.94ms NVMe, 3351.7ms / 12 GETs S3) / df-parquet (21.76ms NVMe, 1993.6ms / 101 GETs S3)",
+          s3ScandalMs: 208.60,
+          s3BaselineMs: 3351.68,
+          s3ScandalGets: 10,
+          s3BaselineGets: 12,
+          badge: "#1 NVMe (16.92ms) · 16.07× S3 vs VX-DF (4.72× PQ vs DF-PQ)"
+        },
+        {
+          id: "cb10m_q23",
+          label: "CB-Q23 (10M Rows) — URL LIKE '%google%' + GROUP BY search_phrase",
+          detail: "DedicatedThread beats SharedRuntime on NVMe by 1.19× on PQ (25.56 vs 30.38 ms, beating DF-PQ 26.43 ms) & 1.23× on VX (14.12 vs 17.30 ms); S3 PQ collapses 1,501 → 17 GETs!",
+          nvmeScandalMs: 25.56,
+          nvmeBaselineMs: 26.43,
+          baselineName: "df-parquet (26.43ms NVMe, 2374.1ms / 1501 S3 GETs) / vortex-df (3184.5ms S3)",
+          s3ScandalMs: 1549.72,
+          s3BaselineMs: 2374.08,
+          s3ScandalGets: 17,
+          s3BaselineGets: 1501,
+          badge: "1.23× VX / 1.19× PQ DedicatedThread NVMe · 1,501 → 17 PQ S3 GETs (1.53×)"
+        },
+        {
+          id: "cb10m_q20",
+          label: "CB-Q20 (10M Rows) — Full-Column Substring Scan (url LIKE '%google%')",
+          detail: "scandal-df-vx(dedic): 15.14 ms NVMe & 1,461.9 ms (48 GETs) S3 vs df-parquet 19.82 ms NVMe & 2,217.2 ms (101 GETs) S3; PQ DedicPump: 1.23× NVMe & 1,401.1 ms (16 GETs) S3; VX-DF S3: 4,672.2 ms (96 GETs)",
+          nvmeScandalMs: 15.14,
+          nvmeBaselineMs: 19.82,
+          baselineName: "df-parquet (19.82ms NVMe, 2217.2ms / 101 GETs S3) / vortex-df (4672.2ms / 96 GETs S3)",
+          s3ScandalMs: 1461.87,
+          s3BaselineMs: 2217.18,
+          s3ScandalGets: 48,
+          s3BaselineGets: 101,
+          badge: "3.20× S3 vs VX-DF · 1.52× vs DF-PQ (1.23× PQ DedicPump)"
         }
       ]
     },

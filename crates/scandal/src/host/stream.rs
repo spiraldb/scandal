@@ -96,7 +96,7 @@ impl RecordBatchStream {
         let n = num_workers.max(1);
         let workers = (0..n).map(|_| scan.worker()).collect();
         let export_opts = ArrowExportOptions::default().with(CompactBuffers(false));
-        let exec_ctx = ExecutionCtx::new(crate::scan::worker::WORKER_SESSION.clone());
+        let exec_ctx = ExecutionCtx::new(scan.session().clone());
         Self {
             scan,
             workers,

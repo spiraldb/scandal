@@ -139,17 +139,7 @@ pub(crate) static WORKER_SESSION: std::sync::LazyLock<vortex_session::VortexSess
             .with::<vortex_expr::stats::StatsSession>();
         vortex_expr::initialize(&session);
         vortex_functions::initialize(&session);
-        #[cfg(feature = "vortex")]
-        {
-            let session = session.with::<vortex_layout::session::LayoutSession>();
-            vortex_layout::initialize(&session);
-            vortex_file::register_default_encodings(&session);
-            session
-        }
-        #[cfg(not(feature = "vortex"))]
-        {
-            session
-        }
+        session
     });
 
 /// Sans-IO scan worker with deterministic RAII `Drop`.
@@ -205,6 +195,7 @@ impl Worker {
             frontier,
             blueprint,
             scheduler,
+            WORKER_SESSION.clone(),
             canonical_slots,
             ewma,
             order_buffer,
@@ -222,6 +213,7 @@ impl Worker {
         frontier: Arc<Frontier>,
         blueprint: Arc<Blueprint>,
         scheduler: &Arc<IoScheduler>,
+        session: vortex_session::VortexSession,
         canonical_slots: Arc<CanonicalSlots>,
         ewma: Arc<ConjunctEwmaTable>,
         order_buffer: Option<Arc<OrderBuffer<ArrayRef>>>,
@@ -258,7 +250,7 @@ impl Worker {
             last_ns: None,
             last_returned_batch: false,
             agg_state: crate::scan::ScanAggState::new(&blueprint.aggregates),
-            exec_ctx: ExecutionCtx::new(WORKER_SESSION.clone()),
+            exec_ctx: ExecutionCtx::new(session),
         }
     }
 

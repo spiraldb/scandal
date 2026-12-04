@@ -20,7 +20,7 @@ use parking_lot::Mutex;
 use tokio::sync::Notify;
 
 use crate::io::{IoScheduler, PhysicalRead};
-#[cfg(feature = "parquet")]
+#[cfg(feature = "arrow")]
 use crate::scan::Scan;
 use crate::sync::Waiter;
 
@@ -264,7 +264,7 @@ impl SharedIoPump {
     }
 
     /// Acquires an RAII [`PartitionLease`] for one sibling partition stream.
-    #[cfg(feature = "parquet")]
+    #[cfg(feature = "arrow")]
     #[must_use]
     pub(crate) fn acquire_lease(self: &Arc<Self>, scan: Arc<Scan>) -> PartitionLease {
         self.active_partitions.fetch_add(1, Ordering::AcqRel);
@@ -390,7 +390,7 @@ impl SharedIoPump {
 
     /// Stops the current background pump generation **without blocking** (safe inside `Stream::poll_next`),
     /// allowing future staggered partitions (`execute(p)`) to restart a fresh generation cleanly!
-    #[cfg(feature = "parquet")]
+    #[cfg(feature = "arrow")]
     pub(crate) fn stop_background_nonblocking(&self) {
         let mut guard = self.bg.lock();
         self.has_active_bg.store(false, Ordering::Release);
@@ -567,7 +567,7 @@ async fn run_pump_loop(
 ///   **non-blockingly** (never blocking `Stream::poll_next` AND allowing staggered subsequent
 ///   `execute(p)` partitions to restart the pump cleanly!). If that partition had not finished
 ///   cleanly (e.g. `LIMIT` early-drop of the last active partition), marks `Scan::cancel()`.
-#[cfg(feature = "parquet")]
+#[cfg(feature = "arrow")]
 pub(crate) struct PartitionLease {
     pump: Arc<SharedIoPump>,
     scan: Arc<Scan>,
@@ -575,7 +575,7 @@ pub(crate) struct PartitionLease {
     released: bool,
 }
 
-#[cfg(feature = "parquet")]
+#[cfg(feature = "arrow")]
 impl PartitionLease {
     pub(crate) fn mark_completed_cleanly(&mut self) {
         self.completed_cleanly = true;
@@ -596,7 +596,7 @@ impl PartitionLease {
     }
 }
 
-#[cfg(feature = "parquet")]
+#[cfg(feature = "arrow")]
 impl Drop for PartitionLease {
     fn drop(&mut self) {
         self.release();

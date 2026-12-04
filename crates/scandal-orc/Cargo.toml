@@ -1,0 +1,22 @@
+[package]
+name = "scandal-orc"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+scandal = { path = "../scandal", default-features = false }
+bytes.workspace = true
+futures.workspace = true
+parking_lot.workspace = true
+rustc-hash.workspace = true
+vortex-array.workspace = true
+vortex-buffer.workspace = true
+vortex-error.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

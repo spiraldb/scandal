@@ -38,8 +38,6 @@ use parquet::basic::Compression;
 use parquet::file::metadata::PageIndexPolicy;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal::compile::{AggFloatOrder, AggKind, Blueprint, CompareMode, CompareOp, PredicateExpr};
-use scandal::formats::parquet::{ParquetPlanBuilder, ParquetSession};
-use scandal::formats::vortex::{ObjectStoreIoPump, VortexPlanBuilder};
 use scandal::io::ReadBatchBuilder;
 use scandal::{
     ByteRead, CoalesceConfig, ColMask, FieldId, IoCx, IoIntent, IoLimits, IoRequest, IoScheduler,
@@ -47,6 +45,8 @@ use scandal::{
     Scan, WorkerStats,
 };
 use scandal_bench::{DatasetGen, DatasetKind, RunMetrics, ThrottledMetrics, ThrottledObjectStore};
+use scandal_parquet::{ParquetPlanBuilder, ParquetSession};
+use scandal_vortex::{ObjectStoreIoPump, VortexPlanBuilder};
 use vortex::VortexSessionDefault;
 use vortex::scalar::Scalar;
 use vortex_array::VortexSessionExecute;

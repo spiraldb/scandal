@@ -7,15 +7,15 @@
 //!   and in Stage 2 (`FetchingPayloads`) fetches & decodes payload leaf chunks **strictly for
 //!   winning rows** (skipping payload I/O completely on runs/chunks whose keys were 100% superseded!).
 
+use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
 
 use vortex_array::arrays::{BoolArray, PrimitiveArray};
+use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, FieldNames};
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
-#[cfg(feature = "vortex")]
-use vortex_error::vortex_bail;
-use vortex_error::{VortexResult, vortex_err};
+use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use crate::io::{
     IoLimits, IoScheduler, IoScope, IoSession, Priority, ReadBatch, ReadBatchBuilder,
@@ -24,8 +24,6 @@ use crate::io::{
 use crate::kernel::{LoserTree, MergeOutput, MergePolicy, SortOrder, ZoneKeySpan};
 use crate::morsel::{CanonicalSlots, ColumnCache};
 use crate::plan::{ColMask, EvalCx, FieldId, Plan, ReadBuffers, RowSet};
-#[cfg(feature = "vortex")]
-use crate::semi_join::vortex_zones::{VortexSemiJoinZones, VortexZoneMetaFetch};
 
 use super::cluster::{RunState, ZoneClusterPlanner};
 use super::combine::{MergeBatchAssembler, MergeRecipePlan};
@@ -33,23 +31,6 @@ use super::key::{ExtractedKeys, MergeKey, NullableKey};
 use super::plan_io::MergePlanIo;
 use super::slice_merger::SliceMerger;
 use super::state::{CombineMode, MergeProgress, MergeState, MergeStats};
-
-/// Descriptor for opening a sorted Vortex file run in [`Merge::open_vortex_runs`].
-#[cfg(feature = "vortex")]
-#[derive(Clone, Debug)]
-pub struct VortexMergeRun {
-    pub footer: vortex_file::Footer,
-    pub plan: Arc<Plan>,
-    pub object_id: crate::io::ObjectId,
-    pub session: vortex_session::VortexSession,
-}
-
-#[cfg(feature = "vortex")]
-#[derive(Debug)]
-struct PendingZoneMetaWave {
-    batch: ReadBatch,
-    per_run: Vec<(usize, VortexZoneMetaFetch, ReadTarget, bool)>,
-}
 
 #[derive(Debug)]
 struct PendingKeyWave {
@@ -68,11 +49,30 @@ struct PendingPayloadWave {
     carried: ReadBuffers,
 }
 
+/// Format-agnostic callback decoding a fetched zone-metadata `BufferHandle` into per-zone [`ZoneKeySpan`]s.
+pub type RunZoneSpanDecoder<K> = Box<
+    dyn FnOnce(BufferHandle, SortOrder) -> VortexResult<Option<Vec<(Range<u64>, ZoneKeySpan<K>)>>>
+        + Send,
+>;
+
+struct LazyZoneMetaWave<K> {
+    batch: ReadBatch,
+    per_run: Vec<(usize, ReadTarget, RunZoneSpanDecoder<K>)>,
+}
+
+impl<K> fmt::Debug for LazyZoneMetaWave<K> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LazyZoneMetaWave")
+            .field("batch", &self.batch)
+            .field("runs", &self.per_run.len())
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug)]
-enum MergeWave {
+enum MergeWave<K> {
     Idle,
-    #[cfg(feature = "vortex")]
-    ZoneMeta(PendingZoneMetaWave),
+    LazyZoneMeta(LazyZoneMetaWave<K>),
     Keys(PendingKeyWave),
     Payloads(PendingPayloadWave),
 }
@@ -94,7 +94,7 @@ pub struct Merge<K = i64> {
     policy: MergePolicy,
     combine_mode: CombineMode,
     state: MergeState,
-    wave: MergeWave,
+    wave: MergeWave<K>,
     scheduler: Arc<IoScheduler>,
     io_scope: IoScope,
     io_session: IoSession,
@@ -298,55 +298,29 @@ impl<K: MergeKey> Merge<K> {
         }
     }
 
-    /// Opens a sans-IO $K$-way `Merge` over real sorted Vortex files (`0..K`, oldest -> newest),
-    /// coalescing all $K$ `ZonedLayout` statistics-table reads into a single `Priority::Pioneer` wave!
-    #[cfg(feature = "vortex")]
-    pub fn open_vortex_runs(
-        vortex_runs: Vec<VortexMergeRun>,
-        key_col: FieldId,
-        proj_cols: ColMask,
-        order: SortOrder,
-        policy: MergePolicy,
-        scheduler: Arc<IoScheduler>,
-    ) -> VortexResult<Self> {
-        let plain_runs: Vec<(Arc<Plan>, Option<Vec<(Range<u64>, ZoneKeySpan<K>)>>)> = vortex_runs
-            .iter()
-            .map(|vr| (Arc::clone(&vr.plan), None))
-            .collect();
-        let mut merge = Self::open_runs(plain_runs, key_col, proj_cols, order, policy, scheduler);
-        if merge.state == MergeState::Done {
-            return Ok(merge);
+    /// Queues coalesced `Priority::Pioneer` fetches for per-run zone metadata targets before merging begins.
+    #[must_use]
+    pub fn with_pending_zone_fetches(
+        mut self,
+        fetches: Vec<(usize, ReadTarget, RunZoneSpanDecoder<K>)>,
+    ) -> Self {
+        if self.state == MergeState::Done || fetches.is_empty() {
+            return self;
         }
-
-        let mut builder = ReadBatchBuilder::with_capacity(vortex_runs.len());
-        let mut per_run = Vec::new();
-        for (run_idx, vr) in vortex_runs.into_iter().enumerate() {
-            if let Some((meta_fetch, target, force_has_nulls)) =
-                MergePlanIo::prepare_vortex_zone_target(
-                    &vr.footer,
-                    key_col,
-                    vr.object_id,
-                    &vr.session,
-                    &merge.scheduler,
-                    &mut merge.io_session,
-                    &merge.io_scope,
-                )?
-            {
-                builder.add_fetch(target.clone());
-                per_run.push((run_idx, meta_fetch, target, force_has_nulls));
-            }
+        let mut builder = ReadBatchBuilder::with_capacity(fetches.len());
+        for (_, target, _) in &fetches {
+            builder.add_fetch(*target);
         }
-
-        if !per_run.is_empty() {
-            merge.stats.zone_meta_io_requests += per_run.len();
-            let batch = merge.io_session.submit_batch(builder, Priority::Pioneer);
-            merge
-                .scheduler
-                .flush(&mut merge.io_session, Some(&merge.io_scope));
-            merge.state = MergeState::LoadingZones;
-            merge.wave = MergeWave::ZoneMeta(PendingZoneMetaWave { batch, per_run });
-        }
-        Ok(merge)
+        self.stats.zone_meta_io_requests += fetches.len();
+        let batch = self.io_session.submit_batch(builder, Priority::Pioneer);
+        self.scheduler
+            .flush(&mut self.io_session, Some(&self.io_scope));
+        self.state = MergeState::LoadingZones;
+        self.wave = MergeWave::LazyZoneMeta(LazyZoneMetaWave {
+            batch,
+            per_run: fetches,
+        });
+        self
     }
 
     /// Configures [`CombineMode`] for [`MergePolicy::Combine`] runs.
@@ -390,15 +364,8 @@ impl<K: MergeKey> Merge<K> {
             match self.state {
                 MergeState::Done => return Ok(MergeProgress::Done),
                 MergeState::LoadingZones => {
-                    #[cfg(feature = "vortex")]
-                    {
-                        if let Some(prog) = self.poll_zone_meta_wave()? {
-                            return Ok(prog);
-                        }
-                    }
-                    #[cfg(not(feature = "vortex"))]
-                    {
-                        self.state = MergeState::Active;
+                    if let Some(prog) = self.poll_zone_meta_wave()? {
+                        return Ok(prog);
                     }
                 }
                 MergeState::Active => {
@@ -420,47 +387,42 @@ impl<K: MergeKey> Merge<K> {
         }
     }
 
-    #[cfg(feature = "vortex")]
     fn poll_zone_meta_wave(&mut self) -> VortexResult<Option<MergeProgress>> {
-        let MergeWave::ZoneMeta(meta_wave) = std::mem::replace(&mut self.wave, MergeWave::Idle)
-        else {
-            self.state = MergeState::Active;
-            return Ok(None);
-        };
-        let handles = match meta_wave.batch.poll() {
-            ReadBatchStep::Blocked(waiter) => {
-                self.wave = MergeWave::ZoneMeta(meta_wave);
-                return Ok(Some(MergeProgress::Blocked(waiter)));
-            }
-            ReadBatchStep::Ready(res) => res.map_err(|e| vortex_err!("{e}"))?,
-        };
-
-        let mut entries = Vec::with_capacity(meta_wave.per_run.len());
-        for ((_, _, target, _), h) in meta_wave.per_run.iter().zip(handles) {
-            entries.push((target.clone(), h));
-        }
-        let bufs = ReadBuffers::from_entries(entries);
-
-        for (run_idx, fetch_spec, target, force_has_nulls) in meta_wave.per_run {
-            let Some(handle) = bufs.get(&target).cloned() else {
-                vortex_bail!("Missing ReadBuffer for Merge zone metadata {target:?}");
-            };
-            if let Some(mut spans) =
-                VortexSemiJoinZones::decode_spans::<K>(&fetch_spec, handle, self.order)?
-                && let Some(run) = self.runs.get_mut(run_idx)
-            {
-                if force_has_nulls {
-                    for (_, sp) in &mut spans {
-                        if let ZoneKeySpan::Bounded { has_nulls, .. } = sp {
-                            *has_nulls = true;
-                        }
+        match std::mem::replace(&mut self.wave, MergeWave::Idle) {
+            MergeWave::LazyZoneMeta(meta_wave) => {
+                let handles = match meta_wave.batch.poll() {
+                    ReadBatchStep::Blocked(waiter) => {
+                        self.wave = MergeWave::LazyZoneMeta(meta_wave);
+                        return Ok(Some(MergeProgress::Blocked(waiter)));
+                    }
+                    ReadBatchStep::Ready(res) => res.map_err(|e| vortex_err!("{e}"))?,
+                };
+                let entries: Vec<(ReadTarget, BufferHandle)> = meta_wave
+                    .per_run
+                    .iter()
+                    .map(|(_, t, _)| *t)
+                    .zip(handles)
+                    .collect();
+                let bufs = ReadBuffers::from_entries(entries);
+                for (run_idx, target, decode) in meta_wave.per_run {
+                    let Some(handle) = bufs.get(&target).cloned() else {
+                        vortex_bail!("Missing ReadBuffer for Merge zone metadata {target:?}");
+                    };
+                    if let Some(spans) = (decode)(handle, self.order)?
+                        && let Some(run) = self.runs.get_mut(run_idx)
+                    {
+                        run.zones = MergePlanIo::build_run_zones(&run.plan, Some(spans));
                     }
                 }
-                run.zones = MergePlanIo::build_run_zones(&run.plan, Some(spans));
+                self.state = MergeState::Active;
+                Ok(None)
+            }
+            other => {
+                self.wave = other;
+                self.state = MergeState::Active;
+                Ok(None)
             }
         }
-        self.state = MergeState::Active;
-        Ok(None)
     }
 
     fn plan_next_window(&mut self) -> VortexResult<Option<MergeProgress>> {

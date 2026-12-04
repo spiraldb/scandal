@@ -1,8 +1,7 @@
-//! `scandal` — Shared-core, sans-IO columnar access engine.
+//! `scandal` — Shared-core, sans-IO columnar access engine (`Scan` / `Probe` / `Merge`).
 
 pub mod budget;
 pub mod compile;
-pub mod formats;
 pub mod host;
 pub mod io;
 pub mod kernel;
@@ -13,8 +12,11 @@ pub mod plan;
 #[cfg(feature = "probe")]
 pub mod probe;
 pub mod scan;
-#[cfg(feature = "semi-join")]
-pub mod semi_join;
+/// Backwards-compatible sorted probe module alias (`scandal::probe::sorted`).
+#[cfg(feature = "probe")]
+pub mod semi_join {
+    pub use crate::probe::sorted::*;
+}
 pub mod split;
 pub mod sync;
 
@@ -26,8 +28,9 @@ pub use io::{
 };
 pub use kernel::{
     CoalesceCandidate, CoalesceConfig, CoalescedRead, Coalescer, CompressedProbe, ConjunctEvidence,
-    Cursor, DynamicFilter, Evidence, FilterSnapshot, KeyRun, KeyRunEncoder, LoserTree, MergeOutput,
-    MergePolicy, NullsOrder, RowSet, SortDirection, SortOrder, ZoneGallop, ZoneKeySpan,
+    Cursor, DynamicFilter, Evidence, FilterSnapshot, KeyEncode, KeyRun, KeyRunEncoder, LoserTree,
+    MergeOutput, MergePolicy, NullsOrder, ProbeKey, RowSet, SortDirection, SortOrder, ZoneGallop,
+    ZoneKeySpan,
 };
 #[cfg(feature = "merge")]
 pub use merge::{Merge, MergeProgress, MergeState};
@@ -46,13 +49,14 @@ pub use plan::zoned::ZonedSplit;
 pub use plan::{Chunking, Plan, RowSpace};
 #[cfg(feature = "probe")]
 pub use probe::{
-    CompositeKey, KeySchema, NodeId, PointProbeProgress, PointProbeState, PointProbeStats, Probe,
-    ProbeBatch, ProbePartitioning, ProbeRouter, ProbeWave, RowAddress,
+    CompositeKey, FileCursor, KeySchema, KeyStream, MatchMode, NodeId, PointProbeProgress,
+    PointProbeState, PointProbeStats, Probe, ProbeBatch, ProbePartitioning, ProbeProgress,
+    ProbeRouter, ProbeWave, RandomProbe, RowAddress, SemiJoin, SemiJoinOrderMode, SemiJoinState,
+    SemiJoinStats, SortedProbe, SortedProbeOrderMode, SortedProbeProgress, SortedProbeState,
+    SortedProbeStats,
 };
 pub use scan::{
     Frontier, FrontierWork, Lease, OrderMode, Progress, Scan, Scout, Worker, WorkerStats,
 };
-#[cfg(feature = "semi-join")]
-pub use semi_join::{FileCursor, KeyStream, ProbeProgress, SemiJoin, SemiJoinState};
 pub use split::{Split, SplitProgress, SplitState, Splitter};
 pub use sync::{FlightTable, OrderBuffer, RowLimit, SpanGuard, Waiter};

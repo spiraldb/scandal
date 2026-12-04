@@ -326,3 +326,12 @@ All format-specific logic (Vortex, Parquet, ORC, Iceberg) lowers into this singl
   - **`S3FifoCache`**: protects `CacheTier::Pinned(Footer | ZoneMap | Bloom | DictValues)` from scan pollution under Zipf(1.1), achieving `>= 90%` warm cache hit rate with `0` physical GETs.
   - **`ProbeRouter`**: Jump Consistent Hash + bounded-load spillover as the cluster-affinity dual of `Scan::splitter`.
 - **Modularity & Crate-Split Readiness**: slim `--no-default-features` `Scan`-only `scandal` core (`48/48` tests), optional `semi-join` / `merge` / `probe` driver Cargo features, and zero `pub(crate)` backdoors across all 36 files (`25,250` LOC) of all 5 formats (`docs/CRATE_SPLIT_PLAN.md`).
+
+## Wave 8: Clean Acyclic 8-Crate Workspace Split & Unified `Scan / Probe / Merge` Taxonomy
+
+- **Constructive Engineering Economics ($M \times N$ Problem)**: Getting I/O scheduling and coalescing, memory-bounded prefetch, predicate and dictionary pushdown, dynamic join filters, nested/unnest decoding, and work-stealing truly right takes huge engineering effort — repeating that work $M \times N$ times across every engine and format isn't worth doing.
+- **4 Real Columnar/Lakehouse Formats & Hosts**: `scandal-vortex`, `scandal-parquet`, `scandal-iceberg`, and `scandal-orc` sit cleanly above the slim sans-IO `scandal` core, serving hosts such as `scandal-datafusion`, DuckDB, and Postgres host extensions (e.g., `pg_mooncake`-style Vortex segments stored inside Postgres block storage/SMGR as a future direction; `scandal-postgres` serves as a brief `RowSpace::Sparse` reference footnote).
+- **Clean 8-Crate Workspace Split**:
+  - `scandal` (slim sans-IO core, `cargo check -p scandal --no-default-features` in `0.94s` with zero format or Arrow dependencies).
+  - `scandal-datafusion` depends strictly on `scandal[no-default, arrow]` + `scandal-vortex[no-default]` + `scandal-parquet[no-default]` (compiling zero `probe`, `merge`, Iceberg, or ORC code).
+  - Unified **`Scan` / `Probe` (`Sorted` [`Include`/`Exclude` anti-join] & `Random` [`S3-FIFO` + `ProbeRouter`]) / `Merge`** taxonomy.

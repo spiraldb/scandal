@@ -7,6 +7,7 @@
 //! decode vs dense L1 `VarBinView` decode (since `FSST` symbol codes are NOT order-preserving).
 
 use std::cmp::Ordering;
+use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -14,6 +15,7 @@ use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::arrays::varbinview::build_views::{MAX_BUFFER_LEN, build_views};
 use vortex_array::dtype::{DType, Nullability};
+use vortex_array::scalar::{PValue, Scalar};
 use vortex_array::validity::Validity;
 use vortex_buffer::{ByteBuffer, ByteBufferMut};
 use vortex_error::{VortexResult, vortex_ensure};
@@ -278,6 +280,227 @@ impl SortOrder {
         } else {
             a == b
         }
+    }
+}
+
+/// Encodes sorted probe keys into `KeySlice` byte buffers for `LeafNode::probe_sorted`.
+pub trait KeyEncode {
+    fn encode_le(&self, out: &mut Vec<u8>);
+}
+
+impl KeyEncode for i8 {
+    fn encode_le(&self, out: &mut Vec<u8>) {
+        out.push(*self as u8);
+    }
+}
+
+impl KeyEncode for i16 {
+    fn encode_le(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.to_le_bytes());
+    }
+}
+
+impl KeyEncode for i32 {
+    fn encode_le(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.to_le_bytes());
+    }
+}
+
+impl KeyEncode for i64 {
+    fn encode_le(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.to_le_bytes());
+    }
+}
+
+impl KeyEncode for u8 {
+    fn encode_le(&self, out: &mut Vec<u8>) {
+        out.push(*self);
+    }
+}
+
+impl KeyEncode for u16 {
+    fn encode_le(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.to_le_bytes());
+    }
+}
+
+impl KeyEncode for u32 {
+    fn encode_le(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.to_le_bytes());
+    }
+}
+
+impl KeyEncode for u64 {
+    fn encode_le(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.to_le_bytes());
+    }
+}
+
+impl KeyEncode for f32 {
+    fn encode_le(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.to_le_bytes());
+    }
+}
+
+impl KeyEncode for f64 {
+    fn encode_le(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.to_le_bytes());
+    }
+}
+
+impl KeyEncode for str {
+    fn encode_le(&self, out: &mut Vec<u8>) {
+        let len = u32::try_from(self.len()).unwrap_or(u32::MAX);
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(self.as_bytes());
+    }
+}
+
+impl KeyEncode for &str {
+    fn encode_le(&self, out: &mut Vec<u8>) {
+        (*self).encode_le(out);
+    }
+}
+
+impl KeyEncode for String {
+    fn encode_le(&self, out: &mut Vec<u8>) {
+        self.as_str().encode_le(out);
+    }
+}
+
+impl KeyEncode for [u8] {
+    fn encode_le(&self, out: &mut Vec<u8>) {
+        let len = u32::try_from(self.len()).unwrap_or(u32::MAX);
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(self);
+    }
+}
+
+impl KeyEncode for &[u8] {
+    fn encode_le(&self, out: &mut Vec<u8>) {
+        (*self).encode_le(out);
+    }
+}
+
+impl KeyEncode for Vec<u8> {
+    fn encode_le(&self, out: &mut Vec<u8>) {
+        self.as_slice().encode_le(out);
+    }
+}
+
+/// Ordered key contract for sorted `Probe` and `Merge`, supporting integers, IEEE/ALP floats (`±0.0`), and strings.
+pub trait ProbeKey: Clone + fmt::Debug + KeyEncode {
+    /// Compares `self` and `other` under `order` (`±0.0` equal in float order).
+    fn cmp_order(&self, other: &Self, order: SortOrder) -> Ordering;
+
+    /// Converts a zone-map boundary `Scalar` into `Self` (`None` if null or incompatible).
+    fn from_scalar(s: &Scalar) -> Option<Self>;
+}
+
+macro_rules! impl_int_probe_key {
+    ($t:ty, $extract:expr) => {
+        impl ProbeKey for $t {
+            #[inline]
+            fn cmp_order(&self, other: &Self, order: SortOrder) -> Ordering {
+                order.cmp_ord(self, other)
+            }
+
+            fn from_scalar(s: &Scalar) -> Option<Self> {
+                let pv = s.as_primitive_opt()?.pvalue()?;
+                let f: fn(PValue) -> Option<$t> = $extract;
+                f(pv)
+            }
+        }
+    };
+}
+
+impl_int_probe_key!(i32, |pv| match pv {
+    PValue::I8(v) => Some(i32::from(v)),
+    PValue::I16(v) => Some(i32::from(v)),
+    PValue::I32(v) => Some(v),
+    PValue::I64(v) => i32::try_from(v).ok(),
+    _ => None,
+});
+
+impl_int_probe_key!(i64, |pv| match pv {
+    PValue::I8(v) => Some(i64::from(v)),
+    PValue::I16(v) => Some(i64::from(v)),
+    PValue::I32(v) => Some(i64::from(v)),
+    PValue::I64(v) => Some(v),
+    _ => None,
+});
+
+impl_int_probe_key!(u32, |pv| match pv {
+    PValue::U8(v) => Some(u32::from(v)),
+    PValue::U16(v) => Some(u32::from(v)),
+    PValue::U32(v) => Some(v),
+    PValue::U64(v) => u32::try_from(v).ok(),
+    _ => None,
+});
+
+impl_int_probe_key!(u64, |pv| match pv {
+    PValue::U8(v) => Some(u64::from(v)),
+    PValue::U16(v) => Some(u64::from(v)),
+    PValue::U32(v) => Some(u64::from(v)),
+    PValue::U64(v) => Some(v),
+    _ => None,
+});
+
+impl ProbeKey for f32 {
+    #[inline]
+    fn cmp_order(&self, other: &Self, order: SortOrder) -> Ordering {
+        order.cmp_f64_order(f64::from(*self), f64::from(*other))
+    }
+
+    fn from_scalar(s: &Scalar) -> Option<Self> {
+        match s.as_primitive_opt()?.pvalue()? {
+            PValue::F32(v) => Some(v),
+            #[expect(clippy::cast_possible_truncation, reason = "explicit f64->f32 bound")]
+            PValue::F64(v) => Some(v as f32),
+            _ => None,
+        }
+    }
+}
+
+impl ProbeKey for f64 {
+    #[inline]
+    fn cmp_order(&self, other: &Self, order: SortOrder) -> Ordering {
+        order.cmp_f64_order(*self, *other)
+    }
+
+    fn from_scalar(s: &Scalar) -> Option<Self> {
+        match s.as_primitive_opt()?.pvalue()? {
+            PValue::F32(v) => Some(f64::from(v)),
+            PValue::F64(v) => Some(v),
+            _ => None,
+        }
+    }
+}
+
+impl ProbeKey for String {
+    #[inline]
+    fn cmp_order(&self, other: &Self, order: SortOrder) -> Ordering {
+        order.cmp_ord(&self.as_bytes(), &other.as_bytes())
+    }
+
+    fn from_scalar(s: &Scalar) -> Option<Self> {
+        let utf8 = s.as_utf8_opt()?;
+        utf8.value().map(|v| v.as_str().to_owned())
+    }
+}
+
+impl ProbeKey for Vec<u8> {
+    #[inline]
+    fn cmp_order(&self, other: &Self, order: SortOrder) -> Ordering {
+        order.cmp_ord(&self.as_slice(), &other.as_slice())
+    }
+
+    fn from_scalar(s: &Scalar) -> Option<Self> {
+        if let Some(bin) = s.as_binary_opt() {
+            return bin.value().map(|b| b.as_slice().to_vec());
+        }
+        let utf8 = s.as_utf8_opt()?;
+        utf8.value().map(|v| v.as_bytes().to_vec())
     }
 }
 

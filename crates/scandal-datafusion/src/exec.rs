@@ -35,13 +35,6 @@ use futures::{Stream, TryStreamExt};
 use parking_lot::RwLock;
 use rustc_hash::{FxHashMap, FxHashSet};
 use scandal::compile::{Blueprint, CompiledConjunct, PredicateExpr};
-use scandal::formats::parquet::{
-    ParquetBloomStore, ParquetPlanBuilder, ParquetSchemaMap, ParquetStatsExtractor,
-};
-use scandal::formats::vortex::{
-    DEFAULT_VORTEX_MORSEL_ROWS, VortexFileZoneSource, VortexLowerCx, VortexLowererRegistry,
-    VortexPlanBuilder, VortexSharedState, VortexZonePruner,
-};
 use scandal::host::{
     DynamicFilterSyncHook, DynamicValue, HostScanTelemetry, IoPumpMetrics, PartitionStream,
     SharedIoPump,
@@ -55,6 +48,13 @@ use scandal::plan::{
     SeekGranularity, StatExpr, Summary, ZoneBounds, ZoneMask, ZoneSource,
 };
 use scandal::scan::{OrderMode, Scan};
+use scandal_parquet::{
+    ParquetBloomStore, ParquetPlanBuilder, ParquetSchemaMap, ParquetStatsExtractor,
+};
+use scandal_vortex::{
+    DEFAULT_VORTEX_MORSEL_ROWS, VortexFileZoneSource, VortexLowerCx, VortexLowererRegistry,
+    VortexPlanBuilder, VortexSharedState, VortexZonePruner,
+};
 use tokio::sync::OnceCell;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::StructArray;
@@ -634,7 +634,8 @@ impl ScandalExec {
             blueprint,
             Arc::clone(&scheduler),
             OrderMode::Unordered,
-        );
+        )
+        .with_session(self.vortex_session.clone());
         if let Some(lim) = self.limit {
             scan = scan.with_row_limit(u64::try_from(lim).unwrap_or(u64::MAX));
         }

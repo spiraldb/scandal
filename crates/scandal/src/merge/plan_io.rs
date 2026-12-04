@@ -1,34 +1,18 @@
-//! Sans-IO `Plan` read collection, leaf-chunk column decoding, and Vortex `ZonedLayout` metadata preparation.
+//! Sans-IO `Plan` read collection and leaf-chunk column decoding for `Merge`.
 
 use std::ops::Range;
 use std::sync::Arc;
 
 use vortex_array::arrays::{BoolArray, ChunkedArray, DictArray};
-#[cfg(feature = "vortex")]
-use vortex_array::dtype::FieldPath;
 use vortex_array::dtype::{DType, Nullability};
-#[cfg(feature = "vortex")]
-use vortex_array::scalar::PValue;
-#[cfg(feature = "vortex")]
-use vortex_array::stats::{Precision, Stat};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_buffer::BitBuffer;
 use vortex_error::{VortexResult, vortex_bail};
-#[cfg(feature = "vortex")]
-use vortex_layout::layouts::flat::Flat;
-#[cfg(feature = "vortex")]
-use vortex_layout::layouts::zoned::Zoned;
 
-#[cfg(feature = "vortex")]
-use crate::io::{
-    ByteRead, IoScheduler, IoScope, IoSession, ObjectId, Priority, ReadBatchBuilder, ReadTarget,
-};
 use crate::kernel::ZoneKeySpan;
 use crate::morsel::{CanonicalSlots, ColumnCache};
 use crate::plan::{ColMask, EvalCx, FieldId, IoRequest, Plan, ReadBuffers, RowSet};
-#[cfg(feature = "vortex")]
-use crate::semi_join::vortex_zones::VortexZoneMetaFetch;
 
 /// `Plan` inspection, `IoRequest` collection, and direct leaf-chunk decoding for `Merge`.
 pub(crate) struct MergePlanIo;
@@ -480,118 +464,5 @@ impl MergePlanIo {
             }
             _ => Ok(None),
         }
-    }
-
-    /// Prepares a `VortexZoneMetaFetch` + `ReadTarget` for a sorted Vortex file's sort-key `ZonedLayout`,
-    /// enforcing soundness (`R10`) on nullable sort keys when per-zone `null_count` is omitted.
-    #[cfg(feature = "vortex")]
-    pub(crate) fn prepare_vortex_zone_target(
-        footer: &vortex_file::Footer,
-        key_col: FieldId,
-        object_id: ObjectId,
-        session: &vortex_session::VortexSession,
-        scheduler: &IoScheduler,
-        io_session: &mut IoSession,
-        io_scope: &IoScope,
-    ) -> VortexResult<Option<(VortexZoneMetaFetch, ReadTarget, bool)>> {
-        let root = footer.layout();
-        let row_count = root.row_count();
-        if row_count == 0 {
-            return Ok(None);
-        }
-        let field_layout = if root.dtype().is_struct() {
-            let Some(fl) = root.slot(key_col.0 + 1)? else {
-                return Ok(None);
-            };
-            fl
-        } else if key_col.0 == 0 {
-            root.clone()
-        } else {
-            return Ok(None);
-        };
-        let Some(zone_len) = field_layout
-            .as_opt::<Zoned>()
-            .map(|z| u64::try_from(z.zone_len()).unwrap_or(0))
-            .filter(|&zl| zl > 0)
-        else {
-            return Ok(None);
-        };
-        let Some(stats_layout) = field_layout.slot(1)? else {
-            return Ok(None);
-        };
-        if stats_layout.as_opt::<Flat>().is_none() {
-            return Ok(None);
-        }
-        let seg_ids = stats_layout.segment_ids();
-        let Some(&seg_id) = seg_ids.first() else {
-            return Ok(None);
-        };
-        let seg_idx = usize::try_from(*seg_id).unwrap_or(usize::MAX);
-        let Some(spec) = footer.segment_map().get(seg_idx) else {
-            return Ok(None);
-        };
-
-        let has_zone_nc_col = stats_layout
-            .dtype()
-            .as_struct_fields_opt()
-            .is_some_and(|sf| {
-                (0..sf.nfields()).any(|i| {
-                    sf.field_name(i).is_some_and(|n| {
-                        let s = n.as_ref();
-                        s == Stat::NullCount.name() || s.contains("null_count")
-                    })
-                })
-            });
-        let file_proven_zero_nulls = if !field_layout.dtype().is_nullable() {
-            true
-        } else if let Some(fs) = footer.statistics() {
-            let fpath = if let Some(sf) = root.dtype().as_struct_fields_opt()
-                && let Some(fname) = sf.field_name(key_col.0)
-            {
-                Some(FieldPath::from_name(fname.clone()))
-            } else if key_col.0 == 0 {
-                Some(FieldPath::root())
-            } else {
-                None
-            };
-            fpath
-                .and_then(|p| fs.get_by_path(&p))
-                .zip(Stat::NullCount.aggregate_fn())
-                .is_some_and(|((agg_st, _), nc_fn)| match agg_st.get(&nc_fn) {
-                    Precision::Exact(sc) => sc
-                        .as_primitive_opt()
-                        .and_then(|ps| ps.pvalue())
-                        .is_some_and(|pv| {
-                            matches!(
-                                pv,
-                                PValue::U64(0) | PValue::U32(0) | PValue::I64(0) | PValue::I32(0)
-                            )
-                        }),
-                    _ => false,
-                })
-        } else {
-            false
-        };
-        let force_has_nulls =
-            field_layout.dtype().is_nullable() && !has_zone_nc_col && !file_proven_zero_nulls;
-
-        let target = ReadTarget::new(
-            object_id,
-            ByteRead::range_aligned(spec.offset, spec.length, spec.alignment),
-        );
-        let dummy_batch =
-            io_session.submit_batch(ReadBatchBuilder::with_capacity(0), Priority::Pioneer);
-        let _ = (scheduler, io_scope);
-        Ok(Some((
-            VortexZoneMetaFetch {
-                batch: dummy_batch,
-                zone_len,
-                row_count,
-                stats_layout,
-                session: session.clone(),
-            },
-            target,
-            force_has_nulls,
-        )))
     }
 }

@@ -23,14 +23,14 @@ use parquet::file::metadata::ParquetMetaData;
 use parquet::file::statistics::Statistics as ParquetColStats;
 use rustc_hash::FxHashMap;
 use scandal::budget::SegmentBudget;
-use scandal::formats::parquet::{ParquetMetadataLoader, ParquetSchemaMap};
-use scandal::formats::vortex::VortexPlanBuilder;
 use scandal::host::{HostIoDriver, IoPumpMode, LocalFileDriver, ObjectStoreDriver, SharedIoPump};
 use scandal::io::{
     ByteRead, CoalesceConfig, IoLimits, IoScheduler, IoScope, IoSession, ObjectId, ObjectIdentity,
     ObjectSpec, Priority, ReadBatchBuilder, ReadBatchStep, ReadTarget,
 };
 use scandal::plan::{FieldId, IoCx};
+use scandal_parquet::{ParquetMetadataLoader, ParquetSchemaMap};
+use scandal_vortex::VortexPlanBuilder;
 use vortex::VortexSessionDefault;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::FieldPath;

@@ -6,7 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-scandal = { workspace = true, features = ["vortex", "parquet"] }
+scandal = { path = "../scandal", default-features = false, features = ["arrow"] }
+scandal-vortex = { path = "../scandal-vortex", default-features = false }
+scandal-parquet = { path = "../scandal-parquet", default-features = false }
 datafusion = { workspace = true, features = ["sql", "string_expressions"] }
 arrow-array.workspace = true
 arrow-cast.workspace = true

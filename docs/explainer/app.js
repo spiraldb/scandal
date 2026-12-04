@@ -166,9 +166,9 @@
           <text x="480" y="138" text-anchor="middle" fill="var(--ink)" font-size="11.5" font-family="var(--font-mono)" font-weight="600">MorselRunner · RowSet · Kernel</text>
 
           <rect x="353" y="160" width="254" height="36" rx="6" fill="var(--bg-elevated)" stroke="var(--border-strong)"/>
-          <text x="480" y="182" text-anchor="middle" fill="var(--ink)" font-size="11.5" font-family="var(--font-mono)" font-weight="600">IoScheduler · SegmentBudget</text>
+          <text x="480" y="182" text-anchor="middle" fill="var(--ink)" font-size="11" font-family="var(--font-mono)" font-weight="600">IoScheduler · SegmentBudget · S3-FIFO</text>
 
-          <text x="480" y="218" text-anchor="middle" fill="var(--teal)" font-size="11" font-weight="600">Drivers: Scan · SemiJoin · Merge</text>
+          <text x="480" y="218" text-anchor="middle" fill="var(--teal)" font-size="10.8" font-weight="700">Patterns: Scan · Probe (Sorted/Random) · Merge</text>
           <text x="480" y="236" text-anchor="middle" fill="var(--ink-muted)" font-size="10.5" font-family="var(--font-mono)">0 syscalls · explicit now_ns: u64</text>
         `;
       }
@@ -1092,13 +1092,19 @@
   }
 
   // =========================================================================
-  // SECTION 5A: Peer Drivers Walkthrough (SemiJoin & Merge)
+  // SECTION 5A: 3-Pattern Walkthrough (Probe::Sorted, Probe::Random & Merge)
   // =========================================================================
   function initDriversWalkthrough() {
-    let tab = "semijoin";
+    let tab = "semijoin"; // "semijoin" | "probe_random" | "merge"
+    let sortedMode = "include"; // "include" | "exclude"
+    let randomView = "s3fifo"; // "s3fifo" | "router"
 
     el("drv-tab-semijoin").addEventListener("click", () => {
       tab = "semijoin";
+      render();
+    });
+    el("drv-tab-probe-random").addEventListener("click", () => {
+      tab = "probe_random";
       render();
     });
     el("drv-tab-merge").addEventListener("click", () => {
@@ -1106,19 +1112,63 @@
       render();
     });
 
+    function renderSubcontrols() {
+      const wrap = el("drv-subcontrols");
+      if (tab === "semijoin") {
+        wrap.style.display = "flex";
+        wrap.innerHTML = `
+          <div class="control-group">
+            <span class="control-label">MatchMode:</span>
+            <button id="drv-sorted-inc" type="button" class="chip ${sortedMode === "include" ? "active" : ""}">MatchMode::Include (Semi-Join)</button>
+            <button id="drv-sorted-exc" type="button" class="chip ${sortedMode === "exclude" ? "active" : ""}">MatchMode::Exclude (Anti-Join Complement)</button>
+          </div>
+        `;
+        el("drv-sorted-inc").addEventListener("click", () => {
+          sortedMode = "include";
+          render();
+        });
+        el("drv-sorted-exc").addEventListener("click", () => {
+          sortedMode = "exclude";
+          render();
+        });
+      } else if (tab === "probe_random") {
+        wrap.style.display = "flex";
+        wrap.innerHTML = `
+          <div class="control-group">
+            <span class="control-label">Probe::Random Subsystem:</span>
+            <button id="drv-rnd-s3fifo" type="button" class="chip ${randomView === "s3fifo" ? "active" : ""}">S3-FIFO + Pinned Dict/Index Tier (Zipf 1.1 + Scan Burst)</button>
+            <button id="drv-rnd-router" type="button" class="chip ${randomView === "router" ? "active" : ""}">ProbeRouter Cluster Affinity (Bounded-Load Spillover)</button>
+          </div>
+        `;
+        el("drv-rnd-s3fifo").addEventListener("click", () => {
+          randomView = "s3fifo";
+          render();
+        });
+        el("drv-rnd-router").addEventListener("click", () => {
+          randomView = "router";
+          render();
+        });
+      } else {
+        wrap.style.display = "none";
+        wrap.innerHTML = "";
+      }
+    }
+
     function render() {
       el("drv-tab-semijoin").classList.toggle("primary", tab === "semijoin");
+      el("drv-tab-probe-random").classList.toggle("primary", tab === "probe_random");
       el("drv-tab-merge").classList.toggle("primary", tab === "merge");
+      renderSubcontrols();
 
       const W = 960;
-      const H = 205;
-      let svg = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Peer driver execution diagram">`;
+      const H = 215;
+      let svg = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="3-pattern storage driver execution diagram">`;
 
       if (tab === "semijoin") {
-        // Draw 16 sorted zones, gallop arc jumping 0 -> 1 -> 3 -> 7 -> 11 (hit!) -> 15 (hit!)
+        const isExclude = sortedMode === "exclude";
         svg += `
           <text x="18" y="24" fill="var(--ink-muted)" font-size="11" font-weight="700" font-family="var(--font-mono)">
-            SORTED SEMI_JOIN: KeyRunEncoder [k=104, k=890] → ZoneGallop Exponential Jump → Compressed ALP / FoR Probe
+            PROBE::SORTED (${isExclude ? "MatchMode::Exclude — Anti-Join" : "MatchMode::Include — Semi-Join"}): KeyRunEncoder [k=104, k=890] → ZoneGallop → Compressed Probe
           </text>
         `;
 
@@ -1128,22 +1178,36 @@
           const x = zx0 + z * (zw + 3);
           const isHit = z === 2 || z === 13;
           const isChecked = z === 0 || z === 1 || z === 2 || z === 4 || z === 8 || z === 13;
-          const fill = isHit
-            ? "var(--teal-soft)"
-            : isChecked
-            ? "var(--accent-soft)"
-            : "var(--bg-subtle)";
-          const stroke = isHit ? "var(--teal)" : isChecked ? "var(--accent)" : "var(--border)";
+          let fill = "var(--bg-subtle)";
+          let stroke = "var(--border)";
+          let statusTxt = "skip";
+          let statusCol = "var(--ink-muted)";
+
+          if (isHit) {
+            fill = isExclude ? "var(--amber-soft)" : "var(--teal-soft)";
+            stroke = isExclude ? "var(--amber)" : "var(--teal)";
+            statusTxt = isExclude ? "SUB!" : "PROBE!";
+            statusCol = isExclude ? "var(--amber)" : "var(--teal)";
+          } else if (isExclude) {
+            fill = "var(--teal-soft)";
+            stroke = "var(--teal)";
+            statusTxt = "KEEP ✓";
+            statusCol = "var(--teal)";
+          } else if (isChecked) {
+            fill = "var(--accent-soft)";
+            stroke = "var(--accent)";
+            statusTxt = "bound";
+          }
+
           svg += `
-            <rect x="${x}" y="68" width="${zw}" height="48" rx="6" fill="${fill}" stroke="${stroke}" stroke-width="${isHit ? 2.2 : 1}"/>
+            <rect x="${x}" y="68" width="${zw}" height="48" rx="6" fill="${fill}" stroke="${stroke}" stroke-width="${isHit ? 2.2 : 1.2}"/>
             <text x="${x + zw / 2}" y="88" text-anchor="middle" fill="var(--ink)" font-size="10.5" font-weight="700" font-family="var(--font-mono)">Z${z}</text>
-            <text x="${x + zw / 2}" y="105" text-anchor="middle" fill="${isHit ? "var(--teal)" : "var(--ink-muted)"}" font-size="9.5" font-family="var(--font-mono)">
-              ${isHit ? "PROBE!" : isChecked ? "bound" : "skip"}
+            <text x="${x + zw / 2}" y="105" text-anchor="middle" fill="${statusCol}" font-size="9.5" font-weight="600" font-family="var(--font-mono)">
+              ${statusTxt}
             </text>
           `;
         }
 
-        // Exponential gallop arcs above zones
         const jumps = [
           [2, 4],
           [4, 8],
@@ -1157,11 +1221,15 @@
         });
 
         svg += `
-          <rect x="24" y="136" width="910" height="52" rx="8" fill="var(--bg-subtle)" stroke="var(--border-strong)"/>
-          <text x="40" y="158" fill="var(--teal)" font-size="12" font-weight="700" font-family="var(--font-mono)">
-            CompressedProbe Inside Hit Zones Z2 &amp; Z13 Only (14/16 Zones Never Fetched or Decoded):
+          <rect x="24" y="136" width="910" height="60" rx="8" fill="var(--bg-subtle)" stroke="var(--border-strong)"/>
+          <text x="40" y="158" fill="${isExclude ? "var(--amber)" : "var(--teal)"}" font-size="12" font-weight="700" font-family="var(--font-mono)">
+            ${
+              isExclude
+                ? "MatchMode::Exclude: 14 Disjoint Zones Emitted Untouched as RowSet::Range (0 Key Decode); Subtract Matches in Z2 &amp; Z13!"
+                : "MatchMode::Include: CompressedProbe Inside Hit Zones Z2 &amp; Z13 Only (14/16 Disjoint Zones Never Fetched or Decoded):"
+            }
           </text>
-          <text x="40" y="177" fill="var(--ink-muted)" font-size="11.5" font-family="var(--font-mono)">
+          <text x="40" y="179" fill="var(--ink-muted)" font-size="11.5" font-family="var(--font-mono)">
             • FoR: clamps key ≥ base before subtraction (0 underflow) · ALP: binary-searches encoded ints + ±0.0 patch table · FSST: compresses needle once!
           </text>
         `;
@@ -1169,15 +1237,117 @@
         el("drv-caption").innerHTML =
           `Verified on 6M-row TPC-H <code>lineitem_sf1</code>: skips <strong>99.2% of zones</strong>, achieving ` +
           `<strong><code>19.0×</code> 8T NVMe speedup</strong> (<code>39.4×</code> 1T) and <strong><code>65.0×</code> fewer S3 bytes</strong> vs full-scan + hash semi-join.`;
+      } else if (tab === "probe_random") {
+        if (randomView === "s3fifo") {
+          svg += `
+            <text x="18" y="22" fill="var(--ink-muted)" font-size="11" font-weight="700" font-family="var(--font-mono)">
+              PROBE::RANDOM: Unsorted ProbeWave (_row_id / CompositeKey) → point_probe(32 KiB, 0 Prefetch) → S3FifoCache → Caller Order Scatter
+            </text>
+
+            <!-- Incoming Unsorted Wave + Coalescer -->
+            <rect x="20" y="38" width="248" height="160" rx="9" fill="var(--bg-subtle)" stroke="var(--accent)" stroke-width="1.8"/>
+            <text x="34" y="60" fill="var(--accent)" font-size="11.5" font-weight="700" font-family="var(--font-mono)">1. UNSORTED STREAMING WAVE</text>
+            <text x="34" y="82" fill="var(--ink)" font-size="11">• RowIds: Iceberg v3 <tspan font-family="var(--font-mono)">_row_id</tspan> / ANN hits</text>
+            <text x="34" y="101" fill="var(--ink)" font-size="11">• Keys: <tspan font-family="var(--font-mono)">(tenant_id, sub_id)</tspan> zones</text>
+            <rect x="34" y="114" width="220" height="34" rx="6" fill="var(--accent-soft)" stroke="var(--accent)"/>
+            <text x="144" y="135" text-anchor="middle" fill="var(--accent)" font-size="10.5" font-weight="700" font-family="var(--font-mono)">point_probe(32 KiB, 0 Prefetch)</text>
+            <text x="34" y="170" fill="var(--ink-muted)" font-size="10.5" font-family="var(--font-mono)">Groups by (file, chunk) →</text>
+            <text x="34" y="186" fill="var(--teal)" font-size="10.5" font-weight="700" font-family="var(--font-mono)">Scatters back to request_idx!</text>
+
+            <!-- S3-FIFO + Pinned Tier Center -->
+            <rect x="288" y="38" width="406" height="160" rx="9" fill="var(--bg-subtle)" stroke="var(--teal)" stroke-width="2"/>
+            <text x="304" y="60" fill="var(--teal)" font-size="11.5" font-weight="700" font-family="var(--font-mono)">2. S3-FIFO + PROTECTED PINNED TIER</text>
+
+            <rect x="304" y="72" width="374" height="34" rx="6" fill="var(--violet-soft)" stroke="var(--violet)" stroke-width="1.6"/>
+            <text x="491" y="93" text-anchor="middle" fill="var(--violet)" font-size="10.8" font-weight="700" font-family="var(--font-mono)">
+              Pinned(Footer | ZoneMap | Bloom | DictValues) — 100% Retained
+            </text>
+
+            <rect x="304" y="114" width="114" height="44" rx="6" fill="var(--amber-soft)" stroke="var(--amber)"/>
+            <text x="361" y="133" text-anchor="middle" fill="var(--amber)" font-size="10.5" font-weight="700" font-family="var(--font-mono)">Small 10%</text>
+            <text x="361" y="149" text-anchor="middle" fill="var(--ink-muted)" font-size="9.5" font-family="var(--font-mono)">Drops 1-hit burst</text>
+
+            <rect x="426" y="114" width="154" height="44" rx="6" fill="var(--teal-soft)" stroke="var(--teal)" stroke-width="1.6"/>
+            <text x="503" y="133" text-anchor="middle" fill="var(--teal)" font-size="10.5" font-weight="700" font-family="var(--font-mono)">Main 90% (2-bit)</text>
+            <text x="503" y="149" text-anchor="middle" fill="var(--ink)" font-size="9.5" font-family="var(--font-mono)">Keeps Zipf hot pages</text>
+
+            <rect x="588" y="114" width="90" height="44" rx="6" fill="var(--bg-elevated)" stroke="var(--border-strong)" stroke-dasharray="4 2"/>
+            <text x="633" y="133" text-anchor="middle" fill="var(--ink)" font-size="10.5" font-weight="700" font-family="var(--font-mono)">Ghost</text>
+            <text x="633" y="149" text-anchor="middle" fill="var(--ink-muted)" font-size="9.5" font-family="var(--font-mono)">Fast promote</text>
+
+            <text x="304" y="182" fill="var(--teal)" font-size="10.8" font-weight="700" font-family="var(--font-mono)">
+              ✓ Waves 2..6: ≥ 90% warm cache hit rate &amp; 0 physical S3 GETs!
+            </text>
+
+            <!-- Comparison vs Plain LRU -->
+            <rect x="714" y="38" width="226" height="160" rx="9" fill="var(--bg-subtle)" stroke="var(--border-strong)"/>
+            <text x="728" y="60" fill="var(--ink)" font-size="11.2" font-weight="700" font-family="var(--font-mono)">ZIPF(1.1) + 120-PG BURST</text>
+            <text x="728" y="86" fill="var(--teal)" font-size="11" font-weight="700" font-family="var(--font-mono)">S3-FIFO Hit Rate: 67.9%</text>
+            <rect x="728" y="94" width="136" height="14" rx="4" fill="var(--teal)"/>
+            <text x="728" y="132" fill="var(--rose)" font-size="11" font-weight="700" font-family="var(--font-mono)">Plain LRU (Scan-Flushed)</text>
+            <rect x="728" y="140" width="22" height="14" rx="4" fill="var(--rose)"/>
+            <text x="728" y="176" fill="var(--ink-muted)" font-size="10.2">Cold scan burst evicts LRU</text>
+            <text x="728" y="191" fill="var(--ink-muted)" font-size="10.2">hot set &amp; dictionaries!</text>
+          `;
+
+          el("drv-caption").innerHTML =
+            `Verified in <code>probe_e2e</code> over real Vortex &amp; Parquet files: resolves <code>Plan::Deleted</code> masks before payload I/O, ` +
+            `prunes <code>≥ 10/16</code> zones on composite keys, protects <code>100%</code> of pinned index/dictionary pages, and sustains <strong><code>≥ 90%</code> warm hit rate with <code>0</code> GETs</strong> across multi-wave bursts.`;
+        } else {
+          svg += `
+            <text x="18" y="22" fill="var(--ink-muted)" font-size="11" font-weight="700" font-family="var(--font-mono)">
+              PROBE_ROUTER (CLUSTER-AFFINITY DUAL OF Scan::splitter): Jump Consistent Hash + Google Bounded-Load Spillover
+            </text>
+
+            <!-- Incoming Wave Box -->
+            <rect x="20" y="50" width="210" height="134" rx="9" fill="var(--bg-subtle)" stroke="var(--accent)" stroke-width="1.8"/>
+            <text x="34" y="74" fill="var(--accent)" font-size="11.5" font-weight="700" font-family="var(--font-mono)">ProbeRouter::route_wave</text>
+            <text x="34" y="98" fill="var(--ink)" font-size="11">• <tspan font-family="var(--font-mono)">ConsistentHash</tspan> O(ln N)</text>
+            <text x="34" y="118" fill="var(--ink)" font-size="11">• <tspan font-family="var(--font-mono)">RowIdRanges / KeyRanges</tspan></text>
+            <text x="34" y="138" fill="var(--amber)" font-size="11" font-weight="700">• max_load_factor = 1.25</text>
+            <text x="34" y="164" fill="var(--ink-muted)" font-size="10.2" font-family="var(--font-mono)">Preserves orig_request_indices</text>
+
+            <!-- Routing Arrows -->
+            <path d="M 230 85 C 295 85, 310 58, 370 58" fill="none" stroke="var(--teal)" stroke-width="2"/>
+            <path d="M 230 105 C 295 105, 310 100, 370 100" fill="none" stroke="var(--rose)" stroke-width="2.6"/>
+            <path d="M 230 125 C 295 125, 310 142, 370 142" fill="none" stroke="var(--amber)" stroke-width="2.2" stroke-dasharray="5 3"/>
+            <path d="M 230 145 C 295 145, 310 184, 370 184" fill="none" stroke="var(--teal)" stroke-width="2"/>
+
+            <!-- 4 Cluster Reader Nodes -->
+            <rect x="370" y="40" width="315" height="34" rx="6" fill="var(--bg-elevated)" stroke="var(--teal)" stroke-width="1.6"/>
+            <text x="384" y="61" fill="var(--ink)" font-size="11" font-family="var(--font-mono)"><tspan font-weight="700">Node 0</tspan> · Warm S3-FIFO [Blocks A, E] (24% load)</text>
+
+            <rect x="370" y="82" width="315" height="34" rx="6" fill="var(--rose-soft)" stroke="var(--rose)" stroke-width="2"/>
+            <text x="384" y="103" fill="var(--rose)" font-size="11" font-family="var(--font-mono)"><tspan font-weight="700">Node 1 (HOT KEY!)</tspan> · Capped @ ceil(W/4 × 1.25)</text>
+
+            <rect x="370" y="124" width="315" height="34" rx="6" fill="var(--amber-soft)" stroke="var(--amber)" stroke-width="1.8"/>
+            <text x="384" y="145" fill="var(--amber)" font-size="11" font-family="var(--font-mono)"><tspan font-weight="700">Node 2 (Spillover)</tspan> · Absorbs Node 1 excess!</text>
+
+            <rect x="370" y="166" width="315" height="34" rx="6" fill="var(--bg-elevated)" stroke="var(--teal)" stroke-width="1.6"/>
+            <text x="384" y="187" fill="var(--ink)" font-size="11" font-family="var(--font-mono)"><tspan font-weight="700">Node 3</tspan> · Warm S3-FIFO [Blocks D, H] (21% load)</text>
+
+            <!-- Coordinator Reassembly -->
+            <rect x="712" y="50" width="228" height="134" rx="9" fill="var(--teal-soft)" stroke="var(--teal)" stroke-width="1.8"/>
+            <text x="726" y="74" fill="var(--teal)" font-size="11.5" font-weight="700" font-family="var(--font-mono)">EXACT REASSEMBLY</text>
+            <text x="726" y="100" fill="var(--ink)" font-size="11">Sub-waves execute in parallel</text>
+            <text x="726" y="118" fill="var(--ink)" font-size="11">on warm node caches, then</text>
+            <text x="726" y="136" fill="var(--ink)" font-size="11">scatter via <tspan font-family="var(--font-mono)">orig_request_indices</tspan></text>
+            <text x="726" y="164" fill="var(--teal)" font-size="10.8" font-weight="700" font-family="var(--font-mono)">→ 0 node overload · 100% parity</text>
+          `;
+
+          el("drv-caption").innerHTML =
+            `Where <code>Scan::splitter</code> partitions sequential byte ranges across stateless workers, <code>ProbeRouter</code> routes point-lookup waves ` +
+            `deterministically to <strong>preserve per-node <code>S3FifoCache</code> hit rates</strong> while bounding tail latency on skewed hot keys.`;
+        }
       } else {
         // 8-Way Merge Walkthrough: ZoneClusterPlanner + 68% 0-decode PassthroughZone + LWW Stage-2 skip
         svg += `
           <text x="18" y="24" fill="var(--ink-muted)" font-size="11" font-weight="700" font-family="var(--font-mono)">
-            8-WAY SORTED SST MERGE: ZoneClusterPlanner → 68% 0-Decode PassthroughZone + SliceMerger (4B Recipe) + LWW Payload Skip
+            MERGE (8-WAY SORTED SST COMPACTION): ZoneClusterPlanner → 68% 0-Decode PassthroughZone + SliceMerger (4B Recipe) + LWW Skip
           </text>
 
           <!-- Cold Disjoint SST Runs -> PassthroughZone -->
-          <rect x="24" y="46" width="430" height="140" rx="9" fill="var(--teal-soft)" stroke="var(--teal)" stroke-width="2"/>
+          <rect x="24" y="46" width="430" height="148" rx="9" fill="var(--teal-soft)" stroke="var(--teal)" stroke-width="2"/>
           <text x="40" y="70" fill="var(--teal)" font-size="12" font-weight="700" font-family="var(--font-mono)">
             DISJOINT COLD ZONES (87 / 128 ZONES = 68.0%)
           </text>
@@ -1194,7 +1364,7 @@
           </text>
 
           <!-- Hot Overlapping SST Runs -> SliceMerger + Stage-2 LWW -->
-          <rect x="478" y="46" width="458" height="140" rx="9" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="2"/>
+          <rect x="478" y="46" width="458" height="148" rx="9" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="2"/>
           <text x="494" y="70" fill="var(--accent)" font-size="12" font-weight="700" font-family="var(--font-mono)">
             OVERLAPPING HOT CLUSTER (41 / 128 ZONES = 32.0%)
           </text>
@@ -1207,8 +1377,8 @@
           <text x="494" y="140" fill="var(--ink)" font-size="11.5">
             3. <tspan font-family="var(--font-mono)" font-weight="700">LastWriteWins</tspan> skips Stage-2 payload I/O on superseded keys!
           </text>
-          <text x="494" y="164" fill="var(--accent)" font-size="11" font-weight="700" font-family="var(--font-mono)">
-            → 3.26 ms vs 17.36 ms 20T naive (5.33× faster · 3.09 MB vs 44.03 MB read!)
+          <text x="494" y="168" fill="var(--accent)" font-size="11" font-weight="700" font-family="var(--font-mono)">
+            → 3.26 ms vs 17.36 ms 20T naive (5.33× faster · 3.09 MB vs 44.55 MB read!)
           </text>
         `;
 
@@ -1229,9 +1399,17 @@
   // =========================================================================
   function initBenchmarkExplorer() {
     const suites = DATA.benchmarks;
-    const suiteKeys = [
+    const preferredOrder = [
       "datafusion_sql",
-      ...Object.keys(suites).filter((k) => k !== "datafusion_sql")
+      "clickbench_10m",
+      "parquet_zero_arrow",
+      "vortex_standalone",
+      "drivers_and_dv",
+      "host_embedding"
+    ];
+    const suiteKeys = [
+      ...preferredOrder.filter((k) => suites[k]),
+      ...Object.keys(suites).filter((k) => !preferredOrder.includes(k))
     ];
     const state = {
       suiteKey: "datafusion_sql",
@@ -1240,10 +1418,11 @@
 
     const tabsWrap = el("bm-suite-tabs");
     const shortLabels = {
-      datafusion_sql: "DataFusion SQL (12/12 S3 Sweep)",
+      datafusion_sql: "DataFusion SQL (17/17 S3 Sweep)",
+      clickbench_10m: "10M ClickBench SQL (5/5 S3)",
       parquet_zero_arrow: "Zero-Arrow Parquet (14/14)",
       vortex_standalone: "Vortex Scan (5.49B/s)",
-      drivers_and_dv: "SemiJoin · Merge · Puffin DV",
+      drivers_and_dv: "Probe · Merge · Puffin DV",
       host_embedding: "Host · DynFilter · LIMIT"
     };
 

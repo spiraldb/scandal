@@ -9,8 +9,7 @@ use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_buffer::BufferMut;
 use vortex_error::VortexResult;
 
-use crate::kernel::{NullsOrder, SortOrder};
-use crate::semi_join::key_stream::ProbeKey;
+use crate::kernel::{NullsOrder, ProbeKey, SortOrder};
 
 /// Zero-copy non-null view vs nullable fallback for decoded `MergeKey` columns.
 pub enum ExtractedKeys<K> {

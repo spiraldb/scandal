@@ -5,7 +5,7 @@
 //! aligned range `Coalescer`, exponential `ZoneGallop`, compressed sorted probes (`CompressedProbe`),
 //! cross-batch RLE `KeyRunEncoder`, and $K$-way tournament `LoserTree`.
 //!
-//! Zero naked `pub fn`s; zero internal traits; zero syscalls or clocks.
+//! Zero naked `pub fn`s; zero syscalls or clocks.
 
 pub mod coalesce;
 pub mod cursor;
@@ -23,7 +23,7 @@ pub use gallop::{ZoneGallop, ZoneKeySpan};
 pub use key_runs::{KeyRun, KeyRunEncoder};
 pub use loser_tree::{LoserTree, MergeOutput, MergePolicy};
 pub use probe::{
-    AlpExponents, AlpF64Chunk, CompressedProbe, ForI64Chunk, FsstChunk, FsstSymbolTable,
-    NullsOrder, SortDirection, SortOrder, SortedNullSpan,
+    AlpExponents, AlpF64Chunk, CompressedProbe, ForI64Chunk, FsstChunk, FsstSymbolTable, KeyEncode,
+    NullsOrder, ProbeKey, SortDirection, SortOrder, SortedNullSpan,
 };
 pub use row_set::RowSet;

@@ -9,8 +9,6 @@ use scandal::compile::{
     AggFloatOrder, Blueprint, DictPushdownCompiler, DictPushdownEligibility, IneligibleReason,
     PredicateExpr, SumEmpty, SumNanPolicy, SumOverflow,
 };
-#[cfg(feature = "iceberg")]
-use scandal::formats::iceberg::V3DefaultMasker;
 use scandal::io::IoRequest;
 use scandal::morsel::{
     CanonicalSlots, ChunkPlanner, DictShortCircuit, FirstLastAccumulator, ListReadState,
@@ -176,17 +174,6 @@ fn s3_deep_16_level_nullable_structs_and_v3_initial_default() {
         .execute_mask(4, &mut ctx)
         .expect("mask");
     assert!(top_mask.value(0) && !top_mask.value(1));
-
-    #[cfg(feature = "iceberg")]
-    {
-        let arr = V3DefaultMasker::materialize_i64(77, &[true, false, true, false]);
-        let mask = arr
-            .validity()
-            .expect("val")
-            .execute_mask(4, &mut ctx)
-            .expect("mask");
-        assert!(mask.value(0) && !mask.value(1) && mask.value(2) && !mask.value(3));
-    }
 }
 
 #[test]

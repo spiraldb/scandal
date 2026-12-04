@@ -60,7 +60,7 @@ impl PartitionStream {
         let worker = scan.worker();
         let lease = pump.acquire_lease(Arc::clone(&scan));
         let export_opts = ArrowExportOptions::default().with(CompactBuffers(false));
-        let exec_ctx = ExecutionCtx::new(crate::scan::worker::WORKER_SESSION.clone());
+        let exec_ctx = ExecutionCtx::new(scan.session().clone());
         Self {
             scan,
             pump,

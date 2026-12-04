@@ -1,0 +1,354 @@
+//! Sorted key-stream `SortedProbe` (`SemiJoin`): `MatchMode`, `KeyStream`, `FileCursor`,
+//! `SortedProbeState`, `SortedProbeProgress`.
+
+pub mod driver;
+pub mod file_cursor;
+pub mod key_stream;
+pub mod state;
+
+pub use driver::{SemiJoin, SortedProbe, ZoneSpanDecoder};
+pub use file_cursor::{FileCursor, SortedChunkPlan, SortedFileState};
+pub use key_stream::{KeyEncode, KeyStream, ProbeKey};
+pub use state::{
+    MatchMode, ProbeProgress, SemiJoinOrderMode, SemiJoinState, SemiJoinStats,
+    SortedProbeOrderMode, SortedProbeProgress, SortedProbeState, SortedProbeStats,
+};
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use bytes::Bytes;
+    use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::arrays::struct_::StructArrayExt;
+    use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
+    use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
+    use vortex_error::VortexResult;
+
+    use crate::host::{HostIoDriver, MemoryObjectDriver};
+    use crate::io::{
+        ByteRead, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler, ObjectId,
+        ObjectIdentity, ObjectSpec, Priority, ReadTarget,
+    };
+    use crate::kernel::{SortOrder, ZoneKeySpan};
+    use crate::plan::{
+        ColMask, EvalCx, FieldId, FieldTable, KeySlice, LeafNode, Plan, ReadBuffers, RowSet,
+        RowSpace,
+    };
+
+    use super::{
+        MatchMode, ProbeProgress, SemiJoin, SortedProbe, SortedProbeOrderMode, SortedProbeProgress,
+    };
+
+    #[derive(Debug)]
+    struct SortedLeaf {
+        dtype: DType,
+        values: Vec<i64>,
+        target: Option<ReadTarget>,
+        probe_calls: AtomicUsize,
+    }
+
+    impl SortedLeaf {
+        fn in_mem(dtype: DType, values: Vec<i64>) -> Self {
+            Self {
+                dtype,
+                values,
+                target: None,
+                probe_calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn with_io(dtype: DType, values: Vec<i64>, obj: ObjectId, offset: u64) -> Self {
+            Self {
+                dtype,
+                values,
+                target: Some(ReadTarget::new(obj, ByteRead::range(offset, 64))),
+                probe_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl LeafNode for SortedLeaf {
+        fn row_count(&self) -> u64 {
+            u64::try_from(self.values.len()).unwrap_or(0)
+        }
+
+        fn dtype(&self) -> &DType {
+            &self.dtype
+        }
+
+        fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
+            if !rows.is_empty()
+                && let Some(target) = self.target
+            {
+                out.push(IoRequest::new(
+                    IoRequestId(0),
+                    target,
+                    IoIntent::Fetch(Priority::Demand),
+                ));
+            }
+        }
+
+        fn decode(
+            &self,
+            rows: &RowSet,
+            _bufs: &ReadBuffers,
+            _cx: &mut EvalCx<'_>,
+        ) -> VortexResult<ArrayRef> {
+            let mut out = Vec::with_capacity(usize::try_from(rows.len()).unwrap_or(0));
+            for r in rows.to_runs_vec() {
+                for id in r {
+                    if let Some(&v) = self.values.get(usize::try_from(id).unwrap_or(usize::MAX)) {
+                        out.push(v);
+                    }
+                }
+            }
+            Ok(PrimitiveArray::from_iter(out).into_array())
+        }
+
+        fn probe_sorted(
+            &self,
+            keys: &KeySlice<'_>,
+            _order: &SortOrder,
+            _bufs: &ReadBuffers,
+        ) -> Option<VortexResult<RowSet>> {
+            self.probe_calls.fetch_add(1, Ordering::Relaxed);
+            let mut matched = Vec::new();
+            for chunk in keys.data.chunks_exact(8) {
+                let k = i64::from_le_bytes([
+                    chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+                ]);
+                if let Ok(idx) = self.values.binary_search(&k) {
+                    matched.push(u64::try_from(idx).unwrap_or(0));
+                }
+            }
+            Some(Ok(RowSet::from_indices(matched)))
+        }
+    }
+
+    #[derive(Debug)]
+    struct TwoColTable {
+        dtype: DType,
+        key: Arc<Plan>,
+        payload: Arc<Plan>,
+    }
+
+    impl FieldTable for TwoColTable {
+        fn dtype(&self) -> &DType {
+            &self.dtype
+        }
+
+        fn fields(&self, cols: &ColMask) -> VortexResult<Vec<(FieldId, Arc<Plan>)>> {
+            let mut out = Vec::new();
+            match cols.indices() {
+                None => {
+                    out.push((FieldId(0), Arc::clone(&self.key)));
+                    out.push((FieldId(1), Arc::clone(&self.payload)));
+                }
+                Some(ids) => {
+                    for &id in ids {
+                        match id.0 {
+                            0 => out.push((FieldId(0), Arc::clone(&self.key))),
+                            1 => out.push((FieldId(1), Arc::clone(&self.payload))),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    fn drive_probe<K: super::ProbeKey>(
+        probe: &mut SortedProbe<K>,
+        scheduler: &IoScheduler,
+        driver: &MemoryObjectDriver,
+    ) -> VortexResult<Vec<ArrayRef>> {
+        let mut batches = Vec::new();
+        loop {
+            match probe.step()? {
+                SortedProbeProgress::Batch(b) => batches.push(b),
+                SortedProbeProgress::Yield => {}
+                SortedProbeProgress::Blocked(_) => {
+                    driver.drive_sync(scheduler, 64);
+                }
+                SortedProbeProgress::NeedKeys { .. } | SortedProbeProgress::Done => break,
+            }
+        }
+        Ok(batches)
+    }
+
+    #[test]
+    fn semi_join_collapses_duplicate_keys_and_emits_matched_batches() {
+        let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
+        let plan = Arc::new(Plan::Leaf(Arc::new(SortedLeaf::in_mem(
+            dtype,
+            vec![5, 10, 15, 20, 25, 30, 35],
+        ))));
+        let mut sj: SemiJoin<i64> = SemiJoin::new(plan);
+
+        assert!(matches!(
+            sj.step().expect("step"),
+            ProbeProgress::NeedKeys { seek_hint: 0 }
+        ));
+        sj.push_keys(&[10, 10, 20]).expect("push");
+        sj.push_keys(&[20, 30]).expect("push");
+        sj.finish_keys();
+
+        match sj.step().expect("step") {
+            ProbeProgress::Batch(arr) => {
+                let mut ctx = ExecutionCtx::new(crate::scan::worker::WORKER_SESSION.clone());
+                let prim = arr.execute::<PrimitiveArray>(&mut ctx).expect("prim");
+                assert_eq!(prim.as_slice::<i64>(), &[10, 20, 30]);
+            }
+            other => panic!("expected Batch, got {other:?}"),
+        }
+        assert!(matches!(sj.step().expect("step"), ProbeProgress::Done));
+    }
+
+    #[test]
+    fn sorted_probe_exclude_mode_emits_disjoint_zones_and_subtracts_matches() -> VortexResult<()> {
+        let i64_dt = DType::Primitive(PType::I64, Nullability::NonNullable);
+        let struct_dt = DType::Struct(
+            StructFields::new(
+                FieldNames::from(["k", "v"]),
+                vec![i64_dt.clone(), i64_dt.clone()],
+            ),
+            Nullability::NonNullable,
+        );
+
+        let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+        let obj = scheduler.register(ObjectSpec::new(
+            ObjectIdentity::named("mem://sorted_exclude.bin"),
+            64,
+            None,
+            Some(4096),
+        ));
+        let driver = MemoryObjectDriver::new();
+        driver.insert(obj, Bytes::from(vec![0u8; 4096]));
+
+        // 4 sorted zones:
+        // - Zone 0 (0..4):   keys [10, 20, 30, 40]      -> disjoint BEFORE probe keys (100% kept, 0 key I/O)
+        // - Zone 1 (4..8):   keys [100, 110, 120, 130]  -> partially matched across 2 batches ([100, 120], [120, 130] -> keeps [110])
+        // - Zone 2 (8..10):  keys [200, 210]            -> 100% matched -> 0 surviving rows -> 0 payload I/O!
+        // - Zone 3 (10..14): keys [500, 510, 520, 530]  -> disjoint AFTER probe keys (100% kept, 0 key I/O)
+        let zone_keys: [&[i64]; 4] = [
+            &[10, 20, 30, 40],
+            &[100, 110, 120, 130],
+            &[200, 210],
+            &[500, 510, 520, 530],
+        ];
+        let mut key_leaves = Vec::new();
+        let mut children = Vec::new();
+        let mut spans = Vec::new();
+        let mut row_cursor = 0u64;
+
+        for (z_idx, zk) in zone_keys.iter().enumerate() {
+            let k_leaf = Arc::new(SortedLeaf::with_io(
+                i64_dt.clone(),
+                zk.to_vec(),
+                obj,
+                (z_idx as u64) * 256,
+            ));
+            let v_leaf = Arc::new(SortedLeaf::with_io(
+                i64_dt.clone(),
+                zk.iter().map(|&k| k * 10).collect(),
+                obj,
+                2048 + (z_idx as u64) * 256,
+            ));
+            key_leaves.push(Arc::clone(&k_leaf));
+            let rows = zk.len() as u64;
+            spans.push((
+                row_cursor..(row_cursor + rows),
+                ZoneKeySpan::Bounded {
+                    min: zk[0],
+                    max: *zk.last().expect("non-empty"),
+                    has_nulls: false,
+                },
+            ));
+            row_cursor += rows;
+            children.push(Arc::new(Plan::Struct {
+                row_count: rows,
+                fields: Arc::new(TwoColTable {
+                    dtype: struct_dt.clone(),
+                    key: Arc::new(Plan::Leaf(k_leaf)),
+                    payload: Arc::new(Plan::Leaf(v_leaf)),
+                }),
+            }));
+        }
+
+        let plan = Arc::new(Plan::Concat {
+            row_count: row_cursor,
+            row_space: RowSpace::Dense,
+            dtype: struct_dt,
+            children,
+        });
+
+        // Project ONLY payload column `FieldId(1)` so key I/O is strictly isolated to probed zones!
+        let mut probe = SortedProbe::<i64>::open(
+            Arc::clone(&plan),
+            FieldId(0),
+            ColMask::from_indices(vec![FieldId(1)]),
+            SortOrder::ascending_sql(),
+            SortedProbeOrderMode::KeyOrdered,
+            Arc::clone(&scheduler),
+        )
+        .with_match_mode(MatchMode::Exclude)
+        .with_zone_spans(spans.clone())
+        .with_max_wave_keys(2);
+        assert_eq!(probe.match_mode(), MatchMode::Exclude);
+
+        let mut emitted = Vec::new();
+        probe.push_keys(&[100, 120])?;
+        emitted.extend(drive_probe(&mut probe, &scheduler, &driver)?);
+
+        probe.push_keys(&[120, 130, 200, 210])?;
+        probe.finish_keys();
+        emitted.extend(drive_probe(&mut probe, &scheduler, &driver)?);
+
+        let mut ctx = ExecutionCtx::new(crate::scan::worker::WORKER_SESSION.clone());
+        let mut vals = Vec::new();
+        for batch in emitted {
+            let st = batch
+                .as_opt::<vortex_array::arrays::Struct>()
+                .expect("struct");
+            let prim = st
+                .unmasked_field(0)
+                .clone()
+                .execute::<PrimitiveArray>(&mut ctx)?;
+            vals.extend_from_slice(prim.as_slice::<i64>());
+        }
+        assert_eq!(vals, vec![100, 200, 300, 400, 1100, 5000, 5100, 5200, 5300]);
+
+        let stats = probe.stats();
+        assert_eq!(stats.total_zones, 4);
+        assert_eq!(stats.zones_probed, 2);
+        assert_eq!(stats.zones_skipped, 2);
+        // Disjoint zones 0 and 3 had ZERO `probe_sorted` calls and ZERO key-column I/O!
+        assert_eq!(key_leaves[0].probe_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(key_leaves[3].probe_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.key_io_requests, 2);
+        // Zone 2 was 100% excluded, so payload I/O ran ONLY for Zones 0, 1, and 3 (`3` requests)!
+        assert_eq!(stats.payload_io_requests, 3);
+        assert_eq!(stats.rows_matched, 9);
+
+        // Empty probe key stream in `Exclude` mode emits all 14 rows with 0 key I/O!
+        let mut empty_probe = SortedProbe::<i64>::open(
+            plan,
+            FieldId(0),
+            ColMask::from_indices(vec![FieldId(1)]),
+            SortOrder::ascending_sql(),
+            SortedProbeOrderMode::Unordered,
+            Arc::clone(&scheduler),
+        )
+        .with_match_mode(MatchMode::Exclude)
+        .with_zone_spans(spans);
+        empty_probe.finish_keys();
+        let all_batches = drive_probe(&mut empty_probe, &scheduler, &driver)?;
+        let total_rows: usize = all_batches.iter().map(ArrayRef::len).sum();
+        assert_eq!(total_rows, 14);
+        assert_eq!(empty_probe.stats().key_io_requests, 0);
+        Ok(())
+    }
+}

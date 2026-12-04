@@ -43,15 +43,9 @@ use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use roaring::RoaringTreemap;
 use scandal::compile::{Blueprint, CompareMode, CompareOp, PredicateExpr};
-use scandal::formats::iceberg::{PosDeleteSource, PuffinDv};
-use scandal::formats::parquet::{
-    ParquetMetadataLoader, ParquetPlanBuilder, ParquetSession, ParquetStatsExtractor,
-};
-use scandal::formats::vortex::{ObjectStoreIoPump, VortexLazyFileNode, VortexPlanBuilder};
 use scandal::io::{ReadBatchBuilder, ReadBatchStep, ReadTarget};
-use scandal::merge::{CombineMode, Merge, MergeProgress, VortexMergeRun};
+use scandal::merge::{CombineMode, Merge, MergeProgress};
 use scandal::semi_join::SemiJoinOrderMode;
-use scandal::semi_join::vortex_zones::VortexSemiJoinZones;
 use scandal::split::SplitProgress;
 use scandal::{
     ByteRead, CoalesceConfig, ColMask, DeleteSource, FieldId, IoCx, IoIntent, IoLimits, IoRequest,
@@ -60,6 +54,14 @@ use scandal::{
     SemiJoin, SortOrder, ZoneKeySpan,
 };
 use scandal_bench::{DatasetGen, DatasetKind, ThrottledMetrics, ThrottledObjectStore};
+use scandal_iceberg::{PosDeleteSource, PuffinDv};
+use scandal_parquet::{
+    ParquetMetadataLoader, ParquetPlanBuilder, ParquetSession, ParquetStatsExtractor,
+};
+use scandal_vortex::{
+    ObjectStoreIoPump, VortexLazyFileNode, VortexMergeExt, VortexMergeRun, VortexPlanBuilder,
+    VortexSemiJoinZones,
+};
 use vortex::VortexSessionDefault;
 use vortex::scalar::Scalar;
 use vortex_array::VortexSessionExecute;

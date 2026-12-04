@@ -97,3 +97,11 @@ Head-to-head DataFusion 56 SQL benchmark (`crates/scandal-datafusion` + `crates/
   - **`10M`-Row ClickBench**: `CB-Q1` (`58.8×` S3 / `1.78×` NVMe), `CB-Q29` (`16.07×` S3 / `#1` NVMe `16.92 ms`), `DedicatedThread` `1.19×–1.23×` NVMe wins on CPU-saturated `CB-Q20`/`CB-Q23`.
 - **Unified 3-Pattern Storage Taxonomy (`Scan` / `Probe` [`Sorted` & `Random`] / `Merge`)**: Driver 4 (`Probe::Random` for unsorted streaming Iceberg `_row_id` & composite keys, zero read-ahead, `CoalesceConfig::point_probe()`), `S3FifoCache` with protected `CacheTier::Pinned(Footer|ZoneMap|Bloom|DictValues)` resisting scan pollution under Zipf(1.1) (`>= 90%` warm cache hit rate, `0` physical GETs), and `ProbeRouter` (Jump Consistent Hash + bounded-load spillover) as the cluster-affinity dual of `Scan::splitter`.
 - **Modularity & Crate-Split Readiness**: slim `--no-default-features` `Scan`-only `scandal` core (`48/48` tests), optional `semi-join`/`merge`/`probe` driver features, and zero `pub(crate)` backdoors across all 36 files (`25,250` LOC) of all 5 formats (`docs/CRATE_SPLIT_PLAN.md`).
+
+---
+
+## Wave 8: Clean Acyclic 8-Crate Workspace Split & Unified `Scan / Probe / Merge` Taxonomy
+
+- **Engineering Economics**: Getting I/O scheduling/coalescing, memory-bounded prefetch, predicate/dict scheduling, dynamic join filters, nested/unnest decoding, and work-stealing truly right takes huge effort — repeating that work $M \times N$ times across every engine and format isn't worth doing.
+- **4 Columnar/Lakehouse Formats & Hosts**: `scandal-vortex`, `scandal-parquet`, `scandal-iceberg`, and `scandal-orc` cleanly depend on the slim sans-IO `scandal` core (`0.94s` `--no-default-features` check, zero format or Arrow deps), powering hosts like `scandal-datafusion` (which compiles zero `probe`/`merge`/Iceberg/ORC code), DuckDB, and Postgres host extensions (`pg_mooncake`-style Vortex segments stored inside Postgres block storage/SMGR; `scandal-postgres` serves as a brief `RowSpace::Sparse` reference footnote).
+- **Unified Taxonomy**: `Scan` / `Probe` (`Sorted` [`Include`/`Exclude`] & `Random` [`S3-FIFO` + `ProbeRouter`]) / `Merge`.
