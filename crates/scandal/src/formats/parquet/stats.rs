@@ -620,6 +620,7 @@ pub struct ParquetZoneSource {
     session: VortexSession,
     bloom_store: Arc<ParquetBloomStore>,
     bounds: ZoneBounds,
+    orig_subranges: Option<Arc<[Range<u64>]>>,
     col_cache: RwLock<FxHashMap<FieldId, ColumnZoneData>>,
 }
 
@@ -654,7 +655,83 @@ impl ParquetZoneSource {
             session,
             bloom_store,
             bounds,
+            orig_subranges: None,
             col_cache: RwLock::new(FxHashMap::default()),
+        }
+    }
+
+    /// Constructs a `ParquetZoneSource` over statically-pruned `windows` (`0..rg_rows` RowGroup
+    /// coordinates), exposing **compacted** `0..rg_live_rows` `ZoneBounds` matching `data_plan`
+    /// while retaining original RowGroup subranges so `ColumnIndex` page stats resolve accurately.
+    #[must_use]
+    pub fn new_for_windows(
+        row_group_idx: usize,
+        windows: &[Range<u64>],
+        metadata: Arc<ParquetMetaData>,
+        schema_map: ParquetSchemaMap,
+        session: VortexSession,
+        bloom_store: Arc<ParquetBloomStore>,
+    ) -> Self {
+        let rg_rows = u64::try_from(metadata.row_group(row_group_idx).num_rows()).unwrap_or(0);
+        if windows.len() == 1 && windows[0] == (0..rg_rows) {
+            return Self::new(row_group_idx, metadata, schema_map, session, bloom_store);
+        }
+        let raw_bounds = Self::compute_elementary_bounds(&metadata, row_group_idx, rg_rows);
+        let mut compacted_ranges = Vec::new();
+        let mut orig_ranges = Vec::new();
+        let mut compacted_cursor = 0_u64;
+
+        for win in windows {
+            if win.start >= win.end {
+                continue;
+            }
+            for z_idx in 0..raw_bounds.len() {
+                let Some(raw_sub) = raw_bounds.range(z_idx) else {
+                    continue;
+                };
+                if raw_sub.end <= win.start {
+                    continue;
+                }
+                if raw_sub.start >= win.end {
+                    break;
+                }
+                let ov_start = raw_sub.start.max(win.start);
+                let ov_end = raw_sub.end.min(win.end);
+                if ov_start < ov_end {
+                    let seg_len = ov_end - ov_start;
+                    compacted_ranges.push(compacted_cursor..(compacted_cursor + seg_len));
+                    orig_ranges.push(ov_start..ov_end);
+                    compacted_cursor = compacted_cursor.saturating_add(seg_len);
+                }
+            }
+        }
+
+        let bounds = if compacted_ranges.is_empty() {
+            ZoneBounds::Fixed {
+                zone_len: 0,
+                row_count: 0,
+            }
+        } else {
+            ZoneBounds::Ragged(Arc::from(compacted_ranges))
+        };
+
+        Self {
+            row_group_idx,
+            rg_rows,
+            metadata,
+            schema_map,
+            session,
+            bloom_store,
+            bounds,
+            orig_subranges: Some(Arc::from(orig_ranges)),
+            col_cache: RwLock::new(FxHashMap::default()),
+        }
+    }
+
+    fn orig_subrange(&self, z_idx: usize) -> Option<Range<u64>> {
+        match &self.orig_subranges {
+            Some(orig) => orig.get(z_idx).cloned(),
+            None => self.bounds.range(z_idx),
         }
     }
 
@@ -1073,16 +1150,17 @@ impl ZoneSource for ParquetZoneSource {
                     summaries.push(Summary::ExactCount(0));
                     continue;
                 }
-                let Some(sub) = self.bounds.range(z_idx) else {
+                let Some(compacted_sub) = self.bounds.range(z_idx) else {
                     summaries.push(Summary::Fallback);
                     continue;
                 };
-                let zone_rows = sub.end.saturating_sub(sub.start);
+                let zone_rows = compacted_sub.end.saturating_sub(compacted_sub.start);
+                let orig_sub = self.orig_subrange(z_idx).unwrap_or(compacted_sub);
 
                 let summary = match (agg.op, &col_data) {
                     (AggOp::Count, None) => Summary::ExactCount(zone_rows),
                     (AggOp::Count, Some(data)) => {
-                        match Self::stats_for_subrange(data, &sub, self.rg_rows)
+                        match Self::stats_for_subrange(data, &orig_sub, self.rg_rows)
                             .and_then(|st| st.null_count)
                         {
                             Some(nc) if nc <= zone_rows => Summary::ExactCount(zone_rows - nc),
@@ -1090,7 +1168,7 @@ impl ZoneSource for ParquetZoneSource {
                         }
                     }
                     (AggOp::Min, Some(data)) => {
-                        match Self::stats_for_subrange(data, &sub, self.rg_rows) {
+                        match Self::stats_for_subrange(data, &orig_sub, self.rg_rows) {
                             // Exact non-truncated min with 0 NaNs (or non-float) answers MIN in 0 I/O!
                             Some(st) if st.is_exact && st.nan_count == Some(0) => st
                                 .min
@@ -1100,7 +1178,7 @@ impl ZoneSource for ParquetZoneSource {
                         }
                     }
                     (AggOp::Max, Some(data)) => {
-                        match Self::stats_for_subrange(data, &sub, self.rg_rows) {
+                        match Self::stats_for_subrange(data, &orig_sub, self.rg_rows) {
                             Some(st) if st.is_exact && st.nan_count == Some(0) => st
                                 .max
                                 .and_then(|s| exact_scalar_to_f64(&s))
@@ -1109,7 +1187,7 @@ impl ZoneSource for ParquetZoneSource {
                         }
                     }
                     (AggOp::Sum, Some(data)) => {
-                        match Self::stats_for_subrange(data, &sub, self.rg_rows) {
+                        match Self::stats_for_subrange(data, &orig_sub, self.rg_rows) {
                             Some(st) if st.is_exact_constant() => {
                                 if let Some(val) = st.min
                                     && let Some(sum_scalar) = multiply_constant_sum(&val, zone_rows)

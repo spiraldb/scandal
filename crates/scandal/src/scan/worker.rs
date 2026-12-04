@@ -9,7 +9,7 @@ use vortex_array::arrays::chunked::ChunkedArrayExt;
 use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_array::arrays::{BoolArray, ChunkedArray, ConstantArray, DictArray, StructArray};
 use vortex_array::builtins::ArrayBuiltins;
-use vortex_array::dtype::{DType, FieldNames};
+use vortex_array::dtype::{DType, FieldNames, StructFields};
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::operators::{
     BooleanOperator, CompareMode as VxCompareMode, CompareOperator, FloatOrder,
@@ -1103,7 +1103,12 @@ impl Worker {
                         .into_iter()
                         .next()
                         .map(|(_, p)| p),
-                    _ if col_id == FieldId(0) => Some(Arc::clone(&lease.plan)),
+                    Plan::Leaf(_) | Plan::Dict { .. } if col_id == FieldId(0) => {
+                        Some(Arc::clone(&lease.plan))
+                    }
+                    _ if col_id == FieldId(0) && Self::peel_dict_plan(&lease.plan).is_some() => {
+                        Some(Arc::clone(&lease.plan))
+                    }
                     _ => None,
                 };
                 if let Some(child_plan) = field_plan_opt {
@@ -1618,19 +1623,25 @@ impl Worker {
                     let local_rows = rows.intersect(&RowSet::from_range(offset..end));
                     if !local_rows.is_empty() {
                         let shifted = Self::shift_rows_left(&local_rows, offset);
+                        self.col_cache.clear();
                         chunks.push(self.decode_plan_with_cols(
                             child,
                             &shifted,
                             bufs,
                             project_cols,
                         )?);
+                        self.col_cache.clear();
                     }
                     offset = end;
                 }
                 if chunks.len() == 1 {
                     return Ok(chunks.remove(0));
                 }
-                Ok(ChunkedArray::try_new(chunks, dtype.clone())?.into_array())
+                let out_dtype = match chunks.first() {
+                    Some(first) => first.dtype().clone(),
+                    None => Self::project_dtype(dtype, project_cols),
+                };
+                Ok(ChunkedArray::try_new(chunks, out_dtype)?.into_array())
             }
             Plan::Dict { codes, values, .. } => {
                 let codes_arr = self.decode_plan(codes, rows, bufs)?;
@@ -1643,7 +1654,7 @@ impl Worker {
                     IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
                 let waker = Waker::noop();
                 let mut cx = Context::from_waker(waker);
-                let mut fut = nested.execute(rows, &self.blueprint.masks.project_cols, &mut io_cx);
+                let mut fut = nested.execute(rows, project_cols, &mut io_cx);
                 match fut.as_mut().poll(&mut cx) {
                     Poll::Ready(res) => res,
                     Poll::Pending => {
@@ -1654,6 +1665,24 @@ impl Worker {
                 }
             }
             _ => vortex_error::vortex_bail!("unsupported Plan variant in Worker::decode_plan"),
+        }
+    }
+
+    fn project_dtype(dtype: &DType, project_cols: &ColMask) -> DType {
+        match (dtype, project_cols.indices()) {
+            (DType::Struct(sf, nullability), Some(indices)) => {
+                let mut names = Vec::with_capacity(indices.len());
+                let mut types = Vec::with_capacity(indices.len());
+                for id in indices {
+                    if let (Some(name), Some(ft)) = (sf.field_name(id.0), sf.field_by_index(id.0)) {
+                        names.push(name.clone());
+                        types.push(ft);
+                    }
+                }
+                let field_names: FieldNames = names.into_iter().collect();
+                DType::Struct(StructFields::new(field_names, types), *nullability)
+            }
+            _ => dtype.clone(),
         }
     }
 }

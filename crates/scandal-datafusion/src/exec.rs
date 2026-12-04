@@ -1,0 +1,1733 @@
+//! DataFusion 56 [`ExecutionPlan`] (`ScandalExec`) sharing a single `Arc<Scan>` and
+//! `Arc<SharedIoPump>` across all `P` DataFusion output partitions.
+
+use std::fmt;
+use std::ops::Range;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll};
+
+use arrow_array::{ArrayRef as ArrowArrayRef, RecordBatch, RecordBatchOptions};
+use arrow_schema::{Schema, SchemaRef};
+use datafusion::common::config::ConfigOptions;
+use datafusion::common::stats::Precision;
+use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::{ColumnStatistics, DataFusionError, Result as DFResult, Statistics};
+use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
+use datafusion::physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr};
+use datafusion::physical_plan::execution_plan::{
+    Boundedness, ChildrenPropertiesMode, EmissionType, ReplaceChildrenOptions,
+    apply_expression_roots,
+};
+use datafusion::physical_plan::filter_pushdown::{
+    ChildPushdownResult, FilterDescription, FilterPushdownPhase, FilterPushdownPropagation,
+    PushedDown,
+};
+use datafusion::physical_plan::metrics::{
+    BaselineMetrics, Count, ExecutionPlanMetricsSet, Gauge, MetricBuilder, MetricsSet,
+};
+use datafusion::physical_plan::statistics::StatisticsArgs;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
+use futures::future::{BoxFuture, try_join_all};
+use futures::{Stream, TryStreamExt};
+use rustc_hash::{FxHashMap, FxHashSet};
+use scandal::compile::{Blueprint, CompiledConjunct, PredicateExpr};
+use scandal::formats::parquet::{
+    ParquetBloomStore, ParquetPlanBuilder, ParquetSchemaMap, ParquetStatsExtractor,
+};
+use scandal::formats::vortex::{
+    DEFAULT_VORTEX_MORSEL_ROWS, VortexFileZoneSource, VortexLowerCx, VortexLowererRegistry,
+    VortexPlanBuilder, VortexSharedState, VortexZonePruner,
+};
+use scandal::host::{
+    DynamicFilterSyncHook, DynamicValue, HostScanTelemetry, IoPumpMetrics, PartitionStream,
+    SharedIoPump,
+};
+use scandal::io::{
+    ByteRead, IoIntent, IoRequest, IoScheduler, IoScope, ObjectId, Priority, ReadBatchBuilder,
+    ReadBatchStep, ReadTarget,
+};
+use scandal::plan::{
+    AggOp, AggSpec, ColMask, FieldId, IoCx, LeafNode, Plan, ReadBuffers, RowSet, RowSpace,
+    SeekGranularity, StatExpr, Summary, ZoneBounds, ZoneMask, ZoneSource,
+};
+use scandal::scan::{OrderMode, Scan};
+use tokio::sync::OnceCell;
+use vortex_array::VortexSessionExecute;
+use vortex_array::arrays::StructArray;
+use vortex_array::arrays::struct_::StructArrayExt;
+use vortex_array::buffer::BufferHandle;
+use vortex_array::dtype::DType;
+use vortex_array::scalar::Scalar;
+use vortex_array::serde::SerializedArray;
+use vortex_array::stats::Stat;
+use vortex_arrow::ArrowSessionExt;
+use vortex_error::{VortexResult, vortex_err};
+use vortex_file::Footer;
+use vortex_layout::layouts::flat::Flat;
+use vortex_layout::layouts::zoned::{MAX_IS_TRUNCATED, MIN_IS_TRUNCATED, Zoned};
+use vortex_layout::segments::{SegmentFuture, SegmentId, SegmentSource};
+use vortex_session::VortexSession;
+
+use crate::expr::{
+    TranslatedFilter, build_dynamic_filter_hook, contains_dynamic_filter,
+    extract_dynamic_field_ids, remap_physical_expr_to_table, translate_physical_expr,
+};
+use crate::provider::{
+    CachedFileMetadata, ScandalFormat, ScandalStorage, ScandalTableConfig, drive_with_pump,
+    register_storage_objects, vortex_to_df_err,
+};
+
+/// Combined `scandal` worker telemetry and `SharedIoPump` I/O wake-lag diagnostics for a [`ScandalExec`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScandalExecTelemetry {
+    /// Aggregated CPU / I/O / frontier timings and static/dynamic zone pruning counts across workers.
+    pub scan: HostScanTelemetry,
+    /// Shared I/O pump wake-to-dispatch lag, physical GETs, bytes read, and peak concurrency.
+    pub pump: IoPumpMetrics,
+}
+
+#[derive(Debug)]
+struct GlobalScanCounters {
+    cpu_work_ns: Count,
+    prev_cpu_work_ns: AtomicU64,
+    io_blocked_ns: Count,
+    prev_io_blocked_ns: AtomicU64,
+    frontier_blocked_ns: Count,
+    prev_frontier_blocked_ns: AtomicU64,
+    zones_pruned_static: Count,
+    prev_zones_pruned_static: AtomicU64,
+    zones_pruned_dynamic: Count,
+    prev_zones_pruned_dynamic: AtomicU64,
+    physical_gets: Count,
+    prev_physical_gets: AtomicU64,
+    bytes_read: Count,
+    prev_bytes_read: AtomicU64,
+    io_pump_wake_lag_us: Gauge,
+    max_in_flight: Gauge,
+}
+
+impl GlobalScanCounters {
+    fn new(metrics: &ExecutionPlanMetricsSet) -> Self {
+        Self {
+            cpu_work_ns: MetricBuilder::new(metrics).global_counter("cpu_work_ns"),
+            prev_cpu_work_ns: AtomicU64::new(0),
+            io_blocked_ns: MetricBuilder::new(metrics).global_counter("io_blocked_ns"),
+            prev_io_blocked_ns: AtomicU64::new(0),
+            frontier_blocked_ns: MetricBuilder::new(metrics).global_counter("frontier_blocked_ns"),
+            prev_frontier_blocked_ns: AtomicU64::new(0),
+            zones_pruned_static: MetricBuilder::new(metrics).global_counter("zones_pruned_static"),
+            prev_zones_pruned_static: AtomicU64::new(0),
+            zones_pruned_dynamic: MetricBuilder::new(metrics)
+                .global_counter("zones_pruned_dynamic"),
+            prev_zones_pruned_dynamic: AtomicU64::new(0),
+            physical_gets: MetricBuilder::new(metrics).global_counter("physical_gets"),
+            prev_physical_gets: AtomicU64::new(0),
+            bytes_read: MetricBuilder::new(metrics).global_counter("bytes_read"),
+            prev_bytes_read: AtomicU64::new(0),
+            io_pump_wake_lag_us: MetricBuilder::new(metrics).gauge("io_pump_wake_lag_us", 0),
+            max_in_flight: MetricBuilder::new(metrics).gauge("max_in_flight", 0),
+        }
+    }
+
+    fn sync_from(&self, scan_t: &HostScanTelemetry, pump_m: &IoPumpMetrics) {
+        add_monotonic_delta(
+            &self.cpu_work_ns,
+            &self.prev_cpu_work_ns,
+            scan_t.cpu_work_ns,
+        );
+        add_monotonic_delta(
+            &self.io_blocked_ns,
+            &self.prev_io_blocked_ns,
+            scan_t.io_blocked_ns,
+        );
+        add_monotonic_delta(
+            &self.frontier_blocked_ns,
+            &self.prev_frontier_blocked_ns,
+            scan_t.frontier_blocked_ns,
+        );
+        add_monotonic_delta(
+            &self.zones_pruned_static,
+            &self.prev_zones_pruned_static,
+            scan_t.zones_pruned_static,
+        );
+        add_monotonic_delta(
+            &self.zones_pruned_dynamic,
+            &self.prev_zones_pruned_dynamic,
+            scan_t.zones_pruned_dynamic,
+        );
+        add_monotonic_delta(
+            &self.physical_gets,
+            &self.prev_physical_gets,
+            pump_m.physical_gets,
+        );
+        add_monotonic_delta(&self.bytes_read, &self.prev_bytes_read, pump_m.bytes_read);
+        self.io_pump_wake_lag_us
+            .set(usize::try_from(pump_m.max_wake_lag_us()).unwrap_or(usize::MAX));
+        self.max_in_flight.set(pump_m.max_in_flight_reads);
+    }
+}
+
+fn add_monotonic_delta(counter: &Count, prev_slot: &AtomicU64, latest: u64) {
+    let mut cur = prev_slot.load(Ordering::Acquire);
+    while latest > cur {
+        match prev_slot.compare_exchange_weak(cur, latest, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => {
+                let delta = usize::try_from(latest - cur).unwrap_or(usize::MAX);
+                counter.add(delta);
+                return;
+            }
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+struct SharedScanState {
+    scan: Arc<Scan>,
+    pump: Arc<SharedIoPump>,
+    hook: Option<DynamicFilterSyncHook>,
+    _announce_scope: Option<IoScope>,
+}
+
+impl fmt::Debug for SharedScanState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SharedScanState")
+            .field("has_hook", &self.hook.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// DataFusion 56 [`ExecutionPlan`] leaf scan backed by `scandal`.
+#[derive(Debug)]
+pub struct ScandalExec {
+    format: ScandalFormat,
+    storage: ScandalStorage,
+    table_schema: SchemaRef,
+    projected_schema: SchemaRef,
+    projection: Vec<usize>,
+    col_perm: Arc<[usize]>,
+    is_identity_perm: bool,
+    pushed_predicates: Vec<PredicateExpr>,
+    has_inexact_pushed_filter: bool,
+    dynamic_filters: Vec<Arc<dyn PhysicalExpr>>,
+    limit: Option<usize>,
+    output_partitions: usize,
+    total_rows: u64,
+    total_bytes: u64,
+    cached_files: Option<Arc<[CachedFileMetadata]>>,
+    config: ScandalTableConfig,
+    vortex_session: VortexSession,
+    cache: Arc<PlanProperties>,
+    shared_state: Arc<OnceCell<SharedScanState>>,
+    metrics: ExecutionPlanMetricsSet,
+    global_counters: Arc<GlobalScanCounters>,
+}
+
+impl ScandalExec {
+    /// Constructs a [`ScandalExec`] over `storage` with initial projection, filters, and limit.
+    #[expect(clippy::too_many_arguments)]
+    pub fn try_new(
+        format: ScandalFormat,
+        storage: ScandalStorage,
+        table_schema: SchemaRef,
+        projection: Vec<usize>,
+        pushed_predicates: Vec<PredicateExpr>,
+        limit: Option<usize>,
+        output_partitions: usize,
+        total_rows: u64,
+        total_bytes: u64,
+        config: ScandalTableConfig,
+        vortex_session: VortexSession,
+    ) -> DFResult<Self> {
+        let mut proj_fields = Vec::with_capacity(projection.len());
+        for &idx in &projection {
+            let field = table_schema.fields().get(idx).ok_or_else(|| {
+                DataFusionError::Plan(format!(
+                    "Projection index {idx} out of bounds for schema with {} fields",
+                    table_schema.fields().len()
+                ))
+            })?;
+            proj_fields.push(Arc::clone(field));
+        }
+        let mut sorted_unique = projection.clone();
+        sorted_unique.sort_unstable();
+        sorted_unique.dedup();
+        let mut perm_vec = Vec::with_capacity(projection.len());
+        for &idx in &projection {
+            let pos = sorted_unique.binary_search(&idx).unwrap_or(0);
+            perm_vec.push(pos);
+        }
+        let is_identity_perm = projection.len() == sorted_unique.len()
+            && perm_vec.iter().enumerate().all(|(i, &p)| i == p);
+        let col_perm: Arc<[usize]> = Arc::from(perm_vec);
+
+        let projected_schema = Arc::new(Schema::new_with_metadata(
+            proj_fields,
+            table_schema.metadata().clone(),
+        ));
+        let partitions = output_partitions.max(1);
+        let cache = Arc::new(build_plan_properties(&projected_schema, partitions));
+        let metrics = ExecutionPlanMetricsSet::new();
+        let global_counters = Arc::new(GlobalScanCounters::new(&metrics));
+
+        Ok(Self {
+            format,
+            storage,
+            table_schema,
+            projected_schema,
+            projection,
+            col_perm,
+            is_identity_perm,
+            pushed_predicates,
+            has_inexact_pushed_filter: false,
+            dynamic_filters: Vec::new(),
+            limit,
+            output_partitions: partitions,
+            total_rows,
+            total_bytes,
+            cached_files: None,
+            config,
+            vortex_session,
+            cache,
+            shared_state: Arc::new(OnceCell::new()),
+            metrics,
+            global_counters,
+        })
+    }
+
+    /// Marks whether an initial filter pushed down via [`ScandalTableProvider`](crate::ScandalTableProvider)
+    /// was inexact (preventing `with_fetch` from truncating rows before DataFusion's residual `FilterExec`).
+    #[must_use]
+    pub const fn with_has_inexact_pushed_filter(mut self, has_inexact: bool) -> Self {
+        self.has_inexact_pushed_filter = has_inexact;
+        self
+    }
+
+    /// Attaches pre-parsed file footers & zone-index segments cached at table registration.
+    #[must_use]
+    pub fn with_cached_metadata(mut self, cached_files: Option<Arc<[CachedFileMetadata]>>) -> Self {
+        self.cached_files = cached_files;
+        self
+    }
+
+    /// Returns a live [`ScandalExecTelemetry`] snapshot (`HostScanTelemetry` + `IoPumpMetrics`),
+    /// or `Default` if execution has not yet started.
+    #[must_use]
+    pub fn telemetry(&self) -> ScandalExecTelemetry {
+        let Some(state) = self.shared_state.get() else {
+            return ScandalExecTelemetry::default();
+        };
+        let scan = state.scan.telemetry();
+        let pump = state.pump.metrics();
+        self.global_counters.sync_from(&scan, &pump);
+        ScandalExecTelemetry { scan, pump }
+    }
+
+    /// Backing file format (`Vortex` or `Parquet`).
+    #[must_use]
+    pub const fn format(&self) -> ScandalFormat {
+        self.format
+    }
+
+    /// Configured [`ScandalTableConfig`].
+    #[must_use]
+    pub const fn config(&self) -> &ScandalTableConfig {
+        &self.config
+    }
+
+    /// Static predicates pushed down into this scan.
+    #[must_use]
+    pub fn pushed_predicates(&self) -> &[PredicateExpr] {
+        &self.pushed_predicates
+    }
+
+    /// Runtime `DynamicFilterPhysicalExpr`s attached to this scan.
+    #[must_use]
+    pub fn dynamic_filters(&self) -> &[Arc<dyn PhysicalExpr>] {
+        &self.dynamic_filters
+    }
+
+    fn fresh_clone(&self) -> Self {
+        let metrics = ExecutionPlanMetricsSet::new();
+        let global_counters = Arc::new(GlobalScanCounters::new(&metrics));
+        Self {
+            format: self.format,
+            storage: self.storage.clone(),
+            table_schema: Arc::clone(&self.table_schema),
+            projected_schema: Arc::clone(&self.projected_schema),
+            projection: self.projection.clone(),
+            col_perm: Arc::clone(&self.col_perm),
+            is_identity_perm: self.is_identity_perm,
+            pushed_predicates: self.pushed_predicates.clone(),
+            has_inexact_pushed_filter: self.has_inexact_pushed_filter,
+            dynamic_filters: self.dynamic_filters.iter().map(Arc::clone).collect(),
+            limit: self.limit,
+            output_partitions: self.output_partitions,
+            total_rows: self.total_rows,
+            total_bytes: self.total_bytes,
+            cached_files: self.cached_files.as_ref().map(Arc::clone),
+            config: self.config.clone(),
+            vortex_session: self.vortex_session.clone(),
+            cache: Arc::clone(&self.cache),
+            shared_state: Arc::new(OnceCell::new()),
+            metrics,
+            global_counters,
+        }
+    }
+
+    async fn init_shared_state(&self) -> DFResult<SharedScanState> {
+        let dyn_field_ids = extract_dynamic_field_ids(
+            &self.dynamic_filters,
+            &self.projection,
+            self.table_schema.as_ref(),
+        );
+
+        let combined_filter = match self.pushed_predicates.len() {
+            0 => None,
+            1 => self.pushed_predicates.first().cloned(),
+            _ => Some(PredicateExpr::And(self.pushed_predicates.clone())),
+        };
+        let proj_ids: Vec<FieldId> = self.projection.iter().copied().map(FieldId).collect();
+        let proj_mask = ColMask::from_indices(proj_ids);
+        let blueprint = Arc::new(Blueprint::compile(
+            combined_filter.as_ref(),
+            proj_mask,
+            Vec::new(),
+            RowSpace::Dense,
+        ));
+
+        let mut open_cols = blueprint.masks.total_cols.clone();
+        if !dyn_field_ids.is_empty()
+            && let Some(existing) = open_cols.indices()
+        {
+            let mut merged = existing.to_vec();
+            merged.extend_from_slice(&dyn_field_ids);
+            open_cols = ColMask::from_indices(merged);
+        }
+
+        let scheduler = Arc::new(IoScheduler::new(
+            self.config.io_limits,
+            self.config.build_budget(),
+        ));
+        let coalesce = self.config.effective_coalesce(&self.storage);
+        let (io_driver, obj_specs) = register_storage_objects(&self.storage, &scheduler, coalesce)
+            .map_err(vortex_to_df_err)?;
+        let pump = SharedIoPump::new(Arc::clone(&scheduler), io_driver, self.config.io_pump_mode);
+
+        let is_cloud_coalesced = coalesce.is_some_and(|c| c.distance >= 512 * 1024);
+
+        let open_futs = obj_specs
+            .iter()
+            .enumerate()
+            .map(|(file_idx, &(obj_id, file_len))| {
+                let sched = Arc::clone(&scheduler);
+                let pmp = Arc::clone(&pump);
+                let sess = self.vortex_session.clone();
+                let bp = Arc::clone(&blueprint);
+                let cols_for_open = open_cols.clone();
+                let dyn_cols = dyn_field_ids.clone();
+                let cfg_morsel = self.config.target_morsel_rows;
+                let fmt = self.format;
+                let cached_item = self
+                    .cached_files
+                    .as_ref()
+                    .and_then(|arr| arr.get(file_idx).cloned());
+                async move {
+                    let io_scope = sched.scope();
+                    let mut io_session = sched.session(&io_scope);
+                    let mut io_cx = IoCx::new(&sched, &mut io_session, Some(&io_scope));
+                    match fmt {
+                        ScandalFormat::Parquet => {
+                            let len = file_len.unwrap_or(0);
+                            let mut builder = ParquetPlanBuilder::new(sess.clone(), obj_id);
+                            if let Some(rows) = cfg_morsel {
+                                builder = builder.with_target_morsel_rows(Some(rows));
+                            } else if is_cloud_coalesced {
+                                builder = builder.with_target_morsel_rows(None);
+                            }
+                            if let Some(CachedFileMetadata::Parquet {
+                                metadata,
+                                schema_map,
+                            }) = cached_item
+                            {
+                                drive_with_pump(
+                                    build_parquet_from_cached(
+                                        builder,
+                                        obj_id,
+                                        len,
+                                        metadata,
+                                        schema_map,
+                                        &bp.conjuncts,
+                                        &sess,
+                                        &mut io_cx,
+                                    ),
+                                    &pmp,
+                                )
+                                .await
+                                .map_err(vortex_to_df_err)
+                            } else {
+                                drive_with_pump(
+                                    builder.open_pruned(
+                                        len,
+                                        &cols_for_open,
+                                        &bp.conjuncts,
+                                        &mut io_cx,
+                                    ),
+                                    &pmp,
+                                )
+                                .await
+                                .map_err(vortex_to_df_err)
+                            }
+                        }
+                        ScandalFormat::Vortex => {
+                            let target_rows = match cfg_morsel {
+                                Some(rows) => Some(rows),
+                                None if is_cloud_coalesced => None,
+                                None => Some(DEFAULT_VORTEX_MORSEL_ROWS),
+                            };
+                            if let Some(CachedFileMetadata::Vortex {
+                                footer,
+                                zone_segments,
+                            }) = cached_item
+                            {
+                                drive_with_pump(
+                                    build_vortex_from_cached(
+                                        &footer,
+                                        &zone_segments,
+                                        obj_id,
+                                        &sess,
+                                        &bp.conjuncts,
+                                        &dyn_cols,
+                                        target_rows,
+                                        &mut io_cx,
+                                    ),
+                                    &pmp,
+                                )
+                                .await
+                                .map_err(vortex_to_df_err)
+                            } else {
+                                let builder = VortexPlanBuilder::new(sess.clone(), obj_id)
+                                    .with_target_morsel_rows(target_rows);
+                                let (footer, static_plan) = drive_with_pump(
+                                    builder.open_pruned_sans_io(
+                                        file_len,
+                                        &bp.conjuncts,
+                                        &mut io_cx,
+                                    ),
+                                    &pmp,
+                                )
+                                .await
+                                .map_err(vortex_to_df_err)?;
+
+                                if dyn_cols.is_empty() || static_plan.row_count() == 0 {
+                                    return Ok(static_plan);
+                                }
+
+                                drive_with_pump(
+                                    wrap_vortex_dynamic_zones(
+                                        &footer,
+                                        &FxHashMap::default(),
+                                        obj_id,
+                                        &sess,
+                                        &bp.conjuncts,
+                                        &dyn_cols,
+                                        target_rows,
+                                        &mut io_cx,
+                                    ),
+                                    &pmp,
+                                )
+                                .await
+                                .map_err(vortex_to_df_err)
+                            }
+                        }
+                    }
+                }
+            });
+
+        let all_file_plans = try_join_all(open_futs).await?;
+        let fallback_dtype = all_file_plans
+            .first()
+            .and_then(|p| infer_plan_dtype(p).ok())
+            .unwrap_or_else(|| {
+                self.vortex_session
+                    .arrow()
+                    .from_arrow_schema(self.table_schema.as_ref())
+                    .unwrap_or(DType::Null)
+            });
+        let mut live_file_plans: Vec<Arc<Plan>> = all_file_plans
+            .into_iter()
+            .filter(|p| p.row_count() > 0)
+            .collect();
+        let root_plan = if live_file_plans.is_empty() {
+            Arc::new(Plan::Leaf(Arc::new(EmptyVortexLeaf {
+                dtype: fallback_dtype,
+            })))
+        } else if live_file_plans.len() == 1
+            && let Some(only) = live_file_plans.pop()
+        {
+            only
+        } else {
+            let total_plan_rows: u64 = live_file_plans.iter().map(|p| p.row_count()).sum();
+            let dtype = live_file_plans
+                .first()
+                .and_then(|p| infer_plan_dtype(p).ok())
+                .unwrap_or(fallback_dtype);
+            Arc::new(Plan::Concat {
+                row_count: total_plan_rows,
+                row_space: RowSpace::Dense,
+                dtype,
+                children: live_file_plans,
+            })
+        };
+
+        let announce_scope = if is_cloud_coalesced && self.limit.is_none() {
+            let scope = scheduler.scope();
+            let mut announce_session = scheduler.session(&scope);
+            let _ = match self.format {
+                ScandalFormat::Vortex => VortexPlanBuilder::announce_plan_reads(
+                    &root_plan,
+                    &open_cols,
+                    &scheduler,
+                    &mut announce_session,
+                    &scope,
+                ),
+                ScandalFormat::Parquet => announce_generic_plan_reads(
+                    &root_plan,
+                    &open_cols,
+                    &scheduler,
+                    &mut announce_session,
+                    &scope,
+                ),
+            };
+            Some(scope)
+        } else {
+            None
+        };
+
+        let mut scan = Scan::open_with_scheduler(
+            root_plan,
+            blueprint,
+            Arc::clone(&scheduler),
+            OrderMode::Unordered,
+        );
+        if let Some(lim) = self.limit {
+            scan = scan.with_row_limit(u64::try_from(lim).unwrap_or(u64::MAX));
+        }
+        let scan = Arc::new(scan);
+
+        let hook = if self.dynamic_filters.is_empty() {
+            None
+        } else {
+            let raw_dyn: Vec<Arc<dyn PhysicalExpr>> =
+                self.dynamic_filters.iter().map(Arc::clone).collect();
+            let proj_arc: Arc<[usize]> = Arc::from(self.projection.as_slice());
+            let h = build_dynamic_filter_hook(raw_dyn, proj_arc, Arc::clone(&self.table_schema));
+            h(scan.runtime_filter());
+            Some(h)
+        };
+
+        Ok(SharedScanState {
+            scan,
+            pump,
+            hook,
+            _announce_scope: announce_scope,
+        })
+    }
+}
+
+impl DisplayAs for ScandalExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "ScandalExec: format={:?}, files={}, partitions={}, projection=[",
+            self.format,
+            self.storage.num_files(),
+            self.output_partitions,
+        )?;
+        for (i, &col_idx) in self.projection.iter().enumerate() {
+            if i > 0 {
+                write!(f, ", ")?;
+            }
+            if let Some(field) = self.table_schema.fields().get(col_idx) {
+                write!(f, "{}", field.name())?;
+            } else {
+                write!(f, "{col_idx}")?;
+            }
+        }
+        write!(f, "]")?;
+        if !self.pushed_predicates.is_empty() {
+            write!(f, ", filters={}", self.pushed_predicates.len())?;
+        }
+        if !self.dynamic_filters.is_empty() {
+            write!(f, ", dynamic_filters={}", self.dynamic_filters.len())?;
+        }
+        if let Some(lim) = self.limit {
+            write!(f, ", fetch={lim}")?;
+        }
+        Ok(())
+    }
+}
+
+impl ExecutionPlan for ScandalExec {
+    fn name(&self) -> &'static str {
+        "ScandalExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.cache
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        Vec::new()
+    }
+
+    fn apply_expressions(
+        &self,
+        f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DFResult<TreeNodeRecursion>,
+    ) -> DFResult<TreeNodeRecursion> {
+        apply_expression_roots(&self.dynamic_filters, f)
+    }
+
+    fn replace_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+        _options: ReplaceChildrenOptions,
+    ) -> DFResult<Arc<dyn ExecutionPlan>> {
+        if !children.is_empty() {
+            return Err(DataFusionError::Internal(
+                "ScandalExec is a leaf ExecutionPlan and accepts 0 children".to_string(),
+            ));
+        }
+        Ok(self)
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> DFResult<Arc<dyn ExecutionPlan>> {
+        self.replace_children(
+            children,
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )
+    }
+
+    fn reset_state(self: Arc<Self>) -> DFResult<Arc<dyn ExecutionPlan>> {
+        Ok(Arc::new(self.fresh_clone()))
+    }
+
+    fn repartitioned(
+        &self,
+        target_partitions: usize,
+        _config: &ConfigOptions,
+    ) -> DFResult<Option<Arc<dyn ExecutionPlan>>> {
+        let next_p = target_partitions.max(1);
+        if next_p == self.output_partitions {
+            return Ok(None);
+        }
+        let mut copy = self.fresh_clone();
+        copy.output_partitions = next_p;
+        copy.cache = Arc::new(build_plan_properties(&copy.projected_schema, next_p));
+        Ok(Some(Arc::new(copy)))
+    }
+
+    fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
+        if limit.is_some() && (self.has_inexact_pushed_filter || !self.dynamic_filters.is_empty()) {
+            return None;
+        }
+        let mut copy = self.fresh_clone();
+        copy.limit = limit;
+        Some(Arc::new(copy))
+    }
+
+    fn fetch(&self) -> Option<usize> {
+        self.limit
+    }
+
+    fn gather_filters_for_pushdown(
+        &self,
+        _phase: FilterPushdownPhase,
+        parent_filters: Vec<Arc<dyn PhysicalExpr>>,
+        _config: &ConfigOptions,
+    ) -> DFResult<FilterDescription> {
+        Ok(FilterDescription::all_unsupported(&parent_filters, &[]))
+    }
+
+    fn handle_child_pushdown_result(
+        &self,
+        _phase: FilterPushdownPhase,
+        child_pushdown_result: ChildPushdownResult,
+        _config: &ConfigOptions,
+    ) -> DFResult<FilterPushdownPropagation<Arc<dyn ExecutionPlan>>> {
+        if child_pushdown_result.parent_filters.is_empty() {
+            return Ok(FilterPushdownPropagation::if_all(child_pushdown_result));
+        }
+
+        let mut updated = self.fresh_clone();
+        let mut changed = false;
+        let mut results = Vec::with_capacity(child_pushdown_result.parent_filters.len());
+
+        for item in child_pushdown_result.parent_filters {
+            let expr = item.filter;
+            if contains_dynamic_filter(&expr) {
+                if updated.limit.is_none()
+                    && remap_physical_expr_to_table(
+                        &expr,
+                        &updated.projection,
+                        updated.table_schema.as_ref(),
+                    )
+                    .is_some()
+                {
+                    updated.dynamic_filters.push(expr);
+                    changed = true;
+                }
+                results.push(PushedDown::No);
+                continue;
+            }
+
+            match translate_physical_expr(
+                &expr,
+                &updated.projection,
+                updated.table_schema.as_ref(),
+                &updated.vortex_session,
+            ) {
+                TranslatedFilter::Exact(pred) => {
+                    updated.pushed_predicates.push(pred);
+                    changed = true;
+                    results.push(PushedDown::Yes);
+                }
+                TranslatedFilter::Inexact(pred) if updated.limit.is_none() => {
+                    updated.pushed_predicates.push(pred);
+                    updated.has_inexact_pushed_filter = true;
+                    changed = true;
+                    results.push(PushedDown::No);
+                }
+                TranslatedFilter::Inexact(_) | TranslatedFilter::Unsupported => {
+                    results.push(PushedDown::No);
+                }
+            }
+        }
+
+        let mut prop = FilterPushdownPropagation::with_parent_pushdown_result(results);
+        if changed {
+            prop = prop.with_updated_node(Arc::new(updated) as Arc<dyn ExecutionPlan>);
+        }
+        Ok(prop)
+    }
+
+    fn statistics_from_inputs(
+        &self,
+        _input_stats: &[Arc<Statistics>],
+        args: &StatisticsArgs,
+    ) -> DFResult<Arc<Statistics>> {
+        if let Some(p) = args.partition() {
+            if p >= self.output_partitions {
+                return Err(DataFusionError::Internal(format!(
+                    "Partition index {p} out of bounds for {} partitions",
+                    self.output_partitions
+                )));
+            }
+            if self.output_partitions > 1 {
+                return Ok(Arc::new(Statistics::new_unknown(&self.projected_schema)));
+            }
+        }
+
+        let total_cols = self.table_schema.fields().len().max(1);
+        let proj_cols = self.projection.len();
+        let proj_bytes = if proj_cols == 0 {
+            0
+        } else {
+            (u128::from(self.total_bytes) * (proj_cols as u128)) / (total_cols as u128)
+        };
+
+        let mut stats = Statistics {
+            num_rows: Precision::Exact(usize::try_from(self.total_rows).unwrap_or(usize::MAX)),
+            total_byte_size: Precision::Exact(usize::try_from(proj_bytes).unwrap_or(usize::MAX)),
+            column_statistics: vec![
+                ColumnStatistics::new_unknown();
+                self.projected_schema.fields().len()
+            ],
+        };
+
+        if !self.pushed_predicates.is_empty() || !self.dynamic_filters.is_empty() {
+            stats = stats.to_inexact();
+        }
+        if self.limit.is_some() {
+            stats = stats.with_fetch(self.limit, 0, 1)?;
+        }
+        Ok(Arc::new(stats))
+    }
+
+    fn metrics(&self) -> Option<MetricsSet> {
+        if let Some(state) = self.shared_state.get() {
+            self.global_counters
+                .sync_from(&state.scan.telemetry(), &state.pump.metrics());
+        }
+        Some(self.metrics.clone_inner())
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        _context: Arc<TaskContext>,
+    ) -> DFResult<SendableRecordBatchStream> {
+        if partition >= self.output_partitions {
+            return Err(DataFusionError::Internal(format!(
+                "Partition {partition} out of range for ScandalExec with {} partitions",
+                self.output_partitions
+            )));
+        }
+
+        let exec_clone = Self {
+            format: self.format,
+            storage: self.storage.clone(),
+            table_schema: Arc::clone(&self.table_schema),
+            projected_schema: Arc::clone(&self.projected_schema),
+            projection: self.projection.clone(),
+            col_perm: Arc::clone(&self.col_perm),
+            is_identity_perm: self.is_identity_perm,
+            pushed_predicates: self.pushed_predicates.clone(),
+            has_inexact_pushed_filter: self.has_inexact_pushed_filter,
+            dynamic_filters: self.dynamic_filters.iter().map(Arc::clone).collect(),
+            limit: self.limit,
+            output_partitions: self.output_partitions,
+            total_rows: self.total_rows,
+            total_bytes: self.total_bytes,
+            cached_files: self.cached_files.as_ref().map(Arc::clone),
+            config: self.config.clone(),
+            vortex_session: self.vortex_session.clone(),
+            cache: Arc::clone(&self.cache),
+            shared_state: Arc::clone(&self.shared_state),
+            metrics: self.metrics.clone(),
+            global_counters: Arc::clone(&self.global_counters),
+        };
+
+        let out_schema = Arc::clone(&self.projected_schema);
+        let baseline = BaselineMetrics::new(&self.metrics, partition);
+        let counters = Arc::clone(&self.global_counters);
+
+        let stream_fut = async move {
+            let state = exec_clone
+                .shared_state
+                .get_or_try_init(|| exec_clone.init_shared_state())
+                .await?;
+            let mut ps = PartitionStream::new(Arc::clone(&state.scan), Arc::clone(&state.pump));
+            if exec_clone.is_identity_perm && !exec_clone.projected_schema.fields().is_empty() {
+                ps = ps.with_schema(Arc::clone(&exec_clone.projected_schema));
+            }
+            if let Some(ref hook) = state.hook {
+                ps = ps.with_on_poll_hook(Arc::clone(hook));
+            }
+            Ok::<ScandalDfPartitionStream, DataFusionError>(ScandalDfPartitionStream {
+                inner: ps,
+                projected_schema: Arc::clone(&exec_clone.projected_schema),
+                col_perm: Arc::clone(&exec_clone.col_perm),
+                is_identity_perm: exec_clone.is_identity_perm,
+                baseline,
+                counters,
+                done: false,
+            })
+        };
+
+        let flattened = futures::stream::once(stream_fut).try_flatten();
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            out_schema, flattened,
+        )))
+    }
+}
+
+struct ScandalDfPartitionStream {
+    inner: PartitionStream,
+    projected_schema: SchemaRef,
+    col_perm: Arc<[usize]>,
+    is_identity_perm: bool,
+    baseline: BaselineMetrics,
+    counters: Arc<GlobalScanCounters>,
+    done: bool,
+}
+
+impl Stream for ScandalDfPartitionStream {
+    type Item = DFResult<RecordBatch>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = &mut *self;
+        if this.done {
+            return Poll::Ready(None);
+        }
+        match Pin::new(&mut this.inner).poll_next(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(None) => {
+                this.done = true;
+                this.counters
+                    .sync_from(&this.inner.telemetry(), &this.inner.pump_metrics());
+                this.baseline.done();
+                Poll::Ready(None)
+            }
+            Poll::Ready(Some(Err(err))) => {
+                this.done = true;
+                this.counters
+                    .sync_from(&this.inner.telemetry(), &this.inner.pump_metrics());
+                Poll::Ready(Some(Err(vortex_to_df_err(err))))
+            }
+            Poll::Ready(Some(Ok(batch))) => {
+                let reconciled = reconcile_batch(
+                    batch,
+                    &this.projected_schema,
+                    &this.col_perm,
+                    this.is_identity_perm,
+                );
+                if let Ok(ref rb) = reconciled {
+                    this.baseline.output_rows().add(rb.num_rows());
+                }
+                Poll::Ready(Some(reconciled))
+            }
+        }
+    }
+}
+
+impl RecordBatchStream for ScandalDfPartitionStream {
+    fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.projected_schema)
+    }
+}
+
+impl Drop for ScandalDfPartitionStream {
+    fn drop(&mut self) {
+        self.counters
+            .sync_from(&self.inner.telemetry(), &self.inner.pump_metrics());
+    }
+}
+
+async fn build_parquet_from_cached(
+    builder: ParquetPlanBuilder,
+    object_id: ObjectId,
+    file_len: u64,
+    metadata: Arc<parquet::file::metadata::ParquetMetaData>,
+    schema_map: ParquetSchemaMap,
+    conjuncts: &[CompiledConjunct],
+    session: &VortexSession,
+    io: &mut IoCx<'_>,
+) -> VortexResult<Arc<Plan>> {
+    let tier1_rgs =
+        ParquetStatsExtractor::prune_row_groups(&metadata, &schema_map, conjuncts, session)?;
+    if tier1_rgs.is_empty() {
+        return builder
+            .with_file_len(file_len)
+            .with_surviving_row_groups(Vec::new())
+            .build_with_schema_map(metadata, schema_map);
+    }
+    let bloom_store = ParquetBloomStore::new(object_id, Arc::clone(&metadata));
+    let surviving_rgs = bloom_store
+        .prune_row_groups(&tier1_rgs, conjuncts, &schema_map, io)
+        .await?;
+    builder
+        .with_file_len(file_len)
+        .with_surviving_row_groups(surviving_rgs)
+        .with_conjuncts(conjuncts.to_vec())
+        .build_pruned_with_schema_map(metadata, schema_map, io)
+        .await
+}
+
+async fn build_vortex_from_cached(
+    footer: &Footer,
+    zone_segments: &FxHashMap<u32, BufferHandle>,
+    object_id: ObjectId,
+    session: &VortexSession,
+    conjuncts: &[CompiledConjunct],
+    dyn_cols: &[FieldId],
+    target_morsel_rows: Option<u64>,
+    io: &mut IoCx<'_>,
+) -> VortexResult<Arc<Plan>> {
+    if !dyn_cols.is_empty() {
+        return wrap_vortex_dynamic_zones(
+            footer,
+            zone_segments,
+            object_id,
+            session,
+            conjuncts,
+            dyn_cols,
+            target_morsel_rows,
+            io,
+        )
+        .await;
+    }
+
+    let root = footer.layout();
+    let full_rows = root.row_count();
+    let surviving_windows = if conjuncts.is_empty() {
+        vec![0..full_rows]
+    } else {
+        VortexZonePruner::prune_windows(footer, conjuncts, zone_segments, object_id, session, io)
+            .await?
+    };
+
+    if surviving_windows.is_empty() {
+        return Ok(Arc::new(Plan::Leaf(Arc::new(EmptyVortexLeaf {
+            dtype: root.dtype().clone(),
+        }))));
+    }
+
+    let registry = VortexLowererRegistry::with_builtins();
+    let shared_state = Arc::new(VortexSharedState::new());
+    let segments: Arc<dyn SegmentSource> = Arc::new(UnreachableVortexSegSource);
+    let next_share_id = Arc::new(AtomicU64::new(1));
+    let base_cx = VortexLowerCx::new(
+        &registry,
+        segments,
+        Arc::clone(footer.segment_map()),
+        session,
+        object_id,
+        next_share_id,
+    )
+    .with_target_morsel_rows(target_morsel_rows)
+    .with_window_and_state(None, shared_state);
+
+    if surviving_windows.len() == 1 && surviving_windows[0] == (0..full_rows) {
+        let data_plan = registry.lower(root, &base_cx)?;
+        if conjuncts.is_empty() {
+            return Ok(Arc::new(Plan::Zoned {
+                data: data_plan,
+                zones: Arc::new(VortexFileZoneSource::new(
+                    full_rows,
+                    footer.statistics().cloned().map(Arc::new),
+                    root.dtype().clone(),
+                )),
+            }));
+        }
+        return Ok(data_plan);
+    }
+
+    let raw_surv_rows: u64 = surviving_windows
+        .iter()
+        .map(|w| w.end.saturating_sub(w.start))
+        .sum();
+    let mut morsel_windows = Vec::new();
+    for win in surviving_windows {
+        if let Some(target) = target_morsel_rows
+            && target > 0
+            && raw_surv_rows > 65_536
+        {
+            let mut pos = win.start;
+            while pos < win.end {
+                let next = (pos + target).min(win.end);
+                morsel_windows.push(pos..next);
+                pos = next;
+            }
+        } else {
+            morsel_windows.push(win);
+        }
+    }
+
+    let mut children = Vec::with_capacity(morsel_windows.len());
+    let mut total_surv_rows = 0_u64;
+    for win in morsel_windows {
+        total_surv_rows = total_surv_rows.saturating_add(win.end.saturating_sub(win.start));
+        children.push(base_cx.with_row_window(Some(win)).lower(root)?);
+    }
+    if children.len() == 1
+        && let Some(only) = children.pop()
+    {
+        return Ok(only);
+    }
+    Ok(Arc::new(Plan::Concat {
+        row_count: total_surv_rows,
+        row_space: RowSpace::Dense,
+        dtype: root.dtype().clone(),
+        children,
+    }))
+}
+
+fn reconcile_batch(
+    batch: RecordBatch,
+    projected_schema: &SchemaRef,
+    col_perm: &[usize],
+    is_identity_perm: bool,
+) -> DFResult<RecordBatch> {
+    let target_fields = projected_schema.fields();
+    if target_fields.is_empty() {
+        return RecordBatch::try_new_with_options(
+            Arc::clone(projected_schema),
+            Vec::new(),
+            &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+        )
+        .map_err(DataFusionError::from);
+    }
+
+    if is_identity_perm {
+        if batch.num_columns() != target_fields.len() {
+            return Err(DataFusionError::Internal(format!(
+                "ScandalExec column count mismatch: batch has {} columns, projected schema has {}",
+                batch.num_columns(),
+                target_fields.len()
+            )));
+        }
+        let mut needs_rebuild = false;
+        for (i, field) in target_fields.iter().enumerate() {
+            if batch.column(i).data_type() != field.data_type() {
+                needs_rebuild = true;
+                break;
+            }
+        }
+        if !needs_rebuild && batch.schema().as_ref() == projected_schema.as_ref() {
+            return Ok(batch);
+        }
+    }
+
+    let mut cols: Vec<ArrowArrayRef> = Vec::with_capacity(target_fields.len());
+    for (i, field) in target_fields.iter().enumerate() {
+        let &src_idx = col_perm.get(i).ok_or_else(|| {
+            DataFusionError::Internal(format!("Missing column permutation entry for slot {i}"))
+        })?;
+        if src_idx >= batch.num_columns() {
+            return Err(DataFusionError::Internal(format!(
+                "Column permutation index {src_idx} out of bounds for batch with {} columns",
+                batch.num_columns()
+            )));
+        }
+        let col = batch.column(src_idx);
+        if col.data_type() == field.data_type() {
+            cols.push(Arc::clone(col));
+        } else {
+            let casted =
+                arrow_cast::cast(col.as_ref(), field.data_type()).map_err(DataFusionError::from)?;
+            cols.push(casted);
+        }
+    }
+    RecordBatch::try_new(Arc::clone(projected_schema), cols).map_err(DataFusionError::from)
+}
+
+fn build_plan_properties(schema: &SchemaRef, partitions: usize) -> PlanProperties {
+    PlanProperties::new(
+        EquivalenceProperties::new(Arc::clone(schema)),
+        Partitioning::UnknownPartitioning(partitions.max(1)),
+        EmissionType::Incremental,
+        Boundedness::Bounded,
+    )
+}
+
+fn infer_plan_dtype(plan: &Plan) -> VortexResult<DType> {
+    match plan {
+        Plan::Leaf(l) => Ok(l.dtype().clone()),
+        Plan::Struct { fields, .. } => Ok(fields.dtype().clone()),
+        Plan::Concat { dtype, .. } => Ok(dtype.clone()),
+        Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => infer_plan_dtype(data),
+        Plan::Dict { values, .. } => infer_plan_dtype(values),
+        Plan::Nested(node) => Ok(node.dtype().clone()),
+        Plan::Lazy(_) => Err(vortex_err!("Plan::Lazy has no synchronous DType")),
+    }
+}
+
+fn announce_generic_plan_reads(
+    plan: &Plan,
+    cols: &ColMask,
+    scheduler: &IoScheduler,
+    session: &mut scandal::io::IoSession,
+    scope: &IoScope,
+) -> VortexResult<usize> {
+    let mut reqs = Vec::new();
+    collect_generic_plan_targets(plan, cols, &mut reqs)?;
+    if reqs.is_empty() {
+        return Ok(0);
+    }
+    let mut seen = FxHashSet::default();
+    let mut staged = 0usize;
+    for req in reqs {
+        if seen.insert(req.target) {
+            let _ = session.submit(req.target, IoIntent::Announce);
+            staged += 1;
+        }
+    }
+    scheduler.flush(session, Some(scope));
+    Ok(staged)
+}
+
+fn collect_generic_plan_targets(
+    plan: &Plan,
+    cols: &ColMask,
+    out: &mut Vec<IoRequest>,
+) -> VortexResult<()> {
+    match plan {
+        Plan::Leaf(leaf) => {
+            let n = leaf.row_count();
+            if n > 0 {
+                leaf.reads(&RowSet::from_range(0..n), out);
+            }
+            Ok(())
+        }
+        Plan::Dict { codes, values, .. } => {
+            collect_generic_plan_targets(values, &ColMask::all(), out)?;
+            collect_generic_plan_targets(codes, &ColMask::all(), out)
+        }
+        Plan::Struct { fields, .. } => {
+            for (_fid, child) in fields.fields(cols)? {
+                collect_generic_plan_targets(&child, &ColMask::all(), out)?;
+            }
+            Ok(())
+        }
+        Plan::Concat { children, .. } => {
+            for child in children {
+                collect_generic_plan_targets(child, cols, out)?;
+            }
+            Ok(())
+        }
+        Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => {
+            collect_generic_plan_targets(data, cols, out)
+        }
+        Plan::Nested(_) | Plan::Lazy(_) => Ok(()),
+    }
+}
+
+#[derive(Debug)]
+struct UnreachableVortexSegSource;
+
+impl SegmentSource for UnreachableVortexSegSource {
+    fn request(&self, id: SegmentId) -> SegmentFuture {
+        Box::pin(async move { vortex_error::vortex_bail!("Unreachable SegmentSource for {id:?}") })
+    }
+}
+
+#[derive(Debug)]
+struct EmptyVortexLeaf {
+    dtype: DType,
+}
+
+impl LeafNode for EmptyVortexLeaf {
+    fn row_count(&self) -> u64 {
+        0
+    }
+
+    fn dtype(&self) -> &DType {
+        &self.dtype
+    }
+
+    fn seekable_granularity(&self) -> SeekGranularity {
+        SeekGranularity::Row
+    }
+
+    fn reads(&self, _rows: &RowSet, _out: &mut Vec<IoRequest>) {}
+
+    fn decode(
+        &self,
+        _rows: &RowSet,
+        _bufs: &ReadBuffers,
+        _cx: &mut scandal::plan::EvalCx<'_>,
+    ) -> VortexResult<vortex_array::ArrayRef> {
+        vortex_array::Canonical::try_empty(&self.dtype).map(vortex_array::IntoArray::into_array)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct VortexWindowZoneStats {
+    bounds: ZoneBounds,
+    cols: Arc<FxHashMap<FieldId, Arc<[(Option<Scalar>, Option<Scalar>)]>>>,
+}
+
+impl ZoneSource for VortexWindowZoneStats {
+    fn zone_bounds(&self) -> ZoneBounds {
+        self.bounds.clone()
+    }
+
+    fn eval_stat_expr(
+        &self,
+        _expr: &StatExpr,
+        _io: &mut IoCx<'_>,
+    ) -> BoxFuture<'_, VortexResult<ZoneMask>> {
+        let n = self.bounds.len();
+        Box::pin(async move {
+            Ok(ZoneMask {
+                live: vec![true; n],
+            })
+        })
+    }
+
+    fn eval_aggregate(
+        &self,
+        agg: &AggSpec,
+        live_zones: &ZoneMask,
+        _io: &mut IoCx<'_>,
+    ) -> BoxFuture<'_, VortexResult<Vec<Summary>>> {
+        let agg = *agg;
+        let live_flags = live_zones.live.clone();
+        let bounds = self.bounds.clone();
+        let col_bounds = agg.column.and_then(|c| self.cols.get(&c).cloned());
+        Box::pin(async move {
+            let n = bounds.len();
+            let mut out = Vec::with_capacity(n);
+            for z in 0..n {
+                if !live_flags.get(z).copied().unwrap_or(false) {
+                    out.push(Summary::ExactCount(0));
+                    continue;
+                }
+                let zone_rows = bounds.range(z).map_or(0, |r| r.end.saturating_sub(r.start));
+                let summary = match (agg.op, &col_bounds) {
+                    (AggOp::Count, _) if agg.column.is_none() => Summary::ExactCount(zone_rows),
+                    (AggOp::Min, Some(pairs)) => pairs
+                        .get(z)
+                        .and_then(|(lo, _)| lo.clone())
+                        .map_or(Summary::Fallback, Summary::Scalar),
+                    (AggOp::Max, Some(pairs)) => pairs
+                        .get(z)
+                        .and_then(|(_, hi)| hi.clone())
+                        .map_or(Summary::Fallback, Summary::Scalar),
+                    _ => Summary::Fallback,
+                };
+                out.push(summary);
+            }
+            Ok(out)
+        })
+    }
+}
+
+#[expect(clippy::too_many_arguments)]
+async fn wrap_vortex_dynamic_zones(
+    footer: &Footer,
+    preloaded_zones: &FxHashMap<u32, BufferHandle>,
+    object_id: ObjectId,
+    session: &VortexSession,
+    conjuncts: &[CompiledConjunct],
+    dyn_cols: &[FieldId],
+    target_morsel_rows: Option<u64>,
+    io: &mut IoCx<'_>,
+) -> VortexResult<Arc<Plan>> {
+    let root = footer.layout();
+    let full_rows = root.row_count();
+    let surviving_windows = if conjuncts.is_empty() {
+        vec![0..full_rows]
+    } else {
+        VortexZonePruner::prune_windows(footer, conjuncts, preloaded_zones, object_id, session, io)
+            .await?
+    };
+
+    if surviving_windows.is_empty() {
+        return Ok(Arc::new(Plan::Leaf(Arc::new(EmptyVortexLeaf {
+            dtype: root.dtype().clone(),
+        }))));
+    }
+
+    let mut finest_zone_len: Option<u64> = None;
+    let mut decoded_cols: Vec<(FieldId, u64, Vec<(Option<Scalar>, Option<Scalar>)>)> = Vec::new();
+
+    for &col in dyn_cols {
+        let Some(field_layout) = (if root.dtype().is_struct() {
+            root.slot(col.0 + 1)?
+        } else if col.0 == 0 {
+            Some(Arc::clone(root))
+        } else {
+            None
+        }) else {
+            continue;
+        };
+        let Some(zl) = field_layout
+            .as_opt::<Zoned>()
+            .map(|z| u64::try_from(z.zone_len()).unwrap_or(0))
+            .filter(|&zl| zl > 0)
+        else {
+            continue;
+        };
+        let Some(stats_layout) = field_layout.slot(1)? else {
+            continue;
+        };
+        let Some(flat) = stats_layout.as_opt::<Flat>() else {
+            continue;
+        };
+        let seg_ids = stats_layout.segment_ids();
+        let Some(&seg_id) = seg_ids.first() else {
+            continue;
+        };
+        let raw_seg_id = *seg_id;
+        let seg_idx = usize::try_from(raw_seg_id).unwrap_or(usize::MAX);
+        let Some(spec) = footer.segment_map().get(seg_idx) else {
+            continue;
+        };
+        let nzones = usize::try_from(stats_layout.row_count()).unwrap_or(0);
+        if nzones == 0 {
+            continue;
+        }
+        let handle = match preloaded_zones.get(&raw_seg_id) {
+            Some(cached) => cached.clone(),
+            None => {
+                fetch_single_io_target(
+                    io,
+                    ReadTarget {
+                        object: object_id,
+                        read: ByteRead::Range {
+                            offset: spec.offset,
+                            len: spec.length,
+                            alignment: spec.alignment,
+                        },
+                    },
+                )
+                .await?
+            }
+        };
+        let parts = match flat.array_tree() {
+            Some(tree) => SerializedArray::from_flatbuffer_and_segment(tree.clone(), handle)?,
+            None => SerializedArray::try_from(handle)?,
+        };
+        let arr = parts.decode(stats_layout.dtype(), nzones, flat.array_ctx(), session)?;
+        let mut ctx = session.create_execution_ctx();
+        let st = arr.execute::<StructArray>(&mut ctx)?;
+
+        let min_c = canon_stat_field(&st, Stat::Min, &mut ctx)?;
+        let max_c = canon_stat_field(&st, Stat::Max, &mut ctx)?;
+        let min_trunc_c = canon_named_field(&st, MIN_IS_TRUNCATED, &mut ctx)?;
+        let max_trunc_c = canon_named_field(&st, MAX_IS_TRUNCATED, &mut ctx)?;
+
+        let mut bounds_vec = Vec::with_capacity(nzones);
+        for z in 0..nzones {
+            let min_trunc = min_trunc_c
+                .as_ref()
+                .and_then(|c| c.execute_scalar(z, &mut ctx).ok())
+                .and_then(|s| s.as_bool_opt()?.value())
+                .unwrap_or(false);
+            let max_trunc = max_trunc_c
+                .as_ref()
+                .and_then(|c| c.execute_scalar(z, &mut ctx).ok())
+                .and_then(|s| s.as_bool_opt()?.value())
+                .unwrap_or(false);
+            let lo = if min_trunc {
+                None
+            } else {
+                min_c
+                    .as_ref()
+                    .and_then(|c| c.execute_scalar(z, &mut ctx).ok())
+                    .filter(|s| !s.is_null())
+            };
+            let hi = if max_trunc {
+                None
+            } else {
+                max_c
+                    .as_ref()
+                    .and_then(|c| c.execute_scalar(z, &mut ctx).ok())
+                    .filter(|s| !s.is_null())
+            };
+            bounds_vec.push((lo, hi));
+        }
+        finest_zone_len = Some(finest_zone_len.map_or(zl, |cur| cur.min(zl)));
+        decoded_cols.push((col, zl, bounds_vec));
+    }
+
+    let registry = VortexLowererRegistry::with_builtins();
+    let shared_state = Arc::new(VortexSharedState::new());
+    let segments: Arc<dyn SegmentSource> = Arc::new(UnreachableVortexSegSource);
+    let next_share_id = Arc::new(AtomicU64::new(1));
+    let base_cx = VortexLowerCx::new(
+        &registry,
+        segments,
+        Arc::clone(footer.segment_map()),
+        session,
+        object_id,
+        next_share_id,
+    )
+    .with_target_morsel_rows(target_morsel_rows)
+    .with_window_and_state(None, shared_state);
+
+    let base_zl = finest_zone_len.unwrap_or(8_192).max(1);
+    let raw_morsel = target_morsel_rows
+        .unwrap_or(DEFAULT_VORTEX_MORSEL_ROWS)
+        .max(1);
+    let morsel_step = if raw_morsel >= base_zl {
+        (raw_morsel / base_zl).max(1).saturating_mul(base_zl)
+    } else {
+        raw_morsel
+    };
+    let mut children = Vec::new();
+    let mut total_surv_rows = 0_u64;
+
+    for surv in surviving_windows {
+        let mut pos = surv.start;
+        while pos < surv.end {
+            let morsel_end = ((pos / morsel_step) + 1)
+                .saturating_mul(morsel_step)
+                .min(surv.end);
+            let win: Range<u64> = pos..morsel_end;
+            let win_rows = morsel_end - pos;
+            total_surv_rows = total_surv_rows.saturating_add(win_rows);
+
+            let child_data = base_cx.with_row_window(Some(win)).lower(root)?;
+            if decoded_cols.is_empty() {
+                children.push(child_data);
+            } else {
+                let mut sub_ranges: Vec<Range<u64>> = Vec::new();
+                let mut per_col: FxHashMap<FieldId, Vec<(Option<Scalar>, Option<Scalar>)>> =
+                    FxHashMap::default();
+                let mut sub_pos = pos;
+                while sub_pos < morsel_end {
+                    let sub_end = ((sub_pos / base_zl) + 1)
+                        .saturating_mul(base_zl)
+                        .min(morsel_end);
+                    sub_ranges.push((sub_pos - pos)..(sub_end - pos));
+                    for &(col, col_zl, ref bounds_vec) in &decoded_cols {
+                        let start_z = usize::try_from(sub_pos / col_zl).unwrap_or(usize::MAX);
+                        let end_z = usize::try_from((sub_end - 1) / col_zl).unwrap_or(usize::MAX);
+                        let pair = union_vortex_zone_bounds(bounds_vec, start_z, end_z)
+                            .unwrap_or((None, None));
+                        per_col.entry(col).or_default().push(pair);
+                    }
+                    sub_pos = sub_end;
+                }
+                let bounds =
+                    if pos.is_multiple_of(base_zl) && win_rows > 0 && morsel_step >= base_zl {
+                        ZoneBounds::Fixed {
+                            zone_len: base_zl,
+                            row_count: win_rows,
+                        }
+                    } else {
+                        ZoneBounds::Ragged(Arc::from(sub_ranges))
+                    };
+                let mut col_map: FxHashMap<FieldId, Arc<[(Option<Scalar>, Option<Scalar>)]>> =
+                    FxHashMap::with_capacity_and_hasher(per_col.len(), Default::default());
+                for (col, vec_pairs) in per_col {
+                    col_map.insert(col, Arc::from(vec_pairs));
+                }
+                children.push(Arc::new(Plan::Zoned {
+                    data: child_data,
+                    zones: Arc::new(VortexWindowZoneStats {
+                        bounds,
+                        cols: Arc::new(col_map),
+                    }),
+                }));
+            }
+            pos = morsel_end;
+        }
+    }
+
+    if children.len() == 1
+        && let Some(only) = children.pop()
+    {
+        return Ok(only);
+    }
+    Ok(Arc::new(Plan::Concat {
+        row_count: total_surv_rows,
+        row_space: RowSpace::Dense,
+        dtype: root.dtype().clone(),
+        children,
+    }))
+}
+
+async fn fetch_single_io_target(
+    io: &mut IoCx<'_>,
+    target: ReadTarget,
+) -> VortexResult<BufferHandle> {
+    let mut b = ReadBatchBuilder::with_capacity(1);
+    b.add_fetch(target);
+    let batch = io.session_mut().submit_batch(b, Priority::Pioneer);
+    let scheduler = Arc::clone(io.scheduler());
+    scheduler.flush(io.session_mut(), None);
+    std::future::poll_fn(|cx| match batch.poll() {
+        ReadBatchStep::Ready(Ok(mut bufs)) => match bufs.pop() {
+            Some(h) => Poll::Ready(Ok(h)),
+            None => Poll::Ready(Err(vortex_err!("empty ReadBatch result"))),
+        },
+        ReadBatchStep::Ready(Err(err)) => Poll::Ready(Err(vortex_err!("{err}"))),
+        ReadBatchStep::Blocked(waiter) => {
+            if waiter.register(cx.waker().clone()) {
+                cx.waker().wake_by_ref();
+            }
+            Poll::Pending
+        }
+    })
+    .await
+}
+
+fn union_vortex_zone_bounds(
+    bounds_vec: &[(Option<Scalar>, Option<Scalar>)],
+    start_z: usize,
+    end_z: usize,
+) -> Option<(Option<Scalar>, Option<Scalar>)> {
+    if start_z > end_z || end_z >= bounds_vec.len() {
+        return None;
+    }
+    if start_z == end_z {
+        return bounds_vec.get(start_z).cloned();
+    }
+    let mut acc_lo: Option<(Scalar, DynamicValue)> = None;
+    let mut acc_hi: Option<(Scalar, DynamicValue)> = None;
+    let mut all_have_lo = true;
+    let mut all_have_hi = true;
+
+    for (lo_opt, hi_opt) in &bounds_vec[start_z..=end_z] {
+        match lo_opt
+            .as_ref()
+            .and_then(|s| DynamicValue::from_scalar(s).map(|dv| (s, dv)))
+        {
+            Some((sc, dv)) => {
+                acc_lo = Some(match acc_lo {
+                    None => (sc.clone(), dv),
+                    Some((cur_sc, cur_dv)) => {
+                        if dv.partial_cmp_value(&cur_dv) == Some(std::cmp::Ordering::Less) {
+                            (sc.clone(), dv)
+                        } else {
+                            (cur_sc, cur_dv)
+                        }
+                    }
+                });
+            }
+            None => all_have_lo = false,
+        }
+        match hi_opt
+            .as_ref()
+            .and_then(|s| DynamicValue::from_scalar(s).map(|dv| (s, dv)))
+        {
+            Some((sc, dv)) => {
+                acc_hi = Some(match acc_hi {
+                    None => (sc.clone(), dv),
+                    Some((cur_sc, cur_dv)) => {
+                        if dv.partial_cmp_value(&cur_dv) == Some(std::cmp::Ordering::Greater) {
+                            (sc.clone(), dv)
+                        } else {
+                            (cur_sc, cur_dv)
+                        }
+                    }
+                });
+            }
+            None => all_have_hi = false,
+        }
+    }
+
+    Some((
+        if all_have_lo {
+            acc_lo.map(|(s, _)| s)
+        } else {
+            None
+        },
+        if all_have_hi {
+            acc_hi.map(|(s, _)| s)
+        } else {
+            None
+        },
+    ))
+}
+
+fn canon_stat_field(
+    st: &StructArray,
+    stat: Stat,
+    ctx: &mut vortex_array::ExecutionCtx,
+) -> VortexResult<Option<vortex_array::ArrayRef>> {
+    let field = stat
+        .aggregate_fn()
+        .and_then(|f| st.unmasked_field_by_name_opt(&f.to_string()))
+        .or_else(|| st.unmasked_field_by_name_opt(stat.name()));
+    match field {
+        Some(c) => c
+            .clone()
+            .execute::<vortex_array::Canonical>(ctx)
+            .map(|can| Some(vortex_array::IntoArray::into_array(can))),
+        None => Ok(None),
+    }
+}
+
+fn canon_named_field(
+    st: &StructArray,
+    name: &str,
+    ctx: &mut vortex_array::ExecutionCtx,
+) -> VortexResult<Option<vortex_array::ArrayRef>> {
+    match st.unmasked_field_by_name_opt(name) {
+        Some(c) => c
+            .clone()
+            .execute::<vortex_array::Canonical>(ctx)
+            .map(|can| Some(vortex_array::IntoArray::into_array(can))),
+        None => Ok(None),
+    }
+}

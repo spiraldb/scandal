@@ -30,6 +30,7 @@ mod tests {
     };
     use crate::plan::{
         ColMask, EvalCx, FieldId, FieldTable, LeafNode, Plan, ReadBuffers, RowSet, RowSpace,
+        ZoneSource,
     };
 
     use super::{OrderMode, Progress, Scan};
@@ -1006,5 +1007,187 @@ mod tests {
         );
         let out_c = wc.agg_state().clone().finish();
         assert_eq!(out_c[0], Scalar::from(1_000_u64));
+    }
+
+    #[test]
+    fn zoned_wrapping_multi_child_concat_projects_chunked_dtype() {
+        use crate::plan::{AggSpec, IoCx, StatExpr, Summary, ZoneBounds, ZoneMask};
+        use futures::FutureExt;
+
+        #[derive(Debug)]
+        struct KeepAllZones {
+            len: u64,
+        }
+        impl ZoneSource for KeepAllZones {
+            fn zone_bounds(&self) -> ZoneBounds {
+                ZoneBounds::Fixed {
+                    zone_len: self.len,
+                    row_count: self.len,
+                }
+            }
+            fn eval_stat_expr(
+                &self,
+                _expr: &StatExpr,
+                _io: &mut IoCx<'_>,
+            ) -> futures::future::BoxFuture<'_, VortexResult<ZoneMask>> {
+                futures::future::ready(Ok(ZoneMask { live: vec![true] })).boxed()
+            }
+            fn eval_aggregate(
+                &self,
+                _agg: &AggSpec,
+                _zones: &ZoneMask,
+                _io: &mut IoCx<'_>,
+            ) -> futures::future::BoxFuture<'_, VortexResult<Vec<Summary>>> {
+                futures::future::ready(Ok(vec![Summary::Fallback])).boxed()
+            }
+        }
+
+        #[derive(Debug)]
+        struct TwoColTable {
+            dtype: DType,
+            c0: Arc<Plan>,
+            c1: Arc<Plan>,
+        }
+        impl FieldTable for TwoColTable {
+            fn dtype(&self) -> &DType {
+                &self.dtype
+            }
+            fn fields(&self, cols: &ColMask) -> VortexResult<Vec<(FieldId, Arc<Plan>)>> {
+                let mut out = Vec::new();
+                if cols.contains(FieldId(0)) {
+                    out.push((FieldId(0), Arc::clone(&self.c0)));
+                }
+                if cols.contains(FieldId(1)) {
+                    out.push((FieldId(1), Arc::clone(&self.c1)));
+                }
+                Ok(out)
+            }
+        }
+
+        let scheduler = Arc::new(crate::io::IoScheduler::new(
+            crate::io::IoLimits::default(),
+            None,
+        ));
+        let obj = scheduler.register(crate::io::ObjectSpec {
+            len: Some(400),
+            concurrency: 4,
+            coalesce: Some(crate::io::CoalesceConfig::in_memory()),
+            identity: crate::io::ObjectIdentity::named("zoned-concat-proj"),
+        });
+        let i32_dt = DType::Primitive(PType::I32, Nullability::NonNullable);
+        let full_dtype = DType::struct_(
+            [
+                ("unprojected_a", i32_dt.clone()),
+                ("projected_b", i32_dt.clone()),
+            ],
+            Nullability::NonNullable,
+        );
+
+        let make_child = |off: u64| {
+            Arc::new(Plan::Struct {
+                row_count: 10,
+                fields: Arc::new(TwoColTable {
+                    dtype: full_dtype.clone(),
+                    c0: Arc::new(Plan::Leaf(Arc::new(IoLeaf {
+                        object: obj,
+                        offset: off,
+                        rows: 10,
+                        dtype: i32_dt.clone(),
+                    }))),
+                    c1: Arc::new(Plan::Leaf(Arc::new(IoLeaf {
+                        object: obj,
+                        offset: off + 40,
+                        rows: 10,
+                        dtype: i32_dt.clone(),
+                    }))),
+                }),
+            })
+        };
+
+        // Plan::Zoned wrapping a 2-child Plan::Concat keeps both children inside one morsel,
+        // exercising Worker::decode_plan_with_cols on Plan::Concat with chunks.len() == 2
+        // when only FieldId(1) is projected!
+        let children = vec![make_child(0), make_child(80)];
+        let concat = Arc::new(Plan::Concat {
+            row_count: 20,
+            row_space: RowSpace::Dense,
+            dtype: full_dtype,
+            children,
+        });
+        let plan = Arc::new(Plan::Zoned {
+            data: concat,
+            zones: Arc::new(KeepAllZones { len: 20 }),
+        });
+
+        let bp = Arc::new(Blueprint::compile(
+            None,
+            ColMask::from_indices(vec![FieldId(1)]),
+            Vec::new(),
+            RowSpace::Dense,
+        ));
+        let scan =
+            Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::RowOrdered);
+        let mut w = scan.worker();
+        let mut phys_reads = Vec::new();
+        let mut batches = Vec::new();
+
+        for step_idx in 0..32_u64 {
+            match w
+                .step((step_idx + 1) * 1_000)
+                .expect("step must succeed with projected dtype")
+            {
+                Progress::Batch(arr) => batches.push(arr),
+                Progress::Done => break,
+                Progress::Yield | Progress::Blocked(_) => {}
+            }
+            phys_reads.clear();
+            scheduler.take_reads(16, &mut phys_reads);
+            for pr in &phys_reads {
+                let (off, len) = match pr.read {
+                    ByteRead::Range { offset, len, .. } => {
+                        (offset, usize::try_from(len).unwrap_or(0))
+                    }
+                    ByteRead::Suffix { len } => (0, usize::try_from(len).unwrap_or(0)),
+                };
+                let mut raw = Vec::with_capacity(len);
+                for idx in 0..(len / 4) {
+                    let v = i32::try_from(off + idx as u64).unwrap_or(0);
+                    raw.extend_from_slice(&v.to_le_bytes());
+                }
+                scheduler.complete(
+                    pr.id,
+                    Ok(ReadResult {
+                        bytes: BufferHandle::new_host(ByteBuffer::from(Bytes::from(raw))),
+                        object_len: None,
+                    }),
+                );
+            }
+        }
+
+        let total_rows: usize = batches.iter().map(|b| b.len()).sum();
+        assert_eq!(total_rows, 20);
+        let sf = batches[0].dtype().as_struct_fields_opt().expect("struct");
+        assert_eq!(sf.nfields(), 1);
+        assert_eq!(sf.field_name(0).map(|n| n.as_ref()), Some("projected_b"));
+
+        // Verify child 0 (offset 40) and child 1 (offset 120) did NOT alias in `col_cache`!
+        use vortex_array::arrays::struct_::StructArrayExt;
+        let mut exec_ctx = vortex_array::ExecutionCtx::new(super::worker::WORKER_SESSION.clone());
+        let mut all_vals = Vec::new();
+        for b in &batches {
+            let flat = b
+                .clone()
+                .execute::<vortex_array::arrays::StructArray>(&mut exec_ctx)
+                .expect("execute struct");
+            let col0 = flat
+                .unmasked_field(0)
+                .clone()
+                .execute::<PrimitiveArray>(&mut exec_ctx)
+                .expect("prim");
+            all_vals.extend_from_slice(col0.as_slice::<i32>());
+        }
+        assert_eq!(all_vals.len(), 20);
+        assert_eq!(all_vals[0], 40);
+        assert_eq!(all_vals[10], 120);
     }
 }

@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/scandal",
+    "crates/scandal-datafusion",
     "crates/scandal-bench",
 ]
 
@@ -16,6 +17,7 @@ license = "Apache-2.0"
 vortex-array = { git = "https://github.com/vortex-data/vortex", rev = "abf3b3aaf7e5978f3d8700039669816aadf6632a", default-features = false }
 vortex-arrow = { git = "https://github.com/vortex-data/vortex", rev = "abf3b3aaf7e5978f3d8700039669816aadf6632a", default-features = false }
 vortex-buffer = { git = "https://github.com/vortex-data/vortex", rev = "abf3b3aaf7e5978f3d8700039669816aadf6632a", default-features = false }
+vortex-datafusion = { git = "https://github.com/vortex-data/vortex", rev = "abf3b3aaf7e5978f3d8700039669816aadf6632a", default-features = false }
 vortex-error = { git = "https://github.com/vortex-data/vortex", rev = "abf3b3aaf7e5978f3d8700039669816aadf6632a", default-features = false }
 vortex-expr = { git = "https://github.com/vortex-data/vortex", rev = "abf3b3aaf7e5978f3d8700039669816aadf6632a", default-features = false }
 vortex-file = { git = "https://github.com/vortex-data/vortex", rev = "abf3b3aaf7e5978f3d8700039669816aadf6632a", default-features = false }
@@ -40,6 +42,7 @@ arrow-row = "60.2"
 arrow-schema = "60.2"
 arrow-select = "60.2"
 parquet = { version = "60.2", default-features = false, features = ["arrow", "snap", "brotli", "flate2-zlib-rs", "lz4", "zstd", "base64", "simdutf8"] }
+datafusion = { version = "56.0.0", default-features = false, features = ["parquet", "nested_expressions", "unicode_expressions", "regex_expressions", "datetime_expressions", "compression", "crypto_expressions"] }
 
 # Storage & Async
 object_store = { version = "0.14.2", default-features = false }
@@ -66,6 +69,7 @@ tempfile = "3"
 
 # Internal
 scandal = { path = "crates/scandal" }
+scandal-datafusion = { path = "crates/scandal-datafusion" }
 
 [profile.release]
 codegen-units = 1

@@ -10,6 +10,9 @@ workspace = true
 
 [dependencies]
 scandal = { workspace = true, features = ["parquet", "vortex", "iceberg", "orc"] }
+scandal-datafusion = { workspace = true }
+datafusion = { workspace = true, features = ["sql", "string_expressions"] }
+vortex-datafusion = { workspace = true }
 arrow-array = { workspace = true }
 arrow-buffer = { workspace = true }
 arrow-schema = { workspace = true }
@@ -56,6 +59,10 @@ harness = false
 
 [[bench]]
 name = "host_embed_bench"
+harness = false
+
+[[bench]]
+name = "datafusion_tpch_clickbench"
 harness = false
 
 [[bin]]

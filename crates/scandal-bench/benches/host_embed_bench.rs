@@ -47,7 +47,7 @@ use scandal::formats::orc::{OrcBlockCache, OrcBlockKey, OrcRowIndexZoneSource, O
 use scandal::formats::parquet::{ParquetPlanBuilder, ParquetSession};
 use scandal::formats::vortex::VortexPlanBuilder;
 use scandal::host::{HostIoDriver, ObjectStoreDriver, RecordBatchStream, SyncPullScanner};
-use scandal::io::{ReadBatchBuilder, ReadBatchStep, ReadTarget};
+use scandal::io::{PhysicalRead, ReadBatchBuilder, ReadBatchStep, ReadTarget};
 use scandal::plan::{
     AggOp, AggSpec, EvalCx, LeafNode, ReadBuffers, SeekGranularity, StatExpr, Summary, ZoneBounds,
     ZoneMask, ZoneSource,
@@ -115,53 +115,72 @@ impl NvmePreadDriver {
     fn total_bytes(&self) -> u64 {
         self.bytes.load(Ordering::Acquire)
     }
+
+    fn exec_single(&self, pr: &PhysicalRead) -> vortex::error::SharedVortexResult<ReadResult> {
+        let (file, file_len) = {
+            let map = self.files.read();
+            let Some((f, fl)) = map.get(&pr.object) else {
+                return Err(Arc::new(vortex::error::vortex_err!(
+                    "NvmePreadDriver missing {:?}",
+                    pr.object
+                )));
+            };
+            (Arc::clone(f), *fl)
+        };
+        let (offset, len, align, obj_len) = match pr.read {
+            ByteRead::Range {
+                offset,
+                len,
+                alignment,
+            } => (offset, usize::try_from(len).unwrap_or(0), alignment, None),
+            ByteRead::Suffix { len } => {
+                let take = u64::from(len).min(file_len);
+                (
+                    file_len.saturating_sub(take),
+                    usize::try_from(take).unwrap_or(0),
+                    pr.read.alignment(),
+                    Some(file_len),
+                )
+            }
+        };
+        match pread_vec_aligned(&file, offset, len, align) {
+            Ok(bb) => {
+                self.gets.fetch_add(1, Ordering::Relaxed);
+                self.bytes
+                    .fetch_add(u64::try_from(len).unwrap_or(0), Ordering::Relaxed);
+                Ok(ReadResult::new(BufferHandle::new_host(bb), obj_len))
+            }
+            Err(e) => Err(Arc::new(vortex::error::vortex_err!("pread failed: {e}"))),
+        }
+    }
 }
 
 impl HostIoDriver for NvmePreadDriver {
+    fn is_synchronous(&self) -> bool {
+        true
+    }
+
+    fn execute_read_sync(
+        &self,
+        pr: PhysicalRead,
+    ) -> Option<vortex::error::SharedVortexResult<ReadResult>> {
+        Some(self.exec_single(&pr))
+    }
+
+    fn execute_read<'a>(
+        &'a self,
+        pr: PhysicalRead,
+    ) -> BoxFuture<'a, vortex::error::SharedVortexResult<ReadResult>> {
+        let res = self.exec_single(&pr);
+        Box::pin(async move { res })
+    }
+
     fn drive_sync(&self, scheduler: &IoScheduler, max_batch: usize) -> usize {
         let mut reads = Vec::with_capacity(max_batch.min(64));
         scheduler.take_reads(max_batch, &mut reads);
         let count = reads.len();
-        if count == 0 {
-            return 0;
-        }
-        let map = self.files.read();
         for pr in reads {
-            let Some((file, file_len)) = map.get(&pr.object) else {
-                scheduler.complete(
-                    pr.id,
-                    Err(Arc::new(vortex::error::vortex_err!(
-                        "NvmePreadDriver missing {:?}",
-                        pr.object
-                    ))),
-                );
-                continue;
-            };
-            let (offset, len, align, obj_len) = match pr.read {
-                ByteRead::Range {
-                    offset,
-                    len,
-                    alignment,
-                } => (offset, usize::try_from(len).unwrap_or(0), alignment, None),
-                ByteRead::Suffix { len } => {
-                    let take = u64::from(len).min(*file_len);
-                    (
-                        file_len.saturating_sub(take),
-                        usize::try_from(take).unwrap_or(0),
-                        pr.read.alignment(),
-                        Some(*file_len),
-                    )
-                }
-            };
-            let res = match pread_vec_aligned(file, offset, len, align) {
-                Ok(bb) => {
-                    self.gets.fetch_add(1, Ordering::Relaxed);
-                    self.bytes
-                        .fetch_add(u64::try_from(len).unwrap_or(0), Ordering::Relaxed);
-                    Ok(ReadResult::new(BufferHandle::new_host(bb), obj_len))
-                }
-                Err(e) => Err(Arc::new(vortex::error::vortex_err!("pread failed: {e}"))),
-            };
+            let res = self.exec_single(&pr);
             scheduler.complete(pr.id, res);
         }
         count

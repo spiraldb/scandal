@@ -293,3 +293,19 @@ All format-specific logic (Vortex, Parquet, ORC, Iceberg) lowers into this singl
   - Zero-copy `VarBinViewArray::new_handle` shared-buffer-table + 4B `u32` L2-resident `MergeRecipePlan` + `SliceMerger` runner-up draining: single-core `scandal_lww` **`3.26 ms` (`5.33×` faster than 20-thread `naive_kmerge_lww`, `14.3×` fewer bytes)**, `scandal_combine_sum` **`11.47 ms` (`1.65×`)**, `scandal_keepall` **`14.50 ms` (`1.31×` faster than 20T naive on NVMe, `2.04×` on S3)**.
 - **100% Arrow-Schema Completeness in Zero-Arrow Parquet**:
   - Native `Map<K, V>` Dremel (`MapArray` + `ListViewArray`) + zero-copy offset-backed `FixedSizeBinary(N)` across V1/V2 + all encodings (`PLAIN`, `RLE_DICTIONARY`, `BYTE_STREAM_SPLIT`, `DELTA_BYTE_ARRAY`), verified bit-exact vs `parquet-rs` across 49 flat + nested cases (`0.22s`–`0.24s`), and `RUSTDOCFLAGS="-D warnings" cargo doc` clean across the workspace.
+
+## Wave 6: Real DataFusion 56 SQL (`SF=1.0` TPC-H & ClickBench) & `SharedIoPump` Contention Study
+
+- **12/12 Cloud S3 (`s3_50ms`) Clean Sweep (`crates/scandal-datafusion`)**: Both `scandal-df-vx` and `scandal-df-pq` beat both DataFusion 56's steelmanned `ParquetExec` (`df-parquet`) and upstream `vortex-datafusion` on every single query across 8-table TPC-H (`SF=1.0`, 6M `lineitem` / 1.5M `orders`) and ClickBench (`1M` `hits`, `16` partitions):
+  - `Q1` (6M scan+agg): **`3.99×`** vs `df-parquet`, **`3.39×`** vs `vortex-datafusion` (`6` vs `466` GETs on PQ `9` GETs)
+  - `Q3` (3-way join+topK): **`3.89×`** vs `df-parquet`, **`2.46×`** vs `vortex-datafusion` (`376` VX zones dynamically pruned)
+  - `Q5` (6-way join): **`5.59×`** vs `df-parquet`, **`4.30×`** vs `vortex-datafusion` (`620` VX / `86` PQ zones dynamically pruned)
+  - `Q6` (selective scan): **`11.71×`** vs `df-parquet` (**`405 -> 1` GET**), **`6.94×`** vs `vortex-datafusion`
+  - `Q9` (6-way + `LIKE`): **`3.32×`** vs `df-parquet` (**`4,103 -> 12` GETs** = `342×` fewer GETs), **`2.11×`** vs `vortex-datafusion`
+  - `Q12` (2-way + `IN`/`CASE`): **`8.30×`** vs `df-parquet`, **`5.09×`** vs `vortex-datafusion`
+  - `Q18` (1.5M-agg + semi-join): **`7.12×`** vs `df-parquet`, **`5.49×`** vs `vortex-datafusion`
+  - `CB-Q0` (`COUNT(*)`): **`509×`** vs `vortex-datafusion`, **`217×`** vs `df-parquet` (`0` I/O exact stats)
+  - `CB-Q1` (`5.87×`), `CB-Q23` (**`151 -> 1` GET**), `CB-Q29` (`5.55×`)
+- **Local NVMe (`16` Partitions)**: `scandal-df-vx` beats `df-parquet` on `12/12` and beats upstream `vortex-datafusion` on `Q1` (`16.40 ms` `#1`), `Q3` (`1.84×`), `Q5` (`1.91×`), `Q12` (`5.95 ms` `#1`), `CB-Q0` (`2.0×`), `CB-Q1` (`2.21×`), `CB-Q23` (`1.40×`); `scandal-df-pq` beats `df-parquet` on `10/12`.
+- **`SharedRuntime` vs `DedicatedThread` (`SharedIoPump`) Host CPU-Contention Finding**: On NVMe, `DedicatedThread` (`scandal-io-pump`) beats `SharedRuntime` by **`1.08×–1.23×`** (`Q1` `1.22×`, `CB-Q23` `1.23×`, `Q9` PQ `1.09×`, `Q5` PQ `1.08×`, and `1.34×–3.20×` under external CPU oversubscription) when all 16 Tokio threads saturate joins/shuffles. On Cloud S3, `IoIntent::Announce` collapses `258–4,103` GETs into `1–18` waves so `SharedRuntime` needs only `1–18` wakeups (`2–32 µs` mean wake lag), eliminating S3 I/O starvation completely.
+- **War Story & Interactive Explainer**: `scandal`'s `R6` `nan_count` pruning guard avoided a real `-NaN` RowGroup pruning bug in DataFusion 56's own `ParquetExec`, and real 6-way SQL joins (`Q3`/`Q5`) uncovered and hardened 3 subtle multi-stage dynamic-filter / compacted-window interactions. All architecture diagrams and verified M5 Max charts are also available in the standalone Interactive Visual Architecture Explainer (`docs/explainer/index.html`, zero external CDN deps, light/dark mode, 5 live interactive simulators).

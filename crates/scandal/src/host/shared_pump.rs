@@ -1,0 +1,604 @@
+//! Multi-partition [`SharedIoPump`] (`IoPumpMode::{SharedRuntime, DedicatedThread}`) and
+//! [`IoPumpMetrics`] CPU-contention diagnostics for host query engines (e.g. DataFusion `ExecutionPlan`).
+//!
+//! Solves the multi-partition `IoScheduler` ownership contract: all $P$ sibling [`super::PartitionStream`]s
+//! share one `Arc<Scan>` + one `Arc<SharedIoPump>` so early-dropping one partition NEVER cancels or
+//! orphans in-flight `PhysicalRead`s belonging to active sibling partitions, staggered partitions
+//! (`execute(1)` called after `execute(0)` already finished!) cleanly restart the pump, and
+//! partition release inside `Stream::poll_next` is 100% non-blocking!
+
+use std::fmt;
+use std::future::{Future, poll_fn};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::task::Poll;
+use std::time::Instant;
+
+use futures::stream::{FuturesUnordered, Stream};
+use parking_lot::Mutex;
+use tokio::sync::Notify;
+
+use crate::io::{IoScheduler, PhysicalRead};
+#[cfg(feature = "parquet")]
+use crate::scan::Scan;
+use crate::sync::Waiter;
+
+use super::io_driver::HostIoDriver;
+
+const MAX_PUMP_DRAIN_BATCH: usize = 64;
+
+/// Execution mode for [`SharedIoPump`] across multi-partition host scans.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum IoPumpMode {
+    /// Spawns the `IoScheduler` pump onto the caller's Tokio runtime (`tokio::spawn`), sharing
+    /// worker threads with host operators (HashJoin, Repartition shuffle, HashAggregate, Sort).
+    #[default]
+    SharedRuntime,
+    /// Runs the `IoScheduler` pump on a dedicated OS thread (`scandal-io-pump`) driving its own
+    /// lightweight `current_thread` Tokio runtime, completely isolated from host CPU starvation.
+    DedicatedThread,
+}
+
+/// Snapshot of [`SharedIoPump`] execution and host CPU-contention wake-lag telemetry.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct IoPumpMetrics {
+    /// Number of worker demand wakeups serviced by the pump.
+    pub pump_wakes: u64,
+    /// Total `PhysicalRead` GETs dispatched through `HostIoDriver`.
+    pub physical_gets: u64,
+    /// Total bytes transferred across completed `PhysicalRead`s.
+    pub bytes_read: u64,
+    /// Peak concurrent `PhysicalRead`s simultaneously in flight inside the pump.
+    pub max_in_flight_reads: usize,
+    /// Cumulative scheduling lag (nanoseconds) between worker demand wakeup (`kick()`) and
+    /// `HostIoDriver` dispatch — directly quantifies host Tokio runtime CPU contention!
+    pub wake_to_dispatch_ns_sum: u64,
+    /// Worst-case scheduling lag (nanoseconds) between worker demand wakeup (`kick()`) and dispatch.
+    pub wake_to_dispatch_ns_max: u64,
+}
+
+impl IoPumpMetrics {
+    /// Mean wake-to-dispatch scheduling lag in microseconds (`0` if `pump_wakes == 0`).
+    #[must_use]
+    pub const fn mean_wake_lag_us(&self) -> u64 {
+        if self.pump_wakes == 0 {
+            0
+        } else {
+            (self.wake_to_dispatch_ns_sum / self.pump_wakes) / 1_000
+        }
+    }
+
+    /// Maximum wake-to-dispatch scheduling lag in microseconds.
+    #[must_use]
+    pub const fn max_wake_lag_us(&self) -> u64 {
+        self.wake_to_dispatch_ns_max / 1_000
+    }
+}
+
+#[derive(Debug)]
+struct SharedPumpTelemetry {
+    epoch_start: Instant,
+    pending_wake_ns: AtomicU64,
+    pump_wakes: AtomicU64,
+    physical_gets: AtomicU64,
+    bytes_read: AtomicU64,
+    cur_in_flight: AtomicUsize,
+    max_in_flight_reads: AtomicUsize,
+    wake_to_dispatch_ns_sum: AtomicU64,
+    wake_to_dispatch_ns_max: AtomicU64,
+}
+
+impl SharedPumpTelemetry {
+    fn new() -> Self {
+        Self {
+            epoch_start: Instant::now(),
+            pending_wake_ns: AtomicU64::new(0),
+            pump_wakes: AtomicU64::new(0),
+            physical_gets: AtomicU64::new(0),
+            bytes_read: AtomicU64::new(0),
+            cur_in_flight: AtomicUsize::new(0),
+            max_in_flight_reads: AtomicUsize::new(0),
+            wake_to_dispatch_ns_sum: AtomicU64::new(0),
+            wake_to_dispatch_ns_max: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn now_ns(&self) -> u64 {
+        u64::try_from(self.epoch_start.elapsed().as_nanos())
+            .unwrap_or(u64::MAX)
+            .max(1)
+    }
+
+    #[inline]
+    fn mark_kick(&self) {
+        let now = self.now_ns();
+        let _ = self
+            .pending_wake_ns
+            .compare_exchange(0, now, Ordering::AcqRel, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn consume_wake_lag(&self) {
+        let kicked_at = self.pending_wake_ns.swap(0, Ordering::AcqRel);
+        if kicked_at > 0 {
+            let lag = self.now_ns().saturating_sub(kicked_at);
+            self.pump_wakes.fetch_add(1, Ordering::Relaxed);
+            self.wake_to_dispatch_ns_sum
+                .fetch_add(lag, Ordering::Relaxed);
+            let _ = self
+                .wake_to_dispatch_ns_max
+                .fetch_max(lag, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn on_dispatch_batch(&self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        self.physical_gets
+            .fetch_add(u64::try_from(count).unwrap_or(0), Ordering::Relaxed);
+        let cur = self.cur_in_flight.fetch_add(count, Ordering::AcqRel) + count;
+        let _ = self.max_in_flight_reads.fetch_max(cur, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn on_complete_one(&self, nbytes: usize) {
+        self.cur_in_flight.fetch_sub(1, Ordering::AcqRel);
+        if nbytes > 0 {
+            self.bytes_read
+                .fetch_add(u64::try_from(nbytes).unwrap_or(0), Ordering::Relaxed);
+        }
+    }
+
+    fn snapshot(&self) -> IoPumpMetrics {
+        IoPumpMetrics {
+            pump_wakes: self.pump_wakes.load(Ordering::Acquire),
+            physical_gets: self.physical_gets.load(Ordering::Acquire),
+            bytes_read: self.bytes_read.load(Ordering::Acquire),
+            max_in_flight_reads: self.max_in_flight_reads.load(Ordering::Acquire),
+            wake_to_dispatch_ns_sum: self.wake_to_dispatch_ns_sum.load(Ordering::Acquire),
+            wake_to_dispatch_ns_max: self.wake_to_dispatch_ns_max.load(Ordering::Acquire),
+        }
+    }
+}
+
+enum ActiveBgWorker {
+    SharedTask {
+        stop: Arc<AtomicBool>,
+        notify: Arc<Notify>,
+        abort: tokio::task::AbortHandle,
+    },
+    DedicatedThread {
+        stop: Arc<AtomicBool>,
+        notify: Arc<Notify>,
+        join: std::thread::JoinHandle<()>,
+    },
+}
+
+#[derive(Default)]
+struct BgState {
+    active: Option<ActiveBgWorker>,
+    retired_threads: Vec<std::thread::JoinHandle<()>>,
+    permanently_closed: bool,
+}
+
+/// Multi-partition shared `IoScheduler` -> [`HostIoDriver`] pump with RAII partition-lease lifecycle.
+pub struct SharedIoPump {
+    scheduler: Arc<IoScheduler>,
+    io_driver: Arc<dyn HostIoDriver>,
+    mode: IoPumpMode,
+    telemetry: Arc<SharedPumpTelemetry>,
+    active_notify: Mutex<Arc<Notify>>,
+    has_active_bg: AtomicBool,
+    active_partitions: AtomicUsize,
+    bg: Mutex<BgState>,
+}
+
+impl fmt::Debug for SharedIoPump {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SharedIoPump")
+            .field("mode", &self.mode)
+            .field(
+                "active_partitions",
+                &self.active_partitions.load(Ordering::Relaxed),
+            )
+            .field("metrics", &self.metrics())
+            .finish_non_exhaustive()
+    }
+}
+
+impl SharedIoPump {
+    /// Creates a `SharedIoPump` over `scheduler` and `io_driver` in `mode`.
+    ///
+    /// Note: Any background task or dedicated OS thread is started lazily on [`Self::kick`], so
+    /// constructing an `ExecutionPlan` before `execute(partition)` never requires an active Tokio runtime!
+    #[must_use]
+    pub fn new(
+        scheduler: Arc<IoScheduler>,
+        io_driver: Arc<dyn HostIoDriver>,
+        mode: IoPumpMode,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            scheduler,
+            io_driver,
+            mode,
+            telemetry: Arc::new(SharedPumpTelemetry::new()),
+            active_notify: Mutex::new(Arc::new(Notify::new())),
+            has_active_bg: AtomicBool::new(false),
+            active_partitions: AtomicUsize::new(0),
+            bg: Mutex::new(BgState::default()),
+        })
+    }
+
+    /// Returns the configured [`IoPumpMode`].
+    #[must_use]
+    pub const fn mode(&self) -> IoPumpMode {
+        self.mode
+    }
+
+    /// Returns the shared [`IoScheduler`].
+    #[must_use]
+    pub fn scheduler(&self) -> &Arc<IoScheduler> {
+        &self.scheduler
+    }
+
+    /// Returns the underlying [`HostIoDriver`].
+    #[must_use]
+    pub fn io_driver(&self) -> &Arc<dyn HostIoDriver> {
+        &self.io_driver
+    }
+
+    /// Returns a live [`IoPumpMetrics`] snapshot.
+    #[must_use]
+    pub fn metrics(&self) -> IoPumpMetrics {
+        self.telemetry.snapshot()
+    }
+
+    /// Number of currently active partition leases attached to this pump.
+    #[must_use]
+    pub fn active_partitions(&self) -> usize {
+        self.active_partitions.load(Ordering::Acquire)
+    }
+
+    /// Acquires an RAII [`PartitionLease`] for one sibling partition stream.
+    #[cfg(feature = "parquet")]
+    #[must_use]
+    pub(crate) fn acquire_lease(self: &Arc<Self>, scan: Arc<Scan>) -> PartitionLease {
+        self.active_partitions.fetch_add(1, Ordering::AcqRel);
+        PartitionLease {
+            pump: Arc::clone(self),
+            scan,
+            completed_cleanly: false,
+            released: false,
+        }
+    }
+
+    /// Notifies the pump that new formable demand is queued in `IoScheduler` (or drives inline
+    /// when `HostIoDriver::is_synchronous()` in `SharedRuntime` mode!).
+    pub fn kick(self: &Arc<Self>) {
+        // Fast inline path for zero-latency synchronous drivers (`MemoryObjectDriver`, `LocalFileDriver`)
+        // in `SharedRuntime` mode: zero Tokio task hop and zero `Box::pin`, while recording exact `IoPumpMetrics`!
+        if self.mode == IoPumpMode::SharedRuntime && self.io_driver.is_synchronous() {
+            self.drive_inline_sync();
+            return;
+        }
+
+        self.telemetry.mark_kick();
+        let notify = self.ensure_background_started();
+        notify.notify_one();
+    }
+
+    fn drive_inline_sync(&self) {
+        let mut reads: Vec<PhysicalRead> = Vec::new();
+        self.scheduler.take_reads(MAX_PUMP_DRAIN_BATCH, &mut reads);
+        if reads.is_empty() {
+            return;
+        }
+        self.telemetry.pump_wakes.fetch_add(1, Ordering::Relaxed);
+        self.telemetry.on_dispatch_batch(reads.len());
+        for pr in reads {
+            let id = pr.id;
+            if let Some(res) = self.io_driver.execute_read_sync(pr) {
+                let nbytes = res.as_ref().map_or(0, |r| r.bytes.len());
+                self.telemetry.on_complete_one(nbytes);
+                self.scheduler.complete(id, res);
+            }
+        }
+    }
+
+    fn ensure_background_started(self: &Arc<Self>) -> Arc<Notify> {
+        if self.has_active_bg.load(Ordering::Acquire) {
+            return Arc::clone(&self.active_notify.lock());
+        }
+        let mut guard = self.bg.lock();
+        if guard.permanently_closed {
+            return Arc::clone(&self.active_notify.lock());
+        }
+        if let Some(ref existing) = guard.active {
+            let n = match existing {
+                ActiveBgWorker::SharedTask { notify, .. }
+                | ActiveBgWorker::DedicatedThread { notify, .. } => Arc::clone(notify),
+            };
+            return n;
+        }
+
+        // Reap any previously retired threads that have already finished cleanly without blocking.
+        guard.retired_threads.retain(|j| !j.is_finished());
+
+        let sched = Arc::clone(&self.scheduler);
+        let driver = Arc::clone(&self.io_driver);
+        let telem = Arc::clone(&self.telemetry);
+        let stop = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(Notify::new());
+        *self.active_notify.lock() = Arc::clone(&notify);
+
+        match self.mode {
+            IoPumpMode::SharedRuntime => {
+                if let Ok(rt_handle) = tokio::runtime::Handle::try_current() {
+                    let join = rt_handle.spawn(run_pump_loop(
+                        sched,
+                        driver,
+                        telem,
+                        Arc::clone(&stop),
+                        Arc::clone(&notify),
+                    ));
+                    guard.active = Some(ActiveBgWorker::SharedTask {
+                        stop,
+                        notify: Arc::clone(&notify),
+                        abort: join.abort_handle(),
+                    });
+                    self.has_active_bg.store(true, Ordering::Release);
+                    return notify;
+                }
+                if let Some(th) = spawn_dedicated_pump_thread(
+                    sched,
+                    driver,
+                    telem,
+                    Arc::clone(&stop),
+                    Arc::clone(&notify),
+                ) {
+                    guard.active = Some(ActiveBgWorker::DedicatedThread {
+                        stop,
+                        notify: Arc::clone(&notify),
+                        join: th,
+                    });
+                    self.has_active_bg.store(true, Ordering::Release);
+                }
+            }
+            IoPumpMode::DedicatedThread => {
+                if let Some(th) = spawn_dedicated_pump_thread(
+                    sched,
+                    driver,
+                    telem,
+                    Arc::clone(&stop),
+                    Arc::clone(&notify),
+                ) {
+                    guard.active = Some(ActiveBgWorker::DedicatedThread {
+                        stop,
+                        notify: Arc::clone(&notify),
+                        join: th,
+                    });
+                    self.has_active_bg.store(true, Ordering::Release);
+                }
+            }
+        }
+        notify
+    }
+
+    /// Stops the current background pump generation **without blocking** (safe inside `Stream::poll_next`),
+    /// allowing future staggered partitions (`execute(p)`) to restart a fresh generation cleanly!
+    #[cfg(feature = "parquet")]
+    pub(crate) fn stop_background_nonblocking(&self) {
+        let mut guard = self.bg.lock();
+        self.has_active_bg.store(false, Ordering::Release);
+        if let Some(worker) = guard.active.take() {
+            match worker {
+                ActiveBgWorker::SharedTask {
+                    stop,
+                    notify,
+                    abort,
+                } => {
+                    stop.store(true, Ordering::Release);
+                    notify.notify_waiters();
+                    abort.abort();
+                }
+                ActiveBgWorker::DedicatedThread { stop, notify, join } => {
+                    stop.store(true, Ordering::Release);
+                    notify.notify_waiters();
+                    if !join.is_finished() {
+                        guard.retired_threads.push(join);
+                    }
+                }
+            }
+        }
+        guard.retired_threads.retain(|j| !j.is_finished());
+    }
+
+    /// Permanently shuts down the pump and joins any dedicated OS thread(s).
+    pub fn shutdown(&self) {
+        let threads_to_join = {
+            let mut guard = self.bg.lock();
+            guard.permanently_closed = true;
+            self.has_active_bg.store(false, Ordering::Release);
+            let mut joins = std::mem::take(&mut guard.retired_threads);
+            if let Some(worker) = guard.active.take() {
+                match worker {
+                    ActiveBgWorker::SharedTask {
+                        stop,
+                        notify,
+                        abort,
+                    } => {
+                        stop.store(true, Ordering::Release);
+                        notify.notify_waiters();
+                        abort.abort();
+                    }
+                    ActiveBgWorker::DedicatedThread { stop, notify, join } => {
+                        stop.store(true, Ordering::Release);
+                        notify.notify_waiters();
+                        joins.push(join);
+                    }
+                }
+            }
+            joins
+        };
+
+        let cur_tid = std::thread::current().id();
+        for join in threads_to_join {
+            if join.thread().id() != cur_tid {
+                let _ = join.join();
+            }
+        }
+    }
+}
+
+impl Drop for SharedIoPump {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn spawn_dedicated_pump_thread(
+    sched: Arc<IoScheduler>,
+    driver: Arc<dyn HostIoDriver>,
+    telem: Arc<SharedPumpTelemetry>,
+    stop: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+) -> Option<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("scandal-io-pump".to_owned())
+        .spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            rt.block_on(run_pump_loop(sched, driver, telem, stop, notify));
+        })
+        .ok()
+}
+
+async fn run_pump_loop(
+    sched: Arc<IoScheduler>,
+    driver: Arc<dyn HostIoDriver>,
+    telem: Arc<SharedPumpTelemetry>,
+    stop: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+) {
+    let mut in_flight = FuturesUnordered::new();
+    let mut scratch: Vec<PhysicalRead> = Vec::with_capacity(MAX_PUMP_DRAIN_BATCH);
+
+    loop {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+
+        telem.consume_wake_lag();
+
+        // Snapshot `driver_waiter` BEFORE draining `take_reads` to close the Dekker wakeup window:
+        // any `IoScheduler::flush` occurring during or after `take_reads` bumps the epoch past
+        // `driver_waiter`, so `driver_waiter.register(...)` below is guaranteed to return `true`!
+        let driver_waiter: Waiter = sched.driver_waiter();
+
+        loop {
+            scratch.clear();
+            let popped = sched.take_reads(MAX_PUMP_DRAIN_BATCH, &mut scratch);
+            if popped == 0 {
+                break;
+            }
+            telem.on_dispatch_batch(popped);
+            for pr in scratch.drain(..) {
+                let id = pr.id;
+                let drv = Arc::clone(&driver);
+                in_flight.push(async move {
+                    let res = drv.execute_read(pr).await;
+                    (id, res)
+                });
+            }
+        }
+
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        if driver_waiter.has_advanced() {
+            continue;
+        }
+
+        let mut notified = Box::pin(notify.notified());
+        let step_outcome = poll_fn(|cx| {
+            if stop.load(Ordering::Acquire) {
+                return Poll::Ready(None);
+            }
+            if !in_flight.is_empty()
+                && let Poll::Ready(Some(done)) = Pin::new(&mut in_flight).poll_next(cx)
+            {
+                return Poll::Ready(Some(Some(done)));
+            }
+            if notified.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Some(None));
+            }
+            if driver_waiter.register(cx.waker().clone()) {
+                return Poll::Ready(Some(None));
+            }
+            Poll::Pending
+        })
+        .await;
+
+        match step_outcome {
+            None => break,
+            Some(Some((id, res))) => {
+                let nbytes = res.as_ref().map_or(0, |r| r.bytes.len());
+                telem.on_complete_one(nbytes);
+                sched.complete(id, res);
+            }
+            Some(None) => {}
+        }
+    }
+}
+
+/// RAII lease held by each [`super::PartitionStream`] sharing a [`SharedIoPump`].
+///
+/// - Dropping a single partition early decrements `active_partitions` WITHOUT canceling sibling
+///   partitions' in-flight reads!
+/// - When `active_partitions` reaches `0` (`prev == 1`), stops the background pump generation
+///   **non-blockingly** (never blocking `Stream::poll_next` AND allowing staggered subsequent
+///   `execute(p)` partitions to restart the pump cleanly!). If that partition had not finished
+///   cleanly (e.g. `LIMIT` early-drop of the last active partition), marks `Scan::cancel()`.
+#[cfg(feature = "parquet")]
+pub(crate) struct PartitionLease {
+    pump: Arc<SharedIoPump>,
+    scan: Arc<Scan>,
+    completed_cleanly: bool,
+    released: bool,
+}
+
+#[cfg(feature = "parquet")]
+impl PartitionLease {
+    pub(crate) fn mark_completed_cleanly(&mut self) {
+        self.completed_cleanly = true;
+    }
+
+    pub(crate) fn release(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        let prev = self.pump.active_partitions.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            if !self.completed_cleanly {
+                self.scan.cancel();
+            }
+            self.pump.stop_background_nonblocking();
+        }
+    }
+}
+
+#[cfg(feature = "parquet")]
+impl Drop for PartitionLease {
+    fn drop(&mut self) {
+        self.release();
+    }
+}

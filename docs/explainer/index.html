@@ -1,0 +1,360 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Scandal — Anatomy of a Sans-IO Composable Scan Engine</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a href="#top" class="brand">
+        <span class="brand-mark">S</span>
+        <span>vortex-scandal · Visual Architecture</span>
+      </a>
+      <nav class="toc-links" aria-label="Sections">
+        <a href="#sec-mxn">1. M×N → M+N</a>
+        <a href="#sec-morsel">2. Bisect-on-Steal</a>
+        <a href="#sec-rowset">3. RowSpace &amp; RowSet</a>
+        <a href="#sec-io">4. Sans-IO Scheduler</a>
+        <a href="#sec-drivers">5. Peer Drivers &amp; Benches</a>
+      </nav>
+      <button id="theme-toggle" class="theme-btn" type="button" aria-label="Toggle dark mode">◐ Theme</button>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- Hero -->
+    <header class="hero">
+      <div class="eyebrow">Interactive Systems Architecture · Rust Edition 2024</div>
+      <h1>Why Every Query Engine Rewrites the Same Buggy File Reader — and How to Build One Composable Scan Core</h1>
+      <p class="subtitle">
+        Modern analytical engines treat “scanning” as glue code inside each format adapter. Scandal inverts the stack:
+        a pure <strong>sans-IO</strong> execution core with a concrete <code>enum Plan</code>, lock-free bisect-on-steal scheduling,
+        adaptive <code>RowSet</code> masks, and unified byte-budgeted I/O across Vortex, Parquet, Iceberg v3 Puffin DVs, ORC, and Sparse Heap tables.
+      </p>
+      <div class="hero-stats">
+        <div class="stat-pill">
+          <span class="num">5.49B rows/s</span>
+          <span class="lbl">6M TPC-H Lineitem on 16T NVMe (<code>1.09 ms</code>)</span>
+        </div>
+        <div class="stat-pill">
+          <span class="num">12.1× – 42.4×</span>
+          <span class="lbl">Zero-Arrow Parquet speedup vs <code>parquet-rs</code> (14/14 sweep)</span>
+        </div>
+        <div class="stat-pill">
+          <span class="num">3 vs 106 GETs</span>
+          <span class="lbl">ClickBench S3 scan (<code>53×</code> smaller TCP fault blast radius)</span>
+        </div>
+        <div class="stat-pill">
+          <span class="num">0 Syscalls</span>
+          <span class="lbl">Deterministic sans-IO core with explicit <code>now_ns: u64</code></span>
+        </div>
+      </div>
+    </header>
+
+    <!-- ================================================================
+         SECTION 1: M x N -> M + N
+         ================================================================ -->
+    <section id="sec-mxn" class="chapter">
+      <div class="prose">
+        <span class="section-num">Section 01 · The Architecture Inversion</span>
+        <h2>From <em>M × N</em> Bespoke Readers to an <em>M + N</em> Scan Engine</h2>
+        <p>
+          Supporting <em>M</em> storage formats across <em>N</em> query engines traditionally produces <em>M × N</em> monolithic readers.
+          Every pairing re-implements range coalescing, metadata prefetching, zone-map pruning, late materialization, nested Dremel reconstruction,
+          and memory backpressure — or worse, skips half of them under deadline pressure.
+        </p>
+        <p>
+          Scandal factors scanning into a concrete structural IR (<code>enum Plan</code>: <code>Concat</code>, <code>Struct</code>, <code>Zoned</code>,
+          <code>Dict</code>, <code>Nested</code>, <code>Deleted</code>, <code>Leaf</code>, <code>Lazy</code>) backed by exactly
+          <strong>six standard Rust traits</strong> (zero manual VTables). Formats lower physical layouts into <code>Plan</code>; host engines consume
+          batches through thin pull or async-stream adapters sharing a single <code>SegmentBudget</code>.
+        </p>
+      </div>
+
+      <div class="lab-card" id="lab-mxn">
+        <div class="lab-header">
+          <div class="lab-title">
+            <span class="lab-tag">Interactive Diagram</span>
+            <span>Format × Host Lowering Explorer (<em>M × N</em> vs <em>M + N</em>)</span>
+          </div>
+          <div class="control-group">
+            <button id="mxn-mode-scandal" class="btn primary" type="button">Scandal (M + N = 8)</button>
+            <button id="mxn-mode-naive" class="btn" type="button">Status Quo (M × N = 15)</button>
+          </div>
+        </div>
+        <div class="lab-body">
+          <div class="controls-row">
+            <div class="control-group" id="mxn-format-chips">
+              <span class="control-label">Format:</span>
+            </div>
+            <div class="control-group" id="mxn-host-chips">
+              <span class="control-label">Host Engine:</span>
+            </div>
+          </div>
+
+          <div class="svg-stage" id="mxn-svg-wrap"></div>
+
+          <div class="mxn-grid" id="mxn-details"></div>
+        </div>
+      </div>
+
+      <div class="prose">
+        <div class="callout">
+          <strong>Why Concrete <code>enum Plan</code> + 6 Traits?</strong>
+          Tree rewrites (projection pruning, Stage-1 blueprint construction, heterogeneous <code>Plan::Concat</code> flattening) pattern-match
+          exhaustively on <code>enum Plan</code> in cache-friendly arenas, while open format extensibility lives strictly at the leaves
+          (<code>LeafNode</code>, <code>LazyNode</code>, <code>ZoneSource</code>, <code>FieldTable</code>, <code>NestedNode</code>, <code>DeleteSource</code>).
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================
+         SECTION 2: Frontiers, Scouts, & Bisect-on-Steal
+         ================================================================ -->
+    <section id="sec-morsel" class="chapter">
+      <div class="prose">
+        <span class="section-num">Section 02 · Lock-Free Concurrency</span>
+        <h2>Frontiers, Pioneer Scouts, and Bisect-on-Steal Work-Stealing</h2>
+        <p>
+          Central morsel queues become cache-line ping-pong bottlenecks by 16 cores (<code>clickbench_10m</code> runs in <code>5.70 ms</code> —
+          just <code>356 µs</code> per worker!). Conversely, static file partitioning starves fast threads whenever one RowGroup hits skewed strings
+          or uncached S3 bytes.
+        </p>
+        <p>
+          Scandal gives every contiguous <code>ConcatRun</code> a 64-byte cache-line-aligned <code>Cursor</code> packing
+          <code>(claimed_idx: u32, end_idx: u32)</code> into a <strong>single <code>AtomicU64</code></strong>. An owner claims sequential morsels via one
+          CAS; when another worker runs dry, it calls <code>try_split()</code> on the busiest peer, atomically bisecting the remaining range
+          <code>[claimed, end)</code> in half with <strong>zero mutexes</strong>. When strict row order is required (<code>OrderMode::RowOrdered</code>),
+          each morsel acquires an RAII <code>SpanGuard</code> on the <code>OrderBuffer</code> — releasing its sequence slot <em>immediately</em> if zone-pruned or cancelled so downstream consumers never deadlock.
+        </p>
+      </div>
+
+      <div class="lab-card" id="lab-morsel">
+        <div class="lab-header">
+          <div class="lab-title">
+            <span class="lab-tag">Live Simulator</span>
+            <span>16-Morsel <code>Cursor</code> Bisect-on-Steal &amp; <code>OrderBuffer</code></span>
+          </div>
+          <div class="control-group">
+            <button id="sim-step" class="btn" type="button">Step +1 Tick</button>
+            <button id="sim-play" class="btn primary" type="button">▶ Play</button>
+            <button id="sim-reset" class="btn" type="button">↺ Reset</button>
+          </div>
+        </div>
+        <div class="lab-body">
+          <div class="controls-row">
+            <div class="control-group">
+              <span class="control-label">Workers:</span>
+              <button id="sim-w-dec" class="btn" type="button">−</button>
+              <strong id="sim-w-count" style="font-family:var(--font-mono);min-width:1.6rem;text-align:center;">4</strong>
+              <button id="sim-w-inc" class="btn" type="button">+</button>
+            </div>
+            <div class="control-group">
+              <button id="sim-straggler" class="btn warn-active" type="button">🐢 Worker 0 Straggler (4× slower): ON</button>
+            </div>
+            <div class="control-group">
+              <span class="control-label">Ordering:</span>
+              <button id="sim-ord-unord" class="btn" type="button">Unordered</button>
+              <button id="sim-ord-row" class="btn primary" type="button">RowOrdered (OrderBuffer)</button>
+            </div>
+          </div>
+
+          <div class="svg-stage" id="morsel-svg-wrap"></div>
+
+          <div class="metrics-grid" id="morsel-metrics"></div>
+          <div class="sim-log" id="morsel-log"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================
+         SECTION 3: RowSpace, Adaptive RowSet & Late Materialization
+         ================================================================ -->
+    <section id="sec-rowset" class="chapter">
+      <div class="prose">
+        <span class="section-num">Section 03 · Selection Physics &amp; Invariants R7 / R8</span>
+        <h2><code>RowSpace::Dense</code> vs <code>Sparse</code>, 6-Variant <code>RowSet</code>, and 3-Stage Materialization</h2>
+        <p>
+          A single selection mask representation loses at the extremes: bitmaps waste CPU and cache at <code>0.05%</code> selectivity, sorted
+          <code>u64</code> index slices blow up at <code>50%</code> selectivity, and bit-by-bit Roaring iteration crawls when 3 million rows are deleted.
+          Scandal adapts dynamically across six zero-I/O variants — <code>Empty</code>, <code>Range</code>, <code>Runs</code>, <code>Indices</code>,
+          <code>Bitmap</code>, and <code>Roaring</code> — walking contiguous runs via <em>O(runs)</em> <code>next_range()</code>.
+        </p>
+        <p>
+          Crucially, Scandal separates <strong>row coordinate space</strong> from physical storage via <code>RowSpace::Dense</code> (Parquet/Vortex/ORC)
+          versus <code>RowSpace::Sparse { domain_end, stride }</code> (Postgres heap TIDs <code>block * 225 + offset</code>), preventing subtle pushdown
+          soundness bugs while reordering filter conjuncts online by EWMA <code>cost_ns / (1.0 - selectivity)</code>.
+        </p>
+      </div>
+
+      <div class="lab-card" id="lab-rowset">
+        <div class="lab-header">
+          <div class="lab-title">
+            <span class="lab-tag">Interactive Explorer</span>
+            <span>Adaptive <code>RowSet</code>, Puffin DVs (R7), &amp; Sparse <code>COUNT(*)</code> Soundness (R8)</span>
+          </div>
+          <div class="control-group">
+            <button id="rs-dense" class="btn primary" type="button">RowSpace::Dense</button>
+            <button id="rs-sparse" class="btn" type="button">RowSpace::Sparse (TID stride=225)</button>
+          </div>
+        </div>
+        <div class="lab-body">
+          <div class="controls-row">
+            <div class="control-group" style="flex:1;min-width:220px;">
+              <span class="control-label">Predicate Selectivity:</span>
+              <input id="rs-sel-slider" type="range" min="0" max="1000" value="180" style="flex:1;" />
+              <strong id="rs-sel-label" style="font-family:var(--font-mono);min-width:4.4rem;text-align:right;">0.50%</strong>
+            </div>
+            <div class="control-group" style="flex:1;min-width:220px;">
+              <span class="control-label">Iceberg Puffin DV Deletes:</span>
+              <input id="rs-dv-slider" type="range" min="0" max="99" value="0" style="flex:1;" />
+              <strong id="rs-dv-label" style="font-family:var(--font-mono);min-width:3.2rem;text-align:right;">0%</strong>
+            </div>
+          </div>
+
+          <div style="font-size:0.76rem;color:var(--ink-muted);display:flex;justify-content:space-between;flex-wrap:wrap;gap:0.5rem;">
+            <span>64-Subblock Morsel Window (<strong style="color:var(--accent)">■ Live Selected</strong> · <strong style="color:var(--rose)">■ DV Deleted</strong> · <span>□ Pruned/Skipped</span>)</span>
+            <span id="rs-variant-pill" style="font-family:var(--font-mono);font-weight:700;color:var(--accent);"></span>
+          </div>
+          <div class="cell-strip" id="rs-cell-strip"></div>
+
+          <div class="svg-stage" id="rs-svg-wrap" style="margin-top:0.85rem;"></div>
+
+          <div class="metrics-grid" id="rs-metrics"></div>
+          <div id="rs-soundness-banner" class="status-banner ok"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================
+         SECTION 4: Sans-IO IoScheduler, SegmentBudget & SharedIoPump
+         ================================================================ -->
+    <section id="sec-io" class="chapter">
+      <div class="prose">
+        <span class="section-num">Section 04 · Sans-IO Byte Scheduling &amp; Invariants R3 / R4</span>
+        <h2><code>IoScheduler</code>, Pioneer Deadlock Immunity, and <code>SharedIoPump</code></h2>
+        <p>
+          In Scandal, internal plan nodes never touch sockets, files, or Tokio timers. They submit byte ranges to a synchronous
+          <code>IoScheduler</code> organized into three priority queues — <strong><code>Pioneer</code></strong> (footer/scout discovery and the single
+          oldest active morsel), <strong><code>Demand</code></strong> (active column reads), and <strong><code>Prefetch</code></strong> (speculative lookahead,
+          gated off above 75% memory utilization).
+        </p>
+        <p>
+          Three mechanisms keep cloud and NVMe scans fast and bounded under extreme pressure:
+        </p>
+        <ul>
+          <li><strong>Announce-Before-Poll Coalescing:</strong> Sibling columns in a <code>Struct</code> announce byte spans up-front (<code>EntryState::Held</code>), merging 64 column reads into <strong>1 aligned S3 GET</strong> while skipping oversized unprojected blobs without halting the coalesce scan.</li>
+          <li><strong>Global Pioneer Reserve (Invariant R3):</strong> Under a tight <code>2 MiB</code> <code>SegmentBudget</code> across 16 workers, 15 followers wait cleanly while the single global Pioneer continues acquiring permits — guaranteeing forward progress without deadlock.</li>
+          <li><strong>Detach-on-Retain (Invariant R4) &amp; Dedicated <code>IoPump</code>:</strong> Retaining a small <code>1 MiB</code> dictionary out of a <code>16 MiB</code> coalesced read triggers <code>slice_len * 4 &lt; parent_len</code> compaction so the <code>16 MiB</code> buffer returns to the budget immediately. Meanwhile, <code>IoPumpMode::DedicatedThread</code> isolates S3 TTFB dispatch from host Tokio CPU saturation.</li>
+        </ul>
+      </div>
+
+      <div class="lab-card" id="lab-io">
+        <div class="lab-header">
+          <div class="lab-title">
+            <span class="lab-tag">Interactive I/O Lab</span>
+            <span>Coalescer, Pioneer Reserve (R3), Detach-on-Retain (R4) &amp; <code>SharedIoPump</code></span>
+          </div>
+          <div class="control-group" id="io-scenario-btns">
+            <button data-scn="coalesce" class="btn primary" type="button">1. 64-Col Coalesce</button>
+            <button data-scn="pioneer" class="btn" type="button">2. 2 MiB Pioneer Budget (R3)</button>
+            <button data-scn="detach" class="btn" type="button">3. Detach-on-Retain (R4)</button>
+          </div>
+        </div>
+        <div class="lab-body">
+          <div class="controls-row">
+            <div class="control-group">
+              <span class="control-label">Storage:</span>
+              <button id="io-store-s3" class="btn primary" type="button">Cloud S3 (50ms TTFB, 1 MiB gap)</button>
+              <button id="io-store-nvme" class="btn" type="button">Local NVMe (0.05ms, 16 KiB gap)</button>
+            </div>
+            <div class="control-group">
+              <span class="control-label">Pump &amp; Host CPU:</span>
+              <button id="io-pump-ded" class="btn primary" type="button">DedicatedThread Pump</button>
+              <button id="io-pump-shared" class="btn" type="button">SharedRuntime (16T HashJoin Load)</button>
+            </div>
+          </div>
+
+          <div class="svg-stage" id="io-svg-wrap"></div>
+          <div class="metrics-grid" id="io-metrics"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================
+         SECTION 5: Peer Drivers & Verified M5 Max Benchmarks
+         ================================================================ -->
+    <section id="sec-drivers" class="chapter">
+      <div class="prose">
+        <span class="section-num">Section 05 · Beyond Scanning &amp; Empirical Proof</span>
+        <h2>Peer Drivers (<code>SemiJoin</code> &amp; <code>Merge</code>) + Apple M5 Max Benchmark Explorer</h2>
+        <p>
+          Because <code>Plan</code> separates physical zone navigation and compressed leaf access from sequential scan iteration,
+          <strong><code>Scan</code> is just one of three peer drivers</strong> atop the exact same core:
+        </p>
+        <ul>
+          <li><strong><code>SemiJoinDriver</code>:</strong> RLE-collapses sorted build keys via <code>KeyRunEncoder</code>, exponentially gallops monotonic <code>ZoneSource</code> bounds (skipping <code>99.2%</code> of zones on 6M-row Lineitem), and binary-searches compressed <code>ALP</code> / <code>FoR</code> / <code>FSST</code> / <code>BitPacked</code> chunks directly.</li>
+          <li><strong><code>MergeDriver</code>:</strong> Runs an 8-way vectorized <code>SliceMerger</code> with 4-byte <code>MergeRecipePlan</code> commands. Non-overlapping SST zones emit via <strong>0-decode <code>PassthroughZone</code> slices</strong> (<code>68%</code> of zones!), while <code>LastWriteWins</code> skips Stage-2 value-column I/O for superseded keys (<code>14.3×</code> fewer bytes read).</li>
+        </ul>
+      </div>
+
+      <!-- Mini Driver Architecture Visualizer -->
+      <div class="lab-card" id="lab-drivers">
+        <div class="lab-header">
+          <div class="lab-title">
+            <span class="lab-tag">Driver Walkthrough</span>
+            <span>How <code>SemiJoin</code> &amp; <code>Merge</code> Exploit Compressed Zones</span>
+          </div>
+          <div class="control-group">
+            <button id="drv-tab-semijoin" class="btn primary" type="button">Sorted SemiJoin (Gallop + ALP/FoR Probe)</button>
+            <button id="drv-tab-merge" class="btn" type="button">8-Way Merge (68% 0-Decode Passthrough + LWW)</button>
+          </div>
+        </div>
+        <div class="lab-body">
+          <div class="svg-stage" id="drv-svg-wrap"></div>
+          <div id="drv-caption" style="font-size:0.83rem;color:var(--ink-muted);margin-top:0.75rem;"></div>
+        </div>
+      </div>
+
+      <!-- Verified Apple M5 Max Benchmark Explorer -->
+      <div class="lab-card" id="lab-benches">
+        <div class="lab-header">
+          <div class="lab-title">
+            <span class="lab-tag">Verified Apple M5 Max</span>
+            <span>Benchmark Explorer (NVMe &amp; Simulated 50ms S3)</span>
+          </div>
+          <div class="control-group">
+            <button id="bm-env-nvme" class="btn primary" type="button">NVMe Wall Time (ms)</button>
+            <button id="bm-env-s3" class="btn" type="button">Cloud S3 50ms + GET Count</button>
+          </div>
+        </div>
+        <div class="lab-body">
+          <div class="controls-row" id="bm-suite-tabs"></div>
+          <div id="bm-subtitle" style="font-size:0.82rem;color:var(--ink-muted);margin-bottom:0.8rem;"></div>
+          <div id="bm-chart-rows"></div>
+        </div>
+      </div>
+
+      <div class="prose">
+        <h3>Summary of Architectural Guarantees</h3>
+        <p>
+          Every number above flows from five composable invariants: concrete <code>enum Plan</code> lowering (<em>M + N</em>), single-<code>AtomicU64</code>
+          bisect-on-steal cursors, <em>O(runs)</em> adaptive <code>RowSet</code> algebra with explicit <code>RowSpace</code> soundness, sans-IO
+          Pioneer-reserved byte scheduling, and zero-Arrow format decoding right up to the host sink boundary.
+        </p>
+      </div>
+    </section>
+
+    <footer>
+      <span><strong>vortex-scandal</strong> · Sans-IO Composable Scan, SemiJoin &amp; Merge Engine</span>
+      <span>Standalone zero-CDN explainer · Benchmark data in <code>docs/explainer/data.js</code></span>
+    </footer>
+  </main>
+
+  <script src="./data.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>

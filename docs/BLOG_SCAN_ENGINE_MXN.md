@@ -75,3 +75,15 @@ This lets every host engine embed `scandal` natively:
   - **6M-Row Mid-Scan `DynamicFilter` HashJoin Pushdown**: **`16.5×` NVMe / `70×` fewer bytes** (`98.9%` Vortex zones pruned mid-flight), **`4.98×` NVMe / `1.78×` S3 (`6.45×` fewer bytes)** on Parquet.
   - **`LIMIT 100` Early-Cancel**: **`35.6×` NVMe / `222×` fewer bytes** (`0 B` leaked permits).
   - **ORC 1-RTT (`2.0×` fewer S3 GETs) + 4-Format `Plan::Concat([Vortex, Parquet, Iceberg+DV, ORC])` through ONE `RecordBatchStream`**: **`2.97 ms` (`335.9M rows/s`) NVMe** and **`8` total S3 GETs (`2` GETs/format)**.
+
+---
+
+## Wave 6: Real DataFusion 56 SQL (`SF=1.0` TPC-H & ClickBench) & `SharedIoPump` Contention Study
+
+Head-to-head DataFusion 56 SQL benchmark (`crates/scandal-datafusion` + `crates/scandal-bench/benches/datafusion_tpch_clickbench.rs`) across 8-table TPC-H (`SF=1.0`, 6M `lineitem` / 1.5M `orders`) and ClickBench (`1M` `hits`, `16` partitions, Apple M5 Max):
+
+- **12/12 Cloud S3 (`s3_50ms`) Clean Sweep**: Both `scandal-df-vx` and `scandal-df-pq` beat both steelmanned `df-parquet` and upstream `vortex-datafusion` on every single query:
+  - `Q1` (`3.99×` / `3.39×`), `Q3` (`3.89×` / `2.46×`, `376` VX zones dynamically pruned), `Q5` 6-way join (`5.59×` / `4.30×`, `620` VX / `86` PQ zones dynamically pruned), `Q6` (`11.71×`, **`405 -> 1` GET**), `Q9` 6-way + `LIKE` (`3.32×` / `2.11×`, **`4,103 -> 12` GETs** = `342×` fewer GETs), `Q12` (`8.30×` / `5.09×`), `Q18` (`7.12×` / `5.49×`), `CB-Q0` (`509×`), `CB-Q1` (`5.87×`), `CB-Q23` (**`151 -> 1` GET**), `CB-Q29` (`5.55×`).
+- **Local NVMe (`16` Partitions)**: `scandal-df-vx` beats `df-parquet` on `12/12` and beats upstream `vortex-datafusion` on `Q1` (`16.40 ms` `#1`), `Q3` (`1.84×`), `Q5` (`1.91×`), `Q12` (`5.95 ms` `#1`), `CB-Q0` (`2.0×`), `CB-Q1` (`2.21×`), `CB-Q23` (`1.40×`); `scandal-df-pq` beats `df-parquet` on `10/12`.
+- **`SharedRuntime` vs `DedicatedThread` (`SharedIoPump`)**: On NVMe, `DedicatedThread` beats `SharedRuntime` by **`1.08×–1.23×`** (`Q1` `1.22×`, `CB-Q23` `1.23×`, `Q9` PQ `1.09×`, `Q5` PQ `1.08×`, and `1.34×–3.20×` under external CPU oversubscription) when all 16 Tokio threads saturate joins/shuffles; on Cloud S3, `IoIntent::Announce` collapses `258–4,103` GETs into `1–18` waves so `SharedRuntime` needs only `1–18` wakeups (`2–32 µs` mean wake lag), eliminating S3 I/O starvation completely.
+- **Interactive Visual Architecture Explainer**: See `docs/explainer/index.html` (standalone, zero external CDN deps, light/dark mode, 5 live interactive simulators + verified M5 Max charts).

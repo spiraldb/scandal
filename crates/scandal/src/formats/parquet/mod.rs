@@ -500,15 +500,22 @@ impl ParquetPlanBuilder {
                 continue;
             }
 
-            let mut rg_live_rows = 0u64;
-            for w in &windows {
-                rg_live_rows = rg_live_rows.saturating_add(w.end.saturating_sub(w.start));
-            }
-            total_rows = total_rows.saturating_add(rg_live_rows);
-
-            let data_plan = if windows.len() == 1 {
-                let win = windows[0].clone();
+            for win in windows {
                 let win_len = win.end.saturating_sub(win.start);
+                if win_len == 0 {
+                    continue;
+                }
+                total_rows = total_rows.saturating_add(win_len);
+
+                let zones = Arc::new(ParquetZoneSource::new_for_windows(
+                    rg_idx,
+                    std::slice::from_ref(&win),
+                    Arc::clone(&metadata),
+                    schema_map.clone(),
+                    self.session.clone(),
+                    Arc::clone(&bloom_store),
+                ));
+
                 let table = ParquetRowGroupFieldTable::new(
                     self.object_id,
                     effective_file_len,
@@ -520,55 +527,20 @@ impl ParquetPlanBuilder {
                     schema_map.clone(),
                     self.session.clone(),
                     Arc::clone(&next_share_id),
-                    shared_dicts,
+                    Arc::clone(&shared_dicts),
                 )
                 .with_sorted_key_col(self.sorted_key_col);
-                Arc::new(Plan::Struct {
+
+                let data_plan = Arc::new(Plan::Struct {
                     row_count: win_len,
                     fields: Arc::new(table),
-                })
-            } else {
-                let mut window_plans = Vec::with_capacity(windows.len());
-                for win in windows {
-                    let win_len = win.end.saturating_sub(win.start);
-                    let table = ParquetRowGroupFieldTable::new(
-                        self.object_id,
-                        effective_file_len,
-                        rg_idx,
-                        rg_rows,
-                        win,
-                        Arc::clone(&metadata),
-                        arrow_meta.clone(),
-                        schema_map.clone(),
-                        self.session.clone(),
-                        Arc::clone(&next_share_id),
-                        Arc::clone(&shared_dicts),
-                    )
-                    .with_sorted_key_col(self.sorted_key_col);
-                    window_plans.push(Arc::new(Plan::Struct {
-                        row_count: win_len,
-                        fields: Arc::new(table),
-                    }));
-                }
-                Arc::new(Plan::Concat {
-                    row_count: rg_live_rows,
-                    row_space: RowSpace::Dense,
-                    dtype: schema_map.vortex_dtype().clone(),
-                    children: window_plans,
-                })
-            };
+                });
 
-            let zones = Arc::new(ParquetZoneSource::new(
-                rg_idx,
-                Arc::clone(&metadata),
-                schema_map.clone(),
-                self.session.clone(),
-                Arc::clone(&bloom_store),
-            ));
-            rg_plans.push(Arc::new(Plan::Zoned {
-                data: data_plan,
-                zones,
-            }));
+                rg_plans.push(Arc::new(Plan::Zoned {
+                    data: data_plan,
+                    zones,
+                }));
+            }
         }
 
         if rg_plans.is_empty() {
