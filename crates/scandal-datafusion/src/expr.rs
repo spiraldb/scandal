@@ -6,10 +6,16 @@ use std::cmp::Ordering as CmpOrdering;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use arrow_array::{
+    Array as ArrowArray, ArrayRef as ArrowArrayRef, BooleanArray, Date32Array, Int8Array,
+    Int16Array, Int32Array, Int64Array, RecordBatch, UInt8Array, UInt16Array, UInt32Array,
+    UInt64Array, new_null_array,
+};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use bytes::Bytes;
 use datafusion::common::ScalarValue;
 use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::logical_expr::ColumnarValue;
 use datafusion::logical_expr::expr::InList as LogicalInList;
 use datafusion::logical_expr::{Between, BinaryExpr as LogicalBinaryExpr, Expr, Like, Operator};
 use datafusion::physical_expr::expressions::{
@@ -23,7 +29,7 @@ use datafusion::physical_expr::{
 use datafusion::physical_expr_common::physical_expr::{
     snapshot_generation, snapshot_physical_expr,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use scandal::compile::{CompareMode, CompareOp, PredicateExpr};
 use scandal::host::{DynamicFilter, DynamicFilterSyncHook, DynamicValue};
 use scandal::plan::FieldId;
@@ -317,7 +323,36 @@ pub fn build_dynamic_filter_hook(
     projection: Arc<[usize]>,
     table_schema: SchemaRef,
 ) -> DynamicFilterSyncHook {
+    build_dynamic_filter_hook_with_bounds(
+        dynamic_exprs,
+        projection,
+        table_schema,
+        Arc::new(FxHashMap::default()),
+    )
+}
+
+/// Builds a lock-free [`DynamicFilterSyncHook`] with exact per-column non-null `[file_min, file_max]`
+/// bounds so 100%-tautological join bounds (e.g. `l_suppkey >= 1 AND l_suppkey <= 10000`) are elided
+/// without paying an extra runtime `DynamicFilter` pass.
+#[must_use]
+pub fn build_dynamic_filter_hook_with_bounds(
+    dynamic_exprs: Vec<Arc<dyn PhysicalExpr>>,
+    projection: Arc<[usize]>,
+    table_schema: SchemaRef,
+    file_int_bounds: Arc<FxHashMap<FieldId, (i64, i64)>>,
+) -> DynamicFilterSyncHook {
     let seen_gens: Vec<AtomicU64> = dynamic_exprs.iter().map(|_| AtomicU64::new(0)).collect();
+    let single_proj_cols: Vec<Option<usize>> = dynamic_exprs
+        .iter()
+        .map(|e| {
+            let cols = collect_columns(e);
+            if e.children().len() == 1 && cols.len() == 1 {
+                cols.into_iter().next().map(|c| c.index())
+            } else {
+                None
+            }
+        })
+        .collect();
     Arc::new(move |runtime_filter: &DynamicFilter| {
         for (idx, expr) in dynamic_exprs.iter().enumerate() {
             let cur_gen = snapshot_generation(expr);
@@ -337,8 +372,10 @@ pub fn build_dynamic_filter_hook(
             if let Ok(snapshot) = snapshot_physical_expr(Arc::clone(expr)) {
                 apply_dynamic_snapshot(
                     &snapshot,
+                    single_proj_cols[idx],
                     &projection,
                     table_schema.as_ref(),
+                    &file_int_bounds,
                     runtime_filter,
                 );
             }
@@ -716,8 +753,10 @@ fn build_like_filter(
 
 fn apply_dynamic_snapshot(
     snapshot: &Arc<dyn PhysicalExpr>,
+    single_proj_idx: Option<usize>,
     projection: &[usize],
     table_schema: &Schema,
+    file_int_bounds: &FxHashMap<FieldId, (i64, i64)>,
     runtime_filter: &DynamicFilter,
 ) {
     if let Some(lit) = expr_any(snapshot).downcast_ref::<PhysicalLiteral>() {
@@ -738,8 +777,39 @@ fn apply_dynamic_snapshot(
         return;
     }
 
+    let mut all_bound_cols: FxHashSet<FieldId> = FxHashSet::default();
+    let mut int_bounds: FxHashMap<FieldId, (usize, Option<i64>, Option<i64>)> =
+        FxHashMap::default();
+    let mut opaque_conjuncts: Vec<Arc<dyn PhysicalExpr>> = Vec::new();
     for conjunct in split_physical_conjunction(snapshot) {
-        apply_dynamic_conjunct(conjunct, projection, table_schema, runtime_filter);
+        for phys_col in collect_columns(conjunct) {
+            if let Some(&tbl_idx) = projection.get(phys_col.index()) {
+                all_bound_cols.insert(FieldId(tbl_idx));
+            }
+        }
+        if !apply_dynamic_conjunct(
+            conjunct,
+            projection,
+            table_schema,
+            file_int_bounds,
+            runtime_filter,
+            &mut all_bound_cols,
+            &mut int_bounds,
+        ) {
+            opaque_conjuncts.push(Arc::clone(conjunct));
+        }
+    }
+
+    for conj in &opaque_conjuncts {
+        try_extract_opaque_lookup_filter(
+            conj,
+            single_proj_idx,
+            projection,
+            table_schema,
+            &all_bound_cols,
+            &int_bounds,
+            runtime_filter,
+        );
     }
 }
 
@@ -747,52 +817,69 @@ fn apply_dynamic_conjunct(
     conjunct: &Arc<dyn PhysicalExpr>,
     projection: &[usize],
     table_schema: &Schema,
+    file_int_bounds: &FxHashMap<FieldId, (i64, i64)>,
     runtime_filter: &DynamicFilter,
-) {
+    all_bound_cols: &mut FxHashSet<FieldId>,
+    int_bounds: &mut FxHashMap<FieldId, (usize, Option<i64>, Option<i64>)>,
+) -> bool {
     let any = expr_any(conjunct);
     if let Some(lit) = any.downcast_ref::<PhysicalLiteral>() {
         if matches!(lit.value(), ScalarValue::Boolean(Some(false) | None)) {
             let _ = runtime_filter.publish_empty(FieldId(0));
         }
-        return;
+        return true;
     }
     if let Some(bin) = any.downcast_ref::<PhysicalBinaryExpr>() {
         if let (Some((col, _)), Some(sv)) = (
             extract_physical_col(bin.left(), projection, table_schema),
             extract_physical_lit(bin.right()),
         ) {
-            apply_dynamic_bound(col, *bin.op(), sv, runtime_filter);
-            return;
+            all_bound_cols.insert(col);
+            if let Some(proj_idx) = extract_physical_proj_idx(bin.left()) {
+                record_int_bound(col, proj_idx, *bin.op(), sv, int_bounds);
+            }
+            if !is_tautological_int_bound(col, *bin.op(), sv, file_int_bounds) {
+                apply_dynamic_bound(col, *bin.op(), sv, runtime_filter);
+            }
+            return true;
         }
         if let (Some(sv), Some((col, _))) = (
             extract_physical_lit(bin.left()),
             extract_physical_col(bin.right(), projection, table_schema),
         ) && let Some(flipped) = flip_operator(*bin.op())
         {
-            apply_dynamic_bound(col, flipped, sv, runtime_filter);
+            all_bound_cols.insert(col);
+            if let Some(proj_idx) = extract_physical_proj_idx(bin.right()) {
+                record_int_bound(col, proj_idx, flipped, sv, int_bounds);
+            }
+            if !is_tautological_int_bound(col, flipped, sv, file_int_bounds) {
+                apply_dynamic_bound(col, flipped, sv, runtime_filter);
+            }
+            return true;
         }
-        return;
+        return false;
     }
     if let Some(in_list) = any.downcast_ref::<InListExpr>()
         && !in_list.negated()
     {
         let Some((col, _)) = extract_physical_col(in_list.expr(), projection, table_schema) else {
-            return;
+            return true;
         };
+        all_bound_cols.insert(col);
         if in_list.is_empty() {
             let _ = runtime_filter.publish_empty(col);
-            return;
+            return true;
         }
         let mut values = Vec::with_capacity(in_list.list().len());
         for item in in_list.list() {
             let Some(sv) = extract_physical_lit(item) else {
-                return;
+                return true;
             };
             if sv.is_null() {
                 continue;
             }
             let Some(dv) = df_scalar_to_dynamic_value(sv) else {
-                return;
+                return true;
             };
             values.push(dv);
         }
@@ -804,6 +891,309 @@ fn apply_dynamic_conjunct(
             let min_bits = values.len().saturating_mul(10).max(256);
             let _ = runtime_filter.publish_bloom(col, min_bits, values);
         }
+        return true;
+    }
+    false
+}
+
+fn extract_physical_proj_idx(expr: &Arc<dyn PhysicalExpr>) -> Option<usize> {
+    let any = expr_any(expr);
+    if let Some(col) = any.downcast_ref::<PhysicalColumn>() {
+        return Some(col.index());
+    }
+    if let Some(cast) = any.downcast_ref::<CastExpr>() {
+        return extract_physical_proj_idx(cast.expr());
+    }
+    if let Some(cast) = any.downcast_ref::<TryCastExpr>() {
+        return extract_physical_proj_idx(cast.expr());
+    }
+    None
+}
+
+fn scalar_to_i64(sv: &ScalarValue) -> Option<i64> {
+    match sv {
+        ScalarValue::Int8(Some(v)) => Some(i64::from(*v)),
+        ScalarValue::Int16(Some(v)) => Some(i64::from(*v)),
+        ScalarValue::Int32(Some(v)) | ScalarValue::Date32(Some(v)) => Some(i64::from(*v)),
+        ScalarValue::Int64(Some(v)) | ScalarValue::Date64(Some(v)) => Some(*v),
+        ScalarValue::UInt8(Some(v)) => Some(i64::from(*v)),
+        ScalarValue::UInt16(Some(v)) => Some(i64::from(*v)),
+        ScalarValue::UInt32(Some(v)) => Some(i64::from(*v)),
+        ScalarValue::UInt64(Some(v)) => i64::try_from(*v).ok(),
+        _ => None,
+    }
+}
+
+fn is_tautological_int_bound(
+    col: FieldId,
+    op: Operator,
+    sv: &ScalarValue,
+    file_int_bounds: &FxHashMap<FieldId, (i64, i64)>,
+) -> bool {
+    let Some(&(file_lo, file_hi)) = file_int_bounds.get(&col) else {
+        return false;
+    };
+    let Some(val) = scalar_to_i64(sv) else {
+        return false;
+    };
+    match op {
+        Operator::GtEq => val <= file_lo,
+        Operator::Gt => val < file_lo,
+        Operator::LtEq => val >= file_hi,
+        Operator::Lt => val > file_hi,
+        _ => false,
+    }
+}
+
+fn record_int_bound(
+    col: FieldId,
+    proj_idx: usize,
+    op: Operator,
+    sv: &ScalarValue,
+    int_bounds: &mut FxHashMap<FieldId, (usize, Option<i64>, Option<i64>)>,
+) {
+    let Some(val) = scalar_to_i64(sv) else {
+        return;
+    };
+    let entry = int_bounds.entry(col).or_insert((proj_idx, None, None));
+    entry.0 = proj_idx;
+    match op {
+        Operator::Eq => {
+            entry.1 = Some(entry.1.map_or(val, |lo| lo.max(val)));
+            entry.2 = Some(entry.2.map_or(val, |hi| hi.min(val)));
+        }
+        Operator::GtEq => {
+            entry.1 = Some(entry.1.map_or(val, |lo| lo.max(val)));
+        }
+        Operator::Gt => {
+            let next = val.saturating_add(1);
+            entry.1 = Some(entry.1.map_or(next, |lo| lo.max(next)));
+        }
+        Operator::LtEq => {
+            entry.2 = Some(entry.2.map_or(val, |hi| hi.min(val)));
+        }
+        Operator::Lt => {
+            let prev = val.saturating_sub(1);
+            entry.2 = Some(entry.2.map_or(prev, |hi| hi.min(prev)));
+        }
+        _ => {}
+    }
+}
+
+/// Evaluates an opaque single-column DataFusion runtime filter conjunct (e.g. `HashJoinExec`'s
+/// `HashTableLookupExpr`, whose `children()` is empty so `collect_columns` returns `{}`) **once**
+/// over a bounded integer key domain `[lo..=hi]` (`<= 1,000,000` keys) when the snapshot generation
+/// advances, publishing an L1-resident Bloom filter / `InSet` into `scandal`'s `DynamicFilter`!
+fn try_extract_opaque_lookup_filter(
+    conj: &Arc<dyn PhysicalExpr>,
+    single_proj_idx: Option<usize>,
+    projection: &[usize],
+    table_schema: &Schema,
+    all_bound_cols: &FxHashSet<FieldId>,
+    int_bounds: &FxHashMap<FieldId, (usize, Option<i64>, Option<i64>)>,
+    runtime_filter: &DynamicFilter,
+) {
+    let cols = collect_columns(conj);
+    let resolved_target: Option<(FieldId, usize, i64, i64)> = if cols.len() == 1 {
+        cols.into_iter().next().and_then(|phys_col| {
+            let proj_idx = phys_col.index();
+            if let Some(expected_idx) = single_proj_idx
+                && expected_idx != proj_idx
+            {
+                return None;
+            }
+            let &table_idx = projection.get(proj_idx)?;
+            let col = FieldId(table_idx);
+            let &(_, lo_opt, hi_opt) = int_bounds.get(&col)?;
+            Some((col, proj_idx, lo_opt?, hi_opt?))
+        })
+    } else if cols.is_empty()
+        && let Some(expected_proj_idx) = single_proj_idx
+        && all_bound_cols.len() == 1
+        && int_bounds.len() == 1
+        && format!("{conj}") == "hash_lookup"
+    {
+        int_bounds
+            .iter()
+            .next()
+            .and_then(|(&col, &(proj_idx, lo_opt, hi_opt))| {
+                if proj_idx != expected_proj_idx || !all_bound_cols.contains(&col) {
+                    return None;
+                }
+                Some((col, proj_idx, lo_opt?, hi_opt?))
+            })
+    } else {
+        None
+    };
+
+    let Some((col, proj_idx, lo, hi)) = resolved_target else {
+        return;
+    };
+    let Some(field) = table_schema.fields().get(col.0) else {
+        return;
+    };
+    if lo > hi {
+        return;
+    }
+    let Some(span) = hi.checked_sub(lo).and_then(|d| usize::try_from(d).ok()) else {
+        return;
+    };
+    if span >= 1_000_000 {
+        return;
+    }
+    let domain_len = span + 1;
+    let is_unsigned = matches!(
+        field.data_type(),
+        DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64
+    );
+    if proj_idx >= projection.len()
+        || !matches!(
+            field.data_type(),
+            DataType::Int8
+                | DataType::Int16
+                | DataType::Int32
+                | DataType::Date32
+                | DataType::Int64
+                | DataType::UInt8
+                | DataType::UInt16
+                | DataType::UInt32
+                | DataType::UInt64
+        )
+    {
+        return;
+    }
+
+    const PROBE_CHUNK: usize = 8192;
+    let base_chunk = domain_len.min(PROBE_CHUNK);
+    let mut proj_fields = Vec::with_capacity(projection.len());
+    let mut template_null_cols: Vec<ArrowArrayRef> = Vec::with_capacity(projection.len());
+    for (slot, &tbl_idx) in projection.iter().enumerate() {
+        let Some(f) = table_schema.fields().get(tbl_idx) else {
+            return;
+        };
+        if slot == proj_idx {
+            proj_fields.push(Arc::clone(f));
+        } else {
+            proj_fields.push(Arc::new(f.as_ref().clone().with_nullable(true)));
+        }
+        template_null_cols.push(new_null_array(f.data_type(), base_chunk));
+    }
+    let probe_schema = Arc::new(Schema::new(proj_fields));
+
+    let mut values: Vec<DynamicValue> = Vec::new();
+    let mut offset = 0_usize;
+    while offset < domain_len {
+        let chunk_len = (domain_len - offset).min(PROBE_CHUNK);
+        let chunk_lo = lo + i64::try_from(offset).unwrap_or(0);
+        let chunk_hi = chunk_lo + i64::try_from(chunk_len - 1).unwrap_or(0);
+
+        let Some(key_arr) = build_domain_chunk_array(field.data_type(), chunk_lo, chunk_hi) else {
+            return;
+        };
+        let mut batch_cols = Vec::with_capacity(projection.len());
+        for (slot, null_col) in template_null_cols.iter().enumerate() {
+            if slot == proj_idx {
+                batch_cols.push(Arc::clone(&key_arr));
+            } else if chunk_len == null_col.len() {
+                batch_cols.push(Arc::clone(null_col));
+            } else {
+                batch_cols.push(null_col.slice(0, chunk_len));
+            }
+        }
+        let Ok(probe_batch) = RecordBatch::try_new(Arc::clone(&probe_schema), batch_cols) else {
+            return;
+        };
+        match conj.evaluate(&probe_batch) {
+            Ok(ColumnarValue::Array(res_arr)) => {
+                let Some(bool_arr) = res_arr.as_any().downcast_ref::<BooleanArray>() else {
+                    return;
+                };
+                if bool_arr.len() != chunk_len {
+                    return;
+                }
+                if bool_arr.true_count() > 0 {
+                    for i in 0..chunk_len {
+                        if bool_arr.is_valid(i) && bool_arr.value(i) {
+                            let v_i64 = chunk_lo + i64::try_from(i).unwrap_or(0);
+                            if is_unsigned {
+                                if let Ok(u) = u64::try_from(v_i64) {
+                                    values.push(DynamicValue::U64(u));
+                                }
+                            } else {
+                                values.push(DynamicValue::I64(v_i64));
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(ColumnarValue::Scalar(ScalarValue::Boolean(Some(true)))) => {
+                for i in 0..chunk_len {
+                    let v_i64 = chunk_lo + i64::try_from(i).unwrap_or(0);
+                    if is_unsigned {
+                        if let Ok(u) = u64::try_from(v_i64) {
+                            values.push(DynamicValue::U64(u));
+                        }
+                    } else {
+                        values.push(DynamicValue::I64(v_i64));
+                    }
+                }
+            }
+            Ok(ColumnarValue::Scalar(ScalarValue::Boolean(Some(false) | None))) => {}
+            _ => return,
+        }
+        offset += chunk_len;
+    }
+
+    if values.is_empty() {
+        return;
+    }
+    if values.len().saturating_mul(2) >= domain_len {
+        return;
+    }
+    if values.len() <= 256 {
+        let _ = runtime_filter.publish_in_set(col, values);
+    } else {
+        let min_bits = values.len().saturating_mul(16).max(256);
+        let _ = runtime_filter.publish_bloom(col, min_bits, values);
+    }
+}
+
+fn build_domain_chunk_array(dt: &DataType, lo: i64, hi: i64) -> Option<ArrowArrayRef> {
+    match dt {
+        DataType::Int8 => {
+            let (lo8, hi8) = (i8::try_from(lo).ok()?, i8::try_from(hi).ok()?);
+            Some(Arc::new(Int8Array::from_iter_values(lo8..=hi8)))
+        }
+        DataType::Int16 => {
+            let (lo16, hi16) = (i16::try_from(lo).ok()?, i16::try_from(hi).ok()?);
+            Some(Arc::new(Int16Array::from_iter_values(lo16..=hi16)))
+        }
+        DataType::Int32 => {
+            let (lo32, hi32) = (i32::try_from(lo).ok()?, i32::try_from(hi).ok()?);
+            Some(Arc::new(Int32Array::from_iter_values(lo32..=hi32)))
+        }
+        DataType::Date32 => {
+            let (lo32, hi32) = (i32::try_from(lo).ok()?, i32::try_from(hi).ok()?);
+            Some(Arc::new(Date32Array::from_iter_values(lo32..=hi32)))
+        }
+        DataType::Int64 => Some(Arc::new(Int64Array::from_iter_values(lo..=hi))),
+        DataType::UInt8 => {
+            let (lo8, hi8) = (u8::try_from(lo).ok()?, u8::try_from(hi).ok()?);
+            Some(Arc::new(UInt8Array::from_iter_values(lo8..=hi8)))
+        }
+        DataType::UInt16 => {
+            let (lo16, hi16) = (u16::try_from(lo).ok()?, u16::try_from(hi).ok()?);
+            Some(Arc::new(UInt16Array::from_iter_values(lo16..=hi16)))
+        }
+        DataType::UInt32 => {
+            let (lo32, hi32) = (u32::try_from(lo).ok()?, u32::try_from(hi).ok()?);
+            Some(Arc::new(UInt32Array::from_iter_values(lo32..=hi32)))
+        }
+        DataType::UInt64 => {
+            let (lo64, hi64) = (u64::try_from(lo).ok()?, u64::try_from(hi).ok()?);
+            Some(Arc::new(UInt64Array::from_iter_values(lo64..=hi64)))
+        }
+        _ => None,
     }
 }
 
@@ -951,8 +1341,10 @@ fn df_scalar_to_dynamic_value(sv: &ScalarValue) -> Option<DynamicValue> {
     match sv {
         ScalarValue::Int8(Some(v)) => Some(DynamicValue::I64(i64::from(*v))),
         ScalarValue::Int16(Some(v)) => Some(DynamicValue::I64(i64::from(*v))),
-        ScalarValue::Int32(Some(v)) => Some(DynamicValue::I64(i64::from(*v))),
-        ScalarValue::Int64(Some(v)) => Some(DynamicValue::I64(*v)),
+        ScalarValue::Int32(Some(v)) | ScalarValue::Date32(Some(v)) => {
+            Some(DynamicValue::I64(i64::from(*v)))
+        }
+        ScalarValue::Int64(Some(v)) | ScalarValue::Date64(Some(v)) => Some(DynamicValue::I64(*v)),
         ScalarValue::UInt8(Some(v)) => Some(DynamicValue::U64(u64::from(*v))),
         ScalarValue::UInt16(Some(v)) => Some(DynamicValue::U64(u64::from(*v))),
         ScalarValue::UInt32(Some(v)) => Some(DynamicValue::U64(u64::from(*v))),

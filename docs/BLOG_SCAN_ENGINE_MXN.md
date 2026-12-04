@@ -87,3 +87,13 @@ Head-to-head DataFusion 56 SQL benchmark (`crates/scandal-datafusion` + `crates/
 - **Local NVMe (`16` Partitions)**: `scandal-df-vx` beats `df-parquet` on `12/12` and beats upstream `vortex-datafusion` on `Q1` (`16.40 ms` `#1`), `Q3` (`1.84×`), `Q5` (`1.91×`), `Q12` (`5.95 ms` `#1`), `CB-Q0` (`2.0×`), `CB-Q1` (`2.21×`), `CB-Q23` (`1.40×`); `scandal-df-pq` beats `df-parquet` on `10/12`.
 - **`SharedRuntime` vs `DedicatedThread` (`SharedIoPump`)**: On NVMe, `DedicatedThread` beats `SharedRuntime` by **`1.08×–1.23×`** (`Q1` `1.22×`, `CB-Q23` `1.23×`, `Q9` PQ `1.09×`, `Q5` PQ `1.08×`, and `1.34×–3.20×` under external CPU oversubscription) when all 16 Tokio threads saturate joins/shuffles; on Cloud S3, `IoIntent::Announce` collapses `258–4,103` GETs into `1–18` waves so `SharedRuntime` needs only `1–18` wakeups (`2–32 µs` mean wake lag), eliminating S3 I/O starvation completely.
 - **Interactive Visual Architecture Explainer**: See `docs/explainer/index.html` (standalone, zero external CDN deps, light/dark mode, 5 live interactive simulators + verified M5 Max charts).
+
+---
+
+## Wave 7: 17-Query SQL Sweep, `10M`-Row ClickBench, `Probe::Random` + `S3FifoCache`, and Crate-Split Readiness
+
+- **17/17 Cloud S3 (`s3_50ms`) Clean Sweep (`SF=1.0` 12 TPC-H + 5 ClickBench) & 5/5 `10M`-Row ClickBench S3 Sweep**:
+  - `Q4` (`5.06×` / `4.55×`, `703` dyn zones, NVMe `#1` `3.58 ms`), `Q7` (`4.01×`, `991 -> 8` GETs), `Q9` (`DynamicBloom` pushdown cutting PQ NVMe `46.5 -> 34.99 ms` beating `df-parquet`, S3 `4,103 -> 13` GETs), `Q10` (NVMe `#1` `10.40 ms` = `1.65×` vs VX-DF, `2.41×` vs DF-PQ), `Q14` (`12.13×` S3 `187 -> 2` GETs, `2.22×` PQ NVMe), `Q18` (NVMe `#1` `41.09 ms`, S3 `7.96×`/`6.25×`), `Q19` (`3,861 -> 10` GETs = `386×` fewer GETs).
+  - **`10M`-Row ClickBench**: `CB-Q1` (`58.8×` S3 / `1.78×` NVMe), `CB-Q29` (`16.07×` S3 / `#1` NVMe `16.92 ms`), `DedicatedThread` `1.19×–1.23×` NVMe wins on CPU-saturated `CB-Q20`/`CB-Q23`.
+- **Unified 3-Pattern Storage Taxonomy (`Scan` / `Probe` [`Sorted` & `Random`] / `Merge`)**: Driver 4 (`Probe::Random` for unsorted streaming Iceberg `_row_id` & composite keys, zero read-ahead, `CoalesceConfig::point_probe()`), `S3FifoCache` with protected `CacheTier::Pinned(Footer|ZoneMap|Bloom|DictValues)` resisting scan pollution under Zipf(1.1) (`>= 90%` warm cache hit rate, `0` physical GETs), and `ProbeRouter` (Jump Consistent Hash + bounded-load spillover) as the cluster-affinity dual of `Scan::splitter`.
+- **Modularity & Crate-Split Readiness**: slim `--no-default-features` `Scan`-only `scandal` core (`48/48` tests), optional `semi-join`/`merge`/`probe` driver features, and zero `pub(crate)` backdoors across all 36 files (`25,250` LOC) of all 5 formats (`docs/CRATE_SPLIT_PLAN.md`).

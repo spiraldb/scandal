@@ -1,0 +1,670 @@
+//! Scan-resistant, frequency-aware `S3FifoCache<K, V>` with a protected pinned metadata/dict tier.
+//!
+//! Implements the S3-FIFO eviction algorithm (Yang et al., SOSP '23) augmented with a **Pinned Tier**
+//! for index/dictionary metadata (`Footer`, `ZoneMap`, `Bloom`, `DictValues`):
+//! - **Pinned Tier (`CacheTier::Pinned`)**: Holds hot structural metadata (`Footer`, `ZoneMap`,
+//!   `Bloom`, `DictValues`) up to a configurable reserve (`pinned_cap_bytes`) that is **immune to
+//!   cold payload eviction** — one-hit-wonder point-lookup waves can never evict hot index or
+//!   dictionary pages!
+//! - **Small FIFO (`10%` of unpinned capacity)**: Admits newly fetched `CacheTier::Data` segments
+//!   with 2-bit `freq = 0`. If `freq > 0` upon reaching the tail of Small, promotes to Main (`freq = 0`);
+//!   otherwise evicts to the compact Ghost FIFO (`0` value bytes retained).
+//! - **Main FIFO (`90%` of unpinned capacity)**: Re-inserts tail entries with `freq > 0` while
+//!   decrementing `freq = freq - 1` (clock-style second chance); evicts when `freq == 0`.
+//! - **Ghost FIFO**: Tracks recently evicted Small keys (`<= max_ghost_entries`). A hit in Ghost
+//!   admits the re-fetched item **directly into Main**, rescuing Zipfian warm keys that missed a
+//!   second access inside the small 10% window!
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::hash::Hash;
+
+use hashbrown::HashMap;
+use parking_lot::Mutex;
+use rustc_hash::{FxBuildHasher, FxHashSet};
+
+/// Tier classification protecting structural/dictionary metadata from cold data-page churn.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CacheTier {
+    /// Regular data/payload segment admitted through scan-resistant Small -> Main S3-FIFO.
+    #[default]
+    Data,
+    /// Structural index or dictionary segment (`Footer`, `ZoneMap`, `Bloom`, `DictValues`)
+    /// protected inside the pinned reserve so cold point-lookup floods never evict it.
+    Pinned(PinnedKind),
+}
+
+/// Sub-kind of structural segment stored in the pinned reserve tier.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum PinnedKind {
+    Footer,
+    ZoneMap,
+    Bloom,
+    DictValues,
+}
+
+/// Telemetry snapshot for [`S3FifoCache`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct S3FifoStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub ghost_hits: u64,
+    pub promotions_to_main: u64,
+    pub small_evictions: u64,
+    pub main_evictions: u64,
+    pub pinned_bytes: usize,
+    pub small_bytes: usize,
+    pub main_bytes: usize,
+    pub ghost_len: usize,
+}
+
+impl S3FifoStats {
+    /// Returns the observed cache hit ratio in `[0.0, 1.0]`.
+    #[must_use]
+    pub fn hit_rate(&self) -> f64 {
+        let total = self.hits.saturating_add(self.misses);
+        if total == 0 {
+            0.0
+        } else {
+            (self.hits as f64) / (total as f64)
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum ResidentLoc {
+    Pinned,
+    Small,
+    Main,
+}
+
+struct ResidentEntry<V> {
+    value: V,
+    weight_bytes: usize,
+    loc: ResidentLoc,
+    /// 2-bit saturating frequency counter (`0..=3`), incremented on `get` and decremented on Main clock sweep.
+    freq: u8,
+}
+
+struct S3FifoInner<K, V> {
+    data_cap_bytes: usize,
+    small_target_bytes: usize,
+    pinned_cap_bytes: usize,
+    max_ghost_entries: usize,
+
+    entries: HashMap<K, ResidentEntry<V>, FxBuildHasher>,
+    pinned_fifo: VecDeque<K>,
+    small_fifo: VecDeque<K>,
+    main_fifo: VecDeque<K>,
+    ghost_fifo: VecDeque<K>,
+    ghost_set: FxHashSet<K>,
+
+    pinned_bytes: usize,
+    small_bytes: usize,
+    main_bytes: usize,
+
+    hits: u64,
+    misses: u64,
+    ghost_hits: u64,
+    promotions_to_main: u64,
+    small_evictions: u64,
+    main_evictions: u64,
+}
+
+impl<K: Clone + Eq + Hash, V: Clone> S3FifoInner<K, V> {
+    fn new(data_cap_bytes: usize, pinned_cap_bytes: usize, max_ghost_entries: usize) -> Self {
+        // S3-FIFO canonical split: 10% Small probationary FIFO, 90% Main protected FIFO.
+        let small_target_bytes = (data_cap_bytes / 10).max(1);
+        Self {
+            data_cap_bytes,
+            small_target_bytes,
+            pinned_cap_bytes,
+            max_ghost_entries: max_ghost_entries.max(64),
+            entries: HashMap::with_hasher(FxBuildHasher),
+            pinned_fifo: VecDeque::new(),
+            small_fifo: VecDeque::new(),
+            main_fifo: VecDeque::new(),
+            ghost_fifo: VecDeque::new(),
+            ghost_set: FxHashSet::default(),
+            pinned_bytes: 0,
+            small_bytes: 0,
+            main_bytes: 0,
+            hits: 0,
+            misses: 0,
+            ghost_hits: 0,
+            promotions_to_main: 0,
+            small_evictions: 0,
+            main_evictions: 0,
+        }
+    }
+
+    fn get(&mut self, key: &K) -> Option<V> {
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.freq = (entry.freq + 1).min(3);
+            self.hits += 1;
+            Some(entry.value.clone())
+        } else {
+            self.misses += 1;
+            None
+        }
+    }
+
+    fn insert(&mut self, key: K, value: V, weight_bytes: usize, tier: CacheTier) -> bool {
+        let weight = weight_bytes.max(1);
+
+        // Update in place if already resident.
+        if let Some(existing) = self.entries.get_mut(&key) {
+            let old_w = existing.weight_bytes;
+            existing.value = value;
+            existing.weight_bytes = weight;
+            existing.freq = (existing.freq + 1).min(3);
+            match existing.loc {
+                ResidentLoc::Pinned => {
+                    self.pinned_bytes = self
+                        .pinned_bytes
+                        .saturating_sub(old_w)
+                        .saturating_add(weight);
+                    self.evict_pinned_if_needed();
+                }
+                ResidentLoc::Small => {
+                    self.small_bytes = self
+                        .small_bytes
+                        .saturating_sub(old_w)
+                        .saturating_add(weight);
+                    self.evict_data_if_needed();
+                }
+                ResidentLoc::Main => {
+                    self.main_bytes = self.main_bytes.saturating_sub(old_w).saturating_add(weight);
+                    self.evict_data_if_needed();
+                }
+            }
+            return true;
+        }
+
+        match tier {
+            CacheTier::Pinned(_) => {
+                if self.pinned_cap_bytes > 0 && weight <= self.pinned_cap_bytes {
+                    while self.pinned_bytes.saturating_add(weight) > self.pinned_cap_bytes {
+                        if !self.evict_one_pinned() {
+                            break;
+                        }
+                    }
+                    self.pinned_bytes = self.pinned_bytes.saturating_add(weight);
+                    self.pinned_fifo.push_back(key.clone());
+                    self.entries.insert(
+                        key,
+                        ResidentEntry {
+                            value,
+                            weight_bytes: weight,
+                            loc: ResidentLoc::Pinned,
+                            freq: 1,
+                        },
+                    );
+                    return true;
+                }
+                // Fall through to Main if pinned_cap_bytes == 0 or oversized for pinned reserve.
+                if weight > self.data_cap_bytes || self.data_cap_bytes == 0 {
+                    return false;
+                }
+                self.admit_to_main(key, value, weight);
+                true
+            }
+            CacheTier::Data => {
+                if weight > self.data_cap_bytes || self.data_cap_bytes == 0 {
+                    return false;
+                }
+                if self.ghost_set.remove(&key) {
+                    self.ghost_hits += 1;
+                    self.admit_to_main(key, value, weight);
+                } else {
+                    self.admit_to_small(key, value, weight);
+                }
+                true
+            }
+        }
+    }
+
+    fn admit_to_small(&mut self, key: K, value: V, weight: usize) {
+        self.evict_before_admit(weight);
+        self.small_bytes = self.small_bytes.saturating_add(weight);
+        self.small_fifo.push_back(key.clone());
+        self.entries.insert(
+            key,
+            ResidentEntry {
+                value,
+                weight_bytes: weight,
+                loc: ResidentLoc::Small,
+                freq: 0,
+            },
+        );
+        self.evict_data_if_needed();
+    }
+
+    fn admit_to_main(&mut self, key: K, value: V, weight: usize) {
+        self.evict_before_admit(weight);
+        self.main_bytes = self.main_bytes.saturating_add(weight);
+        self.main_fifo.push_back(key.clone());
+        self.entries.insert(
+            key,
+            ResidentEntry {
+                value,
+                weight_bytes: weight,
+                loc: ResidentLoc::Main,
+                freq: 0,
+            },
+        );
+        self.evict_data_if_needed();
+    }
+
+    fn evict_before_admit(&mut self, incoming_weight: usize) {
+        while self
+            .small_bytes
+            .saturating_add(self.main_bytes)
+            .saturating_add(incoming_weight)
+            > self.data_cap_bytes
+        {
+            if !self.evict_one_data() {
+                break;
+            }
+        }
+    }
+
+    fn evict_data_if_needed(&mut self) {
+        while self.small_bytes.saturating_add(self.main_bytes) > self.data_cap_bytes {
+            if !self.evict_one_data() {
+                break;
+            }
+        }
+    }
+
+    fn evict_one_data(&mut self) -> bool {
+        if self.small_bytes >= self.small_target_bytes || self.main_fifo.is_empty() {
+            if self.evict_from_small() {
+                return true;
+            }
+        }
+        self.evict_from_main() || self.evict_from_small()
+    }
+
+    fn evict_from_small(&mut self) -> bool {
+        while let Some(k) = self.small_fifo.pop_front() {
+            let Some(mut entry) = self.entries.remove(&k) else {
+                continue;
+            };
+            self.small_bytes = self.small_bytes.saturating_sub(entry.weight_bytes);
+            if entry.freq > 0 {
+                // Accessed at least once while in Small -> promote to Main with freq reset to 0!
+                entry.loc = ResidentLoc::Main;
+                entry.freq = 0;
+                self.main_bytes = self.main_bytes.saturating_add(entry.weight_bytes);
+                self.promotions_to_main += 1;
+                self.main_fifo.push_back(k.clone());
+                self.entries.insert(k, entry);
+                // Promotion kept total bytes unchanged; if Main now overflows, evict from Main.
+                if self.small_bytes.saturating_add(self.main_bytes) > self.data_cap_bytes {
+                    return self.evict_from_main();
+                }
+                return true;
+            }
+            // Cold one-hit-wonder (`freq == 0`) -> evict immediately and record key in Ghost!
+            self.small_evictions += 1;
+            self.record_ghost(k);
+            return true;
+        }
+        false
+    }
+
+    fn evict_from_main(&mut self) -> bool {
+        while let Some(k) = self.main_fifo.pop_front() {
+            let Some(mut entry) = self.entries.remove(&k) else {
+                continue;
+            };
+            if entry.freq > 0 {
+                // Second-chance reinsertion at tail of Main with decremented frequency!
+                entry.freq -= 1;
+                self.main_fifo.push_back(k.clone());
+                self.entries.insert(k, entry);
+                continue;
+            }
+            self.main_bytes = self.main_bytes.saturating_sub(entry.weight_bytes);
+            self.main_evictions += 1;
+            return true;
+        }
+        false
+    }
+
+    fn record_ghost(&mut self, key: K) {
+        if self.ghost_set.insert(key.clone()) {
+            self.ghost_fifo.push_back(key);
+        }
+        while self.ghost_fifo.len() > self.max_ghost_entries {
+            if let Some(oldest) = self.ghost_fifo.pop_front() {
+                self.ghost_set.remove(&oldest);
+            }
+        }
+    }
+
+    fn evict_pinned_if_needed(&mut self) {
+        while self.pinned_bytes > self.pinned_cap_bytes {
+            if !self.evict_one_pinned() {
+                break;
+            }
+        }
+    }
+
+    fn evict_one_pinned(&mut self) -> bool {
+        while let Some(k) = self.pinned_fifo.pop_front() {
+            let Some(mut entry) = self.entries.remove(&k) else {
+                continue;
+            };
+            if entry.freq > 1 {
+                entry.freq -= 1;
+                self.pinned_fifo.push_back(k.clone());
+                self.entries.insert(k, entry);
+                continue;
+            }
+            self.pinned_bytes = self.pinned_bytes.saturating_sub(entry.weight_bytes);
+            return true;
+        }
+        false
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.pinned_fifo.clear();
+        self.small_fifo.clear();
+        self.main_fifo.clear();
+        self.ghost_fifo.clear();
+        self.ghost_set.clear();
+        self.pinned_bytes = 0;
+        self.small_bytes = 0;
+        self.main_bytes = 0;
+    }
+
+    fn stats(&self) -> S3FifoStats {
+        S3FifoStats {
+            hits: self.hits,
+            misses: self.misses,
+            ghost_hits: self.ghost_hits,
+            promotions_to_main: self.promotions_to_main,
+            small_evictions: self.small_evictions,
+            main_evictions: self.main_evictions,
+            pinned_bytes: self.pinned_bytes,
+            small_bytes: self.small_bytes,
+            main_bytes: self.main_bytes,
+            ghost_len: self.ghost_set.len(),
+        }
+    }
+}
+
+/// Thread-safe sharded `S3-FIFO` cache with a protected pinned metadata/dictionary tier.
+///
+/// Designed for Driver 4 (`Probe`) and point-lookup workloads where hot index/dictionary pages and
+/// Zipfian working-set data segments must survive interleaved cold scan/point-probe bursts.
+pub struct S3FifoCache<K, V> {
+    shards: Box<[Mutex<S3FifoInner<K, V>>]>,
+    shard_mask: usize,
+    data_cap_bytes: usize,
+    pinned_cap_bytes: usize,
+}
+
+impl<K: fmt::Debug, V> fmt::Debug for S3FifoCache<K, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("S3FifoCache")
+            .field("shards", &self.shards.len())
+            .field("data_cap_bytes", &self.data_cap_bytes)
+            .field("pinned_cap_bytes", &self.pinned_cap_bytes)
+            .finish()
+    }
+}
+
+impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
+    /// Creates an `S3FifoCache` with `data_cap_bytes` for Small+Main data segments and
+    /// `pinned_cap_bytes` reserved exclusively for [`CacheTier::Pinned`] metadata/dictionaries.
+    #[must_use]
+    pub fn new(data_cap_bytes: usize, pinned_cap_bytes: usize) -> Self {
+        Self::with_shards(data_cap_bytes, pinned_cap_bytes, 1, 4_096)
+    }
+
+    /// Creates a power-of-two sharded `S3FifoCache` for low-contention concurrent point-probing.
+    #[must_use]
+    pub fn with_shards(
+        data_cap_bytes: usize,
+        pinned_cap_bytes: usize,
+        num_shards: usize,
+        max_ghost_entries: usize,
+    ) -> Self {
+        let shards_pow2 = num_shards.max(1).next_power_of_two();
+        let per_shard_data = if data_cap_bytes == 0 {
+            0
+        } else {
+            (data_cap_bytes / shards_pow2).max(1)
+        };
+        let per_shard_pinned = if pinned_cap_bytes == 0 {
+            0
+        } else {
+            (pinned_cap_bytes / shards_pow2).max(1)
+        };
+        let per_shard_ghost = (max_ghost_entries / shards_pow2).max(64);
+        let shards = (0..shards_pow2)
+            .map(|_| {
+                Mutex::new(S3FifoInner::new(
+                    per_shard_data,
+                    per_shard_pinned,
+                    per_shard_ghost,
+                ))
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self {
+            shards,
+            shard_mask: shards_pow2 - 1,
+            data_cap_bytes,
+            pinned_cap_bytes,
+        }
+    }
+
+    #[inline]
+    fn shard_idx(&self, key: &K) -> usize {
+        use std::hash::BuildHasher;
+        if self.shard_mask == 0 {
+            return 0;
+        }
+        let h = FxBuildHasher.hash_one(key);
+        usize::try_from(h).unwrap_or(0) & self.shard_mask
+    }
+
+    /// Looks up `key`, incrementing its 2-bit access frequency on hit.
+    #[must_use]
+    pub fn get(&self, key: &K) -> Option<V> {
+        self.shards[self.shard_idx(key)].lock().get(key)
+    }
+
+    /// Inserts `(key, value)` with `weight_bytes` into `tier` (`CacheTier::Data` or `CacheTier::Pinned`).
+    pub fn insert(&self, key: K, value: V, weight_bytes: usize, tier: CacheTier) -> bool {
+        self.shards[self.shard_idx(&key)]
+            .lock()
+            .insert(key, value, weight_bytes, tier)
+    }
+
+    /// Clears all resident and ghost entries across all shards.
+    pub fn clear(&self) {
+        for s in &self.shards {
+            s.lock().clear();
+        }
+    }
+
+    /// Aggregates [`S3FifoStats`] across all shards.
+    #[must_use]
+    pub fn stats(&self) -> S3FifoStats {
+        let mut out = S3FifoStats::default();
+        for s in &self.shards {
+            let st = s.lock().stats();
+            out.hits += st.hits;
+            out.misses += st.misses;
+            out.ghost_hits += st.ghost_hits;
+            out.promotions_to_main += st.promotions_to_main;
+            out.small_evictions += st.small_evictions;
+            out.main_evictions += st.main_evictions;
+            out.pinned_bytes += st.pinned_bytes;
+            out.small_bytes += st.small_bytes;
+            out.main_bytes += st.main_bytes;
+            out.ghost_len += st.ghost_len;
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+
+    use rustc_hash::FxHashMap;
+
+    use super::{CacheTier, PinnedKind, S3FifoCache};
+
+    /// Simple strict-LRU reference oracle to compare scan-resistance against `S3FifoCache`.
+    struct PlainLruOracle {
+        cap: usize,
+        order: VecDeque<u64>,
+        map: FxHashMap<u64, u64>,
+        hits: u64,
+        misses: u64,
+    }
+
+    impl PlainLruOracle {
+        fn new(cap: usize) -> Self {
+            Self {
+                cap,
+                order: VecDeque::with_capacity(cap),
+                map: FxHashMap::default(),
+                hits: 0,
+                misses: 0,
+            }
+        }
+
+        fn access(&mut self, k: u64) {
+            if self.map.contains_key(&k) {
+                self.hits += 1;
+                self.order.retain(|&x| x != k);
+                self.order.push_back(k);
+                return;
+            }
+            self.misses += 1;
+            if self.map.len() >= self.cap
+                && let Some(ev) = self.order.pop_front()
+            {
+                self.map.remove(&ev);
+            }
+            self.map.insert(k, k);
+            self.order.push_back(k);
+        }
+    }
+
+    fn build_zipf_cdf(n: usize, skew: f64) -> Vec<f64> {
+        let mut weights = Vec::with_capacity(n);
+        let mut sum = 0.0;
+        for i in 1..=n {
+            let w = 1.0 / (i as f64).powf(skew);
+            sum += w;
+            weights.push(sum);
+        }
+        for w in &mut weights {
+            *w /= sum;
+        }
+        weights
+    }
+
+    fn sample_zipf(cdf: &[f64], rng: &mut u64) -> u64 {
+        *rng ^= *rng << 13;
+        *rng ^= *rng >> 7;
+        *rng ^= *rng << 17;
+        let u = ((*rng >> 11) as f64) / ((1u64 << 53) as f64);
+        match cdf.binary_search_by(|p| p.total_cmp(&u)) {
+            Ok(idx) | Err(idx) => idx.min(cdf.len() - 1) as u64,
+        }
+    }
+
+    #[test]
+    fn s3_fifo_resists_scan_pollution_under_zipf_1_1_and_protects_pinned_tier() {
+        // Cache holds 100 data pages (100 B each = 10,000 B) + 4 pinned metadata pages (400 B).
+        let s3 = S3FifoCache::<u64, u64>::new(10_000, 400);
+        let mut lru = PlainLruOracle::new(100);
+
+        // Pin 4 structural pages (`Footer`, `ZoneMap`, `Bloom`, `DictValues`).
+        let pinned_keys = [900_001_u64, 900_002, 900_003, 900_004];
+        let kinds = [
+            PinnedKind::Footer,
+            PinnedKind::ZoneMap,
+            PinnedKind::Bloom,
+            PinnedKind::DictValues,
+        ];
+        for (&pk, kind) in pinned_keys.iter().zip(kinds) {
+            assert!(s3.insert(pk, pk, 100, CacheTier::Pinned(kind)));
+        }
+
+        let cdf = build_zipf_cdf(2_000, 1.1);
+        let mut rng = 0xCAFE_BABE_1234_5678_u64;
+
+        // 1. Warm up working set with 3,000 Zipf(1.1) point lookups.
+        for _ in 0..3_000 {
+            let k = sample_zipf(&cdf, &mut rng);
+            if s3.get(&k).is_none() {
+                s3.insert(k, k, 100, CacheTier::Data);
+            }
+            lru.access(k);
+        }
+
+        // 2. Interleave 10 waves of 120-page one-hit-wonder cold scans (exceeding the 100-page
+        //    cache capacity every single wave -> 100% cache flush on plain LRU!) with 200 Zipf probes!
+        lru.hits = 0;
+        lru.misses = 0;
+
+        let mut cold_cursor = 100_000_u64;
+        let mut post_zipf_s3_hits = 0_u64;
+        let mut post_zipf_lru_hits = 0_u64;
+        let mut post_zipf_total = 0_u64;
+
+        for _wave in 0..10 {
+            // Cold 120-page scan burst (one-hit wonders):
+            for _ in 0..120 {
+                let ck = cold_cursor;
+                cold_cursor += 1;
+                if s3.get(&ck).is_none() {
+                    s3.insert(ck, ck, 100, CacheTier::Data);
+                }
+                lru.access(ck);
+            }
+            // Measure Zipf probe survival immediately after the cold scan burst!
+            let before_s3_h = s3.stats().hits;
+            let before_lru_h = lru.hits;
+            for _ in 0..200 {
+                let k = sample_zipf(&cdf, &mut rng);
+                if s3.get(&k).is_none() {
+                    s3.insert(k, k, 100, CacheTier::Data);
+                }
+                lru.access(k);
+                post_zipf_total += 1;
+            }
+            post_zipf_s3_hits += s3.stats().hits - before_s3_h;
+            post_zipf_lru_hits += lru.hits - before_lru_h;
+        }
+
+        // Verify ALL 4 pinned metadata/dictionary pages survived 1,200 cold one-hit-wonder inserts!
+        for &pk in &pinned_keys {
+            assert_eq!(
+                s3.get(&pk),
+                Some(pk),
+                "Pinned metadata/dict page {pk} must NEVER be evicted by cold data floods!"
+            );
+        }
+
+        let s3_post_zipf_hr = (post_zipf_s3_hits as f64) / (post_zipf_total as f64);
+        let lru_post_zipf_hr = (post_zipf_lru_hits as f64) / (post_zipf_total as f64);
+
+        assert!(
+            s3_post_zipf_hr > 0.65 && s3_post_zipf_hr > lru_post_zipf_hr + 0.15,
+            "Expected S3-FIFO to strongly outperform scan-polluted LRU on Zipf working set: s3_zipf_hr={s3_post_zipf_hr:.3}, lru_zipf_hr={lru_post_zipf_hr:.3}"
+        );
+    }
+}

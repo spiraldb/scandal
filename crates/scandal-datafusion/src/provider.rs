@@ -17,8 +17,10 @@ use futures::future::try_join_all;
 use object_store::ObjectStore;
 use object_store::ObjectStoreExt;
 use object_store::path::Path as ObjectPath;
+use parking_lot::RwLock;
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::file::metadata::ParquetMetaData;
+use parquet::file::statistics::Statistics as ParquetColStats;
 use rustc_hash::FxHashMap;
 use scandal::budget::SegmentBudget;
 use scandal::formats::parquet::{ParquetMetadataLoader, ParquetSchemaMap};
@@ -28,9 +30,12 @@ use scandal::io::{
     ByteRead, CoalesceConfig, IoLimits, IoScheduler, IoScope, IoSession, ObjectId, ObjectIdentity,
     ObjectSpec, Priority, ReadBatchBuilder, ReadBatchStep, ReadTarget,
 };
-use scandal::plan::IoCx;
+use scandal::plan::{FieldId, IoCx};
 use vortex::VortexSessionDefault;
 use vortex_array::buffer::BufferHandle;
+use vortex_array::dtype::FieldPath;
+use vortex_array::scalar::{PValue, Scalar};
+use vortex_array::stats::{Precision as VxPrecision, Stat};
 use vortex_arrow::ArrowSessionExt;
 use vortex_error::{VortexError, VortexResult, vortex_err};
 use vortex_file::Footer;
@@ -39,6 +44,10 @@ use vortex_session::VortexSession;
 
 use crate::exec::ScandalExec;
 use crate::expr::{TranslatedFilter, translate_logical_expr};
+
+/// Cached per-column Vortex `(zone_len, [(min, max)])` bounds for 0-overhead dynamic-filter plans.
+pub type CachedVortexZoneBounds =
+    FxHashMap<FieldId, Option<(u64, Arc<[(Option<Scalar>, Option<Scalar>)]>)>>;
 
 /// Builds a full `VortexSession` pre-registered with all Vortex BtrBlocks/FastLanes/Zstd/FSST/ALP
 /// file encodings AND Parquet `Variant` / `UUID` / `Temporal` extensions.
@@ -69,6 +78,8 @@ pub enum CachedFileMetadata {
         footer: Footer,
         /// Pre-fetched `ZonedLayout` stats segments keyed by `u32` `SegmentId`.
         zone_segments: Arc<FxHashMap<u32, BufferHandle>>,
+        /// Lazily memoized per-column `(zone_len, [(min, max)])` bounds across queries.
+        decoded_zone_bounds: Arc<RwLock<CachedVortexZoneBounds>>,
     },
 }
 
@@ -308,6 +319,7 @@ pub struct ScandalTableProvider {
     schema: SchemaRef,
     total_rows: u64,
     total_bytes: u64,
+    file_int_bounds: Arc<FxHashMap<FieldId, (i64, i64)>>,
     cached_files: Option<Arc<[CachedFileMetadata]>>,
     config: ScandalTableConfig,
     vortex_session: VortexSession,
@@ -338,6 +350,7 @@ impl ScandalTableProvider {
             schema: final_schema,
             total_rows,
             total_bytes,
+            file_int_bounds: Arc::new(FxHashMap::default()),
             cached_files: None,
             config,
             vortex_session: session,
@@ -612,6 +625,9 @@ impl ScandalTableProvider {
                                 Some(CachedFileMetadata::Vortex {
                                     footer,
                                     zone_segments: Arc::new(zone_segs),
+                                    decoded_zone_bounds: Arc::new(
+                                        RwLock::new(FxHashMap::default()),
+                                    ),
                                 })
                             } else {
                                 None
@@ -645,6 +661,11 @@ impl ScandalTableProvider {
             .map(Arc::clone)
             .or(resolved_schema)
             .unwrap_or_else(|| Arc::new(Schema::empty()));
+        let file_int_bounds = if all_cached {
+            extract_file_int_bounds(schema.as_ref(), &cached_vec)
+        } else {
+            Arc::new(FxHashMap::default())
+        };
 
         Ok(Self {
             format,
@@ -652,6 +673,7 @@ impl ScandalTableProvider {
             schema,
             total_rows,
             total_bytes: known_total_bytes.unwrap_or(0),
+            file_int_bounds,
             cached_files: all_cached.then(|| Arc::from(cached_vec)),
             config,
             vortex_session: session,
@@ -724,6 +746,13 @@ impl TableProvider for ScandalTableProvider {
 
         let effective_limit = if all_filters_exact { limit } else { None };
         let target_partitions = state.config().target_partitions().max(1);
+        let effective_partitions = if self.storage.is_local() && self.total_bytes > 0 {
+            usize::try_from(self.total_bytes.div_ceil(512 * 1024))
+                .unwrap_or(target_partitions)
+                .clamp(1, target_partitions)
+        } else {
+            target_partitions
+        };
         let cached = if self.config.cache_metadata {
             self.cached_files.as_ref().map(Arc::clone)
         } else {
@@ -737,13 +766,14 @@ impl TableProvider for ScandalTableProvider {
             proj_vec,
             pushed_predicates,
             effective_limit,
-            target_partitions,
+            effective_partitions,
             self.total_rows,
             self.total_bytes,
             self.config.clone(),
             self.vortex_session.clone(),
         )?
         .with_has_inexact_pushed_filter(!all_filters_exact)
+        .with_file_int_bounds(Arc::clone(&self.file_int_bounds))
         .with_cached_metadata(cached);
         Ok(Arc::new(exec))
     }
@@ -921,5 +951,175 @@ fn normalize_exposed_schema(schema: &SchemaRef) -> SchemaRef {
         Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
     } else {
         Arc::clone(schema)
+    }
+}
+
+/// Extracts exact non-null integer `[min, max]` bounds per column across all cached file footers
+/// (used internally to elide 100%-tautological runtime `DynamicFilter` bounds without altering
+/// DataFusion's join selection statistics).
+fn extract_file_int_bounds(
+    schema: &Schema,
+    cached_files: &[CachedFileMetadata],
+) -> Arc<FxHashMap<FieldId, (i64, i64)>> {
+    let mut out = FxHashMap::default();
+    if cached_files.is_empty() || schema.fields().is_empty() {
+        return Arc::new(out);
+    }
+
+    for (col_idx, field) in schema.fields().iter().enumerate() {
+        let mut min_val: Option<i64> = None;
+        let mut max_val: Option<i64> = None;
+        let mut null_sum: u64 = 0;
+        let mut all_valid = true;
+
+        for cached in cached_files {
+            match cached {
+                CachedFileMetadata::Parquet {
+                    metadata,
+                    schema_map,
+                } => {
+                    let Some(leaf_r) = schema_map.leaf_range(FieldId(col_idx)) else {
+                        all_valid = false;
+                        break;
+                    };
+                    if leaf_r.len() != 1 || metadata.num_row_groups() == 0 {
+                        all_valid = false;
+                        break;
+                    }
+                    let leaf_idx = leaf_r.start;
+                    for rg_idx in 0..metadata.num_row_groups() {
+                        let col_meta = metadata.row_group(rg_idx).column(leaf_idx);
+                        let Some(st) = col_meta.statistics() else {
+                            all_valid = false;
+                            break;
+                        };
+                        if st.is_min_max_deprecated() {
+                            all_valid = false;
+                            break;
+                        }
+                        if let Some(nc) = st.null_count_opt() {
+                            null_sum = null_sum.saturating_add(nc);
+                        } else if field.is_nullable() {
+                            all_valid = false;
+                            break;
+                        }
+                        let Some((lo, hi)) = parquet_stat_to_i64(st, field.data_type()) else {
+                            all_valid = false;
+                            break;
+                        };
+                        min_val = Some(min_val.map_or(lo, |cur| cur.min(lo)));
+                        max_val = Some(max_val.map_or(hi, |cur| cur.max(hi)));
+                    }
+                }
+                CachedFileMetadata::Vortex { footer, .. } => {
+                    let Some(fs) = footer.statistics() else {
+                        all_valid = false;
+                        break;
+                    };
+                    let agg_opt = if let Some(sf) = footer.layout().dtype().as_struct_fields_opt() {
+                        sf.field_name(col_idx)
+                            .and_then(|n| fs.get_by_path(&FieldPath::from_name(n.clone())))
+                    } else if col_idx == 0 {
+                        fs.get_by_path(&FieldPath::root())
+                    } else {
+                        None
+                    };
+                    let Some((agg_st, _)) = agg_opt else {
+                        all_valid = false;
+                        break;
+                    };
+                    if field.is_nullable() {
+                        if let Some(nc_fn) = Stat::NullCount.aggregate_fn()
+                            && let VxPrecision::Exact(s) = agg_st.get(&nc_fn)
+                            && let Some(nc) = vx_scalar_u64(&s)
+                        {
+                            null_sum = null_sum.saturating_add(nc);
+                        } else {
+                            all_valid = false;
+                            break;
+                        }
+                    }
+                    let lo_opt = Stat::Min.aggregate_fn().and_then(|f| match agg_st.get(&f) {
+                        VxPrecision::Exact(s) | VxPrecision::Inexact(s) => {
+                            vx_scalar_to_i64(&s, field.data_type())
+                        }
+                        VxPrecision::Absent => None,
+                    });
+                    let hi_opt = Stat::Max.aggregate_fn().and_then(|f| match agg_st.get(&f) {
+                        VxPrecision::Exact(s) | VxPrecision::Inexact(s) => {
+                            vx_scalar_to_i64(&s, field.data_type())
+                        }
+                        VxPrecision::Absent => None,
+                    });
+                    let (Some(lo), Some(hi)) = (lo_opt, hi_opt) else {
+                        all_valid = false;
+                        break;
+                    };
+                    min_val = Some(min_val.map_or(lo, |cur| cur.min(lo)));
+                    max_val = Some(max_val.map_or(hi, |cur| cur.max(hi)));
+                }
+            }
+        }
+
+        if all_valid
+            && null_sum == 0
+            && let (Some(lo), Some(hi)) = (min_val, max_val)
+        {
+            out.insert(FieldId(col_idx), (lo, hi));
+        }
+    }
+
+    Arc::new(out)
+}
+
+fn parquet_stat_to_i64(st: &ParquetColStats, dt: &DataType) -> Option<(i64, i64)> {
+    match (st, dt) {
+        (
+            ParquetColStats::Int32(s),
+            DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Date32
+            | DataType::UInt8
+            | DataType::UInt16,
+        ) => Some((i64::from(*s.min_opt()?), i64::from(*s.max_opt()?))),
+        (ParquetColStats::Int32(s), DataType::UInt32) => {
+            let lo = u32::from_ne_bytes(s.min_opt()?.to_ne_bytes());
+            let hi = u32::from_ne_bytes(s.max_opt()?.to_ne_bytes());
+            Some((i64::from(lo), i64::from(hi)))
+        }
+        (ParquetColStats::Int64(s), DataType::Int64 | DataType::Date64) => {
+            Some((*s.min_opt()?, *s.max_opt()?))
+        }
+        _ => None,
+    }
+}
+
+fn vx_scalar_u64(s: &Scalar) -> Option<u64> {
+    match s.as_primitive_opt()?.pvalue()? {
+        PValue::U8(v) => Some(u64::from(v)),
+        PValue::U16(v) => Some(u64::from(v)),
+        PValue::U32(v) => Some(u64::from(v)),
+        PValue::U64(v) => Some(v),
+        PValue::I8(v) => u64::try_from(v).ok(),
+        PValue::I16(v) => u64::try_from(v).ok(),
+        PValue::I32(v) => u64::try_from(v).ok(),
+        PValue::I64(v) => u64::try_from(v).ok(),
+        _ => None,
+    }
+}
+
+fn vx_scalar_to_i64(s: &Scalar, dt: &DataType) -> Option<i64> {
+    let pv = s.as_primitive_opt()?.pvalue()?;
+    match (pv, dt) {
+        (PValue::I8(v), DataType::Int8) => Some(i64::from(v)),
+        (PValue::I16(v), DataType::Int16) => Some(i64::from(v)),
+        (PValue::I32(v), DataType::Int32 | DataType::Date32) => Some(i64::from(v)),
+        (PValue::I64(v), DataType::Int64 | DataType::Date64) => Some(v),
+        (PValue::U8(v), DataType::UInt8) => Some(i64::from(v)),
+        (PValue::U16(v), DataType::UInt16) => Some(i64::from(v)),
+        (PValue::U32(v), DataType::UInt32) => Some(i64::from(v)),
+        (PValue::U64(v), DataType::UInt64) => i64::try_from(v).ok(),
+        _ => None,
     }
 }

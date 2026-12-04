@@ -9,10 +9,10 @@ use arrow_array::{
     ArrayRef as ArrowArrayRef, Float64Array, Int32Array, Int64Array, RecordBatch, StringArray,
 };
 use arrow_schema::{DataType, Field, Schema};
+use futures::SinkExt;
 use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
-use vortex_array::ArrayRef;
 use vortex_array::stream::ArrayStreamAdapter;
 use vortex_arrow::ArrowSessionExt;
 use vortex_file::{WriteOptionsSessionExt, WriteStrategyBuilder};
@@ -103,11 +103,11 @@ impl SqlDatasetGen {
         vx_session: &VortexSession,
     ) -> GenResult<SqlBenchDatasets> {
         let sf_tag = if (scale_factor - 1.0).abs() < 1e-6 {
-            "tpch_sf1".to_owned()
+            "tpch_sf1_v2".to_owned()
         } else if (scale_factor - 0.1).abs() < 1e-6 {
-            "tpch_sf01".to_owned()
+            "tpch_sf01_v2".to_owned()
         } else {
-            format!("tpch_sf_{:.2}", scale_factor)
+            format!("tpch_sf_{scale_factor:.2}_v2")
         };
         let tpch_pq_dir = base_cache_dir.join(&sf_tag).join("parquet");
         let tpch_vx_dir = base_cache_dir.join(&sf_tag).join("vortex");
@@ -137,7 +137,7 @@ impl SqlDatasetGen {
             .enable_all()
             .build()?;
 
-        let region = Self::ensure_table(
+        let region = Self::ensure_table_chunked(
             &rt,
             vx_session,
             "region",
@@ -145,9 +145,10 @@ impl SqlDatasetGen {
             &tpch_vx_dir,
             5,
             8_192,
-            build_region_batches,
+            1,
+            |_| build_region_batch(),
         )?;
-        let nation = Self::ensure_table(
+        let nation = Self::ensure_table_chunked(
             &rt,
             vx_session,
             "nation",
@@ -155,9 +156,10 @@ impl SqlDatasetGen {
             &tpch_vx_dir,
             25,
             8_192,
-            build_nation_batches,
+            1,
+            |_| build_nation_batch(),
         )?;
-        let supplier = Self::ensure_table(
+        let supplier = Self::ensure_table_chunked(
             &rt,
             vx_session,
             "supplier",
@@ -165,9 +167,11 @@ impl SqlDatasetGen {
             &tpch_vx_dir,
             num_suppliers,
             65_536,
-            || build_supplier_batches(num_suppliers),
+            1,
+            |_| build_supplier_batch(num_suppliers),
         )?;
-        let customer = Self::ensure_table(
+        let cust_chunk = 100_000usize;
+        let customer = Self::ensure_table_chunked(
             &rt,
             vx_session,
             "customer",
@@ -175,9 +179,15 @@ impl SqlDatasetGen {
             &tpch_vx_dir,
             num_customers,
             65_536,
-            || build_customer_batches(num_customers),
+            num_customers.div_ceil(cust_chunk),
+            |idx| {
+                let pos = idx * cust_chunk;
+                let end = (pos + cust_chunk).min(num_customers);
+                build_customer_chunk(pos, end)
+            },
         )?;
-        let part = Self::ensure_table(
+        let part_chunk = 100_000usize;
+        let part = Self::ensure_table_chunked(
             &rt,
             vx_session,
             "part",
@@ -185,9 +195,15 @@ impl SqlDatasetGen {
             &tpch_vx_dir,
             num_parts,
             65_536,
-            || build_part_batches(num_parts),
+            num_parts.div_ceil(part_chunk),
+            |idx| {
+                let pos = idx * part_chunk;
+                let end = (pos + part_chunk).min(num_parts);
+                build_part_chunk(pos, end)
+            },
         )?;
-        let partsupp = Self::ensure_table(
+        let ps_parts_per_chunk = 50_000usize;
+        let partsupp = Self::ensure_table_chunked(
             &rt,
             vx_session,
             "partsupp",
@@ -195,9 +211,15 @@ impl SqlDatasetGen {
             &tpch_vx_dir,
             num_partsupp,
             100_000,
-            || build_partsupp_batches(num_parts, num_suppliers),
+            num_parts.div_ceil(ps_parts_per_chunk),
+            |idx| {
+                let p_pos = idx * ps_parts_per_chunk;
+                let p_end = (p_pos + ps_parts_per_chunk).min(num_parts);
+                build_partsupp_chunk(p_pos, p_end, num_suppliers)
+            },
         )?;
-        let orders = Self::ensure_table(
+        let ord_chunk = 250_000usize;
+        let orders = Self::ensure_table_chunked(
             &rt,
             vx_session,
             "orders",
@@ -205,9 +227,16 @@ impl SqlDatasetGen {
             &tpch_vx_dir,
             num_orders,
             122_880,
-            || build_orders_batches(num_orders, num_customers),
+            num_orders.div_ceil(ord_chunk),
+            |idx| {
+                let pos = idx * ord_chunk;
+                let end = (pos + ord_chunk).min(num_orders);
+                build_orders_chunk(pos, end, num_orders, num_customers)
+            },
         )?;
-        let lineitem = Self::ensure_table(
+        // `70_000` orders (`10_000` 7-order groups) = exact `280_000` lineitems per chunk!
+        let li_orders_per_chunk = 70_000usize;
+        let lineitem = Self::ensure_table_chunked(
             &rt,
             vx_session,
             "lineitem",
@@ -215,10 +244,16 @@ impl SqlDatasetGen {
             &tpch_vx_dir,
             num_lineitems,
             122_880,
-            || build_lineitem_batches(num_orders, num_parts, num_suppliers),
+            num_orders.div_ceil(li_orders_per_chunk),
+            |idx| {
+                let ord_pos = idx * li_orders_per_chunk;
+                let ord_end = (ord_pos + li_orders_per_chunk).min(num_orders);
+                build_lineitem_chunk(ord_pos, ord_end, num_orders, num_parts, num_suppliers)
+            },
         )?;
 
-        let clickbench_hits = Self::ensure_table(
+        let cb_chunk = 200_000usize;
+        let clickbench_hits = Self::ensure_table_chunked(
             &rt,
             vx_session,
             "hits",
@@ -226,7 +261,12 @@ impl SqlDatasetGen {
             &cb_vx_dir,
             cb_rows,
             100_000,
-            || build_clickbench_hits_batches(cb_rows),
+            cb_rows.max(1).div_ceil(cb_chunk),
+            |idx| {
+                let pos = idx * cb_chunk;
+                let end = (pos + cb_chunk).min(cb_rows);
+                build_clickbench_hits_chunk(pos, end, cb_rows)
+            },
         )?;
 
         Ok(SqlBenchDatasets {
@@ -244,7 +284,7 @@ impl SqlDatasetGen {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn ensure_table<F>(
+    fn ensure_table_chunked<F>(
         rt: &tokio::runtime::Runtime,
         vx_session: &VortexSession,
         name: &'static str,
@@ -252,10 +292,11 @@ impl SqlDatasetGen {
         vx_dir: &Path,
         row_count: usize,
         rg_rows: usize,
-        make_batches: F,
+        num_chunks: usize,
+        make_chunk: F,
     ) -> GenResult<TableFiles>
     where
-        F: FnOnce() -> GenResult<Vec<RecordBatch>>,
+        F: Fn(usize) -> GenResult<RecordBatch> + Send + Sync,
     {
         let pq_path = pq_dir.join(format!("{name}.parquet"));
         let vx_path = vx_dir.join(format!("{name}.vortex"));
@@ -267,12 +308,12 @@ impl SqlDatasetGen {
                 row_count,
             });
         }
-
-        let batches = make_batches()?;
-        if batches.is_empty() {
-            return Err(format!("empty generated batches for {name}").into());
+        if num_chunks == 0 {
+            return Err(format!("empty generated chunks for {name}").into());
         }
-        let schema = batches[0].schema();
+
+        let first_batch = make_chunk(0)?;
+        let schema = first_batch.schema();
 
         if !pq_path.exists() {
             let props = WriterProperties::builder()
@@ -285,41 +326,59 @@ impl SqlDatasetGen {
             let tmp = pq_path.with_extension("parquet.tmp");
             let f = File::create(&tmp)?;
             let mut writer = ArrowWriter::try_new(f, Arc::clone(&schema), Some(props))?;
-            for b in &batches {
-                writer.write(b)?;
+            writer.write(&first_batch)?;
+            for idx in 1..num_chunks {
+                let batch = make_chunk(idx)?;
+                writer.write(&batch)?;
             }
             writer.close()?;
             std::fs::rename(&tmp, &pq_path)?;
         }
 
         if !vx_path.exists() {
-            let mut vx_chunks: Vec<ArrayRef> = Vec::with_capacity(batches.len());
-            for b in batches {
-                vx_chunks.push(
-                    vx_session
-                        .arrow()
-                        .from_arrow_record_batch(b, schema.as_ref())?,
-                );
-            }
-            let dt = vx_chunks[0].dtype().clone();
-            let sess_c = vx_session.clone();
+            let probe_vx = vx_session
+                .arrow()
+                .from_arrow_record_batch(first_batch, schema.as_ref())?;
+            let dt = probe_vx.dtype().clone();
+            drop(probe_vx);
+
+            let sess_stream = vx_session.clone();
+            let sess_write = vx_session.clone();
+            let schema_stream = Arc::clone(&schema);
             let tmp = vx_path.with_extension("vortex.tmp");
             let tmp_c = tmp.clone();
+            let make_ref = &make_chunk;
+
             rt.block_on(async move {
-                let strategy = WriteStrategyBuilder::from_session(&sess_c)
-                    .with_row_block_size(8_192)
-                    .build();
-                let stream = ArrayStreamAdapter::new(
-                    dt,
-                    futures::stream::iter(vx_chunks.into_iter().map(Ok)),
-                );
-                let mut f = tokio::fs::File::create(&tmp_c).await?;
-                sess_c
-                    .write_options()
-                    .with_strategy(strategy)
-                    .write(&mut f, stream)
-                    .await?;
-                tokio::io::AsyncWriteExt::flush(&mut f).await?;
+                let (mut tx, rx) = futures::channel::mpsc::channel(2);
+                let producer = async move {
+                    for idx in 0..num_chunks {
+                        let rb = make_ref(idx)?;
+                        let vx_res = sess_stream
+                            .arrow()
+                            .from_arrow_record_batch(rb, schema_stream.as_ref());
+                        if tx.send(vx_res).await.is_err() {
+                            break;
+                        }
+                    }
+                    drop(tx);
+                    Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+                };
+                let consumer = async move {
+                    let strategy = WriteStrategyBuilder::from_session(&sess_write)
+                        .with_row_block_size(8_192)
+                        .build();
+                    let stream = ArrayStreamAdapter::new(dt, rx);
+                    let mut f = tokio::fs::File::create(&tmp_c).await?;
+                    sess_write
+                        .write_options()
+                        .with_strategy(strategy)
+                        .write(&mut f, stream)
+                        .await?;
+                    tokio::io::AsyncWriteExt::flush(&mut f).await?;
+                    Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+                };
+                futures::try_join!(producer, consumer)?;
                 Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
             })?;
             std::fs::rename(&tmp, &vx_path)?;
@@ -350,20 +409,28 @@ fn order_date_days(ord_idx: usize, num_orders: usize) -> i32 {
     i32::try_from(base + jitter).unwrap_or(8_035)
 }
 
-fn build_region_batches() -> GenResult<Vec<RecordBatch>> {
+#[inline]
+fn splitmix64(x: u64) -> u64 {
+    let mut z = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn build_region_batch() -> GenResult<RecordBatch> {
     let schema = Arc::new(Schema::new(vec![
         Field::new("r_regionkey", DataType::Int32, false),
         Field::new("r_name", DataType::Utf8, false),
     ]));
     let keys = Int32Array::from_iter_values(TPCH_REGIONS.iter().map(|(k, _)| *k));
     let names = StringArray::from_iter_values(TPCH_REGIONS.iter().map(|(_, n)| *n));
-    Ok(vec![RecordBatch::try_new(
+    Ok(RecordBatch::try_new(
         schema,
         vec![Arc::new(keys), Arc::new(names)],
-    )?])
+    )?)
 }
 
-fn build_nation_batches() -> GenResult<Vec<RecordBatch>> {
+fn build_nation_batch() -> GenResult<RecordBatch> {
     let schema = Arc::new(Schema::new(vec![
         Field::new("n_nationkey", DataType::Int32, false),
         Field::new("n_name", DataType::Utf8, false),
@@ -372,13 +439,13 @@ fn build_nation_batches() -> GenResult<Vec<RecordBatch>> {
     let keys = Int32Array::from_iter_values(TPCH_NATIONS.iter().map(|(k, _, _)| *k));
     let names = StringArray::from_iter_values(TPCH_NATIONS.iter().map(|(_, n, _)| *n));
     let rkeys = Int32Array::from_iter_values(TPCH_NATIONS.iter().map(|(_, _, r)| *r));
-    Ok(vec![RecordBatch::try_new(
+    Ok(RecordBatch::try_new(
         schema,
         vec![Arc::new(keys), Arc::new(names), Arc::new(rkeys)],
-    )?])
+    )?)
 }
 
-fn build_supplier_batches(num_suppliers: usize) -> GenResult<Vec<RecordBatch>> {
+fn build_supplier_batch(num_suppliers: usize) -> GenResult<RecordBatch> {
     let schema = Arc::new(Schema::new(vec![
         Field::new("s_suppkey", DataType::Int64, false),
         Field::new("s_name", DataType::Utf8, false),
@@ -396,7 +463,7 @@ fn build_supplier_batches(num_suppliers: usize) -> GenResult<Vec<RecordBatch>> {
     let bals = Float64Array::from_iter_values(
         (0..num_suppliers).map(|i| -900.0 + f64::from(i32::try_from(i % 10_900).unwrap_or(0))),
     );
-    Ok(vec![RecordBatch::try_new(
+    Ok(RecordBatch::try_new(
         schema,
         vec![
             Arc::new(skeys),
@@ -404,50 +471,81 @@ fn build_supplier_batches(num_suppliers: usize) -> GenResult<Vec<RecordBatch>> {
             Arc::new(nkeys),
             Arc::new(bals),
         ],
-    )?])
+    )?)
 }
 
-fn build_customer_batches(num_customers: usize) -> GenResult<Vec<RecordBatch>> {
+fn build_customer_chunk(pos: usize, end: usize) -> GenResult<RecordBatch> {
+    const CUST_COMMENTS: [&str; 8] = [
+        "regular packages wake blithely above the ekspress requests",
+        "furiously special deposits cajole slyly across the accounts",
+        "carefully ironic ideas sleep quietly beside final asymptotes",
+        "blithelypending instructions nag quickly unusual dependencies",
+        "slyly express theodolites haggle ruthlessly bold platelets",
+        "fluffy accounts detect blithely silent pinto beans",
+        "even requests boost carefully along daringly final foxes",
+        "unusual courts sleep furiously above regular packages",
+    ];
     let schema = Arc::new(Schema::new(vec![
         Field::new("c_custkey", DataType::Int64, false),
         Field::new("c_name", DataType::Utf8, false),
+        Field::new("c_address", DataType::Utf8, false),
         Field::new("c_nationkey", DataType::Int32, false),
+        Field::new("c_phone", DataType::Utf8, false),
         Field::new("c_acctbal", DataType::Float64, false),
         Field::new("c_mktsegment", DataType::Utf8, false),
+        Field::new("c_comment", DataType::Utf8, false),
     ]));
-    let chunk_sz = 100_000usize;
-    let mut out = Vec::with_capacity(num_customers.div_ceil(chunk_sz));
-    let mut pos = 0usize;
-    while pos < num_customers {
-        let end = (pos + chunk_sz).min(num_customers);
-        let ckeys = Int64Array::from_iter_values(((pos + 1)..=end).map(|k| k as i64));
-        let names: Vec<String> = ((pos + 1)..=end)
-            .map(|k| format!("Customer#{k:09}"))
-            .collect();
-        let cnames = StringArray::from_iter_values(names.iter().map(String::as_str));
-        let nkeys = Int32Array::from_iter_values(
-            (pos..end).map(|i| i32::try_from((i * 11 + 5) % 25).unwrap_or(0)),
-        );
-        let bals = Float64Array::from_iter_values(
-            (pos..end).map(|i| -500.0 + f64::from(i32::try_from(i % 9_500).unwrap_or(0))),
-        );
-        let segs = StringArray::from_iter_values((pos..end).map(|i| MKT_SEGMENTS[i % 5]));
-        out.push(RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![
-                Arc::new(ckeys),
-                Arc::new(cnames),
-                Arc::new(nkeys),
-                Arc::new(bals),
-                Arc::new(segs),
-            ],
-        )?);
-        pos = end;
-    }
-    Ok(out)
+
+    let ckeys = Int64Array::from_iter_values(((pos + 1)..=end).map(|k| k as i64));
+    let names: Vec<String> = ((pos + 1)..=end)
+        .map(|k| format!("Customer#{k:09}"))
+        .collect();
+    let cnames = StringArray::from_iter_values(names.iter().map(String::as_str));
+    let addrs: Vec<String> = ((pos + 1)..=end)
+        .map(|k| format!("Addr#{k:07} Plaza Suite {}", (k * 13) % 999))
+        .collect();
+    let caddrs = StringArray::from_iter_values(addrs.iter().map(String::as_str));
+    let nkey_vec: Vec<i32> = (pos..end)
+        .map(|i| i32::try_from((i * 11 + 5) % 25).unwrap_or(0))
+        .collect();
+    let phones: Vec<String> = ((pos + 1)..=end)
+        .zip(nkey_vec.iter())
+        .map(|(k, &nk)| {
+            format!(
+                "{:02}-{:03}-{:03}-{:04}",
+                10 + nk,
+                100 + (k * 7) % 900,
+                100 + (k * 19) % 900,
+                1000 + (k * 31) % 9000
+            )
+        })
+        .collect();
+    let cphones = StringArray::from_iter_values(phones.iter().map(String::as_str));
+    let nkeys = Int32Array::from(nkey_vec);
+    let bals = Float64Array::from_iter_values(
+        (pos..end).map(|i| -500.0 + f64::from(i32::try_from(i % 9_500).unwrap_or(0))),
+    );
+    let segs = StringArray::from_iter_values((pos..end).map(|i| MKT_SEGMENTS[i % 5]));
+    let comments = StringArray::from_iter_values(
+        (pos..end).map(|i| CUST_COMMENTS[(i * 17 + 3) % CUST_COMMENTS.len()]),
+    );
+
+    Ok(RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(ckeys),
+            Arc::new(cnames),
+            Arc::new(caddrs),
+            Arc::new(nkeys),
+            Arc::new(cphones),
+            Arc::new(bals),
+            Arc::new(segs),
+            Arc::new(comments),
+        ],
+    )?)
 }
 
-fn build_part_batches(num_parts: usize) -> GenResult<Vec<RecordBatch>> {
+fn build_part_chunk(pos: usize, end: usize) -> GenResult<RecordBatch> {
     const COLORS: [&str; 18] = [
         "almond",
         "antique",
@@ -468,49 +566,108 @@ fn build_part_batches(num_parts: usize) -> GenResult<Vec<RecordBatch>> {
         "cream",
         "green",
     ];
+    const PART_TYPES: [&str; 18] = [
+        "PROMO BURNISHED COPPER",
+        "PROMO POLISHED TIN",
+        "PROMO ANODIZED BRASS",
+        "STANDARD PLATED STEEL",
+        "STANDARD ANODIZED NICKEL",
+        "STANDARD BRUSHED TIN",
+        "SMALL BURNISHED STEEL",
+        "SMALL POLISHED COPPER",
+        "SMALL PLATED BRASS",
+        "MEDIUM ANODIZED TIN",
+        "MEDIUM BRUSHED COPPER",
+        "MEDIUM BURNISHED NICKEL",
+        "LARGE POLISHED STEEL",
+        "LARGE PLATED TIN",
+        "LARGE ANODIZED COPPER",
+        "ECONOMY BRUSHED BRASS",
+        "ECONOMY BURNISHED TIN",
+        "ECONOMY POLISHED NICKEL",
+    ];
+    const PART_CONTAINERS: [&str; 16] = [
+        "SM CASE",
+        "SM BOX",
+        "SM PACK",
+        "SM PKG",
+        "MED BAG",
+        "MED BOX",
+        "MED PKG",
+        "MED PACK",
+        "LG CASE",
+        "LG BOX",
+        "LG PACK",
+        "LG PKG",
+        "JUMBO BOX",
+        "JUMBO PACK",
+        "WRAP CASE",
+        "WRAP PKG",
+    ];
+
     let schema = Arc::new(Schema::new(vec![
         Field::new("p_partkey", DataType::Int64, false),
         Field::new("p_name", DataType::Utf8, false),
         Field::new("p_brand", DataType::Utf8, false),
+        Field::new("p_type", DataType::Utf8, false),
         Field::new("p_size", DataType::Int32, false),
+        Field::new("p_container", DataType::Utf8, false),
     ]));
-    let chunk_sz = 100_000usize;
-    let mut out = Vec::with_capacity(num_parts.div_ceil(chunk_sz));
-    let mut pos = 0usize;
-    while pos < num_parts {
-        let end = (pos + chunk_sz).min(num_parts);
-        let pkeys = Int64Array::from_iter_values(((pos + 1)..=end).map(|k| k as i64));
-        let names: Vec<String> = (pos..end)
-            .map(|i| {
-                let c1 = COLORS[i % COLORS.len()];
-                let c2 = COLORS[(i * 7 + 3) % (COLORS.len() - 1)];
-                let c3 = COLORS[(i * 13 + 5) % (COLORS.len() - 1)];
-                format!("{c1} {c2} {c3} burnished steel")
-            })
-            .collect();
-        let pnames = StringArray::from_iter_values(names.iter().map(String::as_str));
-        let brands: Vec<String> = (pos..end)
-            .map(|i| format!("Brand#{}{}", (i % 5) + 1, ((i / 5) % 5) + 1))
-            .collect();
-        let pbrands = StringArray::from_iter_values(brands.iter().map(String::as_str));
-        let psizes = Int32Array::from_iter_values(
-            (pos..end).map(|i| i32::try_from((i % 50) + 1).unwrap_or(1)),
-        );
-        out.push(RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![
-                Arc::new(pkeys),
-                Arc::new(pnames),
-                Arc::new(pbrands),
-                Arc::new(psizes),
-            ],
-        )?);
-        pos = end;
+
+    let len = end - pos;
+    let pkeys = Int64Array::from_iter_values(((pos + 1)..=end).map(|k| k as i64));
+    let names: Vec<String> = (pos..end)
+        .map(|i| {
+            let c1 = COLORS[i % COLORS.len()];
+            let c2 = COLORS[(i * 7 + 3) % (COLORS.len() - 1)];
+            let c3 = COLORS[(i * 13 + 5) % (COLORS.len() - 1)];
+            format!("{c1} {c2} {c3} burnished steel")
+        })
+        .collect();
+    let pnames = StringArray::from_iter_values(names.iter().map(String::as_str));
+
+    // Derive `p_brand`, `p_type`, `p_size`, and `p_container` from independent SplitMix64 bit
+    // slices so Q19's `(p_brand, p_size, p_container)` predicates are mutually independent!
+    let mut brands = Vec::with_capacity(len);
+    let mut ptypes: Vec<&'static str> = Vec::with_capacity(len);
+    let mut psizes = Vec::with_capacity(len);
+    let mut pcontainers: Vec<&'static str> = Vec::with_capacity(len);
+
+    for i in pos..end {
+        let z = splitmix64(i as u64);
+        let b1 = ((z & 0xFF) % 5) + 1;
+        let b2 = (((z >> 8) & 0xFF) % 5) + 1;
+        brands.push(format!("Brand#{b1}{b2}"));
+        let t_idx = usize::try_from((z >> 16) % (PART_TYPES.len() as u64)).unwrap_or(0);
+        ptypes.push(PART_TYPES[t_idx]);
+        psizes.push(i32::try_from(((z >> 24) % 50) + 1).unwrap_or(1));
+        let c_idx = usize::try_from((z >> 32) % (PART_CONTAINERS.len() as u64)).unwrap_or(0);
+        pcontainers.push(PART_CONTAINERS[c_idx]);
     }
-    Ok(out)
+
+    let pbrands = StringArray::from_iter_values(brands.iter().map(String::as_str));
+    let ptypes_arr = StringArray::from(ptypes);
+    let psizes_arr = Int32Array::from(psizes);
+    let pcontainers_arr = StringArray::from(pcontainers);
+
+    Ok(RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(pkeys),
+            Arc::new(pnames),
+            Arc::new(pbrands),
+            Arc::new(ptypes_arr),
+            Arc::new(psizes_arr),
+            Arc::new(pcontainers_arr),
+        ],
+    )?)
 }
 
-fn build_partsupp_batches(num_parts: usize, num_suppliers: usize) -> GenResult<Vec<RecordBatch>> {
+fn build_partsupp_chunk(
+    p_pos: usize,
+    p_end: usize,
+    num_suppliers: usize,
+) -> GenResult<RecordBatch> {
     let schema = Arc::new(Schema::new(vec![
         Field::new("ps_partkey", DataType::Int64, false),
         Field::new("ps_suppkey", DataType::Int64, false),
@@ -518,41 +675,38 @@ fn build_partsupp_batches(num_parts: usize, num_suppliers: usize) -> GenResult<V
         Field::new("ps_supplycost", DataType::Float64, false),
     ]));
     let n_supp = num_suppliers as i64;
-    let parts_per_chunk = 50_000usize;
-    let mut out = Vec::with_capacity(num_parts.div_ceil(parts_per_chunk));
-    let mut p_pos = 0usize;
-    while p_pos < num_parts {
-        let p_end = (p_pos + parts_per_chunk).min(num_parts);
-        let rows = (p_end - p_pos) * 4;
-        let mut pkeys = Vec::with_capacity(rows);
-        let mut skeys = Vec::with_capacity(rows);
-        let mut qtys = Vec::with_capacity(rows);
-        let mut costs = Vec::with_capacity(rows);
-        for p in (p_pos + 1)..=p_end {
-            let pk = p as i64;
-            for slot in 0..4i64 {
-                pkeys.push(pk);
-                skeys.push(suppkey_for_part(pk, slot, n_supp));
-                qtys.push(i32::try_from(((pk * 17 + slot * 31) % 9_000) + 100).unwrap_or(100));
-                let cents = ((pk * 13 + slot * 97) % 90_000) + 1_000;
-                costs.push((cents as f64) * 0.01);
-            }
+    let rows = (p_end - p_pos) * 4;
+    let mut pkeys = Vec::with_capacity(rows);
+    let mut skeys = Vec::with_capacity(rows);
+    let mut qtys = Vec::with_capacity(rows);
+    let mut costs = Vec::with_capacity(rows);
+    for p in (p_pos + 1)..=p_end {
+        let pk = p as i64;
+        for slot in 0..4i64 {
+            pkeys.push(pk);
+            skeys.push(suppkey_for_part(pk, slot, n_supp));
+            qtys.push(i32::try_from(((pk * 17 + slot * 31) % 9_000) + 100).unwrap_or(100));
+            let cents = ((pk * 13 + slot * 97) % 90_000) + 1_000;
+            costs.push((cents as f64) * 0.01);
         }
-        out.push(RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![
-                Arc::new(Int64Array::from(pkeys)),
-                Arc::new(Int64Array::from(skeys)),
-                Arc::new(Int32Array::from(qtys)),
-                Arc::new(Float64Array::from(costs)),
-            ],
-        )?);
-        p_pos = p_end;
     }
-    Ok(out)
+    Ok(RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(pkeys)),
+            Arc::new(Int64Array::from(skeys)),
+            Arc::new(Int32Array::from(qtys)),
+            Arc::new(Float64Array::from(costs)),
+        ],
+    )?)
 }
 
-fn build_orders_batches(num_orders: usize, num_customers: usize) -> GenResult<Vec<RecordBatch>> {
+fn build_orders_chunk(
+    pos: usize,
+    end: usize,
+    num_orders: usize,
+    num_customers: usize,
+) -> GenResult<RecordBatch> {
     let schema = Arc::new(Schema::new(vec![
         Field::new("o_orderkey", DataType::Int64, false),
         Field::new("o_custkey", DataType::Int64, false),
@@ -564,66 +718,58 @@ fn build_orders_batches(num_orders: usize, num_customers: usize) -> GenResult<Ve
         Field::new("o_year", DataType::Int32, false),
     ]));
     let n_cust = num_customers as i64;
-    let chunk_sz = 250_000usize;
-    let mut out = Vec::with_capacity(num_orders.div_ceil(chunk_sz));
-    let mut pos = 0usize;
-    while pos < num_orders {
-        let end = (pos + chunk_sz).min(num_orders);
-        let okeys = Int64Array::from_iter_values((pos..end).map(|i| (i as i64) * 4 + 1));
-        let ckeys = Int64Array::from_iter_values((pos..end).map(|i| {
-            // In TPC-H, every 3rd customer has 0 orders; map orders onto non-divisible-by-3 custkeys!
-            let raw = ((i as i64).wrapping_mul(7_919) % n_cust) + 1;
-            if raw % 3 == 0 {
-                (raw % n_cust) + 1
-            } else {
-                raw
-            }
-        }));
-        let odate_vec: Vec<i32> = (pos..end).map(|i| order_date_days(i, num_orders)).collect();
-        let ostatus = StringArray::from_iter_values(odate_vec.iter().map(|&d| {
-            if d < 9_200 {
-                "F"
-            } else if d > 9_600 {
-                "O"
-            } else {
-                "P"
-            }
-        }));
-        let oprice = Float64Array::from_iter_values((pos..end).map(|i| {
-            let li_cnt = (i % 7) + 1;
-            (li_cnt as f64) * 18_500.0 + f64::from(i32::try_from((i * 37) % 10_000).unwrap_or(0))
-        }));
-        let oprio =
-            StringArray::from_iter_values((pos..end).map(|i| ORDER_PRIORITIES[(i * 3) % 5]));
-        let sprio = Int32Array::from_iter_values((pos..end).map(|_| 0));
-        let oyear = Int32Array::from_iter_values(
-            odate_vec.iter().map(|&d| 1992 + (d - 8_035).max(0) / 365),
-        );
-        let odates = Int32Array::from(odate_vec);
+    let okeys = Int64Array::from_iter_values((pos..end).map(|i| (i as i64) * 4 + 1));
+    let ckeys = Int64Array::from_iter_values((pos..end).map(|i| {
+        // In TPC-H, every 3rd customer has 0 orders; map orders onto non-divisible-by-3 custkeys!
+        let raw = ((i as i64).wrapping_mul(7_919) % n_cust) + 1;
+        if raw % 3 == 0 {
+            (raw % n_cust) + 1
+        } else {
+            raw
+        }
+    }));
+    let odate_vec: Vec<i32> = (pos..end).map(|i| order_date_days(i, num_orders)).collect();
+    let ostatus = StringArray::from_iter_values(odate_vec.iter().map(|&d| {
+        if d < 9_200 {
+            "F"
+        } else if d > 9_600 {
+            "O"
+        } else {
+            "P"
+        }
+    }));
+    let oprice = Float64Array::from_iter_values((pos..end).map(|i| {
+        let li_cnt = (i % 7) + 1;
+        (li_cnt as f64) * 18_500.0 + f64::from(i32::try_from((i * 37) % 10_000).unwrap_or(0))
+    }));
+    let oprio = StringArray::from_iter_values((pos..end).map(|i| ORDER_PRIORITIES[(i * 3) % 5]));
+    let sprio = Int32Array::from_iter_values((pos..end).map(|_| 0));
+    let oyear =
+        Int32Array::from_iter_values(odate_vec.iter().map(|&d| 1992 + (d - 8_035).max(0) / 365));
+    let odates = Int32Array::from(odate_vec);
 
-        out.push(RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![
-                Arc::new(okeys),
-                Arc::new(ckeys),
-                Arc::new(ostatus),
-                Arc::new(oprice),
-                Arc::new(odates),
-                Arc::new(oprio),
-                Arc::new(sprio),
-                Arc::new(oyear),
-            ],
-        )?);
-        pos = end;
-    }
-    Ok(out)
+    Ok(RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(okeys),
+            Arc::new(ckeys),
+            Arc::new(ostatus),
+            Arc::new(oprice),
+            Arc::new(odates),
+            Arc::new(oprio),
+            Arc::new(sprio),
+            Arc::new(oyear),
+        ],
+    )?)
 }
 
-fn build_lineitem_batches(
+fn build_lineitem_chunk(
+    ord_pos: usize,
+    ord_end: usize,
     num_orders: usize,
     num_parts: usize,
     num_suppliers: usize,
-) -> GenResult<Vec<RecordBatch>> {
+) -> GenResult<RecordBatch> {
     let schema = Arc::new(Schema::new(vec![
         Field::new("l_orderkey", DataType::Int64, false),
         Field::new("l_partkey", DataType::Int64, false),
@@ -644,120 +790,113 @@ fn build_lineitem_batches(
 
     let n_parts = num_parts as i64;
     let n_supp = num_suppliers as i64;
-    // `70_000` orders (`10_000` 7-order groups) = exact `280_000` lineitems per chunk!
-    let orders_per_chunk = 70_000usize;
-    let mut out = Vec::with_capacity(num_orders.div_ceil(orders_per_chunk));
-    let mut ord_pos = 0usize;
+    let cap = ((ord_end - ord_pos) / 7 + 1) * 28;
+    let mut okeys = Vec::with_capacity(cap);
+    let mut pkeys = Vec::with_capacity(cap);
+    let mut skeys = Vec::with_capacity(cap);
+    let mut lnums = Vec::with_capacity(cap);
+    let mut qtys = Vec::with_capacity(cap);
+    let mut prices = Vec::with_capacity(cap);
+    let mut discs = Vec::with_capacity(cap);
+    let mut taxes = Vec::with_capacity(cap);
+    let mut rflags: Vec<&'static str> = Vec::with_capacity(cap);
+    let mut lstats: Vec<&'static str> = Vec::with_capacity(cap);
+    let mut sdates = Vec::with_capacity(cap);
+    let mut cdates = Vec::with_capacity(cap);
+    let mut rdates = Vec::with_capacity(cap);
+    let mut sinstr: Vec<&'static str> = Vec::with_capacity(cap);
+    let mut smodes: Vec<&'static str> = Vec::with_capacity(cap);
 
-    while ord_pos < num_orders {
-        let ord_end = (ord_pos + orders_per_chunk).min(num_orders);
-        let cap = ((ord_end - ord_pos) / 7 + 1) * 28;
-        let mut okeys = Vec::with_capacity(cap);
-        let mut pkeys = Vec::with_capacity(cap);
-        let mut skeys = Vec::with_capacity(cap);
-        let mut lnums = Vec::with_capacity(cap);
-        let mut qtys = Vec::with_capacity(cap);
-        let mut prices = Vec::with_capacity(cap);
-        let mut discs = Vec::with_capacity(cap);
-        let mut taxes = Vec::with_capacity(cap);
-        let mut rflags: Vec<&'static str> = Vec::with_capacity(cap);
-        let mut lstats: Vec<&'static str> = Vec::with_capacity(cap);
-        let mut sdates = Vec::with_capacity(cap);
-        let mut cdates = Vec::with_capacity(cap);
-        let mut rdates = Vec::with_capacity(cap);
-        let mut sinstr: Vec<&'static str> = Vec::with_capacity(cap);
-        let mut smodes: Vec<&'static str> = Vec::with_capacity(cap);
+    for ord_i in ord_pos..ord_end {
+        let okey = (ord_i as i64) * 4 + 1;
+        let odate = order_date_days(ord_i, num_orders);
+        let li_cnt = (ord_i % 7) + 1;
+        // Every 20th 7-item order gets heavy quantities (`44..=50`) so `SUM(l_quantity) > 300` for Q18!
+        let heavy_q18 = li_cnt == 7 && (ord_i / 7) % 20 == 0;
 
-        for ord_i in ord_pos..ord_end {
-            let okey = (ord_i as i64) * 4 + 1;
-            let odate = order_date_days(ord_i, num_orders);
-            let li_cnt = (ord_i % 7) + 1;
-            // Every 20th 7-item order gets heavy quantities (`44..=50`) so `SUM(l_quantity) > 300` for Q18!
-            let heavy_q18 = li_cnt == 7 && (ord_i / 7) % 20 == 0;
+        for li in 0..li_cnt {
+            let seed = (ord_i as u64)
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add((li as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+            let pk = i64::try_from(seed % (n_parts as u64)).unwrap_or(0) + 1;
+            let s_slot = i64::try_from((seed >> 16) & 3).unwrap_or(0);
+            let sk = suppkey_for_part(pk, s_slot, n_supp);
 
-            for li in 0..li_cnt {
-                let seed = (ord_i as u64)
-                    .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                    .wrapping_add((li as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
-                let pk = i64::try_from(seed % (n_parts as u64)).unwrap_or(0) + 1;
-                let s_slot = i64::try_from((seed >> 16) & 3).unwrap_or(0);
-                let sk = suppkey_for_part(pk, s_slot, n_supp);
+            let qty_i = if heavy_q18 {
+                45 + i32::try_from(li % 6).unwrap_or(0)
+            } else {
+                1 + i32::try_from((seed >> 20) % 50).unwrap_or(0)
+            };
+            let qty = f64::from(qty_i);
+            let unit_price = 900.0 + f64::from(i32::try_from(pk % 1_000).unwrap_or(0));
+            let disc_idx = usize::try_from((seed >> 28) % 11).unwrap_or(0);
+            let tax_idx = usize::try_from((seed >> 33) % 9).unwrap_or(0);
 
-                let qty_i = if heavy_q18 {
-                    45 + i32::try_from(li % 6).unwrap_or(0)
-                } else {
-                    1 + i32::try_from((seed >> 20) % 50).unwrap_or(0)
-                };
-                let qty = f64::from(qty_i);
-                let unit_price = 900.0 + f64::from(i32::try_from(pk % 1_000).unwrap_or(0));
-                let disc_idx = usize::try_from((seed >> 28) % 11).unwrap_or(0);
-                let tax_idx = usize::try_from((seed >> 33) % 9).unwrap_or(0);
+            let ship_off = 1 + i32::try_from((seed >> 38) % 90).unwrap_or(0);
+            let commit_off = 15 + i32::try_from((seed >> 46) % 60).unwrap_or(0);
+            let receipt_delta = 1 + i32::try_from((seed >> 53) % 28).unwrap_or(0);
+            let sdate = odate + ship_off;
+            let cdate = odate + commit_off;
+            let rdate = sdate + receipt_delta;
 
-                let ship_off = 1 + i32::try_from((seed >> 38) % 90).unwrap_or(0);
-                let commit_off = 15 + i32::try_from((seed >> 46) % 60).unwrap_or(0);
-                let receipt_delta = 1 + i32::try_from((seed >> 53) % 28).unwrap_or(0);
-                let sdate = odate + ship_off;
-                let cdate = odate + commit_off;
-                let rdate = sdate + receipt_delta;
-
-                okeys.push(okey);
-                pkeys.push(pk);
-                skeys.push(sk);
-                lnums.push(i32::try_from(li + 1).unwrap_or(1));
-                qtys.push(qty);
-                prices.push(qty * unit_price);
-                discs.push(DISC_RATES[disc_idx]);
-                taxes.push(TAX_RATES[tax_idx]);
-                rflags.push(if rdate <= 9_300 {
-                    if (seed & 1) == 0 { "R" } else { "A" }
-                } else {
-                    "N"
-                });
-                lstats.push(if sdate <= 9_300 { "F" } else { "O" });
-                sdates.push(sdate);
-                cdates.push(cdate);
-                rdates.push(rdate);
-                sinstr.push(if (seed & 3) == 0 {
-                    "DELIVER IN PERSON"
-                } else {
-                    "NONE"
-                });
-                smodes.push(SHIP_MODES[usize::try_from((seed >> 8) % 7).unwrap_or(0)]);
-            }
+            okeys.push(okey);
+            pkeys.push(pk);
+            skeys.push(sk);
+            lnums.push(i32::try_from(li + 1).unwrap_or(1));
+            qtys.push(qty);
+            prices.push(qty * unit_price);
+            discs.push(DISC_RATES[disc_idx]);
+            taxes.push(TAX_RATES[tax_idx]);
+            rflags.push(if rdate <= 9_300 {
+                if (seed & 1) == 0 { "R" } else { "A" }
+            } else {
+                "N"
+            });
+            lstats.push(if sdate <= 9_300 { "F" } else { "O" });
+            sdates.push(sdate);
+            cdates.push(cdate);
+            rdates.push(rdate);
+            sinstr.push(if (seed & 3) == 0 {
+                "DELIVER IN PERSON"
+            } else {
+                "NONE"
+            });
+            smodes.push(SHIP_MODES[usize::try_from((seed >> 8) % 7).unwrap_or(0)]);
         }
-
-        let rflags_arr: ArrowArrayRef = Arc::new(StringArray::from(rflags));
-        let lstats_arr: ArrowArrayRef = Arc::new(StringArray::from(lstats));
-        let sinstr_arr: ArrowArrayRef = Arc::new(StringArray::from(sinstr));
-        let smodes_arr: ArrowArrayRef = Arc::new(StringArray::from(smodes));
-
-        out.push(RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![
-                Arc::new(Int64Array::from(okeys)),
-                Arc::new(Int64Array::from(pkeys)),
-                Arc::new(Int64Array::from(skeys)),
-                Arc::new(Int32Array::from(lnums)),
-                Arc::new(Float64Array::from(qtys)),
-                Arc::new(Float64Array::from(prices)),
-                Arc::new(Float64Array::from(discs)),
-                Arc::new(Float64Array::from(taxes)),
-                rflags_arr,
-                lstats_arr,
-                Arc::new(Int32Array::from(sdates)),
-                Arc::new(Int32Array::from(cdates)),
-                Arc::new(Int32Array::from(rdates)),
-                sinstr_arr,
-                smodes_arr,
-            ],
-        )?);
-        ord_pos = ord_end;
     }
 
-    Ok(out)
+    let rflags_arr: ArrowArrayRef = Arc::new(StringArray::from(rflags));
+    let lstats_arr: ArrowArrayRef = Arc::new(StringArray::from(lstats));
+    let sinstr_arr: ArrowArrayRef = Arc::new(StringArray::from(sinstr));
+    let smodes_arr: ArrowArrayRef = Arc::new(StringArray::from(smodes));
+
+    Ok(RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(okeys)),
+            Arc::new(Int64Array::from(pkeys)),
+            Arc::new(Int64Array::from(skeys)),
+            Arc::new(Int32Array::from(lnums)),
+            Arc::new(Float64Array::from(qtys)),
+            Arc::new(Float64Array::from(prices)),
+            Arc::new(Float64Array::from(discs)),
+            Arc::new(Float64Array::from(taxes)),
+            rflags_arr,
+            lstats_arr,
+            Arc::new(Int32Array::from(sdates)),
+            Arc::new(Int32Array::from(cdates)),
+            Arc::new(Int32Array::from(rdates)),
+            sinstr_arr,
+            smodes_arr,
+        ],
+    )?)
 }
 
-fn build_clickbench_hits_batches(total_rows: usize) -> GenResult<Vec<RecordBatch>> {
+fn build_clickbench_hits_chunk(
+    pos: usize,
+    end: usize,
+    total_rows: usize,
+) -> GenResult<RecordBatch> {
     const SEARCH_PHRASES: [&str; 24] = [
         "vortex columnar format",
         "parquet rust vectorized scan",
@@ -799,99 +938,89 @@ fn build_clickbench_hits_batches(total_rows: usize) -> GenResult<Vec<RecordBatch
     ]));
 
     let distinct_users = (total_rows / 6).max(500) as u64;
-    let chunk_sz = 200_000usize;
-    let mut out = Vec::with_capacity(total_rows.div_ceil(chunk_sz));
-    let mut pos = 0usize;
+    let len = end - pos;
+    let mut watch_ids = Vec::with_capacity(len);
+    let mut user_ids = Vec::with_capacity(len);
+    let mut event_times = Vec::with_capacity(len);
+    let mut event_dates = Vec::with_capacity(len);
+    let mut adv_ids = Vec::with_capacity(len);
+    let mut region_ids = Vec::with_capacity(len);
+    let mut counter_ids = Vec::with_capacity(len);
+    let mut titles = Vec::with_capacity(len);
+    let mut urls = Vec::with_capacity(len);
+    let mut phrases: Vec<&'static str> = Vec::with_capacity(len);
 
-    while pos < total_rows {
-        let end = (pos + chunk_sz).min(total_rows);
-        let len = end - pos;
-        let mut watch_ids = Vec::with_capacity(len);
-        let mut user_ids = Vec::with_capacity(len);
-        let mut event_times = Vec::with_capacity(len);
-        let mut event_dates = Vec::with_capacity(len);
-        let mut adv_ids = Vec::with_capacity(len);
-        let mut region_ids = Vec::with_capacity(len);
-        let mut counter_ids = Vec::with_capacity(len);
-        let mut titles = Vec::with_capacity(len);
-        let mut urls = Vec::with_capacity(len);
-        let mut phrases: Vec<&'static str> = Vec::with_capacity(len);
+    for i in pos..end {
+        let h = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        watch_ids.push(1_000_000_000i64 + (i as i64));
+        // Zipf-like power-user skew + broad high-cardinality tail (`distinct_users`) for CB-Q29!
+        let uid = if i % 16 == 0 {
+            10_000 + i64::try_from((h >> 12) % 64).unwrap_or(0)
+        } else {
+            100_000 + i64::try_from((h >> 16) % distinct_users).unwrap_or(0)
+        };
+        user_ids.push(uid);
+        event_times.push(1_372_636_800i64 + (i as i64) * 2);
+        event_dates.push(15_887 + i32::try_from(i / 50_000).unwrap_or(0));
 
-        for i in pos..end {
-            let h = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-            watch_ids.push(1_000_000_000i64 + (i as i64));
-            // Zipf-like power-user skew + broad high-cardinality tail (`distinct_users`) for CB-Q29!
-            let uid = if i % 16 == 0 {
-                10_000 + i64::try_from((h >> 12) % 64).unwrap_or(0)
+        // Clustered ad-campaign bursts (`~3%` non-zero `adv_engine_id`) so zone pruning shines on CB-Q1!
+        let in_ad_burst = ((i / 8_192) % 8 == 3) && (i % 4 == 0);
+        adv_ids.push(if in_ad_burst {
+            1 + i32::try_from((h >> 8) % 12).unwrap_or(0)
+        } else {
+            0
+        });
+        region_ids.push(i32::try_from((h >> 24) % 250).unwrap_or(0));
+        counter_ids.push(i32::try_from((h >> 32) % 5_000).unwrap_or(0));
+
+        // ~2% of URLs contain "google" (and carry non-empty Zipfian `search_phrase`) for CB-Q20 & CB-Q23!
+        let is_google = (i % 53) == 7;
+        if is_google {
+            let p_idx = usize::try_from(((h >> 40) & (h >> 45)) % 24).unwrap_or(0);
+            let phrase = SEARCH_PHRASES[p_idx];
+            titles.push(format!("Google Search — {phrase} — Page {}", i % 97));
+            urls.push(format!(
+                "https://www.google.com/search?q={}&cid={:08x}&ref=organic",
+                phrase.replace(' ', "+"),
+                h & 0xFFFF_FFFF
+            ));
+            phrases.push(phrase);
+        } else {
+            titles.push(format!(
+                "Analytics Portal Dashboard — Metric View #{:06} — Segment {}",
+                i % 50_000,
+                i % 19
+            ));
+            urls.push(format!(
+                "https://analytics.example.org/projects/{}/events/{:08x}?tab=overview",
+                (i * 7) % 4_096,
+                h & 0xFFFF_FFFF
+            ));
+            phrases.push(if i % 11 == 0 {
+                SEARCH_PHRASES[i % SEARCH_PHRASES.len()]
             } else {
-                100_000 + i64::try_from((h >> 16) % distinct_users).unwrap_or(0)
-            };
-            user_ids.push(uid);
-            event_times.push(1_372_636_800i64 + (i as i64) * 2);
-            event_dates.push(15_887 + i32::try_from(i / 50_000).unwrap_or(0));
-
-            // Clustered ad-campaign bursts (`~3%` non-zero `adv_engine_id`) so zone pruning shines on CB-Q1!
-            let in_ad_burst = ((i / 8_192) % 8 == 3) && (i % 4 == 0);
-            adv_ids.push(if in_ad_burst {
-                1 + i32::try_from((h >> 8) % 12).unwrap_or(0)
-            } else {
-                0
+                ""
             });
-            region_ids.push(i32::try_from((h >> 24) % 250).unwrap_or(0));
-            counter_ids.push(i32::try_from((h >> 32) % 5_000).unwrap_or(0));
-
-            // ~2% of URLs contain "google" (and carry non-empty Zipfian `search_phrase`) for CB-Q20 & CB-Q23!
-            let is_google = (i % 53) == 7;
-            if is_google {
-                let p_idx = usize::try_from(((h >> 40) & (h >> 45)) % 24).unwrap_or(0);
-                let phrase = SEARCH_PHRASES[p_idx];
-                titles.push(format!("Google Search — {phrase} — Page {}", i % 97));
-                urls.push(format!(
-                    "https://www.google.com/search?q={}&cid={:08x}&ref=organic",
-                    phrase.replace(' ', "+"),
-                    h & 0xFFFF_FFFF
-                ));
-                phrases.push(phrase);
-            } else {
-                titles.push(format!(
-                    "Analytics Portal Dashboard — Metric View #{:06} — Segment {}",
-                    i % 50_000,
-                    i % 19
-                ));
-                urls.push(format!(
-                    "https://analytics.example.org/projects/{}/events/{:08x}?tab=overview",
-                    (i * 7) % 4_096,
-                    h & 0xFFFF_FFFF
-                ));
-                phrases.push(if i % 11 == 0 {
-                    SEARCH_PHRASES[i % SEARCH_PHRASES.len()]
-                } else {
-                    ""
-                });
-            }
         }
-
-        let title_arr = StringArray::from_iter_values(titles.iter().map(String::as_str));
-        let url_arr = StringArray::from_iter_values(urls.iter().map(String::as_str));
-        let phrase_arr = StringArray::from(phrases);
-
-        out.push(RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![
-                Arc::new(Int64Array::from(watch_ids)),
-                Arc::new(Int64Array::from(user_ids)),
-                Arc::new(Int64Array::from(event_times)),
-                Arc::new(Int32Array::from(event_dates)),
-                Arc::new(Int32Array::from(adv_ids)),
-                Arc::new(Int32Array::from(region_ids)),
-                Arc::new(Int32Array::from(counter_ids)),
-                Arc::new(title_arr),
-                Arc::new(url_arr),
-                Arc::new(phrase_arr),
-            ],
-        )?);
-        pos = end;
     }
 
-    Ok(out)
+    let title_arr = StringArray::from_iter_values(titles.iter().map(String::as_str));
+    let url_arr = StringArray::from_iter_values(urls.iter().map(String::as_str));
+    let phrase_arr = StringArray::from(phrases);
+
+    Ok(RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(watch_ids)),
+            Arc::new(Int64Array::from(user_ids)),
+            Arc::new(Int64Array::from(event_times)),
+            Arc::new(Int32Array::from(event_dates)),
+            Arc::new(Int32Array::from(adv_ids)),
+            Arc::new(Int32Array::from(region_ids)),
+            Arc::new(Int32Array::from(counter_ids)),
+            Arc::new(title_arr),
+            Arc::new(url_arr),
+            Arc::new(phrase_arr),
+        ],
+    )?)
 }

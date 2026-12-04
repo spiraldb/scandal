@@ -154,7 +154,7 @@ impl ParquetPageDecoder {
         slices: &[(Range<u64>, Bytes)],
         shared_dict: Option<&OnceLock<Arc<DecodedDictValues>>>,
     ) -> VortexResult<ArrayRef> {
-        SkippedPageDecoder::decode_column(
+        SkippedPageDecoder::decode_column_with_options(
             col_meta,
             descr,
             dtype,
@@ -165,6 +165,38 @@ impl ParquetPageDecoder {
             rows,
             slices,
             shared_dict,
+            false,
+        )
+    }
+
+    /// Decodes `rows` (`0..window_len`) of a flat Parquet column chunk, optionally materializing
+    /// `RLE_DICTIONARY` pages directly into a fused `PrimitiveArray` / `VarBinViewArray` (`eager_dict = true`).
+    #[expect(clippy::too_many_arguments)]
+    pub fn decode_column_with_options(
+        col_meta: &ColumnChunkMetaData,
+        descr: &ColumnDescPtr,
+        dtype: &DType,
+        file_len: u64,
+        rg_rows: u64,
+        locations: Option<&[PageLocation]>,
+        window_range: &Range<u64>,
+        rows: &RowSet,
+        slices: &[(Range<u64>, Bytes)],
+        shared_dict: Option<&OnceLock<Arc<DecodedDictValues>>>,
+        eager_dict: bool,
+    ) -> VortexResult<ArrayRef> {
+        SkippedPageDecoder::decode_column_with_options(
+            col_meta,
+            descr,
+            dtype,
+            file_len,
+            rg_rows,
+            locations,
+            window_range,
+            rows,
+            slices,
+            shared_dict,
+            eager_dict,
         )
     }
 

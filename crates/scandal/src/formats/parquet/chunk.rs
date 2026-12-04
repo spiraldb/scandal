@@ -143,6 +143,7 @@ pub struct ParquetColumnChunk {
     dtype: DType,
     shared_dict: Arc<OnceLock<Arc<DecodedDictValues>>>,
     fast_dict_ok: Arc<AtomicBool>,
+    eager_dict: bool,
 }
 
 impl ParquetColumnChunk {
@@ -174,6 +175,7 @@ impl ParquetColumnChunk {
             dtype,
             shared_dict,
             fast_dict_ok: Arc::new(AtomicBool::new(false)),
+            eager_dict: false,
         }
     }
 
@@ -182,6 +184,14 @@ impl ParquetColumnChunk {
     #[must_use]
     pub(crate) fn with_fast_dict_flag(mut self, fast_dict_ok: Arc<AtomicBool>) -> Self {
         self.fast_dict_ok = fast_dict_ok;
+        self
+    }
+
+    /// Configures eager dictionary materialization directly into flat `PrimitiveArray` /
+    /// `VarBinViewArray` (`true` for non-filtered projected columns when exporting to flat Arrow!).
+    #[must_use]
+    pub const fn with_eager_dict(mut self, eager_dict: bool) -> Self {
+        self.eager_dict = eager_dict;
         self
     }
 
@@ -255,7 +265,7 @@ impl LeafNode for ParquetColumnChunk {
     ) -> VortexResult<ArrayRef> {
         let needed = self.planned_ranges(rows)?;
         let slices = slice_range_pairs_from_read_buffers(self.object_id, &needed, bufs)?;
-        ParquetPageDecoder::decode_column(
+        ParquetPageDecoder::decode_column_with_options(
             &self.col_meta,
             &self.col_descr,
             &self.dtype,
@@ -266,6 +276,7 @@ impl LeafNode for ParquetColumnChunk {
             rows,
             &slices,
             Some(&self.shared_dict),
+            self.eager_dict,
         )
     }
 
@@ -850,6 +861,7 @@ pub struct ParquetRowGroupFieldTable {
     next_share_id: Arc<AtomicU64>,
     shared_dicts: Arc<SharedRowGroupDictCache>,
     sorted_key_col: Option<FieldId>,
+    dict_pushdown_cols: Option<ColMask>,
     cached_fields: RwLock<FxHashMap<usize, Arc<Plan>>>,
 }
 
@@ -893,6 +905,7 @@ impl ParquetRowGroupFieldTable {
             next_share_id,
             shared_dicts,
             sorted_key_col: None,
+            dict_pushdown_cols: None,
             cached_fields: RwLock::new(FxHashMap::default()),
         }
     }
@@ -902,6 +915,14 @@ impl ParquetRowGroupFieldTable {
     #[must_use]
     pub const fn with_sorted_key_col(mut self, key_col: Option<FieldId>) -> Self {
         self.sorted_key_col = key_col;
+        self
+    }
+
+    /// Restricts `Plan::Dict` lowering to `cols` (e.g. filter columns), eagerly materializing
+    /// non-filtered dictionary columns directly into flat `PrimitiveArray` / `VarBinViewArray`.
+    #[must_use]
+    pub fn with_dict_pushdown_cols(mut self, cols: Option<ColMask>) -> Self {
+        self.dict_pushdown_cols = cols;
         self
     }
 
@@ -960,7 +981,12 @@ impl ParquetRowGroupFieldTable {
                 let is_plain_fixed_binary = col_descr.physical_type()
                     == PhysicalType::FIXED_LEN_BYTE_ARRAY
                     && matches!(field_dtype, DType::Binary(_));
-                if self.sorted_key_col != Some(field_id)
+                let allow_plan_dict = self
+                    .dict_pushdown_cols
+                    .as_ref()
+                    .is_none_or(|mask| mask.contains(field_id));
+                if allow_plan_dict
+                    && self.sorted_key_col != Some(field_id)
                     && !matches!(field_dtype, DType::Extension(_))
                     && !is_plain_fixed_binary
                     && is_all_dictionary_encoded(col_meta)
@@ -998,7 +1024,8 @@ impl ParquetRowGroupFieldTable {
                     field_dtype,
                     self.shared_dicts.fallback_slot(leaf_idx),
                 )
-                .with_fast_dict_flag(self.shared_dicts.fast_dict_flag(leaf_idx));
+                .with_fast_dict_flag(self.shared_dicts.fast_dict_flag(leaf_idx))
+                .with_eager_dict(!allow_plan_dict);
                 return Ok(Arc::new(Plan::Leaf(Arc::new(chunk))));
             }
         }

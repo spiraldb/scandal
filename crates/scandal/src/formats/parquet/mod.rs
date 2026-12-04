@@ -157,10 +157,12 @@ pub struct ParquetPlanBuilder {
     surviving_row_groups: Option<Vec<usize>>,
     conjuncts: Vec<CompiledConjunct>,
     target_morsel_rows: Option<u64>,
+    custom_morsel_rows: bool,
     skip_offset_index: bool,
     tail_prefetch_bytes: Option<u64>,
     sorted_key_col: Option<FieldId>,
     page_granular_key_zones: bool,
+    dict_pushdown_cols: Option<ColMask>,
 }
 
 impl ParquetPlanBuilder {
@@ -178,10 +180,12 @@ impl ParquetPlanBuilder {
             surviving_row_groups: None,
             conjuncts: Vec::new(),
             target_morsel_rows: Some(Self::DEFAULT_MORSEL_ROWS),
+            custom_morsel_rows: false,
             skip_offset_index: false,
             tail_prefetch_bytes: None,
             sorted_key_col: None,
             page_granular_key_zones: false,
+            dict_pushdown_cols: None,
         }
     }
 
@@ -216,6 +220,15 @@ impl ParquetPlanBuilder {
     #[must_use]
     pub const fn with_target_morsel_rows(mut self, target_morsel_rows: Option<u64>) -> Self {
         self.target_morsel_rows = target_morsel_rows;
+        self.custom_morsel_rows = true;
+        self
+    }
+
+    /// Restricts `Plan::Dict` lowering to `cols` (e.g. filter columns), eagerly materializing
+    /// non-filtered dictionary columns directly into fused flat `PrimitiveArray` / `VarBinViewArray`!
+    #[must_use]
+    pub fn with_dict_pushdown_cols(mut self, cols: ColMask) -> Self {
+        self.dict_pushdown_cols = Some(cols);
         self
     }
 
@@ -479,7 +492,8 @@ impl ParquetPlanBuilder {
         let effective_file_len = self.file_len.unwrap_or(u64::MAX);
         let next_share_id = Arc::new(AtomicU64::new(1));
 
-        let mut rg_plans = Vec::with_capacity(live_per_rg.len());
+        let num_surviving_rgs = live_per_rg.len();
+        let mut rg_plans = Vec::with_capacity(num_surviving_rgs);
         let mut total_rows = 0u64;
 
         for (rg_idx, live_opt) in live_per_rg {
@@ -495,6 +509,7 @@ impl ParquetPlanBuilder {
                 rg_idx,
                 rg_rows,
                 live_opt.as_ref(),
+                num_surviving_rgs,
             );
             if windows.is_empty() {
                 continue;
@@ -529,7 +544,8 @@ impl ParquetPlanBuilder {
                     Arc::clone(&next_share_id),
                     Arc::clone(&shared_dicts),
                 )
-                .with_sorted_key_col(self.sorted_key_col);
+                .with_sorted_key_col(self.sorted_key_col)
+                .with_dict_pushdown_cols(self.dict_pushdown_cols.clone());
 
                 let data_plan = Arc::new(Plan::Struct {
                     row_count: win_len,
@@ -576,6 +592,7 @@ impl ParquetPlanBuilder {
         rg_idx: usize,
         rg_rows: u64,
         live_rows: Option<&RowSet>,
+        num_surviving_rgs: usize,
     ) -> Vec<Range<u64>> {
         let Some(pi) = metadata.page_index() else {
             return vec![0..rg_rows];
@@ -660,6 +677,11 @@ impl ParquetPlanBuilder {
             return base_runs;
         }
         let fanout = (max_col_values / rg_rows.max(1)).max(1);
+        // When a Parquet file already has >= 16 surviving RowGroups and no nested list fanout
+        // (matching `formats/vortex/mod.rs:219`), preserve whole RowGroup runs without sub-splitting!
+        if !self.custom_morsel_rows && num_surviving_rgs >= 16 && fanout == 1 {
+            return base_runs;
+        }
         let min_parent_rows = (65_536 / fanout).clamp(1, 256);
         let effective_target = (target / fanout).max(min_parent_rows);
 

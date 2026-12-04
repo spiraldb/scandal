@@ -24,7 +24,7 @@ use crate::io::{ByteRead, IoScheduler, ObjectId, PhysicalRead, ReadResult};
 pub trait HostIoDriver: Send + Sync + fmt::Debug + 'static {
     /// Returns `true` when this driver satisfies reads synchronously on the calling thread in minimal
     /// CPU time (e.g. [`MemoryObjectDriver`] or [`LocalFileDriver`] `pread`), allowing [`super::SharedIoPump`]
-    /// and [`super::PartitionStream`] to pump inline without async task hops.
+    /// and `PartitionStream` to pump inline without async task hops.
     fn is_synchronous(&self) -> bool {
         false
     }

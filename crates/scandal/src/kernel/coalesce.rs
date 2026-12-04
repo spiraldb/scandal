@@ -30,6 +30,13 @@ impl CoalesceConfig {
         Self::new(0, 64 * 1024)
     }
 
+    /// Preset for random / point-probe drivers (`distance = 32 KiB`, `max_size = 2 MiB`):
+    /// merges adjacent pages within a localized hit cluster without bridging across skipped cold zones!
+    #[must_use]
+    pub const fn point_probe() -> Self {
+        Self::new(32 * 1024, 2 << 20)
+    }
+
     /// Preset for local NVMe SSD (`distance = 128 KiB`, `max_size = 2 MiB`).
     #[must_use]
     pub const fn nvme() -> Self {

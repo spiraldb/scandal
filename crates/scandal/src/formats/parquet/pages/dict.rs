@@ -58,6 +58,47 @@ impl DecodedDictValues {
         self.len() == 0
     }
 
+    /// Borrows the canonical non-UTF8 dictionary `ArrayRef` when in `Self::Ready` state.
+    #[inline]
+    #[must_use]
+    pub const fn ready_array(&self) -> Option<&ArrayRef> {
+        match self {
+            Self::Ready { array, .. } => Some(array),
+            Self::DeferredUtf8 { .. } => None,
+        }
+    }
+
+    /// Returns `(views, backing)` when all dictionary entries are valid UTF-8 (validating once and
+    /// caching `all_utf8_validated`), or `None` if an unreferenced entry contains invalid UTF-8 so
+    /// the caller can fall back to per-code validation.
+    #[must_use]
+    pub fn try_all_valid_utf8_views(&self) -> Option<(&[BinaryView], &Arc<[ByteBuffer]>)> {
+        match self {
+            Self::Ready { .. } => None,
+            Self::DeferredUtf8 {
+                raw_bytes,
+                backing,
+                views,
+                all_utf8_validated,
+                ..
+            } => {
+                let dict_len = views.len();
+                if dict_len == 0 {
+                    return Some((views.as_slice(), backing));
+                }
+                if all_utf8_validated.load(Ordering::Acquire) {
+                    return Some((views.as_slice(), backing));
+                }
+                if PlainDecoder::validate_plain_utf8(raw_bytes, dict_len).is_ok() {
+                    all_utf8_validated.store(true, Ordering::Release);
+                    Some((views.as_slice(), backing))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
     /// Resolves a Vortex `ArrayRef` of `DType` (non-nullable) suitable for `DictArray::try_new(codes, values)`
     /// given the `present_codes` referenced by a page or `RowSet`-filtered batch!
     ///

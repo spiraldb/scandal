@@ -4,10 +4,10 @@
 //!   active chunk filters mid-scan with 0 contention and 0 restart.
 //! - [`SharedIoPump`] & [`IoPumpMode`]: Multi-partition `IoScheduler` pump (`SharedRuntime` vs
 //!   CPU-starvation-immune `DedicatedThread`) with RAII partition leases and [`IoPumpMetrics`] wake-lag diagnostics.
-//! - [`PartitionStream`] (`#[cfg(feature = "parquet")]`): Zero-alloc-per-poll per-partition
+//! - `PartitionStream` (`#[cfg(feature = "parquet")]`): Zero-alloc-per-poll per-partition
 //!   `futures::Stream<Item = VortexResult<RecordBatch>>` for DataFusion `ExecutionPlan::execute(partition)`.
-//! - [`RecordBatchStream`] (`#[cfg(feature = "parquet")]`): Single-stream multi-worker async `RecordBatch` stream.
-//! - [`SyncPullScanner`] (`#[cfg(feature = "parquet")]`): Synchronous pull-based `next_batch(&mut self)`
+//! - `RecordBatchStream` (`#[cfg(feature = "parquet")]`): Single-stream multi-worker async `RecordBatch` stream.
+//! - `SyncPullScanner` (`#[cfg(feature = "parquet")]`): Synchronous pull-based `next_batch(&mut self)`
 //!   (DuckDB `TableFunction` / ClickHouse `ISource` shape) with explicit worker pool and bounded memory.
 //! - [`HostScanTelemetry`]: Unified CPU / I/O / frontier stall timings, static vs dynamic zone pruning
 //!   counts, emitted rows, and early-cancellation flag.

@@ -9,9 +9,12 @@ license.workspace = true
 workspace = true
 
 [features]
-default = []
+default = ["semi-join", "merge", "probe"]
+semi-join = []
+merge = ["semi-join"]
+probe = []
 vortex = ["dep:vortex-file", "dep:vortex-layout", "dep:vortex-scan", "dep:vortex-io"]
-parquet = ["dep:parquet", "parquet/experimental", "parquet/variant_experimental", "parquet/arrow_canonical_extension_types", "dep:arrow-array", "dep:arrow-buffer", "dep:arrow-cast", "dep:arrow-data", "dep:arrow-ord", "dep:arrow-row", "dep:arrow-schema", "arrow-schema/canonical_extension_types", "dep:arrow-select", "dep:vortex-arrow", "dep:vortex-temporal", "dep:vortex-parquet-variant", "dep:vortex-uuid", "vortex-buffer/arrow"]
+parquet = ["semi-join", "dep:parquet", "parquet/experimental", "parquet/variant_experimental", "parquet/arrow_canonical_extension_types", "dep:arrow-array", "dep:arrow-buffer", "dep:arrow-cast", "dep:arrow-data", "dep:arrow-ord", "dep:arrow-row", "dep:arrow-schema", "arrow-schema/canonical_extension_types", "dep:arrow-select", "dep:vortex-arrow", "dep:vortex-temporal", "dep:vortex-parquet-variant", "dep:vortex-uuid", "vortex-buffer/arrow"]
 orc = []
 iceberg = []
 postgres = []
@@ -91,3 +94,19 @@ harness = false
 [[bench]]
 name = "scheduler"
 harness = false
+
+[[test]]
+name = "semi_join_e2e"
+required-features = ["semi-join", "vortex"]
+
+[[test]]
+name = "parquet_semi_join_e2e"
+required-features = ["semi-join", "parquet"]
+
+[[test]]
+name = "merge_e2e"
+required-features = ["merge", "vortex"]
+
+[[test]]
+name = "probe_e2e"
+required-features = ["probe", "vortex", "parquet"]

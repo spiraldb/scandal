@@ -1,0 +1,14 @@
+#V2
+COPY (SELECT * FROM (VALUES (1, 0.0::DOUBLE), (2, 10.0::DOUBLE), (3, 'NaN'::DOUBLE), (4, '-NaN'::DOUBLE)) t(id, f))\nTO '/tmp/nan_test_stdin.parquet' OPTIONS (max_row_group_size 2);
+CREATE TABLE mem_t AS\nSELECT * FROM (VALUES\n  (1, 0.0::DOUBLE),\n  (2, 1.0::DOUBLE),\n  (3, 2.0::DOUBLE),\n  (4, 10.0::DOUBLE),\n  (5, 'NaN'::DOUBLE),\n  (6, '-NaN'::DOUBLE)\n) t(id, f);
+COPY mem_t TO '/tmp/nan_repro.parquet' OPTIONS (max_row_group_size 3);
+SELECT row_group_id, path_in_schema, stats_min, stats_max FROM parquet_metadata('/tmp/nan_repro.parquet') WHERE path_in_schema = '"f"';
+SELECT * FROM mem_t WHERE f < 5.0;
+SELECT * FROM '/tmp/nan_repro.parquet' WHERE f < 5.0;
+SELECT * FROM mem_t WHERE f > 15.0;
+SELECT * FROM '/tmp/nan_repro.parquet' WHERE f > 15.0;
+SELECT * FROM mem_t WHERE f != 10.0;
+SELECT * FROM '/tmp/nan_repro.parquet' WHERE f != 10.0;
+CREATE TABLE mem_t AS\nSELECT * FROM (VALUES\n  (1, 0.0::DOUBLE),\n  (2, 1.0::DOUBLE),\n  (3, 2.0::DOUBLE),\n  (4, 10.0::DOUBLE),\n  (5, 'NaN'::DOUBLE),\n  (6, '-NaN'::DOUBLE)\n) t(id, f);
+COPY mem_t TO '/tmp/nan_repro.parquet' OPTIONS (max_row_group_size 3);
+SELECT 'f < 5.0'  AS pred, (SELECT count(*) FROM mem_t WHERE f < 5.0)  AS mem_rows, (SELECT count(*) FROM '/tmp/nan_repro.parquet' WHERE f < 5.0)  AS parquet_rows\nUNION ALL\nSELECT 'f > 15.0' AS pred, (SELECT count(*) FROM mem_t WHERE f > 15.0) AS mem_rows, (SELECT count(*) FROM '/tmp/nan_repro.parquet' WHERE f > 15.0) AS parquet_rows\nUNION ALL\nSELECT 'f != 10.0' AS pred, (SELECT count(*) FROM mem_t WHERE f != 10.0) AS mem_rows, (SELECT count(*) FROM '/tmp/nan_repro.parquet' WHERE f != 10.0) AS parquet_rows;

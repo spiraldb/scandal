@@ -47,15 +47,16 @@ use super::dict::{DecodedDictValues, ParquetDictDecoder};
 use super::hybrid_codes::{DefLevelSplitter, HybridRleDecoder, PageValidity};
 use super::plain::PlainDecoder;
 
-/// Accumulator fusing consecutive `PLAIN BYTE_ARRAY` pages (both full and partial `RowSet` runs)
-/// within a morsel into a **single flat `VarBinViewArray`** (`0` `ChunkedArray` overhead and `$O(1)`
-/// zero-copy Arrow `StringViewArray` export!).
+/// Accumulator fusing consecutive `PLAIN BYTE_ARRAY` (and eager `RLE_DICTIONARY` `BYTE_ARRAY`)
+/// pages within a morsel into a **single flat `VarBinViewArray`** (`0` `ChunkedArray` overhead
+/// and `$O(1)` zero-copy Arrow `StringViewArray` export!).
 struct PendingVarBinView {
     dtype: DType,
     views: BufferMut<BinaryView>,
     buffers: Vec<ByteBuffer>,
     null_bits: Option<BitBufferMut>,
     logical_len: usize,
+    dict_backing_registered: bool,
 }
 
 impl PendingVarBinView {
@@ -66,12 +67,60 @@ impl PendingVarBinView {
             buffers: Vec::with_capacity(4),
             null_bits: None,
             logical_len: 0,
+            dict_backing_registered: false,
         }
     }
 
     #[inline]
     fn is_empty(&self) -> bool {
         self.logical_len == 0
+    }
+
+    fn try_append_dict_full_page(
+        &mut self,
+        encoded_codes: &Bytes,
+        page_valid: &PageValidity,
+        dict: &DecodedDictValues,
+        out_chunks: &mut Vec<ArrayRef>,
+    ) -> VortexResult<bool> {
+        if !page_valid.is_all_present() {
+            return Ok(false);
+        }
+        let present = page_valid.present_count();
+        if present == 0 {
+            return Ok(true);
+        }
+
+        let (dict_views, dict_backing): (&[BinaryView], Option<&ByteBuffer>) =
+            if let Some((views, backing)) = dict.try_all_valid_utf8_views() {
+                (views, backing.first())
+            } else {
+                return Ok(false);
+            };
+
+        if !self.dict_backing_registered {
+            if !self.buffers.is_empty() {
+                self.flush_into(out_chunks);
+            }
+            if let Some(b0) = dict_backing {
+                self.buffers.push(b0.clone());
+            }
+            self.dict_backing_registered = true;
+        }
+
+        let (&bit_width, code_stream) = encoded_codes
+            .split_first()
+            .ok_or_else(|| vortex_err!("Empty Parquet dictionary code stream"))?;
+        HybridRleDecoder::decode_gather_append(
+            code_stream,
+            bit_width,
+            present,
+            dict_views,
+            &mut self.views,
+        )?;
+        self.append_validity(page_valid);
+        self.logical_len += present;
+        Ok(true)
     }
 
     fn append_full_page(&mut self, values: &Bytes, page_valid: &PageValidity) -> VortexResult<()> {
@@ -180,11 +229,281 @@ impl PendingVarBinView {
             Validity::AllValid
         };
         self.logical_len = 0;
+        self.dict_backing_registered = false;
         // SAFETY: all views, backing buffer indices, validity lengths, and UTF-8 invariants were
         // verified while appending each page.
         let arr =
             unsafe { VarBinViewArray::new_unchecked(views, backing, self.dtype.clone(), validity) }
                 .into_array();
+        out_chunks.push(arr);
+    }
+}
+
+enum PrimBufAcc {
+    I32(BufferMut<i32>),
+    U32(BufferMut<u32>),
+    I64(BufferMut<i64>),
+    U64(BufferMut<u64>),
+    F32(BufferMut<f32>),
+    F64(BufferMut<f64>),
+}
+
+/// Accumulator fusing multi-page all-present `PLAIN` and eager `RLE_DICTIONARY` primitive pages
+/// (`I32`, `U32`, `I64`, `U64`, `F32`, `F64`) directly into a **single flat `PrimitiveArray`**
+/// (`0` per-page alignment copies and `0` `ChunkedArray` concatenation!).
+struct PendingPrimitive {
+    nullable: bool,
+    buf: PrimBufAcc,
+    logical_len: usize,
+}
+
+impl PendingPrimitive {
+    fn try_new(phys: PhysicalType, dtype: &DType, capacity_hint: usize) -> Option<Self> {
+        let DType::Primitive(ptype, nullability) = dtype else {
+            return None;
+        };
+        let buf = match (phys, ptype) {
+            (PhysicalType::INT32, PType::I32) => {
+                PrimBufAcc::I32(BufferMut::with_capacity(capacity_hint))
+            }
+            (PhysicalType::INT32, PType::U32) => {
+                PrimBufAcc::U32(BufferMut::with_capacity(capacity_hint))
+            }
+            (PhysicalType::INT64, PType::I64) => {
+                PrimBufAcc::I64(BufferMut::with_capacity(capacity_hint))
+            }
+            (PhysicalType::INT64, PType::U64) => {
+                PrimBufAcc::U64(BufferMut::with_capacity(capacity_hint))
+            }
+            (PhysicalType::FLOAT, PType::F32) => {
+                PrimBufAcc::F32(BufferMut::with_capacity(capacity_hint))
+            }
+            (PhysicalType::DOUBLE, PType::F64) => {
+                PrimBufAcc::F64(BufferMut::with_capacity(capacity_hint))
+            }
+            _ => return None,
+        };
+        Some(Self {
+            nullable: *nullability == Nullability::Nullable,
+            buf,
+            logical_len: 0,
+        })
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.logical_len == 0
+    }
+
+    #[cfg(target_endian = "little")]
+    fn append_le_slice<T: Copy>(
+        dst: &mut BufferMut<T>,
+        raw: &[u8],
+        count: usize,
+    ) -> VortexResult<()> {
+        let byte_len = count
+            .checked_mul(std::mem::size_of::<T>())
+            .ok_or_else(|| vortex_err!("PLAIN primitive byte_len overflow"))?;
+        vortex_ensure!(
+            raw.len() >= byte_len,
+            "Truncated PLAIN primitive page: need {byte_len} bytes, have {}",
+            raw.len()
+        );
+        let base_len = dst.len();
+        dst.reserve(count);
+        // SAFETY: `T` is a plain primitive integer/float on little-endian hardware, `dst` has
+        // at least `count` spare slots, and `raw` has at least `byte_len` valid bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                raw.as_ptr(),
+                dst.spare_capacity_mut().as_mut_ptr().cast::<u8>(),
+                byte_len,
+            );
+            dst.set_len(base_len + count);
+        }
+        Ok(())
+    }
+
+    fn try_append_plain_runs(
+        &mut self,
+        values: &Bytes,
+        page_valid: &PageValidity,
+        local_runs: &[Range<usize>],
+    ) -> VortexResult<bool> {
+        if !cfg!(target_endian = "little") || !page_valid.is_all_present() {
+            return Ok(false);
+        }
+        let raw = values.as_ref();
+        let mut added = 0usize;
+        for r in local_runs {
+            let n = r.len();
+            if n == 0 {
+                continue;
+            }
+            #[cfg(target_endian = "little")]
+            match &mut self.buf {
+                PrimBufAcc::I32(b) => {
+                    let s = r
+                        .start
+                        .checked_mul(4)
+                        .ok_or_else(|| vortex_err!("offset overflow"))?;
+                    Self::append_le_slice(b, raw.get(s..).unwrap_or(&[]), n)?;
+                }
+                PrimBufAcc::U32(b) => {
+                    let s = r
+                        .start
+                        .checked_mul(4)
+                        .ok_or_else(|| vortex_err!("offset overflow"))?;
+                    Self::append_le_slice(b, raw.get(s..).unwrap_or(&[]), n)?;
+                }
+                PrimBufAcc::I64(b) => {
+                    let s = r
+                        .start
+                        .checked_mul(8)
+                        .ok_or_else(|| vortex_err!("offset overflow"))?;
+                    Self::append_le_slice(b, raw.get(s..).unwrap_or(&[]), n)?;
+                }
+                PrimBufAcc::U64(b) => {
+                    let s = r
+                        .start
+                        .checked_mul(8)
+                        .ok_or_else(|| vortex_err!("offset overflow"))?;
+                    Self::append_le_slice(b, raw.get(s..).unwrap_or(&[]), n)?;
+                }
+                PrimBufAcc::F32(b) => {
+                    let s = r
+                        .start
+                        .checked_mul(4)
+                        .ok_or_else(|| vortex_err!("offset overflow"))?;
+                    Self::append_le_slice(b, raw.get(s..).unwrap_or(&[]), n)?;
+                }
+                PrimBufAcc::F64(b) => {
+                    let s = r
+                        .start
+                        .checked_mul(8)
+                        .ok_or_else(|| vortex_err!("offset overflow"))?;
+                    Self::append_le_slice(b, raw.get(s..).unwrap_or(&[]), n)?;
+                }
+            }
+            added += n;
+        }
+        self.logical_len += added;
+        Ok(true)
+    }
+
+    fn try_append_dict_full_page(
+        &mut self,
+        encoded_codes: &Bytes,
+        page_valid: &PageValidity,
+        dict: &DecodedDictValues,
+    ) -> VortexResult<bool> {
+        if !page_valid.is_all_present() {
+            return Ok(false);
+        }
+        let present = page_valid.present_count();
+        if present == 0 {
+            return Ok(true);
+        }
+        let Some(ready) = dict.ready_array() else {
+            return Ok(false);
+        };
+        let Some(prim) = ready.as_opt::<Primitive>() else {
+            return Ok(false);
+        };
+        let (&bit_width, code_stream) = encoded_codes
+            .split_first()
+            .ok_or_else(|| vortex_err!("Empty Parquet dictionary code stream"))?;
+        let dlen = dict.len();
+        match &mut self.buf {
+            PrimBufAcc::I32(b) => HybridRleDecoder::decode_gather_append(
+                code_stream,
+                bit_width,
+                present,
+                &prim.as_slice::<i32>()[..dlen],
+                b,
+            )?,
+            PrimBufAcc::U32(b) => HybridRleDecoder::decode_gather_append(
+                code_stream,
+                bit_width,
+                present,
+                &prim.as_slice::<u32>()[..dlen],
+                b,
+            )?,
+            PrimBufAcc::I64(b) => HybridRleDecoder::decode_gather_append(
+                code_stream,
+                bit_width,
+                present,
+                &prim.as_slice::<i64>()[..dlen],
+                b,
+            )?,
+            PrimBufAcc::U64(b) => HybridRleDecoder::decode_gather_append(
+                code_stream,
+                bit_width,
+                present,
+                &prim.as_slice::<u64>()[..dlen],
+                b,
+            )?,
+            PrimBufAcc::F32(b) => HybridRleDecoder::decode_gather_append(
+                code_stream,
+                bit_width,
+                present,
+                &prim.as_slice::<f32>()[..dlen],
+                b,
+            )?,
+            PrimBufAcc::F64(b) => HybridRleDecoder::decode_gather_append(
+                code_stream,
+                bit_width,
+                present,
+                &prim.as_slice::<f64>()[..dlen],
+                b,
+            )?,
+        }
+        self.logical_len += present;
+        Ok(true)
+    }
+
+    fn flush_into(&mut self, out_chunks: &mut Vec<ArrayRef>) {
+        if self.logical_len == 0 {
+            return;
+        }
+        let validity = if self.nullable {
+            Validity::AllValid
+        } else {
+            Validity::NonNullable
+        };
+        self.logical_len = 0;
+        let arr = match &mut self.buf {
+            PrimBufAcc::I32(b) => PrimitiveArray::new(
+                std::mem::replace(b, BufferMut::with_capacity(0)).freeze(),
+                validity,
+            )
+            .into_array(),
+            PrimBufAcc::U32(b) => PrimitiveArray::new(
+                std::mem::replace(b, BufferMut::with_capacity(0)).freeze(),
+                validity,
+            )
+            .into_array(),
+            PrimBufAcc::I64(b) => PrimitiveArray::new(
+                std::mem::replace(b, BufferMut::with_capacity(0)).freeze(),
+                validity,
+            )
+            .into_array(),
+            PrimBufAcc::U64(b) => PrimitiveArray::new(
+                std::mem::replace(b, BufferMut::with_capacity(0)).freeze(),
+                validity,
+            )
+            .into_array(),
+            PrimBufAcc::F32(b) => PrimitiveArray::new(
+                std::mem::replace(b, BufferMut::with_capacity(0)).freeze(),
+                validity,
+            )
+            .into_array(),
+            PrimBufAcc::F64(b) => PrimitiveArray::new(
+                std::mem::replace(b, BufferMut::with_capacity(0)).freeze(),
+                validity,
+            )
+            .into_array(),
+        };
         out_chunks.push(arr);
     }
 }
@@ -216,6 +535,39 @@ impl SkippedPageDecoder {
         slices: &[(Range<u64>, Bytes)],
         shared_dict: Option<&OnceLock<Arc<DecodedDictValues>>>,
     ) -> VortexResult<ArrayRef> {
+        Self::decode_column_with_options(
+            col_meta,
+            descr,
+            dtype,
+            file_len,
+            rg_rows,
+            locations,
+            window_range,
+            rows,
+            slices,
+            shared_dict,
+            false,
+        )
+    }
+
+    /// Decodes `rows` (`0..window_len` inside `window_range` of `0..rg_rows`) from `slices`,
+    /// optionally materializing `RLE_DICTIONARY` pages directly into a single flat `PrimitiveArray`
+    /// or `VarBinViewArray` (`eager_dict = true`) with zero intermediate `u32` code buffers!
+    #[allow(deprecated)]
+    #[expect(clippy::too_many_arguments)]
+    pub fn decode_column_with_options(
+        col_meta: &ColumnChunkMetaData,
+        descr: &ColumnDescPtr,
+        dtype: &DType,
+        file_len: u64,
+        rg_rows: u64,
+        locations: Option<&[PageLocation]>,
+        window_range: &Range<u64>,
+        rows: &RowSet,
+        slices: &[(Range<u64>, Bytes)],
+        shared_dict: Option<&OnceLock<Arc<DecodedDictValues>>>,
+        eager_dict: bool,
+    ) -> VortexResult<ArrayRef> {
         vortex_ensure!(
             descr.max_rep_level() == 0 && descr.max_def_level() <= 1,
             "SkippedPageDecoder handles flat columns (max_rep_level=0, max_def_level<=1); got rep={}, def={}",
@@ -246,6 +598,8 @@ impl SkippedPageDecoder {
         } else {
             None
         };
+        let mut pending_prim =
+            PendingPrimitive::try_new(descr.physical_type(), dtype, total_selected_rows);
         let mut out_chunks: Vec<ArrayRef> = Vec::new();
 
         if let Some(locs) = sound_locs {
@@ -268,7 +622,9 @@ impl SkippedPageDecoder {
                     None,
                     shared_dict,
                     &mut local_dict,
+                    eager_dict,
                     &mut pending_vbv,
+                    &mut pending_prim,
                     &mut out_chunks,
                 )?;
             }
@@ -335,7 +691,9 @@ impl SkippedPageDecoder {
                     Some(&mut stream),
                     shared_dict,
                     &mut local_dict,
+                    eager_dict,
                     &mut pending_vbv,
+                    &mut pending_prim,
                     &mut out_chunks,
                 )?;
             }
@@ -345,6 +703,11 @@ impl SkippedPageDecoder {
             && !vbv.is_empty()
         {
             vbv.flush_into(&mut out_chunks);
+        }
+        if let Some(prim) = &mut pending_prim
+            && !prim.is_empty()
+        {
+            prim.flush_into(&mut out_chunks);
         }
 
         if descr.physical_type() == PhysicalType::FIXED_LEN_BYTE_ARRAY
@@ -603,11 +966,28 @@ impl SkippedPageDecoder {
             return Ok(builder_with_capacity(&codes_dtype, 0).finish());
         }
 
+        let total_sel_rows: usize = rg_runs
+            .iter()
+            .map(|r| usize::try_from(r.end.saturating_sub(r.start)).unwrap_or(0))
+            .sum();
         let sound_locs =
             locations.filter(|l| PageRangePlanner::offset_index_is_sound(l, &chunk_range, rg_rows));
         let reader = Arc::new(SparseChunkReader::from_slices(file_len, slices)?);
 
+        let mut fused_codes = BufferMut::<u32>::with_capacity(total_sel_rows);
         let mut out_chunks: Vec<ArrayRef> = Vec::new();
+        let flush_fused = |fused: &mut BufferMut<u32>, chunks: &mut Vec<ArrayRef>| {
+            if !fused.is_empty() {
+                let validity = if nullable_codes {
+                    Validity::AllValid
+                } else {
+                    Validity::NonNullable
+                };
+                let buf = std::mem::replace(fused, BufferMut::with_capacity(0)).freeze();
+                chunks.push(PrimitiveArray::new(buf, validity).into_array());
+            }
+        };
+
         if let Some(locs) = sound_locs {
             let work = Self::collect_indexed_work(locs, rg_rows, &rg_runs)?;
             if work.is_empty() {
@@ -618,6 +998,25 @@ impl SkippedPageDecoder {
                 let is_full =
                     item.local_runs.len() == 1 && item.local_runs[0] == (0..item.page_rows);
                 if is_full {
+                    let (enc_codes, pv) =
+                        DefLevelSplitter::split_flat_page(page, descr.max_def_level())?;
+                    if pv.is_all_present() {
+                        let present = pv.present_count();
+                        if present > 0 {
+                            let (&bw, stream) = enc_codes
+                                .split_first()
+                                .ok_or_else(|| vortex_err!("Empty Parquet dict code stream"))?;
+                            HybridRleDecoder::decode_u32_append(
+                                stream,
+                                bw,
+                                present,
+                                dict_len,
+                                &mut fused_codes,
+                            )?;
+                        }
+                        continue;
+                    }
+                    flush_fused(&mut fused_codes, &mut out_chunks);
                     out_chunks.push(ParquetDictDecoder::decode_codes_only(
                         page,
                         descr,
@@ -625,6 +1024,7 @@ impl SkippedPageDecoder {
                         nullable_codes,
                     )?);
                 } else {
+                    flush_fused(&mut fused_codes, &mut out_chunks);
                     let (sel_codes, sel_validity, _) = Self::decode_selected_dict_codes(
                         page,
                         descr,
@@ -678,6 +1078,25 @@ impl SkippedPageDecoder {
 
                 let is_full = local_runs.len() == 1 && local_runs[0] == (0..page_rows);
                 if is_full {
+                    let (enc_codes, pv) =
+                        DefLevelSplitter::split_flat_page(&page, descr.max_def_level())?;
+                    if pv.is_all_present() {
+                        let present = pv.present_count();
+                        if present > 0 {
+                            let (&bw, cstream) = enc_codes
+                                .split_first()
+                                .ok_or_else(|| vortex_err!("Empty Parquet dict code stream"))?;
+                            HybridRleDecoder::decode_u32_append(
+                                cstream,
+                                bw,
+                                present,
+                                dict_len,
+                                &mut fused_codes,
+                            )?;
+                        }
+                        continue;
+                    }
+                    flush_fused(&mut fused_codes, &mut out_chunks);
                     out_chunks.push(ParquetDictDecoder::decode_codes_only(
                         &page,
                         descr,
@@ -685,6 +1104,7 @@ impl SkippedPageDecoder {
                         nullable_codes,
                     )?);
                 } else {
+                    flush_fused(&mut fused_codes, &mut out_chunks);
                     let (sel_codes, sel_validity, _) = Self::decode_selected_dict_codes(
                         &page,
                         descr,
@@ -696,6 +1116,7 @@ impl SkippedPageDecoder {
                 }
             }
         }
+        flush_fused(&mut fused_codes, &mut out_chunks);
 
         match out_chunks.len() {
             0 => Ok(builder_with_capacity(&codes_dtype, 0).finish()),
@@ -857,32 +1278,39 @@ impl SkippedPageDecoder {
         stream_opt: Option<&mut PageStream>,
         shared_dict: Option<&OnceLock<Arc<DecodedDictValues>>>,
         local_dict: &mut Option<Arc<DecodedDictValues>>,
+        eager_dict: bool,
         pending_vbv: &mut Option<PendingVarBinView>,
+        pending_prim: &mut Option<PendingPrimitive>,
         out_chunks: &mut Vec<ArrayRef>,
     ) -> VortexResult<()> {
+        let is_full_page = local_runs.len() == 1 && local_runs[0] == (0..page_rows);
         let uses_dict = matches!(
             page.encoding(),
             Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY
         );
-        if !uses_dict
-            && page.encoding() == Encoding::PLAIN
-            && let Some(vbv) = pending_vbv.as_mut()
-        {
-            let (values, page_valid) =
-                DefLevelSplitter::split_flat_page(page, descr.max_def_level())?;
-            let is_full_page = local_runs.len() == 1 && local_runs[0] == (0..page_rows);
-            if is_full_page {
-                vbv.append_full_page(&values, &page_valid)?;
-            } else {
-                vbv.append_selected_runs(&values, &page_valid, local_runs)?;
-            }
-            return Ok(());
-        }
 
-        if let Some(vbv) = pending_vbv.as_mut()
-            && !vbv.is_empty()
-        {
-            vbv.flush_into(out_chunks);
+        if !uses_dict && page.encoding() == Encoding::PLAIN {
+            if let Some(vbv) = pending_vbv.as_mut() {
+                let (values, page_valid) =
+                    DefLevelSplitter::split_flat_page(page, descr.max_def_level())?;
+                if is_full_page {
+                    vbv.append_full_page(&values, &page_valid)?;
+                } else {
+                    vbv.append_selected_runs(&values, &page_valid, local_runs)?;
+                }
+                return Ok(());
+            }
+            // Note: only fuse `PLAIN` primitives into `PendingPrimitive` when `out_chunks` has > 1
+            // pages OR after another page already started fusing? Actually `PendingPrimitive` allocates
+            // 1 buffer of exact `total_selected_rows` (aligned!), which is ALSO faster than `.aligned()`
+            // on unaligned Zstd pages even for 1 page!
+            if let Some(prim) = pending_prim.as_mut() {
+                let (values, page_valid) =
+                    DefLevelSplitter::split_flat_page(page, descr.max_def_level())?;
+                if prim.try_append_plain_runs(&values, &page_valid, local_runs)? {
+                    return Ok(());
+                }
+            }
         }
 
         let dict_ref: Option<&DecodedDictValues> = if uses_dict {
@@ -915,7 +1343,37 @@ impl SkippedPageDecoder {
             None
         };
 
-        let is_full_page = local_runs.len() == 1 && local_runs[0] == (0..page_rows);
+        if eager_dict
+            && is_full_page
+            && let Some(d) = dict_ref
+        {
+            if let Some(prim) = pending_prim.as_mut() {
+                let (encoded_codes, page_valid) =
+                    DefLevelSplitter::split_flat_page(page, descr.max_def_level())?;
+                if prim.try_append_dict_full_page(&encoded_codes, &page_valid, d)? {
+                    return Ok(());
+                }
+            }
+            if let Some(vbv) = pending_vbv.as_mut() {
+                let (encoded_codes, page_valid) =
+                    DefLevelSplitter::split_flat_page(page, descr.max_def_level())?;
+                if vbv.try_append_dict_full_page(&encoded_codes, &page_valid, d, out_chunks)? {
+                    return Ok(());
+                }
+            }
+        }
+
+        if let Some(vbv) = pending_vbv.as_mut()
+            && !vbv.is_empty()
+        {
+            vbv.flush_into(out_chunks);
+        }
+        if let Some(prim) = pending_prim.as_mut()
+            && !prim.is_empty()
+        {
+            prim.flush_into(out_chunks);
+        }
+
         let chunk = if is_full_page {
             if let Some(d) = dict_ref {
                 ParquetDictDecoder::decode_data_page(page, descr, d, dtype)?

@@ -32,6 +32,7 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::future::{BoxFuture, try_join_all};
 use futures::{Stream, TryStreamExt};
+use parking_lot::RwLock;
 use rustc_hash::{FxHashMap, FxHashSet};
 use scandal::compile::{Blueprint, CompiledConjunct, PredicateExpr};
 use scandal::formats::parquet::{
@@ -46,8 +47,8 @@ use scandal::host::{
     SharedIoPump,
 };
 use scandal::io::{
-    ByteRead, IoIntent, IoRequest, IoScheduler, IoScope, ObjectId, Priority, ReadBatchBuilder,
-    ReadBatchStep, ReadTarget,
+    ByteRead, IoIntent, IoLimits, IoRequest, IoScheduler, IoScope, ObjectId, Priority,
+    ReadBatchBuilder, ReadBatchStep, ReadTarget,
 };
 use scandal::plan::{
     AggOp, AggSpec, ColMask, FieldId, IoCx, LeafNode, Plan, ReadBuffers, RowSet, RowSpace,
@@ -72,12 +73,12 @@ use vortex_layout::segments::{SegmentFuture, SegmentId, SegmentSource};
 use vortex_session::VortexSession;
 
 use crate::expr::{
-    TranslatedFilter, build_dynamic_filter_hook, contains_dynamic_filter,
+    TranslatedFilter, build_dynamic_filter_hook_with_bounds, contains_dynamic_filter,
     extract_dynamic_field_ids, remap_physical_expr_to_table, translate_physical_expr,
 };
 use crate::provider::{
-    CachedFileMetadata, ScandalFormat, ScandalStorage, ScandalTableConfig, drive_with_pump,
-    register_storage_objects, vortex_to_df_err,
+    CachedFileMetadata, CachedVortexZoneBounds, ScandalFormat, ScandalStorage, ScandalTableConfig,
+    drive_with_pump, register_storage_objects, vortex_to_df_err,
 };
 
 /// Combined `scandal` worker telemetry and `SharedIoPump` I/O wake-lag diagnostics for a [`ScandalExec`].
@@ -216,6 +217,7 @@ pub struct ScandalExec {
     output_partitions: usize,
     total_rows: u64,
     total_bytes: u64,
+    file_int_bounds: Arc<FxHashMap<FieldId, (i64, i64)>>,
     cached_files: Option<Arc<[CachedFileMetadata]>>,
     config: ScandalTableConfig,
     vortex_session: VortexSession,
@@ -287,6 +289,7 @@ impl ScandalExec {
             output_partitions: partitions,
             total_rows,
             total_bytes,
+            file_int_bounds: Arc::new(FxHashMap::default()),
             cached_files: None,
             config,
             vortex_session,
@@ -302,6 +305,13 @@ impl ScandalExec {
     #[must_use]
     pub const fn with_has_inexact_pushed_filter(mut self, has_inexact: bool) -> Self {
         self.has_inexact_pushed_filter = has_inexact;
+        self
+    }
+
+    /// Attaches exact non-null integer `[min, max]` bounds per column to elide tautological runtime bounds.
+    #[must_use]
+    pub fn with_file_int_bounds(mut self, bounds: Arc<FxHashMap<FieldId, (i64, i64)>>) -> Self {
+        self.file_int_bounds = bounds;
         self
     }
 
@@ -367,6 +377,7 @@ impl ScandalExec {
             output_partitions: self.output_partitions,
             total_rows: self.total_rows,
             total_bytes: self.total_bytes,
+            file_int_bounds: Arc::clone(&self.file_int_bounds),
             cached_files: self.cached_files.as_ref().map(Arc::clone),
             config: self.config.clone(),
             vortex_session: self.vortex_session.clone(),
@@ -407,8 +418,14 @@ impl ScandalExec {
             open_cols = ColMask::from_indices(merged);
         }
 
+        let effective_limits =
+            if self.storage.is_local() && self.config.io_limits == IoLimits::default() {
+                IoLimits::unlimited()
+            } else {
+                self.config.io_limits
+            };
         let scheduler = Arc::new(IoScheduler::new(
-            self.config.io_limits,
+            effective_limits,
             self.config.build_budget(),
         ));
         let coalesce = self.config.effective_coalesce(&self.storage);
@@ -441,7 +458,8 @@ impl ScandalExec {
                     match fmt {
                         ScandalFormat::Parquet => {
                             let len = file_len.unwrap_or(0);
-                            let mut builder = ParquetPlanBuilder::new(sess.clone(), obj_id);
+                            let mut builder = ParquetPlanBuilder::new(sess.clone(), obj_id)
+                                .with_dict_pushdown_cols(union_col_masks(&bp.masks.filter_cols));
                             if let Some(rows) = cfg_morsel {
                                 builder = builder.with_target_morsel_rows(Some(rows));
                             } else if is_cloud_coalesced {
@@ -490,12 +508,14 @@ impl ScandalExec {
                             if let Some(CachedFileMetadata::Vortex {
                                 footer,
                                 zone_segments,
+                                decoded_zone_bounds,
                             }) = cached_item
                             {
                                 drive_with_pump(
                                     build_vortex_from_cached(
                                         &footer,
                                         &zone_segments,
+                                        Some(&decoded_zone_bounds),
                                         obj_id,
                                         &sess,
                                         &bp.conjuncts,
@@ -529,6 +549,7 @@ impl ScandalExec {
                                     wrap_vortex_dynamic_zones(
                                         &footer,
                                         &FxHashMap::default(),
+                                        None,
                                         obj_id,
                                         &sess,
                                         &bp.conjuncts,
@@ -582,7 +603,9 @@ impl ScandalExec {
             })
         };
 
-        let announce_scope = if is_cloud_coalesced && self.limit.is_none() {
+        let should_announce =
+            (is_cloud_coalesced || self.format == ScandalFormat::Parquet) && self.limit.is_none();
+        let announce_scope = if should_announce {
             let scope = scheduler.scope();
             let mut announce_session = scheduler.session(&scope);
             let _ = match self.format {
@@ -623,7 +646,12 @@ impl ScandalExec {
             let raw_dyn: Vec<Arc<dyn PhysicalExpr>> =
                 self.dynamic_filters.iter().map(Arc::clone).collect();
             let proj_arc: Arc<[usize]> = Arc::from(self.projection.as_slice());
-            let h = build_dynamic_filter_hook(raw_dyn, proj_arc, Arc::clone(&self.table_schema));
+            let h = build_dynamic_filter_hook_with_bounds(
+                raw_dyn,
+                proj_arc,
+                Arc::clone(&self.table_schema),
+                Arc::clone(&self.file_int_bounds),
+            );
             h(scan.runtime_filter());
             Some(h)
         };
@@ -793,12 +821,16 @@ impl ExecutionPlan for ScandalExec {
                 &updated.vortex_session,
             ) {
                 TranslatedFilter::Exact(pred) => {
-                    updated.pushed_predicates.push(pred);
+                    if !updated.pushed_predicates.contains(&pred) {
+                        updated.pushed_predicates.push(pred);
+                    }
                     changed = true;
                     results.push(PushedDown::Yes);
                 }
                 TranslatedFilter::Inexact(pred) if updated.limit.is_none() => {
-                    updated.pushed_predicates.push(pred);
+                    if !updated.pushed_predicates.contains(&pred) {
+                        updated.pushed_predicates.push(pred);
+                    }
                     updated.has_inexact_pushed_filter = true;
                     changed = true;
                     results.push(PushedDown::No);
@@ -894,6 +926,7 @@ impl ExecutionPlan for ScandalExec {
             output_partitions: self.output_partitions,
             total_rows: self.total_rows,
             total_bytes: self.total_bytes,
+            file_int_bounds: Arc::clone(&self.file_int_bounds),
             cached_files: self.cached_files.as_ref().map(Arc::clone),
             config: self.config.clone(),
             vortex_session: self.vortex_session.clone(),
@@ -1029,9 +1062,11 @@ async fn build_parquet_from_cached(
         .await
 }
 
+#[expect(clippy::too_many_arguments)]
 async fn build_vortex_from_cached(
     footer: &Footer,
     zone_segments: &FxHashMap<u32, BufferHandle>,
+    decoded_cache: Option<&Arc<RwLock<CachedVortexZoneBounds>>>,
     object_id: ObjectId,
     session: &VortexSession,
     conjuncts: &[CompiledConjunct],
@@ -1043,6 +1078,7 @@ async fn build_vortex_from_cached(
         return wrap_vortex_dynamic_zones(
             footer,
             zone_segments,
+            decoded_cache,
             object_id,
             session,
             conjuncts,
@@ -1204,6 +1240,17 @@ fn build_plan_properties(schema: &SchemaRef, partitions: usize) -> PlanPropertie
         EmissionType::Incremental,
         Boundedness::Bounded,
     )
+}
+
+fn union_col_masks(masks: &[ColMask]) -> ColMask {
+    let mut ids = Vec::new();
+    for m in masks {
+        match m.indices() {
+            Some(slice) => ids.extend_from_slice(slice),
+            None => return ColMask::all(),
+        }
+    }
+    ColMask::from_indices(ids)
 }
 
 fn infer_plan_dtype(plan: &Plan) -> VortexResult<DType> {
@@ -1383,6 +1430,7 @@ impl ZoneSource for VortexWindowZoneStats {
 async fn wrap_vortex_dynamic_zones(
     footer: &Footer,
     preloaded_zones: &FxHashMap<u32, BufferHandle>,
+    decoded_cache: Option<&Arc<RwLock<CachedVortexZoneBounds>>>,
     object_id: ObjectId,
     session: &VortexSession,
     conjuncts: &[CompiledConjunct],
@@ -1406,9 +1454,19 @@ async fn wrap_vortex_dynamic_zones(
     }
 
     let mut finest_zone_len: Option<u64> = None;
-    let mut decoded_cols: Vec<(FieldId, u64, Vec<(Option<Scalar>, Option<Scalar>)>)> = Vec::new();
+    let mut decoded_cols: Vec<(FieldId, u64, Arc<[(Option<Scalar>, Option<Scalar>)]>)> = Vec::new();
 
     for &col in dyn_cols {
+        if let Some(cache) = decoded_cache
+            && let Some(cached_entry) = cache.read().get(&col).cloned()
+        {
+            if let Some((zl, arc_bounds)) = cached_entry {
+                finest_zone_len = Some(finest_zone_len.map_or(zl, |cur| cur.min(zl)));
+                decoded_cols.push((col, zl, arc_bounds));
+            }
+            continue;
+        }
+
         let Some(field_layout) = (if root.dtype().is_struct() {
             root.slot(col.0 + 1)?
         } else if col.0 == 0 {
@@ -1416,6 +1474,9 @@ async fn wrap_vortex_dynamic_zones(
         } else {
             None
         }) else {
+            if let Some(cache) = decoded_cache {
+                cache.write().insert(col, None);
+            }
             continue;
         };
         let Some(zl) = field_layout
@@ -1423,25 +1484,43 @@ async fn wrap_vortex_dynamic_zones(
             .map(|z| u64::try_from(z.zone_len()).unwrap_or(0))
             .filter(|&zl| zl > 0)
         else {
+            if let Some(cache) = decoded_cache {
+                cache.write().insert(col, None);
+            }
             continue;
         };
         let Some(stats_layout) = field_layout.slot(1)? else {
+            if let Some(cache) = decoded_cache {
+                cache.write().insert(col, None);
+            }
             continue;
         };
         let Some(flat) = stats_layout.as_opt::<Flat>() else {
+            if let Some(cache) = decoded_cache {
+                cache.write().insert(col, None);
+            }
             continue;
         };
         let seg_ids = stats_layout.segment_ids();
         let Some(&seg_id) = seg_ids.first() else {
+            if let Some(cache) = decoded_cache {
+                cache.write().insert(col, None);
+            }
             continue;
         };
         let raw_seg_id = *seg_id;
         let seg_idx = usize::try_from(raw_seg_id).unwrap_or(usize::MAX);
         let Some(spec) = footer.segment_map().get(seg_idx) else {
+            if let Some(cache) = decoded_cache {
+                cache.write().insert(col, None);
+            }
             continue;
         };
         let nzones = usize::try_from(stats_layout.row_count()).unwrap_or(0);
         if nzones == 0 {
+            if let Some(cache) = decoded_cache {
+                cache.write().insert(col, None);
+            }
             continue;
         }
         let handle = match preloaded_zones.get(&raw_seg_id) {
@@ -1504,8 +1583,14 @@ async fn wrap_vortex_dynamic_zones(
             };
             bounds_vec.push((lo, hi));
         }
+        let arc_bounds: Arc<[(Option<Scalar>, Option<Scalar>)]> = Arc::from(bounds_vec);
+        if let Some(cache) = decoded_cache {
+            cache
+                .write()
+                .insert(col, Some((zl, Arc::clone(&arc_bounds))));
+        }
         finest_zone_len = Some(finest_zone_len.map_or(zl, |cur| cur.min(zl)));
-        decoded_cols.push((col, zl, bounds_vec));
+        decoded_cols.push((col, zl, arc_bounds));
     }
 
     let registry = VortexLowererRegistry::with_builtins();

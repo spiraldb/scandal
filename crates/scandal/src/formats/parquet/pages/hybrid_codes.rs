@@ -306,6 +306,199 @@ impl HybridRleDecoder {
         Ok(out.freeze())
     }
 
+    /// Appends `count` dictionary indices of `bit_width` (`0..=32`) directly onto `out` (with
+    /// optional `dict_len` bounds check), fusing multi-page code streams into a single buffer.
+    pub fn decode_u32_append(
+        input: &[u8],
+        bit_width: u8,
+        count: usize,
+        dict_len: Option<usize>,
+        out: &mut BufferMut<u32>,
+    ) -> VortexResult<()> {
+        vortex_ensure!(
+            bit_width <= 32,
+            "Invalid Parquet dictionary bit_width {bit_width} (must be <= 32)"
+        );
+        if count == 0 {
+            return Ok(());
+        }
+        if bit_width == 0 {
+            if let Some(dlen) = dict_len {
+                vortex_ensure!(dlen > 0, "Empty Parquet dictionary with non-null code 0");
+            }
+            out.push_n(0u32, count);
+            return Ok(());
+        }
+        let base_len = out.len();
+        out.reserve(count);
+        let dst = &mut out.spare_capacity_mut()[..count];
+        Self::decode_u32_into(input, usize::from(bit_width), dst)?;
+        // SAFETY: `decode_u32_into` initialized all `count` slots in `dst`.
+        unsafe { out.set_len(base_len + count) };
+        if let Some(dlen) = dict_len {
+            let mut max_c = 0u32;
+            for &c in &out.as_slice()[base_len..(base_len + count)] {
+                max_c |= c;
+            }
+            if (usize::try_from(max_c).unwrap_or(usize::MAX)) >= dlen {
+                for &c in &out.as_slice()[base_len..(base_len + count)] {
+                    vortex_ensure!(
+                        (usize::try_from(c).unwrap_or(usize::MAX)) < dlen,
+                        "Parquet dictionary index {c} out of bounds (dict_len = {dlen})"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Decodes `count` dictionary indices of `bit_width` (`0..=32`) and gathers `dict[code]`
+    /// directly into `out` in a single pass with zero heap intermediate `u32` allocation!
+    pub fn decode_gather_append<T: Copy>(
+        mut input: &[u8],
+        bit_width: u8,
+        count: usize,
+        dict: &[T],
+        out: &mut BufferMut<T>,
+    ) -> VortexResult<()> {
+        vortex_ensure!(
+            bit_width <= 32,
+            "Invalid Parquet dictionary bit_width {bit_width} (must be <= 32)"
+        );
+        if count == 0 {
+            return Ok(());
+        }
+        vortex_ensure!(
+            !dict.is_empty(),
+            "Parquet dictionary is empty while decoding {count} non-null values"
+        );
+        if bit_width == 0 {
+            out.push_n(dict[0], count);
+            return Ok(());
+        }
+
+        let base_len = out.len();
+        out.reserve(count);
+        let mut output = &mut out.spare_capacity_mut()[..count];
+        let width = usize::from(bit_width);
+        let dict_len = dict.len();
+
+        while !output.is_empty() {
+            let header = Self::read_uleb_u32(&mut input)
+                .ok_or_else(|| vortex_err!("Truncated Hybrid RLE run header"))?;
+            let run = usize::try_from(header >> 1)
+                .map_err(|_| vortex_err!("Hybrid RLE run count overflow"))?;
+            vortex_ensure!(run > 0, "Zero-length Hybrid RLE run");
+
+            if (header & 1) == 0 {
+                let val_bytes = width.div_ceil(8);
+                let raw = input
+                    .get(..val_bytes)
+                    .ok_or_else(|| vortex_err!("Truncated Hybrid RLE repeated value"))?;
+                let code = match val_bytes {
+                    0 => 0,
+                    1 => u32::from(raw[0]),
+                    2 => u32::from(u16::from_le_bytes([raw[0], raw[1]])),
+                    3 => u32::from(raw[0]) | (u32::from(raw[1]) << 8) | (u32::from(raw[2]) << 16),
+                    4 => u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+                    _ => vortex_bail!("Invalid Hybrid RLE byte width {val_bytes}"),
+                };
+                let idx = usize::try_from(code).unwrap_or(usize::MAX);
+                let &mapped = dict.get(idx).ok_or_else(|| {
+                    vortex_err!("Parquet dictionary index {code} out of bounds (len={dict_len})")
+                })?;
+                input = &input[val_bytes..];
+                let n = run.min(output.len());
+                let (head, rest) = output.split_at_mut(n);
+                head.fill(MaybeUninit::new(mapped));
+                output = rest;
+            } else {
+                let run_values = run
+                    .checked_mul(8)
+                    .ok_or_else(|| vortex_err!("Hybrid RLE bitpack value count overflow"))?;
+                let take = run_values.min(output.len());
+                let nominal_bytes = run
+                    .checked_mul(width)
+                    .ok_or_else(|| vortex_err!("Hybrid RLE bitpack byte length overflow"))?;
+                let required_bytes = (take * width).div_ceil(8);
+                vortex_ensure!(
+                    input.len() >= required_bytes,
+                    "Truncated Hybrid RLE bitpack payload: need {required_bytes} bytes, have {}",
+                    input.len()
+                );
+                let consume = nominal_bytes.min(input.len());
+                let mut packed = &input[..consume];
+                input = &input[consume..];
+
+                let (head, rest) = output.split_at_mut(take);
+                let (blocks, tail) = head.as_chunks_mut::<32>();
+                let block_bytes = width * 4;
+                let mut codes_buf = [MaybeUninit::<u32>::uninit(); 32];
+
+                for block in blocks {
+                    if packed.len() >= block_bytes {
+                        Self::unpack_block(packed, &mut codes_buf, width);
+                        packed = &packed[block_bytes..];
+                    } else {
+                        let mut padded = [0u8; 128];
+                        padded[..packed.len()].copy_from_slice(packed);
+                        Self::unpack_block(&padded, &mut codes_buf, width);
+                        packed = &[];
+                    }
+                    let mut max_code = 0u32;
+                    // SAFETY: `unpack_block` initializes all 32 entries of `codes_buf`.
+                    let codes: &[u32; 32] = unsafe { &*codes_buf.as_ptr().cast::<[u32; 32]>() };
+                    for &c in codes {
+                        max_code |= c;
+                    }
+                    if (usize::try_from(max_code).unwrap_or(usize::MAX)) < dict_len {
+                        for i in 0..32 {
+                            // SAFETY: `codes[i] <= max_code < dict_len`.
+                            let v = unsafe {
+                                *dict.get_unchecked(usize::try_from(codes[i]).unwrap_or(0))
+                            };
+                            block[i].write(v);
+                        }
+                    } else {
+                        for i in 0..32 {
+                            let idx = usize::try_from(codes[i]).unwrap_or(usize::MAX);
+                            let &v = dict.get(idx).ok_or_else(|| {
+                                vortex_err!(
+                                    "Parquet dictionary index {} out of bounds (len={dict_len})",
+                                    codes[i]
+                                )
+                            })?;
+                            block[i].write(v);
+                        }
+                    }
+                }
+                if !tail.is_empty() {
+                    let tail_bytes = (tail.len() * width).div_ceil(8);
+                    let copy_len = tail_bytes.min(packed.len());
+                    let mut padded = [0u8; 128];
+                    padded[..copy_len].copy_from_slice(&packed[..copy_len]);
+                    Self::unpack_block(&padded, &mut codes_buf, width);
+                    // SAFETY: `unpack_block` initializes all 32 entries of `codes_buf`.
+                    let codes: &[u32; 32] = unsafe { &*codes_buf.as_ptr().cast::<[u32; 32]>() };
+                    for (dst_slot, &c) in tail.iter_mut().zip(codes.iter()) {
+                        let idx = usize::try_from(c).unwrap_or(usize::MAX);
+                        let &v = dict.get(idx).ok_or_else(|| {
+                            vortex_err!(
+                                "Parquet dictionary index {c} out of bounds (len={dict_len})"
+                            )
+                        })?;
+                        dst_slot.write(v);
+                    }
+                }
+                output = rest;
+            }
+        }
+
+        // SAFETY: every slot in `0..count` was initialized above before exiting the loop.
+        unsafe { out.set_len(base_len + count) };
+        Ok(())
+    }
+
     /// Decodes `count` 1-bit Hybrid RLE definition levels into `(valid, present_count)`.
     pub fn decode_bool_levels(mut input: &[u8], count: usize) -> VortexResult<(Vec<bool>, usize)> {
         let mut valid = Vec::with_capacity(count);

@@ -10,11 +10,11 @@
 //!
 //! CLI flags:
 //! - `--sf <0.1|1.0>` (default `1.0`)
-//! - `--cb-rows <N>` (default `1000000` when `sf >= 0.5`, else `100000`)
+//! - `--cb-rows <N>` (default `1000000` when `sf >= 0.5`, else `100000`; supports `10000000` `10M`-row scale)
 //! - `--iters <N>` (default `3`)
 //! - `--partitions <P>` (default `16`)
-//! - `--only <tpch|clickbench>`
-//! - `--query <Q1|Q3|Q5|Q6|Q9|Q12|Q18|CB-Q0|CB-Q1|CB-Q20|CB-Q23|CB-Q29>`
+//! - `--only <tpch|clickbench|Q1,Q4,...>`
+//! - `--query <Q1,Q3,Q4,Q5,Q6,Q7,Q9,Q10,Q12,Q14,Q18,Q19,CB-Q0,CB-Q1,CB-Q20,CB-Q23,CB-Q29>`
 //! - `--store <nvme|s3|all>` (default `all`)
 //! - `--baseline-only` (runs `df-parquet` + `vortex-datafusion` only)
 
@@ -79,7 +79,7 @@ struct CliArgs {
     iters: usize,
     partitions: usize,
     only_suite: Option<String>,
-    only_query: Option<String>,
+    query_filter: Option<Vec<String>>,
     store_mode: StoreFilter,
     baseline_only: bool,
     vx_only: bool,
@@ -100,10 +100,17 @@ impl CliArgs {
         let mut iters = 3usize;
         let mut partitions = 16usize;
         let mut only_suite = None;
-        let mut only_query = None;
+        let mut query_filter: Option<Vec<String>> = None;
         let mut store_mode = StoreFilter::All;
         let mut baseline_only = false;
         let mut vx_only = false;
+
+        let push_queries = |dst: &mut Option<Vec<String>>, csv: &str| {
+            let list = dst.get_or_insert_with(Vec::new);
+            for tok in csv.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                list.push(tok.to_owned());
+            }
+        };
 
         let mut i = 0usize;
         while i < raw.len() {
@@ -125,11 +132,16 @@ impl CliArgs {
                     i += 2;
                 }
                 "--only" if i + 1 < raw.len() => {
-                    only_suite = Some(raw[i + 1].clone());
+                    let val = raw[i + 1].as_str();
+                    if val.eq_ignore_ascii_case("tpch") || val.eq_ignore_ascii_case("clickbench") {
+                        only_suite = Some(val.to_ascii_lowercase());
+                    } else {
+                        push_queries(&mut query_filter, val);
+                    }
                     i += 2;
                 }
                 "--query" if i + 1 < raw.len() => {
-                    only_query = Some(raw[i + 1].clone());
+                    push_queries(&mut query_filter, &raw[i + 1]);
                     i += 2;
                 }
                 "--store" if i + 1 < raw.len() => {
@@ -161,11 +173,18 @@ impl CliArgs {
             iters,
             partitions,
             only_suite,
-            only_query,
+            query_filter,
             store_mode,
             baseline_only,
             vx_only,
         })
+    }
+
+    fn matches_query(&self, qid: &str) -> bool {
+        match self.query_filter {
+            None => true,
+            Some(ref list) => list.iter().any(|f| f.eq_ignore_ascii_case(qid)),
+        }
     }
 }
 
@@ -256,6 +275,26 @@ const TPCH_QUERIES: &[SqlQuerySpec] = &[
         ",
     },
     SqlQuerySpec {
+        id: "Q4",
+        heavy_cpu_join_or_agg: true,
+        sql: "
+            SELECT
+                o_orderpriority,
+                COUNT(*) AS order_count
+            FROM orders
+            WHERE o_orderdate >= 8582
+              AND o_orderdate < 8674
+              AND EXISTS (
+                  SELECT 1
+                  FROM lineitem
+                  WHERE l_orderkey = o_orderkey
+                    AND l_commitdate < l_receiptdate
+              )
+            GROUP BY o_orderpriority
+            ORDER BY o_orderpriority ASC
+        ",
+    },
+    SqlQuerySpec {
         id: "Q5",
         heavy_cpu_join_or_agg: true,
         sql: "
@@ -291,6 +330,38 @@ const TPCH_QUERIES: &[SqlQuerySpec] = &[
         ",
     },
     SqlQuerySpec {
+        id: "Q7",
+        heavy_cpu_join_or_agg: true,
+        sql: "
+            SELECT
+                supp_nation,
+                cust_nation,
+                l_year,
+                SUM(volume) AS revenue
+            FROM (
+                SELECT
+                    n1.n_name AS supp_nation,
+                    n2.n_name AS cust_nation,
+                    CASE WHEN l_shipdate < 9496 THEN 1995 ELSE 1996 END AS l_year,
+                    l_extendedprice * (1.0 - l_discount) AS volume
+                FROM supplier, lineitem, orders, customer, nation n1, nation n2
+                WHERE s_suppkey = l_suppkey
+                  AND o_orderkey = l_orderkey
+                  AND c_custkey = o_custkey
+                  AND s_nationkey = n1.n_nationkey
+                  AND c_nationkey = n2.n_nationkey
+                  AND (
+                      (n1.n_name = 'FRANCE' AND n2.n_name = 'GERMANY')
+                      OR (n1.n_name = 'GERMANY' AND n2.n_name = 'FRANCE')
+                  )
+                  AND l_shipdate >= 9131
+                  AND l_shipdate <= 9861
+            ) AS shipping
+            GROUP BY supp_nation, cust_nation, l_year
+            ORDER BY supp_nation ASC, cust_nation ASC, l_year ASC
+        ",
+    },
+    SqlQuerySpec {
         id: "Q9",
         heavy_cpu_join_or_agg: true,
         sql: "
@@ -308,6 +379,38 @@ const TPCH_QUERIES: &[SqlQuerySpec] = &[
               AND p_name LIKE '%green%'
             GROUP BY n_name, o_year
             ORDER BY nation ASC, o_year DESC
+        ",
+    },
+    SqlQuerySpec {
+        id: "Q10",
+        heavy_cpu_join_or_agg: true,
+        sql: "
+            SELECT
+                c_custkey,
+                c_name,
+                SUM(l_extendedprice * (1.0 - l_discount)) AS revenue,
+                c_acctbal,
+                n_name,
+                c_address,
+                c_phone,
+                c_comment
+            FROM customer, orders, lineitem, nation
+            WHERE c_custkey = o_custkey
+              AND l_orderkey = o_orderkey
+              AND o_orderdate >= 8674
+              AND o_orderdate < 8766
+              AND l_returnflag = 'R'
+              AND c_nationkey = n_nationkey
+            GROUP BY
+                c_custkey,
+                c_name,
+                c_acctbal,
+                c_phone,
+                n_name,
+                c_address,
+                c_comment
+            ORDER BY revenue DESC, c_custkey ASC
+            LIMIT 20
         ",
     },
     SqlQuerySpec {
@@ -336,6 +439,22 @@ const TPCH_QUERIES: &[SqlQuerySpec] = &[
         ",
     },
     SqlQuerySpec {
+        id: "Q14",
+        heavy_cpu_join_or_agg: false,
+        sql: "
+            SELECT
+                100.00 * SUM(CASE
+                    WHEN p_type LIKE 'PROMO%'
+                    THEN l_extendedprice * (1.0 - l_discount)
+                    ELSE 0.0
+                END) / SUM(l_extendedprice * (1.0 - l_discount)) AS promo_revenue
+            FROM lineitem, part
+            WHERE l_partkey = p_partkey
+              AND l_shipdate >= 9374
+              AND l_shipdate < 9404
+        ",
+    },
+    SqlQuerySpec {
         id: "Q18",
         heavy_cpu_join_or_agg: true,
         sql: "
@@ -358,6 +477,40 @@ const TPCH_QUERIES: &[SqlQuerySpec] = &[
             GROUP BY c_name, c_custkey, o_orderkey, o_orderdate, o_totalprice
             ORDER BY o_totalprice DESC, o_orderdate ASC, o_orderkey ASC
             LIMIT 100
+        ",
+    },
+    SqlQuerySpec {
+        id: "Q19",
+        heavy_cpu_join_or_agg: false,
+        sql: "
+            SELECT
+                SUM(l_extendedprice * (1.0 - l_discount)) AS revenue
+            FROM lineitem, part
+            WHERE (
+                p_partkey = l_partkey
+                AND p_brand = 'Brand#12'
+                AND p_container IN ('SM CASE', 'SM BOX', 'SM PACK', 'SM PKG')
+                AND l_quantity >= 1.0 AND l_quantity <= 11.0
+                AND p_size >= 1 AND p_size <= 5
+                AND l_shipmode IN ('AIR', 'REG AIR')
+                AND l_shipinstruct = 'DELIVER IN PERSON'
+            ) OR (
+                p_partkey = l_partkey
+                AND p_brand = 'Brand#23'
+                AND p_container IN ('MED BAG', 'MED BOX', 'MED PKG', 'MED PACK')
+                AND l_quantity >= 10.0 AND l_quantity <= 20.0
+                AND p_size >= 1 AND p_size <= 10
+                AND l_shipmode IN ('AIR', 'REG AIR')
+                AND l_shipinstruct = 'DELIVER IN PERSON'
+            ) OR (
+                p_partkey = l_partkey
+                AND p_brand = 'Brand#34'
+                AND p_container IN ('LG CASE', 'LG BOX', 'LG PACK', 'LG PKG')
+                AND l_quantity >= 20.0 AND l_quantity <= 30.0
+                AND p_size >= 1 AND p_size <= 15
+                AND l_shipmode IN ('AIR', 'REG AIR')
+                AND l_shipinstruct = 'DELIVER IN PERSON'
+            )
         ",
     },
 ];
@@ -639,8 +792,10 @@ fn main() -> BenchResult {
         StoreFilter::All => vec![StorageBackend::Nvme, StorageBackend::S350ms],
     };
 
-    let run_tpch = args.only_suite.as_deref().is_none_or(|s| s == "tpch");
-    let run_cb = args.only_suite.as_deref().is_none_or(|s| s == "clickbench");
+    let run_tpch = args.only_suite.as_deref().is_none_or(|s| s == "tpch")
+        && TPCH_QUERIES.iter().any(|q| args.matches_query(q.id));
+    let run_cb = args.only_suite.as_deref().is_none_or(|s| s == "clickbench")
+        && CLICKBENCH_QUERIES.iter().any(|q| args.matches_query(q.id));
 
     for &backend in &backends {
         if run_tpch {
@@ -708,7 +863,8 @@ async fn run_suite(
     args: &CliArgs,
 ) -> BenchResult {
     println!(
-        "\n=== {suite_name} Suite (SF={sf:.1}, backend={}, partitions={}, iters={}) ===",
+        "\n=== {suite_name} Suite (SF={sf:.1}, cb_rows={}, backend={}, partitions={}, iters={}) ===",
+        args.cb_rows,
         backend.label(),
         args.partitions,
         args.iters
@@ -761,13 +917,10 @@ async fn run_suite(
         println!("{}", "-".repeat(116));
     }
 
-    let mut contention_rows: Vec<(&'static str, &'static str, f64, u64, u64, f64, u64, u64)> =
-        Vec::new();
+    let mut contention_rows: Vec<ContentionRow> = Vec::new();
 
     for q in queries {
-        if let Some(ref filter_q) = args.only_query
-            && !q.id.eq_ignore_ascii_case(filter_q)
-        {
+        if !args.matches_query(q.id) {
             continue;
         }
 
@@ -833,16 +986,20 @@ async fn run_suite(
             "speedup"
         );
         println!("{}", "-".repeat(98));
-        for (qid, fam, sh_ms, sh_mean, sh_max, de_ms, de_mean, de_max) in contention_rows {
-            let speedup = if de_ms > 0.0 { sh_ms / de_ms } else { 1.0 };
+        for r in contention_rows {
+            let speedup = if r.dedic_ms > 0.0 {
+                r.shared_ms / r.dedic_ms
+            } else {
+                1.0
+            };
             println!(
                 "{:<7} | {:<15} | {:>11.2} | {:>15} | {:>11.2} | {:>15} | {:>9.2}x",
-                qid,
-                fam,
-                sh_ms,
-                format!("{sh_mean}/{sh_max}"),
-                de_ms,
-                format!("{de_mean}/{de_max}"),
+                r.qid,
+                r.family,
+                r.shared_ms,
+                format!("{}/{}", r.sh_mean_us, r.sh_max_us),
+                r.dedic_ms,
+                format!("{}/{}", r.de_mean_us, r.de_max_us),
                 speedup
             );
         }
@@ -851,27 +1008,38 @@ async fn run_suite(
     Ok(())
 }
 
+struct ContentionRow {
+    qid: &'static str,
+    family: &'static str,
+    shared_ms: f64,
+    sh_mean_us: u64,
+    sh_max_us: u64,
+    dedic_ms: f64,
+    de_mean_us: u64,
+    de_max_us: u64,
+}
+
 fn record_contention_pair(
     qid: &'static str,
-    fam: &'static str,
+    family: &'static str,
     shared_v: EngineVariant,
     dedic_v: EngineVariant,
     stats: &[(EngineVariant, QueryRunStats)],
-    out: &mut Vec<(&'static str, &'static str, f64, u64, u64, f64, u64, u64)>,
+    out: &mut Vec<ContentionRow>,
 ) {
     let sh = stats.iter().find(|(v, _)| *v == shared_v);
     let de = stats.iter().find(|(v, _)| *v == dedic_v);
     if let (Some((_, s)), Some((_, d))) = (sh, de) {
-        out.push((
+        out.push(ContentionRow {
             qid,
-            fam,
-            s.median_ms,
-            s.scandal_metrics.mean_wake_lag_us,
-            s.scandal_metrics.max_wake_lag_us,
-            d.median_ms,
-            d.scandal_metrics.mean_wake_lag_us,
-            d.scandal_metrics.max_wake_lag_us,
-        ));
+            family,
+            shared_ms: s.median_ms,
+            sh_mean_us: s.scandal_metrics.mean_wake_lag_us,
+            sh_max_us: s.scandal_metrics.max_wake_lag_us,
+            dedic_ms: d.median_ms,
+            de_mean_us: d.scandal_metrics.mean_wake_lag_us,
+            de_max_us: d.scandal_metrics.max_wake_lag_us,
+        });
     }
 }
 
@@ -973,7 +1141,7 @@ async fn build_engine_context(
             Arc::new(DefaultTableFactory::new()),
         );
     if let Some(file_formats) = state_builder.file_formats() {
-        file_formats.push(factory.clone() as _);
+        file_formats.push(Arc::clone(&factory) as _);
     }
 
     let ctx = SessionContext::new_with_state(state_builder.build());
@@ -1229,11 +1397,7 @@ fn extract_scandal_plan_metrics(plan: &dyn ExecutionPlan) -> ScandalPlanMetrics 
         io_wait_pct: (iow_ns as f64) * 100.0 / (total_ns as f64),
         static_pruned,
         dyn_pruned,
-        mean_wake_lag_us: if wake_nodes > 0 {
-            sum_wake_us / wake_nodes
-        } else {
-            0
-        },
+        mean_wake_lag_us: sum_wake_us.checked_div(wake_nodes).unwrap_or(0),
         max_wake_lag_us: max_wake_us,
         pump_gets,
         pump_bytes,

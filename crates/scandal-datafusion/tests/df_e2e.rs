@@ -1012,3 +1012,242 @@ async fn reverse_and_duplicate_projection_and_float_nan_parity() -> VortexResult
 
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sparse_hash_join_bloom_pushdown_filters_probe_rows() -> VortexResult<()> {
+    let tmp = TempDir::new().map_err(|e| vortex_err!("{e}"))?;
+    let vx_session = make_vortex_writer_session();
+
+    // Build `part` (10,000 keys `[1..=10000]` where 500 keys (`p_key % 20 == 1`, spanning
+    // `1..=9981` — >256 keys so DataFusion emits `HashTableLookupExpr` and `scandal` publishes
+    // `DynamicBloom`, while min/max bounds `1..=9981` CANNOT prune unsorted zones!) and `line`
+    // (40,000 unsorted rows cycling `1..=10000` with `NOT NULL` sibling columns).
+    let part_schema = Arc::new(Schema::new(vec![
+        Field::new("p_partkey", DataType::Int64, false),
+        Field::new("p_name", DataType::Utf8, false),
+    ]));
+    let mut p_keys = Vec::with_capacity(10_000);
+    let mut p_names = Vec::with_capacity(10_000);
+    for k in 1_i64..=10_000 {
+        p_keys.push(k);
+        if k % 20 == 1 {
+            p_names.push(format!("forest green item {k}"));
+        } else {
+            p_names.push(format!("almond brass item {k}"));
+        }
+    }
+    let part_batch = RecordBatch::try_new(
+        part_schema,
+        vec![
+            Arc::new(Int64Array::from(p_keys)),
+            Arc::new(StringArray::from(p_names)),
+        ],
+    )
+    .map_err(|e| vortex_err!("{e}"))?;
+
+    let line_schema = Arc::new(Schema::new(vec![
+        Field::new("l_orderkey", DataType::Int64, false),
+        Field::new("l_partkey", DataType::Int64, false),
+        Field::new("l_price", DataType::Float64, false),
+    ]));
+    let mut l_ok = Vec::with_capacity(40_000);
+    let mut l_pk = Vec::with_capacity(40_000);
+    let mut l_pr = Vec::with_capacity(40_000);
+    for i in 0_i64..40_000 {
+        l_ok.push(i + 1);
+        l_pk.push((i % 10_000) + 1);
+        l_pr.push((i % 100) as f64 + 0.5);
+    }
+    let line_batch = RecordBatch::try_new(
+        line_schema,
+        vec![
+            Arc::new(Int64Array::from(l_ok)),
+            Arc::new(Int64Array::from(l_pk)),
+            Arc::new(Float64Array::from(l_pr)),
+        ],
+    )
+    .map_err(|e| vortex_err!("{e}"))?;
+
+    let p_pq = tmp.path().join("part.parquet");
+    let l_pq = tmp.path().join("line.parquet");
+    let p_vx = tmp.path().join("part.vortex");
+    let l_vx = tmp.path().join("line.vortex");
+    std::fs::write(&p_pq, write_parquet_bytes(&part_batch, 2_500)?)
+        .map_err(|e| vortex_err!("{e}"))?;
+    std::fs::write(&l_pq, write_parquet_bytes(&line_batch, 10_000)?)
+        .map_err(|e| vortex_err!("{e}"))?;
+    std::fs::write(&p_vx, write_vortex_bytes(&vx_session, &part_batch, 2_500)?)
+        .map_err(|e| vortex_err!("{e}"))?;
+    std::fs::write(&l_vx, write_vortex_bytes(&vx_session, &line_batch, 10_000)?)
+        .map_err(|e| vortex_err!("{e}"))?;
+
+    let df_cfg = SessionConfig::new().with_target_partitions(4);
+    let oracle_ctx = SessionContext::new_with_config(df_cfg.clone());
+    register_native_parquet(&oracle_ctx, "part", &p_pq).await?;
+    register_native_parquet(&oracle_ctx, "line", &l_pq).await?;
+
+    let sql = "SELECT COUNT(*), SUM(l_orderkey), SUM(l_price) \
+               FROM part, line \
+               WHERE p_partkey = l_partkey AND p_name LIKE '%green%'";
+
+    for (fmt, p_path, l_path) in [
+        (ScandalFormat::Parquet, &p_pq, &l_pq),
+        (ScandalFormat::Vortex, &p_vx, &l_vx),
+    ] {
+        let ctx = SessionContext::new_with_config(df_cfg.clone());
+        let p_prov =
+            ScandalTableProvider::try_from_local_path(fmt, p_path, ScandalTableConfig::new())
+                .await
+                .map_err(|e| vortex_err!("{e}"))?;
+        let l_prov =
+            ScandalTableProvider::try_from_local_path(fmt, l_path, ScandalTableConfig::new())
+                .await
+                .map_err(|e| vortex_err!("{e}"))?;
+        ctx.register_table("part", Arc::new(p_prov))
+            .map_err(|e| vortex_err!("{e}"))?;
+        ctx.register_table("line", Arc::new(l_prov))
+            .map_err(|e| vortex_err!("{e}"))?;
+
+        assert_sql_parity(&oracle_ctx, &ctx, sql, true).await?;
+
+        let phys = ctx
+            .sql(sql)
+            .await
+            .map_err(|e| vortex_err!("{e}"))?
+            .create_physical_plan()
+            .await
+            .map_err(|e| vortex_err!("{e}"))?;
+        let _ = collect(Arc::clone(&phys), ctx.task_ctx())
+            .await
+            .map_err(|e| vortex_err!("{e}"))?;
+
+        let mut probe_output_rows = None;
+        let _ = phys.apply(|node| {
+            if let Some(exec) = (node.as_ref() as &dyn std::any::Any).downcast_ref::<ScandalExec>()
+                && !exec.dynamic_filters().is_empty()
+                && let Some(mset) = exec.metrics()
+            {
+                probe_output_rows = mset.output_rows();
+            }
+            Ok(TreeNodeRecursion::Continue)
+        });
+        let emitted = probe_output_rows.unwrap_or(usize::MAX);
+        vortex_ensure!(
+            emitted <= 2_200,
+            "Expected runtime HashTableLookupExpr DynamicBloom pushdown on {fmt:?} to filter 40,000 probe rows down to ~2,000, but ScandalExec emitted {emitted} rows!"
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multi_column_int_utf8_hash_join_preserves_exact_rows() -> VortexResult<()> {
+    let tmp = TempDir::new().map_err(|e| vortex_err!("{e}"))?;
+    let vx_session = make_vortex_writer_session();
+
+    // 2-column `(Int64, Utf8)` join with 300 matching build rows (> 128 so DataFusion emits
+    // a multi-column `HashTableLookupExpr` alongside `[k_int >= .. AND k_int <= ..]`): verifies
+    // `try_extract_opaque_lookup_filter` NEVER probes a multi-column lookup with NULL sibling
+    // keys or calls `publish_empty`!
+    let a_schema = Arc::new(Schema::new(vec![
+        Field::new("k_int", DataType::Int64, false),
+        Field::new("k_str", DataType::Utf8, false),
+        Field::new("a_tag", DataType::Int64, false),
+    ]));
+    let mut a_ints = Vec::with_capacity(600);
+    let mut a_strs = Vec::with_capacity(600);
+    let mut a_tags = Vec::with_capacity(600);
+    for i in 1_i64..=600 {
+        a_ints.push(i);
+        a_strs.push(format!("bucket_{}", i % 7));
+        a_tags.push(i % 2);
+    }
+    let a_batch = RecordBatch::try_new(
+        a_schema,
+        vec![
+            Arc::new(Int64Array::from(a_ints)),
+            Arc::new(StringArray::from(a_strs)),
+            Arc::new(Int64Array::from(a_tags)),
+        ],
+    )
+    .map_err(|e| vortex_err!("{e}"))?;
+
+    let b_schema = Arc::new(Schema::new(vec![
+        Field::new("k_int", DataType::Int64, false),
+        Field::new("k_str", DataType::Utf8, false),
+        Field::new("b_val", DataType::Int64, false),
+    ]));
+    let mut b_ints = Vec::with_capacity(6_000);
+    let mut b_strs = Vec::with_capacity(6_000);
+    let mut b_vals = Vec::with_capacity(6_000);
+    for r in 0_i64..6_000 {
+        let k = (r % 600) + 1;
+        b_ints.push(k);
+        b_strs.push(format!("bucket_{}", k % 7));
+        b_vals.push(r + 10);
+    }
+    let b_batch = RecordBatch::try_new(
+        b_schema,
+        vec![
+            Arc::new(Int64Array::from(b_ints)),
+            Arc::new(StringArray::from(b_strs)),
+            Arc::new(Int64Array::from(b_vals)),
+        ],
+    )
+    .map_err(|e| vortex_err!("{e}"))?;
+
+    let a_pq = tmp.path().join("a.parquet");
+    let b_pq = tmp.path().join("b.parquet");
+    let a_vx = tmp.path().join("a.vortex");
+    let b_vx = tmp.path().join("b.vortex");
+    std::fs::write(&a_pq, write_parquet_bytes(&a_batch, 300)?).map_err(|e| vortex_err!("{e}"))?;
+    std::fs::write(&b_pq, write_parquet_bytes(&b_batch, 2_000)?).map_err(|e| vortex_err!("{e}"))?;
+    std::fs::write(&a_vx, write_vortex_bytes(&vx_session, &a_batch, 300)?)
+        .map_err(|e| vortex_err!("{e}"))?;
+    std::fs::write(&b_vx, write_vortex_bytes(&vx_session, &b_batch, 2_000)?)
+        .map_err(|e| vortex_err!("{e}"))?;
+
+    let df_cfg = SessionConfig::new().with_target_partitions(4);
+    let oracle_ctx = SessionContext::new_with_config(df_cfg.clone());
+    register_native_parquet(&oracle_ctx, "a", &a_pq).await?;
+    register_native_parquet(&oracle_ctx, "b", &b_pq).await?;
+
+    let sql = "SELECT COUNT(*), SUM(b.b_val) \
+               FROM a JOIN b ON a.k_int = b.k_int AND a.k_str = b.k_str \
+               WHERE a.a_tag = 1";
+
+    for (fmt, ap, bp) in [
+        (ScandalFormat::Parquet, &a_pq, &b_pq),
+        (ScandalFormat::Vortex, &a_vx, &b_vx),
+    ] {
+        let ctx = SessionContext::new_with_config(df_cfg.clone());
+        let a_prov = ScandalTableProvider::try_from_local_path(fmt, ap, ScandalTableConfig::new())
+            .await
+            .map_err(|e| vortex_err!("{e}"))?;
+        let b_prov = ScandalTableProvider::try_from_local_path(fmt, bp, ScandalTableConfig::new())
+            .await
+            .map_err(|e| vortex_err!("{e}"))?;
+        ctx.register_table("a", Arc::new(a_prov))
+            .map_err(|e| vortex_err!("{e}"))?;
+        ctx.register_table("b", Arc::new(b_prov))
+            .map_err(|e| vortex_err!("{e}"))?;
+
+        assert_sql_parity(&oracle_ctx, &ctx, sql, true).await?;
+
+        let out = ctx
+            .sql(sql)
+            .await
+            .map_err(|e| vortex_err!("{e}"))?
+            .collect()
+            .await
+            .map_err(|e| vortex_err!("{e}"))?;
+        let cnt = out[0].column(0).as_primitive::<Int64Type>().value(0);
+        vortex_ensure!(
+            cnt == 3_000,
+            "Expected 3,000 joined rows on 2-column (Int64, Utf8) join ({fmt:?}), got {cnt}"
+        );
+    }
+
+    Ok(())
+}

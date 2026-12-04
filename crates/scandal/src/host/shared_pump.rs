@@ -1,7 +1,7 @@
 //! Multi-partition [`SharedIoPump`] (`IoPumpMode::{SharedRuntime, DedicatedThread}`) and
 //! [`IoPumpMetrics`] CPU-contention diagnostics for host query engines (e.g. DataFusion `ExecutionPlan`).
 //!
-//! Solves the multi-partition `IoScheduler` ownership contract: all $P$ sibling [`super::PartitionStream`]s
+//! Solves the multi-partition `IoScheduler` ownership contract: all $P$ sibling `PartitionStream`s
 //! share one `Arc<Scan>` + one `Arc<SharedIoPump>` so early-dropping one partition NEVER cancels or
 //! orphans in-flight `PhysicalRead`s belonging to active sibling partitions, staggered partitions
 //! (`execute(1)` called after `execute(0)` already finished!) cleanly restart the pump, and
