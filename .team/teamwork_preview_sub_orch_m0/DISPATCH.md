@@ -1,0 +1,9 @@
+# Dispatch Log — Milestone M0 Sub-Orchestrator
+
+## 2026-12-04T04:02:08Z — Initial Dispatch from `b0de5239067c96dab9cf05b4457a8d2a`
+
+- **Scope**: Milestone M0 (Compound: Foundation Bootstrap, Core IR, Pure Sync Kernels & Query Compiler — Features `F1`–`F5`)
+- **Required Decomposition**:
+  - `M0a` (Features `F1`–`F2`): Repo, Tooling, Workspace & Core Plan IR (`develop` branch init, workspace `Cargo.toml` Edition 2024 / resolver 3 / pinned Vortex `abf3b3aaf` w/ `default-features = false` & `CARGO_NET_GIT_FETCH_WITH_CLI=true`, profiles, lints/`clippy.toml`, `.cargo/config.toml` frame pointers only, stable `rustfmt.toml`, `AGENTS.md`, `docs/DESIGN.md`, `.github/workflows/ci.yml`, `crates/scandal/Cargo.toml`, `crates/scandal-bench` skeleton, `crates/scandal/src/lib.rs` zero naked `pub fn`s, `crates/scandal/src/plan/` concrete `enum Plan` + 6 plain dyn-compatible traits + descriptors + `Zoned`/`Dict` helpers + owned `IoScheduler`/`CanonicalSlots` seam stubs). Push to `origin/develop` and notify parent `b0de5239067c96dab9cf05b4457a8d2a` immediately upon `M0a` Gate PASS.
+  - `M0b` (Features `F3`–`F5`): Pure Sync Kernels, Query Compiler & Tier-0 Divan (`kernel/` 8 modules + differential property tests across `0%, 0.1%, 50%, 99.9%, 100%`, `compile/` symbolic `falsify`/`satisfy`/`eval` + `CompareMode::Float` w/o `NanCount` + `±0.0` widen + 4-part `ExactConstant` + `O(K)` `ColMask` + `Dict` pushdown + `Blueprint`/`CompiledQuery` + `RowSpace::Sparse` `C_exists`, 4 Tier-0 Divan benches `row_set`, `sorted_probe`, `loser_tree`, `coalesce`). Verify `cargo test -p scandal` + `cargo bench -p scandal -- --sample-count 5 --sample-size 10` + `rustfmt --check` (skip local `cargo clippy`). Commit with `-s` and push to `origin/develop`.
+- **Completion**: Write Hard `handoff.md` and `send_message` to `b0de5239067c96dab9cf05b4457a8d2a`.
