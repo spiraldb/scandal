@@ -37,7 +37,9 @@ use vortex_array::{ArrayRef, IntoArray};
 use vortex_error::{VortexError, VortexResult, vortex_bail, vortex_err};
 use vortex_session::VortexSession;
 
-use crate::io::{IoIntent, IoRequest, IoRequestId, ObjectId, Priority, ReadBatchBuilder, ReadBatchStep};
+use crate::io::{
+    IoIntent, IoRequest, IoRequestId, ObjectId, Priority, ReadBatchBuilder, ReadBatchStep,
+};
 use crate::morsel::ColumnCache;
 use crate::plan::{
     ColMask, EvalCx, FieldId, IoCx, LeafNode, NestedNode, Plan, ReadBuffers, RowSet,
@@ -48,7 +50,7 @@ use super::chunk::{SharedRowGroupDictCache, slice_range_pairs_from_read_buffers}
 use super::metadata::ParquetRangeSlicer;
 use super::pages::decompress::{PageRangePlanner, SparseChunkReader};
 use dremel::{DremelShellCache, decode_dremel_tree, empty_nested_array};
-use fast_list::try_decode_fast_1level_list;
+use fast_list::{try_decode_fast_1level_list, try_decode_fast_fixed_size_list};
 use page_io::{load_leaf_pages, plan_multi_leaf_ranges};
 use schema::DremelNode;
 
@@ -364,6 +366,46 @@ impl ShreddedPack {
             }
         }
 
+        // Fast 1-level `FixedSizeList<T, D>` path (`S5` filtered vector hydration: skips 100% of
+        // Dremel level decoding and gathers strictly the selected `RowSet` vector byte slices!).
+        if let DremelNode::FixedSizeList {
+            item_rep: 1,
+            list_size,
+            elem,
+            nullable,
+            ..
+        } = node
+            && let DremelNode::Leaf(spec) = elem.as_ref()
+            && spec.max_rep == 1
+            && *list_size > 0
+        {
+            let dict_slot = self
+                .shared_dicts
+                .as_ref()
+                .map(|sd| sd.fallback_slot(spec.leaf_idx));
+            let (pages, _dict) = load_leaf_pages(
+                &self.metadata,
+                self.row_group_idx,
+                spec.leaf_idx,
+                &spec.dtype,
+                self.file_len,
+                self.rg_rows,
+                &rg_runs,
+                &reader,
+                dict_slot.as_deref(),
+            )?;
+            let descr = self
+                .metadata
+                .file_metadata()
+                .schema_descr()
+                .column(spec.leaf_idx);
+            if let Some(fast_fsl) =
+                try_decode_fast_fixed_size_list(spec, *list_size, *nullable, &descr, &pages)?
+            {
+                return Ok(fast_fsl);
+            }
+        }
+
         // Only populate `ColumnCache` Dremel shell when this root column has multiple struct sub-fields (`S4`)!
         let shell_cache = if !self.sub_field_leaf_ranges.is_empty() {
             col_cache.map(|cc| DremelShellCache {
@@ -444,7 +486,9 @@ impl ShreddedPack {
 
 impl NestedNode for ShreddedPack {
     fn row_count(&self) -> u64 {
-        self.window_range.end.saturating_sub(self.window_range.start)
+        self.window_range
+            .end
+            .saturating_sub(self.window_range.start)
     }
 
     fn dtype(&self) -> &DType {
@@ -460,24 +504,24 @@ impl NestedNode for ShreddedPack {
         let rows = rows.clone();
         let scheduler = Arc::clone(io.scheduler());
         // Stage required read batch synchronously on the caller's `IoCx` session before awaiting!
-        let prep = self
-            .resolve_node_and_leaves(cols)
-            .and_then(|(proj_node, leaves, proj_dtype)| {
-                let needed = self.planned_ranges(&rows, &leaves)?;
-                let targets = ParquetRangeSlicer::build_targets(self.object_id, &needed)?;
-                let batch = if targets.is_empty() {
-                    None
-                } else {
-                    let mut builder = ReadBatchBuilder::with_capacity(targets.len());
-                    for &t in &targets {
-                        let _ = builder.add_fetch(t);
-                    }
-                    let b = io.session_mut().submit_batch(builder, Priority::Demand);
-                    scheduler.flush(io.session_mut(), None);
-                    Some((b, targets))
-                };
-                Ok((proj_node, proj_dtype, needed, batch))
-            });
+        let prep =
+            self.resolve_node_and_leaves(cols)
+                .and_then(|(proj_node, leaves, proj_dtype)| {
+                    let needed = self.planned_ranges(&rows, &leaves)?;
+                    let targets = ParquetRangeSlicer::build_targets(self.object_id, &needed)?;
+                    let batch = if targets.is_empty() {
+                        None
+                    } else {
+                        let mut builder = ReadBatchBuilder::with_capacity(targets.len());
+                        for &t in &targets {
+                            let _ = builder.add_fetch(t);
+                        }
+                        let b = io.session_mut().submit_batch(builder, Priority::Demand);
+                        scheduler.flush(io.session_mut(), None);
+                        Some((b, targets))
+                    };
+                    Ok((proj_node, proj_dtype, needed, batch))
+                });
 
         Box::pin(async move {
             let (proj_node, proj_dtype, needed, maybe_batch) = prep?;
@@ -513,7 +557,9 @@ impl NestedNode for ShreddedPack {
 
 impl LeafNode for ShreddedPack {
     fn row_count(&self) -> u64 {
-        self.window_range.end.saturating_sub(self.window_range.start)
+        self.window_range
+            .end
+            .saturating_sub(self.window_range.start)
     }
 
     fn dtype(&self) -> &DType {
@@ -553,7 +599,13 @@ impl LeafNode for ShreddedPack {
         let leaves: Vec<usize> = self.leaf_range.clone().collect();
         let needed = self.planned_ranges(rows, &leaves)?;
         let slices = slice_range_pairs_from_read_buffers(self.object_id, &needed, bufs)?;
-        self.decode_from_slices(rows, root_node, &self.dtype, &slices, Some(cx.col_cache_mut()))
+        self.decode_from_slices(
+            rows,
+            root_node,
+            &self.dtype,
+            &slices,
+            Some(cx.col_cache_mut()),
+        )
     }
 }
 

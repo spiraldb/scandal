@@ -5,13 +5,13 @@ use std::hint::black_box;
 use std::sync::Arc;
 
 use divan::AllocProfiler;
+use scandal::SeekGranularity;
 use scandal::budget::{BudgetIntent, CacheKey, PioneerKey, SegmentBudget};
 use scandal::io::{
     ByteRead, CoalesceConfig, IoIntent, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec,
     Priority, ReadBatchBuilder, ReadResult, ReadTarget,
 };
 use scandal::kernel::Cursor;
-use scandal::SeekGranularity;
 use scandal::sync::{FlightAcquire, FlightPoll, FlightTable, OrderBuffer};
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::ByteBuffer;
@@ -49,10 +49,7 @@ fn io_scheduler_coalesce_and_complete(bencher: divan::Bencher, ranges: usize) {
             } else {
                 IoIntent::Announce
             };
-            let _ = session.submit(
-                ReadTarget::new(obj, ByteRead::range(offset, 4096)),
-                intent,
-            );
+            let _ = session.submit(ReadTarget::new(obj, ByteRead::range(offset, 4096)), intent);
         }
 
         sched.flush(&mut session, Some(&scope));
@@ -106,11 +103,7 @@ fn read_batch_wide_columns_o1_wake(bencher: divan::Bencher, cols: usize) {
 fn segment_budget_acquire_cache_hit(bencher: divan::Bencher) {
     let budget = SegmentBudget::new(64 * 1024 * 1024);
     let key = CacheKey::segment(1, 0, 4096);
-    budget.cache_put(
-        key,
-        BufferHandle::new_host(ByteBuffer::zeroed(4096)),
-        4096,
-    );
+    budget.cache_put(key, BufferHandle::new_host(ByteBuffer::zeroed(4096)), 4096);
     let pioneer = PioneerKey::new(0, 0, 0);
 
     bencher.bench_local(|| {

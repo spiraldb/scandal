@@ -59,30 +59,8 @@ impl AlpExponents {
     ];
 
     const IF10: [f64; 24] = [
-        1.0,
-        1e-1,
-        1e-2,
-        1e-3,
-        1e-4,
-        1e-5,
-        1e-6,
-        1e-7,
-        1e-8,
-        1e-9,
-        1e-10,
-        1e-11,
-        1e-12,
-        1e-13,
-        1e-14,
-        1e-15,
-        1e-16,
-        1e-17,
-        1e-18,
-        1e-19,
-        1e-20,
-        1e-21,
-        1e-22,
-        1e-23,
+        1.0, 1e-1, 1e-2, 1e-3, 1e-4, 1e-5, 1e-6, 1e-7, 1e-8, 1e-9, 1e-10, 1e-11, 1e-12, 1e-13,
+        1e-14, 1e-15, 1e-16, 1e-17, 1e-18, 1e-19, 1e-20, 1e-21, 1e-22, 1e-23,
     ];
 
     const SWEET_F64: f64 = (1u64 << 52) as f64 + (1u64 << 51) as f64;
@@ -505,7 +483,8 @@ impl CompressedProbe {
         // What if a patch value (like `-0.0` mixed among `+0.0`s, or `NaN`s) sits adjacent or at
         // any valid patched index? Let's also check `patch_indices` directly in O(P log K) when
         // patches exist, ensuring 0 false negatives even if `+0.0` and `-0.0` interleave!
-        let mut matched = RowSet::from_ranges(base_runs).union(&RowSet::from_ranges(encoded_matches));
+        let mut matched =
+            RowSet::from_ranges(base_runs).union(&RowSet::from_ranges(encoded_matches));
 
         if !chunk.patch_indices.is_empty() {
             let mut patch_hits = Vec::new();
@@ -520,9 +499,8 @@ impl CompressedProbe {
                 let hit = if p_val.is_nan() && !order.nan_eq {
                     false
                 } else {
-                    let pos = keys.partition_point(|&k| {
-                        order.cmp_f64_order(k, p_val) == Ordering::Less
-                    });
+                    let pos =
+                        keys.partition_point(|&k| order.cmp_f64_order(k, p_val) == Ordering::Less);
                     pos < keys.len() && order.float_eq(keys[pos], p_val)
                 };
                 if hit {
@@ -788,35 +766,40 @@ impl CompressedProbe {
                 }
                 let code_lo_usize = dict_values.partition_point(|v| v < key);
                 if code_lo_usize < dict_values.len() && &dict_values[code_lo_usize] == key {
-                    let code_hi_usize = code_lo_usize
-                        + dict_values[code_lo_usize..].partition_point(|v| v == key);
+                    let code_hi_usize =
+                        code_lo_usize + dict_values[code_lo_usize..].partition_point(|v| v == key);
                     let Ok(c_lo) = u32::try_from(code_lo_usize) else {
                         continue;
                     };
                     let c_hi = u32::try_from(code_hi_usize).unwrap_or(u32::MAX);
-                    let lo = ZoneGallop::partition_point_from(cursor, valid_range.end, |idx| {
-                        match order.direction {
-                            SortDirection::Ascending => codes[idx] < c_lo,
-                            SortDirection::Descending => codes[idx] >= c_hi,
-                        }
-                    });
+                    let lo =
+                        ZoneGallop::partition_point_from(
+                            cursor,
+                            valid_range.end,
+                            |idx| match order.direction {
+                                SortDirection::Ascending => codes[idx] < c_lo,
+                                SortDirection::Descending => codes[idx] >= c_hi,
+                            },
+                        );
                     cursor = lo;
                     if lo < valid_range.end && (c_lo..c_hi).contains(&codes[lo]) {
-                        let hi =
-                            ZoneGallop::partition_point_from(lo, valid_range.end, |idx| {
-                                (c_lo..c_hi).contains(&codes[idx])
-                            });
+                        let hi = ZoneGallop::partition_point_from(lo, valid_range.end, |idx| {
+                            (c_lo..c_hi).contains(&codes[idx])
+                        });
                         runs.push(lo as u64..hi as u64);
                         cursor = hi;
                     }
                 } else {
                     let ins_u32 = u32::try_from(code_lo_usize).unwrap_or(u32::MAX);
-                    cursor = ZoneGallop::partition_point_from(cursor, valid_range.end, |idx| {
-                        match order.direction {
-                            SortDirection::Ascending => codes[idx] < ins_u32,
-                            SortDirection::Descending => codes[idx] >= ins_u32,
-                        }
-                    });
+                    cursor =
+                        ZoneGallop::partition_point_from(
+                            cursor,
+                            valid_range.end,
+                            |idx| match order.direction {
+                                SortDirection::Ascending => codes[idx] < ins_u32,
+                                SortDirection::Descending => codes[idx] >= ins_u32,
+                            },
+                        );
                 }
             }
             return RowSet::from_ranges(runs);
@@ -914,11 +897,8 @@ impl CompressedProbe {
         }
 
         // Dense L1 decode seam: bulk decode into `VarBinViewArray` and compare 16B `BinaryView`s!
-        let total_uncompressed: usize = chunk
-            .uncompressed_lengths
-            .iter()
-            .map(|&l| l as usize)
-            .sum();
+        let total_uncompressed: usize =
+            chunk.uncompressed_lengths.iter().map(|&l| l as usize).sum();
         // Reserve +8 bytes slack so 8-byte FSST word stores never check bounds on the tail.
         let mut out_buf = ByteBufferMut::zeroed(total_uncompressed + 8);
         let out_slice = out_buf.as_mut_slice();
@@ -983,10 +963,7 @@ impl CompressedProbe {
             Validity::NonNullable
         } else {
             let slices = vec![(valid_range.start, valid_range.end)];
-            Validity::from_mask(
-                Mask::from_slices(row_count, slices),
-                Nullability::Nullable,
-            )
+            Validity::from_mask(Mask::from_slices(row_count, slices), Nullability::Nullable)
         };
         let nullability = if chunk.nulls.null_count == 0 {
             Nullability::NonNullable
@@ -1042,9 +1019,10 @@ impl CompressedProbe {
         let c_start = chunk.offsets[row] as usize;
         let c_end = chunk.offsets[row + 1] as usize;
         scratch.resize(u_len + 8, 0);
-        let written = chunk
-            .table
-            .decompress_row(&chunk.compressed_bytes[c_start..c_end], scratch.as_mut_slice());
+        let written = chunk.table.decompress_row(
+            &chunk.compressed_bytes[c_start..c_end],
+            scratch.as_mut_slice(),
+        );
         debug_assert_eq!(written, u_len);
         scratch.truncate(written);
         scratch.as_slice()
@@ -1112,7 +1090,16 @@ mod tests {
         // Sorted floats containing `-0.0` (which ALP stores as an exception patch!), `+0.0`,
         // an unencodable `std::f64::consts::PI` (stored in patches while its encoded slot gets a
         // dummy fill integer matching index 0!), and normal 2-decimal floats (`e=2, f=0`).
-        let raw = vec![-2.5, -1.25, -0.0, 0.0, 1.5, std::f64::consts::PI, 4.0, 10.25];
+        let raw = vec![
+            -2.5,
+            -1.25,
+            -0.0,
+            0.0,
+            1.5,
+            std::f64::consts::PI,
+            4.0,
+            10.25,
+        ];
         let exponents = AlpExponents::new(2, 0);
         let (encoded, patch_indices, patch_values) = exponents.encode_f64_slice(&raw);
 

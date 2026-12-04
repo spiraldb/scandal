@@ -13,8 +13,8 @@ use scandal::compile::{
 use scandal::formats::iceberg::V3DefaultMasker;
 use scandal::io::IoRequest;
 use scandal::morsel::{
-    CanonicalSlots, ChunkPlanner, DictShortCircuit, FirstLastAccumulator, ListReadState, ListRegime,
-    MinMaxAccumulator, SumAccumulator, SumResult,
+    CanonicalSlots, ChunkPlanner, DictShortCircuit, FirstLastAccumulator, ListReadState,
+    ListRegime, MinMaxAccumulator, SumAccumulator, SumResult,
 };
 use scandal::plan::{
     Chunking, ColMask, EvalCx, FieldId, FieldTable, LeafNode, Plan, ReadBuffers, RowSet, RowSpace,
@@ -395,7 +395,10 @@ fn s9_runend_chunking_aligned_cap_and_detach_on_retain() {
     assert_eq!(ranges[0], 0..1024);
     assert_eq!(ranges[4], 4096..5000);
 
-    let big = BufferHandle::new_host(ByteBuffer::from(Bytes::from(vec![0xCD_u8; 16 * 1024 * 1024])));
+    let big = BufferHandle::new_host(ByteBuffer::from(Bytes::from(vec![
+        0xCD_u8;
+        16 * 1024 * 1024
+    ])));
     let big_start = big.as_host().as_ptr() as usize;
     let big_range = big_start..(big_start + big.len());
     let detached = DetachPolicy::slice_handle(&big, 0..4096, Alignment::new(1), true);

@@ -66,3 +66,7 @@ This lets every host engine embed `scandal` natively:
   - `wide_10k` (`10,000` cols, $K=5$): `0` FlatBuffers errors, `1.37×` faster (`scandal-pq` `3.80 ms`), `1.41×` fewer S3 bytes (`scandal-vortex`).
   - `polarsignals_nested` (`List<Struct<List<i64>>>`): `4.18×` faster NVMe (`1.11 ms`), `3.93×` faster & `9×` fewer S3 GETs (`2` vs `18`).
   - `lineitem_sf1` (`6M` rows): **`5.49B rows/s`** (`1.09 ms`) on `sf1_proj` (`scandal-vortex`), **`42.4×`** NVMe / **`21.5×` fewer S3 GETs** on `sf1_flt` (`scandal-pq`), and **`128.8×` NVMe / `358×` fewer S3 bytes** on 0-I/O `sf1_agg`.
+- **Phase 3 Host Engine Embedding Kit (`crates/scandal/src/host/`, `#285`/`#290`)**:
+  - `RecordBatchStream` (DataFusion `SendableRecordBatchStream` shape), `SyncPullScanner` (DuckDB/ClickHouse pull shape), and lock-free generation-stamped `DynamicFilter` (`AtomicU64` + `ArcSwap`, `0` locks / `0` RMWs on steady-state morsels) pruning **`88.9%` (`8/9`)** of remaining Vortex AND Parquet zones mid-scan with **`0` extra leaf I/O** & **`5.0×` fewer GETs**, plus `LIMIT 100` early-cancel with **`0 B` leaked permits**.
+- **Custom Vortex Layout Extensibility (`tests/custom_vortex_layout.rs`, `#294`/`#295`)**:
+  - External crate implements `CustomTenantStructLowerer`, `CustomZonedDelegator`, and `CustomTenantFlatLowerer` (`VortexLayoutLowerer` registered via `VortexPlanBuilder::register_lowerer`) with **0 `pub(crate)` backdoors**, running end-to-end through `Splitter` + `Scan` and `RecordBatchStream` + `DynamicFilter`.

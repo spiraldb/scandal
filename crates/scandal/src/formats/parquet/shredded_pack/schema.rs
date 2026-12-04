@@ -458,7 +458,8 @@ impl DremelNode {
             | DataType::LargeList(f)
             | DataType::ListView(f)
             | DataType::LargeListView(f)
-            | DataType::FixedSizeList(f, _) => Some(f.as_ref()),
+            | DataType::FixedSizeList(f, _)
+            | DataType::Map(f, _) => Some(f.as_ref()),
             _ => None,
         });
 
@@ -577,7 +578,10 @@ impl DremelNode {
                 };
                 (outer_d, item_d, item_r, child)
             }
-            _ => vortex_bail!("Unsupported Parquet type for List/FixedSizeList: {:?}", pq_type.name()),
+            _ => vortex_bail!(
+                "Unsupported Parquet type for List/FixedSizeList: {:?}",
+                pq_type.name()
+            ),
         };
 
         if let Some(list_size) = fixed_size {
@@ -604,9 +608,10 @@ impl DremelNode {
 pub(crate) fn count_parquet_leaves(pq_type: &ParquetType) -> usize {
     match pq_type {
         ParquetType::PrimitiveType { .. } => 1,
-        ParquetType::GroupType { fields, .. } => {
-            fields.iter().map(|f| count_parquet_leaves(f.as_ref())).sum()
-        }
+        ParquetType::GroupType { fields, .. } => fields
+            .iter()
+            .map(|f| count_parquet_leaves(f.as_ref()))
+            .sum(),
     }
 }
 
@@ -629,8 +634,8 @@ fn infer_vortex_dtype_from_parquet(pq_type: &ParquetType) -> VortexResult<DType>
             {
                 let p = u8::try_from(*precision)
                     .map_err(|e| vortex_err!("Invalid decimal precision: {e}"))?;
-                let s = i8::try_from(*scale)
-                    .map_err(|e| vortex_err!("Invalid decimal scale: {e}"))?;
+                let s =
+                    i8::try_from(*scale).map_err(|e| vortex_err!("Invalid decimal scale: {e}"))?;
                 return Ok(DType::Decimal(DecimalDType::try_new(p, s)?, nullability));
             }
             if basic.logical_type_ref() == Some(&LogicalType::String)

@@ -55,3 +55,8 @@ Running log of upstream Vortex API gaps, performance traps, and missing hooks di
 - **Problem**: `VortexSession::empty()` lazily constructs and drops `ArrayKernels`, `ArraySession`, and `ScalarFnSession` registries (`~125 µs` of `ArcSwapMap` + `HashMap` heap churn per call).
 - **Impact**: Calling `ExecutionCtx::new(VortexSession::empty())` per morsel in a parallel scan accounted for `74%` of scan CPU (`17.3 ms` out of `23.3 ms`) and global `malloc` contention across 16 threads.
 - **Proposed Upstream Fix**: Provide a cheap/shared static default `VortexSession::shared_empty()` (or lightweight `ExecutionCtx::without_session()` / `LazyLock`-backed empty session) so callers don't accidentally rebuild registries on hot paths.
+
+## 11. `vortex-arrow` `from_arrow_field` Gaps (`DataType::Map` and Plain `FixedSizeBinary(N)`)
+- **Problem**: `from_arrow_field` does not support Arrow `DataType::Map` or plain `DataType::FixedSizeBinary(N)` without an `ARROW:extension:name = vortex.uuid` extension.
+- **Impact**: Discovered by `prop_parquet_dremel.rs` (`#286`): `FixedSizeBinary(16)` fails with `Arrow data type not supported: FixedSizeBinary(16)`, and Parquet `Map<Utf8, Int64>` fails in `ShreddedPack` schema lowering.
+- **Proposed Upstream Fix**: Map `FixedSizeBinary(N)` cleanly to `FixedSizeList<u8, N>` (or a dedicated fixed-size binary DType) and support `DataType::Map` in `vortex-arrow` / `DType` schema conversion.

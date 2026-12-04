@@ -207,7 +207,10 @@ impl VortexFileZoneSource {
         }
     }
 
-    fn lookup_field_stats(&self, col: FieldId) -> Option<(&vortex_layout::layouts::file_stats::AggregateStats, &DType)> {
+    fn lookup_field_stats(
+        &self,
+        col: FieldId,
+    ) -> Option<(&vortex_layout::layouts::file_stats::AggregateStats, &DType)> {
         let fs = self.file_stats.as_ref()?;
         if let Some(sf) = self.dtype.as_struct_fields_opt() {
             let name = sf.field_name(col.0)?;
@@ -313,7 +316,8 @@ impl ZoneSource for VortexFileZoneSource {
                     && let Precision::Exact(s) = st.get(&sum_fn)
                 {
                     if dt.is_int() {
-                        scalar_as_i64(&s).map_or(Summary::Fallback, |v| Summary::Scalar(Scalar::from(v)))
+                        scalar_as_i64(&s)
+                            .map_or(Summary::Fallback, |v| Summary::Scalar(Scalar::from(v)))
                     } else {
                         exact_scalar_to_f64(&s)
                             .map_or(Summary::Fallback, |v| Summary::Scalar(Scalar::from(v)))
@@ -633,11 +637,19 @@ fn extract_zone_stats_from_struct(
     let mut out = Vec::with_capacity(n);
     for z in 0..n {
         let min_trunc = match min_trunc_col.as_ref() {
-            Some(c) => c.execute_scalar(z, ctx)?.as_bool_opt().and_then(|b| b.value()).unwrap_or(true),
+            Some(c) => c
+                .execute_scalar(z, ctx)?
+                .as_bool_opt()
+                .and_then(|b| b.value())
+                .unwrap_or(true),
             None => false,
         };
         let max_trunc = match max_trunc_col.as_ref() {
-            Some(c) => c.execute_scalar(z, ctx)?.as_bool_opt().and_then(|b| b.value()).unwrap_or(true),
+            Some(c) => c
+                .execute_scalar(z, ctx)?
+                .as_bool_opt()
+                .and_then(|b| b.value())
+                .unwrap_or(true),
             None => false,
         };
 

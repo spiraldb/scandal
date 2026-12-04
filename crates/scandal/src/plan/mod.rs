@@ -74,8 +74,7 @@ impl Plan {
     #[must_use]
     pub fn row_count(&self) -> u64 {
         match self {
-            Self::Concat { row_count, .. }
-            | Self::Struct { row_count, .. } => *row_count,
+            Self::Concat { row_count, .. } | Self::Struct { row_count, .. } => *row_count,
             Self::Zoned { data, .. } | Self::Deleted { data, .. } => data.row_count(),
             Self::Dict { codes, .. } => codes.row_count(),
             Self::Nested(node) => node.row_count(),

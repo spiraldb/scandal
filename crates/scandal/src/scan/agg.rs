@@ -12,7 +12,9 @@ use vortex_error::VortexResult;
 
 use crate::compile::{AggKind, AggregateFnProperties, CustomAggAccumulator, ZoneStats};
 use crate::morsel::{FirstLastAccumulator, MinMaxAccumulator, SumAccumulator};
-use crate::plan::{AggOp, AggSpec, FieldId, IoCx, RowSpace, Summary, ZoneBounds, ZoneMask, ZoneSource};
+use crate::plan::{
+    AggOp, AggSpec, FieldId, IoCx, RowSpace, Summary, ZoneBounds, ZoneMask, ZoneSource,
+};
 
 fn scalar_to_f64(s: &Scalar) -> Option<f64> {
     let p = s.as_primitive_opt()?;
@@ -29,10 +31,7 @@ fn scalar_to_f64(s: &Scalar) -> Option<f64> {
 pub enum ScanAggSlot {
     CountStar(u64),
     MinMax(MinMaxAccumulator),
-    Sum {
-        acc: SumAccumulator,
-        is_i64: bool,
-    },
+    Sum { acc: SumAccumulator, is_i64: bool },
     FirstLast(FirstLastAccumulator),
     Custom(Box<dyn CustomAggAccumulator>),
 }
@@ -242,8 +241,7 @@ impl ScanAggState {
     ) -> VortexResult<()> {
         let n = u64::try_from(arr.len()).unwrap_or(u64::MAX);
         let st = arr.as_opt::<Struct>();
-        let mut ctx =
-            vortex_array::ExecutionCtx::new(crate::scan::worker::WORKER_SESSION.clone());
+        let mut ctx = vortex_array::ExecutionCtx::new(crate::scan::worker::WORKER_SESSION.clone());
         let resolve_field = |col: crate::plan::FieldId| -> Option<&ArrayRef> {
             if let Some(ref st) = st {
                 let slot = project_cols
@@ -292,14 +290,14 @@ impl ScanAggState {
                         }
                     }
                 }
-                (
-                    ScanAggSlot::FirstLast(acc),
-                    AggKind::First { col } | AggKind::Last { col },
-                ) => {
+                (ScanAggSlot::FirstLast(acc), AggKind::First { col } | AggKind::Last { col }) => {
                     if let Some(field) = resolve_field(*col) {
                         for r in 0..field.len() {
                             if let Ok(s) = field.execute_scalar(r, &mut ctx) {
-                                acc.push(row_offset.saturating_add(u64::try_from(r).unwrap_or(0)), s);
+                                acc.push(
+                                    row_offset.saturating_add(u64::try_from(r).unwrap_or(0)),
+                                    s,
+                                );
                             }
                         }
                     }

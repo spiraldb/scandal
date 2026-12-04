@@ -350,10 +350,7 @@ impl<K: Clone> LoserTree<K> {
 mod tests {
     use super::*;
 
-    fn run_streams(
-        streams: &[Vec<i64>],
-        policy: MergePolicy,
-    ) -> Vec<MergeOutput<i64>> {
+    fn run_streams(streams: &[Vec<i64>], policy: MergePolicy) -> Vec<MergeOutput<i64>> {
         let mut cursors: Vec<usize> = vec![0; streams.len()];
         let init: Vec<Option<i64>> = streams
             .iter()
@@ -391,11 +388,7 @@ mod tests {
     #[test]
     fn policies_keep_all_last_write_wins_combine_and_passthrough() {
         // 3 LSM runs (0 = oldest, 2 = newest)
-        let runs = vec![
-            vec![1, 5, 10, 20],
-            vec![2, 5, 15],
-            vec![5, 20, 30, 40, 50],
-        ];
+        let runs = vec![vec![1, 5, 10, 20], vec![2, 5, 15], vec![5, 20, 30, 40, 50]];
 
         // 1. KeepAll: 11 total items, ties ordered 0 -> 1 -> 2
         let keep = run_streams(&runs, MergePolicy::KeepAll);
@@ -429,15 +422,51 @@ mod tests {
         assert_eq!(
             lww,
             vec![
-                MergeOutput::LastWrite { stream_idx: 0, key: 1, superseded_count: 0 },
-                MergeOutput::LastWrite { stream_idx: 1, key: 2, superseded_count: 0 },
-                MergeOutput::LastWrite { stream_idx: 2, key: 5, superseded_count: 2 },
-                MergeOutput::LastWrite { stream_idx: 0, key: 10, superseded_count: 0 },
-                MergeOutput::LastWrite { stream_idx: 1, key: 15, superseded_count: 0 },
-                MergeOutput::LastWrite { stream_idx: 2, key: 20, superseded_count: 1 },
-                MergeOutput::LastWrite { stream_idx: 2, key: 30, superseded_count: 0 },
-                MergeOutput::LastWrite { stream_idx: 2, key: 40, superseded_count: 0 },
-                MergeOutput::LastWrite { stream_idx: 2, key: 50, superseded_count: 0 },
+                MergeOutput::LastWrite {
+                    stream_idx: 0,
+                    key: 1,
+                    superseded_count: 0
+                },
+                MergeOutput::LastWrite {
+                    stream_idx: 1,
+                    key: 2,
+                    superseded_count: 0
+                },
+                MergeOutput::LastWrite {
+                    stream_idx: 2,
+                    key: 5,
+                    superseded_count: 2
+                },
+                MergeOutput::LastWrite {
+                    stream_idx: 0,
+                    key: 10,
+                    superseded_count: 0
+                },
+                MergeOutput::LastWrite {
+                    stream_idx: 1,
+                    key: 15,
+                    superseded_count: 0
+                },
+                MergeOutput::LastWrite {
+                    stream_idx: 2,
+                    key: 20,
+                    superseded_count: 1
+                },
+                MergeOutput::LastWrite {
+                    stream_idx: 2,
+                    key: 30,
+                    superseded_count: 0
+                },
+                MergeOutput::LastWrite {
+                    stream_idx: 2,
+                    key: 40,
+                    superseded_count: 0
+                },
+                MergeOutput::LastWrite {
+                    stream_idx: 2,
+                    key: 50,
+                    superseded_count: 0
+                },
             ]
         );
 
@@ -460,7 +489,11 @@ mod tests {
 
         // 4. Disjoint passthrough detection (`check_passthrough_zone`):
         // Stream 0 has [1..=8], stream 1 starts at 10, stream 2 starts at 25.
-        let pt_tree = LoserTree::new(vec![Some(1i64), Some(10), Some(25)], MergePolicy::LastWriteWins, i64::cmp);
+        let pt_tree = LoserTree::new(
+            vec![Some(1i64), Some(10), Some(25)],
+            MergePolicy::LastWriteWins,
+            i64::cmp,
+        );
         assert_eq!(pt_tree.runner_up_key(i64::cmp), Some((1, &10)));
         assert_eq!(pt_tree.check_passthrough_zone(&8, i64::cmp), Some(0));
         assert_eq!(pt_tree.check_passthrough_zone(&10, i64::cmp), None); // overlaps 10!

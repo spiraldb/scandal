@@ -246,9 +246,9 @@ mod tests {
 
     #[test]
     fn zoned_pruning_issues_zero_leaf_io_requests() {
-        use futures::future::BoxFuture;
         use crate::compile::{CompareMode, CompareOp, PredicateExpr};
         use crate::plan::{AggSpec, IoCx, StatExpr, Summary, ZoneBounds, ZoneMask, ZoneSource};
+        use futures::future::BoxFuture;
         use vortex_array::scalar::Scalar;
 
         #[derive(Debug)]
@@ -413,13 +413,16 @@ mod tests {
         }
         assert_eq!(total_rows, 320);
         let total_steals: u64 = workers.iter().map(|w| w.stats().steals).sum();
-        assert!(total_steals > 0, "expected bisect-on-steal across 4 workers");
+        assert!(
+            total_steals > 0,
+            "expected bisect-on-steal across 4 workers"
+        );
     }
 
     #[test]
     fn late_materialization_skips_projection_io_on_filtered_morsels() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use crate::compile::{CompareMode, CompareOp, PredicateExpr};
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use vortex_array::scalar::Scalar;
 
         #[derive(Debug)]
@@ -749,14 +752,12 @@ mod tests {
 
     #[test]
     fn zero_io_pushdown_aggregates_and_sparse_guard() {
-        use std::future::ready;
-        use futures::FutureExt;
-        use vortex_array::scalar::Scalar;
         use crate::compile::{AggFloatOrder, AggKind};
-        use crate::plan::{
-            AggSpec, IoCx, StatExpr, Summary, ZoneBounds, ZoneMask, ZoneSource,
-        };
+        use crate::plan::{AggSpec, IoCx, StatExpr, Summary, ZoneBounds, ZoneMask, ZoneSource};
         use crate::scan::ScanAggState;
+        use futures::FutureExt;
+        use std::future::ready;
+        use vortex_array::scalar::Scalar;
 
         #[derive(Debug)]
         struct AggZones {
@@ -853,7 +854,8 @@ mod tests {
             aggs.clone(),
             RowSpace::Dense,
         ));
-        let scan = Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::Unordered);
+        let scan =
+            Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::Unordered);
         let mut w = scan.worker();
         let mut phys_reads = Vec::new();
         for i in 0..32 {
@@ -862,7 +864,10 @@ mod tests {
             }
             scheduler.take_reads(16, &mut phys_reads);
         }
-        assert!(phys_reads.is_empty(), "exact Dense zones must issue 0 leaf I/O");
+        assert!(
+            phys_reads.is_empty(),
+            "exact Dense zones must issue 0 leaf I/O"
+        );
         let out = w.agg_state().clone().finish();
         assert_eq!(out[0], Scalar::from(1_000_u64));
         assert_eq!(out[1], Scalar::from(Some(5.0_f64)));
@@ -896,12 +901,8 @@ mod tests {
             aggs.clone(),
             RowSpace::Dense,
         ));
-        let scan_b = Scan::open_with_scheduler(
-            plan_b,
-            bp_b,
-            Arc::clone(&scheduler_b),
-            OrderMode::Unordered,
-        );
+        let scan_b =
+            Scan::open_with_scheduler(plan_b, bp_b, Arc::clone(&scheduler_b), OrderMode::Unordered);
         let mut wb = scan_b.worker();
         let mut reads_b = Vec::new();
         for i in 0..32 {
@@ -935,7 +936,10 @@ mod tests {
         assert_eq!(out_b[2], Scalar::from(Some(999.0_f64)));
 
         // (c) RowSpace::Sparse MUST reject 0-I/O COUNT(*) and evaluate leaf rows
-        assert!(!ScanAggState::can_pushdown(RowSpace::Sparse { stride: 1 }, true));
+        assert!(!ScanAggState::can_pushdown(
+            RowSpace::Sparse { stride: 1 },
+            true
+        ));
         let scheduler_c = Arc::new(crate::io::IoScheduler::new(
             crate::io::IoLimits::default(),
             None,
@@ -963,12 +967,8 @@ mod tests {
             aggs,
             RowSpace::Sparse { stride: 1 },
         ));
-        let scan_c = Scan::open_with_scheduler(
-            plan_c,
-            bp_c,
-            Arc::clone(&scheduler_c),
-            OrderMode::Unordered,
-        );
+        let scan_c =
+            Scan::open_with_scheduler(plan_c, bp_c, Arc::clone(&scheduler_c), OrderMode::Unordered);
         let mut wc = scan_c.worker();
         let mut reads_c = Vec::new();
         let mut saw_io = false;
@@ -1000,7 +1000,10 @@ mod tests {
                 );
             }
         }
-        assert!(saw_io, "RowSpace::Sparse must reject 0-I/O COUNT(*) and read leaf rows");
+        assert!(
+            saw_io,
+            "RowSpace::Sparse must reject 0-I/O COUNT(*) and read leaf rows"
+        );
         let out_c = wc.agg_state().clone().finish();
         assert_eq!(out_c[0], Scalar::from(1_000_u64));
     }

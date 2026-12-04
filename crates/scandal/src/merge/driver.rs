@@ -14,9 +14,9 @@ use smallvec::SmallVec;
 use vortex_array::arrays::{BoolArray, PrimitiveArray};
 use vortex_array::dtype::{DType, FieldNames};
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
-use vortex_error::{VortexResult, vortex_err};
 #[cfg(feature = "vortex")]
 use vortex_error::vortex_bail;
+use vortex_error::{VortexResult, vortex_err};
 
 use crate::io::{
     IoLimits, IoScheduler, IoScope, IoSession, Priority, ReadBatch, ReadBatchBuilder,
@@ -219,7 +219,8 @@ impl Merge<i64> {
                             && let Plan::Leaf(leaf) = src.as_ref()
                         {
                             let mut cx = EvalCx::new(&self.canonical_slots, &mut self.col_cache);
-                            if let Ok(arr) = leaf.decode(&RowSet::from_range(r_range), &bufs, &mut cx)
+                            if let Ok(arr) =
+                                leaf.decode(&RowSet::from_range(r_range), &bufs, &mut cx)
                                 && let Ok(prim) = arr.execute::<PrimitiveArray>(&mut self.exec_ctx)
                             {
                                 runs.push(prim.as_slice::<i64>().to_vec());

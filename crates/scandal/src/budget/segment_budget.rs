@@ -230,9 +230,7 @@ impl SegmentBudget {
         if matches!(intent, BudgetIntent::Prefetch) {
             let in_use = self.in_use_bytes();
             let cached = self.cached_bytes();
-            if in_use
-                .saturating_add(cached)
-                .saturating_add(bytes)
+            if in_use.saturating_add(cached).saturating_add(bytes)
                 > self.inner.prefetch_ceiling_bytes
             {
                 return BudgetAcquire::Declined;
@@ -601,13 +599,11 @@ mod tests {
         let _p_worker0 = budget.register_pioneer(PioneerKey::new(0, 0, 0));
         let _p_worker1 = budget.register_pioneer(PioneerKey::new(1000, 0, 1));
 
-        let permit0 = match budget.try_acquire(
-            1_150_000,
-            BudgetIntent::Demand(PioneerKey::new(0, 0, 0)),
-        ) {
-            BudgetAcquire::Granted(p) => p,
-            other => unreachable!("expected Granted, got {other:?}"),
-        };
+        let permit0 =
+            match budget.try_acquire(1_150_000, BudgetIntent::Demand(PioneerKey::new(0, 0, 0))) {
+                BudgetAcquire::Granted(p) => p,
+                other => unreachable!("expected Granted, got {other:?}"),
+            };
 
         // Prefetch MUST decline above 75%.
         assert!(matches!(
@@ -616,10 +612,9 @@ mod tests {
         ));
 
         // Non-pioneer worker 1 asking for 1.5 MiB blocks cleanly without overshooting.
-        let waiter1 = match budget.try_acquire(
-            1_500_000,
-            BudgetIntent::Demand(PioneerKey::new(1000, 0, 1)),
-        ) {
+        let waiter1 = match budget
+            .try_acquire(1_500_000, BudgetIntent::Demand(PioneerKey::new(1000, 0, 1)))
+        {
             BudgetAcquire::Blocked(w) => w,
             other => unreachable!("expected Blocked, got {other:?}"),
         };
@@ -652,8 +647,12 @@ mod tests {
         let coalesced_ptr_range =
             coalesced.as_ptr().addr()..(coalesced.as_ptr().addr() + parent_len);
 
-        let detached =
-            DetachPolicy::slice_host(&coalesced, 4096..(4096 + slice_len), Alignment::new(64), true);
+        let detached = DetachPolicy::slice_host(
+            &coalesced,
+            4096..(4096 + slice_len),
+            Alignment::new(64),
+            true,
+        );
         drop(coalesced);
 
         // Detached slice MUST point outside the freed 16 MiB parent range and maintain 64B alignment!
@@ -733,8 +732,7 @@ mod tests {
                         drop(permit); // Drop offsets permit before completing elements (`S4`)!
 
                         // Populate detached cache opportunistically.
-                        let cached_slice =
-                            BufferHandle::new_host(ByteBuffer::full(1, 4 * 1024));
+                        let cached_slice = BufferHandle::new_host(ByteBuffer::full(1, 4 * 1024));
                         b.cache_put(
                             CacheKey::segment(1, row_start, 4096),
                             cached_slice,

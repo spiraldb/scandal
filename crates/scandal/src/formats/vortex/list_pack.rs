@@ -72,7 +72,9 @@ fn lower_list_layout(layout: &LayoutRef, cx: &VortexLowerCx<'_>) -> VortexResult
     } else {
         window.start..(window.end + 1)
     };
-    let offsets = cx.with_row_window(Some(offsets_window)).lower(&offsets_layout)?;
+    let offsets = cx
+        .with_row_window(Some(offsets_window))
+        .lower(&offsets_layout)?;
     // Elements live in element-row space `0..elements_layout.row_count()`, NOT parent row space!
     let elements = cx
         .with_row_window(None)
@@ -404,8 +406,8 @@ impl NestedNode for VortexListNode {
         _cols: &ColMask,
         _io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<ArrayRef>> {
-        Box::pin(async move {
-            vortex_bail!("VortexListNode::execute requires IoCx segment wiring")
-        })
+        Box::pin(
+            async move { vortex_bail!("VortexListNode::execute requires IoCx segment wiring") },
+        )
     }
 }

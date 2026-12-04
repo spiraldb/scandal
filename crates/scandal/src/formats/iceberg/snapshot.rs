@@ -65,7 +65,11 @@ impl LazyNode for IcebergSnapshotNode {
         &self.dtype
     }
 
-    fn expand(&self, _cols: &ColMask, _io: &mut IoCx<'_>) -> BoxFuture<'_, VortexResult<Arc<Plan>>> {
+    fn expand(
+        &self,
+        _cols: &ColMask,
+        _io: &mut IoCx<'_>,
+    ) -> BoxFuture<'_, VortexResult<Arc<Plan>>> {
         Box::pin(async move {
             // Phase 1: Inspect DELETES / EqualityDeletes manifests first (`R7`).
             if self.manifests.contains(&ManifestContent::EqualityDeletes) {

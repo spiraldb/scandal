@@ -26,8 +26,8 @@ use rustc_hash::FxHashMap;
 use vortex_array::aggregate_fn::session::AggregateFnSession;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{PrimitiveArray, StructArray, VarBinViewArray};
-use vortex_array::builders::{ArrayBuilder, VarBinViewBuilder};
 use vortex_array::buffer::BufferHandle;
+use vortex_array::builders::{ArrayBuilder, VarBinViewBuilder};
 use vortex_array::dtype::session::DTypeSession;
 use vortex_array::dtype::{DType, FieldNames, Nullability};
 use vortex_array::memory::MemorySession;
@@ -47,9 +47,13 @@ use vortex_session::VortexSession;
 
 use scandal::compile::Blueprint;
 use scandal::formats::vortex::VortexPlanBuilder;
-use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, ReadResult};
+use scandal::io::{
+    ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, ReadResult,
+};
 use scandal::kernel::{MergePolicy, NullsOrder, SortDirection, SortOrder};
-use scandal::merge::{CombineMode, Merge, MergeKey, MergeProgress, MergeState, MergeStats, VortexMergeRun};
+use scandal::merge::{
+    CombineMode, Merge, MergeKey, MergeProgress, MergeState, MergeStats, VortexMergeRun,
+};
 use scandal::plan::{ColMask, FieldId, IoCx, Plan, RowSpace};
 use scandal::scan::{OrderMode, Progress, Scan};
 
@@ -134,7 +138,10 @@ fn pump_multi_object_scheduler(
                 let e = s.saturating_add(usize::try_from(len).unwrap_or(0));
                 if e <= file_bytes.len() {
                     let sliced = file_bytes.slice(s..e).aligned(alignment);
-                    Ok(ReadResult::new(BufferHandle::new_host(sliced), Some(total_len)))
+                    Ok(ReadResult::new(
+                        BufferHandle::new_host(sliced),
+                        Some(total_len),
+                    ))
                 } else {
                     Err(Arc::new(vortex_err!("range {s}..{e} out of bounds")))
                 }
@@ -143,8 +150,13 @@ fn pump_multi_object_scheduler(
                 let take = usize::try_from(len).unwrap_or(0).min(file_bytes.len());
                 m.bytes += u64::try_from(take).unwrap_or(0);
                 let s = file_bytes.len() - take;
-                let sliced = file_bytes.slice(s..file_bytes.len()).aligned(pr.read.alignment());
-                Ok(ReadResult::new(BufferHandle::new_host(sliced), Some(total_len)))
+                let sliced = file_bytes
+                    .slice(s..file_bytes.len())
+                    .aligned(pr.read.alignment());
+                Ok(ReadResult::new(
+                    BufferHandle::new_host(sliced),
+                    Some(total_len),
+                ))
             }
         };
         scheduler.complete(pr.id, res);
@@ -261,9 +273,18 @@ fn build_lsm_struct_array(rows: &[LsmRow], nullable_payload: bool) -> VortexResu
 fn decode_lsm_rows(arr: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Vec<LsmRow>> {
     let st = arr.clone().execute::<StructArray>(ctx)?;
     let n = st.len();
-    let k_prim = st.unmasked_field(0).clone().execute::<PrimitiveArray>(ctx)?;
-    let s_prim = st.unmasked_field(1).clone().execute::<PrimitiveArray>(ctx)?;
-    let d_prim = st.unmasked_field(2).clone().execute::<PrimitiveArray>(ctx)?;
+    let k_prim = st
+        .unmasked_field(0)
+        .clone()
+        .execute::<PrimitiveArray>(ctx)?;
+    let s_prim = st
+        .unmasked_field(1)
+        .clone()
+        .execute::<PrimitiveArray>(ctx)?;
+    let d_prim = st
+        .unmasked_field(2)
+        .clone()
+        .execute::<PrimitiveArray>(ctx)?;
     let p_arr = st.unmasked_field(3).clone();
     let p_mask = p_arr.validity()?.execute_mask(n, ctx)?;
     let p_vbv = p_arr.execute::<VarBinViewArray>(ctx)?;
@@ -396,7 +417,8 @@ fn measure_full_3file_scan_io(
             Vec::new(),
             RowSpace::Dense,
         ));
-        let scan = Scan::open_with_scheduler(vr.plan, bp, Arc::clone(&scheduler), OrderMode::RowOrdered);
+        let scan =
+            Scan::open_with_scheduler(vr.plan, bp, Arc::clone(&scheduler), OrderMode::RowOrdered);
         let mut w = scan.worker();
         let mut now = 1_000u64;
         loop {
@@ -428,10 +450,7 @@ fn three_way_vortex_lsm_compaction_passthrough_and_policies() -> VortexResult<()
                     None
                 } else {
                     // Wide 128B payload so skipping superseded/passthrough payloads saves major I/O!
-                    Some(format!(
-                        "run={run_id};key={k:06};blob={}",
-                        "X".repeat(104)
-                    ))
+                    Some(format!("run={run_id};key={k:06};blob={}", "X".repeat(104)))
                 };
                 LsmRow {
                     key: k,
@@ -474,15 +493,27 @@ fn three_way_vortex_lsm_compaction_passthrough_and_policies() -> VortexResult<()
     let files = vec![
         (
             "lsm_run0.vortex".to_owned(),
-            write_vortex_zoned(&session, build_lsm_struct_array(&run0_rows, true)?, ZONE_ROWS)?,
+            write_vortex_zoned(
+                &session,
+                build_lsm_struct_array(&run0_rows, true)?,
+                ZONE_ROWS,
+            )?,
         ),
         (
             "lsm_run1.vortex".to_owned(),
-            write_vortex_zoned(&session, build_lsm_struct_array(&run1_rows, true)?, ZONE_ROWS)?,
+            write_vortex_zoned(
+                &session,
+                build_lsm_struct_array(&run1_rows, true)?,
+                ZONE_ROWS,
+            )?,
         ),
         (
             "lsm_run2.vortex".to_owned(),
-            write_vortex_zoned(&session, build_lsm_struct_array(&run2_rows, true)?, ZONE_ROWS)?,
+            write_vortex_zoned(
+                &session,
+                build_lsm_struct_array(&run2_rows, true)?,
+                ZONE_ROWS,
+            )?,
         ),
     ];
 
@@ -509,7 +540,12 @@ fn three_way_vortex_lsm_compaction_passthrough_and_policies() -> VortexResult<()
     }
     let oracle_lww: Vec<LsmRow> = by_key
         .values()
-        .filter_map(|entries| entries.iter().max_by_key(|(s, _)| *s).map(|(_, r)| (*r).clone()))
+        .filter_map(|entries| {
+            entries
+                .iter()
+                .max_by_key(|(s, _)| *s)
+                .map(|(_, r)| (*r).clone())
+        })
         .collect();
     let oracle_combine_sum: Vec<LsmRow> = by_key
         .iter()
@@ -518,10 +554,7 @@ fn three_way_vortex_lsm_compaction_passthrough_and_policies() -> VortexResult<()
             sorted.sort_by_key(|(s, _)| *s);
             let seq_sum: i64 = sorted.iter().map(|(_, r)| r.seq).sum();
             let delta_sum: i64 = sorted.iter().map(|(_, r)| r.delta).sum();
-            let payload = sorted
-                .iter()
-                .rev()
-                .find_map(|(_, r)| r.payload.clone());
+            let payload = sorted.iter().rev().find_map(|(_, r)| r.payload.clone());
             LsmRow {
                 key,
                 seq: seq_sum,
@@ -535,11 +568,11 @@ fn three_way_vortex_lsm_compaction_passthrough_and_policies() -> VortexResult<()
         .map(|(&key, entries)| {
             let mut sorted = entries.clone();
             sorted.sort_by_key(|(s, _)| *s);
-            let newest = sorted.last().map(|(_, r)| *r).ok_or_else(|| vortex_err!("empty"))?;
-            let payload = sorted
-                .iter()
-                .rev()
-                .find_map(|(_, r)| r.payload.clone());
+            let newest = sorted
+                .last()
+                .map(|(_, r)| *r)
+                .ok_or_else(|| vortex_err!("empty"))?;
+            let payload = sorted.iter().rev().find_map(|(_, r)| r.payload.clone());
             Ok(LsmRow {
                 key,
                 seq: newest.seq,
@@ -552,8 +585,18 @@ fn three_way_vortex_lsm_compaction_passthrough_and_policies() -> VortexResult<()
     let mut keep_all_io = PumpMetrics::default();
 
     for (label, policy, combine_mode, expected_rows) in [
-        ("KeepAll", MergePolicy::KeepAll, CombineMode::SumNumeric, &oracle_keep_all),
-        ("LastWriteWins", MergePolicy::LastWriteWins, CombineMode::SumNumeric, &oracle_lww),
+        (
+            "KeepAll",
+            MergePolicy::KeepAll,
+            CombineMode::SumNumeric,
+            &oracle_keep_all,
+        ),
+        (
+            "LastWriteWins",
+            MergePolicy::LastWriteWins,
+            CombineMode::SumNumeric,
+            &oracle_lww,
+        ),
         (
             "Combine(SumNumeric)",
             MergePolicy::Combine,
@@ -614,13 +657,31 @@ fn three_way_vortex_lsm_compaction_passthrough_and_policies() -> VortexResult<()
         );
         vortex_ensure!(
             segments.len() == 7
-                && matches!(segments[0], EmittedSegment::Passthrough { source_idx: 0, .. })
-                && matches!(segments[1], EmittedSegment::Passthrough { source_idx: 0, .. })
-                && matches!(segments[2], EmittedSegment::Passthrough { source_idx: 1, .. })
+                && matches!(
+                    segments[0],
+                    EmittedSegment::Passthrough { source_idx: 0, .. }
+                )
+                && matches!(
+                    segments[1],
+                    EmittedSegment::Passthrough { source_idx: 0, .. }
+                )
+                && matches!(
+                    segments[2],
+                    EmittedSegment::Passthrough { source_idx: 1, .. }
+                )
                 && matches!(segments[3], EmittedSegment::MergedBatch(_))
-                && matches!(segments[4], EmittedSegment::Passthrough { source_idx: 0, .. })
-                && matches!(segments[5], EmittedSegment::Passthrough { source_idx: 1, .. })
-                && matches!(segments[6], EmittedSegment::Passthrough { source_idx: 2, .. }),
+                && matches!(
+                    segments[4],
+                    EmittedSegment::Passthrough { source_idx: 0, .. }
+                )
+                && matches!(
+                    segments[5],
+                    EmittedSegment::Passthrough { source_idx: 1, .. }
+                )
+                && matches!(
+                    segments[6],
+                    EmittedSegment::Passthrough { source_idx: 2, .. }
+                ),
             "{label}: unexpected PassthroughZone / MergedBatch emission sequence"
         );
 
@@ -662,11 +723,7 @@ fn three_way_vortex_lsm_compaction_passthrough_and_policies() -> VortexResult<()
                     plan, row_range, ..
                 } => {
                     actual_all.extend(materialize_passthrough_for_oracle(
-                        plan,
-                        row_range,
-                        &scheduler,
-                        &obj_map,
-                        &mut ctx,
+                        plan, row_range, &scheduler, &obj_map, &mut ctx,
                     )?);
                 }
                 EmittedSegment::MergedBatch(rows) => actual_all.extend(rows),
@@ -727,8 +784,14 @@ fn merge_nullable_keys_guard_passthrough_and_descending_strings() -> VortexResul
     )?;
 
     let null_files = vec![
-        ("null_r0.vortex".to_owned(), write_vortex_zoned(&session, st0, 64)?),
-        ("null_r1.vortex".to_owned(), write_vortex_zoned(&session, st1, 64)?),
+        (
+            "null_r0.vortex".to_owned(),
+            write_vortex_zoned(&session, st0, 64)?,
+        ),
+        (
+            "null_r1.vortex".to_owned(),
+            write_vortex_zoned(&session, st1, 64)?,
+        ),
     ];
     let (sched_n, map_n, runs_n, _) = open_vortex_runs_on_shared_scheduler(&session, &null_files)?;
     let mut merge_n = Merge::<i64>::open_vortex_runs(
@@ -749,7 +812,10 @@ fn merge_nullable_keys_guard_passthrough_and_descending_strings() -> VortexResul
             }
             MergeProgress::Batch(arr) => {
                 let st = arr.execute::<StructArray>(&mut ctx)?;
-                out_keys.extend( <i64 as MergeKey>::extract_column(st.unmasked_field(0), &mut ctx)? );
+                out_keys.extend(<i64 as MergeKey>::extract_column(
+                    st.unmasked_field(0),
+                    &mut ctx,
+                )?);
             }
             MergeProgress::Yield => {}
             MergeProgress::Blocked(_) => {
@@ -773,7 +839,8 @@ fn merge_nullable_keys_guard_passthrough_and_descending_strings() -> VortexResul
     // 2. Descending String sort keys across 2 multi-zone Vortex runs (`PassthroughZone` + `LastWriteWins`)!
     #[allow(deprecated)]
     let build_desc_str_run = |keys: &[String], tag: i64| -> VortexResult<StructArray> {
-        let mut kb = VarBinViewBuilder::with_capacity(DType::Utf8(Nullability::NonNullable), keys.len());
+        let mut kb =
+            VarBinViewBuilder::with_capacity(DType::Utf8(Nullability::NonNullable), keys.len());
         for s in keys {
             kb.append_value(s.as_bytes());
         }
@@ -832,7 +899,10 @@ fn merge_nullable_keys_guard_passthrough_and_descending_strings() -> VortexResul
         match merge_d.step_io()? {
             MergeProgress::PassthroughZone { row_range, .. } => {
                 passthrough_cnt += 1;
-                vortex_ensure!(row_range.end - row_range.start == 64, "Expected 64-row zone");
+                vortex_ensure!(
+                    row_range.end - row_range.start == 64,
+                    "Expected 64-row zone"
+                );
             }
             MergeProgress::Batch(arr) => {
                 merged_rows += arr.len();

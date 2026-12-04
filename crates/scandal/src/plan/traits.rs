@@ -5,10 +5,10 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use vortex_array::dtype::DType;
-use vortex_array::scalar::Scalar;
 use vortex_array::ArrayRef;
 use vortex_array::buffer::BufferHandle;
+use vortex_array::dtype::DType;
+use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
 pub use crate::io::IoRequest;
@@ -234,7 +234,10 @@ impl ZoneBounds {
     #[must_use]
     pub fn len(&self) -> usize {
         match self {
-            Self::Fixed { zone_len, row_count } => {
+            Self::Fixed {
+                zone_len,
+                row_count,
+            } => {
                 if *zone_len == 0 || *row_count == 0 {
                     0
                 } else {
@@ -255,7 +258,10 @@ impl ZoneBounds {
     #[must_use]
     pub fn range(&self, idx: usize) -> Option<Range<u64>> {
         match self {
-            Self::Fixed { zone_len, row_count } => {
+            Self::Fixed {
+                zone_len,
+                row_count,
+            } => {
                 if *zone_len == 0 {
                     return None;
                 }

@@ -343,11 +343,11 @@ impl PgHeapPageLeaf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vortex_array::scalar::Scalar;
     use crate::compile::{AggKind, Blueprint, CompareMode, CompareOp, PredicateExpr};
     use crate::io::{IoLimits, IoScheduler};
     use crate::scan::{OrderMode, Progress, Scan, ScanAggState};
     use crate::split::{SplitProgress, Splitter};
+    use vortex_array::scalar::Scalar;
 
     #[test]
     fn r8_sparse_tids_brin_prune_and_lazy_toast() {

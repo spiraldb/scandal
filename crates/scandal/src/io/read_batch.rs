@@ -159,10 +159,7 @@ impl ReadBatch {
 
     /// Delivers multiple slot completions under a **single** lock acquisition and atomic `fetch_sub(n)`,
     /// cutting 5,000 lock/atomic ops down to 1 when a coalesced physical read spans wide columns!
-    pub fn complete_slots(
-        &self,
-        items: &mut [(BatchSlotId, SharedVortexResult<BufferHandle>)],
-    ) {
+    pub fn complete_slots(&self, items: &mut [(BatchSlotId, SharedVortexResult<BufferHandle>)]) {
         if items.is_empty() {
             return;
         }
@@ -198,7 +195,10 @@ impl ReadBatch {
         }
 
         if newly_filled > 0 {
-            let prev = self.inner.remaining.fetch_sub(newly_filled, Ordering::AcqRel);
+            let prev = self
+                .inner
+                .remaining
+                .fetch_sub(newly_filled, Ordering::AcqRel);
             if prev == newly_filled {
                 let _ = self.inner.queue.notify_all();
             }

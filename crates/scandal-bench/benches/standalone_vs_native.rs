@@ -92,7 +92,9 @@ fn main() -> BenchResult {
         (DatasetKind::Wide1K, "wide_1k", vec![0, 100, 200, 500, 999]),
     ];
 
-    println!("=== 1. Head-to-Head (`parquet-rs` vs `vortex-v1` vs `scandal-vortex`, NVMe & S3 50ms) ===");
+    println!(
+        "=== 1. Head-to-Head (`parquet-rs` vs `vortex-v1` vs `scandal-vortex`, NVMe & S3 50ms) ==="
+    );
     println!(
         "{:<15} | {:<14} | {:<8} | {:>9} | {:>12} | {:>5} | {:>10} | {:>6} | {:>6} | {:>6}",
         "dataset",
@@ -115,10 +117,10 @@ fn main() -> BenchResult {
         let abs_pq = std::fs::canonicalize(&paths.parquet)?;
         let abs_vx = std::fs::canonicalize(&paths.vortex)?;
         let vx_size = std::fs::metadata(&abs_vx)?.len();
-        let pq_obj_path = ObjPath::from_filesystem_path(&abs_pq)
-            .map_err(|e| format!("pq obj path: {e:?}"))?;
-        let vx_obj_path = ObjPath::from_filesystem_path(&abs_vx)
-            .map_err(|e| format!("vx obj path: {e:?}"))?;
+        let pq_obj_path =
+            ObjPath::from_filesystem_path(&abs_pq).map_err(|e| format!("pq obj path: {e:?}"))?;
+        let vx_obj_path =
+            ObjPath::from_filesystem_path(&abs_vx).map_err(|e| format!("vx obj path: {e:?}"))?;
 
         let local: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
 
@@ -235,7 +237,9 @@ fn main() -> BenchResult {
         prepared.push((*name, abs_vx, vx_obj_path, vx_size, cols.clone(), local));
     }
 
-    println!("\n=== 2. `scandal-vortex` NVMe Thread Scaling (1 / 2 / 4 / 8 / 16 Workers, Arrow RecordBatch Output) ===");
+    println!(
+        "\n=== 2. `scandal-vortex` NVMe Thread Scaling (1 / 2 / 4 / 8 / 16 Workers, Arrow RecordBatch Output) ==="
+    );
     println!(
         "{:<15} | {:>7} | {:>9} | {:>12} | {:>8} | {:>8} | {:>10}",
         "dataset", "threads", "wall_ms", "rows/s", "cpu%", "io_wait%", "frontier%"
@@ -270,11 +274,13 @@ fn main() -> BenchResult {
         }
     }
 
-    println!("\n=== 3. 10M-Row NVMe Scaling (`clickbench_10m`: 10,000,000 Rows, `EventTime` + `URL`) ===");
+    println!(
+        "\n=== 3. 10M-Row NVMe Scaling (`clickbench_10m`: 10,000,000 Rows, `EventTime` + `URL`) ==="
+    );
     let (cb10m_path, cb10m_size) = rt.block_on(ensure_clickbench_10m(&cache_dir, &session))?;
     let abs_cb10m = std::fs::canonicalize(&cb10m_path)?;
-    let cb10m_obj = ObjPath::from_filesystem_path(&abs_cb10m)
-        .map_err(|e| format!("cb10m obj path: {e:?}"))?;
+    let cb10m_obj =
+        ObjPath::from_filesystem_path(&abs_cb10m).map_err(|e| format!("cb10m obj path: {e:?}"))?;
     let local_10m: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
     let cb10m_cols = vec![0usize, 3];
 
@@ -384,8 +390,7 @@ async fn ensure_clickbench_10m(
         let watch_id = Int64Array::from_iter_values(
             (0..rows_i64).map(|i| (base_i64 + i).wrapping_mul(6364136223846793005)),
         );
-        let user_id =
-            Int64Array::from_iter_values((0..rows_i64).map(|i| (base_i64 + i) % 100_000));
+        let user_id = Int64Array::from_iter_values((0..rows_i64).map(|i| (base_i64 + i) % 100_000));
         let url = StringArray::from_iter_values(
             (0..chunk_rows).map(|i| url_pool[(base + i) % url_pool.len()].as_str()),
         );
@@ -811,10 +816,18 @@ fn build_arrow_target_field(
             .collect();
         let proj = vortex::expr::select(names, vortex::expr::root()).bind(dtype)?;
         let schema = session.arrow().to_arrow_schema(proj.dtype())?;
-        Ok(Arc::new(Field::new_struct("", schema.fields().clone(), false)))
+        Ok(Arc::new(Field::new_struct(
+            "",
+            schema.fields().clone(),
+            false,
+        )))
     } else {
         let schema = session.arrow().to_arrow_schema(dtype)?;
-        Ok(Arc::new(Field::new_struct("", schema.fields().clone(), false)))
+        Ok(Arc::new(Field::new_struct(
+            "",
+            schema.fields().clone(),
+            false,
+        )))
     }
 }
 
@@ -1119,7 +1132,8 @@ async fn run_scandal_cloud_to_arrow(
     let mut total_budget = 0_u64;
     for h in handles {
         let (st, arrow_rows) = h.await??;
-        total_rows = total_rows.saturating_add(u64::try_from(arrow_rows).unwrap_or(st.rows_emitted));
+        total_rows =
+            total_rows.saturating_add(u64::try_from(arrow_rows).unwrap_or(st.rows_emitted));
         total_cpu = total_cpu.saturating_add(st.cpu_work_ns);
         total_io = total_io.saturating_add(st.io_blocked_ns);
         total_frontier = total_frontier.saturating_add(st.frontier_blocked_ns);
@@ -1453,13 +1467,15 @@ async fn bench_vortex_filtered_or_agg(
         };
 
         let batches: Vec<RecordBatch> = if use_v2 {
-            let scan =
-                vortex::scan::prepare::ScanBuilder::new(session.clone(), file.scan_file())
-                    .with_projection(proj)
-                    .with_some_filter(filter_bound);
+            let scan = vortex::scan::prepare::ScanBuilder::new(session.clone(), file.scan_file())
+                .with_projection(proj)
+                .with_some_filter(filter_bound);
             let driver =
                 vortex::scan::execution::driver::ScanDriver::new(session.handle(), 16, false);
-            driver.run_record_batches(scan, Some(schema)).try_collect().await?
+            driver
+                .run_record_batches(scan, Some(schema))
+                .try_collect()
+                .await?
         } else {
             let mut scan = file.scan()?.with_projection(proj);
             if let Some(f) = filter_bound {
@@ -1487,10 +1503,9 @@ async fn bench_vortex_filtered_or_agg(
                 }
             }
             if count != expected_rows || min_v != 8_000 || max_v != 10_505 {
-                return Err(format!(
-                    "{engine_name} agg mismatch: got ({count}, {min_v}, {max_v})"
-                )
-                .into());
+                return Err(
+                    format!("{engine_name} agg mismatch: got ({count}, {min_v}, {max_v})").into(),
+                );
             }
             out_rows = count;
         } else {

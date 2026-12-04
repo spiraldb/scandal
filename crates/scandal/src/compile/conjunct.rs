@@ -49,7 +49,10 @@ pub enum PredicateExpr {
     /// Mandatory leaf-only existence check injected for `RowSpace::Sparse`.
     Exists,
     /// Fallible expression (e.g., checked division or cast) that cannot be pushed to `Dict` values.
-    Fallible { op: &'static str, col: FieldId },
+    Fallible {
+        op: &'static str,
+        col: FieldId,
+    },
     /// Host-defined scalar predicate governed by [`ScalarFnProperties`].
     CustomScalar {
         func: Arc<dyn ScalarFnProperties>,

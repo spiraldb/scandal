@@ -23,12 +23,14 @@ use vortex_layout::layouts::flat::Flat;
 use vortex_layout::layouts::zoned::Zoned;
 
 #[cfg(feature = "vortex")]
-use crate::io::{ByteRead, IoScheduler, IoScope, IoSession, ObjectId, Priority, ReadBatchBuilder, ReadTarget};
+use crate::io::{
+    ByteRead, IoScheduler, IoScope, IoSession, ObjectId, Priority, ReadBatchBuilder, ReadTarget,
+};
 use crate::kernel::ZoneKeySpan;
 use crate::morsel::{CanonicalSlots, ColumnCache};
-use crate::plan::{ColMask, EvalCx, IoRequest, Plan, ReadBuffers, RowSet};
 #[cfg(feature = "vortex")]
 use crate::plan::FieldId;
+use crate::plan::{ColMask, EvalCx, IoRequest, Plan, ReadBuffers, RowSet};
 #[cfg(feature = "vortex")]
 use crate::semi_join::vortex_zones::VortexZoneMetaFetch;
 
@@ -127,9 +129,7 @@ impl MergePlanIo {
             }
             Plan::Struct { fields, .. } => {
                 let all = ColMask::all();
-                if include_struct_validity
-                    && let Some(val_plan) = fields.validity()?
-                {
+                if include_struct_validity && let Some(val_plan) = fields.validity()? {
                     Self::collect_plan_reads(&val_plan, rows, &all, true, out)?;
                 }
                 for (_, child) in fields.fields(cols)? {
@@ -149,7 +149,13 @@ impl MergePlanIo {
                     let local = rows.intersect(&RowSet::from_range(offset..end));
                     if !local.is_empty() {
                         let shifted = Self::shift_row_set_left(&local, offset);
-                        Self::collect_plan_reads(child, &shifted, cols, include_struct_validity, out)?;
+                        Self::collect_plan_reads(
+                            child,
+                            &shifted,
+                            cols,
+                            include_struct_validity,
+                            out,
+                        )?;
                     }
                     offset = end;
                 }
@@ -196,14 +202,9 @@ impl MergePlanIo {
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<BoolArray>> {
         match plan {
-            Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => Self::decode_struct_validity(
-                data,
-                rows,
-                bufs,
-                canonical_slots,
-                col_cache,
-                exec_ctx,
-            ),
+            Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => {
+                Self::decode_struct_validity(data, rows, bufs, canonical_slots, col_cache, exec_ctx)
+            }
             Plan::Struct { fields, .. } => {
                 let Some(val_plan) = fields.validity()? else {
                     return Ok(None);
@@ -316,26 +317,25 @@ impl MergePlanIo {
                 let len = out_cols
                     .first()
                     .map_or_else(|| usize::try_from(rows.len()).unwrap_or(0), ArrayRef::len);
-                let validity = if include_struct_validity
-                    && let Some(val_plan) = fields.validity()?
-                {
-                    let val_arr = Self::decode_plan_masked(
-                        &val_plan,
-                        rows,
-                        &all,
-                        false,
-                        bufs,
-                        canonical_slots,
-                        col_cache,
-                        exec_ctx,
-                    )?;
-                    let bool_arr = val_arr.execute::<BoolArray>(exec_ctx)?;
-                    Validity::from(bool_arr.to_bit_buffer())
-                } else if include_struct_validity && fields.dtype().is_nullable() {
-                    Validity::AllValid
-                } else {
-                    Validity::NonNullable
-                };
+                let validity =
+                    if include_struct_validity && let Some(val_plan) = fields.validity()? {
+                        let val_arr = Self::decode_plan_masked(
+                            &val_plan,
+                            rows,
+                            &all,
+                            false,
+                            bufs,
+                            canonical_slots,
+                            col_cache,
+                            exec_ctx,
+                        )?;
+                        let bool_arr = val_arr.execute::<BoolArray>(exec_ctx)?;
+                        Validity::from(bool_arr.to_bit_buffer())
+                    } else if include_struct_validity && fields.dtype().is_nullable() {
+                        Validity::AllValid
+                    } else {
+                        Validity::NonNullable
+                    };
                 let field_names: FieldNames = names.into_iter().collect();
                 Ok(StructArray::try_new(field_names, out_cols, len, validity)?.into_array())
             }

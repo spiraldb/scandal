@@ -99,9 +99,8 @@ fn write_parquet_batches_versioned(
         .build();
 
     let mut out = Vec::new();
-    let mut writer =
-        ArrowWriter::try_new(&mut out, Arc::clone(&first.schema()), Some(props))
-            .map_err(|e| vortex_error::vortex_err!("ArrowWriter::try_new failed: {e}"))?;
+    let mut writer = ArrowWriter::try_new(&mut out, Arc::clone(&first.schema()), Some(props))
+        .map_err(|e| vortex_error::vortex_err!("ArrowWriter::try_new failed: {e}"))?;
     for batch in batches {
         writer
             .write(batch)
@@ -292,7 +291,10 @@ fn parquet_semi_join_sorted_int64_plain_and_dict_selectivities() -> VortexResult
             .parse_and_finish(&file_bytes)
             .map_err(|e| vortex_error::vortex_err!("{e}"))?;
         let num_rgs = meta.num_row_groups();
-        assert_eq!(num_rgs, 4, "expected 4 RowGroups in {enc_label} Parquet file");
+        assert_eq!(
+            num_rgs, 4,
+            "expected 4 RowGroups in {enc_label} Parquet file"
+        );
 
         let proj = ColMask::from_indices(vec![FieldId(0), FieldId(1)]);
         let (full_rows, full_io) = measure_full_parquet_scan_io(&file_bytes, proj.clone())?;
@@ -334,8 +336,10 @@ fn parquet_semi_join_sorted_int64_plain_and_dict_selectivities() -> VortexResult
             raw_probe_keys.sort_unstable();
 
             let chunk_sz = (raw_probe_keys.len() / 5).max(1);
-            let key_batches: Vec<Vec<i64>> =
-                raw_probe_keys.chunks(chunk_sz).map(|c| c.to_vec()).collect();
+            let key_batches: Vec<Vec<i64>> = raw_probe_keys
+                .chunks(chunk_sz)
+                .map(|c| c.to_vec())
+                .collect();
 
             let (scheduler, mut sj, open_io) = open_parquet_semi_join_uncoalesced::<i64>(
                 &file_bytes,
@@ -413,7 +417,11 @@ fn parquet_semi_join_sorted_int64_plain_and_dict_selectivities() -> VortexResult
                 actual_pairs, expected_pairs,
                 "0 false positives / 0 false negatives failed for {enc_label} at {label}"
             );
-            assert!(st.total_zones >= 16, "expected >=16 page zones, got {}", st.total_zones);
+            assert!(
+                st.total_zones >= 16,
+                "expected >=16 page zones, got {}",
+                st.total_zones
+            );
             assert!(st.duplicate_keys_collapsed > 0);
             assert!(
                 st.zones_skipped > 0 && total_gets < full_io.gets && total_bytes < full_io.bytes,
@@ -766,8 +774,8 @@ fn parquet_semi_join_sorted_utf8_plain_dict_and_descending_long_strings() -> Vor
 }
 
 #[test]
-fn parquet_semi_join_multi_run_key_ordered_merge_and_shared_64b_prefix_soundness() -> VortexResult<()>
-{
+fn parquet_semi_join_multi_run_key_ordered_merge_and_shared_64b_prefix_soundness()
+-> VortexResult<()> {
     let session = ParquetSession::new();
     // Part 1: Shared >64B prefix across page boundaries (`ColumnIndex` 64-byte truncation soundness):
     // First 68 bytes are identical across all 4,096 rows; suffix at byte 70+ distinguishes rows!
@@ -887,10 +895,20 @@ fn parquet_semi_join_multi_run_key_ordered_merge_and_shared_64b_prefix_soundness
     let sm1 = ParquetSchemaMap::try_new(&m1, Default::default(), &session)?;
 
     let order = SortOrder::ascending_sql();
-    let spans0 =
-        ParquetStatsExtractor::extract_semi_join_spans::<i64>(&m0, &sm0, FieldId(0), order, &session)?;
-    let spans1 =
-        ParquetStatsExtractor::extract_semi_join_spans::<i64>(&m1, &sm1, FieldId(0), order, &session)?;
+    let spans0 = ParquetStatsExtractor::extract_semi_join_spans::<i64>(
+        &m0,
+        &sm0,
+        FieldId(0),
+        order,
+        &session,
+    )?;
+    let spans1 = ParquetStatsExtractor::extract_semi_join_spans::<i64>(
+        &m1,
+        &sm1,
+        FieldId(0),
+        order,
+        &session,
+    )?;
     let plan0 = ParquetPlanBuilder::new(session.clone(), id0)
         .with_file_len(b0.len() as u64)
         .with_sorted_key_col(FieldId(0))

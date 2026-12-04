@@ -35,11 +35,8 @@ mod tests {
     fn chunk_planner_aligned_unions_cuts_and_caps_giant_runs() {
         let c0 = [100_usize, 500];
         let c1 = [250_usize];
-        let ranges = ChunkPlanner::plan_ranges(
-            1000,
-            &[&c0, &c1],
-            Chunking::Aligned { max_rows: 200 },
-        );
+        let ranges =
+            ChunkPlanner::plan_ranges(1000, &[&c0, &c1], Chunking::Aligned { max_rows: 200 });
         // Cuts at 0, 100, 250, 500, 1000; capped at 200 ->
         // [0..100, 100..250, 250..450, 450..500, 500..700, 700..900, 900..1000]
         assert_eq!(

@@ -171,7 +171,9 @@ impl VortexFlatLeaf {
 
         let decode_fn = || -> VortexResult<ArrayRef> {
             let parts = match &self.array_tree {
-                Some(tree) => SerializedArray::from_flatbuffer_and_segment(tree.clone(), buf.clone())?,
+                Some(tree) => {
+                    SerializedArray::from_flatbuffer_and_segment(tree.clone(), buf.clone())?
+                }
                 None => SerializedArray::try_from(buf.clone())?,
             };
             let mut raw = parts.decode(&self.dtype, full_rows, &self.array_ctx, &self.session)?;
@@ -198,7 +200,8 @@ impl VortexFlatLeaf {
         };
 
         if use_cache {
-            self.decoded_cache.get_or_try_insert_with(*seg_id, decode_fn)
+            self.decoded_cache
+                .get_or_try_insert_with(*seg_id, decode_fn)
         } else {
             decode_fn()
         }
@@ -279,7 +282,9 @@ impl LeafNode for VortexFlatLeaf {
             let canon_codes = codes.execute::<Canonical>(&mut exec_ctx)?.into_array();
             if canon_codes.len() < dict.values().len() {
                 let taken = dict.values().take(canon_codes)?;
-                return taken.execute::<Canonical>(&mut exec_ctx).map(IntoArray::into_array);
+                return taken
+                    .execute::<Canonical>(&mut exec_ctx)
+                    .map(IntoArray::into_array);
             }
             let canon_vals = dict
                 .values()
@@ -407,8 +412,7 @@ impl VortexFlatLeaf {
 
         let mut p_indices = Vec::new();
         let mut p_values_arr: Option<PrimitiveArray> = None;
-        if let (Some(Some(idx_ref)), Some(Some(val_ref))) =
-            (raw.slots().get(1), raw.slots().get(2))
+        if let (Some(Some(idx_ref)), Some(Some(val_ref))) = (raw.slots().get(1), raw.slots().get(2))
         {
             let idx_prim = idx_ref.clone().execute::<PrimitiveArray>(exec_ctx)?;
             p_indices = prim_to_u64_vec(&idx_prim, patch_offset, encoded.len())?;
@@ -512,7 +516,11 @@ impl VortexFlatLeaf {
             vals_ref = vals_ref.slice(skip_runs..skip_runs + adj_ends.len())?;
         }
         let valid_mask = if vals_ref.dtype().is_nullable() {
-            Some(vals_ref.validity()?.execute_mask(vals_ref.len(), exec_ctx)?)
+            Some(
+                vals_ref
+                    .validity()?
+                    .execute_mask(vals_ref.len(), exec_ctx)?,
+            )
         } else {
             None
         };
@@ -912,9 +920,8 @@ fn probe_varbinview(
         });
         cursor = lo;
         if lo < valid_range.end && slice_at(lo) == key {
-            let hi = ZoneGallop::partition_point_from(lo, valid_range.end, |idx| {
-                slice_at(idx) == key
-            });
+            let hi =
+                ZoneGallop::partition_point_from(lo, valid_range.end, |idx| slice_at(idx) == key);
             runs.push(lo as u64..hi as u64);
             cursor = hi;
         }
@@ -934,7 +941,8 @@ fn probe_dict_canonical(
             PType::I32 => {
                 let d = prim.as_slice::<i32>();
                 let sorted = d.windows(2).all(|w| w[0] <= w[1]);
-                let k = decode_fixed_keys(keys, 4, |b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))?;
+                let k =
+                    decode_fixed_keys(keys, 4, |b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))?;
                 Ok(CompressedProbe::probe_dict_ord(
                     codes, nulls, d, sorted, &k, false, order,
                 ))
@@ -972,7 +980,8 @@ fn probe_dict_canonical(
                     let view = v.as_view();
                     let off = view.offset as usize;
                     let len = view.size as usize;
-                    dict_slices.push(&vbv.buffer(view.buffer_index as usize).as_slice()[off..off + len]);
+                    dict_slices
+                        .push(&vbv.buffer(view.buffer_index as usize).as_slice()[off..off + len]);
                 }
             }
             let sorted = dict_slices.windows(2).all(|w| w[0] <= w[1]);
@@ -1004,7 +1013,8 @@ fn probe_runend_canonical(
     match vals_canon {
         Canonical::Primitive(prim) => match prim.ptype() {
             PType::I32 => {
-                let k = decode_fixed_keys(keys, 4, |b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))?;
+                let k =
+                    decode_fixed_keys(keys, 4, |b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))?;
                 Ok(CompressedProbe::probe_run_end_ord(
                     ends,
                     prim.as_slice::<i32>(),
@@ -1039,7 +1049,8 @@ fn probe_runend_canonical(
                     let view = v.as_view();
                     let off = view.offset as usize;
                     let len = view.size as usize;
-                    run_slices.push(&vbv.buffer(view.buffer_index as usize).as_slice()[off..off + len]);
+                    run_slices
+                        .push(&vbv.buffer(view.buffer_index as usize).as_slice()[off..off + len]);
                 }
             }
             let utf8_keys = decode_bytes_keys(keys)?;
@@ -1087,8 +1098,8 @@ fn decode_bytes_keys<'a>(keys: &'a KeySlice<'a>) -> VortexResult<Vec<&'a [u8]>> 
         let Some(len_bytes) = data.get(pos..pos + 4) else {
             vortex_bail!("truncated length-prefixed KeySlice at byte {pos}");
         };
-        let slen = u32::from_le_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]])
-            as usize;
+        let slen =
+            u32::from_le_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]]) as usize;
         pos += 4;
         let Some(slice) = data.get(pos..pos + slen) else {
             vortex_bail!("truncated KeySlice payload of {slen}B at byte {pos}");
@@ -1103,10 +1114,16 @@ fn prim_to_u32_cow(prim: &PrimitiveArray) -> VortexResult<Cow<'_, [u32]>> {
     match prim.ptype() {
         PType::U32 => Ok(Cow::Borrowed(prim.as_slice::<u32>())),
         PType::U8 => Ok(Cow::Owned(
-            prim.as_slice::<u8>().iter().map(|&v| u32::from(v)).collect(),
+            prim.as_slice::<u8>()
+                .iter()
+                .map(|&v| u32::from(v))
+                .collect(),
         )),
         PType::U16 => Ok(Cow::Owned(
-            prim.as_slice::<u16>().iter().map(|&v| u32::from(v)).collect(),
+            prim.as_slice::<u16>()
+                .iter()
+                .map(|&v| u32::from(v))
+                .collect(),
         )),
         PType::U64 => prim
             .as_slice::<u64>()
@@ -1130,11 +1147,27 @@ fn prim_to_u32_cow(prim: &PrimitiveArray) -> VortexResult<Cow<'_, [u32]>> {
     }
 }
 
-fn prim_to_u64_vec(prim: &PrimitiveArray, sub_offset: u64, upper_bound: usize) -> VortexResult<Vec<u64>> {
+fn prim_to_u64_vec(
+    prim: &PrimitiveArray,
+    sub_offset: u64,
+    upper_bound: usize,
+) -> VortexResult<Vec<u64>> {
     let raw_iter: Vec<u64> = match prim.ptype() {
-        PType::U8 => prim.as_slice::<u8>().iter().map(|&v| u64::from(v)).collect(),
-        PType::U16 => prim.as_slice::<u16>().iter().map(|&v| u64::from(v)).collect(),
-        PType::U32 => prim.as_slice::<u32>().iter().map(|&v| u64::from(v)).collect(),
+        PType::U8 => prim
+            .as_slice::<u8>()
+            .iter()
+            .map(|&v| u64::from(v))
+            .collect(),
+        PType::U16 => prim
+            .as_slice::<u16>()
+            .iter()
+            .map(|&v| u64::from(v))
+            .collect(),
+        PType::U32 => prim
+            .as_slice::<u32>()
+            .iter()
+            .map(|&v| u64::from(v))
+            .collect(),
         PType::U64 => prim.as_slice::<u64>().to_vec(),
         PType::I32 => prim
             .as_slice::<i32>()

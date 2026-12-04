@@ -321,9 +321,10 @@ impl RowSet {
                 for run in &runs[start_idx..end_idx] {
                     let lo = run.start.max(chunk.start);
                     let hi = run.end.min(chunk.end);
-                    if let (Ok(s), Ok(e)) =
-                        (usize::try_from(lo - chunk.start), usize::try_from(hi - chunk.start))
-                        && s < e
+                    if let (Ok(s), Ok(e)) = (
+                        usize::try_from(lo - chunk.start),
+                        usize::try_from(hi - chunk.start),
+                    ) && s < e
                     {
                         slices.push((s, e));
                     }
@@ -389,8 +390,7 @@ impl RowSet {
                             indices.push(rel);
                         }
                     }
-                    return (!indices.is_empty())
-                        .then(|| Mask::from_indices(chunk_len, indices));
+                    return (!indices.is_empty()).then(|| Mask::from_indices(chunk_len, indices));
                 }
                 let mut bits = BitBufferMut::new_unset(chunk_len);
                 for val in iter {
@@ -408,8 +408,7 @@ impl RowSet {
                 if start_idx >= indices.len() || indices[start_idx] >= chunk.end {
                     return None;
                 }
-                let end_idx =
-                    start_idx + indices[start_idx..].partition_point(|&x| x < chunk.end);
+                let end_idx = start_idx + indices[start_idx..].partition_point(|&x| x < chunk.end);
                 let slice = &indices[start_idx..end_idx];
                 if slice.len() == chunk_len {
                     return Some(Mask::new_true(chunk_len));
@@ -439,9 +438,13 @@ impl RowSet {
         }
 
         match (self, other) {
-            (Self::Range(a), Self::Range(b)) => Self::from_range(a.start.max(b.start)..a.end.min(b.end)),
+            (Self::Range(a), Self::Range(b)) => {
+                Self::from_range(a.start.max(b.start)..a.end.min(b.end))
+            }
             (Self::Range(r), x) | (x, Self::Range(r)) => x.intersect_range(r.clone()),
-            (Self::Runs(a), Self::Runs(b)) => Self::from_normalized_runs(Self::intersect_runs(a, b)),
+            (Self::Runs(a), Self::Runs(b)) => {
+                Self::from_normalized_runs(Self::intersect_runs(a, b))
+            }
             (Self::Indices(a), Self::Indices(b)) => Self::intersect_indices_pair(a, b),
             (Self::Indices(idx), x) | (x, Self::Indices(idx)) => {
                 let kept: Vec<u64> = idx.iter().copied().filter(|&r| x.contains(r)).collect();
@@ -596,9 +599,7 @@ impl RowSet {
             (Self::Range(r), Self::Roaring(rb)) => {
                 Self::difference_runs_with_roaring(std::slice::from_ref(r), rb)
             }
-            (Self::Runs(runs), Self::Roaring(rb)) => {
-                Self::difference_runs_with_roaring(runs, rb)
-            }
+            (Self::Runs(runs), Self::Roaring(rb)) => Self::difference_runs_with_roaring(runs, rb),
             (Self::Roaring(a), Self::Roaring(b)) => Self::from_roaring((**a).clone() - &**b),
             _ => Self::from_roaring(&self.to_roaring() - &other.to_roaring()),
         }

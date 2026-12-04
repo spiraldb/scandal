@@ -7,9 +7,9 @@ pub mod key;
 pub(crate) mod plan_io;
 pub mod state;
 
+pub use driver::Merge;
 #[cfg(feature = "vortex")]
 pub use driver::VortexMergeRun;
-pub use driver::Merge;
 pub use key::MergeKey;
 pub use state::{CombineMode, MergeProgress, MergeState, MergeStats};
 
@@ -39,8 +39,8 @@ mod tests {
             dtype,
             children: Vec::new(),
         });
-        let mut merge = Merge::new(vec![p0.clone(), p1.clone()], MergePolicy::KeepAll).with_zones(
-            vec![
+        let mut merge =
+            Merge::new(vec![p0.clone(), p1.clone()], MergePolicy::KeepAll).with_zones(vec![
                 (
                     1,
                     0..100,
@@ -59,8 +59,7 @@ mod tests {
                         has_nulls: false,
                     },
                 ),
-            ],
-        );
+            ]);
 
         // Must emit source 0 [0..99] BEFORE source 1 [200..299]!
         assert!(matches!(
@@ -74,8 +73,7 @@ mod tests {
         assert!(matches!(merge.step(), MergeProgress::Done));
 
         // Overlapping KeepAll vs LastWriteWins
-        let mut ctx =
-            vortex_array::ExecutionCtx::new(crate::scan::worker::WORKER_SESSION.clone());
+        let mut ctx = vortex_array::ExecutionCtx::new(crate::scan::worker::WORKER_SESSION.clone());
         let mut keep_all = Merge::new(vec![p0.clone(), p1.clone()], MergePolicy::KeepAll)
             .with_overlapping_runs(vec![vec![1, 3, 5], vec![2, 3, 4]]);
         match keep_all.step() {

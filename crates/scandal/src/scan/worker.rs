@@ -1,6 +1,7 @@
 //! `Worker` and `WorkerStats` (tracked strictly via explicit `now_ns: u64`, zero syscalls).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll, Waker};
 
 use vortex_array::arrays::bool::BoolArrayExt;
@@ -9,6 +10,7 @@ use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_array::arrays::{BoolArray, ChunkedArray, ConstantArray, DictArray, StructArray};
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, FieldNames};
+use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::operators::{
     BooleanOperator, CompareMode as VxCompareMode, CompareOperator, FloatOrder,
 };
@@ -20,13 +22,18 @@ use vortex_mask::Mask;
 use crate::compile::{
     AggKind, Blueprint, CompareMode, CompareOp, DictPushdownEligibility, PredicateExpr,
 };
+use crate::host::telemetry::SharedScanTelemetry;
+use crate::host::{
+    DynamicFilter as RuntimeDynamicFilter, DynamicFilterSnapshot, HostScanTelemetry,
+};
 use crate::io::{
     IoRequest, IoScheduler, IoScope, IoSession, Priority, ReadBatch, ReadBatchBuilder,
     ReadBatchStep, ReadTarget,
 };
 use crate::morsel::{CanonicalSlots, ColumnCache, ConjunctEwmaTable};
 use crate::plan::{
-    EvalCx, FieldId, IoCx, Plan, ReadBuffers, RowSet, SeekGranularity, StatExpr, StatOp,
+    AggOp, AggSpec, ColMask, EvalCx, FieldId, IoCx, Plan, ReadBuffers, RowSet, SeekGranularity,
+    StatExpr, StatOp, Summary,
 };
 use crate::sync::{OrderBuffer, OrderedStep, RowLimit, SpanGuard};
 
@@ -44,6 +51,8 @@ pub struct WorkerStats {
     pub steals: u64,
     pub batches_emitted: u64,
     pub rows_emitted: u64,
+    pub zones_pruned_static: u64,
+    pub zones_pruned_dynamic: u64,
 }
 
 impl WorkerStats {
@@ -102,6 +111,10 @@ enum LeasePhase {
         values_arr: ArrayRef,
         val_mask: Mask,
     },
+    DynamicFilter {
+        dyn_step: usize,
+        active_rows: RowSet,
+    },
     Project,
 }
 
@@ -115,7 +128,29 @@ struct PendingIo {
 }
 
 pub(crate) static WORKER_SESSION: std::sync::LazyLock<vortex_session::VortexSession> =
-    std::sync::LazyLock::new(vortex_session::VortexSession::empty);
+    std::sync::LazyLock::new(|| {
+        let session = vortex_session::VortexSession::empty()
+            .with::<vortex_array::dtype::session::DTypeSession>()
+            .with::<vortex_array::session::ArraySession>()
+            .with::<vortex_array::optimizer::kernels::KernelSession>()
+            .with::<vortex_array::scalar_fn::session::ScalarFnSession>()
+            .with::<vortex_array::aggregate_fn::session::AggregateFnSession>()
+            .with::<vortex_array::memory::MemorySession>()
+            .with::<vortex_expr::stats::StatsSession>();
+        vortex_expr::initialize(&session);
+        vortex_functions::initialize(&session);
+        #[cfg(feature = "vortex")]
+        {
+            let session = session.with::<vortex_layout::session::LayoutSession>();
+            vortex_layout::initialize(&session);
+            vortex_file::register_default_encodings(&session);
+            session
+        }
+        #[cfg(not(feature = "vortex"))]
+        {
+            session
+        }
+    });
 
 /// Sans-IO scan worker with deterministic RAII `Drop`.
 #[derive(Debug)]
@@ -129,15 +164,20 @@ pub struct Worker {
     col_cache: ColumnCache,
     ewma: Arc<ConjunctEwmaTable>,
     order_buffer: Option<Arc<OrderBuffer<ArrayRef>>>,
-    #[allow(dead_code)]
     row_limit: Option<Arc<RowLimit>>,
+    unordered_remaining: Option<Arc<AtomicU64>>,
+    runtime_filter: Arc<RuntimeDynamicFilter>,
+    cached_dyn_gen: u64,
+    cached_dyn_snap: Option<Arc<DynamicFilterSnapshot>>,
+    telemetry: Arc<SharedScanTelemetry>,
+    flushed_telemetry: HostScanTelemetry,
+    cancelled: Arc<AtomicBool>,
     span_guard: Option<SpanGuard<ArrayRef>>,
     pending_io: Option<PendingIo>,
     local_run: Option<Arc<ConcatRun>>,
     stats: WorkerStats,
     last_ns: Option<u64>,
     last_returned_batch: bool,
-    io_just_submitted: bool,
     agg_state: crate::scan::ScanAggState,
     exec_ctx: ExecutionCtx,
 }
@@ -152,8 +192,44 @@ impl Worker {
         canonical_slots: Arc<CanonicalSlots>,
         ewma: Arc<ConjunctEwmaTable>,
         order_buffer: Option<Arc<OrderBuffer<ArrayRef>>>,
-        #[allow(dead_code)]
-    row_limit: Option<Arc<RowLimit>>,
+        row_limit: Option<Arc<RowLimit>>,
+    ) -> Self {
+        let unordered_remaining = if order_buffer.is_none() {
+            row_limit
+                .as_ref()
+                .and_then(|rl| rl.initial_limit().map(|l| Arc::new(AtomicU64::new(l))))
+        } else {
+            None
+        };
+        Self::new_with_host(
+            frontier,
+            blueprint,
+            scheduler,
+            canonical_slots,
+            ewma,
+            order_buffer,
+            row_limit,
+            unordered_remaining,
+            Arc::new(RuntimeDynamicFilter::new()),
+            Arc::new(SharedScanTelemetry::new()),
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    #[must_use]
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn new_with_host(
+        frontier: Arc<Frontier>,
+        blueprint: Arc<Blueprint>,
+        scheduler: &Arc<IoScheduler>,
+        canonical_slots: Arc<CanonicalSlots>,
+        ewma: Arc<ConjunctEwmaTable>,
+        order_buffer: Option<Arc<OrderBuffer<ArrayRef>>>,
+        row_limit: Option<Arc<RowLimit>>,
+        unordered_remaining: Option<Arc<AtomicU64>>,
+        runtime_filter: Arc<RuntimeDynamicFilter>,
+        telemetry: Arc<SharedScanTelemetry>,
+        cancelled: Arc<AtomicBool>,
     ) -> Self {
         let io_scope = scheduler.scope();
         let io_session = scheduler.session(&io_scope);
@@ -168,16 +244,67 @@ impl Worker {
             ewma,
             order_buffer,
             row_limit,
+            unordered_remaining,
+            runtime_filter,
+            cached_dyn_gen: 0,
+            cached_dyn_snap: None,
+            telemetry,
+            flushed_telemetry: HostScanTelemetry::default(),
+            cancelled,
             span_guard: None,
             pending_io: None,
             local_run: None,
             stats: WorkerStats::default(),
             last_ns: None,
             last_returned_batch: false,
-            io_just_submitted: false,
             agg_state: crate::scan::ScanAggState::new(&blueprint.aggregates),
             exec_ctx: ExecutionCtx::new(WORKER_SESSION.clone()),
         }
+    }
+
+    #[inline]
+    fn refresh_dynamic_snapshot(&mut self) {
+        let cur_gen = self.runtime_filter.generation();
+        if cur_gen != self.cached_dyn_gen {
+            let snap = self.runtime_filter.snapshot();
+            self.cached_dyn_gen = snap.generation();
+            self.cached_dyn_snap = Some(snap);
+        }
+    }
+
+    #[inline]
+    fn has_active_dynamic_cols(&self) -> bool {
+        self.cached_dyn_snap.as_ref().is_some_and(|s| !s.is_empty())
+    }
+
+    #[inline]
+    fn flush_telemetry(&mut self) {
+        let cur = HostScanTelemetry {
+            cpu_work_ns: self.stats.cpu_work_ns,
+            io_blocked_ns: self.stats.io_blocked_ns,
+            frontier_blocked_ns: self.stats.frontier_blocked_ns,
+            zones_pruned_static: self.stats.zones_pruned_static,
+            zones_pruned_dynamic: self.stats.zones_pruned_dynamic,
+            rows_emitted: self.stats.rows_emitted,
+            cancelled_early: false,
+        };
+        self.telemetry.record_delta(&self.flushed_telemetry, &cur);
+        self.flushed_telemetry = cur;
+    }
+
+    #[inline]
+    fn is_past_limit_cutoff(&self, row_start: u64) -> bool {
+        if let Some(ref ob) = self.order_buffer
+            && row_start >= ob.row_limit().speculative_cutoff_row()
+        {
+            return true;
+        }
+        if let Some(ref rl) = self.row_limit
+            && row_start >= rl.speculative_cutoff_row()
+        {
+            return true;
+        }
+        false
     }
 
     /// Returns the `ConjunctEwmaTable`.
@@ -201,13 +328,59 @@ impl Worker {
     /// Advances the worker by one step using explicit `now_ns: u64` (zero syscalls).
     pub fn step(&mut self, now_ns: u64) -> VortexResult<Progress> {
         let res = self.step_inner(now_ns);
-        self.last_returned_batch = matches!(res, Ok(Progress::Batch(_)));
+        match res {
+            Ok(Progress::Batch(ref arr)) => {
+                let n = u64::try_from(arr.len()).unwrap_or(u64::MAX);
+                self.stats.batches_emitted += 1;
+                self.stats.rows_emitted = self.stats.rows_emitted.saturating_add(n);
+                self.last_returned_batch = true;
+                self.flush_telemetry();
+            }
+            Ok(Progress::Done) | Err(_) => {
+                self.last_returned_batch = false;
+                self.flush_telemetry();
+            }
+            Ok(Progress::Yield | Progress::Blocked(_)) => {
+                self.last_returned_batch = false;
+            }
+        }
         res
+    }
+
+    fn abort_early(&mut self) -> Progress {
+        let had_remaining = !self.frontier.is_exhausted()
+            || self
+                .local_run
+                .as_ref()
+                .is_some_and(|r| r.cursor.remaining() > 0)
+            || self.pending_io.is_some();
+        if had_remaining {
+            self.telemetry.mark_cancelled_early();
+        }
+        let _ = self.pending_io.take();
+        let _ = self.span_guard.take();
+        self.local_run = None;
+        Progress::Done
     }
 
     fn step_inner(&mut self, now_ns: u64) -> VortexResult<Progress> {
         let dt = self.last_ns.map_or(0, |prev| now_ns.saturating_sub(prev));
         self.last_ns = Some(now_ns);
+
+        if self.cancelled.load(Ordering::Acquire) {
+            self.telemetry.mark_cancelled_early();
+            return Ok(self.abort_early());
+        }
+        if let Some(ref ob) = self.order_buffer
+            && ob.is_done()
+        {
+            return Ok(self.abort_early());
+        }
+        if let Some(ref rem) = self.unordered_remaining
+            && rem.load(Ordering::Acquire) == 0
+        {
+            return Ok(self.abort_early());
+        }
 
         if let Some(pending) = self.pending_io.take() {
             return self.poll_pending_io(pending, dt);
@@ -258,7 +431,8 @@ impl Worker {
                 if self.last_returned_batch {
                     self.stats.cpu_work_ns = self.stats.cpu_work_ns.saturating_add(dt);
                 } else {
-                    self.stats.frontier_blocked_ns = self.stats.frontier_blocked_ns.saturating_add(dt);
+                    self.stats.frontier_blocked_ns =
+                        self.stats.frontier_blocked_ns.saturating_add(dt);
                 }
                 if let Some(ref ob) = self.order_buffer {
                     match ob.pop_next() {
@@ -292,6 +466,13 @@ impl Worker {
     }
 
     fn expand_scout(&mut self, scout: Scout) {
+        if self.is_past_limit_cutoff(scout.row_range.start) {
+            self.telemetry.mark_cancelled_early();
+            if let Some(ref ob) = self.order_buffer {
+                drop(ob.guard(scout.row_range));
+            }
+            return;
+        }
         match scout.plan.as_ref() {
             Plan::Concat { children, .. } => {
                 if children.len() > 1 {
@@ -315,47 +496,150 @@ impl Worker {
                 }
             }
             Plan::Zoned { data, zones } => {
-                // Evaluate Blueprint conjuncts against ZoneSource; prune dead zones in 0 data I/O.
-                if !self.blueprint.conjuncts.is_empty() {
-                    let mut io_cx = IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
+                let bounds = zones.zone_bounds();
+                let nzones = bounds.len();
+                let mut zone_live = vec![true; nzones];
+                let prev_pruned = self.stats.zones_pruned_static + self.stats.zones_pruned_dynamic;
+
+                // 1. Static Stage-1 `Blueprint` conjunct pruning (0 leaf I/O).
+                if !self.blueprint.conjuncts.is_empty() && nzones > 0 {
+                    let mut io_cx =
+                        IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
                     let waker = Waker::noop();
                     let mut cx = Context::from_waker(waker);
                     for c in &self.blueprint.conjuncts {
-                        if let Some(col) = c.filter_cols.indices().and_then(|ids| ids.first().copied()) {
+                        if let Some(col) =
+                            c.filter_cols.indices().and_then(|ids| ids.first().copied())
+                        {
                             let stat_expr = StatExpr {
                                 column: col,
                                 op: StatOp::Min,
                             };
                             let mut fut = zones.eval_stat_expr(&stat_expr, &mut io_cx);
                             if let Poll::Ready(Ok(mask)) = fut.as_mut().poll(&mut cx)
-                                && mask.live.iter().all(|&b| !b)
+                                && mask.live.len() == nzones
                             {
-                                // All zones pruned -> commit Empty(range) to OrderBuffer and 0 data I/O!
-                                if let Some(ref ob) = self.order_buffer {
-                                    drop(ob.guard(scout.row_range));
+                                for (z, &is_live) in mask.live.iter().enumerate() {
+                                    if zone_live[z] && !is_live {
+                                        zone_live[z] = false;
+                                        self.stats.zones_pruned_static += 1;
+                                    }
                                 }
-                                return;
+                                if zone_live.iter().all(|&b| !b) {
+                                    self.flush_telemetry();
+                                    if let Some(ref ob) = self.order_buffer {
+                                        drop(ob.guard(scout.row_range));
+                                    }
+                                    return;
+                                }
                             }
                         }
                     }
                 }
+
+                // 2. Runtime `DynamicFilter` mid-scan zone pruning (1 `Acquire` load when unchanged; 0 leaf I/O).
+                self.refresh_dynamic_snapshot();
+                if nzones > 0
+                    && let Some(snap) = self.cached_dyn_snap.clone()
+                    && !snap.is_empty()
+                {
+                    if snap.is_always_false() {
+                        let newly_pruned =
+                            u64::try_from(zone_live.iter().filter(|&&b| b).count()).unwrap_or(0);
+                        self.stats.zones_pruned_dynamic =
+                            self.stats.zones_pruned_dynamic.saturating_add(newly_pruned);
+                        self.flush_telemetry();
+                        if let Some(ref ob) = self.order_buffer {
+                            drop(ob.guard(scout.row_range));
+                        }
+                        return;
+                    }
+
+                    let mut io_cx =
+                        IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
+                    let waker = Waker::noop();
+                    let mut cx = Context::from_waker(waker);
+                    let cur_mask = crate::plan::ZoneMask {
+                        live: zone_live.clone(),
+                    };
+
+                    for (col_id, col_filter) in snap.columns() {
+                        let min_spec = AggSpec {
+                            column: Some(*col_id),
+                            op: AggOp::Min,
+                        };
+                        let max_spec = AggSpec {
+                            column: Some(*col_id),
+                            op: AggOp::Max,
+                        };
+                        let mins = {
+                            let mut fut = zones.eval_aggregate(&min_spec, &cur_mask, &mut io_cx);
+                            match fut.as_mut().poll(&mut cx) {
+                                Poll::Ready(Ok(v)) if v.len() == nzones => Some(v),
+                                _ => None,
+                            }
+                        };
+                        let maxs = {
+                            let mut fut = zones.eval_aggregate(&max_spec, &cur_mask, &mut io_cx);
+                            match fut.as_mut().poll(&mut cx) {
+                                Poll::Ready(Ok(v)) if v.len() == nzones => Some(v),
+                                _ => None,
+                            }
+                        };
+                        if mins.is_none() && maxs.is_none() {
+                            continue;
+                        }
+                        for z in 0..nzones {
+                            if !zone_live[z] {
+                                continue;
+                            }
+                            let z_min: Option<&Scalar> =
+                                mins.as_ref().and_then(|v| match v.get(z) {
+                                    Some(Summary::Scalar(s)) => Some(s),
+                                    _ => None,
+                                });
+                            let z_max: Option<&Scalar> =
+                                maxs.as_ref().and_then(|v| match v.get(z) {
+                                    Some(Summary::Scalar(s)) => Some(s),
+                                    _ => None,
+                                });
+                            if col_filter.falsifies_zone(z_min, z_max) {
+                                zone_live[z] = false;
+                                self.stats.zones_pruned_dynamic += 1;
+                            }
+                        }
+                        if zone_live.iter().all(|&b| !b) {
+                            self.flush_telemetry();
+                            if let Some(ref ob) = self.order_buffer {
+                                drop(ob.guard(scout.row_range));
+                            }
+                            return;
+                        }
+                    }
+                }
+
+                if self.stats.zones_pruned_static + self.stats.zones_pruned_dynamic > prev_pruned {
+                    self.flush_telemetry();
+                }
+
+                // 3. Zero-I/O aggregate summaries when no filter can exclude surviving rows.
+                let has_any_filter =
+                    !self.blueprint.conjuncts.is_empty() || self.has_active_dynamic_cols();
                 if !self.blueprint.aggregates.is_empty()
                     && crate::scan::ScanAggState::can_pushdown(
                         self.blueprint.row_space,
-                        self.blueprint.conjuncts.is_empty(),
+                        !has_any_filter,
                     )
                 {
-                    let bounds = zones.zone_bounds();
-                    let nzones = bounds.len();
                     let live_mask = crate::plan::ZoneMask {
-                        live: vec![true; nzones],
+                        live: zone_live.clone(),
                     };
                     let mut io_cx =
                         IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
                     let waker = Waker::noop();
                     let mut cx = Context::from_waker(waker);
 
-                    let mut per_agg_summaries: Vec<Option<Vec<crate::plan::Summary>>> =
+                    let mut per_agg_summaries: Vec<Option<Vec<Summary>>> =
                         Vec::with_capacity(self.blueprint.aggregates.len());
                     for kind in &self.blueprint.aggregates {
                         let summaries = match kind {
@@ -372,7 +656,8 @@ impl Worker {
                             }
                             other => {
                                 if let Some(spec) = crate::scan::ScanAggState::to_agg_spec(other) {
-                                    let mut fut = zones.eval_aggregate(&spec, &live_mask, &mut io_cx);
+                                    let mut fut =
+                                        zones.eval_aggregate(&spec, &live_mask, &mut io_cx);
                                     match fut.as_mut().poll(&mut cx) {
                                         Poll::Ready(Ok(s)) if s.len() == nzones => Some(s),
                                         _ => None,
@@ -387,6 +672,9 @@ impl Worker {
 
                     let mut fallback_rows = RowSet::empty();
                     for z in 0..nzones {
+                        if !zone_live[z] {
+                            continue;
+                        }
                         let all_ok = per_agg_summaries.iter().enumerate().all(|(idx, opt)| {
                             opt.as_ref()
                                 .and_then(|v| v.get(z))
@@ -398,10 +686,8 @@ impl Worker {
                                     self.agg_state.fold_summary(idx, summary);
                                 }
                             }
-                        } else {
-                            if let Some(r) = bounds.range(z) {
-                                fallback_rows = fallback_rows.union(&RowSet::from_range(r));
-                            }
+                        } else if let Some(r) = bounds.range(z) {
+                            fallback_rows = fallback_rows.union(&RowSet::from_range(r));
                         }
                     }
 
@@ -418,6 +704,30 @@ impl Worker {
                     });
                     return;
                 }
+
+                // 4. Partial-zone pruning: push a `Lease` sliced strictly to surviving zone ranges!
+                if nzones > 0 && zone_live.iter().any(|&b| !b) {
+                    let mut surviving = Vec::new();
+                    for (z, &is_live) in zone_live.iter().enumerate() {
+                        if is_live && let Some(r) = bounds.range(z) {
+                            surviving.push(r);
+                        }
+                    }
+                    let live_rs = RowSet::from_ranges(surviving);
+                    if live_rs.is_empty() {
+                        if let Some(ref ob) = self.order_buffer {
+                            drop(ob.guard(scout.row_range));
+                        }
+                        return;
+                    }
+                    self.frontier.push_lease(Lease {
+                        row_range: scout.row_range,
+                        live_rows: live_rs,
+                        plan: Arc::clone(data),
+                    });
+                    return;
+                }
+
                 self.frontier.push_scout(Scout {
                     row_range: scout.row_range,
                     plan: Arc::clone(data),
@@ -508,7 +818,8 @@ impl Worker {
     ) -> VortexResult<bool> {
         let codes_arr = self.decode_plan(codes_plan, active_rows, bufs)?;
         let len = codes_arr.len();
-        let val_bools = BoolArray::new(val_mask.to_bit_buffer(), Validity::NonNullable).into_array();
+        let val_bools =
+            BoolArray::new(val_mask.to_bit_buffer(), Validity::NonNullable).into_array();
         let row_bools = DictArray::try_new(codes_arr.clone(), val_bools)?.into_array();
         let mask = row_bools
             .execute::<BoolArray>(&mut self.exec_ctx)?
@@ -545,15 +856,35 @@ impl Worker {
     }
 
     fn start_lease(&mut self, lease: Lease) -> VortexResult<Progress> {
+        if self.is_past_limit_cutoff(lease.row_range.start) {
+            self.telemetry.mark_cancelled_early();
+            if let Some(ref ob) = self.order_buffer {
+                drop(ob.guard(lease.row_range));
+            }
+            self.stats.yields += 1;
+            return Ok(Progress::Yield);
+        }
         self.col_cache.clear();
         if let Some(ref ob) = self.order_buffer {
             self.span_guard = Some(ob.guard(lease.row_range.clone()));
         }
-        // Late materialization: if blueprint has conjuncts and plan is Struct or Dict,
-        // evaluate filter columns (and Dict values pushdown) before projection-only columns.
-        if !self.blueprint.conjuncts.is_empty()
-            && (matches!(lease.plan.as_ref(), Plan::Struct { .. })
-                || Self::peel_dict_plan(&lease.plan).is_some())
+        self.refresh_dynamic_snapshot();
+        if self
+            .cached_dyn_snap
+            .as_ref()
+            .is_some_and(|s| s.is_always_false())
+        {
+            let _ = self.span_guard.take();
+            self.stats.yields += 1;
+            return Ok(Progress::Yield);
+        }
+        // Late materialization: if blueprint has conjuncts (or runtime DynamicFilter is active)
+        // and plan is Struct, Dict, or single-column Leaf, evaluate filter columns before projection.
+        let can_filter_plan = matches!(lease.plan.as_ref(), Plan::Struct { .. })
+            || Self::peel_dict_plan(&lease.plan).is_some()
+            || (self.has_active_dynamic_cols() && matches!(lease.plan.as_ref(), Plan::Leaf(_)));
+        if (!self.blueprint.conjuncts.is_empty() || self.has_active_dynamic_cols())
+            && can_filter_plan
         {
             return self.start_filter_then_project(lease);
         }
@@ -599,14 +930,16 @@ impl Worker {
     }
 
     fn start_filter_then_project(&mut self, lease: Lease) -> VortexResult<Progress> {
-        let order = self.ewma.ordered_conjuncts(self.blueprint.conjuncts.len(), 0);
+        let order = self
+            .ewma
+            .ordered_conjuncts(self.blueprint.conjuncts.len(), 0);
         let active_rows = lease.live_rows.clone();
         self.advance_filter_step(lease, order, 0, active_rows, &ReadBuffers::empty())
     }
 
     fn advance_filter_step(
         &mut self,
-        mut lease: Lease,
+        lease: Lease,
         order: Vec<usize>,
         mut step: usize,
         mut active_rows: RowSet,
@@ -634,7 +967,8 @@ impl Worker {
                     && self.col_cache.get(target_col, &active_rows).is_none()
                     && filter_fields.len() == 1
                     && filter_fields[0].0 == target_col
-                    && let Some((codes_plan, values_plan)) = Self::peel_dict_plan(&filter_fields[0].1)
+                    && let Some((codes_plan, values_plan)) =
+                        Self::peel_dict_plan(&filter_fields[0].1)
                 {
                     let codes_plan = Arc::clone(codes_plan);
                     let values_plan = Arc::clone(values_plan);
@@ -736,6 +1070,93 @@ impl Worker {
             step += 1;
         }
 
+        self.refresh_dynamic_snapshot();
+        self.advance_dynamic_filter_step(lease, 0, active_rows, bufs)
+    }
+
+    fn advance_dynamic_filter_step(
+        &mut self,
+        mut lease: Lease,
+        mut dyn_step: usize,
+        mut active_rows: RowSet,
+        bufs: &ReadBuffers,
+    ) -> VortexResult<Progress> {
+        let decode_cols = self
+            .blueprint
+            .masks
+            .project_and_agg_cols(&self.blueprint.aggregates);
+
+        if let Some(snap) = self.cached_dyn_snap.clone()
+            && !snap.is_empty()
+        {
+            if snap.is_always_false() {
+                let _ = self.span_guard.take();
+                self.stats.yields += 1;
+                return Ok(Progress::Yield);
+            }
+            let dyn_cols = snap.columns();
+            while dyn_step < dyn_cols.len() {
+                let (col_id, ref col_filter) = dyn_cols[dyn_step];
+                let field_plan_opt: Option<Arc<Plan>> = match lease.plan.as_ref() {
+                    Plan::Struct { fields, .. } => fields
+                        .fields(&ColMask::from_indices(vec![col_id]))?
+                        .into_iter()
+                        .next()
+                        .map(|(_, p)| p),
+                    _ if col_id == FieldId(0) => Some(Arc::clone(&lease.plan)),
+                    _ => None,
+                };
+                if let Some(child_plan) = field_plan_opt {
+                    if self.col_cache.get(col_id, &active_rows).is_none() {
+                        let mut reqs = Vec::new();
+                        self.collect_reads(&child_plan, &active_rows, &mut reqs)?;
+                        let missing: Vec<_> = reqs
+                            .into_iter()
+                            .filter(|r| bufs.get(&r.target).is_none())
+                            .collect();
+                        if !missing.is_empty() {
+                            return self.submit_io(
+                                lease,
+                                LeasePhase::DynamicFilter {
+                                    dyn_step,
+                                    active_rows,
+                                },
+                                missing,
+                                bufs.clone(),
+                            );
+                        }
+                    }
+                    let arr = if let Some(cached) = self.col_cache.get(col_id, &active_rows) {
+                        cached.clone()
+                    } else {
+                        let decoded = self.decode_plan(&child_plan, &active_rows, bufs)?;
+                        self.col_cache
+                            .insert(col_id, active_rows.clone(), decoded.clone());
+                        decoded
+                    };
+                    let len = usize::try_from(active_rows.len()).unwrap_or(0);
+                    let mask = col_filter.eval_array(&arr, len, &mut self.exec_ctx)?;
+                    let surv = mask.true_count();
+                    if surv == 0 {
+                        let _ = self.span_guard.take();
+                        self.stats.yields += 1;
+                        return Ok(Progress::Yield);
+                    }
+                    if surv < len {
+                        active_rows = Self::narrow_active_rows(&active_rows, &mask, surv);
+                        let still_needed = decode_cols.contains(col_id)
+                            || dyn_cols[dyn_step + 1..]
+                                .iter()
+                                .any(|(next_id, _)| *next_id == col_id);
+                        if still_needed && let Ok(filtered) = arr.filter(mask) {
+                            self.col_cache.insert(col_id, active_rows.clone(), filtered);
+                        }
+                    }
+                }
+                dyn_step += 1;
+            }
+        }
+
         lease.live_rows = active_rows;
         let mut proj_reqs = Vec::new();
         self.collect_reads_masked(&lease.plan, &lease.live_rows, &decode_cols, &mut proj_reqs)?;
@@ -825,12 +1246,7 @@ impl Worker {
     }
 
     fn poll_pending_io(&mut self, pending: PendingIo, dt: u64) -> VortexResult<Progress> {
-        let was_just_submitted = std::mem::take(&mut self.io_just_submitted);
-        if was_just_submitted {
-            self.stats.cpu_work_ns = self.stats.cpu_work_ns.saturating_add(dt);
-        } else {
-            self.stats.io_blocked_ns = self.stats.io_blocked_ns.saturating_add(dt);
-        }
+        self.stats.io_blocked_ns = self.stats.io_blocked_ns.saturating_add(dt);
         match pending.batch.poll() {
             ReadBatchStep::Ready(results) => {
                 let handles = results.map_err(|e| vortex_error::vortex_err!("{e}"))?;
@@ -889,6 +1305,15 @@ impl Worker {
                         }
                         self.advance_filter_step(pending.lease, order, step + 1, active_rows, &bufs)
                     }
+                    LeasePhase::DynamicFilter {
+                        dyn_step,
+                        active_rows,
+                    } => self.advance_dynamic_filter_step(
+                        pending.lease,
+                        dyn_step,
+                        active_rows,
+                        &bufs,
+                    ),
                     LeasePhase::Project => self.decode_lease(&pending.lease, &bufs),
                 }
             }
@@ -951,7 +1376,7 @@ impl Worker {
                 }
                 Ok(())
             }
-            _ if Self::peel_dict_plan(plan).is_some()
+            _ if (Self::peel_dict_plan(plan).is_some() || matches!(plan, Plan::Leaf(_)))
                 && self.col_cache.get(FieldId(0), rows).is_some() =>
             {
                 Ok(())
@@ -1008,8 +1433,12 @@ impl Worker {
     fn has_struct_projection(plan: &Plan) -> bool {
         match plan {
             Plan::Struct { .. } => true,
-            Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => Self::has_struct_projection(data),
-            Plan::Concat { children, .. } => children.first().is_some_and(|c| Self::has_struct_projection(c)),
+            Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => {
+                Self::has_struct_projection(data)
+            }
+            Plan::Concat { children, .. } => children
+                .first()
+                .is_some_and(|c| Self::has_struct_projection(c)),
             _ => false,
         }
     }
@@ -1032,7 +1461,8 @@ impl Worker {
                 lease.row_range.start,
             )?;
         }
-        let arr = if Self::peel_dict_plan(&lease.plan).is_some()
+        let arr = if (Self::peel_dict_plan(&lease.plan).is_some()
+            || matches!(lease.plan.as_ref(), Plan::Leaf(_)))
             && let Some(cached) = self.col_cache.get(FieldId(0), &lease.live_rows)
         {
             cached.clone()
@@ -1048,14 +1478,12 @@ impl Worker {
             )?;
         }
         let n = u64::try_from(arr.len()).unwrap_or(u64::MAX);
-        self.stats.batches_emitted += 1;
-        self.stats.rows_emitted = self.stats.rows_emitted.saturating_add(n);
         if let Some(ref ob) = self.order_buffer {
             let guard = self
                 .span_guard
                 .take()
                 .unwrap_or_else(|| ob.guard(lease.row_range.clone()));
-            guard.emit_batch(n, arr.clone(), 0);
+            guard.emit_batch(n, arr, 0);
             match ob.pop_next() {
                 OrderedStep::Batch {
                     payload,
@@ -1076,7 +1504,40 @@ impl Worker {
                     }
                     return Ok(Progress::Blocked(waiter));
                 }
-                OrderedStep::Done => return Ok(Progress::Done),
+                OrderedStep::Done => return Ok(self.abort_early()),
+            }
+        }
+        if let Some(ref rem) = self.unordered_remaining {
+            let mut cur = rem.load(Ordering::Acquire);
+            let claimed = loop {
+                if cur == 0 {
+                    break 0;
+                }
+                let take = cur.min(n);
+                match rem.compare_exchange_weak(
+                    cur,
+                    cur - take,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break take,
+                    Err(actual) => cur = actual,
+                }
+            };
+            if claimed == 0 {
+                return Ok(self.abort_early());
+            }
+            if claimed < n {
+                if !self.frontier.is_exhausted()
+                    || self
+                        .local_run
+                        .as_ref()
+                        .is_some_and(|r| r.cursor.remaining() > 0)
+                {
+                    self.telemetry.mark_cancelled_early();
+                }
+                let take_usize = usize::try_from(claimed).unwrap_or(arr.len());
+                return Ok(Progress::Batch(arr.slice(0..take_usize)?));
             }
         }
         Ok(Progress::Batch(arr))
@@ -1143,7 +1604,9 @@ impl Worker {
             Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => {
                 self.decode_plan_with_cols(data, rows, bufs, project_cols)
             }
-            Plan::Concat { children, dtype, .. } => {
+            Plan::Concat {
+                children, dtype, ..
+            } => {
                 if children.len() == 1 {
                     return self.decode_plan_with_cols(&children[0], rows, bufs, project_cols);
                 }
@@ -1184,7 +1647,9 @@ impl Worker {
                 match fut.as_mut().poll(&mut cx) {
                     Poll::Ready(res) => res,
                     Poll::Pending => {
-                        vortex_error::vortex_bail!("NestedNode::execute yielded Pending in decode_plan")
+                        vortex_error::vortex_bail!(
+                            "NestedNode::execute yielded Pending in decode_plan"
+                        )
                     }
                 }
             }
@@ -1265,12 +1730,7 @@ impl Worker {
                 let mask = arr.validity()?.execute_mask(len, ctx)?;
                 Ok(BoolArray::new(mask.to_bit_buffer(), Validity::NonNullable).into_array())
             }
-            PredicateExpr::Compare {
-                op,
-                mode,
-                col,
-                lit,
-            } => {
+            PredicateExpr::Compare { op, mode, col, lit } => {
                 let arr = cols
                     .iter()
                     .find(|(id, _)| id == col)
@@ -1371,12 +1831,16 @@ impl Worker {
             };
             finder.find(slice).is_some()
         });
-        Ok(BoolArray::new(vortex_buffer::BitBuffer::from_iter(flags), arr.validity()?).into_array())
+        Ok(
+            BoolArray::new(vortex_buffer::BitBuffer::from_iter(flags), arr.validity()?)
+                .into_array(),
+        )
     }
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
+        self.flush_telemetry();
         let _ = self.span_guard.take();
         let _ = self.pending_io.take();
     }

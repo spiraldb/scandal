@@ -90,7 +90,10 @@ fn assemble_struct_validity(
             RowRecipe::Single {
                 stream_idx,
                 win_pos,
-            } => match stream_struct_valid.get(*stream_idx).and_then(Option::as_ref) {
+            } => match stream_struct_valid
+                .get(*stream_idx)
+                .and_then(Option::as_ref)
+            {
                 Some(b) => b.to_bit_buffer().value(*win_pos),
                 None => true,
             },
@@ -124,9 +127,11 @@ fn assemble_column(
         DType::Primitive(ptype, nullability) => {
             let nullable = matches!(nullability, Nullability::Nullable);
             match ptype {
-                PType::I8 => assemble_prim::<i8>(per_stream, recipes, nullable, mode, ctx, |a, b| {
-                    a.wrapping_add(b)
-                }),
+                PType::I8 => {
+                    assemble_prim::<i8>(per_stream, recipes, nullable, mode, ctx, |a, b| {
+                        a.wrapping_add(b)
+                    })
+                }
                 PType::I16 => {
                     assemble_prim::<i16>(per_stream, recipes, nullable, mode, ctx, |a, b| {
                         a.wrapping_add(b)
@@ -142,9 +147,11 @@ fn assemble_column(
                         a.wrapping_add(b)
                     })
                 }
-                PType::U8 => assemble_prim::<u8>(per_stream, recipes, nullable, mode, ctx, |a, b| {
-                    a.wrapping_add(b)
-                }),
+                PType::U8 => {
+                    assemble_prim::<u8>(per_stream, recipes, nullable, mode, ctx, |a, b| {
+                        a.wrapping_add(b)
+                    })
+                }
                 PType::U16 => {
                     assemble_prim::<u16>(per_stream, recipes, nullable, mode, ctx, |a, b| {
                         a.wrapping_add(b)
@@ -169,9 +176,12 @@ fn assemble_column(
                 other => vortex_bail!("Unsupported Merge primitive PType {other}"),
             }
         }
-        DType::Bool(nullability) => {
-            assemble_bool(per_stream, recipes, matches!(nullability, Nullability::Nullable), ctx)
-        }
+        DType::Bool(nullability) => assemble_bool(
+            per_stream,
+            recipes,
+            matches!(nullability, Nullability::Nullable),
+            ctx,
+        ),
         DType::Utf8(_) | DType::Binary(_) => assemble_varbin(dtype, per_stream, recipes, ctx),
         other => vortex_bail!("Unsupported Merge column DType {other}"),
     }

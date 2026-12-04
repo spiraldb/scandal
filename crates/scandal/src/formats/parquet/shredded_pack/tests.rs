@@ -26,7 +26,9 @@ use crate::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use crate::plan::{ColMask, FieldId, Plan, RowSet, RowSpace};
 use crate::scan::{OrderMode, Progress, Scan};
 
-fn parse_meta_with_index(file_bytes: &Bytes) -> VortexResult<Arc<parquet::file::metadata::ParquetMetaData>> {
+fn parse_meta_with_index(
+    file_bytes: &Bytes,
+) -> VortexResult<Arc<parquet::file::metadata::ParquetMetaData>> {
     let len = u64::try_from(file_bytes.len()).unwrap_or(0);
     let mut dec = ParquetMetaDataPushDecoder::try_new(len)
         .map_err(pq_err)?
@@ -117,7 +119,9 @@ fn differential_2level_nested_lists_nulls_empty_v1_and_v2_and_nullable_fsl() -> 
                         inner.append(false); // null inner list
                         inner.values().append_value(i32::try_from(r).unwrap_or(0));
                         inner.values().append_null();
-                        inner.values().append_value(i32::try_from(r + 1).unwrap_or(0));
+                        inner
+                            .values()
+                            .append_value(i32::try_from(r + 1).unwrap_or(0));
                         inner.append(true);
                         outer_builder.append(true);
                     }
@@ -201,7 +205,9 @@ fn differential_2level_nested_lists_nulls_empty_v1_and_v2_and_nullable_fsl() -> 
             let target_struct_field = Field::new_struct("root", schema.fields().clone(), false);
             let mut arrow_out = Vec::with_capacity(vx_batches.len());
             for b in vx_batches {
-                let arr = b.into_array().execute_arrow(Some(&target_struct_field), &mut ctx)?;
+                let arr = b
+                    .into_array()
+                    .execute_arrow(Some(&target_struct_field), &mut ctx)?;
                 let st = arr
                     .as_any()
                     .downcast_ref::<ArrowStructArray>()
@@ -292,26 +298,30 @@ fn s3_parquet_16_level_nullable_structs_with_required_leaf_and_fast_1level_list(
     let target_struct_field = Field::new_struct("root", schema.fields().clone(), false);
     let mut arrow_out = Vec::with_capacity(vx_batches.len());
     for b in vx_batches {
-        let arr = b.into_array().execute_arrow(Some(&target_struct_field), &mut ctx)?;
+        let arr = b
+            .into_array()
+            .execute_arrow(Some(&target_struct_field), &mut ctx)?;
         let st = arr
             .as_any()
             .downcast_ref::<ArrowStructArray>()
             .ok_or_else(|| vortex_err!("Expected StructArray"))?;
         arrow_out.push(RecordBatch::from(st.clone()));
     }
-    let got =
-        arrow_select::concat::concat_batches(&schema, &arrow_out).map_err(|e| vortex_err!("{e}"))?;
+    let got = arrow_select::concat::concat_batches(&schema, &arrow_out)
+        .map_err(|e| vortex_err!("{e}"))?;
 
-    let oracle_batches: Vec<RecordBatch> =
-        ParquetRecordBatchReaderBuilder::try_new(file_bytes)
-            .map_err(pq_err)?
-            .build()
-            .map_err(pq_err)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| vortex_err!("{e}"))?;
+    let oracle_batches: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new(file_bytes)
+        .map_err(pq_err)?
+        .build()
+        .map_err(pq_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| vortex_err!("{e}"))?;
     let oracle = arrow_select::concat::concat_batches(&schema, &oracle_batches)
         .map_err(|e| vortex_err!("{e}"))?;
-    assert_eq!(got, oracle, "16-level nullable Parquet Struct + fast 2-bit List<Int32> mismatch!");
+    assert_eq!(
+        got, oracle,
+        "16-level nullable Parquet Struct + fast 2-bit List<Int32> mismatch!"
+    );
     let _ = RowSet::from_range(0..1);
     Ok(())
 }
@@ -358,8 +368,14 @@ fn zero_io_parquet_footer_pushdown_count_min_max() -> VortexResult<()> {
         RowSpace::Dense,
     ));
     let (batches, aggs, leaf_gets) = scan_parquet_bytes(&file_bytes, false, bp)?;
-    assert!(batches.is_empty(), "Pure aggregate scan must emit 0 data batches");
-    assert_eq!(leaf_gets, 0, "0-I/O footer aggregate must issue ZERO leaf reads!");
+    assert!(
+        batches.is_empty(),
+        "Pure aggregate scan must emit 0 data batches"
+    );
+    assert_eq!(
+        leaf_gets, 0,
+        "0-I/O footer aggregate must issue ZERO leaf reads!"
+    );
     assert_eq!(
         aggs,
         vec![

@@ -120,7 +120,10 @@ mod tests {
             col: FieldId(0),
             lit: Scalar::from(5_i64),
         };
-        let or_lit = PredicateExpr::Or(Box::new(PredicateExpr::Literal(true)), Box::new(cmp.clone()));
+        let or_lit = PredicateExpr::Or(
+            Box::new(PredicateExpr::Literal(true)),
+            Box::new(cmp.clone()),
+        );
         assert_eq!(
             DictPushdownCompiler::check(&or_lit),
             DictPushdownEligibility::Ineligible(IneligibleReason::NotNullStrict)

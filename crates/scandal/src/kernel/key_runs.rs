@@ -26,7 +26,10 @@ enum EncoderState<K> {
     /// Fresh stream prior to any key arrival.
     Empty,
     /// Actively accumulating runs; `trailing` holds the open run at the end of the latest batch.
-    Holding { trailing: KeyRun<K>, next_ordinal: u64 },
+    Holding {
+        trailing: KeyRun<K>,
+        next_ordinal: u64,
+    },
     /// Stream has been finalized via `finish()`; no further `push_batch` calls are permitted.
     Finished { total_ordinals: u64 },
 }
@@ -79,14 +82,18 @@ impl<K> KeyRunEncoder<K> {
 }
 
 impl<K: Clone> KeyRunEncoder<K> {
-
     /// Pushes a sorted batch of keys ordered by `cmp`, appending completed runs to `out` and
     /// holding back the final run of the batch until the next batch or `finish()`.
     ///
     /// # Errors
     /// Returns an error if called after `finish()` or if `batch` violates monotonic `cmp` order
     /// (either internally or relative to the held trailing key from the previous batch).
-    pub fn push_batch<F>(&mut self, batch: &[K], mut cmp: F, out: &mut Vec<KeyRun<K>>) -> VortexResult<()>
+    pub fn push_batch<F>(
+        &mut self,
+        batch: &[K],
+        mut cmp: F,
+        out: &mut Vec<KeyRun<K>>,
+    ) -> VortexResult<()>
     where
         F: FnMut(&K, &K) -> Ordering,
     {
@@ -97,44 +104,51 @@ impl<K: Clone> KeyRunEncoder<K> {
             return Ok(());
         };
 
-        let (mut current, mut next_ordinal) = match std::mem::replace(&mut self.state, EncoderState::Empty) {
-            EncoderState::Empty => (
-                KeyRun {
-                    key: first.clone(),
-                    probe_start: 0,
-                    probe_count: 1,
-                },
-                1u64,
-            ),
-            EncoderState::Holding { mut trailing, next_ordinal } => {
-                match cmp(&trailing.key, first) {
-                    Ordering::Equal => {
-                        trailing.probe_count += 1;
-                        (trailing, next_ordinal + 1)
-                    }
-                    Ordering::Less => {
-                        out.push(trailing);
-                        (
-                            KeyRun {
-                                key: first.clone(),
-                                probe_start: next_ordinal,
-                                probe_count: 1,
-                            },
-                            next_ordinal + 1,
-                        )
-                    }
-                    Ordering::Greater => {
-                        // Restore state before returning error.
-                        self.state = EncoderState::Holding { trailing, next_ordinal };
-                        vortex_bail!("Unsorted key across batch boundary in KeyRunEncoder");
+        let (mut current, mut next_ordinal) =
+            match std::mem::replace(&mut self.state, EncoderState::Empty) {
+                EncoderState::Empty => (
+                    KeyRun {
+                        key: first.clone(),
+                        probe_start: 0,
+                        probe_count: 1,
+                    },
+                    1u64,
+                ),
+                EncoderState::Holding {
+                    mut trailing,
+                    next_ordinal,
+                } => {
+                    match cmp(&trailing.key, first) {
+                        Ordering::Equal => {
+                            trailing.probe_count += 1;
+                            (trailing, next_ordinal + 1)
+                        }
+                        Ordering::Less => {
+                            out.push(trailing);
+                            (
+                                KeyRun {
+                                    key: first.clone(),
+                                    probe_start: next_ordinal,
+                                    probe_count: 1,
+                                },
+                                next_ordinal + 1,
+                            )
+                        }
+                        Ordering::Greater => {
+                            // Restore state before returning error.
+                            self.state = EncoderState::Holding {
+                                trailing,
+                                next_ordinal,
+                            };
+                            vortex_bail!("Unsorted key across batch boundary in KeyRunEncoder");
+                        }
                     }
                 }
-            }
-            EncoderState::Finished { total_ordinals } => {
-                self.state = EncoderState::Finished { total_ordinals };
-                vortex_bail!("KeyRunEncoder::push_batch called after finish()");
-            }
-        };
+                EncoderState::Finished { total_ordinals } => {
+                    self.state = EncoderState::Finished { total_ordinals };
+                    vortex_bail!("KeyRunEncoder::push_batch called after finish()");
+                }
+            };
 
         for item in rest {
             match cmp(&current.key, item) {
@@ -175,7 +189,10 @@ impl<K: Clone> KeyRunEncoder<K> {
                 self.state = EncoderState::Finished { total_ordinals: 0 };
                 None
             }
-            EncoderState::Holding { trailing, next_ordinal } => {
+            EncoderState::Holding {
+                trailing,
+                next_ordinal,
+            } => {
                 self.state = EncoderState::Finished {
                     total_ordinals: next_ordinal,
                 };

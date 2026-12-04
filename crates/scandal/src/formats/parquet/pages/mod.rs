@@ -69,13 +69,14 @@ impl ParquetPageDecoder {
             },
             DType::Decimal(..) => matches!(
                 phys,
-                PhysicalType::INT32
-                    | PhysicalType::INT64
-                    | PhysicalType::FIXED_LEN_BYTE_ARRAY
+                PhysicalType::INT32 | PhysicalType::INT64 | PhysicalType::FIXED_LEN_BYTE_ARRAY
             ),
             DType::Utf8(_) => phys == PhysicalType::BYTE_ARRAY,
             DType::Binary(_) => {
-                matches!(phys, PhysicalType::BYTE_ARRAY | PhysicalType::FIXED_LEN_BYTE_ARRAY)
+                matches!(
+                    phys,
+                    PhysicalType::BYTE_ARRAY | PhysicalType::FIXED_LEN_BYTE_ARRAY
+                )
             }
             DType::Extension(ext) => {
                 if phys == PhysicalType::INT96 {

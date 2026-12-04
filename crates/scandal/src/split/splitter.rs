@@ -15,9 +15,7 @@ use vortex_error::VortexResult;
 use crate::compile::Blueprint;
 use crate::io::{IoLimits, IoScheduler};
 use crate::kernel::RowSet;
-use crate::plan::{
-    ColMask, DeleteSource, LazyNode, Plan, SeekGranularity, Summary, SummaryQuery,
-};
+use crate::plan::{ColMask, DeleteSource, LazyNode, Plan, SeekGranularity, Summary, SummaryQuery};
 use crate::sync::{WaitQueue, Waiter};
 
 use super::descriptor::{PrefetchedMetaStore, SplitDescriptor};
@@ -130,12 +128,8 @@ enum FrontierSlot {
 }
 
 enum SplitterPhase {
-    Pending {
-        root_plan: Arc<Plan>,
-    },
-    Expanding {
-        slots: Vec<FrontierSlot>,
-    },
+    Pending { root_plan: Arc<Plan> },
+    Expanding { slots: Vec<FrontierSlot> },
     Done,
 }
 
@@ -321,9 +315,12 @@ impl Splitter {
                     FrontierSlot::ExpandingLazy { seg, mut task } => match task.poll(&mut cx) {
                         Poll::Ready(Ok(expanded)) => {
                             made_progress = true;
-                            if let Some(new_seg) =
-                                Self::finish_lazy_segment(seg, expanded, &self.scheduler, &mut self.stats)
-                            {
+                            if let Some(new_seg) = Self::finish_lazy_segment(
+                                seg,
+                                expanded,
+                                &self.scheduler,
+                                &mut self.stats,
+                            ) {
                                 next_slots.push(FrontierSlot::Unresolved(new_seg));
                             }
                         }
@@ -396,7 +393,10 @@ impl Splitter {
                 }
                 return Ok(SplitProgress::Blocked(waiter));
             }
-            if slots.iter().any(|s| matches!(s, FrontierSlot::Unresolved(_))) {
+            if slots
+                .iter()
+                .any(|s| matches!(s, FrontierSlot::Unresolved(_)))
+            {
                 continue;
             }
 
@@ -517,11 +517,14 @@ impl Splitter {
                 let plan_ref = Arc::clone(&seg.plan);
                 match plan_ref.as_ref() {
                     Plan::Lazy(lazy) => {
-                        if matches!(lazy.summarize(&SummaryQuery::default()), Summary::ExactCount(0))
-                        {
+                        if matches!(
+                            lazy.summarize(&SummaryQuery::default()),
+                            Summary::ExactCount(0)
+                        ) {
                             changed = true;
                             stats.segments_pruned += 1;
-                            stats.pruned_rows = stats.pruned_rows.saturating_add(seg.estimated_rows);
+                            stats.pruned_rows =
+                                stats.pruned_rows.saturating_add(seg.estimated_rows);
                             continue;
                         }
                         if can_stop_lazy && seg.pending_deletes.is_none() {
@@ -543,12 +546,9 @@ impl Splitter {
                     Plan::Deleted { data, deletes } => {
                         changed = true;
                         if let Some(init_mask) = deletes.initial_mask() {
-                            if let Some(ready) = Self::apply_delete_mask(
-                                seg,
-                                Arc::clone(data),
-                                init_mask,
-                                stats,
-                            ) {
+                            if let Some(ready) =
+                                Self::apply_delete_mask(seg, Arc::clone(data), init_mask, stats)
+                            {
                                 next.push(FrontierSlot::Unresolved(ready));
                             }
                         } else {
@@ -580,7 +580,12 @@ impl Splitter {
                             && !Self::contains_unresolved_inner(data, false, !can_stop_lazy)
                         {
                             // Preserve outer `Plan::Zoned` for 0-I/O aggregate pushdown when whole!
-                            Self::finalize_or_fetch_deletes(seg, scheduler, &mut next, &mut changed);
+                            Self::finalize_or_fetch_deletes(
+                                seg,
+                                scheduler,
+                                &mut next,
+                                &mut changed,
+                            );
                         } else if Self::should_descend_concat(
                             data,
                             slots.len() + next.len(),
@@ -594,7 +599,12 @@ impl Splitter {
                             seg.plan = Arc::clone(data);
                             next.push(FrontierSlot::Unresolved(seg));
                         } else {
-                            Self::finalize_or_fetch_deletes(seg, scheduler, &mut next, &mut changed);
+                            Self::finalize_or_fetch_deletes(
+                                seg,
+                                scheduler,
+                                &mut next,
+                                &mut changed,
+                            );
                         }
                     }
                     Plan::Concat { children, .. } => {
@@ -616,15 +626,19 @@ impl Splitter {
                         {
                             changed = true;
                             let inner_plan = Arc::clone(&seg.plan);
-                            Self::finalize_or_fetch_deletes_plan(seg, inner_plan, scheduler, &mut next);
+                            Self::finalize_or_fetch_deletes_plan(
+                                seg, inner_plan, scheduler, &mut next,
+                            );
                         } else {
-                            Self::finalize_or_fetch_deletes(seg, scheduler, &mut next, &mut changed);
+                            Self::finalize_or_fetch_deletes(
+                                seg,
+                                scheduler,
+                                &mut next,
+                                &mut changed,
+                            );
                         }
                     }
-                    Plan::Struct { .. }
-                    | Plan::Leaf(_)
-                    | Plan::Dict { .. }
-                    | Plan::Nested(_) => {
+                    Plan::Struct { .. } | Plan::Leaf(_) | Plan::Dict { .. } | Plan::Nested(_) => {
                         Self::finalize_or_fetch_deletes(seg, scheduler, &mut next, &mut changed);
                     }
                 }
@@ -663,12 +677,9 @@ impl Splitter {
             return;
         };
         let surviving = RowSet::from_range(0..data.row_count());
-        let task = PinnedNodeFuture::new(
-            del_src,
-            surviving,
-            scheduler,
-            |ds, surv, io_cx| ds.fetch_deleted(surv, io_cx),
-        );
+        let task = PinnedNodeFuture::new(del_src, surviving, scheduler, |ds, surv, io_cx| {
+            ds.fetch_deleted(surv, io_cx)
+        });
         next.push(FrontierSlot::FetchingDeletes { seg, data, task });
     }
 
@@ -737,12 +748,21 @@ impl Splitter {
             let child_deleted = parent
                 .deleted
                 .as_ref()
-                .map(|d| WindowedPlan::slice_row_set(d, &((s_off - parent.source_range.start)..(s_off - parent.source_range.start + c_rows))))
+                .map(|d| {
+                    WindowedPlan::slice_row_set(
+                        d,
+                        &((s_off - parent.source_range.start)
+                            ..(s_off - parent.source_range.start + c_rows)),
+                    )
+                })
                 .filter(|d| !d.is_empty());
             let est = c_rows.saturating_sub(child_deleted.as_ref().map_or(0, RowSet::len));
             if est > 0 {
                 out.push(FrontierSlot::Unresolved(PlanSegment {
-                    global_range: g_off..g_end.max(g_off.saturating_add(1)).min(parent.global_range.end),
+                    global_range: g_off
+                        ..g_end
+                            .max(g_off.saturating_add(1))
+                            .min(parent.global_range.end),
                     source_range: child_src_range,
                     source_id: child_src,
                     plan: Arc::clone(child),
@@ -817,7 +837,11 @@ impl Splitter {
         for r in runs {
             let r_len = r.end - r.start;
             let g_lo = seg.global_range.start.saturating_add(r.start);
-            let g_hi = seg.global_range.start.saturating_add(r.end).min(seg.global_range.end);
+            let g_hi = seg
+                .global_range
+                .start
+                .saturating_add(r.end)
+                .min(seg.global_range.end);
             let s_lo = seg.source_range.start.saturating_add(r.start);
             let s_hi = s_lo.saturating_add(r_len);
             let sliced_plan = WindowedPlan::slice(&data, r.clone());
@@ -1017,7 +1041,8 @@ impl Splitter {
             .filter(|d| !d.is_empty());
 
         let left_est = cut.saturating_sub(left_del.as_ref().map_or(0, RowSet::len));
-        let right_est = (total_phys - cut).saturating_sub(right_del.as_ref().map_or(0, RowSet::len));
+        let right_est =
+            (total_phys - cut).saturating_sub(right_del.as_ref().map_or(0, RowSet::len));
 
         let g_mid = seg
             .global_range
@@ -1088,7 +1113,7 @@ impl Splitter {
                 .map_or(vortex_array::dtype::DType::Null, |p| WindowedPlan::dtype(p));
             let row_space = children
                 .first()
-                .map_or( crate::plan::RowSpace::Dense, |p| WindowedPlan::row_space(p));
+                .map_or(crate::plan::RowSpace::Dense, |p| WindowedPlan::row_space(p));
             let total_rows: u64 = children.iter().map(|c| c.row_count()).sum();
             Arc::new(Plan::Concat {
                 row_count: total_rows,

@@ -41,7 +41,9 @@ use vortex_session::VortexSession;
 
 use scandal::compile::Blueprint;
 use scandal::formats::vortex::VortexPlanBuilder;
-use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, ReadResult};
+use scandal::io::{
+    ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, ReadResult,
+};
 use scandal::kernel::{NullsOrder, SortDirection, SortOrder, ZoneKeySpan};
 use scandal::plan::{ColMask, FieldId, IoCx, Plan, RowSpace};
 use scandal::scan::{OrderMode, Progress, Scan};
@@ -115,7 +117,10 @@ fn pump_scheduler_counted(scheduler: &IoScheduler, file_bytes: &ByteBuffer) -> P
                 let e = s.saturating_add(usize::try_from(len).unwrap_or(0));
                 if e <= file_bytes.len() {
                     let sliced = file_bytes.slice(s..e).aligned(alignment);
-                    Ok(ReadResult::new(BufferHandle::new_host(sliced), Some(total_len)))
+                    Ok(ReadResult::new(
+                        BufferHandle::new_host(sliced),
+                        Some(total_len),
+                    ))
                 } else {
                     Err(Arc::new(vortex_err!("range {s}..{e} out of bounds")))
                 }
@@ -124,8 +129,13 @@ fn pump_scheduler_counted(scheduler: &IoScheduler, file_bytes: &ByteBuffer) -> P
                 let take = usize::try_from(len).unwrap_or(0).min(file_bytes.len());
                 stats.bytes += u64::try_from(take).unwrap_or(0);
                 let s = file_bytes.len() - take;
-                let sliced = file_bytes.slice(s..file_bytes.len()).aligned(pr.read.alignment());
-                Ok(ReadResult::new(BufferHandle::new_host(sliced), Some(total_len)))
+                let sliced = file_bytes
+                    .slice(s..file_bytes.len())
+                    .aligned(pr.read.alignment());
+                Ok(ReadResult::new(
+                    BufferHandle::new_host(sliced),
+                    Some(total_len),
+                ))
             }
         };
         scheduler.complete(pr.id, res);
@@ -148,7 +158,12 @@ fn open_vortex_uncoalesced(
     let scheduler = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
     // Direct uncoalesced spec (`coalesce: None`) + small 512 B initial tail read so data segments
     // are NOT preloaded during open, measuring exact segment GETs & bytes saved by SemiJoin!
-    let spec = ObjectSpec::new(ObjectIdentity::named("sorted.vortex"), 128, None, Some(file_size));
+    let spec = ObjectSpec::new(
+        ObjectIdentity::named("sorted.vortex"),
+        128,
+        None,
+        Some(file_size),
+    );
     let obj_id = scheduler.register(spec);
     let builder = VortexPlanBuilder::new(session.clone(), obj_id)
         .with_target_morsel_rows(target_morsel_rows)
@@ -187,7 +202,12 @@ fn measure_full_scan_io(
 ) -> VortexResult<(usize, PumpStats)> {
     let (scheduler, _obj_id, _footer, plan, mut io_stats) =
         open_vortex_uncoalesced(session, file_bytes, Some(ZONE_ROWS as u64))?;
-    let bp = Arc::new(Blueprint::compile(None, proj_cols, Vec::new(), RowSpace::Dense));
+    let bp = Arc::new(Blueprint::compile(
+        None,
+        proj_cols,
+        Vec::new(),
+        RowSpace::Dense,
+    ));
     let scan = Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::Unordered);
     let mut worker = scan.worker();
     let mut total_rows = 0usize;
@@ -247,7 +267,9 @@ fn run_semi_join_batches<K: ProbeKey>(
 fn semi_join_sorted_vortex_integers_selectivities_and_dups() -> VortexResult<()> {
     let session = make_vortex_session();
     let n_rows: usize = 16 * ZONE_ROWS; // 16 zones of 1,024 rows = 16,384 rows!
-    let keys_col: Vec<i64> = (0..n_rows as i64).map(|i| 10_000 + i * 4 + (i % 3)).collect();
+    let keys_col: Vec<i64> = (0..n_rows as i64)
+        .map(|i| 10_000 + i * 4 + (i % 3))
+        .collect();
     let payloads_col: Vec<i64> = (0..n_rows as i64).map(|i| i * 100 + 7).collect();
 
     let st = StructArray::try_new(
@@ -301,7 +323,10 @@ fn semi_join_sorted_vortex_integers_selectivities_and_dups() -> VortexResult<()>
         raw_probe_keys.sort_unstable();
 
         let chunk_sz = (raw_probe_keys.len() / 5).max(1);
-        let key_batches: Vec<Vec<i64>> = raw_probe_keys.chunks(chunk_sz).map(|c| c.to_vec()).collect();
+        let key_batches: Vec<Vec<i64>> = raw_probe_keys
+            .chunks(chunk_sz)
+            .map(|c| c.to_vec())
+            .collect();
 
         let (scheduler, obj_id, footer, plan, open_io) =
             open_vortex_uncoalesced(&session, &file_bytes, Some(ZONE_ROWS as u64))?;
@@ -317,7 +342,8 @@ fn semi_join_sorted_vortex_integers_selectivities_and_dups() -> VortexResult<()>
             Arc::clone(&scheduler),
         )?;
 
-        let (batches, probe_io, seek_hints) = run_semi_join_batches(&mut sj, &key_batches, &file_bytes)?;
+        let (batches, probe_io, seek_hints) =
+            run_semi_join_batches(&mut sj, &key_batches, &file_bytes)?;
         let total_gets = open_io.gets + probe_io.gets;
         let total_bytes = open_io.bytes + probe_io.bytes;
         let st_metrics: SemiJoinStats = sj.stats();
@@ -331,8 +357,14 @@ fn semi_join_sorted_vortex_integers_selectivities_and_dups() -> VortexResult<()>
         let mut actual_pairs: Vec<(i64, i64)> = Vec::new();
         for b in batches {
             let canon = b.execute::<StructArray>(&mut exec_ctx)?;
-            let k_arr = canon.unmasked_field(0).clone().execute::<PrimitiveArray>(&mut exec_ctx)?;
-            let p_arr = canon.unmasked_field(1).clone().execute::<PrimitiveArray>(&mut exec_ctx)?;
+            let k_arr = canon
+                .unmasked_field(0)
+                .clone()
+                .execute::<PrimitiveArray>(&mut exec_ctx)?;
+            let p_arr = canon
+                .unmasked_field(1)
+                .clone()
+                .execute::<PrimitiveArray>(&mut exec_ctx)?;
             for (&kv, &pv) in k_arr.as_slice::<i64>().iter().zip(p_arr.as_slice::<i64>()) {
                 actual_pairs.push((kv, pv));
             }
@@ -437,7 +469,10 @@ fn semi_join_sorted_vortex_alp_floats_minus_zero_and_outlier_patches() -> Vortex
     let mut matched_row_ids: Vec<i64> = Vec::new();
     for b in batches {
         let canon = b.execute::<StructArray>(&mut exec_ctx)?;
-        let ids = canon.unmasked_field(1).clone().execute::<PrimitiveArray>(&mut exec_ctx)?;
+        let ids = canon
+            .unmasked_field(1)
+            .clone()
+            .execute::<PrimitiveArray>(&mut exec_ctx)?;
         matched_row_ids.extend_from_slice(ids.as_slice::<i64>());
     }
 
@@ -567,7 +602,10 @@ fn semi_join_sorted_vortex_fsst_strings_sparse_and_dense() -> VortexResult<()> {
         let mut got_vals: Vec<i64> = Vec::new();
         for b in out_batches {
             let canon = b.execute::<StructArray>(&mut exec_ctx)?;
-            let v_arr = canon.unmasked_field(1).clone().execute::<PrimitiveArray>(&mut exec_ctx)?;
+            let v_arr = canon
+                .unmasked_field(1)
+                .clone()
+                .execute::<PrimitiveArray>(&mut exec_ctx)?;
             got_vals.extend_from_slice(v_arr.as_slice::<i64>());
         }
 
@@ -593,7 +631,10 @@ fn semi_join_sorted_vortex_fsst_strings_sparse_and_dense() -> VortexResult<()> {
             full_io.bytes,
             full_io.bytes as f64 / total_bytes as f64,
         );
-        assert_eq!(got_vals, expected_vals, "FSST string SemiJoin mismatch on {label}");
+        assert_eq!(
+            got_vals, expected_vals,
+            "FSST string SemiJoin mismatch on {label}"
+        );
         assert!(
             st_metrics.zones_skipped >= 4 && total_gets < full_io.gets,
             "FSST skip check failed at {label}: stats={st_metrics:?}, gets={total_gets} vs {}",
@@ -656,7 +697,9 @@ fn semi_join_key_ordered_overlapping_multi_file_runs() -> VortexResult<()> {
             .with_initial_read_size(512);
         let mut fut = Box::pin(async {
             let mut io_cx = IoCx::new(&scheduler, &mut sess, Some(&scope));
-            builder.open_sans_io(Some(bytes_a.len() as u64), &mut io_cx).await
+            builder
+                .open_sans_io(Some(bytes_a.len() as u64), &mut io_cx)
+                .await
         });
         loop {
             if let Some(r) = poll_fn(|cx| match fut.as_mut().poll(cx) {
@@ -679,7 +722,9 @@ fn semi_join_key_ordered_overlapping_multi_file_runs() -> VortexResult<()> {
             .with_initial_read_size(512);
         let mut fut = Box::pin(async {
             let mut io_cx = IoCx::new(&scheduler, &mut sess, Some(&scope));
-            builder.open_sans_io(Some(bytes_b.len() as u64), &mut io_cx).await
+            builder
+                .open_sans_io(Some(bytes_b.len() as u64), &mut io_cx)
+                .await
         });
         loop {
             if let Some(r) = poll_fn(|cx| match fut.as_mut().poll(cx) {
@@ -716,7 +761,10 @@ fn semi_join_key_ordered_overlapping_multi_file_runs() -> VortexResult<()> {
             ProbeProgress::Batch(arr) => {
                 let canon = arr.execute::<Canonical>(&mut exec_ctx)?.into_array();
                 let st = canon.execute::<StructArray>(&mut exec_ctx)?;
-                let ks = st.unmasked_field(0).clone().execute::<PrimitiveArray>(&mut exec_ctx)?;
+                let ks = st
+                    .unmasked_field(0)
+                    .clone()
+                    .execute::<PrimitiveArray>(&mut exec_ctx)?;
                 emitted_keys.extend_from_slice(ks.as_slice::<i64>());
             }
             ProbeProgress::Yield | ProbeProgress::NeedKeys { .. } => {}
@@ -724,7 +772,11 @@ fn semi_join_key_ordered_overlapping_multi_file_runs() -> VortexResult<()> {
                 let mut reads = Vec::new();
                 scheduler.take_reads(usize::MAX, &mut reads);
                 for pr in reads {
-                    let src_buf = if pr.object == id_a { &bytes_a } else { &bytes_b };
+                    let src_buf = if pr.object == id_a {
+                        &bytes_a
+                    } else {
+                        &bytes_b
+                    };
                     if let ByteRead::Range {
                         offset,
                         len,
@@ -808,7 +860,10 @@ fn semi_join_vortex_dict_runend_and_descending_sort_order() -> VortexResult<()> 
     let mut got_tags = Vec::new();
     for b in batches_d {
         let s = b.execute::<StructArray>(&mut exec_ctx)?;
-        let t = s.unmasked_field(1).clone().execute::<PrimitiveArray>(&mut exec_ctx)?;
+        let t = s
+            .unmasked_field(1)
+            .clone()
+            .execute::<PrimitiveArray>(&mut exec_ctx)?;
         got_tags.extend_from_slice(t.as_slice::<i64>());
     }
     let expected_tags: Vec<i64> = (5 * 64..6 * 64)
@@ -819,9 +874,11 @@ fn semi_join_vortex_dict_runend_and_descending_sort_order() -> VortexResult<()> 
 
     // 2. Descending `SortOrder` over a real Vortex file preserving `vortex.runend` segments directly!
     let desc_vals: Vec<i64> = (0..n_rows as i64).rev().map(|v| (v / 8) * 10).collect();
-    let re_arr =
-        RunEnd::encode(PrimitiveArray::from_iter(desc_vals.clone()).into_array(), &mut exec_ctx)?
-            .into_array();
+    let re_arr = RunEnd::encode(
+        PrimitiveArray::from_iter(desc_vals.clone()).into_array(),
+        &mut exec_ctx,
+    )?
+    .into_array();
     let st_desc = StructArray::try_new(
         FieldNames::from(["desc_k", "ord"]),
         vec![re_arr, PrimitiveArray::from_iter(tags.clone()).into_array()],
@@ -882,7 +939,10 @@ fn semi_join_vortex_dict_runend_and_descending_sort_order() -> VortexResult<()> 
     let mut got_desc_ords = Vec::new();
     for b in batches_r {
         let s = b.execute::<StructArray>(&mut exec_ctx)?;
-        let t = s.unmasked_field(1).clone().execute::<PrimitiveArray>(&mut exec_ctx)?;
+        let t = s
+            .unmasked_field(1)
+            .clone()
+            .execute::<PrimitiveArray>(&mut exec_ctx)?;
         got_desc_ords.extend_from_slice(t.as_slice::<i64>());
     }
     let expected_desc_ords: Vec<i64> = desc_vals
@@ -924,7 +984,10 @@ fn semi_join_vortex_dict_runend_and_descending_sort_order() -> VortexResult<()> 
     let mut got_dz_ords = Vec::new();
     for b in batches_dz {
         let s = b.execute::<StructArray>(&mut exec_ctx)?;
-        let t = s.unmasked_field(1).clone().execute::<PrimitiveArray>(&mut exec_ctx)?;
+        let t = s
+            .unmasked_field(1)
+            .clone()
+            .execute::<PrimitiveArray>(&mut exec_ctx)?;
         got_dz_ords.extend_from_slice(t.as_slice::<i64>());
     }
     assert_eq!(got_dz_ords, expected_desc_ords);

@@ -81,9 +81,7 @@ impl ConjunctEvidence {
     ) {
         let mut dead_ranges = Vec::new();
         for (idx, &is_live) in live_zones.live.iter().enumerate() {
-            if !is_live
-                && let Some(range) = bounds.range(idx)
-            {
+            if !is_live && let Some(range) = bounds.range(idx) {
                 dead_ranges.push(range);
             }
         }
@@ -98,9 +96,7 @@ impl ConjunctEvidence {
     pub fn apply_satisfy_zones(&mut self, bounds: &ZoneBounds, satisfied_zones: &ZoneMask) {
         let mut sat_ranges = Vec::new();
         for (idx, &is_sat) in satisfied_zones.live.iter().enumerate() {
-            if is_sat
-                && let Some(range) = bounds.range(idx)
-            {
+            if is_sat && let Some(range) = bounds.range(idx) {
                 sat_ranges.push(range);
             }
         }

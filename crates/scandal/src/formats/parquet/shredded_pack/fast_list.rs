@@ -17,7 +17,9 @@ use bytes::Bytes;
 use parking_lot::Mutex;
 use parquet::basic::{Encoding, Type as PhysicalType};
 use parquet::schema::types::ColumnDescPtr;
-use vortex_array::arrays::{ChunkedArray, ListArray, Primitive, PrimitiveArray};
+use vortex_array::arrays::{
+    ChunkedArray, FixedSizeListArray, ListArray, Primitive, PrimitiveArray,
+};
 use vortex_array::dtype::{DType, NativePType, Nullability, PType};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, IntoArray};
@@ -215,7 +217,12 @@ fn decode_1bit_rep_offsets_i32(
     let mut cur_offset: usize = 0;
 
     for p in pages {
-        append_1bit_rep_page_i32(&p.split.rep_bytes, p.split.num_values, &mut cur_offset, &mut offsets)?;
+        append_1bit_rep_page_i32(
+            &p.split.rep_bytes,
+            p.split.num_values,
+            &mut cur_offset,
+            &mut offsets,
+        )?;
     }
 
     let final_off = i32::try_from(cur_offset)
@@ -239,7 +246,12 @@ fn decode_1bit_rep_offsets_i64(
     let mut cur_offset: usize = 0;
 
     for p in pages {
-        append_1bit_rep_page_i64(&p.split.rep_bytes, p.split.num_values, &mut cur_offset, &mut offsets)?;
+        append_1bit_rep_page_i64(
+            &p.split.rep_bytes,
+            p.split.num_values,
+            &mut cur_offset,
+            &mut offsets,
+        )?;
     }
 
     let final_off = i64::try_from(cur_offset)
@@ -279,8 +291,7 @@ fn append_1bit_rep_page_i32(
                 // `n` consecutive single-element lists (`r == 0` on each).
                 let base = i32::try_from(*cur_offset)
                     .map_err(|e| vortex_err!("rep offset overflow: {e}"))?;
-                let n_i32 = i32::try_from(n)
-                    .map_err(|e| vortex_err!("rep run overflow: {e}"))?;
+                let n_i32 = i32::try_from(n).map_err(|e| vortex_err!("rep run overflow: {e}"))?;
                 for k in 0..n_i32 {
                     offsets.push(base + k);
                 }
@@ -410,9 +421,9 @@ fn decode_all_present_leaf_pages(
     dict: Option<&Arc<DecodedDictValues>>,
 ) -> VortexResult<ArrayRef> {
     if let DType::Primitive(ptype, nullability) = &spec.dtype {
-        let can_fuse_prim = pages
-            .iter()
-            .all(|p| is_dict_encoding(p.split.val_encoding) || p.split.val_encoding == Encoding::PLAIN);
+        let can_fuse_prim = pages.iter().all(|p| {
+            is_dict_encoding(p.split.val_encoding) || p.split.val_encoding == Encoding::PLAIN
+        });
         if can_fuse_prim {
             match (descr.physical_type(), ptype) {
                 (PhysicalType::INT32, PType::I32) => {
@@ -478,7 +489,8 @@ fn decode_all_present_leaf_pages(
     }
 
     match chunks.len() {
-        0 => {
+        0 =>
+        {
             #[allow(deprecated)]
             Ok(vortex_array::builders::builder_with_capacity(&spec.dtype, 0).finish())
         }
@@ -622,8 +634,8 @@ fn decode_dict_gather_1bit<T: Copy>(
     while !dst.is_empty() {
         let header = read_uleb_u32(&mut input)
             .ok_or_else(|| vortex_err!("Truncated 1-bit dict RLE header"))?;
-        let run = usize::try_from(header >> 1)
-            .map_err(|_| vortex_err!("1-bit dict run overflow"))?;
+        let run =
+            usize::try_from(header >> 1).map_err(|_| vortex_err!("1-bit dict run overflow"))?;
         vortex_ensure!(run > 0, "Zero-length 1-bit dict run");
 
         if (header & 1) == 0 {
@@ -631,7 +643,11 @@ fn decode_dict_gather_1bit<T: Copy>(
                 .split_first()
                 .ok_or_else(|| vortex_err!("Truncated 1-bit dict RLE value"))?;
             let code = usize::from(code_b);
-            vortex_ensure!(code < dict.len(), "1-bit dict code {code} >= {}", dict.len());
+            vortex_ensure!(
+                code < dict.len(),
+                "1-bit dict code {code} >= {}",
+                dict.len()
+            );
             input = rest;
             let n = run.min(dst.len());
             dst[..n].fill(MaybeUninit::new(dict[code]));
@@ -697,8 +713,8 @@ fn decode_dict_gather_2bit<T: Copy>(
     while !dst.is_empty() {
         let header = read_uleb_u32(&mut input)
             .ok_or_else(|| vortex_err!("Truncated 2-bit dict RLE header"))?;
-        let run = usize::try_from(header >> 1)
-            .map_err(|_| vortex_err!("2-bit dict run overflow"))?;
+        let run =
+            usize::try_from(header >> 1).map_err(|_| vortex_err!("2-bit dict run overflow"))?;
         vortex_ensure!(run > 0, "Zero-length 2-bit dict run");
 
         if (header & 1) == 0 {
@@ -814,4 +830,160 @@ fn read_uleb_u32(input: &mut &[u8]) -> Option<u32> {
         shift += 7;
     }
     None
+}
+
+/// Zero-Dremel fast path for indexed 1-level `FixedSizeList<T, D>` (`S5` filtered vector hydration!):
+///
+/// When every touched page has `num_values == page_parent_rows * D` and `100%` present elements
+/// (`is_single_rle_level_run` at `max_def`) with `PLAIN` primitive encoding, parent row `r` sits
+/// at exact byte offset `[r * D * sizeof(T) .. (r + 1) * D * sizeof(T))` inside `val_bytes`!
+/// Skips `100%` of `rep_levels` & `def_levels` decoding AND copies strictly the selected `RowSet`
+/// vectors in $O(|S| \cdot D)$!
+pub(crate) fn try_decode_fast_fixed_size_list(
+    spec: &LeafSpec,
+    list_size: u32,
+    list_nullable: bool,
+    descr: &ColumnDescPtr,
+    pages: &[LoadedNestedPage],
+) -> VortexResult<Option<ArrayRef>> {
+    if spec.max_rep != 1 || list_size == 0 || pages.is_empty() {
+        return Ok(None);
+    }
+    let DType::Primitive(ptype, elem_nullability) = &spec.dtype else {
+        return Ok(None);
+    };
+    let d_usize = usize::try_from(list_size).ok().unwrap_or(0);
+    if d_usize == 0 {
+        return Ok(None);
+    }
+
+    let mut total_sel_parents = 0usize;
+    for p in pages {
+        if p.split.val_encoding != Encoding::PLAIN {
+            return Ok(None);
+        }
+        let Some((page_parents, ref local_runs)) = p.indexed_selection else {
+            return Ok(None);
+        };
+        let expected_vals = match page_parents.checked_mul(d_usize) {
+            Some(v) => v,
+            None => return Ok(None),
+        };
+        if p.split.num_values != expected_vals {
+            return Ok(None);
+        }
+        let all_max_def = spec.max_def == 0
+            || (p.split.def_encoding == Encoding::RLE
+                && is_single_rle_level_run(
+                    &p.split.def_bytes,
+                    p.split.num_values,
+                    spec.max_def,
+                    spec.max_def,
+                ));
+        if !all_max_def {
+            return Ok(None);
+        }
+        let sel_in_page: usize = local_runs.iter().map(std::ops::Range::len).sum();
+        total_sel_parents = total_sel_parents
+            .checked_add(sel_in_page)
+            .ok_or_else(|| vortex_err!("FixedSizeList selected parent overflow"))?;
+    }
+
+    let elem_arr = match (descr.physical_type(), ptype) {
+        (PhysicalType::FLOAT, PType::F32) => {
+            gather_fsl_plain::<f32>(pages, d_usize, total_sel_parents, *elem_nullability)?
+        }
+        (PhysicalType::DOUBLE, PType::F64) => {
+            gather_fsl_plain::<f64>(pages, d_usize, total_sel_parents, *elem_nullability)?
+        }
+        (PhysicalType::INT32, PType::I32) => {
+            gather_fsl_plain::<i32>(pages, d_usize, total_sel_parents, *elem_nullability)?
+        }
+        (PhysicalType::INT32, PType::U32) => {
+            gather_fsl_plain::<u32>(pages, d_usize, total_sel_parents, *elem_nullability)?
+        }
+        (PhysicalType::INT64, PType::I64) => {
+            gather_fsl_plain::<i64>(pages, d_usize, total_sel_parents, *elem_nullability)?
+        }
+        (PhysicalType::INT64, PType::U64) => {
+            gather_fsl_plain::<u64>(pages, d_usize, total_sel_parents, *elem_nullability)?
+        }
+        _ => return Ok(None),
+    };
+
+    let fsl_validity = if list_nullable {
+        Validity::AllValid
+    } else {
+        Validity::NonNullable
+    };
+    Ok(Some(
+        FixedSizeListArray::try_new(elem_arr, list_size, fsl_validity, total_sel_parents)?
+            .into_array(),
+    ))
+}
+
+fn gather_fsl_plain<T: NativePType + Copy>(
+    pages: &[LoadedNestedPage],
+    d_usize: usize,
+    total_sel_parents: usize,
+    elem_nullability: Nullability,
+) -> VortexResult<ArrayRef> {
+    let elem_validity = if elem_nullability.is_nullable() {
+        Validity::AllValid
+    } else {
+        Validity::NonNullable
+    };
+    let total_elems = total_sel_parents
+        .checked_mul(d_usize)
+        .ok_or_else(|| vortex_err!("FixedSizeList total_elems overflow"))?;
+    if total_elems == 0 {
+        return Ok(PrimitiveArray::new(Buffer::<T>::empty(), elem_validity).into_array());
+    }
+
+    let stride_bytes = d_usize
+        .checked_mul(std::mem::size_of::<T>())
+        .ok_or_else(|| vortex_err!("FixedSizeList stride_bytes overflow"))?;
+    let total_bytes = total_sel_parents
+        .checked_mul(stride_bytes)
+        .ok_or_else(|| vortex_err!("FixedSizeList total_bytes overflow"))?;
+    let mut pooled = PooledAlignedWords::acquire_for_bytes(total_bytes);
+    let dst_base = pooled.words.as_mut_ptr().cast::<u8>();
+    let mut write_byte = 0usize;
+
+    for p in pages {
+        let Some((_, ref local_runs)) = p.indexed_selection else {
+            continue;
+        };
+        let raw = p.split.val_bytes.as_ref();
+        for r in local_runs {
+            if r.start >= r.end {
+                continue;
+            }
+            let src_lo = r.start * stride_bytes;
+            let copy_len = (r.end - r.start) * stride_bytes;
+            let src_hi = src_lo + copy_len;
+            vortex_ensure!(
+                src_hi <= raw.len(),
+                "Truncated PLAIN FixedSizeList page: need {src_hi} bytes, have {}",
+                raw.len()
+            );
+            #[cfg(target_endian = "little")]
+            unsafe {
+                // SAFETY: `src_lo..src_hi` is bounds-checked within `raw`, and `write_byte..write_byte + copy_len`
+                // lies strictly within `pooled.words`'s `total_bytes` capacity.
+                std::ptr::copy_nonoverlapping(
+                    raw.as_ptr().add(src_lo),
+                    dst_base.add(write_byte),
+                    copy_len,
+                );
+            }
+            #[cfg(not(target_endian = "little"))]
+            {
+                vortex_bail!("Big-endian target unsupported in gather_fsl_plain");
+            }
+            write_byte += copy_len;
+        }
+    }
+
+    Ok(PrimitiveArray::new(pooled.into_buffer::<T>(), elem_validity).into_array())
 }

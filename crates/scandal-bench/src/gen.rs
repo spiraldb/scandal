@@ -156,9 +156,7 @@ impl DatasetGen {
         Ok(())
     }
 
-    fn run_blocking_tokio<F, Fut, T>(
-        f: F,
-    ) -> Result<T, Box<dyn std::error::Error + Send + Sync>>
+    fn run_blocking_tokio<F, Fut, T>(f: F) -> Result<T, Box<dyn std::error::Error + Send + Sync>>
     where
         F: FnOnce() -> Fut + Send + 'static,
         Fut: std::future::Future<Output = Result<T, Box<dyn std::error::Error + Send + Sync>>>
@@ -166,12 +164,14 @@ impl DatasetGen {
         T: Send + 'static,
     {
         if tokio::runtime::Handle::try_current().is_ok() {
-            std::thread::spawn(move || -> Result<T, Box<dyn std::error::Error + Send + Sync>> {
-                let rt = tokio::runtime::Builder::new_multi_thread()
-                    .enable_all()
-                    .build()?;
-                rt.block_on(f())
-            })
+            std::thread::spawn(
+                move || -> Result<T, Box<dyn std::error::Error + Send + Sync>> {
+                    let rt = tokio::runtime::Builder::new_multi_thread()
+                        .enable_all()
+                        .build()?;
+                    rt.block_on(f())
+                },
+            )
             .join()
             .map_err(|_| "vortex writer thread panicked")?
         } else {
@@ -209,21 +209,20 @@ impl DatasetGen {
         let quantity: ArrowArrayRef = Arc::new(Float64Array::from_iter_values(
             (0..CHUNK_ROWS).map(|i| 1.0 + f64::from(u32::try_from(i % 50).unwrap_or(0))),
         ));
-        let ext_price: ArrowArrayRef = Arc::new(Float64Array::from_iter_values(
-            (0..CHUNK_ROWS).map(|i| 100.0 + f64::from(u32::try_from(i % 1000).unwrap_or(0)) * 1.5),
+        let ext_price: ArrowArrayRef =
+            Arc::new(Float64Array::from_iter_values((0..CHUNK_ROWS).map(|i| {
+                100.0 + f64::from(u32::try_from(i % 1000).unwrap_or(0)) * 1.5
+            })));
+        let returnflag: ArrowArrayRef = Arc::new(StringArray::from_iter_values(
+            (0..CHUNK_ROWS).map(|i| match i % 3 {
+                0 => "A",
+                1 => "N",
+                _ => "R",
+            }),
         ));
-        let returnflag: ArrowArrayRef =
-            Arc::new(StringArray::from_iter_values((0..CHUNK_ROWS).map(|i| {
-                match i % 3 {
-                    0 => "A",
-                    1 => "N",
-                    _ => "R",
-                }
-            })));
-        let linestatus: ArrowArrayRef =
-            Arc::new(StringArray::from_iter_values((0..CHUNK_ROWS).map(|i| {
-                if i % 2 == 0 { "F" } else { "O" }
-            })));
+        let linestatus: ArrowArrayRef = Arc::new(StringArray::from_iter_values(
+            (0..CHUNK_ROWS).map(|i| if i % 2 == 0 { "F" } else { "O" }),
+        ));
         let comment: ArrowArrayRef =
             Arc::new(StringArray::from_iter_values((0..CHUNK_ROWS).map(|i| {
                 if i % 5 == 0 {
@@ -287,15 +286,21 @@ impl DatasetGen {
         let (schema, chunks) = Self::build_lineitem_sf1_chunks()?;
         let mut vx_chunks = Vec::with_capacity(chunks.len());
         for b in chunks {
-            vx_chunks.push(session.arrow().from_arrow_record_batch(b, schema.as_ref())?);
+            vx_chunks.push(
+                session
+                    .arrow()
+                    .from_arrow_record_batch(b, schema.as_ref())?,
+            );
         }
         let dtype = vx_chunks[0].dtype().clone();
         let session_cloned = session.clone();
         let tmp_path = path.with_extension("vortex.tmp");
         let tmp_clone = tmp_path.clone();
         Self::run_blocking_tokio(move || async move {
-            let stream =
-                ArrayStreamAdapter::new(dtype, futures::stream::iter(vx_chunks.into_iter().map(Ok)));
+            let stream = ArrayStreamAdapter::new(
+                dtype,
+                futures::stream::iter(vx_chunks.into_iter().map(Ok)),
+            );
             let mut f = tokio::fs::File::create(&tmp_clone).await?;
             VortexWriteOptions::new(session_cloned)
                 .write(&mut f, stream)
@@ -357,9 +362,8 @@ impl DatasetGen {
             1 => "N",
             _ => "R",
         }));
-        let linestatus = StringArray::from_iter_values((0..rows).map(|i| {
-            if i % 2 == 0 { "F" } else { "O" }
-        }));
+        let linestatus =
+            StringArray::from_iter_values((0..rows).map(|i| if i % 2 == 0 { "F" } else { "O" }));
         let comment = StringArray::from_iter_values((0..rows).map(|i| {
             if i % 5 == 0 {
                 "regular express packages"
@@ -393,8 +397,9 @@ impl DatasetGen {
         ]));
         let rows_i64 = i64::try_from(rows)?;
         let event_time = Int64Array::from_iter_values((0..rows_i64).map(|i| 1_372_636_800 + i));
-        let watch_id =
-            Int64Array::from_iter_values((0..rows_i64).map(|i| i.wrapping_mul(6364136223846793005)));
+        let watch_id = Int64Array::from_iter_values(
+            (0..rows_i64).map(|i| i.wrapping_mul(6364136223846793005)),
+        );
         let user_id = Int64Array::from_iter_values((0..rows_i64).map(|i| i % 100_000));
         let url_pool: Vec<String> = (0..10_000)
             .map(|k| match k % 4 {
@@ -435,9 +440,10 @@ impl DatasetGen {
             false,
         )]));
         let total_elems = parents * elems_per_row;
-        let values = Arc::new(Int32Array::from_iter_values((0..total_elems).map(|i| {
-            i32::try_from((i.wrapping_mul(2654435761) >> 24) % 3).unwrap_or(0)
-        })));
+        let values =
+            Arc::new(Int32Array::from_iter_values((0..total_elems).map(|i| {
+                i32::try_from((i.wrapping_mul(2654435761) >> 24) % 3).unwrap_or(0)
+            })));
         let offsets = OffsetBuffer::from_lengths(std::iter::repeat_n(elems_per_row, parents));
         let list = ListArray::new(item_field, offsets, values, None);
         Ok(RecordBatch::try_new(schema, vec![Arc::new(list)])?)
@@ -472,7 +478,11 @@ impl DatasetGen {
         ));
         let schema = Arc::new(Schema::new(vec![
             Field::new("profile_ts", DataType::Int64, false),
-            Field::new("stack_frames", DataType::List(Arc::clone(&frame_item)), false),
+            Field::new(
+                "stack_frames",
+                DataType::List(Arc::clone(&frame_item)),
+                false,
+            ),
         ]));
 
         let mut outer_lengths = Vec::with_capacity(parents);
@@ -497,12 +507,19 @@ impl DatasetGen {
             (0..total_samples as i64).map(|s| 1_700_000_000_000 + s * 10),
         ));
         let inner_offsets = OffsetBuffer::from_lengths(inner_lengths);
-        let inner_list: ArrowArrayRef =
-            Arc::new(ListArray::new(sample_item, inner_offsets, samples_vals, None));
+        let inner_list: ArrowArrayRef = Arc::new(ListArray::new(
+            sample_item,
+            inner_offsets,
+            samples_vals,
+            None,
+        ));
         let id_arr: ArrowArrayRef = Arc::new(Int32Array::from(frame_ids));
 
-        let struct_arr: ArrowArrayRef =
-            Arc::new(StructArray::try_new(struct_fields, vec![id_arr, inner_list], None)?);
+        let struct_arr: ArrowArrayRef = Arc::new(StructArray::try_new(
+            struct_fields,
+            vec![id_arr, inner_list],
+            None,
+        )?);
         let outer_offsets = OffsetBuffer::from_lengths(outer_lengths);
         let outer_list: ArrowArrayRef =
             Arc::new(ListArray::new(frame_item, outer_offsets, struct_arr, None));

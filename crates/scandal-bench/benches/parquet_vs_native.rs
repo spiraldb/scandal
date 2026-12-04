@@ -5,8 +5,6 @@
 //! - Tier-1.5 `clickbench_10m` (`10,000,000` rows) 1..16T NVMe scaling with `IoIntent::Prefetch`.
 
 use std::fs::File;
-#[cfg(unix)]
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,10 +21,10 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use object_store::local::LocalFileSystem;
 use object_store::path::Path as ObjPath;
 use object_store::{ObjectStore, ObjectStoreExt};
-use parquet::arrow::{ArrowWriter, ProjectionMask};
 use parquet::arrow::arrow_reader::{ArrowPredicateFn, ArrowReaderOptions, RowFilter};
 #[allow(deprecated)]
 use parquet::arrow::async_reader::{ParquetObjectReader, ParquetRecordBatchStreamBuilder};
+use parquet::arrow::{ArrowWriter, ProjectionMask};
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::metadata::PageIndexPolicy;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
@@ -122,8 +120,8 @@ fn main() -> BenchResult {
         let cb10m_path = ensure_clickbench_10m(&cache_dir)?;
         let abs_10m = std::fs::canonicalize(&cb10m_path)?;
         let sz_10m = std::fs::metadata(&abs_10m)?.len();
-        let obj_10m =
-            ObjPath::from_filesystem_path(&abs_10m).map_err(|e| format!("cb10m obj path: {e:?}"))?;
+        let obj_10m = ObjPath::from_filesystem_path(&abs_10m)
+            .map_err(|e| format!("cb10m obj path: {e:?}"))?;
         let spec_10m_like = QuerySpec {
             kind: DatasetKind::Clickbench1M,
             label: "cb10m_like",
@@ -244,16 +242,7 @@ fn main() -> BenchResult {
     println!("=== 1. Head-to-Head (`parquet-rs` vs `scandal-parquet`, NVMe 16T & S3 50ms) ===");
     println!(
         "{:<15} | {:<15} | {:<8} | {:>9} | {:>12} | {:>5} | {:>10} | {:>6} | {:>6} | {:>6}",
-        "query",
-        "engine",
-        "store",
-        "wall_ms",
-        "rows/s",
-        "gets",
-        "bytes",
-        "max_if",
-        "cpu%",
-        "io_w%"
+        "query", "engine", "store", "wall_ms", "rows/s", "gets", "bytes", "max_if", "cpu%", "io_w%"
     );
     println!("{}", "-".repeat(114));
 
@@ -343,7 +332,9 @@ fn main() -> BenchResult {
     }
 
     println!();
-    println!("=== 2. `scandal-parquet` NVMe Thread Scaling (`1 / 2 / 4 / 8 / 16` Workers, M5 Max) ===");
+    println!(
+        "=== 2. `scandal-parquet` NVMe Thread Scaling (`1 / 2 / 4 / 8 / 16` Workers, M5 Max) ==="
+    );
     println!(
         "{:<15} | {:>7} | {:>9} | {:>12} | {:>8} | {:>7} | {:>7} | {:>9}",
         "query", "threads", "wall_ms", "rows/s", "speedup", "cpu%", "io_w%", "front_w%"
@@ -529,7 +520,8 @@ fn ensure_clickbench_10m(cache_dir: &Path) -> BenchResult<PathBuf> {
     let mut writer = ArrowWriter::try_new(file, Arc::clone(&schema), Some(props))?;
     for rg in 0..10_i64 {
         let base = rg * 1_000_000;
-        let event_time = Int64Array::from_iter_values((0..1_000_000_i64).map(|i| 1_372_636_800 + base + i));
+        let event_time =
+            Int64Array::from_iter_values((0..1_000_000_i64).map(|i| 1_372_636_800 + base + i));
         let watch_id = Int64Array::from_iter_values(
             (0..1_000_000_i64).map(|i| (base + i).wrapping_mul(6364136223846793005)),
         );
@@ -606,10 +598,8 @@ async fn bench_parquet_rs(
                         ))
                     },
                 );
-                builder = builder.with_row_filter(RowFilter::new(vec![
-                    Box::new(pred_1),
-                    Box::new(pred_2),
-                ]));
+                builder = builder
+                    .with_row_filter(RowFilter::new(vec![Box::new(pred_1), Box::new(pred_2)]));
             }
             FilterKind::ClickbenchLikeVortex => {
                 // Steelmanned `parquet-rs` `RowFilter` using pre-compiled `memchr::memmem::Finder`!
@@ -626,10 +616,9 @@ async fn bench_parquet_rs(
                                     "expected Utf8 SearchPhrase".into(),
                                 )
                             })?;
-                        Ok(BooleanArray::from_iter(
-                            col.iter()
-                                .map(|v| v.map(|s| finder_phrase.find(s.as_bytes()).is_some())),
-                        ))
+                        Ok(BooleanArray::from_iter(col.iter().map(|v| {
+                            v.map(|s| finder_phrase.find(s.as_bytes()).is_some())
+                        })))
                     },
                 );
                 let finder_url = memchr::memmem::Finder::new(b"vortex").into_owned();
@@ -643,10 +632,9 @@ async fn bench_parquet_rs(
                             .ok_or_else(|| {
                                 arrow_schema::ArrowError::CastError("expected Utf8 URL".into())
                             })?;
-                        Ok(BooleanArray::from_iter(
-                            col.iter()
-                                .map(|v| v.map(|s| finder_url.find(s.as_bytes()).is_some())),
-                        ))
+                        Ok(BooleanArray::from_iter(col.iter().map(|v| {
+                            v.map(|s| finder_url.find(s.as_bytes()).is_some())
+                        })))
                     },
                 );
                 builder = builder.with_row_filter(RowFilter::new(vec![
@@ -864,7 +852,9 @@ async fn run_single_scandal_parquet(
     let t0 = Instant::now();
     let is_local = local_path.is_some();
     let limits = if is_local {
-        IoLimits::nvme()
+        let mut l = IoLimits::nvme();
+        l.concurrency = 4_096;
+        l
     } else {
         IoLimits::object_storage()
     };
@@ -877,7 +867,11 @@ async fn run_single_scandal_parquet(
     let scheduler = Arc::new(IoScheduler::new(limits, None));
     let obj_id = scheduler.register(ObjectSpec::new(
         ObjectIdentity::unique(location.as_ref()),
-        if is_local { 128 } else { io_concurrency.max(1) },
+        if is_local {
+            4_096
+        } else {
+            io_concurrency.max(1)
+        },
         coalesce,
         Some(file_len),
     ));
@@ -979,7 +973,7 @@ async fn run_single_scandal_parquet(
     let workers_n = effective_nvme_workers.max(1).min(morsel_cap);
 
     // Stage `IoIntent::Announce` on S3 (for 1-2 GET cross-morsel coalescing) OR `IoIntent::Prefetch`
-    // on multi-morsel NVMe (so background `pread` fills `EntryState::Held` ahead of workers -> ~0% `io_wait_pct`!).
+    // on NVMe (so `pread` fills `EntryState::Held` ahead of workers -> ~0% `io_wait_pct`!).
     let retain_scope = scheduler.scope();
     let mut retain_sess = scheduler.session(&retain_scope);
     if !is_local {
@@ -993,13 +987,22 @@ async fn run_single_scandal_parquet(
             let _ = retain_sess.submit_batch(builder, Priority::Demand);
             scheduler.flush(&mut retain_sess, Some(&retain_scope));
         }
-    } else if morsel_cap > 1 && file_len >= (4 << 20) {
+    } else {
+        let unioned_flt: ColMask;
+        let pf_cols = if !blueprint.conjuncts.is_empty() && file_len >= (4 << 20) {
+            unioned_flt = union_col_masks(&blueprint.masks.filter_cols);
+            &unioned_flt
+        } else {
+            &blueprint.masks.total_cols
+        };
         let mut reqs = Vec::new();
-        collect_announce_reads(&plan, &blueprint.masks.total_cols, &mut reqs)?;
-        for r in reqs {
-            let _ = retain_sess.submit(r.target, IoIntent::Prefetch);
+        collect_announce_reads(&plan, pf_cols, &mut reqs)?;
+        if !reqs.is_empty() {
+            for r in reqs {
+                let _ = retain_sess.submit(r.target, IoIntent::Prefetch);
+            }
+            scheduler.flush(&mut retain_sess, Some(&retain_scope));
         }
-        scheduler.flush(&mut retain_sess, Some(&retain_scope));
     }
 
     let scan = Arc::new(Scan::open_with_scheduler(
@@ -1016,44 +1019,68 @@ async fn run_single_scandal_parquet(
     let mut total_frontier = 0_u64;
     let mut total_budget = 0_u64;
 
-    // Spawn a lightweight NVMe prefetcher thread when `IoIntent::Prefetch` is active so morsels 1..M
-    // land in `EntryState::Held` while workers decode morsel 0 (`Demand` always preempts `Prefetch`!).
+    // On sub-2MiB NVMe files (`lineitem_sf01` 137 KiB, `lineitem_flt`, `statpopgen_5k`), drain
+    // queued `Prefetch` reads inline in ~15us with zero extra thread spawn; on >=2MiB NVMe files
+    // (`clickbench_1m`, `clickbench_10m`), prime the initial wave for workers 0..W and run 2
+    // background prefetcher threads ahead of the remaining morsels!
     let stop_prefetch = Arc::new(AtomicBool::new(false));
     #[cfg(unix)]
-    let prefetcher_handles = if is_local
-        && morsel_cap > 1
-        && file_len >= (4 << 20)
-        && let Some((ref f, flen)) = local_fd
-    {
-        let mut pumps = Vec::with_capacity(1);
-        for _ in 0..1 {
-            let sched_pf = Arc::clone(&scheduler);
-            let file_pf = Arc::clone(f);
-            let stop_pf = Arc::clone(&stop_prefetch);
-            pumps.push(tokio::task::spawn_blocking(move || {
-                let mut pf_reads = Vec::with_capacity(8);
-                while !stop_pf.load(Ordering::Relaxed) {
-                    pf_reads.clear();
-                    sched_pf.take_reads(4, &mut pf_reads);
-                    if pf_reads.is_empty() {
-                        std::thread::yield_now();
-                        if stop_pf.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        pf_reads.clear();
-                        sched_pf.take_reads(4, &mut pf_reads);
-                        if pf_reads.is_empty() {
-                            break;
-                        }
-                    }
-                    for pr in pf_reads.drain(..) {
-                        let res = exec_local_pread(&file_pf, flen, pr.read);
-                        sched_pf.complete(pr.id, res);
-                    }
+    let prefetcher_handles = if is_local && let Some((ref f, flen)) = local_fd {
+        let mut prime = Vec::with_capacity(32);
+        if flen <= (2 << 20) {
+            loop {
+                prime.clear();
+                scheduler.take_reads(32, &mut prime);
+                if prime.is_empty() {
+                    break;
                 }
-            }));
+                for pr in prime.drain(..) {
+                    let res = exec_local_pread(f, flen, pr.read);
+                    scheduler.complete(pr.id, res);
+                }
+            }
+            Vec::new()
+        } else {
+            scheduler.take_reads(workers_n.saturating_mul(2).clamp(8, 32), &mut prime);
+            for pr in prime.drain(..) {
+                let res = exec_local_pread(f, flen, pr.read);
+                scheduler.complete(pr.id, res);
+            }
+            if morsel_cap > 1 {
+                let pf_n = (workers_n / 4).clamp(1, 2);
+                let mut pumps = Vec::with_capacity(pf_n);
+                for _ in 0..pf_n {
+                    let sched_pf = Arc::clone(&scheduler);
+                    let file_pf = Arc::clone(f);
+                    let stop_pf = Arc::clone(&stop_prefetch);
+                    pumps.push(tokio::task::spawn_blocking(move || {
+                        let mut pf_reads = Vec::with_capacity(8);
+                        while !stop_pf.load(Ordering::Relaxed) {
+                            pf_reads.clear();
+                            sched_pf.take_reads(8, &mut pf_reads);
+                            if pf_reads.is_empty() {
+                                std::thread::yield_now();
+                                if stop_pf.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                pf_reads.clear();
+                                sched_pf.take_reads(8, &mut pf_reads);
+                                if pf_reads.is_empty() {
+                                    break;
+                                }
+                            }
+                            for pr in pf_reads.drain(..) {
+                                let res = exec_local_pread(&file_pf, flen, pr.read);
+                                sched_pf.complete(pr.id, res);
+                            }
+                        }
+                    }));
+                }
+                pumps
+            } else {
+                Vec::new()
+            }
         }
-        pumps
     } else {
         Vec::new()
     };
@@ -1117,6 +1144,23 @@ async fn run_single_scandal_parquet(
                     break;
                 } else {
                     tokio::task::yield_now().await;
+                }
+            }
+        } else {
+            #[cfg(unix)]
+            if let Some((ref file, flen)) = local_fd {
+                let mut drv_reads = Vec::with_capacity(16);
+                while !handles.iter().all(tokio::task::JoinHandle::is_finished) {
+                    drv_reads.clear();
+                    scan.scheduler().take_reads(16, &mut drv_reads);
+                    if !drv_reads.is_empty() {
+                        for pr in drv_reads.drain(..) {
+                            let res = exec_local_pread(file, flen, pr.read);
+                            scan.scheduler().complete(pr.id, res);
+                        }
+                    } else {
+                        tokio::task::yield_now().await;
+                    }
                 }
             }
         }
@@ -1214,6 +1258,17 @@ fn count_plan_morsels(plan: &Plan) -> usize {
         Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => count_plan_morsels(data),
         _ => 1,
     }
+}
+
+fn union_col_masks(masks: &[ColMask]) -> ColMask {
+    let mut ids = Vec::new();
+    for m in masks {
+        match m.indices() {
+            Some(s) => ids.extend_from_slice(s),
+            None => return ColMask::all(),
+        }
+    }
+    ColMask::from_indices(ids)
 }
 
 async fn drive_open_future<F>(
@@ -1346,10 +1401,10 @@ fn exec_local_pread(
             )
         }
     };
-    let mut buf = vortex::buffer::ByteBufferMut::zeroed_aligned(length, align);
-    file.read_exact_at(buf.as_mut_slice(), offset)
+    let vec = scandal_bench::runner::pread_exact_uninit(file, length, offset)
         .map_err(|e| Arc::new(vortex::error::vortex_err!("pread error: {e}")))?;
-    Ok(ReadResult::new(BufferHandle::new_host(buf.freeze()), obj_len))
+    let bb = vortex::buffer::ByteBuffer::from(vec).aligned(align);
+    Ok(ReadResult::new(BufferHandle::new_host(bb), obj_len))
 }
 
 async fn exec_object_store_read(
@@ -1382,10 +1437,7 @@ async fn exec_object_store_read(
                 .await
                 .map_err(|e| Arc::new(vortex::error::vortex_err!("{e}")))?;
             let bb = vortex::buffer::ByteBuffer::from(bytes).aligned(read.alignment());
-            Ok(ReadResult::new(
-                BufferHandle::new_host(bb),
-                Some(meta.size),
-            ))
+            Ok(ReadResult::new(BufferHandle::new_host(bb), Some(meta.size)))
         }
     }
 }

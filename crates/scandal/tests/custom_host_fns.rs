@@ -91,10 +91,9 @@ impl ScalarFnProperties for DuckDbCheckedDiv {
                 valid_bits.append(false);
                 continue;
             }
-            let quot = self
-                .dividend
-                .checked_div(denom)
-                .ok_or_else(|| vortex_err!("DuckDB Division by zero (dividend={})", self.dividend))?;
+            let quot = self.dividend.checked_div(denom).ok_or_else(|| {
+                vortex_err!("DuckDB Division by zero (dividend={})", self.dividend)
+            })?;
             out_bits.append(quot > self.gt_threshold);
             valid_bits.append(true);
         }
@@ -234,7 +233,9 @@ impl ScalarFnProperties for ClickHouseAsciiLowerEq {
         for idx in 0..len {
             if valid_mask.value(idx) {
                 let raw = vbv.bytes_at(idx);
-                let matched = raw.as_slice().eq_ignore_ascii_case(self.needle_lower.as_bytes());
+                let matched = raw
+                    .as_slice()
+                    .eq_ignore_ascii_case(self.needle_lower.as_bytes());
                 bits.append(matched);
             } else {
                 bits.append(false);
@@ -395,7 +396,11 @@ struct IoBackedArrayLeaf {
 }
 
 impl IoBackedArrayLeaf {
-    fn new(object: ObjectId, offset: u64, array: ArrayRef) -> (Arc<Plan>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    fn new(
+        object: ObjectId,
+        offset: u64,
+        array: ArrayRef,
+    ) -> (Arc<Plan>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
         let reads_requested = Arc::new(AtomicUsize::new(0));
         let decodes_run = Arc::new(AtomicUsize::new(0));
         let leaf = Self {
@@ -406,7 +411,11 @@ impl IoBackedArrayLeaf {
             reads_requested: Arc::clone(&reads_requested),
             decodes_run: Arc::clone(&decodes_run),
         };
-        (Arc::new(Plan::Leaf(Arc::new(leaf))), reads_requested, decodes_run)
+        (
+            Arc::new(Plan::Leaf(Arc::new(leaf))),
+            reads_requested,
+            decodes_run,
+        )
     }
 }
 
@@ -564,7 +573,9 @@ fn register_obj(scheduler: &IoScheduler, name: &'static str) -> ObjectId {
     ))
 }
 
-fn drive_scan_sans_io(scan: &Scan) -> VortexResult<(Vec<ArrayRef>, Vec<PhysicalRead>, Vec<Scalar>)> {
+fn drive_scan_sans_io(
+    scan: &Scan,
+) -> VortexResult<(Vec<ArrayRef>, Vec<PhysicalRead>, Vec<Scalar>)> {
     let mut worker = scan.worker();
     let mut now_ns = 1_000_u64;
     let mut batches = Vec::new();
@@ -693,12 +704,16 @@ fn duckdb_checked_div_rejected_from_dict_pushdown_and_safe_on_unreferenced_zero(
         Vec::new(),
         RowSpace::Dense,
     ));
-    let scan = Scan::open_with_scheduler(root_plan, Arc::clone(&bp), scheduler, OrderMode::RowOrdered);
+    let scan =
+        Scan::open_with_scheduler(root_plan, Arc::clone(&bp), scheduler, OrderMode::RowOrdered);
     let (batches, _, _) = drive_scan_sans_io(&scan)?;
     assert_eq!(batches.len(), 1);
     let mut ctx = make_exec_ctx();
     let st = batches[0].clone().execute::<StructArray>(&mut ctx)?;
-    let out_payload = st.unmasked_field(0).clone().execute::<PrimitiveArray>(&mut ctx)?;
+    let out_payload = st
+        .unmasked_field(0)
+        .clone()
+        .execute::<PrimitiveArray>(&mut ctx)?;
     assert_eq!(out_payload.as_slice::<i64>(), &[100_i64, 300]);
 
     // 3. Conversely, if a LIVE row in `codes` DOES reference `values[2] == 0`, `DuckDbCheckedDiv`
@@ -814,8 +829,8 @@ fn clickhouse_ascii_lower_eq_pushes_to_dict_values_with_zero_codes_io_on_all_fal
         })
         .collect();
     let dict_codes = PrimitiveArray::from_option_iter(codes_vec.clone()).into_array();
-    let payload =
-        PrimitiveArray::from_iter((0..num_rows).map(|i| i64::try_from(i).unwrap_or(0))).into_array();
+    let payload = PrimitiveArray::from_iter((0..num_rows).map(|i| i64::try_from(i).unwrap_or(0)))
+        .into_array();
 
     let sched_miss = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let obj_miss_vals = register_obj(&sched_miss, "mem://ch_miss_vals");
@@ -856,7 +871,10 @@ fn clickhouse_ascii_lower_eq_pushes_to_dict_values_with_zero_codes_io_on_all_fal
     let scan_miss =
         Scan::open_with_scheduler(root_miss, bp_miss, sched_miss, OrderMode::RowOrdered);
     let (miss_batches, miss_phys_reads, _) = drive_scan_sans_io(&scan_miss)?;
-    assert!(miss_batches.is_empty(), "all_false dict must emit 0 batches");
+    assert!(
+        miss_batches.is_empty(),
+        "all_false dict must emit 0 batches"
+    );
     assert_eq!(vals_reads.load(Ordering::Relaxed), 1);
     assert_eq!(vals_decodes.load(Ordering::Relaxed), 1);
     assert_eq!(
@@ -931,7 +949,10 @@ fn clickhouse_ascii_lower_eq_pushes_to_dict_values_with_zero_codes_io_on_all_fal
     let mut actual_ids = Vec::new();
     for b in hit_batches {
         let st = b.execute::<StructArray>(&mut ctx)?;
-        let ids = st.unmasked_field(1).clone().execute::<PrimitiveArray>(&mut ctx)?;
+        let ids = st
+            .unmasked_field(1)
+            .clone()
+            .execute::<PrimitiveArray>(&mut ctx)?;
         actual_ids.extend_from_slice(ids.as_slice::<i64>());
     }
     assert_eq!(actual_ids, expected_ids);

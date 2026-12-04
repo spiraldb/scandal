@@ -65,11 +65,7 @@ impl DecodedSegmentCache {
     }
 
     /// Inserts or returns the cached decoded segment array for `segment_id` (singleflight per shard).
-    pub fn get_or_try_insert_with<F>(
-        &self,
-        segment_id: u32,
-        decode: F,
-    ) -> VortexResult<ArrayRef>
+    pub fn get_or_try_insert_with<F>(&self, segment_id: u32, decode: F) -> VortexResult<ArrayRef>
     where
         F: FnOnce() -> VortexResult<ArrayRef>,
     {

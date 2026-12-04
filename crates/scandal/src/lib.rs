@@ -3,6 +3,7 @@
 pub mod budget;
 pub mod compile;
 pub mod formats;
+pub mod host;
 pub mod io;
 pub mod kernel;
 pub mod merge;

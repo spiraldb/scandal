@@ -67,11 +67,7 @@ impl PendingVarBinView {
         self.logical_len == 0
     }
 
-    fn append_full_page(
-        &mut self,
-        values: &Bytes,
-        page_valid: &PageValidity,
-    ) -> VortexResult<()> {
+    fn append_full_page(&mut self, values: &Bytes, page_valid: &PageValidity) -> VortexResult<()> {
         let added = page_valid.logical_len();
         if added == 0 {
             return Ok(());
@@ -179,10 +175,9 @@ impl PendingVarBinView {
         self.logical_len = 0;
         // SAFETY: all views, backing buffer indices, validity lengths, and UTF-8 invariants were
         // verified while appending each page.
-        let arr = unsafe {
-            VarBinViewArray::new_unchecked(views, backing, self.dtype.clone(), validity)
-        }
-        .into_array();
+        let arr =
+            unsafe { VarBinViewArray::new_unchecked(views, backing, self.dtype.clone(), validity) }
+                .into_array();
         out_chunks.push(arr);
     }
 }
@@ -227,8 +222,8 @@ impl SkippedPageDecoder {
             return Ok(builder_with_capacity(dtype, 0).finish());
         }
 
-        let sound_locs = locations
-            .filter(|l| PageRangePlanner::offset_index_is_sound(l, &chunk_range, rg_rows));
+        let sound_locs =
+            locations.filter(|l| PageRangePlanner::offset_index_is_sound(l, &chunk_range, rg_rows));
         let reader = Arc::new(SparseChunkReader::from_slices(file_len, slices)?);
 
         let mut local_dict: Option<Arc<DecodedDictValues>> =
@@ -382,8 +377,8 @@ impl SkippedPageDecoder {
             return Ok(builder_with_capacity(&codes_dtype, 0).finish());
         }
 
-        let sound_locs = locations
-            .filter(|l| PageRangePlanner::offset_index_is_sound(l, &chunk_range, rg_rows));
+        let sound_locs =
+            locations.filter(|l| PageRangePlanner::offset_index_is_sound(l, &chunk_range, rg_rows));
         let reader = Arc::new(SparseChunkReader::from_slices(file_len, slices)?);
 
         let mut out_chunks: Vec<ArrayRef> = Vec::new();
@@ -791,10 +786,7 @@ impl SkippedPageDecoder {
                 for r in local_runs {
                     for &c in &code_slice[r.clone()] {
                         if let Some(d_len) = dict_len {
-                            vortex_ensure!(
-                                (c as usize) < d_len,
-                                "Dictionary code {c} >= {d_len}"
-                            );
+                            vortex_ensure!((c as usize) < d_len, "Dictionary code {c} >= {d_len}");
                         }
                         out_codes.push(c);
                         present_sel.push(c);
@@ -884,7 +876,10 @@ impl SkippedPageDecoder {
                 _ => None,
             };
             if let Some(w) = elem_width {
-                let need = page_valid.present_count().checked_mul(w).unwrap_or(usize::MAX);
+                let need = page_valid
+                    .present_count()
+                    .checked_mul(w)
+                    .unwrap_or(usize::MAX);
                 vortex_ensure!(values.len() >= need, "Truncated PLAIN {phys:?} page");
                 let sub_bytes = values.slice((r.start * w)..(r.end * w));
                 let sub_valid = match page_valid {
@@ -946,7 +941,10 @@ impl SkippedPageDecoder {
         match (phys, encoding) {
             // 1. O(|S|) direct byte-offset gather on PLAIN fixed-width primitives & decimals!
             (PhysicalType::INT32, Encoding::PLAIN) => {
-                let need = page_valid.present_count().checked_mul(4).unwrap_or(usize::MAX);
+                let need = page_valid
+                    .present_count()
+                    .checked_mul(4)
+                    .unwrap_or(usize::MAX);
                 vortex_ensure!(values.len() >= need, "Truncated PLAIN INT32 page");
                 let mut gathered = Vec::with_capacity(sel_present);
                 for &p_idx in &present_indices {
@@ -973,7 +971,10 @@ impl SkippedPageDecoder {
                 }
             }
             (PhysicalType::INT64, Encoding::PLAIN) => {
-                let need = page_valid.present_count().checked_mul(8).unwrap_or(usize::MAX);
+                let need = page_valid
+                    .present_count()
+                    .checked_mul(8)
+                    .unwrap_or(usize::MAX);
                 vortex_ensure!(values.len() >= need, "Truncated PLAIN INT64 page");
                 let mut gathered = Vec::with_capacity(sel_present);
                 for &p_idx in &present_indices {
@@ -1002,8 +1003,10 @@ impl SkippedPageDecoder {
                         .into_iter()
                         .map(|v| u64::from_ne_bytes(v.to_ne_bytes()))
                         .collect();
-                    Ok(PrimitiveArray::new(PlainDecoder::scatter_slice(&u, &sel_valid), validity)
-                        .into_array())
+                    Ok(
+                        PrimitiveArray::new(PlainDecoder::scatter_slice(&u, &sel_valid), validity)
+                            .into_array(),
+                    )
                 } else {
                     Ok(PrimitiveArray::new(
                         PlainDecoder::scatter_slice(&gathered, &sel_valid),
@@ -1013,7 +1016,10 @@ impl SkippedPageDecoder {
                 }
             }
             (PhysicalType::FLOAT, Encoding::PLAIN) => {
-                let need = page_valid.present_count().checked_mul(4).unwrap_or(usize::MAX);
+                let need = page_valid
+                    .present_count()
+                    .checked_mul(4)
+                    .unwrap_or(usize::MAX);
                 vortex_ensure!(values.len() >= need, "Truncated PLAIN FLOAT page");
                 let mut gathered = Vec::with_capacity(sel_present);
                 for &p_idx in &present_indices {
@@ -1026,13 +1032,17 @@ impl SkippedPageDecoder {
                     ]));
                 }
                 let validity = sel_valid.to_vortex_validity(dtype.is_nullable());
-                Ok(
-                    PrimitiveArray::new(PlainDecoder::scatter_slice(&gathered, &sel_valid), validity)
-                        .into_array(),
+                Ok(PrimitiveArray::new(
+                    PlainDecoder::scatter_slice(&gathered, &sel_valid),
+                    validity,
                 )
+                .into_array())
             }
             (PhysicalType::DOUBLE, Encoding::PLAIN) => {
-                let need = page_valid.present_count().checked_mul(8).unwrap_or(usize::MAX);
+                let need = page_valid
+                    .present_count()
+                    .checked_mul(8)
+                    .unwrap_or(usize::MAX);
                 vortex_ensure!(values.len() >= need, "Truncated PLAIN DOUBLE page");
                 let mut gathered = Vec::with_capacity(sel_present);
                 for &p_idx in &present_indices {
@@ -1049,15 +1059,19 @@ impl SkippedPageDecoder {
                     ]));
                 }
                 let validity = sel_valid.to_vortex_validity(dtype.is_nullable());
-                Ok(
-                    PrimitiveArray::new(PlainDecoder::scatter_slice(&gathered, &sel_valid), validity)
-                        .into_array(),
+                Ok(PrimitiveArray::new(
+                    PlainDecoder::scatter_slice(&gathered, &sel_valid),
+                    validity,
                 )
+                .into_array())
             }
             // 2. O(|S|) random-access gather on BYTE_STREAM_SPLIT without transposing unselected rows!
             (PhysicalType::FLOAT, Encoding::BYTE_STREAM_SPLIT) => {
                 let p_total = page_valid.present_count();
-                vortex_ensure!(values.len() >= p_total * 4, "Truncated BYTE_STREAM_SPLIT FLOAT");
+                vortex_ensure!(
+                    values.len() >= p_total * 4,
+                    "Truncated BYTE_STREAM_SPLIT FLOAT"
+                );
                 let mut gathered = Vec::with_capacity(sel_present);
                 for &i in &present_indices {
                     gathered.push(f32::from_le_bytes([
@@ -1068,14 +1082,18 @@ impl SkippedPageDecoder {
                     ]));
                 }
                 let validity = sel_valid.to_vortex_validity(dtype.is_nullable());
-                Ok(
-                    PrimitiveArray::new(PlainDecoder::scatter_slice(&gathered, &sel_valid), validity)
-                        .into_array(),
+                Ok(PrimitiveArray::new(
+                    PlainDecoder::scatter_slice(&gathered, &sel_valid),
+                    validity,
                 )
+                .into_array())
             }
             (PhysicalType::DOUBLE, Encoding::BYTE_STREAM_SPLIT) => {
                 let p_total = page_valid.present_count();
-                vortex_ensure!(values.len() >= p_total * 8, "Truncated BYTE_STREAM_SPLIT DOUBLE");
+                vortex_ensure!(
+                    values.len() >= p_total * 8,
+                    "Truncated BYTE_STREAM_SPLIT DOUBLE"
+                );
                 let mut gathered = Vec::with_capacity(sel_present);
                 for &i in &present_indices {
                     gathered.push(f64::from_le_bytes([
@@ -1090,14 +1108,18 @@ impl SkippedPageDecoder {
                     ]));
                 }
                 let validity = sel_valid.to_vortex_validity(dtype.is_nullable());
-                Ok(
-                    PrimitiveArray::new(PlainDecoder::scatter_slice(&gathered, &sel_valid), validity)
-                        .into_array(),
+                Ok(PrimitiveArray::new(
+                    PlainDecoder::scatter_slice(&gathered, &sel_valid),
+                    validity,
                 )
+                .into_array())
             }
             (PhysicalType::INT32, Encoding::BYTE_STREAM_SPLIT) => {
                 let p_total = page_valid.present_count();
-                vortex_ensure!(values.len() >= p_total * 4, "Truncated BYTE_STREAM_SPLIT INT32");
+                vortex_ensure!(
+                    values.len() >= p_total * 4,
+                    "Truncated BYTE_STREAM_SPLIT INT32"
+                );
                 let mut gathered = Vec::with_capacity(sel_present);
                 for &i in &present_indices {
                     gathered.push(i32::from_le_bytes([
@@ -1123,7 +1145,10 @@ impl SkippedPageDecoder {
             }
             (PhysicalType::INT64, Encoding::BYTE_STREAM_SPLIT) => {
                 let p_total = page_valid.present_count();
-                vortex_ensure!(values.len() >= p_total * 8, "Truncated BYTE_STREAM_SPLIT INT64");
+                vortex_ensure!(
+                    values.len() >= p_total * 8,
+                    "Truncated BYTE_STREAM_SPLIT INT64"
+                );
                 let mut gathered = Vec::with_capacity(sel_present);
                 for &i in &present_indices {
                     gathered.push(i64::from_le_bytes([
@@ -1150,8 +1175,10 @@ impl SkippedPageDecoder {
                         .into_iter()
                         .map(|v| u64::from_ne_bytes(v.to_ne_bytes()))
                         .collect();
-                    Ok(PrimitiveArray::new(PlainDecoder::scatter_slice(&u, &sel_valid), validity)
-                        .into_array())
+                    Ok(
+                        PrimitiveArray::new(PlainDecoder::scatter_slice(&u, &sel_valid), validity)
+                            .into_array(),
+                    )
                 } else {
                     Ok(PrimitiveArray::new(
                         PlainDecoder::scatter_slice(&gathered, &sel_valid),
@@ -1280,7 +1307,9 @@ impl SkippedPageDecoder {
                         if run_len <= 2 {
                             for _ in 0..run_len {
                                 if buf_len < 4 || byte_cursor > buf_len - 4 {
-                                    vortex_bail!("Truncated PLAIN BYTE_ARRAY length at selected row");
+                                    vortex_bail!(
+                                        "Truncated PLAIN BYTE_ARRAY length at selected row"
+                                    );
                                 }
                                 let raw_len = u32::from_le_bytes([
                                     buf[byte_cursor],
@@ -1294,7 +1323,9 @@ impl SkippedPageDecoder {
                                     vortex_bail!("Truncated PLAIN BYTE_ARRAY payload at {start}");
                                 }
                                 let end = start + sz;
-                                if check_utf8 && !PlainDecoder::is_valid_utf8_slice(&buf[start..end]) {
+                                if check_utf8
+                                    && !PlainDecoder::is_valid_utf8_slice(&buf[start..end])
+                                {
                                     vortex_bail!("Invalid UTF-8 in selected PLAIN BYTE_ARRAY row");
                                 }
                                 spare[out_i].write(PlainDecoder::make_binary_view_inline(
@@ -1307,7 +1338,9 @@ impl SkippedPageDecoder {
                             let mut utf8_run_start = byte_cursor;
                             for _ in 0..run_len {
                                 if buf_len < 4 || byte_cursor > buf_len - 4 {
-                                    vortex_bail!("Truncated PLAIN BYTE_ARRAY length at selected row");
+                                    vortex_bail!(
+                                        "Truncated PLAIN BYTE_ARRAY length at selected row"
+                                    );
                                 }
                                 let raw_len = u32::from_le_bytes([
                                     buf[byte_cursor],
@@ -1373,7 +1406,9 @@ impl SkippedPageDecoder {
                             }
                             if is_v {
                                 if buf_len < 4 || byte_cursor > buf_len - 4 {
-                                    vortex_bail!("Truncated PLAIN BYTE_ARRAY length at selected row");
+                                    vortex_bail!(
+                                        "Truncated PLAIN BYTE_ARRAY length at selected row"
+                                    );
                                 }
                                 let raw_len = u32::from_le_bytes([
                                     buf[byte_cursor],

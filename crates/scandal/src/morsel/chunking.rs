@@ -33,7 +33,8 @@ impl ChunkPlanner {
             }
             Chunking::Aligned { max_rows } => {
                 let cap = max_rows.max(1);
-                let mut cuts = Vec::with_capacity(col_cuts.iter().map(|c| c.len()).sum::<usize>() + 2);
+                let mut cuts =
+                    Vec::with_capacity(col_cuts.iter().map(|c| c.len()).sum::<usize>() + 2);
                 cuts.push(0);
                 cuts.push(total_rows);
                 for col in col_cuts {

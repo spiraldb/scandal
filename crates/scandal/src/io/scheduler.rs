@@ -196,10 +196,7 @@ impl Demand {
 
         let Some(config) = cfg else {
             self.wanted_ranges.clear();
-            return (
-                ByteRead::range_aligned(start, seed_len, max_align),
-                members,
-            );
+            return (ByteRead::range_aligned(start, seed_len, max_align), members);
         };
 
         if u64::from(seed_len) < config.max_size {
@@ -341,7 +338,10 @@ impl fmt::Debug for IoScheduler {
             .field("limits", &self.limits)
             .field("in_flight_reads", &self.in_flight_reads())
             .field("in_flight_bytes", &self.in_flight_bytes())
-            .field("formable_shards", &self.formable_len.0.load(Ordering::Relaxed))
+            .field(
+                "formable_shards",
+                &self.formable_len.0.load(Ordering::Relaxed),
+            )
             .finish()
     }
 }
@@ -684,9 +684,7 @@ impl IoScheduler {
                                 retainers.push(scope_id);
                             }
 
-                            if has_coalesce
-                                && let ByteRead::Range { offset, len, .. } = norm_read
-                            {
+                            if has_coalesce && let ByteRead::Range { offset, len, .. } = norm_read {
                                 if let Some(&(last_off, last_len, _)) = wanted_ranges.last()
                                     && (offset, len) < (last_off, last_len)
                                 {
@@ -853,10 +851,15 @@ impl IoScheduler {
             return;
         };
 
-        let mut per_session_deliveries: SmallVec<[(SessionId, Arc<SessionInbox>, Vec<Completion>); 2]> =
-            SmallVec::new();
+        let mut per_session_deliveries: SmallVec<
+            [(SessionId, Arc<SessionInbox>, Vec<Completion>); 2],
+        > = SmallVec::new();
         let mut per_batch_deliveries: SmallVec<
-            [(usize, ReadBatch, Vec<(BatchSlotId, SharedVortexResult<BufferHandle>)>); 2],
+            [(
+                usize,
+                ReadBatch,
+                Vec<(BatchSlotId, SharedVortexResult<BufferHandle>)>,
+            ); 2],
         > = SmallVec::new();
         let mut become_formable = false;
 
@@ -946,9 +949,7 @@ impl IoScheduler {
 
                 // Retain in `EntryState::Held` ONLY if an active `Announce`/`Prefetch` scope still
                 // wants it AND `SegmentBudget` allows caching (with Detach-on-Retain already applied!).
-                if retain_in_held
-                    && let Ok(detached_buf) = member_result
-                {
+                if retain_in_held && let Ok(detached_buf) = member_result {
                     let permit = match &self.budget {
                         Some(budget) => budget.try_reserve_cached_external(detached_buf.len()),
                         None => None,
@@ -1184,7 +1185,10 @@ mod tests {
         // Bridge intermediate ranges within 2 MiB gap up to 16 MiB so coalesced read is 16 MiB!
         for step_mb in 1..8u64 {
             let _ = session.submit(
-                ReadTarget::new(obj_a, ByteRead::range(step_mb * 2 * 1024 * 1024 - 4096, 4096)),
+                ReadTarget::new(
+                    obj_a,
+                    ByteRead::range(step_mb * 2 * 1024 * 1024 - 4096, 4096),
+                ),
                 IoIntent::Announce,
             );
         }

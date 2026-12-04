@@ -203,20 +203,18 @@ impl ParquetStatsExtractor {
             let null_count = array_u64_opt(&null_counts, rg_idx);
             let nan_count = Self::effective_nan_count(col_descr.as_ref(), &nan_counts, rg_idx);
 
-            let (min, max, is_exact) = if bounds_allowed
-                && !mins_arrow.is_null(rg_idx)
-                && !maxes_arrow.is_null(rg_idx)
-            {
-                let raw_min = mins_vx.execute_scalar(rg_idx, &mut exec_ctx)?;
-                let raw_max = maxes_vx.execute_scalar(rg_idx, &mut exec_ctx)?;
-                Self::sanitize_min_max(
-                    raw_min,
-                    raw_max,
-                    bool_opt(&min_exact, rg_idx) && bool_opt(&max_exact, rg_idx),
-                )
-            } else {
-                (None, None, false)
-            };
+            let (min, max, is_exact) =
+                if bounds_allowed && !mins_arrow.is_null(rg_idx) && !maxes_arrow.is_null(rg_idx) {
+                    let raw_min = mins_vx.execute_scalar(rg_idx, &mut exec_ctx)?;
+                    let raw_max = maxes_vx.execute_scalar(rg_idx, &mut exec_ctx)?;
+                    Self::sanitize_min_max(
+                        raw_min,
+                        raw_max,
+                        bool_opt(&min_exact, rg_idx) && bool_opt(&max_exact, rg_idx),
+                    )
+                } else {
+                    (None, None, false)
+                };
 
             out.push(ZoneStats {
                 min,
@@ -313,7 +311,8 @@ impl ParquetStatsExtractor {
                 | PhysicalType::INT64
                 | PhysicalType::FLOAT
                 | PhysicalType::DOUBLE
-        ) && col_descr.logical_type_ref() != Some(&LogicalType::Float16);
+        ) && col_descr.logical_type_ref()
+            != Some(&LogicalType::Float16);
 
         let mins_vx = session
             .arrow()
@@ -795,30 +794,27 @@ impl ParquetZoneSource {
         let nan_count =
             ParquetStatsExtractor::effective_nan_count(col_descr.as_ref(), &nan_counts, 0);
 
-        let (min, max, is_exact) = if order_sound
-            && !deprecated
-            && !mins_arrow.is_null(0)
-            && !maxes_arrow.is_null(0)
-        {
-            let mins_vx = self
-                .session
-                .arrow()
-                .from_arrow_array(Arc::clone(&mins_arrow), arrow_field.as_ref())?;
-            let maxes_vx = self
-                .session
-                .arrow()
-                .from_arrow_array(Arc::clone(&maxes_arrow), arrow_field.as_ref())?;
-            let mut exec_ctx = self.session.create_execution_ctx();
-            let raw_min = mins_vx.execute_scalar(0, &mut exec_ctx)?;
-            let raw_max = maxes_vx.execute_scalar(0, &mut exec_ctx)?;
-            ParquetStatsExtractor::sanitize_min_max(
-                raw_min,
-                raw_max,
-                bool_opt(&min_exact, 0) && bool_opt(&max_exact, 0),
-            )
-        } else {
-            (None, None, false)
-        };
+        let (min, max, is_exact) =
+            if order_sound && !deprecated && !mins_arrow.is_null(0) && !maxes_arrow.is_null(0) {
+                let mins_vx = self
+                    .session
+                    .arrow()
+                    .from_arrow_array(Arc::clone(&mins_arrow), arrow_field.as_ref())?;
+                let maxes_vx = self
+                    .session
+                    .arrow()
+                    .from_arrow_array(Arc::clone(&maxes_arrow), arrow_field.as_ref())?;
+                let mut exec_ctx = self.session.create_execution_ctx();
+                let raw_min = mins_vx.execute_scalar(0, &mut exec_ctx)?;
+                let raw_max = maxes_vx.execute_scalar(0, &mut exec_ctx)?;
+                ParquetStatsExtractor::sanitize_min_max(
+                    raw_min,
+                    raw_max,
+                    bool_opt(&min_exact, 0) && bool_opt(&max_exact, 0),
+                )
+            } else {
+                (None, None, false)
+            };
 
         Ok(Some(ZoneStats {
             min,
@@ -831,7 +827,11 @@ impl ParquetZoneSource {
 
     /// Resolves hardened `ZoneStats` for `col` on a sub-range `sub` (`sub` lies inside a single
     /// page of every indexed column by construction of `compute_elementary_bounds`).
-    fn stats_for_subrange(data: &ColumnZoneData, sub: &Range<u64>, rg_rows: u64) -> Option<ZoneStats> {
+    fn stats_for_subrange(
+        data: &ColumnZoneData,
+        sub: &Range<u64>,
+        rg_rows: u64,
+    ) -> Option<ZoneStats> {
         let sub_len = sub.end.saturating_sub(sub.start);
         match data {
             ColumnZoneData::Unavailable => None,

@@ -218,8 +218,7 @@ impl FalsifyExpr {
                 if ZoneStats::is_nan_scalar(min) || ZoneStats::is_nan_scalar(max) {
                     return false;
                 }
-                let requires_no_nan =
-                    *mode == CompareMode::TotalOrder || *op == CompareOp::NotEq;
+                let requires_no_nan = *mode == CompareMode::TotalOrder || *op == CompareOp::NotEq;
                 if requires_no_nan && st.nan_count != Some(0) {
                     return false;
                 }

@@ -326,13 +326,7 @@ impl ParquetPlanBuilder {
         let schema_map =
             ParquetSchemaMap::try_new(&metadata, ArrowReaderOptions::new(), &self.session)?;
         self.build_semi_join_with_schema_map(
-            metadata,
-            schema_map,
-            key_col,
-            proj_cols,
-            order,
-            order_mode,
-            scheduler,
+            metadata, schema_map, key_col, proj_cols, order, order_mode, scheduler,
         )
     }
 
@@ -401,7 +395,10 @@ impl ParquetPlanBuilder {
         if self.conjuncts.is_empty() {
             return self.build_with_schema_map(metadata, schema_map);
         }
-        let bloom_store = Arc::new(ParquetBloomStore::new(self.object_id, Arc::clone(&metadata)));
+        let bloom_store = Arc::new(ParquetBloomStore::new(
+            self.object_id,
+            Arc::clone(&metadata),
+        ));
         let rg_indices: Vec<usize> = match self.surviving_row_groups {
             Some(ref rgs) => rgs.clone(),
             None => (0..metadata.num_row_groups()).collect(),
@@ -439,7 +436,10 @@ impl ParquetPlanBuilder {
         metadata: Arc<ParquetMetaData>,
         schema_map: ParquetSchemaMap,
     ) -> VortexResult<Arc<Plan>> {
-        let bloom_store = Arc::new(ParquetBloomStore::new(self.object_id, Arc::clone(&metadata)));
+        let bloom_store = Arc::new(ParquetBloomStore::new(
+            self.object_id,
+            Arc::clone(&metadata),
+        ));
         let rg_indices: Vec<usize> = match self.surviving_row_groups {
             Some(ref rgs) => rgs.clone(),
             None => (0..metadata.num_row_groups()).collect(),
@@ -655,7 +655,10 @@ impl ParquetPlanBuilder {
                             .column(c)
                             .uncompressed_size()
                             .max(rg.column(c).compressed_size());
-                        if best_multi.as_ref().is_none_or(|(best_w, _)| weight > *best_w) {
+                        if best_multi
+                            .as_ref()
+                            .is_none_or(|(best_w, _)| weight > *best_w)
+                        {
                             best_multi = Some((weight, ranges));
                         }
                     } else if fallback_single.is_none() {
@@ -921,7 +924,8 @@ mod tests {
         for base in [0_i32, 1000, 2000] {
             let k = Int32Array::from_iter_values(base..base + 100);
             let v = Int32Array::from_iter_values((base..base + 100).map(|x| x * 2));
-            let s = StringArray::from_iter_values((0..100).map(|i| format!("payload_{base}_{i:064}")));
+            let s =
+                StringArray::from_iter_values((0..100).map(|i| format!("payload_{base}_{i:064}")));
             let batch = RecordBatch::try_new(
                 Arc::clone(&schema),
                 vec![Arc::new(k), Arc::new(v), Arc::new(s)],
@@ -972,10 +976,19 @@ mod tests {
         let ((meta, _map, surviving), _gets, _bytes) = run_sans_io(
             &scheduler,
             &file_bytes,
-            loader.load_pruned(&proj_cols, std::slice::from_ref(&conjunct), &session, &mut io_cx),
+            loader.load_pruned(
+                &proj_cols,
+                std::slice::from_ref(&conjunct),
+                &session,
+                &mut io_cx,
+            ),
         )?;
 
-        assert_eq!(surviving, vec![1], "Only RowGroup 1 should survive min/max pruning");
+        assert_eq!(
+            surviving,
+            vec![1],
+            "Only RowGroup 1 should survive min/max pruning"
+        );
         let pi = meta
             .page_index()
             .ok_or_else(|| vortex_error::vortex_err!("Expected selective PageIndex"))?;
@@ -995,7 +1008,8 @@ mod tests {
     }
 
     #[test]
-    fn statistics_converter_gotchas_and_ieee754_float_pruning_without_nan_count() -> VortexResult<()> {
+    fn statistics_converter_gotchas_and_ieee754_float_pruning_without_nan_count() -> VortexResult<()>
+    {
         // 1. Guard 4: Empty `OffsetIndex` must return `None` without panicking (`last().unwrap()`).
         let empty_oi = OffsetIndexMetaData {
             page_locations: Vec::new(),
@@ -1095,8 +1109,11 @@ mod tests {
         );
 
         let session = ParquetSession::new();
-        let schema_map =
-            ParquetSchemaMap::try_new(&patched_meta, parquet::arrow::arrow_reader::ArrowReaderOptions::new(), &session)?;
+        let schema_map = ParquetSchemaMap::try_new(
+            &patched_meta,
+            parquet::arrow::arrow_reader::ArrowReaderOptions::new(),
+            &session,
+        )?;
 
         let st0 = ParquetStatsExtractor::extract_row_group_stats(
             &patched_meta,
@@ -1263,13 +1280,8 @@ mod tests {
         let scope = scheduler.scope();
         let mut io_sess = scheduler.session(&scope);
         let bloom_store = Arc::new(ParquetBloomStore::new(obj_id, Arc::clone(&meta_2rtt)));
-        let zone_src = ParquetZoneSource::new(
-            0,
-            Arc::clone(&meta_2rtt),
-            schema_map,
-            session,
-            bloom_store,
-        );
+        let zone_src =
+            ParquetZoneSource::new(0, Arc::clone(&meta_2rtt), schema_map, session, bloom_store);
 
         // `tiny == 25` sits INSIDE min..max `[10, 30]`, so min/max CANNOT prune it — ONLY 2-RTT `ArrowSbbf` prunes it!
         let eq_absent = PredicateExpr::Compare {
@@ -1290,8 +1302,15 @@ mod tests {
             &file_bytes,
             zone_src.eval_conjunct_row_sets(&conj_absent, &mut io_cx),
         )?;
-        assert_eq!(falsified, RowSet::from_range(0..3), "Bloom filter must prune in-range missing value 25");
-        assert_eq!(gets, 2, "Missing bloom_filter_length must complete in 2-RTT header+bitset reads");
+        assert_eq!(
+            falsified,
+            RowSet::from_range(0..3),
+            "Bloom filter must prune in-range missing value 25"
+        );
+        assert_eq!(
+            gets, 2,
+            "Missing bloom_filter_length must complete in 2-RTT header+bitset reads"
+        );
 
         // `flt == +0.0` (CompareMode::Float) MUST NOT prune a chunk containing `-0.0`!
         let eq_pos_zero = PredicateExpr::Compare {
@@ -1355,8 +1374,11 @@ mod tests {
             .build();
 
         let n = 128usize;
-        let pure_dict = StringArray::from_iter_values((0..n).map(|i| if i % 2 == 0 { "A" } else { "B" }));
-        let mixed_dict = StringArray::from_iter_values((0..n).map(|i| format!("unique_long_string_entry_{i:032}")));
+        let pure_dict =
+            StringArray::from_iter_values((0..n).map(|i| if i % 2 == 0 { "A" } else { "B" }));
+        let mixed_dict = StringArray::from_iter_values(
+            (0..n).map(|i| format!("unique_long_string_entry_{i:032}")),
+        );
         let delta_i32 = Int32Array::from_iter_values((0..128_i32).map(|i| i * 3 - 50));
         let bss_f64 = Float64Array::from_iter_values(
             (0..n).map(|i| f64::from(u32::try_from(i).unwrap_or(0)) * 1.25),
@@ -1392,9 +1414,14 @@ mod tests {
         .map_err(super::metadata::pq_err)?
         .with_page_index_policy(parquet::file::metadata::PageIndexPolicy::Skip);
         meta_dec
-            .push_range(0..u64::try_from(file_bytes.len()).unwrap_or(0), file_bytes.clone())
+            .push_range(
+                0..u64::try_from(file_bytes.len()).unwrap_or(0),
+                file_bytes.clone(),
+            )
             .map_err(super::metadata::pq_err)?;
-        let parquet::DecodeResult::Data(raw_meta) = meta_dec.try_decode().map_err(super::metadata::pq_err)? else {
+        let parquet::DecodeResult::Data(raw_meta) =
+            meta_dec.try_decode().map_err(super::metadata::pq_err)?
+        else {
             vortex_error::vortex_bail!("Expected metadata");
         };
         let meta = Arc::new(raw_meta);
@@ -1439,7 +1466,11 @@ mod tests {
         assert_eq!(dict_reqs.len(), 1);
         let data_off = u64::try_from(meta.row_group(0).column(0).data_page_offset()).unwrap_or(0);
         if let crate::io::ByteRead::Range { offset, len, .. } = dict_reqs[0].target.read {
-            assert_eq!(offset + u64::from(len), data_off, "Values leaf must read ZERO data-page bytes!");
+            assert_eq!(
+                offset + u64::from(len),
+                data_off,
+                "Values leaf must read ZERO data-page bytes!"
+            );
         }
 
         // Field 1..5 MUST be `Plan::Leaf` with `SeekGranularity::RowGroup` (no OffsetIndex).
@@ -1457,7 +1488,8 @@ mod tests {
             Vec::new(),
             RowSpace::Dense,
         ));
-        let scan = Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::RowOrdered);
+        let scan =
+            Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::RowOrdered);
         let mut workers: Vec<_> = (0..4).map(|_| scan.worker()).collect();
         let mut emitted_rows = 0usize;
         let mut now_ns = 1_000u64;
@@ -1492,10 +1524,12 @@ mod tests {
         let schema_type = Arc::new(parse_message_type(msg).map_err(super::metadata::pq_err)?);
         let props = Arc::new(WriterProperties::builder().build());
         let mut out = Vec::new();
-        let mut file_writer =
-            SerializedFileWriter::new(&mut out, schema_type, props).map_err(super::metadata::pq_err)?;
+        let mut file_writer = SerializedFileWriter::new(&mut out, schema_type, props)
+            .map_err(super::metadata::pq_err)?;
         {
-            let mut rg = file_writer.next_row_group().map_err(super::metadata::pq_err)?;
+            let mut rg = file_writer
+                .next_row_group()
+                .map_err(super::metadata::pq_err)?;
             if let Some(mut col) = rg.next_column().map_err(super::metadata::pq_err)? {
                 // Julian day 2440588 = 1970-01-01 + nanos
                 let mut v1 = Int96::new();
@@ -1531,7 +1565,8 @@ mod tests {
             Vec::new(),
             RowSpace::Dense,
         ));
-        let scan = Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::Unordered);
+        let scan =
+            Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::Unordered);
         let mut worker = scan.worker();
         let mut total = 0usize;
         for step in 0..16 {
@@ -1560,7 +1595,11 @@ mod tests {
         let fsl_item = Arc::new(Field::new("item", DataType::Float32, false));
         let schema = Arc::new(Schema::new(vec![
             Field::new("nested_50", DataType::List(Arc::clone(&item_field)), true),
-            Field::new("vec_fsl", DataType::FixedSizeList(Arc::clone(&fsl_item), 64), false),
+            Field::new(
+                "vec_fsl",
+                DataType::FixedSizeList(Arc::clone(&fsl_item), 64),
+                false,
+            ),
         ]));
 
         let num_parents = 200usize;
@@ -1576,7 +1615,8 @@ mod tests {
             )));
         }
         let inner_struct = StructArray::new(Fields::from(struct_fields_vec), struct_cols, None);
-        let offsets = OffsetBuffer::from_lengths(std::iter::repeat_n(elems_per_parent, num_parents));
+        let offsets =
+            OffsetBuffer::from_lengths(std::iter::repeat_n(elems_per_parent, num_parents));
         let list_50 = ListArray::new(item_field, offsets, Arc::new(inner_struct), None);
 
         let fsl_vals = arrow_array::Float32Array::from_iter_values(
@@ -1613,7 +1653,9 @@ mod tests {
         meta_dec
             .push_range(0..file_len, file_bytes.clone())
             .map_err(super::metadata::pq_err)?;
-        let parquet::DecodeResult::Data(raw_meta) = meta_dec.try_decode().map_err(super::metadata::pq_err)? else {
+        let parquet::DecodeResult::Data(raw_meta) =
+            meta_dec.try_decode().map_err(super::metadata::pq_err)?
+        else {
             vortex_error::vortex_bail!("Expected metadata with page index");
         };
         let meta = Arc::new(raw_meta);
@@ -1682,8 +1724,16 @@ mod tests {
             sub_decoded.push((format!("f_{sub_idx}"), arr));
         }
 
-        assert_eq!(pack_50.cache_stats().misses(), 1, "Dremel list shell must be cached on leaf 0");
-        assert_eq!(pack_50.cache_stats().hits(), 49, "All 49 remaining struct leaves must reuse cached Dremel offsets!");
+        assert_eq!(
+            pack_50.cache_stats().misses(),
+            1,
+            "Dremel list shell must be cached on leaf 0"
+        );
+        assert_eq!(
+            pack_50.cache_stats().hits(),
+            49,
+            "All 49 remaining struct leaves must reuse cached Dremel offsets!"
+        );
         let reassembled = ShreddedPack::reassemble_shared_list_struct(sub_decoded)?;
         assert_eq!(reassembled.len(), 30);
 
@@ -1721,7 +1771,8 @@ mod tests {
             session,
         );
         let sparse_rows = RowSet::from_indices(vec![5, 185]); // Only 2 of 10 pages!
-        let full_fsl_bytes = u64::try_from(meta.row_group(0).column(50).compressed_size()).unwrap_or(1);
+        let full_fsl_bytes =
+            u64::try_from(meta.row_group(0).column(50).compressed_size()).unwrap_or(1);
         let planned = pack_fsl.planned_ranges(&sparse_rows, &[50])?;
         let fetched_fsl_bytes: u64 = planned.iter().map(|r| r.end - r.start).sum();
         assert!(
@@ -1766,7 +1817,11 @@ mod tests {
         let jsons0 = StringArray::from(vec![r#"{"a":1}"#, r#"{"a":2}"#]);
         let batch0 = RecordBatch::try_new(
             Arc::clone(&schema),
-            vec![ArrowArrayRef::from(var0), Arc::new(uuids0), Arc::new(jsons0)],
+            vec![
+                ArrowArrayRef::from(var0),
+                Arc::new(uuids0),
+                Arc::new(jsons0),
+            ],
         )
         .map_err(|e| vortex_err!("{e}"))?;
         writer.write(&batch0).map_err(super::metadata::pq_err)?;
@@ -1780,7 +1835,11 @@ mod tests {
         let jsons1 = StringArray::from(vec![r#"{"b":true}"#, r#"null"#]);
         let batch1 = RecordBatch::try_new(
             Arc::clone(&schema),
-            vec![ArrowArrayRef::from(var1), Arc::new(uuids1), Arc::new(jsons1)],
+            vec![
+                ArrowArrayRef::from(var1),
+                Arc::new(uuids1),
+                Arc::new(jsons1),
+            ],
         )
         .map_err(|e| vortex_err!("{e}"))?;
         writer.write(&batch1).map_err(super::metadata::pq_err)?;
@@ -1808,7 +1867,8 @@ mod tests {
             Vec::new(),
             RowSpace::Dense,
         ));
-        let scan = Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::RowOrdered);
+        let scan =
+            Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::RowOrdered);
         let mut worker = scan.worker();
         let mut batches = Vec::new();
         for step in 0..32 {
@@ -1821,18 +1881,32 @@ mod tests {
             }
         }
         let total_rows: usize = batches.iter().map(|b| b.len()).sum();
-        assert_eq!(total_rows, 4, "Both Variant+UUID+JSON row groups must decode independently");
+        assert_eq!(
+            total_rows, 4,
+            "Both Variant+UUID+JSON row groups must decode independently"
+        );
 
         // Verify extension DTypes survived: field 0 is `DType::Variant`, fields 1 & 2 are `DType::Extension`!
         let first_st = batches[0]
             .as_opt::<vortex_array::arrays::Struct>()
             .ok_or_else(|| vortex_error::vortex_err!("Expected StructArray"))?;
-        assert!(matches!(first_st.unmasked_field(0).dtype(), vortex_array::dtype::DType::Variant(_)));
-        assert!(matches!(first_st.unmasked_field(1).dtype(), vortex_array::dtype::DType::Extension(_)));
-        assert!(matches!(first_st.unmasked_field(2).dtype(), vortex_array::dtype::DType::Extension(_)));
+        assert!(matches!(
+            first_st.unmasked_field(0).dtype(),
+            vortex_array::dtype::DType::Variant(_)
+        ));
+        assert!(matches!(
+            first_st.unmasked_field(1).dtype(),
+            vortex_array::dtype::DType::Extension(_)
+        ));
+        assert!(matches!(
+            first_st.unmasked_field(2).dtype(),
+            vortex_array::dtype::DType::Extension(_)
+        ));
 
         let mut exec_ctx = session.create_execution_ctx();
-        let json_val = first_st.unmasked_field(2).execute_scalar(0, &mut exec_ctx)?;
+        let json_val = first_st
+            .unmasked_field(2)
+            .execute_scalar(0, &mut exec_ctx)?;
         assert!(!json_val.is_null());
         Ok(())
     }
@@ -1845,12 +1919,21 @@ mod tests {
             Field::new("l_quantity", DataType::Float64, false),
         ]));
         let rows = 5_000_i32;
-        let shipdate = Int32Array::from_iter_values((0..rows).map(|i| 8000 + ((i * 2500) / rows) + (i % 7)));
-        let discount = arrow_array::Float64Array::from_iter_values((0..rows).map(|i| f64::from(u32::try_from(i % 11).unwrap_or(0)) * 0.01));
-        let quantity = arrow_array::Float64Array::from_iter_values((0..rows).map(|i| 1.0 + f64::from(u32::try_from(i % 50).unwrap_or(0))));
+        let shipdate =
+            Int32Array::from_iter_values((0..rows).map(|i| 8000 + ((i * 2500) / rows) + (i % 7)));
+        let discount = arrow_array::Float64Array::from_iter_values(
+            (0..rows).map(|i| f64::from(u32::try_from(i % 11).unwrap_or(0)) * 0.01),
+        );
+        let quantity = arrow_array::Float64Array::from_iter_values(
+            (0..rows).map(|i| 1.0 + f64::from(u32::try_from(i % 50).unwrap_or(0))),
+        );
         let batch = RecordBatch::try_new(
             Arc::clone(&schema),
-            vec![Arc::new(shipdate.clone()), Arc::new(discount.clone()), Arc::new(quantity)],
+            vec![
+                Arc::new(shipdate.clone()),
+                Arc::new(discount.clone()),
+                Arc::new(quantity),
+            ],
         )
         .map_err(|e| vortex_err!("{e}"))?;
 
@@ -1914,7 +1997,8 @@ mod tests {
                 .open_pruned(file_len, &bp.masks.total_cols, &bp.conjuncts, &mut io_cx),
         )?;
 
-        let scan = Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::Unordered);
+        let scan =
+            Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::Unordered);
         let mut worker = scan.worker();
         let mut total = 0usize;
         for step in 0..256 {
@@ -1961,7 +2045,10 @@ mod tests {
         let payload = StringArray::from_iter_values((0..64).map(|i| format!("row_{i:032}")));
         let batch = RecordBatch::try_new(
             Arc::clone(&schema),
-            vec![Arc::new(arrow_array::UInt64Array::from(ids)), Arc::new(payload)],
+            vec![
+                Arc::new(arrow_array::UInt64Array::from(ids)),
+                Arc::new(payload),
+            ],
         )
         .map_err(|e| vortex_err!("{e}"))?;
         writer.write(&batch).map_err(super::metadata::pq_err)?;

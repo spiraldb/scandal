@@ -69,11 +69,7 @@ impl DictPushdown {
         }
     }
 
-    fn project_dtype(
-        dtype: &DType,
-        projected: &[(FieldId, Arc<Plan>)],
-        cols: &ColMask,
-    ) -> DType {
+    fn project_dtype(dtype: &DType, projected: &[(FieldId, Arc<Plan>)], cols: &ColMask) -> DType {
         if cols.is_all() {
             return dtype.clone();
         }

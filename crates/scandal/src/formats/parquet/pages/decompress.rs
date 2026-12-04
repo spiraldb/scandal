@@ -36,9 +36,7 @@ impl PageRangePlanner {
         file_len: u64,
     ) -> VortexResult<Range<u64>> {
         if let Some(ext_path) = col_meta.file_path() {
-            vortex_bail!(
-                "Parquet external column chunk file_path {ext_path:?} is unsupported"
-            );
+            vortex_bail!("Parquet external column chunk file_path {ext_path:?} is unsupported");
         }
         let data_off_i64 = col_meta.data_page_offset();
         vortex_ensure!(
@@ -172,7 +170,8 @@ impl PageRangePlanner {
             return Ok(Vec::new());
         }
 
-        let Some(locs) = locations.filter(|l| Self::offset_index_is_sound(l, &chunk_range, rg_rows))
+        let Some(locs) =
+            locations.filter(|l| Self::offset_index_is_sound(l, &chunk_range, rg_rows))
         else {
             return Ok(vec![chunk_range]);
         };
@@ -397,10 +396,8 @@ impl PageStream {
     ) -> VortexResult<Self> {
         let total_rows = usize::try_from(rg_rows)
             .map_err(|e| vortex_err!("RowGroup row count overflow: {e}"))?;
-        let inner =
-            SerializedPageReader::new(reader, col_meta, total_rows, locations).map_err(|e| {
-                vortex_err!("Failed to construct Parquet SerializedPageReader: {e}")
-            })?;
+        let inner = SerializedPageReader::new(reader, col_meta, total_rows, locations)
+            .map_err(|e| vortex_err!("Failed to construct Parquet SerializedPageReader: {e}"))?;
         Ok(Self { inner })
     }
 
@@ -501,46 +498,46 @@ impl ThreadCodecPool {
         let opts = CodecOptionsBuilder::default().build();
         let tls_result = THREAD_CODECS
             .try_with(|cell| -> Option<VortexResult<()>> {
-            let Ok(mut codecs) = cell.try_borrow_mut() else {
-                return None;
-            };
-            if let Some((_, codec)) = codecs.iter_mut().find(|(c, _)| *c == compression) {
-                return Some(
-                    codec
-                        .decompress(input, output, Some(uncompressed_size))
-                        .map(|_| ())
-                        .map_err(|e| vortex_err!("Parquet page decompression failed: {e}")),
-                );
-            }
-            let created = match create_codec(compression, &opts) {
-                Ok(Some(c)) => c,
-                Ok(None) => return Some(Ok(())),
-                Err(e) => {
-                    return Some(Err(vortex_err!("Failed to create Parquet codec: {e}")));
+                let Ok(mut codecs) = cell.try_borrow_mut() else {
+                    return None;
+                };
+                if let Some((_, codec)) = codecs.iter_mut().find(|(c, _)| *c == compression) {
+                    return Some(
+                        codec
+                            .decompress(input, output, Some(uncompressed_size))
+                            .map(|_| ())
+                            .map_err(|e| vortex_err!("Parquet page decompression failed: {e}")),
+                    );
                 }
-            };
-            if codecs.len() < 8 {
-                codecs.push((compression, created));
-                let last_idx = codecs.len() - 1;
-                Some(
-                    codecs[last_idx]
-                        .1
-                        .decompress(input, output, Some(uncompressed_size))
-                        .map(|_| ())
-                        .map_err(|e| vortex_err!("Parquet page decompression failed: {e}")),
-                )
-            } else {
-                let mut one_shot = created;
-                Some(
-                    one_shot
-                        .decompress(input, output, Some(uncompressed_size))
-                        .map(|_| ())
-                        .map_err(|e| vortex_err!("Parquet page decompression failed: {e}")),
-                )
-            }
-        })
-        .ok()
-        .flatten();
+                let created = match create_codec(compression, &opts) {
+                    Ok(Some(c)) => c,
+                    Ok(None) => return Some(Ok(())),
+                    Err(e) => {
+                        return Some(Err(vortex_err!("Failed to create Parquet codec: {e}")));
+                    }
+                };
+                if codecs.len() < 8 {
+                    codecs.push((compression, created));
+                    let last_idx = codecs.len() - 1;
+                    Some(
+                        codecs[last_idx]
+                            .1
+                            .decompress(input, output, Some(uncompressed_size))
+                            .map(|_| ())
+                            .map_err(|e| vortex_err!("Parquet page decompression failed: {e}")),
+                    )
+                } else {
+                    let mut one_shot = created;
+                    Some(
+                        one_shot
+                            .decompress(input, output, Some(uncompressed_size))
+                            .map(|_| ())
+                            .map_err(|e| vortex_err!("Parquet page decompression failed: {e}")),
+                    )
+                }
+            })
+            .ok()
+            .flatten();
 
         if let Some(res) = tls_result {
             return res;
@@ -706,8 +703,7 @@ impl FastPageDecompressor {
         raw: &Bytes,
         col_meta: &ColumnChunkMetaData,
     ) -> VortexResult<Option<Page>> {
-        let Some((header_len, uncomp_len, comp_len, sub)) = Self::parse_header(raw.as_ref())
-        else {
+        let Some((header_len, uncomp_len, comp_len, sub)) = Self::parse_header(raw.as_ref()) else {
             return Ok(None);
         };
         if header_len.checked_add(comp_len) != Some(raw.len()) {

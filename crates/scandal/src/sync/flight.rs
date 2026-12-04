@@ -217,9 +217,7 @@ where
     }
 
     #[cfg(not(feature = "loom"))]
-    fn lock_slot(
-        state: &Mutex<FlightState<V>>,
-    ) -> parking_lot::MutexGuard<'_, FlightState<V>> {
+    fn lock_slot(state: &Mutex<FlightState<V>>) -> parking_lot::MutexGuard<'_, FlightState<V>> {
         state.lock()
     }
 }
@@ -330,9 +328,9 @@ impl<K: Eq + Hash + Clone, V: Clone> Drop for FlightLeader<K, V> {
                     }
                     Some(q)
                 }
-                FlightState::Abandoned { .. }
-                | FlightState::Ready(_)
-                | FlightState::Failed(_) => None,
+                FlightState::Abandoned { .. } | FlightState::Ready(_) | FlightState::Failed(_) => {
+                    None
+                }
             }
         };
 

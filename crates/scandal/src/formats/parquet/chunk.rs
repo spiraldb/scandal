@@ -89,8 +89,10 @@ pub fn is_all_dictionary_encoded(col_meta: &ColumnChunkMetaData) -> bool {
     if let Some(stats) = col_meta.page_encoding_stats() {
         let mut saw_data_page = false;
         for entry in stats {
-            if matches!(entry.page_type, PageType::DATA_PAGE | PageType::DATA_PAGE_V2)
-                && entry.count > 0
+            if matches!(
+                entry.page_type,
+                PageType::DATA_PAGE | PageType::DATA_PAGE_V2
+            ) && entry.count > 0
             {
                 saw_data_page = true;
                 if !matches!(
@@ -116,9 +118,9 @@ pub(crate) fn slice_range_pairs_from_read_buffers(
     let targets = ParquetRangeSlicer::build_targets(object_id, needed_ranges)?;
     let mut entries = Vec::with_capacity(targets.len());
     for target in targets {
-        let handle = bufs.get(&target).ok_or_else(|| {
-            vortex_err!("Missing ReadBuffer for Parquet ReadTarget {target:?}")
-        })?;
+        let handle = bufs
+            .get(&target)
+            .ok_or_else(|| vortex_err!("Missing ReadBuffer for Parquet ReadTarget {target:?}"))?;
         entries.push((target, handle.clone()));
     }
     let mut out = Vec::with_capacity(needed_ranges.len());
@@ -215,7 +217,9 @@ impl ParquetColumnChunk {
 
 impl LeafNode for ParquetColumnChunk {
     fn row_count(&self) -> u64 {
-        self.window_range.end.saturating_sub(self.window_range.start)
+        self.window_range
+            .end
+            .saturating_sub(self.window_range.start)
     }
 
     fn dtype(&self) -> &DType {
@@ -276,7 +280,10 @@ impl LeafNode for ParquetColumnChunk {
             return None;
         }
         let storage_dtype = probe_storage_dtype(&self.dtype)?;
-        let win_len = self.window_range.end.saturating_sub(self.window_range.start);
+        let win_len = self
+            .window_range
+            .end
+            .saturating_sub(self.window_range.start);
         if keys.len == 0 || win_len == 0 {
             return Some(Ok(RowSet::empty()));
         }
@@ -410,7 +417,8 @@ impl ParquetColumnChunk {
         let phys = self.col_meta.column_type();
         let raw = reader.slice_range(off, len)?;
 
-        if let Some(cached) = DecompressedPageCache::get(self.file_len, off, compression, phys, &raw)
+        if let Some(cached) =
+            DecompressedPageCache::get(self.file_len, off, compression, phys, &raw)
         {
             return Ok(cached);
         }
@@ -602,9 +610,10 @@ impl LeafNode for ParquetDictValuesLeaf {
         if self.cached_values.get().is_some() {
             return;
         }
-        if let Ok(targets) =
-            ParquetRangeSlicer::build_targets(self.object_id, std::slice::from_ref(&self.dict_range))
-        {
+        if let Ok(targets) = ParquetRangeSlicer::build_targets(
+            self.object_id,
+            std::slice::from_ref(&self.dict_range),
+        ) {
             for target in targets {
                 out.push(IoRequest::new(
                     IoRequestId(0),
@@ -722,7 +731,9 @@ impl ParquetDictCodesLeaf {
 
 impl LeafNode for ParquetDictCodesLeaf {
     fn row_count(&self) -> u64 {
-        self.window_range.end.saturating_sub(self.window_range.start)
+        self.window_range
+            .end
+            .saturating_sub(self.window_range.start)
     }
 
     fn dtype(&self) -> &DType {
@@ -927,7 +938,10 @@ impl ParquetRowGroupFieldTable {
             DType::Struct(sf, _) => sf
                 .field_by_index(root_idx)
                 .ok_or_else(|| vortex_err!("Missing Vortex struct field {root_idx}"))?,
-            _ => self.session.arrow().from_arrow_field(arrow_field.as_ref())?,
+            _ => self
+                .session
+                .arrow()
+                .from_arrow_field(arrow_field.as_ref())?,
         };
 
         let parquet_schema = self.metadata.file_metadata().schema_descr();
@@ -1361,7 +1375,12 @@ fn probe_plain_present_values(
                 present,
                 |idx| {
                     let o = idx * 4;
-                    i64::from(i32::from_le_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]))
+                    i64::from(i32::from_le_bytes([
+                        raw[o],
+                        raw[o + 1],
+                        raw[o + 2],
+                        raw[o + 3],
+                    ]))
                 },
                 i_keys,
                 order,
@@ -1377,7 +1396,12 @@ fn probe_plain_present_values(
                 present,
                 |idx| {
                     let o = idx * 4;
-                    u64::from(u32::from_le_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]))
+                    u64::from(u32::from_le_bytes([
+                        raw[o],
+                        raw[o + 1],
+                        raw[o + 2],
+                        raw[o + 3],
+                    ]))
                 },
                 u_keys,
                 order,
@@ -1469,7 +1493,12 @@ fn probe_plain_present_values(
                 present,
                 |idx| {
                     let o = idx * 4;
-                    f64::from(f32::from_le_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]))
+                    f64::from(f32::from_le_bytes([
+                        raw[o],
+                        raw[o + 1],
+                        raw[o + 2],
+                        raw[o + 3],
+                    ]))
                 },
                 f_keys,
                 order,
@@ -1577,7 +1606,12 @@ fn probe_dict_present_values(
     let non_null = SortedNullSpan::non_null(present);
 
     match (dict, keys) {
-        (DecodedDictValues::DeferredUtf8 { raw_bytes, slices, .. }, ParsedProbeKeys::Bytes(b_keys)) => {
+        (
+            DecodedDictValues::DeferredUtf8 {
+                raw_bytes, slices, ..
+            },
+            ParsedProbeKeys::Bytes(b_keys),
+        ) => {
             let dict_slices: Vec<&[u8]> = slices.iter().map(|r| &raw_bytes[r.clone()]).collect();
             let sorted_asc = dict_slices.windows(2).all(|w| w[0] <= w[1]);
             Ok(CompressedProbe::probe_dict_ord(
@@ -1603,7 +1637,8 @@ fn probe_dict_present_values(
                     let view = v.as_view();
                     let off = view.offset as usize;
                     let len = view.size as usize;
-                    dict_slices.push(&vbv.buffer(view.buffer_index as usize).as_slice()[off..off + len]);
+                    dict_slices
+                        .push(&vbv.buffer(view.buffer_index as usize).as_slice()[off..off + len]);
                 }
             }
             let sorted_asc = dict_slices.windows(2).all(|w| w[0] <= w[1]);
@@ -1630,21 +1665,33 @@ fn probe_dict_present_values(
                     ))
                 }
                 PType::I32 => {
-                    let widened: Vec<i64> = prim.as_slice::<i32>().iter().map(|&v| i64::from(v)).collect();
+                    let widened: Vec<i64> = prim
+                        .as_slice::<i32>()
+                        .iter()
+                        .map(|&v| i64::from(v))
+                        .collect();
                     let sorted_asc = widened.windows(2).all(|w| w[0] <= w[1]);
                     Ok(CompressedProbe::probe_dict_ord(
                         codes, non_null, &widened, sorted_asc, i_keys, false, order,
                     ))
                 }
                 PType::I16 => {
-                    let widened: Vec<i64> = prim.as_slice::<i16>().iter().map(|&v| i64::from(v)).collect();
+                    let widened: Vec<i64> = prim
+                        .as_slice::<i16>()
+                        .iter()
+                        .map(|&v| i64::from(v))
+                        .collect();
                     let sorted_asc = widened.windows(2).all(|w| w[0] <= w[1]);
                     Ok(CompressedProbe::probe_dict_ord(
                         codes, non_null, &widened, sorted_asc, i_keys, false, order,
                     ))
                 }
                 PType::I8 => {
-                    let widened: Vec<i64> = prim.as_slice::<i8>().iter().map(|&v| i64::from(v)).collect();
+                    let widened: Vec<i64> = prim
+                        .as_slice::<i8>()
+                        .iter()
+                        .map(|&v| i64::from(v))
+                        .collect();
                     let sorted_asc = widened.windows(2).all(|w| w[0] <= w[1]);
                     Ok(CompressedProbe::probe_dict_ord(
                         codes, non_null, &widened, sorted_asc, i_keys, false, order,
@@ -1666,21 +1713,33 @@ fn probe_dict_present_values(
                     ))
                 }
                 PType::U32 => {
-                    let widened: Vec<u64> = prim.as_slice::<u32>().iter().map(|&v| u64::from(v)).collect();
+                    let widened: Vec<u64> = prim
+                        .as_slice::<u32>()
+                        .iter()
+                        .map(|&v| u64::from(v))
+                        .collect();
                     let sorted_asc = widened.windows(2).all(|w| w[0] <= w[1]);
                     Ok(CompressedProbe::probe_dict_ord(
                         codes, non_null, &widened, sorted_asc, u_keys, false, order,
                     ))
                 }
                 PType::U16 => {
-                    let widened: Vec<u64> = prim.as_slice::<u16>().iter().map(|&v| u64::from(v)).collect();
+                    let widened: Vec<u64> = prim
+                        .as_slice::<u16>()
+                        .iter()
+                        .map(|&v| u64::from(v))
+                        .collect();
                     let sorted_asc = widened.windows(2).all(|w| w[0] <= w[1]);
                     Ok(CompressedProbe::probe_dict_ord(
                         codes, non_null, &widened, sorted_asc, u_keys, false, order,
                     ))
                 }
                 PType::U8 => {
-                    let widened: Vec<u64> = prim.as_slice::<u8>().iter().map(|&v| u64::from(v)).collect();
+                    let widened: Vec<u64> = prim
+                        .as_slice::<u8>()
+                        .iter()
+                        .map(|&v| u64::from(v))
+                        .collect();
                     let sorted_asc = widened.windows(2).all(|w| w[0] <= w[1]);
                     Ok(CompressedProbe::probe_dict_ord(
                         codes, non_null, &widened, sorted_asc, u_keys, false, order,
@@ -1715,7 +1774,9 @@ fn probe_dict_present_values(
                 other => vortex_bail!("Unexpected float dict ptype {other}"),
             }
         }
-        _ => vortex_bail!("Incompatible dictionary and probe key domain in probe_dict_present_values"),
+        _ => vortex_bail!(
+            "Incompatible dictionary and probe key domain in probe_dict_present_values"
+        ),
     }
 }
 
@@ -1750,13 +1811,15 @@ fn probe_decoded_present_array(
                 let s = prim.as_slice::<i8>();
                 Ok(gallop_ord_fn(n, |i| i64::from(s[i]), i_keys, order))
             }
-            (PType::U64, ParsedProbeKeys::Unsigned(u_keys)) => Ok(CompressedProbe::probe_plain_ord(
-                prim.as_slice::<u64>(),
-                non_null,
-                u_keys,
-                false,
-                order,
-            )),
+            (PType::U64, ParsedProbeKeys::Unsigned(u_keys)) => {
+                Ok(CompressedProbe::probe_plain_ord(
+                    prim.as_slice::<u64>(),
+                    non_null,
+                    u_keys,
+                    false,
+                    order,
+                ))
+            }
             (PType::U32, ParsedProbeKeys::Unsigned(u_keys)) => {
                 let s = prim.as_slice::<u32>();
                 Ok(gallop_ord_fn(n, |i| u64::from(s[i]), u_keys, order))

@@ -79,24 +79,39 @@ impl PlainDecoder {
             PhysicalType::BOOLEAN => Self::decode_boolean(encoding, values, page_valid, dtype),
             PhysicalType::INT32 => {
                 if let DType::Decimal(dec_dt, _) = dtype {
-                    Self::decode_int32_decimal(encoding, values, page_valid, *dec_dt, dtype.is_nullable())
+                    Self::decode_int32_decimal(
+                        encoding,
+                        values,
+                        page_valid,
+                        *dec_dt,
+                        dtype.is_nullable(),
+                    )
                 } else {
                     Self::decode_int32(encoding, values, page_valid, dtype)
                 }
             }
             PhysicalType::INT64 => {
                 if let DType::Decimal(dec_dt, _) = dtype {
-                    Self::decode_int64_decimal(encoding, values, page_valid, *dec_dt, dtype.is_nullable())
+                    Self::decode_int64_decimal(
+                        encoding,
+                        values,
+                        page_valid,
+                        *dec_dt,
+                        dtype.is_nullable(),
+                    )
                 } else {
                     Self::decode_int64(encoding, values, page_valid, dtype)
                 }
             }
             PhysicalType::FLOAT => Self::decode_float32(encoding, values, page_valid, dtype),
             PhysicalType::DOUBLE => Self::decode_float64(encoding, values, page_valid, dtype),
-            PhysicalType::BYTE_ARRAY => Self::decode_byte_array(encoding, values, page_valid, dtype),
+            PhysicalType::BYTE_ARRAY => {
+                Self::decode_byte_array(encoding, values, page_valid, dtype)
+            }
             PhysicalType::FIXED_LEN_BYTE_ARRAY => {
-                let width = usize::try_from(fixed_type_len)
-                    .map_err(|e| vortex_err!("Invalid FIXED_LEN_BYTE_ARRAY length {fixed_type_len}: {e}"))?;
+                let width = usize::try_from(fixed_type_len).map_err(|e| {
+                    vortex_err!("Invalid FIXED_LEN_BYTE_ARRAY length {fixed_type_len}: {e}")
+                })?;
                 Self::decode_fixed_len_byte_array(encoding, width, values, page_valid, dtype)
             }
             PhysicalType::INT96 => Self::decode_int96(encoding, values, page_valid, dtype),
@@ -177,7 +192,8 @@ impl PlainDecoder {
                 "Truncated PLAIN INT32 page: need {byte_len}, have {}",
                 values.len()
             );
-            let aligned = ByteBuffer::from(values.slice(..byte_len)).aligned(Alignment::of::<i32>());
+            let aligned =
+                ByteBuffer::from(values.slice(..byte_len)).aligned(Alignment::of::<i32>());
             return Ok(match ptype {
                 PType::I32 => {
                     PrimitiveArray::new(Buffer::<i32>::from_byte_buffer(aligned), validity)
@@ -227,7 +243,8 @@ impl PlainDecoder {
                 "Truncated PLAIN INT64 page: need {byte_len}, have {}",
                 values.len()
             );
-            let aligned = ByteBuffer::from(values.slice(..byte_len)).aligned(Alignment::of::<i64>());
+            let aligned =
+                ByteBuffer::from(values.slice(..byte_len)).aligned(Alignment::of::<i64>());
             return Ok(match ptype {
                 PType::I64 => {
                     PrimitiveArray::new(Buffer::<i64>::from_byte_buffer(aligned), validity)
@@ -253,11 +270,10 @@ impl PlainDecoder {
                     .into_iter()
                     .map(|v| u64::from_ne_bytes(v.to_ne_bytes()))
                     .collect();
-                Ok(PrimitiveArray::new(
-                    Self::scatter_slice(&raw_u64, page_valid),
-                    validity,
+                Ok(
+                    PrimitiveArray::new(Self::scatter_slice(&raw_u64, page_valid), validity)
+                        .into_array(),
                 )
-                .into_array())
             }
             other => vortex_bail!("Unsupported target PType {other} for INT64 physical column"),
         }
@@ -277,15 +293,19 @@ impl PlainDecoder {
                 .checked_mul(4)
                 .ok_or_else(|| vortex_err!("PLAIN FLOAT byte_len overflow"))?;
             vortex_ensure!(values.len() >= byte_len, "Truncated PLAIN FLOAT page");
-            let aligned = ByteBuffer::from(values.slice(..byte_len)).aligned(Alignment::of::<f32>());
+            let aligned =
+                ByteBuffer::from(values.slice(..byte_len)).aligned(Alignment::of::<f32>());
             return Ok(
-                PrimitiveArray::new(Buffer::<f32>::from_byte_buffer(aligned), validity).into_array(),
+                PrimitiveArray::new(Buffer::<f32>::from_byte_buffer(aligned), validity)
+                    .into_array(),
             );
         }
 
         let decoded: Vec<f32> = match encoding {
             Encoding::PLAIN => {
-                let need = present.checked_mul(4).ok_or_else(|| vortex_err!("FLOAT overflow"))?;
+                let need = present
+                    .checked_mul(4)
+                    .ok_or_else(|| vortex_err!("FLOAT overflow"))?;
                 vortex_ensure!(values.len() >= need, "Truncated PLAIN FLOAT page");
                 values[..need]
                     .chunks_exact(4)
@@ -314,9 +334,11 @@ impl PlainDecoder {
                 .checked_mul(8)
                 .ok_or_else(|| vortex_err!("PLAIN DOUBLE byte_len overflow"))?;
             vortex_ensure!(values.len() >= byte_len, "Truncated PLAIN DOUBLE page");
-            let aligned = ByteBuffer::from(values.slice(..byte_len)).aligned(Alignment::of::<f64>());
+            let aligned =
+                ByteBuffer::from(values.slice(..byte_len)).aligned(Alignment::of::<f64>());
             return Ok(
-                PrimitiveArray::new(Buffer::<f64>::from_byte_buffer(aligned), validity).into_array(),
+                PrimitiveArray::new(Buffer::<f64>::from_byte_buffer(aligned), validity)
+                    .into_array(),
             );
         }
 
@@ -400,13 +422,7 @@ impl PlainDecoder {
                         vortex_bail!("Invalid UTF-8 in DELTA_LENGTH_BYTE_ARRAY page");
                     }
                     #[expect(clippy::cast_possible_truncation)]
-                    let v = Self::make_binary_view_inline(
-                        payload_ref,
-                        start,
-                        len,
-                        len as u32,
-                        0,
-                    );
+                    let v = Self::make_binary_view_inline(payload_ref, start, len, len as u32, 0);
                     *p_off = end;
                     Ok(v)
                 };
@@ -804,8 +820,8 @@ impl PlainDecoder {
         let mut p_idx = 0usize;
         let make_fixed_view = |idx: usize| -> VortexResult<BinaryView> {
             let start = idx * width;
-            let start_u32 =
-                u32::try_from(start).map_err(|e| vortex_err!("Fixed BinaryView offset > 4GiB: {e}"))?;
+            let start_u32 = u32::try_from(start)
+                .map_err(|e| vortex_err!("Fixed BinaryView offset > 4GiB: {e}"))?;
             Ok(BinaryView::make_view(
                 &raw_contiguous[start..start + width],
                 0,
@@ -837,8 +853,10 @@ impl PlainDecoder {
             Nullability::NonNullable
         });
         // SAFETY: all slices validated inside `raw_contiguous`.
-        Ok(unsafe { VarBinViewArray::new_unchecked(views.freeze(), backing, bin_dt, validity) }
-            .into_array())
+        Ok(
+            unsafe { VarBinViewArray::new_unchecked(views.freeze(), backing, bin_dt, validity) }
+                .into_array(),
+        )
     }
 
     fn decode_int96(
@@ -990,8 +1008,9 @@ impl PlainDecoder {
                             let v = iter
                                 .next()
                                 .ok_or_else(|| vortex_err!("Short decimal value stream"))?;
-                            let narrow = <$ty>::try_from(v)
-                                .map_err(|_| vortex_err!("Decimal value {v} overflows canonical width"))?;
+                            let narrow = <$ty>::try_from(v).map_err(|_| {
+                                vortex_err!("Decimal value {v} overflows canonical width")
+                            })?;
                             out.push(narrow);
                         }
                     }
@@ -1001,8 +1020,9 @@ impl PlainDecoder {
                                 let v = iter
                                     .next()
                                     .ok_or_else(|| vortex_err!("Short decimal value stream"))?;
-                                let narrow = <$ty>::try_from(v)
-                                    .map_err(|_| vortex_err!("Decimal value {v} overflows canonical width"))?;
+                                let narrow = <$ty>::try_from(v).map_err(|_| {
+                                    vortex_err!("Decimal value {v} overflows canonical width")
+                                })?;
                                 out.push(narrow);
                             } else {
                                 out.push(0 as $ty);
@@ -1011,7 +1031,10 @@ impl PlainDecoder {
                     }
                 }
                 // SAFETY: `out` has canonical `$ty` for `dec_dt` and matches `validity` length.
-                Ok(unsafe { DecimalArray::new_unchecked(out.freeze(), dec_dt, validity) }.into_array())
+                Ok(
+                    unsafe { DecimalArray::new_unchecked(out.freeze(), dec_dt, validity) }
+                        .into_array(),
+                )
             }};
         }
 
@@ -1046,7 +1069,10 @@ impl PlainDecoder {
                     }
                 }
                 // SAFETY: `out` has canonical `i256` for `dec_dt` and matches `validity` length.
-                Ok(unsafe { DecimalArray::new_unchecked(out.freeze(), dec_dt, validity) }.into_array())
+                Ok(
+                    unsafe { DecimalArray::new_unchecked(out.freeze(), dec_dt, validity) }
+                        .into_array(),
+                )
             }
         }
     }
@@ -1058,7 +1084,9 @@ impl PlainDecoder {
     ) -> VortexResult<Vec<i32>> {
         match encoding {
             Encoding::PLAIN => {
-                let need = present.checked_mul(4).ok_or_else(|| vortex_err!("INT32 overflow"))?;
+                let need = present
+                    .checked_mul(4)
+                    .ok_or_else(|| vortex_err!("INT32 overflow"))?;
                 vortex_ensure!(values.len() >= need, "Truncated PLAIN INT32 page");
                 Ok(values[..need]
                     .chunks_exact(4)
@@ -1083,7 +1111,9 @@ impl PlainDecoder {
     ) -> VortexResult<Vec<i64>> {
         match encoding {
             Encoding::PLAIN => {
-                let need = present.checked_mul(8).ok_or_else(|| vortex_err!("INT64 overflow"))?;
+                let need = present
+                    .checked_mul(8)
+                    .ok_or_else(|| vortex_err!("INT64 overflow"))?;
                 vortex_ensure!(values.len() >= need, "Truncated PLAIN INT64 page");
                 Ok(values[..need]
                     .chunks_exact(8)
@@ -1373,15 +1403,18 @@ impl PlainDecoder {
                 for &v in raw_i32 {
                     conv_vec.push($conv(v)?);
                 }
-                Ok(PrimitiveArray::new(Self::scatter_slice(&conv_vec, page_valid), validity)
-                    .into_array())
+                Ok(
+                    PrimitiveArray::new(Self::scatter_slice(&conv_vec, page_valid), validity)
+                        .into_array(),
+                )
             }};
         }
         match ptype {
-            PType::I32 => Ok(
-                PrimitiveArray::new(Self::scatter_slice(raw_i32, page_valid), validity)
-                    .into_array(),
-            ),
+            PType::I32 => Ok(PrimitiveArray::new(
+                Self::scatter_slice(raw_i32, page_valid),
+                validity,
+            )
+            .into_array()),
             PType::U32 => map_int!(u32, |v: i32| -> VortexResult<u32> {
                 Ok(u32::from_ne_bytes(v.to_ne_bytes()))
             }),
@@ -1412,7 +1445,10 @@ impl PlainDecoder {
         let byte_len = present
             .checked_mul(4)
             .ok_or_else(|| vortex_err!("PLAIN narrow INT32 overflow"))?;
-        vortex_ensure!(values.len() >= byte_len, "Truncated PLAIN narrow INT32 page");
+        vortex_ensure!(
+            values.len() >= byte_len,
+            "Truncated PLAIN narrow INT32 page"
+        );
         let (chunks, _) = values[..byte_len].as_chunks::<4>();
 
         #[cfg(all(
@@ -1435,7 +1471,10 @@ impl PlainDecoder {
                     clippy::cast_possible_truncation,
                     reason = "bitwise round-trip XOR check rejects any out-of-range truncation"
                 )]
-                for (b, slot) in chunks.iter().zip(&mut out.spare_capacity_mut()[..chunks.len()]) {
+                for (b, slot) in chunks
+                    .iter()
+                    .zip(&mut out.spare_capacity_mut()[..chunks.len()])
+                {
                     let v = i32::from_le_bytes(*b);
                     let n = v as $ty;
                     lost |= v ^ i32::from(n);

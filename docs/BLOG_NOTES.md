@@ -268,3 +268,18 @@ All format-specific logic (Vortex, Parquet, ORC, Iceberg) lowers into this singl
   - `sf1_proj`: `scandal-vortex` **`1.09 ms`** (**`5.49B rows/s`** @ 16T, `1.98×–2.56×` vs `v1`/`v2`), `scandal-pq` **`4.07 ms`** NVMe (`2.32×`) / **`112.28 ms`** S3 (`2` GETs vs `33` = **`6.38×` faster & `16.5×` fewer GETs**).
   - `sf1_flt`: `scandal-pq` **`0.49 ms`** NVMe (**`42.4×`** vs `parquet-rs` `20.78 ms`) / **`107.99 ms`** S3 (`2` GETs vs `43` = **`7.83×` faster & `21.5×` fewer GETs**).
   - `sf1_agg` (0-I/O): `scandal-pq` **`0.04 ms`** NVMe (**`141.5B rows/s`**, **`128.8×`** vs `parquet-rs`) / **`53.19 ms`** S3 (`1` GET, **`13.2×`** vs `parquet-rs`); `scandal-vortex` **`0.10 ms`** NVMe (**`61.7B rows/s`**, `19.9×–32.4×`) / **`53.19 ms`** S3 (`1` GET, **`358×` fewer bytes**).
+
+### Wave 4 Headline Wins & War Stories (`#296`, `#300`, `#301`)
+
+- **NVMe `0.0% io_w%` (`100% cpu%`) & `wide_10k` S3 (`7 -> 6` GETs)**:
+  - `lineitem_sf01` (`0.56 ms` 8T, `3.66×`), `lineitem_flt` (`0.23 ms`, `10.48×`), `statpopgen_5k` (`0.82 ms` 8T, `34.4×`), `cb10m_proj` (`10.50 ms` = **`953M rows/s`**, `12.14×`), and `wide_10k` S3 (`165.76 ms` / 7 GETs -> **`113.31 ms` / 6 GETs**, `1.95×` via 4 MiB adaptive footer tail) + sound POSIX `pread` into `spare_capacity_mut()`.
+- **`S5` Filtered 1536-d Vector Hydration (`~614 MB` raw)**:
+  - Zero-Dremel `try_decode_fast_fixed_size_list` hits **`0.94 ms` NVMe (`5.24×`)** and **`266.78 ms` S3 (`4.57×`)**.
+- **`S1` Shredded Parquet Variant (`36` schemas / `38` leaves)**:
+  - **`5.87×` faster & `196.5×` fewer S3 GETs (`2` vs `393` GETs!)** on full projection, **`3.70×` & `54×` fewer GETs (`8` vs `432`)** on filtered Variant.
+- **Phase 2 Drivers (`drivers_bench.rs`, 6M-row `lineitem_sf1`)**:
+  - **Driver 2 `SemiJoin`**: Vortex **`19.0×` 8T NVMe (`39.4×` 1T) & `65.0×` fewer S3 bytes (`99.2%` zones skipped)**; Parquet **`8.12×` 8T NVMe / `2.75×` S3 & `15.1×` fewer bytes (`99.2%` pages skipped)**; sparse point-probe drivers benefit from a `64 KiB` coalesce gap vs full-scan `1 MiB` gap to avoid bridging dead zones.
+  - **Driver 3 `Merge` (8-run LSM compaction)**: **`68.0%` (`87/128`) 0-decode `PassthroughZone`s**, `LastWriteWins` **`3.02×` NVMe / `2.16×` S3 & `14.4×` fewer bytes (`3.09 MB` vs `44.03 MB`)**.
+  - **Iceberg v3 Puffin DV (`S6`/`R7`)**: `+0.03 ms` (`1.02×`) overhead at `1%` deletes across 6M rows, and **`0` delete GETs on all `9` pruned S3 files (`R7`)**.
+- **Differential Oracle Payoff (`prop_parquet_dremel.rs`)**:
+  - 49-case randomized flat + nested Dremel differential suite vs `parquet-rs` immediately caught and fixed a real nullable `List<Int64?>` partial-page `ShreddedPack` bug (`#279`/`#281`), plus `S0`–`S9` 10/10 verified + Loom `3/3` green.

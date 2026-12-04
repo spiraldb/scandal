@@ -82,12 +82,13 @@ impl SimObjectStore {
         self.get_count.fetch_add(gets, Ordering::Relaxed);
         self.ranges_requested.fetch_add(ranges, Ordering::Relaxed);
         self.bytes_read.fetch_add(bytes, Ordering::Relaxed);
-        let xfer_ns = u64::try_from(
-            (u128::from(bytes) * 1_000_000_000) / u128::from(self.bytes_per_sec),
-        )
-        .unwrap_or(u64::MAX);
-        self.virtual_ns
-            .fetch_add(gets.saturating_mul(self.ttfb_ns).saturating_add(xfer_ns), Ordering::Relaxed);
+        let xfer_ns =
+            u64::try_from((u128::from(bytes) * 1_000_000_000) / u128::from(self.bytes_per_sec))
+                .unwrap_or(u64::MAX);
+        self.virtual_ns.fetch_add(
+            gets.saturating_mul(self.ttfb_ns).saturating_add(xfer_ns),
+            Ordering::Relaxed,
+        );
     }
 }
 

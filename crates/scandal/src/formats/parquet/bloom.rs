@@ -60,7 +60,10 @@ impl ParquetBloomStore {
         let mut surviving = Vec::with_capacity(candidate_rgs.len());
         'rg_loop: for &rg_idx in candidate_rgs {
             for c in conjuncts {
-                if self.falsifies_row_group(rg_idx, &c.eval, schema_map, io).await? {
+                if self
+                    .falsifies_row_group(rg_idx, &c.eval, schema_map, io)
+                    .await?
+                {
                     continue 'rg_loop;
                 }
             }

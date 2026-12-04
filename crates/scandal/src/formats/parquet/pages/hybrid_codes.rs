@@ -215,7 +215,9 @@ impl DefLevelSplitter {
                     },
                 ))
             }
-            Page::DictionaryPage { buf, num_values, .. } => {
+            Page::DictionaryPage {
+                buf, num_values, ..
+            } => {
                 let count = usize::try_from(*num_values)
                     .map_err(|e| vortex_err!("DictionaryPage num_values overflow: {e}"))?;
                 Ok((buf.clone(), PageValidity::NonNullable(count)))
@@ -312,8 +314,8 @@ impl HybridRleDecoder {
         while valid.len() < count {
             let header = Self::read_uleb_u32(&mut input)
                 .ok_or_else(|| vortex_err!("Truncated 1-bit Hybrid RLE header"))?;
-            let run = usize::try_from(header >> 1)
-                .map_err(|_| vortex_err!("Hybrid RLE run overflow"))?;
+            let run =
+                usize::try_from(header >> 1).map_err(|_| vortex_err!("Hybrid RLE run overflow"))?;
             vortex_ensure!(run > 0, "Zero-length 1-bit Hybrid RLE run");
 
             let rem = count - valid.len();
@@ -415,11 +417,7 @@ impl HybridRleDecoder {
                     0 => 0,
                     1 => u32::from(raw[0]),
                     2 => u32::from(u16::from_le_bytes([raw[0], raw[1]])),
-                    3 => {
-                        u32::from(raw[0])
-                            | (u32::from(raw[1]) << 8)
-                            | (u32::from(raw[2]) << 16)
-                    }
+                    3 => u32::from(raw[0]) | (u32::from(raw[1]) << 8) | (u32::from(raw[2]) << 16),
                     4 => u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
                     _ => vortex_bail!("Invalid Hybrid RLE byte width {val_bytes}"),
                 };

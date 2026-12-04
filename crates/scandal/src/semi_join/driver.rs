@@ -115,9 +115,7 @@ impl<K: ProbeKey> SemiJoin<K> {
         scheduler: Arc<IoScheduler>,
     ) -> Self {
         let runs = vec![(Arc::clone(&plan), None)];
-        Self::open_runs_inner(
-            plan, runs, key_col, proj_cols, order, order_mode, scheduler,
-        )
+        Self::open_runs_inner(plan, runs, key_col, proj_cols, order, order_mode, scheduler)
     }
 
     /// Opens a `SemiJoin` driver over multiple sorted `Plan` runs (e.g. LSM / Iceberg runs).
@@ -130,17 +128,14 @@ impl<K: ProbeKey> SemiJoin<K> {
         order_mode: SemiJoinOrderMode,
         scheduler: Arc<IoScheduler>,
     ) -> Self {
-        let root_plan = runs
-            .first()
-            .map(|(p, _)| Arc::clone(p))
-            .unwrap_or_else(|| {
-                Arc::new(Plan::Concat {
-                    row_count: 0,
-                    row_space: crate::plan::RowSpace::Dense,
-                    dtype: vortex_array::dtype::DType::Null,
-                    children: Vec::new(),
-                })
-            });
+        let root_plan = runs.first().map(|(p, _)| Arc::clone(p)).unwrap_or_else(|| {
+            Arc::new(Plan::Concat {
+                row_count: 0,
+                row_space: crate::plan::RowSpace::Dense,
+                dtype: vortex_array::dtype::DType::Null,
+                children: Vec::new(),
+            })
+        });
         Self::open_runs_inner(
             root_plan, runs, key_col, proj_cols, order, order_mode, scheduler,
         )
@@ -345,35 +340,38 @@ impl<K: ProbeKey> SemiJoin<K> {
     pub fn step(&mut self) -> VortexResult<ProbeProgress> {
         loop {
             match self.state {
-                SemiJoinState::LoadingZones => match std::mem::replace(&mut self.wave, ActiveWave::Idle) {
-                    #[cfg(feature = "vortex")]
-                    ActiveWave::FetchingZoneMeta(meta) => match meta.batch.poll() {
-                        ReadBatchStep::Ready(res) => {
-                            let mut handles = res.map_err(|e| vortex_err!("{e}"))?;
-                            let order = self.order;
-                            if let Some(handle) = handles.pop()
-                                && let Some(spans) =
-                                    VortexSemiJoinZones::decode_spans::<K>(&meta, handle, order)?
-                                && let Some(first_file) = self.files.first_mut()
-                            {
-                                first_file.install_zone_spans(&spans, order);
+                SemiJoinState::LoadingZones => {
+                    match std::mem::replace(&mut self.wave, ActiveWave::Idle) {
+                        #[cfg(feature = "vortex")]
+                        ActiveWave::FetchingZoneMeta(meta) => match meta.batch.poll() {
+                            ReadBatchStep::Ready(res) => {
+                                let mut handles = res.map_err(|e| vortex_err!("{e}"))?;
+                                let order = self.order;
+                                if let Some(handle) = handles.pop()
+                                    && let Some(spans) = VortexSemiJoinZones::decode_spans::<K>(
+                                        &meta, handle, order,
+                                    )?
+                                    && let Some(first_file) = self.files.first_mut()
+                                {
+                                    first_file.install_zone_spans(&spans, order);
+                                }
+                                self.state = if self.keys.has_pending() || self.keys.is_done() {
+                                    SemiJoinState::Probing
+                                } else {
+                                    SemiJoinState::NeedKeys
+                                };
                             }
-                            self.state = if self.keys.has_pending() || self.keys.is_done() {
-                                SemiJoinState::Probing
-                            } else {
-                                SemiJoinState::NeedKeys
-                            };
+                            ReadBatchStep::Blocked(waiter) => {
+                                self.wave = ActiveWave::FetchingZoneMeta(meta);
+                                return Ok(ProbeProgress::Blocked(waiter));
+                            }
+                        },
+                        other => {
+                            self.wave = other;
+                            self.state = SemiJoinState::NeedKeys;
                         }
-                        ReadBatchStep::Blocked(waiter) => {
-                            self.wave = ActiveWave::FetchingZoneMeta(meta);
-                            return Ok(ProbeProgress::Blocked(waiter));
-                        }
-                    },
-                    other => {
-                        self.wave = other;
-                        self.state = SemiJoinState::NeedKeys;
                     }
-                },
+                }
                 SemiJoinState::NeedKeys => {
                     if self.keys.is_done() {
                         self.state = SemiJoinState::Done;
@@ -442,7 +440,13 @@ impl<K: ProbeKey> SemiJoin<K> {
                             let chunk_plan = &file_state.chunks()[chunk_idx].plan;
                             let all_rows = RowSet::from_range(0..chunk_plan.row_count());
                             let mut reqs = Vec::new();
-                            collect_plan_reads(chunk_plan, &all_rows, &key_col_mask, false, &mut reqs)?;
+                            collect_plan_reads(
+                                chunk_plan,
+                                &all_rows,
+                                &key_col_mask,
+                                false,
+                                &mut reqs,
+                            )?;
                             for req in reqs {
                                 if seen_targets.insert(req.target) {
                                     if let Some(h) = self.hot_buffers.get(&req.target) {
@@ -476,7 +480,8 @@ impl<K: ProbeKey> SemiJoin<K> {
                     }
                     self.key_io_requests += unique_targets.len();
                     let batch = self.io_session.submit_batch(builder, Priority::Demand);
-                    self.scheduler.flush(&mut self.io_session, Some(&self.io_scope));
+                    self.scheduler
+                        .flush(&mut self.io_session, Some(&self.io_scope));
                     self.wave = ActiveWave::FetchingKeys {
                         tasks,
                         batch,
@@ -607,7 +612,8 @@ impl<K: ProbeKey> SemiJoin<K> {
         }
         self.payload_io_requests += payload_targets.len();
         let batch = self.io_session.submit_batch(builder, Priority::Demand);
-        self.scheduler.flush(&mut self.io_session, Some(&self.io_scope));
+        self.scheduler
+            .flush(&mut self.io_session, Some(&self.io_scope));
         self.wave = ActiveWave::FetchingPayload {
             matches,
             batch,
@@ -706,7 +712,10 @@ impl<K: ProbeKey> SemiJoin<K> {
                 if let Some(res) = leaf.probe_sorted(keys, &self.order, bufs) {
                     return res;
                 }
-                vortex_bail!("LeafNode {:?} does not implement probe_sorted", leaf.dtype())
+                vortex_bail!(
+                    "LeafNode {:?} does not implement probe_sorted",
+                    leaf.dtype()
+                )
             }
             Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => {
                 self.probe_chunk_plan(data, keys, bufs)
@@ -715,7 +724,10 @@ impl<K: ProbeKey> SemiJoin<K> {
                 let key_mask = ColMask::from_indices(vec![self.key_col]);
                 let mut key_fields = fields.fields(&key_mask)?;
                 let Some((_, key_plan)) = key_fields.pop() else {
-                    vortex_bail!("SemiJoin key FieldId({}) missing in FieldTable", self.key_col.0);
+                    vortex_bail!(
+                        "SemiJoin key FieldId({}) missing in FieldTable",
+                        self.key_col.0
+                    );
                 };
                 self.probe_chunk_plan(&key_plan, keys, bufs)
             }
@@ -814,7 +826,9 @@ impl<K: ProbeKey> SemiJoin<K> {
                 let vals_arr = self.decode_chunk_plan(values, &val_rows, bufs)?;
                 Ok(DictArray::try_new(codes_arr, vals_arr)?.into_array())
             }
-            Plan::Concat { children, dtype, .. } => {
+            Plan::Concat {
+                children, dtype, ..
+            } => {
                 if children.len() == 1 {
                     return self.decode_chunk_plan(&children[0], rows, bufs);
                 }
@@ -863,9 +877,7 @@ fn collect_plan_reads(
         }
         Plan::Struct { fields, .. } => {
             let all = ColMask::all();
-            if include_struct_validity
-                && let Some(val_plan) = fields.validity()?
-            {
+            if include_struct_validity && let Some(val_plan) = fields.validity()? {
                 collect_plan_reads(&val_plan, rows, &all, true, out)?;
             }
             for (_, child) in fields.fields(cols)? {

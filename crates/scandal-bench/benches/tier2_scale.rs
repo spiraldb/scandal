@@ -11,9 +11,7 @@
 //! Supports `--only wide_10k`, `--only lineitem_sf1`, `--only polarsignals`, `--iters N` for fast bail-early checks.
 
 use std::fs::File;
-#[cfg(unix)]
-use std::os::unix::fs::FileExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Poll, Wake, Waker};
@@ -21,19 +19,24 @@ use std::thread::Thread;
 use std::time::{Duration, Instant};
 
 use arrow_array::cast::AsArray;
-use arrow_array::{BooleanArray, Float64Array, Int32Array, RecordBatch};
-use arrow_schema::Field;
+use arrow_array::{
+    ArrayRef as ArrowArrayRef, BinaryArray, BooleanArray, FixedSizeListArray, Float32Array,
+    Float64Array, Int32Array, Int64Array, RecordBatch, StringArray, StructArray,
+};
+use arrow_schema::{DataType, Field, Fields, Schema};
 use futures::TryStreamExt;
 use futures::future::{Either, poll_fn, select};
 use futures::stream::{FuturesUnordered, StreamExt};
 use object_store::local::LocalFileSystem;
 use object_store::path::Path as ObjPath;
 use object_store::{ObjectStore, ObjectStoreExt};
-use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{ArrowPredicateFn, ArrowReaderOptions, RowFilter};
 #[allow(deprecated)]
 use parquet::arrow::async_reader::{ParquetObjectReader, ParquetRecordBatchStreamBuilder};
+use parquet::arrow::{ArrowWriter, ProjectionMask};
+use parquet::basic::Compression;
 use parquet::file::metadata::PageIndexPolicy;
+use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal::compile::{AggFloatOrder, AggKind, Blueprint, CompareMode, CompareOp, PredicateExpr};
 use scandal::formats::parquet::{ParquetPlanBuilder, ParquetSession};
 use scandal::formats::vortex::{ObjectStoreIoPump, VortexPlanBuilder};
@@ -49,7 +52,9 @@ use vortex::scalar::Scalar;
 use vortex_array::VortexSessionExecute;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, FieldNames, Nullability, StructFields};
-use vortex_arrow::{ArrowExportOptions, ArrowScanExt, ArrowSessionExt, CompactBuffers, ExecuteArrowExt};
+use vortex_arrow::{
+    ArrowExportOptions, ArrowScanExt, ArrowSessionExt, CompactBuffers, ExecuteArrowExt,
+};
 use vortex_file::{OpenOptionsSessionExt, VortexFile};
 use vortex_io::session::RuntimeSessionExt;
 use vortex_session::VortexSession;
@@ -76,7 +81,18 @@ impl Wake for ThreadUnparker {
 enum QueryMode {
     Project,
     LineitemFilter,
-    LineitemZeroIoAgg { expected_count: u64 },
+    LineitemZeroIoAgg {
+        expected_count: u64,
+    },
+    /// `S5` filtered vector hydration: `tag < max_tag` over `(id, tag, embedding: FixedSizeList<f32, 1536>)`.
+    VectorTagLt {
+        max_tag: i32,
+    },
+    /// `S1` shredded Variant analytics: `event_ts >= min_ts AND tenant_id == target_tenant`.
+    VariantTenantFilter {
+        target_tenant: i32,
+        min_ts: i64,
+    },
 }
 
 fn parse_arg_val(flag: &str) -> Option<String> {
@@ -125,6 +141,8 @@ fn main() -> BenchResult {
     let run_wide = only.as_deref().is_none_or(|s| s == "wide_10k");
     let run_sf1 = only.as_deref().is_none_or(|s| s == "lineitem_sf1");
     let run_ps = only.as_deref().is_none_or(|s| s == "polarsignals");
+    let run_vec = only.as_deref().is_none_or(|s| s == "vector_1536");
+    let run_var = only.as_deref().is_none_or(|s| s == "variant_shredded");
 
     if run_wide {
         run_wide_10k_suite(
@@ -150,6 +168,14 @@ fn main() -> BenchResult {
             &local,
             total_iters,
         )?;
+    }
+
+    if run_vec {
+        run_vector_1536_suite(&rt, &cache_dir, &pq_session, &local, total_iters)?;
+    }
+
+    if run_var {
+        run_variant_shredded_suite(&rt, &cache_dir, &pq_session, &local, total_iters)?;
     }
 
     Ok(())
@@ -964,7 +990,9 @@ fn run_lineitem_sf1_suite(
     ))?;
 
     // D. NVMe Thread Scaling (`1 / 4 / 8 / 16T`) for `sf1_proj` (`scandal-pq` & `scandal-vortex`)
-    println!("\n--- `lineitem_sf1` NVMe Thread Scaling (1 / 4 / 8 / 16T, Arrow RecordBatch Output) ---");
+    println!(
+        "\n--- `lineitem_sf1` NVMe Thread Scaling (1 / 4 / 8 / 16T, Arrow RecordBatch Output) ---"
+    );
     print_scaling_header();
     let mut base_pq = 0.0_f64;
     for &threads in &SCALE_THREADS {
@@ -1035,40 +1063,93 @@ async fn bench_parquet_rs(
         let opts = ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Optional);
         let mut builder = ParquetRecordBatchStreamBuilder::new_with_options(reader, opts).await?;
         let parquet_schema = builder.parquet_schema().clone();
-        if mode == QueryMode::LineitemFilter {
-            let p1 = ArrowPredicateFn::new(
-                ProjectionMask::roots(&parquet_schema, [0]),
-                |b: RecordBatch| {
-                    let c = b
-                        .column(0)
-                        .as_any()
-                        .downcast_ref::<Int32Array>()
-                        .ok_or_else(|| arrow_schema::ArrowError::CastError("Int32".into()))?;
-                    Ok(BooleanArray::from_iter(
-                        c.iter().map(|v| v.map(|x| x >= 10_400)),
-                    ))
-                },
-            );
-            let p2 = ArrowPredicateFn::new(
-                ProjectionMask::roots(&parquet_schema, [1]),
-                |b: RecordBatch| {
-                    let c = b
-                        .column(0)
-                        .as_any()
-                        .downcast_ref::<Float64Array>()
-                        .ok_or_else(|| arrow_schema::ArrowError::CastError("Float64".into()))?;
-                    Ok(BooleanArray::from_iter(
-                        c.iter().map(|v| v.map(|x| x < 0.03)),
-                    ))
-                },
-            );
-            builder = builder.with_row_filter(RowFilter::new(vec![Box::new(p1), Box::new(p2)]));
+        match mode {
+            QueryMode::LineitemFilter => {
+                let p1 = ArrowPredicateFn::new(
+                    ProjectionMask::roots(&parquet_schema, [0]),
+                    |b: RecordBatch| {
+                        let c = b
+                            .column(0)
+                            .as_any()
+                            .downcast_ref::<Int32Array>()
+                            .ok_or_else(|| arrow_schema::ArrowError::CastError("Int32".into()))?;
+                        Ok(BooleanArray::from_iter(
+                            c.iter().map(|v| v.map(|x| x >= 10_400)),
+                        ))
+                    },
+                );
+                let p2 = ArrowPredicateFn::new(
+                    ProjectionMask::roots(&parquet_schema, [1]),
+                    |b: RecordBatch| {
+                        let c = b
+                            .column(0)
+                            .as_any()
+                            .downcast_ref::<Float64Array>()
+                            .ok_or_else(|| arrow_schema::ArrowError::CastError("Float64".into()))?;
+                        Ok(BooleanArray::from_iter(
+                            c.iter().map(|v| v.map(|x| x < 0.03)),
+                        ))
+                    },
+                );
+                builder = builder.with_row_filter(RowFilter::new(vec![Box::new(p1), Box::new(p2)]));
+            }
+            QueryMode::VectorTagLt { max_tag } => {
+                let p = ArrowPredicateFn::new(
+                    ProjectionMask::roots(&parquet_schema, [1]),
+                    move |b: RecordBatch| {
+                        let c = b
+                            .column(0)
+                            .as_any()
+                            .downcast_ref::<Int32Array>()
+                            .ok_or_else(|| arrow_schema::ArrowError::CastError("Int32".into()))?;
+                        Ok(BooleanArray::from_iter(
+                            c.iter().map(|v| v.map(|x| x < max_tag)),
+                        ))
+                    },
+                );
+                builder = builder.with_row_filter(RowFilter::new(vec![Box::new(p)]));
+            }
+            QueryMode::VariantTenantFilter {
+                target_tenant,
+                min_ts,
+            } => {
+                let p_ts = ArrowPredicateFn::new(
+                    ProjectionMask::roots(&parquet_schema, [0]),
+                    move |b: RecordBatch| {
+                        let c = b
+                            .column(0)
+                            .as_any()
+                            .downcast_ref::<Int64Array>()
+                            .ok_or_else(|| arrow_schema::ArrowError::CastError("Int64".into()))?;
+                        Ok(BooleanArray::from_iter(
+                            c.iter().map(|v| v.map(|x| x >= min_ts)),
+                        ))
+                    },
+                );
+                let p_ten = ArrowPredicateFn::new(
+                    ProjectionMask::roots(&parquet_schema, [1]),
+                    move |b: RecordBatch| {
+                        let c = b
+                            .column(0)
+                            .as_any()
+                            .downcast_ref::<Int32Array>()
+                            .ok_or_else(|| arrow_schema::ArrowError::CastError("Int32".into()))?;
+                        Ok(BooleanArray::from_iter(
+                            c.iter().map(|v| v.map(|x| x == target_tenant)),
+                        ))
+                    },
+                );
+                builder =
+                    builder.with_row_filter(RowFilter::new(vec![Box::new(p_ts), Box::new(p_ten)]));
+            }
+            QueryMode::Project | QueryMode::LineitemZeroIoAgg { .. } => {}
         }
         let proj = match mode {
             QueryMode::LineitemZeroIoAgg { .. } => ProjectionMask::roots(&parquet_schema, [0]),
             _ => ProjectionMask::roots(&parquet_schema, cols.iter().copied()),
         };
-        let batches: Vec<RecordBatch> = builder.with_projection(proj).build()?.try_collect().await?;
+        let batches: Vec<RecordBatch> =
+            builder.with_projection(proj).build()?.try_collect().await?;
         if let QueryMode::LineitemZeroIoAgg { expected_count } = mode {
             let mut count = 0u64;
             let mut min_v = i32::MAX;
@@ -1088,10 +1169,7 @@ async fn bench_parquet_rs(
                 }
             }
             if count != expected_count || min_v != 8_000 || max_v != 10_505 {
-                return Err(format!(
-                    "parquet-rs agg mismatch: ({count}, {min_v}, {max_v})"
-                )
-                .into());
+                return Err(format!("parquet-rs agg mismatch: ({count}, {min_v}, {max_v})").into());
             }
             rows = usize::try_from(count).unwrap_or(0);
         } else {
@@ -1232,6 +1310,35 @@ fn build_blueprint(cols: &[usize], mode: QueryMode) -> Arc<Blueprint> {
                 },
             ],
         ),
+        QueryMode::VectorTagLt { max_tag } => (
+            Some(PredicateExpr::Compare {
+                op: CompareOp::Lt,
+                mode: CompareMode::TotalOrder,
+                col: FieldId(1),
+                lit: Scalar::from(max_tag),
+            }),
+            Vec::new(),
+        ),
+        QueryMode::VariantTenantFilter {
+            target_tenant,
+            min_ts,
+        } => (
+            Some(PredicateExpr::And(vec![
+                PredicateExpr::Compare {
+                    op: CompareOp::Gte,
+                    mode: CompareMode::TotalOrder,
+                    col: FieldId(0),
+                    lit: Scalar::from(min_ts),
+                },
+                PredicateExpr::Compare {
+                    op: CompareOp::Eq,
+                    mode: CompareMode::TotalOrder,
+                    col: FieldId(1),
+                    lit: Scalar::from(target_tenant),
+                },
+            ])),
+            Vec::new(),
+        ),
     };
     Arc::new(Blueprint::compile(
         filter.as_ref(),
@@ -1257,7 +1364,9 @@ async fn run_single_scandal_parquet(
     let is_local = local_path.is_some();
     let is_agg = matches!(mode, QueryMode::LineitemZeroIoAgg { .. });
     let limits = if is_local {
-        IoLimits::nvme()
+        let mut l = IoLimits::nvme();
+        l.concurrency = 4_096;
+        l
     } else {
         IoLimits::object_storage()
     };
@@ -1269,7 +1378,11 @@ async fn run_single_scandal_parquet(
     let scheduler = Arc::new(IoScheduler::new(limits, None));
     let obj_id = scheduler.register(ObjectSpec::new(
         ObjectIdentity::unique(location.as_ref()),
-        if is_local { 128 } else { io_concurrency.max(1) },
+        if is_local {
+            4_096
+        } else {
+            io_concurrency.max(1)
+        },
         coalesce,
         Some(file_len),
     ));
@@ -1290,21 +1403,29 @@ async fn run_single_scandal_parquet(
         let mut io_cx = IoCx::new(&scheduler, &mut open_sess, Some(&open_scope));
         let morsel_target = if is_agg {
             None
+        } else if matches!(mode, QueryMode::VectorTagLt { .. }) {
+            // Keep 500-row vector pages intact per morsel so 3 MB pages never split across workers!
+            Some(500)
+        } else if matches!(mode, QueryMode::VariantTenantFilter { .. }) {
+            Some(2_000)
         } else if is_local && file_len < (2 << 20) {
             Some(5_000)
         } else {
             Some(65_536)
         };
         let skip_off_idx = is_agg || (!is_local && mode == QueryMode::Project);
-        let open_fut = ParquetPlanBuilder::new(session.clone(), obj_id)
+        let mut pb = ParquetPlanBuilder::new(session.clone(), obj_id)
             .with_target_morsel_rows(morsel_target)
-            .with_skip_offset_index(skip_off_idx)
-            .open_pruned(
-                file_len,
-                &blueprint.masks.total_cols,
-                &blueprint.conjuncts,
-                &mut io_cx,
-            );
+            .with_skip_offset_index(skip_off_idx);
+        if is_local {
+            pb = pb.with_tail_prefetch(64 * 1024);
+        }
+        let open_fut = pb.open_pruned(
+            file_len,
+            &blueprint.masks.total_cols,
+            &blueprint.conjuncts,
+            &mut io_cx,
+        );
         drive_open_future(
             open_fut,
             &scheduler,
@@ -1365,9 +1486,22 @@ async fn run_single_scandal_parquet(
 
     let retain_scope = scheduler.scope();
     let mut retain_sess = scheduler.session(&retain_scope);
+    let is_heavy_filtered = matches!(
+        mode,
+        QueryMode::VectorTagLt { .. } | QueryMode::VariantTenantFilter { .. }
+    );
     if !is_local {
+        // For massive 600 MB filtered vector / 38-leaf Variant scans on S3, announce ONLY filter
+        // columns upfront so Stage 2 late materialization fetches strictly matching payload pages!
+        let unioned_flt: ColMask;
+        let ann_cols = if is_heavy_filtered {
+            unioned_flt = union_col_masks(&blueprint.masks.filter_cols);
+            &unioned_flt
+        } else {
+            &blueprint.masks.total_cols
+        };
         let mut reqs = Vec::new();
-        collect_announce_reads(&plan, &blueprint.masks.total_cols, &mut reqs)?;
+        collect_announce_reads(&plan, ann_cols, &mut reqs)?;
         if !reqs.is_empty() {
             let mut builder = ReadBatchBuilder::with_capacity(0);
             for r in reqs {
@@ -1376,9 +1510,17 @@ async fn run_single_scandal_parquet(
             let _ = retain_sess.submit_batch(builder, Priority::Demand);
             scheduler.flush(&mut retain_sess, Some(&retain_scope));
         }
-    } else if morsel_cap > 1 && file_len >= (4 << 20) {
+    } else {
+        let unioned_flt: ColMask;
+        let pf_cols =
+            if is_heavy_filtered || (!blueprint.conjuncts.is_empty() && file_len >= (4 << 20)) {
+                unioned_flt = union_col_masks(&blueprint.masks.filter_cols);
+                &unioned_flt
+            } else {
+                &blueprint.masks.total_cols
+            };
         let mut reqs = Vec::new();
-        collect_announce_reads(&plan, &blueprint.masks.total_cols, &mut reqs)?;
+        collect_announce_reads(&plan, pf_cols, &mut reqs)?;
         for r in reqs {
             let _ = retain_sess.submit(r.target, IoIntent::Prefetch);
         }
@@ -1394,40 +1536,61 @@ async fn run_single_scandal_parquet(
 
     let stop_prefetch = Arc::new(AtomicBool::new(false));
     #[cfg(unix)]
-    let prefetcher_handles = if is_local
-        && morsel_cap > 1
-        && file_len >= (4 << 20)
-        && let Some((ref f, flen)) = local_fd
-    {
-        let mut pumps = Vec::with_capacity(2);
-        for _ in 0..2 {
-            let sched_pf = Arc::clone(&scheduler);
-            let file_pf = Arc::clone(f);
-            let stop_pf = Arc::clone(&stop_prefetch);
-            pumps.push(tokio::task::spawn_blocking(move || {
-                let mut pf_reads = Vec::with_capacity(8);
-                while !stop_pf.load(Ordering::Relaxed) {
-                    pf_reads.clear();
-                    sched_pf.take_reads(4, &mut pf_reads);
-                    if pf_reads.is_empty() {
-                        std::thread::yield_now();
-                        if stop_pf.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        pf_reads.clear();
-                        sched_pf.take_reads(4, &mut pf_reads);
-                        if pf_reads.is_empty() {
-                            break;
-                        }
-                    }
-                    for pr in pf_reads.drain(..) {
-                        let res = exec_local_pread(&file_pf, flen, pr.read);
-                        sched_pf.complete(pr.id, res);
-                    }
+    let prefetcher_handles = if is_local && let Some((ref f, flen)) = local_fd {
+        let mut prime = Vec::with_capacity(32);
+        if flen <= (2 << 20) {
+            loop {
+                prime.clear();
+                scheduler.take_reads(32, &mut prime);
+                if prime.is_empty() {
+                    break;
                 }
-            }));
+                for pr in prime.drain(..) {
+                    let res = exec_local_pread(f, flen, pr.read);
+                    scheduler.complete(pr.id, res);
+                }
+            }
+            Vec::new()
+        } else {
+            scheduler.take_reads(workers_n.saturating_mul(2).clamp(8, 32), &mut prime);
+            for pr in prime.drain(..) {
+                let res = exec_local_pread(f, flen, pr.read);
+                scheduler.complete(pr.id, res);
+            }
+            if morsel_cap > 1 {
+                let mut pumps = Vec::with_capacity(2);
+                for _ in 0..2 {
+                    let sched_pf = Arc::clone(&scheduler);
+                    let file_pf = Arc::clone(f);
+                    let stop_pf = Arc::clone(&stop_prefetch);
+                    pumps.push(tokio::task::spawn_blocking(move || {
+                        let mut pf_reads = Vec::with_capacity(8);
+                        while !stop_pf.load(Ordering::Relaxed) {
+                            pf_reads.clear();
+                            sched_pf.take_reads(8, &mut pf_reads);
+                            if pf_reads.is_empty() {
+                                std::thread::yield_now();
+                                if stop_pf.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                pf_reads.clear();
+                                sched_pf.take_reads(8, &mut pf_reads);
+                                if pf_reads.is_empty() {
+                                    break;
+                                }
+                            }
+                            for pr in pf_reads.drain(..) {
+                                let res = exec_local_pread(&file_pf, flen, pr.read);
+                                sched_pf.complete(pr.id, res);
+                            }
+                        }
+                    }));
+                }
+                pumps
+            } else {
+                Vec::new()
+            }
         }
-        pumps
     } else {
         Vec::new()
     };
@@ -1498,6 +1661,23 @@ async fn run_single_scandal_parquet(
                     break;
                 } else {
                     tokio::task::yield_now().await;
+                }
+            }
+        } else {
+            #[cfg(unix)]
+            if let Some((ref file, flen)) = local_fd {
+                let mut drv_reads = Vec::with_capacity(16);
+                while !handles.iter().all(tokio::task::JoinHandle::is_finished) {
+                    drv_reads.clear();
+                    scan.scheduler().take_reads(16, &mut drv_reads);
+                    if !drv_reads.is_empty() {
+                        for pr in drv_reads.drain(..) {
+                            let res = exec_local_pread(file, flen, pr.read);
+                            scan.scheduler().complete(pr.id, res);
+                        }
+                    } else {
+                        tokio::task::yield_now().await;
+                    }
                 }
             }
         }
@@ -1641,7 +1821,10 @@ async fn bench_native_vortex(
                 .with_some_filter(filter_bound);
             let driver =
                 vortex::scan::execution::driver::ScanDriver::new(session.handle(), 16, false);
-            driver.run_record_batches(scan, Some(schema)).try_collect().await?
+            driver
+                .run_record_batches(scan, Some(schema))
+                .try_collect()
+                .await?
         } else {
             let mut scan = file.scan()?.with_projection(proj);
             if let Some(f) = filter_bound {
@@ -2012,10 +2195,18 @@ fn build_arrow_target_field_fast(
             Nullability::NonNullable,
         );
         let schema = session.arrow().to_arrow_schema(&proj_dt)?;
-        Ok(Arc::new(Field::new_struct("", schema.fields().clone(), false)))
+        Ok(Arc::new(Field::new_struct(
+            "",
+            schema.fields().clone(),
+            false,
+        )))
     } else {
         let schema = session.arrow().to_arrow_schema(dtype)?;
-        Ok(Arc::new(Field::new_struct("", schema.fields().clone(), false)))
+        Ok(Arc::new(Field::new_struct(
+            "",
+            schema.fields().clone(),
+            false,
+        )))
     }
 }
 
@@ -2352,6 +2543,17 @@ fn count_plan_morsels(plan: &Plan) -> usize {
     }
 }
 
+fn union_col_masks(masks: &[ColMask]) -> ColMask {
+    let mut ids = Vec::new();
+    for m in masks {
+        match m.indices() {
+            Some(s) => ids.extend_from_slice(s),
+            None => return ColMask::all(),
+        }
+    }
+    ColMask::from_indices(ids)
+}
+
 fn collect_announce_reads(
     plan: &Plan,
     cols: &ColMask,
@@ -2421,10 +2623,10 @@ fn exec_local_pread(
             )
         }
     };
-    let mut buf = vortex::buffer::ByteBufferMut::zeroed_aligned(length, align);
-    file.read_exact_at(buf.as_mut_slice(), offset)
+    let vec = scandal_bench::runner::pread_exact_uninit(file, length, offset)
         .map_err(|e| Arc::new(vortex::error::vortex_err!("pread error: {e}")))?;
-    Ok(ReadResult::new(BufferHandle::new_host(buf.freeze()), obj_len))
+    let bb = vortex::buffer::ByteBuffer::from(vec).aligned(align);
+    Ok(ReadResult::new(BufferHandle::new_host(bb), obj_len))
 }
 
 async fn exec_object_store_read(
@@ -2457,10 +2659,7 @@ async fn exec_object_store_read(
                 .await
                 .map_err(|e| Arc::new(vortex::error::vortex_err!("{e}")))?;
             let bb = vortex::buffer::ByteBuffer::from(bytes).aligned(read.alignment());
-            Ok(ReadResult::new(
-                BufferHandle::new_host(bb),
-                Some(meta.size),
-            ))
+            Ok(ReadResult::new(BufferHandle::new_host(bb), Some(meta.size)))
         }
     }
 }
@@ -2526,4 +2725,491 @@ fn print_scaling_row(label: &str, threads: usize, m: &RunMetrics, base_ms: f64) 
         m.io_wait_pct,
         m.frontier_wait_pct
     );
+}
+
+// ============================================================================
+// 4. `S5` Filtered Vector Hydration (`100K` x `f32[1536]`, ~614 MB raw)
+// ============================================================================
+
+fn ensure_vector_1536_parquet(cache_dir: &Path) -> BenchResult<PathBuf> {
+    std::fs::create_dir_all(cache_dir)?;
+    let pq_path = cache_dir.join("vector_1536_100k.parquet");
+    if let Ok(meta) = std::fs::metadata(&pq_path)
+        && meta.len() >= (200 << 20)
+    {
+        return Ok(pq_path);
+    }
+
+    const TOTAL_ROWS: usize = 100_000;
+    const RG_ROWS: usize = 10_000;
+    const PAGE_ROWS: usize = 500;
+    const DIM: i32 = 1_536;
+    const DIM_USIZE: usize = 1_536;
+
+    let item_field = Arc::new(Field::new("item", DataType::Float32, false));
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("tag", DataType::Int32, false),
+        Field::new(
+            "embedding",
+            DataType::FixedSizeList(Arc::clone(&item_field), DIM),
+            false,
+        ),
+    ]));
+
+    let props = WriterProperties::builder()
+        .set_compression(Compression::SNAPPY)
+        .set_dictionary_enabled(false)
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .set_max_row_group_row_count(Some(RG_ROWS))
+        .set_data_page_row_count_limit(PAGE_ROWS)
+        .set_write_batch_size(PAGE_ROWS)
+        .build();
+
+    let tmp_path = cache_dir.join("vector_1536_100k.parquet.tmp");
+    let file = File::create(&tmp_path)?;
+    let mut writer = ArrowWriter::try_new(file, Arc::clone(&schema), Some(props))?;
+
+    for rg_start in (0..TOTAL_ROWS).step_by(RG_ROWS) {
+        let mut ids = Vec::with_capacity(RG_ROWS);
+        let mut tags = Vec::with_capacity(RG_ROWS);
+        let mut elems = Vec::with_capacity(RG_ROWS * DIM_USIZE);
+
+        for local in 0..RG_ROWS {
+            let r = rg_start + local;
+            let page_idx = r / PAGE_ROWS;
+            // Cluster tags into 20-page cycles (`[0..50)`, `[50..100)`, ..., `[950..1000)`) so
+            // `tag < 10` (`1.0%`) and `tag < 1` (`0.1%`) skip 95% of 3 MB vector pages via
+            // `OffsetIndex` AND gather only 20% / 2% of vectors inside surviving pages!
+            let tag = ((page_idx % 20) * 50 + (r % 50)) as i32;
+            ids.push(r as i64);
+            tags.push(tag);
+            let base = (r as u32).wrapping_mul(2_654_435_761);
+            for d in 0..DIM_USIZE {
+                let bits = base.wrapping_add((d as u32).wrapping_mul(2_246_822_519));
+                elems.push((bits >> 8) as f32 * (1.0 / 16_777_216.0));
+            }
+        }
+
+        let fsl = FixedSizeListArray::new(
+            Arc::clone(&item_field),
+            DIM,
+            Arc::new(Float32Array::from(elems)),
+            None,
+        );
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(ids)) as ArrowArrayRef,
+                Arc::new(Int32Array::from(tags)) as ArrowArrayRef,
+                Arc::new(fsl) as ArrowArrayRef,
+            ],
+        )?;
+        for p_off in (0..RG_ROWS).step_by(PAGE_ROWS) {
+            writer.write(&batch.slice(p_off, PAGE_ROWS))?;
+        }
+    }
+    writer.close()?;
+    std::fs::rename(&tmp_path, &pq_path)?;
+    Ok(pq_path)
+}
+
+fn run_vector_1536_suite(
+    rt: &tokio::runtime::Runtime,
+    cache_dir: &Path,
+    pq_session: &VortexSession,
+    local: &Arc<dyn ObjectStore>,
+    iters: usize,
+) -> BenchResult {
+    println!(
+        "\n=== Tier-2 Suite 4: `vector_1536_flt` (`100K` x `FixedSizeList<f32, 1536>` ~614 MB raw, `S5` Gate) ==="
+    );
+    let pq_path = ensure_vector_1536_parquet(cache_dir)?;
+    let abs_pq = std::fs::canonicalize(&pq_path)?;
+    let pq_size = std::fs::metadata(&abs_pq)?.len();
+    let pq_obj = ObjPath::from_filesystem_path(&abs_pq).map_err(|e| format!("vec obj: {e:?}"))?;
+    let cols = [0usize, 1, 2];
+
+    print_table_header();
+
+    for (label, max_tag, expected_rows) in [
+        ("vec1536_1pct", 10_i32, 1_000usize),
+        ("vec1536_01pct", 1_i32, 100usize),
+    ] {
+        let mode = QueryMode::VectorTagLt { max_tag };
+        let r_pq_nvme = rt.block_on(bench_parquet_rs(
+            label,
+            "nvme",
+            Arc::clone(local),
+            None,
+            &pq_obj,
+            &cols,
+            mode,
+            iters,
+        ))?;
+        let r_sc_nvme = rt.block_on(bench_scandal_parquet(
+            pq_session,
+            label,
+            "nvme",
+            Arc::clone(local),
+            None,
+            &pq_obj,
+            Some(&abs_pq),
+            pq_size,
+            &cols,
+            mode,
+            16,
+            64,
+            iters,
+        ))?;
+        assert_eq!(r_pq_nvme, expected_rows);
+        assert_eq!(r_sc_nvme, expected_rows);
+
+        let th_pq = Arc::new(ThrottledObjectStore::new(
+            Arc::clone(local),
+            S3_TTFB,
+            S3_BW_BYTES_PER_SEC,
+        ));
+        let r_pq_s3 = rt.block_on(bench_parquet_rs(
+            label,
+            "s3_50ms",
+            Arc::clone(&th_pq) as Arc<dyn ObjectStore>,
+            Some(&th_pq),
+            &pq_obj,
+            &cols,
+            mode,
+            iters,
+        ))?;
+        let th_sc = Arc::new(ThrottledObjectStore::new(
+            Arc::clone(local),
+            S3_TTFB,
+            S3_BW_BYTES_PER_SEC,
+        ));
+        let r_sc_s3 = rt.block_on(bench_scandal_parquet(
+            pq_session,
+            label,
+            "s3_50ms",
+            Arc::clone(&th_sc) as Arc<dyn ObjectStore>,
+            Some(&th_sc),
+            &pq_obj,
+            None,
+            pq_size,
+            &cols,
+            mode,
+            16,
+            64,
+            iters,
+        ))?;
+        assert_eq!(r_pq_s3, expected_rows);
+        assert_eq!(r_sc_s3, expected_rows);
+    }
+
+    Ok(())
+}
+
+// ============================================================================
+// 5. `S1` Shredded Variant (`200K` rows, 36 distinct shredded schemas)
+// ============================================================================
+
+fn ensure_variant_shredded_parquet(cache_dir: &Path) -> BenchResult<PathBuf> {
+    std::fs::create_dir_all(cache_dir)?;
+    let pq_path = cache_dir.join("variant_shredded_200k.parquet");
+    if let Ok(meta) = std::fs::metadata(&pq_path)
+        && meta.len() >= (1 << 20)
+    {
+        return Ok(pq_path);
+    }
+
+    const TOTAL_ROWS: usize = 200_000;
+    const RG_ROWS: usize = 20_000;
+    const PAGE_ROWS: usize = 2_000;
+    const NUM_SHREDDED: usize = 36;
+
+    let mut typed_fields = Vec::with_capacity(NUM_SHREDDED);
+    for s in 0..NUM_SHREDDED {
+        let dt = match s % 3 {
+            0 => DataType::Int64,
+            1 => DataType::Float64,
+            _ => DataType::Utf8,
+        };
+        typed_fields.push(Field::new(format!("s_{s:02}"), dt, true));
+    }
+    let typed_fields_arc = Fields::from(typed_fields);
+    let variant_fields = Fields::from(vec![
+        Field::new("metadata", DataType::Binary, false),
+        Field::new("value", DataType::Binary, true),
+        Field::new(
+            "typed_value",
+            DataType::Struct(typed_fields_arc.clone()),
+            true,
+        ),
+    ]);
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("event_ts", DataType::Int64, false),
+        Field::new("tenant_id", DataType::Int32, false),
+        Field::new(
+            "variant_payload",
+            DataType::Struct(variant_fields.clone()),
+            false,
+        ),
+    ]));
+
+    let props = WriterProperties::builder()
+        .set_compression(Compression::ZSTD(Default::default()))
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .set_max_row_group_row_count(Some(RG_ROWS))
+        .set_data_page_row_count_limit(PAGE_ROWS)
+        .set_write_batch_size(PAGE_ROWS)
+        .build();
+
+    let tmp_path = cache_dir.join("variant_shredded_200k.parquet.tmp");
+    let file = File::create(&tmp_path)?;
+    let mut writer = ArrowWriter::try_new(file, Arc::clone(&schema), Some(props))?;
+
+    let dict_meta_hdr: &[u8] = b"\x01\x01\x00\x04type";
+    for rg_start in (0..TOTAL_ROWS).step_by(RG_ROWS) {
+        let mut ts_vec = Vec::with_capacity(RG_ROWS);
+        let mut tenant_vec = Vec::with_capacity(RG_ROWS);
+        let mut meta_vec: Vec<&[u8]> = Vec::with_capacity(RG_ROWS);
+        let mut val_vec: Vec<Option<Vec<u8>>> = Vec::with_capacity(RG_ROWS);
+
+        let mut i64_cols: Vec<Vec<Option<i64>>> =
+            (0..12).map(|_| Vec::with_capacity(RG_ROWS)).collect();
+        let mut f64_cols: Vec<Vec<Option<f64>>> =
+            (0..12).map(|_| Vec::with_capacity(RG_ROWS)).collect();
+        let mut str_cols: Vec<Vec<Option<String>>> =
+            (0..12).map(|_| Vec::with_capacity(RG_ROWS)).collect();
+
+        for local in 0..RG_ROWS {
+            let r = rg_start + local;
+            ts_vec.push(r as i64);
+            tenant_vec.push(((r * 7 + r / PAGE_ROWS) % 100) as i32);
+            meta_vec.push(dict_meta_hdr);
+            if r % 19 == 0 {
+                val_vec.push(Some(format!("{{\"unshredded\":{r}}}").into_bytes()));
+            } else {
+                val_vec.push(None);
+            }
+            // Rotate across 36 distinct shredded schemas!
+            let active_s = (r / 64 + r % 7) % NUM_SHREDDED;
+            for s in 0..NUM_SHREDDED {
+                let slot = s / 3;
+                match s % 3 {
+                    0 => {
+                        if s == active_s {
+                            i64_cols[slot].push(Some((r as i64) * 10 + (s as i64)));
+                        } else {
+                            i64_cols[slot].push(None);
+                        }
+                    }
+                    1 => {
+                        if s == active_s {
+                            f64_cols[slot].push(Some((r as f64) * 0.125));
+                        } else {
+                            f64_cols[slot].push(None);
+                        }
+                    }
+                    _ => {
+                        if s == active_s {
+                            str_cols[slot].push(Some(format!("ev_{s:02}_{r}")));
+                        } else {
+                            str_cols[slot].push(None);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut typed_arrays: Vec<ArrowArrayRef> = Vec::with_capacity(NUM_SHREDDED);
+        for s in 0..NUM_SHREDDED {
+            let slot = s / 3;
+            match s % 3 {
+                0 => typed_arrays.push(Arc::new(Int64Array::from(i64_cols[slot].clone()))),
+                1 => typed_arrays.push(Arc::new(Float64Array::from(f64_cols[slot].clone()))),
+                _ => typed_arrays.push(Arc::new(StringArray::from(str_cols[slot].clone()))),
+            }
+        }
+        let typed_struct = StructArray::new(typed_fields_arc.clone(), typed_arrays, None);
+        let variant_struct = StructArray::new(
+            variant_fields.clone(),
+            vec![
+                Arc::new(BinaryArray::from_vec(meta_vec)) as ArrowArrayRef,
+                Arc::new(BinaryArray::from_opt_vec(
+                    val_vec.iter().map(|o| o.as_deref()).collect(),
+                )) as ArrowArrayRef,
+                Arc::new(typed_struct) as ArrowArrayRef,
+            ],
+            None,
+        );
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(ts_vec)) as ArrowArrayRef,
+                Arc::new(Int32Array::from(tenant_vec)) as ArrowArrayRef,
+                Arc::new(variant_struct) as ArrowArrayRef,
+            ],
+        )?;
+        for p_off in (0..RG_ROWS).step_by(PAGE_ROWS) {
+            writer.write(&batch.slice(p_off, PAGE_ROWS))?;
+        }
+    }
+    writer.close()?;
+    std::fs::rename(&tmp_path, &pq_path)?;
+    Ok(pq_path)
+}
+
+fn run_variant_shredded_suite(
+    rt: &tokio::runtime::Runtime,
+    cache_dir: &Path,
+    pq_session: &VortexSession,
+    local: &Arc<dyn ObjectStore>,
+    iters: usize,
+) -> BenchResult {
+    println!(
+        "\n=== Tier-2 Suite 5: `variant_shredded` (`200K` Rows, 36 Shredded Schemas / 38 Leaves, `S1` Gate) ==="
+    );
+    let pq_path = ensure_variant_shredded_parquet(cache_dir)?;
+    let abs_pq = std::fs::canonicalize(&pq_path)?;
+    let pq_size = std::fs::metadata(&abs_pq)?.len();
+    let pq_obj = ObjPath::from_filesystem_path(&abs_pq).map_err(|e| format!("var obj: {e:?}"))?;
+
+    print_table_header();
+
+    // 1. Selective filter (`event_ts >= 180_000 AND tenant_id == 7`, ~200 rows) + 38-leaf shredded hydration:
+    let flt_cols = [0usize, 1, 2];
+    let flt_mode = QueryMode::VariantTenantFilter {
+        target_tenant: 7,
+        min_ts: 180_000,
+    };
+    let r_flt_pq_nvme = rt.block_on(bench_parquet_rs(
+        "var_shred_flt",
+        "nvme",
+        Arc::clone(local),
+        None,
+        &pq_obj,
+        &flt_cols,
+        flt_mode,
+        iters,
+    ))?;
+    let r_flt_sc_nvme = rt.block_on(bench_scandal_parquet(
+        pq_session,
+        "var_shred_flt",
+        "nvme",
+        Arc::clone(local),
+        None,
+        &pq_obj,
+        Some(&abs_pq),
+        pq_size,
+        &flt_cols,
+        flt_mode,
+        16,
+        64,
+        iters,
+    ))?;
+    assert_eq!(r_flt_pq_nvme, r_flt_sc_nvme);
+
+    let th_flt_pq = Arc::new(ThrottledObjectStore::new(
+        Arc::clone(local),
+        S3_TTFB,
+        S3_BW_BYTES_PER_SEC,
+    ));
+    let r_flt_pq_s3 = rt.block_on(bench_parquet_rs(
+        "var_shred_flt",
+        "s3_50ms",
+        Arc::clone(&th_flt_pq) as Arc<dyn ObjectStore>,
+        Some(&th_flt_pq),
+        &pq_obj,
+        &flt_cols,
+        flt_mode,
+        iters,
+    ))?;
+    let th_flt_sc = Arc::new(ThrottledObjectStore::new(
+        Arc::clone(local),
+        S3_TTFB,
+        S3_BW_BYTES_PER_SEC,
+    ));
+    let r_flt_sc_s3 = rt.block_on(bench_scandal_parquet(
+        pq_session,
+        "var_shred_flt",
+        "s3_50ms",
+        Arc::clone(&th_flt_sc) as Arc<dyn ObjectStore>,
+        Some(&th_flt_sc),
+        &pq_obj,
+        None,
+        pq_size,
+        &flt_cols,
+        flt_mode,
+        16,
+        64,
+        iters,
+    ))?;
+    assert_eq!(r_flt_pq_s3, r_flt_sc_s3);
+
+    // 2. Full 200K-row 36-schema shredded Variant projection (`(event_ts, variant_payload)`):
+    let proj_cols = [0usize, 2];
+    let r_proj_pq_nvme = rt.block_on(bench_parquet_rs(
+        "var_shred_proj",
+        "nvme",
+        Arc::clone(local),
+        None,
+        &pq_obj,
+        &proj_cols,
+        QueryMode::Project,
+        iters,
+    ))?;
+    let r_proj_sc_nvme = rt.block_on(bench_scandal_parquet(
+        pq_session,
+        "var_shred_proj",
+        "nvme",
+        Arc::clone(local),
+        None,
+        &pq_obj,
+        Some(&abs_pq),
+        pq_size,
+        &proj_cols,
+        QueryMode::Project,
+        16,
+        64,
+        iters,
+    ))?;
+    assert_eq!(r_proj_pq_nvme, 200_000);
+    assert_eq!(r_proj_sc_nvme, 200_000);
+
+    let th_proj_pq = Arc::new(ThrottledObjectStore::new(
+        Arc::clone(local),
+        S3_TTFB,
+        S3_BW_BYTES_PER_SEC,
+    ));
+    let _ = rt.block_on(bench_parquet_rs(
+        "var_shred_proj",
+        "s3_50ms",
+        Arc::clone(&th_proj_pq) as Arc<dyn ObjectStore>,
+        Some(&th_proj_pq),
+        &pq_obj,
+        &proj_cols,
+        QueryMode::Project,
+        iters,
+    ))?;
+    let th_proj_sc = Arc::new(ThrottledObjectStore::new(
+        Arc::clone(local),
+        S3_TTFB,
+        S3_BW_BYTES_PER_SEC,
+    ));
+    let _ = rt.block_on(bench_scandal_parquet(
+        pq_session,
+        "var_shred_proj",
+        "s3_50ms",
+        Arc::clone(&th_proj_sc) as Arc<dyn ObjectStore>,
+        Some(&th_proj_sc),
+        &pq_obj,
+        None,
+        pq_size,
+        &proj_cols,
+        QueryMode::Project,
+        16,
+        64,
+        iters,
+    ))?;
+
+    Ok(())
 }

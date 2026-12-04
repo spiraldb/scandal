@@ -17,7 +17,10 @@ use vortex_layout::layouts::flat::Flat;
 use vortex_layout::layouts::zoned::{MAX_IS_TRUNCATED, MIN_IS_TRUNCATED, Zoned};
 use vortex_session::VortexSession;
 
-use crate::io::{ByteRead, IoScheduler, IoScope, IoSession, ObjectId, Priority, ReadBatch, ReadBatchBuilder, ReadTarget};
+use crate::io::{
+    ByteRead, IoScheduler, IoScope, IoSession, ObjectId, Priority, ReadBatch, ReadBatchBuilder,
+    ReadTarget,
+};
 use crate::kernel::{SortOrder, ZoneKeySpan};
 use crate::plan::FieldId;
 
@@ -250,7 +253,10 @@ fn canon_stat_col(
             None
         });
     match col {
-        Some(c) => c.clone().execute::<Canonical>(ctx).map(|can| Some(can.into_array())),
+        Some(c) => c
+            .clone()
+            .execute::<Canonical>(ctx)
+            .map(|can| Some(can.into_array())),
         None => Ok(None),
     }
 }
@@ -261,7 +267,10 @@ fn canon_named_col(
     ctx: &mut vortex_array::ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
     match st.unmasked_field_by_name_opt(name) {
-        Some(c) => c.clone().execute::<Canonical>(ctx).map(|can| Some(can.into_array())),
+        Some(c) => c
+            .clone()
+            .execute::<Canonical>(ctx)
+            .map(|can| Some(can.into_array())),
         None => Ok(None),
     }
 }

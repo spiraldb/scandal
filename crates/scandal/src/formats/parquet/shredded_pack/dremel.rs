@@ -18,13 +18,13 @@ use vortex_array::arrays::fixed_size_list::{FixedSizeListArrayExt, FixedSizeList
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::arrays::{
-    Bool, BoolArray, ChunkedArray, Decimal, DecimalArray, Dict, DictArray, Extension,
-    ExtensionArray, FixedSizeList, FixedSizeListArray, ListArray, Primitive, PrimitiveArray,
-    StructArray, VarBinView, VarBinViewArray,
+    Bool, BoolArray, Decimal, DecimalArray, Dict, DictArray, Extension, ExtensionArray,
+    FixedSizeList, FixedSizeListArray, ListArray, Primitive, PrimitiveArray, StructArray,
+    VarBinView, VarBinViewArray,
 };
+use vortex_array::buffer::BufferHandle;
 #[allow(deprecated)]
 use vortex_array::builders::builder_with_capacity;
-use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, DecimalType, NativePType, Nullability, PType, i256};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
@@ -36,12 +36,12 @@ use vortex_session::VortexSession;
 use crate::morsel::ColumnCache;
 use crate::plan::{FieldId, RowSet};
 
-use super::DremelCacheStats;
 use super::super::chunk::SharedRowGroupDictCache;
 use super::super::pages::decompress::SparseChunkReader;
 use super::super::pages::dict::DecodedDictValues;
 use super::super::pages::hybrid_codes::{HybridRleDecoder, PageValidity};
 use super::super::pages::plain::PlainDecoder;
+use super::DremelCacheStats;
 use super::page_io::{LoadedNestedPage, decode_levels_u16, is_dict_encoding, load_leaf_pages};
 use super::schema::{DremelNode, LeafSpec};
 
@@ -111,7 +111,8 @@ pub(crate) fn decode_dremel_tree(
             dict_slot.as_deref(),
         )?;
         let descr = parquet_schema.column(spec.leaf_idx);
-        let stream = extract_morsel_leaf_stream(spec, &descr, &pages, rg_runs, dict.as_ref(), session)?;
+        let stream =
+            extract_morsel_leaf_stream(spec, &descr, &pages, rg_runs, dict.as_ref(), session)?;
         streams.insert(spec.leaf_idx, stream);
     }
 
@@ -308,7 +309,7 @@ fn extract_morsel_leaf_stream(
                 value_chunks.push(full_vals);
             } else {
                 for r in selected_present_runs {
-                    value_chunks.push(full_vals.slice(r)?);
+                    value_chunks.push(slice_present_direct(&full_vals, r)?);
                 }
             }
         }
@@ -317,11 +318,7 @@ fn extract_morsel_leaf_stream(
     let present_values = match value_chunks.len() {
         0 => empty_leaf_array(&non_null_dt)?,
         1 => value_chunks.swap_remove(0),
-        _ => {
-            let chunked = ChunkedArray::try_new(value_chunks, non_null_dt)?;
-            let mut ctx = ExecutionCtx::new(session.clone());
-            chunked.into_array().execute::<vortex_array::Canonical>(&mut ctx)?.into_array()
-        }
+        _ => concat_present_chunks(value_chunks, &non_null_dt, session)?,
     };
 
     Ok(DecodedLeafStream {
@@ -375,10 +372,7 @@ fn decode_present_page_values(
             let mut out = BufferMut::<u8>::with_capacity(byte_total);
             for &code in codes.as_slice() {
                 let idx = usize::try_from(code).unwrap_or(usize::MAX);
-                vortex_ensure!(
-                    idx < d_len,
-                    "FixedSizeBinary dict code {code} >= {d_len}"
-                );
+                vortex_ensure!(idx < d_len, "FixedSizeBinary dict code {code} >= {d_len}");
                 let item_bytes = vbv.bytes_at(idx);
                 vortex_ensure!(
                     item_bytes.len() == width,
@@ -408,9 +402,8 @@ fn decode_present_page_values(
 
     let pv = PageValidity::NonNullable(present_count);
     if is_dict_encoding(encoding) {
-        let dict_vals = dict.ok_or_else(|| {
-            vortex_err!("Dictionary-encoded nested page missing DictionaryPage")
-        })?;
+        let dict_vals = dict
+            .ok_or_else(|| vortex_err!("Dictionary-encoded nested page missing DictionaryPage"))?;
         let (&bw, code_stream) = val_bytes
             .split_first()
             .ok_or_else(|| vortex_err!("Empty nested dictionary code stream"))?;
@@ -571,17 +564,11 @@ fn reconstruct_node(
                         .filter(|&(&r, &d)| d >= *item_def && r <= *item_rep)
                         .count();
                     let elements = reconstruct_node(
-                        elem,
-                        elem_dt,
-                        *item_def,
-                        *item_rep,
-                        child_len,
-                        streams,
-                        None,
-                        exec_ctx,
+                        elem, elem_dt, *item_def, *item_rep, child_len, streams, None, exec_ctx,
                     )?;
-                    let rebuilt =
-                        unsafe { ListArray::new_unchecked(elements, cached_offsets, list_validity) };
+                    let rebuilt = unsafe {
+                        ListArray::new_unchecked(elements, cached_offsets, list_validity)
+                    };
                     return Ok(rebuilt.into_array());
                 }
 
@@ -610,14 +597,7 @@ fn reconstruct_node(
                     );
                 }
                 let elements = reconstruct_node(
-                    elem,
-                    elem_dt,
-                    *item_def,
-                    *item_rep,
-                    child_len,
-                    streams,
-                    None,
-                    exec_ctx,
+                    elem, elem_dt, *item_def, *item_rep, child_len, streams, None, exec_ctx,
                 )?;
                 let rebuilt =
                     unsafe { ListArray::new_unchecked(elements, offsets_arr, list_validity) };
@@ -636,14 +616,7 @@ fn reconstruct_node(
                 expected_len,
             )?;
             let elements = reconstruct_node(
-                elem,
-                elem_dt,
-                *item_def,
-                *item_rep,
-                child_len,
-                streams,
-                None,
-                exec_ctx,
+                elem, elem_dt, *item_def, *item_rep, child_len, streams, None, exec_ctx,
             )?;
             let rebuilt = unsafe { ListArray::new_unchecked(elements, offsets_arr, list_validity) };
             Ok(rebuilt.into_array())
@@ -690,14 +663,7 @@ fn reconstruct_node(
             );
 
             let raw_elements = reconstruct_node(
-                elem,
-                elem_dt,
-                *item_def,
-                *item_rep,
-                child_len,
-                streams,
-                None,
-                exec_ctx,
+                elem, elem_dt, *item_def, *item_rep, child_len, streams, None, exec_ctx,
             )?;
 
             if all_valid {
@@ -832,10 +798,7 @@ fn reconstruct_node(
                 None => None,
             };
 
-            Ok(
-                ParquetVariant::try_new(validity, metadata_arr, value_arr, typed_arr)?
-                    .into_array(),
-            )
+            Ok(ParquetVariant::try_new(validity, metadata_arr, value_arr, typed_arr)?.into_array())
         }
     }
 }
@@ -1021,6 +984,9 @@ fn scatter_present_array(
         let scattered_codes = scatter_primitive(&codes_prim, valid, validity)?;
         return Ok(DictArray::try_new(scattered_codes, dict_arr.values().clone())?.into_array());
     }
+    if let Some(dec_arr) = present.as_opt::<Decimal>() {
+        return Ok(scatter_decimal(&dec_arr, valid, validity));
+    }
     if let Some(ext_arr) = present.as_opt::<Extension>()
         && let DType::Extension(ext_dt) = nullable_dt
     {
@@ -1034,12 +1000,19 @@ fn scatter_present_array(
         return Ok(ExtensionArray::try_new(ext_dt.clone(), storage)?.into_array());
     }
 
-    // General builder scatter (`Decimal`, etc.):
+    // General builder scatter (`FixedSizeList`, `SliceArray`, etc.):
+    // Ensure `present` carries `nullable_dt` before `append_to_builder` so Vortex's strict
+    // `builder.dtype() == slice.dtype()` assertion holds even when `present` is `NonNullable`!
     let mut builder = builder_with_capacity(nullable_dt, valid.len());
     if present_count == 0 {
         builder.append_nulls(valid.len());
         return Ok(builder.finish());
     }
+    let nullable_present = if present.dtype() == nullable_dt {
+        present.clone()
+    } else {
+        with_all_valid_leaf(present, nullable_dt)?
+    };
     let mut idx = 0usize;
     let mut p_cursor = 0usize;
     while idx < valid.len() {
@@ -1049,7 +1022,7 @@ fn scatter_present_array(
                 idx += 1;
             }
             let run_len = idx - start;
-            let slice = present.slice(p_cursor..p_cursor + run_len)?;
+            let slice = nullable_present.slice(p_cursor..p_cursor + run_len)?;
             slice.append_to_builder(builder.as_mut(), exec_ctx)?;
             p_cursor += run_len;
         } else {
@@ -1125,10 +1098,7 @@ fn with_all_valid_leaf(arr: &ArrayRef, nullable_dt: &DType) -> VortexResult<Arra
         return Ok(BoolArray::new(b.to_bit_buffer(), Validity::AllValid).into_array());
     }
     if let Some(d) = arr.as_opt::<Dict>() {
-        let nullable_codes = with_all_valid_leaf(
-            d.codes(),
-            &d.codes().dtype().as_nullable(),
-        )?;
+        let nullable_codes = with_all_valid_leaf(d.codes(), &d.codes().dtype().as_nullable())?;
         return Ok(DictArray::try_new(nullable_codes, d.values().clone())?.into_array());
     }
     if let Some(dec) = arr.as_opt::<Decimal>() {
@@ -1149,7 +1119,10 @@ fn with_all_valid_leaf(arr: &ArrayRef, nullable_dt: &DType) -> VortexResult<Arra
         let inner = with_all_valid_leaf(ext.storage_array(), ext_dt.storage_dtype())?;
         return Ok(ExtensionArray::try_new(ext_dt.clone(), inner)?.into_array());
     }
-    vortex_bail!("Unsupported non-null -> AllValid leaf retag on {}", arr.dtype())
+    vortex_bail!(
+        "Unsupported non-null -> AllValid leaf retag on {}",
+        arr.dtype()
+    )
 }
 
 fn strip_to_non_nullable(arr: ArrayRef, non_null_dt: &DType) -> VortexResult<ArrayRef> {
@@ -1172,10 +1145,8 @@ fn strip_to_non_nullable(arr: ArrayRef, non_null_dt: &DType) -> VortexResult<Arr
         return Ok(BoolArray::new(b.to_bit_buffer(), Validity::NonNullable).into_array());
     }
     if let Some(d) = arr.as_opt::<Dict>() {
-        let nn_codes = strip_to_non_nullable(
-            d.codes().clone(),
-            &d.codes().dtype().as_nonnullable(),
-        )?;
+        let nn_codes =
+            strip_to_non_nullable(d.codes().clone(), &d.codes().dtype().as_nonnullable())?;
         return Ok(DictArray::try_new(nn_codes, d.values().clone())?.into_array());
     }
     if let Some(dec) = arr.as_opt::<Decimal>() {
@@ -1214,29 +1185,37 @@ fn retag_primitive(prim: &vortex_array::ArrayView<'_, Primitive>, validity: Vali
         PType::U16 => PrimitiveArray::new(prim.to_buffer::<u16>(), validity).into_array(),
         PType::U32 => PrimitiveArray::new(prim.to_buffer::<u32>(), validity).into_array(),
         PType::U64 => PrimitiveArray::new(prim.to_buffer::<u64>(), validity).into_array(),
-        PType::F16 => PrimitiveArray::new(
-            prim.to_buffer::<vortex_array::dtype::half::f16>(),
-            validity,
-        )
-        .into_array(),
+        PType::F16 => {
+            PrimitiveArray::new(prim.to_buffer::<vortex_array::dtype::half::f16>(), validity)
+                .into_array()
+        }
         PType::F32 => PrimitiveArray::new(prim.to_buffer::<f32>(), validity).into_array(),
         PType::F64 => PrimitiveArray::new(prim.to_buffer::<f64>(), validity).into_array(),
     }
 }
 
-fn retag_decimal(
-    dec: &vortex_array::ArrayView<'_, Decimal>,
-    validity: Validity,
-) -> ArrayRef {
+fn retag_decimal(dec: &vortex_array::ArrayView<'_, Decimal>, validity: Validity) -> ArrayRef {
     let dt = dec.decimal_dtype();
     unsafe {
         match dec.values_type() {
-            DecimalType::I8 => DecimalArray::new_unchecked(dec.buffer::<i8>(), dt, validity).into_array(),
-            DecimalType::I16 => DecimalArray::new_unchecked(dec.buffer::<i16>(), dt, validity).into_array(),
-            DecimalType::I32 => DecimalArray::new_unchecked(dec.buffer::<i32>(), dt, validity).into_array(),
-            DecimalType::I64 => DecimalArray::new_unchecked(dec.buffer::<i64>(), dt, validity).into_array(),
-            DecimalType::I128 => DecimalArray::new_unchecked(dec.buffer::<i128>(), dt, validity).into_array(),
-            DecimalType::I256 => DecimalArray::new_unchecked(dec.buffer::<i256>(), dt, validity).into_array(),
+            DecimalType::I8 => {
+                DecimalArray::new_unchecked(dec.buffer::<i8>(), dt, validity).into_array()
+            }
+            DecimalType::I16 => {
+                DecimalArray::new_unchecked(dec.buffer::<i16>(), dt, validity).into_array()
+            }
+            DecimalType::I32 => {
+                DecimalArray::new_unchecked(dec.buffer::<i32>(), dt, validity).into_array()
+            }
+            DecimalType::I64 => {
+                DecimalArray::new_unchecked(dec.buffer::<i64>(), dt, validity).into_array()
+            }
+            DecimalType::I128 => {
+                DecimalArray::new_unchecked(dec.buffer::<i128>(), dt, validity).into_array()
+            }
+            DecimalType::I256 => {
+                DecimalArray::new_unchecked(dec.buffer::<i256>(), dt, validity).into_array()
+            }
         }
     }
 }
@@ -1308,8 +1287,7 @@ pub(crate) fn empty_nested_array(node: &DremelNode, dtype: &DType) -> VortexResu
             nullable,
             ..
         } => {
-            let meta_arr =
-                empty_nested_array(metadata, &DType::Binary(Nullability::NonNullable))?;
+            let meta_arr = empty_nested_array(metadata, &DType::Binary(Nullability::NonNullable))?;
             let val_arr = match value {
                 Some(v) => Some(empty_nested_array(v, &node_dtype_from_tree(v)?)?),
                 None => {
@@ -1384,9 +1362,10 @@ fn node_dtype_from_tree(node: &DremelNode) -> VortexResult<DType> {
                 nullability(*nullable),
             )
         }
-        DremelNode::List { elem, nullable, .. } => {
-            DType::List(Arc::new(node_dtype_from_tree(elem)?), nullability(*nullable))
-        }
+        DremelNode::List { elem, nullable, .. } => DType::List(
+            Arc::new(node_dtype_from_tree(elem)?),
+            nullability(*nullable),
+        ),
         DremelNode::FixedSizeList {
             elem,
             list_size,
@@ -1410,4 +1389,205 @@ fn push_index_to_runs(runs: &mut Vec<Range<usize>>, idx: usize) {
         return;
     }
     runs.push(idx..idx + 1);
+}
+
+fn slice_present_direct(arr: &ArrayRef, range: Range<usize>) -> VortexResult<ArrayRef> {
+    if range.start == 0 && range.end == arr.len() {
+        return Ok(arr.clone());
+    }
+    if let Some(prim) = arr.as_opt::<Primitive>() {
+        let validity = prim.validity()?.slice(range.clone())?;
+        return Ok(match prim.ptype() {
+            PType::I8 => {
+                PrimitiveArray::new(prim.to_buffer::<i8>().slice(range), validity).into_array()
+            }
+            PType::I16 => {
+                PrimitiveArray::new(prim.to_buffer::<i16>().slice(range), validity).into_array()
+            }
+            PType::I32 => {
+                PrimitiveArray::new(prim.to_buffer::<i32>().slice(range), validity).into_array()
+            }
+            PType::I64 => {
+                PrimitiveArray::new(prim.to_buffer::<i64>().slice(range), validity).into_array()
+            }
+            PType::U8 => {
+                PrimitiveArray::new(prim.to_buffer::<u8>().slice(range), validity).into_array()
+            }
+            PType::U16 => {
+                PrimitiveArray::new(prim.to_buffer::<u16>().slice(range), validity).into_array()
+            }
+            PType::U32 => {
+                PrimitiveArray::new(prim.to_buffer::<u32>().slice(range), validity).into_array()
+            }
+            PType::U64 => {
+                PrimitiveArray::new(prim.to_buffer::<u64>().slice(range), validity).into_array()
+            }
+            PType::F16 => PrimitiveArray::new(
+                prim.to_buffer::<vortex_array::dtype::half::f16>()
+                    .slice(range),
+                validity,
+            )
+            .into_array(),
+            PType::F32 => {
+                PrimitiveArray::new(prim.to_buffer::<f32>().slice(range), validity).into_array()
+            }
+            PType::F64 => {
+                PrimitiveArray::new(prim.to_buffer::<f64>().slice(range), validity).into_array()
+            }
+        });
+    }
+    if let Some(vbv) = arr.as_opt::<VarBinView>() {
+        let validity = vbv.validity()?.slice(range.clone())?;
+        let sliced_views: Buffer<BinaryView> =
+            Buffer::from_iter(vbv.views()[range].iter().copied());
+        let views_handle = BufferHandle::new_host(sliced_views.into_byte_buffer());
+        let out = VarBinViewArray::new_handle(
+            views_handle,
+            Arc::clone(vbv.data_buffers()),
+            arr.dtype().clone(),
+            validity,
+        );
+        return Ok(out.into_array());
+    }
+    if let Some(b) = arr.as_opt::<Bool>() {
+        let validity = b.validity()?.slice(range.clone())?;
+        return Ok(BoolArray::new(b.to_bit_buffer().slice(range), validity).into_array());
+    }
+    if let Some(d) = arr.as_opt::<Dict>() {
+        let codes = slice_present_direct(d.codes(), range)?;
+        return Ok(DictArray::try_new(codes, d.values().clone())?.into_array());
+    }
+    if let Some(dec) = arr.as_opt::<Decimal>() {
+        let validity = dec.validity()?.slice(range.clone())?;
+        let dt = dec.decimal_dtype();
+        let out = unsafe {
+            match dec.values_type() {
+                DecimalType::I8 => {
+                    DecimalArray::new_unchecked(dec.buffer::<i8>().slice(range), dt, validity)
+                        .into_array()
+                }
+                DecimalType::I16 => {
+                    DecimalArray::new_unchecked(dec.buffer::<i16>().slice(range), dt, validity)
+                        .into_array()
+                }
+                DecimalType::I32 => {
+                    DecimalArray::new_unchecked(dec.buffer::<i32>().slice(range), dt, validity)
+                        .into_array()
+                }
+                DecimalType::I64 => {
+                    DecimalArray::new_unchecked(dec.buffer::<i64>().slice(range), dt, validity)
+                        .into_array()
+                }
+                DecimalType::I128 => {
+                    DecimalArray::new_unchecked(dec.buffer::<i128>().slice(range), dt, validity)
+                        .into_array()
+                }
+                DecimalType::I256 => {
+                    DecimalArray::new_unchecked(dec.buffer::<i256>().slice(range), dt, validity)
+                        .into_array()
+                }
+            }
+        };
+        return Ok(out);
+    }
+    if let Some(fsl) = arr.as_opt::<FixedSizeList>() {
+        let sz = fsl.list_size() as usize;
+        let validity = fsl.validity()?.slice(range.clone())?;
+        let elems = slice_present_direct(fsl.elements(), (range.start * sz)..(range.end * sz))?;
+        return Ok(
+            FixedSizeListArray::try_new(elems, fsl.list_size(), validity, range.len())?
+                .into_array(),
+        );
+    }
+    if let Some(ext) = arr.as_opt::<Extension>() {
+        let inner = slice_present_direct(ext.storage_array(), range)?;
+        return Ok(ExtensionArray::try_new(ext.ext_dtype().clone(), inner)?.into_array());
+    }
+    arr.slice(range)
+}
+
+#[allow(deprecated)]
+fn concat_present_chunks(
+    chunks: Vec<ArrayRef>,
+    non_null_dt: &DType,
+    session: &VortexSession,
+) -> VortexResult<ArrayRef> {
+    let total_len: usize = chunks.iter().map(ArrayRef::len).sum();
+    if chunks.iter().all(|c| c.as_opt::<Primitive>().is_some())
+        && let DType::Primitive(ptype, _) = non_null_dt
+    {
+        fn concat_prim_t<T: NativePType + Copy>(chunks: &[ArrayRef], total_len: usize) -> ArrayRef {
+            let mut out = BufferMut::<T>::with_capacity(total_len);
+            for c in chunks {
+                if let Some(p) = c.as_opt::<Primitive>() {
+                    out.extend_from_slice(p.as_slice::<T>());
+                }
+            }
+            PrimitiveArray::new(out.freeze(), Validity::NonNullable).into_array()
+        }
+        return Ok(match ptype {
+            PType::I8 => concat_prim_t::<i8>(&chunks, total_len),
+            PType::I16 => concat_prim_t::<i16>(&chunks, total_len),
+            PType::I32 => concat_prim_t::<i32>(&chunks, total_len),
+            PType::I64 => concat_prim_t::<i64>(&chunks, total_len),
+            PType::U8 => concat_prim_t::<u8>(&chunks, total_len),
+            PType::U16 => concat_prim_t::<u16>(&chunks, total_len),
+            PType::U32 => concat_prim_t::<u32>(&chunks, total_len),
+            PType::U64 => concat_prim_t::<u64>(&chunks, total_len),
+            PType::F16 => concat_prim_t::<vortex_array::dtype::half::f16>(&chunks, total_len),
+            PType::F32 => concat_prim_t::<f32>(&chunks, total_len),
+            PType::F64 => concat_prim_t::<f64>(&chunks, total_len),
+        });
+    }
+
+    let mut builder = builder_with_capacity(non_null_dt, total_len);
+    let mut ctx = ExecutionCtx::new(session.clone());
+    for c in chunks {
+        c.append_to_builder(builder.as_mut(), &mut ctx)?;
+    }
+    Ok(builder.finish())
+}
+
+fn scatter_decimal(
+    dec: &vortex_array::ArrayView<'_, Decimal>,
+    valid: &[bool],
+    validity: Validity,
+) -> ArrayRef {
+    fn scatter_dec_t<T: vortex_array::dtype::NativeDecimalType + Copy + Default>(
+        src: &[T],
+        dt: vortex_array::dtype::DecimalDType,
+        valid: &[bool],
+        validity: Validity,
+    ) -> ArrayRef {
+        let mut out = BufferMut::<T>::with_capacity(valid.len());
+        let mut p = 0usize;
+        for &is_v in valid {
+            if is_v {
+                out.push(src[p]);
+                p += 1;
+            } else {
+                out.push(T::default());
+            }
+        }
+        unsafe { DecimalArray::new_unchecked(out.freeze(), dt, validity).into_array() }
+    }
+    let dt = dec.decimal_dtype();
+    match dec.values_type() {
+        DecimalType::I8 => scatter_dec_t::<i8>(dec.buffer::<i8>().as_slice(), dt, valid, validity),
+        DecimalType::I16 => {
+            scatter_dec_t::<i16>(dec.buffer::<i16>().as_slice(), dt, valid, validity)
+        }
+        DecimalType::I32 => {
+            scatter_dec_t::<i32>(dec.buffer::<i32>().as_slice(), dt, valid, validity)
+        }
+        DecimalType::I64 => {
+            scatter_dec_t::<i64>(dec.buffer::<i64>().as_slice(), dt, valid, validity)
+        }
+        DecimalType::I128 => {
+            scatter_dec_t::<i128>(dec.buffer::<i128>().as_slice(), dt, valid, validity)
+        }
+        DecimalType::I256 => {
+            scatter_dec_t::<i256>(dec.buffer::<i256>().as_slice(), dt, valid, validity)
+        }
+    }
 }

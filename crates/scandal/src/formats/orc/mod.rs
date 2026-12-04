@@ -83,7 +83,11 @@ mod tests {
         let cached_ptr = cached.as_host().as_ptr() as usize;
         assert!(!parent_range.contains(&cached_ptr));
         assert_eq!(OrcGroup::stride_for_row(25_000), 2);
-        let _grp = OrcGroup::new(30_000, DType::Primitive(PType::I32, Nullability::NonNullable), cache);
+        let _grp = OrcGroup::new(
+            30_000,
+            DType::Primitive(PType::I32, Nullability::NonNullable),
+            cache,
+        );
     }
 
     #[test]
@@ -109,8 +113,8 @@ mod tests {
                 is_exact: true,
             }],
         );
-        let min_f = f64::try_from(z_zero.stats(0).and_then(|s| s.min.as_ref()).expect("min"))
-            .expect("f64");
+        let min_f =
+            f64::try_from(z_zero.stats(0).and_then(|s| s.min.as_ref()).expect("min")).expect("f64");
         assert!(min_f == 0.0 && min_f.is_sign_negative());
         assert_eq!(
             zs.zone_bounds(),

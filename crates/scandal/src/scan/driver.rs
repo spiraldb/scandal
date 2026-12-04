@@ -1,10 +1,14 @@
-//! Driver 1 (`Scan`): `open`, `splitter`, `worker`, `scheduler`, `dynamic_filter`.
+//! Driver 1 (`Scan`): `open`, `splitter`, `worker`, `scheduler`, `dynamic_filter`, `runtime_filter`, `telemetry`.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use vortex_array::ArrayRef;
 
 use crate::compile::Blueprint;
+use crate::host::DynamicFilter as RuntimeDynamicFilter;
+use crate::host::HostScanTelemetry;
+use crate::host::telemetry::SharedScanTelemetry;
 use crate::io::{IoLimits, IoScheduler};
 use crate::kernel::DynamicFilter;
 use crate::morsel::{CanonicalSlots, ConjunctEwmaTable};
@@ -42,8 +46,12 @@ pub struct Scan {
     canonical_slots: Arc<CanonicalSlots>,
     ewma: Arc<ConjunctEwmaTable>,
     dynamic_filter: Arc<DynamicFilter>,
+    runtime_filter: Arc<RuntimeDynamicFilter>,
+    telemetry: Arc<SharedScanTelemetry>,
+    cancelled: Arc<AtomicBool>,
     order_buffer: Option<Arc<OrderBuffer<ArrayRef>>>,
     row_limit: Option<Arc<RowLimit>>,
+    unordered_remaining: Option<Arc<AtomicU64>>,
     order_mode: OrderMode,
 }
 
@@ -88,8 +96,12 @@ impl Scan {
             canonical_slots: Arc::new(CanonicalSlots::new()),
             ewma: Arc::new(ConjunctEwmaTable::new()),
             dynamic_filter: Arc::new(DynamicFilter::new()),
+            runtime_filter: Arc::new(RuntimeDynamicFilter::new()),
+            telemetry: Arc::new(SharedScanTelemetry::new()),
+            cancelled: Arc::new(AtomicBool::new(false)),
             order_buffer,
             row_limit: None,
+            unordered_remaining: None,
             order_mode,
         }
     }
@@ -97,13 +109,25 @@ impl Scan {
     /// Configures a contiguous `RowLimit` for this `Scan`.
     #[must_use]
     pub fn with_row_limit(mut self, limit: u64) -> Self {
-        self.row_limit = Some(Arc::new(RowLimit::bounded(limit)));
         if self.order_mode == OrderMode::RowOrdered {
-            self.order_buffer = Some(Arc::new(OrderBuffer::new(
-                self.plan.row_count(),
-                Some(limit),
-            )));
+            let ob = Arc::new(OrderBuffer::new(self.plan.row_count(), Some(limit)));
+            self.row_limit = Some(Arc::new(RowLimit::bounded(limit)));
+            self.order_buffer = Some(ob);
+            self.unordered_remaining = None;
+        } else {
+            self.row_limit = Some(Arc::new(RowLimit::bounded(limit)));
+            self.unordered_remaining = Some(Arc::new(AtomicU64::new(limit)));
         }
+        if limit == 0 && self.plan.row_count() > 0 {
+            self.telemetry.mark_cancelled_early();
+        }
+        self
+    }
+
+    /// Attaches an external [`crate::host::DynamicFilter`] handle (e.g. shared with a HashJoin build operator).
+    #[must_use]
+    pub fn with_runtime_filter(mut self, filter: Arc<RuntimeDynamicFilter>) -> Self {
+        self.runtime_filter = filter;
         self
     }
 
@@ -113,10 +137,10 @@ impl Scan {
         Splitter::new(plan, n)
     }
 
-    /// Spawns a new `Worker` sharing this scan's `Frontier`, `IoScheduler`, and `CanonicalSlots`.
+    /// Spawns a new `Worker` sharing this scan's `Frontier`, `IoScheduler`, `DynamicFilter`, and `CanonicalSlots`.
     #[must_use]
     pub fn worker(&self) -> Worker {
-        Worker::new(
+        Worker::new_with_host(
             Arc::clone(&self.frontier),
             Arc::clone(&self.blueprint),
             &self.scheduler,
@@ -124,7 +148,29 @@ impl Scan {
             Arc::clone(&self.ewma),
             self.order_buffer.clone(),
             self.row_limit.clone(),
+            self.unordered_remaining.clone(),
+            Arc::clone(&self.runtime_filter),
+            Arc::clone(&self.telemetry),
+            Arc::clone(&self.cancelled),
         )
+    }
+
+    /// Signals early cancellation across all workers of this `Scan`.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.telemetry.mark_cancelled_early();
+    }
+
+    /// Returns `true` if [`Self::cancel`] has been called.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Returns a live [`HostScanTelemetry`] snapshot aggregated across all workers.
+    #[must_use]
+    pub fn telemetry(&self) -> HostScanTelemetry {
+        self.telemetry.snapshot()
     }
 
     /// Returns the shared `IoScheduler`.
@@ -133,10 +179,16 @@ impl Scan {
         &self.scheduler
     }
 
-    /// Returns the shared `DynamicFilter`.
+    /// Returns the low-level row-set `Evidence` `DynamicFilter`.
     #[must_use]
     pub fn dynamic_filter(&self) -> &Arc<DynamicFilter> {
         &self.dynamic_filter
+    }
+
+    /// Returns the column-value runtime [`crate::host::DynamicFilter`] for HashJoin pushdown.
+    #[must_use]
+    pub fn runtime_filter(&self) -> &Arc<RuntimeDynamicFilter> {
+        &self.runtime_filter
     }
 
     /// Returns the `OrderMode`.

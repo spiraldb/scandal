@@ -220,9 +220,7 @@ impl LruArena {
             self.detach_node(idx);
             self.attach_front(idx);
         }
-        self.nodes[idx as usize]
-            .as_ref()
-            .map(|n| n.buffer.clone())
+        self.nodes[idx as usize].as_ref().map(|n| n.buffer.clone())
     }
 
     /// Inserts `buffer` (already detached) and returns `(added_bytes, replaced_bytes)`.

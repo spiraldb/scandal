@@ -35,7 +35,10 @@ use object_store::path::Path as ObjPath;
 use object_store::{GetOptions, GetRange, ObjectStore, ObjectStoreExt, PutPayload};
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{ArrowPredicateFn, ArrowReaderOptions, RowFilter};
-#[expect(deprecated, reason = "matching standalone_vs_native ParquetObjectReader baseline")]
+#[expect(
+    deprecated,
+    reason = "matching standalone_vs_native ParquetObjectReader baseline"
+)]
 use parquet::arrow::async_reader::{ParquetObjectReader, ParquetRecordBatchStreamBuilder};
 use parquet::file::metadata::PageIndexPolicy;
 use scandal::compile::{Blueprint, CompareMode, CompareOp, PredicateExpr};
@@ -198,7 +201,8 @@ async fn verify_and_bench_s3_coalescing() -> BenchResult {
             payload[base + r * 4..base + r * 4 + 4].copy_from_slice(&val.to_le_bytes());
         }
     }
-    mem.put(&loc, PutPayload::from(Bytes::from(payload))).await?;
+    mem.put(&loc, PutPayload::from(Bytes::from(payload)))
+        .await?;
 
     let i32_dt = DType::Primitive(PType::I32, Nullability::NonNullable);
     let field_defs: Vec<(String, DType)> = (0..num_cols)
@@ -610,14 +614,8 @@ async fn verify_and_bench_rung2_http_fault_recovery() -> BenchResult {
         OrderMode::Unordered,
     ));
 
-    let run_m = ScandalRunner::run(
-        scan,
-        Arc::clone(&client) as Arc<dyn ObjectStore>,
-        loc,
-        4,
-        8,
-    )
-    .await?;
+    let run_m =
+        ScandalRunner::run(scan, Arc::clone(&client) as Arc<dyn ObjectStore>, loc, 4, 8).await?;
 
     let srv_m = proxy.metrics();
     let cli_m = client.metrics();
@@ -747,15 +745,7 @@ async fn bench_rung2_native_vs_http_range() -> BenchResult {
     );
     println!(
         "{:<15} | {:<15} | {:>9} | {:>12} | {:>5} | {:>10} | {:>10} | {:>6} | {:>8}",
-        "query",
-        "engine",
-        "wall_ms",
-        "rows/s",
-        "gets",
-        "bytes",
-        "retries_3x",
-        "max_if",
-        "rows_out"
+        "query", "engine", "wall_ms", "rows/s", "gets", "bytes", "retries_3x", "max_if", "rows_out"
     );
     println!("{}", "-".repeat(110));
 
@@ -773,7 +763,14 @@ async fn bench_rung2_native_vs_http_range() -> BenchResult {
         })
         .await?;
         retries_pq_rs += sum_ret;
-        print_rung2_row(spec.label, "parquet-rs", ms, &cm, sum_ret, spec.expected_rows);
+        print_rung2_row(
+            spec.label,
+            "parquet-rs",
+            ms,
+            &cm,
+            sum_ret,
+            spec.expected_rows,
+        );
 
         // 2. vortex-v1 (`VortexOpenOptions::open_object_store` + projection & filter pushdown)
         let (ms, cm, sum_ret) = measure_rung2_3x(&http_store, spec.expected_rows, || {
@@ -784,7 +781,14 @@ async fn bench_rung2_native_vs_http_range() -> BenchResult {
         })
         .await?;
         retries_vx_v1 += sum_ret;
-        print_rung2_row(spec.label, "vortex-v1", ms, &cm, sum_ret, spec.expected_rows);
+        print_rung2_row(
+            spec.label,
+            "vortex-v1",
+            ms,
+            &cm,
+            sum_ret,
+            spec.expected_rows,
+        );
 
         // 3. scandal-parquet (`ParquetPlanBuilder::open_pruned` + `IoIntent::Announce` + `Scan`)
         let (ms, cm, sum_ret) = measure_rung2_3x(&http_store, spec.expected_rows, || {
@@ -866,9 +870,10 @@ where
         let rows = run_once().await?;
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         if rows != expected_rows {
-            return Err(
-                format!("Rung-2 row parity mismatch: got {rows}, expected {expected_rows}").into(),
-            );
+            return Err(format!(
+                "Rung-2 row parity mismatch: got {rows}, expected {expected_rows}"
+            )
+            .into());
         }
         let cm = http_store.metrics();
         total_retries += cm.retries;
@@ -940,7 +945,10 @@ async fn run_parquet_rs_once(
     store: Arc<dyn ObjectStore>,
     path: ObjPath,
 ) -> BenchResult<usize> {
-    #[expect(deprecated, reason = "matching standalone_vs_native ParquetObjectReader baseline")]
+    #[expect(
+        deprecated,
+        reason = "matching standalone_vs_native ParquetObjectReader baseline"
+    )]
     let reader = ParquetObjectReader::new(store, path);
     let opts = ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Optional);
     let mut builder = ParquetRecordBatchStreamBuilder::new_with_options(reader, opts).await?;
@@ -971,17 +979,17 @@ async fn run_parquet_rs_once(
                         .as_any()
                         .downcast_ref::<Float64Array>()
                         .ok_or_else(|| {
-                            arrow_schema::ArrowError::CastError("expected Float64 l_discount".into())
+                            arrow_schema::ArrowError::CastError(
+                                "expected Float64 l_discount".into(),
+                            )
                         })?;
                     Ok(BooleanArray::from_iter(
                         col.iter().map(|v| v.map(|x| x < 0.03)),
                     ))
                 },
             );
-            builder = builder.with_row_filter(RowFilter::new(vec![
-                Box::new(pred_1),
-                Box::new(pred_2),
-            ]));
+            builder =
+                builder.with_row_filter(RowFilter::new(vec![Box::new(pred_1), Box::new(pred_2)]));
         }
         Rung2Filter::ClickbenchLikeVortex => {
             let finder_phrase = memchr::memmem::Finder::new(b"vortex").into_owned();
@@ -993,14 +1001,11 @@ async fn run_parquet_rs_once(
                         .as_any()
                         .downcast_ref::<StringArray>()
                         .ok_or_else(|| {
-                            arrow_schema::ArrowError::CastError(
-                                "expected Utf8 SearchPhrase".into(),
-                            )
+                            arrow_schema::ArrowError::CastError("expected Utf8 SearchPhrase".into())
                         })?;
-                    Ok(BooleanArray::from_iter(
-                        col.iter()
-                            .map(|v| v.map(|s| finder_phrase.find(s.as_bytes()).is_some())),
-                    ))
+                    Ok(BooleanArray::from_iter(col.iter().map(|v| {
+                        v.map(|s| finder_phrase.find(s.as_bytes()).is_some())
+                    })))
                 },
             );
             let finder_url = memchr::memmem::Finder::new(b"vortex").into_owned();
@@ -1014,10 +1019,9 @@ async fn run_parquet_rs_once(
                         .ok_or_else(|| {
                             arrow_schema::ArrowError::CastError("expected Utf8 URL".into())
                         })?;
-                    Ok(BooleanArray::from_iter(
-                        col.iter()
-                            .map(|v| v.map(|s| finder_url.find(s.as_bytes()).is_some())),
-                    ))
+                    Ok(BooleanArray::from_iter(col.iter().map(|v| {
+                        v.map(|s| finder_url.find(s.as_bytes()).is_some())
+                    })))
                 },
             );
             builder = builder.with_row_filter(RowFilter::new(vec![
@@ -1132,7 +1136,8 @@ async fn run_scandal_parquet_once(
         Arc::clone(&scheduler),
         OrderMode::Unordered,
     ));
-    let rows = drive_scan_to_arrow(&scan, session, None, &store, &location, workers_n, 32, t0).await?;
+    let rows =
+        drive_scan_to_arrow(&scan, session, None, &store, &location, workers_n, 32, t0).await?;
     drop(retain_scope);
     Ok(rows)
 }
@@ -1182,7 +1187,11 @@ async fn run_scandal_vortex_once(
         .collect();
     let proj_dt = DType::struct_(proj_fields, Nullability::NonNullable);
     let arrow_schema = session.arrow().to_arrow_schema(&proj_dt)?;
-    let target_field = Arc::new(Field::new_struct("root", arrow_schema.fields().clone(), false));
+    let target_field = Arc::new(Field::new_struct(
+        "root",
+        arrow_schema.fields().clone(),
+        false,
+    ));
 
     let morsels = count_plan_morsels(&plan).max(1);
     let workers_n = 8usize.min(morsels);
@@ -1282,37 +1291,41 @@ async fn drive_scan_to_arrow(
         let scan_w = Arc::clone(scan);
         let sess_w = session.clone();
         let field_w = target_field.clone();
-        handles.push(tokio::task::spawn_blocking(move || -> VortexResult<usize> {
-            let mut w = scan_w.worker();
-            let mut exec_ctx = sess_w.create_execution_ctx();
-            let export_opts = ArrowExportOptions::default().with(CompactBuffers(false));
-            let unparker = Arc::new(ThreadUnparker(std::thread::current()));
-            let waker = Waker::from(unparker);
-            let mut arrow_rows = 0usize;
-            loop {
-                let now_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                match w.step(now_ns)? {
-                    Progress::Batch(arr) => {
-                        let arrow = match &field_w {
-                            Some(f) => arr.execute_arrow(Some(f.as_ref()), &mut exec_ctx)?,
-                            None => {
-                                arr.execute_arrow_with_options(None, &export_opts, &mut exec_ctx)?
-                            }
-                        };
-                        let rb = RecordBatch::from(arrow.as_struct().clone());
-                        arrow_rows = arrow_rows.saturating_add(rb.num_rows());
-                    }
-                    Progress::Yield => {}
-                    Progress::Blocked(waiter) => {
-                        if !waiter.register(waker.clone()) {
-                            std::thread::park();
+        handles.push(tokio::task::spawn_blocking(
+            move || -> VortexResult<usize> {
+                let mut w = scan_w.worker();
+                let mut exec_ctx = sess_w.create_execution_ctx();
+                let export_opts = ArrowExportOptions::default().with(CompactBuffers(false));
+                let unparker = Arc::new(ThreadUnparker(std::thread::current()));
+                let waker = Waker::from(unparker);
+                let mut arrow_rows = 0usize;
+                loop {
+                    let now_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    match w.step(now_ns)? {
+                        Progress::Batch(arr) => {
+                            let arrow = match &field_w {
+                                Some(f) => arr.execute_arrow(Some(f.as_ref()), &mut exec_ctx)?,
+                                None => arr.execute_arrow_with_options(
+                                    None,
+                                    &export_opts,
+                                    &mut exec_ctx,
+                                )?,
+                            };
+                            let rb = RecordBatch::from(arrow.as_struct().clone());
+                            arrow_rows = arrow_rows.saturating_add(rb.num_rows());
                         }
+                        Progress::Yield => {}
+                        Progress::Blocked(waiter) => {
+                            if !waiter.register(waker.clone()) {
+                                std::thread::park();
+                            }
+                        }
+                        Progress::Done => break,
                     }
-                    Progress::Done => break,
                 }
-            }
-            Ok(arrow_rows)
-        }));
+                Ok(arrow_rows)
+            },
+        ));
     }
 
     let mut in_flight = FuturesUnordered::new();

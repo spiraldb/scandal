@@ -27,10 +27,7 @@ use super::plain::PlainDecoder;
 #[derive(Debug)]
 pub enum DecodedDictValues {
     /// Non-Utf8 dictionary values (or empty dictionary dummy slot) already in canonical Vortex form.
-    Ready {
-        array: ArrayRef,
-        logical_len: usize,
-    },
+    Ready { array: ArrayRef, logical_len: usize },
     /// Deferred-UTF-8 `BYTE_ARRAY` dictionary: `views` borrow `backing` (`buffer_index = 0`).
     /// When `all_utf8_validated` becomes `true`, all entries are known valid UTF-8 and can share
     /// `cached_utf8` across pages without re-checking!
@@ -236,7 +233,10 @@ impl ParquetDictDecoder {
             ..
         } = dict_page
         else {
-            vortex_bail!("Expected Page::DictionaryPage, got {:?}", dict_page.page_type());
+            vortex_bail!(
+                "Expected Page::DictionaryPage, got {:?}",
+                dict_page.page_type()
+            );
         };
         #[allow(deprecated)]
         let valid_enc = matches!(encoding, Encoding::PLAIN | Encoding::PLAIN_DICTIONARY);
@@ -310,9 +310,9 @@ impl ParquetDictDecoder {
         let present_codes: Buffer<u32> = if present == 0 {
             Buffer::empty()
         } else {
-            let (&bit_width, code_stream) = encoded_codes
-                .split_first()
-                .ok_or_else(|| vortex_err!("Empty Parquet dictionary code stream (missing bit_width)"))?;
+            let (&bit_width, code_stream) = encoded_codes.split_first().ok_or_else(|| {
+                vortex_err!("Empty Parquet dictionary code stream (missing bit_width)")
+            })?;
             let decoded = HybridRleDecoder::decode_u32(code_stream, bit_width, present)?;
             let dict_len = dict.len();
             vortex_ensure!(
@@ -393,12 +393,8 @@ impl ParquetDictDecoder {
             let Some(len_bytes) = buffer.get(cursor..cursor + 4) else {
                 vortex_bail!("Truncated BYTE_ARRAY dictionary length at {cursor}");
             };
-            let raw_len = u32::from_le_bytes([
-                len_bytes[0],
-                len_bytes[1],
-                len_bytes[2],
-                len_bytes[3],
-            ]);
+            let raw_len =
+                u32::from_le_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]]);
             let size = usize::try_from(raw_len)
                 .map_err(|e| vortex_err!("Dictionary item length overflow: {e}"))?;
             let start = cursor + 4;
@@ -409,10 +405,7 @@ impl ParquetDictDecoder {
                 end <= buffer.len(),
                 "Truncated BYTE_ARRAY dictionary payload at {start}..{end}"
             );
-            vortex_ensure!(
-                u32::try_from(start).is_ok(),
-                "Dictionary offset > u32::MAX"
-            );
+            vortex_ensure!(u32::try_from(start).is_ok(), "Dictionary offset > u32::MAX");
             views.push(PlainDecoder::make_binary_view_inline(
                 buffer, start, size, raw_len, 0,
             ));

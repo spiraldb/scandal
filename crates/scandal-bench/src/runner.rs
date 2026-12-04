@@ -1,6 +1,7 @@
 //! Multi-threaded `ScandalRunner` for 1..16-thread scaling & CPU/I/O utilization benchmarking.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Poll, Wake, Waker};
 use std::thread::Thread;
 use std::time::Instant;
@@ -100,146 +101,200 @@ impl ScandalRunner {
             None
         };
 
+        let stop_prefetch = Arc::new(AtomicBool::new(false));
+        #[cfg(unix)]
+        if let Some((ref file, file_len)) = local_file {
+            // Drain any pre-seeded `IoIntent::Prefetch` / `Demand` reads upfront so sub-ms NVMe
+            // scans hit `EntryState::Held` immediately with 0 `Progress::Blocked` transitions!
+            let mut prime_reads = Vec::with_capacity(32);
+            loop {
+                prime_reads.clear();
+                scan.scheduler().take_reads(32, &mut prime_reads);
+                if prime_reads.is_empty() {
+                    break;
+                }
+                for pr in prime_reads.drain(..) {
+                    let res = exec_local_pread_fast(file, file_len, pr.read);
+                    scan.scheduler().complete(pr.id, res);
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        let prefetcher_handles = if workers_n > 1
+            && let Some((ref file, file_len)) = local_file
+        {
+            let pf_n = (workers_n / 4).clamp(1, 2);
+            let mut pumps = Vec::with_capacity(pf_n);
+            for _ in 0..pf_n {
+                let sched_pf = Arc::clone(scan.scheduler());
+                let file_pf = Arc::clone(file);
+                let stop_pf = Arc::clone(&stop_prefetch);
+                pumps.push(tokio::task::spawn_blocking(move || {
+                    let mut pf_reads = Vec::with_capacity(8);
+                    while !stop_pf.load(Ordering::Relaxed) {
+                        pf_reads.clear();
+                        sched_pf.take_reads(8, &mut pf_reads);
+                        if pf_reads.is_empty() {
+                            std::thread::yield_now();
+                            if stop_pf.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            pf_reads.clear();
+                            sched_pf.take_reads(8, &mut pf_reads);
+                            if pf_reads.is_empty() {
+                                break;
+                            }
+                        }
+                        for pr in pf_reads.drain(..) {
+                            let res = exec_local_pread_fast(&file_pf, file_len, pr.read);
+                            sched_pf.complete(pr.id, res);
+                        }
+                    }
+                }));
+            }
+            pumps
+        } else {
+            Vec::new()
+        };
+
         let mut handles = Vec::with_capacity(workers_n);
         for _ in 0..workers_n {
             let scan_w = Arc::clone(&scan);
             let local_c = local_file.clone();
-            handles.push(tokio::task::spawn_blocking(move || -> VortexResult<WorkerStats> {
-                let mut w = scan_w.worker();
-                let unparker = Arc::new(ThreadUnparker(std::thread::current()));
-                let waker = Waker::from(unparker);
-                let mut inline_reads = Vec::new();
-                loop {
-                    let now_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                    match w.step(now_ns)? {
-                        Progress::Batch(_) | Progress::Yield => {}
-                        Progress::Blocked(waiter) => {
-                            #[cfg(unix)]
-                            if let Some((ref file, file_len)) = local_c {
-                                use std::os::unix::fs::FileExt;
-                                inline_reads.clear();
-                                scan_w.scheduler().take_reads(1, &mut inline_reads);
-                                if let Some(pr) = inline_reads.pop() {
-                                    let (offset, len, obj_len) = match pr.read {
-                                        scandal::ByteRead::Range { offset, len, .. } => {
-                                            (offset, usize::try_from(len).unwrap_or(0), None)
+            handles.push(tokio::task::spawn_blocking(
+                move || -> VortexResult<WorkerStats> {
+                    let mut w = scan_w.worker();
+                    let unparker = Arc::new(ThreadUnparker(std::thread::current()));
+                    let waker = Waker::from(unparker);
+                    let mut inline_reads = Vec::with_capacity(8);
+                    loop {
+                        let now_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                        match w.step(now_ns)? {
+                            Progress::Batch(_) | Progress::Yield => {}
+                            Progress::Blocked(waiter) => {
+                                #[cfg(unix)]
+                                if let Some((ref file, file_len)) = local_c {
+                                    inline_reads.clear();
+                                    scan_w.scheduler().take_reads(8, &mut inline_reads);
+                                    if !inline_reads.is_empty() {
+                                        for pr in inline_reads.drain(..) {
+                                            let res =
+                                                exec_local_pread_fast(file, file_len, pr.read);
+                                            scan_w.scheduler().complete(pr.id, res);
                                         }
-                                        scandal::ByteRead::Suffix { len } => {
-                                            let l = u64::from(len).min(file_len);
-                                            (
-                                                file_len.saturating_sub(l),
-                                                usize::try_from(l).unwrap_or(0),
-                                                Some(file_len),
-                                            )
-                                        }
-                                    };
-                                    let mut buf = vortex::buffer::ByteBufferMut::zeroed_aligned(
-                                        len,
-                                        pr.read.alignment(),
-                                    );
-                                    let res =
-                                        file.read_exact_at(buf.as_mut_slice(), offset).map(|()| {
-                                            scandal::ReadResult {
-                                                bytes: BufferHandle::new_host(buf.freeze()),
-                                                object_len: obj_len,
-                                            }
-                                        });
-                                    scan_w.scheduler().complete(
-                                        pr.id,
-                                        res.map_err(|e| {
-                                            Arc::new(vortex_err!("local pread failed: {e}"))
-                                        }),
-                                    );
-                                    continue;
+                                        continue;
+                                    }
+                                }
+                                let _ = (&local_c, &mut inline_reads);
+                                if !waiter.register(waker.clone()) {
+                                    std::thread::park();
                                 }
                             }
-                            let _ = (&local_c, &mut inline_reads);
-                            if !waiter.register(waker.clone()) {
-                                std::thread::park();
-                            }
+                            Progress::Done => break,
                         }
-                        Progress::Done => break,
                     }
-                }
-                Ok(w.stats())
-            }));
+                    Ok(w.stats())
+                },
+            ));
         }
 
         if local_file.is_none() {
-        let mut in_flight = FuturesUnordered::new();
-        let mut phys_reads = Vec::new();
-        loop {
-            let drv_waiter = scan.scheduler().driver_waiter();
-            while in_flight.len() < max_io {
-                phys_reads.clear();
-                scan.scheduler().take_reads(max_io - in_flight.len(), &mut phys_reads);
-                if phys_reads.is_empty() {
-                    break;
-                }
-                for pr in phys_reads.drain(..) {
-                    let store_c = Arc::clone(&store);
-                    let loc_c = location.clone();
-                    in_flight.push(async move {
-                        let res = match pr.read {
-                            scandal::ByteRead::Range { offset, len, .. } => {
-                                let end = offset.saturating_add(u64::from(len));
-                                store_c.get_range(&loc_c, offset..end).await.map(|b| (b, None))
-                            }
-                            scandal::ByteRead::Suffix { len } => {
-                                let meta = store_c.head(&loc_c).await;
-                                match meta {
-                                    Ok(m) => {
-                                        let start = m.size.saturating_sub(u64::from(len));
-                                        store_c
-                                            .get_range(&loc_c, start..m.size)
-                                            .await
-                                            .map(|b| (b, Some(m.size)))
-                                    }
-                                    Err(e) => Err(e),
-                                }
-                            }
-                        };
-                        (pr.id, res)
-                    });
-                }
-            }
-
-            if !in_flight.is_empty() {
-                let waiter_fut = poll_fn(|cx| {
-                    if drv_waiter.register(cx.waker().clone()) {
-                        Poll::Ready(())
-                    } else {
-                        Poll::Pending
+            let mut in_flight = FuturesUnordered::new();
+            let mut phys_reads = Vec::new();
+            loop {
+                let drv_waiter = scan.scheduler().driver_waiter();
+                while in_flight.len() < max_io {
+                    phys_reads.clear();
+                    scan.scheduler()
+                        .take_reads(max_io - in_flight.len(), &mut phys_reads);
+                    if phys_reads.is_empty() {
+                        break;
                     }
-                });
-                futures::pin_mut!(waiter_fut);
-                match select(in_flight.next(), waiter_fut).await {
-                    Either::Left((Some((id, res)), _)) => match res {
-                        Ok((bytes, object_len)) => {
-                            let buf = ByteBuffer::from(bytes);
-                            scan.scheduler().complete(
-                                id,
-                                Ok(scandal::ReadResult {
-                                    bytes: BufferHandle::new_host(buf),
-                                    object_len,
-                                }),
-                            );
-                        }
-                        Err(e) => {
-                            scan.scheduler().complete(
-                                id,
-                                Err(Arc::new(vortex_err!("object_store error: {e}"))),
-                            );
-                        }
-                    },
-                    Either::Left((None, _)) | Either::Right(((), _)) => {}
+                    for pr in phys_reads.drain(..) {
+                        let store_c = Arc::clone(&store);
+                        let loc_c = location.clone();
+                        in_flight.push(async move {
+                            let res = match pr.read {
+                                scandal::ByteRead::Range { offset, len, .. } => {
+                                    let end = offset.saturating_add(u64::from(len));
+                                    store_c
+                                        .get_range(&loc_c, offset..end)
+                                        .await
+                                        .map(|b| (b, None))
+                                }
+                                scandal::ByteRead::Suffix { len } => {
+                                    let meta = store_c.head(&loc_c).await;
+                                    match meta {
+                                        Ok(m) => {
+                                            let start = m.size.saturating_sub(u64::from(len));
+                                            store_c
+                                                .get_range(&loc_c, start..m.size)
+                                                .await
+                                                .map(|b| (b, Some(m.size)))
+                                        }
+                                        Err(e) => Err(e),
+                                    }
+                                }
+                            };
+                            (pr.id, res)
+                        });
+                    }
                 }
-            } else if handles.iter().all(tokio::task::JoinHandle::is_finished) {
-                break;
-            } else {
-                tokio::task::yield_now().await;
+
+                if !in_flight.is_empty() {
+                    let waiter_fut = poll_fn(|cx| {
+                        if drv_waiter.register(cx.waker().clone()) {
+                            Poll::Ready(())
+                        } else {
+                            Poll::Pending
+                        }
+                    });
+                    futures::pin_mut!(waiter_fut);
+                    match select(in_flight.next(), waiter_fut).await {
+                        Either::Left((Some((id, res)), _)) => match res {
+                            Ok((bytes, object_len)) => {
+                                let buf = ByteBuffer::from(bytes);
+                                scan.scheduler().complete(
+                                    id,
+                                    Ok(scandal::ReadResult {
+                                        bytes: BufferHandle::new_host(buf),
+                                        object_len,
+                                    }),
+                                );
+                            }
+                            Err(e) => {
+                                scan.scheduler().complete(
+                                    id,
+                                    Err(Arc::new(vortex_err!("object_store error: {e}"))),
+                                );
+                            }
+                        },
+                        Either::Left((None, _)) | Either::Right(((), _)) => {}
+                    }
+                } else if handles.iter().all(tokio::task::JoinHandle::is_finished) {
+                    break;
+                } else {
+                    tokio::task::yield_now().await;
+                }
             }
-        }
+        } else {
+            #[cfg(unix)]
+            if let Some((ref file, file_len)) = local_file {
+                let mut drv_reads = Vec::with_capacity(16);
+                while !handles.iter().all(tokio::task::JoinHandle::is_finished) {
+                    drv_reads.clear();
+                    scan.scheduler().take_reads(16, &mut drv_reads);
+                    if !drv_reads.is_empty() {
+                        for pr in drv_reads.drain(..) {
+                            let res = exec_local_pread_fast(file, file_len, pr.read);
+                            scan.scheduler().complete(pr.id, res);
+                        }
+                    } else {
+                        tokio::task::yield_now().await;
+                    }
+                }
+            }
         }
 
         let mut total_rows = 0_u64;
@@ -254,6 +309,11 @@ impl ScandalRunner {
             total_io = total_io.saturating_add(st.io_blocked_ns);
             total_frontier = total_frontier.saturating_add(st.frontier_blocked_ns);
             total_budget = total_budget.saturating_add(st.budget_blocked_ns);
+        }
+        stop_prefetch.store(true, Ordering::Relaxed);
+        #[cfg(unix)]
+        for pf in prefetcher_handles {
+            let _ = pf.await;
         }
 
         let elapsed = t0.elapsed();
@@ -278,4 +338,104 @@ impl ScandalRunner {
             budget_wait_pct: (total_budget as f64) * 100.0 / total_ns,
         })
     }
+}
+
+#[cfg(unix)]
+/// Reads exactly `len` bytes from `file` at `offset` directly into uninitialized `Vec<u8>` spare
+/// capacity via POSIX `pread`, calling `set_len(len)` strictly **after** the kernel initializes
+/// all `0..len` bytes (zero `memset(0)` overhead, 100% sound without forming `&mut [u8]` over uninit).
+pub fn pread_exact_uninit(
+    file: &std::fs::File,
+    len: usize,
+    offset: u64,
+) -> std::io::Result<Vec<u8>> {
+    use std::os::fd::AsRawFd;
+
+    unsafe extern "C" {
+        fn pread(
+            fd: core::ffi::c_int,
+            buf: *mut core::ffi::c_void,
+            count: usize,
+            offset: i64,
+        ) -> isize;
+    }
+
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let mut vec = Vec::<u8>::with_capacity(len);
+    let base_ptr = vec.spare_capacity_mut().as_mut_ptr().cast::<u8>();
+    let raw_fd = file.as_raw_fd();
+    let mut done = 0usize;
+
+    while done < len {
+        let cur_off = offset
+            .checked_add(u64::try_from(done).unwrap_or(0))
+            .and_then(|o| i64::try_from(o).ok())
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "pread offset overflow")
+            })?;
+        // SAFETY: `done < len` and `vec` was allocated with `with_capacity(len)`, so `base_ptr.add(done)`
+        // points to at least `len - done` valid writable bytes in `vec`'s spare capacity.
+        let rc = unsafe {
+            pread(
+                raw_fd,
+                base_ptr.add(done).cast::<core::ffi::c_void>(),
+                len - done,
+                cur_off,
+            )
+        };
+        if rc > 0 {
+            #[expect(clippy::cast_sign_loss, reason = "checked rc > 0")]
+            {
+                done += rc as usize;
+            }
+        } else if rc == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "unexpected EOF in pread_exact_uninit",
+            ));
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+    }
+
+    // SAFETY: `done == len` bytes in `0..len` were initialized by kernel `pread` calls above.
+    unsafe { vec.set_len(len) };
+    Ok(vec)
+}
+
+#[cfg(unix)]
+fn exec_local_pread_fast(
+    file: &std::fs::File,
+    file_len: u64,
+    read: scandal::ByteRead,
+) -> Result<scandal::ReadResult, Arc<vortex::error::VortexError>> {
+    let (offset, len, align, obj_len) = match read {
+        scandal::ByteRead::Range {
+            offset,
+            len,
+            alignment,
+        } => (offset, usize::try_from(len).unwrap_or(0), alignment, None),
+        scandal::ByteRead::Suffix { len } => {
+            let l = u64::from(len).min(file_len);
+            (
+                file_len.saturating_sub(l),
+                usize::try_from(l).unwrap_or(0),
+                read.alignment(),
+                Some(file_len),
+            )
+        }
+    };
+    let vec = pread_exact_uninit(file, len, offset)
+        .map_err(|e| Arc::new(vortex_err!("local pread failed: {e}")))?;
+    let bb = ByteBuffer::from(vec).aligned(align);
+    Ok(scandal::ReadResult {
+        bytes: BufferHandle::new_host(bb),
+        object_len: obj_len,
+    })
 }

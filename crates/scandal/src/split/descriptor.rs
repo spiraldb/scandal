@@ -229,7 +229,8 @@ impl SplitDescriptor {
             if wire.len().saturating_sub(*cur) < 4 {
                 vortex_bail!("unexpected EOF reading u32 in SplitDescriptor");
             }
-            let v = u32::from_le_bytes([wire[*cur], wire[*cur + 1], wire[*cur + 2], wire[*cur + 3]]);
+            let v =
+                u32::from_le_bytes([wire[*cur], wire[*cur + 1], wire[*cur + 2], wire[*cur + 3]]);
             *cur += 4;
             Ok(v)
         };
@@ -268,7 +269,9 @@ impl SplitDescriptor {
             1 => {
                 let meta_len = read_u32(cursor)? as usize;
                 if wire.len().saturating_sub(*cursor) < meta_len {
-                    vortex_bail!("unexpected EOF reading prefetched_meta payload in SplitDescriptor");
+                    vortex_bail!(
+                        "unexpected EOF reading prefetched_meta payload in SplitDescriptor"
+                    );
                 }
                 let sliced = wire.slice(*cursor..*cursor + meta_len);
                 *cursor += meta_len;
@@ -306,7 +309,12 @@ impl PrefetchedMetaStore {
     }
 
     /// Explicitly records pre-fetched footer/tail `Bytes` for `source_id`.
-    pub fn insert(&self, source_id: impl Into<Arc<str>>, tail_bytes: Bytes, object_len: Option<u64>) {
+    pub fn insert(
+        &self,
+        source_id: impl Into<Arc<str>>,
+        tail_bytes: Bytes,
+        object_len: Option<u64>,
+    ) {
         let key = source_id.into();
         let mut guard = self.entries.write();
         match guard.get_mut(&key) {
@@ -346,13 +354,20 @@ impl PrefetchedMetaStore {
             return;
         }
         let bytes = Bytes::copy_from_slice(host.as_slice());
-        self.insert(Arc::clone(&read.identity.location), bytes, result.object_len);
+        self.insert(
+            Arc::clone(&read.identity.location),
+            bytes,
+            result.object_len,
+        );
     }
 
     /// Returns the captured tail `Bytes` for `source_id`, if present.
     #[must_use]
     pub fn get_bytes(&self, source_id: &str) -> Option<Bytes> {
-        self.entries.read().get(source_id).map(|e| e.tail_bytes.clone())
+        self.entries
+            .read()
+            .get(source_id)
+            .map(|e| e.tail_bytes.clone())
     }
 
     /// Returns the full `PrefetchedMetaEntry` for `source_id`, if present.

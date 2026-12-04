@@ -78,7 +78,9 @@ pub(crate) fn plan_multi_leaf_ranges(
     let mut raw: Vec<Range<u64>> = Vec::with_capacity(leaves.len() * 2);
 
     for &leaf_idx in leaves {
-        let col_meta = metadata.column_chunk(row_group_idx, leaf_idx).map_err(pq_err)?;
+        let col_meta = metadata
+            .column_chunk(row_group_idx, leaf_idx)
+            .map_err(pq_err)?;
         let locs = page_index
             .and_then(|pi| pi.offset_index(row_group_idx, leaf_idx))
             .map(|oi| oi.page_locations().as_slice());
@@ -128,7 +130,9 @@ pub(crate) fn load_leaf_pages(
     reader: &Arc<SparseChunkReader>,
     shared_dict_slot: Option<&OnceLock<Arc<DecodedDictValues>>>,
 ) -> VortexResult<(Vec<LoadedNestedPage>, Option<Arc<DecodedDictValues>>)> {
-    let col_meta = metadata.column_chunk(row_group_idx, leaf_idx).map_err(pq_err)?;
+    let col_meta = metadata
+        .column_chunk(row_group_idx, leaf_idx)
+        .map_err(pq_err)?;
     let descr = metadata.file_metadata().schema_descr().column(leaf_idx);
     let max_rep = u16::try_from(descr.max_rep_level())
         .map_err(|e| vortex_err!("Negative max_rep_level: {e}"))?;
@@ -175,15 +179,8 @@ pub(crate) fn load_leaf_pages(
                 continue;
             }
 
-            let page = decode_indexed_page(
-                reader,
-                col_meta,
-                file_len,
-                rg_rows,
-                compression,
-                phys,
-                loc,
-            )?;
+            let page =
+                decode_indexed_page(reader, col_meta, file_len, rg_rows, compression, phys, loc)?;
 
             if dict.is_none() && is_dict_encoding(page.encoding()) {
                 if let Some(dict_page) = PageStream::decode_dictionary_only(
@@ -556,8 +553,8 @@ fn decode_indexed_page(
     phys: parquet::basic::Type,
     loc: &PageLocation,
 ) -> VortexResult<Page> {
-    let off = u64::try_from(loc.offset)
-        .map_err(|e| vortex_err!("Negative PageLocation offset: {e}"))?;
+    let off =
+        u64::try_from(loc.offset).map_err(|e| vortex_err!("Negative PageLocation offset: {e}"))?;
     let sz = usize::try_from(loc.compressed_page_size)
         .map_err(|e| vortex_err!("Negative PageLocation size: {e}"))?;
     if let Ok(raw) = reader.slice_range(off, sz) {

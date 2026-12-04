@@ -12,11 +12,7 @@ pub enum ZoneKeySpan<K> {
     /// Every row in this zone is `NULL`.
     NullOnly,
     /// Zone contains non-null keys bounded inclusively by `min..=max`, optionally alongside nulls.
-    Bounded {
-        min: K,
-        max: K,
-        has_nulls: bool,
-    },
+    Bounded { min: K, max: K, has_nulls: bool },
 }
 
 /// Exponential galloping cursor over sorted `ZoneKeySpan<K>` zones.
@@ -146,8 +142,12 @@ impl ZoneGallop {
             for (idx, z) in zones.iter().enumerate() {
                 match z {
                     ZoneKeySpan::NullOnly => out.push(idx),
-                    ZoneKeySpan::Bounded { has_nulls: true, .. } => out.push(idx),
-                    ZoneKeySpan::Bounded { has_nulls: false, .. } => {
+                    ZoneKeySpan::Bounded {
+                        has_nulls: true, ..
+                    } => out.push(idx),
+                    ZoneKeySpan::Bounded {
+                        has_nulls: false, ..
+                    } => {
                         // In a sorted stream with NULLS FIRST, once a zone has zero nulls,
                         // later zones cannot contain leading nulls unless zones overlap.
                     }
@@ -157,7 +157,11 @@ impl ZoneGallop {
             for (idx, z) in zones.iter().enumerate() {
                 if matches!(
                     z,
-                    ZoneKeySpan::NullOnly | ZoneKeySpan::Bounded { has_nulls: true, .. }
+                    ZoneKeySpan::NullOnly
+                        | ZoneKeySpan::Bounded {
+                            has_nulls: true,
+                            ..
+                        }
                 ) {
                     out.push(idx);
                 }
@@ -209,9 +213,18 @@ mod tests {
 
         let mut desc_gallop = ZoneGallop::new();
         let desc_cmp = |a: &i64, b: &i64| b.cmp(a);
-        assert_eq!(desc_gallop.probe_key(&desc_zones, &955, false, desc_cmp), 4..5);
-        assert_eq!(desc_gallop.probe_key(&desc_zones, &12, false, desc_cmp), 98..99);
+        assert_eq!(
+            desc_gallop.probe_key(&desc_zones, &955, false, desc_cmp),
+            4..5
+        );
+        assert_eq!(
+            desc_gallop.probe_key(&desc_zones, &12, false, desc_cmp),
+            98..99
+        );
         // Key -50 is after all bounded zones in descending order, must NOT include trailing NullOnly!
-        assert_eq!(desc_gallop.probe_key(&desc_zones, &-50, false, desc_cmp), 100..100);
+        assert_eq!(
+            desc_gallop.probe_key(&desc_zones, &-50, false, desc_cmp),
+            100..100
+        );
     }
 }

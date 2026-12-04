@@ -389,10 +389,7 @@ impl HttpRangeProxyServer {
                             return;
                         };
                         let body_len = u64::try_from(body.len()).unwrap_or(0);
-                        let bw_delay = state
-                            .limiter
-                            .lock()
-                            .reserve(body_len, toxics.bytes_per_sec);
+                        let bw_delay = state.limiter.lock().reserve(body_len, toxics.bytes_per_sec);
                         if !bw_delay.is_zero() {
                             tokio::time::sleep(bw_delay).await;
                         }
@@ -440,9 +437,7 @@ impl HttpRangeProxyServer {
     }
 
     fn find_header_end(buf: &[u8]) -> Option<usize> {
-        buf.windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .map(|p| p + 4)
+        buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
     }
 
     fn parse_http_range(val: &str) -> Option<GetRange> {
@@ -624,7 +619,10 @@ impl HttpRangeObjectStore {
         };
 
         let hdr_str = std::str::from_utf8(&buf[..hdr_end]).map_err(|e| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, format!("invalid utf8: {e}"))
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("invalid utf8: {e}"),
+            )
         })?;
         let mut lines = hdr_str.lines();
         let status_line = lines.next().ok_or_else(|| {
@@ -668,9 +666,7 @@ impl HttpRangeObjectStore {
             if body.len() < content_len {
                 let rem = content_len - body.len();
                 body.resize(content_len, 0);
-                stream
-                    .read_exact(&mut body[content_len - rem..])
-                    .await?;
+                stream.read_exact(&mut body[content_len - rem..]).await?;
             }
             Bytes::from(body)
         } else {
@@ -711,10 +707,8 @@ impl HttpRangeObjectStore {
                     });
                 }
                 Ok(Ok((_, total_size, range, body))) => {
-                    self.bytes.fetch_add(
-                        u64::try_from(body.len()).unwrap_or(0),
-                        Ordering::Relaxed,
-                    );
+                    self.bytes
+                        .fetch_add(u64::try_from(body.len()).unwrap_or(0), Ordering::Relaxed);
                     return Ok((total_size, range, body));
                 }
                 Ok(Err(io_err)) => {
@@ -813,10 +807,7 @@ impl ObjectStore for HttpRangeObjectStore {
             });
         }
 
-        let range_hdr = options
-            .range
-            .as_ref()
-            .and_then(Self::format_range_header);
+        let range_hdr = options.range.as_ref().and_then(Self::format_range_header);
         let (total_size, actual_range, body) = self
             .execute_with_retry("GET", location, range_hdr.as_deref(), true)
             .await?;
@@ -850,7 +841,9 @@ impl ObjectStore for HttpRangeObjectStore {
                     return Ok::<(usize, Bytes), StoreError>((idx, Bytes::new()));
                 }
                 let hdr = format!("bytes={}-{}", r.start, r.end - 1);
-                let (_, _, body) = self.execute_with_retry("GET", &loc, Some(&hdr), true).await?;
+                let (_, _, body) = self
+                    .execute_with_retry("GET", &loc, Some(&hdr), true)
+                    .await?;
                 Ok((idx, body))
             });
         }
@@ -892,12 +885,7 @@ impl ObjectStore for HttpRangeObjectStore {
         .boxed()
     }
 
-    async fn copy_opts(
-        &self,
-        _from: &Path,
-        _to: &Path,
-        _options: CopyOptions,
-    ) -> StoreResult<()> {
+    async fn copy_opts(&self, _from: &Path, _to: &Path, _options: CopyOptions) -> StoreResult<()> {
         Err(StoreError::NotImplemented {
             operation: "copy_opts".to_string(),
             implementer: "HttpRangeObjectStore".to_string(),

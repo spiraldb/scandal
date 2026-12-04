@@ -65,11 +65,8 @@ pub(crate) struct PinnedNodeFuture<
 
 // SAFETY: `T: Send + Sync`, `Arg: Send + Sync`, `BoxFuture<'static, Out>: Send`, and each instance
 // uniquely owns its heap `IoCx` and `TaskStorage` (including its dedicated `IoSession` + `IoScope`).
-unsafe impl<
-    T: Send + Sync + ?Sized + 'static,
-    Arg: Send + Sync + 'static,
-    Out: Send + 'static,
-> Send for PinnedNodeFuture<T, Arg, Out>
+unsafe impl<T: Send + Sync + ?Sized + 'static, Arg: Send + Sync + 'static, Out: Send + 'static> Send
+    for PinnedNodeFuture<T, Arg, Out>
 {
 }
 
@@ -86,11 +83,8 @@ impl<
     }
 }
 
-impl<
-    T: Send + Sync + ?Sized + 'static,
-    Arg: Send + Sync + 'static,
-    Out: Send + 'static,
-> PinnedNodeFuture<T, Arg, Out>
+impl<T: Send + Sync + ?Sized + 'static, Arg: Send + Sync + 'static, Out: Send + 'static>
+    PinnedNodeFuture<T, Arg, Out>
 {
     pub(crate) fn new<F>(owner: Arc<T>, arg: Arg, scheduler: &Arc<IoScheduler>, make_fut: F) -> Self
     where
@@ -176,11 +170,8 @@ impl<
     }
 }
 
-impl<
-    T: Send + Sync + ?Sized + 'static,
-    Arg: Send + Sync + 'static,
-    Out: Send + 'static,
-> Drop for PinnedNodeFuture<T, Arg, Out>
+impl<T: Send + Sync + ?Sized + 'static, Arg: Send + Sync + 'static, Out: Send + 'static> Drop
+    for PinnedNodeFuture<T, Arg, Out>
 {
     fn drop(&mut self) {
         self.teardown();
@@ -366,12 +357,7 @@ impl ZonedPruneDriver {
         }
     }
 
-    fn start_agg_step(
-        &mut self,
-        agg_idx: usize,
-        step: AggQueryStep,
-        scheduler: &Arc<IoScheduler>,
-    ) {
+    fn start_agg_step(&mut self, agg_idx: usize, step: AggQueryStep, scheduler: &Arc<IoScheduler>) {
         let (col, _) = self.agg_cols[agg_idx];
         let op = match step {
             AggQueryStep::Min => AggOp::Min,

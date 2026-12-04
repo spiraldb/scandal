@@ -19,10 +19,10 @@ use arrow_array::{Int32Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
+use scandal::compile::ZoneStats;
 use scandal::compile::{Blueprint, SumEmpty, SumNanPolicy, SumOverflow};
 use scandal::formats::iceberg::PosDeleteSource;
 use scandal::formats::orc::OrcRowIndexZoneSource;
-use scandal::compile::ZoneStats;
 use scandal::formats::parquet::ParquetPlanBuilder;
 use scandal::formats::vortex::VortexPlanBuilder;
 use scandal::io::{
@@ -107,7 +107,9 @@ fn drive_scheduler(scheduler: &IoScheduler, objects: &[(scandal::io::ObjectId, B
         let slice = match pr.read {
             ByteRead::Range { offset, len, .. } => {
                 let s = usize::try_from(offset).unwrap_or(0);
-                let e = s.saturating_add(usize::try_from(len).unwrap_or(0)).min(data.len());
+                let e = s
+                    .saturating_add(usize::try_from(len).unwrap_or(0))
+                    .min(data.len());
                 data.slice(s..e)
             }
             ByteRead::Suffix { len } => {
@@ -180,10 +182,9 @@ fn s7_mixed_format_vortex_parquet_iceberg_orc_single_scan() {
     let (_, vx_plan) = {
         let mut io_cx = scandal::plan::IoCx::new(&scheduler, &mut io_session, Some(&io_scope));
         let builder = VortexPlanBuilder::new(session.clone(), vx_id);
-        let mut fut = Box::pin(builder.open_sans_io(
-            Some(u64::try_from(vx_bytes.len()).unwrap_or(0)),
-            &mut io_cx,
-        ));
+        let mut fut = Box::pin(
+            builder.open_sans_io(Some(u64::try_from(vx_bytes.len()).unwrap_or(0)), &mut io_cx),
+        );
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
         loop {
@@ -477,10 +478,9 @@ fn s3_nullable_vortex_struct_validity_propagation() {
     let (_, vx_plan) = {
         let mut io_cx = scandal::plan::IoCx::new(&scheduler, &mut io_session, Some(&io_scope));
         let builder = VortexPlanBuilder::new(session.clone(), vx_id);
-        let mut fut = Box::pin(builder.open_sans_io(
-            Some(u64::try_from(vx_bytes.len()).unwrap_or(0)),
-            &mut io_cx,
-        ));
+        let mut fut = Box::pin(
+            builder.open_sans_io(Some(u64::try_from(vx_bytes.len()).unwrap_or(0)), &mut io_cx),
+        );
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
         loop {
@@ -497,12 +497,8 @@ fn s3_nullable_vortex_struct_validity_propagation() {
         Vec::new(),
         RowSpace::Dense,
     ));
-    let scan = Scan::open_with_scheduler(
-        vx_plan,
-        bp,
-        Arc::clone(&scheduler),
-        OrderMode::RowOrdered,
-    );
+    let scan =
+        Scan::open_with_scheduler(vx_plan, bp, Arc::clone(&scheduler), OrderMode::RowOrdered);
     let mut w = scan.worker();
     let mut ctx = ExecutionCtx::new(session);
     let mut batches = Vec::new();

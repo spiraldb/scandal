@@ -88,7 +88,13 @@ fn differential_plain_dict_across_selectivities_and_codecs() -> VortexResult<()>
     let n = 1_000usize;
     let i64_req: Int64Array = (0..n).map(|i| (i as i64) * 17 - 5_000).collect();
     let i64_opt: Int64Array = (0..n)
-        .map(|i| if i % 7 == 0 { None } else { Some((i as i64) * 3) })
+        .map(|i| {
+            if i % 7 == 0 {
+                None
+            } else {
+                Some((i as i64) * 3)
+            }
+        })
         .collect();
     // Optional column with 0 nulls -> exercises single-present-run AllValid fast path & NEON i16!
     let i16_all_valid: Int16Array = (0..n)
@@ -289,7 +295,9 @@ fn differential_plain_dict_across_selectivities_and_codecs() -> VortexResult<()>
                     match dt {
                         DType::Primitive(PType::I64, Nullability::NonNullable) => {
                             let a = got.clone().execute::<PrimitiveArray>(&mut ctx)?;
-                            let b = expected_vortex.clone().execute::<PrimitiveArray>(&mut ctx)?;
+                            let b = expected_vortex
+                                .clone()
+                                .execute::<PrimitiveArray>(&mut ctx)?;
                             vortex_ensure!(
                                 a.as_slice::<i64>() == b.as_slice::<i64>(),
                                 "non-nullable i64 values mismatch"
@@ -301,7 +309,9 @@ fn differential_plain_dict_across_selectivities_and_codecs() -> VortexResult<()>
                         DType::Primitive(PType::I16, _) => {
                             // `i16_all_valid` has 0 nulls -> physical slices match bit-for-bit!
                             let a = got.clone().execute::<PrimitiveArray>(&mut ctx)?;
-                            let b = expected_vortex.clone().execute::<PrimitiveArray>(&mut ctx)?;
+                            let b = expected_vortex
+                                .clone()
+                                .execute::<PrimitiveArray>(&mut ctx)?;
                             vortex_ensure!(
                                 a.as_slice::<i16>() == b.as_slice::<i16>(),
                                 "i16 values mismatch"
@@ -341,7 +351,13 @@ fn differential_delta_binary_packed_and_byte_stream_split() -> VortexResult<()> 
     let arrow_sel = row_set_to_arrow_selection(&sel, n);
 
     let i32_col: Int32Array = (0..n)
-        .map(|i| if i % 6 == 0 { None } else { Some((i as i32) * 13 - 999) })
+        .map(|i| {
+            if i % 6 == 0 {
+                None
+            } else {
+                Some((i as i32) * 13 - 999)
+            }
+        })
         .collect();
     let i64_col: Int64Array = (0..n).map(|i| (i as i64) * 1_000_003 - 50_000).collect();
     let delta_schema = Arc::new(Schema::new(vec![
@@ -414,7 +430,13 @@ fn differential_delta_binary_packed_and_byte_stream_split() -> VortexResult<()> 
 
     // BYTE_STREAM_SPLIT DOUBLE (10% selective random-access byte gather!)
     let bss_col: Float64Array = (0..n)
-        .map(|i| if i % 8 == 0 { None } else { Some((i as f64).sin() * 1e6) })
+        .map(|i| {
+            if i % 8 == 0 {
+                None
+            } else {
+                Some((i as f64).sin() * 1e6)
+            }
+        })
         .collect();
     let bss_schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Float64, true)]));
     let bss_batch = RecordBatch::try_new(Arc::clone(&bss_schema), vec![Arc::new(bss_col)])
@@ -494,12 +516,7 @@ fn deferred_utf8_dict_skips_validation_of_unreferenced_invalid_entries() -> Vort
             .build()
             .map_err(|e| vortex_err!("{e}"))?,
     );
-    let descr = Arc::new(ColumnDescriptor::new(
-        prim_ty,
-        0,
-        0,
-        ColumnPath::from("s"),
-    ));
+    let descr = Arc::new(ColumnDescriptor::new(prim_ty, 0, 0, ColumnPath::from("s")));
     let target_dt = DType::Utf8(Nullability::NonNullable);
     let dict = ParquetDictDecoder::decode_dictionary_page(&dict_page, &descr, &target_dt)?;
 
@@ -556,7 +573,9 @@ fn straddling_morsels_hit_page_cache_and_fuse_varbinview_flat() -> VortexResult<
         .map_err(|e| vortex_err!("{e}"))?;
 
     let props = WriterProperties::builder()
-        .set_compression(Compression::ZSTD(ZstdLevel::try_new(3).map_err(|e| vortex_err!("{e}"))?))
+        .set_compression(Compression::ZSTD(
+            ZstdLevel::try_new(3).map_err(|e| vortex_err!("{e}"))?,
+        ))
         .set_dictionary_enabled(false)
         .set_data_page_row_count_limit(512)
         .set_write_batch_size(256)
@@ -599,13 +618,7 @@ fn straddling_morsels_hit_page_cache_and_fuse_varbinview_flat() -> VortexResult<
         let win = cursor..end;
         let rows = RowSet::from_range(0..(end - cursor));
         let ranges = ParquetPageDecoder::plan_ranges(
-            url_meta,
-            url_locs,
-            file_len,
-            rg_rows,
-            &win,
-            &rows,
-            true,
+            url_meta, url_locs, file_len, rg_rows, &win, &rows, true,
         )?;
         let slices: Vec<(Range<u64>, Bytes)> = ranges
             .into_iter()
@@ -615,15 +628,7 @@ fn straddling_morsels_hit_page_cache_and_fuse_varbinview_flat() -> VortexResult<
             })
             .collect();
         let arr = ParquetPageDecoder::decode_column(
-            url_meta,
-            &url_descr,
-            &url_dtype,
-            file_len,
-            rg_rows,
-            url_locs,
-            &win,
-            &rows,
-            &slices,
+            url_meta, &url_descr, &url_dtype, file_len, rg_rows, url_locs, &win, &rows, &slices,
             None,
         )?;
         // Multi-page PLAIN BYTE_ARRAY must fuse directly into a flat VarBinViewArray (not ChunkedArray)!

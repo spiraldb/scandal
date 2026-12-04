@@ -19,8 +19,8 @@ use parquet::file::metadata::{
     ColumnChunkMask, PageIndexPolicy, ParquetMetaData, ParquetMetaDataPushDecoder,
 };
 use parquet::schema::types::{SchemaDescriptor, Type as SchemaType};
-use vortex_array::buffer::BufferHandle;
 use rustc_hash::FxHashSet;
+use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, FieldName, FieldNames, Nullability, StructFields};
 use vortex_arrow::ArrowSessionExt;
 use vortex_error::{VortexError, VortexResult, vortex_bail, vortex_err};
@@ -75,8 +75,8 @@ impl ParquetSchemaMap {
         needed_roots: Option<&[FieldId]>,
         session: &VortexSession,
     ) -> VortexResult<Self> {
-        let arrow_meta = ArrowReaderMetadata::try_new(Arc::clone(metadata), options)
-            .map_err(pq_err)?;
+        let arrow_meta =
+            ArrowReaderMetadata::try_new(Arc::clone(metadata), options).map_err(pq_err)?;
         let arrow_schema = Arc::clone(arrow_meta.schema());
         let vortex_dtype = match needed_roots {
             None => session.arrow().from_arrow_schema(arrow_schema.as_ref())?,
@@ -94,7 +94,10 @@ impl ParquetSchemaMap {
                     }
                 }
                 let field_names: FieldNames = names.into_iter().collect();
-                DType::Struct(StructFields::new(field_names, dtypes), Nullability::NonNullable)
+                DType::Struct(
+                    StructFields::new(field_names, dtypes),
+                    Nullability::NonNullable,
+                )
             }
         };
 
@@ -183,7 +186,11 @@ impl ParquetSchemaMap {
 
     /// Expands a top-level `ColMask` into sorted physical leaf column indices in $O(K)$.
     #[must_use]
-    pub fn expand_leaf_columns(&self, cols: &ColMask, parquet_schema: &SchemaDescriptor) -> Vec<usize> {
+    pub fn expand_leaf_columns(
+        &self,
+        cols: &ColMask,
+        parquet_schema: &SchemaDescriptor,
+    ) -> Vec<usize> {
         match cols.indices() {
             None => (0..parquet_schema.num_columns()).collect(),
             Some(ids) => {
@@ -204,7 +211,10 @@ pub struct ParquetRangeSlicer;
 
 impl ParquetRangeSlicer {
     /// Converts logical byte `ranges` into `ReadTarget`s for `object_id`.
-    pub fn build_targets(object_id: ObjectId, ranges: &[Range<u64>]) -> VortexResult<Vec<ReadTarget>> {
+    pub fn build_targets(
+        object_id: ObjectId,
+        ranges: &[Range<u64>],
+    ) -> VortexResult<Vec<ReadTarget>> {
         let mut out = Vec::with_capacity(ranges.len());
         for range in ranges {
             if range.end < range.start {
@@ -226,7 +236,10 @@ impl ParquetRangeSlicer {
             } else {
                 let len_u32 = u32::try_from(len)
                     .map_err(|e| vortex_err!("Parquet range len overflow: {e}"))?;
-                out.push(ReadTarget::new(object_id, ByteRead::range(range.start, len_u32)));
+                out.push(ReadTarget::new(
+                    object_id,
+                    ByteRead::range(range.start, len_u32),
+                ));
             }
         }
         Ok(out)
@@ -283,7 +296,8 @@ impl ParquetRangeSlicer {
                         let take_end = buf_end.min(range.end);
                         let take_len = usize::try_from(take_end - cursor)
                             .map_err(|e| vortex_err!("Take len overflow: {e}"))?;
-                        assembled.extend_from_slice(&host.as_slice()[rel_start..rel_start + take_len]);
+                        assembled
+                            .extend_from_slice(&host.as_slice()[rel_start..rel_start + take_len]);
                         cursor = take_end;
                         progressed = true;
                         break;
@@ -291,7 +305,9 @@ impl ParquetRangeSlicer {
                 }
             }
             if !progressed {
-                vortex_bail!("Missing fetched bytes for Parquet range {range:?} at offset {cursor}");
+                vortex_bail!(
+                    "Missing fetched bytes for Parquet range {range:?} at offset {cursor}"
+                );
             }
         }
         Ok(Bytes::from(assembled))
@@ -356,9 +372,11 @@ impl ParquetMetadataLoader {
     /// Creates a new sans-IO metadata loader for `(object_id, file_len)`.
     #[must_use]
     pub const fn new(object_id: ObjectId, file_len: u64) -> Self {
-        // Scale tail prefetch to 512 KiB on >= 16 MiB files so ultra-wide 1,000-column footers
-        // + page indexes resolve in a single S3 RTT while keeping 64 KiB on smaller files!
-        let tail = if file_len >= (16 << 20) {
+        // Scale tail prefetch to 4 MiB on >= 256 MiB files (capturing 10,000-column ~2.5 MiB
+        // Thrift footers in a single S3 RTT!) and 512 KiB on >= 16 MiB files, keeping 64 KiB on compact files!
+        let tail = if file_len >= (256 << 20) {
+            4 * 1024 * 1024
+        } else if file_len >= (16 << 20) {
             512 * 1024
         } else {
             Self::DEFAULT_TAIL_PREFETCH
@@ -464,8 +482,7 @@ impl ParquetMetadataLoader {
         cached_tail: Option<&(Range<u64>, Bytes)>,
         io: &mut IoCx<'_>,
     ) -> VortexResult<Arc<ParquetMetaData>> {
-        if surviving_row_groups.is_empty()
-            || (filter_leaves.is_empty() && offset_leaves.is_empty())
+        if surviving_row_groups.is_empty() || (filter_leaves.is_empty() && offset_leaves.is_empty())
         {
             return Ok(metadata);
         }
@@ -521,7 +538,9 @@ impl ParquetMetadataLoader {
                     decoder.push_ranges(ranges, bufs).map_err(pq_err)?;
                 }
                 DecodeResult::Finished => {
-                    vortex_bail!("ParquetMetaDataPushDecoder Phase 2 unexpectedly returned Finished")
+                    vortex_bail!(
+                        "ParquetMetaDataPushDecoder Phase 2 unexpectedly returned Finished"
+                    )
                 }
             }
         }

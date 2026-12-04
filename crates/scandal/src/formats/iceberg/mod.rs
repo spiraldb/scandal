@@ -119,14 +119,21 @@ mod tests {
             Vec::new(),
             None,
         );
-        assert!(rt.block_on(eq_snap.expand(&ColMask::all(), &mut io)).is_err());
+        assert!(
+            rt.block_on(eq_snap.expand(&ColMask::all(), &mut io))
+                .is_err()
+        );
     }
 
     #[test]
     fn v3_initial_default_masked_inside_null_parent_structs() {
         let arr = V3DefaultMasker::materialize_i64(42, &[true, false, true]);
         let mut ctx = ExecutionCtx::new(vortex_session::VortexSession::empty());
-        let mask = arr.validity().expect("val").execute_mask(3, &mut ctx).expect("mask");
+        let mask = arr
+            .validity()
+            .expect("val")
+            .execute_mask(3, &mut ctx)
+            .expect("mask");
         assert!(mask.value(0));
         assert!(!mask.value(1));
         assert!(mask.value(2));
@@ -137,8 +144,8 @@ mod tests {
         use crate::compile::Blueprint;
         use crate::plan::{EvalCx, LeafNode, ReadBuffers};
         use crate::scan::{OrderMode, Progress, Scan};
-        use vortex_array::arrays::PrimitiveArray;
         use vortex_array::IntoArray;
+        use vortex_array::arrays::PrimitiveArray;
 
         #[derive(Debug)]
         struct SeqLeaf {

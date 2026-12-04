@@ -73,10 +73,7 @@ impl_prim_merge_key!(u64);
 impl_prim_merge_key!(f64);
 
 impl MergeKey for String {
-    fn extract_column(
-        arr: &ArrayRef,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Vec<Option<Self>>> {
+    fn extract_column(arr: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Vec<Option<Self>>> {
         let len = arr.len();
         let mask = arr.validity()?.execute_mask(len, ctx)?;
         let vbv = arr.clone().execute::<VarBinViewArray>(ctx)?;

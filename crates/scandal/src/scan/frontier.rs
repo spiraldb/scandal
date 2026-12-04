@@ -147,11 +147,7 @@ impl Frontier {
     #[must_use]
     pub fn is_exhausted(&self) -> bool {
         let empty = self.inner.lock().is_empty();
-        let runs_done = self
-            .runs
-            .lock()
-            .iter()
-            .all(|r| r.cursor.remaining() == 0);
+        let runs_done = self.runs.lock().iter().all(|r| r.cursor.remaining() == 0);
         empty && runs_done && self.active_scouts.load(Ordering::Acquire) == 0
     }
 }

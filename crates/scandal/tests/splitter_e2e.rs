@@ -192,11 +192,7 @@ impl InMemStore {
         id
     }
 
-    fn pump(
-        &mut self,
-        scheduler: &IoScheduler,
-        meta_store: Option<&PrefetchedMetaStore>,
-    ) -> usize {
+    fn pump(&mut self, scheduler: &IoScheduler, meta_store: Option<&PrefetchedMetaStore>) -> usize {
         let mut reads = Vec::new();
         scheduler.take_reads(usize::MAX, &mut reads);
         let n = reads.len();
@@ -357,7 +353,9 @@ fn open_eager_multi_file_plan(
                 .with_initial_read_size(512);
             let mut fut = Box::pin(async {
                 let mut io_cx = IoCx::new(scheduler, &mut io_sess, Some(&scope));
-                builder.open_sans_io(Some(data.len() as u64), &mut io_cx).await
+                builder
+                    .open_sans_io(Some(data.len() as u64), &mut io_cx)
+                    .await
             });
             let waker = std::task::Waker::noop();
             let mut cx = std::task::Context::from_waker(waker);
@@ -376,7 +374,9 @@ fn open_eager_multi_file_plan(
             let cols = ColMask::all();
             let mut fut = Box::pin(async {
                 let mut io_cx = IoCx::new(scheduler, &mut io_sess, Some(&scope));
-                builder.open_pruned(data.len() as u64, &cols, &[], &mut io_cx).await
+                builder
+                    .open_pruned(data.len() as u64, &cols, &[], &mut io_cx)
+                    .await
             });
             let waker = std::task::Waker::noop();
             let mut cx = std::task::Context::from_waker(waker);
@@ -673,7 +673,10 @@ fn splitter_prunes_dead_vortex_and_parquet_files_before_balancing() -> VortexRes
         assert_eq!(sp.estimated_rows, 500);
         for d in &sp.descriptors {
             assert!(
-                !matches!(d.source_id.as_ref(), "f0.vortex" | "f1.parquet" | "f2.vortex"),
+                !matches!(
+                    d.source_id.as_ref(),
+                    "f0.vortex" | "f1.parquet" | "f2.vortex"
+                ),
                 "pruned file leaked into SplitDescriptor: {d:?}"
             );
         }
@@ -1092,7 +1095,11 @@ impl LazyNode for CountingManifestNode {
         &self.dtype
     }
 
-    fn expand(&self, _cols: &ColMask, _io: &mut IoCx<'_>) -> BoxFuture<'_, VortexResult<Arc<Plan>>> {
+    fn expand(
+        &self,
+        _cols: &ColMask,
+        _io: &mut IoCx<'_>,
+    ) -> BoxFuture<'_, VortexResult<Arc<Plan>>> {
         self.expansions.fetch_add(1, Ordering::SeqCst);
         let plan = Arc::new(Plan::Concat {
             row_count: self.row_count,
@@ -1129,8 +1136,7 @@ fn splitter_minimal_hierarchy_stops_at_manifest_level_without_file_footer_io() -
         expansions: Arc::clone(&manifest_expansions),
     })));
 
-    let mut splitter =
-        Scan::splitter(root, 4).with_lazy_expansion(LazyExpansion::MinimalHierarchy);
+    let mut splitter = Scan::splitter(root, 4).with_lazy_expansion(LazyExpansion::MinimalHierarchy);
     let splits = match splitter.step()? {
         SplitProgress::Done(s) => s,
         SplitProgress::Blocked(_) => {
@@ -1343,10 +1349,16 @@ fn splitter_partial_zone_pruning_rowgroup_granularity_and_io_error_propagation()
             let mut pending = Vec::new();
             err_sched.take_reads(usize::MAX, &mut pending);
             for pr in pending {
-                err_sched.complete(pr.id, Err(Arc::new(vortex_error::vortex_err!("simulated S3 503"))));
+                err_sched.complete(
+                    pr.id,
+                    Err(Arc::new(vortex_error::vortex_err!("simulated S3 503"))),
+                );
             }
             let err_res = bad_splitter.step();
-            assert!(err_res.is_err(), "expected I/O failure to propagate from Splitter::step");
+            assert!(
+                err_res.is_err(),
+                "expected I/O failure to propagate from Splitter::step"
+            );
             assert_eq!(bad_splitter.state(), SplitState::Done);
         }
         SplitProgress::Done(_) => {
@@ -1499,9 +1511,7 @@ impl scandal::plan::ZoneSource for FloatZeroZoneSource {
         _expr: &scandal::plan::StatExpr,
         _io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<scandal::plan::ZoneMask>> {
-        Box::pin(async move {
-            Ok(scandal::plan::ZoneMask { live: vec![true] })
-        })
+        Box::pin(async move { Ok(scandal::plan::ZoneMask { live: vec![true] }) })
     }
 
     fn eval_aggregate(

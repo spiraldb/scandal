@@ -19,9 +19,7 @@ use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexError, VortexResult, vortex_bail, vortex_err};
-use vortex_file::{
-    DeserializeStep, EOF_SIZE, Footer, MAX_POSTSCRIPT_SIZE, SegmentSpec,
-};
+use vortex_file::{DeserializeStep, EOF_SIZE, Footer, MAX_POSTSCRIPT_SIZE, SegmentSpec};
 use vortex_layout::layouts::chunked::Chunked;
 use vortex_layout::layouts::dict::Dict;
 use vortex_layout::layouts::list::List;
@@ -432,24 +430,19 @@ impl VortexLayoutLowerer for DictLowerer {
             vortex_bail!("DictLayout missing codes child slot 1");
         };
 
-        let layout_key = values_layout
-            .segment_ids()
-            .first()
-            .map_or_else(
-                || Arc::as_ptr(layout) as *const () as usize,
-                |seg_id| (**seg_id as usize).saturating_add(1) | (1usize << 62),
-            );
-        let (share_id, values) = cx
-            .shared_state()
-            .get_or_try_insert_dict(layout_key, || {
-                // `values` live in dictionary domain `0..D` (NOT parent row_window!).
-                // Retain decoded `values` segment in `DecodedSegmentCache` across all morsels!
-                let vals = cx
-                    .with_row_window(None)
-                    .with_retained_segments()
-                    .lower(&values_layout)?;
-                Ok((cx.alloc_share_id(), vals))
-            })?;
+        let layout_key = values_layout.segment_ids().first().map_or_else(
+            || Arc::as_ptr(layout) as *const () as usize,
+            |seg_id| (**seg_id as usize).saturating_add(1) | (1usize << 62),
+        );
+        let (share_id, values) = cx.shared_state().get_or_try_insert_dict(layout_key, || {
+            // `values` live in dictionary domain `0..D` (NOT parent row_window!).
+            // Retain decoded `values` segment in `DecodedSegmentCache` across all morsels!
+            let vals = cx
+                .with_row_window(None)
+                .with_retained_segments()
+                .lower(&values_layout)?;
+            Ok((cx.alloc_share_id(), vals))
+        })?;
 
         let codes = cx.lower(&codes_layout)?;
         let all_values_referenced = layout
@@ -671,7 +664,9 @@ impl VortexPlanBuilder {
 
         let file_size = known_file_size
             .or_else(|| io.scheduler().object_len(self.object_id))
-            .ok_or_else(|| vortex_err!("IoScheduler did not resolve Vortex object_len on Suffix read"))?;
+            .ok_or_else(|| {
+                vortex_err!("IoScheduler did not resolve Vortex object_len on Suffix read")
+            })?;
 
         let mut deserializer =
             Footer::deserializer(tail_host, self.session.clone()).with_size(file_size);
@@ -794,11 +789,7 @@ impl VortexPlanBuilder {
         let mut total_surv_rows = 0u64;
         for win in morsel_windows {
             total_surv_rows = total_surv_rows.saturating_add(win.end.saturating_sub(win.start));
-            children.push(
-                base_cx
-                    .with_row_window(Some(win))
-                    .lower(footer.layout())?,
-            );
+            children.push(base_cx.with_row_window(Some(win)).lower(footer.layout())?);
         }
         let plan = if children.len() == 1
             && let Some(only) = children.pop()
@@ -1082,7 +1073,10 @@ fn slice_in_memory_read(
         )));
     }
     let sliced = file_bytes.slice(s..e).aligned(align);
-    Ok(ReadResult::new(BufferHandle::new_host(sliced), Some(total_len)))
+    Ok(ReadResult::new(
+        BufferHandle::new_host(sliced),
+        Some(total_len),
+    ))
 }
 
 async fn execute_physical_read(
@@ -1139,9 +1133,7 @@ mod tests {
     use vortex_array::aggregate_fn::session::AggregateFnSession;
     use vortex_array::arrays::list::ListArrayExt;
     use vortex_array::arrays::struct_::StructArrayExt;
-    use vortex_array::arrays::{
-        List, ListArray, PrimitiveArray, StructArray, VarBinViewArray,
-    };
+    use vortex_array::arrays::{List, ListArray, PrimitiveArray, StructArray, VarBinViewArray};
     use vortex_array::dtype::FieldPath;
     use vortex_array::dtype::session::DTypeSession;
     use vortex_array::memory::MemorySession;
@@ -1213,7 +1205,8 @@ mod tests {
         file_bytes: &ByteBuffer,
     ) -> VortexResult<Vec<ArrayRef>> {
         let bp = Arc::new(Blueprint::compile(None, proj, Vec::new(), RowSpace::Dense));
-        let scan = Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::RowOrdered);
+        let scan =
+            Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::RowOrdered);
         let mut worker = scan.worker();
         let mut batches = Vec::new();
         for step in 0..4096_u64 {
@@ -1254,8 +1247,8 @@ mod tests {
         vx_block_on(|handle| async {
             let session = make_vortex_session().with_handle(handle);
             let a = PrimitiveArray::new(buffer![1i32, 2, 3, 4], Validity::NonNullable).into_array();
-            let b = PrimitiveArray::new(buffer![10i64, 20, 30, 40], Validity::NonNullable)
-                .into_array();
+            let b =
+                PrimitiveArray::new(buffer![10i64, 20, 30, 40], Validity::NonNullable).into_array();
             let c = PrimitiveArray::new(buffer![100u32, 200, 300, 400], Validity::NonNullable)
                 .into_array();
             let struct_arr =
@@ -1272,8 +1265,10 @@ mod tests {
 
             let vxf = session.open_options().open_buffer(file_bytes.clone())?;
             let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
-            let obj_id =
-                scheduler.register(ObjectSpec::nvme("vx-proj-e2e", Some(file_bytes.len() as u64)));
+            let obj_id = scheduler.register(ObjectSpec::nvme(
+                "vx-proj-e2e",
+                Some(file_bytes.len() as u64),
+            ));
 
             let layout = vxf.footer().layout().clone();
             let segment_map = Arc::clone(vxf.footer().segment_map());
@@ -1285,9 +1280,10 @@ mod tests {
                 .with_row_block_size(2)
                 .with_data_block_target_bytes(None)
                 .build();
-            let a2 = PrimitiveArray::new(buffer![1i32, 2, 3, 4], Validity::NonNullable).into_array();
-            let b2 = PrimitiveArray::new(buffer![10i64, 20, 30, 40], Validity::NonNullable)
-                .into_array();
+            let a2 =
+                PrimitiveArray::new(buffer![1i32, 2, 3, 4], Validity::NonNullable).into_array();
+            let b2 =
+                PrimitiveArray::new(buffer![10i64, 20, 30, 40], Validity::NonNullable).into_array();
             let c2 = PrimitiveArray::new(buffer![100u32, 200, 300, 400], Validity::NonNullable)
                 .into_array();
             let struct_arr2 =
@@ -1328,8 +1324,14 @@ mod tests {
             let st = batches[0].clone().execute::<StructArray>(&mut exec_ctx)?;
             assert_eq!(st.len(), 4);
             assert_eq!(st.struct_fields().nfields(), 2);
-            let col_a = st.unmasked_field(0).clone().execute::<PrimitiveArray>(&mut exec_ctx)?;
-            let col_c = st.unmasked_field(1).clone().execute::<PrimitiveArray>(&mut exec_ctx)?;
+            let col_a = st
+                .unmasked_field(0)
+                .clone()
+                .execute::<PrimitiveArray>(&mut exec_ctx)?;
+            let col_c = st
+                .unmasked_field(1)
+                .clone()
+                .execute::<PrimitiveArray>(&mut exec_ctx)?;
             assert_eq!(col_a.as_slice::<i32>(), &[1, 2, 3, 4]);
             assert_eq!(col_c.as_slice::<u32>(), &[100, 200, 300, 400]);
 
@@ -1347,14 +1349,15 @@ mod tests {
                 chunk: &ArrayRef,
                 ctx: &mut vortex_array::ExecutionCtx,
             ) -> VortexResult<ArrayRef> {
-                let encoded = vortex_array::builders::dict::dict_encode_by_frequency_with_constraints(
-                    chunk,
-                    &vortex_array::builders::dict::DictConstraints {
-                        max_bytes: 2 * 1024 * 1024,
-                        max_len: 1024,
-                    },
-                    ctx,
-                )?;
+                let encoded =
+                    vortex_array::builders::dict::dict_encode_by_frequency_with_constraints(
+                        chunk,
+                        &vortex_array::builders::dict::DictConstraints {
+                            max_bytes: 2 * 1024 * 1024,
+                            max_len: 1024,
+                        },
+                        ctx,
+                    )?;
                 Ok(encoded.map_or_else(|| chunk.clone(), IntoArray::into_array))
             }
         }
@@ -1404,8 +1407,10 @@ mod tests {
             let dict_vxf = session.open_options().open_buffer(dict_bytes.clone())?;
 
             let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
-            let dict_obj = scheduler
-                .register(ObjectSpec::nvme("vx-dict-e2e", Some(dict_bytes.len() as u64)));
+            let dict_obj = scheduler.register(ObjectSpec::nvme(
+                "vx-dict-e2e",
+                Some(dict_bytes.len() as u64),
+            ));
             let dict_plan = VortexPlanBuilder::new(session.clone(), dict_obj).build(
                 dict_vxf.footer().layout(),
                 dict_vxf.segment_source(),
@@ -1427,11 +1432,7 @@ mod tests {
                 .execute::<VarBinViewArray>(&mut exec_ctx)?;
             assert_eq!(tag_col.len(), 8);
             assert_eq!(
-                dict_vxf
-                    .footer()
-                    .layout()
-                    .slot(1)?
-                    .map(|l| l.encoding_id()),
+                dict_vxf.footer().layout().slot(1)?.map(|l| l.encoding_id()),
                 Some(LayoutId::new("vortex.dict")),
                 "expected DictStrategy to produce vortex.dict layout"
             );
@@ -1463,8 +1464,10 @@ mod tests {
             let list_bytes = list_buf.freeze();
             let list_vxf = session.open_options().open_buffer(list_bytes.clone())?;
 
-            let list_obj = scheduler
-                .register(ObjectSpec::nvme("vx-list-e2e", Some(list_bytes.len() as u64)));
+            let list_obj = scheduler.register(ObjectSpec::nvme(
+                "vx-list-e2e",
+                Some(list_bytes.len() as u64),
+            ));
             let list_plan = VortexPlanBuilder::new(session.clone(), list_obj).build(
                 list_vxf.footer().layout(),
                 list_vxf.segment_source(),
@@ -1516,8 +1519,10 @@ mod tests {
             // Small sub-1-MiB cloud object: `Suffix(1 MiB)` covers the entire file in 1 GET,
             // and `Scan` executes in 0 additional physical reads!
             let scheduler = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
-            let obj_id = scheduler.register(ObjectSpec::object_storage("s3://bucket/small.vx", None));
-            let builder = VortexPlanBuilder::new(session.clone(), obj_id).with_target_morsel_rows(None);
+            let obj_id =
+                scheduler.register(ObjectSpec::object_storage("s3://bucket/small.vx", None));
+            let builder =
+                VortexPlanBuilder::new(session.clone(), obj_id).with_target_morsel_rows(None);
 
             let open_scope = scheduler.scope();
             let mut open_sess = scheduler.session(&open_scope);
@@ -1540,7 +1545,10 @@ mod tests {
                     open_gets += ObjectStoreIoPump::pump_in_memory(&scheduler, &file_bytes);
                 }
             };
-            assert_eq!(open_gets, 1, "sub-1-MiB cloud file must open in 1 Suffix GET");
+            assert_eq!(
+                open_gets, 1,
+                "sub-1-MiB cloud file must open in 1 Suffix GET"
+            );
 
             let proj = ColMask::from_indices(vec![FieldId(0), FieldId(1)]);
             let scan_scope = scheduler.scope();
@@ -1552,7 +1560,10 @@ mod tests {
                 &mut scan_sess,
                 &scan_scope,
             )?;
-            assert_eq!(announced, 0, "all segments were already covered by tail Suffix GET");
+            assert_eq!(
+                announced, 0,
+                "all segments were already covered by tail Suffix GET"
+            );
 
             let bp = Arc::new(Blueprint::compile(
                 None,
@@ -1576,7 +1587,10 @@ mod tests {
                 }
             }
             assert_eq!(rows, 2048);
-            assert_eq!(scan_gets, 0, "tail-preloaded scan must issue 0 additional GETs");
+            assert_eq!(
+                scan_gets, 0,
+                "tail-preloaded scan must issue 0 additional GETs"
+            );
             drop(scan_scope);
             Ok(())
         })
@@ -1590,11 +1604,9 @@ mod tests {
             let shipdate = PrimitiveArray::from_iter((0..n).map(|i| 8_000 + i)).into_array();
             let discount =
                 PrimitiveArray::from_iter((0..n).map(|i| f64::from(i % 10) * 0.01)).into_array();
-            let st = StructArray::from_fields(&[
-                ("l_shipdate", shipdate),
-                ("l_discount", discount),
-            ])?
-            .into_array();
+            let st =
+                StructArray::from_fields(&[("l_shipdate", shipdate), ("l_discount", discount)])?
+                    .into_array();
 
             let mut buf = ByteBufferMut::empty();
             session
@@ -1607,15 +1619,19 @@ mod tests {
             // 1. 0-I/O Pushdown Aggregates (`COUNT(*)`, `MIN(l_shipdate)`, `MAX(l_shipdate)`):
             // force tiny 4 KiB initial tail so data segments are NOT preloaded, proving 0 data GETs!
             let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
-            let obj_id = scheduler.register(ObjectSpec::nvme("vx-agg", Some(file_bytes.len() as u64)));
-            let builder = VortexPlanBuilder::new(session.clone(), obj_id).with_initial_read_size(4096);
+            let obj_id =
+                scheduler.register(ObjectSpec::nvme("vx-agg", Some(file_bytes.len() as u64)));
+            let builder =
+                VortexPlanBuilder::new(session.clone(), obj_id).with_initial_read_size(4096);
             let open_scope = scheduler.scope();
             let mut open_sess = scheduler.session(&open_scope);
             let plan = {
                 let mut fut = Box::pin(async {
                     let mut io_cx =
                         crate::plan::IoCx::new(&scheduler, &mut open_sess, Some(&open_scope));
-                    builder.open_sans_io(Some(file_bytes.len() as u64), &mut io_cx).await
+                    builder
+                        .open_sans_io(Some(file_bytes.len() as u64), &mut io_cx)
+                        .await
                 });
                 loop {
                     let poll_res = std::future::poll_fn(|cx| match fut.as_mut().poll(cx) {
@@ -1660,7 +1676,10 @@ mod tests {
                     Progress::Done => break,
                 }
             }
-            assert_eq!(data_gets, 0, "0-I/O aggregate pushdown must issue 0 data GETs!");
+            assert_eq!(
+                data_gets, 0,
+                "0-I/O aggregate pushdown must issue 0 data GETs!"
+            );
             let scalars = worker.agg_state().clone().finish();
             assert_eq!(scalars[0], vortex_array::scalar::Scalar::from(32_768_u64));
             assert_eq!(scalars[1], vortex_array::scalar::Scalar::from(8_000.0_f64));
