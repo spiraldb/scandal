@@ -1,0 +1,93 @@
+[package]
+name = "scandal"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+vortex = ["dep:vortex-file", "dep:vortex-layout", "dep:vortex-scan", "dep:vortex-io"]
+parquet = ["dep:parquet", "parquet/experimental", "parquet/variant_experimental", "parquet/arrow_canonical_extension_types", "dep:arrow-array", "dep:arrow-buffer", "dep:arrow-cast", "dep:arrow-data", "dep:arrow-ord", "dep:arrow-row", "dep:arrow-schema", "arrow-schema/canonical_extension_types", "dep:arrow-select", "dep:vortex-arrow", "dep:vortex-temporal", "dep:vortex-parquet-variant", "dep:vortex-uuid", "vortex-buffer/arrow"]
+orc = []
+iceberg = []
+postgres = []
+loom = ["dep:loom"]
+
+[dependencies]
+# Core Vortex types (always available)
+vortex-array = { workspace = true }
+vortex-buffer = { workspace = true }
+vortex-error = { workspace = true }
+vortex-expr = { workspace = true }
+vortex-functions = { workspace = true }
+vortex-mask = { workspace = true }
+vortex-session = { workspace = true }
+vortex-utils = { workspace = true }
+
+# Optional Vortex format/IO crates
+vortex-arrow = { workspace = true, optional = true }
+vortex-file = { workspace = true, optional = true }
+vortex-layout = { workspace = true, optional = true }
+vortex-parquet-variant = { workspace = true, optional = true }
+vortex-scan = { workspace = true, optional = true }
+vortex-io = { workspace = true, optional = true }
+vortex-temporal = { workspace = true, optional = true }
+vortex-uuid = { workspace = true, optional = true }
+
+# Optional Arrow & Parquet
+parquet = { workspace = true, optional = true }
+arrow-array = { workspace = true, optional = true }
+arrow-buffer = { workspace = true, optional = true }
+arrow-cast = { workspace = true, optional = true }
+arrow-data = { workspace = true, optional = true }
+arrow-ord = { workspace = true, optional = true }
+arrow-row = { workspace = true, optional = true }
+arrow-schema = { workspace = true, optional = true }
+arrow-select = { workspace = true, optional = true }
+
+# Storage & Async
+object_store = { workspace = true }
+futures = { workspace = true }
+tokio = { workspace = true }
+bytes = { workspace = true }
+
+# Sync & Concurrency
+parking_lot = { workspace = true }
+arc-swap = { workspace = true }
+loom = { workspace = true, optional = true }
+
+# Data Structures & Hashing
+roaring = { workspace = true }
+memchr = { workspace = true }
+flatbuffers = { workspace = true }
+smallvec = { workspace = true }
+hashbrown = { workspace = true }
+rustc-hash = { workspace = true }
+
+[dev-dependencies]
+divan = { workspace = true }
+tempfile = { workspace = true }
+
+[[bench]]
+name = "row_set"
+harness = false
+
+[[bench]]
+name = "coalesce"
+harness = false
+
+[[bench]]
+name = "sorted_probe"
+harness = false
+
+[[bench]]
+name = "loser_tree"
+harness = false
+
+[[bench]]
+name = "scheduler"
+harness = false

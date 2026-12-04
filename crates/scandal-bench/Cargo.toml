@@ -1,0 +1,48 @@
+[package]
+name = "scandal-bench"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+scandal = { workspace = true, features = ["parquet", "vortex"] }
+arrow-array = { workspace = true }
+arrow-buffer = { workspace = true }
+arrow-schema = { workspace = true }
+async-trait = "0.1"
+bytes = { workspace = true }
+divan = { workspace = true }
+futures = { workspace = true }
+memchr = { workspace = true }
+object_store = { workspace = true, features = ["fs"] }
+parking_lot = { workspace = true }
+parquet = { workspace = true, features = ["async", "object_store", "variant_experimental", "arrow_canonical_extension_types"] }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["time", "fs", "rt-multi-thread", "net", "io-util", "macros", "signal"] }
+vortex = { git = "https://github.com/vortex-data/vortex", rev = "abf3b3aaf7e5978f3d8700039669816aadf6632a", default-features = false, features = ["files", "zstd"] }
+vortex-array = { workspace = true }
+vortex-arrow = { workspace = true }
+vortex-file = { workspace = true, features = ["object_store", "tokio", "zstd"] }
+vortex-io = { workspace = true }
+vortex-layout = { workspace = true }
+vortex-session = { workspace = true }
+
+[[bench]]
+name = "standalone_vs_native"
+harness = false
+
+[[bench]]
+name = "parquet_vs_native"
+harness = false
+
+[[bench]]
+name = "sim_cloud"
+harness = false
+
+[[bin]]
+name = "r2_proxy"
+path = "src/bin/r2_proxy.rs"

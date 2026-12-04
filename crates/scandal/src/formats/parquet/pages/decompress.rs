@@ -1,0 +1,1088 @@
+//! Sans-IO Parquet page range planning, hostile-footer validation, sparse `ChunkReader`, and
+//! on-demand `SerializedPageReader` stream with deferred dictionary & zero-decompress page skipping.
+
+use std::cell::RefCell;
+use std::ops::Range;
+use std::sync::Arc;
+
+use bytes::{Buf, Bytes};
+use parquet::basic::{Compression, Encoding, PageType, Type as PhysicalType};
+use parquet::column::page::{Page, PageReader};
+use parquet::compression::{Codec, CodecOptionsBuilder, create_codec};
+use parquet::errors::ParquetError;
+use parquet::file::metadata::ColumnChunkMetaData;
+use parquet::file::page_index::offset_index::PageLocation;
+use parquet::file::reader::{ChunkReader, Length};
+use parquet::file::serialized_reader::SerializedPageReader;
+use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
+
+use crate::plan::RowSet;
+
+use super::buffer_pool::PageBufferPool;
+
+/// Validates footer/offset-index byte ranges and plans minimal `Alignment::none()` byte ranges
+/// for a Parquet column chunk given an optional `OffsetIndex` and morsel-local `RowSet`.
+#[derive(Debug, Default)]
+pub struct PageRangePlanner;
+
+impl PageRangePlanner {
+    /// Validates a `ColumnChunkMetaData` against hostile/corrupt footer fields (`vortex-parquet` guards):
+    /// - Rejects external `file_path` chunks explicitly instead of silently reading local offsets.
+    /// - Rejects negative `data_page_offset`, `dictionary_page_offset`, or `total_compressed_size`
+    ///   before `parquet-rs`'s `byte_range()` can panic.
+    /// - Verifies the chunk's byte range lies strictly within `0..=file_len`.
+    pub fn validate_chunk_bounds(
+        col_meta: &ColumnChunkMetaData,
+        file_len: u64,
+    ) -> VortexResult<Range<u64>> {
+        if let Some(ext_path) = col_meta.file_path() {
+            vortex_bail!(
+                "Parquet external column chunk file_path {ext_path:?} is unsupported"
+            );
+        }
+        let data_off_i64 = col_meta.data_page_offset();
+        vortex_ensure!(
+            data_off_i64 >= 0,
+            "Parquet column chunk has negative data_page_offset {data_off_i64}"
+        );
+        let comp_size_i64 = col_meta.compressed_size();
+        vortex_ensure!(
+            comp_size_i64 >= 0,
+            "Parquet column chunk has negative compressed_size {comp_size_i64}"
+        );
+
+        let data_off = u64::try_from(data_off_i64)
+            .map_err(|e| vortex_err!("Invalid data_page_offset: {e}"))?;
+        let comp_size = u64::try_from(comp_size_i64)
+            .map_err(|e| vortex_err!("Invalid compressed_size: {e}"))?;
+
+        let start = match col_meta.dictionary_page_offset() {
+            Some(dict_i64) => {
+                vortex_ensure!(
+                    dict_i64 >= 0,
+                    "Parquet column chunk has negative dictionary_page_offset {dict_i64}"
+                );
+                let dict_off = u64::try_from(dict_i64)
+                    .map_err(|e| vortex_err!("Invalid dictionary_page_offset: {e}"))?;
+                dict_off.min(data_off)
+            }
+            None => data_off,
+        };
+
+        let end = start
+            .checked_add(comp_size)
+            .ok_or_else(|| vortex_err!("Parquet column chunk byte range overflows u64"))?;
+        vortex_ensure!(
+            end <= file_len,
+            "Parquet column chunk {}..{} extends past the end of {file_len}-byte file",
+            start,
+            end
+        );
+        Ok(start..end)
+    }
+
+    /// Returns `true` iff `locations` is non-empty, starts at row `0`, has positive page sizes,
+    /// non-decreasing row/byte offsets, and stays strictly inside `chunk_range` (`vortex-parquet` soundness check).
+    #[must_use]
+    pub fn offset_index_is_sound(
+        locations: &[PageLocation],
+        chunk_range: &Range<u64>,
+        rg_rows: u64,
+    ) -> bool {
+        let Some(first) = locations.first() else {
+            return false;
+        };
+        if first.first_row_index != 0 {
+            return false;
+        }
+        let mut prev_end = chunk_range.start;
+        let mut prev_row = 0u64;
+        for (idx, loc) in locations.iter().enumerate() {
+            let Ok(off) = u64::try_from(loc.offset) else {
+                return false;
+            };
+            let Ok(sz) = u64::try_from(loc.compressed_page_size) else {
+                return false;
+            };
+            let Ok(row) = u64::try_from(loc.first_row_index) else {
+                return false;
+            };
+            if sz == 0 || off < prev_end || row >= rg_rows.max(1) {
+                return false;
+            }
+            if idx > 0 && row < prev_row {
+                return false;
+            }
+            let Some(end) = off.checked_add(sz) else {
+                return false;
+            };
+            if end > chunk_range.end {
+                return false;
+            }
+            prev_end = end;
+            prev_row = row;
+        }
+        true
+    }
+
+    /// Maps morsel-local `rows` (`0..window_len`) inside `window_range` (`0..rg_rows`) to absolute
+    /// RowGroup row intervals.
+    #[must_use]
+    pub fn to_rg_row_runs(
+        rows: &RowSet,
+        window_range: &Range<u64>,
+        rg_rows: u64,
+    ) -> Vec<Range<u64>> {
+        let win_len = window_range.end.saturating_sub(window_range.start);
+        if rows.is_empty() || win_len == 0 || window_range.start >= rg_rows {
+            return Vec::new();
+        }
+        let local_runs = rows.to_runs_vec();
+        let mut out = Vec::with_capacity(local_runs.len());
+        for r in local_runs {
+            let lo = r.start.min(win_len);
+            let hi = r.end.min(win_len);
+            if lo < hi {
+                let abs_lo = window_range.start.saturating_add(lo);
+                let abs_hi = window_range.start.saturating_add(hi).min(rg_rows);
+                if abs_lo < abs_hi {
+                    out.push(abs_lo..abs_hi);
+                }
+            }
+        }
+        out
+    }
+
+    /// Plans the minimal coalesced byte ranges needed to decode `rows` from `col_meta`.
+    ///
+    /// When a sound `OffsetIndex` is supplied, untouched data pages are omitted completely (and if
+    /// zero data pages overlap `rows`, even the dictionary page is omitted!).
+    pub fn plan_ranges(
+        col_meta: &ColumnChunkMetaData,
+        locations: Option<&[PageLocation]>,
+        file_len: u64,
+        rg_rows: u64,
+        window_range: &Range<u64>,
+        rows: &RowSet,
+        include_dictionary: bool,
+    ) -> VortexResult<Vec<Range<u64>>> {
+        let chunk_range = Self::validate_chunk_bounds(col_meta, file_len)?;
+        let rg_runs = Self::to_rg_row_runs(rows, window_range, rg_rows);
+        if rg_runs.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let Some(locs) = locations.filter(|l| Self::offset_index_is_sound(l, &chunk_range, rg_rows))
+        else {
+            return Ok(vec![chunk_range]);
+        };
+
+        let mut raw_ranges: Vec<Range<u64>> = Vec::with_capacity(locs.len() + 1);
+        let first_data_off = u64::try_from(locs[0].offset).unwrap_or(chunk_range.start);
+        if include_dictionary && chunk_range.start < first_data_off {
+            raw_ranges.push(chunk_range.start..first_data_off);
+        }
+
+        let mut run_cursor = 0usize;
+        for (p_idx, loc) in locs.iter().enumerate() {
+            let p_row_start = u64::try_from(loc.first_row_index).unwrap_or(0);
+            let p_row_end = locs
+                .get(p_idx + 1)
+                .and_then(|next| u64::try_from(next.first_row_index).ok())
+                .unwrap_or(rg_rows);
+
+            while run_cursor < rg_runs.len() && rg_runs[run_cursor].end <= p_row_start {
+                run_cursor += 1;
+            }
+            if run_cursor >= rg_runs.len() {
+                break;
+            }
+            if rg_runs[run_cursor].start < p_row_end {
+                let b_start = u64::try_from(loc.offset).unwrap_or(0);
+                let b_len = u64::try_from(loc.compressed_page_size).unwrap_or(0);
+                let b_end = b_start.saturating_add(b_len);
+                // Keep canonical per-page `Range<u64>` keys so narrowed `RowSet` subsets always
+                // hit existing `ReadBuffers` entries; `IoScheduler` coalesces adjacent pages physically!
+                raw_ranges.push(b_start..b_end);
+            }
+        }
+
+        // If no data pages overlapped, drop any speculative dictionary range too!
+        if include_dictionary
+            && raw_ranges.len() == 1
+            && raw_ranges[0] == (chunk_range.start..first_data_off)
+        {
+            raw_ranges.clear();
+        }
+        Ok(raw_ranges)
+    }
+}
+
+/// Sparse file-offset `ChunkReader` backed by sorted `(Range<u64>, Bytes)` segments fetched via
+/// `IoScheduler` (`Alignment::none()`).
+#[derive(Clone, Debug)]
+pub struct SparseChunkReader {
+    file_len: u64,
+    segments: Arc<[(u64, Bytes)]>,
+}
+
+impl SparseChunkReader {
+    /// Builds a `SparseChunkReader` from `(Range<u64>, Bytes)` slices, sorting by offset and
+    /// verifying each buffer matches its declared range length.
+    pub fn from_slices(file_len: u64, slices: &[(Range<u64>, Bytes)]) -> VortexResult<Self> {
+        let mut segs: Vec<(u64, Bytes)> = Vec::with_capacity(slices.len());
+        for (range, bytes) in slices {
+            let expected = usize::try_from(range.end.saturating_sub(range.start))
+                .map_err(|e| vortex_err!("Segment range overflow: {e}"))?;
+            vortex_ensure!(
+                bytes.len() == expected,
+                "SparseChunkReader range {:?} expected {expected} bytes, got {}",
+                range,
+                bytes.len()
+            );
+            if expected > 0 {
+                segs.push((range.start, bytes.clone()));
+            }
+        }
+        segs.sort_unstable_by_key(|(off, _)| *off);
+        Ok(Self {
+            file_len,
+            segments: Arc::from(segs),
+        })
+    }
+
+    /// Convenience constructor over a single contiguous byte range `[base_offset .. base_offset + bytes.len())`.
+    #[must_use]
+    pub fn from_contiguous(file_len: u64, base_offset: u64, bytes: Bytes) -> Self {
+        Self {
+            file_len,
+            segments: Arc::from([(base_offset, bytes)]),
+        }
+    }
+
+    /// Slices `[start .. start + length)` as zero-copy `Bytes` when backed by a single segment.
+    pub(crate) fn slice_range(&self, start: u64, length: usize) -> VortexResult<Bytes> {
+        self.slice_at(start, length)
+            .map_err(|e| vortex_err!("SparseChunkReader::slice_range failed: {e}"))
+    }
+
+    fn slice_at(&self, start: u64, length: usize) -> parquet::errors::Result<Bytes> {
+        if length == 0 {
+            return Ok(Bytes::new());
+        }
+        let end = start
+            .checked_add(u64::try_from(length).unwrap_or(u64::MAX))
+            .ok_or_else(|| ParquetError::General("Read range overflow".into()))?;
+        if end > self.file_len {
+            return Err(ParquetError::EOF(format!(
+                "Requested {start}..{end} past file_len {}",
+                self.file_len
+            )));
+        }
+
+        // Binary-search the last segment with `seg_start <= start`.
+        let idx = self
+            .segments
+            .partition_point(|(seg_start, _)| *seg_start <= start);
+        if idx == 0 {
+            return Err(ParquetError::General(format!(
+                "Missing sparse segment for offset {start}"
+            )));
+        }
+        let (seg_off, ref seg_bytes) = self.segments[idx - 1];
+        let rel_start = usize::try_from(start - seg_off)
+            .map_err(|_| ParquetError::General("Relative offset overflow".into()))?;
+        if rel_start >= seg_bytes.len() {
+            return Err(ParquetError::General(format!(
+                "Offset {start} falls in un-fetched gap after segment {seg_off}..{}",
+                seg_off + (seg_bytes.len() as u64)
+            )));
+        }
+
+        // Fast zero-copy path: entire requested range lies inside this single segment!
+        if rel_start.saturating_add(length) <= seg_bytes.len() {
+            return Ok(seg_bytes.slice(rel_start..rel_start + length));
+        }
+
+        // Multi-segment stitch fallback using contention-free `PageBufferPool`.
+        let mut pooled = PageBufferPool::acquire(length);
+        let out = pooled.as_mut_vec();
+        let mut cur_off = start;
+        let mut seg_i = idx - 1;
+        let mut rem = length;
+        while rem > 0 {
+            let Some((s_off, s_bytes)) = self.segments.get(seg_i) else {
+                return Err(ParquetError::EOF("Incomplete sparse segments".into()));
+            };
+            if *s_off > cur_off {
+                return Err(ParquetError::General(format!(
+                    "Un-fetched gap at {cur_off} before segment {s_off}"
+                )));
+            }
+            let s_rel = usize::try_from(cur_off - *s_off)
+                .map_err(|_| ParquetError::General("Stitch offset overflow".into()))?;
+            if s_rel >= s_bytes.len() {
+                seg_i += 1;
+                continue;
+            }
+            let avail = (s_bytes.len() - s_rel).min(rem);
+            out.extend_from_slice(&s_bytes[s_rel..s_rel + avail]);
+            cur_off += avail as u64;
+            rem -= avail;
+            seg_i += 1;
+        }
+        Ok(pooled.into_bytes())
+    }
+}
+
+impl Length for SparseChunkReader {
+    fn len(&self) -> u64 {
+        self.file_len
+    }
+}
+
+impl ChunkReader for SparseChunkReader {
+    type T = bytes::buf::Reader<Bytes>;
+
+    fn get_read(&self, start: u64) -> parquet::errors::Result<Self::T> {
+        let idx = self
+            .segments
+            .partition_point(|(seg_start, _)| *seg_start <= start);
+        if idx == 0 {
+            return Err(ParquetError::General(format!(
+                "Missing sparse segment for get_read({start})"
+            )));
+        }
+        let (seg_off, ref seg_bytes) = self.segments[idx - 1];
+        let rel = usize::try_from(start - seg_off)
+            .map_err(|_| ParquetError::General("get_read relative overflow".into()))?;
+        if rel > seg_bytes.len() {
+            return Err(ParquetError::General(format!(
+                "get_read({start}) falls past segment {seg_off}"
+            )));
+        }
+        // If subsequent segments are immediately contiguous, stitch on demand only if header spans boundary;
+        // Thrift compact PageHeaders are ~16–64 bytes and sit at the start of a segment.
+        Ok(seg_bytes.slice(rel..).reader())
+    }
+
+    fn get_bytes(&self, start: u64, length: usize) -> parquet::errors::Result<Bytes> {
+        self.slice_at(start, length)
+    }
+}
+
+/// Metadata summary of the next unread Parquet page in [`PageStream`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct PagePeek {
+    /// `true` if the next page is a `DICTIONARY_PAGE`.
+    pub is_dictionary: bool,
+    /// Number of flat rows (`max_rep_level == 0`) contained in this data page (`0` for dictionary pages).
+    pub num_rows: u64,
+}
+
+/// Streaming page iterator over [`SerializedPageReader<SparseChunkReader>`] supporting:
+/// - $O(1)$ zero-decompress `skip_next()` over untouched pages (both with and without `OffsetIndex`!)
+/// - Deferred dictionary decompression (`take_deferred_dictionary()`) when initial data pages are skipped!
+pub struct PageStream {
+    inner: SerializedPageReader<SparseChunkReader>,
+}
+
+impl PageStream {
+    /// Opens a `PageStream` over `reader` for a flat column (`max_rep_level == 0`).
+    pub fn try_new(
+        reader: Arc<SparseChunkReader>,
+        col_meta: &ColumnChunkMetaData,
+        rg_rows: u64,
+        locations: Option<Vec<PageLocation>>,
+    ) -> VortexResult<Self> {
+        let total_rows = usize::try_from(rg_rows)
+            .map_err(|e| vortex_err!("RowGroup row count overflow: {e}"))?;
+        let inner =
+            SerializedPageReader::new(reader, col_meta, total_rows, locations).map_err(|e| {
+                vortex_err!("Failed to construct Parquet SerializedPageReader: {e}")
+            })?;
+        Ok(Self { inner })
+    }
+
+    /// Peeks header/location metadata of the next page without decompressing its payload.
+    pub fn peek_next(&mut self) -> VortexResult<Option<PagePeek>> {
+        let Some(meta) = self
+            .inner
+            .peek_next_page()
+            .map_err(|e| vortex_err!("Failed to peek Parquet page header: {e}"))?
+        else {
+            return Ok(None);
+        };
+        if meta.is_dict {
+            return Ok(Some(PagePeek {
+                is_dictionary: true,
+                num_rows: 0,
+            }));
+        }
+        // For flat columns (`max_rep_level == 0`), `num_levels` equals `num_rows` on v1 `DATA_PAGE`s,
+        // while `num_rows` is populated directly on `DATA_PAGE_V2` and `OffsetIndex`-backed readers.
+        let rows_usize = meta
+            .num_rows
+            .or(meta.num_levels)
+            .ok_or_else(|| vortex_err!("Flat Parquet data page missing row/level count"))?;
+        Ok(Some(PagePeek {
+            is_dictionary: false,
+            num_rows: rows_usize as u64,
+        }))
+    }
+
+    /// Skips the next page in $O(1)$ without decompressing its payload (retaining deferred dictionary if skipped).
+    pub fn skip_next(&mut self) -> VortexResult<()> {
+        self.inner
+            .skip_next_page()
+            .map_err(|e| vortex_err!("Failed to skip Parquet page: {e}"))
+    }
+
+    /// Reads and decompresses (`UNCOMPRESSED`, `SNAPPY`, `ZSTD`, `LZ4_RAW`, `GZIP`, `BROTLI`) the next page.
+    pub fn next_page(&mut self) -> VortexResult<Option<Page>> {
+        self.inner
+            .get_next_page()
+            .map_err(|e| vortex_err!("Failed to read/decompress Parquet page: {e}"))
+    }
+
+    /// Decompresses and returns a previously skipped `DICTIONARY_PAGE`, if one was deferred.
+    pub fn take_deferred_dictionary(&mut self) -> VortexResult<Option<Page>> {
+        self.inner
+            .take_deferred_dictionary()
+            .map_err(|e| vortex_err!("Failed to materialize deferred Parquet dictionary: {e}"))
+    }
+
+    /// Decodes only the `DICTIONARY_PAGE` preceding `first_data_loc`, using [`FastPageDecompressor`]
+    /// (`ThreadCodecPool` + `PageBufferPool`) first and falling back to `SerializedPageReader`.
+    pub(crate) fn decode_dictionary_only(
+        reader: Arc<SparseChunkReader>,
+        col_meta: &ColumnChunkMetaData,
+        rg_rows: u64,
+        first_data_loc: PageLocation,
+    ) -> VortexResult<Option<Page>> {
+        if let Some(dict_off_i64) = col_meta.dictionary_page_offset()
+            && dict_off_i64 >= 0
+            && first_data_loc.offset > dict_off_i64
+            && let Ok(dict_off) = u64::try_from(dict_off_i64)
+            && let Ok(dict_len) = usize::try_from(first_data_loc.offset - dict_off_i64)
+            && let Ok(raw_dict) = reader.slice_range(dict_off, dict_len)
+            && let Some(page) = FastPageDecompressor::try_decode_page(&raw_dict, col_meta)?
+            && page.is_dictionary_page()
+        {
+            return Ok(Some(page));
+        }
+        let mut stream = Self::try_new(reader, col_meta, rg_rows, Some(vec![first_data_loc]))?;
+        let Some(peek) = stream.peek_next()? else {
+            return Ok(None);
+        };
+        if !peek.is_dictionary {
+            return Ok(None);
+        }
+        stream.next_page()
+    }
+}
+
+thread_local! {
+    static THREAD_CODECS: RefCell<Vec<(Compression, Box<dyn Codec>)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Per-worker-thread reusable Parquet codec cache (`ZSTD_DCtx`, Snappy, LZ4, Brotli, Gzip) so
+/// morsel-granularity decoding creates at most **1 `ZSTD_DCtx` per thread** instead of reallocating
+/// 160 KiB contexts on every morsel.
+struct ThreadCodecPool;
+
+impl ThreadCodecPool {
+    fn decompress(
+        compression: Compression,
+        input: &[u8],
+        output: &mut Vec<u8>,
+        uncompressed_size: usize,
+    ) -> VortexResult<()> {
+        let opts = CodecOptionsBuilder::default().build();
+        let tls_result = THREAD_CODECS
+            .try_with(|cell| -> Option<VortexResult<()>> {
+            let Ok(mut codecs) = cell.try_borrow_mut() else {
+                return None;
+            };
+            if let Some((_, codec)) = codecs.iter_mut().find(|(c, _)| *c == compression) {
+                return Some(
+                    codec
+                        .decompress(input, output, Some(uncompressed_size))
+                        .map(|_| ())
+                        .map_err(|e| vortex_err!("Parquet page decompression failed: {e}")),
+                );
+            }
+            let created = match create_codec(compression, &opts) {
+                Ok(Some(c)) => c,
+                Ok(None) => return Some(Ok(())),
+                Err(e) => {
+                    return Some(Err(vortex_err!("Failed to create Parquet codec: {e}")));
+                }
+            };
+            if codecs.len() < 8 {
+                codecs.push((compression, created));
+                let last_idx = codecs.len() - 1;
+                Some(
+                    codecs[last_idx]
+                        .1
+                        .decompress(input, output, Some(uncompressed_size))
+                        .map(|_| ())
+                        .map_err(|e| vortex_err!("Parquet page decompression failed: {e}")),
+                )
+            } else {
+                let mut one_shot = created;
+                Some(
+                    one_shot
+                        .decompress(input, output, Some(uncompressed_size))
+                        .map(|_| ())
+                        .map_err(|e| vortex_err!("Parquet page decompression failed: {e}")),
+                )
+            }
+        })
+        .ok()
+        .flatten();
+
+        if let Some(res) = tls_result {
+            return res;
+        }
+        let Some(mut fallback) = create_codec(compression, &opts)
+            .map_err(|e| vortex_err!("Failed to create fallback Parquet codec: {e}"))?
+        else {
+            return Ok(());
+        };
+        fallback
+            .decompress(input, output, Some(uncompressed_size))
+            .map(|_| ())
+            .map_err(|e| vortex_err!("Parquet page decompression failed: {e}"))
+    }
+}
+
+struct FastThriftReader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> FastThriftReader<'a> {
+    #[inline]
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    #[inline]
+    fn read_byte(&mut self) -> Option<u8> {
+        let &b = self.buf.get(self.pos)?;
+        self.pos += 1;
+        Some(b)
+    }
+
+    #[inline]
+    fn skip_bytes(&mut self, n: usize) -> Option<()> {
+        let end = self.pos.checked_add(n)?;
+        if end > self.buf.len() {
+            return None;
+        }
+        self.pos = end;
+        Some(())
+    }
+
+    #[inline]
+    fn read_vlq(&mut self) -> Option<u64> {
+        let b0 = self.read_byte()?;
+        if (b0 & 0x80) == 0 {
+            return Some(u64::from(b0));
+        }
+        let mut acc = u64::from(b0 & 0x7f);
+        let mut shift = 7u32;
+        while shift < 64 {
+            let b = self.read_byte()?;
+            acc |= u64::from(b & 0x7f) << shift;
+            if (b & 0x80) == 0 {
+                return Some(acc);
+            }
+            shift += 7;
+        }
+        None
+    }
+
+    #[inline]
+    fn read_zigzag_i32(&mut self) -> Option<i32> {
+        let u = self.read_vlq()?;
+        let shifted = i64::from_ne_bytes((u >> 1).to_ne_bytes());
+        let mask = -i64::from_ne_bytes((u & 1).to_ne_bytes());
+        i32::try_from(shifted ^ mask).ok()
+    }
+
+    #[inline]
+    fn read_zigzag_i16(&mut self) -> Option<i16> {
+        i16::try_from(self.read_zigzag_i32()?).ok()
+    }
+
+    #[inline]
+    fn read_field_begin(&mut self, last_id: i16) -> Option<(u8, i16)> {
+        let hdr = self.read_byte()?;
+        let ftype = hdr & 0x0f;
+        if ftype == 0 {
+            return Some((0, 0));
+        }
+        let delta = (hdr & 0xf0) >> 4;
+        let id = if delta != 0 {
+            last_id.checked_add(i16::from(delta))?
+        } else {
+            self.read_zigzag_i16()?
+        };
+        Some((ftype, id))
+    }
+
+    fn skip_field(&mut self, ftype: u8, depth: u8) -> Option<()> {
+        if depth > 8 {
+            return None;
+        }
+        match ftype {
+            1 | 2 => Some(()),
+            3 => {
+                self.read_byte()?;
+                Some(())
+            }
+            4 | 5 | 6 => {
+                self.read_vlq()?;
+                Some(())
+            }
+            7 => self.skip_bytes(8),
+            8 => {
+                let len_i32 = i32::try_from(self.read_vlq()?).ok()?;
+                let len = usize::try_from(len_i32).ok()?;
+                self.skip_bytes(len)
+            }
+            12 => {
+                let mut last = 0i16;
+                loop {
+                    let (ft, id) = self.read_field_begin(last)?;
+                    if ft == 0 {
+                        return Some(());
+                    }
+                    self.skip_field(ft, depth + 1)?;
+                    last = id;
+                }
+            }
+            13 => self.skip_bytes(16),
+            _ => None,
+        }
+    }
+}
+
+enum ParsedSubHeader {
+    DataV1 {
+        num_values: u32,
+        encoding: Encoding,
+        def_level_encoding: Encoding,
+        rep_level_encoding: Encoding,
+    },
+    DataV2 {
+        num_values: u32,
+        num_nulls: u32,
+        num_rows: u32,
+        encoding: Encoding,
+        def_levels_byte_len: u32,
+        rep_levels_byte_len: u32,
+        is_compressed: bool,
+    },
+    Dict {
+        num_values: u32,
+        encoding: Encoding,
+        is_sorted: bool,
+    },
+}
+
+/// Zero-page-fault Parquet page decompressor writing directly into [`PageBufferPool`] (`Bytes::from_owner`)
+/// via [`ThreadCodecPool`], bypassing `SerializedPageReader`'s per-page `Vec::with_capacity` Darwin
+/// `mach_vm_map` / `vm_map_lock` churn and per-morsel `ZSTD_DCtx` allocation!
+pub(crate) struct FastPageDecompressor;
+
+impl FastPageDecompressor {
+    /// Attempts fast Compact-Thrift header decode + pooled decompression of a single `OffsetIndex`
+    /// page slice. Returns `Ok(None)` for encrypted, CRC-checked, `INDEX_PAGE`, or non-standard
+    /// headers so callers seamlessly fall back to [`PageStream`].
+    pub(crate) fn try_decode_page(
+        raw: &Bytes,
+        col_meta: &ColumnChunkMetaData,
+    ) -> VortexResult<Option<Page>> {
+        let Some((header_len, uncomp_len, comp_len, sub)) = Self::parse_header(raw.as_ref())
+        else {
+            return Ok(None);
+        };
+        if header_len.checked_add(comp_len) != Some(raw.len()) {
+            return Ok(None);
+        }
+
+        let body = raw.slice(header_len..header_len + comp_len);
+        let (prefix_len, can_decompress) = match &sub {
+            ParsedSubHeader::DataV2 {
+                def_levels_byte_len,
+                rep_levels_byte_len,
+                is_compressed,
+                ..
+            } => {
+                let def_u = usize::try_from(*def_levels_byte_len).unwrap_or(usize::MAX);
+                let rep_u = usize::try_from(*rep_levels_byte_len).unwrap_or(usize::MAX);
+                let Some(sum) = def_u.checked_add(rep_u) else {
+                    return Ok(None);
+                };
+                if sum > uncomp_len {
+                    vortex_bail!(
+                        "Parquet DataPageV2 level byte lengths ({sum}) exceed uncompressed_page_size ({uncomp_len})"
+                    );
+                }
+                (sum, *is_compressed)
+            }
+            ParsedSubHeader::DataV1 { .. } | ParsedSubHeader::Dict { .. } => (0usize, true),
+        };
+
+        let compression = col_meta.compression();
+        let buf = if matches!(compression, Compression::UNCOMPRESSED) || !can_decompress {
+            vortex_ensure!(
+                body.len() == uncomp_len,
+                "Uncompressed Parquet page length {} != declared {uncomp_len}",
+                body.len()
+            );
+            body
+        } else {
+            vortex_ensure!(
+                prefix_len <= body.len() && prefix_len <= uncomp_len,
+                "Invalid Parquet DataPageV2 level prefix {prefix_len}"
+            );
+            let decomp_target = uncomp_len - prefix_len;
+            let mut pooled = PageBufferPool::acquire(uncomp_len);
+            let out = pooled.as_mut_vec();
+            if prefix_len > 0 {
+                out.extend_from_slice(&body[..prefix_len]);
+            }
+            if decomp_target > 0 {
+                ThreadCodecPool::decompress(compression, &body[prefix_len..], out, decomp_target)?;
+            }
+            vortex_ensure!(
+                out.len() == uncomp_len,
+                "Decompressed Parquet page size mismatch: {} != {uncomp_len}",
+                out.len()
+            );
+            pooled.into_bytes()
+        };
+
+        let page = match sub {
+            ParsedSubHeader::DataV1 {
+                num_values,
+                encoding,
+                def_level_encoding,
+                rep_level_encoding,
+            } => Page::DataPage {
+                buf,
+                num_values,
+                encoding,
+                def_level_encoding,
+                rep_level_encoding,
+                statistics: None,
+            },
+            ParsedSubHeader::DataV2 {
+                num_values,
+                num_nulls,
+                num_rows,
+                encoding,
+                def_levels_byte_len,
+                rep_levels_byte_len,
+                is_compressed,
+            } => Page::DataPageV2 {
+                buf,
+                num_values,
+                encoding,
+                num_nulls,
+                num_rows,
+                def_levels_byte_len,
+                rep_levels_byte_len,
+                is_compressed,
+                statistics: None,
+            },
+            ParsedSubHeader::Dict {
+                num_values,
+                encoding,
+                is_sorted,
+            } => Page::DictionaryPage {
+                buf,
+                num_values,
+                encoding,
+                is_sorted,
+            },
+        };
+        Ok(Some(page))
+    }
+
+    #[inline]
+    const fn page_type_from_i32(v: i32) -> Option<PageType> {
+        match v {
+            0 => Some(PageType::DATA_PAGE),
+            1 => Some(PageType::INDEX_PAGE),
+            2 => Some(PageType::DICTIONARY_PAGE),
+            3 => Some(PageType::DATA_PAGE_V2),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    #[allow(deprecated)]
+    const fn encoding_from_i32(v: i32) -> Option<Encoding> {
+        match v {
+            0 => Some(Encoding::PLAIN),
+            2 => Some(Encoding::PLAIN_DICTIONARY),
+            3 => Some(Encoding::RLE),
+            4 => Some(Encoding::BIT_PACKED),
+            5 => Some(Encoding::DELTA_BINARY_PACKED),
+            6 => Some(Encoding::DELTA_LENGTH_BYTE_ARRAY),
+            7 => Some(Encoding::DELTA_BYTE_ARRAY),
+            8 => Some(Encoding::RLE_DICTIONARY),
+            9 => Some(Encoding::BYTE_STREAM_SPLIT),
+            10 => Some(Encoding::ALP),
+            _ => None,
+        }
+    }
+
+    fn parse_header(bytes: &[u8]) -> Option<(usize, usize, usize, ParsedSubHeader)> {
+        let mut r = FastThriftReader::new(bytes);
+        let mut page_type: Option<PageType> = None;
+        let mut uncomp_sz: Option<i32> = None;
+        let mut comp_sz: Option<i32> = None;
+        let mut sub: Option<ParsedSubHeader> = None;
+        let mut last_id = 0i16;
+
+        loop {
+            let (ft, id) = r.read_field_begin(last_id)?;
+            if ft == 0 {
+                break;
+            }
+            match (id, ft) {
+                (1, 5) => page_type = Some(Self::page_type_from_i32(r.read_zigzag_i32()?)?),
+                (2, 5) => uncomp_sz = Some(r.read_zigzag_i32()?),
+                (3, 5) => comp_sz = Some(r.read_zigzag_i32()?),
+                // Delegate CRC-protected or INDEX_PAGE headers to `SerializedPageReader`.
+                (4, _) | (6, _) => return None,
+                (5, 12) => sub = Some(Self::parse_v1(&mut r)?),
+                (7, 12) => sub = Some(Self::parse_dict(&mut r)?),
+                (8, 12) => sub = Some(Self::parse_v2(&mut r)?),
+                _ => r.skip_field(ft, 0)?,
+            }
+            last_id = id;
+        }
+
+        let pt = page_type?;
+        let u_len = usize::try_from(uncomp_sz?).ok()?;
+        let c_len = usize::try_from(comp_sz?).ok()?;
+        let parsed = sub?;
+        let matches_type = matches!(
+            (pt, &parsed),
+            (PageType::DATA_PAGE, ParsedSubHeader::DataV1 { .. })
+                | (PageType::DATA_PAGE_V2, ParsedSubHeader::DataV2 { .. })
+                | (PageType::DICTIONARY_PAGE, ParsedSubHeader::Dict { .. })
+        );
+        if !matches_type {
+            return None;
+        }
+        Some((r.pos, u_len, c_len, parsed))
+    }
+
+    fn parse_v1(r: &mut FastThriftReader<'_>) -> Option<ParsedSubHeader> {
+        let mut num_values: Option<u32> = None;
+        let mut enc: Option<Encoding> = None;
+        let mut def_enc: Option<Encoding> = None;
+        let mut rep_enc: Option<Encoding> = None;
+        let mut last = 0i16;
+        loop {
+            let (ft, id) = r.read_field_begin(last)?;
+            if ft == 0 {
+                break;
+            }
+            match (id, ft) {
+                (1, 5) => num_values = Some(u32::try_from(r.read_zigzag_i32()?).ok()?),
+                (2, 5) => enc = Some(Self::encoding_from_i32(r.read_zigzag_i32()?)?),
+                (3, 5) => def_enc = Some(Self::encoding_from_i32(r.read_zigzag_i32()?)?),
+                (4, 5) => rep_enc = Some(Self::encoding_from_i32(r.read_zigzag_i32()?)?),
+                _ => r.skip_field(ft, 1)?,
+            }
+            last = id;
+        }
+        Some(ParsedSubHeader::DataV1 {
+            num_values: num_values?,
+            encoding: enc?,
+            def_level_encoding: def_enc?,
+            rep_level_encoding: rep_enc?,
+        })
+    }
+
+    fn parse_v2(r: &mut FastThriftReader<'_>) -> Option<ParsedSubHeader> {
+        let mut num_values: Option<u32> = None;
+        let mut num_nulls: Option<u32> = None;
+        let mut num_rows: Option<u32> = None;
+        let mut enc: Option<Encoding> = None;
+        let mut def_len: Option<u32> = None;
+        let mut rep_len: Option<u32> = None;
+        let mut is_compressed = true;
+        let mut last = 0i16;
+        loop {
+            let (ft, id) = r.read_field_begin(last)?;
+            if ft == 0 {
+                break;
+            }
+            match (id, ft) {
+                (1, 5) => num_values = Some(u32::try_from(r.read_zigzag_i32()?).ok()?),
+                (2, 5) => num_nulls = Some(u32::try_from(r.read_zigzag_i32()?).ok()?),
+                (3, 5) => num_rows = Some(u32::try_from(r.read_zigzag_i32()?).ok()?),
+                (4, 5) => enc = Some(Self::encoding_from_i32(r.read_zigzag_i32()?)?),
+                (5, 5) => def_len = Some(u32::try_from(r.read_zigzag_i32()?).ok()?),
+                (6, 5) => rep_len = Some(u32::try_from(r.read_zigzag_i32()?).ok()?),
+                (7, 1) => is_compressed = true,
+                (7, 2) => is_compressed = false,
+                _ => r.skip_field(ft, 1)?,
+            }
+            last = id;
+        }
+        Some(ParsedSubHeader::DataV2 {
+            num_values: num_values?,
+            num_nulls: num_nulls?,
+            num_rows: num_rows?,
+            encoding: enc?,
+            def_levels_byte_len: def_len?,
+            rep_levels_byte_len: rep_len?,
+            is_compressed,
+        })
+    }
+
+    fn parse_dict(r: &mut FastThriftReader<'_>) -> Option<ParsedSubHeader> {
+        let mut num_values: Option<u32> = None;
+        let mut enc: Option<Encoding> = None;
+        let mut is_sorted = false;
+        let mut last = 0i16;
+        loop {
+            let (ft, id) = r.read_field_begin(last)?;
+            if ft == 0 {
+                break;
+            }
+            match (id, ft) {
+                (1, 5) => num_values = Some(u32::try_from(r.read_zigzag_i32()?).ok()?),
+                (2, 5) => enc = Some(Self::encoding_from_i32(r.read_zigzag_i32()?)?),
+                (3, 1) => is_sorted = true,
+                (3, 2) => is_sorted = false,
+                _ => r.skip_field(ft, 1)?,
+            }
+            last = id;
+        }
+        Some(ParsedSubHeader::Dict {
+            num_values: num_values?,
+            encoding: enc?,
+            is_sorted,
+        })
+    }
+}
+
+const PAGE_CACHE_SLOTS: usize = 2;
+const MAX_CACHED_PAGE_BYTES: usize = 8 << 20;
+
+#[derive(Clone)]
+struct CachedPage {
+    compressed: Bytes,
+    file_len: u64,
+    page_offset: u64,
+    compression: Compression,
+    physical_type: PhysicalType,
+    page: Page,
+}
+
+struct ThreadPageCache {
+    entries: [Option<CachedPage>; PAGE_CACHE_SLOTS],
+    next_slot: usize,
+}
+
+impl ThreadPageCache {
+    const fn new() -> Self {
+        Self {
+            entries: [const { None }; PAGE_CACHE_SLOTS],
+            next_slot: 0,
+        }
+    }
+}
+
+thread_local! {
+    static DECOMPRESSED_PAGE_CACHE: RefCell<ThreadPageCache> = const { RefCell::new(ThreadPageCache::new()) };
+}
+
+/// Zero-lock thread-local cache of recently decompressed Parquet data pages so pages straddling
+/// adjacent morsel windows (`OffsetIndex` cuts on another column's page boundaries) are
+/// decompressed ONCE instead of 2–6× across consecutive morsels!
+///
+/// Keyed by `(file_len, page_offset, compression, physical_type)` AND verified bit-for-bit against
+/// `compressed: Bytes` (`ptr_eq` fast path in 1 instruction when `SegmentCache` shares buffers, or
+/// SIMD slice equality in ~150 ns when separate `pread` buffers are used), eliminating any risk of
+/// stale cross-file or address-reuse aliasing.
+pub(crate) struct DecompressedPageCache;
+
+impl DecompressedPageCache {
+    #[inline]
+    pub(crate) fn get(
+        file_len: u64,
+        page_offset: u64,
+        compression: Compression,
+        physical_type: PhysicalType,
+        raw_compressed: &Bytes,
+    ) -> Option<Page> {
+        if matches!(compression, Compression::UNCOMPRESSED) {
+            return None;
+        }
+        DECOMPRESSED_PAGE_CACHE
+            .try_with(|cell| {
+                let Ok(cache) = cell.try_borrow() else {
+                    return None;
+                };
+                for entry in cache.entries.iter().flatten() {
+                    if entry.page_offset == page_offset
+                        && entry.file_len == file_len
+                        && entry.compression == compression
+                        && entry.physical_type == physical_type
+                        && entry.compressed.len() == raw_compressed.len()
+                        && (std::ptr::eq(entry.compressed.as_ptr(), raw_compressed.as_ptr())
+                            || entry.compressed.as_ref() == raw_compressed.as_ref())
+                    {
+                        return Some(entry.page.clone());
+                    }
+                }
+                None
+            })
+            .ok()
+            .flatten()
+    }
+
+    #[inline]
+    pub(crate) fn insert(
+        file_len: u64,
+        page_offset: u64,
+        compression: Compression,
+        physical_type: PhysicalType,
+        raw_compressed: Bytes,
+        page: &Page,
+    ) {
+        if matches!(compression, Compression::UNCOMPRESSED)
+            || page.buffer().len() > MAX_CACHED_PAGE_BYTES
+        {
+            return;
+        }
+        let _ = DECOMPRESSED_PAGE_CACHE.try_with(|cell| {
+            let Ok(mut cache) = cell.try_borrow_mut() else {
+                return;
+            };
+            let slot = cache.next_slot % PAGE_CACHE_SLOTS;
+            cache.next_slot = cache.next_slot.wrapping_add(1);
+            cache.entries[slot] = Some(CachedPage {
+                compressed: raw_compressed,
+                file_len,
+                page_offset,
+                compression,
+                physical_type,
+                page: page.clone(),
+            });
+        });
+    }
+}

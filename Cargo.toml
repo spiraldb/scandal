@@ -1,0 +1,94 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/scandal",
+    "crates/scandal-bench",
+]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+# Pinned Vortex crates (rev abf3b3aaf7e5978f3d8700039669816aadf6632a, default-features = false to avoid wasm-bindgen)
+# Note: vortex-dtype and vortex-scalar live inside vortex_array::{dtype, scalar} at this rev.
+vortex-array = { git = "https://github.com/vortex-data/vortex", rev = "abf3b3aaf7e5978f3d8700039669816aadf6632a", default-features = false }
+vortex-arrow = { git = "https://github.com/vortex-data/vortex", rev = "abf3b3aaf7e5978f3d8700039669816aadf6632a", default-features = false }
+vortex-buffer = { git = "https://github.com/vortex-data/vortex", rev = "abf3b3aaf7e5978f3d8700039669816aadf6632a", default-features = false }
+vortex-error = { git = "https://github.com/vortex-data/vortex", rev = "abf3b3aaf7e5978f3d8700039669816aadf6632a", default-features = false }
+vortex-expr = { git = "https://github.com/vortex-data/vortex", rev = "abf3b3aaf7e5978f3d8700039669816aadf6632a", default-features = false }
+vortex-file = { git = "https://github.com/vortex-data/vortex", rev = "abf3b3aaf7e5978f3d8700039669816aadf6632a", default-features = false }
+vortex-functions = { git = "https://github.com/vortex-data/vortex", rev = "abf3b3aaf7e5978f3d8700039669816aadf6632a", default-features = false }
+vortex-io = { git = "https://github.com/vortex-data/vortex", rev = "abf3b3aaf7e5978f3d8700039669816aadf6632a", default-features = false }
+vortex-layout = { git = "https://github.com/vortex-data/vortex", rev = "abf3b3aaf7e5978f3d8700039669816aadf6632a", default-features = false }
+vortex-mask = { git = "https://github.com/vortex-data/vortex", rev = "abf3b3aaf7e5978f3d8700039669816aadf6632a", default-features = false }
+vortex-parquet-variant = { git = "https://github.com/vortex-data/vortex", rev = "abf3b3aaf7e5978f3d8700039669816aadf6632a", default-features = false }
+vortex-scan = { git = "https://github.com/vortex-data/vortex", rev = "abf3b3aaf7e5978f3d8700039669816aadf6632a", default-features = false }
+vortex-session = { git = "https://github.com/vortex-data/vortex", rev = "abf3b3aaf7e5978f3d8700039669816aadf6632a", default-features = false }
+vortex-temporal = { git = "https://github.com/vortex-data/vortex", rev = "abf3b3aaf7e5978f3d8700039669816aadf6632a", default-features = false }
+vortex-utils = { git = "https://github.com/vortex-data/vortex", rev = "abf3b3aaf7e5978f3d8700039669816aadf6632a", default-features = false }
+vortex-uuid = { git = "https://github.com/vortex-data/vortex", rev = "abf3b3aaf7e5978f3d8700039669816aadf6632a", default-features = false }
+
+# Arrow & Parquet 60.2
+arrow-array = "60.2"
+arrow-buffer = "60.2"
+arrow-cast = "60.2"
+arrow-data = "60.2"
+arrow-ord = "60.2"
+arrow-row = "60.2"
+arrow-schema = "60.2"
+arrow-select = "60.2"
+parquet = { version = "60.2", default-features = false, features = ["arrow", "snap", "brotli", "flate2-zlib-rs", "lz4", "zstd", "base64", "simdutf8"] }
+
+# Storage & Async
+object_store = { version = "0.14.2", default-features = false }
+futures = { version = "0.3.31", default-features = false, features = ["alloc"] }
+tokio = { version = "1.52", default-features = false, features = ["sync", "rt"] }
+bytes = "1.11.1"
+
+# Sync & Concurrency
+parking_lot = "0.12.5"
+arc-swap = "1.9"
+loom = "0.7.3"
+
+# Data Structures & Hashing
+roaring = "0.11.4"
+memchr = "2.8"
+flatbuffers = "25.2.10"
+smallvec = "1.15.2"
+hashbrown = "0.17.1"
+rustc-hash = "2.1.1"
+
+# Benchmarking & Testing
+divan = "0.1.21"
+tempfile = "3"
+
+# Internal
+scandal = { path = "crates/scandal" }
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+
+[profile.bench]
+inherits = "release"
+
+[profile.samply]
+inherits = "release"
+codegen-units = 1
+debug = "full"
+lto = false
+
+[profile.bench_assert]
+inherits = "bench"
+debug-assertions = true
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+clone_on_ref_ptr = "deny"
+redundant_clone = "deny"
+cast_possible_truncation = "deny"
+tests_outside_test_module = "deny"

@@ -1,0 +1,325 @@
+//! Epoch-checked waker registration (`Waiter` and `WaitQueue`) with lock-free zero-waiter fast path.
+
+#[cfg(feature = "loom")]
+use loom::sync::Arc;
+#[cfg(feature = "loom")]
+use loom::sync::Mutex;
+#[cfg(feature = "loom")]
+use loom::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
+
+#[cfg(not(feature = "loom"))]
+use parking_lot::Mutex;
+#[cfg(not(feature = "loom"))]
+use std::sync::Arc;
+#[cfg(not(feature = "loom"))]
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
+
+use std::fmt;
+use std::task::Waker;
+
+/// Shared epoch-stamped waker list backing one or more [`Waiter`] handles.
+///
+/// Maintains a `SeqCst` `waiters_len` counter so [`WaitQueue::notify_all`] and [`WaitQueue::notify_one`]
+/// advance `epoch` and return immediately **without locking** whenever zero waiters are parked —
+/// eliminating global mutex contention across 16 workers on hot paths like `SegmentPermit::drop`!
+pub struct WaitQueue {
+    inner: Arc<WaitQueueInner>,
+}
+
+#[repr(align(128))]
+struct WaitQueueInner {
+    epoch: AtomicU64,
+    waiters_len: AtomicUsize,
+    wakers: Mutex<Vec<Waker>>,
+}
+
+impl fmt::Debug for WaitQueue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WaitQueue")
+            .field("epoch", &self.epoch())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for WaitQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Clone for WaitQueue {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl WaitQueue {
+    /// Creates a new `WaitQueue` starting at epoch `0`.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(WaitQueueInner {
+                epoch: AtomicU64::new(0),
+                waiters_len: AtomicUsize::new(0),
+                wakers: Mutex::new(Vec::new()),
+            }),
+        }
+    }
+
+    /// Reads the current monotonic epoch.
+    #[must_use]
+    pub fn epoch(&self) -> u64 {
+        self.inner.epoch.load(Ordering::Acquire)
+    }
+
+    /// Snapshots the current epoch into an epoch-checked [`Waiter`].
+    #[must_use]
+    pub fn waiter(&self) -> Waiter {
+        let observed_epoch = self.inner.epoch.load(Ordering::Acquire);
+        Waiter {
+            inner: Arc::clone(&self.inner),
+            observed_epoch,
+        }
+    }
+
+    /// Constructs a [`Waiter`] bound to a previously observed epoch.
+    #[must_use]
+    pub fn waiter_at(&self, observed_epoch: u64) -> Waiter {
+        Self::clone(self).waiter_with_epoch(observed_epoch)
+    }
+
+    fn waiter_with_epoch(self, observed_epoch: u64) -> Waiter {
+        Waiter {
+            inner: self.inner,
+            observed_epoch,
+        }
+    }
+
+    /// Advances the epoch (`SeqCst`) and wakes every registered waker outside the internal lock.
+    ///
+    /// Lock-free fast path: if `waiters_len == 0` after the `SeqCst` epoch bump, returns immediately
+    /// without touching `wakers.lock()`! Store-load `SeqCst` ordering against `Waiter::register`
+    /// (`waiters_len.fetch_add(1, SeqCst)` -> `epoch.load(SeqCst)`) guarantees zero lost wakeups.
+    pub fn notify_all(&self) -> u64 {
+        let prev = self.inner.epoch.fetch_add(1, Ordering::AcqRel);
+        let next_epoch = prev.wrapping_add(1);
+        fence(Ordering::SeqCst);
+        if self.inner.waiters_len.load(Ordering::Acquire) == 0 {
+            return next_epoch;
+        }
+
+        let drained = {
+            let mut guard = self.lock_wakers();
+            self.inner.waiters_len.store(0, Ordering::Release);
+            std::mem::take(&mut *guard)
+        };
+        for waker in drained {
+            waker.wake();
+        }
+        next_epoch
+    }
+
+    /// Advances the epoch (`SeqCst` fence) and wakes at most one registered waker outside the internal lock.
+    pub fn notify_one(&self) -> u64 {
+        let prev = self.inner.epoch.fetch_add(1, Ordering::AcqRel);
+        let next_epoch = prev.wrapping_add(1);
+        fence(Ordering::SeqCst);
+        if self.inner.waiters_len.load(Ordering::Acquire) == 0 {
+            return next_epoch;
+        }
+
+        let one = {
+            let mut guard = self.lock_wakers();
+            let popped = guard.pop();
+            self.inner.waiters_len.store(guard.len(), Ordering::Release);
+            popped
+        };
+        if let Some(waker) = one {
+            waker.wake();
+        }
+        next_epoch
+    }
+
+    #[cfg(feature = "loom")]
+    fn lock_wakers(&self) -> loom::sync::MutexGuard<'_, Vec<Waker>> {
+        self.inner
+            .wakers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[cfg(not(feature = "loom"))]
+    fn lock_wakers(&self) -> parking_lot::MutexGuard<'_, Vec<Waker>> {
+        self.inner.wakers.lock()
+    }
+}
+
+/// Epoch-checked wakeup token returned with `Progress::Blocked(Waiter)`.
+pub struct Waiter {
+    inner: Arc<WaitQueueInner>,
+    observed_epoch: u64,
+}
+
+impl fmt::Debug for Waiter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Waiter")
+            .field("observed_epoch", &self.observed_epoch)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Clone for Waiter {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            observed_epoch: self.observed_epoch,
+        }
+    }
+}
+
+impl Waiter {
+    /// Creates an immediately-ready `Waiter` whose state has already advanced.
+    #[must_use]
+    pub fn ready() -> Self {
+        let queue = WaitQueue::new();
+        let waiter = queue.waiter();
+        let _ = queue.notify_all();
+        waiter
+    }
+
+    /// Returns the epoch captured when this `Waiter` was created.
+    #[must_use]
+    pub fn observed_epoch(&self) -> u64 {
+        self.observed_epoch
+    }
+
+    /// Returns `true` without locking if the underlying epoch has already advanced.
+    #[must_use]
+    pub fn has_advanced(&self) -> bool {
+        self.inner.epoch.load(Ordering::Acquire) != self.observed_epoch
+    }
+
+    /// Registers `waker` to be notified on the next state transition.
+    ///
+    /// Returns `true` immediately (without parking `waker`) if the underlying state has already
+    /// advanced since this `Waiter` was created.
+    pub fn register(&self, waker: Waker) -> bool {
+        if self.inner.epoch.load(Ordering::Acquire) != self.observed_epoch {
+            return true;
+        }
+
+        #[cfg(feature = "loom")]
+        let mut guard = self
+            .inner
+            .wakers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(not(feature = "loom"))]
+        let mut guard = self.inner.wakers.lock();
+
+        let mut pushed = false;
+        if !guard.iter().any(|existing| existing.will_wake(&waker)) {
+            guard.push(waker);
+            pushed = true;
+        }
+        self.inner.waiters_len.store(guard.len(), Ordering::Release);
+
+        // Dekker SeqCst store-load fence: guarantees either `notify_*` sees `waiters_len >= 1`
+        // OR we see `epoch != observed_epoch` here!
+        fence(Ordering::SeqCst);
+
+        if self.inner.epoch.load(Ordering::Acquire) != self.observed_epoch {
+            if pushed {
+                let _ = guard.pop();
+                self.inner.waiters_len.store(guard.len(), Ordering::Release);
+            }
+            return true;
+        }
+
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering as StdOrdering};
+    use std::task::{RawWaker, RawWakerVTable, Waker};
+
+    use super::WaitQueue;
+
+    struct CounterWaker;
+
+    impl CounterWaker {
+        fn build(counter: &std::sync::Arc<AtomicUsize>) -> Waker {
+            let raw = std::sync::Arc::into_raw(std::sync::Arc::clone(counter)).cast::<()>();
+            // SAFETY: VTable upholds `RawWaker` clone/wake/drop contracts over `Arc<AtomicUsize>`.
+            unsafe { Waker::from_raw(RawWaker::new(raw, &Self::VTABLE)) }
+        }
+
+        const VTABLE: RawWakerVTable = RawWakerVTable::new(
+            |ptr| {
+                let arc = unsafe { std::sync::Arc::from_raw(ptr.cast::<AtomicUsize>()) };
+                let cloned = std::sync::Arc::clone(&arc);
+                std::mem::forget(arc);
+                RawWaker::new(std::sync::Arc::into_raw(cloned).cast::<()>(), &Self::VTABLE)
+            },
+            |ptr| {
+                let arc = unsafe { std::sync::Arc::from_raw(ptr.cast::<AtomicUsize>()) };
+                arc.fetch_add(1, StdOrdering::SeqCst);
+            },
+            |ptr| {
+                let arc = unsafe { std::sync::Arc::from_raw(ptr.cast::<AtomicUsize>()) };
+                arc.fetch_add(1, StdOrdering::SeqCst);
+                std::mem::forget(arc);
+            },
+            |ptr| {
+                let _ = unsafe { std::sync::Arc::from_raw(ptr.cast::<AtomicUsize>()) };
+            },
+        );
+    }
+
+    #[test]
+    #[cfg(not(feature = "loom"))]
+    fn register_detects_pre_advanced_epoch_and_wakes_parked() {
+        let queue = WaitQueue::new();
+        let stale = queue.waiter();
+        let _ = queue.notify_all();
+
+        let wakes = std::sync::Arc::new(AtomicUsize::new(0));
+        assert!(stale.register(CounterWaker::build(&wakes)));
+        assert_eq!(wakes.load(StdOrdering::SeqCst), 0);
+
+        let live = queue.waiter();
+        assert!(!live.register(CounterWaker::build(&wakes)));
+        let _ = queue.notify_all();
+        assert_eq!(wakes.load(StdOrdering::SeqCst), 1);
+    }
+
+    #[test]
+    #[cfg(feature = "loom")]
+    fn loom_waiter_never_misses_concurrent_notify() {
+        loom::model(|| {
+            let queue = WaitQueue::new();
+            let waiter = queue.waiter();
+            let q_notifier = queue.clone();
+
+            let wakes = std::sync::Arc::new(AtomicUsize::new(0));
+            let waker = CounterWaker::build(&wakes);
+
+            let notifier = loom::thread::spawn(move || {
+                q_notifier.notify_all();
+            });
+
+            let already_advanced = waiter.register(waker);
+            let _ = notifier.join();
+
+            let woke_count = wakes.load(StdOrdering::SeqCst);
+            assert!(
+                already_advanced || woke_count == 1,
+                "lost wakeup: already_advanced={already_advanced}, woke_count={woke_count}"
+            );
+        });
+    }
+}

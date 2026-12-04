@@ -1,0 +1,18 @@
+//! Owned hardened sans-IO I/O scheduler, swap-buffer session, RAII scope, and $O(1)$ `ReadBatch`.
+
+pub mod object;
+pub mod read_batch;
+pub mod scheduler;
+pub mod scope;
+pub mod session;
+pub mod types;
+
+pub use object::{ObjectId, ObjectIdentity, ObjectSpec};
+pub use read_batch::{BatchSlotId, ReadBatch, ReadBatchBuilder, ReadBatchStep};
+pub use scheduler::IoScheduler;
+pub use scope::{IoScope, ScopeId};
+pub use session::{IoSession, SessionId};
+pub use types::{
+    ByteRead, CoalesceConfig, Completion, IoIntent, IoLimits, IoRequest, IoRequestId, PhysicalRead,
+    PhysicalReadId, Priority, ReadResult, ReadTarget,
+};

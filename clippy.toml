@@ -1,0 +1,11 @@
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "Use hashbrown::HashMap or rustc_hash::FxHashMap" },
+    { path = "std::collections::HashSet", reason = "Use hashbrown::HashSet or rustc_hash::FxHashSet" },
+    { path = "std::sync::Mutex", reason = "Use parking_lot::Mutex" },
+    { path = "std::sync::RwLock", reason = "Use parking_lot::RwLock" },
+]
+
+disallowed-methods = [
+    { path = "std::result::Result::and", reason = "Use and_then to avoid eager evaluation" },
+    { path = "std::thread::available_parallelism", reason = "Pass explicit concurrency into sans-IO drivers" },
+]

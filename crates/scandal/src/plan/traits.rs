@@ -1,0 +1,407 @@
+//! The 6 plain dyn-compatible plug-in traits and plan-facing descriptor types.
+
+use std::fmt;
+use std::ops::Range;
+use std::sync::Arc;
+
+use futures::future::BoxFuture;
+use vortex_array::dtype::DType;
+use vortex_array::scalar::Scalar;
+use vortex_array::ArrayRef;
+use vortex_array::buffer::BufferHandle;
+use vortex_error::VortexResult;
+
+pub use crate::io::IoRequest;
+use crate::io::{IoScheduler, IoScope, IoSession, ReadTarget};
+pub use crate::kernel::{RowSet, SortOrder};
+use crate::morsel::{CanonicalSlots, ColumnCache};
+use crate::plan::{Plan, RowSpace};
+
+/// Identifier for shared dictionary values across morsels.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ShareId(pub u64);
+
+/// Column / field ordinal within a `FieldTable`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct FieldId(pub usize);
+
+/// Seek granularity supported by a `LeafNode`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SeekGranularity {
+    Row,
+    RowGroup,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ColMaskInner {
+    All,
+    Indices(Vec<FieldId>),
+}
+
+/// Plan-facing column projection mask (sorted, deduplicated indices).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ColMask(ColMaskInner);
+
+impl ColMask {
+    /// Selects all columns.
+    #[must_use]
+    pub fn all() -> Self {
+        Self(ColMaskInner::All)
+    }
+
+    /// Creates a sorted, deduplicated `ColMask` from `ids`.
+    #[must_use]
+    pub fn from_indices(mut ids: Vec<FieldId>) -> Self {
+        ids.sort_unstable();
+        ids.dedup();
+        Self(ColMaskInner::Indices(ids))
+    }
+
+    /// Returns `true` if all columns are selected.
+    #[must_use]
+    pub fn is_all(&self) -> bool {
+        matches!(self.0, ColMaskInner::All)
+    }
+
+    /// Returns the sorted, deduplicated field indices if not `All`.
+    #[must_use]
+    pub fn indices(&self) -> Option<&[FieldId]> {
+        match &self.0 {
+            ColMaskInner::All => None,
+            ColMaskInner::Indices(ids) => Some(ids),
+        }
+    }
+
+    /// Returns `true` if the given field is included in this mask.
+    #[must_use]
+    pub fn contains(&self, id: FieldId) -> bool {
+        match &self.0 {
+            ColMaskInner::All => true,
+            ColMaskInner::Indices(ids) => ids.binary_search(&id).is_ok(),
+        }
+    }
+}
+
+/// Plan-facing I/O context passed to async plug-in methods.
+#[derive(Debug)]
+pub struct IoCx<'a> {
+    scheduler: &'a Arc<IoScheduler>,
+    session: &'a mut IoSession,
+    scope: Option<&'a IoScope>,
+}
+
+impl<'a> IoCx<'a> {
+    /// Creates a new `IoCx`.
+    #[must_use]
+    pub fn new(
+        scheduler: &'a Arc<IoScheduler>,
+        session: &'a mut IoSession,
+        scope: Option<&'a IoScope>,
+    ) -> Self {
+        Self {
+            scheduler,
+            session,
+            scope,
+        }
+    }
+
+    /// Returns the `IoScheduler`.
+    #[must_use]
+    pub fn scheduler(&self) -> &Arc<IoScheduler> {
+        self.scheduler
+    }
+
+    /// Returns a mutable reference to the worker's `IoSession`.
+    pub fn session_mut(&mut self) -> &mut IoSession {
+        self.session
+    }
+
+    /// Returns the optional `IoScope`.
+    #[must_use]
+    pub fn scope(&self) -> Option<&IoScope> {
+        self.scope
+    }
+}
+
+/// Plan-facing read buffers passed to `LeafNode::decode` and `LeafNode::probe_sorted`.
+#[derive(Clone, Debug, Default)]
+pub struct ReadBuffers {
+    entries: Vec<(ReadTarget, BufferHandle)>,
+}
+
+impl ReadBuffers {
+    /// Creates an empty `ReadBuffers` handle.
+    #[must_use]
+    pub fn empty() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    /// Creates `ReadBuffers` from `(ReadTarget, BufferHandle)` entries.
+    #[must_use]
+    pub fn from_entries(entries: Vec<(ReadTarget, BufferHandle)>) -> Self {
+        Self { entries }
+    }
+
+    /// Consumes `ReadBuffers` into its `(ReadTarget, BufferHandle)` entries.
+    #[must_use]
+    pub fn into_entries(self) -> Vec<(ReadTarget, BufferHandle)> {
+        self.entries
+    }
+
+    /// Looks up a buffer by `ReadTarget`.
+    #[must_use]
+    pub fn get(&self, target: &ReadTarget) -> Option<&BufferHandle> {
+        self.entries
+            .iter()
+            .find(|(t, _)| t == target)
+            .map(|(_, b)| b)
+    }
+
+    /// Returns the buffer at `idx`.
+    #[must_use]
+    pub fn get_index(&self, idx: usize) -> Option<&BufferHandle> {
+        self.entries.get(idx).map(|(_, b)| b)
+    }
+
+    /// Returns the number of buffers.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` if there are no buffers.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// Plan-facing evaluation context passed to `LeafNode::decode`.
+#[derive(Debug)]
+pub struct EvalCx<'a> {
+    canonical_slots: &'a CanonicalSlots,
+    col_cache: &'a mut ColumnCache,
+}
+
+impl<'a> EvalCx<'a> {
+    /// Creates a new `EvalCx` with shared `CanonicalSlots` and morsel-local `ColumnCache`.
+    #[must_use]
+    pub fn new(canonical_slots: &'a CanonicalSlots, col_cache: &'a mut ColumnCache) -> Self {
+        Self {
+            canonical_slots,
+            col_cache,
+        }
+    }
+
+    /// Returns the shared `CanonicalSlots`.
+    #[must_use]
+    pub fn canonical_slots(&self) -> &CanonicalSlots {
+        self.canonical_slots
+    }
+
+    /// Returns the morsel-local `ColumnCache`.
+    #[must_use]
+    pub fn col_cache(&self) -> &ColumnCache {
+        self.col_cache
+    }
+
+    /// Returns a mutable reference to the morsel-local `ColumnCache`.
+    pub fn col_cache_mut(&mut self) -> &mut ColumnCache {
+        self.col_cache
+    }
+}
+
+/// Borrowed sorted key slice for `LeafNode::probe_sorted`.
+#[derive(Copy, Clone, Debug)]
+pub struct KeySlice<'a> {
+    pub data: &'a [u8],
+    pub len: usize,
+}
+
+/// Zone row-range boundaries for `ZoneSource`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ZoneBounds {
+    /// Fixed-width zones (e.g. Vortex `ZonedLayout`), avoiding O(Z) allocation.
+    Fixed { zone_len: u64, row_count: u64 },
+    /// Ragged per-zone row ranges (e.g. Parquet `ColumnIndex` page spans).
+    Ragged(Arc<[Range<u64>]>),
+}
+
+impl ZoneBounds {
+    /// Returns the number of zones.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Fixed { zone_len, row_count } => {
+                if *zone_len == 0 || *row_count == 0 {
+                    0
+                } else {
+                    usize::try_from(row_count.div_ceil(*zone_len)).unwrap_or(usize::MAX)
+                }
+            }
+            Self::Ragged(zones) => zones.len(),
+        }
+    }
+
+    /// Returns `true` if there are no zones.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns the row range `[start..end)` for zone `idx`, if in bounds.
+    #[must_use]
+    pub fn range(&self, idx: usize) -> Option<Range<u64>> {
+        match self {
+            Self::Fixed { zone_len, row_count } => {
+                if *zone_len == 0 {
+                    return None;
+                }
+                let start = u64::try_from(idx).ok()?.checked_mul(*zone_len)?;
+                if start >= *row_count {
+                    return None;
+                }
+                let end = start.saturating_add(*zone_len).min(*row_count);
+                Some(start..end)
+            }
+            Self::Ragged(zones) => zones.get(idx).cloned(),
+        }
+    }
+}
+
+/// Boolean mask over zones in a `ZoneSource`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZoneMask {
+    pub live: Vec<bool>,
+}
+
+/// Statistic operation for `StatExpr`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum StatOp {
+    Min,
+    Max,
+    NullCount,
+    RowCount,
+}
+
+/// Statistic expression evaluated against a `ZoneSource`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct StatExpr {
+    pub column: FieldId,
+    pub op: StatOp,
+}
+
+/// Aggregate operation for `AggSpec`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum AggOp {
+    Count,
+    Sum,
+    Min,
+    Max,
+}
+
+/// Aggregate specification evaluated against a `ZoneSource`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct AggSpec {
+    pub column: Option<FieldId>,
+    pub op: AggOp,
+}
+
+/// Summary query passed to `LazyNode::summarize`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SummaryQuery {
+    _private: (),
+}
+
+/// Summary result returned by `LazyNode::summarize` or `ZoneSource::eval_aggregate`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Summary {
+    Fallback,
+    ExactCount(u64),
+    Scalar(Scalar),
+}
+
+// --- The ONLY 6 traits in the entire engine (strictly at format/storage plug-in seams) ---
+
+pub trait LeafNode: Send + Sync + fmt::Debug + 'static {
+    fn row_count(&self) -> u64;
+    fn dtype(&self) -> &DType;
+    fn seekable_granularity(&self) -> SeekGranularity {
+        SeekGranularity::Row
+    }
+    fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>);
+    fn decode(
+        &self,
+        rows: &RowSet,
+        bufs: &ReadBuffers,
+        cx: &mut EvalCx<'_>,
+    ) -> VortexResult<ArrayRef>;
+    /// Optional compressed/sorted key probe returning surviving row ordinals within this leaf.
+    fn probe_sorted(
+        &self,
+        _keys: &KeySlice<'_>,
+        _order: &SortOrder,
+        _bufs: &ReadBuffers,
+    ) -> Option<VortexResult<RowSet>> {
+        None
+    }
+}
+
+pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
+    fn row_count(&self) -> u64;
+    fn row_space(&self) -> RowSpace {
+        RowSpace::Dense
+    }
+    fn dtype(&self) -> &DType;
+    fn summarize(&self, _query: &SummaryQuery) -> Summary {
+        Summary::Fallback
+    }
+    fn expand(&self, cols: &ColMask, io: &mut IoCx<'_>) -> BoxFuture<'_, VortexResult<Arc<Plan>>>;
+}
+
+pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
+    /// Supports both fixed Vortex `zone_len` and ragged Parquet `ColumnIndex` page spans.
+    fn zone_bounds(&self) -> ZoneBounds;
+    fn eval_stat_expr(
+        &self,
+        expr: &StatExpr,
+        io: &mut IoCx<'_>,
+    ) -> BoxFuture<'_, VortexResult<ZoneMask>>;
+    fn eval_aggregate(
+        &self,
+        agg: &AggSpec,
+        live_zones: &ZoneMask,
+        io: &mut IoCx<'_>,
+    ) -> BoxFuture<'_, VortexResult<Vec<Summary>>>;
+}
+
+pub trait FieldTable: Send + Sync + fmt::Debug + 'static {
+    fn dtype(&self) -> &DType;
+    /// Build ONLY projected field plans lazily (strictly O(K), never O(N) on 10,000-column tables).
+    fn fields(&self, cols: &ColMask) -> VortexResult<Vec<(FieldId, Arc<Plan>)>>;
+}
+
+pub trait NestedNode: Send + Sync + fmt::Debug + 'static {
+    fn row_count(&self) -> u64;
+    fn dtype(&self) -> &DType;
+    fn execute(
+        &self,
+        rows: &RowSet,
+        cols: &ColMask,
+        io: &mut IoCx<'_>,
+    ) -> BoxFuture<'_, VortexResult<ArrayRef>>;
+}
+
+pub trait DeleteSource: Send + Sync + fmt::Debug + 'static {
+    /// Pre-loaded selection mask if already in memory (0 I/O), else lazy post-pruning fetch.
+    fn initial_mask(&self) -> Option<&RowSet> {
+        None
+    }
+    fn fetch_deleted(
+        &self,
+        surviving: &RowSet,
+        io: &mut IoCx<'_>,
+    ) -> BoxFuture<'_, VortexResult<RowSet>>;
+}

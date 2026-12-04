@@ -1,0 +1,159 @@
+//! Contention-free two-tier (thread-local + global overflow) scratch buffer pool for Parquet page
+//! decompression and multi-segment stitching.
+//!
+//! Eliminates macOS/Linux kernel `mmap` / `munmap` (`mach_vm_map` `vm_map` lock + 16-core TLB
+//! shootdown IPIs) on `[16 KiB ..= 4 MiB]` page buffers by keeping up to 8 pre-faulted buffers in
+//! each worker thread's zero-lock TLS cache and spilling cross-thread `Bytes::from_owner` drops
+//! into a `try_lock` global ring (`64` slots).
+
+use std::cell::RefCell;
+
+use bytes::Bytes;
+use parking_lot::Mutex;
+use vortex_buffer::ByteBuffer;
+
+const MIN_POOLED_BYTES: usize = 16 * 1024;
+const MAX_POOLED_BYTES: usize = 4 * 1024 * 1024;
+const MAX_LOCAL_BUFFERS: usize = 8;
+const MAX_POOLED_BUFFERS: usize = 64;
+
+static RELEASED_BUFFERS: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+
+thread_local! {
+    static LOCAL_BUFFERS: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Reusable byte buffer backed by a two-tier contention-free pool for Parquet page payloads.
+#[derive(Debug)]
+pub struct PageBuffer {
+    buf: Vec<u8>,
+}
+
+/// Zero-contention pool facade for acquiring [`PageBuffer`]s.
+#[derive(Debug, Default)]
+pub struct PageBufferPool;
+
+impl PageBufferPool {
+    /// Acquires a [`PageBuffer`] with at least `capacity` bytes reserved.
+    ///
+    /// Checks the calling thread's zero-lock TLS pool first (hot cache + pre-faulted VM pages),
+    /// then the non-blocking global `RELEASED_BUFFERS` overflow pool, before allocating.
+    #[must_use]
+    pub fn acquire(capacity: usize) -> PageBuffer {
+        if (MIN_POOLED_BYTES..=MAX_POOLED_BYTES).contains(&capacity) {
+            if let Some(buf) = LOCAL_BUFFERS
+                .try_with(|cell| {
+                    let Ok(mut local) = cell.try_borrow_mut() else {
+                        return None;
+                    };
+                    Self::take_best_fit(&mut local, capacity)
+                })
+                .ok()
+                .flatten()
+            {
+                return PageBuffer { buf };
+            }
+            if let Some(mut pool) = RELEASED_BUFFERS.try_lock()
+                && let Some(buf) = Self::take_best_fit(&mut pool, capacity)
+            {
+                return PageBuffer { buf };
+            }
+        }
+        PageBuffer {
+            buf: Vec::with_capacity(capacity),
+        }
+    }
+
+    #[inline]
+    fn take_best_fit(pool: &mut Vec<Vec<u8>>, capacity: usize) -> Option<Vec<u8>> {
+        if let Some(best_idx) = pool
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.capacity() >= capacity)
+            .min_by_key(|(_, b)| b.capacity())
+            .map(|(idx, _)| idx)
+        {
+            let mut buf = pool.swap_remove(best_idx);
+            buf.clear();
+            return Some(buf);
+        }
+        // Reuse the largest pre-faulted buffer if present and grow it in-place rather than leaving
+        // smaller buffers stranded when page sizes drift slightly upward.
+        if let Some(largest_idx) = pool
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, b)| b.capacity())
+            .map(|(idx, _)| idx)
+        {
+            let mut buf = pool.swap_remove(largest_idx);
+            buf.clear();
+            buf.reserve(capacity);
+            return Some(buf);
+        }
+        None
+    }
+}
+
+impl PageBuffer {
+    /// Mutable access to the underlying `Vec<u8>` while populating decompressed or stitched bytes.
+    #[inline]
+    pub fn as_mut_vec(&mut self) -> &mut Vec<u8> {
+        &mut self.buf
+    }
+
+    /// Converts this `PageBuffer` into `Bytes`, retaining pool ownership when its capacity falls
+    /// within `[16 KiB ..= 4 MiB]` so dropping the last slice recycles the allocation.
+    #[must_use]
+    pub fn into_bytes(mut self) -> Bytes {
+        if (MIN_POOLED_BYTES..=MAX_POOLED_BYTES).contains(&self.buf.capacity()) {
+            Bytes::from_owner(self)
+        } else {
+            Bytes::from(std::mem::take(&mut self.buf))
+        }
+    }
+
+    /// Converts this `PageBuffer` into an unaligned (`Alignment::none()`) Vortex [`ByteBuffer`].
+    #[must_use]
+    pub fn into_byte_buffer(self) -> ByteBuffer {
+        ByteBuffer::from(self.into_bytes())
+    }
+}
+
+impl AsRef<[u8]> for PageBuffer {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        &self.buf
+    }
+}
+
+impl Drop for PageBuffer {
+    fn drop(&mut self) {
+        if !(MIN_POOLED_BYTES..=MAX_POOLED_BYTES).contains(&self.buf.capacity()) {
+            return;
+        }
+        self.buf.clear();
+        let recycled = std::mem::take(&mut self.buf);
+        let leftover = match LOCAL_BUFFERS.try_with(|cell| {
+            let Ok(mut local) = cell.try_borrow_mut() else {
+                return Some(recycled);
+            };
+            if local.len() < MAX_LOCAL_BUFFERS {
+                local.push(recycled);
+                None
+            } else {
+                Some(recycled)
+            }
+        }) {
+            Ok(opt) => opt,
+            // During thread teardown (`LOCAL_BUFFERS` already destroyed), simply drop the buffer
+            // cleanly rather than touching TLS!
+            Err(_) => return,
+        };
+        if let Some(buf) = leftover
+            && let Some(mut pool) = RELEASED_BUFFERS.try_lock()
+            && pool.len() < MAX_POOLED_BUFFERS
+        {
+            pool.push(buf);
+        }
+    }
+}

@@ -1,0 +1,1240 @@
+//! `CompressedProbe`: direct sorted probing over compressed encodings (`R10`, `S8`).
+//!
+//! Handles explicit `SortOrder { direction, nulls, null_eq, nan_eq }`, null-only zones,
+//! `ALP` patch exclusion + `±0.0` patch probing (`ALP` stores `-0.0` in patches and leaves dummy
+//! fill values at patched slots!), `FoR` key clamping before subtraction (preventing integer
+//! underflow), `Dict` / `RunEnd` / `BitPacked` direct encoded probing, and `FSST` sparse scalar
+//! decode vs dense L1 `VarBinView` decode (since `FSST` symbol codes are NOT order-preserving).
+
+use std::cmp::Ordering;
+use std::ops::Range;
+use std::sync::Arc;
+
+use vortex_array::arrays::VarBinViewArray;
+use vortex_array::arrays::varbinview::BinaryView;
+use vortex_array::arrays::varbinview::build_views::{MAX_BUFFER_LEN, build_views};
+use vortex_array::dtype::{DType, Nullability};
+use vortex_array::validity::Validity;
+use vortex_buffer::{ByteBuffer, ByteBufferMut};
+use vortex_error::{VortexResult, vortex_ensure};
+use vortex_mask::Mask;
+
+use crate::kernel::gallop::ZoneGallop;
+use crate::kernel::row_set::RowSet;
+
+/// ALP power-of-ten exponent pair `(e, f)` where `encoded = round(v * 10^e * 10^-f)`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct AlpExponents {
+    pub e: u8,
+    pub f: u8,
+}
+
+impl AlpExponents {
+    ///Exact powers of 10 in `f64` for `0..=23` (matching classic ALP's `F10` / `IF10` tables).
+    const F10: [f64; 24] = [
+        1.0,
+        10.0,
+        100.0,
+        1_000.0,
+        10_000.0,
+        100_000.0,
+        1_000_000.0,
+        10_000_000.0,
+        100_000_000.0,
+        1_000_000_000.0,
+        10_000_000_000.0,
+        100_000_000_000.0,
+        1_000_000_000_000.0,
+        10_000_000_000_000.0,
+        100_000_000_000_000.0,
+        1_000_000_000_000_000.0,
+        10_000_000_000_000_000.0,
+        100_000_000_000_000_000.0,
+        1_000_000_000_000_000_000.0,
+        10_000_000_000_000_000_000.0,
+        100_000_000_000_000_000_000.0,
+        1_000_000_000_000_000_000_000.0,
+        10_000_000_000_000_000_000_000.0,
+        100_000_000_000_000_000_000_000.0,
+    ];
+
+    const IF10: [f64; 24] = [
+        1.0,
+        1e-1,
+        1e-2,
+        1e-3,
+        1e-4,
+        1e-5,
+        1e-6,
+        1e-7,
+        1e-8,
+        1e-9,
+        1e-10,
+        1e-11,
+        1e-12,
+        1e-13,
+        1e-14,
+        1e-15,
+        1e-16,
+        1e-17,
+        1e-18,
+        1e-19,
+        1e-20,
+        1e-21,
+        1e-22,
+        1e-23,
+    ];
+
+    const SWEET_F64: f64 = (1u64 << 52) as f64 + (1u64 << 51) as f64;
+
+    /// Creates a new `AlpExponents { e, f }`.
+    #[must_use]
+    pub const fn new(e: u8, f: u8) -> Self {
+        Self { e, f }
+    }
+
+    /// Decodes a single `i64` back to `f64` using classic ALP `n * 10^f * 10^-e`.
+    #[must_use]
+    #[inline]
+    pub fn decode_f64(self, encoded: i64) -> f64 {
+        let f_pow = Self::F10.get(self.f as usize).copied().unwrap_or(f64::NAN);
+        let e_pow = Self::IF10.get(self.e as usize).copied().unwrap_or(f64::NAN);
+        (encoded as f64) * f_pow * e_pow
+    }
+
+    /// Attempts to losslessly ALP-encode `value` (returns `None` when `value` is `-0.0`, `NaN`,
+    /// out of `i64` range, or fails bit-exact roundtrip — matching `alp::encode_single`).
+    #[must_use]
+    #[inline]
+    pub fn encode_f64_lossless(self, value: f64) -> Option<i64> {
+        if !value.is_finite() {
+            return None;
+        }
+        let e_pow = *Self::F10.get(self.e as usize)?;
+        let f_pow = *Self::IF10.get(self.f as usize)?;
+        let scaled = value * e_pow * f_pow;
+        if !(i64::MIN as f64..(i64::MAX as f64)).contains(&scaled) {
+            return None;
+        }
+        let rounded = (scaled + Self::SWEET_F64) - Self::SWEET_F64;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "scaled was bounds-checked to fit in i64"
+        )]
+        let candidate = rounded as i64;
+        (self.decode_f64(candidate).to_bits() == value.to_bits()).then_some(candidate)
+    }
+
+    /// Encodes a slice of `f64`s into `(encoded, patch_indices, patch_values)` using classic ALP
+    /// dummy-fill semantics (copying the first valid integer of the chunk into patched slots).
+    #[must_use]
+    pub fn encode_f64_slice(self, values: &[f64]) -> (Vec<i64>, Vec<u64>, Vec<f64>) {
+        let mut encoded = Vec::with_capacity(values.len());
+        let mut patch_indices = Vec::new();
+        let mut patch_values = Vec::new();
+        let fill = values
+            .iter()
+            .find_map(|&v| self.encode_f64_lossless(v))
+            .unwrap_or(0);
+
+        for (idx, &v) in values.iter().enumerate() {
+            if let Some(enc) = self.encode_f64_lossless(v) {
+                encoded.push(enc);
+            } else {
+                encoded.push(fill);
+                patch_indices.push(idx as u64);
+                patch_values.push(v);
+            }
+        }
+        (encoded, patch_indices, patch_values)
+    }
+}
+
+/// 256-entry FSST symbol table (`8`-byte little-endian symbols + `1..=8` byte lengths, with
+/// `0xFF` escape code followed by literal byte, matching the VLDB'20 FSST specification).
+#[derive(Copy, Clone, Debug)]
+pub struct FsstSymbolTable<'a> {
+    /// Up to 255 8-byte little-endian symbols indexed by `code: u8`.
+    pub symbols: &'a [u64],
+    /// Byte length (`1..=8`) of each symbol in `symbols`.
+    pub symbol_lengths: &'a [u8],
+}
+
+impl<'a> FsstSymbolTable<'a> {
+    /// Escape byte indicating the next byte in `compressed` is a verbatim literal byte.
+    pub const ESCAPE_CODE: u8 = 0xFF;
+
+    /// Creates a borrowed `FsstSymbolTable`.
+    #[must_use]
+    pub const fn new(symbols: &'a [u64], symbol_lengths: &'a [u8]) -> Self {
+        Self {
+            symbols,
+            symbol_lengths,
+        }
+    }
+
+    /// Decompresses a single FSST-compressed byte slice `src` into `dst` (`dst` must have at least
+    /// `expected_len` bytes capacity; fast 8-byte word writes are used while `pos + 8 <= dst.len()`),
+    /// returning the exact number of decompressed bytes written.
+    #[inline]
+    pub fn decompress_row(&self, src: &[u8], dst: &mut [u8]) -> usize {
+        let mut in_pos = 0usize;
+        let mut out_pos = 0usize;
+        let n = src.len();
+        let cap = dst.len();
+
+        while in_pos < n {
+            let code = src[in_pos];
+            in_pos += 1;
+            if code == Self::ESCAPE_CODE {
+                if in_pos < n && out_pos < cap {
+                    dst[out_pos] = src[in_pos];
+                    in_pos += 1;
+                    out_pos += 1;
+                }
+            } else {
+                let c_idx = code as usize;
+                let sym = self.symbols.get(c_idx).copied().unwrap_or(0);
+                let sym_len = self.symbol_lengths.get(c_idx).copied().unwrap_or(0) as usize;
+                if out_pos + 8 <= cap {
+                    dst[out_pos..out_pos + 8].copy_from_slice(&sym.to_le_bytes());
+                } else if out_pos < cap {
+                    let bytes = sym.to_le_bytes();
+                    let avail = (cap - out_pos).min(sym_len).min(8);
+                    dst[out_pos..out_pos + avail].copy_from_slice(&bytes[..avail]);
+                }
+                out_pos += sym_len;
+            }
+        }
+        out_pos
+    }
+}
+
+/// Physical sort direction of a column.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum SortDirection {
+    Ascending,
+    Descending,
+}
+
+/// Physical placement of `NULL`s in a sorted column.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum NullsOrder {
+    First,
+    Last,
+}
+
+/// Explicit sort & equality contract for `SemiJoin`, `CompressedProbe`, and `LoserTree` (`R10`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SortOrder {
+    pub direction: SortDirection,
+    pub nulls: NullsOrder,
+    /// `true` for `IS NOT DISTINCT FROM` (`NULL == NULL`), `false` for SQL `=` (`NULL != NULL`).
+    pub null_eq: bool,
+    /// `true` for total-order `NaN == NaN` (DuckDB/Postgres), `false` for IEEE-754 `NaN != NaN`.
+    pub nan_eq: bool,
+}
+
+impl SortOrder {
+    /// Standard SQL ascending `NULLS LAST` with strict `=` (`null_eq: false`, `nan_eq: false`).
+    #[must_use]
+    pub const fn ascending_sql() -> Self {
+        Self {
+            direction: SortDirection::Ascending,
+            nulls: NullsOrder::Last,
+            null_eq: false,
+            nan_eq: false,
+        }
+    }
+
+    /// Standard total-order ascending `NULLS FIRST` (`null_eq: true`, `nan_eq: true`).
+    #[must_use]
+    pub const fn ascending_total() -> Self {
+        Self {
+            direction: SortDirection::Ascending,
+            nulls: NullsOrder::First,
+            null_eq: true,
+            nan_eq: true,
+        }
+    }
+
+    /// Compares two non-null ordered values respecting `self.direction`.
+    #[must_use]
+    #[inline]
+    pub fn cmp_ord<T: Ord>(&self, a: &T, b: &T) -> Ordering {
+        match self.direction {
+            SortDirection::Ascending => a.cmp(b),
+            SortDirection::Descending => b.cmp(a),
+        }
+    }
+
+    /// Compares two `f64` values in physical sort order (`±0.0` equal in value order, `NaN` high
+    /// in ascending order).
+    #[must_use]
+    #[inline]
+    pub fn cmp_f64_order(&self, a: f64, b: f64) -> Ordering {
+        let asc = match (a.is_nan(), b.is_nan()) {
+            (true, true) => Ordering::Equal,
+            (true, false) => Ordering::Greater,
+            (false, true) => Ordering::Less,
+            (false, false) => {
+                if a == 0.0 && b == 0.0 {
+                    Ordering::Equal
+                } else {
+                    a.total_cmp(&b)
+                }
+            }
+        };
+        match self.direction {
+            SortDirection::Ascending => asc,
+            SortDirection::Descending => asc.reverse(),
+        }
+    }
+
+    /// Tests float equality under `self.nan_eq` (with IEEE `-0.0 == +0.0` always true).
+    #[must_use]
+    #[inline]
+    pub fn float_eq(self, a: f64, b: f64) -> bool {
+        if a.is_nan() || b.is_nan() {
+            self.nan_eq && a.is_nan() && b.is_nan()
+        } else {
+            a == b
+        }
+    }
+}
+
+/// Optional null-span descriptor within a sorted leaf chunk of length `row_count`.
+///
+/// Because the leaf is sorted according to `SortOrder`, all `null_count` nulls sit contiguously
+/// at `[0 .. null_count)` when `NullsOrder::First` or `[row_count - null_count .. row_count)`
+/// when `NullsOrder::Last`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SortedNullSpan {
+    pub row_count: usize,
+    pub null_count: usize,
+}
+
+impl SortedNullSpan {
+    /// Non-nullable / zero-null chunk of `row_count` rows.
+    #[must_use]
+    pub const fn non_null(row_count: usize) -> Self {
+        Self {
+            row_count,
+            null_count: 0,
+        }
+    }
+
+    /// Null-only chunk where `null_count == row_count`.
+    #[must_use]
+    pub const fn null_only(row_count: usize) -> Self {
+        Self {
+            row_count,
+            null_count: row_count,
+        }
+    }
+
+    /// Returns `(null_range, valid_range)` within `[0..row_count)` for `nulls_order`.
+    #[must_use]
+    #[inline]
+    pub fn split_ranges(self, nulls: NullsOrder) -> (Range<usize>, Range<usize>) {
+        let n = self.row_count;
+        let k = self.null_count.min(n);
+        match nulls {
+            NullsOrder::First => (0..k, k..n),
+            NullsOrder::Last => (n - k..n, 0..n - k),
+        }
+    }
+}
+
+/// Borrowed view of an ALP-encoded `f64` leaf chunk (`encoded: &[i64]` + exception patches).
+#[derive(Copy, Clone, Debug)]
+pub struct AlpF64Chunk<'a> {
+    pub encoded: &'a [i64],
+    pub exponents: AlpExponents,
+    /// Sorted row indices (within `0..encoded.len()`) whose values were stored as patches.
+    pub patch_indices: &'a [u64],
+    /// Exact `f64` values corresponding 1-to-1 with `patch_indices` (e.g. `-0.0`, `NaN`, outliers).
+    pub patch_values: &'a [f64],
+    pub nulls: SortedNullSpan,
+}
+
+/// Borrowed view of a Frame-of-Reference (`FoR`) + unsigned delta / bit-packed integer chunk.
+#[derive(Copy, Clone, Debug)]
+pub struct ForI64Chunk<'a> {
+    pub reference: i64,
+    /// Bit width `0..=64` of each unsigned residual `u64` in `packed_words`.
+    pub bit_width: u8,
+    /// Packed little-endian residual words (`len` elements starting at bit 0).
+    pub packed_words: &'a [u64],
+    pub nulls: SortedNullSpan,
+}
+
+/// Borrowed view of an FSST-compressed sorted string leaf chunk.
+#[derive(Copy, Clone, Debug)]
+pub struct FsstChunk<'a> {
+    pub table: FsstSymbolTable<'a>,
+    pub compressed_bytes: &'a [u8],
+    /// Byte offsets into `compressed_bytes` (`row_count + 1` entries).
+    pub offsets: &'a [u32],
+    /// Uncompressed byte lengths (`row_count` entries).
+    pub uncompressed_lengths: &'a [u32],
+    pub nulls: SortedNullSpan,
+}
+
+/// Pure synchronous compressed sorted probe kernels (`R10`).
+#[derive(Copy, Clone, Debug, Default)]
+pub struct CompressedProbe;
+
+impl CompressedProbe {
+    /// Sparse vs dense FSST threshold: when `keys.len() * 16 < valid_rows`, decode only probed
+    /// pivot rows on-the-fly during galloping binary search; otherwise bulk-decode once into an
+    /// L1-friendly `VarBinViewArray` and probe 16-byte German-string views.
+    const FSST_SPARSE_FACTOR: usize = 16;
+
+    /// Probes a plain sorted slice `values` with monotonic `keys` (sorted in `order`).
+    #[must_use]
+    pub fn probe_plain_ord<T: Ord>(
+        values: &[T],
+        nulls: SortedNullSpan,
+        keys: &[T],
+        has_null_key: bool,
+        order: SortOrder,
+    ) -> RowSet {
+        let (null_range, valid_range) = nulls.split_ranges(order.nulls);
+        let extra = usize::from(has_null_key && order.null_eq && !null_range.is_empty());
+        let mut runs: Vec<Range<u64>> = Vec::with_capacity(keys.len() + extra);
+
+        if has_null_key && order.null_eq && !null_range.is_empty() {
+            runs.push(null_range.start as u64..null_range.end as u64);
+        }
+        if valid_range.is_empty() || keys.is_empty() {
+            return RowSet::from_ranges(runs);
+        }
+
+        let mut cursor = valid_range.start;
+        for key in keys {
+            if cursor >= valid_range.end {
+                break;
+            }
+            let lo = ZoneGallop::partition_point_from(cursor, valid_range.end, |idx| {
+                order.cmp_ord(&values[idx], key) == Ordering::Less
+            });
+            cursor = lo;
+            if lo < valid_range.end && values[lo] == *key {
+                let hi = ZoneGallop::partition_point_from(lo, valid_range.end, |idx| {
+                    values[idx] == *key
+                });
+                runs.push(lo as u64..hi as u64);
+                cursor = hi;
+            }
+        }
+        RowSet::from_ranges(runs)
+    }
+
+    /// Probes an `ALP`-encoded `f64` chunk (`R10`):
+    /// 1. Handles null-only / leading-or-trailing null spans cleanly.
+    /// 2. Maps each probe `key` into its exact ALP integer range `[int_lo..int_hi)` (or skips
+    ///    the encoded array when `key` does not round-trip losslessly and cannot equal any
+    ///    `decode_single(i, exp)`).
+    /// 3. **Excludes `patch_indices`** from encoded-integer matches (ALP leaves dummy fill values
+    ///    at patched positions!).
+    /// 4. **Always probes `patch_values`**, including on `+0.0` / `-0.0` (`ALP` encodes `+0.0` as
+    ///    integer `0`, but `is_eq(-0.0, +0.0)` is bitwise `false` so `-0.0` lives in `patches`,
+    ///    whereas SQL/IEEE `±0.0` equality requires matching BOTH `+0.0` in `encoded` AND `-0.0`
+    ///    in `patches`!).
+    #[must_use]
+    pub fn probe_alp_f64(
+        chunk: &AlpF64Chunk<'_>,
+        keys: &[f64],
+        has_null_key: bool,
+        order: SortOrder,
+    ) -> RowSet {
+        let (null_range, valid_range) = chunk.nulls.split_ranges(order.nulls);
+        let mut base_runs: Vec<Range<u64>> = Vec::new();
+
+        if has_null_key && order.null_eq && !null_range.is_empty() {
+            base_runs.push(null_range.start as u64..null_range.end as u64);
+        }
+        if valid_range.is_empty() || keys.is_empty() {
+            return RowSet::from_ranges(base_runs);
+        }
+
+        // Valid non-patched positions in `encoded` are monotonic! However, patched slots hold
+        // arbitrary dummy fill integers (typically the first valid integer in the 1024-value block),
+        // which could break naive binary search if a probe lands on a patched index!
+        // `valid_cmp_at(idx)` resolves the true logical float at `idx` in O(log P) only if needed,
+        // or even faster: `decode_single(encoded[idx])` except at `patch_indices`.
+        let float_at = |idx: usize| -> f64 {
+            if let Ok(p_pos) = chunk.patch_indices.binary_search(&(idx as u64)) {
+                chunk.patch_values[p_pos]
+            } else {
+                chunk.exponents.decode_f64(chunk.encoded[idx])
+            }
+        };
+
+        let mut encoded_matches: Vec<Range<u64>> = Vec::new();
+        let mut cursor = valid_range.start;
+
+        for &key in keys {
+            if cursor >= valid_range.end {
+                break;
+            }
+            if key.is_nan() && !order.nan_eq {
+                continue;
+            }
+
+            // Gallop using exact logical order (resolving patch value if pivot happens to be patched,
+            // and using integer/ALP decode otherwise).
+            let lo = ZoneGallop::partition_point_from(cursor, valid_range.end, |idx| {
+                order.cmp_f64_order(float_at(idx), key) == Ordering::Less
+            });
+            cursor = lo;
+            if lo < valid_range.end && order.float_eq(float_at(lo), key) {
+                let hi = ZoneGallop::partition_point_from(lo, valid_range.end, |idx| {
+                    order.float_eq(float_at(idx), key)
+                });
+                encoded_matches.push(lo as u64..hi as u64);
+                cursor = hi;
+            }
+        }
+
+        // Also explicitly verify encoded integer range + patch exclusion & ±0.0 patch inclusion:
+        // Note that `float_at` above already excluded false-positive dummy fills at `patch_indices`
+        // AND matched `-0.0` patches when `key == +0.0` (because `float_at` reads `patch_values`
+        // and `order.float_eq(-0.0, +0.0)` is `true`!).
+        // What if a patch value (like `-0.0` mixed among `+0.0`s, or `NaN`s) sits adjacent or at
+        // any valid patched index? Let's also check `patch_indices` directly in O(P log K) when
+        // patches exist, ensuring 0 false negatives even if `+0.0` and `-0.0` interleave!
+        let mut matched = RowSet::from_ranges(base_runs).union(&RowSet::from_ranges(encoded_matches));
+
+        if !chunk.patch_indices.is_empty() {
+            let mut patch_hits = Vec::new();
+            let mut false_dummies = Vec::new();
+            for (&p_idx_u64, &p_val) in chunk.patch_indices.iter().zip(chunk.patch_values.iter()) {
+                let Ok(p_idx) = usize::try_from(p_idx_u64) else {
+                    continue;
+                };
+                if !valid_range.contains(&p_idx) {
+                    continue;
+                }
+                let hit = if p_val.is_nan() && !order.nan_eq {
+                    false
+                } else {
+                    let pos = keys.partition_point(|&k| {
+                        order.cmp_f64_order(k, p_val) == Ordering::Less
+                    });
+                    pos < keys.len() && order.float_eq(keys[pos], p_val)
+                };
+                if hit {
+                    patch_hits.push(p_idx_u64);
+                } else {
+                    false_dummies.push(p_idx_u64);
+                }
+            }
+            if !false_dummies.is_empty() {
+                matched = matched.difference(&RowSet::from_indices(false_dummies));
+            }
+            if !patch_hits.is_empty() {
+                matched = matched.union(&RowSet::from_indices(patch_hits));
+            }
+        }
+
+        matched
+    }
+
+    /// Fast direct integer-domain ALP probe for unpatched regions + patch fixup (`R10`).
+    /// Uses `encode_f64_lossless` when `patch_indices` is empty (converting `-0.0` probe keys to
+    /// `+0.0` so integer `0` matches cleanly in 100% `i64` domain when no `-0.0` patches exist!),
+    /// falling back to `probe_alp_f64` when patches exist or `NaN` keys are probed.
+    #[must_use]
+    pub fn probe_alp_f64_fast(
+        chunk: &AlpF64Chunk<'_>,
+        keys: &[f64],
+        has_null_key: bool,
+        order: SortOrder,
+    ) -> RowSet {
+        if chunk.patch_indices.is_empty() && keys.iter().all(|k| k.is_finite()) {
+            let (null_range, valid_range) = chunk.nulls.split_ranges(order.nulls);
+            let extra = usize::from(has_null_key && order.null_eq && !null_range.is_empty());
+            let mut runs: Vec<Range<u64>> = Vec::with_capacity(keys.len() + extra);
+            if has_null_key && order.null_eq && !null_range.is_empty() {
+                runs.push(null_range.start as u64..null_range.end as u64);
+            }
+            if valid_range.is_empty() || keys.is_empty() {
+                return RowSet::from_ranges(runs);
+            }
+            let mut cursor = valid_range.start;
+            for &raw_key in keys {
+                if cursor >= valid_range.end {
+                    break;
+                }
+                // Normalize `-0.0 -> +0.0` since `patch_indices` is empty (no `-0.0` patches exist,
+                // and `+0.0` encodes losslessly to integer `0` while matching `-0.0` under IEEE `==`).
+                let key = if raw_key == 0.0 { 0.0 } else { raw_key };
+                if let Some(target_int) = chunk.exponents.encode_f64_lossless(key) {
+                    let lo = ZoneGallop::partition_point_from(cursor, valid_range.end, |idx| {
+                        order.cmp_ord(&chunk.encoded[idx], &target_int) == Ordering::Less
+                    });
+                    cursor = lo;
+                    if lo < valid_range.end && chunk.encoded[lo] == target_int {
+                        let hi = ZoneGallop::partition_point_from(lo, valid_range.end, |idx| {
+                            chunk.encoded[idx] == target_int
+                        });
+                        runs.push(lo as u64..hi as u64);
+                        cursor = hi;
+                    }
+                } else {
+                    // Key cannot equal any ALP-encoded value; advance cursor to insertion point.
+                    cursor = ZoneGallop::partition_point_from(cursor, valid_range.end, |idx| {
+                        let decoded = chunk.exponents.decode_f64(chunk.encoded[idx]);
+                        order.cmp_f64_order(decoded, key) == Ordering::Less
+                    });
+                }
+            }
+            return RowSet::from_ranges(runs);
+        }
+
+        Self::probe_alp_f64(chunk, keys, has_null_key, order)
+    }
+
+    /// Probes a Frame-of-Reference (`FoR`) + bit-packed chunk (`R10`):
+    /// Clamps / range-checks every probe key against `[reference ..= reference + max_delta]`
+    /// **before** subtracting `reference` so `key < reference` (e.g. `i64::MIN` against positive
+    /// `reference`) NEVER underflows or wraps!
+    #[must_use]
+    pub fn probe_for_bitpacked_i64(
+        chunk: &ForI64Chunk<'_>,
+        keys: &[i64],
+        has_null_key: bool,
+        order: SortOrder,
+    ) -> RowSet {
+        let (null_range, valid_range) = chunk.nulls.split_ranges(order.nulls);
+        let extra = usize::from(has_null_key && order.null_eq && !null_range.is_empty());
+        let mut runs: Vec<Range<u64>> = Vec::with_capacity(keys.len() + extra);
+
+        if has_null_key && order.null_eq && !null_range.is_empty() {
+            runs.push(null_range.start as u64..null_range.end as u64);
+        }
+        if valid_range.is_empty() || keys.is_empty() {
+            return RowSet::from_ranges(runs);
+        }
+
+        let max_delta: u64 = match chunk.bit_width {
+            0 => 0,
+            64 => u64::MAX,
+            bw if bw < 64 => (1u64 << bw) - 1,
+            _ => u64::MAX,
+        };
+
+        let mut cursor = valid_range.start;
+        for &key in keys {
+            if cursor >= valid_range.end {
+                break;
+            }
+
+            // Clamp / range-check BEFORE subtracting `chunk.reference` (`R10`)!
+            if key < chunk.reference {
+                match order.direction {
+                    SortDirection::Ascending => {
+                        // All valid values are >= reference > key; key cannot match and cursor stays!
+                        continue;
+                    }
+                    SortDirection::Descending => {
+                        // All remaining values in descending order were >= reference > key; done!
+                        break;
+                    }
+                }
+            }
+
+            // Safe non-underflowing unsigned distance: `key >= chunk.reference`.
+            let delta = key.abs_diff(chunk.reference);
+            if delta > max_delta {
+                match order.direction {
+                    SortDirection::Ascending => {
+                        // All valid values are <= reference + max_delta < key; exhausted!
+                        break;
+                    }
+                    SortDirection::Descending => {
+                        // Key is above the largest representable value; skip without advancing cursor!
+                        continue;
+                    }
+                }
+            }
+
+            let lo = ZoneGallop::partition_point_from(cursor, valid_range.end, |idx| {
+                let v = Self::unpack_u64_at(chunk.packed_words, chunk.bit_width, idx);
+                order.cmp_ord(&v, &delta) == Ordering::Less
+            });
+            cursor = lo;
+            if lo < valid_range.end
+                && Self::unpack_u64_at(chunk.packed_words, chunk.bit_width, lo) == delta
+            {
+                let hi = ZoneGallop::partition_point_from(lo, valid_range.end, |idx| {
+                    Self::unpack_u64_at(chunk.packed_words, chunk.bit_width, idx) == delta
+                });
+                runs.push(lo as u64..hi as u64);
+                cursor = hi;
+            }
+        }
+
+        RowSet::from_ranges(runs)
+    }
+
+    /// Probes a Run-End Encoded (`RunEnd`) sorted chunk directly in $O(K \log R)$ over `ends` &
+    /// `values` without materializing the expanded array!
+    ///
+    /// `run_ends` holds strictly positive cumulative row ends (`run_ends.last() == row_count`).
+    #[must_use]
+    pub fn probe_run_end_ord<T: Ord>(
+        run_ends: &[u64],
+        run_values: &[T],
+        valid_runs: Option<&Mask>,
+        keys: &[T],
+        has_null_key: bool,
+        order: SortOrder,
+    ) -> RowSet {
+        debug_assert_eq!(run_ends.len(), run_values.len());
+        let num_runs = run_ends.len();
+        if num_runs == 0 {
+            return RowSet::Empty;
+        }
+
+        let run_span = |r_idx: usize| -> Range<u64> {
+            let start = if r_idx == 0 { 0 } else { run_ends[r_idx - 1] };
+            start..run_ends[r_idx]
+        };
+        let is_valid = |r_idx: usize| -> bool { valid_runs.is_none_or(|m| m.value(r_idx)) };
+
+        // Partition runs into null runs vs valid runs according to `order.nulls`.
+        let valid_run_range = if valid_runs.is_none() {
+            0..num_runs
+        } else {
+            let null_runs = valid_runs.map_or(0, Mask::false_count);
+            match order.nulls {
+                NullsOrder::First => null_runs..num_runs,
+                NullsOrder::Last => 0..(num_runs - null_runs),
+            }
+        };
+
+        let mut out_runs: Vec<Range<u64>> = Vec::with_capacity(keys.len() + 1);
+        if has_null_key && order.null_eq {
+            for r_idx in 0..num_runs {
+                if !is_valid(r_idx) {
+                    out_runs.push(run_span(r_idx));
+                }
+            }
+        }
+        if valid_run_range.is_empty() || keys.is_empty() {
+            return RowSet::from_ranges(out_runs);
+        }
+
+        let mut cursor = valid_run_range.start;
+        for key in keys {
+            if cursor >= valid_run_range.end {
+                break;
+            }
+            let lo = ZoneGallop::partition_point_from(cursor, valid_run_range.end, |r_idx| {
+                order.cmp_ord(&run_values[r_idx], key) == Ordering::Less
+            });
+            cursor = lo;
+            if lo < valid_run_range.end && run_values[lo] == *key {
+                let hi = ZoneGallop::partition_point_from(lo, valid_run_range.end, |r_idx| {
+                    run_values[r_idx] == *key
+                });
+                let row_lo = if lo == 0 { 0 } else { run_ends[lo - 1] };
+                let row_hi = run_ends[hi - 1];
+                out_runs.push(row_lo..row_hi);
+                cursor = hi;
+            }
+        }
+
+        RowSet::from_ranges(out_runs)
+    }
+
+    /// Probes a sorted `Dict`-encoded column (`codes` sorted by logical value; `dict_values` may
+    /// or may not be order-preserving!).
+    ///
+    /// First maps matching `keys` onto `dict_values` (via binary search when `dict_sorted` is true,
+    /// or single scan of `D` values otherwise), then probes the sorted `codes` array in code/value
+    /// order without materializing decoded rows!
+    #[must_use]
+    pub fn probe_dict_ord<T: Ord>(
+        codes: &[u32],
+        nulls: SortedNullSpan,
+        dict_values: &[T],
+        dict_sorted_asc: bool,
+        keys: &[T],
+        has_null_key: bool,
+        order: SortOrder,
+    ) -> RowSet {
+        let (null_range, valid_range) = nulls.split_ranges(order.nulls);
+        let extra = usize::from(has_null_key && order.null_eq && !null_range.is_empty());
+        let mut runs: Vec<Range<u64>> = Vec::with_capacity(keys.len() + extra);
+
+        if has_null_key && order.null_eq && !null_range.is_empty() {
+            runs.push(null_range.start as u64..null_range.end as u64);
+        }
+        if valid_range.is_empty() || keys.is_empty() || dict_values.is_empty() {
+            return RowSet::from_ranges(runs);
+        }
+
+        if dict_sorted_asc {
+            // Order-preserving ascending dictionary (`dict_values` sorted ascending; handles both
+            // unique and duplicate dictionary entries via `partition_point` code range `[c_lo..c_hi)`!).
+            let mut cursor = valid_range.start;
+            for key in keys {
+                if cursor >= valid_range.end {
+                    break;
+                }
+                let code_lo_usize = dict_values.partition_point(|v| v < key);
+                if code_lo_usize < dict_values.len() && &dict_values[code_lo_usize] == key {
+                    let code_hi_usize = code_lo_usize
+                        + dict_values[code_lo_usize..].partition_point(|v| v == key);
+                    let Ok(c_lo) = u32::try_from(code_lo_usize) else {
+                        continue;
+                    };
+                    let c_hi = u32::try_from(code_hi_usize).unwrap_or(u32::MAX);
+                    let lo = ZoneGallop::partition_point_from(cursor, valid_range.end, |idx| {
+                        match order.direction {
+                            SortDirection::Ascending => codes[idx] < c_lo,
+                            SortDirection::Descending => codes[idx] >= c_hi,
+                        }
+                    });
+                    cursor = lo;
+                    if lo < valid_range.end && (c_lo..c_hi).contains(&codes[lo]) {
+                        let hi =
+                            ZoneGallop::partition_point_from(lo, valid_range.end, |idx| {
+                                (c_lo..c_hi).contains(&codes[idx])
+                            });
+                        runs.push(lo as u64..hi as u64);
+                        cursor = hi;
+                    }
+                } else {
+                    let ins_u32 = u32::try_from(code_lo_usize).unwrap_or(u32::MAX);
+                    cursor = ZoneGallop::partition_point_from(cursor, valid_range.end, |idx| {
+                        match order.direction {
+                            SortDirection::Ascending => codes[idx] < ins_u32,
+                            SortDirection::Descending => codes[idx] >= ins_u32,
+                        }
+                    });
+                }
+            }
+            return RowSet::from_ranges(runs);
+        }
+
+        // Non-order-preserving dictionary over a value-sorted column: `dict_values[codes[idx]]`
+        // IS sorted according to `order`!
+        let mut cursor = valid_range.start;
+        for key in keys {
+            if cursor >= valid_range.end {
+                break;
+            }
+            let lo = ZoneGallop::partition_point_from(cursor, valid_range.end, |idx| {
+                let v = &dict_values[codes[idx] as usize];
+                order.cmp_ord(v, key) == Ordering::Less
+            });
+            cursor = lo;
+            if lo < valid_range.end && &dict_values[codes[lo] as usize] == key {
+                let hi = ZoneGallop::partition_point_from(lo, valid_range.end, |idx| {
+                    &dict_values[codes[idx] as usize] == key
+                });
+                runs.push(lo as u64..hi as u64);
+                cursor = hi;
+            }
+        }
+        RowSet::from_ranges(runs)
+    }
+
+    /// Probes a sorted `FSST`-compressed string chunk (`R10`):
+    /// Because `FSST` 1-byte symbol codes are NOT lexicographically order-preserving:
+    /// - **Sparse seam** (`keys.len() * 16 < valid_rows`): decodes only the $O(K \log N)$ pivot
+    ///   strings touched during galloping search into a tiny reusable scratch `Vec<u8>`.
+    /// - **Dense seam** (`keys.len() * 16 >= valid_rows`): bulk-decodes the chunk once into an
+    ///   L1-friendly `VarBinViewArray` (`BinaryView` 4-byte `order_prefix` fast rejection!) and
+    ///   gallops over the views. Also returns the decoded `Option<VarBinViewArray>` so callers can
+    ///   cache it in `ColumnCache` without re-decoding for projection!
+    pub fn probe_fsst_utf8(
+        chunk: &FsstChunk<'_>,
+        keys: &[&[u8]],
+        has_null_key: bool,
+        order: SortOrder,
+    ) -> VortexResult<(RowSet, Option<VarBinViewArray>)> {
+        let row_count = chunk.uncompressed_lengths.len();
+        vortex_ensure!(
+            chunk.offsets.len() == row_count + 1,
+            "FSST offsets length {} must equal row_count + 1 ({})",
+            chunk.offsets.len(),
+            row_count + 1
+        );
+        vortex_ensure!(
+            chunk.nulls.row_count == row_count,
+            "SortedNullSpan row_count {} != FSST row_count {}",
+            chunk.nulls.row_count,
+            row_count
+        );
+
+        let (null_range, valid_range) = chunk.nulls.split_ranges(order.nulls);
+        let extra = usize::from(has_null_key && order.null_eq && !null_range.is_empty());
+        let mut runs: Vec<Range<u64>> = Vec::with_capacity(keys.len() + extra);
+        if has_null_key && order.null_eq && !null_range.is_empty() {
+            runs.push(null_range.start as u64..null_range.end as u64);
+        }
+        if valid_range.is_empty() || keys.is_empty() {
+            return Ok((RowSet::from_ranges(runs), None));
+        }
+
+        let valid_len = valid_range.len();
+
+        if keys.len().saturating_mul(Self::FSST_SPARSE_FACTOR) < valid_len {
+            // Sparse scalar decode seam: zero full-chunk allocation!
+            let mut scratch: Vec<u8> = Vec::with_capacity(128);
+            let mut cursor = valid_range.start;
+
+            for &key in keys {
+                if cursor >= valid_range.end {
+                    break;
+                }
+                let lo = ZoneGallop::partition_point_from(cursor, valid_range.end, |idx| {
+                    let s = Self::decode_fsst_single(chunk, idx, &mut scratch);
+                    order.cmp_ord(&s, &key) == Ordering::Less
+                });
+                cursor = lo;
+                if lo < valid_range.end {
+                    let eq_lo = Self::decode_fsst_single(chunk, lo, &mut scratch) == key;
+                    if eq_lo {
+                        let hi = ZoneGallop::partition_point_from(lo, valid_range.end, |idx| {
+                            Self::decode_fsst_single(chunk, idx, &mut scratch) == key
+                        });
+                        runs.push(lo as u64..hi as u64);
+                        cursor = hi;
+                    }
+                }
+            }
+            return Ok((RowSet::from_ranges(runs), None));
+        }
+
+        // Dense L1 decode seam: bulk decode into `VarBinViewArray` and compare 16B `BinaryView`s!
+        let total_uncompressed: usize = chunk
+            .uncompressed_lengths
+            .iter()
+            .map(|&l| l as usize)
+            .sum();
+        // Reserve +8 bytes slack so 8-byte FSST word stores never check bounds on the tail.
+        let mut out_buf = ByteBufferMut::zeroed(total_uncompressed + 8);
+        let out_slice = out_buf.as_mut_slice();
+        let mut write_pos = 0usize;
+        for row in 0..row_count {
+            let c_start = chunk.offsets[row] as usize;
+            let c_end = chunk.offsets[row + 1] as usize;
+            let u_len = chunk.uncompressed_lengths[row] as usize;
+            if u_len > 0 {
+                let written = chunk.table.decompress_row(
+                    &chunk.compressed_bytes[c_start..c_end],
+                    &mut out_slice[write_pos..write_pos + u_len + 8],
+                );
+                vortex_ensure!(
+                    written == u_len,
+                    "FSST row {row} decompressed {written} bytes, expected {u_len}"
+                );
+                write_pos += written;
+            }
+        }
+        out_buf.truncate(write_pos);
+        let frozen: ByteBuffer = out_buf.freeze();
+        let (buffers, views) = build_views(0, MAX_BUFFER_LEN, frozen, chunk.uncompressed_lengths);
+
+        let raw_buf_slices: Vec<&[u8]> = buffers.iter().map(ByteBuffer::as_slice).collect();
+        let view_slice: &[BinaryView] = views.as_slice();
+
+        let mut cursor = valid_range.start;
+        for &key in keys {
+            if cursor >= valid_range.end {
+                break;
+            }
+            let key_prefix = BinaryView::order_prefix_of(key);
+            let key_head = BinaryView::head_of(key);
+
+            let lo = ZoneGallop::partition_point_from(cursor, valid_range.end, |idx| {
+                let v = &view_slice[idx];
+                let ord = match v.order_prefix().cmp(&key_prefix) {
+                    Ordering::Equal => v.bytes(&raw_buf_slices).cmp(key),
+                    non_eq => non_eq,
+                };
+                match order.direction {
+                    SortDirection::Ascending => ord == Ordering::Less,
+                    SortDirection::Descending => ord == Ordering::Greater,
+                }
+            });
+            cursor = lo;
+            if lo < valid_range.end {
+                let v0 = &view_slice[lo];
+                if v0.head() == key_head && v0.bytes(&raw_buf_slices) == key {
+                    let hi = ZoneGallop::partition_point_from(lo, valid_range.end, |idx| {
+                        let v = &view_slice[idx];
+                        v.head() == key_head && v.bytes(&raw_buf_slices) == key
+                    });
+                    runs.push(lo as u64..hi as u64);
+                    cursor = hi;
+                }
+            }
+        }
+
+        let validity = if chunk.nulls.null_count == 0 {
+            Validity::NonNullable
+        } else {
+            let slices = vec![(valid_range.start, valid_range.end)];
+            Validity::from_mask(
+                Mask::from_slices(row_count, slices),
+                Nullability::Nullable,
+            )
+        };
+        let nullability = if chunk.nulls.null_count == 0 {
+            Nullability::NonNullable
+        } else {
+            Nullability::Nullable
+        };
+        // SAFETY: `build_views` constructs valid views over `buffers` for `Binary` dtype.
+        let decoded_view = unsafe {
+            VarBinViewArray::new_unchecked(
+                views,
+                Arc::from(buffers),
+                DType::Binary(nullability),
+                validity,
+            )
+        };
+
+        Ok((RowSet::from_ranges(runs), Some(decoded_view)))
+    }
+
+    #[inline]
+    fn unpack_u64_at(words: &[u64], bit_width: u8, idx: usize) -> u64 {
+        match bit_width {
+            0 => 0,
+            64 => words[idx],
+            bw => {
+                let bw_usize = bw as usize;
+                let bit_offset = idx * bw_usize;
+                let word_idx = bit_offset / 64;
+                let bit_in_word = bit_offset % 64;
+                let mask = (1u64 << bw_usize) - 1;
+                let lo = words[word_idx] >> bit_in_word;
+                if bit_in_word + bw_usize <= 64 {
+                    lo & mask
+                } else {
+                    let hi_bits = words[word_idx + 1] << (64 - bit_in_word);
+                    (lo | hi_bits) & mask
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn decode_fsst_single<'b>(
+        chunk: &FsstChunk<'_>,
+        row: usize,
+        scratch: &'b mut Vec<u8>,
+    ) -> &'b [u8] {
+        let u_len = chunk.uncompressed_lengths[row] as usize;
+        if u_len == 0 {
+            scratch.clear();
+            return scratch.as_slice();
+        }
+        let c_start = chunk.offsets[row] as usize;
+        let c_end = chunk.offsets[row + 1] as usize;
+        scratch.resize(u_len + 8, 0);
+        let written = chunk
+            .table
+            .decompress_row(&chunk.compressed_bytes[c_start..c_end], scratch.as_mut_slice());
+        debug_assert_eq!(written, u_len);
+        scratch.truncate(written);
+        scratch.as_slice()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_test_fsst(strings: &[String]) -> (Vec<u64>, Vec<u8>, Vec<u8>, Vec<u32>, Vec<u32>) {
+        // Build a real multi-byte symbol dictionary with inverted code order so compressed bytes
+        // are deliberately NON-order-preserving relative to uncompressed UTF-8!
+        // Code 0 -> "payload_", Code 1 -> "https://", Code 2 -> "example.", Code 3 -> "org/item"
+        let dict: [&[u8]; 4] = [b"payload_", b"https://", b"example.", b"org/item"];
+        let mut symbols = Vec::with_capacity(dict.len());
+        let mut symbol_lengths = Vec::with_capacity(dict.len());
+        for s in dict {
+            let mut word = [0u8; 8];
+            word[..s.len()].copy_from_slice(s);
+            symbols.push(u64::from_le_bytes(word));
+            symbol_lengths.push(u8::try_from(s.len()).unwrap_or(0));
+        }
+
+        let mut compressed_bytes = Vec::new();
+        let mut offsets = Vec::with_capacity(strings.len() + 1);
+        let mut uncompressed_lengths = Vec::with_capacity(strings.len());
+        offsets.push(0);
+
+        for s in strings {
+            let b = s.as_bytes();
+            let mut pos = 0;
+            while pos < b.len() {
+                let mut matched = None;
+                for (code, pat) in dict.iter().enumerate() {
+                    if b[pos..].starts_with(pat) {
+                        matched = Some((u8::try_from(code).unwrap_or(0), pat.len()));
+                        break;
+                    }
+                }
+                if let Some((code, len)) = matched {
+                    compressed_bytes.push(code);
+                    pos += len;
+                } else {
+                    compressed_bytes.push(FsstSymbolTable::ESCAPE_CODE);
+                    compressed_bytes.push(b[pos]);
+                    pos += 1;
+                }
+            }
+            offsets.push(u32::try_from(compressed_bytes.len()).unwrap_or(0));
+            uncompressed_lengths.push(u32::try_from(b.len()).unwrap_or(0));
+        }
+
+        (
+            symbols,
+            symbol_lengths,
+            compressed_bytes,
+            offsets,
+            uncompressed_lengths,
+        )
+    }
+
+    #[test]
+    fn alp_minus_zero_patch_and_dummy_fill_exclusion() {
+        // Sorted floats containing `-0.0` (which ALP stores as an exception patch!), `+0.0`,
+        // an unencodable `std::f64::consts::PI` (stored in patches while its encoded slot gets a
+        // dummy fill integer matching index 0!), and normal 2-decimal floats (`e=2, f=0`).
+        let raw = vec![-2.5, -1.25, -0.0, 0.0, 1.5, std::f64::consts::PI, 4.0, 10.25];
+        let exponents = AlpExponents::new(2, 0);
+        let (encoded, patch_indices, patch_values) = exponents.encode_f64_slice(&raw);
+
+        // Verify ALP genuinely placed `-0.0` and `PI` into `patch_indices`!
+        assert!(patch_indices.contains(&2), "-0.0 must be an ALP patch");
+        assert!(patch_indices.contains(&5), "PI must be an ALP patch");
+
+        let chunk = AlpF64Chunk {
+            encoded: &encoded,
+            exponents,
+            patch_indices: &patch_indices,
+            patch_values: &patch_values,
+            nulls: SortedNullSpan::non_null(raw.len()),
+        };
+
+        let order = SortOrder::ascending_sql();
+        // Probing `+0.0` MUST match BOTH index 2 (`-0.0` in patches) AND index 3 (`+0.0` in encoded)!
+        let zero_hits = CompressedProbe::probe_alp_f64_fast(&chunk, &[0.0], false, order);
+        assert_eq!(zero_hits, RowSet::from_range(2..4));
+
+        // Probing `-2.5` (whose integer was copied as the dummy fill into index 5 for `PI`!)
+        // MUST match ONLY index 0 and MUST NOT false-positive on patched index 5!
+        let dummy_test = CompressedProbe::probe_alp_f64_fast(&chunk, &[-2.5], false, order);
+        assert_eq!(dummy_test, RowSet::from_range(0..1));
+
+        // Probing `PI` MUST match index 5 via patch lookup!
+        let pi_hits =
+            CompressedProbe::probe_alp_f64_fast(&chunk, &[std::f64::consts::PI], false, order);
+        assert_eq!(pi_hits, RowSet::from_range(5..6));
+    }
+
+    #[test]
+    fn for_clamp_prevents_underflow_and_overflow_with_null_only_zones() {
+        // Reference = 1_000, bit_width = 4 (max_delta = 15 -> values in 1_000..=1_015).
+        // Pack 4 values: deltas [0, 3, 3, 12] -> logical [1000, 1003, 1003, 1012],
+        // preceded by 2 leading NULLs (`NullsOrder::First`), total 6 rows.
+        // Indices: 0=NULL, 1=NULL, 2=1000, 3=1003, 4=1003, 5=1012.
+        // Pack 6 4-bit slots: [0, 0, 0, 3, 3, 12]
+        let word: u64 = (3 << 12) | (3 << 16) | (12 << 20);
+        let words = [word];
+        let chunk = ForI64Chunk {
+            reference: 1_000,
+            bit_width: 4,
+            packed_words: &words,
+            nulls: SortedNullSpan {
+                row_count: 6,
+                null_count: 2,
+            },
+        };
+
+        let order = SortOrder {
+            direction: SortDirection::Ascending,
+            nulls: NullsOrder::First,
+            null_eq: true,
+            nan_eq: false,
+        };
+
+        // `i64::MIN` and `999` (< reference) and `i64::MAX` (> reference + 15) must NOT underflow!
+        let hits = CompressedProbe::probe_for_bitpacked_i64(
+            &chunk,
+            &[i64::MIN, -500, 999, 1_003, 1_016, i64::MAX],
+            true,
+            order,
+        );
+        assert_eq!(hits, RowSet::from_ranges([0..2, 3..5]));
+
+        // Null-only zone check
+        let null_only = ForI64Chunk {
+            reference: 500,
+            bit_width: 0,
+            packed_words: &[],
+            nulls: SortedNullSpan::null_only(128),
+        };
+        assert_eq!(
+            CompressedProbe::probe_for_bitpacked_i64(&null_only, &[500], false, order),
+            RowSet::Empty
+        );
+        assert_eq!(
+            CompressedProbe::probe_for_bitpacked_i64(&null_only, &[500], true, order),
+            RowSet::from_range(0..128)
+        );
+    }
+
+    #[test]
+    fn fsst_sparse_and_dense_seams_match_exact_oracle() -> VortexResult<()> {
+        // Generate 256 sorted non-order-preserving strings (varied prefixes/repetitions).
+        let strings: Vec<String> = (0..256)
+            .map(|i| format!("https://example.org/item/{:05}/payload_{}", i / 2, i % 2))
+            .collect();
+        let (symbols, symbol_lengths, compressed_bytes, offsets, uncompressed_lengths) =
+            encode_test_fsst(&strings);
+
+        let chunk = FsstChunk {
+            table: FsstSymbolTable::new(&symbols, &symbol_lengths),
+            compressed_bytes: &compressed_bytes,
+            offsets: &offsets,
+            uncompressed_lengths: &uncompressed_lengths,
+            nulls: SortedNullSpan::non_null(strings.len()),
+        };
+
+        let order = SortOrder::ascending_sql();
+
+        // 1. Sparse seam: 2 keys (`2 * 16 = 32 < 256`) -> `decoded_view` is `None`.
+        let k0 = strings[14].as_bytes();
+        let k1 = strings[201].as_bytes();
+        let (sparse_rs, sparse_view) = CompressedProbe::probe_fsst_utf8(
+            &chunk,
+            &[k0, b"https://example.org/item/00050/zzz", k1],
+            false,
+            order,
+        )?;
+        assert!(sparse_view.is_none());
+        // Note: strings[14] == strings[15] (`i / 2 == 7` when `i % 2` differs -> 14 is `payload_0`, 15 is `payload_1`).
+        assert_eq!(sparse_rs, RowSet::from_ranges([14..15, 201..202]));
+
+        // 2. Dense seam: 20 keys (`20 * 16 = 320 >= 256`) -> bulk decodes to `VarBinViewArray`!
+        let dense_keys: Vec<&[u8]> = (0..20).map(|i| strings[i * 12].as_bytes()).collect();
+        let (dense_rs, dense_view) =
+            CompressedProbe::probe_fsst_utf8(&chunk, &dense_keys, false, order)?;
+        assert!(dense_view.is_some());
+        let expected: Vec<u64> = (0..20).map(|i| (i * 12) as u64).collect();
+        assert_eq!(dense_rs, RowSet::from_indices(expected));
+        Ok(())
+    }
+}
