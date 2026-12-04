@@ -8,7 +8,7 @@ pub mod mask;
 pub mod stats_expr;
 
 pub use blueprint::{AggFloatOrder, AggKind, Blueprint, SumEmpty, SumNanPolicy, SumOverflow};
-pub use conjunct::{CompareMode, CompareOp, ConjunctSplitter, PredicateExpr};
+pub use conjunct::{CompareMode, CompareOp, ConjunctSplitter, CustomPredicateEval, PredicateExpr};
 pub use dict_pushdown::{DictPushdownCompiler, DictPushdownEligibility, IneligibleReason};
 pub use fn_props::{AggregateFnProperties, CustomAggAccumulator, ScalarFnProperties};
 pub use mask::QueryMasks;

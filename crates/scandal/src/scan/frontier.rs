@@ -39,6 +39,7 @@ pub struct ConcatRun {
     pub children: Arc<[Arc<Plan>]>,
     pub row_offsets: Arc<[u64]>,
     pub owned: AtomicBool,
+    pub(crate) satisfied_mask: u64,
 }
 
 impl ConcatRun {
@@ -62,14 +63,21 @@ impl ConcatRun {
             children: Arc::from(children),
             row_offsets: Arc::from(row_offsets),
             owned: AtomicBool::new(false),
+            satisfied_mask: 0,
         }
+    }
+
+    #[must_use]
+    pub(crate) fn with_satisfied_mask(mut self, satisfied_mask: u64) -> Self {
+        self.satisfied_mask = satisfied_mask;
+        self
     }
 }
 
 /// Coarse lock-amortized `Frontier` (`Lease`s at front, `Scout`s at back, `ConcatRun`s for bisect-on-steal).
 #[derive(Debug, Default)]
 pub struct Frontier {
-    inner: Mutex<VecDeque<FrontierWork>>,
+    inner: Mutex<VecDeque<(FrontierWork, u64)>>,
     runs: Mutex<Vec<Arc<ConcatRun>>>,
     active_scouts: AtomicUsize,
 }
@@ -83,12 +91,24 @@ impl Frontier {
 
     /// Pushes a pruned `Lease` to the front (DFS priority for TTFB / `LIMIT`).
     pub fn push_lease(&self, lease: Lease) {
-        self.inner.lock().push_front(FrontierWork::Lease(lease));
+        self.push_lease_with_satisfied(lease, 0);
+    }
+
+    pub(crate) fn push_lease_with_satisfied(&self, lease: Lease, satisfied_mask: u64) {
+        self.inner
+            .lock()
+            .push_front((FrontierWork::Lease(lease), satisfied_mask));
     }
 
     /// Pushes a `Scout` to the back.
     pub fn push_scout(&self, scout: Scout) {
-        self.inner.lock().push_back(FrontierWork::Scout(scout));
+        self.push_scout_with_satisfied(scout, 0);
+    }
+
+    pub(crate) fn push_scout_with_satisfied(&self, scout: Scout, satisfied_mask: u64) {
+        self.inner
+            .lock()
+            .push_back((FrontierWork::Scout(scout), satisfied_mask));
     }
 
     /// Registers a multi-child `ConcatRun` for lock-free `Cursor::claim_next` + `try_split` stealing.
@@ -100,11 +120,16 @@ impl Frontier {
     /// Increments `active_scouts` when returning a `Scout`.
     #[must_use]
     pub fn pop(&self) -> Option<FrontierWork> {
-        let work = self.inner.lock().pop_front()?;
+        self.pop_with_satisfied().map(|(work, _)| work)
+    }
+
+    #[must_use]
+    pub(crate) fn pop_with_satisfied(&self) -> Option<(FrontierWork, u64)> {
+        let (work, satisfied_mask) = self.inner.lock().pop_front()?;
         if matches!(work, FrontierWork::Scout(_)) {
             self.active_scouts.fetch_add(1, Ordering::AcqRel);
         }
-        Some(work)
+        Some((work, satisfied_mask))
     }
 
     /// Claims the next chunk from an active `ConcatRun`, or bisect-steals via `Cursor::try_split()`.
@@ -120,9 +145,10 @@ impl Frontier {
                 if let Some(stolen_cursor) = run.cursor.try_split() {
                     let stolen_run = Arc::new(ConcatRun {
                         cursor: stolen_cursor,
-                        children: run.children.clone(),
-                        row_offsets: run.row_offsets.clone(),
+                        children: Arc::clone(&run.children),
+                        row_offsets: Arc::clone(&run.row_offsets),
                         owned: AtomicBool::new(true),
+                        satisfied_mask: run.satisfied_mask,
                     });
                     runs.push(Arc::clone(&stolen_run));
                     return Some((stolen_run, true));

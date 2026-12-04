@@ -13,6 +13,7 @@ merge = ["probe", "scandal/merge"]
 
 [dependencies]
 scandal = { path = "../scandal", default-features = false }
+flatbuffers.workspace = true
 vortex-array.workspace = true
 vortex-buffer.workspace = true
 vortex-error.workspace = true
@@ -42,6 +43,10 @@ required-features = ["probe"]
 
 [[test]]
 name = "merge_e2e"
+required-features = ["merge"]
+
+[[test]]
+name = "passthrough_writer_e2e"
 required-features = ["merge"]
 
 [lints]

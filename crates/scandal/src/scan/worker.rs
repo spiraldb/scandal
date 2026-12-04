@@ -121,6 +121,7 @@ enum LeasePhase {
 #[derive(Debug)]
 struct PendingIo {
     lease: Lease,
+    satisfied_mask: u64,
     phase: LeasePhase,
     batch: ReadBatch,
     targets: Vec<ReadTarget>,
@@ -270,6 +271,15 @@ impl Worker {
     }
 
     #[inline]
+    fn has_unsatisfied_conjuncts(&self, satisfied_mask: u64) -> bool {
+        self.blueprint
+            .conjuncts
+            .iter()
+            .enumerate()
+            .any(|(idx, _)| idx >= 64 || (satisfied_mask & (1_u64 << idx)) == 0)
+    }
+
+    #[inline]
     fn flush_telemetry(&mut self) {
         let cur = HostScanTelemetry {
             cpu_work_ns: self.stats.cpu_work_ns,
@@ -378,20 +388,21 @@ impl Worker {
             return self.poll_pending_io(pending, dt);
         }
 
-        match self.frontier.pop() {
-            Some(FrontierWork::Lease(lease)) => {
+        match self.frontier.pop_with_satisfied() {
+            Some((FrontierWork::Lease(lease), satisfied_mask)) => {
                 self.stats.cpu_work_ns = self.stats.cpu_work_ns.saturating_add(dt);
-                self.start_lease(lease)
+                self.start_lease(lease, satisfied_mask)
             }
-            Some(FrontierWork::Scout(scout)) => {
+            Some((FrontierWork::Scout(scout), satisfied_mask)) => {
                 self.stats.cpu_work_ns = self.stats.cpu_work_ns.saturating_add(dt);
-                self.expand_scout(scout);
+                self.expand_scout(scout, satisfied_mask);
                 self.frontier.finish_scout();
                 self.stats.yields += 1;
                 Ok(Progress::Yield)
             }
             None => {
                 if let Some(ref run) = self.local_run {
+                    let run_satisfied = run.satisfied_mask;
                     self.frontier.begin_scout();
                     if let Some(idx) = run.cursor.claim_next()
                         && let Some(child) =
@@ -403,7 +414,7 @@ impl Worker {
                             plan: Arc::clone(child),
                         };
                         self.stats.cpu_work_ns = self.stats.cpu_work_ns.saturating_add(dt);
-                        self.expand_scout(scout);
+                        self.expand_scout(scout, run_satisfied);
                         self.frontier.finish_scout();
                         self.stats.yields += 1;
                         return Ok(Progress::Yield);
@@ -457,7 +468,7 @@ impl Worker {
         }
     }
 
-    fn expand_scout(&mut self, scout: Scout) {
+    fn expand_scout(&mut self, scout: Scout, mut satisfied_mask: u64) {
         if self.is_past_limit_cutoff(scout.row_range.start) {
             self.telemetry.mark_cancelled_early();
             if let Some(ref ob) = self.order_buffer {
@@ -468,21 +479,27 @@ impl Worker {
         match scout.plan.as_ref() {
             Plan::Concat { children, .. } => {
                 if children.len() > 1 {
-                    let run = Arc::new(ConcatRun::new(
-                        scout.row_range.start,
-                        children.clone(),
-                        SeekGranularity::Row,
-                    ));
+                    let run = Arc::new(
+                        ConcatRun::new(
+                            scout.row_range.start,
+                            children.clone(),
+                            SeekGranularity::Row,
+                        )
+                        .with_satisfied_mask(satisfied_mask),
+                    );
                     self.frontier.push_concat_run(run);
                 } else {
                     let mut offset = scout.row_range.start;
                     for child in children {
                         let len = child.row_count();
                         let end = offset.saturating_add(len);
-                        self.frontier.push_scout(Scout {
-                            row_range: offset..end,
-                            plan: Arc::clone(child),
-                        });
+                        self.frontier.push_scout_with_satisfied(
+                            Scout {
+                                row_range: offset..end,
+                                plan: Arc::clone(child),
+                            },
+                            satisfied_mask,
+                        );
                         offset = end;
                     }
                 }
@@ -499,7 +516,23 @@ impl Worker {
                         IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
                     let waker = Waker::noop();
                     let mut cx = Context::from_waker(waker);
-                    for c in &self.blueprint.conjuncts {
+                    for (c_idx, c) in self.blueprint.conjuncts.iter().enumerate() {
+                        if c_idx < 64 && (satisfied_mask & (1_u64 << c_idx)) != 0 {
+                            continue;
+                        }
+                        for (z, is_live) in zone_live.iter_mut().enumerate() {
+                            if *is_live && c.falsify.eval(&|col| zones.zone_stats(z, col)) {
+                                *is_live = false;
+                                self.stats.zones_pruned_static += 1;
+                            }
+                        }
+                        if zone_live.iter().all(|&b| !b) {
+                            self.flush_telemetry();
+                            if let Some(ref ob) = self.order_buffer {
+                                drop(ob.guard(scout.row_range));
+                            }
+                            return;
+                        }
                         if let Some(col) =
                             c.filter_cols.indices().and_then(|ids| ids.first().copied())
                         {
@@ -614,9 +647,24 @@ impl Worker {
                     self.flush_telemetry();
                 }
 
+                // 2b. Symbolic `satisfy(C_i)`: mark conjuncts guaranteed `DefinitelyTrue` across all surviving zones!
+                if nzones > 0 {
+                    for (c_idx, c) in self.blueprint.conjuncts.iter().enumerate() {
+                        if c_idx >= 64 || (satisfied_mask & (1_u64 << c_idx)) != 0 {
+                            continue;
+                        }
+                        let all_satisfied = (0..nzones)
+                            .filter(|&z| zone_live[z])
+                            .all(|z| c.satisfy.eval(&|col| zones.zone_stats(z, col)));
+                        if all_satisfied {
+                            satisfied_mask |= 1_u64 << c_idx;
+                        }
+                    }
+                }
+
                 // 3. Zero-I/O aggregate summaries when no filter can exclude surviving rows.
-                let has_any_filter =
-                    !self.blueprint.conjuncts.is_empty() || self.has_active_dynamic_cols();
+                let has_any_filter = self.has_unsatisfied_conjuncts(satisfied_mask)
+                    || self.has_active_dynamic_cols();
                 if !self.blueprint.aggregates.is_empty()
                     && crate::scan::ScanAggState::can_pushdown(
                         self.blueprint.row_space,
@@ -689,11 +737,14 @@ impl Worker {
                         }
                         return;
                     }
-                    self.frontier.push_lease(Lease {
-                        row_range: scout.row_range,
-                        live_rows: fallback_rows,
-                        plan: Arc::clone(data),
-                    });
+                    self.frontier.push_lease_with_satisfied(
+                        Lease {
+                            row_range: scout.row_range,
+                            live_rows: fallback_rows,
+                            plan: Arc::clone(data),
+                        },
+                        satisfied_mask,
+                    );
                     return;
                 }
 
@@ -712,18 +763,24 @@ impl Worker {
                         }
                         return;
                     }
-                    self.frontier.push_lease(Lease {
-                        row_range: scout.row_range,
-                        live_rows: live_rs,
-                        plan: Arc::clone(data),
-                    });
+                    self.frontier.push_lease_with_satisfied(
+                        Lease {
+                            row_range: scout.row_range,
+                            live_rows: live_rs,
+                            plan: Arc::clone(data),
+                        },
+                        satisfied_mask,
+                    );
                     return;
                 }
 
-                self.frontier.push_scout(Scout {
-                    row_range: scout.row_range,
-                    plan: Arc::clone(data),
-                });
+                self.frontier.push_scout_with_satisfied(
+                    Scout {
+                        row_range: scout.row_range,
+                        plan: Arc::clone(data),
+                    },
+                    satisfied_mask,
+                );
             }
             Plan::Deleted { data, deletes } => {
                 let len = scout.row_range.end.saturating_sub(scout.row_range.start);
@@ -746,11 +803,14 @@ impl Worker {
                     }
                     return;
                 }
-                self.frontier.push_lease(Lease {
-                    row_range: scout.row_range,
-                    live_rows: live,
-                    plan: Arc::clone(data),
-                });
+                self.frontier.push_lease_with_satisfied(
+                    Lease {
+                        row_range: scout.row_range,
+                        live_rows: live,
+                        plan: Arc::clone(data),
+                    },
+                    satisfied_mask,
+                );
             }
             Plan::Struct { .. }
             | Plan::Leaf(_)
@@ -758,11 +818,14 @@ impl Worker {
             | Plan::Nested(_)
             | Plan::Lazy(_) => {
                 let len = scout.row_range.end.saturating_sub(scout.row_range.start);
-                self.frontier.push_lease(Lease {
-                    row_range: scout.row_range,
-                    live_rows: RowSet::from_range(0..len),
-                    plan: scout.plan,
-                });
+                self.frontier.push_lease_with_satisfied(
+                    Lease {
+                        row_range: scout.row_range,
+                        live_rows: RowSet::from_range(0..len),
+                        plan: scout.plan,
+                    },
+                    satisfied_mask,
+                );
             }
         }
     }
@@ -798,6 +861,7 @@ impl Worker {
     fn apply_dict_codes_filter(
         &mut self,
         bp: &Blueprint,
+        satisfied_mask: u64,
         c_idx: usize,
         order: &[usize],
         step: usize,
@@ -828,9 +892,10 @@ impl Worker {
         }
         let decode_cols = bp.masks.project_and_agg_cols(&bp.aggregates);
         let still_needed = decode_cols.contains(target_col)
-            || order[step + 1..]
-                .iter()
-                .any(|&next_c| bp.conjuncts[next_c].filter_cols.contains(target_col));
+            || order[step + 1..].iter().any(|&next_c| {
+                (next_c >= 64 || (satisfied_mask & (1_u64 << next_c)) == 0)
+                    && bp.conjuncts[next_c].filter_cols.contains(target_col)
+            });
         if surv < len {
             *active_rows = Self::narrow_active_rows(active_rows, &mask, surv);
             if still_needed {
@@ -847,7 +912,94 @@ impl Worker {
         Ok(true)
     }
 
-    fn start_lease(&mut self, lease: Lease) -> VortexResult<Progress> {
+    /// Unwraps any nested `Plan::Deleted` or `Plan::Zoned` wrappers on a `Lease`,
+    /// refining `lease.live_rows` and updating `satisfied_mask`. Returns `false` if empty.
+    fn peel_lease_wrappers(&mut self, lease: &mut Lease, satisfied_mask: &mut u64) -> bool {
+        loop {
+            let cur_plan = Arc::clone(&lease.plan);
+            match cur_plan.as_ref() {
+                Plan::Deleted { data, deletes } => {
+                    if let Some(init) = deletes.initial_mask() {
+                        lease.live_rows = lease.live_rows.difference(init);
+                    } else {
+                        let mut io_cx =
+                            IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
+                        let waker = Waker::noop();
+                        let mut cx = Context::from_waker(waker);
+                        let mut fut = deletes.fetch_deleted(&lease.live_rows, &mut io_cx);
+                        if let Poll::Ready(Ok(deleted)) = fut.as_mut().poll(&mut cx) {
+                            lease.live_rows = lease.live_rows.difference(&deleted);
+                        }
+                    }
+                    if lease.live_rows.is_empty() {
+                        return false;
+                    }
+                    lease.plan = Arc::clone(data);
+                }
+                Plan::Zoned { data, zones } => {
+                    let bounds = zones.zone_bounds();
+                    let nzones = bounds.len();
+                    if nzones == 0 {
+                        lease.plan = Arc::clone(data);
+                        continue;
+                    }
+                    let mut zone_live: Vec<bool> = (0..nzones)
+                        .map(|z| {
+                            bounds.range(z).is_some_and(|r| {
+                                !lease.live_rows.intersect(&RowSet::from_range(r)).is_empty()
+                            })
+                        })
+                        .collect();
+                    let prev_pruned = self.stats.zones_pruned_static;
+                    let mut pruned_any = false;
+                    for (c_idx, c) in self.blueprint.conjuncts.iter().enumerate() {
+                        if c_idx < 64 && (*satisfied_mask & (1_u64 << c_idx)) != 0 {
+                            continue;
+                        }
+                        for (z, is_live) in zone_live.iter_mut().enumerate() {
+                            if *is_live && c.falsify.eval(&|col| zones.zone_stats(z, col)) {
+                                *is_live = false;
+                                pruned_any = true;
+                                self.stats.zones_pruned_static += 1;
+                            }
+                        }
+                    }
+                    if self.stats.zones_pruned_static > prev_pruned {
+                        self.flush_telemetry();
+                    }
+                    if zone_live.iter().all(|&b| !b) {
+                        return false;
+                    }
+                    for (c_idx, c) in self.blueprint.conjuncts.iter().enumerate() {
+                        if c_idx >= 64 || (*satisfied_mask & (1_u64 << c_idx)) != 0 {
+                            continue;
+                        }
+                        if (0..nzones)
+                            .filter(|&z| zone_live[z])
+                            .all(|z| c.satisfy.eval(&|col| zones.zone_stats(z, col)))
+                        {
+                            *satisfied_mask |= 1_u64 << c_idx;
+                        }
+                    }
+                    if pruned_any {
+                        let surviving: Vec<_> = (0..nzones)
+                            .filter(|&z| zone_live[z])
+                            .filter_map(|z| bounds.range(z))
+                            .collect();
+                        lease.live_rows =
+                            lease.live_rows.intersect(&RowSet::from_ranges(surviving));
+                        if lease.live_rows.is_empty() {
+                            return false;
+                        }
+                    }
+                    lease.plan = Arc::clone(data);
+                }
+                _ => return true,
+            }
+        }
+    }
+
+    fn start_lease(&mut self, mut lease: Lease, mut satisfied_mask: u64) -> VortexResult<Progress> {
         if self.is_past_limit_cutoff(lease.row_range.start) {
             self.telemetry.mark_cancelled_early();
             if let Some(ref ob) = self.order_buffer {
@@ -870,15 +1022,19 @@ impl Worker {
             self.stats.yields += 1;
             return Ok(Progress::Yield);
         }
-        // Late materialization: if blueprint has conjuncts (or runtime DynamicFilter is active)
+        if !self.peel_lease_wrappers(&mut lease, &mut satisfied_mask) {
+            let _ = self.span_guard.take();
+            self.stats.yields += 1;
+            return Ok(Progress::Yield);
+        }
+        // Late materialization: if blueprint has unsatisfied conjuncts (or runtime DynamicFilter is active)
         // and plan is Struct, Dict, or single-column Leaf, evaluate filter columns before projection.
+        let has_unsatisfied_static = self.has_unsatisfied_conjuncts(satisfied_mask);
         let can_filter_plan = matches!(lease.plan.as_ref(), Plan::Struct { .. })
             || Self::peel_dict_plan(&lease.plan).is_some()
             || (self.has_active_dynamic_cols() && matches!(lease.plan.as_ref(), Plan::Leaf(_)));
-        if (!self.blueprint.conjuncts.is_empty() || self.has_active_dynamic_cols())
-            && can_filter_plan
-        {
-            return self.start_filter_then_project(lease);
+        if (has_unsatisfied_static || self.has_active_dynamic_cols()) && can_filter_plan {
+            return self.start_filter_then_project(lease, satisfied_mask);
         }
         let decode_cols = self
             .blueprint
@@ -890,12 +1046,19 @@ impl Worker {
             let bufs = ReadBuffers::empty();
             return self.decode_lease(&lease, &bufs);
         }
-        self.submit_io(lease, LeasePhase::Project, reqs, ReadBuffers::empty())
+        self.submit_io(
+            lease,
+            satisfied_mask,
+            LeasePhase::Project,
+            reqs,
+            ReadBuffers::empty(),
+        )
     }
 
     fn submit_io(
         &mut self,
         lease: Lease,
+        satisfied_mask: u64,
         phase: LeasePhase,
         reqs: Vec<IoRequest>,
         carried_bufs: ReadBuffers,
@@ -912,6 +1075,7 @@ impl Worker {
         self.poll_pending_io(
             PendingIo {
                 lease,
+                satisfied_mask,
                 phase,
                 batch,
                 targets,
@@ -921,17 +1085,29 @@ impl Worker {
         )
     }
 
-    fn start_filter_then_project(&mut self, lease: Lease) -> VortexResult<Progress> {
+    fn start_filter_then_project(
+        &mut self,
+        lease: Lease,
+        satisfied_mask: u64,
+    ) -> VortexResult<Progress> {
         let order = self
             .ewma
             .ordered_conjuncts(self.blueprint.conjuncts.len(), 0);
         let active_rows = lease.live_rows.clone();
-        self.advance_filter_step(lease, order, 0, active_rows, &ReadBuffers::empty())
+        self.advance_filter_step(
+            lease,
+            satisfied_mask,
+            order,
+            0,
+            active_rows,
+            &ReadBuffers::empty(),
+        )
     }
 
     fn advance_filter_step(
         &mut self,
         lease: Lease,
+        satisfied_mask: u64,
         order: Vec<usize>,
         mut step: usize,
         mut active_rows: RowSet,
@@ -942,6 +1118,10 @@ impl Worker {
 
         while step < order.len() {
             let c_idx = order[step];
+            if c_idx < 64 && (satisfied_mask & (1_u64 << c_idx)) != 0 {
+                step += 1;
+                continue;
+            }
             let conjunct = &bp.conjuncts[c_idx];
             let filter_fields_opt: Option<Vec<(FieldId, Arc<Plan>)>> = match lease.plan.as_ref() {
                 Plan::Struct { fields, .. } => Some(fields.fields(&conjunct.filter_cols)?),
@@ -974,6 +1154,7 @@ impl Worker {
                     if !missing_vals.is_empty() {
                         return self.submit_io(
                             lease,
+                            satisfied_mask,
                             LeasePhase::DictValues {
                                 order,
                                 step,
@@ -988,6 +1169,7 @@ impl Worker {
                     }
                     return self.finish_dict_values_step(
                         lease,
+                        satisfied_mask,
                         order,
                         step,
                         active_rows,
@@ -1011,6 +1193,7 @@ impl Worker {
                 if !missing.is_empty() {
                     return self.submit_io(
                         lease,
+                        satisfied_mask,
                         LeasePhase::Filter {
                             order,
                             step,
@@ -1050,9 +1233,10 @@ impl Worker {
                     active_rows = Self::narrow_active_rows(&active_rows, &mask, surv);
                     for (id, arr) in decoded_cols {
                         let still_needed = decode_cols.contains(id)
-                            || order[step + 1..]
-                                .iter()
-                                .any(|&next_c| bp.conjuncts[next_c].filter_cols.contains(id));
+                            || order[step + 1..].iter().any(|&next_c| {
+                                (next_c >= 64 || (satisfied_mask & (1_u64 << next_c)) == 0)
+                                    && bp.conjuncts[next_c].filter_cols.contains(id)
+                            });
                         if still_needed && let Ok(filtered) = arr.filter(mask.clone()) {
                             self.col_cache.insert(id, active_rows.clone(), filtered);
                         }
@@ -1063,12 +1247,13 @@ impl Worker {
         }
 
         self.refresh_dynamic_snapshot();
-        self.advance_dynamic_filter_step(lease, 0, active_rows, bufs)
+        self.advance_dynamic_filter_step(lease, satisfied_mask, 0, active_rows, bufs)
     }
 
     fn advance_dynamic_filter_step(
         &mut self,
         mut lease: Lease,
+        satisfied_mask: u64,
         mut dyn_step: usize,
         mut active_rows: RowSet,
         bufs: &ReadBuffers,
@@ -1114,6 +1299,7 @@ impl Worker {
                         if !missing.is_empty() {
                             return self.submit_io(
                                 lease,
+                                satisfied_mask,
                                 LeasePhase::DynamicFilter {
                                     dyn_step,
                                     active_rows,
@@ -1162,7 +1348,13 @@ impl Worker {
             .filter(|r| bufs.get(&r.target).is_none())
             .collect();
         if !missing_proj.is_empty() {
-            return self.submit_io(lease, LeasePhase::Project, missing_proj, bufs.clone());
+            return self.submit_io(
+                lease,
+                satisfied_mask,
+                LeasePhase::Project,
+                missing_proj,
+                bufs.clone(),
+            );
         }
         self.decode_lease(&lease, bufs)
     }
@@ -1171,6 +1363,7 @@ impl Worker {
     fn finish_dict_values_step(
         &mut self,
         lease: Lease,
+        satisfied_mask: u64,
         order: Vec<usize>,
         step: usize,
         mut active_rows: RowSet,
@@ -1210,6 +1403,7 @@ impl Worker {
         if !missing_codes.is_empty() {
             return self.submit_io(
                 lease,
+                satisfied_mask,
                 LeasePhase::DictCodes {
                     order,
                     step,
@@ -1225,6 +1419,7 @@ impl Worker {
         }
         if !self.apply_dict_codes_filter(
             &bp,
+            satisfied_mask,
             c_idx,
             &order,
             step,
@@ -1239,7 +1434,7 @@ impl Worker {
             self.stats.yields += 1;
             return Ok(Progress::Yield);
         }
-        self.advance_filter_step(lease, order, step + 1, active_rows, bufs)
+        self.advance_filter_step(lease, satisfied_mask, order, step + 1, active_rows, bufs)
     }
 
     fn poll_pending_io(&mut self, pending: PendingIo, dt: u64) -> VortexResult<Progress> {
@@ -1250,12 +1445,20 @@ impl Worker {
                 let mut entries: Vec<_> = pending.carried_bufs.into_entries();
                 entries.extend(pending.targets.into_iter().zip(handles));
                 let bufs = ReadBuffers::from_entries(entries);
+                let satisfied_mask = pending.satisfied_mask;
                 match pending.phase {
                     LeasePhase::Filter {
                         order,
                         step,
                         active_rows,
-                    } => self.advance_filter_step(pending.lease, order, step, active_rows, &bufs),
+                    } => self.advance_filter_step(
+                        pending.lease,
+                        satisfied_mask,
+                        order,
+                        step,
+                        active_rows,
+                        &bufs,
+                    ),
                     LeasePhase::DictValues {
                         order,
                         step,
@@ -1265,6 +1468,7 @@ impl Worker {
                         values_plan,
                     } => self.finish_dict_values_step(
                         pending.lease,
+                        satisfied_mask,
                         order,
                         step,
                         active_rows,
@@ -1286,6 +1490,7 @@ impl Worker {
                         let c_idx = order[step];
                         if !self.apply_dict_codes_filter(
                             &bp,
+                            satisfied_mask,
                             c_idx,
                             &order,
                             step,
@@ -1300,13 +1505,21 @@ impl Worker {
                             self.stats.yields += 1;
                             return Ok(Progress::Yield);
                         }
-                        self.advance_filter_step(pending.lease, order, step + 1, active_rows, &bufs)
+                        self.advance_filter_step(
+                            pending.lease,
+                            satisfied_mask,
+                            order,
+                            step + 1,
+                            active_rows,
+                            &bufs,
+                        )
                     }
                     LeasePhase::DynamicFilter {
                         dyn_step,
                         active_rows,
                     } => self.advance_dynamic_filter_step(
                         pending.lease,
+                        satisfied_mask,
                         dyn_step,
                         active_rows,
                         &bufs,
@@ -1679,6 +1892,23 @@ impl Worker {
     }
 }
 
+enum Utf8ByteMatcher<'a> {
+    Contains(memchr::memmem::Finder<'a>),
+    StartsWith(&'a [u8]),
+    EndsWith(&'a [u8]),
+}
+
+impl Utf8ByteMatcher<'_> {
+    #[inline]
+    fn matches(&self, slice: &[u8]) -> bool {
+        match self {
+            Self::Contains(finder) => finder.find(slice).is_some(),
+            Self::StartsWith(prefix) => slice.starts_with(prefix),
+            Self::EndsWith(suffix) => slice.ends_with(suffix),
+        }
+    }
+}
+
 impl Worker {
     /// Evaluates a residual `PredicateExpr` vectorized over decoded `(FieldId, ArrayRef)` columns,
     /// preserving SQL 3-valued logic via nullable `BoolArray` + `to_mask_fill_null_false()`.
@@ -1688,10 +1918,46 @@ impl Worker {
         len: usize,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Mask> {
+        if let PredicateExpr::CustomPredicate {
+            cols: arg_cols,
+            eval,
+        } = expr
+        {
+            let mut inputs = Vec::with_capacity(arg_cols.len());
+            for cid in arg_cols {
+                let arr = cols
+                    .iter()
+                    .find(|(id, _)| id == cid)
+                    .map(|(_, a)| a.clone())
+                    .ok_or_else(|| {
+                        vortex_error::vortex_err!("missing col {:?} for CustomPredicate", cid)
+                    })?;
+                inputs.push(arr);
+            }
+            return eval(&inputs, len, ctx);
+        }
         let bool_arr = Self::eval_predicate_bool(expr, cols, len, ctx)?;
         bool_arr
             .execute::<BoolArray>(ctx)?
             .to_mask_fill_null_false(ctx)
+    }
+
+    fn map_compare_op(op: CompareOp) -> CompareOperator {
+        match op {
+            CompareOp::Eq => CompareOperator::Eq,
+            CompareOp::NotEq => CompareOperator::NotEq,
+            CompareOp::Lt => CompareOperator::Lt,
+            CompareOp::Lte => CompareOperator::Lte,
+            CompareOp::Gt => CompareOperator::Gt,
+            CompareOp::Gte => CompareOperator::Gte,
+        }
+    }
+
+    fn map_compare_mode(mode: CompareMode) -> VxCompareMode {
+        match mode {
+            CompareMode::Float => VxCompareMode::new(FloatOrder::Ieee754),
+            CompareMode::TotalOrder => VxCompareMode::TOTAL_ORDER,
+        }
     }
 
     fn eval_predicate_bool(
@@ -1728,8 +1994,31 @@ impl Worker {
                     .ok_or_else(|| {
                         vortex_error::vortex_err!("missing col {:?} for Contains", col)
                     })?;
-                let finder = memchr::memmem::Finder::new(needle.as_bytes());
-                Self::eval_contains_array(arr, &finder, ctx)
+                let matcher =
+                    Utf8ByteMatcher::Contains(memchr::memmem::Finder::new(needle.as_bytes()));
+                Self::eval_utf8_bytes_array(arr, &matcher, ctx)
+            }
+            PredicateExpr::StartsWith { col, prefix } => {
+                let arr = cols
+                    .iter()
+                    .find(|(id, _)| id == col)
+                    .map(|(_, a)| a)
+                    .ok_or_else(|| {
+                        vortex_error::vortex_err!("missing col {:?} for StartsWith", col)
+                    })?;
+                let matcher = Utf8ByteMatcher::StartsWith(prefix.as_bytes());
+                Self::eval_utf8_bytes_array(arr, &matcher, ctx)
+            }
+            PredicateExpr::EndsWith { col, suffix } => {
+                let arr = cols
+                    .iter()
+                    .find(|(id, _)| id == col)
+                    .map(|(_, a)| a)
+                    .ok_or_else(|| {
+                        vortex_error::vortex_err!("missing col {:?} for EndsWith", col)
+                    })?;
+                let matcher = Utf8ByteMatcher::EndsWith(suffix.as_bytes());
+                Self::eval_utf8_bytes_array(arr, &matcher, ctx)
             }
             PredicateExpr::IsNull(col) => {
                 let arr = cols
@@ -1760,19 +2049,32 @@ impl Worker {
                         vortex_error::vortex_err!("missing col {:?} for Compare", col)
                     })?;
                 let rhs = ConstantArray::new(lit.clone(), len).into_array();
-                let cmp_op = match op {
-                    CompareOp::Eq => CompareOperator::Eq,
-                    CompareOp::NotEq => CompareOperator::NotEq,
-                    CompareOp::Lt => CompareOperator::Lt,
-                    CompareOp::Lte => CompareOperator::Lte,
-                    CompareOp::Gt => CompareOperator::Gt,
-                    CompareOp::Gte => CompareOperator::Gte,
-                };
-                let vx_mode = match mode {
-                    CompareMode::Float => VxCompareMode::new(FloatOrder::Ieee754),
-                    CompareMode::TotalOrder => VxCompareMode::TOTAL_ORDER,
-                };
-                arr.compare(rhs, cmp_op, vx_mode)
+                arr.compare(
+                    rhs,
+                    Self::map_compare_op(*op),
+                    Self::map_compare_mode(*mode),
+                )
+            }
+            PredicateExpr::ColCmp { lhs, op, rhs, mode } => {
+                let lhs_arr = cols
+                    .iter()
+                    .find(|(id, _)| id == lhs)
+                    .map(|(_, a)| a)
+                    .ok_or_else(|| {
+                        vortex_error::vortex_err!("missing lhs col {:?} for ColCmp", lhs)
+                    })?;
+                let rhs_arr = cols
+                    .iter()
+                    .find(|(id, _)| id == rhs)
+                    .map(|(_, a)| a.clone())
+                    .ok_or_else(|| {
+                        vortex_error::vortex_err!("missing rhs col {:?} for ColCmp", rhs)
+                    })?;
+                lhs_arr.compare(
+                    rhs_arr,
+                    Self::map_compare_op(*op),
+                    Self::map_compare_mode(*mode),
+                )
             }
             PredicateExpr::Column(col) => cols
                 .iter()
@@ -1813,23 +2115,41 @@ impl Worker {
                 }
                 func.eval(&inputs, len)
             }
+            PredicateExpr::CustomPredicate {
+                cols: arg_cols,
+                eval,
+            } => {
+                let mut inputs = Vec::with_capacity(arg_cols.len());
+                for cid in arg_cols {
+                    let arr = cols
+                        .iter()
+                        .find(|(id, _)| id == cid)
+                        .map(|(_, a)| a.clone())
+                        .ok_or_else(|| {
+                            vortex_error::vortex_err!("missing col {:?} for CustomPredicate", cid)
+                        })?;
+                    inputs.push(arr);
+                }
+                let mask = eval(&inputs, len, ctx)?;
+                Ok(BoolArray::new(mask.to_bit_buffer(), Validity::NonNullable).into_array())
+            }
         }
     }
 
-    fn eval_contains_array(
+    fn eval_utf8_bytes_array(
         arr: &ArrayRef,
-        finder: &memchr::memmem::Finder<'_>,
+        matcher: &Utf8ByteMatcher<'_>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         if let Some(dict) = arr.as_opt::<vortex_array::arrays::Dict>() {
-            let val_bools = Self::eval_contains_array(dict.values(), finder, ctx)?;
+            let val_bools = Self::eval_utf8_bytes_array(dict.values(), matcher, ctx)?;
             return vortex_array::arrays::DictArray::try_new(dict.codes().clone(), val_bools)
                 .map(IntoArray::into_array);
         }
         if let Some(chunked) = arr.as_opt::<vortex_array::arrays::Chunked>() {
             let mut out_chunks = Vec::with_capacity(chunked.nchunks());
             for i in 0..chunked.nchunks() {
-                out_chunks.push(Self::eval_contains_array(chunked.chunk(i), finder, ctx)?);
+                out_chunks.push(Self::eval_utf8_bytes_array(chunked.chunk(i), matcher, ctx)?);
             }
             return vortex_array::arrays::ChunkedArray::try_new(
                 out_chunks,
@@ -1850,7 +2170,7 @@ impl Worker {
                 let len = view.size as usize;
                 &vbv.buffer(view.buffer_index as usize).as_slice()[off..off + len]
             };
-            finder.find(slice).is_some()
+            matcher.matches(slice)
         });
         Ok(
             BoolArray::new(vortex_buffer::BitBuffer::from_iter(flags), arr.validity()?)

@@ -108,7 +108,7 @@ window.SCANDAL_EXPLAINER_DATA = {
       badge: "Morsel-Driven Sync Pull",
       color: "#ca8a04",
       adapter: "SyncPullScanner + HostIoDriver::execute_read_sync",
-      ioModel: "Caller-owned worker threads call next_batch() synchronously with explicit now_ns; zero background Tokio runtime, zero thread spawns (+5.0% / 121 ps/row wrapper overhead on 6M Parquet rows).",
+      ioModel: "Caller-owned worker threads call next_batch() synchronously with explicit now_ns; zero background Tokio runtime, zero thread spawns (+5.0% / 121 ps/row wrapper overhead on 6M Parquet rows). Real DuckDB v1.5.2 VTab (scandal_vortex) beats native read_parquet on 7-col TPC-H Q1 (19.34 vs 20.69 ms) and Wide 2-col proj (2.88 vs 3.14 ms).",
       pushdown: "Property-driven AggregateFn (CountStar, MinMax, SumFixedWidth) resolves 0-I/O zone aggregates when RowSpace::Dense && null_count == 0 && deletes == None."
     },
     {

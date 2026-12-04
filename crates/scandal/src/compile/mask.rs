@@ -92,6 +92,10 @@ impl QueryMasks {
         }
     }
 
+    pub(crate) fn collect_cols_into(expr: &PredicateExpr, out: &mut Vec<FieldId>) {
+        Self::collect_cols(expr, out);
+    }
+
     fn collect_cols(expr: &PredicateExpr, out: &mut Vec<FieldId>) {
         match expr {
             PredicateExpr::Literal(_) | PredicateExpr::Exists => {}
@@ -100,8 +104,15 @@ impl QueryMasks {
             | PredicateExpr::IsNull(id)
             | PredicateExpr::IsNotNull(id)
             | PredicateExpr::Contains { col: id, .. }
+            | PredicateExpr::StartsWith { col: id, .. }
+            | PredicateExpr::EndsWith { col: id, .. }
             | PredicateExpr::Fallible { col: id, .. } => out.push(*id),
+            PredicateExpr::ColCmp { lhs, rhs, .. } => {
+                out.push(*lhs);
+                out.push(*rhs);
+            }
             PredicateExpr::CustomScalar { cols, .. } => out.extend_from_slice(cols),
+            PredicateExpr::CustomPredicate { cols, .. } => out.extend_from_slice(cols),
             PredicateExpr::And(children) => {
                 for child in children {
                     Self::collect_cols(child, out);

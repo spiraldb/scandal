@@ -6,6 +6,8 @@ pub mod leaf;
 pub mod list_pack;
 #[cfg(feature = "merge")]
 pub mod merge;
+#[cfg(feature = "merge")]
+pub mod passthrough_writer;
 pub mod registry;
 #[cfg(feature = "probe")]
 pub mod sorted_probe;
@@ -49,6 +51,10 @@ pub use leaf::{FlatLowerer, VortexFlatLeaf};
 pub use list_pack::{ListLowerer, ListViewLowerer, VortexListLeaf, VortexListNode};
 #[cfg(feature = "merge")]
 pub use merge::{VortexMergeExt, VortexMergeRun};
+#[cfg(feature = "merge")]
+pub use passthrough_writer::{
+    PassthroughRunSource, PassthroughWriteResult, PassthroughWriteStats, VortexPassthroughWriter,
+};
 pub use registry::{
     DecodedSegmentCache, VortexLayoutLowerer, VortexLowerCx, VortexLowererRegistry,
     VortexSharedState,
@@ -1283,7 +1289,7 @@ mod tests {
                 Some(file_bytes.len() as u64),
             ));
 
-            let layout = vxf.footer().layout().clone();
+            let layout = Arc::clone(vxf.footer().layout());
             let segment_map = Arc::clone(vxf.footer().segment_map());
             let segments = vxf.segment_source();
 

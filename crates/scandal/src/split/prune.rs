@@ -438,7 +438,21 @@ impl ZonedPruneDriver {
                     }
                 }
                 for c in &self.blueprint.conjuncts {
-                    if c.falsify.eval(&|fid| per_col.get(&fid)) {
+                    if c.falsify
+                        .eval(&|fid| self.zones.zone_stats(z, fid).or_else(|| per_col.get(&fid)))
+                    {
+                        self.live[z] = false;
+                        break;
+                    }
+                }
+            }
+        } else if !self.blueprint.conjuncts.is_empty() {
+            for z in 0..nzones {
+                if !self.live[z] {
+                    continue;
+                }
+                for c in &self.blueprint.conjuncts {
+                    if c.falsify.eval(&|fid| self.zones.zone_stats(z, fid)) {
                         self.live[z] = false;
                         break;
                     }
@@ -473,9 +487,21 @@ impl ZonedPruneDriver {
 fn collect_falsify_cols(expr: &FalsifyExpr, out: &mut Vec<(FieldId, Option<DType>)>) {
     match expr {
         FalsifyExpr::Never | FalsifyExpr::Always => {}
-        FalsifyExpr::IsNull(col) | FalsifyExpr::CustomScalar { col, .. } => {
+        FalsifyExpr::IsNull(col)
+        | FalsifyExpr::IsNotNull(col)
+        | FalsifyExpr::StartsWith { col, .. }
+        | FalsifyExpr::EndsWith { col, .. }
+        | FalsifyExpr::CustomScalar { col, .. } => {
             if !out.iter().any(|(c, _)| c == col) {
                 out.push((*col, None));
+            }
+        }
+        FalsifyExpr::ColCmp { lhs, rhs, .. } => {
+            if !out.iter().any(|(c, _)| c == lhs) {
+                out.push((*lhs, None));
+            }
+            if !out.iter().any(|(c, _)| c == rhs) {
+                out.push((*rhs, None));
             }
         }
         FalsifyExpr::Compare { col, lit, .. } => {

@@ -14,6 +14,7 @@ use vortex_array::{ArrayRef, Canonical, IntoArray};
 use vortex_error::{VortexResult, vortex_bail};
 use vortex_file::{Footer, SegmentSpec};
 use vortex_layout::LayoutRef;
+use vortex_layout::layouts::chunked::Chunked;
 use vortex_layout::layouts::flat::Flat;
 use vortex_layout::layouts::zoned::{MAX_IS_TRUNCATED, MIN_IS_TRUNCATED, Zoned};
 use vortex_session::VortexSession;
@@ -25,10 +26,12 @@ use scandal::kernel::{ProbeKey, SortOrder, ZoneKeySpan};
 use scandal::plan::{ColMask, FieldId, Plan};
 use scandal::probe::sorted::{SortedProbe, SortedProbeOrderMode};
 
-/// Resolved Vortex `ZonedLayout` statistics segment descriptor (`slot(1)`) without an active `ReadBatch`.
+/// Resolved Vortex `ZonedLayout` statistics segment descriptor (`slot(1)`) without an active `ReadBatch`,
+/// scoped to `[base_row .. base_row + row_count)`.
 #[derive(Clone, Debug)]
 pub struct VortexZoneMetaSpec {
     pub target: ReadTarget,
+    pub base_row: u64,
     pub zone_len: u64,
     pub row_count: u64,
     pub stats_layout: LayoutRef,
@@ -49,14 +52,15 @@ pub struct VortexZoneMetaFetch {
 pub struct VortexSemiJoinZones;
 
 impl VortexSemiJoinZones {
-    /// Resolves the `ReadTarget` and decode metadata for `key_col`'s `ZonedLayout` stats segment
-    /// without submitting I/O (`Ok(None)` if `key_col` is not wrapped in `ZonedLayout`).
-    pub fn resolve_spec(
+    /// Resolves all `ZonedLayout` stats segment descriptors covering `key_col` (`0..row_count`),
+    /// supporting both a single top-level `ZonedLayout` and a `ChunkedLayout` of per-group
+    /// `ZonedLayout` children (`Ok(None)` if `key_col` is not fully covered by `ZonedLayout`s).
+    pub fn resolve_specs(
         footer: &Footer,
         key_col: FieldId,
         object_id: ObjectId,
         session: &VortexSession,
-    ) -> VortexResult<Option<VortexZoneMetaSpec>> {
+    ) -> VortexResult<Option<Vec<VortexZoneMetaSpec>>> {
         let root = footer.layout();
         let row_count = root.row_count();
         if row_count == 0 {
@@ -68,44 +72,46 @@ impl VortexSemiJoinZones {
             };
             fl
         } else if key_col.0 == 0 {
-            root.clone()
+            Arc::clone(root)
         } else {
             return Ok(None);
         };
 
-        let Some(zone_len) = field_layout
-            .as_opt::<Zoned>()
-            .map(|z| u64::try_from(z.zone_len()).unwrap_or(0))
-            .filter(|&zl| zl > 0)
-        else {
-            return Ok(None);
-        };
-        let Some(stats_layout) = field_layout.slot(1)? else {
-            return Ok(None);
-        };
-        if stats_layout.as_opt::<Flat>().is_none() {
+        let mut out = Vec::new();
+        if !collect_zoned_specs_recursive(
+            &field_layout,
+            0,
+            footer.segment_map(),
+            object_id,
+            session,
+            &mut out,
+        )? || out.is_empty()
+        {
             return Ok(None);
         }
-        let seg_ids = stats_layout.segment_ids();
-        let Some(&seg_id) = seg_ids.first() else {
+        let covered: u64 = out.iter().map(|s| s.row_count).sum();
+        if covered != row_count {
             return Ok(None);
-        };
-        let seg_idx = usize::try_from(*seg_id).unwrap_or(usize::MAX);
-        let Some(spec): Option<&SegmentSpec> = footer.segment_map().get(seg_idx) else {
-            return Ok(None);
-        };
+        }
+        Ok(Some(out))
+    }
 
-        let target = ReadTarget::new(
-            object_id,
-            ByteRead::range_aligned(spec.offset, spec.length, spec.alignment),
-        );
-        Ok(Some(VortexZoneMetaSpec {
-            target,
-            zone_len,
-            row_count,
-            stats_layout,
-            session: session.clone(),
-        }))
+    /// Resolves the `ReadTarget` and decode metadata for `key_col`'s single top-level `ZonedLayout`
+    /// stats segment without submitting I/O (`Ok(None)` if `key_col` is unzoned or multi-group).
+    pub fn resolve_spec(
+        footer: &Footer,
+        key_col: FieldId,
+        object_id: ObjectId,
+        session: &VortexSession,
+    ) -> VortexResult<Option<VortexZoneMetaSpec>> {
+        let Some(mut specs) = Self::resolve_specs(footer, key_col, object_id, session)? else {
+            return Ok(None);
+        };
+        if specs.len() == 1 {
+            Ok(specs.pop())
+        } else {
+            Ok(None)
+        }
     }
 
     /// Initiates a 0-syscall `Priority::Pioneer` fetch of `key_col`'s `ZonedLayout` stats segment
@@ -145,6 +151,7 @@ impl VortexSemiJoinZones {
         order: SortOrder,
     ) -> VortexResult<Option<Vec<(Range<u64>, ZoneKeySpan<K>)>>> {
         Self::decode_spans_from_spec::<K>(
+            0,
             meta.zone_len,
             meta.row_count,
             &meta.stats_layout,
@@ -161,6 +168,7 @@ impl VortexSemiJoinZones {
         order: SortOrder,
     ) -> VortexResult<Option<Vec<(Range<u64>, ZoneKeySpan<K>)>>> {
         Self::decode_spans_from_spec::<K>(
+            spec.base_row,
             spec.zone_len,
             spec.row_count,
             &spec.stats_layout,
@@ -171,6 +179,7 @@ impl VortexSemiJoinZones {
     }
 
     fn decode_spans_from_spec<K: ProbeKey>(
+        base_row: u64,
         zone_len: u64,
         row_count: u64,
         stats_layout: &LayoutRef,
@@ -217,8 +226,9 @@ impl VortexSemiJoinZones {
                 Some(c) => scalar_u64(&c.execute_scalar(z, &mut ctx)?).unwrap_or(0),
                 None => 0,
             };
+            let global_range = (base_row + start)..(base_row + end);
             if null_count >= zone_rows {
-                out.push((start..end, ZoneKeySpan::NullOnly));
+                out.push((global_range, ZoneKeySpan::NullOnly));
                 continue;
             }
 
@@ -264,7 +274,7 @@ impl VortexSemiJoinZones {
                 std::mem::swap(&mut min_k, &mut max_k);
             }
             out.push((
-                start..end,
+                global_range,
                 ZoneKeySpan::Bounded {
                     min: min_k,
                     max: max_k,
@@ -274,6 +284,77 @@ impl VortexSemiJoinZones {
         }
         Ok(Some(out))
     }
+}
+
+fn collect_zoned_specs_recursive(
+    layout: &LayoutRef,
+    base_row: u64,
+    segment_map: &[SegmentSpec],
+    object_id: ObjectId,
+    session: &VortexSession,
+    out: &mut Vec<VortexZoneMetaSpec>,
+) -> VortexResult<bool> {
+    let row_count = layout.row_count();
+    if row_count == 0 {
+        return Ok(true);
+    }
+    if let Some(zoned) = layout.as_opt::<Zoned>() {
+        let zone_len = u64::try_from(zoned.zone_len()).unwrap_or(0);
+        if zone_len == 0 {
+            return Ok(false);
+        }
+        let Some(stats_layout) = layout.slot(1)? else {
+            return Ok(false);
+        };
+        if stats_layout.as_opt::<Flat>().is_none() {
+            return Ok(false);
+        }
+        let seg_ids = stats_layout.segment_ids();
+        let Some(&seg_id) = seg_ids.first() else {
+            return Ok(false);
+        };
+        let seg_idx = usize::try_from(*seg_id).unwrap_or(usize::MAX);
+        let Some(spec) = segment_map.get(seg_idx) else {
+            return Ok(false);
+        };
+        let target = ReadTarget::new(
+            object_id,
+            ByteRead::range_aligned(spec.offset, spec.length, spec.alignment),
+        );
+        out.push(VortexZoneMetaSpec {
+            target,
+            base_row,
+            zone_len,
+            row_count,
+            stats_layout,
+            session: session.clone(),
+        });
+        return Ok(true);
+    }
+    if let Some(chunked) = layout.as_opt::<Chunked>() {
+        let mut cur = base_row;
+        for idx in 0..chunked.nchildren() {
+            let c_len = chunked.child_row_count(idx);
+            if c_len > 0 {
+                let Some(child) = layout.slot(idx)? else {
+                    return Ok(false);
+                };
+                if !collect_zoned_specs_recursive(
+                    &child,
+                    cur,
+                    segment_map,
+                    object_id,
+                    session,
+                    out,
+                )? {
+                    return Ok(false);
+                }
+            }
+            cur = cur.saturating_add(c_len);
+        }
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// Extension trait opening a [`SortedProbe<K>`] (`SemiJoin<K>`) over a sorted Vortex file (`Footer` + lowered `Plan`).

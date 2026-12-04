@@ -1,5 +1,6 @@
 //! Core Plan IR (`RowSpace`, `Chunking`, `Plan`) and sub-plan helpers.
 
+pub mod combinators;
 pub mod dict;
 pub mod traits;
 pub mod zoned;
@@ -7,6 +8,10 @@ pub mod zoned;
 use std::sync::Arc;
 
 use vortex_array::dtype::DType;
+
+pub use combinators::{
+    CastLeaf, ConstantLeaf, ConstantZoneSource, FieldMapping, RemapFieldTable, RowIdLeaf,
+};
 
 pub use traits::{
     AggOp, AggSpec, ColMask, DeleteSource, EvalCx, FieldId, FieldTable, IoCx, IoRequest, KeySlice,

@@ -43,12 +43,23 @@ impl DictPushdownCompiler {
         match expr {
             PredicateExpr::Column(col)
             | PredicateExpr::Compare { col, .. }
-            | PredicateExpr::Contains { col, .. } => Self::record_col(*col, target),
+            | PredicateExpr::Contains { col, .. }
+            | PredicateExpr::StartsWith { col, .. }
+            | PredicateExpr::EndsWith { col, .. } => Self::record_col(*col, target),
+            PredicateExpr::ColCmp { lhs, rhs, .. } => {
+                if lhs == rhs {
+                    Self::record_col(*lhs, target)
+                } else {
+                    Err(IneligibleReason::MultiColumn)
+                }
+            }
             PredicateExpr::Literal(_)
             | PredicateExpr::IsNull(_)
             | PredicateExpr::IsNotNull(_)
             | PredicateExpr::Exists => Err(IneligibleReason::NotNullStrict),
-            PredicateExpr::Fallible { .. } => Err(IneligibleReason::Fallible),
+            PredicateExpr::Fallible { .. } | PredicateExpr::CustomPredicate { .. } => {
+                Err(IneligibleReason::Fallible)
+            }
             PredicateExpr::CustomScalar { func, cols } => {
                 if !func.is_null_strict() {
                     return Err(IneligibleReason::NotNullStrict);

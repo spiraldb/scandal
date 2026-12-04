@@ -44,6 +44,9 @@ Instead of repeating I/O scheduling, coalescing, memory-bounded prefetch, two-si
   - Zero-Arrow Parquet vs `parquet-rs`: **14/14 undefeated** (`12.14×–42.4×` faster on NVMe, `35.3×` fewer S3 GETs).
 - **`Probe::Random` + `S3FifoCache` + `ProbeRouter` (`probe_bench`)**:
   - **`99.7%`** warm hit rate on Vortex (`0.50 ms` p50 on `s3_50ms` = **`107.1×`** faster than uncached) and **`98.6%`** on Parquet (`19.6×` faster) despite `8.4 MiB > 6 MiB` scan-pollution bursts; cached NVMe beats uncached on both Vortex (`8.37 vs 11.61 ms`) and Parquet (`48.04 vs 50.78 ms`).
+- **`SF=10` (`60M`-Row) Tight-Budget & Peak RSS (`sf10_memory_bench`)**: Direct `Q6-filter` Parquet **`1.10B rows/s`** (`15.0 GiB/s`, `135 MiB` RSS) at exact `64 MiB` `SegmentBudget` (`0 B` leaked); DataFusion `SF=10` `scandal-vx(64M)` `#1` on `Q1` (`189.15 ms`, **`+0.1 MiB` RSS delta** vs `+485.7 MiB` on `vortex-datafusion`), `Q3` (`30.36 ms`), `Q5` (`52.7 ms`), `Q18` (`922.3 ms`).
+- **Zero-Recompression `VortexPassthroughWriter` (`lsm_compaction_bench`)**: Up to **`3.21×`** (`KeepAll`) and **`4.08×`** (`LastWriteWins`, `746.3 MiB/s`) on 4-way Vortex LSM compaction (`10.39 MiB` spliced verbatim, `< 0.1%` size delta).
+- **DuckDB `v1.5.2` Host (`crates/scandal-duckdb`)**: `scandal_vortex` beats native `read_parquet` on 7-col TPC-H `Q1` (**`19.34 vs 20.69 ms`**) and `Wide 2-col proj` (**`2.88 vs 3.14 ms`**).
   - 16-node `ProbeRouter` (`1.25×` bounded load) achieves **`92.7%`** warm hit rate and **`3.75×`** fewer S3 GETs vs Round-Robin.
 
 ---

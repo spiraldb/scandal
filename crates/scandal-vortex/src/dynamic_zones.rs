@@ -147,7 +147,7 @@ impl VortexDynamicZones {
                 };
                 fl
             } else if col.0 == 0 {
-                root.clone()
+                Arc::clone(root)
             } else {
                 continue;
             };

@@ -370,6 +370,11 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
 pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
     /// Supports both fixed Vortex `zone_len` and ragged Parquet `ColumnIndex` page spans.
     fn zone_bounds(&self) -> ZoneBounds;
+    /// Optional zero-I/O per-zone `ZoneStats` lookup enabling symbolic `FalsifyExpr` pruning and
+    /// `SatisfyExpr` filter elision directly in `Worker::expand_scout`.
+    fn zone_stats(&self, _zone_idx: usize, _col: FieldId) -> Option<&crate::compile::ZoneStats> {
+        None
+    }
     fn eval_stat_expr(
         &self,
         expr: &StatExpr,

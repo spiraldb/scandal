@@ -418,26 +418,19 @@ impl VortexZonePruner {
             }
         }
 
-        // Tier 2: Per-zone `ZonedLayout` auxiliary stats table falsification.
-        let mut col_zone_maps: FxHashMap<FieldId, (u64, Vec<ZoneStats>)> = FxHashMap::default();
-        let mut finest_zone_len: Option<u64> = None;
+        // Tier 2: Per-zone `ZonedLayout` auxiliary stats table falsification (supports both
+        // single top-level `ZonedLayout` and `ChunkedLayout` of per-group `ZonedLayout` children!).
+        let mut col_zone_windows: FxHashMap<FieldId, Vec<(Range<u64>, ZoneStats)>> =
+            FxHashMap::default();
+        let mut split_points: Vec<u64> = vec![0, full_rows];
 
         for &col in &filter_cols {
             let Some(field_layout) = root_layout.slot(col.0 + 1)? else {
                 continue;
             };
-            let zone_len_opt = field_layout
-                .as_opt::<Zoned>()
-                .map(|z| u64::try_from(z.zone_len()).unwrap_or(0));
-            let Some(zone_len) = zone_len_opt.filter(|&zl| zl > 0) else {
-                continue;
-            };
-            let Some(zones_layout) = field_layout.slot(1)? else {
-                continue;
-            };
-            if let Some(stats_vec) = decode_zone_stats_layout(
-                &zones_layout,
-                field_layout.dtype(),
+            if let Some(windows) = collect_field_zone_windows(
+                &field_layout,
+                0,
                 footer.segment_map(),
                 preloaded,
                 object_id,
@@ -445,25 +438,36 @@ impl VortexZonePruner {
                 io,
             )
             .await?
+                && !windows.is_empty()
             {
-                finest_zone_len = Some(finest_zone_len.map_or(zone_len, |cur| cur.min(zone_len)));
-                col_zone_maps.insert(col, (zone_len, stats_vec));
+                for (r, _) in &windows {
+                    split_points.push(r.start);
+                    split_points.push(r.end);
+                }
+                col_zone_windows.insert(col, windows);
             }
         }
 
-        let Some(step_rows) = finest_zone_len else {
+        if col_zone_windows.is_empty() {
             return Ok(vec![0..full_rows]);
-        };
+        }
+
+        split_points.sort_unstable();
+        split_points.dedup();
 
         let mut surviving: Vec<Range<u64>> = Vec::new();
-        let mut row_start = 0u64;
-        while row_start < full_rows {
-            let row_end = (row_start + step_rows).min(full_rows);
+        for pair in split_points.windows(2) {
+            let row_start = pair[0];
+            let row_end = pair[1];
+            if row_start >= row_end {
+                continue;
+            }
             let mut local_map: FxHashMap<FieldId, ZoneStats> = FxHashMap::default();
-            for (&col, (z_len, z_vec)) in &col_zone_maps {
-                let z_idx = usize::try_from(row_start / (*z_len).max(1)).unwrap_or(usize::MAX);
-                if (row_end - 1) / (*z_len).max(1) == row_start / (*z_len).max(1)
-                    && let Some(zs) = z_vec.get(z_idx)
+            for (&col, z_wins) in &col_zone_windows {
+                let idx = z_wins.partition_point(|(r, _)| r.end <= row_start);
+                if let Some((r, zs)) = z_wins.get(idx)
+                    && r.start <= row_start
+                    && row_end <= r.end
                 {
                     local_map.insert(col, zs.clone());
                 }
@@ -481,11 +485,91 @@ impl VortexZonePruner {
                     surviving.push(row_start..row_end);
                 }
             }
-            row_start = row_end;
         }
 
         Ok(surviving)
     }
+}
+
+async fn collect_field_zone_windows(
+    layout: &LayoutRef,
+    base_row: u64,
+    segment_map: &[SegmentSpec],
+    preloaded: &FxHashMap<u32, BufferHandle>,
+    object_id: ObjectId,
+    session: &VortexSession,
+    io: &mut IoCx<'_>,
+) -> VortexResult<Option<Vec<(Range<u64>, ZoneStats)>>> {
+    let row_count = layout.row_count();
+    if row_count == 0 {
+        return Ok(Some(Vec::new()));
+    }
+    if let Some(zoned) = layout.as_opt::<Zoned>() {
+        let zone_len = u64::try_from(zoned.zone_len()).unwrap_or(0);
+        if zone_len == 0 {
+            return Ok(None);
+        }
+        let Some(zones_layout) = layout.slot(1)? else {
+            return Ok(None);
+        };
+        let Some(stats_vec) = decode_zone_stats_layout(
+            &zones_layout,
+            layout.dtype(),
+            segment_map,
+            preloaded,
+            object_id,
+            session,
+            io,
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        let mut out = Vec::with_capacity(stats_vec.len());
+        let mut local_off = 0_u64;
+        for zs in stats_vec {
+            if local_off >= row_count {
+                break;
+            }
+            let local_end = (local_off + zone_len).min(row_count);
+            out.push(((base_row + local_off)..(base_row + local_end), zs));
+            local_off = local_end;
+        }
+        if local_off == row_count {
+            return Ok(Some(out));
+        }
+        return Ok(None);
+    }
+
+    if let Some(chunked) = layout.as_opt::<Chunked>() {
+        let mut out = Vec::new();
+        let mut cur = base_row;
+        for idx in 0..chunked.nchildren() {
+            let c_len = chunked.child_row_count(idx);
+            if c_len > 0 {
+                let Some(child) = layout.slot(idx)? else {
+                    return Ok(None);
+                };
+                if let Some(sub) = Box::pin(collect_field_zone_windows(
+                    &child,
+                    cur,
+                    segment_map,
+                    preloaded,
+                    object_id,
+                    session,
+                    io,
+                ))
+                .await?
+                {
+                    out.extend(sub);
+                }
+            }
+            cur = cur.saturating_add(c_len);
+        }
+        return Ok(Some(out));
+    }
+
+    Ok(None)
 }
 
 async fn decode_zone_stats_layout(
