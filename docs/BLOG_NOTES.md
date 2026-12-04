@@ -214,3 +214,36 @@ All format-specific logic (Vortex, Parquet, ORC, Iceberg) lowers into this singl
 - `uncompressed_size` morsel anchor + zero-copy NVMe `ObjectSpec` (`coalesce: None`) eliminated straddling 72:1 Zstd `URL` pages across workers.
 - Caching `WORKER_SESSION: LazyLock<VortexSession>` + `Worker::exec_ctx`, streaming `(run_idx, prefix)` over `active_rows`, and gating `col_cache` retention cut `16T` `sum_cpu` by **`3.1×` (`730 ms -> 235 ms`)**.
 - Two-tier TLS `PageBufferPool` (`<= 4 MiB`) + `FastPageDecompressor` + `CompactBuffers(false)` zero-copy Arrow export cut `execute_arrow` `9.88 ms -> 1.09 ms` and eliminated Darwin `vm_map_lock` TLB shootdowns.
+
+### Rung-2 Real Loopback TCP/HTTP/1.1 Range Head-to-Head (`S8`: `25ms` TTFB + `5ms` Jitter + `reset_peer_every_n=7`, `#235`)
+
+- **580 real HTTP/1.1 requests served, 82 mid-stream TCP resets injected (100% recovered, 0 hangs)**.
+- **Coalescing Slashes Fault Blast Radius `10.7×–53×`**: `parquet-rs` suffered `64` retries across the 4 queries (`53` on `clickbench_like` alone due to `106` fragmented GETs), vs **`6` on `scandal-parquet` (`10.7×` smaller)** and **`4` on `scandal-vortex` (`16×` smaller)**!
+- **`clickbench_like`**: `scandal-parquet` **`102.24 ms`** (`3` GETs, `1` retry) vs `parquet-rs` `376.97 ms` (`106` GETs, `53` retries) — **`3.69×` faster, `35.3×` fewer GETs, `53×` fewer retries**.
+- **`lineitem_flt`**: `scandal-parquet` **`64.12 ms`** / `scandal-vortex` **`64.36 ms`** (`2` GETs, `1` retry) vs `parquet-rs` `256.37 ms` (`10` GETs, `5` retries) — **`4.00×` faster**.
+- **`wide_1k`**: `scandal-vortex` **`31.43 ms`** (`1` GET, `0` retries) vs `vortex-v1` `156.97 ms` (`5.00×` faster) and `parquet-rs` `162.62 ms` (`5.17×` faster).
+
+### Phase 2 Driver 2 `SemiJoin` Full Sorted-File E2E (`#239`, `0` False Positives / Negatives)
+
+- **Direct Compressed Probing**: Probes `vortex.alp` (including `-0.0` patches), `vortex.fsst` (sparse $O(K \log N)$ scalar pivot + dense L1 `VarBinView` + `BoundedMax` zone pruning), `vortex.runend` descending, `vortex.dict`, and `FoR`/`BitPacked` (`i64::MIN` endpoint clamp) directly via `CompressedProbe` without decompressing unmatched blocks.
+- **0.1% Int64 (`FoR`/`BitPacked`, 16,384 rows, 16 zones)**: **`81.3%` zones skipped (13/16)**, **`4.25×` fewer GETs (8 vs 34)**, **`5.85×` fewer bytes (46.1 KB vs 269.8 KB)**.
+- **0.1% Utf8 (`vortex.fsst` 65B URLs, 8,192 rows, 8 zones)**: **`75.0%` zones skipped (6/8)**, **`2.57×` fewer GETs (7 vs 18)**, **`4.17×` fewer bytes (193.0 KB vs 804.1 KB)**.
+- **Float64 (`vortex.alp`, 8,192 rows, `±0.0` + patches)**: **`50.0%` zones skipped (4/8)**, **`1.64×` fewer GETs**, **`1.94×` fewer bytes**, matching all `-0.0` (patched) and `+0.0` (int `0`) rows.
+
+### Phase 3 Driver 3 `Merge` (LSM Compaction / MoR) E2E (`#246`, Real Sorted Vortex Files)
+
+- **Zero-Decode `PassthroughZone`**: `6/10` non-overlapping zones (`3,072` rows) emitted via `MergeProgress::PassthroughZone` with **0 key I/O and 0 payload I/O**.
+- **`LastWriteWins` Late Payload Materialization**: Reads only `key_col` on overlapping windows and decodes payload columns strictly for winning `RowSet`s, skipping `100%` of payload GETs on superseded runs/chunks — **`2.75×` fewer GETs (`12` vs `33`)** and **`6.56×` fewer bytes (`111.6 KB` vs `731.9 KB`)**.
+- **`KeepAll` & `Combine(SumNumeric / LatestNonNull)`**: **`1.83×` fewer GETs (`18` vs `33`)** and **`2.72×` fewer bytes (`269.0 KB` vs `731.9 KB`)**, with `NullsOrder::First/Last` `R10` soundness and descending UTF-8 `String` key support.
+
+### Distributed `Splitter` (`Scan::splitter(plan, target_splits)`) E2E (`#250`, 6/6 Passing)
+
+- **Skewed Mixed Vortex + Parquet Balancing**: Splits `600 / 2,400 / 1,500 / 3,500` (`5.8×` skew) into exact `2,000`-row splits bit-identical to unsplit `Scan`.
+- **Wire-Serializable `SplitDescriptor` (`0` Remote Footer GETs)**: `encode_batch` / zero-copy `decode_batch` ships coordinator-prefetched tail/footer bytes to remote `IoScheduler`s so workers open Vortex & Parquet splits with **0 remote metadata/footer GETs**.
+- **`R7` Delete-After-Prune & `MinimalHierarchy`**: Pushes `Plan::Deleted` inward past `Lazy`/`Zoned` (`0` `fetch_deleted` calls on pruned files) and stops expanding `Plan::Lazy` once unfiltered segments balance (`0` child shard expansions).
+
+### 100.0% Zero-Arrow Native Dremel `ShreddedPack` & 14/14 Undefeated `scandal-parquet` Sweep (`#254`)
+
+- **Zero Arrow Anywhere in `formats/parquet`**: Replaced `ParquetPushDecoder` in nested Dremel/Variant paths (`List`, `FixedSizeList`, arbitrary-depth `Struct` incl. 16+ levels, `ParquetVariant` via `vortex_parquet_variant`) with native RLE-direct `rep_levels -> offsets`, $O(\text{runs})$ `def_levels`, branchless 1/2-bit register-LUT gather into `PooledAlignedWords`, and `misses=1 / hits=49` `ColumnCache` Dremel sharing (`S4`).
+- **`statpopgen_5k` (5K × 4,000 `List<i32>` = 20M elements)**: **`30.58 ms` (`parquet-rs`) -> `3.90 ms` @ 1T (`7.84×` faster even at 1T!) -> `0.81 ms` @ 8T (`24.7B elems/s`, `37.8×` faster than `parquet-rs`)**.
+- **0-I/O `lineitem_agg` (`COUNT(*)`, `MIN`, `MAX`)**: **`0.04 ms` NVMe (`13.4B rows/s`, `45.8×` faster than `parquet-rs`)** and **`52.34 ms` S3 (`1` GET, `4.07×` faster than `parquet-rs`)** — **14/14 undefeated Head-to-Head wins**.

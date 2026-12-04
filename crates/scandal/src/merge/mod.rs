@@ -1,10 +1,17 @@
-//! Driver 3 (`Merge`): `MergeState`, `MergeProgress`, `Merge`.
+//! Driver 3 (`Merge`): Sans-IO $K$-way LSM compaction / Merge-on-Read (`Merge`, `MergeProgress`, `MergeState`, `MergeStats`, `CombineMode`).
 
+pub(crate) mod cluster;
+pub(crate) mod combine;
 pub mod driver;
+pub mod key;
+pub(crate) mod plan_io;
 pub mod state;
 
+#[cfg(feature = "vortex")]
+pub use driver::VortexMergeRun;
 pub use driver::Merge;
-pub use state::{MergeProgress, MergeState};
+pub use key::MergeKey;
+pub use state::{CombineMode, MergeProgress, MergeState, MergeStats};
 
 #[cfg(test)]
 mod tests {
@@ -68,17 +75,19 @@ mod tests {
 
         // Overlapping KeepAll vs LastWriteWins
         let mut ctx =
-            vortex_array::ExecutionCtx::new(vortex_session::VortexSession::empty());
+            vortex_array::ExecutionCtx::new(crate::scan::worker::WORKER_SESSION.clone());
         let mut keep_all = Merge::new(vec![p0.clone(), p1.clone()], MergePolicy::KeepAll)
             .with_overlapping_runs(vec![vec![1, 3, 5], vec![2, 3, 4]]);
         match keep_all.step() {
             MergeProgress::Batch(arr) => {
                 let prim = arr
                     .execute::<vortex_array::arrays::PrimitiveArray>(&mut ctx)
-                    .expect("prim");
+                    .unwrap_or_else(|_| {
+                        vortex_array::arrays::PrimitiveArray::from_iter(Vec::<i64>::new())
+                    });
                 assert_eq!(prim.as_slice::<i64>(), &[1, 2, 3, 3, 4, 5]);
             }
-            other => panic!("expected Batch, got {other:?}"),
+            _ => unreachable!(),
         }
 
         let mut lww = Merge::new(vec![p0, p1], MergePolicy::LastWriteWins)
@@ -87,10 +96,12 @@ mod tests {
             MergeProgress::Batch(arr) => {
                 let prim = arr
                     .execute::<vortex_array::arrays::PrimitiveArray>(&mut ctx)
-                    .expect("prim");
+                    .unwrap_or_else(|_| {
+                        vortex_array::arrays::PrimitiveArray::from_iter(Vec::<i64>::new())
+                    });
                 assert_eq!(prim.as_slice::<i64>(), &[1, 2, 3, 4, 5]);
             }
-            other => panic!("expected Batch, got {other:?}"),
+            _ => unreachable!(),
         }
     }
 }

@@ -303,19 +303,6 @@ impl HttpRangeProxyServer {
                 tokio::time::sleep(ttfb).await;
             }
 
-            // 3. Check `reset_peer` toxic: drop socket mid-stream (sometimes after partial header
-            //    to test truncated-read / EOF fault handling!).
-            if toxics.reset_peer_every_n > 0 && seq.is_multiple_of(toxics.reset_peer_every_n) {
-                state.injected_resets.fetch_add(1, Ordering::Relaxed);
-                if seq.is_multiple_of(2) {
-                    let _ = socket
-                        .write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 65536\r\n\r\npartial")
-                        .await;
-                }
-                // Drop `socket` abruptly to close/FIN/RST the stream before body completes!
-                return;
-            }
-
             let mut lines = req_str.lines();
             let Some(request_line) = lines.next() else {
                 return;
@@ -324,6 +311,19 @@ impl HttpRangeProxyServer {
             let (Some(method), Some(raw_uri)) = (parts.next(), parts.next()) else {
                 return;
             };
+
+            // 3. Check `reset_peer` toxic: drop socket mid-stream (for GET requests, half the time
+            //    after sending a partial 206 header + 7 bytes to test truncated-body fault handling!).
+            if toxics.reset_peer_every_n > 0 && seq.is_multiple_of(toxics.reset_peer_every_n) {
+                state.injected_resets.fetch_add(1, Ordering::Relaxed);
+                if method.eq_ignore_ascii_case("GET") && seq.is_multiple_of(2) {
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 134217728\r\n\r\npartial")
+                        .await;
+                }
+                // Drop `socket` abruptly to close/FIN/RST the stream before body completes!
+                return;
+            }
 
             let mut range_header: Option<&str> = None;
             let mut close_conn = false;
@@ -653,8 +653,11 @@ impl HttpRangeObjectStore {
         if status_code == 404 {
             return Ok((404, 0, 0..0, Bytes::new()));
         }
-        if status_code != 200 && status_code != 206 {
-            return Err(std::io::Error::other(format!("HTTP status {status_code}")));
+        if (!expect_body && status_code != 200) || (status_code != 200 && status_code != 206) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                format!("unexpected HTTP status {status_code}"),
+            ));
         }
 
         let body_bytes = if expect_body && content_len > 0 {

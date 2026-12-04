@@ -538,6 +538,20 @@ impl ParquetMetadataLoader {
         session: &VortexSession,
         io: &mut IoCx<'_>,
     ) -> VortexResult<(Arc<ParquetMetaData>, ParquetSchemaMap, Vec<usize>)> {
+        self.load_pruned_with_options(cols, conjuncts, true, session, io)
+            .await
+    }
+
+    /// Two-phase metadata load with optional `OffsetIndex` skipping (used by 0-I/O footer-only
+    /// aggregate scans so S3 issues strictly **1 GET** for the footer tail!).
+    pub async fn load_pruned_with_options(
+        &self,
+        cols: &ColMask,
+        conjuncts: &[CompiledConjunct],
+        load_offset_index: bool,
+        session: &VortexSession,
+        io: &mut IoCx<'_>,
+    ) -> VortexResult<(Arc<ParquetMetaData>, ParquetSchemaMap, Vec<usize>)> {
         let (base_meta, cached_tail) = self.load_footer_with_tail(io).await?;
         let selective_roots: Option<Vec<FieldId>> = match cols.indices() {
             Some(proj_ids) => {
@@ -556,7 +570,7 @@ impl ParquetMetadataLoader {
             }
             None => None,
         };
-        let mut schema_map = ParquetSchemaMap::try_new_selective(
+        let schema_map = ParquetSchemaMap::try_new_selective(
             &base_meta,
             ArrowReaderOptions::new(),
             selective_roots.as_deref(),
@@ -576,7 +590,7 @@ impl ParquetMetadataLoader {
         let surviving_rgs = bloom_store
             .prune_row_groups(&tier1_rgs, conjuncts, &schema_map, io)
             .await?;
-        if surviving_rgs.is_empty() {
+        if surviving_rgs.is_empty() || (!load_offset_index && conjuncts.is_empty()) {
             return Ok((base_meta, schema_map, surviving_rgs));
         }
 
@@ -596,7 +610,11 @@ impl ParquetMetadataLoader {
             schema_map.expand_leaf_columns(&filter_mask, parquet_schema)
         };
 
-        let mut offset_leaves = schema_map.expand_leaf_columns(cols, parquet_schema);
+        let mut offset_leaves = if load_offset_index {
+            schema_map.expand_leaf_columns(cols, parquet_schema)
+        } else {
+            Vec::new()
+        };
         offset_leaves.extend_from_slice(&filter_leaves);
         offset_leaves.sort_unstable();
         offset_leaves.dedup();
@@ -611,15 +629,6 @@ impl ParquetMetadataLoader {
                 io,
             )
             .await?;
-        if !Arc::ptr_eq(&base_meta, &enriched) {
-            let needs_nested_arrow_meta = offset_leaves.iter().any(|&leaf_idx| {
-                let d = parquet_schema.column(leaf_idx);
-                d.max_rep_level() > 0 || d.max_def_level() > 1
-            });
-            if needs_nested_arrow_meta {
-                schema_map.refresh_metadata(&enriched)?;
-            }
-        }
 
         Ok((enriched, schema_map, surviving_rgs))
     }

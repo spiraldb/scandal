@@ -37,6 +37,7 @@ pub struct VortexFieldTable {
     row_window: Option<Range<u64>>,
     shared_state: Arc<VortexSharedState>,
     cached_fields: RwLock<FxHashMap<usize, Arc<Plan>>>,
+    cached_validity: RwLock<Option<Option<Arc<Plan>>>>,
 }
 
 impl fmt::Debug for VortexFieldTable {
@@ -101,6 +102,7 @@ impl VortexFieldTable {
             row_window,
             shared_state,
             cached_fields: RwLock::new(FxHashMap::default()),
+            cached_validity: RwLock::new(None),
         }
     }
 
@@ -134,11 +136,40 @@ impl VortexFieldTable {
         let entry = guard.entry(field_idx).or_insert_with(|| Arc::clone(&plan));
         Ok(Arc::clone(entry))
     }
+
+    /// Lazily lowers `StructLayout` `slot(0)` validity when the struct is nullable.
+    pub fn validity_plan(&self) -> VortexResult<Option<Arc<Plan>>> {
+        if let Some(existing) = self.cached_validity.read().as_ref() {
+            return Ok(existing.clone());
+        }
+        let lowered = if self.dtype.is_nullable()
+            && let Some(validity_layout) = self.layout.slot(0)?
+        {
+            let cx = VortexLowerCx::new(
+                &self.registry,
+                Arc::clone(&self.segments),
+                Arc::clone(&self.segment_map),
+                &self.session,
+                self.object_id,
+                Arc::clone(&self.next_share_id),
+            )
+            .with_window_and_state(self.row_window.clone(), Arc::clone(&self.shared_state));
+            Some(cx.lower(&validity_layout)?)
+        } else {
+            None
+        };
+        *self.cached_validity.write() = Some(lowered.clone());
+        Ok(lowered)
+    }
 }
 
 impl FieldTable for VortexFieldTable {
     fn dtype(&self) -> &DType {
         &self.dtype
+    }
+
+    fn validity(&self) -> VortexResult<Option<Arc<Plan>>> {
+        self.validity_plan()
     }
 
     fn fields(&self, cols: &ColMask) -> VortexResult<Vec<(FieldId, Arc<Plan>)>> {

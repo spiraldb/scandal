@@ -155,6 +155,7 @@ pub struct ParquetPlanBuilder {
     surviving_row_groups: Option<Vec<usize>>,
     conjuncts: Vec<CompiledConjunct>,
     target_morsel_rows: Option<u64>,
+    skip_offset_index: bool,
 }
 
 impl ParquetPlanBuilder {
@@ -172,6 +173,7 @@ impl ParquetPlanBuilder {
             surviving_row_groups: None,
             conjuncts: Vec::new(),
             target_morsel_rows: Some(Self::DEFAULT_MORSEL_ROWS),
+            skip_offset_index: false,
         }
     }
 
@@ -209,6 +211,14 @@ impl ParquetPlanBuilder {
         self
     }
 
+    /// Skips fetching `OffsetIndex` during `open_pruned` (used by pure 0-I/O footer-only aggregate
+    /// queries so S3 issues strictly **1 GET** for the footer tail).
+    #[must_use]
+    pub const fn with_skip_offset_index(mut self, skip_offset_index: bool) -> Self {
+        self.skip_offset_index = skip_offset_index;
+        self
+    }
+
     /// Runs two-phase sans-IO metadata + selective page-index + Bloom/page pruning via `IoCx`
     /// and lowers the pruned `Plan`.
     pub async fn open_pruned(
@@ -220,7 +230,7 @@ impl ParquetPlanBuilder {
     ) -> VortexResult<Arc<Plan>> {
         let loader = ParquetMetadataLoader::new(self.object_id, file_len);
         let (meta, schema_map, surviving_rgs) = loader
-            .load_pruned(cols, conjuncts, &self.session, io)
+            .load_pruned_with_options(cols, conjuncts, !self.skip_offset_index, &self.session, io)
             .await?;
         self.with_file_len(file_len)
             .with_surviving_row_groups(surviving_rgs)
@@ -495,7 +505,8 @@ impl ParquetPlanBuilder {
             return base_runs;
         }
         let fanout = (max_col_values / rg_rows.max(1)).max(1);
-        let effective_target = (target / fanout).max(256);
+        let min_parent_rows = (65_536 / fanout).clamp(1, 256);
+        let effective_target = (target / fanout).max(min_parent_rows);
 
         let mut windows = Vec::new();
         for run in base_runs {

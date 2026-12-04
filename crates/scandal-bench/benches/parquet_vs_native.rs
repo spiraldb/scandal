@@ -30,7 +30,7 @@ use parquet::arrow::async_reader::{ParquetObjectReader, ParquetRecordBatchStream
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::metadata::PageIndexPolicy;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
-use scandal::compile::{Blueprint, CompareMode, CompareOp, PredicateExpr};
+use scandal::compile::{AggFloatOrder, AggKind, Blueprint, CompareMode, CompareOp, PredicateExpr};
 use scandal::formats::parquet::{ParquetPlanBuilder, ParquetSession};
 use scandal::io::ReadBatchBuilder;
 use scandal::{
@@ -72,6 +72,8 @@ enum FilterKind {
     LineitemShipDiscount,
     /// `SearchPhrase LIKE '%vortex%' AND URL LIKE '%vortex%'` (`Plan::Dict` + `Finder` + skipped decode).
     ClickbenchLikeVortex,
+    /// 0-I/O footer aggregate: `SELECT COUNT(*), MIN(l_shipdate), MAX(l_shipdate) FROM lineitem`.
+    LineitemAgg,
 }
 
 #[derive(Clone)]
@@ -92,6 +94,8 @@ struct PreparedCase {
 
 fn main() -> BenchResult {
     let only_cb10m_like = std::env::args().any(|a| a == "--cb10m-like");
+    let only_statpopgen = std::env::args().any(|a| a == "--statpopgen");
+    let only_lineitem_agg = std::env::args().any(|a| a == "--lineitem-agg");
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -186,7 +190,7 @@ fn main() -> BenchResult {
         let _ = std::fs::remove_file(cache_dir.join("statpopgen_5k.vortex"));
     }
 
-    let specs = vec![
+    let mut specs = vec![
         QuerySpec {
             kind: DatasetKind::LineitemSf01,
             label: "lineitem_sf01",
@@ -198,6 +202,12 @@ fn main() -> BenchResult {
             label: "lineitem_flt",
             project_cols: vec![0, 1, 2],
             filter_kind: FilterKind::LineitemShipDiscount,
+        },
+        QuerySpec {
+            kind: DatasetKind::LineitemSf01,
+            label: "lineitem_agg",
+            project_cols: Vec::new(),
+            filter_kind: FilterKind::LineitemAgg,
         },
         QuerySpec {
             kind: DatasetKind::Clickbench1M,
@@ -224,6 +234,12 @@ fn main() -> BenchResult {
             filter_kind: FilterKind::None,
         },
     ];
+    if only_statpopgen || only_lineitem_agg {
+        specs.retain(|s| {
+            (only_statpopgen && s.label == "statpopgen_5k")
+                || (only_lineitem_agg && s.label == "lineitem_agg")
+        });
+    }
 
     println!("=== 1. Head-to-Head (`parquet-rs` vs `scandal-parquet`, NVMe 16T & S3 50ms) ===");
     println!(
@@ -259,23 +275,6 @@ fn main() -> BenchResult {
             &pq_obj_path,
         ))?;
 
-        let throttled_pq = Arc::new(ThrottledObjectStore::new(
-            Arc::clone(&local),
-            S3_TTFB,
-            S3_BW_BYTES_PER_SEC,
-        ));
-        let pq_s3_rows = rt.block_on(bench_parquet_rs(
-            &spec,
-            "s3_50ms",
-            Arc::clone(&throttled_pq) as Arc<dyn ObjectStore>,
-            Some(&throttled_pq),
-            &pq_obj_path,
-        ))?;
-        assert_eq!(
-            pq_nvme_rows, pq_s3_rows,
-            "parquet-rs NVMe vs S3 row count mismatch"
-        );
-
         let sc_nvme_rows = rt.block_on(bench_scandal_parquet(
             &pq_session,
             &spec,
@@ -292,6 +291,23 @@ fn main() -> BenchResult {
             sc_nvme_rows, pq_nvme_rows,
             "scandal-parquet NVMe row count mismatch on {}",
             spec.label
+        );
+
+        let throttled_pq = Arc::new(ThrottledObjectStore::new(
+            Arc::clone(&local),
+            S3_TTFB,
+            S3_BW_BYTES_PER_SEC,
+        ));
+        let pq_s3_rows = rt.block_on(bench_parquet_rs(
+            &spec,
+            "s3_50ms",
+            Arc::clone(&throttled_pq) as Arc<dyn ObjectStore>,
+            Some(&throttled_pq),
+            &pq_obj_path,
+        ))?;
+        assert_eq!(
+            pq_nvme_rows, pq_s3_rows,
+            "parquet-rs NVMe vs S3 row count mismatch"
         );
 
         let throttled_sc = Arc::new(ThrottledObjectStore::new(
@@ -335,6 +351,9 @@ fn main() -> BenchResult {
     println!("{}", "-".repeat(96));
 
     for case in &prepared {
+        if case.spec.filter_kind == FilterKind::LineitemAgg {
+            continue;
+        }
         let mut base_ms = 0.0_f64;
         for &threads in &NVME_THREADS {
             let m = rt.block_on(measure_scandal_nvme_scaling(
@@ -373,6 +392,10 @@ fn main() -> BenchResult {
                 m.frontier_wait_pct
             );
         }
+    }
+
+    if only_statpopgen || only_lineitem_agg {
+        return Ok(());
     }
 
     // Section 3: Tier-1.5 10M-row ClickBench scaling check (`10,000,000` rows, 10 RowGroups x 1M rows)!
@@ -631,11 +654,44 @@ async fn bench_parquet_rs(
                     Box::new(pred_url),
                 ]));
             }
+            FilterKind::LineitemAgg => {}
         }
-        let proj = ProjectionMask::roots(&parquet_schema, spec.project_cols.iter().copied());
+        let is_agg = spec.filter_kind == FilterKind::LineitemAgg;
+        let proj = if is_agg {
+            ProjectionMask::roots(&parquet_schema, [0])
+        } else {
+            ProjectionMask::roots(&parquet_schema, spec.project_cols.iter().copied())
+        };
         let stream = builder.with_projection(proj).build()?;
         let batches: Vec<RecordBatch> = stream.try_collect().await?;
-        rows = batches.iter().map(RecordBatch::num_rows).sum();
+        if is_agg {
+            let mut count = 0usize;
+            let mut min_v: Option<i32> = None;
+            let mut max_v: Option<i32> = None;
+            for b in &batches {
+                count += b.num_rows();
+                let col = b
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .ok_or("expected Int32Array for l_shipdate")?;
+                if let Some(lo) = col.values().iter().copied().min() {
+                    min_v = Some(min_v.map_or(lo, |cur| cur.min(lo)));
+                }
+                if let Some(hi) = col.values().iter().copied().max() {
+                    max_v = Some(max_v.map_or(hi, |cur| cur.max(hi)));
+                }
+            }
+            if count != 600_000 || min_v != Some(8_000) || max_v != Some(10_505) {
+                return Err(format!(
+                    "parquet-rs lineitem_agg mismatch: count={count}, min={min_v:?}, max={max_v:?}"
+                )
+                .into());
+            }
+            rows = count;
+        } else {
+            rows = batches.iter().map(RecordBatch::num_rows).sum();
+        }
         let elapsed = t0.elapsed();
         let tm = throttled.map(|t| t.metrics());
         if iter > 0 {
@@ -658,37 +714,57 @@ async fn bench_parquet_rs(
 
 fn build_blueprint(spec: &QuerySpec) -> Arc<Blueprint> {
     let proj_mask = ColMask::from_indices(spec.project_cols.iter().copied().map(FieldId).collect());
-    let filter = match spec.filter_kind {
-        FilterKind::None => None,
-        FilterKind::LineitemShipDiscount => Some(PredicateExpr::And(vec![
-            PredicateExpr::Compare {
-                op: CompareOp::Gte,
-                mode: CompareMode::TotalOrder,
-                col: FieldId(0),
-                lit: Scalar::from(10_400_i32),
-            },
-            PredicateExpr::Compare {
-                op: CompareOp::Lt,
-                mode: CompareMode::Float,
-                col: FieldId(1),
-                lit: Scalar::from(0.03_f64),
-            },
-        ])),
-        FilterKind::ClickbenchLikeVortex => Some(PredicateExpr::And(vec![
-            PredicateExpr::Contains {
-                col: FieldId(4),
-                needle: Arc::from("vortex"),
-            },
-            PredicateExpr::Contains {
-                col: FieldId(3),
-                needle: Arc::from("vortex"),
-            },
-        ])),
+    let (filter, aggs) = match spec.filter_kind {
+        FilterKind::None => (None, Vec::new()),
+        FilterKind::LineitemShipDiscount => (
+            Some(PredicateExpr::And(vec![
+                PredicateExpr::Compare {
+                    op: CompareOp::Gte,
+                    mode: CompareMode::TotalOrder,
+                    col: FieldId(0),
+                    lit: Scalar::from(10_400_i32),
+                },
+                PredicateExpr::Compare {
+                    op: CompareOp::Lt,
+                    mode: CompareMode::Float,
+                    col: FieldId(1),
+                    lit: Scalar::from(0.03_f64),
+                },
+            ])),
+            Vec::new(),
+        ),
+        FilterKind::ClickbenchLikeVortex => (
+            Some(PredicateExpr::And(vec![
+                PredicateExpr::Contains {
+                    col: FieldId(4),
+                    needle: Arc::from("vortex"),
+                },
+                PredicateExpr::Contains {
+                    col: FieldId(3),
+                    needle: Arc::from("vortex"),
+                },
+            ])),
+            Vec::new(),
+        ),
+        FilterKind::LineitemAgg => (
+            None,
+            vec![
+                AggKind::CountStar,
+                AggKind::Min {
+                    col: FieldId(0),
+                    order: AggFloatOrder::TotalOrderNaNHigh,
+                },
+                AggKind::Max {
+                    col: FieldId(0),
+                    order: AggFloatOrder::TotalOrderNaNHigh,
+                },
+            ],
+        ),
     };
     Arc::new(Blueprint::compile(
         filter.as_ref(),
         proj_mask,
-        Vec::new(),
+        aggs,
         RowSpace::Dense,
     ))
 }
@@ -817,17 +893,21 @@ async fn run_single_scandal_parquet(
     let local_fd: Option<(Arc<File>, u64)> = None;
 
     // Step 1: Open & prune metadata + Bloom + page indexes through `IoScheduler` inside timed window!
+    let is_agg = spec.filter_kind == FilterKind::LineitemAgg;
     let open_scope = scheduler.scope();
     let mut open_sess = scheduler.session(&open_scope);
     let plan = {
         let mut io_cx = IoCx::new(&scheduler, &mut open_sess, Some(&open_scope));
-        let morsel_target = if is_local && file_len < (2 << 20) {
+        let morsel_target = if is_agg {
+            None
+        } else if is_local && file_len < (2 << 20) {
             Some(20_000)
         } else {
             Some(65_536)
         };
         let open_fut = ParquetPlanBuilder::new(session.clone(), obj_id)
             .with_target_morsel_rows(morsel_target)
+            .with_skip_offset_index(is_agg)
             .open_pruned(
                 file_len,
                 &blueprint.masks.total_cols,
@@ -845,6 +925,50 @@ async fn run_single_scandal_parquet(
         )
         .await?
     };
+
+    if is_agg {
+        let scan = Arc::new(Scan::open_with_scheduler(
+            plan,
+            blueprint,
+            Arc::clone(&scheduler),
+            OrderMode::Unordered,
+        ));
+        let mut w = scan.worker();
+        loop {
+            let now_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            match w.step(now_ns)? {
+                Progress::Batch(_) | Progress::Yield => {}
+                Progress::Blocked(_) => {
+                    return Err("expected 0 leaf I/O on 0-I/O lineitem_agg!".into());
+                }
+                Progress::Done => break,
+            }
+        }
+        let scalars = w.agg_state().clone().finish();
+        if scalars.first() != Some(&Scalar::from(600_000_u64))
+            || scalars.get(1) != Some(&Scalar::from(8_000.0_f64))
+            || scalars.get(2) != Some(&Scalar::from(10_505.0_f64))
+        {
+            return Err(format!("scandal-parquet lineitem_agg mismatch: {scalars:?}").into());
+        }
+        let st = w.stats();
+        let elapsed = t0.elapsed();
+        let wall_ms = elapsed.as_secs_f64() * 1000.0;
+        let total_ns = st
+            .cpu_work_ns
+            .saturating_add(st.io_blocked_ns)
+            .saturating_add(st.frontier_blocked_ns)
+            .max(1) as f64;
+        return Ok(RunMetrics {
+            wall_ms,
+            rows: 600_000,
+            rows_per_sec: 600_000.0 / elapsed.as_secs_f64().max(1e-9),
+            cpu_util_pct: (st.cpu_work_ns as f64) * 100.0 / total_ns,
+            io_wait_pct: (st.io_blocked_ns as f64) * 100.0 / total_ns,
+            frontier_wait_pct: 0.0,
+            budget_wait_pct: 0.0,
+        });
+    }
 
     let morsel_cap = count_plan_morsels(&plan).max(1);
     let effective_nvme_workers = if is_local && morsel_cap == 1 {

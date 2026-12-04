@@ -381,6 +381,10 @@ pub trait FieldTable: Send + Sync + fmt::Debug + 'static {
     fn dtype(&self) -> &DType;
     /// Build ONLY projected field plans lazily (strictly O(K), never O(N) on 10,000-column tables).
     fn fields(&self, cols: &ColMask) -> VortexResult<Vec<(FieldId, Arc<Plan>)>>;
+    /// Optional struct-level validity plan (e.g. Vortex `StructLayout` `slot(0)`).
+    fn validity(&self) -> VortexResult<Option<Arc<Plan>>> {
+        Ok(None)
+    }
 }
 
 pub trait NestedNode: Send + Sync + fmt::Debug + 'static {

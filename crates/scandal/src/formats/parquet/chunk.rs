@@ -14,19 +14,16 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use arrow_array::{RecordBatch, new_null_array};
-use arrow_schema::Field;
 use bytes::Bytes;
 use parking_lot::RwLock;
-use parquet::arrow::arrow_reader::{ArrowReaderMetadata, RowSelection, RowSelector};
+use parquet::arrow::arrow_reader::ArrowReaderMetadata;
 use parquet::basic::{Encoding, PageType, Type as PhysicalType};
 use parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaData};
 use parquet::file::page_index::offset_index::PageLocation;
 use parquet::schema::types::ColumnDescPtr;
 use rustc_hash::FxHashMap;
-use vortex_array::arrays::ChunkedArray;
+use vortex_array::ArrayRef;
 use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
-use vortex_array::{ArrayRef, IntoArray};
 use vortex_arrow::ArrowSessionExt;
 use vortex_error::{VortexResult, vortex_err};
 use vortex_session::VortexSession;
@@ -101,7 +98,7 @@ pub fn is_all_dictionary_encoded(col_meta: &ColumnChunkMetaData) -> bool {
     false
 }
 
-///Slices fetched `ReadBuffers` into `(Range<u64>, Bytes)` pairs for `ParquetPageDecoder`.
+/// Slices fetched `ReadBuffers` into `(Range<u64>, Bytes)` pairs for `ParquetPageDecoder` and `ShreddedPack`.
 pub(crate) fn slice_range_pairs_from_read_buffers(
     object_id: ObjectId,
     needed_ranges: &[Range<u64>],
@@ -121,111 +118,6 @@ pub(crate) fn slice_range_pairs_from_read_buffers(
         out.push((r.clone(), bytes));
     }
     Ok(out)
-}
-
-/// Extracts exact `Bytes` slices from `ReadBuffers` for nested Dremel `ShreddedPack` readers.
-pub(crate) fn slice_ranges_from_read_buffers(
-    object_id: ObjectId,
-    needed_ranges: &[Range<u64>],
-    bufs: &ReadBuffers,
-) -> VortexResult<Vec<Bytes>> {
-    let targets = ParquetRangeSlicer::build_targets(object_id, needed_ranges)?;
-    let mut entries = Vec::with_capacity(targets.len());
-    for target in targets {
-        let handle = bufs.get(&target).ok_or_else(|| {
-            vortex_err!("Missing ReadBuffer for Parquet ReadTarget {target:?}")
-        })?;
-        entries.push((target, handle.clone()));
-    }
-    needed_ranges
-        .iter()
-        .map(|r| ParquetRangeSlicer::slice_exact(r, &entries))
-        .collect()
-}
-
-/// Converts a morsel-local `RowSet` (`0..window_rows`) into an optional `RowSelection` for nested `ShreddedPack`.
-pub(crate) fn row_set_to_rg_selection(
-    rows: &RowSet,
-    window_range: &Range<u64>,
-    rg_rows: u64,
-) -> VortexResult<Option<RowSelection>> {
-    let window_len = window_range.end.saturating_sub(window_range.start);
-    if let RowSet::Range(r) = rows
-        && r.start == 0
-        && r.end >= window_len
-        && window_range.start == 0
-        && window_range.end >= rg_rows
-    {
-        return Ok(None);
-    }
-
-    let runs = rows.to_runs_vec();
-    let mut selectors = Vec::with_capacity(runs.len() * 2 + 2);
-    let mut cursor = 0u64;
-
-    for local_run in runs {
-        let clamped_start = local_run.start.min(window_len);
-        let clamped_end = local_run.end.min(window_len);
-        if clamped_start >= clamped_end {
-            continue;
-        }
-        let abs_start = window_range.start.saturating_add(clamped_start);
-        let abs_end = window_range.start.saturating_add(clamped_end).min(rg_rows);
-        if abs_start > cursor {
-            let skip = usize::try_from(abs_start - cursor)
-                .map_err(|e| vortex_err!("RowSelector skip overflow: {e}"))?;
-            selectors.push(RowSelector::skip(skip));
-        }
-        let sel = usize::try_from(abs_end.saturating_sub(abs_start))
-            .map_err(|e| vortex_err!("RowSelector select overflow: {e}"))?;
-        if sel > 0 {
-            selectors.push(RowSelector::select(sel));
-        }
-        cursor = abs_end;
-    }
-
-    if cursor < rg_rows {
-        let tail_skip = usize::try_from(rg_rows - cursor)
-            .map_err(|e| vortex_err!("RowSelector tail skip overflow: {e}"))?;
-        selectors.push(RowSelector::skip(tail_skip));
-    }
-
-    Ok(Some(RowSelection::from(selectors)))
-}
-
-/// Concatenates decoded nested Arrow batches (for `ShreddedPack` Dremel / `Variant` columns) into a Vortex `ArrayRef`.
-pub(crate) fn batches_col_to_vortex(
-    batches: &[RecordBatch],
-    col_idx: usize,
-    arrow_field: &Field,
-    target_dtype: &DType,
-    session: &VortexSession,
-) -> VortexResult<ArrayRef> {
-    if batches.is_empty() {
-        let empty_arrow = new_null_array(arrow_field.data_type(), 0);
-        return session.arrow().from_arrow_array(empty_arrow, arrow_field);
-    }
-    if batches.len() == 1 {
-        let col = Arc::clone(batches[0].column(col_idx));
-        return session.arrow().from_arrow_array(col, arrow_field);
-    }
-    let mut chunks = Vec::with_capacity(batches.len());
-    for batch in batches {
-        if batch.num_rows() > 0 {
-            let col = Arc::clone(batch.column(col_idx));
-            chunks.push(session.arrow().from_arrow_array(col, arrow_field)?);
-        }
-    }
-    if chunks.is_empty() {
-        let empty_arrow = new_null_array(arrow_field.data_type(), 0);
-        return session.arrow().from_arrow_array(empty_arrow, arrow_field);
-    }
-    if chunks.len() == 1
-        && let Some(only) = chunks.pop()
-    {
-        return Ok(only);
-    }
-    Ok(ChunkedArray::try_new(chunks, target_dtype.clone())?.into_array())
 }
 
 /// Sans-IO zero-Arrow `LeafNode` for a single flat Parquet column chunk (or `OffsetIndex`-backed window).
@@ -441,7 +333,7 @@ impl LeafNode for ParquetDictValuesLeaf {
                 });
             return Ok(cached.clone());
         }
-        let dict_bytes = slice_ranges_from_read_buffers(
+        let (_, dict_bytes) = slice_range_pairs_from_read_buffers(
             self.object_id,
             std::slice::from_ref(&self.dict_range),
             bufs,
@@ -607,14 +499,14 @@ impl SharedRowGroupDictCache {
         Self::default()
     }
 
-    fn fallback_slot(&self, root_idx: usize) -> Arc<OnceLock<Arc<DecodedDictValues>>> {
-        if let Some(existing) = self.fallback_dicts.read().get(&root_idx) {
+    pub(crate) fn fallback_slot(&self, leaf_or_root_idx: usize) -> Arc<OnceLock<Arc<DecodedDictValues>>> {
+        if let Some(existing) = self.fallback_dicts.read().get(&leaf_or_root_idx) {
             return Arc::clone(existing);
         }
         let mut guard = self.fallback_dicts.write();
         Arc::clone(
             guard
-                .entry(root_idx)
+                .entry(leaf_or_root_idx)
                 .or_insert_with(|| Arc::new(OnceLock::new())),
         )
     }
@@ -764,7 +656,7 @@ impl ParquetRowGroupFieldTable {
                     col_descr,
                     page_locations,
                     field_dtype,
-                    self.shared_dicts.fallback_slot(root_idx),
+                    self.shared_dicts.fallback_slot(leaf_idx),
                 );
                 return Ok(Arc::new(Plan::Leaf(Arc::new(chunk))));
             }
@@ -784,7 +676,10 @@ impl ParquetRowGroupFieldTable {
             field_dtype,
             has_all_offset_indexes,
             self.session.clone(),
-        );
+        )
+        .with_metadata(Arc::clone(&self.metadata))
+        .with_file_len(self.file_len)
+        .with_shared_dicts(Arc::clone(&self.shared_dicts));
         Ok(Arc::new(Plan::Leaf(Arc::new(pack))))
     }
 

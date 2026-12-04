@@ -1,27 +1,82 @@
-//! Explicit state machine and 5-arm `MergeProgress` for Driver 3 (`Merge`).
+//! Explicit state machine, telemetry, `CombineMode`, and 5-arm `MergeProgress` for Driver 3 (`Merge`).
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use vortex_array::ArrayRef;
 
+use crate::plan::Plan;
 use crate::sync::Waiter;
 
-/// Explicit state machine for `Merge`.
+/// Explicit state machine for Driver 3 (`Merge`: LSM compaction / Merge-on-Read).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum MergeState {
+    /// Asynchronously fetching per-run `ZonedLayout` statistics segments (`Priority::Pioneer`).
+    LoadingZones,
+    /// Ready to plan the next disjoint `PassthroughZone` or minimal connected overlapping window.
     Active,
+    /// Stage 1 of an overlapping window: fetching ONLY the sort-key column across participating runs.
+    FetchingKeys,
+    /// Stage 2 of an overlapping window: fetching payload columns ONLY for `LoserTree`-winning rows.
+    FetchingPayloads,
+    /// All $K$ sorted runs are completely merged.
     Done,
 }
 
-/// 5-arm progress result from `Merge::step`.
+/// Associative payload-folding behavior when [`crate::kernel::MergePolicy::Combine`] collapses equal keys across runs.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum CombineMode {
+    /// Sums numeric payload columns (`Int*`, `UInt*`, `Float*`) across matching runs (`0 -> K-1`)
+    /// and selects the newest non-null value on non-numeric (`Utf8`/`Binary`/`Bool`) payload columns
+    /// (matching ClickHouse `SummingMergeTree` / LSM counter semantics).
+    #[default]
+    SumNumeric,
+    /// Selects the newest non-null payload value per column across matching runs (`0 -> K-1`),
+    /// preserving older non-null column values when a newer run writes `NULL` (partial-row upsert).
+    LatestNonNull,
+}
+
+/// Execution telemetry recorded by [`super::Merge`] across passthrough zones and overlapping windows.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct MergeStats {
+    /// Number of non-overlapping zones emitted via `MergeProgress::PassthroughZone` with 0 decode & 0 data I/O.
+    pub passthrough_zones: usize,
+    /// Total rows covered by `PassthroughZone` emissions.
+    pub passthrough_rows: u64,
+    /// Number of overlapping multi-run key windows merged via `LoserTree`.
+    pub merged_windows: usize,
+    /// Total rows emitted in `MergeProgress::Batch` arrays from overlapping windows.
+    pub rows_emitted: u64,
+    /// Older duplicate rows discarded by `LastWriteWins` BEFORE payload I/O & decode!
+    pub superseded_rows: u64,
+    /// Multi-run key groups folded under `MergePolicy::Combine`.
+    pub combined_groups: u64,
+    /// `IoRequest`s issued for auxiliary zone-statistics segments.
+    pub zone_meta_io_requests: usize,
+    /// Stage-1 `IoRequest`s issued for sort-key columns in overlapping windows.
+    pub key_io_requests: usize,
+    /// Stage-2 `IoRequest`s issued for payload columns of winning rows only.
+    pub payload_io_requests: usize,
+    /// Participating stream-windows whose Stage-2 payload I/O was 100% skipped because 0 rows won!
+    pub skipped_payload_runs: usize,
+}
+
+/// 5-arm progress result returned by `Merge::step` and `Merge::step_io`.
 #[derive(Debug)]
 pub enum MergeProgress {
+    /// Entire non-overlapping zone (`has_nulls == false`) proven disjoint via `LoserTree::check_passthrough_zone`,
+    /// returned with its source `Plan` and `row_range` with **0 key decode and 0 payload I/O**!
     PassthroughZone {
         source_idx: usize,
+        plan: Arc<Plan>,
         row_range: Range<u64>,
     },
+    /// Materialized merged `ArrayRef` batch from an overlapping key window.
     Batch(ArrayRef),
+    /// Cooperative yield between state transitions.
     Yield,
+    /// Blocked on `IoScheduler` completions (`Waiter`).
     Blocked(Waiter),
+    /// Compaction finished across all $K$ runs.
     Done,
 }

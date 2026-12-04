@@ -645,6 +645,9 @@ impl Worker {
                         self.collect_reads(&child, rows, out)?;
                     }
                 }
+                if let Some(val_plan) = fields.validity()? {
+                    self.collect_reads(&val_plan, rows, out)?;
+                }
                 Ok(())
             }
             _ => self.collect_reads(plan, rows, out),
@@ -662,6 +665,9 @@ impl Worker {
             Plan::Struct { fields, .. } => {
                 for (_, child) in fields.fields(&self.blueprint.masks.total_cols)? {
                     self.collect_reads(&child, rows, out)?;
+                }
+                if let Some(val_plan) = fields.validity()? {
+                    self.collect_reads(&val_plan, rows, out)?;
                 }
             }
             Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => {
@@ -760,11 +766,17 @@ impl Worker {
                     }
                 }
                 let len = cols.first().map_or(0, ArrayRef::len);
+                let validity = if let Some(val_plan) = fields.validity()? {
+                    let val_arr = self.decode_plan(&val_plan, rows, bufs)?;
+                    let bool_arr = val_arr.execute::<BoolArray>(&mut self.exec_ctx)?;
+                    Validity::from(bool_arr.to_bit_buffer())
+                } else if fields.dtype().is_nullable() {
+                    Validity::AllValid
+                } else {
+                    Validity::NonNullable
+                };
                 let field_names: FieldNames = names.into_iter().collect();
-                Ok(
-                    StructArray::try_new(field_names, cols, len, Validity::NonNullable)?
-                        .into_array(),
-                )
+                Ok(StructArray::try_new(field_names, cols, len, validity)?.into_array())
             }
             Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => {
                 self.decode_plan(data, rows, bufs)
@@ -805,6 +817,19 @@ impl Worker {
                 let val_rows = RowSet::from_range(0..values.row_count());
                 let values_arr = self.decode_plan(values, &val_rows, bufs)?;
                 Ok(DictArray::try_new(codes_arr, values_arr)?.into_array())
+            }
+            Plan::Nested(nested) => {
+                let mut io_cx =
+                    IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
+                let waker = Waker::noop();
+                let mut cx = Context::from_waker(waker);
+                let mut fut = nested.execute(rows, &self.blueprint.masks.project_cols, &mut io_cx);
+                match fut.as_mut().poll(&mut cx) {
+                    Poll::Ready(res) => res,
+                    Poll::Pending => {
+                        vortex_error::vortex_bail!("NestedNode::execute yielded Pending in decode_plan")
+                    }
+                }
             }
             _ => vortex_error::vortex_bail!("unsupported Plan variant in Worker::decode_plan"),
         }

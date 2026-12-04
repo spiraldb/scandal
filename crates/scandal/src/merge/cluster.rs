@@ -1,0 +1,259 @@
+//! Zone-cluster partitioning and disjoint `PassthroughZone` detection across $K$ sorted runs.
+
+use std::ops::Range;
+use std::sync::Arc;
+
+use vortex_array::dtype::DType;
+
+use crate::kernel::{LoserTree, MergeOutput, MergePolicy, NullsOrder, SortOrder, ZoneKeySpan};
+use crate::plan::{Plan, RowSpace};
+
+use super::key::MergeKey;
+
+/// Per-run zone cursor state in $K$-way `Merge`.
+#[derive(Debug)]
+pub(crate) struct RunState<K> {
+    pub(crate) plan: Arc<Plan>,
+    pub(crate) zones: Vec<(Range<u64>, Option<ZoneKeySpan<K>>)>,
+    pub(crate) zone_cursor: usize,
+}
+
+/// Zone-level passthrough check and transitive overlapping-cluster builder across `RunState<K>`s.
+pub(crate) struct ZoneClusterPlanner;
+
+impl ZoneClusterPlanner {
+    /// Checks whether the winning front zone across `runs` is strictly disjoint from all other
+    /// live runs (`has_nulls == false`) via [`LoserTree::check_passthrough_zone`].
+    pub(crate) fn try_pop_passthrough<K: MergeKey>(
+        runs: &mut [RunState<K>],
+        policy: MergePolicy,
+        order: SortOrder,
+    ) -> Option<(usize, Arc<Plan>, Range<u64>)> {
+        let all_live_bounded_non_null = runs.iter().all(|r| {
+            if r.zone_cursor >= r.zones.len() {
+                true
+            } else {
+                matches!(
+                    r.zones[r.zone_cursor].1,
+                    Some(ZoneKeySpan::Bounded {
+                        has_nulls: false,
+                        ..
+                    })
+                )
+            }
+        });
+        if !all_live_bounded_non_null {
+            return None;
+        }
+
+        let mut front_mins: Vec<Option<K>> = Vec::with_capacity(runs.len());
+        for r in runs.iter() {
+            if r.zone_cursor < r.zones.len()
+                && let Some(ZoneKeySpan::Bounded { ref min, .. }) = r.zones[r.zone_cursor].1
+            {
+                front_mins.push(Some(min.clone()));
+            } else {
+                front_mins.push(None);
+            }
+        }
+        let tree = LoserTree::new(front_mins, policy, |a, b| a.cmp_order(b, order));
+        let (win_s, _) = tree.peek_winner()?;
+        let Some(ZoneKeySpan::Bounded { ref max, .. }) =
+            runs[win_s].zones[runs[win_s].zone_cursor].1
+        else {
+            return None;
+        };
+        if tree.check_passthrough_zone(max, |a, b| a.cmp_order(b, order)) != Some(win_s) {
+            return None;
+        }
+        let z_idx = runs[win_s].zone_cursor;
+        runs[win_s].zone_cursor += 1;
+        let z_range = runs[win_s].zones[z_idx].0.clone();
+        Some((win_s, Arc::clone(&runs[win_s].plan), z_range))
+    }
+
+    /// Pops the minimal transitive connected cluster of overlapping zones across `runs`.
+    pub(crate) fn pop_connected_overlap_cluster<K: MergeKey>(
+        runs: &mut [RunState<K>],
+        order: SortOrder,
+    ) -> Vec<Option<Range<u64>>> {
+        let k = runs.len();
+        let mut window_ranges: Vec<Option<Range<u64>>> = vec![None; k];
+
+        let mut seed_s: Option<usize> = None;
+        for (s, r) in runs.iter().enumerate() {
+            if r.zone_cursor >= r.zones.len() {
+                continue;
+            }
+            match &r.zones[r.zone_cursor].1 {
+                None => {
+                    seed_s = Some(s);
+                    break;
+                }
+                Some(ZoneKeySpan::NullOnly) if order.nulls == NullsOrder::First => {
+                    seed_s = Some(s);
+                    break;
+                }
+                Some(ZoneKeySpan::Bounded {
+                    has_nulls: true, ..
+                }) if order.nulls == NullsOrder::First => {
+                    seed_s = Some(s);
+                    break;
+                }
+                Some(ZoneKeySpan::Bounded { min, .. }) => {
+                    seed_s = match seed_s {
+                        None => Some(s),
+                        Some(best_s) => {
+                            if let Some(ZoneKeySpan::Bounded { min: ref b_min, .. }) =
+                                runs[best_s].zones[runs[best_s].zone_cursor].1
+                            {
+                                if min.cmp_order(b_min, order).is_lt() {
+                                    Some(s)
+                                } else {
+                                    Some(best_s)
+                                }
+                            } else {
+                                Some(best_s)
+                            }
+                        }
+                    };
+                }
+                Some(ZoneKeySpan::NullOnly) => {
+                    if seed_s.is_none() {
+                        seed_s = Some(s);
+                    }
+                }
+            }
+        }
+
+        let Some(first_s) = seed_s else {
+            return window_ranges;
+        };
+
+        let mut unbounded = false;
+        let mut cluster_upper: Option<K> = None;
+        let mut include_null_only = false;
+
+        let take_zone = |run: &mut RunState<K>,
+                         slot: &mut Option<Range<u64>>,
+                         unbounded: &mut bool,
+                         cluster_upper: &mut Option<K>,
+                         include_null_only: &mut bool| {
+            let (zr, zspan) = run.zones[run.zone_cursor].clone();
+            run.zone_cursor += 1;
+            *slot = Some(match slot.take() {
+                Some(prev) => prev.start..zr.end,
+                None => zr,
+            });
+            match zspan {
+                None => *unbounded = true,
+                Some(ZoneKeySpan::NullOnly) => {
+                    *include_null_only = true;
+                    if order.nulls == NullsOrder::Last {
+                        *unbounded = true;
+                    }
+                }
+                Some(ZoneKeySpan::Bounded { max, has_nulls, .. }) => {
+                    if has_nulls {
+                        *include_null_only = true;
+                        if order.nulls == NullsOrder::Last {
+                            *unbounded = true;
+                        }
+                    }
+                    *cluster_upper = match cluster_upper.take() {
+                        None => Some(max),
+                        Some(cur) => {
+                            if max.cmp_order(&cur, order).is_gt() {
+                                Some(max)
+                            } else {
+                                Some(cur)
+                            }
+                        }
+                    };
+                }
+            }
+        };
+
+        take_zone(
+            &mut runs[first_s],
+            &mut window_ranges[first_s],
+            &mut unbounded,
+            &mut cluster_upper,
+            &mut include_null_only,
+        );
+
+        loop {
+            let mut changed = false;
+            for s in 0..k {
+                while runs[s].zone_cursor < runs[s].zones.len() {
+                    let should_join = if unbounded {
+                        true
+                    } else {
+                        match &runs[s].zones[runs[s].zone_cursor].1 {
+                            None => true,
+                            Some(ZoneKeySpan::NullOnly) => {
+                                include_null_only || order.nulls == NullsOrder::First
+                            }
+                            Some(ZoneKeySpan::Bounded { min, has_nulls, .. }) => {
+                                let null_pull = *has_nulls
+                                    && (include_null_only || order.nulls == NullsOrder::First);
+                                let key_pull = match &cluster_upper {
+                                    Some(upper) => !min.cmp_order(upper, order).is_gt(),
+                                    None => false,
+                                };
+                                null_pull || key_pull
+                            }
+                        }
+                    };
+                    if !should_join {
+                        break;
+                    }
+                    take_zone(
+                        &mut runs[s],
+                        &mut window_ranges[s],
+                        &mut unbounded,
+                        &mut cluster_upper,
+                        &mut include_null_only,
+                    );
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        window_ranges
+    }
+
+    pub(crate) fn empty_null_plan() -> Arc<Plan> {
+        Arc::new(Plan::Concat {
+            row_count: 0,
+            row_space: RowSpace::Dense,
+            dtype: DType::Null,
+            children: Vec::new(),
+        })
+    }
+
+    pub(crate) fn merge_plain_i64_slices(runs: &[Vec<i64>], policy: MergePolicy) -> Vec<i64> {
+        let mut pos = vec![0usize; runs.len()];
+        let initial: Vec<Option<i64>> = runs.iter().map(|r| r.first().copied()).collect();
+        let mut tree = LoserTree::new(initial, policy, Ord::cmp);
+        let mut out = Vec::new();
+        loop {
+            match tree.next_step(
+                |src| {
+                    pos[src] += 1;
+                    runs[src].get(pos[src]).copied()
+                },
+                Ord::cmp,
+            ) {
+                MergeOutput::Single { key, .. }
+                | MergeOutput::LastWrite { key, .. }
+                | MergeOutput::Combined { key, .. } => out.push(key),
+                MergeOutput::Done => break,
+            }
+        }
+        out
+    }
+}

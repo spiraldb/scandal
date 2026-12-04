@@ -959,17 +959,19 @@ impl ZoneSource for ParquetZoneSource {
                     (AggOp::Min, Some(data)) => {
                         match Self::stats_for_subrange(data, &sub, self.rg_rows) {
                             // Exact non-truncated min with 0 NaNs (or non-float) answers MIN in 0 I/O!
-                            Some(st) if st.is_exact && st.nan_count == Some(0) => {
-                                st.min.map_or(Summary::Fallback, Summary::Scalar)
-                            }
+                            Some(st) if st.is_exact && st.nan_count == Some(0) => st
+                                .min
+                                .and_then(|s| exact_scalar_to_f64(&s))
+                                .map_or(Summary::Fallback, |v| Summary::Scalar(Scalar::from(v))),
                             _ => Summary::Fallback,
                         }
                     }
                     (AggOp::Max, Some(data)) => {
                         match Self::stats_for_subrange(data, &sub, self.rg_rows) {
-                            Some(st) if st.is_exact && st.nan_count == Some(0) => {
-                                st.max.map_or(Summary::Fallback, Summary::Scalar)
-                            }
+                            Some(st) if st.is_exact && st.nan_count == Some(0) => st
+                                .max
+                                .and_then(|s| exact_scalar_to_f64(&s))
+                                .map_or(Summary::Fallback, |v| Summary::Scalar(Scalar::from(v))),
                             _ => Summary::Fallback,
                         }
                     }
@@ -997,6 +999,30 @@ impl ZoneSource for ParquetZoneSource {
     }
 }
 
+fn exact_scalar_to_f64(s: &Scalar) -> Option<f64> {
+    let prim = s.as_primitive_opt()?;
+    match prim.pvalue()? {
+        PValue::F16(v) => {
+            let f = f64::from(v.to_f32());
+            (!f.is_nan()).then_some(f)
+        }
+        PValue::F32(v) => {
+            let f = f64::from(v);
+            (!f.is_nan()).then_some(f)
+        }
+        PValue::F64(v) => (!v.is_nan()).then_some(v),
+        PValue::I8(v) => Some(f64::from(v)),
+        PValue::I16(v) => Some(f64::from(v)),
+        PValue::I32(v) => Some(f64::from(v)),
+        PValue::U8(v) => Some(f64::from(v)),
+        PValue::U16(v) => Some(f64::from(v)),
+        PValue::U32(v) => Some(f64::from(v)),
+        PValue::I64(v) if v.unsigned_abs() <= (1_u64 << 53) => Some(v as f64),
+        PValue::U64(v) if v <= (1_u64 << 53) => Some(v as f64),
+        _ => None,
+    }
+}
+
 fn multiply_constant_sum(val: &Scalar, count: u64) -> Option<Scalar> {
     let prim = val.as_primitive_opt()?;
     let count_i128 = i128::from(count);
@@ -1009,6 +1035,14 @@ fn multiply_constant_sum(val: &Scalar, count: u64) -> Option<Scalar> {
         PValue::U16(v) => i128::from(v),
         PValue::U32(v) => i128::from(v),
         PValue::U64(v) => i128::from(v),
+        PValue::F32(v) => {
+            let prod = f64::from(v) * (count as f64);
+            return prod.is_finite().then(|| Scalar::from(prod));
+        }
+        PValue::F64(v) => {
+            let prod = v * (count as f64);
+            return prod.is_finite().then(|| Scalar::from(prod));
+        }
         _ => return None,
     };
     let prod = v_i128.checked_mul(count_i128)?;

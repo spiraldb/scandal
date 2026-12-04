@@ -18,35 +18,50 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::task::{Poll, Wake, Waker};
+use std::thread::Thread;
 use std::time::{Duration, Instant};
 
+use arrow_array::cast::AsArray;
+use arrow_array::{BooleanArray, Float64Array, Int32Array, RecordBatch, StringArray};
+use arrow_schema::Field;
 use bytes::Bytes;
 use futures::TryStreamExt;
+use futures::future::{Either, poll_fn, select};
+use futures::stream::{FuturesUnordered, StreamExt};
 use object_store::local::LocalFileSystem;
 use object_store::memory::InMemory;
 use object_store::path::Path as ObjPath;
-use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
+use object_store::{GetOptions, GetRange, ObjectStore, ObjectStoreExt, PutPayload};
 use parquet::arrow::ProjectionMask;
+use parquet::arrow::arrow_reader::{ArrowPredicateFn, ArrowReaderOptions, RowFilter};
 #[expect(deprecated, reason = "matching standalone_vs_native ParquetObjectReader baseline")]
 use parquet::arrow::async_reader::{ParquetObjectReader, ParquetRecordBatchStreamBuilder};
-use scandal::compile::Blueprint;
+use parquet::file::metadata::PageIndexPolicy;
+use scandal::compile::{Blueprint, CompareMode, CompareOp, PredicateExpr};
+use scandal::formats::parquet::{ParquetPlanBuilder, ParquetSession};
+use scandal::formats::vortex::VortexPlanBuilder;
+use scandal::io::ReadBatchBuilder;
 use scandal::{
     ByteRead, CanonicalSlots, CoalesceConfig, ColMask, ConjunctEwmaTable, DynamicFilter, EvalCx,
-    FieldId, FieldTable, Frontier, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler,
+    FieldId, FieldTable, Frontier, IoCx, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler,
     LeafNode, ObjectId, ObjectIdentity, ObjectSpec, OrderBuffer, OrderMode, Plan, Priority,
     Progress, ReadBuffers, ReadResult, ReadTarget, RowLimit, RowSet, RowSpace, Scan, Scout, Worker,
 };
 use scandal_bench::{
-    DatasetGen, DatasetKind, HttpRangeProxyServer, ScandalRunner, SimObjectStore, ToxicConfig,
+    ClientMetrics, DatasetGen, DatasetKind, HttpRangeObjectStore, HttpRangeProxyServer,
+    ScandalRunner, SimObjectStore, ToxicConfig,
 };
 use vortex::VortexSessionDefault;
 use vortex::buffer::ByteBuffer;
 use vortex::error::{VortexResult, vortex_err};
+use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, Nullability, PType};
+use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, IntoArray};
-use vortex_arrow::ArrowSessionExt;
+use vortex_arrow::{ArrowExportOptions, ArrowSessionExt, CompactBuffers, ExecuteArrowExt};
 use vortex_file::{OpenOptionsSessionExt, VortexFile};
 use vortex_io::session::RuntimeSessionExt;
 use vortex_session::VortexSession;
@@ -138,23 +153,28 @@ impl FieldTable for WideStructTable {
 }
 
 fn main() -> BenchResult {
+    let rung2_only = std::env::args().any(|a| a == "--rung2-only");
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
 
-    println!("=== Scandal Rung-1 (SimObjectStore) & Rung-2 (HTTP Range + Toxic Faults) ===");
-    println!(
-        "{:<36} | {:>9} | {:>6} | {:>10} | {:>7} | {:>9}",
-        "scenario", "wall_ms", "gets", "bytes", "retries", "rows_out"
-    );
-    println!("{}", "-".repeat(90));
-
     rt.block_on(async {
-        verify_and_bench_s3_coalescing().await?;
-        verify_and_bench_announce_piggyback().await?;
-        verify_and_bench_row_ordered_limit_100().await?;
-        verify_and_bench_dynamic_filter_pruning()?;
-        verify_and_bench_rung2_http_fault_recovery().await?;
+        if !rung2_only {
+            println!(
+                "=== 1. Scandal Rung-1 (`SimObjectStore`) & `S8` Fault Recovery Micro-Suite ==="
+            );
+            println!(
+                "{:<36} | {:>9} | {:>6} | {:>10} | {:>7} | {:>9}",
+                "scenario", "wall_ms", "gets", "bytes", "retries", "rows_out"
+            );
+            println!("{}", "-".repeat(90));
+            verify_and_bench_s3_coalescing().await?;
+            verify_and_bench_announce_piggyback().await?;
+            verify_and_bench_row_ordered_limit_100().await?;
+            verify_and_bench_dynamic_filter_pruning()?;
+            verify_and_bench_rung2_http_fault_recovery().await?;
+            println!();
+        }
         bench_rung2_native_vs_http_range().await?;
         Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
     })
@@ -620,14 +640,95 @@ async fn verify_and_bench_rung2_http_fault_recovery() -> BenchResult {
     Ok(())
 }
 
-/// 6. Rung-2 HTTP/1.1 Range benchmark on `lineitem_sf01` (`parquet-rs` & `vortex-file` over real
-///    loopback HTTP Range proxy with `25ms` TTFB + `reset_peer_every_n = 7` fault recovery).
+#[derive(Copy, Clone)]
+enum Rung2Filter {
+    None,
+    LineitemShipDiscount,
+    ClickbenchLikeVortex,
+}
+
+struct Rung2QuerySpec {
+    kind: DatasetKind,
+    label: &'static str,
+    project_cols: Vec<usize>,
+    filter: Rung2Filter,
+    expected_rows: usize,
+}
+
+struct ThreadUnparker(Thread);
+
+impl Wake for ThreadUnparker {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+/// 6. Rung-2 Real Loopback TCP/HTTP/1.1 `Range:` Head-to-Head (`S8`):
+///    Races `parquet-rs`, `vortex-v1`, `scandal-parquet`, and `scandal-vortex` over
+///    `HttpRangeProxyServer` (`25ms` TTFB + `5ms` jitter + `reset_peer_every_n = 7` TCP reset
+///    injection!) across `lineitem_sf01`, `lineitem_flt`, `clickbench_like`, and `wide_1k`.
 async fn bench_rung2_native_vs_http_range() -> BenchResult {
     let cache_dir = PathBuf::from("target/bench-data");
-    let session = VortexSession::default().with_tokio();
-    let paths = DatasetGen::ensure(&cache_dir, DatasetKind::LineitemSf01, &session)?;
-    let abs_dir = std::fs::canonicalize(&cache_dir)?;
+    let vx_session = VortexSession::default().with_tokio();
+    let pq_session = ParquetSession::new();
 
+    let specs = [
+        Rung2QuerySpec {
+            kind: DatasetKind::LineitemSf01,
+            label: "lineitem_sf01",
+            project_cols: vec![0, 1, 2],
+            filter: Rung2Filter::None,
+            expected_rows: 600_000,
+        },
+        Rung2QuerySpec {
+            kind: DatasetKind::LineitemSf01,
+            label: "lineitem_flt",
+            project_cols: vec![0, 1, 2],
+            filter: Rung2Filter::LineitemShipDiscount,
+            expected_rows: 6_742,
+        },
+        Rung2QuerySpec {
+            kind: DatasetKind::Clickbench1M,
+            label: "clickbench_like",
+            project_cols: vec![0, 3],
+            filter: Rung2Filter::ClickbenchLikeVortex,
+            expected_rows: 50_000,
+        },
+        Rung2QuerySpec {
+            kind: DatasetKind::Wide1K,
+            label: "wide_1k",
+            project_cols: vec![0, 100, 200, 500, 999],
+            filter: Rung2Filter::None,
+            expected_rows: 10_000,
+        },
+    ];
+
+    let mut prepared = Vec::with_capacity(specs.len());
+    for spec in &specs {
+        let paths = DatasetGen::ensure(&cache_dir, spec.kind, &vx_session)?;
+        let pq_len = std::fs::metadata(&paths.parquet)?.len();
+        let pq_rel = ObjPath::from(
+            paths
+                .parquet
+                .file_name()
+                .and_then(|s| s.to_str())
+                .ok_or("invalid parquet filename")?,
+        );
+        let vx_rel = ObjPath::from(
+            paths
+                .vortex
+                .file_name()
+                .and_then(|s| s.to_str())
+                .ok_or("invalid vortex filename")?,
+        );
+        prepared.push((spec, pq_rel, pq_len, vx_rel));
+    }
+
+    let abs_dir = std::fs::canonicalize(&cache_dir)?;
     let local_dir = Arc::new(LocalFileSystem::new_with_prefix(&abs_dir)?);
     let bind: SocketAddr = "127.0.0.1:0".parse()?;
     let toxics = ToxicConfig {
@@ -639,79 +740,724 @@ async fn bench_rung2_native_vs_http_range() -> BenchResult {
         stall_duration_ms: 0,
     };
     let proxy = HttpRangeProxyServer::start(local_dir, bind, toxics).await?;
-    let http_store = Arc::new(proxy.client(Duration::from_millis(500), 5));
+    let http_store = Arc::new(proxy.client(Duration::from_millis(800), 6));
 
-    let pq_rel = ObjPath::from(
-        paths
-            .parquet
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("lineitem_sf01.parquet"),
-    );
-    let vx_rel = ObjPath::from(
-        paths
-            .vortex
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("lineitem_sf01.vortex"),
-    );
-
-    // Parquet-rs over Rung-2 HTTP Range + reset_peer
-    http_store.reset_metrics();
-    let t_pq = Instant::now();
-    #[expect(deprecated, reason = "matching standalone_vs_native ParquetObjectReader baseline")]
-    let reader = ParquetObjectReader::new(
-        Arc::clone(&http_store) as Arc<dyn ObjectStore>,
-        pq_rel,
-    );
-    let builder = ParquetRecordBatchStreamBuilder::new(reader).await?;
-    let mask = ProjectionMask::roots(builder.parquet_schema(), [0usize, 1, 2]);
-    let batches_pq: Vec<_> = builder.with_projection(mask).build()?.try_collect().await?;
-    let rows_pq: usize = batches_pq.iter().map(|b| b.num_rows()).sum();
-    let m_pq = http_store.metrics();
     println!(
-        "{:<36} | {:>9.2} | {:>6} | {:>10} | {:>7} | {:>9}",
-        "rung2_http_parquet_rs_lineitem",
-        t_pq.elapsed().as_secs_f64() * 1000.0,
-        m_pq.gets,
-        m_pq.bytes,
-        m_pq.retries,
-        rows_pq
+        "=== 2. Rung-2 Loopback TCP/HTTP/1.1 Range Head-to-Head (`25ms` TTFB + `reset_peer_every_n=7`) ==="
     );
+    println!(
+        "{:<15} | {:<15} | {:>9} | {:>12} | {:>5} | {:>10} | {:>10} | {:>6} | {:>8}",
+        "query",
+        "engine",
+        "wall_ms",
+        "rows/s",
+        "gets",
+        "bytes",
+        "retries_3x",
+        "max_if",
+        "rows_out"
+    );
+    println!("{}", "-".repeat(110));
 
-    // Vortex-file over Rung-2 HTTP Range + reset_peer
-    http_store.reset_metrics();
-    let t_vx = Instant::now();
-    let store_dyn: Arc<dyn ObjectStore> = Arc::clone(&http_store) as Arc<dyn ObjectStore>;
-    let file: VortexFile = session
-        .open_options()
-        .open_object_store(&store_dyn, vx_rel)
+    let mut retries_pq_rs = 0u64;
+    let mut retries_vx_v1 = 0u64;
+    let mut retries_sc_pq = 0u64;
+    let mut retries_sc_vx = 0u64;
+
+    for &(spec, ref pq_rel, pq_len, ref vx_rel) in &prepared {
+        // 1. parquet-rs (async `ParquetRecordBatchStreamBuilder` + `PageIndexPolicy::Optional` + `RowFilter`)
+        let (ms, cm, sum_ret) = measure_rung2_3x(&http_store, spec.expected_rows, || {
+            let st = Arc::clone(&http_store) as Arc<dyn ObjectStore>;
+            let p = pq_rel.clone();
+            async move { run_parquet_rs_once(spec, st, p).await }
+        })
         .await?;
-    let mut scan = file.scan()?;
-    let schema = if let Some(sf) = file.dtype().as_struct_fields_opt() {
-        let names: Vec<_> = [0usize, 1, 2]
-            .into_iter()
-            .filter_map(|i| sf.field_name(i).cloned())
-            .collect();
-        let proj = vortex::expr::select(names, vortex::expr::root()).bind(file.dtype())?;
-        let proj_dt = proj.dtype().clone();
-        scan = scan.with_projection(proj);
-        Arc::new(session.arrow().to_arrow_schema(&proj_dt)?)
-    } else {
-        Arc::new(session.arrow().to_arrow_schema(file.dtype())?)
-    };
-    let batches_vx: Vec<_> = scan.into_record_batch_stream(schema)?.try_collect().await?;
-    let rows_vx: usize = batches_vx.iter().map(|b| b.num_rows()).sum();
-    let m_vx = http_store.metrics();
+        retries_pq_rs += sum_ret;
+        print_rung2_row(spec.label, "parquet-rs", ms, &cm, sum_ret, spec.expected_rows);
+
+        // 2. vortex-v1 (`VortexOpenOptions::open_object_store` + projection & filter pushdown)
+        let (ms, cm, sum_ret) = measure_rung2_3x(&http_store, spec.expected_rows, || {
+            let st = Arc::clone(&http_store) as Arc<dyn ObjectStore>;
+            let p = vx_rel.clone();
+            let sess = vx_session.clone();
+            async move { run_vortex_v1_once(&sess, spec, st, p).await }
+        })
+        .await?;
+        retries_vx_v1 += sum_ret;
+        print_rung2_row(spec.label, "vortex-v1", ms, &cm, sum_ret, spec.expected_rows);
+
+        // 3. scandal-parquet (`ParquetPlanBuilder::open_pruned` + `IoIntent::Announce` + `Scan`)
+        let (ms, cm, sum_ret) = measure_rung2_3x(&http_store, spec.expected_rows, || {
+            let st = Arc::clone(&http_store) as Arc<dyn ObjectStore>;
+            let p = pq_rel.clone();
+            let sess = pq_session.clone();
+            async move { run_scandal_parquet_once(&sess, spec, st, p, pq_len).await }
+        })
+        .await?;
+        retries_sc_pq += sum_ret;
+        print_rung2_row(
+            spec.label,
+            "scandal-parquet",
+            ms,
+            &cm,
+            sum_ret,
+            spec.expected_rows,
+        );
+
+        // 4. scandal-vortex (`VortexPlanBuilder::open_pruned_sans_io` 1-RTT `Suffix` + `announce_plan_reads`)
+        let (ms, cm, sum_ret) = measure_rung2_3x(&http_store, spec.expected_rows, || {
+            let st = Arc::clone(&http_store) as Arc<dyn ObjectStore>;
+            let p = vx_rel.clone();
+            let sess = vx_session.clone();
+            async move { run_scandal_vortex_once(&sess, spec, st, p).await }
+        })
+        .await?;
+        retries_sc_vx += sum_ret;
+        print_rung2_row(
+            spec.label,
+            "scandal-vortex",
+            ms,
+            &cm,
+            sum_ret,
+            spec.expected_rows,
+        );
+    }
+
+    let srv_m = proxy.metrics();
+    if srv_m.injected_resets == 0
+        || retries_pq_rs == 0
+        || retries_vx_v1 == 0
+        || retries_sc_pq == 0
+        || retries_sc_vx == 0
+    {
+        return Err(format!(
+            "Expected S8 reset_peer fault recovery (`retries > 0`) on every engine; got server_resets={}, pq_rs={retries_pq_rs}, vx_v1={retries_vx_v1}, sc_pq={retries_sc_pq}, sc_vx={retries_sc_vx}",
+            srv_m.injected_resets
+        )
+        .into());
+    }
     println!(
-        "{:<36} | {:>9.2} | {:>6} | {:>10} | {:>7} | {:>9}",
-        "rung2_http_vortex_v1_lineitem",
-        t_vx.elapsed().as_secs_f64() * 1000.0,
-        m_vx.gets,
-        m_vx.bytes,
-        m_vx.retries,
-        rows_vx
+        "\nS8 Fault Summary: server_requests={}, injected_resets={}, recovered_retries=(parquet-rs: {}, vortex-v1: {}, scandal-parquet: {}, scandal-vortex: {})",
+        srv_m.requests_total,
+        srv_m.injected_resets,
+        retries_pq_rs,
+        retries_vx_v1,
+        retries_sc_pq,
+        retries_sc_vx
     );
 
     Ok(())
+}
+
+async fn measure_rung2_3x<F, Fut>(
+    http_store: &Arc<HttpRangeObjectStore>,
+    expected_rows: usize,
+    mut run_once: F,
+) -> BenchResult<(f64, ClientMetrics, u64)>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = BenchResult<usize>>,
+{
+    let mut samples: Vec<(f64, ClientMetrics)> = Vec::with_capacity(3);
+    let mut total_retries = 0u64;
+    for _ in 0..3 {
+        http_store.reset_metrics();
+        let t0 = Instant::now();
+        let rows = run_once().await?;
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if rows != expected_rows {
+            return Err(
+                format!("Rung-2 row parity mismatch: got {rows}, expected {expected_rows}").into(),
+            );
+        }
+        let cm = http_store.metrics();
+        total_retries += cm.retries;
+        samples.push((ms, cm));
+    }
+    samples.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (med_ms, med_cm) = samples[1];
+    Ok((med_ms, med_cm, total_retries))
+}
+
+fn print_rung2_row(
+    query: &str,
+    engine: &str,
+    wall_ms: f64,
+    cm: &ClientMetrics,
+    sum_retries: u64,
+    rows: usize,
+) {
+    let rows_per_s = if wall_ms > 0.0 {
+        (rows as f64) / (wall_ms / 1000.0)
+    } else {
+        0.0
+    };
+    println!(
+        "{:<15} | {:<15} | {:>9.2} | {:>12.0} | {:>5} | {:>10} | {:>10} | {:>6} | {:>8}",
+        query, engine, wall_ms, rows_per_s, cm.gets, cm.bytes, sum_retries, cm.max_in_flight, rows
+    );
+}
+
+fn build_scandal_blueprint(spec: &Rung2QuerySpec) -> Arc<Blueprint> {
+    let proj_mask = ColMask::from_indices(spec.project_cols.iter().map(|&c| FieldId(c)).collect());
+    let pred = match spec.filter {
+        Rung2Filter::None => None,
+        Rung2Filter::LineitemShipDiscount => Some(PredicateExpr::And(vec![
+            PredicateExpr::Compare {
+                op: CompareOp::Gte,
+                mode: CompareMode::TotalOrder,
+                col: FieldId(0),
+                lit: Scalar::from(10_400_i32),
+            },
+            PredicateExpr::Compare {
+                op: CompareOp::Lt,
+                mode: CompareMode::Float,
+                col: FieldId(1),
+                lit: Scalar::from(0.03_f64),
+            },
+        ])),
+        Rung2Filter::ClickbenchLikeVortex => Some(PredicateExpr::And(vec![
+            PredicateExpr::Contains {
+                col: FieldId(4),
+                needle: Arc::from("vortex"),
+            },
+            PredicateExpr::Contains {
+                col: FieldId(3),
+                needle: Arc::from("vortex"),
+            },
+        ])),
+    };
+    Arc::new(Blueprint::compile(
+        pred.as_ref(),
+        proj_mask,
+        Vec::new(),
+        RowSpace::Dense,
+    ))
+}
+
+async fn run_parquet_rs_once(
+    spec: &Rung2QuerySpec,
+    store: Arc<dyn ObjectStore>,
+    path: ObjPath,
+) -> BenchResult<usize> {
+    #[expect(deprecated, reason = "matching standalone_vs_native ParquetObjectReader baseline")]
+    let reader = ParquetObjectReader::new(store, path);
+    let opts = ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Optional);
+    let mut builder = ParquetRecordBatchStreamBuilder::new_with_options(reader, opts).await?;
+    let parquet_schema = builder.parquet_schema().clone();
+    match spec.filter {
+        Rung2Filter::None => {}
+        Rung2Filter::LineitemShipDiscount => {
+            let pred_1 = ArrowPredicateFn::new(
+                ProjectionMask::roots(&parquet_schema, [0]),
+                |batch: RecordBatch| {
+                    let col = batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int32Array>()
+                        .ok_or_else(|| {
+                            arrow_schema::ArrowError::CastError("expected Int32 l_shipdate".into())
+                        })?;
+                    Ok(BooleanArray::from_iter(
+                        col.iter().map(|v| v.map(|x| x >= 10_400)),
+                    ))
+                },
+            );
+            let pred_2 = ArrowPredicateFn::new(
+                ProjectionMask::roots(&parquet_schema, [1]),
+                |batch: RecordBatch| {
+                    let col = batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Float64Array>()
+                        .ok_or_else(|| {
+                            arrow_schema::ArrowError::CastError("expected Float64 l_discount".into())
+                        })?;
+                    Ok(BooleanArray::from_iter(
+                        col.iter().map(|v| v.map(|x| x < 0.03)),
+                    ))
+                },
+            );
+            builder = builder.with_row_filter(RowFilter::new(vec![
+                Box::new(pred_1),
+                Box::new(pred_2),
+            ]));
+        }
+        Rung2Filter::ClickbenchLikeVortex => {
+            let finder_phrase = memchr::memmem::Finder::new(b"vortex").into_owned();
+            let pred_phrase = ArrowPredicateFn::new(
+                ProjectionMask::roots(&parquet_schema, [4]),
+                move |batch: RecordBatch| {
+                    let col = batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .ok_or_else(|| {
+                            arrow_schema::ArrowError::CastError(
+                                "expected Utf8 SearchPhrase".into(),
+                            )
+                        })?;
+                    Ok(BooleanArray::from_iter(
+                        col.iter()
+                            .map(|v| v.map(|s| finder_phrase.find(s.as_bytes()).is_some())),
+                    ))
+                },
+            );
+            let finder_url = memchr::memmem::Finder::new(b"vortex").into_owned();
+            let pred_url = ArrowPredicateFn::new(
+                ProjectionMask::roots(&parquet_schema, [3]),
+                move |batch: RecordBatch| {
+                    let col = batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .ok_or_else(|| {
+                            arrow_schema::ArrowError::CastError("expected Utf8 URL".into())
+                        })?;
+                    Ok(BooleanArray::from_iter(
+                        col.iter()
+                            .map(|v| v.map(|s| finder_url.find(s.as_bytes()).is_some())),
+                    ))
+                },
+            );
+            builder = builder.with_row_filter(RowFilter::new(vec![
+                Box::new(pred_phrase),
+                Box::new(pred_url),
+            ]));
+        }
+    }
+    let mask = ProjectionMask::roots(&parquet_schema, spec.project_cols.iter().copied());
+    let batches: Vec<RecordBatch> = builder.with_projection(mask).build()?.try_collect().await?;
+    Ok(batches.iter().map(RecordBatch::num_rows).sum())
+}
+
+async fn run_vortex_v1_once(
+    session: &VortexSession,
+    spec: &Rung2QuerySpec,
+    store: Arc<dyn ObjectStore>,
+    path: ObjPath,
+) -> BenchResult<usize> {
+    let file: VortexFile = session
+        .open_options()
+        .open_object_store(&store, path)
+        .await?;
+    let sf = file
+        .dtype()
+        .as_struct_fields_opt()
+        .ok_or("expected struct VortexFile")?;
+    let names: Vec<_> = spec
+        .project_cols
+        .iter()
+        .filter_map(|&idx| sf.field_name(idx).cloned())
+        .collect();
+    let proj = vortex::expr::select(names, vortex::expr::root()).bind(file.dtype())?;
+    let schema = Arc::new(session.arrow().to_arrow_schema(proj.dtype())?);
+
+    let mut scan = file.scan()?.with_projection(proj);
+    match spec.filter {
+        Rung2Filter::None => {}
+        Rung2Filter::LineitemShipDiscount => {
+            use vortex::expr::{and, get_item, gt_eq, lit, lt, root};
+            let expr = and(
+                gt_eq(get_item("l_shipdate", root()), lit(10_400_i32)),
+                lt(get_item("l_discount", root()), lit(0.03_f64)),
+            )
+            .bind(file.dtype())?;
+            scan = scan.with_filter(expr);
+        }
+        Rung2Filter::ClickbenchLikeVortex => {
+            use vortex::expr::{and, get_item, like, lit, root};
+            let expr = and(
+                like(get_item("SearchPhrase", root()), lit("%vortex%")),
+                like(get_item("URL", root()), lit("%vortex%")),
+            )
+            .bind(file.dtype())?;
+            scan = scan.with_filter(expr);
+        }
+    }
+    let batches: Vec<RecordBatch> = scan.into_record_batch_stream(schema)?.try_collect().await?;
+    Ok(batches.iter().map(RecordBatch::num_rows).sum())
+}
+
+async fn run_scandal_parquet_once(
+    session: &VortexSession,
+    spec: &Rung2QuerySpec,
+    store: Arc<dyn ObjectStore>,
+    location: ObjPath,
+    file_len: u64,
+) -> BenchResult<usize> {
+    let t0 = Instant::now();
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
+    let obj_id = scheduler.register(ObjectSpec::new(
+        ObjectIdentity::unique(location.as_ref()),
+        32,
+        Some(CoalesceConfig::object_store()),
+        Some(file_len),
+    ));
+    let blueprint = build_scandal_blueprint(spec);
+
+    let open_scope = scheduler.scope();
+    let mut open_sess = scheduler.session(&open_scope);
+    let plan = {
+        let mut io_cx = IoCx::new(&scheduler, &mut open_sess, Some(&open_scope));
+        let open_fut = ParquetPlanBuilder::new(session.clone(), obj_id)
+            .with_target_morsel_rows(Some(65_536))
+            .open_pruned(
+                file_len,
+                &blueprint.masks.total_cols,
+                &blueprint.conjuncts,
+                &mut io_cx,
+            );
+        drive_sans_io_future(open_fut, &scheduler, &store, &location, 32).await?
+    };
+
+    let retain_scope = scheduler.scope();
+    let mut retain_sess = scheduler.session(&retain_scope);
+    let mut announce_reqs = Vec::new();
+    collect_announce_reads(&plan, &blueprint.masks.total_cols, &mut announce_reqs)?;
+    if !announce_reqs.is_empty() {
+        let mut batch = ReadBatchBuilder::with_capacity(0);
+        for r in announce_reqs {
+            batch.add_announce(r.target);
+        }
+        let _ = retain_sess.submit_batch(batch, Priority::Demand);
+        scheduler.flush(&mut retain_sess, Some(&retain_scope));
+    }
+
+    let morsels = count_plan_morsels(&plan).max(1);
+    let workers_n = 8usize.min(morsels);
+    let scan = Arc::new(Scan::open_with_scheduler(
+        plan,
+        blueprint,
+        Arc::clone(&scheduler),
+        OrderMode::Unordered,
+    ));
+    let rows = drive_scan_to_arrow(&scan, session, None, &store, &location, workers_n, 32, t0).await?;
+    drop(retain_scope);
+    Ok(rows)
+}
+
+async fn run_scandal_vortex_once(
+    session: &VortexSession,
+    spec: &Rung2QuerySpec,
+    store: Arc<dyn ObjectStore>,
+    location: ObjPath,
+) -> BenchResult<usize> {
+    let t0 = Instant::now();
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
+    let obj_id = scheduler.register(ObjectSpec::object_storage(location.as_ref(), None));
+    let blueprint = build_scandal_blueprint(spec);
+
+    let open_scope = scheduler.scope();
+    let mut open_sess = scheduler.session(&open_scope);
+    let (footer, plan) = {
+        let mut io_cx = IoCx::new(&scheduler, &mut open_sess, Some(&open_scope));
+        let builder = VortexPlanBuilder::new(session.clone(), obj_id).with_target_morsel_rows(None);
+        let open_fut = builder.open_pruned_sans_io(None, &blueprint.conjuncts, &mut io_cx);
+        drive_sans_io_future(open_fut, &scheduler, &store, &location, 64).await?
+    };
+
+    let retain_scope = scheduler.scope();
+    let mut retain_sess = scheduler.session(&retain_scope);
+    let _ = VortexPlanBuilder::announce_plan_reads(
+        &plan,
+        &blueprint.masks.total_cols,
+        &scheduler,
+        &mut retain_sess,
+        &retain_scope,
+    )?;
+
+    let sf = footer
+        .dtype()
+        .as_struct_fields_opt()
+        .ok_or("expected struct Vortex footer")?;
+    let proj_fields: Vec<(String, DType)> = spec
+        .project_cols
+        .iter()
+        .filter_map(|&idx| {
+            let name = sf.field_name(idx)?.to_string();
+            let dt = sf.field_by_index(idx)?;
+            Some((name, dt))
+        })
+        .collect();
+    let proj_dt = DType::struct_(proj_fields, Nullability::NonNullable);
+    let arrow_schema = session.arrow().to_arrow_schema(&proj_dt)?;
+    let target_field = Arc::new(Field::new_struct("root", arrow_schema.fields().clone(), false));
+
+    let morsels = count_plan_morsels(&plan).max(1);
+    let workers_n = 8usize.min(morsels);
+    let scan = Arc::new(Scan::open_with_scheduler(
+        plan,
+        blueprint,
+        Arc::clone(&scheduler),
+        OrderMode::Unordered,
+    ));
+    let rows = drive_scan_to_arrow(
+        &scan,
+        session,
+        Some(target_field),
+        &store,
+        &location,
+        workers_n,
+        64,
+        t0,
+    )
+    .await?;
+    drop(retain_scope);
+    Ok(rows)
+}
+
+async fn drive_sans_io_future<T, F>(
+    fut: F,
+    scheduler: &Arc<IoScheduler>,
+    store: &Arc<dyn ObjectStore>,
+    location: &ObjPath,
+    max_io: usize,
+) -> BenchResult<T>
+where
+    F: std::future::Future<Output = VortexResult<T>>,
+{
+    futures::pin_mut!(fut);
+    let mut in_flight = FuturesUnordered::new();
+    let mut phys_reads = Vec::new();
+    loop {
+        let drv_waiter = scheduler.driver_waiter();
+        let maybe_ready = poll_fn(|cx| match fut.as_mut().poll(cx) {
+            Poll::Ready(res) => Poll::Ready(Some(res)),
+            Poll::Pending => Poll::Ready(None),
+        })
+        .await;
+        if let Some(res) = maybe_ready {
+            return Ok(res?);
+        }
+
+        while in_flight.len() < max_io {
+            phys_reads.clear();
+            scheduler.take_reads(max_io - in_flight.len(), &mut phys_reads);
+            if phys_reads.is_empty() {
+                break;
+            }
+            for pr in phys_reads.drain(..) {
+                let store_c = Arc::clone(store);
+                let loc_c = location.clone();
+                in_flight.push(async move {
+                    let res = exec_store_read(&store_c, &loc_c, pr.read).await;
+                    (pr.id, res)
+                });
+            }
+        }
+
+        if !in_flight.is_empty() {
+            let waiter_fut = poll_fn(|cx| {
+                if drv_waiter.register(cx.waker().clone()) {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            });
+            futures::pin_mut!(waiter_fut);
+            match select(in_flight.next(), waiter_fut).await {
+                Either::Left((Some((id, res)), _)) => scheduler.complete(id, res),
+                Either::Left((None, _)) | Either::Right(((), _)) => {}
+            }
+        } else {
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drive_scan_to_arrow(
+    scan: &Arc<Scan>,
+    session: &VortexSession,
+    target_field: Option<Arc<Field>>,
+    store: &Arc<dyn ObjectStore>,
+    location: &ObjPath,
+    num_workers: usize,
+    max_io: usize,
+    t0: Instant,
+) -> BenchResult<usize> {
+    let mut handles = Vec::with_capacity(num_workers);
+    for _ in 0..num_workers {
+        let scan_w = Arc::clone(scan);
+        let sess_w = session.clone();
+        let field_w = target_field.clone();
+        handles.push(tokio::task::spawn_blocking(move || -> VortexResult<usize> {
+            let mut w = scan_w.worker();
+            let mut exec_ctx = sess_w.create_execution_ctx();
+            let export_opts = ArrowExportOptions::default().with(CompactBuffers(false));
+            let unparker = Arc::new(ThreadUnparker(std::thread::current()));
+            let waker = Waker::from(unparker);
+            let mut arrow_rows = 0usize;
+            loop {
+                let now_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                match w.step(now_ns)? {
+                    Progress::Batch(arr) => {
+                        let arrow = match &field_w {
+                            Some(f) => arr.execute_arrow(Some(f.as_ref()), &mut exec_ctx)?,
+                            None => {
+                                arr.execute_arrow_with_options(None, &export_opts, &mut exec_ctx)?
+                            }
+                        };
+                        let rb = RecordBatch::from(arrow.as_struct().clone());
+                        arrow_rows = arrow_rows.saturating_add(rb.num_rows());
+                    }
+                    Progress::Yield => {}
+                    Progress::Blocked(waiter) => {
+                        if !waiter.register(waker.clone()) {
+                            std::thread::park();
+                        }
+                    }
+                    Progress::Done => break,
+                }
+            }
+            Ok(arrow_rows)
+        }));
+    }
+
+    let mut in_flight = FuturesUnordered::new();
+    let mut phys_reads = Vec::new();
+    loop {
+        let drv_waiter = scan.scheduler().driver_waiter();
+        while in_flight.len() < max_io {
+            phys_reads.clear();
+            scan.scheduler()
+                .take_reads(max_io - in_flight.len(), &mut phys_reads);
+            if phys_reads.is_empty() {
+                break;
+            }
+            for pr in phys_reads.drain(..) {
+                let store_c = Arc::clone(store);
+                let loc_c = location.clone();
+                in_flight.push(async move {
+                    let res = exec_store_read(&store_c, &loc_c, pr.read).await;
+                    (pr.id, res)
+                });
+            }
+        }
+
+        if !in_flight.is_empty() {
+            let waiter_fut = poll_fn(|cx| {
+                if drv_waiter.register(cx.waker().clone()) {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            });
+            futures::pin_mut!(waiter_fut);
+            match select(in_flight.next(), waiter_fut).await {
+                Either::Left((Some((id, res)), _)) => scan.scheduler().complete(id, res),
+                Either::Left((None, _)) | Either::Right(((), _)) => {}
+            }
+        } else if handles.iter().all(tokio::task::JoinHandle::is_finished) {
+            break;
+        } else {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    let mut total_rows = 0usize;
+    for h in handles {
+        total_rows = total_rows.saturating_add(h.await??);
+    }
+    Ok(total_rows)
+}
+
+async fn exec_store_read(
+    store: &Arc<dyn ObjectStore>,
+    loc: &ObjPath,
+    read: ByteRead,
+) -> Result<ReadResult, Arc<vortex::error::VortexError>> {
+    match read {
+        ByteRead::Range {
+            offset,
+            len,
+            alignment,
+        } => {
+            let end = offset.saturating_add(u64::from(len));
+            let bytes = store
+                .get_range(loc, offset..end)
+                .await
+                .map_err(|e| Arc::new(vortex_err!("{e}")))?;
+            let bb = ByteBuffer::from(bytes).aligned(alignment);
+            Ok(ReadResult::new(BufferHandle::new_host(bb), None))
+        }
+        ByteRead::Suffix { len } => {
+            let resp = store
+                .get_opts(
+                    loc,
+                    GetOptions {
+                        range: Some(GetRange::Suffix(u64::from(len))),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .map_err(|e| Arc::new(vortex_err!("{e}")))?;
+            let total_size = resp.meta.size;
+            let bytes = resp
+                .bytes()
+                .await
+                .map_err(|e| Arc::new(vortex_err!("{e}")))?;
+            let bb = ByteBuffer::from(bytes).aligned(read.alignment());
+            Ok(ReadResult::new(
+                BufferHandle::new_host(bb),
+                Some(total_size),
+            ))
+        }
+    }
+}
+
+fn count_plan_morsels(plan: &Plan) -> usize {
+    match plan {
+        Plan::Concat { children, .. } => children.iter().map(|c| count_plan_morsels(c)).sum(),
+        Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => count_plan_morsels(data),
+        _ => 1,
+    }
+}
+
+fn collect_announce_reads(
+    plan: &Plan,
+    cols: &ColMask,
+    out: &mut Vec<IoRequest>,
+) -> VortexResult<()> {
+    match plan {
+        Plan::Leaf(leaf) => {
+            let rows = RowSet::from_range(0..leaf.row_count());
+            leaf.reads(&rows, out);
+        }
+        Plan::Struct { row_count, fields } => {
+            let rows = RowSet::from_range(0..*row_count);
+            for (_, child) in fields.fields(cols)? {
+                collect_leaf_reads(&child, &rows, out);
+            }
+        }
+        Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => {
+            collect_announce_reads(data, cols, out)?;
+        }
+        Plan::Concat { children, .. } => {
+            for c in children {
+                collect_announce_reads(c, cols, out)?;
+            }
+        }
+        Plan::Dict { codes, values, .. } => {
+            let c_rows = RowSet::from_range(0..codes.row_count());
+            collect_leaf_reads(codes, &c_rows, out);
+            let v_rows = RowSet::from_range(0..values.row_count());
+            collect_leaf_reads(values, &v_rows, out);
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn collect_leaf_reads(plan: &Plan, rows: &RowSet, out: &mut Vec<IoRequest>) {
+    match plan {
+        Plan::Leaf(leaf) => leaf.reads(rows, out),
+        Plan::Dict { codes, values, .. } => {
+            collect_leaf_reads(codes, rows, out);
+            let v_rows = RowSet::from_range(0..values.row_count());
+            collect_leaf_reads(values, &v_rows, out);
+        }
+        _ => {}
+    }
 }

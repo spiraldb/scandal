@@ -4,11 +4,13 @@ pub mod driver;
 pub mod file_cursor;
 pub mod key_stream;
 pub mod state;
+#[cfg(feature = "vortex")]
+pub mod vortex_zones;
 
-pub use driver::{KeyEncode, SemiJoin};
-pub use file_cursor::FileCursor;
-pub use key_stream::KeyStream;
-pub use state::{ProbeProgress, SemiJoinState};
+pub use driver::SemiJoin;
+pub use file_cursor::{FileCursor, SortedChunkPlan, SortedFileState};
+pub use key_stream::{KeyEncode, KeyStream, ProbeKey};
+pub use state::{ProbeProgress, SemiJoinOrderMode, SemiJoinState, SemiJoinStats};
 
 #[cfg(test)]
 mod tests {
