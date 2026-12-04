@@ -124,7 +124,7 @@ struct PendingIo {
     satisfied_mask: u64,
     phase: LeasePhase,
     batch: ReadBatch,
-    targets: Vec<ReadTarget>,
+    targets: Vec<(ReadTarget, crate::io::MemoryPlacement)>,
     carried_bufs: ReadBuffers,
 }
 
@@ -1066,8 +1066,9 @@ impl Worker {
         let mut targets = Vec::with_capacity(reqs.len());
         let mut builder = ReadBatchBuilder::with_capacity(reqs.len());
         for r in reqs {
-            targets.push(r.target);
-            builder.add_fetch(r.target);
+            let placement = r.placement();
+            targets.push((r.target, placement));
+            builder.add_fetch_placed(r.target, placement);
         }
         let batch = self.io_session.submit_batch(builder, Priority::Demand);
         self.scheduler
@@ -1149,7 +1150,7 @@ impl Worker {
                     self.collect_reads(&values_plan, &val_rows, &mut val_reqs)?;
                     let missing_vals: Vec<_> = val_reqs
                         .into_iter()
-                        .filter(|r| bufs.get(&r.target).is_none())
+                        .filter(|r| bufs.get_request(r).is_none())
                         .collect();
                     if !missing_vals.is_empty() {
                         return self.submit_io(
@@ -1188,7 +1189,7 @@ impl Worker {
                 }
                 let missing: Vec<_> = reqs
                     .into_iter()
-                    .filter(|r| bufs.get(&r.target).is_none())
+                    .filter(|r| bufs.get_request(r).is_none())
                     .collect();
                 if !missing.is_empty() {
                     return self.submit_io(
@@ -1294,7 +1295,7 @@ impl Worker {
                         self.collect_reads(&child_plan, &active_rows, &mut reqs)?;
                         let missing: Vec<_> = reqs
                             .into_iter()
-                            .filter(|r| bufs.get(&r.target).is_none())
+                            .filter(|r| bufs.get_request(r).is_none())
                             .collect();
                         if !missing.is_empty() {
                             return self.submit_io(
@@ -1345,7 +1346,7 @@ impl Worker {
         self.collect_reads_masked(&lease.plan, &lease.live_rows, &decode_cols, &mut proj_reqs)?;
         let missing_proj: Vec<_> = proj_reqs
             .into_iter()
-            .filter(|r| bufs.get(&r.target).is_none())
+            .filter(|r| bufs.get_request(r).is_none())
             .collect();
         if !missing_proj.is_empty() {
             return self.submit_io(
@@ -1398,7 +1399,7 @@ impl Worker {
         self.collect_reads(&codes_plan, &active_rows, &mut codes_reqs)?;
         let missing_codes: Vec<_> = codes_reqs
             .into_iter()
-            .filter(|r| bufs.get(&r.target).is_none())
+            .filter(|r| bufs.get_request(r).is_none())
             .collect();
         if !missing_codes.is_empty() {
             return self.submit_io(
@@ -1442,9 +1443,9 @@ impl Worker {
         match pending.batch.poll() {
             ReadBatchStep::Ready(results) => {
                 let handles = results.map_err(|e| vortex_error::vortex_err!("{e}"))?;
-                let mut entries: Vec<_> = pending.carried_bufs.into_entries();
+                let mut entries: Vec<_> = pending.carried_bufs.into_placed_entries();
                 entries.extend(pending.targets.into_iter().zip(handles));
-                let bufs = ReadBuffers::from_entries(entries);
+                let bufs = ReadBuffers::from_placed_entries(entries);
                 let satisfied_mask = pending.satisfied_mask;
                 match pending.phase {
                     LeasePhase::Filter {

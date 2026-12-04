@@ -13,6 +13,6 @@ pub use scheduler::IoScheduler;
 pub use scope::{IoScope, ScopeId};
 pub use session::{IoSession, SessionId};
 pub use types::{
-    ByteRead, CoalesceConfig, Completion, IoIntent, IoLimits, IoRequest, IoRequestId, PhysicalRead,
-    PhysicalReadId, Priority, ReadResult, ReadTarget,
+    ByteRead, CoalesceConfig, Completion, DeviceId, IoIntent, IoLimits, IoRequest, IoRequestId,
+    MemoryPlacement, PhysicalRead, PhysicalReadId, Priority, ReadResult, ReadTarget,
 };

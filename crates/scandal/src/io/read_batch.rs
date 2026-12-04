@@ -10,7 +10,7 @@ use vortex_error::{SharedVortexResult, VortexError};
 
 use crate::sync::{WaitQueue, Waiter};
 
-use super::types::ReadTarget;
+use super::types::{MemoryPlacement, ReadTarget};
 
 /// Slot index within a [`ReadBatch`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -56,7 +56,9 @@ impl Clone for ReadBatch {
 #[derive(Debug, Default)]
 pub struct ReadBatchBuilder {
     fetches: Vec<ReadTarget>,
+    fetch_placements: Vec<MemoryPlacement>,
     announces: Vec<ReadTarget>,
+    announce_placements: Vec<MemoryPlacement>,
 }
 
 impl ReadBatchBuilder {
@@ -65,20 +67,39 @@ impl ReadBatchBuilder {
     pub fn with_capacity(fetch_cap: usize) -> Self {
         Self {
             fetches: Vec::with_capacity(fetch_cap),
+            fetch_placements: Vec::with_capacity(fetch_cap),
             announces: Vec::new(),
+            announce_placements: Vec::new(),
         }
     }
 
-    /// Adds a required `Fetch` read and returns its O(1) [`BatchSlotId`] index inside the batch.
+    /// Adds a required `Fetch` read (defaulting to [`MemoryPlacement::Host`]) and returns its O(1)
+    /// [`BatchSlotId`] index inside the batch.
     pub fn add_fetch(&mut self, target: ReadTarget) -> BatchSlotId {
+        self.add_fetch_placed(target, MemoryPlacement::Host)
+    }
+
+    /// Adds a required `Fetch` read with explicit [`MemoryPlacement`] (`Host` or `Device(DeviceId)`).
+    pub fn add_fetch_placed(
+        &mut self,
+        target: ReadTarget,
+        placement: MemoryPlacement,
+    ) -> BatchSlotId {
         let idx = u32::try_from(self.fetches.len()).unwrap_or(u32::MAX);
         self.fetches.push(target);
+        self.fetch_placements.push(placement);
         BatchSlotId(idx)
     }
 
     /// Adds a coalescing-only `IoIntent::Announce` hint (occupies zero completion slots).
     pub fn add_announce(&mut self, target: ReadTarget) {
+        self.add_announce_placed(target, MemoryPlacement::Host);
+    }
+
+    /// Adds a coalescing-only `IoIntent::Announce` hint with explicit [`MemoryPlacement`].
+    pub fn add_announce_placed(&mut self, target: ReadTarget, placement: MemoryPlacement) {
         self.announces.push(target);
+        self.announce_placements.push(placement);
     }
 
     /// Number of active `Fetch` reads staged.
@@ -105,7 +126,26 @@ impl ReadBatchBuilder {
         let batch = ReadBatch::with_slots(self.fetches.len());
         (batch, self.fetches, self.announces)
     }
+
+    #[must_use]
+    pub(crate) fn build_parts_placed(self) -> PlacedReadBatchParts {
+        let batch = ReadBatch::with_slots(self.fetches.len());
+        let fetches = self
+            .fetches
+            .into_iter()
+            .zip(self.fetch_placements)
+            .collect();
+        let announces = self
+            .announces
+            .into_iter()
+            .zip(self.announce_placements)
+            .collect();
+        (batch, fetches, announces)
+    }
 }
+
+pub(crate) type PlacedTarget = (ReadTarget, MemoryPlacement);
+pub(crate) type PlacedReadBatchParts = (ReadBatch, Vec<PlacedTarget>, Vec<PlacedTarget>);
 
 /// Non-blocking poll result of [`ReadBatch::poll`].
 #[derive(Debug)]

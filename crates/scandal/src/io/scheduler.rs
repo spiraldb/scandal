@@ -21,9 +21,12 @@ use super::read_batch::{BatchSlotId, ReadBatch};
 use super::scope::{IoScope, ScopeId};
 use super::session::{CompletionSink, IoSession, SessionId, SessionInbox};
 use super::types::{
-    ByteRead, CoalesceConfig, Completion, IoIntent, IoLimits, IoRequestId, PhysicalRead,
-    PhysicalReadId, Priority, ReadResult,
+    ByteRead, CoalesceConfig, Completion, IoIntent, IoLimits, IoRequestId, MemoryPlacement,
+    PhysicalRead, PhysicalReadId, Priority, ReadResult,
 };
+
+type DemandKey = (ByteRead, MemoryPlacement);
+type WantedRangeItem = (MemoryPlacement, u64, u32, Alignment);
 
 /// Explicit lifecycle state of a logical [`ByteRead`] entry inside an `ObjectShard` (`AGENTS.md` #3).
 enum EntryState {
@@ -56,20 +59,23 @@ struct DemandEntry {
 
 struct InFlightGroup {
     physical_read: ByteRead,
+    placement: MemoryPlacement,
     byte_len: usize,
-    members: Vec<ByteRead>,
+    device_reserved: bool,
+    members: Vec<DemandKey>,
 }
 
 struct Demand {
     object_len: Option<u64>,
     in_flight_count: usize,
     next_read_seq: u32,
-    entries: HashMap<ByteRead, DemandEntry, FxBuildHasher>,
-    /// Ordered positional ranges `(offset, len)` currently in `EntryState::Wanted` for $O(\log M)$ neighbor coalescing!
-    wanted_ranges: Vec<(u64, u32, Alignment)>,
+    entries: HashMap<DemandKey, DemandEntry, FxBuildHasher>,
+    /// Ordered positional ranges `(placement, offset, len, align)` currently in `EntryState::Wanted`
+    /// for $O(\log M)$ placement-isolated neighbor coalescing!
+    wanted_ranges: Vec<WantedRangeItem>,
     wanted_sorted: bool,
     /// Priority-ordered seed queues `[Pioneer, Demand, Prefetch]` using ring buffers (0 BTreeMap allocs!).
-    seeds: [VecDeque<(u64, ByteRead)>; 3],
+    seeds: [VecDeque<(u64, DemandKey)>; 3],
     in_flight: HashMap<u32, InFlightGroup, FxBuildHasher>,
 }
 
@@ -93,9 +99,9 @@ impl Demand {
     }
 
     #[inline]
-    fn peek_seed(&mut self) -> Option<(Priority, u64, ByteRead)> {
-        while let Some(&(seq, r)) = self.seeds[0].front() {
-            if let Some(e) = self.entries.get(&r)
+    fn peek_seed(&mut self) -> Option<(Priority, u64, DemandKey)> {
+        while let Some(&(seq, k)) = self.seeds[0].front() {
+            if let Some(e) = self.entries.get(&k)
                 && matches!(
                     e.state,
                     EntryState::Wanted {
@@ -103,12 +109,12 @@ impl Demand {
                     } if s == seq
                 )
             {
-                return Some((Priority::Pioneer, seq, r));
+                return Some((Priority::Pioneer, seq, k));
             }
             let _ = self.seeds[0].pop_front();
         }
-        while let Some(&(seq, r)) = self.seeds[1].front() {
-            if let Some(e) = self.entries.get(&r)
+        while let Some(&(seq, k)) = self.seeds[1].front() {
+            if let Some(e) = self.entries.get(&k)
                 && matches!(
                     e.state,
                     EntryState::Wanted {
@@ -116,12 +122,12 @@ impl Demand {
                     } if s == seq
                 )
             {
-                return Some((Priority::Demand, seq, r));
+                return Some((Priority::Demand, seq, k));
             }
             let _ = self.seeds[1].pop_front();
         }
-        while let Some(&(seq, r)) = self.seeds[2].front() {
-            if let Some(e) = self.entries.get(&r)
+        while let Some(&(seq, k)) = self.seeds[2].front() {
+            if let Some(e) = self.entries.get(&k)
                 && matches!(
                     e.state,
                     EntryState::Wanted {
@@ -129,7 +135,7 @@ impl Demand {
                     } if s == seq
                 )
             {
-                return Some((Priority::Prefetch, seq, r));
+                return Some((Priority::Prefetch, seq, k));
             }
             let _ = self.seeds[2].pop_front();
         }
@@ -144,11 +150,11 @@ impl Demand {
     fn ensure_wanted_sorted(&mut self) {
         if !self.wanted_sorted {
             self.wanted_ranges
-                .sort_unstable_by_key(|&(off, len, _)| (off, len));
+                .sort_unstable_by_key(|&(plc, off, len, _)| (plc, off, len));
             self.wanted_ranges.dedup_by(|a, b| {
-                if a.0 == b.0 && a.1 == b.1 {
-                    if a.2 > b.2 {
-                        b.2 = a.2;
+                if a.0 == b.0 && a.1 == b.1 && a.2 == b.2 {
+                    if a.3 > b.3 {
+                        b.3 = a.3;
                     }
                     true
                 } else {
@@ -174,25 +180,31 @@ impl Demand {
         }
     }
 
-    /// Bidirectional aligned range coalescing around `seed` (`DESIGN.md` §4.1, `PR #12594`).
+    /// Bidirectional aligned range coalescing around `seed` within the same [`MemoryPlacement`]
+    /// (`DESIGN.md` §4.1, `PR #12594`).
     ///
-    /// Grows both left and right across `wanted_ranges` within `cfg.distance`, aligning `start`
-    /// down to `max_alignment`, bounded by `cfg.max_size`, and skipping oversized neighbors without
-    /// prematurely halting growth.
+    /// Grows both left and right across `wanted_ranges` matching `seed_placement` within
+    /// `cfg.distance`, aligning `start` down to `max_alignment`, bounded by `cfg.max_size`, and
+    /// skipping oversized neighbors without prematurely halting growth. `Host` and `Device(d)`
+    /// ranges NEVER coalesce across placement boundaries!
     fn form_coalesced_range(
         &mut self,
+        seed_placement: MemoryPlacement,
         seed_offset: u64,
         seed_len: u32,
         seed_align: Alignment,
         cfg: Option<CoalesceConfig>,
-    ) -> (ByteRead, Vec<ByteRead>) {
+    ) -> (ByteRead, Vec<DemandKey>) {
         self.ensure_wanted_sorted();
 
         let mut start = seed_offset;
         let mut end = seed_offset.saturating_add(u64::from(seed_len));
         let mut max_align = seed_align;
         let mut members = Vec::with_capacity(8);
-        members.push(ByteRead::range_aligned(seed_offset, seed_len, seed_align));
+        members.push((
+            ByteRead::range_aligned(seed_offset, seed_len, seed_align),
+            seed_placement,
+        ));
 
         let Some(config) = cfg else {
             self.wanted_ranges.clear();
@@ -200,12 +212,18 @@ impl Demand {
         };
 
         if u64::from(seed_len) < config.max_size {
-            let seed_pos = self
+            let plc_lo = self
                 .wanted_ranges
-                .partition_point(|&(off, len, _)| (off, len) < (seed_offset, 0));
+                .partition_point(|&(plc, _, _, _)| plc < seed_placement);
+            let plc_hi = self
+                .wanted_ranges
+                .partition_point(|&(plc, _, _, _)| plc <= seed_placement);
+            let plc_slice = &self.wanted_ranges[plc_lo..plc_hi];
+            let seed_pos =
+                plc_slice.partition_point(|&(_, off, len, _)| (off, len) < (seed_offset, 0));
 
-            // Grow right across offsets >= seed_offset.
-            for &(off, len, align) in &self.wanted_ranges[seed_pos..] {
+            // Grow right across offsets >= seed_offset within `seed_placement`.
+            for &(_, off, len, align) in &plc_slice[seed_pos..] {
                 if off == seed_offset && len == seed_len {
                     continue;
                 }
@@ -226,12 +244,12 @@ impl Demand {
                     start = aligned_start;
                     end = cand_end;
                     max_align = cand_align;
-                    members.push(ByteRead::range_aligned(off, len, align));
+                    members.push((ByteRead::range_aligned(off, len, align), seed_placement));
                 }
             }
 
-            // Grow left across offsets < seed_offset in reverse order.
-            for &(off, len, align) in self.wanted_ranges[..seed_pos].iter().rev() {
+            // Grow left across offsets < seed_offset in reverse order within `seed_placement`.
+            for &(_, off, len, align) in plc_slice[..seed_pos].iter().rev() {
                 let cand_right = off.saturating_add(u64::from(len));
                 if cand_right.saturating_add(config.distance) < start {
                     break;
@@ -250,13 +268,12 @@ impl Demand {
                     start = aligned_start;
                     end = cand_end;
                     max_align = cand_align;
-                    members.push(ByteRead::range_aligned(off, len, align));
+                    members.push((ByteRead::range_aligned(off, len, align), seed_placement));
                 }
             }
         }
 
         // Prune absorbed members out of `wanted_ranges` in O(W + M) using `entries` state!
-        let mut temp_in_flight = false;
         if members.len() * 8 >= self.wanted_ranges.len() {
             for &m in &members {
                 if let Some(m_entry) = self.entries.get_mut(&m) {
@@ -265,25 +282,23 @@ impl Demand {
                     };
                 }
             }
-            temp_in_flight = true;
             let entries_ref = &self.entries;
-            self.wanted_ranges.retain(|&(off, len, _)| {
+            self.wanted_ranges.retain(|&(plc, off, len, _)| {
                 entries_ref
-                    .get(&ByteRead::range(off, len))
+                    .get(&(ByteRead::range(off, len), plc))
                     .is_some_and(|e| matches!(e.state, EntryState::Wanted { .. }))
             });
         } else {
-            for &m in &members {
-                if let ByteRead::Range { offset, len, .. } = m
+            for &(m_read, m_plc) in &members {
+                if let ByteRead::Range { offset, len, .. } = m_read
                     && let Ok(pos) = self
                         .wanted_ranges
-                        .binary_search_by_key(&(offset, len), |&(o, l, _)| (o, l))
+                        .binary_search_by_key(&(m_plc, offset, len), |&(p, o, l, _)| (p, o, l))
                 {
                     self.wanted_ranges.remove(pos);
                 }
             }
         }
-        let _ = temp_in_flight;
 
         let phys_len = u32::try_from(end - start).unwrap_or(u32::MAX);
         (ByteRead::range_aligned(start, phys_len, max_align), members)
@@ -478,16 +493,16 @@ impl IoScheduler {
             let reg = self.registry.read();
             let mut r_idx = 0;
             while r_idx < session.releasing.len() {
-                let obj = session.releasing[r_idx].object;
+                let obj = session.releasing[r_idx].0.object;
                 let run_start = r_idx;
-                while r_idx < session.releasing.len() && session.releasing[r_idx].object == obj {
+                while r_idx < session.releasing.len() && session.releasing[r_idx].0.object == obj {
                     r_idx += 1;
                 }
                 if let Some(shard) = reg.by_id.get(&obj) {
                     let mut demand = shard.demand.lock();
-                    for target in &session.releasing[run_start..r_idx] {
+                    for &(target, placement) in &session.releasing[run_start..r_idx] {
                         let norm = demand.normalize_read(target.read);
-                        Self::release_scope_on_entry(&mut demand, norm, scope_id);
+                        Self::release_scope_on_entry(&mut demand, (norm, placement), scope_id);
                     }
                 }
             }
@@ -549,15 +564,17 @@ impl IoScheduler {
 
                     for (req_ref, batch_opt) in session.flushing[run_start..run_end].iter_mut() {
                         let req = *req_ref;
+                        let placement = req.placement();
                         if matches!(req.intent, IoIntent::Prefetch)
                             && let Some(budget) = &self.budget
-                            && !budget.allows_prefetch(req.target.read.len())
+                            && !budget.allows_prefetch_for(req.target.read.len(), placement)
                         {
                             continue;
                         }
 
                         let norm_read = demand.normalize_read(req.target.read);
                         let req_align = norm_read.alignment();
+                        let d_key: DemandKey = (norm_read, placement);
 
                         let Demand {
                             in_flight_count,
@@ -568,7 +585,7 @@ impl IoScheduler {
                             ..
                         } = &mut *demand;
 
-                        if let Some(entry) = entries.get_mut(&norm_read) {
+                        if let Some(entry) = entries.get_mut(&d_key) {
                             if req_align > entry.alignment {
                                 entry.alignment = req_align;
                                 if has_coalesce
@@ -576,7 +593,7 @@ impl IoScheduler {
                                     && matches!(entry.state, EntryState::Wanted { .. })
                                 {
                                     *wanted_sorted = false;
-                                    wanted_ranges.push((offset, len, entry.alignment));
+                                    wanted_ranges.push((placement, offset, len, entry.alignment));
                                 }
                             }
 
@@ -588,7 +605,7 @@ impl IoScheduler {
                                             || (entry.retainers.len() == 1
                                                 && entry.retainers[0] == scope_id);
                                         if should_evict_held {
-                                            let _ = entries.remove(&norm_read);
+                                            let _ = entries.remove(&d_key);
                                         }
                                         immediate_hits.push((
                                             req.request_id,
@@ -650,7 +667,7 @@ impl IoScheduler {
                                                 .0
                                                 .fetch_add(1, Ordering::Relaxed);
                                             let key = (new_prio, seq);
-                                            seeds[new_prio as usize].push_back((seq, norm_read));
+                                            seeds[new_prio as usize].push_back((seq, d_key));
                                             *seed_key = Some(key);
                                             shard_has_seeds =
                                                 *in_flight_count < shard.spec.concurrency;
@@ -662,7 +679,7 @@ impl IoScheduler {
                             let seed_key = req.intent.seed_priority().map(|prio| {
                                 let seq = self.next_seed_seq.0.fetch_add(1, Ordering::Relaxed);
                                 let key = (prio, seq);
-                                seeds[prio as usize].push_back((seq, norm_read));
+                                seeds[prio as usize].push_back((seq, d_key));
                                 shard_has_seeds = *in_flight_count < shard.spec.concurrency;
                                 key
                             });
@@ -685,16 +702,17 @@ impl IoScheduler {
                             }
 
                             if has_coalesce && let ByteRead::Range { offset, len, .. } = norm_read {
-                                if let Some(&(last_off, last_len, _)) = wanted_ranges.last()
-                                    && (offset, len) < (last_off, last_len)
+                                if let Some(&(last_plc, last_off, last_len, _)) =
+                                    wanted_ranges.last()
+                                    && (placement, offset, len) < (last_plc, last_off, last_len)
                                 {
                                     *wanted_sorted = false;
                                 }
-                                wanted_ranges.push((offset, len, req_align));
+                                wanted_ranges.push((placement, offset, len, req_align));
                             }
 
                             entries.insert(
-                                norm_read,
+                                d_key,
                                 DemandEntry {
                                     alignment: req_align,
                                     state: EntryState::Wanted { seed_key },
@@ -753,9 +771,10 @@ impl IoScheduler {
                     && demand.in_flight_count < shard.spec.concurrency
                     && self.in_flight_reads.0.load(Ordering::Acquire) < self.limits.concurrency
                 {
-                    let Some((prio, _seq, seed_read)) = demand.peek_seed() else {
+                    let Some((prio, seq, seed_key)) = demand.peek_seed() else {
                         break;
                     };
+                    let (seed_read, seed_placement) = seed_key;
 
                     // Check BDP byte limit (allow `Pioneer` or first read when `in_flight_reads == 0` through!).
                     if self.limits.in_flight_bytes > 0
@@ -774,7 +793,7 @@ impl IoScheduler {
 
                     demand.pop_seed_front(prio);
 
-                    let Some(seed_entry) = demand.entries.get(&seed_read) else {
+                    let Some(seed_entry) = demand.entries.get(&seed_key) else {
                         continue;
                     };
                     if !matches!(seed_entry.state, EntryState::Wanted { .. }) {
@@ -782,15 +801,99 @@ impl IoScheduler {
                     }
                     let seed_align = seed_entry.alignment;
 
+                    // Reserve-Before-Dispatch for Device VRAM budgets when configured!
+                    let mut device_reserved = false;
+                    let mut was_overshoot = false;
+                    let seed_len_bytes = seed_read.len();
+                    if let MemoryPlacement::Device(dev) = seed_placement
+                        && let Some(budget) = &self.budget
+                        && budget.device_capacity_bytes(dev).is_some()
+                    {
+                        let allow_overshoot =
+                            prio != Priority::Prefetch && budget.device_in_use_bytes(dev) == 0;
+                        if budget.try_reserve_for(seed_len_bytes, seed_placement) {
+                            device_reserved = true;
+                        } else if allow_overshoot {
+                            budget.force_reserve_for(seed_len_bytes, seed_placement);
+                            device_reserved = true;
+                            was_overshoot = true;
+                        } else if prio == Priority::Prefetch {
+                            // Speculative `Prefetch` never blocks or overshoots: demote to unseeded or drop.
+                            if let Some(ent) = demand.entries.get_mut(&seed_key) {
+                                if ent.fetches.is_empty() && ent.retainers.is_empty() {
+                                    demand.entries.remove(&seed_key);
+                                    demand.wanted_ranges.retain(|&(p, o, l, _)| {
+                                        (ByteRead::range(o, l), p) != seed_key
+                                    });
+                                } else {
+                                    ent.state = EntryState::Wanted { seed_key: None };
+                                }
+                            }
+                            continue;
+                        } else {
+                            // Re-push seed at front of its priority ring and defer until active Device reads complete!
+                            demand.seeds[prio as usize].push_front((seq, seed_key));
+                            requeue = true;
+                            break;
+                        }
+                    }
+
+                    let coalesce_for_read = if device_reserved {
+                        if was_overshoot {
+                            budget_release_if(
+                                &self.budget,
+                                seed_len_bytes,
+                                seed_placement,
+                                &mut device_reserved,
+                            );
+                            None
+                        } else if let MemoryPlacement::Device(dev) = seed_placement
+                            && let Some(budget) = &self.budget
+                            && let Some(cap) = budget.device_capacity_bytes(dev)
+                        {
+                            budget.release_for(seed_len_bytes, seed_placement);
+                            device_reserved = false;
+                            let used = budget
+                                .device_in_use_bytes(dev)
+                                .saturating_add(budget.device_cached_bytes(dev));
+                            let free = cap.saturating_sub(used).max(seed_len_bytes);
+                            shard.spec.coalesce.map(|c| {
+                                CoalesceConfig::new(c.distance, c.max_size.min(free as u64))
+                            })
+                        } else {
+                            shard.spec.coalesce
+                        }
+                    } else {
+                        shard.spec.coalesce
+                    };
+
                     let (phys_byte_read, members) = match seed_read {
                         ByteRead::Range { offset, len, .. } => demand.form_coalesced_range(
+                            seed_placement,
                             offset,
                             len,
                             seed_align,
-                            shard.spec.coalesce,
+                            coalesce_for_read,
                         ),
-                        ByteRead::Suffix { len } => (ByteRead::Suffix { len }, vec![seed_read]),
+                        ByteRead::Suffix { len } => (ByteRead::Suffix { len }, vec![seed_key]),
                     };
+
+                    let phys_bytes = phys_byte_read.len();
+                    if let MemoryPlacement::Device(dev) = seed_placement
+                        && let Some(budget) = &self.budget
+                        && budget.device_capacity_bytes(dev).is_some()
+                        && !device_reserved
+                    {
+                        if was_overshoot {
+                            budget.force_reserve_for(phys_bytes, seed_placement);
+                            device_reserved = true;
+                        } else if budget.try_reserve_for(phys_bytes, seed_placement) {
+                            device_reserved = true;
+                        } else {
+                            budget.force_reserve_for(phys_bytes, seed_placement);
+                            device_reserved = true;
+                        }
+                    }
 
                     let read_seq = demand.next_read_seq;
                     demand.next_read_seq = demand.next_read_seq.wrapping_add(1);
@@ -802,13 +905,14 @@ impl IoScheduler {
                         }
                     }
 
-                    let phys_bytes = phys_byte_read.len();
                     demand.in_flight_count += 1;
                     demand.in_flight.insert(
                         read_seq,
                         InFlightGroup {
                             physical_read: phys_byte_read,
+                            placement: seed_placement,
                             byte_len: phys_bytes,
+                            device_reserved,
                             members,
                         },
                     );
@@ -824,6 +928,7 @@ impl IoScheduler {
                         identity: shard.spec.identity.clone(),
                         read: phys_byte_read,
                         priority: prio,
+                        placement: seed_placement,
                     });
                 }
 
@@ -874,6 +979,11 @@ impl IoScheduler {
             self.in_flight_bytes
                 .0
                 .fetch_sub(group.byte_len, Ordering::AcqRel);
+            if group.device_reserved
+                && let Some(budget) = &self.budget
+            {
+                budget.release_for(group.byte_len, group.placement);
+            }
 
             if let Ok(read_ok) = &result
                 && let Some(discovered_len) = read_ok.object_len
@@ -887,8 +997,9 @@ impl IoScheduler {
             };
 
             let member_count_hint = group.members.len();
-            for member in group.members {
-                let Some(mut entry) = demand.entries.remove(&member) else {
+            for member_key in group.members {
+                let (member_read, member_placement) = member_key;
+                let Some(mut entry) = demand.entries.remove(&member_key) else {
                     continue;
                 };
 
@@ -903,7 +1014,7 @@ impl IoScheduler {
                     Ok(read_ok) => Self::slice_member(
                         &read_ok.bytes,
                         group.physical_read,
-                        member,
+                        member_read,
                         entry.alignment,
                         parent_len,
                         retain_in_held,
@@ -951,7 +1062,8 @@ impl IoScheduler {
                 // wants it AND `SegmentBudget` allows caching (with Detach-on-Retain already applied!).
                 if retain_in_held && let Ok(detached_buf) = member_result {
                     let permit = match &self.budget {
-                        Some(budget) => budget.try_reserve_cached_external(detached_buf.len()),
+                        Some(budget) => budget
+                            .try_reserve_cached_external_for(detached_buf.len(), member_placement),
                         None => None,
                     };
                     if self.budget.is_none() || permit.is_some() {
@@ -959,7 +1071,7 @@ impl IoScheduler {
                             buffer: detached_buf,
                             _permit: permit,
                         };
-                        demand.entries.insert(member, entry);
+                        demand.entries.insert(member_key, entry);
                     }
                 }
             }
@@ -992,14 +1104,14 @@ impl IoScheduler {
                 continue;
             };
             let mut demand = shard.demand.lock();
-            let keys: Vec<ByteRead> = demand.entries.keys().copied().collect();
+            let keys: Vec<DemandKey> = demand.entries.keys().copied().collect();
             for key in keys {
                 Self::release_scope_on_entry(&mut demand, key, scope_id);
             }
         }
     }
 
-    fn release_scope_on_entry(demand: &mut Demand, key: ByteRead, scope_id: ScopeId) {
+    fn release_scope_on_entry(demand: &mut Demand, key: DemandKey, scope_id: ScopeId) {
         let should_remove = if let Some(entry) = demand.entries.get_mut(&key) {
             entry.retainers.retain(|s| *s != scope_id);
             entry.fetches.retain(|fw| fw.scope_id != scope_id);
@@ -1021,11 +1133,12 @@ impl IoScheduler {
         };
 
         if should_remove {
-            if let ByteRead::Range { offset, len, .. } = key {
+            let (read_part, plc_part) = key;
+            if let ByteRead::Range { offset, len, .. } = read_part {
                 demand.ensure_wanted_sorted();
                 if let Ok(pos) = demand
                     .wanted_ranges
-                    .binary_search_by_key(&(offset, len), |&(o, l, _)| (o, l))
+                    .binary_search_by_key(&(plc_part, offset, len), |&(p, o, l, _)| (p, o, l))
                 {
                     demand.wanted_ranges.remove(pos);
                 }
@@ -1100,6 +1213,21 @@ impl IoScheduler {
         self.formable_len.0.fetch_sub(1, Ordering::AcqRel);
         shard.queued_in_formable.store(false, Ordering::Release);
         Some(shard)
+    }
+}
+
+#[inline]
+fn budget_release_if(
+    budget: &Option<SegmentBudget>,
+    bytes: usize,
+    placement: MemoryPlacement,
+    reserved: &mut bool,
+) {
+    if *reserved {
+        if let Some(b) = budget {
+            b.release_for(bytes, placement);
+        }
+        *reserved = false;
     }
 }
 

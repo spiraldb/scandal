@@ -3353,6 +3353,7 @@ dependencies = [
  "vortex-error",
  "vortex-expr",
  "vortex-functions",
+ "vortex-io",
  "vortex-mask",
  "vortex-session",
  "vortex-utils",
@@ -3522,6 +3523,7 @@ version = "0.1.0"
 dependencies = [
  "arrow-array",
  "bytes",
+ "flatbuffers",
  "futures",
  "object_store",
  "parking_lot 0.12.5",

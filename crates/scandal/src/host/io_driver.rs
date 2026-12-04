@@ -636,6 +636,7 @@ mod tests {
             identity: ObjectIdentity::unique("local_test"),
             read,
             priority: Priority::Demand,
+            placement: crate::io::MemoryPlacement::Host,
         };
 
         // 1. Aligned interior range (`Alignment::new(64)`)

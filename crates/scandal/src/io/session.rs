@@ -12,7 +12,9 @@ use crate::sync::{WaitQueue, Waiter};
 
 use super::read_batch::{BatchSlotId, ReadBatch, ReadBatchBuilder};
 use super::scope::ScopeId;
-use super::types::{Completion, IoIntent, IoRequest, IoRequestId, Priority, ReadTarget};
+use super::types::{
+    Completion, IoIntent, IoRequest, IoRequestId, MemoryPlacement, Priority, ReadTarget,
+};
 
 /// Direct target for a `Fetch` request: either a standalone session inbox or a slot in a [`ReadBatch`].
 #[derive(Clone, Debug)]
@@ -70,8 +72,8 @@ pub struct IoSession {
     pub(crate) inbox: Arc<SessionInbox>,
     pub(crate) submits: Vec<(IoRequest, Option<(ReadBatch, BatchSlotId)>)>,
     pub(crate) flushing: Vec<(IoRequest, Option<(ReadBatch, BatchSlotId)>)>,
-    pub(crate) releases: Vec<ReadTarget>,
-    pub(crate) releasing: Vec<ReadTarget>,
+    pub(crate) releases: Vec<(ReadTarget, MemoryPlacement)>,
+    pub(crate) releasing: Vec<(ReadTarget, MemoryPlacement)>,
     pub(crate) local_ready: Vec<Completion>,
     bytes_held: Arc<AtomicUsize>,
 }
@@ -123,15 +125,27 @@ impl IoSession {
     pub fn next_request_id(&mut self) -> IoRequestId {
         let seq = self.next_req_seq;
         self.next_req_seq = self.next_req_seq.wrapping_add(1);
-        IoRequestId(((self.id.0 as u64) << 40) | (seq & 0x00FF_FFFF_FFFF))
+        IoRequestId((((self.id.0 as u64) & 0x007F_FFFF) << 40) | (seq & 0x00FF_FFFF_FFFF))
     }
 
     /// Stages a single `IoRequest` into the local submit buffer (zero locks).
     #[inline]
     pub fn submit(&mut self, target: ReadTarget, intent: IoIntent) -> IoRequestId {
-        let request_id = self.next_request_id();
-        self.submits
-            .push((IoRequest::new(request_id, target, intent), None));
+        self.submit_placed(target, intent, MemoryPlacement::Host)
+    }
+
+    /// Stages a single `IoRequest` targeting `placement` (`Host` or `Device(DeviceId)`) into the
+    /// local submit buffer (zero locks).
+    #[inline]
+    pub fn submit_placed(
+        &mut self,
+        target: ReadTarget,
+        intent: IoIntent,
+        placement: MemoryPlacement,
+    ) -> IoRequestId {
+        let req = IoRequest::new(self.next_request_id(), target, intent).with_placement(placement);
+        let request_id = req.request_id;
+        self.submits.push((req, None));
         request_id
     }
 
@@ -139,18 +153,16 @@ impl IoSession {
     /// into a single-allocation [`ReadBatch`] for $O(1)$ completion wake (`R12`, `S2`) with zero
     /// side-map allocations!
     pub fn submit_batch(&mut self, builder: ReadBatchBuilder, priority: Priority) -> ReadBatch {
-        let (batch, fetches, announces) = builder.build_parts();
+        let (batch, fetches, announces) = builder.build_parts_placed();
         self.submits.reserve(fetches.len() + announces.len());
-        for (idx, target) in fetches.into_iter().enumerate() {
-            let request_id = self.next_request_id();
+        for (idx, (target, placement)) in fetches.into_iter().enumerate() {
+            let req = IoRequest::new(self.next_request_id(), target, IoIntent::Fetch(priority))
+                .with_placement(placement);
             let slot_id = BatchSlotId(u32::try_from(idx).unwrap_or(u32::MAX));
-            self.submits.push((
-                IoRequest::new(request_id, target, IoIntent::Fetch(priority)),
-                Some((batch.clone(), slot_id)),
-            ));
+            self.submits.push((req, Some((batch.clone(), slot_id))));
         }
-        for target in announces {
-            let _ = self.submit(target, IoIntent::Announce);
+        for (target, placement) in announces {
+            let _ = self.submit_placed(target, IoIntent::Announce, placement);
         }
         batch
     }
@@ -158,7 +170,13 @@ impl IoSession {
     /// Stages withdrawal / release of `Announce` or `Held` interest on `target` (zero locks).
     #[inline]
     pub fn release(&mut self, target: ReadTarget) {
-        self.releases.push(target);
+        self.release_placed(target, MemoryPlacement::Host);
+    }
+
+    /// Stages withdrawal / release of `Announce` or `Held` interest on `(target, placement)` (zero locks).
+    #[inline]
+    pub fn release_placed(&mut self, target: ReadTarget, placement: MemoryPlacement) {
+        self.releases.push((target, placement));
     }
 
     /// Drains all arrived completions (both immediate `EntryState::Held` hits from `flush` and

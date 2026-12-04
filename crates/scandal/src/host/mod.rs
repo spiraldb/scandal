@@ -22,6 +22,8 @@ pub mod stream;
 #[cfg(feature = "arrow")]
 pub mod sync_scanner;
 pub mod telemetry;
+#[cfg(feature = "vortex-io")]
+pub mod vortex_io;
 
 pub use dynamic_filter::{
     DynamicBloom, DynamicColumnFilter, DynamicFilter, DynamicFilterSnapshot, DynamicValue,
@@ -35,3 +37,5 @@ pub use stream::RecordBatchStream;
 #[cfg(feature = "arrow")]
 pub use sync_scanner::SyncPullScanner;
 pub use telemetry::HostScanTelemetry;
+#[cfg(feature = "vortex-io")]
+pub use vortex_io::{SegmentSourceDriver, VortexReadAtDriver};

@@ -126,7 +126,7 @@ impl<'a> IoCx<'a> {
 /// Plan-facing read buffers passed to `LeafNode::decode` and `LeafNode::probe_sorted`.
 #[derive(Clone, Debug, Default)]
 pub struct ReadBuffers {
-    entries: Vec<(ReadTarget, BufferHandle)>,
+    entries: Vec<((ReadTarget, crate::io::MemoryPlacement), BufferHandle)>,
 }
 
 impl ReadBuffers {
@@ -138,25 +138,67 @@ impl ReadBuffers {
         }
     }
 
-    /// Creates `ReadBuffers` from `(ReadTarget, BufferHandle)` entries.
+    /// Creates `ReadBuffers` from `(ReadTarget, BufferHandle)` entries (defaulting placement to `Host`).
     #[must_use]
     pub fn from_entries(entries: Vec<(ReadTarget, BufferHandle)>) -> Self {
+        Self {
+            entries: entries
+                .into_iter()
+                .map(|(t, b)| ((t, crate::io::MemoryPlacement::Host), b))
+                .collect(),
+        }
+    }
+
+    /// Creates `ReadBuffers` from `((ReadTarget, MemoryPlacement), BufferHandle)` entries.
+    #[must_use]
+    pub fn from_placed_entries(
+        entries: Vec<((ReadTarget, crate::io::MemoryPlacement), BufferHandle)>,
+    ) -> Self {
         Self { entries }
     }
 
-    /// Consumes `ReadBuffers` into its `(ReadTarget, BufferHandle)` entries.
+    /// Consumes `ReadBuffers` into `(ReadTarget, BufferHandle)` entries.
     #[must_use]
     pub fn into_entries(self) -> Vec<(ReadTarget, BufferHandle)> {
+        self.entries.into_iter().map(|((t, _), b)| (t, b)).collect()
+    }
+
+    /// Consumes `ReadBuffers` into `((ReadTarget, MemoryPlacement), BufferHandle)` entries.
+    #[must_use]
+    pub fn into_placed_entries(
+        self,
+    ) -> Vec<((ReadTarget, crate::io::MemoryPlacement), BufferHandle)> {
         self.entries
     }
 
-    /// Looks up a buffer by `ReadTarget`.
+    /// Looks up a buffer by `ReadTarget` (matching regardless of `Host` vs `Device` placement when
+    /// unique, or preferring `Host` if both exist; use [`Self::get_placed`] for placement-exact lookup).
     #[must_use]
     pub fn get(&self, target: &ReadTarget) -> Option<&BufferHandle> {
         self.entries
             .iter()
-            .find(|(t, _)| t == target)
+            .find(|((t, p), _)| t == target && p.is_host())
+            .or_else(|| self.entries.iter().find(|((t, _), _)| t == target))
             .map(|(_, b)| b)
+    }
+
+    /// Looks up a buffer by exact `(ReadTarget, MemoryPlacement)`.
+    #[must_use]
+    pub fn get_placed(
+        &self,
+        target: &ReadTarget,
+        placement: crate::io::MemoryPlacement,
+    ) -> Option<&BufferHandle> {
+        self.entries
+            .iter()
+            .find(|((t, p), _)| t == target && *p == placement)
+            .map(|(_, b)| b)
+    }
+
+    /// Looks up a buffer matching an [`crate::io::IoRequest`] (matching both `target` and `placement()`).
+    #[must_use]
+    pub fn get_request(&self, req: &crate::io::IoRequest) -> Option<&BufferHandle> {
+        self.get_placed(&req.target, req.placement())
     }
 
     /// Returns the buffer at `idx`.

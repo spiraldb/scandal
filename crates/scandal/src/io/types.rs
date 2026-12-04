@@ -8,6 +8,46 @@ use vortex_error::SharedVortexResult;
 
 use super::object::{ObjectId, ObjectIdentity};
 
+/// Hardware accelerator / GPU device identifier (`DeviceId(0)` = GPU 0, etc.).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DeviceId(pub u32);
+
+/// Target memory space for a physical or logical I/O read (`Host` CPU RAM vs `Device` GPU VRAM).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MemoryPlacement {
+    /// Standard CPU host RAM (`BufferHandle::new_host`).
+    #[default]
+    Host,
+    /// Direct device / GPU VRAM (`BufferHandle::new_device`, e.g. GPUDirect Storage / cuFile).
+    Device(DeviceId),
+}
+
+impl MemoryPlacement {
+    /// Returns `true` if this placement targets host CPU RAM.
+    #[inline]
+    #[must_use]
+    pub const fn is_host(self) -> bool {
+        matches!(self, Self::Host)
+    }
+
+    /// Returns `true` if this placement targets an external device / GPU.
+    #[inline]
+    #[must_use]
+    pub const fn is_device(self) -> bool {
+        matches!(self, Self::Device(_))
+    }
+
+    /// Returns `Some(DeviceId)` when placed on a device.
+    #[inline]
+    #[must_use]
+    pub const fn device_id(self) -> Option<DeviceId> {
+        match self {
+            Self::Host => None,
+            Self::Device(id) => Some(id),
+        }
+    }
+}
+
 /// Scheduling priority class for `Demand::seeds` in `IoScheduler` (`DESIGN.md` §4.1, `R19`).
 ///
 /// Ordered strictly (`Pioneer < Demand < Prefetch`) so `BTreeMap<(Priority, u64), ByteRead>`
@@ -113,6 +153,20 @@ impl ByteRead {
     #[must_use]
     pub const fn suffix(len: u32) -> Self {
         Self::Suffix { len }
+    }
+
+    /// Returns a copy of this `ByteRead` with an updated `alignment` (for `ByteRead::Range`).
+    #[inline]
+    #[must_use]
+    pub const fn with_alignment(self, alignment: Alignment) -> Self {
+        match self {
+            Self::Range { offset, len, .. } => Self::Range {
+                offset,
+                len,
+                alignment,
+            },
+            Self::Suffix { len } => Self::Suffix { len },
+        }
     }
 
     /// Byte length of this logical read.
@@ -231,6 +285,14 @@ impl ReadTarget {
     pub const fn new(object: ObjectId, read: ByteRead) -> Self {
         Self { object, read }
     }
+
+    /// Returns a copy of this `ReadTarget` with an updated `Alignment`.
+    #[inline]
+    #[must_use]
+    pub const fn with_alignment(mut self, alignment: Alignment) -> Self {
+        self.read = self.read.with_alignment(alignment);
+        self
+    }
 }
 
 /// Full scheduler I/O request submitted through `IoSession` or `ReadBatch`.
@@ -242,7 +304,7 @@ pub struct IoRequest {
 }
 
 impl IoRequest {
-    /// Constructs an `IoRequest`.
+    /// Constructs an `IoRequest` (defaulting `placement` to [`MemoryPlacement::Host`]).
     #[must_use]
     pub const fn new(request_id: IoRequestId, target: ReadTarget, intent: IoIntent) -> Self {
         Self {
@@ -250,6 +312,72 @@ impl IoRequest {
             target,
             intent,
         }
+    }
+
+    /// Decodes the [`MemoryPlacement`] carried on this request (defaulting to [`MemoryPlacement::Host`]).
+    ///
+    /// To preserve 100% struct-literal compatibility for existing `IoRequest { request_id, target, intent }`
+    /// callers across format & engine crates, `Device(DeviceId)` placement is encoded losslessly in
+    /// the top bits (`bit 63 = 1` sentinel + `23`-bit `DeviceId` in `bits 62..40`, leaving `40` sequence
+    /// bits in `bits 39..0`) when constructed via [`Self::with_placement`].
+    #[inline]
+    #[must_use]
+    pub const fn placement(self) -> MemoryPlacement {
+        decode_request_id_placement(self.request_id)
+    }
+
+    /// Attaches a target [`MemoryPlacement`] (`Host` or `Device(DeviceId)`) to this `IoRequest`.
+    #[inline]
+    #[must_use]
+    pub const fn with_placement(mut self, placement: MemoryPlacement) -> Self {
+        self.request_id = encode_request_id_placement(self.request_id, placement);
+        self
+    }
+
+    /// Updates the required buffer [`Alignment`] on this request's [`ReadTarget`].
+    #[inline]
+    #[must_use]
+    pub const fn with_alignment(mut self, alignment: Alignment) -> Self {
+        self.target = self.target.with_alignment(alignment);
+        self
+    }
+
+    /// Required [`Alignment`] of this request's target read.
+    #[inline]
+    #[must_use]
+    pub fn alignment(&self) -> Alignment {
+        self.target.read.alignment()
+    }
+}
+
+const DEVICE_PLACEMENT_TAG: u64 = 1_u64 << 63;
+const DEVICE_ID_SHIFT: u32 = 40;
+const DEVICE_ID_MASK: u64 = 0x007F_FFFF; // 23 bits of DeviceId (up to 8,388,608 devices), leaving low 40 bits intact!
+const LOW_40_MASK: u64 = (1_u64 << 40) - 1;
+
+#[inline]
+pub(crate) const fn encode_request_id_placement(
+    id: IoRequestId,
+    placement: MemoryPlacement,
+) -> IoRequestId {
+    let low = id.0 & LOW_40_MASK;
+    match placement {
+        MemoryPlacement::Host => IoRequestId(id.0 & !DEVICE_PLACEMENT_TAG),
+        MemoryPlacement::Device(dev) => {
+            let dev_bits = (dev.0 as u64) & DEVICE_ID_MASK;
+            IoRequestId(DEVICE_PLACEMENT_TAG | (dev_bits << DEVICE_ID_SHIFT) | low)
+        }
+    }
+}
+
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+pub(crate) const fn decode_request_id_placement(id: IoRequestId) -> MemoryPlacement {
+    if (id.0 & DEVICE_PLACEMENT_TAG) != 0 {
+        let dev = ((id.0 >> DEVICE_ID_SHIFT) & DEVICE_ID_MASK) as u32;
+        MemoryPlacement::Device(DeviceId(dev))
+    } else {
+        MemoryPlacement::Host
     }
 }
 
@@ -288,6 +416,16 @@ pub struct PhysicalRead {
     pub identity: ObjectIdentity,
     pub read: ByteRead,
     pub priority: Priority,
+    pub placement: MemoryPlacement,
+}
+
+impl PhysicalRead {
+    /// Target [`MemoryPlacement`] (`Host` or `Device(DeviceId)`) for this physical read.
+    #[inline]
+    #[must_use]
+    pub const fn placement(&self) -> MemoryPlacement {
+        self.placement
+    }
 }
 
 /// Physical read payload returned to `IoScheduler::complete`.

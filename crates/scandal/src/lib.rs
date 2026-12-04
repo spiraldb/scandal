@@ -22,9 +22,9 @@ pub mod sync;
 
 pub use budget::{CacheTier, PinnedKind, S3FifoCache, S3FifoStats, SegmentBudget, SegmentCache};
 pub use io::{
-    ByteRead, Completion, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler, IoScope,
-    IoSession, ObjectId, ObjectIdentity, ObjectSpec, PhysicalRead, PhysicalReadId, Priority,
-    ReadBatch, ReadResult, ReadTarget,
+    ByteRead, Completion, DeviceId, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler,
+    IoScope, IoSession, MemoryPlacement, ObjectId, ObjectIdentity, ObjectSpec, PhysicalRead,
+    PhysicalReadId, Priority, ReadBatch, ReadResult, ReadTarget,
 };
 pub use kernel::{
     CoalesceCandidate, CoalesceConfig, CoalescedRead, Coalescer, CompressedProbe, ConjunctEvidence,
