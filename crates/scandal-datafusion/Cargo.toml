@@ -5,10 +5,17 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = []
+iceberg = ["dep:scandal-iceberg"]
+orc = ["dep:scandal-orc"]
+
 [dependencies]
 scandal = { path = "../scandal", default-features = false, features = ["arrow"] }
 scandal-vortex = { path = "../scandal-vortex", default-features = false }
 scandal-parquet = { path = "../scandal-parquet", default-features = false }
+scandal-iceberg = { path = "../scandal-iceberg", optional = true }
+scandal-orc = { path = "../scandal-orc", optional = true }
 datafusion = { workspace = true, features = ["sql", "string_expressions"] }
 arrow-array.workspace = true
 arrow-cast.workspace = true
@@ -36,6 +43,8 @@ vortex-temporal.workspace = true
 vortex-uuid.workspace = true
 
 [dev-dependencies]
+arrow-select.workspace = true
+roaring.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "fs"] }
 vortex-functions.workspace = true

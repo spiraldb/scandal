@@ -13,6 +13,10 @@
 
 pub mod exec;
 pub mod expr;
+#[cfg(feature = "iceberg")]
+pub mod iceberg;
+#[cfg(feature = "orc")]
+pub mod orc;
 pub mod provider;
 
 pub use exec::{ScandalExec, ScandalExecTelemetry};
@@ -21,8 +25,12 @@ pub use expr::{
     extract_dynamic_field_ids, remap_physical_expr_to_table, translate_logical_expr,
     translate_physical_expr,
 };
+#[cfg(feature = "iceberg")]
+pub use iceberg::{IcebergDataFormat, IcebergPartitionEntry, IcebergPuffinLocation};
+#[cfg(feature = "orc")]
+pub use orc::encode_orc_stripe_bytes;
 pub use provider::{
-    CachedFileMetadata, ScandalFormat, ScandalObjectEntry, ScandalStorage, ScandalTableConfig,
-    ScandalTableProvider, default_scandal_session,
+    CachedFileMetadata, ScandalFormat, ScandalObjectEntry, ScandalPartition, ScandalStorage,
+    ScandalTableConfig, ScandalTableProvider, default_scandal_session,
 };
 pub use scandal::host::{HostScanTelemetry, IoPumpMetrics, IoPumpMode};

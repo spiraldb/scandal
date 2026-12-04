@@ -397,11 +397,10 @@ async fn sql_parity_vortex_and_parquet_across_pump_modes() -> VortexResult<()> {
         ),
     ];
 
-    for format in [ScandalFormat::Parquet, ScandalFormat::Vortex] {
-        let path = match format {
-            ScandalFormat::Parquet => &pq_path,
-            ScandalFormat::Vortex => &vx_path,
-        };
+    for (format, path) in [
+        (ScandalFormat::Parquet, &pq_path),
+        (ScandalFormat::Vortex, &vx_path),
+    ] {
         for pump_mode in [IoPumpMode::SharedRuntime, IoPumpMode::DedicatedThread] {
             let cfg = ScandalTableConfig::new()
                 .with_io_pump_mode(pump_mode)
@@ -1247,6 +1246,377 @@ async fn multi_column_int_utf8_hash_join_preserves_exact_rows() -> VortexResult<
             cnt == 3_000,
             "Expected 3,000 joined rows on 2-column (Int64, Utf8) join ({fmt:?}), got {cnt}"
         );
+    }
+
+    Ok(())
+}
+
+#[cfg(all(feature = "iceberg", feature = "orc"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn iceberg_puffin_dv_sql_and_zero_delete_gets_on_pruned_files() -> VortexResult<()> {
+    use roaring::RoaringTreemap;
+    use scandal::compile::ZoneStats;
+    use scandal::plan::FieldId;
+    use scandal_datafusion::{IcebergDataFormat, IcebergPartitionEntry, IcebergPuffinLocation};
+    use scandal_iceberg::PuffinDv;
+    use vortex_array::scalar::Scalar;
+
+    let vx_session = make_vortex_writer_session();
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+
+    // 3 disjoint partitions by `region_id`:
+    //   - Part 0 (Parquet): rows 0..1000, fixed `region_id = 1`, Puffin DV deletes every 10th row
+    //   - Part 1 (Vortex):  rows 1000..2000, fixed `region_id = 3`, Puffin DV deletes every 5th row
+    //   - Part 2 (Parquet): rows 2000..3000, fixed `region_id = 5`, Puffin DV deletes every 4th row
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("region_id", DataType::Int64, false),
+        Field::new("amount", DataType::Float64, false),
+        Field::new("pname", DataType::Utf8, false),
+    ]));
+
+    let mut oracle_batches: Vec<RecordBatch> = Vec::new();
+    let mut entries: Vec<IcebergPartitionEntry> = Vec::new();
+    let mut dv_locs: Vec<IcebergPuffinLocation> = Vec::new();
+
+    for (part_idx, (reg_val, del_mod, data_fmt)) in [
+        (1_i64, 10_u64, IcebergDataFormat::Parquet),
+        (3_i64, 5_u64, IcebergDataFormat::Vortex),
+        (5_i64, 4_u64, IcebergDataFormat::Parquet),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let base_id = (part_idx as i64) * 1_000;
+        let mut ids = Vec::with_capacity(1_000);
+        let mut regs = Vec::with_capacity(1_000);
+        let mut amts = Vec::with_capacity(1_000);
+        let mut names = Vec::with_capacity(1_000);
+
+        let mut surv_ids = Vec::new();
+        let mut surv_regs = Vec::new();
+        let mut surv_amts = Vec::new();
+        let mut surv_names = Vec::new();
+        let mut dv_map = RoaringTreemap::new();
+
+        for r in 0_u64..1_000 {
+            let id = base_id + (r as i64);
+            let amt = ((r % 50) as f64) + 1.25;
+            let nm = format!("item_{reg_val}_{r}");
+            ids.push(id);
+            regs.push(reg_val);
+            amts.push(amt);
+            names.push(nm.clone());
+            if r % del_mod == 0 {
+                dv_map.insert(r);
+            } else {
+                surv_ids.push(id);
+                surv_regs.push(reg_val);
+                surv_amts.push(amt);
+                surv_names.push(nm);
+            }
+        }
+
+        let full_batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(ids)),
+                Arc::new(Int64Array::from(regs)),
+                Arc::new(Float64Array::from(amts)),
+                Arc::new(StringArray::from(names)),
+            ],
+        )
+        .map_err(|e| vortex_err!("{e}"))?;
+
+        let surv_batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(surv_ids)),
+                Arc::new(Int64Array::from(surv_regs)),
+                Arc::new(Float64Array::from(surv_amts)),
+                Arc::new(StringArray::from(surv_names)),
+            ],
+        )
+        .map_err(|e| vortex_err!("{e}"))?;
+        oracle_batches.push(surv_batch);
+
+        let (data_path, data_bytes) = match data_fmt {
+            IcebergDataFormat::Parquet => (
+                ObjectPath::from(format!("iceberg/data/part_{part_idx}.parquet")),
+                write_parquet_bytes(&full_batch, 500)?,
+            ),
+            IcebergDataFormat::Vortex => (
+                ObjectPath::from(format!("iceberg/data/part_{part_idx}.vortex")),
+                write_vortex_bytes(&vx_session, &full_batch, 500)?,
+            ),
+        };
+        let data_len = u64::try_from(data_bytes.len()).unwrap_or(0);
+        store
+            .put(&data_path, data_bytes.into())
+            .await
+            .map_err(|e| vortex_err!("{e}"))?;
+
+        let dv_vec = PuffinDv::encode(&dv_map)?;
+        let dv_len = u32::try_from(dv_vec.len()).unwrap_or(0);
+        let dv_path = ObjectPath::from(format!("iceberg/deletes/part_{part_idx}.puffin"));
+        store
+            .put(&dv_path, Bytes::from(dv_vec).into())
+            .await
+            .map_err(|e| vortex_err!("{e}"))?;
+
+        let dv_loc = IcebergPuffinLocation::whole_object(dv_path, dv_len);
+        dv_locs.push(dv_loc.clone());
+
+        let reg_bounds = ZoneStats {
+            min: Some(Scalar::from(reg_val)),
+            max: Some(Scalar::from(reg_val)),
+            null_count: Some(0),
+            nan_count: None,
+            is_exact: true,
+        };
+        entries.push(
+            IcebergPartitionEntry::new(
+                data_fmt,
+                ScandalObjectEntry::with_size(data_path, data_len),
+                1_000,
+            )
+            .with_puffin_dv(dv_loc)
+            .with_column_bounds(FieldId(1), reg_bounds),
+        );
+    }
+
+    let dim_batch = build_dim_batch()?;
+    let df_cfg = SessionConfig::new().with_target_partitions(4);
+
+    let oracle_ctx = SessionContext::new_with_config(df_cfg.clone());
+    let mem_fact =
+        datafusion::datasource::MemTable::try_new(Arc::clone(&schema), vec![oracle_batches])
+            .map_err(|e| vortex_err!("{e}"))?;
+    let mem_dim = datafusion::datasource::MemTable::try_new(
+        dim_batch.schema(),
+        vec![vec![dim_batch.clone()]],
+    )
+    .map_err(|e| vortex_err!("{e}"))?;
+    oracle_ctx
+        .register_table("ice_fact", Arc::new(mem_fact))
+        .map_err(|e| vortex_err!("{e}"))?;
+    oracle_ctx
+        .register_table("dim", Arc::new(mem_dim))
+        .map_err(|e| vortex_err!("{e}"))?;
+
+    let ice_prov = ScandalTableProvider::try_from_iceberg_partitions(
+        Arc::clone(&store),
+        entries,
+        ScandalTableConfig::new(),
+    )
+    .await
+    .map_err(|e| vortex_err!("{e}"))?;
+
+    let ctx = SessionContext::new_with_config(df_cfg);
+    ctx.register_table("ice_fact", Arc::new(ice_prov))
+        .map_err(|e| vortex_err!("{e}"))?;
+    let mem_dim2 =
+        datafusion::datasource::MemTable::try_new(dim_batch.schema(), vec![vec![dim_batch]])
+            .map_err(|e| vortex_err!("{e}"))?;
+    ctx.register_table("dim", Arc::new(mem_dim2))
+        .map_err(|e| vortex_err!("{e}"))?;
+
+    // 1. Pruned query (`WHERE region_id = 3`): Partitions 0 and 2 MUST be pruned by R7 manifest
+    //    bounds with ZERO Puffin DV GETs!
+    let pruned_sql = "SELECT COUNT(*), SUM(id), ROUND(SUM(amount), 2) \
+                      FROM ice_fact WHERE region_id = 3";
+    assert_sql_parity(&oracle_ctx, &ctx, pruned_sql, true).await?;
+    vortex_ensure!(
+        dv_locs[0].fetches() == 0 && dv_locs[2].fetches() == 0 && dv_locs[1].fetches() == 1,
+        "R7 violated! Expected Puffin DV fetches [0, 1, 0], got [{}, {}, {}]",
+        dv_locs[0].fetches(),
+        dv_locs[1].fetches(),
+        dv_locs[2].fetches(),
+    );
+
+    // 2. Unfiltered `SELECT COUNT(*)` MUST NOT short-circuit via pre-delete manifest `total_rows`,
+    //    plus full SQL `GROUP BY` and `INNER JOIN` across all 3 Iceberg + Puffin DV partitions!
+    assert_sql_parity(&oracle_ctx, &ctx, "SELECT COUNT(*) FROM ice_fact", true).await?;
+    assert_sql_parity(
+        &oracle_ctx,
+        &ctx,
+        "SELECT region_id, COUNT(*), ROUND(SUM(amount), 2) FROM ice_fact GROUP BY region_id ORDER BY region_id",
+        true,
+    )
+    .await?;
+    assert_sql_parity(
+        &oracle_ctx,
+        &ctx,
+        "SELECT d.d_tier, COUNT(*), ROUND(SUM(f.amount * d.d_weight), 2) \
+         FROM ice_fact f INNER JOIN dim d ON f.region_id = d.d_id \
+         GROUP BY d.d_tier ORDER BY d.d_tier",
+        true,
+    )
+    .await?;
+
+    Ok(())
+}
+
+#[cfg(all(feature = "iceberg", feature = "orc"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn heterogeneous_four_format_table_sql_single_scandal_exec() -> VortexResult<()> {
+    use roaring::RoaringTreemap;
+    use scandal_datafusion::{
+        IcebergDataFormat, IcebergPartitionEntry, IcebergPuffinLocation, ScandalPartition,
+        encode_orc_stripe_bytes,
+    };
+    use scandal_iceberg::PuffinDv;
+
+    let vx_session = make_vortex_writer_session();
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+
+    // Build 4 partitions (500 rows each = 2,000 raw rows, 1,900 live rows after Iceberg Puffin DV):
+    //   0. Vortex  (`0..500`)
+    //   1. Parquet (`500..1000`)
+    //   2. Iceberg (`1000..1500` over Parquet + Puffin DV deleting every 5th row = 100 deleted -> 400 live)
+    //   3. ORC     (`1500..2000` encoded via `encode_orc_stripe_bytes`, 1-RTT `StripeFooter + IndexStreams`)
+    let p0_vx_batch = build_fact_batch(0, 500)?;
+    let p1_pq_batch = build_fact_batch(500, 500)?;
+    let p2_ice_raw = build_fact_batch(1_000, 500)?;
+    let p3_orc_batch = build_fact_batch(1_500, 500)?;
+
+    // Build surviving oracle batch for Partition 2 (`r % 5 != 0`)
+    let mut dv_map = RoaringTreemap::new();
+    let mut keep_mask = Vec::with_capacity(500);
+    for r in 0_u64..500 {
+        if r % 5 == 0 {
+            dv_map.insert(r);
+            keep_mask.push(false);
+        } else {
+            keep_mask.push(true);
+        }
+    }
+    let p2_ice_live = arrow_select::filter::filter_record_batch(
+        &p2_ice_raw,
+        &arrow_array::BooleanArray::from(keep_mask),
+    )
+    .map_err(|e| vortex_err!("{e}"))?;
+
+    let vx_bytes = write_vortex_bytes(&vx_session, &p0_vx_batch, 250)?;
+    let pq_bytes = write_parquet_bytes(&p1_pq_batch, 250)?;
+    let ice_bytes = write_parquet_bytes(&p2_ice_raw, 250)?;
+    let dv_bytes = Bytes::from(PuffinDv::encode(&dv_map)?);
+    let orc_bytes = encode_orc_stripe_bytes(&p3_orc_batch).map_err(|e| vortex_err!("{e}"))?;
+
+    let vx_path = ObjectPath::from("mixed/p0.vortex");
+    let pq_path = ObjectPath::from("mixed/p1.parquet");
+    let ice_path = ObjectPath::from("mixed/p2_ice.parquet");
+    let dv_path = ObjectPath::from("mixed/p2_ice.puffin");
+    let orc_path = ObjectPath::from("mixed/p3.orc");
+
+    let vx_len = u64::try_from(vx_bytes.len()).unwrap_or(0);
+    let pq_len = u64::try_from(pq_bytes.len()).unwrap_or(0);
+    let ice_len = u64::try_from(ice_bytes.len()).unwrap_or(0);
+    let dv_len = u32::try_from(dv_bytes.len()).unwrap_or(0);
+    let orc_len = u64::try_from(orc_bytes.len()).unwrap_or(0);
+
+    for (p, b) in [
+        (&vx_path, vx_bytes),
+        (&pq_path, pq_bytes),
+        (&ice_path, ice_bytes),
+        (&dv_path, dv_bytes),
+        (&orc_path, orc_bytes),
+    ] {
+        store
+            .put(p, b.into())
+            .await
+            .map_err(|e| vortex_err!("{e}"))?;
+    }
+
+    let mixed_prov = ScandalTableProvider::try_from_mixed(
+        Arc::clone(&store),
+        [
+            ScandalPartition::Vortex(ScandalObjectEntry::with_size(vx_path, vx_len)),
+            ScandalPartition::Parquet(ScandalObjectEntry::with_size(pq_path, pq_len)),
+            ScandalPartition::Iceberg(
+                IcebergPartitionEntry::new(
+                    IcebergDataFormat::Parquet,
+                    ScandalObjectEntry::with_size(ice_path, ice_len),
+                    500,
+                )
+                .with_puffin_dv(IcebergPuffinLocation::whole_object(dv_path, dv_len)),
+            ),
+            ScandalPartition::Orc(ScandalObjectEntry::with_size(orc_path, orc_len)),
+        ],
+        ScandalTableConfig::new(),
+    )
+    .await
+    .map_err(|e| vortex_err!("{e}"))?;
+
+    let dim_batch = build_dim_batch()?;
+    let df_cfg = SessionConfig::new().with_target_partitions(4);
+
+    // Normalize oracle `Utf8` -> `Utf8View` via `MemTable`? `format_batches_canonical` is string-canonical!
+    let oracle_ctx = SessionContext::new_with_config(df_cfg.clone());
+    let mem_mixed = datafusion::datasource::MemTable::try_new(
+        p0_vx_batch.schema(),
+        vec![vec![p0_vx_batch, p1_pq_batch, p2_ice_live, p3_orc_batch]],
+    )
+    .map_err(|e| vortex_err!("{e}"))?;
+    let mem_dim = datafusion::datasource::MemTable::try_new(
+        dim_batch.schema(),
+        vec![vec![dim_batch.clone()]],
+    )
+    .map_err(|e| vortex_err!("{e}"))?;
+    oracle_ctx
+        .register_table("mixed_fact", Arc::new(mem_mixed))
+        .map_err(|e| vortex_err!("{e}"))?;
+    oracle_ctx
+        .register_table("dim", Arc::new(mem_dim))
+        .map_err(|e| vortex_err!("{e}"))?;
+
+    let ctx = SessionContext::new_with_config(df_cfg);
+    ctx.register_table("mixed_fact", Arc::new(mixed_prov))
+        .map_err(|e| vortex_err!("{e}"))?;
+    let mem_dim2 =
+        datafusion::datasource::MemTable::try_new(dim_batch.schema(), vec![vec![dim_batch]])
+            .map_err(|e| vortex_err!("{e}"))?;
+    ctx.register_table("dim", Arc::new(mem_dim2))
+        .map_err(|e| vortex_err!("{e}"))?;
+
+    // Verify physical plan uses strictly ONE `ScandalExec` across all 4 formats!
+    let total_sql = "SELECT COUNT(*), SUM(id), MIN(id), MAX(id) FROM mixed_fact";
+    let phys = ctx
+        .sql(total_sql)
+        .await
+        .map_err(|e| vortex_err!("{e}"))?
+        .create_physical_plan()
+        .await
+        .map_err(|e| vortex_err!("{e}"))?;
+    let execs = collect_scandal_execs(&phys);
+    vortex_ensure!(
+        execs.len() == 1 && execs[0].format() == ScandalFormat::Mixed,
+        "Expected strictly 1 ScandalExec(Mixed) for 4-format table, found {}",
+        execs.len()
+    );
+
+    let queries: &[(&str, bool)] = &[
+        ("SELECT COUNT(*) FROM mixed_fact", true),
+        (total_sql, true),
+        (
+            "SELECT region_id, COUNT(*), ROUND(SUM(amount), 2) \
+             FROM mixed_fact WHERE amount > 20.0 GROUP BY region_id ORDER BY region_id",
+            true,
+        ),
+        (
+            "SELECT id, pname FROM mixed_fact WHERE pname LIKE '%item_14%' ORDER BY id",
+            true,
+        ),
+        (
+            "SELECT d.d_tier, COUNT(*), ROUND(SUM(f.amount * d.d_weight), 2) \
+             FROM mixed_fact f INNER JOIN dim d ON f.region_id = d.d_id \
+             WHERE d.d_tier = 'gold' GROUP BY d.d_tier",
+            true,
+        ),
+    ];
+
+    for &(sql, ordered) in queries {
+        assert_sql_parity(&oracle_ctx, &ctx, sql, ordered).await?;
     }
 
     Ok(())

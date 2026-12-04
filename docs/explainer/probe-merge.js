@@ -405,7 +405,7 @@
     };
 
     const shortLabels = {
-      datafusion_sql: "DataFusion SQL (17/17 S3 Sweep)",
+      datafusion_sql: "DataFusion SQL (22/22 TPC-H S3)",
       clickbench_10m: "10M ClickBench SQL (5/5 S3)",
       parquet_zero_arrow: "Zero-Arrow Parquet (14/14)",
       vortex_standalone: "Vortex Scan (5.49B/s)",

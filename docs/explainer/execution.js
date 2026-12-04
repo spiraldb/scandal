@@ -627,9 +627,437 @@
     render();
   }
 
+  // =========================================================================
+  // SIMULATOR C: Step-by-Step Nested List Read Walkthrough (Vortex vs Parquet)
+  // =========================================================================
+  function initNestedReadWalkthrough() {
+    if (!el("lab-nested-read")) return;
+
+    const STEP_LABELS = {
+      vortex: [
+        "1 · Parent Filter {0, 2}",
+        "2 · Level-1 Offsets (+Drop S4)",
+        "3 · Level-2 Offsets (+Drop S4)",
+        "4 · Leaf [0..6) & Rebase"
+      ],
+      parquet: [
+        "1 · OffsetIndex Page Skip",
+        "2 · rep/def → DremelShell",
+        "3 · ColumnCache + Leaf Gather",
+        "4 · Bottom-Up Assembly"
+      ]
+    };
+
+    const PARENTS = [
+      { row: 0, live: true, val: "[[10, 20], []]" },
+      { row: 1, live: false, val: "NULL" },
+      { row: 2, live: true, val: "[[30], [40, 50, 60]]" },
+      { row: 3, live: false, val: "[[70]]" }
+    ];
+
+    const DREMEL_ROWS = [
+      { idx: 0, p: 0, live: true, page: 0, rep: 0, def: 5, val: "10", kind: "present", note: "new outer P0 + inner[0]" },
+      { idx: 1, p: 0, live: true, page: 0, rep: 2, def: 5, val: "20", kind: "present", note: "next elem in inner[0]" },
+      { idx: 2, p: 0, live: true, page: 0, rep: 1, def: 3, val: "—", kind: "empty", note: "EMPTY inner[] in P0" },
+      { idx: 3, p: 1, live: false, page: 0, rep: 0, def: 0, val: "—", kind: "null_dead", note: "NULL outer (dead P1)" },
+      { idx: 4, p: 2, live: true, page: 0, rep: 0, def: 5, val: "30", kind: "present", note: "new outer P2 + inner[2]" },
+      { idx: 5, p: 2, live: true, page: 0, rep: 1, def: 5, val: "40", kind: "present", note: "new inner[3] in P2" },
+      { idx: 6, p: 2, live: true, page: 0, rep: 2, def: 5, val: "50", kind: "present", note: "next elem in inner[3]" },
+      { idx: 7, p: 2, live: true, page: 0, rep: 2, def: 5, val: "60", kind: "present", note: "next elem in inner[3]" },
+      { idx: 8, p: 3, live: false, page: 1, rep: 0, def: 5, val: "70", kind: "skipped_page", note: "SKIPPED Page 1 (0 I/O)" }
+    ];
+
+    const st = {
+      mode: "vortex",
+      step: 1,
+      playing: false,
+      timer: null
+    };
+
+    function stopPlay() {
+      st.playing = false;
+      if (st.timer) {
+        clearInterval(st.timer);
+        st.timer = null;
+      }
+      el("nr-play").textContent = "▶ Play";
+    }
+
+    function setStep(n) {
+      st.step = ((n - 1 + 4) % 4) + 1;
+      render();
+    }
+
+    function renderVortexSvg(step) {
+      const W = 960;
+      const H = 336;
+      let svg = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Vortex Offset-Tree Chaining Walkthrough">`;
+
+      // Tier 1: Parent Rows (0..N_parent = 4)
+      svg += `<text x="18" y="20" fill="var(--ink-muted)" font-size="11" font-weight="700" font-family="var(--font-mono)">1. PARENT ROW SPACE (0..N_PARENT = 4) · SCALAR FILTER SELECTS {0, 2}</text>`;
+      PARENTS.forEach((p, i) => {
+        const x = 18 + i * 234;
+        const fill = p.live ? "var(--accent-soft)" : "var(--bg)";
+        const stroke = p.live ? "var(--accent)" : "var(--ink-faint)";
+        const dash = p.live ? "none" : "4 2";
+        const tag = p.live ? "LIVE ✓" : "DEAD ✗";
+        const tagFill = p.live ? "var(--accent)" : "var(--ink-muted)";
+        svg += `
+          <rect x="${x}" y="28" width="222" height="48" rx="7" fill="${fill}" stroke="${stroke}" stroke-width="${p.live ? 1.8 : 1.1}" stroke-dasharray="${dash}"/>
+          <text x="${x + 12}" y="47" fill="var(--ink)" font-size="11.2" font-weight="700" font-family="var(--font-mono)">Row ${p.row} · <tspan fill="${tagFill}">${tag}</tspan></text>
+          <text x="${x + 12}" y="66" fill="${p.live ? "var(--ink)" : "var(--ink-muted)"}" font-size="11" font-family="var(--font-mono)">${esc(p.val)}</text>
+        `;
+      });
+
+      // Tier 2: Level-1 Outer Offsets [0, 2, 2, 4, 5] + Permit Badge
+      svg += `<text x="18" y="99" fill="var(--ink-muted)" font-size="11" font-weight="700" font-family="var(--font-mono)">2. LEVEL-1 OUTER OFFSETS [0, 2, 2, 4, 5] &amp; VALIDITY [1, 0, 1, 1] → CHILD RANGE [0..4)</text>`;
+      const outerOffs = [0, 2, 2, 4, 5];
+      outerOffs.forEach((v, idx) => {
+        const x = 18 + idx * 102;
+        const isUsed = step >= 2 && idx <= 3;
+        const isActiveNow = step === 2 && idx <= 3;
+        const isTailDead = idx === 4;
+        const fill = isActiveNow
+          ? "var(--violet-soft)"
+          : isUsed
+          ? "var(--bg-subtle)"
+          : "var(--bg)";
+        const stroke = isActiveNow
+          ? "var(--violet)"
+          : isUsed
+          ? "var(--teal)"
+          : "var(--ink-faint)";
+        svg += `
+          <rect x="${x}" y="108" width="92" height="44" rx="6" fill="${fill}" stroke="${stroke}" stroke-width="${isActiveNow ? 1.9 : 1.1}" stroke-dasharray="${isTailDead ? "3 2" : "none"}"/>
+          <text x="${x + 46}" y="126" text-anchor="middle" fill="var(--ink-muted)" font-size="9.8" font-family="var(--font-mono)">off[${idx}]${isTailDead ? " (P3)" : ""}</text>
+          <text x="${x + 46}" y="144" text-anchor="middle" fill="${isTailDead ? "var(--ink-muted)" : "var(--ink)"}" font-size="12" font-weight="700" font-family="var(--font-mono)">${v}</text>
+        `;
+      });
+
+      const l1BadgeFill = step === 2 ? "var(--amber-soft)" : step >= 3 ? "var(--teal-soft)" : "var(--bg-subtle)";
+      const l1BadgeStroke = step === 2 ? "var(--amber)" : step >= 3 ? "var(--teal)" : "var(--border-strong)";
+      const l1BadgeTitle =
+        step === 1
+          ? "SegmentBudget: NOT FETCHED"
+          : step === 2
+          ? "SegmentBudget: PERMIT HELD (Level 1)"
+          : "SegmentBudget: DROPPED EARLY (S4 ✓)";
+      const l1BadgeSub =
+        step === 1
+          ? "0 bytes allocated before FetchingOffsets(L1)"
+          : step === 2
+          ? "{0,2} → [0..2) ∪ [2..4) = [0..4) · out=[0,2,4]"
+          : "Raw L1 buffer freed · rebased out=[0, 2, 4]";
+      svg += `
+        <rect x="538" y="108" width="404" height="44" rx="6" fill="${l1BadgeFill}" stroke="${l1BadgeStroke}" stroke-width="1.5"/>
+        <text x="552" y="126" fill="var(--ink)" font-size="10.8" font-weight="700" font-family="var(--font-mono)">${esc(l1BadgeTitle)}</text>
+        <text x="552" y="143" fill="var(--ink-muted)" font-size="10.2" font-family="var(--font-mono)">${esc(l1BadgeSub)}</text>
+      `;
+
+      // Tier 3: Level-2 Inner Offsets [0, 2, 2, 3, 6 | 7] + Permit Badge
+      svg += `<text x="18" y="177" fill="var(--ink-muted)" font-size="11" font-weight="700" font-family="var(--font-mono)">3. LEVEL-2 INNER OFFSETS SLICE [0..5] = [0, 2, 2, 3, 6] (INDEX 5 = 7 SKIPPED) → LEAF [0..6)</text>`;
+      const innerOffs = [0, 2, 2, 3, 6, 7];
+      innerOffs.forEach((v, idx) => {
+        const x = 18 + idx * 85;
+        const skipped = idx === 5;
+        const activeNow = step === 3 && !skipped;
+        const done = step >= 4 && !skipped;
+        const fill = skipped
+          ? "var(--bg)"
+          : activeNow
+          ? "var(--violet-soft)"
+          : done
+          ? "var(--bg-subtle)"
+          : "var(--bg)";
+        const stroke = skipped
+          ? "var(--rose)"
+          : activeNow
+          ? "var(--violet)"
+          : done
+          ? "var(--teal)"
+          : "var(--border-strong)";
+        svg += `
+          <rect x="${x}" y="186" width="76" height="44" rx="6" fill="${fill}" stroke="${stroke}" stroke-width="${activeNow ? 1.9 : 1.1}" stroke-dasharray="${skipped ? "3 2" : "none"}"/>
+          <text x="${x + 38}" y="204" text-anchor="middle" fill="${skipped ? "var(--rose)" : "var(--ink-muted)"}" font-size="9.5" font-family="var(--font-mono)">${skipped ? "skip[5]" : "in[" + idx + "]"}</text>
+          <text x="${x + 38}" y="222" text-anchor="middle" fill="${skipped ? "var(--ink-muted)" : "var(--ink)"}" font-size="12" font-weight="700" font-family="var(--font-mono)">${v}</text>
+        `;
+      });
+
+      const l2BadgeFill = step === 3 ? "var(--amber-soft)" : step >= 4 ? "var(--teal-soft)" : "var(--bg-subtle)";
+      const l2BadgeStroke = step === 3 ? "var(--amber)" : step >= 4 ? "var(--teal)" : "var(--border-strong)";
+      const l2BadgeTitle =
+        step < 3
+          ? "SegmentBudget: AWAITING [0..4)"
+          : step === 3
+          ? "SegmentBudget: PERMIT HELD (Level 2)"
+          : "SegmentBudget: DROPPED EARLY (S4 ✓)";
+      const l2BadgeSub =
+        step < 3
+          ? "Row 3 inner offset [5] will never be read"
+          : step === 3
+          ? "Fetched [0..5] only → leaf_range = [0..6)"
+          : "Raw L2 buffer freed · rebased out=[0,2,2,3,6]";
+      svg += `
+        <rect x="538" y="186" width="404" height="44" rx="6" fill="${l2BadgeFill}" stroke="${l2BadgeStroke}" stroke-width="1.5"/>
+        <text x="552" y="204" fill="var(--ink)" font-size="10.8" font-weight="700" font-family="var(--font-mono)">${esc(l2BadgeTitle)}</text>
+        <text x="552" y="221" fill="var(--ink-muted)" font-size="10.2" font-family="var(--font-mono)">${esc(l2BadgeSub)}</text>
+      `;
+
+      // Tier 4: Leaf Int64 Values [10, 20, 30, 40, 50, 60 | 70] & Rebased Output
+      svg += `<text x="18" y="255" fill="var(--ink-muted)" font-size="11" font-weight="700" font-family="var(--font-mono)">4. LEAF INT64 STREAM [0..6) FETCHED · ELEMENT [6]=70 SKIPPED (0 I/O) → ZERO-COPY LIST&lt;LIST&lt;INT64&gt;&gt;</text>`;
+      const leafVals = [10, 20, 30, 40, 50, 60, 70];
+      leafVals.forEach((v, idx) => {
+        const x = 18 + idx * 72;
+        const skipped = idx === 6;
+        const activeLeaf = step === 4 && !skipped;
+        const fill = skipped
+          ? "var(--bg)"
+          : activeLeaf
+          ? "var(--teal-soft)"
+          : "var(--bg-subtle)";
+        const stroke = skipped
+          ? "var(--rose)"
+          : activeLeaf
+          ? "var(--teal)"
+          : "var(--border-strong)";
+        svg += `
+          <rect x="${x}" y="264" width="64" height="52" rx="6" fill="${fill}" stroke="${stroke}" stroke-width="${activeLeaf ? 1.9 : 1.1}" stroke-dasharray="${skipped ? "3 2" : "none"}"/>
+          <text x="${x + 32}" y="283" text-anchor="middle" fill="${skipped ? "var(--rose)" : "var(--ink-muted)"}" font-size="9.5" font-family="var(--font-mono)">${skipped ? "skip[6]" : "val[" + idx + "]"}</text>
+          <text x="${x + 32}" y="304" text-anchor="middle" fill="${skipped ? "var(--ink-muted)" : "var(--ink)"}" font-size="12.5" font-weight="700" font-family="var(--font-mono)">${v}</text>
+        `;
+      });
+
+      const outFill = step === 4 ? "var(--teal-soft)" : "var(--bg-subtle)";
+      const outStroke = step === 4 ? "var(--teal)" : "var(--border-strong)";
+      svg += `
+        <rect x="538" y="264" width="404" height="52" rx="6" fill="${outFill}" stroke="${outStroke}" stroke-width="1.6"/>
+        <text x="552" y="284" fill="var(--ink)" font-size="10.8" font-weight="700" font-family="var(--font-mono)">${esc(step === 4 ? "Emitted Vortex List<List<Int64>> (2 rows):" : "Output Batch (materialized at Step 4):")}</text>
+        <text x="552" y="304" fill="${step === 4 ? "var(--teal)" : "var(--ink-muted)"}" font-size="10.8" font-weight="700" font-family="var(--font-mono)">[ [[10, 20], []],  [[30], [40, 50, 60]] ]</text>
+      `;
+
+      svg += `</svg>`;
+      return svg;
+    }
+
+    function renderParquetSvg(step) {
+      const W = 960;
+      const H = 356;
+      let svg = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Parquet Zero-Arrow Dremel Walkthrough">`;
+
+      svg += `<text x="18" y="20" fill="var(--ink-muted)" font-size="11" font-weight="700" font-family="var(--font-mono)">SHREDDED DREMEL TUPLE STREAM — PAGE 0 (FIRST_ROW_INDEX = 0) &amp; PAGE 1 (FIRST_ROW_INDEX = 3)</text>`;
+
+      // Table Header (x = 18..538)
+      svg += `
+        <rect x="18" y="28" width="520" height="24" rx="5" fill="var(--bg-subtle)" stroke="var(--border-strong)"/>
+        <text x="30" y="44" fill="var(--ink-muted)" font-size="10" font-weight="700" font-family="var(--font-mono)">#</text>
+        <text x="64" y="44" fill="var(--ink-muted)" font-size="10" font-weight="700" font-family="var(--font-mono)">Parent</text>
+        <text x="142" y="44" fill="var(--ink-muted)" font-size="10" font-weight="700" font-family="var(--font-mono)">rep</text>
+        <text x="182" y="44" fill="var(--ink-muted)" font-size="10" font-weight="700" font-family="var(--font-mono)">def</text>
+        <text x="224" y="44" fill="var(--ink-muted)" font-size="10" font-weight="700" font-family="var(--font-mono)">val</text>
+        <text x="276" y="44" fill="var(--ink-muted)" font-size="10" font-weight="700" font-family="var(--font-mono)">Dremel / Page Classification</text>
+      `;
+
+      DREMEL_ROWS.forEach((r, i) => {
+        const extraGap = r.page === 1 ? 18 : 0;
+        if (r.page === 1) {
+          const divY = 58 + i * 30 + 6;
+          svg += `<text x="24" y="${divY}" fill="var(--rose)" font-size="9.8" font-weight="700" font-family="var(--font-mono)">── OffsetIndex Page 1 boundary: first_row_index = 3 (omitted from ReadBatch!) ──</text>`;
+        }
+        const y = 58 + i * 30 + extraGap;
+        let fill = "var(--bg)";
+        let stroke = "var(--border)";
+        let dash = "none";
+
+        if (r.kind === "skipped_page") {
+          fill = "var(--bg)";
+          stroke = "var(--rose)";
+          dash = "3 2";
+        } else if (step >= 3 && r.kind === "present") {
+          fill = "var(--teal-soft)";
+          stroke = "var(--teal)";
+        } else if (step >= 2 && r.live) {
+          fill = r.kind === "empty" ? "var(--amber-soft)" : "var(--accent-soft)";
+          stroke = r.kind === "empty" ? "var(--amber)" : "var(--accent)";
+        } else if (!r.live) {
+          dash = "3 2";
+        }
+
+        svg += `
+          <rect x="18" y="${y}" width="520" height="26" rx="5" fill="${fill}" stroke="${stroke}" stroke-width="1.2" stroke-dasharray="${dash}"/>
+          <text x="30" y="${y + 17}" fill="var(--ink-muted)" font-size="10.2" font-family="var(--font-mono)">${r.idx}</text>
+          <text x="64" y="${y + 17}" fill="${r.live ? "var(--ink)" : "var(--ink-muted)"}" font-size="10.2" font-weight="700" font-family="var(--font-mono)">P${r.p} ${r.live ? "✓" : "✗"}</text>
+          <text x="146" y="${y + 17}" fill="var(--ink)" font-size="10.5" font-weight="700" font-family="var(--font-mono)">${r.rep}</text>
+          <text x="186" y="${y + 17}" fill="var(--ink)" font-size="10.5" font-weight="700" font-family="var(--font-mono)">${r.def}</text>
+          <text x="226" y="${y + 17}" fill="${r.kind === "present" ? "var(--ink)" : "var(--ink-muted)"}" font-size="10.8" font-weight="700" font-family="var(--font-mono)">${r.val}</text>
+          <text x="276" y="${y + 17}" fill="${r.kind === "skipped_page" ? "var(--rose)" : "var(--ink-muted)"}" font-size="10" font-family="var(--font-mono)">${esc(r.note)}</text>
+        `;
+      });
+
+      // Right Panel: 3 Stage Cards (x = 554..942)
+      const c1Active = step === 1 || step === 2;
+      svg += `
+        <rect x="554" y="28" width="388" height="98" rx="8" fill="${c1Active ? "var(--accent-soft)" : "var(--bg-subtle)"}" stroke="${c1Active ? "var(--accent)" : "var(--border-strong)"}" stroke-width="${c1Active ? 1.8 : 1.2}"/>
+        <text x="568" y="48" fill="var(--ink)" font-size="11" font-weight="700" font-family="var(--font-mono)">Stage 1–2 · OffsetIndex + DremelShell</text>
+        <text x="568" y="67" fill="var(--ink)" font-size="10.4" font-family="var(--font-mono)">• Page 0 [P0..P3): FETCHED · Page 1 [P3..P4): 0 I/O</text>
+        <text x="568" y="85" fill="${step >= 2 ? "var(--accent)" : "var(--ink-muted)"}" font-size="10.4" font-weight="${step >= 2 ? "700" : "400"}" font-family="var(--font-mono)">• outer_shell.offsets = [0, 2, 4] (P1 NULL skipped)</text>
+        <text x="568" y="103" fill="${step >= 2 ? "var(--accent)" : "var(--ink-muted)"}" font-size="10.4" font-weight="${step >= 2 ? "700" : "400"}" font-family="var(--font-mono)">• inner_shell.offsets = [0, 2, 2, 3, 6] (def=3 → [])</text>
+        <text x="568" y="119" fill="var(--ink-muted)" font-size="9.8" font-family="var(--font-mono)">selected_present_runs = [0..6) across present stream</text>
+      `;
+
+      const c2Active = step === 3;
+      svg += `
+        <rect x="554" y="138" width="388" height="96" rx="8" fill="${c2Active ? "var(--violet-soft)" : "var(--bg-subtle)"}" stroke="${c2Active ? "var(--violet)" : "var(--border-strong)"}" stroke-width="${c2Active ? 1.8 : 1.2}"/>
+        <text x="568" y="158" fill="var(--ink)" font-size="11" font-weight="700" font-family="var(--font-mono)">Stage 3 · ColumnCache + Skipped Gather</text>
+        <text x="568" y="178" fill="${step >= 3 ? "var(--violet)" : "var(--ink-muted)"}" font-size="10.4" font-weight="${step >= 3 ? "700" : "400"}" font-family="var(--font-mono)">• ColumnCache: 1 miss (leaf 0) · N−1 O(1) hits!</text>
+        <text x="568" y="197" fill="${step >= 3 ? "var(--teal)" : "var(--ink-muted)"}" font-size="10.4" font-weight="${step >= 3 ? "700" : "400"}" font-family="var(--font-mono)">• slice_present_direct([0..6)) → [10,20,30,40,50,60]</text>
+        <text x="568" y="216" fill="var(--ink-muted)" font-size="9.9" font-family="var(--font-mono)">Sibling struct fields reuse shells without rep/def RLE!</text>
+      `;
+
+      const c3Active = step === 4;
+      svg += `
+        <rect x="554" y="246" width="388" height="96" rx="8" fill="${c3Active ? "var(--teal-soft)" : "var(--bg-subtle)"}" stroke="${c3Active ? "var(--teal)" : "var(--border-strong)"}" stroke-width="${c3Active ? 1.8 : 1.2}"/>
+        <text x="568" y="266" fill="var(--ink)" font-size="11" font-weight="700" font-family="var(--font-mono)">Stage 4 · Bottom-Up Vortex Assembly</text>
+        <text x="568" y="286" fill="var(--ink)" font-size="10.2" font-family="var(--font-mono)">PrimitiveArray(6) → inner ListArray(4)</text>
+        <text x="568" y="304" fill="var(--ink)" font-size="10.2" font-family="var(--font-mono)">→ StructArray(4) → outer ListArray(2)</text>
+        <text x="568" y="325" fill="${c3Active ? "var(--teal)" : "var(--ink-muted)"}" font-size="10.6" font-weight="700" font-family="var(--font-mono)">Out: [ [[10, 20], []],  [[30], [40, 50, 60]] ]</text>
+      `;
+
+      svg += `</svg>`;
+      return svg;
+    }
+
+    function render() {
+      const isVx = st.mode === "vortex";
+      el("nr-mode-vortex").classList.toggle("primary", isVx);
+      el("nr-mode-parquet").classList.toggle("primary", !isVx);
+
+      const labels = STEP_LABELS[st.mode];
+      for (let i = 1; i <= 4; i++) {
+        const chip = el("nr-step-" + i);
+        chip.textContent = labels[i - 1];
+        chip.classList.toggle("active", st.step === i);
+      }
+
+      el("nr-svg-wrap").innerHTML = isVx ? renderVortexSvg(st.step) : renderParquetSvg(st.step);
+
+      if (isVx) {
+        const permitsHeld = st.step === 1 ? "0 permits" : "1 permit (peak)";
+        const childRange = st.step === 1 ? "pending" : st.step === 2 ? "outer [0..4)" : "leaf [0..6)";
+        const skippedInfo = st.step < 3 ? "Rows 1 & 3 pruned" : st.step === 3 ? "in_off[5]=7 skipped" : "in_off[5] + val[6]=70 skipped";
+        el("nr-metrics").innerHTML = `
+          <div class="metric-box">
+            <span class="k">Parent RowSet</span>
+            <span class="v">{0, 2} / 4</span>
+            <span class="sub">Rows 1 &amp; 3 filtered in 0..N_parent</span>
+          </div>
+          <div class="metric-box">
+            <span class="k">Projected Child Span</span>
+            <span class="v">${esc(childRange)}</span>
+            <span class="sub">Top-down offset chaining</span>
+          </div>
+          <div class="metric-box">
+            <span class="k">Active SegmentBudget</span>
+            <span class="v">${esc(permitsHeld)}</span>
+            <span class="sub">Outer permits dropped early (S4)</span>
+          </div>
+          <div class="metric-box">
+            <span class="k">Dead Data Skipped</span>
+            <span class="v">${st.step >= 4 ? "val[6]=70 (0 I/O)" : "Row 3 tail"}</span>
+            <span class="sub">${esc(skippedInfo)}</span>
+          </div>
+        `;
+
+        const vxNotes = [
+          "<strong>Step 1 — Parent Filter in <code>0..N_parent</code>:</strong> Scalar predicates narrow <code>parent_rows = {0, 2}</code> (Row 1 <code>NULL</code> and Row 3 <code>[[70]]</code> are eliminated) <em>before</em> <code>ListPack</code> issues a single offset or leaf byte read.",
+          "<strong>Step 2 — <code>FetchingOffsets</code> (Level 1 Outer List):</strong> Fetch outer <code>offsets = [0, 2, 2, 4, 5]</code> + <code>validity</code>, map <code>{0, 2}</code> to outer child range <code>[0..4)</code>, rebase output outer offsets to <code>[0, 2, 4]</code>, and <strong>drop the outer offsets <code>SegmentBudget</code> permit immediately (<code>S4</code>)</strong>.",
+          "<strong>Step 3 — <code>FetchingOffsets</code> (Level 2 Inner List):</strong> Fetch inner <code>offsets</code> <em>only</em> for child range <code>[0..4]</code> (<code>[0, 2, 2, 3, 6]</code>, skipping Row 3’s trailing offset <code>7</code>), map to leaf value range <code>[0..6)</code>, and <strong>drop the inner offsets permit</strong> before leaf I/O begins.",
+          "<strong>Step 4 — Leaf Decode &amp; Zero-Copy Rebase:</strong> Read leaf <code>Int64</code> values strictly for <code>[0..6)</code> (<code>[10, 20, 30, 40, 50, 60]</code>, skipping Row 3’s <code>70</code>), attach the rebased offsets, and emit <code>[[[10, 20], []], [[30], [40, 50, 60]]]</code> with at most <strong>1 buffer permit</strong> live at any step!"
+        ];
+        el("nr-banner").className = "status-banner ok";
+        el("nr-banner").innerHTML = vxNotes[st.step - 1];
+      } else {
+        el("nr-metrics").innerHTML = `
+          <div class="metric-box">
+            <span class="k">OffsetIndex Pages</span>
+            <span class="v">1 / 2 read</span>
+            <span class="sub">Page 1 (Row 3) = 0 B &amp; 0 Zstd</span>
+          </div>
+          <div class="metric-box">
+            <span class="k">Dremel Level Walk</span>
+            <span class="v">1 pass total</span>
+            <span class="sub">def=0 NULL · def=3 [] · def=5 leaf</span>
+          </div>
+          <div class="metric-box">
+            <span class="k">ColumnCache Shells</span>
+            <span class="v">1 miss / N−1 hits</span>
+            <span class="sub">(outer_shell, inner_shell) shared</span>
+          </div>
+          <div class="metric-box">
+            <span class="k">Arrow Intermediates</span>
+            <span class="v">0 allocated</span>
+            <span class="sub">Direct Vortex bottom-up build</span>
+          </div>
+        `;
+
+        const pqNotes = [
+          "<strong>Step 1 — <code>OffsetIndex</code> Parent-Row Page Skip:</strong> Parquet’s <code>OffsetIndex</code> stores <code>first_row_index</code> in top-level parent coordinates (<code>Page 0 → row 0</code>, <code>Page 1 → row 3</code>). Since surviving <code>parent_rows = {0, 2}</code> never touches <code>[3..4)</code>, Page 1 (<code>[[70]]</code>) is skipped with <strong>0 bytes read and 0 Zstd decode</strong>.",
+          "<strong>Step 2 — Single-Pass <code>rep</code>/<code>def</code> Decode → <code>DremelShell</code>:</strong> Walk Page 0’s Hybrid-RLE <code>rep_levels</code> (<code>0</code>=new outer row, <code>1</code>=new inner list, <code>2</code>=next element) and <code>def_levels</code> (<code>0</code>=<code>NULL</code> outer, <code>3</code>=empty inner <code>[]</code>, <code>5</code>=present leaf) once—building <code>outer_shell = [0, 2, 4]</code>, <code>inner_shell = [0, 2, 2, 3, 6]</code>, and <code>selected_present_runs = [0..6)</code>.",
+          "<strong>Step 3 — <code>ColumnCache</code> Sharing + Skipped Leaf Gather:</strong> Memoize <code>(outer_shell, inner_shell)</code> in worker-local <code>ColumnCache</code> so sibling struct fields get <code>O(1)</code> cache hits (<code>S4</code>), and gather only the 6 surviving present values via <code>slice_present_direct</code> / <code>scatter_present_array</code>.",
+          "<strong>Step 4 — Bottom-Up Zero-Arrow Reconstruction:</strong> Wrap <code>PrimitiveArray([10,20,30,40,50,60]) → inner ListArray → StructArray → outer ListArray</code> directly in Vortex memory—zero <code>parquet::arrow</code> <code>ArrayReader</code>s or intermediate Arrow buffers!"
+        ];
+        el("nr-banner").className = "status-banner ok";
+        el("nr-banner").innerHTML = pqNotes[st.step - 1];
+      }
+    }
+
+    el("nr-mode-vortex").addEventListener("click", () => {
+      stopPlay();
+      st.mode = "vortex";
+      render();
+    });
+    el("nr-mode-parquet").addEventListener("click", () => {
+      stopPlay();
+      st.mode = "parquet";
+      render();
+    });
+    document.querySelectorAll("#lab-nested-read [data-nr-step]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        stopPlay();
+        setStep(Number(btn.getAttribute("data-nr-step")));
+      });
+    });
+    el("nr-next").addEventListener("click", () => {
+      stopPlay();
+      setStep(st.step + 1);
+    });
+    el("nr-reset").addEventListener("click", () => {
+      stopPlay();
+      setStep(1);
+    });
+    el("nr-play").addEventListener("click", () => {
+      if (st.playing) {
+        stopPlay();
+        return;
+      }
+      st.playing = true;
+      el("nr-play").textContent = "⏸ Pause";
+      st.timer = setInterval(() => {
+        if (st.step >= 4) {
+          stopPlay();
+          return;
+        }
+        setStep(st.step + 1);
+        if (st.step >= 4) stopPlay();
+      }, 1100);
+    });
+
+    render();
+  }
+
   function initAll() {
     initMorselSimulator();
     initNestedUnnestLab();
+    initNestedReadWalkthrough();
   }
 
   if (document.readyState === "loading") {

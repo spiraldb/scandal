@@ -19,15 +19,18 @@
     const root = document.getElementById("ch1-mxn-lab");
     if (!root) return;
 
-    const data = window.SCANDAL_EXPLAINER_DATA || { formats: [], hosts: [], traits: [] };
+    const data = window.SCANDAL_EXPLAINER_DATA || { storages: [], formats: [], hosts: [], traits: [] };
+    const storages = data.storages || [];
     const formats = data.formats || [];
     const hosts = data.hosts || [];
     const allTraits = (data.traits || []).map((t) => t.name);
 
     let topo = "mpn"; // "mxn" | "mpn"
+    let selectedStorage = storages[0] ? storages[0].id : "s3";
     let selectedFmt = formats[0] ? formats[0].id : "vortex";
     let selectedHost = hosts[0] ? hosts[0].id : "datafusion";
 
+    const storageChipsEl = document.getElementById("ch1-storage-chips");
     const fmtChipsEl = document.getElementById("ch1-format-chips");
     const hostChipsEl = document.getElementById("ch1-host-chips");
     const svgEl = document.getElementById("ch1-mxn-svg");
@@ -36,6 +39,19 @@
     const hostDetailEl = document.getElementById("ch1-host-detail");
 
     function renderChips() {
+      if (storageChipsEl) {
+        storageChipsEl.innerHTML = `<span class="control-label">Storage:</span>` +
+          storages.map((s) => (
+            `<button type="button" class="chip${s.id === selectedStorage ? " active" : ""}" data-storage="${esc(s.id)}">${esc(s.name)}</button>`
+          )).join("");
+        storageChipsEl.querySelectorAll("[data-storage]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            selectedStorage = btn.getAttribute("data-storage");
+            renderAll();
+          });
+        });
+      }
+
       fmtChipsEl.innerHTML = `<span class="control-label">Format Crate:</span>` +
         formats.map((f) => (
           `<button type="button" class="chip${f.id === selectedFmt ? " active" : ""}" data-fmt="${esc(f.id)}">${esc(f.name)}</button>`
@@ -71,8 +87,9 @@
     });
 
     function renderSvg() {
-      const W = 940;
+      const W = 980;
       const H = 310;
+      const storY = (k) => 48 + k * 66;
       const fmtY = (i) => 48 + i * 66;
       const hostY = (j) => 68 + j * 86;
 
@@ -80,75 +97,113 @@
       let centerNode = "";
 
       if (topo === "mxn") {
+        storages.forEach((s, k) => {
+          formats.forEach((f, i) => {
+            const active = s.id === selectedStorage && f.id === selectedFmt;
+            const y0 = storY(k);
+            const y1 = fmtY(i);
+            const stroke = active ? "var(--rose)" : "var(--border-strong)";
+            const width = active ? 2.6 : 1.1;
+            const dash = active ? "" : `stroke-dasharray="4 4"`;
+            const opacity = active ? "0.98" : "0.38";
+            lines += `<path d="M 190 ${y0} C 206 ${y0}, 206 ${y1}, 222 ${y1}" fill="none" stroke="${stroke}" stroke-width="${width}" ${dash} opacity="${opacity}" />`;
+          });
+        });
         formats.forEach((f, i) => {
           hosts.forEach((h, j) => {
             const active = f.id === selectedFmt && h.id === selectedHost;
             const y1 = fmtY(i);
             const y2 = hostY(j);
             const stroke = active ? "var(--rose)" : "var(--border-strong)";
-            const width = active ? 2.8 : 1.25;
+            const width = active ? 2.8 : 1.1;
             const dash = active ? "" : `stroke-dasharray="4 4"`;
-            const opacity = active ? "0.98" : "0.45";
-            lines += `<path d="M 248 ${y1} C 430 ${y1}, 510 ${y2}, 692 ${y2}" fill="none" stroke="${stroke}" stroke-width="${width}" ${dash} opacity="${opacity}" />`;
+            const opacity = active ? "0.98" : "0.38";
+            lines += `<path d="M 402 ${y1} C 510 ${y1}, 620 ${y2}, 752 ${y2}" fill="none" stroke="${stroke}" stroke-width="${width}" ${dash} opacity="${opacity}" />`;
           });
         });
         centerNode = `
-          <rect x="355" y="102" width="230" height="106" rx="12" fill="var(--bg-elevated)" stroke="var(--rose)" stroke-width="1.8" />
-          <text x="470" y="132" text-anchor="middle" font-size="12.5" fill="var(--rose)" font-family="var(--font-mono)">
-            <tspan font-weight="700">4 × 3 = 12 Custom Readers</tspan>
+          <rect x="448" y="102" width="256" height="106" rx="12" fill="var(--bg-elevated)" stroke="var(--rose)" stroke-width="1.8" />
+          <text x="576" y="132" text-anchor="middle" font-size="12.5" fill="var(--rose)" font-family="var(--font-mono)">
+            <tspan font-weight="700">4 × 3 = 12 Duplicated Stacks</tspan>
           </text>
-          <text x="470" y="154" text-anchor="middle" font-size="11.5" fill="var(--ink-muted)" font-family="var(--font-sans)">
-            Every pair re-implements S3 coalescing,
+          <text x="576" y="154" text-anchor="middle" font-size="11.5" fill="var(--ink-muted)" font-family="var(--font-sans)">
+            Every (format, engine) pair repeats
           </text>
-          <text x="470" y="172" text-anchor="middle" font-size="11.5" fill="var(--ink-muted)" font-family="var(--font-sans)">
-            zone/Bloom pruning, Dict pushdown,
+          <text x="576" y="172" text-anchor="middle" font-size="11.5" fill="var(--ink-muted)" font-family="var(--font-sans)">
+            coalescing, pruning, unnesting &amp;
           </text>
-          <text x="470" y="190" text-anchor="middle" font-size="11.5" fill="var(--ink-muted)" font-family="var(--font-sans)">
-            nested unnesting &amp; work-stealing.
+          <text x="576" y="190" text-anchor="middle" font-size="11.5" fill="var(--ink-muted)" font-family="var(--font-sans)">
+            work-stealing over generic get_range().
           </text>
         `;
       } else {
+        storages.forEach((s, k) => {
+          const active = s.id === selectedStorage;
+          const y0 = storY(k);
+          const stroke = active ? s.color : "var(--border-strong)";
+          const width = active ? 2.8 : 1.4;
+          lines += `<path d="M 190 ${y0} C 310 ${y0}, 410 155, 448 155" fill="none" stroke="${stroke}" stroke-width="${width}" opacity="${active ? "1" : "0.45"}" />`;
+        });
         formats.forEach((f, i) => {
           const active = f.id === selectedFmt;
           const y1 = fmtY(i);
           const stroke = active ? f.color : "var(--border-strong)";
           const width = active ? 3.0 : 1.5;
-          lines += `<path d="M 248 ${y1} C 305 ${y1}, 315 155, 350 155" fill="none" stroke="${stroke}" stroke-width="${width}" />`;
+          lines += `<path d="M 402 ${y1} C 425 ${y1}, 430 155, 448 155" fill="none" stroke="${stroke}" stroke-width="${width}" />`;
         });
         hosts.forEach((h, j) => {
           const active = h.id === selectedHost;
           const y2 = hostY(j);
           const stroke = active ? h.color : "var(--border-strong)";
           const width = active ? 3.0 : 1.5;
-          lines += `<path d="M 590 155 C 625 155, 635 ${y2}, 692 ${y2}" fill="none" stroke="${stroke}" stroke-width="${width}" />`;
+          lines += `<path d="M 704 155 C 728 155, 732 ${y2}, 752 ${y2}" fill="none" stroke="${stroke}" stroke-width="${width}" />`;
         });
         centerNode = `
-          <rect x="350" y="64" width="240" height="182" rx="14" fill="var(--bg-elevated)" stroke="var(--accent)" stroke-width="2.2" />
-          <rect x="364" y="78" width="212" height="24" rx="6" fill="var(--accent-soft)" />
-          <text x="470" y="94" text-anchor="middle" font-size="11.5" fill="var(--accent)" font-family="var(--font-mono)">
+          <rect x="448" y="64" width="256" height="182" rx="14" fill="var(--bg-elevated)" stroke="var(--accent)" stroke-width="2.2" />
+          <rect x="462" y="78" width="228" height="24" rx="6" fill="var(--accent-soft)" />
+          <text x="576" y="94" text-anchor="middle" font-size="11.5" fill="var(--accent)" font-family="var(--font-mono)">
             <tspan font-weight="700">scandal (Sans-IO Core · 0.94s)</tspan>
           </text>
-          <text x="470" y="121" text-anchor="middle" font-size="11.5" fill="var(--ink)" font-family="var(--font-mono)">
+          <text x="576" y="121" text-anchor="middle" font-size="11.5" fill="var(--ink)" font-family="var(--font-mono)">
             <tspan font-weight="700">enum Plan + 6 Plain Traits</tspan>
           </text>
-          <text x="470" y="143" text-anchor="middle" font-size="11" fill="var(--ink-muted)" font-family="var(--font-sans)">
+          <text x="576" y="143" text-anchor="middle" font-size="11" fill="var(--ink-muted)" font-family="var(--font-sans)">
             IoScheduler · SegmentBudget · S3-FIFO
           </text>
-          <text x="470" y="162" text-anchor="middle" font-size="11" fill="var(--ink-muted)" font-family="var(--font-sans)">
+          <text x="576" y="162" text-anchor="middle" font-size="11" fill="var(--ink-muted)" font-family="var(--font-sans)">
             Evidence (falsify / satisfy) · DynamicFilter
           </text>
-          <text x="470" y="181" text-anchor="middle" font-size="11" fill="var(--ink-muted)" font-family="var(--font-sans)">
+          <text x="576" y="181" text-anchor="middle" font-size="11" fill="var(--ink-muted)" font-family="var(--font-sans)">
             Frontier Bisect-on-Steal · ListPack
           </text>
-          <line x1="368" y1="196" x2="572" y2="196" stroke="var(--border)" />
-          <text x="470" y="216" text-anchor="middle" font-size="11" fill="var(--teal)" font-family="var(--font-mono)">
+          <line x1="466" y1="196" x2="686" y2="196" stroke="var(--border)" />
+          <text x="576" y="216" text-anchor="middle" font-size="11" fill="var(--teal)" font-family="var(--font-mono)">
             <tspan font-weight="700">Scan · Probe (Sorted/Random) · Merge</tspan>
           </text>
-          <text x="470" y="234" text-anchor="middle" font-size="10.5" fill="var(--ink-faint)" font-family="var(--font-sans)">
-            0 threads · 0 syscalls · 0 format deps
+          <text x="576" y="234" text-anchor="middle" font-size="10.5" fill="var(--ink-faint)" font-family="var(--font-sans)">
+            4 formats + 3 hosts + storage-aware I/O
           </text>
         `;
       }
+
+      const storNodes = storages.map((s, k) => {
+        const y = storY(k);
+        const active = s.id === selectedStorage;
+        const stroke = active ? s.color : "var(--border-strong)";
+        const sw = active ? 2.4 : 1.2;
+        return `
+          <g class="svg-storage-node" data-storage="${esc(s.id)}" style="cursor:pointer;">
+            <rect x="14" y="${y - 24}" width="176" height="48" rx="9" fill="var(--bg-elevated)" stroke="${stroke}" stroke-width="${sw}" />
+            <circle cx="30" cy="${y}" r="5" fill="${s.color}" />
+            <text x="42" y="${y - 4}" font-size="11" fill="var(--ink)" font-family="var(--font-sans)">
+              <tspan font-weight="700">${esc(s.name)}</tspan>
+            </text>
+            <text x="42" y="${y + 13}" font-size="9.5" fill="var(--ink-muted)" font-family="var(--font-mono)">
+              ${esc(s.badge)}
+            </text>
+          </g>
+        `;
+      }).join("");
 
       const fmtNodes = formats.map((f, i) => {
         const y = fmtY(i);
@@ -158,13 +213,13 @@
         const crateName = `scandal-${f.id}`;
         return `
           <g class="svg-fmt-node" data-fmt="${esc(f.id)}" style="cursor:pointer;">
-            <rect x="22" y="${y - 24}" width="226" height="48" rx="9" fill="var(--bg-elevated)" stroke="${stroke}" stroke-width="${sw}" />
-            <circle cx="40" cy="${y}" r="5.5" fill="${f.color}" />
-            <text x="54" y="${y - 4}" font-size="12" fill="var(--ink)" font-family="var(--font-sans)">
+            <rect x="222" y="${y - 24}" width="180" height="48" rx="9" fill="var(--bg-elevated)" stroke="${stroke}" stroke-width="${sw}" />
+            <circle cx="238" cy="${y}" r="5" fill="${f.color}" />
+            <text x="250" y="${y - 4}" font-size="11.5" fill="var(--ink)" font-family="var(--font-sans)">
               <tspan font-weight="700">${esc(f.name)}</tspan>
             </text>
-            <text x="54" y="${y + 13}" font-size="10.5" fill="var(--ink-muted)" font-family="var(--font-mono)">
-              ${esc(crateName)} · ${esc(f.badge)}
+            <text x="250" y="${y + 13}" font-size="9.5" fill="var(--ink-muted)" font-family="var(--font-mono)">
+              ${esc(crateName)}
             </text>
           </g>
         `;
@@ -177,9 +232,9 @@
         const sw = active ? 2.4 : 1.2;
         return `
           <g class="svg-host-node" data-host="${esc(h.id)}" style="cursor:pointer;">
-            <rect x="692" y="${y - 27}" width="226" height="54" rx="9" fill="var(--bg-elevated)" stroke="${stroke}" stroke-width="${sw}" />
-            <circle cx="710" cy="${y}" r="5.5" fill="${h.color}" />
-            <text x="724" y="${y - 5}" font-size="12" fill="var(--ink)" font-family="var(--font-sans)">
+            <rect x="752" y="${y - 27}" width="214" height="54" rx="9" fill="var(--bg-elevated)" stroke="${stroke}" stroke-width="${sw}" />
+            <circle cx="770" cy="${y}" r="5.5" fill="${h.color}" />
+            <text x="784" y="${y - 5}" font-size="11.5" fill="var(--ink)" font-family="var(--font-sans)">
               <tspan font-weight="700">${esc(h.name)}</tspan>
             </text>
             <text x="724" y="${y + 13}" font-size="10.5" fill="var(--ink-muted)" font-family="var(--font-mono)">
@@ -190,19 +245,30 @@
       }).join("");
 
       svgEl.innerHTML = `
-        <svg viewBox="0 0 ${W} ${H}" role="img" aria-label="M times N versus M plus N scan engine topology">
-          <text x="135" y="16" text-anchor="middle" font-size="10.5" fill="var(--ink-muted)" font-family="var(--font-mono)">
-            <tspan font-weight="700">4 FORMAT ADAPTER CRATES (N)</tspan>
+        <svg viewBox="0 0 ${W} ${H}" role="img" aria-label="S times F times E versus S plus F plus E scan engine topology">
+          <text x="102" y="16" text-anchor="middle" font-size="10.5" fill="var(--ink-muted)" font-family="var(--font-mono)">
+            <tspan font-weight="700">4 STORAGE BACKENDS (S)</tspan>
           </text>
-          <text x="805" y="16" text-anchor="middle" font-size="10.5" fill="var(--ink-muted)" font-family="var(--font-mono)">
-            <tspan font-weight="700">3 HOST ENGINE FAMILIES (M)</tspan>
+          <text x="312" y="16" text-anchor="middle" font-size="10.5" fill="var(--ink-muted)" font-family="var(--font-mono)">
+            <tspan font-weight="700">4 FORMAT CRATES (F)</tspan>
+          </text>
+          <text x="859" y="16" text-anchor="middle" font-size="10.5" fill="var(--ink-muted)" font-family="var(--font-mono)">
+            <tspan font-weight="700">3 HOST ENGINES (E)</tspan>
           </text>
           ${lines}
           ${centerNode}
+          ${storNodes}
           ${fmtNodes}
           ${hostNodes}
         </svg>
       `;
+
+      svgEl.querySelectorAll(".svg-storage-node").forEach((el) => {
+        el.addEventListener("click", () => {
+          selectedStorage = el.getAttribute("data-storage");
+          renderAll();
+        });
+      });
 
       svgEl.querySelectorAll(".svg-fmt-node").forEach((el) => {
         el.addEventListener("click", () => {

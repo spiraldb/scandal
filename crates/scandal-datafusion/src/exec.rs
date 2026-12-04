@@ -77,8 +77,9 @@ use crate::expr::{
     extract_dynamic_field_ids, remap_physical_expr_to_table, translate_physical_expr,
 };
 use crate::provider::{
-    CachedFileMetadata, CachedVortexZoneBounds, ScandalFormat, ScandalStorage, ScandalTableConfig,
-    drive_with_pump, register_storage_objects, vortex_to_df_err,
+    CachedFileMetadata, CachedVortexZoneBounds, RegisteredMixedPartition, ScandalFormat,
+    ScandalStorage, ScandalTableConfig, drive_with_pump, register_mixed_partitions,
+    register_storage_objects, vortex_to_df_err,
 };
 
 /// Combined `scandal` worker telemetry and `SharedIoPump` I/O wake-lag diagnostics for a [`ScandalExec`].
@@ -429,66 +430,52 @@ impl ScandalExec {
             self.config.build_budget(),
         ));
         let coalesce = self.config.effective_coalesce(&self.storage);
-        let (io_driver, obj_specs) = register_storage_objects(&self.storage, &scheduler, coalesce)
-            .map_err(vortex_to_df_err)?;
-        let pump = SharedIoPump::new(Arc::clone(&scheduler), io_driver, self.config.io_pump_mode);
-
         let is_cloud_coalesced = coalesce.is_some_and(|c| c.distance >= 512 * 1024);
 
-        let open_futs = obj_specs
-            .iter()
-            .enumerate()
-            .map(|(file_idx, &(obj_id, file_len))| {
-                let sched = Arc::clone(&scheduler);
-                let pmp = Arc::clone(&pump);
-                let sess = self.vortex_session.clone();
-                let bp = Arc::clone(&blueprint);
-                let cols_for_open = open_cols.clone();
-                let dyn_cols = dyn_field_ids.clone();
-                let cfg_morsel = self.config.target_morsel_rows;
-                let fmt = self.format;
-                let cached_item = self
-                    .cached_files
-                    .as_ref()
-                    .and_then(|arr| arr.get(file_idx).cloned());
-                async move {
-                    let io_scope = sched.scope();
-                    let mut io_session = sched.session(&io_scope);
-                    let mut io_cx = IoCx::new(&sched, &mut io_session, Some(&io_scope));
-                    match fmt {
-                        ScandalFormat::Parquet => {
-                            let len = file_len.unwrap_or(0);
-                            let mut builder = ParquetPlanBuilder::new(sess.clone(), obj_id)
-                                .with_dict_pushdown_cols(union_col_masks(&bp.masks.filter_cols));
-                            if let Some(rows) = cfg_morsel {
-                                builder = builder.with_target_morsel_rows(Some(rows));
-                            } else if is_cloud_coalesced {
-                                builder = builder.with_target_morsel_rows(None);
-                            }
-                            if let Some(CachedFileMetadata::Parquet {
-                                metadata,
-                                schema_map,
-                            }) = cached_item
-                            {
-                                drive_with_pump(
-                                    build_parquet_from_cached(
-                                        builder,
-                                        obj_id,
-                                        len,
-                                        metadata,
-                                        schema_map,
-                                        &bp.conjuncts,
-                                        &sess,
-                                        &mut io_cx,
-                                    ),
-                                    &pmp,
-                                )
-                                .await
-                                .map_err(vortex_to_df_err)
-                            } else {
+        let schema_fallback_dtype = self
+            .vortex_session
+            .arrow()
+            .from_arrow_schema(self.table_schema.as_ref())
+            .unwrap_or(DType::Null);
+
+        let (pump, all_file_plans) = match &self.storage {
+            ScandalStorage::Mixed { store, partitions } => {
+                let (io_driver, reg_parts) =
+                    register_mixed_partitions(store, partitions, &scheduler, coalesce);
+                let pump =
+                    SharedIoPump::new(Arc::clone(&scheduler), io_driver, self.config.io_pump_mode);
+                let filter_mask = union_col_masks(&blueprint.masks.filter_cols);
+                let open_futs = reg_parts.into_iter().map(|reg| {
+                    let sched = Arc::clone(&scheduler);
+                    let pmp = Arc::clone(&pump);
+                    let sess = self.vortex_session.clone();
+                    let bp = Arc::clone(&blueprint);
+                    let cols_for_open = open_cols.clone();
+                    let f_mask = filter_mask.clone();
+                    let cfg_morsel = self.config.target_morsel_rows;
+                    #[cfg(feature = "iceberg")]
+                    let fb_dtype = schema_fallback_dtype.clone();
+                    async move {
+                        let io_scope = sched.scope();
+                        let mut io_session = sched.session(&io_scope);
+                        let mut io_cx = IoCx::new(&sched, &mut io_session, Some(&io_scope));
+                        let target_rows = if is_cloud_coalesced {
+                            cfg_morsel
+                        } else {
+                            Some(cfg_morsel.unwrap_or(DEFAULT_VORTEX_MORSEL_ROWS))
+                        };
+                        match reg {
+                            RegisteredMixedPartition::Parquet { object_id, size } => {
+                                let builder = ParquetPlanBuilder::new(sess, object_id)
+                                    .with_dict_pushdown_cols(f_mask)
+                                    .with_target_morsel_rows(if is_cloud_coalesced {
+                                        cfg_morsel
+                                    } else {
+                                        cfg_morsel
+                                    });
                                 drive_with_pump(
                                     builder.open_pruned(
-                                        len,
+                                        size.unwrap_or(0),
                                         &cols_for_open,
                                         &bp.conjuncts,
                                         &mut io_cx,
@@ -498,85 +485,234 @@ impl ScandalExec {
                                 .await
                                 .map_err(vortex_to_df_err)
                             }
-                        }
-                        ScandalFormat::Vortex => {
-                            let target_rows = match cfg_morsel {
-                                Some(rows) => Some(rows),
-                                None if is_cloud_coalesced => None,
-                                None => Some(DEFAULT_VORTEX_MORSEL_ROWS),
-                            };
-                            if let Some(CachedFileMetadata::Vortex {
-                                footer,
-                                zone_segments,
-                                decoded_zone_bounds,
-                            }) = cached_item
-                            {
-                                drive_with_pump(
-                                    build_vortex_from_cached(
-                                        &footer,
-                                        &zone_segments,
-                                        Some(&decoded_zone_bounds),
-                                        obj_id,
-                                        &sess,
-                                        &bp.conjuncts,
-                                        &dyn_cols,
-                                        target_rows,
-                                        &mut io_cx,
-                                    ),
-                                    &pmp,
-                                )
-                                .await
-                                .map_err(vortex_to_df_err)
-                            } else {
-                                let builder = VortexPlanBuilder::new(sess.clone(), obj_id)
+                            RegisteredMixedPartition::Vortex { object_id, size } => {
+                                let builder = VortexPlanBuilder::new(sess, object_id)
                                     .with_target_morsel_rows(target_rows);
-                                let (footer, static_plan) = drive_with_pump(
-                                    builder.open_pruned_sans_io(
-                                        file_len,
-                                        &bp.conjuncts,
-                                        &mut io_cx,
-                                    ),
+                                let (_, plan) = drive_with_pump(
+                                    builder.open_pruned_sans_io(size, &bp.conjuncts, &mut io_cx),
                                     &pmp,
                                 )
                                 .await
                                 .map_err(vortex_to_df_err)?;
-
-                                if dyn_cols.is_empty() || static_plan.row_count() == 0 {
-                                    return Ok(static_plan);
-                                }
-
-                                drive_with_pump(
-                                    wrap_vortex_dynamic_zones(
-                                        &footer,
-                                        &FxHashMap::default(),
-                                        None,
-                                        obj_id,
-                                        &sess,
-                                        &bp.conjuncts,
-                                        &dyn_cols,
-                                        target_rows,
-                                        &mut io_cx,
-                                    ),
-                                    &pmp,
-                                )
-                                .await
-                                .map_err(vortex_to_df_err)
+                                Ok::<Arc<Plan>, DataFusionError>(plan)
                             }
+                            #[cfg(feature = "iceberg")]
+                            RegisteredMixedPartition::Iceberg {
+                                entry,
+                                data_object_id,
+                                data_size,
+                                dv_object_id,
+                            } => drive_with_pump(
+                                crate::iceberg::open_iceberg_partition(
+                                    &entry,
+                                    data_object_id,
+                                    data_size,
+                                    dv_object_id,
+                                    &cols_for_open,
+                                    f_mask,
+                                    &bp.conjuncts,
+                                    if is_cloud_coalesced {
+                                        cfg_morsel
+                                    } else {
+                                        target_rows
+                                    },
+                                    fb_dtype,
+                                    &sess,
+                                    &mut io_cx,
+                                ),
+                                &pmp,
+                            )
+                            .await
+                            .map_err(vortex_to_df_err),
+                            #[cfg(feature = "orc")]
+                            RegisteredMixedPartition::Orc { object_id, size } => drive_with_pump(
+                                crate::orc::open_orc_stripe(
+                                    object_id,
+                                    size,
+                                    &bp.conjuncts,
+                                    &mut io_cx,
+                                ),
+                                &pmp,
+                            )
+                            .await
+                            .map_err(vortex_to_df_err),
                         }
                     }
-                }
-            });
+                });
+                let plans = try_join_all(open_futs).await?;
+                (pump, plans)
+            }
+            ScandalStorage::LocalFiles { .. } | ScandalStorage::ObjectStore { .. } => {
+                let (io_driver, obj_specs) =
+                    register_storage_objects(&self.storage, &scheduler, coalesce)
+                        .map_err(vortex_to_df_err)?;
+                let pump =
+                    SharedIoPump::new(Arc::clone(&scheduler), io_driver, self.config.io_pump_mode);
+                let open_futs =
+                    obj_specs
+                        .iter()
+                        .enumerate()
+                        .map(|(file_idx, &(obj_id, file_len))| {
+                            let sched = Arc::clone(&scheduler);
+                            let pmp = Arc::clone(&pump);
+                            let sess = self.vortex_session.clone();
+                            let bp = Arc::clone(&blueprint);
+                            let cols_for_open = open_cols.clone();
+                            let dyn_cols = dyn_field_ids.clone();
+                            let cfg_morsel = self.config.target_morsel_rows;
+                            let fmt = self.format;
+                            let cached_item = self
+                                .cached_files
+                                .as_ref()
+                                .and_then(|arr| arr.get(file_idx).cloned());
+                            async move {
+                                let io_scope = sched.scope();
+                                let mut io_session = sched.session(&io_scope);
+                                let mut io_cx = IoCx::new(&sched, &mut io_session, Some(&io_scope));
+                                match fmt {
+                                    ScandalFormat::Parquet => {
+                                        let len = file_len.unwrap_or(0);
+                                        let mut builder =
+                                            ParquetPlanBuilder::new(sess.clone(), obj_id)
+                                                .with_dict_pushdown_cols(union_col_masks(
+                                                    &bp.masks.filter_cols,
+                                                ));
+                                        if let Some(rows) = cfg_morsel {
+                                            builder = builder.with_target_morsel_rows(Some(rows));
+                                        } else if is_cloud_coalesced {
+                                            builder = builder.with_target_morsel_rows(None);
+                                        }
+                                        if let Some(CachedFileMetadata::Parquet {
+                                            metadata,
+                                            schema_map,
+                                        }) = cached_item
+                                        {
+                                            drive_with_pump(
+                                                build_parquet_from_cached(
+                                                    builder,
+                                                    obj_id,
+                                                    len,
+                                                    metadata,
+                                                    schema_map,
+                                                    &bp.conjuncts,
+                                                    &sess,
+                                                    &mut io_cx,
+                                                ),
+                                                &pmp,
+                                            )
+                                            .await
+                                            .map_err(vortex_to_df_err)
+                                        } else {
+                                            drive_with_pump(
+                                                builder.open_pruned(
+                                                    len,
+                                                    &cols_for_open,
+                                                    &bp.conjuncts,
+                                                    &mut io_cx,
+                                                ),
+                                                &pmp,
+                                            )
+                                            .await
+                                            .map_err(vortex_to_df_err)
+                                        }
+                                    }
+                                    ScandalFormat::Vortex => {
+                                        let target_rows = match cfg_morsel {
+                                            Some(rows) => Some(rows),
+                                            None if is_cloud_coalesced => None,
+                                            None => Some(DEFAULT_VORTEX_MORSEL_ROWS),
+                                        };
+                                        if let Some(CachedFileMetadata::Vortex {
+                                            footer,
+                                            zone_segments,
+                                            decoded_zone_bounds,
+                                        }) = cached_item
+                                        {
+                                            drive_with_pump(
+                                                build_vortex_from_cached(
+                                                    &footer,
+                                                    &zone_segments,
+                                                    Some(&decoded_zone_bounds),
+                                                    obj_id,
+                                                    &sess,
+                                                    &bp.conjuncts,
+                                                    &dyn_cols,
+                                                    target_rows,
+                                                    &mut io_cx,
+                                                ),
+                                                &pmp,
+                                            )
+                                            .await
+                                            .map_err(vortex_to_df_err)
+                                        } else {
+                                            let builder =
+                                                VortexPlanBuilder::new(sess.clone(), obj_id)
+                                                    .with_target_morsel_rows(target_rows);
+                                            let (footer, static_plan) = drive_with_pump(
+                                                builder.open_pruned_sans_io(
+                                                    file_len,
+                                                    &bp.conjuncts,
+                                                    &mut io_cx,
+                                                ),
+                                                &pmp,
+                                            )
+                                            .await
+                                            .map_err(vortex_to_df_err)?;
 
-        let all_file_plans = try_join_all(open_futs).await?;
+                                            if dyn_cols.is_empty() || static_plan.row_count() == 0 {
+                                                return Ok(static_plan);
+                                            }
+
+                                            drive_with_pump(
+                                                wrap_vortex_dynamic_zones(
+                                                    &footer,
+                                                    &FxHashMap::default(),
+                                                    None,
+                                                    obj_id,
+                                                    &sess,
+                                                    &bp.conjuncts,
+                                                    &dyn_cols,
+                                                    target_rows,
+                                                    &mut io_cx,
+                                                ),
+                                                &pmp,
+                                            )
+                                            .await
+                                            .map_err(vortex_to_df_err)
+                                        }
+                                    }
+                                    #[cfg(feature = "orc")]
+                                    ScandalFormat::Orc => drive_with_pump(
+                                        crate::orc::open_orc_stripe(
+                                            obj_id,
+                                            file_len,
+                                            &bp.conjuncts,
+                                            &mut io_cx,
+                                        ),
+                                        &pmp,
+                                    )
+                                    .await
+                                    .map_err(vortex_to_df_err),
+                                    #[cfg(feature = "iceberg")]
+                                    ScandalFormat::Iceberg => Err(DataFusionError::Internal(
+                                        "Iceberg partitions must use ScandalStorage::Mixed"
+                                            .to_string(),
+                                    )),
+                                    ScandalFormat::Mixed => Err(DataFusionError::Internal(
+                                        "Mixed format must use ScandalStorage::Mixed".to_string(),
+                                    )),
+                                }
+                            }
+                        });
+                let plans = try_join_all(open_futs).await?;
+                (pump, plans)
+            }
+        };
+
         let fallback_dtype = all_file_plans
             .first()
             .and_then(|p| infer_plan_dtype(p).ok())
-            .unwrap_or_else(|| {
-                self.vortex_session
-                    .arrow()
-                    .from_arrow_schema(self.table_schema.as_ref())
-                    .unwrap_or(DType::Null)
-            });
+            .unwrap_or(schema_fallback_dtype);
         let mut live_file_plans: Vec<Arc<Plan>> = all_file_plans
             .into_iter()
             .filter(|p| p.row_count() > 0)
@@ -616,7 +752,7 @@ impl ScandalExec {
                     &mut announce_session,
                     &scope,
                 ),
-                ScandalFormat::Parquet => announce_generic_plan_reads(
+                _ => announce_generic_plan_reads(
                     &root_plan,
                     &open_cols,
                     &scheduler,
@@ -883,7 +1019,10 @@ impl ExecutionPlan for ScandalExec {
             ],
         };
 
-        if !self.pushed_predicates.is_empty() || !self.dynamic_filters.is_empty() {
+        if !self.pushed_predicates.is_empty()
+            || !self.dynamic_filters.is_empty()
+            || self.storage.has_deletes()
+        {
             stats = stats.to_inexact();
         }
         if self.limit.is_some() {
@@ -1254,7 +1393,7 @@ fn union_col_masks(masks: &[ColMask]) -> ColMask {
     ColMask::from_indices(ids)
 }
 
-fn infer_plan_dtype(plan: &Plan) -> VortexResult<DType> {
+pub(crate) fn infer_plan_dtype(plan: &Plan) -> VortexResult<DType> {
     match plan {
         Plan::Leaf(l) => Ok(l.dtype().clone()),
         Plan::Struct { fields, .. } => Ok(fields.dtype().clone()),

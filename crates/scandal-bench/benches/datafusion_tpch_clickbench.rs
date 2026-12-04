@@ -13,8 +13,8 @@
 //! - `--cb-rows <N>` (default `1000000` when `sf >= 0.5`, else `100000`; supports `10000000` `10M`-row scale)
 //! - `--iters <N>` (default `3`)
 //! - `--partitions <P>` (default `16`)
-//! - `--only <tpch|clickbench|Q1,Q4,...>`
-//! - `--query <Q1,Q3,Q4,Q5,Q6,Q7,Q9,Q10,Q12,Q14,Q18,Q19,CB-Q0,CB-Q1,CB-Q20,CB-Q23,CB-Q29>`
+//! - `--only <tpch|clickbench|Q1,Q2,...>`
+//! - `--query <Q1..Q22,CB-Q0,CB-Q1,CB-Q20,CB-Q23,CB-Q29>`
 //! - `--store <nvme|s3|all>` (default `all`)
 //! - `--baseline-only` (runs `df-parquet` + `vortex-datafusion` only)
 
@@ -255,6 +255,40 @@ const TPCH_QUERIES: &[SqlQuerySpec] = &[
         ",
     },
     SqlQuerySpec {
+        id: "Q2",
+        heavy_cpu_join_or_agg: true,
+        sql: "
+            SELECT
+                s_acctbal,
+                s_name,
+                n_name,
+                p_partkey,
+                p_mfgr,
+                s_address,
+                s_phone,
+                s_comment
+            FROM part, supplier, partsupp, nation, region
+            WHERE p_partkey = ps_partkey
+              AND s_suppkey = ps_suppkey
+              AND p_size = 15
+              AND p_type LIKE '%BRASS'
+              AND s_nationkey = n_nationkey
+              AND n_regionkey = r_regionkey
+              AND r_name = 'EUROPE'
+              AND ps_supplycost = (
+                  SELECT MIN(ps_supplycost)
+                  FROM partsupp, supplier, nation, region
+                  WHERE p_partkey = ps_partkey
+                    AND s_suppkey = ps_suppkey
+                    AND s_nationkey = n_nationkey
+                    AND n_regionkey = r_regionkey
+                    AND r_name = 'EUROPE'
+              )
+            ORDER BY s_acctbal DESC, n_name ASC, s_name ASC, p_partkey ASC
+            LIMIT 100
+        ",
+    },
+    SqlQuerySpec {
         id: "Q3",
         heavy_cpu_join_or_agg: true,
         sql: "
@@ -362,6 +396,35 @@ const TPCH_QUERIES: &[SqlQuerySpec] = &[
         ",
     },
     SqlQuerySpec {
+        id: "Q8",
+        heavy_cpu_join_or_agg: true,
+        sql: "
+            SELECT
+                o_year,
+                SUM(CASE WHEN nation = 'BRAZIL' THEN volume ELSE 0.0 END) / SUM(volume) AS mkt_share
+            FROM (
+                SELECT
+                    o_year,
+                    l_extendedprice * (1.0 - l_discount) AS volume,
+                    n2.n_name AS nation
+                FROM part, supplier, lineitem, orders, customer, nation n1, nation n2, region
+                WHERE p_partkey = l_partkey
+                  AND s_suppkey = l_suppkey
+                  AND l_orderkey = o_orderkey
+                  AND o_custkey = c_custkey
+                  AND c_nationkey = n1.n_nationkey
+                  AND n1.n_regionkey = r_regionkey
+                  AND r_name = 'AMERICA'
+                  AND s_nationkey = n2.n_nationkey
+                  AND o_orderdate >= 9131
+                  AND o_orderdate <= 9861
+                  AND p_type = 'ECONOMY ANODIZED STEEL'
+            ) AS all_nations
+            GROUP BY o_year
+            ORDER BY o_year ASC
+        ",
+    },
+    SqlQuerySpec {
         id: "Q9",
         heavy_cpu_join_or_agg: true,
         sql: "
@@ -414,6 +477,28 @@ const TPCH_QUERIES: &[SqlQuerySpec] = &[
         ",
     },
     SqlQuerySpec {
+        id: "Q11",
+        heavy_cpu_join_or_agg: true,
+        sql: "
+            SELECT
+                ps_partkey,
+                SUM(ps_supplycost * ps_availqty) AS value
+            FROM partsupp, supplier, nation
+            WHERE ps_suppkey = s_suppkey
+              AND s_nationkey = n_nationkey
+              AND n_name = 'GERMANY'
+            GROUP BY ps_partkey
+            HAVING SUM(ps_supplycost * ps_availqty) > (
+                SELECT SUM(ps_supplycost * ps_availqty) * __Q11_FRAC__
+                FROM partsupp, supplier, nation
+                WHERE ps_suppkey = s_suppkey
+                  AND s_nationkey = n_nationkey
+                  AND n_name = 'GERMANY'
+            )
+            ORDER BY value DESC, ps_partkey ASC
+        ",
+    },
+    SqlQuerySpec {
         id: "Q12",
         heavy_cpu_join_or_agg: false,
         sql: "
@@ -439,6 +524,27 @@ const TPCH_QUERIES: &[SqlQuerySpec] = &[
         ",
     },
     SqlQuerySpec {
+        id: "Q13",
+        heavy_cpu_join_or_agg: true,
+        sql: "
+            SELECT
+                c_count,
+                COUNT(*) AS custdist
+            FROM (
+                SELECT
+                    c_custkey,
+                    COUNT(o_orderkey) AS c_count
+                FROM customer
+                LEFT OUTER JOIN orders
+                    ON c_custkey = o_custkey
+                   AND o_comment NOT LIKE '%special%requests%'
+                GROUP BY c_custkey
+            ) AS c_orders
+            GROUP BY c_count
+            ORDER BY custdist DESC, c_count DESC
+        ",
+    },
+    SqlQuerySpec {
         id: "Q14",
         heavy_cpu_join_or_agg: false,
         sql: "
@@ -452,6 +558,74 @@ const TPCH_QUERIES: &[SqlQuerySpec] = &[
             WHERE l_partkey = p_partkey
               AND l_shipdate >= 9374
               AND l_shipdate < 9404
+        ",
+    },
+    SqlQuerySpec {
+        id: "Q15",
+        heavy_cpu_join_or_agg: true,
+        sql: "
+            WITH revenue0 AS (
+                SELECT
+                    l_suppkey AS supplier_no,
+                    ROUND(SUM(l_extendedprice * (1.0 - l_discount)), 2) AS total_revenue
+                FROM lineitem
+                WHERE l_shipdate >= 9496
+                  AND l_shipdate < 9587
+                GROUP BY l_suppkey
+            )
+            SELECT
+                s_suppkey,
+                s_name,
+                s_address,
+                s_phone,
+                total_revenue
+            FROM supplier, revenue0
+            WHERE s_suppkey = supplier_no
+              AND total_revenue = (
+                  SELECT MAX(total_revenue)
+                  FROM revenue0
+              )
+            ORDER BY s_suppkey ASC
+        ",
+    },
+    SqlQuerySpec {
+        id: "Q16",
+        heavy_cpu_join_or_agg: true,
+        sql: "
+            SELECT
+                p_brand,
+                p_type,
+                p_size,
+                COUNT(DISTINCT ps_suppkey) AS supplier_cnt
+            FROM partsupp, part
+            WHERE p_partkey = ps_partkey
+              AND p_brand <> 'Brand#45'
+              AND p_type NOT LIKE 'MEDIUM POLISHED%'
+              AND p_size IN (49, 14, 23, 45, 19, 3, 36, 9)
+              AND ps_suppkey NOT IN (
+                  SELECT s_suppkey
+                  FROM supplier
+                  WHERE s_comment LIKE '%Customer%Complaints%'
+              )
+            GROUP BY p_brand, p_type, p_size
+            ORDER BY supplier_cnt DESC, p_brand ASC, p_type ASC, p_size ASC
+        ",
+    },
+    SqlQuerySpec {
+        id: "Q17",
+        heavy_cpu_join_or_agg: true,
+        sql: "
+            SELECT
+                SUM(l_extendedprice) / 7.0 AS avg_yearly
+            FROM lineitem, part
+            WHERE p_partkey = l_partkey
+              AND p_brand = 'Brand#23'
+              AND p_container = 'MED BOX'
+              AND l_quantity < (
+                  SELECT 0.2 * AVG(l_quantity)
+                  FROM lineitem
+                  WHERE l_partkey = p_partkey
+              )
         ",
     },
     SqlQuerySpec {
@@ -511,6 +685,98 @@ const TPCH_QUERIES: &[SqlQuerySpec] = &[
                 AND l_shipmode IN ('AIR', 'REG AIR')
                 AND l_shipinstruct = 'DELIVER IN PERSON'
             )
+        ",
+    },
+    SqlQuerySpec {
+        id: "Q20",
+        heavy_cpu_join_or_agg: true,
+        sql: "
+            SELECT
+                s_name,
+                s_address
+            FROM supplier, nation
+            WHERE s_suppkey IN (
+                SELECT ps_suppkey
+                FROM partsupp
+                WHERE ps_partkey IN (
+                    SELECT p_partkey
+                    FROM part
+                    WHERE p_name LIKE 'forest%'
+                )
+                  AND ps_availqty > (
+                      SELECT 0.5 * SUM(l_quantity)
+                      FROM lineitem
+                      WHERE l_partkey = ps_partkey
+                        AND l_suppkey = ps_suppkey
+                        AND l_shipdate >= 8766
+                        AND l_shipdate < 9131
+                  )
+            )
+              AND s_nationkey = n_nationkey
+              AND n_name = 'CANADA'
+            ORDER BY s_name ASC
+        ",
+    },
+    SqlQuerySpec {
+        id: "Q21",
+        heavy_cpu_join_or_agg: true,
+        sql: "
+            SELECT
+                s_name,
+                COUNT(*) AS numwait
+            FROM supplier, lineitem l1, orders, nation
+            WHERE s_suppkey = l1.l_suppkey
+              AND o_orderkey = l1.l_orderkey
+              AND o_orderstatus = 'F'
+              AND l1.l_receiptdate > l1.l_commitdate
+              AND EXISTS (
+                  SELECT 1
+                  FROM lineitem l2
+                  WHERE l2.l_orderkey = l1.l_orderkey
+                    AND l2.l_suppkey <> l1.l_suppkey
+              )
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM lineitem l3
+                  WHERE l3.l_orderkey = l1.l_orderkey
+                    AND l3.l_suppkey <> l1.l_suppkey
+                    AND l3.l_receiptdate > l3.l_commitdate
+              )
+              AND s_nationkey = n_nationkey
+              AND n_name = 'SAUDI ARABIA'
+            GROUP BY s_name
+            ORDER BY numwait DESC, s_name ASC
+            LIMIT 100
+        ",
+    },
+    SqlQuerySpec {
+        id: "Q22",
+        heavy_cpu_join_or_agg: true,
+        sql: "
+            SELECT
+                cntrycode,
+                COUNT(*) AS numcust,
+                SUM(c_acctbal) AS totacctbal
+            FROM (
+                SELECT
+                    SUBSTRING(c_phone, 1, 2) AS cntrycode,
+                    c_acctbal
+                FROM customer
+                WHERE SUBSTRING(c_phone, 1, 2) IN ('13', '31', '23', '29', '30', '18', '17')
+                  AND c_acctbal > (
+                      SELECT AVG(c_acctbal)
+                      FROM customer
+                      WHERE c_acctbal > 0.00
+                        AND SUBSTRING(c_phone, 1, 2) IN ('13', '31', '23', '29', '30', '18', '17')
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM orders
+                      WHERE o_custkey = c_custkey
+                  )
+            ) AS custsale
+            GROUP BY cntrycode
+            ORDER BY cntrycode ASC
         ",
     },
 ];
@@ -928,8 +1194,12 @@ async fn run_suite(
         let mut per_variant_stats: Vec<(EngineVariant, QueryRunStats)> =
             Vec::with_capacity(engines.len());
 
+        let q11_frac = 0.0001 / sf.max(0.01);
+        let resolved_sql = q.sql.replace("__Q11_FRAC__", &format!("{q11_frac:.8}"));
+
         for eng in &engines {
-            let (warmup_batches, stats) = execute_query_bench(eng, q.sql, args.iters).await?;
+            let (warmup_batches, stats) =
+                execute_query_bench(eng, &resolved_sql, args.iters).await?;
             let merged = merge_non_empty_batches(&warmup_batches)?;
             if merged.num_rows() == 0 {
                 return Err(format!(

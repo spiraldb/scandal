@@ -90,15 +90,28 @@ pub enum ScandalFormat {
     Vortex,
     /// Apache Parquet (`v1` / `v2`) columnar file format.
     Parquet,
+    /// Apache Iceberg v2/v3 table partitions (`DataFileEntry` + Puffin Deletion Vectors).
+    #[cfg(feature = "iceberg")]
+    Iceberg,
+    /// Apache ORC 1-RTT columnar stripe format (`StripeFooter + IndexStreams`).
+    #[cfg(feature = "orc")]
+    Orc,
+    /// Heterogeneous multi-format table combining Vortex, Parquet, Iceberg, and/or ORC partitions.
+    Mixed,
 }
 
 impl ScandalFormat {
-    /// Default file extension (`"vortex"` or `"parquet"`).
+    /// Default file extension (`"vortex"`, `"parquet"`, `"iceberg"`, `"orc"`, or `"mixed"`).
     #[must_use]
     pub const fn extension(self) -> &'static str {
         match self {
             Self::Vortex => "vortex",
             Self::Parquet => "parquet",
+            #[cfg(feature = "iceberg")]
+            Self::Iceberg => "iceberg",
+            #[cfg(feature = "orc")]
+            Self::Orc => "orc",
+            Self::Mixed => "mixed",
         }
     }
 }
@@ -157,6 +170,21 @@ impl From<String> for ScandalObjectEntry {
     }
 }
 
+/// A single partition inside a heterogeneous [`ScandalTableProvider::try_from_mixed`] table.
+#[derive(Clone, Debug)]
+pub enum ScandalPartition {
+    /// Vortex file entry.
+    Vortex(ScandalObjectEntry),
+    /// Apache Parquet file entry.
+    Parquet(ScandalObjectEntry),
+    /// Apache Iceberg v3 partition entry (`data_file` + optional Puffin DV + `R7` manifest bounds).
+    #[cfg(feature = "iceberg")]
+    Iceberg(crate::iceberg::IcebergPartitionEntry),
+    /// Apache ORC 1-RTT stripe object entry.
+    #[cfg(feature = "orc")]
+    Orc(ScandalObjectEntry),
+}
+
 /// Backing storage specification for [`ScandalTableProvider`] and [`ScandalExec`].
 #[derive(Clone, Debug)]
 pub enum ScandalStorage {
@@ -172,6 +200,13 @@ pub enum ScandalStorage {
         /// Ordered object entries comprising the table.
         objects: Arc<[ScandalObjectEntry]>,
     },
+    /// Heterogeneous multi-format partitions on an `ObjectStore` (Vortex + Parquet + Iceberg + ORC).
+    Mixed {
+        /// Backing `ObjectStore` implementation.
+        store: Arc<dyn ObjectStore>,
+        /// Ordered heterogeneous partition entries comprising the table.
+        partitions: Arc<[ScandalPartition]>,
+    },
 }
 
 impl ScandalStorage {
@@ -181,6 +216,7 @@ impl ScandalStorage {
         match self {
             Self::LocalFiles { files } => files.len(),
             Self::ObjectStore { objects, .. } => objects.len(),
+            Self::Mixed { partitions, .. } => partitions.len(),
         }
     }
 
@@ -188,6 +224,22 @@ impl ScandalStorage {
     #[must_use]
     pub const fn is_local(&self) -> bool {
         matches!(self, Self::LocalFiles { .. })
+    }
+
+    /// Returns `true` iff any partition carries an unapplied deletion vector (e.g. Iceberg v3
+    /// Puffin DV), meaning manifest `total_rows` is an upper bound rather than an exact live count.
+    #[must_use]
+    pub fn has_deletes(&self) -> bool {
+        match self {
+            #[cfg(feature = "iceberg")]
+            Self::Mixed { partitions, .. } => partitions.iter().any(|p| {
+                matches!(
+                    p,
+                    ScandalPartition::Iceberg(entry) if entry.puffin_dv.is_some()
+                )
+            }),
+            _ => false,
+        }
     }
 }
 
@@ -300,7 +352,9 @@ impl ScandalTableConfig {
         }
         match storage {
             ScandalStorage::LocalFiles { .. } => Some(CoalesceConfig::nvme()),
-            ScandalStorage::ObjectStore { .. } => Some(CoalesceConfig::object_store()),
+            ScandalStorage::ObjectStore { .. } | ScandalStorage::Mixed { .. } => {
+                Some(CoalesceConfig::object_store())
+            }
         }
     }
 
@@ -477,6 +531,118 @@ impl ScandalTableProvider {
         Self::try_from_object_store(format, store, entries, config).await
     }
 
+    /// Opens an Apache Iceberg v3 table backed by [`IcebergPartitionEntry`](crate::IcebergPartitionEntry)
+    /// manifest entries (with `R7` 0-I/O manifest pruning and lazy Puffin Deletion Vectors).
+    #[cfg(feature = "iceberg")]
+    pub async fn try_from_iceberg_partitions(
+        store: Arc<dyn ObjectStore>,
+        entries: impl IntoIterator<Item = crate::iceberg::IcebergPartitionEntry>,
+        config: ScandalTableConfig,
+    ) -> DFResult<Self> {
+        let parts: Vec<ScandalPartition> =
+            entries.into_iter().map(ScandalPartition::Iceberg).collect();
+        let mut provider = Self::try_from_mixed(store, parts, config).await?;
+        provider.format = ScandalFormat::Iceberg;
+        Ok(provider)
+    }
+
+    /// Opens an Apache ORC table backed by 1-RTT stripe objects on `store`.
+    #[cfg(feature = "orc")]
+    pub async fn try_from_orc_object_store(
+        store: Arc<dyn ObjectStore>,
+        objects: impl IntoIterator<Item = impl Into<ScandalObjectEntry>>,
+        config: ScandalTableConfig,
+    ) -> DFResult<Self> {
+        Self::try_from_object_store(ScandalFormat::Orc, store, objects, config).await
+    }
+
+    /// Opens a heterogeneous multi-format table (`Vortex + Parquet + Iceberg + ORC`) served through
+    /// a single [`ScandalTableProvider`] and [`ScandalExec`].
+    pub async fn try_from_mixed(
+        store: Arc<dyn ObjectStore>,
+        partitions: impl IntoIterator<Item = ScandalPartition>,
+        config: ScandalTableConfig,
+    ) -> DFResult<Self> {
+        let raw_parts: Vec<ScandalPartition> = partitions.into_iter().collect();
+        if raw_parts.is_empty() {
+            return Err(DataFusionError::Plan(
+                "ScandalTableProvider::try_from_mixed requires at least one partition".to_string(),
+            ));
+        }
+
+        let resolved_futs = raw_parts.into_iter().map(|part| {
+            let st = Arc::clone(&store);
+            async move { resolve_partition_sizes(&st, part).await }
+        });
+        let resolved_parts = try_join_all(resolved_futs).await?;
+
+        let session = config
+            .vortex_session
+            .clone()
+            .unwrap_or_else(default_scandal_session);
+        let storage = ScandalStorage::Mixed {
+            store: Arc::clone(&store),
+            partitions: Arc::from(resolved_parts),
+        };
+        let coalesce = config.effective_coalesce(&storage);
+        let scheduler = Arc::new(IoScheduler::new(config.io_limits, config.build_budget()));
+        let (io_driver, reg_parts) = register_mixed_partitions(
+            &store,
+            match &storage {
+                ScandalStorage::Mixed { partitions, .. } => partitions,
+                _ => &[],
+            },
+            &scheduler,
+            coalesce,
+        );
+        let pump = SharedIoPump::new(Arc::clone(&scheduler), io_driver, config.io_pump_mode);
+
+        let inspect_futs = reg_parts.iter().enumerate().map(|(idx, reg)| {
+            let sched = Arc::clone(&scheduler);
+            let pmp = Arc::clone(&pump);
+            let sess = session.clone();
+            let reg_clone = reg.clone();
+            async move {
+                let io_scope = sched.scope();
+                let mut io_session = sched.session(&io_scope);
+                let mut io_cx = IoCx::new(&sched, &mut io_session, Some(&io_scope));
+                inspect_registered_partition(idx == 0, &reg_clone, &sess, &mut io_cx, &pmp).await
+            }
+        });
+        let inspected = try_join_all(inspect_futs).await?;
+
+        let mut resolved_schema: Option<SchemaRef> = None;
+        let mut total_rows = 0_u64;
+        for (schema_opt, rows) in inspected {
+            if resolved_schema.is_none() {
+                resolved_schema = schema_opt;
+            }
+            total_rows = total_rows.saturating_add(rows);
+        }
+        let total_bytes: u64 = reg_parts
+            .iter()
+            .filter_map(RegisteredMixedPartition::data_size)
+            .sum();
+        let schema = config
+            .arrow_schema
+            .as_ref()
+            .map(Arc::clone)
+            .or(resolved_schema)
+            .unwrap_or_else(|| Arc::new(Schema::empty()));
+
+        Ok(Self {
+            format: ScandalFormat::Mixed,
+            storage,
+            schema,
+            total_rows,
+            total_bytes,
+            file_int_bounds: Arc::new(FxHashMap::default()),
+            cached_files: None,
+            config,
+            vortex_session: session,
+        })
+    }
+
     /// File format (`Vortex` or `Parquet`).
     #[must_use]
     pub const fn format(&self) -> ScandalFormat {
@@ -634,6 +800,26 @@ impl ScandalTableProvider {
                             };
                             Ok((schema_opt, rows, cached))
                         }
+                        #[cfg(feature = "orc")]
+                        ScandalFormat::Orc => {
+                            let (raw_schema, rows) = drive_with_pump(
+                                crate::orc::inspect_orc_stripe(obj_id, file_len, &mut io_cx),
+                                &pmp,
+                            )
+                            .await
+                            .map_err(vortex_to_df_err)?;
+                            let schema_opt =
+                                (idx == 0).then(|| normalize_exposed_schema(&raw_schema));
+                            Ok((schema_opt, rows, None))
+                        }
+                        #[cfg(feature = "iceberg")]
+                        ScandalFormat::Iceberg => Err(DataFusionError::Plan(
+                            "Use ScandalTableProvider::try_from_iceberg_partitions for Iceberg"
+                                .to_string(),
+                        )),
+                        ScandalFormat::Mixed => Err(DataFusionError::Plan(
+                            "Use ScandalTableProvider::try_from_mixed for Mixed tables".to_string(),
+                        )),
                     }
                 }
             });
@@ -692,13 +878,17 @@ impl TableProvider for ScandalTableProvider {
     }
 
     fn statistics(&self) -> Option<Statistics> {
-        Some(Statistics {
+        let mut stats = Statistics {
             num_rows: Precision::Exact(usize::try_from(self.total_rows).unwrap_or(usize::MAX)),
             total_byte_size: Precision::Exact(
                 usize::try_from(self.total_bytes).unwrap_or(usize::MAX),
             ),
             column_statistics: vec![ColumnStatistics::new_unknown(); self.schema.fields().len()],
-        })
+        };
+        if self.storage.has_deletes() {
+            stats = stats.to_inexact();
+        }
+        Some(stats)
     }
 
     fn supports_filters_pushdown(
@@ -822,6 +1012,265 @@ pub(crate) fn register_storage_objects(
             }
             let io_driver: Arc<dyn HostIoDriver> = Arc::new(driver);
             Ok((io_driver, specs))
+        }
+        ScandalStorage::Mixed { store, .. } => {
+            let rt_handle = tokio::runtime::Handle::try_current().ok();
+            let driver = ObjectStoreDriver::new(Arc::clone(store), rt_handle);
+            let io_driver: Arc<dyn HostIoDriver> = Arc::new(driver);
+            Ok((io_driver, Vec::new()))
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum RegisteredMixedPartition {
+    Vortex {
+        object_id: ObjectId,
+        size: Option<u64>,
+    },
+    Parquet {
+        object_id: ObjectId,
+        size: Option<u64>,
+    },
+    #[cfg(feature = "iceberg")]
+    Iceberg {
+        entry: crate::iceberg::IcebergPartitionEntry,
+        data_object_id: ObjectId,
+        data_size: Option<u64>,
+        dv_object_id: Option<ObjectId>,
+    },
+    #[cfg(feature = "orc")]
+    Orc {
+        object_id: ObjectId,
+        size: Option<u64>,
+    },
+}
+
+impl RegisteredMixedPartition {
+    pub(crate) const fn data_size(&self) -> Option<u64> {
+        match self {
+            Self::Vortex { size, .. } | Self::Parquet { size, .. } => *size,
+            #[cfg(feature = "iceberg")]
+            Self::Iceberg { data_size, .. } => *data_size,
+            #[cfg(feature = "orc")]
+            Self::Orc { size, .. } => *size,
+        }
+    }
+}
+
+pub(crate) fn register_mixed_partitions(
+    store: &Arc<dyn ObjectStore>,
+    partitions: &[ScandalPartition],
+    scheduler: &IoScheduler,
+    coalesce: Option<CoalesceConfig>,
+) -> (Arc<dyn HostIoDriver>, Vec<RegisteredMixedPartition>) {
+    let rt_handle = tokio::runtime::Handle::try_current().ok();
+    let driver = ObjectStoreDriver::new(Arc::clone(store), rt_handle);
+    let mut out = Vec::with_capacity(partitions.len());
+
+    for part in partitions {
+        match part {
+            ScandalPartition::Vortex(entry) => {
+                let obj_id = scheduler.register(ObjectSpec::new(
+                    ObjectIdentity::named(entry.path.as_ref()),
+                    128,
+                    coalesce,
+                    entry.size,
+                ));
+                driver.register_path(obj_id, entry.path.clone());
+                out.push(RegisteredMixedPartition::Vortex {
+                    object_id: obj_id,
+                    size: entry.size,
+                });
+            }
+            ScandalPartition::Parquet(entry) => {
+                let obj_id = scheduler.register(ObjectSpec::new(
+                    ObjectIdentity::named(entry.path.as_ref()),
+                    128,
+                    coalesce,
+                    entry.size,
+                ));
+                driver.register_path(obj_id, entry.path.clone());
+                out.push(RegisteredMixedPartition::Parquet {
+                    object_id: obj_id,
+                    size: entry.size,
+                });
+            }
+            #[cfg(feature = "iceberg")]
+            ScandalPartition::Iceberg(ice) => {
+                let data_obj_id = scheduler.register(ObjectSpec::new(
+                    ObjectIdentity::named(ice.data_file.path.as_ref()),
+                    128,
+                    coalesce,
+                    ice.data_file.size,
+                ));
+                driver.register_path(data_obj_id, ice.data_file.path.clone());
+                let dv_object_id = ice.puffin_dv.as_ref().map(|dv| {
+                    let dv_id = scheduler.register(ObjectSpec::new(
+                        ObjectIdentity::named(dv.path.as_ref()),
+                        128,
+                        coalesce,
+                        dv.object_size,
+                    ));
+                    driver.register_path(dv_id, dv.path.clone());
+                    dv_id
+                });
+                out.push(RegisteredMixedPartition::Iceberg {
+                    entry: ice.clone(),
+                    data_object_id: data_obj_id,
+                    data_size: ice.data_file.size,
+                    dv_object_id,
+                });
+            }
+            #[cfg(feature = "orc")]
+            ScandalPartition::Orc(entry) => {
+                let obj_id = scheduler.register(ObjectSpec::new(
+                    ObjectIdentity::named(entry.path.as_ref()),
+                    128,
+                    coalesce,
+                    entry.size,
+                ));
+                driver.register_path(obj_id, entry.path.clone());
+                out.push(RegisteredMixedPartition::Orc {
+                    object_id: obj_id,
+                    size: entry.size,
+                });
+            }
+        }
+    }
+
+    let io_driver: Arc<dyn HostIoDriver> = Arc::new(driver);
+    (io_driver, out)
+}
+
+async fn resolve_entry_size(
+    store: &Arc<dyn ObjectStore>,
+    entry: ScandalObjectEntry,
+) -> DFResult<ScandalObjectEntry> {
+    if entry.size.is_some() {
+        return Ok(entry);
+    }
+    let meta = store
+        .head(&entry.path)
+        .await
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    Ok(ScandalObjectEntry::with_size(entry.path, meta.size))
+}
+
+async fn resolve_partition_sizes(
+    store: &Arc<dyn ObjectStore>,
+    part: ScandalPartition,
+) -> DFResult<ScandalPartition> {
+    match part {
+        ScandalPartition::Vortex(e) => Ok(ScandalPartition::Vortex(
+            resolve_entry_size(store, e).await?,
+        )),
+        ScandalPartition::Parquet(e) => Ok(ScandalPartition::Parquet(
+            resolve_entry_size(store, e).await?,
+        )),
+        #[cfg(feature = "iceberg")]
+        ScandalPartition::Iceberg(mut ice) => {
+            ice.data_file = resolve_entry_size(store, ice.data_file).await?;
+            Ok(ScandalPartition::Iceberg(ice))
+        }
+        #[cfg(feature = "orc")]
+        ScandalPartition::Orc(e) => Ok(ScandalPartition::Orc(resolve_entry_size(store, e).await?)),
+    }
+}
+
+async fn inspect_registered_partition(
+    want_schema: bool,
+    reg: &RegisteredMixedPartition,
+    session: &VortexSession,
+    io_cx: &mut IoCx<'_>,
+    pump: &Arc<SharedIoPump>,
+) -> DFResult<(Option<SchemaRef>, u64)> {
+    match reg {
+        RegisteredMixedPartition::Parquet { object_id, size } => {
+            let loader = ParquetMetadataLoader::new(*object_id, size.unwrap_or(0));
+            let meta = drive_with_pump(loader.load_footer(io_cx), pump)
+                .await
+                .map_err(vortex_to_df_err)?;
+            let rows = (0..meta.num_row_groups())
+                .map(|rg| u64::try_from(meta.row_group(rg).num_rows()).unwrap_or(0))
+                .sum();
+            let schema_opt = if want_schema {
+                let sm = ParquetSchemaMap::try_new(&meta, ArrowReaderOptions::new(), session)
+                    .map_err(vortex_to_df_err)?;
+                Some(normalize_exposed_schema(sm.arrow_schema()))
+            } else {
+                None
+            };
+            Ok((schema_opt, rows))
+        }
+        RegisteredMixedPartition::Vortex { object_id, size } => {
+            let builder = VortexPlanBuilder::new(session.clone(), *object_id);
+            let (footer, _) = drive_with_pump(builder.open_sans_io(*size, io_cx), pump)
+                .await
+                .map_err(vortex_to_df_err)?;
+            let rows = footer.layout().row_count();
+            let schema_opt = if want_schema {
+                let arrow_schema = session
+                    .arrow()
+                    .to_arrow_schema(footer.layout().dtype())
+                    .map_err(vortex_to_df_err)?;
+                Some(normalize_exposed_schema(&Arc::new(arrow_schema)))
+            } else {
+                None
+            };
+            Ok((schema_opt, rows))
+        }
+        #[cfg(feature = "iceberg")]
+        RegisteredMixedPartition::Iceberg {
+            entry,
+            data_object_id,
+            data_size,
+            ..
+        } => {
+            if !want_schema {
+                return Ok((None, entry.row_count));
+            }
+            match entry.data_format {
+                crate::iceberg::IcebergDataFormat::Parquet => {
+                    let loader =
+                        ParquetMetadataLoader::new(*data_object_id, data_size.unwrap_or(0));
+                    let meta = drive_with_pump(loader.load_footer(io_cx), pump)
+                        .await
+                        .map_err(vortex_to_df_err)?;
+                    let sm = ParquetSchemaMap::try_new(&meta, ArrowReaderOptions::new(), session)
+                        .map_err(vortex_to_df_err)?;
+                    Ok((
+                        Some(normalize_exposed_schema(sm.arrow_schema())),
+                        entry.row_count,
+                    ))
+                }
+                crate::iceberg::IcebergDataFormat::Vortex => {
+                    let builder = VortexPlanBuilder::new(session.clone(), *data_object_id);
+                    let (footer, _) =
+                        drive_with_pump(builder.open_sans_io(*data_size, io_cx), pump)
+                            .await
+                            .map_err(vortex_to_df_err)?;
+                    let arrow_schema = session
+                        .arrow()
+                        .to_arrow_schema(footer.layout().dtype())
+                        .map_err(vortex_to_df_err)?;
+                    Ok((
+                        Some(normalize_exposed_schema(&Arc::new(arrow_schema))),
+                        entry.row_count,
+                    ))
+                }
+            }
+        }
+        #[cfg(feature = "orc")]
+        RegisteredMixedPartition::Orc { object_id, size } => {
+            let (raw_schema, rows) = drive_with_pump(
+                crate::orc::inspect_orc_stripe(*object_id, *size, io_cx),
+                pump,
+            )
+            .await
+            .map_err(vortex_to_df_err)?;
+            let schema_opt = want_schema.then(|| normalize_exposed_schema(&raw_schema));
+            Ok((schema_opt, rows))
         }
     }
 }

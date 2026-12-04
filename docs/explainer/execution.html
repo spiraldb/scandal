@@ -239,12 +239,80 @@
 
     <article class="prose">
       <section class="chapter">
+        <span class="section-num">4.3 · Step-by-Step: How Nested Lists Are Actually Read</span>
+        <h2>Inside <code>NestedNode::execute</code>: Offset-Tree Chaining vs. Zero-Arrow Dremel</h2>
+        <p>
+          How does a scan engine physically turn a filtered parent <code>RowSet</code> like <code>{0, 2}</code> into nested <code>List&lt;List&lt;Int64&gt;&gt;</code> or <code>List&lt;Struct&lt;List&lt;Int64&gt;&gt;&gt;</code> batches without reading dead elements or blowing through memory? Columnar formats store nested lists in two fundamentally different ways—and <code>Plan::Nested</code> (<code>NestedNode</code>) drives each format along its optimal mechanical path while keeping parent coordinates <code>0..N_parent</code> intact:
+        </p>
+        <ul>
+          <li>
+            <strong>Vortex Offset-Tree Chaining (<code>ListPack</code>):</strong> Every nesting level stores explicit columnar <code>offsets</code> and <code>validity</code> buffers separate from child values. <code>ListPack</code> walks top-down one level at a time (<code>FetchingOffsets</code>): read Level-1 outer offsets for surviving parents <code>{0, 2}</code>, project them to Level-1 child range <code>[0..4)</code>, and <strong>immediately drop the Level-1 offsets <code>SegmentBudget</code> permit (Gate <code>S4</code>)</strong> before fetching Level-2 inner offsets or leaf payloads—so multi-level offset buffers and leaf buffers never pile up simultaneously in RAM.
+          </li>
+          <li>
+            <strong>Parquet Zero-Arrow Dremel (<code>ShreddedPack</code>):</strong> Parquet embeds Hybrid-RLE <code>rep_levels</code> and <code>def_levels</code> inside every leaf column’s data pages alongside compressed values. <code>ShreddedPack</code> first consults the Parquet <code>OffsetIndex</code> (whose <code>first_row_index</code> is recorded in top-level parent rows!) to skip pages covering only filtered-out parents with <strong>0 I/O and 0 Zstd decompression</strong>. On surviving pages, it walks RLE <code>rep</code>/<code>def</code> levels <strong>once</strong> to classify <code>NULL</code> lists, empty <code>[]</code> lists, and <code>selected_present_runs</code>, memoizes the resulting <code>(outer_shell, inner_shell)</code> in worker-local <code>ColumnCache</code> across sibling struct fields, gathers only surviving leaf values (<code>slice_present_direct</code> / <code>scatter_present_array</code>), and reconstructs <code>PrimitiveArray → inner ListArray → StructArray → outer ListArray</code> bottom-up with zero Arrow intermediates.
+          </li>
+        </ul>
+      </section>
+    </article>
+
+    <!-- INTERACTIVE LAB C: STEP-BY-STEP NESTED LIST READ WALKTHROUGH -->
+    <div class="lab-card" id="lab-nested-read">
+      <div class="lab-header">
+        <div class="lab-title">
+          <span class="lab-tag">Simulator C</span>
+          <span>Step-by-Step Nested List Read: 4 Parent Rows, Filter Keeps <code>{0, 2}</code></span>
+        </div>
+        <div style="font-size:0.78rem;color:var(--ink-muted);">
+          Step through Vortex offset-permit chaining vs. Parquet <code>OffsetIndex</code> + <code>DremelShell</code> assembly
+        </div>
+      </div>
+      <div class="lab-body">
+        <div class="controls-row">
+          <div class="control-group">
+            <span class="control-label">Format Mechanics:</span>
+            <button type="button" class="btn primary" id="nr-mode-vortex">Vortex: Offset-Tree Chaining (List&lt;List&lt;Int64&gt;&gt;)</button>
+            <button type="button" class="btn" id="nr-mode-parquet">Parquet: Zero-Arrow Dremel (List&lt;Struct&lt;List&lt;Int64&gt;&gt;&gt;)</button>
+          </div>
+          <div class="control-group">
+            <button type="button" class="btn" id="nr-play">▶ Play</button>
+            <button type="button" class="btn" id="nr-next">Step →</button>
+            <button type="button" class="btn" id="nr-reset">↺ Reset</button>
+          </div>
+        </div>
+
+        <div class="controls-row" style="border-bottom:1px solid var(--border);">
+          <div class="control-group">
+            <span class="control-label">Execution Phase:</span>
+            <button type="button" class="chip active" data-nr-step="1" id="nr-step-1">Step 1</button>
+            <button type="button" class="chip" data-nr-step="2" id="nr-step-2">Step 2</button>
+            <button type="button" class="chip" data-nr-step="3" id="nr-step-3">Step 3</button>
+            <button type="button" class="chip" data-nr-step="4" id="nr-step-4">Step 4</button>
+          </div>
+        </div>
+
+        <div class="svg-stage" id="nr-svg-wrap"></div>
+        <div class="metrics-grid" id="nr-metrics"></div>
+        <div class="status-banner ok" id="nr-banner"></div>
+      </div>
+    </div>
+
+    <article class="prose">
+      <section class="chapter">
         <div class="callout-note">
+          <strong>Fast Path Note — RLE-Direct <code>rep_levels → offsets</code> for 1-Level Lists (<code>fast_list.rs</code>):</strong>
+          When <code>max_rep_level == 1</code> (1-level <code>List&lt;T&gt;</code> such as genomics alleles or tag arrays), <code>scandal-parquet</code> bypasses general Dremel tree building altogether. <code>fast_list.rs</code> scans 1-bit Hybrid-RLE runs directly into Vortex <code>offsets</code> without ever allocating a <code>Vec&lt;u16&gt;</code> level buffer—an RLE run of 3,992 ones advances <code>cur_offset += 3,992</code> in a single instruction while bit-packed bytes locate <code>rep == 0</code> parent boundaries via <code>(!byte).trailing_zeros()</code>—and unpacks dictionary codes via register LUTs, delivering <strong>37.8× over <code>parquet-rs</code> on StatPopGen</strong> and <strong>4.18× on PolarSignals</strong>.
+        </div>
+        <div class="callout-note" style="margin-top: 1rem;">
           <strong>Design Note — Zero-Offset-I/O Arithmetic on Non-Null <code>FixedSizeList&lt;T, D&gt;</code>:</strong>
           For fixed-dimension vector columns like <code>FixedSizeList&lt;f32, 1536&gt;</code> when the parent validity bitmap has zero nulls on surviving runs, child offsets are pure arithmetic (<code>child_range = (row_start * 1536)..(row_end * 1536)</code>). Both <code>scandal-vortex</code> and <code>scandal-parquet</code> skip offset-buffer construction altogether and translate sparse parent <code>RowSet</code>s directly into byte-range reads over matching vector pages—verified in Gate <code>S5</code> at <strong>5.24× faster</strong> than eager vector decoding.
         </div>
       </section>
     </article>
+    <section class="callout-note">
+      <strong>Further Reading &amp; Related Work:</strong>
+      Leis, Boncz, Kemper &amp; Neumann (SIGMOD 2014, <em>Morsel-Driven Parallelism</em>) ·
+      Melnik et al. (VLDB 2010, <em>Dremel: Interactive Analysis of Web-Scale Datasets</em>).
+    </section>
   </main>
 
   <script src="data.js"></script>

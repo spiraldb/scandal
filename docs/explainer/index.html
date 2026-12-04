@@ -208,15 +208,18 @@
       <div class="lab-header">
         <div class="lab-title">
           <span class="lab-tag">Interactive Diagram</span>
-          <span>Engineering Economics: <code>M × N</code> Duplicated Readers vs. <code>M + N</code> Acyclic Crate Split</span>
+          <span>Engineering Economics: <code>M × N</code> (12 Stacks) vs. <code>M + N</code> + Storage-Aware Sans-IO</span>
         </div>
         <div class="control-group" id="ch1-topo-toggle">
           <button type="button" class="btn" data-topo="mxn">Status Quo: M × N (12 Stacks)</button>
-          <button type="button" class="btn primary" data-topo="mpn">Scandal: M + N (Shared Core)</button>
+          <button type="button" class="btn primary" data-topo="mpn">Scandal: M + N + Storage Physics</button>
         </div>
       </div>
       <div class="lab-body">
         <div class="controls-row">
+          <div class="control-group" id="ch1-storage-chips">
+            <span class="control-label">Storage:</span>
+          </div>
           <div class="control-group" id="ch1-format-chips">
             <span class="control-label">Format Crate:</span>
           </div>
@@ -368,6 +371,13 @@
         </div>
       </section>
     </article>
+    <section class="callout-note">
+      <strong>Further Reading &amp; Related Work:</strong>
+      Zeng et al. (VLDB 2023, <em>Empirical Evaluation of Columnar Storage Formats</em>) ·
+      Lamb et al. (SIGMOD 2024, <em>Apache DataFusion</em>) ·
+      Raasveldt &amp; Mühleisen (SIGMOD 2019, <em>DuckDB</em>) ·
+      Pedreira et al. (VLDB 2022, <em>Velox</em>).
+    </section>
   </main>
 
   <script src="data.js"></script>

@@ -335,3 +335,12 @@ All format-specific logic (Vortex, Parquet, ORC, Iceberg) lowers into this singl
   - `scandal` (slim sans-IO core, `cargo check -p scandal --no-default-features` in `0.94s` with zero format or Arrow dependencies).
   - `scandal-datafusion` depends strictly on `scandal[no-default, arrow]` + `scandal-vortex[no-default]` + `scandal-parquet[no-default]` (compiling zero `probe`, `merge`, Iceberg, or ORC code).
   - Unified **`Scan` / `Probe` (`Sorted` [`Include`/`Exclude` anti-join] & `Random` [`S3-FIFO` + `ProbeRouter`]) / `Merge`** taxonomy.
+
+## Wave 10: Full 22/22 TPC-H Double Clean Sweep, `probe_bench.rs`, and Multi-Format `scandal-datafusion`
+
+- **Full 22/22 TPC-H `SF=1.0` Double Clean Sweep on Cloud S3 (`s3_50ms`)**: Both `scandal-df-vx` (`7.45 s`, `214` GETs, `455.6 MiB`) and `scandal-df-pq` (`11.49 s`, `237` GETs, `1,121.6 MiB`) beat both steelmanned `df-parquet` (`36.81 s`, `21,380` GETs = **`100×` fewer GETs**) and upstream `vortex-datafusion` (`24.03 s`, `2,276 MiB` = **`5.0×` fewer MiB**) on **every single one of all 22 official TPC-H queries** (`5.65×` / `3.46×` geomean; `3,278` Vortex zones & `510` Parquet RGs dynamically pruned mid-join), and `scandal-df-pq(dedic)` beats `df-parquet` overall on Local NVMe (`675.3 vs 684.9 ms`).
+- **6M-Row `Probe::Random` + `S3FifoCache` + `ProbeRouter` + `Probe::Sorted Exclude` (`probe_bench.rs`)**:
+  - `99.7%` warm hit rate on Vortex (`0.78 ms` p50 on `s3_50ms` = **`69.0×` faster** than uncached despite `8.4 MiB > 6 MiB` scan bursts) and `98.6%` on Parquet (`19.6×` faster).
+  - 16-node `ProbeRouter` bounded `1.25×` capping `18%` hot-key skew strictly at `1.25×` (vs `3.64×` strict JumpHash) with `92.7%` warm hit rate & `3.75×` fewer S3 GETs vs Round-Robin.
+  - `Probe::Sorted Exclude` skipping `99.2%` of key blocks (`0` disjoint-zone key I/O).
+- **Multi-Format `scandal-datafusion`**: Real DataFusion 56 SQL over Iceberg v3 Puffin DVs (`0` delete GETs on pruned files, exact post-delete `COUNT(*)`) + ORC 1-RTT + 4-format heterogeneous tables (`Vortex + Parquet + Iceberg + ORC`) through ONE `ScandalExec`.

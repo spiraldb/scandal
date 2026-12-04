@@ -105,3 +105,25 @@ Head-to-head DataFusion 56 SQL benchmark (`crates/scandal-datafusion` + `crates/
 - **Engineering Economics**: Getting I/O scheduling/coalescing, memory-bounded prefetch, predicate/dict scheduling, dynamic join filters, nested/unnest decoding, and work-stealing truly right takes huge effort — repeating that work $M \times N$ times across every engine and format isn't worth doing.
 - **4 Columnar/Lakehouse Formats & Hosts**: `scandal-vortex`, `scandal-parquet`, `scandal-iceberg`, and `scandal-orc` cleanly depend on the slim sans-IO `scandal` core (`0.94s` `--no-default-features` check, zero format or Arrow deps), powering hosts like `scandal-datafusion` (which compiles zero `probe`/`merge`/Iceberg/ORC code), DuckDB, and Postgres host extensions (`pg_mooncake`-style Vortex segments stored inside Postgres block storage/SMGR; `scandal-postgres` serves as a brief `RowSpace::Sparse` reference footnote).
 - **Unified Taxonomy**: `Scan` / `Probe` (`Sorted` [`Include`/`Exclude`] & `Random` [`S3-FIFO` + `ProbeRouter`]) / `Merge`.
+
+---
+
+## References & Related Work
+
+- **Prammer, Zeng, Meng, McKinney, Zhang, Pavlo, Patel (CIDR 2025)** — [*Towards Functional Decomposition of Storage Formats*](https://db.cs.cmu.edu/papers/2025/p19-prammer.pdf) (Search Acceleration Layer separation from compression blocks, paralleling `Plan::Zoned` + `ZoneBounds::{Fixed, Ragged}` + stackable Evidence providers, and cloud object-store request amplification).
+- **Zeng et al. (VLDB 2023)** — *Empirical Evaluation of Columnar Storage Formats*.
+- **Lamb et al. (SIGMOD 2024)** — *Apache DataFusion*; **Raasveldt & Mühleisen (SIGMOD 2019)** — *DuckDB*; **Pedreira et al. (VLDB 2022)** — *Velox*.
+- **Abadi et al. (ICDE 2007)** — *Materialization Strategies in a Column-Oriented DBMS*.
+- **Leis, Boncz, Kemper, Neumann (SIGMOD 2014)** — *Morsel-Driven Parallelism*; **Melnik et al. (VLDB 2010)** — *Dremel*.
+- **Kuschewski et al. (SIGMOD 2023)** — *BtrBlocks*; **Afroozeh et al. (SIGMOD 2024)** — *ALP*; **Boncz et al. (VLDB 2020)** — *FSST*.
+- **Yang et al. (SOSP 2023)** — *FIFO Queues Are All You Need for Cache Eviction (S3-FIFO)*; **Lamping & Veach (2014)** — *Jump Consistent Hash*; **Mirrokni et al. (2018)** — *Consistent Hashing with Bounded Loads*.
+
+- **Storage-Physics-Aware Sans-IO ($M + N$ + Storage Backends)**: While `Formats × Engines` ($4 \times 3 = 12 \to 4 + 3 = 7$) is the core $M \times N$ duplication problem, generic `get_range()` VFS interfaces ignore storage economics. `scandal`'s sans-IO core adapts coalescing (`CoalesceConfig`), intent (`IoIntent::{Announce, Prefetch}`), cache eviction (`S3-FIFO` vs single-pass), and I/O pumping (`SharedRuntime` vs `DedicatedThread`) to the physics of whatever backend (`Cloud Object Store`, `Local NVMe`, `Postgres SMGR`, `KV/Edge Caches`) is plugged in.
+
+---
+
+## Wave 10: Full 22/22 TPC-H Double Clean Sweep, `probe_bench.rs`, and Multi-Format `scandal-datafusion`
+
+- **Full 22/22 TPC-H `SF=1.0` Double Clean Sweep on Cloud S3 (`s3_50ms`)**: Both `scandal-df-vx` (`7.45 s`, `214` GETs, `455.6 MiB`) and `scandal-df-pq` (`11.49 s`, `237` GETs, `1,121.6 MiB`) beat both steelmanned `df-parquet` (`36.81 s`, `21,380` GETs = **`100×` fewer GETs**) and upstream `vortex-datafusion` (`24.03 s`, `2,276 MiB` = **`5.0×` fewer MiB**) on **every single one of all 22 official TPC-H queries** (`5.65×` / `3.46×` geomean; `3,278` Vortex zones & `510` Parquet RGs dynamically pruned mid-join), and `scandal-df-pq(dedic)` beats `df-parquet` overall on Local NVMe (`675.3 vs 684.9 ms`).
+- **6M-Row `Probe::Random` + `S3FifoCache` + `ProbeRouter` + `Probe::Sorted Exclude` (`probe_bench.rs`)**: `99.7%` warm hit rate on Vortex (`0.78 ms` p50 on `s3_50ms` = **`69.0×` faster** than uncached despite `8.4 MiB > 6 MiB` scan bursts!), `98.6%` on Parquet (`19.6×` faster), 16-node `ProbeRouter` bounded `1.25×` capping `18%` hot-key skew strictly at `1.25×` (vs `3.64×` strict JumpHash) with `92.7%` warm hit rate & `3.75×` fewer S3 GETs vs Round-Robin, and `Probe::Sorted Exclude` skipping `99.2%` of key blocks (`0` disjoint-zone key I/O).
+- **Multi-Format `scandal-datafusion`**: Real DataFusion 56 SQL over Iceberg v3 Puffin DVs (`0` delete GETs on pruned files, exact post-delete `COUNT(*)`) + ORC 1-RTT + 4-format heterogeneous tables (`Vortex + Parquet + Iceberg + ORC`) through ONE `ScandalExec`.

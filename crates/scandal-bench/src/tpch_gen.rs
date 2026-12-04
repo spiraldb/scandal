@@ -103,11 +103,11 @@ impl SqlDatasetGen {
         vx_session: &VortexSession,
     ) -> GenResult<SqlBenchDatasets> {
         let sf_tag = if (scale_factor - 1.0).abs() < 1e-6 {
-            "tpch_sf1_v2".to_owned()
+            "tpch_sf1_v3".to_owned()
         } else if (scale_factor - 0.1).abs() < 1e-6 {
-            "tpch_sf01_v2".to_owned()
+            "tpch_sf01_v3".to_owned()
         } else {
-            format!("tpch_sf_{scale_factor:.2}_v2")
+            format!("tpch_sf_{scale_factor:.2}_v3")
         };
         let tpch_pq_dir = base_cache_dir.join(&sf_tag).join("parquet");
         let tpch_vx_dir = base_cache_dir.join(&sf_tag).join("vortex");
@@ -446,30 +446,69 @@ fn build_nation_batch() -> GenResult<RecordBatch> {
 }
 
 fn build_supplier_batch(num_suppliers: usize) -> GenResult<RecordBatch> {
+    const SUPP_COMMENTS: [&str; 6] = [
+        "carefully silent packages cajole blithely across accounts",
+        "slyly express instructions boost furiously regular requests",
+        "regular deposits haggle quietly alongside final asymptotes",
+        "blithely ironic theodolites wake quickly unusual courts",
+        "fluffy platelets detect ruthlessly along bold dependencies",
+        "even foxes sleep daringly above special pinto beans",
+    ];
     let schema = Arc::new(Schema::new(vec![
         Field::new("s_suppkey", DataType::Int64, false),
         Field::new("s_name", DataType::Utf8, false),
+        Field::new("s_address", DataType::Utf8, false),
         Field::new("s_nationkey", DataType::Int32, false),
+        Field::new("s_phone", DataType::Utf8, false),
         Field::new("s_acctbal", DataType::Float64, false),
+        Field::new("s_comment", DataType::Utf8, false),
     ]));
     let skeys = Int64Array::from_iter_values((1..=num_suppliers).map(|k| k as i64));
     let names: Vec<String> = (1..=num_suppliers)
         .map(|k| format!("Supplier#{k:09}"))
         .collect();
     let snames = StringArray::from_iter_values(names.iter().map(String::as_str));
-    let nkeys = Int32Array::from_iter_values(
-        (0..num_suppliers).map(|i| i32::try_from((i * 7 + 3) % 25).unwrap_or(0)),
-    );
+    let addrs: Vec<String> = (1..=num_suppliers)
+        .map(|k| format!("SuppAddr#{k:07} Industrial Way #{}", (k * 17) % 500))
+        .collect();
+    let saddrs = StringArray::from_iter_values(addrs.iter().map(String::as_str));
+    let nkey_vec: Vec<i32> = (0..num_suppliers)
+        .map(|i| i32::try_from((i * 7 + 3) % 25).unwrap_or(0))
+        .collect();
+    let phones: Vec<String> = (1..=num_suppliers)
+        .zip(nkey_vec.iter())
+        .map(|(k, &nk)| {
+            format!(
+                "{:02}-{:03}-{:03}-{:04}",
+                10 + nk,
+                100 + (k * 11) % 900,
+                100 + (k * 23) % 900,
+                1000 + (k * 37) % 9000
+            )
+        })
+        .collect();
+    let sphones = StringArray::from_iter_values(phones.iter().map(String::as_str));
+    let nkeys = Int32Array::from(nkey_vec);
     let bals = Float64Array::from_iter_values(
         (0..num_suppliers).map(|i| -900.0 + f64::from(i32::try_from(i % 10_900).unwrap_or(0))),
     );
+    let comments = StringArray::from_iter_values((0..num_suppliers).map(|i| {
+        if i % 200 == 42 {
+            "careful packages: Customer Complaints noted by audit"
+        } else {
+            SUPP_COMMENTS[(i * 13 + 1) % SUPP_COMMENTS.len()]
+        }
+    }));
     Ok(RecordBatch::try_new(
         schema,
         vec![
             Arc::new(skeys),
             Arc::new(snames),
+            Arc::new(saddrs),
             Arc::new(nkeys),
+            Arc::new(sphones),
             Arc::new(bals),
+            Arc::new(comments),
         ],
     )?)
 }
@@ -546,7 +585,7 @@ fn build_customer_chunk(pos: usize, end: usize) -> GenResult<RecordBatch> {
 }
 
 fn build_part_chunk(pos: usize, end: usize) -> GenResult<RecordBatch> {
-    const COLORS: [&str; 18] = [
+    const COLORS: [&str; 19] = [
         "almond",
         "antique",
         "aquamarine",
@@ -564,7 +603,15 @@ fn build_part_chunk(pos: usize, end: usize) -> GenResult<RecordBatch> {
         "coral",
         "cornflower",
         "cream",
+        "forest",
         "green",
+    ];
+    const MFGRS: [&str; 5] = [
+        "Manufacturer#1",
+        "Manufacturer#2",
+        "Manufacturer#3",
+        "Manufacturer#4",
+        "Manufacturer#5",
     ];
     const PART_TYPES: [&str; 18] = [
         "PROMO BURNISHED COPPER",
@@ -577,14 +624,14 @@ fn build_part_chunk(pos: usize, end: usize) -> GenResult<RecordBatch> {
         "SMALL POLISHED COPPER",
         "SMALL PLATED BRASS",
         "MEDIUM ANODIZED TIN",
-        "MEDIUM BRUSHED COPPER",
+        "MEDIUM POLISHED COPPER",
         "MEDIUM BURNISHED NICKEL",
         "LARGE POLISHED STEEL",
         "LARGE PLATED TIN",
         "LARGE ANODIZED COPPER",
         "ECONOMY BRUSHED BRASS",
         "ECONOMY BURNISHED TIN",
-        "ECONOMY POLISHED NICKEL",
+        "ECONOMY ANODIZED STEEL",
     ];
     const PART_CONTAINERS: [&str; 16] = [
         "SM CASE",
@@ -608,6 +655,7 @@ fn build_part_chunk(pos: usize, end: usize) -> GenResult<RecordBatch> {
     let schema = Arc::new(Schema::new(vec![
         Field::new("p_partkey", DataType::Int64, false),
         Field::new("p_name", DataType::Utf8, false),
+        Field::new("p_mfgr", DataType::Utf8, false),
         Field::new("p_brand", DataType::Utf8, false),
         Field::new("p_type", DataType::Utf8, false),
         Field::new("p_size", DataType::Int32, false),
@@ -626,8 +674,9 @@ fn build_part_chunk(pos: usize, end: usize) -> GenResult<RecordBatch> {
         .collect();
     let pnames = StringArray::from_iter_values(names.iter().map(String::as_str));
 
-    // Derive `p_brand`, `p_type`, `p_size`, and `p_container` from independent SplitMix64 bit
-    // slices so Q19's `(p_brand, p_size, p_container)` predicates are mutually independent!
+    // Derive `p_mfgr`, `p_brand`, `p_type`, `p_size`, and `p_container` from independent SplitMix64
+    // bit slices so multi-attribute predicates (`Q2`, `Q8`, `Q16`, `Q17`, `Q19`) stay uncorrelated!
+    let mut pmfgrs: Vec<&'static str> = Vec::with_capacity(len);
     let mut brands = Vec::with_capacity(len);
     let mut ptypes: Vec<&'static str> = Vec::with_capacity(len);
     let mut psizes = Vec::with_capacity(len);
@@ -635,8 +684,10 @@ fn build_part_chunk(pos: usize, end: usize) -> GenResult<RecordBatch> {
 
     for i in pos..end {
         let z = splitmix64(i as u64);
-        let b1 = ((z & 0xFF) % 5) + 1;
-        let b2 = (((z >> 8) & 0xFF) % 5) + 1;
+        let m_idx = usize::try_from((z >> 40) % 5).unwrap_or(0);
+        pmfgrs.push(MFGRS[m_idx]);
+        let b1 = m_idx + 1;
+        let b2 = usize::try_from(((z >> 8) & 0xFF) % 5).unwrap_or(0) + 1;
         brands.push(format!("Brand#{b1}{b2}"));
         let t_idx = usize::try_from((z >> 16) % (PART_TYPES.len() as u64)).unwrap_or(0);
         ptypes.push(PART_TYPES[t_idx]);
@@ -645,6 +696,7 @@ fn build_part_chunk(pos: usize, end: usize) -> GenResult<RecordBatch> {
         pcontainers.push(PART_CONTAINERS[c_idx]);
     }
 
+    let pmfgrs_arr = StringArray::from(pmfgrs);
     let pbrands = StringArray::from_iter_values(brands.iter().map(String::as_str));
     let ptypes_arr = StringArray::from(ptypes);
     let psizes_arr = Int32Array::from(psizes);
@@ -655,6 +707,7 @@ fn build_part_chunk(pos: usize, end: usize) -> GenResult<RecordBatch> {
         vec![
             Arc::new(pkeys),
             Arc::new(pnames),
+            Arc::new(pmfgrs_arr),
             Arc::new(pbrands),
             Arc::new(ptypes_arr),
             Arc::new(psizes_arr),
@@ -683,10 +736,11 @@ fn build_partsupp_chunk(
     for p in (p_pos + 1)..=p_end {
         let pk = p as i64;
         for slot in 0..4i64 {
+            let z = splitmix64(((pk as u64) << 2) | (slot as u64));
             pkeys.push(pk);
             skeys.push(suppkey_for_part(pk, slot, n_supp));
-            qtys.push(i32::try_from(((pk * 17 + slot * 31) % 9_000) + 100).unwrap_or(100));
-            let cents = ((pk * 13 + slot * 97) % 90_000) + 1_000;
+            qtys.push(i32::try_from((z % 9_899) + 100).unwrap_or(100));
+            let cents = ((z >> 16) % 99_900) + 100;
             costs.push((cents as f64) * 0.01);
         }
     }
@@ -707,6 +761,16 @@ fn build_orders_chunk(
     num_orders: usize,
     num_customers: usize,
 ) -> GenResult<RecordBatch> {
+    const ORDER_COMMENTS: [&str; 8] = [
+        "blithely special requests haggle carefully above deposits",
+        "regular packages sleep quietly beside ironic accounts",
+        "slyly express instructions cajole furiously bold foxes",
+        "carefully final theodolites wake ruthlessly pinto beans",
+        "fluffy platelets boost quickly unusual dependencies",
+        "even courts detect blithely along silent asymptotes",
+        "unusual requests nag slyly across regular packages",
+        "daringly ironic deposits haggle quietly final accounts",
+    ];
     let schema = Arc::new(Schema::new(vec![
         Field::new("o_orderkey", DataType::Int64, false),
         Field::new("o_custkey", DataType::Int64, false),
@@ -716,6 +780,7 @@ fn build_orders_chunk(
         Field::new("o_orderpriority", DataType::Utf8, false),
         Field::new("o_shippriority", DataType::Int32, false),
         Field::new("o_year", DataType::Int32, false),
+        Field::new("o_comment", DataType::Utf8, false),
     ]));
     let n_cust = num_customers as i64;
     let okeys = Int64Array::from_iter_values((pos..end).map(|i| (i as i64) * 4 + 1));
@@ -747,6 +812,9 @@ fn build_orders_chunk(
     let oyear =
         Int32Array::from_iter_values(odate_vec.iter().map(|&d| 1992 + (d - 8_035).max(0) / 365));
     let odates = Int32Array::from(odate_vec);
+    let ocomments = StringArray::from_iter_values(
+        (pos..end).map(|i| ORDER_COMMENTS[(i * 19 + 5) % ORDER_COMMENTS.len()]),
+    );
 
     Ok(RecordBatch::try_new(
         schema,
@@ -759,6 +827,7 @@ fn build_orders_chunk(
             Arc::new(oprio),
             Arc::new(sprio),
             Arc::new(oyear),
+            Arc::new(ocomments),
         ],
     )?)
 }

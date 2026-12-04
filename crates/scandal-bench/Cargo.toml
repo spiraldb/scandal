@@ -75,6 +75,10 @@ harness = false
 name = "datafusion_tpch_clickbench"
 harness = false
 
+[[bench]]
+name = "probe_bench"
+harness = false
+
 [[bin]]
 name = "r2_proxy"
 path = "src/bin/r2_proxy.rs"
