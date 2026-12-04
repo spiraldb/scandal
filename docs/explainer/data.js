@@ -54,17 +54,6 @@ window.SCANDAL_EXPLAINER_DATA = {
       planShape: "Plan::Lazy (PostScript/Footer) → Plan::Concat (Stripes) → Plan::Zoned (10K-row RowIndex)",
       superpower: "1-RTT StripeFooter + IndexStreams coalescing lowers 10,000-row RowIndex statistics into Plan::Zoned + MorselRunner, participating seamlessly in 4-format heterogeneous Plan::Concat tables.",
       headlineStat: "158.58 ms vs 212.99 ms S3 (12 vs 24 GETs) · 4-Format Plan::Concat: 2.97 ms (335.9M rows/s) NVMe"
-    },
-    {
-      id: "postgres",
-      name: "Postgres Heap (Sparse TIDs)",
-      badge: "RowSpace::Sparse",
-      color: "#dc2626",
-      rowSpace: "RowSpace::Sparse { domain_end, stride: 225 }",
-      traits: ["LeafNode", "ZoneSource", "DeleteSource"],
-      planShape: "Plan::Deleted { data: Plan::Zoned (BRIN block ranges), deletes: VisibilityMap / MVCC }",
-      superpower: "Models `(block_no * 225 + offset)` sparse TID domains natively. Enforces Invariant R8: even when VisibilityMap::all_visible == true, 0-I/O COUNT(*) is statically rejected because unused TID slots inside stride=225 are not live rows.",
-      headlineStat: "Zero silent row-count corruption (R8) · Exact TID preservation across BRIN pruning"
     }
   ],
 
@@ -88,13 +77,13 @@ window.SCANDAL_EXPLAINER_DATA = {
       pushdown: "Property-driven AggregateFn (CountStar, MinMax, SumFixedWidth) resolves 0-I/O zone aggregates when RowSpace::Dense && null_count == 0 && deletes == None."
     },
     {
-      id: "clickhouse",
-      name: "Probe & LSM Compactor",
-      badge: "Probe (Sorted & Random) · Merge",
+      id: "postgres",
+      name: "PostgreSQL Host",
+      badge: "Block-Backed & Sparse TIDs",
       color: "#0284c7",
-      adapter: "Probe::{SortedProbe, Probe, ProbeRouter} & MergeDriver",
-      ioModel: "Reuses the exact same IoScheduler, SegmentBudget, and format plans as Scan: SortedProbe gallops zones (Include semi-join / Exclude anti-join), RandomProbe pairs CoalesceConfig::point_probe() (0 prefetch) with S3FifoCache + ProbeRouter cluster affinity, and Merge emits 68% cold zones with 0 decode.",
-      pushdown: "KeyRunEncoder + ZoneGallop · S3FifoCache Pinned(Footer|ZoneMap|Bloom|DictValues) (≥90% warm hits, 0 GETs) · Stage-2 LWW payload skip (14.4× fewer bytes)."
+      adapter: "SyncPullScanner + RowSpace::Sparse / pg_mooncake-style Vortex",
+      ioModel: "Models Postgres block storage (SMGR) and sparse TID domains (RowSpace::Sparse { domain_end, stride: 225 }) cleanly: future pg_mooncake-style extensions can store Vortex segments directly inside Postgres pages while sharing the same sans-IO scheduler and visibility-map DeleteSource.",
+      pushdown: "Enforces Invariant R8 (0-I/O COUNT(*) statically rejected on Sparse domains even when VisibilityMap::all_visible == true) alongside BRIN zone pruning."
     }
   ],
 

@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Chapter 6 · Probe (Sorted &amp; Random), Merge &amp; Live Benchmarks — Scandal</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <main id="top">
+    <header class="hero">
+      <div class="eyebrow">Chapter 06 · Unified Storage Access Patterns &amp; Empirical Results</div>
+      <h1>Beyond Scans: <code>Probe</code> (<code>Sorted</code> &amp; <code>Random</code>), <code>Merge</code>, and Verified End-to-End Benchmarks</h1>
+      <p class="subtitle">
+        Once storage formats lower into <code>enum Plan</code>, <code>ZoneSource</code>, and compressed <code>LeafNode</code>s over a sans-IO
+        <code>IoScheduler</code>, table scanning is only one of <strong>three fundamental physical access patterns</strong>. Scandal serves
+        sequential <code>Scan</code>s, sorted &amp; random point <code>Probe</code>s, and $K$-way sorted <code>Merge</code>s from the exact same core.
+      </p>
+      <div class="hero-stats">
+        <div class="stat-pill">
+          <span class="num">19.0× NVMe</span>
+          <span class="lbl"><code>Probe::Sorted</code> skipping <code>99.2%</code> of 6M Lineitem zones</span>
+        </div>
+        <div class="stat-pill">
+          <span class="num">≥ 90% Warm Hits</span>
+          <span class="lbl"><code>Probe::Random</code> <code>S3-FIFO</code> + pinned dict/index tier (<code>0</code> GETs)</span>
+        </div>
+        <div class="stat-pill">
+          <span class="num">68% 0-Decode</span>
+          <span class="lbl">8-way <code>Merge</code> emitting cold SST zones via <code>PassthroughZone</code></span>
+        </div>
+        <div class="stat-pill">
+          <span class="num">17/17 + 5/5 S3</span>
+          <span class="lbl">Clean sweep across DataFusion 56 TPC-H <code>SF=1.0</code> &amp; <code>10M</code> ClickBench</span>
+        </div>
+      </div>
+    </header>
+
+    <!-- ================================================================
+         PART A: The 3 Physical Storage Access Patterns
+         ================================================================ -->
+    <section id="sec-three-patterns" class="chapter">
+      <div class="prose">
+        <span class="section-num">Part 6.1 · One Core, Three Physical Access Regimes</span>
+        <h2>Why <code>Probe::Sorted</code>, <code>Probe::Random</code>, and <code>Merge</code> Belong Beside <code>Scan</code></h2>
+        <p>
+          Analytical engines, lakehouse update pipelines, hybrid vector/point-lookup stores, and LSM compactors touch the exact same Parquet,
+          Vortex, Iceberg, and ORC files — yet they stress completely different physical bottlenecks:
+        </p>
+        <ul>
+          <li><strong><code>Probe::Sorted</code> (<code>scandal::probe::sorted</code> — Semi-Join &amp; Anti-Join):</strong> When a sorted key stream <em>K</em> probes a much larger sorted table <em>R</em> (<em>|K| ≪ |R|</em>), symmetric two-pointer merging wastes I/O touching every zone of <em>R</em>. <code>SortedProbe</code> RLE-collapses keys via <code>KeyRunEncoder</code>, <strong>exponentially gallops</strong> <code>ZoneSource</code> bounds in <em>O(|K| log(|R|/|K|))</em> (skipping <code>99.2%</code> of zones on 6M-row Lineitem), binary-searches compressed <code>ALP</code> / <code>FoR</code> / <code>FSST</code> / <code>BitPacked</code> chunks in place, and supports both <strong><code>MatchMode::Include</code></strong> (semi-join) and <strong><code>MatchMode::Exclude</code></strong> (anti-join complement keeping disjoint zones in <em>O(1)</em> with zero key decode).</li>
+          <li><strong><code>Probe::Random</code> (<code>scandal::probe::random</code> — Point &amp; Vector-Hit Lookup):</strong> Serving unsorted waves of Iceberg v3 <code>_row_id</code>s, ANN vector-search hits, or logical <code>CompositeKey</code>s flips every scan heuristic upside down: sequential read-ahead wastes bandwidth, and a cold burst of one-hit-wonder lookups flushes naive LRU caches. <code>Probe</code> disables sequential prefetch, coalesces intra-wave neighbors within <code>32 KiB</code> (<code>CoalesceConfig::point_probe()</code>), protects hot metadata and dictionaries via <strong><code>S3FifoCache</code> + <code>CacheTier::Pinned</code></strong>, scatters rows back in exact caller <code>request_idx</code> order, and pairs with <strong><code>ProbeRouter</code></strong> (Jump Consistent Hash + bounded-load spillover — the stateful cluster-affinity dual of stateless <code>Scan::splitter</code>).</li>
+          <li><strong><code>Merge</code> (<code>scandal::merge</code> — $K$-Way Sorted Compaction):</strong> When compacting <em>K</em> overlapping SST runs of comparable scale, <code>ZoneClusterPlanner</code> partitions the keyspace into disjoint cold intervals and overlapping hot clusters. Cold zones (<code>87 / 128 = 68%</code> in our 8-SST suite) stream straight through as <strong>0-decode compressed <code>PassthroughZone</code> slices</strong>, while hot clusters run an 8-way vectorized <code>SliceMerger</code> emitting 4-byte <code>MergeRecipePlan</code> instructions and skipping superseded Stage-2 payloads under <code>LastWriteWins</code> (<code>14.4×</code> fewer bytes read).</li>
+        </ul>
+
+        <div class="callout-fundamental">
+          <strong>Fundamental Pillar — Shared Format Lowering, Zero Unused Bloat:</strong>
+          Neither <code>scandal-parquet</code> nor <code>scandal-vortex</code> rewrites a separate file reader for point lookups or compaction —
+          every pattern consumes the same <code>Plan</code>, <code>ZoneSource</code>, <code>DeleteSource</code>, and <code>LeafNode::probe_sorted</code> traits.
+          At the same time, <code>probe</code> and <code>merge</code> are optional Cargo features: <code>scandal-datafusion</code> builds with
+          <code>default-features = false</code>, compiling strictly the slim <code>Scan</code> core (<code>0.94s</code> check time).
+        </div>
+      </div>
+
+      <div class="lab-card" id="lab-three-patterns">
+        <div class="lab-header">
+          <div class="lab-title">
+            <span class="lab-tag">3-Pattern Deep Dive</span>
+            <span>Interactive <code>Probe::Sorted</code>, <code>Probe::Random</code> &amp; <code>Merge</code> Explorer</span>
+          </div>
+          <div class="control-group">
+            <button id="pm-tab-sorted" class="btn primary" type="button">1. Probe::Sorted (Gallop + Anti-Join)</button>
+            <button id="pm-tab-random" class="btn" type="button">2. Probe::Random (S3-FIFO + Router)</button>
+            <button id="pm-tab-merge" class="btn" type="button">3. Merge (68% 0-Decode + LWW)</button>
+          </div>
+        </div>
+        <div class="lab-body">
+          <div class="controls-row" id="pm-subcontrols"></div>
+          <div class="svg-stage" id="pm-svg-wrap"></div>
+          <div class="metrics-grid" id="pm-metrics"></div>
+          <div id="pm-caption" class="status-banner ok"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================
+         PART B: Verified Apple M5 Max & DataFusion 56 Benchmark Explorer
+         ================================================================ -->
+    <section id="sec-benchmarks" class="chapter">
+      <div class="prose">
+        <span class="section-num">Part 6.2 · End-to-End Empirical Verification</span>
+        <h2>Verified Benchmarks: DataFusion 56 SQL (<code>17/17</code> S3 Sweep), <code>10M</code> ClickBench, Parquet &amp; Vortex</h2>
+        <p>
+          Every architectural claim across Chapters 1–6 is backed by apples-to-apples benchmarks on an <strong>Apple M5 Max</strong>
+          against steelmanned baselines: DataFusion 56's built-in <code>ParquetExec</code> (with <code>enable_page_index</code>,
+          <code>pushdown_filters</code>, <code>reorder_filters</code>, and <code>schema_force_view_types</code> all enabled), upstream
+          <code>vortex-datafusion</code>, and canonical <code>parquet-rs</code> async readers — tested on both local NVMe and an in-process
+          BDP-primed <code>50 ms</code> TTFB, <code>100 MiB/s</code> object store.
+        </p>
+      </div>
+
+      <div class="lab-card" id="lab-benches">
+        <div class="lab-header">
+          <div class="lab-title">
+            <span class="lab-tag">Verified Apple M5 Max</span>
+            <span>6-Suite Interactive Benchmark Explorer (<code>30</code> Workloads)</span>
+          </div>
+          <div class="control-group">
+            <button id="bm-env-s3" class="btn primary" type="button">Cloud S3 50ms + GET Count</button>
+            <button id="bm-env-nvme" class="btn" type="button">NVMe Wall Time (ms)</button>
+          </div>
+        </div>
+        <div class="lab-body">
+          <div class="controls-row" id="bm-suite-tabs"></div>
+          <div id="bm-subtitle" style="font-size:0.83rem;color:var(--ink-muted);margin-bottom:0.85rem;"></div>
+          <div id="bm-chart-rows"></div>
+        </div>
+      </div>
+
+      <div class="prose">
+        <div class="callout-note">
+          <strong>Design Note — Clean 8-Crate Workspace Architecture:</strong>
+          Following the <em>M + N</em> inversion to its logical conclusion, the workspace is organized as an acyclic 8-crate DAG:
+          <code>scandal</code> (slim sans-IO core with zero format or Arrow dependencies under <code>--no-default-features</code>),
+          standalone format crates (<code>scandal-vortex</code>, <code>scandal-parquet</code>, <code>scandal-iceberg</code>,
+          <code>scandal-orc</code>, plus reference <code>scandal-postgres</code>), <code>scandal-datafusion</code>, and <code>scandal-bench</code>
+          — verified across <code>118/118</code> unit &amp; E2E tests and <code>3/3</code> Loom concurrency models.
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <span><strong>vortex-scandal</strong> · Chapter 6: Probe, Merge &amp; Benchmark Results</span>
+    <span>Standalone zero-CDN explainer · Benchmark dataset in <code>docs/explainer/data.js</code></span>
+  </footer>
+
+  <script src="./data.js"></script>
+  <script src="./shell.js"></script>
+  <script>window.SCANDAL_SHELL.init(6);</script>
+  <script src="./probe-merge.js"></script>
+</body>
+</html>

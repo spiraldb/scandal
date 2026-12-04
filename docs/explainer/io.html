@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Chapter 5 · Sans-IO IoScheduler, Memory Budgets &amp; Host Embedding — Scandal</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <main id="top">
+    <header class="hero">
+      <div class="eyebrow">Chapter 05 · Sans-IO Scheduling, Memory Backpressure &amp; Host Embedding</div>
+      <h1>Why 4,103 S3 Requests Collapse Into 12 — and How One Sans-IO Core Embeds Cleanly Into Any Host Engine</h1>
+      <p class="subtitle">
+        When 16 parallel query partitions open multi-column Parquet or Vortex files independently, uncoordinated page reads
+        amplify cloud round-trips, pin megabytes of transient buffers, and contend with CPU-bound joins on shared worker pools.
+        Scandal solves all three in one synchronous <strong>sans-IO</strong> layer: <code>IoScheduler</code>, <code>SegmentBudget</code>, and <code>SharedIoPump</code>.
+      </p>
+      <div class="hero-stats">
+        <div class="stat-pill">
+          <span class="num">4,103 → 12 GETs</span>
+          <span class="lbl">DataFusion 56 TPC-H Q9 on 50 ms S3 (<code>3.33×</code> faster wall time)</span>
+        </div>
+        <div class="stat-pill">
+          <span class="num">2 MiB @ 16T</span>
+          <span class="lbl">Deadlock-free torture budget via Global Pioneer reserve (<code>R3</code>)</span>
+        </div>
+        <div class="stat-pill">
+          <span class="num">4× Detach Rule</span>
+          <span class="lbl"><code>slice_len * 4 &lt; parent_len</code> prevents coalesced buffer pinning (<code>R4</code>)</span>
+        </div>
+        <div class="stat-pill">
+          <span class="num">1.19× – 1.23×</span>
+          <span class="lbl"><code>DedicatedThread</code> NVMe speedup under 16T CPU saturation</span>
+        </div>
+      </div>
+    </header>
+
+    <!-- ================================================================
+         PART A: The TPC-H Q9 Shock & Sans-IO IoScheduler + SegmentBudget
+         ================================================================ -->
+    <section id="sec-scheduler" class="chapter">
+      <div class="prose">
+        <span class="section-num">Part 5.1 · From Per-Partition Chaos to Shared Byte Scheduling</span>
+        <h2>The TPC-H Q9 Shock: Why 16 Partitions Firing Independent Range Reads Hit a Wall</h2>
+        <p>
+          Suppose you run <strong>TPC-H Q9</strong> — a 6-table join across <code>lineitem</code>, <code>part</code>, <code>partsupp</code>,
+          <code>orders</code>, <code>supplier</code>, and <code>nation</code> filtered by <code>p_name LIKE '%green%'</code> — across 16 partitions in DataFusion
+          over cloud object storage (<code>50 ms</code> TTFB). Even with Row Group pruning and PageIndex enabled, 16 independent partition streams
+          requesting narrow page ranges column-by-column fire <strong><code>4,103</code> separate S3 GETs (<code>2,393.9 ms</code>)</strong>.
+          On <strong>TPC-H Q19</strong> (three disjunctive <code>OR</code> branches over <code>part ⋈ lineitem</code>), independent page fetches fire
+          <strong><code>3,861</code> S3 GETs (<code>2,383.6 ms</code>)</strong>.
+        </p>
+        <p>
+          Getting byte coalescing, deduplication, memory backpressure, and speculative read-ahead right across concurrent partitions is hard enough
+          that rebuilding it inside every <em>(engine, format)</em> pair rarely happens completely. Scandal centralizes all byte movement behind a
+          synchronous, zero-syscall <code>IoScheduler</code> shared by every format crate and every partition:
+        </p>
+        <ul>
+          <li><strong>Passive <code>IoIntent::Announce</code> + Bidirectional Coalescing:</strong> Before polling an individual column leaf, a <code>Struct</code> or Row Group announces all projected sibling byte ranges up-front (<code>EntryState::Held</code>). When the first column demands bytes, the coalescer sweeps left and right up to <code>CoalesceConfig::distance</code> (<code>1 MiB</code> on S3, <code>128 KiB</code> on NVMe), merging dozens of column reads into <strong>1 aligned GET</strong> — and crucially <em>continuing past</em> an oversized unprojected column gap rather than aborting the scan early.</li>
+          <li><strong>Three Priority Rings &amp; Global Pioneer Reserve (Invariant R3):</strong> Requests enter <code>Pioneer</code> (footer/scout discovery and the single lowest-<code>(row_start, depth)</code> active morsel), <code>Demand</code> (active column decode), or <code>Prefetch</code> (speculative lookahead, gated off whenever <code>SegmentBudget</code> exceeds <code>75%</code>). Even under a tight <code>2 MiB</code> cap across 16 workers, the single Global Pioneer always acquires permits so followers can never deadlock waiting on memory held by an incomplete morsel.</li>
+          <li><strong>Detach-on-Retain (Invariant R4):</strong> Coalescing a <code>16 MiB</code> S3 read is only safe if caching a small <code>1 MiB</code> dictionary page inside that read does not pin the entire <code>16 MiB</code> buffer in RAM. Whenever <code>slice_len * 4 &lt; parent_len</code>, <code>scandal::io</code> copies the retained slice into a compact standalone buffer so the <code>16 MiB</code> parent permit returns to <code>SegmentBudget</code> immediately.</li>
+        </ul>
+
+        <div class="callout-fundamental">
+          <strong>Fundamental Pillar — Pure Sans-IO State Machines:</strong>
+          Inside <code>scandal</code> core and all four format crates (<code>scandal-vortex</code>, <code>scandal-parquet</code>,
+          <code>scandal-iceberg</code>, <code>scandal-orc</code>), async <code>BoxFuture</code>s are pure state-machine sugar. There are
+          <strong>zero</strong> syscalls, runtime spawns, blocking locks across waits, or <code>Instant::now()</code> calls (time enters explicitly
+          as <code>now_ns: u64</code>). The host calls <code>scheduler.take_reads()</code>, executes I/O however it pleases, and feeds buffers back via <code>complete()</code>.
+        </div>
+      </div>
+
+      <div class="lab-card" id="lab-io-scheduler">
+        <div class="lab-header">
+          <div class="lab-title">
+            <span class="lab-tag">Interactive I/O Lab</span>
+            <span>Sans-IO <code>IoScheduler</code> &amp; <code>SegmentBudget</code> Explorer</span>
+          </div>
+          <div class="control-group" id="io-scenario-tabs">
+            <button data-scn="coalesce" class="btn primary" type="button">1. Announce &amp; Coalesce</button>
+            <button data-scn="pioneer" class="btn" type="button">2. Pioneer 2 MiB Budget (R3)</button>
+            <button data-scn="detach" class="btn" type="button">3. Detach-on-Retain (R4)</button>
+          </div>
+        </div>
+        <div class="lab-body">
+          <div class="controls-row">
+            <div class="control-group">
+              <span class="control-label">Storage Profile:</span>
+              <button id="io-prof-s3" class="btn primary" type="button">Cloud S3 (50 ms TTFB · 1 MiB gap)</button>
+              <button id="io-prof-nvme" class="btn" type="button">Local NVMe (0.05 ms · 128 KiB gap)</button>
+            </div>
+            <div class="control-group" id="io-dynamic-ctrl" style="flex:1;min-width:260px;"></div>
+          </div>
+
+          <div class="svg-stage" id="io-sched-svg"></div>
+          <div class="metrics-grid" id="io-sched-metrics"></div>
+          <div id="io-sched-banner" class="status-banner ok"></div>
+        </div>
+      </div>
+
+      <div class="prose">
+        <div class="callout-note">
+          <strong>Design Note — Single-Alloc <code>ReadBatch</code> &amp; Initiator-Abort <code>FlightTable</code>:</strong>
+          On ultra-wide 1,000-column tables, waking 1,000 individual column futures on one coalesced S3 completion would burn milliseconds in
+          per-entry channel allocations. <code>ReadBatch</code> packs the entire morsel's read set into a single allocation for <em>O(1)</em> completion wake.
+          Meanwhile, <code>FlightTable</code> refcounts waiters across deduplicated byte ranges with an explicit <code>FlightState</code> state machine:
+          if Partition 0 drops early on <code>LIMIT 100</code>, Partition 3 waiting on the same in-flight S3 read transitions cleanly without hanging.
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================
+         PART B: Host Engine Embedding & CPU Contention (SharedIoPump)
+         ================================================================ -->
+    <section id="sec-embedding" class="chapter">
+      <div class="prose">
+        <span class="section-num">Part 5.2 · Host Embedding &amp; Runtime Contention</span>
+        <h2>One Scan Core, Two Execution Models — and When Tokio Starves Your I/O</h2>
+        <p>
+          Query engines disagree fundamentally on threading. <strong>DataFusion</strong> polls <code>P = 16</code> asynchronous
+          <code>SendableRecordBatchStream</code> partitions on a shared Tokio work-stealing pool; <strong>DuckDB and Velox</strong> drive
+          caller-owned pipeline threads synchronously without an async runtime; <strong>PostgreSQL</strong> extensions run inside backend processes.
+        </p>
+        <p>
+          Because Scandal's core is sans-IO, thin host adapters bridge each execution model without duplicating scan logic:
+        </p>
+        <ul>
+          <li><strong><code>ScandalExec</code> + <code>SharedIoPump</code> (DataFusion 56):</strong> All 16 DataFusion partitions share <strong>one</strong> <code>Arc&lt;Scan&gt;</code> (enabling lock-free bisect-on-steal across partitions), <strong>one</strong> <code>Arc&lt;SegmentBudget&gt;</code>, and <strong>one</strong> <code>Arc&lt;IoScheduler&gt;</code> pumped either on the caller's Tokio pool (<code>IoPumpMode::SharedRuntime</code>) or on a dedicated OS thread (<code>IoPumpMode::DedicatedThread</code>).</li>
+          <li><strong><code>SyncPullScanner</code> (DuckDB / Velox Style):</strong> Worker threads call <code>next_batch()</code> synchronously over <code>HostIoDriver::execute_read_sync</code> (<code>pread</code>), adding just <code>+5.0%</code> (<code>+121 ps/row</code>) adapter overhead across 6 million Parquet rows with zero Tokio tasks.</li>
+        </ul>
+        <p>
+          Testing both <code>SharedRuntime</code> and <code>DedicatedThread</code> across all 17 TPC-H &amp; ClickBench SQL queries — including a
+          <code>10,000,000</code>-row ClickBench scale study — revealed a nuanced, empirically grounded rule for when a dedicated I/O thread matters:
+        </p>
+      </div>
+
+      <div class="lab-card" id="lab-host-pump">
+        <div class="lab-header">
+          <div class="lab-title">
+            <span class="lab-tag">Empirical Contention Study</span>
+            <span><code>SharedRuntime</code> vs <code>DedicatedThread</code> Across 16 DataFusion Partitions</span>
+          </div>
+          <div class="control-group" id="pump-workload-tabs">
+            <button data-wk="cb_q23_10m" class="btn primary" type="button">10M CB-Q23 (String + Zstd + Agg)</button>
+            <button data-wk="tpch_q7_q10" class="btn" type="button">TPC-H Q7 &amp; Q10 (Multi-Join)</button>
+            <button data-wk="cb_q29_10m" class="btn" type="button">10M CB-Q29 (Pure HashAgg CPU)</button>
+            <button data-wk="tpch_q9_s3" class="btn" type="button">S3 50ms Q9 (Announce Collapse)</button>
+          </div>
+        </div>
+        <div class="lab-body">
+          <div class="svg-stage" id="pump-svg-wrap"></div>
+          <div class="metrics-grid" id="pump-metrics"></div>
+          <div id="pump-insight" class="status-banner ok"></div>
+        </div>
+      </div>
+
+      <div class="prose">
+        <div class="callout-fundamental">
+          <strong>Key Empirical Takeaway — Two Complementary Defenses Against I/O Starvation:</strong>
+          On <strong>local NVMe</strong>, when all 16 Tokio worker threads are 85–90% saturated with multi-column Zstd decompression, substring matching,
+          and hash joins (<code>10M</code> <code>CB-Q20</code>/<code>CB-Q23</code>, <code>Q7</code>, <code>Q10</code>), <code>DedicatedThread</code> delivers a clean
+          <strong><code>1.19×–1.23×</code> end-to-end speedup</strong> (and <code>1.34×–3.20×</code> tail protection under oversubscription). On
+          <strong>50 ms Cloud S3</strong>, passive <code>IoIntent::Announce</code> wave-collapses thousands of page reads into just <code>1–18</code>
+          coalesced GETs per query — eliminating Tokio wakeup contention before it can even start.
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <span><strong>vortex-scandal</strong> · Chapter 5: Sans-IO Scheduling &amp; Host Embedding</span>
+    <span>Standalone zero-CDN explainer · Verified on Apple M5 Max</span>
+  </footer>
+
+  <script src="./data.js"></script>
+  <script src="./shell.js"></script>
+  <script>window.SCANDAL_SHELL.init(5);</script>
+  <script src="./io.js"></script>
+</body>
+</html>

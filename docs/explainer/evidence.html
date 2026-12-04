@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Chapter 3: Evidence, Zone Pruning &amp; Late Materialization — Scandal</title>
+  <link rel="stylesheet" href="styles.css">
+  <style>
+    .topnav {
+      display: flex;
+      align-items: center;
+      gap: 0.3rem;
+      flex-wrap: wrap;
+    }
+    .topnav a {
+      font-size: 0.78rem;
+      color: var(--ink-muted);
+      text-decoration: none;
+      padding: 0.28rem 0.58rem;
+      border-radius: 999px;
+      transition: background 0.15s, color 0.15s;
+    }
+    .topnav a:hover {
+      background: var(--bg-subtle);
+      color: var(--ink);
+    }
+    .topnav a.active {
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-weight: 700;
+    }
+    .theme-toggle {
+      font-family: var(--font-sans);
+      font-size: 0.78rem;
+      font-weight: 600;
+      padding: 0.34rem 0.72rem;
+      border-radius: 999px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-elevated);
+      color: var(--ink);
+      cursor: pointer;
+    }
+    .conjunct-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+      gap: 0.65rem;
+      margin: 0.85rem 0;
+    }
+    .conjunct-card {
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.65rem 0.8rem;
+      font-size: 0.8rem;
+    }
+    .conjunct-card .cj-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.4rem;
+      margin-bottom: 0.3rem;
+      font-family: var(--font-mono);
+      font-weight: 700;
+      font-size: 0.76rem;
+    }
+    .cj-badge {
+      padding: 0.12rem 0.45rem;
+      border-radius: 999px;
+      font-size: 0.68rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .cj-badge.falsified {
+      background: var(--rose-soft);
+      color: var(--rose);
+    }
+    .cj-badge.satisfied {
+      background: var(--teal-soft);
+      color: var(--teal);
+    }
+    .cj-badge.dict {
+      background: var(--violet-soft);
+      color: var(--violet);
+    }
+    .cj-badge.residual {
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+    .zone-legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.9rem;
+      font-size: 0.75rem;
+      color: var(--ink-muted);
+      margin-top: 0.35rem;
+      font-family: var(--font-mono);
+    }
+    .cell-bit.satisfied {
+      background: var(--teal);
+      border-color: var(--teal);
+    }
+    @media (max-width: 820px) {
+      .topnav { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header class="hero">
+      <div class="eyebrow">Chapter 3 of 6 · Pruning &amp; Late Materialization</div>
+      <h1>Evidence Providers, Zone Pruning &amp; Late Materialization</h1>
+      <p class="subtitle">
+        Starting from familiar Parquet Row Group <code>min</code>/<code>max</code> checks, how a scan engine unifies six layers of metadata and runtime join filters around two-sided proof—skipping dead bytes <em>and</em> dropping redundant filter evaluations before payload columns ever touch memory.
+      </p>
+    </header>
+
+    <article class="prose">
+      <section class="chapter" style="margin-top: 0;">
+        <span class="section-num">3.1 · From Row Group Min/Max to Layered Evidence</span>
+        <h2>Why One Pruning Hook Isn’t Enough</h2>
+        <p>
+          If you have worked on Parquet scans in DataFusion or DuckDB, the first line of defense is second nature: before reading a 122,880-row Row Group for <code>WHERE l_shipdate &lt; DATE '1994-01-01'</code>, inspect the footer’s column chunk statistics. If <code>min(l_shipdate) == '1994-02-03'</code>, no row in that Row Group can possibly match, and the reader skips megabytes of compressed pages with zero data I/O.
+        </p>
+        <p>
+          Where scan engineering becomes genuinely expensive is everything that comes <em>after</em> that first check. Modern columnar and lakehouse formats expose a whole cascade of progressively sharper clues—some stored in manifests, some in lazy sidecar indexes, some inside dictionary pages, and some arriving mid-query from a <code>HashJoin</code> build side on another thread:
+        </p>
+        <ol>
+          <li><strong>Table Manifests &amp; Footers:</strong> Iceberg manifest partition/column bounds and file-level Parquet/Vortex/ORC statistics eliminate whole files before opening them.</li>
+          <li><strong>Row Group &amp; Zone Maps (<code>ZoneSource</code>):</strong> 8,192-row Vortex zones, 10,000-row ORC row indexes, and Parquet Row Group stats prune coarse row spans.</li>
+          <li><strong>Split-Block Bloom Filters:</strong> Point and <code>IN (...)</code> lookups on high-cardinality keys (like an order ID or trace UUID whose <code>[min, max]</code> spans every Row Group) eliminate 99% of Row Groups in a single small header read.</li>
+          <li><strong>Page Indexes (<code>ColumnIndex</code> / <code>OffsetIndex</code>):</strong> Narrow surviving Parquet Row Groups down to exact byte-range slices for matching pages only.</li>
+          <li><strong>Dictionary Values (<code>Plan::Dict</code>):</strong> Evaluate string or categorical predicates once against 400 unique dictionary entries—turning a regex or <code>LIKE '%google%'</code> check into a tiny integer code bitset before touching millions of RLE codes.</li>
+          <li><strong>Mid-Scan Runtime <code>DynamicFilter</code>s:</strong> As a host engine’s <code>HashJoinExec</code> finishes building its hash table, tightened <code>[min, max]</code> bounds and L1-resident Bloom filters arrive lock-free mid-scan.</li>
+        </ol>
+        <p>
+          Building and maintaining all six of those stages independently inside every <code>(engine, format)</code> reader is a textbook example of duplicated engineering effort. Instead, <code>scandal</code> compiles predicates once into a format-agnostic <code>Blueprint</code> and feeds them through a single monotone state machine called <code>Evidence</code>.
+        </p>
+
+        <div class="callout-fundamental">
+          <strong>Fundamental Pillar — Two-Sided Proof (<code>falsify</code> AND <code>satisfy</code>):</strong>
+          Most pruning engines only ask one question of zone statistics: <em>“Can I prove <strong>zero</strong> rows match?”</em> (<code>falsify</code>). <code>scandal</code> compiles every conjunct into a symmetric pair of expressions:
+          <ul style="margin: 0.5rem 0 0.2rem; padding-left: 1.25rem;">
+            <li><strong><code>Falsify</code> (0 rows match):</strong> e.g. <code>zone.min &gt; 100</code> for <code>x &lt;= 100</code>. Drop the entire zone or page immediately with <strong>0 leaf I/O</strong>.</li>
+            <li><strong><code>Satisfy</code> (100% of rows match):</strong> e.g. <code>zone.max &lt;= 100 AND zone.null_count == 0</code> for <code>x &lt;= 100</code>. Mark this conjunct <strong>permanently satisfied</strong> on the morsel’s <code>Evidence</code> bitmask—so the worker <strong>never reads, decompresses, or evaluates column <code>x</code></strong> on that zone!</li>
+          </ul>
+          On range scans like TPC-H Q1 (<code>l_shipdate &lt;= '1998-09-02'</code>, where 47 of 49 Row Groups fall completely below the cutoff), two-sided proof skips reading the filter column itself on 96% of the file.
+        </div>
+      </section>
+    </article>
+
+    <!-- INTERACTIVE EVIDENCE & LATE-MATERIALIZATION WATERFALL LAB -->
+    <div class="lab-card" id="lab-evidence">
+      <div class="lab-header">
+        <div class="lab-title">
+          <span class="lab-tag">Interactive Lab</span>
+          <span>6-Layer Evidence Waterfall, Two-Sided Proof &amp; Late Materialization</span>
+        </div>
+        <div style="font-size:0.78rem;color:var(--ink-muted);">
+          Pick a SQL workload and slide selectivity to trace rows, conjunct states, and bytes read
+        </div>
+      </div>
+      <div class="lab-body">
+        <div class="controls-row">
+          <div class="control-group">
+            <span class="control-label">Workload:</span>
+            <div id="ev-query-chips" style="display:flex;gap:0.35rem;flex-wrap:wrap;"></div>
+          </div>
+          <div class="control-group">
+            <span class="control-label">Selectivity:</span>
+            <input type="range" id="ev-sel-slider" min="0" max="1000" value="320" style="width:155px;">
+            <code id="ev-sel-label" style="min-width:56px;text-align:right;">1.9%</code>
+          </div>
+          <div class="control-group">
+            <button type="button" class="btn primary" id="ev-satisfy-btn">✓ Two-Sided Satisfy: ON</button>
+            <button type="button" class="btn subtle-active" id="ev-dyn-btn">⚡ Runtime DynamicFilter: ON</button>
+          </div>
+        </div>
+
+        <!-- Live Conjunct Status Cards -->
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.5rem;">
+          <span class="control-label">Compiled Conjuncts &amp; EWMA Execution Order (<code>score = cost_ns / (1 − sel)</code>):</span>
+          <code id="ev-rowset-badge" style="color:var(--accent);font-weight:700;">RowSet::Bitmap</code>
+        </div>
+        <div class="conjunct-grid" id="ev-conjunct-cards"></div>
+
+        <!-- 64-Zone Outcome Strip -->
+        <div style="margin:0.85rem 0 0.4rem;">
+          <span class="control-label">64 Morsel Zones (8,192 rows/zone):</span>
+          <div class="cell-strip" id="ev-zone-strip"></div>
+          <div class="zone-legend">
+            <span>▢ Dashed = Falsified (0 I/O)</span>
+            <span style="color:var(--teal);">■ Teal = Satisfied (Filter Col Skipped!)</span>
+            <span style="color:var(--accent);">■ Blue = Uncertain → Evaluated &amp; Late-Materialized</span>
+          </div>
+        </div>
+
+        <!-- SVG Waterfall -->
+        <div class="svg-stage" id="ev-svg-wrap" style="margin-top:0.9rem;"></div>
+
+        <div class="metrics-grid" id="ev-metrics"></div>
+        <div class="status-banner ok" id="ev-insight-banner"></div>
+      </div>
+    </div>
+
+    <article class="prose">
+      <section class="chapter">
+        <span class="section-num">3.2 · Adaptive RowSet &amp; Values-First Dictionary Evaluation</span>
+        <h2>Never Paying Dense Costs for Sparse (or Unfiltered) Data</h2>
+        <p>
+          Once coarse metadata pruning finishes on a morsel, the surviving candidate rows are tracked in an adaptive <code>RowSet</code> enum rather than forcing every stage through a fixed 65,536-bit mask:
+        </p>
+        <ul>
+          <li><strong><code>RowSet::Empty</code> / <code>RowSet::Range(start..end)</code> (24 bytes):</strong> Zero-allocation fast paths when a zone is completely pruned or 100% surviving.</li>
+          <li><strong><code>RowSet::Indices(Arc&lt;[u64]&gt;)</code> (&lt; 1.5% selectivity):</strong> Point and Bloom-filtered hits gather matching row positions directly without scanning thousands of all-zero bitmap words.</li>
+          <li><strong><code>RowSet::Bitmap</code> &amp; <code>RowSet::Runs</code> (mid / high selectivity):</strong> 64-bit word-level SIMD intersections for dense filters, coalescing into contiguous <code>Range&lt;u64&gt;</code> runs when page readers slice compressed streams.</li>
+          <li><strong><code>RowSet::Roaring</code> (Lakehouse Delete Vectors):</strong> Intersects Iceberg v3 Puffin 64-bit deletion vectors lazy-loaded <em>only</em> after zone pruning confirms a file actually has surviving rows.</li>
+        </ul>
+
+        <h3>Evaluating Dictionaries Before Codes, and Cheap Filters Before Expensive Ones</h3>
+        <p>
+          When multiple conjuncts remain <code>Uncertain</code> on a morsel, <code>scandal</code> avoids two classic CPU traps before touching any payload column:
+        </p>
+        <p>
+          First, when a column is lowered to <code>Plan::Dict { codes, values }</code> (verified 100% dictionary-encoded via Parquet <code>page_encoding_stats</code> or Vortex <code>DictLayout</code>), the worker fetches and evaluates the predicate against the compact <code>values</code> dictionary <em>first</em>. If zero dictionary entries match <code>url LIKE '%google%'</code>, the RLE code pages are never even fetched from disk or S3. If 3 out of 1,000 entries match, string matching collapses into a cheap <code>u32</code> code membership test over the RLE stream. Conversely, non-filtered projection dictionary columns bypass <code>DictArray</code> allocation altogether and fuse multi-page RLE codes directly into flat Arrow/Vortex arrays in a single pass.
+        </p>
+        <p>
+          Second, residual conjuncts are ordered dynamically per worker using an exponentially weighted moving average (EWMA) of observed <code>eval_ns / (1.0 - selectivity)</code>. A 1-nanosecond integer range check that eliminates 90% of rows automatically moves ahead of a UTF-8 substring search, adapting on the fly if data distribution shifts mid-file.
+        </p>
+
+        <div class="callout-note">
+          <strong>Design Note — Property-Driven Custom Host Functions (<code>ScalarFnProperties</code>):</strong>
+          Host engines often push down domain-specific expressions like <code>date_trunc('day', ts) = '2025-03-01'</code> or <code>bucket(16, user_id) = 3</code>. Rather than hardcoding every host SQL function ID into the scan engine, a host implements <code>ScalarFnProperties</code> declaring algebraic contracts—<code>is_null_strict</code>, <code>is_infallible</code> (safe on unreferenced dictionary values), <code>stat_falsify</code>, and <code>stat_satisfy</code>—allowing custom predicates to plug directly into <code>FalsifyExpr</code>, <code>SatisfyExpr</code>, and <code>Plan::Dict</code> pushdown.
+        </div>
+
+        <div class="callout-note">
+          <strong>Design Note — IEEE-754 Float <code>±0.0</code> &amp; <code>NaN</code> Soundness Guards:</strong>
+          Floating-point statistics in Parquet carry subtle edge cases: under IEEE-754 equality <code>-0.0 == +0.0</code>, so a zone recording <code>min = +0.0</code> can legitimately contain <code>-0.0</code> bit patterns; legacy writers may emit <code>ColumnOrder::UNDEFINED</code> or deprecated <code>min</code>/<code>max</code> fields; and a <code>NaN</code> bound invalidates ordered comparisons. <code>scandal</code>’s <code>CompareMode::Float</code> widens zero bounds (<code>+0.0 → -0.0</code> on lower bounds, <code>-0.0 → +0.0</code> on upper bounds) and rejects <code>NaN</code> or undefined-order stats—unlocking safe float zone pruning without requiring Parquet’s optional <code>NanCount</code>.
+        </div>
+      </section>
+    </article>
+  </main>
+
+  <script src="data.js"></script>
+  <script src="shell.js"></script>
+  <script>
+    window.SCANDAL_SHELL.init(3);
+  </script>
+  <script src="evidence.js"></script>
+</body>
+</html>
