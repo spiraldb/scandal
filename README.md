@@ -1,0 +1,78 @@
+# `scandal`
+
+**A shared, storage-physics-aware sans-IO columnar scan engine** that collapses the $M \times N$ duplication across storage formats ($M$) and query engines ($N$) into $M + N$ modular crates.
+
+Instead of repeating I/O scheduling, coalescing, memory-bounded prefetch, two-sided predicate/dictionary pruning, dynamic join filters, nested/unnest decoding, and straggler-free work-stealing for every `(format, engine)` pair, `scandal` puts those mechanics in one sans-IO core and exposes clean, dyn-compatible traits for formats and hosts.
+
+> **Interactive Architecture Explainer:** Open [`docs/explainer/index.html`](docs/explainer/index.html) directly in any browser (6 chapters, zero external CDN dependencies, works over `file://` and GitHub Pages).
+
+---
+
+## Workspace Architecture (8 Acyclic Crates)
+
+| Crate | Role |
+| :--- | :--- |
+| [`scandal`](crates/scandal) | Slim sans-IO core (`Plan`, `Evidence`, `MorselRunner`, `IoScheduler`, `SegmentBudget`, `S3FifoCache`, `Probe`, `Merge`). Compiles with `--no-default-features` in `< 1s` with zero format or Arrow dependencies. |
+| [`scandal-vortex`](crates/scandal-vortex) | Vortex format adapter (`LeafNode`, `LazyNode`, `ZoneSource`, `FieldTable`, `NestedNode`, `VortexLayoutLowerer`, `VortexSortedProbeExt`, `VortexMergeExt`). |
+| [`scandal-parquet`](crates/scandal-parquet) | Zero-Arrow Parquet adapter (direct `vortex-buffer` / `VarBinView` page decode, 1-GET RowGroup coalescing, `ShreddedPack` Dremel, `SBBF` Bloom, `S1` Variant `FieldTable`). |
+| [`scandal-iceberg`](crates/scandal-iceberg) | Apache Iceberg v3 + Puffin Roaring64 deletion vectors (`DeleteSource`, `R7` pruning before delete I/O, $O(\text{runs})$ `RoaringBitmap::next_range()`). |
+| [`scandal-orc`](crates/scandal-orc) | Apache ORC adapter (`1-RTT` coalesced `StripeFooter + IndexStreams`, 10K-row `RowIndex` pruning). |
+| [`scandal-datafusion`](crates/scandal-datafusion) | Apache DataFusion 56 `TableProvider` & `ExecutionPlan` (`SharedIoPump` `SharedRuntime` vs `DedicatedThread`, `DynamicFilter` + `DynamicBloom` pushdown, optional `iceberg`/`orc` features). |
+| [`scandal-bench`](crates/scandal-bench) | Divan microbenches, DataFusion 56 22/22 TPC-H & ClickBench SQL suite, `probe_bench`, and cross-format integration suites. |
+| [`scandal-postgres`](crates/scandal-postgres) | Minimal `RowSpace::Sparse { domain_end, stride: 225 }` reference adapter (models Postgres heap TIDs & `R8` `COUNT(*)` guard). |
+
+---
+
+## Three Storage Access Patterns
+
+1. **`Scan`** — Full/filtered/projected table scans with two-sided `Evidence` (`falsify` & `satisfy`), `Plan::Dict` values-first probing, `Frontier` bisect-on-steal (`AtomicU64` CAS), `OrderBuffer` + `SpanGuard`, and fanout-bounded `ListPack` / `ShreddedPack` nested unnesting.
+2. **`Probe` (`Sorted` & `Random`)** —
+   - `Probe::Sorted`: Asymmetric `ZoneGallop` + compressed `ALP`/`FoR`/`FSST` in-place binary search with `MatchMode::{Include, Exclude}` (semi-join & anti-join complement).
+   - `Probe::Random`: Streaming unsorted `_row_id` / composite keys with zero read-ahead (`CoalesceConfig::point_probe()`), `S3FifoCache` protecting `CacheTier::Pinned(Footer | ZoneMap | Bloom | DictValues)`, and `ProbeRouter` (Jump Consistent Hash + bounded-load spillover).
+3. **`Merge`** — Multi-way sorted LSM compaction (`SliceMerger`) with 0-decode `PassthroughZone` emission and `MergePolicy::{LastWriteWins, KeepAll, Combine}` late payload skipping.
+
+---
+
+## Headline Results (Apple M5 Max)
+
+- **Full 22/22 TPC-H `SF=1.0` Double Clean Sweep (`scandal-datafusion`)**:
+  - **Cloud S3 (`s3_50ms`)**: `scandal-df-vx` (**`7.45 s`**, **`214` GETs**, `455.6 MiB`, **`4.94×` total** vs `df-parquet` at `36.81 s` / `21,380` GETs = **`100×` fewer GETs**; **`3.22×` total / `2.99×` geomean** vs `vortex-datafusion` at `24.03 s` / `2,276 MiB` = **`5.0×` fewer MiB**; best-format `scandal` geomeans **`5.65×`** / **`3.46×`**); `scandal-df-pq` (**`11.49 s`**, **`237` GETs**, `1,121.6 MiB`) also beats both baselines on all 22/22 queries.
+  - **Local NVMe (`16` Partitions)**: `scandal-df-vx(dedic)` (**`323.63 ms` total / `11.72 ms` geomean**) beats `vortex-datafusion` (`331.87 ms` / `12.05 ms`), and `scandal-df-pq(dedic)` (**`482.36 ms` total / `17.96 ms` geomean**) beats `df-parquet` (`545.86 ms` / `21.20 ms`, **`1.18×` geomean**, `17/22` wins).
+- **10M-Row ClickBench SQL (`s3_50ms` & NVMe)**: 5/5 Cloud S3 sweep (`CB-Q1` **`58.8×`**, `CB-Q29` **`16.07×`**, `CB-Q23` `1,501 -> 17` GETs); `DedicatedThread` `SharedIoPump` delivers **`1.19×–1.23×`** NVMe speedups on CPU-saturated joins/shuffles.
+- **Standalone Format Readers**:
+  - Vortex scan: **`5.49B rows/s`** (`1.09 ms` on 6M `lineitem`).
+  - Zero-Arrow Parquet vs `parquet-rs`: **14/14 undefeated** (`12.14×–42.4×` faster on NVMe, `35.3×` fewer S3 GETs).
+- **`Probe::Random` + `S3FifoCache` + `ProbeRouter` (`probe_bench`)**:
+  - **`99.7%`** warm hit rate on Vortex (`0.50 ms` p50 on `s3_50ms` = **`107.1×`** faster than uncached) and **`98.6%`** on Parquet (`19.6×` faster) despite `8.4 MiB > 6 MiB` scan-pollution bursts; cached NVMe beats uncached on both Vortex (`8.37 vs 11.61 ms`) and Parquet (`48.04 vs 50.78 ms`).
+  - 16-node `ProbeRouter` (`1.25×` bounded load) achieves **`92.7%`** warm hit rate and **`3.75×`** fewer S3 GETs vs Round-Robin.
+
+---
+
+## Quickstart
+
+```bash
+# Run the full 8-crate workspace test suite
+cargo test --workspace
+
+# Run slim sans-IO core tests (zero format or Arrow dependencies)
+cargo test -p scandal --no-default-features
+
+# Run DataFusion 56 integration tests (including Iceberg Puffin DV + ORC + 4-format tables)
+cargo test -p scandal-datafusion --all-features
+
+# Run Loom concurrency tests (Cursor, FlightTable, Waiter)
+RUSTFLAGS="--cfg loom" cargo test -p scandal --features loom --lib loom_
+
+# Run the DataFusion 56 22/22 TPC-H & ClickBench benchmark
+cargo bench -p scandal-bench --bench datafusion_tpch_clickbench -- --sf 1.0
+```
+
+---
+
+## Documentation
+
+- [`docs/explainer/index.html`](docs/explainer/index.html) — 6-chapter interactive visual architecture explainer
+- [`docs/DESIGN.md`](docs/DESIGN.md) — Core sans-IO design & invariants (`S0`–`S9`, `R1`–`R18`)
+- [`docs/BLOG_SCAN_ENGINE_MXN.md`](docs/BLOG_SCAN_ENGINE_MXN.md) — Engineering economics & architecture essay
+- [`docs/BLOG_NOTES.md`](docs/BLOG_NOTES.md) — Wave-by-wave engineering & benchmark notes
+- [`docs/UPSTREAM_VORTEX.md`](docs/UPSTREAM_VORTEX.md) — Upstream Vortex observations & workarounds

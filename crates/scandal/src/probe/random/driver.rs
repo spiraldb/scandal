@@ -57,6 +57,14 @@ const DEFAULT_DATA_CACHE_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_PINNED_CACHE_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
+struct CachedProjStruct {
+    field_names: FieldNames,
+    field_plans: Vec<Arc<Plan>>,
+    validity_plan: Option<Arc<Plan>>,
+    is_nullable: bool,
+}
+
+#[derive(Clone, Debug)]
 struct ChunkDesc {
     local_range: Range<u64>,
     plan: Arc<Plan>,
@@ -68,6 +76,12 @@ struct ChunkDesc {
     cached_col_bounds: FxHashMap<FieldId, Vec<(Option<Scalar>, Option<Scalar>)>>,
     /// Cached in-memory delete set in chunk-local `0..chunk_rows` coordinates once resolved.
     resolved_deleted: Option<RowSet>,
+    /// Memoized projected `FieldTable` children + `FieldNames` resolved on first touch of this chunk
+    /// (`0` `RwLock` / `Arc` / `FieldNames` allocations on subsequent cached waves!).
+    cached_proj_struct: Option<CachedProjStruct>,
+    /// Memoized chunk-invariant `(ReadTarget, CacheTier)` list when every leaf in the projected chunk
+    /// has chunk-level `reads()` (no sub-range page index), bypassing `Plan` traversal on warm waves!
+    cached_chunk_reads: Option<Vec<(ReadTarget, CacheTier)>>,
 }
 
 #[derive(Clone, Debug)]
@@ -122,8 +136,9 @@ struct RowIdChunkTask {
     file_idx: usize,
     chunk_idx: usize,
     /// Sorted unique chunk-local row ordinals to decode.
-    unique_local_rows: Vec<u64>,
-    /// `(local_row_ordinal, orig_request_idx)` pairs for scattering decoded rows back to caller order.
+    unique_local_rows: RowSet,
+    /// `(local_row_ordinal, orig_request_idx)` pairs sorted by `local_row_ordinal` for $O(1)$
+    /// linear-cursor scattering back to caller order.
     req_mappings: Vec<(u64, u32)>,
 }
 
@@ -288,6 +303,14 @@ impl Probe {
     #[must_use]
     pub fn with_key_schema(mut self, key_schema: KeySchema) -> Self {
         self.key_schema = Some(key_schema);
+        self
+    }
+
+    /// Overrides the [`vortex_session::VortexSession`] used to construct `ExecutionCtx` for SIMD
+    /// array kernels (e.g. FastLanes, ALP, FSST) during `take` and canonicalization.
+    #[must_use]
+    pub fn with_session(mut self, session: vortex_session::VortexSession) -> Self {
+        self.exec_ctx = ExecutionCtx::new(session);
         self
     }
 
@@ -598,8 +621,12 @@ impl Probe {
                     let mut reqs: Vec<(IoRequest, CacheTier)> = Vec::new();
                     for m in &matches {
                         let rows = RowSet::from_sorted_unique_indices(m.unique_local_rows.clone());
-                        let chunk_plan = &self.files[m.file_idx].chunks[m.chunk_idx].plan;
-                        collect_tiered_reads(chunk_plan, &rows, &self.proj_cols, true, &mut reqs)?;
+                        self.collect_chunk_projected_reads(
+                            m.file_idx,
+                            m.chunk_idx,
+                            &rows,
+                            &mut reqs,
+                        )?;
                     }
                     let (batch_opt, target_tiers, cached) = self.submit_cached_reads(reqs);
                     self.exec = WaveExecState::FetchingKeyPayloads {
@@ -851,19 +878,13 @@ impl Probe {
                 }
                 mappings.push((local_r, req_i));
             }
-            let row_set = RowSet::from_sorted_unique_indices(unique_rows.clone());
+            let row_set = RowSet::from_sorted_unique_indices(unique_rows);
             self.stats.zones_touched += 1;
-            collect_tiered_reads(
-                &self.files[fi].chunks[ci].plan,
-                &row_set,
-                &self.proj_cols,
-                true,
-                &mut reqs,
-            )?;
+            self.collect_chunk_projected_reads(fi, ci, &row_set, &mut reqs)?;
             tasks.push(RowIdChunkTask {
                 file_idx: fi,
                 chunk_idx: ci,
-                unique_local_rows: unique_rows,
+                unique_local_rows: row_set,
                 req_mappings: mappings,
             });
             idx = end;
@@ -971,30 +992,29 @@ impl Probe {
                 .or_insert(tier);
         }
 
-        // Sort targets by `(object_id, byte_offset)` so `IoScheduler` coalesces nearby pages cleanly.
-        let mut unique: Vec<(ReadTarget, CacheTier)> = seen.into_iter().collect();
-        unique.sort_by_key(|(t, _)| {
+        let unique: Vec<(ReadTarget, CacheTier)> = seen.into_iter().collect();
+        let mut cached_entries = Vec::with_capacity(unique.len());
+        let mut misses = Vec::new();
+
+        if self.cache.is_disabled() {
+            misses = unique;
+        } else {
+            self.cache
+                .partition_batch(unique, &mut cached_entries, &mut misses);
+        }
+
+        if misses.is_empty() {
+            return (None, Vec::new(), cached_entries);
+        }
+
+        // Sort ONLY cache-miss targets by `(object_id, byte_offset)` so `IoScheduler` coalesces nearby pages!
+        misses.sort_unstable_by_key(|(t, _)| {
             let off = match t.read {
                 crate::io::ByteRead::Range { offset, .. } => offset,
                 crate::io::ByteRead::Suffix { .. } => u64::MAX,
             };
             (t.object.0, off)
         });
-
-        let mut cached_entries = Vec::new();
-        let mut misses = Vec::new();
-
-        for (target, tier) in unique {
-            if let Some(hit) = self.cache.get(&target) {
-                cached_entries.push((target, hit));
-            } else {
-                misses.push((target, tier));
-            }
-        }
-
-        if misses.is_empty() {
-            return (None, Vec::new(), cached_entries);
-        }
 
         self.stats.io_targets_fetched += misses.len() as u64;
         let mut builder = ReadBatchBuilder::with_capacity(misses.len());
@@ -1023,20 +1043,36 @@ impl Probe {
         >,
     > {
         let Some(batch) = batch_opt else {
-            return Ok(Ok(ReadBuffers::from_entries(cached_entries)));
+            return Ok(Ok(Self::build_sorted_read_buffers(cached_entries)));
         };
         match batch.poll() {
             ReadBatchStep::Ready(res) => {
                 let handles = res.map_err(|e| vortex_err!("{e}"))?;
-                for ((target, tier), handle) in targets.iter().zip(handles) {
-                    let weight = handle.len().max(1);
-                    self.cache.insert(*target, handle.clone(), weight, *tier);
-                    cached_entries.push((*target, handle));
+                if self.cache.is_disabled() {
+                    cached_entries.reserve(handles.len());
+                    for ((target, _), handle) in targets.iter().zip(handles) {
+                        cached_entries.push((*target, handle));
+                    }
+                } else {
+                    let mut to_insert = Vec::with_capacity(handles.len());
+                    cached_entries.reserve(handles.len());
+                    for ((target, tier), handle) in targets.iter().zip(handles) {
+                        let weight = handle.len().max(1);
+                        to_insert.push((*target, handle.clone(), weight, *tier));
+                        cached_entries.push((*target, handle));
+                    }
+                    self.cache.insert_batch(to_insert);
                 }
-                Ok(Ok(ReadBuffers::from_entries(cached_entries)))
+                Ok(Ok(Self::build_sorted_read_buffers(cached_entries)))
             }
             ReadBatchStep::Blocked(waiter) => Ok(Err((batch, cached_entries, waiter))),
         }
+    }
+
+    /// Builds a `ReadBuffers` table from `(ReadTarget, BufferHandle)` entries.
+    #[inline]
+    fn build_sorted_read_buffers(entries: Vec<(ReadTarget, BufferHandle)>) -> ReadBuffers {
+        ReadBuffers::from_entries(entries)
     }
 
     fn evaluate_key_tasks(
@@ -1130,13 +1166,13 @@ impl Probe {
         tasks: &[RowIdChunkTask],
         bufs: &ReadBuffers,
     ) -> VortexResult<ProbeBatch> {
-        let chunk_specs: Vec<(usize, usize, &[u64], &[(u64, u32)])> = tasks
+        let chunk_specs: Vec<(usize, usize, RowSet, &[(u64, u32)])> = tasks
             .iter()
             .map(|t| {
                 (
                     t.file_idx,
                     t.chunk_idx,
-                    t.unique_local_rows.as_slice(),
+                    t.unique_local_rows.clone(),
                     t.req_mappings.as_slice(),
                 )
             })
@@ -1150,13 +1186,13 @@ impl Probe {
         matches: &[MatchedKeyChunk],
         bufs: &ReadBuffers,
     ) -> VortexResult<ProbeBatch> {
-        let chunk_specs: Vec<(usize, usize, &[u64], &[(u64, u32)])> = matches
+        let chunk_specs: Vec<(usize, usize, RowSet, &[(u64, u32)])> = matches
             .iter()
             .map(|m| {
                 (
                     m.file_idx,
                     m.chunk_idx,
-                    m.unique_local_rows.as_slice(),
+                    RowSet::from_sorted_unique_indices(m.unique_local_rows.clone()),
                     m.req_mappings.as_slice(),
                 )
             })
@@ -1167,31 +1203,56 @@ impl Probe {
     fn decode_and_scatter(
         &mut self,
         wave_len: usize,
-        chunk_specs: &[(usize, usize, &[u64], &[(u64, u32)])],
+        chunk_specs: &[(usize, usize, RowSet, &[(u64, u32)])],
         bufs: &ReadBuffers,
     ) -> VortexResult<ProbeBatch> {
         let mut chunk_arrays: Vec<ArrayRef> = Vec::with_capacity(chunk_specs.len());
         // `(orig_request_idx, global_concat_row_idx)`
-        let mut scatter_pairs: Vec<(u32, u64)> = Vec::new();
+        let mut scatter_pairs: Vec<(u32, u64)> = Vec::with_capacity(wave_len);
         let mut found_flags = vec![false; wave_len];
         let mut concat_offset = 0_u64;
 
-        for &(fi, ci, unique_rows, mappings) in chunk_specs {
-            if unique_rows.is_empty() {
+        for (fi, ci, rows, mappings) in chunk_specs {
+            if rows.is_empty() {
                 continue;
             }
-            let rows = RowSet::from_sorted_unique_indices(unique_rows.to_vec());
-            let plan = Arc::clone(&self.files[fi].chunks[ci].plan);
             self.col_cache.clear();
-            let decoded = self.decode_projected_plan(&plan, &rows, bufs)?;
+            let decoded = self.decode_chunk_projected(*fi, *ci, rows, bufs)?;
             let decoded_len = u64::try_from(decoded.len()).unwrap_or(0);
 
-            for &(local_r, req_idx) in mappings {
-                if let Ok(pos) = unique_rows.binary_search(&local_r) {
-                    let global_pos = concat_offset + (pos as u64);
+            // Check whether `mappings` is already sorted by `local_r` (always true for `RowIds`
+            // and non-composite `Keys`): if so, advance `pos` in O(1) without binary_search!
+            let mappings_sorted = mappings.windows(2).all(|w| w[0].0 <= w[1].0);
+            if mappings_sorted {
+                let mut cur_local: Option<u64> = None;
+                let mut cur_pos: u64 = 0;
+                for &(local_r, req_idx) in *mappings {
+                    match cur_local {
+                        None => {
+                            cur_local = Some(local_r);
+                            cur_pos = 0;
+                        }
+                        Some(prev) if prev != local_r => {
+                            cur_local = Some(local_r);
+                            cur_pos += 1;
+                        }
+                        Some(_) => {}
+                    }
+                    let global_pos = concat_offset + cur_pos;
                     scatter_pairs.push((req_idx, global_pos));
                     if let Some(slot) = found_flags.get_mut(req_idx as usize) {
                         *slot = true;
+                    }
+                }
+            } else {
+                let unique_ordinals = expand_row_set_ordinals(rows);
+                for &(local_r, req_idx) in *mappings {
+                    if let Ok(pos) = unique_ordinals.binary_search(&local_r) {
+                        let global_pos = concat_offset + (pos as u64);
+                        scatter_pairs.push((req_idx, global_pos));
+                        if let Some(slot) = found_flags.get_mut(req_idx as usize) {
+                            *slot = true;
+                        }
                     }
                 }
             }
@@ -1261,6 +1322,155 @@ impl Probe {
             found: found_mask,
             wave_len,
         })
+    }
+
+    fn ensure_chunk_proj_cached(&mut self, fi: usize, ci: usize) -> VortexResult<()> {
+        if self.files[fi].chunks[ci].cached_proj_struct.is_some() {
+            return Ok(());
+        }
+        let chunk = &self.files[fi].chunks[ci];
+        if let Some(fields) = unwrap_top_struct(&chunk.plan) {
+            let projected = fields.fields(&self.proj_cols)?;
+            let mut names = Vec::with_capacity(projected.len());
+            let mut field_plans = Vec::with_capacity(projected.len());
+            let sf_opt = fields.dtype().as_struct_fields_opt();
+            for (id, child) in projected {
+                let name = sf_opt
+                    .and_then(|sf| sf.field_name(id.0).cloned())
+                    .unwrap_or_else(|| format!("c_{}", id.0).into());
+                names.push(name);
+                field_plans.push(child);
+            }
+            let validity_plan = fields.validity()?;
+            let is_nullable = fields.dtype().is_nullable();
+            let field_names: FieldNames = names.into_iter().collect();
+
+            // Check whether every projected child (and validity) has row-invariant chunk reads
+            // (i.e. single-row probe at `0` produces the exact same `ReadTarget`s as `0..chunk_rows`,
+            // which is true for Vortex `FlatLayout` blocks while `false` for multi-page Parquet chunks).
+            let chunk_rows = chunk
+                .local_range
+                .end
+                .saturating_sub(chunk.local_range.start);
+            let cached_reads = if chunk_rows > 1 {
+                let mut r_full = Vec::new();
+                let mut r_one = Vec::new();
+                let full_set = RowSet::from_range(0..chunk_rows);
+                let one_set = RowSet::from_range(0..1);
+                let last_set = RowSet::from_range((chunk_rows - 1)..chunk_rows);
+                let mut r_last = Vec::new();
+                let all = ColMask::all();
+                if let Some(ref vp) = validity_plan {
+                    collect_tiered_reads(vp, &full_set, &all, true, &mut r_full)?;
+                    collect_tiered_reads(vp, &one_set, &all, true, &mut r_one)?;
+                    collect_tiered_reads(vp, &last_set, &all, true, &mut r_last)?;
+                }
+                for fp in &field_plans {
+                    collect_tiered_reads(fp, &full_set, &all, true, &mut r_full)?;
+                    collect_tiered_reads(fp, &one_set, &all, true, &mut r_one)?;
+                    collect_tiered_reads(fp, &last_set, &all, true, &mut r_last)?;
+                }
+                let same_one = r_full.len() == r_one.len()
+                    && r_full
+                        .iter()
+                        .zip(&r_one)
+                        .all(|((a, ta), (b, tb))| a.target == b.target && ta == tb);
+                let same_last = r_full.len() == r_last.len()
+                    && r_full
+                        .iter()
+                        .zip(&r_last)
+                        .all(|((a, ta), (b, tb))| a.target == b.target && ta == tb);
+                if same_one && same_last {
+                    Some(
+                        r_full
+                            .into_iter()
+                            .filter(|(req, _)| !matches!(req.intent, crate::io::IoIntent::Prefetch))
+                            .map(|(req, tier)| (req.target, tier))
+                            .collect(),
+                    )
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let chunk_mut = &mut self.files[fi].chunks[ci];
+            chunk_mut.cached_proj_struct = Some(CachedProjStruct {
+                field_names,
+                field_plans,
+                validity_plan,
+                is_nullable,
+            });
+            chunk_mut.cached_chunk_reads = cached_reads;
+        }
+        Ok(())
+    }
+
+    fn collect_chunk_projected_reads(
+        &mut self,
+        fi: usize,
+        ci: usize,
+        rows: &RowSet,
+        out: &mut Vec<(IoRequest, CacheTier)>,
+    ) -> VortexResult<()> {
+        self.ensure_chunk_proj_cached(fi, ci)?;
+        let chunk = &self.files[fi].chunks[ci];
+        if let Some(ref targets) = chunk.cached_chunk_reads {
+            for &(target, tier) in targets {
+                out.push((
+                    IoRequest::new(
+                        crate::io::IoRequestId(0),
+                        target,
+                        crate::io::IoIntent::Fetch(Priority::Demand),
+                    ),
+                    tier,
+                ));
+            }
+            return Ok(());
+        }
+        if let Some(ref cps) = chunk.cached_proj_struct {
+            let all = ColMask::all();
+            if let Some(ref vp) = cps.validity_plan {
+                collect_tiered_reads(vp, rows, &all, true, out)?;
+            }
+            for fp in &cps.field_plans {
+                collect_tiered_reads(fp, rows, &all, true, out)?;
+            }
+            return Ok(());
+        }
+        collect_tiered_reads(&chunk.plan, rows, &self.proj_cols, true, out)
+    }
+
+    fn decode_chunk_projected(
+        &mut self,
+        fi: usize,
+        ci: usize,
+        rows: &RowSet,
+        bufs: &ReadBuffers,
+    ) -> VortexResult<ArrayRef> {
+        self.ensure_chunk_proj_cached(fi, ci)?;
+        if let Some(cps) = self.files[fi].chunks[ci].cached_proj_struct.clone() {
+            let mut cols = Vec::with_capacity(cps.field_plans.len());
+            for child in &cps.field_plans {
+                cols.push(self.decode_projected_plan(child, rows, bufs)?);
+            }
+            let len = cols
+                .first()
+                .map_or_else(|| usize::try_from(rows.len()).unwrap_or(0), ArrayRef::len);
+            let validity = if let Some(ref val_plan) = cps.validity_plan {
+                let val_arr = self.decode_projected_plan(val_plan, rows, bufs)?;
+                let bool_arr = val_arr.execute::<BoolArray>(&mut self.exec_ctx)?;
+                Validity::from(bool_arr.to_bit_buffer())
+            } else if cps.is_nullable {
+                Validity::AllValid
+            } else {
+                Validity::NonNullable
+            };
+            return Ok(StructArray::try_new(cps.field_names, cols, len, validity)?.into_array());
+        }
+        let plan = Arc::clone(&self.files[fi].chunks[ci].plan);
+        self.decode_projected_plan(&plan, rows, bufs)
     }
 
     fn decode_projected_plan(
@@ -1410,6 +1620,14 @@ impl Probe {
     }
 }
 
+fn unwrap_top_struct(plan: &Plan) -> Option<&Arc<dyn crate::plan::FieldTable>> {
+    match plan {
+        Plan::Struct { fields, .. } => Some(fields),
+        Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => unwrap_top_struct(data),
+        _ => None,
+    }
+}
+
 fn extract_plan_dtype(plan: &Plan) -> Option<&DType> {
     match plan {
         Plan::Leaf(leaf) => Some(leaf.dtype()),
@@ -1465,6 +1683,8 @@ fn flatten_plan_chunks(
                 deletes,
                 cached_col_bounds: FxHashMap::default(),
                 resolved_deleted: None,
+                cached_proj_struct: None,
+                cached_chunk_reads: None,
             });
         }
     }

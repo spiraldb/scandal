@@ -9,7 +9,9 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use async_trait::async_trait;
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::stats::Precision;
-use datafusion::common::{ColumnStatistics, DataFusionError, Result as DFResult, Statistics};
+use datafusion::common::{
+    ColumnStatistics, DataFusionError, Result as DFResult, ScalarValue, Statistics,
+};
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
 use datafusion::physical_plan::ExecutionPlan;
 use futures::StreamExt;
@@ -878,11 +880,18 @@ impl TableProvider for ScandalTableProvider {
     }
 
     fn statistics(&self) -> Option<Statistics> {
+        let rows_usize = usize::try_from(self.total_rows).unwrap_or(usize::MAX);
+        let fixed_row_width: Option<usize> =
+            self.schema.fields().iter().try_fold(0usize, |acc, f| {
+                f.data_type().primitive_width().map(|w| acc + w)
+            });
+        let total_byte_size = match fixed_row_width {
+            Some(w) => Precision::Exact(rows_usize.saturating_mul(w)),
+            None => Precision::Absent,
+        };
         let mut stats = Statistics {
-            num_rows: Precision::Exact(usize::try_from(self.total_rows).unwrap_or(usize::MAX)),
-            total_byte_size: Precision::Exact(
-                usize::try_from(self.total_bytes).unwrap_or(usize::MAX),
-            ),
+            num_rows: Precision::Exact(rows_usize),
+            total_byte_size,
             column_statistics: vec![ColumnStatistics::new_unknown(); self.schema.fields().len()],
         };
         if self.storage.has_deletes() {
@@ -1400,6 +1409,83 @@ fn normalize_exposed_schema(schema: &SchemaRef) -> SchemaRef {
         Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
     } else {
         Arc::clone(schema)
+    }
+}
+
+/// Builds DataFusion [`Statistics`] with uncompressed Arrow primitive byte widths and exact
+/// file-level integer/date `[min, max]` + `null_count = 0` bounds (matching DataFusion's
+/// `ListingTable` / `DataSourceExec` cardinality & `JoinSelection` contract).
+pub(crate) fn build_schema_statistics(
+    schema: &Schema,
+    projection: Option<&[usize]>,
+    total_rows: u64,
+    file_int_bounds: &FxHashMap<FieldId, (i64, i64)>,
+    has_deletes: bool,
+    is_inexact: bool,
+) -> Statistics {
+    let rows_usize = usize::try_from(total_rows).unwrap_or(usize::MAX);
+    let fixed_row_width: Option<usize> = schema.fields().iter().try_fold(0usize, |acc, f| {
+        f.data_type().primitive_width().map(|w| acc + w)
+    });
+    let total_byte_size = match fixed_row_width {
+        Some(w) => Precision::Exact(rows_usize.saturating_mul(w)),
+        None => Precision::Absent,
+    };
+
+    let mut col_stats = Vec::with_capacity(schema.fields().len());
+    for (slot, field) in schema.fields().iter().enumerate() {
+        let tbl_idx = projection
+            .and_then(|p| p.get(slot).copied())
+            .unwrap_or(slot);
+        if !has_deletes
+            && let Some(&(lo, hi)) = file_int_bounds.get(&FieldId(tbl_idx))
+            && let (Some(lo_sv), Some(hi_sv)) = (
+                i64_to_df_scalar(lo, field.data_type()),
+                i64_to_df_scalar(hi, field.data_type()),
+            )
+        {
+            col_stats.push(ColumnStatistics {
+                null_count: Precision::Exact(0),
+                max_value: Precision::Exact(hi_sv),
+                min_value: Precision::Exact(lo_sv),
+                sum_value: Precision::Absent,
+                distinct_count: Precision::Absent,
+                byte_size: Precision::Absent,
+            });
+        } else {
+            col_stats.push(ColumnStatistics::new_unknown());
+        }
+    }
+
+    let mut stats = Statistics {
+        num_rows: Precision::Exact(rows_usize),
+        total_byte_size,
+        column_statistics: col_stats,
+    };
+    if is_inexact {
+        stats = stats.to_inexact();
+    }
+    stats
+}
+
+fn i64_to_df_scalar(val: i64, dt: &DataType) -> Option<ScalarValue> {
+    match dt {
+        DataType::Int8 => i8::try_from(val).ok().map(|v| ScalarValue::Int8(Some(v))),
+        DataType::Int16 => i16::try_from(val).ok().map(|v| ScalarValue::Int16(Some(v))),
+        DataType::Int32 => i32::try_from(val).ok().map(|v| ScalarValue::Int32(Some(v))),
+        DataType::Date32 => i32::try_from(val)
+            .ok()
+            .map(|v| ScalarValue::Date32(Some(v))),
+        DataType::Int64 => Some(ScalarValue::Int64(Some(val))),
+        DataType::Date64 => Some(ScalarValue::Date64(Some(val))),
+        DataType::UInt8 => u8::try_from(val).ok().map(|v| ScalarValue::UInt8(Some(v))),
+        DataType::UInt16 => u16::try_from(val)
+            .ok()
+            .map(|v| ScalarValue::UInt16(Some(v))),
+        DataType::UInt32 => u32::try_from(val)
+            .ok()
+            .map(|v| ScalarValue::UInt32(Some(v))),
+        _ => None,
     }
 }
 

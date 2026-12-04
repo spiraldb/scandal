@@ -11,9 +11,8 @@ use std::task::{Context, Poll};
 use arrow_array::{ArrayRef as ArrowArrayRef, RecordBatch, RecordBatchOptions};
 use arrow_schema::{Schema, SchemaRef};
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::common::{ColumnStatistics, DataFusionError, Result as DFResult, Statistics};
+use datafusion::common::{DataFusionError, Result as DFResult, Statistics};
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr};
 use datafusion::physical_plan::execution_plan::{
@@ -34,7 +33,7 @@ use futures::future::{BoxFuture, try_join_all};
 use futures::{Stream, TryStreamExt};
 use parking_lot::RwLock;
 use rustc_hash::{FxHashMap, FxHashSet};
-use scandal::compile::{Blueprint, CompiledConjunct, PredicateExpr};
+use scandal::compile::{Blueprint, CompiledConjunct, DictPushdownEligibility, PredicateExpr};
 use scandal::host::{
     DynamicFilterSyncHook, DynamicValue, HostScanTelemetry, IoPumpMetrics, PartitionStream,
     SharedIoPump,
@@ -78,8 +77,8 @@ use crate::expr::{
 };
 use crate::provider::{
     CachedFileMetadata, CachedVortexZoneBounds, RegisteredMixedPartition, ScandalFormat,
-    ScandalStorage, ScandalTableConfig, drive_with_pump, register_mixed_partitions,
-    register_storage_objects, vortex_to_df_err,
+    ScandalStorage, ScandalTableConfig, build_schema_statistics, drive_with_pump,
+    register_mixed_partitions, register_storage_objects, vortex_to_df_err,
 };
 
 /// Combined `scandal` worker telemetry and `SharedIoPump` I/O wake-lag diagnostics for a [`ScandalExec`].
@@ -444,7 +443,7 @@ impl ScandalExec {
                     register_mixed_partitions(store, partitions, &scheduler, coalesce);
                 let pump =
                     SharedIoPump::new(Arc::clone(&scheduler), io_driver, self.config.io_pump_mode);
-                let filter_mask = union_col_masks(&blueprint.masks.filter_cols);
+                let filter_mask = eligible_dict_pushdown_cols(&blueprint.conjuncts);
                 let open_futs = reg_parts.into_iter().map(|reg| {
                     let sched = Arc::clone(&scheduler);
                     let pmp = Arc::clone(&pump);
@@ -574,9 +573,9 @@ impl ScandalExec {
                                         let len = file_len.unwrap_or(0);
                                         let mut builder =
                                             ParquetPlanBuilder::new(sess.clone(), obj_id)
-                                                .with_dict_pushdown_cols(union_col_masks(
-                                                    &bp.masks.filter_cols,
-                                                ));
+                                                .with_dict_pushdown_cols(
+                                                    eligible_dict_pushdown_cols(&bp.conjuncts),
+                                                );
                                         if let Some(rows) = cfg_morsel {
                                             builder = builder.with_target_morsel_rows(Some(rows));
                                         } else if is_cloud_coalesced {
@@ -891,6 +890,13 @@ impl ExecutionPlan for ScandalExec {
         if next_p == self.output_partitions {
             return Ok(None);
         }
+        if self.storage.is_local()
+            && self.total_bytes > 0
+            && self.total_bytes < 512 * 1024
+            && next_p > self.output_partitions
+        {
+            return Ok(None);
+        }
         let mut copy = self.fresh_clone();
         copy.output_partitions = next_p;
         copy.cache = Arc::new(build_plan_properties(&copy.projected_schema, next_p));
@@ -1002,29 +1008,17 @@ impl ExecutionPlan for ScandalExec {
             }
         }
 
-        let total_cols = self.table_schema.fields().len().max(1);
-        let proj_cols = self.projection.len();
-        let proj_bytes = if proj_cols == 0 {
-            0
-        } else {
-            (u128::from(self.total_bytes) * (proj_cols as u128)) / (total_cols as u128)
-        };
-
-        let mut stats = Statistics {
-            num_rows: Precision::Exact(usize::try_from(self.total_rows).unwrap_or(usize::MAX)),
-            total_byte_size: Precision::Exact(usize::try_from(proj_bytes).unwrap_or(usize::MAX)),
-            column_statistics: vec![
-                ColumnStatistics::new_unknown();
-                self.projected_schema.fields().len()
-            ],
-        };
-
-        if !self.pushed_predicates.is_empty()
-            || !self.dynamic_filters.is_empty()
-            || self.storage.has_deletes()
-        {
-            stats = stats.to_inexact();
-        }
+        let has_del = self.storage.has_deletes();
+        let is_inexact =
+            !self.pushed_predicates.is_empty() || !self.dynamic_filters.is_empty() || has_del;
+        let mut stats = build_schema_statistics(
+            self.projected_schema.as_ref(),
+            Some(&self.projection),
+            self.total_rows,
+            &self.file_int_bounds,
+            has_del,
+            is_inexact,
+        );
         if self.limit.is_some() {
             stats = stats.with_fetch(self.limit, 0, 1)?;
         }
@@ -1382,15 +1376,15 @@ fn build_plan_properties(schema: &SchemaRef, partitions: usize) -> PlanPropertie
     )
 }
 
-fn union_col_masks(masks: &[ColMask]) -> ColMask {
-    let mut ids = Vec::new();
-    for m in masks {
-        match m.indices() {
-            Some(slice) => ids.extend_from_slice(slice),
-            None => return ColMask::all(),
-        }
-    }
-    ColMask::from_indices(ids)
+fn eligible_dict_pushdown_cols(conjuncts: &[CompiledConjunct]) -> ColMask {
+    let cols: Vec<FieldId> = conjuncts
+        .iter()
+        .filter_map(|c| match c.dict_pushdown() {
+            DictPushdownEligibility::Eligible(col) => Some(col),
+            DictPushdownEligibility::Ineligible(_) => None,
+        })
+        .collect();
+    ColMask::from_indices(cols)
 }
 
 pub(crate) fn infer_plan_dtype(plan: &Plan) -> VortexResult<DType> {
@@ -1507,6 +1501,7 @@ impl LeafNode for EmptyVortexLeaf {
 #[derive(Clone, Debug)]
 struct VortexWindowZoneStats {
     bounds: ZoneBounds,
+    zone_offset: usize,
     cols: Arc<FxHashMap<FieldId, Arc<[(Option<Scalar>, Option<Scalar>)]>>>,
 }
 
@@ -1537,6 +1532,7 @@ impl ZoneSource for VortexWindowZoneStats {
         let agg = *agg;
         let live_flags = live_zones.live.clone();
         let bounds = self.bounds.clone();
+        let z_off = self.zone_offset;
         let col_bounds = agg.column.and_then(|c| self.cols.get(&c).cloned());
         Box::pin(async move {
             let n = bounds.len();
@@ -1550,11 +1546,11 @@ impl ZoneSource for VortexWindowZoneStats {
                 let summary = match (agg.op, &col_bounds) {
                     (AggOp::Count, _) if agg.column.is_none() => Summary::ExactCount(zone_rows),
                     (AggOp::Min, Some(pairs)) => pairs
-                        .get(z)
+                        .get(z_off + z)
                         .and_then(|(lo, _)| lo.clone())
                         .map_or(Summary::Fallback, Summary::Scalar),
                     (AggOp::Max, Some(pairs)) => pairs
-                        .get(z)
+                        .get(z_off + z)
                         .and_then(|(_, hi)| hi.clone())
                         .map_or(Summary::Fallback, Summary::Scalar),
                     _ => Summary::Fallback,
@@ -1757,6 +1753,18 @@ async fn wrap_vortex_dynamic_zones(
     } else {
         raw_morsel
     };
+    let all_uniform_zl = decoded_cols.iter().all(|&(_, col_zl, _)| col_zl == base_zl);
+    let shared_uniform_cols: Option<
+        Arc<FxHashMap<FieldId, Arc<[(Option<Scalar>, Option<Scalar>)]>>>,
+    > = all_uniform_zl.then(|| {
+        let mut m: FxHashMap<FieldId, Arc<[(Option<Scalar>, Option<Scalar>)]>> =
+            FxHashMap::with_capacity_and_hasher(decoded_cols.len(), Default::default());
+        for &(col, _, ref arc_b) in &decoded_cols {
+            m.insert(col, Arc::clone(arc_b));
+        }
+        Arc::new(m)
+    });
+
     let mut children = Vec::new();
     let mut total_surv_rows = 0_u64;
 
@@ -1773,6 +1781,23 @@ async fn wrap_vortex_dynamic_zones(
             let child_data = base_cx.with_row_window(Some(win)).lower(root)?;
             if decoded_cols.is_empty() {
                 children.push(child_data);
+            } else if let Some(ref shared_map) = shared_uniform_cols
+                && pos.is_multiple_of(base_zl)
+                && win_rows > 0
+                && morsel_step >= base_zl
+            {
+                let z_off = usize::try_from(pos / base_zl).unwrap_or(0);
+                children.push(Arc::new(Plan::Zoned {
+                    data: child_data,
+                    zones: Arc::new(VortexWindowZoneStats {
+                        bounds: ZoneBounds::Fixed {
+                            zone_len: base_zl,
+                            row_count: win_rows,
+                        },
+                        zone_offset: z_off,
+                        cols: Arc::clone(shared_map),
+                    }),
+                }));
             } else {
                 let mut sub_ranges: Vec<Range<u64>> = Vec::new();
                 let mut per_col: FxHashMap<FieldId, Vec<(Option<Scalar>, Option<Scalar>)>> =
@@ -1810,6 +1835,7 @@ async fn wrap_vortex_dynamic_zones(
                     data: child_data,
                     zones: Arc::new(VortexWindowZoneStats {
                         bounds,
+                        zone_offset: 0,
                         cols: Arc::new(col_map),
                     }),
                 }));

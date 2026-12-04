@@ -278,10 +278,10 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoInner<K, V> {
     }
 
     fn evict_one_data(&mut self) -> bool {
-        if self.small_bytes >= self.small_target_bytes || self.main_fifo.is_empty() {
-            if self.evict_from_small() {
-                return true;
-            }
+        if (self.small_bytes >= self.small_target_bytes || self.main_fifo.is_empty())
+            && self.evict_from_small()
+        {
+            return true;
         }
         self.evict_from_main() || self.evict_from_small()
     }
@@ -421,9 +421,24 @@ impl<K: fmt::Debug, V> fmt::Debug for S3FifoCache<K, V> {
 impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
     /// Creates an `S3FifoCache` with `data_cap_bytes` for Small+Main data segments and
     /// `pinned_cap_bytes` reserved exclusively for [`CacheTier::Pinned`] metadata/dictionaries.
+    ///
+    /// Automatically uses 8 lock shards when total capacity is at least `256 KiB` (`1` shard for
+    /// tiny unit-test capacities or disabled `0`-byte caches) to minimize mutex contention.
     #[must_use]
     pub fn new(data_cap_bytes: usize, pinned_cap_bytes: usize) -> Self {
-        Self::with_shards(data_cap_bytes, pinned_cap_bytes, 1, 4_096)
+        let default_shards = if data_cap_bytes.saturating_add(pinned_cap_bytes) >= 256 * 1024 {
+            8
+        } else {
+            1
+        };
+        Self::with_shards(data_cap_bytes, pinned_cap_bytes, default_shards, 4_096)
+    }
+
+    /// Returns `true` when both data and pinned cache capacities are zero (disabled / uncached mode).
+    #[inline]
+    #[must_use]
+    pub const fn is_disabled(&self) -> bool {
+        self.data_cap_bytes == 0 && self.pinned_cap_bytes == 0
     }
 
     /// Creates a power-of-two sharded `S3FifoCache` for low-contention concurrent point-probing.
@@ -482,9 +497,86 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
 
     /// Inserts `(key, value)` with `weight_bytes` into `tier` (`CacheTier::Data` or `CacheTier::Pinned`).
     pub fn insert(&self, key: K, value: V, weight_bytes: usize, tier: CacheTier) -> bool {
+        if self.is_disabled() {
+            return false;
+        }
         self.shards[self.shard_idx(&key)]
             .lock()
             .insert(key, value, weight_bytes, tier)
+    }
+
+    /// Batch-probes `items` by grouping keys per shard so each touched shard mutex is locked
+    /// at most **once** per wave (eliminating per-target lock churn on high-throughput NVMe probes).
+    pub fn partition_batch<T>(
+        &self,
+        items: Vec<(K, T)>,
+        hits_out: &mut Vec<(K, V)>,
+        misses_out: &mut Vec<(K, T)>,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        if self.shard_mask == 0 {
+            let mut guard = self.shards[0].lock();
+            for (k, meta) in items {
+                if let Some(v) = guard.get(&k) {
+                    hits_out.push((k, v));
+                } else {
+                    misses_out.push((k, meta));
+                }
+            }
+            return;
+        }
+        let nshards = self.shards.len();
+        let mut buckets: Vec<Vec<(K, T)>> = (0..nshards).map(|_| Vec::new()).collect();
+        for (k, meta) in items {
+            let s = self.shard_idx(&k);
+            buckets[s].push((k, meta));
+        }
+        for (s, bucket) in buckets.into_iter().enumerate() {
+            if bucket.is_empty() {
+                continue;
+            }
+            let mut guard = self.shards[s].lock();
+            for (k, meta) in bucket {
+                if let Some(v) = guard.get(&k) {
+                    hits_out.push((k, v));
+                } else {
+                    misses_out.push((k, meta));
+                }
+            }
+        }
+    }
+
+    /// Batch-inserts `(key, value, weight_bytes, tier)` items, locking each touched shard mutex
+    /// at most **once** per wave.
+    pub fn insert_batch(&self, items: Vec<(K, V, usize, CacheTier)>) {
+        if items.is_empty() || self.is_disabled() {
+            return;
+        }
+        if self.shard_mask == 0 {
+            let mut guard = self.shards[0].lock();
+            for (k, v, w, t) in items {
+                guard.insert(k, v, w, t);
+            }
+            return;
+        }
+        let nshards = self.shards.len();
+        let mut buckets: Vec<Vec<(K, V, usize, CacheTier)>> =
+            (0..nshards).map(|_| Vec::new()).collect();
+        for item in items {
+            let s = self.shard_idx(&item.0);
+            buckets[s].push(item);
+        }
+        for (s, bucket) in buckets.into_iter().enumerate() {
+            if bucket.is_empty() {
+                continue;
+            }
+            let mut guard = self.shards[s].lock();
+            for (k, v, w, t) in bucket {
+                guard.insert(k, v, w, t);
+            }
+        }
     }
 
     /// Clears all resident and ghost entries across all shards.

@@ -606,7 +606,8 @@ async fn bench_random_probe_mode(
             None,
             Arc::clone(&scheduler),
             Arc::clone(&cache),
-        );
+        )
+        .with_session(session.clone());
 
         let t_total = Instant::now();
         let mut warm_wave_ms = Vec::with_capacity(waves.len().saturating_sub(1));
@@ -828,6 +829,7 @@ async fn run_suite1_random_probe(
     local: &Arc<dyn ObjectStore>,
     pq_path: &Path,
     vx_path: &Path,
+    store_filter: Option<&str>,
     iters: usize,
 ) -> BenchResult {
     let pq_size = std::fs::metadata(pq_path)?.len();
@@ -871,6 +873,9 @@ async fn run_suite1_random_probe(
     ] {
         for is_cloud in [false, true] {
             let store_lbl = if is_cloud { "s3_50ms" } else { "nvme" };
+            if store_filter.is_some_and(|sf| sf != store_lbl) {
+                continue;
+            }
             let throttled = is_cloud.then(|| {
                 Arc::new(ThrottledObjectStore::new(
                     Arc::clone(local),
@@ -1722,6 +1727,7 @@ async fn run_suite3_sorted_include_vs_exclude(
     local: &Arc<dyn ObjectStore>,
     pq_path: &Path,
     vx_path: &Path,
+    store_filter: Option<&str>,
     iters: usize,
 ) -> BenchResult {
     let pq_size = std::fs::metadata(pq_path)?.len();
@@ -1767,6 +1773,9 @@ async fn run_suite3_sorted_include_vs_exclude(
     ] {
         for is_cloud in [false, true] {
             let store_lbl = if is_cloud { "s3_50ms" } else { "nvme" };
+            if store_filter.is_some_and(|sf| sf != store_lbl) {
+                continue;
+            }
             let throttled = is_cloud.then(|| {
                 Arc::new(ThrottledObjectStore::new(
                     Arc::clone(local),
@@ -1870,6 +1879,7 @@ async fn run_suite3_sorted_include_vs_exclude(
 
 fn main() -> BenchResult {
     let only = parse_arg_val("--only");
+    let store_filter = parse_arg_val("--store");
     let iters: usize = parse_arg_val("--iters")
         .and_then(|s| s.parse().ok())
         .unwrap_or(3)
@@ -1897,10 +1907,18 @@ fn main() -> BenchResult {
 
     rt.block_on(async {
         if run_random {
-            run_suite1_random_probe(&vx_session, &pq_session, &local, &pq_path, &vx_path, iters)
-                .await?;
+            run_suite1_random_probe(
+                &vx_session,
+                &pq_session,
+                &local,
+                &pq_path,
+                &vx_path,
+                store_filter.as_deref(),
+                iters,
+            )
+            .await?;
         }
-        if run_router {
+        if run_router && store_filter.as_deref().is_none_or(|sf| sf == "s3_50ms") {
             run_suite2_cluster_router(&vx_session, &local, &vx_path).await?;
         }
         if run_exclude {
@@ -1910,6 +1928,7 @@ fn main() -> BenchResult {
                 &local,
                 &pq_path,
                 &vx_path,
+                store_filter.as_deref(),
                 iters,
             )
             .await?;

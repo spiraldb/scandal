@@ -808,6 +808,7 @@ fn apply_dynamic_snapshot(
             table_schema,
             &all_bound_cols,
             &int_bounds,
+            file_int_bounds,
             runtime_filter,
         );
     }
@@ -984,6 +985,7 @@ fn record_int_bound(
 /// `HashTableLookupExpr`, whose `children()` is empty so `collect_columns` returns `{}`) **once**
 /// over a bounded integer key domain `[lo..=hi]` (`<= 1,000,000` keys) when the snapshot generation
 /// advances, publishing an L1-resident Bloom filter / `InSet` into `scandal`'s `DynamicFilter`!
+#[expect(clippy::too_many_arguments)]
 fn try_extract_opaque_lookup_filter(
     conj: &Arc<dyn PhysicalExpr>,
     single_proj_idx: Option<usize>,
@@ -991,6 +993,7 @@ fn try_extract_opaque_lookup_filter(
     table_schema: &Schema,
     all_bound_cols: &FxHashSet<FieldId>,
     int_bounds: &FxHashMap<FieldId, (usize, Option<i64>, Option<i64>)>,
+    file_int_bounds: &FxHashMap<FieldId, (i64, i64)>,
     runtime_filter: &DynamicFilter,
 ) {
     let cols = collect_columns(conj);
@@ -1038,7 +1041,16 @@ fn try_extract_opaque_lookup_filter(
     let Some(span) = hi.checked_sub(lo).and_then(|d| usize::try_from(d).ok()) else {
         return;
     };
-    if span >= 1_000_000 {
+    if span >= 256_000 {
+        return;
+    }
+    if let Some(&(file_lo, file_hi)) = file_int_bounds.get(&col)
+        && let Some(file_span) = file_hi
+            .checked_sub(file_lo)
+            .and_then(|d| usize::try_from(d).ok())
+        && file_span > 500_000
+        && span.saturating_mul(4) <= file_span
+    {
         return;
     }
     let domain_len = span + 1;
@@ -1112,8 +1124,8 @@ fn try_extract_opaque_lookup_filter(
                     return;
                 }
                 if bool_arr.true_count() > 0 {
-                    for i in 0..chunk_len {
-                        if bool_arr.is_valid(i) && bool_arr.value(i) {
+                    if bool_arr.null_count() == 0 {
+                        for i in bool_arr.values().set_indices() {
                             let v_i64 = chunk_lo + i64::try_from(i).unwrap_or(0);
                             if is_unsigned {
                                 if let Ok(u) = u64::try_from(v_i64) {
@@ -1121,6 +1133,19 @@ fn try_extract_opaque_lookup_filter(
                                 }
                             } else {
                                 values.push(DynamicValue::I64(v_i64));
+                            }
+                        }
+                    } else {
+                        for i in 0..chunk_len {
+                            if bool_arr.is_valid(i) && bool_arr.value(i) {
+                                let v_i64 = chunk_lo + i64::try_from(i).unwrap_or(0);
+                                if is_unsigned {
+                                    if let Ok(u) = u64::try_from(v_i64) {
+                                        values.push(DynamicValue::U64(u));
+                                    }
+                                } else {
+                                    values.push(DynamicValue::I64(v_i64));
+                                }
                             }
                         }
                     }

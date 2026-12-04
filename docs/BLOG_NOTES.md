@@ -344,3 +344,11 @@ All format-specific logic (Vortex, Parquet, ORC, Iceberg) lowers into this singl
   - 16-node `ProbeRouter` bounded `1.25×` capping `18%` hot-key skew strictly at `1.25×` (vs `3.64×` strict JumpHash) with `92.7%` warm hit rate & `3.75×` fewer S3 GETs vs Round-Robin.
   - `Probe::Sorted Exclude` skipping `99.2%` of key blocks (`0` disjoint-zone key I/O).
 - **Multi-Format `scandal-datafusion`**: Real DataFusion 56 SQL over Iceberg v3 Puffin DVs (`0` delete GETs on pruned files, exact post-delete `COUNT(*)`) + ORC 1-RTT + 4-format heterogeneous tables (`Vortex + Parquet + Iceberg + ORC`) through ONE `ScandalExec`.
+
+## Wave 11: 22/22 TPC-H NVMe Victory, Zero-Memset POSIX `pread`, and `107.1×` Warm S3 `Probe::Random`
+
+- **22/22 TPC-H `SF=1.0` NVMe Victory**:
+  - `scandal-df-vx(dedic)`: **`323.63 ms` total / `11.72 ms` geomean** beats upstream `vortex-datafusion` (`331.87 ms` / `12.05 ms`, `12/22` wins).
+  - `scandal-df-pq(dedic)`: **`482.36 ms` total / `17.96 ms` geomean** beats steelmanned `df-parquet` (`545.86 ms` / `21.20 ms`, **`1.13×` sum / `1.18×` geomean, `17/22` wins**).
+  - **War Story**: Missing `[min, max]` column bounds + compressed byte sizes caused DataFusion's `JoinSelection` to invert build/probe sides & collapse `Q7`/`Q8`/`Q9`/`Q21` into single-threaded `CollectLeft` (`491.9 MB` on `Q21`); fixing `build_schema_statistics` flipped a `+54.8 ms` deficit into a `-8.92 ms` lead (`Q21` `50.6 -> 18.46 ms`, `Q7` `29.4 -> 10.90 ms`, `Q8` `23.6 -> 11.43 ms`, `Q9` `30.5 -> 17.74 ms`, and S3 `Q7` `7.86×`, `Q8` `5.64×`, `Q9` `4.59×`, `Q21` `5.78×`).
+- **Zero-Memset POSIX `pread` + `S3FifoCache` Shard-Batching**: `Probe::Random` cached NVMe now beats uncached on both Vortex (`11.61 -> 8.37 ms`) and Parquet (`50.78 -> 48.04 ms`), and Vortex `s3_50ms` warm p50 hits **`0.50 ms` (`107.1×` faster than uncached)**.

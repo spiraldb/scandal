@@ -21,12 +21,15 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use bytes::Bytes;
+use datafusion::common::ScalarValue;
+use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::datasource::file_format::parquet::ParquetFormat;
 use datafusion::datasource::listing::{
     ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
 };
-use datafusion::physical_plan::{ExecutionPlan, collect};
+use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
+use datafusion::physical_plan::{ExecutionPlan, StatisticsArgs, collect};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use object_store::memory::InMemory;
 use object_store::path::Path as ObjectPath;
@@ -1617,6 +1620,184 @@ async fn heterogeneous_four_format_table_sql_single_scandal_exec() -> VortexResu
 
     for &(sql, ordered) in queries {
         assert_sql_parity(&oracle_ctx, &ctx, sql, ordered).await?;
+    }
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn optimizer_column_bounds_and_partitioned_multi_join_plan() -> VortexResult<()> {
+    let tmp = TempDir::new().map_err(|e| vortex_err!("{e}"))?;
+    let vx_session = make_vortex_writer_session();
+
+    // Highly compressible `fact_a` & `fact_b` (80,000 rows each: compressed file is ~30 KiB, well
+    // below DataFusion's 1 MiB `hash_join_single_partition_threshold`, while uncompressed fixed-width
+    // Arrow memory for `(Int64, Int64)` is `80,000 * 16 = 1,280,000` bytes > 1 MiB!).
+    // Without uncompressed `total_byte_size` + `[min_value, max_value]` column bounds on join keys,
+    // `dim(20) ⋈ fact_a(80,000)` underestimates cardinality as `20` rows and collapses the downstream
+    // `(dim ⋈ fact_a) ⋈ fact_b` join into single-threaded `JoinMode::CollectLeft`!
+    let n_rows = 80_000_i64;
+    let fact_schema = Arc::new(Schema::new(vec![
+        Field::new("k_order", DataType::Int64, false),
+        Field::new("k_supp", DataType::Int64, false),
+        Field::new("val", DataType::Int64, false),
+        Field::new("tag", DataType::Utf8, false),
+    ]));
+    let k_orders: Vec<i64> = (1..=n_rows).collect();
+    let k_supps: Vec<i64> = (0..n_rows).map(|i| (i % 20) + 1).collect();
+    let vals: Vec<i64> = (0..n_rows).map(|i| (i % 7) + 10).collect();
+    let tags: Vec<&str> = (0..n_rows).map(|i| if i % 2 == 0 { "A" } else { "B" }).collect();
+    let fact_batch = RecordBatch::try_new(
+        fact_schema,
+        vec![
+            Arc::new(Int64Array::from(k_orders)),
+            Arc::new(Int64Array::from(k_supps)),
+            Arc::new(Int64Array::from(vals)),
+            Arc::new(StringArray::from(tags)),
+        ],
+    )
+    .map_err(|e| vortex_err!("{e}"))?;
+
+    let dim_schema = Arc::new(Schema::new(vec![
+        Field::new("s_key", DataType::Int64, false),
+        Field::new("s_grp", DataType::Int64, false),
+    ]));
+    let s_keys: Vec<i64> = (1..=20).collect();
+    let s_grps: Vec<i64> = s_keys.iter().map(|k| k % 2).collect();
+    let dim_batch = RecordBatch::try_new(
+        dim_schema,
+        vec![
+            Arc::new(Int64Array::from(s_keys)),
+            Arc::new(Int64Array::from(s_grps)),
+        ],
+    )
+    .map_err(|e| vortex_err!("{e}"))?;
+
+    let fa_pq = tmp.path().join("fact_a.parquet");
+    let fb_pq = tmp.path().join("fact_b.parquet");
+    let dm_pq = tmp.path().join("dim.parquet");
+    std::fs::write(&fa_pq, write_parquet_bytes(&fact_batch, 20_000)?)
+        .map_err(|e| vortex_err!("{e}"))?;
+    std::fs::write(&fb_pq, write_parquet_bytes(&fact_batch, 20_000)?)
+        .map_err(|e| vortex_err!("{e}"))?;
+    std::fs::write(&dm_pq, write_parquet_bytes(&dim_batch, 20)?).map_err(|e| vortex_err!("{e}"))?;
+
+    let fa_vx = tmp.path().join("fact_a.vortex");
+    let fb_vx = tmp.path().join("fact_b.vortex");
+    let dm_vx = tmp.path().join("dim.vortex");
+    std::fs::write(&fa_vx, write_vortex_bytes(&vx_session, &fact_batch, 10_000)?)
+        .map_err(|e| vortex_err!("{e}"))?;
+    std::fs::write(&fb_vx, write_vortex_bytes(&vx_session, &fact_batch, 10_000)?)
+        .map_err(|e| vortex_err!("{e}"))?;
+    std::fs::write(&dm_vx, write_vortex_bytes(&vx_session, &dim_batch, 20)?)
+        .map_err(|e| vortex_err!("{e}"))?;
+
+    let mut df_cfg = SessionConfig::new().with_target_partitions(4);
+    df_cfg
+        .options_mut()
+        .optimizer
+        .hash_join_single_partition_threshold = 512 * 1024;
+    df_cfg
+        .options_mut()
+        .optimizer
+        .hash_join_single_partition_threshold_rows = 50_000;
+    let oracle_ctx = SessionContext::new_with_config(df_cfg.clone());
+    register_native_parquet(&oracle_ctx, "fact_a", &fa_pq).await?;
+    register_native_parquet(&oracle_ctx, "fact_b", &fb_pq).await?;
+    register_native_parquet(&oracle_ctx, "dim", &dm_pq).await?;
+
+    let join_sql = "SELECT d.s_grp, SUM(a.val + b.val) AS total_val \
+                    FROM dim d \
+                    INNER JOIN fact_a a ON d.s_key = a.k_supp \
+                    INNER JOIN fact_b b ON a.k_order = b.k_order \
+                    GROUP BY d.s_grp \
+                    ORDER BY d.s_grp";
+
+    for (fmt, fa, fb, dm) in [
+        (ScandalFormat::Parquet, &fa_pq, &fb_pq, &dm_pq),
+        (ScandalFormat::Vortex, &fa_vx, &fb_vx, &dm_vx),
+    ] {
+        let ctx = SessionContext::new_with_config(df_cfg.clone());
+        for (name, p) in [("fact_a", fa), ("fact_b", fb), ("dim", dm)] {
+            let prov =
+                ScandalTableProvider::try_from_local_path(fmt, p, ScandalTableConfig::new())
+                    .await
+                    .map_err(|e| vortex_err!("{e}"))?;
+            ctx.register_table(name, Arc::new(prov))
+                .map_err(|e| vortex_err!("{e}"))?;
+        }
+
+        // 1. Fixed-width projection `(k_order, k_supp)` reports exact uncompressed `total_byte_size`
+        //    (`80,000 * 16 = 1,280,000`) and exact `[min_value, max_value]` + `null_count = 0`.
+        let fw_plan = ctx
+            .sql("SELECT k_order, k_supp FROM fact_a")
+            .await
+            .map_err(|e| vortex_err!("{e}"))?
+            .create_physical_plan()
+            .await
+            .map_err(|e| vortex_err!("{e}"))?;
+        let fw_exec = collect_scandal_execs(&fw_plan);
+        vortex_ensure!(fw_exec.len() == 1, "Expected 1 ScandalExec");
+        let fw_stats = fw_exec[0]
+            .statistics_from_inputs(&[], &StatisticsArgs::new())
+            .map_err(|e| vortex_err!("{e}"))?;
+        vortex_ensure!(
+            fw_stats.num_rows == Precision::Exact(80_000)
+                && fw_stats.total_byte_size == Precision::Exact(1_280_000),
+            "Expected exact uncompressed fixed-width byte stats for {fmt:?}, got {fw_stats:?}"
+        );
+        vortex_ensure!(
+            fw_stats.column_statistics[0].min_value == Precision::Exact(ScalarValue::Int64(Some(1)))
+                && fw_stats.column_statistics[0].max_value
+                    == Precision::Exact(ScalarValue::Int64(Some(80_000)))
+                && fw_stats.column_statistics[0].null_count == Precision::Exact(0)
+                && fw_stats.column_statistics[0].byte_size == Precision::Absent,
+            "Expected exact [1, 80000] bounds + Absent col byte_size on k_order for {fmt:?}, got {:?}",
+            fw_stats.column_statistics[0]
+        );
+
+        // 2. Projecting variable-width `tag` (`Utf8`) marks `total_byte_size` as `Precision::Absent`.
+        let vw_plan = ctx
+            .sql("SELECT k_order, tag FROM fact_a")
+            .await
+            .map_err(|e| vortex_err!("{e}"))?
+            .create_physical_plan()
+            .await
+            .map_err(|e| vortex_err!("{e}"))?;
+        let vw_stats = collect_scandal_execs(&vw_plan)[0]
+            .statistics_from_inputs(&[], &StatisticsArgs::new())
+            .map_err(|e| vortex_err!("{e}"))?;
+        vortex_ensure!(
+            vw_stats.total_byte_size == Precision::Absent,
+            "Expected Absent total_byte_size when variable-width Utf8 is projected, got {:?}",
+            vw_stats.total_byte_size
+        );
+
+        // 3. Multi-way join `(dim ⋈ fact_a) ⋈ fact_b` must choose `PartitionMode::Partitioned` on
+        //    the 80K ⋈ 80K join (never collapsing all joins to single-threaded `CollectLeft`)!
+        let join_plan = ctx
+            .sql(join_sql)
+            .await
+            .map_err(|e| vortex_err!("{e}"))?
+            .create_physical_plan()
+            .await
+            .map_err(|e| vortex_err!("{e}"))?;
+        let mut partitioned_joins = 0_usize;
+        let _ = join_plan.apply(|node| {
+            if let Some(hj) = (node.as_ref() as &dyn std::any::Any).downcast_ref::<HashJoinExec>()
+                && hj.mode == PartitionMode::Partitioned
+            {
+                partitioned_joins += 1;
+            }
+            Ok(TreeNodeRecursion::Continue)
+        });
+        vortex_ensure!(
+            partitioned_joins >= 1,
+            "Expected at least 1 Partitioned HashJoinExec on (dim ⋈ fact_a) ⋈ fact_b for {fmt:?}:\n{}",
+            datafusion::physical_plan::displayable(join_plan.as_ref()).indent(true)
+        );
+
+        assert_sql_parity(&oracle_ctx, &ctx, join_sql, true).await?;
     }
 
     Ok(())

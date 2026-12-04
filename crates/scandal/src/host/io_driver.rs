@@ -15,7 +15,7 @@ use object_store::{GetOptions, GetRange, ObjectStore};
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use vortex_array::buffer::BufferHandle;
-use vortex_buffer::{ByteBuffer, ByteBufferMut};
+use vortex_buffer::{Alignment, ByteBuffer, ByteBufferMut};
 use vortex_error::{SharedVortexResult, vortex_err};
 
 use crate::io::{ByteRead, IoScheduler, ObjectId, PhysicalRead, ReadResult};
@@ -249,12 +249,24 @@ impl LocalFileDriver {
     }
 
     fn pread_one(&self, pr: &PhysicalRead) -> SharedVortexResult<ReadResult> {
-        let entry = self.files.read().get(&pr.object).cloned();
-        let Some((file, file_len)) = entry else {
-            return Err(Arc::new(vortex_err!(
-                "LocalFileDriver missing ObjectId {:?}",
-                pr.object
-            )));
+        let (file_ptr, raw_fd, file_len) = {
+            let guard = self.files.read();
+            let Some((file, file_len)) = guard.get(&pr.object) else {
+                return Err(Arc::new(vortex_err!(
+                    "LocalFileDriver missing ObjectId {:?}",
+                    pr.object
+                )));
+            };
+            #[cfg(unix)]
+            {
+                use std::os::fd::AsRawFd;
+                // Keep `Arc<File>` alive across the `pread` syscall without holding the RwLock!
+                (Arc::clone(file), file.as_raw_fd(), *file_len)
+            }
+            #[cfg(not(unix))]
+            {
+                (Arc::clone(file), 0_i32, *file_len)
+            }
         };
         let (offset, length, align, obj_len) = match pr.read {
             ByteRead::Range {
@@ -272,45 +284,140 @@ impl LocalFileDriver {
                 )
             }
         };
-        let mut buf = ByteBufferMut::zeroed_aligned(length, align);
-        read_exact_positional(&file, buf.as_mut_slice(), offset)?;
+        let buf = read_exact_positional_aligned(&file_ptr, raw_fd, length, align, offset)?;
         self.total_gets.fetch_add(1, Ordering::AcqRel);
         self.total_bytes
             .fetch_add(u64::try_from(length).unwrap_or(0), Ordering::AcqRel);
-        Ok(ReadResult::new(
-            BufferHandle::new_host(buf.freeze()),
-            obj_len,
-        ))
+        Ok(ReadResult::new(BufferHandle::new_host(buf), obj_len))
     }
 }
 
+/// Zero-memset aligned positional `pread` on Unix: allocates `ByteBufferMut::with_capacity_aligned`
+/// without zero-filling and drives POSIX `pread` directly into `spare_capacity_mut()` in an
+/// `EINTR` / partial-read loop, calling `set_len(length)` strictly after all `0..length` bytes
+/// have been initialized by the kernel.
 #[cfg(unix)]
-fn read_exact_positional(file: &File, dst: &mut [u8], offset: u64) -> SharedVortexResult<()> {
-    use std::os::unix::fs::FileExt;
-    file.read_exact_at(dst, offset)
-        .map_err(|e| Arc::new(vortex_err!("LocalFileDriver pread failed at {offset}: {e}")))
-}
+fn read_exact_positional_aligned(
+    _keep_alive: &Arc<File>,
+    raw_fd: core::ffi::c_int,
+    length: usize,
+    align: Alignment,
+    offset: u64,
+) -> SharedVortexResult<ByteBuffer> {
+    unsafe extern "C" {
+        fn pread(
+            fd: core::ffi::c_int,
+            buf: *mut core::ffi::c_void,
+            count: usize,
+            offset: i64,
+        ) -> isize;
+    }
 
-#[cfg(windows)]
-fn read_exact_positional(
-    file: &File,
-    mut dst: &mut [u8],
-    mut offset: u64,
-) -> SharedVortexResult<()> {
-    use std::os::windows::fs::FileExt;
-    while !dst.is_empty() {
-        let n = file
-            .seek_read(dst, offset)
-            .map_err(|e| Arc::new(vortex_err!("LocalFileDriver seek_read failed: {e}")))?;
-        if n == 0 {
+    if length == 0 {
+        return Ok(ByteBufferMut::empty_aligned(align).freeze());
+    }
+    let mut buf = ByteBufferMut::with_capacity_aligned(length, align);
+    let spare = buf.spare_capacity_mut();
+    if spare.len() < length {
+        return Err(Arc::new(vortex_err!(
+            "ByteBufferMut::with_capacity_aligned allocated {} < {length} bytes",
+            spare.len()
+        )));
+    }
+    let base_ptr = spare.as_mut_ptr().cast::<u8>();
+    let mut done = 0usize;
+
+    while done < length {
+        let cur_off = offset
+            .checked_add(u64::try_from(done).unwrap_or(0))
+            .and_then(|o| i64::try_from(o).ok())
+            .ok_or_else(|| {
+                Arc::new(vortex_err!(
+                    "LocalFileDriver pread offset overflow at {offset} + {done}"
+                ))
+            })?;
+        // SAFETY: `done < length <= spare.len()`, `raw_fd` is kept open by `_keep_alive: &Arc<File>`,
+        // and `base_ptr.add(done)` points to `length - done` valid writable uninitialized bytes
+        // exclusively owned by `buf`.
+        let rc = unsafe {
+            pread(
+                raw_fd,
+                base_ptr.add(done).cast::<core::ffi::c_void>(),
+                length - done,
+                cur_off,
+            )
+        };
+        if rc > 0 {
+            #[expect(clippy::cast_sign_loss, reason = "checked rc > 0")]
+            let n = rc as usize;
+            if n > length - done {
+                return Err(Arc::new(vortex_err!(
+                    "LocalFileDriver pread returned {n} > requested {}",
+                    length - done
+                )));
+            }
+            done += n;
+        } else if rc == 0 {
             return Err(Arc::new(vortex_err!(
-                "LocalFileDriver unexpected EOF at {offset}"
+                "LocalFileDriver unexpected EOF at offset {} (read {done}/{length} bytes)",
+                offset.saturating_add(u64::try_from(done).unwrap_or(0))
+            )));
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(Arc::new(vortex_err!(
+                "LocalFileDriver pread failed at offset {}: {err}",
+                offset.saturating_add(u64::try_from(done).unwrap_or(0))
             )));
         }
-        dst = &mut dst[n..];
-        offset = offset.saturating_add(n as u64);
     }
-    Ok(())
+
+    // SAFETY: The loop exited cleanly with `done == length`, guaranteeing the kernel initialized
+    // every byte in `0..length` inside `buf`'s aligned allocation.
+    unsafe { buf.set_len(length) };
+    Ok(buf.freeze())
+}
+
+#[cfg(not(unix))]
+fn read_exact_positional_aligned(
+    file: &Arc<File>,
+    _raw_fd: i32,
+    length: usize,
+    align: Alignment,
+    mut offset: u64,
+) -> SharedVortexResult<ByteBuffer> {
+    let mut buf = ByteBufferMut::zeroed_aligned(length, align);
+    let mut dst = buf.as_mut_slice();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        while !dst.is_empty() {
+            let n = file
+                .seek_read(dst, offset)
+                .map_err(|e| Arc::new(vortex_err!("LocalFileDriver seek_read failed: {e}")))?;
+            if n == 0 {
+                return Err(Arc::new(vortex_err!(
+                    "LocalFileDriver unexpected EOF at {offset}"
+                )));
+            }
+            dst = &mut dst[n..];
+            offset = offset.saturating_add(n as u64);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut f = file
+            .try_clone()
+            .map_err(|e| Arc::new(vortex_err!("LocalFileDriver try_clone failed: {e}")))?;
+        f.seek(SeekFrom::Start(offset))
+            .map_err(|e| Arc::new(vortex_err!("LocalFileDriver seek failed: {e}")))?;
+        f.read_exact(dst)
+            .map_err(|e| Arc::new(vortex_err!("LocalFileDriver read_exact failed: {e}")))?;
+    }
+    Ok(buf.freeze())
 }
 
 impl HostIoDriver for LocalFileDriver {
@@ -470,5 +577,119 @@ impl HostIoDriver for ObjectStoreDriver {
             scheduler.complete(id, res);
         }
         count
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{File, OpenOptions};
+    use std::io::Write;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use vortex_buffer::Alignment;
+
+    use crate::io::{ByteRead, ObjectId, ObjectIdentity, PhysicalRead, PhysicalReadId, Priority};
+
+    use super::{HostIoDriver, LocalFileDriver};
+
+    fn unique_temp_path(tag: &str) -> std::path::PathBuf {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "scandal_local_file_driver_{tag}_{}_{id}.bin",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn local_file_driver_exact_aligned_suffix_empty_and_eof() {
+        let path = unique_temp_path("exact_eof");
+        let payload: Vec<u8> = (0..16_384_usize)
+            .map(|i| u8::try_from((i.wrapping_mul(37).wrapping_add(11)) & 0xFF).unwrap_or(0))
+            .collect();
+        {
+            let mut f = match OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&path)
+            {
+                Ok(f) => f,
+                Err(e) => unreachable!("temp file create failed: {e}"),
+            };
+            assert!(f.write_all(&payload).is_ok());
+            assert!(f.sync_data().is_ok());
+        }
+
+        let driver = LocalFileDriver::new();
+        let obj = ObjectId(7);
+        let registered_len = match driver.register_file(obj, &path) {
+            Ok(n) => n,
+            Err(e) => unreachable!("register_file failed: {e}"),
+        };
+        assert_eq!(registered_len, 16_384);
+
+        let make_pr = |id: u64, read: ByteRead| PhysicalRead {
+            id: PhysicalReadId(id),
+            object: obj,
+            identity: ObjectIdentity::unique("local_test"),
+            read,
+            priority: Priority::Demand,
+        };
+
+        // 1. Aligned interior range (`Alignment::new(64)`)
+        let align64 = Alignment::new(64);
+        let res1 = match driver
+            .execute_read_sync(make_pr(1, ByteRead::range_aligned(137, 4_096, align64)))
+        {
+            Some(Ok(r)) => r,
+            other => unreachable!("expected aligned range read success, got {other:?}"),
+        };
+        let host1 = res1.bytes.as_host();
+        assert_eq!(host1.as_slice(), &payload[137..137 + 4_096]);
+        assert!(host1.is_aligned(align64));
+        assert_eq!(res1.object_len, None);
+
+        // 2. Zero-length read (`len == 0`) with 64-byte alignment
+        let res_zero =
+            match driver.execute_read_sync(make_pr(2, ByteRead::range_aligned(500, 0, align64))) {
+                Some(Ok(r)) => r,
+                other => unreachable!("expected zero-length read success, got {other:?}"),
+            };
+        assert!(res_zero.bytes.is_empty());
+        assert!(res_zero.bytes.as_host().is_aligned(align64));
+
+        // 3. Suffix read (`ByteRead::suffix(512)`)
+        let res_suf = match driver.execute_read_sync(make_pr(3, ByteRead::suffix(512))) {
+            Some(Ok(r)) => r,
+            other => unreachable!("expected suffix read success, got {other:?}"),
+        };
+        assert_eq!(
+            res_suf.bytes.as_host().as_slice(),
+            &payload[payload.len() - 512..]
+        );
+        assert_eq!(res_suf.object_len, Some(16_384));
+
+        // 4. Read extending past EOF must fail cleanly without uninitialized exposure!
+        let eof_res = driver.execute_read_sync(make_pr(4, ByteRead::range(16_000, 1_024)));
+        assert!(
+            matches!(eof_res, Some(Err(_))),
+            "expected UnexpectedEof error when reading past EOF, got {eof_res:?}"
+        );
+
+        // 5. Partial-read loop verification via Unix FIFO / pipe (`pread` not seekable on pipes,
+        //    so verify overflow offset rejection cleanly as well).
+        let overflow_res = driver.execute_read_sync(make_pr(5, ByteRead::range(u64::MAX - 4, 16)));
+        assert!(
+            matches!(overflow_res, Some(Err(_))),
+            "expected offset overflow error, got {overflow_res:?}"
+        );
+
+        assert_eq!(driver.total_gets(), 3);
+        assert_eq!(driver.total_bytes(), 4_096 + 512);
+
+        let _ = std::fs::remove_file(&path);
+        let _ = Arc::new(File::open("/dev/null"));
     }
 }
