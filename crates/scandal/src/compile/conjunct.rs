@@ -1,4 +1,4 @@
-//! Predicate conjunct splitting and `RowSpace::Sparse` `C_exists` injection.
+//! Predicate conjunct splitting into top-level `[C_0 .. C_{m-1}]` conjuncts.
 
 use std::fmt;
 use std::sync::Arc;
@@ -9,7 +9,7 @@ use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
-use crate::plan::{ColMask, FieldId, RowSpace};
+use crate::plan::{ColMask, FieldId};
 
 use super::fn_props::ScalarFnProperties;
 use super::mask::QueryMasks;
@@ -73,8 +73,6 @@ pub enum PredicateExpr {
         col: FieldId,
         suffix: Arc<str>,
     },
-    /// Mandatory leaf-only existence check injected for `RowSpace::Sparse`.
-    Exists,
     /// Fallible expression (e.g., checked division or cast) that cannot be pushed to `Dict` values.
     Fallible {
         op: &'static str,
@@ -155,7 +153,6 @@ impl fmt::Debug for PredicateExpr {
                 .field("col", col)
                 .field("suffix", suffix)
                 .finish(),
-            Self::Exists => f.write_str("Exists"),
             Self::Fallible { op, col } => f
                 .debug_struct("Fallible")
                 .field("op", op)
@@ -243,7 +240,6 @@ impl PartialEq for PredicateExpr {
                     suffix: sb,
                 },
             ) => ca == cb && sa == sb,
-            (Self::Exists, Self::Exists) => true,
             (Self::Fallible { op: oa, col: ca }, Self::Fallible { op: ob, col: cb }) => {
                 oa == ob && ca == cb
             }
@@ -265,15 +261,12 @@ impl PartialEq for PredicateExpr {
 pub struct ConjunctSplitter;
 
 impl ConjunctSplitter {
-    /// Splits `expr` into top-level conjuncts, injecting `PredicateExpr::Exists` for `RowSpace::Sparse`.
+    /// Splits `expr` into top-level conjuncts `[C_0 .. C_{m-1}]`.
     #[must_use]
-    pub fn split(expr: Option<&PredicateExpr>, row_space: RowSpace) -> Vec<PredicateExpr> {
+    pub fn split(expr: Option<&PredicateExpr>) -> Vec<PredicateExpr> {
         let mut out = Vec::new();
         if let Some(pred) = expr {
             Self::flatten_and(pred, &mut out);
-        }
-        if matches!(row_space, RowSpace::Sparse { .. }) {
-            out.push(PredicateExpr::Exists);
         }
         out
     }

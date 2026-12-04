@@ -34,7 +34,6 @@ mod tests {
     use crate::kernel::{SortOrder, ZoneKeySpan};
     use crate::plan::{
         ColMask, EvalCx, FieldId, FieldTable, KeySlice, LeafNode, Plan, ReadBuffers, RowSet,
-        RowSpace,
     };
 
     use super::{
@@ -280,7 +279,6 @@ mod tests {
 
         let plan = Arc::new(Plan::Concat {
             row_count: row_cursor,
-            row_space: RowSpace::Dense,
             dtype: struct_dt,
             children,
         });

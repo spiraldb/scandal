@@ -169,7 +169,7 @@ impl Evidence {
     }
 
     /// Returns `true` if every row in `surviving` is proven `DefinitelyTrue` across all conjuncts
-    /// (enabling 0-I/O aggregate summaries under `RowSpace::Dense`).
+    /// (enabling 0-I/O aggregate summaries).
     #[must_use]
     pub fn all_satisfied(&self, surviving: &RowSet) -> bool {
         if surviving.is_empty() {

@@ -44,7 +44,7 @@ use scandal::io::{ByteRead, IoRequest, IoScheduler, ObjectId, PhysicalRead, Read
 #[cfg(feature = "probe")]
 use scandal::kernel::{ProbeKey, SortOrder};
 use scandal::plan::{
-    ColMask, EvalCx, FieldId, FieldTable, IoCx, LeafNode, Plan, ReadBuffers, RowSet, RowSpace,
+    ColMask, EvalCx, FieldId, FieldTable, IoCx, LeafNode, Plan, ReadBuffers, RowSet,
     SeekGranularity,
 };
 #[cfg(feature = "probe")]
@@ -290,13 +290,8 @@ impl ParquetPlanBuilder {
             Box::new(PredicateExpr::IsNull(key_col)),
             Box::new(PredicateExpr::IsNotNull(key_col)),
         );
-        let mut meta_conjuncts = Blueprint::compile(
-            Some(&key_index_marker),
-            proj_cols.clone(),
-            Vec::new(),
-            RowSpace::Dense,
-        )
-        .conjuncts;
+        let mut meta_conjuncts =
+            Blueprint::compile(Some(&key_index_marker), proj_cols.clone(), Vec::new()).conjuncts;
         meta_conjuncts.extend(self.conjuncts.iter().cloned());
 
         let (enriched_meta, schema_map, pruned_rgs) = loader
@@ -583,7 +578,6 @@ impl ParquetPlanBuilder {
 
         Ok(Arc::new(Plan::Concat {
             row_count: total_rows,
-            row_space: RowSpace::Dense,
             dtype: schema_map.vortex_dtype().clone(),
             children: rg_plans,
         }))
@@ -870,8 +864,7 @@ mod tests {
     use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
     use scandal::morsel::{CanonicalSlots, ColumnCache};
     use scandal::plan::{
-        ColMask, EvalCx, FieldId, LeafNode, NestedNode, Plan, ReadBuffers, RowSet, RowSpace,
-        SeekGranularity,
+        ColMask, EvalCx, FieldId, LeafNode, NestedNode, Plan, ReadBuffers, RowSet, SeekGranularity,
     };
     use scandal::scan::{OrderMode, Progress, Scan};
 
@@ -1483,12 +1476,7 @@ mod tests {
         }
 
         // Run full 4-worker `Scan` over all 6 columns and verify all 128 rows emit cleanly!
-        let bp = Arc::new(Blueprint::compile(
-            None,
-            ColMask::all(),
-            Vec::new(),
-            RowSpace::Dense,
-        ));
+        let bp = Arc::new(Blueprint::compile(None, ColMask::all(), Vec::new()));
         let scan =
             Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::RowOrdered);
         let mut workers: Vec<_> = (0..4).map(|_| scan.worker()).collect();
@@ -1560,12 +1548,7 @@ mod tests {
             Some(u64::try_from(file_bytes.len()).unwrap_or(0)),
         ));
         let plan = ParquetPlanBuilder::with_default_session(obj_id).build(meta)?;
-        let bp = Arc::new(Blueprint::compile(
-            None,
-            ColMask::all(),
-            Vec::new(),
-            RowSpace::Dense,
-        ));
+        let bp = Arc::new(Blueprint::compile(None, ColMask::all(), Vec::new()));
         let scan =
             Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::Unordered);
         let mut worker = scan.worker();
@@ -1862,12 +1845,7 @@ mod tests {
         ));
         let plan = ParquetPlanBuilder::new(session.clone(), obj_id).build(meta)?;
 
-        let bp = Arc::new(Blueprint::compile(
-            None,
-            ColMask::all(),
-            Vec::new(),
-            RowSpace::Dense,
-        ));
+        let bp = Arc::new(Blueprint::compile(None, ColMask::all(), Vec::new()));
         let scan =
             Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::RowOrdered);
         let mut worker = scan.worker();
@@ -1987,7 +1965,6 @@ mod tests {
             Some(&filter),
             ColMask::from_indices(vec![FieldId(0), FieldId(1), FieldId(2)]),
             Vec::new(),
-            RowSpace::Dense,
         ));
         let mut io_cx = scandal::plan::IoCx::new(&scheduler, &mut io_sess, Some(&scope));
         let (plan, _, _) = run_sans_io(
@@ -2081,7 +2058,6 @@ mod tests {
             Some(&pred),
             ColMask::from_indices(vec![FieldId(1)]),
             Vec::new(),
-            RowSpace::Dense,
         );
         let loader = ParquetMetadataLoader::new(obj_id, file_len).with_tail_prefetch(0);
         let mut io_cx = scandal::plan::IoCx::new(&scheduler, &mut io_sess, Some(&scope));

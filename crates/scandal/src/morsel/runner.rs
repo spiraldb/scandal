@@ -8,7 +8,7 @@ use rustc_hash::FxHashMap;
 
 use crate::compile::Blueprint;
 use crate::kernel::Evidence;
-use crate::plan::{Chunking, RowSet, RowSpace};
+use crate::plan::{Chunking, RowSet};
 
 use super::canonical_slots::CanonicalSlots;
 use super::col_cache::ColumnCache;
@@ -152,7 +152,6 @@ impl MorselRunner {
                 if live_rows.is_empty() {
                     MorselState::Done
                 } else if !self.blueprint.aggregates.is_empty()
-                    && self.blueprint.row_space == RowSpace::Dense
                     && self.evidence.all_satisfied(live_rows)
                 {
                     MorselState::TryZoneAgg {

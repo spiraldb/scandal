@@ -41,8 +41,8 @@ use scandal::io::{
 };
 use scandal::kernel::RowSet;
 use scandal::plan::{
-    ColMask, EvalCx, IoCx, KeySlice, LazyNode, LeafNode, Plan, ReadBuffers, RowSpace,
-    SeekGranularity, SortOrder,
+    ColMask, EvalCx, IoCx, KeySlice, LazyNode, LeafNode, Plan, ReadBuffers, SeekGranularity,
+    SortOrder,
 };
 
 pub use dynamic_zones::VortexDynamicZones;
@@ -155,7 +155,6 @@ impl VortexLayoutLowerer for StructLowerer {
 
         Ok(Arc::new(Plan::Concat {
             row_count: full_rows,
-            row_space: RowSpace::Dense,
             dtype: layout.dtype().clone(),
             children,
         }))
@@ -390,7 +389,6 @@ impl VortexLayoutLowerer for ChunkedLowerer {
             }
             return Ok(Arc::new(Plan::Concat {
                 row_count: out_rows,
-                row_space: RowSpace::Dense,
                 dtype: layout.dtype().clone(),
                 children,
             }));
@@ -421,7 +419,6 @@ impl VortexLayoutLowerer for ChunkedLowerer {
         }
         Ok(Arc::new(Plan::Concat {
             row_count: out_rows,
-            row_space: RowSpace::Dense,
             dtype: layout.dtype().clone(),
             children,
         }))
@@ -816,7 +813,6 @@ impl VortexPlanBuilder {
         } else {
             Arc::new(Plan::Concat {
                 row_count: total_surv_rows,
-                row_space: RowSpace::Dense,
                 dtype: footer.layout().dtype().clone(),
                 children,
             })
@@ -1177,7 +1173,7 @@ mod tests {
 
     use scandal::compile::Blueprint;
     use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
-    use scandal::plan::{ColMask, FieldId, Plan, RowSpace};
+    use scandal::plan::{ColMask, FieldId, Plan};
     use scandal::scan::{OrderMode, Progress, Scan};
 
     use super::{
@@ -1223,7 +1219,7 @@ mod tests {
         scheduler: Arc<IoScheduler>,
         file_bytes: &ByteBuffer,
     ) -> VortexResult<Vec<ArrayRef>> {
-        let bp = Arc::new(Blueprint::compile(None, proj, Vec::new(), RowSpace::Dense));
+        let bp = Arc::new(Blueprint::compile(None, proj, Vec::new()));
         let scan =
             Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::RowOrdered);
         let mut worker = scan.worker();
@@ -1584,12 +1580,7 @@ mod tests {
                 "all segments were already covered by tail Suffix GET"
             );
 
-            let bp = Arc::new(Blueprint::compile(
-                None,
-                proj,
-                Vec::new(),
-                scandal::plan::RowSpace::Dense,
-            ));
+            let bp = Arc::new(Blueprint::compile(None, proj, Vec::new()));
             let scan =
                 Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::Unordered);
             let mut worker = scan.worker();
@@ -1680,7 +1671,6 @@ mod tests {
                 None,
                 ColMask::from_indices(Vec::new()),
                 aggs,
-                scandal::plan::RowSpace::Dense,
             ));
             let scan =
                 Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::Unordered);
@@ -1724,7 +1714,6 @@ mod tests {
                 Some(&pred),
                 ColMask::from_indices(vec![FieldId(0), FieldId(1)]),
                 Vec::new(),
-                scandal::plan::RowSpace::Dense,
             ));
             let pruned_plan = {
                 let mut fut = Box::pin(async {

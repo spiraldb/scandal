@@ -22,7 +22,7 @@ use scandal::compile::{Blueprint, CompareMode, CompareOp, PredicateExpr};
 use scandal::host::{HostIoDriver, LocalFileDriver, SyncPullScanner};
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::kernel::CoalesceConfig;
-use scandal::plan::{ColMask, FieldId, Plan, RowSpace};
+use scandal::plan::{ColMask, FieldId, Plan};
 use scandal::scan::{OrderMode, Scan};
 use scandal_parquet::ParquetPlanBuilder;
 use scandal_vortex::VortexPlanBuilder;
@@ -245,7 +245,6 @@ fn init_scan(init: &InitInfo) -> Result<ScandalInitData, Box<dyn Error>> {
         bind.filter.as_ref(),
         proj_mask,
         Vec::new(),
-        RowSpace::Dense,
     ));
 
     let plan: Arc<Plan> = if bind.is_vortex {
@@ -286,10 +285,7 @@ fn init_scan(init: &InitInfo) -> Result<ScandalInitData, Box<dyn Error>> {
     })
 }
 
-fn poll_chunk(
-    init: &ScandalInitData,
-    output: &mut DataChunkHandle,
-) -> Result<(), Box<dyn Error>> {
+fn poll_chunk(init: &ScandalInitData, output: &mut DataChunkHandle) -> Result<(), Box<dyn Error>> {
     loop {
         if let Some((batch, offset)) = {
             let mut pending = init.pending_batches.lock();
@@ -442,7 +438,9 @@ fn fill_data_chunk(
                 }
             }
             other => {
-                return Err(format!("unsupported Arrow DataType in scandal-duckdb: {other:?}").into());
+                return Err(
+                    format!("unsupported Arrow DataType in scandal-duckdb: {other:?}").into(),
+                );
             }
         }
     }
@@ -497,10 +495,7 @@ fn arrow_type_to_duckdb(dt: &DataType) -> Result<LogicalTypeHandle, Box<dyn Erro
     Ok(LogicalTypeHandle::from(id))
 }
 
-fn parse_filter_expr(
-    s: &str,
-    schema: &SchemaRef,
-) -> Result<Option<PredicateExpr>, Box<dyn Error>> {
+fn parse_filter_expr(s: &str, schema: &SchemaRef) -> Result<Option<PredicateExpr>, Box<dyn Error>> {
     use vortex_array::scalar::Scalar;
     let mut parts = Vec::new();
     for raw in s.split(" AND ") {
@@ -543,10 +538,7 @@ fn parse_filter_expr(
                 Scalar::from(val_str.parse::<i64>()?),
                 CompareMode::TotalOrder,
             ),
-            DataType::Float64 => (
-                Scalar::from(val_str.parse::<f64>()?),
-                CompareMode::Float,
-            ),
+            DataType::Float64 => (Scalar::from(val_str.parse::<f64>()?), CompareMode::Float),
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
                 (Scalar::from(val_str), CompareMode::TotalOrder)
             }

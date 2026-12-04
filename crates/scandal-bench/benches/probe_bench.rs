@@ -47,7 +47,7 @@ use scandal::io::{
     ReadTarget,
 };
 use scandal::kernel::{SortOrder, ZoneKeySpan};
-use scandal::plan::{ColMask, FieldId, IoCx, Plan, RowSpace};
+use scandal::plan::{ColMask, FieldId, IoCx, Plan};
 use scandal::probe::{
     MatchMode, PointProbeProgress, Probe, ProbeBatch, ProbeRouter, ProbeWave, RoutedSubWave,
     RowAddress, SortedProbe, SortedProbeOrderMode, SortedProbeProgress,
@@ -763,12 +763,7 @@ async fn bench_full_scan_single_pass(
         p
     };
 
-    let bp = Arc::new(Blueprint::compile(
-        None,
-        proj_mask,
-        Vec::new(),
-        RowSpace::Dense,
-    ));
+    let bp = Arc::new(Blueprint::compile(None, proj_mask, Vec::new()));
     let scan = Arc::new(
         Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::Unordered)
             .with_session(session.clone()),
@@ -1407,7 +1402,6 @@ fn partition_sorted_plan_and_keys<'a>(
 
         let sub_plan = Arc::new(Plan::Concat {
             row_count: sub_rows,
-            row_space: RowSpace::Dense,
             dtype: dtype.clone(),
             children: sub_children,
         });
@@ -1455,13 +1449,8 @@ async fn bench_sorted_probe_mode(
         Box::new(PredicateExpr::IsNull(FieldId(0))),
         Box::new(PredicateExpr::IsNotNull(FieldId(0))),
     );
-    let pq_meta_conjuncts = Blueprint::compile(
-        Some(&key_marker),
-        proj_mask.clone(),
-        Vec::new(),
-        RowSpace::Dense,
-    )
-    .conjuncts;
+    let pq_meta_conjuncts =
+        Blueprint::compile(Some(&key_marker), proj_mask.clone(), Vec::new()).conjuncts;
 
     let mut samples: Vec<SortedModeResult> = Vec::with_capacity(iters);
 

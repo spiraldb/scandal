@@ -50,8 +50,8 @@ use scandal::split::SplitProgress;
 use scandal::{
     ByteRead, CoalesceConfig, ColMask, DeleteSource, FieldId, IoCx, IoIntent, IoLimits, IoRequest,
     IoScheduler, LoserTree, MergeOutput, MergePolicy, ObjectId, ObjectIdentity, ObjectSpec,
-    OrderMode, Plan, Priority, ProbeProgress, Progress, ReadResult, RowSet, RowSpace, Scan,
-    SemiJoin, SortOrder, ZoneKeySpan,
+    OrderMode, Plan, Priority, ProbeProgress, Progress, ReadResult, RowSet, Scan, SemiJoin,
+    SortOrder, ZoneKeySpan,
 };
 use scandal_bench::{DatasetGen, DatasetKind, ThrottledMetrics, ThrottledObjectStore};
 use scandal_iceberg::{PosDeleteSource, PuffinDv};
@@ -706,13 +706,8 @@ async fn bench_semi_join_parquet(
         Box::new(PredicateExpr::IsNull(FieldId(0))),
         Box::new(PredicateExpr::IsNotNull(FieldId(0))),
     );
-    let meta_conjuncts = Blueprint::compile(
-        Some(&key_marker),
-        proj_mask.clone(),
-        Vec::new(),
-        RowSpace::Dense,
-    )
-    .conjuncts;
+    let meta_conjuncts =
+        Blueprint::compile(Some(&key_marker), proj_mask.clone(), Vec::new()).conjuncts;
 
     for iter in 0..=iters {
         if let Some(t) = throttled {
@@ -1089,12 +1084,7 @@ async fn bench_full_scan_vortex(
         }
 
         let field = build_arrow_target_field_fast(session, &dtype, cols)?;
-        let bp = Arc::new(Blueprint::compile(
-            None,
-            proj_mask.clone(),
-            Vec::new(),
-            RowSpace::Dense,
-        ));
+        let bp = Arc::new(Blueprint::compile(None, proj_mask.clone(), Vec::new()));
         let scan = Arc::new(Scan::open_with_scheduler(
             plan,
             bp,
@@ -1142,12 +1132,7 @@ async fn bench_full_scan_parquet(
 ) -> BenchResult<(f64, Option<ThrottledMetrics>)> {
     let is_cloud = local_fs_path.is_none();
     let proj_mask = ColMask::from_indices(cols.iter().copied().map(FieldId).collect());
-    let bp = Arc::new(Blueprint::compile(
-        None,
-        proj_mask.clone(),
-        Vec::new(),
-        RowSpace::Dense,
-    ));
+    let bp = Arc::new(Blueprint::compile(None, proj_mask.clone(), Vec::new()));
     let mut samples = Vec::with_capacity(iters);
 
     for iter in 0..=iters {
@@ -2096,12 +2081,7 @@ async fn bench_puffin_dv_vortex_nvme(
     iters: usize,
 ) -> BenchResult<f64> {
     let proj_mask = ColMask::from_indices(cols.iter().copied().map(FieldId).collect());
-    let bp = Arc::new(Blueprint::compile(
-        None,
-        proj_mask.clone(),
-        Vec::new(),
-        RowSpace::Dense,
-    ));
+    let bp = Arc::new(Blueprint::compile(None, proj_mask.clone(), Vec::new()));
     let mut samples = Vec::with_capacity(iters);
 
     for iter in 0..=iters {
@@ -2240,12 +2220,7 @@ fn attach_dv_per_morsel(plan: &Arc<Plan>, dv: &RowSet, dtype: &DType) -> Arc<Pla
         Plan::Zoned { data, .. } => data,
         _ => plan,
     };
-    if let Plan::Concat {
-        children,
-        row_space,
-        ..
-    } = base.as_ref()
-    {
+    if let Plan::Concat { children, .. } = base.as_ref() {
         let mut out_children = Vec::with_capacity(children.len());
         let mut offset = 0u64;
         let mut kept_rows = 0u64;
@@ -2270,7 +2245,6 @@ fn attach_dv_per_morsel(plan: &Arc<Plan>, dv: &RowSet, dtype: &DType) -> Arc<Pla
         }
         return Arc::new(Plan::Concat {
             row_count: kept_rows,
-            row_space: *row_space,
             dtype: dtype.clone(),
             children: out_children,
         });
@@ -2349,12 +2323,7 @@ async fn bench_pruned_iceberg_zero_delete_io_s3(
         col: FieldId(0),
         lit: Scalar::from(10_400_i32),
     };
-    let bp = Arc::new(Blueprint::compile(
-        Some(&pred),
-        ColMask::all(),
-        Vec::new(),
-        RowSpace::Dense,
-    ));
+    let bp = Arc::new(Blueprint::compile(Some(&pred), ColMask::all(), Vec::new()));
 
     let mut samples = Vec::with_capacity(iters);
     for iter in 0..=iters {
@@ -2405,7 +2374,6 @@ async fn bench_pruned_iceberg_zero_delete_io_s3(
 
         let root_plan = Arc::new(Plan::Concat {
             row_count: 6_000_000,
-            row_space: RowSpace::Dense,
             dtype: dt.clone(),
             children,
         });
@@ -2440,7 +2408,6 @@ async fn bench_pruned_iceberg_zero_delete_io_s3(
         let surv_rows_count: u64 = split_plans.iter().map(|p| p.row_count()).sum();
         let surv_root = Arc::new(Plan::Concat {
             row_count: surv_rows_count,
-            row_space: RowSpace::Dense,
             dtype: dt.clone(),
             children: split_plans,
         });

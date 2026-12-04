@@ -178,7 +178,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     println!("{}", "-".repeat(70));
     for (name, q_pq, q_db, q_spq, q_svx) in queries {
-        let run = |sql: &str| -> Result<i64, duckdb::Error> { conn.query_row(sql, [], |r| r.get(0)) };
+        let run =
+            |sql: &str| -> Result<i64, duckdb::Error> { conn.query_row(sql, [], |r| r.get(0)) };
         let (t_pq, v_pq) = bench_query(3, || run(&q_pq).unwrap_or(-1));
         let (t_db, v_db) = bench_query(3, || run(&q_db).unwrap_or(-1));
         let (t_spq, v_spq) = bench_query(3, || run(&q_spq).unwrap_or(-1));

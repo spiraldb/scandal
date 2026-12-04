@@ -47,7 +47,7 @@ use scandal::{
     ByteRead, CanonicalSlots, CoalesceConfig, ColMask, ConjunctEwmaTable, DynamicFilter, EvalCx,
     FieldId, FieldTable, Frontier, IoCx, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler,
     LeafNode, ObjectId, ObjectIdentity, ObjectSpec, OrderBuffer, OrderMode, Plan, Priority,
-    Progress, ReadBuffers, ReadResult, ReadTarget, RowLimit, RowSet, RowSpace, Scan, Scout, Worker,
+    Progress, ReadBuffers, ReadResult, ReadTarget, RowLimit, RowSet, Scan, Scout, Worker,
 };
 use scandal_bench::{
     ClientMetrics, DatasetGen, DatasetKind, HttpRangeObjectStore, HttpRangeProxyServer,
@@ -248,12 +248,7 @@ async fn verify_and_bench_s3_coalescing() -> BenchResult {
                 cols: col_plans,
             }),
         });
-        let bp = Arc::new(Blueprint::compile(
-            None,
-            ColMask::all(),
-            Vec::new(),
-            RowSpace::Dense,
-        ));
+        let bp = Arc::new(Blueprint::compile(None, ColMask::all(), Vec::new()));
         let scan = Arc::new(Scan::open_with_scheduler(
             plan,
             bp,
@@ -437,12 +432,7 @@ async fn verify_and_bench_row_ordered_limit_100() -> BenchResult {
             plan: child,
         });
     }
-    let bp = Arc::new(Blueprint::compile(
-        None,
-        ColMask::all(),
-        Vec::new(),
-        RowSpace::Dense,
-    ));
+    let bp = Arc::new(Blueprint::compile(None, ColMask::all(), Vec::new()));
     let order_buf = Arc::new(OrderBuffer::new(total_rows, Some(100)));
     let row_limit = Arc::new(RowLimit::bounded(100));
     let mut worker = Worker::new(
@@ -597,16 +587,10 @@ async fn verify_and_bench_rung2_http_fault_recovery() -> BenchResult {
 
     let plan = Arc::new(Plan::Concat {
         row_count: total_rows,
-        row_space: RowSpace::Dense,
         dtype: struct_dt,
         children,
     });
-    let bp = Arc::new(Blueprint::compile(
-        None,
-        ColMask::all(),
-        Vec::new(),
-        RowSpace::Dense,
-    ));
+    let bp = Arc::new(Blueprint::compile(None, ColMask::all(), Vec::new()));
     let scan = Arc::new(Scan::open_with_scheduler(
         plan,
         bp,
@@ -932,12 +916,7 @@ fn build_scandal_blueprint(spec: &Rung2QuerySpec) -> Arc<Blueprint> {
             },
         ])),
     };
-    Arc::new(Blueprint::compile(
-        pred.as_ref(),
-        proj_mask,
-        Vec::new(),
-        RowSpace::Dense,
-    ))
+    Arc::new(Blueprint::compile(pred.as_ref(), proj_mask, Vec::new()))
 }
 
 async fn run_parquet_rs_once(

@@ -28,7 +28,7 @@ use scandal::io::{
     ReadResult,
 };
 use scandal::kernel::RowSet;
-use scandal::plan::{ColMask, DeleteSource, FieldId, IoCx, LazyNode, Plan, RowSpace};
+use scandal::plan::{ColMask, DeleteSource, FieldId, IoCx, LazyNode, Plan};
 use scandal::split::{
     LazyExpansion, PrefetchedMetaStore, Split, SplitDescriptor, SplitProgress, SplitState,
     WindowedPlan,
@@ -392,7 +392,6 @@ fn open_eager_multi_file_plan(
 
     Ok(Arc::new(Plan::Concat {
         row_count: total_rows,
-        row_space: RowSpace::Dense,
         dtype: table_dtype(),
         children,
     }))
@@ -451,7 +450,6 @@ fn splitter_balanced_mixed_lazy_vortex_and_parquet_bit_identical_to_unsplit_scan
     ];
     let root_lazy_plan = Arc::new(Plan::Concat {
         row_count: 8_000,
-        row_space: RowSpace::Dense,
         dtype: dt,
         children: lazy_children,
     });
@@ -489,12 +487,7 @@ fn splitter_balanced_mixed_lazy_vortex_and_parquet_bit_identical_to_unsplit_scan
         }
     }
 
-    let bp = Arc::new(Blueprint::compile(
-        None,
-        ColMask::all(),
-        Vec::new(),
-        RowSpace::Dense,
-    ));
+    let bp = Arc::new(Blueprint::compile(None, ColMask::all(), Vec::new()));
 
     // Execute every `Split` independently via 2-worker `RowOrdered` `Scan`!
     let mut union_rows = Vec::with_capacity(8_000);
@@ -571,12 +564,7 @@ fn splitter_prunes_dead_vortex_and_parquet_files_before_balancing() -> VortexRes
             lit: Scalar::from(5_500_i64),
         },
     ]);
-    let bp = Arc::new(Blueprint::compile(
-        Some(&pred),
-        ColMask::all(),
-        Vec::new(),
-        RowSpace::Dense,
-    ));
+    let bp = Arc::new(Blueprint::compile(Some(&pred), ColMask::all(), Vec::new()));
 
     let scheduler = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
     let mut store = InMemStore::default();
@@ -591,7 +579,6 @@ fn splitter_prunes_dead_vortex_and_parquet_files_before_balancing() -> VortexRes
     let conj_arc: Arc<[_]> = Arc::from(bp.conjuncts.clone());
     let plan = Arc::new(Plan::Concat {
         row_count: 6_000,
-        row_space: RowSpace::Dense,
         dtype: dt.clone(),
         children: vec![
             Arc::new(Plan::Lazy(Arc::new(VortexLazyFileNode::new(
@@ -761,7 +748,6 @@ fn splitter_descriptor_wire_roundtrip_and_zero_metadata_gets_on_remote_workers()
     let dt = table_dtype();
     let coord_plan = Arc::new(Plan::Concat {
         row_count: 4_000,
-        row_space: RowSpace::Dense,
         dtype: dt.clone(),
         children: vec![
             Arc::new(Plan::Lazy(Arc::new(VortexLazyFileNode::new(
@@ -794,12 +780,7 @@ fn splitter_descriptor_wire_roundtrip_and_zero_metadata_gets_on_remote_workers()
         .map(|sp| SplitDescriptor::encode_batch(&sp.descriptors))
         .collect();
 
-    let bp = Arc::new(Blueprint::compile(
-        None,
-        ColMask::all(),
-        Vec::new(),
-        RowSpace::Dense,
-    ));
+    let bp = Arc::new(Blueprint::compile(None, ColMask::all(), Vec::new()));
     let mut remote_union_rows = Vec::with_capacity(4_000);
     let mut remote_metadata_gets = 0usize;
 
@@ -955,12 +936,7 @@ fn splitter_deleted_files_prune_before_delete_io_and_balance_live_rows() -> Vort
         col: FieldId(0),
         lit: Scalar::from(1_000_i64),
     };
-    let bp = Arc::new(Blueprint::compile(
-        Some(&pred),
-        ColMask::all(),
-        Vec::new(),
-        RowSpace::Dense,
-    ));
+    let bp = Arc::new(Blueprint::compile(Some(&pred), ColMask::all(), Vec::new()));
 
     let calls_pruned = Arc::new(AtomicUsize::new(0));
     let calls_all_del = Arc::new(AtomicUsize::new(0));
@@ -974,7 +950,6 @@ fn splitter_deleted_files_prune_before_delete_io_and_balance_live_rows() -> Vort
     let conj_arc: Arc<[_]> = Arc::from(bp.conjuncts.clone());
     let plan = Arc::new(Plan::Concat {
         row_count: 4_000,
-        row_space: RowSpace::Dense,
         dtype: dt.clone(),
         children: vec![
             // File 0 (`0..1000`): Pruned by `id >= 1000` -> `CountingDeleteSource` MUST NOT be called!
@@ -1101,7 +1076,6 @@ impl LazyNode for CountingManifestNode {
         self.expansions.fetch_add(1, Ordering::SeqCst);
         let plan = Arc::new(Plan::Concat {
             row_count: self.row_count,
-            row_space: RowSpace::Dense,
             dtype: self.dtype.clone(),
             children: self.children.clone(),
         });
@@ -1253,12 +1227,7 @@ fn splitter_partial_zone_pruning_rowgroup_granularity_and_io_error_propagation()
             lit: Scalar::from(1_000_i64),
         }),
     );
-    let bp = Arc::new(Blueprint::compile(
-        Some(&pred),
-        ColMask::all(),
-        Vec::new(),
-        RowSpace::Dense,
-    ));
+    let bp = Arc::new(Blueprint::compile(Some(&pred), ColMask::all(), Vec::new()));
 
     let mut splitter = Scan::splitter(zoned_plan, 4)
         .with_scheduler(Arc::clone(&sched))
@@ -1553,7 +1522,6 @@ fn splitter_multi_rtt_concurrent_lazy_nodes_and_r6_float_zero_nan_soundness() ->
 
     let root = Arc::new(Plan::Concat {
         row_count: 2_000,
-        row_space: RowSpace::Dense,
         dtype: table_dtype(),
         children: vec![
             Arc::new(Plan::Lazy(Arc::new(TwoRttLazyNode {
@@ -1614,7 +1582,6 @@ fn splitter_multi_rtt_concurrent_lazy_nodes_and_r6_float_zero_nan_soundness() ->
         Some(&pred_neg_zero),
         ColMask::all(),
         Vec::new(),
-        RowSpace::Dense,
     ));
     let mut sp_nz = Scan::splitter(Arc::clone(&float_zoned), 2)
         .with_scheduler(Arc::clone(&sched))
@@ -1637,7 +1604,6 @@ fn splitter_multi_rtt_concurrent_lazy_nodes_and_r6_float_zero_nan_soundness() ->
         Some(&pred_neq),
         ColMask::all(),
         Vec::new(),
-        RowSpace::Dense,
     ));
     let mut sp_neq = Scan::splitter(Arc::clone(&float_zoned), 2)
         .with_scheduler(Arc::clone(&sched))
@@ -1660,7 +1626,6 @@ fn splitter_multi_rtt_concurrent_lazy_nodes_and_r6_float_zero_nan_soundness() ->
         Some(&pred_gt),
         ColMask::all(),
         Vec::new(),
-        RowSpace::Dense,
     ));
     let mut sp_gt = Scan::splitter(float_zoned, 2)
         .with_scheduler(Arc::clone(&sched))

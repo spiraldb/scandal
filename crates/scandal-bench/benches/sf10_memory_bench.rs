@@ -49,7 +49,7 @@ use scandal::budget::SegmentBudget;
 use scandal::compile::{Blueprint, CompareMode, CompareOp, PredicateExpr};
 use scandal::host::{IoPumpMode, LocalFileDriver, PartitionStream, SharedIoPump};
 use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
-use scandal::plan::{ColMask, FieldId, IoCx, Plan, RowSpace};
+use scandal::plan::{ColMask, FieldId, IoCx, Plan};
 use scandal::scan::{OrderMode, Scan};
 use scandal_datafusion::{
     ScandalExec, ScandalFormat, ScandalTableConfig, ScandalTableProvider, default_scandal_session,
@@ -1759,12 +1759,8 @@ async fn run_direct_segment_budget_suite(
                         ]),
                     )
                 };
-                let blueprint = Arc::new(Blueprint::compile(
-                    pred_opt.as_ref(),
-                    proj_cols,
-                    Vec::new(),
-                    RowSpace::Dense,
-                ));
+                let blueprint =
+                    Arc::new(Blueprint::compile(pred_opt.as_ref(), proj_cols, Vec::new()));
                 let open_cols = blueprint.masks.total_cols.clone();
                 let filter_mask = {
                     let mut all = Vec::new();
@@ -1806,7 +1802,6 @@ async fn run_direct_segment_budget_suite(
                 let total_plan_rows: u64 = child_plans.iter().map(|p| p.row_count()).sum();
                 let root_plan = Arc::new(Plan::Concat {
                     row_count: total_plan_rows,
-                    row_space: RowSpace::Dense,
                     dtype: DType::Null,
                     children: child_plans,
                 });

@@ -38,9 +38,7 @@ use scandal::io::{
     IoScheduler, MemoryPlacement, ObjectId, ObjectIdentity, ObjectSpec, PhysicalRead, Priority,
     ReadResult, ReadTarget,
 };
-use scandal::plan::{
-    ColMask, EvalCx, FieldId, FieldTable, LeafNode, Plan, ReadBuffers, RowSet, RowSpace,
-};
+use scandal::plan::{ColMask, EvalCx, FieldId, FieldTable, LeafNode, Plan, ReadBuffers, RowSet};
 use scandal::scan::{OrderMode, Progress, Scan};
 
 // ============================================================================
@@ -560,7 +558,6 @@ mod tests {
             None,
             ColMask::from_indices(vec![FieldId(0)]),
             Vec::new(),
-            RowSpace::Dense,
         ));
         let scan =
             Scan::open_with_scheduler(root, bp, Arc::clone(&scheduler), OrderMode::RowOrdered);
@@ -936,7 +933,6 @@ mod tests {
         };
         let root = Arc::new(Plan::Concat {
             row_count: 16,
-            row_space: RowSpace::Dense,
             dtype: struct_dt,
             children,
         });
@@ -944,7 +940,6 @@ mod tests {
             None,
             ColMask::from_indices(vec![FieldId(0)]),
             Vec::new(),
-            RowSpace::Dense,
         ));
         let scan =
             Scan::open_with_scheduler(root, bp, Arc::clone(&scheduler), OrderMode::RowOrdered);
@@ -1024,7 +1019,6 @@ mod tests {
             None,
             ColMask::from_indices(vec![FieldId(0)]),
             Vec::new(),
-            RowSpace::Dense,
         ));
         let scan_a = Scan::open_with_scheduler(root_a, bp_a, scheduler_a, OrderMode::RowOrdered);
         let out_a = drive_scan(&scan_a, &read_at_driver, 2)?;
@@ -1100,7 +1094,6 @@ mod tests {
         });
         let root_b = Arc::new(Plan::Concat {
             row_count: 8,
-            row_space: RowSpace::Dense,
             dtype: struct_dt,
             children: vec![c0, c1],
         });
@@ -1108,7 +1101,6 @@ mod tests {
             None,
             ColMask::from_indices(vec![FieldId(0)]),
             Vec::new(),
-            RowSpace::Dense,
         ));
         let scan_b = Scan::open_with_scheduler(root_b, bp_b, scheduler_b, OrderMode::RowOrdered);
         let out_b = drive_scan(&scan_b, &seg_driver, 2)?;

@@ -27,7 +27,7 @@ use parquet::arrow::async_reader::{ParquetObjectReader, ParquetRecordBatchStream
 use scandal::compile::Blueprint;
 use scandal::{
     ByteRead, ColMask, FieldId, IoCx, IoLimits, IoScheduler, ObjectSpec, OrderMode, Progress,
-    ReadResult, RowSpace, Scan, WorkerStats,
+    ReadResult, Scan, WorkerStats,
 };
 use scandal_bench::{DatasetGen, DatasetKind, RunMetrics, ThrottledObjectStore};
 use scandal_vortex::{ObjectStoreIoPump, VortexPlanBuilder};
@@ -762,12 +762,7 @@ async fn measure_scandal_vortex_median(
             .await?
         } else {
             let arrow_target_field = build_arrow_target_field(session, &dtype, cols)?;
-            let blueprint = Arc::new(Blueprint::compile(
-                None,
-                proj_mask,
-                Vec::new(),
-                RowSpace::Dense,
-            ));
+            let blueprint = Arc::new(Blueprint::compile(None, proj_mask, Vec::new()));
             let scan = Arc::new(Scan::open_with_scheduler(
                 plan,
                 blueprint,
@@ -958,12 +953,7 @@ async fn run_scandal_nvme_to_arrow(
     }
 
     let target_field = build_arrow_target_field(&session, dtype, cols)?;
-    let blueprint = Arc::new(Blueprint::compile(
-        None,
-        proj_mask,
-        Vec::new(),
-        RowSpace::Dense,
-    ));
+    let blueprint = Arc::new(Blueprint::compile(None, proj_mask, Vec::new()));
     let scan = Arc::new(Scan::open_with_scheduler(
         plan,
         blueprint,
@@ -1644,12 +1634,7 @@ async fn bench_scandal_vortex_filtered_or_agg(
         };
 
         let proj_mask = ColMask::from_indices(proj_cols.iter().map(|&c| FieldId(c)).collect());
-        let blueprint = Arc::new(Blueprint::compile(
-            pred_opt.as_ref(),
-            proj_mask,
-            aggs,
-            RowSpace::Dense,
-        ));
+        let blueprint = Arc::new(Blueprint::compile(pred_opt.as_ref(), proj_mask, aggs));
 
         #[cfg(unix)]
         let opened_local_fd: Option<Arc<File>> = match local_fs_path {

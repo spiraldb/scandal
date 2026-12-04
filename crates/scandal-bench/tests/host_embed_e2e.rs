@@ -49,7 +49,7 @@ use scandal::host::{
     ObjectStoreDriver, PartitionStream, RecordBatchStream, SharedIoPump, SyncPullScanner,
 };
 use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
-use scandal::plan::{ColMask, FieldId, Plan, RowSpace};
+use scandal::plan::{ColMask, FieldId, Plan};
 use scandal::scan::{OrderMode, Scan};
 use scandal_parquet::ParquetPlanBuilder;
 use scandal_vortex::{VortexDynamicZones, VortexPlanBuilder};
@@ -246,7 +246,6 @@ fn mid_scan_dynamic_filter_prunes_vortex_and_parquet_zones_with_zero_extra_leaf_
             None,
             ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
             Vec::new(),
-            RowSpace::Dense,
         ));
 
         // --- Baseline full scan GET counts (without DynamicFilter) ---
@@ -482,7 +481,6 @@ fn limit_100_early_cancel_stops_cleanly_with_bounded_io_and_zero_leaked_budget_p
             None,
             ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
             Vec::new(),
-            RowSpace::Dense,
         ));
 
         // 1. Engine-enforced `LIMIT 100` (`with_row_limit(100)`) via `SyncPullScanner`:
@@ -613,7 +611,6 @@ fn heterogeneous_vortex_plus_parquet_concat_streams_identical_arrow_batches() ->
             Some(&filter),
             ColMask::from_indices(vec![FieldId(0), FieldId(1), FieldId(2)]),
             Vec::new(),
-            RowSpace::Dense,
         ));
 
         // --- Path A: Async `RecordBatchStream` backed by `ObjectStoreDriver` (`InMemory` ObjectStore) ---
@@ -680,7 +677,6 @@ fn heterogeneous_vortex_plus_parquet_concat_streams_identical_arrow_batches() ->
 
         let async_concat = Arc::new(Plan::Concat {
             row_count: 1200,
-            row_space: RowSpace::Dense,
             dtype: async_pq_plan
                 .row_count()
                 .checked_add(0)
@@ -752,7 +748,6 @@ fn heterogeneous_vortex_plus_parquet_concat_streams_identical_arrow_batches() ->
         )?;
         let sync_concat = Arc::new(Plan::Concat {
             row_count: 1200,
-            row_space: RowSpace::Dense,
             dtype: DType::Struct(
                 vortex_array::dtype::StructFields::new(
                     FieldNames::from(["id", "score", "tag"]),
@@ -884,7 +879,6 @@ fn dynamic_filter_constant_zone_hash_eq_nan_monotonic_bloom_and_single_leaf() ->
             None,
             ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
             Vec::new(),
-            RowSpace::Dense,
         ));
         let df = Arc::new(DynamicFilter::new());
         // Verify `f64::NAN` bounds are safely ignored without poisoning `min`/`max`:
@@ -954,12 +948,7 @@ fn dynamic_filter_constant_zone_hash_eq_nan_monotonic_bloom_and_single_leaf() ->
     let leaf_plan = Arc::new(Plan::Leaf(Arc::new(MemPrimLeaf(
         PrimitiveArray::from_iter([10_i64, 25, 40, 55, 70]).into_array(),
     ))));
-    let leaf_bp = Arc::new(Blueprint::compile(
-        None,
-        ColMask::all(),
-        Vec::new(),
-        RowSpace::Dense,
-    ));
+    let leaf_bp = Arc::new(Blueprint::compile(None, ColMask::all(), Vec::new()));
     let leaf_df = Arc::new(DynamicFilter::new());
     leaf_df.publish_bounds(FieldId(0), 20_i64, 55_i64);
     let leaf_scan = Arc::new(
@@ -1043,7 +1032,6 @@ fn multi_partition_shared_io_pump_modes_and_sibling_early_drop_isolation() -> Vo
                 None,
                 ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
                 Vec::new(),
-                RowSpace::Dense,
             ));
             let scan = Arc::new(Scan::open_with_scheduler(
                 zoned_vx,
@@ -1150,7 +1138,6 @@ fn multi_partition_shared_io_pump_modes_and_sibling_early_drop_isolation() -> Vo
             None,
             ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
             Vec::new(),
-            RowSpace::Dense,
         ));
         let scan = Arc::new(Scan::open_with_scheduler(
             pq_plan,
@@ -1225,7 +1212,6 @@ fn multi_partition_shared_io_pump_modes_and_sibling_early_drop_isolation() -> Vo
                 None,
                 ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
                 Vec::new(),
-                RowSpace::Dense,
             ));
 
             // Share ONE `SharedIoPump` across two completely staggered scans (`active_partitions`

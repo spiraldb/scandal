@@ -29,8 +29,7 @@ mod tests {
         ReadResult, ReadTarget,
     };
     use crate::plan::{
-        ColMask, EvalCx, FieldId, FieldTable, LeafNode, Plan, ReadBuffers, RowSet, RowSpace,
-        ZoneSource,
+        ColMask, EvalCx, FieldId, FieldTable, LeafNode, Plan, ReadBuffers, RowSet, ZoneSource,
     };
 
     use super::{OrderMode, Progress, Scan};
@@ -156,15 +155,9 @@ mod tests {
             })
         };
 
-        let bp = Arc::new(Blueprint::compile(
-            None,
-            ColMask::all(),
-            Vec::new(),
-            RowSpace::Dense,
-        ));
+        let bp = Arc::new(Blueprint::compile(None, ColMask::all(), Vec::new()));
         let dummy_plan = Arc::new(Plan::Concat {
             row_count: 200,
-            row_space: RowSpace::Dense,
             dtype: struct_dtype.clone(),
             children: Vec::new(),
         });
@@ -180,7 +173,6 @@ mod tests {
         let s1 = make_struct(obj, 100);
         let real_plan = Arc::new(Plan::Concat {
             row_count: 200,
-            row_space: RowSpace::Dense,
             dtype: struct_dtype,
             children: vec![s0, s1],
         });
@@ -302,7 +294,6 @@ mod tests {
             Some(&filter),
             ColMask::all(),
             Vec::new(),
-            RowSpace::Dense,
         ));
         let scan = Scan::open(zoned, bp, OrderMode::Unordered);
         let mut w = scan.worker();
@@ -354,16 +345,10 @@ mod tests {
             .collect();
         let plan = Arc::new(Plan::Concat {
             row_count: 320,
-            row_space: RowSpace::Dense,
             dtype: i32_dtype,
             children,
         });
-        let bp = Arc::new(Blueprint::compile(
-            None,
-            ColMask::all(),
-            Vec::new(),
-            RowSpace::Dense,
-        ));
+        let bp = Arc::new(Blueprint::compile(None, ColMask::all(), Vec::new()));
         let scan = Scan::open_with_scheduler(plan, bp, scheduler, OrderMode::RowOrdered);
 
         let mut workers = [scan.worker(), scan.worker(), scan.worker(), scan.worker()];
@@ -494,7 +479,6 @@ mod tests {
             Some(&filter),
             ColMask::from_indices(vec![FieldId(1)]),
             Vec::new(),
-            RowSpace::Dense,
         ));
         let scan = Scan::open(plan, bp, OrderMode::RowOrdered);
         let mut w = scan.worker();
@@ -608,7 +592,6 @@ mod tests {
             Some(&filter),
             ColMask::from_indices(vec![FieldId(2)]),
             Vec::new(),
-            RowSpace::Dense,
         ));
         let scan = Scan::open_with_scheduler(plan, bp, scheduler, OrderMode::RowOrdered);
         let mut w = scan.worker();
@@ -690,14 +673,8 @@ mod tests {
             row_count: 20_000,
             dtype,
             children,
-            row_space: RowSpace::Dense,
         });
-        let bp = Arc::new(Blueprint::compile(
-            None,
-            ColMask::all(),
-            Vec::new(),
-            RowSpace::Dense,
-        ));
+        let bp = Arc::new(Blueprint::compile(None, ColMask::all(), Vec::new()));
         let scan = Scan::open_with_scheduler(plan, bp, scheduler, OrderMode::RowOrdered)
             .with_row_limit(100);
         let mut workers: Vec<crate::scan::Worker> = (0..4).map(|_| scan.worker()).collect();
@@ -752,10 +729,9 @@ mod tests {
     }
 
     #[test]
-    fn zero_io_pushdown_aggregates_and_sparse_guard() {
+    fn zero_io_pushdown_aggregates_and_fallback() {
         use crate::compile::{AggFloatOrder, AggKind};
         use crate::plan::{AggSpec, IoCx, StatExpr, Summary, ZoneBounds, ZoneMask, ZoneSource};
-        use crate::scan::ScanAggState;
         use futures::FutureExt;
         use std::future::ready;
         use vortex_array::scalar::Scalar;
@@ -827,7 +803,7 @@ mod tests {
             },
         ];
 
-        // (a) RowSpace::Dense + exact zones => 0 leaf IoRequests!
+        // (a) Exact zones => 0 leaf IoRequests!
         let scheduler = Arc::new(crate::io::IoScheduler::new(
             crate::io::IoLimits::default(),
             None,
@@ -849,12 +825,7 @@ mod tests {
                 fallback_zone1: false,
             }),
         });
-        let bp = Arc::new(Blueprint::compile(
-            None,
-            ColMask::all(),
-            aggs.clone(),
-            RowSpace::Dense,
-        ));
+        let bp = Arc::new(Blueprint::compile(None, ColMask::all(), aggs.clone()));
         let scan =
             Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::Unordered);
         let mut w = scan.worker();
@@ -896,12 +867,7 @@ mod tests {
                 fallback_zone1: true,
             }),
         });
-        let bp_b = Arc::new(Blueprint::compile(
-            None,
-            ColMask::all(),
-            aggs.clone(),
-            RowSpace::Dense,
-        ));
+        let bp_b = Arc::new(Blueprint::compile(None, ColMask::all(), aggs.clone()));
         let scan_b =
             Scan::open_with_scheduler(plan_b, bp_b, Arc::clone(&scheduler_b), OrderMode::Unordered);
         let mut wb = scan_b.worker();
@@ -935,78 +901,6 @@ mod tests {
         assert_eq!(out_b[0], Scalar::from(1_000_u64));
         assert_eq!(out_b[1], Scalar::from(Some(10.0_f64)));
         assert_eq!(out_b[2], Scalar::from(Some(999.0_f64)));
-
-        // (c) RowSpace::Sparse MUST reject 0-I/O COUNT(*) and evaluate leaf rows
-        assert!(!ScanAggState::can_pushdown(
-            RowSpace::Sparse { stride: 1 },
-            true
-        ));
-        let scheduler_c = Arc::new(crate::io::IoScheduler::new(
-            crate::io::IoLimits::default(),
-            None,
-        ));
-        let obj_c = scheduler_c.register(crate::io::ObjectSpec {
-            len: Some(4_000),
-            concurrency: 4,
-            coalesce: Some(crate::io::CoalesceConfig::in_memory()),
-            identity: crate::io::ObjectIdentity::named("agg-sparse"),
-        });
-        let plan_c = Arc::new(Plan::Zoned {
-            data: Arc::new(Plan::Leaf(Arc::new(IoLeaf {
-                object: obj_c,
-                offset: 0,
-                rows: 1_000,
-                dtype,
-            }))),
-            zones: Arc::new(AggZones {
-                fallback_zone1: false,
-            }),
-        });
-        let bp_c = Arc::new(Blueprint::compile(
-            None,
-            ColMask::all(),
-            aggs,
-            RowSpace::Sparse { stride: 1 },
-        ));
-        let scan_c =
-            Scan::open_with_scheduler(plan_c, bp_c, Arc::clone(&scheduler_c), OrderMode::Unordered);
-        let mut wc = scan_c.worker();
-        let mut reads_c = Vec::new();
-        let mut saw_io = false;
-        for i in 0..32 {
-            if matches!(wc.step((i + 1) * 1_000).expect("step"), Progress::Done) {
-                break;
-            }
-            reads_c.clear();
-            scheduler_c.take_reads(16, &mut reads_c);
-            if !reads_c.is_empty() {
-                saw_io = true;
-            }
-            for pr in &reads_c {
-                let len = match pr.read {
-                    ByteRead::Range { len, .. } | ByteRead::Suffix { len } => {
-                        usize::try_from(len).unwrap_or(0)
-                    }
-                };
-                let mut raw = Vec::with_capacity(len);
-                for r in 0..(len / 4) {
-                    raw.extend_from_slice(&i32::try_from(r).unwrap_or(0).to_le_bytes());
-                }
-                scheduler_c.complete(
-                    pr.id,
-                    Ok(ReadResult {
-                        bytes: BufferHandle::new_host(ByteBuffer::from(Bytes::from(raw))),
-                        object_len: None,
-                    }),
-                );
-            }
-        }
-        assert!(
-            saw_io,
-            "RowSpace::Sparse must reject 0-I/O COUNT(*) and read leaf rows"
-        );
-        let out_c = wc.agg_state().clone().finish();
-        assert_eq!(out_c[0], Scalar::from(1_000_u64));
     }
 
     #[test]
@@ -1110,7 +1004,6 @@ mod tests {
         let children = vec![make_child(0), make_child(80)];
         let concat = Arc::new(Plan::Concat {
             row_count: 20,
-            row_space: RowSpace::Dense,
             dtype: full_dtype,
             children,
         });
@@ -1123,7 +1016,6 @@ mod tests {
             None,
             ColMask::from_indices(vec![FieldId(1)]),
             Vec::new(),
-            RowSpace::Dense,
         ));
         let scan =
             Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::RowOrdered);

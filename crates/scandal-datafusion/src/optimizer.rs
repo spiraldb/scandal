@@ -4,9 +4,9 @@
 //! 2. [`TopKZoneOrderRule`]: Reorders zones/RowGroups in [`ScandalExec`] beneath `SortExec(fetch=K)`
 //!    in best-first order (`min` ASC / `max` DESC) so DataFusion's TopK `DynamicFilter` tightens on
 //!    the first morsel and prunes remaining zones in 0 leaf I/O.
-//! 3. [`SortedProbeJoinRule`] (`#[cfg(feature = "probe")]`): Rewrites `HashJoinExec(LeftSemi | LeftAnti | RightSemi | RightAnti)`
+//! 3. `SortedProbeJoinRule` (`#[cfg(feature = "probe")]`): Rewrites `HashJoinExec(LeftSemi | LeftAnti | RightSemi | RightAnti)`
 //!    against a declared-sorted [`ScandalExec`] (`ScandalTableConfig::with_sort_order`) onto
-//!    [`ScandalSortedProbeExec`] (`scandal::probe::sorted::SortedProbe`).
+//!    `ScandalSortedProbeExec` (`scandal::probe::sorted::SortedProbe`).
 
 use std::any::Any;
 use std::sync::Arc;
@@ -50,7 +50,7 @@ use crate::provider::ScandalFormat;
 
 /// Registers all `scandal-datafusion` [`PhysicalOptimizerRule`]s onto a DataFusion [`SessionStateBuilder`].
 ///
-/// Inserts [`AggregatePushdownRule`], [`SortedProbeJoinRule`], and [`TopKZoneOrderRule`] immediately
+/// Inserts [`AggregatePushdownRule`], `SortedProbeJoinRule`, and [`TopKZoneOrderRule`] immediately
 /// before `PushdownSort` and `FilterPushdown(post_optimization)` so:
 /// - `ProjectionPushdown` and `JoinSelection` have already narrowed projections and join modes,
 /// - `SortExec` above semi/anti-joins has not been pushed into `HashJoinExec`'s child, and

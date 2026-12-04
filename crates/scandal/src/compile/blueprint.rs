@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use vortex_array::dtype::DType;
 
-use crate::plan::{ColMask, FieldId, RowSpace};
+use crate::plan::{ColMask, FieldId};
 
 use super::conjunct::{ConjunctSplitter, PredicateExpr};
 use super::fn_props::AggregateFnProperties;
@@ -82,7 +82,6 @@ pub struct Blueprint {
     pub conjuncts: Vec<CompiledConjunct>,
     pub masks: QueryMasks,
     pub aggregates: Vec<AggKind>,
-    pub row_space: RowSpace,
     /// `Some(col)` iff ALL aggregates are `Min`/`Max` on the exact same `col`
     /// (enabling single-column extremal self-pruning).
     pub extremal_self_prune_col: Option<FieldId>,
@@ -95,9 +94,8 @@ impl Blueprint {
         filter: Option<&PredicateExpr>,
         project_cols: ColMask,
         aggregates: Vec<AggKind>,
-        row_space: RowSpace,
     ) -> Self {
-        let raw_conjuncts = ConjunctSplitter::split(filter, row_space);
+        let raw_conjuncts = ConjunctSplitter::split(filter);
         let masks = QueryMasks::compute(&raw_conjuncts, project_cols, &aggregates);
         let extremal_self_prune_col = Self::compute_extremal_self_prune_col(&aggregates);
 
@@ -116,7 +114,6 @@ impl Blueprint {
             conjuncts,
             masks,
             aggregates,
-            row_space,
             extremal_self_prune_col,
         }
     }

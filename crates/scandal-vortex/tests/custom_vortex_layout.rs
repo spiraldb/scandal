@@ -62,7 +62,7 @@ use scandal::host::{HostIoDriver, MemoryObjectDriver, RecordBatchStream};
 use scandal::io::{IoLimits, IoRequest, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::plan::{
     AggOp, AggSpec, ColMask, EvalCx, FieldId, FieldTable, IoCx, LeafNode, Plan, ReadBuffers,
-    RowSet, RowSpace, SeekGranularity, StatExpr, Summary, ZoneBounds, ZoneMask, ZoneSource,
+    RowSet, SeekGranularity, StatExpr, Summary, ZoneBounds, ZoneMask, ZoneSource,
 };
 use scandal::scan::{OrderMode, Scan};
 use scandal::split::SplitProgress;
@@ -467,7 +467,6 @@ impl VortexLayoutLowerer for CustomTenantStructLowerer {
 
         Ok(Arc::new(Plan::Concat {
             row_count: full_rows,
-            row_space: RowSpace::Dense,
             dtype: layout.dtype().clone(),
             children,
         }))
@@ -613,7 +612,6 @@ fn custom_vortex_layout_lowerer_runs_through_scan_splitter_and_host_stream_dynam
         Some(&split_filter),
         ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
         Vec::new(),
-        RowSpace::Dense,
     ));
 
     let mut splitter = Scan::splitter(Arc::clone(&custom_plan), 4)
@@ -681,7 +679,6 @@ fn custom_vortex_layout_lowerer_runs_through_scan_splitter_and_host_stream_dynam
         None,
         ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
         Vec::new(),
-        RowSpace::Dense,
     ));
     let dyn_scan = Arc::new(Scan::open_with_scheduler(
         custom_plan,

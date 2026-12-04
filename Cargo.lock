@@ -3383,7 +3383,6 @@ dependencies = [
  "scandal-iceberg",
  "scandal-orc",
  "scandal-parquet",
- "scandal-postgres",
  "scandal-vortex",
  "tempfile",
  "tokio",
@@ -3504,17 +3503,6 @@ dependencies = [
  "vortex-session",
  "vortex-temporal",
  "vortex-uuid",
-]
-
-[[package]]
-name = "scandal-postgres"
-version = "0.1.0"
-dependencies = [
- "futures",
- "scandal",
- "tokio",
- "vortex-array",
- "vortex-error",
 ]
 
 [[package]]

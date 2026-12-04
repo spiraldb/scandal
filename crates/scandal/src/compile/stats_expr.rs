@@ -184,7 +184,7 @@ impl FalsifyExpr {
     pub fn compile(pred: &PredicateExpr) -> Self {
         match pred {
             PredicateExpr::Literal(false) => Self::Always,
-            PredicateExpr::Literal(true) | PredicateExpr::Exists => Self::Never,
+            PredicateExpr::Literal(true) => Self::Never,
             PredicateExpr::IsNull(col) => Self::IsNull(*col),
             PredicateExpr::IsNotNull(col) => Self::IsNotNull(*col),
             PredicateExpr::Compare { op, mode, col, lit } => {
@@ -467,7 +467,7 @@ impl SatisfyExpr {
     #[must_use]
     pub fn compile(pred: &PredicateExpr) -> Self {
         match pred {
-            PredicateExpr::Literal(true) | PredicateExpr::Exists => Self::Always,
+            PredicateExpr::Literal(true) => Self::Always,
             PredicateExpr::IsNull(col) => Self::IsNull(*col),
             PredicateExpr::IsNotNull(col) => Self::IsNotNull(*col),
             PredicateExpr::Compare { op, mode, col, lit } => {

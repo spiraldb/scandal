@@ -1,4 +1,4 @@
-//! Core Plan IR (`RowSpace`, `Chunking`, `Plan`) and sub-plan helpers.
+//! Core Plan IR (`Chunking`, `Plan`) and sub-plan helpers.
 
 pub mod combinators;
 pub mod dict;
@@ -19,18 +19,6 @@ pub use traits::{
     StatExpr, StatOp, Summary, SummaryQuery, ZoneBounds, ZoneMask, ZoneSource,
 };
 
-/// Ordinal row-addressing density over `[0..row_count)`.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum RowSpace {
-    /// Every ordinal in `0..N` is one logical pre-filter row (Vortex, Parquet, ORC, Iceberg).
-    /// Enables 0-I/O `COUNT(*)` whenever live_rows equals `[lo..hi)`.
-    Dense,
-    /// Conservative monotonic upper bound (PostgreSQL `blkno * MaxHeapTuplesPerPage + offnum`).
-    /// Injects mandatory leaf-only `C_exists`: `VisibilityMap::all_visible` proves only `C_mvcc`,
-    /// never existence — preventing sparse dead/empty TIDs from corrupting aggregates.
-    Sparse { stride: u64 },
-}
-
 /// Output chunk boundary contract for emitted batches.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Chunking {
@@ -47,7 +35,6 @@ pub enum Chunking {
 pub enum Plan {
     Concat {
         row_count: u64,
-        row_space: RowSpace,
         dtype: DType,
         children: Vec<Arc<Plan>>,
     },

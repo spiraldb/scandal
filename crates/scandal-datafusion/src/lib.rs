@@ -9,7 +9,7 @@
 //!   output partitions, absorbing static filters, `LIMIT` (`fetch`), TopK zone ordering, and runtime
 //!   `HashJoinExec` / `SortExec` `DynamicFilterPhysicalExpr` pushdown.
 //! - [`optimizer`] (`register_scandal_rules`): [`AggregatePushdownRule`] ([`ScandalAggExec`]),
-//!   [`TopKZoneOrderRule`], and (`#[cfg(feature = "probe")]`) [`SortedProbeJoinRule`] ([`ScandalSortedProbeExec`]).
+//!   [`TopKZoneOrderRule`], and (`#[cfg(feature = "probe")]`) `SortedProbeJoinRule` (`ScandalSortedProbeExec`).
 
 pub mod agg_exec;
 pub mod exec;

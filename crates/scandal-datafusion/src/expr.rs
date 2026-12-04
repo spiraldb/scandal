@@ -1629,10 +1629,7 @@ fn extract_topk_lex_prefix_bound(
 
 fn predicate_can_yield_null(pred: &PredicateExpr, schema: &Schema) -> bool {
     match pred {
-        PredicateExpr::Literal(_)
-        | PredicateExpr::Exists
-        | PredicateExpr::IsNull(_)
-        | PredicateExpr::IsNotNull(_) => false,
+        PredicateExpr::Literal(_) | PredicateExpr::IsNull(_) | PredicateExpr::IsNotNull(_) => false,
         PredicateExpr::Column(col)
         | PredicateExpr::Compare { col, .. }
         | PredicateExpr::Contains { col, .. }

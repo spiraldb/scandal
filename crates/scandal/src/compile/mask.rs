@@ -98,7 +98,7 @@ impl QueryMasks {
 
     fn collect_cols(expr: &PredicateExpr, out: &mut Vec<FieldId>) {
         match expr {
-            PredicateExpr::Literal(_) | PredicateExpr::Exists => {}
+            PredicateExpr::Literal(_) => {}
             PredicateExpr::Column(id)
             | PredicateExpr::Compare { col: id, .. }
             | PredicateExpr::IsNull(id)

@@ -18,7 +18,7 @@ use scandal::io::{
     ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, ReadResult,
 };
 use scandal::morsel::SumResult;
-use scandal::plan::{ColMask, Plan, RowSpace};
+use scandal::plan::{ColMask, Plan};
 use scandal::{OrderMode, Progress, Scan, SumAccumulator};
 use scandal_iceberg::PosDeleteSource;
 use scandal_orc::OrcRowIndexZoneSource;
@@ -328,14 +328,8 @@ fn s7_mixed_format_vortex_parquet_iceberg_orc_single_scan() {
         row_count: 11,
         dtype: struct_dtype,
         children: vec![vx_plan, pq_plan, ice_plan, orc_plan],
-        row_space: RowSpace::Dense,
     });
-    let bp = Arc::new(Blueprint::compile(
-        None,
-        ColMask::all(),
-        Vec::new(),
-        RowSpace::Dense,
-    ));
+    let bp = Arc::new(Blueprint::compile(None, ColMask::all(), Vec::new()));
     let scan = Scan::open_with_scheduler(
         combined_plan,
         bp,
@@ -484,12 +478,7 @@ fn s3_nullable_vortex_struct_validity_propagation() {
         }
     };
 
-    let bp = Arc::new(Blueprint::compile(
-        None,
-        ColMask::all(),
-        Vec::new(),
-        RowSpace::Dense,
-    ));
+    let bp = Arc::new(Blueprint::compile(None, ColMask::all(), Vec::new()));
     let scan =
         Scan::open_with_scheduler(vx_plan, bp, Arc::clone(&scheduler), OrderMode::RowOrdered);
     let mut w = scan.worker();

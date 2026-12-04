@@ -19,7 +19,7 @@ mod tests {
     use vortex_array::dtype::{DType, Nullability, PType};
     use vortex_array::scalar::Scalar;
 
-    use crate::plan::{ColMask, FieldId, RowSpace};
+    use crate::plan::{ColMask, FieldId};
 
     use super::{
         AggFloatOrder, AggKind, Blueprint, CompareMode, CompareOp, DictPushdownCompiler,
@@ -154,7 +154,6 @@ mod tests {
                     order: AggFloatOrder::SkipNaN,
                 },
             ],
-            RowSpace::Dense,
         );
         assert!(bp_extremal.masks.total_cols.contains(FieldId(3)));
         assert_eq!(bp_extremal.extremal_self_prune_col, Some(FieldId(3)));
@@ -175,7 +174,6 @@ mod tests {
                     nan_policy: SumNanPolicy::Propagate,
                 },
             ],
-            RowSpace::Dense,
         );
         assert!(bp_mixed.masks.total_cols.contains(FieldId(3)));
         assert!(bp_mixed.masks.total_cols.contains(FieldId(4)));

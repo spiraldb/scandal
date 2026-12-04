@@ -16,7 +16,7 @@ use crate::io::{IoRequest, ObjectId};
 use crate::kernel::RowSet;
 use crate::plan::{
     ColMask, DeleteSource, EvalCx, FieldId, FieldTable, IoCx, KeySlice, LeafNode, Plan,
-    ReadBuffers, RowSpace, SeekGranularity, SortOrder,
+    ReadBuffers, SeekGranularity, SortOrder,
 };
 
 /// Pre-resolved 0-I/O [`DeleteSource`] attached to `Split::plan` after coordinator delete resolution.
@@ -235,10 +235,7 @@ impl WindowedPlan {
                 }
             }
             Plan::Concat {
-                row_space,
-                dtype,
-                children,
-                ..
+                dtype, children, ..
             } => {
                 let mut sliced_children = Vec::new();
                 let mut offset = 0u64;
@@ -264,7 +261,6 @@ impl WindowedPlan {
                 }
                 Arc::new(Plan::Concat {
                     row_count: win_len,
-                    row_space: *row_space,
                     dtype: dtype.clone(),
                     children: sliced_children,
                 })
@@ -307,17 +303,6 @@ impl WindowedPlan {
             Plan::Nested(node) => node.dtype().clone(),
             Plan::Lazy(node) => node.dtype().clone(),
             Plan::Leaf(node) => node.dtype().clone(),
-        }
-    }
-
-    /// Extracts the `RowSpace` of `plan`.
-    #[must_use]
-    pub fn row_space(plan: &Plan) -> RowSpace {
-        match plan {
-            Plan::Concat { row_space, .. } => *row_space,
-            Plan::Lazy(node) => node.row_space(),
-            Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => Self::row_space(data),
-            _ => RowSpace::Dense,
         }
     }
 

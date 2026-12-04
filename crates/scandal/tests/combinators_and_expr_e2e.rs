@@ -37,8 +37,8 @@ use scandal::io::{
 };
 use scandal::plan::{
     AggSpec, CastLeaf, ColMask, ConstantLeaf, ConstantZoneSource, DeleteSource, EvalCx, FieldId,
-    FieldMapping, FieldTable, IoCx, LeafNode, Plan, ReadBuffers, RemapFieldTable, RowSet, RowSpace,
-    ShareId, StatExpr, Summary, ZoneBounds, ZoneMask, ZoneSource,
+    FieldMapping, FieldTable, IoCx, LeafNode, Plan, ReadBuffers, RemapFieldTable, RowSet, ShareId,
+    StatExpr, Summary, ZoneBounds, ZoneMask, ZoneSource,
 };
 use scandal::scan::{OrderMode, Progress, Scan};
 
@@ -71,11 +71,10 @@ fn plan_dict(codes: Arc<Plan>, values: Arc<Plan>, share_id: u64) -> Arc<Plan> {
     })
 }
 
-fn plan_concat(children: Vec<Arc<Plan>>, dtype: DType, row_space: RowSpace) -> Arc<Plan> {
+fn plan_concat(children: Vec<Arc<Plan>>, dtype: DType) -> Arc<Plan> {
     let row_count = children.iter().map(|c| c.row_count()).sum();
     Arc::new(Plan::Concat {
         row_count,
-        row_space,
         dtype,
         children,
     })
@@ -446,7 +445,7 @@ fn hive_partition_constant_zone_prunes_dead_partition_and_satisfies_filter_zero_
             Scalar::utf8("2025-01-02", Nullability::Nullable),
         )],
     );
-    let root = plan_concat(vec![part_a, part_b], struct_dt, RowSpace::Dense);
+    let root = plan_concat(vec![part_a, part_b], struct_dt);
 
     // Query literal is NonNullable while partition scalar is Nullable — tests nullability-normalized stats!
     let pred = PredicateExpr::Compare {
@@ -461,7 +460,6 @@ fn hive_partition_constant_zone_prunes_dead_partition_and_satisfies_filter_zero_
         Some(&pred),
         ColMask::from_indices(vec![FieldId(1)]),
         Vec::new(),
-        RowSpace::Dense,
     ));
     let scan_proj = Scan::open_with_scheduler(
         Arc::clone(&root),
@@ -506,7 +504,6 @@ fn hive_partition_constant_zone_prunes_dead_partition_and_satisfies_filter_zero_
         Some(&pred),
         ColMask::from_indices(Vec::new()),
         vec![AggKind::CountStar],
-        RowSpace::Dense,
     ));
     let scan_cnt = Scan::open_with_scheduler(root, bp_cnt, scheduler, OrderMode::Unordered);
     let mut w = scan_cnt.worker();
@@ -753,11 +750,7 @@ fn schema_evolution_remap_cast_defaults_and_exact_row_id_across_zoned_deleted_co
     )?
     .into_plan();
 
-    let root = plan_concat(
-        vec![f1_plan, f2_plan, f3_plan],
-        table_dtype,
-        RowSpace::Dense,
-    );
+    let root = plan_concat(vec![f1_plan, f2_plan, f3_plan], table_dtype);
 
     // Filter: `user_id >= 100 AND nickname IS NULL`
     let pred = PredicateExpr::And(vec![
@@ -779,7 +772,6 @@ fn schema_evolution_remap_cast_defaults_and_exact_row_id_across_zoned_deleted_co
             FieldId(4),
         ]),
         Vec::new(),
-        RowSpace::Dense,
     ));
 
     let scan = Scan::open_with_scheduler(root, bp, scheduler, OrderMode::RowOrdered);
@@ -883,6 +875,27 @@ fn schema_evolution_remap_cast_defaults_and_exact_row_id_across_zoned_deleted_co
         matches!(wrapped_dict.as_ref(), Plan::Dict { .. }),
         "CastLeaf::wrap_plan must preserve Plan::Dict by casting its dictionary values"
     );
+
+    // Verify `CastLeaf::wrap_plan` passes through unchanged `Plan::Struct` zero-cost!
+    let nested_dt = DType::Struct(
+        StructFields::new(
+            ["x"].into_iter().collect(),
+            vec![DType::Primitive(PType::I32, Nullability::NonNullable)],
+        ),
+        Nullability::NonNullable,
+    );
+    let nested_struct = plan_struct(
+        VecFieldTable::new(
+            &["x"],
+            vec![plan_leaf(MemArrayLeaf::inline(
+                PrimitiveArray::from_iter([1_i32, 2]).into_array(),
+            ))],
+            vec![DType::Primitive(PType::I32, Nullability::NonNullable)],
+        ),
+        2,
+    );
+    let passed_struct = CastLeaf::wrap_plan(&nested_struct, nested_dt)?;
+    assert!(Arc::ptr_eq(&nested_struct, &passed_struct));
     Ok(())
 }
 
@@ -1115,12 +1128,11 @@ fn col_cmp_cross_column_zone_pruning_and_late_materialization_skips_payload_io()
         }),
     );
 
-    let root = plan_concat(vec![m0, m1, m2, m3], schema_dt, RowSpace::Dense);
+    let root = plan_concat(vec![m0, m1, m2, m3], schema_dt);
     let bp = Arc::new(Blueprint::compile(
         Some(&pred),
         ColMask::from_indices(vec![FieldId(2)]),
         Vec::new(),
-        RowSpace::Dense,
     ));
     let scan = Scan::open_with_scheduler(root, bp, scheduler, OrderMode::RowOrdered);
     let (batches, pruned) = drive_scan_with_mem_io(&scan, 2)?;
@@ -1360,13 +1372,11 @@ fn starts_with_ends_with_dict_pushdown_utf8_bounds_and_custom_predicate_late_mat
         Some(&full_pred),
         ColMask::from_indices(vec![FieldId(3)]),
         Vec::new(),
-        RowSpace::Dense,
     ));
 
     let root = plan_concat(
         vec![plan_struct(m_a_ft, 4), plan_struct(m_b_ft, 5)],
         schema_dt,
-        RowSpace::Dense,
     );
     let scan = Scan::open_with_scheduler(root, bp, scheduler, OrderMode::RowOrdered);
     let (batches, _) = drive_scan_with_mem_io(&scan, 2)?;

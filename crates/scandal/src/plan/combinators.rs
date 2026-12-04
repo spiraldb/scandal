@@ -485,7 +485,6 @@ impl CastLeaf {
             })),
             Plan::Concat {
                 row_count,
-                row_space,
                 children,
                 ..
             } => {
@@ -495,11 +494,13 @@ impl CastLeaf {
                 }
                 Ok(Arc::new(Plan::Concat {
                     row_count: *row_count,
-                    row_space: *row_space,
                     dtype: target_dtype,
                     children: new_children,
                 }))
             }
+            Plan::Struct { fields, .. } if fields.dtype() == &target_dtype => Ok(Arc::clone(plan)),
+            Plan::Nested(node) if node.dtype() == &target_dtype => Ok(Arc::clone(plan)),
+            Plan::Lazy(node) if node.dtype() == &target_dtype => Ok(Arc::clone(plan)),
             other => vortex_bail!(
                 "CastLeaf::wrap_plan requires scalar/dict/zoned/concat column plan, got {:?}",
                 other

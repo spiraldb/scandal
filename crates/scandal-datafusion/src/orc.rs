@@ -19,7 +19,7 @@ use scandal::io::{
 };
 use scandal::plan::{
     AggSpec, ColMask, EvalCx, FieldId, FieldTable, IoCx, LeafNode, Plan, ReadBuffers, RowSet,
-    RowSpace, SeekGranularity, StatExpr, Summary, ZoneBounds, ZoneMask, ZoneSource,
+    SeekGranularity, StatExpr, Summary, ZoneBounds, ZoneMask, ZoneSource,
 };
 use scandal_orc::{
     ORC_ROW_INDEX_STRIDE, OrcBlockCache, OrcBlockKey, OrcRowIndexZoneSource, OrcStripeLayout,
@@ -836,7 +836,6 @@ pub(crate) async fn open_orc_stripe(
     }
     Ok(Arc::new(Plan::Concat {
         row_count: total_surv_rows,
-        row_space: RowSpace::Dense,
         dtype: struct_dtype,
         children,
     }))

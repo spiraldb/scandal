@@ -47,14 +47,17 @@ fn duckdb_scandal_parquet_and_vortex_parity_on_tpch_lineitem() {
     };
 
     let conn = Connection::open_in_memory().expect("open duckdb");
-    conn.execute_batch("PRAGMA threads=8;").expect("set threads");
+    conn.execute_batch("PRAGMA threads=8;")
+        .expect("set threads");
     register_scandal_functions(&conn).expect("register scandal functions");
 
     // 1. Unfiltered SELECT COUNT(*) (tests COLUMN_IDENTIFIER_ROW_ID filtering)
     let ref_total: i64 = conn
-        .query_row(&format!("SELECT COUNT(*) FROM read_parquet('{pq_path}')"), [], |r| {
-            r.get(0)
-        })
+        .query_row(
+            &format!("SELECT COUNT(*) FROM read_parquet('{pq_path}')"),
+            [],
+            |r| r.get(0),
+        )
         .expect("ref count(*)");
     let pq_total: i64 = conn
         .query_row(
@@ -92,9 +95,11 @@ fn duckdb_scandal_parquet_and_vortex_parity_on_tpch_lineitem() {
         .expect("read_parquet q6");
 
     let (pq_cnt, pq_sum): (i64, Option<i64>) = conn
-        .query_row(&sql_for(&format!("scandal_parquet('{pq_path}')")), [], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
+        .query_row(
+            &sql_for(&format!("scandal_parquet('{pq_path}')")),
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
         .expect("scandal_parquet q6");
 
     let (vx_cnt, vx_sum): (i64, Option<i64>) = conn
@@ -151,10 +156,25 @@ fn duckdb_scandal_nulls_bool_date32_utf8_large_utf8_parity() {
     let batch = RecordBatch::try_new(
         Arc::clone(&schema),
         vec![
-            Arc::new(StringArray::from(vec![Some("alpha"), None, Some("gamma"), Some("delta")])),
+            Arc::new(StringArray::from(vec![
+                Some("alpha"),
+                None,
+                Some("gamma"),
+                Some("delta"),
+            ])),
             Arc::new(Int64Array::from(vec![1, 2, 3, 4])),
-            Arc::new(BooleanArray::from(vec![Some(true), None, Some(false), Some(true)])),
-            Arc::new(Date32Array::from(vec![Some(19000), Some(19001), None, Some(19003)])),
+            Arc::new(BooleanArray::from(vec![
+                Some(true),
+                None,
+                Some(false),
+                Some(true),
+            ])),
+            Arc::new(Date32Array::from(vec![
+                Some(19000),
+                Some(19001),
+                None,
+                Some(19003),
+            ])),
             Arc::new(LargeStringArray::from(vec![
                 Some("L-alpha"),
                 Some("L-beta"),
@@ -214,9 +234,7 @@ fn duckdb_scandal_nulls_bool_date32_utf8_large_utf8_parity() {
     register_scandal_functions(&conn).expect("register");
 
     let query = |tbl: &str| {
-        let sql = format!(
-            "SELECT ls, s, CAST(dt AS VARCHAR), flag, id FROM {tbl} ORDER BY id"
-        );
+        let sql = format!("SELECT ls, s, CAST(dt AS VARCHAR), flag, id FROM {tbl} ORDER BY id");
         let mut stmt = conn.prepare(&sql).expect("prepare");
         let rows = stmt
             .query_map([], |r| {
@@ -234,7 +252,10 @@ fn duckdb_scandal_nulls_bool_date32_utf8_large_utf8_parity() {
 
     let pq_cnt: i64 = conn
         .query_row(
-            &format!("SELECT COUNT(*) FROM scandal_parquet('{}')", pq_file.display()),
+            &format!(
+                "SELECT COUNT(*) FROM scandal_parquet('{}')",
+                pq_file.display()
+            ),
             [],
             |r| r.get(0),
         )

@@ -37,7 +37,7 @@ use scandal::io::{
 };
 use scandal::plan::{
     AggOp, AggSpec, ColMask, EvalCx, FieldId, FieldTable, IoCx, LeafNode, Plan, ReadBuffers,
-    RowSet, RowSpace, ShareId, StatExpr, Summary, ZoneBounds, ZoneMask, ZoneSource,
+    RowSet, ShareId, StatExpr, Summary, ZoneBounds, ZoneMask, ZoneSource,
 };
 use scandal::scan::{OrderMode, Progress, Scan};
 
@@ -702,7 +702,6 @@ fn duckdb_checked_div_rejected_from_dict_pushdown_and_safe_on_unreferenced_zero(
         Some(&pred_div),
         ColMask::from_indices(vec![FieldId(1)]),
         Vec::new(),
-        RowSpace::Dense,
     ));
     let scan =
         Scan::open_with_scheduler(root_plan, Arc::clone(&bp), scheduler, OrderMode::RowOrdered);
@@ -784,7 +783,6 @@ fn clickhouse_ascii_lower_eq_pushes_to_dict_values_with_zero_codes_io_on_all_fal
         Some(&pred_miss),
         ColMask::from_indices(vec![FieldId(1)]),
         Vec::new(),
-        RowSpace::Dense,
     ));
     let z_high = ZoneStats {
         min: Some(Scalar::from("echo")),
@@ -908,7 +906,6 @@ fn clickhouse_ascii_lower_eq_pushes_to_dict_values_with_zero_codes_io_on_all_fal
         Some(&pred_hit),
         ColMask::from_indices(vec![FieldId(0), FieldId(1)]),
         Vec::new(),
-        RowSpace::Dense,
     ));
     let sched_hit = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let obj_hit_vals = register_obj(&sched_hit, "mem://ch_hit_vals");
@@ -1056,7 +1053,6 @@ fn duckdb_total_order_max_zero_io_when_nan_free_and_automatic_fallback_when_nan_
         zones: all_clean_zones,
         data: Arc::new(Plan::Concat {
             row_count: 12,
-            row_space: RowSpace::Dense,
             dtype: float_dt.clone(),
             children: vec![z0_leaf, z1_leaf, z2_leaf],
         }),
@@ -1069,7 +1065,6 @@ fn duckdb_total_order_max_zero_io_when_nan_free_and_automatic_fallback_when_nan_
             func: Arc::clone(&agg_fn),
             col: FieldId(0),
         }],
-        RowSpace::Dense,
     ));
     let scan_clean = Scan::open_with_scheduler(
         zoned_clean_plan,
@@ -1161,7 +1156,6 @@ fn duckdb_total_order_max_zero_io_when_nan_free_and_automatic_fallback_when_nan_
         zones: mixed_zones,
         data: Arc::new(Plan::Concat {
             row_count: 12,
-            row_space: RowSpace::Dense,
             dtype: float_dt,
             children: vec![h0_leaf, h1_leaf, h2_leaf],
         }),

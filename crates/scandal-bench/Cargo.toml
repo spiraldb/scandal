@@ -14,7 +14,6 @@ scandal-vortex = { workspace = true }
 scandal-parquet = { workspace = true }
 scandal-iceberg = { workspace = true }
 scandal-orc = { workspace = true }
-scandal-postgres = { workspace = true }
 scandal-datafusion = { workspace = true }
 datafusion = { workspace = true, features = ["sql", "string_expressions"] }
 vortex-datafusion = { workspace = true }

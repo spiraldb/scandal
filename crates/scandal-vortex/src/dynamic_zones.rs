@@ -25,8 +25,7 @@ use vortex_session::VortexSession;
 use scandal::host::DynamicValue;
 use scandal::io::ObjectId;
 use scandal::plan::{
-    AggOp, AggSpec, FieldId, IoCx, Plan, RowSpace, StatExpr, Summary, ZoneBounds, ZoneMask,
-    ZoneSource,
+    AggOp, AggSpec, FieldId, IoCx, Plan, StatExpr, Summary, ZoneBounds, ZoneMask, ZoneSource,
 };
 
 use crate::{VortexLowerCx, VortexLowererRegistry, VortexSharedState};
@@ -265,7 +264,6 @@ impl VortexDynamicZones {
         }
         Ok(Arc::new(Plan::Concat {
             row_count: total_rows,
-            row_space: RowSpace::Dense,
             dtype: root.dtype().clone(),
             children,
         }))

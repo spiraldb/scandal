@@ -31,7 +31,7 @@ use scandal::io::{
     ByteRead, IoScheduler, IoScope, IoSession, ObjectId, Priority, ReadBatchBuilder, ReadBatchStep,
     ReadTarget,
 };
-use scandal::plan::{ColMask, FieldId, IoCx, LazyNode, Plan, RowSpace};
+use scandal::plan::{ColMask, FieldId, IoCx, LazyNode, Plan};
 
 use super::ParquetPlanBuilder;
 use super::bloom::ParquetBloomStore;
@@ -807,10 +807,6 @@ impl ParquetLazyFileNode {
 impl LazyNode for ParquetLazyFileNode {
     fn row_count(&self) -> u64 {
         self.row_count
-    }
-
-    fn row_space(&self) -> RowSpace {
-        RowSpace::Dense
     }
 
     fn dtype(&self) -> &DType {

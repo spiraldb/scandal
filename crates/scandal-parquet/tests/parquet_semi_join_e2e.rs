@@ -31,7 +31,7 @@ use vortex_error::{VortexResult, vortex_bail};
 use scandal::compile::Blueprint;
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::kernel::{NullsOrder, SortDirection, SortOrder};
-use scandal::plan::{ColMask, FieldId, IoCx, RowSpace};
+use scandal::plan::{ColMask, FieldId, IoCx};
 use scandal::scan::{OrderMode, Progress, Scan};
 use scandal::semi_join::{ProbeKey, ProbeProgress, SemiJoin, SemiJoinOrderMode, SemiJoinStats};
 use scandal_parquet::{
@@ -149,7 +149,7 @@ fn measure_full_parquet_scan_io(
         )?
     };
 
-    let bp = Arc::new(Blueprint::compile(None, proj, Vec::new(), RowSpace::Dense));
+    let bp = Arc::new(Blueprint::compile(None, proj, Vec::new()));
     let scan = Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::Unordered);
     let mut worker = scan.worker();
     let mut now_ns = 1_000u64;

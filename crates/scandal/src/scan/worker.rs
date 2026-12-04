@@ -666,10 +666,7 @@ impl Worker {
                 let has_any_filter = self.has_unsatisfied_conjuncts(satisfied_mask)
                     || self.has_active_dynamic_cols();
                 if !self.blueprint.aggregates.is_empty()
-                    && crate::scan::ScanAggState::can_pushdown(
-                        self.blueprint.row_space,
-                        !has_any_filter,
-                    )
+                    && crate::scan::ScanAggState::can_pushdown(!has_any_filter)
                 {
                     let live_mask = crate::plan::ZoneMask {
                         live: zone_live.clone(),
@@ -1969,7 +1966,6 @@ impl Worker {
     ) -> VortexResult<ArrayRef> {
         match expr {
             PredicateExpr::Literal(b) => Ok(ConstantArray::new(*b, len).into_array()),
-            PredicateExpr::Exists => Ok(ConstantArray::new(true, len).into_array()),
             PredicateExpr::Not(inner) => {
                 let v = Self::eval_predicate_bool(inner, cols, len, ctx)?;
                 v.not()

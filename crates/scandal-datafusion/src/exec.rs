@@ -47,8 +47,8 @@ use scandal::io::{
     ObjectSpec, Priority, ReadBatchBuilder, ReadBatchStep, ReadTarget,
 };
 use scandal::plan::{
-    AggOp, AggSpec, ColMask, FieldId, IoCx, LeafNode, Plan, ReadBuffers, RowSet, RowSpace,
-    SeekGranularity, StatExpr, Summary, ZoneBounds, ZoneMask, ZoneSource,
+    AggOp, AggSpec, ColMask, FieldId, IoCx, LeafNode, Plan, ReadBuffers, RowSet, SeekGranularity,
+    StatExpr, Summary, ZoneBounds, ZoneMask, ZoneSource,
 };
 use scandal::scan::{OrderMode, Scan};
 use scandal_parquet::{
@@ -552,7 +552,6 @@ impl ScandalExec {
             combined_filter.as_ref(),
             proj_mask,
             Vec::new(),
-            RowSpace::Dense,
         ));
 
         let mut open_cols = blueprint.masks.total_cols.clone();
@@ -910,7 +909,6 @@ impl ScandalExec {
                 .unwrap_or(fallback_dtype);
             Arc::new(Plan::Concat {
                 row_count: total_plan_rows,
-                row_space: RowSpace::Dense,
                 dtype,
                 children: live_file_plans,
             })
@@ -1687,7 +1685,6 @@ async fn build_vortex_from_cached(
     }
     Ok(Arc::new(Plan::Concat {
         row_count: total_surv_rows,
-        row_space: RowSpace::Dense,
         dtype: root.dtype().clone(),
         children,
     }))
@@ -2324,7 +2321,6 @@ async fn wrap_vortex_dynamic_zones(
     }
     Ok(Arc::new(Plan::Concat {
         row_count: total_surv_rows,
-        row_space: RowSpace::Dense,
         dtype: root.dtype().clone(),
         children,
     }))
@@ -2640,7 +2636,6 @@ fn reorder_plan_zones_for_topk(
     let dtype = infer_plan_dtype(&plan).unwrap_or(DType::Null);
     Arc::new(Plan::Concat {
         row_count: total_rows,
-        row_space: RowSpace::Dense,
         dtype,
         children: sorted_children,
     })

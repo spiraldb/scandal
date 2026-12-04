@@ -41,8 +41,8 @@ use scandal::compile::{AggFloatOrder, AggKind, Blueprint, CompareMode, CompareOp
 use scandal::io::ReadBatchBuilder;
 use scandal::{
     ByteRead, CoalesceConfig, ColMask, FieldId, IoCx, IoIntent, IoLimits, IoRequest, IoScheduler,
-    ObjectIdentity, ObjectSpec, OrderMode, Plan, Priority, Progress, ReadResult, RowSet, RowSpace,
-    Scan, WorkerStats,
+    ObjectIdentity, ObjectSpec, OrderMode, Plan, Priority, Progress, ReadResult, RowSet, Scan,
+    WorkerStats,
 };
 use scandal_bench::{DatasetGen, DatasetKind, RunMetrics, ThrottledMetrics, ThrottledObjectStore};
 use scandal_parquet::{ParquetPlanBuilder, ParquetSession};
@@ -1340,12 +1340,7 @@ fn build_blueprint(cols: &[usize], mode: QueryMode) -> Arc<Blueprint> {
             Vec::new(),
         ),
     };
-    Arc::new(Blueprint::compile(
-        filter.as_ref(),
-        proj_mask,
-        aggs,
-        RowSpace::Dense,
-    ))
+    Arc::new(Blueprint::compile(filter.as_ref(), proj_mask, aggs))
 }
 
 #[allow(clippy::too_many_arguments)]

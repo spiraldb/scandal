@@ -15,7 +15,7 @@ pub use crate::io::IoRequest;
 use crate::io::{IoScheduler, IoScope, IoSession, ReadTarget};
 pub use crate::kernel::{RowSet, SortOrder};
 use crate::morsel::{CanonicalSlots, ColumnCache};
-use crate::plan::{Plan, RowSpace};
+use crate::plan::Plan;
 
 /// Identifier for shared dictionary values across morsels.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -399,9 +399,6 @@ pub trait LeafNode: Send + Sync + fmt::Debug + 'static {
 
 pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
     fn row_count(&self) -> u64;
-    fn row_space(&self) -> RowSpace {
-        RowSpace::Dense
-    }
     fn dtype(&self) -> &DType;
     fn summarize(&self, _query: &SummaryQuery) -> Summary {
         Summary::Fallback

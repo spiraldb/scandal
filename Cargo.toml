@@ -6,7 +6,6 @@ members = [
     "crates/scandal-parquet",
     "crates/scandal-iceberg",
     "crates/scandal-orc",
-    "crates/scandal-postgres",
     "crates/scandal-datafusion",
     "crates/scandal-bench",
 ]
@@ -78,7 +77,6 @@ scandal-vortex = { path = "crates/scandal-vortex" }
 scandal-parquet = { path = "crates/scandal-parquet" }
 scandal-iceberg = { path = "crates/scandal-iceberg" }
 scandal-orc = { path = "crates/scandal-orc" }
-scandal-postgres = { path = "crates/scandal-postgres" }
 scandal-datafusion = { path = "crates/scandal-datafusion" }
 
 [profile.release]

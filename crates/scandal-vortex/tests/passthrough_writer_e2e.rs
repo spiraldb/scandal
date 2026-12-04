@@ -56,7 +56,7 @@ use scandal::host::{HostIoDriver, LocalFileDriver, MemoryObjectDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::kernel::{MergePolicy, SortOrder};
 use scandal::merge::{CombineMode, Merge};
-use scandal::plan::{ColMask, FieldId, IoCx, RowSpace};
+use scandal::plan::{ColMask, FieldId, IoCx};
 use scandal::scan::{OrderMode, Progress, Scan};
 use scandal_vortex::{
     PassthroughRunSource, VortexMergeExt, VortexMergeRun, VortexPassthroughWriter,
@@ -344,7 +344,6 @@ async fn read_with_scandal_vortex(
         pred.as_ref(),
         ColMask::all(),
         Vec::new(),
-        RowSpace::Dense,
     ));
 
     let scope = scheduler.scope();

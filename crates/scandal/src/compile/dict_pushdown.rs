@@ -53,10 +53,9 @@ impl DictPushdownCompiler {
                     Err(IneligibleReason::MultiColumn)
                 }
             }
-            PredicateExpr::Literal(_)
-            | PredicateExpr::IsNull(_)
-            | PredicateExpr::IsNotNull(_)
-            | PredicateExpr::Exists => Err(IneligibleReason::NotNullStrict),
+            PredicateExpr::Literal(_) | PredicateExpr::IsNull(_) | PredicateExpr::IsNotNull(_) => {
+                Err(IneligibleReason::NotNullStrict)
+            }
             PredicateExpr::Fallible { .. } | PredicateExpr::CustomPredicate { .. } => {
                 Err(IneligibleReason::Fallible)
             }

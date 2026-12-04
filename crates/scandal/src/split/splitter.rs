@@ -995,11 +995,9 @@ impl Splitter {
                     Self::push_coalesced_descriptor(&mut last.descriptors, d);
                 }
                 let dtype = WindowedPlan::dtype(&last.plan);
-                let row_space = WindowedPlan::row_space(&last.plan);
                 let combined_rows = last.plan.row_count() + tail_split.plan.row_count();
                 last.plan = Arc::new(Plan::Concat {
                     row_count: combined_rows,
-                    row_space,
                     dtype,
                     children: vec![Arc::clone(&last.plan), tail_split.plan],
                 });
@@ -1111,13 +1109,9 @@ impl Splitter {
             let dtype = children
                 .first()
                 .map_or(vortex_array::dtype::DType::Null, |p| WindowedPlan::dtype(p));
-            let row_space = children
-                .first()
-                .map_or(crate::plan::RowSpace::Dense, |p| WindowedPlan::row_space(p));
             let total_rows: u64 = children.iter().map(|c| c.row_count()).sum();
             Arc::new(Plan::Concat {
                 row_count: total_rows,
-                row_space,
                 dtype,
                 children,
             })

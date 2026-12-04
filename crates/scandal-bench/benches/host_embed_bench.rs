@@ -51,7 +51,7 @@ use scandal::plan::{
 use scandal::{
     ByteRead, CoalesceConfig, ColMask, FieldId, IoCx, IoIntent, IoLimits, IoRequest, IoRequestId,
     IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, OrderMode, Plan, Priority, Progress,
-    ReadResult, RowSet, RowSpace, Scan, SortOrder, ZoneKeySpan,
+    ReadResult, RowSet, Scan, SortOrder, ZoneKeySpan,
 };
 use scandal_bench::ThrottledObjectStore;
 use scandal_bench::runner::pread_exact_uninit;
@@ -385,12 +385,7 @@ async fn bench_host_shape_nvme(
     iters: usize,
 ) -> BenchResult<f64> {
     let proj_mask = ColMask::from_indices(cols.iter().copied().map(FieldId).collect());
-    let bp = Arc::new(Blueprint::compile(
-        None,
-        proj_mask.clone(),
-        Vec::new(),
-        RowSpace::Dense,
-    ));
+    let bp = Arc::new(Blueprint::compile(None, proj_mask.clone(), Vec::new()));
     let mut samples = Vec::with_capacity(iters + 2);
     let total_runs = iters + 2;
 
@@ -897,12 +892,7 @@ async fn bench_dynamic_filter_case(
     iters: usize,
 ) -> BenchResult<(f64, u64, u64, u64)> {
     let proj_mask = ColMask::from_indices(vec![FieldId(0), FieldId(1), FieldId(3)]);
-    let bp = Arc::new(Blueprint::compile(
-        None,
-        proj_mask.clone(),
-        Vec::new(),
-        RowSpace::Dense,
-    ));
+    let bp = Arc::new(Blueprint::compile(None, proj_mask.clone(), Vec::new()));
     let mut samples = Vec::with_capacity(iters);
 
     for iter in 0..=iters {
@@ -1173,7 +1163,6 @@ async fn open_vortex_zoned_plan_sans_io(
     };
     if let Plan::Concat {
         row_count,
-        row_space,
         dtype,
         children,
     } = base.as_ref()
@@ -1216,7 +1205,6 @@ async fn open_vortex_zoned_plan_sans_io(
         }
         return Ok(Arc::new(Plan::Concat {
             row_count: *row_count,
-            row_space: *row_space,
             dtype: dtype.clone(),
             children: zoned_children,
         }));
@@ -1299,12 +1287,7 @@ async fn bench_row_limit_case(
     iters: usize,
 ) -> BenchResult<(f64, u64, u64, usize)> {
     let proj_mask = ColMask::from_indices(vec![FieldId(0), FieldId(1), FieldId(3)]);
-    let bp = Arc::new(Blueprint::compile(
-        None,
-        proj_mask.clone(),
-        Vec::new(),
-        RowSpace::Dense,
-    ));
+    let bp = Arc::new(Blueprint::compile(None, proj_mask.clone(), Vec::new()));
     let mut samples = Vec::with_capacity(iters);
 
     for iter in 0..=iters {
@@ -1829,12 +1812,7 @@ async fn bench_orc_1rtt_vs_multi_rtt(
         ],
         Nullability::NonNullable,
     );
-    let bp = Arc::new(Blueprint::compile(
-        None,
-        ColMask::all(),
-        Vec::new(),
-        RowSpace::Dense,
-    ));
+    let bp = Arc::new(Blueprint::compile(None, ColMask::all(), Vec::new()));
     let mut samples = Vec::with_capacity(iters);
 
     for iter in 0..=iters {
@@ -1998,7 +1976,6 @@ async fn bench_orc_1rtt_vs_multi_rtt(
 
         let plan = Arc::new(Plan::Concat {
             row_count: total_surv_rows,
-            row_space: RowSpace::Dense,
             dtype: orc_dtype.clone(),
             children,
         });
@@ -2081,12 +2058,7 @@ async fn bench_four_format_unified_stream(
         ],
         Nullability::NonNullable,
     );
-    let bp = Arc::new(Blueprint::compile(
-        None,
-        ColMask::all(),
-        Vec::new(),
-        RowSpace::Dense,
-    ));
+    let bp = Arc::new(Blueprint::compile(None, ColMask::all(), Vec::new()));
 
     let mut samples = Vec::with_capacity(iters);
     for iter in 0..=iters {
@@ -2258,14 +2230,12 @@ async fn bench_four_format_unified_stream(
         }
         let orc_plan = Arc::new(Plan::Concat {
             row_count: orc_total,
-            row_space: RowSpace::Dense,
             dtype: orc_dtype.clone(),
             children: orc_morsels,
         });
 
         let unified_root = Arc::new(Plan::Concat {
             row_count: vx_plan.row_count() + pq_plan.row_count() + ice_plan.row_count() + orc_total,
-            row_space: RowSpace::Dense,
             dtype: orc_dtype.clone(),
             children: vec![vx_plan, pq_plan, ice_plan, orc_plan],
         });
@@ -2484,12 +2454,7 @@ fn attach_dv_to_plan(plan: &Arc<Plan>, dv: &RowSet, dtype: &DType) -> Arc<Plan> 
         Plan::Zoned { data, .. } => data,
         _ => plan,
     };
-    if let Plan::Concat {
-        children,
-        row_space,
-        ..
-    } = base.as_ref()
-    {
+    if let Plan::Concat { children, .. } = base.as_ref() {
         let mut out_children = Vec::with_capacity(children.len());
         let mut offset = 0u64;
         let mut kept_rows = 0u64;
@@ -2514,7 +2479,6 @@ fn attach_dv_to_plan(plan: &Arc<Plan>, dv: &RowSet, dtype: &DType) -> Arc<Plan> 
         }
         return Arc::new(Plan::Concat {
             row_count: kept_rows,
-            row_space: *row_space,
             dtype: dtype.clone(),
             children: out_children,
         });

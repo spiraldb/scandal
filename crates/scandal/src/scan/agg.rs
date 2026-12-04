@@ -12,9 +12,7 @@ use vortex_error::VortexResult;
 
 use crate::compile::{AggKind, AggregateFnProperties, CustomAggAccumulator, ZoneStats};
 use crate::morsel::{FirstLastAccumulator, MinMaxAccumulator, SumAccumulator};
-use crate::plan::{
-    AggOp, AggSpec, FieldId, IoCx, RowSpace, Summary, ZoneBounds, ZoneMask, ZoneSource,
-};
+use crate::plan::{AggOp, AggSpec, FieldId, IoCx, Summary, ZoneBounds, ZoneMask, ZoneSource};
 
 fn scalar_to_f64(s: &Scalar) -> Option<f64> {
     let p = s.as_primitive_opt()?;
@@ -79,11 +77,9 @@ impl ScanAggState {
     }
 
     /// Returns `true` iff 0-I/O `ZoneSource::eval_aggregate` pushdown is sound (`R8`).
-    ///
-    /// `RowSpace::Sparse` MUST NEVER run 0-I/O `COUNT(*)` or unverified zone summaries.
     #[must_use]
-    pub const fn can_pushdown(row_space: RowSpace, all_conjuncts_satisfied: bool) -> bool {
-        matches!(row_space, RowSpace::Dense) && all_conjuncts_satisfied
+    pub const fn can_pushdown(all_conjuncts_satisfied: bool) -> bool {
+        all_conjuncts_satisfied
     }
 
     /// Converts an `AggKind` into a plan-level `AggSpec` for `ZoneSource::eval_aggregate`.

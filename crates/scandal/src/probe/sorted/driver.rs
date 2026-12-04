@@ -157,7 +157,6 @@ impl<K: ProbeKey> SortedProbe<K> {
         let root_plan = runs.first().map(|(p, _)| Arc::clone(p)).unwrap_or_else(|| {
             Arc::new(Plan::Concat {
                 row_count: 0,
-                row_space: crate::plan::RowSpace::Dense,
                 dtype: vortex_array::dtype::DType::Null,
                 children: Vec::new(),
             })

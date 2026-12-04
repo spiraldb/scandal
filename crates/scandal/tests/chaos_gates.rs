@@ -15,7 +15,7 @@ use scandal::morsel::{
     ListRegime, MinMaxAccumulator, SumAccumulator, SumResult,
 };
 use scandal::plan::{
-    Chunking, ColMask, EvalCx, FieldId, FieldTable, LeafNode, Plan, ReadBuffers, RowSet, RowSpace,
+    Chunking, ColMask, EvalCx, FieldId, FieldTable, LeafNode, Plan, ReadBuffers, RowSet,
 };
 use scandal::scan::{OrderMode, Progress, Scan};
 use vortex_array::arrays::PrimitiveArray;
@@ -121,7 +121,7 @@ fn s2_ultra_wide_10k_columns_projects_ok() {
         FieldId(5000),
         FieldId(9999),
     ]);
-    let bp = Arc::new(Blueprint::compile(None, proj, Vec::new(), RowSpace::Dense));
+    let bp = Arc::new(Blueprint::compile(None, proj, Vec::new()));
     let scan = Scan::open(plan, bp, OrderMode::RowOrdered);
     let mut w = scan.worker();
     let mut now_ns = 1_000_u64;
@@ -314,7 +314,6 @@ fn s5_filtered_fixed_size_list_1536_skips_unmatched_vectors() {
         Some(&filter),
         ColMask::from_indices(vec![FieldId(1)]),
         Vec::new(),
-        RowSpace::Dense,
     ));
     let scan = Scan::open(plan, bp, OrderMode::RowOrdered);
     let mut w = scan.worker();

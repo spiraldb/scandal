@@ -38,9 +38,7 @@ use scandal::compile::{
 };
 use scandal::host::{DynamicValue, PartitionStream, SharedIoPump};
 use scandal::io::IoScheduler;
-use scandal::plan::{
-    AggOp, AggSpec, ColMask, FieldId, IoCx, Plan, RowSet, RowSpace, Summary, ZoneMask,
-};
+use scandal::plan::{AggOp, AggSpec, ColMask, FieldId, IoCx, Plan, RowSet, Summary, ZoneMask};
 use scandal::scan::{OrderMode, Scan, ScanAggSlot, ScanAggState};
 use scandal::split::WindowedPlan;
 use vortex_array::dtype::{DType, Nullability, PType};
@@ -505,7 +503,7 @@ impl ScandalAggExec {
                         .iter()
                         .all(|p| zone_satisfies_pred(p, z, &filter_col_stats));
 
-                    if ScanAggState::can_pushdown(RowSpace::Dense, all_satisfied) {
+                    if ScanAggState::can_pushdown(all_satisfied) {
                         let mut missing_slots = Vec::new();
                         for (idx, agg) in self.aggs.iter().enumerate() {
                             let summary_opt =
@@ -923,7 +921,7 @@ fn zone_satisfies_pred(
     stats: &FxHashMap<FieldId, Vec<(ZoneStats, u64)>>,
 ) -> bool {
     match pred {
-        PredicateExpr::Literal(true) | PredicateExpr::Exists => true,
+        PredicateExpr::Literal(true) => true,
         PredicateExpr::And(children) => children.iter().all(|c| zone_satisfies_pred(c, z, stats)),
         PredicateExpr::Or(a, b) => {
             zone_satisfies_pred(a, z, stats) || zone_satisfies_pred(b, z, stats)
@@ -1100,19 +1098,13 @@ async fn scan_and_fold_plans(
     } else {
         Arc::new(Plan::Concat {
             row_count: total_rows,
-            row_space: RowSpace::Dense,
             dtype,
             children: plans,
         })
     };
 
     let proj_mask = ColMask::from_indices(proj_cols_vec.clone());
-    let bp = Arc::new(Blueprint::compile(
-        filter,
-        proj_mask,
-        Vec::new(),
-        RowSpace::Dense,
-    ));
+    let bp = Arc::new(Blueprint::compile(filter, proj_mask, Vec::new()));
     let scan = Arc::new(
         Scan::open_with_scheduler(root, bp, Arc::clone(scheduler), OrderMode::Unordered)
             .with_session(session.clone()),

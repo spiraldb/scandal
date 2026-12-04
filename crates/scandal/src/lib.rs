@@ -46,7 +46,7 @@ pub use plan::traits::{
     SummaryQuery, ZoneBounds, ZoneMask, ZoneSource,
 };
 pub use plan::zoned::ZonedSplit;
-pub use plan::{Chunking, Plan, RowSpace};
+pub use plan::{Chunking, Plan};
 #[cfg(feature = "probe")]
 pub use probe::{
     CompositeKey, FileCursor, KeySchema, KeyStream, MatchMode, NodeId, PointProbeProgress,

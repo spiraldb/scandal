@@ -6,7 +6,7 @@ use futures::future::BoxFuture;
 use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_bail};
 
-use scandal::plan::{ColMask, DeleteSource, IoCx, LazyNode, Plan, RowSpace};
+use scandal::plan::{ColMask, DeleteSource, IoCx, LazyNode, Plan};
 
 /// Iceberg manifest content kind.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -99,7 +99,6 @@ impl LazyNode for IcebergSnapshotNode {
             let total_rows = surviving.iter().map(|p| p.row_count()).sum();
             Ok(Arc::new(Plan::Concat {
                 row_count: total_rows,
-                row_space: RowSpace::Dense,
                 dtype: self.dtype.clone(),
                 children: surviving,
             }))

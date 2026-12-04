@@ -6,7 +6,7 @@ use std::sync::Arc;
 use vortex_array::dtype::DType;
 
 use crate::kernel::{LoserTree, MergeOutput, MergePolicy, NullsOrder, SortOrder, ZoneKeySpan};
-use crate::plan::{Plan, RowSpace};
+use crate::plan::Plan;
 
 use super::key::MergeKey;
 
@@ -229,7 +229,6 @@ impl ZoneClusterPlanner {
     pub(crate) fn empty_null_plan() -> Arc<Plan> {
         Arc::new(Plan::Concat {
             row_count: 0,
-            row_space: RowSpace::Dense,
             dtype: DType::Null,
             children: Vec::new(),
         })

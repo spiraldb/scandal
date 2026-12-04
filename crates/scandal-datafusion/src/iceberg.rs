@@ -10,7 +10,7 @@ use object_store::path::Path as ObjectPath;
 use rustc_hash::FxHashMap;
 use scandal::compile::{CompiledConjunct, ZoneStats};
 use scandal::io::{ByteRead, ObjectId, Priority, ReadBatchBuilder, ReadBatchStep, ReadTarget};
-use scandal::plan::{ColMask, FieldId, IoCx, LeafNode, Plan, RowSet, RowSpace};
+use scandal::plan::{ColMask, FieldId, IoCx, LeafNode, Plan, RowSet};
 use scandal_iceberg::{PosDeleteSource, PuffinDv};
 use scandal_parquet::{
     ParquetBloomStore, ParquetMetadataLoader, ParquetPlanBuilder, ParquetSchemaMap,
@@ -293,7 +293,6 @@ pub(crate) async fn open_iceberg_partition<'a>(
                 .unwrap_or(fallback_dtype);
             Ok(Arc::new(Plan::Concat {
                 row_count: total_rows,
-                row_space: RowSpace::Dense,
                 dtype: concat_dtype,
                 children: rg_children,
             }))
@@ -386,7 +385,6 @@ fn attach_deletes_to_plan(plan: &Arc<Plan>, base_row: u64, deleted_global: &RowS
     match plan.as_ref() {
         Plan::Concat {
             row_count,
-            row_space,
             dtype,
             children,
         } => {
@@ -399,7 +397,6 @@ fn attach_deletes_to_plan(plan: &Arc<Plan>, base_row: u64, deleted_global: &RowS
             }
             Arc::new(Plan::Concat {
                 row_count: *row_count,
-                row_space: *row_space,
                 dtype: dtype.clone(),
                 children: next_children,
             })
