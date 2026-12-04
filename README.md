@@ -47,6 +47,7 @@ Instead of repeating I/O scheduling, coalescing, memory-bounded prefetch, two-si
 - **`SF=10` (`60M`-Row) Tight-Budget & Peak RSS (`sf10_memory_bench`)**: Direct `Q6-filter` Parquet **`1.10B rows/s`** (`15.0 GiB/s`, `135 MiB` RSS) at exact `64 MiB` `SegmentBudget` (`0 B` leaked); DataFusion `SF=10` `scandal-vx(64M)` `#1` on `Q1` (`189.15 ms`, **`+0.1 MiB` RSS delta** vs `+485.7 MiB` on `vortex-datafusion`), `Q3` (`30.36 ms`), `Q5` (`52.7 ms`), `Q18` (`922.3 ms`).
 - **Zero-Recompression `VortexPassthroughWriter` (`lsm_compaction_bench`)**: Up to **`3.21×`** (`KeepAll`) and **`4.08×`** (`LastWriteWins`, `746.3 MiB/s`) on 4-way Vortex LSM compaction (`10.39 MiB` spliced verbatim, `< 0.1%` size delta).
 - **DuckDB `v1.5.2` Host (`crates/scandal-duckdb`)**: `scandal_vortex` beats native `read_parquet` on 7-col TPC-H `Q1` (**`19.34 vs 20.69 ms`**) and `Wide 2-col proj` (**`2.88 vs 3.14 ms`**).
+- **DataFusion 56 `PhysicalOptimizerRule`s (`crates/scandal-datafusion`, `register_scandal_rules`)**: `AggregatePushdownRule` (`ScandalAggExec` `0`-leaf-I/O zone folding), `TopKZoneOrderRule` (`95%` zone pruning via TopK `DynamicFilter`), `SortedProbeJoinRule` (`ScandalSortedProbeExec` semi/anti-join pushdown), and `try_from_lazy_files` (`0`-GET 1,000-file lazy footer open).
   - 16-node `ProbeRouter` (`1.25×` bounded load) achieves **`92.7%`** warm hit rate and **`3.75×`** fewer S3 GETs vs Round-Robin.
 
 ---

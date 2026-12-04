@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 
 use arrow_array::{ArrayRef as ArrowArrayRef, RecordBatch, RecordBatchOptions};
-use arrow_schema::{Schema, SchemaRef};
+use arrow_schema::{Schema, SchemaRef, SortOptions};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{DataFusionError, Result as DFResult, Statistics};
@@ -30,17 +30,21 @@ use datafusion::physical_plan::statistics::StatisticsArgs;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::future::{BoxFuture, try_join_all};
-use futures::{Stream, TryStreamExt};
+use futures::stream::FuturesUnordered;
+use futures::{Stream, StreamExt, TryStreamExt};
+use object_store::ObjectStoreExt;
 use parking_lot::RwLock;
 use rustc_hash::{FxHashMap, FxHashSet};
-use scandal::compile::{Blueprint, CompiledConjunct, DictPushdownEligibility, PredicateExpr};
+use scandal::compile::{
+    Blueprint, CompiledConjunct, DictPushdownEligibility, PredicateExpr, ZoneStats,
+};
 use scandal::host::{
     DynamicFilterSyncHook, DynamicValue, HostScanTelemetry, IoPumpMetrics, PartitionStream,
     SharedIoPump,
 };
 use scandal::io::{
-    ByteRead, IoIntent, IoLimits, IoRequest, IoScheduler, IoScope, ObjectId, Priority,
-    ReadBatchBuilder, ReadBatchStep, ReadTarget,
+    ByteRead, IoIntent, IoLimits, IoRequest, IoScheduler, IoScope, ObjectId, ObjectIdentity,
+    ObjectSpec, Priority, ReadBatchBuilder, ReadBatchStep, ReadTarget,
 };
 use scandal::plan::{
     AggOp, AggSpec, ColMask, FieldId, IoCx, LeafNode, Plan, ReadBuffers, RowSet, RowSpace,
@@ -48,11 +52,12 @@ use scandal::plan::{
 };
 use scandal::scan::{OrderMode, Scan};
 use scandal_parquet::{
-    ParquetBloomStore, ParquetPlanBuilder, ParquetSchemaMap, ParquetStatsExtractor,
+    ParquetBloomStore, ParquetLazyFileNode, ParquetMetadataLoader, ParquetPlanBuilder,
+    ParquetSchemaMap, ParquetStatsExtractor,
 };
 use scandal_vortex::{
-    DEFAULT_VORTEX_MORSEL_ROWS, VortexFileZoneSource, VortexLowerCx, VortexLowererRegistry,
-    VortexPlanBuilder, VortexSharedState, VortexZonePruner,
+    DEFAULT_VORTEX_MORSEL_ROWS, VortexFileZoneSource, VortexLazyFileNode, VortexLowerCx,
+    VortexLowererRegistry, VortexPlanBuilder, VortexSharedState, VortexZonePruner,
 };
 use tokio::sync::OnceCell;
 use vortex_array::VortexSessionExecute;
@@ -60,7 +65,7 @@ use vortex_array::arrays::StructArray;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
-use vortex_array::scalar::Scalar;
+use vortex_array::scalar::{PValue, Scalar};
 use vortex_array::serde::SerializedArray;
 use vortex_array::stats::Stat;
 use vortex_arrow::ArrowSessionExt;
@@ -77,8 +82,8 @@ use crate::expr::{
 };
 use crate::provider::{
     CachedFileMetadata, CachedVortexZoneBounds, RegisteredMixedPartition, ScandalFormat,
-    ScandalStorage, ScandalTableConfig, build_schema_statistics, drive_with_pump,
-    register_mixed_partitions, register_storage_objects, vortex_to_df_err,
+    ScandalStorage, ScandalTableConfig, VortexZoneStatEntry, build_schema_statistics,
+    drive_with_pump, register_mixed_partitions, register_storage_objects, vortex_to_df_err,
 };
 
 /// Combined `scandal` worker telemetry and `SharedIoPump` I/O wake-lag diagnostics for a [`ScandalExec`].
@@ -217,6 +222,8 @@ pub struct ScandalExec {
     output_partitions: usize,
     total_rows: u64,
     total_bytes: u64,
+    lazy_files: bool,
+    zone_sort_order: Option<(FieldId, SortOptions)>,
     file_int_bounds: Arc<FxHashMap<FieldId, (i64, i64)>>,
     cached_files: Option<Arc<[CachedFileMetadata]>>,
     config: ScandalTableConfig,
@@ -289,6 +296,8 @@ impl ScandalExec {
             output_partitions: partitions,
             total_rows,
             total_bytes,
+            lazy_files: false,
+            zone_sort_order: None,
             file_int_bounds: Arc::new(FxHashMap::default()),
             cached_files: None,
             config,
@@ -322,6 +331,51 @@ impl ScandalExec {
         self
     }
 
+    /// Marks this scan as backed by unopened lazy small files (`Plan::Lazy` footer expansion).
+    #[must_use]
+    pub const fn with_lazy_files(mut self, lazy_files: bool) -> Self {
+        self.lazy_files = lazy_files;
+        self
+    }
+
+    /// Configures best-first TopK zone ordering `(sort_col, sort_options)` (`TopKZoneOrderRule`).
+    #[must_use]
+    pub fn with_zone_sort_order(self, col: FieldId, options: SortOptions) -> Self {
+        self.clone_with_zone_sort_order(col, options)
+    }
+
+    /// Clones this `ScandalExec` with best-first TopK zone ordering `(sort_col, sort_options)`.
+    #[must_use]
+    pub fn clone_with_zone_sort_order(&self, col: FieldId, options: SortOptions) -> Self {
+        self.clone_with_zone_sort_and_partitions(col, options, self.output_partitions)
+    }
+
+    /// Clones this `ScandalExec` clearing any transient `HashJoinExec` dynamic filters (`SortedProbeJoinRule`).
+    #[must_use]
+    pub fn clone_clean_for_probe(&self) -> Self {
+        let mut next = self.fresh_clone();
+        next.dynamic_filters.clear();
+        next
+    }
+
+    /// Clones this `ScandalExec` with best-first TopK zone ordering and `output_partitions`.
+    #[must_use]
+    pub fn clone_with_zone_sort_and_partitions(
+        &self,
+        col: FieldId,
+        options: SortOptions,
+        output_partitions: usize,
+    ) -> Self {
+        let mut next = self.fresh_clone();
+        let p = output_partitions.max(1);
+        next.zone_sort_order = Some((col, options));
+        if p != next.output_partitions {
+            next.output_partitions = p;
+            next.cache = Arc::new(build_plan_properties(&next.projected_schema, p));
+        }
+        next
+    }
+
     /// Returns a live [`ScandalExecTelemetry`] snapshot (`HostScanTelemetry` + `IoPumpMetrics`),
     /// or `Default` if execution has not yet started.
     #[must_use]
@@ -339,6 +393,78 @@ impl ScandalExec {
     #[must_use]
     pub const fn format(&self) -> ScandalFormat {
         self.format
+    }
+
+    /// Backing storage specification.
+    #[must_use]
+    pub const fn storage(&self) -> &ScandalStorage {
+        &self.storage
+    }
+
+    /// Full unprojected Arrow table schema.
+    #[must_use]
+    pub const fn table_schema(&self) -> &SchemaRef {
+        &self.table_schema
+    }
+
+    /// Projected table column indices.
+    #[must_use]
+    pub fn projection(&self) -> &[usize] {
+        &self.projection
+    }
+
+    /// Optional pushed-down row limit (`fetch`).
+    #[must_use]
+    pub const fn limit(&self) -> Option<usize> {
+        self.limit
+    }
+
+    /// Number of DataFusion output partitions.
+    #[must_use]
+    pub const fn output_partitions(&self) -> usize {
+        self.output_partitions
+    }
+
+    /// Total pre-known row count (`0` when `is_lazy_files()`).
+    #[must_use]
+    pub const fn total_rows(&self) -> u64 {
+        self.total_rows
+    }
+
+    /// Total pre-known byte size.
+    #[must_use]
+    pub const fn total_bytes(&self) -> u64 {
+        self.total_bytes
+    }
+
+    /// Returns `true` if backed by unopened lazy files (`try_from_lazy_files`).
+    #[must_use]
+    pub const fn is_lazy_files(&self) -> bool {
+        self.lazy_files
+    }
+
+    /// Returns `true` if any pushed static predicate is inexact.
+    #[must_use]
+    pub const fn has_inexact_pushed_filter(&self) -> bool {
+        self.has_inexact_pushed_filter
+    }
+
+    /// Optional TopK best-first zone sort order `(FieldId, SortOptions)`.
+    #[must_use]
+    pub const fn zone_sort_order(&self) -> Option<(FieldId, SortOptions)> {
+        self.zone_sort_order
+    }
+
+    /// Pre-parsed file footers & zone-index cache, if present.
+    #[must_use]
+    pub const fn cached_metadata(&self) -> Option<&Arc<[CachedFileMetadata]>> {
+        self.cached_files.as_ref()
+    }
+
+    /// Configured `VortexSession`.
+    #[must_use]
+    pub const fn vortex_session(&self) -> &VortexSession {
+        &self.vortex_session
     }
 
     /// Configured [`ScandalTableConfig`].
@@ -377,6 +503,8 @@ impl ScandalExec {
             output_partitions: self.output_partitions,
             total_rows: self.total_rows,
             total_bytes: self.total_bytes,
+            lazy_files: self.lazy_files,
+            zone_sort_order: self.zone_sort_order,
             file_int_bounds: Arc::clone(&self.file_int_bounds),
             cached_files: self.cached_files.as_ref().map(Arc::clone),
             config: self.config.clone(),
@@ -388,12 +516,30 @@ impl ScandalExec {
         }
     }
 
-    async fn init_shared_state(&self) -> DFResult<SharedScanState> {
-        let dyn_field_ids = extract_dynamic_field_ids(
-            &self.dynamic_filters,
-            &self.projection,
-            self.table_schema.as_ref(),
-        );
+    /// Lowers all backing files/partitions into a root [`Plan`] + [`IoScheduler`] + [`SharedIoPump`],
+    /// attaching per-zone statistics for `extra_zone_cols` and optionally using 1-zone morsels.
+    pub(crate) async fn open_plan_with_zone_cols(
+        &self,
+        extra_zone_cols: &[FieldId],
+        one_zone_per_morsel: bool,
+    ) -> DFResult<(
+        Arc<Plan>,
+        Arc<Blueprint>,
+        ColMask,
+        Arc<IoScheduler>,
+        Arc<SharedIoPump>,
+        bool,
+    )> {
+        let mut zone_cols = extra_zone_cols.to_vec();
+        if let Some((sort_col, _)) = self.zone_sort_order
+            && !zone_cols.contains(&sort_col)
+        {
+            zone_cols.push(sort_col);
+        }
+        zone_cols.sort_unstable();
+        zone_cols.dedup();
+
+        let one_zone = one_zone_per_morsel || self.zone_sort_order.is_some();
 
         let combined_filter = match self.pushed_predicates.len() {
             0 => None,
@@ -410,11 +556,11 @@ impl ScandalExec {
         ));
 
         let mut open_cols = blueprint.masks.total_cols.clone();
-        if !dyn_field_ids.is_empty()
+        if !zone_cols.is_empty()
             && let Some(existing) = open_cols.indices()
         {
             let mut merged = existing.to_vec();
-            merged.extend_from_slice(&dyn_field_ids);
+            merged.extend_from_slice(&zone_cols);
             open_cols = ColMask::from_indices(merged);
         }
 
@@ -437,138 +583,165 @@ impl ScandalExec {
             .from_arrow_schema(self.table_schema.as_ref())
             .unwrap_or(DType::Null);
 
-        let (pump, all_file_plans) = match &self.storage {
-            ScandalStorage::Mixed { store, partitions } => {
-                let (io_driver, reg_parts) =
-                    register_mixed_partitions(store, partitions, &scheduler, coalesce);
-                let pump =
-                    SharedIoPump::new(Arc::clone(&scheduler), io_driver, self.config.io_pump_mode);
-                let filter_mask = eligible_dict_pushdown_cols(&blueprint.conjuncts);
-                let open_futs = reg_parts.into_iter().map(|reg| {
-                    let sched = Arc::clone(&scheduler);
-                    let pmp = Arc::clone(&pump);
-                    let sess = self.vortex_session.clone();
-                    let bp = Arc::clone(&blueprint);
-                    let cols_for_open = open_cols.clone();
-                    let f_mask = filter_mask.clone();
-                    let cfg_morsel = self.config.target_morsel_rows;
-                    #[cfg(feature = "iceberg")]
-                    let fb_dtype = schema_fallback_dtype.clone();
-                    async move {
-                        let io_scope = sched.scope();
-                        let mut io_session = sched.session(&io_scope);
-                        let mut io_cx = IoCx::new(&sched, &mut io_session, Some(&io_scope));
-                        let target_rows = if is_cloud_coalesced {
-                            cfg_morsel
-                        } else {
-                            Some(cfg_morsel.unwrap_or(DEFAULT_VORTEX_MORSEL_ROWS))
-                        };
-                        match reg {
-                            RegisteredMixedPartition::Parquet { object_id, size } => {
-                                let builder = ParquetPlanBuilder::new(sess, object_id)
-                                    .with_dict_pushdown_cols(f_mask)
-                                    .with_target_morsel_rows(if is_cloud_coalesced {
-                                        cfg_morsel
-                                    } else {
-                                        cfg_morsel
-                                    });
-                                drive_with_pump(
-                                    builder.open_pruned(
-                                        size.unwrap_or(0),
-                                        &cols_for_open,
-                                        &bp.conjuncts,
-                                        &mut io_cx,
-                                    ),
-                                    &pmp,
-                                )
-                                .await
-                                .map_err(vortex_to_df_err)
-                            }
-                            RegisteredMixedPartition::Vortex { object_id, size } => {
-                                let builder = VortexPlanBuilder::new(sess, object_id)
-                                    .with_target_morsel_rows(target_rows);
-                                let (_, plan) = drive_with_pump(
-                                    builder.open_pruned_sans_io(size, &bp.conjuncts, &mut io_cx),
-                                    &pmp,
-                                )
-                                .await
-                                .map_err(vortex_to_df_err)?;
-                                Ok::<Arc<Plan>, DataFusionError>(plan)
-                            }
-                            #[cfg(feature = "iceberg")]
-                            RegisteredMixedPartition::Iceberg {
-                                entry,
-                                data_object_id,
-                                data_size,
-                                dv_object_id,
-                            } => drive_with_pump(
-                                crate::iceberg::open_iceberg_partition(
-                                    &entry,
-                                    data_object_id,
-                                    data_size,
-                                    dv_object_id,
-                                    &cols_for_open,
-                                    f_mask,
-                                    &bp.conjuncts,
-                                    if is_cloud_coalesced {
-                                        cfg_morsel
-                                    } else {
-                                        target_rows
-                                    },
-                                    fb_dtype,
-                                    &sess,
-                                    &mut io_cx,
-                                ),
-                                &pmp,
-                            )
-                            .await
-                            .map_err(vortex_to_df_err),
-                            #[cfg(feature = "orc")]
-                            RegisteredMixedPartition::Orc { object_id, size } => drive_with_pump(
-                                crate::orc::open_orc_stripe(
-                                    object_id,
-                                    size,
-                                    &bp.conjuncts,
-                                    &mut io_cx,
-                                ),
-                                &pmp,
-                            )
-                            .await
-                            .map_err(vortex_to_df_err),
-                        }
-                    }
-                });
-                let plans = try_join_all(open_futs).await?;
-                (pump, plans)
-            }
-            ScandalStorage::LocalFiles { .. } | ScandalStorage::ObjectStore { .. } => {
-                let (io_driver, obj_specs) =
-                    register_storage_objects(&self.storage, &scheduler, coalesce)
-                        .map_err(vortex_to_df_err)?;
-                let pump =
-                    SharedIoPump::new(Arc::clone(&scheduler), io_driver, self.config.io_pump_mode);
-                let open_futs =
-                    obj_specs
-                        .iter()
-                        .enumerate()
-                        .map(|(file_idx, &(obj_id, file_len))| {
+        let (pump, all_file_plans) =
+            if self.lazy_files {
+                self.expand_lazy_files_bounded(
+                    &scheduler,
+                    coalesce,
+                    &blueprint,
+                    &open_cols,
+                    &zone_cols,
+                    one_zone,
+                    is_cloud_coalesced,
+                    &schema_fallback_dtype,
+                )
+                .await?
+            } else {
+                match &self.storage {
+                    ScandalStorage::Mixed { store, partitions } => {
+                        let (io_driver, reg_parts) =
+                            register_mixed_partitions(store, partitions, &scheduler, coalesce);
+                        let pump = SharedIoPump::new(
+                            Arc::clone(&scheduler),
+                            io_driver,
+                            self.config.io_pump_mode,
+                        );
+                        let filter_mask = eligible_dict_pushdown_cols(&blueprint.conjuncts);
+                        let open_futs = reg_parts.into_iter().map(|reg| {
                             let sched = Arc::clone(&scheduler);
                             let pmp = Arc::clone(&pump);
                             let sess = self.vortex_session.clone();
                             let bp = Arc::clone(&blueprint);
                             let cols_for_open = open_cols.clone();
-                            let dyn_cols = dyn_field_ids.clone();
+                            let f_mask = filter_mask.clone();
                             let cfg_morsel = self.config.target_morsel_rows;
-                            let fmt = self.format;
-                            let cached_item = self
-                                .cached_files
-                                .as_ref()
-                                .and_then(|arr| arr.get(file_idx).cloned());
+                            #[cfg(feature = "iceberg")]
+                            let fb_dtype = schema_fallback_dtype.clone();
                             async move {
                                 let io_scope = sched.scope();
                                 let mut io_session = sched.session(&io_scope);
                                 let mut io_cx = IoCx::new(&sched, &mut io_session, Some(&io_scope));
-                                match fmt {
+                                let target_rows = if is_cloud_coalesced {
+                                    cfg_morsel
+                                } else {
+                                    Some(cfg_morsel.unwrap_or(DEFAULT_VORTEX_MORSEL_ROWS))
+                                };
+                                match reg {
+                                    RegisteredMixedPartition::Parquet { object_id, size } => {
+                                        let builder = ParquetPlanBuilder::new(sess, object_id)
+                                            .with_dict_pushdown_cols(f_mask)
+                                            .with_target_morsel_rows(if one_zone {
+                                                Some(1)
+                                            } else {
+                                                cfg_morsel
+                                            });
+                                        drive_with_pump(
+                                            builder.open_pruned(
+                                                size.unwrap_or(0),
+                                                &cols_for_open,
+                                                &bp.conjuncts,
+                                                &mut io_cx,
+                                            ),
+                                            &pmp,
+                                        )
+                                        .await
+                                        .map_err(vortex_to_df_err)
+                                    }
+                                    RegisteredMixedPartition::Vortex { object_id, size } => {
+                                        let builder = VortexPlanBuilder::new(sess, object_id)
+                                            .with_target_morsel_rows(target_rows);
+                                        let (_, plan) = drive_with_pump(
+                                            builder.open_pruned_sans_io(
+                                                size,
+                                                &bp.conjuncts,
+                                                &mut io_cx,
+                                            ),
+                                            &pmp,
+                                        )
+                                        .await
+                                        .map_err(vortex_to_df_err)?;
+                                        Ok::<Arc<Plan>, DataFusionError>(plan)
+                                    }
+                                    #[cfg(feature = "iceberg")]
+                                    RegisteredMixedPartition::Iceberg {
+                                        entry,
+                                        data_object_id,
+                                        data_size,
+                                        dv_object_id,
+                                    } => drive_with_pump(
+                                        crate::iceberg::open_iceberg_partition(
+                                            &entry,
+                                            data_object_id,
+                                            data_size,
+                                            dv_object_id,
+                                            &cols_for_open,
+                                            f_mask,
+                                            &bp.conjuncts,
+                                            if is_cloud_coalesced {
+                                                cfg_morsel
+                                            } else {
+                                                target_rows
+                                            },
+                                            fb_dtype,
+                                            &sess,
+                                            &mut io_cx,
+                                        ),
+                                        &pmp,
+                                    )
+                                    .await
+                                    .map_err(vortex_to_df_err),
+                                    #[cfg(feature = "orc")]
+                                    RegisteredMixedPartition::Orc { object_id, size } => {
+                                        drive_with_pump(
+                                            crate::orc::open_orc_stripe(
+                                                object_id,
+                                                size,
+                                                &bp.conjuncts,
+                                                &mut io_cx,
+                                            ),
+                                            &pmp,
+                                        )
+                                        .await
+                                        .map_err(vortex_to_df_err)
+                                    }
+                                }
+                            }
+                        });
+                        let plans = try_join_all(open_futs).await?;
+                        (pump, plans)
+                    }
+                    ScandalStorage::LocalFiles { .. } | ScandalStorage::ObjectStore { .. } => {
+                        let (io_driver, obj_specs) =
+                            register_storage_objects(&self.storage, &scheduler, coalesce)
+                                .map_err(vortex_to_df_err)?;
+                        let pump = SharedIoPump::new(
+                            Arc::clone(&scheduler),
+                            io_driver,
+                            self.config.io_pump_mode,
+                        );
+                        let open_futs =
+                            obj_specs
+                                .iter()
+                                .enumerate()
+                                .map(|(file_idx, &(obj_id, file_len))| {
+                                    let sched = Arc::clone(&scheduler);
+                                    let pmp = Arc::clone(&pump);
+                                    let sess = self.vortex_session.clone();
+                                    let bp = Arc::clone(&blueprint);
+                                    let cols_for_open = open_cols.clone();
+                                    let dyn_cols = zone_cols.clone();
+                                    let cfg_morsel = self.config.target_morsel_rows;
+                                    let fmt = self.format;
+                                    let cached_item = self
+                                        .cached_files
+                                        .as_ref()
+                                        .and_then(|arr| arr.get(file_idx).cloned());
+                                    async move {
+                                        let io_scope = sched.scope();
+                                        let mut io_session = sched.session(&io_scope);
+                                        let mut io_cx =
+                                            IoCx::new(&sched, &mut io_session, Some(&io_scope));
+                                        match fmt {
                                     ScandalFormat::Parquet => {
                                         let len = file_len.unwrap_or(0);
                                         let mut builder =
@@ -576,7 +749,9 @@ impl ScandalExec {
                                                 .with_dict_pushdown_cols(
                                                     eligible_dict_pushdown_cols(&bp.conjuncts),
                                                 );
-                                        if let Some(rows) = cfg_morsel {
+                                        if one_zone {
+                                            builder = builder.with_target_morsel_rows(Some(1));
+                                        } else if let Some(rows) = cfg_morsel {
                                             builder = builder.with_target_morsel_rows(Some(rows));
                                         } else if is_cloud_coalesced {
                                             builder = builder.with_target_morsel_rows(None);
@@ -637,6 +812,7 @@ impl ScandalExec {
                                                     &bp.conjuncts,
                                                     &dyn_cols,
                                                     target_rows,
+                                                    one_zone,
                                                     &mut io_cx,
                                                 ),
                                                 &pmp,
@@ -672,6 +848,7 @@ impl ScandalExec {
                                                     &bp.conjuncts,
                                                     &dyn_cols,
                                                     target_rows,
+                                                    one_zone,
                                                     &mut io_cx,
                                                 ),
                                                 &pmp,
@@ -701,12 +878,13 @@ impl ScandalExec {
                                         "Mixed format must use ScandalStorage::Mixed".to_string(),
                                     )),
                                 }
-                            }
-                        });
-                let plans = try_join_all(open_futs).await?;
-                (pump, plans)
-            }
-        };
+                                    }
+                                });
+                        let plans = try_join_all(open_futs).await?;
+                        (pump, plans)
+                    }
+                }
+            };
 
         let fallback_dtype = all_file_plans
             .first()
@@ -716,7 +894,7 @@ impl ScandalExec {
             .into_iter()
             .filter(|p| p.row_count() > 0)
             .collect();
-        let root_plan = if live_file_plans.is_empty() {
+        let mut root_plan = if live_file_plans.is_empty() {
             Arc::new(Plan::Leaf(Arc::new(EmptyVortexLeaf {
                 dtype: fallback_dtype,
             })))
@@ -738,8 +916,183 @@ impl ScandalExec {
             })
         };
 
-        let should_announce =
-            (is_cloud_coalesced || self.format == ScandalFormat::Parquet) && self.limit.is_none();
+        if let Some((sort_col, sort_opts)) = self.zone_sort_order {
+            root_plan = reorder_plan_zones_for_topk(root_plan, sort_col, sort_opts, &scheduler);
+        }
+
+        Ok((
+            root_plan,
+            blueprint,
+            open_cols,
+            scheduler,
+            pump,
+            is_cloud_coalesced,
+        ))
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    async fn expand_lazy_files_bounded(
+        &self,
+        scheduler: &Arc<IoScheduler>,
+        coalesce: Option<scandal::io::CoalesceConfig>,
+        blueprint: &Arc<Blueprint>,
+        open_cols: &ColMask,
+        zone_cols: &[FieldId],
+        one_zone: bool,
+        is_cloud_coalesced: bool,
+        schema_fallback_dtype: &DType,
+    ) -> DFResult<(Arc<SharedIoPump>, Vec<Arc<Plan>>)> {
+        let max_conc = self.config.lazy_footer_concurrency.max(1);
+        match &self.storage {
+            ScandalStorage::ObjectStore { store, objects } => {
+                let rt_handle = tokio::runtime::Handle::try_current().ok();
+                let driver = Arc::new(scandal::host::ObjectStoreDriver::new(
+                    Arc::clone(store),
+                    rt_handle,
+                ));
+                let io_driver: Arc<dyn scandal::host::HostIoDriver> =
+                    Arc::clone(&driver) as Arc<dyn scandal::host::HostIoDriver>;
+                let pump =
+                    SharedIoPump::new(Arc::clone(scheduler), io_driver, self.config.io_pump_mode);
+
+                let total = objects.len();
+                let mut ordered: Vec<Option<Arc<Plan>>> = vec![None; total];
+                let mut futs = FuturesUnordered::new();
+                let mut next_idx = 0usize;
+
+                while next_idx < total || !futs.is_empty() {
+                    while next_idx < total && futs.len() < max_conc {
+                        let idx = next_idx;
+                        next_idx += 1;
+                        let entry = objects[idx].clone();
+                        let st = Arc::clone(store);
+                        let drv = Arc::clone(&driver);
+                        let sched = Arc::clone(scheduler);
+                        let pmp = Arc::clone(&pump);
+                        let sess = self.vortex_session.clone();
+                        let bp = Arc::clone(blueprint);
+                        let cols = open_cols.clone();
+                        let z_cols = zone_cols.to_vec();
+                        let fmt = self.format;
+                        let fb_dt = schema_fallback_dtype.clone();
+                        let cfg_morsel = self.config.target_morsel_rows;
+                        futs.push(async move {
+                            let resolved_len = match entry.size {
+                                Some(sz) => Some(sz),
+                                None if fmt == ScandalFormat::Parquet => {
+                                    let meta = st
+                                        .head(&entry.path)
+                                        .await
+                                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                                    Some(meta.size)
+                                }
+                                None => None,
+                            };
+                            let obj_id = sched.register(ObjectSpec::new(
+                                ObjectIdentity::named(entry.path.as_ref()),
+                                128,
+                                coalesce,
+                                resolved_len,
+                            ));
+                            drv.register_path(obj_id, entry.path);
+                            let plan = expand_single_lazy_file(
+                                fmt,
+                                obj_id,
+                                resolved_len,
+                                &sched,
+                                &pmp,
+                                &sess,
+                                &bp,
+                                &cols,
+                                &z_cols,
+                                cfg_morsel,
+                                one_zone,
+                                is_cloud_coalesced,
+                                &fb_dt,
+                            )
+                            .await?;
+                            Ok::<(usize, Arc<Plan>), DataFusionError>((idx, plan))
+                        });
+                    }
+                    if let Some(res) = futs.next().await {
+                        let (idx, plan) = res?;
+                        ordered[idx] = Some(plan);
+                    }
+                }
+                let plans = ordered.into_iter().flatten().collect();
+                Ok((pump, plans))
+            }
+            ScandalStorage::LocalFiles { files } => {
+                let (io_driver, obj_specs) =
+                    register_storage_objects(&self.storage, scheduler, coalesce)
+                        .map_err(vortex_to_df_err)?;
+                let pump =
+                    SharedIoPump::new(Arc::clone(scheduler), io_driver, self.config.io_pump_mode);
+                let total = obj_specs.len().min(files.len());
+                let mut ordered: Vec<Option<Arc<Plan>>> = vec![None; total];
+                let mut futs = FuturesUnordered::new();
+                let mut next_idx = 0usize;
+
+                while next_idx < total || !futs.is_empty() {
+                    while next_idx < total && futs.len() < max_conc {
+                        let idx = next_idx;
+                        next_idx += 1;
+                        let (obj_id, file_len) = obj_specs[idx];
+                        let sched = Arc::clone(scheduler);
+                        let pmp = Arc::clone(&pump);
+                        let sess = self.vortex_session.clone();
+                        let bp = Arc::clone(blueprint);
+                        let cols = open_cols.clone();
+                        let z_cols = zone_cols.to_vec();
+                        let fmt = self.format;
+                        let fb_dt = schema_fallback_dtype.clone();
+                        let cfg_morsel = self.config.target_morsel_rows;
+                        futs.push(async move {
+                            let plan = expand_single_lazy_file(
+                                fmt,
+                                obj_id,
+                                file_len,
+                                &sched,
+                                &pmp,
+                                &sess,
+                                &bp,
+                                &cols,
+                                &z_cols,
+                                cfg_morsel,
+                                one_zone,
+                                is_cloud_coalesced,
+                                &fb_dt,
+                            )
+                            .await?;
+                            Ok::<(usize, Arc<Plan>), DataFusionError>((idx, plan))
+                        });
+                    }
+                    if let Some(res) = futs.next().await {
+                        let (idx, plan) = res?;
+                        ordered[idx] = Some(plan);
+                    }
+                }
+                let plans = ordered.into_iter().flatten().collect();
+                Ok((pump, plans))
+            }
+            ScandalStorage::Mixed { .. } => Err(DataFusionError::Plan(
+                "Lazy small-file expansion is supported on ObjectStore and LocalFiles".to_string(),
+            )),
+        }
+    }
+
+    async fn init_shared_state(&self) -> DFResult<SharedScanState> {
+        let dyn_field_ids = extract_dynamic_field_ids(
+            &self.dynamic_filters,
+            &self.projection,
+            self.table_schema.as_ref(),
+        );
+        let (root_plan, blueprint, open_cols, scheduler, pump, is_cloud_coalesced) =
+            self.open_plan_with_zone_cols(&dyn_field_ids, false).await?;
+
+        let should_announce = (is_cloud_coalesced || self.format == ScandalFormat::Parquet)
+            && self.limit.is_none()
+            && self.zone_sort_order.is_none();
         let announce_scope = if should_announce {
             let scope = scheduler.scope();
             let mut announce_session = scheduler.session(&scope);
@@ -829,6 +1182,17 @@ impl DisplayAs for ScandalExec {
         }
         if let Some(lim) = self.limit {
             write!(f, ", fetch={lim}")?;
+        }
+        if self.lazy_files {
+            write!(f, ", lazy=true")?;
+        }
+        if let Some((col, opts)) = self.zone_sort_order {
+            let dir = if opts.descending { "DESC" } else { "ASC" };
+            if let Some(field) = self.table_schema.fields().get(col.0) {
+                write!(f, ", zone_order={}({dir})", field.name())?;
+            } else {
+                write!(f, ", zone_order=#{}({dir})", col.0)?;
+            }
         }
         Ok(())
     }
@@ -1008,6 +1372,10 @@ impl ExecutionPlan for ScandalExec {
             }
         }
 
+        if self.lazy_files {
+            return Ok(Arc::new(Statistics::new_unknown(&self.projected_schema)));
+        }
+
         let has_del = self.storage.has_deletes();
         let is_inexact =
             !self.pushed_predicates.is_empty() || !self.dynamic_filters.is_empty() || has_del;
@@ -1045,6 +1413,17 @@ impl ExecutionPlan for ScandalExec {
             )));
         }
 
+        // When `TopKZoneOrderRule` reorders zones best-first (`zone_sort_order.is_some()`),
+        // Partition 0 scans the ordered zones sequentially so `SortExec`'s shared TopK
+        // `DynamicFilterPhysicalExpr` tightens on the very first batch and prunes remaining zones
+        // in 0 leaf I/O instead of concurrent partitions bisect-stealing unpruned tail zones!
+        if self.zone_sort_order.is_some() && partition > 0 {
+            return Ok(Box::pin(RecordBatchStreamAdapter::new(
+                Arc::clone(&self.projected_schema),
+                futures::stream::empty(),
+            )));
+        }
+
         let exec_clone = Self {
             format: self.format,
             storage: self.storage.clone(),
@@ -1060,6 +1439,8 @@ impl ExecutionPlan for ScandalExec {
             output_partitions: self.output_partitions,
             total_rows: self.total_rows,
             total_bytes: self.total_bytes,
+            lazy_files: self.lazy_files,
+            zone_sort_order: self.zone_sort_order,
             file_int_bounds: Arc::clone(&self.file_int_bounds),
             cached_files: self.cached_files.as_ref().map(Arc::clone),
             config: self.config.clone(),
@@ -1166,6 +1547,7 @@ impl Drop for ScandalDfPartitionStream {
     }
 }
 
+#[expect(clippy::too_many_arguments)]
 async fn build_parquet_from_cached(
     builder: ParquetPlanBuilder,
     object_id: ObjectId,
@@ -1206,6 +1588,7 @@ async fn build_vortex_from_cached(
     conjuncts: &[CompiledConjunct],
     dyn_cols: &[FieldId],
     target_morsel_rows: Option<u64>,
+    one_zone_per_morsel: bool,
     io: &mut IoCx<'_>,
 ) -> VortexResult<Arc<Plan>> {
     if !dyn_cols.is_empty() {
@@ -1218,6 +1601,7 @@ async fn build_vortex_from_cached(
             conjuncts,
             dyn_cols,
             target_morsel_rows,
+            one_zone_per_morsel,
             io,
         )
         .await;
@@ -1225,6 +1609,7 @@ async fn build_vortex_from_cached(
 
     let root = footer.layout();
     let full_rows = root.row_count();
+    #[expect(clippy::single_range_in_vec_init)]
     let surviving_windows = if conjuncts.is_empty() {
         vec![0..full_rows]
     } else {
@@ -1308,7 +1693,7 @@ async fn build_vortex_from_cached(
     }))
 }
 
-fn reconcile_batch(
+pub(crate) fn reconcile_batch(
     batch: RecordBatch,
     projected_schema: &SchemaRef,
     col_perm: &[usize],
@@ -1460,7 +1845,7 @@ fn collect_generic_plan_targets(
 }
 
 #[derive(Debug)]
-struct UnreachableVortexSegSource;
+pub(crate) struct UnreachableVortexSegSource;
 
 impl SegmentSource for UnreachableVortexSegSource {
     fn request(&self, id: SegmentId) -> SegmentFuture {
@@ -1502,12 +1887,19 @@ impl LeafNode for EmptyVortexLeaf {
 struct VortexWindowZoneStats {
     bounds: ZoneBounds,
     zone_offset: usize,
-    cols: Arc<FxHashMap<FieldId, Arc<[(Option<Scalar>, Option<Scalar>)]>>>,
+    cols: Arc<FxHashMap<FieldId, Arc<[VortexZoneStatEntry]>>>,
 }
 
 impl ZoneSource for VortexWindowZoneStats {
     fn zone_bounds(&self) -> ZoneBounds {
         self.bounds.clone()
+    }
+
+    fn zone_stats(&self, zone_idx: usize, col: FieldId) -> Option<&ZoneStats> {
+        self.cols
+            .get(&col)
+            .and_then(|entries| entries.get(self.zone_offset + zone_idx))
+            .map(|e| &e.zone_stats)
     }
 
     fn eval_stat_expr(
@@ -1545,14 +1937,36 @@ impl ZoneSource for VortexWindowZoneStats {
                 let zone_rows = bounds.range(z).map_or(0, |r| r.end.saturating_sub(r.start));
                 let summary = match (agg.op, &col_bounds) {
                     (AggOp::Count, _) if agg.column.is_none() => Summary::ExactCount(zone_rows),
-                    (AggOp::Min, Some(pairs)) => pairs
+                    (AggOp::Count, Some(entries)) => entries
                         .get(z_off + z)
-                        .and_then(|(lo, _)| lo.clone())
-                        .map_or(Summary::Fallback, Summary::Scalar),
-                    (AggOp::Max, Some(pairs)) => pairs
+                        .and_then(|e| e.null_count)
+                        .filter(|&nc| nc <= zone_rows)
+                        .map_or(Summary::Fallback, |nc| Summary::ExactCount(zone_rows - nc)),
+                    (AggOp::Min, Some(entries)) => entries
                         .get(z_off + z)
-                        .and_then(|(_, hi)| hi.clone())
+                        .filter(|e| !e.has_nan && e.zone_stats.is_exact)
+                        .and_then(|e| e.min.clone())
                         .map_or(Summary::Fallback, Summary::Scalar),
+                    (AggOp::Max, Some(entries)) => entries
+                        .get(z_off + z)
+                        .filter(|e| !e.has_nan && e.zone_stats.is_exact)
+                        .and_then(|e| e.max.clone())
+                        .map_or(Summary::Fallback, Summary::Scalar),
+                    (AggOp::Sum, Some(entries)) => match entries.get(z_off + z) {
+                        Some(e) if !e.has_nan => {
+                            if let Some(ref s) = e.sum {
+                                Summary::Scalar(s.clone())
+                            } else if e.zone_stats.is_exact_constant()
+                                && let Some(ref lo) = e.min
+                                && let Some(prod) = multiply_constant_vortex_sum(lo, zone_rows)
+                            {
+                                Summary::Scalar(prod)
+                            } else {
+                                Summary::Fallback
+                            }
+                        }
+                        _ => Summary::Fallback,
+                    },
                     _ => Summary::Fallback,
                 };
                 out.push(summary);
@@ -1572,10 +1986,12 @@ async fn wrap_vortex_dynamic_zones(
     conjuncts: &[CompiledConjunct],
     dyn_cols: &[FieldId],
     target_morsel_rows: Option<u64>,
+    one_zone_per_morsel: bool,
     io: &mut IoCx<'_>,
 ) -> VortexResult<Arc<Plan>> {
     let root = footer.layout();
     let full_rows = root.row_count();
+    #[expect(clippy::single_range_in_vec_init)]
     let surviving_windows = if conjuncts.is_empty() {
         vec![0..full_rows]
     } else {
@@ -1590,7 +2006,7 @@ async fn wrap_vortex_dynamic_zones(
     }
 
     let mut finest_zone_len: Option<u64> = None;
-    let mut decoded_cols: Vec<(FieldId, u64, Arc<[(Option<Scalar>, Option<Scalar>)]>)> = Vec::new();
+    let mut decoded_cols: Vec<(FieldId, u64, Arc<[VortexZoneStatEntry]>)> = Vec::new();
 
     for &col in dyn_cols {
         if let Some(cache) = decoded_cache
@@ -1686,8 +2102,13 @@ async fn wrap_vortex_dynamic_zones(
 
         let min_c = canon_stat_field(&st, Stat::Min, &mut ctx)?;
         let max_c = canon_stat_field(&st, Stat::Max, &mut ctx)?;
+        let sum_c = canon_stat_field(&st, Stat::Sum, &mut ctx)?;
+        let nc_c = canon_stat_field(&st, Stat::NullCount, &mut ctx)?;
+        let nan_c = canon_stat_field(&st, Stat::NaNCount, &mut ctx)?;
         let min_trunc_c = canon_named_field(&st, MIN_IS_TRUNCATED, &mut ctx)?;
         let max_trunc_c = canon_named_field(&st, MAX_IS_TRUNCATED, &mut ctx)?;
+        let is_float_col = field_layout.dtype().is_float();
+        let is_nullable_col = field_layout.dtype().is_nullable();
 
         let mut bounds_vec = Vec::with_capacity(nzones);
         for z in 0..nzones {
@@ -1707,7 +2128,7 @@ async fn wrap_vortex_dynamic_zones(
                 min_c
                     .as_ref()
                     .and_then(|c| c.execute_scalar(z, &mut ctx).ok())
-                    .filter(|s| !s.is_null())
+                    .filter(|s| !s.is_null() && !s.dtype().is_struct())
             };
             let hi = if max_trunc {
                 None
@@ -1715,11 +2136,47 @@ async fn wrap_vortex_dynamic_zones(
                 max_c
                     .as_ref()
                     .and_then(|c| c.execute_scalar(z, &mut ctx).ok())
-                    .filter(|s| !s.is_null())
+                    .filter(|s| !s.is_null() && !s.dtype().is_struct())
             };
-            bounds_vec.push((lo, hi));
+            let sum = sum_c
+                .as_ref()
+                .and_then(|c| c.execute_scalar(z, &mut ctx).ok())
+                .filter(|s| !s.is_null() && !s.dtype().is_struct());
+            let null_count = if !is_nullable_col {
+                Some(0)
+            } else {
+                nc_c.as_ref()
+                    .and_then(|c| c.execute_scalar(z, &mut ctx).ok())
+                    .and_then(|s| scalar_to_u64_opt(&s))
+            };
+            let has_nan = if is_float_col {
+                !matches!(
+                    nan_c
+                        .as_ref()
+                        .and_then(|c| c.execute_scalar(z, &mut ctx).ok())
+                        .and_then(|s| scalar_to_u64_opt(&s)),
+                    Some(0)
+                )
+            } else {
+                false
+            };
+            let zone_stats = ZoneStats {
+                min: lo.as_ref().map(ZoneStats::widen_min_zero),
+                max: hi.as_ref().map(ZoneStats::widen_max_zero),
+                null_count,
+                nan_count: (!has_nan).then_some(0),
+                is_exact: !min_trunc && !max_trunc && lo.is_some() && hi.is_some(),
+            };
+            bounds_vec.push(VortexZoneStatEntry {
+                min: lo,
+                max: hi,
+                sum,
+                null_count,
+                has_nan,
+                zone_stats,
+            });
         }
-        let arc_bounds: Arc<[(Option<Scalar>, Option<Scalar>)]> = Arc::from(bounds_vec);
+        let arc_bounds: Arc<[VortexZoneStatEntry]> = Arc::from(bounds_vec);
         if let Some(cache) = decoded_cache {
             cache
                 .write()
@@ -1745,25 +2202,28 @@ async fn wrap_vortex_dynamic_zones(
     .with_window_and_state(None, shared_state);
 
     let base_zl = finest_zone_len.unwrap_or(8_192).max(1);
-    let raw_morsel = target_morsel_rows
-        .unwrap_or(DEFAULT_VORTEX_MORSEL_ROWS)
-        .max(1);
-    let morsel_step = if raw_morsel >= base_zl {
-        (raw_morsel / base_zl).max(1).saturating_mul(base_zl)
+    let morsel_step = if one_zone_per_morsel {
+        base_zl
     } else {
-        raw_morsel
+        let raw_morsel = target_morsel_rows
+            .unwrap_or(DEFAULT_VORTEX_MORSEL_ROWS)
+            .max(1);
+        if raw_morsel >= base_zl {
+            (raw_morsel / base_zl).max(1).saturating_mul(base_zl)
+        } else {
+            raw_morsel
+        }
     };
     let all_uniform_zl = decoded_cols.iter().all(|&(_, col_zl, _)| col_zl == base_zl);
-    let shared_uniform_cols: Option<
-        Arc<FxHashMap<FieldId, Arc<[(Option<Scalar>, Option<Scalar>)]>>>,
-    > = all_uniform_zl.then(|| {
-        let mut m: FxHashMap<FieldId, Arc<[(Option<Scalar>, Option<Scalar>)]>> =
-            FxHashMap::with_capacity_and_hasher(decoded_cols.len(), Default::default());
-        for &(col, _, ref arc_b) in &decoded_cols {
-            m.insert(col, Arc::clone(arc_b));
-        }
-        Arc::new(m)
-    });
+    let shared_uniform_cols: Option<Arc<FxHashMap<FieldId, Arc<[VortexZoneStatEntry]>>>> =
+        all_uniform_zl.then(|| {
+            let mut m: FxHashMap<FieldId, Arc<[VortexZoneStatEntry]>> =
+                FxHashMap::with_capacity_and_hasher(decoded_cols.len(), Default::default());
+            for &(col, _, ref arc_b) in &decoded_cols {
+                m.insert(col, Arc::clone(arc_b));
+            }
+            Arc::new(m)
+        });
 
     let mut children = Vec::new();
     let mut total_surv_rows = 0_u64;
@@ -1800,7 +2260,7 @@ async fn wrap_vortex_dynamic_zones(
                 }));
             } else {
                 let mut sub_ranges: Vec<Range<u64>> = Vec::new();
-                let mut per_col: FxHashMap<FieldId, Vec<(Option<Scalar>, Option<Scalar>)>> =
+                let mut per_col: FxHashMap<FieldId, Vec<VortexZoneStatEntry>> =
                     FxHashMap::default();
                 let mut sub_pos = pos;
                 while sub_pos < morsel_end {
@@ -1811,9 +2271,22 @@ async fn wrap_vortex_dynamic_zones(
                     for &(col, col_zl, ref bounds_vec) in &decoded_cols {
                         let start_z = usize::try_from(sub_pos / col_zl).unwrap_or(usize::MAX);
                         let end_z = usize::try_from((sub_end - 1) / col_zl).unwrap_or(usize::MAX);
-                        let pair = union_vortex_zone_bounds(bounds_vec, start_z, end_z)
-                            .unwrap_or((None, None));
-                        per_col.entry(col).or_default().push(pair);
+                        let entry = union_vortex_zone_bounds(bounds_vec, start_z, end_z)
+                            .unwrap_or_else(|| VortexZoneStatEntry {
+                                min: None,
+                                max: None,
+                                sum: None,
+                                null_count: None,
+                                has_nan: true,
+                                zone_stats: ZoneStats {
+                                    min: None,
+                                    max: None,
+                                    null_count: None,
+                                    nan_count: None,
+                                    is_exact: false,
+                                },
+                            });
+                        per_col.entry(col).or_default().push(entry);
                     }
                     sub_pos = sub_end;
                 }
@@ -1826,10 +2299,10 @@ async fn wrap_vortex_dynamic_zones(
                     } else {
                         ZoneBounds::Ragged(Arc::from(sub_ranges))
                     };
-                let mut col_map: FxHashMap<FieldId, Arc<[(Option<Scalar>, Option<Scalar>)]>> =
+                let mut col_map: FxHashMap<FieldId, Arc<[VortexZoneStatEntry]>> =
                     FxHashMap::with_capacity_and_hasher(per_col.len(), Default::default());
-                for (col, vec_pairs) in per_col {
-                    col_map.insert(col, Arc::from(vec_pairs));
+                for (col, vec_entries) in per_col {
+                    col_map.insert(col, Arc::from(vec_entries));
                 }
                 children.push(Arc::new(Plan::Zoned {
                     data: child_data,
@@ -1882,11 +2355,302 @@ async fn fetch_single_io_target(
     .await
 }
 
+fn scalar_to_u64_opt(s: &Scalar) -> Option<u64> {
+    let prim = s.as_primitive_opt()?;
+    match prim.pvalue()? {
+        PValue::U8(v) => Some(u64::from(v)),
+        PValue::U16(v) => Some(u64::from(v)),
+        PValue::U32(v) => Some(u64::from(v)),
+        PValue::U64(v) => Some(v),
+        PValue::I8(v) => u64::try_from(v).ok(),
+        PValue::I16(v) => u64::try_from(v).ok(),
+        PValue::I32(v) => u64::try_from(v).ok(),
+        PValue::I64(v) => u64::try_from(v).ok(),
+        _ => None,
+    }
+}
+
+fn multiply_constant_vortex_sum(val: &Scalar, count: u64) -> Option<Scalar> {
+    let prim = val.as_primitive_opt()?;
+    match prim.pvalue()? {
+        PValue::I8(v) => i64::from(v)
+            .checked_mul(i64::try_from(count).ok()?)
+            .map(Scalar::from),
+        PValue::I16(v) => i64::from(v)
+            .checked_mul(i64::try_from(count).ok()?)
+            .map(Scalar::from),
+        PValue::I32(v) => i64::from(v)
+            .checked_mul(i64::try_from(count).ok()?)
+            .map(Scalar::from),
+        PValue::I64(v) => v.checked_mul(i64::try_from(count).ok()?).map(Scalar::from),
+        PValue::U8(v) => i64::from(v)
+            .checked_mul(i64::try_from(count).ok()?)
+            .map(Scalar::from),
+        PValue::U16(v) => i64::from(v)
+            .checked_mul(i64::try_from(count).ok()?)
+            .map(Scalar::from),
+        PValue::U32(v) => i64::from(v)
+            .checked_mul(i64::try_from(count).ok()?)
+            .map(Scalar::from),
+        PValue::U64(v) => i64::try_from(v)
+            .ok()?
+            .checked_mul(i64::try_from(count).ok()?)
+            .map(Scalar::from),
+        PValue::F16(v) => Some(Scalar::from(f64::from(v.to_f32()) * (count as f64))),
+        PValue::F32(v) => Some(Scalar::from(f64::from(v) * (count as f64))),
+        PValue::F64(v) => Some(Scalar::from(v * (count as f64))),
+    }
+}
+
+#[expect(clippy::too_many_arguments)]
+async fn expand_single_lazy_file(
+    format: ScandalFormat,
+    object_id: ObjectId,
+    file_len: Option<u64>,
+    scheduler: &Arc<IoScheduler>,
+    pump: &Arc<SharedIoPump>,
+    session: &VortexSession,
+    blueprint: &Arc<Blueprint>,
+    open_cols: &ColMask,
+    zone_cols: &[FieldId],
+    cfg_morsel: Option<u64>,
+    one_zone: bool,
+    is_cloud_coalesced: bool,
+    fallback_dtype: &DType,
+) -> DFResult<Arc<Plan>> {
+    let io_scope = scheduler.scope();
+    let mut io_session = scheduler.session(&io_scope);
+    let mut io_cx = IoCx::new(scheduler, &mut io_session, Some(&io_scope));
+    match format {
+        ScandalFormat::Parquet => {
+            let len = file_len.unwrap_or(0);
+            if zone_cols.is_empty() && !one_zone && cfg_morsel.is_none() && !is_cloud_coalesced {
+                let loader = ParquetMetadataLoader::new(object_id, len);
+                let lazy_node = Plan::Lazy(Arc::new(ParquetLazyFileNode::new(
+                    loader,
+                    1,
+                    fallback_dtype.clone(),
+                    Arc::from(blueprint.conjuncts.as_slice()),
+                    session.clone(),
+                )));
+                let Plan::Lazy(ref node) = lazy_node else {
+                    return Err(DataFusionError::Internal("expected Plan::Lazy".to_string()));
+                };
+                drive_with_pump(node.expand(open_cols, &mut io_cx), pump)
+                    .await
+                    .map_err(vortex_to_df_err)
+            } else {
+                let mut builder = ParquetPlanBuilder::new(session.clone(), object_id)
+                    .with_dict_pushdown_cols(eligible_dict_pushdown_cols(&blueprint.conjuncts));
+                if one_zone {
+                    builder = builder.with_target_morsel_rows(Some(1));
+                } else if let Some(rows) = cfg_morsel {
+                    builder = builder.with_target_morsel_rows(Some(rows));
+                } else if is_cloud_coalesced {
+                    builder = builder.with_target_morsel_rows(None);
+                }
+                drive_with_pump(
+                    builder.open_pruned(len, open_cols, &blueprint.conjuncts, &mut io_cx),
+                    pump,
+                )
+                .await
+                .map_err(vortex_to_df_err)
+            }
+        }
+        ScandalFormat::Vortex => {
+            let target_rows = match cfg_morsel {
+                Some(rows) => Some(rows),
+                None if is_cloud_coalesced => None,
+                None => Some(DEFAULT_VORTEX_MORSEL_ROWS),
+            };
+            if zone_cols.is_empty() && blueprint.conjuncts.is_empty() && !one_zone {
+                let builder = VortexPlanBuilder::new(session.clone(), object_id)
+                    .with_target_morsel_rows(target_rows);
+                let lazy_node = Plan::Lazy(Arc::new(VortexLazyFileNode::new(
+                    builder,
+                    1,
+                    fallback_dtype.clone(),
+                    file_len,
+                )));
+                let Plan::Lazy(ref node) = lazy_node else {
+                    return Err(DataFusionError::Internal("expected Plan::Lazy".to_string()));
+                };
+                drive_with_pump(node.expand(open_cols, &mut io_cx), pump)
+                    .await
+                    .map_err(vortex_to_df_err)
+            } else {
+                let builder = VortexPlanBuilder::new(session.clone(), object_id)
+                    .with_target_morsel_rows(target_rows);
+                let (footer, static_plan) = drive_with_pump(
+                    builder.open_pruned_sans_io(file_len, &blueprint.conjuncts, &mut io_cx),
+                    pump,
+                )
+                .await
+                .map_err(vortex_to_df_err)?;
+                if (zone_cols.is_empty() && !one_zone) || static_plan.row_count() == 0 {
+                    return Ok(static_plan);
+                }
+                drive_with_pump(
+                    wrap_vortex_dynamic_zones(
+                        &footer,
+                        &FxHashMap::default(),
+                        None,
+                        object_id,
+                        session,
+                        &blueprint.conjuncts,
+                        zone_cols,
+                        target_rows,
+                        one_zone,
+                        &mut io_cx,
+                    ),
+                    pump,
+                )
+                .await
+                .map_err(vortex_to_df_err)
+            }
+        }
+        other => Err(DataFusionError::Plan(format!(
+            "Unsupported lazy file format: {other:?}"
+        ))),
+    }
+}
+
+fn reorder_plan_zones_for_topk(
+    plan: Arc<Plan>,
+    sort_col: FieldId,
+    opts: SortOptions,
+    scheduler: &Arc<IoScheduler>,
+) -> Arc<Plan> {
+    fn collect_leaf_plans(p: &Arc<Plan>, out: &mut Vec<Arc<Plan>>) {
+        match p.as_ref() {
+            Plan::Concat { children, .. } => {
+                for c in children {
+                    collect_leaf_plans(c, out);
+                }
+            }
+            _ => out.push(Arc::clone(p)),
+        }
+    }
+
+    let mut units = Vec::new();
+    collect_leaf_plans(&plan, &mut units);
+    if units.len() <= 1 {
+        return plan;
+    }
+
+    let scope = scheduler.scope();
+    let mut sess = scheduler.session(&scope);
+    let mut io_cx = IoCx::new(scheduler, &mut sess, Some(&scope));
+    let waker = std::task::Waker::noop();
+    let mut cx = Context::from_waker(waker);
+
+    let mut keyed: Vec<(Option<DynamicValue>, bool, usize, Arc<Plan>)> =
+        Vec::with_capacity(units.len());
+    for (orig_idx, unit) in units.into_iter().enumerate() {
+        let mut extreme: Option<DynamicValue> = None;
+        let mut may_have_null = false;
+        if let Plan::Zoned { zones, .. } = unit.as_ref() {
+            let nzones = zones.zone_bounds().len();
+            if nzones > 0 {
+                let mask = ZoneMask {
+                    live: vec![true; nzones],
+                };
+                let op = if opts.descending {
+                    AggOp::Max
+                } else {
+                    AggOp::Min
+                };
+                let spec = AggSpec {
+                    column: Some(sort_col),
+                    op,
+                };
+                let mut fut = zones.eval_aggregate(&spec, &mask, &mut io_cx);
+                if let Poll::Ready(Ok(summaries)) = fut.as_mut().poll(&mut cx) {
+                    for s in &summaries {
+                        if let Summary::Scalar(sc) = s
+                            && let Some(dv) = DynamicValue::from_scalar(sc)
+                        {
+                            extreme = Some(match extreme {
+                                None => dv,
+                                Some(cur) => {
+                                    let better = if opts.descending {
+                                        dv.partial_cmp_value(&cur)
+                                            == Some(std::cmp::Ordering::Greater)
+                                    } else {
+                                        dv.partial_cmp_value(&cur) == Some(std::cmp::Ordering::Less)
+                                    };
+                                    if better { dv } else { cur }
+                                }
+                            });
+                        }
+                    }
+                }
+                if opts.nulls_first {
+                    let cnt_spec = AggSpec {
+                        column: Some(sort_col),
+                        op: AggOp::Count,
+                    };
+                    let mut cfut = zones.eval_aggregate(&cnt_spec, &mask, &mut io_cx);
+                    if let Poll::Ready(Ok(cnts)) = cfut.as_mut().poll(&mut cx) {
+                        for (z, cs) in cnts.iter().enumerate() {
+                            let z_rows = zones
+                                .zone_bounds()
+                                .range(z)
+                                .map_or(0, |r| r.end.saturating_sub(r.start));
+                            match cs {
+                                Summary::ExactCount(nn) if *nn < z_rows => may_have_null = true,
+                                Summary::Fallback => may_have_null = true,
+                                _ => {}
+                            }
+                        }
+                    } else {
+                        may_have_null = true;
+                    }
+                }
+            }
+        }
+        keyed.push((extreme, may_have_null, orig_idx, unit));
+    }
+
+    keyed.sort_by(|a, b| {
+        if opts.nulls_first && a.1 != b.1 {
+            return if a.1 {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Greater
+            };
+        }
+        match (&a.0, &b.0) {
+            // Zones with unknown bounds must come first so we never skip potential TopK winners!
+            (None, Some(_)) => std::cmp::Ordering::Less,
+            (Some(_), None) => std::cmp::Ordering::Greater,
+            (None, None) => a.2.cmp(&b.2),
+            (Some(va), Some(vb)) => {
+                let cmp = va
+                    .partial_cmp_value(vb)
+                    .unwrap_or(std::cmp::Ordering::Equal);
+                let dir_cmp = if opts.descending { cmp.reverse() } else { cmp };
+                dir_cmp.then_with(|| a.2.cmp(&b.2))
+            }
+        }
+    });
+
+    let sorted_children: Vec<Arc<Plan>> = keyed.into_iter().map(|(_, _, _, u)| u).collect();
+    let total_rows: u64 = sorted_children.iter().map(|c| c.row_count()).sum();
+    let dtype = infer_plan_dtype(&plan).unwrap_or(DType::Null);
+    Arc::new(Plan::Concat {
+        row_count: total_rows,
+        row_space: RowSpace::Dense,
+        dtype,
+        children: sorted_children,
+    })
+}
+
 fn union_vortex_zone_bounds(
-    bounds_vec: &[(Option<Scalar>, Option<Scalar>)],
+    bounds_vec: &[VortexZoneStatEntry],
     start_z: usize,
     end_z: usize,
-) -> Option<(Option<Scalar>, Option<Scalar>)> {
+) -> Option<VortexZoneStatEntry> {
     if start_z > end_z || end_z >= bounds_vec.len() {
         return None;
     }
@@ -1897,9 +2661,24 @@ fn union_vortex_zone_bounds(
     let mut acc_hi: Option<(Scalar, DynamicValue)> = None;
     let mut all_have_lo = true;
     let mut all_have_hi = true;
+    let mut any_nan = false;
+    let mut total_nc: Option<u64> = Some(0);
 
-    for (lo_opt, hi_opt) in &bounds_vec[start_z..=end_z] {
-        match lo_opt
+    let mut all_exact = true;
+
+    for entry in &bounds_vec[start_z..=end_z] {
+        if !entry.zone_stats.is_exact {
+            all_exact = false;
+        }
+        if entry.has_nan {
+            any_nan = true;
+        }
+        total_nc = match (total_nc, entry.null_count) {
+            (Some(acc), Some(nc)) => Some(acc.saturating_add(nc)),
+            _ => None,
+        };
+        match entry
+            .min
             .as_ref()
             .and_then(|s| DynamicValue::from_scalar(s).map(|dv| (s, dv)))
         {
@@ -1917,7 +2696,8 @@ fn union_vortex_zone_bounds(
             }
             None => all_have_lo = false,
         }
-        match hi_opt
+        match entry
+            .max
             .as_ref()
             .and_then(|s| DynamicValue::from_scalar(s).map(|dv| (s, dv)))
         {
@@ -1937,18 +2717,31 @@ fn union_vortex_zone_bounds(
         }
     }
 
-    Some((
-        if all_have_lo {
-            acc_lo.map(|(s, _)| s)
-        } else {
-            None
-        },
-        if all_have_hi {
-            acc_hi.map(|(s, _)| s)
-        } else {
-            None
-        },
-    ))
+    let min_out = if all_have_lo {
+        acc_lo.map(|(s, _)| s)
+    } else {
+        None
+    };
+    let max_out = if all_have_hi {
+        acc_hi.map(|(s, _)| s)
+    } else {
+        None
+    };
+    let zone_stats = ZoneStats {
+        min: min_out.as_ref().map(ZoneStats::widen_min_zero),
+        max: max_out.as_ref().map(ZoneStats::widen_max_zero),
+        null_count: total_nc,
+        nan_count: (!any_nan).then_some(0),
+        is_exact: all_exact && min_out.is_some() && max_out.is_some(),
+    };
+    Some(VortexZoneStatEntry {
+        min: min_out,
+        max: max_out,
+        sum: None,
+        null_count: total_nc,
+        has_nan: any_nan,
+        zone_stats,
+    })
 }
 
 fn canon_stat_field(
@@ -1958,7 +2751,7 @@ fn canon_stat_field(
 ) -> VortexResult<Option<vortex_array::ArrayRef>> {
     let field = stat
         .aggregate_fn()
-        .and_then(|f| st.unmasked_field_by_name_opt(&f.to_string()))
+        .and_then(|f| st.unmasked_field_by_name_opt(f.to_string()))
         .or_else(|| st.unmasked_field_by_name_opt(stat.name()));
     match field {
         Some(c) => c

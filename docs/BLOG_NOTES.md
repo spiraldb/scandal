@@ -362,3 +362,10 @@ All format-specific logic (Vortex, Parquet, ORC, Iceberg) lowers into this singl
   - `6/6` sweep on 4-way Vortex LSM compaction (`524K` rows, `FoR+BitPacked`/`ALP`/`FSST`): up to **`3.21×`** (`484.2 MiB/s`) on `KeepAll` and **`4.08×`** (`17.35 ms` vs `70.72 ms`, `746.3 MiB/s`) on `LastWriteWins` at `80%` disjoint (`10.39 MiB` spliced verbatim, `< 0.1%` size delta, L1→L2 multi-level zero-decode compaction verified, 100% bit-exact parity via upstream `vortex-file`).
 - **Standalone `crates/scandal-duckdb`**: Multi-threaded DuckDB `v1.5.2` `VTab` (`scandal_parquet`, `scandal_vortex`, projection + `filter := '...'` pushdown); real 7-col TPC-H `Q1` (`scandal-vx` **`19.34 ms`** beats native `duckdb-pq` `20.69 ms`) and `Wide 2-col proj` (`scandal-vx` **`2.88 ms`** beats `duckdb-pq` `3.14 ms`).
 - **Zero-Variant Core Combinators (`scandal::plan::combinators`)**: `ConstantLeaf` + `ConstantZoneSource` (`0`-I/O Hive pruning & `SatisfyExpr` filter elision), `RowIdLeaf`, `CastLeaf`, `RemapFieldTable` (`O(K)` batched).
+
+## Wave 12B: DataFusion 56 `PhysicalOptimizerRule`s & Lazy Small-File Open (`crates/scandal-datafusion`)
+
+- **`AggregatePushdownRule` + `ScandalAggExec`**: Folds `COUNT(*)`, `COUNT(col)`, `MIN`, `MAX`, and `SUM` (with optional static `WHERE` filter) directly over `ScanAggState` (`0`-leaf-I/O `Summary::ExactCount` / `Summary::Scalar` on satisfied zones, falling back to leaf scan only on uncertain boundary zones).
+- **`TopKZoneOrderRule`**: Reorders zones/RowGroups by `min` (ASC) or `max` (DESC) on the primary sort key so DataFusion `TopK` `DynamicFilter` tightens on the first morsels and prunes `95%`+ of remaining zones.
+- **`SortedProbeJoinRule` + `ScandalSortedProbeExec`**: Rewrites `LeftSemi` / `LeftAnti` joins against declared-sorted `ScandalExec` onto `SortedProbe` (`MatchMode::{Include, Exclude}`).
+- **`try_from_lazy_files` + `register_scandal_rules`**: Opens 1,000+ small files via `Plan::Lazy` with `0` eager footer GETs at registration time, expanding footers lazily with bounded concurrency inside `ScandalExec`.

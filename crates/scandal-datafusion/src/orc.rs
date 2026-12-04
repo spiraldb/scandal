@@ -740,10 +740,10 @@ pub(crate) async fn inspect_orc_stripe(
 
 /// Lowers an ORC stripe object into a `scandal::Plan` (`Plan::Zoned(Plan::Struct)` over surviving
 /// 10,000-row `OrcRowIndexZoneSource` strides, backed by `OrcBlockCache`).
-pub(crate) async fn open_orc_stripe<'a>(
+pub(crate) async fn open_orc_stripe(
     object_id: ObjectId,
     file_len: Option<u64>,
-    conjuncts: &'a [CompiledConjunct],
+    conjuncts: &[CompiledConjunct],
     io: &mut IoCx<'_>,
 ) -> VortexResult<Arc<Plan>> {
     let parsed = read_orc_metadata_1rtt(object_id, file_len, io).await?;

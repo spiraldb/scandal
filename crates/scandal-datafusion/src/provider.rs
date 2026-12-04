@@ -25,12 +25,13 @@ use parquet::file::metadata::ParquetMetaData;
 use parquet::file::statistics::Statistics as ParquetColStats;
 use rustc_hash::FxHashMap;
 use scandal::budget::SegmentBudget;
+use scandal::compile::ZoneStats;
 use scandal::host::{HostIoDriver, IoPumpMode, LocalFileDriver, ObjectStoreDriver, SharedIoPump};
 use scandal::io::{
     ByteRead, CoalesceConfig, IoLimits, IoScheduler, IoScope, IoSession, ObjectId, ObjectIdentity,
     ObjectSpec, Priority, ReadBatchBuilder, ReadBatchStep, ReadTarget,
 };
-use scandal::plan::{FieldId, IoCx};
+use scandal::plan::{FieldId, IoCx, SortOrder};
 use scandal_parquet::{ParquetMetadataLoader, ParquetSchemaMap};
 use scandal_vortex::VortexPlanBuilder;
 use vortex::VortexSessionDefault;
@@ -47,9 +48,26 @@ use vortex_session::VortexSession;
 use crate::exec::ScandalExec;
 use crate::expr::{TranslatedFilter, translate_logical_expr};
 
-/// Cached per-column Vortex `(zone_len, [(min, max)])` bounds for 0-overhead dynamic-filter plans.
-pub type CachedVortexZoneBounds =
-    FxHashMap<FieldId, Option<(u64, Arc<[(Option<Scalar>, Option<Scalar>)]>)>>;
+/// Per-zone Vortex statistics extracted from a `ZonedLayout` auxiliary stats segment.
+#[derive(Clone, Debug)]
+pub struct VortexZoneStatEntry {
+    /// Non-truncated zone minimum scalar (`None` if truncated or all-null).
+    pub min: Option<Scalar>,
+    /// Non-truncated zone maximum scalar (`None` if truncated or all-null).
+    pub max: Option<Scalar>,
+    /// Exact zone sum scalar (`None` if absent or null).
+    pub sum: Option<Scalar>,
+    /// Exact zone null count (`None` if absent).
+    pub null_count: Option<u64>,
+    /// True if the zone may contain `NaN` values (`nan_count != Some(0)` on floats).
+    pub has_nan: bool,
+    /// Pre-built [`ZoneStats`] (with IEEE-754 signed-zero widening and `is_exact` truncation tracking).
+    pub zone_stats: ZoneStats,
+}
+
+/// Cached per-column Vortex `(zone_len, [VortexZoneStatEntry])` bounds for 0-overhead dynamic-filter
+/// and aggregate pushdown plans.
+pub type CachedVortexZoneBounds = FxHashMap<FieldId, Option<(u64, Arc<[VortexZoneStatEntry]>)>>;
 
 /// Builds a full `VortexSession` pre-registered with all Vortex BtrBlocks/FastLanes/Zstd/FSST/ALP
 /// file encodings AND Parquet `Variant` / `UUID` / `Temporal` extensions.
@@ -266,6 +284,11 @@ pub struct ScandalTableConfig {
     /// Whether to reuse parsed file footers & zone indexes cached at table registration (`true`
     /// by default, matching DataFusion's `FileMetadataCache` and `CachedVortexMetadata`).
     pub cache_metadata: bool,
+    /// Declared physical sort order `(column_name, SortOrder)` for sorted tables (enables
+    /// `SortedProbeJoinRule` semi/anti-join pushdown).
+    pub sort_order: Vec<(String, SortOrder)>,
+    /// Maximum concurrent `Plan::Lazy` footer expansions when scanning lazy small-file tables (`32` default).
+    pub lazy_footer_concurrency: usize,
 }
 
 impl Default for ScandalTableConfig {
@@ -279,6 +302,8 @@ impl Default for ScandalTableConfig {
             arrow_schema: None,
             vortex_session: None,
             cache_metadata: true,
+            sort_order: Vec::new(),
+            lazy_footer_concurrency: 32,
         }
     }
 }
@@ -346,6 +371,21 @@ impl ScandalTableConfig {
         self
     }
 
+    /// Declares a physical sort column `(col_name, order)` on the backing files (enables
+    /// `SortedProbeJoinRule` rewrite of `HashJoinExec(LeftSemi | LeftAnti)` onto `SortedProbe`).
+    #[must_use]
+    pub fn with_sort_order(mut self, col_name: impl Into<String>, order: SortOrder) -> Self {
+        self.sort_order.push((col_name.into(), order));
+        self
+    }
+
+    /// Overrides the bounded concurrency cap for `Plan::Lazy` small-file footer expansion (`32` default).
+    #[must_use]
+    pub const fn with_lazy_footer_concurrency(mut self, concurrency: usize) -> Self {
+        self.lazy_footer_concurrency = if concurrency == 0 { 1 } else { concurrency };
+        self
+    }
+
     /// Effective `CoalesceConfig` for `storage`.
     #[must_use]
     pub const fn effective_coalesce(&self, storage: &ScandalStorage) -> Option<CoalesceConfig> {
@@ -375,6 +415,7 @@ pub struct ScandalTableProvider {
     schema: SchemaRef,
     total_rows: u64,
     total_bytes: u64,
+    lazy_files: bool,
     file_int_bounds: Arc<FxHashMap<FieldId, (i64, i64)>>,
     cached_files: Option<Arc<[CachedFileMetadata]>>,
     config: ScandalTableConfig,
@@ -406,11 +447,106 @@ impl ScandalTableProvider {
             schema: final_schema,
             total_rows,
             total_bytes,
+            lazy_files: false,
             file_int_bounds: Arc::new(FxHashMap::default()),
             cached_files: None,
             config,
             vortex_session: session,
         }
+    }
+
+    /// Registers 1,000+ small Vortex or Parquet files on `store` with **zero eager footer GETs**
+    /// (and zero `HEAD` calls), deferring all footer & page-index expansion to [`Plan::Lazy`](scandal::plan::Plan::Lazy)
+    /// with bounded concurrency inside [`ScandalExec`].
+    pub fn try_from_lazy_files(
+        format: ScandalFormat,
+        schema: SchemaRef,
+        store: Arc<dyn ObjectStore>,
+        objects: impl IntoIterator<Item = impl Into<ScandalObjectEntry>>,
+        config: ScandalTableConfig,
+    ) -> DFResult<Self> {
+        if !matches!(format, ScandalFormat::Vortex | ScandalFormat::Parquet) {
+            return Err(DataFusionError::Plan(format!(
+                "ScandalTableProvider::try_from_lazy_files supports Vortex and Parquet, got {format:?}"
+            )));
+        }
+        let entries: Vec<ScandalObjectEntry> = objects.into_iter().map(Into::into).collect();
+        if entries.is_empty() {
+            return Err(DataFusionError::Plan(
+                "ScandalTableProvider::try_from_lazy_files requires at least one entry".to_string(),
+            ));
+        }
+        let total_bytes: u64 = entries.iter().filter_map(|e| e.size).sum();
+        let final_schema = config
+            .arrow_schema
+            .as_ref()
+            .map_or_else(|| normalize_exposed_schema(&schema), Arc::clone);
+        let session = config
+            .vortex_session
+            .clone()
+            .unwrap_or_else(default_scandal_session);
+        let storage = ScandalStorage::ObjectStore {
+            store,
+            objects: Arc::from(entries),
+        };
+        Ok(Self {
+            format,
+            storage,
+            schema: final_schema,
+            total_rows: 0,
+            total_bytes,
+            lazy_files: true,
+            file_int_bounds: Arc::new(FxHashMap::default()),
+            cached_files: None,
+            config,
+            vortex_session: session,
+        })
+    }
+
+    /// Registers local Vortex or Parquet files with **zero footer reads** at registration time,
+    /// deferring footer & page-index expansion to [`Plan::Lazy`](scandal::plan::Plan::Lazy) inside [`ScandalExec`].
+    pub fn try_from_lazy_local_paths(
+        format: ScandalFormat,
+        schema: SchemaRef,
+        paths: impl IntoIterator<Item = (PathBuf, u64)>,
+        config: ScandalTableConfig,
+    ) -> DFResult<Self> {
+        if !matches!(format, ScandalFormat::Vortex | ScandalFormat::Parquet) {
+            return Err(DataFusionError::Plan(format!(
+                "ScandalTableProvider::try_from_lazy_local_paths supports Vortex and Parquet, got {format:?}"
+            )));
+        }
+        let files: Vec<(PathBuf, u64)> = paths.into_iter().collect();
+        if files.is_empty() {
+            return Err(DataFusionError::Plan(
+                "ScandalTableProvider::try_from_lazy_local_paths requires at least one file"
+                    .to_string(),
+            ));
+        }
+        let total_bytes: u64 = files.iter().map(|(_, len)| *len).sum();
+        let final_schema = config
+            .arrow_schema
+            .as_ref()
+            .map_or_else(|| normalize_exposed_schema(&schema), Arc::clone);
+        let session = config
+            .vortex_session
+            .clone()
+            .unwrap_or_else(default_scandal_session);
+        let storage = ScandalStorage::LocalFiles {
+            files: Arc::from(files),
+        };
+        Ok(Self {
+            format,
+            storage,
+            schema: final_schema,
+            total_rows: 0,
+            total_bytes,
+            lazy_files: true,
+            file_int_bounds: Arc::new(FxHashMap::default()),
+            cached_files: None,
+            config,
+            vortex_session: session,
+        })
     }
 
     /// Opens a single local file via `LocalFileDriver` (`pread` fast path), inspecting its footer
@@ -638,6 +774,7 @@ impl ScandalTableProvider {
             schema,
             total_rows,
             total_bytes,
+            lazy_files: false,
             file_int_bounds: Arc::new(FxHashMap::default()),
             cached_files: None,
             config,
@@ -861,6 +998,7 @@ impl ScandalTableProvider {
             schema,
             total_rows,
             total_bytes: known_total_bytes.unwrap_or(0),
+            lazy_files: false,
             file_int_bounds,
             cached_files: all_cached.then(|| Arc::from(cached_vec)),
             config,
@@ -880,6 +1018,9 @@ impl TableProvider for ScandalTableProvider {
     }
 
     fn statistics(&self) -> Option<Statistics> {
+        if self.lazy_files {
+            return Some(Statistics::new_unknown(&self.schema));
+        }
         let rows_usize = usize::try_from(self.total_rows).unwrap_or(usize::MAX);
         let fixed_row_width: Option<usize> =
             self.schema.fields().iter().try_fold(0usize, |acc, f| {
@@ -971,6 +1112,7 @@ impl TableProvider for ScandalTableProvider {
             self.config.clone(),
             self.vortex_session.clone(),
         )?
+        .with_lazy_files(self.lazy_files)
         .with_has_inexact_pushed_filter(!all_filters_exact)
         .with_file_int_bounds(Arc::clone(&self.file_int_bounds))
         .with_cached_metadata(cached);
@@ -980,11 +1122,13 @@ impl TableProvider for ScandalTableProvider {
 
 /// Registers every file/object in `storage` onto `scheduler`, returning the matching
 /// `Arc<dyn HostIoDriver>` and `(ObjectId, Option<u64>)` list.
+pub(crate) type RegisteredObjectSpec = (ObjectId, Option<u64>);
+
 pub(crate) fn register_storage_objects(
     storage: &ScandalStorage,
     scheduler: &IoScheduler,
     coalesce: Option<CoalesceConfig>,
-) -> VortexResult<(Arc<dyn HostIoDriver>, Vec<(ObjectId, Option<u64>)>)> {
+) -> VortexResult<(Arc<dyn HostIoDriver>, Vec<RegisteredObjectSpec>)> {
     match storage {
         ScandalStorage::LocalFiles { files } => {
             let driver = LocalFileDriver::new();

@@ -19,8 +19,9 @@ use datafusion::logical_expr::ColumnarValue;
 use datafusion::logical_expr::expr::InList as LogicalInList;
 use datafusion::logical_expr::{Between, BinaryExpr as LogicalBinaryExpr, Expr, Like, Operator};
 use datafusion::physical_expr::expressions::{
-    BinaryExpr as PhysicalBinaryExpr, CaseExpr, CastExpr, Column as PhysicalColumn, InListExpr,
-    IsNotNullExpr, IsNullExpr, LikeExpr, Literal as PhysicalLiteral, NotExpr, TryCastExpr,
+    BinaryExpr as PhysicalBinaryExpr, CaseExpr, CastExpr, Column as PhysicalColumn,
+    DynamicFilterPhysicalExpr, InListExpr, IsNotNullExpr, IsNullExpr, LikeExpr,
+    Literal as PhysicalLiteral, NotExpr, TryCastExpr,
 };
 use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_expr::{
@@ -286,6 +287,17 @@ pub fn remap_physical_expr_to_table(
 #[must_use]
 pub fn contains_dynamic_filter(expr: &Arc<dyn PhysicalExpr>) -> bool {
     DynamicFilterTracking::classify(expr).contains_dynamic_filter()
+}
+
+/// Returns `true` iff every top-level conjunct in `expr` is purely a DataFusion runtime
+/// `DynamicFilterPhysicalExpr` (with zero residual static filter conjuncts).
+#[must_use]
+pub fn is_pure_dynamic_filter(expr: &Arc<dyn PhysicalExpr>) -> bool {
+    let conjuncts = split_physical_conjunction(expr);
+    !conjuncts.is_empty()
+        && conjuncts
+            .into_iter()
+            .all(|c| expr_any(c).is::<DynamicFilterPhysicalExpr>())
 }
 
 /// Extracts sorted, deduplicated table [`FieldId`]s referenced by `dynamic_exprs` (whose column
@@ -831,6 +843,32 @@ fn apply_dynamic_conjunct(
         return true;
     }
     if let Some(bin) = any.downcast_ref::<PhysicalBinaryExpr>() {
+        // DataFusion 56 TopK `nulls_first: true` emits `(col IS NULL) OR (col > threshold)`
+        // (and multi-column TopK emits `primary_cmp OR (col = threshold AND ...)`).
+        // When `col` is non-nullable in `table_schema`, `col IS NULL` is statically FALSE!
+        if *bin.op() == Operator::Or {
+            if let Some(unwrapped) = unwrap_non_nullable_is_null_or(bin, projection, table_schema) {
+                return apply_dynamic_conjunct(
+                    &unwrapped,
+                    projection,
+                    table_schema,
+                    file_int_bounds,
+                    runtime_filter,
+                    all_bound_cols,
+                    int_bounds,
+                );
+            }
+            if let Some((col, proj_idx, relaxed_op, sv)) =
+                extract_topk_lex_prefix_bound(bin, projection, table_schema)
+            {
+                all_bound_cols.insert(col);
+                record_int_bound(col, proj_idx, relaxed_op, &sv, int_bounds);
+                if !is_tautological_int_bound(col, relaxed_op, &sv, file_int_bounds) {
+                    apply_dynamic_bound(col, relaxed_op, &sv, runtime_filter);
+                }
+                return true;
+            }
+        }
         if let (Some((col, _)), Some(sv)) = (
             extract_physical_col(bin.left(), projection, table_schema),
             extract_physical_lit(bin.right()),
@@ -1508,6 +1546,87 @@ const fn flip_operator(op: Operator) -> Option<Operator> {
     }
 }
 
+fn is_non_nullable_is_null(
+    expr: &Arc<dyn PhysicalExpr>,
+    projection: &[usize],
+    table_schema: &Schema,
+) -> bool {
+    let Some(is_null) = expr_any(expr).downcast_ref::<IsNullExpr>() else {
+        return false;
+    };
+    extract_physical_col(is_null.arg(), projection, table_schema)
+        .is_some_and(|(_, field)| !field.is_nullable())
+}
+
+fn unwrap_non_nullable_is_null_or(
+    bin: &PhysicalBinaryExpr,
+    projection: &[usize],
+    table_schema: &Schema,
+) -> Option<Arc<dyn PhysicalExpr>> {
+    if is_non_nullable_is_null(bin.left(), projection, table_schema) {
+        return Some(Arc::clone(bin.right()));
+    }
+    if is_non_nullable_is_null(bin.right(), projection, table_schema) {
+        return Some(Arc::clone(bin.left()));
+    }
+    None
+}
+
+fn extract_simple_col_cmp(
+    expr: &Arc<dyn PhysicalExpr>,
+    projection: &[usize],
+    table_schema: &Schema,
+) -> Option<(FieldId, usize, Operator, ScalarValue)> {
+    let mut cur = Arc::clone(expr);
+    while let Some(b) = expr_any(&cur).downcast_ref::<PhysicalBinaryExpr>() {
+        if *b.op() != Operator::Or {
+            break;
+        }
+        let Some(next) = unwrap_non_nullable_is_null_or(b, projection, table_schema) else {
+            break;
+        };
+        cur = next;
+    }
+    let b = expr_any(&cur).downcast_ref::<PhysicalBinaryExpr>()?;
+    if let (Some((col, _)), Some(proj_idx), Some(sv)) = (
+        extract_physical_col(b.left(), projection, table_schema),
+        extract_physical_proj_idx(b.left()),
+        extract_physical_lit(b.right()),
+    ) {
+        return Some((col, proj_idx, *b.op(), sv.clone()));
+    }
+    if let (Some(sv), Some((col, _)), Some(proj_idx), Some(flipped)) = (
+        extract_physical_lit(b.left()),
+        extract_physical_col(b.right(), projection, table_schema),
+        extract_physical_proj_idx(b.right()),
+        flip_operator(*b.op()),
+    ) {
+        return Some((col, proj_idx, flipped, sv.clone()));
+    }
+    None
+}
+
+fn extract_topk_lex_prefix_bound(
+    or_bin: &PhysicalBinaryExpr,
+    projection: &[usize],
+    table_schema: &Schema,
+) -> Option<(FieldId, usize, Operator, ScalarValue)> {
+    let (col, proj_idx, strict_op, sv) =
+        extract_simple_col_cmp(or_bin.left(), projection, table_schema)?;
+    let relaxed_op = match strict_op {
+        Operator::Gt | Operator::GtEq => Operator::GtEq,
+        Operator::Lt | Operator::LtEq => Operator::LtEq,
+        _ => return None,
+    };
+    let right_conjuncts = split_physical_conjunction(or_bin.right());
+    let has_matching_eq = right_conjuncts.iter().any(|c| {
+        extract_simple_col_cmp(c, projection, table_schema).is_some_and(|(r_col, _, r_op, r_sv)| {
+            r_col == col && r_op == Operator::Eq && r_sv == sv
+        })
+    });
+    has_matching_eq.then_some((col, proj_idx, relaxed_op, sv))
+}
+
 fn predicate_can_yield_null(pred: &PredicateExpr, schema: &Schema) -> bool {
     match pred {
         PredicateExpr::Literal(_)
@@ -1530,5 +1649,6 @@ fn predicate_can_yield_null(pred: &PredicateExpr, schema: &Schema) -> bool {
         PredicateExpr::CustomScalar { cols, .. } => cols
             .iter()
             .any(|col| schema.fields().get(col.0).is_none_or(|f| f.is_nullable())),
+        _ => true,
     }
 }

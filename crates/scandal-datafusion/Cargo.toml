@@ -9,6 +9,7 @@ license.workspace = true
 default = []
 iceberg = ["dep:scandal-iceberg"]
 orc = ["dep:scandal-orc"]
+probe = ["scandal/probe", "scandal-vortex/probe", "scandal-parquet/probe"]
 
 [dependencies]
 scandal = { path = "../scandal", default-features = false, features = ["arrow"] }
