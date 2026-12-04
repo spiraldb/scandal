@@ -1,6 +1,8 @@
 //! Zero-I/O pushdown aggregate execution (`COUNT(*)`, `MIN`/`MAX`, `SUM`, `FIRST`/`LAST`)
 //! with automatic per-zone fallback to decoded-batch folding and cross-worker merge.
 
+use std::task::{Context, Poll};
+
 use vortex_array::ArrayRef;
 use vortex_array::arrays::Struct;
 use vortex_array::arrays::struct_::StructArrayExt;
@@ -8,9 +10,9 @@ use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
-use crate::compile::AggKind;
+use crate::compile::{AggKind, AggregateFnProperties, CustomAggAccumulator, ZoneStats};
 use crate::morsel::{FirstLastAccumulator, MinMaxAccumulator, SumAccumulator};
-use crate::plan::{AggOp, AggSpec, RowSpace, Summary};
+use crate::plan::{AggOp, AggSpec, FieldId, IoCx, RowSpace, Summary, ZoneBounds, ZoneMask, ZoneSource};
 
 fn scalar_to_f64(s: &Scalar) -> Option<f64> {
     let p = s.as_primitive_opt()?;
@@ -32,6 +34,7 @@ pub enum ScanAggSlot {
         is_i64: bool,
     },
     FirstLast(FirstLastAccumulator),
+    Custom(Box<dyn CustomAggAccumulator>),
 }
 
 /// Worker-local aggregate state across all `Blueprint::aggregates`.
@@ -70,6 +73,7 @@ impl ScanAggState {
                 AggKind::First { .. } => ScanAggSlot::FirstLast(FirstLastAccumulator::new(true)),
                 AggKind::Last { .. } => ScanAggSlot::FirstLast(FirstLastAccumulator::new(false)),
                 AggKind::GroupBy { .. } => ScanAggSlot::CountStar(0),
+                AggKind::Custom { func, .. } => ScanAggSlot::Custom(func.create_accumulator()),
             })
             .collect();
         Self { slots }
@@ -103,8 +107,70 @@ impl ScanAggState {
                 column: Some(*col),
                 op: AggOp::Sum,
             }),
-            AggKind::First { .. } | AggKind::Last { .. } | AggKind::GroupBy { .. } => None,
+            AggKind::First { .. }
+            | AggKind::Last { .. }
+            | AggKind::GroupBy { .. }
+            | AggKind::Custom { .. } => None,
         }
+    }
+
+    /// Queries `(Min, Max, Count)` zone summaries from `zones` and invokes
+    /// [`AggregateFnProperties::can_answer_from_stats`] per live zone.
+    pub fn eval_custom_zone_summaries(
+        zones: &dyn ZoneSource,
+        func: &dyn AggregateFnProperties,
+        col: FieldId,
+        bounds: &ZoneBounds,
+        live_mask: &ZoneMask,
+        io_cx: &mut IoCx<'_>,
+        cx: &mut Context<'_>,
+    ) -> Option<Vec<Summary>> {
+        let nzones = bounds.len();
+        let mut poll_op = |op: AggOp| -> Option<Vec<Summary>> {
+            let spec = AggSpec {
+                column: Some(col),
+                op,
+            };
+            let mut fut = zones.eval_aggregate(&spec, live_mask, io_cx);
+            match fut.as_mut().poll(cx) {
+                Poll::Ready(Ok(s)) if s.len() == nzones => Some(s),
+                _ => None,
+            }
+        };
+        let mins = poll_op(AggOp::Min);
+        let maxs = poll_op(AggOp::Max);
+        let cnts = poll_op(AggOp::Count);
+
+        let mut out = Vec::with_capacity(nzones);
+        for z in 0..nzones {
+            if !live_mask.live.get(z).copied().unwrap_or(false) {
+                out.push(Summary::ExactCount(0));
+                continue;
+            }
+            let z_rows = bounds.range(z).map_or(0, |r| r.end.saturating_sub(r.start));
+            let min = mins.as_ref().and_then(|v| match v.get(z) {
+                Some(Summary::Scalar(s)) => Some(s.clone()),
+                _ => None,
+            });
+            let max = maxs.as_ref().and_then(|v| match v.get(z) {
+                Some(Summary::Scalar(s)) => Some(s.clone()),
+                _ => None,
+            });
+            let null_count = cnts.as_ref().and_then(|v| match v.get(z) {
+                Some(Summary::ExactCount(nn)) => z_rows.checked_sub(*nn),
+                _ => None,
+            });
+            let exact_nan_free = min.is_some() || max.is_some() || null_count == Some(z_rows);
+            let z_stats = ZoneStats {
+                min,
+                max,
+                null_count,
+                nan_count: if exact_nan_free { Some(0) } else { None },
+                is_exact: exact_nan_free,
+            };
+            out.push(func.can_answer_from_stats(&z_stats, z_rows));
+        }
+        Some(out)
     }
 
     /// Returns `true` if `fold_summary(idx, summary)` will succeed without fallback.
@@ -125,6 +191,7 @@ impl ScanAggState {
                     s.as_primitive_opt().and_then(|p| p.as_::<f64>()).is_some()
                 }
             }
+            (ScanAggSlot::Custom(acc), s) => acc.can_fold_summary(s),
             _ => false,
         }
     }
@@ -160,6 +227,7 @@ impl ScanAggState {
                 }
                 false
             }
+            (ScanAggSlot::Custom(acc), s) => acc.fold_summary(s),
             _ => false,
         }
     }
@@ -236,6 +304,11 @@ impl ScanAggState {
                         }
                     }
                 }
+                (ScanAggSlot::Custom(acc), AggKind::Custom { col, .. }) => {
+                    if let Some(field) = resolve_field(*col) {
+                        acc.update_batch(field)?;
+                    }
+                }
                 _ => {}
             }
         }
@@ -252,6 +325,7 @@ impl ScanAggState {
                 (ScanAggSlot::MinMax(a), ScanAggSlot::MinMax(b)) => a.merge(b),
                 (ScanAggSlot::Sum { acc: a, .. }, ScanAggSlot::Sum { acc: b, .. }) => a.merge(b),
                 (ScanAggSlot::FirstLast(a), ScanAggSlot::FirstLast(b)) => a.merge(b.clone()),
+                (ScanAggSlot::Custom(a), ScanAggSlot::Custom(b)) => a.merge(b.as_ref()),
                 _ => {}
             }
         }
@@ -281,6 +355,7 @@ impl ScanAggState {
                     .finish()
                     .map(|(_, s)| s)
                     .unwrap_or_else(|| Scalar::null(DType::Null)),
+                ScanAggSlot::Custom(acc) => acc.evaluate(),
             })
             .collect()
     }

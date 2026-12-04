@@ -43,6 +43,10 @@ harness = false
 name = "sim_cloud"
 harness = false
 
+[[bench]]
+name = "tier2_scale"
+harness = false
+
 [[bin]]
 name = "r2_proxy"
 path = "src/bin/r2_proxy.rs"

@@ -28,7 +28,7 @@ Running log of upstream Vortex API gaps, performance traps, and missing hooks di
 - **Problem**:
   - `Footer` and `FileStatistics` use default FlatBuffers `VerifierOptions` (unlike `LAYOUT_VERIFIER`), which can hit table/depth limits or $O(N)$ verification overhead on wide schemas.
   - `FileStatistics::from_parts` eagerly builds a `HashMap<FieldPath, usize>` over all $N$ columns on file open.
-- **Impact**: $O(N)$ open-time latency and memory allocation on wide tables even when only a small column projection is scanned.
+- **Impact**: $O(N)$ open-time latency and memory allocation on wide tables even when only a small column projection is scanned. Empirically quantified on `wide_10k` (`10,000` columns, $K=5$): `~4.2 ms` (`84%` of NVMe open+scan across `vortex-v1`, `vortex-v2`, and `scandal-vortex`) sits inside `FileStatistics::from_parts` + `10,000`-field `DType` deserialization on `Footer` open, whereas `scandal`'s `VortexFieldTable` + `ReadBatch` take `< 0.3 ms`.
 - **Proposed Upstream Fix**: Use relaxed/bounded `VerifierOptions` matching `LAYOUT_VERIFIER` and make `FileStatistics` field-path lookup lazy or on-demand for projected columns only.
 
 ## 6. Typed `field_slot(i)` Helper on `StructLayout` (`vortex-layout`, `layouts/struct_/mod.rs`)

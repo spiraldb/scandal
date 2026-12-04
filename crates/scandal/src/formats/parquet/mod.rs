@@ -37,12 +37,14 @@ use vortex_error::{VortexError, VortexResult, vortex_err};
 use vortex_expr::stats::StatsSession;
 use vortex_session::VortexSession;
 
-use crate::compile::CompiledConjunct;
+use crate::compile::{Blueprint, CompiledConjunct, PredicateExpr};
 use crate::io::{ByteRead, IoRequest, IoScheduler, ObjectId, PhysicalRead, ReadResult};
+use crate::kernel::SortOrder;
 use crate::plan::{
     ColMask, EvalCx, FieldId, FieldTable, IoCx, LeafNode, Plan, ReadBuffers, RowSet, RowSpace,
     SeekGranularity,
 };
+use crate::semi_join::{ProbeKey, SemiJoin, SemiJoinOrderMode};
 
 pub use bloom::ParquetBloomStore;
 pub use chunk::{
@@ -156,6 +158,9 @@ pub struct ParquetPlanBuilder {
     conjuncts: Vec<CompiledConjunct>,
     target_morsel_rows: Option<u64>,
     skip_offset_index: bool,
+    tail_prefetch_bytes: Option<u64>,
+    sorted_key_col: Option<FieldId>,
+    page_granular_key_zones: bool,
 }
 
 impl ParquetPlanBuilder {
@@ -174,6 +179,9 @@ impl ParquetPlanBuilder {
             conjuncts: Vec::new(),
             target_morsel_rows: Some(Self::DEFAULT_MORSEL_ROWS),
             skip_offset_index: false,
+            tail_prefetch_bytes: None,
+            sorted_key_col: None,
+            page_granular_key_zones: false,
         }
     }
 
@@ -219,6 +227,147 @@ impl ParquetPlanBuilder {
         self
     }
 
+    /// Overrides the speculative footer tail prefetch window (`0` disables speculative tail read).
+    #[must_use]
+    pub const fn with_tail_prefetch(mut self, tail_prefetch_bytes: u64) -> Self {
+        self.tail_prefetch_bytes = Some(tail_prefetch_bytes);
+        self
+    }
+
+    /// Configures lowering for sorted `SemiJoin` over `key_col`:
+    /// - Cuts intra-RowGroup `Plan::Struct` windows on `key_col`'s exact `OffsetIndex` page
+    ///   boundaries so `ZoneGallop` skips unmatched data pages in $O(K \log P)$ with zero page I/O.
+    /// - Lowers `key_col` directly to [`ParquetColumnChunk`] so [`LeafNode::probe_sorted`] probes
+    ///   both `PLAIN` and `RLE_DICTIONARY` pages via `CompressedProbe`.
+    #[must_use]
+    pub const fn with_sorted_key_col(mut self, key_col: FieldId) -> Self {
+        self.sorted_key_col = Some(key_col);
+        self.page_granular_key_zones = true;
+        self
+    }
+
+    /// Opens a sorted Parquet file into Driver 2 [`SemiJoin<K>`] via two-phase sans-IO metadata +
+    /// selective `ColumnIndex` (`key_col` only) + `OffsetIndex` (`key_col ∪ proj_cols` only) reads,
+    /// reusing the initial footer tail slice whenever `PageIndex` fits in the prefetched tail!
+    #[expect(clippy::too_many_arguments)]
+    pub async fn open_semi_join<K: ProbeKey>(
+        self,
+        file_len: u64,
+        key_col: FieldId,
+        proj_cols: ColMask,
+        order: SortOrder,
+        order_mode: SemiJoinOrderMode,
+        scheduler: Arc<IoScheduler>,
+        io: &mut IoCx<'_>,
+    ) -> VortexResult<SemiJoin<K>> {
+        let mut loader = ParquetMetadataLoader::new(self.object_id, file_len);
+        if let Some(tail) = self.tail_prefetch_bytes {
+            loader = loader.with_tail_prefetch(tail);
+        }
+
+        // Inject a non-falsifying `IsNull(key_col) OR IsNotNull(key_col)` marker conjunct ONLY during
+        // metadata loading so `load_pruned_with_options` selectively loads `ColumnIndex` for `key_col`
+        // (and `OffsetIndex` for `proj_cols ∪ key_col`) while reusing `cached_tail` in 1 S3 GET!
+        let key_index_marker = PredicateExpr::Or(
+            Box::new(PredicateExpr::IsNull(key_col)),
+            Box::new(PredicateExpr::IsNotNull(key_col)),
+        );
+        let mut meta_conjuncts = Blueprint::compile(
+            Some(&key_index_marker),
+            proj_cols.clone(),
+            Vec::new(),
+            RowSpace::Dense,
+        )
+        .conjuncts;
+        meta_conjuncts.extend(self.conjuncts.iter().cloned());
+
+        let (enriched_meta, schema_map, pruned_rgs) = loader
+            .load_pruned_with_options(
+                &proj_cols,
+                &meta_conjuncts,
+                !self.skip_offset_index,
+                &self.session,
+                io,
+            )
+            .await?;
+
+        let surviving_rgs = match self.surviving_row_groups.clone() {
+            Some(explicit) => explicit
+                .into_iter()
+                .filter(|rg| pruned_rgs.contains(rg))
+                .collect(),
+            None => pruned_rgs,
+        };
+
+        self.with_file_len(file_len)
+            .with_surviving_row_groups(surviving_rgs)
+            .build_semi_join_with_schema_map(
+                enriched_meta,
+                schema_map,
+                key_col,
+                proj_cols,
+                order,
+                order_mode,
+                scheduler,
+            )
+    }
+
+    /// Synchronously builds a Driver 2 [`SemiJoin<K>`] from an already-loaded `Arc<ParquetMetaData>`,
+    /// attaching page-level `ColumnIndex` (or RowGroup fallback) `ZoneKeySpan<K>`s for `ZoneGallop`.
+    pub fn build_semi_join<K: ProbeKey>(
+        self,
+        metadata: Arc<ParquetMetaData>,
+        key_col: FieldId,
+        proj_cols: ColMask,
+        order: SortOrder,
+        order_mode: SemiJoinOrderMode,
+        scheduler: Arc<IoScheduler>,
+    ) -> VortexResult<SemiJoin<K>> {
+        let schema_map =
+            ParquetSchemaMap::try_new(&metadata, ArrowReaderOptions::new(), &self.session)?;
+        self.build_semi_join_with_schema_map(
+            metadata,
+            schema_map,
+            key_col,
+            proj_cols,
+            order,
+            order_mode,
+            scheduler,
+        )
+    }
+
+    /// Synchronously builds a Driver 2 [`SemiJoin<K>`] from `(metadata, schema_map)`.
+    #[expect(clippy::too_many_arguments)]
+    pub fn build_semi_join_with_schema_map<K: ProbeKey>(
+        self,
+        metadata: Arc<ParquetMetaData>,
+        schema_map: ParquetSchemaMap,
+        key_col: FieldId,
+        proj_cols: ColMask,
+        order: SortOrder,
+        order_mode: SemiJoinOrderMode,
+        scheduler: Arc<IoScheduler>,
+    ) -> VortexResult<SemiJoin<K>> {
+        let surviving_opt = self.surviving_row_groups.clone();
+        let spans = ParquetStatsExtractor::extract_semi_join_spans_for_row_groups::<K>(
+            &metadata,
+            &schema_map,
+            key_col,
+            surviving_opt.as_deref(),
+            order,
+            &self.session,
+        )?;
+        let plan = self
+            .with_sorted_key_col(key_col)
+            .build_with_schema_map(metadata, schema_map)?;
+        let sj = SemiJoin::open(plan, key_col, proj_cols, order, order_mode, scheduler);
+        if spans.is_empty() {
+            Ok(sj)
+        } else {
+            Ok(sj.with_zone_spans(spans))
+        }
+    }
+
     /// Runs two-phase sans-IO metadata + selective page-index + Bloom/page pruning via `IoCx`
     /// and lowers the pruned `Plan`.
     pub async fn open_pruned(
@@ -228,7 +377,10 @@ impl ParquetPlanBuilder {
         conjuncts: &[CompiledConjunct],
         io: &mut IoCx<'_>,
     ) -> VortexResult<Arc<Plan>> {
-        let loader = ParquetMetadataLoader::new(self.object_id, file_len);
+        let mut loader = ParquetMetadataLoader::new(self.object_id, file_len);
+        if let Some(tail) = self.tail_prefetch_bytes {
+            loader = loader.with_tail_prefetch(tail);
+        }
         let (meta, schema_map, surviving_rgs) = loader
             .load_pruned_with_options(cols, conjuncts, !self.skip_offset_index, &self.session, io)
             .await?;
@@ -337,8 +489,13 @@ impl ParquetPlanBuilder {
             }
 
             let shared_dicts = Arc::new(SharedRowGroupDictCache::new());
-            let windows =
-                self.compute_row_group_windows(&metadata, rg_idx, rg_rows, live_opt.as_ref());
+            let windows = self.compute_row_group_windows(
+                &metadata,
+                &schema_map,
+                rg_idx,
+                rg_rows,
+                live_opt.as_ref(),
+            );
             if windows.is_empty() {
                 continue;
             }
@@ -364,7 +521,8 @@ impl ParquetPlanBuilder {
                     self.session.clone(),
                     Arc::clone(&next_share_id),
                     shared_dicts,
-                );
+                )
+                .with_sorted_key_col(self.sorted_key_col);
                 Arc::new(Plan::Struct {
                     row_count: win_len,
                     fields: Arc::new(table),
@@ -385,7 +543,8 @@ impl ParquetPlanBuilder {
                         self.session.clone(),
                         Arc::clone(&next_share_id),
                         Arc::clone(&shared_dicts),
-                    );
+                    )
+                    .with_sorted_key_col(self.sorted_key_col);
                     window_plans.push(Arc::new(Plan::Struct {
                         row_count: win_len,
                         fields: Arc::new(table),
@@ -441,6 +600,7 @@ impl ParquetPlanBuilder {
     fn compute_row_group_windows(
         &self,
         metadata: &ParquetMetaData,
+        schema_map: &ParquetSchemaMap,
         rg_idx: usize,
         rg_rows: u64,
         live_rows: Option<&RowSet>,
@@ -452,6 +612,26 @@ impl ParquetPlanBuilder {
         let num_cols = rg.num_columns();
         if num_cols == 0 {
             return vec![0..rg_rows];
+        }
+
+        // For sorted `SemiJoin`, cut RowGroup windows at `sorted_key_col`'s exact `OffsetIndex`
+        // page boundaries so every non-empty key page is an independently addressable zone in `ZoneGallop`!
+        if self.page_granular_key_zones
+            && live_rows.is_none()
+            && let Some(key_col) = self.sorted_key_col
+            && let Some(leaf_r) = schema_map.leaf_range(key_col)
+            && leaf_r.len() == 1
+            && let Some(oi) = pi.offset_index(rg_idx, leaf_r.start)
+            && let Some(key_pages) = ParquetStatsExtractor::compute_page_row_ranges(oi, rg_rows)
+        {
+            let non_empty: Vec<Range<u64>> = key_pages
+                .iter()
+                .filter(|r| r.start < r.end)
+                .cloned()
+                .collect();
+            if !non_empty.is_empty() {
+                return non_empty;
+            }
         }
 
         // Anchor morsel cuts on the heaviest indexed column (`uncompressed_size`) with `> 1` pages

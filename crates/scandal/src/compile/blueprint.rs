@@ -1,10 +1,13 @@
 //! Immutable `Blueprint` / `CompiledQuery` produced by Stage 1 compilation.
 
+use std::sync::Arc;
+
 use vortex_array::dtype::DType;
 
 use crate::plan::{ColMask, FieldId, RowSpace};
 
 use super::conjunct::{ConjunctSplitter, PredicateExpr};
+use super::fn_props::AggregateFnProperties;
 use super::mask::QueryMasks;
 use super::stats_expr::{CompiledConjunct, FalsifyExpr, SatisfyExpr};
 
@@ -65,6 +68,11 @@ pub enum AggKind {
     GroupBy {
         key_cols: Vec<FieldId>,
         aggs: Vec<AggKind>,
+    },
+    /// Host-defined aggregate governed by [`AggregateFnProperties`].
+    Custom {
+        func: Arc<dyn AggregateFnProperties>,
+        col: FieldId,
     },
 }
 

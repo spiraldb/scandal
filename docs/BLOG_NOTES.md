@@ -247,3 +247,24 @@ All format-specific logic (Vortex, Parquet, ORC, Iceberg) lowers into this singl
 - **Zero Arrow Anywhere in `formats/parquet`**: Replaced `ParquetPushDecoder` in nested Dremel/Variant paths (`List`, `FixedSizeList`, arbitrary-depth `Struct` incl. 16+ levels, `ParquetVariant` via `vortex_parquet_variant`) with native RLE-direct `rep_levels -> offsets`, $O(\text{runs})$ `def_levels`, branchless 1/2-bit register-LUT gather into `PooledAlignedWords`, and `misses=1 / hits=49` `ColumnCache` Dremel sharing (`S4`).
 - **`statpopgen_5k` (5K × 4,000 `List<i32>` = 20M elements)**: **`30.58 ms` (`parquet-rs`) -> `3.90 ms` @ 1T (`7.84×` faster even at 1T!) -> `0.81 ms` @ 8T (`24.7B elems/s`, `37.8×` faster than `parquet-rs`)**.
 - **0-I/O `lineitem_agg` (`COUNT(*)`, `MIN`, `MAX`)**: **`0.04 ms` NVMe (`13.4B rows/s`, `45.8×` faster than `parquet-rs`)** and **`52.34 ms` S3 (`1` GET, `4.07×` faster than `parquet-rs`)** — **14/14 undefeated Head-to-Head wins**.
+
+### PostgreSQL `RowSpace::Sparse` & Property-Driven Host Fns (`#264`–`#266`)
+
+- **PostgreSQL `RowSpace::Sparse` (`formats/postgres/mod.rs`)**: `stride = 225` sparse TIDs, `Plan::Deleted` skipping `LP_REDIRECT`/`LP_DEAD`, BRIN `BoundedMin`/`Max` pruning (`0` page reads on dead pages), `R8` rejecting `ExactCount(450)` even when `all_visible == true`, and lazy post-filter 18-byte `ToastRef` detoasting (`detoast_calls == 1`).
+- **Property-Driven Host Fns (`compile/fn_props.rs`, `tests/custom_host_fns.rs`)**: `ScalarFnProperties` + `AggregateFnProperties` enable `DuckDbCheckedDiv` (fallible -> rejected from `Dict` pushdown), `ClickHouseAsciiLowerEq` (`0` `codes` GETs on `all_false` via `LeasePhase::DictValues -> DictCodes`), and `DuckDbTotalOrderMax` (`0` leaf GETs when `nan_count == Some(0)`, per-zone fallback when `nan_count == None`).
+
+### Parquet Driver 2 (`SemiJoin`) E2E — 0 Edits to `semi_join/*` (`#270`)
+
+- Plugged `ParquetPlanBuilder::open_semi_join` + `ParquetColumnChunk::probe_sorted` directly into `SemiJoin` with **0 edits to `semi_join/*`** (`4/4` E2E in `parquet_semi_join_e2e.rs`, `0` FP/FN):
+  - `Int64` (`PLAIN_V1`, 0.1%): **`4.71×` fewer GETs (`7/33`), `5.62×` fewer bytes (`27.4 KB / 153.9 KB`)**.
+  - `Utf8 >80B` (`PLAIN_V1`, 0.1%): **`5.50×` fewer GETs (`6/33`), `6.04×` fewer bytes (`26.6 KB / 160.6 KB`)**.
+  - `Float64 (±0.0 + NULLs)` & `RLE_DICTIONARY` & `DELTA_V2` & `Descending` & multi-run `KeyOrdered`: `1.62×`–`4.71×` fewer GETs, `0` redundant dictionary GETs.
+
+### Tier-2 Extreme-Scale Validation (`#274`: `wide_10k`, `polarsignals_nested`, `lineitem_sf1`)
+
+- **`wide_10k` (`10,000` cols × `10,000` rows, $K=5$, `S2`)**: Zero FlatBuffers `max_tables`/`max_depth` errors. `scandal-pq`: **`3.80 ms`** NVMe (**`1.37×`** vs `parquet-rs` `5.22 ms`), **`165.76 ms`** S3 (**`1.33×`**). `scandal-vortex`: **`5.02 ms`** NVMe (**`1.16×`** vs `vortex-v1`), **`117.70 ms`** S3 (`1.41×` fewer bytes) — `< 0.3 ms` in `scandal` vs `~4.2 ms` (`84%`) in upstream `vortex-file` `FileStatistics::from_parts`.
+- **`polarsignals_nested` (`25,000` rows, `List<Struct<id: i32, samples: List<i64>>>`, `S4`)**: `scandal-pq` (zero-Arrow `dremel.rs`): **`1.11 ms`** @ 16T NVMe (**`4.18×`** vs `parquet-rs` `4.64 ms`), **`109.94 ms`** S3 (`2` GETs vs `18` = **`3.93×` faster & `9×` fewer GETs**).
+- **`lineitem_sf1` (`6,000,000` rows, Zstd-3)**:
+  - `sf1_proj`: `scandal-vortex` **`1.09 ms`** (**`5.49B rows/s`** @ 16T, `1.98×–2.56×` vs `v1`/`v2`), `scandal-pq` **`4.07 ms`** NVMe (`2.32×`) / **`112.28 ms`** S3 (`2` GETs vs `33` = **`6.38×` faster & `16.5×` fewer GETs**).
+  - `sf1_flt`: `scandal-pq` **`0.49 ms`** NVMe (**`42.4×`** vs `parquet-rs` `20.78 ms`) / **`107.99 ms`** S3 (`2` GETs vs `43` = **`7.83×` faster & `21.5×` fewer GETs**).
+  - `sf1_agg` (0-I/O): `scandal-pq` **`0.04 ms`** NVMe (**`141.5B rows/s`**, **`128.8×`** vs `parquet-rs`) / **`53.19 ms`** S3 (`1` GET, **`13.2×`** vs `parquet-rs`); `scandal-vortex` **`0.10 ms`** NVMe (**`61.7B rows/s`**, `19.9×–32.4×`) / **`53.19 ms`** S3 (`1` GET, **`358×` fewer bytes**).

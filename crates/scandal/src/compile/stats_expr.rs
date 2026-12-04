@@ -1,10 +1,14 @@
 //! Symbolic `falsify(C_i)` and `satisfy(C_i)` compilation over `ZoneSource` statistics.
 
+use std::sync::Arc;
+
 use vortex_array::scalar::{PValue, Scalar};
 
 use crate::plan::{ColMask, FieldId};
 
 use super::conjunct::{CompareMode, CompareOp, PredicateExpr};
+use super::dict_pushdown::{DictPushdownCompiler, DictPushdownEligibility};
+use super::fn_props::ScalarFnProperties;
 
 /// Zone-level statistics for a single column.
 ///
@@ -135,6 +139,10 @@ pub enum FalsifyExpr {
         col: FieldId,
         lit: Scalar,
     },
+    CustomScalar {
+        func: Arc<dyn ScalarFnProperties>,
+        col: FieldId,
+    },
     And(Box<FalsifyExpr>, Box<FalsifyExpr>),
     Or(Box<FalsifyExpr>, Box<FalsifyExpr>),
 }
@@ -158,6 +166,16 @@ impl FalsifyExpr {
                         col: *col,
                         lit: lit.clone(),
                     }
+                }
+            }
+            PredicateExpr::CustomScalar { func, cols } => {
+                if let [col] = cols.as_slice() {
+                    Self::CustomScalar {
+                        func: Arc::clone(func),
+                        col: *col,
+                    }
+                } else {
+                    Self::Never
                 }
             }
             PredicateExpr::Or(lhs, rhs) => {
@@ -185,6 +203,9 @@ impl FalsifyExpr {
             Self::Never => false,
             Self::Always => true,
             Self::IsNull(col) => stats(*col).is_some_and(|st| st.null_count == Some(0)),
+            Self::CustomScalar { func, col } => stats(*col)
+                .and_then(|st| func.stat_falsify(st))
+                .unwrap_or(false),
             Self::And(lhs, rhs) => lhs.eval(stats) && rhs.eval(stats),
             Self::Or(lhs, rhs) => lhs.eval(stats) || rhs.eval(stats),
             Self::Compare { op, mode, col, lit } => {
@@ -231,6 +252,10 @@ pub enum SatisfyExpr {
         col: FieldId,
         lit: Scalar,
     },
+    CustomScalar {
+        func: Arc<dyn ScalarFnProperties>,
+        col: FieldId,
+    },
     And(Box<SatisfyExpr>, Box<SatisfyExpr>),
     Or(Box<SatisfyExpr>, Box<SatisfyExpr>),
 }
@@ -252,6 +277,16 @@ impl SatisfyExpr {
                         col: *col,
                         lit: lit.clone(),
                     }
+                }
+            }
+            PredicateExpr::CustomScalar { func, cols } => {
+                if let [col] = cols.as_slice() {
+                    Self::CustomScalar {
+                        func: Arc::clone(func),
+                        col: *col,
+                    }
+                } else {
+                    Self::Never
                 }
             }
             PredicateExpr::And(children) => {
@@ -279,6 +314,9 @@ impl SatisfyExpr {
             Self::Never => false,
             Self::Always => true,
             Self::IsNotNull(col) => stats(*col).is_some_and(|st| st.null_count == Some(0)),
+            Self::CustomScalar { func, col } => stats(*col)
+                .and_then(|st| func.stat_satisfy(st))
+                .unwrap_or(false),
             Self::And(lhs, rhs) => lhs.eval(stats) && rhs.eval(stats),
             Self::Or(lhs, rhs) => lhs.eval(stats) || rhs.eval(stats),
             Self::ExactConstantCompare { op, mode, col, lit } => {
@@ -304,4 +342,12 @@ pub struct CompiledConjunct {
     pub satisfy: SatisfyExpr,
     pub eval: PredicateExpr,
     pub filter_cols: ColMask,
+}
+
+impl CompiledConjunct {
+    /// Evaluates `Plan::Dict` value-pushdown eligibility for this conjunct (`R5`).
+    #[must_use]
+    pub fn dict_pushdown(&self) -> DictPushdownEligibility {
+        DictPushdownCompiler::check(&self.eval)
+    }
 }

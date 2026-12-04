@@ -1,26 +1,35 @@
-//! Coarse Tier-1 deterministic dataset generator (Parquet Zstd-3 + Vortex).
+//! Tier-1 & Tier-2 deterministic dataset generator (Parquet Zstd-3 + Vortex).
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use arrow_array::{Float64Array, Int32Array, Int64Array, ListArray, RecordBatch, StringArray};
+use arrow_array::{
+    ArrayRef as ArrowArrayRef, Float64Array, Int32Array, Int64Array, ListArray, RecordBatch,
+    StringArray, StructArray,
+};
 use arrow_buffer::OffsetBuffer;
-use arrow_schema::{DataType, Field, Schema};
+use arrow_schema::{DataType, Field, Fields, Schema};
 use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
+use vortex_array::stream::ArrayStreamAdapter;
 use vortex_arrow::ArrowSessionExt;
 use vortex_file::VortexWriteOptions;
 use vortex_session::VortexSession;
 
-/// Tier-1 benchmark dataset kinds.
+/// Tier-1 & Tier-2 benchmark dataset kinds.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum DatasetKind {
+    // Tier 1 (Coarse):
     LineitemSf01,
     Clickbench1M,
     Statpopgen5K,
     Wide1K,
+    // Tier 2 (Full Scale):
+    Wide10K,
+    LineitemSf1,
+    PolarsignalsNested,
 }
 
 /// Paths to cached Parquet and Vortex files for a generated dataset.
@@ -42,21 +51,25 @@ impl DatasetGen {
         session: &VortexSession,
     ) -> Result<DatasetPaths, Box<dyn std::error::Error + Send + Sync>> {
         std::fs::create_dir_all(cache_dir)?;
-        let stem = match kind {
-            DatasetKind::LineitemSf01 => "lineitem_sf01",
-            DatasetKind::Clickbench1M => "clickbench_1m",
-            DatasetKind::Statpopgen5K => "statpopgen_5k",
-            DatasetKind::Wide1K => "wide_1k",
-        };
+        let stem = Self::stem(kind);
         let parquet = cache_dir.join(format!("{stem}.parquet"));
         let vortex = cache_dir.join(format!("{stem}.vortex"));
         if parquet.exists() && vortex.exists() {
             return Ok(DatasetPaths { parquet, vortex });
         }
 
+        if kind == DatasetKind::LineitemSf1 {
+            Self::ensure_lineitem_sf1(&parquet, &vortex, session)?;
+            return Ok(DatasetPaths { parquet, vortex });
+        }
+
         let batch = Self::build_batch(kind)?;
         if !parquet.exists() {
-            Self::write_parquet(&parquet, &batch)?;
+            let max_rg = match kind {
+                DatasetKind::PolarsignalsNested => Some(5_000),
+                _ => None,
+            };
+            Self::write_parquet_with_rg(&parquet, &batch, max_rg)?;
         }
         if !vortex.exists() {
             Self::write_vortex(&vortex, &batch, session)?;
@@ -64,19 +77,60 @@ impl DatasetGen {
         Ok(DatasetPaths { parquet, vortex })
     }
 
-    fn write_parquet(
+    /// Ensures only the Parquet file for `kind` is generated and cached under `cache_dir`.
+    pub fn ensure_parquet(
+        cache_dir: &Path,
+        kind: DatasetKind,
+    ) -> Result<PathBuf, Box<dyn std::error::Error + Send + Sync>> {
+        std::fs::create_dir_all(cache_dir)?;
+        let parquet = cache_dir.join(format!("{}.parquet", Self::stem(kind)));
+        if parquet.exists() {
+            return Ok(parquet);
+        }
+        if kind == DatasetKind::LineitemSf1 {
+            Self::write_lineitem_sf1_parquet(&parquet)?;
+            return Ok(parquet);
+        }
+        let batch = Self::build_batch(kind)?;
+        let max_rg = match kind {
+            DatasetKind::PolarsignalsNested => Some(5_000),
+            _ => None,
+        };
+        Self::write_parquet_with_rg(&parquet, &batch, max_rg)?;
+        Ok(parquet)
+    }
+
+    const fn stem(kind: DatasetKind) -> &'static str {
+        match kind {
+            DatasetKind::LineitemSf01 => "lineitem_sf01",
+            DatasetKind::Clickbench1M => "clickbench_1m",
+            DatasetKind::Statpopgen5K => "statpopgen_5k",
+            DatasetKind::Wide1K => "wide_1k",
+            DatasetKind::Wide10K => "wide_10k",
+            DatasetKind::LineitemSf1 => "lineitem_sf1",
+            DatasetKind::PolarsignalsNested => "polarsignals_nested",
+        }
+    }
+
+    fn write_parquet_with_rg(
         path: &Path,
         batch: &RecordBatch,
+        max_rg_rows: Option<usize>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let props = WriterProperties::builder()
+        let mut builder = WriterProperties::builder()
             .set_compression(Compression::ZSTD(ZstdLevel::try_new(3)?))
             .set_dictionary_page_size_limit(64 * 1024)
-            .set_statistics_enabled(EnabledStatistics::Page)
-            .build();
-        let file = File::create(path)?;
+            .set_statistics_enabled(EnabledStatistics::Page);
+        if let Some(rg) = max_rg_rows {
+            builder = builder.set_max_row_group_row_count(Some(rg));
+        }
+        let props = builder.build();
+        let tmp_path = path.with_extension("parquet.tmp");
+        let file = File::create(&tmp_path)?;
         let mut writer = ArrowWriter::try_new(file, batch.schema(), Some(props))?;
         writer.write(batch)?;
         writer.close()?;
+        std::fs::rename(&tmp_path, path)?;
         Ok(())
     }
 
@@ -88,34 +142,168 @@ impl DatasetGen {
         let array = session
             .arrow()
             .from_arrow_record_batch(batch.clone(), batch.schema().as_ref())?;
-        let mut buf = Vec::new();
         let session_cloned = session.clone();
+        let buf = Self::run_blocking_tokio(move || async move {
+            let mut inner = Vec::new();
+            VortexWriteOptions::new(session_cloned)
+                .write(&mut inner, array.to_array_stream())
+                .await?;
+            Ok(inner)
+        })?;
+        let tmp_path = path.with_extension("vortex.tmp");
+        std::fs::write(&tmp_path, &buf)?;
+        std::fs::rename(&tmp_path, path)?;
+        Ok(())
+    }
+
+    fn run_blocking_tokio<F, Fut, T>(
+        f: F,
+    ) -> Result<T, Box<dyn std::error::Error + Send + Sync>>
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<T, Box<dyn std::error::Error + Send + Sync>>>
+            + Send,
+        T: Send + 'static,
+    {
         if tokio::runtime::Handle::try_current().is_ok() {
-            buf = std::thread::spawn(move || -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
-                let rt = tokio::runtime::Builder::new_current_thread()
+            std::thread::spawn(move || -> Result<T, Box<dyn std::error::Error + Send + Sync>> {
+                let rt = tokio::runtime::Builder::new_multi_thread()
                     .enable_all()
                     .build()?;
-                let mut inner = Vec::new();
-                rt.block_on(async {
-                    VortexWriteOptions::new(session_cloned)
-                        .write(&mut inner, array.to_array_stream())
-                        .await
-                })?;
-                Ok(inner)
+                rt.block_on(f())
             })
             .join()
-            .map_err(|_| "vortex writer thread panicked")??;
+            .map_err(|_| "vortex writer thread panicked")?
         } else {
-            let rt = tokio::runtime::Builder::new_current_thread()
+            let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?;
-            rt.block_on(async {
-                VortexWriteOptions::new(session_cloned)
-                    .write(&mut buf, array.to_array_stream())
-                    .await
-            })?;
+            rt.block_on(f())
         }
-        std::fs::write(path, &buf)?;
+    }
+
+    fn ensure_lineitem_sf1(
+        parquet_path: &Path,
+        vortex_path: &Path,
+        session: &VortexSession,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if !parquet_path.exists() {
+            Self::write_lineitem_sf1_parquet(parquet_path)?;
+        }
+        if !vortex_path.exists() {
+            Self::write_lineitem_sf1_vortex(vortex_path, session)?;
+        }
+        Ok(())
+    }
+
+    fn build_lineitem_sf1_chunks()
+    -> Result<(Arc<Schema>, Vec<RecordBatch>), Box<dyn std::error::Error + Send + Sync>> {
+        const CHUNK_ROWS: usize = 600_000;
+        const NUM_CHUNKS: usize = 10;
+        const TOTAL_ROWS: i64 = (CHUNK_ROWS * NUM_CHUNKS) as i64;
+
+        let schema = Self::lineitem_schema();
+        let discount: ArrowArrayRef = Arc::new(Float64Array::from_iter_values(
+            (0..CHUNK_ROWS).map(|i| f64::from(u32::try_from(i % 11).unwrap_or(0)) * 0.01),
+        ));
+        let quantity: ArrowArrayRef = Arc::new(Float64Array::from_iter_values(
+            (0..CHUNK_ROWS).map(|i| 1.0 + f64::from(u32::try_from(i % 50).unwrap_or(0))),
+        ));
+        let ext_price: ArrowArrayRef = Arc::new(Float64Array::from_iter_values(
+            (0..CHUNK_ROWS).map(|i| 100.0 + f64::from(u32::try_from(i % 1000).unwrap_or(0)) * 1.5),
+        ));
+        let returnflag: ArrowArrayRef =
+            Arc::new(StringArray::from_iter_values((0..CHUNK_ROWS).map(|i| {
+                match i % 3 {
+                    0 => "A",
+                    1 => "N",
+                    _ => "R",
+                }
+            })));
+        let linestatus: ArrowArrayRef =
+            Arc::new(StringArray::from_iter_values((0..CHUNK_ROWS).map(|i| {
+                if i % 2 == 0 { "F" } else { "O" }
+            })));
+        let comment: ArrowArrayRef =
+            Arc::new(StringArray::from_iter_values((0..CHUNK_ROWS).map(|i| {
+                if i % 5 == 0 {
+                    "regular express packages"
+                } else {
+                    "standard delivery"
+                }
+            })));
+
+        let mut batches = Vec::with_capacity(NUM_CHUNKS);
+        for chunk_idx in 0..NUM_CHUNKS {
+            let base = (chunk_idx * CHUNK_ROWS) as i64;
+            let shipdate = Int32Array::from_iter_values((0..CHUNK_ROWS as i64).map(|off| {
+                let g = base + off;
+                let scaled = i32::try_from((g * 2500) / TOTAL_ROWS).unwrap_or(0);
+                let jitter = i32::try_from(g % 7).unwrap_or(0);
+                8000 + scaled + jitter
+            }));
+            batches.push(RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(shipdate),
+                    Arc::clone(&discount),
+                    Arc::clone(&quantity),
+                    Arc::clone(&ext_price),
+                    Arc::clone(&returnflag),
+                    Arc::clone(&linestatus),
+                    Arc::clone(&comment),
+                ],
+            )?);
+        }
+        Ok((schema, batches))
+    }
+
+    fn write_lineitem_sf1_parquet(
+        path: &Path,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let (schema, chunks) = Self::build_lineitem_sf1_chunks()?;
+        let props = WriterProperties::builder()
+            .set_compression(Compression::ZSTD(ZstdLevel::try_new(3)?))
+            .set_dictionary_page_size_limit(64 * 1024)
+            .set_max_row_group_row_count(Some(600_000))
+            .set_statistics_enabled(EnabledStatistics::Page)
+            .build();
+        let tmp_path = path.with_extension("parquet.tmp");
+        let file = File::create(&tmp_path)?;
+        let mut writer = ArrowWriter::try_new(file, schema, Some(props))?;
+        for batch in &chunks {
+            writer.write(batch)?;
+            writer.flush()?;
+        }
+        writer.close()?;
+        std::fs::rename(&tmp_path, path)?;
+        Ok(())
+    }
+
+    fn write_lineitem_sf1_vortex(
+        path: &Path,
+        session: &VortexSession,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let (schema, chunks) = Self::build_lineitem_sf1_chunks()?;
+        let mut vx_chunks = Vec::with_capacity(chunks.len());
+        for b in chunks {
+            vx_chunks.push(session.arrow().from_arrow_record_batch(b, schema.as_ref())?);
+        }
+        let dtype = vx_chunks[0].dtype().clone();
+        let session_cloned = session.clone();
+        let tmp_path = path.with_extension("vortex.tmp");
+        let tmp_clone = tmp_path.clone();
+        Self::run_blocking_tokio(move || async move {
+            let stream =
+                ArrayStreamAdapter::new(dtype, futures::stream::iter(vx_chunks.into_iter().map(Ok)));
+            let mut f = tokio::fs::File::create(&tmp_clone).await?;
+            VortexWriteOptions::new(session_cloned)
+                .write(&mut f, stream)
+                .await?;
+            tokio::io::AsyncWriteExt::flush(&mut f).await?;
+            Ok(())
+        })?;
+        std::fs::rename(&tmp_path, path)?;
         Ok(())
     }
 
@@ -127,13 +315,14 @@ impl DatasetGen {
             DatasetKind::Clickbench1M => Self::build_clickbench(1_000_000),
             DatasetKind::Statpopgen5K => Self::build_statpopgen(5_000, 4_000),
             DatasetKind::Wide1K => Self::build_wide(1_000, 10_000),
+            DatasetKind::Wide10K => Self::build_wide(10_000, 10_000),
+            DatasetKind::LineitemSf1 => Self::build_lineitem(6_000_000),
+            DatasetKind::PolarsignalsNested => Self::build_polarsignals(25_000),
         }
     }
 
-    fn build_lineitem(
-        rows: usize,
-    ) -> Result<RecordBatch, Box<dyn std::error::Error + Send + Sync>> {
-        let schema = Arc::new(Schema::new(vec![
+    fn lineitem_schema() -> Arc<Schema> {
+        Arc::new(Schema::new(vec![
             Field::new("l_shipdate", DataType::Int32, false),
             Field::new("l_discount", DataType::Float64, false),
             Field::new("l_quantity", DataType::Float64, false),
@@ -141,15 +330,28 @@ impl DatasetGen {
             Field::new("l_returnflag", DataType::Utf8, false),
             Field::new("l_linestatus", DataType::Utf8, false),
             Field::new("l_comment", DataType::Utf8, false),
-        ]));
-        let rows_i32 = i32::try_from(rows)?;
-        let shipdate = Int32Array::from_iter_values(
-            (0..rows_i32).map(|i| 8000 + ((i * 2500) / rows_i32) + (i % 7)),
+        ]))
+    }
+
+    fn build_lineitem(
+        rows: usize,
+    ) -> Result<RecordBatch, Box<dyn std::error::Error + Send + Sync>> {
+        let schema = Self::lineitem_schema();
+        let rows_i64 = i64::try_from(rows)?;
+        let shipdate = Int32Array::from_iter_values((0..rows_i64).map(|i| {
+            let scaled = i32::try_from((i * 2500) / rows_i64).unwrap_or(0);
+            let jitter = i32::try_from(i % 7).unwrap_or(0);
+            8000 + scaled + jitter
+        }));
+        let discount = Float64Array::from_iter_values(
+            (0..rows).map(|i| f64::from(u32::try_from(i % 11).unwrap_or(0)) * 0.01),
         );
-        let discount = Float64Array::from_iter_values((0..rows).map(|i| f64::from(u32::try_from(i % 11).unwrap_or(0)) * 0.01));
-        let quantity = Float64Array::from_iter_values((0..rows).map(|i| 1.0 + f64::from(u32::try_from(i % 50).unwrap_or(0))));
-        let ext_price =
-            Float64Array::from_iter_values((0..rows).map(|i| 100.0 + f64::from(u32::try_from(i % 1000).unwrap_or(0)) * 1.5));
+        let quantity = Float64Array::from_iter_values(
+            (0..rows).map(|i| 1.0 + f64::from(u32::try_from(i % 50).unwrap_or(0))),
+        );
+        let ext_price = Float64Array::from_iter_values(
+            (0..rows).map(|i| 100.0 + f64::from(u32::try_from(i % 1000).unwrap_or(0)) * 1.5),
+        );
         let returnflag = StringArray::from_iter_values((0..rows).map(|i| match i % 3 {
             0 => "A",
             1 => "N",
@@ -191,9 +393,8 @@ impl DatasetGen {
         ]));
         let rows_i64 = i64::try_from(rows)?;
         let event_time = Int64Array::from_iter_values((0..rows_i64).map(|i| 1_372_636_800 + i));
-        let watch_id = Int64Array::from_iter_values(
-            (0..rows_i64).map(|i| i.wrapping_mul(6364136223846793005)),
-        );
+        let watch_id =
+            Int64Array::from_iter_values((0..rows_i64).map(|i| i.wrapping_mul(6364136223846793005)));
         let user_id = Int64Array::from_iter_values((0..rows_i64).map(|i| i % 100_000));
         let url_pool: Vec<String> = (0..10_000)
             .map(|k| match k % 4 {
@@ -203,7 +404,8 @@ impl DatasetGen {
                 _ => format!("https://example.com/home/{k}"),
             })
             .collect();
-        let url = StringArray::from_iter_values((0..rows).map(|i| url_pool[i % url_pool.len()].as_str()));
+        let url =
+            StringArray::from_iter_values((0..rows).map(|i| url_pool[i % url_pool.len()].as_str()));
         let phrase = StringArray::from_iter_values((0..rows).map(|i| match i % 5 {
             0 => "google",
             1 => "vortex columnar",
@@ -250,9 +452,64 @@ impl DatasetGen {
             .collect();
         let schema = Arc::new(Schema::new(fields));
         let rows_i32 = i32::try_from(rows)?;
-        let col_arr: Arc<dyn arrow_array::Array> =
-            Arc::new(Int32Array::from_iter_values(0..rows_i32));
+        let col_arr: ArrowArrayRef = Arc::new(Int32Array::from_iter_values(0..rows_i32));
         let arrays = vec![col_arr; cols];
         Ok(RecordBatch::try_new(schema, arrays)?)
+    }
+
+    /// Builds `polarsignals_nested`: `List<Struct<id: i32, samples: List<i64>>>` (`S4` doubly-nested lists).
+    fn build_polarsignals(
+        parents: usize,
+    ) -> Result<RecordBatch, Box<dyn std::error::Error + Send + Sync>> {
+        let sample_item = Arc::new(Field::new("item", DataType::Int64, false));
+        let samples_field = Field::new("samples", DataType::List(Arc::clone(&sample_item)), false);
+        let id_field = Field::new("id", DataType::Int32, false);
+        let struct_fields = Fields::from(vec![id_field, samples_field]);
+        let frame_item = Arc::new(Field::new(
+            "item",
+            DataType::Struct(struct_fields.clone()),
+            false,
+        ));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("profile_ts", DataType::Int64, false),
+            Field::new("stack_frames", DataType::List(Arc::clone(&frame_item)), false),
+        ]));
+
+        let mut outer_lengths = Vec::with_capacity(parents);
+        let mut total_frames = 0usize;
+        for p in 0..parents {
+            let n_frames = if p % 17 == 0 { 0 } else { 2 + (p % 7) };
+            outer_lengths.push(n_frames);
+            total_frames += n_frames;
+        }
+
+        let mut frame_ids = Vec::with_capacity(total_frames);
+        let mut inner_lengths = Vec::with_capacity(total_frames);
+        let mut total_samples = 0usize;
+        for f in 0..total_frames {
+            frame_ids.push(i32::try_from(1_000 + (f % 512)).unwrap_or(0));
+            let n_samples = if f % 13 == 0 { 0 } else { 1 + (f % 8) };
+            inner_lengths.push(n_samples);
+            total_samples += n_samples;
+        }
+
+        let samples_vals: ArrowArrayRef = Arc::new(Int64Array::from_iter_values(
+            (0..total_samples as i64).map(|s| 1_700_000_000_000 + s * 10),
+        ));
+        let inner_offsets = OffsetBuffer::from_lengths(inner_lengths);
+        let inner_list: ArrowArrayRef =
+            Arc::new(ListArray::new(sample_item, inner_offsets, samples_vals, None));
+        let id_arr: ArrowArrayRef = Arc::new(Int32Array::from(frame_ids));
+
+        let struct_arr: ArrowArrayRef =
+            Arc::new(StructArray::try_new(struct_fields, vec![id_arr, inner_list], None)?);
+        let outer_offsets = OffsetBuffer::from_lengths(outer_lengths);
+        let outer_list: ArrowArrayRef =
+            Arc::new(ListArray::new(frame_item, outer_offsets, struct_arr, None));
+        let profile_ts: ArrowArrayRef = Arc::new(Int64Array::from_iter_values(
+            (0..parents as i64).map(|p| 1_700_000_000 + p),
+        ));
+
+        Ok(RecordBatch::try_new(schema, vec![profile_ts, outer_list])?)
     }
 }

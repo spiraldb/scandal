@@ -10,32 +10,41 @@
 //! - **`SeekGranularity` (`R15`)**: Returns `SeekGranularity::Row` when a sound non-empty `OffsetIndex`
 //!   exists and `SeekGranularity::RowGroup` when `OffsetIndex` is absent.
 
+use std::cmp::Ordering as CmpOrdering;
 use std::ops::Range;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use parking_lot::RwLock;
 use parquet::arrow::arrow_reader::ArrowReaderMetadata;
 use parquet::basic::{Encoding, PageType, Type as PhysicalType};
+use parquet::column::page::Page;
 use parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaData};
 use parquet::file::page_index::offset_index::PageLocation;
 use parquet::schema::types::ColumnDescPtr;
 use rustc_hash::FxHashMap;
 use vortex_array::ArrayRef;
+use vortex_array::arrays::{Primitive, VarBinView};
 use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
 use vortex_arrow::ArrowSessionExt;
-use vortex_error::{VortexResult, vortex_err};
+use vortex_buffer::{Alignment, Buffer, ByteBuffer};
+use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
 
 use crate::io::{IoIntent, IoRequest, IoRequestId, ObjectId, Priority, ReadBatchBuilder};
+use crate::kernel::{CompressedProbe, NullsOrder, SortOrder, SortedNullSpan, ZoneGallop};
 use crate::plan::{
-    ColMask, EvalCx, FieldId, FieldTable, LeafNode, Plan, ReadBuffers, RowSet, SeekGranularity,
-    ShareId,
+    ColMask, EvalCx, FieldId, FieldTable, KeySlice, LeafNode, Plan, ReadBuffers, RowSet,
+    SeekGranularity, ShareId,
 };
 
 use super::metadata::{ParquetRangeSlicer, ParquetSchemaMap, pq_err};
-use super::pages::{DecodedDictValues, PageRangePlanner, ParquetPageDecoder};
+use super::pages::decompress::{DecompressedPageCache, FastPageDecompressor};
+use super::pages::{
+    DecodedDictValues, DefLevelSplitter, HybridRleDecoder, PageRangePlanner, PageStream,
+    PageValidity, ParquetDictDecoder, ParquetPageDecoder, PlainDecoder, SparseChunkReader,
+};
 use super::shredded_pack::ShreddedPack;
 
 /// Checks `R18`: returns `true` iff `col_meta` has a dictionary page AND `page_encoding_stats_mask`
@@ -132,6 +141,7 @@ pub struct ParquetColumnChunk {
     page_locations: Option<Arc<[PageLocation]>>,
     dtype: DType,
     shared_dict: Arc<OnceLock<Arc<DecodedDictValues>>>,
+    fast_dict_ok: Arc<AtomicBool>,
 }
 
 impl ParquetColumnChunk {
@@ -162,7 +172,16 @@ impl ParquetColumnChunk {
             page_locations,
             dtype,
             shared_dict,
+            fast_dict_ok: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Attaches a RowGroup-shared `fast_dict_ok` flag so once the dictionary page has been decoded
+    /// via `FastPageDecompressor`, subsequent page windows omit redundant dictionary page GETs.
+    #[must_use]
+    pub(crate) fn with_fast_dict_flag(mut self, fast_dict_ok: Arc<AtomicBool>) -> Self {
+        self.fast_dict_ok = fast_dict_ok;
+        self
     }
 
     /// Computes exact `Alignment::none()` byte ranges required to decode `rows` (zero I/O, zero Arrow!).
@@ -170,6 +189,8 @@ impl ParquetColumnChunk {
         if rows.is_empty() || self.window_range.is_empty() {
             return Ok(Vec::new());
         }
+        let include_dictionary =
+            !(self.shared_dict.get().is_some() && self.fast_dict_ok.load(Ordering::Acquire));
         ParquetPageDecoder::plan_ranges(
             &self.col_meta,
             self.page_locations.as_deref(),
@@ -177,7 +198,7 @@ impl ParquetColumnChunk {
             self.rg_rows,
             &self.window_range,
             rows,
-            true,
+            include_dictionary,
         )
     }
 
@@ -243,6 +264,281 @@ impl LeafNode for ParquetColumnChunk {
             &slices,
             Some(&self.shared_dict),
         )
+    }
+
+    fn probe_sorted(
+        &self,
+        keys: &KeySlice<'_>,
+        order: &SortOrder,
+        bufs: &ReadBuffers,
+    ) -> Option<VortexResult<RowSet>> {
+        if self.col_descr.physical_type() == PhysicalType::INT96 {
+            return None;
+        }
+        let storage_dtype = probe_storage_dtype(&self.dtype)?;
+        let win_len = self.window_range.end.saturating_sub(self.window_range.start);
+        if keys.len == 0 || win_len == 0 {
+            return Some(Ok(RowSet::empty()));
+        }
+        Some(self.probe_sorted_inner(storage_dtype, keys, *order, win_len, bufs))
+    }
+}
+
+impl ParquetColumnChunk {
+    fn probe_sorted_inner(
+        &self,
+        storage_dtype: &DType,
+        keys: &KeySlice<'_>,
+        order: SortOrder,
+        win_len: u64,
+        bufs: &ReadBuffers,
+    ) -> VortexResult<RowSet> {
+        let parsed_keys = ParsedProbeKeys::parse(storage_dtype, keys)?;
+        let full_window = RowSet::from_range(0..win_len);
+        let needed = self.planned_ranges(&full_window)?;
+        let slices = slice_range_pairs_from_read_buffers(self.object_id, &needed, bufs)?;
+
+        let chunk_range = PageRangePlanner::validate_chunk_bounds(&self.col_meta, self.file_len)?;
+        let reader = Arc::new(SparseChunkReader::from_slices(self.file_len, &slices)?);
+        let sound_locs = self
+            .page_locations
+            .as_deref()
+            .filter(|l| PageRangePlanner::offset_index_is_sound(l, &chunk_range, self.rg_rows));
+
+        let mut window_runs: Vec<Range<u64>> = Vec::new();
+        let mut local_dict: Option<Arc<DecodedDictValues>> = self.shared_dict.get().cloned();
+
+        if let Some(locs) = sound_locs {
+            let first_p = locs
+                .partition_point(|l| {
+                    u64::try_from(l.first_row_index).unwrap_or(0) <= self.window_range.start
+                })
+                .saturating_sub(1);
+
+            for (off_i, loc) in locs[first_p..].iter().enumerate() {
+                let p_idx = first_p + off_i;
+                let p_start = u64::try_from(loc.first_row_index).unwrap_or(0);
+                if p_start >= self.window_range.end {
+                    break;
+                }
+                let p_end = locs
+                    .get(p_idx + 1)
+                    .and_then(|n| u64::try_from(n.first_row_index).ok())
+                    .unwrap_or(self.rg_rows);
+                if p_end <= self.window_range.start {
+                    continue;
+                }
+
+                let page = self.load_single_indexed_page(&reader, loc)?;
+                let page_matched = self.probe_single_data_page(
+                    &page,
+                    storage_dtype,
+                    &parsed_keys,
+                    order,
+                    &reader,
+                    &mut local_dict,
+                )?;
+                append_clipped_page_runs(
+                    &page_matched,
+                    p_start,
+                    &self.window_range,
+                    &mut window_runs,
+                );
+            }
+        } else {
+            let mut stream =
+                PageStream::try_new(Arc::clone(&reader), &self.col_meta, self.rg_rows, None)?;
+            let mut page_row_cursor = 0u64;
+
+            while let Some(peek) = stream.peek_next()? {
+                if peek.is_dictionary {
+                    let Some(dict_page) = stream.next_page()? else {
+                        break;
+                    };
+                    let decoded = Arc::new(ParquetDictDecoder::decode_dictionary_page(
+                        &dict_page,
+                        &self.col_descr,
+                        &self.dtype,
+                    )?);
+                    let _ = self.shared_dict.set(Arc::clone(&decoded));
+                    local_dict = Some(decoded);
+                    continue;
+                }
+                if page_row_cursor >= self.window_range.end {
+                    break;
+                }
+                let p_start = page_row_cursor;
+                let p_end = p_start.saturating_add(peek.num_rows);
+                page_row_cursor = p_end;
+
+                if p_end <= self.window_range.start {
+                    stream.skip_next()?;
+                    continue;
+                }
+                let Some(page) = stream.next_page()? else {
+                    break;
+                };
+                let page_matched = self.probe_single_data_page(
+                    &page,
+                    storage_dtype,
+                    &parsed_keys,
+                    order,
+                    &reader,
+                    &mut local_dict,
+                )?;
+                append_clipped_page_runs(
+                    &page_matched,
+                    p_start,
+                    &self.window_range,
+                    &mut window_runs,
+                );
+            }
+        }
+
+        Ok(RowSet::from_ranges(window_runs))
+    }
+
+    fn load_single_indexed_page(
+        &self,
+        reader: &Arc<SparseChunkReader>,
+        loc: &PageLocation,
+    ) -> VortexResult<Page> {
+        let off = u64::try_from(loc.offset).map_err(|e| vortex_err!("Invalid page offset: {e}"))?;
+        let len = usize::try_from(loc.compressed_page_size)
+            .map_err(|e| vortex_err!("Invalid compressed_page_size: {e}"))?;
+        let compression = self.col_meta.compression();
+        let phys = self.col_meta.column_type();
+        let raw = reader.slice_range(off, len)?;
+
+        if let Some(cached) = DecompressedPageCache::get(self.file_len, off, compression, phys, &raw)
+        {
+            return Ok(cached);
+        }
+        if let Some(page) = FastPageDecompressor::try_decode_page(&raw, &self.col_meta)? {
+            // Cache the decompressed page in thread-local LRU so if this key page matched AND is
+            // projected in Stage 2, `SkippedPageDecoder` reuses `page` with 0 re-decompression!
+            DecompressedPageCache::insert(self.file_len, off, compression, phys, raw, &page);
+            return Ok(page);
+        }
+
+        let mut stream = PageStream::try_new(
+            Arc::clone(reader),
+            &self.col_meta,
+            self.rg_rows,
+            Some(vec![loc.clone()]),
+        )?;
+        if let Some(peek) = stream.peek_next()?
+            && peek.is_dictionary
+        {
+            stream.skip_next()?;
+        }
+        let page = stream.next_page()?.ok_or_else(|| {
+            vortex_err!("Unexpected EOF reading indexed Parquet page at offset {off}")
+        })?;
+        DecompressedPageCache::insert(self.file_len, off, compression, phys, raw, &page);
+        Ok(page)
+    }
+
+    fn ensure_probe_dict(
+        &self,
+        reader: &Arc<SparseChunkReader>,
+        local_dict: &mut Option<Arc<DecodedDictValues>>,
+    ) -> VortexResult<Arc<DecodedDictValues>> {
+        if let Some(d) = local_dict {
+            return Ok(Arc::clone(d));
+        }
+        if let Some(d) = self.shared_dict.get() {
+            *local_dict = Some(Arc::clone(d));
+            return Ok(Arc::clone(d));
+        }
+
+        let dict_i64 = self.col_meta.dictionary_page_offset().ok_or_else(|| {
+            vortex_err!("Dictionary-encoded Parquet data page missing dictionary_page_offset")
+        })?;
+        let dict_off =
+            u64::try_from(dict_i64).map_err(|e| vortex_err!("Invalid dict offset: {e}"))?;
+        let data_off = u64::try_from(self.col_meta.data_page_offset())
+            .map_err(|e| vortex_err!("Invalid data_page_offset: {e}"))?;
+        let dict_len = usize::try_from(data_off.saturating_sub(dict_off))
+            .map_err(|e| vortex_err!("Invalid dictionary byte length: {e}"))?;
+        let raw_dict = reader.slice_range(dict_off, dict_len)?;
+
+        let (dict_page, used_fast) =
+            if let Some(p) = FastPageDecompressor::try_decode_page(&raw_dict, &self.col_meta)? {
+                (p, true)
+            } else {
+                let mut stream =
+                    PageStream::try_new(Arc::clone(reader), &self.col_meta, self.rg_rows, None)?;
+                let p = stream.next_page()?.ok_or_else(|| {
+                    vortex_err!("Missing Parquet dictionary page at offset {dict_off}")
+                })?;
+                (p, false)
+            };
+
+        let decoded = Arc::new(ParquetDictDecoder::decode_dictionary_page(
+            &dict_page,
+            &self.col_descr,
+            &self.dtype,
+        )?);
+        let _ = self.shared_dict.set(Arc::clone(&decoded));
+        if used_fast {
+            self.fast_dict_ok.store(true, Ordering::Release);
+        }
+        *local_dict = Some(Arc::clone(&decoded));
+        Ok(decoded)
+    }
+
+    #[allow(deprecated)]
+    fn probe_single_data_page(
+        &self,
+        page: &Page,
+        storage_dtype: &DType,
+        keys: &ParsedProbeKeys<'_>,
+        order: SortOrder,
+        reader: &Arc<SparseChunkReader>,
+        local_dict: &mut Option<Arc<DecodedDictValues>>,
+    ) -> VortexResult<RowSet> {
+        let (val_bytes, page_valid) =
+            DefLevelSplitter::split_flat_page(page, self.col_descr.max_def_level())?;
+        let present = page_valid.present_count();
+        if present == 0 {
+            return Ok(RowSet::empty());
+        }
+
+        let enc = page.encoding();
+        let present_matched = match enc {
+            Encoding::PLAIN => probe_plain_present_values(
+                self.col_descr.physical_type(),
+                self.col_descr.type_length(),
+                storage_dtype,
+                &val_bytes,
+                present,
+                keys,
+                order,
+            )?,
+            Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY => {
+                let dict = self.ensure_probe_dict(reader, local_dict)?;
+                probe_dict_present_values(&val_bytes, present, &dict, keys, order)?
+            }
+            _ => {
+                let non_null_dt = storage_dtype.as_nonnullable();
+                let decoded_present = PlainDecoder::decode_values_with_validity(
+                    enc,
+                    self.col_descr.physical_type(),
+                    self.col_descr.type_length(),
+                    &val_bytes,
+                    &PageValidity::NonNullable(present),
+                    &non_null_dt,
+                )?;
+                probe_decoded_present_array(&decoded_present, keys, order)?
+            }
+        };
+
+        Ok(map_present_runs_to_page_runs(
+            present_matched,
+            &page_valid,
+            order,
+        ))
     }
 }
 
@@ -490,6 +786,7 @@ struct CachedRootDict {
 pub struct SharedRowGroupDictCache {
     dict_plans: RwLock<FxHashMap<usize, Option<CachedRootDict>>>,
     fallback_dicts: RwLock<FxHashMap<usize, Arc<OnceLock<Arc<DecodedDictValues>>>>>,
+    fast_dict_flags: RwLock<FxHashMap<usize, Arc<AtomicBool>>>,
 }
 
 impl SharedRowGroupDictCache {
@@ -499,7 +796,10 @@ impl SharedRowGroupDictCache {
         Self::default()
     }
 
-    pub(crate) fn fallback_slot(&self, leaf_or_root_idx: usize) -> Arc<OnceLock<Arc<DecodedDictValues>>> {
+    pub(crate) fn fallback_slot(
+        &self,
+        leaf_or_root_idx: usize,
+    ) -> Arc<OnceLock<Arc<DecodedDictValues>>> {
         if let Some(existing) = self.fallback_dicts.read().get(&leaf_or_root_idx) {
             return Arc::clone(existing);
         }
@@ -508,6 +808,18 @@ impl SharedRowGroupDictCache {
             guard
                 .entry(leaf_or_root_idx)
                 .or_insert_with(|| Arc::new(OnceLock::new())),
+        )
+    }
+
+    pub(crate) fn fast_dict_flag(&self, leaf_idx: usize) -> Arc<AtomicBool> {
+        if let Some(existing) = self.fast_dict_flags.read().get(&leaf_idx) {
+            return Arc::clone(existing);
+        }
+        let mut guard = self.fast_dict_flags.write();
+        Arc::clone(
+            guard
+                .entry(leaf_idx)
+                .or_insert_with(|| Arc::new(AtomicBool::new(false))),
         )
     }
 }
@@ -527,6 +839,7 @@ pub struct ParquetRowGroupFieldTable {
     session: VortexSession,
     next_share_id: Arc<AtomicU64>,
     shared_dicts: Arc<SharedRowGroupDictCache>,
+    sorted_key_col: Option<FieldId>,
     cached_fields: RwLock<FxHashMap<usize, Arc<Plan>>>,
 }
 
@@ -569,8 +882,17 @@ impl ParquetRowGroupFieldTable {
             session,
             next_share_id,
             shared_dicts,
+            sorted_key_col: None,
             cached_fields: RwLock::new(FxHashMap::default()),
         }
+    }
+
+    /// Marks `key_col` as a sorted `SemiJoin` probe key so it lowers directly to
+    /// [`ParquetColumnChunk`] (`LeafNode::probe_sorted`) even when 100% dictionary-encoded.
+    #[must_use]
+    pub const fn with_sorted_key_col(mut self, key_col: Option<FieldId>) -> Self {
+        self.sorted_key_col = key_col;
+        self
     }
 
     fn get_or_lower_field(&self, field_id: FieldId) -> VortexResult<Arc<Plan>> {
@@ -621,8 +943,10 @@ impl ParquetRowGroupFieldTable {
                     PageRangePlanner::validate_chunk_bounds(col_meta, self.file_len)?;
                 let page_locations = self.sound_page_locations(leaf_idx, &chunk_bounds);
 
-                // Gate `Plan::Dict` strictly on `R18`: 100% dictionary-encoded data pages!
-                if !matches!(field_dtype, DType::Extension(_))
+                // Gate `Plan::Dict` strictly on `R18` (and bypass `Plan::Dict` for `sorted_key_col`
+                // so `ParquetColumnChunk::probe_sorted` probes `RLE_DICTIONARY` pages via `CompressedProbe`!).
+                if self.sorted_key_col != Some(field_id)
+                    && !matches!(field_dtype, DType::Extension(_))
                     && is_all_dictionary_encoded(col_meta)
                     && self.rg_rows > 0
                     && col_meta.statistics().and_then(|s| s.null_count_opt()) != Some(self.rg_rows)
@@ -657,7 +981,8 @@ impl ParquetRowGroupFieldTable {
                     page_locations,
                     field_dtype,
                     self.shared_dicts.fallback_slot(leaf_idx),
-                );
+                )
+                .with_fast_dict_flag(self.shared_dicts.fast_dict_flag(leaf_idx));
                 return Ok(Arc::new(Plan::Leaf(Arc::new(chunk))));
             }
         }
@@ -795,6 +1120,761 @@ impl FieldTable for ParquetRowGroupFieldTable {
                 }
                 Ok(out)
             }
+        }
+    }
+}
+
+fn probe_storage_dtype(dtype: &DType) -> Option<&DType> {
+    match dtype {
+        DType::Primitive(
+            PType::I8
+            | PType::I16
+            | PType::I32
+            | PType::I64
+            | PType::U8
+            | PType::U16
+            | PType::U32
+            | PType::U64
+            | PType::F32
+            | PType::F64,
+            _,
+        )
+        | DType::Utf8(_)
+        | DType::Binary(_) => Some(dtype),
+        DType::Extension(ext) => probe_storage_dtype(ext.storage_dtype()),
+        _ => None,
+    }
+}
+
+enum ParsedProbeKeys<'a> {
+    Signed(Vec<i64>),
+    Unsigned(Vec<u64>),
+    Float(Vec<f64>),
+    Bytes(Vec<&'a [u8]>),
+}
+
+impl<'a> ParsedProbeKeys<'a> {
+    fn parse(storage_dtype: &DType, keys: &'a KeySlice<'a>) -> VortexResult<Self> {
+        match storage_dtype {
+            DType::Primitive(PType::I8 | PType::I16 | PType::I32 | PType::I64, _) => {
+                vortex_ensure!(
+                    keys.len > 0 && keys.data.len().is_multiple_of(keys.len),
+                    "Invalid signed integer KeySlice len {} for {} keys",
+                    keys.data.len(),
+                    keys.len
+                );
+                let width = keys.data.len() / keys.len;
+                let out: Vec<i64> = match width {
+                    #[expect(clippy::cast_possible_wrap, reason = "i8 LE byte encoding")]
+                    1 => keys.data.iter().map(|&b| i64::from(b as i8)).collect(),
+                    2 => keys
+                        .data
+                        .chunks_exact(2)
+                        .map(|c| i64::from(i16::from_le_bytes([c[0], c[1]])))
+                        .collect(),
+                    4 => keys
+                        .data
+                        .chunks_exact(4)
+                        .map(|c| i64::from(i32::from_le_bytes([c[0], c[1], c[2], c[3]])))
+                        .collect(),
+                    8 => keys
+                        .data
+                        .chunks_exact(8)
+                        .map(|c| {
+                            i64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])
+                        })
+                        .collect(),
+                    _ => vortex_bail!("Unsupported signed integer KeySlice width {width}"),
+                };
+                Ok(Self::Signed(out))
+            }
+            DType::Primitive(PType::U8 | PType::U16 | PType::U32 | PType::U64, _) => {
+                vortex_ensure!(
+                    keys.len > 0 && keys.data.len().is_multiple_of(keys.len),
+                    "Invalid unsigned integer KeySlice len {} for {} keys",
+                    keys.data.len(),
+                    keys.len
+                );
+                let width = keys.data.len() / keys.len;
+                let out: Vec<u64> = match width {
+                    1 => keys.data.iter().map(|&b| u64::from(b)).collect(),
+                    2 => keys
+                        .data
+                        .chunks_exact(2)
+                        .map(|c| u64::from(u16::from_le_bytes([c[0], c[1]])))
+                        .collect(),
+                    4 => keys
+                        .data
+                        .chunks_exact(4)
+                        .map(|c| u64::from(u32::from_le_bytes([c[0], c[1], c[2], c[3]])))
+                        .collect(),
+                    8 => keys
+                        .data
+                        .chunks_exact(8)
+                        .map(|c| {
+                            u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])
+                        })
+                        .collect(),
+                    _ => vortex_bail!("Unsupported unsigned integer KeySlice width {width}"),
+                };
+                Ok(Self::Unsigned(out))
+            }
+            DType::Primitive(PType::F32 | PType::F64, _) => {
+                vortex_ensure!(
+                    keys.len > 0 && keys.data.len().is_multiple_of(keys.len),
+                    "Invalid float KeySlice len {} for {} keys",
+                    keys.data.len(),
+                    keys.len
+                );
+                let width = keys.data.len() / keys.len;
+                let out: Vec<f64> = match width {
+                    4 => keys
+                        .data
+                        .chunks_exact(4)
+                        .map(|c| f64::from(f32::from_le_bytes([c[0], c[1], c[2], c[3]])))
+                        .collect(),
+                    8 => keys
+                        .data
+                        .chunks_exact(8)
+                        .map(|c| {
+                            f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])
+                        })
+                        .collect(),
+                    _ => vortex_bail!("Unsupported float KeySlice width {width}"),
+                };
+                Ok(Self::Float(out))
+            }
+            DType::Utf8(_) | DType::Binary(_) => {
+                let mut out = Vec::with_capacity(keys.len);
+                let mut pos = 0usize;
+                for _ in 0..keys.len {
+                    let Some(hdr) = keys.data.get(pos..pos + 4) else {
+                        vortex_bail!("Truncated variable-width KeySlice length prefix at {pos}");
+                    };
+                    let item_len =
+                        usize::try_from(u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]))
+                            .map_err(|e| vortex_err!("KeySlice item length overflow: {e}"))?;
+                    pos += 4;
+                    let end = pos
+                        .checked_add(item_len)
+                        .ok_or_else(|| vortex_err!("KeySlice item end overflow"))?;
+                    let Some(slice) = keys.data.get(pos..end) else {
+                        vortex_bail!(
+                            "Truncated variable-width KeySlice payload {pos}..{end} (len={})",
+                            keys.data.len()
+                        );
+                    };
+                    out.push(slice);
+                    pos = end;
+                }
+                vortex_ensure!(
+                    pos == keys.data.len(),
+                    "Trailing {} bytes in variable-width KeySlice",
+                    keys.data.len() - pos
+                );
+                Ok(Self::Bytes(out))
+            }
+            other => vortex_bail!("Unsupported DType {other} in ParquetColumnChunk::probe_sorted"),
+        }
+    }
+}
+
+#[inline]
+fn gallop_ord_fn<T: Ord, F: Fn(usize) -> T>(
+    len: usize,
+    val_at: F,
+    keys: &[T],
+    order: SortOrder,
+) -> RowSet {
+    if len == 0 || keys.is_empty() {
+        return RowSet::empty();
+    }
+    let mut runs = Vec::with_capacity(keys.len());
+    let mut cursor = 0usize;
+    for key in keys {
+        if cursor >= len {
+            break;
+        }
+        let lo = ZoneGallop::partition_point_from(cursor, len, |idx| {
+            order.cmp_ord(&val_at(idx), key) == CmpOrdering::Less
+        });
+        cursor = lo;
+        if lo < len && &val_at(lo) == key {
+            let hi = ZoneGallop::partition_point_from(lo, len, |idx| &val_at(idx) == key);
+            runs.push(lo as u64..hi as u64);
+            cursor = hi;
+        }
+    }
+    RowSet::from_ranges(runs)
+}
+
+#[inline]
+fn gallop_float_fn<F: Fn(usize) -> f64>(
+    len: usize,
+    val_at: F,
+    keys: &[f64],
+    order: SortOrder,
+) -> RowSet {
+    if len == 0 || keys.is_empty() {
+        return RowSet::empty();
+    }
+    let mut runs = Vec::with_capacity(keys.len());
+    let mut cursor = 0usize;
+    for &key in keys {
+        if cursor >= len {
+            break;
+        }
+        if key.is_nan() && !order.nan_eq {
+            continue;
+        }
+        let lo = ZoneGallop::partition_point_from(cursor, len, |idx| {
+            order.cmp_f64_order(val_at(idx), key) == CmpOrdering::Less
+        });
+        cursor = lo;
+        if lo < len && order.float_eq(val_at(lo), key) {
+            let hi =
+                ZoneGallop::partition_point_from(lo, len, |idx| order.float_eq(val_at(idx), key));
+            runs.push(lo as u64..hi as u64);
+            cursor = hi;
+        }
+    }
+    RowSet::from_ranges(runs)
+}
+
+fn probe_plain_present_values(
+    phys: PhysicalType,
+    fixed_type_len: i32,
+    _storage_dtype: &DType,
+    val_bytes: &Bytes,
+    present: usize,
+    keys: &ParsedProbeKeys<'_>,
+    order: SortOrder,
+) -> VortexResult<RowSet> {
+    match (phys, keys) {
+        (PhysicalType::INT32, ParsedProbeKeys::Signed(i_keys)) => {
+            let need = present
+                .checked_mul(4)
+                .ok_or_else(|| vortex_err!("PLAIN INT32 byte len overflow"))?;
+            vortex_ensure!(val_bytes.len() >= need, "Truncated PLAIN INT32 page");
+            let raw = &val_bytes[..need];
+            Ok(gallop_ord_fn(
+                present,
+                |idx| {
+                    let o = idx * 4;
+                    i64::from(i32::from_le_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]))
+                },
+                i_keys,
+                order,
+            ))
+        }
+        (PhysicalType::INT32, ParsedProbeKeys::Unsigned(u_keys)) => {
+            let need = present
+                .checked_mul(4)
+                .ok_or_else(|| vortex_err!("PLAIN INT32 byte len overflow"))?;
+            vortex_ensure!(val_bytes.len() >= need, "Truncated PLAIN INT32 page");
+            let raw = &val_bytes[..need];
+            Ok(gallop_ord_fn(
+                present,
+                |idx| {
+                    let o = idx * 4;
+                    u64::from(u32::from_le_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]))
+                },
+                u_keys,
+                order,
+            ))
+        }
+        (PhysicalType::INT64, ParsedProbeKeys::Signed(i_keys)) => {
+            let need = present
+                .checked_mul(8)
+                .ok_or_else(|| vortex_err!("PLAIN INT64 byte len overflow"))?;
+            vortex_ensure!(val_bytes.len() >= need, "Truncated PLAIN INT64 page");
+            if cfg!(target_endian = "little") {
+                let bb = ByteBuffer::from(val_bytes.slice(..need));
+                if bb.is_aligned(Alignment::of::<i64>()) {
+                    let buf = Buffer::<i64>::from_byte_buffer(bb);
+                    return Ok(CompressedProbe::probe_plain_ord(
+                        buf.as_slice(),
+                        SortedNullSpan::non_null(present),
+                        i_keys,
+                        false,
+                        order,
+                    ));
+                }
+            }
+            let raw = &val_bytes[..need];
+            Ok(gallop_ord_fn(
+                present,
+                |idx| {
+                    let o = idx * 8;
+                    i64::from_le_bytes([
+                        raw[o],
+                        raw[o + 1],
+                        raw[o + 2],
+                        raw[o + 3],
+                        raw[o + 4],
+                        raw[o + 5],
+                        raw[o + 6],
+                        raw[o + 7],
+                    ])
+                },
+                i_keys,
+                order,
+            ))
+        }
+        (PhysicalType::INT64, ParsedProbeKeys::Unsigned(u_keys)) => {
+            let need = present
+                .checked_mul(8)
+                .ok_or_else(|| vortex_err!("PLAIN INT64 byte len overflow"))?;
+            vortex_ensure!(val_bytes.len() >= need, "Truncated PLAIN INT64 page");
+            if cfg!(target_endian = "little") {
+                let bb = ByteBuffer::from(val_bytes.slice(..need));
+                if bb.is_aligned(Alignment::of::<u64>()) {
+                    let buf = Buffer::<u64>::from_byte_buffer(bb);
+                    return Ok(CompressedProbe::probe_plain_ord(
+                        buf.as_slice(),
+                        SortedNullSpan::non_null(present),
+                        u_keys,
+                        false,
+                        order,
+                    ));
+                }
+            }
+            let raw = &val_bytes[..need];
+            Ok(gallop_ord_fn(
+                present,
+                |idx| {
+                    let o = idx * 8;
+                    u64::from_le_bytes([
+                        raw[o],
+                        raw[o + 1],
+                        raw[o + 2],
+                        raw[o + 3],
+                        raw[o + 4],
+                        raw[o + 5],
+                        raw[o + 6],
+                        raw[o + 7],
+                    ])
+                },
+                u_keys,
+                order,
+            ))
+        }
+        (PhysicalType::FLOAT, ParsedProbeKeys::Float(f_keys)) => {
+            let need = present
+                .checked_mul(4)
+                .ok_or_else(|| vortex_err!("PLAIN FLOAT byte len overflow"))?;
+            vortex_ensure!(val_bytes.len() >= need, "Truncated PLAIN FLOAT page");
+            let raw = &val_bytes[..need];
+            Ok(gallop_float_fn(
+                present,
+                |idx| {
+                    let o = idx * 4;
+                    f64::from(f32::from_le_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]))
+                },
+                f_keys,
+                order,
+            ))
+        }
+        (PhysicalType::DOUBLE, ParsedProbeKeys::Float(f_keys)) => {
+            let need = present
+                .checked_mul(8)
+                .ok_or_else(|| vortex_err!("PLAIN DOUBLE byte len overflow"))?;
+            vortex_ensure!(val_bytes.len() >= need, "Truncated PLAIN DOUBLE page");
+            let raw = &val_bytes[..need];
+            Ok(gallop_float_fn(
+                present,
+                |idx| {
+                    let o = idx * 8;
+                    f64::from_le_bytes([
+                        raw[o],
+                        raw[o + 1],
+                        raw[o + 2],
+                        raw[o + 3],
+                        raw[o + 4],
+                        raw[o + 5],
+                        raw[o + 6],
+                        raw[o + 7],
+                    ])
+                },
+                f_keys,
+                order,
+            ))
+        }
+        (PhysicalType::FIXED_LEN_BYTE_ARRAY, ParsedProbeKeys::Bytes(b_keys)) => {
+            let width = usize::try_from(fixed_type_len).map_err(|e| {
+                vortex_err!("Invalid FIXED_LEN_BYTE_ARRAY length {fixed_type_len}: {e}")
+            })?;
+            let need = present
+                .checked_mul(width)
+                .ok_or_else(|| vortex_err!("PLAIN FIXED_LEN_BYTE_ARRAY byte len overflow"))?;
+            vortex_ensure!(
+                val_bytes.len() >= need,
+                "Truncated PLAIN FIXED_LEN_BYTE_ARRAY page"
+            );
+            let raw = &val_bytes[..need];
+            Ok(gallop_ord_fn(
+                present,
+                |idx| &raw[idx * width..(idx + 1) * width],
+                b_keys,
+                order,
+            ))
+        }
+        (PhysicalType::BYTE_ARRAY, ParsedProbeKeys::Bytes(b_keys)) => {
+            let mut spans: Vec<Range<usize>> = Vec::with_capacity(present);
+            let mut pos = 0usize;
+            let raw = val_bytes.as_ref();
+            for _ in 0..present {
+                let Some(hdr) = raw.get(pos..pos + 4) else {
+                    vortex_bail!("Truncated PLAIN BYTE_ARRAY length header at {pos}");
+                };
+                let len = usize::try_from(u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]))
+                    .map_err(|e| vortex_err!("PLAIN BYTE_ARRAY len overflow: {e}"))?;
+                pos += 4;
+                let end = pos
+                    .checked_add(len)
+                    .ok_or_else(|| vortex_err!("PLAIN BYTE_ARRAY end overflow"))?;
+                vortex_ensure!(end <= raw.len(), "Truncated PLAIN BYTE_ARRAY payload");
+                spans.push(pos..end);
+                pos = end;
+            }
+            Ok(gallop_ord_fn(
+                present,
+                |idx| &raw[spans[idx].clone()],
+                b_keys,
+                order,
+            ))
+        }
+        _ => vortex_bail!(
+            "Incompatible physical type {phys:?} and probe key domain in probe_plain_present_values"
+        ),
+    }
+}
+
+fn probe_dict_present_values(
+    encoded_codes: &Bytes,
+    present: usize,
+    dict: &DecodedDictValues,
+    keys: &ParsedProbeKeys<'_>,
+    order: SortOrder,
+) -> VortexResult<RowSet> {
+    if present == 0 || dict.is_empty() {
+        return Ok(RowSet::empty());
+    }
+    let (&bit_width, code_stream) = encoded_codes
+        .split_first()
+        .ok_or_else(|| vortex_err!("Empty Parquet dictionary code stream (missing bit_width)"))?;
+    let codes_buf = HybridRleDecoder::decode_u32(code_stream, bit_width, present)?;
+    let codes = codes_buf.as_slice();
+    let dict_len = dict.len();
+    vortex_ensure!(
+        codes
+            .iter()
+            .copied()
+            .max()
+            .is_none_or(|max_c| (max_c as usize) < dict_len),
+        "Parquet dictionary code exceeds dictionary length {dict_len}"
+    );
+    let non_null = SortedNullSpan::non_null(present);
+
+    match (dict, keys) {
+        (DecodedDictValues::DeferredUtf8 { raw_bytes, slices, .. }, ParsedProbeKeys::Bytes(b_keys)) => {
+            let dict_slices: Vec<&[u8]> = slices.iter().map(|r| &raw_bytes[r.clone()]).collect();
+            let sorted_asc = dict_slices.windows(2).all(|w| w[0] <= w[1]);
+            Ok(CompressedProbe::probe_dict_ord(
+                codes,
+                non_null,
+                &dict_slices,
+                sorted_asc,
+                b_keys,
+                false,
+                order,
+            ))
+        }
+        (DecodedDictValues::Ready { array, .. }, ParsedProbeKeys::Bytes(b_keys)) => {
+            let vbv = array
+                .as_opt::<VarBinView>()
+                .ok_or_else(|| vortex_err!("Expected VarBinView dictionary array"))?;
+            let views = vbv.views();
+            let mut dict_slices: Vec<&[u8]> = Vec::with_capacity(views.len());
+            for v in views {
+                if v.is_inlined() {
+                    dict_slices.push(v.as_inlined().value());
+                } else {
+                    let view = v.as_view();
+                    let off = view.offset as usize;
+                    let len = view.size as usize;
+                    dict_slices.push(&vbv.buffer(view.buffer_index as usize).as_slice()[off..off + len]);
+                }
+            }
+            let sorted_asc = dict_slices.windows(2).all(|w| w[0] <= w[1]);
+            Ok(CompressedProbe::probe_dict_ord(
+                codes,
+                non_null,
+                &dict_slices,
+                sorted_asc,
+                b_keys,
+                false,
+                order,
+            ))
+        }
+        (DecodedDictValues::Ready { array, .. }, ParsedProbeKeys::Signed(i_keys)) => {
+            let prim = array
+                .as_opt::<Primitive>()
+                .ok_or_else(|| vortex_err!("Expected Primitive dictionary array"))?;
+            match prim.ptype() {
+                PType::I64 => {
+                    let s = prim.as_slice::<i64>();
+                    let sorted_asc = s.windows(2).all(|w| w[0] <= w[1]);
+                    Ok(CompressedProbe::probe_dict_ord(
+                        codes, non_null, s, sorted_asc, i_keys, false, order,
+                    ))
+                }
+                PType::I32 => {
+                    let widened: Vec<i64> = prim.as_slice::<i32>().iter().map(|&v| i64::from(v)).collect();
+                    let sorted_asc = widened.windows(2).all(|w| w[0] <= w[1]);
+                    Ok(CompressedProbe::probe_dict_ord(
+                        codes, non_null, &widened, sorted_asc, i_keys, false, order,
+                    ))
+                }
+                PType::I16 => {
+                    let widened: Vec<i64> = prim.as_slice::<i16>().iter().map(|&v| i64::from(v)).collect();
+                    let sorted_asc = widened.windows(2).all(|w| w[0] <= w[1]);
+                    Ok(CompressedProbe::probe_dict_ord(
+                        codes, non_null, &widened, sorted_asc, i_keys, false, order,
+                    ))
+                }
+                PType::I8 => {
+                    let widened: Vec<i64> = prim.as_slice::<i8>().iter().map(|&v| i64::from(v)).collect();
+                    let sorted_asc = widened.windows(2).all(|w| w[0] <= w[1]);
+                    Ok(CompressedProbe::probe_dict_ord(
+                        codes, non_null, &widened, sorted_asc, i_keys, false, order,
+                    ))
+                }
+                other => vortex_bail!("Unexpected signed dict ptype {other}"),
+            }
+        }
+        (DecodedDictValues::Ready { array, .. }, ParsedProbeKeys::Unsigned(u_keys)) => {
+            let prim = array
+                .as_opt::<Primitive>()
+                .ok_or_else(|| vortex_err!("Expected Primitive dictionary array"))?;
+            match prim.ptype() {
+                PType::U64 => {
+                    let s = prim.as_slice::<u64>();
+                    let sorted_asc = s.windows(2).all(|w| w[0] <= w[1]);
+                    Ok(CompressedProbe::probe_dict_ord(
+                        codes, non_null, s, sorted_asc, u_keys, false, order,
+                    ))
+                }
+                PType::U32 => {
+                    let widened: Vec<u64> = prim.as_slice::<u32>().iter().map(|&v| u64::from(v)).collect();
+                    let sorted_asc = widened.windows(2).all(|w| w[0] <= w[1]);
+                    Ok(CompressedProbe::probe_dict_ord(
+                        codes, non_null, &widened, sorted_asc, u_keys, false, order,
+                    ))
+                }
+                PType::U16 => {
+                    let widened: Vec<u64> = prim.as_slice::<u16>().iter().map(|&v| u64::from(v)).collect();
+                    let sorted_asc = widened.windows(2).all(|w| w[0] <= w[1]);
+                    Ok(CompressedProbe::probe_dict_ord(
+                        codes, non_null, &widened, sorted_asc, u_keys, false, order,
+                    ))
+                }
+                PType::U8 => {
+                    let widened: Vec<u64> = prim.as_slice::<u8>().iter().map(|&v| u64::from(v)).collect();
+                    let sorted_asc = widened.windows(2).all(|w| w[0] <= w[1]);
+                    Ok(CompressedProbe::probe_dict_ord(
+                        codes, non_null, &widened, sorted_asc, u_keys, false, order,
+                    ))
+                }
+                other => vortex_bail!("Unexpected unsigned dict ptype {other}"),
+            }
+        }
+        (DecodedDictValues::Ready { array, .. }, ParsedProbeKeys::Float(f_keys)) => {
+            let prim = array
+                .as_opt::<Primitive>()
+                .ok_or_else(|| vortex_err!("Expected float Primitive dictionary array"))?;
+            match prim.ptype() {
+                PType::F64 => {
+                    let s = prim.as_slice::<f64>();
+                    Ok(gallop_float_fn(
+                        present,
+                        |idx| s[codes[idx] as usize],
+                        f_keys,
+                        order,
+                    ))
+                }
+                PType::F32 => {
+                    let s = prim.as_slice::<f32>();
+                    Ok(gallop_float_fn(
+                        present,
+                        |idx| f64::from(s[codes[idx] as usize]),
+                        f_keys,
+                        order,
+                    ))
+                }
+                other => vortex_bail!("Unexpected float dict ptype {other}"),
+            }
+        }
+        _ => vortex_bail!("Incompatible dictionary and probe key domain in probe_dict_present_values"),
+    }
+}
+
+fn probe_decoded_present_array(
+    arr: &ArrayRef,
+    keys: &ParsedProbeKeys<'_>,
+    order: SortOrder,
+) -> VortexResult<RowSet> {
+    let n = arr.len();
+    if n == 0 {
+        return Ok(RowSet::empty());
+    }
+    let non_null = SortedNullSpan::non_null(n);
+    if let Some(prim) = arr.as_opt::<Primitive>() {
+        return match (prim.ptype(), keys) {
+            (PType::I64, ParsedProbeKeys::Signed(i_keys)) => Ok(CompressedProbe::probe_plain_ord(
+                prim.as_slice::<i64>(),
+                non_null,
+                i_keys,
+                false,
+                order,
+            )),
+            (PType::I32, ParsedProbeKeys::Signed(i_keys)) => {
+                let s = prim.as_slice::<i32>();
+                Ok(gallop_ord_fn(n, |i| i64::from(s[i]), i_keys, order))
+            }
+            (PType::I16, ParsedProbeKeys::Signed(i_keys)) => {
+                let s = prim.as_slice::<i16>();
+                Ok(gallop_ord_fn(n, |i| i64::from(s[i]), i_keys, order))
+            }
+            (PType::I8, ParsedProbeKeys::Signed(i_keys)) => {
+                let s = prim.as_slice::<i8>();
+                Ok(gallop_ord_fn(n, |i| i64::from(s[i]), i_keys, order))
+            }
+            (PType::U64, ParsedProbeKeys::Unsigned(u_keys)) => Ok(CompressedProbe::probe_plain_ord(
+                prim.as_slice::<u64>(),
+                non_null,
+                u_keys,
+                false,
+                order,
+            )),
+            (PType::U32, ParsedProbeKeys::Unsigned(u_keys)) => {
+                let s = prim.as_slice::<u32>();
+                Ok(gallop_ord_fn(n, |i| u64::from(s[i]), u_keys, order))
+            }
+            (PType::U16, ParsedProbeKeys::Unsigned(u_keys)) => {
+                let s = prim.as_slice::<u16>();
+                Ok(gallop_ord_fn(n, |i| u64::from(s[i]), u_keys, order))
+            }
+            (PType::U8, ParsedProbeKeys::Unsigned(u_keys)) => {
+                let s = prim.as_slice::<u8>();
+                Ok(gallop_ord_fn(n, |i| u64::from(s[i]), u_keys, order))
+            }
+            (PType::F64, ParsedProbeKeys::Float(f_keys)) => {
+                let s = prim.as_slice::<f64>();
+                Ok(gallop_float_fn(n, |i| s[i], f_keys, order))
+            }
+            (PType::F32, ParsedProbeKeys::Float(f_keys)) => {
+                let s = prim.as_slice::<f32>();
+                Ok(gallop_float_fn(n, |i| f64::from(s[i]), f_keys, order))
+            }
+            (pt, _) => vortex_bail!("Unexpected fallback Primitive ptype {pt} in probe_sorted"),
+        };
+    }
+
+    if let (Some(vbv), ParsedProbeKeys::Bytes(b_keys)) = (arr.as_opt::<VarBinView>(), keys) {
+        let views = vbv.views();
+        let slice_at = |idx: usize| -> &[u8] {
+            let v = &views[idx];
+            if v.is_inlined() {
+                v.as_inlined().value()
+            } else {
+                let view = v.as_view();
+                let off = view.offset as usize;
+                let len = view.size as usize;
+                &vbv.buffer(view.buffer_index as usize).as_slice()[off..off + len]
+            }
+        };
+        return Ok(gallop_ord_fn(n, slice_at, b_keys, order));
+    }
+
+    vortex_bail!(
+        "Unsupported decoded fallback array {:?} in ParquetColumnChunk::probe_sorted",
+        arr.dtype()
+    )
+}
+
+fn map_present_runs_to_page_runs(
+    present_matched: RowSet,
+    page_valid: &PageValidity,
+    order: SortOrder,
+) -> RowSet {
+    if present_matched.is_empty() {
+        return RowSet::empty();
+    }
+    match page_valid {
+        PageValidity::NonNullable(_) | PageValidity::AllValid(_) => present_matched,
+        PageValidity::Nullable {
+            valid,
+            present_count,
+        } => {
+            let page_rows = valid.len();
+            let null_count = page_rows.saturating_sub(*present_count);
+            if null_count == 0 {
+                return present_matched;
+            }
+            if matches!(order.nulls, NullsOrder::First)
+                && valid[..null_count].iter().all(|&is_v| !is_v)
+            {
+                let shift = null_count as u64;
+                let shifted: Vec<Range<u64>> = present_matched
+                    .to_runs_vec()
+                    .into_iter()
+                    .map(|r| (r.start + shift)..(r.end + shift))
+                    .collect();
+                return RowSet::from_sorted_disjoint_runs(shifted);
+            }
+            if matches!(order.nulls, NullsOrder::Last)
+                && valid[*present_count..].iter().all(|&is_v| !is_v)
+            {
+                return present_matched;
+            }
+            let mut phys_to_logical: Vec<u64> = Vec::with_capacity(*present_count);
+            for (row_idx, &is_v) in valid.iter().enumerate() {
+                if is_v {
+                    phys_to_logical.push(row_idx as u64);
+                }
+            }
+            let mut indices: Vec<u64> = Vec::new();
+            for r in present_matched.to_runs_vec() {
+                let lo = usize::try_from(r.start).unwrap_or(usize::MAX);
+                let hi = usize::try_from(r.end)
+                    .unwrap_or(usize::MAX)
+                    .min(phys_to_logical.len());
+                if lo < hi {
+                    indices.extend_from_slice(&phys_to_logical[lo..hi]);
+                }
+            }
+            RowSet::from_indices(indices)
+        }
+    }
+}
+
+fn append_clipped_page_runs(
+    page_matched: &RowSet,
+    page_rg_start: u64,
+    window_range: &Range<u64>,
+    out_window_runs: &mut Vec<Range<u64>>,
+) {
+    if page_matched.is_empty() {
+        return;
+    }
+    for local in page_matched.to_runs_vec() {
+        let rg_lo = page_rg_start.saturating_add(local.start);
+        let rg_hi = page_rg_start.saturating_add(local.end);
+        let clip_lo = rg_lo.max(window_range.start);
+        let clip_hi = rg_hi.min(window_range.end);
+        if clip_lo < clip_hi {
+            out_window_runs.push((clip_lo - window_range.start)..(clip_hi - window_range.start));
         }
     }
 }

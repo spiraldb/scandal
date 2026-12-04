@@ -31,9 +31,11 @@ use vortex_error::{VortexResult, vortex_err};
 use vortex_session::VortexSession;
 
 use crate::compile::{CompiledConjunct, ZoneStats};
+use crate::kernel::{SortOrder, ZoneKeySpan};
 use crate::plan::{
     AggOp, AggSpec, FieldId, IoCx, RowSet, StatExpr, Summary, ZoneBounds, ZoneMask, ZoneSource,
 };
+use crate::semi_join::ProbeKey;
 
 use super::bloom::ParquetBloomStore;
 use super::metadata::ParquetSchemaMap;
@@ -323,9 +325,14 @@ impl ParquetStatsExtractor {
 
         let mut stats = Vec::with_capacity(num_pages);
         for p in 0..num_pages {
-            let null_count = array_u64_opt(&null_counts, p);
-            let nan_count = Self::effective_nan_count(col_descr.as_ref(), &nan_counts, p);
             let is_all_null_page = col_idx_meta.is_null_page(p);
+            let page_len = page_ranges[p].end.saturating_sub(page_ranges[p].start);
+            let null_count = if is_all_null_page {
+                Some(page_len)
+            } else {
+                array_u64_opt(&null_counts, p)
+            };
+            let nan_count = Self::effective_nan_count(col_descr.as_ref(), &nan_counts, p);
 
             let (min, max, is_exact) = if order_sound
                 && !is_all_null_page
@@ -397,6 +404,120 @@ impl ParquetStatsExtractor {
             }
         }
         Ok(surviving)
+    }
+
+    /// Extracts sorted `(plan_row_range, ZoneKeySpan<K>)` intervals for `SemiJoin` across all
+    /// RowGroups in `metadata`, preferring page-level `ColumnIndex` + `OffsetIndex` bounds and
+    /// falling back to RowGroup `Statistics` when `PageIndex` is absent.
+    ///
+    /// Preserves all `R6` invariants (`ColumnOrder` soundness, `!is_min_max_deprecated()`,
+    /// `NaN` rejection, float `±0.0` widening, `NullOnly` detection, and `Direction::Descending`
+    /// bound ordering). Returns an empty `Vec` if any non-empty RowGroup lacks sound bounds so
+    /// `SemiJoin` conservatively probes without skipping.
+    pub fn extract_semi_join_spans<K: ProbeKey>(
+        metadata: &ParquetMetaData,
+        schema_map: &ParquetSchemaMap,
+        key_col: FieldId,
+        order: SortOrder,
+        session: &VortexSession,
+    ) -> VortexResult<Vec<(Range<u64>, ZoneKeySpan<K>)>> {
+        Self::extract_semi_join_spans_for_row_groups(
+            metadata, schema_map, key_col, None, order, session,
+        )
+    }
+
+    /// Extracts sorted `(plan_row_range, ZoneKeySpan<K>)` intervals across `surviving_row_groups`
+    /// (or `0..num_row_groups()` when `None`), mapping row offsets into dense `0..plan_rows` space.
+    pub fn extract_semi_join_spans_for_row_groups<K: ProbeKey>(
+        metadata: &ParquetMetaData,
+        schema_map: &ParquetSchemaMap,
+        key_col: FieldId,
+        surviving_row_groups: Option<&[usize]>,
+        order: SortOrder,
+        session: &VortexSession,
+    ) -> VortexResult<Vec<(Range<u64>, ZoneKeySpan<K>)>> {
+        let num_rgs = metadata.num_row_groups();
+        if num_rgs == 0 {
+            return Ok(Vec::new());
+        }
+        let Some(rg_stats) = Self::extract_row_group_stats(metadata, schema_map, key_col, session)?
+        else {
+            return Ok(Vec::new());
+        };
+
+        let default_rgs: Vec<usize>;
+        let rg_indices: &[usize] = match surviving_row_groups {
+            Some(s) => s,
+            None => {
+                default_rgs = (0..num_rgs).collect();
+                &default_rgs
+            }
+        };
+
+        let mut spans: Vec<(Range<u64>, ZoneKeySpan<K>)> = Vec::new();
+        let mut plan_row_base = 0u64;
+
+        for &rg_idx in rg_indices {
+            if rg_idx >= num_rgs {
+                continue;
+            }
+            let rg_rows = u64::try_from(metadata.row_group(rg_idx).num_rows()).unwrap_or(0);
+            if rg_rows == 0 {
+                continue;
+            }
+            let rg_fallback = rg_stats
+                .get(rg_idx)
+                .and_then(|st| Self::zone_stats_to_key_span(st, rg_rows, order));
+
+            if let Some((page_ranges, page_stats)) =
+                Self::extract_page_stats(metadata, schema_map, rg_idx, key_col, session)?
+            {
+                for (local_r, p_st) in page_ranges.iter().zip(page_stats.iter()) {
+                    let p_len = local_r.end.saturating_sub(local_r.start);
+                    if p_len == 0 {
+                        continue;
+                    }
+                    let Some(span) = Self::zone_stats_to_key_span(p_st, p_len, order)
+                        .or_else(|| rg_fallback.clone())
+                    else {
+                        return Ok(Vec::new());
+                    };
+                    let abs_start = plan_row_base.saturating_add(local_r.start);
+                    let abs_end = plan_row_base.saturating_add(local_r.end);
+                    spans.push((abs_start..abs_end, span));
+                }
+            } else {
+                let Some(span) = rg_fallback else {
+                    return Ok(Vec::new());
+                };
+                spans.push((plan_row_base..plan_row_base.saturating_add(rg_rows), span));
+            }
+
+            plan_row_base = plan_row_base.saturating_add(rg_rows);
+        }
+
+        Ok(spans)
+    }
+
+    fn zone_stats_to_key_span<K: ProbeKey>(
+        st: &ZoneStats,
+        zone_rows: u64,
+        order: SortOrder,
+    ) -> Option<ZoneKeySpan<K>> {
+        if zone_rows > 0 && st.null_count == Some(zone_rows) {
+            return Some(ZoneKeySpan::NullOnly);
+        }
+        let (min_s, max_s) = (st.min.as_ref()?, st.max.as_ref()?);
+        let (mut min_k, mut max_k) = (K::from_scalar(min_s)?, K::from_scalar(max_s)?);
+        if min_k.cmp_order(&max_k, order).is_gt() {
+            std::mem::swap(&mut min_k, &mut max_k);
+        }
+        let has_nulls = st.null_count != Some(0);
+        Some(ZoneKeySpan::Bounded {
+            min: min_k,
+            max: max_k,
+            has_nulls,
+        })
     }
 
     fn effective_nan_count(

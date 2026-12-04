@@ -3,12 +3,14 @@
 pub mod blueprint;
 pub mod conjunct;
 pub mod dict_pushdown;
+pub mod fn_props;
 pub mod mask;
 pub mod stats_expr;
 
 pub use blueprint::{AggFloatOrder, AggKind, Blueprint, SumEmpty, SumNanPolicy, SumOverflow};
 pub use conjunct::{CompareMode, CompareOp, ConjunctSplitter, PredicateExpr};
 pub use dict_pushdown::{DictPushdownCompiler, DictPushdownEligibility, IneligibleReason};
+pub use fn_props::{AggregateFnProperties, CustomAggAccumulator, ScalarFnProperties};
 pub use mask::QueryMasks;
 pub use stats_expr::{CompiledConjunct, FalsifyExpr, SatisfyExpr, ZoneStats};
 

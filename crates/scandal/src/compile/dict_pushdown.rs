@@ -49,6 +49,18 @@ impl DictPushdownCompiler {
             | PredicateExpr::IsNotNull(_)
             | PredicateExpr::Exists => Err(IneligibleReason::NotNullStrict),
             PredicateExpr::Fallible { .. } => Err(IneligibleReason::Fallible),
+            PredicateExpr::CustomScalar { func, cols } => {
+                if !func.is_null_strict() {
+                    return Err(IneligibleReason::NotNullStrict);
+                }
+                if !func.is_infallible() {
+                    return Err(IneligibleReason::Fallible);
+                }
+                let [col] = cols.as_slice() else {
+                    return Err(IneligibleReason::MultiColumn);
+                };
+                Self::record_col(*col, target)
+            }
             PredicateExpr::Not(inner) => Self::visit(inner, target),
             PredicateExpr::And(children) => {
                 for child in children {

@@ -1,8 +1,12 @@
 //! Predicate conjunct splitting and `RowSpace::Sparse` `C_exists` injection.
 
+use std::sync::Arc;
+
 use vortex_array::scalar::Scalar;
 
 use crate::plan::{FieldId, RowSpace};
+
+use super::fn_props::ScalarFnProperties;
 
 /// Comparison operator for symbolic predicate compilation.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -40,12 +44,17 @@ pub enum PredicateExpr {
     IsNotNull(FieldId),
     Contains {
         col: FieldId,
-        needle: std::sync::Arc<str>,
+        needle: Arc<str>,
     },
     /// Mandatory leaf-only existence check injected for `RowSpace::Sparse`.
     Exists,
     /// Fallible expression (e.g., checked division or cast) that cannot be pushed to `Dict` values.
     Fallible { op: &'static str, col: FieldId },
+    /// Host-defined scalar predicate governed by [`ScalarFnProperties`].
+    CustomScalar {
+        func: Arc<dyn ScalarFnProperties>,
+        cols: Vec<FieldId>,
+    },
 }
 
 /// Splits a filter predicate into top-level conjuncts `[C_0 .. C_{m-1}]`.

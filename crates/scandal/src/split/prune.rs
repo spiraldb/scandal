@@ -487,7 +487,7 @@ impl ZonedPruneDriver {
 fn collect_falsify_cols(expr: &FalsifyExpr, out: &mut Vec<(FieldId, Option<DType>)>) {
     match expr {
         FalsifyExpr::Never | FalsifyExpr::Always => {}
-        FalsifyExpr::IsNull(col) => {
+        FalsifyExpr::IsNull(col) | FalsifyExpr::CustomScalar { col, .. } => {
             if !out.iter().any(|(c, _)| c == col) {
                 out.push((*col, None));
             }

@@ -58,6 +58,22 @@ impl QueryMasks {
         }
     }
 
+    /// Returns `project_cols` unioned with all columns referenced by `aggregates`.
+    #[must_use]
+    pub fn project_and_agg_cols(&self, aggregates: &[AggKind]) -> ColMask {
+        if aggregates.is_empty() || self.project_cols.is_all() {
+            return self.project_cols.clone();
+        }
+        let mut ids = self
+            .project_cols
+            .indices()
+            .map_or_else(Vec::new, <[FieldId]>::to_vec);
+        for agg in aggregates {
+            Self::collect_agg_cols(agg, &mut ids);
+        }
+        ColMask::from_indices(ids)
+    }
+
     fn collect_agg_cols(agg: &AggKind, out: &mut Vec<FieldId>) {
         match agg {
             AggKind::CountStar => {}
@@ -65,7 +81,8 @@ impl QueryMasks {
             | AggKind::Min { col, .. }
             | AggKind::Max { col, .. }
             | AggKind::First { col }
-            | AggKind::Last { col } => out.push(*col),
+            | AggKind::Last { col }
+            | AggKind::Custom { col, .. } => out.push(*col),
             AggKind::GroupBy { key_cols, aggs } => {
                 out.extend_from_slice(key_cols);
                 for inner in aggs {
@@ -84,6 +101,7 @@ impl QueryMasks {
             | PredicateExpr::IsNotNull(id)
             | PredicateExpr::Contains { col: id, .. }
             | PredicateExpr::Fallible { col: id, .. } => out.push(*id),
+            PredicateExpr::CustomScalar { cols, .. } => out.extend_from_slice(cols),
             PredicateExpr::And(children) => {
                 for child in children {
                     Self::collect_cols(child, out);

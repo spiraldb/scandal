@@ -6,5 +6,7 @@ pub mod iceberg;
 pub mod orc;
 #[cfg(feature = "parquet")]
 pub mod parquet;
+#[cfg(feature = "postgres")]
+pub mod postgres;
 #[cfg(feature = "vortex")]
 pub mod vortex;
