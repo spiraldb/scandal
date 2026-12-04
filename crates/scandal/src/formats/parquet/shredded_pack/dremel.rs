@@ -16,11 +16,12 @@ use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_array::arrays::extension::ExtensionArrayExt;
 use vortex_array::arrays::fixed_size_list::{FixedSizeListArrayExt, FixedSizeListArraySlotsExt};
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
+use vortex_array::arrays::varbin::{VarBinArrayExt, VarBinArraySlotsExt};
 use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::arrays::{
     Bool, BoolArray, Decimal, DecimalArray, Dict, DictArray, Extension, ExtensionArray,
-    FixedSizeList, FixedSizeListArray, ListArray, Primitive, PrimitiveArray, StructArray,
-    VarBinView, VarBinViewArray,
+    FixedSizeList, FixedSizeListArray, ListArray, ListViewArray, MapArray, Primitive,
+    PrimitiveArray, StructArray, VarBin, VarBinArray, VarBinView, VarBinViewArray,
 };
 use vortex_array::buffer::BufferHandle;
 #[allow(deprecated)]
@@ -137,7 +138,9 @@ fn collect_leaf_specs<'a>(node: &'a DremelNode, out: &mut Vec<&'a LeafSpec>) {
                 collect_leaf_specs(f, out);
             }
         }
-        DremelNode::List { elem, .. } | DremelNode::FixedSizeList { elem, .. } => {
+        DremelNode::List { elem, .. }
+        | DremelNode::Map { elem, .. }
+        | DremelNode::FixedSizeList { elem, .. } => {
             collect_leaf_specs(elem, out);
         }
         DremelNode::Variant {
@@ -316,7 +319,7 @@ fn extract_morsel_leaf_stream(
     }
 
     let present_values = match value_chunks.len() {
-        0 => empty_leaf_array(&non_null_dt)?,
+        0 => empty_leaf_array_for_spec(spec, &non_null_dt)?,
         1 => value_chunks.swap_remove(0),
         _ => concat_present_chunks(value_chunks, &non_null_dt, session)?,
     };
@@ -365,30 +368,58 @@ fn decode_present_page_values(
                 .ok_or_else(|| vortex_err!("Empty FixedSizeBinary dictionary code stream"))?;
             let codes = HybridRleDecoder::decode_u32(code_stream, bw, present_count)?;
             let dict_arr = dict_vals.resolve_values_for_codes(codes.as_slice())?;
-            let vbv = dict_arr
-                .as_opt::<VarBinView>()
-                .ok_or_else(|| vortex_err!("Expected VarBinView dictionary for FixedSizeBinary"))?;
-            let d_len = vbv.len();
+            let storage = match dict_arr.as_opt::<Extension>() {
+                Some(ext) => ext.storage_array().clone(),
+                None => dict_arr,
+            };
             let mut out = BufferMut::<u8>::with_capacity(byte_total);
-            for &code in codes.as_slice() {
-                let idx = usize::try_from(code).unwrap_or(usize::MAX);
-                vortex_ensure!(idx < d_len, "FixedSizeBinary dict code {code} >= {d_len}");
-                let item_bytes = vbv.bytes_at(idx);
-                vortex_ensure!(
-                    item_bytes.len() == width,
-                    "FixedSizeBinary dict item len {} != {width}",
-                    item_bytes.len()
+            if let Some(fsl) = storage.as_opt::<FixedSizeList>() {
+                let d_len = fsl.len();
+                let u8_prim = fsl.elements().as_opt::<Primitive>().ok_or_else(|| {
+                    vortex_err!("Expected u8 Primitive inside FixedSizeList dict")
+                })?;
+                let raw_u8 = u8_prim.as_slice::<u8>();
+                for &code in codes.as_slice() {
+                    let idx = usize::try_from(code).unwrap_or(usize::MAX);
+                    vortex_ensure!(idx < d_len, "FixedSizeBinary dict code {code} >= {d_len}");
+                    out.extend_from_slice(&raw_u8[idx * width..(idx + 1) * width]);
+                }
+            } else if let Some(vb) = storage.as_opt::<VarBin>() {
+                let d_len = vb.len();
+                let raw = vb.bytes().as_slice();
+                for &code in codes.as_slice() {
+                    let idx = usize::try_from(code).unwrap_or(usize::MAX);
+                    vortex_ensure!(idx < d_len, "FixedSizeBinary dict code {code} >= {d_len}");
+                    out.extend_from_slice(&raw[idx * width..(idx + 1) * width]);
+                }
+            } else if let Some(vbv) = storage.as_opt::<VarBinView>() {
+                let d_len = vbv.len();
+                for &code in codes.as_slice() {
+                    let idx = usize::try_from(code).unwrap_or(usize::MAX);
+                    vortex_ensure!(idx < d_len, "FixedSizeBinary dict code {code} >= {d_len}");
+                    let item_bytes = vbv.bytes_at(idx);
+                    vortex_ensure!(
+                        item_bytes.len() == width,
+                        "FixedSizeBinary dict item len {} != {width}",
+                        item_bytes.len()
+                    );
+                    out.extend_from_slice(item_bytes.as_slice());
+                }
+            } else {
+                vortex_bail!(
+                    "Unexpected dictionary storage {} for FixedSizeList<u8>",
+                    storage.encoding_id()
                 );
-                out.extend_from_slice(item_bytes.as_slice());
             }
             out.freeze()
         } else {
-            vortex_ensure!(
-                encoding == Encoding::PLAIN && val_bytes.len() >= byte_total,
-                "Invalid FixedSizeBinary page encoding {encoding:?} or len {} < {byte_total}",
-                val_bytes.len()
-            );
-            Buffer::<u8>::from_byte_buffer(ByteBuffer::from(val_bytes.slice(..byte_total)))
+            let decoded = PlainDecoder::decode_fixed_len_raw_bytes(
+                encoding,
+                width,
+                val_bytes,
+                present_count,
+            )?;
+            Buffer::<u8>::from_byte_buffer(ByteBuffer::from(decoded))
         };
         let u8_arr = PrimitiveArray::new(u8_buf, Validity::NonNullable).into_array();
         let fsl_arr =
@@ -398,6 +429,39 @@ fn decode_present_page_values(
             return Ok(ExtensionArray::try_new(ext.clone(), fsl_arr)?.into_array());
         }
         return Ok(fsl_arr);
+    }
+
+    if descr.physical_type() == PhysicalType::FIXED_LEN_BYTE_ARRAY
+        && matches!(non_null_dt, DType::Binary(_))
+        && is_dict_encoding(encoding)
+    {
+        let width = usize::try_from(descr.type_length())
+            .map_err(|e| vortex_err!("Invalid FIXED_LEN_BYTE_ARRAY length: {e}"))?;
+        let dict_vals = dict.ok_or_else(|| {
+            vortex_err!("Dictionary-encoded FixedSizeBinary nested page missing DictionaryPage")
+        })?;
+        let (&bw, code_stream) = val_bytes
+            .split_first()
+            .ok_or_else(|| vortex_err!("Empty FixedSizeBinary nested dictionary code stream"))?;
+        let codes = HybridRleDecoder::decode_u32(code_stream, bw, present_count)?;
+        let dict_arr = dict_vals.resolve_values_for_codes(codes.as_slice())?;
+        let vb = dict_arr
+            .as_opt::<VarBin>()
+            .ok_or_else(|| vortex_err!("Expected VarBin dictionary for FixedSizeBinary"))?;
+        let d_len = vb.len();
+        let raw = vb.bytes().as_slice();
+        let mut out = Vec::with_capacity(present_count.saturating_mul(width));
+        for &code in codes.as_slice() {
+            let idx = usize::try_from(code).unwrap_or(usize::MAX);
+            vortex_ensure!(idx < d_len, "FixedSizeBinary dict code {code} >= {d_len}");
+            out.extend_from_slice(&raw[idx * width..(idx + 1) * width]);
+        }
+        return PlainDecoder::build_fixed_len_varbin_array(
+            bytes::Bytes::from(out),
+            width,
+            &PageValidity::NonNullable(present_count),
+            false,
+        );
     }
 
     let pv = PageValidity::NonNullable(present_count);
@@ -620,6 +684,53 @@ fn reconstruct_node(
             )?;
             let rebuilt = unsafe { ListArray::new_unchecked(elements, offsets_arr, list_validity) };
             Ok(rebuilt.into_array())
+        }
+        DremelNode::Map {
+            outer_def,
+            item_def,
+            item_rep,
+            map_dtype,
+            elem,
+            nullable,
+        } => {
+            vortex_ensure!(
+                matches!(target_dtype, DType::Map(..)),
+                "Expected DType::Map, got {target_dtype}"
+            );
+            let first = node
+                .first_leaf()
+                .and_then(|s| streams.get(&s.leaf_idx))
+                .ok_or_else(|| vortex_err!("Empty Map in Dremel reconstructor"))?;
+            let (lv_offsets, lv_sizes, map_validity, child_len) = build_listview_shell(
+                &first.rep,
+                &first.def,
+                parent_def_threshold,
+                max_visible_rep,
+                *outer_def,
+                *item_def,
+                *item_rep,
+                *nullable,
+                expected_len,
+            )?;
+            let entries_dt = map_dtype.entries_dtype();
+            let elements = reconstruct_node(
+                elem,
+                &entries_dt,
+                *item_def,
+                *item_rep,
+                child_len,
+                streams,
+                None,
+                exec_ctx,
+            )?;
+            // SAFETY: `build_listview_shell` constructs contiguous non-overlapping `[offset, size)`
+            // spans starting at `0` and ending at `child_len == elements.len()`, satisfying both
+            // `ListViewArray::new_unchecked` and `with_zero_copy_to_list(true)` invariants.
+            let list_view = unsafe {
+                ListViewArray::new_unchecked(elements, lv_offsets, lv_sizes, map_validity)
+                    .with_zero_copy_to_list(true)
+            };
+            Ok(MapArray::try_new(map_dtype.clone(), list_view)?.into_array())
         }
         DremelNode::FixedSizeList {
             outer_def,
@@ -877,6 +988,99 @@ fn build_list_shell(
     Ok((offsets_arr, validity, cur_items))
 }
 
+#[expect(clippy::too_many_arguments)]
+fn build_listview_shell(
+    rep: &[u16],
+    def: &[u16],
+    parent_def_threshold: u16,
+    max_visible_rep: u16,
+    outer_def: u16,
+    item_def: u16,
+    item_rep: u16,
+    nullable: bool,
+    expected_len: usize,
+) -> VortexResult<(ArrayRef, ArrayRef, Validity, usize)> {
+    let mut offsets_usize = Vec::with_capacity(expected_len + 1);
+    let mut valid_bits = if nullable {
+        Some(BitBufferMut::with_capacity(expected_len))
+    } else {
+        None
+    };
+    let mut all_valid = true;
+    let mut cur_items = 0usize;
+
+    for (&r, &d) in rep.iter().zip(def.iter()) {
+        if d < parent_def_threshold {
+            continue;
+        }
+        if r <= max_visible_rep {
+            offsets_usize.push(cur_items);
+            if let Some(ref mut bits) = valid_bits {
+                let is_v = d >= outer_def;
+                all_valid &= is_v;
+                bits.append(is_v);
+            }
+        }
+        if d >= item_def && r <= item_rep {
+            cur_items += 1;
+        }
+    }
+    offsets_usize.push(cur_items);
+
+    vortex_ensure!(
+        offsets_usize.len() == expected_len + 1,
+        "Dremel Map boundary count {} != expected {}",
+        offsets_usize.len(),
+        expected_len + 1
+    );
+
+    let (lv_offsets, lv_sizes) = if i32::try_from(cur_items).is_ok() {
+        let mut offs = BufferMut::<i32>::with_capacity(expected_len);
+        let mut szs = BufferMut::<i32>::with_capacity(expected_len);
+        for i in 0..expected_len {
+            let s = offsets_usize[i];
+            let e = offsets_usize[i + 1];
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            {
+                offs.push(s as i32);
+                szs.push((e - s) as i32);
+            }
+        }
+        (
+            PrimitiveArray::new(offs.freeze(), Validity::NonNullable).into_array(),
+            PrimitiveArray::new(szs.freeze(), Validity::NonNullable).into_array(),
+        )
+    } else {
+        let mut offs = BufferMut::<i64>::with_capacity(expected_len);
+        let mut szs = BufferMut::<i64>::with_capacity(expected_len);
+        for i in 0..expected_len {
+            let s = offsets_usize[i];
+            let e = offsets_usize[i + 1];
+            #[allow(clippy::cast_possible_wrap)]
+            {
+                offs.push(s as i64);
+                szs.push((e - s) as i64);
+            }
+        }
+        (
+            PrimitiveArray::new(offs.freeze(), Validity::NonNullable).into_array(),
+            PrimitiveArray::new(szs.freeze(), Validity::NonNullable).into_array(),
+        )
+    };
+
+    let validity = if !nullable {
+        Validity::NonNullable
+    } else if all_valid {
+        Validity::AllValid
+    } else if let Some(bits) = valid_bits {
+        Validity::from(bits.freeze())
+    } else {
+        Validity::AllValid
+    };
+
+    Ok((lv_offsets, lv_sizes, validity, cur_items))
+}
+
 fn reconstruct_leaf(
     spec: &LeafSpec,
     parent_def_threshold: u16,
@@ -940,6 +1144,56 @@ fn scatter_present_array(
     let validity = Validity::from(BitBuffer::from(valid));
     if let Some(prim) = present.as_opt::<Primitive>() {
         return scatter_primitive(&prim, valid, validity);
+    }
+    if let Some(vb) = present.as_opt::<VarBin>() {
+        let offs_prim = vb
+            .offsets()
+            .as_opt::<Primitive>()
+            .ok_or_else(|| vortex_err!("Expected Primitive VarBin offsets"))?;
+        let new_offsets = match offs_prim.ptype() {
+            PType::I32 => {
+                let src = offs_prim.as_slice::<i32>();
+                let mut out = BufferMut::<i32>::with_capacity(valid.len() + 1);
+                let mut cur = *src.first().unwrap_or(&0);
+                out.push(cur);
+                let mut p_idx = 0usize;
+                for &is_v in valid {
+                    if is_v {
+                        p_idx += 1;
+                        cur = src[p_idx];
+                    }
+                    out.push(cur);
+                }
+                PrimitiveArray::new(out.freeze(), Validity::NonNullable).into_array()
+            }
+            PType::I64 => {
+                let src = offs_prim.as_slice::<i64>();
+                let mut out = BufferMut::<i64>::with_capacity(valid.len() + 1);
+                let mut cur = *src.first().unwrap_or(&0);
+                out.push(cur);
+                let mut p_idx = 0usize;
+                for &is_v in valid {
+                    if is_v {
+                        p_idx += 1;
+                        cur = src[p_idx];
+                    }
+                    out.push(cur);
+                }
+                PrimitiveArray::new(out.freeze(), Validity::NonNullable).into_array()
+            }
+            other => vortex_bail!("Unsupported VarBin offset ptype {other}"),
+        };
+        // SAFETY: `new_offsets` is monotonic non-negative, starts at `src[0]` and ends at
+        // `src[present_count] <= vb.bytes().len()`, reusing `vb.bytes_handle()` zero-copy.
+        let arr = unsafe {
+            VarBinArray::new_unchecked_from_handle(
+                new_offsets,
+                vb.bytes_handle().clone(),
+                nullable_dt.clone(),
+                validity,
+            )
+        };
+        return Ok(arr.into_array());
     }
     if let Some(vbv) = present.as_opt::<VarBinView>() {
         let src_views = vbv.views();
@@ -1085,6 +1339,17 @@ fn with_all_valid_leaf(arr: &ArrayRef, nullable_dt: &DType) -> VortexResult<Arra
     if let Some(prim) = arr.as_opt::<Primitive>() {
         return Ok(retag_primitive(&prim, Validity::AllValid));
     }
+    if let Some(vb) = arr.as_opt::<VarBin>() {
+        let out = unsafe {
+            VarBinArray::new_unchecked_from_handle(
+                vb.offsets().clone(),
+                vb.bytes_handle().clone(),
+                nullable_dt.clone(),
+                Validity::AllValid,
+            )
+        };
+        return Ok(out.into_array());
+    }
     if let Some(vbv) = arr.as_opt::<VarBinView>() {
         let out = VarBinViewArray::new_handle(
             vbv.views_handle().clone(),
@@ -1131,6 +1396,17 @@ fn strip_to_non_nullable(arr: ArrayRef, non_null_dt: &DType) -> VortexResult<Arr
     }
     if let Some(prim) = arr.as_opt::<Primitive>() {
         return Ok(retag_primitive(&prim, Validity::NonNullable));
+    }
+    if let Some(vb) = arr.as_opt::<VarBin>() {
+        let out = unsafe {
+            VarBinArray::new_unchecked_from_handle(
+                vb.offsets().clone(),
+                vb.bytes_handle().clone(),
+                non_null_dt.clone(),
+                Validity::NonNullable,
+            )
+        };
+        return Ok(out.into_array());
     }
     if let Some(vbv) = arr.as_opt::<VarBinView>() {
         let out = VarBinViewArray::new_handle(
@@ -1222,7 +1498,7 @@ fn retag_decimal(dec: &vortex_array::ArrayView<'_, Decimal>, validity: Validity)
 
 pub(crate) fn empty_nested_array(node: &DremelNode, dtype: &DType) -> VortexResult<ArrayRef> {
     match node {
-        DremelNode::Leaf(_) => empty_leaf_array(dtype),
+        DremelNode::Leaf(spec) => empty_leaf_array_for_spec(spec, dtype),
         DremelNode::Struct {
             names,
             fields,
@@ -1262,6 +1538,32 @@ pub(crate) fn empty_nested_array(node: &DremelNode, dtype: &DType) -> VortexResu
             };
             let arr = unsafe { ListArray::new_unchecked(empty_elems, offsets_arr, validity) };
             Ok(arr.into_array())
+        }
+        DremelNode::Map {
+            map_dtype,
+            elem,
+            nullable,
+            ..
+        } => {
+            vortex_ensure!(
+                matches!(dtype, DType::Map(..)),
+                "Expected DType::Map for empty_nested_array, got {dtype}"
+            );
+            let empty_elems = empty_nested_array(elem, &map_dtype.entries_dtype())?;
+            let lv_offsets =
+                PrimitiveArray::new(Buffer::<i32>::empty(), Validity::NonNullable).into_array();
+            let lv_sizes =
+                PrimitiveArray::new(Buffer::<i32>::empty(), Validity::NonNullable).into_array();
+            let validity = if *nullable {
+                Validity::AllValid
+            } else {
+                Validity::NonNullable
+            };
+            let list_view = unsafe {
+                ListViewArray::new_unchecked(empty_elems, lv_offsets, lv_sizes, validity)
+                    .with_zero_copy_to_list(true)
+            };
+            Ok(MapArray::try_new(map_dtype.clone(), list_view)?.into_array())
         }
         DremelNode::FixedSizeList {
             elem,
@@ -1310,6 +1612,23 @@ pub(crate) fn empty_nested_array(node: &DremelNode, dtype: &DType) -> VortexResu
             Ok(ParquetVariant::try_new(validity, meta_arr, val_arr, tv_arr)?.into_array())
         }
     }
+}
+
+fn empty_leaf_array_for_spec(spec: &LeafSpec, dtype: &DType) -> VortexResult<ArrayRef> {
+    if let Some(width) = spec.fixed_binary_len {
+        let pv = if dtype.is_nullable() {
+            PageValidity::AllValid(0)
+        } else {
+            PageValidity::NonNullable(0)
+        };
+        return PlainDecoder::build_fixed_len_varbin_array(
+            bytes::Bytes::new(),
+            width,
+            &pv,
+            dtype.is_nullable(),
+        );
+    }
+    empty_leaf_array(dtype)
 }
 
 #[allow(deprecated)]
@@ -1366,6 +1685,11 @@ fn node_dtype_from_tree(node: &DremelNode) -> VortexResult<DType> {
             Arc::new(node_dtype_from_tree(elem)?),
             nullability(*nullable),
         ),
+        DremelNode::Map {
+            map_dtype,
+            nullable,
+            ..
+        } => DType::Map(map_dtype.clone(), nullability(*nullable)),
         DremelNode::FixedSizeList {
             elem,
             list_size,
@@ -1435,6 +1759,46 @@ fn slice_present_direct(arr: &ArrayRef, range: Range<usize>) -> VortexResult<Arr
                 PrimitiveArray::new(prim.to_buffer::<f64>().slice(range), validity).into_array()
             }
         });
+    }
+    if let Some(vb) = arr.as_opt::<VarBin>() {
+        let validity = vb.varbin_validity().slice(range.clone())?;
+        let offs_prim = vb
+            .offsets()
+            .as_opt::<Primitive>()
+            .ok_or_else(|| vortex_err!("Expected Primitive VarBin offsets"))?;
+        let (new_offsets, sliced_bytes) = match offs_prim.ptype() {
+            PType::I32 => {
+                let src = offs_prim.as_slice::<i32>();
+                let base = src[range.start];
+                let end = src[range.end];
+                let mut out = BufferMut::<i32>::with_capacity(range.len() + 1);
+                for &o in &src[range.start..=range.end] {
+                    out.push(o - base);
+                }
+                (
+                    PrimitiveArray::new(out.freeze(), Validity::NonNullable).into_array(),
+                    vb.bytes().slice((base as usize)..(end as usize)),
+                )
+            }
+            PType::I64 => {
+                let src = offs_prim.as_slice::<i64>();
+                let base = src[range.start];
+                let end = src[range.end];
+                let mut out = BufferMut::<i64>::with_capacity(range.len() + 1);
+                for &o in &src[range.start..=range.end] {
+                    out.push(o - base);
+                }
+                (
+                    PrimitiveArray::new(out.freeze(), Validity::NonNullable).into_array(),
+                    vb.bytes().slice((base as usize)..(end as usize)),
+                )
+            }
+            other => vortex_bail!("Unsupported VarBin offset ptype {other}"),
+        };
+        let out = unsafe {
+            VarBinArray::new_unchecked(new_offsets, sliced_bytes, arr.dtype().clone(), validity)
+        };
+        return Ok(out.into_array());
     }
     if let Some(vbv) = arr.as_opt::<VarBinView>() {
         let validity = vbv.validity()?.slice(range.clone())?;
@@ -1538,6 +1902,68 @@ fn concat_present_chunks(
             PType::F32 => concat_prim_t::<f32>(&chunks, total_len),
             PType::F64 => concat_prim_t::<f64>(&chunks, total_len),
         });
+    }
+
+    if chunks.iter().all(|c| c.is::<VarBin>()) {
+        let total_bytes: usize = chunks
+            .iter()
+            .filter_map(|c| c.as_opt::<VarBin>())
+            .map(|vb| vb.bytes().len())
+            .sum();
+        let mut bytes_out = Vec::with_capacity(total_bytes);
+        if i32::try_from(total_bytes).is_ok() {
+            let mut offs_out = BufferMut::<i32>::with_capacity(total_len + 1);
+            offs_out.push(0);
+            let mut base = 0i32;
+            for c in &chunks {
+                let Some(vb) = c.as_opt::<VarBin>() else {
+                    continue;
+                };
+                let raw = vb.bytes().as_slice();
+                let offs_prim = vb
+                    .offsets()
+                    .as_opt::<Primitive>()
+                    .ok_or_else(|| vortex_err!("Expected Primitive VarBin offsets"))?;
+                match offs_prim.ptype() {
+                    PType::I32 => {
+                        let s = offs_prim.as_slice::<i32>();
+                        let start = *s.first().unwrap_or(&0);
+                        let end = *s.last().unwrap_or(&0);
+                        bytes_out.extend_from_slice(&raw[(start as usize)..(end as usize)]);
+                        for &o in &s[1..] {
+                            offs_out.push(base + (o - start));
+                        }
+                        base += end - start;
+                    }
+                    PType::I64 => {
+                        let s = offs_prim.as_slice::<i64>();
+                        let start = *s.first().unwrap_or(&0);
+                        let end = *s.last().unwrap_or(&0);
+                        bytes_out.extend_from_slice(&raw[(start as usize)..(end as usize)]);
+                        for &o in &s[1..] {
+                            #[allow(clippy::cast_possible_truncation)]
+                            offs_out.push(base + ((o - start) as i32));
+                        }
+                        #[allow(clippy::cast_possible_truncation)]
+                        {
+                            base += (end - start) as i32;
+                        }
+                    }
+                    other => vortex_bail!("Unsupported VarBin offset ptype {other}"),
+                }
+            }
+            let offsets_arr =
+                PrimitiveArray::new(offs_out.freeze(), Validity::NonNullable).into_array();
+            let out = unsafe {
+                VarBinArray::new_unchecked(
+                    offsets_arr,
+                    ByteBuffer::from(bytes_out),
+                    non_null_dt.clone(),
+                    Validity::NonNullable,
+                )
+            };
+            return Ok(out.into_array());
+        }
     }
 
     let mut builder = builder_with_capacity(non_null_dt, total_len);

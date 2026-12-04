@@ -14,8 +14,8 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use arrow_array::{Array, BooleanArray, UInt64Array};
-use arrow_schema::Field;
+use arrow_array::{Array, ArrayRef as ArrowArrayRef, BooleanArray, UInt64Array};
+use arrow_schema::{DataType, Field};
 use futures::future::BoxFuture;
 use parking_lot::RwLock;
 use parquet::arrow::arrow_reader::statistics::StatisticsConverter;
@@ -24,8 +24,8 @@ use parquet::file::metadata::ParquetMetaData;
 use parquet::file::page_index::offset_index::OffsetIndexMetaData;
 use parquet::schema::types::ColumnDescriptor;
 use rustc_hash::FxHashMap;
-use vortex_array::VortexSessionExecute;
 use vortex_array::scalar::{PValue, Scalar};
+use vortex_array::{ArrayRef, VortexSessionExecute};
 use vortex_arrow::ArrowSessionExt;
 use vortex_error::{VortexResult, vortex_err};
 use vortex_session::VortexSession;
@@ -94,6 +94,26 @@ impl ParquetStatsExtractor {
                 | ConvertedType::UINT_32
                 | ConvertedType::UINT_64
         )
+    }
+
+    fn import_stat_bounds_array(
+        arr: ArrowArrayRef,
+        arrow_field: &Field,
+        session: &VortexSession,
+    ) -> VortexResult<ArrayRef> {
+        if arrow_field.extension_type_name().is_none()
+            && matches!(arrow_field.data_type(), DataType::FixedSizeBinary(_))
+        {
+            let bin_arr = arrow_cast::cast(arr.as_ref(), &DataType::Binary)
+                .map_err(|e| vortex_err!("{e}"))?;
+            let bin_field = Field::new(
+                arrow_field.name(),
+                DataType::Binary,
+                arrow_field.is_nullable(),
+            );
+            return session.arrow().from_arrow_array(bin_arr, &bin_field);
+        }
+        session.arrow().from_arrow_array(arr, arrow_field)
     }
 
     /// Safely computes `[start..end)` row-group-local page intervals from `OffsetIndexMetaData`,
@@ -186,12 +206,8 @@ impl ParquetStatsExtractor {
             Some(metadata.file_metadata().column_order(leaf_idx)),
         );
 
-        let mins_vx = session
-            .arrow()
-            .from_arrow_array(Arc::clone(&mins_arrow), arrow_field.as_ref())?;
-        let maxes_vx = session
-            .arrow()
-            .from_arrow_array(Arc::clone(&maxes_arrow), arrow_field.as_ref())?;
+        let mins_vx = Self::import_stat_bounds_array(mins_arrow.clone(), arrow_field, session)?;
+        let maxes_vx = Self::import_stat_bounds_array(maxes_arrow.clone(), arrow_field, session)?;
         let mut exec_ctx = session.create_execution_ctx();
 
         let mut out = Vec::with_capacity(num_rgs);
@@ -314,12 +330,8 @@ impl ParquetStatsExtractor {
         ) && col_descr.logical_type_ref()
             != Some(&LogicalType::Float16);
 
-        let mins_vx = session
-            .arrow()
-            .from_arrow_array(Arc::clone(&mins_arrow), arrow_field.as_ref())?;
-        let maxes_vx = session
-            .arrow()
-            .from_arrow_array(Arc::clone(&maxes_arrow), arrow_field.as_ref())?;
+        let mins_vx = Self::import_stat_bounds_array(mins_arrow.clone(), arrow_field, session)?;
+        let maxes_vx = Self::import_stat_bounds_array(maxes_arrow.clone(), arrow_field, session)?;
         let mut exec_ctx = session.create_execution_ctx();
 
         let mut stats = Vec::with_capacity(num_pages);

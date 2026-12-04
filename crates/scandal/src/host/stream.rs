@@ -47,10 +47,25 @@ pub(crate) fn array_to_record_batch(
 
 /// Async pull stream yielding Arrow `RecordBatch`es from a multi-format `scandal::Scan`
 /// (DataFusion `ExecutionPlan::execute -> SendableRecordBatchStream` reference shape).
+///
+/// # Async `IoScheduler` Ownership Contract
+///
+/// When driving asynchronous object storage (e.g. [`super::ObjectStoreDriver`] on S3/GCS/Azure)
+/// without an external background I/O pump task, construct **one `RecordBatchStream` per
+/// [`crate::io::IoScheduler`]** (passing `num_workers = N` to [`Self::new`]) rather than multiple
+/// `RecordBatchStream` instances sharing the same `IoScheduler`.
+///
+/// Each `RecordBatchStream` owns its in-flight `HostIoDriver::drive_async` future and drops it on
+/// completion or early `LIMIT` cancellation; if two async streams share one `IoScheduler`, one
+/// stream finishing early and dropping `inflight_io` could cancel `PhysicalRead`s popped via
+/// `take_reads` on behalf of the sibling stream. (Synchronous drivers whose `drive_async` resolves
+/// immediately in `Poll::Ready` never park `inflight_io` and are unaffected.)
 pub struct RecordBatchStream {
     scan: Arc<Scan>,
     workers: Vec<Worker>,
     worker_done: Vec<bool>,
+    pending_waiters: Vec<Waiter>,
+    idle_driver_waiter: Option<Waiter>,
     rr_cursor: usize,
     io_driver: Arc<dyn HostIoDriver>,
     inflight_io: Option<BoxFuture<'static, usize>>,
@@ -72,6 +87,10 @@ impl fmt::Debug for RecordBatchStream {
 
 impl RecordBatchStream {
     /// Creates an async `RecordBatchStream` driving `num_workers` over `scan` and `io_driver`.
+    ///
+    /// For asynchronous object-store drivers (see [`RecordBatchStream`] type docs), prefer one
+    /// `RecordBatchStream` per [`crate::io::IoScheduler`] with `num_workers` set to desired
+    /// scan parallelism.
     #[must_use]
     pub fn new(scan: Arc<Scan>, num_workers: usize, io_driver: Arc<dyn HostIoDriver>) -> Self {
         let n = num_workers.max(1);
@@ -82,6 +101,8 @@ impl RecordBatchStream {
             scan,
             workers,
             worker_done: vec![false; n],
+            pending_waiters: Vec::with_capacity(n),
+            idle_driver_waiter: None,
             rr_cursor: 0,
             io_driver,
             inflight_io: None,
@@ -152,15 +173,14 @@ impl Stream for RecordBatchStream {
             // 2. Step workers round-robin to advance scouts, leases, and ordered batches.
             let num_w = this.workers.len();
             let mut saw_yield = false;
-            let mut pending_waiters: Vec<Waiter> = Vec::new();
+            this.pending_waiters.clear();
+            let now_ns = u64::try_from(this.started_at.elapsed().as_nanos()).unwrap_or(u64::MAX);
 
             for offset in 0..num_w {
                 let idx = (this.rr_cursor + offset) % num_w;
                 if this.worker_done[idx] {
                     continue;
                 }
-                let now_ns =
-                    u64::try_from(this.started_at.elapsed().as_nanos()).unwrap_or(u64::MAX);
                 match this.workers[idx].step(now_ns) {
                     Ok(Progress::Batch(arr)) => {
                         this.rr_cursor = (idx + 1) % num_w;
@@ -180,7 +200,7 @@ impl Stream for RecordBatchStream {
                         saw_yield = true;
                     }
                     Ok(Progress::Blocked(waiter)) => {
-                        pending_waiters.push(waiter);
+                        this.pending_waiters.push(waiter);
                     }
                     Ok(Progress::Done) => {
                         this.worker_done[idx] = true;
@@ -189,6 +209,7 @@ impl Stream for RecordBatchStream {
                         this.finished = true;
                         this.scan.cancel();
                         this.workers.clear();
+                        this.pending_waiters.clear();
                         return Poll::Ready(Some(Err(e)));
                     }
                 }
@@ -198,11 +219,25 @@ impl Stream for RecordBatchStream {
                 this.finished = true;
                 this.inflight_io = None;
                 this.workers.clear();
+                this.pending_waiters.clear();
                 return Poll::Ready(None);
             }
 
-            // 3. Kick off a new async I/O wave if no wave is currently running.
-            if this.inflight_io.is_none() {
+            // Pure local state-machine transition with zero blocked workers: step immediately
+            // without allocating `Box::pin(drive_async)`!
+            if saw_yield && this.pending_waiters.is_empty() {
+                continue;
+            }
+
+            // 3. Kick off a new async I/O wave only when no wave is running AND the scheduler's
+            //    formable-demand epoch may have advanced since the last empty drain.
+            if this.inflight_io.is_none()
+                && this
+                    .idle_driver_waiter
+                    .as_ref()
+                    .is_none_or(Waiter::has_advanced)
+            {
+                let pre_drive_waiter = this.scan.scheduler().driver_waiter();
                 let driver = Arc::clone(&this.io_driver);
                 let sched = Arc::clone(this.scan.scheduler());
                 let mut fut: BoxFuture<'static, usize> =
@@ -210,10 +245,13 @@ impl Stream for RecordBatchStream {
                 match fut.as_mut().poll(cx) {
                     Poll::Ready(completed) => {
                         if completed > 0 {
+                            this.idle_driver_waiter = None;
                             continue;
                         }
+                        this.idle_driver_waiter = Some(pre_drive_waiter);
                     }
                     Poll::Pending => {
+                        this.idle_driver_waiter = None;
                         this.inflight_io = Some(fut);
                     }
                 }
@@ -223,12 +261,20 @@ impl Stream for RecordBatchStream {
                 continue;
             }
 
-            // 4. Register waker on all blocked `Waiter`s; retry immediately if any epoch advanced.
+            // 4. Register waker on all blocked `Waiter`s (plus `idle_driver_waiter` if parked with
+            //    no `inflight_io`); retry immediately if any epoch advanced.
             let mut any_advanced = false;
-            for w in &pending_waiters {
+            for w in &this.pending_waiters {
                 if w.register(cx.waker().clone()) {
                     any_advanced = true;
                 }
+            }
+            if this.inflight_io.is_none()
+                && let Some(ref dw) = this.idle_driver_waiter
+                && dw.register(cx.waker().clone())
+            {
+                this.idle_driver_waiter = None;
+                any_advanced = true;
             }
             if any_advanced {
                 continue;

@@ -2,17 +2,59 @@
 
 use std::cmp::Ordering;
 
-use vortex_array::arrays::{PrimitiveArray, VarBinViewArray};
+use vortex_array::arrays::chunked::ChunkedArrayExt;
+use vortex_array::arrays::{Chunked, PrimitiveArray, VarBinViewArray};
+use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ExecutionCtx};
+use vortex_buffer::BufferMut;
 use vortex_error::VortexResult;
 
 use crate::kernel::{NullsOrder, SortOrder};
 use crate::semi_join::key_stream::ProbeKey;
 
+/// Zero-copy non-null view vs nullable fallback for decoded `MergeKey` columns.
+pub enum ExtractedKeys<K> {
+    /// Zero-copy `PrimitiveArray` slice when `mask.all_true()` (zero heap allocation!).
+    NonNullPrim(PrimitiveArray),
+    /// General nullable or owned key vector (`None` = SQL `NULL`).
+    Nullable(Vec<Option<K>>),
+}
+
 /// Ordered sort-key contract for $K$-way `Merge` (`LoserTree` + `ZoneKeySpan` passthrough).
 pub trait MergeKey: ProbeKey + Send + Sync + 'static {
     /// Extracts a vector of `Option<Self>` (`None` = SQL `NULL`) from a decoded key column array.
     fn extract_column(arr: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Vec<Option<Self>>>;
+
+    /// Extracts zero-copy non-null primitive keys when possible, falling back to `extract_column`.
+    fn extract_keys_fast(
+        arr: &ArrayRef,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ExtractedKeys<Self>> {
+        Ok(ExtractedKeys::Nullable(Self::extract_column(arr, ctx)?))
+    }
+
+    /// Extracts zero-copy non-null primitive keys directly from leaf chunks when possible.
+    fn extract_keys_from_chunks(
+        chunks: &[ArrayRef],
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ExtractedKeys<Self>> {
+        if chunks.is_empty() {
+            return Ok(ExtractedKeys::Nullable(Vec::new()));
+        }
+        if chunks.len() == 1 {
+            return Self::extract_keys_fast(&chunks[0], ctx);
+        }
+        let mut out = Vec::with_capacity(chunks.iter().map(ArrayRef::len).sum());
+        for ch in chunks {
+            out.extend(Self::extract_column(ch, ctx)?);
+        }
+        Ok(ExtractedKeys::Nullable(out))
+    }
+
+    /// Borrows the underlying slice of `PrimitiveArray` when `Self` is a native primitive key.
+    fn borrow_prim_slice(_prim: &PrimitiveArray) -> Option<&[Self]> {
+        None
+    }
 }
 
 /// Null-aware wrapper around `K` ordered according to an explicit [`SortOrder`].
@@ -61,6 +103,101 @@ macro_rules! impl_prim_merge_key {
                     }
                 }
                 Ok(out)
+            }
+
+            fn extract_keys_fast(
+                arr: &ArrayRef,
+                ctx: &mut ExecutionCtx,
+            ) -> VortexResult<ExtractedKeys<Self>> {
+                let len = arr.len();
+                let mask = arr.validity()?.execute_mask(len, ctx)?;
+                let prim = if let Some(chunked) = arr.as_opt::<Chunked>()
+                    && chunked.nchunks() > 1
+                {
+                    let mut buf = BufferMut::<$t>::with_capacity(len);
+                    for ch in chunked.iter_chunks() {
+                        let p = ch.clone().execute::<PrimitiveArray>(ctx)?;
+                        buf.extend_from_slice(p.as_slice::<$t>());
+                    }
+                    let validity = if !arr.dtype().is_nullable() {
+                        Validity::NonNullable
+                    } else if mask.all_true() {
+                        Validity::AllValid
+                    } else {
+                        Validity::from(mask.to_bit_buffer())
+                    };
+                    PrimitiveArray::new(buf.freeze(), validity)
+                } else {
+                    arr.clone().execute::<PrimitiveArray>(ctx)?
+                };
+                if mask.all_true() {
+                    return Ok(ExtractedKeys::NonNullPrim(prim));
+                }
+                let slice = prim.as_slice::<$t>();
+                let mut out = Vec::with_capacity(len);
+                for (idx, &val) in slice.iter().enumerate() {
+                    if mask.value(idx) {
+                        out.push(Some(val));
+                    } else {
+                        out.push(None);
+                    }
+                }
+                Ok(ExtractedKeys::Nullable(out))
+            }
+
+            fn extract_keys_from_chunks(
+                chunks: &[ArrayRef],
+                ctx: &mut ExecutionCtx,
+            ) -> VortexResult<ExtractedKeys<Self>> {
+                if chunks.is_empty() {
+                    return Ok(ExtractedKeys::Nullable(Vec::new()));
+                }
+                if chunks.len() == 1 {
+                    return Self::extract_keys_fast(&chunks[0], ctx);
+                }
+                let total_len: usize = chunks.iter().map(ArrayRef::len).sum();
+                let mut buf = BufferMut::<$t>::with_capacity(total_len);
+                let mut all_valid = true;
+                let mut masks = Vec::with_capacity(chunks.len());
+                for ch in chunks {
+                    let m = ch.validity()?.execute_mask(ch.len(), ctx)?;
+                    if !m.all_true() {
+                        all_valid = false;
+                    }
+                    masks.push(m);
+                    let p = ch.clone().execute::<PrimitiveArray>(ctx)?;
+                    buf.extend_from_slice(p.as_slice::<$t>());
+                }
+                if all_valid {
+                    let validity = if chunks[0].dtype().is_nullable() {
+                        Validity::AllValid
+                    } else {
+                        Validity::NonNullable
+                    };
+                    return Ok(ExtractedKeys::NonNullPrim(PrimitiveArray::new(
+                        buf.freeze(),
+                        validity,
+                    )));
+                }
+                let slice = buf.as_slice();
+                let mut out = Vec::with_capacity(total_len);
+                let mut pos = 0usize;
+                for m in masks {
+                    for i in 0..m.len() {
+                        if m.value(i) {
+                            out.push(Some(slice[pos + i]));
+                        } else {
+                            out.push(None);
+                        }
+                    }
+                    pos += m.len();
+                }
+                Ok(ExtractedKeys::Nullable(out))
+            }
+
+            #[inline]
+            fn borrow_prim_slice(prim: &PrimitiveArray) -> Option<&[Self]> {
+                Some(prim.as_slice::<$t>())
             }
         }
     };

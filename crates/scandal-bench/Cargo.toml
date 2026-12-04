@@ -9,7 +9,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-scandal = { workspace = true, features = ["parquet", "vortex", "iceberg"] }
+scandal = { workspace = true, features = ["parquet", "vortex", "iceberg", "orc"] }
 arrow-array = { workspace = true }
 arrow-buffer = { workspace = true }
 arrow-schema = { workspace = true }
@@ -22,6 +22,7 @@ memchr = { workspace = true }
 object_store = { workspace = true, features = ["fs"] }
 parking_lot = { workspace = true }
 roaring = { workspace = true }
+rustc-hash = { workspace = true }
 parquet = { workspace = true, features = ["async", "object_store", "variant_experimental", "arrow_canonical_extension_types"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["time", "fs", "rt-multi-thread", "net", "io-util", "macros", "signal"] }
@@ -51,6 +52,10 @@ harness = false
 
 [[bench]]
 name = "drivers_bench"
+harness = false
+
+[[bench]]
+name = "host_embed_bench"
 harness = false
 
 [[bin]]

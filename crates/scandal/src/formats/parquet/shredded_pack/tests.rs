@@ -1,12 +1,15 @@
 use std::sync::Arc;
 
-use arrow_array::builder::{Int32Builder, ListBuilder};
+use arrow_array::builder::{
+    FixedSizeBinaryBuilder, Int32Builder, Int64Builder, ListBuilder, MapBuilder, StringBuilder,
+};
 use arrow_array::{
-    Array, ArrayRef as ArrowArrayRef, FixedSizeListArray as ArrowFixedSizeListArray, Float32Array,
-    Int32Array, Int64Array, ListArray as ArrowListArray, RecordBatch,
-    StructArray as ArrowStructArray,
+    Array, ArrayRef as ArrowArrayRef, BooleanArray, FixedSizeBinaryArray,
+    FixedSizeListArray as ArrowFixedSizeListArray, Float32Array, Int32Array, Int64Array,
+    ListArray as ArrowListArray, RecordBatch, StructArray as ArrowStructArray,
 };
 use arrow_buffer::{NullBuffer, OffsetBuffer};
+use arrow_schema::extension::Uuid;
 use arrow_schema::{DataType, Field, Fields, Schema};
 use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
@@ -19,7 +22,7 @@ use vortex_array::{IntoArray, VortexSessionExecute};
 use vortex_arrow::ExecuteArrowExt;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-use crate::compile::{AggFloatOrder, AggKind, Blueprint};
+use crate::compile::{AggFloatOrder, AggKind, Blueprint, CompareMode, CompareOp, PredicateExpr};
 use crate::formats::parquet::metadata::pq_err;
 use crate::formats::parquet::{ParquetIoPump, ParquetPlanBuilder, ParquetSession};
 use crate::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
@@ -384,5 +387,374 @@ fn zero_io_parquet_footer_pushdown_count_min_max() -> VortexResult<()> {
             Scalar::from(8_499.0_f64),
         ]
     );
+    Ok(())
+}
+
+#[test]
+fn differential_map_and_fixed_size_binary_flat_and_nested_vs_oracle() -> VortexResult<()> {
+    let n = 800usize;
+    let id_arr = Int32Array::from_iter_values(0..(n as i32));
+    let stripe_arr = Int32Array::from_iter_values((0..n).map(|i| (i % 2) as i32));
+
+    let fb_nonnull = FixedSizeBinaryArray::try_from_iter((0..n).map(|i| {
+        let mut b = [0u8; 16];
+        b[0..8].copy_from_slice(&(i as u64).to_le_bytes());
+        b[8..16].copy_from_slice(&(!(i as u64)).to_be_bytes());
+        b
+    }))
+    .map_err(|e| vortex_err!("{e}"))?;
+
+    let mut fb_null_builder = FixedSizeBinaryBuilder::with_capacity(n, 16);
+    for i in 0..n {
+        if (200..450).contains(&i) || i % 7 == 0 {
+            fb_null_builder.append_null();
+        } else {
+            // Low cardinality (`i % 5`) so RLE_DICTIONARY exercises dictionary-encoded FixedSizeBinary!
+            let tag = ((i % 5) as u8).wrapping_mul(37);
+            fb_null_builder
+                .append_value([tag; 16])
+                .map_err(|e| vortex_err!("{e}"))?;
+        }
+    }
+    let fb_nullable = fb_null_builder.finish();
+
+    let mut uuid_field = Field::new("uuid_ext", DataType::FixedSizeBinary(16), false);
+    uuid_field
+        .try_with_extension_type(Uuid)
+        .map_err(|e| vortex_err!("{e}"))?;
+    let uuid_arr = FixedSizeBinaryArray::try_from_iter((0..n).map(|i| {
+        let mut b = [0x42u8; 16];
+        b[0..4].copy_from_slice(&((i % 4) as u32).to_be_bytes());
+        b
+    }))
+    .map_err(|e| vortex_err!("{e}"))?;
+
+    let mut map_builder = MapBuilder::new(None, StringBuilder::new(), Int64Builder::new());
+    for i in 0..n {
+        if (200..450).contains(&i) || i % 9 == 0 {
+            map_builder.append(false).map_err(|e| vortex_err!("{e}"))?;
+        } else if i % 6 == 0 {
+            // Empty non-null map `{}`
+            map_builder.append(true).map_err(|e| vortex_err!("{e}"))?;
+        } else {
+            let entries = (i % 3) + 1;
+            for k in 0..entries {
+                map_builder
+                    .keys()
+                    .append_value(format!("k_{}_{}", i % 7, k));
+                if (i + k) % 4 == 0 {
+                    map_builder.values().append_null();
+                } else {
+                    map_builder
+                        .values()
+                        .append_value(((i * 10 + k) as i64) * -3);
+                }
+            }
+            map_builder.append(true).map_err(|e| vortex_err!("{e}"))?;
+        }
+    }
+    let map_arr = map_builder.finish();
+    let map_field = Field::new("map_col", map_arr.data_type().clone(), true);
+
+    let mut list_fb_builder = ListBuilder::new(FixedSizeBinaryBuilder::new(16));
+    for i in 0..n {
+        if (200..450).contains(&i) || i % 11 == 0 {
+            list_fb_builder.append(false);
+        } else if i % 5 == 0 {
+            list_fb_builder.append(true);
+        } else {
+            for j in 0..((i % 3) + 1) {
+                if (i + j) % 4 == 0 {
+                    list_fb_builder.values().append_null();
+                } else {
+                    let byte = ((i + j) % 6) as u8;
+                    list_fb_builder
+                        .values()
+                        .append_value([byte; 16])
+                        .map_err(|e| vortex_err!("{e}"))?;
+                }
+            }
+            list_fb_builder.append(true);
+        }
+    }
+    let list_fb_arr = list_fb_builder.finish();
+    let list_fb_field = Field::new("list_fb", list_fb_arr.data_type().clone(), true);
+
+    // Nested Struct containing `FixedSizeBinary(7)?` + `Map<Utf8, Int64?>?`:
+    let mut lbl_b = StringBuilder::with_capacity(n, n * 8);
+    let mut tok7_b = FixedSizeBinaryBuilder::with_capacity(n, 7);
+    let mut inner_map_b = MapBuilder::new(None, StringBuilder::new(), Int64Builder::new());
+    let mut st_valid = Vec::with_capacity(n);
+    for i in 0..n {
+        let is_st_valid = !((200..450).contains(&i) || i % 13 == 0);
+        st_valid.push(is_st_valid);
+        lbl_b.append_value(format!("lbl_{}", i % 5));
+        if !is_st_valid || i % 3 == 0 {
+            tok7_b.append_null();
+        } else {
+            tok7_b
+                .append_value([(i % 9) as u8; 7])
+                .map_err(|e| vortex_err!("{e}"))?;
+        }
+        if !is_st_valid || i % 8 == 0 {
+            inner_map_b.append(false).map_err(|e| vortex_err!("{e}"))?;
+        } else if i % 4 == 0 {
+            inner_map_b.append(true).map_err(|e| vortex_err!("{e}"))?;
+        } else {
+            inner_map_b.keys().append_value(format!("ik_{}", i % 4));
+            if i % 2 == 0 {
+                inner_map_b.values().append_null();
+            } else {
+                inner_map_b.values().append_value(i as i64);
+            }
+            inner_map_b.append(true).map_err(|e| vortex_err!("{e}"))?;
+        }
+    }
+    let lbl_arr: ArrowArrayRef = Arc::new(lbl_b.finish());
+    let tok7_arr: ArrowArrayRef = Arc::new(tok7_b.finish());
+    let inner_map_arr: ArrowArrayRef = Arc::new(inner_map_b.finish());
+    let st_fields = Fields::from(vec![
+        Field::new("label", DataType::Utf8, false),
+        Field::new("token", DataType::FixedSizeBinary(7), true),
+        Field::new("inner_map", inner_map_arr.data_type().clone(), true),
+    ]);
+    let st_arr = ArrowStructArray::try_new(
+        st_fields.clone(),
+        vec![lbl_arr, tok7_arr, inner_map_arr],
+        Some(NullBuffer::from(st_valid)),
+    )
+    .map_err(|e| vortex_err!("{e}"))?;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("stripe", DataType::Int32, false),
+        Field::new("fb_nonnull", DataType::FixedSizeBinary(16), false),
+        Field::new("fb_nullable", DataType::FixedSizeBinary(16), true),
+        uuid_field,
+        map_field,
+        list_fb_field,
+        Field::new("struct_map_fb", DataType::Struct(st_fields), true),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(id_arr),
+            Arc::new(stripe_arr),
+            Arc::new(fb_nonnull),
+            Arc::new(fb_nullable),
+            Arc::new(uuid_arr),
+            Arc::new(map_arr),
+            Arc::new(list_fb_arr),
+            Arc::new(st_arr),
+        ],
+    )
+    .map_err(|e| vortex_err!("{e}"))?;
+
+    for writer_ver in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
+        for dict_enabled in [false, true] {
+            let props = WriterProperties::builder()
+                .set_writer_version(writer_ver)
+                .set_dictionary_enabled(dict_enabled)
+                .set_compression(Compression::SNAPPY)
+                .set_max_row_group_row_count(Some(350))
+                .set_data_page_size_limit(512)
+                .set_statistics_enabled(EnabledStatistics::Page)
+                .build();
+            let mut raw = Vec::new();
+            let mut writer =
+                ArrowWriter::try_new(&mut raw, Arc::clone(&schema), Some(props)).map_err(pq_err)?;
+            writer.write(&batch).map_err(pq_err)?;
+            writer.close().map_err(pq_err)?;
+            let file_bytes = Bytes::from(raw);
+
+            let oracle_batches: Vec<RecordBatch> =
+                ParquetRecordBatchReaderBuilder::try_new(file_bytes.clone())
+                    .map_err(pq_err)?
+                    .build()
+                    .map_err(pq_err)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| vortex_err!("{e}"))?;
+            let full_oracle =
+                arrow_select::concat::concat_batches(&oracle_batches[0].schema(), &oracle_batches)
+                    .map_err(|e| vortex_err!("{e}"))?;
+
+            // 1. Verify `ParquetSession::new()` preserves `arrow.uuid` (`vortex.uuid`) on col 4!
+            {
+                let bp = Arc::new(Blueprint::compile(
+                    None,
+                    ColMask::all(),
+                    Vec::new(),
+                    RowSpace::Dense,
+                ));
+                let (vx_batches, _, _) = scan_parquet_bytes(&file_bytes, true, bp)?;
+                let pq_session = ParquetSession::new();
+                let mut ctx = pq_session.create_execution_ctx();
+                let mut arrow_rbs = Vec::with_capacity(vx_batches.len());
+                for b in vx_batches {
+                    let arr = b.execute_arrow(None, &mut ctx)?;
+                    let st = arr
+                        .as_any()
+                        .downcast_ref::<ArrowStructArray>()
+                        .ok_or_else(|| vortex_err!("Expected StructArray"))?;
+                    // Col 4 (`uuid_ext`) must export with `arrow.uuid` metadata intact!
+                    assert_eq!(
+                        st.fields()[4].extension_type_name(),
+                        Some("arrow.uuid"),
+                        "ParquetSession must preserve arrow.uuid extension alongside plain FixedSizeBinary"
+                    );
+                    arrow_rbs.push(RecordBatch::from(st.clone()));
+                }
+                let got = arrow_select::concat::concat_batches(&arrow_rbs[0].schema(), &arrow_rbs)
+                    .map_err(|e| vortex_err!("{e}"))?;
+                for c in 0..got.num_columns() {
+                    let casted = arrow_cast::cast(got.column(c), full_oracle.column(c).data_type())
+                        .map_err(|e| vortex_err!("col {c} cast: {e}"))?;
+                    assert_eq!(casted.as_ref(), full_oracle.column(c).as_ref());
+                }
+            }
+
+            // 2. Verify bare `VortexSession::empty()` + `execute_arrow(None)` + `arrow_cast::cast`
+            //    (exact `prop_parquet_dremel.rs` contract!) across 0%, 50%, 100%, and stripe==1!
+            let cases: Vec<(&str, Option<PredicateExpr>, Option<BooleanArray>)> = vec![
+                ("100%", None, None),
+                (
+                    "0%",
+                    Some(PredicateExpr::Compare {
+                        col: FieldId(0),
+                        op: CompareOp::Lt,
+                        lit: Scalar::from(0i32),
+                        mode: CompareMode::TotalOrder,
+                    }),
+                    Some(BooleanArray::from(vec![false; n])),
+                ),
+                (
+                    "50%",
+                    Some(PredicateExpr::Compare {
+                        col: FieldId(0),
+                        op: CompareOp::Lt,
+                        lit: Scalar::from(400i32),
+                        mode: CompareMode::TotalOrder,
+                    }),
+                    Some(BooleanArray::from(
+                        (0..n).map(|i| i < 400).collect::<Vec<_>>(),
+                    )),
+                ),
+                (
+                    "stripe",
+                    Some(PredicateExpr::Compare {
+                        col: FieldId(1),
+                        op: CompareOp::Eq,
+                        lit: Scalar::from(1i32),
+                        mode: CompareMode::TotalOrder,
+                    }),
+                    Some(BooleanArray::from(
+                        (0..n).map(|i| i % 2 == 1).collect::<Vec<_>>(),
+                    )),
+                ),
+            ];
+
+            for with_idx in [false, true] {
+                for (label, pred, mask_opt) in &cases {
+                    let file_len = u64::try_from(file_bytes.len()).unwrap_or(0);
+                    let meta = if with_idx {
+                        parse_meta_with_index(&file_bytes)?
+                    } else {
+                        let mut dec = ParquetMetaDataPushDecoder::try_new(file_len)
+                            .map_err(pq_err)?
+                            .with_page_index_policy(PageIndexPolicy::Skip);
+                        dec.push_range(0..file_len, file_bytes.clone())
+                            .map_err(pq_err)?;
+                        let parquet::DecodeResult::Data(m) = dec.try_decode().map_err(pq_err)?
+                        else {
+                            vortex_bail!("Expected metadata");
+                        };
+                        Arc::new(m)
+                    };
+
+                    let empty_session = vortex_session::VortexSession::empty();
+                    let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+                    let obj_id = scheduler.register(ObjectSpec::new(
+                        ObjectIdentity::unique("pq-map-fsb"),
+                        16,
+                        None,
+                        Some(file_len),
+                    ));
+                    let plan = ParquetPlanBuilder::new(empty_session, obj_id)
+                        .with_file_len(file_len)
+                        .with_target_morsel_rows(Some(64))
+                        .build(meta)?;
+                    let bp = Arc::new(Blueprint::compile(
+                        pred.as_ref(),
+                        ColMask::all(),
+                        Vec::new(),
+                        RowSpace::Dense,
+                    ));
+                    let scan = Scan::open_with_scheduler(
+                        plan,
+                        bp,
+                        Arc::clone(&scheduler),
+                        OrderMode::RowOrdered,
+                    );
+                    let mut worker = scan.worker();
+                    let mut rbs = Vec::new();
+                    for step in 0..1024 {
+                        match worker.step(step * 100)? {
+                            Progress::Batch(arr) => {
+                                let mut ctx = vortex_array::ExecutionCtx::new(
+                                    vortex_session::VortexSession::empty(),
+                                );
+                                let arrow = arr.execute_arrow(None, &mut ctx)?;
+                                let st = arrow
+                                    .as_any()
+                                    .downcast_ref::<ArrowStructArray>()
+                                    .ok_or_else(|| vortex_err!("Expected StructArray"))?;
+                                rbs.push(RecordBatch::from(st.clone()));
+                            }
+                            Progress::Done => break,
+                            Progress::Blocked(_) | Progress::Yield => {
+                                let _ = ParquetIoPump::pump_in_memory(&scheduler, &file_bytes);
+                            }
+                        }
+                    }
+                    let actual_opt = if rbs.is_empty() {
+                        None
+                    } else {
+                        Some(
+                            arrow_select::concat::concat_batches(&rbs[0].schema(), &rbs)
+                                .map_err(|e| vortex_err!("{e}"))?,
+                        )
+                    };
+                    let expected_opt = match mask_opt {
+                        None => Some(full_oracle.clone()),
+                        Some(m) => {
+                            let f = arrow_select::filter::filter_record_batch(&full_oracle, m)
+                                .map_err(|e| vortex_err!("{e}"))?;
+                            if f.num_rows() == 0 { None } else { Some(f) }
+                        }
+                    };
+                    assert_eq!(
+                        actual_opt.as_ref().map(RecordBatch::num_rows),
+                        expected_opt.as_ref().map(RecordBatch::num_rows),
+                        "row count mismatch ({writer_ver:?}, dict={dict_enabled}, idx={with_idx}, sel={label})"
+                    );
+                    if let (Some(a), Some(e)) = (actual_opt, expected_opt) {
+                        for c in 0..a.num_columns() {
+                            let ac = arrow_cast::cast(a.column(c), e.column(c).data_type())
+                                .map_err(|err| {
+                                    vortex_err!(
+                                        "col {c} cast failed ({writer_ver:?}, dict={dict_enabled}, idx={with_idx}, sel={label}): {err}"
+                                    )
+                                })?;
+                            assert_eq!(
+                                ac.as_ref(),
+                                e.column(c).as_ref(),
+                                "col {c} mismatch ({writer_ver:?}, dict={dict_enabled}, idx={with_idx}, sel={label})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
     Ok(())
 }

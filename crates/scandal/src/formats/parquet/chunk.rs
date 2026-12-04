@@ -27,7 +27,6 @@ use rustc_hash::FxHashMap;
 use vortex_array::ArrayRef;
 use vortex_array::arrays::{Primitive, VarBinView};
 use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
-use vortex_arrow::ArrowSessionExt;
 use vortex_buffer::{Alignment, Buffer, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
@@ -39,7 +38,7 @@ use crate::plan::{
     SeekGranularity, ShareId,
 };
 
-use super::metadata::{ParquetRangeSlicer, ParquetSchemaMap, pq_err};
+use super::metadata::{ParquetRangeSlicer, ParquetSchemaMap, arrow_field_to_vortex_dtype, pq_err};
 use super::pages::decompress::{DecompressedPageCache, FastPageDecompressor};
 use super::pages::{
     DecodedDictValues, DefLevelSplitter, HybridRleDecoder, PageRangePlanner, PageStream,
@@ -938,10 +937,7 @@ impl ParquetRowGroupFieldTable {
             DType::Struct(sf, _) => sf
                 .field_by_index(root_idx)
                 .ok_or_else(|| vortex_err!("Missing Vortex struct field {root_idx}"))?,
-            _ => self
-                .session
-                .arrow()
-                .from_arrow_field(arrow_field.as_ref())?,
+            _ => arrow_field_to_vortex_dtype(arrow_field.as_ref(), &self.session)?,
         };
 
         let parquet_schema = self.metadata.file_metadata().schema_descr();
@@ -957,10 +953,16 @@ impl ParquetRowGroupFieldTable {
                     PageRangePlanner::validate_chunk_bounds(col_meta, self.file_len)?;
                 let page_locations = self.sound_page_locations(leaf_idx, &chunk_bounds);
 
-                // Gate `Plan::Dict` strictly on `R18` (and bypass `Plan::Dict` for `sorted_key_col`
-                // so `ParquetColumnChunk::probe_sorted` probes `RLE_DICTIONARY` pages via `CompressedProbe`!).
+                // Gate `Plan::Dict` strictly on `R18` (bypassing `Plan::Dict` for `sorted_key_col`
+                // so `ParquetColumnChunk::probe_sorted` probes `RLE_DICTIONARY` pages via
+                // `CompressedProbe`, and for plain `FIXED_LEN_BYTE_ARRAY` `DType::Binary` so Arrow
+                // export consistently emits `VarBinArray` -> `DataType::Binary`!).
+                let is_plain_fixed_binary = col_descr.physical_type()
+                    == PhysicalType::FIXED_LEN_BYTE_ARRAY
+                    && matches!(field_dtype, DType::Binary(_));
                 if self.sorted_key_col != Some(field_id)
                     && !matches!(field_dtype, DType::Extension(_))
+                    && !is_plain_fixed_binary
                     && is_all_dictionary_encoded(col_meta)
                     && self.rg_rows > 0
                     && col_meta.statistics().and_then(|s| s.null_count_opt()) != Some(self.rg_rows)

@@ -11,12 +11,12 @@ use arrow_schema::{DataType, Field};
 use parquet::basic::{ConvertedType, LogicalType, Repetition, Type as PhysicalType};
 use parquet::schema::types::{SchemaDescriptor, Type as ParquetType};
 use vortex_array::dtype::{
-    DType, DecimalDType, FieldName, FieldNames, Nullability, PType, StructFields,
+    DType, DecimalDType, FieldName, FieldNames, MapDType, Nullability, PType, StructFields,
 };
-use vortex_arrow::ArrowSessionExt;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
 
+use super::super::metadata::arrow_field_to_vortex_dtype;
 use crate::plan::FieldId;
 
 /// Physical Parquet leaf column descriptor inside a nested `DremelNode` tree.
@@ -26,6 +26,7 @@ pub(crate) struct LeafSpec {
     pub max_def: u16,
     pub max_rep: u16,
     pub dtype: DType,
+    pub fixed_binary_len: Option<usize>,
 }
 
 /// Precompiled Dremel topology node mapping Parquet group/primitive types directly to Vortex `DType`s.
@@ -43,6 +44,14 @@ pub(crate) enum DremelNode {
         outer_def: u16,
         item_def: u16,
         item_rep: u16,
+        elem: Box<Self>,
+        nullable: bool,
+    },
+    Map {
+        outer_def: u16,
+        item_def: u16,
+        item_rep: u16,
+        map_dtype: MapDType,
         elem: Box<Self>,
         nullable: bool,
     },
@@ -106,7 +115,9 @@ impl DremelNode {
         match self {
             Self::Leaf(spec) => Some(spec),
             Self::Struct { fields, .. } => fields.iter().find_map(Self::first_leaf),
-            Self::List { elem, .. } | Self::FixedSizeList { elem, .. } => elem.first_leaf(),
+            Self::List { elem, .. } | Self::Map { elem, .. } | Self::FixedSizeList { elem, .. } => {
+                elem.first_leaf()
+            }
             Self::Variant { metadata, .. } => metadata.first_leaf(),
         }
     }
@@ -120,7 +131,9 @@ impl DremelNode {
                     f.collect_leaves(out);
                 }
             }
-            Self::List { elem, .. } | Self::FixedSizeList { elem, .. } => elem.collect_leaves(out),
+            Self::List { elem, .. } | Self::Map { elem, .. } | Self::FixedSizeList { elem, .. } => {
+                elem.collect_leaves(out);
+            }
             Self::Variant {
                 metadata,
                 value,
@@ -244,6 +257,40 @@ impl DremelNode {
                 parquet_schema,
                 session,
             ),
+            DType::Map(map_dtype, nullability) => {
+                let entries_dt = map_dtype.entries_dtype();
+                let list_node = Self::build_list_node(
+                    pq_type,
+                    arrow_field,
+                    &entries_dt,
+                    nullability.is_nullable(),
+                    None,
+                    cur_def,
+                    cur_rep,
+                    rep,
+                    leaf_cursor,
+                    parquet_schema,
+                    session,
+                )?;
+                let Self::List {
+                    outer_def,
+                    item_def,
+                    item_rep,
+                    elem,
+                    nullable,
+                } = list_node
+                else {
+                    vortex_bail!("Expected List DremelNode for Map entries");
+                };
+                Ok(Self::Map {
+                    outer_def,
+                    item_def,
+                    item_rep,
+                    map_dtype: map_dtype.clone(),
+                    elem,
+                    nullable,
+                })
+            }
             DType::FixedSizeList(elem_dt, list_size, nullability) => Self::build_list_node(
                 pq_type,
                 arrow_field,
@@ -370,7 +417,7 @@ impl DremelNode {
                         }
                         "typed_value" => {
                             let tv_dt = match child_af {
-                                Some(af) => session.arrow().from_arrow_field(af)?,
+                                Some(af) => arrow_field_to_vortex_dtype(af, session)?,
                                 None => infer_vortex_dtype_from_parquet(pq_child.as_ref())?,
                             };
                             typed_value_node = Some(Box::new(Self::build_node(
@@ -429,11 +476,23 @@ impl DremelNode {
                     "Dremel level mismatch at leaf {leaf_idx} ({}): computed (def={expected_def}, rep={cur_rep}) vs Parquet (def={max_def}, rep={max_rep})",
                     descr.path()
                 );
+                let fixed_binary_len = if descr.physical_type()
+                    == PhysicalType::FIXED_LEN_BYTE_ARRAY
+                    && matches!(dtype, DType::Binary(_))
+                {
+                    Some(
+                        usize::try_from(descr.type_length())
+                            .map_err(|e| vortex_err!("Invalid FIXED_LEN_BYTE_ARRAY length: {e}"))?,
+                    )
+                } else {
+                    None
+                };
                 Ok(Self::Leaf(LeafSpec {
                     leaf_idx,
                     max_def,
                     max_rep,
                     dtype: dtype.clone(),
+                    fixed_binary_len,
                 }))
             }
         }

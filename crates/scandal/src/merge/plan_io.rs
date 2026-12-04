@@ -1,14 +1,12 @@
-//! Sans-IO `Plan` read collection, masked column decoding, and Vortex `ZonedLayout` metadata preparation.
+//! Sans-IO `Plan` read collection, leaf-chunk column decoding, and Vortex `ZonedLayout` metadata preparation.
 
 use std::ops::Range;
 use std::sync::Arc;
 
-use vortex_array::arrays::bool::BoolArrayExt;
-use vortex_array::arrays::struct_::StructArrayExt;
-use vortex_array::arrays::{BoolArray, ChunkedArray, DictArray, StructArray};
+use vortex_array::arrays::{BoolArray, ChunkedArray, DictArray};
 #[cfg(feature = "vortex")]
 use vortex_array::dtype::FieldPath;
-use vortex_array::dtype::{DType, FieldNames, Nullability};
+use vortex_array::dtype::{DType, Nullability};
 #[cfg(feature = "vortex")]
 use vortex_array::scalar::PValue;
 #[cfg(feature = "vortex")]
@@ -28,13 +26,11 @@ use crate::io::{
 };
 use crate::kernel::ZoneKeySpan;
 use crate::morsel::{CanonicalSlots, ColumnCache};
-#[cfg(feature = "vortex")]
-use crate::plan::FieldId;
-use crate::plan::{ColMask, EvalCx, IoRequest, Plan, ReadBuffers, RowSet};
+use crate::plan::{ColMask, EvalCx, FieldId, IoRequest, Plan, ReadBuffers, RowSet};
 #[cfg(feature = "vortex")]
 use crate::semi_join::vortex_zones::VortexZoneMetaFetch;
 
-/// `Plan` inspection, `IoRequest` collection, and winning-row masked decoding for `Merge`.
+/// `Plan` inspection, `IoRequest` collection, and direct leaf-chunk decoding for `Merge`.
 pub(crate) struct MergePlanIo;
 
 impl MergePlanIo {
@@ -53,12 +49,19 @@ impl MergePlanIo {
         if offset == 0 {
             return rows.clone();
         }
-        let runs: Vec<Range<u64>> = rows
-            .to_runs_vec()
-            .into_iter()
-            .map(|r| (r.start - offset)..(r.end - offset))
-            .collect();
-        RowSet::from_sorted_disjoint_runs(runs)
+        match rows {
+            RowSet::Empty => RowSet::Empty,
+            RowSet::Range(r) => RowSet::from_range((r.start - offset)..(r.end - offset)),
+            RowSet::Bitmap { base, mask } => RowSet::from_mask(base - offset, mask.clone()),
+            _ => {
+                let runs: Vec<Range<u64>> = rows
+                    .to_runs_vec()
+                    .into_iter()
+                    .map(|r| (r.start - offset)..(r.end - offset))
+                    .collect();
+                RowSet::from_sorted_disjoint_runs(runs)
+            }
+        }
     }
 
     pub(crate) fn build_run_zones<K: Clone>(
@@ -119,9 +122,9 @@ impl MergePlanIo {
         include_struct_validity: bool,
         out: &mut Vec<IoRequest>,
     ) -> VortexResult<()> {
-        if rows.is_empty() {
+        let Some(bounds) = rows.bounds() else {
             return Ok(());
-        }
+        };
         match plan {
             Plan::Leaf(leaf) => leaf.reads(rows, out),
             Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => {
@@ -144,18 +147,23 @@ impl MergePlanIo {
             Plan::Concat { children, .. } => {
                 let mut offset = 0u64;
                 for child in children {
+                    if offset >= bounds.end {
+                        break;
+                    }
                     let c_len = child.row_count();
                     let end = offset.saturating_add(c_len);
-                    let local = rows.intersect(&RowSet::from_range(offset..end));
-                    if !local.is_empty() {
-                        let shifted = Self::shift_row_set_left(&local, offset);
-                        Self::collect_plan_reads(
-                            child,
-                            &shifted,
-                            cols,
-                            include_struct_validity,
-                            out,
-                        )?;
+                    if end > bounds.start {
+                        let local = rows.intersect(&RowSet::from_range(offset..end));
+                        if !local.is_empty() {
+                            let shifted = Self::shift_row_set_left(&local, offset);
+                            Self::collect_plan_reads(
+                                child,
+                                &shifted,
+                                cols,
+                                include_struct_validity,
+                                out,
+                            )?;
+                        }
                     }
                     offset = end;
                 }
@@ -165,31 +173,223 @@ impl MergePlanIo {
         Ok(())
     }
 
-    #[expect(clippy::too_many_arguments)]
-    pub(crate) fn decode_single_col_or_leaf(
+    /// Decodes leaf chunks for a list of projected columns `proj_fids` directly into `out_cols`
+    /// (`out_cols[i]` = chunks for `proj_fids[i]`), completely skipping intermediate `StructArray`
+    /// and `ChunkedArray` construction and `swizzle_struct` transpositions!
+    pub(crate) fn decode_projected_col_chunks(
         plan: &Plan,
         rows: &RowSet,
+        proj_fids: &[FieldId],
         col_mask: &ColMask,
         bufs: &ReadBuffers,
         canonical_slots: &CanonicalSlots,
         col_cache: &mut ColumnCache,
-        exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
-        let arr = Self::decode_plan_masked(
-            plan,
-            rows,
-            col_mask,
-            false,
-            bufs,
-            canonical_slots,
-            col_cache,
-            exec_ctx,
-        )?;
-        if Self::plan_dtype(plan).is_some_and(DType::is_struct) {
-            let st = arr.execute::<StructArray>(exec_ctx)?;
-            Ok(st.unmasked_field(0).clone())
-        } else {
-            Ok(arr)
+        out_cols: &mut [Vec<ArrayRef>],
+    ) -> VortexResult<()> {
+        let Some(bounds) = rows.bounds() else {
+            return Ok(());
+        };
+        match plan {
+            Plan::Leaf(leaf) => {
+                let mut cx = EvalCx::new(canonical_slots, col_cache);
+                let arr = leaf.decode(rows, bufs, &mut cx)?;
+                if let Some(slot) = out_cols.first_mut() {
+                    slot.push(arr);
+                }
+                Ok(())
+            }
+            Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => {
+                Self::decode_projected_col_chunks(
+                    data,
+                    rows,
+                    proj_fids,
+                    col_mask,
+                    bufs,
+                    canonical_slots,
+                    col_cache,
+                    out_cols,
+                )
+            }
+            Plan::Struct { fields, .. } => {
+                let projected = fields.fields(col_mask)?;
+                for (id, child) in projected {
+                    if let Some(pos) = proj_fids.iter().position(|&f| f == id) {
+                        Self::decode_scalar_col_chunks(
+                            &child,
+                            rows,
+                            bufs,
+                            canonical_slots,
+                            col_cache,
+                            &mut out_cols[pos],
+                        )?;
+                    }
+                }
+                Ok(())
+            }
+            Plan::Dict { codes, values, .. } => {
+                let mut code_chunks = Vec::new();
+                Self::decode_scalar_col_chunks(
+                    codes,
+                    rows,
+                    bufs,
+                    canonical_slots,
+                    col_cache,
+                    &mut code_chunks,
+                )?;
+                let val_rows = RowSet::from_range(0..values.row_count());
+                let mut val_chunks = Vec::new();
+                Self::decode_scalar_col_chunks(
+                    values,
+                    &val_rows,
+                    bufs,
+                    canonical_slots,
+                    col_cache,
+                    &mut val_chunks,
+                )?;
+                if !code_chunks.is_empty() && !val_chunks.is_empty() {
+                    let c_arr = if code_chunks.len() == 1 {
+                        code_chunks.remove(0)
+                    } else {
+                        let dt = code_chunks[0].dtype().clone();
+                        ChunkedArray::try_new(code_chunks, dt)?.into_array()
+                    };
+                    let v_arr = if val_chunks.len() == 1 {
+                        val_chunks.remove(0)
+                    } else {
+                        let dt = val_chunks[0].dtype().clone();
+                        ChunkedArray::try_new(val_chunks, dt)?.into_array()
+                    };
+                    if let Some(slot) = out_cols.first_mut() {
+                        slot.push(DictArray::try_new(c_arr, v_arr)?.into_array());
+                    }
+                }
+                Ok(())
+            }
+            Plan::Concat { children, .. } => {
+                let mut offset = 0u64;
+                for child in children {
+                    if offset >= bounds.end {
+                        break;
+                    }
+                    let c_len = child.row_count();
+                    let end = offset.saturating_add(c_len);
+                    if end > bounds.start {
+                        let local = rows.intersect(&RowSet::from_range(offset..end));
+                        if !local.is_empty() {
+                            let shifted = Self::shift_row_set_left(&local, offset);
+                            Self::decode_projected_col_chunks(
+                                child,
+                                &shifted,
+                                proj_fids,
+                                col_mask,
+                                bufs,
+                                canonical_slots,
+                                col_cache,
+                                out_cols,
+                            )?;
+                        }
+                    }
+                    offset = end;
+                }
+                Ok(())
+            }
+            _ => {
+                vortex_bail!("Unsupported Plan variant in MergePlanIo::decode_projected_col_chunks")
+            }
+        }
+    }
+
+    pub(crate) fn decode_scalar_col_chunks(
+        plan: &Plan,
+        rows: &RowSet,
+        bufs: &ReadBuffers,
+        canonical_slots: &CanonicalSlots,
+        col_cache: &mut ColumnCache,
+        out_chunks: &mut Vec<ArrayRef>,
+    ) -> VortexResult<()> {
+        let Some(bounds) = rows.bounds() else {
+            return Ok(());
+        };
+        match plan {
+            Plan::Leaf(leaf) => {
+                let mut cx = EvalCx::new(canonical_slots, col_cache);
+                out_chunks.push(leaf.decode(rows, bufs, &mut cx)?);
+                Ok(())
+            }
+            Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => {
+                Self::decode_scalar_col_chunks(
+                    data,
+                    rows,
+                    bufs,
+                    canonical_slots,
+                    col_cache,
+                    out_chunks,
+                )
+            }
+            Plan::Dict { codes, values, .. } => {
+                let mut code_chunks = Vec::new();
+                Self::decode_scalar_col_chunks(
+                    codes,
+                    rows,
+                    bufs,
+                    canonical_slots,
+                    col_cache,
+                    &mut code_chunks,
+                )?;
+                let val_rows = RowSet::from_range(0..values.row_count());
+                let mut val_chunks = Vec::new();
+                Self::decode_scalar_col_chunks(
+                    values,
+                    &val_rows,
+                    bufs,
+                    canonical_slots,
+                    col_cache,
+                    &mut val_chunks,
+                )?;
+                if !code_chunks.is_empty() && !val_chunks.is_empty() {
+                    let c_arr = if code_chunks.len() == 1 {
+                        code_chunks.remove(0)
+                    } else {
+                        let dt = code_chunks[0].dtype().clone();
+                        ChunkedArray::try_new(code_chunks, dt)?.into_array()
+                    };
+                    let v_arr = if val_chunks.len() == 1 {
+                        val_chunks.remove(0)
+                    } else {
+                        let dt = val_chunks[0].dtype().clone();
+                        ChunkedArray::try_new(val_chunks, dt)?.into_array()
+                    };
+                    out_chunks.push(DictArray::try_new(c_arr, v_arr)?.into_array());
+                }
+                Ok(())
+            }
+            Plan::Concat { children, .. } => {
+                let mut offset = 0u64;
+                for child in children {
+                    if offset >= bounds.end {
+                        break;
+                    }
+                    let c_len = child.row_count();
+                    let end = offset.saturating_add(c_len);
+                    if end > bounds.start {
+                        let local = rows.intersect(&RowSet::from_range(offset..end));
+                        if !local.is_empty() {
+                            let shifted = Self::shift_row_set_left(&local, offset);
+                            Self::decode_scalar_col_chunks(
+                                child,
+                                &shifted,
+                                bufs,
+                                canonical_slots,
+                                col_cache,
+                                out_chunks,
+                            )?;
+                        }
+                    }
+                    offset = end;
+                }
+                Ok(())
+            }
+            _ => vortex_bail!("Unsupported Plan variant in MergePlanIo::decode_scalar_col_chunks"),
         }
     }
 
@@ -201,6 +401,9 @@ impl MergePlanIo {
         col_cache: &mut ColumnCache,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<BoolArray>> {
+        let Some(bounds) = rows.bounds() else {
+            return Ok(None);
+        };
         match plan {
             Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => {
                 Self::decode_struct_validity(data, rows, bufs, canonical_slots, col_cache, exec_ctx)
@@ -209,16 +412,24 @@ impl MergePlanIo {
                 let Some(val_plan) = fields.validity()? else {
                     return Ok(None);
                 };
-                let arr = Self::decode_plan_masked(
+                let mut chunks = Vec::new();
+                Self::decode_scalar_col_chunks(
                     &val_plan,
                     rows,
-                    &ColMask::all(),
-                    false,
                     bufs,
                     canonical_slots,
                     col_cache,
-                    exec_ctx,
+                    &mut chunks,
                 )?;
+                if chunks.is_empty() {
+                    return Ok(None);
+                }
+                let arr = if chunks.len() == 1 {
+                    chunks.remove(0)
+                } else {
+                    let dt = chunks[0].dtype().clone();
+                    ChunkedArray::try_new(chunks, dt)?.into_array()
+                };
                 Ok(Some(arr.execute::<BoolArray>(exec_ctx)?))
             }
             Plan::Concat { children, .. } => {
@@ -226,27 +437,32 @@ impl MergePlanIo {
                 let mut offset = 0u64;
                 let mut saw_validity = false;
                 for child in children {
+                    if offset >= bounds.end {
+                        break;
+                    }
                     let c_len = child.row_count();
                     let end = offset.saturating_add(c_len);
-                    let local = rows.intersect(&RowSet::from_range(offset..end));
-                    if !local.is_empty() {
-                        let shifted = Self::shift_row_set_left(&local, offset);
-                        if let Some(b) = Self::decode_struct_validity(
-                            child,
-                            &shifted,
-                            bufs,
-                            canonical_slots,
-                            col_cache,
-                            exec_ctx,
-                        )? {
-                            saw_validity = true;
-                            parts.push(b.into_array());
-                        } else {
-                            let n = usize::try_from(shifted.len()).unwrap_or(0);
-                            parts.push(
-                                BoolArray::new(BitBuffer::new_set(n), Validity::NonNullable)
-                                    .into_array(),
-                            );
+                    if end > bounds.start {
+                        let local = rows.intersect(&RowSet::from_range(offset..end));
+                        if !local.is_empty() {
+                            let shifted = Self::shift_row_set_left(&local, offset);
+                            if let Some(b) = Self::decode_struct_validity(
+                                child,
+                                &shifted,
+                                bufs,
+                                canonical_slots,
+                                col_cache,
+                                exec_ctx,
+                            )? {
+                                saw_validity = true;
+                                parts.push(b.into_array());
+                            } else {
+                                let n = usize::try_from(shifted.len()).unwrap_or(0);
+                                parts.push(
+                                    BoolArray::new(BitBuffer::new_set(n), Validity::NonNullable)
+                                        .into_array(),
+                                );
+                            }
                         }
                     }
                     offset = end;
@@ -263,150 +479,6 @@ impl MergePlanIo {
                 Ok(Some(combined.execute::<BoolArray>(exec_ctx)?))
             }
             _ => Ok(None),
-        }
-    }
-
-    #[expect(clippy::too_many_arguments)]
-    pub(crate) fn decode_plan_masked(
-        plan: &Plan,
-        rows: &RowSet,
-        cols: &ColMask,
-        include_struct_validity: bool,
-        bufs: &ReadBuffers,
-        canonical_slots: &CanonicalSlots,
-        col_cache: &mut ColumnCache,
-        exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
-        match plan {
-            Plan::Leaf(leaf) => {
-                let mut cx = EvalCx::new(canonical_slots, col_cache);
-                leaf.decode(rows, bufs, &mut cx)
-            }
-            Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => Self::decode_plan_masked(
-                data,
-                rows,
-                cols,
-                include_struct_validity,
-                bufs,
-                canonical_slots,
-                col_cache,
-                exec_ctx,
-            ),
-            Plan::Struct { fields, .. } => {
-                let projected = fields.fields(cols)?;
-                let mut names = Vec::with_capacity(projected.len());
-                let mut out_cols = Vec::with_capacity(projected.len());
-                let sf_opt = fields.dtype().as_struct_fields_opt();
-                let all = ColMask::all();
-                for (id, child) in projected {
-                    let name = sf_opt
-                        .and_then(|sf| sf.field_name(id.0).cloned())
-                        .unwrap_or_else(|| format!("c_{}", id.0).into());
-                    names.push(name);
-                    out_cols.push(Self::decode_plan_masked(
-                        &child,
-                        rows,
-                        &all,
-                        true,
-                        bufs,
-                        canonical_slots,
-                        col_cache,
-                        exec_ctx,
-                    )?);
-                }
-                let len = out_cols
-                    .first()
-                    .map_or_else(|| usize::try_from(rows.len()).unwrap_or(0), ArrayRef::len);
-                let validity =
-                    if include_struct_validity && let Some(val_plan) = fields.validity()? {
-                        let val_arr = Self::decode_plan_masked(
-                            &val_plan,
-                            rows,
-                            &all,
-                            false,
-                            bufs,
-                            canonical_slots,
-                            col_cache,
-                            exec_ctx,
-                        )?;
-                        let bool_arr = val_arr.execute::<BoolArray>(exec_ctx)?;
-                        Validity::from(bool_arr.to_bit_buffer())
-                    } else if include_struct_validity && fields.dtype().is_nullable() {
-                        Validity::AllValid
-                    } else {
-                        Validity::NonNullable
-                    };
-                let field_names: FieldNames = names.into_iter().collect();
-                Ok(StructArray::try_new(field_names, out_cols, len, validity)?.into_array())
-            }
-            Plan::Dict { codes, values, .. } => {
-                let codes_arr = Self::decode_plan_masked(
-                    codes,
-                    rows,
-                    cols,
-                    include_struct_validity,
-                    bufs,
-                    canonical_slots,
-                    col_cache,
-                    exec_ctx,
-                )?;
-                let val_rows = RowSet::from_range(0..values.row_count());
-                let vals_arr = Self::decode_plan_masked(
-                    values,
-                    &val_rows,
-                    cols,
-                    include_struct_validity,
-                    bufs,
-                    canonical_slots,
-                    col_cache,
-                    exec_ctx,
-                )?;
-                Ok(DictArray::try_new(codes_arr, vals_arr)?.into_array())
-            }
-            Plan::Concat { children, .. } => {
-                if children.len() == 1 {
-                    return Self::decode_plan_masked(
-                        &children[0],
-                        rows,
-                        cols,
-                        include_struct_validity,
-                        bufs,
-                        canonical_slots,
-                        col_cache,
-                        exec_ctx,
-                    );
-                }
-                let mut chunks = Vec::new();
-                let mut offset = 0u64;
-                for child in children {
-                    let c_len = child.row_count();
-                    let end = offset.saturating_add(c_len);
-                    let local = rows.intersect(&RowSet::from_range(offset..end));
-                    if !local.is_empty() {
-                        let shifted = Self::shift_row_set_left(&local, offset);
-                        chunks.push(Self::decode_plan_masked(
-                            child,
-                            &shifted,
-                            cols,
-                            include_struct_validity,
-                            bufs,
-                            canonical_slots,
-                            col_cache,
-                            exec_ctx,
-                        )?);
-                    }
-                    offset = end;
-                }
-                if chunks.is_empty() {
-                    vortex_bail!("Empty Merge Concat slice");
-                }
-                if chunks.len() == 1 {
-                    return Ok(chunks.remove(0));
-                }
-                let chunk_dt = chunks[0].dtype().clone();
-                Ok(ChunkedArray::try_new(chunks, chunk_dt)?.into_array())
-            }
-            _ => vortex_bail!("Unsupported Plan variant in MergePlanIo::decode_plan_masked"),
         }
     }
 

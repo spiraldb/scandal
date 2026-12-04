@@ -8,8 +8,9 @@
 use std::sync::Arc;
 
 use arrow_array::{
-    Array, BinaryArray, BooleanArray, FixedSizeListArray, Float32Array, Float64Array, Int32Array,
-    Int64Array, ListArray, RecordBatch, StringArray, StructArray,
+    Array, BinaryArray, BooleanArray, FixedSizeBinaryArray, FixedSizeListArray, Float32Array,
+    Float64Array, Int32Array, Int64Array, ListArray, MapArray, RecordBatch, StringArray,
+    StructArray,
 };
 use arrow_buffer::{BooleanBuffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow_schema::{DataType, Field, Fields, Schema};
@@ -241,6 +242,13 @@ fn build_flat_batch(rng: &mut Rng, n: usize) -> RecordBatch {
             }
         })
         .collect();
+    let fsb_vals: Vec<[u8; 16]> = (0..n)
+        .map(|i| {
+            let mut b = [0u8; 16];
+            b[0..8].copy_from_slice(&(i as u64).to_le_bytes());
+            b
+        })
+        .collect();
 
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int32, false),
@@ -251,6 +259,7 @@ fn build_flat_batch(rng: &mut Rng, n: usize) -> RecordBatch {
         Field::new("bool_col", DataType::Boolean, true),
         Field::new("utf8_col", DataType::Utf8, true),
         Field::new("bin_col", DataType::Binary, false),
+        Field::new("fsb_col", DataType::FixedSizeBinary(16), false),
     ]));
     RecordBatch::try_new(
         schema,
@@ -263,6 +272,10 @@ fn build_flat_batch(rng: &mut Rng, n: usize) -> RecordBatch {
             Arc::new(BooleanArray::from(bool_vals)),
             Arc::new(StringArray::from(utf8_vals)),
             Arc::new(BinaryArray::from(bin_vals)),
+            Arc::new(
+                FixedSizeBinaryArray::try_from_iter(fsb_vals.iter().map(|b| b.as_slice()))
+                    .expect("fsb"),
+            ),
         ],
     )
     .expect("flat batch")
@@ -511,6 +524,49 @@ fn differential_nested_dremel_lists_structs_maps_and_fsl() {
         None,
     );
 
+    // 6. Map<Utf8, Int64?> with empty maps, null maps, and null values
+    let map_entries_fields = Fields::from(vec![
+        Field::new("keys", DataType::Utf8, false),
+        Field::new("values", DataType::Int64, true),
+    ]);
+    let map_struct_field = Arc::new(Field::new(
+        "entries",
+        DataType::Struct(map_entries_fields.clone()),
+        false,
+    ));
+    let mut map_keys_vec = Vec::new();
+    let mut map_vals_vec = Vec::new();
+    let mut map_offsets_vec = vec![0i32];
+    let mut map_nulls_vec = Vec::new();
+    for i in 0..n {
+        if i % 9 == 0 {
+            map_nulls_vec.push(false);
+            map_offsets_vec.push(*map_offsets_vec.last().unwrap_or(&0));
+        } else if i % 6 == 0 {
+            map_nulls_vec.push(true);
+            map_offsets_vec.push(*map_offsets_vec.last().unwrap_or(&0)); // empty map
+        } else {
+            map_nulls_vec.push(true);
+            map_keys_vec.push(format!("k{i}"));
+            map_vals_vec.push((i % 4 != 0).then_some(i as i64));
+            map_offsets_vec.push(map_offsets_vec.last().unwrap_or(&0) + 1);
+        }
+    }
+    let map_keys = StringArray::from_iter_values(map_keys_vec);
+    let map_vals = Int64Array::from_iter(map_vals_vec);
+    let map_entries = StructArray::new(
+        map_entries_fields,
+        vec![Arc::new(map_keys), Arc::new(map_vals)],
+        None,
+    );
+    let map_arr = MapArray::new(
+        Arc::clone(&map_struct_field),
+        OffsetBuffer::new(ScalarBuffer::from(map_offsets_vec)),
+        map_entries,
+        Some(NullBuffer::new(BooleanBuffer::from(map_nulls_vec))),
+        false,
+    );
+
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int32, false),
         Field::new("stripe", DataType::Int32, false),
@@ -519,6 +575,7 @@ fn differential_nested_dremel_lists_structs_maps_and_fsl() {
         Field::new("l_l_i32", DataType::List(outer_item), false),
         Field::new("fsl_f32", DataType::FixedSizeList(fsl_field, 8), false),
         Field::new("st", DataType::Struct(st_fields), false),
+        Field::new("m", DataType::Map(map_struct_field, false), true),
     ]));
     let batch = RecordBatch::try_new(
         schema.clone(),
@@ -530,6 +587,7 @@ fn differential_nested_dremel_lists_structs_maps_and_fsl() {
             Arc::new(l_l_i32_arr),
             Arc::new(fsl_arr),
             Arc::new(st_arr),
+            Arc::new(map_arr),
         ],
     )
     .expect("nested batch");

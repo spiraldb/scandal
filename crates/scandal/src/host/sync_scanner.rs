@@ -4,7 +4,7 @@
 use std::fmt;
 use std::sync::Arc;
 use std::task::{Wake, Waker};
-use std::thread::Thread;
+use std::thread::{Thread, ThreadId};
 use std::time::{Duration, Instant};
 
 use arrow_array::RecordBatch;
@@ -39,6 +39,8 @@ pub struct SyncPullScanner {
     scan: Arc<Scan>,
     workers: Vec<Worker>,
     worker_done: Vec<bool>,
+    pending_waiters: Vec<Waiter>,
+    cached_waker: Option<(ThreadId, Waker)>,
     rr_cursor: usize,
     io_driver: Arc<dyn HostIoDriver>,
     export_opts: ArrowExportOptions,
@@ -69,6 +71,8 @@ impl SyncPullScanner {
             scan,
             workers,
             worker_done: vec![false; n],
+            pending_waiters: Vec::with_capacity(n),
+            cached_waker: None,
             rr_cursor: 0,
             io_driver,
             export_opts,
@@ -115,20 +119,18 @@ impl SyncPullScanner {
         if self.finished {
             return Ok(None);
         }
-        let unpark_waker = Waker::from(Arc::new(ThreadParkWaker(std::thread::current())));
 
         loop {
             let num_w = self.workers.len();
             let mut saw_yield = false;
-            let mut waiters: Vec<Waiter> = Vec::new();
+            self.pending_waiters.clear();
+            let now_ns = u64::try_from(self.started_at.elapsed().as_nanos()).unwrap_or(u64::MAX);
 
             for offset in 0..num_w {
                 let idx = (self.rr_cursor + offset) % num_w;
                 if self.worker_done[idx] {
                     continue;
                 }
-                let now_ns =
-                    u64::try_from(self.started_at.elapsed().as_nanos()).unwrap_or(u64::MAX);
                 match self.workers[idx].step(now_ns) {
                     Ok(Progress::Batch(arr)) => {
                         self.rr_cursor = (idx + 1) % num_w;
@@ -146,7 +148,7 @@ impl SyncPullScanner {
                         saw_yield = true;
                     }
                     Ok(Progress::Blocked(waiter)) => {
-                        waiters.push(waiter);
+                        self.pending_waiters.push(waiter);
                     }
                     Ok(Progress::Done) => {
                         self.worker_done[idx] = true;
@@ -155,6 +157,7 @@ impl SyncPullScanner {
                         self.finished = true;
                         self.scan.cancel();
                         self.workers.clear();
+                        self.pending_waiters.clear();
                         return Err(e);
                     }
                 }
@@ -163,7 +166,12 @@ impl SyncPullScanner {
             if self.worker_done.iter().all(|&d| d) {
                 self.finished = true;
                 self.workers.clear();
+                self.pending_waiters.clear();
                 return Ok(None);
+            }
+
+            if saw_yield && self.pending_waiters.is_empty() {
+                continue;
             }
 
             let completed = self.io_driver.drive_sync(self.scan.scheduler(), 64);
@@ -171,14 +179,24 @@ impl SyncPullScanner {
                 continue;
             }
 
-            // Register thread-park waker on blocked `Waiter`s (`SegmentBudget` / external pump) with zero spin.
+            // Lazily initialize and cache the calling thread's `Waker` (updating only if migrated
+            // across threads), registering on blocked `Waiter`s with zero spin or per-batch allocs.
+            let cur_tid = std::thread::current().id();
+            let unpark_waker = match &self.cached_waker {
+                Some((tid, w)) if *tid == cur_tid => w,
+                _ => {
+                    let w = Waker::from(Arc::new(ThreadParkWaker(std::thread::current())));
+                    &self.cached_waker.insert((cur_tid, w)).1
+                }
+            };
+
             let mut advanced = false;
-            for w in &waiters {
+            for w in &self.pending_waiters {
                 if w.register(unpark_waker.clone()) {
                     advanced = true;
                 }
             }
-            if !advanced && !waiters.is_empty() {
+            if !advanced && !self.pending_waiters.is_empty() {
                 std::thread::park_timeout(Duration::from_millis(1));
             }
         }

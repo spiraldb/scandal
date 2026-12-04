@@ -2229,6 +2229,7 @@ dependencies = [
  "parking_lot",
  "parquet",
  "roaring",
+ "rustc-hash",
  "scandal",
  "tempfile",
  "tokio",

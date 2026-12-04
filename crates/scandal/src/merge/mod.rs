@@ -5,6 +5,7 @@ pub(crate) mod combine;
 pub mod driver;
 pub mod key;
 pub(crate) mod plan_io;
+pub(crate) mod slice_merger;
 pub mod state;
 
 pub use driver::Merge;

@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use roaring::RoaringTreemap;
-use vortex_buffer::{BitBuffer, BitBufferMut};
+use vortex_buffer::{BitBuffer, BitBufferMut, BufferMut};
 use vortex_mask::{AllOr, Mask};
 
 /// Adaptive subset of ordinal row space `[0..N)`.
@@ -368,41 +368,7 @@ impl RowSet {
                 }
                 Some(Mask::from_buffer(builder.freeze()))
             }
-            Self::Roaring(rb) => {
-                let last_incl = chunk.end - 1;
-                let count = rb.range_cardinality(chunk.start..=last_incl);
-                if count == 0 {
-                    return None;
-                }
-                if count == chunk.end - chunk.start {
-                    return Some(Mask::new_true(chunk_len));
-                }
-                let mut iter = rb.iter();
-                iter.advance_to(chunk.start);
-                if count <= 64 {
-                    let count_usize = usize::try_from(count).unwrap_or(64);
-                    let mut indices = Vec::with_capacity(count_usize);
-                    for val in iter {
-                        if val >= chunk.end {
-                            break;
-                        }
-                        if let Ok(rel) = usize::try_from(val - chunk.start) {
-                            indices.push(rel);
-                        }
-                    }
-                    return (!indices.is_empty()).then(|| Mask::from_indices(chunk_len, indices));
-                }
-                let mut bits = BitBufferMut::new_unset(chunk_len);
-                for val in iter {
-                    if val >= chunk.end {
-                        break;
-                    }
-                    if let Ok(rel) = usize::try_from(val - chunk.start) {
-                        bits.set(rel);
-                    }
-                }
-                Some(Mask::from_buffer(bits.freeze()))
-            }
+            Self::Roaring(rb) => Self::slice_roaring_to_mask(rb, chunk, chunk_len),
             Self::Indices(indices) => {
                 let start_idx = indices.partition_point(|&x| x < chunk.start);
                 if start_idx >= indices.len() || indices[start_idx] >= chunk.end {
@@ -639,14 +605,22 @@ impl RowSet {
             },
             Self::Roaring(rb) => {
                 let mut runs: Vec<Range<u64>> = Vec::new();
-                for val in rb.iter() {
-                    if let Some(last) = runs.last_mut()
-                        && last.end == val
-                        && val < u64::MAX
-                    {
-                        last.end = val + 1;
-                    } else if val < u64::MAX {
-                        runs.push(val..val + 1);
+                for (hi32, bm) in rb.bitmaps() {
+                    let base64 = u64::from(hi32) << 32;
+                    let mut it = bm.iter();
+                    while let Some(r32) = it.next_range() {
+                        let s = base64 | u64::from(*r32.start());
+                        let e_incl = base64 | u64::from(*r32.end());
+                        let Some(e) = e_incl.checked_add(1) else {
+                            continue;
+                        };
+                        if let Some(last) = runs.last_mut()
+                            && last.end == s
+                        {
+                            last.end = e;
+                        } else {
+                            runs.push(s..e);
+                        }
                     }
                 }
                 runs
@@ -929,10 +903,8 @@ impl RowSet {
         if rb_len == 0 || runs.is_empty() {
             return Self::Empty;
         }
-        let runs_card: u64 = runs.iter().map(|r| r.end - r.start).sum();
-        if rb_len <= 16_384 || rb_len < runs_card / 4 {
-            // Fast O(D + R) walk via `advance_to(run.start)` without allocating a 100M-row RoaringTreemap!
-            let mut out = Vec::new();
+        if rb_len <= Self::SPARSE_INDEX_MAX as u64 {
+            let mut out = Vec::with_capacity(usize::try_from(rb_len).unwrap_or(0));
             let mut iter = rb.iter();
             let mut pending: Option<u64> = None;
             for run in runs {
@@ -954,11 +926,62 @@ impl RowSet {
             }
             return Self::from_sorted_unique_indices(out);
         }
-        let mut runs_rb = RoaringTreemap::new();
-        for r in runs {
-            runs_rb.insert_range(r.clone());
+
+        let mut out_runs: Vec<Range<u64>> = Vec::new();
+        for run in runs {
+            if run.start >= run.end {
+                continue;
+            }
+            let last_incl = run.end - 1;
+            let start_hi = u32::try_from(run.start >> 32).unwrap_or(u32::MAX);
+            let end_hi = u32::try_from(last_incl >> 32).unwrap_or(u32::MAX);
+            for (hi32, bm) in rb.bitmaps() {
+                if hi32 < start_hi {
+                    continue;
+                }
+                if hi32 > end_hi {
+                    break;
+                }
+                let lo_start = if hi32 == start_hi {
+                    u32::try_from(run.start & 0xFFFF_FFFF).unwrap_or(0)
+                } else {
+                    0
+                };
+                let lo_end = if hi32 == end_hi {
+                    u32::try_from(last_incl & 0xFFFF_FFFF).unwrap_or(u32::MAX)
+                } else {
+                    u32::MAX
+                };
+                let base64 = u64::from(hi32) << 32;
+                let mut it = bm.iter();
+                it.advance_to(lo_start);
+                while let Some(r32) = it.next_range() {
+                    let rs = *r32.start();
+                    if rs > lo_end {
+                        break;
+                    }
+                    let s64 = (base64 | u64::from(rs.max(lo_start))).max(run.start);
+                    let e64_incl = (base64 | u64::from((*r32.end()).min(lo_end))).min(last_incl);
+                    let Some(e64) = e64_incl.checked_add(1) else {
+                        continue;
+                    };
+                    if let Some(last) = out_runs.last_mut()
+                        && last.end == s64
+                    {
+                        last.end = e64;
+                    } else if out_runs.len() < 65_536 {
+                        out_runs.push(s64..e64);
+                    } else {
+                        let mut runs_rb = RoaringTreemap::new();
+                        for r in runs {
+                            runs_rb.insert_range(r.clone());
+                        }
+                        return Self::from_roaring(runs_rb & rb);
+                    }
+                }
+            }
         }
-        Self::from_roaring(runs_rb & rb)
+        Self::from_normalized_runs(out_runs)
     }
 
     fn difference_runs_with_sorted_points(runs: &[Range<u64>], pts: &[u64]) -> Self {
@@ -990,54 +1013,289 @@ impl RowSet {
         Self::from_normalized_runs(out)
     }
 
+    fn slice_roaring_to_mask(
+        rb: &RoaringTreemap,
+        chunk: Range<u64>,
+        chunk_len: usize,
+    ) -> Option<Mask> {
+        let last_incl = chunk.end - 1;
+        let start_hi = u32::try_from(chunk.start >> 32).unwrap_or(u32::MAX);
+        let end_hi = u32::try_from(last_incl >> 32).unwrap_or(u32::MAX);
+
+        let mut count = 0u64;
+        let mut single_bm = None;
+        for (hi32, bm) in rb.bitmaps() {
+            if hi32 < start_hi {
+                continue;
+            }
+            if hi32 > end_hi {
+                break;
+            }
+            let lo_start = if hi32 == start_hi {
+                u32::try_from(chunk.start & 0xFFFF_FFFF).unwrap_or(0)
+            } else {
+                0
+            };
+            let lo_end = if hi32 == end_hi {
+                u32::try_from(last_incl & 0xFFFF_FFFF).unwrap_or(u32::MAX)
+            } else {
+                u32::MAX
+            };
+            let part_card = bm.range_cardinality(lo_start..=lo_end);
+            if part_card > 0 && start_hi == end_hi {
+                single_bm = Some((bm, lo_start, lo_end));
+            }
+            count += part_card;
+        }
+
+        if count == 0 {
+            return None;
+        }
+        if count == chunk.end - chunk.start {
+            return Some(Mask::new_true(chunk_len));
+        }
+
+        // Fast sparse point-index path (`<= 64` set bits).
+        if count <= 64 {
+            let cap = usize::try_from(count).unwrap_or(64);
+            let mut indices = Vec::with_capacity(cap);
+            if let Some((bm, lo_start, lo_end)) = single_bm {
+                let mut it = bm.iter();
+                it.advance_to(lo_start);
+                for v in it {
+                    if v > lo_end {
+                        break;
+                    }
+                    if let Ok(rel) = usize::try_from(v - lo_start) {
+                        indices.push(rel);
+                    }
+                }
+            } else {
+                let mut iter = rb.iter();
+                iter.advance_to(chunk.start);
+                for val in iter {
+                    if val >= chunk.end {
+                        break;
+                    }
+                    if let Ok(rel) = usize::try_from(val - chunk.start) {
+                        indices.push(rel);
+                    }
+                }
+            }
+            return (!indices.is_empty()).then(|| Mask::from_indices(chunk_len, indices));
+        }
+
+        // Fast contiguous-run path: walk `RoaringBitmap::Iter::next_range()` in O(runs)!
+        // If runs stay compact (`<= 128` intervals across the chunk), return `Mask::from_slices`
+        // directly (caches slices on `MaskValues` and fills whole 64-bit words via `append_n`);
+        // if runs fragment (e.g., alternating checkerboard bits), spill seamlessly into a
+        // pre-zeroed `u64` word buffer using word-level bit masks!
+        let max_slices = (chunk_len / 32).clamp(16, 256);
+        let mut slices: Vec<(usize, usize)> = Vec::with_capacity(16);
+        let mut spilled_words: Option<BufferMut<u64>> = None;
+
+        let mut push_interval = |rel_s: usize, rel_e: usize| {
+            if rel_s >= rel_e {
+                return;
+            }
+            if let Some(ref mut words) = spilled_words {
+                Self::set_word_bits(words.as_mut_slice(), rel_s, rel_e);
+                return;
+            }
+            if let Some(last) = slices.last_mut()
+                && last.1 == rel_s
+            {
+                last.1 = rel_e;
+                return;
+            }
+            if slices.len() < max_slices {
+                slices.push((rel_s, rel_e));
+            } else {
+                let mut words = BufferMut::<u64>::zeroed(chunk_len.div_ceil(64));
+                let ws = words.as_mut_slice();
+                for &(s, e) in &slices {
+                    Self::set_word_bits(ws, s, e);
+                }
+                slices.clear();
+                Self::set_word_bits(ws, rel_s, rel_e);
+                spilled_words = Some(words);
+            }
+        };
+
+        if let Some((bm, lo_start, lo_end)) = single_bm {
+            let mut it = bm.iter();
+            it.advance_to(lo_start);
+            while let Some(r32) = it.next_range() {
+                let rs = *r32.start();
+                if rs > lo_end {
+                    break;
+                }
+                let s = rs.max(lo_start);
+                let e_incl = (*r32.end()).min(lo_end);
+                if let (Ok(rel_s), Ok(rel_len)) = (
+                    usize::try_from(s - lo_start),
+                    usize::try_from(e_incl - s + 1),
+                ) {
+                    push_interval(rel_s, rel_s + rel_len);
+                }
+            }
+        } else {
+            for (hi32, bm) in rb.bitmaps() {
+                if hi32 < start_hi {
+                    continue;
+                }
+                if hi32 > end_hi {
+                    break;
+                }
+                let lo_start = if hi32 == start_hi {
+                    u32::try_from(chunk.start & 0xFFFF_FFFF).unwrap_or(0)
+                } else {
+                    0
+                };
+                let lo_end = if hi32 == end_hi {
+                    u32::try_from(last_incl & 0xFFFF_FFFF).unwrap_or(u32::MAX)
+                } else {
+                    u32::MAX
+                };
+                let base64 = u64::from(hi32) << 32;
+                let mut it = bm.iter();
+                it.advance_to(lo_start);
+                while let Some(r32) = it.next_range() {
+                    let rs = *r32.start();
+                    if rs > lo_end {
+                        break;
+                    }
+                    let s64 = (base64 | u64::from(rs.max(lo_start))).max(chunk.start);
+                    let e64_incl = (base64 | u64::from((*r32.end()).min(lo_end))).min(last_incl);
+                    if let (Ok(rel_s), Ok(rel_e)) = (
+                        usize::try_from(s64 - chunk.start),
+                        usize::try_from(e64_incl - chunk.start + 1),
+                    ) {
+                        push_interval(rel_s, rel_e);
+                    }
+                }
+            }
+        }
+
+        if let Some(words) = spilled_words {
+            let mut bytes = words.into_byte_buffer();
+            bytes.truncate(chunk_len.div_ceil(8));
+            Some(Mask::from_buffer(BitBuffer::new(bytes.freeze(), chunk_len)))
+        } else if slices.is_empty() {
+            None
+        } else {
+            Some(Mask::from_slices(chunk_len, slices))
+        }
+    }
+
+    #[inline]
+    fn set_word_bits(words: &mut [u64], start_bit: usize, end_bit: usize) {
+        let (sw, sr) = (start_bit / 64, start_bit % 64);
+        let (ew, er) = (end_bit / 64, end_bit % 64);
+        let low_mask = |n: usize| -> u64 { (1u64 << n) - 1 };
+        if sw == ew {
+            words[sw] |= low_mask(er) & !low_mask(sr);
+            return;
+        }
+        words[sw] |= !low_mask(sr);
+        words[sw + 1..ew].fill(u64::MAX);
+        if er != 0 {
+            words[ew] |= low_mask(er);
+        }
+    }
+
     fn difference_runs_with_roaring(runs: &[Range<u64>], rb: &RoaringTreemap) -> Self {
         let rb_len = rb.len();
         if rb_len == 0 || runs.is_empty() {
             return Self::from_normalized_runs(runs.to_vec());
         }
-        let runs_card: u64 = runs.iter().map(|r| r.end - r.start).sum();
-        if rb_len <= 16_384 || rb_len * 16 < runs_card {
-            // Fast O(D + R) split in-place over `Runs` without materializing a 100M-row RoaringTreemap!
-            let cap_add = usize::try_from(rb_len.min(16_384)).unwrap_or(16_384);
-            let mut out = Vec::with_capacity(runs.len() + cap_add);
-            let mut iter = rb.iter();
-            let mut pending: Option<u64> = None;
-
-            for run in runs {
-                let mut cur = run.start;
-                let mut next_del = match pending.take() {
-                    Some(v) if v >= cur => Some(v),
-                    _ => {
-                        iter.advance_to(cur);
-                        iter.next()
-                    }
+        if runs.len() == 1 {
+            let r = &runs[0];
+            let span = r.end.saturating_sub(r.start);
+            if span == 0 {
+                return Self::Empty;
+            }
+            if span <= Self::MAX_BITMAP_SPAN
+                && let Ok(span_usize) = usize::try_from(span)
+            {
+                return match Self::slice_roaring_to_mask(rb, r.clone(), span_usize) {
+                    None => Self::Range(r.clone()),
+                    Some(rhs_mask) if rhs_mask.all_true() => Self::Empty,
+                    Some(rhs_mask) => Self::from_mask(r.start, !&rhs_mask),
                 };
-                while let Some(d) = next_del {
-                    if d >= run.end {
-                        pending = Some(d);
-                        break;
-                    }
-                    if d > cur {
-                        out.push(cur..d);
-                    }
-                    cur = d.saturating_add(1);
-                    if cur >= run.end {
-                        break;
-                    }
-                    next_del = iter.next();
+            }
+        }
+
+        // O(runs) interval subtraction using `RoaringBitmap::Iter::next_range()` instead of
+        // per-element `rb.iter()` or materializing a multi-million-row `RoaringTreemap`!
+        let mut out: Vec<Range<u64>> = Vec::with_capacity(runs.len() + 16);
+        for run in runs {
+            if run.start >= run.end {
+                continue;
+            }
+            let last_incl = run.end - 1;
+            let start_hi = u32::try_from(run.start >> 32).unwrap_or(u32::MAX);
+            let end_hi = u32::try_from(last_incl >> 32).unwrap_or(u32::MAX);
+            let mut cur = run.start;
+            let mut fragmented = false;
+
+            'parts: for (hi32, bm) in rb.bitmaps() {
+                if hi32 < start_hi {
+                    continue;
                 }
-                if cur < run.end {
-                    out.push(cur..run.end);
+                if hi32 > end_hi || cur >= run.end {
+                    break;
+                }
+                let lo_start = if hi32 == start_hi {
+                    u32::try_from(cur & 0xFFFF_FFFF).unwrap_or(0)
+                } else {
+                    0
+                };
+                let lo_end = if hi32 == end_hi {
+                    u32::try_from(last_incl & 0xFFFF_FFFF).unwrap_or(u32::MAX)
+                } else {
+                    u32::MAX
+                };
+                let base64 = u64::from(hi32) << 32;
+                let mut it = bm.iter();
+                it.advance_to(lo_start);
+                while let Some(r32) = it.next_range() {
+                    let rs = *r32.start();
+                    if rs > lo_end {
+                        break;
+                    }
+                    let del_s = base64 | u64::from(rs);
+                    let del_e_incl = (base64 | u64::from((*r32.end()).min(lo_end))).min(last_incl);
+                    if del_s > cur {
+                        if out.len() >= 65_536 {
+                            fragmented = true;
+                            break 'parts;
+                        }
+                        out.push(cur..del_s);
+                    }
+                    let Some(next_cur) = del_e_incl.checked_add(1) else {
+                        cur = run.end;
+                        break 'parts;
+                    };
+                    cur = cur.max(next_cur);
+                    if cur >= run.end {
+                        break 'parts;
+                    }
                 }
             }
-            return Self::from_normalized_runs(out);
-        }
 
-        let mut runs_rb = RoaringTreemap::new();
-        for r in runs {
-            runs_rb.insert_range(r.clone());
+            if fragmented {
+                let mut runs_rb = RoaringTreemap::new();
+                for r in runs {
+                    runs_rb.insert_range(r.clone());
+                }
+                return Self::from_roaring(runs_rb - rb);
+            }
+            if cur < run.end {
+                out.push(cur..run.end);
+            }
         }
-        Self::from_roaring(runs_rb - rb)
+        Self::from_normalized_runs(out)
     }
 
     fn to_roaring(&self) -> RoaringTreemap {
@@ -1180,6 +1438,49 @@ mod tests {
                     assert_matches_oracle(&rsa.union(&rsb), &expected_union, universe);
                     assert_matches_oracle(&rsa.difference(&rsb), &expected_diff, universe);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn roaring_high_64bit_boundary_and_checkerboard_spill() {
+        // 1. Cross-2^32 partition boundary runs + gaps in `RoaringTreemap`.
+        let boundary = 1u64 << 32;
+        let mut rb = RoaringTreemap::new();
+        rb.insert_range((boundary - 300)..(boundary - 100));
+        rb.insert_range((boundary - 20)..(boundary + 205));
+        rb.insert_range((boundary + 400)..(boundary + 900));
+        let rs = RowSet::from_roaring(rb);
+
+        let chunk = (boundary - 350)..(boundary + 950);
+        let mask = rs.slice_to_mask(chunk.clone());
+        assert!(mask.is_some());
+        if let Some(m) = mask {
+            for r in chunk.clone() {
+                let rel = usize::try_from(r - chunk.start).unwrap_or(0);
+                let in_set = ((boundary - 300)..(boundary - 100)).contains(&r)
+                    || ((boundary - 20)..(boundary + 205)).contains(&r)
+                    || ((boundary + 400)..(boundary + 900)).contains(&r);
+                assert_eq!(m.value(rel), in_set);
+            }
+        }
+        let diff = RowSet::from_range(chunk.clone()).difference(&rs);
+        assert_eq!(diff.len(), (chunk.end - chunk.start) - rs.len());
+
+        // 2. Dense alternating checkerboard (>256 1-bit runs in an 8,192-row chunk) exercising
+        //    the `spilled_words: BufferMut<u64>` word-mask fallback.
+        let mut alt = RoaringTreemap::new();
+        for r in (0..8_192u64).step_by(2) {
+            alt.insert(r);
+        }
+        alt.insert(8_191);
+        let alt_rs = RowSet::from_roaring(alt);
+        let alt_mask = alt_rs.slice_to_mask(0..8_192);
+        assert!(alt_mask.is_some());
+        if let Some(m) = alt_mask {
+            assert_eq!(m.true_count(), 4_097);
+            for i in 0..8_192usize {
+                assert_eq!(m.value(i), i % 2 == 0 || i == 8_191);
             }
         }
     }

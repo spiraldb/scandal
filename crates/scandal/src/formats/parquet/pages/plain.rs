@@ -13,7 +13,8 @@ use parquet::column::page::Page;
 use parquet::schema::types::ColumnDescPtr;
 use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::arrays::{
-    BoolArray, DecimalArray, ExtensionArray, PrimitiveArray, VarBinViewArray,
+    BoolArray, DecimalArray, ExtensionArray, FixedSizeListArray, PrimitiveArray, VarBinArray,
+    VarBinViewArray,
 };
 use vortex_array::builders::{ArrayBuilder, VarBinViewBuilder};
 use vortex_array::dtype::{DType, DecimalDType, DecimalType, Nullability, PType, i256};
@@ -773,6 +774,67 @@ impl PlainDecoder {
         Ok(builder.finish())
     }
 
+    pub(crate) fn decode_fixed_len_raw_bytes(
+        encoding: Encoding,
+        width: usize,
+        values: &Bytes,
+        present: usize,
+    ) -> VortexResult<Bytes> {
+        let need = present
+            .checked_mul(width)
+            .ok_or_else(|| vortex_err!("FIXED_LEN_BYTE_ARRAY byte_len overflow"))?;
+        match encoding {
+            Encoding::PLAIN => {
+                vortex_ensure!(
+                    values.len() >= need,
+                    "Truncated FIXED_LEN_BYTE_ARRAY page: need {need}, have {}",
+                    values.len()
+                );
+                Ok(values.slice(..need))
+            }
+            Encoding::BYTE_STREAM_SPLIT => {
+                vortex_ensure!(
+                    values.len() >= need,
+                    "Truncated BYTE_STREAM_SPLIT FIXED_LEN_BYTE_ARRAY page: need {need}, have {}",
+                    values.len()
+                );
+                let mut out = vec![0u8; need];
+                for i in 0..present {
+                    for b in 0..width {
+                        out[i * width + b] = values[b * present + i];
+                    }
+                }
+                Ok(Bytes::from(out))
+            }
+            Encoding::DELTA_BYTE_ARRAY => {
+                let mut cursor = values.as_ref();
+                let prefix_lens = Self::decode_delta_binary_packed_i32(&mut cursor, present)?;
+                let suffix_lens = Self::decode_delta_binary_packed_i32(&mut cursor, present)?;
+                let mut out = Vec::with_capacity(need);
+                let mut prev: Vec<u8> = Vec::with_capacity(width);
+                let mut current: Vec<u8> = Vec::with_capacity(width);
+                for i in 0..present {
+                    let p_len = usize::try_from(prefix_lens[i])
+                        .map_err(|_| vortex_err!("Negative DELTA_BYTE_ARRAY prefix length"))?;
+                    let s_len = usize::try_from(suffix_lens[i])
+                        .map_err(|_| vortex_err!("Negative DELTA_BYTE_ARRAY suffix length"))?;
+                    vortex_ensure!(
+                        p_len <= prev.len() && s_len <= cursor.len() && p_len + s_len == width,
+                        "Invalid DELTA_BYTE_ARRAY FIXED_LEN_BYTE_ARRAY bounds (prefix={p_len}, suffix={s_len}, width={width})"
+                    );
+                    current.clear();
+                    current.extend_from_slice(&prev[..p_len]);
+                    current.extend_from_slice(&cursor[..s_len]);
+                    cursor = &cursor[s_len..];
+                    out.extend_from_slice(&current);
+                    std::mem::swap(&mut prev, &mut current);
+                }
+                Ok(Bytes::from(out))
+            }
+            other => vortex_bail!("Unsupported FIXED_LEN_BYTE_ARRAY encoding {other:?}"),
+        }
+    }
+
     fn decode_fixed_len_byte_array(
         encoding: Encoding,
         width: usize,
@@ -781,28 +843,7 @@ impl PlainDecoder {
         dtype: &DType,
     ) -> VortexResult<ArrayRef> {
         let present = page_valid.present_count();
-        let need = present
-            .checked_mul(width)
-            .ok_or_else(|| vortex_err!("FIXED_LEN_BYTE_ARRAY byte_len overflow"))?;
-        vortex_ensure!(
-            values.len() >= need,
-            "Truncated FIXED_LEN_BYTE_ARRAY page: need {need}, have {}",
-            values.len()
-        );
-
-        let raw_contiguous: Bytes = match encoding {
-            Encoding::PLAIN => values.slice(..need),
-            Encoding::BYTE_STREAM_SPLIT => {
-                let mut out = vec![0u8; need];
-                for i in 0..present {
-                    for b in 0..width {
-                        out[i * width + b] = values[b * present + i];
-                    }
-                }
-                Bytes::from(out)
-            }
-            other => vortex_bail!("Unsupported FIXED_LEN_BYTE_ARRAY encoding {other:?}"),
-        };
+        let raw_contiguous = Self::decode_fixed_len_raw_bytes(encoding, width, values, present)?;
 
         if let DType::Decimal(dec_dt, _) = dtype {
             return Self::decode_be_bytes_to_decimal(
@@ -814,49 +855,130 @@ impl PlainDecoder {
             );
         }
 
-        // Binary (`VarBinViewArray`) over contiguous fixed-length bytes!
-        let validity = page_valid.to_vortex_validity(dtype.is_nullable());
-        let mut views = BufferMut::<BinaryView>::with_capacity(page_valid.logical_len());
-        let mut p_idx = 0usize;
-        let make_fixed_view = |idx: usize| -> VortexResult<BinaryView> {
-            let start = idx * width;
-            let start_u32 = u32::try_from(start)
-                .map_err(|e| vortex_err!("Fixed BinaryView offset > 4GiB: {e}"))?;
-            Ok(BinaryView::make_view(
-                &raw_contiguous[start..start + width],
-                0,
-                start_u32,
-            ))
-        };
-        match page_valid {
-            PageValidity::NonNullable(n) | PageValidity::AllValid(n) => {
-                for _ in 0..*n {
-                    views.push(make_fixed_view(p_idx)?);
-                    p_idx += 1;
+        // `vortex.uuid` storage (`FixedSizeList<u8, N>`): zero-copy when all-present, scattered on nulls.
+        if let DType::FixedSizeList(elem, list_size, _) = dtype
+            && matches!(elem.as_ref(), DType::Primitive(PType::U8, _))
+        {
+            vortex_ensure!(
+                width == usize::try_from(*list_size).unwrap_or(usize::MAX),
+                "FIXED_LEN_BYTE_ARRAY width {width} != FixedSizeList size {list_size}"
+            );
+            let validity = page_valid.to_vortex_validity(dtype.is_nullable());
+            let logical_len = page_valid.logical_len();
+            let u8_buf = match page_valid {
+                PageValidity::NonNullable(_) | PageValidity::AllValid(_) => {
+                    Buffer::<u8>::from_byte_buffer(ByteBuffer::from(raw_contiguous))
                 }
-            }
-            PageValidity::Nullable { valid, .. } => {
-                for &is_v in valid {
-                    if is_v {
-                        views.push(make_fixed_view(p_idx)?);
-                        p_idx += 1;
+                PageValidity::Nullable {
+                    valid,
+                    present_count,
+                } => {
+                    if *present_count == valid.len() {
+                        Buffer::<u8>::from_byte_buffer(ByteBuffer::from(raw_contiguous))
                     } else {
-                        views.push(BinaryView::default());
+                        let mut out = BufferMut::<u8>::with_capacity(logical_len * width);
+                        let mut p = 0usize;
+                        for &is_v in valid {
+                            if is_v {
+                                let s = p * width;
+                                out.extend_from_slice(&raw_contiguous[s..s + width]);
+                                p += 1;
+                            } else {
+                                out.push_n(0u8, width);
+                            }
+                        }
+                        out.freeze()
                     }
                 }
-            }
+            };
+            let u8_arr = PrimitiveArray::new(u8_buf, Validity::NonNullable).into_array();
+            return Ok(
+                FixedSizeListArray::try_new(u8_arr, *list_size, validity, logical_len)?
+                    .into_array(),
+            );
         }
-        let backing: Arc<[ByteBuffer]> = Arc::from([ByteBuffer::from(raw_contiguous)]);
-        let bin_dt = DType::Binary(if dtype.is_nullable() {
+
+        // Plain `FixedSizeBinary(N)` (`DType::Binary`): zero-copy `VarBinArray` (`i32`/`i64` offsets)
+        // over `raw_contiguous` (null slots repeat the previous offset -> 0 byte copies, and Arrow
+        // export emits `DataType::Binary` which casts cleanly to `DataType::FixedSizeBinary(N)`!).
+        Self::build_fixed_len_varbin_array(raw_contiguous, width, page_valid, dtype.is_nullable())
+    }
+
+    pub(crate) fn build_fixed_len_varbin_array(
+        raw_contiguous: Bytes,
+        width: usize,
+        page_valid: &PageValidity,
+        nullable: bool,
+    ) -> VortexResult<ArrayRef> {
+        let logical_len = page_valid.logical_len();
+        let validity = page_valid.to_vortex_validity(nullable);
+        let bin_dt = DType::Binary(if nullable {
             Nullability::Nullable
         } else {
             Nullability::NonNullable
         });
-        // SAFETY: all slices validated inside `raw_contiguous`.
-        Ok(
-            unsafe { VarBinViewArray::new_unchecked(views.freeze(), backing, bin_dt, validity) }
-                .into_array(),
-        )
+        let total_bytes = raw_contiguous.len();
+        let offsets_arr = if let Ok(w_i32) = i32::try_from(width)
+            && i32::try_from(total_bytes).is_ok()
+        {
+            let mut offsets = BufferMut::<i32>::with_capacity(logical_len + 1);
+            offsets.push(0);
+            match page_valid {
+                PageValidity::NonNullable(n) | PageValidity::AllValid(n) => {
+                    let mut cur = 0i32;
+                    for _ in 0..*n {
+                        cur += w_i32;
+                        offsets.push(cur);
+                    }
+                }
+                PageValidity::Nullable { valid, .. } => {
+                    let mut cur = 0i32;
+                    for &is_v in valid {
+                        if is_v {
+                            cur += w_i32;
+                        }
+                        offsets.push(cur);
+                    }
+                }
+            }
+            PrimitiveArray::new(offsets.freeze(), Validity::NonNullable).into_array()
+        } else {
+            let w_i64 = i64::try_from(width)
+                .map_err(|e| vortex_err!("FixedSizeBinary width overflow: {e}"))?;
+            let mut offsets = BufferMut::<i64>::with_capacity(logical_len + 1);
+            offsets.push(0);
+            match page_valid {
+                PageValidity::NonNullable(n) | PageValidity::AllValid(n) => {
+                    let mut cur = 0i64;
+                    for _ in 0..*n {
+                        cur += w_i64;
+                        offsets.push(cur);
+                    }
+                }
+                PageValidity::Nullable { valid, .. } => {
+                    let mut cur = 0i64;
+                    for &is_v in valid {
+                        if is_v {
+                            cur += w_i64;
+                        }
+                        offsets.push(cur);
+                    }
+                }
+            }
+            PrimitiveArray::new(offsets.freeze(), Validity::NonNullable).into_array()
+        };
+        // SAFETY: `offsets_arr` is non-nullable monotonic non-negative integers of length
+        // `logical_len + 1` ending at `present * width == raw_contiguous.len()`, and `bin_dt`
+        // nullability matches `validity`.
+        Ok(unsafe {
+            VarBinArray::new_unchecked(
+                offsets_arr,
+                ByteBuffer::from(raw_contiguous),
+                bin_dt,
+                validity,
+            )
+        }
+        .into_array())
     }
 
     fn decode_int96(

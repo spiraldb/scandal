@@ -70,3 +70,8 @@ This lets every host engine embed `scandal` natively:
   - `RecordBatchStream` (DataFusion `SendableRecordBatchStream` shape), `SyncPullScanner` (DuckDB/ClickHouse pull shape), and lock-free generation-stamped `DynamicFilter` (`AtomicU64` + `ArcSwap`, `0` locks / `0` RMWs on steady-state morsels) pruning **`88.9%` (`8/9`)** of remaining Vortex AND Parquet zones mid-scan with **`0` extra leaf I/O** & **`5.0×` fewer GETs**, plus `LIMIT 100` early-cancel with **`0 B` leaked permits**.
 - **Custom Vortex Layout Extensibility (`tests/custom_vortex_layout.rs`, `#294`/`#295`)**:
   - External crate implements `CustomTenantStructLowerer`, `CustomZonedDelegator`, and `CustomTenantFlatLowerer` (`VortexLayoutLowerer` registered via `VortexPlanBuilder::register_lowerer`) with **0 `pub(crate)` backdoors**, running end-to-end through `Splitter` + `Scan` and `RecordBatchStream` + `DynamicFilter`.
+- **Wave 5 6M-Row Host Embedding & Multi-Format Scale (`host_embed_bench.rs`, `#309` + `#314`)**:
+  - **Zero-Tax Adapter Proof**: `SyncPullScanner` **`+0.4%` (`+8 ps/row` at `522M rows/s`)**, `RecordBatchStream` **`+0.7%–+4.6%`** vs raw `Scan`.
+  - **6M-Row Mid-Scan `DynamicFilter` HashJoin Pushdown**: **`16.5×` NVMe / `70×` fewer bytes** (`98.9%` Vortex zones pruned mid-flight), **`4.98×` NVMe / `1.78×` S3 (`6.45×` fewer bytes)** on Parquet.
+  - **`LIMIT 100` Early-Cancel**: **`35.6×` NVMe / `222×` fewer bytes** (`0 B` leaked permits).
+  - **ORC 1-RTT (`2.0×` fewer S3 GETs) + 4-Format `Plan::Concat([Vortex, Parquet, Iceberg+DV, ORC])` through ONE `RecordBatchStream`**: **`2.97 ms` (`335.9M rows/s`) NVMe** and **`8` total S3 GETs (`2` GETs/format)**.

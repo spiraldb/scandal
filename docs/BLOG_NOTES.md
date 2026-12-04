@@ -283,3 +283,13 @@ All format-specific logic (Vortex, Parquet, ORC, Iceberg) lowers into this singl
   - **Iceberg v3 Puffin DV (`S6`/`R7`)**: `+0.03 ms` (`1.02×`) overhead at `1%` deletes across 6M rows, and **`0` delete GETs on all `9` pruned S3 files (`R7`)**.
 - **Differential Oracle Payoff (`prop_parquet_dremel.rs`)**:
   - 49-case randomized flat + nested Dremel differential suite vs `parquet-rs` immediately caught and fixed a real nullable `List<Int64?>` partial-page `ShreddedPack` bug (`#279`/`#281`), plus `S0`–`S9` 10/10 verified + Loom `3/3` green.
+
+### Wave 5 Wins (`#305`, `#309`, `#314`, `#323`)
+
+- **`O(runs)` `RowSet::Roaring` Iceberg Puffin DV (`kernel/row_set.rs`)**:
+  - `50%` deletes (`3M` rows): **`9.66 ms -> 0.98 ms` (`9.86×` faster — faster than `0%` undeleted scan at `1.18 ms`)**.
+  - `99%` deletes (`5.94M` rows): **`6.25 ms -> 0.37 ms` (`16.9×` faster)**.
+- **Vectorized LSM `Merge` (`merge/*`)**:
+  - Zero-copy `VarBinViewArray::new_handle` shared-buffer-table + 4B `u32` L2-resident `MergeRecipePlan` + `SliceMerger` runner-up draining: single-core `scandal_lww` **`3.26 ms` (`5.33×` faster than 20-thread `naive_kmerge_lww`, `14.3×` fewer bytes)**, `scandal_combine_sum` **`11.47 ms` (`1.65×`)**, `scandal_keepall` **`14.50 ms` (`1.31×` faster than 20T naive on NVMe, `2.04×` on S3)**.
+- **100% Arrow-Schema Completeness in Zero-Arrow Parquet**:
+  - Native `Map<K, V>` Dremel (`MapArray` + `ListViewArray`) + zero-copy offset-backed `FixedSizeBinary(N)` across V1/V2 + all encodings (`PLAIN`, `RLE_DICTIONARY`, `BYTE_STREAM_SPLIT`, `DELTA_BYTE_ARRAY`), verified bit-exact vs `parquet-rs` across 49 flat + nested cases (`0.22s`–`0.24s`), and `RUSTDOCFLAGS="-D warnings" cargo doc` clean across the workspace.

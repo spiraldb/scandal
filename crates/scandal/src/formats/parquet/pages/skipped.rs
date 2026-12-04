@@ -19,9 +19,16 @@ use parquet::column::page::Page;
 use parquet::file::metadata::ColumnChunkMetaData;
 use parquet::file::page_index::offset_index::PageLocation;
 use parquet::schema::types::ColumnDescPtr;
+use vortex_array::arrays::bool::BoolArrayExt;
+use vortex_array::arrays::chunked::ChunkedArrayExt;
+use vortex_array::arrays::dict::DictArraySlotsExt;
+use vortex_array::arrays::primitive::PrimitiveArrayExt;
+use vortex_array::arrays::slice::SliceArraySlotsExt;
+use vortex_array::arrays::varbin::{VarBinArrayExt, VarBinArraySlotsExt};
 use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::arrays::{
-    BoolArray, ChunkedArray, DictArray, ExtensionArray, PrimitiveArray, VarBinViewArray,
+    BoolArray, Chunked, ChunkedArray, Dict, DictArray, ExtensionArray, Primitive, PrimitiveArray,
+    Slice, VarBin, VarBinViewArray,
 };
 #[allow(deprecated)]
 use vortex_array::builders::builder_with_capacity;
@@ -219,7 +226,7 @@ impl SkippedPageDecoder {
         let chunk_range = PageRangePlanner::validate_chunk_bounds(col_meta, file_len)?;
         let rg_runs = PageRangePlanner::to_rg_row_runs(rows, window_range, rg_rows);
         if rg_runs.is_empty() {
-            return Ok(builder_with_capacity(dtype, 0).finish());
+            return Self::empty_column_array(descr, dtype);
         }
 
         let sound_locs =
@@ -244,7 +251,7 @@ impl SkippedPageDecoder {
         if let Some(locs) = sound_locs {
             let work = Self::collect_indexed_work(locs, rg_rows, &rg_runs)?;
             if work.is_empty() {
-                return Ok(builder_with_capacity(dtype, 0).finish());
+                return Self::empty_column_array(descr, dtype);
             }
             let pages = Self::load_indexed_pages(&reader, col_meta, file_len, rg_rows, &work)?;
             for (item, page) in work.iter().zip(pages.iter()) {
@@ -340,11 +347,230 @@ impl SkippedPageDecoder {
             vbv.flush_into(&mut out_chunks);
         }
 
+        if descr.physical_type() == PhysicalType::FIXED_LEN_BYTE_ARRAY
+            && matches!(dtype, DType::Binary(_))
+        {
+            return match out_chunks.len() {
+                0 => Self::empty_column_array(descr, dtype),
+                1 if out_chunks[0].is::<VarBin>() => Ok(out_chunks.swap_remove(0)),
+                _ => {
+                    Self::pack_fixed_binary_chunks_to_varbin(out_chunks, descr.type_length(), dtype)
+                }
+            };
+        }
+
         match out_chunks.len() {
-            0 => Ok(builder_with_capacity(dtype, 0).finish()),
+            0 => Self::empty_column_array(descr, dtype),
             1 => Ok(out_chunks.swap_remove(0)),
             _ => Ok(ChunkedArray::try_new(out_chunks, dtype.clone())?.into_array()),
         }
+    }
+
+    #[allow(deprecated)]
+    fn empty_column_array(descr: &ColumnDescPtr, dtype: &DType) -> VortexResult<ArrayRef> {
+        if descr.physical_type() == PhysicalType::FIXED_LEN_BYTE_ARRAY
+            && matches!(dtype, DType::Binary(_))
+        {
+            let width = usize::try_from(descr.type_length())
+                .map_err(|e| vortex_err!("Invalid FIXED_LEN_BYTE_ARRAY length: {e}"))?;
+            let pv = if dtype.is_nullable() {
+                PageValidity::AllValid(0)
+            } else {
+                PageValidity::NonNullable(0)
+            };
+            return PlainDecoder::build_fixed_len_varbin_array(
+                Bytes::new(),
+                width,
+                &pv,
+                dtype.is_nullable(),
+            );
+        }
+        Ok(builder_with_capacity(dtype, 0).finish())
+    }
+
+    fn pack_fixed_binary_chunks_to_varbin(
+        chunks: Vec<ArrayRef>,
+        fixed_type_len: i32,
+        dtype: &DType,
+    ) -> VortexResult<ArrayRef> {
+        let width = usize::try_from(fixed_type_len)
+            .map_err(|e| vortex_err!("Invalid FIXED_LEN_BYTE_ARRAY length: {e}"))?;
+        let total_rows: usize = chunks.iter().map(ArrayRef::len).sum();
+        let mut out_bytes: Vec<u8> = Vec::with_capacity(total_rows.saturating_mul(width));
+        let mut valid_flags: Vec<bool> = Vec::with_capacity(total_rows);
+        let mut present_count = 0usize;
+
+        fn append_chunk(
+            chunk: &ArrayRef,
+            row_range: Option<Range<usize>>,
+            width: usize,
+            out_bytes: &mut Vec<u8>,
+            valid_flags: &mut Vec<bool>,
+            present_count: &mut usize,
+        ) -> VortexResult<()> {
+            if let Some(sliced) = chunk.as_opt::<Slice>() {
+                let inner_r = sliced.slice_range().clone();
+                let composed = match row_range {
+                    Some(sub) => (inner_r.start + sub.start)..(inner_r.start + sub.end),
+                    None => inner_r,
+                };
+                return append_chunk(
+                    sliced.child(),
+                    Some(composed),
+                    width,
+                    out_bytes,
+                    valid_flags,
+                    present_count,
+                );
+            }
+            if let Some(chunked) = chunk.as_opt::<Chunked>() {
+                let r = row_range.unwrap_or(0..chunk.len());
+                let mut cur = 0usize;
+                for sub in chunked.chunks() {
+                    let sub_start = cur;
+                    let sub_end = cur + sub.len();
+                    cur = sub_end;
+                    if sub_end <= r.start || sub_start >= r.end {
+                        continue;
+                    }
+                    let lo = r.start.saturating_sub(sub_start);
+                    let hi = r.end.min(sub_end) - sub_start;
+                    append_chunk(
+                        &sub,
+                        Some(lo..hi),
+                        width,
+                        out_bytes,
+                        valid_flags,
+                        present_count,
+                    )?;
+                }
+                return Ok(());
+            }
+            let r = row_range.unwrap_or(0..chunk.len());
+            if let Some(vb) = chunk.as_opt::<VarBin>() {
+                let raw = vb.bytes().as_slice();
+                let validity = vb.varbin_validity();
+                let offs_prim = vb
+                    .offsets()
+                    .as_opt::<Primitive>()
+                    .ok_or_else(|| vortex_err!("Expected Primitive VarBin offsets"))?;
+                let get_off = |i: usize| -> usize {
+                    match offs_prim.ptype() {
+                        PType::I32 => offs_prim.as_slice::<i32>()[i] as usize,
+                        PType::I64 => offs_prim.as_slice::<i64>()[i] as usize,
+                        PType::U32 => offs_prim.as_slice::<u32>()[i] as usize,
+                        PType::U64 => offs_prim.as_slice::<u64>()[i] as usize,
+                        _ => 0,
+                    }
+                };
+                match validity {
+                    Validity::NonNullable | Validity::AllValid => {
+                        for i in r {
+                            let s = get_off(i);
+                            let e = get_off(i + 1);
+                            out_bytes.extend_from_slice(&raw[s..e]);
+                            valid_flags.push(true);
+                            *present_count += 1;
+                        }
+                    }
+                    Validity::AllInvalid => {
+                        valid_flags.resize(valid_flags.len() + r.len(), false);
+                    }
+                    Validity::Array(val_arr) => {
+                        let b = val_arr
+                            .as_opt::<vortex_array::arrays::Bool>()
+                            .ok_or_else(|| vortex_err!("Expected Bool validity array"))?;
+                        let bits = b.to_bit_buffer();
+                        for i in r {
+                            if bits.value(i) {
+                                let s = get_off(i);
+                                let e = get_off(i + 1);
+                                out_bytes.extend_from_slice(&raw[s..e]);
+                                valid_flags.push(true);
+                                *present_count += 1;
+                            } else {
+                                valid_flags.push(false);
+                            }
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            if let Some(dict_arr) = chunk.as_opt::<Dict>() {
+                let codes_prim = dict_arr
+                    .codes()
+                    .as_opt::<Primitive>()
+                    .ok_or_else(|| vortex_err!("Expected Primitive Dict codes"))?;
+                let codes = codes_prim.as_slice::<u32>();
+                let vals_vb = dict_arr.values().as_opt::<VarBin>().ok_or_else(|| {
+                    vortex_err!("Expected VarBin Dict values for FixedSizeBinary")
+                })?;
+                let raw = vals_vb.bytes().as_slice();
+                let validity = codes_prim.validity()?;
+                match validity {
+                    Validity::NonNullable | Validity::AllValid => {
+                        for &c in &codes[r] {
+                            let s = (c as usize) * width;
+                            out_bytes.extend_from_slice(&raw[s..s + width]);
+                            valid_flags.push(true);
+                            *present_count += 1;
+                        }
+                    }
+                    Validity::AllInvalid => {
+                        valid_flags.resize(valid_flags.len() + r.len(), false);
+                    }
+                    Validity::Array(val_arr) => {
+                        let b = val_arr
+                            .as_opt::<vortex_array::arrays::Bool>()
+                            .ok_or_else(|| vortex_err!("Expected Bool validity array"))?;
+                        let bits = b.to_bit_buffer();
+                        for i in r {
+                            if bits.value(i) {
+                                let c = codes[i];
+                                let s = (c as usize) * width;
+                                out_bytes.extend_from_slice(&raw[s..s + width]);
+                                valid_flags.push(true);
+                                *present_count += 1;
+                            } else {
+                                valid_flags.push(false);
+                            }
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            vortex_bail!(
+                "Unexpected chunk encoding {} in FixedSizeBinary VarBin packer",
+                chunk.encoding_id()
+            )
+        }
+
+        for chunk in &chunks {
+            append_chunk(
+                chunk,
+                None,
+                width,
+                &mut out_bytes,
+                &mut valid_flags,
+                &mut present_count,
+            )?;
+        }
+        let pv = if !dtype.is_nullable() {
+            PageValidity::NonNullable(total_rows)
+        } else if present_count == total_rows {
+            PageValidity::AllValid(total_rows)
+        } else {
+            PageValidity::Nullable {
+                valid: valid_flags,
+                present_count,
+            }
+        };
+        PlainDecoder::build_fixed_len_varbin_array(
+            Bytes::from(out_bytes),
+            width,
+            &pv,
+            dtype.is_nullable(),
+        )
     }
 
     /// Decodes **only** `u32` dictionary codes (`PrimitiveArray`) for `rows` inside `window_range`,
@@ -873,6 +1099,7 @@ impl SkippedPageDecoder {
             let elem_width = match phys {
                 PhysicalType::INT32 | PhysicalType::FLOAT => Some(4usize),
                 PhysicalType::INT64 | PhysicalType::DOUBLE => Some(8usize),
+                PhysicalType::FIXED_LEN_BYTE_ARRAY => usize::try_from(fixed_type_len).ok(),
                 _ => None,
             };
             if let Some(w) = elem_width {
@@ -1216,6 +1443,32 @@ impl SkippedPageDecoder {
                 }
                 let validity = sel_valid.to_vortex_validity(dtype.is_nullable());
                 Ok(BoolArray::new(bits.freeze(), validity).into_array())
+            }
+            // 4b. PLAIN FIXED_LEN_BYTE_ARRAY: O(|S|) contiguous slice gather!
+            (PhysicalType::FIXED_LEN_BYTE_ARRAY, Encoding::PLAIN) => {
+                let width = usize::try_from(fixed_type_len)
+                    .map_err(|e| vortex_err!("Invalid FIXED_LEN_BYTE_ARRAY length: {e}"))?;
+                let need = page_valid
+                    .present_count()
+                    .checked_mul(width)
+                    .unwrap_or(usize::MAX);
+                vortex_ensure!(
+                    values.len() >= need,
+                    "Truncated PLAIN FIXED_LEN_BYTE_ARRAY page"
+                );
+                let mut gathered = Vec::with_capacity(sel_present.saturating_mul(width));
+                for &idx in &present_indices {
+                    let s = idx * width;
+                    gathered.extend_from_slice(&values[s..s + width]);
+                }
+                PlainDecoder::decode_values_with_validity(
+                    Encoding::PLAIN,
+                    PhysicalType::FIXED_LEN_BYTE_ARRAY,
+                    fixed_type_len,
+                    &Bytes::from(gathered),
+                    &sel_valid,
+                    dtype,
+                )
             }
             // 5. General fallback for sequential delta/RLE encodings (`DELTA_BINARY_PACKED`,
             //    `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`, `RLE` bool, `FIXED_LEN_BYTE_ARRAY`, `INT96`):

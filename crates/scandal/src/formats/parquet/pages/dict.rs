@@ -264,7 +264,7 @@ impl ParquetDictDecoder {
         if dict_len == 0 {
             // Create 1 dummy zero entry so all-null pages (`codes = [0], validity = [false]`) can still
             // form a valid Vortex `DictArray` without out-of-bounds code checks!
-            let dummy = Self::one_zero_value_array(&non_null_dt)?;
+            let dummy = Self::one_zero_value_array(descr, &non_null_dt)?;
             return Ok(DecodedDictValues::Ready {
                 array: dummy,
                 logical_len: 0,
@@ -415,7 +415,19 @@ impl ParquetDictDecoder {
         Ok((views.freeze(), spans))
     }
 
-    fn one_zero_value_array(non_null_dt: &DType) -> VortexResult<ArrayRef> {
+    fn one_zero_value_array(descr: &ColumnDescPtr, non_null_dt: &DType) -> VortexResult<ArrayRef> {
+        if descr.physical_type() == PhysicalType::FIXED_LEN_BYTE_ARRAY {
+            let width = usize::try_from(descr.type_length()).unwrap_or(16).max(1);
+            let zero_vec = Bytes::from(vec![0u8; width]);
+            return PlainDecoder::decode_values_with_validity(
+                Encoding::PLAIN,
+                PhysicalType::FIXED_LEN_BYTE_ARRAY,
+                descr.type_length(),
+                &zero_vec,
+                &PageValidity::NonNullable(1),
+                non_null_dt,
+            );
+        }
         let zero_bytes = Bytes::from_static(&[0u8; 32]);
         match non_null_dt {
             DType::Bool(_) => PlainDecoder::decode_values_with_validity(
@@ -457,7 +469,7 @@ impl ParquetDictDecoder {
                 non_null_dt,
             ),
             DType::Extension(ext) => {
-                let inner = Self::one_zero_value_array(ext.storage_dtype())?;
+                let inner = Self::one_zero_value_array(descr, ext.storage_dtype())?;
                 Ok(vortex_array::arrays::ExtensionArray::try_new(ext.clone(), inner)?.into_array())
             }
             other => vortex_bail!("Unsupported empty dictionary value DType {other}"),
