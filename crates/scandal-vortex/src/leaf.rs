@@ -87,6 +87,7 @@ impl VortexLayoutLowerer for FlatLowerer {
             array_ctx: flat.array_ctx().clone(),
             array_tree: flat.array_tree().cloned(),
             cache_segment: cx.retain_segments(),
+            defer_canonical: cx.shared_state().defer_canonical(),
             decoded_cache: Arc::clone(cx.shared_state().decoded_segments()),
             object_id: cx.object_id(),
             session: cx.session().clone(),
@@ -111,6 +112,7 @@ pub struct VortexFlatLeaf {
     array_ctx: ReadContext,
     array_tree: Option<ByteBuffer>,
     cache_segment: bool,
+    defer_canonical: bool,
     decoded_cache: Arc<DecodedSegmentCache>,
     object_id: ObjectId,
     session: VortexSession,
@@ -278,6 +280,13 @@ impl LeafNode for VortexFlatLeaf {
             if !mask.all_true() {
                 codes = codes.filter(mask)?;
             }
+            // When `defer_canonical` is enabled and active row count exceeds dictionary cardinality
+            // (e.g. low-cardinality `l_shipinstruct` / `l_shipmode` with 4–7 values across 8,192 rows),
+            // keep compressed `BitPacked` codes inside `DictArray` so Vortex's `Dict` kernel evaluates
+            // predicates in O(|values|) + compressed `BitPacked` SIMD without unpacking codes!
+            if self.defer_canonical && codes.len() >= dict.values().len() {
+                return DictArray::try_new(codes, dict.values().clone()).map(IntoArray::into_array);
+            }
             let mut exec_ctx = self.session.create_execution_ctx();
             let canon_codes = codes.execute::<Canonical>(&mut exec_ctx)?.into_array();
             if canon_codes.len() < dict.values().len() {
@@ -306,9 +315,15 @@ impl LeafNode for VortexFlatLeaf {
             array = array.filter(mask)?;
         }
 
-        // Execute SIMD decompression (`FastLanes`, `ALP`, `FSST`) using `self.session`'s full
-        // kernel registry on worker threads.
-        if !self.dtype.is_struct() && !matches!(self.dtype, DType::List(..)) {
+        // When `defer_canonical` is false (standalone `Scan` without `vortex-file` session),
+        // decompress eagerly using `self.session`; when `defer_canonical` is true (`ScandalExec` /
+        // `ScandalAggExec` where `Scan` carries the full `vortex-file` session), keep compressed
+        // Vortex encodings (`BitPacked`, `FoR`, `ALP`, `DateTimeParts`) intact so predicate
+        // evaluation runs Vortex's compressed SIMD kernels directly!
+        if !self.defer_canonical
+            && !self.dtype.is_struct()
+            && !matches!(self.dtype, DType::List(..))
+        {
             let mut exec_ctx = self.session.create_execution_ctx();
             array = array.execute::<Canonical>(&mut exec_ctx)?.into_array();
         }

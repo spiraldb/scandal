@@ -56,8 +56,8 @@ pub use passthrough_writer::{
     PassthroughRunSource, PassthroughWriteResult, PassthroughWriteStats, VortexPassthroughWriter,
 };
 pub use registry::{
-    DecodedSegmentCache, VortexLayoutLowerer, VortexLowerCx, VortexLowererRegistry,
-    VortexSharedState,
+    DecodedSegmentCache, DecodedZoneStatsCache, VortexLayoutLowerer, VortexLowerCx,
+    VortexLowererRegistry, VortexSharedState,
 };
 #[cfg(feature = "probe")]
 pub use sorted_probe::{
@@ -364,23 +364,32 @@ impl VortexLayoutLowerer for ChunkedLowerer {
         if let Some(chunked) = layout.as_opt::<Chunked>() {
             let nchildren = chunked.nchildren();
             let mut children = Vec::new();
-            let mut chunk_start = 0u64;
-            for idx in 0..nchildren {
-                let c_len = chunked.child_row_count(idx);
-                let chunk_end = chunk_start.saturating_add(c_len);
-                let lo = window.start.max(chunk_start);
-                let hi = window.end.min(chunk_end);
-                if lo < hi
-                    && let Some(child_layout) = layout.slot(idx)?
-                {
-                    let sub_win = if lo == chunk_start && hi == chunk_end {
-                        None
-                    } else {
-                        Some((lo - chunk_start)..(hi - chunk_start))
-                    };
-                    children.push(cx.with_row_window(sub_win).lower(&child_layout)?);
+            if window.start < window.end && nchildren > 0 {
+                let offsets = cx
+                    .shared_state()
+                    .get_or_build_chunk_offsets(layout, chunked);
+                let first_idx = offsets
+                    .partition_point(|&end| end <= window.start)
+                    .saturating_sub(1);
+                for idx in first_idx..nchildren {
+                    let chunk_start = offsets[idx];
+                    if chunk_start >= window.end {
+                        break;
+                    }
+                    let chunk_end = offsets[idx + 1];
+                    let lo = window.start.max(chunk_start);
+                    let hi = window.end.min(chunk_end);
+                    if lo < hi
+                        && let Some(child_layout) = layout.slot(idx)?
+                    {
+                        let sub_win = if lo == chunk_start && hi == chunk_end {
+                            None
+                        } else {
+                            Some((lo - chunk_start)..(hi - chunk_start))
+                        };
+                        children.push(cx.with_row_window(sub_win).lower(&child_layout)?);
+                    }
                 }
-                chunk_start = chunk_end;
             }
             if children.len() == 1
                 && let Some(only) = children.pop()
@@ -500,6 +509,48 @@ pub struct VortexPlanBuilder {
 }
 
 impl VortexPlanBuilder {
+    /// Returns the natural `ChunkedLayout` row windows of `root` when the file already contains
+    /// `>= 16` natural chunks and no high-fanout nested lists (`max_fanout == 1`), so morsel
+    /// partitioning aligns 1-to-1 with `FlatLayout` segments without intra-segment sub-splitting.
+    pub fn natural_chunk_windows(root: &LayoutRef) -> VortexResult<Option<Vec<Range<u64>>>> {
+        let full_rows = root.row_count();
+        if full_rows == 0 || !root.dtype().is_struct() {
+            return Ok(None);
+        }
+        let num_fields = root.nslots().saturating_sub(1);
+        let sample_fields = num_fields.min(8);
+        let mut max_fanout = 1_u64;
+        let mut chunk_ends: Vec<u64> = Vec::new();
+        for idx in 0..sample_fields {
+            if let Some(field_layout) = root.slot(idx + 1)? {
+                inspect_field_splits(&field_layout, full_rows, &mut max_fanout, &mut chunk_ends)?;
+            }
+        }
+        if max_fanout != 1 || chunk_ends.is_empty() {
+            return Ok(None);
+        }
+        chunk_ends.sort_unstable();
+        chunk_ends.dedup();
+        if chunk_ends.len() < 16 {
+            return Ok(None);
+        }
+        let mut windows = Vec::with_capacity(chunk_ends.len() + 1);
+        let mut cur = 0_u64;
+        for &end in &chunk_ends {
+            if end > cur && end <= full_rows {
+                windows.push(cur..end);
+                cur = end;
+            }
+        }
+        if cur < full_rows {
+            windows.push(cur..full_rows);
+        }
+        if windows.len() >= 16 {
+            Ok(Some(windows))
+        } else {
+            Ok(None)
+        }
+    }
     /// Creates a new `VortexPlanBuilder` with built-in Vortex layout lowerers.
     #[must_use]
     pub fn new(session: VortexSession, object_id: ObjectId) -> Self {
@@ -729,18 +780,22 @@ impl VortexPlanBuilder {
         let preloaded = extract_covered_segments(tail_start, full_tail, footer.segment_map())?;
 
         let full_rows = footer.layout().row_count();
+        let zone_stats_cache = Arc::new(DecodedZoneStatsCache::new());
+        #[expect(clippy::single_range_in_vec_init)]
         let surviving_windows = if conjuncts.is_empty() {
             vec![0..full_rows]
         } else {
-            VortexZonePruner::prune_windows(
+            let (wins, _) = VortexZonePruner::prune_windows_cached(
                 &footer,
                 conjuncts,
                 &preloaded,
+                Some(&zone_stats_cache),
                 self.object_id,
                 &self.session,
                 io,
             )
-            .await?
+            .await?;
+            wins
         };
 
         if surviving_windows.is_empty() {
@@ -750,7 +805,10 @@ impl VortexPlanBuilder {
             return Ok((footer, empty_plan));
         }
 
-        let shared_state = Arc::new(VortexSharedState::with_preloaded_segments(preloaded));
+        let shared_state = Arc::new(
+            VortexSharedState::with_preloaded_segments(preloaded)
+                .with_zone_stats_cache(zone_stats_cache),
+        );
         let segments: Arc<dyn SegmentSource> = Arc::new(UnreachableSegmentSource);
         let next_share_id = Arc::new(AtomicU64::new(1));
         let base_cx = VortexLowerCx::new(
@@ -2015,6 +2073,92 @@ mod tests {
             }
             let expected_zips: Vec<i32> = (0..n).map(|i| 90_000 + (i * 7)).collect();
             assert_eq!(actual_zips, expected_zips);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn uniform_prebuilt_zone_pruner_tracks_per_column_satisfiable_cols() -> VortexResult<()> {
+        vx_block_on(|handle| async {
+            let session = make_vortex_session().with_handle(handle);
+            // 3 zones of 8,192 rows = 24,576 rows:
+            // - c0 ("k"): [0..24576) -> zone 0=[0..8191], zone 1=[8192..16383], zone 2=[16384..24575]
+            // - c1 ("v"): alternating 0/100 inside every zone -> min=0, max=100 in all 3 zones!
+            let n = 24_576_i32;
+            let k_arr = PrimitiveArray::from_iter(0..n).into_array();
+            let v_arr =
+                PrimitiveArray::from_iter((0..n).map(|i| if i % 2 == 0 { 0_i32 } else { 100_i32 }))
+                    .into_array();
+            let st = StructArray::try_new(
+                vortex_array::dtype::FieldNames::from(["k", "v"]),
+                vec![k_arr, v_arr],
+                usize::try_from(n).unwrap_or(0),
+                Validity::NonNullable,
+            )?
+            .into_array();
+
+            let strategy = WriteStrategyBuilder::from_session(&session).build();
+            let mut buf = ByteBufferMut::empty();
+            session
+                .write_options()
+                .disable_editions()
+                .with_strategy(strategy)
+                .write(&mut buf, st.to_array_stream())
+                .await?;
+            let bytes = buf.freeze();
+            let vxf = session.open_options().open_buffer(bytes.clone())?;
+
+            let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+            let obj_id = scheduler.register(ObjectSpec::new(
+                ObjectIdentity::unique("vx-prebuilt-sat-cols"),
+                16,
+                None,
+                Some(bytes.len() as u64),
+            ));
+            let scope = scheduler.scope();
+            let mut io_sess = scheduler.session(&scope);
+            let mut io_cx = scandal::plan::IoCx::new(&scheduler, &mut io_sess, Some(&scope));
+
+            // Filter: `k >= 8192 AND v < 50`:
+            // - `k >= 8192` falsifies zone 0 (`[0..8192)`) and SATISFIES zones 1 & 2 -> `FieldId(0)` IS satisfiable!
+            // - `v < 50` neither falsifies nor satisfies any zone (`min=0, max=100`) -> `FieldId(1)` is NOT satisfiable!
+            let root_dt = vxf.footer().layout().dtype().clone();
+            let pred = vortex_expr::and(
+                vortex_expr::gt_eq(vortex_expr::col("k"), vortex_expr::lit(8_192_i32)),
+                vortex_expr::lt(vortex_expr::col("v"), vortex_expr::lit(50_i32)),
+            )
+            .bind(&root_dt)?;
+            let bp = Blueprint::compile(&root_dt, Some(pred), ColMask::all())?;
+
+            // Preload all segments into map so `prune_windows_with_satisfiable_cols` runs 0-I/O
+            // and exercises both cache populate (pass 1) and `PrebuiltZoneStatColumns` hit (pass 2)!
+            let mut preloaded = rustc_hash::FxHashMap::default();
+            for (idx, spec) in vxf.footer().segment_map().iter().enumerate() {
+                let s = usize::try_from(spec.offset).unwrap_or(0);
+                let e = s + usize::try_from(spec.length).unwrap_or(0);
+                let slice = bytes.slice(s..e).aligned(spec.alignment);
+                preloaded.insert(
+                    u32::try_from(idx).unwrap_or(0),
+                    vortex_array::buffer::BufferHandle::new_host(slice),
+                );
+            }
+            let z_cache = super::DecodedZoneStatsCache::new();
+            for _ in 0..2 {
+                let (surviving, sat_cols) =
+                    super::VortexZonePruner::prune_windows_with_satisfiable_cols(
+                        vxf.footer(),
+                        &bp.conjuncts,
+                        &preloaded,
+                        Some(&z_cache),
+                        obj_id,
+                        &session,
+                        &mut io_cx,
+                    )
+                    .await?;
+                assert_eq!(surviving, vec![8_192..24_576]);
+                assert!(sat_cols.contains(&FieldId(0)));
+                assert!(!sat_cols.contains(&FieldId(1)));
+            }
             Ok(())
         })
     }

@@ -8,20 +8,42 @@ use std::ops::Range;
 
 use vortex_buffer::Alignment;
 
-/// Byte-distance and total-span bounds for physical read coalescing.
+/// Byte-distance, total-span, and read-amplification bounds for physical read coalescing.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct CoalesceConfig {
     /// Maximum empty byte gap between adjacent merged ranges.
     pub distance: u64,
     /// Maximum total byte span (`end - aligned_start`) of a single coalesced read.
     pub max_size: u64,
+    /// Maximum empty byte gap bridged unconditionally regardless of member sizes.
+    ///
+    /// Gaps in `(unconditional_gap..=distance]` are bridged only when total bridged waste stays
+    /// within useful member bytes (`new_span <= 2 * new_useful_bytes`), preventing sparse narrow
+    /// projections (e.g. 2 of 16 Parquet columns) from amplifying S3 transfer by `> 2×` across
+    /// unprojected columns while still coalescing dense multi-column scans and nearby page clusters.
+    pub unconditional_gap: u64,
 }
 
 impl CoalesceConfig {
-    /// Creates a `CoalesceConfig` with explicit `distance` and `max_size`.
+    /// Creates a `CoalesceConfig` with explicit `distance` and `max_size` (`unconditional_gap = distance`).
     #[must_use]
     pub const fn new(distance: u64, max_size: u64) -> Self {
-        Self { distance, max_size }
+        Self {
+            distance,
+            max_size,
+            unconditional_gap: distance,
+        }
+    }
+
+    /// Overrides [`Self::unconditional_gap`] (clamped to `self.distance`).
+    #[must_use]
+    pub const fn with_unconditional_gap(mut self, unconditional_gap: u64) -> Self {
+        self.unconditional_gap = if unconditional_gap < self.distance {
+            unconditional_gap
+        } else {
+            self.distance
+        };
+        self
     }
 
     /// Preset for in-memory / `mmap` (`distance = 0`, `max_size = 64 KiB`).
@@ -43,10 +65,11 @@ impl CoalesceConfig {
         Self::new(128 * 1024, 2 << 20)
     }
 
-    /// Preset for high-TTFB cloud object stores (`distance = 1 MiB`, `max_size = 16 MiB`).
+    /// Preset for high-TTFB cloud object stores (`distance = 1 MiB`, `max_size = 16 MiB`,
+    /// `unconditional_gap = 128 KiB` with `<= 2×` read-amplification guard above `128 KiB`).
     #[must_use]
     pub const fn object_store() -> Self {
-        Self::new(1 << 20, 16 << 20)
+        Self::new(1 << 20, 16 << 20).with_unconditional_gap(128 * 1024)
     }
 
     /// Alias matching `object_store()` for callers naming it `object_storage()`.
@@ -161,7 +184,7 @@ impl Coalescer {
             let min_possible_offset = end.saturating_sub(config.max_size);
 
             // Re-check any previously skipped candidates that might now fit (e.g. if an earlier
-            // neighbor was skipped due to `distance` rather than `max_size`).
+            // neighbor was skipped due to `distance` or read-amplification rather than `max_size`).
             if !skipped.is_empty() {
                 let mut write = 0usize;
                 for i in 0..skipped.len() {
@@ -180,15 +203,34 @@ impl Coalescer {
                         let cand_align = max_align.max(cand.alignment);
                         let new_start = Self::align_down(start.min(cand.offset), cand_align);
                         let new_end = end.max(cand_end);
-                        if new_end.saturating_sub(new_start) <= config.max_size {
+                        let span = new_end.saturating_sub(new_start);
+                        if span > config.max_size {
+                            // Exceeds `max_size` permanently (since `[start..end)` only grows!).
+                            continue;
+                        }
+                        if gap <= config.unconditional_gap {
                             start = new_start;
                             end = new_end;
                             max_align = cand_align;
                             members.push(idx);
                             continue;
                         }
-                        // Exceeds `max_size` permanently (since `[start..end)` only grows!).
-                        continue;
+                        if let Some((comb_start, comb_align)) = Self::recheck_within_waste_budget(
+                            wanted,
+                            members,
+                            &skipped[..write],
+                            &skipped[i + 1..],
+                            idx,
+                            new_start..new_end,
+                            cand_align,
+                            config.max_size,
+                        ) {
+                            start = comb_start;
+                            end = new_end;
+                            max_align = comb_align;
+                            members.push(idx);
+                            continue;
+                        }
                     }
                     skipped[write] = idx;
                     write += 1;
@@ -205,7 +247,8 @@ impl Coalescer {
                 }
                 left_cursor = idx;
                 let cand_end = cand.end();
-                if start.saturating_sub(cand_end) > config.distance {
+                let gap = start.saturating_sub(cand_end);
+                if gap > config.distance {
                     // Could still have an earlier entry with a larger `cand_end`, or become
                     // reachable if `start` moves left; keep in `skipped` only if its own size fits.
                     if cand.len <= config.max_size {
@@ -217,10 +260,26 @@ impl Coalescer {
                 let new_start = Self::align_down(start.min(cand.offset), cand_align);
                 let new_end = end.max(cand_end);
                 if new_end.saturating_sub(new_start) <= config.max_size {
-                    start = new_start;
-                    end = new_end;
-                    max_align = cand_align;
-                    members.push(idx);
+                    if gap <= config.unconditional_gap {
+                        start = new_start;
+                        end = new_end;
+                        max_align = cand_align;
+                        members.push(idx);
+                    } else if let Some((comb_start, comb_align)) = Self::admit_with_skipped(
+                        wanted,
+                        members,
+                        &mut skipped,
+                        idx,
+                        new_start..new_end,
+                        cand_align,
+                        config.max_size,
+                    ) {
+                        start = comb_start;
+                        end = new_end;
+                        max_align = comb_align;
+                    } else {
+                        skipped.push(idx);
+                    }
                 }
                 // Oversized neighbor (`new_end - new_start > max_size`) is skipped permanently!
             }
@@ -229,7 +288,8 @@ impl Coalescer {
             while right_cursor < wanted.len() {
                 let idx = right_cursor;
                 let cand = wanted[idx];
-                if cand.offset.saturating_sub(end) > config.distance {
+                let gap = cand.offset.saturating_sub(end);
+                if gap > config.distance {
                     break;
                 }
                 right_cursor += 1;
@@ -237,10 +297,26 @@ impl Coalescer {
                 let new_start = Self::align_down(start.min(cand.offset), cand_align);
                 let new_end = end.max(cand.end());
                 if new_end.saturating_sub(new_start) <= config.max_size {
-                    start = new_start;
-                    end = new_end;
-                    max_align = cand_align;
-                    members.push(idx);
+                    if gap <= config.unconditional_gap {
+                        start = new_start;
+                        end = new_end;
+                        max_align = cand_align;
+                        members.push(idx);
+                    } else if let Some((comb_start, comb_align)) = Self::admit_with_skipped(
+                        wanted,
+                        members,
+                        &mut skipped,
+                        idx,
+                        new_start..new_end,
+                        cand_align,
+                        config.max_size,
+                    ) {
+                        start = comb_start;
+                        end = new_end;
+                        max_align = comb_align;
+                    } else {
+                        skipped.push(idx);
+                    }
                 }
                 // Oversized neighbor (`new_end - new_start > max_size`) is skipped permanently!
             }
@@ -252,6 +328,112 @@ impl Coalescer {
 
         members.sort_unstable();
         Some((start..end, max_align))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn recheck_within_waste_budget(
+        wanted: &[CoalesceCandidate],
+        members: &[usize],
+        skipped_head: &[usize],
+        skipped_tail: &[usize],
+        cand_idx: usize,
+        range: Range<u64>,
+        mut comb_align: Alignment,
+        max_size: u64,
+    ) -> Option<(u64, Alignment)> {
+        let mut intervals = Vec::with_capacity(members.len() + 4);
+        for &m in members {
+            let c = wanted[m];
+            intervals.push((c.offset, c.end()));
+        }
+        let cand = wanted[cand_idx];
+        intervals.push((cand.offset, cand.end()));
+        for &s in skipped_head.iter().chain(skipped_tail.iter()) {
+            let sc = wanted[s];
+            if sc.offset >= range.start && sc.end() <= range.end {
+                let next_align = comb_align.max(sc.alignment);
+                let next_start = Self::align_down(range.start, next_align);
+                if range.end.saturating_sub(next_start) <= max_size {
+                    comb_align = next_align;
+                    intervals.push((sc.offset, sc.end()));
+                }
+            }
+        }
+        let comb_start = Self::align_down(range.start, comb_align);
+        let span = range.end.saturating_sub(comb_start);
+        if span <= max_size && span <= Self::union_len(&mut intervals).saturating_mul(2) {
+            Some((comb_start, comb_align))
+        } else {
+            None
+        }
+    }
+
+    fn admit_with_skipped(
+        wanted: &[CoalesceCandidate],
+        members: &mut Vec<usize>,
+        skipped: &mut Vec<usize>,
+        cand_idx: usize,
+        range: Range<u64>,
+        mut comb_align: Alignment,
+        max_size: u64,
+    ) -> Option<(u64, Alignment)> {
+        let mut intervals = Vec::with_capacity(members.len() + skipped.len() + 1);
+        for &m in members.iter() {
+            let c = wanted[m];
+            intervals.push((c.offset, c.end()));
+        }
+        let cand = wanted[cand_idx];
+        intervals.push((cand.offset, cand.end()));
+        for &s in skipped.iter() {
+            let sc = wanted[s];
+            if sc.offset >= range.start && sc.end() <= range.end {
+                let next_align = comb_align.max(sc.alignment);
+                let next_start = Self::align_down(range.start, next_align);
+                if range.end.saturating_sub(next_start) <= max_size {
+                    comb_align = next_align;
+                    intervals.push((sc.offset, sc.end()));
+                }
+            }
+        }
+        let comb_start = Self::align_down(range.start, comb_align);
+        let span = range.end.saturating_sub(comb_start);
+        if span > max_size {
+            return None;
+        }
+        let useful = Self::union_len(&mut intervals);
+        if span > useful.saturating_mul(2) {
+            return None;
+        }
+        skipped.retain(|&s| {
+            let sc = wanted[s];
+            if sc.offset >= range.start && sc.end() <= range.end && sc.alignment <= comb_align {
+                members.push(s);
+                false
+            } else {
+                true
+            }
+        });
+        members.push(cand_idx);
+        Some((comb_start, comb_align))
+    }
+
+    fn union_len(intervals: &mut [(u64, u64)]) -> u64 {
+        if intervals.is_empty() {
+            return 0;
+        }
+        intervals.sort_unstable_by_key(|&(s, _)| s);
+        let mut total = 0u64;
+        let (mut cur_s, mut cur_e) = intervals[0];
+        for &(s, e) in &intervals[1..] {
+            if s <= cur_e {
+                cur_e = cur_e.max(e);
+            } else {
+                total = total.saturating_add(cur_e.saturating_sub(cur_s));
+                cur_s = s;
+                cur_e = e;
+            }
+        }
+        total.saturating_add(cur_e.saturating_sub(cur_s))
     }
 
     #[inline]
@@ -312,5 +494,112 @@ mod tests {
             assert_eq!(coalesced.alignment, Alignment::new(256));
             assert_eq!(coalesced.members, vec![1]);
         }
+    }
+
+    #[test]
+    fn object_store_waste_guard_rejects_sparse_narrow_projection_but_merges_dense_clusters() {
+        let cfg = CoalesceConfig::object_store();
+        let a1 = Alignment::new(1);
+
+        // 1. Exact TPC-H Q18 Parquet RowGroup geometry:
+        //    `l_orderkey` (120 KiB) --784 KiB unprojected gap-- `l_quantity` (86 KiB)
+        //    --763 KiB unprojected gap-- next RG `l_orderkey` (114 KiB).
+        //    Both gaps are < 1 MiB (`distance`), yet bridging them would amplify transfer by 4.8x!
+        let sparse = [
+            CoalesceCandidate::new(14 * 1024, 120 * 1024, a1),
+            CoalesceCandidate::new(918 * 1024, 86 * 1024, a1),
+            CoalesceCandidate::new(1_767 * 1024, 114 * 1024, a1),
+        ];
+        let r0 = Coalescer::coalesce(&sparse, 0, cfg).expect("seed 0");
+        assert_eq!(
+            r0.members,
+            vec![0],
+            "must not bridge 784 KiB gap for 120+86 KiB"
+        );
+        assert_eq!(r0.range, (14 * 1024)..(134 * 1024));
+
+        let r1 = Coalescer::coalesce(&sparse, 1, cfg).expect("seed 1");
+        assert_eq!(
+            r1.members,
+            vec![1],
+            "must not bridge 763 KiB gap for 86+114 KiB"
+        );
+
+        // 2. Dense multi-column cluster across a 600 KiB gap:
+        //    [500 KiB] --600 KiB gap-- [1 KiB][500 KiB] -> useful = 1,001 KiB, span = 1,601 KiB <= 2x!
+        let dense = [
+            CoalesceCandidate::new(0, 500 * 1024, a1),
+            CoalesceCandidate::new(1_100 * 1024, 1024, a1),
+            CoalesceCandidate::new(1_101 * 1024, 500 * 1024, a1),
+        ];
+        let rd = Coalescer::coalesce(&dense, 0, cfg).expect("dense seed 0");
+        assert_eq!(rd.members, vec![0, 1, 2]);
+        assert_eq!(rd.range, 0..(1_601 * 1024));
+
+        // 3. Nearby selective page/zone cluster within `unconditional_gap` (`<= 128 KiB`):
+        //    [16 KiB] --96 KiB gap-- [16 KiB] -> merged unconditionally to save S3 RTTs!
+        let nearby = [
+            CoalesceCandidate::new(0, 16 * 1024, a1),
+            CoalesceCandidate::new(112 * 1024, 16 * 1024, a1),
+        ];
+        let rn = Coalescer::coalesce(&nearby, 0, cfg).expect("nearby seed 0");
+        assert_eq!(rn.members, vec![0, 1]);
+        assert_eq!(rn.range, 0..(128 * 1024));
+    }
+
+    #[test]
+    fn skipped_candidates_preserve_alignment_and_max_size_under_waste_guard() {
+        let a1 = Alignment::new(1);
+        let a4096 = Alignment::new(4_096);
+        let a65536 = Alignment::new(65_536);
+
+        // 1. `admit_with_skipped` alignment contract:
+        //    `cand0` sits at `65_536..65_736` with `a65536` (initially skipped beyond `distance = 20_000`
+        //    from seed at `90_000..100_000`).
+        //    `cand1` at `68_000..80_000` (`a4096`) aligns `range.start` down from `68_000` to `65_536` (`comb_start`),
+        //    pulling `cand0` into `[comb_start, range.start)`!
+        //    `max_size = 34_500`: `100_000 - 65_536 = 34_464 <= 34_500` fits! When `cand0` is evaluated on
+        //    the next pass, `max_align` MUST be raised to `a65536` (never silently left at `a4096`!).
+        let cfg_align = CoalesceConfig::new(25_000, 34_500).with_unconditional_gap(4_096);
+        let wanted_align = [
+            CoalesceCandidate::new(65_536, 200, a65536),
+            CoalesceCandidate::new(68_000, 12_000, a4096),
+            CoalesceCandidate::new(90_000, 10_000, a1),
+        ];
+        let ra = Coalescer::coalesce(&wanted_align, 2, cfg_align).expect("seed 2");
+        assert_eq!(ra.members, vec![0, 1, 2]);
+        assert_eq!(ra.alignment, a65536);
+        assert_eq!(ra.range.start % 65_536, 0);
+        assert!(ra.range.end - ra.range.start <= 34_500);
+
+        // 2. If `cand0` at `65_600..65_800` requires `a65536` (`align_down(65_600, 65536) = 65_536`)
+        //    with `max_size = 34_400` (`100_000 - 65_536 = 34_464 > 34_400`), `cand0` MUST be rejected
+        //    without violating `max_size` (`cand1` with `a4096` aligns `69_632` -> `100_000 - 69_632 = 30_368 <= 34_400`).
+        let cfg_tight = CoalesceConfig::new(25_000, 34_400).with_unconditional_gap(4_096);
+        let wanted_tight = [
+            CoalesceCandidate::new(65_600, 200, a65536),
+            CoalesceCandidate::new(70_000, 12_000, a4096),
+            CoalesceCandidate::new(90_000, 10_000, a1),
+        ];
+        let rt = Coalescer::coalesce(&wanted_tight, 2, cfg_tight).expect("seed 2 tight");
+        assert_eq!(rt.members, vec![1, 2]);
+        assert_eq!(rt.alignment, a4096);
+        assert!(rt.range.end - rt.range.start <= 34_400);
+
+        // 3. Phantom-bytes guard: an interior skipped candidate whose `a65536` alignment exceeds `max_size`
+        //    must NOT contribute phantom `useful` bytes to admit another sparse candidate!
+        let cfg_phantom = CoalesceConfig::new(40_000, 50_000).with_unconditional_gap(1_024);
+        let wanted_phantom = [
+            // Seed at 50_000..60_000 (10k useful). Aligning down to 65_536 would start at 0 -> span >= 95k > 50k!
+            CoalesceCandidate::new(50_000, 10_000, a1),
+            // Interior candidate 70_000..85_000 (15k) requiring `a65536`: `align_down(50_000, 65536) = 0`,
+            // pushing `span = 85_000 > max_size (50_000)` -> permanently oversized due to alignment!
+            CoalesceCandidate::new(70_000, 15_000, a65536),
+            // Candidate at 85_000..95_000 (10k, `a1`): without phantom 15k from item 1, useful = 20k,
+            // span = 45_000 > 2 * 20_000 (40_000) -> MUST be rejected!
+            CoalesceCandidate::new(85_000, 10_000, a1),
+        ];
+        let rp = Coalescer::coalesce(&wanted_phantom, 0, cfg_phantom).expect("seed 0 phantom");
+        assert_eq!(rp.members, vec![0]);
     }
 }

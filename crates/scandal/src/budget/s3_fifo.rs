@@ -18,10 +18,13 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::hash::Hash;
+use std::sync::Arc;
 
 use hashbrown::HashMap;
 use parking_lot::Mutex;
 use rustc_hash::{FxBuildHasher, FxHashSet};
+
+use super::segment_budget::HostMemoryAccountant;
 
 /// Tier classification protecting structural/dictionary metadata from cold data-page churn.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -91,6 +94,7 @@ struct S3FifoInner<K, V> {
     small_target_bytes: usize,
     pinned_cap_bytes: usize,
     max_ghost_entries: usize,
+    accountant: Option<Arc<dyn HostMemoryAccountant>>,
 
     entries: HashMap<K, ResidentEntry<V>, FxBuildHasher>,
     pinned_fifo: VecDeque<K>,
@@ -111,8 +115,27 @@ struct S3FifoInner<K, V> {
     main_evictions: u64,
 }
 
+impl<K, V> Drop for S3FifoInner<K, V> {
+    fn drop(&mut self) {
+        let reclaimed = self
+            .pinned_bytes
+            .saturating_add(self.small_bytes)
+            .saturating_add(self.main_bytes);
+        if reclaimed > 0
+            && let Some(ref acc) = self.accountant
+        {
+            acc.shrink(reclaimed);
+        }
+    }
+}
+
 impl<K: Clone + Eq + Hash, V: Clone> S3FifoInner<K, V> {
-    fn new(data_cap_bytes: usize, pinned_cap_bytes: usize, max_ghost_entries: usize) -> Self {
+    fn new(
+        data_cap_bytes: usize,
+        pinned_cap_bytes: usize,
+        max_ghost_entries: usize,
+        accountant: Option<Arc<dyn HostMemoryAccountant>>,
+    ) -> Self {
         // S3-FIFO canonical split: 10% Small probationary FIFO, 90% Main protected FIFO.
         let small_target_bytes = (data_cap_bytes / 10).max(1);
         Self {
@@ -120,6 +143,7 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoInner<K, V> {
             small_target_bytes,
             pinned_cap_bytes,
             max_ghost_entries: max_ghost_entries.max(64),
+            accountant,
             entries: HashMap::with_hasher(FxBuildHasher),
             pinned_fifo: VecDeque::new(),
             small_fifo: VecDeque::new(),
@@ -138,6 +162,33 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoInner<K, V> {
         }
     }
 
+    #[inline]
+    fn try_grow_accountant(&self, bytes: usize) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        match self.accountant {
+            Some(ref acc) => acc.try_grow(bytes).is_ok(),
+            None => true,
+        }
+    }
+
+    #[inline]
+    fn shrink_accountant(&self, bytes: usize) {
+        if bytes > 0
+            && let Some(ref acc) = self.accountant
+        {
+            acc.shrink(bytes);
+        }
+    }
+
+    #[inline]
+    fn resident_bytes(&self) -> usize {
+        self.pinned_bytes
+            .saturating_add(self.small_bytes)
+            .saturating_add(self.main_bytes)
+    }
+
     fn get(&mut self, key: &K) -> Option<V> {
         if let Some(entry) = self.entries.get_mut(key) {
             entry.freq = (entry.freq + 1).min(3);
@@ -149,16 +200,39 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoInner<K, V> {
         }
     }
 
+    fn contains(&self, key: &K) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    fn get_if_present(&mut self, key: &K) -> Option<V> {
+        let entry = self.entries.get_mut(key)?;
+        entry.freq = (entry.freq + 1).min(3);
+        self.hits += 1;
+        Some(entry.value.clone())
+    }
+
     fn insert(&mut self, key: K, value: V, weight_bytes: usize, tier: CacheTier) -> bool {
         let weight = weight_bytes.max(1);
 
         // Update in place if already resident.
         if let Some(existing) = self.entries.get_mut(&key) {
             let old_w = existing.weight_bytes;
+            let loc = existing.loc;
+            if weight > old_w {
+                let delta = weight - old_w;
+                if let Some(ref acc) = self.accountant
+                    && acc.try_grow(delta).is_err()
+                {
+                    return false;
+                }
+            }
             existing.value = value;
             existing.weight_bytes = weight;
             existing.freq = (existing.freq + 1).min(3);
-            match existing.loc {
+            if weight < old_w {
+                self.shrink_accountant(old_w - weight);
+            }
+            match loc {
                 ResidentLoc::Pinned => {
                     self.pinned_bytes = self
                         .pinned_bytes
@@ -189,6 +263,9 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoInner<K, V> {
                             break;
                         }
                     }
+                    if !self.try_grow_accountant(weight) {
+                        return false;
+                    }
                     self.pinned_bytes = self.pinned_bytes.saturating_add(weight);
                     self.pinned_fifo.push_back(key.clone());
                     self.entries.insert(
@@ -206,26 +283,32 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoInner<K, V> {
                 if weight > self.data_cap_bytes || self.data_cap_bytes == 0 {
                     return false;
                 }
-                self.admit_to_main(key, value, weight);
-                true
+                self.admit_to_main(key, value, weight)
             }
             CacheTier::Data => {
                 if weight > self.data_cap_bytes || self.data_cap_bytes == 0 {
                     return false;
                 }
-                if self.ghost_set.remove(&key) {
-                    self.ghost_hits += 1;
-                    self.admit_to_main(key, value, weight);
+                if self.ghost_set.contains(&key) {
+                    if self.admit_to_main(key.clone(), value, weight) {
+                        self.ghost_set.remove(&key);
+                        self.ghost_hits += 1;
+                        true
+                    } else {
+                        false
+                    }
                 } else {
-                    self.admit_to_small(key, value, weight);
+                    self.admit_to_small(key, value, weight)
                 }
-                true
             }
         }
     }
 
-    fn admit_to_small(&mut self, key: K, value: V, weight: usize) {
+    fn admit_to_small(&mut self, key: K, value: V, weight: usize) -> bool {
         self.evict_before_admit(weight);
+        if !self.try_grow_accountant(weight) {
+            return false;
+        }
         self.small_bytes = self.small_bytes.saturating_add(weight);
         self.small_fifo.push_back(key.clone());
         self.entries.insert(
@@ -238,10 +321,14 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoInner<K, V> {
             },
         );
         self.evict_data_if_needed();
+        true
     }
 
-    fn admit_to_main(&mut self, key: K, value: V, weight: usize) {
+    fn admit_to_main(&mut self, key: K, value: V, weight: usize) -> bool {
         self.evict_before_admit(weight);
+        if !self.try_grow_accountant(weight) {
+            return false;
+        }
         self.main_bytes = self.main_bytes.saturating_add(weight);
         self.main_fifo.push_back(key.clone());
         self.entries.insert(
@@ -254,6 +341,7 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoInner<K, V> {
             },
         );
         self.evict_data_if_needed();
+        true
     }
 
     fn evict_before_admit(&mut self, incoming_weight: usize) {
@@ -307,6 +395,7 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoInner<K, V> {
                 return true;
             }
             // Cold one-hit-wonder (`freq == 0`) -> evict immediately and record key in Ghost!
+            self.shrink_accountant(entry.weight_bytes);
             self.small_evictions += 1;
             self.record_ghost(k);
             return true;
@@ -327,6 +416,7 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoInner<K, V> {
                 continue;
             }
             self.main_bytes = self.main_bytes.saturating_sub(entry.weight_bytes);
+            self.shrink_accountant(entry.weight_bytes);
             self.main_evictions += 1;
             return true;
         }
@@ -364,12 +454,27 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoInner<K, V> {
                 continue;
             }
             self.pinned_bytes = self.pinned_bytes.saturating_sub(entry.weight_bytes);
+            self.shrink_accountant(entry.weight_bytes);
             return true;
         }
         false
     }
 
-    fn clear(&mut self) {
+    fn evict_up_to(&mut self, target_bytes: usize) -> usize {
+        if target_bytes == 0 || self.resident_bytes() == 0 {
+            return 0;
+        }
+        let start = self.resident_bytes();
+        while start.saturating_sub(self.resident_bytes()) < target_bytes {
+            if !self.evict_one_data() && !self.evict_one_pinned() {
+                break;
+            }
+        }
+        start.saturating_sub(self.resident_bytes())
+    }
+
+    fn clear(&mut self) -> usize {
+        let reclaimed = self.resident_bytes();
         self.entries.clear();
         self.pinned_fifo.clear();
         self.small_fifo.clear();
@@ -379,6 +484,8 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoInner<K, V> {
         self.pinned_bytes = 0;
         self.small_bytes = 0;
         self.main_bytes = 0;
+        self.shrink_accountant(reclaimed);
+        reclaimed
     }
 
     fn stats(&self) -> S3FifoStats {
@@ -434,6 +541,42 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
         Self::with_shards(data_cap_bytes, pinned_cap_bytes, default_shards, 4_096)
     }
 
+    /// Creates an `S3FifoCache` sized for fixed-size blocks (`block_size_bytes`, e.g. `256 KiB`),
+    /// choosing a power-of-two shard count (`1..=8`) so each shard holds at least `8` blocks.
+    #[must_use]
+    pub fn new_for_block_size(
+        data_cap_bytes: usize,
+        pinned_cap_bytes: usize,
+        block_size_bytes: usize,
+    ) -> Self {
+        let blk = block_size_bytes.max(1);
+        let total = data_cap_bytes.saturating_add(pinned_cap_bytes);
+        let min_per_shard = blk.saturating_mul(8).max(256 * 1024);
+        let raw_shards = (total / min_per_shard).clamp(1, 8);
+        let shards_pow2 = if raw_shards >= 8 {
+            8
+        } else if raw_shards >= 4 {
+            4
+        } else if raw_shards >= 2 {
+            2
+        } else {
+            1
+        };
+        Self::with_shards(data_cap_bytes, pinned_cap_bytes, shards_pow2, 4_096)
+    }
+
+    /// Attaches an external [`HostMemoryAccountant`] to every shard so all resident entries call
+    /// `try_grow` on insert and `shrink` on eviction, `clear`, and `Drop`.
+    #[must_use]
+    pub fn with_accountant(self, accountant: Arc<dyn HostMemoryAccountant>) -> Self {
+        for s in &self.shards {
+            let mut guard = s.lock();
+            let _ = guard.clear();
+            guard.accountant = Some(Arc::clone(&accountant));
+        }
+        self
+    }
+
     /// Returns `true` when both data and pinned cache capacities are zero (disabled / uncached mode).
     #[inline]
     #[must_use]
@@ -467,6 +610,7 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
                     per_shard_data,
                     per_shard_pinned,
                     per_shard_ghost,
+                    None,
                 ))
             })
             .collect::<Vec<_>>()
@@ -493,6 +637,18 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
     #[must_use]
     pub fn get(&self, key: &K) -> Option<V> {
         self.shards[self.shard_idx(key)].lock().get(key)
+    }
+
+    /// Non-mutating membership check that does not alter `hits`, `misses`, or frequency counters.
+    #[must_use]
+    pub fn contains(&self, key: &K) -> bool {
+        self.shards[self.shard_idx(key)].lock().contains(key)
+    }
+
+    /// Looks up `key`, incrementing `hits` and `freq` on hit without incrementing `misses` on miss.
+    #[must_use]
+    pub fn get_if_present(&self, key: &K) -> Option<V> {
+        self.shards[self.shard_idx(key)].lock().get_if_present(key)
     }
 
     /// Inserts `(key, value)` with `weight_bytes` into `tier` (`CacheTier::Data` or `CacheTier::Pinned`).
@@ -581,9 +737,44 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
 
     /// Clears all resident and ghost entries across all shards.
     pub fn clear(&self) {
+        let _ = self.clear_reclaimed();
+    }
+
+    /// Clears all resident and ghost entries across all shards, returning total bytes reclaimed.
+    pub fn clear_reclaimed(&self) -> usize {
+        let mut total = 0usize;
         for s in &self.shards {
-            s.lock().clear();
+            total = total.saturating_add(s.lock().clear());
         }
+        total
+    }
+
+    /// Evicts up to `target_bytes` across shards under external memory pressure, returning bytes reclaimed.
+    pub fn evict_bytes(&self, target_bytes: usize) -> usize {
+        if target_bytes == 0 {
+            return 0;
+        }
+        let mut remaining = target_bytes;
+        let mut reclaimed = 0usize;
+        for s in &self.shards {
+            if remaining == 0 {
+                break;
+            }
+            let freed = s.lock().evict_up_to(remaining);
+            reclaimed = reclaimed.saturating_add(freed);
+            remaining = remaining.saturating_sub(freed);
+        }
+        reclaimed
+    }
+
+    /// Total resident bytes (`pinned_bytes + small_bytes + main_bytes`) across all shards.
+    #[must_use]
+    pub fn resident_bytes(&self) -> usize {
+        let mut total = 0usize;
+        for s in &self.shards {
+            total = total.saturating_add(s.lock().resident_bytes());
+        }
+        total
     }
 
     /// Aggregates [`S3FifoStats`] across all shards.

@@ -14,7 +14,7 @@ scandal-vortex = { workspace = true }
 scandal-parquet = { workspace = true }
 scandal-iceberg = { workspace = true }
 scandal-orc = { workspace = true }
-scandal-datafusion = { workspace = true }
+scandal-datafusion = { workspace = true, features = ["probe", "duckdb"] }
 datafusion = { workspace = true, features = ["sql", "string_expressions"] }
 vortex-datafusion = { workspace = true }
 arrow-array = { workspace = true }
@@ -88,6 +88,14 @@ harness = false
 
 [[bench]]
 name = "evidence_roi_bench"
+harness = false
+
+[[bench]]
+name = "runtime_bench"
+harness = false
+
+[[bench]]
+name = "optimizer_rules_bench"
 harness = false
 
 [[bin]]

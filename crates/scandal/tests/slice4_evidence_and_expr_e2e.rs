@@ -700,8 +700,9 @@ fn secondary_index_candidates_exact_and_two_factor_roi_gate() -> VortexResult<()
     assert!(k_decodes_ratio_no >= 1);
 
     //    c) REJECTED on S3 by minimum leaf floor (`est_k_leaf_bytes = 512 KiB < 1 MiB` when object-store
-    //       coalescing `distance >= 512 KiB` is active), even though `32 KiB / 512 KiB = 6.25% <= 20%` —
-    //       AND ACCEPTED on NVMe (`CoalesceConfig::nvme()`, `distance < 512 KiB`)!
+    //       coalescing `distance >= 256 KiB` is active — both `CoalesceConfig::object_store()` `1 MiB`
+    //       and BDP-calibrated `256 KiB / 64 KiB`), even though `32 KiB / 512 KiB = 6.25% <= 20%` —
+    //       AND ACCEPTED on NVMe (`CoalesceConfig::nvme()`, `distance < 256 KiB`)!
     let (out_s3_small, calls_s3_small, k_gets_s3_small, k_decodes_s3_small, _) =
         run_indexed_scan_case(
             EvidenceCost::IoIndex {
@@ -718,6 +719,22 @@ fn secondary_index_candidates_exact_and_two_factor_roi_gate() -> VortexResult<()
     );
     assert!(k_gets_s3_small >= 1);
     assert!(k_decodes_s3_small >= 1);
+
+    let (out_s3_256k, calls_s3_256k, k_gets_s3_256k, k_decodes_s3_256k, _) = run_indexed_scan_case(
+        EvidenceCost::IoIndex {
+            estimated_bytes: 32 * 1_024,
+        },
+        IndexEvidence::Exact(exact_rs.clone()),
+        Some(CoalesceConfig::new(256 * 1_024, 16 * 1_048_576).with_unconditional_gap(64 * 1_024)),
+        512 * 1_024,
+    )?;
+    assert_eq!(out_s3_256k, vec![7_770]);
+    assert_eq!(
+        calls_s3_256k, 0,
+        "S3 256 KiB / 64 KiB coalescing must also enforce est_leaf_bytes >= 1 MiB RTT floor!"
+    );
+    assert!(k_gets_s3_256k >= 1);
+    assert!(k_decodes_s3_256k >= 1);
 
     let (out_nvme_small, calls_nvme_small, k_gets_nvme_small, k_decodes_nvme_small, _) =
         run_indexed_scan_case(

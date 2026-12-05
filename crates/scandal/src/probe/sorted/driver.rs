@@ -85,6 +85,10 @@ enum ActiveWave<K> {
         targets: Vec<ReadTarget>,
         carried: ReadBuffers,
     },
+    DecodingMatches {
+        remaining: VecDeque<MatchedChunk>,
+        bufs: ReadBuffers,
+    },
     DrainingBatches(VecDeque<ArrayRef>),
 }
 
@@ -443,6 +447,43 @@ impl<K: ProbeKey> SortedProbe<K> {
     fn step_probing(&mut self) -> VortexResult<SortedProbeProgress> {
         loop {
             match std::mem::replace(&mut self.wave, ActiveWave::Idle) {
+                ActiveWave::DecodingMatches {
+                    mut remaining,
+                    bufs,
+                } => {
+                    while let Some(m) = remaining.pop_front() {
+                        self.col_cache.clear();
+                        let chunk_plan =
+                            Arc::clone(&self.files[m.file_idx].chunks()[m.chunk_idx].plan);
+                        let arr = self.decode_chunk_plan(&chunk_plan, &m.matched, &bufs)?;
+                        let n = u64::try_from(arr.len()).unwrap_or(0);
+                        if n > 0 {
+                            self.rows_matched = self.rows_matched.saturating_add(n);
+                            if !remaining.is_empty() {
+                                self.wave = ActiveWave::DecodingMatches { remaining, bufs };
+                            } else if !self.keys.has_pending() {
+                                self.state =
+                                    if self.keys.is_done() && !self.has_unsealed_exclude_chunks() {
+                                        SortedProbeState::Done
+                                    } else if self.keys.is_done() {
+                                        SortedProbeState::Probing
+                                    } else {
+                                        SortedProbeState::NeedKeys
+                                    };
+                            }
+                            return Ok(SortedProbeProgress::Batch(arr));
+                        }
+                    }
+                    if !self.keys.has_pending() {
+                        self.state = if self.keys.is_done() && !self.has_unsealed_exclude_chunks() {
+                            SortedProbeState::Done
+                        } else if self.keys.is_done() {
+                            SortedProbeState::Probing
+                        } else {
+                            SortedProbeState::NeedKeys
+                        };
+                    }
+                }
                 ActiveWave::DrainingBatches(mut queue) => {
                     if let Some(batch) = queue.pop_front() {
                         if !queue.is_empty() {
@@ -583,13 +624,16 @@ impl<K: ProbeKey> SortedProbe<K> {
                 } => match batch.poll() {
                     ReadBatchStep::Ready(res) => {
                         let handles = res.map_err(|e| vortex_err!("{e}"))?;
+                        if self.hot_buffers.len() > 16 {
+                            self.hot_buffers.clear();
+                        }
                         let mut entries = carried.into_entries();
                         for (t, h) in targets.into_iter().zip(handles) {
                             self.hot_buffers.insert(t, h.clone());
                             entries.push((t, h));
                         }
                         let all_bufs = ReadBuffers::from_entries(entries);
-                        self.materialize_matches(matches, &all_bufs)?;
+                        self.materialize_matches(matches, all_bufs)?;
                     }
                     ReadBatchStep::Blocked(waiter) => {
                         self.wave = ActiveWave::FetchingPayload {
@@ -733,7 +777,7 @@ impl<K: ProbeKey> SortedProbe<K> {
         base_entries.extend(extra_carried);
         let merged_bufs = ReadBuffers::from_entries(base_entries);
         if payload_targets.is_empty() {
-            return self.materialize_matches(matches, &merged_bufs);
+            return self.materialize_matches(matches, merged_bufs);
         }
 
         let mut builder = ReadBatchBuilder::with_capacity(payload_targets.len());
@@ -756,35 +800,41 @@ impl<K: ProbeKey> SortedProbe<K> {
     fn materialize_matches(
         &mut self,
         matches: Vec<MatchedChunk>,
-        bufs: &ReadBuffers,
+        bufs: ReadBuffers,
     ) -> VortexResult<()> {
-        let mut batches = VecDeque::with_capacity(matches.len());
-        for m in matches {
-            self.col_cache.clear();
-            let chunk_plan = Arc::clone(&self.files[m.file_idx].chunks()[m.chunk_idx].plan);
-            let arr = self.decode_chunk_plan(&chunk_plan, &m.matched, bufs)?;
-            let n = u64::try_from(arr.len()).unwrap_or(0);
-            if n > 0 {
-                self.rows_matched = self.rows_matched.saturating_add(n);
-                batches.push_back(arr);
-            }
-        }
-
         // When `KeyOrdered` runs over > 1 overlapping sorted runs in the same wave, merge batches
         // stably by `(key_col, self.order)` so output strictly honors `SortOrder` (`R9`)!
         if self.order_mode == SortedProbeOrderMode::KeyOrdered
             && self.files.len() > 1
-            && batches.len() > 1
+            && matches.len() > 1
         {
-            let merged = self.merge_key_ordered_wave(batches.into_iter().collect())?;
-            let mut single = VecDeque::with_capacity(1);
-            single.push_back(merged);
-            self.wave = ActiveWave::DrainingBatches(single);
+            let mut batches = Vec::with_capacity(matches.len());
+            for m in matches {
+                self.col_cache.clear();
+                let chunk_plan = Arc::clone(&self.files[m.file_idx].chunks()[m.chunk_idx].plan);
+                let arr = self.decode_chunk_plan(&chunk_plan, &m.matched, &bufs)?;
+                let n = u64::try_from(arr.len()).unwrap_or(0);
+                if n > 0 {
+                    self.rows_matched = self.rows_matched.saturating_add(n);
+                    batches.push(arr);
+                }
+            }
+            if batches.len() > 1 {
+                let merged = self.merge_key_ordered_wave(batches)?;
+                let mut single = VecDeque::with_capacity(1);
+                single.push_back(merged);
+                self.wave = ActiveWave::DrainingBatches(single);
+            } else if !batches.is_empty() {
+                self.wave = ActiveWave::DrainingBatches(VecDeque::from(batches));
+            }
             return Ok(());
         }
 
-        if !batches.is_empty() {
-            self.wave = ActiveWave::DrainingBatches(batches);
+        if !matches.is_empty() {
+            self.wave = ActiveWave::DecodingMatches {
+                remaining: VecDeque::from(matches),
+                bufs,
+            };
         }
         Ok(())
     }

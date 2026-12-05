@@ -3419,6 +3419,7 @@ dependencies = [
  "roaring",
  "rustc-hash",
  "scandal",
+ "scandal-duckdb-format",
  "scandal-iceberg",
  "scandal-orc",
  "scandal-parquet",
@@ -3441,6 +3442,32 @@ dependencies = [
  "vortex-session",
  "vortex-temporal",
  "vortex-uuid",
+]
+
+[[package]]
+name = "scandal-duckdb-format"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "futures",
+ "parking_lot 0.12.5",
+ "rustc-hash",
+ "scandal",
+ "scandal-vortex",
+ "tempfile",
+ "tokio",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-expr",
+ "vortex-file",
+ "vortex-functions",
+ "vortex-io",
+ "vortex-layout",
+ "vortex-mask",
+ "vortex-scan",
+ "vortex-session",
+ "vortex-temporal",
 ]
 
 [[package]]

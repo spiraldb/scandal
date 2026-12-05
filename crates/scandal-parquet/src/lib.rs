@@ -415,7 +415,7 @@ impl ParquetPlanBuilder {
             );
             let live = zones.prune(&self.conjuncts, io).await?;
             if !live.is_empty() {
-                live_per_rg.push((rg_idx, Some(live)));
+                live_per_rg.push((rg_idx, Some(live), Some(zones.shared_cache())));
             }
         }
         self.build_from_live_rgs(metadata, schema_map, bloom_store, live_per_rg)
@@ -448,7 +448,7 @@ impl ParquetPlanBuilder {
                 continue;
             }
             if self.conjuncts.is_empty() {
-                live_per_rg.push((rg_idx, None));
+                live_per_rg.push((rg_idx, None, None));
             } else {
                 let zones = ParquetZoneSource::new(
                     rg_idx,
@@ -459,7 +459,7 @@ impl ParquetPlanBuilder {
                 );
                 let live = zones.prune_pages_sync(&self.conjuncts)?;
                 if !live.is_empty() {
-                    live_per_rg.push((rg_idx, Some(live)));
+                    live_per_rg.push((rg_idx, Some(live), Some(zones.shared_cache())));
                 }
             }
         }
@@ -471,7 +471,7 @@ impl ParquetPlanBuilder {
         metadata: Arc<ParquetMetaData>,
         schema_map: ParquetSchemaMap,
         bloom_store: Arc<ParquetBloomStore>,
-        live_per_rg: Vec<(usize, Option<RowSet>)>,
+        live_per_rg: Vec<(usize, Option<RowSet>, Option<stats::RowGroupZoneCache>)>,
     ) -> VortexResult<Arc<Plan>> {
         let arrow_meta = schema_map.arrow_metadata().clone();
         let effective_file_len = self.file_len.unwrap_or(u64::MAX);
@@ -481,12 +481,13 @@ impl ParquetPlanBuilder {
         let mut rg_plans = Vec::with_capacity(num_surviving_rgs);
         let mut total_rows = 0u64;
 
-        for (rg_idx, live_opt) in live_per_rg {
+        for (rg_idx, live_opt, cache_opt) in live_per_rg {
             let rg_rows = u64::try_from(metadata.row_group(rg_idx).num_rows()).unwrap_or(0);
             if rg_rows == 0 {
                 continue;
             }
 
+            let rg_zone_cache = cache_opt.unwrap_or_default();
             let shared_dicts = Arc::new(SharedRowGroupDictCache::new());
             let windows = self.compute_row_group_windows(
                 &metadata,
@@ -507,13 +508,14 @@ impl ParquetPlanBuilder {
                 }
                 total_rows = total_rows.saturating_add(win_len);
 
-                let zones = Arc::new(ParquetZoneSource::new_for_windows(
+                let zones = Arc::new(ParquetZoneSource::new_for_windows_with_cache(
                     rg_idx,
                     std::slice::from_ref(&win),
                     Arc::clone(&metadata),
                     schema_map.clone(),
                     self.session.clone(),
                     Arc::clone(&bloom_store),
+                    rg_zone_cache.clone(),
                 ));
 
                 let table = ParquetRowGroupFieldTable::new(

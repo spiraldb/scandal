@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 use futures::future::BoxFuture;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use vortex_array::aggregate_fn::fns::sum::Sum;
 use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
 use vortex_array::aggregate_fn::{AggregateFnRef, AggregateFnSatisfaction};
@@ -35,7 +35,10 @@ use scandal::plan::{
     ZoneMask,
 };
 
-use super::registry::{VortexLayoutLowerer, VortexLowerCx, VortexSharedState};
+use super::registry::{
+    DecodedZoneStatsCache, PrebuiltZoneStatColumns, VortexLayoutLowerer, VortexLowerCx,
+    VortexSharedState,
+};
 
 /// `VortexLayoutLowerer` for Vortex `ZonedLayout` (`vortex.zoned`).
 #[derive(Debug, Default)]
@@ -47,10 +50,13 @@ impl VortexLayoutLowerer for ZonedLowerer {
     }
 
     fn lower(&self, layout: &LayoutRef, cx: &VortexLowerCx<'_>) -> VortexResult<Arc<Plan>> {
-        let Some(data_layout) = layout.slot(0)? else {
+        let Some(data_layout) = cx.shared_state().get_or_try_slot(layout, 0)? else {
             vortex_bail!("ZonedLayout missing data child slot 0");
         };
         let data = cx.lower(&data_layout)?;
+        if cx.should_skip_zone_evidence() {
+            return Ok(data);
+        }
 
         let zone_len = layout
             .as_opt::<Zoned>()
@@ -58,7 +64,7 @@ impl VortexLayoutLowerer for ZonedLowerer {
             .unwrap_or(8192)
             .max(1);
         let row_count = data.row_count();
-        let stats_layout = layout.slot(1)?;
+        let stats_layout = cx.shared_state().get_or_try_slot(layout, 1)?;
         let aggregate_fns = layout
             .new_plan()
             .ok()
@@ -129,7 +135,7 @@ pub struct VortexZoneSource {
     shared_state: Arc<VortexSharedState>,
     session: VortexSession,
     cached_stats_table: OnceLock<Option<StructArray>>,
-    cached_zone_stats: OnceLock<Vec<ZoneStats>>,
+    cached_zone_stats: OnceLock<Arc<[ZoneStats]>>,
 }
 
 impl fmt::Debug for VortexZoneSource {
@@ -189,11 +195,36 @@ impl VortexZoneSource {
             let _ = self.cached_stats_table.set(None);
             return Ok(None);
         };
-        let Some(handle) = self.shared_state.get_preloaded(*seg_id) else {
+        let raw_id = *seg_id;
+        if let Some((table, z_stats)) = self.shared_state.decoded_zone_stats().get(raw_id) {
+            let _ = self.cached_stats_table.set(Some(table.clone()));
+            let _ = self.cached_zone_stats.set(z_stats);
+            return Ok(Some(table));
+        }
+        let Some(handle) = self.shared_state.get_preloaded(raw_id) else {
             return Ok(None);
         };
         let decoded = decode_flat_stats_handle(sl, flat, handle, &self.session)?;
+        let mut ctx = self.session.create_execution_ctx();
+        let extracted: Arc<[ZoneStats]> = Arc::from(extract_zone_stats_from_struct(
+            &decoded,
+            &self.col_dtype,
+            &mut ctx,
+        )?);
+        let prebuilt = Arc::new(build_prebuilt_stat_columns(
+            &extracted,
+            &self.col_dtype,
+            self.zone_len,
+            self.zone_len.saturating_mul(extracted.len() as u64),
+        ));
+        self.shared_state.decoded_zone_stats().insert_with_prebuilt(
+            raw_id,
+            decoded.clone(),
+            Arc::clone(&extracted),
+            prebuilt,
+        );
         let _ = self.cached_stats_table.set(Some(decoded.clone()));
+        let _ = self.cached_zone_stats.set(extracted);
         Ok(Some(decoded))
     }
 
@@ -255,20 +286,45 @@ impl VortexZoneSource {
         })
         .await?;
         let decoded = decode_flat_stats_handle(sl, flat, handle, &self.session)?;
+        if let Some(&seg_id) = sl.segment_ids().first() {
+            let mut ctx = self.session.create_execution_ctx();
+            let extracted: Arc<[ZoneStats]> = Arc::from(extract_zone_stats_from_struct(
+                &decoded,
+                &self.col_dtype,
+                &mut ctx,
+            )?);
+            let prebuilt = Arc::new(build_prebuilt_stat_columns(
+                &extracted,
+                &self.col_dtype,
+                self.zone_len,
+                self.zone_len.saturating_mul(extracted.len() as u64),
+            ));
+            self.shared_state.decoded_zone_stats().insert_with_prebuilt(
+                *seg_id,
+                decoded.clone(),
+                Arc::clone(&extracted),
+                prebuilt,
+            );
+            let _ = self.cached_zone_stats.set(extracted);
+        }
         let _ = self.cached_stats_table.set(Some(decoded.clone()));
         Ok(Some(decoded))
     }
 
     fn get_or_extract_zone_stats(&self, st: &StructArray) -> VortexResult<&[ZoneStats]> {
         if let Some(v) = self.cached_zone_stats.get() {
-            return Ok(v.as_slice());
+            return Ok(v.as_ref());
         }
         let mut ctx = self.session.create_execution_ctx();
-        let extracted = extract_zone_stats_from_struct(st, &self.col_dtype, &mut ctx)?;
+        let extracted: Arc<[ZoneStats]> = Arc::from(extract_zone_stats_from_struct(
+            st,
+            &self.col_dtype,
+            &mut ctx,
+        )?);
         let _ = self.cached_zone_stats.set(extracted);
         self.cached_zone_stats
             .get()
-            .map(Vec::as_slice)
+            .map(AsRef::as_ref)
             .ok_or_else(|| vortex_error::vortex_err!("OnceLock cached_zone_stats unset"))
     }
 }
@@ -307,7 +363,9 @@ impl EvidenceSource for VortexZoneSource {
         let Some(&seg_id) = sl.segment_ids().first() else {
             return EvidenceCost::InMemory;
         };
-        if self.shared_state.get_preloaded(*seg_id).is_some() {
+        if self.shared_state.decoded_zone_stats().contains(*seg_id)
+            || self.shared_state.get_preloaded(*seg_id).is_some()
+        {
             return EvidenceCost::InMemory;
         }
         let idx = usize::try_from(*seg_id).unwrap_or(usize::MAX);
@@ -343,6 +401,21 @@ impl EvidenceSource for VortexZoneSource {
         };
 
         Box::pin(async move {
+            if let Some(ref sl) = self.stats_layout
+                && let Some(&seg_id) = sl.segment_ids().first()
+                && let Some((_, z_arc, prebuilt)) =
+                    self.shared_state.decoded_zone_stats().get_full(*seg_id)
+                && base_z.saturating_add(nzones) <= z_arc.len()
+                && let Some(arr) = lookup_prebuilt_stat(
+                    &prebuilt,
+                    &agg,
+                    &stat_dtype,
+                    Some(base_z..(base_z + nzones)),
+                )?
+            {
+                return Ok(Some(arr));
+            }
+
             let Some(st) = self.resolve_stats_table(pre_decoded, staged_batch).await? else {
                 return Ok(None);
             };
@@ -706,6 +779,50 @@ impl EvidenceSource for VortexFileZoneSource {
 }
 
 #[derive(Debug)]
+struct VortexUniformZoneEvidence {
+    bounds: ZoneBounds,
+    root_dtype: DType,
+    cols: FxHashMap<FieldId, (Arc<[ZoneStats]>, Arc<PrebuiltZoneStatColumns>)>,
+}
+
+impl EvidenceSource for VortexUniformZoneEvidence {
+    fn zone_bounds(&self) -> ZoneBounds {
+        self.bounds.clone()
+    }
+
+    fn bind_zone_stat(
+        &self,
+        input: &BoundExpression,
+        agg: &AggregateFnRef,
+        stat_dtype: &DType,
+        _io: &mut IoCx<'_>,
+    ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
+        if FieldMaskOps::pure_field_path(input).is_none_or(|fp| fp.parts().len() > 1) {
+            return Box::pin(async { Ok(None) });
+        }
+        let Some(col_id) = FieldMaskOps::top_field_id(input) else {
+            return Box::pin(async { Ok(None) });
+        };
+        let Some((z_stats, prebuilt)) = self.cols.get(&col_id) else {
+            return Box::pin(async { Ok(None) });
+        };
+        if let Ok(Some(arr)) = lookup_prebuilt_stat(prebuilt, agg, stat_dtype, None) {
+            return Box::pin(async move { Ok(Some(arr)) });
+        }
+        let Some(col_dt) = self
+            .root_dtype
+            .as_struct_fields_opt()
+            .and_then(|sf| sf.field_by_index(col_id.0))
+        else {
+            return Box::pin(async { Ok(None) });
+        };
+        let opt_zones: Vec<Option<ZoneStats>> = z_stats.iter().cloned().map(Some).collect();
+        let res = ZoneStats::bind_stat_array(&opt_zones, &self.bounds, &col_dt, agg, stat_dtype);
+        Box::pin(async move { res })
+    }
+}
+
+#[derive(Debug)]
 struct VortexElementaryZoneEvidence {
     bounds: ZoneBounds,
     root_dtype: DType,
@@ -724,7 +841,7 @@ impl EvidenceSource for VortexElementaryZoneEvidence {
         stat_dtype: &DType,
         _io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
-        if !FieldMaskOps::pure_field_path(input).is_some_and(|fp| fp.parts().len() <= 1) {
+        if FieldMaskOps::pure_field_path(input).is_none_or(|fp| fp.parts().len() > 1) {
             return Box::pin(async { Ok(None) });
         }
         let Some(col_id) = FieldMaskOps::top_field_id(input) else {
@@ -759,20 +876,65 @@ impl VortexZonePruner {
         session: &VortexSession,
         io: &mut IoCx<'_>,
     ) -> VortexResult<Vec<Range<u64>>> {
+        let (surviving, _) =
+            Self::prune_windows_cached(footer, conjuncts, preloaded, None, object_id, session, io)
+                .await?;
+        Ok(surviving)
+    }
+
+    /// Evaluates `conjuncts` using an optional [`DecodedZoneStatsCache`] (populating it on miss),
+    /// returning `(surviving_windows, any_zone_satisfiable)`.
+    ///
+    /// When `any_zone_satisfiable` is `false` and no dynamic filters are active, all surviving
+    /// zones require row-level filter evaluation and zero zones can achieve `ConjunctSatisfaction::All`,
+    /// allowing `ZonedLowerer` to skip redundant per-morsel `VortexZoneSource` wrappers.
+    #[expect(clippy::single_range_in_vec_init)]
+    pub async fn prune_windows_cached(
+        footer: &Footer,
+        conjuncts: &[CompiledConjunct],
+        preloaded: &FxHashMap<u32, BufferHandle>,
+        zone_cache: Option<&DecodedZoneStatsCache>,
+        object_id: ObjectId,
+        session: &VortexSession,
+        io: &mut IoCx<'_>,
+    ) -> VortexResult<(Vec<Range<u64>>, bool)> {
+        let (surviving, sat_cols) = Self::prune_windows_with_satisfiable_cols(
+            footer, conjuncts, preloaded, zone_cache, object_id, session, io,
+        )
+        .await?;
+        Ok((surviving, !sat_cols.is_empty()))
+    }
+
+    /// Evaluates `conjuncts` using an optional [`DecodedZoneStatsCache`] (populating it on miss),
+    /// returning `(surviving_windows, satisfiable_cols)`.
+    #[expect(clippy::single_range_in_vec_init)]
+    pub async fn prune_windows_with_satisfiable_cols(
+        footer: &Footer,
+        conjuncts: &[CompiledConjunct],
+        preloaded: &FxHashMap<u32, BufferHandle>,
+        zone_cache: Option<&DecodedZoneStatsCache>,
+        object_id: ObjectId,
+        session: &VortexSession,
+        io: &mut IoCx<'_>,
+    ) -> VortexResult<(Vec<Range<u64>>, FxHashSet<FieldId>)> {
         let root_layout = footer.layout();
         let full_rows = root_layout.row_count();
         if full_rows == 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), FxHashSet::default()));
         }
-        if conjuncts.is_empty() || !conjuncts.iter().any(|c| c.falsify_proof.is_some()) {
-            return Ok(vec![0..full_rows]);
+        if conjuncts.is_empty()
+            || !conjuncts
+                .iter()
+                .any(|c| c.falsify_proof.is_some() || c.satisfy_proof.is_some())
+        {
+            return Ok((vec![0..full_rows], FxHashSet::default()));
         }
 
-        // Collect referenced filter columns ONLY from conjuncts with a non-empty `falsify_proof`.
+        // Collect referenced filter columns from conjuncts with a falsify or satisfy proof.
         let num_fields = root_layout.nslots().saturating_sub(1);
         let mut filter_cols: Vec<FieldId> = Vec::new();
         for c in conjuncts {
-            if c.falsify_proof.is_none() {
+            if c.falsify_proof.is_none() && c.satisfy_proof.is_none() {
                 continue;
             }
             match c.filter_cols.indices() {
@@ -816,9 +978,104 @@ impl VortexZonePruner {
                     && mask.len() > 0
                     && mask.value(0)
                 {
-                    return Ok(Vec::new());
+                    return Ok((Vec::new(), FxHashSet::default()));
                 }
             }
+        }
+
+        // Fast uniform-zone path: when every referenced column is a top-level `Zoned` layout sharing
+        // the same `(zone_len, nzones)`, evaluate proofs directly over cached `PrebuiltZoneStatColumns`
+        // in O(1) (`0` Vec clones, `0` boundary sorts, `0` binary searches, `0` scalar builder loops)!
+        if let Some((zone_len, nzones, uniform_cols)) = try_collect_uniform_prebuilt_cols(
+            root_layout,
+            &filter_cols,
+            footer.segment_map(),
+            preloaded,
+            zone_cache,
+            object_id,
+            session,
+            io,
+        )
+        .await?
+        {
+            if uniform_cols.is_empty() || nzones == 0 {
+                return Ok((vec![0..full_rows], FxHashSet::default()));
+            }
+            let uniform_ev = VortexUniformZoneEvidence {
+                bounds: ZoneBounds::Fixed {
+                    zone_len,
+                    row_count: full_rows,
+                },
+                root_dtype: root_layout.dtype().clone(),
+                cols: uniform_cols,
+            };
+            let mut falsified = vec![false; nzones];
+            for c in conjuncts {
+                if let Some(ref proof) = c.falsify_proof
+                    && let Some(Ok(mask)) = EvidenceEvaluator::eval_proof_now(
+                        proof,
+                        &uniform_ev,
+                        &uniform_ev.bounds,
+                        io,
+                        &mut exec_ctx,
+                    )
+                {
+                    for (z, f_slot) in falsified
+                        .iter_mut()
+                        .enumerate()
+                        .take(nzones.min(mask.len()))
+                    {
+                        if mask.value(z) {
+                            *f_slot = true;
+                        }
+                    }
+                }
+            }
+            let mut satisfiable_cols: FxHashSet<FieldId> = FxHashSet::default();
+            if falsified.iter().any(|&f| !f) {
+                for c in conjuncts {
+                    if let Some(ref proof) = c.satisfy_proof
+                        && let Some(Ok(mask)) = EvidenceEvaluator::eval_proof_now(
+                            proof,
+                            &uniform_ev,
+                            &uniform_ev.bounds,
+                            io,
+                            &mut exec_ctx,
+                        )
+                        && (0..nzones.min(mask.len())).any(|z| !falsified[z] && mask.value(z))
+                    {
+                        match c.filter_cols.indices() {
+                            Some(ids) => {
+                                satisfiable_cols.extend(ids.iter().copied());
+                            }
+                            None => {
+                                for i in 0..num_fields {
+                                    satisfiable_cols.insert(FieldId(i));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let mut surviving: Vec<Range<u64>> = Vec::new();
+            for (z, &is_false) in falsified.iter().enumerate() {
+                if is_false {
+                    continue;
+                }
+                let start = (z as u64).saturating_mul(zone_len);
+                if start >= full_rows {
+                    break;
+                }
+                let end = start.saturating_add(zone_len).min(full_rows);
+                if let Some(last) = surviving.last_mut()
+                    && last.end == start
+                {
+                    last.end = end;
+                } else {
+                    surviving.push(start..end);
+                }
+            }
+            return Ok((surviving, satisfiable_cols));
         }
 
         // Tier 2: Per-zone `ZonedLayout` auxiliary stats table falsification (supports both
@@ -836,6 +1093,7 @@ impl VortexZonePruner {
                 0,
                 footer.segment_map(),
                 preloaded,
+                zone_cache,
                 object_id,
                 session,
                 io,
@@ -852,7 +1110,7 @@ impl VortexZonePruner {
         }
 
         if col_zone_windows.is_empty() {
-            return Ok(vec![0..full_rows]);
+            return Ok((vec![0..full_rows], FxHashSet::default()));
         }
 
         split_points.sort_unstable();
@@ -863,7 +1121,7 @@ impl VortexZonePruner {
             .filter_map(|pair| (pair[0] < pair[1]).then_some(pair[0]..pair[1]))
             .collect();
         if spans.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), FxHashSet::default()));
         }
         let nzones = spans.len();
         let mut col_zones: FxHashMap<FieldId, Vec<Option<ZoneStats>>> = FxHashMap::default();
@@ -909,6 +1167,33 @@ impl VortexZonePruner {
             }
         }
 
+        let mut satisfiable_cols: FxHashSet<FieldId> = FxHashSet::default();
+        if falsified.iter().any(|&f| !f) {
+            for c in conjuncts {
+                if let Some(ref proof) = c.satisfy_proof
+                    && let Some(Ok(mask)) = EvidenceEvaluator::eval_proof_now(
+                        proof,
+                        &elem_evidence,
+                        &elem_evidence.bounds,
+                        io,
+                        &mut exec_ctx,
+                    )
+                    && (0..nzones.min(mask.len())).any(|z| !falsified[z] && mask.value(z))
+                {
+                    match c.filter_cols.indices() {
+                        Some(ids) => {
+                            satisfiable_cols.extend(ids.iter().copied());
+                        }
+                        None => {
+                            for i in 0..num_fields {
+                                satisfiable_cols.insert(FieldId(i));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let mut surviving: Vec<Range<u64>> = Vec::new();
         for (z, span) in spans.into_iter().enumerate() {
             if falsified[z] {
@@ -923,15 +1208,17 @@ impl VortexZonePruner {
             }
         }
 
-        Ok(surviving)
+        Ok((surviving, satisfiable_cols))
     }
 }
 
+#[expect(clippy::too_many_arguments)]
 async fn collect_field_zone_windows(
     layout: &LayoutRef,
     base_row: u64,
     segment_map: &[SegmentSpec],
     preloaded: &FxHashMap<u32, BufferHandle>,
+    zone_cache: Option<&DecodedZoneStatsCache>,
     object_id: ObjectId,
     session: &VortexSession,
     io: &mut IoCx<'_>,
@@ -953,6 +1240,7 @@ async fn collect_field_zone_windows(
             layout.dtype(),
             segment_map,
             preloaded,
+            zone_cache,
             object_id,
             session,
             io,
@@ -991,6 +1279,7 @@ async fn collect_field_zone_windows(
                     cur,
                     segment_map,
                     preloaded,
+                    zone_cache,
                     object_id,
                     session,
                     io,
@@ -1008,11 +1297,13 @@ async fn collect_field_zone_windows(
     Ok(None)
 }
 
+#[expect(clippy::too_many_arguments)]
 async fn decode_zone_stats_layout(
     zones_layout: &LayoutRef,
     col_dtype: &DType,
     segment_map: &[SegmentSpec],
     preloaded: &FxHashMap<u32, BufferHandle>,
+    zone_cache: Option<&DecodedZoneStatsCache>,
     object_id: ObjectId,
     session: &VortexSession,
     io: &mut IoCx<'_>,
@@ -1023,6 +1314,11 @@ async fn decode_zone_stats_layout(
             return Ok(None);
         };
         let raw_id = *seg_id;
+        if let Some(cache) = zone_cache
+            && let Some((_, cached_stats)) = cache.get(raw_id)
+        {
+            return Ok(Some(cached_stats.as_ref().to_vec()));
+        }
         let handle = if let Some(pre) = preloaded.get(&raw_id) {
             pre.clone()
         } else {
@@ -1048,7 +1344,18 @@ async fn decode_zone_stats_layout(
         let arr = parts.decode(zones_layout.dtype(), nzones, flat.array_ctx(), session)?;
         let mut exec_ctx = session.create_execution_ctx();
         let st = arr.execute::<StructArray>(&mut exec_ctx)?;
-        return extract_zone_stats_from_struct(&st, col_dtype, &mut exec_ctx).map(Some);
+        let extracted = extract_zone_stats_from_struct(&st, col_dtype, &mut exec_ctx)?;
+        if let Some(cache) = zone_cache {
+            let arc_stats: Arc<[ZoneStats]> = Arc::from(extracted.as_slice());
+            let prebuilt = Arc::new(build_prebuilt_stat_columns(
+                &arc_stats,
+                col_dtype,
+                8_192,
+                8_192_u64.saturating_mul(arc_stats.len() as u64),
+            ));
+            cache.insert_with_prebuilt(raw_id, st, arc_stats, prebuilt);
+        }
+        return Ok(Some(extracted));
     }
 
     if let Some(chunked) = zones_layout.as_opt::<Chunked>() {
@@ -1060,6 +1367,7 @@ async fn decode_zone_stats_layout(
                     col_dtype,
                     segment_map,
                     preloaded,
+                    zone_cache,
                     object_id,
                     session,
                     io,
@@ -1254,6 +1562,205 @@ fn zone_stats_from_aggregate_stats(
         nan_count,
         is_exact: min_exact && max_exact,
     })
+}
+
+type UniformPrebuiltEntry = (Arc<[ZoneStats]>, Arc<PrebuiltZoneStatColumns>);
+type UniformPrebuiltResult = Option<(u64, usize, FxHashMap<FieldId, UniformPrebuiltEntry>)>;
+
+#[expect(clippy::too_many_arguments)]
+async fn try_collect_uniform_prebuilt_cols(
+    root_layout: &LayoutRef,
+    filter_cols: &[FieldId],
+    segment_map: &[SegmentSpec],
+    preloaded: &FxHashMap<u32, BufferHandle>,
+    zone_cache: Option<&DecodedZoneStatsCache>,
+    object_id: ObjectId,
+    session: &VortexSession,
+    io: &mut IoCx<'_>,
+) -> VortexResult<UniformPrebuiltResult> {
+    let full_rows = root_layout.row_count();
+    if full_rows == 0 || !root_layout.dtype().is_struct() {
+        return Ok(None);
+    }
+    let mut common_zl: Option<u64> = None;
+    let mut common_nzones: Option<usize> = None;
+    let mut cols: FxHashMap<FieldId, UniformPrebuiltEntry> = FxHashMap::default();
+
+    for &col in filter_cols {
+        let Some(field_layout) = root_layout.slot(col.0 + 1)? else {
+            continue;
+        };
+        let Some(zoned) = field_layout.as_opt::<Zoned>() else {
+            return Ok(None);
+        };
+        let zl = u64::try_from(zoned.zone_len()).unwrap_or(0);
+        if zl == 0 {
+            return Ok(None);
+        }
+        let Some(zones_layout) = field_layout.slot(1)? else {
+            return Ok(None);
+        };
+        let Some(flat) = zones_layout.as_opt::<Flat>() else {
+            return Ok(None);
+        };
+        let seg_ids = zones_layout.segment_ids();
+        let Some(&seg_id) = seg_ids.first() else {
+            return Ok(None);
+        };
+        let raw_id = *seg_id;
+        let expected_nzones = usize::try_from(full_rows.div_ceil(zl)).unwrap_or(0);
+        let layout_nzones = usize::try_from(zones_layout.row_count()).unwrap_or(0);
+        if layout_nzones == 0 || layout_nzones != expected_nzones {
+            return Ok(None);
+        }
+
+        let entry = if let Some(cache) = zone_cache
+            && let Some((_, z_arc, prebuilt)) = cache.get_full(raw_id)
+            && prebuilt.col_dtype.as_ref() == Some(field_layout.dtype())
+        {
+            (z_arc, prebuilt)
+        } else {
+            let handle = if let Some(pre) = preloaded.get(&raw_id) {
+                pre.clone()
+            } else {
+                let idx = usize::try_from(raw_id).unwrap_or(usize::MAX);
+                let Some(spec) = segment_map.get(idx) else {
+                    return Ok(None);
+                };
+                let target = ReadTarget::new(
+                    object_id,
+                    ByteRead::range_aligned(spec.offset, spec.length, spec.alignment),
+                );
+                fetch_zone_segment(io, target).await?
+            };
+            let parts = match flat.array_tree() {
+                Some(tree) => SerializedArray::from_flatbuffer_and_segment(tree.clone(), handle)?,
+                None => SerializedArray::try_from(handle)?,
+            };
+            let arr = parts.decode(
+                zones_layout.dtype(),
+                layout_nzones,
+                flat.array_ctx(),
+                session,
+            )?;
+            let mut exec_ctx = session.create_execution_ctx();
+            let st = arr.execute::<StructArray>(&mut exec_ctx)?;
+            let extracted =
+                extract_zone_stats_from_struct(&st, field_layout.dtype(), &mut exec_ctx)?;
+            let z_arc: Arc<[ZoneStats]> = Arc::from(extracted.as_slice());
+            let prebuilt = Arc::new(build_prebuilt_stat_columns(
+                &z_arc,
+                field_layout.dtype(),
+                zl,
+                full_rows,
+            ));
+            if let Some(cache) = zone_cache {
+                cache.insert_with_prebuilt(raw_id, st, Arc::clone(&z_arc), Arc::clone(&prebuilt));
+            }
+            (z_arc, prebuilt)
+        };
+
+        if let Some(prev_zl) = common_zl
+            && prev_zl != zl
+        {
+            return Ok(None);
+        }
+        common_zl = Some(zl);
+        common_nzones = Some(layout_nzones);
+        cols.insert(col, entry);
+    }
+
+    match (common_zl, common_nzones) {
+        (Some(zl), Some(nz)) => Ok(Some((zl, nz, cols))),
+        _ => Ok(None),
+    }
+}
+
+fn build_prebuilt_stat_columns(
+    extracted: &[ZoneStats],
+    col_dtype: &DType,
+    zone_len: u64,
+    row_count: u64,
+) -> PrebuiltZoneStatColumns {
+    if extracted.is_empty() {
+        return PrebuiltZoneStatColumns {
+            col_dtype: Some(col_dtype.clone()),
+            ..PrebuiltZoneStatColumns::default()
+        };
+    }
+    let opt_zones: Vec<Option<ZoneStats>> = extracted.iter().cloned().map(Some).collect();
+    let bounds = ZoneBounds::Fixed {
+        zone_len: zone_len.max(1),
+        row_count,
+    };
+    let val_dt = col_dtype.as_nullable();
+    let u64_dt = DType::Primitive(
+        vortex_array::dtype::PType::U64,
+        vortex_array::dtype::Nullability::Nullable,
+    );
+    let min_arr = Stat::Min.aggregate_fn().and_then(|f| {
+        ZoneStats::bind_stat_array(&opt_zones, &bounds, col_dtype, &f, &val_dt)
+            .ok()
+            .flatten()
+    });
+    let max_arr = Stat::Max.aggregate_fn().and_then(|f| {
+        ZoneStats::bind_stat_array(&opt_zones, &bounds, col_dtype, &f, &val_dt)
+            .ok()
+            .flatten()
+    });
+    let null_count_arr = Stat::NullCount.aggregate_fn().and_then(|f| {
+        ZoneStats::bind_stat_array(&opt_zones, &bounds, col_dtype, &f, &u64_dt)
+            .ok()
+            .flatten()
+    });
+    let nan_count_arr = if col_dtype.is_float() {
+        Stat::NaNCount.aggregate_fn().and_then(|f| {
+            ZoneStats::bind_stat_array(&opt_zones, &bounds, col_dtype, &f, &u64_dt)
+                .ok()
+                .flatten()
+        })
+    } else {
+        None
+    };
+    PrebuiltZoneStatColumns {
+        col_dtype: Some(col_dtype.clone()),
+        min_arr,
+        max_arr,
+        null_count_arr,
+        nan_count_arr,
+    }
+}
+
+fn lookup_prebuilt_stat(
+    prebuilt: &PrebuiltZoneStatColumns,
+    agg: &AggregateFnRef,
+    stat_dtype: &DType,
+    slice_range: Option<Range<usize>>,
+) -> VortexResult<Option<ArrayRef>> {
+    let cand: Option<&ArrayRef> = if Stat::Min.aggregate_fn().as_ref() == Some(agg) {
+        prebuilt.min_arr.as_ref()
+    } else if Stat::Max.aggregate_fn().as_ref() == Some(agg) {
+        prebuilt.max_arr.as_ref()
+    } else if Stat::NullCount.aggregate_fn().as_ref() == Some(agg) {
+        prebuilt.null_count_arr.as_ref()
+    } else if Stat::NaNCount.aggregate_fn().as_ref() == Some(agg) {
+        prebuilt.nan_count_arr.as_ref()
+    } else {
+        None
+    };
+    let Some(base_arr) = cand else {
+        return Ok(None);
+    };
+    let sliced = match slice_range {
+        Some(r) if r != (0..base_arr.len()) => base_arr.slice(r)?,
+        _ => base_arr.clone(),
+    };
+    let target_dt = stat_dtype.as_nullable();
+    if sliced.dtype() == &target_dt {
+        Ok(Some(sliced))
+    } else {
+        sliced.cast(target_dt).map(Some)
+    }
 }
 
 fn scalar_as_u64(s: &Scalar) -> Option<u64> {

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
 
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
 use vortex_array::aggregate_fn::fns::max::Max;
@@ -28,7 +28,9 @@ use vortex_expr::ArrayExprExt;
 use vortex_functions::select::{FieldSelection, Select};
 use vortex_mask::Mask;
 
-use crate::compile::{Blueprint, DictPushdownEligibility, EvidenceEvaluator};
+use crate::compile::{
+    Blueprint, DictPushdownCompiler, DictPushdownEligibility, EvidenceEvaluator, IneligibleReason,
+};
 use crate::host::telemetry::SharedScanTelemetry;
 use crate::host::{
     DynamicFilter as RuntimeDynamicFilter, DynamicFilterSnapshot, HostScanTelemetry,
@@ -39,9 +41,10 @@ use crate::io::{
 };
 use crate::morsel::{CanonicalSlots, ColumnCache, ConjunctEwmaTable};
 use crate::plan::{
-    AggRequest, ColMask, ConjunctSatisfaction, DeleteSource, Emit, EvalCx, EvidenceCost,
-    EvidenceSource, Field, FieldId, FieldMask, FieldMaskOps, IndexEvidence, IoCx, LazyNode,
-    NestedNode, Plan, ReadBuffers, RowSet, SeekGranularity, ZoneBounds, ZoneMask,
+    AggRequest, ColMask, ConjunctSatisfaction, DeleteSource, DynamicExprUpdates, Emit, EvalCx,
+    EvidenceCost, EvidenceSource, Field, FieldId, FieldMask, FieldMaskOps, IndexEvidence, IoCx,
+    LazyNode, LeafNode, NestedNode, Plan, ReadBuffers, RowSet, SeekGranularity, ShareId,
+    ZoneBounds, ZoneMask,
 };
 use crate::split::{PinnedNodeFuture, WindowedPlan};
 use crate::sync::{OrderBuffer, OrderedStep, RowLimit, SpanGuard, WaitQueue};
@@ -194,6 +197,61 @@ enum PendingNode {
     },
 }
 
+#[derive(Clone, Debug)]
+enum DictValuesOwner {
+    Leaf(std::sync::Weak<dyn LeafNode>),
+    Plan(std::sync::Weak<Plan>),
+}
+
+impl DictValuesOwner {
+    fn from_values_plan(values: &Arc<Plan>) -> (usize, Self) {
+        match values.as_ref() {
+            Plan::Leaf(leaf) => (
+                Arc::as_ptr(leaf) as *const () as usize,
+                Self::Leaf(Arc::downgrade(leaf)),
+            ),
+            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => Self::from_values_plan(data),
+            _ => (
+                Arc::as_ptr(values) as *const () as usize,
+                Self::Plan(Arc::downgrade(values)),
+            ),
+        }
+    }
+
+    #[inline]
+    fn is_alive(&self) -> bool {
+        match self {
+            Self::Leaf(w) => w.strong_count() > 0,
+            Self::Plan(w) => w.strong_count() > 0,
+        }
+    }
+
+    #[inline]
+    fn ptr_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Leaf(a), Self::Leaf(b)) => std::sync::Weak::ptr_eq(a, b),
+            (Self::Plan(a), Self::Plan(b)) => std::sync::Weak::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+const MAX_DICT_FILTER_CACHE_ENTRIES: usize = 64;
+
+#[derive(Clone, Debug)]
+struct CachedDictFilter {
+    values_arr: ArrayRef,
+    val_mask: Mask,
+    val_bools: ArrayRef,
+}
+
+#[derive(Clone, Debug)]
+struct CachedDictFilterEntry {
+    owner: DictValuesOwner,
+    dyn_gen: u64,
+    cached: CachedDictFilter,
+}
+
 #[derive(Debug)]
 enum LeasePhase {
     Filter {
@@ -208,6 +266,7 @@ enum LeasePhase {
         target_col: FieldId,
         codes_plan: Arc<Plan>,
         values_plan: Arc<Plan>,
+        share_id: ShareId,
     },
     DictCodes {
         order: Vec<usize>,
@@ -215,12 +274,15 @@ enum LeasePhase {
         active_rows: RowSet,
         target_col: FieldId,
         codes_plan: Arc<Plan>,
-        values_arr: ArrayRef,
-        val_mask: Mask,
+        cached: CachedDictFilter,
     },
     DynamicFilter {
-        dyn_step: usize,
+        snap: Arc<crate::host::DynamicFilterSnapshot>,
+        dyn_order: Vec<usize>,
+        dyn_pos: usize,
         active_rows: RowSet,
+        remaining_static: Vec<usize>,
+        all_dyn_applied: bool,
     },
     Project,
 }
@@ -239,7 +301,6 @@ pub(crate) static WORKER_SESSION: std::sync::LazyLock<vortex_session::VortexSess
     std::sync::LazyLock::new(|| EvidenceEvaluator::default_session().clone());
 
 /// Sans-IO scan worker with deterministic RAII `Drop`.
-#[derive(Debug)]
 pub struct Worker {
     frontier: Arc<Frontier>,
     blueprint: Arc<Blueprint>,
@@ -263,7 +324,10 @@ pub struct Worker {
     pending_evidence: Option<PendingEvidence>,
     pending_node: Option<PendingNode>,
     nested_cache: Vec<((usize, RowSet, Vec<FieldMask>), ArrayRef)>,
+    dict_filter_cache: FxHashMap<(ShareId, usize, usize), CachedDictFilterEntry>,
+    conjunct_dyn_updates: Vec<Option<DynamicExprUpdates>>,
     dyn_filtered_this_lease: bool,
+    dyn_attempted_this_lease: bool,
     evaluated_col_evidence: FxHashSet<(usize, usize)>,
     wake_queue: WaitQueue,
     wake_bridge: Arc<WorkerWakeBridge>,
@@ -274,6 +338,15 @@ pub struct Worker {
     agg_state: crate::scan::ScanAggState,
     session: vortex_session::VortexSession,
     exec_ctx: ExecutionCtx,
+}
+
+impl std::fmt::Debug for Worker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Worker")
+            .field("stats", &self.stats)
+            .field("cached_dyn_gen", &self.cached_dyn_gen)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Worker {
@@ -333,6 +406,11 @@ impl Worker {
         let wake_bridge = Arc::new(WorkerWakeBridge {
             queue: wake_queue.clone(),
         });
+        let conjunct_dyn_updates = blueprint
+            .conjuncts
+            .iter()
+            .map(|c| DynamicExprUpdates::new(&c.eval))
+            .collect();
         Self {
             frontier,
             blueprint: Arc::clone(&blueprint),
@@ -356,7 +434,10 @@ impl Worker {
             pending_evidence: None,
             pending_node: None,
             nested_cache: Vec::new(),
+            dict_filter_cache: FxHashMap::default(),
+            conjunct_dyn_updates,
             dyn_filtered_this_lease: false,
+            dyn_attempted_this_lease: false,
             evaluated_col_evidence: FxHashSet::default(),
             wake_queue,
             wake_bridge,
@@ -505,6 +586,7 @@ impl Worker {
         let _ = self.pending_evidence.take();
         let _ = self.pending_node.take();
         self.nested_cache.clear();
+        self.dict_filter_cache.clear();
         let _ = self.span_guard.take();
         self.local_run = None;
         Progress::Done
@@ -1501,6 +1583,17 @@ impl Worker {
         live_rows: &RowSet,
         filter_cols: &ColMask,
     ) -> bool {
+        self.passes_eval_index_roi_gate_with_fallback(evidence, data, None, live_rows, filter_cols)
+    }
+
+    fn passes_eval_index_roi_gate_with_fallback(
+        &self,
+        evidence: &dyn EvidenceSource,
+        data: &Plan,
+        fallback_plan: Option<&Plan>,
+        live_rows: &RowSet,
+        filter_cols: &ColMask,
+    ) -> bool {
         match evidence.evidence_cost() {
             EvidenceCost::InMemory => true,
             EvidenceCost::IoIndex { estimated_bytes } => {
@@ -1512,9 +1605,10 @@ impl Worker {
                     return false;
                 }
                 let is_object_store = WindowedPlan::discover_single_object(data)
+                    .or_else(|| fallback_plan.and_then(WindowedPlan::discover_single_object))
                     .and_then(|oid| self.scheduler.registration(oid))
                     .and_then(|spec| spec.coalesce)
-                    .is_some_and(|cfg| cfg.distance >= 512 * 1024);
+                    .is_some_and(|cfg| cfg.distance >= 256 * 1024);
                 !is_object_store || est_leaf_bytes >= OBJECT_STORE_MIN_LEAF_BYTES_FOR_IO_INDEX
             }
         }
@@ -1541,21 +1635,31 @@ impl Worker {
                 return total;
             }
         }
-        let elem_bytes = match Self::plan_dtype(data) {
-            Some(DType::Struct(sf, _)) => {
-                let masks = filter_cols.to_field_masks(data.dtype());
-                let indices = FieldMaskOps::resolve_struct_indices(data.dtype(), &masks);
-                indices
-                    .into_iter()
-                    .filter_map(|idx| sf.field_by_index(idx))
-                    .map(|dt| Self::dtype_elem_bytes(&dt))
-                    .sum::<u64>()
-                    .max(1)
-            }
-            Some(dt) => Self::dtype_elem_bytes(dt),
-            None => 4,
-        };
+        let elem_bytes = Self::leaf_row_elem_bytes(data, filter_cols);
         live_rows.len().saturating_mul(elem_bytes)
+    }
+
+    fn leaf_row_elem_bytes(data: &Plan, filter_cols: &ColMask) -> u64 {
+        match data {
+            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
+                Self::leaf_row_elem_bytes(data, filter_cols)
+            }
+            Plan::Dict { codes, .. } => Self::dtype_elem_bytes(&WindowedPlan::dtype(codes)),
+            _ => match Self::plan_dtype(data) {
+                Some(DType::Struct(sf, _)) => {
+                    let masks = filter_cols.to_field_masks(data.dtype());
+                    let indices = FieldMaskOps::resolve_struct_indices(data.dtype(), &masks);
+                    indices
+                        .into_iter()
+                        .filter_map(|idx| sf.field_by_index(idx))
+                        .map(|dt| Self::dtype_elem_bytes(&dt))
+                        .sum::<u64>()
+                        .max(1)
+                }
+                Some(dt) => Self::dtype_elem_bytes(dt),
+                None => 4,
+            },
+        }
     }
 
     fn dtype_elem_bytes(dt: &DType) -> u64 {
@@ -1647,11 +1751,75 @@ impl Worker {
         true
     }
 
-    fn peel_dict_plan(plan: &Plan) -> Option<(&Arc<Plan>, &Arc<Plan>)> {
+    fn peel_dict_plan(plan: &Plan) -> Option<(&Arc<Plan>, &Arc<Plan>, ShareId)> {
         match plan {
-            Plan::Dict { codes, values, .. } => Some((codes, values)),
+            Plan::Dict {
+                codes,
+                values,
+                share_id,
+                ..
+            } => Some((codes, values, *share_id)),
             Plan::Indexed { data, .. } => Self::peel_dict_plan(data),
             _ => None,
+        }
+    }
+
+    fn lookup_dict_filter_cache(
+        &self,
+        share_id: ShareId,
+        values_plan: &Arc<Plan>,
+        c_idx: usize,
+    ) -> Option<CachedDictFilter> {
+        let (values_ptr, owner) = DictValuesOwner::from_values_plan(values_plan);
+        let cur_gen = self.conjunct_dyn_gen(c_idx);
+        let entry = self.dict_filter_cache.get(&(share_id, values_ptr, c_idx))?;
+        if entry.dyn_gen == cur_gen && entry.owner.is_alive() && entry.owner.ptr_eq(&owner) {
+            Some(entry.cached.clone())
+        } else {
+            None
+        }
+    }
+
+    fn insert_dict_filter_cache(
+        &mut self,
+        share_id: ShareId,
+        values_plan: &Arc<Plan>,
+        c_idx: usize,
+        dyn_gen: u64,
+        cached: CachedDictFilter,
+    ) {
+        let (values_ptr, owner) = DictValuesOwner::from_values_plan(values_plan);
+        let key = (share_id, values_ptr, c_idx);
+        if !self.dict_filter_cache.contains_key(&key) {
+            self.dict_filter_cache.retain(|_, v| v.owner.is_alive());
+            if self.dict_filter_cache.len() >= MAX_DICT_FILTER_CACHE_ENTRIES
+                && let Some(&evict_key) = self.dict_filter_cache.keys().next()
+            {
+                self.dict_filter_cache.remove(&evict_key);
+            }
+        }
+        self.dict_filter_cache.insert(
+            key,
+            CachedDictFilterEntry {
+                owner,
+                dyn_gen,
+                cached,
+            },
+        );
+    }
+
+    #[inline]
+    fn conjunct_dyn_gen(&self, c_idx: usize) -> u64 {
+        match self
+            .conjunct_dyn_updates
+            .get(c_idx)
+            .and_then(Option::as_ref)
+        {
+            Some(updates) => updates
+                .version()
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add(self.runtime_filter.generation()),
+            None => 0,
         }
     }
 
@@ -1710,16 +1878,13 @@ impl Worker {
         active_rows: &mut RowSet,
         target_col: FieldId,
         codes_plan: &Plan,
-        values_arr: ArrayRef,
-        val_mask: &Mask,
+        cached: CachedDictFilter,
         bufs: &ReadBuffers,
         root_dtype: Option<&DType>,
     ) -> VortexResult<bool> {
         let codes_arr = self.decode_column_plan(codes_plan, active_rows, bufs)?;
         let len = codes_arr.len();
-        let val_bools =
-            BoolArray::new(val_mask.to_bit_buffer(), Validity::NonNullable).into_array();
-        let row_bools = DictArray::try_new(codes_arr.clone(), val_bools)?.into_array();
+        let row_bools = DictArray::try_new(codes_arr.clone(), cached.val_bools)?.into_array();
         let mask = row_bools
             .execute::<BoolArray>(&mut self.exec_ctx)?
             .to_mask_fill_null_false(&mut self.exec_ctx)?;
@@ -1743,15 +1908,18 @@ impl Worker {
             });
         let target_slot = bp.slot_for_field_id(target_col);
         if surv < len {
-            *active_rows = Self::narrow_active_rows(active_rows, &mask, surv);
+            let prev_rows = active_rows.clone();
+            *active_rows = Self::narrow_active_rows(&prev_rows, &mask, surv);
+            self.col_cache.narrow_rows(&prev_rows, active_rows, &mask);
             if still_needed {
                 let filtered_codes = codes_arr.filter(mask)?;
-                let filtered_dict = DictArray::try_new(filtered_codes, values_arr)?.into_array();
+                let filtered_dict =
+                    DictArray::try_new(filtered_codes, cached.values_arr)?.into_array();
                 self.col_cache
                     .insert(target_slot, active_rows.clone(), filtered_dict);
             }
         } else if still_needed {
-            let full_dict = DictArray::try_new(codes_arr, values_arr)?.into_array();
+            let full_dict = DictArray::try_new(codes_arr, cached.values_arr)?.into_array();
             self.col_cache
                 .insert(target_slot, active_rows.clone(), full_dict);
         }
@@ -2202,6 +2370,7 @@ impl Worker {
         self.col_cache.clear();
         self.nested_cache.clear();
         self.dyn_filtered_this_lease = false;
+        self.dyn_attempted_this_lease = false;
         self.evaluated_col_evidence.clear();
         self.refresh_dynamic_snapshot();
         if self
@@ -2441,14 +2610,53 @@ impl Worker {
         )
     }
 
+    fn is_multi_col_conjunct(
+        conjunct: &crate::compile::CompiledConjunct,
+        root_dtype: Option<&DType>,
+    ) -> bool {
+        match root_dtype {
+            Some(dt @ DType::Struct(..)) => {
+                let masks = conjunct.filter_cols.to_field_masks(dt);
+                FieldMaskOps::resolve_struct_indices(dt, &masks).len() > 1
+            }
+            _ => conjunct
+                .filter_cols
+                .indices()
+                .is_none_or(|ids| ids.len() > 1),
+        }
+    }
+
+    #[inline]
+    fn has_selective_dynamic_probe(&self) -> bool {
+        self.cached_dyn_snap.as_ref().is_some_and(|s| {
+            !s.is_always_false() && s.columns().iter().any(|(_, cf)| cf.has_selective_probe())
+        })
+    }
+
     fn start_filter_then_project(
         &mut self,
         lease: Lease,
         satisfaction: SatisfactionVec,
     ) -> VortexResult<Progress> {
-        let order = self
+        self.refresh_dynamic_snapshot();
+        let mut order = self
             .ewma
             .ordered_conjuncts(self.blueprint.conjuncts.len(), 0);
+        if self.has_selective_dynamic_probe() && order.len() > 1 {
+            let root_dtype = Self::plan_dtype(&lease.plan).cloned();
+            let bp = &self.blueprint;
+            let mut single_col = Vec::with_capacity(order.len());
+            let mut multi_col = Vec::new();
+            for c_idx in order {
+                if Self::is_multi_col_conjunct(&bp.conjuncts[c_idx], root_dtype.as_ref()) {
+                    multi_col.push(c_idx);
+                } else {
+                    single_col.push(c_idx);
+                }
+            }
+            single_col.extend(multi_col);
+            order = single_col;
+        }
         let active_rows = lease.live_rows.clone();
         self.advance_filter_step(
             lease,
@@ -2462,7 +2670,7 @@ impl Worker {
 
     fn advance_filter_step(
         &mut self,
-        lease: Lease,
+        mut lease: Lease,
         mut satisfaction: SatisfactionVec,
         order: Vec<usize>,
         mut step: usize,
@@ -2483,6 +2691,27 @@ impl Worker {
                 continue;
             }
             let conjunct = &bp.conjuncts[c_idx];
+
+            // Run selective single-column `DynamicFilter` (`InSet` / `DynamicBloom` / `row_pred`)
+            // BEFORE multi-column static conjuncts (e.g. `l_commitdate < l_receiptdate` in Q4 and
+            // `l_receiptdate > l_commitdate` in Q21) so expensive multi-column leaf decodes run
+            // strictly on rows surviving the join filter!
+            if !self.dyn_attempted_this_lease
+                && Self::is_multi_col_conjunct(conjunct, root_dtype.as_ref())
+            {
+                self.refresh_dynamic_snapshot();
+                if self.has_selective_dynamic_probe() {
+                    self.dyn_attempted_this_lease = true;
+                    let remaining_static = order[step..].to_vec();
+                    return self.start_dynamic_filter_phase(
+                        lease,
+                        satisfaction,
+                        active_rows,
+                        remaining_static,
+                        bufs,
+                    );
+                }
+            }
 
             let is_struct_root = matches!(lease.plan.as_ref(), Plan::Struct { .. });
             let filter_fields_opt: Option<Vec<(FieldId, Arc<Plan>)>> = match lease.plan.as_ref() {
@@ -2562,7 +2791,15 @@ impl Worker {
                                 step += 1;
                                 continue;
                             }
-                        } else {
+                        } else if col_ev.evidence_cost() == EvidenceCost::InMemory
+                            || self.passes_eval_index_roi_gate_with_fallback(
+                                col_ev.as_ref(),
+                                col_data,
+                                Some(&lease.plan),
+                                &active_rows,
+                                &conjunct.filter_cols,
+                            )
+                        {
                             let task = self.spawn_evidence_task(
                                 Arc::clone(col_ev),
                                 col_data,
@@ -2602,19 +2839,44 @@ impl Worker {
 
                 let is_partial = eval_rows.len() < active_rows.len();
 
-                // 2. `Plan::Dict` value pushdown when evaluating across `active_rows`.
+                // 2. `Plan::Dict` value pushdown when evaluating across `active_rows`
+                //    (with cross-morsel `(ShareId, values_id, c_idx, dyn_gen)` caching!).
                 if !is_partial
-                    && let DictPushdownEligibility::Eligible(target_col) = conjunct.dict_pushdown()
+                    && filter_fields.len() == 1
+                    && let Some((codes_plan, values_plan, share_id)) =
+                        Self::peel_dict_plan(&filter_fields[0].1)
+                    && let DictPushdownEligibility::Eligible(target_col) =
+                        match conjunct.dict_pushdown() {
+                            elig @ DictPushdownEligibility::Eligible(_) => elig,
+                            DictPushdownEligibility::Ineligible(
+                                IneligibleReason::NotNullStrict,
+                            ) if !WindowedPlan::dtype(codes_plan).is_nullable() => {
+                                DictPushdownCompiler::check_with_nullability(&conjunct.eval, false)
+                            }
+                            other => other,
+                        }
+                    && filter_fields[0].0 == target_col
                     && self
                         .col_cache
                         .get(bp.slot_for_field_id(target_col), &active_rows)
                         .is_none()
-                    && filter_fields.len() == 1
-                    && filter_fields[0].0 == target_col
-                    && let Some((codes_plan, values_plan)) =
-                        Self::peel_dict_plan(&filter_fields[0].1)
                 {
                     let codes_plan = Arc::clone(codes_plan);
+                    if let Some(cached) =
+                        self.lookup_dict_filter_cache(share_id, values_plan, c_idx)
+                    {
+                        return self.apply_cached_dict_values_step(
+                            lease,
+                            satisfaction,
+                            order,
+                            step,
+                            active_rows,
+                            target_col,
+                            codes_plan,
+                            cached,
+                            bufs,
+                        );
+                    }
                     let values_plan = Arc::clone(values_plan);
                     let val_rows = RowSet::from_range(0..values_plan.row_count());
                     let mut val_reqs = Vec::new();
@@ -2634,6 +2896,7 @@ impl Worker {
                                 target_col,
                                 codes_plan,
                                 values_plan,
+                                share_id,
                             },
                             missing_vals,
                             bufs.clone(),
@@ -2648,6 +2911,7 @@ impl Worker {
                         target_col,
                         codes_plan,
                         &values_plan,
+                        share_id,
                         bufs,
                     );
                 }
@@ -2729,8 +2993,6 @@ impl Worker {
                         eval_cols.push((id, sub_arr));
                     } else if read_full {
                         let full_arr = self.decode_column_plan(&child, &active_rows, bufs)?;
-                        self.col_cache
-                            .insert(slot, active_rows.clone(), full_arr.clone());
                         let sub_arr = match &eval_pos_mask {
                             Some(pm) => full_arr.filter(pm.clone())?,
                             None => full_arr.clone(),
@@ -2769,22 +3031,59 @@ impl Worker {
                         return Ok(Progress::Yield);
                     }
                     if surv_eval_count < eval_len {
+                        let prev_rows = active_rows;
                         active_rows =
-                            Self::narrow_active_rows(&active_rows, &eval_mask, surv_eval_count);
+                            Self::narrow_active_rows(&prev_rows, &eval_mask, surv_eval_count);
+                        self.col_cache
+                            .narrow_rows(&prev_rows, &active_rows, &eval_mask);
                         for (id, full_arr) in full_decoded_cols {
+                            let slot = bp.slot_for_field_id(id);
+                            if self.col_cache.get(slot, &active_rows).is_some() {
+                                continue;
+                            }
                             let in_decode = match root_dtype.as_ref() {
                                 Some(dt) => decode_cols.contains_in_dtype(id, dt),
                                 None => decode_cols.contains(id),
                             };
+                            let in_dyn = !self.dyn_attempted_this_lease
+                                && self
+                                    .cached_dyn_snap
+                                    .as_ref()
+                                    .is_some_and(|s| s.columns().iter().any(|(did, _)| *did == id));
                             let still_needed = in_decode
+                                || in_dyn
                                 || order[step + 1..].iter().any(|&next_c| {
                                     satisfaction.get(next_c).is_none_or(|s| !s.is_all())
                                         && bp.conjuncts[next_c].filter_cols.contains(id)
                                 });
                             if still_needed && let Ok(filtered) = full_arr.filter(eval_mask.clone())
                             {
-                                let slot = bp.slot_for_field_id(id);
                                 self.col_cache.insert(slot, active_rows.clone(), filtered);
+                            }
+                        }
+                    } else {
+                        for (id, full_arr) in full_decoded_cols {
+                            let slot = bp.slot_for_field_id(id);
+                            if self.col_cache.get(slot, &active_rows).is_some() {
+                                continue;
+                            }
+                            let in_decode = match root_dtype.as_ref() {
+                                Some(dt) => decode_cols.contains_in_dtype(id, dt),
+                                None => decode_cols.contains(id),
+                            };
+                            let in_dyn = !self.dyn_attempted_this_lease
+                                && self
+                                    .cached_dyn_snap
+                                    .as_ref()
+                                    .is_some_and(|s| s.columns().iter().any(|(did, _)| *did == id));
+                            let still_needed = in_decode
+                                || in_dyn
+                                || order[step + 1..].iter().any(|&next_c| {
+                                    satisfaction.get(next_c).is_none_or(|s| !s.is_all())
+                                        && bp.conjuncts[next_c].filter_cols.contains(id)
+                                });
+                            if still_needed {
+                                self.col_cache.insert(slot, active_rows.clone(), full_arr);
                             }
                         }
                     }
@@ -2801,26 +3100,62 @@ impl Worker {
                         self.stats.yields += 1;
                         return Ok(Progress::Yield);
                     }
+                    let keep_mask = Self::subset_positional_mask(&active_rows, &new_active);
+                    self.col_cache
+                        .narrow_rows(&active_rows, &new_active, &keep_mask);
                     if !full_decoded_cols.is_empty() {
-                        let keep_mask = Self::subset_positional_mask(&active_rows, &new_active);
                         for (id, full_arr) in full_decoded_cols {
+                            let slot = bp.slot_for_field_id(id);
+                            if self.col_cache.get(slot, &new_active).is_some() {
+                                continue;
+                            }
                             let in_decode = match root_dtype.as_ref() {
                                 Some(dt) => decode_cols.contains_in_dtype(id, dt),
                                 None => decode_cols.contains(id),
                             };
+                            let in_dyn = !self.dyn_attempted_this_lease
+                                && self
+                                    .cached_dyn_snap
+                                    .as_ref()
+                                    .is_some_and(|s| s.columns().iter().any(|(did, _)| *did == id));
                             let still_needed = in_decode
+                                || in_dyn
                                 || order[step + 1..].iter().any(|&next_c| {
                                     satisfaction.get(next_c).is_none_or(|s| !s.is_all())
                                         && bp.conjuncts[next_c].filter_cols.contains(id)
                                 });
                             if still_needed && let Ok(filtered) = full_arr.filter(keep_mask.clone())
                             {
-                                let slot = bp.slot_for_field_id(id);
                                 self.col_cache.insert(slot, new_active.clone(), filtered);
                             }
                         }
                     }
                     active_rows = new_active;
+                } else {
+                    for (id, full_arr) in full_decoded_cols {
+                        let slot = bp.slot_for_field_id(id);
+                        if self.col_cache.get(slot, &active_rows).is_some() {
+                            continue;
+                        }
+                        let in_decode = match root_dtype.as_ref() {
+                            Some(dt) => decode_cols.contains_in_dtype(id, dt),
+                            None => decode_cols.contains(id),
+                        };
+                        let in_dyn = !self.dyn_attempted_this_lease
+                            && self
+                                .cached_dyn_snap
+                                .as_ref()
+                                .is_some_and(|s| s.columns().iter().any(|(did, _)| *did == id));
+                        let still_needed = in_decode
+                            || in_dyn
+                            || order[step + 1..].iter().any(|&next_c| {
+                                satisfaction.get(next_c).is_none_or(|s| !s.is_all())
+                                    && bp.conjuncts[next_c].filter_cols.contains(id)
+                            });
+                        if still_needed {
+                            self.col_cache.insert(slot, active_rows.clone(), full_arr);
+                        }
+                    }
                 }
 
                 if let Some(slot) = satisfaction.get_mut(c_idx) {
@@ -2830,8 +3165,19 @@ impl Worker {
             step += 1;
         }
 
-        self.refresh_dynamic_snapshot();
-        self.advance_dynamic_filter_step(lease, satisfaction, 0, active_rows, bufs)
+        if !self.dyn_attempted_this_lease {
+            self.dyn_attempted_this_lease = true;
+            self.refresh_dynamic_snapshot();
+            return self.start_dynamic_filter_phase(
+                lease,
+                satisfaction,
+                active_rows,
+                Vec::new(),
+                bufs,
+            );
+        }
+        lease.live_rows = active_rows;
+        self.start_project_phase(lease, satisfaction, bufs)
     }
 
     fn eval_conjunct_mask(
@@ -2891,12 +3237,91 @@ impl Worker {
             .to_mask_fill_null_false(&mut self.exec_ctx)
     }
 
+    fn start_dynamic_filter_phase(
+        &mut self,
+        mut lease: Lease,
+        satisfaction: SatisfactionVec,
+        active_rows: RowSet,
+        remaining_static: Vec<usize>,
+        bufs: &ReadBuffers,
+    ) -> VortexResult<Progress> {
+        let Some(snap) = self.cached_dyn_snap.clone() else {
+            self.dyn_filtered_this_lease = true;
+            if !remaining_static.is_empty() {
+                return self.advance_filter_step(
+                    lease,
+                    satisfaction,
+                    remaining_static,
+                    0,
+                    active_rows,
+                    bufs,
+                );
+            }
+            lease.live_rows = active_rows;
+            return self.start_project_phase(lease, satisfaction, bufs);
+        };
+        if snap.is_always_false() {
+            let _ = self.span_guard.take();
+            self.stats.yields += 1;
+            return Ok(Progress::Yield);
+        }
+        if snap.is_empty() {
+            self.dyn_filtered_this_lease = true;
+            if !remaining_static.is_empty() {
+                return self.advance_filter_step(
+                    lease,
+                    satisfaction,
+                    remaining_static,
+                    0,
+                    active_rows,
+                    bufs,
+                );
+            }
+            lease.live_rows = active_rows;
+            return self.start_project_phase(lease, satisfaction, bufs);
+        }
+
+        // Order dynamic column probes cheapest/most-selective first:
+        // `InSet` (0, smallest set first) -> `DynamicBloom` (1) -> `DynamicRowPredicate` (2) -> bounds-only (3).
+        let dyn_cols = snap.columns();
+        let mut dyn_order: Vec<usize> = (0..dyn_cols.len()).collect();
+        dyn_order.sort_by_key(|&idx| {
+            let (_, cf) = &dyn_cols[idx];
+            let rank = if let Some(ref set) = cf.in_set {
+                (0_u8, set.len())
+            } else if !cf.blooms.is_empty() {
+                (1_u8, 0)
+            } else if cf.row_preds.iter().any(|rp| !rp.is_bypassed()) {
+                (2_u8, 0)
+            } else {
+                (3_u8, 0)
+            };
+            (rank, idx)
+        });
+        self.advance_dynamic_filter_step(
+            lease,
+            satisfaction,
+            snap,
+            dyn_order,
+            0,
+            active_rows,
+            remaining_static,
+            true,
+            bufs,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
     fn advance_dynamic_filter_step(
         &mut self,
         mut lease: Lease,
         satisfaction: SatisfactionVec,
-        mut dyn_step: usize,
+        snap: Arc<crate::host::DynamicFilterSnapshot>,
+        dyn_order: Vec<usize>,
+        mut dyn_pos: usize,
         mut active_rows: RowSet,
+        remaining_static: Vec<usize>,
+        mut all_dyn_applied: bool,
         bufs: &ReadBuffers,
     ) -> VortexResult<Progress> {
         let decode_cols = self
@@ -2905,97 +3330,113 @@ impl Worker {
             .decode_cols(self.blueprint.is_aggregate())
             .clone();
         let root_dtype = Self::plan_dtype(&lease.plan).cloned();
-        let mut all_dyn_applied = true;
+        let dyn_cols = snap.columns();
 
-        if let Some(snap) = self.cached_dyn_snap.clone()
-            && !snap.is_empty()
-        {
-            if snap.is_always_false() {
-                let _ = self.span_guard.take();
-                self.stats.yields += 1;
-                return Ok(Progress::Yield);
-            }
-            let dyn_cols = snap.columns();
-            while dyn_step < dyn_cols.len() {
-                let (col_id, ref col_filter) = dyn_cols[dyn_step];
-                let slot = self.blueprint.slot_for_field_id(col_id);
-                let field_plan_opt: Option<Arc<Plan>> = match lease.plan.as_ref() {
-                    Plan::Struct { fields, .. } => {
-                        let d_masks = FieldMaskOps::from_field_indices(fields.dtype(), &[col_id.0]);
-                        fields
-                            .fields(&d_masks)?
-                            .into_iter()
-                            .next()
-                            .map(|(_, p)| p)
-                            .filter(|p| !Self::contains_nested_plan(p))
-                    }
-                    Plan::Leaf(_) | Plan::Dict { .. } if col_id == FieldId(0) => {
-                        Some(Arc::clone(&lease.plan))
-                    }
-                    _ if col_id == FieldId(0) && Self::peel_dict_plan(&lease.plan).is_some() => {
-                        Some(Arc::clone(&lease.plan))
-                    }
-                    _ => None,
-                };
-                if let Some(child_plan) = field_plan_opt {
-                    if self.col_cache.get(slot, &active_rows).is_none() {
-                        let mut reqs = Vec::new();
-                        self.collect_reads(&child_plan, &active_rows, &mut reqs)?;
-                        let missing: Vec<_> = reqs
-                            .into_iter()
-                            .filter(|r| bufs.get_request(r).is_none())
-                            .collect();
-                        if !missing.is_empty() {
-                            return self.submit_io(
-                                lease,
-                                satisfaction,
-                                LeasePhase::DynamicFilter {
-                                    dyn_step,
-                                    active_rows,
-                                },
-                                missing,
-                                bufs.clone(),
-                            );
-                        }
-                    }
-                    let arr = if let Some(cached) = self.col_cache.get(slot, &active_rows) {
-                        cached.clone()
-                    } else {
-                        let decoded = self.decode_column_plan(&child_plan, &active_rows, bufs)?;
-                        self.col_cache
-                            .insert(slot, active_rows.clone(), decoded.clone());
-                        decoded
-                    };
-                    let len = usize::try_from(active_rows.len()).unwrap_or(0);
-                    let mask = col_filter.eval_array(&arr, len, &mut self.exec_ctx)?;
-                    let surv = mask.true_count();
-                    if surv == 0 {
-                        let _ = self.span_guard.take();
-                        self.stats.yields += 1;
-                        return Ok(Progress::Yield);
-                    }
-                    if surv < len {
-                        active_rows = Self::narrow_active_rows(&active_rows, &mask, surv);
-                        let in_decode = match root_dtype.as_ref() {
-                            Some(dt) => decode_cols.contains_in_dtype(col_id, dt),
-                            None => decode_cols.contains(col_id),
-                        };
-                        let still_needed = in_decode
-                            || dyn_cols[dyn_step + 1..]
-                                .iter()
-                                .any(|(next_id, _)| *next_id == col_id);
-                        if still_needed && let Ok(filtered) = arr.filter(mask) {
-                            self.col_cache.insert(slot, active_rows.clone(), filtered);
-                        }
-                    }
-                } else {
-                    all_dyn_applied = false;
+        while dyn_pos < dyn_order.len() {
+            let (col_id, ref col_filter) = dyn_cols[dyn_order[dyn_pos]];
+            let slot = self.blueprint.slot_for_field_id(col_id);
+            let field_plan_opt: Option<Arc<Plan>> = match lease.plan.as_ref() {
+                Plan::Struct { fields, .. } => {
+                    let d_masks = FieldMaskOps::from_field_indices(fields.dtype(), &[col_id.0]);
+                    fields
+                        .fields(&d_masks)?
+                        .into_iter()
+                        .next()
+                        .map(|(_, p)| p)
+                        .filter(|p| !Self::contains_nested_plan(p))
                 }
-                dyn_step += 1;
+                Plan::Leaf(_) | Plan::Dict { .. } if col_id == FieldId(0) => {
+                    Some(Arc::clone(&lease.plan))
+                }
+                _ if col_id == FieldId(0) && Self::peel_dict_plan(&lease.plan).is_some() => {
+                    Some(Arc::clone(&lease.plan))
+                }
+                _ => None,
+            };
+            if let Some(child_plan) = field_plan_opt {
+                if self.col_cache.get(slot, &active_rows).is_none() {
+                    let mut reqs = Vec::new();
+                    self.collect_reads(&child_plan, &active_rows, &mut reqs)?;
+                    let missing: Vec<_> = reqs
+                        .into_iter()
+                        .filter(|r| bufs.get_request(r).is_none())
+                        .collect();
+                    if !missing.is_empty() {
+                        return self.submit_io(
+                            lease,
+                            satisfaction,
+                            LeasePhase::DynamicFilter {
+                                snap,
+                                dyn_order,
+                                dyn_pos,
+                                active_rows,
+                                remaining_static,
+                                all_dyn_applied,
+                            },
+                            missing,
+                            bufs.clone(),
+                        );
+                    }
+                }
+                let (arr, was_cached) = if let Some(cached) = self.col_cache.get(slot, &active_rows)
+                {
+                    (cached.clone(), true)
+                } else {
+                    (
+                        self.decode_column_plan(&child_plan, &active_rows, bufs)?,
+                        false,
+                    )
+                };
+                let len = usize::try_from(active_rows.len()).unwrap_or(0);
+                let mask = col_filter.eval_array(&arr, len, &mut self.exec_ctx)?;
+                let surv = mask.true_count();
+                if surv == 0 {
+                    let _ = self.span_guard.take();
+                    self.stats.yields += 1;
+                    return Ok(Progress::Yield);
+                }
+                let in_decode = match root_dtype.as_ref() {
+                    Some(dt) => decode_cols.contains_in_dtype(col_id, dt),
+                    None => decode_cols.contains(col_id),
+                };
+                let still_needed = in_decode
+                    || dyn_order[dyn_pos + 1..]
+                        .iter()
+                        .any(|&next_i| dyn_cols[next_i].0 == col_id)
+                    || remaining_static.iter().any(|&c_idx| {
+                        satisfaction.get(c_idx).is_none_or(|s| !s.is_all())
+                            && self.blueprint.conjuncts[c_idx].filter_cols.contains(col_id)
+                    });
+                if surv < len {
+                    let prev_rows = active_rows;
+                    active_rows = Self::narrow_active_rows(&prev_rows, &mask, surv);
+                    self.col_cache.narrow_rows(&prev_rows, &active_rows, &mask);
+                    if still_needed
+                        && !was_cached
+                        && let Ok(filtered) = arr.filter(mask)
+                    {
+                        self.col_cache.insert(slot, active_rows.clone(), filtered);
+                    }
+                } else if still_needed && !was_cached {
+                    self.col_cache.insert(slot, active_rows.clone(), arr);
+                }
+            } else {
+                all_dyn_applied = false;
             }
+            dyn_pos += 1;
         }
 
         self.dyn_filtered_this_lease = all_dyn_applied;
+        if !remaining_static.is_empty() {
+            return self.advance_filter_step(
+                lease,
+                satisfaction,
+                remaining_static,
+                0,
+                active_rows,
+                bufs,
+            );
+        }
         lease.live_rows = active_rows;
         self.start_project_phase(lease, satisfaction, bufs)
     }
@@ -3004,13 +3445,14 @@ impl Worker {
     fn finish_dict_values_step(
         &mut self,
         lease: Lease,
-        mut satisfaction: SatisfactionVec,
+        satisfaction: SatisfactionVec,
         order: Vec<usize>,
         step: usize,
-        mut active_rows: RowSet,
+        active_rows: RowSet,
         target_col: FieldId,
         codes_plan: Arc<Plan>,
-        values_plan: &Plan,
+        values_plan: &Arc<Plan>,
+        share_id: ShareId,
         bufs: &ReadBuffers,
     ) -> VortexResult<Progress> {
         let bp = Arc::clone(&self.blueprint);
@@ -3020,6 +3462,7 @@ impl Worker {
         let values_arr = self.decode_column_plan(values_plan, &val_rows, bufs)?;
         let val_len = values_arr.len();
         let root_dtype = Self::plan_dtype(&lease.plan).cloned();
+        let gen_before = self.conjunct_dyn_gen(c_idx);
         let val_mask = if val_len == 0 {
             Mask::new_false(0)
         } else {
@@ -3031,11 +3474,78 @@ impl Worker {
                 true,
             )?
         };
-        if val_mask.true_count() == 0 {
+        let gen_after = self.conjunct_dyn_gen(c_idx);
+        let val_bools =
+            BoolArray::new(val_mask.to_bit_buffer(), Validity::NonNullable).into_array();
+        let cached = CachedDictFilter {
+            values_arr,
+            val_mask,
+            val_bools,
+        };
+        if gen_before == gen_after {
+            self.insert_dict_filter_cache(share_id, values_plan, c_idx, gen_before, cached.clone());
+        }
+        self.apply_cached_dict_values_step(
+            lease,
+            satisfaction,
+            order,
+            step,
+            active_rows,
+            target_col,
+            codes_plan,
+            cached,
+            bufs,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn apply_cached_dict_values_step(
+        &mut self,
+        lease: Lease,
+        mut satisfaction: SatisfactionVec,
+        order: Vec<usize>,
+        step: usize,
+        mut active_rows: RowSet,
+        target_col: FieldId,
+        codes_plan: Arc<Plan>,
+        cached: CachedDictFilter,
+        bufs: &ReadBuffers,
+    ) -> VortexResult<Progress> {
+        let bp = Arc::clone(&self.blueprint);
+        let c_idx = order[step];
+        if cached.val_mask.true_count() == 0 {
             self.ewma.record(c_idx, 0, 1_000, 0);
             let _ = self.span_guard.take();
             self.stats.yields += 1;
             return Ok(Progress::Yield);
+        }
+        let root_dtype = Self::plan_dtype(&lease.plan).cloned();
+        let decode_cols = bp.masks.decode_cols(bp.is_aggregate());
+        let in_decode = match root_dtype.as_ref() {
+            Some(dt) => decode_cols.contains_in_dtype(target_col, dt),
+            None => decode_cols.contains(target_col),
+        };
+        let still_needed = in_decode
+            || order[step + 1..].iter().any(|&next_c| {
+                satisfaction.get(next_c).is_none_or(|s| !s.is_all())
+                    && bp.conjuncts[next_c].filter_cols.contains(target_col)
+            });
+        if cached.val_mask.all_true()
+            && !WindowedPlan::dtype(&codes_plan).is_nullable()
+            && !still_needed
+        {
+            self.ewma.record(c_idx, 0, 1_000, 1_000_000);
+            if let Some(slot) = satisfaction.get_mut(c_idx) {
+                *slot = ConjunctSatisfaction::All;
+            }
+            return self.advance_filter_step(
+                lease,
+                satisfaction,
+                order,
+                step + 1,
+                active_rows,
+                bufs,
+            );
         }
         let mut codes_reqs = Vec::new();
         self.collect_reads(&codes_plan, &active_rows, &mut codes_reqs)?;
@@ -3053,8 +3563,7 @@ impl Worker {
                     active_rows,
                     target_col,
                     codes_plan,
-                    values_arr,
-                    val_mask,
+                    cached,
                 },
                 missing_codes,
                 bufs.clone(),
@@ -3069,8 +3578,7 @@ impl Worker {
             &mut active_rows,
             target_col,
             &codes_plan,
-            values_arr,
-            &val_mask,
+            cached,
             bufs,
             root_dtype.as_ref(),
         )? {
@@ -3113,6 +3621,7 @@ impl Worker {
                         target_col,
                         codes_plan,
                         values_plan,
+                        share_id,
                     } => self.finish_dict_values_step(
                         pending.lease,
                         satisfaction,
@@ -3122,6 +3631,7 @@ impl Worker {
                         target_col,
                         codes_plan,
                         &values_plan,
+                        share_id,
                         &bufs,
                     ),
                     LeasePhase::DictCodes {
@@ -3130,8 +3640,7 @@ impl Worker {
                         mut active_rows,
                         target_col,
                         codes_plan,
-                        values_arr,
-                        val_mask,
+                        cached,
                     } => {
                         let bp = Arc::clone(&self.blueprint);
                         let c_idx = order[step];
@@ -3145,8 +3654,7 @@ impl Worker {
                             &mut active_rows,
                             target_col,
                             &codes_plan,
-                            values_arr,
-                            &val_mask,
+                            cached,
                             &bufs,
                             root_dtype.as_ref(),
                         )? {
@@ -3167,13 +3675,21 @@ impl Worker {
                         )
                     }
                     LeasePhase::DynamicFilter {
-                        dyn_step,
+                        snap,
+                        dyn_order,
+                        dyn_pos,
                         active_rows,
+                        remaining_static,
+                        all_dyn_applied,
                     } => self.advance_dynamic_filter_step(
                         pending.lease,
                         satisfaction,
-                        dyn_step,
+                        snap,
+                        dyn_order,
+                        dyn_pos,
                         active_rows,
+                        remaining_static,
+                        all_dyn_applied,
                         &bufs,
                     ),
                     LeasePhase::Project => {
@@ -4017,5 +4533,551 @@ impl Drop for Worker {
         let _ = self.pending_evidence.take();
         let _ = self.pending_node.take();
         self.nested_cache.clear();
+        self.dict_filter_cache.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ops::Range;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use futures::future::BoxFuture;
+    use parking_lot::Mutex;
+    use vortex_array::arrays::struct_::StructArrayExt;
+    use vortex_array::arrays::{PrimitiveArray, StructArray, VarBinViewArray};
+    use vortex_array::buffer::BufferHandle;
+    use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
+    use vortex_array::expr::BoundExpression;
+    use vortex_array::scalar::{Scalar, ScalarValue};
+    use vortex_array::{ArrayRef, IntoArray};
+    use vortex_buffer::ByteBuffer;
+    use vortex_error::VortexResult;
+
+    use crate::compile::{Blueprint, EvidenceEvaluator};
+    use crate::io::{
+        ByteRead, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler, ObjectId,
+        ObjectIdentity, ObjectSpec, PhysicalRead, Priority, ReadResult, ReadTarget,
+    };
+    use crate::kernel::CoalesceConfig;
+    use crate::plan::{
+        ColMask, CompareOperator, EvalCx, EvidenceCost, EvidenceSource, FieldId, FieldMask,
+        FieldMaskOps, FieldTable, IndexEvidence, IoCx, LazyNode, LeafNode, Plan, ReadBuffers,
+        RowSet, SeekGranularity, ShareId, ZoneBounds, col, dynamic, eq, lit,
+    };
+    use crate::scan::{OrderMode, Progress, Scan};
+
+    use super::MAX_DICT_FILTER_CACHE_ENTRIES;
+
+    #[derive(Debug)]
+    struct CountingLeaf {
+        arr: ArrayRef,
+        object: Option<ObjectId>,
+        byte_len: u32,
+        decodes: Arc<AtomicUsize>,
+    }
+
+    impl LeafNode for CountingLeaf {
+        fn row_count(&self) -> u64 {
+            self.arr.len() as u64
+        }
+
+        fn dtype(&self) -> &DType {
+            self.arr.dtype()
+        }
+
+        fn seekable_granularity(&self) -> SeekGranularity {
+            SeekGranularity::Row
+        }
+
+        fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
+            if !rows.is_empty()
+                && let Some(obj) = self.object
+            {
+                out.push(IoRequest::new(
+                    IoRequestId(0),
+                    ReadTarget::new(obj, ByteRead::range(0, self.byte_len)),
+                    IoIntent::Fetch(Priority::Demand),
+                ));
+            }
+        }
+
+        fn decode(
+            &self,
+            rows: &RowSet,
+            _bufs: &ReadBuffers,
+            _cx: &mut EvalCx<'_>,
+        ) -> VortexResult<ArrayRef> {
+            self.decodes.fetch_add(1, Ordering::Relaxed);
+            let idx: Vec<u64> = rows.to_runs_vec().into_iter().flatten().collect();
+            self.arr.take(PrimitiveArray::from_iter(idx).into_array())
+        }
+    }
+
+    #[derive(Debug)]
+    struct VecFieldTable {
+        dtype: DType,
+        cols: Vec<Arc<Plan>>,
+    }
+
+    impl FieldTable for VecFieldTable {
+        fn dtype(&self) -> &DType {
+            &self.dtype
+        }
+
+        fn fields(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+            let indices = FieldMaskOps::resolve_struct_indices(&self.dtype, masks);
+            Ok(indices
+                .into_iter()
+                .filter_map(|i| self.cols.get(i).cloned().map(|p| (i, p)))
+                .collect())
+        }
+    }
+
+    #[derive(Debug)]
+    struct CountingColIoIndex {
+        bounds: ZoneBounds,
+        cost: EvidenceCost,
+        eval_calls: Arc<AtomicUsize>,
+    }
+
+    impl EvidenceSource for CountingColIoIndex {
+        fn zone_bounds(&self) -> ZoneBounds {
+            self.bounds.clone()
+        }
+
+        fn evidence_cost(&self) -> EvidenceCost {
+            self.cost
+        }
+
+        fn eval_index(
+            &self,
+            _predicate: &BoundExpression,
+            _row_span: Range<u64>,
+            _io: &mut IoCx<'_>,
+        ) -> BoxFuture<'_, VortexResult<IndexEvidence>> {
+            self.eval_calls.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async { Ok(IndexEvidence::Unknown) })
+        }
+    }
+
+    fn drain_scan_i64(scan: &Scan, sched: &IoScheduler) -> VortexResult<Vec<i64>> {
+        let mut worker = scan.worker();
+        let mut now_ns = 1_000_u64;
+        let mut out = Vec::new();
+        let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
+        loop {
+            now_ns += 100;
+            match worker.step(now_ns)? {
+                Progress::Batch(arr) => {
+                    let st = arr.execute::<StructArray>(&mut ctx)?;
+                    out.extend_from_slice(
+                        st.unmasked_field(0)
+                            .clone()
+                            .execute::<PrimitiveArray>(&mut ctx)?
+                            .as_slice::<i64>(),
+                    );
+                }
+                Progress::Yield | Progress::Blocked(_) => {
+                    let mut prs: Vec<PhysicalRead> = Vec::new();
+                    sched.take_reads(64, &mut prs);
+                    for pr in prs {
+                        let len = match pr.read {
+                            ByteRead::Range { len, .. } | ByteRead::Suffix { len } => len as usize,
+                        };
+                        let buf = BufferHandle::new_host(ByteBuffer::zeroed(len));
+                        sched.complete(pr.id, Ok(ReadResult::new(buf, None)));
+                    }
+                }
+                Progress::Done => break,
+            }
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn shared_dict_values_cached_across_morsels_and_invalidated_on_dynamic_update()
+    -> VortexResult<()> {
+        let st_dt = DType::Struct(
+            StructFields::new(
+                FieldNames::from(["shipmode", "payload"]),
+                vec![
+                    DType::Utf8(Nullability::NonNullable),
+                    DType::Primitive(PType::I64, Nullability::NonNullable),
+                ],
+            ),
+            Nullability::NonNullable,
+        );
+
+        let val_decodes = Arc::new(AtomicUsize::new(0));
+        let shared_values = Arc::new(Plan::Leaf(Arc::new(CountingLeaf {
+            arr: VarBinViewArray::from_iter_str(["RAIL", "AIR", "TRUCK", "SHIP"]).into_array(),
+            object: None,
+            byte_len: 0,
+            decodes: Arc::clone(&val_decodes),
+        })));
+
+        let codes_decodes = Arc::new(AtomicUsize::new(0));
+        let mut morsels = Vec::with_capacity(8);
+        for m in 0..8_i64 {
+            let codes = Arc::new(Plan::Leaf(Arc::new(CountingLeaf {
+                arr: PrimitiveArray::from_iter([0_u16, 1, 2, 3]).into_array(),
+                object: None,
+                byte_len: 0,
+                decodes: Arc::clone(&codes_decodes),
+            })));
+            let dict = Arc::new(Plan::Dict {
+                codes,
+                values: Arc::clone(&shared_values),
+                all_values_referenced: true,
+                share_id: ShareId(42),
+            });
+            let pay = Arc::new(Plan::Leaf(Arc::new(CountingLeaf {
+                arr: PrimitiveArray::from_iter([m * 10, m * 10 + 1, m * 10 + 2, m * 10 + 3])
+                    .into_array(),
+                object: None,
+                byte_len: 0,
+                decodes: Arc::new(AtomicUsize::new(0)),
+            })));
+            morsels.push(Arc::new(Plan::Struct {
+                row_count: 4,
+                fields: Arc::new(VecFieldTable {
+                    dtype: st_dt.clone(),
+                    cols: vec![dict, pay],
+                }),
+            }));
+        }
+        let concat = Arc::new(Plan::Concat {
+            row_count: 32,
+            dtype: st_dt.clone(),
+            children: morsels,
+        });
+
+        let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
+        let pred = eq(col("shipmode"), lit("AIR")).bind(&st_dt)?;
+        let bp = Arc::new(Blueprint::compile(
+            &st_dt,
+            Some(pred),
+            ColMask::from_indices(vec![FieldId(1)]),
+        )?);
+        let scan = Scan::open_with_scheduler(
+            Arc::clone(&concat),
+            bp,
+            Arc::clone(&sched),
+            OrderMode::RowOrdered,
+        );
+        let got = drain_scan_i64(&scan, &sched)?;
+        assert_eq!(got, vec![1, 11, 21, 31, 41, 51, 61, 71]);
+        assert_eq!(
+            val_decodes.load(Ordering::Relaxed),
+            1,
+            "Shared ShareId dict values MUST be decoded & evaluated ONCE across all 8 morsels!"
+        );
+        assert_eq!(codes_decodes.load(Ordering::Relaxed), 8);
+
+        // All-false dictionary match (`shipmode == 'FERRY'`): decodes values ONCE and decodes ZERO codes!
+        val_decodes.store(0, Ordering::Relaxed);
+        codes_decodes.store(0, Ordering::Relaxed);
+        let pred_none = eq(col("shipmode"), lit("FERRY")).bind(&st_dt)?;
+        let bp_none = Arc::new(Blueprint::compile(
+            &st_dt,
+            Some(pred_none),
+            ColMask::from_indices(vec![FieldId(1)]),
+        )?);
+        let scan_none = Scan::open_with_scheduler(
+            Arc::clone(&concat),
+            bp_none,
+            Arc::clone(&sched),
+            OrderMode::RowOrdered,
+        );
+        assert!(drain_scan_i64(&scan_none, &sched)?.is_empty());
+        assert_eq!(val_decodes.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            codes_decodes.load(Ordering::Relaxed),
+            0,
+            "AllFalse dict cache hit must skip codes decode on all 8 morsels!"
+        );
+
+        // Dynamic comparison mid-scan generation change must invalidate cached dict mask!
+        let dyn_rhs: Arc<Mutex<Option<ScalarValue>>> = Arc::new(Mutex::new(None));
+        let dyn_rhs_reader = Arc::clone(&dyn_rhs);
+        let dyn_expr = dynamic(
+            CompareOperator::Eq,
+            move || dyn_rhs_reader.lock().clone(),
+            DType::Utf8(Nullability::NonNullable),
+            true,
+            col("shipmode"),
+        )
+        .bind(&st_dt)?;
+        let bp_dyn = Arc::new(Blueprint::compile(
+            &st_dt,
+            Some(dyn_expr),
+            ColMask::from_indices(vec![FieldId(1)]),
+        )?);
+        val_decodes.store(0, Ordering::Relaxed);
+        codes_decodes.store(0, Ordering::Relaxed);
+        let scan_dyn =
+            Scan::open_with_scheduler(concat, bp_dyn, Arc::clone(&sched), OrderMode::RowOrdered);
+        let mut worker = scan_dyn.worker();
+        let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
+        let mut first_two = Vec::new();
+        let mut t = 100_u64;
+        while first_two.len() < 2 {
+            t += 10;
+            if let Progress::Batch(b) = worker.step(t)? {
+                first_two.push(b);
+            }
+        }
+        assert_eq!(first_two.len(), 2);
+        assert_eq!(
+            val_decodes.load(Ordering::Relaxed),
+            1,
+            "Before dynamic update, morsels 0 and 1 must share 1 values decode!"
+        );
+        // Tighten dynamic rhs to an unmatched string `'ZZZZ'` mid-scan:
+        *dyn_rhs.lock() = Scalar::utf8("ZZZZ", Nullability::NonNullable).into_value();
+        let mut rem_rows = 0_usize;
+        loop {
+            t += 10;
+            match worker.step(t)? {
+                Progress::Batch(b) => {
+                    let st = b.execute::<StructArray>(&mut ctx)?;
+                    rem_rows += st.len();
+                }
+                Progress::Yield | Progress::Blocked(_) => {}
+                Progress::Done => break,
+            }
+        }
+        assert_eq!(
+            rem_rows, 0,
+            "Dynamic generation bump must invalidate dict_filter_cache and prune remaining morsels!"
+        );
+        assert_eq!(val_decodes.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            codes_decodes.load(Ordering::Relaxed),
+            0,
+            "AllTrueNonNullCodes (morsels 0..1) + AllFalse (morsels 2..7) must skip codes decode on all 8 morsels!"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn column_indexed_dict_on_s3_respects_roi_gate_floor() -> VortexResult<()> {
+        let st_dt = DType::Struct(
+            StructFields::new(
+                FieldNames::from(["shipmode", "payload"]),
+                vec![
+                    DType::Utf8(Nullability::NonNullable),
+                    DType::Primitive(PType::I64, Nullability::NonNullable),
+                ],
+            ),
+            Nullability::NonNullable,
+        );
+
+        let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
+        let s3_obj = sched.register(ObjectSpec::new(
+            ObjectIdentity::named("s3://tpch/lineitem.vortex"),
+            4096,
+            Some(CoalesceConfig::object_store()),
+            Some(16 * 1_048_576),
+        ));
+
+        // Cached 65,536-row `u16` dict column (`object: None` -> 0 leaf reads on `col_data`):
+        // `leaf_row_elem_bytes` uses `codes` width (`2 B` -> `128 KiB < 1 MiB`), NOT `Utf8` (`16 B`),
+        // while `payload` sits on `s3_obj`!
+        let n = 65_536_usize;
+        let codes_vec: Vec<u16> = (0..n)
+            .map(|i| if i == 7 || i == 42 { 1 } else { 0 })
+            .collect();
+        let pay_vec: Vec<i64> = (0..n as i64).map(|i| i * 10).collect();
+        let dict_col = Arc::new(Plan::Dict {
+            codes: Arc::new(Plan::Leaf(Arc::new(CountingLeaf {
+                arr: PrimitiveArray::from_iter(codes_vec).into_array(),
+                object: None,
+                byte_len: 0,
+                decodes: Arc::new(AtomicUsize::new(0)),
+            }))),
+            values: Arc::new(Plan::Leaf(Arc::new(CountingLeaf {
+                arr: VarBinViewArray::from_iter_str(["RAIL", "AIR"]).into_array(),
+                object: None,
+                byte_len: 0,
+                decodes: Arc::new(AtomicUsize::new(0)),
+            }))),
+            all_values_referenced: true,
+            share_id: ShareId(9),
+        });
+        let eval_calls = Arc::new(AtomicUsize::new(0));
+        let indexed_dict = Arc::new(Plan::Indexed {
+            data: dict_col,
+            evidence: Arc::new(CountingColIoIndex {
+                bounds: ZoneBounds::Fixed {
+                    zone_len: 8192,
+                    row_count: n as u64,
+                },
+                cost: EvidenceCost::IoIndex {
+                    estimated_bytes: 400,
+                },
+                eval_calls: Arc::clone(&eval_calls),
+            }),
+        });
+        let pay_col = Arc::new(Plan::Leaf(Arc::new(CountingLeaf {
+            arr: PrimitiveArray::from_iter(pay_vec).into_array(),
+            object: Some(s3_obj),
+            byte_len: 4096,
+            decodes: Arc::new(AtomicUsize::new(0)),
+        })));
+        let root = Arc::new(Plan::Struct {
+            row_count: n as u64,
+            fields: Arc::new(VecFieldTable {
+                dtype: st_dt.clone(),
+                cols: vec![indexed_dict, pay_col],
+            }),
+        });
+
+        let pred = eq(col("shipmode"), lit("AIR")).bind(&st_dt)?;
+        let bp = Arc::new(Blueprint::compile(
+            &st_dt,
+            Some(pred),
+            ColMask::from_indices(vec![FieldId(1)]),
+        )?);
+        let scan = Scan::open_with_scheduler(root, bp, Arc::clone(&sched), OrderMode::RowOrdered);
+        let got = drain_scan_i64(&scan, &sched)?;
+        assert_eq!(got, vec![70, 420]);
+        assert_eq!(
+            eval_calls.load(Ordering::Relaxed),
+            0,
+            "Per-column IoIndex on 65,536-row cached u16 S3 dict (128 KiB < 1 MiB) MUST be skipped by ROI gate!"
+        );
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    struct EphemeralDictLazyNode {
+        dtype: DType,
+        morsel_idx: i64,
+    }
+
+    impl LazyNode for EphemeralDictLazyNode {
+        fn row_count(&self) -> u64 {
+            2
+        }
+
+        fn dtype(&self) -> &DType {
+            &self.dtype
+        }
+
+        fn expand(
+            &self,
+            _masks: &[FieldMask],
+            _io: &mut IoCx<'_>,
+        ) -> BoxFuture<'_, VortexResult<Arc<Plan>>> {
+            // Even morsels: code 0 == "AIR", code 1 == "RAIL".
+            // Odd morsels:  code 0 == "RAIL", code 1 == "AIR".
+            // Every morsel reuses `ShareId(1)` and drops its ephemeral `values` `Arc<Plan>` right after execution!
+            let vals = if self.morsel_idx % 2 == 0 {
+                ["AIR", "RAIL"]
+            } else {
+                ["RAIL", "AIR"]
+            };
+            let dict = Arc::new(Plan::Dict {
+                codes: Arc::new(Plan::Leaf(Arc::new(CountingLeaf {
+                    arr: PrimitiveArray::from_iter([0_u16, 1]).into_array(),
+                    object: None,
+                    byte_len: 0,
+                    decodes: Arc::new(AtomicUsize::new(0)),
+                }))),
+                values: Arc::new(Plan::Leaf(Arc::new(CountingLeaf {
+                    arr: VarBinViewArray::from_iter_str(vals).into_array(),
+                    object: None,
+                    byte_len: 0,
+                    decodes: Arc::new(AtomicUsize::new(0)),
+                }))),
+                all_values_referenced: true,
+                share_id: ShareId(1),
+            });
+            let pay = Arc::new(Plan::Leaf(Arc::new(CountingLeaf {
+                arr: PrimitiveArray::from_iter([self.morsel_idx * 10, self.morsel_idx * 10 + 1])
+                    .into_array(),
+                object: None,
+                byte_len: 0,
+                decodes: Arc::new(AtomicUsize::new(0)),
+            })));
+            let plan = Arc::new(Plan::Struct {
+                row_count: 2,
+                fields: Arc::new(VecFieldTable {
+                    dtype: self.dtype.clone(),
+                    cols: vec![dict, pay],
+                }),
+            });
+            Box::pin(async move { Ok(plan) })
+        }
+    }
+
+    #[test]
+    fn ephemeral_lazy_dicts_with_colliding_share_id_never_aba_and_bound_cache_size()
+    -> VortexResult<()> {
+        let st_dt = DType::Struct(
+            StructFields::new(
+                FieldNames::from(["shipmode", "payload"]),
+                vec![
+                    DType::Utf8(Nullability::NonNullable),
+                    DType::Primitive(PType::I64, Nullability::NonNullable),
+                ],
+            ),
+            Nullability::NonNullable,
+        );
+        let children: Vec<Arc<Plan>> = (0..80_i64)
+            .map(|i| {
+                Arc::new(Plan::Lazy(Arc::new(EphemeralDictLazyNode {
+                    dtype: st_dt.clone(),
+                    morsel_idx: i,
+                })))
+            })
+            .collect();
+        let root = Arc::new(Plan::Concat {
+            row_count: 160,
+            dtype: st_dt.clone(),
+            children,
+        });
+        let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
+        let pred = eq(col("shipmode"), lit("AIR")).bind(&st_dt)?;
+        let bp = Arc::new(Blueprint::compile(
+            &st_dt,
+            Some(pred),
+            ColMask::from_indices(vec![FieldId(1)]),
+        )?);
+        let scan = Scan::open_with_scheduler(root, bp, sched, OrderMode::RowOrdered);
+        let mut worker = scan.worker();
+        let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
+        let mut got = Vec::new();
+        let mut t = 1_000_u64;
+        loop {
+            t += 50;
+            match worker.step(t)? {
+                Progress::Batch(arr) => {
+                    let st = arr.execute::<StructArray>(&mut ctx)?;
+                    got.extend_from_slice(
+                        st.unmasked_field(0)
+                            .clone()
+                            .execute::<PrimitiveArray>(&mut ctx)?
+                            .as_slice::<i64>(),
+                    );
+                }
+                Progress::Yield | Progress::Blocked(_) => {}
+                Progress::Done => break,
+            }
+        }
+        let expected: Vec<i64> = (0..80_i64)
+            .map(|i| if i % 2 == 0 { i * 10 } else { i * 10 + 1 })
+            .collect();
+        assert_eq!(got, expected);
+        assert!(
+            worker.dict_filter_cache.len() <= MAX_DICT_FILTER_CACHE_ENTRIES,
+            "dict_filter_cache len ({}) exceeded MAX_DICT_FILTER_CACHE_ENTRIES ({})",
+            worker.dict_filter_cache.len(),
+            MAX_DICT_FILTER_CACHE_ENTRIES,
+        );
+        Ok(())
     }
 }

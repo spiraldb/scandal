@@ -1,13 +1,11 @@
 //! `ThrottledObjectStore`: real-time TTFB + token-bucket bandwidth cap over `Arc<dyn ObjectStore>`.
 
 use std::fmt;
-use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use bytes::Bytes;
 use futures::stream::BoxStream;
 use object_store::path::Path;
 use object_store::{
@@ -183,20 +181,6 @@ impl ObjectStore for ThrottledObjectStore {
         res
     }
 
-    async fn get_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
-        let count = u64::try_from(ranges.len()).unwrap_or(u64::MAX);
-        let _guard = self.enter_in_flight(count);
-        let res = self.inner.get_ranges(location, ranges).await;
-        if let Ok(ref vec) = res {
-            let total: u64 = vec
-                .iter()
-                .map(|b| u64::try_from(b.len()).unwrap_or(u64::MAX))
-                .sum();
-            self.throttle(count, total).await;
-        }
-        res
-    }
-
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
         self.inner.list(prefix)
     }
@@ -214,5 +198,37 @@ impl ObjectStore for ThrottledObjectStore {
 
     async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
         self.inner.copy_opts(from, to, options).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use object_store::ObjectStoreExt;
+    use object_store::memory::InMemory;
+    use std::ops::Range;
+
+    #[tokio::test]
+    async fn get_ranges_coalesces_adjacent_ranges_to_single_get() {
+        let mem = Arc::new(InMemory::new());
+        let path = Path::from("test.bin");
+        let payload = vec![0xABu8; 512 * 1024];
+        mem.put(&path, payload.into()).await.expect("put");
+
+        let store = ThrottledObjectStore::new(mem, Duration::ZERO, 100 * 1024 * 1024);
+        let ranges: Vec<Range<u64>> = (0..50u64)
+            .map(|i| {
+                let start = i * 8192;
+                start..start + 4096
+            })
+            .collect();
+        let out = store.get_ranges(&path, &ranges).await.expect("get_ranges");
+        assert_eq!(out.len(), 50);
+        let snap = store.metrics();
+        assert_eq!(
+            snap.gets, 1,
+            "50 adjacent 4 KiB ranges must coalesce to 1 GET"
+        );
+        assert!(snap.bytes >= 49 * 8192 + 4096);
     }
 }

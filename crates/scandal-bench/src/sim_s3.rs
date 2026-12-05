@@ -1,12 +1,10 @@
 //! Deterministic virtual-clock `SimObjectStore` for GET/byte-amplification assertions.
 
 use std::fmt;
-use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
-use bytes::Bytes;
 use futures::stream::BoxStream;
 use object_store::path::Path;
 use object_store::{
@@ -122,20 +120,6 @@ impl ObjectStore for SimObjectStore {
         let len = res.range.end.saturating_sub(res.range.start);
         self.record(1, 1, len);
         Ok(res)
-    }
-
-    async fn get_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
-        let out = self.inner.get_ranges(location, ranges).await?;
-        let total: u64 = out
-            .iter()
-            .map(|b| u64::try_from(b.len()).unwrap_or(u64::MAX))
-            .sum();
-        self.record(
-            u64::try_from(ranges.len()).unwrap_or(u64::MAX),
-            u64::try_from(ranges.len()).unwrap_or(u64::MAX),
-            total,
-        );
-        Ok(out)
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {

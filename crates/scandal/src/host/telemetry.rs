@@ -87,6 +87,14 @@ impl SharedScanTelemetry {
     }
 
     #[inline]
+    pub(crate) fn add_zones_pruned_dynamic(&self, delta: u64) {
+        if delta > 0 {
+            self.zones_pruned_dynamic
+                .fetch_add(delta, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
     pub(crate) fn mark_cancelled_early(&self) {
         self.cancelled_early.store(true, Ordering::Release);
     }

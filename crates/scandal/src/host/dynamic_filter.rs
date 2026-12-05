@@ -10,9 +10,10 @@
 //!   active morsels tighten chunk filters before fetching payload projection columns.
 
 use std::cmp::Ordering as CmpOrdering;
+use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use arc_swap::ArcSwap;
 use bytes::Bytes;
@@ -21,8 +22,8 @@ use rustc_hash::{FxHashSet, FxHasher};
 use vortex_array::arrays::{PrimitiveArray, VarBinViewArray};
 use vortex_array::dtype::{DType, PType};
 use vortex_array::scalar::{PValue, Scalar};
-use vortex_array::{ArrayRef, ExecutionCtx};
-use vortex_buffer::BitBufferMut;
+use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
+use vortex_buffer::{BitBuffer, BitBufferMut, BufferMut};
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
@@ -347,6 +348,121 @@ impl DynamicBloom {
     }
 }
 
+type RowPredFn = dyn Fn(&ArrayRef, usize, &mut ExecutionCtx) -> VortexResult<Mask> + Send + Sync;
+
+struct DynamicRowPredicateInner {
+    source_id: Option<usize>,
+    tested_rows: AtomicU64,
+    passed_rows: AtomicU64,
+    bypassed: AtomicBool,
+    eval: Box<RowPredFn>,
+}
+
+/// Vectorized single-column predicate pushed down at runtime by a host engine (e.g. DataFusion
+/// `HashTableLookupExpr` when key span exceeds L1 `InSet` / Bloom pre-probe bounds), evaluated in
+/// $O(N)$ directly against the decoded single-column `ArrayRef` without domain enumeration.
+///
+/// Includes a shared lock-free adaptive selectivity gate: once at least
+/// [`Self::ADAPTIVE_BYPASS_MIN_ROWS`] (`32,768` rows) have been sampled across workers, if the
+/// observed survival rate exceeds `50%` (`passed * 2 > tested`), the predicate auto-bypasses so
+/// non-selective joins (e.g. TPC-H `Q9` / `Q18` / `Q21` `l_orderkey`) do not pay duplicate Arrow
+/// bridge + hash-probe overhead on `60M` rows before upstream `HashJoinExec`.
+#[derive(Clone)]
+pub struct DynamicRowPredicate {
+    inner: Arc<DynamicRowPredicateInner>,
+}
+
+impl fmt::Debug for DynamicRowPredicate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DynamicRowPredicate")
+            .field("source_id", &self.inner.source_id)
+            .field(
+                "tested_rows",
+                &self.inner.tested_rows.load(Ordering::Relaxed),
+            )
+            .field(
+                "passed_rows",
+                &self.inner.passed_rows.load(Ordering::Relaxed),
+            )
+            .field("bypassed", &self.inner.bypassed.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl DynamicRowPredicate {
+    /// Minimum sampled rows (`4` `8,192`-row zones) before the `> 50%` survival bypass check activates.
+    pub const ADAPTIVE_BYPASS_MIN_ROWS: u64 = 32_768;
+
+    /// Wraps a vectorized row-predicate closure over a single decoded column `ArrayRef`.
+    #[must_use]
+    pub fn new<F>(eval: F) -> Self
+    where
+        F: Fn(&ArrayRef, usize, &mut ExecutionCtx) -> VortexResult<Mask> + Send + Sync + 'static,
+    {
+        Self {
+            inner: Arc::new(DynamicRowPredicateInner {
+                source_id: None,
+                tested_rows: AtomicU64::new(0),
+                passed_rows: AtomicU64::new(0),
+                bypassed: AtomicBool::new(false),
+                eval: Box::new(eval),
+            }),
+        }
+    }
+
+    /// Wraps a vectorized row-predicate closure tagged with `source_id` (e.g. host expression
+    /// pointer) so repeated snapshot syncs deduplicate idempotently.
+    #[must_use]
+    pub fn with_source_id<F>(source_id: usize, eval: F) -> Self
+    where
+        F: Fn(&ArrayRef, usize, &mut ExecutionCtx) -> VortexResult<Mask> + Send + Sync + 'static,
+    {
+        Self {
+            inner: Arc::new(DynamicRowPredicateInner {
+                source_id: Some(source_id),
+                tested_rows: AtomicU64::new(0),
+                passed_rows: AtomicU64::new(0),
+                bypassed: AtomicBool::new(false),
+                eval: Box::new(eval),
+            }),
+        }
+    }
+
+    /// Returns the optional deduplication `source_id` of this predicate.
+    #[must_use]
+    #[inline]
+    pub fn source_id(&self) -> Option<usize> {
+        self.inner.source_id
+    }
+
+    /// Returns `true` once adaptive sampling observed `> 50%` row survival after
+    /// [`Self::ADAPTIVE_BYPASS_MIN_ROWS`] rows and bypassed further scan-side evaluation.
+    #[must_use]
+    #[inline]
+    pub fn is_bypassed(&self) -> bool {
+        self.inner.bypassed.load(Ordering::Relaxed)
+    }
+
+    /// Evaluates this predicate over `arr` of logical length `len`, auto-bypassing once observed
+    /// survival exceeds `50%` over at least [`Self::ADAPTIVE_BYPASS_MIN_ROWS`] rows.
+    pub fn eval(&self, arr: &ArrayRef, len: usize, ctx: &mut ExecutionCtx) -> VortexResult<Mask> {
+        if self.inner.bypassed.load(Ordering::Relaxed) {
+            return Ok(Mask::new_true(len));
+        }
+        let mask = (self.inner.eval)(arr, len, ctx)?;
+        let n = len as u64;
+        let passed = mask.true_count() as u64;
+        let total_tested = self.inner.tested_rows.fetch_add(n, Ordering::Relaxed) + n;
+        let total_passed = self.inner.passed_rows.fetch_add(passed, Ordering::Relaxed) + passed;
+        if total_tested >= Self::ADAPTIVE_BYPASS_MIN_ROWS
+            && total_passed.saturating_mul(2) > total_tested
+        {
+            self.inner.bypassed.store(true, Ordering::Relaxed);
+        }
+        Ok(mask)
+    }
+}
+
 /// Accumulated monotonic runtime constraints for a single `FieldId`.
 #[derive(Clone, Debug, Default)]
 pub struct DynamicColumnFilter {
@@ -356,9 +472,24 @@ pub struct DynamicColumnFilter {
     utf8_in_set: Option<Arc<FxHashSet<Box<str>>>>,
     bytes_in_set: Option<Arc<FxHashSet<Box<[u8]>>>>,
     pub blooms: Vec<DynamicBloom>,
+    pub row_preds: Vec<DynamicRowPredicate>,
 }
 
 impl DynamicColumnFilter {
+    /// Returns `true` when this column filter carries a selective `InSet`, split-block Bloom
+    /// filter, or non-bypassed vectorized row predicate (beyond coarse `[min, max]` range bounds alone).
+    #[must_use]
+    pub fn has_selective_probe(&self) -> bool {
+        self.in_set.is_some()
+            || !self.blooms.is_empty()
+            || self.row_preds.iter().any(|rp| !rp.is_bypassed())
+    }
+
+    /// Returns `true` when scalar `[min, max]` bounds, `InSet`, or Bloom filters are present.
+    #[must_use]
+    pub fn has_scalar_or_bloom_checks(&self) -> bool {
+        self.min.is_some() || self.max.is_some() || self.in_set.is_some() || !self.blooms.is_empty()
+    }
     fn tighten_min(&mut self, candidate: DynamicValue) -> bool {
         if candidate.is_nan() {
             return false;
@@ -573,99 +704,143 @@ impl DynamicColumnFilter {
         len: usize,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Mask> {
+        if len == 0 || self.is_contradictory() {
+            return Ok(Mask::new_false(len));
+        }
+        let has_active_row_preds = self.row_preds.iter().any(|rp| !rp.is_bypassed());
+        if !self.has_scalar_or_bloom_checks() && !has_active_row_preds {
+            return Ok(Mask::new_true(len));
+        }
         let valid = arr.validity()?.execute_mask(len, ctx)?;
         if valid.true_count() == 0 {
             return Ok(Mask::new_false(len));
         }
+        if !self.has_scalar_or_bloom_checks() {
+            let mut mask = valid;
+            for pred in &self.row_preds {
+                if pred.is_bypassed() {
+                    continue;
+                }
+                if mask.true_count() == 0 {
+                    return Ok(Mask::new_false(len));
+                }
+                let p_mask = pred.eval(arr, len, ctx)?;
+                mask = &mask & &p_mask;
+            }
+            return Ok(mask);
+        }
+
         let all_valid = valid.all_true();
-        match arr.dtype() {
+        let (mut mask, pred_input): (Mask, ArrayRef) = match arr.dtype() {
             DType::Primitive(ptype, _) => {
                 let prim = arr.clone().execute::<PrimitiveArray>(ctx)?;
-                let mut bits = BitBufferMut::with_capacity(len);
-                match ptype {
-                    PType::I8 => eval_prim_slice(
-                        prim.as_slice::<i8>(),
-                        &valid,
-                        all_valid,
-                        self,
-                        &mut bits,
-                        |v| DynamicValue::I64(i64::from(v)),
-                    ),
-                    PType::I16 => eval_prim_slice(
-                        prim.as_slice::<i16>(),
-                        &valid,
-                        all_valid,
-                        self,
-                        &mut bits,
-                        |v| DynamicValue::I64(i64::from(v)),
-                    ),
-                    PType::I32 => eval_prim_slice(
-                        prim.as_slice::<i32>(),
-                        &valid,
-                        all_valid,
-                        self,
-                        &mut bits,
-                        |v| DynamicValue::I64(i64::from(v)),
-                    ),
-                    PType::I64 => eval_prim_slice(
-                        prim.as_slice::<i64>(),
-                        &valid,
-                        all_valid,
-                        self,
-                        &mut bits,
-                        DynamicValue::I64,
-                    ),
-                    PType::U8 => eval_prim_slice(
-                        prim.as_slice::<u8>(),
-                        &valid,
-                        all_valid,
-                        self,
-                        &mut bits,
-                        |v| DynamicValue::U64(u64::from(v)),
-                    ),
-                    PType::U16 => eval_prim_slice(
-                        prim.as_slice::<u16>(),
-                        &valid,
-                        all_valid,
-                        self,
-                        &mut bits,
-                        |v| DynamicValue::U64(u64::from(v)),
-                    ),
-                    PType::U32 => eval_prim_slice(
-                        prim.as_slice::<u32>(),
-                        &valid,
-                        all_valid,
-                        self,
-                        &mut bits,
-                        |v| DynamicValue::U64(u64::from(v)),
-                    ),
-                    PType::U64 => eval_prim_slice(
-                        prim.as_slice::<u64>(),
-                        &valid,
-                        all_valid,
-                        self,
-                        &mut bits,
-                        DynamicValue::U64,
-                    ),
-                    PType::F32 => eval_prim_slice(
-                        prim.as_slice::<f32>(),
-                        &valid,
-                        all_valid,
-                        self,
-                        &mut bits,
-                        |v| DynamicValue::F64(f64::from(v)),
-                    ),
-                    PType::F64 => eval_prim_slice(
-                        prim.as_slice::<f64>(),
-                        &valid,
-                        all_valid,
-                        self,
-                        &mut bits,
-                        DynamicValue::F64,
-                    ),
-                    _ => return Ok(Mask::new_true(len)),
+                let fast_bounds_only = self.in_set.is_none() && self.blooms.is_empty();
+                let fast_mask: Option<Mask> = if fast_bounds_only {
+                    match ptype {
+                        PType::I32 => self.i64_bounds_pair().map(|(lo, hi)| {
+                            eval_prim_i32_bounds(prim.as_slice::<i32>(), &valid, all_valid, lo, hi)
+                        }),
+                        PType::I64 => self.i64_bounds_pair().map(|(lo, hi)| {
+                            eval_prim_i64_bounds(prim.as_slice::<i64>(), &valid, all_valid, lo, hi)
+                        }),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(m) = fast_mask {
+                    (m, prim.into_array())
+                } else {
+                    let mut bits = BitBufferMut::with_capacity(len);
+                    match ptype {
+                        PType::I8 => eval_prim_slice(
+                            prim.as_slice::<i8>(),
+                            &valid,
+                            all_valid,
+                            self,
+                            &mut bits,
+                            |v| DynamicValue::I64(i64::from(v)),
+                        ),
+                        PType::I16 => eval_prim_slice(
+                            prim.as_slice::<i16>(),
+                            &valid,
+                            all_valid,
+                            self,
+                            &mut bits,
+                            |v| DynamicValue::I64(i64::from(v)),
+                        ),
+                        PType::I32 => eval_prim_slice(
+                            prim.as_slice::<i32>(),
+                            &valid,
+                            all_valid,
+                            self,
+                            &mut bits,
+                            |v| DynamicValue::I64(i64::from(v)),
+                        ),
+                        PType::I64 => eval_prim_slice(
+                            prim.as_slice::<i64>(),
+                            &valid,
+                            all_valid,
+                            self,
+                            &mut bits,
+                            DynamicValue::I64,
+                        ),
+                        PType::U8 => eval_prim_slice(
+                            prim.as_slice::<u8>(),
+                            &valid,
+                            all_valid,
+                            self,
+                            &mut bits,
+                            |v| DynamicValue::U64(u64::from(v)),
+                        ),
+                        PType::U16 => eval_prim_slice(
+                            prim.as_slice::<u16>(),
+                            &valid,
+                            all_valid,
+                            self,
+                            &mut bits,
+                            |v| DynamicValue::U64(u64::from(v)),
+                        ),
+                        PType::U32 => eval_prim_slice(
+                            prim.as_slice::<u32>(),
+                            &valid,
+                            all_valid,
+                            self,
+                            &mut bits,
+                            |v| DynamicValue::U64(u64::from(v)),
+                        ),
+                        PType::U64 => eval_prim_slice(
+                            prim.as_slice::<u64>(),
+                            &valid,
+                            all_valid,
+                            self,
+                            &mut bits,
+                            DynamicValue::U64,
+                        ),
+                        PType::F32 => eval_prim_slice(
+                            prim.as_slice::<f32>(),
+                            &valid,
+                            all_valid,
+                            self,
+                            &mut bits,
+                            |v| DynamicValue::F64(f64::from(v)),
+                        ),
+                        PType::F64 => eval_prim_slice(
+                            prim.as_slice::<f64>(),
+                            &valid,
+                            all_valid,
+                            self,
+                            &mut bits,
+                            DynamicValue::F64,
+                        ),
+                        _ => {}
+                    }
+                    if bits.is_empty() {
+                        (valid, prim.into_array())
+                    } else {
+                        (Mask::from_buffer(bits.freeze()), prim.into_array())
+                    }
                 }
-                Ok(Mask::from_buffer(bits.freeze()))
             }
             DType::Utf8(_) => {
                 let vbv = arr.clone().execute::<VarBinViewArray>(ctx)?;
@@ -679,7 +854,7 @@ impl DynamicColumnFilter {
                         bits.append(false);
                     }
                 }
-                Ok(Mask::from_buffer(bits.freeze()))
+                (Mask::from_buffer(bits.freeze()), vbv.into_array())
             }
             DType::Binary(_) => {
                 let vbv = arr.clone().execute::<VarBinViewArray>(ctx)?;
@@ -691,10 +866,127 @@ impl DynamicColumnFilter {
                         bits.append(false);
                     }
                 }
-                Ok(Mask::from_buffer(bits.freeze()))
+                (Mask::from_buffer(bits.freeze()), vbv.into_array())
             }
-            _ => Ok(Mask::new_true(len)),
+            _ => (valid, arr.clone()),
+        };
+
+        if has_active_row_preds {
+            for pred in &self.row_preds {
+                if pred.is_bypassed() {
+                    continue;
+                }
+                if mask.true_count() == 0 {
+                    return Ok(Mask::new_false(len));
+                }
+                let p_mask = pred.eval(&pred_input, len, ctx)?;
+                mask = &mask & &p_mask;
+            }
         }
+        Ok(mask)
+    }
+
+    #[inline]
+    fn i64_bounds_pair(&self) -> Option<(i64, i64)> {
+        let lo = match &self.min {
+            None => i64::MIN,
+            Some(DynamicValue::I64(v)) => *v,
+            _ => return None,
+        };
+        let hi = match &self.max {
+            None => i64::MAX,
+            Some(DynamicValue::I64(v)) => *v,
+            _ => return None,
+        };
+        Some((lo, hi))
+    }
+}
+
+fn eval_prim_i64_bounds(slice: &[i64], valid: &Mask, all_valid: bool, lo: i64, hi: i64) -> Mask {
+    let len = slice.len();
+    if lo > hi || len == 0 {
+        return Mask::new_false(len);
+    }
+    let mut bytes = BufferMut::<u8>::with_capacity(len.div_ceil(64) * 8);
+    let mut all_ones = true;
+    let mut any_one = false;
+    let mut chunks = slice.chunks_exact(64);
+    for chunk in &mut chunks {
+        let mut word = 0_u64;
+        for (bit, &v) in chunk.iter().enumerate() {
+            word |= u64::from(v >= lo && v <= hi) << bit;
+        }
+        all_ones &= word == u64::MAX;
+        any_one |= word != 0;
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut word = 0_u64;
+        for (bit, &v) in rem.iter().enumerate() {
+            word |= u64::from(v >= lo && v <= hi) << bit;
+        }
+        let full_rem = (1_u64 << rem.len()) - 1;
+        all_ones &= word == full_rem;
+        any_one |= word != 0;
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    if !any_one {
+        return Mask::new_false(len);
+    }
+    if all_ones {
+        return valid.clone();
+    }
+    let range_mask = Mask::from_buffer(BitBuffer::new(bytes.freeze(), len));
+    if all_valid {
+        range_mask
+    } else {
+        &range_mask & valid
+    }
+}
+
+fn eval_prim_i32_bounds(slice: &[i32], valid: &Mask, all_valid: bool, lo: i64, hi: i64) -> Mask {
+    let len = slice.len();
+    if lo > hi || lo > i64::from(i32::MAX) || hi < i64::from(i32::MIN) || len == 0 {
+        return Mask::new_false(len);
+    }
+    let lo32 = i32::try_from(lo.max(i64::from(i32::MIN))).unwrap_or(i32::MIN);
+    let hi32 = i32::try_from(hi.min(i64::from(i32::MAX))).unwrap_or(i32::MAX);
+    let mut bytes = BufferMut::<u8>::with_capacity(len.div_ceil(64) * 8);
+    let mut all_ones = true;
+    let mut any_one = false;
+    let mut chunks = slice.chunks_exact(64);
+    for chunk in &mut chunks {
+        let mut word = 0_u64;
+        for (bit, &v) in chunk.iter().enumerate() {
+            word |= u64::from(v >= lo32 && v <= hi32) << bit;
+        }
+        all_ones &= word == u64::MAX;
+        any_one |= word != 0;
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut word = 0_u64;
+        for (bit, &v) in rem.iter().enumerate() {
+            word |= u64::from(v >= lo32 && v <= hi32) << bit;
+        }
+        let full_rem = (1_u64 << rem.len()) - 1;
+        all_ones &= word == full_rem;
+        any_one |= word != 0;
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    if !any_one {
+        return Mask::new_false(len);
+    }
+    if all_ones {
+        return valid.clone();
+    }
+    let range_mask = Mask::from_buffer(BitBuffer::new(bytes.freeze(), len));
+    if all_valid {
+        range_mask
+    } else {
+        &range_mask & valid
     }
 }
 
@@ -967,6 +1259,24 @@ impl DynamicFilter {
         })
     }
 
+    /// Monotonically attaches a vectorized [`DynamicRowPredicate`] for `col` (intersecting with
+    /// any previously published bounds, `InSet`, Bloom filters, or row predicates on `col`).
+    pub fn publish_row_predicate(&self, col: FieldId, pred: DynamicRowPredicate) -> u64 {
+        self.mutate(|next| {
+            let entry = Self::entry_mut(&mut next.columns, col);
+            if let Some(src_id) = pred.source_id()
+                && entry
+                    .row_preds
+                    .iter()
+                    .any(|p| p.source_id() == Some(src_id))
+            {
+                return false;
+            }
+            entry.row_preds.push(pred);
+            true
+        })
+    }
+
     fn entry_mut(
         cols: &mut Vec<(FieldId, DynamicColumnFilter)>,
         col: FieldId,
@@ -1175,4 +1485,136 @@ fn dynamic_value_to_scalar(val: &DynamicValue, target_dtype: &DType) -> Option<S
         _ => None,
     }
     .and_then(|s| s.cast(target_dtype).ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::validity::Validity;
+    use vortex_array::{ExecutionCtx, IntoArray};
+    use vortex_buffer::Buffer;
+    use vortex_error::VortexResult;
+    use vortex_mask::Mask;
+
+    use crate::compile::EvidenceEvaluator;
+    use crate::plan::FieldId;
+
+    use super::{DynamicFilter, DynamicRowPredicate};
+
+    #[test]
+    fn adaptive_row_predicate_bypasses_high_survival_after_32k_and_keeps_selective_active()
+    -> VortexResult<()> {
+        let mut ctx: ExecutionCtx = EvidenceEvaluator::pruning_execution_ctx();
+        let chunk_len = 8_192_usize;
+        let chunk: Vec<i64> = (0..chunk_len as i64).collect();
+        let arr = PrimitiveArray::new(Buffer::from(chunk), Validity::NonNullable).into_array();
+
+        // 1. High-survival (`90%` > `50%`) `DynamicRowPredicate`: evaluates first 4 chunks (`32,768` rows),
+        //    auto-bypasses on chunk 4, and never invokes the closure on chunks 5..10!
+        let high_calls = Arc::new(AtomicUsize::new(0));
+        let high_calls_cl = Arc::clone(&high_calls);
+        let df_high = DynamicFilter::new();
+        df_high.publish_row_predicate(
+            FieldId(0),
+            DynamicRowPredicate::new(move |a, len, exec_ctx| {
+                high_calls_cl.fetch_add(1, Ordering::AcqRel);
+                let prim = a.clone().execute::<PrimitiveArray>(exec_ctx)?;
+                let slice = prim.as_slice::<i64>();
+                Ok(Mask::from_iter((0..len).map(|i| (slice[i] % 10) != 0)))
+            }),
+        );
+        let snap_high = df_high.snapshot();
+        let (_, col_high) = &snap_high.columns()[0];
+        assert!(col_high.has_selective_probe());
+
+        for step in 0..10_usize {
+            let mask = col_high.eval_array(&arr, chunk_len, &mut ctx)?;
+            if step < 4 {
+                assert_eq!(mask.true_count(), chunk_len - chunk_len.div_ceil(10));
+            } else {
+                // Bypassed: returns all-true without invoking the closure!
+                assert_eq!(mask.true_count(), chunk_len);
+            }
+        }
+        assert_eq!(high_calls.load(Ordering::Acquire), 4);
+        assert!(col_high.row_preds[0].is_bypassed());
+        assert!(!col_high.has_selective_probe());
+
+        // 2. Selective (`5%` <= `50%`) `DynamicRowPredicate`: stays active permanently past `32,768` rows!
+        let low_calls = Arc::new(AtomicUsize::new(0));
+        let low_calls_cl = Arc::clone(&low_calls);
+        let df_low = DynamicFilter::new();
+        df_low.publish_row_predicate(
+            FieldId(0),
+            DynamicRowPredicate::new(move |a, len, exec_ctx| {
+                low_calls_cl.fetch_add(1, Ordering::AcqRel);
+                let prim = a.clone().execute::<PrimitiveArray>(exec_ctx)?;
+                let slice = prim.as_slice::<i64>();
+                Ok(Mask::from_iter((0..len).map(|i| (slice[i] % 20) == 0)))
+            }),
+        );
+        let snap_low = df_low.snapshot();
+        let (_, col_low) = &snap_low.columns()[0];
+        for _ in 0..10_usize {
+            let mask = col_low.eval_array(&arr, chunk_len, &mut ctx)?;
+            assert_eq!(mask.true_count(), chunk_len.div_ceil(20));
+        }
+        assert_eq!(low_calls.load(Ordering::Acquire), 10);
+        assert!(!col_low.row_preds[0].is_bypassed());
+        assert!(col_low.has_selective_probe());
+
+        Ok(())
+    }
+
+    #[test]
+    fn word_packed_int_bounds_match_scalar_oracle_across_tail_and_nulls() -> VortexResult<()> {
+        let mut ctx: ExecutionCtx = EvidenceEvaluator::pruning_execution_ctx();
+        // 133 rows = 2 full 64-element words + 5-element tail, with periodic NULLs.
+        let n = 133_usize;
+        let vals64: Vec<i64> = (0..n).map(|i| (i as i64) * 3 - 50).collect();
+        let vals32: Vec<i32> = (0..n).map(|i| (i as i32) * 3 - 50).collect();
+        let valid_flags: Vec<bool> = (0..n).map(|i| i % 7 != 0).collect();
+
+        let arr64 = PrimitiveArray::new(
+            Buffer::from(vals64.clone()),
+            Validity::from_iter(valid_flags.clone()),
+        )
+        .into_array();
+        let arr32 = PrimitiveArray::new(
+            Buffer::from(vals32.clone()),
+            Validity::from_iter(valid_flags.clone()),
+        )
+        .into_array();
+
+        for (lo, hi) in [(-40_i64, 120_i64), (-1000, 1000), (500, 600), (50, -10)] {
+            let df = DynamicFilter::new();
+            df.publish_min(FieldId(0), super::DynamicValue::I64(lo));
+            df.publish_max(FieldId(0), super::DynamicValue::I64(hi));
+            let snap = df.snapshot();
+            if snap.is_always_false() {
+                assert!(lo > hi);
+                continue;
+            }
+            let (_, cf) = &snap.columns()[0];
+            let m64 = cf.eval_array(&arr64, n, &mut ctx)?;
+            let m32 = cf.eval_array(&arr32, n, &mut ctx)?;
+            for i in 0..n {
+                let expected = valid_flags[i] && vals64[i] >= lo && vals64[i] <= hi;
+                assert_eq!(
+                    m64.value(i),
+                    expected,
+                    "i64 mismatch at row {i} [{lo}..={hi}]"
+                );
+                assert_eq!(
+                    m32.value(i),
+                    expected,
+                    "i32 mismatch at row {i} [{lo}..={hi}]"
+                );
+            }
+        }
+        Ok(())
+    }
 }

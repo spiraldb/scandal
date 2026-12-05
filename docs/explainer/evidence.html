@@ -1,256 +1,145 @@
-<!DOCTYPE html>
-<html lang="en" data-theme="light">
+<!doctype html>
+<html lang="en">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Chapter 3: Evidence, Zone Pruning &amp; Late Materialization — Scandal</title>
-  <link rel="stylesheet" href="styles.css">
-  <style>
-    .topnav {
-      display: flex;
-      align-items: center;
-      gap: 0.3rem;
-      flex-wrap: wrap;
-    }
-    .topnav a {
-      font-size: 0.78rem;
-      color: var(--ink-muted);
-      text-decoration: none;
-      padding: 0.28rem 0.58rem;
-      border-radius: 999px;
-      transition: background 0.15s, color 0.15s;
-    }
-    .topnav a:hover {
-      background: var(--bg-subtle);
-      color: var(--ink);
-    }
-    .topnav a.active {
-      background: var(--accent-soft);
-      color: var(--accent);
-      font-weight: 700;
-    }
-    .theme-toggle {
-      font-family: var(--font-sans);
-      font-size: 0.78rem;
-      font-weight: 600;
-      padding: 0.34rem 0.72rem;
-      border-radius: 999px;
-      border: 1px solid var(--border-strong);
-      background: var(--bg-elevated);
-      color: var(--ink);
-      cursor: pointer;
-    }
-    .conjunct-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
-      gap: 0.65rem;
-      margin: 0.85rem 0;
-    }
-    .conjunct-card {
-      background: var(--bg-subtle);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 0.65rem 0.8rem;
-      font-size: 0.8rem;
-    }
-    .conjunct-card .cj-head {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 0.4rem;
-      margin-bottom: 0.3rem;
-      font-family: var(--font-mono);
-      font-weight: 700;
-      font-size: 0.76rem;
-    }
-    .cj-badge {
-      padding: 0.12rem 0.45rem;
-      border-radius: 999px;
-      font-size: 0.68rem;
-      font-weight: 700;
-      text-transform: uppercase;
-      letter-spacing: 0.04em;
-    }
-    .cj-badge.falsified {
-      background: var(--rose-soft);
-      color: var(--rose);
-    }
-    .cj-badge.satisfied {
-      background: var(--teal-soft);
-      color: var(--teal);
-    }
-    .cj-badge.dict {
-      background: var(--violet-soft);
-      color: var(--violet);
-    }
-    .cj-badge.residual {
-      background: var(--accent-soft);
-      color: var(--accent);
-    }
-    .zone-legend {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 0.9rem;
-      font-size: 0.75rem;
-      color: var(--ink-muted);
-      margin-top: 0.35rem;
-      font-family: var(--font-mono);
-    }
-    .cell-bit.satisfied {
-      background: var(--teal);
-      border-color: var(--teal);
-    }
-    @media (max-width: 820px) {
-      .topnav { display: none; }
-    }
-  </style>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>Benchmarks, methodology and verification · The Vortex Scan Engine</title>
+<link rel="icon" href="assets/favicon.svg">
+<link rel="stylesheet" href="styles.css">
+<style>
+#fig-bench-explorer .fig-stage { overflow-y: auto; overflow-x: hidden; }
+#fig-bench-explorer .fig-readout { min-height: 6.5rem; }
+#fig-bench-explorer .bx-row { cursor: pointer; outline: none; }
+#fig-bench-explorer .bx-row:focus-visible > rect:first-child { stroke: var(--sp-focus-ring); stroke-width: 2; opacity: 1; }
+#fig-bench-explorer .halo { paint-order: stroke; stroke: var(--sp-surface-shade); stroke-width: 3px; stroke-linejoin: round; }
+#fig-gets-vs-time .fig-readout { min-height: 6rem; }
+#fig-gets-vs-time .gv-dot { cursor: pointer; outline: none; }
+#fig-gets-vs-time .gv-dot:focus-visible > circle:nth-child(2) { stroke: var(--sp-focus-ring); stroke-width: 2px; }
+</style>
 </head>
-<body>
-  <main>
-    <header class="hero">
-      <div class="eyebrow">Chapter 3 of 6 · Pruning &amp; Late Materialization</div>
-      <h1>Evidence Providers, Zone Pruning &amp; Late Materialization</h1>
-      <p class="subtitle">
-        Starting from familiar Parquet Row Group <code>min</code>/<code>max</code> checks, how a scan engine unifies six layers of metadata and runtime join filters around two-sided proof—skipping dead bytes <em>and</em> dropping redundant filter evaluations before payload columns ever touch memory.
-      </p>
-    </header>
+<body data-chapter="evidence">
+<a class="skip-link" href="#main">Skip to content</a>
+<div id="sp-topbar"></div>
+<main id="main" class="page">
+  <header class="chapter-head">
+    <p class="eyebrow">Chapter 6 · Evidence</p>
+    <h1>Benchmarks, methodology and verification</h1>
+    <p class="lede">Every claim in this explainer traces to a reproducible benchmark or differential test in the repository at commit <code>a98c05b</code>. Explore per-query latencies, GET counts, speedups, methodology constraints and fault-injection suites below.</p>
+  </header>
 
-    <article class="prose">
-      <section class="chapter" style="margin-top: 0;">
-        <span class="section-num">3.1 · From Row Group Min/Max to Layered Evidence</span>
-        <h2>Why One Pruning Hook Isn’t Enough</h2>
-        <p>
-          If you have worked on Parquet scans in DataFusion or DuckDB, the first line of defense is second nature: before reading a 122,880-row Row Group for <code>WHERE l_shipdate &lt; DATE '1994-01-01'</code>, inspect the footer’s column chunk statistics. If <code>min(l_shipdate) == '1994-02-03'</code>, no row in that Row Group can possibly match, and the reader skips megabytes of compressed pages with zero data I/O.
-        </p>
-        <p>
-          Where scan engineering becomes genuinely expensive is everything that comes <em>after</em> that first check. Modern columnar and lakehouse formats expose a whole cascade of progressively sharper clues—some stored in manifests, some in lazy sidecar indexes, some inside dictionary pages, and some arriving mid-query from a <code>HashJoin</code> build side on another thread:
-        </p>
-        <ol>
-          <li><strong>Table Manifests &amp; Footers:</strong> Iceberg manifest partition/column bounds and file-level Parquet/Vortex/ORC statistics eliminate whole files before opening them.</li>
-          <li><strong>Row Group &amp; Zone Maps (<code>ZoneSource</code>):</strong> 8,192-row Vortex zones, 10,000-row ORC row indexes, and Parquet Row Group stats prune coarse row spans.</li>
-          <li><strong>Split-Block Bloom Filters:</strong> Point and <code>IN (...)</code> lookups on high-cardinality keys (like an order ID or trace UUID whose <code>[min, max]</code> spans every Row Group) eliminate 99% of Row Groups in a single small header read.</li>
-          <li><strong>Page Indexes (<code>ColumnIndex</code> / <code>OffsetIndex</code>):</strong> Narrow surviving Parquet Row Groups down to exact byte-range slices for matching pages only.</li>
-          <li><strong>Dictionary Values (<code>Plan::Dict</code>):</strong> Evaluate string or categorical predicates once against 400 unique dictionary entries—turning a regex or <code>LIKE '%google%'</code> check into a tiny integer code bitset before touching millions of RLE codes.</li>
-          <li><strong>Mid-Scan Runtime <code>DynamicFilter</code>s:</strong> As a host engine’s <code>HashJoinExec</code> finishes building its hash table, tightened <code>[min, max]</code> bounds and L1-resident Bloom filters arrive lock-free mid-scan.</li>
-        </ol>
-        <p>
-          Building and maintaining all six of those stages independently inside every <code>(engine, format)</code> reader is a textbook example of duplicated engineering effort. Instead, <code>scandal</code> compiles predicates once into a format-agnostic <code>Blueprint</code> and feeds them through a single monotone state machine called <code>Evidence</code>.
-        </p>
+  <nav class="toc" aria-label="On this page"></nav>
 
-        <div class="callout-fundamental">
-          <strong>Fundamental Pillar — Two-Sided Proof (<code>falsify</code> AND <code>satisfy</code>):</strong>
-          Most pruning engines only ask one question of zone statistics: <em>“Can I prove <strong>zero</strong> rows match?”</em> (<code>falsify</code>). <code>scandal</code> compiles every conjunct into a symmetric pair of expressions:
-          <ul style="margin: 0.5rem 0 0.2rem; padding-left: 1.25rem;">
-            <li><strong><code>Falsify</code> (0 rows match):</strong> e.g. <code>zone.min &gt; 100</code> for <code>x &lt;= 100</code>. Drop the entire zone or page immediately with <strong>0 leaf I/O</strong>.</li>
-            <li><strong><code>Satisfy</code> (100% of rows match):</strong> e.g. <code>zone.max &lt;= 100 AND zone.null_count == 0</code> for <code>x &lt;= 100</code>. Mark this conjunct <strong>permanently satisfied</strong> on the morsel’s <code>Evidence</code> bitmask—so the worker <strong>never reads, decompresses, or evaluates column <code>x</code></strong> on that zone!</li>
-          </ul>
-          On range scans like TPC-H Q1 (<code>l_shipdate &lt;= '1998-09-02'</code>, where 47 of 49 Row Groups fall completely below the cutoff), two-sided proof skips reading the filter column itself on 96% of the file.
-        </div>
-      </section>
-    </article>
+  <section class="prose">
+    <h2 id="tpch">Interactive benchmark explorer</h2>
+    <p>Switch suite, storage medium and metric to inspect recorded per-query wall times, steady-state GET counts and <a class="term" data-term="geomean" href="#tpch">geometric mean</a> speedups.</p>
+    <p>At TPC-H <code>SF=10</code> (<span class="num" data-num="tpch.sf10.nvme.rows_m">86.6M</span> rows on NVMe), <code>vortex-scan</code> beats <span data-label="vortex-datafusion" data-form="short">vortex-datafusion today</span> on both sum and geomean (<span class="num" data-num="tpch.sf10.nvme.scandal_vx.total_ms">1,547.97</span> vs <span class="num" data-num="tpch.sf10.nvme.vortex_df.total_ms">1,924.66</span> ms, <span class="num" data-num="tpch.sf10.nvme.vx_vs_vortex_df.ratio">1.24×</span>; <span class="num" data-num="tpch.sf10.nvme.vx_vs_df_parquet.geomean_ratio">2.89×</span> geomean vs <span data-label="df-parquet" data-form="short">DataFusion Parquet</span>) and beats <span data-label="df-parquet" data-form="short">DataFusion Parquet</span> on Parquet (<span class="num" data-num="tpch.sf10.nvme.scandal_pq.total_ms">2,713.11</span> vs <span class="num" data-num="tpch.sf10.nvme.df_parquet.total_ms">3,373.64</span> ms, <span class="num" data-num="tpch.sf10.nvme.pq_vs_df_parquet.geomean_ratio">1.39×</span> geomean, <span class="num" data-num="tpch.sf10.nvme.parity">22/22</span> parity).</p>
+    <p>Across <code>SF=10</code> simulated S3, Vortex hits <span class="num" data-num="tpch.sf10.s3.scandal_vx.total_s">36.52</span> s (<span class="num" data-num="tpch.sf10.s3.scandal_vx.geomean_ms">984.99</span> ms geomean)—beating <span data-label="vortex-datafusion" data-form="short">vortex-datafusion today</span> (<span class="num" data-num="tpch.sf10.s3.vortex_df.total_s">38.97</span> s, <span class="num" data-num="tpch.sf10.s3.vortex_df.geomean_ms">1,111.21</span> ms, <span class="num" data-num="tpch.sf10.s3.vx_wins_vs_vortex_df">19/22</span> wins, <span class="num" data-num="tpch.sf10.s3.vx_gets_vs_vortex_df">1.54×</span> fewer GETs, <span class="num" data-num="tpch.sf10.s3.vx_mib_saved">-285</span> MiB) and <span data-label="df-parquet" data-form="short">DataFusion Parquet</span> (<span class="num" data-num="tpch.sf10.s3.vx_vs_df_parquet.geomean_ratio">4.64×</span>, <span class="num" data-num="tpch.sf10.s3.vx_vs_df_parquet.gets_ratio">10.95×</span> fewer GETs, <span class="num" data-num="tpch.sf10.s3.wins">22/22</span>); Parquet hits <span class="num" data-num="tpch.sf10.s3.scandal_pq.total_s">59.95</span> s (<span class="num" data-num="tpch.sf10.s3.pq_vs_df_parquet.geomean_ratio">3.15×</span>, <span class="num" data-num="tpch.sf10.s3.pq_wins_vs_df_parquet">20/22</span>; Q18 cut <span class="num" data-num="coalesce.q18.sf10_mib_ratio">5.93×</span> to <span class="num" data-num="coalesce.q18.sf10_mib_after">276.5</span> MiB).</p>
+  </section>
 
-    <!-- INTERACTIVE EVIDENCE & LATE-MATERIALIZATION WATERFALL LAB -->
-    <div class="lab-card" id="lab-evidence">
-      <div class="lab-header">
-        <div class="lab-title">
-          <span class="lab-tag">Interactive Lab</span>
-          <span>6-Layer Evidence Waterfall, Two-Sided Proof &amp; Late Materialization</span>
-        </div>
-        <div style="font-size:0.78rem;color:var(--ink-muted);">
-          Pick a SQL workload and slide selectivity to trace rows, conjunct states, and bytes read
-        </div>
+  <figure class="fig" id="fig-bench-explorer" data-fig="6.1" data-h="430" data-h-sm="400">
+    <div class="fig-controls" role="group" aria-label="Benchmark explorer controls">
+      <div class="seg" role="radiogroup" aria-label="Suite">
+        <button type="button" role="radio" aria-checked="true" data-value="tpch">TPC-H</button>
+        <button type="button" role="radio" aria-checked="false" data-value="clickbench">ClickBench</button>
+        <button type="button" role="radio" aria-checked="false" data-value="standalone">Standalone readers</button>
+        <button type="button" role="radio" aria-checked="false" data-value="drivers">Drivers</button>
       </div>
-      <div class="lab-body">
-        <div class="controls-row">
-          <div class="control-group">
-            <span class="control-label">Workload:</span>
-            <div id="ev-query-chips" style="display:flex;gap:0.35rem;flex-wrap:wrap;"></div>
-          </div>
-          <div class="control-group">
-            <span class="control-label">Selectivity:</span>
-            <input type="range" id="ev-sel-slider" min="0" max="1000" value="320" style="width:155px;">
-            <code id="ev-sel-label" style="min-width:56px;text-align:right;">1.9%</code>
-          </div>
-          <div class="control-group">
-            <button type="button" class="btn primary" id="ev-satisfy-btn">✓ Two-Sided Satisfy: ON</button>
-            <button type="button" class="btn subtle-active" id="ev-dyn-btn">⚡ Runtime DynamicFilter: ON</button>
-          </div>
-        </div>
-
-        <!-- Live Conjunct Status Cards -->
-        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.5rem;">
-          <span class="control-label">Compiled Conjuncts &amp; EWMA Execution Order (<code>score = cost_ns / (1 − sel)</code>):</span>
-          <code id="ev-rowset-badge" style="color:var(--accent);font-weight:700;">RowSet::Bitmap</code>
-        </div>
-        <div class="conjunct-grid" id="ev-conjunct-cards"></div>
-
-        <!-- 64-Zone Outcome Strip -->
-        <div style="margin:0.85rem 0 0.4rem;">
-          <span class="control-label">64 Morsel Zones (8,192 rows/zone):</span>
-          <div class="cell-strip" id="ev-zone-strip"></div>
-          <div class="zone-legend">
-            <span>▢ Dashed = Falsified (0 I/O)</span>
-            <span style="color:var(--teal);">■ Teal = Satisfied (Filter Col Skipped!)</span>
-            <span style="color:var(--accent);">■ Blue = Uncertain → Evaluated &amp; Late-Materialized</span>
-          </div>
-        </div>
-
-        <!-- SVG Waterfall -->
-        <div class="svg-stage" id="ev-svg-wrap" style="margin-top:0.9rem;"></div>
-
-        <div class="metrics-grid" id="ev-metrics"></div>
-        <div class="status-banner ok" id="ev-insight-banner"></div>
+      <div class="seg" role="radiogroup" aria-label="Medium">
+        <button type="button" role="radio" aria-checked="true" data-value="s3">Simulated S3</button>
+        <button type="button" role="radio" aria-checked="false" data-value="nvme">Local NVMe</button>
+      </div>
+      <div class="seg" role="radiogroup" aria-label="Metric">
+        <button type="button" role="radio" aria-checked="true" data-value="time">Wall time</button>
+        <button type="button" role="radio" aria-checked="false" data-value="gets">GETs</button>
+        <button type="button" role="radio" aria-checked="false" data-value="speed">Speedup</button>
       </div>
     </div>
+    <div class="fig-stage" role="group" aria-label="Recorded benchmark values, one row per query or case"></div>
+    <div class="fig-readout" aria-live="polite"></div>
+    <figcaption><span class="fig-num">Figure 6.1</span>Across <span class="num" data-num="tpch.s3.wins">22/22</span> TPC-H queries on simulated S3, both <span data-label="scandal-df-vx">vortex-scan (Vortex files) on DataFusion</span> and <span data-label="scandal-df-pq">vortex-scan (Parquet files) on DataFusion</span> beat <span data-label="vortex-datafusion">vortex-datafusion today (pre-scan-engine)</span> and <span data-label="df-parquet">DataFusion's built-in Parquet scan</span>.</figcaption>
+  </figure>
 
-    <article class="prose">
-      <section class="chapter">
-        <span class="section-num">3.2 · Adaptive RowSet &amp; Values-First Dictionary Evaluation</span>
-        <h2>Never Paying Dense Costs for Sparse (or Unfiltered) Data</h2>
-        <p>
-          Once coarse metadata pruning finishes on a morsel, the surviving candidate rows are tracked in an adaptive <code>RowSet</code> enum rather than forcing every stage through a fixed 65,536-bit mask:
-        </p>
-        <ul>
-          <li><strong><code>RowSet::Empty</code> / <code>RowSet::Range(start..end)</code> (24 bytes):</strong> Zero-allocation fast paths when a zone is completely pruned or 100% surviving.</li>
-          <li><strong><code>RowSet::Indices(Arc&lt;[u64]&gt;)</code> (&lt; 1.5% selectivity):</strong> Point and Bloom-filtered hits gather matching row positions directly without scanning thousands of all-zero bitmap words.</li>
-          <li><strong><code>RowSet::Bitmap</code> &amp; <code>RowSet::Runs</code> (mid / high selectivity):</strong> 64-bit word-level SIMD intersections for dense filters, coalescing into contiguous <code>Range&lt;u64&gt;</code> runs when page readers slice compressed streams.</li>
-          <li><strong><code>RowSet::Roaring</code> (Lakehouse Delete Vectors):</strong> Intersects Iceberg v3 Puffin 64-bit deletion vectors lazy-loaded <em>only</em> after zone pruning confirms a file actually has surviving rows.</li>
-        </ul>
+  <div class="tbl-scroll tbl-wide">
+    <table class="tbl stack">
+      <thead>
+        <tr><th>Suite &amp; medium</th><th>vortex-scan · Vortex</th><th>vortex-scan · Parquet</th><th>Baseline comparison</th></tr>
+      </thead>
+      <tbody>
+        <tr><td data-th="Suite &amp; medium">TPC-H SF=1 · S3 (22q)</td><td data-th="vortex-scan · Vortex"><span class="num" data-num="tpch.s3.scandal_vx.total_s">6.73</span> s · <span class="num" data-num="tpch.s3.scandal_vx.gets">211</span> GETs</td><td data-th="vortex-scan · Parquet"><span class="num" data-num="tpch.s3.scandal_pq.total_s">11.15</span> s · <span class="num" data-num="tpch.s3.scandal_pq.gets">234</span> GETs</td><td data-th="Baseline comparison"><span class="num" data-num="tpch.s3.total_ratio.vx_vs_df_parquet">5.54×</span> vs DF-PQ (<span class="num" data-num="tpch.s3.df_parquet.total_s">37.27</span> s · <span class="num" data-num="tpch.s3.df_parquet.gets">2,005</span> GETs)</td></tr>
+        <tr><td data-th="Suite &amp; medium">TPC-H SF=1 · NVMe (22q)</td><td data-th="vortex-scan · Vortex"><span class="num" data-num="tpch.nvme.scandal_vx.total_ms">323.63</span> ms · <span class="num" data-num="tpch.nvme.v3_vx_geomean_ms">11.64</span> ms geo</td><td data-th="vortex-scan · Parquet"><span class="num" data-num="tpch.nvme.scandal_pq.total_ms">482.36</span> ms · <span class="num" data-num="tpch.nvme.v3_pq_geomean_ms">18.18</span> ms geo</td><td data-th="Baseline comparison"><span class="num" data-num="tpch.nvme.pq_vs_df_parquet.geomean_ratio">1.18×</span> vs DF-PQ (<span class="num" data-num="tpch.nvme.df_parquet.total_ms">545.86</span> ms)</td></tr>
+        <tr><td data-th="Suite &amp; medium">TPC-H SF=10 · NVMe (22q)</td><td data-th="vortex-scan · Vortex"><span class="num" data-num="tpch.sf10.nvme.scandal_vx.total_ms">1,547.97</span> ms · <span class="num" data-num="tpch.sf10.nvme.scandal_vx.geomean_ms">37.15</span> ms geo</td><td data-th="vortex-scan · Parquet"><span class="num" data-num="tpch.sf10.nvme.scandal_pq.total_ms">2,713.11</span> ms · <span class="num" data-num="tpch.sf10.nvme.scandal_pq.geomean_ms">76.92</span> ms geo</td><td data-th="Baseline comparison"><span class="num" data-num="tpch.sf10.nvme.vx_vs_vortex_df.ratio">1.24×</span> vs VX-DF · <span class="num" data-num="tpch.sf10.nvme.pq_vs_df_parquet.geomean_ratio">1.39×</span> vs DF-PQ</td></tr>
+        <tr><td data-th="Suite &amp; medium">TPC-H SF=10 · S3 (22q)</td><td data-th="vortex-scan · Vortex"><span class="num" data-num="tpch.sf10.s3.scandal_vx.total_s">36.52</span> s · <span class="num" data-num="tpch.sf10.s3.scandal_vx.geomean_ms">984.99</span> ms geo</td><td data-th="vortex-scan · Parquet"><span class="num" data-num="tpch.sf10.s3.scandal_pq.total_s">59.95</span> s · <span class="num" data-num="tpch.sf10.s3.pq_vs_df_parquet.geomean_ratio">3.15×</span> vs DF-PQ</td><td data-th="Baseline comparison"><span class="num" data-num="tpch.sf10.s3.vx_vs_vortex_df.geomean_ratio">1.13×</span> vs VX-DF (<span class="num" data-num="tpch.sf10.s3.vx_wins_vs_vortex_df">19/22</span>) · <span class="num" data-num="tpch.sf10.s3.vx_vs_df_parquet.geomean_ratio">4.64×</span> DF-PQ</td></tr>
+        <tr><td data-th="Suite &amp; medium">Opt-in DF rules (<span class="num" data-num="opt.nvme_wins">5/5</span> NVMe)</td><td data-th="vortex-scan · Vortex">TopK <span class="num" data-num="opt.topk.vx_nvme_x">12.62×</span> · Semi <span class="num" data-num="opt.semi.vx_nvme_x">8.34×</span></td><td data-th="vortex-scan · Parquet">Semi <span class="num" data-num="opt.semi.pq_nvme_x">9.87×</span> · Anti <span class="num" data-num="opt.anti.pq_nvme_x">1.41×</span></td><td data-th="Baseline comparison">Agg <span class="num" data-num="opt.agg.s3_mib_ratio">66×</span> &amp; nested <span class="num" data-num="opt.nested.s3_mib_ratio">27.8×</span> less S3 MiB</td></tr>
+        <tr><td data-th="Suite &amp; medium">Concurrent 7q · S3</td><td data-th="vortex-scan · Vortex"><span class="num" data-num="runtime.s3.cache_vx_ms">88.39</span> ms warm (<span class="num" data-num="runtime.s3.cache_vx_gets">0</span> GETs)</td><td data-th="vortex-scan · Parquet"><span class="num" data-num="runtime.s3.cache_pq_ms">383.66</span> ms (<span class="num" data-num="runtime.s3.cache_pq_vs_df_pq">21.1×</span> vs DF-PQ)</td><td data-th="Baseline comparison"><span class="num" data-num="runtime.s3.cache_vx_vs_df_pq">91.6×</span> vs DF-PQ · <span class="num" data-num="runtime.pool_leak_bytes">0</span> B leak</td></tr>
+        <tr><td data-th="Suite &amp; medium">Standalone readers · NVMe</td><td data-th="vortex-scan · Vortex"><span class="num" data-num="vortex.standalone.rows_per_s">5.49B</span> rows/s (<span class="num" data-num="vortex.standalone.ms">1.09</span> ms)</td><td data-th="vortex-scan · Parquet"><span class="num" data-num="parquet.standalone.nvme_range">12.14–42.4×</span> vs <code>parquet-rs</code></td><td data-th="Baseline comparison"><span class="num" data-num="parquet.standalone.wins">14/14</span> standalone wins</td></tr>
+        <tr><td data-th="Suite &amp; medium">ClickBench 10M · S3</td><td data-th="vortex-scan · Vortex">Q1 <span class="num" data-num="cb.q1.10m.speedup_vs_vortex_df">58.8×</span> · Q29 <span class="num" data-num="cb.q29.10m.speedup_vs_vortex_df">16.07×</span></td><td data-th="vortex-scan · Parquet">Q23 <span class="num" data-num="cb.q23.10m.gets_baseline">1,501</span> to <span class="num" data-num="cb.q23.10m.gets">17</span> GETs</td><td data-th="Baseline comparison">Q0 <span class="num" data-num="cb.q0.10m.speedup_vs_vortex_df">5,528×</span> (<span class="num" data-num="cb.q0.1m.gets">0</span> GETs)</td></tr>
+        <tr><td data-th="Suite &amp; medium">DuckDB v1.5.2 (5q) · NVMe</td><td data-th="vortex-scan · Vortex"><span class="num" data-num="duckdb.5q.scandal_vx_ms">18.04</span> ms · <code>.duckdb</code> <span class="num" data-num="duckdb.5q.scandal_db_ms">21.97</span> ms</td><td data-th="vortex-scan · Parquet"><span class="num" data-num="duckdb.5q.scandal_pq_ms">26.03</span> ms (<span class="num" data-num="duckdb.5q.pq_vs_native_pq">1.31×</span> vs <code>read_parquet</code>)</td><td data-th="Baseline comparison"><span class="num" data-num="duckdb.5q.wins">5/5</span> sweep vs <span class="num" data-num="duckdb.5q.native_pq_ms">34.09</span> ms <code>read_parquet</code></td></tr>
+        <tr><td data-th="Suite &amp; medium"><code>.duckdb</code> v1.5.2 · S3 (6M)</td><td data-th="vortex-scan · Vortex">Open <span class="num" data-num="duckdb.s3.open_ms">53.3</span> ms (<span class="num" data-num="duckdb.s3.open_gets">2</span> GETs)</td><td data-th="vortex-scan · Parquet">Range <span class="num" data-num="duckdb.s3.range_io_drop_pct">-99.4%</span> · Q6 <span class="num" data-num="duckdb.s3.q6_io_drop_pct">-90.2%</span> I/O</td><td data-th="Baseline comparison"><span class="num" data-num="duckdb.s3.agg_data_gets">0</span> agg GETs · Q1 <span class="num" data-num="duckdb.s3.q1_goodput_mib_s">87.1</span> MiB/s</td></tr>
+      </tbody>
+    </table>
+  </div>
 
-        <h3>Evaluating Dictionaries Before Codes, and Cheap Filters Before Expensive Ones</h3>
-        <p>
-          When multiple conjuncts remain <code>Uncertain</code> on a morsel, <code>scandal</code> avoids two classic CPU traps before touching any payload column:
-        </p>
-        <p>
-          First, when a column is lowered to <code>Plan::Dict { codes, values }</code> (verified 100% dictionary-encoded via Parquet <code>page_encoding_stats</code> or Vortex <code>DictLayout</code>), the worker fetches and evaluates the predicate against the compact <code>values</code> dictionary <em>first</em>. If zero dictionary entries match <code>url LIKE '%google%'</code>, the RLE code pages are never even fetched from disk or S3. If 3 out of 1,000 entries match, string matching collapses into a cheap <code>u32</code> code membership test over the RLE stream. Conversely, non-filtered projection dictionary columns bypass <code>DictArray</code> allocation altogether and fuse multi-page RLE codes directly into flat Arrow/Vortex arrays in a single pass.
-        </p>
-        <p>
-          Second, residual conjuncts are ordered dynamically per worker using an exponentially weighted moving average (EWMA) of observed <code>eval_ns / (1.0 - selectivity)</code>. A 1-nanosecond integer range check that eliminates 90% of rows automatically moves ahead of a UTF-8 substring search, adapting on the fly if data distribution shifts mid-file.
-        </p>
+  <figure class="fig" id="fig-gets-vs-time" data-fig="6.2" data-h="340" data-h-sm="360">
+    <div class="fig-stage" role="group" aria-label="GET reduction against speedup, one dot per query"></div>
+    <div class="fig-readout" aria-live="polite"></div>
+    <figcaption><span class="fig-num">Figure 6.2</span>Across all <span class="num" data-num="evidence.gets_scatter.plotted">22</span> TPC-H queries, S3 wall-time speedup tracks both coalesced GET reduction (<span class="num" data-num="tpch.s3.gets_ratio_vs_df_parquet">9.50×</span> fewer GETs) and byte savings (<span class="num" data-num="tpch.s3.scandal_vx.mib">444.7</span> MiB on Vortex vs <span class="num" data-num="tpch.s3.vortex_df.mib">2,260.1</span> MiB on <span data-label="vortex-datafusion" data-form="short">vortex-datafusion today</span>, <span class="num" data-num="tpch.s3.mib_ratio.vx_vs_vortex_df">5.08×</span> less transfer).</figcaption>
+  </figure>
 
-        <div class="callout-note">
-          <strong>Design Note — Property-Driven Custom Host Functions (<code>ScalarFnProperties</code>):</strong>
-          Host engines often push down domain-specific expressions like <code>date_trunc('day', ts) = '2025-03-01'</code> or <code>bucket(16, user_id) = 3</code>. Rather than hardcoding every host SQL function ID into the scan engine, a host implements <code>ScalarFnProperties</code> declaring algebraic contracts—<code>is_null_strict</code>, <code>is_infallible</code> (safe on unreferenced dictionary values), <code>stat_falsify</code>, and <code>stat_satisfy</code>—allowing custom predicates to plug directly into <code>FalsifyExpr</code>, <code>SatisfyExpr</code>, and <code>Plan::Dict</code> pushdown.
-        </div>
+  <section class="prose">
+    <h2 id="method">Measurement methodology</h2>
+    <p>All benchmarks ran on an Apple M5 Max with DataFusion <span class="num" data-num="method.datafusion">56</span> (16 partitions) and DuckDB <span class="num" data-num="method.duckdb">1.5.2</span> over <span class="num" data-num="vortex.zone_rows">8,192</span>-row Vortex zones and <span class="num" data-num="method.rg_rows">122,880</span>-row Parquet row groups. Simulated S3 enforces <span class="num" data-num="method.ttfb_ms">50</span> ms TTFB and <span class="num" data-num="method.bandwidth_mib_s">100</span> MiB/s (<span class="num" data-num="method.bdp_mib">5</span> MiB token bucket) after an untimed footer-warming pass; <a class="term" data-term="range-request" href="#method">range requests</a> and <a class="term" data-term="nvme" href="#method">NVMe</a> timings are steady-state.</p>
+    <p>Propagating exact table row counts into DataFusion's <code>JoinSelection</code> flipped multi-join NVMe plans from a <span class="num" data-num="stats_fix.nvme.deficit_ms">54.8</span> ms deficit to an <span class="num" data-num="stats_fix.nvme.lead_ms">8.92</span> ms lead—cutting Q21 from <span class="num" data-num="q21.nvme.before_ms">50.6</span> ms to <span class="num" data-num="q21.nvme.after_ms">18.46</span> ms and Q7 from <span class="num" data-num="q7.nvme.before_ms">29.4</span> ms to <span class="num" data-num="q7.nvme.after_ms">10.90</span> ms.</p>
+    <p>Across <span class="num" data-num="runtime.queries">7</span> simultaneous TPC-H queries, a shared cold <code>ScandalRuntime</code> beats isolated scans by <span class="num" data-num="runtime.s3.pq_vs_isolated">1.63×</span> on Parquet (<span class="num" data-num="runtime.s3.pq_mib_drop_pct">-38.1%</span> S3 MiB) and <span class="num" data-num="runtime.s3.vx_vs_isolated">1.16×</span> on Vortex (<span class="num" data-num="runtime.s3.vx_gets_drop_pct">-36.5%</span> GETs) with <span class="num" data-num="runtime.nvme.rss_ratio">3.0×</span> lower NVMe RSS delta (<span class="num" data-num="runtime.nvme.rss_scandal_mib">127.8</span> vs <span class="num" data-num="runtime.nvme.rss_df_mib">384.6</span> MiB) and <span class="num" data-num="runtime.pool_leak_bytes">0</span> B leaked.</p>
+    <p>Native <span class="num" data-num="runtime.s3.cache_budget_mib">72</span> MiB <code>S3FifoCache</code> inside <code>ScandalRuntime</code> (accounted under <code>FairSpillPool</code>) reaches <span class="num" data-num="runtime.s3.cache_vx_ms">88.39</span> ms on Vortex (<span class="num" data-num="runtime.s3.cache_vx_hit_pct">100%</span> hits, <span class="num" data-num="runtime.s3.cache_vx_gets">0</span> GETs, <span class="num" data-num="runtime.s3.cache_vx_vs_vortex_df">84.4×</span> vs <span data-label="vortex-datafusion" data-form="short">vortex-datafusion today</span>, <span class="num" data-num="runtime.s3.cache_vx_vs_df_pq">91.6×</span> vs <span data-label="df-parquet" data-form="short">DataFusion Parquet</span>) and <span class="num" data-num="runtime.s3.cache_pq_ms">383.66</span> ms on Parquet (<span class="num" data-num="runtime.s3.cache_pq_hit_pct">84.8%</span> hits, <span class="num" data-num="runtime.s3.cache_pq_gets">31</span> GETs, <span class="num" data-num="runtime.s3.cache_pq_vs_df_pq">21.1×</span>).</p>
+    <p>In the <span class="num" data-num="workspace.crates_count">8</span>-crate workspace, one <code>ScandalExec(Mixed)</code> scans all <span class="num" data-num="mixed.formats_count">5</span> formats simultaneously; in DuckDB <span class="num" data-num="method.duckdb">1.5.2</span>, <code>scandal_vortex</code> (<span class="num" data-num="duckdb.5q.scandal_vx_ms">18.04</span> ms), <code>scandal_duckdb</code> (<span class="num" data-num="duckdb.5q.scandal_db_ms">21.97</span> ms, <span class="num" data-num="duckdb.5q.db_vs_native_pq">1.55×</span>) and <code>scandal_parquet</code> (<span class="num" data-num="duckdb.5q.scandal_pq_ms">26.03</span> ms, <span class="num" data-num="duckdb.5q.pq_vs_native_pq">1.31×</span>) sweep <code>read_parquet</code> (<span class="num" data-num="duckdb.5q.native_pq_ms">34.09</span> ms, <span class="num" data-num="duckdb.5q.wins">5/5</span>).</p>
+    <p>All <span class="num" data-num="opt.nvme_wins">5/5</span> opt-in DataFusion rules beat default NVMe scans: <code>SortedProbeJoinRule</code> (<span class="num" data-num="opt.semi.pq_nvme_x">9.87×</span> Parquet / <span class="num" data-num="opt.semi.vx_nvme_x">8.34×</span> Vortex semi-join; <span class="num" data-num="opt.anti.pq_nvme_x">1.41×</span> / <span class="num" data-num="opt.anti.vx_nvme_x">2.40×</span> anti-join at <span class="num" data-num="opt.anti.pq_ms">8.25</span> / <span class="num" data-num="opt.anti.vx_ms">1.59</span> ms), <code>TopKZoneOrderRule</code> (<span class="num" data-num="opt.topk.vx_nvme_x">12.62×</span> Vortex NVMe, <span class="num" data-num="opt.topk.pq_s3_x">6.32×</span> Parquet S3), <code>NestedFieldProjectionRule</code> (<span class="num" data-num="opt.nested.sibling_bytes">0</span> B sibling I/O, <span class="num" data-num="opt.nested.s3_mib_ratio">27.8×</span> less S3 MiB) and <code>AggregatePushdownRule</code> (<span class="num" data-num="opt.agg.s3_mib_ratio">66×</span> less S3 MiB).</p>
+    <p>Over <span class="num" data-num="method.ttfb_ms">50</span> ms S3, pure-Rust <code>.duckdb</code> v1.5.2 opens in 1 RTT (<span class="num" data-num="duckdb.s3.open_ms">53.3</span> ms, <span class="num" data-num="duckdb.s3.open_gets">2</span> GETs), answers aggregates in <span class="num" data-num="duckdb.s3.agg_data_gets">0</span> data GETs, prunes <span class="num" data-num="duckdb.s3.range_pruned">48/49</span> row groups (<span class="num" data-num="duckdb.s3.range_io_drop_pct">-99.4%</span> I/O) on ranges and <span class="num" data-num="duckdb.probe.sorted_pruned">12/13</span> (<span class="num" data-num="duckdb.probe.sorted_pruned_pct">92.3%</span>) on <code>Probe::Sorted</code> semi/anti-joins, hits <code>Pinned</code> <code>S3FifoCache</code> in <span class="num" data-num="duckdb.probe.cache_gets">0</span> GETs, and sustains <span class="num" data-num="duckdb.s3.q1_goodput_mib_s">87.1</span> MiB/s on Q1.</p>
+  </section>
 
-        <div class="callout-note">
-          <strong>Design Note — IEEE-754 Float <code>±0.0</code> &amp; <code>NaN</code> Soundness Guards:</strong>
-          Floating-point statistics in Parquet carry subtle edge cases: under IEEE-754 equality <code>-0.0 == +0.0</code>, so a zone recording <code>min = +0.0</code> can legitimately contain <code>-0.0</code> bit patterns; legacy writers may emit <code>ColumnOrder::UNDEFINED</code> or deprecated <code>min</code>/<code>max</code> fields; and a <code>NaN</code> bound invalidates ordered comparisons. <code>scandal</code>’s <code>CompareMode::Float</code> widens zero bounds (<code>+0.0 → -0.0</code> on lower bounds, <code>-0.0 → +0.0</code> on upper bounds) and rejects <code>NaN</code> or undefined-order stats—unlocking safe float zone pruning without requiring Parquet’s optional <code>NanCount</code>.
-        </div>
-      </section>
-    </article>
-    <section class="callout-note">
-      <strong>Further Reading &amp; Related Work:</strong>
-      <a href="https://db.cs.cmu.edu/papers/2025/p19-prammer.pdf" target="_blank" rel="noopener">Prammer et al. (CIDR 2025, <em>Towards Functional Decomposition of Storage Formats</em>)</a> (SAL decoupled from compression blocks) ·
-      Abadi et al. (ICDE 2007, <em>Materialization Strategies in a Column-Oriented DBMS</em>).
-    </section>
-  </main>
+  <section class="prose">
+    <h2 id="verification">Differential parity and concurrency verification</h2>
+    <p>Every kernel—<code>RowSet</code>, <code>ZoneGallop</code>, <code>LoserTree</code>, <code>Coalescer</code> and <code>Cursor</code>—is differentially tested against brute-force oracles across skewed selectivities (<code>0%</code>, <code>0.1%</code>, <code>50%</code>, <code>99.9%</code>, <code>100%</code>), and Loom exhaustively checks <code>Cursor</code>, <code>FlightTable</code> and <code>Waiter</code> interleavings.</p>
+    <p>In <code>scandal-datafusion</code>, <span class="num" data-num="float.diff_queries">94</span> differential SQL queries verify bit-exact <code>to_bits()</code> parity against DataFusion's in-memory <code>MemTable</code> across <code>-0.0</code>, <code>+0.0</code>, <code>NaN</code>, <code>±Inf</code>, <code>NULL</code> and open-vocabulary expressions.</p>
+  </section>
 
-  <script src="data.js"></script>
-  <script src="shell.js"></script>
-  <script>
-    window.SCANDAL_SHELL.init(3);
-  </script>
-  <script src="evidence.js"></script>
+  <section class="prose">
+    <h2 id="faults">Edge-case and fault-injection suites (S0–S9)</h2>
+    <p>Over loopback HTTP injecting <span class="num" data-num="fault.resets">82</span> mid-stream TCP resets across <span class="num" data-num="fault.requests">580</span> requests, coalesced scheduling recovered <span class="num" data-num="fault.recovered">82 of 82</span> resets with <span class="num" data-num="fault.retries_ratio">10.7–16×</span> fewer retries than <span data-label="parquet-rs">parquet-rs</span>.</p>
+  </section>
+
+  <div class="tbl-scroll">
+    <table class="tbl stack">
+      <thead>
+        <tr><th>Suite</th><th>Stress condition</th><th>Verified invariant</th></tr>
+      </thead>
+      <tbody>
+        <tr><td data-th="Suite"><code>S0</code></td><td data-th="Stress condition">2 MiB tight <code>SegmentBudget</code></td><td data-th="Verified invariant">Global Pioneer completes deadlock-free</td></tr>
+        <tr><td data-th="Suite"><code>S1–S3</code></td><td data-th="Stress condition"><code>±0.0</code>, <code>NaN</code>, deprecated Parquet stats</td><td data-th="Verified invariant">Zero false pruning, bit-exact parity</td></tr>
+        <tr><td data-th="Suite"><code>S4–S5</code></td><td data-th="Stress condition">Empty lists, nulls, Dremel nested structs</td><td data-th="Verified invariant">Exact parent-coordinate reconstruction</td></tr>
+        <tr><td data-th="Suite"><code>S6–S7</code></td><td data-th="Stress condition">Ragged pages, non-100% dict fallback</td><td data-th="Verified invariant">Sound interval weakening &amp; leaf decode</td></tr>
+        <tr><td data-th="Suite"><code>S8–S9</code></td><td data-th="Stress condition">Async delete errors, mid-stream TCP resets</td><td data-th="Verified invariant">Clean error propagation &amp; retry recovery</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <aside class="thread" data-stage="6">
+    <p class="eyebrow">Q6 Thread · Stage 6</p>
+    <div class="thread-table"></div>
+  </aside>
+</main>
+<div id="sp-chapter-foot"></div>
+
+<script src="data.js"></script>
+<script src="glossary.js"></script>
+<script src="glossary/why.js"></script>
+<script src="glossary/plan.js"></script>
+<script src="glossary/execution.js"></script>
+<script src="glossary/io.js"></script>
+<script src="glossary/patterns.js"></script>
+<script src="glossary/evidence.js"></script>
+<script src="shell.js"></script>
+<script src="fig.js"></script>
+<script src="figs/evidence.js"></script>
 </body>
 </html>

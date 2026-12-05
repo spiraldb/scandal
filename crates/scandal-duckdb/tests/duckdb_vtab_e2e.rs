@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arrow_array::{
@@ -18,33 +18,40 @@ use vortex_file::WriteOptionsSessionExt;
 use vortex_io::session::RuntimeSessionExt;
 use vortex_session::VortexSession;
 
-fn tpch_path(name: &str) -> Option<String> {
-    let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+fn find_tpch_dir() -> Option<PathBuf> {
+    let bench_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()?
         .parent()?
-        .join("target/bench-data/tpch_sf1")
-        .join(name);
-    if p.exists() {
-        Some(p.to_string_lossy().into_owned())
-    } else {
-        None
+        .join("target/bench-data");
+    for candidate in ["tpch_sf1", "tpch_sf1_v3"] {
+        let dir = bench_root.join(candidate);
+        if dir.join("parquet/lineitem.parquet").exists()
+            && dir.join("vortex/lineitem.vortex").exists()
+        {
+            return Some(dir);
+        }
     }
+    None
 }
 
 #[test]
-fn duckdb_scandal_parquet_and_vortex_parity_on_tpch_lineitem() {
-    let Some(pq_path) = tpch_path("parquet/lineitem.parquet") else {
-        eprintln!(
-            "skipping tpch parity: target/bench-data/tpch_sf1/parquet/lineitem.parquet not found"
-        );
+fn duckdb_scandal_parquet_vortex_and_duckdb_parity_on_tpch_lineitem() {
+    let Some(tpch_dir) = find_tpch_dir() else {
+        eprintln!("skipping tpch parity: target/bench-data/tpch_sf1* not found");
         return;
     };
-    let Some(vx_path) = tpch_path("vortex/lineitem.vortex") else {
-        eprintln!(
-            "skipping tpch parity: target/bench-data/tpch_sf1/vortex/lineitem.vortex not found"
-        );
-        return;
-    };
+    let pq_path = tpch_dir
+        .join("parquet/lineitem.parquet")
+        .to_string_lossy()
+        .into_owned();
+    let vx_path = tpch_dir
+        .join("vortex/lineitem.vortex")
+        .to_string_lossy()
+        .into_owned();
+
+    let db_file = tpch_dir.join("tpch_sf1.duckdb");
+    let has_db = db_file.exists();
+    let db_path = db_file.to_string_lossy().into_owned();
 
     let conn = Connection::open_in_memory().expect("open duckdb");
     conn.execute_batch("PRAGMA threads=8;")
@@ -76,7 +83,18 @@ fn duckdb_scandal_parquet_and_vortex_parity_on_tpch_lineitem() {
     assert_eq!(pq_total, ref_total);
     assert_eq!(vx_total, ref_total);
 
-    // 2. Q6-style selective aggregate + reversed-order projection
+    if has_db {
+        let db_total: i64 = conn
+            .query_row(
+                &format!("SELECT COUNT(*) FROM scandal_duckdb('{db_path}', 'lineitem')"),
+                [],
+                |r| r.get(0),
+            )
+            .expect("scandal_duckdb count(*)");
+        assert_eq!(db_total, ref_total);
+    }
+
+    // 2. Q6-style selective aggregate + pushed filter parity
     let sql_for = |tbl_expr: &str| {
         format!(
             "SELECT COUNT(*), CAST(SUM(l_extendedprice * l_discount) AS BIGINT) \
@@ -114,6 +132,22 @@ fn duckdb_scandal_parquet_and_vortex_parity_on_tpch_lineitem() {
     assert_eq!(pq_sum, Some(ref_sum));
     assert_eq!(vx_sum, Some(ref_sum));
 
+    if has_db {
+        let (db_cnt, db_sum): (i64, Option<i64>) = conn
+            .query_row(
+                &format!(
+                    "SELECT COUNT(*), CAST(SUM(l_extendedprice * l_discount) AS BIGINT) \
+                     FROM scandal_duckdb('{db_path}', 'lineitem', \
+                     filter := 'l_shipdate >= 8766 AND l_shipdate < 9131 AND l_discount >= 0.05 AND l_discount <= 0.07 AND l_quantity < 24')"
+                ),
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("scandal_duckdb q6");
+        assert_eq!(db_cnt, ref_cnt);
+        assert_eq!(db_sum, Some(ref_sum));
+    }
+
     // 3. Reversed-order projection + GROUP BY parity
     let rev_sql = |tbl_expr: &str| {
         format!(
@@ -138,6 +172,187 @@ fn duckdb_scandal_parquet_and_vortex_parity_on_tpch_lineitem() {
     assert!(!ref_rev.is_empty());
     assert_eq!(pq_rev, ref_rev);
     assert_eq!(vx_rev, ref_rev);
+
+    if has_db {
+        let db_rev = collect_rev(&rev_sql(&format!(
+            "scandal_duckdb('{db_path}', 'lineitem', filter := 'l_orderkey <= 5000')"
+        )));
+        assert_eq!(db_rev, ref_rev);
+    }
+}
+
+#[test]
+fn duckdb_scandal_duckdb_multi_row_group_codecs_filters_and_live_deletes_parity() {
+    let dir = tempdir().expect("tempdir");
+    let db_file = dir.path().join("vtab_parity.duckdb");
+    let db_path = db_file.to_string_lossy().into_owned();
+
+    let conn = Connection::open(&db_file).expect("open on-disk duckdb");
+    conn.execute_batch("PRAGMA threads=4;")
+        .expect("set threads");
+    register_scandal_functions(&conn).expect("register scandal functions");
+
+    // 260,000 rows -> 3 DuckDB RowGroups (122,880 + 122,880 + 14,240), exercising:
+    // BitPacking, ALP floats, DECIMAL(12,2), DATE, BOOLEAN, short inline VARCHAR,
+    // FSST/Dictionary VARCHAR, > 5 KiB overflow strings, and NULL bitmaps!
+    conn.execute_batch(
+        "CREATE TABLE orders_audit AS
+         SELECT
+             i::BIGINT AS id,
+             CASE WHEN i % 11 = 0 THEN NULL ELSE (i % 50)::INTEGER END AS tier,
+             CASE WHEN i % 13 = 0 THEN NULL ELSE (i % 2 = 0) END AS active,
+             CASE WHEN i % 17 = 0 THEN NULL ELSE (DATE '1994-01-01' + (i % 730)::INTEGER) END AS ship_dt,
+             CASE WHEN i % 19 = 0 THEN NULL
+                  WHEN i % 23 = 0 THEN -0.0::DOUBLE
+                  ELSE (i % 1000) * 1.25::DOUBLE END AS amount,
+             CASE WHEN i % 29 = 0 THEN NULL ELSE ((i % 9000) * 0.15)::DECIMAL(12, 2) END AS price,
+             CASE WHEN i % 7 = 0 THEN NULL
+                  WHEN i % 3 = 0 THEN 'ALPHA'
+                  WHEN i % 3 = 1 THEN 'BETA'
+                  ELSE 'GAMMA' END AS code,
+             CASE WHEN i % 31 = 0 THEN NULL
+                  WHEN i % 2500 = 1 THEN repeat('OVERFLOW_PAYLOAD_', 350) || i::VARCHAR
+                  ELSE 'note_entry_for_row_' || (i % 400)::VARCHAR END AS note
+         FROM range(0, 260000) t(i);
+         CHECKPOINT;",
+    )
+    .expect("populate 3-RG duckdb table");
+
+    // 1. Unfiltered COUNT(*)
+    let native_cnt: i64 = conn
+        .query_row("SELECT COUNT(*) FROM orders_audit", [], |r| r.get(0))
+        .expect("native count");
+    let scandal_cnt: i64 = conn
+        .query_row(
+            &format!("SELECT COUNT(*) FROM scandal_duckdb('{db_path}', 'orders_audit')"),
+            [],
+            |r| r.get(0),
+        )
+        .expect("scandal_duckdb count");
+    assert_eq!(scandal_cnt, 260_000);
+    assert_eq!(scandal_cnt, native_cnt);
+
+    // 2. Reversed-order multi-type projection + GROUP BY parity across all 3 RowGroups
+    type GroupRow = (
+        Option<String>,
+        Option<bool>,
+        i64,
+        Option<i64>,
+        i64,
+        Option<i64>,
+    );
+    let agg_sql = |tbl: &str| {
+        format!(
+            "SELECT
+                 code,
+                 active,
+                 COUNT(*) AS cnt,
+                 SUM(id)::BIGINT AS sum_id,
+                 COUNT(ship_dt) AS cnt_dt,
+                 MAX(LENGTH(note))::BIGINT AS max_note_len
+             FROM {tbl}
+             GROUP BY code, active
+             ORDER BY code NULLS FIRST, active NULLS FIRST"
+        )
+    };
+    let collect_groups = |c: &Connection, sql: &str| -> Vec<GroupRow> {
+        let mut stmt = c.prepare(sql).expect("prepare group sql");
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })
+            .expect("query group sql");
+        rows.map(|r| r.expect("group row")).collect()
+    };
+
+    let expected_groups = collect_groups(&conn, &agg_sql("orders_audit"));
+    let actual_groups = collect_groups(
+        &conn,
+        &agg_sql(&format!("scandal_duckdb('{db_path}', 'orders_audit')")),
+    );
+    assert_eq!(actual_groups, expected_groups);
+
+    // Verify DECIMAL(12, 2), DATE, and DOUBLE aggregates match exactly as well.
+    let (exp_price_cents, exp_amt, exp_max_dt): (i64, i64, String) = conn
+        .query_row(
+            "SELECT
+                 CAST(ROUND(SUM(price) * 100) AS BIGINT),
+                 CAST(ROUND(SUM(amount) * 100) AS BIGINT),
+                 CAST(MAX(ship_dt) AS VARCHAR)
+             FROM orders_audit",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .expect("native decimal/date/double");
+    let (act_price_cents, act_amt, act_max_dt): (i64, i64, String) = conn
+        .query_row(
+            &format!(
+                "SELECT
+                     CAST(ROUND(SUM(price) * 100) AS BIGINT),
+                     CAST(ROUND(SUM(amount) * 100) AS BIGINT),
+                     CAST(MAX(ship_dt) AS VARCHAR)
+                 FROM scandal_duckdb('{db_path}', 'orders_audit')"
+            ),
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .expect("scandal_duckdb decimal/date/double");
+    assert_eq!(act_price_cents, exp_price_cents);
+    assert_eq!(act_amt, exp_amt);
+    assert_eq!(act_max_dt, exp_max_dt);
+
+    // 3. Selective RowGroup-pruning filter (`id >= 250000 AND code = 'GAMMA'`)
+    let exp_filtered: Vec<(i64, Option<i32>, Option<String>)> = {
+        let mut s = conn
+            .prepare(
+                "SELECT id, tier, note FROM orders_audit
+                 WHERE id >= 250000 AND code = 'GAMMA' AND tier <= 5
+                 ORDER BY id",
+            )
+            .expect("prep native filter");
+        s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .expect("q")
+            .map(|r| r.expect("r"))
+            .collect()
+    };
+    let act_filtered: Vec<(i64, Option<i32>, Option<String>)> = {
+        let mut s = conn
+            .prepare(&format!(
+                "SELECT id, tier, note FROM scandal_duckdb('{db_path}', 'orders_audit',
+                     filter := 'id >= 250000 AND code = ''GAMMA'' AND tier <= 5')
+                 ORDER BY id"
+            ))
+            .expect("prep scandal filter");
+        s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .expect("q")
+            .map(|r| r.expect("r"))
+            .collect()
+    };
+    assert!(!exp_filtered.is_empty());
+    assert_eq!(act_filtered, exp_filtered);
+
+    // 4. Live in-place `DELETE` + `CHECKPOINT`: proves checksummed `DatabaseHeader::iteration`
+    //    cache invalidation AND `DuckDbDeleteSource` RowVersionManager delete-vector parity!
+    conn.execute_batch(
+        "DELETE FROM orders_audit WHERE id % 9 = 0 OR (id >= 120000 AND id < 130000);
+         CHECKPOINT;",
+    )
+    .expect("delete + checkpoint");
+
+    let expected_after_delete = collect_groups(&conn, &agg_sql("orders_audit"));
+    let actual_after_delete = collect_groups(
+        &conn,
+        &agg_sql(&format!("scandal_duckdb('{db_path}', 'orders_audit')")),
+    );
+    assert_ne!(expected_after_delete, expected_groups);
+    assert_eq!(actual_after_delete, expected_after_delete);
 }
 
 #[test]

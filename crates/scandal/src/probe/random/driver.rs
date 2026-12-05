@@ -423,41 +423,31 @@ impl Probe {
                     let mut cx = Context::from_waker(waker);
                     match task.poll(&mut cx) {
                         Poll::Ready(Ok(del_rows_in_src)) => {
-                            let cur_delta =
-                                self.files[file_idx].chunks[chunk_idx].deletes[del_idx].1;
-                            let local_del = shift_row_set_left(&del_rows_in_src, cur_delta);
-                            let next_surv = surviving.difference(&local_del);
-                            let total_dels = self.files[file_idx].chunks[chunk_idx].deletes.len();
-                            if del_idx + 1 < total_dels && !next_surv.is_empty() {
-                                let (next_del, next_delta) = self.files[file_idx].chunks[chunk_idx]
-                                    .deletes[del_idx + 1]
-                                    .clone();
-                                let surv_in_src = shift_row_set_right(&next_surv, next_delta);
-                                let next_task = PinnedNodeFuture::new(
-                                    next_del,
-                                    surv_in_src,
-                                    &self.scheduler,
-                                    |d, surv, io_cx| d.fetch_deleted(surv, io_cx),
-                                );
-                                self.exec = WaveExecState::ResolvingDeletes {
-                                    pending_wave,
-                                    file_idx,
-                                    chunk_idx,
-                                    del_idx: del_idx + 1,
-                                    surviving: next_surv,
-                                    task: next_task,
-                                };
-                                continue;
-                            }
                             let chunk_rows = self.files[file_idx].chunks[chunk_idx]
                                 .local_range
                                 .end
                                 .saturating_sub(
                                     self.files[file_idx].chunks[chunk_idx].local_range.start,
                                 );
-                            let full = RowSet::from_range(0..chunk_rows);
-                            self.files[file_idx].chunks[chunk_idx].resolved_deleted =
-                                Some(full.difference(&next_surv));
+                            let cur_delta =
+                                self.files[file_idx].chunks[chunk_idx].deletes[del_idx].1;
+                            let window_in_src =
+                                RowSet::from_range(cur_delta..cur_delta.saturating_add(chunk_rows));
+                            let local_del = shift_row_set_left(
+                                &del_rows_in_src.intersect(&window_in_src),
+                                cur_delta,
+                            );
+                            let next_surv = surviving.difference(&local_del);
+                            if let Some(cont_state) = self.advance_delete_chain(
+                                &pending_wave,
+                                file_idx,
+                                chunk_idx,
+                                del_idx + 1,
+                                next_surv,
+                            ) {
+                                self.exec = cont_state;
+                                continue;
+                            }
                             if let Some(next_state) = self.prepare_wave_prereqs(pending_wave)? {
                                 self.exec = next_state;
                                 continue;
@@ -785,7 +775,7 @@ impl Probe {
         fi: usize,
         ci: usize,
     ) -> Option<WaveExecState> {
-        let chunk = &mut self.files[fi].chunks[ci];
+        let chunk = &self.files[fi].chunks[ci];
         if chunk.deletes.is_empty() || chunk.resolved_deleted.is_some() {
             return None;
         }
@@ -793,44 +783,56 @@ impl Probe {
             .local_range
             .end
             .saturating_sub(chunk.local_range.start);
-        // Fast path: if all `DeleteSource`s provide `initial_mask()` (`live` rows in `DeleteSource`
-        // coordinate space `[delta .. delta + chunk_rows)`), map into chunk-local `0..chunk_rows` in 0 I/O!
-        if chunk
-            .deletes
-            .iter()
-            .all(|(d, _)| d.initial_mask().is_some())
-        {
-            let mut deleted = RowSet::empty();
-            let full_local = RowSet::from_range(0..chunk_rows);
-            for (d, delta) in &chunk.deletes {
-                if let Some(live_in_src) = d.initial_mask() {
-                    let window_in_src =
-                        RowSet::from_range(*delta..delta.saturating_add(chunk_rows));
-                    let live_window =
-                        shift_row_set_left(&live_in_src.intersect(&window_in_src), *delta);
-                    deleted = deleted.union(&full_local.difference(&live_window));
-                }
-            }
-            chunk.resolved_deleted = Some(deleted);
-            return None;
-        }
-        let (first_del, first_delta) = chunk.deletes[0].clone();
         let surviving = RowSet::from_range(0..chunk_rows);
-        let surv_in_src = shift_row_set_right(&surviving, first_delta);
-        let task = PinnedNodeFuture::new(
-            first_del,
-            surviving_arg_from(surv_in_src),
-            &self.scheduler,
-            |d, surv, io_cx| d.fetch_deleted(surv, io_cx),
-        );
-        Some(WaveExecState::ResolvingDeletes {
-            pending_wave: wave.clone(),
-            file_idx: fi,
-            chunk_idx: ci,
-            del_idx: 0,
-            surviving,
-            task,
-        })
+        self.advance_delete_chain(wave, fi, ci, 0, surviving)
+    }
+
+    /// Resolves any synchronous `DeleteSource::initial_mask()` (`deleted` row ordinals in
+    /// `[delta .. delta + chunk_rows)`) in 0 I/O, pausing in `WaveExecState::ResolvingDeletes`
+    /// only when a `DeleteSource` returns `initial_mask() -> None`.
+    fn advance_delete_chain(
+        &mut self,
+        wave: &ProbeWave,
+        fi: usize,
+        ci: usize,
+        mut del_idx: usize,
+        mut surviving: RowSet,
+    ) -> Option<WaveExecState> {
+        let chunk = &mut self.files[fi].chunks[ci];
+        let chunk_rows = chunk
+            .local_range
+            .end
+            .saturating_sub(chunk.local_range.start);
+        while del_idx < chunk.deletes.len() && !surviving.is_empty() {
+            let (ref d, delta) = chunk.deletes[del_idx];
+            if let Some(deleted_in_src) = d.initial_mask() {
+                let window_in_src = RowSet::from_range(delta..delta.saturating_add(chunk_rows));
+                let local_del =
+                    shift_row_set_left(&deleted_in_src.intersect(&window_in_src), delta);
+                surviving = surviving.difference(&local_del);
+                del_idx += 1;
+                continue;
+            }
+            let next_del = Arc::clone(d);
+            let surv_in_src = shift_row_set_right(&surviving, delta);
+            let task = PinnedNodeFuture::new(
+                next_del,
+                surviving_arg_from(surv_in_src),
+                &self.scheduler,
+                |del_src, surv, io_cx| del_src.fetch_deleted(surv, io_cx),
+            );
+            return Some(WaveExecState::ResolvingDeletes {
+                pending_wave: wave.clone(),
+                file_idx: fi,
+                chunk_idx: ci,
+                del_idx,
+                surviving,
+                task,
+            });
+        }
+        let full_local = RowSet::from_range(0..chunk_rows);
+        chunk.resolved_deleted = Some(full_local.difference(&surviving));
+        None
     }
 
     fn resolve_row_address(&self, addr: RowAddress) -> Option<(usize, usize, u64)> {

@@ -1,0 +1,1517 @@
+//! End-to-end integration tests for process-wide [`ScandalRuntime`] and [`HostMemoryAccountant`]:
+//! 1. Concurrent multi-worker scans sharing one `ScandalRuntime` stay strictly under a shared
+//!    `SegmentBudget` + `HostMemoryAccountant` ceiling and return to **exact `0 B`** on completion.
+//! 2. Early stream/worker drop (`LIMIT 10` / abrupt cancellation) with active `Announce`d
+//!    `EntryState::Held` slices and in-flight reads returns `HostMemoryAccountant` to **exact `0 B`**.
+//! 3. `HostMemoryAccountant::try_grow` rejection evicts `SegmentCache` first, backpressures cleanly
+//!    when active permits exist, and surfaces hard OOM errors (`0 B` leaked, zero hang) when `in_use == 0`.
+//! 4. Dropping a `SegmentBudget` with cached segments shrinks `HostMemoryAccountant` to **exact `0 B`**.
+//! 5. Under `--features loom`, exhaustively model-checks concurrent `SegmentBudget` + `HostMemoryAccountant`.
+
+#[cfg(not(feature = "loom"))]
+mod runtime_suite {
+    use std::future::poll_fn;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::Poll;
+
+    use bytes::Bytes;
+    use futures::future::{BoxFuture, try_join3};
+    use parking_lot::RwLock;
+    use rustc_hash::FxHashMap;
+    use scandal::budget::{BudgetAcquire, BudgetIntent, CacheKey, PioneerKey};
+    use scandal::compile::Blueprint;
+    use scandal::host::{HostIoDriver, IoPumpMode};
+    use scandal::io::{
+        ByteRead, CoalesceConfig, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler,
+        ObjectId, ObjectIdentity, ObjectSpec, PhysicalRead, Priority, ReadResult, ReadTarget,
+    };
+    use scandal::plan::{
+        ColMask, EvalCx, FieldId, FieldMask, FieldMaskOps, FieldTable, LeafNode, Plan, ReadBuffers,
+        RowSet,
+    };
+    use scandal::scan::{OrderMode, Progress, Scan};
+    use scandal::{HostMemoryAccountant, ScandalRuntime, SegmentBudget};
+    use vortex_array::arrays::struct_::StructArrayExt;
+    use vortex_array::arrays::{PrimitiveArray, StructArray};
+    use vortex_array::buffer::BufferHandle;
+    use vortex_array::dtype::{DType, Nullability, PType};
+    use vortex_array::{ArrayRef, ExecutionCtx, IntoArray, VortexSessionExecute};
+    use vortex_buffer::{Alignment, ByteBuffer};
+    use vortex_error::{SharedVortexResult, VortexResult, vortex_ensure, vortex_err};
+
+    /// Exact atomic [`HostMemoryAccountant`] verifying hard ceiling, peak usage, zero underflow, and `0 B` final state.
+    #[derive(Debug)]
+    struct StrictHostAccountant {
+        cap_bytes: usize,
+        reserved: AtomicUsize,
+        peak: AtomicUsize,
+        rejections: AtomicUsize,
+        underflows: AtomicUsize,
+    }
+
+    impl StrictHostAccountant {
+        fn new(cap_bytes: usize) -> Arc<Self> {
+            Arc::new(Self {
+                cap_bytes,
+                reserved: AtomicUsize::new(0),
+                peak: AtomicUsize::new(0),
+                rejections: AtomicUsize::new(0),
+                underflows: AtomicUsize::new(0),
+            })
+        }
+
+        fn reserved_bytes(&self) -> usize {
+            self.reserved.load(Ordering::Acquire)
+        }
+
+        fn peak_bytes(&self) -> usize {
+            self.peak.load(Ordering::Acquire)
+        }
+
+        fn rejections(&self) -> usize {
+            self.rejections.load(Ordering::Acquire)
+        }
+
+        fn underflows(&self) -> usize {
+            self.underflows.load(Ordering::Acquire)
+        }
+    }
+
+    impl HostMemoryAccountant for StrictHostAccountant {
+        fn try_grow(&self, bytes: usize) -> VortexResult<()> {
+            if bytes == 0 {
+                return Ok(());
+            }
+            let mut cur = self.reserved.load(Ordering::Acquire);
+            loop {
+                let next = cur.saturating_add(bytes);
+                if next > self.cap_bytes {
+                    self.rejections.fetch_add(1, Ordering::AcqRel);
+                    return Err(vortex_err!(
+                        "StrictHostAccountant rejected {bytes} B (reserved={cur} B, cap={} B)",
+                        self.cap_bytes
+                    ));
+                }
+                match self.reserved.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        let _ = self.peak.fetch_max(next, Ordering::Relaxed);
+                        return Ok(());
+                    }
+                    Err(actual) => cur = actual,
+                }
+            }
+        }
+
+        fn shrink(&self, bytes: usize) {
+            if bytes == 0 {
+                return;
+            }
+            let mut cur = self.reserved.load(Ordering::Acquire);
+            loop {
+                if bytes > cur {
+                    self.underflows.fetch_add(1, Ordering::AcqRel);
+                }
+                let next = cur.saturating_sub(bytes);
+                match self.reserved.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return,
+                    Err(actual) => cur = actual,
+                }
+            }
+        }
+    }
+
+    /// Async yielding [`HostIoDriver`] so concurrent scans genuinely overlap in flight on `SharedIoPump`.
+    #[derive(Debug, Default)]
+    struct YieldingAsyncDriver {
+        objects: RwLock<FxHashMap<ObjectId, Bytes>>,
+        yield_polls: usize,
+        physical_reads: AtomicUsize,
+    }
+
+    impl YieldingAsyncDriver {
+        fn new(yield_polls: usize) -> Arc<Self> {
+            Arc::new(Self {
+                objects: RwLock::new(FxHashMap::default()),
+                yield_polls,
+                physical_reads: AtomicUsize::new(0),
+            })
+        }
+
+        fn insert(&self, id: ObjectId, bytes: Bytes) {
+            self.objects.write().insert(id, bytes);
+        }
+
+        fn physical_reads(&self) -> usize {
+            self.physical_reads.load(Ordering::Acquire)
+        }
+
+        fn reset_physical_reads(&self) {
+            self.physical_reads.store(0, Ordering::Release);
+        }
+    }
+
+    impl HostIoDriver for YieldingAsyncDriver {
+        fn is_synchronous(&self) -> bool {
+            false
+        }
+
+        fn execute_read<'a>(
+            &'a self,
+            pr: PhysicalRead,
+        ) -> BoxFuture<'a, SharedVortexResult<ReadResult>> {
+            let yield_polls = self.yield_polls;
+            Box::pin(async move {
+                self.physical_reads.fetch_add(1, Ordering::AcqRel);
+                for _ in 0..yield_polls {
+                    tokio::task::yield_now().await;
+                }
+                let guard = self.objects.read();
+                let Some(data) = guard.get(&pr.object).cloned() else {
+                    return Err(Arc::new(vortex_err!(
+                        "YieldingAsyncDriver missing {:?}",
+                        pr.object
+                    )));
+                };
+                drop(guard);
+                let total = u64::try_from(data.len()).unwrap_or(0);
+                let slice = match pr.read {
+                    ByteRead::Range { offset, len, .. } => {
+                        let s = usize::try_from(offset).unwrap_or(0).min(data.len());
+                        let e = s
+                            .saturating_add(usize::try_from(len).unwrap_or(0))
+                            .min(data.len());
+                        data.slice(s..e)
+                    }
+                    ByteRead::Suffix { len } => {
+                        let l = usize::try_from(len).unwrap_or(0).min(data.len());
+                        data.slice(data.len() - l..)
+                    }
+                };
+                let aligned = ByteBuffer::from(slice).aligned(pr.read.alignment());
+                Ok(ReadResult::new(
+                    BufferHandle::new_host(aligned),
+                    Some(total),
+                ))
+            })
+        }
+
+        fn drive_sync(&self, _scheduler: &IoScheduler, _max_batch: usize) -> usize {
+            0
+        }
+    }
+
+    #[derive(Debug)]
+    struct RawI64MorselLeaf {
+        object: ObjectId,
+        byte_offset: u64,
+        rows: u64,
+        dtype: DType,
+    }
+
+    impl RawI64MorselLeaf {
+        fn new(object: ObjectId, byte_offset: u64, rows: u64) -> Arc<Self> {
+            Arc::new(Self {
+                object,
+                byte_offset,
+                rows,
+                dtype: DType::Primitive(PType::I64, Nullability::NonNullable),
+            })
+        }
+    }
+
+    impl LeafNode for RawI64MorselLeaf {
+        fn row_count(&self) -> u64 {
+            self.rows
+        }
+
+        fn dtype(&self) -> &DType {
+            &self.dtype
+        }
+
+        fn reads(&self, _rows: &RowSet, out: &mut Vec<IoRequest>) {
+            let len = u32::try_from(self.rows * 8).unwrap_or(u32::MAX);
+            out.push(IoRequest {
+                request_id: IoRequestId(0),
+                target: ReadTarget::new(
+                    self.object,
+                    ByteRead::range_aligned(self.byte_offset, len, Alignment::new(8)),
+                ),
+                intent: IoIntent::Fetch(Priority::Demand),
+            });
+        }
+
+        fn decode(
+            &self,
+            rows: &RowSet,
+            bufs: &ReadBuffers,
+            _cx: &mut EvalCx<'_>,
+        ) -> VortexResult<ArrayRef> {
+            let len = u32::try_from(self.rows * 8).unwrap_or(u32::MAX);
+            let target = ReadTarget::new(
+                self.object,
+                ByteRead::range_aligned(self.byte_offset, len, Alignment::new(8)),
+            );
+            let handle = bufs
+                .get(&target)
+                .ok_or_else(|| vortex_err!("missing ReadTarget {target:?}"))?;
+            let raw = handle.as_host();
+            let mut out = Vec::with_capacity(usize::try_from(rows.len()).unwrap_or(0));
+            for run in rows.to_runs_vec() {
+                for r in run {
+                    let off = usize::try_from(r).unwrap_or(0) * 8;
+                    let mut arr = [0u8; 8];
+                    arr.copy_from_slice(&raw.as_slice()[off..(off + 8)]);
+                    out.push(i64::from_le_bytes(arr));
+                }
+            }
+            Ok(PrimitiveArray::from_iter(out).into_array())
+        }
+    }
+
+    #[derive(Debug)]
+    struct SingleI64Table {
+        dtype: DType,
+        col: Arc<Plan>,
+    }
+
+    impl SingleI64Table {
+        fn build_morsel_plan(
+            object: ObjectId,
+            morsels: usize,
+            rows_per_morsel: u64,
+        ) -> (Arc<Plan>, Arc<Blueprint>) {
+            let col_dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
+            let struct_dtype = DType::struct_([("val", col_dtype)], Nullability::NonNullable);
+            let mut children = Vec::with_capacity(morsels);
+            for m in 0..morsels {
+                let byte_off = (m as u64) * rows_per_morsel * 8;
+                let leaf = RawI64MorselLeaf::new(object, byte_off, rows_per_morsel);
+                let tbl = Arc::new(Self {
+                    dtype: struct_dtype.clone(),
+                    col: Arc::new(Plan::Leaf(leaf)),
+                });
+                children.push(Arc::new(Plan::Struct {
+                    row_count: rows_per_morsel,
+                    fields: tbl,
+                }));
+            }
+            let total_rows = (morsels as u64) * rows_per_morsel;
+            let root = Arc::new(Plan::Concat {
+                row_count: total_rows,
+                dtype: struct_dtype.clone(),
+                children,
+            });
+            let bp = Arc::new(
+                Blueprint::compile(&struct_dtype, None, ColMask::from_indices(vec![FieldId(0)]))
+                    .unwrap_or_else(|_| Blueprint::project_all(&struct_dtype, None)),
+            );
+            (root, bp)
+        }
+    }
+
+    impl FieldTable for SingleI64Table {
+        fn dtype(&self) -> &DType {
+            &self.dtype
+        }
+
+        fn fields(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+            let mut out = Vec::new();
+            for idx in FieldMaskOps::resolve_struct_indices(&self.dtype, masks) {
+                if idx == 0 {
+                    out.push((0, Arc::clone(&self.col)));
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    fn encode_i64_payload(base: i64, total_rows: usize) -> Bytes {
+        let mut raw = Vec::with_capacity(total_rows * 8);
+        for i in 0..total_rows {
+            raw.extend_from_slice(&(base + (i as i64)).to_le_bytes());
+        }
+        Bytes::from(raw)
+    }
+
+    fn extract_struct_i64(
+        arr: ArrayRef,
+        exec_ctx: &mut ExecutionCtx,
+        out: &mut Vec<i64>,
+    ) -> VortexResult<()> {
+        if arr.is_empty() {
+            return Ok(());
+        }
+        let st = arr.execute::<StructArray>(exec_ctx)?;
+        let col = st
+            .unmasked_field(0)
+            .clone()
+            .execute::<PrimitiveArray>(exec_ctx)?;
+        out.extend_from_slice(col.as_slice::<i64>());
+        Ok(())
+    }
+
+    async fn drive_worker_values(
+        runtime: &Arc<ScandalRuntime>,
+        scan: Arc<Scan>,
+        max_batches: Option<usize>,
+    ) -> VortexResult<Vec<i64>> {
+        let _guard = runtime.acquire_io_guard();
+        let mut exec_ctx = scan.session().create_execution_ctx();
+        let mut worker = scan.worker();
+        let pump = Arc::clone(runtime.pump());
+        let mut now_ns = 1_000_u64;
+        let mut vals = Vec::new();
+        let mut batches = 0usize;
+
+        poll_fn(|cx| {
+            loop {
+                if let Some(limit_b) = max_batches
+                    && batches >= limit_b
+                {
+                    return Poll::Ready(Ok(std::mem::take(&mut vals)));
+                }
+                now_ns = now_ns.saturating_add(1_000);
+                match worker.step(now_ns) {
+                    Ok(Progress::Batch(arr)) => {
+                        if let Err(e) = extract_struct_i64(arr, &mut exec_ctx, &mut vals) {
+                            return Poll::Ready(Err(e));
+                        }
+                        batches += 1;
+                    }
+                    Ok(Progress::Yield) => continue,
+                    Ok(Progress::Blocked(waiter)) => {
+                        pump.kick();
+                        if waiter.register(cx.waker().clone()) {
+                            continue;
+                        }
+                        return Poll::Pending;
+                    }
+                    Ok(Progress::Done) => return Poll::Ready(Ok(std::mem::take(&mut vals))),
+                    Err(e) => return Poll::Ready(Err(e)),
+                }
+            }
+        })
+        .await
+    }
+
+    async fn drain_scan_values(
+        runtime: &Arc<ScandalRuntime>,
+        plan: Arc<Plan>,
+        blueprint: Arc<Blueprint>,
+        partitions: usize,
+    ) -> VortexResult<Vec<i64>> {
+        let scan = Arc::new(runtime.open_scan(plan, blueprint, OrderMode::Unordered));
+        let mut futs = Vec::with_capacity(partitions);
+        for _ in 0..partitions {
+            let rt = Arc::clone(runtime);
+            let sc = Arc::clone(&scan);
+            futs.push(async move { drive_worker_values(&rt, sc, None).await });
+        }
+        let parts = futures::future::try_join_all(futs).await?;
+        let mut combined: Vec<i64> = parts.into_iter().flatten().collect();
+        combined.sort_unstable();
+        Ok(combined)
+    }
+
+    fn block_on_rt<F: std::future::Future>(fut: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio current_thread runtime")
+            .block_on(fut)
+    }
+
+    #[test]
+    fn concurrent_scans_share_runtime_budget_stay_under_ceiling_and_return_to_zero()
+    -> VortexResult<()> {
+        block_on_rt(async {
+            // 3 concurrent scans × 16 morsels × 16 KiB = 768 KiB total raw data, all sharing ONE
+            // tight 128 KiB `SegmentBudget` + `StrictHostAccountant`!
+            const CAP_BYTES: usize = 128 * 1024;
+            const MORSELS: usize = 16;
+            const ROWS_PER_MORSEL: u64 = 2_048; // 2,048 * 8 B = 16 KiB per morsel
+
+            let accountant = StrictHostAccountant::new(CAP_BYTES);
+            let runtime = ScandalRuntime::builder()
+                .with_memory_budget_bytes(CAP_BYTES)
+                .with_accountant(Arc::clone(&accountant) as Arc<dyn HostMemoryAccountant>)
+                .with_io_limits(IoLimits::new(CAP_BYTES * 2, 12))
+                .with_pump_mode(IoPumpMode::SharedRuntime)
+                .build();
+
+            let async_driver = YieldingAsyncDriver::new(3);
+            let total_rows = MORSELS * (ROWS_PER_MORSEL as usize);
+
+            let mut scan_specs = Vec::new();
+            for t_idx in 0..3 {
+                let base = (t_idx as i64) * 1_000_000;
+                let payload = encode_i64_payload(base, total_rows);
+                let name = format!("mem://concurrent_tbl_{t_idx}.bin");
+                let obj_id = runtime.register_custom_object(
+                    ObjectSpec::new(
+                        ObjectIdentity::named(name),
+                        8,
+                        Some(CoalesceConfig::new(32 * 1024, 64 * 1024)),
+                        Some(payload.len() as u64),
+                    ),
+                    Arc::clone(&async_driver) as Arc<dyn HostIoDriver>,
+                );
+                async_driver.insert(obj_id, payload);
+                let (plan, bp) =
+                    SingleI64Table::build_morsel_plan(obj_id, MORSELS, ROWS_PER_MORSEL);
+                scan_specs.push((base, plan, bp));
+            }
+
+            let (s0, s1, s2) = {
+                let mut it = scan_specs.into_iter();
+                let a = it.next().ok_or_else(|| vortex_err!("missing s0"))?;
+                let b = it.next().ok_or_else(|| vortex_err!("missing s1"))?;
+                let c = it.next().ok_or_else(|| vortex_err!("missing s2"))?;
+                (a, b, c)
+            };
+
+            let (v0, v1, v2) = try_join3(
+                drain_scan_values(&runtime, s0.1, s0.2, 2),
+                drain_scan_values(&runtime, s1.1, s1.2, 2),
+                drain_scan_values(&runtime, s2.1, s2.2, 2),
+            )
+            .await?;
+
+            for (base, actual) in [(s0.0, v0), (s1.0, v1), (s2.0, v2)] {
+                vortex_ensure!(actual.len() == total_rows, "row count mismatch");
+                let expected: Vec<i64> = (0..(total_rows as i64)).map(|i| base + i).collect();
+                vortex_ensure!(actual == expected, "value mismatch for base={base}");
+            }
+
+            let peak = accountant.peak_bytes();
+            vortex_ensure!(
+                peak > 0 && peak <= CAP_BYTES,
+                "Expected peak accounted bytes in (0, {CAP_BYTES}], got {peak}"
+            );
+            vortex_ensure!(
+                accountant.underflows() == 0,
+                "Accountant underflowed {} times",
+                accountant.underflows()
+            );
+            vortex_ensure!(
+                accountant.reserved_bytes() == 0,
+                "Accountant leaked {} B after scans completed",
+                accountant.reserved_bytes()
+            );
+            vortex_ensure!(
+                runtime.budget().in_use_bytes() == 0 && runtime.budget().cached_bytes() == 0,
+                "SegmentBudget non-zero after completion: {:?}",
+                runtime.budget()
+            );
+
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn early_stream_drop_limit_10_returns_accountant_to_exact_zero() -> VortexResult<()> {
+        block_on_rt(async {
+            const CAP_BYTES: usize = 256 * 1024;
+            const MORSELS: usize = 24;
+            const ROWS_PER_MORSEL: u64 = 1_024; // 8 KiB per morsel
+
+            let accountant = StrictHostAccountant::new(CAP_BYTES);
+            let runtime = ScandalRuntime::builder()
+                .with_memory_budget_bytes(CAP_BYTES)
+                .with_accountant(Arc::clone(&accountant) as Arc<dyn HostMemoryAccountant>)
+                .with_io_limits(IoLimits::new(CAP_BYTES, 8))
+                .with_pump_mode(IoPumpMode::DedicatedThread)
+                .build();
+
+            let async_driver = YieldingAsyncDriver::new(2);
+            let total_rows = MORSELS * (ROWS_PER_MORSEL as usize);
+            let payload = encode_i64_payload(42, total_rows);
+            let obj_id = runtime.register_custom_object(
+                ObjectSpec::new(
+                    ObjectIdentity::named("mem://early_drop.bin"),
+                    8,
+                    Some(CoalesceConfig::new(64 * 1024, 128 * 1024)),
+                    Some(payload.len() as u64),
+                ),
+                Arc::clone(&async_driver) as Arc<dyn HostIoDriver>,
+            );
+            async_driver.insert(obj_id, payload);
+
+            // 1. Test `Scan::with_row_limit(10)` early stop with an active `Announce` scope retaining `Held` slices!
+            {
+                let announce_scope = runtime.scheduler().scope();
+                let mut announce_sess = runtime.scheduler().session(&announce_scope);
+                for m in 0..MORSELS {
+                    let _ = announce_sess.submit(
+                        ReadTarget::new(
+                            obj_id,
+                            ByteRead::range_aligned((m as u64) * 8_192, 8_192, Alignment::new(8)),
+                        ),
+                        IoIntent::Announce,
+                    );
+                }
+                runtime
+                    .scheduler()
+                    .flush(&mut announce_sess, Some(&announce_scope));
+
+                let (plan, bp) =
+                    SingleI64Table::build_morsel_plan(obj_id, MORSELS, ROWS_PER_MORSEL);
+                let scan = Arc::new(
+                    runtime
+                        .open_scan(plan, bp, OrderMode::RowOrdered)
+                        .with_row_limit(10),
+                );
+                let vals = drive_worker_values(&runtime, scan, None).await?;
+                vortex_ensure!(
+                    vals.len() == 10,
+                    "Expected exact LIMIT 10 rows, got {}",
+                    vals.len()
+                );
+                drop(announce_scope);
+            }
+
+            // 2. Test abrupt mid-stream consumer drop (`max_batches = Some(1)`) while background reads are in flight!
+            {
+                let (plan, bp) =
+                    SingleI64Table::build_morsel_plan(obj_id, MORSELS, ROWS_PER_MORSEL);
+                let scan = Arc::new(runtime.open_scan(plan, bp, OrderMode::Unordered));
+                let vals = drive_worker_values(&runtime, Arc::clone(&scan), Some(1)).await?;
+                vortex_ensure!(!vals.is_empty(), "Expected at least one batch before drop");
+                scan.cancel();
+            }
+
+            // Drain any in-flight reads still completing on the dedicated pump thread (`<= 100ms`).
+            for _ in 0..100 {
+                if accountant.reserved_bytes() == 0 && !runtime.scheduler().has_pending_io() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+
+            vortex_ensure!(
+                accountant.underflows() == 0,
+                "Accountant underflowed {} times",
+                accountant.underflows()
+            );
+            vortex_ensure!(
+                accountant.reserved_bytes() == 0,
+                "Accountant leaked {} B after LIMIT 10 / early stream drop",
+                accountant.reserved_bytes()
+            );
+            vortex_ensure!(
+                runtime.budget().in_use_bytes() == 0 && runtime.budget().cached_bytes() == 0,
+                "SegmentBudget leaked bytes after early stream drop: {:?}",
+                runtime.budget()
+            );
+
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn accountant_rejection_evicts_cache_backpressures_and_surfaces_hard_oom_cleanly()
+    -> VortexResult<()> {
+        block_on_rt(async {
+            // Budget soft cap = 512 KiB, external host accountant hard cap = 128 KiB!
+            let accountant = StrictHostAccountant::new(128 * 1024);
+            let budget = SegmentBudget::new(512 * 1024)
+                .with_accountant(Arc::clone(&accountant) as Arc<dyn HostMemoryAccountant>);
+
+            // 1. Populate 64 KiB in LRU `SegmentCache` -> accountant tracks all 64 KiB!
+            for idx in 0..2u32 {
+                budget.cache_put(
+                    CacheKey::segment(1, u64::from(idx) * 32_768, 32_768),
+                    BufferHandle::new_host(ByteBuffer::zeroed(32 * 1024)),
+                    32 * 1024,
+                );
+            }
+            vortex_ensure!(accountant.reserved_bytes() == 64 * 1024, "expected 64 KiB");
+
+            // 2. Acquire 48 KiB active permit -> total = 112 KiB <= 128 KiB.
+            let key0 = PioneerKey::new(0, 0, 0);
+            let _reg0 = budget.register_pioneer(key0);
+            let permit_a =
+                match budget.try_acquire_checked(48 * 1024, BudgetIntent::Demand(key0))? {
+                    BudgetAcquire::Granted(p) => p,
+                    other => return Err(vortex_err!("expected Granted, got {other:?}")),
+                };
+            vortex_ensure!(
+                accountant.reserved_bytes() == 112 * 1024,
+                "expected 112 KiB"
+            );
+
+            // 3. Request 64 KiB `Demand`: exceeds 128 KiB accountant unless LRU cache evicts!
+            //    `SegmentBudget` must evict cached segments (shrinking accountant) and grant cleanly!
+            let permit_b =
+                match budget.try_acquire_checked(64 * 1024, BudgetIntent::Demand(key0))? {
+                    BudgetAcquire::Granted(p) => p,
+                    other => {
+                        return Err(vortex_err!(
+                            "expected Granted after cache eviction, got {other:?}"
+                        ));
+                    }
+                };
+            vortex_ensure!(
+                accountant.reserved_bytes() <= 128 * 1024,
+                "accountant exceeded 128 KiB cap: {}",
+                accountant.reserved_bytes()
+            );
+
+            // 4. With 112 KiB active in permits and 0 B cache left, requesting another 64 KiB
+            //    MUST backpressure (`Blocked(waiter)`), NOT fail with OOM!
+            let waiter = match budget.try_acquire_checked(64 * 1024, BudgetIntent::Demand(key0))? {
+                BudgetAcquire::Blocked(w) => w,
+                other => return Err(vortex_err!("expected Blocked backpressure, got {other:?}")),
+            };
+            vortex_ensure!(accountant.rejections() > 0, "expected accountant rejection");
+
+            drop(permit_a);
+            drop(permit_b);
+            vortex_ensure!(waiter.has_advanced(), "waiter must advance on permit drop");
+            vortex_ensure!(
+                accountant.reserved_bytes() == 0,
+                "expected 0 B after permit drop, got {}",
+                accountant.reserved_bytes()
+            );
+
+            // 5. With `0 B` active (`in_use_bytes == 0`), a single 256 KiB request (> 128 KiB cap)
+            //    cannot succeed even as Global Pioneer -> `try_acquire_checked` surfaces `Err` with 0 B leak!
+            let oom_res = budget.try_acquire_checked(256 * 1024, BudgetIntent::Demand(key0));
+            vortex_ensure!(
+                oom_res.is_err(),
+                "expected hard OOM error when single segment exceeds empty accountant"
+            );
+            vortex_ensure!(
+                accountant.reserved_bytes() == 0 && budget.in_use_bytes() == 0,
+                "0 B must remain reserved after hard OOM rejection"
+            );
+
+            // 6. End-to-end scan over `ScandalRuntime` with an oversized 64 KiB morsel against a 16 KiB
+            //    `StrictHostAccountant`: worker surfaces the OOM error cleanly without hanging!
+            let tiny_acc = StrictHostAccountant::new(16 * 1024);
+            let tiny_rt = ScandalRuntime::builder()
+                .with_memory_budget_bytes(16 * 1024)
+                .with_accountant(Arc::clone(&tiny_acc) as Arc<dyn HostMemoryAccountant>)
+                .build();
+            let payload = encode_i64_payload(0, 8_192); // 64 KiB single morsel > 16 KiB accountant!
+            let obj_id = tiny_rt.register_memory_object(
+                ObjectSpec::new(
+                    ObjectIdentity::named("mem://oversized_oom.bin"),
+                    4,
+                    None,
+                    Some(payload.len() as u64),
+                ),
+                payload,
+            );
+            let (plan, bp) = SingleI64Table::build_morsel_plan(obj_id, 1, 8_192);
+            let scan_err = drain_scan_values(&tiny_rt, plan, bp, 1).await;
+            vortex_ensure!(
+                scan_err.is_err(),
+                "Expected scan over 64 KiB morsel with 16 KiB hard accountant to surface OOM Err"
+            );
+            vortex_ensure!(
+                tiny_acc.reserved_bytes() == 0 && tiny_acc.underflows() == 0,
+                "Accountant must remain at exact 0 B after scan OOM rejection"
+            );
+
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn segment_budget_drop_with_populated_cache_shrinks_accountant_to_zero() {
+        let accountant = StrictHostAccountant::new(1024 * 1024);
+        {
+            let budget = SegmentBudget::new(1024 * 1024)
+                .with_accountant(Arc::clone(&accountant) as Arc<dyn HostMemoryAccountant>);
+            for i in 0..4u32 {
+                budget.cache_put(
+                    CacheKey::segment(7, u64::from(i) * 16_384, 16_384),
+                    BufferHandle::new_host(ByteBuffer::zeroed(16 * 1024)),
+                    16 * 1024,
+                );
+            }
+            assert_eq!(accountant.reserved_bytes(), 64 * 1024);
+        }
+        assert_eq!(accountant.reserved_bytes(), 0);
+        assert_eq!(accountant.underflows(), 0);
+    }
+
+    #[test]
+    fn coalesce_fallback_and_held_eviction_never_orphan_entries_or_spurious_oom() -> VortexResult<()>
+    {
+        // Regression test for #588 (1) & (3):
+        // Soft budget = 128 KiB, external StrictHostAccountant hard cap = 32 KiB!
+        let accountant = StrictHostAccountant::new(32 * 1024);
+        let budget = SegmentBudget::new(128 * 1024)
+            .with_accountant(Arc::clone(&accountant) as Arc<dyn HostMemoryAccountant>);
+        let sched = Arc::new(IoScheduler::new(IoLimits::unlimited(), Some(budget)));
+        let obj = sched.register(ObjectSpec::new(
+            ObjectIdentity::named("mem://coalesce_rollback_and_held.bin"),
+            4,
+            Some(CoalesceConfig::new(64 * 1024, 64 * 1024)),
+            Some(256 * 1024),
+        ));
+
+        // Part A (#1): Submit three adjacent 16 KiB `Fetch(Demand)` reads (total coalesced = 48 KiB > 32 KiB accountant!).
+        // `plan_coalesced_range` plans 0..48 KiB, `try_reserve_host_checked(48 KiB)` fails on the 32 KiB accountant,
+        // and `take_reads` MUST fall back to uncoalesced `0..16 KiB` WITHOUT orphaning `16..32 KiB` or `32..48 KiB`!
+        let scope = sched.scope();
+        let mut sess = sched.session(&scope);
+        let r0 = sess.submit(
+            ReadTarget::new(obj, ByteRead::range(0, 16 * 1024)),
+            IoIntent::Fetch(Priority::Demand),
+        );
+        let r1 = sess.submit(
+            ReadTarget::new(obj, ByteRead::range(16 * 1024, 16 * 1024)),
+            IoIntent::Fetch(Priority::Demand),
+        );
+        let r2 = sess.submit(
+            ReadTarget::new(obj, ByteRead::range(32 * 1024, 16 * 1024)),
+            IoIntent::Fetch(Priority::Demand),
+        );
+        sched.flush(&mut sess, Some(&scope));
+
+        let mut completed_ids = Vec::new();
+        let mut phys = Vec::new();
+        for _ in 0..8 {
+            phys.clear();
+            sched.take_reads(4, &mut phys);
+            if phys.is_empty() {
+                break;
+            }
+            for pr in &phys {
+                vortex_ensure!(
+                    pr.read.len() <= 32 * 1024,
+                    "Dispatched read {} B exceeded 32 KiB accountant",
+                    pr.read.len()
+                );
+                let payload = ByteBuffer::full(0x33, pr.read.len());
+                sched.complete(
+                    pr.id,
+                    Ok(ReadResult::new(BufferHandle::new_host(payload), None)),
+                );
+            }
+            let mut comps = Vec::new();
+            sess.poll_completions(&mut comps);
+            for c in comps {
+                let _ = c.result?;
+                completed_ids.push(c.request_id);
+            }
+        }
+        completed_ids.sort_by_key(|id| id.0);
+        let mut expected_ids = vec![r0, r1, r2];
+        expected_ids.sort_by_key(|id| id.0);
+        vortex_ensure!(
+            completed_ids == expected_ids,
+            "Non-seed neighbor reads were orphaned after coalesce fallback: got {completed_ids:?}, expected {expected_ids:?}"
+        );
+        vortex_ensure!(
+            accountant.reserved_bytes() == 0,
+            "expected 0 B after Part A"
+        );
+
+        // Part B (#3): Retain 32 KiB in `EntryState::Held` (100% of StrictHostAccountant while `in_use == 0`!),
+        // then submit a 24 KiB `Fetch(Demand)` read -> `take_reads` MUST evict `EntryState::Held` instead of OOMing!
+        let hold_scope = sched.scope();
+        let mut hold_sess = sched.session(&hold_scope);
+        let f_seed = hold_sess.submit(
+            ReadTarget::new(obj, ByteRead::range(64 * 1024, 1024)),
+            IoIntent::Fetch(Priority::Demand),
+        );
+        let _ = hold_sess.submit(
+            ReadTarget::new(obj, ByteRead::range(65 * 1024, 31 * 1024)),
+            IoIntent::Announce,
+        );
+        sched.flush(&mut hold_sess, Some(&hold_scope));
+
+        phys.clear();
+        vortex_ensure!(
+            sched.take_reads(2, &mut phys) == 1,
+            "expected 1 coalesced read"
+        );
+        sched.complete(
+            phys[0].id,
+            Ok(ReadResult::new(
+                BufferHandle::new_host(ByteBuffer::full(0x77, phys[0].read.len())),
+                None,
+            )),
+        );
+        let mut seed_done = Vec::new();
+        let _ = hold_sess.poll_completions(&mut seed_done);
+        vortex_ensure!(
+            seed_done.len() == 1 && seed_done[0].request_id == f_seed,
+            "seed done"
+        );
+        drop(seed_done);
+        vortex_ensure!(
+            accountant.reserved_bytes() == 31 * 1024,
+            "expected 31 KiB Held in accountant, got {}",
+            accountant.reserved_bytes()
+        );
+
+        // Now request 24 KiB while `in_use_bytes == 0` and `Held == 31 KiB` (31 + 24 = 55 KiB > 32 KiB cap!).
+        let r_after = sess.submit(
+            ReadTarget::new(obj, ByteRead::range(128 * 1024, 24 * 1024)),
+            IoIntent::Fetch(Priority::Demand),
+        );
+        sched.flush(&mut sess, Some(&scope));
+
+        phys.clear();
+        vortex_ensure!(
+            sched.take_reads(2, &mut phys) == 1,
+            "Held eviction must unblock 24 KiB Demand read without spurious OOM"
+        );
+        sched.complete(
+            phys[0].id,
+            Ok(ReadResult::new(
+                BufferHandle::new_host(ByteBuffer::full(0x99, phys[0].read.len())),
+                None,
+            )),
+        );
+        let mut after_done = Vec::new();
+        vortex_ensure!(
+            sess.poll_completions(&mut after_done) == 1,
+            "expected completion"
+        );
+        vortex_ensure!(
+            after_done[0].request_id == r_after && after_done[0].result.is_ok(),
+            "ok"
+        );
+        drop(after_done);
+        drop(hold_scope);
+        drop(scope);
+        vortex_ensure!(
+            accountant.reserved_bytes() == 0 && accountant.underflows() == 0,
+            "expected 0 B and 0 underflows, got reserved={} underflows={}",
+            accountant.reserved_bytes(),
+            accountant.underflows()
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn sync_inline_pump_drains_backpressured_waves_and_handles_async_transition() -> VortexResult<()>
+    {
+        // Regression test for #588 (2):
+        // 100% synchronous `MemoryObjectDriver` on `ScandalRuntime` (`SharedRuntime` mode) under a tight
+        // 32 KiB `StrictHostAccountant` over 128 KiB data (`8 × 16 KiB` morsels), followed by dynamic
+        // registration of an async `YieldingAsyncDriver` object on the SAME runtime!
+        block_on_rt(async {
+            const CAP_BYTES: usize = 32 * 1024;
+            const MORSELS: usize = 8;
+            const ROWS_PER_MORSEL: u64 = 2_048; // 16 KiB per morsel -> 128 KiB total (4x cap!)
+
+            let accountant = StrictHostAccountant::new(CAP_BYTES);
+            let runtime = ScandalRuntime::builder()
+                .with_memory_budget_bytes(CAP_BYTES)
+                .with_accountant(Arc::clone(&accountant) as Arc<dyn HostMemoryAccountant>)
+                .with_io_limits(IoLimits::new(CAP_BYTES, 4))
+                .with_pump_mode(IoPumpMode::SharedRuntime)
+                .build();
+
+            let total_rows = MORSELS * (ROWS_PER_MORSEL as usize);
+            let sync_payload = encode_i64_payload(500, total_rows);
+            let sync_obj = runtime.register_memory_object(
+                ObjectSpec::new(
+                    ObjectIdentity::named("mem://sync_inline_backpressure.bin"),
+                    4,
+                    Some(CoalesceConfig::new(64 * 1024, 64 * 1024)),
+                    Some(sync_payload.len() as u64),
+                ),
+                sync_payload,
+            );
+
+            let (sync_plan, sync_bp) =
+                SingleI64Table::build_morsel_plan(sync_obj, MORSELS, ROWS_PER_MORSEL);
+            let vals_sync = drain_scan_values(&runtime, sync_plan, sync_bp, 2).await?;
+            vortex_ensure!(vals_sync.len() == total_rows, "sync row count mismatch");
+
+            // Now dynamically register an async driver on the SAME runtime and run sync + async together!
+            let async_drv = YieldingAsyncDriver::new(2);
+            let async_payload = encode_i64_payload(9_000, total_rows);
+            let async_obj = runtime.register_custom_object(
+                ObjectSpec::new(
+                    ObjectIdentity::named("mem://dynamic_async_transition.bin"),
+                    4,
+                    Some(CoalesceConfig::new(32 * 1024, 32 * 1024)),
+                    Some(async_payload.len() as u64),
+                ),
+                Arc::clone(&async_drv) as Arc<dyn HostIoDriver>,
+            );
+            async_drv.insert(async_obj, async_payload);
+
+            let (p_sync2, bp_sync2) =
+                SingleI64Table::build_morsel_plan(sync_obj, MORSELS, ROWS_PER_MORSEL);
+            let (p_async, bp_async) =
+                SingleI64Table::build_morsel_plan(async_obj, MORSELS, ROWS_PER_MORSEL);
+            let (v_sync2, v_async) = futures::future::try_join(
+                drain_scan_values(&runtime, p_sync2, bp_sync2, 2),
+                drain_scan_values(&runtime, p_async, bp_async, 2),
+            )
+            .await?;
+            vortex_ensure!(
+                v_sync2.len() == total_rows && v_async.len() == total_rows,
+                "mixed sync+async transition row count mismatch"
+            );
+            vortex_ensure!(
+                accountant.reserved_bytes() == 0 && accountant.underflows() == 0,
+                "expected 0 B after sync+async transition, got {}",
+                accountant.reserved_bytes()
+            );
+
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn selective_dynamic_row_predicate_runs_before_multicol_static_conjunct() -> VortexResult<()> {
+        use scandal::host::{DynamicFilter, DynamicRowPredicate};
+        use vortex_array::dtype::{FieldNames, StructFields};
+        use vortex_array::validity::Validity;
+        use vortex_buffer::Buffer;
+        use vortex_expr::{and, col, gt_eq, lit, lt};
+        use vortex_mask::Mask;
+
+        #[derive(Debug)]
+        struct CountingI64Leaf {
+            dtype: DType,
+            values: Vec<i64>,
+            decoded_rows: Arc<AtomicUsize>,
+        }
+
+        impl LeafNode for CountingI64Leaf {
+            fn row_count(&self) -> u64 {
+                self.values.len() as u64
+            }
+
+            fn dtype(&self) -> &DType {
+                &self.dtype
+            }
+
+            fn reads(&self, _rows: &RowSet, _out: &mut Vec<IoRequest>) {}
+
+            fn decode(
+                &self,
+                rows: &RowSet,
+                _bufs: &ReadBuffers,
+                _cx: &mut EvalCx<'_>,
+            ) -> VortexResult<ArrayRef> {
+                let mut out = Vec::with_capacity(usize::try_from(rows.len()).unwrap_or(0));
+                for range in rows.to_runs_vec() {
+                    for r in range {
+                        out.push(self.values[r as usize]);
+                    }
+                }
+                self.decoded_rows.fetch_add(out.len(), Ordering::AcqRel);
+                Ok(PrimitiveArray::new(Buffer::from(out), Validity::NonNullable).into_array())
+            }
+        }
+
+        #[derive(Debug)]
+        struct FourColTable {
+            dtype: DType,
+            cols: [Arc<Plan>; 4],
+        }
+
+        impl FieldTable for FourColTable {
+            fn dtype(&self) -> &DType {
+                &self.dtype
+            }
+
+            fn fields(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+                let mut out = Vec::new();
+                for idx in FieldMaskOps::resolve_struct_indices(&self.dtype, masks) {
+                    if idx < 4 {
+                        out.push((idx, Arc::clone(&self.cols[idx])));
+                    }
+                }
+                Ok(out)
+            }
+        }
+
+        let i64_dt = DType::Primitive(vortex_array::dtype::PType::I64, Nullability::NonNullable);
+        let st_dt = DType::Struct(
+            StructFields::new(
+                FieldNames::from(["k_single", "k_join", "d_commit", "d_receipt"]),
+                vec![
+                    i64_dt.clone(),
+                    i64_dt.clone(),
+                    i64_dt.clone(),
+                    i64_dt.clone(),
+                ],
+            ),
+            Nullability::NonNullable,
+        );
+
+        let date_decoded_rows = Arc::new(AtomicUsize::new(0));
+        let mut morsels = Vec::new();
+        for m in 0..4_i64 {
+            let base = m * 256;
+            let k_single: Vec<i64> = (0..256).map(|i| base + i).collect();
+            let k_join: Vec<i64> = (0..256).map(|i| 1_000_000 + base + i).collect();
+            let d_commit: Vec<i64> = (0..256).map(|i| if i % 2 == 0 { 10 } else { 30 }).collect();
+            let d_receipt: Vec<i64> = vec![20; 256];
+            let mk_leaf = |vals: Vec<i64>, counter: Arc<AtomicUsize>| {
+                Arc::new(Plan::Leaf(Arc::new(CountingI64Leaf {
+                    dtype: i64_dt.clone(),
+                    values: vals,
+                    decoded_rows: counter,
+                })))
+            };
+            let dummy = Arc::new(AtomicUsize::new(0));
+            let tbl = FourColTable {
+                dtype: st_dt.clone(),
+                cols: [
+                    mk_leaf(k_single, Arc::clone(&dummy)),
+                    mk_leaf(k_join, Arc::clone(&dummy)),
+                    mk_leaf(d_commit, Arc::clone(&date_decoded_rows)),
+                    mk_leaf(d_receipt, Arc::clone(&date_decoded_rows)),
+                ],
+            };
+            morsels.push(Arc::new(Plan::Struct {
+                row_count: 256,
+                fields: Arc::new(tbl),
+            }));
+        }
+        let root_plan = Arc::new(Plan::Concat {
+            row_count: 1024,
+            dtype: st_dt.clone(),
+            children: morsels,
+        });
+
+        // Static filter has BOTH a 1-col conjunct (`k_single >= 0`) AND a 2-col conjunct (`d_commit < d_receipt`).
+        let filter = and(
+            gt_eq(col("k_single"), lit(0_i64)),
+            lt(col("d_commit"), col("d_receipt")),
+        )
+        .bind(&st_dt)?;
+        let bp = Arc::new(Blueprint::compile(
+            &st_dt,
+            Some(filter),
+            ColMask::from_indices(vec![FieldId(1)]),
+        )?);
+
+        // Publish a vectorized `DynamicRowPredicate` on `k_join` (`FieldId(1)`) matching ONLY 3 rows
+        // in morsel 2 (`1_000_512`, `1_000_513`, `1_000_514`; only `512` and `514` satisfy `d_commit < d_receipt`!).
+        let dyn_filter = Arc::new(DynamicFilter::new());
+        dyn_filter.publish_row_predicate(
+            FieldId(1),
+            DynamicRowPredicate::new(|arr, len, ctx| {
+                let prim = arr.clone().execute::<PrimitiveArray>(ctx)?;
+                let slice = prim.as_slice::<i64>();
+                Ok(Mask::from_iter((0..len).map(|i| {
+                    matches!(slice[i], 1_000_512 | 1_000_513 | 1_000_514)
+                })))
+            }),
+        );
+
+        let sched = Arc::new(scandal::io::IoScheduler::new(IoLimits::unlimited(), None));
+        let scan = Scan::open_with_scheduler(root_plan, bp, sched, OrderMode::RowOrdered)
+            .with_runtime_filter(dyn_filter);
+        let mut worker = scan.worker();
+        let mut exec_ctx = scan.session().create_execution_ctx();
+        let mut out_vals = Vec::new();
+        for step in 1..=256_u64 {
+            match worker.step(step * 1_000)? {
+                Progress::Batch(arr) => extract_struct_i64(arr, &mut exec_ctx, &mut out_vals)?,
+                Progress::Yield => {}
+                Progress::Blocked(_) => vortex_error::vortex_bail!("unexpected I/O block"),
+                Progress::Done => break,
+            }
+        }
+
+        assert_eq!(out_vals, vec![1_000_512, 1_000_514]);
+        // `d_commit` and `d_receipt` MUST ONLY be decoded on the 3 rows surviving `DynamicRowPredicate`
+        // (`3 * 2 = 6` element decodes total, NEVER `1024 * 2 = 2048` across all 4 morsels!).
+        assert_eq!(date_decoded_rows.load(Ordering::Acquire), 6);
+        Ok(())
+    }
+
+    #[test]
+    fn native_block_cache_100pct_warm_hits_exact_accounting_eviction_and_zero_leak()
+    -> VortexResult<()> {
+        block_on_rt(async {
+            const BLOCK_BYTES: usize = 64 * 1024;
+            const DATA_CAP: usize = 512 * 1024;
+            const PINNED_CAP: usize = 128 * 1024;
+            const POOL_CAP: usize = 4 * 1024 * 1024;
+            // 8 morsels × 4,096 rows × 8 B = 256 KiB = 4 × 64 KiB blocks (3 Data + 1 Pinned tail).
+            const MORSELS_A: usize = 8;
+            const ROWS_PER_MORSEL: u64 = 4_096;
+            const TOTAL_ROWS_A: usize = MORSELS_A * (ROWS_PER_MORSEL as usize);
+
+            let accountant = StrictHostAccountant::new(POOL_CAP);
+            let runtime = ScandalRuntime::builder()
+                .with_memory_budget_bytes(2 * 1024 * 1024)
+                .with_accountant(Arc::clone(&accountant) as Arc<dyn HostMemoryAccountant>)
+                .with_io_limits(IoLimits::new(1024 * 1024, 8))
+                .with_pump_mode(IoPumpMode::SharedRuntime)
+                .without_page_cache()
+                .with_block_cache_tiered(DATA_CAP, PINNED_CAP, BLOCK_BYTES)
+                .build();
+
+            let driver = YieldingAsyncDriver::new(1);
+            let payload_a = encode_i64_payload(10_000, TOTAL_ROWS_A);
+            let obj_a = runtime.register_custom_object(
+                ObjectSpec::new(
+                    ObjectIdentity::named("s3://bucket/obj_a.bin"),
+                    8,
+                    None,
+                    Some(u64::try_from(payload_a.len()).unwrap_or(0)),
+                ),
+                Arc::clone(&driver) as Arc<dyn HostIoDriver>,
+            );
+            driver.insert(obj_a, payload_a);
+
+            // Probe `execute_read_sync` directly on a cold async-driver read BEFORE scanning:
+            // must return `None` without incrementing `block_cache_misses()` or calling driver!
+            let sync_probe_pr = PhysicalRead {
+                id: scandal::io::PhysicalReadId(999),
+                object: obj_a,
+                identity: ObjectIdentity::named("s3://bucket/obj_a.bin"),
+                read: ByteRead::range_aligned(0, 4096, Alignment::new(8)),
+                priority: Priority::Demand,
+                placement: scandal::io::MemoryPlacement::Host,
+            };
+            assert!(
+                runtime
+                    .io_router()
+                    .execute_read_sync(sync_probe_pr)
+                    .is_none()
+            );
+            assert_eq!(runtime.block_cache_misses(), 0);
+            assert_eq!(runtime.block_cache_hits(), 0);
+            assert_eq!(driver.physical_reads(), 0);
+
+            // (a) Cold Scan #1 populates all 4 × 64 KiB = 256 KiB blocks in native `RuntimeIoRouter` cache.
+            let (plan_a1, bp_a1) =
+                SingleI64Table::build_morsel_plan(obj_a, MORSELS_A, ROWS_PER_MORSEL);
+            let out_a1 = drain_scan_values(&runtime, plan_a1, bp_a1, 4).await?;
+            let expected_a: Vec<i64> = (0..TOTAL_ROWS_A).map(|i| 10_000 + (i as i64)).collect();
+            assert_eq!(out_a1, expected_a);
+            assert!(driver.physical_reads() > 0);
+            assert_eq!(runtime.block_cache_resident_bytes(), 256 * 1024);
+            // (b) `HostMemoryAccountant` matches resident block-cache bytes to the exact byte!
+            assert_eq!(
+                accountant.reserved_bytes(),
+                runtime.block_cache_resident_bytes()
+            );
+
+            // Verify `known_size = None` read extending past EOF (`100 KiB` object read at `0..192 KiB`
+            // covering past-EOF block `b = 2`) caches 0 empty blocks and bills 0 phantom bytes!
+            let eof_payload = Bytes::from(vec![7_u8; 100 * 1024]);
+            let obj_eof = runtime.register_custom_object(
+                ObjectSpec::new(
+                    ObjectIdentity::named("s3://bucket/unknown_len_eof.bin"),
+                    4,
+                    None,
+                    None,
+                ),
+                Arc::clone(&driver) as Arc<dyn HostIoDriver>,
+            );
+            driver.insert(obj_eof, eof_payload);
+            let misses_pre_eof = runtime.block_cache_misses();
+            let eof_pr = PhysicalRead {
+                id: scandal::io::PhysicalReadId(1000),
+                object: obj_eof,
+                identity: ObjectIdentity::named("s3://bucket/unknown_len_eof.bin"),
+                read: ByteRead::range_aligned(0, 192 * 1024, Alignment::new(1)),
+                priority: Priority::Demand,
+                placement: scandal::io::MemoryPlacement::Host,
+            };
+            let eof_res = runtime
+                .io_router()
+                .execute_read(eof_pr)
+                .await
+                .map_err(|e| vortex_err!("{e}"))?;
+            assert_eq!(eof_res.bytes.as_host().len(), 100 * 1024);
+            assert_eq!(runtime.block_cache_misses() - misses_pre_eof, 3);
+            assert_eq!(runtime.block_cache_resident_bytes(), (256 + 100) * 1024);
+            assert_eq!(
+                accountant.reserved_bytes(),
+                runtime.block_cache_resident_bytes()
+            );
+            assert!(
+                runtime
+                    .block_cache()
+                    .is_some_and(|bc| !bc.contains(&(obj_eof, 2))),
+                "past-EOF empty block must never be inserted into S3FifoCache"
+            );
+
+            // (a) Warm Scan #2 over the same object achieves 100% warm hits (`0` physical reads)!
+            driver.reset_physical_reads();
+            let hits_before = runtime.block_cache_hits();
+            let misses_before = runtime.block_cache_misses();
+            let (plan_a2, bp_a2) =
+                SingleI64Table::build_morsel_plan(obj_a, MORSELS_A, ROWS_PER_MORSEL);
+            let out_a2 = drain_scan_values(&runtime, plan_a2, bp_a2, 4).await?;
+            assert_eq!(out_a2, expected_a);
+            assert_eq!(
+                driver.physical_reads(),
+                0,
+                "warm scan #2 must issue 0 physical driver reads"
+            );
+            assert_eq!(runtime.block_cache_misses(), misses_before);
+            assert_eq!(
+                runtime.block_cache_hits() - hits_before,
+                MORSELS_A as u64,
+                "every 32 KiB morsel read must hit its warm 64 KiB block"
+            );
+            assert_eq!(
+                accountant.reserved_bytes(),
+                runtime.block_cache_resident_bytes()
+            );
+
+            // Trigger S3-FIFO evictions by scanning a larger 640 KiB object (`10 × 64 KiB` blocks > 512 KiB data cap)
+            // and verify `HostMemoryAccountant` tracks evictions to the exact byte with 0 underflows!
+            const MORSELS_B: usize = 20;
+            const TOTAL_ROWS_B: usize = MORSELS_B * (ROWS_PER_MORSEL as usize);
+            let payload_b = encode_i64_payload(500_000, TOTAL_ROWS_B);
+            let obj_b = runtime.register_custom_object(
+                ObjectSpec::new(
+                    ObjectIdentity::named("s3://bucket/obj_b.bin"),
+                    8,
+                    None,
+                    Some(u64::try_from(payload_b.len()).unwrap_or(0)),
+                ),
+                Arc::clone(&driver) as Arc<dyn HostIoDriver>,
+            );
+            driver.insert(obj_b, payload_b);
+            let (plan_b, bp_b) =
+                SingleI64Table::build_morsel_plan(obj_b, MORSELS_B, ROWS_PER_MORSEL);
+            let out_b = drain_scan_values(&runtime, plan_b, bp_b, 4).await?;
+            assert_eq!(out_b.len(), TOTAL_ROWS_B);
+            let st_after_b = runtime
+                .block_cache_stats()
+                .ok_or_else(|| vortex_err!("missing block_cache_stats"))?;
+            assert!(
+                st_after_b.small_evictions + st_after_b.main_evictions > 0,
+                "640 KiB scan over 512 KiB data cap must trigger S3-FIFO evictions"
+            );
+            assert!(runtime.block_cache_resident_bytes() <= DATA_CAP + PINNED_CAP);
+            assert_eq!(
+                accountant.reserved_bytes(),
+                runtime.block_cache_resident_bytes()
+            );
+            assert_eq!(accountant.underflows(), 0);
+
+            // (d1) `clear_caches()` shrinks `HostMemoryAccountant` back to exact `0 B`!
+            let reclaimed = runtime.clear_caches();
+            assert!(reclaimed > 0);
+            assert_eq!(runtime.block_cache_resident_bytes(), 0);
+            assert_eq!(accountant.reserved_bytes(), 0);
+            assert_eq!(accountant.underflows(), 0);
+
+            // (d2) Re-populate warm blocks and drop `ScandalRuntime` WITHOUT calling `clear_caches()` ->
+            // `S3FifoInner::drop` must shrink `HostMemoryAccountant` to exact `0 B`!
+            let (plan_a3, bp_a3) =
+                SingleI64Table::build_morsel_plan(obj_a, MORSELS_A, ROWS_PER_MORSEL);
+            let out_a3 = drain_scan_values(&runtime, plan_a3, bp_a3, 2).await?;
+            assert_eq!(out_a3, expected_a);
+            assert_eq!(runtime.block_cache_resident_bytes(), 256 * 1024);
+            assert_eq!(accountant.reserved_bytes(), 256 * 1024);
+
+            drop(runtime);
+            assert_eq!(
+                accountant.reserved_bytes(),
+                0,
+                "dropping ScandalRuntime must shrink all cached block bytes to 0 B"
+            );
+            assert_eq!(accountant.underflows(), 0);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn native_block_cache_oom_skips_insert_cleanly_and_evicts_under_budget_pressure()
+    -> VortexResult<()> {
+        block_on_rt(async {
+            // Part 1 (c): Tight 48 KiB accountant ceiling with 32 KiB morsel & 32 KiB block size:
+            // In-flight `PhysicalRead` reserves 32 KiB in `IoScheduler`, leaving only 16 KiB (< 32 KiB)
+            // when `RuntimeIoRouter` attempts `block_cache.insert(32 KiB)`. Every cache insert fails
+            // `try_grow`, skips caching gracefully, and the scan still completes 100% accurately!
+            const BLOCK_BYTES: usize = 32 * 1024;
+            const TIGHT_CAP: usize = 48 * 1024;
+            const MORSELS: usize = 6;
+            const ROWS_PER_MORSEL: u64 = 4_096; // 32 KiB per morsel
+            const TOTAL_ROWS: usize = MORSELS * (ROWS_PER_MORSEL as usize);
+
+            let tight_acc = StrictHostAccountant::new(TIGHT_CAP);
+            let rt_oom = ScandalRuntime::builder()
+                .with_memory_budget_bytes(TIGHT_CAP)
+                .with_accountant(Arc::clone(&tight_acc) as Arc<dyn HostMemoryAccountant>)
+                .with_io_limits(IoLimits::new(BLOCK_BYTES, 1))
+                .with_pump_mode(IoPumpMode::SharedRuntime)
+                .without_page_cache()
+                .with_block_cache(512 * 1024, BLOCK_BYTES)
+                .build();
+
+            let driver = YieldingAsyncDriver::new(1);
+            let payload = encode_i64_payload(42, TOTAL_ROWS);
+            let obj_id = rt_oom.register_custom_object(
+                ObjectSpec::new(
+                    ObjectIdentity::named("s3://bucket/oom_skip.bin"),
+                    1,
+                    None,
+                    Some(u64::try_from(payload.len()).unwrap_or(0)),
+                ),
+                Arc::clone(&driver) as Arc<dyn HostIoDriver>,
+            );
+            driver.insert(obj_id, payload.clone());
+
+            let (plan, bp) = SingleI64Table::build_morsel_plan(obj_id, MORSELS, ROWS_PER_MORSEL);
+            let out = drain_scan_values(&rt_oom, plan, bp, 2).await?;
+            let expected: Vec<i64> = (0..TOTAL_ROWS).map(|i| 42 + (i as i64)).collect();
+            assert_eq!(out, expected);
+            assert!(
+                tight_acc.rejections() >= MORSELS,
+                "expected try_grow rejections on cache insert, got {}",
+                tight_acc.rejections()
+            );
+            assert_eq!(rt_oom.block_cache_resident_bytes(), 0);
+            assert_eq!(tight_acc.reserved_bytes(), 0);
+            assert!(tight_acc.peak_bytes() <= TIGHT_CAP);
+            assert_eq!(tight_acc.underflows(), 0);
+            drop(rt_oom);
+
+            // Part 2: Auxiliary cache eviction under `SegmentBudget` pressure — warm 192 KiB of
+            // `block_cache` inside a 224 KiB accountant, then scan a second object needing 64 KiB
+            // in-flight reads (`192 + 64 = 256 > 224 KiB`), proving `SegmentBudget` evicts cold
+            // `S3FifoCache` blocks instead of failing with OOM!
+            const SHARED_CAP: usize = 224 * 1024;
+            let shared_acc = StrictHostAccountant::new(SHARED_CAP);
+            let rt_evict = ScandalRuntime::builder()
+                .with_memory_budget_bytes(SHARED_CAP)
+                .with_accountant(Arc::clone(&shared_acc) as Arc<dyn HostMemoryAccountant>)
+                .with_io_limits(IoLimits::new(64 * 1024, 2))
+                .with_pump_mode(IoPumpMode::SharedRuntime)
+                .without_page_cache()
+                .with_block_cache(192 * 1024, BLOCK_BYTES)
+                .build();
+
+            let obj_1 = rt_evict.register_custom_object(
+                ObjectSpec::new(
+                    ObjectIdentity::named("s3://bucket/warm_1.bin"),
+                    2,
+                    None,
+                    Some(u64::try_from(payload.len()).unwrap_or(0)),
+                ),
+                Arc::clone(&driver) as Arc<dyn HostIoDriver>,
+            );
+            driver.insert(obj_1, payload);
+            let (p1, b1) = SingleI64Table::build_morsel_plan(obj_1, MORSELS, ROWS_PER_MORSEL);
+            let _ = drain_scan_values(&rt_evict, p1, b1, 2).await?;
+            assert_eq!(rt_evict.block_cache_resident_bytes(), 192 * 1024);
+            assert_eq!(shared_acc.reserved_bytes(), 192 * 1024);
+
+            // Second object with 64 KiB morsels (`8,192` rows × 8 B = 64 KiB > 32 KiB remaining in `shared_acc`)!
+            let payload_2 = encode_i64_payload(999, 2 * 8_192);
+            let obj_2 = rt_evict.register_custom_object(
+                ObjectSpec::new(
+                    ObjectIdentity::named("s3://bucket/large_morsel_2.bin"),
+                    2,
+                    None,
+                    Some(u64::try_from(payload_2.len()).unwrap_or(0)),
+                ),
+                Arc::clone(&driver) as Arc<dyn HostIoDriver>,
+            );
+            driver.insert(obj_2, payload_2);
+            let (p2, b2) = SingleI64Table::build_morsel_plan(obj_2, 2, 8_192);
+            let out_2 = drain_scan_values(&rt_evict, p2, b2, 1).await?;
+            assert_eq!(out_2.len(), 16_384);
+            assert!(shared_acc.peak_bytes() <= SHARED_CAP);
+            assert_eq!(
+                shared_acc.reserved_bytes(),
+                rt_evict.block_cache_resident_bytes()
+            );
+
+            drop(rt_evict);
+            assert_eq!(shared_acc.reserved_bytes(), 0);
+            assert_eq!(shared_acc.underflows(), 0);
+            Ok(())
+        })
+    }
+}
+
+#[cfg(feature = "loom")]
+mod loom_suite {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use scandal::budget::{BudgetAcquire, BudgetIntent, PioneerKey};
+    use scandal::{HostMemoryAccountant, SegmentBudget};
+    use vortex_error::{VortexResult, vortex_err};
+
+    #[derive(Debug)]
+    struct LoomAccountant {
+        cap: usize,
+        reserved: AtomicUsize,
+    }
+
+    impl HostMemoryAccountant for LoomAccountant {
+        fn try_grow(&self, bytes: usize) -> VortexResult<()> {
+            let mut cur = self.reserved.load(Ordering::Acquire);
+            loop {
+                if cur + bytes > self.cap {
+                    return Err(vortex_err!("cap exceeded"));
+                }
+                match self.reserved.compare_exchange(
+                    cur,
+                    cur + bytes,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return Ok(()),
+                    Err(actual) => cur = actual,
+                }
+            }
+        }
+
+        fn shrink(&self, bytes: usize) {
+            self.reserved.fetch_sub(bytes, Ordering::AcqRel);
+        }
+    }
+
+    #[test]
+    fn loom_segment_budget_accountant_zero_leak() {
+        loom::model(|| {
+            let acc = Arc::new(LoomAccountant {
+                cap: 4096,
+                reserved: AtomicUsize::new(0),
+            });
+            let budget = SegmentBudget::new(8192)
+                .with_accountant(Arc::clone(&acc) as Arc<dyn HostMemoryAccountant>);
+            let b1 = budget.clone();
+            let t1 = loom::thread::spawn(move || {
+                let key = PioneerKey::new(0, 0, 1);
+                if let Ok(BudgetAcquire::Granted(p)) =
+                    b1.try_acquire_checked(2048, BudgetIntent::Demand(key))
+                {
+                    drop(p);
+                }
+            });
+            let key2 = PioneerKey::new(100, 0, 2);
+            if let Ok(BudgetAcquire::Granted(p2)) =
+                budget.try_acquire_checked(3072, BudgetIntent::Demand(key2))
+            {
+                drop(p2);
+            }
+            t1.join().expect("loom thread join");
+            drop(budget);
+            assert_eq!(acc.reserved.load(Ordering::Acquire), 0);
+        });
+    }
+}

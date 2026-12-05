@@ -72,9 +72,14 @@ impl VortexReadAtDriver {
         reader: Arc<dyn VortexReadAt>,
         known_len: Option<u64>,
     ) -> ObjectId {
-        let coalesce = reader
-            .coalesce_config()
-            .map(|c| CoalesceConfig::new(c.distance, c.max_size));
+        let coalesce = reader.coalesce_config().map(|c| {
+            let cfg = CoalesceConfig::new(c.distance, c.max_size);
+            if c.distance >= 512 * 1024 {
+                cfg.with_unconditional_gap(128 * 1024)
+            } else {
+                cfg
+            }
+        });
         let concurrency = reader.concurrency().max(1);
         let id = scheduler.register(ObjectSpec::new(
             ObjectIdentity::unique(name),

@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>The boundary between engine and table is deep · The Vortex Scan Engine</title>
+<link rel="icon" href="assets/favicon.svg">
+<link rel="stylesheet" href="styles.css">
+<style>
+#fig-parquet-read .fig-stage, #fig-six-coupled .fig-stage, #fig-mxn .fig-stage { background: var(--sp-surface); }
+#fig-six-coupled .line { stroke-width: 1.25; }
+#fig-six-coupled .line.is-claim { stroke-width: 2; }
+#fig-mxn .line { stroke-width: 1; }
+#fig-mxn .line.is-claim { stroke-width: 1.5; }
+</style>
+</head>
+<body data-chapter="why">
+<a class="skip-link" href="#main">Skip to content</a>
+<div id="sp-topbar"></div>
+<main id="main" class="page">
+  <header class="chapter-head">
+    <p class="eyebrow">Chapter 1 · Why</p>
+    <h1>The boundary between engine and table is deep</h1>
+    <p class="lede">Selective scans look simple from SQL, yet fast execution requires coordinating metadata pruning, byte coalescing, memory caps, late materialization and mid-flight filters. Putting Vortex arrays at the center lets one scan engine serve every format and host.</p>
+  </header>
+
+  <nav class="toc" aria-label="On this page"></nav>
+
+  <section class="prose">
+    <h2 id="anatomy">Anatomy of a selective columnar read</h2>
+    <p>Reading matching rows from a columnar file proceeds in four dependent stages: <a class="term" data-term="footer" href="#anatomy">footer</a>, <a class="term" data-term="row-group" href="#anatomy">row groups</a>, <a class="term" data-term="column-chunk" href="#anatomy">column chunks</a> and <a class="term" data-term="page" href="#anatomy">pages</a>.</p>
+  </section>
+
+  <figure class="fig" id="fig-parquet-read" data-fig="1.1" data-h="300" data-h-sm="360" data-illustrative>
+    <div class="fig-controls" role="group" aria-label="Parquet read steps">
+      <div class="seg" role="radiogroup" aria-label="Step of the read">
+        <button type="button" role="radio" aria-checked="false" data-value="0">1 Footer</button>
+        <button type="button" role="radio" aria-checked="false" data-value="1">2 Row groups</button>
+        <button type="button" role="radio" aria-checked="false" data-value="2">3 Column chunks</button>
+        <button type="button" role="radio" aria-checked="true" data-value="3">4 Pages</button>
+      </div>
+    </div>
+    <div class="fig-stage" role="img" aria-label="A Parquet file drawn as six row groups of eight column chunks with the footer at the end"></div>
+    <div class="fig-readout" aria-live="polite"></div>
+    <figcaption><span class="fig-num">Figure 1.1</span>Stepping from footer read to row-group pruning, <a class="term" data-term="projection" href="#anatomy">projection</a> and page-index narrowing cuts fetched bytes to matching <a class="term" data-term="zone" href="#anatomy">zones</a>, but splits naive reads into scattered requests. Schematic; not a measurement.</figcaption>
+  </figure>
+
+  <section class="prose">
+    <p>Fine-grained <a class="term" data-term="predicate-pushdown" href="#anatomy">predicate pushdown</a> shrinks byte volume, yet uncoalesced page slices multiply <span class="num" data-num="s3.ttfb_ms">50</span> ms <a class="term" data-term="ttfb" href="#anatomy">TTFB</a> round trips on object storage. Optimal scanning balances byte savings against request count.</p>
+  </section>
+
+  <section class="prose">
+    <h2 id="coupled">Six coupled scanner decisions</h2>
+    <p><a class="term" data-term="operator-pushdown" href="#coupled">Operator pushdown</a> cannot be bolted onto a format reader as six independent passes because each decision constrains the others.</p>
+  </section>
+
+  <figure class="fig" id="fig-six-coupled" data-fig="1.2" data-h="380" data-h-sm="440">
+    <div class="fig-stage" role="group" aria-label="Six scanner problems and the constraints between them"></div>
+    <div class="fig-readout" aria-live="polite"></div>
+    <figcaption><span class="fig-num">Figure 1.2</span>Pruning reshapes byte coalescing, coalescing consumes memory budget, late materialization staggers I/O rounds, and runtime join filters arrive after workers have already started claiming work.</figcaption>
+  </figure>
+
+  <section class="prose">
+    <h2 id="mxn">Turning M × N scanners into M + N</h2>
+    <p>Without a shared layer, every <a class="term" data-term="query-engine" href="#mxn">query engine</a> re-implements pruning, coalescing, late decode and runtime filters separately for every table and file format.</p>
+  </section>
+
+  <figure class="fig" id="fig-mxn" data-fig="1.3" data-h="400" data-h-sm="560">
+    <div class="fig-stage" role="group" aria-label="Scanners needed across formats and engines, without and with a scan engine"></div>
+    <div class="fig-readout" aria-live="polite"></div>
+    <figcaption><span class="fig-num">Figure 1.3</span>Left: every engine-format pair builds its own scanner. Right: formats lower into <code>vortex-scan</code> once via <a class="term" data-term="lowerer" href="#mxn">lowerers</a>, and engines embed one <a class="term" data-term="host-adapter" href="#mxn">host adapter</a>—including future block-backed Postgres hosts.</figcaption>
+  </figure>
+
+  <section class="prose">
+    <h2 id="vortex-core">Why Vortex is the working representation</h2>
+    <p><code>vortex-scan</code> uses Vortex <a class="term" data-term="array" href="#vortex-core">arrays</a> as its internal <a class="term" data-term="batch" href="#vortex-core">batch</a> type instead of eagerly flattening data to Arrow. Vortex <a class="term" data-term="layout" href="#vortex-core">layouts</a> map <a class="term" data-term="segment" href="#vortex-core">segments</a> and <a class="term" data-term="zone-map" href="#vortex-core">zone maps</a> directly to compressed <a class="term" data-term="encoding" href="#vortex-core">encodings</a>, while Parquet preserves <a class="term" data-term="dictionary" href="#vortex-core">dictionaries</a> into the same <a class="term" data-term="compressed-domain" href="#vortex-core">compressed-domain</a> kernels before exporting to host <a class="term" data-term="vector" href="#vortex-core">vectors</a>.</p>
+  </section>
+
+  <div class="tbl-scroll">
+    <table class="tbl stack">
+      <thead>
+        <tr><th>Encoding</th><th>Representation</th><th>Scan advantage</th></tr>
+      </thead>
+      <tbody>
+        <tr><td data-th="Encoding"><code>DictArray</code></td><td data-th="Representation">Unique values + integer codes</td><td data-th="Scan advantage">Evaluate filters on values first</td></tr>
+        <tr><td data-th="Encoding"><a class="term" data-term="for" href="#vortex-core">FoR</a> + <a class="term" data-term="bit-packing" href="#vortex-core">BitPacked</a></td><td data-th="Representation">Min offset + narrow SIMD lanes</td><td data-th="Scan advantage">Sub-byte bandwidth, fast SIMD unpack</td></tr>
+        <tr><td data-th="Encoding"><a class="term" data-term="run-end" href="#vortex-core">RunEnd</a></td><td data-th="Representation">Run values + end positions</td><td data-th="Scan advantage">Constant-cost slicing over sorted runs</td></tr>
+        <tr><td data-th="Encoding"><a class="term" data-term="alp" href="#vortex-core">ALP</a></td><td data-th="Representation">Scaled integer decimals + patches</td><td data-th="Scan advantage">Lossless float compression at integer speed</td></tr>
+        <tr><td data-th="Encoding"><a class="term" data-term="fsst" href="#vortex-core">FSST</a></td><td data-th="Representation">1-byte symbol table over strings</td><td data-th="Scan advantage">Random-access row decode without block inflate</td></tr>
+        <tr><td data-th="Encoding"><a class="term" data-term="canonical" href="#vortex-core">Canonical</a></td><td data-th="Representation">Flat primitive / view buffers</td><td data-th="Scan advantage">Zero-copy Arrow export at host boundary</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <section class="internals" id="hosts-internals" data-for="datafusion duckdb vortex">
+    <h3>Host adapter overhead and block-backed hosts</h3>
+    <p>In DataFusion (<span class="num" data-num="method.datafusion">56</span>), <a class="term" data-term="table-provider" href="#hosts-internals">TableProvider</a> translates <a class="term" data-term="physical-expr" href="#hosts-internals">PhysicalExpr</a> filters via <code>DefaultExpressionConverter</code> into an <a class="term" data-term="execution-plan" href="#hosts-internals">ExecutionPlan</a> with <span class="num" data-num="host.stream_pct">+0.7–4.6%</span> stream overhead (<span class="num" data-num="host.sync_pull_pct">+0.4%</span> via <code>SyncPullScanner</code>). In DuckDB (<span class="num" data-num="method.duckdb">1.5.2</span>), a <a class="term" data-term="table-function" href="#hosts-internals">table function</a> feeds <a class="term" data-term="data-chunk" href="#hosts-internals">DataChunk</a> <a class="term" data-term="pipeline" href="#hosts-internals">pipelines</a> faster than native <code>read_parquet</code> on Q1 (<span class="num" data-num="duckdb.q1.scandal_ms">19.34</span> vs <span class="num" data-num="duckdb.q1.native_ms">20.69</span> ms).</p>
+    <p>Database hosts such as a future <code>pg_mooncake</code>-style Postgres extension need zero sparse-heap modes in core: each fixed-size storage block maps to one <code>ObjectId</code> carrying Vortex segments, reusing standard dense plans and <code>SegmentBudget</code>.</p>
+  </section>
+
+  <aside class="thread" data-stage="0">
+    <p class="eyebrow">Q6 Thread · Stage 0 &amp; 1</p>
+    <div class="thread-table"></div>
+  </aside>
+</main>
+<div id="sp-chapter-foot"></div>
+
+<script src="data.js"></script>
+<script src="glossary.js"></script>
+<script src="glossary/why.js"></script>
+<script src="glossary/plan.js"></script>
+<script src="glossary/execution.js"></script>
+<script src="glossary/io.js"></script>
+<script src="glossary/patterns.js"></script>
+<script src="glossary/evidence.js"></script>
+<script src="shell.js"></script>
+<script src="fig.js"></script>
+<script src="figs/why.js"></script>
+</body>
+</html>

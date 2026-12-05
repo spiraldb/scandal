@@ -357,6 +357,9 @@ impl WindowedPlan {
                 }
                 let mut reqs = Vec::with_capacity(2);
                 leaf.reads(&RowSet::from_range(0..1), &mut reqs);
+                if reqs.is_empty() && n > 1 {
+                    leaf.reads(&RowSet::from_range((n - 1)..n), &mut reqs);
+                }
                 for r in reqs {
                     match *found {
                         None => *found = Some(r.target.object),
@@ -370,16 +373,21 @@ impl WindowedPlan {
                 if *row_count == 0 {
                     return true;
                 }
-                // Check up to the first 2 fields in case field 0 is preloaded in tail cache!
-                let masks = FieldMaskOps::from_field_indices(fields.dtype(), &[0, 1]);
-                if let Ok(cols) = fields.fields(&masks) {
-                    for (_, f_plan) in cols {
-                        if !Self::visit_objects(&f_plan, found) {
-                            return false;
+                // Check `[0, 1]` first, then `[2..8]` if leading fields are preloaded/cached in RAM!
+                for probe_slice in [&[0_usize, 1][..], &[2, 3, 4, 5, 6, 7][..]] {
+                    let masks = FieldMaskOps::from_field_indices(fields.dtype(), probe_slice);
+                    if masks.is_empty() {
+                        break;
+                    }
+                    if let Ok(cols) = fields.fields(&masks) {
+                        for (_, f_plan) in cols {
+                            if !Self::visit_objects(&f_plan, found) {
+                                return false;
+                            }
                         }
-                        if found.is_some() {
-                            return true;
-                        }
+                    }
+                    if found.is_some() {
+                        return true;
                     }
                 }
                 true
@@ -394,7 +402,7 @@ impl WindowedPlan {
                 if children.is_empty() {
                     return true;
                 }
-                // Check first and last child (plus all if <= 32) to catch multi-file `Concat`s in O(1)!
+                // Check all children if <= 32; otherwise sample head, midpoint, and tail in O(1).
                 if children.len() <= 32 {
                     for c in children {
                         if !Self::visit_objects(c, found) {
@@ -403,11 +411,199 @@ impl WindowedPlan {
                     }
                     true
                 } else {
-                    Self::visit_objects(&children[0], found)
+                    let sample_limit = children.len().min(8);
+                    for c in &children[..sample_limit] {
+                        if !Self::visit_objects(c, found) {
+                            return false;
+                        }
+                        if found.is_some() {
+                            break;
+                        }
+                    }
+                    let mid = children.len() / 2;
+                    Self::visit_objects(&children[mid], found)
                         && Self::visit_objects(&children[children.len() - 1], found)
                 }
             }
             Plan::Lazy(_) | Plan::Nested(_) => true,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
+    use vortex_array::scalar::Scalar;
+    use vortex_array::{ArrayRef, IntoArray};
+    use vortex_error::VortexResult;
+
+    use crate::io::{
+        ByteRead, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler, ObjectId,
+        ObjectIdentity, ObjectSpec, Priority, ReadTarget,
+    };
+    use crate::kernel::RowSet;
+    use crate::plan::{
+        ConstantEvidenceSource, ConstantLeaf, EvalCx, FieldMask, FieldMaskOps, FieldTable,
+        LeafNode, Plan, ReadBuffers, SeekGranularity, ShareId,
+    };
+
+    use super::{ResolvedDeleteSource, WindowedPlan};
+
+    #[derive(Debug)]
+    struct ObjectBackedTestLeaf {
+        object: ObjectId,
+        dtype: DType,
+        rows: u64,
+    }
+
+    impl LeafNode for ObjectBackedTestLeaf {
+        fn row_count(&self) -> u64 {
+            self.rows
+        }
+
+        fn dtype(&self) -> &DType {
+            &self.dtype
+        }
+
+        fn seekable_granularity(&self) -> SeekGranularity {
+            SeekGranularity::Row
+        }
+
+        fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
+            if !rows.is_empty() {
+                out.push(IoRequest::new(
+                    IoRequestId(0),
+                    ReadTarget::new(self.object, ByteRead::range(0, 4096)),
+                    IoIntent::Fetch(Priority::Demand),
+                ));
+            }
+        }
+
+        fn decode(
+            &self,
+            rows: &RowSet,
+            _bufs: &ReadBuffers,
+            _cx: &mut EvalCx<'_>,
+        ) -> VortexResult<ArrayRef> {
+            Ok(vortex_array::arrays::ConstantArray::new(
+                Scalar::primitive(0_i64, Nullability::NonNullable),
+                usize::try_from(rows.len()).unwrap_or(0),
+            )
+            .into_array())
+        }
+    }
+
+    #[derive(Debug)]
+    struct SimpleFieldTable {
+        dtype: DType,
+        cols: Vec<Arc<Plan>>,
+    }
+
+    impl FieldTable for SimpleFieldTable {
+        fn dtype(&self) -> &DType {
+            &self.dtype
+        }
+
+        fn fields(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+            let indices = FieldMaskOps::resolve_struct_indices(&self.dtype, masks);
+            Ok(indices
+                .into_iter()
+                .filter_map(|i| self.cols.get(i).cloned().map(|p| (i, p)))
+                .collect())
+        }
+    }
+
+    #[test]
+    fn discover_single_object_unwraps_dict_indexed_deleted_and_cached_leading_fields() {
+        let sched = IoScheduler::new(IoLimits::default(), None);
+        let obj_a = sched.register(ObjectSpec::new(
+            ObjectIdentity::named("s3://bucket/a.vortex"),
+            4096,
+            None,
+            Some(1_048_576),
+        ));
+        let obj_b = sched.register(ObjectSpec::new(
+            ObjectIdentity::named("s3://bucket/b.vortex"),
+            4096,
+            None,
+            Some(1_048_576),
+        ));
+
+        let codes_leaf = Arc::new(Plan::Leaf(Arc::new(ObjectBackedTestLeaf {
+            object: obj_a,
+            dtype: DType::Primitive(PType::U16, Nullability::NonNullable),
+            rows: 1024,
+        })));
+        let cached_vals = Arc::new(Plan::Leaf(Arc::new(ConstantLeaf::new(
+            Scalar::utf8("AIR", Nullability::NonNullable),
+            4,
+        ))));
+        let dict_plan = Arc::new(Plan::Dict {
+            codes: codes_leaf,
+            values: cached_vals,
+            all_values_referenced: true,
+            share_id: ShareId(1),
+        });
+        let indexed_plan = Arc::new(Plan::Indexed {
+            data: dict_plan,
+            evidence: Arc::new(ConstantEvidenceSource::new(1024, [])),
+        });
+        let deleted_plan = Arc::new(Plan::Deleted {
+            data: indexed_plan,
+            deletes: Arc::new(ResolvedDeleteSource::new(RowSet::from_range(0..10))),
+        });
+        assert_eq!(
+            WindowedPlan::discover_single_object(&deleted_plan),
+            Some(obj_a)
+        );
+
+        // Leading fields 0 and 1 cached in RAM (`ConstantLeaf` emits 0 reads), field 2 object-backed:
+        let i64_dt = DType::Primitive(PType::I64, Nullability::NonNullable);
+        let utf8_dt = DType::Utf8(Nullability::NonNullable);
+        let st_dt = DType::Struct(
+            StructFields::new(
+                FieldNames::from(["c0", "c1", "c2"]),
+                vec![i64_dt.clone(), i64_dt.clone(), utf8_dt],
+            ),
+            Nullability::NonNullable,
+        );
+        let cached_col = Arc::new(Plan::Leaf(Arc::new(ConstantLeaf::new(
+            Scalar::primitive(1_i64, Nullability::NonNullable),
+            1024,
+        ))));
+        let st_plan = Arc::new(Plan::Struct {
+            row_count: 1024,
+            fields: Arc::new(SimpleFieldTable {
+                dtype: st_dt.clone(),
+                cols: vec![
+                    Arc::clone(&cached_col),
+                    cached_col,
+                    Arc::clone(&deleted_plan),
+                ],
+            }),
+        });
+        assert_eq!(WindowedPlan::discover_single_object(&st_plan), Some(obj_a));
+
+        // Multi-object `Concat` must return `None`:
+        let other_leaf = Arc::new(Plan::Leaf(Arc::new(ObjectBackedTestLeaf {
+            object: obj_b,
+            dtype: i64_dt.clone(),
+            rows: 1024,
+        })));
+        let multi = Arc::new(Plan::Concat {
+            row_count: 2048,
+            dtype: i64_dt,
+            children: vec![
+                Arc::new(Plan::Leaf(Arc::new(ObjectBackedTestLeaf {
+                    object: obj_a,
+                    dtype: DType::Primitive(PType::I64, Nullability::NonNullable),
+                    rows: 1024,
+                }))),
+                other_leaf,
+            ],
+        });
+        assert_eq!(WindowedPlan::discover_single_object(&multi), None);
     }
 }

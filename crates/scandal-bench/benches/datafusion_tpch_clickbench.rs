@@ -953,7 +953,27 @@ impl ObjectStore for BenchS3Store {
         location: &ObjPath,
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
-        self.current().get_opts(location, options).await
+        let mut res = self.current().get_opts(location, options).await?;
+        // Real S3 never returns `GetResultPayload::File(std::fs::File, _)`; materializing file
+        // payloads into a stream prevents `vortex-io`'s `ObjectStoreReadAt` from stashing the raw
+        // local `File` descriptor in `OnceLock<Arc<File>>` and bypassing `BenchS3Store` throttling!
+        if matches!(res.payload, object_store::GetResultPayload::File(..)) {
+            let meta = res.meta.clone();
+            let range = res.range.clone();
+            let attributes = res.attributes.clone();
+            let extensions = res.extensions.clone();
+            let bytes = res.bytes().await?;
+            res = GetResult {
+                payload: object_store::GetResultPayload::Stream(
+                    futures::stream::once(async move { Ok(bytes) }).boxed(),
+                ),
+                meta,
+                range,
+                attributes,
+                extensions,
+            };
+        }
+        Ok(res)
     }
 
     async fn get_ranges(
@@ -1096,15 +1116,45 @@ fn main() -> BenchResult {
     Ok(())
 }
 
+fn collect_data_files(path: &Path, ext: &str) -> BenchResult<Vec<(std::path::PathBuf, u64)>> {
+    if path.is_dir() {
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(path)? {
+            let entry = entry?;
+            let p = entry.path();
+            if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some(ext) {
+                let len = entry.metadata()?.len();
+                out.push((p, len));
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
+    } else {
+        Ok(vec![(path.to_path_buf(), std::fs::metadata(path)?.len())])
+    }
+}
+
 fn print_dataset_sizes(ds: &SqlBenchDatasets) -> BenchResult {
     let mut pq_total = 0u64;
     let mut vx_total = 0u64;
     for t in &ds.tpch_tables {
-        pq_total += std::fs::metadata(&t.parquet_path)?.len();
-        vx_total += std::fs::metadata(&t.vortex_path)?.len();
+        pq_total += collect_data_files(&t.parquet_path, "parquet")?
+            .into_iter()
+            .map(|(_, l)| l)
+            .sum::<u64>();
+        vx_total += collect_data_files(&t.vortex_path, "vortex")?
+            .into_iter()
+            .map(|(_, l)| l)
+            .sum::<u64>();
     }
-    let cb_pq = std::fs::metadata(&ds.clickbench_hits.parquet_path)?.len();
-    let cb_vx = std::fs::metadata(&ds.clickbench_hits.vortex_path)?.len();
+    let cb_pq: u64 = collect_data_files(&ds.clickbench_hits.parquet_path, "parquet")?
+        .into_iter()
+        .map(|(_, l)| l)
+        .sum();
+    let cb_vx: u64 = collect_data_files(&ds.clickbench_hits.vortex_path, "vortex")?
+        .into_iter()
+        .map(|(_, l)| l)
+        .sum();
     println!(
         "  TPC-H (8 tables): Parquet = {:.2} MiB | Vortex = {:.2} MiB | ClickBench hits ({} rows): Parquet = {:.2} MiB | Vortex = {:.2} MiB",
         (pq_total as f64) / (1024.0 * 1024.0),
@@ -1433,15 +1483,18 @@ async fn build_engine_context(
     let mut s3_prime_target: Option<(ObjPath, u64)> = None;
 
     for t in tables {
-        let sample_file = match variant {
-            EngineVariant::DfParquet | EngineVariant::ScandalParquet(_) => &t.parquet_path,
-            EngineVariant::VortexDf | EngineVariant::ScandalVortex(_) => &t.vortex_path,
+        let (sample_path, sample_ext) = match variant {
+            EngineVariant::DfParquet | EngineVariant::ScandalParquet(_) => {
+                (&t.parquet_path, "parquet")
+            }
+            EngineVariant::VortexDf | EngineVariant::ScandalVortex(_) => (&t.vortex_path, "vortex"),
         };
         if backend == StorageBackend::S350ms {
-            let flen = std::fs::metadata(sample_file)?.len();
-            if s3_prime_target.as_ref().is_none_or(|(_, cur)| flen > *cur) {
-                let obj_p = rel_object_path(sample_file, abs_cache_dir)?;
-                s3_prime_target = Some((obj_p, flen));
+            for (fpath, flen) in collect_data_files(sample_path, sample_ext)? {
+                if s3_prime_target.as_ref().is_none_or(|(_, cur)| flen > *cur) {
+                    let obj_p = rel_object_path(&fpath, abs_cache_dir)?;
+                    s3_prime_target = Some((obj_p, flen));
+                }
             }
         }
 
@@ -1509,28 +1562,39 @@ async fn register_scandal_table(
     throttled_s3: Option<&Arc<BenchS3Store>>,
     _vx_session: &VortexSession,
 ) -> BenchResult {
-    let (format, file_path) = match variant {
-        EngineVariant::ScandalParquet(_) => (ScandalFormat::Parquet, &t.parquet_path),
-        EngineVariant::ScandalVortex(_) => (ScandalFormat::Vortex, &t.vortex_path),
+    let (format, ext, file_path) = match variant {
+        EngineVariant::ScandalParquet(_) => (ScandalFormat::Parquet, "parquet", &t.parquet_path),
+        EngineVariant::ScandalVortex(_) => (ScandalFormat::Vortex, "vortex", &t.vortex_path),
         EngineVariant::DfParquet | EngineVariant::VortexDf => {
             return Err("unexpected non-scandal variant in register_scandal_table".into());
         }
     };
     let cfg = ScandalTableConfig::new().with_io_pump_mode(mode);
+    let shards = collect_data_files(file_path, ext)?;
 
     let provider = match backend {
         StorageBackend::Nvme => {
-            let abs_file = std::fs::canonicalize(file_path)?;
-            ScandalTableProvider::try_from_local_path(format, &abs_file, cfg).await?
+            let abs_files: Vec<std::path::PathBuf> = shards
+                .into_iter()
+                .map(|(p, _)| std::fs::canonicalize(p))
+                .collect::<Result<_, _>>()?;
+            ScandalTableProvider::try_from_local_paths(format, abs_files, cfg).await?
         }
         StorageBackend::S350ms => {
             let s3 = throttled_s3.ok_or("missing BenchS3Store for S350ms backend")?;
-            let obj_path = rel_object_path(file_path, abs_cache_dir)?;
-            let file_len = std::fs::metadata(file_path)?.len();
+            let entries: Vec<ScandalObjectEntry> = shards
+                .into_iter()
+                .map(|(p, len)| {
+                    Ok(ScandalObjectEntry::with_size(
+                        rel_object_path(&p, abs_cache_dir)?,
+                        len,
+                    ))
+                })
+                .collect::<BenchResult<_>>()?;
             ScandalTableProvider::try_from_object_store(
                 format,
                 Arc::clone(s3) as Arc<dyn ObjectStore>,
-                [ScandalObjectEntry::with_size(obj_path, file_len)],
+                entries,
                 cfg,
             )
             .await?
@@ -1554,11 +1618,22 @@ fn table_url_string(
     backend: StorageBackend,
 ) -> BenchResult<String> {
     let abs_file = std::fs::canonicalize(file_path)?;
+    let is_dir = abs_file.is_dir();
     match backend {
-        StorageBackend::Nvme => Ok(abs_file.to_string_lossy().into_owned()),
+        StorageBackend::Nvme => {
+            let mut s = abs_file.to_string_lossy().into_owned();
+            if is_dir && !s.ends_with('/') {
+                s.push('/');
+            }
+            Ok(s)
+        }
         StorageBackend::S350ms => {
             let obj_path = rel_object_path(&abs_file, abs_cache_dir)?;
-            Ok(format!("s3://bench/{}", obj_path.as_ref()))
+            if is_dir {
+                Ok(format!("s3://bench/{}/", obj_path.as_ref()))
+            } else {
+                Ok(format!("s3://bench/{}", obj_path.as_ref()))
+            }
         }
     }
 }

@@ -17,16 +17,24 @@ pub type RandomProbe = Probe;
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use vortex_array::arrays::PrimitiveArray;
-    use vortex_array::dtype::{DType, Nullability, PType};
+    use futures::future::BoxFuture;
+    use vortex_array::arrays::struct_::StructArrayExt;
+    use vortex_array::arrays::{PrimitiveArray, StructArray};
+    use vortex_array::dtype::{DType, FieldNames, Nullability, PType};
     use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
-    use vortex_error::VortexResult;
+    use vortex_error::{VortexResult, vortex_bail};
 
     use crate::io::IoRequest;
-    use crate::plan::{EvalCx, LeafNode, Plan, ReadBuffers, RowSet};
+    use crate::plan::{
+        DeleteSource, EvalCx, FieldId, FieldMask, FieldTable, IoCx, LeafNode, Plan, ReadBuffers,
+        RowSet,
+    };
 
-    use super::{PointProbeProgress, Probe, ProbeRouter, ProbeWave, RandomProbe, RowAddress};
+    use super::{
+        KeySchema, PointProbeProgress, Probe, ProbeRouter, ProbeWave, RandomProbe, RowAddress,
+    };
 
     #[derive(Debug)]
     struct MemLeaf {
@@ -129,5 +137,184 @@ mod tests {
         assert_eq!(strict_waves.len(), 1);
         assert_eq!(strict_waves[0].wave.len(), 100);
         assert!(strict_waves[0].node.0 < 4);
+    }
+
+    #[derive(Debug)]
+    struct InitialMaskOnlyDelete {
+        deleted: RowSet,
+        fetch_calls: Arc<AtomicUsize>,
+    }
+
+    impl DeleteSource for InitialMaskOnlyDelete {
+        fn initial_mask(&self) -> Option<&RowSet> {
+            Some(&self.deleted)
+        }
+
+        fn fetch_deleted(
+            &self,
+            _surviving: &RowSet,
+            _io: &mut IoCx<'_>,
+        ) -> BoxFuture<'_, VortexResult<RowSet>> {
+            self.fetch_calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                vortex_bail!("initial_mask DeleteSource must not call fetch_deleted")
+            })
+        }
+    }
+
+    #[derive(Debug)]
+    struct LazyDelete {
+        deleted: RowSet,
+        fetch_calls: Arc<AtomicUsize>,
+    }
+
+    impl DeleteSource for LazyDelete {
+        fn fetch_deleted(
+            &self,
+            surviving: &RowSet,
+            _io: &mut IoCx<'_>,
+        ) -> BoxFuture<'_, VortexResult<RowSet>> {
+            self.fetch_calls.fetch_add(1, Ordering::SeqCst);
+            let out = surviving.intersect(&self.deleted);
+            Box::pin(async move { Ok(out) })
+        }
+    }
+
+    #[derive(Debug)]
+    struct SingleColTable {
+        dtype: DType,
+        leaf: Arc<Plan>,
+    }
+
+    impl FieldTable for SingleColTable {
+        fn dtype(&self) -> &DType {
+            &self.dtype
+        }
+
+        fn fields(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+            if masks.is_empty() {
+                Ok(Vec::new())
+            } else {
+                Ok(vec![(0, Arc::clone(&self.leaf))])
+            }
+        }
+    }
+
+    #[test]
+    fn initial_mask_deletes_exclude_deleted_rows_and_compose_with_lazy_deletes() {
+        let prim_dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
+        // Two 4-row chunks (`0..4` -> [10, 20, 30, 40], `4..8` -> [50, 60, 70, 80]).
+        let c0 = Arc::new(Plan::Leaf(Arc::new(MemLeaf {
+            dtype: prim_dtype.clone(),
+            values: vec![10, 20, 30, 40],
+        })));
+        let c1 = Arc::new(Plan::Leaf(Arc::new(MemLeaf {
+            dtype: prim_dtype.clone(),
+            values: vec![50, 60, 70, 80],
+        })));
+        let concat = Arc::new(Plan::Concat {
+            children: vec![c0, c1],
+            row_count: 8,
+            dtype: prim_dtype.clone(),
+        });
+
+        // 1. Pure `initial_mask() -> Some(deleted_rows)`: delete row 1 (`20`) and row 6 (`70`).
+        let init_calls = Arc::new(AtomicUsize::new(0));
+        let deleted_plan = Arc::new(Plan::Deleted {
+            data: Arc::clone(&concat),
+            deletes: Arc::new(InitialMaskOnlyDelete {
+                deleted: RowSet::from_indices(vec![1, 6]),
+                fetch_calls: Arc::clone(&init_calls),
+            }),
+        });
+
+        let mut probe: RandomProbe = Probe::new(deleted_plan);
+        probe
+            .push_wave(ProbeWave::from_row_ids(vec![
+                RowAddress::new(0, 0), // live -> 10
+                RowAddress::new(0, 1), // deleted via initial_mask -> excluded!
+                RowAddress::new(0, 2), // live -> 30
+                RowAddress::new(0, 5), // live (chunk 1) -> 60
+                RowAddress::new(0, 6), // deleted via initial_mask (chunk 1) -> excluded!
+                RowAddress::new(0, 7), // live (chunk 1) -> 80
+            ]))
+            .expect("push_wave");
+        probe.finish();
+
+        let PointProbeProgress::Batch(res) = probe.step().expect("step") else {
+            panic!("expected Batch");
+        };
+        assert_eq!(init_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(res.request_indices, vec![0, 2, 3, 5]);
+        assert!(res.found.value(0));
+        assert!(!res.found.value(1));
+        assert!(res.found.value(2));
+        assert!(res.found.value(3));
+        assert!(!res.found.value(4));
+        assert!(res.found.value(5));
+
+        let mut ctx = ExecutionCtx::new(crate::scan::worker::WORKER_SESSION.clone());
+        let vals = res.batch.execute::<PrimitiveArray>(&mut ctx).expect("prim");
+        assert_eq!(vals.as_slice::<i64>(), &[10, 30, 60, 80]);
+
+        // 2. Mixed stack (`initial_mask` + lazy `fetch_deleted`) AND key-based `ProbeWave`:
+        let struct_leaf = Arc::new(Plan::Leaf(Arc::new(MemLeaf {
+            dtype: prim_dtype.clone(),
+            values: vec![100, 200, 300, 400],
+        })));
+        let struct_dtype = DType::Struct(
+            vortex_array::dtype::StructFields::new(FieldNames::from(["k"]), vec![prim_dtype]),
+            Nullability::NonNullable,
+        );
+        let base_struct = Arc::new(Plan::Struct {
+            fields: Arc::new(SingleColTable {
+                dtype: struct_dtype,
+                leaf: struct_leaf,
+            }),
+            row_count: 4,
+        });
+        let mixed_init_calls = Arc::new(AtomicUsize::new(0));
+        let lazy_calls = Arc::new(AtomicUsize::new(0));
+        let inner_del = Arc::new(Plan::Deleted {
+            data: base_struct,
+            deletes: Arc::new(InitialMaskOnlyDelete {
+                deleted: RowSet::from_indices(vec![1]), // deletes key 200 synchronously
+                fetch_calls: Arc::clone(&mixed_init_calls),
+            }),
+        });
+        let outer_del = Arc::new(Plan::Deleted {
+            data: inner_del,
+            deletes: Arc::new(LazyDelete {
+                deleted: RowSet::from_indices(vec![2]), // deletes key 300 lazily
+                fetch_calls: Arc::clone(&lazy_calls),
+            }),
+        });
+
+        let mut key_probe = Probe::new(outer_del).with_key_schema(KeySchema::single(FieldId(0)));
+        key_probe
+            .push_wave(ProbeWave::from_scalar_keys([
+                100_i64, 200_i64, 300_i64, 400_i64,
+            ]))
+            .expect("push key wave");
+        key_probe.finish();
+
+        let PointProbeProgress::Batch(kres) = key_probe.step().expect("key step") else {
+            panic!("expected key Batch");
+        };
+        assert_eq!(mixed_init_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(lazy_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(kres.request_indices, vec![0, 3]);
+        assert!(kres.found.value(0));
+        assert!(!kres.found.value(1));
+        assert!(!kres.found.value(2));
+        assert!(kres.found.value(3));
+
+        let st = kres.batch.execute::<StructArray>(&mut ctx).expect("struct");
+        let kcol = st
+            .unmasked_field(0)
+            .clone()
+            .execute::<PrimitiveArray>(&mut ctx)
+            .expect("kcol");
+        assert_eq!(kcol.as_slice::<i64>(), &[100, 400]);
     }
 }

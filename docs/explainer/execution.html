@@ -1,325 +1,133 @@
-<!DOCTYPE html>
-<html lang="en" data-theme="light">
+<!doctype html>
+<html lang="en">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Chapter 4: Frontiers, Work-Stealing &amp; Nested / Unnest Scans — Scandal</title>
-  <link rel="stylesheet" href="styles.css">
-  <style>
-    .topnav {
-      display: flex;
-      align-items: center;
-      gap: 0.3rem;
-      flex-wrap: wrap;
-    }
-    .topnav a {
-      font-size: 0.78rem;
-      color: var(--ink-muted);
-      text-decoration: none;
-      padding: 0.28rem 0.58rem;
-      border-radius: 999px;
-      transition: background 0.15s, color 0.15s;
-    }
-    .topnav a:hover {
-      background: var(--bg-subtle);
-      color: var(--ink);
-    }
-    .topnav a.active {
-      background: var(--accent-soft);
-      color: var(--accent);
-      font-weight: 700;
-    }
-    .theme-toggle {
-      font-family: var(--font-sans);
-      font-size: 0.78rem;
-      font-weight: 600;
-      padding: 0.34rem 0.72rem;
-      border-radius: 999px;
-      border: 1px solid var(--border-strong);
-      background: var(--bg-elevated);
-      color: var(--ink);
-      cursor: pointer;
-    }
-    .slider-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(225px, 1fr));
-      gap: 0.85rem;
-      width: 100%;
-    }
-    .slider-item {
-      background: var(--bg-subtle);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 0.55rem 0.75rem;
-      display: flex;
-      flex-direction: column;
-      gap: 0.3rem;
-    }
-    .slider-item-top {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      font-size: 0.76rem;
-    }
-    @media (max-width: 820px) {
-      .topnav { display: none; }
-    }
-  </style>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>Morsels, late materialization and nested columns · The Vortex Scan Engine</title>
+<link rel="icon" href="assets/favicon.svg">
+<link rel="stylesheet" href="styles.css">
+<style>
+#fig-morsel-sim rect[data-cell], #fig-lease-phases rect[data-cell], #fig-nested-read rect[data-cell] { fill: var(--sp-surface-raised); stroke: var(--sp-edge); stroke-width: 1; }
+#fig-nested-read rect[data-cell="absent"] { fill: none; stroke: var(--sp-ink-faint); stroke-dasharray: 3 3; }
+#fig-nested-read text[data-on="claim"] { fill: var(--sp-surface-raised); }
+#fig-nested-read .fig-readout { min-height: 4.5rem; }
+#fig-lease-phases .fig-legend, #fig-morsel-sim .fig-legend { min-height: 1.5rem; }
+</style>
 </head>
-<body>
-  <main>
-    <header class="hero">
-      <div class="eyebrow">Chapter 4 of 6 · Parallelism &amp; Nested Execution</div>
-      <h1>Frontiers, Scouts, Work-Stealing &amp; Nested / Unnest Scans</h1>
-      <p class="subtitle">
-        Why static 1-RowGroup-per-thread scheduling stalls on skewed real-world data, how lock-free Bisect-on-Steal balances workers without a central mutex, and what happens inside nested <code>List&lt;Struct&lt;…&gt;&gt;</code> and unnest scans so memory never blows up.
-      </p>
-    </header>
+<body data-chapter="execution">
+<a class="skip-link" href="#main">Skip to content</a>
+<div id="sp-topbar"></div>
+<main id="main" class="page">
+  <header class="chapter-head">
+    <p class="eyebrow">Chapter 3 · Execution</p>
+    <h1>Morsels, late materialization and nested columns</h1>
+    <p class="lede">Surviving row windows flow through a shared work-stealing frontier into per-thread workers. Each worker evaluates its most selective conjuncts first, pushes predicates into dictionaries and decodes projected or nested leaves only for surviving rows.</p>
+  </header>
 
-    <article class="prose">
-      <section class="chapter" style="margin-top: 0;">
-        <span class="section-num">4.1 · Part A — Frontiers, Pioneer Scouts &amp; Bisect-on-Steal</span>
-        <h2>Why Static Row Group Partitioning Leaves Cores Idle</h2>
-        <p>
-          In a straightforward Parquet reader, parallelizing across 16 CPU cores looks simple: divide a file’s Row Groups (or byte ranges) evenly across 16 partitions at plan creation time. On uniform synthetic tables, all 16 threads finish together.
-        </p>
-        <p>
-          Real production tables rarely cooperate:
-        </p>
-        <ul>
-          <li><strong>Pruning Skew:</strong> Zone maps or runtime join filters eliminate 15 of Thread 3’s Row Groups in microseconds, while Thread 0 lands on dense matching Row Groups full of Zstd-compressed UTF-8 strings.</li>
-          <li><strong>Unbounded Upfront Metadata I/O:</strong> Opening all 5,000 files of an Iceberg partition upfront stalls time-to-first-batch and spikes metadata memory—even when <code>LIMIT 100</code> only needs the first file.</li>
-          <li><strong>Ordered Sink Head-of-Line Blocking:</strong> When SQL requires deterministic row order, a single slow thread or a naive sequence gap from a pruned Row Group can stall downstream operators indefinitely.</li>
-        </ul>
+  <nav class="toc" aria-label="On this page"></nav>
 
-        <h3>The Three Pieces of Scandal’s Execution Engine</h3>
-        <p>
-          <code>scandal</code> replaces static partition assignment with three cooperating mechanisms shared across all worker threads:
-        </p>
-        <ol>
-          <li>
-            <strong>Bounded <code>Frontier</code> &amp; Pioneer Scouts:</strong> Unopened files and unexpanded metadata nodes sit as lightweight <code>Plan::Lazy</code> entries on a shared <code>Frontier</code>. A Pioneer worker scouts just enough metadata ahead—backed by a dedicated 2 MiB deadlock-free Pioneer reserve—to keep workers fed without opening thousands of files eagerly.
-          </li>
-          <li>
-            <strong>Lock-Free Bisect-on-Steal (<code>AtomicU64</code> <code>Cursor</code>):</strong> Once a file expands into fine-grained morsels, each contiguous run packs <code>(claimed_idx: u32, end_idx: u32)</code> into a single cache-line-aligned <code>AtomicU64</code>. Workers claim sequential morsels locally with zero lock contention; the instant an idle worker exhausts its slice, it steals <strong>exact half</strong> of the busiest donor’s remaining range (<code>try_split</code>) in one <code>AtomicU64</code> compare-and-swap—bounding steals to <em>O(log M)</em> with zero central queue mutexes.
-          </li>
-          <li>
-            <strong><code>OrderBuffer</code> + Immediate <code>SpanGuard</code> Release:</strong> In <code>OrderMode::RowOrdered</code>, out-of-order completed batches wait in a bounded <code>OrderBuffer</code>. Crucially, every morsel holds an RAII <code>SpanGuard</code>; the moment a zone is pruned in 0 I/O, its <code>SpanGuard</code> drops immediately, advancing the head-of-line sequence without waiting on phantom batches.
-          </li>
-        </ol>
+  <section class="prose">
+    <h2 id="morsels">Shared frontier and single-CAS cursor stealing</h2>
+    <p>Each <a class="term" data-term="worker" href="#morsels">worker</a> pops ready leases from the front of the shared <a class="term" data-term="frontier" href="#morsels">Frontier</a>, claims sequential <a class="term" data-term="morsel" href="#morsels">morsels</a> (<span class="num" data-num="vortex.morsel_rows">16,384</span> rows on local Vortex files) via an atomic <a class="term" data-term="cursor" href="#morsels">Cursor</a>, and rebalances skew via single-CAS <a class="term" data-term="work-stealing" href="#morsels">work stealing</a>.</p>
+  </section>
 
-        <div class="callout-fundamental">
-          <strong>Fundamental Pillar — Single-Engine Parallelism Across Host Partitions:</strong>
-          Whether embedded in DataFusion (16 <code>PartitionStream</code>s) or DuckDB, all host threads pull from <strong>one</strong> shared <code>Arc&lt;Scan&gt;</code> and its lock-free <code>Frontier</code>—eliminating tail stragglers automatically without shuffling batches between threads.
-        </div>
-      </section>
-    </article>
-
-    <!-- INTERACTIVE LAB A: FRONTIERS, SCOUTS & BISECT-ON-STEAL SIMULATOR -->
-    <div class="lab-card" id="lab-morsel-sim">
-      <div class="lab-header">
-        <div class="lab-title">
-          <span class="lab-tag">Simulator A</span>
-          <span>Pioneer Scout, Lock-Free <code>AtomicU64</code> Bisect-on-Steal &amp; <code>OrderBuffer</code></span>
-        </div>
-        <div style="font-size:0.78rem;color:var(--ink-muted);">
-          Watch idle workers halve straggler ranges via 1 CAS while pruned zones release <code>SpanGuard</code>s
-        </div>
-      </div>
-      <div class="lab-body">
-        <div class="controls-row">
-          <div class="control-group">
-            <button type="button" class="btn primary" id="sim-play">▶ Play</button>
-            <button type="button" class="btn" id="sim-step">Step →</button>
-            <button type="button" class="btn" id="sim-reset">↺ Reset</button>
-          </div>
-          <div class="control-group">
-            <span class="control-label">Workers:</span>
-            <button type="button" class="btn" id="sim-w-dec">−</button>
-            <code id="sim-w-count" style="min-width:24px;text-align:center;">4</code>
-            <button type="button" class="btn" id="sim-w-inc">+</button>
-          </div>
-          <div class="control-group">
-            <button type="button" class="btn warn-active" id="sim-straggler">🐢 Worker 0 Straggler (4× slower): ON</button>
-          </div>
-          <div class="control-group">
-            <span class="control-label">Sink Mode:</span>
-            <button type="button" class="btn" id="sim-ord-unord">Unordered</button>
-            <button type="button" class="btn primary" id="sim-ord-row">RowOrdered</button>
-          </div>
-        </div>
-
-        <div class="svg-stage" id="morsel-svg-wrap"></div>
-        <div class="metrics-grid" id="morsel-metrics"></div>
-        <div class="sim-log" id="morsel-log"></div>
+  <figure class="fig" id="fig-morsel-sim" data-fig="3.1" data-h="330" data-h-sm="420" data-illustrative>
+    <div class="fig-controls" role="group" aria-label="Morsel simulator controls">
+      <div class="seg" role="radiogroup" aria-label="Scheduling">
+        <button type="button" role="radio" aria-checked="true" data-value="frontier">Shared frontier</button>
+        <button type="button" role="radio" aria-checked="false" data-value="static">Static partitions</button>
       </div>
     </div>
+    <div class="fig-stage" role="group" aria-label="Four worker lanes over time; worker 0 runs three times slower"></div>
+    <div class="fig-readout" aria-live="polite"></div>
+    <figcaption><span class="fig-num">Figure 3.1</span>Fast workers bisect slow worker 0's remaining cursor range in one atomic compare-and-swap, eliminating static straggler tails. Schematic; not a measurement.</figcaption>
+  </figure>
 
-    <article class="prose">
-      <section class="chapter">
-        <span class="section-num">4.2 · Part B — Nested &amp; Unnest Scans</span>
-        <h2>What Happens Inside <code>List&lt;Struct&lt;…&gt;&gt;</code> and High-Fanout Vectors?</h2>
-        <p>
-          Flat scalar benchmarks hide one of the hardest parts of building a real scan engine: <strong>nested lists, wide shredded structs, and unnest queries</strong>. Think of continuous-profiling stack traces like PolarSignals (<code>List&lt;Struct&lt;func, file, line, inline_depth, …&gt;&gt;</code>), genomics variant arrays like StatPopGen (5,000 allele elements per parent row), or <code>FixedSizeList&lt;f32, 1536&gt;</code> vector embeddings filtered by scalar metadata.
-        </p>
-        <p>
-          Naive nested readers run straight into three compounding bottlenecks—and solving them cleanly in one shared engine is a huge win for every format and host:
-        </p>
-        <ol>
-          <li>
-            <strong>Child-Element Memory Explosion on High-Fanout Lists:</strong> A standard 65,536-row batch is tiny for scalar integers (512 KiB), but if each parent row holds a 5,000-element list of 8-byte values, materializing one 65,536-row morsel explodes to <strong>327 million child elements (2.62 GiB in a single batch!)</strong> before <code>UNNEST</code> even runs. <code>scandal</code>’s <code>ListPack</code> classifies fanout into <code>ListRegime::{Small, Large, Giant}</code> (<code>f &lt;= 8</code> vs <code>8 &lt; f &lt;= 10,000</code> ~512K-element parent morsels vs <code>f &gt; 10,000</code> single-row streaming) so child element batches stay strictly bounded inside L2/RAM budgets.
-          </li>
-          <li>
-            <strong>Filtering Parent Rows <em>Before</em> Fetching Child / Unnest Pages (Invariant <code>R5</code>):</strong> Every <code>Plan::Nested</code> (<code>NestedNode</code>) speaks strictly in parent row coordinates <code>0..N_parent</code>. Scalar filters on parent columns (e.g. <code>service = 'api' AND latency_ms &gt; 500</code>) narrow the parent <code>RowSet</code> first. Only then does <code>NestedNode</code> map those surviving parent rows through the list offsets into child element ranges <code>0..N_child</code>—skipping dead child list pages and dead 1,536-float embedding pages completely (<strong>5.24× faster</strong> on selective vector scans).
-          </li>
-          <li>
-            <strong>Sharing Decoded Dremel Shells Once Across 50 Struct Leaves (<code>ShreddedPack</code>):</strong> In Parquet, a nested <code>List&lt;Struct&lt;f1, f2, …, f50&gt;&gt;</code> duplicates repetition and definition levels inside all 50 leaf columns. Decoding Dremel list offsets and struct validity masks 50 times per morsel burns massive CPU. <code>scandal-parquet</code>’s <code>ShreddedPack</code> reconstructs the parent-to-child offset and validity shell <strong>once</strong> per morsel and memoizes it in worker-local <code>ColumnCache</code>—turning 49 of the 50 leaf decodes into O(1) cache hits!
-          </li>
-        </ol>
+  <section class="prose">
+    <p>When row order is requested, completed batches commit into a bounded <a class="term" data-term="order-buffer" href="#morsels">OrderBuffer</a> interval map so any worker can drain contiguous ready prefixes without head-of-line thread stalls.</p>
+  </section>
 
-        <div class="callout-fundamental">
-          <strong>Fundamental Pillar — Parent-Space Invariant (<code>0..N_parent</code>):</strong>
-          Because <code>NestedNode</code> never leaks child element coordinates above <code>Plan::Nested</code>, zone pruning, late materialization, Puffin delete vectors, and downstream host <code>UNNEST</code> operators compose identically whether a column is a flat <code>Int64</code>, a 16-level nullable Parquet Dremel struct, or a Vortex <code>ListView</code>.
-        </div>
-      </section>
-    </article>
+  <aside class="in-code">
+    <header><span class="crate">vortex-scan</span><code class="path">crates/scandal/src/scan/frontier.rs</code><code class="sym">struct ConcatRun</code><span class="loc">41–47 @ a98c05b</span></header>
+    <pre><code>pub struct ConcatRun {
+    pub cursor: Cursor,
+    pub children: Arc&lt;[Arc&lt;Plan&gt;]&gt;,
+    pub row_offsets: Arc&lt;[u64]&gt;,
+    pub owned: AtomicBool,
+    pub(crate) satisfaction: SatisfactionVec,
+}</code></pre>
+  </aside>
 
-    <!-- INTERACTIVE LAB B: NESTED & UNNEST FANOUT + DREMEL SHELL-SHARING LAB -->
-    <div class="lab-card" id="lab-nested-unnest">
-      <div class="lab-header">
-        <div class="lab-title">
-          <span class="lab-tag">Interactive Lab B</span>
-          <span>Nested &amp; Unnest Fanout, Parent-First Pruning &amp; <code>ShreddedPack</code> Cache</span>
-        </div>
-        <div style="font-size:0.78rem;color:var(--ink-muted);">
-          Explore how fanout, parent selectivity, and struct width shape memory, I/O, and Dremel CPU
-        </div>
-      </div>
-      <div class="lab-body">
-        <div class="controls-row">
-          <div class="control-group">
-            <span class="control-label">Workload Preset:</span>
-            <button type="button" class="chip active" data-preset="polarsignals">PolarSignals Stacks (64×, 16 leaves)</button>
-            <button type="button" class="chip" data-preset="statpopgen">StatPopGen Genomics (5,000×, 4 leaves)</button>
-            <button type="button" class="chip" data-preset="vectors">Embeddings FSL&lt;f32, 1536&gt; (1% filter)</button>
-          </div>
-        </div>
+  <section class="prose">
+    <h2 id="late">Late materialization, EWMA ordering and dictionaries</h2>
+    <p>Inside each <a class="term" data-term="lease-phase" href="#late">LeasePhase</a>, <a class="term" data-term="late-materialization" href="#late">late materialization</a> narrows a <a class="term" data-term="selection-mask" href="#late">selection mask</a> one conjunct at a time before touching payload columns.</p>
+  </section>
 
-        <div class="controls-row" style="border-bottom:1px solid var(--border);">
-          <div class="slider-grid">
-            <div class="slider-item">
-              <div class="slider-item-top">
-                <span class="control-label">Avg List / Vector Fanout</span>
-                <code id="nu-fanout-lbl">64 elems/row</code>
-              </div>
-              <input type="range" id="nu-fanout-slider" min="0" max="1000" value="488">
-            </div>
-            <div class="slider-item">
-              <div class="slider-item-top">
-                <span class="control-label">Parent Filter Selectivity</span>
-                <code id="nu-sel-lbl">5.0%</code>
-              </div>
-              <input type="range" id="nu-sel-slider" min="0" max="1000" value="567">
-            </div>
-            <div class="slider-item">
-              <div class="slider-item-top">
-                <span class="control-label">Projected Struct Leaves</span>
-                <code id="nu-leaves-lbl">16 leaves</code>
-              </div>
-              <input type="range" id="nu-leaves-slider" min="1" max="50" value="16">
-            </div>
-          </div>
-        </div>
+  <figure class="fig" id="fig-lease-phases" data-fig="3.2" data-h="330" data-h-sm="470">
+    <div class="fig-controls" role="group" aria-label="Lease phase stepper"></div>
+    <div class="fig-stage" role="group" aria-label="Q6 rows alive after each lease phase"></div>
+    <div class="fig-readout" aria-live="polite"></div>
+    <figcaption><span class="fig-num">Figure 3.2</span>Stepping Q6 across <span class="num" data-num="q6.rows_kept">1,146,880</span> kept rows narrows survivors to <span class="num" data-num="q6.rows_date">911,000</span> after ship date and <span class="num" data-num="q6.rows_out">114,000</span> (<span class="num" data-num="q6.rows_out_pct">1.9%</span>) before projecting <code>l_extendedprice</code>.</figcaption>
+  </figure>
 
-        <div class="svg-stage" id="nu-svg-wrap"></div>
-        <div class="metrics-grid" id="nu-metrics"></div>
-        <div class="status-banner ok" id="nu-banner"></div>
+  <section class="prose">
+    <p><a class="term" data-term="conjunct-ordering" href="#late">ConjunctEwmaTable</a> ranks unproved conjuncts by observed cost per row eliminated. <a class="term" data-term="dict-pushdown" href="#late">Dictionary pushdown</a> tests Q6's <span class="num" data-num="q6.disc_distinct">11</span> distinct <code>l_discount</code> values (<span class="num" data-num="q6.disc_values">3 of 11</span> match) before reading codes.</p>
+    <p><a class="term" data-term="column-cache" href="#late">ColumnCache</a> reuses decoded filter arrays when projected, and <a class="term" data-term="flight" href="#late">flight</a> deduplication shares dictionary reads across workers. Hoisting Vortex session setup once per scan cut CPU overhead from <span class="num" data-num="session.cpu_pct">74%</span> (<span class="num" data-num="session.before_ms">15.48</span> ms to <span class="num" data-num="session.after_ms">1.37</span> ms).</p>
+  </section>
+
+  <div class="tbl-scroll">
+    <table class="tbl stack">
+      <thead>
+        <tr><th>Mechanism</th><th>Key type</th><th>Work avoided</th></tr>
+      </thead>
+      <tbody>
+        <tr><td data-th="Mechanism">Adaptive filter order</td><td data-th="Key type"><code>ConjunctEwmaTable</code></td><td data-th="Work avoided">Runs cheapest high-rejection filter first</td></tr>
+        <tr><td data-th="Mechanism">Values-first dictionary</td><td data-th="Key type"><code>Plan::Dict</code></td><td data-th="Work avoided">Skips code I/O when 0 values match</td></tr>
+        <tr><td data-th="Mechanism">Slot reuse cache</td><td data-th="Key type"><code>ColumnCache</code></td><td data-th="Work avoided">Zero double-decode on projected filters</td></tr>
+        <tr><td data-th="Mechanism">Shared segment flight</td><td data-th="Key type"><code>DemandEntry</code></td><td data-th="Work avoided">Deduplicates concurrent dictionary reads</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <section class="prose">
+    <h2 id="nested">Nested lists, structs and shredded Variant</h2>
+    <p>Nested columns stay strictly in parent row coordinates: Vortex slices child elements from bounding <a class="term" data-term="offsets" href="#nested">offsets</a>, while Parquet's <code>ShreddedPack</code> walks Dremel <a class="term" data-term="rep-def-levels" href="#nested">repetition and definition levels</a> once per struct shell.</p>
+  </section>
+
+  <figure class="fig" id="fig-nested-read" data-fig="3.3" data-h="290" data-h-sm="330" data-illustrative>
+    <div class="fig-controls" role="group" aria-label="Nested read controls">
+      <div class="seg" role="radiogroup" aria-label="Format">
+        <button type="button" role="radio" aria-checked="true" data-value="vortex">Vortex offsets</button>
+        <button type="button" role="radio" aria-checked="false" data-value="parquet">Parquet levels</button>
       </div>
     </div>
+    <div class="fig-stage" role="group" aria-label="A List of List of Int64 column, rows 0 and 2 kept"></div>
+    <div class="fig-readout" aria-live="polite"></div>
+    <figcaption><span class="fig-num">Figure 3.3</span>For <code>List&lt;List&lt;Int64&gt;&gt;</code> with parent rows 0 and 2 surviving, Vortex slices child ranges from offsets while Parquet skips unselected pages via <code>OffsetIndex</code> and shares decoded level shells. Schematic; not a measurement.</figcaption>
+  </figure>
 
-    <article class="prose">
-      <section class="chapter">
-        <span class="section-num">4.3 · Step-by-Step: How Nested Lists Are Actually Read</span>
-        <h2>Inside <code>NestedNode::execute</code>: Offset-Tree Chaining vs. Zero-Arrow Dremel</h2>
-        <p>
-          How does a scan engine physically turn a filtered parent <code>RowSet</code> like <code>{0, 2}</code> into nested <code>List&lt;List&lt;Int64&gt;&gt;</code> or <code>List&lt;Struct&lt;List&lt;Int64&gt;&gt;&gt;</code> batches without reading dead elements or blowing through memory? Columnar formats store nested lists in two fundamentally different ways—and <code>Plan::Nested</code> (<code>NestedNode</code>) drives each format along its optimal mechanical path while keeping parent coordinates <code>0..N_parent</code> intact:
-        </p>
-        <ul>
-          <li>
-            <strong>Vortex Offset-Tree Chaining (<code>ListPack</code>):</strong> Every nesting level stores explicit columnar <code>offsets</code> and <code>validity</code> buffers separate from child values. <code>ListPack</code> walks top-down one level at a time (<code>FetchingOffsets</code>): read Level-1 outer offsets for surviving parents <code>{0, 2}</code>, project them to Level-1 child range <code>[0..4)</code>, and <strong>immediately drop the Level-1 offsets <code>SegmentBudget</code> permit (Gate <code>S4</code>)</strong> before fetching Level-2 inner offsets or leaf payloads—so multi-level offset buffers and leaf buffers never pile up simultaneously in RAM.
-          </li>
-          <li>
-            <strong>Parquet Zero-Arrow Dremel (<code>ShreddedPack</code>):</strong> Parquet embeds Hybrid-RLE <code>rep_levels</code> and <code>def_levels</code> inside every leaf column’s data pages alongside compressed values. <code>ShreddedPack</code> first consults the Parquet <code>OffsetIndex</code> (whose <code>first_row_index</code> is recorded in top-level parent rows!) to skip pages covering only filtered-out parents with <strong>0 I/O and 0 Zstd decompression</strong>. On surviving pages, it walks RLE <code>rep</code>/<code>def</code> levels <strong>once</strong> to classify <code>NULL</code> lists, empty <code>[]</code> lists, and <code>selected_present_runs</code>, memoizes the resulting <code>(outer_shell, inner_shell)</code> in worker-local <code>ColumnCache</code> across sibling struct fields, gathers only surviving leaf values (<code>slice_present_direct</code> / <code>scatter_present_array</code>), and reconstructs <code>PrimitiveArray → inner ListArray → StructArray → outer ListArray</code> bottom-up with zero Arrow intermediates.
-          </li>
-        </ul>
-      </section>
-    </article>
+  <section class="prose">
+    <p>On a <span class="num" data-num="variant.leaves">38</span>-leaf shredded Parquet <code>Variant</code> table, <code>FieldMask</code> prunes unreferenced typed leaves at zero I/O, cutting S3 requests from <span class="num" data-num="variant.s3_gets_base">393</span> GETs in <span data-label="parquet-rs">parquet-rs</span> down to <span class="num" data-num="variant.s3_gets">2</span> GETs.</p>
+  </section>
 
-    <!-- INTERACTIVE LAB C: STEP-BY-STEP NESTED LIST READ WALKTHROUGH -->
-    <div class="lab-card" id="lab-nested-read">
-      <div class="lab-header">
-        <div class="lab-title">
-          <span class="lab-tag">Simulator C</span>
-          <span>Step-by-Step Nested List Read: 4 Parent Rows, Filter Keeps <code>{0, 2}</code></span>
-        </div>
-        <div style="font-size:0.78rem;color:var(--ink-muted);">
-          Step through Vortex offset-permit chaining vs. Parquet <code>OffsetIndex</code> + <code>DremelShell</code> assembly
-        </div>
-      </div>
-      <div class="lab-body">
-        <div class="controls-row">
-          <div class="control-group">
-            <span class="control-label">Format Mechanics:</span>
-            <button type="button" class="btn primary" id="nr-mode-vortex">Vortex: Offset-Tree Chaining (List&lt;List&lt;Int64&gt;&gt;)</button>
-            <button type="button" class="btn" id="nr-mode-parquet">Parquet: Zero-Arrow Dremel (List&lt;Struct&lt;List&lt;Int64&gt;&gt;&gt;)</button>
-          </div>
-          <div class="control-group">
-            <button type="button" class="btn" id="nr-play">▶ Play</button>
-            <button type="button" class="btn" id="nr-next">Step →</button>
-            <button type="button" class="btn" id="nr-reset">↺ Reset</button>
-          </div>
-        </div>
+  <aside class="thread" data-stage="4">
+    <p class="eyebrow">Q6 Thread · Stage 4</p>
+    <div class="thread-table"></div>
+  </aside>
+</main>
+<div id="sp-chapter-foot"></div>
 
-        <div class="controls-row" style="border-bottom:1px solid var(--border);">
-          <div class="control-group">
-            <span class="control-label">Execution Phase:</span>
-            <button type="button" class="chip active" data-nr-step="1" id="nr-step-1">Step 1</button>
-            <button type="button" class="chip" data-nr-step="2" id="nr-step-2">Step 2</button>
-            <button type="button" class="chip" data-nr-step="3" id="nr-step-3">Step 3</button>
-            <button type="button" class="chip" data-nr-step="4" id="nr-step-4">Step 4</button>
-          </div>
-        </div>
-
-        <div class="svg-stage" id="nr-svg-wrap"></div>
-        <div class="metrics-grid" id="nr-metrics"></div>
-        <div class="status-banner ok" id="nr-banner"></div>
-      </div>
-    </div>
-
-    <article class="prose">
-      <section class="chapter">
-        <div class="callout-note">
-          <strong>Fast Path Note — RLE-Direct <code>rep_levels → offsets</code> for 1-Level Lists (<code>fast_list.rs</code>):</strong>
-          When <code>max_rep_level == 1</code> (1-level <code>List&lt;T&gt;</code> such as genomics alleles or tag arrays), <code>scandal-parquet</code> bypasses general Dremel tree building altogether. <code>fast_list.rs</code> scans 1-bit Hybrid-RLE runs directly into Vortex <code>offsets</code> without ever allocating a <code>Vec&lt;u16&gt;</code> level buffer—an RLE run of 3,992 ones advances <code>cur_offset += 3,992</code> in a single instruction while bit-packed bytes locate <code>rep == 0</code> parent boundaries via <code>(!byte).trailing_zeros()</code>—and unpacks dictionary codes via register LUTs, delivering <strong>37.8× over <code>parquet-rs</code> on StatPopGen</strong> and <strong>4.18× on PolarSignals</strong>.
-        </div>
-        <div class="callout-note" style="margin-top: 1rem;">
-          <strong>Design Note — Zero-Offset-I/O Arithmetic on Non-Null <code>FixedSizeList&lt;T, D&gt;</code>:</strong>
-          For fixed-dimension vector columns like <code>FixedSizeList&lt;f32, 1536&gt;</code> when the parent validity bitmap has zero nulls on surviving runs, child offsets are pure arithmetic (<code>child_range = (row_start * 1536)..(row_end * 1536)</code>). Both <code>scandal-vortex</code> and <code>scandal-parquet</code> skip offset-buffer construction altogether and translate sparse parent <code>RowSet</code>s directly into byte-range reads over matching vector pages—verified in Gate <code>S5</code> at <strong>5.24× faster</strong> than eager vector decoding.
-        </div>
-      </section>
-    </article>
-    <section class="callout-note">
-      <strong>Further Reading &amp; Related Work:</strong>
-      Leis, Boncz, Kemper &amp; Neumann (SIGMOD 2014, <em>Morsel-Driven Parallelism</em>) ·
-      Melnik et al. (VLDB 2010, <em>Dremel: Interactive Analysis of Web-Scale Datasets</em>).
-    </section>
-  </main>
-
-  <script src="data.js"></script>
-  <script src="shell.js"></script>
-  <script>
-    window.SCANDAL_SHELL.init(4);
-  </script>
-  <script src="execution.js"></script>
+<script src="data.js"></script>
+<script src="glossary.js"></script>
+<script src="glossary/why.js"></script>
+<script src="glossary/plan.js"></script>
+<script src="glossary/execution.js"></script>
+<script src="glossary/io.js"></script>
+<script src="glossary/patterns.js"></script>
+<script src="glossary/evidence.js"></script>
+<script src="shell.js"></script>
+<script src="fig.js"></script>
+<script src="figs/execution.js"></script>
 </body>
 </html>

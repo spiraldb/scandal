@@ -1,390 +1,109 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Chapter 1 · What Is a Scan Engine? — Scandal Architecture</title>
-  <link rel="stylesheet" href="styles.css" />
-  <style>
-    .topnav {
-      display: flex;
-      align-items: center;
-      gap: 0.3rem;
-      flex-wrap: wrap;
-    }
-    .topnav a {
-      font-size: 0.77rem;
-      color: var(--ink-muted);
-      text-decoration: none;
-      padding: 0.28rem 0.56rem;
-      border-radius: 999px;
-      transition: background 0.15s, color 0.15s;
-    }
-    .topnav a:hover {
-      background: var(--bg-subtle);
-      color: var(--ink);
-    }
-    .topnav a.active {
-      background: var(--accent-soft);
-      color: var(--accent);
-      font-weight: 700;
-    }
-    .theme-toggle {
-      font-family: var(--font-sans);
-      font-size: 0.78rem;
-      font-weight: 600;
-      padding: 0.34rem 0.72rem;
-      border-radius: 999px;
-      border: 1px solid var(--border-strong);
-      background: var(--bg-elevated);
-      color: var(--ink);
-      cursor: pointer;
-    }
-    .theme-toggle:hover {
-      border-color: var(--accent);
-    }
-    .boundary-grid {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 1rem;
-      margin: 1.5rem 0;
-      font-family: var(--font-sans);
-    }
-    .boundary-card {
-      background: var(--bg-elevated);
-      border: 1px solid var(--border-strong);
-      border-radius: 12px;
-      padding: 1.1rem 1.2rem;
-      box-shadow: var(--shadow);
-    }
-    .boundary-card h3 {
-      margin: 0 0 0.65rem;
-      font-size: 0.96rem;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 0.5rem;
-    }
-    .boundary-list {
-      margin: 0;
-      padding-left: 1.15rem;
-      font-size: 0.85rem;
-      line-height: 1.62;
-      color: var(--ink);
-    }
-    .boundary-list li {
-      margin-bottom: 0.32rem;
-    }
-    .roadmap-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
-      gap: 0.85rem;
-      margin: 1.5rem 0 0.5rem;
-      font-family: var(--font-sans);
-    }
-    .roadmap-card {
-      display: flex;
-      flex-direction: column;
-      justify-content: space-between;
-      background: var(--bg-elevated);
-      border: 1px solid var(--border);
-      border-radius: 11px;
-      padding: 0.95rem 1.05rem;
-      text-decoration: none;
-      color: var(--ink);
-      box-shadow: var(--shadow);
-      transition: border-color 0.15s, transform 0.15s;
-    }
-    .roadmap-card:hover {
-      border-color: var(--accent);
-      transform: translateY(-2px);
-    }
-    .roadmap-card .ch-tag {
-      font-family: var(--font-mono);
-      font-size: 0.7rem;
-      font-weight: 700;
-      text-transform: uppercase;
-      letter-spacing: 0.06em;
-      color: var(--accent);
-      margin-bottom: 0.3rem;
-    }
-    .roadmap-card h4 {
-      margin: 0 0 0.4rem;
-      font-size: 0.93rem;
-      line-height: 1.35;
-    }
-    .roadmap-card p {
-      margin: 0;
-      font-size: 0.79rem;
-      line-height: 1.48;
-      color: var(--ink-muted);
-    }
-    .pattern-spec-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-      gap: 0.75rem;
-      margin-top: 0.95rem;
-    }
-    .pattern-spec-box {
-      background: var(--bg-subtle);
-      border: 1px solid var(--border);
-      border-radius: 9px;
-      padding: 0.75rem 0.88rem;
-      font-size: 0.82rem;
-      line-height: 1.48;
-    }
-    .pattern-spec-box .spec-k {
-      font-family: var(--font-mono);
-      font-size: 0.69rem;
-      font-weight: 700;
-      text-transform: uppercase;
-      letter-spacing: 0.05em;
-      color: var(--accent);
-      display: block;
-      margin-bottom: 0.25rem;
-    }
-    @media (max-width: 760px) {
-      .topnav { display: none; }
-      .boundary-grid { grid-template-columns: 1fr; }
-    }
-  </style>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>A scan engine is a layer · The Vortex Scan Engine</title>
+<link rel="icon" href="assets/favicon.svg">
+<link rel="stylesheet" href="styles.css">
 </head>
-<body>
-  <main>
-    <header class="hero">
-      <div class="eyebrow">Chapter 1 of 6 · Architectural Overview</div>
-      <h1>What Is a Scan Engine?</h1>
-      <p class="subtitle">
-        If you have worked with Parquet Row Groups in Apache DataFusion or DuckDB, you already know that reading bytes off disk is the easy part. Everything around it—S3 range coalescing, memory-bounded prefetch, zone &amp; dictionary pruning, nested unnesting, and straggler-free work-stealing—is an entire engine of its own.
-      </p>
-      <div class="hero-stats">
-        <div class="stat-pill">
-          <span class="num">M × N → M + N</span>
-          <span class="lbl">4 columnar/lakehouse formats + 3 host engine families over 1 shared core</span>
-        </div>
-        <div class="stat-pill">
-          <span class="num">0.94 s</span>
-          <span class="lbl">Slim sans-IO <code>scandal</code> core check time (zero format or Arrow deps)</span>
-        </div>
-        <div class="stat-pill">
-          <span class="num">17 / 17</span>
-          <span class="lbl">DataFusion 56 Cloud S3 SQL wins (up to 386× fewer S3 GETs)</span>
-        </div>
-        <div class="stat-pill">
-          <span class="num">Scan · Probe · Merge</span>
-          <span class="lbl">Three physical storage access patterns sharing ~85% of the core</span>
-        </div>
-      </div>
+<body data-chapter="index">
+<a class="skip-link" href="#main">Skip to content</a>
+<div id="sp-topbar"></div>
+<main id="main" class="page">
+  <div class="hero" data-dot-field-host>
+    <div class="hero-field" aria-hidden="true"><canvas></canvas></div>
+    <header class="chapter-head">
+      <p class="eyebrow">The Vortex Scan Engine</p>
+      <h1>A scan engine is a layer</h1>
+      <p class="lede">Query engines and storage formats meet at a deep boundary: statistics pruning, byte coalescing, runtime join filters, sorted probes, merges and deletes all depend on physical layout. <code>vortex-scan</code> owns that planning once across Vortex, Parquet and Iceberg.</p>
     </header>
+  </div>
 
-    <article class="prose">
-      <section class="chapter" style="margin-top: 0;">
-        <span class="section-num">1.1 · Starting From Familiar Ground</span>
-        <h2>Everything Hidden Inside “Just Read a Parquet File”</h2>
-        <p>
-          Picture a familiar query in DataFusion or DuckDB: scanning a 100-column Parquet table on S3 with a selective <code>WHERE</code> clause, a <code>HashJoin</code> against a dimension table, and a 5-column projection. On paper, a format reader just parses the footer, decompresses pages, and yields batches.
-        </p>
-        <p>
-          In practice, turning that file into fast, predictable query execution requires solving six coupled systems problems at the same time:
-        </p>
-        <ol style="padding-left: 1.25rem; margin: 0 0 1.25rem;">
-          <li><strong>Two-phase metadata &amp; range coalescing:</strong> Fetching only the <code>ColumnIndex</code> / Bloom bytes you need, bridging small S3 byte gaps into 1 MiB waves while skipping unprojected 20 MiB columns.</li>
-          <li><strong>Deadlock-free memory budgets:</strong> Capping in-flight compressed segments under a strict byte ceiling without starving or deadlocking a worker mid-row-group across 50 projected columns.</li>
-          <li><strong>Layered pruning &amp; late materialization:</strong> Combining Row Group min/max, Bloom filters, page indexes, dictionary-value pushdown, and mid-scan <code>HashJoin</code> bounds so payload pages are never even fetched for filtered-out rows.</li>
-          <li><strong>Adaptive filter ordering:</strong> Evaluating cheap, selective predicates before expensive <code>LIKE '%...%'</code> regexes based on live runtime selectivity.</li>
-          <li><strong>Nested &amp; unnest execution:</strong> Filtering parent rows <em>before</em> decoding high-fanout <code>List&lt;Struct&gt;</code> children or 1,536-dim embeddings, and sharing Dremel repetition/definition state across sibling leaves.</li>
-          <li><strong>Fine-grained work-stealing &amp; ordering:</strong> Splitting work dynamically when one worker hits a slow S3 read or dense Row Group, while still honoring <code>ORDER BY</code> or early <code>LIMIT 100</code> cancellation.</li>
-        </ol>
+  <aside class="note">
+    <p><code>vortex-scan</code> is developed in the <code>scandal</code> workspace and is being upstreamed into Vortex. Code citations reference commit <code>a98c05b</code>; the <a href="#crate-map">crate map</a> shows each crate's upstream home.</p>
+  </aside>
 
-        <div class="callout-fundamental">
-          <strong>Fundamental Pillar — Engineering Economics ($M \times N \to M + N$):</strong>
-          Getting all six mechanisms right simultaneously takes tens of thousands of lines of subtle systems work. Existing format readers aren’t careless—repeating that full investment across every pair of $M$ query engines (DataFusion, DuckDB, Velox, PostgreSQL) and $N$ formats (Vortex, Parquet, Iceberg, ORC) simply isn’t worth doing. Factoring that shared machinery into a dedicated, sans-IO <strong>scan engine</strong> means every format and every host engine inherits the whole stack at once.
-        </div>
-      </section>
-    </article>
+  <nav class="toc" aria-label="On this page"></nav>
 
-    <!-- Interactive Lab 1: M x N vs M + N Explorer -->
-    <div class="lab-card" id="ch1-mxn-lab">
-      <div class="lab-header">
-        <div class="lab-title">
-          <span class="lab-tag">Interactive Diagram</span>
-          <span>Engineering Economics: <code>M × N</code> (12 Stacks) vs. <code>M + N</code> + Storage-Aware Sans-IO</span>
-        </div>
-        <div class="control-group" id="ch1-topo-toggle">
-          <button type="button" class="btn" data-topo="mxn">Status Quo: M × N (12 Stacks)</button>
-          <button type="button" class="btn primary" data-topo="mpn">Scandal: M + N + Storage Physics</button>
-        </div>
-      </div>
-      <div class="lab-body">
-        <div class="controls-row">
-          <div class="control-group" id="ch1-storage-chips">
-            <span class="control-label">Storage:</span>
-          </div>
-          <div class="control-group" id="ch1-format-chips">
-            <span class="control-label">Format Crate:</span>
-          </div>
-          <div class="control-group" id="ch1-host-chips">
-            <span class="control-label">Host Engine:</span>
-          </div>
-        </div>
+  <section class="prose">
+    <h2 id="one-query">One query: 45 coalesced GETs or 1</h2>
+  </section>
 
-        <div class="svg-stage" id="ch1-mxn-svg"></div>
+  <figure class="fig" id="fig-q6-timeline" data-fig="0.1" data-h="200" data-h-sm="230">
+    <div class="fig-stage" role="group" aria-label="Requests per reader for TPC-H Q6 on one time axis"></div>
+    <div class="fig-readout" aria-live="polite"></div>
+    <figcaption><span class="fig-num">Figure 0.1</span>TPC-H Q6 on the same Parquet file issues <span class="num" data-num="q6.s3.gets_baseline">45</span> coalesced GETs through <span data-label="df-parquet">DataFusion's built-in Parquet scan</span> (<span class="num" data-num="q6.s3.baseline_ms">1,322.49</span> ms) and <span class="num" data-num="q6.s3.gets_scandal">1</span> GET through <span data-label="scandal-df-pq">vortex-scan (Parquet files) on DataFusion</span> (<span class="num" data-num="q6.s3.pq_ms">110.24</span> ms, <span class="num" data-num="q6.s3.speedup">12.0×</span> faster).</figcaption>
+  </figure>
 
-        <div class="metrics-grid" id="ch1-mxn-metrics"></div>
+  <section class="prose">
+    <p>TPC-H Q6 filters three columns and projects two across <span class="num" data-num="q6.rows">6,000,008</span> rows of <code>lineitem</code>. On simulated S3 (<span class="num" data-num="s3.ttfb_ms">50</span> ms first-byte latency, 1 MiB <code>object_store</code> range coalescing), <a class="term" data-term="scan-engine" href="why.html#mxn">vortex-scan</a> collapses <span class="num" data-num="q6.s3.gets_baseline">45</span> coalesced GETs into <span class="num" data-num="q6.s3.gets_scandal">1</span> <a class="term" data-term="get" href="why.html#anatomy">GET</a>.</p>
+    <p>Across all <span class="num" data-num="tpch.s3.wins">22/22</span> S3 TPC-H queries, <span data-label="scandal-df-vx" data-form="short">vortex-scan · Vortex</span> finishes in <span class="num" data-num="tpch.s3.scandal_vx.total_s">6.73</span> s (<span class="num" data-num="tpch.s3.scandal_vx.gets">211</span> vs <span class="num" data-num="tpch.s3.df_parquet.gets">2,005</span> GETs, <span class="num" data-num="tpch.s3.gets_ratio_vs_df_parquet">9.50×</span> fewer), beating <span data-label="df-parquet" data-form="short">DataFusion Parquet</span> by <span class="num" data-num="tpch.s3.total_ratio.vx_vs_df_parquet">5.54×</span> and <span data-label="vortex-datafusion" data-form="short">vortex-datafusion today</span> by <span class="num" data-num="tpch.s3.total_ratio.vx_vs_vortex_df">3.56×</span>. Local <a class="term" data-term="nvme" href="evidence.html#method">NVMe</a> geomeans reach <span class="num" data-num="tpch.nvme.v3_vx_geomean_ms">11.64</span> ms and <span class="num" data-num="tpch.nvme.v3_pq_geomean_ms">18.18</span> ms (<a href="evidence.html#tpch">Chapter 6</a>).</p>
+  </section>
 
-        <div class="mxn-grid">
-          <div class="detail-panel" id="ch1-format-detail"></div>
-          <div class="detail-panel" id="ch1-host-detail"></div>
-        </div>
-      </div>
-    </div>
+  <section class="prose">
+    <h2 id="operators">What moves into the scan engine</h2>
+    <p>Every operator that touches zone metadata, compressed encodings or byte layout belongs inside the scan engine rather than duplicated per format reader.</p>
+  </section>
 
-    <article class="prose">
-      <section class="chapter">
-        <span class="section-num">1.2 · Clean Architectural Boundaries</span>
-        <h2>Where the Scan Engine Stops and the Query Engine Begins</h2>
-        <p>
-          A scan engine is <strong>not</strong> a miniature SQL engine. If it tried to own thread pools, Tokio runtimes, hash tables, or shuffle exchanges, embedding it inside DuckDB or PostgreSQL would immediately clash with the host’s scheduler and memory manager.
-        </p>
+  <div class="tbl-scroll tbl-wide">
+    <table class="tbl stack">
+      <thead>
+        <tr><th>Operator</th><th>Traditional reader</th><th>vortex-scan</th><th>Chapter</th></tr>
+      </thead>
+      <tbody>
+        <tr><td data-th="Operator">Projection &amp; nested pruning</td><td data-th="Traditional reader">Whole-struct or per-column readers</td><td data-th="vortex-scan"><code>FieldMask</code> dense slots, 0-I/O leaf skip</td><td data-th="Chapter"><a href="plan.html#plan-ir">Chapter 2</a></td></tr>
+        <tr><td data-th="Operator">Zone &amp; Bloom pruning</td><td data-th="Traditional reader">Per-format ad hoc min/max</td><td data-th="vortex-scan"><code>EvidenceSource</code> falsify, satisfy, ROI gate</td><td data-th="Chapter"><a href="plan.html#pruning">Chapter 2</a></td></tr>
+        <tr><td data-th="Operator">Runtime join &amp; TopK filters</td><td data-th="Traditional reader">Post-scan filter or custom hook</td><td data-th="vortex-scan">Lock-free monotonic <code>DynamicFilter</code></td><td data-th="Chapter"><a href="plan.html#runtime">Chapter 2</a></td></tr>
+        <tr><td data-th="Operator">Zero-I/O aggregates</td><td data-th="Traditional reader">Full column decode above scan</td><td data-th="vortex-scan"><code>Emit::Aggregate</code> over exact zone stats</td><td data-th="Chapter"><a href="plan.html#aggregates">Chapter 2</a></td></tr>
+        <tr><td data-th="Operator">Late materialization</td><td data-th="Traditional reader">Fixed filter order, eager decode</td><td data-th="vortex-scan">EWMA conjunct order + <code>Plan::Dict</code></td><td data-th="Chapter"><a href="execution.html#late">Chapter 3</a></td></tr>
+        <tr><td data-th="Operator">I/O &amp; memory budget</td><td data-th="Traditional reader">Uncoalesced async stream reads</td><td data-th="vortex-scan">Sans-IO coalescer + split Host/VRAM budget</td><td data-th="Chapter"><a href="io.html#coalesce">Chapter 4</a></td></tr>
+        <tr><td data-th="Operator">Probes, merges &amp; deletes</td><td data-th="Traditional reader">Engine-side hash join or full sort</td><td data-th="vortex-scan"><code>Probe</code>, <code>SortedProbe</code>, <code>Merge</code>, <code>Deleted</code></td><td data-th="Chapter"><a href="patterns.html#overview">Chapter 5</a></td></tr>
+      </tbody>
+    </table>
+  </div>
 
-        <div class="boundary-grid">
-          <div class="boundary-card">
-            <h3>
-              <span>Host Query Engine Owns</span>
-              <span class="lab-tag" style="background: var(--amber-soft); color: var(--amber);">DataFusion · DuckDB · Postgres</span>
-            </h3>
-            <ul class="boundary-list">
-              <li>SQL parsing, catalog resolution, and join-order optimization</li>
-              <li>HashJoin build tables, hash/sort group-by operators, and shuffles</li>
-              <li>Worker threads, async runtimes, and actual OS/network I/O dispatch</li>
-              <li>Publishing new <code>DynamicFilter</code> min/max/Bloom bounds as joins finish</li>
-            </ul>
-          </div>
-          <div class="boundary-card">
-            <h3>
-              <span>Scan Engine (<code>scandal</code>) Owns</span>
-              <span class="lab-tag">Pure Sans-IO State Machine</span>
-            </h3>
-            <ul class="boundary-list">
-              <li>Lowering Vortex, Parquet, Iceberg &amp; ORC into composable <code>Plan</code> trees</li>
-              <li>Layered <code>Evidence</code> pruning (<code>falsify</code> &amp; <code>satisfy</code>) + EWMA filter ordering</li>
-              <li>Late materialization, <code>Plan::Dict</code> pushdown &amp; nested <code>ShreddedPack</code> decode</li>
-              <li>Sans-IO range coalescing, <code>SegmentBudget</code>, <code>S3FifoCache</code> &amp; work-stealing</li>
-            </ul>
-          </div>
-        </div>
+  <section class="prose">
+    <h2 id="crate-map">Workspace and upstream map</h2>
+    <p>Each module in the workspace maps cleanly to an upstream Vortex crate, format adapter or host integration.</p>
+  </section>
 
-        <p>
-          This boundary shows up directly in the <strong>Wave 8 workspace crate graph</strong>: <code>scandal</code> core has <em>zero</em> dependency on Parquet, Vortex files, Iceberg, ORC, or even Arrow. Downstream, <code>scandal-datafusion</code> depends strictly on <code>scandal[arrow]</code> + <code>scandal-vortex</code> + <code>scandal-parquet</code>—compiling zero point-probe, LSM-merge, Iceberg, or ORC code when the host only needs scans.
-        </p>
+  <div class="tbl-scroll tbl-wide">
+    <table class="tbl stack">
+      <thead>
+        <tr><th>Citation label</th><th>Workspace path</th><th>Upstream target</th><th>Status</th></tr>
+      </thead>
+      <tbody>
+        <tr><td data-th="Citation label"><code>vortex-scan</code></td><td data-th="Workspace path"><code>crates/scandal/src/{plan,compile,scan,probe,merge,split}</code></td><td data-th="Upstream target"><code>vortex-scan</code></td><td data-th="Status">Being upstreamed</td></tr>
+        <tr><td data-th="Citation label"><code>vortex-io</code></td><td data-th="Workspace path"><code>crates/scandal/src/{io,budget}</code></td><td data-th="Upstream target"><code>vortex-io</code></td><td data-th="Status">Being upstreamed</td></tr>
+        <tr><td data-th="Citation label"><code>vortex-layout</code></td><td data-th="Workspace path"><code>crates/scandal-vortex</code></td><td data-th="Upstream target"><code>vortex-layout</code> / <code>vortex-file</code></td><td data-th="Status">Being upstreamed</td></tr>
+        <tr><td data-th="Citation label"><code>vortex-parquet (proposed)</code></td><td data-th="Workspace path"><code>crates/scandal-parquet</code></td><td data-th="Upstream target"><code>vortex-parquet</code></td><td data-th="Status">Proposed crate</td></tr>
+        <tr><td data-th="Citation label"><code>vortex-datafusion</code></td><td data-th="Workspace path"><code>crates/scandal-datafusion</code></td><td data-th="Upstream target"><code>vortex-datafusion</code></td><td data-th="Status">Being upstreamed</td></tr>
+        <tr><td data-th="Citation label"><code>vortex-duckdb</code></td><td data-th="Workspace path"><code>crates/scandal-duckdb</code></td><td data-th="Upstream target"><code>vortex-duckdb</code></td><td data-th="Status">Being upstreamed</td></tr>
+        <tr><td data-th="Citation label"><code>experimental</code></td><td data-th="Workspace path"><code>crates/scandal-{iceberg,orc}</code></td><td data-th="Upstream target">Format adapters</td><td data-th="Status">Experimental models</td></tr>
+      </tbody>
+    </table>
+  </div>
 
-        <div class="callout-note">
-          <strong>Design Note — Embedding Inside PostgreSQL &amp; Block-Backed Columnar Storage:</strong>
-          Because <code>scandal</code> never spawns threads, calls syscalls, or reads wall clocks inside core, even a process-per-backend C engine like PostgreSQL can step <code>SyncPullScanner</code> directly over buffer-manager / SMGR reads. That opens an exciting direction for <code>pg_mooncake</code>-style extensions that pack compressed Vortex segments directly inside Postgres storage blocks while reusing the exact same pruning, coalescing, and visibility-aware <code>DeleteSource</code> machinery (demonstrated in miniature by our <code>RowSpace::Sparse</code> reference adapter).
-        </div>
-      </section>
+  <section class="prose">
+    <h2 id="chapters">Chapters</h2>
+    <p>Follow TPC-H Q6 end to end from storage layout through planning, morsel execution, sans-IO scheduling, access patterns and benchmark verification.</p>
+    <ol id="chapter-list" class="chapter-list"></ol>
+  </section>
+</main>
+<div id="sp-chapter-foot"></div>
 
-      <section class="chapter">
-        <span class="section-num">1.3 · Beyond Sequential Scans</span>
-        <h2>One Core, Three Storage Access Patterns</h2>
-        <p>
-          Once format layouts, zone metadata, compressed page decoders, and sans-IO scheduling are factored into one core, a natural question arises: <em>is sequential scanning the only way engines read columnar files?</em>
-        </p>
-        <p>
-          Modern analytical and lakehouse workloads rely on <strong>three distinct physical access patterns</strong>. They share the same <code>Plan</code> tree, <code>IoScheduler</code>, and compressed kernels, yet make opposite choices on read-ahead, caching, and cluster routing:
-        </p>
-      </section>
-    </article>
-
-    <!-- Interactive Lab 2: 3 Access Patterns Explorer -->
-    <div class="lab-card" id="ch1-patterns-lab">
-      <div class="lab-header">
-        <div class="lab-title">
-          <span class="lab-tag">Access Taxonomy</span>
-          <span>Comparing <code>Scan</code>, <code>Probe</code> (<code>Sorted</code> &amp; <code>Random</code>), and <code>Merge</code></span>
-        </div>
-        <div class="control-group" id="ch1-pattern-tabs">
-          <button type="button" class="btn primary" data-pat="scan">1. Scan</button>
-          <button type="button" class="btn" data-pat="probe_sorted">2a. Probe::Sorted</button>
-          <button type="button" class="btn" data-pat="probe_random">2b. Probe::Random</button>
-          <button type="button" class="btn" data-pat="merge">3. Merge</button>
-        </div>
-      </div>
-      <div class="lab-body">
-        <div class="svg-stage" id="ch1-pattern-svg"></div>
-        <div class="pattern-spec-grid" id="ch1-pattern-specs"></div>
-        <div class="status-banner ok" id="ch1-pattern-summary"></div>
-      </div>
-    </div>
-
-    <article class="prose">
-      <section class="chapter">
-        <span class="section-num">1.4 · How to Read This Guide</span>
-        <h2>Six Chapters, One Idea at a Time</h2>
-        <p>
-          Each chapter introduces a single architectural layer from first principles, paired with a live interactive simulator you can step through at your own pace:
-        </p>
-
-        <div class="roadmap-grid">
-          <a class="roadmap-card" href="index.html" style="border-color: var(--accent);">
-            <div>
-              <div class="ch-tag">Chapter 1 · You Are Here</div>
-              <h4>What Is a Scan Engine?</h4>
-              <p>Why $M \times N$ readers stall out economically, where the host boundary sits, and the <code>Scan / Probe / Merge</code> taxonomy.</p>
-            </div>
-          </a>
-          <a class="roadmap-card" href="plans.html">
-            <div>
-              <div class="ch-tag">Chapter 2 · Next Up →</div>
-              <h4>Plans &amp; Runtime Expansion</h4>
-              <p>How Parquet, Vortex, Iceberg &amp; ORC lower into an 8-variant <code>enum Plan</code> + 6 plain traits and expand lazily.</p>
-            </div>
-          </a>
-          <a class="roadmap-card" href="evidence.html">
-            <div>
-              <div class="ch-tag">Chapter 3 · Pruning</div>
-              <h4>Evidence &amp; Late Materialization</h4>
-              <p>Two-sided <code>falsify</code> / <code>satisfy</code> proofs across ZoneMaps, Blooms, <code>Plan::Dict</code>, and live <code>HashJoin</code> filters.</p>
-            </div>
-          </a>
-          <a class="roadmap-card" href="execution.html">
-            <div>
-              <div class="ch-tag">Chapter 4 · Parallelism</div>
-              <h4>Frontiers, Stealing &amp; Unnest</h4>
-              <p>Pioneer scouts, <code>AtomicU64</code> Bisect-on-Steal, <code>RowOrdered</code> limits, and fanout-bounded <code>List&lt;Struct&gt;</code> unnesting.</p>
-            </div>
-          </a>
-          <a class="roadmap-card" href="io.html">
-            <div>
-              <div class="ch-tag">Chapter 5 · Sans-IO</div>
-              <h4>IoScheduler, Budgets &amp; Embedding</h4>
-              <p>Turning 4,103 S3 GETs into 12 GETs, deadlock-free 2 MiB Pioneer budgets, and <code>SharedIoPump</code> CPU contention.</p>
-            </div>
-          </a>
-          <a class="roadmap-card" href="probe-merge.html">
-            <div>
-              <div class="ch-tag">Chapter 6 · Deep Dive &amp; Data</div>
-              <h4>Probe, Merge &amp; M5 Max Benchmarks</h4>
-              <p>Interactive <code>SortedProbe</code> (<code>Include</code>/<code>Exclude</code>), <code>S3-FIFO</code> + <code>ProbeRouter</code>, 8-way <code>Merge</code>, and all 30 benchmark charts.</p>
-            </div>
-          </a>
-        </div>
-      </section>
-    </article>
-    <section class="callout-note">
-      <strong>Further Reading &amp; Related Work:</strong>
-      Zeng et al. (VLDB 2023, <em>Empirical Evaluation of Columnar Storage Formats</em>) ·
-      Lamb et al. (SIGMOD 2024, <em>Apache DataFusion</em>) ·
-      Raasveldt &amp; Mühleisen (SIGMOD 2019, <em>DuckDB</em>) ·
-      Pedreira et al. (VLDB 2022, <em>Velox</em>).
-    </section>
-  </main>
-
-  <script src="data.js"></script>
-  <script src="shell.js"></script>
-  <script src="plans.js"></script>
-  <script>
-    window.SCANDAL_SHELL.init(1);
-  </script>
+<script src="data.js"></script>
+<script src="glossary.js"></script>
+<script src="glossary/why.js"></script>
+<script src="glossary/plan.js"></script>
+<script src="glossary/execution.js"></script>
+<script src="glossary/io.js"></script>
+<script src="glossary/patterns.js"></script>
+<script src="glossary/evidence.js"></script>
+<script src="shell.js"></script>
+<script src="fig.js"></script>
+<script src="figs/index.js"></script>
 </body>
 </html>

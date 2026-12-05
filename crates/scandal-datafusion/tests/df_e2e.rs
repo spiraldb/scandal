@@ -34,6 +34,10 @@ use datafusion::datasource::listing::{
     ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
 };
 use datafusion::execution::SessionStateBuilder;
+use datafusion::execution::memory_pool::{
+    FairSpillPool, MemoryConsumer, MemoryPool, MemoryReservation,
+};
+use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
 use datafusion::physical_plan::{ExecutionPlan, StatisticsArgs, collect};
 use datafusion::prelude::{SessionConfig, SessionContext};
@@ -52,8 +56,9 @@ use scandal::plan::SortOrder;
 #[cfg(feature = "probe")]
 use scandal_datafusion::ScandalSortedProbeExec;
 use scandal_datafusion::{
-    IoPumpMode, ScandalAggExec, ScandalExec, ScandalFormat, ScandalObjectEntry, ScandalTableConfig,
-    ScandalTableProvider, register_scandal_rules,
+    DataFusionMemoryAccountant, IoPumpMode, ScandalAggExec, ScandalExec, ScandalFormat,
+    ScandalObjectEntry, ScandalRuntimeBuilder, ScandalTableConfig, ScandalTableProvider,
+    register_scandal_rules,
 };
 use tempfile::TempDir;
 use vortex_array::IntoArray;
@@ -1829,6 +1834,7 @@ async fn optimizer_column_bounds_and_partitioned_multi_join_plan() -> VortexResu
 struct CountingObjectStore {
     inner: InMemory,
     gets: AtomicUsize,
+    recorded_ranges: parking_lot::Mutex<Vec<(String, Range<u64>)>>,
 }
 
 impl CountingObjectStore {
@@ -1836,11 +1842,28 @@ impl CountingObjectStore {
         Self {
             inner: InMemory::new(),
             gets: AtomicUsize::new(0),
+            recorded_ranges: parking_lot::Mutex::new(Vec::new()),
         }
     }
 
     fn get_count(&self) -> usize {
         self.gets.load(Ordering::Acquire)
+    }
+
+    fn clear_recorded_ranges(&self) {
+        self.recorded_ranges.lock().clear();
+    }
+
+    fn take_recorded_ranges(&self, path: &ObjectPath) -> Vec<Range<u64>> {
+        let key = path.as_ref();
+        let mut guard = self.recorded_ranges.lock();
+        let matching = guard
+            .iter()
+            .filter(|(p, _)| p == key)
+            .map(|(_, r)| r.clone())
+            .collect();
+        guard.retain(|(p, _)| p != key);
+        matching
     }
 }
 
@@ -1875,7 +1898,11 @@ impl ObjectStore for CountingObjectStore {
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
         self.gets.fetch_add(1, Ordering::AcqRel);
-        self.inner.get_opts(location, options).await
+        let res = self.inner.get_opts(location, options).await?;
+        self.recorded_ranges
+            .lock()
+            .push((location.to_string(), res.range.clone()));
+        Ok(res)
     }
 
     async fn get_ranges(
@@ -1884,6 +1911,12 @@ impl ObjectStore for CountingObjectStore {
         ranges: &[Range<u64>],
     ) -> object_store::Result<Vec<Bytes>> {
         self.gets.fetch_add(ranges.len(), Ordering::AcqRel);
+        {
+            let mut guard = self.recorded_ranges.lock();
+            for r in ranges {
+                guard.push((location.to_string(), r.clone()));
+            }
+        }
         self.inner.get_ranges(location, ranges).await
     }
 
@@ -2889,6 +2922,1579 @@ async fn open_expression_pushdown_like_ilike_cast_case_colcmp_parity() -> Vortex
         for &sql in queries {
             assert_sql_parity(&oracle_ctx, &ctx, sql, true).await?;
         }
+    }
+
+    Ok(())
+}
+
+/// Transparent [`MemoryPool`] wrapper delegating 100% to an inner `FairSpillPool` while
+/// atomically sampling `inner.reserved()` on every `grow` / `try_grow` so peak pool reservation
+/// is captured deterministically across both inline `pread` and async `ObjectStore` scans.
+#[derive(Debug)]
+struct PeakTrackingMemoryPool {
+    inner: Arc<FairSpillPool>,
+    peak_reserved: AtomicUsize,
+}
+
+impl PeakTrackingMemoryPool {
+    fn new(cap_bytes: usize) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Arc::new(FairSpillPool::new(cap_bytes)),
+            peak_reserved: AtomicUsize::new(0),
+        })
+    }
+
+    fn peak_reserved(&self) -> usize {
+        self.peak_reserved.load(Ordering::Acquire)
+    }
+
+    fn record_sample(&self) {
+        let cur = self.inner.reserved();
+        let _ = self.peak_reserved.fetch_max(cur, Ordering::Relaxed);
+    }
+}
+
+impl fmt::Display for PeakTrackingMemoryPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self.inner.as_ref(), f)
+    }
+}
+
+impl MemoryPool for PeakTrackingMemoryPool {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn register(&self, consumer: &MemoryConsumer) {
+        self.inner.register(consumer);
+    }
+
+    fn unregister(&self, consumer: &MemoryConsumer) {
+        self.inner.unregister(consumer);
+    }
+
+    fn grow(&self, reservation: &MemoryReservation, additional: usize) {
+        self.inner.grow(reservation, additional);
+        self.record_sample();
+    }
+
+    fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
+        self.inner.shrink(reservation, shrink);
+    }
+
+    fn try_grow(
+        &self,
+        reservation: &MemoryReservation,
+        additional: usize,
+    ) -> datafusion::common::Result<()> {
+        self.inner.try_grow(reservation, additional)?;
+        self.record_sample();
+        Ok(())
+    }
+
+    fn reserved(&self) -> usize {
+        self.inner.reserved()
+    }
+
+    fn memory_limit(&self) -> datafusion::execution::memory_pool::MemoryLimit {
+        self.inner.memory_limit()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shared_scandal_runtime_fair_spill_pool_tracks_live_bytes_and_returns_to_zero()
+-> VortexResult<()> {
+    const POOL_CAP: usize = 32 * 1024 * 1024;
+    const RUNTIME_BUDGET: usize = 2 * 1024 * 1024;
+
+    let tmp = TempDir::new().map_err(|e| vortex_err!("{e}"))?;
+    let vx_session = make_vortex_writer_session();
+
+    let batch_a = build_fact_batch(1, 6_000)?;
+    let batch_b = build_fact_batch(10_001, 6_000)?;
+
+    // Table A (`facts_vx`): Vortex stored on `InMemory` `ObjectStore` (async GETs).
+    let mem_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let vx_bytes = write_vortex_bytes(&vx_session, &batch_a, 1_500)?;
+    let vx_len = vx_bytes.len() as u64;
+    let vx_obj_path = ObjectPath::from("shared_rt/facts_a.vortex");
+    mem_store
+        .put(&vx_obj_path, PutPayload::from(vx_bytes))
+        .await
+        .map_err(|e| vortex_err!("{e}"))?;
+
+    // Table B (`facts_pq`): Parquet stored on local filesystem (`pread` fast path).
+    let pq_path = tmp.path().join("facts_b.parquet");
+    std::fs::write(&pq_path, write_parquet_bytes(&batch_b, 1_500)?)
+        .map_err(|e| vortex_err!("{e}"))?;
+
+    // Reference oracle context (`MemTable`).
+    let oracle_ctx =
+        SessionContext::new_with_config(SessionConfig::new().with_target_partitions(4));
+    oracle_ctx
+        .register_table(
+            "facts_vx",
+            Arc::new(
+                MemTable::try_new(batch_a.schema(), vec![vec![batch_a]])
+                    .map_err(|e| vortex_err!("{e}"))?,
+            ),
+        )
+        .map_err(|e| vortex_err!("{e}"))?;
+    oracle_ctx
+        .register_table(
+            "facts_pq",
+            Arc::new(
+                MemTable::try_new(batch_b.schema(), vec![vec![batch_b]])
+                    .map_err(|e| vortex_err!("{e}"))?,
+            ),
+        )
+        .map_err(|e| vortex_err!("{e}"))?;
+
+    // Single `FairSpillPool` shared across DataFusion's `RuntimeEnv` AND `ScandalRuntime`!
+    let pool_tracker = PeakTrackingMemoryPool::new(POOL_CAP);
+    let pool: Arc<dyn MemoryPool> = Arc::clone(&pool_tracker) as Arc<dyn MemoryPool>;
+    let accountant = DataFusionMemoryAccountant::new(&pool, "ScandalSharedRuntime");
+    let runtime = ScandalRuntimeBuilder::new()
+        .with_memory_budget_bytes(RUNTIME_BUDGET)
+        .with_accountant(
+            Arc::clone(&accountant) as Arc<dyn scandal_datafusion::HostMemoryAccountant>
+        )
+        .with_io_limits(scandal::io::IoLimits::new(RUNTIME_BUDGET, 8))
+        .with_pump_mode(IoPumpMode::SharedRuntime)
+        .build();
+
+    let rt_env = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::clone(&pool))
+        .build_arc()
+        .map_err(|e| vortex_err!("{e}"))?;
+    let state = register_scandal_rules(
+        SessionStateBuilder::new()
+            .with_config(
+                SessionConfig::new()
+                    .with_target_partitions(4)
+                    .with_sort_spill_reservation_bytes(1024 * 1024),
+            )
+            .with_runtime_env(rt_env)
+            .with_default_features(),
+    )
+    .build();
+    let ctx = SessionContext::new_with_state(state);
+
+    let prov_vx = ScandalTableProvider::try_from_object_store(
+        ScandalFormat::Vortex,
+        Arc::clone(&mem_store),
+        [ScandalObjectEntry::with_size(vx_obj_path, vx_len)],
+        ScandalTableConfig::new().with_runtime(Arc::clone(&runtime)),
+    )
+    .await
+    .map_err(|e| vortex_err!("{e}"))?;
+    let prov_pq = ScandalTableProvider::try_from_local_path(
+        ScandalFormat::Parquet,
+        &pq_path,
+        ScandalTableConfig::new().with_runtime(Arc::clone(&runtime)),
+    )
+    .await
+    .map_err(|e| vortex_err!("{e}"))?;
+
+    ctx.register_table("facts_vx", Arc::new(prov_vx))
+        .map_err(|e| vortex_err!("{e}"))?;
+    ctx.register_table("facts_pq", Arc::new(prov_pq))
+        .map_err(|e| vortex_err!("{e}"))?;
+
+    // Table registration footer inspection must leave 0 B reserved in `FairSpillPool`!
+    vortex_ensure!(
+        pool.reserved() == 0 && accountant.reserved_bytes() == 0,
+        "Expected 0 B reserved after table registration, got pool={} B, accountant={} B",
+        pool.reserved(),
+        accountant.reserved_bytes()
+    );
+
+    // Reset peak tracker so we measure strictly query-time live segment reservations!
+    pool_tracker.peak_reserved.store(0, Ordering::Release);
+
+    let sql_q1 = "SELECT region_id, COUNT(*), SUM(amount) FROM facts_vx WHERE active AND id >= 500 GROUP BY region_id ORDER BY region_id";
+    let sql_q2 = "SELECT id, pname, amount FROM facts_pq WHERE region_id IN (1, 3, 7) AND amount > 50.0 ORDER BY id LIMIT 250";
+
+    // Execute BOTH queries concurrently on the shared `SessionContext`, `ScandalRuntime`, and `FairSpillPool`!
+    let (res_q1, res_q2) = tokio::try_join!(
+        async {
+            ctx.sql(sql_q1)
+                .await
+                .map_err(|e| vortex_err!("{e}"))?
+                .collect()
+                .await
+                .map_err(|e| vortex_err!("{e}"))
+        },
+        async {
+            ctx.sql(sql_q2)
+                .await
+                .map_err(|e| vortex_err!("{e}"))?
+                .collect()
+                .await
+                .map_err(|e| vortex_err!("{e}"))
+        },
+    )?;
+
+    let exp_q1 = oracle_ctx
+        .sql(sql_q1)
+        .await
+        .map_err(|e| vortex_err!("{e}"))?
+        .collect()
+        .await
+        .map_err(|e| vortex_err!("{e}"))?;
+    let exp_q2 = oracle_ctx
+        .sql(sql_q2)
+        .await
+        .map_err(|e| vortex_err!("{e}"))?
+        .collect()
+        .await
+        .map_err(|e| vortex_err!("{e}"))?;
+
+    vortex_ensure!(
+        format_batches_canonical(&res_q1)? == format_batches_canonical(&exp_q1)?,
+        "SQL parity mismatch on concurrent query 1"
+    );
+    vortex_ensure!(
+        format_batches_canonical(&res_q2)? == format_batches_canonical(&exp_q2)?,
+        "SQL parity mismatch on concurrent query 2"
+    );
+
+    // Prove `FairSpillPool::reserved()` tracked live Scandal segment bytes during scan execution!
+    let scan_peak_pool = pool_tracker.peak_reserved();
+    let scan_peak_scandal = accountant.peak_bytes();
+    vortex_ensure!(
+        scan_peak_scandal > 0 && scan_peak_pool >= scan_peak_scandal && scan_peak_pool <= POOL_CAP,
+        "Expected live segment bytes tracked in FairSpillPool (scandal_peak={scan_peak_scandal} B, pool_peak={scan_peak_pool} B, cap={POOL_CAP} B)"
+    );
+
+    // Also run an early-stopping `LIMIT 10` query AND an inexact-filter `GlobalLimitExec(fetch=5)`
+    // query (where DataFusion drops unpolled partitions 1..4 while `announce_scope` is active!)
+    // while holding BOTH `ExecutionPlan` handles on the stack to prove immediate `0 B` release!
+    let limit_df = ctx
+        .sql("SELECT id, pname, note FROM facts_pq LIMIT 10")
+        .await
+        .map_err(|e| vortex_err!("{e}"))?;
+    let limit_plan = limit_df
+        .create_physical_plan()
+        .await
+        .map_err(|e| vortex_err!("{e}"))?;
+    let limit_batches = collect(Arc::clone(&limit_plan), ctx.task_ctx())
+        .await
+        .map_err(|e| vortex_err!("{e}"))?;
+    let limit_rows: usize = limit_batches.iter().map(RecordBatch::num_rows).sum();
+    vortex_ensure!(limit_rows == 10, "expected 10 rows, got {limit_rows}");
+
+    let inexact_limit_df = ctx
+        .sql("SELECT id, pname, note FROM facts_pq WHERE regexp_match(pname, 'item_') IS NOT NULL LIMIT 5")
+        .await
+        .map_err(|e| vortex_err!("{e}"))?;
+    let inexact_limit_plan = inexact_limit_df
+        .create_physical_plan()
+        .await
+        .map_err(|e| vortex_err!("{e}"))?;
+    let inexact_limit_batches = collect(Arc::clone(&inexact_limit_plan), ctx.task_ctx())
+        .await
+        .map_err(|e| vortex_err!("{e}"))?;
+    let inexact_rows: usize = inexact_limit_batches
+        .iter()
+        .map(RecordBatch::num_rows)
+        .sum();
+    vortex_ensure!(inexact_rows == 5, "expected 5 rows, got {inexact_rows}");
+
+    drop(res_q1);
+    drop(res_q2);
+    drop(limit_batches);
+    drop(inexact_limit_batches);
+
+    // Prove `FairSpillPool::reserved()` AND `DataFusionMemoryAccountant` return to EXACT `0 B`
+    // EVEN WHILE `limit_plan` and `inexact_limit_plan` are still alive on the stack!
+    vortex_ensure!(
+        accountant.reserved_bytes() == 0,
+        "DataFusionMemoryAccountant leaked {} B after queries completed",
+        accountant.reserved_bytes()
+    );
+    vortex_ensure!(
+        pool.reserved() == 0,
+        "FairSpillPool leaked {} B after queries completed",
+        pool.reserved()
+    );
+    vortex_ensure!(
+        runtime.budget().in_use_bytes() == 0 && runtime.budget().cached_bytes() == 0,
+        "ScandalRuntime SegmentBudget non-zero after completion: {:?}",
+        runtime.budget()
+    );
+    drop(limit_plan);
+    drop(inexact_limit_plan);
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sf10_high_span_hash_join_row_predicate_and_q6_zone_cache_sql_parity() -> VortexResult<()> {
+    use arrow_array::{Date32Array, Float64Array, Int64Array};
+    use arrow_schema::{DataType, Field, Schema};
+    use scandal_datafusion::CachedFileMetadata;
+
+    let vx_session = make_vortex_writer_session();
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+
+    // Build 4,096 rows where `l_partkey` spans `[1 .. 2_000_000]` (`span = 1_999_999 >= 256_000`,
+    // matching SF=10 Q17/Q19/Q4/Q21 where domain enumeration previously bailed out!), plus
+    // `l_commitdate < l_receiptdate` (2-col static predicate) and Q6 range columns.
+    let n = 4096_usize;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("l_partkey", DataType::Int64, false),
+        Field::new("l_commitdate", DataType::Date32, false),
+        Field::new("l_receiptdate", DataType::Date32, false),
+        Field::new("l_shipdate", DataType::Date32, false),
+        Field::new("l_discount", DataType::Float64, false),
+        Field::new("l_quantity", DataType::Float64, false),
+        Field::new("l_extendedprice", DataType::Float64, false),
+    ]));
+
+    let partkeys: Vec<i64> = (0..n)
+        .map(|i| match i {
+            0 => 1,
+            17 => 777_777,
+            2048 => 1_500_000,
+            4095 => 2_000_000,
+            _ => 10_000 + (i as i64) * 300,
+        })
+        .collect();
+    let commitdates: Vec<i32> = (0..n)
+        .map(|i| if i % 2 == 0 { 8800 } else { 9000 })
+        .collect();
+    let receiptdates: Vec<i32> = vec![8900; n];
+    let shipdates: Vec<i32> = (0..n).map(|i| 8700 + ((i % 500) as i32)).collect();
+    let discounts: Vec<f64> = (0..n).map(|i| 0.01 * ((i % 10) as f64)).collect();
+    let quantities: Vec<f64> = (0..n).map(|i| 1.0 + ((i % 40) as f64)).collect();
+    let extprices: Vec<f64> = (0..n).map(|i| 100.0 + (i as f64) * 0.5).collect();
+
+    let fact_batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(partkeys)),
+            Arc::new(Date32Array::from(commitdates)),
+            Arc::new(Date32Array::from(receiptdates)),
+            Arc::new(Date32Array::from(shipdates)),
+            Arc::new(Float64Array::from(discounts)),
+            Arc::new(Float64Array::from(quantities)),
+            Arc::new(Float64Array::from(extprices)),
+        ],
+    )
+    .map_err(|e| vortex_err!("{e}"))?;
+
+    let dim_schema = Arc::new(Schema::new(vec![
+        Field::new("p_partkey", DataType::Int64, false),
+        Field::new("p_weight", DataType::Float64, false),
+    ]));
+    // Build-side keys `[1, 777_777, 1_500_000, 2_000_000]` -> `span = 1_999_999 >= 256_000`!
+    let dim_batch = RecordBatch::try_new(
+        Arc::clone(&dim_schema),
+        vec![
+            Arc::new(Int64Array::from(vec![1_i64, 777_777, 1_500_000, 2_000_000])),
+            Arc::new(Float64Array::from(vec![1.5, 2.0, 3.0, 4.0])),
+        ],
+    )
+    .map_err(|e| vortex_err!("{e}"))?;
+
+    let pq_bytes = write_parquet_bytes(&fact_batch, 512)?;
+    let vx_bytes = write_vortex_bytes(&vx_session, &fact_batch, 512)?;
+    let pq_path = ObjectPath::from("sf10_reg/lineitem.parquet");
+    let vx_path = ObjectPath::from("sf10_reg/lineitem.vortex");
+    let pq_len = pq_bytes.len() as u64;
+    let vx_len = vx_bytes.len() as u64;
+    store
+        .put(&pq_path, pq_bytes.into())
+        .await
+        .map_err(|e| vortex_err!("{e}"))?;
+    store
+        .put(&vx_path, vx_bytes.into())
+        .await
+        .map_err(|e| vortex_err!("{e}"))?;
+
+    let pq_prov = Arc::new(
+        ScandalTableProvider::try_from_object_store(
+            ScandalFormat::Parquet,
+            Arc::clone(&store),
+            [ScandalObjectEntry::with_size(pq_path, pq_len)],
+            ScandalTableConfig::new(),
+        )
+        .await
+        .map_err(|e| vortex_err!("{e}"))?,
+    );
+    let vx_prov = Arc::new(
+        ScandalTableProvider::try_from_object_store(
+            ScandalFormat::Vortex,
+            Arc::clone(&store),
+            [ScandalObjectEntry::with_size(vx_path, vx_len)],
+            ScandalTableConfig::new(),
+        )
+        .await
+        .map_err(|e| vortex_err!("{e}"))?,
+    );
+
+    let df_cfg = SessionConfig::new().with_target_partitions(4);
+    let oracle_ctx = SessionContext::new_with_config(df_cfg.clone());
+    oracle_ctx
+        .register_batch("lineitem", fact_batch)
+        .map_err(|e| vortex_err!("{e}"))?;
+    oracle_ctx
+        .register_batch("part", dim_batch.clone())
+        .map_err(|e| vortex_err!("{e}"))?;
+
+    let pq_ctx = SessionContext::new_with_config(df_cfg.clone());
+    pq_ctx
+        .register_table("lineitem", Arc::clone(&pq_prov) as _)
+        .map_err(|e| vortex_err!("{e}"))?;
+    pq_ctx
+        .register_batch("part", dim_batch.clone())
+        .map_err(|e| vortex_err!("{e}"))?;
+
+    let vx_ctx = SessionContext::new_with_config(df_cfg);
+    vx_ctx
+        .register_table("lineitem", Arc::clone(&vx_prov) as _)
+        .map_err(|e| vortex_err!("{e}"))?;
+    vx_ctx
+        .register_batch("part", dim_batch)
+        .map_err(|e| vortex_err!("{e}"))?;
+
+    // 1. High-span (`span = 1,999,999`) HashJoin + 2-column static date comparison (`Q4`/`Q21`/`Q17`/`Q19`)!
+    let join_sql = "SELECT l.l_partkey, ROUND(SUM(l.l_extendedprice * p.p_weight), 2) AS total \
+                    FROM lineitem l INNER JOIN part p ON l.l_partkey = p.p_partkey \
+                    WHERE l.l_commitdate < l.l_receiptdate \
+                    GROUP BY l.l_partkey ORDER BY l.l_partkey";
+    assert_sql_parity(&oracle_ctx, &pq_ctx, join_sql, true).await?;
+    assert_sql_parity(&oracle_ctx, &vx_ctx, join_sql, true).await?;
+
+    // 2. Q6-shaped range query executed twice on Vortex: proves fused range conjuncts + cached `DecodedZoneStatsCache`!
+    let q6_sql = "SELECT ROUND(SUM(l_extendedprice * l_discount), 4) AS revenue \
+                  FROM lineitem \
+                  WHERE l_shipdate >= CAST(8766 AS DATE) AND l_shipdate < CAST(9131 AS DATE) \
+                    AND l_discount >= 0.05 AND l_discount <= 0.07 \
+                    AND l_quantity < 24.0";
+    assert_sql_parity(&oracle_ctx, &pq_ctx, q6_sql, true).await?;
+    assert_sql_parity(&oracle_ctx, &vx_ctx, q6_sql, true).await?;
+    assert_sql_parity(&oracle_ctx, &vx_ctx, q6_sql, true).await?;
+
+    if let Some(files) = vx_prov.cached_files()
+        && let Some(CachedFileMetadata::Vortex {
+            decoded_zone_stats, ..
+        }) = files.first()
+    {
+        vortex_ensure!(
+            !decoded_zone_stats.is_empty(),
+            "Expected DecodedZoneStatsCache to memoize decoded ZonedLayout stats segments"
+        );
+    } else {
+        vortex_error::vortex_bail!("Expected CachedFileMetadata::Vortex on vx_prov");
+    }
+
+    Ok(())
+}
+
+fn collect_vortex_layout_segment_ranges(
+    layout: &vortex_layout::LayoutRef,
+    seg_map: &[vortex_file::SegmentSpec],
+    out: &mut Vec<Range<u64>>,
+) -> VortexResult<()> {
+    for sid in layout.segment_ids() {
+        let idx = usize::try_from(*sid).unwrap_or(usize::MAX);
+        if let Some(spec) = seg_map.get(idx) {
+            out.push(spec.offset..(spec.offset + u64::from(spec.length)));
+        }
+    }
+    for child in layout.children()? {
+        collect_vortex_layout_segment_ranges(&child, seg_map, out)?;
+    }
+    Ok(())
+}
+
+fn assert_disjoint_from_sibling_ranges(
+    label: &str,
+    read_ranges: &[Range<u64>],
+    forbidden_name: &str,
+    forbidden_ranges: &[Range<u64>],
+) -> VortexResult<()> {
+    vortex_ensure!(
+        !forbidden_ranges.is_empty(),
+        "{label}: expected non-empty physical byte ranges for `{forbidden_name}`"
+    );
+    for rd in read_ranges {
+        for fb in forbidden_ranges {
+            vortex_ensure!(
+                !(rd.start < fb.end && fb.start < rd.end),
+                "{label}: physical I/O read {rd:?} overlapped unreferenced sibling `{forbidden_name}` range {fb:?}!"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nested_struct_get_field_sql_prunes_sibling_leaves_with_zero_io_on_vortex_and_parquet()
+-> VortexResult<()> {
+    use datafusion::arrow::buffer::NullBuffer;
+    use scandal_datafusion::CachedFileMetadata;
+
+    let vx_session = make_vortex_writer_session();
+    let counting = Arc::new(CountingObjectStore::new());
+    let store: Arc<dyn ObjectStore> = Arc::clone(&counting) as Arc<dyn ObjectStore>;
+
+    // 4,096 rows across 2 RowGroups / Vortex zones (2,048 rows each):
+    // - `id`: Int64 NOT NULL
+    // - `user`: nullable Struct (every 13th row `user IS NULL`)
+    //     - `address`: nullable Struct (every 11th row `user.address IS NULL`)
+    //         - `zip`: nullable Int32 (every 17th row `zip IS NULL`)
+    //         - `street`: NON-NULLABLE Utf8 (~180B incompressible strings -> >700 KiB total)
+    //         - `city`: nullable Utf8 (~180B incompressible strings -> >700 KiB total)
+    //     - `bio`: nullable Utf8 (~200B incompressible strings -> >800 KiB total)
+    // - `payload`: NON-NULLABLE Utf8 (~200B incompressible strings -> >800 KiB total)
+    let n = 4_096_usize;
+    let addr_fields: arrow_schema::Fields = vec![
+        Field::new("zip", DataType::Int32, true),
+        Field::new("street", DataType::Utf8, false),
+        Field::new("city", DataType::Utf8, true),
+        Field::new(
+            "created_at",
+            DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, Some("UTC".into())),
+            false,
+        ),
+        Field::new(
+            "updated_time",
+            DataType::Time64(arrow_schema::TimeUnit::Nanosecond),
+            false,
+        ),
+    ]
+    .into();
+    let user_fields: arrow_schema::Fields = vec![
+        Field::new("address", DataType::Struct(addr_fields.clone()), true),
+        Field::new("bio", DataType::Utf8, true),
+    ]
+    .into();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("user", DataType::Struct(user_fields.clone()), true),
+        Field::new("payload", DataType::Utf8, false),
+    ]));
+
+    let mut ids = Vec::with_capacity(n);
+    let mut zips = Vec::with_capacity(n);
+    let mut streets = Vec::with_capacity(n);
+    let mut cities = Vec::with_capacity(n);
+    let mut created_ats = Vec::with_capacity(n);
+    let mut updated_times = Vec::with_capacity(n);
+    let mut bios = Vec::with_capacity(n);
+    let mut payloads = Vec::with_capacity(n);
+    let mut addr_valid = Vec::with_capacity(n);
+    let mut user_valid = Vec::with_capacity(n);
+
+    for i in 0..n {
+        ids.push(i as i64);
+        user_valid.push(i % 13 != 0);
+        addr_valid.push(i % 11 != 0);
+        if i % 17 == 0 {
+            zips.push(None);
+        } else {
+            zips.push(Some(10_000 + i32::try_from((i * 73) % 90_000).unwrap_or(0)));
+        }
+        created_ats.push(1_700_000_000_000_000_i64 + (i as i64) * 1_000_000);
+        updated_times.push(((i as i64) * 1_000_000_000) % 86_400_000_000_000);
+        let h = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        streets.push(format!(
+            "street_{i:05}_{h:016x}_{:016x}_{:016x}_{:016x}_avenue_block",
+            h.rotate_left(13),
+            h.rotate_left(29),
+            h.rotate_left(47),
+        ));
+        if i % 19 == 0 {
+            cities.push(None);
+        } else {
+            let hc = h ^ 0xA5A5_5A5A_F0F0_0F0F;
+            cities.push(Some(format!(
+                "city_{i:05}_{hc:016x}_{:016x}_{:016x}_{:016x}_metro_sector",
+                hc.rotate_left(11),
+                hc.rotate_left(31),
+                hc.rotate_left(53),
+            )));
+        }
+        if i % 23 == 0 {
+            bios.push(None);
+        } else {
+            let hb = h ^ 0x1234_5678_9ABC_DEF0;
+            bios.push(Some(format!(
+                "bio_{i:05}_{hb:016x}_{:016x}_{:016x}_{:016x}_{:016x}_profile",
+                hb.rotate_left(7),
+                hb.rotate_left(19),
+                hb.rotate_left(37),
+                hb.rotate_left(59),
+            )));
+        }
+        let hp = h ^ 0xDEAD_BEEF_CAFE_BABE;
+        payloads.push(format!(
+            "payload_{i:05}_{hp:016x}_{:016x}_{:016x}_{:016x}_{:016x}_blob",
+            hp.rotate_left(5),
+            hp.rotate_left(23),
+            hp.rotate_left(41),
+            hp.rotate_left(61),
+        ));
+    }
+
+    let created_arr =
+        arrow_array::TimestampMicrosecondArray::from(created_ats).with_timezone("UTC");
+    let updated_arr = arrow_array::Time64NanosecondArray::from(updated_times);
+    let addr_struct = arrow_array::StructArray::try_new(
+        addr_fields,
+        vec![
+            Arc::new(Int32Array::from(zips)),
+            Arc::new(StringArray::from(streets)),
+            Arc::new(StringArray::from(cities)),
+            Arc::new(created_arr),
+            Arc::new(updated_arr),
+        ],
+        Some(NullBuffer::from(addr_valid)),
+    )
+    .map_err(|e| vortex_err!("{e}"))?;
+    let user_struct = arrow_array::StructArray::try_new(
+        user_fields,
+        vec![Arc::new(addr_struct), Arc::new(StringArray::from(bios))],
+        Some(NullBuffer::from(user_valid)),
+    )
+    .map_err(|e| vortex_err!("{e}"))?;
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(user_struct),
+            Arc::new(StringArray::from(payloads)),
+        ],
+    )
+    .map_err(|e| vortex_err!("{e}"))?;
+
+    let pq_bytes = write_parquet_bytes(&batch, 2_048)?;
+    let vx_bytes = write_vortex_bytes(&vx_session, &batch, 2_048)?;
+    let pq_path = ObjectPath::from("nested_proj/users.parquet");
+    let vx_path = ObjectPath::from("nested_proj/users.vortex");
+    let pq_len = pq_bytes.len() as u64;
+    let vx_len = vx_bytes.len() as u64;
+    store
+        .put(&pq_path, pq_bytes.into())
+        .await
+        .map_err(|e| vortex_err!("{e}"))?;
+    store
+        .put(&vx_path, vx_bytes.into())
+        .await
+        .map_err(|e| vortex_err!("{e}"))?;
+
+    let tbl_cfg = ScandalTableConfig::new().with_coalesce(scandal::io::CoalesceConfig::nvme());
+    let pq_prov = Arc::new(
+        ScandalTableProvider::try_from_object_store(
+            ScandalFormat::Parquet,
+            Arc::clone(&store),
+            [ScandalObjectEntry::with_size(pq_path.clone(), pq_len)],
+            tbl_cfg.clone(),
+        )
+        .await
+        .map_err(|e| vortex_err!("{e}"))?,
+    );
+    let vx_prov = Arc::new(
+        ScandalTableProvider::try_from_object_store(
+            ScandalFormat::Vortex,
+            Arc::clone(&store),
+            [ScandalObjectEntry::with_size(vx_path.clone(), vx_len)],
+            tbl_cfg,
+        )
+        .await
+        .map_err(|e| vortex_err!("{e}"))?,
+    );
+
+    // Extract exact physical byte ranges of unreferenced leaves on Parquet (`street`, `city`, `bio`, `payload`)!
+    let Some(CachedFileMetadata::Parquet {
+        metadata: pq_meta, ..
+    }) = pq_prov.cached_files().and_then(|f| f.first())
+    else {
+        vortex_error::vortex_bail!("Expected CachedFileMetadata::Parquet on pq_prov");
+    };
+    let pq_leaf_ranges = |leaf_idx: usize| -> Vec<Range<u64>> {
+        (0..pq_meta.num_row_groups())
+            .map(|rg| {
+                let (off, sz) = pq_meta.row_group(rg).column(leaf_idx).byte_range();
+                off..(off + sz)
+            })
+            .collect()
+    };
+    let pq_street_ranges = pq_leaf_ranges(2);
+    let pq_city_ranges = pq_leaf_ranges(3);
+    let pq_bio_ranges = pq_leaf_ranges(6);
+    let pq_payload_ranges = pq_leaf_ranges(7);
+
+    // Extract exact physical segment byte ranges of unreferenced leaves on Vortex (`street`, `city`, `bio`, `payload`)!
+    let Some(CachedFileMetadata::Vortex {
+        footer: vx_footer, ..
+    }) = vx_prov.cached_files().and_then(|f| f.first())
+    else {
+        vortex_error::vortex_bail!("Expected CachedFileMetadata::Vortex on vx_prov");
+    };
+    let seg_map = vx_footer.segment_map();
+    let root_layout = vx_footer.layout();
+    // Root `StructLayout` slots: `0` = validity (none), `1` = `id`, `2` = `user`, `3` = `payload` —
+    // wait: Vortex `StructLayout` uses `slot(0)` for struct validity and `slot(i + 1)` for field `i`!
+    let user_layout = root_layout
+        .slot(2)?
+        .ok_or_else(|| vortex_err!("Missing Vortex root.user layout"))?;
+    let payload_layout = root_layout
+        .slot(3)?
+        .ok_or_else(|| vortex_err!("Missing Vortex root.payload layout"))?;
+    let addr_layout = user_layout
+        .slot(1)?
+        .ok_or_else(|| vortex_err!("Missing Vortex user.address layout"))?;
+    let bio_layout = user_layout
+        .slot(2)?
+        .ok_or_else(|| vortex_err!("Missing Vortex user.bio layout"))?;
+    let street_layout = addr_layout
+        .slot(2)?
+        .ok_or_else(|| vortex_err!("Missing Vortex user.address.street layout"))?;
+    let city_layout = addr_layout
+        .slot(3)?
+        .ok_or_else(|| vortex_err!("Missing Vortex user.address.city layout"))?;
+
+    let mut vx_street_ranges = Vec::new();
+    let mut vx_city_ranges = Vec::new();
+    let mut vx_bio_ranges = Vec::new();
+    let mut vx_payload_ranges = Vec::new();
+    collect_vortex_layout_segment_ranges(&street_layout, seg_map, &mut vx_street_ranges)?;
+    collect_vortex_layout_segment_ranges(&city_layout, seg_map, &mut vx_city_ranges)?;
+    collect_vortex_layout_segment_ranges(&bio_layout, seg_map, &mut vx_bio_ranges)?;
+    collect_vortex_layout_segment_ranges(&payload_layout, seg_map, &mut vx_payload_ranges)?;
+
+    let oracle_ctx =
+        SessionContext::new_with_config(SessionConfig::new().with_target_partitions(4));
+    let mem_tbl = MemTable::try_new(Arc::clone(&schema), vec![vec![batch]])
+        .map_err(|e| vortex_err!("{e}"))?;
+    oracle_ctx
+        .register_table("nested_users", Arc::new(mem_tbl))
+        .map_err(|e| vortex_err!("{e}"))?;
+
+    let pq_ctx = make_scandal_ctx(4);
+    pq_ctx
+        .register_table("nested_users", Arc::clone(&pq_prov) as _)
+        .map_err(|e| vortex_err!("{e}"))?;
+    let vx_ctx = make_scandal_ctx(4);
+    vx_ctx
+        .register_table("nested_users", Arc::clone(&vx_prov) as _)
+        .map_err(|e| vortex_err!("{e}"))?;
+
+    // 1. Canonical nested `get_field` SQL (`SELECT user['address']['zip'] FROM nested_users`):
+    //    Verify `NestedFieldProjectionRule` attaches `nested_field_masks`, exact SQL parity vs `MemTable`
+    //    (including outer `user` NULLs, inner `address` NULLs, leaf `zip` NULLs, and non-nullable `street`),
+    //    and strictly 0 physical I/O reads overlapping `street`, `city`, `bio`, or `payload`!
+    let zip_sql = "SELECT user['address']['zip'] AS zip FROM nested_users";
+    for (label, ctx, obj_path, street_r, city_r, bio_r, payload_r) in [
+        (
+            "Parquet",
+            &pq_ctx,
+            &pq_path,
+            &pq_street_ranges,
+            &pq_city_ranges,
+            &pq_bio_ranges,
+            &pq_payload_ranges,
+        ),
+        (
+            "Vortex",
+            &vx_ctx,
+            &vx_path,
+            &vx_street_ranges,
+            &vx_city_ranges,
+            &vx_bio_ranges,
+            &vx_payload_ranges,
+        ),
+    ] {
+        let phys = ctx
+            .sql(zip_sql)
+            .await
+            .map_err(|e| vortex_err!("{e}"))?
+            .create_physical_plan()
+            .await
+            .map_err(|e| vortex_err!("{e}"))?;
+        let scandal_execs = collect_scandal_execs(&phys);
+        vortex_ensure!(
+            scandal_execs.len() == 1 && scandal_execs[0].nested_field_masks().is_some(),
+            "{label}: expected NestedFieldProjectionRule to attach nested_field_masks on ScandalExec"
+        );
+
+        counting.clear_recorded_ranges();
+        assert_sql_parity(&oracle_ctx, ctx, zip_sql, false).await?;
+        let reads = counting.take_recorded_ranges(obj_path);
+        assert_disjoint_from_sibling_ranges(label, &reads, "street", street_r)?;
+        assert_disjoint_from_sibling_ranges(label, &reads, "city", city_r)?;
+        assert_disjoint_from_sibling_ranges(label, &reads, "bio", bio_r)?;
+        assert_disjoint_from_sibling_ranges(label, &reads, "payload", payload_r)?;
+    }
+
+    // 2. Filtered + sorted + aggregated nested `get_field` SQL queries:
+    //    All must also read 0 bytes of `street`, `city`, `bio`, and `payload`!
+    for &(sql, ordered) in &[
+        (
+            "SELECT id, user['address']['zip'] AS zip \
+             FROM nested_users WHERE user['address']['zip'] >= 75000 ORDER BY id",
+            true,
+        ),
+        (
+            "SELECT COUNT(*), COUNT(user['address']['zip']), \
+                    MIN(user['address']['zip']), MAX(user['address']['zip']) \
+             FROM nested_users",
+            true,
+        ),
+    ] {
+        counting.clear_recorded_ranges();
+        assert_sql_parity(&oracle_ctx, &pq_ctx, sql, ordered).await?;
+        let pq_reads = counting.take_recorded_ranges(&pq_path);
+        assert_disjoint_from_sibling_ranges(
+            "Parquet-filtered",
+            &pq_reads,
+            "street",
+            &pq_street_ranges,
+        )?;
+        assert_disjoint_from_sibling_ranges(
+            "Parquet-filtered",
+            &pq_reads,
+            "city",
+            &pq_city_ranges,
+        )?;
+        assert_disjoint_from_sibling_ranges("Parquet-filtered", &pq_reads, "bio", &pq_bio_ranges)?;
+        assert_disjoint_from_sibling_ranges(
+            "Parquet-filtered",
+            &pq_reads,
+            "payload",
+            &pq_payload_ranges,
+        )?;
+
+        counting.clear_recorded_ranges();
+        assert_sql_parity(&oracle_ctx, &vx_ctx, sql, ordered).await?;
+        let vx_reads = counting.take_recorded_ranges(&vx_path);
+        assert_disjoint_from_sibling_ranges(
+            "Vortex-filtered",
+            &vx_reads,
+            "street",
+            &vx_street_ranges,
+        )?;
+        assert_disjoint_from_sibling_ranges("Vortex-filtered", &vx_reads, "city", &vx_city_ranges)?;
+        assert_disjoint_from_sibling_ranges("Vortex-filtered", &vx_reads, "bio", &vx_bio_ranges)?;
+        assert_disjoint_from_sibling_ranges(
+            "Vortex-filtered",
+            &vx_reads,
+            "payload",
+            &vx_payload_ranges,
+        )?;
+    }
+
+    // 3. Mid-level struct projection (`SELECT id, user['address'] FROM nested_users WHERE id < 64 ORDER BY id`):
+    //    `FieldMask::Prefix(user.address)` reads `address.*` while still performing 0 I/O on `user.bio` & `payload`!
+    let addr_sql = "SELECT id, user['address'] AS addr FROM nested_users WHERE id < 64 ORDER BY id";
+    counting.clear_recorded_ranges();
+    assert_sql_parity(&oracle_ctx, &pq_ctx, addr_sql, true).await?;
+    let pq_addr_reads = counting.take_recorded_ranges(&pq_path);
+    assert_disjoint_from_sibling_ranges("Parquet-addr", &pq_addr_reads, "bio", &pq_bio_ranges)?;
+    assert_disjoint_from_sibling_ranges(
+        "Parquet-addr",
+        &pq_addr_reads,
+        "payload",
+        &pq_payload_ranges,
+    )?;
+
+    counting.clear_recorded_ranges();
+    assert_sql_parity(&oracle_ctx, &vx_ctx, addr_sql, true).await?;
+    let vx_addr_reads = counting.take_recorded_ranges(&vx_path);
+    assert_disjoint_from_sibling_ranges("Vortex-addr", &vx_addr_reads, "bio", &vx_bio_ranges)?;
+    assert_disjoint_from_sibling_ranges(
+        "Vortex-addr",
+        &vx_addr_reads,
+        "payload",
+        &vx_payload_ranges,
+    )?;
+
+    // 4. Bare whole-struct + sub-field query (`SELECT id, user, user['address']['zip'] ...`):
+    //    Must soundly disable narrowing on `user` (`nested_field_masks().is_none()`) and match `MemTable`!
+    let full_user_sql = "SELECT id, user, user['address']['zip'] AS zip FROM nested_users WHERE id < 32 ORDER BY id";
+    for ctx in [&pq_ctx, &vx_ctx] {
+        let phys = ctx
+            .sql(full_user_sql)
+            .await
+            .map_err(|e| vortex_err!("{e}"))?
+            .create_physical_plan()
+            .await
+            .map_err(|e| vortex_err!("{e}"))?;
+        let scandal_execs = collect_scandal_execs(&phys);
+        vortex_ensure!(
+            scandal_execs.len() == 1 && scandal_execs[0].nested_field_masks().is_none(),
+            "Expected whole-struct reference `user` to soundly skip narrowing"
+        );
+        assert_sql_parity(&oracle_ctx, ctx, full_user_sql, true).await?;
+    }
+
+    // 5. Ordered aggregate (`FIRST_VALUE(id ORDER BY user['bio'] DESC NULLS LAST, id ASC)`):
+    //    `ae.order_bys()` must retain `user.bio` while still pruning `street`, `city`, and `payload` with 0 I/O!
+    let ordered_agg_sql = "SELECT FIRST_VALUE(id ORDER BY user['bio'] DESC NULLS LAST, id ASC), \
+                                  COUNT(user['address']['zip']) \
+                           FROM nested_users";
+    counting.clear_recorded_ranges();
+    assert_sql_parity(&oracle_ctx, &pq_ctx, ordered_agg_sql, true).await?;
+    let pq_ord_agg_reads = counting.take_recorded_ranges(&pq_path);
+    assert_disjoint_from_sibling_ranges(
+        "Parquet-ordered-agg",
+        &pq_ord_agg_reads,
+        "street",
+        &pq_street_ranges,
+    )?;
+    assert_disjoint_from_sibling_ranges(
+        "Parquet-ordered-agg",
+        &pq_ord_agg_reads,
+        "city",
+        &pq_city_ranges,
+    )?;
+    assert_disjoint_from_sibling_ranges(
+        "Parquet-ordered-agg",
+        &pq_ord_agg_reads,
+        "payload",
+        &pq_payload_ranges,
+    )?;
+
+    counting.clear_recorded_ranges();
+    assert_sql_parity(&oracle_ctx, &vx_ctx, ordered_agg_sql, true).await?;
+    let vx_ord_agg_reads = counting.take_recorded_ranges(&vx_path);
+    assert_disjoint_from_sibling_ranges(
+        "Vortex-ordered-agg",
+        &vx_ord_agg_reads,
+        "street",
+        &vx_street_ranges,
+    )?;
+    assert_disjoint_from_sibling_ranges(
+        "Vortex-ordered-agg",
+        &vx_ord_agg_reads,
+        "city",
+        &vx_city_ranges,
+    )?;
+    assert_disjoint_from_sibling_ranges(
+        "Vortex-ordered-agg",
+        &vx_ord_agg_reads,
+        "payload",
+        &vx_payload_ranges,
+    )?;
+
+    Ok(())
+}
+
+#[cfg(feature = "duckdb")]
+fn write_duckdb_fact_file(
+    db_path: &Path,
+    table_name: &str,
+    start_id: i64,
+    count: usize,
+    delete_predicate_sql: Option<&str>,
+) -> VortexResult<Bytes> {
+    let duckdb_bin = std::env::var("DUCKDB_BIN").unwrap_or_else(|_| {
+        let brew = "/opt/homebrew/bin/duckdb";
+        if Path::new(brew).exists() {
+            brew.to_string()
+        } else {
+            "duckdb".to_string()
+        }
+    });
+
+    let delete_clause = match delete_predicate_sql {
+        Some(pred) => format!("DELETE FROM {table_name} WHERE {pred}; "),
+        None => String::new(),
+    };
+    let sql = format!(
+        "SET threads = 1; \
+         CREATE TABLE {table_name} ( \
+             id BIGINT NOT NULL, \
+             region_id INTEGER NOT NULL, \
+             amount DOUBLE NOT NULL, \
+             pname VARCHAR NOT NULL, \
+             note VARCHAR, \
+             active BOOLEAN NOT NULL \
+         ); \
+         INSERT INTO {table_name} \
+         SELECT \
+             id, \
+             CAST(id % 10 AS INTEGER) AS region_id, \
+             CAST(id % 200 AS DOUBLE) * 1.25 AS amount, \
+             'item_' || CAST(id % 20 AS VARCHAR) || '_' || CASE id % 5 \
+                 WHEN 0 THEN 'forest_green_bolt' \
+                 WHEN 1 THEN 'ocean_blue_gear' \
+                 WHEN 2 THEN 'crimson_red_valve' \
+                 WHEN 3 THEN 'emerald_green_pipe' \
+                 ELSE 'bad_defective_hinge' \
+             END AS pname, \
+             CASE WHEN id % 7 = 0 THEN NULL ELSE 'note_bucket_' || CAST(id % 4 AS VARCHAR) END AS note, \
+             (id % 3) != 0 AS active \
+         FROM (SELECT ({start_id} + i)::BIGINT AS id FROM range({count}) tbl(i)); \
+         {delete_clause}\
+         CHECKPOINT;",
+    );
+
+    let out = std::process::Command::new(&duckdb_bin)
+        .arg(db_path)
+        .arg("-c")
+        .arg(&sql)
+        .output()
+        .map_err(|e| vortex_err!("Failed to spawn duckdb CLI ({duckdb_bin}): {e}"))?;
+    vortex_ensure!(
+        out.status.success(),
+        "duckdb CLI failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let bytes = std::fs::read(db_path).map_err(|e| vortex_err!("read duckdb file: {e}"))?;
+    Ok(Bytes::from(bytes))
+}
+
+#[cfg(feature = "duckdb")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn duckdb_path_and_object_store_sql_zone_pruning_and_deletes_parity() -> VortexResult<()> {
+    let tmp = TempDir::new().map_err(|e| vortex_err!("{e}"))?;
+    let db_path = tmp.path().join("duck_df.duckdb");
+
+    // 300,000 rows -> 3 DuckDB RowGroups (`122,880` + `122,880` + `54,240`) with active
+    // `RowVersionManager` deletes (`id % 11 = 3`)!
+    let total_raw = 300_000_usize;
+    let db_bytes = write_duckdb_fact_file(&db_path, "fact", 0, total_raw, Some("id % 11 = 3"))?;
+    let db_len = u64::try_from(db_bytes.len()).unwrap_or(0);
+
+    let raw_batch = build_fact_batch(0, total_raw)?;
+    let keep_mask: Vec<bool> = (0..total_raw as i64).map(|id| id % 11 != 3).collect();
+    let live_batch =
+        arrow_select::filter::filter_record_batch(&raw_batch, &BooleanArray::from(keep_mask))
+            .map_err(|e| vortex_err!("{e}"))?;
+
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let obj_path = ObjectPath::from("duckdb/duck_df.duckdb");
+    store
+        .put(&obj_path, db_bytes.into())
+        .await
+        .map_err(|e| vortex_err!("{e}"))?;
+
+    let local_prov =
+        ScandalTableProvider::try_from_duckdb_path(&db_path, "fact", ScandalTableConfig::new())
+            .await
+            .map_err(|e| vortex_err!("{e}"))?;
+    let obj_prov = ScandalTableProvider::try_from_duckdb_object_store(
+        Arc::clone(&store),
+        ScandalObjectEntry::with_size(obj_path, db_len),
+        "fact",
+        ScandalTableConfig::new(),
+    )
+    .await
+    .map_err(|e| vortex_err!("{e}"))?;
+
+    vortex_ensure!(
+        local_prov.total_rows() == live_batch.num_rows() as u64
+            && obj_prov.total_rows() == live_batch.num_rows() as u64,
+        "Expected surviving live row count {}, got local={} obj={}",
+        live_batch.num_rows(),
+        local_prov.total_rows(),
+        obj_prov.total_rows()
+    );
+
+    let df_cfg = SessionConfig::new().with_target_partitions(4);
+    let oracle_ctx = SessionContext::new_with_config(df_cfg.clone());
+    let mem_tbl = MemTable::try_new(live_batch.schema(), vec![vec![live_batch]])
+        .map_err(|e| vortex_err!("{e}"))?;
+    oracle_ctx
+        .register_table("fact", Arc::new(mem_tbl))
+        .map_err(|e| vortex_err!("{e}"))?;
+
+    let local_ctx = SessionContext::new_with_config(df_cfg.clone());
+    local_ctx
+        .register_table("fact", Arc::new(local_prov))
+        .map_err(|e| vortex_err!("{e}"))?;
+
+    let obj_ctx = SessionContext::new_with_config(df_cfg);
+    obj_ctx
+        .register_table("fact", Arc::new(obj_prov))
+        .map_err(|e| vortex_err!("{e}"))?;
+
+    // Verify `BaseStatistics` RowGroup zone pruning skips the first 2 RowGroups (`0..245_760`)!
+    let prune_sql = "SELECT region_id, COUNT(*), ROUND(SUM(amount), 2) \
+                     FROM fact WHERE id >= 260000 AND amount > 20.0 \
+                     GROUP BY region_id ORDER BY region_id";
+    let phys = obj_ctx
+        .sql(prune_sql)
+        .await
+        .map_err(|e| vortex_err!("{e}"))?
+        .create_physical_plan()
+        .await
+        .map_err(|e| vortex_err!("{e}"))?;
+    let execs = collect_scandal_execs(&phys);
+    vortex_ensure!(
+        execs.len() == 1,
+        "Expected 1 ScandalExec, got {}",
+        execs.len()
+    );
+    let _ = collect(Arc::clone(&phys), obj_ctx.task_ctx())
+        .await
+        .map_err(|e| vortex_err!("{e}"))?;
+    let pruned = execs[0].telemetry().scan.zones_pruned_static;
+    vortex_ensure!(
+        pruned >= 2,
+        "Expected DuckDB BaseStatistics to prune >= 2/3 RowGroups on id >= 260000, pruned {pruned}"
+    );
+
+    for sql in [
+        "SELECT COUNT(*), SUM(id), MIN(id), MAX(id) FROM fact",
+        prune_sql,
+        "SELECT COUNT(*) FROM fact WHERE note IS NULL AND active = true",
+        "SELECT id, pname FROM fact WHERE id BETWEEN 122875 AND 122890 ORDER BY id",
+    ] {
+        assert_sql_parity(&oracle_ctx, &local_ctx, sql, true).await?;
+        assert_sql_parity(&oracle_ctx, &obj_ctx, sql, true).await?;
+    }
+
+    Ok(())
+}
+
+#[cfg(all(feature = "iceberg", feature = "orc", feature = "duckdb"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn heterogeneous_five_format_table_sql_single_scandal_exec() -> VortexResult<()> {
+    use roaring::RoaringTreemap;
+    use scandal_datafusion::{
+        DuckDbPartitionEntry, IcebergDataFormat, IcebergPartitionEntry, IcebergPuffinLocation,
+        ScandalPartition, encode_orc_stripe_bytes,
+    };
+    use scandal_iceberg::PuffinDv;
+
+    let tmp = TempDir::new().map_err(|e| vortex_err!("{e}"))?;
+    let vx_session = make_vortex_writer_session();
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+
+    // Build 5 partitions (500 raw rows each = 2,500 raw rows, 2,350 live rows after Iceberg Puffin DV
+    // + DuckDB `RowVersionManager` delete vector):
+    //   0. Vortex  (`0..500`)
+    //   1. Parquet (`500..1000`)
+    //   2. Iceberg (`1000..1500` over Parquet + Puffin DV deleting `r % 5 == 0` -> 400 live)
+    //   3. ORC     (`1500..2000` 1-RTT `StripeFooter + IndexStreams`)
+    //   4. DuckDB  (`2000..2500` `.duckdb` v1.5.2 + `DELETE WHERE (id - 2000) % 10 = 0` -> 450 live)
+    let p0_vx_batch = build_fact_batch(0, 500)?;
+    let p1_pq_batch = build_fact_batch(500, 500)?;
+    let p2_ice_raw = build_fact_batch(1_000, 500)?;
+    let p3_orc_batch = build_fact_batch(1_500, 500)?;
+    let p4_duck_raw = build_fact_batch(2_000, 500)?;
+
+    let mut dv_map = RoaringTreemap::new();
+    let mut ice_keep = Vec::with_capacity(500);
+    for r in 0_u64..500 {
+        if r % 5 == 0 {
+            dv_map.insert(r);
+            ice_keep.push(false);
+        } else {
+            ice_keep.push(true);
+        }
+    }
+    let p2_ice_live =
+        arrow_select::filter::filter_record_batch(&p2_ice_raw, &BooleanArray::from(ice_keep))
+            .map_err(|e| vortex_err!("{e}"))?;
+
+    let duck_keep: Vec<bool> = (0_i64..500).map(|r| r % 10 != 0).collect();
+    let p4_duck_live =
+        arrow_select::filter::filter_record_batch(&p4_duck_raw, &BooleanArray::from(duck_keep))
+            .map_err(|e| vortex_err!("{e}"))?;
+
+    let vx_bytes = write_vortex_bytes(&vx_session, &p0_vx_batch, 250)?;
+    let pq_bytes = write_parquet_bytes(&p1_pq_batch, 250)?;
+    let ice_bytes = write_parquet_bytes(&p2_ice_raw, 250)?;
+    let dv_bytes = Bytes::from(PuffinDv::encode(&dv_map)?);
+    let orc_bytes = encode_orc_stripe_bytes(&p3_orc_batch).map_err(|e| vortex_err!("{e}"))?;
+    let duck_file = tmp.path().join("p4.duckdb");
+    let duck_bytes = write_duckdb_fact_file(
+        &duck_file,
+        "mixed_part",
+        2_000,
+        500,
+        Some("(id - 2000) % 10 = 0"),
+    )?;
+
+    let vx_path = ObjectPath::from("mixed5/p0.vortex");
+    let pq_path = ObjectPath::from("mixed5/p1.parquet");
+    let ice_path = ObjectPath::from("mixed5/p2_ice.parquet");
+    let dv_path = ObjectPath::from("mixed5/p2_ice.puffin");
+    let orc_path = ObjectPath::from("mixed5/p3.orc");
+    let duck_path = ObjectPath::from("mixed5/p4.duckdb");
+
+    let vx_len = u64::try_from(vx_bytes.len()).unwrap_or(0);
+    let pq_len = u64::try_from(pq_bytes.len()).unwrap_or(0);
+    let ice_len = u64::try_from(ice_bytes.len()).unwrap_or(0);
+    let dv_len = u32::try_from(dv_bytes.len()).unwrap_or(0);
+    let orc_len = u64::try_from(orc_bytes.len()).unwrap_or(0);
+    let duck_len = u64::try_from(duck_bytes.len()).unwrap_or(0);
+
+    for (p, b) in [
+        (&vx_path, vx_bytes),
+        (&pq_path, pq_bytes),
+        (&ice_path, ice_bytes),
+        (&dv_path, dv_bytes),
+        (&orc_path, orc_bytes),
+        (&duck_path, duck_bytes),
+    ] {
+        store
+            .put(p, b.into())
+            .await
+            .map_err(|e| vortex_err!("{e}"))?;
+    }
+
+    let mixed_prov = ScandalTableProvider::try_from_mixed(
+        Arc::clone(&store),
+        [
+            ScandalPartition::Vortex(ScandalObjectEntry::with_size(vx_path, vx_len)),
+            ScandalPartition::Parquet(ScandalObjectEntry::with_size(pq_path, pq_len)),
+            ScandalPartition::Iceberg(
+                IcebergPartitionEntry::new(
+                    IcebergDataFormat::Parquet,
+                    ScandalObjectEntry::with_size(ice_path, ice_len),
+                    500,
+                )
+                .with_puffin_dv(IcebergPuffinLocation::whole_object(dv_path, dv_len)),
+            ),
+            ScandalPartition::Orc(ScandalObjectEntry::with_size(orc_path, orc_len)),
+            ScandalPartition::DuckDb(DuckDbPartitionEntry::new(
+                ScandalObjectEntry::with_size(duck_path, duck_len),
+                "mixed_part",
+            )),
+        ],
+        ScandalTableConfig::new(),
+    )
+    .await
+    .map_err(|e| vortex_err!("{e}"))?;
+
+    let dim_batch = build_dim_batch()?;
+    let df_cfg = SessionConfig::new().with_target_partitions(4);
+
+    let oracle_ctx = SessionContext::new_with_config(df_cfg.clone());
+    let mem_mixed = MemTable::try_new(
+        p0_vx_batch.schema(),
+        vec![vec![
+            p0_vx_batch,
+            p1_pq_batch,
+            p2_ice_live,
+            p3_orc_batch,
+            p4_duck_live,
+        ]],
+    )
+    .map_err(|e| vortex_err!("{e}"))?;
+    let mem_dim = MemTable::try_new(dim_batch.schema(), vec![vec![dim_batch.clone()]])
+        .map_err(|e| vortex_err!("{e}"))?;
+    oracle_ctx
+        .register_table("mixed_fact_5", Arc::new(mem_mixed))
+        .map_err(|e| vortex_err!("{e}"))?;
+    oracle_ctx
+        .register_table("dim", Arc::new(mem_dim))
+        .map_err(|e| vortex_err!("{e}"))?;
+
+    let ctx = SessionContext::new_with_config(df_cfg);
+    ctx.register_table("mixed_fact_5", Arc::new(mixed_prov))
+        .map_err(|e| vortex_err!("{e}"))?;
+    let mem_dim2 = MemTable::try_new(dim_batch.schema(), vec![vec![dim_batch]])
+        .map_err(|e| vortex_err!("{e}"))?;
+    ctx.register_table("dim", Arc::new(mem_dim2))
+        .map_err(|e| vortex_err!("{e}"))?;
+
+    // Verify physical plan uses strictly ONE `ScandalExec(Mixed)` across all 5 formats simultaneously!
+    let total_sql = "SELECT COUNT(*), SUM(id), MIN(id), MAX(id) FROM mixed_fact_5";
+    let phys = ctx
+        .sql(total_sql)
+        .await
+        .map_err(|e| vortex_err!("{e}"))?
+        .create_physical_plan()
+        .await
+        .map_err(|e| vortex_err!("{e}"))?;
+    let execs = collect_scandal_execs(&phys);
+    vortex_ensure!(
+        execs.len() == 1 && execs[0].format() == ScandalFormat::Mixed,
+        "Expected strictly 1 ScandalExec(Mixed) for 5-format table, found {}",
+        execs.len()
+    );
+
+    let queries: &[(&str, bool)] = &[
+        ("SELECT COUNT(*) FROM mixed_fact_5", true),
+        (total_sql, true),
+        (
+            "SELECT region_id, COUNT(*), ROUND(SUM(amount), 2) \
+             FROM mixed_fact_5 WHERE amount > 20.0 AND active = true \
+             GROUP BY region_id ORDER BY region_id",
+            true,
+        ),
+        (
+            "SELECT id, pname FROM mixed_fact_5 \
+             WHERE pname LIKE '%item_14%' AND note IS NOT NULL \
+             ORDER BY id",
+            true,
+        ),
+        (
+            "SELECT d.d_tier, COUNT(*), ROUND(SUM(f.amount * d.d_weight), 2) \
+             FROM mixed_fact_5 f INNER JOIN dim d ON f.region_id = d.d_id \
+             WHERE d.d_tier = 'gold' GROUP BY d.d_tier",
+            true,
+        ),
+    ];
+
+    for &(sql, ordered) in queries {
+        assert_sql_parity(&oracle_ctx, &ctx, sql, ordered).await?;
+    }
+
+    Ok(())
+}
+
+#[cfg(feature = "duckdb")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn duckdb_native_tpch_decimal_date_and_nullable_varchar_sql_parity() -> VortexResult<()> {
+    let tmp = TempDir::new().map_err(|e| vortex_err!("{e}"))?;
+    let db_path = tmp.path().join("tpch_native_types.duckdb");
+    let li_pq_path = tmp.path().join("lineitem_oracle.parquet");
+    let ord_pq_path = tmp.path().join("orders_oracle.parquet");
+    let duckdb_bin =
+        std::env::var("DUCKDB_BIN").unwrap_or_else(|_| "/opt/homebrew/bin/duckdb".into());
+
+    // 300,000 `lineitem` rows (3 DuckDB RowGroups: `0..122_880`, `122_880..245_760`, `245_760..300_000`)
+    // and 75,000 `orders` rows exercising native DuckDB `DECIMAL(4,2)`, `DECIMAL(9,2)`,
+    // `DECIMAL(15,2)`, `DECIMAL(38,4)`, `DATE`, `BIGINT`, `INTEGER`, and nullable `VARCHAR`
+    // (including >8-byte truncated string stats, `DictFsst`, negative decimals, and `NULL`s).
+    let sql = format!(
+        "SET threads = 1;\n\
+         CREATE TABLE orders (\n\
+             o_orderkey BIGINT NOT NULL,\n\
+             o_custkey BIGINT NOT NULL,\n\
+             o_orderstatus VARCHAR NOT NULL,\n\
+             o_totalprice DECIMAL(15, 2) NOT NULL,\n\
+             o_orderdate DATE NOT NULL,\n\
+             o_orderpriority VARCHAR NOT NULL,\n\
+             o_comment VARCHAR\n\
+         );\n\
+         INSERT INTO orders\n\
+         SELECT\n\
+             r + 1 AS o_orderkey,\n\
+             (r % 5000) + 1 AS o_custkey,\n\
+             CASE r % 3 WHEN 0 THEN 'O' WHEN 1 THEN 'F' ELSE 'P' END AS o_orderstatus,\n\
+             CAST(((r % 90000) - 500) * 1.25 AS DECIMAL(15, 2)) AS o_totalprice,\n\
+             DATE '1992-01-01' + CAST(r // 30 AS INTEGER) AS o_orderdate,\n\
+             CASE r % 5\n\
+                 WHEN 0 THEN '1-URGENT'\n\
+                 WHEN 1 THEN '2-HIGH'\n\
+                 WHEN 2 THEN '3-MEDIUM'\n\
+                 WHEN 3 THEN '4-NOT SPECIFIED'\n\
+                 ELSE '5-LOW'\n\
+             END AS o_orderpriority,\n\
+             CASE WHEN r % 7 = 0 THEN NULL\n\
+                  ELSE 'order_comment_prefix_' || LPAD(CAST(r % 250 AS VARCHAR), 4, '0')\n\
+             END AS o_comment\n\
+         FROM range(0, 75000) t(r);\n\
+         CREATE TABLE lineitem (\n\
+             l_orderkey BIGINT NOT NULL,\n\
+             l_linenumber INTEGER NOT NULL,\n\
+             l_quantity DECIMAL(9, 2) NOT NULL,\n\
+             l_extendedprice DECIMAL(15, 2) NOT NULL,\n\
+             l_discount DECIMAL(4, 2) NOT NULL,\n\
+             l_tax DECIMAL(4, 2) NOT NULL,\n\
+             l_ledger_adj DECIMAL(38, 4),\n\
+             l_returnflag VARCHAR NOT NULL,\n\
+             l_linestatus VARCHAR NOT NULL,\n\
+             l_shipdate DATE NOT NULL,\n\
+             l_receiptdate DATE NOT NULL,\n\
+             l_shipmode VARCHAR NOT NULL,\n\
+             l_comment VARCHAR\n\
+         );\n\
+         INSERT INTO lineitem\n\
+         SELECT\n\
+             (r // 4) + 1 AS l_orderkey,\n\
+             CAST((r % 4) + 1 AS INTEGER) AS l_linenumber,\n\
+             CAST((r % 50) + 1 AS DECIMAL(9, 2)) AS l_quantity,\n\
+             CAST(((r % 50) + 1) * 103.75 AS DECIMAL(15, 2)) AS l_extendedprice,\n\
+             CAST((r // 122880) * 0.03 + (r % 3) * 0.01 AS DECIMAL(4, 2)) AS l_discount,\n\
+             CAST((r % 9) * 0.01 AS DECIMAL(4, 2)) AS l_tax,\n\
+             CASE WHEN r % 13 = 0 THEN NULL\n\
+                  ELSE CAST((r - 150000) * 10000.1250 AS DECIMAL(38, 4))\n\
+             END AS l_ledger_adj,\n\
+             CASE r % 3 WHEN 0 THEN 'R' WHEN 1 THEN 'A' ELSE 'N' END AS l_returnflag,\n\
+             CASE WHEN r < 150000 THEN 'F' ELSE 'O' END AS l_linestatus,\n\
+             DATE '1992-01-01' + CAST(r // 120 AS INTEGER) AS l_shipdate,\n\
+             DATE '1992-01-05' + CAST(r // 120 AS INTEGER) AS l_receiptdate,\n\
+             CASE r % 4 WHEN 0 THEN 'MAIL' WHEN 1 THEN 'SHIP' WHEN 2 THEN 'AIR' ELSE 'TRUCK' END AS l_shipmode,\n\
+             CASE WHEN r % 9 = 0 THEN NULL\n\
+                  ELSE 'carefully_packaged_shipment_' || LPAD(CAST(r % 500 AS VARCHAR), 4, '0')\n\
+             END AS l_comment\n\
+         FROM range(0, 300000) t(r);\n\
+         CHECKPOINT;\n\
+         COPY lineitem TO '{}' (FORMAT PARQUET);\n\
+         COPY orders TO '{}' (FORMAT PARQUET);\n",
+        li_pq_path.display(),
+        ord_pq_path.display(),
+    );
+
+    let out = std::process::Command::new(&duckdb_bin)
+        .arg(&db_path)
+        .arg("-c")
+        .arg(&sql)
+        .output()
+        .map_err(|e| vortex_err!("Failed to spawn duckdb CLI ({duckdb_bin}): {e}"))?;
+    vortex_ensure!(
+        out.status.success(),
+        "duckdb CLI failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let df_cfg = SessionConfig::new().with_target_partitions(4);
+    let oracle_ctx = SessionContext::new_with_config(df_cfg.clone());
+    oracle_ctx
+        .register_parquet(
+            "lineitem",
+            li_pq_path.to_string_lossy().as_ref(),
+            Default::default(),
+        )
+        .await
+        .map_err(|e| vortex_err!("{e}"))?;
+    oracle_ctx
+        .register_parquet(
+            "orders",
+            ord_pq_path.to_string_lossy().as_ref(),
+            Default::default(),
+        )
+        .await
+        .map_err(|e| vortex_err!("{e}"))?;
+
+    let duck_state = register_scandal_rules(
+        datafusion::execution::SessionStateBuilder::new()
+            .with_config(df_cfg)
+            .with_default_features(),
+    )
+    .build();
+    let duck_ctx = SessionContext::new_with_state(duck_state);
+    for tbl in ["lineitem", "orders"] {
+        let prov =
+            ScandalTableProvider::try_from_duckdb_path(&db_path, tbl, ScandalTableConfig::new())
+                .await
+                .map_err(|e| vortex_err!("{e}"))?;
+        duck_ctx
+            .register_table(tbl, Arc::new(prov))
+            .map_err(|e| vortex_err!("{e}"))?;
+    }
+
+    // 1. Verify static RowGroup pruning on BOTH `DATE` (`l_shipdate >= DATE '1997-08-01'`) and
+    //    `DECIMAL(4, 2)` (`l_discount >= 0.06`, which holds ONLY in RG 2 `245_760..300_000`)!
+    let q6_prune_sql = "SELECT SUM(l_extendedprice * l_discount) AS revenue \
+                        FROM lineitem \
+                        WHERE l_shipdate >= DATE '1997-08-01' \
+                          AND l_discount BETWEEN 0.06 AND 0.08 \
+                          AND l_quantity < 24";
+    let q6_phys = duck_ctx
+        .sql(q6_prune_sql)
+        .await
+        .map_err(|e| vortex_err!("{e}"))?
+        .create_physical_plan()
+        .await
+        .map_err(|e| vortex_err!("{e}"))?;
+    let q6_execs = collect_scandal_execs(&q6_phys);
+    let _ = collect(Arc::clone(&q6_phys), duck_ctx.task_ctx())
+        .await
+        .map_err(|e| vortex_err!("{e}"))?;
+    let q6_pruned = q6_execs[0].telemetry().scan.zones_pruned_static;
+    vortex_ensure!(
+        q6_pruned >= 2,
+        "Expected DATE + DECIMAL BaseStatistics to prune >= 2/3 RowGroups on Q6, got {q6_pruned}"
+    );
+
+    // 2. Verify open-time dynamic filter RowGroup pruning across `orders -> lineitem` HashJoin!
+    let join_prune_sql = "SELECT o.o_orderpriority, COUNT(*) AS cnt, \
+                                 SUM(l.l_extendedprice * (1 - l.l_discount)) AS rev \
+                          FROM orders o \
+                          INNER JOIN lineitem l ON o.o_orderkey = l.l_orderkey \
+                          WHERE o.o_orderdate >= DATE '1998-06-01' \
+                          GROUP BY o.o_orderpriority \
+                          ORDER BY o.o_orderpriority";
+    let join_phys = duck_ctx
+        .sql(join_prune_sql)
+        .await
+        .map_err(|e| vortex_err!("{e}"))?
+        .create_physical_plan()
+        .await
+        .map_err(|e| vortex_err!("{e}"))?;
+    let join_execs = collect_scandal_execs(&join_phys);
+    let _ = collect(Arc::clone(&join_phys), duck_ctx.task_ctx())
+        .await
+        .map_err(|e| vortex_err!("{e}"))?;
+    let total_dyn_pruned: u64 = join_execs
+        .iter()
+        .map(|e| e.telemetry().scan.zones_pruned_dynamic)
+        .sum();
+    vortex_ensure!(
+        total_dyn_pruned >= 2,
+        "Expected HashJoin dynamic filter to prune >= 2 lineitem RowGroups, got {total_dyn_pruned}"
+    );
+
+    // 2b. Verify same-column static + HashJoin dynamic pruning (`l.l_orderkey >= 1` merges in place
+    //     with `HashJoin`'s dynamic `l_orderkey` bounds inside `Blueprint::compile`, so `open_conjuncts.len() == static_conjuncts.len()`)!
+    let same_col_join_sql = "SELECT o.o_orderpriority, COUNT(*) AS cnt, \
+                                    SUM(l.l_extendedprice * (1 - l.l_discount)) AS rev \
+                             FROM orders o \
+                             INNER JOIN lineitem l ON o.o_orderkey = l.l_orderkey \
+                             WHERE o.o_orderdate >= DATE '1998-06-01' AND l.l_orderkey >= 1 \
+                             GROUP BY o.o_orderpriority \
+                             ORDER BY o.o_orderpriority";
+    let same_col_phys = duck_ctx
+        .sql(same_col_join_sql)
+        .await
+        .map_err(|e| vortex_err!("{e}"))?
+        .create_physical_plan()
+        .await
+        .map_err(|e| vortex_err!("{e}"))?;
+    let same_col_execs = collect_scandal_execs(&same_col_phys);
+    let _ = collect(Arc::clone(&same_col_phys), duck_ctx.task_ctx())
+        .await
+        .map_err(|e| vortex_err!("{e}"))?;
+    let same_col_dyn_pruned: u64 = same_col_execs
+        .iter()
+        .map(|e| e.telemetry().scan.zones_pruned_dynamic)
+        .sum();
+    vortex_ensure!(
+        same_col_dyn_pruned >= 2,
+        "Expected same-column static + HashJoin dynamic filter to prune >= 2 lineitem RowGroups, got {same_col_dyn_pruned}"
+    );
+
+    // 3. Full SQL parity across DECIMAL(4/9/15/38), DATE, EXTRACT, TopK, EXISTS, LEFT JOIN, and NULLs!
+    for sql in [
+        // Q1-style DECIMAL(15,2) + DECIMAL(4,2) + DATE filter
+        "SELECT l_returnflag, l_linestatus, SUM(l_quantity), SUM(l_extendedprice), \
+                SUM(l_extendedprice * (1 - l_discount)), \
+                SUM(l_extendedprice * (1 - l_discount) * (1 + l_tax)), COUNT(*) \
+         FROM lineitem \
+         WHERE l_shipdate <= DATE '1998-09-02' \
+         GROUP BY l_returnflag, l_linestatus \
+         ORDER BY l_returnflag, l_linestatus",
+        q6_prune_sql,
+        join_prune_sql,
+        same_col_join_sql,
+        // DECIMAL(38, 4) negative/positive/NULL aggregation + truncated >8B VARCHAR LIKE
+        "SELECT COUNT(*), COUNT(l_ledger_adj), MIN(l_ledger_adj), MAX(l_ledger_adj), SUM(l_ledger_adj) \
+         FROM lineitem \
+         WHERE l_comment LIKE 'carefully_packaged_shipment_004%'",
+        // Q4-style EXISTS semi-join + DATE interval
+        "SELECT o_orderpriority, COUNT(*) \
+         FROM orders \
+         WHERE o_orderdate >= DATE '1995-07-01' AND o_orderdate < DATE '1995-10-01' \
+           AND EXISTS (SELECT 1 FROM lineitem WHERE l_orderkey = o_orderkey AND l_shipdate < l_receiptdate) \
+         GROUP BY o_orderpriority \
+         ORDER BY o_orderpriority",
+        // Q13/Q22-style LEFT OUTER JOIN + IS NULL + EXTRACT(YEAR FROM DATE) + negative DECIMAL(15,2)
+        "SELECT EXTRACT(YEAR FROM o.o_orderdate) AS yr, COUNT(*), SUM(o.o_totalprice) \
+         FROM orders o \
+         LEFT JOIN lineitem l ON o.o_orderkey = l.l_orderkey AND l.l_shipmode = 'AIR' \
+         WHERE l.l_orderkey IS NULL AND o.o_comment IS NULL AND o.o_totalprice < 0 \
+         GROUP BY yr \
+         ORDER BY yr",
+        // TopK ORDER BY DATE DESC LIMIT 10 (exercising TopKZoneOrderRule on ExtDType::<Date>)
+        "SELECT l_orderkey, l_linenumber, l_shipdate, l_extendedprice \
+         FROM lineitem \
+         ORDER BY l_shipdate DESC, l_orderkey DESC, l_linenumber DESC \
+         LIMIT 10",
+    ] {
+        assert_sql_parity(&oracle_ctx, &duck_ctx, sql, true).await?;
     }
 
     Ok(())

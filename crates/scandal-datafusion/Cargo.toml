@@ -7,6 +7,7 @@ license.workspace = true
 
 [features]
 default = []
+duckdb = ["dep:scandal-duckdb-format"]
 iceberg = ["dep:scandal-iceberg"]
 orc = ["dep:scandal-orc"]
 probe = ["scandal/probe", "scandal-vortex/probe", "scandal-parquet/probe"]
@@ -15,6 +16,7 @@ probe = ["scandal/probe", "scandal-vortex/probe", "scandal-parquet/probe"]
 scandal = { path = "../scandal", default-features = false, features = ["arrow"] }
 scandal-vortex = { path = "../scandal-vortex", default-features = false }
 scandal-parquet = { path = "../scandal-parquet", default-features = false }
+scandal-duckdb-format = { workspace = true, optional = true }
 scandal-iceberg = { path = "../scandal-iceberg", optional = true }
 scandal-orc = { path = "../scandal-orc", optional = true }
 datafusion = { workspace = true, features = ["sql", "string_expressions"] }

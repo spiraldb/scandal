@@ -170,10 +170,10 @@ enum ActiveBgWorker {
         notify: Arc<Notify>,
         abort: tokio::task::AbortHandle,
     },
-    DedicatedThread {
+    DedicatedThreads {
         stop: Arc<AtomicBool>,
         notify: Arc<Notify>,
-        join: std::thread::JoinHandle<()>,
+        joins: Vec<std::thread::JoinHandle<()>>,
     },
 }
 
@@ -317,34 +317,85 @@ impl SharedIoPump {
     /// Notifies the pump that new formable demand is queued in `IoScheduler` (or drives inline
     /// when `HostIoDriver::is_synchronous()` in `SharedRuntime` mode!).
     pub fn kick(self: &Arc<Self>) {
-        // Fast inline path for zero-latency synchronous drivers (`MemoryObjectDriver`, `LocalFileDriver`)
-        // in `SharedRuntime` mode: zero Tokio task hop and zero `Box::pin`, while recording exact `IoPumpMetrics`!
         if self.mode == IoPumpMode::SharedRuntime && self.io_driver.is_synchronous() {
-            self.drive_inline_sync();
+            let _ = self.drive_inline_sync(usize::MAX);
             return;
         }
 
         self.telemetry.mark_kick();
         let notify = self.ensure_background_started();
-        notify.notify_one();
+        if self.io_driver.is_synchronous() {
+            notify.notify_waiters();
+        } else {
+            notify.notify_one();
+        }
     }
 
-    fn drive_inline_sync(&self) {
-        let mut reads: Vec<PhysicalRead> = Vec::new();
-        self.scheduler.take_reads(MAX_PUMP_DRAIN_BATCH, &mut reads);
-        if reads.is_empty() {
-            return;
-        }
-        self.telemetry.pump_wakes.fetch_add(1, Ordering::Relaxed);
-        self.telemetry.on_dispatch_batch(reads.len());
-        for pr in reads {
-            let id = pr.id;
-            if let Some(res) = self.io_driver.execute_read_sync(pr) {
-                let nbytes = res.as_ref().map_or(0, |r| r.bytes.len());
-                self.telemetry.on_complete_one(nbytes);
-                self.scheduler.complete(id, res);
+    fn drive_inline_sync(self: &Arc<Self>, max_reads: usize) -> usize {
+        let mut reads: Vec<PhysicalRead> = Vec::with_capacity(1);
+        let mut woke_once = false;
+        let mut executed = 0_usize;
+        while executed < max_reads {
+            reads.clear();
+            self.scheduler.take_reads(1, &mut reads);
+            if reads.is_empty() {
+                break;
+            }
+            if !woke_once {
+                woke_once = true;
+                self.telemetry.pump_wakes.fetch_add(1, Ordering::Relaxed);
+            }
+            self.telemetry.on_dispatch_batch(reads.len());
+            let mut saw_async = false;
+            for pr in reads.drain(..) {
+                executed += 1;
+                let id = pr.id;
+                if let Some(res) = self.io_driver.execute_read_sync(pr.clone()) {
+                    let nbytes = res.as_ref().map_or(0, |r| r.bytes.len());
+                    self.telemetry.on_complete_one(nbytes);
+                    self.scheduler.complete(id, res);
+                } else {
+                    saw_async = true;
+                    self.dispatch_async_fallback(pr);
+                }
+            }
+            if saw_async {
+                let notify = self.ensure_background_started();
+                notify.notify_one();
+                break;
             }
         }
+        executed
+    }
+
+    fn dispatch_async_fallback(self: &Arc<Self>, pr: PhysicalRead) {
+        let id = pr.id;
+        let drv = Arc::clone(&self.io_driver);
+        let sched = Arc::clone(&self.scheduler);
+        let telem = Arc::clone(&self.telemetry);
+        if let Ok(rt_handle) = tokio::runtime::Handle::try_current() {
+            rt_handle.spawn(async move {
+                let res = drv.execute_read(pr).await;
+                let nbytes = res.as_ref().map_or(0, |r| r.bytes.len());
+                telem.on_complete_one(nbytes);
+                sched.complete(id, res);
+            });
+            return;
+        }
+        std::thread::spawn(move || {
+            let res = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt.block_on(drv.execute_read(pr)),
+                Err(e) => Err(Arc::new(vortex_error::vortex_err!(
+                    "Failed to build fallback runtime for async read: {e}"
+                ))),
+            };
+            let nbytes = res.as_ref().map_or(0, |r| r.bytes.len());
+            telem.on_complete_one(nbytes);
+            sched.complete(id, res);
+        });
     }
 
     fn ensure_background_started(self: &Arc<Self>) -> Arc<Notify> {
@@ -358,7 +409,7 @@ impl SharedIoPump {
         if let Some(ref existing) = guard.active {
             let n = match existing {
                 ActiveBgWorker::SharedTask { notify, .. }
-                | ActiveBgWorker::DedicatedThread { notify, .. } => Arc::clone(notify),
+                | ActiveBgWorker::DedicatedThreads { notify, .. } => Arc::clone(notify),
             };
             return n;
         }
@@ -398,26 +449,33 @@ impl SharedIoPump {
                     Arc::clone(&stop),
                     Arc::clone(&notify),
                 ) {
-                    guard.active = Some(ActiveBgWorker::DedicatedThread {
+                    guard.active = Some(ActiveBgWorker::DedicatedThreads {
                         stop,
                         notify: Arc::clone(&notify),
-                        join: th,
+                        joins: vec![th],
                     });
                     self.has_active_bg.store(true, Ordering::Release);
                 }
             }
             IoPumpMode::DedicatedThread => {
-                if let Some(th) = spawn_dedicated_pump_thread(
-                    sched,
-                    driver,
-                    telem,
-                    Arc::clone(&stop),
-                    Arc::clone(&notify),
-                ) {
-                    guard.active = Some(ActiveBgWorker::DedicatedThread {
+                let nthreads = if driver.is_synchronous() { 4 } else { 1 };
+                let mut joins = Vec::with_capacity(nthreads);
+                for _ in 0..nthreads {
+                    if let Some(th) = spawn_dedicated_pump_thread(
+                        Arc::clone(&sched),
+                        Arc::clone(&driver),
+                        Arc::clone(&telem),
+                        Arc::clone(&stop),
+                        Arc::clone(&notify),
+                    ) {
+                        joins.push(th);
+                    }
+                }
+                if !joins.is_empty() {
+                    guard.active = Some(ActiveBgWorker::DedicatedThreads {
                         stop,
                         notify: Arc::clone(&notify),
-                        join: th,
+                        joins,
                     });
                     self.has_active_bg.store(true, Ordering::Release);
                 }
@@ -442,11 +500,17 @@ impl SharedIoPump {
                     notify.notify_waiters();
                     abort.abort();
                 }
-                ActiveBgWorker::DedicatedThread { stop, notify, join } => {
+                ActiveBgWorker::DedicatedThreads {
+                    stop,
+                    notify,
+                    joins,
+                } => {
                     stop.store(true, Ordering::Release);
                     notify.notify_waiters();
-                    if !join.is_finished() {
-                        guard.retired_threads.push(join);
+                    for join in joins {
+                        if !join.is_finished() {
+                            guard.retired_threads.push(join);
+                        }
                     }
                 }
             }
@@ -472,10 +536,14 @@ impl SharedIoPump {
                         notify.notify_waiters();
                         abort.abort();
                     }
-                    ActiveBgWorker::DedicatedThread { stop, notify, join } => {
+                    ActiveBgWorker::DedicatedThreads {
+                        stop,
+                        notify,
+                        joins: active_joins,
+                    } => {
                         stop.store(true, Ordering::Release);
                         notify.notify_waiters();
-                        joins.push(join);
+                        joins.extend(active_joins);
                     }
                 }
             }
@@ -539,21 +607,30 @@ async fn run_pump_loop(
         // any `IoScheduler::flush` occurring during or after `take_reads` bumps the epoch past
         // `driver_waiter`, so `driver_waiter.register(...)` below is guaranteed to return `true`!
         let driver_waiter: Waiter = sched.driver_waiter();
+        let sync_driver = driver.is_synchronous();
+        let batch_cap = if sync_driver { 2 } else { MAX_PUMP_DRAIN_BATCH };
 
         loop {
+            telem.consume_wake_lag();
             scratch.clear();
-            let popped = sched.take_reads(MAX_PUMP_DRAIN_BATCH, &mut scratch);
+            let popped = sched.take_reads(batch_cap, &mut scratch);
             if popped == 0 {
                 break;
             }
             telem.on_dispatch_batch(popped);
             for pr in scratch.drain(..) {
                 let id = pr.id;
-                let drv = Arc::clone(&driver);
-                in_flight.push(async move {
-                    let res = drv.execute_read(pr).await;
-                    (id, res)
-                });
+                if sync_driver && let Some(res) = driver.execute_read_sync(pr.clone()) {
+                    let nbytes = res.as_ref().map_or(0, |r| r.bytes.len());
+                    telem.on_complete_one(nbytes);
+                    sched.complete(id, res);
+                } else {
+                    let drv = Arc::clone(&driver);
+                    in_flight.push(async move {
+                        let res = drv.execute_read(pr).await;
+                        (id, res)
+                    });
+                }
             }
         }
 
@@ -569,29 +646,30 @@ async fn run_pump_loop(
             if stop.load(Ordering::Acquire) {
                 return Poll::Ready(None);
             }
-            if !in_flight.is_empty()
-                && let Poll::Ready(Some(done)) = Pin::new(&mut in_flight).poll_next(cx)
+            let mut drained_any = false;
+            while !in_flight.is_empty()
+                && let Poll::Ready(Some((id, res))) = Pin::new(&mut in_flight).poll_next(cx)
             {
-                return Poll::Ready(Some(Some(done)));
+                let nbytes = res.as_ref().map_or(0, |r| r.bytes.len());
+                telem.on_complete_one(nbytes);
+                sched.complete(id, res);
+                drained_any = true;
+            }
+            if drained_any {
+                return Poll::Ready(Some(()));
             }
             if notified.as_mut().poll(cx).is_ready() {
-                return Poll::Ready(Some(None));
+                return Poll::Ready(Some(()));
             }
             if driver_waiter.register(cx.waker().clone()) {
-                return Poll::Ready(Some(None));
+                return Poll::Ready(Some(()));
             }
             Poll::Pending
         })
         .await;
 
-        match step_outcome {
-            None => break,
-            Some(Some((id, res))) => {
-                let nbytes = res.as_ref().map_or(0, |r| r.bytes.len());
-                telem.on_complete_one(nbytes);
-                sched.complete(id, res);
-            }
-            Some(None) => {}
+        if step_outcome.is_none() {
+            break;
         }
     }
 }

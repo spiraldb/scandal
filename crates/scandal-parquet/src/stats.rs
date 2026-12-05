@@ -12,7 +12,7 @@
 //!    `StatisticsConverter::data_page_row_counts`'s `page_locations.last().unwrap()` panic!
 
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use arrow_array::{Array, ArrayRef as ArrowArrayRef, BooleanArray, UInt64Array};
 use arrow_schema::{DataType, Field};
@@ -710,6 +710,15 @@ enum ColumnZoneData {
     Unavailable,
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RowGroupZoneCache {
+    raw_bounds: Arc<OnceLock<ZoneBounds>>,
+    col_cache: Arc<RwLock<FxHashMap<FieldId, ColumnZoneData>>>,
+    leaf_cache: Arc<RwLock<FxHashMap<usize, ColumnZoneData>>>,
+}
+
+type ResolvedWindowBounds = (ZoneBounds, Option<Arc<[Range<u64>]>>);
+
 /// Per-RowGroup `EvidenceSource` combining ragged Parquet `ColumnIndex` page stats, RowGroup fallback
 /// stats, and Split-Block Bloom Filters (`ParquetBloomStore`).
 pub struct ParquetZoneSource {
@@ -719,10 +728,9 @@ pub struct ParquetZoneSource {
     schema_map: ParquetSchemaMap,
     session: VortexSession,
     bloom_store: Arc<ParquetBloomStore>,
-    bounds: ZoneBounds,
-    orig_subranges: Option<Arc<[Range<u64>]>>,
-    col_cache: RwLock<FxHashMap<FieldId, ColumnZoneData>>,
-    leaf_cache: RwLock<FxHashMap<usize, ColumnZoneData>>,
+    windows: Option<Arc<[Range<u64>]>>,
+    shared_cache: RowGroupZoneCache,
+    resolved_bounds: OnceLock<ResolvedWindowBounds>,
 }
 
 impl std::fmt::Debug for ParquetZoneSource {
@@ -730,14 +738,14 @@ impl std::fmt::Debug for ParquetZoneSource {
         f.debug_struct("ParquetZoneSource")
             .field("row_group_idx", &self.row_group_idx)
             .field("rg_rows", &self.rg_rows)
-            .field("num_zones", &self.bounds.len())
+            .field("num_zones", &self.bounds_ref().len())
             .finish_non_exhaustive()
     }
 }
 
 impl ParquetZoneSource {
-    /// Constructs a `ParquetZoneSource` for `row_group_idx`, computing the elementary ragged zone
-    /// cut-points across any already-loaded `OffsetIndex` columns in this row group.
+    /// Constructs a `ParquetZoneSource` for `row_group_idx`, deferring ragged `OffsetIndex` cut-point
+    /// computation until zone bounds are actually queried.
     #[must_use]
     pub fn new(
         row_group_idx: usize,
@@ -746,8 +754,25 @@ impl ParquetZoneSource {
         session: VortexSession,
         bloom_store: Arc<ParquetBloomStore>,
     ) -> Self {
+        Self::new_with_cache(
+            row_group_idx,
+            metadata,
+            schema_map,
+            session,
+            bloom_store,
+            RowGroupZoneCache::default(),
+        )
+    }
+
+    pub(crate) fn new_with_cache(
+        row_group_idx: usize,
+        metadata: Arc<ParquetMetaData>,
+        schema_map: ParquetSchemaMap,
+        session: VortexSession,
+        bloom_store: Arc<ParquetBloomStore>,
+        shared_cache: RowGroupZoneCache,
+    ) -> Self {
         let rg_rows = u64::try_from(metadata.row_group(row_group_idx).num_rows()).unwrap_or(0);
-        let bounds = Self::compute_elementary_bounds(&metadata, row_group_idx, rg_rows);
         Self {
             row_group_idx,
             rg_rows,
@@ -755,10 +780,9 @@ impl ParquetZoneSource {
             schema_map,
             session,
             bloom_store,
-            bounds,
-            orig_subranges: None,
-            col_cache: RwLock::new(FxHashMap::default()),
-            leaf_cache: RwLock::new(FxHashMap::default()),
+            windows: None,
+            shared_cache,
+            resolved_bounds: OnceLock::new(),
         }
     }
 
@@ -774,49 +798,37 @@ impl ParquetZoneSource {
         session: VortexSession,
         bloom_store: Arc<ParquetBloomStore>,
     ) -> Self {
+        Self::new_for_windows_with_cache(
+            row_group_idx,
+            windows,
+            metadata,
+            schema_map,
+            session,
+            bloom_store,
+            RowGroupZoneCache::default(),
+        )
+    }
+
+    pub(crate) fn new_for_windows_with_cache(
+        row_group_idx: usize,
+        windows: &[Range<u64>],
+        metadata: Arc<ParquetMetaData>,
+        schema_map: ParquetSchemaMap,
+        session: VortexSession,
+        bloom_store: Arc<ParquetBloomStore>,
+        shared_cache: RowGroupZoneCache,
+    ) -> Self {
         let rg_rows = u64::try_from(metadata.row_group(row_group_idx).num_rows()).unwrap_or(0);
         if windows.len() == 1 && windows[0] == (0..rg_rows) {
-            return Self::new(row_group_idx, metadata, schema_map, session, bloom_store);
+            return Self::new_with_cache(
+                row_group_idx,
+                metadata,
+                schema_map,
+                session,
+                bloom_store,
+                shared_cache,
+            );
         }
-        let raw_bounds = Self::compute_elementary_bounds(&metadata, row_group_idx, rg_rows);
-        let mut compacted_ranges = Vec::new();
-        let mut orig_ranges = Vec::new();
-        let mut compacted_cursor = 0_u64;
-
-        for win in windows {
-            if win.start >= win.end {
-                continue;
-            }
-            for z_idx in 0..raw_bounds.len() {
-                let Some(raw_sub) = raw_bounds.range(z_idx) else {
-                    continue;
-                };
-                if raw_sub.end <= win.start {
-                    continue;
-                }
-                if raw_sub.start >= win.end {
-                    break;
-                }
-                let ov_start = raw_sub.start.max(win.start);
-                let ov_end = raw_sub.end.min(win.end);
-                if ov_start < ov_end {
-                    let seg_len = ov_end - ov_start;
-                    compacted_ranges.push(compacted_cursor..(compacted_cursor + seg_len));
-                    orig_ranges.push(ov_start..ov_end);
-                    compacted_cursor = compacted_cursor.saturating_add(seg_len);
-                }
-            }
-        }
-
-        let bounds = if compacted_ranges.is_empty() {
-            ZoneBounds::Fixed {
-                zone_len: 0,
-                row_count: 0,
-            }
-        } else {
-            ZoneBounds::Ragged(Arc::from(compacted_ranges))
-        };
-
         Self {
             row_group_idx,
             rg_rows,
@@ -824,17 +836,75 @@ impl ParquetZoneSource {
             schema_map,
             session,
             bloom_store,
-            bounds,
-            orig_subranges: Some(Arc::from(orig_ranges)),
-            col_cache: RwLock::new(FxHashMap::default()),
-            leaf_cache: RwLock::new(FxHashMap::default()),
+            windows: Some(Arc::from(windows)),
+            shared_cache,
+            resolved_bounds: OnceLock::new(),
         }
     }
 
+    pub(crate) fn shared_cache(&self) -> RowGroupZoneCache {
+        self.shared_cache.clone()
+    }
+
+    fn resolved(&self) -> &ResolvedWindowBounds {
+        self.resolved_bounds.get_or_init(|| {
+            let raw_bounds = self.shared_cache.raw_bounds.get_or_init(|| {
+                Self::compute_elementary_bounds(&self.metadata, self.row_group_idx, self.rg_rows)
+            });
+            let Some(ref wins) = self.windows else {
+                return (raw_bounds.clone(), None);
+            };
+            let mut compacted_ranges = Vec::new();
+            let mut orig_ranges = Vec::new();
+            let mut compacted_cursor = 0_u64;
+
+            for win in wins.iter() {
+                if win.start >= win.end {
+                    continue;
+                }
+                for z_idx in 0..raw_bounds.len() {
+                    let Some(raw_sub) = raw_bounds.range(z_idx) else {
+                        continue;
+                    };
+                    if raw_sub.end <= win.start {
+                        continue;
+                    }
+                    if raw_sub.start >= win.end {
+                        break;
+                    }
+                    let ov_start = raw_sub.start.max(win.start);
+                    let ov_end = raw_sub.end.min(win.end);
+                    if ov_start < ov_end {
+                        let seg_len = ov_end - ov_start;
+                        compacted_ranges.push(compacted_cursor..(compacted_cursor + seg_len));
+                        orig_ranges.push(ov_start..ov_end);
+                        compacted_cursor = compacted_cursor.saturating_add(seg_len);
+                    }
+                }
+            }
+
+            let bounds = if compacted_ranges.is_empty() {
+                ZoneBounds::Fixed {
+                    zone_len: 0,
+                    row_count: 0,
+                }
+            } else {
+                ZoneBounds::Ragged(Arc::from(compacted_ranges))
+            };
+            (bounds, Some(Arc::from(orig_ranges)))
+        })
+    }
+
+    #[inline]
+    fn bounds_ref(&self) -> &ZoneBounds {
+        &self.resolved().0
+    }
+
     fn orig_subrange(&self, z_idx: usize) -> Option<Range<u64>> {
-        match &self.orig_subranges {
-            Some(orig) => orig.get(z_idx).cloned(),
-            None => self.bounds.range(z_idx),
+        let (bounds, orig) = self.resolved();
+        match orig {
+            Some(o) => o.get(z_idx).cloned(),
+            None => bounds.range(z_idx),
         }
     }
 
@@ -896,7 +966,7 @@ impl ParquetZoneSource {
     }
 
     fn get_or_extract_column(&self, col: FieldId) -> VortexResult<ColumnZoneData> {
-        if let Some(cached) = self.col_cache.read().get(&col).cloned() {
+        if let Some(cached) = self.shared_cache.col_cache.read().get(&col).cloned() {
             return Ok(cached);
         }
 
@@ -917,7 +987,7 @@ impl ParquetZoneSource {
             ColumnZoneData::Unavailable
         };
 
-        let mut guard = self.col_cache.write();
+        let mut guard = self.shared_cache.col_cache.write();
         let entry = guard.entry(col).or_insert_with(|| extracted.clone());
         Ok(entry.clone())
     }
@@ -942,7 +1012,7 @@ impl ParquetZoneSource {
         leaf_idx: usize,
         arrow_field: &Field,
     ) -> VortexResult<ColumnZoneData> {
-        if let Some(cached) = self.leaf_cache.read().get(&leaf_idx).cloned() {
+        if let Some(cached) = self.shared_cache.leaf_cache.read().get(&leaf_idx).cloned() {
             return Ok(cached);
         }
         let extracted = if let Some((ranges, stats)) =
@@ -964,7 +1034,7 @@ impl ParquetZoneSource {
         } else {
             ColumnZoneData::Unavailable
         };
-        let mut guard = self.leaf_cache.write();
+        let mut guard = self.shared_cache.leaf_cache.write();
         let entry = guard.entry(leaf_idx).or_insert_with(|| extracted.clone());
         Ok(entry.clone())
     }
@@ -1105,26 +1175,23 @@ impl ParquetZoneSource {
         let mut io_sess = sched.session(&scope);
         let mut io_cx = IoCx::new(&sched, &mut io_sess, Some(&scope));
         let mut exec_ctx = EvidenceEvaluator::pruning_execution_ctx();
-        let nzones = self.bounds.len();
+        let bounds = self.bounds_ref();
+        let nzones = bounds.len();
 
         for conjunct in conjuncts {
             let Some(ref proof) = conjunct.falsify_proof else {
                 continue;
             };
-            let Some(res) = EvidenceEvaluator::eval_proof_now(
-                proof,
-                self,
-                &self.bounds,
-                &mut io_cx,
-                &mut exec_ctx,
-            ) else {
+            let Some(res) =
+                EvidenceEvaluator::eval_proof_now(proof, self, bounds, &mut io_cx, &mut exec_ctx)
+            else {
                 continue;
             };
             let mask = res?;
             let mut falsified_runs = Vec::new();
             for z_idx in 0..nzones.min(mask.len()) {
                 if mask.value(z_idx)
-                    && let Some(sub) = self.bounds.range(z_idx)
+                    && let Some(sub) = bounds.range(z_idx)
                 {
                     falsified_runs.push(sub);
                 }
@@ -1184,25 +1251,26 @@ impl ParquetZoneSource {
         }
 
         // Step 2: Evaluate `falsify_proof` and `satisfy_proof` vector-wise across elementary zones.
-        let nzones = self.bounds.len();
+        let bounds = self.bounds_ref().clone();
+        let nzones = bounds.len();
         let mut exec_ctx = EvidenceEvaluator::pruning_execution_ctx();
         let falsify_mask = match &conjunct.falsify_proof {
-            Some(proof) => Some(
-                EvidenceEvaluator::eval_proof(proof, self, &self.bounds, io, &mut exec_ctx).await?,
-            ),
+            Some(proof) => {
+                Some(EvidenceEvaluator::eval_proof(proof, self, &bounds, io, &mut exec_ctx).await?)
+            }
             None => None,
         };
         let satisfy_mask = match &conjunct.satisfy_proof {
-            Some(proof) => Some(
-                EvidenceEvaluator::eval_proof(proof, self, &self.bounds, io, &mut exec_ctx).await?,
-            ),
+            Some(proof) => {
+                Some(EvidenceEvaluator::eval_proof(proof, self, &bounds, io, &mut exec_ctx).await?)
+            }
             None => None,
         };
 
         let mut falsified_runs = Vec::new();
         let mut satisfied_runs = Vec::new();
         for z_idx in 0..nzones {
-            let Some(sub) = self.bounds.range(z_idx) else {
+            let Some(sub) = bounds.range(z_idx) else {
                 continue;
             };
             if falsify_mask
@@ -1237,7 +1305,7 @@ impl ParquetZoneSource {
         zone_idx: usize,
         col: FieldId,
     ) -> Option<std::borrow::Cow<'_, ZoneStats>> {
-        let compacted_sub = self.bounds.range(zone_idx)?;
+        let compacted_sub = self.bounds_ref().range(zone_idx)?;
         let orig_sub = self.orig_subrange(zone_idx).unwrap_or(compacted_sub);
         let data = self.get_or_extract_column(col).ok()?;
         Self::stats_for_subrange(&data, &orig_sub, self.rg_rows).map(std::borrow::Cow::Owned)
@@ -1251,7 +1319,7 @@ impl ParquetZoneSource {
         path: &scandal::plan::FieldPath,
         _root_dtype: Option<&DType>,
     ) -> Option<std::borrow::Cow<'_, ZoneStats>> {
-        let compacted_sub = self.bounds.range(zone_idx)?;
+        let compacted_sub = self.bounds_ref().range(zone_idx)?;
         let orig_sub = self.orig_subrange(zone_idx).unwrap_or(compacted_sub);
         let parquet_schema = self.metadata.file_metadata().schema_descr();
         let (leaf_idx, arrow_field) = self
@@ -1295,7 +1363,7 @@ impl EvidenceSource for ParquetRowGroupEvidence {
 
 impl EvidenceSource for ParquetZoneSource {
     fn zone_bounds(&self) -> ZoneBounds {
-        self.bounds.clone()
+        self.bounds_ref().clone()
     }
 
     fn bind_zone_stat(
@@ -1337,17 +1405,18 @@ impl EvidenceSource for ParquetZoneSource {
         if matches!(data, ColumnZoneData::Unavailable) {
             return Box::pin(async { Ok(None) });
         }
-        let nzones = self.bounds.len();
+        let bounds = self.bounds_ref();
+        let nzones = bounds.len();
         let mut zones = Vec::with_capacity(nzones);
         for z_idx in 0..nzones {
-            let Some(compacted_sub) = self.bounds.range(z_idx) else {
+            let Some(compacted_sub) = bounds.range(z_idx) else {
                 zones.push(None);
                 continue;
             };
             let orig_sub = self.orig_subrange(z_idx).unwrap_or(compacted_sub);
             zones.push(Self::stats_for_subrange(&data, &orig_sub, self.rg_rows));
         }
-        let res = ZoneStats::bind_stat_array(&zones, &self.bounds, input.dtype(), agg, stat_dtype);
+        let res = ZoneStats::bind_stat_array(&zones, bounds, input.dtype(), agg, stat_dtype);
         Box::pin(async move { res })
     }
 
@@ -1360,7 +1429,8 @@ impl EvidenceSource for ParquetZoneSource {
         let req = req.clone();
         let live_flags = live_zones.live.clone();
         Box::pin(async move {
-            let n = self.bounds.len();
+            let bounds = self.bounds_ref();
+            let n = bounds.len();
             let mut partials = Vec::with_capacity(n);
             let col_data = if req.is_row_count() {
                 None
@@ -1388,7 +1458,7 @@ impl EvidenceSource for ParquetZoneSource {
                     partials.push(None);
                     continue;
                 }
-                let Some(compacted_sub) = self.bounds.range(z_idx) else {
+                let Some(compacted_sub) = bounds.range(z_idx) else {
                     partials.push(None);
                     continue;
                 };

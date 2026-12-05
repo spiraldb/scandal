@@ -2,6 +2,7 @@
 
 use rustc_hash::FxHashMap;
 use vortex_array::ArrayRef;
+use vortex_mask::Mask;
 
 use crate::plan::{RowSet, SlotId};
 
@@ -74,6 +75,30 @@ impl ColumnCache {
             *existing = array;
         } else {
             bucket.push((rows, array));
+        }
+    }
+
+    /// Narrows any cached arrays keyed by `prev_rows` in-place to `next_rows` via `mask` so
+    /// projected columns decoded by earlier filter steps remain warm across subsequent static and
+    /// dynamic filter steps without re-decoding.
+    pub fn narrow_rows(&mut self, prev_rows: &RowSet, next_rows: &RowSet, mask: &Mask) {
+        for bucket in self.entries.values_mut() {
+            if bucket.iter().any(|(r, _)| r == next_rows) {
+                bucket.retain(|(r, _)| r != prev_rows);
+                continue;
+            }
+            let mut narrowed = None;
+            if let Some(pos) = bucket.iter().position(|(r, _)| r == prev_rows) {
+                let (_, prev_arr) = bucket.swap_remove(pos);
+                if prev_arr.len() == mask.len()
+                    && let Ok(filtered) = prev_arr.filter(mask.clone())
+                {
+                    narrowed = Some(filtered);
+                }
+            }
+            if let Some(filtered) = narrowed {
+                bucket.push((next_rows.clone(), filtered));
+            }
         }
     }
 

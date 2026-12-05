@@ -208,6 +208,11 @@ impl Scan {
         self.telemetry.snapshot()
     }
 
+    /// Credits `count` runtime-dynamic-filter pruned zones discovered during lazy plan initialization.
+    pub fn record_dynamic_zones_pruned(&self, count: u64) {
+        self.telemetry.add_zones_pruned_dynamic(count);
+    }
+
     /// Returns the shared `IoScheduler`.
     #[must_use]
     pub fn scheduler(&self) -> &Arc<IoScheduler> {

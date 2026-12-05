@@ -1,0 +1,6 @@
+[env]
+DUCKDB_LIB_DIR = "/opt/homebrew/lib"
+DUCKDB_INCLUDE_DIR = "/opt/homebrew/include"
+
+[target.'cfg(target_os = "macos")']
+rustflags = ["-C", "link-arg=-Wl,-rpath,/opt/homebrew/lib"]

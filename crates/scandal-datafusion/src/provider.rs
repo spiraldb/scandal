@@ -24,6 +24,7 @@ use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::file::metadata::ParquetMetaData;
 use parquet::file::statistics::Statistics as ParquetColStats;
 use rustc_hash::FxHashMap;
+use scandal::ScandalRuntime;
 use scandal::budget::SegmentBudget;
 use scandal::compile::{EvidenceEvaluator, ZoneStats};
 use scandal::host::{HostIoDriver, IoPumpMode, LocalFileDriver, ObjectStoreDriver, SharedIoPump};
@@ -101,6 +102,18 @@ pub enum CachedFileMetadata {
         zone_segments: Arc<FxHashMap<u32, BufferHandle>>,
         /// Lazily memoized per-column `(zone_len, [(min, max)])` bounds across queries.
         decoded_zone_bounds: Arc<RwLock<CachedVortexZoneBounds>>,
+        /// Lazily memoized decoded `ZonedLayout` statistics tables & `ZoneStats` keyed by `SegmentId`.
+        decoded_zone_stats: Arc<scandal_vortex::DecodedZoneStatsCache>,
+    },
+    /// Cached pure-Rust DuckDB (`.duckdb` v1.5.2) table catalog + `MetadataBlockStore`.
+    #[cfg(feature = "duckdb")]
+    DuckDb {
+        /// Parsed table catalog & RowGroup descriptors.
+        table: Arc<scandal_duckdb_format::DuckDbTableMeta>,
+        /// Loaded `MetadataManager` blocks (`BaseStatistics` + `PersistentColumnData`).
+        meta_store: Arc<scandal_duckdb_format::MetadataBlockStore>,
+        /// Whether any `RowGroup` has committed `RowVersionManager` delete vectors.
+        has_deletes: bool,
     },
 }
 
@@ -117,12 +130,15 @@ pub enum ScandalFormat {
     /// Apache ORC 1-RTT columnar stripe format (`StripeFooter + IndexStreams`).
     #[cfg(feature = "orc")]
     Orc,
-    /// Heterogeneous multi-format table combining Vortex, Parquet, Iceberg, and/or ORC partitions.
+    /// Pure-Rust DuckDB (`.duckdb` v1.5.2) storage format (`BaseStatistics` + `RowVersionManager`).
+    #[cfg(feature = "duckdb")]
+    DuckDb,
+    /// Heterogeneous multi-format table combining Vortex, Parquet, Iceberg, ORC, and/or DuckDB partitions.
     Mixed,
 }
 
 impl ScandalFormat {
-    /// Default file extension (`"vortex"`, `"parquet"`, `"iceberg"`, `"orc"`, or `"mixed"`).
+    /// Default file extension (`"vortex"`, `"parquet"`, `"iceberg"`, `"orc"`, `"duckdb"`, or `"mixed"`).
     #[must_use]
     pub const fn extension(self) -> &'static str {
         match self {
@@ -132,6 +148,8 @@ impl ScandalFormat {
             Self::Iceberg => "iceberg",
             #[cfg(feature = "orc")]
             Self::Orc => "orc",
+            #[cfg(feature = "duckdb")]
+            Self::DuckDb => "duckdb",
             Self::Mixed => "mixed",
         }
     }
@@ -204,6 +222,9 @@ pub enum ScandalPartition {
     /// Apache ORC 1-RTT stripe object entry.
     #[cfg(feature = "orc")]
     Orc(ScandalObjectEntry),
+    /// Pure-Rust DuckDB (`.duckdb` v1.5.2) database file + table entry.
+    #[cfg(feature = "duckdb")]
+    DuckDb(crate::duckdb::DuckDbPartitionEntry),
 }
 
 /// Backing storage specification for [`ScandalTableProvider`] and [`ScandalExec`].
@@ -272,7 +293,7 @@ pub struct ScandalTableConfig {
     /// Optional per-scan `SegmentBudget` byte cap (`None` runs unbounded).
     pub segment_budget_bytes: Option<usize>,
     /// Optional explicit coalescing window (`None` selects `CoalesceConfig::nvme()` on local NVMe
-    /// `pread` and `CoalesceConfig::object_store()` on `ObjectStore`).
+    /// `pread` and `256 KiB / 16 MiB / 64 KiB` BDP-calibrated coalescing on `ObjectStore`).
     pub coalesce: Option<CoalesceConfig>,
     /// `IoScheduler` bandwidth-delay-product and concurrency limits.
     pub io_limits: IoLimits,
@@ -290,6 +311,14 @@ pub struct ScandalTableConfig {
     pub sort_order: Vec<(String, SortOrder)>,
     /// Maximum concurrent `Plan::Lazy` footer expansions when scanning lazy small-file tables (`32` default).
     pub lazy_footer_concurrency: usize,
+    /// Optional shared process-wide [`ScandalRuntime`] coordinating `SegmentBudget`, `IoScheduler`,
+    /// `S3FifoCache`, and `SharedIoPump` across concurrent scans and DataFusion `MemoryPool`s.
+    pub runtime: Option<Arc<ScandalRuntime>>,
+    /// Target table name inside `.duckdb` files when scanning [`ScandalFormat::DuckDb`].
+    #[cfg(feature = "duckdb")]
+    pub duckdb_table: Option<String>,
+    /// Whether any inspected table/partition carries committed row-level delete vectors.
+    pub has_deletes: bool,
 }
 
 impl Default for ScandalTableConfig {
@@ -305,6 +334,10 @@ impl Default for ScandalTableConfig {
             cache_metadata: true,
             sort_order: Vec::new(),
             lazy_footer_concurrency: 32,
+            runtime: None,
+            #[cfg(feature = "duckdb")]
+            duckdb_table: None,
+            has_deletes: false,
         }
     }
 }
@@ -387,6 +420,22 @@ impl ScandalTableConfig {
         self
     }
 
+    /// Attaches a shared [`ScandalRuntime`] (inheriting its `IoPumpMode`, `IoLimits`, `SegmentBudget`,
+    /// `IoScheduler`, and `S3FifoCache`).
+    #[must_use]
+    pub fn with_runtime(mut self, runtime: Arc<ScandalRuntime>) -> Self {
+        self.io_pump_mode = runtime.pump_mode();
+        self.io_limits = runtime.io_limits();
+        self.runtime = Some(runtime);
+        self
+    }
+
+    /// Returns the attached shared [`ScandalRuntime`], if configured.
+    #[must_use]
+    pub const fn runtime(&self) -> Option<&Arc<ScandalRuntime>> {
+        self.runtime.as_ref()
+    }
+
     /// Effective `CoalesceConfig` for `storage`.
     #[must_use]
     pub const fn effective_coalesce(&self, storage: &ScandalStorage) -> Option<CoalesceConfig> {
@@ -395,15 +444,19 @@ impl ScandalTableConfig {
         }
         match storage {
             ScandalStorage::LocalFiles { .. } => Some(CoalesceConfig::nvme()),
-            ScandalStorage::ObjectStore { .. } | ScandalStorage::Mixed { .. } => {
-                Some(CoalesceConfig::object_store())
-            }
+            ScandalStorage::ObjectStore { .. } | ScandalStorage::Mixed { .. } => Some(
+                CoalesceConfig::new(256 * 1024, 16 * 1024 * 1024).with_unconditional_gap(64 * 1024),
+            ),
         }
     }
 
-    /// Constructs a fresh per-scan `SegmentBudget` if `segment_budget_bytes` is configured.
+    /// Constructs a per-scan `SegmentBudget` if `segment_budget_bytes` is configured (or clones the
+    /// shared [`ScandalRuntime`]'s `SegmentBudget`).
     #[must_use]
     pub fn build_budget(&self) -> Option<SegmentBudget> {
+        if let Some(ref rt) = self.runtime {
+            return Some((**rt.budget()).clone());
+        }
         self.segment_budget_bytes.map(SegmentBudget::new)
     }
 }
@@ -548,6 +601,12 @@ impl ScandalTableProvider {
             config,
             vortex_session: session,
         })
+    }
+
+    /// Returns the cached per-file footer & zone-index metadata inspected at table registration, if eager.
+    #[must_use]
+    pub const fn cached_files(&self) -> Option<&Arc<[CachedFileMetadata]>> {
+        self.cached_files.as_ref()
     }
 
     /// Opens a single local file via `LocalFileDriver` (`pread` fast path), inspecting its footer
@@ -695,12 +754,55 @@ impl ScandalTableProvider {
         Self::try_from_object_store(ScandalFormat::Orc, store, objects, config).await
     }
 
-    /// Opens a heterogeneous multi-format table (`Vortex + Parquet + Iceberg + ORC`) served through
-    /// a single [`ScandalTableProvider`] and [`ScandalExec`].
+    /// Opens a table inside a local `.duckdb` v1.5.2 database file via zero-Tokio-hop `pread`
+    /// (`LocalFileDriver`), honoring `BaseStatistics` RowGroup zone pruning and `RowVersionManager` deletes.
+    #[cfg(feature = "duckdb")]
+    pub async fn try_from_duckdb_path(
+        path: impl AsRef<Path>,
+        table: impl Into<String>,
+        mut config: ScandalTableConfig,
+    ) -> DFResult<Self> {
+        config.duckdb_table = Some(table.into());
+        Self::try_from_local_path(ScandalFormat::DuckDb, path, config).await
+    }
+
+    /// Opens a table across one or more local `.duckdb` v1.5.2 database files via `LocalFileDriver`.
+    #[cfg(feature = "duckdb")]
+    pub async fn try_from_duckdb_paths(
+        paths: impl IntoIterator<Item = PathBuf>,
+        table: impl Into<String>,
+        mut config: ScandalTableConfig,
+    ) -> DFResult<Self> {
+        config.duckdb_table = Some(table.into());
+        Self::try_from_local_paths(ScandalFormat::DuckDb, paths, config).await
+    }
+
+    /// Opens a table inside one or more `.duckdb` v1.5.2 objects on `store` using
+    /// `DuckDbOpenOptions::s3()` (`1-RTT` pipelined tail + `1-batch` coalesced metadata open),
+    /// `BaseStatistics` RowGroup zone pruning, and `RowVersionManager` delete vectors.
+    #[cfg(feature = "duckdb")]
+    pub async fn try_from_duckdb_object_store(
+        store: Arc<dyn ObjectStore>,
+        objects: impl crate::duckdb::IntoDuckDbObjects,
+        table: impl Into<String>,
+        mut config: ScandalTableConfig,
+    ) -> DFResult<Self> {
+        config.duckdb_table = Some(table.into());
+        Self::try_from_object_store(
+            ScandalFormat::DuckDb,
+            store,
+            objects.into_duckdb_objects(),
+            config,
+        )
+        .await
+    }
+
+    /// Opens a heterogeneous multi-format table (`Vortex + Parquet + Iceberg + ORC + DuckDB`) served
+    /// through a single [`ScandalTableProvider`] and [`ScandalExec`].
     pub async fn try_from_mixed(
         store: Arc<dyn ObjectStore>,
         partitions: impl IntoIterator<Item = ScandalPartition>,
-        config: ScandalTableConfig,
+        mut config: ScandalTableConfig,
     ) -> DFResult<Self> {
         let raw_parts: Vec<ScandalPartition> = partitions.into_iter().collect();
         if raw_parts.is_empty() {
@@ -713,29 +815,35 @@ impl ScandalTableProvider {
             let st = Arc::clone(&store);
             async move { resolve_partition_sizes(&st, part).await }
         });
-        let resolved_parts = try_join_all(resolved_futs).await?;
+        let mut resolved_parts = try_join_all(resolved_futs).await?;
 
         let session = config
             .vortex_session
             .clone()
             .unwrap_or_else(default_scandal_session);
-        let storage = ScandalStorage::Mixed {
+        let temp_storage = ScandalStorage::Mixed {
             store: Arc::clone(&store),
-            partitions: Arc::from(resolved_parts),
+            partitions: Arc::from(resolved_parts.as_slice()),
         };
-        let coalesce = config.effective_coalesce(&storage);
-        let scheduler = Arc::new(IoScheduler::new(config.io_limits, config.build_budget()));
-        let (io_driver, reg_parts) = register_mixed_partitions(
-            &store,
-            match &storage {
-                ScandalStorage::Mixed { partitions, .. } => partitions,
-                _ => &[],
-            },
-            &scheduler,
-            coalesce,
-        );
-        let pump = SharedIoPump::new(Arc::clone(&scheduler), io_driver, config.io_pump_mode);
+        let coalesce = config.effective_coalesce(&temp_storage);
+        let (scheduler, pump, reg_parts, _rt_guard) = if let Some(ref rt) = config.runtime {
+            let guard = rt.acquire_io_guard();
+            let reg = register_mixed_partitions_with_runtime(&store, &resolved_parts, rt, coalesce);
+            (
+                Arc::clone(rt.scheduler()),
+                Arc::clone(rt.pump()),
+                reg,
+                Some(guard),
+            )
+        } else {
+            let scheduler = Arc::new(IoScheduler::new(config.io_limits, config.build_budget()));
+            let (io_driver, reg_parts) =
+                register_mixed_partitions(&store, &resolved_parts, &scheduler, coalesce);
+            let pump = SharedIoPump::new(Arc::clone(&scheduler), io_driver, config.io_pump_mode);
+            (scheduler, pump, reg_parts, None)
+        };
 
+        let cache_meta = config.cache_metadata;
         let inspect_futs = reg_parts.iter().enumerate().map(|(idx, reg)| {
             let sched = Arc::clone(&scheduler);
             let pmp = Arc::clone(&pump);
@@ -745,19 +853,41 @@ impl ScandalTableProvider {
                 let io_scope = sched.scope();
                 let mut io_session = sched.session(&io_scope);
                 let mut io_cx = IoCx::new(&sched, &mut io_session, Some(&io_scope));
-                inspect_registered_partition(idx == 0, &reg_clone, &sess, &mut io_cx, &pmp).await
+                inspect_registered_partition(
+                    idx == 0,
+                    cache_meta,
+                    &reg_clone,
+                    &sess,
+                    &mut io_cx,
+                    &pmp,
+                )
+                .await
             }
         });
         let inspected = try_join_all(inspect_futs).await?;
 
         let mut resolved_schema: Option<SchemaRef> = None;
         let mut total_rows = 0_u64;
-        for (schema_opt, rows) in inspected {
+        for (idx, (schema_opt, rows, updated_part, part_has_deletes)) in
+            inspected.into_iter().enumerate()
+        {
             if resolved_schema.is_none() {
                 resolved_schema = schema_opt;
             }
             total_rows = total_rows.saturating_add(rows);
+            if part_has_deletes {
+                config.has_deletes = true;
+            }
+            if let Some(updated) = updated_part
+                && let Some(slot) = resolved_parts.get_mut(idx)
+            {
+                *slot = updated;
+            }
         }
+        let storage = ScandalStorage::Mixed {
+            store: Arc::clone(&store),
+            partitions: Arc::from(resolved_parts),
+        };
         let total_bytes: u64 = reg_parts
             .iter()
             .filter_map(RegisteredMixedPartition::data_size)
@@ -819,22 +949,52 @@ impl ScandalTableProvider {
         &self.vortex_session
     }
 
+    /// Attaches a shared [`ScandalRuntime`] to this table provider.
+    #[must_use]
+    pub fn with_runtime(mut self, runtime: Arc<ScandalRuntime>) -> Self {
+        self.config = self.config.with_runtime(runtime);
+        self
+    }
+
+    /// Returns the attached shared [`ScandalRuntime`], if configured.
+    #[must_use]
+    pub const fn runtime(&self) -> Option<&Arc<ScandalRuntime>> {
+        self.config.runtime()
+    }
+
     async fn open_and_inspect(
         format: ScandalFormat,
         storage: ScandalStorage,
         known_total_bytes: Option<u64>,
-        config: ScandalTableConfig,
+        #[cfg_attr(not(feature = "duckdb"), allow(unused_mut))] mut config: ScandalTableConfig,
     ) -> DFResult<Self> {
         let session = config
             .vortex_session
             .clone()
             .unwrap_or_else(default_scandal_session);
-        let scheduler = Arc::new(IoScheduler::new(config.io_limits, config.build_budget()));
         let coalesce = config.effective_coalesce(&storage);
-        let (io_driver, obj_specs) =
-            register_storage_objects(&storage, &scheduler, coalesce).map_err(vortex_to_df_err)?;
-        let pump = SharedIoPump::new(Arc::clone(&scheduler), io_driver, config.io_pump_mode);
+        let is_cloud = !storage.is_local();
+        #[cfg(feature = "duckdb")]
+        let duckdb_table_opt = config.duckdb_table.clone();
+        let (scheduler, pump, obj_specs, _rt_guard) = if let Some(ref rt) = config.runtime {
+            let guard = rt.acquire_io_guard();
+            let specs = register_storage_objects_with_runtime(&storage, rt, coalesce)
+                .map_err(vortex_to_df_err)?;
+            (
+                Arc::clone(rt.scheduler()),
+                Arc::clone(rt.pump()),
+                specs,
+                Some(guard),
+            )
+        } else {
+            let scheduler = Arc::new(IoScheduler::new(config.io_limits, config.build_budget()));
+            let (io_driver, obj_specs) = register_storage_objects(&storage, &scheduler, coalesce)
+                .map_err(vortex_to_df_err)?;
+            let pump = SharedIoPump::new(Arc::clone(&scheduler), io_driver, config.io_pump_mode);
+            (scheduler, pump, obj_specs, None)
+        };
         let cache_meta = config.cache_metadata;
+        let _ = is_cloud;
 
         let inspect_futs = obj_specs
             .iter()
@@ -843,6 +1003,8 @@ impl ScandalTableProvider {
                 let sched = Arc::clone(&scheduler);
                 let pmp = Arc::clone(&pump);
                 let sess = session.clone();
+                #[cfg(feature = "duckdb")]
+                let duck_tbl = duckdb_table_opt.clone();
                 async move {
                     let io_scope = sched.scope();
                     let mut io_session = sched.session(&io_scope);
@@ -934,6 +1096,9 @@ impl ScandalTableProvider {
                                     decoded_zone_bounds: Arc::new(
                                         RwLock::new(FxHashMap::default()),
                                     ),
+                                    decoded_zone_stats: Arc::new(
+                                        scandal_vortex::DecodedZoneStatsCache::new(),
+                                    ),
                                 })
                             } else {
                                 None
@@ -951,6 +1116,31 @@ impl ScandalTableProvider {
                             let schema_opt =
                                 (idx == 0).then(|| normalize_exposed_schema(&raw_schema));
                             Ok((schema_opt, rows, None))
+                        }
+                        #[cfg(feature = "duckdb")]
+                        ScandalFormat::DuckDb => {
+                            let tbl_name = duck_tbl.as_deref().ok_or_else(|| {
+                                DataFusionError::Plan(
+                                    "ScandalFormat::DuckDb requires config.duckdb_table"
+                                        .to_string(),
+                                )
+                            })?;
+                            let inspected = drive_with_pump(
+                                crate::duckdb::DuckDbFormatBridge::inspect_table(
+                                    obj_id, file_len, tbl_name, is_cloud, &sess, &mut io_cx,
+                                ),
+                                &pmp,
+                            )
+                            .await
+                            .map_err(vortex_to_df_err)?;
+                            let schema_opt =
+                                (idx == 0).then(|| normalize_exposed_schema(&inspected.schema));
+                            let cached = Some(CachedFileMetadata::DuckDb {
+                                table: inspected.table,
+                                meta_store: inspected.meta_store,
+                                has_deletes: inspected.has_deletes,
+                            });
+                            Ok((schema_opt, inspected.live_rows, cached))
                         }
                         #[cfg(feature = "iceberg")]
                         ScandalFormat::Iceberg => Err(DataFusionError::Plan(
@@ -975,7 +1165,18 @@ impl ScandalTableProvider {
             }
             total_rows = total_rows.saturating_add(rows);
             if let Some(c) = cached_opt {
-                cached_vec.push(c);
+                #[cfg(feature = "duckdb")]
+                if let CachedFileMetadata::DuckDb {
+                    has_deletes: true, ..
+                } = &c
+                {
+                    config.has_deletes = true;
+                }
+                if cache_meta {
+                    cached_vec.push(c);
+                } else {
+                    all_cached = false;
+                }
             } else {
                 all_cached = false;
             }
@@ -1046,13 +1247,27 @@ impl TableProvider for ScandalTableProvider {
         &self,
         filters: &[&Expr],
     ) -> DFResult<Vec<TableProviderFilterPushDown>> {
+        let decline_struct_preds =
+            matches!(self.format, ScandalFormat::Vortex | ScandalFormat::Mixed);
         Ok(filters
             .iter()
             .map(
                 |f| match translate_logical_expr(f, self.schema.as_ref(), &self.vortex_session) {
-                    TranslatedFilter::Exact(_) => TableProviderFilterPushDown::Exact,
-                    TranslatedFilter::Inexact(_) => TableProviderFilterPushDown::Inexact,
-                    TranslatedFilter::Unsupported => TableProviderFilterPushDown::Unsupported,
+                    TranslatedFilter::Exact(p)
+                        if !(decline_struct_preds
+                            && predicate_touches_struct_col(&p, self.schema.as_ref())) =>
+                    {
+                        TableProviderFilterPushDown::Exact
+                    }
+                    TranslatedFilter::Inexact(p)
+                        if !(decline_struct_preds
+                            && predicate_touches_struct_col(&p, self.schema.as_ref())) =>
+                    {
+                        TableProviderFilterPushDown::Inexact
+                    }
+                    TranslatedFilter::Exact(_)
+                    | TranslatedFilter::Inexact(_)
+                    | TranslatedFilter::Unsupported => TableProviderFilterPushDown::Unsupported,
                 },
             )
             .collect())
@@ -1070,16 +1285,28 @@ impl TableProvider for ScandalTableProvider {
             None => (0..self.schema.fields().len()).collect(),
         };
 
+        let decline_struct_preds =
+            matches!(self.format, ScandalFormat::Vortex | ScandalFormat::Mixed);
         let mut pushed_predicates = Vec::new();
         let mut all_filters_exact = true;
         for f in filters {
             match translate_logical_expr(f, self.schema.as_ref(), &self.vortex_session) {
-                TranslatedFilter::Exact(p) => pushed_predicates.push(p),
-                TranslatedFilter::Inexact(p) => {
+                TranslatedFilter::Exact(p)
+                    if !(decline_struct_preds
+                        && predicate_touches_struct_col(&p, self.schema.as_ref())) =>
+                {
+                    pushed_predicates.push(p);
+                }
+                TranslatedFilter::Inexact(p)
+                    if !(decline_struct_preds
+                        && predicate_touches_struct_col(&p, self.schema.as_ref())) =>
+                {
                     all_filters_exact = false;
                     pushed_predicates.push(p);
                 }
-                TranslatedFilter::Unsupported => {
+                TranslatedFilter::Exact(_)
+                | TranslatedFilter::Inexact(_)
+                | TranslatedFilter::Unsupported => {
                     all_filters_exact = false;
                 }
             }
@@ -1176,6 +1403,40 @@ pub(crate) fn register_storage_objects(
     }
 }
 
+pub(crate) fn register_storage_objects_with_runtime(
+    storage: &ScandalStorage,
+    runtime: &Arc<ScandalRuntime>,
+    coalesce: Option<CoalesceConfig>,
+) -> VortexResult<Vec<RegisteredObjectSpec>> {
+    match storage {
+        ScandalStorage::LocalFiles { files } => {
+            let mut specs = Vec::with_capacity(files.len());
+            for (path, len) in files.iter() {
+                let (obj_id, _) = runtime
+                    .register_local_file(path, 128, coalesce)
+                    .map_err(VortexError::from)?;
+                specs.push((obj_id, Some(*len)));
+            }
+            Ok(specs)
+        }
+        ScandalStorage::ObjectStore { store, objects } => {
+            let mut specs = Vec::with_capacity(objects.len());
+            for entry in objects.iter() {
+                let obj_id = runtime.register_object_store_path(
+                    Arc::clone(store),
+                    entry.path.clone(),
+                    entry.size,
+                    128,
+                    coalesce,
+                );
+                specs.push((obj_id, entry.size));
+            }
+            Ok(specs)
+        }
+        ScandalStorage::Mixed { .. } => Ok(Vec::new()),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum RegisteredMixedPartition {
     Vortex {
@@ -1198,6 +1459,12 @@ pub(crate) enum RegisteredMixedPartition {
         object_id: ObjectId,
         size: Option<u64>,
     },
+    #[cfg(feature = "duckdb")]
+    DuckDb {
+        entry: crate::duckdb::DuckDbPartitionEntry,
+        object_id: ObjectId,
+        size: Option<u64>,
+    },
 }
 
 impl RegisteredMixedPartition {
@@ -1208,6 +1475,8 @@ impl RegisteredMixedPartition {
             Self::Iceberg { data_size, .. } => *data_size,
             #[cfg(feature = "orc")]
             Self::Orc { size, .. } => *size,
+            #[cfg(feature = "duckdb")]
+            Self::DuckDb { size, .. } => *size,
         }
     }
 }
@@ -1290,11 +1559,120 @@ pub(crate) fn register_mixed_partitions(
                     size: entry.size,
                 });
             }
+            #[cfg(feature = "duckdb")]
+            ScandalPartition::DuckDb(duck) => {
+                let obj_id = scheduler.register(ObjectSpec::new(
+                    ObjectIdentity::named(duck.file.path.as_ref()),
+                    128,
+                    coalesce,
+                    duck.file.size,
+                ));
+                driver.register_path(obj_id, duck.file.path.clone());
+                out.push(RegisteredMixedPartition::DuckDb {
+                    entry: duck.clone(),
+                    object_id: obj_id,
+                    size: duck.file.size,
+                });
+            }
         }
     }
 
     let io_driver: Arc<dyn HostIoDriver> = Arc::new(driver);
     (io_driver, out)
+}
+
+pub(crate) fn register_mixed_partitions_with_runtime(
+    store: &Arc<dyn ObjectStore>,
+    partitions: &[ScandalPartition],
+    runtime: &Arc<ScandalRuntime>,
+    coalesce: Option<CoalesceConfig>,
+) -> Vec<RegisteredMixedPartition> {
+    let mut out = Vec::with_capacity(partitions.len());
+    for part in partitions {
+        match part {
+            ScandalPartition::Vortex(entry) => {
+                let obj_id = runtime.register_object_store_path(
+                    Arc::clone(store),
+                    entry.path.clone(),
+                    entry.size,
+                    128,
+                    coalesce,
+                );
+                out.push(RegisteredMixedPartition::Vortex {
+                    object_id: obj_id,
+                    size: entry.size,
+                });
+            }
+            ScandalPartition::Parquet(entry) => {
+                let obj_id = runtime.register_object_store_path(
+                    Arc::clone(store),
+                    entry.path.clone(),
+                    entry.size,
+                    128,
+                    coalesce,
+                );
+                out.push(RegisteredMixedPartition::Parquet {
+                    object_id: obj_id,
+                    size: entry.size,
+                });
+            }
+            #[cfg(feature = "iceberg")]
+            ScandalPartition::Iceberg(ice) => {
+                let data_obj_id = runtime.register_object_store_path(
+                    Arc::clone(store),
+                    ice.data_file.path.clone(),
+                    ice.data_file.size,
+                    128,
+                    coalesce,
+                );
+                let dv_object_id = ice.puffin_dv.as_ref().map(|dv| {
+                    runtime.register_object_store_path(
+                        Arc::clone(store),
+                        dv.path.clone(),
+                        dv.object_size,
+                        128,
+                        coalesce,
+                    )
+                });
+                out.push(RegisteredMixedPartition::Iceberg {
+                    entry: ice.clone(),
+                    data_object_id: data_obj_id,
+                    data_size: ice.data_file.size,
+                    dv_object_id,
+                });
+            }
+            #[cfg(feature = "orc")]
+            ScandalPartition::Orc(entry) => {
+                let obj_id = runtime.register_object_store_path(
+                    Arc::clone(store),
+                    entry.path.clone(),
+                    entry.size,
+                    128,
+                    coalesce,
+                );
+                out.push(RegisteredMixedPartition::Orc {
+                    object_id: obj_id,
+                    size: entry.size,
+                });
+            }
+            #[cfg(feature = "duckdb")]
+            ScandalPartition::DuckDb(duck) => {
+                let obj_id = runtime.register_object_store_path(
+                    Arc::clone(store),
+                    duck.file.path.clone(),
+                    duck.file.size,
+                    128,
+                    coalesce,
+                );
+                out.push(RegisteredMixedPartition::DuckDb {
+                    entry: duck.clone(),
+                    object_id: obj_id,
+                    size: duck.file.size,
+                });
+            }
+        }
+    }
+    out
 }
 
 async fn resolve_entry_size(
@@ -1329,16 +1707,23 @@ async fn resolve_partition_sizes(
         }
         #[cfg(feature = "orc")]
         ScandalPartition::Orc(e) => Ok(ScandalPartition::Orc(resolve_entry_size(store, e).await?)),
+        #[cfg(feature = "duckdb")]
+        ScandalPartition::DuckDb(mut duck) => {
+            duck.file = resolve_entry_size(store, duck.file).await?;
+            Ok(ScandalPartition::DuckDb(duck))
+        }
     }
 }
 
 async fn inspect_registered_partition(
     want_schema: bool,
+    cache_metadata: bool,
     reg: &RegisteredMixedPartition,
     session: &VortexSession,
     io_cx: &mut IoCx<'_>,
     pump: &Arc<SharedIoPump>,
-) -> DFResult<(Option<SchemaRef>, u64)> {
+) -> DFResult<(Option<SchemaRef>, u64, Option<ScandalPartition>, bool)> {
+    let _ = cache_metadata;
     match reg {
         RegisteredMixedPartition::Parquet { object_id, size } => {
             let loader = ParquetMetadataLoader::new(*object_id, size.unwrap_or(0));
@@ -1355,7 +1740,7 @@ async fn inspect_registered_partition(
             } else {
                 None
             };
-            Ok((schema_opt, rows))
+            Ok((schema_opt, rows, None, false))
         }
         RegisteredMixedPartition::Vortex { object_id, size } => {
             let builder = VortexPlanBuilder::new(session.clone(), *object_id);
@@ -1372,7 +1757,7 @@ async fn inspect_registered_partition(
             } else {
                 None
             };
-            Ok((schema_opt, rows))
+            Ok((schema_opt, rows, None, false))
         }
         #[cfg(feature = "iceberg")]
         RegisteredMixedPartition::Iceberg {
@@ -1381,8 +1766,9 @@ async fn inspect_registered_partition(
             data_size,
             ..
         } => {
+            let ice_has_deletes = entry.puffin_dv.is_some();
             if !want_schema {
-                return Ok((None, entry.row_count));
+                return Ok((None, entry.row_count, None, ice_has_deletes));
             }
             match entry.data_format {
                 crate::iceberg::IcebergDataFormat::Parquet => {
@@ -1396,6 +1782,8 @@ async fn inspect_registered_partition(
                     Ok((
                         Some(normalize_exposed_schema(sm.arrow_schema())),
                         entry.row_count,
+                        None,
+                        ice_has_deletes,
                     ))
                 }
                 crate::iceberg::IcebergDataFormat::Vortex => {
@@ -1411,6 +1799,8 @@ async fn inspect_registered_partition(
                     Ok((
                         Some(normalize_exposed_schema(&Arc::new(arrow_schema))),
                         entry.row_count,
+                        None,
+                        ice_has_deletes,
                     ))
                 }
             }
@@ -1424,7 +1814,39 @@ async fn inspect_registered_partition(
             .await
             .map_err(vortex_to_df_err)?;
             let schema_opt = want_schema.then(|| normalize_exposed_schema(&raw_schema));
-            Ok((schema_opt, rows))
+            Ok((schema_opt, rows, None, false))
+        }
+        #[cfg(feature = "duckdb")]
+        RegisteredMixedPartition::DuckDb {
+            entry,
+            object_id,
+            size,
+        } => {
+            let inspected = drive_with_pump(
+                crate::duckdb::DuckDbFormatBridge::inspect_table(
+                    *object_id,
+                    *size,
+                    &entry.table_name,
+                    true,
+                    session,
+                    io_cx,
+                ),
+                pump,
+            )
+            .await
+            .map_err(vortex_to_df_err)?;
+            let schema_opt = want_schema.then(|| normalize_exposed_schema(&inspected.schema));
+            let mut updated = entry.clone();
+            updated.has_deletes = inspected.has_deletes;
+            if cache_metadata {
+                updated.cached = Some((inspected.table, inspected.meta_store));
+            }
+            Ok((
+                schema_opt,
+                inspected.live_rows,
+                Some(ScandalPartition::DuckDb(updated)),
+                inspected.has_deletes,
+            ))
         }
     }
 }
@@ -1458,6 +1880,18 @@ where
 /// Maps `VortexError` to `DataFusionError::External`.
 pub(crate) fn vortex_to_df_err(err: VortexError) -> DataFusionError {
     DataFusionError::External(Box::new(err))
+}
+
+pub(crate) fn predicate_touches_struct_col(
+    pred: &crate::expr::PushedPredicate,
+    schema: &Schema,
+) -> bool {
+    pred.referenced_cols().iter().any(|fid| {
+        schema
+            .fields()
+            .get(fid.0)
+            .is_some_and(|f| matches!(f.data_type(), DataType::Struct(_)))
+    })
 }
 
 async fn prefetch_vortex_zone_segments(
@@ -1738,6 +2172,32 @@ fn extract_file_int_bounds(
                     min_val = Some(min_val.map_or(lo, |cur| cur.min(lo)));
                     max_val = Some(max_val.map_or(hi, |cur| cur.max(hi)));
                 }
+                #[cfg(feature = "duckdb")]
+                CachedFileMetadata::DuckDb {
+                    table,
+                    meta_store,
+                    has_deletes,
+                } => {
+                    if *has_deletes {
+                        all_valid = false;
+                        break;
+                    }
+                    let Some((lo, hi, nc)) =
+                        crate::duckdb::DuckDbFormatBridge::extract_col_int_bounds(
+                            table,
+                            meta_store,
+                            col_idx,
+                            field.data_type(),
+                            vx_scalar_to_i64,
+                        )
+                    else {
+                        all_valid = false;
+                        break;
+                    };
+                    null_sum = null_sum.saturating_add(nc);
+                    min_val = Some(min_val.map_or(lo, |cur| cur.min(lo)));
+                    max_val = Some(max_val.map_or(hi, |cur| cur.max(hi)));
+                }
             }
         }
 
@@ -1790,7 +2250,9 @@ fn vx_scalar_u64(s: &Scalar) -> Option<u64> {
 }
 
 fn vx_scalar_to_i64(s: &Scalar, dt: &DataType) -> Option<i64> {
-    let pv = s.as_primitive_opt()?.pvalue()?;
+    let storage = s.as_extension_opt().map(|ext| ext.to_storage_scalar());
+    let base = storage.as_ref().unwrap_or(s);
+    let pv = base.as_primitive_opt()?.pvalue()?;
     match (pv, dt) {
         (PValue::I8(v), DataType::Int8) => Some(i64::from(v)),
         (PValue::I16(v), DataType::Int16) => Some(i64::from(v)),

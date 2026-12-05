@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>Probes, merges, deletes and splits · The Vortex Scan Engine</title>
+<link rel="icon" href="assets/favicon.svg">
+<link rel="stylesheet" href="styles.css">
+<style>
+#fig-pattern-map .fig-readout { min-height: 4.75rem; }
+#fig-pattern-map .pm-row { cursor: pointer; outline: none; }
+#fig-pattern-map .pm-row:focus-visible > rect:first-child { stroke: var(--sp-focus-ring); stroke-width: 2; opacity: 1; }
+#fig-gallop .fig-readout { min-height: 4.75rem; }
+#fig-merge-passthrough .fig-readout { min-height: 6rem; }
+</style>
+</head>
+<body data-chapter="patterns">
+<a class="skip-link" href="#main">Skip to content</a>
+<div id="sp-topbar"></div>
+<main id="main" class="page">
+  <header class="chapter-head">
+    <p class="eyebrow">Chapter 5 · Patterns</p>
+    <h1>Probes, merges, deletes and splits</h1>
+    <p class="lede">Selective table scans are only one access pattern. Point lookups, sorted join probes, K-way LSM compactions, Iceberg deletes and distributed split generation all execute over the same <code>Plan</code> IR, <code>EvidenceSource</code> and <code>IoScheduler</code>.</p>
+  </header>
+
+  <nav class="toc" aria-label="On this page"></nav>
+
+  <section class="prose">
+    <h2 id="overview">Five access patterns on one core</h2>
+    <p>Select any row to compare which zones each driver opens and which core subsystems—statistics, I/O coalescing, segment cache and delete wrappers—it reuses.</p>
+  </section>
+
+  <figure class="fig" id="fig-pattern-map" data-fig="5.1" data-h="300" data-h-sm="330" data-illustrative>
+    <div class="fig-stage" role="group" aria-label="Five access patterns, the zones each opens, and the shared components each uses"></div>
+    <div class="fig-readout" aria-live="polite"></div>
+    <figcaption><span class="fig-num">Figure 5.1</span>Full scans, selective scans, point probes, sorted probes and K-way merges share one <code>Plan</code> representation and sans-IO scheduler. Schematic; not a measurement.</figcaption>
+  </figure>
+
+  <section class="prose">
+    <h2 id="probe">Batched point lookups and skew-bounded routing</h2>
+    <p>The <a class="term" data-term="point-lookup" href="#probe">Probe</a> driver batches <span class="num" data-num="probe.s3.wave_ids">1,000</span>-row lookups into sorted <a class="term" data-term="wave" href="#probe">waves</a> backed by <code>S3FifoCache</code>, achieving <span class="num" data-num="probe.s3.p50_ms">0.50</span> ms warm p50 on simulated S3 (<span class="num" data-num="probe.s3.speedup">107.1×</span> faster, <span class="num" data-num="probe.s3.hit_pct">99.7%</span> Vortex hit rate; <span class="num" data-num="probe.pq.hit_pct">98.6%</span> and <span class="num" data-num="probe.pq.speedup">19.6×</span> on Parquet).</p>
+    <p>Across a <span class="num" data-num="router.nodes">16</span>-node cluster with <span class="num" data-num="router.hot_key_pct">18%</span> hot-key skew, bounded-load consistent hashing in <code>ProbeRouter</code> caps node load at <span class="num" data-num="router.max_load">1.25×</span> (versus <span class="num" data-num="router.jump_max_load">3.64×</span> for JumpHash), sustaining <span class="num" data-num="router.warm_hit_pct">92.7%</span> warm hits and <span class="num" data-num="router.gets_ratio">3.75×</span> fewer S3 GETs than round-robin.</p>
+    <p>Inside <code>ScandalRuntime</code>, native block-aligned <code>S3FifoCache</code> accounted under DataFusion's <code>FairSpillPool</code> serves <span class="num" data-num="runtime.queries">7</span> concurrent TPC-H queries in <span class="num" data-num="runtime.s3.cache_vx_ms">88.39</span> ms on Vortex (<span class="num" data-num="runtime.s3.cache_vx_hit_pct">100%</span> hits, <span class="num" data-num="runtime.s3.cache_vx_gets">0</span> GETs, <span class="num" data-num="runtime.s3.cache_vx_vs_df_pq">91.6×</span> vs <span data-label="df-parquet" data-form="short">DataFusion Parquet</span>) and <span class="num" data-num="runtime.s3.cache_pq_ms">383.66</span> ms on Parquet (<span class="num" data-num="runtime.s3.cache_pq_hit_pct">84.8%</span> hits, <span class="num" data-num="runtime.s3.cache_pq_vs_df_pq">21.1×</span>, <span class="num" data-num="runtime.pool_leak_bytes">0</span> B leaked).</p>
+  </section>
+
+  <section class="prose">
+    <h2 id="sorted-probe">Forward-only galloping for semi- and anti-joins</h2>
+    <p><a class="term" data-term="sorted-probe" href="#sorted-probe">SortedProbe</a> advances a forward-only <a class="term" data-term="gallop" href="#sorted-probe">ZoneGallop</a> cursor across zone bounds for both <a class="term" data-term="semi-join" href="#sorted-probe">semi-joins</a> (<code>Include</code>) and <a class="term" data-term="anti-join" href="#sorted-probe">anti-joins</a> (<code>Exclude</code>).</p>
+  </section>
+
+  <figure class="fig" id="fig-gallop" data-fig="5.2" data-h="220" data-h-sm="240" data-illustrative>
+    <div class="fig-controls" role="group" aria-label="Gallop controls">
+      <div class="seg" role="radiogroup" aria-label="Match mode">
+        <button type="button" role="radio" aria-checked="true" data-value="include">Include (semi-join)</button>
+        <button type="button" role="radio" aria-checked="false" data-value="exclude">Exclude (anti-join)</button>
+      </div>
+    </div>
+    <div class="fig-stage" role="group" aria-label="A sorted key stream and the zones it opens"></div>
+    <div class="fig-readout" aria-live="polite"></div>
+    <figcaption><span class="fig-num">Figure 5.2</span>Exponential-then-binary search probes only zones overlapping incoming sorted keys, skipping intermediate gaps unread. Schematic; not a measurement.</figcaption>
+  </figure>
+
+  <section class="prose">
+    <p>At 0.01% key selectivity over 6M Vortex rows, <code>SortedProbe</code> skips <span class="num" data-num="sorted_probe.sf1.zones_skipped">727 of 733</span> zones (<span class="num" data-num="sorted_probe.exclude.skipped_pct">99.2%</span> in <code>Exclude</code> mode), running <span class="num" data-num="sorted_probe.sf1.speedup">19.0×</span> faster on 8-thread NVMe and reading <span class="num" data-num="sorted_probe.sf1.s3_bytes_ratio">65.0×</span> fewer S3 bytes (<span class="num" data-num="sorted_probe.sf1.s3_speedup">1.93×</span> faster wall time).</p>
+  </section>
+
+  <section class="prose">
+    <h2 id="merge">K-way merge and zero-decode passthrough</h2>
+    <p>The <a class="term" data-term="k-way-merge" href="#merge">Merge</a> driver orders sorted runs with a <a class="term" data-term="loser-tree" href="#merge">LoserTree</a>, splicing non-overlapping <a class="term" data-term="passthrough-zone" href="#merge">passthrough zones</a> directly without decoding while clustering overlapping zones under the chosen <a class="term" data-term="merge-policy" href="#merge">MergePolicy</a>.</p>
+  </section>
+
+  <figure class="fig" id="fig-merge-passthrough" data-fig="5.3" data-h="230" data-h-sm="250">
+    <div class="fig-controls" role="group" aria-label="Merge controls">
+      <div class="seg" role="radiogroup" aria-label="Merge policy">
+        <button type="button" role="radio" aria-checked="false" data-value="keepall">KeepAll</button>
+        <button type="button" role="radio" aria-checked="true" data-value="lww">LastWriteWins</button>
+        <button type="button" role="radio" aria-checked="false" data-value="combine">Combine</button>
+      </div>
+    </div>
+    <div class="fig-stage" role="group" aria-label="Three sorted runs, their zones, and the merged output"></div>
+    <div class="fig-readout" aria-live="polite"></div>
+    <figcaption><span class="fig-num">Figure 5.3</span><span class="num" data-num="merge.passthrough">6 of 10</span> zones bypass decoding as passthrough zones, cutting S3 requests from <span class="num" data-num="merge.gets_baseline">33</span> to <span class="num" data-num="merge.gets">12</span> GETs.</figcaption>
+  </figure>
+
+  <section class="prose">
+    <p>In 8-run compaction (<span class="num" data-num="merge.compaction_passthrough_pct">68%</span> passthrough zones), end-to-end <code>VortexPassthroughWriter</code> speeds up 4-way LSM compaction by <span class="num" data-num="merge.writer.keepall">3.21×</span> under <code>KeepAll</code> and <span class="num" data-num="merge.writer.lww">4.08×</span> (<span class="num" data-num="merge.writer.lww_mib_s">746.3</span> MiB/s) under <code>LastWriteWins</code>.</p>
+    <p>Pure-Rust <code>.duckdb</code> v1.5.2 completes all three patterns via <code>DuckDbMergeExt</code>: <span class="num" data-num="duckdb.merge.runs">3</span>-way <code>.duckdb</code> compaction emits <span class="num" data-num="duckdb.merge.passthrough_rgs">3/6</span> disjoint row groups as zero-decode <code>PassthroughZone</code>s, and <span class="num" data-num="duckdb.merge.mixed_runs">4</span>-way heterogeneous <code>.duckdb</code> + <code>.vortex</code> runs compact through one <code>Merge&lt;i64&gt;</code> under <code>KeepAll</code>, <code>LastWriteWins</code> and <code>Combine</code>.</p>
+  </section>
+
+  <section class="prose">
+    <h2 id="deletes">Async-safe positional deletes and deletion vectors</h2>
+    <p><code>Plan::Deleted</code> resolves Iceberg v2 <a class="term" data-term="positional-delete" href="#deletes">positional deletes</a> and v3 Roaring <a class="term" data-term="deletion-vector" href="#deletes">deletion vectors</a> asynchronously via <code>PendingNode::DeleteResolve</code>—fetching <span class="num" data-num="deletes.pruned_gets">0</span> delete GETs on manifest-pruned files and propagating I/O errors cleanly.</p>
+    <p>Word-level 64-bit mask subtraction cuts 50%-deleted 6M-row NVMe scans from <span class="num" data-num="deletes.50.before_ms">9.66</span> ms to <span class="num" data-num="deletes.50.after_ms">0.98</span> ms and 99%-deleted scans from <span class="num" data-num="deletes.99.before_ms">6.25</span> ms to <span class="num" data-num="deletes.99.after_ms">0.37</span> ms (<span class="num" data-num="deletes.1.overhead_ms">+0.03</span> ms at 1% deletes vs <span class="num" data-num="deletes.0.ms">1.18</span> ms undeleted).</p>
+  </section>
+
+  <section class="prose">
+    <h2 id="split">Zero-GET row-balanced splits</h2>
+    <p><a class="term" data-term="split" href="#split">Splitter</a> partitions <span class="num" data-num="split.skew">5.8×</span> skewed mixed Vortex and Parquet tables into exact <span class="num" data-num="split.rows">2,000</span>-row splits after accounting for zone pruning and delete bitmaps, issuing <span class="num" data-num="split.footer_gets">0</span> remote footer GETs.</p>
+    <p>With pure-Rust <code>#![forbid(unsafe_code)]</code> <code>scandal-duckdb-format</code> in the <span class="num" data-num="workspace.crates_count">8</span>-crate workspace, a single DataFusion <code>ScandalExec(Mixed)</code> scans all <span class="num" data-num="mixed.formats_count">5</span> formats—Vortex, Parquet, Iceberg Puffin DVs, ORC and <code>.duckdb</code>—simultaneously in one SQL query with exact parity.</p>
+  </section>
+</main>
+<div id="sp-chapter-foot"></div>
+
+<script src="data.js"></script>
+<script src="glossary.js"></script>
+<script src="glossary/why.js"></script>
+<script src="glossary/plan.js"></script>
+<script src="glossary/execution.js"></script>
+<script src="glossary/io.js"></script>
+<script src="glossary/patterns.js"></script>
+<script src="glossary/evidence.js"></script>
+<script src="shell.js"></script>
+<script src="fig.js"></script>
+<script src="figs/patterns.js"></script>
+</body>
+</html>

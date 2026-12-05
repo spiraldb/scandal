@@ -115,7 +115,10 @@ impl VortexFieldTable {
         if let Some(existing) = self.cached_fields.read().get(&field_idx).cloned() {
             return Ok(existing);
         }
-        let Some(child) = self.layout.slot(field_idx + 1)? else {
+        let Some(child) = self
+            .shared_state
+            .get_or_try_slot(&self.layout, field_idx + 1)?
+        else {
             vortex_bail!(
                 "missing StructLayout slot {} for FieldId({field_idx})",
                 field_idx + 1
@@ -129,7 +132,8 @@ impl VortexFieldTable {
             self.object_id,
             Arc::clone(&self.next_share_id),
         )
-        .with_window_and_state(self.row_window.clone(), Arc::clone(&self.shared_state));
+        .with_window_and_state(self.row_window.clone(), Arc::clone(&self.shared_state))
+        .with_top_field(scandal::plan::FieldId(field_idx));
 
         let plan = cx.lower(&child)?;
         let mut guard = self.cached_fields.write();

@@ -11,6 +11,7 @@ pub mod morsel;
 pub mod plan;
 #[cfg(feature = "probe")]
 pub mod probe;
+pub mod runtime;
 pub mod scan;
 /// Backwards-compatible sorted probe module alias (`scandal::probe::sorted`).
 #[cfg(feature = "probe")]
@@ -20,7 +21,10 @@ pub mod semi_join {
 pub mod split;
 pub mod sync;
 
-pub use budget::{CacheTier, PinnedKind, S3FifoCache, S3FifoStats, SegmentBudget, SegmentCache};
+pub use budget::{
+    CacheTier, HostMemoryAccountant, PinnedKind, S3FifoCache, S3FifoStats, SegmentBudget,
+    SegmentCache,
+};
 pub use io::{
     ByteRead, Completion, DeviceId, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler,
     IoScope, IoSession, MemoryPlacement, ObjectId, ObjectIdentity, ObjectSpec, PhysicalRead,
@@ -61,6 +65,7 @@ pub use probe::{
     SemiJoinStats, SortedProbe, SortedProbeOrderMode, SortedProbeProgress, SortedProbeState,
     SortedProbeStats,
 };
+pub use runtime::{RuntimeIoGuard, RuntimeIoRouter, ScandalRuntime, ScandalRuntimeBuilder};
 pub use scan::{
     Frontier, FrontierWork, Lease, OrderMode, Progress, Scan, Scout, Worker, WorkerStats,
 };

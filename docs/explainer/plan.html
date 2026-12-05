@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>Plans, statistics and pruning · The Vortex Scan Engine</title>
+<link rel="icon" href="assets/favicon.svg">
+<link rel="stylesheet" href="styles.css">
+<style>
+#fig-plan-tree text.strong { font-family: var(--sp-font-mono); }
+#fig-zone-strip .zone-strip:focus-visible { outline: 2px solid var(--sp-focus-ring); }
+#fig-zone-strip rect.is-skip, #fig-runtime-filter rect.is-skip, #fig-agg-ladder rect.is-skip { stroke: var(--sp-edge); stroke-width: 0.75; }
+</style>
+</head>
+<body data-chapter="plan">
+<a class="skip-link" href="#main">Skip to content</a>
+<div id="sp-topbar"></div>
+<main id="main" class="page">
+  <header class="chapter-head">
+    <p class="eyebrow">Chapter 2 · Plan</p>
+    <h1>Plans, statistics and pruning</h1>
+    <p class="lede">Format lowerers compile metadata into a concrete eight-variant <code>Plan</code> enum while query engines compile predicates and projections into an open Vortex <code>Blueprint</code>. Together they prune files, zones and filter columns before data segments are read.</p>
+  </header>
+
+  <nav class="toc" aria-label="On this page"></nav>
+
+  <section class="prose">
+    <h2 id="plan-ir">The eight-variant Plan IR and six traits</h2>
+    <p><a class="term" data-term="lowering" href="#plan-ir">Lowering</a> maps Vortex layouts, Parquet footers and Iceberg manifests into <span class="num" data-num="plan.variants">8</span> concrete <a class="term" data-term="plan" href="#plan-ir">Plan</a> variants backed by <span class="num" data-num="plan.traits">6</span> standard Rust traits with zero manual vtables.</p>
+  </section>
+
+  <figure class="fig" id="fig-plan-tree" data-fig="2.1" data-h="412" data-h-sm="412" data-illustrative>
+    <div class="fig-controls" role="group" aria-label="Format">
+      <div class="seg" role="radiogroup" aria-label="Format">
+        <button type="button" role="radio" aria-checked="true" data-value="vortex">Vortex</button>
+        <button type="button" role="radio" aria-checked="false" data-value="parquet">Parquet</button>
+        <button type="button" role="radio" aria-checked="false" data-value="iceberg">Iceberg model</button>
+      </div>
+    </div>
+    <div class="fig-stage" role="group" aria-label="Interactive Plan IR tree across Vortex, Parquet and Iceberg"></div>
+    <div class="fig-readout" aria-live="polite"></div>
+    <figcaption><span class="fig-num">Figure 2.1</span>Switch formats to inspect how <code>Concat</code>, <code>Struct</code>, <code>Indexed</code>, <code>Deleted</code>, <code>Dict</code>, <code>Lazy</code>, <code>Leaf</code> and <code>Nested</code> compose Q6's <span class="num" data-num="q6.columns_touched">4</span> referenced fields out of <span class="num" data-num="lineitem.columns">15</span>. Schematic; not a measurement.</figcaption>
+  </figure>
+
+  <section class="prose">
+    <p><a class="term" data-term="field-table" href="#plan-ir">FieldTable</a> receives a path-trie <a class="term" data-term="field-mask" href="#plan-ir">FieldMask</a> and resolves only referenced top-level or nested paths, keeping <span class="num" data-num="wide_1k.s3.gets">1</span>-GET wide-table scans (<span class="num" data-num="wide_1k.s3.ms">54.35</span> ms on 1,000 columns) proportional to projected fields. <a class="term" data-term="lazy-node" href="#plan-ir">LazyNode</a> defers <span class="num" data-num="lazy.files">1,000</span>-file opens (<span class="num" data-num="lazy.eager_gets">0</span> eager GETs), while <a class="term" data-term="leaf" href="#plan-ir">LeafNode</a> and <a class="term" data-term="wrapper-node" href="#plan-ir">wrapper nodes</a> separate I/O from pruning.</p>
+  </section>
+
+  <aside class="in-code">
+    <header><span class="crate">vortex-scan</span><code class="path">crates/scandal/src/plan/mod.rs</code><code class="sym">enum Plan</code><span class="loc">48–75 @ a98c05b</span></header>
+    <pre><code>pub enum Plan {
+    Concat { row_count: u64, dtype: DType, children: Vec&lt;Arc&lt;Plan&gt;&gt; },
+    Struct { row_count: u64, fields: Arc&lt;dyn FieldTable&gt; },
+    Indexed { data: Arc&lt;Plan&gt;, evidence: Arc&lt;dyn EvidenceSource&gt; },
+    Dict { codes: Arc&lt;Plan&gt;, values: Arc&lt;Plan&gt;, all_values_referenced: bool, share_id: ShareId },
+    Deleted { data: Arc&lt;Plan&gt;, deletes: Arc&lt;dyn DeleteSource&gt; },
+    Nested(Arc&lt;dyn NestedNode&gt;),
+    Lazy(Arc&lt;dyn LazyNode&gt;),
+    Leaf(Arc&lt;dyn LeafNode&gt;),
+}</code></pre>
+  </aside>
+
+  <section class="prose">
+    <h2 id="blueprint">Open-vocabulary Blueprint compilation</h2>
+    <p><a class="term" data-term="blueprint" href="#blueprint">Blueprint</a> compiles arbitrary Vortex <code>BoundExpression</code> trees—including <code>LIKE</code>, <code>ILIKE</code>, <code>CAST</code>, <code>CASE</code>, <code>IN</code> and checked arithmetic—into top-level <a class="term" data-term="conjunct" href="#blueprint">conjuncts</a>, dense <code>SlotId</code> paths and mutually exclusive <code>Emit::Project</code> or <code>Emit::Aggregate</code> contracts for every <a class="term" data-term="driver" href="#blueprint">driver</a> and <a class="term" data-term="order-mode" href="#blueprint">order mode</a>.</p>
+  </section>
+
+  <aside class="in-code">
+    <header><span class="crate">vortex-scan</span><code class="path">crates/scandal/src/compile/blueprint.rs</code><code class="sym">struct Blueprint</code><span class="loc">55–66 @ a98c05b</span></header>
+    <pre><code>pub struct Blueprint {
+    raw_filter: Option&lt;BoundExpression&gt;,
+    pub conjuncts: Vec&lt;CompiledConjunct&gt;,
+    pub masks: QueryMasks,
+    pub emit: Emit,
+    pub slots: Arc&lt;[FieldPath]&gt;,
+    pub extremal_self_prune_col: Option&lt;FieldId&gt;,
+}</code></pre>
+  </aside>
+
+  <section class="prose">
+    <h2 id="pruning">EvidenceSource: falsify, satisfy and float soundness</h2>
+    <p>Behind <code>Plan::Indexed</code>, <a class="term" data-term="evidence-source" href="#pruning">EvidenceSource</a> feeds Vortex's open <code>StatsRewriteRule</code> to <a class="term" data-term="falsify" href="#pruning">falsify</a> non-matching zones and <a class="term" data-term="satisfy" href="#pruning">satisfy</a> interior zones where <a class="term" data-term="exact-statistic" href="#pruning">exact statistics</a> and zero nulls hold.</p>
+  </section>
+
+  <figure class="fig" id="fig-zone-strip" data-fig="2.2" data-h="280" data-h-sm="330">
+    <div class="fig-controls" role="group" aria-label="Zone strip controls">
+      <div class="seg" role="radiogroup" aria-label="Granularity">
+        <button type="button" role="radio" aria-checked="true" data-value="zone">Vortex zones</button>
+        <button type="button" role="radio" aria-checked="false" data-value="rg">Parquet row groups</button>
+      </div>
+      <label class="range">One year from <code data-role="win">1994-01</code> <input type="range" min="0" max="72" value="24" step="1" aria-label="First month of the one-year ship-date window"></label>
+      <button type="button" class="btn">Reset</button>
+    </div>
+    <div class="fig-stage"></div>
+    <div class="fig-readout" aria-live="polite"></div>
+    <figcaption><span class="fig-num">Figure 2.2</span>On Q6, <code>l_shipdate</code> bounds falsify <span class="num" data-num="q6.zones.skipped">593</span> of <span class="num" data-num="q6.zones.total">733</span> Vortex zones (<span class="num" data-num="q6.rg.kept">11</span> of <span class="num" data-num="q6.rg.total">49</span> Parquet row groups), leaving <span class="num" data-num="q6.zones.contained">82</span> interior zones and <span class="num" data-num="q6.zones.fringe">58</span> boundary zones.</figcaption>
+  </figure>
+
+  <section class="prose">
+    <p>Parquet <a class="term" data-term="ragged-bounds" href="#pruning">ragged bounds</a> cut across column pages into <a class="term" data-term="elementary-interval" href="#pruning">elementary intervals</a> over adaptive <a class="term" data-term="row-set" href="#pruning">RowSet</a>s and split-block Bloom filters (<code>eval_index</code>). Explicit <code>FloatOrder::Ieee754</code> vs <code>ZerosEqual</code> guards deprecated min/max, <code>NaN</code> bounds and signed zero (<code>-0.0</code> vs <code>+0.0</code>) without requiring <code>NanCount</code>.</p>
+  </section>
+
+  <section class="prose">
+    <h2 id="pipeline">Where pruning fires across queries</h2>
+    <p>As <a class="term" data-term="scout" href="#pipeline">scouts</a> expand into <a class="term" data-term="lease" href="#pipeline">leases</a>, static bounds, runtime filters and exact statistics fire at the earliest stage that has enough evidence.</p>
+  </section>
+
+  <figure class="fig" id="fig-expand-pipeline" data-fig="2.3" data-h="372" data-h-sm="500">
+    <div class="fig-controls" role="group" aria-label="Query">
+      <div class="seg" role="radiogroup" aria-label="Query">
+        <button type="button" role="radio" aria-checked="true" data-value="q6">Q6: filter</button>
+        <button type="button" role="radio" aria-checked="false" data-value="q5">Q5: joins</button>
+        <button type="button" role="radio" aria-checked="false" data-value="cb">ClickBench Q0: count</button>
+      </div>
+    </div>
+    <div class="fig-stage"></div>
+    <div class="fig-readout" aria-live="polite"></div>
+    <figcaption><span class="fig-num">Figure 2.3</span>Q6 prunes at plan open, Q5 prunes <span class="num" data-num="q5.s3.vx_zones">620</span> Vortex zones mid-flight via runtime join filters, and ClickBench Q0 answers <code>COUNT(*)</code> in <span class="num" data-num="cb.q0.1m.gets">0</span> GETs.</figcaption>
+  </figure>
+
+  <section class="prose">
+    <h2 id="roi">ConjunctSatisfaction and the Tier-1 ROI gate</h2>
+    <p>When exact zone bounds prove a conjunct holds for every row in a zone, <a class="term" data-term="conjunct-satisfaction" href="#roi">ConjunctSatisfaction</a> (<code>All</code> or <code>Partial(RowSet)</code>) skips reading and evaluating unprojected filter columns, speeding up NVMe interior-zone scans by <span class="num" data-num="roi.nvme_speedup">1.273×</span>. Projected filter columns stay mandatory in <code>IoIntent::Announce</code> so S3 range coalescing never fragments.</p>
+    <p>Fetching cold index metadata is not always profitable. A two-factor <a class="term" data-term="roi-gate" href="#roi">Tier-1 ROI gate</a> skips uncached zone-map reads whenever index bytes exceed <span class="num" data-num="roi.idx_leaf_pct">20%</span> of leaf bytes or expected remote savings fall under <span class="num" data-num="roi.s3_floor_mib">1</span> MiB, running <span class="num" data-num="roi.gate_speedup">2.71×</span> faster on wide-index tables and preventing <span class="num" data-num="roi.s3_get_amp_pct">+48%</span> S3 GET amplification.</p>
+  </section>
+
+  <section class="prose">
+    <h2 id="runtime">Monotonic runtime filters and TopK</h2>
+    <p>Hash joins and <a class="term" data-term="top-k" href="#runtime">top-K</a> sinks publish narrowing key bounds and <a class="term" data-term="cutoff" href="#runtime">cutoffs</a> into a lock-free generation-counted <a class="term" data-term="runtime-filter" href="#runtime">DynamicFilter</a> while scan workers step.</p>
+  </section>
+
+  <figure class="fig" id="fig-runtime-filter" data-fig="2.4" data-h="330" data-h-sm="330" data-illustrative>
+    <div class="fig-controls" role="group" aria-label="Filter generations"></div>
+    <div class="fig-stage"></div>
+    <div class="fig-readout" aria-live="polite"></div>
+    <figcaption><span class="fig-num">Figure 2.4</span>Each generation tightens the published key interval, dropping unreached zones unread without recalling completed morsels. Schematic; not a measurement.</figcaption>
+  </figure>
+
+  <section class="prose">
+    <p>On a 0.1% join against 6M Vortex rows, mid-flight pruning drops <span class="num" data-num="dynfilter.zones_pruned">725 of 733</span> zones (<span class="num" data-num="dynfilter.nvme.speedup">16.5×</span> faster NVMe, <span class="num" data-num="dynfilter.nvme.bytes_ratio">70×</span> fewer bytes). Ordering zones best-first via <code>TopKZoneOrderRule</code> prunes <span class="num" data-num="topk.zones_pruned_pct">95%</span> of zones, and <code>LIMIT 100</code> finishes <span class="num" data-num="limit100.nvme.speedup">35.6×</span> faster (<span class="num" data-num="limit100.nvme.bytes_ratio">222×</span> fewer bytes).</p>
+  </section>
+
+  <section class="internals" id="runtime-internals" data-for="datafusion">
+    <h3>Bridging DataFusion DynamicFilterPhysicalExpr</h3>
+    <p><code>ScandalExec</code> polls DataFusion's <a class="term" data-term="dynamic-filter-expr" href="#runtime-internals">DynamicFilterPhysicalExpr</a> generation counter on scout expansion and lease start, pruning <span class="num" data-num="tpch.s3.dyn_pruned.vx_zones">4,194</span> Vortex zones and <span class="num" data-num="tpch.s3.dyn_pruned.pq_rgs">664</span> Parquet row groups across the 22-query S3 TPC-H run.</p>
+  </section>
+
+  <section class="prose">
+    <h2 id="aggregates">The aggregate pushdown ladder</h2>
+    <p>Under <a class="term" data-term="aggregate-pushdown" href="#aggregates">Emit::Aggregate</a>, open Vortex <code>AggregateFnRef</code> and <code>AccumulatorRef</code> fold <a class="term" data-term="zero-io-aggregate" href="#aggregates">zero-I/O aggregates</a> across proven zones and fall back cleanly to leaf decoding on boundary zones.</p>
+  </section>
+
+  <figure class="fig" id="fig-agg-ladder" data-fig="2.5" data-h="300" data-h-sm="420" data-illustrative>
+    <div class="fig-stage"></div>
+    <div class="fig-readout" aria-live="polite"></div>
+    <figcaption><span class="fig-num">Figure 2.5</span>Rung 1 answers from exact zone statistics in zero data GETs; rungs 2 and 3 mark encoded-child roadmap stages; rung 4 decodes surviving rows for arbitrary host expressions. Schematic; not a measurement.</figcaption>
+  </figure>
+
+  <aside class="thread" data-stage="2">
+    <p class="eyebrow">Q6 Thread · Stage 2</p>
+    <div class="thread-table"></div>
+  </aside>
+</main>
+<div id="sp-chapter-foot"></div>
+
+<script src="data.js"></script>
+<script src="glossary.js"></script>
+<script src="glossary/why.js"></script>
+<script src="glossary/plan.js"></script>
+<script src="glossary/execution.js"></script>
+<script src="glossary/io.js"></script>
+<script src="glossary/patterns.js"></script>
+<script src="glossary/evidence.js"></script>
+<script src="shell.js"></script>
+<script src="fig.js"></script>
+<script src="figs/plan.js"></script>
+</body>
+</html>
