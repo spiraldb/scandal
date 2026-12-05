@@ -15,7 +15,7 @@ use vortex_layout::segments::SegmentSource;
 use vortex_session::VortexSession;
 
 use scandal::io::ObjectId;
-use scandal::plan::{ColMask, FieldId, FieldTable, Plan};
+use scandal::plan::{FieldTable, Plan};
 
 use super::registry::{VortexLowerCx, VortexLowererRegistry, VortexSharedState};
 
@@ -172,25 +172,16 @@ impl FieldTable for VortexFieldTable {
         self.validity_plan()
     }
 
-    fn fields(&self, cols: &ColMask) -> VortexResult<Vec<(FieldId, Arc<Plan>)>> {
+    fn fields(&self, masks: &[scandal::plan::FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         let num_fields = self.layout.nslots().saturating_sub(1);
-        match cols.indices() {
-            None => {
-                let mut out = Vec::with_capacity(num_fields);
-                for idx in 0..num_fields {
-                    let plan = self.get_or_lower_field(idx, num_fields)?;
-                    out.push((FieldId(idx), plan));
-                }
-                Ok(out)
-            }
-            Some(ids) => {
-                let mut out = Vec::with_capacity(ids.len());
-                for &id in ids {
-                    let plan = self.get_or_lower_field(id.0, num_fields)?;
-                    out.push((id, plan));
-                }
-                Ok(out)
+        let indices = scandal::plan::FieldMaskOps::resolve_struct_indices(&self.dtype, masks);
+        let mut out = Vec::with_capacity(indices.len());
+        for idx in indices {
+            if idx < num_fields {
+                let plan = self.get_or_lower_field(idx, num_fields)?;
+                out.push((idx, plan));
             }
         }
+        Ok(out)
     }
 }

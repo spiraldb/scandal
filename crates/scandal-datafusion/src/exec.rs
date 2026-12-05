@@ -1823,7 +1823,8 @@ fn collect_generic_plan_targets(
             collect_generic_plan_targets(codes, &ColMask::all(), out)
         }
         Plan::Struct { fields, .. } => {
-            for (_fid, child) in fields.fields(cols)? {
+            let masks = cols.to_field_masks(fields.dtype());
+            for (_idx, child) in fields.fields(&masks)? {
                 collect_generic_plan_targets(&child, &ColMask::all(), out)?;
             }
             Ok(())
@@ -1892,11 +1893,11 @@ impl ZoneSource for VortexWindowZoneStats {
         self.bounds.clone()
     }
 
-    fn zone_stats(&self, zone_idx: usize, col: FieldId) -> Option<&ZoneStats> {
+    fn zone_stats(&self, zone_idx: usize, col: FieldId) -> Option<std::borrow::Cow<'_, ZoneStats>> {
         self.cols
             .get(&col)
             .and_then(|entries| entries.get(self.zone_offset + zone_idx))
-            .map(|e| &e.zone_stats)
+            .map(|e| std::borrow::Cow::Borrowed(&e.zone_stats))
     }
 
     fn eval_stat_expr(
@@ -2432,7 +2433,8 @@ async fn expand_single_lazy_file(
                 let Plan::Lazy(ref node) = lazy_node else {
                     return Err(DataFusionError::Internal("expected Plan::Lazy".to_string()));
                 };
-                drive_with_pump(node.expand(open_cols, &mut io_cx), pump)
+                let open_masks = open_cols.to_field_masks(&fallback_dtype);
+                drive_with_pump(node.expand(&open_masks, &mut io_cx), pump)
                     .await
                     .map_err(vortex_to_df_err)
             } else {
@@ -2471,7 +2473,8 @@ async fn expand_single_lazy_file(
                 let Plan::Lazy(ref node) = lazy_node else {
                     return Err(DataFusionError::Internal("expected Plan::Lazy".to_string()));
                 };
-                drive_with_pump(node.expand(open_cols, &mut io_cx), pump)
+                let open_masks = open_cols.to_field_masks(&fallback_dtype);
+                drive_with_pump(node.expand(&open_masks, &mut io_cx), pump)
                     .await
                     .map_err(vortex_to_df_err)
             } else {

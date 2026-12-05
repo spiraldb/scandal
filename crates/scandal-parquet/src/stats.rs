@@ -252,17 +252,39 @@ impl ParquetStatsExtractor {
         field: FieldId,
         session: &VortexSession,
     ) -> VortexResult<Option<(Arc<[Range<u64>]>, Vec<ZoneStats>)>> {
-        let Some(page_index) = metadata.page_index() else {
-            return Ok(None);
-        };
         let Some(leaf_range) = schema_map.leaf_range(field) else {
             return Ok(None);
         };
         if leaf_range.len() != 1 {
             return Ok(None);
         }
-        let leaf_idx = leaf_range.start;
+        let Some(arrow_field) = schema_map.arrow_schema().fields().get(field.0) else {
+            return Ok(None);
+        };
+        Self::extract_page_stats_for_leaf(
+            metadata,
+            row_group_idx,
+            leaf_range.start,
+            arrow_field.as_ref(),
+            session,
+        )
+    }
+
+    /// Extracts hardened page-level `(page_ranges, Vec<ZoneStats>)` for a physical Parquet `leaf_idx`.
+    pub fn extract_page_stats_for_leaf(
+        metadata: &ParquetMetaData,
+        row_group_idx: usize,
+        leaf_idx: usize,
+        arrow_field: &Field,
+        session: &VortexSession,
+    ) -> VortexResult<Option<(Arc<[Range<u64>]>, Vec<ZoneStats>)>> {
+        let Some(page_index) = metadata.page_index() else {
+            return Ok(None);
+        };
         let parquet_schema = metadata.file_metadata().schema_descr();
+        if leaf_idx >= parquet_schema.num_columns() {
+            return Ok(None);
+        }
         let col_descr = parquet_schema.column(leaf_idx);
         if col_descr.max_rep_level() > 0 {
             return Ok(None);
@@ -284,12 +306,8 @@ impl ParquetStatsExtractor {
             return Ok(None);
         }
 
-        let Some(arrow_field) = schema_map.arrow_schema().fields().get(field.0) else {
-            return Ok(None);
-        };
-
         let converter =
-            StatisticsConverter::from_column_index(leaf_idx, arrow_field.as_ref(), parquet_schema)
+            StatisticsConverter::from_column_index(leaf_idx, arrow_field, parquet_schema)
                 .map_err(|e| vortex_err!("{e}"))?
                 .with_missing_null_counts_as_zero(false)
                 .with_column_orders(metadata.file_metadata().column_orders().map(Vec::as_slice));
@@ -621,6 +639,7 @@ pub struct ParquetZoneSource {
     bounds: ZoneBounds,
     orig_subranges: Option<Arc<[Range<u64>]>>,
     col_cache: RwLock<FxHashMap<FieldId, ColumnZoneData>>,
+    leaf_cache: RwLock<FxHashMap<usize, ColumnZoneData>>,
 }
 
 impl std::fmt::Debug for ParquetZoneSource {
@@ -656,6 +675,7 @@ impl ParquetZoneSource {
             bounds,
             orig_subranges: None,
             col_cache: RwLock::new(FxHashMap::default()),
+            leaf_cache: RwLock::new(FxHashMap::default()),
         }
     }
 
@@ -724,6 +744,7 @@ impl ParquetZoneSource {
             bounds,
             orig_subranges: Some(Arc::from(orig_ranges)),
             col_cache: RwLock::new(FxHashMap::default()),
+            leaf_cache: RwLock::new(FxHashMap::default()),
         }
     }
 
@@ -825,20 +846,62 @@ impl ParquetZoneSource {
         if leaf_range.len() != 1 {
             return Ok(None);
         }
-        let leaf_idx = leaf_range.start;
-        let parquet_schema = self.metadata.file_metadata().schema_descr();
-        let col_descr = parquet_schema.column(leaf_idx);
-        if col_descr.max_rep_level() > 0 {
-            return Ok(None);
-        }
         let Some(arrow_field): Option<&Arc<Field>> =
             self.schema_map.arrow_schema().fields().get(col.0)
         else {
             return Ok(None);
         };
+        self.extract_single_rg_stat_for_leaf(leaf_range.start, arrow_field.as_ref())
+    }
+
+    fn get_or_extract_leaf(
+        &self,
+        leaf_idx: usize,
+        arrow_field: &Field,
+    ) -> VortexResult<ColumnZoneData> {
+        if let Some(cached) = self.leaf_cache.read().get(&leaf_idx).cloned() {
+            return Ok(cached);
+        }
+        let extracted = if let Some((ranges, stats)) =
+            ParquetStatsExtractor::extract_page_stats_for_leaf(
+                &self.metadata,
+                self.row_group_idx,
+                leaf_idx,
+                arrow_field,
+                &self.session,
+            )? {
+            ColumnZoneData::Pages {
+                ranges,
+                stats: Arc::from(stats),
+            }
+        } else if let Some(rg_stats) =
+            self.extract_single_rg_stat_for_leaf(leaf_idx, arrow_field)?
+        {
+            ColumnZoneData::RowGroup(rg_stats)
+        } else {
+            ColumnZoneData::Unavailable
+        };
+        let mut guard = self.leaf_cache.write();
+        let entry = guard.entry(leaf_idx).or_insert_with(|| extracted.clone());
+        Ok(entry.clone())
+    }
+
+    fn extract_single_rg_stat_for_leaf(
+        &self,
+        leaf_idx: usize,
+        arrow_field: &Field,
+    ) -> VortexResult<Option<ZoneStats>> {
+        let parquet_schema = self.metadata.file_metadata().schema_descr();
+        if leaf_idx >= parquet_schema.num_columns() {
+            return Ok(None);
+        }
+        let col_descr = parquet_schema.column(leaf_idx);
+        if col_descr.max_rep_level() > 0 {
+            return Ok(None);
+        }
 
         let converter =
-            StatisticsConverter::from_column_index(leaf_idx, arrow_field.as_ref(), parquet_schema)
+            StatisticsConverter::from_column_index(leaf_idx, arrow_field, parquet_schema)
                 .map_err(|e| vortex_err!("{e}"))?
                 .with_missing_null_counts_as_zero(false)
                 .with_column_orders(
@@ -887,11 +950,11 @@ impl ParquetZoneSource {
                 let mins_vx = self
                     .session
                     .arrow()
-                    .from_arrow_array(Arc::clone(&mins_arrow), arrow_field.as_ref())?;
+                    .from_arrow_array(Arc::clone(&mins_arrow), arrow_field)?;
                 let maxes_vx = self
                     .session
                     .arrow()
-                    .from_arrow_array(Arc::clone(&maxes_arrow), arrow_field.as_ref())?;
+                    .from_arrow_array(Arc::clone(&maxes_arrow), arrow_field)?;
                 let mut exec_ctx = self.session.create_execution_ctx();
                 let raw_min = mins_vx.execute_scalar(0, &mut exec_ctx)?;
                 let raw_max = maxes_vx.execute_scalar(0, &mut exec_ctx)?;
@@ -1106,6 +1169,31 @@ impl ParquetZoneSource {
 impl ZoneSource for ParquetZoneSource {
     fn zone_bounds(&self) -> ZoneBounds {
         self.bounds.clone()
+    }
+
+    fn zone_stats(&self, zone_idx: usize, col: FieldId) -> Option<std::borrow::Cow<'_, ZoneStats>> {
+        let compacted_sub = self.bounds.range(zone_idx)?;
+        let orig_sub = self.orig_subrange(zone_idx).unwrap_or(compacted_sub);
+        let data = self.get_or_extract_column(col).ok()?;
+        Self::stats_for_subrange(&data, &orig_sub, self.rg_rows).map(std::borrow::Cow::Owned)
+    }
+
+    fn zone_stats_for_path(
+        &self,
+        zone_idx: usize,
+        path: &scandal::plan::FieldPath,
+        _root_dtype: Option<&vortex_array::dtype::DType>,
+    ) -> Option<std::borrow::Cow<'_, ZoneStats>> {
+        let compacted_sub = self.bounds.range(zone_idx)?;
+        let orig_sub = self.orig_subrange(zone_idx).unwrap_or(compacted_sub);
+        let parquet_schema = self.metadata.file_metadata().schema_descr();
+        let (leaf_idx, arrow_field) = self
+            .schema_map
+            .resolve_leaf_for_path(path, parquet_schema)?;
+        let data = self
+            .get_or_extract_leaf(leaf_idx, arrow_field.as_ref())
+            .ok()?;
+        Self::stats_for_subrange(&data, &orig_sub, self.rg_rows).map(std::borrow::Cow::Owned)
     }
 
     fn eval_stat_expr(

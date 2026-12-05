@@ -143,12 +143,11 @@ impl FieldTable for WideStructTable {
         &self.dtype
     }
 
-    fn fields(&self, cols: &ColMask) -> VortexResult<Vec<(FieldId, Arc<Plan>)>> {
+    fn fields(&self, masks: &[scandal::plan::FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         let mut out = Vec::new();
-        for (idx, plan) in self.cols.iter().enumerate() {
-            let fid = FieldId(idx);
-            if cols.contains(fid) {
-                out.push((fid, Arc::clone(plan)));
+        for idx in scandal::plan::FieldMaskOps::resolve_struct_indices(&self.dtype, masks) {
+            if let Some(plan) = self.cols.get(idx) {
+                out.push((idx, Arc::clone(plan)));
             }
         }
         Ok(out)
@@ -1419,7 +1418,8 @@ fn collect_announce_reads(
         }
         Plan::Struct { row_count, fields } => {
             let rows = RowSet::from_range(0..*row_count);
-            for (_, child) in fields.fields(cols)? {
+            let masks = cols.to_field_masks(fields.dtype());
+            for (_, child) in fields.fields(&masks)? {
                 collect_leaf_reads(&child, &rows, out);
             }
         }

@@ -420,7 +420,7 @@ impl ScandalAggExec {
                     for z in 0..nzones {
                         let z_rows = bounds.range(z).map_or(0, |r| r.end.saturating_sub(r.start));
                         if let Some(direct_st) = zones.zone_stats(z, fcol) {
-                            z_vec.push((direct_st.clone(), z_rows));
+                            z_vec.push((direct_st.into_owned(), z_rows));
                             continue;
                         }
                         let lo = vx_col_dtype

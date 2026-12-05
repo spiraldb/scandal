@@ -138,21 +138,16 @@ mod tests {
             &self.dtype
         }
 
-        fn fields(&self, cols: &ColMask) -> VortexResult<Vec<(FieldId, Arc<Plan>)>> {
+        fn fields(
+            &self,
+            masks: &[crate::plan::FieldMask],
+        ) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
             let mut out = Vec::new();
-            match cols.indices() {
-                None => {
-                    out.push((FieldId(0), Arc::clone(&self.key)));
-                    out.push((FieldId(1), Arc::clone(&self.payload)));
-                }
-                Some(ids) => {
-                    for &id in ids {
-                        match id.0 {
-                            0 => out.push((FieldId(0), Arc::clone(&self.key))),
-                            1 => out.push((FieldId(1), Arc::clone(&self.payload))),
-                            _ => {}
-                        }
-                    }
+            for idx in crate::plan::FieldMaskOps::resolve_struct_indices(&self.dtype, masks) {
+                match idx {
+                    0 => out.push((0, Arc::clone(&self.key))),
+                    1 => out.push((1, Arc::clone(&self.payload))),
+                    _ => {}
                 }
             }
             Ok(out)

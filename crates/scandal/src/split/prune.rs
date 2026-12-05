@@ -438,9 +438,21 @@ impl ZonedPruneDriver {
                     }
                 }
                 for c in &self.blueprint.conjuncts {
-                    if c.falsify
-                        .eval(&|fid| self.zones.zone_stats(z, fid).or_else(|| per_col.get(&fid)))
-                    {
+                    let mut zone_map: FxHashMap<FieldId, std::borrow::Cow<'_, ZoneStats>> =
+                        FxHashMap::default();
+                    if let Some(ids) = c.filter_cols.indices() {
+                        for &fid in ids {
+                            if let Some(st) = self.zones.zone_stats(z, fid) {
+                                zone_map.insert(fid, st);
+                            }
+                        }
+                    }
+                    if c.falsify.eval(&|fid| {
+                        zone_map
+                            .get(&fid)
+                            .map(AsRef::as_ref)
+                            .or_else(|| per_col.get(&fid))
+                    }) {
                         self.live[z] = false;
                         break;
                     }
@@ -452,7 +464,16 @@ impl ZonedPruneDriver {
                     continue;
                 }
                 for c in &self.blueprint.conjuncts {
-                    if c.falsify.eval(&|fid| self.zones.zone_stats(z, fid)) {
+                    let mut zone_map: FxHashMap<FieldId, std::borrow::Cow<'_, ZoneStats>> =
+                        FxHashMap::default();
+                    if let Some(ids) = c.filter_cols.indices() {
+                        for &fid in ids {
+                            if let Some(st) = self.zones.zone_stats(z, fid) {
+                                zone_map.insert(fid, st);
+                            }
+                        }
+                    }
+                    if c.falsify.eval(&|fid| zone_map.get(&fid).map(AsRef::as_ref)) {
                         self.live[z] = false;
                         break;
                     }

@@ -1339,7 +1339,8 @@ fn collect_announce_reads(
         }
         Plan::Struct { row_count, fields } => {
             let rows = RowSet::from_range(0..*row_count);
-            for (_, child) in fields.fields(cols)? {
+            let masks = cols.to_field_masks(fields.dtype());
+            for (_, child) in fields.fields(&masks)? {
                 collect_leaf_reads(&child, &rows, out);
             }
         }

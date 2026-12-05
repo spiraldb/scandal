@@ -14,9 +14,10 @@ pub use combinators::{
 };
 
 pub use traits::{
-    AggOp, AggSpec, ColMask, DeleteSource, EvalCx, FieldId, FieldTable, IoCx, IoRequest, KeySlice,
-    LazyNode, LeafNode, NestedNode, ReadBuffers, RowSet, SeekGranularity, ShareId, SortOrder,
-    StatExpr, StatOp, Summary, SummaryQuery, ZoneBounds, ZoneMask, ZoneSource,
+    AggOp, AggSpec, ColMask, DeleteSource, EvalCx, Field, FieldId, FieldMask, FieldMaskOps,
+    FieldName, FieldPath, FieldPathSet, FieldTable, IoCx, IoRequest, KeySlice, LazyNode, LeafNode,
+    NestedNode, ReadBuffers, RowSet, SeekGranularity, ShareId, SlotId, SortOrder, StatExpr, StatOp,
+    Summary, SummaryQuery, ZoneBounds, ZoneMask, ZoneSource,
 };
 
 /// Output chunk boundary contract for emitted batches.

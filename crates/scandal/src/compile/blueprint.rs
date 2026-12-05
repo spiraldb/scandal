@@ -2,9 +2,10 @@
 
 use std::sync::Arc;
 
+use rustc_hash::FxHashMap;
 use vortex_array::dtype::DType;
 
-use crate::plan::{ColMask, FieldId};
+use crate::plan::{ColMask, FieldId, FieldMask, FieldPath, SlotId};
 
 use super::conjunct::{ConjunctSplitter, PredicateExpr};
 use super::fn_props::AggregateFnProperties;
@@ -82,6 +83,10 @@ pub struct Blueprint {
     pub conjuncts: Vec<CompiledConjunct>,
     pub masks: QueryMasks,
     pub aggregates: Vec<AggKind>,
+    /// Deterministic ordered table of interned [`FieldPath`]s (`SlotId(0..slots.len())`).
+    pub slots: Arc<[FieldPath]>,
+    slot_by_path: FxHashMap<FieldPath, SlotId>,
+    slot_by_field_id: FxHashMap<FieldId, SlotId>,
     /// `Some(col)` iff ALL aggregates are `Min`/`Max` on the exact same `col`
     /// (enabling single-column extremal self-pruning).
     pub extremal_self_prune_col: Option<FieldId>,
@@ -99,6 +104,27 @@ impl Blueprint {
         let masks = QueryMasks::compute(&raw_conjuncts, project_cols, &aggregates);
         let extremal_self_prune_col = Self::compute_extremal_self_prune_col(&aggregates);
 
+        let mut slots_vec: Vec<FieldPath> = Vec::new();
+        let mut slot_by_path: FxHashMap<FieldPath, SlotId> = FxHashMap::default();
+        if let Some(fms) = masks.project_cols.field_masks() {
+            for fm in fms {
+                if let FieldMask::Exact(fp) | FieldMask::Prefix(fp) = fm
+                    && !slot_by_path.contains_key(fp)
+                {
+                    let sid = SlotId(slots_vec.len());
+                    slots_vec.push(fp.clone());
+                    slot_by_path.insert(fp.clone(), sid);
+                }
+            }
+        }
+        let mut slot_by_field_id: FxHashMap<FieldId, SlotId> = FxHashMap::default();
+        if let Some(ids) = masks.total_cols.indices() {
+            for &fid in ids {
+                let next_idx = slots_vec.len() + slot_by_field_id.len();
+                slot_by_field_id.entry(fid).or_insert(SlotId(next_idx));
+            }
+        }
+
         let conjuncts = raw_conjuncts
             .into_iter()
             .zip(masks.filter_cols.iter().cloned())
@@ -114,8 +140,43 @@ impl Blueprint {
             conjuncts,
             masks,
             aggregates,
+            slots: Arc::from(slots_vec),
+            slot_by_path,
+            slot_by_field_id,
             extremal_self_prune_col,
         }
+    }
+
+    /// Compiles a filter predicate, explicit nested [`FieldMask`]s, and aggregates into a `Blueprint`.
+    #[must_use]
+    pub fn compile_masks(
+        filter: Option<&PredicateExpr>,
+        project_masks: Vec<FieldMask>,
+        aggregates: Vec<AggKind>,
+    ) -> Self {
+        Self::compile(filter, ColMask::from_masks(project_masks), aggregates)
+    }
+
+    /// Looks up the dense [`SlotId`] assigned to an explicit [`FieldPath`], if interned.
+    #[must_use]
+    pub fn slot_for_path(&self, path: &FieldPath) -> Option<SlotId> {
+        self.slot_by_path.get(path).copied()
+    }
+
+    /// Returns a collision-free [`SlotId`] for top-level `field_id` (used by `ColumnCache`).
+    #[must_use]
+    pub fn slot_for_field_id(&self, field_id: FieldId) -> SlotId {
+        self.slot_by_field_id
+            .get(&field_id)
+            .copied()
+            .unwrap_or_else(|| {
+                SlotId(
+                    self.slots
+                        .len()
+                        .saturating_add(self.slot_by_field_id.len())
+                        .saturating_add(field_id.0),
+                )
+            })
     }
 
     fn compute_extremal_self_prune_col(aggregates: &[AggKind]) -> Option<FieldId> {

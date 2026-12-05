@@ -1330,14 +1330,15 @@ impl Probe {
         }
         let chunk = &self.files[fi].chunks[ci];
         if let Some(fields) = unwrap_top_struct(&chunk.plan) {
-            let projected = fields.fields(&self.proj_cols)?;
+            let masks = self.proj_cols.to_field_masks(fields.dtype());
+            let projected = fields.fields(&masks)?;
             let mut names = Vec::with_capacity(projected.len());
             let mut field_plans = Vec::with_capacity(projected.len());
             let sf_opt = fields.dtype().as_struct_fields_opt();
-            for (id, child) in projected {
+            for (idx, child) in projected {
                 let name = sf_opt
-                    .and_then(|sf| sf.field_name(id.0).cloned())
-                    .unwrap_or_else(|| format!("c_{}", id.0).into());
+                    .and_then(|sf| sf.field_name(idx).cloned())
+                    .unwrap_or_else(|| format!("c_{idx}").into());
                 names.push(name);
                 field_plans.push(child);
             }
@@ -1488,14 +1489,15 @@ impl Probe {
                 self.decode_projected_plan(data, rows, bufs)
             }
             Plan::Struct { fields, .. } => {
-                let projected = fields.fields(&self.proj_cols)?;
+                let masks = self.proj_cols.to_field_masks(fields.dtype());
+                let projected = fields.fields(&masks)?;
                 let mut names = Vec::with_capacity(projected.len());
                 let mut cols = Vec::with_capacity(projected.len());
                 let sf_opt = fields.dtype().as_struct_fields_opt();
-                for (id, child) in projected {
+                for (idx, child) in projected {
                     let name = sf_opt
-                        .and_then(|sf| sf.field_name(id.0).cloned())
-                        .unwrap_or_else(|| format!("c_{}", id.0).into());
+                        .and_then(|sf| sf.field_name(idx).cloned())
+                        .unwrap_or_else(|| format!("c_{idx}").into());
                     names.push(name);
                     let arr = self.decode_projected_plan(&child, rows, bufs)?;
                     cols.push(arr);
@@ -1526,7 +1528,8 @@ impl Probe {
                     IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
                 let waker = Waker::noop();
                 let mut cx = Context::from_waker(waker);
-                let mut fut = nested.execute(rows, &self.proj_cols, &mut io_cx);
+                let masks = self.proj_cols.to_field_masks(nested.dtype());
+                let mut fut = nested.execute(rows, &masks, &mut io_cx);
                 match fut.as_mut().poll(&mut cx) {
                     Poll::Ready(res) => res,
                     Poll::Pending => {
@@ -1586,13 +1589,14 @@ impl Probe {
                 self.decode_selected_columns(data, rows, ordered_cols, bufs)
             }
             Plan::Struct { fields, .. } => {
-                let cols_mask = ColMask::from_indices(ordered_cols.to_vec());
-                let fetched = fields.fields(&cols_mask)?;
+                let indices: Vec<usize> = ordered_cols.iter().map(|id| id.0).collect();
+                let masks = crate::plan::FieldMaskOps::from_field_indices(fields.dtype(), &indices);
+                let fetched = fields.fields(&masks)?;
                 // Return columns strictly in caller `ordered_cols` (`ks.key_cols`) order — even
                 // when `ordered_cols` is non-ascending (e.g. `[FieldId(1), FieldId(0)]`)!
                 let mut out = Vec::with_capacity(ordered_cols.len());
                 for &wanted_id in ordered_cols {
-                    let Some((_, child_plan)) = fetched.iter().find(|(fid, _)| *fid == wanted_id)
+                    let Some((_, child_plan)) = fetched.iter().find(|(idx, _)| *idx == wanted_id.0)
                     else {
                         vortex_bail!("Key column FieldId({}) not found in Struct", wanted_id.0);
                     };
@@ -1713,7 +1717,8 @@ fn collect_tiered_reads(
             if include_struct_validity && let Some(val_plan) = fields.validity()? {
                 collect_tiered_reads(&val_plan, rows, &all, true, out)?;
             }
-            for (_, child) in fields.fields(cols)? {
+            let masks = cols.to_field_masks(fields.dtype());
+            for (_, child) in fields.fields(&masks)? {
                 collect_tiered_reads(&child, rows, &all, true, out)?;
             }
         }
@@ -1911,7 +1916,8 @@ fn find_col_leaf(
         Plan::Leaf(l) => Ok(Some(Arc::clone(l))),
         Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => find_col_leaf(data, col),
         Plan::Struct { fields, .. } => {
-            let mut v = fields.fields(&ColMask::from_indices(vec![col]))?;
+            let masks = crate::plan::FieldMaskOps::from_field_indices(fields.dtype(), &[col.0]);
+            let mut v = fields.fields(&masks)?;
             let Some((_, child)) = v.pop() else {
                 return Ok(None);
             };

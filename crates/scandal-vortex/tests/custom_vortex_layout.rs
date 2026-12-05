@@ -241,8 +241,8 @@ impl FieldTable for CustomLazyFieldTable {
         self.layout.dtype()
     }
 
-    fn fields(&self, cols: &ColMask) -> VortexResult<Vec<(FieldId, Arc<Plan>)>> {
-        let Some(sf) = self.layout.dtype().as_struct_fields_opt() else {
+    fn fields(&self, masks: &[scandal::plan::FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+        let Some(_sf) = self.layout.dtype().as_struct_fields_opt() else {
             vortex_bail!("expected struct dtype");
         };
         let cx = VortexLowerCx::new(
@@ -257,17 +257,14 @@ impl FieldTable for CustomLazyFieldTable {
         .with_window_and_state(Some(self.window.clone()), Arc::clone(&self.shared_state));
 
         let mut out = Vec::new();
-        for idx in 0..sf.nfields() {
-            let fid = FieldId(idx);
-            if cols.contains(fid)
-                && let Some(child_layout) = self.layout.slot(idx + 1)?
-            {
+        for idx in scandal::plan::FieldMaskOps::resolve_struct_indices(self.layout.dtype(), masks) {
+            if let Some(child_layout) = self.layout.slot(idx + 1)? {
                 self.metrics
                     .field_projections
                     .fetch_add(1, Ordering::Relaxed);
                 // Delegate each projected column's `LayoutRef` back into `VortexLowererRegistry`!
                 let field_plan = self.registry.lower(&child_layout, &cx)?;
-                out.push((fid, field_plan));
+                out.push((idx, field_plan));
             }
         }
         Ok(out)

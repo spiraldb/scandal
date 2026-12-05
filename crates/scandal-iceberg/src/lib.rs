@@ -106,7 +106,7 @@ mod tests {
             Some(999),
         );
         let expanded = rt
-            .block_on(snap.expand(&ColMask::all(), &mut io))
+            .block_on(snap.expand(&[scandal::plan::FieldMask::All], &mut io))
             .expect("expand");
         assert_eq!(expanded.row_count(), 0);
         assert_eq!(pruned_calls.load(Ordering::Relaxed), 0);
@@ -119,7 +119,7 @@ mod tests {
             None,
         );
         assert!(
-            rt.block_on(eq_snap.expand(&ColMask::all(), &mut io))
+            rt.block_on(eq_snap.expand(&[scandal::plan::FieldMask::All], &mut io))
                 .is_err()
         );
     }

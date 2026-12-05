@@ -119,7 +119,8 @@ impl MergePlanIo {
                 if include_struct_validity && let Some(val_plan) = fields.validity()? {
                     Self::collect_plan_reads(&val_plan, rows, &all, true, out)?;
                 }
-                for (_, child) in fields.fields(cols)? {
+                let masks = cols.to_field_masks(fields.dtype());
+                for (_, child) in fields.fields(&masks)? {
                     Self::collect_plan_reads(&child, rows, &all, true, out)?;
                 }
             }
@@ -195,9 +196,10 @@ impl MergePlanIo {
                 )
             }
             Plan::Struct { fields, .. } => {
-                let projected = fields.fields(col_mask)?;
-                for (id, child) in projected {
-                    if let Some(pos) = proj_fids.iter().position(|&f| f == id) {
+                let masks = col_mask.to_field_masks(fields.dtype());
+                let projected = fields.fields(&masks)?;
+                for (idx, child) in projected {
+                    if let Some(pos) = proj_fids.iter().position(|f| f.0 == idx) {
                         Self::decode_scalar_col_chunks(
                             &child,
                             rows,

@@ -4,12 +4,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll, Waker};
 
+use rustc_hash::FxHashMap;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::chunked::ChunkedArrayExt;
 use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_array::arrays::{BoolArray, ChunkedArray, ConstantArray, DictArray, StructArray};
 use vortex_array::builtins::ArrayBuiltins;
-use vortex_array::dtype::{DType, FieldNames, StructFields};
+use vortex_array::dtype::{DType, FieldNames};
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::operators::{
     BooleanOperator, CompareMode as VxCompareMode, CompareOperator, FloatOrder,
@@ -32,8 +33,8 @@ use crate::io::{
 };
 use crate::morsel::{CanonicalSlots, ColumnCache, ConjunctEwmaTable};
 use crate::plan::{
-    AggOp, AggSpec, ColMask, EvalCx, FieldId, IoCx, Plan, ReadBuffers, RowSet, SeekGranularity,
-    StatExpr, StatOp, Summary,
+    AggOp, AggSpec, ColMask, EvalCx, Field, FieldId, FieldMask, FieldMaskOps, IoCx, Plan,
+    ReadBuffers, RowSet, SeekGranularity, StatExpr, StatOp, Summary,
 };
 use crate::sync::{OrderBuffer, OrderedStep, RowLimit, SpanGuard};
 
@@ -521,7 +522,7 @@ impl Worker {
                             continue;
                         }
                         for (z, is_live) in zone_live.iter_mut().enumerate() {
-                            if *is_live && c.falsify.eval(&|col| zones.zone_stats(z, col)) {
+                            if *is_live && Self::eval_zone_falsify(zones.as_ref(), z, c) {
                                 *is_live = false;
                                 self.stats.zones_pruned_static += 1;
                             }
@@ -655,7 +656,7 @@ impl Worker {
                         }
                         let all_satisfied = (0..nzones)
                             .filter(|&z| zone_live[z])
-                            .all(|z| c.satisfy.eval(&|col| zones.zone_stats(z, col)));
+                            .all(|z| Self::eval_zone_satisfy(zones.as_ref(), z, c));
                         if all_satisfied {
                             satisfied_mask |= 1_u64 << c_idx;
                         }
@@ -869,7 +870,7 @@ impl Worker {
         val_mask: &Mask,
         bufs: &ReadBuffers,
     ) -> VortexResult<bool> {
-        let codes_arr = self.decode_plan(codes_plan, active_rows, bufs)?;
+        let codes_arr = self.decode_column_plan(codes_plan, active_rows, bufs)?;
         let len = codes_arr.len();
         let val_bools =
             BoolArray::new(val_mask.to_bit_buffer(), Validity::NonNullable).into_array();
@@ -893,20 +894,61 @@ impl Worker {
                 (next_c >= 64 || (satisfied_mask & (1_u64 << next_c)) == 0)
                     && bp.conjuncts[next_c].filter_cols.contains(target_col)
             });
+        let target_slot = bp.slot_for_field_id(target_col);
         if surv < len {
             *active_rows = Self::narrow_active_rows(active_rows, &mask, surv);
             if still_needed {
                 let filtered_codes = codes_arr.filter(mask)?;
                 let filtered_dict = DictArray::try_new(filtered_codes, values_arr)?.into_array();
                 self.col_cache
-                    .insert(target_col, active_rows.clone(), filtered_dict);
+                    .insert(target_slot, active_rows.clone(), filtered_dict);
             }
         } else if still_needed {
             let full_dict = DictArray::try_new(codes_arr, values_arr)?.into_array();
             self.col_cache
-                .insert(target_col, active_rows.clone(), full_dict);
+                .insert(target_slot, active_rows.clone(), full_dict);
         }
         Ok(true)
+    }
+
+    fn eval_zone_falsify(
+        zones: &dyn crate::plan::ZoneSource,
+        zone_idx: usize,
+        conjunct: &crate::compile::CompiledConjunct,
+    ) -> bool {
+        let Some(ids) = conjunct.filter_cols.indices() else {
+            return false;
+        };
+        let mut map: FxHashMap<FieldId, std::borrow::Cow<'_, crate::compile::ZoneStats>> =
+            FxHashMap::default();
+        for &col in ids {
+            if let Some(st) = zones.zone_stats(zone_idx, col) {
+                map.insert(col, st);
+            }
+        }
+        conjunct
+            .falsify
+            .eval(&|col| map.get(&col).map(AsRef::as_ref))
+    }
+
+    fn eval_zone_satisfy(
+        zones: &dyn crate::plan::ZoneSource,
+        zone_idx: usize,
+        conjunct: &crate::compile::CompiledConjunct,
+    ) -> bool {
+        let Some(ids) = conjunct.filter_cols.indices() else {
+            return false;
+        };
+        let mut map: FxHashMap<FieldId, std::borrow::Cow<'_, crate::compile::ZoneStats>> =
+            FxHashMap::default();
+        for &col in ids {
+            if let Some(st) = zones.zone_stats(zone_idx, col) {
+                map.insert(col, st);
+            }
+        }
+        conjunct
+            .satisfy
+            .eval(&|col| map.get(&col).map(AsRef::as_ref))
     }
 
     /// Unwraps any nested `Plan::Deleted` or `Plan::Zoned` wrappers on a `Lease`,
@@ -954,7 +996,7 @@ impl Worker {
                             continue;
                         }
                         for (z, is_live) in zone_live.iter_mut().enumerate() {
-                            if *is_live && c.falsify.eval(&|col| zones.zone_stats(z, col)) {
+                            if *is_live && Self::eval_zone_falsify(zones.as_ref(), z, c) {
                                 *is_live = false;
                                 pruned_any = true;
                                 self.stats.zones_pruned_static += 1;
@@ -973,7 +1015,7 @@ impl Worker {
                         }
                         if (0..nzones)
                             .filter(|&z| zone_live[z])
-                            .all(|z| c.satisfy.eval(&|col| zones.zone_stats(z, col)))
+                            .all(|z| Self::eval_zone_satisfy(zones.as_ref(), z, c))
                         {
                             *satisfied_mask |= 1_u64 << c_idx;
                         }
@@ -1122,7 +1164,16 @@ impl Worker {
             }
             let conjunct = &bp.conjuncts[c_idx];
             let filter_fields_opt: Option<Vec<(FieldId, Arc<Plan>)>> = match lease.plan.as_ref() {
-                Plan::Struct { fields, .. } => Some(fields.fields(&conjunct.filter_cols)?),
+                Plan::Struct { fields, .. } => {
+                    let f_masks = conjunct.filter_cols.to_field_masks(fields.dtype());
+                    Some(
+                        fields
+                            .fields(&f_masks)?
+                            .into_iter()
+                            .map(|(idx, p)| (FieldId(idx), p))
+                            .collect(),
+                    )
+                }
                 _ if Self::peel_dict_plan(&lease.plan).is_some() => {
                     if conjunct.filter_cols.contains(FieldId(0)) {
                         Some(vec![(FieldId(0), Arc::clone(&lease.plan))])
@@ -1134,7 +1185,10 @@ impl Worker {
             };
             if let Some(filter_fields) = filter_fields_opt {
                 if let DictPushdownEligibility::Eligible(target_col) = conjunct.dict_pushdown()
-                    && self.col_cache.get(target_col, &active_rows).is_none()
+                    && self
+                        .col_cache
+                        .get(bp.slot_for_field_id(target_col), &active_rows)
+                        .is_none()
                     && filter_fields.len() == 1
                     && filter_fields[0].0 == target_col
                     && let Some((codes_plan, values_plan)) =
@@ -1180,7 +1234,11 @@ impl Worker {
 
                 let mut reqs = Vec::new();
                 for (id, child) in &filter_fields {
-                    if self.col_cache.get(*id, &active_rows).is_none() {
+                    if self
+                        .col_cache
+                        .get(bp.slot_for_field_id(*id), &active_rows)
+                        .is_none()
+                    {
                         self.collect_reads(child, &active_rows, &mut reqs)?;
                     }
                 }
@@ -1203,11 +1261,12 @@ impl Worker {
                 }
                 let mut decoded_cols = Vec::with_capacity(filter_fields.len());
                 for (id, child) in filter_fields {
-                    let arr = if let Some(cached) = self.col_cache.get(id, &active_rows) {
+                    let slot = bp.slot_for_field_id(id);
+                    let arr = if let Some(cached) = self.col_cache.get(slot, &active_rows) {
                         cached.clone()
                     } else {
-                        let a = self.decode_plan(&child, &active_rows, bufs)?;
-                        self.col_cache.insert(id, active_rows.clone(), a.clone());
+                        let a = self.decode_column_plan(&child, &active_rows, bufs)?;
+                        self.col_cache.insert(slot, active_rows.clone(), a.clone());
                         a
                     };
                     decoded_cols.push((id, arr));
@@ -1236,7 +1295,8 @@ impl Worker {
                                     && bp.conjuncts[next_c].filter_cols.contains(id)
                             });
                         if still_needed && let Ok(filtered) = arr.filter(mask.clone()) {
-                            self.col_cache.insert(id, active_rows.clone(), filtered);
+                            let slot = bp.slot_for_field_id(id);
+                            self.col_cache.insert(slot, active_rows.clone(), filtered);
                         }
                     }
                 }
@@ -1272,12 +1332,12 @@ impl Worker {
             let dyn_cols = snap.columns();
             while dyn_step < dyn_cols.len() {
                 let (col_id, ref col_filter) = dyn_cols[dyn_step];
+                let slot = self.blueprint.slot_for_field_id(col_id);
                 let field_plan_opt: Option<Arc<Plan>> = match lease.plan.as_ref() {
-                    Plan::Struct { fields, .. } => fields
-                        .fields(&ColMask::from_indices(vec![col_id]))?
-                        .into_iter()
-                        .next()
-                        .map(|(_, p)| p),
+                    Plan::Struct { fields, .. } => {
+                        let d_masks = FieldMaskOps::from_field_indices(fields.dtype(), &[col_id.0]);
+                        fields.fields(&d_masks)?.into_iter().next().map(|(_, p)| p)
+                    }
                     Plan::Leaf(_) | Plan::Dict { .. } if col_id == FieldId(0) => {
                         Some(Arc::clone(&lease.plan))
                     }
@@ -1287,7 +1347,7 @@ impl Worker {
                     _ => None,
                 };
                 if let Some(child_plan) = field_plan_opt {
-                    if self.col_cache.get(col_id, &active_rows).is_none() {
+                    if self.col_cache.get(slot, &active_rows).is_none() {
                         let mut reqs = Vec::new();
                         self.collect_reads(&child_plan, &active_rows, &mut reqs)?;
                         let missing: Vec<_> = reqs
@@ -1307,12 +1367,12 @@ impl Worker {
                             );
                         }
                     }
-                    let arr = if let Some(cached) = self.col_cache.get(col_id, &active_rows) {
+                    let arr = if let Some(cached) = self.col_cache.get(slot, &active_rows) {
                         cached.clone()
                     } else {
-                        let decoded = self.decode_plan(&child_plan, &active_rows, bufs)?;
+                        let decoded = self.decode_column_plan(&child_plan, &active_rows, bufs)?;
                         self.col_cache
-                            .insert(col_id, active_rows.clone(), decoded.clone());
+                            .insert(slot, active_rows.clone(), decoded.clone());
                         decoded
                     };
                     let len = usize::try_from(active_rows.len()).unwrap_or(0);
@@ -1330,7 +1390,7 @@ impl Worker {
                                 .iter()
                                 .any(|(next_id, _)| *next_id == col_id);
                         if still_needed && let Ok(filtered) = arr.filter(mask) {
-                            self.col_cache.insert(col_id, active_rows.clone(), filtered);
+                            self.col_cache.insert(slot, active_rows.clone(), filtered);
                         }
                     }
                 }
@@ -1374,7 +1434,7 @@ impl Worker {
         let c_idx = order[step];
         let conjunct = &bp.conjuncts[c_idx];
         let val_rows = RowSet::from_range(0..values_plan.row_count());
-        let values_arr = self.decode_plan(values_plan, &val_rows, bufs)?;
+        let values_arr = self.decode_column_plan(values_plan, &val_rows, bufs)?;
         let val_len = values_arr.len();
         let val_mask = if val_len == 0 {
             Mask::new_false(0)
@@ -1545,31 +1605,80 @@ impl Worker {
         }
     }
 
+    fn plan_dtype(plan: &Plan) -> Option<&DType> {
+        match plan {
+            Plan::Leaf(leaf) => Some(leaf.dtype()),
+            Plan::Struct { fields, .. } => Some(fields.dtype()),
+            Plan::Concat { dtype, .. } => Some(dtype),
+            Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => Self::plan_dtype(data),
+            Plan::Dict { values, .. } => Self::plan_dtype(values),
+            Plan::Nested(nested) => Some(nested.dtype()),
+            Plan::Lazy(lazy) => Some(lazy.dtype()),
+        }
+    }
+
+    fn masks_for_plan(plan: &Plan, cols: &ColMask) -> Vec<FieldMask> {
+        match Self::plan_dtype(plan) {
+            Some(dt) => cols.to_field_masks(dt),
+            None => vec![FieldMask::All],
+        }
+    }
+
     fn collect_reads_masked(
         &self,
         plan: &Plan,
         rows: &RowSet,
-        cols: &crate::plan::ColMask,
+        cols: &ColMask,
+        out: &mut Vec<IoRequest>,
+    ) -> VortexResult<()> {
+        let masks = Self::masks_for_plan(plan, cols);
+        self.collect_reads_with_masks(plan, rows, &masks, true, out)
+    }
+
+    fn collect_reads_with_masks(
+        &self,
+        plan: &Plan,
+        rows: &RowSet,
+        masks: &[FieldMask],
+        is_root: bool,
         out: &mut Vec<IoRequest>,
     ) -> VortexResult<()> {
         match plan {
+            Plan::Leaf(leaf) => {
+                if !(is_root
+                    && self
+                        .col_cache
+                        .get(self.blueprint.slot_for_field_id(FieldId(0)), rows)
+                        .is_some())
+                {
+                    leaf.reads(rows, out);
+                }
+                Ok(())
+            }
             Plan::Struct { fields, .. } => {
-                for (id, child) in fields.fields(cols)? {
-                    if self.col_cache.get(id, rows).is_none() {
-                        self.collect_reads(&child, rows, out)?;
+                let sf_opt = fields.dtype().as_struct_fields_opt();
+                for (idx, child) in fields.fields(masks)? {
+                    let child_masks = match sf_opt.and_then(|sf| sf.field_name(idx)) {
+                        Some(name) => FieldMaskOps::step(masks, &Field::Name(name.clone())),
+                        None => vec![FieldMask::All],
+                    };
+                    let is_full_child = child_masks.iter().any(FieldMask::matches_all);
+                    let slot = self.blueprint.slot_for_field_id(FieldId(idx));
+                    if !(is_root && is_full_child && self.col_cache.get(slot, rows).is_some()) {
+                        self.collect_reads_with_masks(&child, rows, &child_masks, false, out)?;
                     }
                 }
                 if let Some(val_plan) = fields.validity()? {
-                    self.collect_reads(&val_plan, rows, out)?;
+                    self.collect_reads_with_masks(&val_plan, rows, &[FieldMask::All], false, out)?;
                 }
                 Ok(())
             }
             Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => {
-                self.collect_reads_masked(data, rows, cols, out)
+                self.collect_reads_with_masks(data, rows, masks, is_root, out)
             }
             Plan::Concat { children, .. } => {
                 if children.len() == 1 {
-                    return self.collect_reads_masked(&children[0], rows, cols, out);
+                    return self.collect_reads_with_masks(&children[0], rows, masks, is_root, out);
                 }
                 let mut offset = 0_u64;
                 for child in children {
@@ -1578,18 +1687,27 @@ impl Worker {
                     let local_rows = rows.intersect(&RowSet::from_range(offset..end));
                     if !local_rows.is_empty() {
                         let shifted = Self::shift_rows_left(&local_rows, offset);
-                        self.collect_reads_masked(child, &shifted, cols, out)?;
+                        self.collect_reads_with_masks(child, &shifted, masks, is_root, out)?;
                     }
                     offset = end;
                 }
                 Ok(())
             }
-            _ if (Self::peel_dict_plan(plan).is_some() || matches!(plan, Plan::Leaf(_)))
-                && self.col_cache.get(FieldId(0), rows).is_some() =>
+            _ if is_root
+                && Self::peel_dict_plan(plan).is_some()
+                && self
+                    .col_cache
+                    .get(self.blueprint.slot_for_field_id(FieldId(0)), rows)
+                    .is_some() =>
             {
                 Ok(())
             }
-            _ => self.collect_reads(plan, rows, out),
+            Plan::Dict { codes, values, .. } => {
+                self.collect_reads_with_masks(codes, rows, &[FieldMask::All], false, out)?;
+                let val_rows = RowSet::from_range(0..values.row_count());
+                self.collect_reads_with_masks(values, &val_rows, masks, false, out)
+            }
+            _ => Ok(()),
         }
     }
 
@@ -1599,43 +1717,7 @@ impl Worker {
         rows: &RowSet,
         out: &mut Vec<IoRequest>,
     ) -> VortexResult<()> {
-        match plan {
-            Plan::Leaf(leaf) => leaf.reads(rows, out),
-            Plan::Struct { fields, .. } => {
-                for (_, child) in fields.fields(&self.blueprint.masks.total_cols)? {
-                    self.collect_reads(&child, rows, out)?;
-                }
-                if let Some(val_plan) = fields.validity()? {
-                    self.collect_reads(&val_plan, rows, out)?;
-                }
-            }
-            Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => {
-                self.collect_reads(data, rows, out)?;
-            }
-            Plan::Concat { children, .. } => {
-                if children.len() == 1 {
-                    return self.collect_reads(&children[0], rows, out);
-                }
-                let mut offset = 0_u64;
-                for child in children {
-                    let child_len = child.row_count();
-                    let end = offset.saturating_add(child_len);
-                    let local_rows = rows.intersect(&RowSet::from_range(offset..end));
-                    if !local_rows.is_empty() {
-                        let shifted = Self::shift_rows_left(&local_rows, offset);
-                        self.collect_reads(child, &shifted, out)?;
-                    }
-                    offset = end;
-                }
-            }
-            Plan::Dict { codes, values, .. } => {
-                self.collect_reads(codes, rows, out)?;
-                let val_rows = RowSet::from_range(0..values.row_count());
-                self.collect_reads(values, &val_rows, out)?;
-            }
-            _ => {}
-        }
-        Ok(())
+        self.collect_reads_with_masks(plan, rows, &[FieldMask::All], false, out)
     }
 
     fn has_struct_projection(plan: &Plan) -> bool {
@@ -1669,9 +1751,10 @@ impl Worker {
                 lease.row_range.start,
             )?;
         }
+        let slot0 = self.blueprint.slot_for_field_id(FieldId(0));
         let arr = if (Self::peel_dict_plan(&lease.plan).is_some()
             || matches!(lease.plan.as_ref(), Plan::Leaf(_)))
-            && let Some(cached) = self.col_cache.get(FieldId(0), &lease.live_rows)
+            && let Some(cached) = self.col_cache.get(slot0, &lease.live_rows)
         {
             cached.clone()
         } else {
@@ -1751,6 +1834,15 @@ impl Worker {
         Ok(Progress::Batch(arr))
     }
 
+    fn decode_column_plan(
+        &mut self,
+        plan: &Plan,
+        rows: &RowSet,
+        bufs: &ReadBuffers,
+    ) -> VortexResult<ArrayRef> {
+        self.decode_plan_with_masks(plan, rows, bufs, &[FieldMask::All], false)
+    }
+
     fn decode_plan(
         &mut self,
         plan: &Plan,
@@ -1766,7 +1858,19 @@ impl Worker {
         plan: &Plan,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        project_cols: &crate::plan::ColMask,
+        project_cols: &ColMask,
+    ) -> VortexResult<ArrayRef> {
+        let masks = Self::masks_for_plan(plan, project_cols);
+        self.decode_plan_with_masks(plan, rows, bufs, &masks, true)
+    }
+
+    fn decode_plan_with_masks(
+        &mut self,
+        plan: &Plan,
+        rows: &RowSet,
+        bufs: &ReadBuffers,
+        masks: &[FieldMask],
+        is_root: bool,
     ) -> VortexResult<ArrayRef> {
         match plan {
             Plan::Leaf(leaf) => {
@@ -1774,23 +1878,29 @@ impl Worker {
                 leaf.decode(rows, bufs, &mut cx)
             }
             Plan::Struct { fields, .. } => {
-                let projected = fields.fields(project_cols)?;
+                let projected = fields.fields(masks)?;
                 let mut names = Vec::with_capacity(projected.len());
                 let mut cols = Vec::with_capacity(projected.len());
-                let sf_opt = match fields.dtype() {
-                    DType::Struct(sf, _) => Some(sf),
-                    _ => None,
-                };
-                for (id, child) in projected {
+                let sf_opt = fields.dtype().as_struct_fields_opt();
+                for (idx, child) in projected {
                     let name = sf_opt
-                        .and_then(|sf| sf.field_name(id.0).cloned())
-                        .unwrap_or_else(|| format!("c_{}", id.0).into());
+                        .and_then(|sf| sf.field_name(idx).cloned())
+                        .unwrap_or_else(|| format!("c_{idx}").into());
+                    let child_masks = FieldMaskOps::step(masks, &Field::Name(name.clone()));
+                    let is_full_child = child_masks.iter().any(FieldMask::matches_all);
+                    let slot = self.blueprint.slot_for_field_id(FieldId(idx));
                     names.push(name);
-                    if let Some(cached) = self.col_cache.get(id, rows) {
+                    if is_root
+                        && is_full_child
+                        && let Some(cached) = self.col_cache.get(slot, rows)
+                    {
                         cols.push(cached.clone());
                     } else {
-                        let arr = self.decode_plan(&child, rows, bufs)?;
-                        self.col_cache.insert(id, rows.clone(), arr.clone());
+                        let arr =
+                            self.decode_plan_with_masks(&child, rows, bufs, &child_masks, false)?;
+                        if is_root && is_full_child {
+                            self.col_cache.insert(slot, rows.clone(), arr.clone());
+                        }
                         cols.push(arr);
                     }
                 }
@@ -1798,7 +1908,13 @@ impl Worker {
                     .first()
                     .map_or_else(|| usize::try_from(rows.len()).unwrap_or(0), ArrayRef::len);
                 let validity = if let Some(val_plan) = fields.validity()? {
-                    let val_arr = self.decode_plan(&val_plan, rows, bufs)?;
+                    let val_arr = self.decode_plan_with_masks(
+                        &val_plan,
+                        rows,
+                        bufs,
+                        &[FieldMask::All],
+                        false,
+                    )?;
                     let bool_arr = val_arr.execute::<BoolArray>(&mut self.exec_ctx)?;
                     Validity::from(bool_arr.to_bit_buffer())
                 } else if fields.dtype().is_nullable() {
@@ -1810,13 +1926,13 @@ impl Worker {
                 Ok(StructArray::try_new(field_names, cols, len, validity)?.into_array())
             }
             Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => {
-                self.decode_plan_with_cols(data, rows, bufs, project_cols)
+                self.decode_plan_with_masks(data, rows, bufs, masks, is_root)
             }
             Plan::Concat {
                 children, dtype, ..
             } => {
                 if children.len() == 1 {
-                    return self.decode_plan_with_cols(&children[0], rows, bufs, project_cols);
+                    return self.decode_plan_with_masks(&children[0], rows, bufs, masks, is_root);
                 }
                 let mut chunks = Vec::with_capacity(children.len());
                 let mut offset = 0_u64;
@@ -1827,12 +1943,9 @@ impl Worker {
                     if !local_rows.is_empty() {
                         let shifted = Self::shift_rows_left(&local_rows, offset);
                         self.col_cache.clear();
-                        chunks.push(self.decode_plan_with_cols(
-                            child,
-                            &shifted,
-                            bufs,
-                            project_cols,
-                        )?);
+                        chunks.push(
+                            self.decode_plan_with_masks(child, &shifted, bufs, masks, is_root)?,
+                        );
                         self.col_cache.clear();
                     }
                     offset = end;
@@ -1842,14 +1955,16 @@ impl Worker {
                 }
                 let out_dtype = match chunks.first() {
                     Some(first) => first.dtype().clone(),
-                    None => Self::project_dtype(dtype, project_cols),
+                    None => FieldMaskOps::project_dtype(dtype, masks),
                 };
                 Ok(ChunkedArray::try_new(chunks, out_dtype)?.into_array())
             }
             Plan::Dict { codes, values, .. } => {
-                let codes_arr = self.decode_plan(codes, rows, bufs)?;
+                let codes_arr =
+                    self.decode_plan_with_masks(codes, rows, bufs, &[FieldMask::All], false)?;
                 let val_rows = RowSet::from_range(0..values.row_count());
-                let values_arr = self.decode_plan(values, &val_rows, bufs)?;
+                let values_arr =
+                    self.decode_plan_with_masks(values, &val_rows, bufs, masks, false)?;
                 Ok(DictArray::try_new(codes_arr, values_arr)?.into_array())
             }
             Plan::Nested(nested) => {
@@ -1857,7 +1972,7 @@ impl Worker {
                     IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
                 let waker = Waker::noop();
                 let mut cx = Context::from_waker(waker);
-                let mut fut = nested.execute(rows, project_cols, &mut io_cx);
+                let mut fut = nested.execute(rows, masks, &mut io_cx);
                 match fut.as_mut().poll(&mut cx) {
                     Poll::Ready(res) => res,
                     Poll::Pending => {
@@ -1868,24 +1983,6 @@ impl Worker {
                 }
             }
             _ => vortex_error::vortex_bail!("unsupported Plan variant in Worker::decode_plan"),
-        }
-    }
-
-    fn project_dtype(dtype: &DType, project_cols: &ColMask) -> DType {
-        match (dtype, project_cols.indices()) {
-            (DType::Struct(sf, nullability), Some(indices)) => {
-                let mut names = Vec::with_capacity(indices.len());
-                let mut types = Vec::with_capacity(indices.len());
-                for id in indices {
-                    if let (Some(name), Some(ft)) = (sf.field_name(id.0), sf.field_by_index(id.0)) {
-                        names.push(name.clone());
-                        types.push(ft);
-                    }
-                }
-                let field_names: FieldNames = names.into_iter().collect();
-                DType::Struct(StructFields::new(field_names, types), *nullability)
-            }
-            _ => dtype.clone(),
         }
     }
 }

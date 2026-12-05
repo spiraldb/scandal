@@ -105,21 +105,16 @@ impl FieldTable for EmptyFieldTable {
         &self.dtype
     }
 
-    fn fields(&self, cols: &ColMask) -> VortexResult<Vec<(FieldId, Arc<Plan>)>> {
+    fn fields(&self, masks: &[scandal::plan::FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         let DType::Struct(sf, _) = &self.dtype else {
             return Ok(Vec::new());
         };
-        let ids: Vec<FieldId> = match cols.indices() {
-            Some(s) => s.to_vec(),
-            None => (0..sf.nfields()).map(FieldId).collect(),
-        };
+        let ids = scandal::plan::FieldMaskOps::resolve_struct_indices(&self.dtype, masks);
         let mut out = Vec::with_capacity(ids.len());
-        for id in ids {
-            let dt = sf
-                .field_by_index(id.0)
-                .unwrap_or_else(|| self.dtype.clone());
+        for idx in ids {
+            let dt = sf.field_by_index(idx).unwrap_or_else(|| self.dtype.clone());
             out.push((
-                id,
+                idx,
                 Arc::new(Plan::Leaf(Arc::new(EmptyStructLeaf { dtype: dt }))),
             ));
         }
@@ -1442,7 +1437,7 @@ mod tests {
         let Plan::Struct { fields, .. } = data.as_ref() else {
             vortex_error::vortex_bail!("Expected Plan::Struct");
         };
-        let all_fields = fields.fields(&ColMask::all())?;
+        let all_fields = fields.fields(&[scandal::plan::FieldMask::All])?;
 
         // Field 0 (`pure_dict`) MUST be `Plan::Dict`, and decoding `values` alone reads ONLY the dict page (< data_page_offset)!
         let Plan::Dict { values, codes, .. } = all_fields[0].1.as_ref() else {
@@ -1725,11 +1720,12 @@ mod tests {
         let scope = scheduler.scope();
         let mut io_sess = scheduler.session(&scope);
         let mut io_cx = scandal::plan::IoCx::new(&scheduler, &mut io_sess, Some(&scope));
-        let sub_mask = ColMask::from_indices(vec![FieldId(0), FieldId(49)]);
+        let sub_masks = ColMask::from_indices(vec![FieldId(0), FieldId(49)])
+            .to_field_masks(NestedNode::dtype(&pack_50));
         let (proj_arr, _, bytes_2_of_50) = run_sans_io(
             &scheduler,
             &file_bytes,
-            pack_50.execute(&sel_rows, &sub_mask, &mut io_cx),
+            pack_50.execute(&sel_rows, &sub_masks, &mut io_cx),
         )?;
         assert_eq!(proj_arr.len(), 30);
         assert!(
@@ -2074,6 +2070,303 @@ mod tests {
             meta.page_index().is_none(),
             "Tier-2 SBBF miss must skip Tier-3 ColumnIndex/OffsetIndex I/O completely!"
         );
+        Ok(())
+    }
+
+    /// Slice 2 E2E Proof #2: Deep nested Parquet `Struct` + shredded `Variant` leaf pruning via `&[FieldMask]`
+    /// AND nested `FieldPath` 0-I/O `ZoneSource::zone_stats_for_path` lookup!
+    #[test]
+    fn nested_field_mask_prunes_parquet_struct_and_shredded_variant_leaves_with_zero_io()
+    -> VortexResult<()> {
+        let n = 256_usize;
+
+        // Build `Struct { user: Struct { address: Struct { zip: Int32, street: Utf8, city: Utf8 }, bio: Utf8 }, payload: Int64 }`:
+        let zip_arr = Int32Array::from_iter_values((0..n).map(|i| 10_000 + (i as i32) * 3));
+        let street_arr =
+            StringArray::from_iter_values((0..n).map(|i| format!("street_heavy_leaf_{i:064}")));
+        let city_arr =
+            StringArray::from_iter_values((0..n).map(|i| format!("city_heavy_leaf_{i:064}")));
+        let addr_fields: arrow_schema::Fields = vec![
+            Field::new("zip", DataType::Int32, false),
+            Field::new("street", DataType::Utf8, false),
+            Field::new("city", DataType::Utf8, false),
+        ]
+        .into();
+        let addr_struct = arrow_array::StructArray::try_new(
+            addr_fields.clone(),
+            vec![Arc::new(zip_arr), Arc::new(street_arr), Arc::new(city_arr)],
+            None,
+        )
+        .map_err(|e| vortex_err!("{e}"))?;
+
+        let bio_arr =
+            StringArray::from_iter_values((0..n).map(|i| format!("bio_heavy_leaf_{i:064}")));
+        let user_fields: arrow_schema::Fields = vec![
+            Field::new("address", DataType::Struct(addr_fields), false),
+            Field::new("bio", DataType::Utf8, false),
+        ]
+        .into();
+        let user_struct = arrow_array::StructArray::try_new(
+            user_fields.clone(),
+            vec![Arc::new(addr_struct), Arc::new(bio_arr)],
+            None,
+        )
+        .map_err(|e| vortex_err!("{e}"))?;
+
+        let payload_arr =
+            arrow_array::Int64Array::from_iter_values((0..n).map(|i| (i as i64) * 99));
+
+        // Also include a shredded `Variant` column (`metadata`, `value`, `typed_value: Struct { kept: Int64, dropped: Utf8 }`)!
+        let var_meta_arr = arrow_array::BinaryArray::from_iter_values((0..n).map(|_| [1_u8, 0_u8]));
+        let var_val_arr = arrow_array::BinaryArray::from_iter(
+            (0..n).map(|i| (i % 4 == 0).then_some([0_u8, 0_u8])),
+        );
+        let tv_kept = arrow_array::Int64Array::from_iter_values((0..n).map(|i| (i as i64) + 500));
+        let tv_dropped = StringArray::from_iter_values(
+            (0..n).map(|i| format!("shredded_variant_dropped_leaf_{i:064}")),
+        );
+        let tv_fields: arrow_schema::Fields = vec![
+            Field::new("kept", DataType::Int64, true),
+            Field::new("dropped", DataType::Utf8, true),
+        ]
+        .into();
+        let tv_struct = arrow_array::StructArray::try_new(
+            tv_fields.clone(),
+            vec![Arc::new(tv_kept), Arc::new(tv_dropped)],
+            None,
+        )
+        .map_err(|e| vortex_err!("{e}"))?;
+        let var_fields: arrow_schema::Fields = vec![
+            Field::new("metadata", DataType::Binary, false),
+            Field::new("value", DataType::Binary, true),
+            Field::new("typed_value", DataType::Struct(tv_fields), true),
+        ]
+        .into();
+        let var_struct = arrow_array::StructArray::try_new(
+            var_fields.clone(),
+            vec![
+                Arc::new(var_meta_arr),
+                Arc::new(var_val_arr),
+                Arc::new(tv_struct),
+            ],
+            None,
+        )
+        .map_err(|e| vortex_err!("{e}"))?;
+        let mut var_field = Field::new("ev", DataType::Struct(var_fields), false);
+        var_field.set_metadata(
+            [(
+                "ARROW:extension:name".to_string(),
+                "arrow.parquet.variant".to_string(),
+            )]
+            .into_iter()
+            .collect::<std::collections::HashMap<_, _>>(),
+        );
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("user", DataType::Struct(user_fields), false),
+            Field::new("payload", DataType::Int64, false),
+            var_field,
+        ]));
+
+        let props = WriterProperties::builder()
+            .set_data_page_row_count_limit(64)
+            .set_statistics_enabled(EnabledStatistics::Page)
+            .build();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(user_struct),
+                Arc::new(payload_arr),
+                Arc::new(var_struct),
+            ],
+        )
+        .map_err(|e| vortex_err!("{e}"))?;
+        let mut out = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut out, Arc::clone(&schema), Some(props))
+            .map_err(super::metadata::pq_err)?;
+        writer.write(&batch).map_err(super::metadata::pq_err)?;
+        writer.close().map_err(super::metadata::pq_err)?;
+        let file_bytes = Bytes::from(out);
+        let file_len = u64::try_from(file_bytes.len()).unwrap_or(0);
+
+        let mut dec = parquet::file::metadata::ParquetMetaDataPushDecoder::try_new(file_len)
+            .map_err(super::metadata::pq_err)?
+            .with_page_index_policy(parquet::file::metadata::PageIndexPolicy::Optional);
+        dec.push_range(0..file_len, file_bytes.clone())
+            .map_err(super::metadata::pq_err)?;
+        let parquet::DecodeResult::Data(raw_meta) =
+            dec.try_decode().map_err(super::metadata::pq_err)?
+        else {
+            vortex_error::vortex_bail!("expected decoded ParquetMetaData");
+        };
+        let meta = Arc::new(raw_meta);
+
+        // Physical leaf layout in RowGroup 0:
+        // 0: user.address.zip (ALLOWED)
+        // 1: user.address.street (FORBIDDEN)
+        // 2: user.address.city (FORBIDDEN)
+        // 3: user.bio (FORBIDDEN)
+        // 4: payload (FORBIDDEN)
+        // 5: ev.metadata (ALLOWED when projecting ev.kept)
+        // 6: ev.value (ALLOWED when projecting ev.kept)
+        // 7: ev.typed_value.kept (ALLOWED when projecting ev.kept)
+        // 8: ev.typed_value.dropped (FORBIDDEN!)
+        let chunk_bounds = |leaf_idx: usize| -> VortexResult<std::ops::Range<u64>> {
+            let cm = meta.row_group(0).column(leaf_idx);
+            let (start, len) = cm.byte_range();
+            Ok(start..(start + len))
+        };
+        let forbidden_leaves = [1_usize, 2, 3, 4, 8];
+        let mut forbidden_ranges = Vec::new();
+        for &leaf_idx in &forbidden_leaves {
+            forbidden_ranges.push((leaf_idx, chunk_bounds(leaf_idx)?));
+        }
+
+        let session = ParquetSession::new();
+
+        // 1. Verify `ParquetZoneSource::zone_stats_for_path` resolves `user.address.zip` in 0 I/O!
+        let schema_map = ParquetSchemaMap::try_new(
+            &meta,
+            parquet::arrow::arrow_reader::ArrowReaderOptions::new(),
+            &session,
+        )?;
+        let dummy_sched = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+        let dummy_obj = dummy_sched.register(ObjectSpec::new(
+            ObjectIdentity::unique("pq-nested-zones"),
+            16,
+            None,
+            Some(file_len),
+        ));
+        let bloom_store = Arc::new(ParquetBloomStore::new(dummy_obj, Arc::clone(&meta)));
+        let zone_src = ParquetZoneSource::new(
+            0,
+            Arc::clone(&meta),
+            schema_map,
+            session.clone(),
+            bloom_store,
+        );
+        let zip_path = scandal::plan::FieldPath::from_name("user")
+            .push("address")
+            .push("zip");
+        let z0_stats =
+            scandal::plan::ZoneSource::zone_stats_for_path(&zone_src, 0, &zip_path, None)
+                .ok_or_else(|| vortex_err!("expected zone_stats_for_path on user.address.zip"))?;
+        assert_eq!(z0_stats.min, Some(Scalar::from(10_000_i32)));
+        assert_eq!(z0_stats.null_count, Some(0));
+
+        // 2. Scan projecting `[user.address.zip, ev.kept]` with `coalesce: None` and assert 0 I/O on leaves 1, 2, 3, 4, 8!
+        let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+        let obj_id = scheduler.register(ObjectSpec::new(
+            ObjectIdentity::unique("pq-nested-mask-scan"),
+            16,
+            None,
+            Some(file_len),
+        ));
+        let plan = ParquetPlanBuilder::new(session.clone(), obj_id)
+            .with_file_len(file_len)
+            .with_target_morsel_rows(Some(64))
+            .build(Arc::clone(&meta))?;
+
+        let ev_kept_path = scandal::plan::FieldPath::from_name("ev").push("kept");
+        let masks = vec![
+            scandal::plan::FieldMask::Exact(zip_path),
+            scandal::plan::FieldMask::Exact(ev_kept_path),
+        ];
+        let bp = Arc::new(Blueprint::compile_masks(None, masks, Vec::new()));
+        let scan =
+            Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::RowOrdered);
+        let mut worker = scan.worker();
+        let mut read_ranges = Vec::new();
+        let mut batches = Vec::new();
+
+        for step in 0..1024_u64 {
+            match worker.step(step * 100)? {
+                Progress::Batch(arr) => batches.push(arr),
+                Progress::Yield => {}
+                Progress::Blocked(_) => {
+                    let mut reads = Vec::new();
+                    scheduler.take_reads(64, &mut reads);
+                    for rd in reads {
+                        if let scandal::io::ByteRead::Range { offset, len, .. } = rd.read {
+                            read_ranges.push(offset..offset + u64::from(len));
+                            let s = usize::try_from(offset).unwrap_or(0);
+                            let e = s + usize::try_from(len).unwrap_or(0);
+                            let sliced = vortex_buffer::ByteBuffer::copy_from(&file_bytes[s..e])
+                                .aligned(rd.read.alignment());
+                            scheduler.complete(
+                                rd.id,
+                                Ok(scandal::io::ReadResult::new(
+                                    vortex_array::buffer::BufferHandle::new_host(sliced),
+                                    Some(file_len),
+                                )),
+                            );
+                        }
+                    }
+                }
+                Progress::Done => break,
+            }
+        }
+
+        assert!(!read_ranges.is_empty());
+        for rd in &read_ranges {
+            for (leaf_idx, forb) in &forbidden_ranges {
+                let overlaps = rd.start < forb.end && forb.start < rd.end;
+                assert!(
+                    !overlaps,
+                    "Projected [user.address.zip, ev.kept] MUST issue 0 I/O on unreferenced Parquet leaf {leaf_idx}! read={rd:?} overlapped forbidden={forb:?}"
+                );
+            }
+        }
+
+        // Verify pruned nested Struct & Variant output values across all 256 rows:
+        let total_rows: usize = batches.iter().map(|b| b.len()).sum();
+        assert_eq!(total_rows, n);
+
+        let mut actual_zips = Vec::with_capacity(n);
+        let mut exec_ctx = session.create_execution_ctx();
+        for b in &batches {
+            let root_st = b
+                .as_opt::<vortex_array::arrays::Struct>()
+                .ok_or_else(|| vortex_err!("expected root StructArray"))?;
+            assert_eq!(root_st.struct_fields().nfields(), 2);
+            assert_eq!(
+                root_st.struct_fields().field_name(0).map(AsRef::as_ref),
+                Some("user")
+            );
+            assert_eq!(
+                root_st.struct_fields().field_name(1).map(AsRef::as_ref),
+                Some("ev")
+            );
+
+            let user_st = root_st
+                .unmasked_field(0)
+                .as_opt::<vortex_array::arrays::Struct>()
+                .ok_or_else(|| vortex_err!("expected user StructArray"))?;
+            assert_eq!(user_st.struct_fields().nfields(), 1);
+            let addr_st = user_st
+                .unmasked_field(0)
+                .as_opt::<vortex_array::arrays::Struct>()
+                .ok_or_else(|| vortex_err!("expected address StructArray"))?;
+            assert_eq!(addr_st.struct_fields().nfields(), 1);
+            assert_eq!(
+                addr_st.struct_fields().field_name(0).map(AsRef::as_ref),
+                Some("zip")
+            );
+            let zip_col = addr_st.unmasked_field(0);
+            for r in 0..zip_col.len() {
+                let s = zip_col.execute_scalar(r, &mut exec_ctx)?;
+                actual_zips.push(i32::try_from(&s)?);
+            }
+
+            let ev_col = root_st.unmasked_field(1);
+            assert!(matches!(
+                ev_col.dtype(),
+                vortex_array::dtype::DType::Variant(_)
+            ));
+            assert_eq!(ev_col.len(), b.len());
+        }
+        let expected_zips: Vec<i32> = (0..n).map(|i| 10_000 + (i as i32) * 3).collect();
+        assert_eq!(actual_zips, expected_zips);
         Ok(())
     }
 }

@@ -15,7 +15,7 @@ use vortex_error::VortexResult;
 use crate::io::{IoRequest, ObjectId};
 use crate::kernel::RowSet;
 use crate::plan::{
-    ColMask, DeleteSource, EvalCx, FieldId, FieldTable, IoCx, KeySlice, LeafNode, Plan,
+    DeleteSource, EvalCx, FieldMask, FieldMaskOps, FieldTable, IoCx, KeySlice, LeafNode, Plan,
     ReadBuffers, SeekGranularity, SortOrder,
 };
 
@@ -164,11 +164,11 @@ impl FieldTable for WindowedFieldTable {
         self.inner.dtype()
     }
 
-    fn fields(&self, cols: &ColMask) -> VortexResult<Vec<(FieldId, Arc<Plan>)>> {
-        let raw_fields = self.inner.fields(cols)?;
+    fn fields(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+        let raw_fields = self.inner.fields(masks)?;
         let mut out = Vec::with_capacity(raw_fields.len());
-        for (id, field_plan) in raw_fields {
-            out.push((id, WindowedPlan::slice(&field_plan, self.window.clone())));
+        for (idx, field_plan) in raw_fields {
+            out.push((idx, WindowedPlan::slice(&field_plan, self.window.clone())));
         }
         Ok(out)
     }
@@ -312,8 +312,8 @@ impl WindowedPlan {
         match plan {
             Plan::Leaf(leaf) => leaf.seekable_granularity(),
             Plan::Struct { fields, .. } => {
-                let mask = ColMask::from_indices(vec![FieldId(0)]);
-                if let Ok(cols) = fields.fields(&mask)
+                let masks = FieldMaskOps::from_field_indices(fields.dtype(), &[0]);
+                if let Ok(cols) = fields.fields(&masks)
                     && let Some((_, first)) = cols.first()
                 {
                     Self::seek_granularity(first)
@@ -370,9 +370,9 @@ impl WindowedPlan {
                 if *row_count == 0 {
                     return true;
                 }
-                // Check up to the first 2 fields in case FieldId(0) is preloaded in tail cache!
-                let mask = ColMask::from_indices(vec![FieldId(0), FieldId(1)]);
-                if let Ok(cols) = fields.fields(&mask) {
+                // Check up to the first 2 fields in case field 0 is preloaded in tail cache!
+                let masks = FieldMaskOps::from_field_indices(fields.dtype(), &[0, 1]);
+                if let Ok(cols) = fields.fields(&masks) {
                     for (_, f_plan) in cols {
                         if !Self::visit_objects(&f_plan, found) {
                             return false;

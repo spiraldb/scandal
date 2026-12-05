@@ -475,13 +475,14 @@ impl FieldTable for TwoColTable {
         &self.dtype
     }
 
-    fn fields(&self, cols: &ColMask) -> VortexResult<Vec<(FieldId, Arc<Plan>)>> {
+    fn fields(&self, masks: &[scandal::plan::FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         let mut out = Vec::new();
-        if cols.contains(FieldId(0)) {
-            out.push((FieldId(0), Arc::clone(&self.c0)));
-        }
-        if cols.contains(FieldId(1)) {
-            out.push((FieldId(1), Arc::clone(&self.c1)));
+        for idx in scandal::plan::FieldMaskOps::resolve_struct_indices(&self.dtype, masks) {
+            match idx {
+                0 => out.push((0, Arc::clone(&self.c0))),
+                1 => out.push((1, Arc::clone(&self.c1))),
+                _ => {}
+            }
         }
         Ok(out)
     }

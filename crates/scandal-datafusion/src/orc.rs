@@ -932,13 +932,12 @@ impl FieldTable for OrcStripeFieldTable {
         &self.struct_dtype
     }
 
-    fn fields(&self, cols: &ColMask) -> VortexResult<Vec<(FieldId, Arc<Plan>)>> {
+    fn fields(&self, masks: &[scandal::plan::FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         let mut out = Vec::new();
-        for (idx, desc) in self.cols.iter().enumerate() {
-            let fid = FieldId(idx);
-            if !cols.contains(fid) {
+        for idx in scandal::plan::FieldMaskOps::resolve_struct_indices(&self.struct_dtype, masks) {
+            let Some(desc) = self.cols.get(idx) else {
                 continue;
-            }
+            };
             let stream_id = u32::try_from(idx).unwrap_or(0);
             let leaf = OrcColumnStreamLeaf {
                 object_id: self.object_id,
@@ -949,7 +948,7 @@ impl FieldTable for OrcStripeFieldTable {
                 dtype: desc.kind.vortex_dtype(desc.nullable),
                 block_cache: Arc::clone(&self.block_cache),
             };
-            out.push((fid, Arc::new(Plan::Leaf(Arc::new(leaf)))));
+            out.push((idx, Arc::new(Plan::Leaf(Arc::new(leaf)))));
         }
         Ok(out)
     }

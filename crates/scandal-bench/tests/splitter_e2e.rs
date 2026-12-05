@@ -1070,7 +1070,7 @@ impl LazyNode for CountingManifestNode {
 
     fn expand(
         &self,
-        _cols: &ColMask,
+        _masks: &[scandal::plan::FieldMask],
         _io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<Arc<Plan>>> {
         self.expansions.fetch_add(1, Ordering::SeqCst);
@@ -1373,7 +1373,11 @@ impl LazyNode for TwoRttLazyNode {
         plan_dtype_ref(&self.resolved_plan)
     }
 
-    fn expand(&self, cols: &ColMask, io: &mut IoCx<'_>) -> BoxFuture<'_, VortexResult<Arc<Plan>>> {
+    fn expand(
+        &self,
+        masks: &[scandal::plan::FieldMask],
+        io: &mut IoCx<'_>,
+    ) -> BoxFuture<'_, VortexResult<Arc<Plan>>> {
         let mut b1 = scandal::io::ReadBatchBuilder::with_capacity(1);
         b1.add_fetch(scandal::io::ReadTarget::new(
             self.object_id,
@@ -1385,7 +1389,8 @@ impl LazyNode for TwoRttLazyNode {
         let sched_1 = Arc::clone(io.scheduler());
         sched_1.flush(io.session_mut(), None);
 
-        let cols_ptr = TestSendConstPtr(std::ptr::from_ref(cols));
+        let masks_ptr = TestSendConstPtr(masks.as_ptr());
+        let masks_len = masks.len();
         let io_ptr = TestSendMutPtr(std::ptr::from_mut(io).cast::<IoCx<'static>>());
 
         Box::pin(async move {
@@ -1407,10 +1412,12 @@ impl LazyNode for TwoRttLazyNode {
             .await
             .map_err(|e| vortex_error::vortex_err!("{e}"))?;
 
-            // RTT 2 AFTER `.await` #1 on `Splitter::step()` #2: directly dereferences `cols` and
+            // RTT 2 AFTER `.await` #1 on `Splitter::step()` #2: directly dereferences `masks` and
             // `io.session_mut()` from `PinnedNodeFuture`'s heap `TaskStorage` + `Box<IoCx>`!
-            let cols_ref = unsafe { &*cols_ptr.get() };
-            if !cols_ref.contains(self.expected_col_check) {
+            let masks_ref = unsafe { std::slice::from_raw_parts(masks_ptr.get(), masks_len) };
+            let resolved =
+                scandal::plan::FieldMaskOps::resolve_struct_indices(self.dtype(), masks_ref);
+            if !resolved.contains(&self.expected_col_check.0) {
                 vortex_error::vortex_bail!("missing expected projected column after first await");
             }
             let io_ref = unsafe { &mut *io_ptr.get() };

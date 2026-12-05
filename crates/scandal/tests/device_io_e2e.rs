@@ -385,9 +385,10 @@ impl FieldTable for SingleColTable {
         &self.dtype
     }
 
-    fn fields(&self, mask: &ColMask) -> VortexResult<Vec<(FieldId, Arc<Plan>)>> {
-        if mask.contains(FieldId(0)) {
-            Ok(vec![(FieldId(0), Arc::clone(&self.col))])
+    fn fields(&self, masks: &[scandal::plan::FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+        let indices = scandal::plan::FieldMaskOps::resolve_struct_indices(&self.dtype, masks);
+        if indices.contains(&0) {
+            Ok(vec![(0, Arc::clone(&self.col))])
         } else {
             Ok(Vec::new())
         }

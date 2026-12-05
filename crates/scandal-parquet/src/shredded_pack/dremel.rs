@@ -35,7 +35,7 @@ use vortex_parquet_variant::ParquetVariant;
 use vortex_session::VortexSession;
 
 use scandal::morsel::ColumnCache;
-use scandal::plan::{FieldId, RowSet};
+use scandal::plan::RowSet;
 
 use super::super::chunk::SharedRowGroupDictCache;
 use super::super::pages::decompress::SparseChunkReader;
@@ -53,12 +53,12 @@ struct DecodedLeafStream {
     present_values: ArrayRef,
 }
 
-/// Shared Dremel cache keys for a `ShreddedPack` root field (`S4`).
+/// Shared Dremel cache tags for a `ShreddedPack` root field (`S4`).
 pub(crate) struct DremelShellCache<'a> {
     pub col_cache: &'a mut ColumnCache,
     pub rows: &'a RowSet,
-    pub offsets_key: FieldId,
-    pub validity_key: FieldId,
+    pub offsets_tag: u64,
+    pub validity_tag: u64,
     pub stats: &'a DremelCacheStats,
 }
 
@@ -537,6 +537,20 @@ fn reconstruct_node(
             let DType::Struct(sf, _) = target_dtype else {
                 vortex_bail!("Expected DType::Struct, got {target_dtype}");
             };
+            if fields.is_empty() {
+                let validity = if *nullable {
+                    Validity::AllValid
+                } else {
+                    Validity::NonNullable
+                };
+                return Ok(StructArray::try_new(
+                    names.clone(),
+                    Vec::new(),
+                    expected_len,
+                    validity,
+                )?
+                .into_array());
+            }
             let first = node
                 .first_leaf()
                 .and_then(|s| streams.get(&s.leaf_idx))
@@ -606,7 +620,7 @@ fn reconstruct_node(
             {
                 if let Some(cached_offsets) = cache_ctx
                     .col_cache
-                    .get(cache_ctx.offsets_key, cache_ctx.rows)
+                    .get_shared(cache_ctx.offsets_tag, cache_ctx.rows)
                     .cloned()
                 {
                     cache_ctx.stats.hits.fetch_add(1, Ordering::Relaxed);
@@ -614,7 +628,7 @@ fn reconstruct_node(
                         Validity::NonNullable
                     } else if let Some(val_arr) = cache_ctx
                         .col_cache
-                        .get(cache_ctx.validity_key, cache_ctx.rows)
+                        .get_shared(cache_ctx.validity_tag, cache_ctx.rows)
                         .cloned()
                     {
                         Validity::Array(val_arr)
@@ -648,14 +662,14 @@ fn reconstruct_node(
                     expected_len,
                 )?;
                 cache_ctx.stats.misses.fetch_add(1, Ordering::Relaxed);
-                cache_ctx.col_cache.insert(
-                    cache_ctx.offsets_key,
+                cache_ctx.col_cache.insert_shared(
+                    cache_ctx.offsets_tag,
                     cache_ctx.rows.clone(),
                     offsets_arr.clone(),
                 );
                 if let Validity::Array(ref val_arr) = list_validity {
-                    cache_ctx.col_cache.insert(
-                        cache_ctx.validity_key,
+                    cache_ctx.col_cache.insert_shared(
+                        cache_ctx.validity_tag,
                         cache_ctx.rows.clone(),
                         val_arr.clone(),
                     );
@@ -889,7 +903,21 @@ fn reconstruct_node(
                         exec_ctx,
                     )?)
                 }
-                None => None,
+                None => {
+                    if typed_value.is_none() {
+                        // Shredded Variant whose `typed_value` was pruned by `FieldMask` when `value`
+                        // was omitted in the Parquet schema: supply an all-null Binary placeholder so
+                        // `ParquetVariant::try_new` invariant (`value.is_some() || typed_value.is_some()`) holds!
+                        let mut b = builder_with_capacity(
+                            &DType::Binary(Nullability::Nullable),
+                            expected_len,
+                        );
+                        b.append_nulls(expected_len);
+                        Some(b.finish())
+                    } else {
+                        None
+                    }
+                }
             };
 
             let typed_arr = match typed_value {
@@ -1656,7 +1684,7 @@ fn empty_leaf_array(dtype: &DType) -> VortexResult<ArrayRef> {
     Ok(builder_with_capacity(dtype, 0).finish())
 }
 
-fn node_dtype_from_tree(node: &DremelNode) -> VortexResult<DType> {
+pub(crate) fn node_dtype_from_tree(node: &DremelNode) -> VortexResult<DType> {
     let nullability = |n: bool| {
         if n {
             Nullability::Nullable

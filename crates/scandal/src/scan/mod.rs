@@ -112,13 +112,17 @@ mod tests {
             &self.dtype
         }
 
-        fn fields(&self, cols: &ColMask) -> VortexResult<Vec<(FieldId, Arc<Plan>)>> {
+        fn fields(
+            &self,
+            masks: &[crate::plan::FieldMask],
+        ) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
             let mut out = Vec::new();
-            if cols.contains(FieldId(0)) {
-                out.push((FieldId(0), Arc::clone(&self.c0)));
-            }
-            if cols.contains(FieldId(1)) {
-                out.push((FieldId(1), Arc::clone(&self.c1)));
+            for idx in crate::plan::FieldMaskOps::resolve_struct_indices(&self.dtype, masks) {
+                match idx {
+                    0 => out.push((0, Arc::clone(&self.c0))),
+                    1 => out.push((1, Arc::clone(&self.c1))),
+                    _ => {}
+                }
             }
             Ok(out)
         }
@@ -549,16 +553,18 @@ mod tests {
             fn dtype(&self) -> &DType {
                 &self.dtype
             }
-            fn fields(&self, cols: &ColMask) -> VortexResult<Vec<(FieldId, Arc<Plan>)>> {
+            fn fields(
+                &self,
+                masks: &[crate::plan::FieldMask],
+            ) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
                 let mut out = Vec::new();
-                if cols.contains(FieldId(0)) {
-                    out.push((FieldId(0), Arc::clone(&self.c0)));
-                }
-                if cols.contains(FieldId(1)) {
-                    out.push((FieldId(1), Arc::clone(&self.c1)));
-                }
-                if cols.contains(FieldId(2)) {
-                    out.push((FieldId(2), Arc::clone(&self.c2)));
+                for idx in crate::plan::FieldMaskOps::resolve_struct_indices(&self.dtype, masks) {
+                    match idx {
+                        0 => out.push((0, Arc::clone(&self.c0))),
+                        1 => out.push((1, Arc::clone(&self.c1))),
+                        2 => out.push((2, Arc::clone(&self.c2))),
+                        _ => {}
+                    }
                 }
                 Ok(out)
             }
@@ -946,13 +952,17 @@ mod tests {
             fn dtype(&self) -> &DType {
                 &self.dtype
             }
-            fn fields(&self, cols: &ColMask) -> VortexResult<Vec<(FieldId, Arc<Plan>)>> {
+            fn fields(
+                &self,
+                masks: &[crate::plan::FieldMask],
+            ) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
                 let mut out = Vec::new();
-                if cols.contains(FieldId(0)) {
-                    out.push((FieldId(0), Arc::clone(&self.c0)));
-                }
-                if cols.contains(FieldId(1)) {
-                    out.push((FieldId(1), Arc::clone(&self.c1)));
+                for idx in crate::plan::FieldMaskOps::resolve_struct_indices(&self.dtype, masks) {
+                    match idx {
+                        0 => out.push((0, Arc::clone(&self.c0))),
+                        1 => out.push((1, Arc::clone(&self.c1))),
+                        _ => {}
+                    }
                 }
                 Ok(out)
             }

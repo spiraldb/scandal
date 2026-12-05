@@ -28,8 +28,9 @@ use crate::compile::ZoneStats;
 
 use super::Plan;
 use super::traits::{
-    AggOp, AggSpec, ColMask, EvalCx, FieldId, FieldTable, IoCx, IoRequest, LeafNode, ReadBuffers,
-    RowSet, SeekGranularity, StatExpr, Summary, ZoneBounds, ZoneMask, ZoneSource,
+    AggOp, AggSpec, EvalCx, FieldId, FieldMask, FieldMaskOps, FieldTable, IoCx, IoRequest,
+    LeafNode, ReadBuffers, RowSet, SeekGranularity, StatExpr, Summary, ZoneBounds, ZoneMask,
+    ZoneSource,
 };
 
 // ============================================================================
@@ -149,9 +150,9 @@ impl ZoneSource for ConstantZoneSource {
         }
     }
 
-    fn zone_stats(&self, zone_idx: usize, col: FieldId) -> Option<&ZoneStats> {
+    fn zone_stats(&self, zone_idx: usize, col: FieldId) -> Option<std::borrow::Cow<'_, ZoneStats>> {
         if zone_idx == 0 && self.row_count > 0 {
-            self.stats_for(col)
+            self.stats_for(col).map(std::borrow::Cow::Borrowed)
         } else {
             None
         }
@@ -610,41 +611,34 @@ impl FieldTable for RemapFieldTable {
         &self.table_dtype
     }
 
-    fn fields(&self, cols: &ColMask) -> VortexResult<Vec<(FieldId, Arc<Plan>)>> {
+    fn fields(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         let DType::Struct(ref struct_fields, _) = self.table_dtype else {
             vortex_bail!("RemapFieldTable table_dtype is not Struct");
         };
-        let nfields = struct_fields.nfields();
+        let requested = FieldMaskOps::resolve_struct_indices(&self.table_dtype, masks);
 
-        let requested: Vec<FieldId> = match cols.indices() {
-            Some(ids) => ids.iter().copied().filter(|id| id.0 < nfields).collect(),
-            None => (0..nfields).map(FieldId).collect(),
-        };
-
-        // Batch all required physical file `FieldId`s into ONE `O(K)` call to `self.inner.fields`.
-        let mut phys_ids = Vec::with_capacity(requested.len());
-        for &tid in &requested {
-            if let FieldMapping::Physical(src_id) = self.mappings[tid.0] {
-                phys_ids.push(src_id);
+        // Batch all required physical file field indices into ONE `O(K)` call to `self.inner.fields`.
+        let mut phys_indices = Vec::with_capacity(requested.len());
+        for &t_idx in &requested {
+            if let FieldMapping::Physical(src_id) = self.mappings[t_idx] {
+                phys_indices.push(src_id.0);
             }
         }
-        let phys_plans: FxHashMap<FieldId, Arc<Plan>> = if phys_ids.is_empty() {
+        let phys_plans: FxHashMap<usize, Arc<Plan>> = if phys_indices.is_empty() {
             FxHashMap::default()
         } else {
-            self.inner
-                .fields(&ColMask::from_indices(phys_ids))?
-                .into_iter()
-                .collect()
+            let inner_masks = FieldMaskOps::from_field_indices(self.inner.dtype(), &phys_indices);
+            self.inner.fields(&inner_masks)?.into_iter().collect()
         };
 
         let mut out = Vec::with_capacity(requested.len());
-        for tid in requested {
+        for t_idx in requested {
             let target_dt = struct_fields
-                .field_by_index(tid.0)
-                .ok_or_else(|| vortex_err!("missing struct field {}", tid.0))?;
-            let plan = match &self.mappings[tid.0] {
+                .field_by_index(t_idx)
+                .ok_or_else(|| vortex_err!("missing struct field {t_idx}"))?;
+            let plan = match &self.mappings[t_idx] {
                 FieldMapping::Physical(src_id) => {
-                    let src_plan = phys_plans.get(src_id).ok_or_else(|| {
+                    let src_plan = phys_plans.get(&src_id.0).ok_or_else(|| {
                         vortex_err!(
                             "RemapFieldTable inner FieldTable missing physical {:?}",
                             src_id
@@ -664,7 +658,7 @@ impl FieldTable for RemapFieldTable {
                     RowIdLeaf::with_dtype(*base_row_id, self.row_count, target_dt)?.into_plan()
                 }
             };
-            out.push((tid, plan));
+            out.push((t_idx, plan));
         }
 
         Ok(out)

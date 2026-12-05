@@ -39,6 +39,17 @@ impl QueryMasks {
 
         if let Some(proj_slice) = project_cols.indices() {
             all_ids.extend_from_slice(proj_slice);
+        } else if project_cols.field_masks().is_some()
+            && conjuncts.is_empty()
+            && aggregates.is_empty()
+        {
+            return Self {
+                filter_cols,
+                total_cols: project_cols.clone(),
+                project_cols,
+            };
+        } else if project_cols.field_masks().is_some() {
+            all_needed = true;
         }
 
         for agg in aggregates {

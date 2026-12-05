@@ -1,5 +1,6 @@
 //! The 6 plain dyn-compatible plug-in traits and plan-facing descriptor types.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
@@ -7,7 +8,8 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 use vortex_array::ArrayRef;
 use vortex_array::buffer::BufferHandle;
-use vortex_array::dtype::DType;
+use vortex_array::dtype::{DType, FieldNames, StructFields};
+pub use vortex_array::dtype::{Field, FieldMask, FieldName, FieldPath, FieldPathSet};
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
@@ -21,6 +23,10 @@ use crate::plan::Plan;
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ShareId(pub u64);
 
+/// Dense compile-time slot identifier (`0..K`) assigned to each referenced [`FieldPath`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SlotId(pub usize);
+
 /// Column / field ordinal within a `FieldTable`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FieldId(pub usize);
@@ -32,13 +38,167 @@ pub enum SeekGranularity {
     RowGroup,
 }
 
+/// Safe, $O(K)$ [`FieldMask`] stepping, index resolution, and `DType` projection helpers.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct FieldMaskOps;
+
+impl FieldMaskOps {
+    /// Steps `masks` one level into `field` without ever calling `FieldPath::starts_with_field`
+    /// (which panics on `FieldPath::root()` and `Field::ElementType`).
+    #[must_use]
+    pub fn step(masks: &[FieldMask], field: &Field) -> Vec<FieldMask> {
+        let mut out = Vec::new();
+        for mask in masks {
+            match mask {
+                FieldMask::All => return vec![FieldMask::All],
+                FieldMask::Prefix(fp) => match fp.parts().split_first() {
+                    None => return vec![FieldMask::All],
+                    Some((first, rest)) if first == field => {
+                        if rest.is_empty() {
+                            return vec![FieldMask::All];
+                        }
+                        out.push(FieldMask::Prefix(FieldPath::from(rest.to_vec())));
+                    }
+                    Some(_) => {}
+                },
+                FieldMask::Exact(fp) => match fp.parts().split_first() {
+                    None => return vec![FieldMask::All],
+                    Some((first, rest)) if first == field => {
+                        if rest.is_empty() {
+                            return vec![FieldMask::All];
+                        }
+                        out.push(FieldMask::Exact(FieldPath::from(rest.to_vec())));
+                    }
+                    Some(_) => {}
+                },
+            }
+        }
+        out
+    }
+
+    /// Resolves top-level `StructFields` indices selected by `masks` in strictly $O(K)$ when
+    /// `!masks.iter().any(FieldMask::matches_all)` (preserving 10,000-column `S2` projections).
+    #[must_use]
+    pub fn resolve_struct_indices(dtype: &DType, masks: &[FieldMask]) -> Vec<usize> {
+        let DType::Struct(sf, _) = dtype else {
+            return Vec::new();
+        };
+        let nfields = sf.nfields();
+        if masks.is_empty() {
+            return Vec::new();
+        }
+        if masks.iter().any(FieldMask::matches_all) {
+            return (0..nfields).collect();
+        }
+        let mut out = Vec::with_capacity(masks.len());
+        for mask in masks {
+            let (FieldMask::Exact(fp) | FieldMask::Prefix(fp)) = mask else {
+                continue;
+            };
+            if let Some(Field::Name(name)) = fp.parts().first()
+                && let Some(idx) = sf.find(name)
+            {
+                out.push(idx);
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Converts top-level field indices into exact single-step [`FieldMask`]s against `dtype` in $O(K)$.
+    #[must_use]
+    pub fn from_field_indices(dtype: &DType, indices: &[usize]) -> Vec<FieldMask> {
+        match dtype {
+            DType::Struct(sf, _) => indices
+                .iter()
+                .filter_map(|&idx| sf.field_name(idx))
+                .map(|name| FieldMask::Exact(FieldPath::from_name(name.clone())))
+                .collect(),
+            DType::List(elem, _) | DType::FixedSizeList(elem, _, _) => {
+                if let DType::Struct(sf, _) = elem.as_ref() {
+                    return indices
+                        .iter()
+                        .filter_map(|&idx| sf.field_name(idx))
+                        .map(|name| {
+                            FieldMask::Exact(
+                                FieldPath::root()
+                                    .push(Field::ElementType)
+                                    .push(name.clone()),
+                            )
+                        })
+                        .collect();
+                }
+                if indices.contains(&0) {
+                    vec![FieldMask::All]
+                } else {
+                    Vec::new()
+                }
+            }
+            _ => {
+                if indices.contains(&0) {
+                    vec![FieldMask::All]
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+    }
+
+    /// Recursively projects `dtype` under `masks`.
+    #[must_use]
+    pub fn project_dtype(dtype: &DType, masks: &[FieldMask]) -> DType {
+        if masks.iter().any(FieldMask::matches_all) {
+            return dtype.clone();
+        }
+        match dtype {
+            DType::Struct(sf, nullability) => {
+                let indices = Self::resolve_struct_indices(dtype, masks);
+                let mut names = Vec::with_capacity(indices.len());
+                let mut types = Vec::with_capacity(indices.len());
+                for idx in indices {
+                    if let (Some(name), Some(ft)) = (sf.field_name(idx), sf.field_by_index(idx)) {
+                        let sub = Self::step(masks, &Field::Name(name.clone()));
+                        names.push(name.clone());
+                        types.push(Self::project_dtype(&ft, &sub));
+                    }
+                }
+                let field_names: FieldNames = names.into_iter().collect();
+                DType::Struct(StructFields::new(field_names, types), *nullability)
+            }
+            DType::List(elem, nullability) => {
+                let sub = Self::step(masks, &Field::ElementType);
+                if sub.is_empty() {
+                    dtype.clone()
+                } else {
+                    DType::List(Arc::new(Self::project_dtype(elem, &sub)), *nullability)
+                }
+            }
+            DType::FixedSizeList(elem, size, nullability) => {
+                let sub = Self::step(masks, &Field::ElementType);
+                if sub.is_empty() {
+                    dtype.clone()
+                } else {
+                    DType::FixedSizeList(
+                        Arc::new(Self::project_dtype(elem, &sub)),
+                        *size,
+                        *nullability,
+                    )
+                }
+            }
+            _ => dtype.clone(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ColMaskInner {
     All,
     Indices(Vec<FieldId>),
+    Masks(Vec<FieldMask>),
 }
 
-/// Plan-facing column projection mask (sorted, deduplicated indices).
+/// Plan-facing column / nested-path projection selector.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ColMask(ColMaskInner);
 
@@ -49,12 +209,29 @@ impl ColMask {
         Self(ColMaskInner::All)
     }
 
-    /// Creates a sorted, deduplicated `ColMask` from `ids`.
+    /// Creates a sorted, deduplicated `ColMask` from top-level `ids`.
     #[must_use]
     pub fn from_indices(mut ids: Vec<FieldId>) -> Self {
         ids.sort_unstable();
         ids.dedup();
         Self(ColMaskInner::Indices(ids))
+    }
+
+    /// Creates a `ColMask` from explicit [`FieldMask`]s (supporting arbitrary-depth nested paths).
+    #[must_use]
+    pub fn from_masks(masks: Vec<FieldMask>) -> Self {
+        if masks.iter().any(FieldMask::matches_all) {
+            Self(ColMaskInner::All)
+        } else {
+            Self(ColMaskInner::Masks(masks))
+        }
+    }
+
+    /// Creates a `ColMask` from exact [`FieldPath`]s (e.g. `field_path!(user.address.zip)`).
+    #[must_use]
+    pub fn from_paths(paths: impl IntoIterator<Item = FieldPath>) -> Self {
+        let masks: Vec<FieldMask> = paths.into_iter().map(FieldMask::Exact).collect();
+        Self::from_masks(masks)
     }
 
     /// Returns `true` if all columns are selected.
@@ -63,22 +240,73 @@ impl ColMask {
         matches!(self.0, ColMaskInner::All)
     }
 
-    /// Returns the sorted, deduplicated field indices if not `All`.
+    /// Returns the sorted, deduplicated field indices if represented as top-level `Indices`.
     #[must_use]
     pub fn indices(&self) -> Option<&[FieldId]> {
         match &self.0 {
-            ColMaskInner::All => None,
             ColMaskInner::Indices(ids) => Some(ids),
+            ColMaskInner::All | ColMaskInner::Masks(_) => None,
         }
     }
 
-    /// Returns `true` if the given field is included in this mask.
+    /// Returns the explicit [`FieldMask`] slice if constructed from `FieldMask`s / `FieldPath`s.
+    #[must_use]
+    pub fn field_masks(&self) -> Option<&[FieldMask]> {
+        match &self.0 {
+            ColMaskInner::Masks(masks) => Some(masks),
+            ColMaskInner::All | ColMaskInner::Indices(_) => None,
+        }
+    }
+
+    /// Resolves this selector into a `Vec<FieldMask>` against `dtype` in $O(K)$.
+    #[must_use]
+    pub fn to_field_masks(&self, dtype: &DType) -> Vec<FieldMask> {
+        match &self.0 {
+            ColMaskInner::All => vec![FieldMask::All],
+            ColMaskInner::Masks(masks) => masks.clone(),
+            ColMaskInner::Indices(ids) => match dtype {
+                DType::Struct(sf, _) => ids
+                    .iter()
+                    .filter_map(|id| sf.field_name(id.0))
+                    .map(|name| FieldMask::Exact(FieldPath::from_name(name.clone())))
+                    .collect(),
+                _ => {
+                    if ids.contains(&FieldId(0)) {
+                        vec![FieldMask::All]
+                    } else {
+                        Vec::new()
+                    }
+                }
+            },
+        }
+    }
+
+    /// Returns `true` if the given top-level field is included in this mask.
     #[must_use]
     pub fn contains(&self, id: FieldId) -> bool {
         match &self.0 {
             ColMaskInner::All => true,
             ColMaskInner::Indices(ids) => ids.binary_search(&id).is_ok(),
+            ColMaskInner::Masks(_) => false,
         }
+    }
+}
+
+impl From<Vec<FieldMask>> for ColMask {
+    fn from(masks: Vec<FieldMask>) -> Self {
+        Self::from_masks(masks)
+    }
+}
+
+impl From<&[FieldMask]> for ColMask {
+    fn from(masks: &[FieldMask]) -> Self {
+        Self::from_masks(masks.to_vec())
+    }
+}
+
+impl From<FieldPathSet> for ColMask {
+    fn from(set: FieldPathSet) -> Self {
+        Self::from_paths(set)
     }
 }
 
@@ -403,7 +631,11 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
     fn summarize(&self, _query: &SummaryQuery) -> Summary {
         Summary::Fallback
     }
-    fn expand(&self, cols: &ColMask, io: &mut IoCx<'_>) -> BoxFuture<'_, VortexResult<Arc<Plan>>>;
+    fn expand(
+        &self,
+        masks: &[FieldMask],
+        io: &mut IoCx<'_>,
+    ) -> BoxFuture<'_, VortexResult<Arc<Plan>>>;
 }
 
 pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
@@ -411,7 +643,27 @@ pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
     fn zone_bounds(&self) -> ZoneBounds;
     /// Optional zero-I/O per-zone `ZoneStats` lookup enabling symbolic `FalsifyExpr` pruning and
     /// `SatisfyExpr` filter elision directly in `Worker::expand_scout`.
-    fn zone_stats(&self, _zone_idx: usize, _col: FieldId) -> Option<&crate::compile::ZoneStats> {
+    fn zone_stats(
+        &self,
+        _zone_idx: usize,
+        _col: FieldId,
+    ) -> Option<Cow<'_, crate::compile::ZoneStats>> {
+        None
+    }
+    /// Optional zero-I/O per-zone `ZoneStats` lookup by nested [`FieldPath`] (e.g. `user.address.zip`).
+    /// Defaults single-segment top-level paths to [`Self::zone_stats`] via `root_dtype`.
+    fn zone_stats_for_path(
+        &self,
+        zone_idx: usize,
+        path: &FieldPath,
+        root_dtype: Option<&DType>,
+    ) -> Option<Cow<'_, crate::compile::ZoneStats>> {
+        if let [Field::Name(name)] = path.parts()
+            && let Some(DType::Struct(sf, _)) = root_dtype
+            && let Some(idx) = sf.find(name)
+        {
+            return self.zone_stats(zone_idx, FieldId(idx));
+        }
         None
     }
     fn eval_stat_expr(
@@ -430,7 +682,7 @@ pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
 pub trait FieldTable: Send + Sync + fmt::Debug + 'static {
     fn dtype(&self) -> &DType;
     /// Build ONLY projected field plans lazily (strictly O(K), never O(N) on 10,000-column tables).
-    fn fields(&self, cols: &ColMask) -> VortexResult<Vec<(FieldId, Arc<Plan>)>>;
+    fn fields(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>>;
     /// Optional struct-level validity plan (e.g. Vortex `StructLayout` `slot(0)`).
     fn validity(&self) -> VortexResult<Option<Arc<Plan>>> {
         Ok(None)
@@ -443,7 +695,7 @@ pub trait NestedNode: Send + Sync + fmt::Debug + 'static {
     fn execute(
         &self,
         rows: &RowSet,
-        cols: &ColMask,
+        masks: &[FieldMask],
         io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<ArrayRef>>;
 }

@@ -1031,8 +1031,57 @@ impl ParquetRowGroupFieldTable {
         }
 
         // Genuinely nested / repeated / `Variant` columns (`List`, `Struct`, `FixedSizeList`, `Variant`) -> `ShreddedPack`.
+        let pack = self.build_shredded_pack(field_id, leaf_range, arrow_field, field_dtype);
+        Ok(Arc::new(Plan::Leaf(Arc::new(pack))))
+    }
+
+    fn lower_projected_subfield(
+        &self,
+        field_id: FieldId,
+        sub_masks: &[scandal::plan::FieldMask],
+    ) -> VortexResult<Arc<Plan>> {
+        if sub_masks.iter().any(scandal::plan::FieldMask::matches_all) {
+            return self.get_or_lower_field(field_id);
+        }
+        let root_idx = field_id.0;
+        let Some(leaf_range) = self.schema_map.leaf_range(field_id) else {
+            return self.get_or_lower_field(field_id);
+        };
+        let Some(arrow_field) = self
+            .schema_map
+            .arrow_schema()
+            .fields()
+            .get(root_idx)
+            .cloned()
+        else {
+            return self.get_or_lower_field(field_id);
+        };
+        let field_dtype = match self.schema_map.vortex_dtype() {
+            DType::Struct(sf, _) => sf
+                .field_by_index(root_idx)
+                .ok_or_else(|| vortex_err!("Missing Vortex struct field {root_idx}"))?,
+            _ => arrow_field_to_vortex_dtype(arrow_field.as_ref(), &self.session)?,
+        };
+        if leaf_range.len() == 1 {
+            let parquet_schema = self.metadata.file_metadata().schema_descr();
+            let col_descr = parquet_schema.column(leaf_range.start);
+            if ParquetPageDecoder::supports_flat_column(&col_descr, &field_dtype) {
+                return self.get_or_lower_field(field_id);
+            }
+        }
+        let pack = self.build_shredded_pack(field_id, leaf_range, arrow_field, field_dtype);
+        pack.into_projected_leaf(sub_masks)
+    }
+
+    fn build_shredded_pack(
+        &self,
+        field_id: FieldId,
+        leaf_range: Range<usize>,
+        arrow_field: Arc<arrow_schema::Field>,
+        field_dtype: DType,
+    ) -> ShreddedPack {
         let has_all_offset_indexes = self.leaves_have_offset_index(&leaf_range);
-        let pack = ShreddedPack::new(
+        ShreddedPack::new(
             self.object_id,
             self.row_group_idx,
             self.rg_rows,
@@ -1047,8 +1096,7 @@ impl ParquetRowGroupFieldTable {
         )
         .with_metadata(Arc::clone(&self.metadata))
         .with_file_len(self.file_len)
-        .with_shared_dicts(Arc::clone(&self.shared_dicts));
-        Ok(Arc::new(Plan::Leaf(Arc::new(pack))))
+        .with_shared_dicts(Arc::clone(&self.shared_dicts))
     }
 
     fn get_or_init_root_dict(
@@ -1145,25 +1193,44 @@ impl FieldTable for ParquetRowGroupFieldTable {
         self.schema_map.vortex_dtype()
     }
 
-    fn fields(&self, cols: &ColMask) -> VortexResult<Vec<(FieldId, Arc<Plan>)>> {
-        match cols.indices() {
-            Some(ids) => {
-                let mut out = Vec::with_capacity(ids.len());
-                for &id in ids {
-                    out.push((id, self.get_or_lower_field(id)?));
-                }
-                Ok(out)
+    fn fields(&self, masks: &[scandal::plan::FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+        let is_all = masks.iter().any(scandal::plan::FieldMask::matches_all);
+        if is_all {
+            let n = self.schema_map.num_roots();
+            let mut out = Vec::with_capacity(n);
+            for idx in 0..n {
+                out.push((idx, self.get_or_lower_field(FieldId(idx))?));
             }
-            None => {
-                let n = self.schema_map.num_roots();
-                let mut out = Vec::with_capacity(n);
-                for i in 0..n {
-                    let id = FieldId(i);
-                    out.push((id, self.get_or_lower_field(id)?));
-                }
-                Ok(out)
-            }
+            return Ok(out);
         }
+
+        let dt = self.schema_map.vortex_dtype();
+        let sf_opt = dt.as_struct_fields_opt();
+        let indices = scandal::plan::FieldMaskOps::resolve_struct_indices(dt, masks);
+        let mut out = Vec::with_capacity(indices.len());
+        for idx in indices {
+            if idx >= self.schema_map.num_roots() {
+                continue;
+            }
+            let fid = FieldId(idx);
+            let plan = if let Some(sf) = sf_opt
+                && let Some(fname) = sf.field_name(idx)
+            {
+                let sub_masks = scandal::plan::FieldMaskOps::step(
+                    masks,
+                    &scandal::plan::Field::Name(fname.clone()),
+                );
+                if sub_masks.iter().any(scandal::plan::FieldMask::matches_all) {
+                    self.get_or_lower_field(fid)?
+                } else {
+                    self.lower_projected_subfield(fid, &sub_masks)?
+                }
+            } else {
+                self.get_or_lower_field(fid)?
+            };
+            out.push((idx, plan));
+        }
+        Ok(out)
     }
 }
 

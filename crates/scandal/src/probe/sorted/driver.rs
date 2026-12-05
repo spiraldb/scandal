@@ -21,7 +21,9 @@ use crate::io::{
 };
 use crate::kernel::{ProbeKey, SortOrder, ZoneKeySpan};
 use crate::morsel::{CanonicalSlots, ColumnCache};
-use crate::plan::{ColMask, EvalCx, FieldId, IoRequest, KeySlice, Plan, ReadBuffers, RowSet};
+use crate::plan::{
+    ColMask, EvalCx, FieldId, FieldMaskOps, IoRequest, KeySlice, Plan, ReadBuffers, RowSet,
+};
 
 use super::file_cursor::{FileCursor, SortedFileState};
 use super::key_stream::KeyStream;
@@ -847,7 +849,7 @@ impl<K: ProbeKey> SortedProbe<K> {
                 self.probe_chunk_plan(data, keys, bufs)
             }
             Plan::Struct { fields, .. } => {
-                let key_mask = ColMask::from_indices(vec![self.key_col]);
+                let key_mask = FieldMaskOps::from_field_indices(fields.dtype(), &[self.key_col.0]);
                 let mut key_fields = fields.fields(&key_mask)?;
                 let Some((_, key_plan)) = key_fields.pop() else {
                     vortex_bail!(
@@ -919,14 +921,15 @@ impl<K: ProbeKey> SortedProbe<K> {
                 self.decode_chunk_plan(data, rows, bufs)
             }
             Plan::Struct { fields, .. } => {
-                let projected = fields.fields(&self.proj_cols)?;
+                let masks = self.proj_cols.to_field_masks(fields.dtype());
+                let projected = fields.fields(&masks)?;
                 let mut names = Vec::with_capacity(projected.len());
                 let mut cols = Vec::with_capacity(projected.len());
                 let sf_opt = fields.dtype().as_struct_fields_opt();
-                for (id, child) in projected {
+                for (idx, child) in projected {
                     let name = sf_opt
-                        .and_then(|sf| sf.field_name(id.0).cloned())
-                        .unwrap_or_else(|| format!("c_{}", id.0).into());
+                        .and_then(|sf| sf.field_name(idx).cloned())
+                        .unwrap_or_else(|| format!("c_{idx}").into());
                     names.push(name);
                     let arr = self.decode_chunk_plan(&child, rows, bufs)?;
                     cols.push(arr);
@@ -1006,7 +1009,8 @@ fn collect_plan_reads(
             if include_struct_validity && let Some(val_plan) = fields.validity()? {
                 collect_plan_reads(&val_plan, rows, &all, true, out)?;
             }
-            for (_, child) in fields.fields(cols)? {
+            let masks = cols.to_field_masks(fields.dtype());
+            for (_, child) in fields.fields(&masks)? {
                 collect_plan_reads(&child, rows, &all, true, out)?;
             }
         }

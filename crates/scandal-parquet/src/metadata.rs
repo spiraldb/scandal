@@ -304,6 +304,141 @@ impl ParquetSchemaMap {
         self.leaf_to_root.get(leaf_idx).copied().map(FieldId)
     }
 
+    /// Resolves a nested `FieldPath` (e.g. `user.address.zip`) to `(physical_leaf_idx, Arrow Field)`
+    /// when every step traverses non-repeated `Struct` groups down to a single primitive leaf!
+    #[must_use]
+    pub fn resolve_leaf_for_path(
+        &self,
+        path: &scandal::plan::FieldPath,
+        parquet_schema: &SchemaDescriptor,
+    ) -> Option<(usize, Arc<Field>)> {
+        let parts = path.parts();
+        let (scandal::plan::Field::Name(root_name), rest) = parts.split_first()? else {
+            return None;
+        };
+        let root_idx = self
+            .arrow_schema
+            .fields()
+            .iter()
+            .position(|f| f.name() == root_name.as_ref())?;
+        let leaf_range = self.leaf_range(FieldId(root_idx))?;
+        let mut cur_arrow = Arc::clone(&self.arrow_schema.fields()[root_idx]);
+        let mut cur_pq = Arc::clone(&parquet_schema.root_schema().get_fields()[root_idx]);
+        let mut leaf_cursor = leaf_range.start;
+
+        for step in rest {
+            let scandal::plan::Field::Name(sub_name) = step else {
+                return None;
+            };
+            let arrow_schema::DataType::Struct(sub_fields) = cur_arrow.data_type() else {
+                return None;
+            };
+            if cur_pq.is_primitive() {
+                return None;
+            }
+            let pq_children = cur_pq.get_fields();
+            if pq_children.len() != sub_fields.len() {
+                return None;
+            }
+            let mut found_idx = None;
+            for (i, af) in sub_fields.iter().enumerate() {
+                if af.name() == sub_name.as_ref() {
+                    found_idx = Some(i);
+                    break;
+                }
+                leaf_cursor = leaf_cursor.saturating_add(Self::count_leaves(&pq_children[i]));
+            }
+            let child_idx = found_idx?;
+            cur_arrow = Arc::clone(&sub_fields[child_idx]);
+            cur_pq = Arc::clone(&pq_children[child_idx]);
+        }
+
+        if !cur_pq.is_primitive() || leaf_cursor >= parquet_schema.num_columns() {
+            return None;
+        }
+        let col_descr = parquet_schema.column(leaf_cursor);
+        if col_descr.max_rep_level() > 0 {
+            return None;
+        }
+        Some((leaf_cursor, cur_arrow))
+    }
+
+    /// Expands `&[FieldMask]` into sorted physical Parquet leaf column indices in $O(K_{\text{sub}})$,
+    /// pruning unreferenced nested `Struct` and shredded `Variant` leaves during Phase-2 `OffsetIndex` loading!
+    #[must_use]
+    pub fn expand_leaf_masks(
+        &self,
+        masks: &[scandal::plan::FieldMask],
+        parquet_schema: &SchemaDescriptor,
+    ) -> Vec<usize> {
+        if masks.iter().any(scandal::plan::FieldMask::matches_all) {
+            return (0..parquet_schema.num_columns()).collect();
+        }
+        let indices =
+            scandal::plan::FieldMaskOps::resolve_struct_indices(&self.vortex_dtype, masks);
+        let sf_opt = self.vortex_dtype.as_struct_fields_opt();
+        let root_pq_fields = parquet_schema.root_schema().get_fields();
+        let mut leaves = Vec::new();
+        for idx in indices {
+            let Some(range) = self.leaf_range(FieldId(idx)) else {
+                continue;
+            };
+            let Some(sf) = sf_opt else {
+                leaves.extend(range);
+                continue;
+            };
+            let Some(fname) = sf.field_name(idx) else {
+                leaves.extend(range);
+                continue;
+            };
+            let sub_masks = scandal::plan::FieldMaskOps::step(
+                masks,
+                &scandal::plan::Field::Name(fname.clone()),
+            );
+            if sub_masks.iter().any(scandal::plan::FieldMask::matches_all)
+                || idx >= root_pq_fields.len()
+            {
+                leaves.extend(range);
+            } else {
+                Self::collect_pq_type_masked_leaves(
+                    &root_pq_fields[idx],
+                    range.start,
+                    &sub_masks,
+                    &mut leaves,
+                );
+            }
+        }
+        leaves.sort_unstable();
+        leaves.dedup();
+        leaves
+    }
+
+    fn collect_pq_type_masked_leaves(
+        pq_type: &SchemaType,
+        leaf_base: usize,
+        masks: &[scandal::plan::FieldMask],
+        out: &mut Vec<usize>,
+    ) {
+        if pq_type.is_primitive() || masks.iter().any(scandal::plan::FieldMask::matches_all) {
+            let cnt = Self::count_leaves(pq_type);
+            out.extend(leaf_base..(leaf_base + cnt));
+            return;
+        }
+        let mut cur = leaf_base;
+        for child in pq_type.get_fields() {
+            let cnt = Self::count_leaves(child);
+            let cname = scandal::plan::FieldName::from(child.name());
+            let sub_masks =
+                scandal::plan::FieldMaskOps::step(masks, &scandal::plan::Field::Name(cname));
+            if !sub_masks.is_empty() {
+                Self::collect_pq_type_masked_leaves(child, cur, &sub_masks, out);
+            } else if matches!(child.name(), "metadata" | "value") {
+                // Preserve Variant `metadata` & `value` leaves if `pq_type` is a Variant group.
+                out.extend(cur..(cur + cnt));
+            }
+            cur += cnt;
+        }
+    }
     /// Expands a top-level `ColMask` into sorted physical leaf column indices in $O(K)$.
     #[must_use]
     pub fn expand_leaf_columns(
@@ -311,6 +446,9 @@ impl ParquetSchemaMap {
         cols: &ColMask,
         parquet_schema: &SchemaDescriptor,
     ) -> Vec<usize> {
+        if let Some(masks) = cols.field_masks() {
+            return self.expand_leaf_masks(masks, parquet_schema);
+        }
         match cols.indices() {
             None => (0..parquet_schema.num_columns()).collect(),
             Some(ids) => {
@@ -692,9 +830,32 @@ impl ParquetMetadataLoader {
         io: &mut IoCx<'_>,
     ) -> VortexResult<(Arc<ParquetMetaData>, ParquetSchemaMap, Vec<usize>)> {
         let (base_meta, cached_tail) = self.load_footer_with_tail(io).await?;
-        let selective_roots: Option<Vec<FieldId>> = match cols.indices() {
-            Some(proj_ids) => {
-                let mut roots = proj_ids.to_vec();
+        let resolved_proj_roots: Option<Vec<FieldId>> = if cols.is_all() {
+            None
+        } else if let Some(proj_ids) = cols.indices() {
+            Some(proj_ids.to_vec())
+        } else if let Some(masks) = cols.field_masks() {
+            let root_fields = base_meta
+                .file_metadata()
+                .schema_descr()
+                .root_schema()
+                .get_fields();
+            let mut ids = Vec::new();
+            for (idx, rf) in root_fields.iter().enumerate() {
+                let step = scandal::plan::FieldMaskOps::step(
+                    masks,
+                    &scandal::plan::Field::Name(scandal::plan::FieldName::from(rf.name())),
+                );
+                if !step.is_empty() {
+                    ids.push(FieldId(idx));
+                }
+            }
+            Some(ids)
+        } else {
+            None
+        };
+        let selective_roots: Option<Vec<FieldId>> = match resolved_proj_roots {
+            Some(mut roots) => {
                 let mut all_needed = false;
                 for c in conjuncts {
                     match c.filter_cols.indices() {
@@ -813,8 +974,31 @@ impl LazyNode for ParquetLazyFileNode {
         &self.dtype
     }
 
-    fn expand(&self, cols: &ColMask, io: &mut IoCx<'_>) -> BoxFuture<'_, VortexResult<Arc<Plan>>> {
-        let cols = cols.clone();
+    fn expand(
+        &self,
+        masks: &[scandal::plan::FieldMask],
+        io: &mut IoCx<'_>,
+    ) -> BoxFuture<'_, VortexResult<Arc<Plan>>> {
+        let cols = if masks.iter().any(scandal::plan::FieldMask::matches_all) {
+            ColMask::all()
+        } else {
+            let root_ids: Vec<FieldId> =
+                scandal::plan::FieldMaskOps::resolve_struct_indices(&self.dtype, masks)
+                    .into_iter()
+                    .map(FieldId)
+                    .collect();
+            // Preserve nested `FieldMask`s on `ColMask` while keeping `indices()` populated for `selective_roots`!
+            if masks.iter().all(|m| match m {
+                scandal::plan::FieldMask::All => true,
+                scandal::plan::FieldMask::Prefix(fp) | scandal::plan::FieldMask::Exact(fp) => {
+                    fp.parts().len() <= 1
+                }
+            }) {
+                ColMask::from_indices(root_ids)
+            } else {
+                ColMask::from_masks(masks.to_vec())
+            }
+        };
         let scheduler = Arc::clone(io.scheduler());
         Box::pin(async move {
             let sub_scope = scheduler.scope();

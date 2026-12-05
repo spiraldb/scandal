@@ -17,7 +17,7 @@ use vortex_session::VortexSession;
 
 use scandal::morsel::ListRegime;
 use scandal::plan::{
-    ColMask, EvalCx, IoCx, IoRequest, KeySlice, LeafNode, NestedNode, Plan, ReadBuffers, RowSet,
+    EvalCx, IoCx, IoRequest, KeySlice, LeafNode, NestedNode, Plan, ReadBuffers, RowSet,
     SeekGranularity, SortOrder,
 };
 
@@ -403,7 +403,7 @@ impl NestedNode for VortexListNode {
     fn execute(
         &self,
         _rows: &RowSet,
-        _cols: &ColMask,
+        _masks: &[scandal::plan::FieldMask],
         _io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<ArrayRef>> {
         Box::pin(

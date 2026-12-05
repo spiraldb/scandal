@@ -6,12 +6,12 @@ use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
 
 use super::Plan;
-use super::traits::{ColMask, FieldId, FieldTable, ShareId};
+use super::traits::{ColMask, FieldMask, FieldMaskOps, FieldTable, ShareId};
 
 #[derive(Debug)]
 struct ProjectedFieldTable {
     dtype: DType,
-    fields: Vec<(FieldId, Arc<Plan>)>,
+    fields: Vec<Arc<Plan>>,
 }
 
 impl FieldTable for ProjectedFieldTable {
@@ -19,12 +19,11 @@ impl FieldTable for ProjectedFieldTable {
         &self.dtype
     }
 
-    fn fields(&self, cols: &ColMask) -> VortexResult<Vec<(FieldId, Arc<Plan>)>> {
-        Ok(self
-            .fields
-            .iter()
-            .filter(|(id, _)| cols.contains(*id))
-            .cloned()
+    fn fields(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+        let indices = FieldMaskOps::resolve_struct_indices(&self.dtype, masks);
+        Ok(indices
+            .into_iter()
+            .filter_map(|idx| self.fields.get(idx).cloned().map(|p| (idx, p)))
             .collect())
     }
 }
@@ -44,11 +43,13 @@ impl DictPushdown {
     ) -> VortexResult<Plan> {
         match values.as_ref() {
             Plan::Struct { row_count, fields } => {
-                let projected = fields.fields(cols)?;
-                let projected_dtype = Self::project_dtype(fields.dtype(), &projected, cols);
+                let masks = cols.to_field_masks(fields.dtype());
+                let projected = fields.fields(&masks)?;
+                let projected_dtype = Self::project_dtype(fields.dtype(), &projected, &masks);
+                let projected_plans = projected.into_iter().map(|(_, p)| p).collect();
                 let projected_table = Arc::new(ProjectedFieldTable {
                     dtype: projected_dtype,
-                    fields: projected,
+                    fields: projected_plans,
                 });
                 Ok(Plan::Dict {
                     codes,
@@ -69,19 +70,23 @@ impl DictPushdown {
         }
     }
 
-    fn project_dtype(dtype: &DType, projected: &[(FieldId, Arc<Plan>)], cols: &ColMask) -> DType {
-        if cols.is_all() {
+    fn project_dtype(
+        dtype: &DType,
+        projected: &[(usize, Arc<Plan>)],
+        masks: &[FieldMask],
+    ) -> DType {
+        if masks.iter().any(FieldMask::matches_all) {
             return dtype.clone();
         }
         if let DType::Struct(sf, nullability) = dtype {
             let names: Vec<_> = projected
                 .iter()
-                .filter_map(|(id, _)| sf.field_name(id.0).cloned())
+                .filter_map(|(idx, _)| sf.field_name(*idx).cloned())
                 .collect();
-            if names.len() == projected.len() {
-                if let Ok(proj_sf) = sf.project(&names) {
-                    return DType::Struct(proj_sf, *nullability);
-                }
+            if names.len() == projected.len()
+                && let Ok(proj_sf) = sf.project(&names)
+            {
+                return DType::Struct(proj_sf, *nullability);
             }
         }
         dtype.clone()

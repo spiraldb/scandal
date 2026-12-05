@@ -112,7 +112,7 @@ enum FrontierSlot {
     Unresolved(PlanSegment),
     ExpandingLazy {
         seg: PlanSegment,
-        task: PinnedNodeFuture<dyn LazyNode, ColMask, VortexResult<Arc<Plan>>>,
+        task: PinnedNodeFuture<dyn LazyNode, Vec<crate::plan::FieldMask>, VortexResult<Arc<Plan>>>,
     },
     PruningZoned {
         seg: PlanSegment,
@@ -533,12 +533,12 @@ impl Splitter {
                             changed = true;
                             stats.lazy_expansions += 1;
                             let lazy_arc = Arc::clone(lazy);
-                            let cols_owned = expand_cols.clone();
+                            let masks_owned = expand_cols.to_field_masks(lazy.dtype());
                             let task = PinnedNodeFuture::new(
                                 lazy_arc,
-                                cols_owned,
+                                masks_owned,
                                 scheduler,
-                                |node, cols, io_cx| node.expand(cols, io_cx),
+                                |node, masks, io_cx| node.expand(masks, io_cx),
                             );
                             next.push(FrontierSlot::ExpandingLazy { seg, task });
                         }

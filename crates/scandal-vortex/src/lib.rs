@@ -602,7 +602,11 @@ impl VortexPlanBuilder {
         scope: &IoScope,
     ) -> VortexResult<usize> {
         let mut reqs = Vec::new();
-        collect_plan_targets(plan, cols, &mut reqs)?;
+        let masks = root_plan_dtype(plan).map_or_else(
+            || vec![scandal::plan::FieldMask::All],
+            |dt| cols.to_field_masks(dt),
+        );
+        collect_plan_targets(plan, &masks, &mut reqs)?;
         if reqs.is_empty() {
             return Ok(0);
         }
@@ -919,9 +923,21 @@ fn extract_covered_segments(
     Ok(out)
 }
 
+fn root_plan_dtype(plan: &Plan) -> Option<&DType> {
+    match plan {
+        Plan::Leaf(leaf) => Some(leaf.dtype()),
+        Plan::Struct { fields, .. } => Some(fields.dtype()),
+        Plan::Nested(nested) => Some(nested.dtype()),
+        Plan::Lazy(lazy) => Some(lazy.dtype()),
+        Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => root_plan_dtype(data),
+        Plan::Concat { dtype, .. } => Some(dtype),
+        Plan::Dict { values, .. } => root_plan_dtype(values),
+    }
+}
+
 fn collect_plan_targets(
     plan: &Plan,
-    cols: &ColMask,
+    masks: &[scandal::plan::FieldMask],
     reqs: &mut Vec<IoRequest>,
 ) -> VortexResult<()> {
     match plan {
@@ -930,22 +946,31 @@ fn collect_plan_targets(
             leaf.reads(&all, reqs);
         }
         Plan::Struct { fields, .. } => {
-            let all_cols = ColMask::all();
-            for (_id, child) in fields.fields(cols)? {
-                collect_plan_targets(&child, &all_cols, reqs)?;
+            let sf_opt = fields.dtype().as_struct_fields_opt();
+            for (idx, child) in fields.fields(masks)? {
+                let sub_masks = if let Some(sf) = sf_opt
+                    && let Some(fname) = sf.field_name(idx)
+                {
+                    let step_field = scandal::plan::Field::Name(fname.clone());
+                    scandal::plan::FieldMaskOps::step(masks, &step_field)
+                } else {
+                    vec![scandal::plan::FieldMask::All]
+                };
+                collect_plan_targets(&child, &sub_masks, reqs)?;
             }
         }
         Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => {
-            collect_plan_targets(data, cols, reqs)?;
+            collect_plan_targets(data, masks, reqs)?;
         }
         Plan::Concat { children, .. } => {
             for child in children {
-                collect_plan_targets(child, cols, reqs)?;
+                collect_plan_targets(child, masks, reqs)?;
             }
         }
         Plan::Dict { codes, values, .. } => {
-            collect_plan_targets(codes, cols, reqs)?;
-            collect_plan_targets(values, cols, reqs)?;
+            let all_masks = [scandal::plan::FieldMask::All];
+            collect_plan_targets(codes, &all_masks, reqs)?;
+            collect_plan_targets(values, &all_masks, reqs)?;
         }
         _ => {}
     }
@@ -999,7 +1024,11 @@ impl LazyNode for VortexLazyFileNode {
         &self.dtype
     }
 
-    fn expand(&self, _cols: &ColMask, io: &mut IoCx<'_>) -> BoxFuture<'_, VortexResult<Arc<Plan>>> {
+    fn expand(
+        &self,
+        _masks: &[scandal::plan::FieldMask],
+        io: &mut IoCx<'_>,
+    ) -> BoxFuture<'_, VortexResult<Arc<Plan>>> {
         let builder = self.builder.clone();
         let known_file_size = self.known_file_size;
         let scheduler = Arc::clone(io.scheduler());
@@ -1766,6 +1795,217 @@ mod tests {
                 .filter(|&i| (8_000 + i) >= 35_000 && (f64::from(i % 10) * 0.01) < 0.03)
                 .count();
             assert_eq!(surv_rows, expected);
+            Ok(())
+        })
+    }
+
+    /// Slice 2 E2E Proof #1: Deep nested `StructLayout` leaf pruning via `&[FieldMask]`!
+    ///
+    /// Schema: `Struct { user: Struct { address: Struct { zip: i32, street: Utf8, city: Utf8 }, bio: Utf8 }, payload: i64 }`.
+    /// Projects `[FieldMask::Exact(FieldPath(["user", "address", "zip"]))]` with `coalesce: None`,
+    /// asserting **0 physical I/O reads** overlap `street`, `city`, `bio`, or `payload` data segments,
+    /// and verifying exact pruned nested `StructArray` `{ user: { address: { zip } } }` output!
+    #[test]
+    fn nested_field_mask_prunes_unreferenced_vortex_struct_leaves_with_zero_io() -> VortexResult<()>
+    {
+        vx_block_on(|handle| async {
+            let session = make_vortex_session().with_handle(handle);
+            let n = 512_i32;
+
+            let zip = PrimitiveArray::from_iter((0..n).map(|i| 90_000 + (i * 7))).into_array();
+            let street = VarBinViewArray::from_iter_str(
+                (0..n).map(|i| format!("street_padding_block_{i:064}")),
+            )
+            .into_array();
+            let city = VarBinViewArray::from_iter_str(
+                (0..n).map(|i| format!("city_padding_block_{i:064}")),
+            )
+            .into_array();
+            let address =
+                StructArray::from_fields(&[("zip", zip), ("street", street), ("city", city)])?
+                    .into_array();
+            let bio = VarBinViewArray::from_iter_str(
+                (0..n).map(|i| format!("biography_heavy_column_{i:064}")),
+            )
+            .into_array();
+            let user =
+                StructArray::from_fields(&[("address", address), ("bio", bio)])?.into_array();
+            let payload =
+                PrimitiveArray::from_iter((0..i64::from(n)).map(|i| i * 1_000_000)).into_array();
+            let root =
+                StructArray::from_fields(&[("user", user), ("payload", payload)])?.into_array();
+
+            let mut out = ByteBufferMut::empty();
+            let strategy = WriteStrategyBuilder::from_session(&session)
+                .with_row_block_size(256)
+                .with_data_block_target_bytes(None)
+                .build();
+            session
+                .write_options()
+                .disable_editions()
+                .with_strategy(strategy)
+                .write(&mut out, root.to_array_stream())
+                .await?;
+            let file_bytes = out.freeze();
+
+            let vxf = session.open_options().open_buffer(file_bytes.clone())?;
+            let layout = Arc::clone(vxf.footer().layout());
+            let segment_map = Arc::clone(vxf.footer().segment_map());
+            let segments = vxf.segment_source();
+
+            let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+            // Register with `coalesce: None` so every scheduled `PhysicalRead` reflects exact leaf segment ranges!
+            let obj_id = scheduler.register(ObjectSpec::new(
+                ObjectIdentity::unique("vx-nested-field-mask"),
+                16,
+                None,
+                Some(file_bytes.len() as u64),
+            ));
+
+            let full_plan = VortexPlanBuilder::new(session.clone(), obj_id).build(
+                &layout,
+                Arc::clone(&segments),
+                Arc::clone(&segment_map),
+            )?;
+
+            let collect_path_ranges = |path: FieldPath| -> VortexResult<Vec<std::ops::Range<u64>>> {
+                let mut reqs = Vec::new();
+                super::collect_plan_targets(
+                    &full_plan,
+                    &[scandal::plan::FieldMask::Exact(path)],
+                    &mut reqs,
+                )?;
+                Ok(reqs
+                    .into_iter()
+                    .filter_map(|r| match r.target.read {
+                        scandal::io::ByteRead::Range { offset, len, .. } => {
+                            Some(offset..offset + u64::from(len))
+                        }
+                        scandal::io::ByteRead::Suffix { .. } => None,
+                    })
+                    .collect())
+            };
+
+            let zip_path = FieldPath::from_name("user").push("address").push("zip");
+            let zip_ranges = collect_path_ranges(zip_path.clone())?;
+            assert!(!zip_ranges.is_empty());
+
+            let mut forbidden_ranges = Vec::new();
+            for forb_path in [
+                FieldPath::from_name("user").push("address").push("street"),
+                FieldPath::from_name("user").push("address").push("city"),
+                FieldPath::from_name("user").push("bio"),
+                FieldPath::from_name("payload"),
+            ] {
+                let r = collect_path_ranges(forb_path.clone())?;
+                assert!(
+                    !r.is_empty(),
+                    "expected non-empty segment ranges for {forb_path:?}"
+                );
+                forbidden_ranges.extend(r);
+            }
+
+            let plan = VortexPlanBuilder::new(session.clone(), obj_id).build(
+                &layout,
+                segments,
+                segment_map,
+            )?;
+
+            let masks = vec![scandal::plan::FieldMask::Exact(zip_path.clone())];
+            let bp = Arc::new(Blueprint::compile_masks(None, masks, Vec::new()));
+            assert_eq!(bp.slot_for_path(&zip_path), Some(scandal::plan::SlotId(0)));
+
+            let scan =
+                Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::RowOrdered);
+            let mut worker = scan.worker();
+            let mut read_ranges = Vec::new();
+            let mut batches = Vec::new();
+
+            for step in 0..1024_u64 {
+                match worker.step(step * 100)? {
+                    Progress::Batch(arr) => batches.push(arr),
+                    Progress::Yield => {}
+                    Progress::Blocked(_) => {
+                        let mut reads = Vec::new();
+                        scheduler.take_reads(64, &mut reads);
+                        for rd in reads {
+                            if let scandal::io::ByteRead::Range { offset, len, .. } = rd.read {
+                                read_ranges.push(offset..offset + u64::from(len));
+                            }
+                            let res = super::slice_in_memory_read(
+                                &file_bytes,
+                                file_bytes.len() as u64,
+                                &rd.read,
+                            );
+                            scheduler.complete(rd.id, res);
+                        }
+                    }
+                    Progress::Done => break,
+                }
+            }
+
+            assert!(
+                !read_ranges.is_empty(),
+                "expected physical segment read for user.address.zip"
+            );
+            for rd in &read_ranges {
+                for forb in &forbidden_ranges {
+                    let overlaps = rd.start < forb.end && forb.start < rd.end;
+                    assert!(
+                        !overlaps,
+                        "Projected user.address.zip MUST issue 0 I/O reads on unreferenced sibling leaves! read={rd:?} overlapped forbidden={forb:?}"
+                    );
+                }
+            }
+
+            // Verify output schema & values: `Struct { user: Struct { address: Struct { zip: i32 } } }`!
+            let total_rows: usize = batches.iter().map(ArrayRef::len).sum();
+            assert_eq!(total_rows, usize::try_from(n).unwrap_or(0));
+
+            let mut actual_zips = Vec::with_capacity(total_rows);
+            let mut exec_ctx = session.create_execution_ctx();
+            for batch in &batches {
+                let root_sf = batch
+                    .dtype()
+                    .as_struct_fields_opt()
+                    .ok_or_else(|| vortex_error::vortex_err!("expected root Struct"))?;
+                assert_eq!(root_sf.nfields(), 1);
+                assert_eq!(root_sf.field_name(0).map(AsRef::as_ref), Some("user"));
+
+                let root_st = batch
+                    .as_opt::<vortex_array::arrays::Struct>()
+                    .ok_or_else(|| vortex_error::vortex_err!("expected StructArray"))?;
+                let user_arr = root_st.unmasked_field(0);
+                let user_sf = user_arr
+                    .dtype()
+                    .as_struct_fields_opt()
+                    .ok_or_else(|| vortex_error::vortex_err!("expected user Struct"))?;
+                assert_eq!(user_sf.nfields(), 1);
+                assert_eq!(user_sf.field_name(0).map(AsRef::as_ref), Some("address"));
+
+                let user_st = user_arr
+                    .as_opt::<vortex_array::arrays::Struct>()
+                    .ok_or_else(|| vortex_error::vortex_err!("expected user StructArray"))?;
+                let addr_arr = user_st.unmasked_field(0);
+                let addr_sf = addr_arr
+                    .dtype()
+                    .as_struct_fields_opt()
+                    .ok_or_else(|| vortex_error::vortex_err!("expected address Struct"))?;
+                assert_eq!(addr_sf.nfields(), 1);
+                assert_eq!(addr_sf.field_name(0).map(AsRef::as_ref), Some("zip"));
+
+                let addr_st = addr_arr
+                    .as_opt::<vortex_array::arrays::Struct>()
+                    .ok_or_else(|| vortex_error::vortex_err!("expected address StructArray"))?;
+                let zip_arr = addr_st.unmasked_field(0);
+                for r in 0..zip_arr.len() {
+                    let s = zip_arr.execute_scalar(r, &mut exec_ctx)?;
+                    let v = i32::try_from(&s)?;
+                    actual_zips.push(v);
+                }
+            }
+            let expected_zips: Vec<i32> = (0..n).map(|i| 90_000 + (i * 7)).collect();
+            assert_eq!(actual_zips, expected_zips);
             Ok(())
         })
     }

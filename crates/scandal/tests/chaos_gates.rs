@@ -81,13 +81,17 @@ fn s2_ultra_wide_10k_columns_projects_ok() {
         fn dtype(&self) -> &DType {
             &self.dtype
         }
-        fn fields(&self, cols: &ColMask) -> VortexResult<Vec<(FieldId, Arc<Plan>)>> {
-            let ids = cols
-                .indices()
-                .ok_or_else(|| vortex_error::vortex_err!("expected explicit K=5 projection"))?;
+        fn fields(
+            &self,
+            masks: &[scandal::plan::FieldMask],
+        ) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+            if masks.iter().any(scandal::plan::FieldMask::matches_all) {
+                vortex_error::vortex_bail!("expected explicit K=5 projection, got FieldMask::All");
+            }
+            let ids = scandal::plan::FieldMaskOps::resolve_struct_indices(&self.dtype, masks);
             Ok(ids
-                .iter()
-                .map(|&id| {
+                .into_iter()
+                .map(|id| {
                     (
                         id,
                         Arc::new(Plan::Leaf(Arc::new(WideLeaf {
@@ -273,13 +277,17 @@ fn s5_filtered_fixed_size_list_1536_skips_unmatched_vectors() {
         fn dtype(&self) -> &DType {
             &self.dtype
         }
-        fn fields(&self, cols: &ColMask) -> VortexResult<Vec<(FieldId, Arc<Plan>)>> {
+        fn fields(
+            &self,
+            masks: &[scandal::plan::FieldMask],
+        ) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
             let mut out = Vec::new();
-            if cols.contains(FieldId(0)) {
-                out.push((FieldId(0), Arc::clone(&self.c0)));
-            }
-            if cols.contains(FieldId(1)) {
-                out.push((FieldId(1), Arc::clone(&self.c1)));
+            for idx in scandal::plan::FieldMaskOps::resolve_struct_indices(&self.dtype, masks) {
+                match idx {
+                    0 => out.push((0, Arc::clone(&self.c0))),
+                    1 => out.push((1, Arc::clone(&self.c1))),
+                    _ => {}
+                }
             }
             Ok(out)
         }

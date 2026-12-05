@@ -255,12 +255,11 @@ impl FieldTable for VecFieldTable {
         &self.dtype
     }
 
-    fn fields(&self, mask: &ColMask) -> VortexResult<Vec<(FieldId, Arc<Plan>)>> {
+    fn fields(&self, masks: &[scandal::plan::FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         let mut out = Vec::new();
-        for idx in 0..self.cols.len() {
-            let fid = FieldId(idx);
-            if mask.contains(fid) {
-                out.push((fid, Arc::clone(&self.cols[idx])));
+        for idx in scandal::plan::FieldMaskOps::resolve_struct_indices(&self.dtype, masks) {
+            if idx < self.cols.len() {
+                out.push((idx, Arc::clone(&self.cols[idx])));
             }
         }
         Ok(out)
@@ -278,12 +277,12 @@ impl ZoneSource for MultiZoneStatsSource {
         self.bounds.clone()
     }
 
-    fn zone_stats(&self, zone_idx: usize, col: FieldId) -> Option<&ZoneStats> {
+    fn zone_stats(&self, zone_idx: usize, col: FieldId) -> Option<std::borrow::Cow<'_, ZoneStats>> {
         self.per_zone
             .get(zone_idx)?
             .iter()
             .find(|(fid, _)| *fid == col)
-            .map(|(_, st)| st)
+            .map(|(_, st)| std::borrow::Cow::Borrowed(st))
     }
 
     fn eval_stat_expr(
