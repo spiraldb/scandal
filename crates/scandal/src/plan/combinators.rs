@@ -28,9 +28,8 @@ use crate::compile::ZoneStats;
 
 use super::Plan;
 use super::traits::{
-    AggOp, AggSpec, EvalCx, FieldId, FieldMask, FieldMaskOps, FieldTable, IoCx, IoRequest,
-    LeafNode, ReadBuffers, RowSet, SeekGranularity, StatExpr, Summary, ZoneBounds, ZoneMask,
-    ZoneSource,
+    AggRequest, EvalCx, FieldId, FieldMask, FieldMaskOps, FieldTable, IoCx, IoRequest, LeafNode,
+    ReadBuffers, RowSet, SeekGranularity, StatExpr, ZoneBounds, ZoneMask, ZoneSource,
 };
 
 // ============================================================================
@@ -172,38 +171,27 @@ impl ZoneSource for ConstantZoneSource {
 
     fn eval_aggregate(
         &self,
-        agg: &AggSpec,
+        req: &AggRequest,
         live_zones: &ZoneMask,
         _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Vec<Summary>>> {
+    ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
         let n = self.zone_bounds().len();
         if n == 0 {
             return ready(Ok(Vec::new())).boxed();
         }
         let is_live = live_zones.live.first().copied().unwrap_or(false);
         if !is_live {
-            return ready(Ok(vec![Summary::Fallback])).boxed();
+            return ready(Ok(vec![None])).boxed();
         }
-        let summary = match (agg.op, agg.column) {
-            (AggOp::Count, None) => Summary::ExactCount(self.row_count),
-            (AggOp::Count, Some(col)) => match self.cols.get(&col) {
-                Some((val, _)) => {
-                    if val.is_null() {
-                        Summary::ExactCount(0)
-                    } else {
-                        Summary::ExactCount(self.row_count)
-                    }
-                }
-                None => Summary::Fallback,
-            },
-            (AggOp::Min | AggOp::Max, Some(col)) => match self.cols.get(&col) {
-                Some((val, st)) if st.is_exact_constant() => scalar_to_exact_f64(val)
-                    .map_or(Summary::Fallback, |v| Summary::Scalar(Scalar::from(v))),
-                _ => Summary::Fallback,
-            },
-            _ => Summary::Fallback,
-        };
-        ready(Ok(vec![summary])).boxed()
+        if req.is_row_count() {
+            let cnt = req.try_satisfy_from_zone_stats(None, self.row_count, None);
+            return ready(Ok(vec![cnt])).boxed();
+        }
+        let partial = req.top_field_id().and_then(|col| {
+            let (val, st) = self.cols.get(&col)?;
+            req.try_satisfy_from_zone_stats(Some(st), self.row_count, Some(val.dtype()))
+        });
+        ready(Ok(vec![partial])).boxed()
     }
 }
 
@@ -244,31 +232,6 @@ fn is_float_nan(s: &Scalar) -> bool {
         Some(PValue::F32(v)) => v.is_nan(),
         Some(PValue::F64(v)) => v.is_nan(),
         _ => false,
-    }
-}
-
-fn scalar_to_exact_f64(s: &Scalar) -> Option<f64> {
-    let pv = s.as_primitive_opt()?.pvalue()?;
-    match pv {
-        PValue::I8(v) => Some(f64::from(v)),
-        PValue::I16(v) => Some(f64::from(v)),
-        PValue::I32(v) => Some(f64::from(v)),
-        PValue::I64(v) => {
-            #[allow(clippy::cast_precision_loss)]
-            let f = v as f64;
-            (v.unsigned_abs() <= (1_u64 << 53)).then_some(f)
-        }
-        PValue::U8(v) => Some(f64::from(v)),
-        PValue::U16(v) => Some(f64::from(v)),
-        PValue::U32(v) => Some(f64::from(v)),
-        PValue::U64(v) => {
-            #[allow(clippy::cast_precision_loss)]
-            let f = v as f64;
-            (v <= (1_u64 << 53)).then_some(f)
-        }
-        PValue::F16(v) => (!v.is_nan()).then(|| f64::from(v.to_f32())),
-        PValue::F32(v) => (!v.is_nan()).then(|| f64::from(v)),
-        PValue::F64(v) => (!v.is_nan()).then_some(v),
     }
 }
 

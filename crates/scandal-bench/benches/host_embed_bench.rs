@@ -45,8 +45,8 @@ use scandal::compile::{Blueprint, ZoneStats};
 use scandal::host::{HostIoDriver, ObjectStoreDriver, RecordBatchStream, SyncPullScanner};
 use scandal::io::{PhysicalRead, ReadBatchBuilder, ReadBatchStep, ReadTarget};
 use scandal::plan::{
-    AggOp, AggSpec, EvalCx, LeafNode, ReadBuffers, SeekGranularity, StatExpr, Summary, ZoneBounds,
-    ZoneMask, ZoneSource,
+    AggRequest, EvalCx, LeafNode, ReadBuffers, SeekGranularity, StatExpr, ZoneBounds, ZoneMask,
+    ZoneSource,
 };
 use scandal::{
     ByteRead, CoalesceConfig, ColMask, FieldId, IoCx, IoIntent, IoLimits, IoRequest, IoRequestId,
@@ -385,7 +385,7 @@ async fn bench_host_shape_nvme(
     iters: usize,
 ) -> BenchResult<f64> {
     let proj_mask = ColMask::from_indices(cols.iter().copied().map(FieldId).collect());
-    let bp = Arc::new(Blueprint::compile(None, proj_mask.clone(), Vec::new()));
+    let bp = Arc::new(Blueprint::compile(None, proj_mask.clone()));
     let mut samples = Vec::with_capacity(iters + 2);
     let total_runs = iters + 2;
 
@@ -626,26 +626,28 @@ impl ZoneSource for VortexOrderkeyZoneSource {
 
     fn eval_aggregate(
         &self,
-        agg: &AggSpec,
+        req: &AggRequest,
         live_zones: &ZoneMask,
         _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, vortex::error::VortexResult<Vec<Summary>>> {
+    ) -> BoxFuture<'_, vortex::error::VortexResult<Vec<Option<vortex::scalar::Scalar>>>> {
+        use vortex_array::aggregate_fn::fns::{max::Max, min::Min};
         let is_live = live_zones.live.first().copied().unwrap_or(false);
-        let summary = if !is_live {
-            Summary::ExactCount(0)
-        } else {
-            match (agg.op, agg.column) {
-                (AggOp::Count, None) => Summary::ExactCount(self.rows),
-                (AggOp::Min, Some(FieldId(0))) => {
-                    self.min.clone().map_or(Summary::Fallback, Summary::Scalar)
-                }
-                (AggOp::Max, Some(FieldId(0))) => {
-                    self.max.clone().map_or(Summary::Fallback, Summary::Scalar)
-                }
-                _ => Summary::Fallback,
+        let partial = if !is_live {
+            None
+        } else if req.is_row_count() {
+            Some(vortex::scalar::Scalar::from(self.rows))
+        } else if req.top_field_id() == Some(FieldId(0)) {
+            if req.func.is::<Min>() {
+                self.min.clone()
+            } else if req.func.is::<Max>() {
+                self.max.clone()
+            } else {
+                None
             }
+        } else {
+            None
         };
-        Box::pin(async move { Ok(vec![summary]) })
+        Box::pin(async move { Ok(vec![partial]) })
     }
 }
 
@@ -892,7 +894,7 @@ async fn bench_dynamic_filter_case(
     iters: usize,
 ) -> BenchResult<(f64, u64, u64, u64)> {
     let proj_mask = ColMask::from_indices(vec![FieldId(0), FieldId(1), FieldId(3)]);
-    let bp = Arc::new(Blueprint::compile(None, proj_mask.clone(), Vec::new()));
+    let bp = Arc::new(Blueprint::compile(None, proj_mask.clone()));
     let mut samples = Vec::with_capacity(iters);
 
     for iter in 0..=iters {
@@ -1287,7 +1289,7 @@ async fn bench_row_limit_case(
     iters: usize,
 ) -> BenchResult<(f64, u64, u64, usize)> {
     let proj_mask = ColMask::from_indices(vec![FieldId(0), FieldId(1), FieldId(3)]);
-    let bp = Arc::new(Blueprint::compile(None, proj_mask.clone(), Vec::new()));
+    let bp = Arc::new(Blueprint::compile(None, proj_mask.clone()));
     let mut samples = Vec::with_capacity(iters);
 
     for iter in 0..=iters {
@@ -1812,7 +1814,7 @@ async fn bench_orc_1rtt_vs_multi_rtt(
         ],
         Nullability::NonNullable,
     );
-    let bp = Arc::new(Blueprint::compile(None, ColMask::all(), Vec::new()));
+    let bp = Arc::new(Blueprint::compile(None, ColMask::all()));
     let mut samples = Vec::with_capacity(iters);
 
     for iter in 0..=iters {
@@ -2058,7 +2060,7 @@ async fn bench_four_format_unified_stream(
         ],
         Nullability::NonNullable,
     );
-    let bp = Arc::new(Blueprint::compile(None, ColMask::all(), Vec::new()));
+    let bp = Arc::new(Blueprint::compile(None, ColMask::all()));
 
     let mut samples = Vec::with_capacity(iters);
     for iter in 0..=iters {

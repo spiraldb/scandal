@@ -18,8 +18,8 @@ use scandal::io::{
     ReadBatchStep, ReadTarget,
 };
 use scandal::plan::{
-    AggSpec, ColMask, EvalCx, FieldId, FieldTable, IoCx, LeafNode, Plan, ReadBuffers, RowSet,
-    SeekGranularity, StatExpr, Summary, ZoneBounds, ZoneMask, ZoneSource,
+    AggRequest, EvalCx, FieldId, FieldTable, IoCx, LeafNode, Plan, ReadBuffers, RowSet,
+    SeekGranularity, StatExpr, ZoneBounds, ZoneMask, ZoneSource,
 };
 use scandal_orc::{
     ORC_ROW_INDEX_STRIDE, OrcBlockCache, OrcBlockKey, OrcRowIndexZoneSource, OrcStripeLayout,
@@ -679,7 +679,7 @@ async fn read_orc_metadata_1rtt(
                 min: lo,
                 max: hi,
                 null_count: Some(nulls),
-                nan_count: None,
+                nan_count: (!matches!(desc.kind, OrcColKind::Float64)).then_some(0),
                 is_exact,
             });
         }
@@ -878,6 +878,16 @@ impl ZoneSource for OrcStrideZoneSource {
         }
     }
 
+    fn zone_stats(&self, zone_idx: usize, col: FieldId) -> Option<std::borrow::Cow<'_, ZoneStats>> {
+        if zone_idx != 0 {
+            return None;
+        }
+        self.col_stats
+            .get(col.0)
+            .and_then(Option::as_ref)
+            .map(std::borrow::Cow::Borrowed)
+    }
+
     fn eval_stat_expr(
         &self,
         _expr: &StatExpr,
@@ -888,32 +898,22 @@ impl ZoneSource for OrcStrideZoneSource {
 
     fn eval_aggregate(
         &self,
-        agg: &AggSpec,
+        req: &AggRequest,
         live_zones: &ZoneMask,
         _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Vec<Summary>>> {
+    ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
         if live_zones.live.first().copied() != Some(true) {
-            return Box::pin(async move { Ok(vec![Summary::Fallback]) });
+            return Box::pin(async move { Ok(vec![None]) });
         }
-        let summary = match (agg.op, agg.column) {
-            (scandal::plan::AggOp::Count, None) => Summary::ExactCount(self.row_count),
-            (scandal::plan::AggOp::Min, Some(col)) => self
-                .col_stats
-                .get(col.0)
+        let partial = if req.is_row_count() {
+            req.try_satisfy_from_zone_stats(None, self.row_count, None)
+        } else {
+            req.top_field_id()
+                .and_then(|col| self.col_stats.get(col.0))
                 .and_then(Option::as_ref)
-                .filter(|s| s.is_exact && s.null_count == Some(0))
-                .and_then(|s| s.min.clone())
-                .map_or(Summary::Fallback, Summary::Scalar),
-            (scandal::plan::AggOp::Max, Some(col)) => self
-                .col_stats
-                .get(col.0)
-                .and_then(Option::as_ref)
-                .filter(|s| s.is_exact && s.null_count == Some(0))
-                .and_then(|s| s.max.clone())
-                .map_or(Summary::Fallback, Summary::Scalar),
-            _ => Summary::Fallback,
+                .and_then(|st| req.try_satisfy_from_zone_stats(Some(st), self.row_count, None))
         };
-        Box::pin(async move { Ok(vec![summary]) })
+        Box::pin(async move { Ok(vec![partial]) })
     }
 }
 

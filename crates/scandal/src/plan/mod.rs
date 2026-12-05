@@ -14,10 +14,13 @@ pub use combinators::{
 };
 
 pub use traits::{
-    AggOp, AggSpec, ColMask, DeleteSource, EvalCx, Field, FieldId, FieldMask, FieldMaskOps,
-    FieldName, FieldPath, FieldPathSet, FieldTable, IoCx, IoRequest, KeySlice, LazyNode, LeafNode,
-    NestedNode, ReadBuffers, RowSet, SeekGranularity, ShareId, SlotId, SortOrder, StatExpr, StatOp,
-    Summary, SummaryQuery, ZoneBounds, ZoneMask, ZoneSource,
+    Accumulator, AccumulatorRef, AggRequest, AggregateArgs, AggregateDTypes, AggregateEmptyOptions,
+    AggregateFn, AggregateFnId, AggregateFnRef, AggregateFnSatisfaction, AggregateFnVTable,
+    AggregateFnVTableExt, BoundExpression, ColMask, DeleteSource, DynAccumulator, Emit, EvalCx,
+    Field, FieldId, FieldMask, FieldMaskOps, FieldName, FieldPath, FieldPathSet, FieldTable, IoCx,
+    IoRequest, KeySlice, LazyNode, LeafNode, NestedNode, NumericalAggregateOpts, ReadBuffers,
+    RowSet, SeekGranularity, ShareId, SlotId, SortOrder, StatExpr, StatOp, ZoneBounds, ZoneMask,
+    ZoneSource,
 };
 
 /// Output chunk boundary contract for emitted batches.
@@ -73,6 +76,20 @@ impl Plan {
             Self::Nested(node) => node.row_count(),
             Self::Lazy(node) => node.row_count(),
             Self::Leaf(node) => node.row_count(),
+        }
+    }
+
+    /// Returns the logical output `DType` of this plan node.
+    #[must_use]
+    pub fn dtype(&self) -> &DType {
+        match self {
+            Self::Concat { dtype, .. } => dtype,
+            Self::Struct { fields, .. } => fields.dtype(),
+            Self::Zoned { data, .. } | Self::Deleted { data, .. } => data.dtype(),
+            Self::Dict { values, .. } => values.dtype(),
+            Self::Nested(node) => node.dtype(),
+            Self::Lazy(node) => node.dtype(),
+            Self::Leaf(node) => node.dtype(),
         }
     }
 }

@@ -2,11 +2,14 @@
 
 use std::fmt;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use futures::future::BoxFuture;
 use rustc_hash::FxHashMap;
 use vortex_array::VortexSessionExecute;
+use vortex_array::aggregate_fn::fns::sum::Sum;
+use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
+use vortex_array::aggregate_fn::{AggregateFnRef, AggregateFnSatisfaction};
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::buffer::BufferHandle;
@@ -25,11 +28,9 @@ use vortex_session::VortexSession;
 
 use scandal::compile::{CompiledConjunct, ZoneStats};
 use scandal::io::{ByteRead, ObjectId, Priority, ReadBatchBuilder, ReadBatchStep, ReadTarget};
-use scandal::plan::{
-    AggOp, AggSpec, FieldId, IoCx, Plan, StatExpr, Summary, ZoneBounds, ZoneMask, ZoneSource,
-};
+use scandal::plan::{AggRequest, FieldId, IoCx, Plan, StatExpr, ZoneBounds, ZoneMask, ZoneSource};
 
-use super::registry::{VortexLayoutLowerer, VortexLowerCx};
+use super::registry::{VortexLayoutLowerer, VortexLowerCx, VortexSharedState};
 
 /// `VortexLayoutLowerer` for Vortex `ZonedLayout` (`vortex.zoned`).
 #[derive(Debug, Default)]
@@ -53,13 +54,38 @@ impl VortexLayoutLowerer for ZonedLowerer {
             .max(1);
         let row_count = data.row_count();
         let stats_layout = layout.slot(1)?;
+        let aggregate_fns = layout
+            .new_plan()
+            .ok()
+            .and_then(|p| {
+                p.as_opt::<vortex_scan::plan::Zoned>()
+                    .map(|z| Arc::clone(z.aggregate_fns()))
+            })
+            .unwrap_or_default();
+        let zone_base_idx = match cx.row_window() {
+            None => Some(0usize),
+            Some(win)
+                if win.start % zone_len == 0
+                    && (win.end == layout.row_count() || win.end % zone_len == 0) =>
+            {
+                usize::try_from(win.start / zone_len).ok()
+            }
+            Some(_) => None,
+        };
 
         let zones = Arc::new(VortexZoneSource {
             zone_len,
             row_count,
+            col_dtype: data_layout.dtype().clone(),
+            aggregate_fns,
+            zone_base_idx,
             stats_layout,
             segments: Arc::clone(cx.segments()),
+            segment_map: Arc::clone(cx.segment_map()),
+            object_id: cx.object_id(),
+            shared_state: Arc::clone(cx.shared_state()),
             session: cx.session().clone(),
+            cached_stats_table: OnceLock::new(),
         });
 
         Ok(Arc::new(Plan::Zoned { data, zones }))
@@ -87,9 +113,16 @@ impl VortexLayoutLowerer for LegacyStatsLowerer {
 pub struct VortexZoneSource {
     zone_len: u64,
     row_count: u64,
+    col_dtype: DType,
+    aggregate_fns: Arc<[AggregateFnRef]>,
+    zone_base_idx: Option<usize>,
     stats_layout: Option<LayoutRef>,
     segments: Arc<dyn SegmentSource>,
+    segment_map: Arc<[SegmentSpec]>,
+    object_id: ObjectId,
+    shared_state: Arc<VortexSharedState>,
     session: VortexSession,
+    cached_stats_table: OnceLock<Option<StructArray>>,
 }
 
 impl fmt::Debug for VortexZoneSource {
@@ -126,6 +159,114 @@ impl VortexZoneSource {
     pub fn session(&self) -> &VortexSession {
         &self.session
     }
+
+    /// Returns the `AggregateFnRef`s stored in this `ZonedLayout` stats table.
+    #[must_use]
+    pub fn aggregate_fns(&self) -> &[AggregateFnRef] {
+        &self.aggregate_fns
+    }
+
+    fn try_decode_preloaded_stats(&self) -> VortexResult<Option<StructArray>> {
+        if let Some(cached) = self.cached_stats_table.get() {
+            return Ok(cached.clone());
+        }
+        let Some(ref sl) = self.stats_layout else {
+            let _ = self.cached_stats_table.set(None);
+            return Ok(None);
+        };
+        let Some(flat) = sl.as_opt::<Flat>() else {
+            return Ok(None);
+        };
+        let seg_ids = sl.segment_ids();
+        let Some(&seg_id) = seg_ids.first() else {
+            let _ = self.cached_stats_table.set(None);
+            return Ok(None);
+        };
+        let Some(handle) = self.shared_state.get_preloaded(*seg_id) else {
+            return Ok(None);
+        };
+        let decoded = decode_flat_stats_handle(sl, flat, handle, &self.session)?;
+        let _ = self.cached_stats_table.set(Some(decoded.clone()));
+        Ok(Some(decoded))
+    }
+
+    fn stage_stats_table_fetch(&self, io: &mut IoCx<'_>) -> Option<scandal::io::ReadBatch> {
+        let sl = self.stats_layout.as_ref()?;
+        let _ = sl.as_opt::<Flat>()?;
+        let &seg_id = sl.segment_ids().first()?;
+        let idx = usize::try_from(*seg_id).unwrap_or(usize::MAX);
+        let spec = self.segment_map.get(idx)?;
+        let target = ReadTarget::new(
+            self.object_id,
+            ByteRead::range_aligned(spec.offset, spec.length, spec.alignment),
+        );
+        let mut b = ReadBatchBuilder::with_capacity(1);
+        b.add_fetch(target);
+        let batch = io.session_mut().submit_batch(b, Priority::Pioneer);
+        let scheduler = Arc::clone(io.scheduler());
+        scheduler.flush(io.session_mut(), None);
+        Some(batch)
+    }
+
+    async fn resolve_stats_table(
+        &self,
+        pre_decoded: Option<StructArray>,
+        staged_batch: Option<scandal::io::ReadBatch>,
+    ) -> VortexResult<Option<StructArray>> {
+        if let Some(st) = pre_decoded {
+            return Ok(Some(st));
+        }
+        if let Some(cached) = self.cached_stats_table.get() {
+            return Ok(cached.clone());
+        }
+        let Some(batch) = staged_batch else {
+            return Ok(None);
+        };
+        let Some(ref sl) = self.stats_layout else {
+            return Ok(None);
+        };
+        let Some(flat) = sl.as_opt::<Flat>() else {
+            return Ok(None);
+        };
+        let handle = std::future::poll_fn(|cx| match batch.poll() {
+            ReadBatchStep::Ready(Ok(mut bufs)) => {
+                if let Some(h) = bufs.pop() {
+                    std::task::Poll::Ready(Ok(h))
+                } else {
+                    std::task::Poll::Ready(Err(vortex_error::vortex_err!("empty zone ReadBatch")))
+                }
+            }
+            ReadBatchStep::Ready(Err(err)) => {
+                std::task::Poll::Ready(Err(vortex_error::vortex_err!("{err}")))
+            }
+            ReadBatchStep::Blocked(waiter) => {
+                if waiter.register(cx.waker().clone()) {
+                    cx.waker().wake_by_ref();
+                }
+                std::task::Poll::Pending
+            }
+        })
+        .await?;
+        let decoded = decode_flat_stats_handle(sl, flat, handle, &self.session)?;
+        let _ = self.cached_stats_table.set(Some(decoded.clone()));
+        Ok(Some(decoded))
+    }
+}
+
+fn decode_flat_stats_handle(
+    sl: &LayoutRef,
+    flat: &vortex_layout::layouts::flat::FlatLayout,
+    handle: BufferHandle,
+    session: &VortexSession,
+) -> VortexResult<StructArray> {
+    let nzones = usize::try_from(sl.row_count()).unwrap_or(0);
+    let parts = match flat.array_tree() {
+        Some(tree) => SerializedArray::from_flatbuffer_and_segment(tree.clone(), handle)?,
+        None => SerializedArray::try_from(handle)?,
+    };
+    let arr = parts.decode(sl.dtype(), nzones, flat.array_ctx(), session)?;
+    let mut exec_ctx = session.create_execution_ctx();
+    arr.execute::<StructArray>(&mut exec_ctx)
 }
 
 impl ZoneSource for VortexZoneSource {
@@ -151,30 +292,144 @@ impl ZoneSource for VortexZoneSource {
 
     fn eval_aggregate(
         &self,
-        agg: &AggSpec,
+        req: &AggRequest,
         live_zones: &ZoneMask,
-        _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Vec<Summary>>> {
+        io: &mut IoCx<'_>,
+    ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
         let bounds = self.zone_bounds();
-        let op = agg.op;
-        let has_col = agg.column.is_some();
+        let req = req.clone();
         let live = live_zones.live.clone();
+        let needs_table = !req.is_row_count()
+            && self.zone_base_idx.is_some()
+            && req
+                .pure_field_path()
+                .is_some_and(|fp| fp.parts().is_empty());
+        let (pre_decoded, staged_batch) = if needs_table {
+            match self.try_decode_preloaded_stats() {
+                Ok(Some(st)) => (Some(st), None),
+                Ok(None) => (None, self.stage_stats_table_fetch(io)),
+                Err(e) => return Box::pin(async move { Err(e) }),
+            }
+        } else {
+            (None, None)
+        };
         Box::pin(async move {
-            let mut out = Vec::with_capacity(live.len());
-            for (idx, &is_live) in live.iter().enumerate() {
+            let n = bounds.len();
+            if req.is_row_count() {
+                let mut out = Vec::with_capacity(n);
+                for (idx, &is_live) in live.iter().enumerate() {
+                    if !is_live {
+                        out.push(None);
+                    } else if let Some(range) = bounds.range(idx) {
+                        out.push(req.try_satisfy_from_zone_stats(
+                            None,
+                            range.end - range.start,
+                            None,
+                        ));
+                    } else {
+                        out.push(None);
+                    }
+                }
+                return Ok(out);
+            }
+
+            let Some(base_z) = self.zone_base_idx else {
+                return Ok(vec![None; n]);
+            };
+            if !needs_table {
+                return Ok(vec![None; n]);
+            }
+            let Some(st) = self.resolve_stats_table(pre_decoded, staged_batch).await? else {
+                return Ok(vec![None; n]);
+            };
+
+            let mut ctx = self.session.create_execution_ctx();
+
+            // 1. Direct `can_satisfy` match against stored `ZonedLayout` `AggregateFnRef`s
+            //    (covers built-ins + arbitrary custom `AggregateFnVTable`s!).
+            let matched_col = self
+                .aggregate_fns
+                .iter()
+                .find(|stored| stored.can_satisfy(&req.func) == AggregateFnSatisfaction::Exact)
+                .and_then(|stored| st.unmasked_field_by_name_opt(&stored.to_string()))
+                .or_else(|| {
+                    self.aggregate_fns
+                        .is_empty()
+                        .then(|| st.unmasked_field_by_name_opt(&req.func.to_string()))
+                        .flatten()
+                });
+
+            if let Some(field_arr) = canon_opt(matched_col, &mut ctx)? {
+                let mut out = Vec::with_capacity(n);
+                for (z, &is_live) in live.iter().enumerate() {
+                    if !is_live || base_z + z >= field_arr.len() {
+                        out.push(None);
+                        continue;
+                    }
+                    let sc = field_arr.execute_scalar(base_z + z, &mut ctx)?;
+                    if sc.is_null() {
+                        out.push(None);
+                    } else {
+                        out.push(Some(sc));
+                    }
+                }
+                return Ok(out);
+            }
+
+            // 2. Bridge stored legacy `vortex.sum` + `vortex.null_count` into `SumV2` partial scalars,
+            //    and synthesize `Count`, `Min`, `Max`, `NullCount`, `NanCount`, or constant `Sum` from `ZoneStats`.
+            let z_stats = extract_zone_stats_from_struct(&st, &self.col_dtype, &mut ctx)?;
+            let sum_col = if let Some(sum_v2_opts) = req.func.as_opt::<SumV2>() {
+                self.aggregate_fns
+                    .iter()
+                    .find(|stored| stored.as_opt::<Sum>() == Some(sum_v2_opts))
+                    .and_then(|stored| st.unmasked_field_by_name_opt(&stored.to_string()))
+                    .map(|c| canon_opt(Some(c), &mut ctx))
+                    .transpose()?
+                    .flatten()
+            } else {
+                None
+            };
+
+            let mut out = Vec::with_capacity(n);
+            for (z, &is_live) in live.iter().enumerate() {
                 if !is_live {
-                    out.push(Summary::Fallback);
+                    out.push(None);
                     continue;
                 }
-                if matches!(op, AggOp::Count) && !has_col {
-                    if let Some(range) = bounds.range(idx) {
-                        out.push(Summary::ExactCount(range.end - range.start));
+                let Some(range) = bounds.range(z) else {
+                    out.push(None);
+                    continue;
+                };
+                let zone_rows = range.end - range.start;
+                let z_idx = base_z + z;
+
+                if let Some(ref s_col) = sum_col
+                    && z_idx < s_col.len()
+                    && let Some(nc) = z_stats.get(z_idx).and_then(|zs| zs.null_count)
+                {
+                    if nc == zone_rows {
+                        if let Some(ret_dt) = req.func.return_dtype(&self.col_dtype) {
+                            let zero = Scalar::zero_value(&ret_dt.as_nonnullable());
+                            out.push(SumV2::partial_from_sum(zero, true).ok());
+                            continue;
+                        }
                     } else {
-                        out.push(Summary::Fallback);
+                        let sum_sc = s_col.execute_scalar(z_idx, &mut ctx)?;
+                        if !sum_sc.is_null()
+                            && let Ok(partial) = SumV2::partial_from_sum(sum_sc, false)
+                        {
+                            out.push(Some(partial));
+                            continue;
+                        }
                     }
-                } else {
-                    out.push(Summary::Fallback);
                 }
+
+                out.push(req.try_satisfy_from_zone_stats(
+                    z_stats.get(z_idx),
+                    zone_rows,
+                    Some(&self.col_dtype),
+                ));
             }
             Ok(out)
         })
@@ -183,8 +438,9 @@ impl ZoneSource for VortexZoneSource {
 
 /// File-level [`ZoneSource`] wrapping a Vortex root `Plan` with `Footer::statistics()`.
 ///
-/// Answers 0-I/O pushdown aggregates (`COUNT(*)`, `COUNT(col)`, `MIN(col)`, `MAX(col)`, `SUM(col)`)
-/// directly from the already-deserialized Vortex `Footer` in **0 data GETs** (`R8`).
+/// Answers 0-I/O pushdown aggregates (`COUNT(*)`, `COUNT(col)`, `MIN`, `MAX`, `SUM`, `NULL_COUNT`,
+/// and any custom `AggregateFnVTable` recorded in `FileStatistics`) directly from the deserialized
+/// Vortex `Footer` in **0 data GETs** (`R8`).
 #[derive(Debug, Clone)]
 pub struct VortexFileZoneSource {
     row_count: u64,
@@ -207,35 +463,66 @@ impl VortexFileZoneSource {
         }
     }
 
-    fn lookup_field_stats(
-        &self,
-        col: FieldId,
-    ) -> Option<(&vortex_layout::layouts::file_stats::AggregateStats, &DType)> {
-        let fs = self.file_stats.as_ref()?;
-        if let Some(sf) = self.dtype.as_struct_fields_opt() {
-            let name = sf.field_name(col.0)?;
-            fs.get_by_path(&FieldPath::from_name(name.clone()))
-        } else if col.0 == 0 {
-            fs.get_by_path(&FieldPath::root())
-        } else {
-            None
-        }
+    /// Returns the root `DType` of this file.
+    #[must_use]
+    pub const fn dtype(&self) -> &DType {
+        &self.dtype
     }
 
-    fn exact_nan_free(
-        agg_stats: &vortex_layout::layouts::file_stats::AggregateStats,
-        col_dtype: &DType,
-    ) -> bool {
-        if !col_dtype.is_float() {
-            return true;
+    fn lookup_path_stats(
+        &self,
+        path: &FieldPath,
+    ) -> Option<(&vortex_layout::layouts::file_stats::AggregateStats, &DType)> {
+        let fs = self.file_stats.as_ref()?;
+        fs.get_by_path(path)
+    }
+
+    fn satisfy_from_file_stats(&self, req: &AggRequest) -> Option<Scalar> {
+        if req.is_row_count() {
+            return req.try_satisfy_from_zone_stats(None, self.row_count, None);
         }
-        let Some(nan_fn) = Stat::NaNCount.aggregate_fn() else {
-            return false;
-        };
-        match agg_stats.get(&nan_fn) {
-            Precision::Exact(s) => scalar_as_u64(&s) == Some(0),
-            _ => false,
+        let path = req.pure_field_path()?;
+        let (agg_stats, col_dtype) = self.lookup_path_stats(&path)?;
+
+        // 1. Direct `can_satisfy` over recorded `AggregateStat` entries (built-ins + custom `AggregateFnVTable`s!).
+        for stat in agg_stats.iter() {
+            if stat.aggregate_fn().can_satisfy(&req.func) == AggregateFnSatisfaction::Exact {
+                if let Some(partial) = stat.partial() {
+                    if !(req.func.is::<Sum>() && partial.is_null()) {
+                        return Some(partial.clone());
+                    }
+                } else if let Precision::Exact(val) = stat.value()
+                    && req.func.state_dtype(col_dtype) == req.func.return_dtype(col_dtype)
+                    && !(req.func.is::<Sum>() && val.is_null())
+                {
+                    return Some(val.clone());
+                }
+            }
         }
+
+        let z_stats = zone_stats_from_aggregate_stats(agg_stats);
+
+        // 2. Bridge recorded `vortex.sum` + `vortex.null_count` into `SumV2` partial scalar!
+        if let Some(sum_v2_opts) = req.func.as_opt::<SumV2>()
+            && let Some(ref zs) = z_stats
+            && let Some(nc) = zs.null_count
+        {
+            if nc == self.row_count {
+                let ret_dt = req.func.return_dtype(col_dtype)?;
+                let zero = Scalar::zero_value(&ret_dt.as_nonnullable());
+                return SumV2::partial_from_sum(zero, true).ok();
+            }
+            for stat in agg_stats.iter() {
+                if stat.aggregate_fn().as_opt::<Sum>() == Some(sum_v2_opts)
+                    && let Precision::Exact(val) = stat.value()
+                    && !val.is_null()
+                {
+                    return SumV2::partial_from_sum(val.clone(), false).ok();
+                }
+            }
+        }
+
+        req.try_satisfy_from_zone_stats(z_stats.as_ref(), self.row_count, Some(col_dtype))
     }
 }
 
@@ -263,79 +550,20 @@ impl ZoneSource for VortexFileZoneSource {
 
     fn eval_aggregate(
         &self,
-        agg: &AggSpec,
+        req: &AggRequest,
         live_zones: &ZoneMask,
         _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Vec<Summary>>> {
-        let agg = *agg;
+    ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
         let live = live_zones.live.clone();
         let n = self.zone_bounds().len();
-        let row_count = self.row_count;
-        let single_summary = match (agg.op, agg.column) {
-            (AggOp::Count, None) => Summary::ExactCount(row_count),
-            (AggOp::Count, Some(col)) => {
-                if let Some((st, _)) = self.lookup_field_stats(col)
-                    && let Some(nc_fn) = Stat::NullCount.aggregate_fn()
-                    && let Precision::Exact(s) = st.get(&nc_fn)
-                    && let Some(nc) = scalar_as_u64(&s)
-                    && nc <= row_count
-                {
-                    Summary::ExactCount(row_count - nc)
-                } else {
-                    Summary::Fallback
-                }
-            }
-            (AggOp::Min, Some(col)) => {
-                if let Some((st, dt)) = self.lookup_field_stats(col)
-                    && Self::exact_nan_free(st, dt)
-                    && let Some(min_fn) = Stat::Min.aggregate_fn()
-                    && let Precision::Exact(s) = st.get(&min_fn)
-                    && let Some(v) = exact_scalar_to_f64(&s)
-                {
-                    Summary::Scalar(Scalar::from(v))
-                } else {
-                    Summary::Fallback
-                }
-            }
-            (AggOp::Max, Some(col)) => {
-                if let Some((st, dt)) = self.lookup_field_stats(col)
-                    && Self::exact_nan_free(st, dt)
-                    && let Some(max_fn) = Stat::Max.aggregate_fn()
-                    && let Precision::Exact(s) = st.get(&max_fn)
-                    && let Some(v) = exact_scalar_to_f64(&s)
-                {
-                    Summary::Scalar(Scalar::from(v))
-                } else {
-                    Summary::Fallback
-                }
-            }
-            (AggOp::Sum, Some(col)) => {
-                if let Some((st, dt)) = self.lookup_field_stats(col)
-                    && Self::exact_nan_free(st, dt)
-                    && let Some(sum_fn) = Stat::Sum.aggregate_fn()
-                    && let Precision::Exact(s) = st.get(&sum_fn)
-                {
-                    if dt.is_int() {
-                        scalar_as_i64(&s)
-                            .map_or(Summary::Fallback, |v| Summary::Scalar(Scalar::from(v)))
-                    } else {
-                        exact_scalar_to_f64(&s)
-                            .map_or(Summary::Fallback, |v| Summary::Scalar(Scalar::from(v)))
-                    }
-                } else {
-                    Summary::Fallback
-                }
-            }
-            _ => Summary::Fallback,
-        };
-
+        let single = self.satisfy_from_file_stats(req);
         Box::pin(async move {
             let mut out = Vec::with_capacity(n);
             for idx in 0..n {
                 if live.get(idx).copied().unwrap_or(false) {
-                    out.push(single_summary.clone());
+                    out.push(single.clone());
                 } else {
-                    out.push(Summary::ExactCount(0));
+                    out.push(None);
                 }
             }
             Ok(out)
@@ -831,45 +1059,6 @@ fn scalar_as_u64(s: &Scalar) -> Option<u64> {
         PValue::I16(v) => u64::try_from(v).ok(),
         PValue::I32(v) => u64::try_from(v).ok(),
         PValue::I64(v) => u64::try_from(v).ok(),
-        _ => None,
-    }
-}
-
-fn scalar_as_i64(s: &Scalar) -> Option<i64> {
-    let p = s.as_primitive_opt()?;
-    match p.pvalue()? {
-        PValue::I8(v) => Some(i64::from(v)),
-        PValue::I16(v) => Some(i64::from(v)),
-        PValue::I32(v) => Some(i64::from(v)),
-        PValue::I64(v) => Some(v),
-        PValue::U8(v) => Some(i64::from(v)),
-        PValue::U16(v) => Some(i64::from(v)),
-        PValue::U32(v) => Some(i64::from(v)),
-        PValue::U64(v) => i64::try_from(v).ok(),
-        _ => None,
-    }
-}
-
-fn exact_scalar_to_f64(s: &Scalar) -> Option<f64> {
-    let p = s.as_primitive_opt()?;
-    match p.pvalue()? {
-        PValue::F16(v) => {
-            let f = f64::from(v.to_f32());
-            (!f.is_nan()).then_some(f)
-        }
-        PValue::F32(v) => {
-            let f = f64::from(v);
-            (!f.is_nan()).then_some(f)
-        }
-        PValue::F64(v) => (!v.is_nan()).then_some(v),
-        PValue::I8(v) => Some(f64::from(v)),
-        PValue::I16(v) => Some(f64::from(v)),
-        PValue::I32(v) => Some(f64::from(v)),
-        PValue::U8(v) => Some(f64::from(v)),
-        PValue::U16(v) => Some(f64::from(v)),
-        PValue::U32(v) => Some(f64::from(v)),
-        PValue::I64(v) if v.unsigned_abs() <= (1_u64 << 53) => Some(v as f64),
-        PValue::U64(v) if v <= (1_u64 << 53) => Some(v as f64),
         _ => None,
     }
 }

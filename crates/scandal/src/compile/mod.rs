@@ -7,24 +7,28 @@ pub mod fn_props;
 pub mod mask;
 pub mod stats_expr;
 
-pub use blueprint::{AggFloatOrder, AggKind, Blueprint, SumEmpty, SumNanPolicy, SumOverflow};
+pub use blueprint::{AggFloatOrder, Blueprint, SumEmpty, SumNanPolicy, SumOverflow};
 pub use conjunct::{CompareMode, CompareOp, ConjunctSplitter, CustomPredicateEval, PredicateExpr};
 pub use dict_pushdown::{DictPushdownCompiler, DictPushdownEligibility, IneligibleReason};
-pub use fn_props::{AggregateFnProperties, CustomAggAccumulator, ScalarFnProperties};
+pub use fn_props::ScalarFnProperties;
 pub use mask::QueryMasks;
 pub use stats_expr::{CompiledConjunct, FalsifyExpr, SatisfyExpr, ZoneStats};
 
 #[cfg(test)]
 mod tests {
+    use vortex_array::aggregate_fn::AggregateFnVTableExt;
+    use vortex_array::aggregate_fn::NumericalAggregateOpts;
+    use vortex_array::aggregate_fn::fns::max::Max;
+    use vortex_array::aggregate_fn::fns::min::Min;
+    use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
     use vortex_array::dtype::{DType, Nullability, PType};
     use vortex_array::scalar::Scalar;
 
-    use crate::plan::{ColMask, FieldId};
+    use crate::plan::{AggRequest, FieldId};
 
     use super::{
-        AggFloatOrder, AggKind, Blueprint, CompareMode, CompareOp, DictPushdownCompiler,
-        DictPushdownEligibility, FalsifyExpr, IneligibleReason, PredicateExpr, SatisfyExpr,
-        SumEmpty, SumNanPolicy, SumOverflow, ZoneStats,
+        Blueprint, CompareMode, CompareOp, DictPushdownCompiler, DictPushdownEligibility,
+        FalsifyExpr, IneligibleReason, PredicateExpr, SatisfyExpr, ZoneStats,
     };
 
     #[test]
@@ -141,40 +145,40 @@ mod tests {
 
     #[test]
     fn blueprint_folds_aggregate_cols_and_computes_extremal_self_prune() {
-        let bp_extremal = Blueprint::compile(
-            None,
-            ColMask::from_indices(vec![]),
-            vec![
-                AggKind::Min {
-                    col: FieldId(3),
-                    order: AggFloatOrder::SkipNaN,
-                },
-                AggKind::Max {
-                    col: FieldId(3),
-                    order: AggFloatOrder::SkipNaN,
-                },
+        let i64_dt = DType::Primitive(PType::I64, Nullability::Nullable);
+        let root_dt = DType::struct_(
+            [
+                ("c0", i64_dt.clone()),
+                ("c1", i64_dt.clone()),
+                ("c2", i64_dt.clone()),
+                ("c3", i64_dt.clone()),
+                ("c4", i64_dt),
             ],
+            Nullability::NonNullable,
         );
+        let min_req = AggRequest::top_field(
+            &root_dt,
+            FieldId(3),
+            Min.bind(NumericalAggregateOpts::default()),
+        )
+        .expect("min req");
+        let max_req = AggRequest::top_field(
+            &root_dt,
+            FieldId(3),
+            Max.bind(NumericalAggregateOpts::default()),
+        )
+        .expect("max req");
+        let bp_extremal = Blueprint::compile_aggregates(None, vec![min_req.clone(), max_req]);
         assert!(bp_extremal.masks.total_cols.contains(FieldId(3)));
         assert_eq!(bp_extremal.extremal_self_prune_col, Some(FieldId(3)));
 
-        let bp_mixed = Blueprint::compile(
-            None,
-            ColMask::from_indices(vec![]),
-            vec![
-                AggKind::Min {
-                    col: FieldId(3),
-                    order: AggFloatOrder::SkipNaN,
-                },
-                AggKind::Sum {
-                    col: FieldId(4),
-                    accum_type: DType::Primitive(PType::I64, Nullability::Nullable),
-                    overflow: SumOverflow::Checked,
-                    empty: SumEmpty::Null,
-                    nan_policy: SumNanPolicy::Propagate,
-                },
-            ],
-        );
+        let sum_req = AggRequest::top_field(
+            &root_dt,
+            FieldId(4),
+            SumV2.bind(NumericalAggregateOpts::default()),
+        )
+        .expect("sum req");
+        let bp_mixed = Blueprint::compile_aggregates(None, vec![min_req, sum_req]);
         assert!(bp_mixed.masks.total_cols.contains(FieldId(3)));
         assert!(bp_mixed.masks.total_cols.contains(FieldId(4)));
         assert_eq!(bp_mixed.extremal_self_prune_col, None);

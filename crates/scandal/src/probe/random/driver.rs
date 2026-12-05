@@ -23,6 +23,10 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
 use rustc_hash::FxHashMap;
+use vortex_array::aggregate_fn::AggregateFnVTableExt;
+use vortex_array::aggregate_fn::NumericalAggregateOpts;
+use vortex_array::aggregate_fn::fns::max::Max;
+use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::{BoolArray, ChunkedArray, DictArray, PrimitiveArray, StructArray};
 use vortex_array::buffer::BufferHandle;
@@ -43,8 +47,8 @@ use crate::io::{
 use crate::kernel::SortOrder;
 use crate::morsel::{CanonicalSlots, ColumnCache};
 use crate::plan::{
-    AggOp, AggSpec, ColMask, DeleteSource, EvalCx, FieldId, IoCx, IoRequest, KeySlice, Plan,
-    ReadBuffers, RowSet, Summary, ZoneMask, ZoneSource,
+    AggRequest, ColMask, DeleteSource, EvalCx, FieldId, IoCx, IoRequest, KeySlice, Plan,
+    ReadBuffers, RowSet, ZoneMask, ZoneSource,
 };
 use crate::split::PinnedNodeFuture;
 
@@ -184,7 +188,11 @@ enum WaveExecState {
         is_max: bool,
         nzones: usize,
         acc_mins: Vec<Option<Scalar>>,
-        task: PinnedNodeFuture<dyn ZoneSource, (AggSpec, ZoneMask), VortexResult<Vec<Summary>>>,
+        task: PinnedNodeFuture<
+            dyn ZoneSource,
+            (AggRequest, ZoneMask),
+            VortexResult<Vec<Option<Scalar>>>,
+        >,
     },
     FetchingRowIdPayloads {
         wave_len: usize,
@@ -486,9 +494,12 @@ impl Probe {
                     match task.poll(&mut cx) {
                         Poll::Ready(Ok(summaries)) => {
                             let vals: Vec<Option<Scalar>> = (0..nzones)
-                                .map(|z| match summaries.get(z) {
-                                    Some(Summary::Scalar(s)) if !s.is_null() => Some(s.clone()),
-                                    _ => None,
+                                .map(|z| {
+                                    summaries
+                                        .get(z)
+                                        .and_then(Option::as_ref)
+                                        .filter(|s| !s.is_null())
+                                        .cloned()
                                 })
                                 .collect();
                             let col_id = self
@@ -503,18 +514,28 @@ impl Probe {
                                 let z_src = Arc::clone(
                                     &self.files[file_idx].chunks[chunk_idx].zones[zone_src_idx].0,
                                 );
-                                let spec = AggSpec {
-                                    column: Some(col_id),
-                                    op: AggOp::Max,
+                                let chunk_dt = self.files[file_idx].chunks[chunk_idx].plan.dtype();
+                                let Ok(req) = AggRequest::top_field(
+                                    chunk_dt,
+                                    col_id,
+                                    Max.bind(NumericalAggregateOpts::default()),
+                                ) else {
+                                    self.files[file_idx].chunks[chunk_idx]
+                                        .cached_col_bounds
+                                        .insert(col_id, vec![(None, None); nzones]);
+                                    self.exec = self
+                                        .prepare_wave_prereqs(pending_wave)?
+                                        .unwrap_or(WaveExecState::Idle);
+                                    continue;
                                 };
                                 let mask = ZoneMask {
                                     live: vec![true; nzones],
                                 };
                                 let next_task = PinnedNodeFuture::new(
                                     z_src,
-                                    (spec, mask),
+                                    (req, mask),
                                     &self.scheduler,
-                                    |z, (sp, mk), io_cx| z.eval_aggregate(sp, mk, io_cx),
+                                    |z, (rq, mk), io_cx| z.eval_aggregate(rq, mk, io_cx),
                                 );
                                 self.exec = WaveExecState::ResolvingZoneBounds {
                                     pending_wave,
@@ -710,18 +731,25 @@ impl Probe {
                                         .cached_col_bounds
                                         .contains_key(&col_id)
                                     {
-                                        let spec = AggSpec {
-                                            column: Some(col_id),
-                                            op: AggOp::Min,
+                                        let chunk_dt = self.files[fi].chunks[ci].plan.dtype();
+                                        let Ok(req) = AggRequest::top_field(
+                                            chunk_dt,
+                                            col_id,
+                                            Min.bind(NumericalAggregateOpts::default()),
+                                        ) else {
+                                            self.files[fi].chunks[ci]
+                                                .cached_col_bounds
+                                                .insert(col_id, vec![(None, None); nzones]);
+                                            continue;
                                         };
                                         let mask = ZoneMask {
                                             live: vec![true; nzones],
                                         };
                                         let task = PinnedNodeFuture::new(
                                             z_src,
-                                            (spec, mask),
+                                            (req, mask),
                                             &self.scheduler,
-                                            |z, (sp, mk), io_cx| z.eval_aggregate(sp, mk, io_cx),
+                                            |z, (rq, mk), io_cx| z.eval_aggregate(rq, mk, io_cx),
                                         );
                                         return Ok(Some(WaveExecState::ResolvingZoneBounds {
                                             pending_wave: wave,

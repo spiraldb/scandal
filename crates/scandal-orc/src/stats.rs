@@ -1,10 +1,11 @@
 //! ORC 10K-row `RowIndex` `ZoneSource` (`CompareMode::Float` pruning without `NanCount` + `±0.0` widening).
 
 use futures::future::BoxFuture;
+use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
 use scandal::compile::ZoneStats;
-use scandal::plan::{AggSpec, IoCx, StatExpr, Summary, ZoneBounds, ZoneMask, ZoneSource};
+use scandal::plan::{AggRequest, IoCx, StatExpr, ZoneBounds, ZoneMask, ZoneSource};
 
 /// ORC `RowIndex` stride (default 10,000 rows).
 pub const ORC_ROW_INDEX_STRIDE: u64 = 10_000;
@@ -62,10 +63,23 @@ impl ZoneSource for OrcRowIndexZoneSource {
 
     fn eval_aggregate(
         &self,
-        _agg: &AggSpec,
-        _live_zones: &ZoneMask,
+        req: &AggRequest,
+        live_zones: &ZoneMask,
         _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Vec<Summary>>> {
-        Box::pin(async move { Ok(Vec::new()) })
+    ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
+        let bounds = self.zone_bounds();
+        let n = bounds.len();
+        let req = req.clone();
+        let live = live_zones.live.clone();
+        let mut out = Vec::with_capacity(n);
+        for z in 0..n {
+            if !live.get(z).copied().unwrap_or(false) {
+                out.push(None);
+                continue;
+            }
+            let z_rows = bounds.range(z).map_or(0, |r| r.end.saturating_sub(r.start));
+            out.push(req.try_satisfy_from_zone_stats(self.zone_stats.get(z), z_rows, None));
+        }
+        Box::pin(async move { Ok(out) })
     }
 }

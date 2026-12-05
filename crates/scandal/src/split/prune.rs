@@ -6,15 +6,18 @@ use std::task::{Context, Poll};
 
 use futures::future::BoxFuture;
 use rustc_hash::FxHashMap;
+use vortex_array::aggregate_fn::AggregateFnVTableExt;
+use vortex_array::aggregate_fn::NumericalAggregateOpts;
+use vortex_array::aggregate_fn::fns::count::Count;
+use vortex_array::aggregate_fn::fns::max::Max;
+use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::dtype::{DType, PType};
 use vortex_array::scalar::{PValue, Scalar};
 use vortex_error::VortexResult;
 
 use crate::compile::{Blueprint, FalsifyExpr, ZoneStats};
 use crate::io::{IoScheduler, IoScope, IoSession};
-use crate::plan::{
-    AggOp, AggSpec, FieldId, IoCx, StatExpr, StatOp, Summary, ZoneBounds, ZoneMask, ZoneSource,
-};
+use crate::plan::{AggRequest, FieldId, IoCx, StatExpr, StatOp, ZoneBounds, ZoneMask, ZoneSource};
 
 struct TaskStorage<T: ?Sized + 'static, Arg> {
     owner: Arc<T>,
@@ -194,7 +197,11 @@ enum PrunePhase {
     EvalAggStats {
         col_idx: usize,
         step: AggQueryStep,
-        task: PinnedNodeFuture<dyn ZoneSource, (AggSpec, ZoneMask), VortexResult<Vec<Summary>>>,
+        task: PinnedNodeFuture<
+            dyn ZoneSource,
+            (AggRequest, ZoneMask),
+            VortexResult<Vec<Option<Scalar>>>,
+        >,
     },
 }
 
@@ -202,6 +209,7 @@ enum PrunePhase {
 #[derive(Debug)]
 pub(crate) struct ZonedPruneDriver {
     zones: Arc<dyn ZoneSource>,
+    root_dtype: DType,
     bounds: ZoneBounds,
     blueprint: Arc<Blueprint>,
     stat_cols: Vec<FieldId>,
@@ -216,6 +224,7 @@ pub(crate) struct ZonedPruneDriver {
 impl ZonedPruneDriver {
     pub(crate) fn start(
         zones: Arc<dyn ZoneSource>,
+        root_dtype: DType,
         blueprint: Arc<Blueprint>,
         scheduler: &Arc<IoScheduler>,
     ) -> Self {
@@ -237,6 +246,7 @@ impl ZonedPruneDriver {
 
         let mut driver = Self {
             zones,
+            root_dtype,
             bounds,
             blueprint,
             stat_cols,
@@ -358,22 +368,30 @@ impl ZonedPruneDriver {
     }
 
     fn start_agg_step(&mut self, agg_idx: usize, step: AggQueryStep, scheduler: &Arc<IoScheduler>) {
-        let (col, _) = self.agg_cols[agg_idx];
-        let op = match step {
-            AggQueryStep::Min => AggOp::Min,
-            AggQueryStep::Max => AggOp::Max,
-            AggQueryStep::Count => AggOp::Count,
+        let (col, ref fallback_dt) = self.agg_cols[agg_idx];
+        let func = match step {
+            AggQueryStep::Min => Min.bind(NumericalAggregateOpts::default()),
+            AggQueryStep::Max => Max.bind(NumericalAggregateOpts::default()),
+            AggQueryStep::Count => Count.bind(NumericalAggregateOpts::default()),
         };
-        let spec = AggSpec {
-            column: Some(col),
-            op,
+        let req_opt = AggRequest::top_field(&self.root_dtype, col, func.clone())
+            .ok()
+            .or_else(|| {
+                fallback_dt
+                    .clone()
+                    .filter(|_| col.0 == 0)
+                    .map(|dt| AggRequest::root(dt, func))
+            });
+        let Some(req) = req_opt else {
+            self.start_agg_col(agg_idx + 1, scheduler);
+            return;
         };
         let mask = ZoneMask {
             live: self.live.clone(),
         };
         let zones = Arc::clone(&self.zones);
-        let task = PinnedNodeFuture::new(zones, (spec, mask), scheduler, |z, (sp, mk), io_cx| {
-            z.eval_aggregate(sp, mk, io_cx)
+        let task = PinnedNodeFuture::new(zones, (req, mask), scheduler, |z, (rq, mk), io_cx| {
+            z.eval_aggregate(rq, mk, io_cx)
         });
         self.phase = Some(PrunePhase::EvalAggStats {
             col_idx: agg_idx,
@@ -542,7 +560,7 @@ fn collect_falsify_cols(expr: &FalsifyExpr, out: &mut Vec<(FieldId, Option<DType
 }
 
 fn extract_scalars(
-    summaries: &[Summary],
+    summaries: &[Option<Scalar>],
     nzones: usize,
     target_dtype: Option<&DType>,
 ) -> Vec<Option<Scalar>> {
@@ -552,7 +570,7 @@ fn extract_scalars(
     summaries
         .iter()
         .map(|s| match s {
-            Summary::Scalar(sc) => match target_dtype {
+            Some(sc) if !sc.is_null() => match target_dtype {
                 Some(dt) => coerce_exact_summary_scalar(sc, dt),
                 None => Some(sc.clone()),
             },
@@ -561,15 +579,16 @@ fn extract_scalars(
         .collect()
 }
 
-fn extract_counts(summaries: &[Summary], nzones: usize) -> Vec<Option<u64>> {
+fn extract_counts(summaries: &[Option<Scalar>], nzones: usize) -> Vec<Option<u64>> {
     if summaries.len() != nzones {
         return vec![None; nzones];
     }
     summaries
         .iter()
-        .map(|s| match s {
-            Summary::ExactCount(n) => Some(*n),
-            _ => None,
+        .map(|s| {
+            s.as_ref()
+                .and_then(|sc| sc.as_primitive_opt())
+                .and_then(|p| p.as_::<u64>())
         })
         .collect()
 }
@@ -579,6 +598,9 @@ fn extract_counts(summaries: &[Summary], nzones: usize) -> Vec<Option<u64>> {
 fn coerce_exact_summary_scalar(sc: &Scalar, target_dtype: &DType) -> Option<Scalar> {
     if sc.dtype() == target_dtype {
         return Some(sc.clone());
+    }
+    if sc.dtype().eq_ignore_nullability(target_dtype) {
+        return sc.cast(target_dtype).ok();
     }
     let DType::Primitive(target_pt, target_null) = target_dtype else {
         return None;

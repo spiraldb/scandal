@@ -487,7 +487,7 @@ fn splitter_balanced_mixed_lazy_vortex_and_parquet_bit_identical_to_unsplit_scan
         }
     }
 
-    let bp = Arc::new(Blueprint::compile(None, ColMask::all(), Vec::new()));
+    let bp = Arc::new(Blueprint::compile(None, ColMask::all()));
 
     // Execute every `Split` independently via 2-worker `RowOrdered` `Scan`!
     let mut union_rows = Vec::with_capacity(8_000);
@@ -564,7 +564,7 @@ fn splitter_prunes_dead_vortex_and_parquet_files_before_balancing() -> VortexRes
             lit: Scalar::from(5_500_i64),
         },
     ]);
-    let bp = Arc::new(Blueprint::compile(Some(&pred), ColMask::all(), Vec::new()));
+    let bp = Arc::new(Blueprint::compile(Some(&pred), ColMask::all()));
 
     let scheduler = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
     let mut store = InMemStore::default();
@@ -780,7 +780,7 @@ fn splitter_descriptor_wire_roundtrip_and_zero_metadata_gets_on_remote_workers()
         .map(|sp| SplitDescriptor::encode_batch(&sp.descriptors))
         .collect();
 
-    let bp = Arc::new(Blueprint::compile(None, ColMask::all(), Vec::new()));
+    let bp = Arc::new(Blueprint::compile(None, ColMask::all()));
     let mut remote_union_rows = Vec::with_capacity(4_000);
     let mut remote_metadata_gets = 0usize;
 
@@ -936,7 +936,7 @@ fn splitter_deleted_files_prune_before_delete_io_and_balance_live_rows() -> Vort
         col: FieldId(0),
         lit: Scalar::from(1_000_i64),
     };
-    let bp = Arc::new(Blueprint::compile(Some(&pred), ColMask::all(), Vec::new()));
+    let bp = Arc::new(Blueprint::compile(Some(&pred), ColMask::all()));
 
     let calls_pruned = Arc::new(AtomicUsize::new(0));
     let calls_all_del = Arc::new(AtomicUsize::new(0));
@@ -1163,25 +1163,27 @@ impl scandal::plan::ZoneSource for MultiZoneSource {
 
     fn eval_aggregate(
         &self,
-        agg: &scandal::plan::AggSpec,
+        req: &scandal::plan::AggRequest,
         _live_zones: &scandal::plan::ZoneMask,
         _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Vec<scandal::plan::Summary>>> {
-        let out: Vec<scandal::plan::Summary> = match agg.op {
-            scandal::plan::AggOp::Min => self
-                .mins
+    ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
+        use vortex_array::aggregate_fn::fns::{count::Count, max::Max, min::Min};
+        let out: Vec<Option<Scalar>> = if req.func.is::<Min>() {
+            self.mins
                 .iter()
-                .map(|&v| scandal::plan::Summary::Scalar(Scalar::from(v as f64)))
-                .collect(),
-            scandal::plan::AggOp::Max => self
-                .maxs
+                .map(|&v| Some(Scalar::from(v as f64)))
+                .collect()
+        } else if req.func.is::<Max>() {
+            self.maxs
                 .iter()
-                .map(|&v| scandal::plan::Summary::Scalar(Scalar::from(v as f64)))
-                .collect(),
-            scandal::plan::AggOp::Count => (0..self.mins.len())
-                .map(|_| scandal::plan::Summary::ExactCount(self.zone_len))
-                .collect(),
-            scandal::plan::AggOp::Sum => vec![scandal::plan::Summary::Fallback; self.mins.len()],
+                .map(|&v| Some(Scalar::from(v as f64)))
+                .collect()
+        } else if req.func.is::<Count>() {
+            (0..self.mins.len())
+                .map(|_| Some(Scalar::from(self.zone_len)))
+                .collect()
+        } else {
+            vec![None; self.mins.len()]
         };
         Box::pin(async move { Ok(out) })
     }
@@ -1227,7 +1229,7 @@ fn splitter_partial_zone_pruning_rowgroup_granularity_and_io_error_propagation()
             lit: Scalar::from(1_000_i64),
         }),
     );
-    let bp = Arc::new(Blueprint::compile(Some(&pred), ColMask::all(), Vec::new()));
+    let bp = Arc::new(Blueprint::compile(Some(&pred), ColMask::all()));
 
     let mut splitter = Scan::splitter(zoned_plan, 4)
         .with_scheduler(Arc::clone(&sched))
@@ -1490,15 +1492,19 @@ impl scandal::plan::ZoneSource for FloatZeroZoneSource {
 
     fn eval_aggregate(
         &self,
-        agg: &scandal::plan::AggSpec,
+        req: &scandal::plan::AggRequest,
         _live_zones: &scandal::plan::ZoneMask,
         _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Vec<scandal::plan::Summary>>> {
-        let s = match agg.op {
-            scandal::plan::AggOp::Min => scandal::plan::Summary::Scalar(Scalar::from(self.min)),
-            scandal::plan::AggOp::Max => scandal::plan::Summary::Scalar(Scalar::from(self.max)),
-            scandal::plan::AggOp::Count => scandal::plan::Summary::ExactCount(self.row_count),
-            scandal::plan::AggOp::Sum => scandal::plan::Summary::Fallback,
+    ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
+        use vortex_array::aggregate_fn::fns::{count::Count, max::Max, min::Min};
+        let s = if req.func.is::<Min>() {
+            Some(Scalar::from(self.min))
+        } else if req.func.is::<Max>() {
+            Some(Scalar::from(self.max))
+        } else if req.func.is::<Count>() {
+            Some(Scalar::from(self.row_count))
+        } else {
+            None
         };
         Box::pin(async move { Ok(vec![s]) })
     }
@@ -1585,11 +1591,7 @@ fn splitter_multi_rtt_concurrent_lazy_nodes_and_r6_float_zero_nan_soundness() ->
         col: FieldId(2),
         lit: Scalar::from(-0.0_f64),
     };
-    let bp_neg_zero = Arc::new(Blueprint::compile(
-        Some(&pred_neg_zero),
-        ColMask::all(),
-        Vec::new(),
-    ));
+    let bp_neg_zero = Arc::new(Blueprint::compile(Some(&pred_neg_zero), ColMask::all()));
     let mut sp_nz = Scan::splitter(Arc::clone(&float_zoned), 2)
         .with_scheduler(Arc::clone(&sched))
         .with_blueprint(bp_neg_zero);
@@ -1607,11 +1609,7 @@ fn splitter_multi_rtt_concurrent_lazy_nodes_and_r6_float_zero_nan_soundness() ->
         col: FieldId(2),
         lit: Scalar::from(0.0_f64),
     };
-    let bp_neq = Arc::new(Blueprint::compile(
-        Some(&pred_neq),
-        ColMask::all(),
-        Vec::new(),
-    ));
+    let bp_neq = Arc::new(Blueprint::compile(Some(&pred_neq), ColMask::all()));
     let mut sp_neq = Scan::splitter(Arc::clone(&float_zoned), 2)
         .with_scheduler(Arc::clone(&sched))
         .with_blueprint(bp_neq);
@@ -1629,11 +1627,7 @@ fn splitter_multi_rtt_concurrent_lazy_nodes_and_r6_float_zero_nan_soundness() ->
         col: FieldId(2),
         lit: Scalar::from(10.0_f64),
     };
-    let bp_gt = Arc::new(Blueprint::compile(
-        Some(&pred_gt),
-        ColMask::all(),
-        Vec::new(),
-    ));
+    let bp_gt = Arc::new(Blueprint::compile(Some(&pred_gt), ColMask::all()));
     let mut sp_gt = Scan::splitter(float_zoned, 2)
         .with_scheduler(Arc::clone(&sched))
         .with_blueprint(bp_gt);

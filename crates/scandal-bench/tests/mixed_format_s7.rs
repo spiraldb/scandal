@@ -329,7 +329,7 @@ fn s7_mixed_format_vortex_parquet_iceberg_orc_single_scan() {
         dtype: struct_dtype,
         children: vec![vx_plan, pq_plan, ice_plan, orc_plan],
     });
-    let bp = Arc::new(Blueprint::compile(None, ColMask::all(), Vec::new()));
+    let bp = Arc::new(Blueprint::compile(None, ColMask::all()));
     let scan = Scan::open_with_scheduler(
         combined_plan,
         bp,
@@ -478,7 +478,7 @@ fn s3_nullable_vortex_struct_validity_propagation() {
         }
     };
 
-    let bp = Arc::new(Blueprint::compile(None, ColMask::all(), Vec::new()));
+    let bp = Arc::new(Blueprint::compile(None, ColMask::all()));
     let scan =
         Scan::open_with_scheduler(vx_plan, bp, Arc::clone(&scheduler), OrderMode::RowOrdered);
     let mut w = scan.worker();

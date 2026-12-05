@@ -28,17 +28,17 @@ use vortex_error::{VortexResult, vortex_ensure};
 use vortex_mask::Mask;
 
 use scandal::compile::{
-    AggKind, Blueprint, CompareMode, CompareOp, DictPushdownCompiler, DictPushdownEligibility,
-    FalsifyExpr, IneligibleReason, PredicateExpr, SatisfyExpr, ZoneStats,
+    Blueprint, CompareMode, CompareOp, DictPushdownCompiler, DictPushdownEligibility, FalsifyExpr,
+    IneligibleReason, PredicateExpr, SatisfyExpr, ZoneStats,
 };
 use scandal::io::{
     ByteRead, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler, ObjectId, ObjectIdentity,
     ObjectSpec, PhysicalRead, Priority, ReadResult, ReadTarget,
 };
 use scandal::plan::{
-    AggSpec, CastLeaf, ColMask, ConstantLeaf, ConstantZoneSource, DeleteSource, EvalCx, FieldId,
+    AggRequest, CastLeaf, ColMask, ConstantLeaf, ConstantZoneSource, DeleteSource, EvalCx, FieldId,
     FieldMapping, FieldTable, IoCx, LeafNode, Plan, ReadBuffers, RemapFieldTable, RowSet, ShareId,
-    StatExpr, Summary, ZoneBounds, ZoneMask, ZoneSource,
+    StatExpr, ZoneBounds, ZoneMask, ZoneSource,
 };
 use scandal::scan::{OrderMode, Progress, Scan};
 
@@ -300,12 +300,12 @@ impl ZoneSource for MultiZoneStatsSource {
 
     fn eval_aggregate(
         &self,
-        _agg: &AggSpec,
+        _req: &AggRequest,
         live_zones: &ZoneMask,
         _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Vec<Summary>>> {
+    ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
         let n = live_zones.live.len();
-        Box::pin(async move { Ok(vec![Summary::Fallback; n]) })
+        Box::pin(async move { Ok(vec![None; n]) })
     }
 }
 
@@ -458,7 +458,6 @@ fn hive_partition_constant_zone_prunes_dead_partition_and_satisfies_filter_zero_
     let bp_proj = Arc::new(Blueprint::compile(
         Some(&pred),
         ColMask::from_indices(vec![FieldId(1)]),
-        Vec::new(),
     ));
     let scan_proj = Scan::open_with_scheduler(
         Arc::clone(&root),
@@ -499,10 +498,9 @@ fn hive_partition_constant_zone_prunes_dead_partition_and_satisfies_filter_zero_
     // Subtest B: `SELECT COUNT(*) FROM t WHERE dt = '2025-01-01'` -> 0 payload I/O on BOTH partitions!
     payload_reads_a.store(0, Ordering::Relaxed);
     payload_reads_b.store(0, Ordering::Relaxed);
-    let bp_cnt = Arc::new(Blueprint::compile(
+    let bp_cnt = Arc::new(Blueprint::compile_aggregates(
         Some(&pred),
-        ColMask::from_indices(Vec::new()),
-        vec![AggKind::CountStar],
+        vec![AggRequest::row_count()],
     ));
     let scan_cnt = Scan::open_with_scheduler(root, bp_cnt, scheduler, OrderMode::Unordered);
     let mut w = scan_cnt.worker();
@@ -518,7 +516,7 @@ fn hive_partition_constant_zone_prunes_dead_partition_and_satisfies_filter_zero_
         0,
         "SatisfyExpr + ConstantZoneSource COUNT(*) must execute in ZERO payload I/O"
     );
-    let final_aggs = w.agg_state().clone().finish();
+    let final_aggs = w.finish_aggregates()?;
     assert_eq!(final_aggs, vec![Scalar::from(4_u64)]);
     Ok(())
 }
@@ -770,7 +768,6 @@ fn schema_evolution_remap_cast_defaults_and_exact_row_id_across_zoned_deleted_co
             FieldId(3),
             FieldId(4),
         ]),
-        Vec::new(),
     ));
 
     let scan = Scan::open_with_scheduler(root, bp, scheduler, OrderMode::RowOrdered);
@@ -1131,7 +1128,6 @@ fn col_cmp_cross_column_zone_pruning_and_late_materialization_skips_payload_io()
     let bp = Arc::new(Blueprint::compile(
         Some(&pred),
         ColMask::from_indices(vec![FieldId(2)]),
-        Vec::new(),
     ));
     let scan = Scan::open_with_scheduler(root, bp, scheduler, OrderMode::RowOrdered);
     let (batches, pruned) = drive_scan_with_mem_io(&scan, 2)?;
@@ -1370,7 +1366,6 @@ fn starts_with_ends_with_dict_pushdown_utf8_bounds_and_custom_predicate_late_mat
     let bp = Arc::new(Blueprint::compile(
         Some(&full_pred),
         ColMask::from_indices(vec![FieldId(3)]),
-        Vec::new(),
     ));
 
     let root = plan_concat(

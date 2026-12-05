@@ -1248,7 +1248,7 @@ mod tests {
         scheduler: Arc<IoScheduler>,
         file_bytes: &ByteBuffer,
     ) -> VortexResult<Vec<ArrayRef>> {
-        let bp = Arc::new(Blueprint::compile(None, proj, Vec::new()));
+        let bp = Arc::new(Blueprint::compile(None, proj));
         let scan =
             Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::RowOrdered);
         let mut worker = scan.worker();
@@ -1609,7 +1609,7 @@ mod tests {
                 "all segments were already covered by tail Suffix GET"
             );
 
-            let bp = Arc::new(Blueprint::compile(None, proj, Vec::new()));
+            let bp = Arc::new(Blueprint::compile(None, proj));
             let scan =
                 Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::Unordered);
             let mut worker = scan.worker();
@@ -1685,22 +1685,27 @@ mod tests {
                 }
             };
 
+            let root_dt = plan.dtype().clone();
             let aggs = vec![
-                scandal::compile::AggKind::CountStar,
-                scandal::compile::AggKind::Min {
-                    col: FieldId(0),
-                    order: scandal::compile::AggFloatOrder::TotalOrderNaNHigh,
-                },
-                scandal::compile::AggKind::Max {
-                    col: FieldId(0),
-                    order: scandal::compile::AggFloatOrder::TotalOrderNaNHigh,
-                },
+                scandal::plan::AggRequest::row_count(),
+                scandal::plan::AggRequest::top_field(
+                    &root_dt,
+                    FieldId(0),
+                    vortex_array::aggregate_fn::AggregateFnVTableExt::bind(
+                        &vortex_array::aggregate_fn::fns::min::Min,
+                        scandal::plan::NumericalAggregateOpts::default(),
+                    ),
+                )?,
+                scandal::plan::AggRequest::top_field(
+                    &root_dt,
+                    FieldId(0),
+                    vortex_array::aggregate_fn::AggregateFnVTableExt::bind(
+                        &vortex_array::aggregate_fn::fns::max::Max,
+                        scandal::plan::NumericalAggregateOpts::default(),
+                    ),
+                )?,
             ];
-            let bp = Arc::new(Blueprint::compile(
-                None,
-                ColMask::from_indices(Vec::new()),
-                aggs,
-            ));
+            let bp = Arc::new(Blueprint::compile_aggregates(None, aggs));
             let scan =
                 Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::Unordered);
             let mut worker = scan.worker();
@@ -1718,10 +1723,16 @@ mod tests {
                 data_gets, 0,
                 "0-I/O aggregate pushdown must issue 0 data GETs!"
             );
-            let scalars = worker.agg_state().clone().finish();
+            let scalars = worker.finish_aggregates()?;
             assert_eq!(scalars[0], vortex_array::scalar::Scalar::from(32_768_u64));
-            assert_eq!(scalars[1], vortex_array::scalar::Scalar::from(8_000.0_f64));
-            assert_eq!(scalars[2], vortex_array::scalar::Scalar::from(40_767.0_f64));
+            assert_eq!(
+                scalars[1],
+                vortex_array::scalar::Scalar::from(Some(8_000_i32))
+            );
+            assert_eq!(
+                scalars[2],
+                vortex_array::scalar::Scalar::from(Some(40_767_i32))
+            );
 
             // 2. Per-zone `ZonedLayout` pruning (`l_shipdate >= 35_000 AND l_discount < 0.03`):
             // prunes the first 3 of 4 8,192-row zones (`0..24_576`) before lowering!
@@ -1742,7 +1753,6 @@ mod tests {
             let bp_flt = Arc::new(Blueprint::compile(
                 Some(&pred),
                 ColMask::from_indices(vec![FieldId(0), FieldId(1)]),
-                Vec::new(),
             ));
             let pruned_plan = {
                 let mut fut = Box::pin(async {
@@ -1912,7 +1922,7 @@ mod tests {
             )?;
 
             let masks = vec![scandal::plan::FieldMask::Exact(zip_path.clone())];
-            let bp = Arc::new(Blueprint::compile_masks(None, masks, Vec::new()));
+            let bp = Arc::new(Blueprint::compile_masks(None, masks));
             assert_eq!(bp.slot_for_path(&zip_path), Some(scandal::plan::SlotId(0)));
 
             let scan =

@@ -200,7 +200,7 @@ fn measure_full_scan_io(
 ) -> VortexResult<(usize, PumpStats)> {
     let (scheduler, _obj_id, _footer, plan, mut io_stats) =
         open_vortex_uncoalesced(session, file_bytes, Some(ZONE_ROWS as u64))?;
-    let bp = Arc::new(Blueprint::compile(None, proj_cols, Vec::new()));
+    let bp = Arc::new(Blueprint::compile(None, proj_cols));
     let scan = Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::Unordered);
     let mut worker = scan.worker();
     let mut total_rows = 0usize;

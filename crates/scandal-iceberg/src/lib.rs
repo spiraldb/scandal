@@ -182,7 +182,7 @@ mod tests {
         })));
         let deletes = Arc::new(PosDeleteSource::preloaded(RowSet::from_indices(vec![1, 3])));
         let deleted_plan = Arc::new(Plan::Deleted { data, deletes });
-        let bp = Arc::new(Blueprint::compile(None, ColMask::all(), Vec::new()));
+        let bp = Arc::new(Blueprint::compile(None, ColMask::all()));
         let scan = Scan::open(deleted_plan, bp, OrderMode::RowOrdered);
         let mut w = scan.worker();
         let mut now_ns = 1_000_u64;

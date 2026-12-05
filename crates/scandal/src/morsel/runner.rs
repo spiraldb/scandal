@@ -151,9 +151,7 @@ impl MorselRunner {
             MorselState::CheckDeletes { live_rows } => {
                 if live_rows.is_empty() {
                     MorselState::Done
-                } else if !self.blueprint.aggregates.is_empty()
-                    && self.evidence.all_satisfied(live_rows)
-                {
+                } else if self.blueprint.is_aggregate() && self.evidence.all_satisfied(live_rows) {
                     MorselState::TryZoneAgg {
                         live_rows: live_rows.clone(),
                     }

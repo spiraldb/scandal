@@ -762,7 +762,7 @@ async fn measure_scandal_vortex_median(
             .await?
         } else {
             let arrow_target_field = build_arrow_target_field(session, &dtype, cols)?;
-            let blueprint = Arc::new(Blueprint::compile(None, proj_mask, Vec::new()));
+            let blueprint = Arc::new(Blueprint::compile(None, proj_mask));
             let scan = Arc::new(Scan::open_with_scheduler(
                 plan,
                 blueprint,
@@ -953,7 +953,7 @@ async fn run_scandal_nvme_to_arrow(
     }
 
     let target_field = build_arrow_target_field(&session, dtype, cols)?;
-    let blueprint = Arc::new(Blueprint::compile(None, proj_mask, Vec::new()));
+    let blueprint = Arc::new(Blueprint::compile(None, proj_mask));
     let scan = Arc::new(Scan::open_with_scheduler(
         plan,
         blueprint,
@@ -1586,9 +1586,10 @@ async fn bench_scandal_vortex_filtered_or_agg(
             builder = builder.with_initial_read_size(65_536);
         }
 
-        let (pred_opt, aggs) = match qkind {
-            FilteredQueryKind::LineitemFlt => (
-                Some(scandal::compile::PredicateExpr::And(vec![
+        let proj_mask = ColMask::from_indices(proj_cols.iter().map(|&c| FieldId(c)).collect());
+        let blueprint = match qkind {
+            FilteredQueryKind::LineitemFlt => {
+                let pred = scandal::compile::PredicateExpr::And(vec![
                     scandal::compile::PredicateExpr::Compare {
                         op: scandal::compile::CompareOp::Gte,
                         mode: scandal::compile::CompareMode::TotalOrder,
@@ -1601,11 +1602,11 @@ async fn bench_scandal_vortex_filtered_or_agg(
                         col: FieldId(1),
                         lit: vortex_array::scalar::Scalar::from(0.03_f64),
                     },
-                ])),
-                Vec::new(),
-            ),
-            FilteredQueryKind::ClickbenchLike => (
-                Some(scandal::compile::PredicateExpr::And(vec![
+                ]);
+                Arc::new(Blueprint::compile(Some(&pred), proj_mask))
+            }
+            FilteredQueryKind::ClickbenchLike => {
+                let pred = scandal::compile::PredicateExpr::And(vec![
                     scandal::compile::PredicateExpr::Contains {
                         col: FieldId(4),
                         needle: Arc::from("vortex"),
@@ -1614,27 +1615,34 @@ async fn bench_scandal_vortex_filtered_or_agg(
                         col: FieldId(3),
                         needle: Arc::from("vortex"),
                     },
-                ])),
-                Vec::new(),
-            ),
-            FilteredQueryKind::LineitemAgg => (
-                None,
-                vec![
-                    scandal::compile::AggKind::CountStar,
-                    scandal::compile::AggKind::Min {
-                        col: FieldId(0),
-                        order: scandal::compile::AggFloatOrder::TotalOrderNaNHigh,
-                    },
-                    scandal::compile::AggKind::Max {
-                        col: FieldId(0),
-                        order: scandal::compile::AggFloatOrder::TotalOrderNaNHigh,
-                    },
-                ],
-            ),
+                ]);
+                Arc::new(Blueprint::compile(Some(&pred), proj_mask))
+            }
+            FilteredQueryKind::LineitemAgg => {
+                use scandal::plan::{AggRequest, AggregateFnVTableExt, NumericalAggregateOpts};
+                use vortex_array::aggregate_fn::fns::{max::Max, min::Min};
+                use vortex_array::dtype::{DType, Nullability, PType};
+                let shipdate_dt = DType::Primitive(PType::I32, Nullability::NonNullable);
+                let lineitem_dt =
+                    DType::struct_([("l_shipdate", shipdate_dt)], Nullability::NonNullable);
+                let mut aggs = vec![AggRequest::row_count()];
+                if let Ok(r) = AggRequest::top_field(
+                    &lineitem_dt,
+                    FieldId(0),
+                    Min.bind(NumericalAggregateOpts::default()),
+                ) {
+                    aggs.push(r);
+                }
+                if let Ok(r) = AggRequest::top_field(
+                    &lineitem_dt,
+                    FieldId(0),
+                    Max.bind(NumericalAggregateOpts::default()),
+                ) {
+                    aggs.push(r);
+                }
+                Arc::new(Blueprint::compile_aggregates(None, aggs))
+            }
         };
-
-        let proj_mask = ColMask::from_indices(proj_cols.iter().map(|&c| FieldId(c)).collect());
-        let blueprint = Arc::new(Blueprint::compile(pred_opt.as_ref(), proj_mask, aggs));
 
         #[cfg(unix)]
         let opened_local_fd: Option<Arc<File>> = match local_fs_path {
@@ -1708,10 +1716,18 @@ async fn bench_scandal_vortex_filtered_or_agg(
                     Progress::Done => break,
                 }
             }
-            let scalars = w.agg_state().clone().finish();
+            let scalars = w.finish_aggregates()?;
             if scalars.first() != Some(&vortex_array::scalar::Scalar::from(600_000_u64))
-                || scalars.get(1) != Some(&vortex_array::scalar::Scalar::from(8_000.0_f64))
-                || scalars.get(2) != Some(&vortex_array::scalar::Scalar::from(10_505.0_f64))
+                || scalars.get(1)
+                    != Some(&vortex_array::scalar::Scalar::primitive(
+                        8_000_i32,
+                        vortex_array::dtype::Nullability::Nullable,
+                    ))
+                || scalars.get(2)
+                    != Some(&vortex_array::scalar::Scalar::primitive(
+                        10_505_i32,
+                        vortex_array::dtype::Nullability::Nullable,
+                    ))
             {
                 return Err(format!("scandal-vortex agg mismatch: {scalars:?}").into());
             }

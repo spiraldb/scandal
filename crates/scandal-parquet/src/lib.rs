@@ -286,7 +286,7 @@ impl ParquetPlanBuilder {
             Box::new(PredicateExpr::IsNotNull(key_col)),
         );
         let mut meta_conjuncts =
-            Blueprint::compile(Some(&key_index_marker), proj_cols.clone(), Vec::new()).conjuncts;
+            Blueprint::compile(Some(&key_index_marker), proj_cols.clone()).conjuncts;
         meta_conjuncts.extend(self.conjuncts.iter().cloned());
 
         let (enriched_meta, schema_map, pruned_rgs) = loader
@@ -1471,7 +1471,7 @@ mod tests {
         }
 
         // Run full 4-worker `Scan` over all 6 columns and verify all 128 rows emit cleanly!
-        let bp = Arc::new(Blueprint::compile(None, ColMask::all(), Vec::new()));
+        let bp = Arc::new(Blueprint::compile(None, ColMask::all()));
         let scan =
             Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::RowOrdered);
         let mut workers: Vec<_> = (0..4).map(|_| scan.worker()).collect();
@@ -1543,7 +1543,7 @@ mod tests {
             Some(u64::try_from(file_bytes.len()).unwrap_or(0)),
         ));
         let plan = ParquetPlanBuilder::with_default_session(obj_id).build(meta)?;
-        let bp = Arc::new(Blueprint::compile(None, ColMask::all(), Vec::new()));
+        let bp = Arc::new(Blueprint::compile(None, ColMask::all()));
         let scan =
             Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::Unordered);
         let mut worker = scan.worker();
@@ -1841,7 +1841,7 @@ mod tests {
         ));
         let plan = ParquetPlanBuilder::new(session.clone(), obj_id).build(meta)?;
 
-        let bp = Arc::new(Blueprint::compile(None, ColMask::all(), Vec::new()));
+        let bp = Arc::new(Blueprint::compile(None, ColMask::all()));
         let scan =
             Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::RowOrdered);
         let mut worker = scan.worker();
@@ -1960,7 +1960,6 @@ mod tests {
         let bp = Arc::new(Blueprint::compile(
             Some(&filter),
             ColMask::from_indices(vec![FieldId(0), FieldId(1), FieldId(2)]),
-            Vec::new(),
         ));
         let mut io_cx = scandal::plan::IoCx::new(&scheduler, &mut io_sess, Some(&scope));
         let (plan, _, _) = run_sans_io(
@@ -2050,11 +2049,7 @@ mod tests {
             col: FieldId(0),
             lit: Scalar::from(absent_high_u64),
         };
-        let bp = Blueprint::compile(
-            Some(&pred),
-            ColMask::from_indices(vec![FieldId(1)]),
-            Vec::new(),
-        );
+        let bp = Blueprint::compile(Some(&pred), ColMask::from_indices(vec![FieldId(1)]));
         let loader = ParquetMetadataLoader::new(obj_id, file_len).with_tail_prefetch(0);
         let mut io_cx = scandal::plan::IoCx::new(&scheduler, &mut io_sess, Some(&scope));
         let ((meta, _map, surviving), _gets, _bytes) = run_sans_io(
@@ -2272,7 +2267,7 @@ mod tests {
             scandal::plan::FieldMask::Exact(zip_path),
             scandal::plan::FieldMask::Exact(ev_kept_path),
         ];
-        let bp = Arc::new(Blueprint::compile_masks(None, masks, Vec::new()));
+        let bp = Arc::new(Blueprint::compile_masks(None, masks));
         let scan =
             Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::RowOrdered);
         let mut worker = scan.worker();

@@ -241,11 +241,7 @@ fn init_scan(init: &InitInfo) -> Result<ScandalInitData, Box<dyn Error>> {
 
     let projection: Vec<FieldId> = sorted_cols.iter().copied().map(FieldId).collect();
     let proj_mask = ColMask::from_indices(projection);
-    let blueprint = Arc::new(Blueprint::compile(
-        bind.filter.as_ref(),
-        proj_mask,
-        Vec::new(),
-    ));
+    let blueprint = Arc::new(Blueprint::compile(bind.filter.as_ref(), proj_mask));
 
     let plan: Arc<Plan> = if bind.is_vortex {
         use vortex_io::session::RuntimeSessionExt;

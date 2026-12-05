@@ -61,8 +61,8 @@ use scandal::compile::{Blueprint, CompareMode, CompareOp, PredicateExpr};
 use scandal::host::{HostIoDriver, MemoryObjectDriver, RecordBatchStream};
 use scandal::io::{IoLimits, IoRequest, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::plan::{
-    AggOp, AggSpec, ColMask, EvalCx, FieldId, FieldTable, IoCx, LeafNode, Plan, ReadBuffers,
-    RowSet, SeekGranularity, StatExpr, Summary, ZoneBounds, ZoneMask, ZoneSource,
+    AggRequest, ColMask, EvalCx, FieldId, FieldTable, IoCx, LeafNode, Plan, ReadBuffers, RowSet,
+    SeekGranularity, StatExpr, ZoneBounds, ZoneMask, ZoneSource,
 };
 use scandal::scan::{OrderMode, Scan};
 use scandal::split::SplitProgress;
@@ -70,6 +70,9 @@ use scandal_vortex::{
     FlatLowerer, VortexLayoutLowerer, VortexLowerCx, VortexLowererRegistry, VortexPlanBuilder,
     VortexSharedState,
 };
+use vortex_array::aggregate_fn::fns::count::Count;
+use vortex_array::aggregate_fn::fns::max::Max;
+use vortex_array::aggregate_fn::fns::min::Min;
 
 const TENANT_OFFSET: i64 = 10_000;
 
@@ -298,10 +301,10 @@ impl ZoneSource for CustomTenantZoneSource {
 
     fn eval_aggregate(
         &self,
-        agg: &AggSpec,
+        req: &AggRequest,
         live_zones: &ZoneMask,
         _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Vec<Summary>>> {
+    ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
         self.metrics
             .zone_agg_queries
             .fetch_add(1, Ordering::Relaxed);
@@ -309,19 +312,20 @@ impl ZoneSource for CustomTenantZoneSource {
         let rows = self.rows;
         let min_key = self.min_key;
         let max_key = self.max_key;
-        let summary = if !is_live {
-            Summary::ExactCount(0)
+        let partial = if !is_live {
+            None
+        } else if req.is_row_count()
+            || (req.func.is::<Count>() && req.top_field_id() == Some(FieldId(0)))
+        {
+            Some(Scalar::primitive(rows, Nullability::NonNullable))
+        } else if req.func.is::<Min>() && req.top_field_id() == Some(FieldId(0)) {
+            Some(Scalar::from(Some(min_key)))
+        } else if req.func.is::<Max>() && req.top_field_id() == Some(FieldId(0)) {
+            Some(Scalar::from(Some(max_key)))
         } else {
-            match (agg.op, agg.column) {
-                (AggOp::Count, None) | (AggOp::Count, Some(FieldId(0))) => {
-                    Summary::ExactCount(rows)
-                }
-                (AggOp::Min, Some(FieldId(0))) => Summary::Scalar(Scalar::from(min_key)),
-                (AggOp::Max, Some(FieldId(0))) => Summary::Scalar(Scalar::from(max_key)),
-                _ => Summary::Fallback,
-            }
+            None
         };
-        Box::pin(async move { Ok(vec![summary]) })
+        Box::pin(async move { Ok(vec![partial]) })
     }
 }
 
@@ -608,7 +612,6 @@ fn custom_vortex_layout_lowerer_runs_through_scan_splitter_and_host_stream_dynam
     let bp_split = Arc::new(Blueprint::compile(
         Some(&split_filter),
         ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
-        Vec::new(),
     ));
 
     let mut splitter = Scan::splitter(Arc::clone(&custom_plan), 4)
@@ -675,7 +678,6 @@ fn custom_vortex_layout_lowerer_runs_through_scan_splitter_and_host_stream_dynam
     let bp_unfiltered = Arc::new(Blueprint::compile(
         None,
         ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
-        Vec::new(),
     ));
     let dyn_scan = Arc::new(Scan::open_with_scheduler(
         custom_plan,

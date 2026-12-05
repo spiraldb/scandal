@@ -6,10 +6,10 @@
 //!    with **0 `codes` I/O** on `all_false` dictionaries, single-$D$ evaluation on selective
 //!    dictionaries (preserving `NULL` codes -> `false`), plus monotonic ASCII case-envelope
 //!    `stat_falsify` and exact-constant `stat_satisfy`.
-//! 3. `DuckDbTotalOrderMax`: `AggFloatOrder::TotalOrderNaNHigh` -> 0-I/O zone folding when
+//! 3. `DuckDbTotalOrderMax`: custom external `AggregateFnVTable` implementing IEEE-754
+//!    `f64::total_cmp` (`NaN > +inf > finite`, `+0.0 > -0.0`) -> 0-I/O zone folding when
 //!    `nan_count == Some(0)` and automatic per-zone leaf-decode fallback when `nan_count == None`.
 
-use std::any::Any;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -22,22 +22,24 @@ use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
 use vortex_array::scalar::{PValue, Scalar};
 use vortex_array::validity::Validity;
-use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
+use vortex_array::{ArrayRef, Columnar, ExecutionCtx, IntoArray};
 use vortex_buffer::{BitBufferMut, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
+use vortex_session::VortexSession;
+use vortex_session::registry::CachedId;
 
 use scandal::compile::{
-    AggFloatOrder, AggKind, AggregateFnProperties, Blueprint, CompareMode, CompareOp,
-    CustomAggAccumulator, DictPushdownCompiler, DictPushdownEligibility, IneligibleReason,
-    PredicateExpr, ScalarFnProperties, ZoneStats,
+    Blueprint, CompareMode, CompareOp, DictPushdownCompiler, DictPushdownEligibility,
+    IneligibleReason, PredicateExpr, ScalarFnProperties, ZoneStats,
 };
 use scandal::io::{
     ByteRead, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler, ObjectId, ObjectIdentity,
     ObjectSpec, PhysicalRead, Priority, ReadResult, ReadTarget,
 };
 use scandal::plan::{
-    AggOp, AggSpec, ColMask, EvalCx, FieldId, FieldTable, IoCx, LeafNode, Plan, ReadBuffers,
-    RowSet, ShareId, StatExpr, Summary, ZoneBounds, ZoneMask, ZoneSource,
+    AggRequest, AggregateArgs, AggregateEmptyOptions, AggregateFnId, AggregateFnVTable,
+    AggregateFnVTableExt, ColMask, EvalCx, FieldId, FieldTable, IoCx, LeafNode, Plan, ReadBuffers,
+    RowSet, ShareId, StatExpr, ZoneBounds, ZoneMask, ZoneSource,
 };
 use scandal::scan::{OrderMode, Progress, Scan};
 
@@ -248,136 +250,163 @@ impl ScalarFnProperties for ClickHouseAsciiLowerEq {
 // ============================================================================
 // 3. Host Fn #3: `DuckDbTotalOrderMax` (`TotalOrderNaNHigh`: `NaN > +Inf > +0.0 > -0.0 > -Inf`)
 //    - 0-I/O when `stats.is_exact && stats.nan_count == Some(0)`
-//    - Automatic fallback (`Summary::Fallback`) when `stats.nan_count == None` (or `> 0`)
+//    - Automatic fallback (`None`) when `stats.nan_count == None` (or `> 0`)
 // ============================================================================
 
-#[derive(Clone, Debug, Default)]
-struct DuckDbTotalOrderMaxAcc {
-    best: Option<f64>,
-}
+#[derive(Clone, Debug)]
+struct DuckDbTotalOrderMax;
 
-impl DuckDbTotalOrderMaxAcc {
-    fn observe(&mut self, val: f64) {
-        self.best = Some(match self.best {
-            None => val,
-            Some(cur) => {
-                if val.total_cmp(&cur).is_gt() {
-                    val
-                } else {
-                    cur
-                }
-            }
-        });
-    }
-}
-
-impl CustomAggAccumulator for DuckDbTotalOrderMaxAcc {
-    fn clone_box(&self) -> Box<dyn CustomAggAccumulator> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn can_fold_summary(&self, summary: &Summary) -> bool {
-        match summary {
-            Summary::ExactCount(0) => true,
-            Summary::Scalar(s) => s
-                .as_primitive_opt()
-                .and_then(|p| match p.pvalue() {
-                    Some(PValue::F64(_)) => Some(()),
-                    Some(PValue::F32(_)) => Some(()),
-                    _ => None,
-                })
-                .is_some(),
-            _ => false,
+impl DuckDbTotalOrderMax {
+    fn total_max_opt(lhs: Option<f64>, rhs: Option<f64>) -> Option<f64> {
+        match (lhs, rhs) {
+            (None, y) => y,
+            (x, None) => x,
+            (Some(a), Some(b)) => Some(if b.total_cmp(&a).is_gt() { b } else { a }),
         }
     }
 
-    fn fold_summary(&mut self, summary: &Summary) -> bool {
-        match summary {
-            Summary::ExactCount(0) => true,
-            Summary::Scalar(s) => {
-                let Some(prim) = s.as_primitive_opt() else {
-                    return false;
-                };
-                match prim.pvalue() {
-                    Some(PValue::F64(v)) => {
-                        self.observe(v);
-                        true
-                    }
-                    Some(PValue::F32(v)) => {
-                        self.observe(f64::from(v));
-                        true
-                    }
-                    _ => false,
-                }
-            }
-            _ => false,
+    fn try_satisfy_zone(stats: &ZoneStats, row_count: u64) -> Option<Scalar> {
+        if row_count == 0 || stats.null_count == Some(row_count) {
+            return Some(Scalar::null(DType::Primitive(
+                PType::F64,
+                Nullability::Nullable,
+            )));
+        }
+        // Under IEEE-754 total order (`NaN > +Inf > finite`), `stats.max` is ONLY sound when
+        // `stats.is_exact && stats.nan_count == Some(0)`. When `nan_count == None`, an unseen
+        // `NaN` in leaf data would beat `stats.max`, so we MUST return `None` to trigger fallback!
+        if stats.is_exact
+            && stats.nan_count == Some(0)
+            && let Some(max_sc) = &stats.max
+        {
+            return Some(max_sc.clone().into_nullable());
+        }
+        None
+    }
+}
+
+impl AggregateFnVTable for DuckDbTotalOrderMax {
+    type Options = AggregateEmptyOptions;
+    type Partial = Option<f64>;
+
+    fn id(&self) -> AggregateFnId {
+        static ID: CachedId = CachedId::new("duckdb.total_order_max");
+        *ID
+    }
+
+    fn serialize(&self, _options: &Self::Options) -> VortexResult<Option<Vec<u8>>> {
+        Ok(Some(Vec::new()))
+    }
+
+    fn deserialize(
+        &self,
+        _metadata: &[u8],
+        _session: &VortexSession,
+    ) -> VortexResult<Self::Options> {
+        Ok(AggregateEmptyOptions)
+    }
+
+    fn return_dtype(&self, _options: &Self::Options, input_dtype: &DType) -> Option<DType> {
+        matches!(input_dtype, DType::Primitive(PType::F32 | PType::F64, _))
+            .then_some(DType::Primitive(PType::F64, Nullability::Nullable))
+    }
+
+    fn partial_dtype(&self, options: &Self::Options, input_dtype: &DType) -> Option<DType> {
+        self.return_dtype(options, input_dtype)
+    }
+
+    fn empty_partial(
+        &self,
+        _args: AggregateArgs<'_, Self::Options>,
+    ) -> VortexResult<Self::Partial> {
+        Ok(None)
+    }
+
+    fn partial_from_scalar(
+        &self,
+        _args: AggregateArgs<'_, Self::Options>,
+        scalar: &Scalar,
+    ) -> VortexResult<Self::Partial> {
+        if scalar.is_null() {
+            return Ok(None);
+        }
+        let prim = scalar
+            .as_primitive_opt()
+            .ok_or_else(|| vortex_err!("expected float scalar, got {}", scalar.dtype()))?;
+        match prim.pvalue() {
+            Some(PValue::F64(v)) => Ok(Some(v)),
+            Some(PValue::F32(v)) => Ok(Some(f64::from(v))),
+            other => vortex_bail!("expected f32/f64 pvalue, got {other:?}"),
         }
     }
 
-    fn update_batch(&mut self, col: &ArrayRef) -> VortexResult<()> {
-        let mut ctx = make_exec_ctx();
+    fn merge_partials(
+        &self,
+        _args: AggregateArgs<'_, Self::Options>,
+        first: Self::Partial,
+        second: Self::Partial,
+    ) -> VortexResult<Self::Partial> {
+        Ok(Self::total_max_opt(first, second))
+    }
+
+    fn to_scalar(
+        &self,
+        _args: AggregateArgs<'_, Self::Options>,
+        partial: &Self::Partial,
+    ) -> VortexResult<Scalar> {
+        match partial {
+            Some(v) => Ok(Scalar::primitive(*v, Nullability::Nullable)),
+            None => Ok(Scalar::null(DType::Primitive(
+                PType::F64,
+                Nullability::Nullable,
+            ))),
+        }
+    }
+
+    fn is_saturated(
+        &self,
+        _args: AggregateArgs<'_, Self::Options>,
+        partial: &Self::Partial,
+    ) -> bool {
+        partial.is_some_and(f64::is_nan)
+    }
+
+    fn accumulate(
+        &self,
+        _args: AggregateArgs<'_, Self::Options>,
+        partial: &mut Self::Partial,
+        batch: &Columnar,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<()> {
+        let col = match batch {
+            Columnar::Canonical(c) => c.clone().into_array(),
+            Columnar::Constant(c) => c.clone().into_array(),
+        };
         let len = col.len();
-        let valid_mask = col.validity()?.execute_mask(len, &mut ctx)?;
-        let prim = col.clone().execute::<PrimitiveArray>(&mut ctx)?;
-        let vals = prim.as_slice::<f64>();
-        for (idx, &v) in vals.iter().enumerate() {
+        let valid_mask = col.validity()?.execute_mask(len, ctx)?;
+        let prim = col.execute::<PrimitiveArray>(ctx)?;
+        for (idx, &v) in prim.as_slice::<f64>().iter().enumerate() {
             if valid_mask.value(idx) {
-                self.observe(v);
+                *partial = Self::total_max_opt(*partial, Some(v));
             }
         }
         Ok(())
     }
 
-    fn merge(&mut self, other: &dyn CustomAggAccumulator) {
-        if let Some(rhs) = other.as_any().downcast_ref::<Self>()
-            && let Some(v) = rhs.best
-        {
-            self.observe(v);
-        }
+    fn finalize(
+        &self,
+        _args: AggregateArgs<'_, Self::Options>,
+        states: ArrayRef,
+    ) -> VortexResult<ArrayRef> {
+        Ok(states)
     }
 
-    fn evaluate(&self) -> Scalar {
-        match self.best {
-            Some(v) => Scalar::primitive(v, Nullability::Nullable),
-            None => Scalar::null(DType::Primitive(PType::F64, Nullability::Nullable)),
-        }
-    }
-}
-
-#[derive(Debug)]
-struct DuckDbTotalOrderMax;
-
-impl AggregateFnProperties for DuckDbTotalOrderMax {
-    fn name(&self) -> &str {
-        "duckdb.total_order_max"
-    }
-
-    fn float_order(&self) -> AggFloatOrder {
-        AggFloatOrder::TotalOrderNaNHigh
-    }
-
-    fn can_answer_from_stats(&self, stats: &ZoneStats, row_count: u64) -> Summary {
-        if row_count == 0 || stats.null_count == Some(row_count) {
-            return Summary::ExactCount(0);
-        }
-        // Under `TotalOrderNaNHigh`, `NaN > +Inf > finite`: `stats.max` is ONLY sound when
-        // `stats.is_exact` AND `stats.nan_count == Some(0)`! When `nan_count == None`,
-        // an unseen `NaN` in leaf data would beat `stats.max`, so we MUST fall back!
-        if stats.is_exact
-            && stats.nan_count == Some(0)
-            && let Some(max_sc) = &stats.max
-        {
-            return Summary::Scalar(max_sc.clone());
-        }
-        Summary::Fallback
-    }
-
-    fn create_accumulator(&self) -> Box<dyn CustomAggAccumulator> {
-        Box::new(DuckDbTotalOrderMaxAcc::default())
+    fn finalize_scalar(
+        &self,
+        args: AggregateArgs<'_, Self::Options>,
+        partial: &Self::Partial,
+    ) -> VortexResult<Scalar> {
+        self.to_scalar(args, partial)
     }
 }
 
@@ -514,51 +543,27 @@ impl ZoneSource for TestFloatZoneSource {
 
     fn eval_aggregate(
         &self,
-        agg: &AggSpec,
+        req: &AggRequest,
         live_zones: &ZoneMask,
         _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Vec<Summary>>> {
-        let op = agg.op;
+    ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
+        let req = req.clone();
         let live = live_zones.live.clone();
         let zones = self.zones.clone();
         Box::pin(async move {
             let mut out = Vec::with_capacity(zones.len());
             for (idx, (range, st)) in zones.iter().enumerate() {
                 if !live.get(idx).copied().unwrap_or(false) {
-                    out.push(Summary::ExactCount(0));
+                    out.push(None);
                     continue;
                 }
                 let z_rows = range.end.saturating_sub(range.start);
-                let s = match op {
-                    AggOp::Count => match st.null_count {
-                        Some(nc) if nc <= z_rows => Summary::ExactCount(z_rows - nc),
-                        _ => Summary::Fallback,
-                    },
-                    // Matches `ParquetZoneSource` & `VortexFileZoneSource`: `Min`/`Max` summaries
-                    // are emitted iff `st.is_exact && st.nan_count == Some(0)`.
-                    AggOp::Min => {
-                        if st.is_exact
-                            && st.nan_count == Some(0)
-                            && let Some(ref min) = st.min
-                        {
-                            Summary::Scalar(min.clone())
-                        } else {
-                            Summary::Fallback
-                        }
-                    }
-                    AggOp::Max => {
-                        if st.is_exact
-                            && st.nan_count == Some(0)
-                            && let Some(ref max) = st.max
-                        {
-                            Summary::Scalar(max.clone())
-                        } else {
-                            Summary::Fallback
-                        }
-                    }
-                    AggOp::Sum => Summary::Fallback,
+                let partial = if req.func.is::<DuckDbTotalOrderMax>() {
+                    DuckDbTotalOrderMax::try_satisfy_zone(st, z_rows)
+                } else {
+                    req.try_satisfy_from_zone_stats(Some(st), z_rows, None)
                 };
-                out.push(s);
+                out.push(partial);
             }
             Ok(out)
         })
@@ -612,7 +617,7 @@ fn drive_scan_sans_io(
         }
     }
 
-    let aggs = worker.agg_state().clone().finish();
+    let aggs = worker.finish_aggregates()?;
     Ok((batches, all_phys_reads, aggs))
 }
 
@@ -702,7 +707,6 @@ fn duckdb_checked_div_rejected_from_dict_pushdown_and_safe_on_unreferenced_zero(
     let bp = Arc::new(Blueprint::compile(
         Some(&pred_div),
         ColMask::from_indices(vec![FieldId(1)]),
-        Vec::new(),
     ));
     let scan =
         Scan::open_with_scheduler(root_plan, Arc::clone(&bp), scheduler, OrderMode::RowOrdered);
@@ -783,7 +787,6 @@ fn clickhouse_ascii_lower_eq_pushes_to_dict_values_with_zero_codes_io_on_all_fal
     let bp_miss = Arc::new(Blueprint::compile(
         Some(&pred_miss),
         ColMask::from_indices(vec![FieldId(1)]),
-        Vec::new(),
     ));
     let z_high = ZoneStats {
         min: Some(Scalar::from("echo")),
@@ -906,7 +909,6 @@ fn clickhouse_ascii_lower_eq_pushes_to_dict_values_with_zero_codes_io_on_all_fal
     let bp_hit = Arc::new(Blueprint::compile(
         Some(&pred_hit),
         ColMask::from_indices(vec![FieldId(0), FieldId(1)]),
-        Vec::new(),
     ));
     let sched_hit = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let obj_hit_vals = register_obj(&sched_hit, "mem://ch_hit_vals");
@@ -960,10 +962,7 @@ fn clickhouse_ascii_lower_eq_pushes_to_dict_values_with_zero_codes_io_on_all_fal
 #[test]
 fn duckdb_total_order_max_zero_io_when_nan_free_and_automatic_fallback_when_nan_unknown()
 -> VortexResult<()> {
-    let agg_fn: Arc<dyn AggregateFnProperties> = Arc::new(DuckDbTotalOrderMax);
-    assert_eq!(agg_fn.float_order(), AggFloatOrder::TotalOrderNaNHigh);
-
-    // 1. Direct property check: `nan_count == Some(0)` -> 0-I/O `Scalar`; `nan_count == None` -> `Fallback`!
+    // 1. Direct property check: `nan_count == Some(0)` -> 0-I/O `Some(Scalar)`; `nan_count == None` -> `None`!
     let st_nan_zero = ZoneStats {
         min: Some(Scalar::from(-5.0_f64)),
         max: Some(Scalar::from(42.5_f64)),
@@ -972,8 +971,8 @@ fn duckdb_total_order_max_zero_io_when_nan_free_and_automatic_fallback_when_nan_
         is_exact: true,
     };
     assert_eq!(
-        agg_fn.can_answer_from_stats(&st_nan_zero, 100),
-        Summary::Scalar(Scalar::from(42.5_f64))
+        DuckDbTotalOrderMax::try_satisfy_zone(&st_nan_zero, 100),
+        Some(Scalar::primitive(42.5_f64, Nullability::Nullable))
     );
 
     let st_nan_unknown = ZoneStats {
@@ -984,13 +983,17 @@ fn duckdb_total_order_max_zero_io_when_nan_free_and_automatic_fallback_when_nan_
         is_exact: true,
     };
     assert_eq!(
-        agg_fn.can_answer_from_stats(&st_nan_unknown, 100),
-        Summary::Fallback
+        DuckDbTotalOrderMax::try_satisfy_zone(&st_nan_unknown, 100),
+        None
     );
 
     // 2. End-to-end `Scan` when ALL zones have `nan_count == Some(0)`:
     //    `0` leaf reads, `0` physical GETs, `0` leaf decodes!
     let float_dt = DType::Primitive(PType::F64, Nullability::NonNullable);
+    let req_max = AggRequest::root(
+        float_dt.clone(),
+        DuckDbTotalOrderMax.bind(AggregateEmptyOptions),
+    );
     let sched_clean = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let obj_z0 = register_obj(&sched_clean, "mem://agg_z0");
     let obj_z1 = register_obj(&sched_clean, "mem://agg_z1");
@@ -1059,14 +1062,7 @@ fn duckdb_total_order_max_zero_io_when_nan_free_and_automatic_fallback_when_nan_
         }),
     });
 
-    let bp_agg = Arc::new(Blueprint::compile(
-        None,
-        ColMask::from_indices(Vec::new()),
-        vec![AggKind::Custom {
-            func: Arc::clone(&agg_fn),
-            col: FieldId(0),
-        }],
-    ));
+    let bp_agg = Arc::new(Blueprint::compile_aggregates(None, vec![req_max.clone()]));
     let scan_clean = Scan::open_with_scheduler(
         zoned_clean_plan,
         Arc::clone(&bp_agg),
@@ -1193,18 +1189,14 @@ fn duckdb_total_order_max_zero_io_when_nan_free_and_automatic_fallback_when_nan_
         "DuckDbTotalOrderMax must return NaN (> 500.0) discovered in fallback Zone 1, got {final_val}"
     );
 
-    // 4. Finite-winner hybrid fallback + cross-worker `ScanAggState::merge` (`+0.0 > -0.0`):
-    //    Zone 0 (`nan_count == Some(0)`, `max = 500.0`, 0 I/O) beats fallback Zone 1 (`99.0`),
-    //    and cross-worker `merge` preserves IEEE-754 total-order signed zero (`+0.0 > -0.0`).
-    let mut st_neg_zero = scandal::scan::ScanAggState::new(&[AggKind::Custom {
-        func: Arc::clone(&agg_fn),
-        col: FieldId(0),
-    }]);
-    let mut st_pos_zero = st_neg_zero.clone();
-    assert!(st_neg_zero.fold_summary(0, &Summary::Scalar(Scalar::from(-0.0_f64))));
-    assert!(st_pos_zero.fold_summary(0, &Summary::Scalar(Scalar::from(0.0_f64))));
-    st_neg_zero.merge(&st_pos_zero);
-    let merged_zero = st_neg_zero.finish()[0]
+    // 4. Cross-worker `ScanAggState::merge_from` (`+0.0 > -0.0`):
+    //    `combine_partials` + `merge_from` preserves IEEE-754 total-order signed zero (`+0.0 > -0.0`).
+    let mut st_neg_zero = scandal::scan::ScanAggState::try_new(std::slice::from_ref(&req_max))?;
+    let mut st_pos_zero = scandal::scan::ScanAggState::try_new(std::slice::from_ref(&req_max))?;
+    st_neg_zero.fold_partial(0, &Scalar::primitive(-0.0_f64, Nullability::Nullable))?;
+    st_pos_zero.fold_partial(0, &Scalar::primitive(0.0_f64, Nullability::Nullable))?;
+    st_neg_zero.merge_from(&mut st_pos_zero)?;
+    let merged_zero = st_neg_zero.finish()?[0]
         .as_primitive_opt()
         .and_then(|p| p.as_::<f64>())
         .ok_or_else(|| vortex_err!("expected f64 scalar"))?;

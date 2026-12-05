@@ -41,10 +41,12 @@ pub use morsel::{
 };
 pub use plan::dict::DictPushdown;
 pub use plan::traits::{
-    AggOp, AggSpec, ColMask, DeleteSource, EvalCx, Field, FieldId, FieldMask, FieldMaskOps,
-    FieldName, FieldPath, FieldPathSet, FieldTable, IoCx, KeySlice, LazyNode, LeafNode, NestedNode,
-    ReadBuffers, SeekGranularity, ShareId, SlotId, StatExpr, StatOp, Summary, SummaryQuery,
-    ZoneBounds, ZoneMask, ZoneSource,
+    Accumulator, AccumulatorRef, AggRequest, AggregateArgs, AggregateDTypes, AggregateEmptyOptions,
+    AggregateFn, AggregateFnId, AggregateFnRef, AggregateFnSatisfaction, AggregateFnVTable,
+    AggregateFnVTableExt, BoundExpression, ColMask, DeleteSource, DynAccumulator, Emit, EvalCx,
+    Field, FieldId, FieldMask, FieldMaskOps, FieldName, FieldPath, FieldPathSet, FieldTable, IoCx,
+    KeySlice, LazyNode, LeafNode, NestedNode, NumericalAggregateOpts, ReadBuffers, SeekGranularity,
+    ShareId, SlotId, StatExpr, StatOp, ZoneBounds, ZoneMask, ZoneSource,
 };
 pub use plan::zoned::ZonedSplit;
 pub use plan::{Chunking, Plan};

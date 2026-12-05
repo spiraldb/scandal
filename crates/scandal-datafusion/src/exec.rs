@@ -47,8 +47,9 @@ use scandal::io::{
     ObjectSpec, Priority, ReadBatchBuilder, ReadBatchStep, ReadTarget,
 };
 use scandal::plan::{
-    AggOp, AggSpec, ColMask, FieldId, IoCx, LeafNode, Plan, ReadBuffers, RowSet, SeekGranularity,
-    StatExpr, Summary, ZoneBounds, ZoneMask, ZoneSource,
+    AggRequest, AggregateEmptyOptions, AggregateFnVTableExt, ColMask, FieldId, IoCx, LeafNode,
+    NumericalAggregateOpts, Plan, ReadBuffers, RowSet, SeekGranularity, StatExpr, ZoneBounds,
+    ZoneMask, ZoneSource,
 };
 use scandal::scan::{OrderMode, Scan};
 use scandal_parquet::{
@@ -61,6 +62,9 @@ use scandal_vortex::{
 };
 use tokio::sync::OnceCell;
 use vortex_array::VortexSessionExecute;
+use vortex_array::aggregate_fn::fns::{
+    max::Max, min::Min, null_count::NullCount, sum::Sum, sum_v2::SumV2,
+};
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::buffer::BufferHandle;
@@ -548,11 +552,7 @@ impl ScandalExec {
         };
         let proj_ids: Vec<FieldId> = self.projection.iter().copied().map(FieldId).collect();
         let proj_mask = ColMask::from_indices(proj_ids);
-        let blueprint = Arc::new(Blueprint::compile(
-            combined_filter.as_ref(),
-            proj_mask,
-            Vec::new(),
-        ));
+        let blueprint = Arc::new(Blueprint::compile(combined_filter.as_ref(), proj_mask));
 
         let mut open_cols = blueprint.masks.total_cols.clone();
         if !zone_cols.is_empty()
@@ -1915,59 +1915,53 @@ impl ZoneSource for VortexWindowZoneStats {
 
     fn eval_aggregate(
         &self,
-        agg: &AggSpec,
+        req: &AggRequest,
         live_zones: &ZoneMask,
         _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Vec<Summary>>> {
-        let agg = *agg;
+    ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
+        let req = req.clone();
         let live_flags = live_zones.live.clone();
         let bounds = self.bounds.clone();
         let z_off = self.zone_offset;
-        let col_bounds = agg.column.and_then(|c| self.cols.get(&c).cloned());
+        let col_bounds = req.top_field_id().and_then(|c| self.cols.get(&c).cloned());
         Box::pin(async move {
             let n = bounds.len();
             let mut out = Vec::with_capacity(n);
             for z in 0..n {
                 if !live_flags.get(z).copied().unwrap_or(false) {
-                    out.push(Summary::ExactCount(0));
+                    out.push(None);
                     continue;
                 }
                 let zone_rows = bounds.range(z).map_or(0, |r| r.end.saturating_sub(r.start));
-                let summary = match (agg.op, &col_bounds) {
-                    (AggOp::Count, _) if agg.column.is_none() => Summary::ExactCount(zone_rows),
-                    (AggOp::Count, Some(entries)) => entries
-                        .get(z_off + z)
-                        .and_then(|e| e.null_count)
-                        .filter(|&nc| nc <= zone_rows)
-                        .map_or(Summary::Fallback, |nc| Summary::ExactCount(zone_rows - nc)),
-                    (AggOp::Min, Some(entries)) => entries
-                        .get(z_off + z)
-                        .filter(|e| !e.has_nan && e.zone_stats.is_exact)
-                        .and_then(|e| e.min.clone())
-                        .map_or(Summary::Fallback, Summary::Scalar),
-                    (AggOp::Max, Some(entries)) => entries
-                        .get(z_off + z)
-                        .filter(|e| !e.has_nan && e.zone_stats.is_exact)
-                        .and_then(|e| e.max.clone())
-                        .map_or(Summary::Fallback, Summary::Scalar),
-                    (AggOp::Sum, Some(entries)) => match entries.get(z_off + z) {
-                        Some(e) if !e.has_nan => {
-                            if let Some(ref s) = e.sum {
-                                Summary::Scalar(s.clone())
-                            } else if e.zone_stats.is_exact_constant()
-                                && let Some(ref lo) = e.min
-                                && let Some(prod) = multiply_constant_vortex_sum(lo, zone_rows)
-                            {
-                                Summary::Scalar(prod)
-                            } else {
-                                Summary::Fallback
-                            }
-                        }
-                        _ => Summary::Fallback,
-                    },
-                    _ => Summary::Fallback,
+                if req.is_row_count() {
+                    out.push(req.try_satisfy_from_zone_stats(None, zone_rows, None));
+                    continue;
+                }
+                let Some(ref entries) = col_bounds else {
+                    out.push(None);
+                    continue;
                 };
-                out.push(summary);
+                let Some(e) = entries.get(z_off + z) else {
+                    out.push(None);
+                    continue;
+                };
+                let partial = if !e.has_nan
+                    && e.null_count != Some(zone_rows)
+                    && let Some(ref s) = e.sum
+                {
+                    if req.func.is::<Sum>() {
+                        Some(s.clone())
+                    } else if req.func.is::<SumV2>()
+                        && (e.null_count.is_some_and(|nc| nc < zone_rows) || e.min.is_some())
+                    {
+                        SumV2::partial_from_sum(s.clone(), false).ok()
+                    } else {
+                        req.try_satisfy_from_zone_stats(Some(&e.zone_stats), zone_rows, None)
+                    }
+                } else {
+                    req.try_satisfy_from_zone_stats(Some(&e.zone_stats), zone_rows, None)
+                };
+                out.push(partial);
             }
             Ok(out)
         })
@@ -2367,38 +2361,6 @@ fn scalar_to_u64_opt(s: &Scalar) -> Option<u64> {
     }
 }
 
-fn multiply_constant_vortex_sum(val: &Scalar, count: u64) -> Option<Scalar> {
-    let prim = val.as_primitive_opt()?;
-    match prim.pvalue()? {
-        PValue::I8(v) => i64::from(v)
-            .checked_mul(i64::try_from(count).ok()?)
-            .map(Scalar::from),
-        PValue::I16(v) => i64::from(v)
-            .checked_mul(i64::try_from(count).ok()?)
-            .map(Scalar::from),
-        PValue::I32(v) => i64::from(v)
-            .checked_mul(i64::try_from(count).ok()?)
-            .map(Scalar::from),
-        PValue::I64(v) => v.checked_mul(i64::try_from(count).ok()?).map(Scalar::from),
-        PValue::U8(v) => i64::from(v)
-            .checked_mul(i64::try_from(count).ok()?)
-            .map(Scalar::from),
-        PValue::U16(v) => i64::from(v)
-            .checked_mul(i64::try_from(count).ok()?)
-            .map(Scalar::from),
-        PValue::U32(v) => i64::from(v)
-            .checked_mul(i64::try_from(count).ok()?)
-            .map(Scalar::from),
-        PValue::U64(v) => i64::try_from(v)
-            .ok()?
-            .checked_mul(i64::try_from(count).ok()?)
-            .map(Scalar::from),
-        PValue::F16(v) => Some(Scalar::from(f64::from(v.to_f32()) * (count as f64))),
-        PValue::F32(v) => Some(Scalar::from(f64::from(v) * (count as f64))),
-        PValue::F64(v) => Some(Scalar::from(v * (count as f64))),
-    }
-}
-
 #[expect(clippy::too_many_arguments)]
 async fn expand_single_lazy_file(
     format: ScandalFormat,
@@ -2548,59 +2510,65 @@ fn reorder_plan_zones_for_topk(
     for (orig_idx, unit) in units.into_iter().enumerate() {
         let mut extreme: Option<DynamicValue> = None;
         let mut may_have_null = false;
-        if let Plan::Zoned { zones, .. } = unit.as_ref() {
+        if let Plan::Zoned { data, zones } = unit.as_ref() {
             let nzones = zones.zone_bounds().len();
             if nzones > 0 {
                 let mask = ZoneMask {
                     live: vec![true; nzones],
                 };
-                let op = if opts.descending {
-                    AggOp::Max
+                let unit_dtype = infer_plan_dtype(data).unwrap_or(DType::Null);
+                let bound_fn = if opts.descending {
+                    Max.bind(NumericalAggregateOpts::default())
                 } else {
-                    AggOp::Min
+                    Min.bind(NumericalAggregateOpts::default())
                 };
-                let spec = AggSpec {
-                    column: Some(sort_col),
-                    op,
-                };
-                let mut fut = zones.eval_aggregate(&spec, &mask, &mut io_cx);
-                if let Poll::Ready(Ok(summaries)) = fut.as_mut().poll(&mut cx) {
-                    for s in &summaries {
-                        if let Summary::Scalar(sc) = s
-                            && let Some(dv) = DynamicValue::from_scalar(sc)
-                        {
-                            extreme = Some(match extreme {
-                                None => dv,
-                                Some(cur) => {
-                                    let better = if opts.descending {
-                                        dv.partial_cmp_value(&cur)
-                                            == Some(std::cmp::Ordering::Greater)
-                                    } else {
-                                        dv.partial_cmp_value(&cur) == Some(std::cmp::Ordering::Less)
-                                    };
-                                    if better { dv } else { cur }
-                                }
-                            });
+                if let Ok(req) = AggRequest::top_field(&unit_dtype, sort_col, bound_fn) {
+                    let mut fut = zones.eval_aggregate(&req, &mask, &mut io_cx);
+                    if let Poll::Ready(Ok(partials)) = fut.as_mut().poll(&mut cx) {
+                        for sc in partials.into_iter().flatten() {
+                            let dv_opt = if let Some(ext) = sc.as_extension_opt() {
+                                DynamicValue::from_scalar(&ext.to_storage_scalar())
+                            } else {
+                                DynamicValue::from_scalar(&sc)
+                            };
+                            if let Some(dv) = dv_opt {
+                                extreme = Some(match extreme {
+                                    None => dv,
+                                    Some(cur) => {
+                                        let better = if opts.descending {
+                                            dv.partial_cmp_value(&cur)
+                                                == Some(std::cmp::Ordering::Greater)
+                                        } else {
+                                            dv.partial_cmp_value(&cur)
+                                                == Some(std::cmp::Ordering::Less)
+                                        };
+                                        if better { dv } else { cur }
+                                    }
+                                });
+                            }
                         }
                     }
                 }
                 if opts.nulls_first {
-                    let cnt_spec = AggSpec {
-                        column: Some(sort_col),
-                        op: AggOp::Count,
-                    };
-                    let mut cfut = zones.eval_aggregate(&cnt_spec, &mask, &mut io_cx);
-                    if let Poll::Ready(Ok(cnts)) = cfut.as_mut().poll(&mut cx) {
-                        for (z, cs) in cnts.iter().enumerate() {
-                            let z_rows = zones
-                                .zone_bounds()
-                                .range(z)
-                                .map_or(0, |r| r.end.saturating_sub(r.start));
-                            match cs {
-                                Summary::ExactCount(nn) if *nn < z_rows => may_have_null = true,
-                                Summary::Fallback => may_have_null = true,
-                                _ => {}
+                    if let Ok(nc_req) = AggRequest::top_field(
+                        &unit_dtype,
+                        sort_col,
+                        NullCount.bind(AggregateEmptyOptions),
+                    ) {
+                        let mut cfut = zones.eval_aggregate(&nc_req, &mask, &mut io_cx);
+                        if let Poll::Ready(Ok(cnts)) = cfut.as_mut().poll(&mut cx) {
+                            for cs in &cnts {
+                                match cs {
+                                    Some(sc) => {
+                                        if scalar_to_u64_opt(sc) != Some(0) {
+                                            may_have_null = true;
+                                        }
+                                    }
+                                    None => may_have_null = true,
+                                }
                             }
+                        } else {
+                            may_have_null = true;
                         }
                     } else {
                         may_have_null = true;

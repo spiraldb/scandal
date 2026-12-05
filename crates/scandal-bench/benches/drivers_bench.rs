@@ -706,8 +706,7 @@ async fn bench_semi_join_parquet(
         Box::new(PredicateExpr::IsNull(FieldId(0))),
         Box::new(PredicateExpr::IsNotNull(FieldId(0))),
     );
-    let meta_conjuncts =
-        Blueprint::compile(Some(&key_marker), proj_mask.clone(), Vec::new()).conjuncts;
+    let meta_conjuncts = Blueprint::compile(Some(&key_marker), proj_mask.clone()).conjuncts;
 
     for iter in 0..=iters {
         if let Some(t) = throttled {
@@ -1084,7 +1083,7 @@ async fn bench_full_scan_vortex(
         }
 
         let field = build_arrow_target_field_fast(session, &dtype, cols)?;
-        let bp = Arc::new(Blueprint::compile(None, proj_mask.clone(), Vec::new()));
+        let bp = Arc::new(Blueprint::compile(None, proj_mask.clone()));
         let scan = Arc::new(Scan::open_with_scheduler(
             plan,
             bp,
@@ -1132,7 +1131,7 @@ async fn bench_full_scan_parquet(
 ) -> BenchResult<(f64, Option<ThrottledMetrics>)> {
     let is_cloud = local_fs_path.is_none();
     let proj_mask = ColMask::from_indices(cols.iter().copied().map(FieldId).collect());
-    let bp = Arc::new(Blueprint::compile(None, proj_mask.clone(), Vec::new()));
+    let bp = Arc::new(Blueprint::compile(None, proj_mask.clone()));
     let mut samples = Vec::with_capacity(iters);
 
     for iter in 0..=iters {
@@ -2081,7 +2080,7 @@ async fn bench_puffin_dv_vortex_nvme(
     iters: usize,
 ) -> BenchResult<f64> {
     let proj_mask = ColMask::from_indices(cols.iter().copied().map(FieldId).collect());
-    let bp = Arc::new(Blueprint::compile(None, proj_mask.clone(), Vec::new()));
+    let bp = Arc::new(Blueprint::compile(None, proj_mask.clone()));
     let mut samples = Vec::with_capacity(iters);
 
     for iter in 0..=iters {
@@ -2323,7 +2322,7 @@ async fn bench_pruned_iceberg_zero_delete_io_s3(
         col: FieldId(0),
         lit: Scalar::from(10_400_i32),
     };
-    let bp = Arc::new(Blueprint::compile(Some(&pred), ColMask::all(), Vec::new()));
+    let bp = Arc::new(Blueprint::compile(Some(&pred), ColMask::all()));
 
     let mut samples = Vec::with_capacity(iters);
     for iter in 0..=iters {

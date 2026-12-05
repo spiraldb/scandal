@@ -15,7 +15,7 @@ use vortex_error::VortexResult;
 use crate::compile::Blueprint;
 use crate::io::{IoLimits, IoScheduler};
 use crate::kernel::RowSet;
-use crate::plan::{ColMask, DeleteSource, LazyNode, Plan, SeekGranularity, Summary, SummaryQuery};
+use crate::plan::{AggRequest, ColMask, DeleteSource, LazyNode, Plan, SeekGranularity};
 use crate::sync::{WaitQueue, Waiter};
 
 use super::descriptor::{PrefetchedMetaStore, SplitDescriptor};
@@ -517,10 +517,11 @@ impl Splitter {
                 let plan_ref = Arc::clone(&seg.plan);
                 match plan_ref.as_ref() {
                     Plan::Lazy(lazy) => {
-                        if matches!(
-                            lazy.summarize(&SummaryQuery::default()),
-                            Summary::ExactCount(0)
-                        ) {
+                        if lazy
+                            .summarize(&AggRequest::row_count())
+                            .and_then(|s| s.as_primitive_opt()?.as_::<u64>())
+                            == Some(0)
+                        {
                             changed = true;
                             stats.segments_pruned += 1;
                             stats.pruned_rows =
@@ -566,6 +567,7 @@ impl Splitter {
                             changed = true;
                             let driver = ZonedPruneDriver::start(
                                 Arc::clone(zones),
+                                data.dtype().clone(),
                                 Arc::clone(bp),
                                 scheduler,
                             );
@@ -575,7 +577,7 @@ impl Splitter {
                                 data: Arc::clone(data),
                                 driver: Box::new(driver),
                             });
-                        } else if blueprint.is_some_and(|bp| !bp.aggregates.is_empty())
+                        } else if blueprint.is_some_and(|bp| bp.is_aggregate())
                             && seg.estimated_rows <= ideal_split_rows
                             && !Self::contains_unresolved_inner(data, false, !can_stop_lazy)
                         {

@@ -636,7 +636,12 @@ fn try_lower_aggs(
                 });
             }
         } else if fn_name.eq_ignore_ascii_case("sum") {
-            if exprs.len() != 1 || !matches!(ret_dt, DataType::Int64 | DataType::Float64) {
+            if exprs.len() != 1
+                || !matches!(
+                    ret_dt,
+                    DataType::Int64 | DataType::UInt64 | DataType::Float64
+                )
+            {
                 return None;
             }
             let col = (exprs[0].as_ref() as &dyn Any).downcast_ref::<Column>()?;

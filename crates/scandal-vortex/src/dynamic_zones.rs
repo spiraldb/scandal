@@ -24,9 +24,10 @@ use vortex_session::VortexSession;
 
 use scandal::host::DynamicValue;
 use scandal::io::ObjectId;
-use scandal::plan::{
-    AggOp, AggSpec, FieldId, IoCx, Plan, StatExpr, Summary, ZoneBounds, ZoneMask, ZoneSource,
-};
+use scandal::plan::{AggRequest, FieldId, IoCx, Plan, StatExpr, ZoneBounds, ZoneMask, ZoneSource};
+use vortex_array::aggregate_fn::fns::max::Max;
+use vortex_array::aggregate_fn::fns::min::Min;
+use vortex_array::dtype::Nullability;
 
 use crate::{VortexLowerCx, VortexLowererRegistry, VortexSharedState};
 
@@ -70,31 +71,30 @@ impl ZoneSource for SingleVortexZoneStats {
 
     fn eval_aggregate(
         &self,
-        agg: &AggSpec,
+        req: &AggRequest,
         live_zones: &ZoneMask,
         _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Vec<Summary>>> {
+    ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
         let is_live = live_zones.live.first().copied().unwrap_or(false);
         let rows = self.rows;
-        let summary = if !is_live {
-            Summary::ExactCount(0)
+        let partial = if !is_live {
+            None
+        } else if req.is_row_count() {
+            Some(Scalar::primitive(rows, Nullability::NonNullable))
+        } else if req.func.is::<Min>() {
+            req.top_field_id()
+                .and_then(|col| self.cols.get(&col))
+                .and_then(|(lo, _)| lo.clone())
+                .map(Scalar::into_nullable)
+        } else if req.func.is::<Max>() {
+            req.top_field_id()
+                .and_then(|col| self.cols.get(&col))
+                .and_then(|(_, hi)| hi.clone())
+                .map(Scalar::into_nullable)
         } else {
-            match (agg.op, agg.column) {
-                (AggOp::Count, None) => Summary::ExactCount(rows),
-                (AggOp::Min, Some(col)) => self
-                    .cols
-                    .get(&col)
-                    .and_then(|(lo, _)| lo.clone())
-                    .map_or(Summary::Fallback, Summary::Scalar),
-                (AggOp::Max, Some(col)) => self
-                    .cols
-                    .get(&col)
-                    .and_then(|(_, hi)| hi.clone())
-                    .map_or(Summary::Fallback, Summary::Scalar),
-                _ => Summary::Fallback,
-            }
+            None
         };
-        Box::pin(async move { Ok(vec![summary]) })
+        Box::pin(async move { Ok(vec![partial]) })
     }
 }
 

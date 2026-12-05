@@ -159,7 +159,7 @@ mod tests {
             })
         };
 
-        let bp = Arc::new(Blueprint::compile(None, ColMask::all(), Vec::new()));
+        let bp = Arc::new(Blueprint::compile(None, ColMask::all()));
         let dummy_plan = Arc::new(Plan::Concat {
             row_count: 200,
             dtype: struct_dtype.clone(),
@@ -244,7 +244,7 @@ mod tests {
     #[test]
     fn zoned_pruning_issues_zero_leaf_io_requests() {
         use crate::compile::{CompareMode, CompareOp, PredicateExpr};
-        use crate::plan::{AggSpec, IoCx, StatExpr, Summary, ZoneBounds, ZoneMask, ZoneSource};
+        use crate::plan::{AggRequest, IoCx, StatExpr, ZoneBounds, ZoneMask, ZoneSource};
         use futures::future::BoxFuture;
         use vortex_array::scalar::Scalar;
 
@@ -269,10 +269,10 @@ mod tests {
 
             fn eval_aggregate(
                 &self,
-                _agg: &AggSpec,
+                _req: &AggRequest,
                 _live_zones: &ZoneMask,
                 _io: &mut IoCx<'_>,
-            ) -> BoxFuture<'_, VortexResult<Vec<Summary>>> {
+            ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
                 Box::pin(async move { Ok(Vec::new()) })
             }
         }
@@ -294,11 +294,7 @@ mod tests {
             col: FieldId(0),
             lit: Scalar::from(999_i32),
         };
-        let bp = Arc::new(Blueprint::compile(
-            Some(&filter),
-            ColMask::all(),
-            Vec::new(),
-        ));
+        let bp = Arc::new(Blueprint::compile(Some(&filter), ColMask::all()));
         let scan = Scan::open(zoned, bp, OrderMode::Unordered);
         let mut w = scan.worker();
         let mut phys_reads = Vec::new();
@@ -352,7 +348,7 @@ mod tests {
             dtype: i32_dtype,
             children,
         });
-        let bp = Arc::new(Blueprint::compile(None, ColMask::all(), Vec::new()));
+        let bp = Arc::new(Blueprint::compile(None, ColMask::all()));
         let scan = Scan::open_with_scheduler(plan, bp, scheduler, OrderMode::RowOrdered);
 
         let mut workers = [scan.worker(), scan.worker(), scan.worker(), scan.worker()];
@@ -482,7 +478,6 @@ mod tests {
         let bp = Arc::new(Blueprint::compile(
             Some(&filter),
             ColMask::from_indices(vec![FieldId(1)]),
-            Vec::new(),
         ));
         let scan = Scan::open(plan, bp, OrderMode::RowOrdered);
         let mut w = scan.worker();
@@ -597,7 +592,6 @@ mod tests {
         let bp = Arc::new(Blueprint::compile(
             Some(&filter),
             ColMask::from_indices(vec![FieldId(2)]),
-            Vec::new(),
         ));
         let scan = Scan::open_with_scheduler(plan, bp, scheduler, OrderMode::RowOrdered);
         let mut w = scan.worker();
@@ -680,7 +674,7 @@ mod tests {
             dtype,
             children,
         });
-        let bp = Arc::new(Blueprint::compile(None, ColMask::all(), Vec::new()));
+        let bp = Arc::new(Blueprint::compile(None, ColMask::all()));
         let scan = Scan::open_with_scheduler(plan, bp, scheduler, OrderMode::RowOrdered)
             .with_row_limit(100);
         let mut workers: Vec<crate::scan::Worker> = (0..4).map(|_| scan.worker()).collect();
@@ -736,10 +730,15 @@ mod tests {
 
     #[test]
     fn zero_io_pushdown_aggregates_and_fallback() {
-        use crate::compile::{AggFloatOrder, AggKind};
-        use crate::plan::{AggSpec, IoCx, StatExpr, Summary, ZoneBounds, ZoneMask, ZoneSource};
+        use crate::plan::{
+            AggRequest, AggregateFnVTableExt, IoCx, NumericalAggregateOpts, StatExpr, ZoneBounds,
+            ZoneMask, ZoneSource,
+        };
         use futures::FutureExt;
         use std::future::ready;
+        use vortex_array::aggregate_fn::fns::count::Count;
+        use vortex_array::aggregate_fn::fns::max::Max;
+        use vortex_array::aggregate_fn::fns::min::Min;
         use vortex_array::scalar::Scalar;
 
         #[derive(Debug)]
@@ -766,47 +765,39 @@ mod tests {
             }
             fn eval_aggregate(
                 &self,
-                agg: &AggSpec,
+                req: &AggRequest,
                 _zones: &ZoneMask,
                 _io: &mut IoCx<'_>,
-            ) -> futures::future::BoxFuture<'_, VortexResult<Vec<Summary>>> {
-                let s0 = match agg.op {
-                    crate::plan::AggOp::Count => Summary::ExactCount(500),
-                    crate::plan::AggOp::Min => Summary::Scalar(Scalar::from(10.0_f64)),
-                    crate::plan::AggOp::Max => Summary::Scalar(Scalar::from(90.0_f64)),
-                    _ => Summary::Fallback,
+            ) -> futures::future::BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
+                let s0 = if req.is_row_count() || req.func.is::<Count>() {
+                    Some(Scalar::primitive(500_u64, Nullability::NonNullable))
+                } else if req.func.is::<Min>() {
+                    Some(Scalar::from(Some(10_i32)))
+                } else if req.func.is::<Max>() {
+                    Some(Scalar::from(Some(90_i32)))
+                } else {
+                    None
                 };
                 let s1 = if self.fallback_zone1 {
-                    Summary::Fallback
+                    None
+                } else if req.is_row_count() || req.func.is::<Count>() {
+                    Some(Scalar::primitive(500_u64, Nullability::NonNullable))
+                } else if req.func.is::<Min>() {
+                    Some(Scalar::from(Some(5_i32)))
+                } else if req.func.is::<Max>() {
+                    Some(Scalar::from(Some(120_i32)))
                 } else {
-                    match agg.op {
-                        crate::plan::AggOp::Count => Summary::ExactCount(500),
-                        crate::plan::AggOp::Min => Summary::Scalar(Scalar::from(5.0_f64)),
-                        crate::plan::AggOp::Max => Summary::Scalar(Scalar::from(120.0_f64)),
-                        _ => Summary::Fallback,
-                    }
+                    None
                 };
                 ready(Ok(vec![s0, s1])).boxed()
             }
         }
 
-        let dtype = DType::Struct(
-            vortex_array::dtype::StructFields::new(
-                vortex_array::dtype::FieldNames::from([vortex_array::dtype::FieldName::from("c0")]),
-                vec![DType::Primitive(PType::I32, Nullability::NonNullable)],
-            ),
-            Nullability::NonNullable,
-        );
+        let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
         let aggs = vec![
-            AggKind::CountStar,
-            AggKind::Min {
-                col: FieldId(0),
-                order: AggFloatOrder::SkipNaN,
-            },
-            AggKind::Max {
-                col: FieldId(0),
-                order: AggFloatOrder::SkipNaN,
-            },
+            AggRequest::row_count(),
+            AggRequest::root(dtype.clone(), Min.bind(NumericalAggregateOpts::default())),
+            AggRequest::root(dtype.clone(), Max.bind(NumericalAggregateOpts::default())),
         ];
 
         // (a) Exact zones => 0 leaf IoRequests!
@@ -831,7 +822,7 @@ mod tests {
                 fallback_zone1: false,
             }),
         });
-        let bp = Arc::new(Blueprint::compile(None, ColMask::all(), aggs.clone()));
+        let bp = Arc::new(Blueprint::compile_aggregates(None, aggs.clone()));
         let scan =
             Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::Unordered);
         let mut w = scan.worker();
@@ -846,12 +837,12 @@ mod tests {
             phys_reads.is_empty(),
             "exact Dense zones must issue 0 leaf I/O"
         );
-        let out = w.agg_state().clone().finish();
+        let out = w.finish_aggregates().expect("finish_aggregates");
         assert_eq!(out[0], Scalar::from(1_000_u64));
-        assert_eq!(out[1], Scalar::from(Some(5.0_f64)));
-        assert_eq!(out[2], Scalar::from(Some(120.0_f64)));
+        assert_eq!(out[1], Scalar::from(Some(5_i32)));
+        assert_eq!(out[2], Scalar::from(Some(120_i32)));
 
-        // (b) Mixed zones (zone 0 exact, zone 1 Summary::Fallback): leaf I/O ONLY for zone 1 (500 rows)
+        // (b) Mixed zones (zone 0 exact, zone 1 None fallback): leaf I/O ONLY for zone 1 (500 rows)
         let scheduler_b = Arc::new(crate::io::IoScheduler::new(
             crate::io::IoLimits::default(),
             None,
@@ -873,7 +864,7 @@ mod tests {
                 fallback_zone1: true,
             }),
         });
-        let bp_b = Arc::new(Blueprint::compile(None, ColMask::all(), aggs.clone()));
+        let bp_b = Arc::new(Blueprint::compile_aggregates(None, aggs));
         let scan_b =
             Scan::open_with_scheduler(plan_b, bp_b, Arc::clone(&scheduler_b), OrderMode::Unordered);
         let mut wb = scan_b.worker();
@@ -903,16 +894,17 @@ mod tests {
                 );
             }
         }
-        let out_b = wb.agg_state().clone().finish();
+        let out_b = wb.finish_aggregates().expect("finish_aggregates");
         assert_eq!(out_b[0], Scalar::from(1_000_u64));
-        assert_eq!(out_b[1], Scalar::from(Some(10.0_f64)));
-        assert_eq!(out_b[2], Scalar::from(Some(999.0_f64)));
+        assert_eq!(out_b[1], Scalar::from(Some(10_i32)));
+        assert_eq!(out_b[2], Scalar::from(Some(999_i32)));
     }
 
     #[test]
     fn zoned_wrapping_multi_child_concat_projects_chunked_dtype() {
-        use crate::plan::{AggSpec, IoCx, StatExpr, Summary, ZoneBounds, ZoneMask};
+        use crate::plan::{AggRequest, IoCx, StatExpr, ZoneBounds, ZoneMask};
         use futures::FutureExt;
+        use vortex_array::scalar::Scalar;
 
         #[derive(Debug)]
         struct KeepAllZones {
@@ -934,11 +926,11 @@ mod tests {
             }
             fn eval_aggregate(
                 &self,
-                _agg: &AggSpec,
+                _req: &AggRequest,
                 _zones: &ZoneMask,
                 _io: &mut IoCx<'_>,
-            ) -> futures::future::BoxFuture<'_, VortexResult<Vec<Summary>>> {
-                futures::future::ready(Ok(vec![Summary::Fallback])).boxed()
+            ) -> futures::future::BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
+                futures::future::ready(Ok(vec![None])).boxed()
             }
         }
 
@@ -1025,7 +1017,6 @@ mod tests {
         let bp = Arc::new(Blueprint::compile(
             None,
             ColMask::from_indices(vec![FieldId(1)]),
-            Vec::new(),
         ));
         let scan =
             Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::RowOrdered);

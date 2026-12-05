@@ -125,7 +125,7 @@ fn s2_ultra_wide_10k_columns_projects_ok() {
         FieldId(5000),
         FieldId(9999),
     ]);
-    let bp = Arc::new(Blueprint::compile(None, proj, Vec::new()));
+    let bp = Arc::new(Blueprint::compile(None, proj));
     let scan = Scan::open(plan, bp, OrderMode::RowOrdered);
     let mut w = scan.worker();
     let mut now_ns = 1_000_u64;
@@ -321,7 +321,6 @@ fn s5_filtered_fixed_size_list_1536_skips_unmatched_vectors() {
     let bp = Arc::new(Blueprint::compile(
         Some(&filter),
         ColMask::from_indices(vec![FieldId(1)]),
-        Vec::new(),
     ));
     let scan = Scan::open(plan, bp, OrderMode::RowOrdered);
     let mut w = scan.worker();

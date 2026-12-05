@@ -763,7 +763,7 @@ async fn bench_full_scan_single_pass(
         p
     };
 
-    let bp = Arc::new(Blueprint::compile(None, proj_mask, Vec::new()));
+    let bp = Arc::new(Blueprint::compile(None, proj_mask));
     let scan = Arc::new(
         Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::Unordered)
             .with_session(session.clone()),
@@ -1449,8 +1449,7 @@ async fn bench_sorted_probe_mode(
         Box::new(PredicateExpr::IsNull(FieldId(0))),
         Box::new(PredicateExpr::IsNotNull(FieldId(0))),
     );
-    let pq_meta_conjuncts =
-        Blueprint::compile(Some(&key_marker), proj_mask.clone(), Vec::new()).conjuncts;
+    let pq_meta_conjuncts = Blueprint::compile(Some(&key_marker), proj_mask.clone()).conjuncts;
 
     let mut samples: Vec<SortedModeResult> = Vec::with_capacity(iters);
 

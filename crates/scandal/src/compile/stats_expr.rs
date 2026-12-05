@@ -547,13 +547,34 @@ impl SatisfyExpr {
                 let Some(st) = stats(*col) else {
                     return false;
                 };
-                if !st.is_exact_constant() {
+                if !st.is_exact || st.null_count != Some(0) || st.nan_count != Some(0) {
                     return false;
                 }
-                let Some(val) = &st.min else {
+                let (Some(min), Some(max)) = (&st.min, &st.max) else {
                     return false;
                 };
-                ZoneStats::compare_scalars(*op, *mode, val, lit)
+                let (lo, hi) = if *mode == CompareMode::Float {
+                    (
+                        ZoneStats::widen_min_zero(min),
+                        ZoneStats::widen_max_zero(max),
+                    )
+                } else {
+                    (min.clone(), max.clone())
+                };
+                match op {
+                    CompareOp::Eq => {
+                        st.is_exact_constant()
+                            && ZoneStats::compare_scalars(CompareOp::Eq, *mode, &lo, lit)
+                    }
+                    CompareOp::NotEq => {
+                        ZoneStats::compare_scalars(CompareOp::Lt, *mode, &hi, lit)
+                            || ZoneStats::compare_scalars(CompareOp::Gt, *mode, &lo, lit)
+                    }
+                    CompareOp::Lt => ZoneStats::compare_scalars(CompareOp::Lt, *mode, &hi, lit),
+                    CompareOp::Lte => ZoneStats::compare_scalars(CompareOp::Lte, *mode, &hi, lit),
+                    CompareOp::Gt => ZoneStats::compare_scalars(CompareOp::Gt, *mode, &lo, lit),
+                    CompareOp::Gte => ZoneStats::compare_scalars(CompareOp::Gte, *mode, &lo, lit),
+                }
             }
             Self::ColCmp { lhs, op, rhs, mode } => {
                 let (Some(st_l), Some(st_r)) = (stats(*lhs), stats(*rhs)) else {

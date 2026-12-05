@@ -105,7 +105,7 @@ fn read_with_scandal(bytes: &Bytes, filter: Option<&PredicateExpr>) -> Option<Re
             }
         }
     };
-    let bp = Arc::new(Blueprint::compile(filter, ColMask::all(), Vec::new()));
+    let bp = Arc::new(Blueprint::compile(filter, ColMask::all()));
     let scan = Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::RowOrdered);
     let mut w = scan.worker();
     let mut batches = Vec::new();

@@ -33,7 +33,7 @@ use vortex_session::VortexSession;
 use scandal::compile::{CompiledConjunct, ZoneStats};
 use scandal::kernel::{ProbeKey, SortOrder, ZoneKeySpan};
 use scandal::plan::{
-    AggOp, AggSpec, FieldId, IoCx, RowSet, StatExpr, Summary, ZoneBounds, ZoneMask, ZoneSource,
+    AggRequest, FieldId, IoCx, RowSet, StatExpr, ZoneBounds, ZoneMask, ZoneSource,
 };
 
 use super::bloom::ParquetBloomStore;
@@ -1218,132 +1218,59 @@ impl ZoneSource for ParquetZoneSource {
 
     fn eval_aggregate(
         &self,
-        agg: &AggSpec,
+        req: &AggRequest,
         live_zones: &ZoneMask,
         _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Vec<Summary>>> {
-        let agg = *agg;
+    ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
+        let req = req.clone();
         let live_flags = live_zones.live.clone();
         Box::pin(async move {
             let n = self.bounds.len();
-            let mut summaries = Vec::with_capacity(n);
-            let col_data = match agg.column {
-                Some(col) => Some(self.get_or_extract_column(col)?),
-                None => None,
+            let mut partials = Vec::with_capacity(n);
+            let col_data = if req.is_row_count() {
+                None
+            } else if let Some(path) = req.pure_field_path() {
+                if path.parts().is_empty() {
+                    match req.top_field_id() {
+                        Some(col) => Some(self.get_or_extract_column(col)?),
+                        None => return Ok(vec![None; n]),
+                    }
+                } else {
+                    let parquet_schema = self.metadata.file_metadata().schema_descr();
+                    match self.schema_map.resolve_leaf_for_path(&path, parquet_schema) {
+                        Some((leaf_idx, arrow_field)) => {
+                            Some(self.get_or_extract_leaf(leaf_idx, arrow_field.as_ref())?)
+                        }
+                        None => return Ok(vec![None; n]),
+                    }
+                }
+            } else {
+                return Ok(vec![None; n]);
             };
 
             for z_idx in 0..n {
                 if !live_flags.get(z_idx).copied().unwrap_or(false) {
-                    summaries.push(Summary::ExactCount(0));
+                    partials.push(None);
                     continue;
                 }
                 let Some(compacted_sub) = self.bounds.range(z_idx) else {
-                    summaries.push(Summary::Fallback);
+                    partials.push(None);
                     continue;
                 };
                 let zone_rows = compacted_sub.end.saturating_sub(compacted_sub.start);
+                if req.is_row_count() {
+                    partials.push(req.try_satisfy_from_zone_stats(None, zone_rows, None));
+                    continue;
+                }
                 let orig_sub = self.orig_subrange(z_idx).unwrap_or(compacted_sub);
-
-                let summary = match (agg.op, &col_data) {
-                    (AggOp::Count, None) => Summary::ExactCount(zone_rows),
-                    (AggOp::Count, Some(data)) => {
-                        match Self::stats_for_subrange(data, &orig_sub, self.rg_rows)
-                            .and_then(|st| st.null_count)
-                        {
-                            Some(nc) if nc <= zone_rows => Summary::ExactCount(zone_rows - nc),
-                            _ => Summary::Fallback,
-                        }
-                    }
-                    (AggOp::Min, Some(data)) => {
-                        match Self::stats_for_subrange(data, &orig_sub, self.rg_rows) {
-                            // Exact non-truncated min with 0 NaNs (or non-float) answers MIN in 0 I/O!
-                            Some(st) if st.is_exact && st.nan_count == Some(0) => st
-                                .min
-                                .and_then(|s| exact_scalar_to_f64(&s))
-                                .map_or(Summary::Fallback, |v| Summary::Scalar(Scalar::from(v))),
-                            _ => Summary::Fallback,
-                        }
-                    }
-                    (AggOp::Max, Some(data)) => {
-                        match Self::stats_for_subrange(data, &orig_sub, self.rg_rows) {
-                            Some(st) if st.is_exact && st.nan_count == Some(0) => st
-                                .max
-                                .and_then(|s| exact_scalar_to_f64(&s))
-                                .map_or(Summary::Fallback, |v| Summary::Scalar(Scalar::from(v))),
-                            _ => Summary::Fallback,
-                        }
-                    }
-                    (AggOp::Sum, Some(data)) => {
-                        match Self::stats_for_subrange(data, &orig_sub, self.rg_rows) {
-                            Some(st) if st.is_exact_constant() => {
-                                if let Some(val) = st.min
-                                    && let Some(sum_scalar) = multiply_constant_sum(&val, zone_rows)
-                                {
-                                    Summary::Scalar(sum_scalar)
-                                } else {
-                                    Summary::Fallback
-                                }
-                            }
-                            _ => Summary::Fallback,
-                        }
-                    }
-                    _ => Summary::Fallback,
-                };
-                summaries.push(summary);
+                let partial = col_data.as_ref().and_then(|data| {
+                    let st = Self::stats_for_subrange(data, &orig_sub, self.rg_rows)?;
+                    req.try_satisfy_from_zone_stats(Some(&st), zone_rows, None)
+                });
+                partials.push(partial);
             }
 
-            Ok(summaries)
+            Ok(partials)
         })
     }
-}
-
-fn exact_scalar_to_f64(s: &Scalar) -> Option<f64> {
-    let prim = s.as_primitive_opt()?;
-    match prim.pvalue()? {
-        PValue::F16(v) => {
-            let f = f64::from(v.to_f32());
-            (!f.is_nan()).then_some(f)
-        }
-        PValue::F32(v) => {
-            let f = f64::from(v);
-            (!f.is_nan()).then_some(f)
-        }
-        PValue::F64(v) => (!v.is_nan()).then_some(v),
-        PValue::I8(v) => Some(f64::from(v)),
-        PValue::I16(v) => Some(f64::from(v)),
-        PValue::I32(v) => Some(f64::from(v)),
-        PValue::U8(v) => Some(f64::from(v)),
-        PValue::U16(v) => Some(f64::from(v)),
-        PValue::U32(v) => Some(f64::from(v)),
-        PValue::I64(v) if v.unsigned_abs() <= (1_u64 << 53) => Some(v as f64),
-        PValue::U64(v) if v <= (1_u64 << 53) => Some(v as f64),
-        _ => None,
-    }
-}
-
-fn multiply_constant_sum(val: &Scalar, count: u64) -> Option<Scalar> {
-    let prim = val.as_primitive_opt()?;
-    let count_i128 = i128::from(count);
-    let v_i128 = match prim.pvalue()? {
-        PValue::I8(v) => i128::from(v),
-        PValue::I16(v) => i128::from(v),
-        PValue::I32(v) => i128::from(v),
-        PValue::I64(v) => i128::from(v),
-        PValue::U8(v) => i128::from(v),
-        PValue::U16(v) => i128::from(v),
-        PValue::U32(v) => i128::from(v),
-        PValue::U64(v) => i128::from(v),
-        PValue::F32(v) => {
-            let prod = f64::from(v) * (count as f64);
-            return prod.is_finite().then(|| Scalar::from(prod));
-        }
-        PValue::F64(v) => {
-            let prod = v * (count as f64);
-            return prod.is_finite().then(|| Scalar::from(prod));
-        }
-        _ => return None,
-    };
-    let prod = v_i128.checked_mul(count_i128)?;
-    let prod_i64 = i64::try_from(prod).ok()?;
-    Some(Scalar::from(prod_i64))
 }

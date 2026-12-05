@@ -319,7 +319,7 @@ fn materialize_passthrough_for_oracle(
     objects: &FxHashMap<String, ByteBuffer>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Vec<LsmRow>> {
-    let bp = Arc::new(Blueprint::compile(None, ColMask::all(), Vec::new()));
+    let bp = Arc::new(Blueprint::compile(None, ColMask::all()));
     let scan = Scan::open_with_scheduler(plan, bp, Arc::clone(scheduler), OrderMode::RowOrdered);
     let mut w = scan.worker();
     let mut all_rows = Vec::new();
@@ -402,7 +402,7 @@ fn measure_full_3file_scan_io(
     let (scheduler, obj_map, runs, _open_m) = open_vortex_runs_on_shared_scheduler(session, files)?;
     let mut total = PumpMetrics::default();
     for vr in runs {
-        let bp = Arc::new(Blueprint::compile(None, ColMask::all(), Vec::new()));
+        let bp = Arc::new(Blueprint::compile(None, ColMask::all()));
         let scan =
             Scan::open_with_scheduler(vr.plan, bp, Arc::clone(&scheduler), OrderMode::RowOrdered);
         let mut w = scan.worker();

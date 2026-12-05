@@ -1,8 +1,7 @@
 //! Minimal O(K) `ColMask` extraction for filter conjuncts, projections, and aggregates.
 
-use crate::plan::{ColMask, FieldId};
+use crate::plan::{AggRequest, ColMask, Emit, FieldId, FieldMask};
 
-use super::blueprint::AggKind;
 use super::conjunct::PredicateExpr;
 
 /// Minimal column masks extracted during Stage 1 compilation.
@@ -10,20 +9,22 @@ use super::conjunct::PredicateExpr;
 pub struct QueryMasks {
     pub filter_cols: Vec<ColMask>,
     pub project_cols: ColMask,
+    pub agg_cols: ColMask,
     pub total_cols: ColMask,
 }
 
 impl QueryMasks {
-    /// Computes `filter_cols[i]`, `project_cols`, and `total_cols` from `conjuncts`, `project_cols`, and `aggregates`.
+    /// Computes `filter_cols[i]`, `project_cols`, `agg_cols`, and `total_cols` from `conjuncts`
+    /// and a `ColMask` + `Emit`.
     #[must_use]
-    pub fn compute(
+    pub fn compute_for_emit(
         conjuncts: &[PredicateExpr],
         project_cols: ColMask,
-        aggregates: &[AggKind],
+        emit: &Emit,
     ) -> Self {
         let mut filter_cols = Vec::with_capacity(conjuncts.len());
         let mut all_ids = Vec::new();
-        let mut all_needed = project_cols.is_all();
+        let mut all_needed = false;
 
         for c in conjuncts {
             let mut ids = Vec::new();
@@ -37,24 +38,71 @@ impl QueryMasks {
             filter_cols.push(mask);
         }
 
-        if let Some(proj_slice) = project_cols.indices() {
-            all_ids.extend_from_slice(proj_slice);
-        } else if project_cols.field_masks().is_some()
-            && conjuncts.is_empty()
-            && aggregates.is_empty()
-        {
-            return Self {
-                filter_cols,
-                total_cols: project_cols.clone(),
-                project_cols,
-            };
-        } else if project_cols.field_masks().is_some() {
-            all_needed = true;
-        }
-
-        for agg in aggregates {
-            Self::collect_agg_cols(agg, &mut all_ids);
-        }
+        let (effective_project, agg_cols) = match emit {
+            Emit::Project(_) => {
+                if project_cols.is_all() {
+                    all_needed = true;
+                } else if let Some(proj_slice) = project_cols.indices() {
+                    all_ids.extend_from_slice(proj_slice);
+                } else if project_cols.field_masks().is_some() && conjuncts.is_empty() {
+                    let empty_agg = ColMask::from_indices(Vec::new());
+                    return Self {
+                        filter_cols,
+                        total_cols: project_cols.clone(),
+                        project_cols,
+                        agg_cols: empty_agg,
+                    };
+                } else if project_cols.field_masks().is_some() {
+                    all_needed = true;
+                }
+                (project_cols, ColMask::from_indices(Vec::new()))
+            }
+            Emit::Aggregate(requests) => {
+                let mut agg_masks: Vec<FieldMask> = Vec::new();
+                let mut top_ids: Vec<FieldId> = Vec::new();
+                let mut all_have_top_id = true;
+                for req in requests {
+                    for fm in req.referenced_field_masks() {
+                        if fm.matches_all() {
+                            agg_masks.clear();
+                            agg_masks.push(FieldMask::All);
+                            all_needed = true;
+                            all_have_top_id = false;
+                            break;
+                        }
+                        if !agg_masks.contains(&fm) {
+                            agg_masks.push(fm);
+                        }
+                    }
+                    if !req.is_row_count() {
+                        if let Some(fid) = req.top_field_id() {
+                            top_ids.push(fid);
+                        } else {
+                            all_have_top_id = false;
+                        }
+                    }
+                }
+                if all_have_top_id {
+                    all_ids.extend_from_slice(&top_ids);
+                } else if !agg_masks.is_empty() && conjuncts.is_empty() {
+                    let agg_col_mask = ColMask::from_masks(agg_masks);
+                    return Self {
+                        filter_cols,
+                        project_cols: ColMask::from_indices(Vec::new()),
+                        total_cols: agg_col_mask.clone(),
+                        agg_cols: agg_col_mask,
+                    };
+                } else if !agg_masks.is_empty() {
+                    all_needed = true;
+                }
+                let agg_col_mask = if agg_masks.is_empty() {
+                    ColMask::from_indices(Vec::new())
+                } else {
+                    ColMask::from_masks(agg_masks)
+                };
+                (ColMask::from_indices(Vec::new()), agg_col_mask)
+            }
+        };
 
         let total_cols = if all_needed {
             ColMask::all()
@@ -64,42 +112,41 @@ impl QueryMasks {
 
         Self {
             filter_cols,
-            project_cols,
+            project_cols: effective_project,
+            agg_cols,
             total_cols,
         }
     }
 
-    /// Returns `project_cols` unioned with all columns referenced by `aggregates`.
+    /// Computes `QueryMasks` for a projection query (`Emit::Project`).
     #[must_use]
-    pub fn project_and_agg_cols(&self, aggregates: &[AggKind]) -> ColMask {
-        if aggregates.is_empty() || self.project_cols.is_all() {
-            return self.project_cols.clone();
-        }
-        let mut ids = self
-            .project_cols
-            .indices()
-            .map_or_else(Vec::new, <[FieldId]>::to_vec);
-        for agg in aggregates {
-            Self::collect_agg_cols(agg, &mut ids);
-        }
-        ColMask::from_indices(ids)
+    pub fn compute(conjuncts: &[PredicateExpr], project_cols: ColMask) -> Self {
+        let emit = match project_cols.field_masks() {
+            Some(fms) => Emit::Project(fms.to_vec()),
+            None => Emit::Project(vec![FieldMask::All]),
+        };
+        Self::compute_for_emit(conjuncts, project_cols, &emit)
     }
 
-    fn collect_agg_cols(agg: &AggKind, out: &mut Vec<FieldId>) {
-        match agg {
-            AggKind::CountStar => {}
-            AggKind::Sum { col, .. }
-            | AggKind::Min { col, .. }
-            | AggKind::Max { col, .. }
-            | AggKind::First { col }
-            | AggKind::Last { col }
-            | AggKind::Custom { col, .. } => out.push(*col),
-            AggKind::GroupBy { key_cols, aggs } => {
-                out.extend_from_slice(key_cols);
-                for inner in aggs {
-                    Self::collect_agg_cols(inner, out);
-                }
-            }
+    /// Returns the column selector required on surviving rows (`project_cols` for `Emit::Project`,
+    /// `agg_cols` for `Emit::Aggregate`).
+    #[inline]
+    #[must_use]
+    pub const fn decode_cols<'a>(&'a self, is_aggregate: bool) -> &'a ColMask {
+        if is_aggregate {
+            &self.agg_cols
+        } else {
+            &self.project_cols
+        }
+    }
+
+    /// Backwards-compatible helper returning the active post-filter decode columns.
+    #[must_use]
+    pub fn project_and_agg_cols(&self, aggregates: &[AggRequest]) -> ColMask {
+        if aggregates.is_empty() {
+            self.project_cols.clone()
+        } else {
+            self.agg_cols.clone()
         }
     }
 

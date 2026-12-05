@@ -1759,8 +1759,7 @@ async fn run_direct_segment_budget_suite(
                         ]),
                     )
                 };
-                let blueprint =
-                    Arc::new(Blueprint::compile(pred_opt.as_ref(), proj_cols, Vec::new()));
+                let blueprint = Arc::new(Blueprint::compile(pred_opt.as_ref(), proj_cols));
                 let open_cols = blueprint.masks.total_cols.clone();
                 let filter_mask = {
                     let mut all = Vec::new();

@@ -24,10 +24,14 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use crate::metadata::pq_err;
 use crate::{ParquetIoPump, ParquetPlanBuilder, ParquetSession};
-use scandal::compile::{AggFloatOrder, AggKind, Blueprint, CompareMode, CompareOp, PredicateExpr};
+use scandal::compile::{Blueprint, CompareMode, CompareOp, PredicateExpr};
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
+use scandal::plan::{AggRequest, AggregateFnVTableExt, NumericalAggregateOpts};
 use scandal::plan::{ColMask, FieldId, Plan, RowSet};
 use scandal::scan::{OrderMode, Progress, Scan};
+use vortex_array::aggregate_fn::fns::max::Max;
+use vortex_array::aggregate_fn::fns::min::Min;
+use vortex_array::dtype::{DType, Nullability, PType};
 
 fn parse_meta_with_index(
     file_bytes: &Bytes,
@@ -89,7 +93,7 @@ fn scan_parquet_bytes(
             }
         }
     }
-    let aggs = worker.agg_state().clone().finish();
+    let aggs = worker.finish_aggregates()?;
     Ok((batches, aggs, gets))
 }
 
@@ -196,7 +200,7 @@ fn differential_2level_nested_lists_nulls_empty_v1_and_v2_and_nullable_fsl() -> 
             let oracle = arrow_select::concat::concat_batches(&schema, &oracle_batches)
                 .map_err(|e| vortex_err!("{e}"))?;
 
-            let bp = Arc::new(Blueprint::compile(None, ColMask::all(), Vec::new()));
+            let bp = Arc::new(Blueprint::compile(None, ColMask::all()));
             let (vx_batches, _, _) = scan_parquet_bytes(&file_bytes, with_page_index, bp)?;
             let session = ParquetSession::new();
             let mut ctx = session.create_execution_ctx();
@@ -284,7 +288,7 @@ fn s3_parquet_16_level_nullable_structs_with_required_leaf_and_fast_1level_list(
     writer.close().map_err(pq_err)?;
     let file_bytes = Bytes::from(raw);
 
-    let bp = Arc::new(Blueprint::compile(None, ColMask::all(), Vec::new()));
+    let bp = Arc::new(Blueprint::compile(None, ColMask::all()));
     let (vx_batches, _, _) = scan_parquet_bytes(&file_bytes, true, bp)?;
     let session = ParquetSession::new();
     let mut ctx = session.create_execution_ctx();
@@ -344,19 +348,33 @@ fn zero_io_parquet_footer_pushdown_count_min_max() -> VortexResult<()> {
     writer.close().map_err(pq_err)?;
     let file_bytes = Bytes::from(raw);
 
-    let bp = Arc::new(Blueprint::compile(
+    let root_dt = DType::struct_(
+        [
+            (
+                "l_shipdate",
+                DType::Primitive(PType::I32, Nullability::NonNullable),
+            ),
+            (
+                "l_payload",
+                DType::Primitive(PType::I64, Nullability::NonNullable),
+            ),
+        ],
+        Nullability::NonNullable,
+    );
+    let bp = Arc::new(Blueprint::compile_aggregates(
         None,
-        ColMask::from_indices(Vec::new()),
         vec![
-            AggKind::CountStar,
-            AggKind::Min {
-                col: FieldId(0),
-                order: AggFloatOrder::TotalOrderNaNHigh,
-            },
-            AggKind::Max {
-                col: FieldId(0),
-                order: AggFloatOrder::TotalOrderNaNHigh,
-            },
+            AggRequest::row_count(),
+            AggRequest::top_field(
+                &root_dt,
+                FieldId(0),
+                Min.bind(NumericalAggregateOpts::default()),
+            )?,
+            AggRequest::top_field(
+                &root_dt,
+                FieldId(0),
+                Max.bind(NumericalAggregateOpts::default()),
+            )?,
         ],
     ));
     let (batches, aggs, leaf_gets) = scan_parquet_bytes(&file_bytes, false, bp)?;
@@ -372,8 +390,8 @@ fn zero_io_parquet_footer_pushdown_count_min_max() -> VortexResult<()> {
         aggs,
         vec![
             Scalar::from(500_u64),
-            Scalar::from(8_000.0_f64),
-            Scalar::from(8_499.0_f64),
+            Scalar::from(Some(8_000_i32)),
+            Scalar::from(Some(8_499_i32)),
         ]
     );
     Ok(())
@@ -569,7 +587,7 @@ fn differential_map_and_fixed_size_binary_flat_and_nested_vs_oracle() -> VortexR
 
             // 1. Verify `ParquetSession::new()` preserves `arrow.uuid` (`vortex.uuid`) on col 4!
             {
-                let bp = Arc::new(Blueprint::compile(None, ColMask::all(), Vec::new()));
+                let bp = Arc::new(Blueprint::compile(None, ColMask::all()));
                 let (vx_batches, _, _) = scan_parquet_bytes(&file_bytes, true, bp)?;
                 let pq_session = ParquetSession::new();
                 let mut ctx = pq_session.create_execution_ctx();
@@ -667,11 +685,7 @@ fn differential_map_and_fixed_size_binary_flat_and_nested_vs_oracle() -> VortexR
                         .with_file_len(file_len)
                         .with_target_morsel_rows(Some(64))
                         .build(meta)?;
-                    let bp = Arc::new(Blueprint::compile(
-                        pred.as_ref(),
-                        ColMask::all(),
-                        Vec::new(),
-                    ));
+                    let bp = Arc::new(Blueprint::compile(pred.as_ref(), ColMask::all()));
                     let scan = Scan::open_with_scheduler(
                         plan,
                         bp,

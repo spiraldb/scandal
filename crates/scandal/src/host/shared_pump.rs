@@ -20,9 +20,9 @@ use parking_lot::Mutex;
 use tokio::sync::Notify;
 
 use crate::io::{IoScheduler, PhysicalRead};
-#[cfg(feature = "arrow")]
-use crate::scan::Scan;
+use crate::scan::{Progress, Scan, ScanAggState};
 use crate::sync::Waiter;
+use vortex_error::VortexResult;
 
 use super::io_driver::HostIoDriver;
 
@@ -264,7 +264,6 @@ impl SharedIoPump {
     }
 
     /// Acquires an RAII [`PartitionLease`] for one sibling partition stream.
-    #[cfg(feature = "arrow")]
     #[must_use]
     pub(crate) fn acquire_lease(self: &Arc<Self>, scan: Arc<Scan>) -> PartitionLease {
         self.active_partitions.fetch_add(1, Ordering::AcqRel);
@@ -274,6 +273,46 @@ impl SharedIoPump {
             completed_cleanly: false,
             released: false,
         }
+    }
+
+    /// Drives one `Worker` over `scan` (`Emit::Aggregate`) to completion on this shared pump,
+    /// returning its accumulated [`ScanAggState`] with zero Arrow `RecordBatch` materialization.
+    pub async fn drive_aggregate(self: &Arc<Self>, scan: Arc<Scan>) -> VortexResult<ScanAggState> {
+        let mut lease = self.acquire_lease(Arc::clone(&scan));
+        let mut worker = Some(scan.worker());
+        let started_at = Instant::now();
+        poll_fn(|cx| {
+            loop {
+                let Some(ref mut w) = worker else {
+                    return Poll::Ready(Ok(ScanAggState::default()));
+                };
+                let now_ns = u64::try_from(started_at.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                match w.step(now_ns) {
+                    Ok(Progress::Batch(_) | Progress::Yield) => continue,
+                    Ok(Progress::Blocked(waiter)) => {
+                        self.kick();
+                        if waiter.register(cx.waker().clone()) {
+                            continue;
+                        }
+                        return Poll::Pending;
+                    }
+                    Ok(Progress::Done) => {
+                        let out = w.take_agg_state();
+                        worker = None;
+                        lease.mark_completed_cleanly();
+                        lease.release();
+                        return Poll::Ready(Ok(out));
+                    }
+                    Err(e) => {
+                        worker = None;
+                        scan.cancel();
+                        lease.release();
+                        return Poll::Ready(Err(e));
+                    }
+                }
+            }
+        })
+        .await
     }
 
     /// Notifies the pump that new formable demand is queued in `IoScheduler` (or drives inline
@@ -390,7 +429,6 @@ impl SharedIoPump {
 
     /// Stops the current background pump generation **without blocking** (safe inside `Stream::poll_next`),
     /// allowing future staggered partitions (`execute(p)`) to restart a fresh generation cleanly!
-    #[cfg(feature = "arrow")]
     pub(crate) fn stop_background_nonblocking(&self) {
         let mut guard = self.bg.lock();
         self.has_active_bg.store(false, Ordering::Release);
@@ -567,7 +605,6 @@ async fn run_pump_loop(
 ///   **non-blockingly** (never blocking `Stream::poll_next` AND allowing staggered subsequent
 ///   `execute(p)` partitions to restart the pump cleanly!). If that partition had not finished
 ///   cleanly (e.g. `LIMIT` early-drop of the last active partition), marks `Scan::cancel()`.
-#[cfg(feature = "arrow")]
 pub(crate) struct PartitionLease {
     pump: Arc<SharedIoPump>,
     scan: Arc<Scan>,
@@ -575,7 +612,6 @@ pub(crate) struct PartitionLease {
     released: bool,
 }
 
-#[cfg(feature = "arrow")]
 impl PartitionLease {
     pub(crate) fn mark_completed_cleanly(&mut self) {
         self.completed_cleanly = true;
@@ -596,7 +632,6 @@ impl PartitionLease {
     }
 }
 
-#[cfg(feature = "arrow")]
 impl Drop for PartitionLease {
     fn drop(&mut self) {
         self.release();

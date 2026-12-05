@@ -558,7 +558,6 @@ mod tests {
         let bp = Arc::new(Blueprint::compile(
             None,
             ColMask::from_indices(vec![FieldId(0)]),
-            Vec::new(),
         ));
         let scan =
             Scan::open_with_scheduler(root, bp, Arc::clone(&scheduler), OrderMode::RowOrdered);
@@ -940,7 +939,6 @@ mod tests {
         let bp = Arc::new(Blueprint::compile(
             None,
             ColMask::from_indices(vec![FieldId(0)]),
-            Vec::new(),
         ));
         let scan =
             Scan::open_with_scheduler(root, bp, Arc::clone(&scheduler), OrderMode::RowOrdered);
@@ -1019,7 +1017,6 @@ mod tests {
         let bp_a = Arc::new(Blueprint::compile(
             None,
             ColMask::from_indices(vec![FieldId(0)]),
-            Vec::new(),
         ));
         let scan_a = Scan::open_with_scheduler(root_a, bp_a, scheduler_a, OrderMode::RowOrdered);
         let out_a = drive_scan(&scan_a, &read_at_driver, 2)?;
@@ -1101,7 +1098,6 @@ mod tests {
         let bp_b = Arc::new(Blueprint::compile(
             None,
             ColMask::from_indices(vec![FieldId(0)]),
-            Vec::new(),
         ));
         let scan_b = Scan::open_with_scheduler(root_b, bp_b, scheduler_b, OrderMode::RowOrdered);
         let out_b = drive_scan(&scan_b, &seg_driver, 2)?;

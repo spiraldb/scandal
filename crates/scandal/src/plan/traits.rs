@@ -7,11 +7,26 @@ use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use vortex_array::ArrayRef;
+use vortex_array::aggregate_fn::fns::count::Count;
+use vortex_array::aggregate_fn::fns::max::Max;
+use vortex_array::aggregate_fn::fns::min::Min;
+use vortex_array::aggregate_fn::fns::nan_count::NanCount;
+use vortex_array::aggregate_fn::fns::null_count::NullCount;
+use vortex_array::aggregate_fn::fns::sum::Sum;
+use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
+pub use vortex_array::aggregate_fn::{
+    Accumulator, AccumulatorRef, AggregateArgs, AggregateDTypes, AggregateFn, AggregateFnId,
+    AggregateFnRef, AggregateFnSatisfaction, AggregateFnVTable, AggregateFnVTableExt,
+    DynAccumulator, EmptyOptions as AggregateEmptyOptions, NumericalAggregateOpts,
+};
 use vortex_array::buffer::BufferHandle;
-use vortex_array::dtype::{DType, FieldNames, StructFields};
+use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
 pub use vortex_array::dtype::{Field, FieldMask, FieldName, FieldPath, FieldPathSet};
-use vortex_array::scalar::Scalar;
-use vortex_error::VortexResult;
+pub use vortex_array::expr::BoundExpression;
+use vortex_array::scalar::{PValue, Scalar};
+use vortex_array::scalar_fn::ScalarFnVTableExt;
+use vortex_array::scalar_fn::builtin::get_item::GetItem;
+use vortex_error::{VortexResult, vortex_bail};
 
 pub use crate::io::IoRequest;
 use crate::io::{IoScheduler, IoScope, IoSession, ReadTarget};
@@ -281,13 +296,23 @@ impl ColMask {
         }
     }
 
-    /// Returns `true` if the given top-level field is included in this mask.
+    /// Returns `true` if the given top-level field may be referenced by this mask.
     #[must_use]
     pub fn contains(&self, id: FieldId) -> bool {
         match &self.0 {
             ColMaskInner::All => true,
             ColMaskInner::Indices(ids) => ids.binary_search(&id).is_ok(),
-            ColMaskInner::Masks(_) => false,
+            ColMaskInner::Masks(masks) => !masks.is_empty(),
+        }
+    }
+
+    /// Returns `true` if no columns/paths are selected.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        match &self.0 {
+            ColMaskInner::All => false,
+            ColMaskInner::Indices(ids) => ids.is_empty(),
+            ColMaskInner::Masks(masks) => masks.is_empty(),
         }
     }
 }
@@ -569,34 +594,411 @@ pub struct StatExpr {
     pub op: StatOp,
 }
 
-/// Aggregate operation for `AggSpec`.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum AggOp {
-    Count,
-    Sum,
-    Min,
-    Max,
+/// Open Vortex v3 aggregate request evaluated by `Scan`, `LazyNode::summarize`, and `ZoneSource::eval_aggregate`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AggRequest {
+    /// `None` for row-count (`COUNT(*)` — 0-I/O fast path);
+    /// `Some(BoundExpression)` for column or arbitrary scalar-expression aggregates (e.g. `a * (1 - b)`).
+    pub input: Option<BoundExpression>,
+    /// Any Vortex built-in or host custom `AggregateFnVTable`.
+    pub func: AggregateFnRef,
 }
 
-/// Aggregate specification evaluated against a `ZoneSource`.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct AggSpec {
-    pub column: Option<FieldId>,
-    pub op: AggOp,
+impl AggRequest {
+    /// Constructs a 0-I/O `COUNT(*)` row-count aggregate request.
+    #[must_use]
+    pub fn row_count() -> Self {
+        Self {
+            input: None,
+            func: Count.bind(NumericalAggregateOpts::default()),
+        }
+    }
+
+    /// Constructs an aggregate over a bound `GetItem` chain `path` rooted at `root_dtype`.
+    pub fn column(
+        root_dtype: &DType,
+        path: &FieldPath,
+        func: AggregateFnRef,
+    ) -> VortexResult<Self> {
+        let mut expr = BoundExpression::new_root(root_dtype.clone());
+        for part in path.parts() {
+            let Field::Name(name) = part else {
+                vortex_bail!("AggRequest::column expects struct field names, got {path}");
+            };
+            expr = BoundExpression::try_new(GetItem.bind(name.clone()), [expr])?;
+        }
+        Ok(Self {
+            input: Some(expr),
+            func,
+        })
+    }
+
+    /// Constructs an aggregate over top-level `field_id` of `root_dtype` (supporting both `DType::Struct`
+    /// and single-column non-struct roots when `field_id == FieldId(0)`).
+    pub fn top_field(
+        root_dtype: &DType,
+        field_id: FieldId,
+        func: AggregateFnRef,
+    ) -> VortexResult<Self> {
+        match root_dtype {
+            DType::Struct(sf, _) => {
+                let Some(name) = sf.field_name(field_id.0) else {
+                    vortex_bail!(
+                        "FieldId({}) out of bounds for struct with {} fields",
+                        field_id.0,
+                        sf.nfields()
+                    );
+                };
+                Self::column(root_dtype, &FieldPath::from_name(name.clone()), func)
+            }
+            other if field_id.0 == 0 => Ok(Self::root(other.clone(), func)),
+            other => vortex_bail!(
+                "FieldId({}) invalid for non-struct root dtype {other}",
+                field_id.0
+            ),
+        }
+    }
+
+    /// Constructs an aggregate directly over a single-column root `col_dtype`.
+    #[must_use]
+    pub fn root(col_dtype: DType, func: AggregateFnRef) -> Self {
+        Self {
+            input: Some(BoundExpression::new_root(col_dtype)),
+            func,
+        }
+    }
+
+    /// Constructs an aggregate over an arbitrary pre-bound scalar expression (e.g. `a * (1 - b)`).
+    #[must_use]
+    pub const fn expr(input: BoundExpression, func: AggregateFnRef) -> Self {
+        Self {
+            input: Some(input),
+            func,
+        }
+    }
+
+    /// Returns `true` iff this request is `COUNT(*)` (`self.input.is_none()`).
+    #[inline]
+    #[must_use]
+    pub const fn is_row_count(&self) -> bool {
+        self.input.is_none()
+    }
+
+    /// Input element `DType` fed into `self.func` (`DType::Null` for `COUNT(*)`).
+    #[must_use]
+    pub fn input_dtype(&self) -> DType {
+        self.input
+            .as_ref()
+            .map_or(DType::Null, |e| e.dtype().clone())
+    }
+
+    /// Output scalar `DType` produced by finalizing this aggregate.
+    #[must_use]
+    pub fn return_dtype(&self) -> Option<DType> {
+        if self.input.is_none() {
+            Some(DType::Primitive(PType::U64, Nullability::NonNullable))
+        } else {
+            self.func.return_dtype(self.input.as_ref()?.dtype())
+        }
+    }
+
+    /// Extracts `Some(FieldPath)` iff `self.input` is a pure `GetItem` chain from `BoundExpression::Root`
+    /// (`FieldPath::root()` when `self.input` is `BoundExpression::Root`), or `None` for `COUNT(*)` and
+    /// compound scalar expressions.
+    #[must_use]
+    pub fn pure_field_path(&self) -> Option<FieldPath> {
+        let mut cur = self.input.as_ref()?;
+        let mut parts_rev = Vec::new();
+        loop {
+            if cur.is_root() {
+                parts_rev.reverse();
+                return Some(FieldPath::from(parts_rev));
+            }
+            if let Some(name) = cur.as_opt::<GetItem>()
+                && cur.children().len() == 1
+            {
+                parts_rev.push(Field::Name(name.clone()));
+                cur = cur.child(0);
+            } else {
+                return None;
+            }
+        }
+    }
+
+    /// Extracts the top-level `FieldId` when `self.input` is a pure column reference (`FieldId(idx)` on
+    /// `DType::Struct`, or `FieldId(0)` on a non-struct single-column root).
+    #[must_use]
+    pub fn top_field_id(&self) -> Option<FieldId> {
+        let fp = self.pure_field_path()?;
+        let mut root = self.input.as_ref()?;
+        while !root.is_root() {
+            root = root.children().first()?;
+        }
+        match fp.parts() {
+            [] => Some(FieldId(0)),
+            [Field::Name(name), ..] => root.dtype().as_struct_fields_opt()?.find(name).map(FieldId),
+            _ => None,
+        }
+    }
+
+    /// Extracts minimal [`FieldMask`]s required to evaluate `self.input` on fallback morsels
+    /// (empty for `COUNT(*)`, exact maximal `GetItem` paths for column/expression aggregates).
+    #[must_use]
+    pub fn referenced_field_masks(&self) -> Vec<FieldMask> {
+        let Some(ref expr) = self.input else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        collect_bound_expr_masks(expr, &mut out);
+        out
+    }
+
+    /// Synthesizes an exact `partial_dtype` `Scalar` from `(stats, zone_rows, col_dtype)` for built-in
+    /// Vortex aggregate functions (`Count`, `NullCount`, `NanCount`, `Min`, `Max`, `Sum`, `SumV2`)
+    /// when zone statistics are provably exact (`R8`), returning `None` whenever leaf decode is required.
+    #[must_use]
+    pub fn try_satisfy_from_zone_stats(
+        &self,
+        stats: Option<&crate::compile::ZoneStats>,
+        zone_rows: u64,
+        col_dtype: Option<&DType>,
+    ) -> Option<Scalar> {
+        if self.input.is_none() {
+            return self
+                .func
+                .is::<Count>()
+                .then(|| Scalar::primitive(zone_rows, Nullability::NonNullable));
+        }
+        let _ = self.pure_field_path()?;
+        let st = stats?;
+        let dt = col_dtype.or_else(|| self.input.as_ref().map(BoundExpression::dtype))?;
+
+        if let Some(opts) = self.func.as_opt::<Count>() {
+            let nc = st.null_count?;
+            if nc > zone_rows {
+                return None;
+            }
+            if dt.is_float() && opts.skip_nans {
+                let nans = st.nan_count?;
+                return Some(Scalar::primitive(
+                    zone_rows.saturating_sub(nc).saturating_sub(nans),
+                    Nullability::NonNullable,
+                ));
+            }
+            return Some(Scalar::primitive(
+                zone_rows.saturating_sub(nc),
+                Nullability::NonNullable,
+            ));
+        }
+
+        if self.func.is::<NullCount>() {
+            return st
+                .null_count
+                .filter(|&nc| nc <= zone_rows)
+                .map(|nc| Scalar::primitive(nc, Nullability::NonNullable));
+        }
+
+        if self.func.is::<NanCount>() {
+            return st
+                .nan_count
+                .filter(|&nc| nc <= zone_rows)
+                .map(|nc| Scalar::primitive(nc, Nullability::NonNullable));
+        }
+
+        if let Some(opts) = self.func.as_opt::<Min>() {
+            return satisfy_extremum_from_zone_stats(st, zone_rows, dt, opts.skip_nans, false);
+        }
+
+        if let Some(opts) = self.func.as_opt::<Max>() {
+            return satisfy_extremum_from_zone_stats(st, zone_rows, dt, opts.skip_nans, true);
+        }
+
+        let is_sum_v2 = self.func.is::<SumV2>();
+        if let Some(opts) = self
+            .func
+            .as_opt::<Sum>()
+            .or_else(|| self.func.as_opt::<SumV2>())
+        {
+            let ret_dt = self.func.return_dtype(dt)?;
+            if st.null_count == Some(zone_rows) {
+                let zero = Scalar::zero_value(&ret_dt.as_nonnullable());
+                return if is_sum_v2 {
+                    SumV2::partial_from_sum(zero, true).ok()
+                } else {
+                    Some(zero.into_nullable())
+                };
+            }
+            if !opts.skip_nans && dt.is_float() && st.nan_count.is_some_and(|n| n > 0) {
+                let nan_s = Scalar::primitive(f64::NAN, Nullability::Nullable);
+                return if is_sum_v2 {
+                    SumV2::partial_from_sum(nan_s, false).ok()
+                } else {
+                    Some(nan_s)
+                };
+            }
+            if st.is_exact_constant() {
+                let val = st.min.as_ref()?;
+                let prod = multiply_constant_sum_scalar(val, zone_rows, &ret_dt)?;
+                return if is_sum_v2 {
+                    SumV2::partial_from_sum(prod, zone_rows == 0).ok()
+                } else {
+                    Some(prod)
+                };
+            }
+        }
+
+        None
+    }
 }
 
-/// Summary query passed to `LazyNode::summarize`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct SummaryQuery {
-    _private: (),
+fn collect_bound_expr_masks(node: &BoundExpression, out: &mut Vec<FieldMask>) {
+    let mut cur = node;
+    let mut parts_rev = Vec::new();
+    while let Some(name) = cur.as_opt::<GetItem>()
+        && cur.children().len() == 1
+    {
+        parts_rev.push(Field::Name(name.clone()));
+        cur = cur.child(0);
+    }
+    if cur.is_root() {
+        if parts_rev.is_empty() {
+            if !out.contains(&FieldMask::All) {
+                out.clear();
+                out.push(FieldMask::All);
+            }
+        } else if !out.contains(&FieldMask::All) {
+            parts_rev.reverse();
+            let mask = FieldMask::Exact(FieldPath::from(parts_rev));
+            if !out.contains(&mask) {
+                out.push(mask);
+            }
+        }
+        return;
+    }
+    for child in node.children() {
+        collect_bound_expr_masks(child, out);
+    }
 }
 
-/// Summary result returned by `LazyNode::summarize` or `ZoneSource::eval_aggregate`.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Summary {
-    Fallback,
-    ExactCount(u64),
-    Scalar(Scalar),
+fn satisfy_extremum_from_zone_stats(
+    st: &crate::compile::ZoneStats,
+    zone_rows: u64,
+    dt: &DType,
+    skip_nans: bool,
+    is_max: bool,
+) -> Option<Scalar> {
+    let nullable_dt = dt.as_nullable();
+    if st.null_count == Some(zone_rows) {
+        return Some(Scalar::null(nullable_dt));
+    }
+    if dt.is_float() {
+        if !skip_nans {
+            if st.nan_count.is_some_and(|n| n > 0) {
+                return match dt {
+                    DType::Primitive(PType::F32, _) => {
+                        Some(Scalar::primitive(f32::NAN, Nullability::Nullable))
+                    }
+                    DType::Primitive(PType::F64, _) => {
+                        Some(Scalar::primitive(f64::NAN, Nullability::Nullable))
+                    }
+                    _ => None,
+                };
+            }
+            if st.nan_count != Some(0) {
+                return None;
+            }
+        } else if st
+            .null_count
+            .zip(st.nan_count)
+            .is_some_and(|(nc, nans)| nc.saturating_add(nans) == zone_rows)
+        {
+            return Some(Scalar::null(nullable_dt));
+        }
+    }
+    if !st.is_exact {
+        return None;
+    }
+    let bound = if is_max {
+        st.max.as_ref()?
+    } else {
+        st.min.as_ref()?
+    };
+    let nullable_bound = bound.clone().into_nullable();
+    if nullable_bound.dtype() == &nullable_dt {
+        Some(nullable_bound)
+    } else {
+        nullable_bound.cast(&nullable_dt).ok()
+    }
+}
+
+fn multiply_constant_sum_scalar(val: &Scalar, count: u64, return_dtype: &DType) -> Option<Scalar> {
+    if count == 0 {
+        return Some(Scalar::zero_value(&return_dtype.as_nonnullable()).into_nullable());
+    }
+    if let Some(b) = val.as_bool_opt() {
+        let v = if b.value()? { count } else { 0 };
+        return Some(Scalar::primitive(v, Nullability::Nullable));
+    }
+    let prim = val.as_primitive_opt()?;
+    let pv = prim.pvalue()?;
+    match return_dtype {
+        DType::Primitive(PType::I64, _) => {
+            let vi: i128 = match pv {
+                PValue::I8(v) => i128::from(v),
+                PValue::I16(v) => i128::from(v),
+                PValue::I32(v) => i128::from(v),
+                PValue::I64(v) => i128::from(v),
+                _ => return None,
+            };
+            let prod = vi.checked_mul(i128::from(count));
+            match prod.and_then(|p| i64::try_from(p).ok()) {
+                Some(sum64) => Some(Scalar::primitive(sum64, Nullability::Nullable)),
+                None => Some(Scalar::null(return_dtype.as_nullable())),
+            }
+        }
+        DType::Primitive(PType::U64, _) => {
+            let vu: u128 = match pv {
+                PValue::U8(v) => u128::from(v),
+                PValue::U16(v) => u128::from(v),
+                PValue::U32(v) => u128::from(v),
+                PValue::U64(v) => u128::from(v),
+                _ => return None,
+            };
+            let prod = vu.checked_mul(u128::from(count));
+            match prod.and_then(|p| u64::try_from(p).ok()) {
+                Some(sum64) => Some(Scalar::primitive(sum64, Nullability::Nullable)),
+                None => Some(Scalar::null(return_dtype.as_nullable())),
+            }
+        }
+        DType::Primitive(PType::F64, _) => {
+            #[allow(clippy::cast_precision_loss)]
+            let vf = match pv {
+                PValue::F16(v) => f64::from(v.to_f32()),
+                PValue::F32(v) => f64::from(v),
+                PValue::F64(v) => v,
+                _ => return None,
+            };
+            #[allow(clippy::cast_precision_loss)]
+            let prod = vf * (count as f64);
+            Some(Scalar::primitive(prod, Nullability::Nullable))
+        }
+        _ => None,
+    }
+}
+
+/// Mutually exclusive output mode of a [`crate::scan::Scan`] (`Emit::Project` batches vs `Emit::Aggregate` scalars).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Emit {
+    /// Emit projected row batches matching `Vec<FieldMask>` (upgraded to `BoundExpression` in Slice 4).
+    Project(Vec<FieldMask>),
+    /// Reduce surviving rows into open Vortex [`AggregateFnRef`] accumulators (with 0-I/O zone folding).
+    Aggregate(Vec<AggRequest>),
+}
+
+impl Default for Emit {
+    fn default() -> Self {
+        Self::Project(vec![FieldMask::All])
+    }
 }
 
 // --- The ONLY 6 traits in the entire engine (strictly at format/storage plug-in seams) ---
@@ -628,8 +1030,8 @@ pub trait LeafNode: Send + Sync + fmt::Debug + 'static {
 pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
     fn row_count(&self) -> u64;
     fn dtype(&self) -> &DType;
-    fn summarize(&self, _query: &SummaryQuery) -> Summary {
-        Summary::Fallback
+    fn summarize(&self, _req: &AggRequest) -> Option<Scalar> {
+        None
     }
     fn expand(
         &self,
@@ -673,10 +1075,10 @@ pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
     ) -> BoxFuture<'_, VortexResult<ZoneMask>>;
     fn eval_aggregate(
         &self,
-        agg: &AggSpec,
+        req: &AggRequest,
         live_zones: &ZoneMask,
         io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Vec<Summary>>>;
+    ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>>;
 }
 
 pub trait FieldTable: Send + Sync + fmt::Debug + 'static {

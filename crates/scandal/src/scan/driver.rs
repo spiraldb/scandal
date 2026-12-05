@@ -13,7 +13,7 @@ use crate::host::telemetry::SharedScanTelemetry;
 use crate::io::{IoLimits, IoScheduler};
 use crate::kernel::DynamicFilter;
 use crate::morsel::{CanonicalSlots, ConjunctEwmaTable};
-use crate::plan::Plan;
+use crate::plan::{Emit, Plan};
 use crate::split::Splitter;
 use crate::sync::{OrderBuffer, RowLimit, Waiter};
 
@@ -85,7 +85,7 @@ impl Scan {
                 plan: Arc::clone(&plan),
             });
         }
-        let order_buffer = if order_mode == OrderMode::RowOrdered {
+        let order_buffer = if order_mode == OrderMode::RowOrdered && !blueprint.is_aggregate() {
             Some(Arc::new(OrderBuffer::new(rows, None)))
         } else {
             None
@@ -131,6 +131,17 @@ impl Scan {
     #[must_use]
     pub fn with_runtime_filter(mut self, filter: Arc<RuntimeDynamicFilter>) -> Self {
         self.runtime_filter = filter;
+        self
+    }
+
+    /// Configures the mutually exclusive output mode (`Emit::Project` vs `Emit::Aggregate`) on this `Scan`.
+    #[must_use]
+    pub fn with_emit(mut self, emit: Emit) -> Self {
+        let is_agg = matches!(emit, Emit::Aggregate(_));
+        self.blueprint = Arc::new(self.blueprint.with_emit(emit));
+        if is_agg {
+            self.order_buffer = None;
+        }
         self
     }
 

@@ -37,8 +37,9 @@ use parquet::arrow::{ArrowWriter, ProjectionMask};
 use parquet::basic::Compression;
 use parquet::file::metadata::PageIndexPolicy;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
-use scandal::compile::{AggFloatOrder, AggKind, Blueprint, CompareMode, CompareOp, PredicateExpr};
+use scandal::compile::{Blueprint, CompareMode, CompareOp, PredicateExpr};
 use scandal::io::ReadBatchBuilder;
+use scandal::plan::{AggRequest, AggregateFnVTableExt, NumericalAggregateOpts};
 use scandal::{
     ByteRead, CoalesceConfig, ColMask, FieldId, IoCx, IoIntent, IoLimits, IoRequest, IoScheduler,
     ObjectIdentity, ObjectSpec, OrderMode, Plan, Priority, Progress, ReadResult, RowSet, Scan,
@@ -1277,70 +1278,69 @@ async fn measure_scandal_parquet_nvme(
 
 fn build_blueprint(cols: &[usize], mode: QueryMode) -> Arc<Blueprint> {
     let proj_mask = ColMask::from_indices(cols.iter().copied().map(FieldId).collect());
-    let (filter, aggs) = match mode {
-        QueryMode::Project => (None, Vec::new()),
-        QueryMode::LineitemFilter => (
-            Some(PredicateExpr::And(vec![
-                PredicateExpr::Compare {
-                    op: CompareOp::Gte,
-                    mode: CompareMode::TotalOrder,
-                    col: FieldId(0),
-                    lit: Scalar::from(10_400_i32),
-                },
-                PredicateExpr::Compare {
-                    op: CompareOp::Lt,
-                    mode: CompareMode::Float,
-                    col: FieldId(1),
-                    lit: Scalar::from(0.03_f64),
-                },
-            ])),
-            Vec::new(),
-        ),
-        QueryMode::LineitemZeroIoAgg { .. } => (
-            None,
-            vec![
-                AggKind::CountStar,
-                AggKind::Min {
-                    col: FieldId(0),
-                    order: AggFloatOrder::TotalOrderNaNHigh,
-                },
-                AggKind::Max {
-                    col: FieldId(0),
-                    order: AggFloatOrder::TotalOrderNaNHigh,
-                },
-            ],
-        ),
-        QueryMode::VectorTagLt { max_tag } => (
-            Some(PredicateExpr::Compare {
-                op: CompareOp::Lt,
+    if matches!(mode, QueryMode::LineitemZeroIoAgg { .. }) {
+        use vortex_array::aggregate_fn::fns::{max::Max, min::Min};
+        use vortex_array::dtype::PType;
+        let shipdate_dt = DType::Primitive(PType::I32, Nullability::NonNullable);
+        let lineitem_dt = DType::struct_([("l_shipdate", shipdate_dt)], Nullability::NonNullable);
+        let mut aggs = vec![AggRequest::row_count()];
+        if let Ok(r) = AggRequest::top_field(
+            &lineitem_dt,
+            FieldId(0),
+            Min.bind(NumericalAggregateOpts::default()),
+        ) {
+            aggs.push(r);
+        }
+        if let Ok(r) = AggRequest::top_field(
+            &lineitem_dt,
+            FieldId(0),
+            Max.bind(NumericalAggregateOpts::default()),
+        ) {
+            aggs.push(r);
+        }
+        return Arc::new(Blueprint::compile_aggregates(None, aggs));
+    }
+    let filter = match mode {
+        QueryMode::Project | QueryMode::LineitemZeroIoAgg { .. } => None,
+        QueryMode::LineitemFilter => Some(PredicateExpr::And(vec![
+            PredicateExpr::Compare {
+                op: CompareOp::Gte,
                 mode: CompareMode::TotalOrder,
+                col: FieldId(0),
+                lit: Scalar::from(10_400_i32),
+            },
+            PredicateExpr::Compare {
+                op: CompareOp::Lt,
+                mode: CompareMode::Float,
                 col: FieldId(1),
-                lit: Scalar::from(max_tag),
-            }),
-            Vec::new(),
-        ),
+                lit: Scalar::from(0.03_f64),
+            },
+        ])),
+        QueryMode::VectorTagLt { max_tag } => Some(PredicateExpr::Compare {
+            op: CompareOp::Lt,
+            mode: CompareMode::TotalOrder,
+            col: FieldId(1),
+            lit: Scalar::from(max_tag),
+        }),
         QueryMode::VariantTenantFilter {
             target_tenant,
             min_ts,
-        } => (
-            Some(PredicateExpr::And(vec![
-                PredicateExpr::Compare {
-                    op: CompareOp::Gte,
-                    mode: CompareMode::TotalOrder,
-                    col: FieldId(0),
-                    lit: Scalar::from(min_ts),
-                },
-                PredicateExpr::Compare {
-                    op: CompareOp::Eq,
-                    mode: CompareMode::TotalOrder,
-                    col: FieldId(1),
-                    lit: Scalar::from(target_tenant),
-                },
-            ])),
-            Vec::new(),
-        ),
+        } => Some(PredicateExpr::And(vec![
+            PredicateExpr::Compare {
+                op: CompareOp::Gte,
+                mode: CompareMode::TotalOrder,
+                col: FieldId(0),
+                lit: Scalar::from(min_ts),
+            },
+            PredicateExpr::Compare {
+                op: CompareOp::Eq,
+                mode: CompareMode::TotalOrder,
+                col: FieldId(1),
+                lit: Scalar::from(target_tenant),
+            },
+        ])),
     };
-    Arc::new(Blueprint::compile(filter.as_ref(), proj_mask, aggs))
+    Arc::new(Blueprint::compile(filter.as_ref(), proj_mask))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1451,10 +1451,10 @@ async fn run_single_scandal_parquet(
                 Progress::Done => break,
             }
         }
-        let scalars = w.agg_state().clone().finish();
+        let scalars = w.finish_aggregates()?;
         if scalars.first() != Some(&Scalar::from(expected_count))
-            || scalars.get(1) != Some(&Scalar::from(8_000.0_f64))
-            || scalars.get(2) != Some(&Scalar::from(10_505.0_f64))
+            || scalars.get(1) != Some(&Scalar::primitive(8_000_i32, Nullability::Nullable))
+            || scalars.get(2) != Some(&Scalar::primitive(10_505_i32, Nullability::Nullable))
         {
             return Err(format!("scandal-pq agg mismatch: {scalars:?}").into());
         }
@@ -2078,10 +2078,10 @@ async fn run_single_scandal_vortex(
                 Progress::Done => break,
             }
         }
-        let scalars = w.agg_state().clone().finish();
+        let scalars = w.finish_aggregates()?;
         if scalars.first() != Some(&Scalar::from(expected_count))
-            || scalars.get(1) != Some(&Scalar::from(8_000.0_f64))
-            || scalars.get(2) != Some(&Scalar::from(10_505.0_f64))
+            || scalars.get(1) != Some(&Scalar::primitive(8_000_i32, Nullability::Nullable))
+            || scalars.get(2) != Some(&Scalar::primitive(10_505_i32, Nullability::Nullable))
         {
             return Err(format!("scandal-vortex agg mismatch: {scalars:?}").into());
         }

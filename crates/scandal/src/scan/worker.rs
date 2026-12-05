@@ -1,10 +1,15 @@
 //! `Worker` and `WorkerStats` (tracked strictly via explicit `now_ns: u64`, zero syscalls).
 
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll, Waker};
 
 use rustc_hash::FxHashMap;
+use vortex_array::aggregate_fn::AggregateFnVTableExt;
+use vortex_array::aggregate_fn::NumericalAggregateOpts;
+use vortex_array::aggregate_fn::fns::max::Max;
+use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::chunked::ChunkedArrayExt;
 use vortex_array::arrays::dict::DictArraySlotsExt;
@@ -20,9 +25,7 @@ use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
-use crate::compile::{
-    AggKind, Blueprint, CompareMode, CompareOp, DictPushdownEligibility, PredicateExpr,
-};
+use crate::compile::{Blueprint, CompareMode, CompareOp, DictPushdownEligibility, PredicateExpr};
 use crate::host::telemetry::SharedScanTelemetry;
 use crate::host::{
     DynamicFilter as RuntimeDynamicFilter, DynamicFilterSnapshot, HostScanTelemetry,
@@ -33,8 +36,8 @@ use crate::io::{
 };
 use crate::morsel::{CanonicalSlots, ColumnCache, ConjunctEwmaTable};
 use crate::plan::{
-    AggOp, AggSpec, ColMask, EvalCx, Field, FieldId, FieldMask, FieldMaskOps, IoCx, Plan,
-    ReadBuffers, RowSet, SeekGranularity, StatExpr, StatOp, Summary,
+    AggRequest, ColMask, EvalCx, Field, FieldId, FieldMask, FieldMaskOps, IoCx, Plan, ReadBuffers,
+    RowSet, SeekGranularity, StatExpr, StatOp,
 };
 use crate::sync::{OrderBuffer, OrderedStep, RowLimit, SpanGuard};
 
@@ -251,7 +254,7 @@ impl Worker {
             stats: WorkerStats::default(),
             last_ns: None,
             last_returned_batch: false,
-            agg_state: crate::scan::ScanAggState::new(&blueprint.aggregates),
+            agg_state: crate::scan::ScanAggState::new(blueprint.aggregates()),
             exec_ctx: ExecutionCtx::new(session),
         }
     }
@@ -328,6 +331,21 @@ impl Worker {
         &self.agg_state
     }
 
+    /// Returns a mutable reference to the worker's accumulated pushdown aggregate state.
+    pub fn agg_state_mut(&mut self) -> &mut crate::scan::ScanAggState {
+        &mut self.agg_state
+    }
+
+    /// Takes ownership of the worker's accumulated pushdown aggregate state.
+    pub fn take_agg_state(&mut self) -> crate::scan::ScanAggState {
+        std::mem::take(&mut self.agg_state)
+    }
+
+    /// Finalizes and returns the worker's accumulated aggregate output scalars.
+    pub fn finish_aggregates(&mut self) -> VortexResult<Vec<Scalar>> {
+        self.agg_state.finish()
+    }
+
     /// Advances the worker by one step using explicit `now_ns: u64` (zero syscalls).
     pub fn step(&mut self, now_ns: u64) -> VortexResult<Progress> {
         let res = self.step_inner(now_ns);
@@ -369,6 +387,7 @@ impl Worker {
     fn step_inner(&mut self, now_ns: u64) -> VortexResult<Progress> {
         let dt = self.last_ns.map_or(0, |prev| now_ns.saturating_sub(prev));
         self.last_ns = Some(now_ns);
+        self.agg_state.check_valid()?;
 
         if self.cancelled.load(Ordering::Acquire) {
             self.telemetry.mark_cancelled_early();
@@ -396,8 +415,9 @@ impl Worker {
             }
             Some((FrontierWork::Scout(scout), satisfied_mask)) => {
                 self.stats.cpu_work_ns = self.stats.cpu_work_ns.saturating_add(dt);
-                self.expand_scout(scout, satisfied_mask);
+                let res = self.expand_scout(scout, satisfied_mask);
                 self.frontier.finish_scout();
+                res?;
                 self.stats.yields += 1;
                 Ok(Progress::Yield)
             }
@@ -415,8 +435,9 @@ impl Worker {
                             plan: Arc::clone(child),
                         };
                         self.stats.cpu_work_ns = self.stats.cpu_work_ns.saturating_add(dt);
-                        self.expand_scout(scout, run_satisfied);
+                        let res = self.expand_scout(scout, run_satisfied);
                         self.frontier.finish_scout();
+                        res?;
                         self.stats.yields += 1;
                         return Ok(Progress::Yield);
                     }
@@ -469,13 +490,13 @@ impl Worker {
         }
     }
 
-    fn expand_scout(&mut self, scout: Scout, mut satisfied_mask: u64) {
+    fn expand_scout(&mut self, scout: Scout, mut satisfied_mask: u64) -> VortexResult<()> {
         if self.is_past_limit_cutoff(scout.row_range.start) {
             self.telemetry.mark_cancelled_early();
             if let Some(ref ob) = self.order_buffer {
                 drop(ob.guard(scout.row_range));
             }
-            return;
+            return Ok(());
         }
         match scout.plan.as_ref() {
             Plan::Concat { children, .. } => {
@@ -532,7 +553,7 @@ impl Worker {
                             if let Some(ref ob) = self.order_buffer {
                                 drop(ob.guard(scout.row_range));
                             }
-                            return;
+                            return Ok(());
                         }
                         if let Some(col) =
                             c.filter_cols.indices().and_then(|ids| ids.first().copied())
@@ -556,7 +577,7 @@ impl Worker {
                                     if let Some(ref ob) = self.order_buffer {
                                         drop(ob.guard(scout.row_range));
                                     }
-                                    return;
+                                    return Ok(());
                                 }
                             }
                         }
@@ -578,7 +599,7 @@ impl Worker {
                         if let Some(ref ob) = self.order_buffer {
                             drop(ob.guard(scout.row_range));
                         }
-                        return;
+                        return Ok(());
                     }
 
                     let mut io_cx =
@@ -588,25 +609,32 @@ impl Worker {
                     let cur_mask = crate::plan::ZoneMask {
                         live: zone_live.clone(),
                     };
+                    let data_dt = data.dtype();
 
                     for (col_id, col_filter) in snap.columns() {
-                        let min_spec = AggSpec {
-                            column: Some(*col_id),
-                            op: AggOp::Min,
+                        let Ok(min_req) = AggRequest::top_field(
+                            data_dt,
+                            *col_id,
+                            Min.bind(NumericalAggregateOpts::default()),
+                        ) else {
+                            continue;
                         };
-                        let max_spec = AggSpec {
-                            column: Some(*col_id),
-                            op: AggOp::Max,
+                        let Ok(max_req) = AggRequest::top_field(
+                            data_dt,
+                            *col_id,
+                            Max.bind(NumericalAggregateOpts::default()),
+                        ) else {
+                            continue;
                         };
                         let mins = {
-                            let mut fut = zones.eval_aggregate(&min_spec, &cur_mask, &mut io_cx);
+                            let mut fut = zones.eval_aggregate(&min_req, &cur_mask, &mut io_cx);
                             match fut.as_mut().poll(&mut cx) {
                                 Poll::Ready(Ok(v)) if v.len() == nzones => Some(v),
                                 _ => None,
                             }
                         };
                         let maxs = {
-                            let mut fut = zones.eval_aggregate(&max_spec, &cur_mask, &mut io_cx);
+                            let mut fut = zones.eval_aggregate(&max_req, &cur_mask, &mut io_cx);
                             match fut.as_mut().poll(&mut cx) {
                                 Poll::Ready(Ok(v)) if v.len() == nzones => Some(v),
                                 _ => None,
@@ -619,16 +647,16 @@ impl Worker {
                             if !zone_live[z] {
                                 continue;
                             }
-                            let z_min: Option<&Scalar> =
-                                mins.as_ref().and_then(|v| match v.get(z) {
-                                    Some(Summary::Scalar(s)) => Some(s),
-                                    _ => None,
-                                });
-                            let z_max: Option<&Scalar> =
-                                maxs.as_ref().and_then(|v| match v.get(z) {
-                                    Some(Summary::Scalar(s)) => Some(s),
-                                    _ => None,
-                                });
+                            let z_min: Option<&Scalar> = mins
+                                .as_ref()
+                                .and_then(|v| v.get(z))
+                                .and_then(Option::as_ref)
+                                .filter(|s| !s.is_null());
+                            let z_max: Option<&Scalar> = maxs
+                                .as_ref()
+                                .and_then(|v| v.get(z))
+                                .and_then(Option::as_ref)
+                                .filter(|s| !s.is_null());
                             if col_filter.falsifies_zone(z_min, z_max) {
                                 zone_live[z] = false;
                                 self.stats.zones_pruned_dynamic += 1;
@@ -639,7 +667,7 @@ impl Worker {
                             if let Some(ref ob) = self.order_buffer {
                                 drop(ob.guard(scout.row_range));
                             }
-                            return;
+                            return Ok(());
                         }
                     }
                 }
@@ -663,90 +691,88 @@ impl Worker {
                     }
                 }
 
-                // 3. Zero-I/O aggregate summaries when no filter can exclude surviving rows.
-                let has_any_filter = self.has_unsatisfied_conjuncts(satisfied_mask)
-                    || self.has_active_dynamic_cols();
-                if !self.blueprint.aggregates.is_empty()
-                    && crate::scan::ScanAggState::can_pushdown(!has_any_filter)
-                {
-                    let live_mask = crate::plan::ZoneMask {
-                        live: zone_live.clone(),
-                    };
-                    let mut io_cx =
-                        IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
-                    let waker = Waker::noop();
-                    let mut cx = Context::from_waker(waker);
-
-                    let mut per_agg_summaries: Vec<Option<Vec<Summary>>> =
-                        Vec::with_capacity(self.blueprint.aggregates.len());
-                    for kind in &self.blueprint.aggregates {
-                        let summaries = match kind {
-                            AggKind::Custom { func, col } => {
-                                crate::scan::ScanAggState::eval_custom_zone_summaries(
-                                    zones.as_ref(),
-                                    func.as_ref(),
-                                    *col,
-                                    &bounds,
-                                    &live_mask,
-                                    &mut io_cx,
-                                    &mut cx,
+                // 3. Zero-I/O aggregate summaries on per-zone satisfied zones when no dynamic filter is active.
+                if self.blueprint.is_aggregate() && !self.has_active_dynamic_cols() {
+                    let zone_satisfied: Vec<bool> = (0..nzones)
+                        .map(|z| {
+                            zone_live[z]
+                                && crate::scan::ScanAggState::can_pushdown(
+                                    !self.has_unsatisfied_conjuncts(satisfied_mask)
+                                        || self.blueprint.conjuncts.iter().enumerate().all(
+                                            |(c_idx, c)| {
+                                                (c_idx < 64
+                                                    && (satisfied_mask & (1_u64 << c_idx)) != 0)
+                                                    || Self::eval_zone_satisfy(zones.as_ref(), z, c)
+                                            },
+                                        ),
                                 )
-                            }
-                            other => {
-                                if let Some(spec) = crate::scan::ScanAggState::to_agg_spec(other) {
-                                    let mut fut =
-                                        zones.eval_aggregate(&spec, &live_mask, &mut io_cx);
-                                    match fut.as_mut().poll(&mut cx) {
-                                        Poll::Ready(Ok(s)) if s.len() == nzones => Some(s),
-                                        _ => None,
-                                    }
-                                } else {
-                                    None
-                                }
-                            }
+                        })
+                        .collect();
+
+                    if zone_satisfied.iter().any(|&b| b) {
+                        let live_mask = crate::plan::ZoneMask {
+                            live: zone_satisfied.clone(),
                         };
-                        per_agg_summaries.push(summaries);
-                    }
+                        let mut io_cx =
+                            IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
+                        let waker = Waker::noop();
+                        let mut cx = Context::from_waker(waker);
 
-                    let mut fallback_rows = RowSet::empty();
-                    for z in 0..nzones {
-                        if !zone_live[z] {
-                            continue;
+                        let reqs = self.blueprint.aggregates().to_vec();
+                        let mut per_agg_partials: Vec<Option<Vec<Option<Scalar>>>> =
+                            Vec::with_capacity(reqs.len());
+                        for req in &reqs {
+                            let mut fut = zones.eval_aggregate(req, &live_mask, &mut io_cx);
+                            let partials = match fut.as_mut().poll(&mut cx) {
+                                Poll::Ready(Ok(s)) if s.len() == nzones => Some(s),
+                                Poll::Ready(Err(e)) => return Err(e),
+                                _ => None,
+                            };
+                            per_agg_partials.push(partials);
                         }
-                        let all_ok = per_agg_summaries.iter().enumerate().all(|(idx, opt)| {
-                            opt.as_ref()
-                                .and_then(|v| v.get(z))
-                                .is_some_and(|s| self.agg_state.can_fold_summary(idx, s))
-                        });
-                        if all_ok {
-                            for (idx, opt) in per_agg_summaries.iter().enumerate() {
-                                if let Some(summary) = opt.as_ref().and_then(|v| v.get(z)) {
-                                    self.agg_state.fold_summary(idx, summary);
-                                }
+
+                        let mut fallback_rows = RowSet::empty();
+                        for z in 0..nzones {
+                            if !zone_live[z] {
+                                continue;
                             }
-                        } else if let Some(r) = bounds.range(z) {
-                            fallback_rows = fallback_rows.union(&RowSet::from_range(r));
+                            let all_ok = zone_satisfied[z]
+                                && per_agg_partials.iter().all(|opt| {
+                                    opt.as_ref()
+                                        .and_then(|v| v.get(z))
+                                        .and_then(Option::as_ref)
+                                        .is_some()
+                                });
+                            if all_ok {
+                                for (idx, opt) in per_agg_partials.iter().enumerate() {
+                                    if let Some(partial) =
+                                        opt.as_ref().and_then(|v| v.get(z)).and_then(Option::as_ref)
+                                    {
+                                        self.agg_state.fold_partial(idx, partial)?;
+                                    }
+                                }
+                            } else if let Some(r) = bounds.range(z) {
+                                fallback_rows = fallback_rows.union(&RowSet::from_range(r));
+                            }
                         }
-                    }
 
-                    if fallback_rows.is_empty() {
-                        if let Some(ref ob) = self.order_buffer {
-                            drop(ob.guard(scout.row_range));
+                        if fallback_rows.is_empty() {
+                            if let Some(ref ob) = self.order_buffer {
+                                drop(ob.guard(scout.row_range));
+                            }
+                            return Ok(());
                         }
-                        return;
+                        self.push_sliced_leases(
+                            scout.row_range,
+                            data,
+                            fallback_rows,
+                            satisfied_mask,
+                        );
+                        return Ok(());
                     }
-                    self.frontier.push_lease_with_satisfied(
-                        Lease {
-                            row_range: scout.row_range,
-                            live_rows: fallback_rows,
-                            plan: Arc::clone(data),
-                        },
-                        satisfied_mask,
-                    );
-                    return;
                 }
 
-                // 4. Partial-zone pruning: push a `Lease` sliced strictly to surviving zone ranges!
+                // 4. Partial-zone pruning: push `Lease`(s) sliced strictly to surviving zone ranges!
                 if nzones > 0 && zone_live.iter().any(|&b| !b) {
                     let mut surviving = Vec::new();
                     for (z, &is_live) in zone_live.iter().enumerate() {
@@ -759,17 +785,10 @@ impl Worker {
                         if let Some(ref ob) = self.order_buffer {
                             drop(ob.guard(scout.row_range));
                         }
-                        return;
+                        return Ok(());
                     }
-                    self.frontier.push_lease_with_satisfied(
-                        Lease {
-                            row_range: scout.row_range,
-                            live_rows: live_rs,
-                            plan: Arc::clone(data),
-                        },
-                        satisfied_mask,
-                    );
-                    return;
+                    self.push_sliced_leases(scout.row_range, data, live_rs, satisfied_mask);
+                    return Ok(());
                 }
 
                 self.frontier.push_scout_with_satisfied(
@@ -799,7 +818,7 @@ impl Worker {
                     if let Some(ref ob) = self.order_buffer {
                         drop(ob.guard(scout.row_range));
                     }
-                    return;
+                    return Ok(());
                 }
                 self.frontier.push_lease_with_satisfied(
                     Lease {
@@ -810,11 +829,46 @@ impl Worker {
                     satisfied_mask,
                 );
             }
-            Plan::Struct { .. }
-            | Plan::Leaf(_)
-            | Plan::Dict { .. }
-            | Plan::Nested(_)
-            | Plan::Lazy(_) => {
+            Plan::Lazy(lazy) => {
+                if lazy
+                    .summarize(&AggRequest::row_count())
+                    .and_then(|s| s.as_primitive_opt()?.as_::<u64>())
+                    == Some(0)
+                {
+                    if let Some(ref ob) = self.order_buffer {
+                        drop(ob.guard(scout.row_range));
+                    }
+                    return Ok(());
+                }
+                let has_any_filter = self.has_unsatisfied_conjuncts(satisfied_mask)
+                    || self.has_active_dynamic_cols();
+                if self.blueprint.is_aggregate() && !has_any_filter {
+                    let reqs = self.blueprint.aggregates().to_vec();
+                    let summaries: Vec<Option<Scalar>> =
+                        reqs.iter().map(|req| lazy.summarize(req)).collect();
+                    if summaries.iter().all(Option::is_some) {
+                        for (idx, part_opt) in summaries.into_iter().enumerate() {
+                            if let Some(ref partial) = part_opt {
+                                self.agg_state.fold_partial(idx, partial)?;
+                            }
+                        }
+                        if let Some(ref ob) = self.order_buffer {
+                            drop(ob.guard(scout.row_range));
+                        }
+                        return Ok(());
+                    }
+                }
+                let len = scout.row_range.end.saturating_sub(scout.row_range.start);
+                self.frontier.push_lease_with_satisfied(
+                    Lease {
+                        row_range: scout.row_range,
+                        live_rows: RowSet::from_range(0..len),
+                        plan: scout.plan,
+                    },
+                    satisfied_mask,
+                );
+            }
+            Plan::Struct { .. } | Plan::Leaf(_) | Plan::Dict { .. } | Plan::Nested(_) => {
                 let len = scout.row_range.end.saturating_sub(scout.row_range.start);
                 self.frontier.push_lease_with_satisfied(
                     Lease {
@@ -826,6 +880,7 @@ impl Worker {
                 );
             }
         }
+        Ok(())
     }
 
     fn peel_dict_plan(plan: &Plan) -> Option<(&Arc<Plan>, &Arc<Plan>)> {
@@ -888,7 +943,7 @@ impl Worker {
         if surv == 0 {
             return Ok(false);
         }
-        let decode_cols = bp.masks.project_and_agg_cols(&bp.aggregates);
+        let decode_cols = bp.masks.decode_cols(bp.is_aggregate());
         let still_needed = decode_cols.contains(target_col)
             || order[step + 1..].iter().any(|&next_c| {
                 (next_c >= 64 || (satisfied_mask & (1_u64 << next_c)) == 0)
@@ -909,6 +964,50 @@ impl Worker {
                 .insert(target_slot, active_rows.clone(), full_dict);
         }
         Ok(true)
+    }
+
+    fn push_sliced_leases(
+        &self,
+        row_range: Range<u64>,
+        plan: &Arc<Plan>,
+        live_rows: RowSet,
+        satisfied_mask: u64,
+    ) {
+        if let Plan::Concat { children, .. } = plan.as_ref() {
+            let mut offset = 0_u64;
+            let mut sub_leases: Vec<(Range<u64>, Arc<Plan>, RowSet)> =
+                Vec::with_capacity(children.len());
+            for child in children {
+                let child_len = child.row_count();
+                let end = offset.saturating_add(child_len);
+                let global_range = row_range.start.saturating_add(offset)
+                    ..row_range.start.saturating_add(end).min(row_range.end);
+                let local_rows = live_rows.intersect(&RowSet::from_range(offset..end));
+                if local_rows.is_empty() {
+                    if let Some(ref ob) = self.order_buffer
+                        && global_range.start < global_range.end
+                    {
+                        drop(ob.guard(global_range));
+                    }
+                } else {
+                    let shifted = Self::shift_rows_left(&local_rows, offset);
+                    sub_leases.push((global_range, Arc::clone(child), shifted));
+                }
+                offset = end;
+            }
+            for (sub_range, sub_plan, sub_rows) in sub_leases.into_iter().rev() {
+                self.push_sliced_leases(sub_range, &sub_plan, sub_rows, satisfied_mask);
+            }
+            return;
+        }
+        self.frontier.push_lease_with_satisfied(
+            Lease {
+                row_range,
+                live_rows,
+                plan: Arc::clone(plan),
+            },
+            satisfied_mask,
+        );
     }
 
     fn eval_zone_falsify(
@@ -1078,7 +1177,12 @@ impl Worker {
         let decode_cols = self
             .blueprint
             .masks
-            .project_and_agg_cols(&self.blueprint.aggregates);
+            .decode_cols(self.blueprint.is_aggregate())
+            .clone();
+        if self.blueprint.is_aggregate() && decode_cols.is_empty() {
+            let bufs = ReadBuffers::empty();
+            return self.decode_lease(&lease, &bufs);
+        }
         let mut reqs = Vec::new();
         self.collect_reads_masked(&lease.plan, &lease.live_rows, &decode_cols, &mut reqs)?;
         if reqs.is_empty() {
@@ -1154,7 +1258,7 @@ impl Worker {
         bufs: &ReadBuffers,
     ) -> VortexResult<Progress> {
         let bp = Arc::clone(&self.blueprint);
-        let decode_cols = bp.masks.project_and_agg_cols(&bp.aggregates);
+        let decode_cols = bp.masks.decode_cols(bp.is_aggregate());
 
         while step < order.len() {
             let c_idx = order[step];
@@ -1319,7 +1423,8 @@ impl Worker {
         let decode_cols = self
             .blueprint
             .masks
-            .project_and_agg_cols(&self.blueprint.aggregates);
+            .decode_cols(self.blueprint.is_aggregate())
+            .clone();
 
         if let Some(snap) = self.cached_dyn_snap.clone()
             && !snap.is_empty()
@@ -1720,37 +1825,34 @@ impl Worker {
         self.collect_reads_with_masks(plan, rows, &[FieldMask::All], false, out)
     }
 
-    fn has_struct_projection(plan: &Plan) -> bool {
-        match plan {
-            Plan::Struct { .. } => true,
-            Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => {
-                Self::has_struct_projection(data)
-            }
-            Plan::Concat { children, .. } => children
-                .first()
-                .is_some_and(|c| Self::has_struct_projection(c)),
-            _ => false,
-        }
-    }
-
     fn decode_lease(&mut self, lease: &Lease, bufs: &ReadBuffers) -> VortexResult<Progress> {
-        let decode_cols = self
-            .blueprint
-            .masks
-            .project_and_agg_cols(&self.blueprint.aggregates);
-        let needs_extra_agg_decode = !self.blueprint.aggregates.is_empty()
-            && decode_cols != self.blueprint.masks.project_cols
-            && Self::has_struct_projection(&lease.plan);
-        if needs_extra_agg_decode {
-            let agg_arr =
-                self.decode_plan_with_cols(&lease.plan, &lease.live_rows, bufs, &decode_cols)?;
-            self.agg_state.fold_batch(
-                &agg_arr,
-                &self.blueprint.aggregates,
-                &decode_cols,
-                lease.row_range.start,
-            )?;
+        if self.blueprint.is_aggregate() {
+            let agg_cols = self.blueprint.masks.agg_cols.clone();
+            if agg_cols.is_empty() {
+                self.agg_state.fold_row_count(lease.live_rows.len())?;
+            } else {
+                let slot0 = self.blueprint.slot_for_field_id(FieldId(0));
+                let agg_arr = if (Self::peel_dict_plan(&lease.plan).is_some()
+                    || matches!(lease.plan.as_ref(), Plan::Leaf(_)))
+                    && let Some(cached) = self.col_cache.get(slot0, &lease.live_rows)
+                {
+                    cached.clone()
+                } else {
+                    self.decode_plan_with_cols(&lease.plan, &lease.live_rows, bufs, &agg_cols)?
+                };
+                let reqs = self.blueprint.aggregates().to_vec();
+                self.agg_state
+                    .fold_batch(&agg_arr, &reqs, &mut self.exec_ctx)?;
+            }
+            if let Some(guard) = self.span_guard.take() {
+                drop(guard);
+            } else if let Some(ref ob) = self.order_buffer {
+                drop(ob.guard(lease.row_range.clone()));
+            }
+            self.stats.yields += 1;
+            return Ok(Progress::Yield);
         }
+
         let slot0 = self.blueprint.slot_for_field_id(FieldId(0));
         let arr = if (Self::peel_dict_plan(&lease.plan).is_some()
             || matches!(lease.plan.as_ref(), Plan::Leaf(_)))
@@ -1760,14 +1862,6 @@ impl Worker {
         } else {
             self.decode_plan(&lease.plan, &lease.live_rows, bufs)?
         };
-        if !self.blueprint.aggregates.is_empty() && !needs_extra_agg_decode {
-            self.agg_state.fold_batch(
-                &arr,
-                &self.blueprint.aggregates,
-                &self.blueprint.masks.project_cols,
-                lease.row_range.start,
-            )?;
-        }
         let n = u64::try_from(arr.len()).unwrap_or(u64::MAX);
         if let Some(ref ob) = self.order_buffer {
             let guard = self

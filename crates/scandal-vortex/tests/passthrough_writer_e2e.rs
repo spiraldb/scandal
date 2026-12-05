@@ -340,11 +340,7 @@ async fn read_with_scandal_vortex(
             },
         ])
     });
-    let bp = Arc::new(Blueprint::compile(
-        pred.as_ref(),
-        ColMask::all(),
-        Vec::new(),
-    ));
+    let bp = Arc::new(Blueprint::compile(pred.as_ref(), ColMask::all()));
 
     let scope = scheduler.scope();
     let mut io_sess = scheduler.session(&scope);
