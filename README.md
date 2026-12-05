@@ -4,7 +4,7 @@
 
 Instead of repeating I/O scheduling, coalescing, memory-bounded prefetch, two-sided predicate/dictionary pruning, dynamic join filters, nested/unnest decoding, and straggler-free work-stealing for every `(format, engine)` pair, `scandal` puts those mechanics in one sans-IO core and exposes clean, dyn-compatible traits for formats and hosts.
 
-> **Interactive Architecture Explainer:** Open [`docs/explainer/index.html`](docs/explainer/index.html) directly in any browser (6 chapters, zero external CDN dependencies, works over `file://` and GitHub Pages).
+> **The Vortex Scan Engine, explained:** open [`docs/explainer/index.html`](docs/explainer/index.html) in any browser. Ten pages covering why a scan engine exists, why Vortex, the interfaces and access patterns, and how the engine works, with interactive figures and benchmark method. No network requests; works over `file://`.
 
 ---
 
@@ -75,7 +75,7 @@ cargo bench -p scandal-bench --bench datafusion_tpch_clickbench -- --sf 1.0
 
 ## Documentation
 
-- [`docs/explainer/index.html`](docs/explainer/index.html) — 6-chapter interactive visual architecture explainer
+- [`docs/explainer/index.html`](docs/explainer/index.html) — long-form explainer: The Vortex Scan Engine (10 pages, interactive figures)
 - [`docs/DESIGN.md`](docs/DESIGN.md) — Core sans-IO design & invariants (`S0`–`S9`, `R1`–`R18`)
 - [`docs/BLOG_SCAN_ENGINE_MXN.md`](docs/BLOG_SCAN_ENGINE_MXN.md) — Engineering economics & architecture essay
 - [`docs/BLOG_NOTES.md`](docs/BLOG_NOTES.md) — Wave-by-wave engineering & benchmark notes

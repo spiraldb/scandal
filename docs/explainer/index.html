@@ -1,390 +1,107 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Chapter 1 · What Is a Scan Engine? — Scandal Architecture</title>
-  <link rel="stylesheet" href="styles.css" />
-  <style>
-    .topnav {
-      display: flex;
-      align-items: center;
-      gap: 0.3rem;
-      flex-wrap: wrap;
-    }
-    .topnav a {
-      font-size: 0.77rem;
-      color: var(--ink-muted);
-      text-decoration: none;
-      padding: 0.28rem 0.56rem;
-      border-radius: 999px;
-      transition: background 0.15s, color 0.15s;
-    }
-    .topnav a:hover {
-      background: var(--bg-subtle);
-      color: var(--ink);
-    }
-    .topnav a.active {
-      background: var(--accent-soft);
-      color: var(--accent);
-      font-weight: 700;
-    }
-    .theme-toggle {
-      font-family: var(--font-sans);
-      font-size: 0.78rem;
-      font-weight: 600;
-      padding: 0.34rem 0.72rem;
-      border-radius: 999px;
-      border: 1px solid var(--border-strong);
-      background: var(--bg-elevated);
-      color: var(--ink);
-      cursor: pointer;
-    }
-    .theme-toggle:hover {
-      border-color: var(--accent);
-    }
-    .boundary-grid {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 1rem;
-      margin: 1.5rem 0;
-      font-family: var(--font-sans);
-    }
-    .boundary-card {
-      background: var(--bg-elevated);
-      border: 1px solid var(--border-strong);
-      border-radius: 12px;
-      padding: 1.1rem 1.2rem;
-      box-shadow: var(--shadow);
-    }
-    .boundary-card h3 {
-      margin: 0 0 0.65rem;
-      font-size: 0.96rem;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 0.5rem;
-    }
-    .boundary-list {
-      margin: 0;
-      padding-left: 1.15rem;
-      font-size: 0.85rem;
-      line-height: 1.62;
-      color: var(--ink);
-    }
-    .boundary-list li {
-      margin-bottom: 0.32rem;
-    }
-    .roadmap-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
-      gap: 0.85rem;
-      margin: 1.5rem 0 0.5rem;
-      font-family: var(--font-sans);
-    }
-    .roadmap-card {
-      display: flex;
-      flex-direction: column;
-      justify-content: space-between;
-      background: var(--bg-elevated);
-      border: 1px solid var(--border);
-      border-radius: 11px;
-      padding: 0.95rem 1.05rem;
-      text-decoration: none;
-      color: var(--ink);
-      box-shadow: var(--shadow);
-      transition: border-color 0.15s, transform 0.15s;
-    }
-    .roadmap-card:hover {
-      border-color: var(--accent);
-      transform: translateY(-2px);
-    }
-    .roadmap-card .ch-tag {
-      font-family: var(--font-mono);
-      font-size: 0.7rem;
-      font-weight: 700;
-      text-transform: uppercase;
-      letter-spacing: 0.06em;
-      color: var(--accent);
-      margin-bottom: 0.3rem;
-    }
-    .roadmap-card h4 {
-      margin: 0 0 0.4rem;
-      font-size: 0.93rem;
-      line-height: 1.35;
-    }
-    .roadmap-card p {
-      margin: 0;
-      font-size: 0.79rem;
-      line-height: 1.48;
-      color: var(--ink-muted);
-    }
-    .pattern-spec-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-      gap: 0.75rem;
-      margin-top: 0.95rem;
-    }
-    .pattern-spec-box {
-      background: var(--bg-subtle);
-      border: 1px solid var(--border);
-      border-radius: 9px;
-      padding: 0.75rem 0.88rem;
-      font-size: 0.82rem;
-      line-height: 1.48;
-    }
-    .pattern-spec-box .spec-k {
-      font-family: var(--font-mono);
-      font-size: 0.69rem;
-      font-weight: 700;
-      text-transform: uppercase;
-      letter-spacing: 0.05em;
-      color: var(--accent);
-      display: block;
-      margin-bottom: 0.25rem;
-    }
-    @media (max-width: 760px) {
-      .topnav { display: none; }
-      .boundary-grid { grid-template-columns: 1fr; }
-    }
-  </style>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>A scan engine is a layer · The Vortex Scan Engine</title>
+<link rel="icon" href="assets/favicon.svg">
+<link rel="stylesheet" href="styles.css">
 </head>
-<body>
-  <main>
-    <header class="hero">
-      <div class="eyebrow">Chapter 1 of 6 · Architectural Overview</div>
-      <h1>What Is a Scan Engine?</h1>
-      <p class="subtitle">
-        If you have worked with Parquet Row Groups in Apache DataFusion or DuckDB, you already know that reading bytes off disk is the easy part. Everything around it—S3 range coalescing, memory-bounded prefetch, zone &amp; dictionary pruning, nested unnesting, and straggler-free work-stealing—is an entire engine of its own.
-      </p>
-      <div class="hero-stats">
-        <div class="stat-pill">
-          <span class="num">M × N → M + N</span>
-          <span class="lbl">4 columnar/lakehouse formats + 3 host engine families over 1 shared core</span>
-        </div>
-        <div class="stat-pill">
-          <span class="num">0.94 s</span>
-          <span class="lbl">Slim sans-IO <code>scandal</code> core check time (zero format or Arrow deps)</span>
-        </div>
-        <div class="stat-pill">
-          <span class="num">17 / 17</span>
-          <span class="lbl">DataFusion 56 Cloud S3 SQL wins (up to 386× fewer S3 GETs)</span>
-        </div>
-        <div class="stat-pill">
-          <span class="num">Scan · Probe · Merge</span>
-          <span class="lbl">Three physical storage access patterns sharing ~85% of the core</span>
-        </div>
-      </div>
-    </header>
+<body data-chapter="index">
+<a class="skip-link" href="#main">Skip to content</a>
+<div id="sp-topbar"></div>
+<main id="main" class="page">
+  <div class="hero" data-dot-field-host>
+    <div class="hero-field" aria-hidden="true"><canvas></canvas></div>
+    <header class="chapter-head">
+      <p class="eyebrow">The Vortex Scan Engine</p>
+      <h1>A scan engine is a layer</h1>
+      <p class="lede">A query engine and a table meet at a deeper boundary than “project these columns, filter these rows”: aggregates answerable from statistics, limits, join keys arriving as runtime filters or probes, merges of sorted runs and deletes all run fast only when they know the format’s zones, encodings and byte layout. So each engine plans reads inside its own reader for each format, and each pair solves the same problems again. A scan engine owns that planning once, and Vortex shows it can generalize: Parquet and Vortex files scan into the same Vortex arrays (Vortex files keep their encodings, Parquet keeps only its dictionaries), and results land in each engine’s own vectors.</p>
+  </header>
+  </div>
+  <aside class="note">
+    <p>The engine is developed in the <code>scandal</code> repository and is being upstreamed into the Vortex crates. Code citations use today’s <code>scandal</code> paths; the <a href="glossary.html#crate-map">crate map</a> lists where each piece lands.</p>
+  </aside>
+  <nav class="toc" aria-label="On this page"></nav>
 
-    <article class="prose">
-      <section class="chapter" style="margin-top: 0;">
-        <span class="section-num">1.1 · Starting From Familiar Ground</span>
-        <h2>Everything Hidden Inside “Just Read a Parquet File”</h2>
-        <p>
-          Picture a familiar query in DataFusion or DuckDB: scanning a 100-column Parquet table on S3 with a selective <code>WHERE</code> clause, a <code>HashJoin</code> against a dimension table, and a 5-column projection. On paper, a format reader just parses the footer, decompresses pages, and yields batches.
-        </p>
-        <p>
-          In practice, turning that file into fast, predictable query execution requires solving six coupled systems problems at the same time:
-        </p>
-        <ol style="padding-left: 1.25rem; margin: 0 0 1.25rem;">
-          <li><strong>Two-phase metadata &amp; range coalescing:</strong> Fetching only the <code>ColumnIndex</code> / Bloom bytes you need, bridging small S3 byte gaps into 1 MiB waves while skipping unprojected 20 MiB columns.</li>
-          <li><strong>Deadlock-free memory budgets:</strong> Capping in-flight compressed segments under a strict byte ceiling without starving or deadlocking a worker mid-row-group across 50 projected columns.</li>
-          <li><strong>Layered pruning &amp; late materialization:</strong> Combining Row Group min/max, Bloom filters, page indexes, dictionary-value pushdown, and mid-scan <code>HashJoin</code> bounds so payload pages are never even fetched for filtered-out rows.</li>
-          <li><strong>Adaptive filter ordering:</strong> Evaluating cheap, selective predicates before expensive <code>LIKE '%...%'</code> regexes based on live runtime selectivity.</li>
-          <li><strong>Nested &amp; unnest execution:</strong> Filtering parent rows <em>before</em> decoding high-fanout <code>List&lt;Struct&gt;</code> children or 1,536-dim embeddings, and sharing Dremel repetition/definition state across sibling leaves.</li>
-          <li><strong>Fine-grained work-stealing &amp; ordering:</strong> Splitting work dynamically when one worker hits a slow S3 read or dense Row Group, while still honoring <code>ORDER BY</code> or early <code>LIMIT 100</code> cancellation.</li>
-        </ol>
+  <section class="prose">
+    <h2 id="one-query">One query, 405 range requests or 1</h2>
+    <p>TPC-H Q6 sums revenue over one year of discounted, small-quantity line items. It reads four of the fifteen columns of the benchmark’s <code>lineitem</code>, six million rows at scale factor 1. Against a simulated object store with 50 ms to the first byte, DataFusion’s built-in Parquet scan asks for <span class="num" data-num="q6.s3.gets_baseline">405</span> byte ranges. The <code>vortex-scan</code> engine, running inside the same DataFusion on the same Parquet file, issues <span class="num" data-num="q6.s3.gets_scandal">1</span> request and finishes about <span class="num" data-num="q6.s3.speedup">11.7×</span> sooner.</p>
+    <p>Neither reader is wrong. The difference is what each one knows when it decides what to fetch. Two effects can add up: fewer requests, so fewer 50 ms first-byte waits, and fewer bytes over a shared link. Q6’s bytes were not recorded for either reader. Across all 22 TPC-H queries the request gap holds, <span class="num" data-num="tpch.s3.df_parquet.gets">21,380</span> ranges for the built-in scan, <span class="num" data-num="tpch.s3.scandal_vx.gets">214</span> requests for the scan engine on Vortex files and <span class="num" data-num="tpch.s3.scandal_pq.gets">237</span> on Parquet files, but the speedup follows bytes as much as requests (<a href="evidence.html#tpch">chapter 8</a>).</p>
+    <p>Read these numbers with their setting. The data is synthetic and its <code>lineitem</code> is clustered by ship date, so date predicates prune by construction. Footers are read once at table registration and are excluded from every count. The object store is a simulator that counts each requested range as one GET; a real S3 client merges nearby ranges before sending, so the baseline’s real request count would be lower. <a href="evidence.html#method">Chapter 8</a> lists what was measured and the experiments still owed.</p>
+  </section>
 
-        <div class="callout-fundamental">
-          <strong>Fundamental Pillar — Engineering Economics ($M \times N \to M + N$):</strong>
-          Getting all six mechanisms right simultaneously takes tens of thousands of lines of subtle systems work. Existing format readers aren’t careless—repeating that full investment across every pair of $M$ query engines (DataFusion, DuckDB, Velox, PostgreSQL) and $N$ formats (Vortex, Parquet, Iceberg, ORC) simply isn’t worth doing. Factoring that shared machinery into a dedicated, sans-IO <strong>scan engine</strong> means every format and every host engine inherits the whole stack at once.
-        </div>
-      </section>
-    </article>
+  <figure class="fig" id="fig-q6-timeline" data-fig="0.1" data-h="200" data-h-sm="230">
+    <div class="fig-stage" role="group" aria-label="Requests per reader for TPC-H Q6 on one time axis"></div>
+    <div class="fig-readout" aria-live="polite"></div>
+    <figcaption><span class="fig-num">Figure 0.1</span>The same Q6 on the same Parquet file costs 405 requests through DataFusion’s built-in scan and one through <code>vortex-scan</code>. TPC-H SF=1, simulated S3 (50 ms first byte, 100 MiB/s), Apple M5 Max; GET counts and the 111.68 ms are measured, the 1,314 ms baseline is derived from the measured 11.77× ratio, and tick positions within each reader’s row are schematic. The baseline’s ticks are requested ranges as the simulator counts them.</figcaption>
+  </figure>
 
-    <!-- Interactive Lab 1: M x N vs M + N Explorer -->
-    <div class="lab-card" id="ch1-mxn-lab">
-      <div class="lab-header">
-        <div class="lab-title">
-          <span class="lab-tag">Interactive Diagram</span>
-          <span>Engineering Economics: <code>M × N</code> (12 Stacks) vs. <code>M + N</code> + Storage-Aware Sans-IO</span>
-        </div>
-        <div class="control-group" id="ch1-topo-toggle">
-          <button type="button" class="btn" data-topo="mxn">Status Quo: M × N (12 Stacks)</button>
-          <button type="button" class="btn primary" data-topo="mpn">Scandal: M + N + Storage Physics</button>
-        </div>
-      </div>
-      <div class="lab-body">
-        <div class="controls-row">
-          <div class="control-group" id="ch1-storage-chips">
-            <span class="control-label">Storage:</span>
-          </div>
-          <div class="control-group" id="ch1-format-chips">
-            <span class="control-label">Format Crate:</span>
-          </div>
-          <div class="control-group" id="ch1-host-chips">
-            <span class="control-label">Host Engine:</span>
-          </div>
-        </div>
+  <section class="prose">
+    <h2 id="layer">What moves below the engine</h2>
+    <p>Each row is an operator that sits directly on the scan. Today each engine builds it inside its own reader, per format, or not at all; DataFusion 56 and DuckDB already have generic hooks for several of them, but the format-specific planning behind each hook is written again per engine. With a scan engine it is written once, below the line, for every format that lowers into the shared plan. The last column says what runs at commit <code>a814d0b</code>.</p>
+  </section>
+  <div class="tbl-scroll tbl-wide">
+    <table class="tbl stack">
+      <thead><tr><th>Operator</th><th>Today: built per engine, per format</th><th>With a scan engine</th><th>Live at a814d0b</th></tr></thead>
+      <tbody>
+        <tr><td data-th="Operator">Projection and filter</td><td data-th="Today">Each reader prunes with its own format’s statistics and evaluates the filter its own way.</td><td data-th="With a scan engine">Statistics rule zones out for every conjunct on any format; filter columns are read first and projected columns only for surviving rows (<a href="plan.html">chapter 4</a>, <a href="execution.html">chapter 5</a>).</td><td data-th="Live">DataFusion. Proving zones in is limited to constant zones on Vortex files.</td></tr>
+        <tr><td data-th="Operator">Limit and top-K</td><td data-th="Today">DataFusion 56 orders Parquet row groups by statistics and tightens a top-K filter; other formats and engines do it themselves or not at all.</td><td data-th="With a scan engine">Zones are ordered by their statistics and a tightening cutoff prunes the rest (<a href="plan.html">chapter 4</a>).</td><td data-th="Live">The runtime cutoff, in DataFusion. Zone ordering is an opt-in optimizer rule only a test installs.</td></tr>
+        <tr><td data-th="Operator">Aggregates from statistics</td><td data-th="Today">Answered from file metadata where an engine has a rule for that format; DataFusion’s Parquet statistics carry no sum.</td><td data-th="With a scan engine"><code>COUNT</code>, <code>MIN</code> and <code>MAX</code> fold from zone statistics with zero I/O, and <code>SUM</code> where a Vortex sum statistic exists (<a href="plan.html">chapter 4</a>).</td><td data-th="Live">Exact row counts, which DataFusion uses to answer <code>COUNT(*)</code>: ClickBench Q0 issues 0 requests. The zone fold is an opt-in rule only a test installs.</td></tr>
+        <tr><td data-th="Operator">Runtime join filters</td><td data-th="Today">A join publishes a filter from its build side; DataFusion’s Parquet reader re-prunes with it, other readers may not.</td><td data-th="With a scan engine">Applied to zones and rows while the scan runs: TPC-H Q5 prunes <span class="num" data-num="q5.s3.vx_zones">620</span> Vortex zones this way (<a href="plan.html">chapter 4</a>).</td><td data-th="Live">DataFusion.</td></tr>
+        <tr><td data-th="Operator">Key probes: semi-join, anti-join, point lookup</td><td data-th="Today">A hash join over a scan pruned by the build side’s keys; Velox and ClickHouse also look keys up in an index.</td><td data-th="With a scan engine">Sorted key streams gallop across zones and search encoded values; point lookups are batched into waves behind a cache (<a href="patterns.html">chapter 7</a>).</td><td data-th="Live">Tests and benchmarks; DataFusion only with a feature flag and an opt-in rule.</td></tr>
+        <tr><td data-th="Operator">Merges of sorted runs</td><td data-th="Today">A sort-merge above a full scan of every run.</td><td data-th="With a scan engine">A zone that sorts before every other run’s head is copied through without decoding (<a href="patterns.html">chapter 7</a>).</td><td data-th="Live">Tests and benchmarks; no engine host.</td></tr>
+        <tr><td data-th="Operator">Deletes</td><td data-th="Today">Each table format applies its own delete files inside each engine’s reader.</td><td data-th="With a scan engine">A wrapper node in the plan; files ruled out by table metadata fetch no deletes (<a href="patterns.html">chapter 7</a>).</td><td data-th="Live">Positional deletes and deletion vectors; equality deletes are not supported.</td></tr>
+      </tbody>
+    </table>
+  </div>
 
-        <div class="svg-stage" id="ch1-mxn-svg"></div>
+  <aside class="note" id="wrong-results">
+    <p class="eyebrow">Known wrong-result paths</p>
+    <p>Three code paths can return wrong rows inside a filter the DataFusion adapter reports as exact, so DataFusion does not filter again: conjuncts skipped for some plan shapes, a delete fetch that is pending or fails, and float equality with a zero literal, which matches <code>-0.0</code> where DataFusion would not. <a href="evidence.html#wrong-results">Chapter 8</a> gives each with its code location. The float case is reachable from SQL today; the first two have not been shown unreachable from a live lowerer. All three are open bugs, not design choices.</p>
+  </aside>
 
-        <div class="metrics-grid" id="ch1-mxn-metrics"></div>
+  <section class="prose">
+    <h2 id="key">Words and marks used before they are defined</h2>
+    <dl class="key">
+      <dt>Zone</dt><dd>A run of rows, 8,192 in a Vortex file, with minimum, maximum and other statistics recorded for it. A Parquet row group or page plays the same part.</dd>
+      <dt>Conjunct</dt><dd>One term of a filter joined by <code>AND</code>. Q6’s filter has five.</dd>
+      <dt>GET and range request</dt><dd>A GET is one HTTP request to object storage. One GET can carry several byte ranges once they are merged.</dd>
+      <dt>Runtime filter</dt><dd>A filter a join publishes from its build side while the query runs; DataFusion calls it a dynamic filter.</dd>
+      <dt>NVMe</dt><dd>A local solid-state drive. Results marked NVMe read local files.</dd>
+      <dt>vortex-scan, scandal, vortex-datafusion</dt><dd><code>vortex-scan</code> is the engine described here; <code>scandal</code> is the repository it is built in today; <code>vortex-datafusion</code> is the Vortex reader for DataFusion that ships now, used as a baseline.</dd>
+      <dt><span class="tag-m" title="measured">M</span> <span class="tag-d" title="derived">D</span> <span class="tag-i" title="illustrative">I</span></dt><dd>Measured by a benchmark run, derived by arithmetic from measured or generator values, or illustrative. Hover any number for its source.</dd>
+    </dl>
+  </section>
 
-        <div class="mxn-grid">
-          <div class="detail-panel" id="ch1-format-detail"></div>
-          <div class="detail-panel" id="ch1-host-detail"></div>
-        </div>
-      </div>
-    </div>
+  <section class="prose">
+    <h2 id="paths">Three ways to read this</h2>
+    <p>Every chapter has the same three tiers. The main line is unmarked prose and assumes only that you have used Parquet. Internals blocks map each idea onto DataFusion, DuckDB, Vortex or Rust internals. In-the-code blocks quote the source at commit <code>a814d0b</code>.</p>
+    <ul class="paths">
+      <li><span class="who">You use Parquet.</span> Read the main line of <span class="route"><a href="why.html">1</a> → <a href="vortex.html">2</a> → <a href="interface.html">3</a> → <a href="plan.html">4</a> → <a href="execution.html">5</a> → <a href="io.html">6</a> → <a href="evidence.html">8</a></span>, skipping Internals blocks.</li>
+      <li><span class="who">You work on DataFusion or DuckDB.</span> Read the Internals blocks too, in <span class="route"><a href="why.html">1</a> → <a href="interface.html">3</a> → <a href="plan.html">4</a> → <a href="execution.html">5</a> → <a href="io.html">6</a> → <a href="evidence.html">8</a></span></li>
+      <li><span class="who">You maintain a file or table format.</span> Read <span class="route"><a href="vortex.html">2</a> → <a href="interface.html">3</a> → <a href="patterns.html">7</a></span></li>
+    </ul>
 
-    <article class="prose">
-      <section class="chapter">
-        <span class="section-num">1.2 · Clean Architectural Boundaries</span>
-        <h2>Where the Scan Engine Stops and the Query Engine Begins</h2>
-        <p>
-          A scan engine is <strong>not</strong> a miniature SQL engine. If it tried to own thread pools, Tokio runtimes, hash tables, or shuffle exchanges, embedding it inside DuckDB or PostgreSQL would immediately clash with the host’s scheduler and memory manager.
-        </p>
-
-        <div class="boundary-grid">
-          <div class="boundary-card">
-            <h3>
-              <span>Host Query Engine Owns</span>
-              <span class="lab-tag" style="background: var(--amber-soft); color: var(--amber);">DataFusion · DuckDB · Postgres</span>
-            </h3>
-            <ul class="boundary-list">
-              <li>SQL parsing, catalog resolution, and join-order optimization</li>
-              <li>HashJoin build tables, hash/sort group-by operators, and shuffles</li>
-              <li>Worker threads, async runtimes, and actual OS/network I/O dispatch</li>
-              <li>Publishing new <code>DynamicFilter</code> min/max/Bloom bounds as joins finish</li>
-            </ul>
-          </div>
-          <div class="boundary-card">
-            <h3>
-              <span>Scan Engine (<code>scandal</code>) Owns</span>
-              <span class="lab-tag">Pure Sans-IO State Machine</span>
-            </h3>
-            <ul class="boundary-list">
-              <li>Lowering Vortex, Parquet, Iceberg &amp; ORC into composable <code>Plan</code> trees</li>
-              <li>Layered <code>Evidence</code> pruning (<code>falsify</code> &amp; <code>satisfy</code>) + EWMA filter ordering</li>
-              <li>Late materialization, <code>Plan::Dict</code> pushdown &amp; nested <code>ShreddedPack</code> decode</li>
-              <li>Sans-IO range coalescing, <code>SegmentBudget</code>, <code>S3FifoCache</code> &amp; work-stealing</li>
-            </ul>
-          </div>
-        </div>
-
-        <p>
-          This boundary shows up directly in the <strong>Wave 8 workspace crate graph</strong>: <code>scandal</code> core has <em>zero</em> dependency on Parquet, Vortex files, Iceberg, ORC, or even Arrow. Downstream, <code>scandal-datafusion</code> depends strictly on <code>scandal[arrow]</code> + <code>scandal-vortex</code> + <code>scandal-parquet</code>—compiling zero point-probe, LSM-merge, Iceberg, or ORC code when the host only needs scans.
-        </p>
-
-        <div class="callout-note">
-          <strong>Design Note — Embedding Inside PostgreSQL &amp; Block-Backed Columnar Storage:</strong>
-          Because <code>scandal</code> never spawns threads, calls syscalls, or reads wall clocks inside core, even a process-per-backend C engine like PostgreSQL can step <code>SyncPullScanner</code> directly over buffer-manager / SMGR reads. That opens an exciting direction for <code>pg_mooncake</code>-style extensions that pack compressed Vortex segments directly inside Postgres storage blocks while reusing the exact same pruning, coalescing, and visibility-aware <code>DeleteSource</code> machinery (demonstrated in miniature by our <code>RowSpace::Sparse</code> reference adapter).
-        </div>
-      </section>
-
-      <section class="chapter">
-        <span class="section-num">1.3 · Beyond Sequential Scans</span>
-        <h2>One Core, Three Storage Access Patterns</h2>
-        <p>
-          Once format layouts, zone metadata, compressed page decoders, and sans-IO scheduling are factored into one core, a natural question arises: <em>is sequential scanning the only way engines read columnar files?</em>
-        </p>
-        <p>
-          Modern analytical and lakehouse workloads rely on <strong>three distinct physical access patterns</strong>. They share the same <code>Plan</code> tree, <code>IoScheduler</code>, and compressed kernels, yet make opposite choices on read-ahead, caching, and cluster routing:
-        </p>
-      </section>
-    </article>
-
-    <!-- Interactive Lab 2: 3 Access Patterns Explorer -->
-    <div class="lab-card" id="ch1-patterns-lab">
-      <div class="lab-header">
-        <div class="lab-title">
-          <span class="lab-tag">Access Taxonomy</span>
-          <span>Comparing <code>Scan</code>, <code>Probe</code> (<code>Sorted</code> &amp; <code>Random</code>), and <code>Merge</code></span>
-        </div>
-        <div class="control-group" id="ch1-pattern-tabs">
-          <button type="button" class="btn primary" data-pat="scan">1. Scan</button>
-          <button type="button" class="btn" data-pat="probe_sorted">2a. Probe::Sorted</button>
-          <button type="button" class="btn" data-pat="probe_random">2b. Probe::Random</button>
-          <button type="button" class="btn" data-pat="merge">3. Merge</button>
-        </div>
-      </div>
-      <div class="lab-body">
-        <div class="svg-stage" id="ch1-pattern-svg"></div>
-        <div class="pattern-spec-grid" id="ch1-pattern-specs"></div>
-        <div class="status-banner ok" id="ch1-pattern-summary"></div>
-      </div>
-    </div>
-
-    <article class="prose">
-      <section class="chapter">
-        <span class="section-num">1.4 · How to Read This Guide</span>
-        <h2>Six Chapters, One Idea at a Time</h2>
-        <p>
-          Each chapter introduces a single architectural layer from first principles, paired with a live interactive simulator you can step through at your own pace:
-        </p>
-
-        <div class="roadmap-grid">
-          <a class="roadmap-card" href="index.html" style="border-color: var(--accent);">
-            <div>
-              <div class="ch-tag">Chapter 1 · You Are Here</div>
-              <h4>What Is a Scan Engine?</h4>
-              <p>Why $M \times N$ readers stall out economically, where the host boundary sits, and the <code>Scan / Probe / Merge</code> taxonomy.</p>
-            </div>
-          </a>
-          <a class="roadmap-card" href="plans.html">
-            <div>
-              <div class="ch-tag">Chapter 2 · Next Up →</div>
-              <h4>Plans &amp; Runtime Expansion</h4>
-              <p>How Parquet, Vortex, Iceberg &amp; ORC lower into an 8-variant <code>enum Plan</code> + 6 plain traits and expand lazily.</p>
-            </div>
-          </a>
-          <a class="roadmap-card" href="evidence.html">
-            <div>
-              <div class="ch-tag">Chapter 3 · Pruning</div>
-              <h4>Evidence &amp; Late Materialization</h4>
-              <p>Two-sided <code>falsify</code> / <code>satisfy</code> proofs across ZoneMaps, Blooms, <code>Plan::Dict</code>, and live <code>HashJoin</code> filters.</p>
-            </div>
-          </a>
-          <a class="roadmap-card" href="execution.html">
-            <div>
-              <div class="ch-tag">Chapter 4 · Parallelism</div>
-              <h4>Frontiers, Stealing &amp; Unnest</h4>
-              <p>Pioneer scouts, <code>AtomicU64</code> Bisect-on-Steal, <code>RowOrdered</code> limits, and fanout-bounded <code>List&lt;Struct&gt;</code> unnesting.</p>
-            </div>
-          </a>
-          <a class="roadmap-card" href="io.html">
-            <div>
-              <div class="ch-tag">Chapter 5 · Sans-IO</div>
-              <h4>IoScheduler, Budgets &amp; Embedding</h4>
-              <p>Turning 4,103 S3 GETs into 12 GETs, deadlock-free 2 MiB Pioneer budgets, and <code>SharedIoPump</code> CPU contention.</p>
-            </div>
-          </a>
-          <a class="roadmap-card" href="probe-merge.html">
-            <div>
-              <div class="ch-tag">Chapter 6 · Deep Dive &amp; Data</div>
-              <h4>Probe, Merge &amp; M5 Max Benchmarks</h4>
-              <p>Interactive <code>SortedProbe</code> (<code>Include</code>/<code>Exclude</code>), <code>S3-FIFO</code> + <code>ProbeRouter</code>, 8-way <code>Merge</code>, and all 30 benchmark charts.</p>
-            </div>
-          </a>
-        </div>
-      </section>
-    </article>
-    <section class="callout-note">
-      <strong>Further Reading &amp; Related Work:</strong>
-      Zeng et al. (VLDB 2023, <em>Empirical Evaluation of Columnar Storage Formats</em>) ·
-      Lamb et al. (SIGMOD 2024, <em>Apache DataFusion</em>) ·
-      Raasveldt &amp; Mühleisen (SIGMOD 2019, <em>DuckDB</em>) ·
-      Pedreira et al. (VLDB 2022, <em>Velox</em>).
-    </section>
-  </main>
-
-  <script src="data.js"></script>
-  <script src="shell.js"></script>
-  <script src="plans.js"></script>
-  <script>
-    window.SCANDAL_SHELL.init(1);
-  </script>
+    <h2 id="chapters">Chapters</h2>
+    <ol id="chapter-list" class="chapter-list"></ol>
+  </section>
+</main>
+<div id="sp-chapter-foot"></div>
+<noscript><nav class="noscript-nav" aria-label="Chapters">Chapters: <a href="why.html">1 Why</a> · <a href="vortex.html">2 Vortex</a> · <a href="interface.html">3 Interface</a> · <a href="plan.html">4 Planning</a> · <a href="execution.html">5 Execution</a> · <a href="io.html">6 I/O</a> · <a href="patterns.html">7 Patterns</a> · <a href="evidence.html">8 Evidence</a> · <a href="glossary.html">Glossary</a></nav></noscript>
+<script src="data.js"></script>
+<script src="glossary.js"></script>
+<script src="glossary/why.js"></script>
+<script src="glossary/vortex.js"></script>
+<script src="glossary/interface.js"></script>
+<script src="glossary/plan.js"></script>
+<script src="glossary/execution.js"></script>
+<script src="glossary/io.js"></script>
+<script src="glossary/patterns.js"></script>
+<script src="glossary/evidence.js"></script>
+<script src="shell.js"></script>
+<script src="fig.js"></script>
+<script src="figs/index.js"></script>
 </body>
 </html>

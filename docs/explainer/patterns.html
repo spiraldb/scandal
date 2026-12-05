@@ -1,0 +1,251 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>Probes, merges and deletes run on the same core · The Vortex Scan Engine</title>
+<link rel="icon" href="assets/favicon.svg">
+<link rel="stylesheet" href="styles.css">
+<style>
+/* Chapter figure CSS: scoped under #fig-<slug>; --sp-* tokens and styles.css classes only. */
+#fig-pattern-map .fig-readout { min-height: 4.75rem; }
+#fig-pattern-map .pm-row { cursor: pointer; outline: none; }
+#fig-pattern-map .pm-row:focus-visible > rect:first-child { stroke: var(--sp-focus-ring); stroke-width: 2; opacity: 1; }
+#fig-gallop .fig-readout { min-height: 4.75rem; }
+#fig-merge-passthrough .fig-readout { min-height: 6rem; }
+</style>
+</head>
+<body data-chapter="patterns">
+<a class="skip-link" href="#main">Skip to content</a>
+<div id="sp-topbar"></div>
+<main id="main" class="page">
+  <header class="chapter-head">
+    <p class="eyebrow">Chapter 7</p>
+    <h1>Probes, merges and deletes run on the same core</h1>
+    <p class="lede">Chapter 3 introduced these as operators the engine pushes down. This chapter shows how each one runs on the same core: the same plan, the same zone statistics and the same I/O pipeline as a scan, with a different state machine on top.</p>
+    <dl class="chapter-reqs">
+      <dt>You need</dt><dd><a class="term" data-term="zone" href="glossary.html#g-zone">zone</a>, <a class="term" data-term="driver" href="glossary.html#g-driver">driver</a>, <a class="term" data-term="row-set" href="glossary.html#g-row-set">row set</a>, <a class="term" data-term="coalescing" href="glossary.html#g-coalescing">coalescing</a></dd>
+      <dt>You get</dt><dd>point lookup, wave, gallop, passthrough zone, positional delete, split</dd>
+    </dl>
+  </header>
+  <nav class="toc" aria-label="On this page"></nav>
+
+  <section class="prose">
+    <h2 id="map">Five access patterns, four drivers and a splitter</h2>
+    <p>A scan engine serves five access patterns with four drivers and one planner. The names are the type names in the code. <code>Scan</code> reads projections, filters, limits and aggregates and is the subject of chapters 4 to 6. <code>Probe</code> answers <a class="term" data-term="point-lookup" href="glossary.html#g-point-lookup">point lookups</a> by row id or key. <code>SortedProbe</code> matches a sorted key stream against a file and runs <a class="term" data-term="semi-join" href="glossary.html#g-semi-join">semi-joins</a> and <a class="term" data-term="anti-join" href="glossary.html#g-anti-join">anti-joins</a>. <code>Merge</code> combines sorted runs. The <code>Splitter</code> plans work and reads no row data. Older notes write <code>Probe::Sorted</code> and <code>Probe::Random</code>; those are names for two of these types, not an enum.</p>
+    <p>What the five share is the substrate. (1) Every driver walks the same <a class="term" data-term="plan" href="glossary.html#g-plan">plan</a> tree, built by the same format lowerers, so zone bounds, dictionary values and delete sources mean the same thing to each. (2) Every driver reaches storage through one pipeline: it stages reads in an I/O session, flushes them to the scheduler, polls a read batch and returns <code>Blocked(Waiter)</code> when the bytes are not there yet. Coalescing comes from each object's own read specification, so a probe and a scan of the same object merge requests by the same rule. (3) No driver reads a clock. Only <code>Worker::step</code> takes a timestamp, and the other four <code>step()</code> methods take none. What each driver adds is its loop, its state machine and a synchronous kernel under <code>kernel/</code>.</p>
+    <p>No engine host drives <code>Merge</code>, <code>Probe</code> or the <code>Splitter</code>; they run in tests and benchmarks, and every number in this chapter for them is design validation, not a measurement of a deployed path. <code>SortedProbe</code> is reachable from DataFusion only through <code>SortedProbeJoinRule</code>, which needs the cargo feature <code>probe</code> of <code>scandal-datafusion</code> (off by default) and a host that installs the rule with <code>register_scandal_rules</code>; the only caller today is an end-to-end test. The <code>merge</code> feature of the <code>scandal</code> crate is on by default, but the passthrough writer that uses it is called only from tests and benchmarks.</p>
+  </section>
+
+  <div class="tbl-scroll tbl-wide">
+    <table class="tbl stack">
+      <thead><tr><th>Pattern</th><th>Driver</th><th>Takes</th><th>Returns</th><th>New in the driver</th></tr></thead>
+      <tbody>
+        <tr><td data-th="Pattern">Scan, with filters, limits and aggregates</td><td data-th="Driver"><code>Scan</code></td><td data-th="Takes">projection, filter, limit, order, aggregates, row selection, runtime filter</td><td data-th="Returns">batches, ordered or not</td><td data-th="New in the driver">Chapters 4 to 6</td></tr>
+        <tr><td data-th="Pattern">Point lookup</td><td data-th="Driver"><code>Probe</code></td><td data-th="Takes">row ids, or keys, queued as waves</td><td data-th="Returns">the matching rows</td><td data-th="New in the driver">wave queue, segment cache</td></tr>
+        <tr><td data-th="Pattern">Semi- or anti-join</td><td data-th="Driver"><code>SortedProbe</code></td><td data-th="Takes">a sorted key stream and <code>MatchMode::Include</code> or <code>Exclude</code></td><td data-th="Returns">matching rows, or every other row</td><td data-th="New in the driver">forward-only gallop, search on encoded data</td></tr>
+        <tr><td data-th="Pattern">Merge of sorted runs</td><td data-th="Driver"><code>Merge</code></td><td data-th="Takes">sorted runs and a <code>MergePolicy</code></td><td data-th="Returns">one sorted run, as batches and as copied-zone descriptors</td><td data-th="New in the driver">loser tree, passthrough zones</td></tr>
+        <tr><td data-th="Pattern">Distributed planning</td><td data-th="Driver"><code>Splitter</code></td><td data-th="Takes">a plan with lazy nodes and delete sources</td><td data-th="Returns">splits: row ranges with prefetched metadata</td><td data-th="New in the driver">balancing by live rows</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <figure class="fig" id="fig-pattern-map" data-fig="7.1" data-h="300" data-h-sm="330" data-illustrative>
+    <div class="fig-stage" role="group" aria-label="Five access patterns, the zones each opens, and the shared components each uses"></div>
+    <div class="fig-readout" aria-live="polite"></div>
+    <figcaption><span class="fig-num">Figure 7.1</span>The selective scan (blue by default) reads 5 of 24 zones, a pattern a Parquet reader already has. A full scan reads all 24, a point lookup 3, a semi-join 4, and a merge decodes 8 and copies the other 16 unread (hatched). Only the point lookup uses the segment cache, and only the scan and the point lookup read the delete wrapper; every row uses the zone statistics and the I/O pipeline. Selecting another row moves the blue. Zones are invented. Schematic; not a measurement.</figcaption>
+  </figure>
+
+  <section class="prose">
+    <h2 id="probe">Point lookups are batched into waves</h2>
+    <p><code>Probe</code> answers a handful of rows at a time, repeatedly, against one file. Its unit of work is a <a class="term" data-term="wave" href="glossary.html#g-wave">wave</a>: a batch of lookups executed together. Waves are queued first in, first out and run one at a time; two waves are never merged. The state machine is <code>Idle</code>, <code>ResolvingDeletes</code>, <code>ResolvingZoneBounds</code>, <code>FetchingRowIdPayloads</code>, <code>FetchingKeyColumns</code> and <code>FetchingKeyPayloads</code>, and every state that waits returns <code>Blocked</code> instead of reading.</p>
+    <p>A wave of row ids resolves deletes first, maps each id to its chunk by binary search, then sorts and deduplicates the ids per chunk. On flat layouts it fetches the whole projected segment of each touched chunk, whatever rows were asked for. A single lookup therefore costs a segment, and the saving comes from sharing: a wave submits its reads as one batch, so neighbouring segments coalesce. A wave of keys is different. It reads each chunk's zone minimum and maximum once into a local map, prunes keys against them by direct comparison, reads the key column of the surviving chunks, matches keys with a sorted probe or a hash map, and fetches payload columns for the matches only.</p>
+    <p>The saving across waves comes from a cache. <code>S3FifoCache</code> is an <a class="term" data-term="s3-fifo" href="glossary.html#g-s3-fifo">S3-FIFO</a> cache keyed by read target. It holds <span class="num" data-num="probe.cache.data_mib">32</span> MiB of data and <span class="num" data-num="probe.cache.pinned_mib">8</span> MiB of <a class="term" data-term="pinned-tier" href="glossary.html#g-pinned-tier">pinned</a> entries across eight shards. A segment seen once enters a small tier; one that was evicted and is requested again re-enters the main tier directly; the main tier evicts clock-style with a two-bit counter. Only dictionary values are ever pinned. With <span class="num" data-num="probe.s3.wave_ids">1,000</span> row ids per wave on a Vortex file of six million rows over simulated S3, the cached driver answers at a p50 of <span class="num" data-num="probe.s3.p50_ms">0.50</span> ms, <span class="num" data-num="probe.s3.speedup">107.1×</span> faster than the same lookups without the cache. That ratio compares a cache hit with one simulated 50 ms first byte, so it shows what a hit saves in the simulator, not what a deployed lookup path would gain. With bursts of scan traffic polluting the cache, the warm hit rate is <span class="num" data-num="probe.s3.hit_pct">99.7%</span> on the Vortex file and <span class="num" data-num="probe.pq.hit_pct">98.6%</span> on a Parquet file, which is <span class="num" data-num="probe.pq.speedup">19.6×</span> faster than uncached on that file. Method and baselines for these runs are in <a href="evidence.html#patterns">chapter 8</a>.</p>
+    <p><code>ProbeRouter</code> spreads waves over several readers by hashing row blocks; no host uses it, and <a href="#int-router">Internals</a> gives its rule and its test numbers.</p>
+  </section>
+
+  <aside class="in-code">
+    <header><span class="crate">vortex-scan</span><code class="path">crates/scandal/src/probe/random/router.rs</code><code class="sym">jump_consistent_hash</code><span class="loc">L247-258 @ a814d0b</span></header>
+    <pre><code>fn jump_consistent_hash(mut key: u64, num_buckets: u32) -&gt; u32 {
+    let buckets = i64::from(num_buckets.max(1));
+    let mut b: i64 = -1;
+    let mut j: i64 = 0;
+    while j &lt; buckets {
+        b = j;
+        key = key.wrapping_mul(2_862_933_555_777_941_757).wrapping_add(1);
+        let denom = ((key &gt;&gt; 33) + 1) as f64;
+        j = (((b + 1) as f64) * ((1_i64 &lt;&lt; 31) as f64) / denom) as i64;
+    }
+    u32::try_from(b.max(0)).unwrap_or(0)
+}</code></pre>
+  </aside>
+
+  <section class="internals" data-for="rust" id="int-router">
+    <h3>How the router balances load</h3>
+    <p><code>ProbeRouter</code> hashes fixed-size row blocks with jump consistent hash, which needs no table and moves the fewest blocks when the node count changes. A hot block would overload its node, so the router can cap per-wave load and spill the excess to the next node by linear probing. At <span class="num" data-num="router.nodes">16</span> in-process readers with <span class="num" data-num="router.hot_key_pct">18%</span> of lookups on hot keys, the cap holds the maximum node load to <span class="num" data-num="router.max_load">1.25×</span> where strict jump hash reaches <span class="num" data-num="router.jump_max_load">3.64×</span>; the warm hit rate is <span class="num" data-num="router.warm_hit_pct">92.7%</span> and the cluster makes <span class="num" data-num="router.gets_ratio">3.75×</span> fewer GETs than round-robin. These are design-validation numbers from a benchmark; no host uses the router.</p>
+  </section>
+
+  <section class="prose">
+    <h2 id="sorted-probe">A sorted key stream gallops across zones</h2>
+    <p><code>SortedProbe</code> takes a stream of sorted keys and a <code>MatchMode</code>. <code>Include</code> returns the rows whose key is in the stream, which is a semi-join; <code>Exclude</code> returns every other row, which is an anti-join. The key side arrives sorted: a <code>KeyStream</code> wraps <code>KeyRunEncoder</code>, which run-length collapses duplicates, holds back the trailing run and rejects unsorted input, and DataFusion's rule collects the key side, sorts it and removes duplicates before the first probe. The driver moves through <code>LoadingZones</code>, <code>NeedKeys</code>, <code>Probing</code> and <code>Done</code>. <code>NeedKeys</code> carries a row ordinal, the start of the chunk at the cursor, not a key.</p>
+    <p>The search over zone bounds is a <a class="term" data-term="gallop" href="glossary.html#g-gallop">gallop</a>. <code>ZoneGallop</code> keeps a cursor that only moves forward. For each key it makes two searches: the first skips zones whose maximum is below the key, the second extends while a zone's minimum is at most the key. Each search steps one, two, four zones ahead until its test flips, then bisects the last interval, so the cost of a key grows with the distance the cursor moves and not with the number of zones. A key that lands in the gap between two zones yields an empty range and opens nothing. If any zone lacks bounds, every chunk is probed. A zone here is a flattened chunk of the plan.</p>
+    <p>Key probes against an index are not new. Velox has <code>IndexLookupJoin</code>, ClickHouse can evaluate an <code>IN</code> subquery against the primary-key index (<code>use_index_for_in_with_subqueries</code>), and DataFusion's join dynamic filters push an <code>IN</code> list into Parquet pruning. What <code>SortedProbe</code> adds is the forward-only gallop over zone bounds, which makes the cost of a key depend on cursor distance, and a key search inside the encoded segment.</p>
+  </section>
+
+  <aside class="in-code">
+    <header><span class="crate">vortex-scan</span><code class="path">crates/scandal/src/kernel/gallop.rs</code><code class="sym">ZoneGallop::partition_point_from</code><span class="loc">L58-71 @ a814d0b</span></header>
+    <pre><code>        if start &gt;= len || !pred(start) {
+            return start.min(len);
+        }
+
+        let mut lo = start;
+        let mut step = 1usize;
+        let mut hi = lo.saturating_add(step);
+
+        while hi &lt; len &amp;&amp; pred(hi) {
+            lo = hi;
+            step = step.saturating_mul(2);
+            hi = lo.saturating_add(step);
+        }
+        hi = hi.min(len);</code></pre>
+  </aside>
+
+  <figure class="fig" id="fig-gallop" data-fig="7.2" data-h="220" data-h-sm="240" data-illustrative>
+    <div class="fig-controls" role="group" aria-label="Gallop controls">
+      <div class="seg" role="radiogroup" aria-label="Match mode">
+        <button type="button" role="radio" aria-checked="true" data-value="include">Include (semi-join)</button>
+        <button type="button" role="radio" aria-checked="false" data-value="exclude">Exclude (anti-join)</button>
+      </div>
+    </div>
+    <div class="fig-stage" role="group" aria-label="A sorted key stream and the zones it opens"></div>
+    <div class="fig-readout" aria-live="polite"></div>
+    <figcaption><span class="fig-num">Figure 7.2</span>Ten sorted keys open five of forty-eight zones; step through them to see the zone bounds each key reads, and switch the mode to see which rows each mode emits. The keys and zones are invented, and the measured counterpart is in the readout. Schematic; not a measurement.</figcaption>
+  </figure>
+
+  <section class="prose">
+    <p>Once the gallop names a zone, the driver reads that chunk's whole key column and searches it with <code>probe_sorted</code>, in the encoded domain where that is cheap (<a href="#int-kernels">Internals</a> lists which encodings). <code>Exclude</code> emits every row of a chunk except the matched ones once the cursor has passed it, so the key-column reads are identical in both modes and the modes differ in what the zones that stay closed contribute: no rows to <code>Include</code>, all their rows to <code>Exclude</code>.</p>
+    <p>The benchmark case is a Vortex file of six million rows sorted by key, probed with <span class="num" data-num="sorted_probe.bench.keys">678</span> keys, of which <span class="num" data-num="sorted_probe.bench.hits">600</span> match, in <span class="num" data-num="sorted_probe.bench.bursts">6</span> bursts of consecutive rows. The driver skips <span class="num" data-num="sorted_probe.sf1.zones_skipped">727 of 733</span> zones. On local NVMe with eight threads it runs <span class="num" data-num="sorted_probe.sf1.speedup">19.0×</span> faster than a full scan. On simulated S3 it is only <span class="num" data-num="sorted_probe.sf1.s3_speedup">1.93×</span> faster and issues more requests, <span class="num" data-num="sorted_probe.sf1.s3_gets">17</span> against <span class="num" data-num="sorted_probe.sf1.s3_gets_baseline">5</span>, so on S3 the gain is in bytes, not requests; it moves <span class="num" data-num="sorted_probe.sf1.s3_bytes_ratio">65.0×</span> fewer bytes. In <code>Exclude</code> mode the same keys skip <span class="num" data-num="sorted_probe.exclude.skipped_pct">99.2%</span> of key blocks. A smaller end-to-end test with sixteen zones skips <span class="num" data-num="sorted_probe.e2e.zones_skipped_pct">81.3%</span>; that figure belongs to the small test and does not pair with the 19.0× above. All of these are design-validation numbers from a benchmark and a test; no engine host runs the driver by default.</p>
+  </section>
+
+  <aside class="thread side">
+    <p class="eyebrow">Worked example · Q6 as a different pattern</p>
+    <div class="thread-body">
+      <p>Q6 is a scan: five comparisons on three columns and a sum above the scan. Ask a different question of a copy of the same <code>lineitem</code> table, written sorted by <code>l_orderkey</code>, and the request changes while the plan does not. The file is still one struct of <span class="num" data-num="q6.zones.total">733</span> zones. The semi-join above replaces the filter with a key stream, so stage 2 of 6 is a gallop over <code>l_orderkey</code> bounds instead of a falsify over <code>l_shipdate</code> statistics, and it opens six zones where Q6 keeps <span class="num" data-num="q6.zones.kept">140</span>. Stage 3 of 6 sees reads for six zones and a key column, not four filter and projection columns over a contiguous date range. Stage 4 of 6 decodes the key column of six zones and the payload of matched rows. Stage 5 of 6 is unchanged: batches leave as Vortex arrays and export to Arrow.</p>
+      <p><span class="tag-m" title="measured">M</span> <span class="num" data-num="sorted_probe.sf1.speedup">19.0×</span> on NVMe, <span class="num" data-num="sorted_probe.sf1.s3_speedup">1.93×</span> on simulated S3, <span class="num" data-num="sorted_probe.sf1.zones_skipped">727 of 733</span> zones skipped. <span class="tag-d" title="derived">D</span> Six zones opened: each of the bench's six bursts of consecutive rows falls inside one zone, which agrees with the measured skip count. <span class="tag-d" title="derived">D</span> <span class="num" data-num="sorted_probe.bench.keys">678</span> keys, counted from the key generator in <code>drivers_bench.rs</code>.</p>
+    </div>
+  </aside>
+
+  <section class="internals" data-for="datafusion" id="int-probe-join">
+    <h3>When a hash join becomes a probe</h3>
+    <p><code>SortedProbeJoinRule</code> is a <code>PhysicalOptimizerRule</code> that <code>register_scandal_rules</code> adds when the <code>probe</code> feature is on; the only caller of <code>register_scandal_rules</code> is an end-to-end test, so no host installs it today. It matches a <code>HashJoinExec</code> of type <code>LeftSemi</code>, <code>LeftAnti</code>, <code>RightSemi</code> or <code>RightAnti</code> with exactly one equi-key and no join filter, and replaces it with <code>ScandalSortedProbeExec</code>. In DataFusion's vocabulary the small side is the build side; here it becomes the key stream, and the file becomes the probe source.</p>
+    <p>The rewrite is declined unless the file side is a <code>ScandalExec</code> over Vortex or Parquet that was declared sorted with the join key as its first sort column, carries no pushed predicates and no limit, is not a lazy file set, has no deletes (<code>has_deletes</code>) and has a supported key type; a null-aware join on a nullable key is also declined. The operator collects every partition of the key side, extracts the keys, sorts and deduplicates them, then runs one <code>SortedProbe</code> per file of the table, in turn. A plan that fails any condition keeps its hash join.</p>
+  </section>
+
+  <section class="internals" data-for="rust vortex" id="int-kernels">
+    <h3>Kernels under the drivers</h3>
+    <p>Every driver leans on synchronous kernels in <code>kernel/</code> that do no I/O: <code>ZoneGallop</code>, <code>KeyRunEncoder</code>, <code>LoserTree</code>, <code>RowSet</code> and the sorted-probe kernels. Because they are pure, they run in unit tests and Divan benchmarks (<code>benches/sorted_probe.rs</code>, <code>benches/loser_tree.rs</code>) without a runtime. The end-to-end tests for semi-joins and merges compare against brute-force oracles over real Vortex files.</p>
+    <p>The leaf kernel for a sorted probe, <code>probe_sorted_inner</code> in <code>scandal-vortex/src/leaf.rs</code>, dispatches on the encoding of the decoded segment. ALP-encoded <code>f64</code> is searched in the encoded integer domain when the array has no patches. FSST strings decode only the pivot rows when the key count times sixteen is below the row count. RunEnd and dictionary arrays have their own kernels. Frame-of-reference, bit-packed and delta arrays are decoded to canonical form first; <code>probe_for_bitpacked_i64</code> exists in <code>kernel/probe.rs</code> but the leaf does not call it.</p>
+  </section>
+
+  <section class="prose">
+    <h2 id="merge">A merge copies zones it does not need to open</h2>
+    <p><code>Merge</code> combines K sorted runs, the shape of LSM compaction. Its request is the runs and a <a class="term" data-term="merge-policy" href="glossary.html#g-merge-policy">merge policy</a>; its output is one sorted run. A <a class="term" data-term="k-way-merge" href="glossary.html#g-k-way-merge">K-way merge</a> normally reads and decodes every row of every run. <code>Merge</code> starts from zone key ranges instead, so a run that does not overlap the others costs no decoding. The states are <code>LoadingZones</code>, <code>Active</code>, <code>FetchingKeys</code>, <code>FetchingPayloads</code> and <code>Done</code>.</p>
+    <p>The driver builds a <a class="term" data-term="loser-tree" href="glossary.html#g-loser-tree">loser tree</a> over the minimum key of each run's front zone. The winner is the run with the smallest minimum, and the runner-up lies on the winner's path to the root, so one climb finds both. The winner's front zone becomes a <a class="term" data-term="passthrough-zone" href="glossary.html#g-passthrough-zone">passthrough zone</a> when (1) every live front zone is bounded and null-free and (2) the winner's maximum is strictly below the runner-up's minimum. A passthrough zone is emitted as a descriptor, a source run and a row range, with no I/O at all. When the test fails, the driver pops a cluster: it seeds with the smallest front zone and keeps pulling in any front zone whose minimum is at most the cluster's running maximum, until no run adds more. It reads the cluster's keys only, merges them, and reads payload for the winning rows only.</p>
+  </section>
+
+  <aside class="in-code">
+    <header><span class="crate">vortex-scan</span><code class="path">crates/scandal/src/kernel/loser_tree.rs</code><code class="sym">LoserTree::check_passthrough_zone</code><span class="loc">L160-169 @ a814d0b</span></header>
+    <pre><code>pub fn check_passthrough_zone&lt;F&gt;(&amp;self, zone_max_key: &amp;K, mut cmp: F) -&gt; Option&lt;usize&gt;
+where
+    F: FnMut(&amp;K, &amp;K) -&gt; Ordering,
+{
+    let (win, _) = self.peek_winner()?;
+    match self.runner_up_key(&amp;mut cmp) {
+        None =&gt; Some(win),
+        Some((_, next_key)) =&gt; (cmp(zone_max_key, next_key) == Ordering::Less).then_some(win),
+    }
+}</code></pre>
+  </aside>
+
+  <figure class="fig" id="fig-merge-passthrough" data-fig="7.3" data-h="230" data-h-sm="250">
+    <div class="fig-controls" role="group" aria-label="Merge controls">
+      <div class="seg" role="radiogroup" aria-label="Merge policy">
+        <button type="button" role="radio" aria-checked="false" data-value="keepall">KeepAll</button>
+        <button type="button" role="radio" aria-checked="true" data-value="lww">LastWriteWins</button>
+        <button type="button" role="radio" aria-checked="false" data-value="combine">Combine</button>
+      </div>
+    </div>
+    <div class="fig-stage" role="group" aria-label="Three sorted runs, their zones, and the merged output"></div>
+    <div class="fig-readout" aria-live="polite"></div>
+    <figcaption><span class="fig-num">Figure 7.3</span>Six of the ten zones in these three runs overlap nothing and are copied; four overlap and are decoded as one cluster, and the policy changes only what that cluster emits. The key ranges are those of the merge test, and the passthrough count is computed by the engine's rule, which matches the measured count.</figcaption>
+  </figure>
+
+  <section class="prose">
+    <p>Equal keys are the policy's business, and only decoded zones contain any, because a passthrough zone overlaps no other run. <code>KeepAll</code> emits every row. <code>LastWriteWins</code> keeps the row from the newest run. <code>Combine</code> folds duplicates by <code>SumNumeric</code> or <code>LatestNonNull</code>: integer sums wrap, and key, Boolean and string columns always take the newest non-null value. On ties the loser tree prefers the newer run under <code>LastWriteWins</code> and the older run under the other two. Under <code>LastWriteWins</code> the payload reads for superseded runs are skipped.</p>
+    <p>A passthrough zone is only a description until a writer acts on it. The Vortex passthrough writer, called only from tests and benchmarks, fetches the zone's encoded segment bytes from the input run and copies them verbatim into the output file, remapping segment ids; it recompresses only the merged batches of overlapping zones. The output is a standard Vortex file. These are design-validation numbers. In the merge test, <span class="num" data-num="merge.passthrough">6 of 10</span> zones pass through, and a <code>LastWriteWins</code> merge makes <span class="num" data-num="merge.gets">12</span> GETs where a naive merge of the same runs makes <span class="num" data-num="merge.gets_baseline">33</span>. That layout was built to mix disjoint cold zones with one overlapping cluster. A compaction of eight sorted runs passes <span class="num" data-num="merge.compaction_passthrough_pct">68%</span> of zones through. On four-way compactions the writer finishes up to <span class="num" data-num="merge.writer.keepall">3.21×</span> faster with <code>KeepAll</code> and <span class="num" data-num="merge.writer.lww">4.08×</span> faster with <code>LastWriteWins</code> than decoding and re-encoding every zone.</p>
+  </section>
+
+  <section class="prose">
+    <h2 id="deletes">Deletes are a wrapper node</h2>
+    <p>A delete is a <a class="term" data-term="wrapper-node" href="glossary.html#g-wrapper-node">wrapper node</a> in the plan: <code>Plan::Deleted { data, deletes }</code>. The <code>DeleteSource</code> behind it answers in one of two ways. <code>initial_mask()</code> returns a row set already in memory. <code>fetch_deleted(live, io)</code> returns a future for sources that must read before they can answer. Either way the scan subtracts the answer from the lease's live rows, and a lease with no live rows issues no reads. The Iceberg model supports both kinds: <a class="term" data-term="positional-delete" href="glossary.html#g-positional-delete">positional deletes</a> name a data file and a row position, and <a class="term" data-term="deletion-vector" href="glossary.html#g-deletion-vector">deletion vectors</a> are Puffin bitmaps of positions. In the DataFusion Iceberg path deletion vectors are loaded before the scan starts and answer through <code>initial_mask()</code>. Equality deletes, which record the values of deleted rows instead of positions, are rejected when the snapshot expands, so a table that carries them cannot be scanned through this path.</p>
+    <p>The representation is the point. A deletion vector is a <code>RowSet::Roaring</code>, and subtracting it from a contiguous range yields runs in time proportional to the number of runs, not the number of rows. A file of six million rows with half of them deleted scans in <span class="num" data-num="deletes.50.after_ms">0.98</span> ms where bit-by-bit iteration took <span class="num" data-num="deletes.50.before_ms">9.66</span> ms, and that is faster than the <span class="num" data-num="deletes.0.ms">1.18</span> ms of the undeleted file because half the rows are never decoded. With almost every row deleted the scan takes <span class="num" data-num="deletes.99.after_ms">0.37</span> ms against <span class="num" data-num="deletes.99.before_ms">6.25</span> ms before, and deleting one row in a hundred adds <span class="num" data-num="deletes.1.overhead_ms">+0.03</span> ms.</p>
+    <p>Order matters for cost, and the order differs by driver. Within a file that <code>Scan</code> opens, the delete mask is fetched before zone pruning, so a scanned file pays its delete read even when pruning would have dropped most of its zones. A file that is dropped earlier fetches none: the opt-in Iceberg path prunes data files by manifest key bounds, and the <code>Splitter</code> prunes before it resolves delete sources. In a ten-file Iceberg table with nine files pruned by manifest bounds before their deletion vectors were fetched, the delete reads on the pruned files number <span class="num" data-num="deletes.pruned_gets">0</span>. <code>Probe</code> resolves deletes first, in its own state, and holds the pending future across steps. <code>SortedProbe</code> and <code>Merge</code> do not read <code>Plan::Deleted</code> at all, and the DataFusion rules that produce them decline any table with deletes.</p>
+    <p>The scan worker has a defect here. For a source with no initial mask it polls <code>fetch_deleted</code> once with a no-op waker and drops the future. If that poll is anything but <code>Ready(Ok(..))</code> the deletes are skipped, so a delete source that is not ready on first poll leaves the deleted rows live, and an error from it is swallowed. The same one-poll pattern in the worker's dynamic-filter pruning and aggregate fold only falls back to reading the zone, so the cost there is a missed optimization and here it is wrong rows. Lazy delete sources must be resolved before the scan until the worker holds the future across steps the way <code>Probe</code> and the <code>Splitter</code> do. <a href="evidence.html#wrong-results">Known wrong-result paths</a> lists this with the others.</p>
+  </section>
+
+  <aside class="in-code">
+    <header><span class="crate">vortex-scan</span><code class="path">crates/scandal/src/scan/worker.rs</code><code class="sym">Worker::expand_scout</code><span class="loc">L785-799 @ a814d0b</span></header>
+    <pre><code>Plan::Deleted { data, deletes } =&gt; {
+    // len = rows in the scout's range
+    let mut live = RowSet::from_range(0..len);
+    if let Some(init) = deletes.initial_mask() {
+        live = live.difference(init);
+    } else {
+        let mut io_cx =
+            IoCx::new(&amp;self.scheduler, &amp;mut self.io_session, Some(&amp;self.io_scope));
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut fut = deletes.fetch_deleted(&amp;live, &amp;mut io_cx);
+        if let Poll::Ready(Ok(deleted)) = fut.as_mut().poll(&amp;mut cx) {
+            live = live.difference(&amp;deleted);
+        }
+    }</code></pre>
+  </aside>
+
+  <section class="prose">
+    <h2 id="split">Distributed planning is the same pruning, earlier</h2>
+    <p>A <a class="term" data-term="split" href="glossary.html#g-split">split</a> is a row range of a scan that one worker or node executes. The <code>Splitter</code> produces splits by running the planning half of a scan: it expands <a class="term" data-term="lazy-node" href="glossary.html#g-lazy-node">lazy nodes</a> such as manifests and files, prunes zones with <code>ZonedPruneDriver</code> against minimum, maximum and row count, and resolves delete sources only for zones that survive. Each slot of the plan moves through <code>Unresolved</code>, <code>ExpandingLazy</code>, <code>PruningZoned</code>, <code>FetchingDeletes</code> and <code>Ready</code>. The splitter returns either <code>Blocked(Waiter)</code> or the finished list of splits. It keeps the plug-in futures of lazy nodes alive across steps and polls all pending ones in each wave, so it does not have the worker's one-poll defect.</p>
+    <p>Balance is by live rows, not by files or bytes. After pruning and deletes the splitter assigns each split <code>ceil(remaining / splits_left)</code> rows, and a cut lands on an exact row where the plan can seek to row granularity. In a test over mixed Vortex and Parquet files whose sizes differ by <span class="num" data-num="split.skew">5.8×</span>, every split receives exactly <span class="num" data-num="split.rows">2,000</span> rows. A coordinator can attach the file's footer bytes to a split descriptor, and a remote worker that opts in through <code>SplitDescriptor::satisfy_tail_read</code> opens the file with <span class="num" data-num="split.footer_gets">0</span> remote footer GETs. Both results are test-scale fixtures, and the zero is an opt-in of the worker, not a property of every split.</p>
+  </section>
+
+  <section class="limits">
+    <h2 id="limits">What is not built</h2>
+    <p>Cross-cutting status (not in a Vortex release, engines without adapters) is stated once in <a href="evidence.html#limits">chapter 8</a>. Specific to these drivers:</p>
+    <ul>
+      <li>No engine host drives <code>Merge</code>, <code>Probe</code>, <code>ProbeRouter</code> or the <code>Splitter</code>. <code>SortedProbe</code> is reachable only through a rule that needs the off-by-default <code>probe</code> feature and a caller of <code>register_scandal_rules</code>, which today is one test. Their numbers are design validation from tests and benchmarks, at fixture scale for the merge and split cases.</li>
+      <li>The scan worker polls a delete source once with a no-op waker and ignores any result other than a ready value (<code>crates/scandal/src/scan/worker.rs:785-799</code> and <code>:917-933</code>). A source that is pending on first poll leaves deleted rows live, and an error is dropped. Resolve lazy delete sources before the scan.</li>
+      <li><code>SortedProbe</code> and <code>Merge</code> ignore <code>Plan::Deleted</code>, and the DataFusion rules decline tables with deletes. Iceberg support is an in-memory model of snapshots and deletes, and equality deletes are rejected.</li>
+      <li>The segment cache pins dictionary values only. Waves run one at a time and are never merged. On flat layouts a lookup fetches the whole projected segment.</li>
+      <li>A merge zone passes through only if it is null-free and bounded; a zone with nulls is always decoded. The tie rule differs by policy (newest run under <code>LastWriteWins</code>, oldest otherwise).</li>
+      <li>The sorted probe canonicalizes frame-of-reference, bit-packed and delta arrays before searching them.</li>
+    </ul>
+  </section>
+</main>
+<div id="sp-chapter-foot"></div>
+<noscript><nav class="noscript-nav" aria-label="Chapters">Chapters: <a href="index.html">Overview</a> · <a href="why.html">1 Why</a> · <a href="vortex.html">2 Vortex</a> · <a href="interface.html">3 Interface</a> · <a href="plan.html">4 Planning</a> · <a href="execution.html">5 Execution</a> · <a href="io.html">6 I/O</a> · <a href="patterns.html">7 Patterns</a> · <a href="evidence.html">8 Evidence</a> · <a href="glossary.html">Glossary</a></nav></noscript>
+<script src="data.js"></script>
+<script src="glossary.js"></script>
+<script src="glossary/why.js"></script>
+<script src="glossary/vortex.js"></script>
+<script src="glossary/interface.js"></script>
+<script src="glossary/plan.js"></script>
+<script src="glossary/execution.js"></script>
+<script src="glossary/io.js"></script>
+<script src="glossary/patterns.js"></script>
+<script src="glossary/evidence.js"></script>
+<script src="shell.js"></script>
+<script src="fig.js"></script>
+<script src="figs/patterns.js"></script>
+</body>
+</html>

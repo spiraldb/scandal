@@ -1,256 +1,319 @@
-<!DOCTYPE html>
-<html lang="en" data-theme="light">
+<!doctype html>
+<html lang="en">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Chapter 3: Evidence, Zone Pruning &amp; Late Materialization — Scandal</title>
-  <link rel="stylesheet" href="styles.css">
-  <style>
-    .topnav {
-      display: flex;
-      align-items: center;
-      gap: 0.3rem;
-      flex-wrap: wrap;
-    }
-    .topnav a {
-      font-size: 0.78rem;
-      color: var(--ink-muted);
-      text-decoration: none;
-      padding: 0.28rem 0.58rem;
-      border-radius: 999px;
-      transition: background 0.15s, color 0.15s;
-    }
-    .topnav a:hover {
-      background: var(--bg-subtle);
-      color: var(--ink);
-    }
-    .topnav a.active {
-      background: var(--accent-soft);
-      color: var(--accent);
-      font-weight: 700;
-    }
-    .theme-toggle {
-      font-family: var(--font-sans);
-      font-size: 0.78rem;
-      font-weight: 600;
-      padding: 0.34rem 0.72rem;
-      border-radius: 999px;
-      border: 1px solid var(--border-strong);
-      background: var(--bg-elevated);
-      color: var(--ink);
-      cursor: pointer;
-    }
-    .conjunct-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
-      gap: 0.65rem;
-      margin: 0.85rem 0;
-    }
-    .conjunct-card {
-      background: var(--bg-subtle);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 0.65rem 0.8rem;
-      font-size: 0.8rem;
-    }
-    .conjunct-card .cj-head {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 0.4rem;
-      margin-bottom: 0.3rem;
-      font-family: var(--font-mono);
-      font-weight: 700;
-      font-size: 0.76rem;
-    }
-    .cj-badge {
-      padding: 0.12rem 0.45rem;
-      border-radius: 999px;
-      font-size: 0.68rem;
-      font-weight: 700;
-      text-transform: uppercase;
-      letter-spacing: 0.04em;
-    }
-    .cj-badge.falsified {
-      background: var(--rose-soft);
-      color: var(--rose);
-    }
-    .cj-badge.satisfied {
-      background: var(--teal-soft);
-      color: var(--teal);
-    }
-    .cj-badge.dict {
-      background: var(--violet-soft);
-      color: var(--violet);
-    }
-    .cj-badge.residual {
-      background: var(--accent-soft);
-      color: var(--accent);
-    }
-    .zone-legend {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 0.9rem;
-      font-size: 0.75rem;
-      color: var(--ink-muted);
-      margin-top: 0.35rem;
-      font-family: var(--font-mono);
-    }
-    .cell-bit.satisfied {
-      background: var(--teal);
-      border-color: var(--teal);
-    }
-    @media (max-width: 820px) {
-      .topnav { display: none; }
-    }
-  </style>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>What was measured, how, and what was not · The Vortex Scan Engine</title>
+<link rel="icon" href="assets/favicon.svg">
+<link rel="stylesheet" href="styles.css">
+<style>
+/* Chapter figure CSS: scoped under #fig-<slug>; --sp-* tokens and styles.css classes only. */
+#fig-bench-explorer .fig-stage { overflow-y: auto; overflow-x: hidden; }
+#fig-bench-explorer .fig-readout { min-height: 6.5rem; }
+#fig-bench-explorer .bx-row { cursor: pointer; outline: none; }
+#fig-bench-explorer .bx-row:focus-visible > rect:first-child { stroke: var(--sp-focus-ring); stroke-width: 2; opacity: 1; }
+#fig-bench-explorer .halo { paint-order: stroke; stroke: var(--sp-surface-shade); stroke-width: 3px; stroke-linejoin: round; }
+#fig-gets-vs-time .fig-readout { min-height: 6rem; }
+#fig-gets-vs-time .gv-dot { cursor: pointer; outline: none; }
+#fig-gets-vs-time .gv-dot:focus-visible > circle:nth-child(2) { stroke: var(--sp-focus-ring); stroke-width: 2px; }
+</style>
 </head>
-<body>
-  <main>
-    <header class="hero">
-      <div class="eyebrow">Chapter 3 of 6 · Pruning &amp; Late Materialization</div>
-      <h1>Evidence Providers, Zone Pruning &amp; Late Materialization</h1>
-      <p class="subtitle">
-        Starting from familiar Parquet Row Group <code>min</code>/<code>max</code> checks, how a scan engine unifies six layers of metadata and runtime join filters around two-sided proof—skipping dead bytes <em>and</em> dropping redundant filter evaluations before payload columns ever touch memory.
-      </p>
-    </header>
+<body data-chapter="evidence">
+<a class="skip-link" href="#main">Skip to content</a>
+<div id="sp-topbar"></div>
+<main id="main" class="page">
+  <header class="chapter-head">
+    <p class="eyebrow">Chapter 8</p>
+    <h1>What was measured, how, and what was not</h1>
+    <p class="lede">Every number in this explainer was recorded from an earlier benchmark or test run at revision <code>a814d0b</code> and not re-measured for this explainer, derived by arithmetic from such values or from the data generator, or illustrative. This chapter states the method behind the recorded numbers, the baselines they are compared against, and the limits of each.</p>
+    <dl class="chapter-reqs">
+      <dt>You need</dt><dd><a class="term" data-term="get" href="glossary.html#g-get">GET</a>, <a class="term" data-term="ttfb" href="glossary.html#g-ttfb">TTFB</a>, <a class="term" data-term="zone" href="glossary.html#g-zone">zone</a></dd>
+      <dt>You get</dt><dd>the M, D and I tags, baselines, geometric mean, the limits table</dd>
+    </dl>
+  </header>
+  <nav class="toc" aria-label="On this page"></nav>
 
-    <article class="prose">
-      <section class="chapter" style="margin-top: 0;">
-        <span class="section-num">3.1 · From Row Group Min/Max to Layered Evidence</span>
-        <h2>Why One Pruning Hook Isn’t Enough</h2>
-        <p>
-          If you have worked on Parquet scans in DataFusion or DuckDB, the first line of defense is second nature: before reading a 122,880-row Row Group for <code>WHERE l_shipdate &lt; DATE '1994-01-01'</code>, inspect the footer’s column chunk statistics. If <code>min(l_shipdate) == '1994-02-03'</code>, no row in that Row Group can possibly match, and the reader skips megabytes of compressed pages with zero data I/O.
-        </p>
-        <p>
-          Where scan engineering becomes genuinely expensive is everything that comes <em>after</em> that first check. Modern columnar and lakehouse formats expose a whole cascade of progressively sharper clues—some stored in manifests, some in lazy sidecar indexes, some inside dictionary pages, and some arriving mid-query from a <code>HashJoin</code> build side on another thread:
-        </p>
-        <ol>
-          <li><strong>Table Manifests &amp; Footers:</strong> Iceberg manifest partition/column bounds and file-level Parquet/Vortex/ORC statistics eliminate whole files before opening them.</li>
-          <li><strong>Row Group &amp; Zone Maps (<code>ZoneSource</code>):</strong> 8,192-row Vortex zones, 10,000-row ORC row indexes, and Parquet Row Group stats prune coarse row spans.</li>
-          <li><strong>Split-Block Bloom Filters:</strong> Point and <code>IN (...)</code> lookups on high-cardinality keys (like an order ID or trace UUID whose <code>[min, max]</code> spans every Row Group) eliminate 99% of Row Groups in a single small header read.</li>
-          <li><strong>Page Indexes (<code>ColumnIndex</code> / <code>OffsetIndex</code>):</strong> Narrow surviving Parquet Row Groups down to exact byte-range slices for matching pages only.</li>
-          <li><strong>Dictionary Values (<code>Plan::Dict</code>):</strong> Evaluate string or categorical predicates once against 400 unique dictionary entries—turning a regex or <code>LIKE '%google%'</code> check into a tiny integer code bitset before touching millions of RLE codes.</li>
-          <li><strong>Mid-Scan Runtime <code>DynamicFilter</code>s:</strong> As a host engine’s <code>HashJoinExec</code> finishes building its hash table, tightened <code>[min, max]</code> bounds and L1-resident Bloom filters arrive lock-free mid-scan.</li>
-        </ol>
-        <p>
-          Building and maintaining all six of those stages independently inside every <code>(engine, format)</code> reader is a textbook example of duplicated engineering effort. Instead, <code>scandal</code> compiles predicates once into a format-agnostic <code>Blueprint</code> and feeds them through a single monotone state machine called <code>Evidence</code>.
-        </p>
+  <section class="prose">
+    <h2 id="method">Method</h2>
+    <p>Every number in this explainer carries one of three tags. <span class="tag-m">M</span> marks a measured value: a benchmark or test in the repository printed it in an earlier run, and the hover card on the number names the source. <span class="tag-d">D</span> marks a derived value: arithmetic on measured values or on the data generator, with the arithmetic in the hover card. Q6's <span class="num" data-num="q6.zones.skipped">593</span> skipped zones are derived by replaying the generator's hash, because the engine does not count them. <span class="tag-i">I</span> marks an illustrative value: an invented layout that teaches a mechanism. A figure that uses one ends its caption with "Schematic; not a measurement." The hover card also gives each number's scale, storage medium, baseline and machine. A benchmark claim without those four is unreadable, and the rest of this section supplies them. Four caveats apply to every headline number:</p>
+    <ol>
+      <li>The GET counts are range requests counted by a simulator, which counts each range of a multi-range call as one GET; a real S3 client would send fewer HTTP requests for the baselines (<a href="#counting">counting</a>).</li>
+      <li>The data are synthetic and date-clustered, so date pruning works by construction (<a href="#data">data</a>).</li>
+      <li>Footers are cached before timing, so no count includes a footer read (<a href="#counting">counting</a>).</li>
+      <li>The object store is simulated, with a 50 ms first byte and one shared 100 MiB/s link; no run used a real bucket (<a href="#storage">storage</a>).</li>
+    </ol>
 
-        <div class="callout-fundamental">
-          <strong>Fundamental Pillar — Two-Sided Proof (<code>falsify</code> AND <code>satisfy</code>):</strong>
-          Most pruning engines only ask one question of zone statistics: <em>“Can I prove <strong>zero</strong> rows match?”</em> (<code>falsify</code>). <code>scandal</code> compiles every conjunct into a symmetric pair of expressions:
-          <ul style="margin: 0.5rem 0 0.2rem; padding-left: 1.25rem;">
-            <li><strong><code>Falsify</code> (0 rows match):</strong> e.g. <code>zone.min &gt; 100</code> for <code>x &lt;= 100</code>. Drop the entire zone or page immediately with <strong>0 leaf I/O</strong>.</li>
-            <li><strong><code>Satisfy</code> (100% of rows match):</strong> e.g. <code>zone.max &lt;= 100 AND zone.null_count == 0</code> for <code>x &lt;= 100</code>. Mark this conjunct <strong>permanently satisfied</strong> on the morsel’s <code>Evidence</code> bitmask—so the worker <strong>never reads, decompresses, or evaluates column <code>x</code></strong> on that zone!</li>
-          </ul>
-          On range scans like TPC-H Q1 (<code>l_shipdate &lt;= '1998-09-02'</code>, where 47 of 49 Row Groups fall completely below the cutoff), two-sided proof skips reading the filter column itself on 96% of the file.
-        </div>
-      </section>
-    </article>
+    <h3 id="machine">Machine and build</h3>
+    <p>All measurements come from one Apple M5 Max, at engine revision <code>a814d0b</code>, against DataFusion version <span class="num" data-num="method.datafusion">56</span> and Vortex revision <code>abf3b3aa</code>. The DuckDB cases use DuckDB <span class="num" data-num="method.duckdb">1.5.2</span>. The DataFusion harness defaults to sixteen partitions and three timed iterations per query. Wall time covers SQL parsing, planning and execution of one query. The harness keeps the median and the minimum of the three, and the tables in this chapter print the median. No run records a variance. A difference of a few percent, such as the <span class="num" data-num="host.stream_pct">+0.7–4.6%</span> that the stream adapter adds over the raw scan on NVMe, is a direction and not a point estimate.</p>
 
-    <!-- INTERACTIVE EVIDENCE & LATE-MATERIALIZATION WATERFALL LAB -->
-    <div class="lab-card" id="lab-evidence">
-      <div class="lab-header">
-        <div class="lab-title">
-          <span class="lab-tag">Interactive Lab</span>
-          <span>6-Layer Evidence Waterfall, Two-Sided Proof &amp; Late Materialization</span>
-        </div>
-        <div style="font-size:0.78rem;color:var(--ink-muted);">
-          Pick a SQL workload and slide selectivity to trace rows, conjunct states, and bytes read
-        </div>
+    <h3 id="storage">The simulated object store</h3>
+    <p>S3 numbers come from <code>ThrottledObjectStore</code>, an in-process wrapper around a local file store. It adds a first-byte wait (TTFB) of <span class="num" data-num="method.ttfb_ms">50</span> ms to every call and charges every byte against one token bucket of <span class="num" data-num="method.bandwidth_mib_s">100</span> MiB/s that all concurrent calls share. A simulator replaces a real bucket because (1) runs repeat, (2) the GET count is exact, and (3) neighbours and network variance are absent. It costs (1) one wait for every call whatever its size or the load, (2) one shared bucket for a whole network path, and (3) every behaviour of a real service, such as throttling responses, connection pools and tail latency. No measurement in this explainer was taken against a real object store.</p>
+    <p>The TPC-H and ClickBench runs inject no faults. Connection resets are injected only by a separate loopback HTTP proxy that the fault suite uses (see <a href="#correctness">correctness</a>). Before each timed iteration the harness installs a fresh store and drains its bucket to <span class="num" data-num="method.bdp_mib">5</span> MiB, the bandwidth-delay product of the two constants. A fresh bucket holds one second of tokens, <span class="num" data-num="method.bandwidth_mib_s">100</span> MiB, and a query that began with a full bucket would read that much for free.</p>
+
+  </section>
+
+  <aside class="in-code">
+    <header><span class="crate">experimental</span><code class="path">crates/scandal-bench/src/throttled_store.rs</code><code class="sym">TokenBucket::take</code><span class="loc">L46 @ a814d0b</span></header>
+    <pre><code>fn take(&amp;mut self, bytes: u64) -&gt; Duration {
+    let now = Instant::now();
+    let elapsed = now.duration_since(self.last_refill).as_secs_f64();
+    self.tokens = (self.tokens + elapsed * self.bytes_per_sec).min(self.capacity);
+    self.last_refill = now;
+
+    self.tokens -= bytes as f64;
+    if self.tokens &gt;= 0.0 {
+        Duration::ZERO
+    } else {
+        Duration::from_secs_f64((-self.tokens) / self.bytes_per_sec)
+    }
+}</code></pre>
+  </aside>
+
+  <section class="prose">
+    <h3 id="counting">What a GET count includes</h3>
+    <p>The store wrapper keeps the GET counter, so every engine is counted by the same code. Three rules define the count. (1) Counts are steady-state: each query first runs once untimed with throttling off, so every engine has cached the footers it would cache in a long-lived session, and no engine's count includes a footer read. The scan engine's DataFusion provider additionally reads each file's footer and zone-statistics segments once at registration and keeps them. (2) The fresh store installed before each timed iteration starts its metrics at zero, so a reported count belongs to one execution, the last timed one, and not to a sum. (3) A call that carries several ranges counts as that many GETs but pays one first-byte wait, so the counter is a count of <a class="term" data-term="range-request" href="glossary.html#g-range-request">range requests</a> and not of HTTP requests. A real <code>object_store</code> S3 client merges ranges that lie within 1 MiB of each other before it sends them, so a real client would send fewer requests for a baseline that issues many small ranges. The Q6 baseline's <span class="num" data-num="q6.s3.gets_baseline">405</span> range requests, the TPC-H total of <span class="num" data-num="tpch.s3.df_parquet.gets">21,380</span> and Q9's <span class="num" data-num="q9.s3.gets_baseline">4,103</span> carry this caveat; the wall times on the same simulator still stand. The rules make counts comparable across engines and make all of them understate a cold start; no cold-start count was recorded.</p>
+  </section>
+
+  <aside class="in-code">
+    <header><span class="crate">experimental</span><code class="path">crates/scandal-bench/benches/datafusion_tpch_clickbench.rs</code><code class="sym">execute_query_bench</code><span class="loc">L1571 @ a814d0b</span></header>
+    <pre><code>    // Untimed warmup run: validates SQL execution, caches catalog/footer metadata identically,
+    // and returns batches for exact ground-truth parity verification.
+    if let Some(ref s3) = eng.throttled_s3 {
+        s3.disable_throttling_for_warmup();
+    }
+    let warmup_df = eng.ctx.sql(sql).await?;
+    let warmup_batches = warmup_df.collect().await?;
+    // …
+    samples_ms.sort_by(f64::total_cmp);
+    let median_ms = samples_ms[samples_ms.len() / 2];
+    let min_ms = samples_ms[0];</code></pre>
+  </aside>
+
+  <section class="internals" data-for="rust" id="int-store">
+    <h3>What the simulator charges for a call</h3>
+    <p><code>ThrottledObjectStore</code> wraps the two read calls an engine can make. <code>get_opts</code> counts one GET and the bytes of the returned range. <code>get_ranges</code> counts one GET per range in the request and the sum of their bytes (<code class="path">crates/scandal-bench/src/throttled_store.rs:186</code>). Both then call <code>throttle</code>, which takes the bytes from the bucket and sleeps for the first-byte wait plus any bucket debt (<code class="path">:135</code> to <code class="path">:140</code>). The first-byte wait is charged once per call, whatever the number of ranges. Listing calls go to the inner store uncounted and unthrottled. The bucket lets tokens go negative: a call that overdraws it sleeps for the debt divided by the rate, and the next call sees the deeper debt. Concurrent calls therefore queue behind each other on bandwidth and overlap on the first-byte wait. For a reader of the GET column, an engine that sends many ranges in one call is counted for every range and charged one wait.</p>
+  </section>
+
+  <section class="prose">
+    <h3 id="data">Generated, date-clustered data</h3>
+    <p>The tables are generated, and they are not dbgen output or the published ClickBench file. A deterministic generator in the bench crate writes TPC-H-shaped tables, with <span class="num" data-num="q6.rows">6,000,008</span> lineitem rows at scale factor one, and a ClickBench-shaped table of one million or ten million rows. Each table is written twice: as a Parquet file (Zstd level three, page index, row groups of <span class="num" data-num="method.rg_rows">122,880</span> rows, which makes <span class="num" data-num="q6.rg.total">49</span> row groups for lineitem) and as a Vortex file with zones of <span class="num" data-num="vortex.zone_rows">8,192</span> rows.</p>
+    <p>Two generator choices favour pruning. The order date rises with the order index plus a jitter of up to four days, so each zone and each row group covers a narrow date window, and the ClickBench generator likewise places non-zero campaign ids in bursts. The generator's comment states the intent: date predicates should prune realistic prefixes. On a table that is not ordered by the filter column, zone statistics prune far less, and no number here estimates that case. The data are unaudited and the queries are not TPC-H or ClickBench results, so none of these numbers is comparable with a published one.</p>
+  </section>
+
+  <aside class="in-code">
+    <header><span class="crate">experimental</span><code class="path">crates/scandal-bench/src/tpch_gen.rs</code><code class="sym">order_date_days</code><span class="loc">L402 @ a814d0b</span></header>
+    <pre><code>#[inline]
+fn order_date_days(ord_idx: usize, num_orders: usize) -&gt; i32 {
+    // Monotonic date trend across `1992-01-01` (`8035`) .. `1998-08-01` (`10439`) + tiny jitter
+    // so date predicates (`Q1`, `Q3`, `Q5`, `Q6`, `Q12`) prune realistic RowGroup/zone prefixes!
+    let span = 2_404i64;
+    let base = 8_035i64 + ((ord_idx as i64) * span) / (num_orders.max(1) as i64);
+    let jitter = (ord_idx % 5) as i64;
+    i32::try_from(base + jitter).unwrap_or(8_035)
+}</code></pre>
+  </aside>
+
+  <section class="prose">
+    <h3 id="baselines">Baselines and how they were configured</h3>
+    <p>Every ratio in this chapter is against one of the baselines in the table, run on the same machine and the same generated files. Two need a note. <span data-label="vortex-datafusion">vortex-datafusion today</span> is the same project's earlier scan path for Vortex files in DataFusion, run on the same Vortex files. It is not a competitor, and the comparison shows what the scan engine changes. <span data-label="df-parquet">DataFusion's built-in Parquet scan</span> is the scan a DataFusion user would otherwise run, with the options that help it switched on. No other engine's Vortex reader was run, and ClickHouse, Spark, Trino and Velox were not run at all.</p>
+  </section>
+
+  <div class="tbl-scroll tbl-wide">
+    <table class="tbl stack">
+      <thead><tr><th>Baseline</th><th>What was run</th><th>Used in</th></tr></thead>
+      <tbody>
+        <tr><td data-th="Baseline"><span data-label="df-parquet">DataFusion's built-in Parquet scan</span></td><td data-th="What was run">The DataFusion Parquet scan with the page index, pruning, filter pushdown, filter reordering, view types and statistics collection all enabled (<code class="path">crates/scandal-bench/benches/datafusion_tpch_clickbench.rs:1397</code>).</td><td data-th="Used in">TPC-H, ClickBench, memory</td></tr>
+        <tr><td data-th="Baseline"><span data-label="vortex-datafusion">vortex-datafusion today</span></td><td data-th="What was run">The <code>vortex-datafusion</code> crate's <code>VortexFormat</code> over the same Vortex files.</td><td data-th="Used in">TPC-H, ClickBench, memory</td></tr>
+        <tr><td data-th="Baseline"><span data-label="parquet-rs">parquet-rs Arrow reader</span></td><td data-th="What was run">The <code>parquet</code> crate's async Arrow reader over an object-store reader, with a projection mask. Filtered cases add a row filter and the optional page index (<code class="path">crates/scandal-bench/benches/parquet_vs_native.rs:561</code>).</td><td data-th="Used in">Standalone Parquet cases, fault suite</td></tr>
+        <tr><td data-th="Baseline"><span data-label="duckdb-read-parquet">DuckDB read_parquet</span></td><td data-th="What was run">DuckDB's own <code>read_parquet</code> on the same Parquet file.</td><td data-th="Used in">Two NVMe cases</td></tr>
+        <tr><td data-th="Baseline"><span data-label="vortex-v1">Vortex file reader v1</span>, <span data-label="vortex-v2">Vortex file reader v2 (scan_file)</span></td><td data-th="What was run">The two existing Vortex file readers, without an engine.</td><td data-th="Used in">Standalone Vortex cases</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <section class="prose">
+    <h3 id="geomean">Totals and the geometric mean</h3>
+    <p>A total adds wall times, so the longest queries dominate it. The <a class="term" data-term="geomean" href="glossary.html#g-geomean">geometric mean</a> multiplies per-query ratios and takes the root, so a query that halves from a hundred milliseconds counts as much as one that halves from ten seconds. This chapter prints both because they disagree: the Vortex path against <span data-label="vortex-datafusion" data-form="short">vortex-datafusion today</span> on S3 is <span class="num" data-num="tpch.s3.total_ratio.vx_vs_vortex_df">3.22×</span> by total and <span class="num" data-num="tpch.s3.geomean.vx_vs_vortex_df">2.99×</span> by geometric mean. The README also prints best-format geometric means, <span class="num" data-num="tpch.s3.geomean.best_vs_df_parquet">5.65×</span> against <span data-label="df-parquet" data-form="short">DataFusion Parquet</span> and <span class="num" data-num="tpch.s3.geomean.best_vs_vortex_df">3.46×</span> against <span data-label="vortex-datafusion" data-form="short">vortex-datafusion today</span>. They pick, per query, the faster of the two scan-engine formats, so no single configuration produced them.</p>
+
+    <h2 id="tpch">TPC-H: twenty-two queries on two media</h2>
+    <p>On the simulated store the scan engine reading Vortex files finishes the twenty-two queries in <span class="num" data-num="tpch.s3.scandal_vx.total_s">7.45</span> s with <span class="num" data-num="tpch.s3.scandal_vx.gets">214</span> GETs and <span class="num" data-num="tpch.s3.scandal_vx.mib">455.6</span> MiB. Reading Parquet files it takes <span class="num" data-num="tpch.s3.scandal_pq.total_s">11.49</span> s, <span class="num" data-num="tpch.s3.scandal_pq.gets">237</span> GETs and <span class="num" data-num="tpch.s3.scandal_pq.mib">1,121.6</span> MiB. <span data-label="df-parquet" data-form="short">DataFusion Parquet</span> takes <span class="num" data-num="tpch.s3.df_parquet.total_s">36.81</span> s and <span class="num" data-num="tpch.s3.df_parquet.gets">21,380</span> range requests (the simulator counts each range as a GET), which is <span class="num" data-num="tpch.s3.gets_ratio_vs_df_parquet">100×</span> the Vortex path's requests and <span class="num" data-num="tpch.s3.total_ratio.vx_vs_df_parquet">4.94×</span> its total time. <span data-label="vortex-datafusion" data-form="short">vortex-datafusion today</span> takes <span class="num" data-num="tpch.s3.vortex_df.total_s">24.03</span> s and reads <span class="num" data-num="tpch.s3.vortex_df.mib">2,276</span> MiB, which is <span class="num" data-num="tpch.s3.mib_ratio.vx_vs_vortex_df">5.0×</span> the Vortex path's bytes. The two scan-engine paths differ in bytes as well as requests: the Parquet path moves more than twice the bytes of the Vortex path. Both scan-engine formats beat both baselines on <span class="num" data-num="tpch.s3.wins">22/22</span> queries. The GET count of <span data-label="vortex-datafusion" data-form="short">vortex-datafusion today</span> and the byte count of <span data-label="df-parquet" data-form="short">DataFusion Parquet</span> were not recorded.</p>
+    <p>Local NVMe has no first-byte wait, and the ratios shrink. The Vortex path totals <span class="num" data-num="tpch.nvme.scandal_vx.total_ms">323.63</span> ms with a geometric mean of <span class="num" data-num="tpch.nvme.scandal_vx.geomean_ms">11.72</span> ms, against <span class="num" data-num="tpch.nvme.vortex_df.total_ms">331.87</span> and <span class="num" data-num="tpch.nvme.vortex_df.geomean_ms">12.05</span> ms for <span data-label="vortex-datafusion" data-form="short">vortex-datafusion today</span>. The Parquet path totals <span class="num" data-num="tpch.nvme.scandal_pq.total_ms">482.36</span> ms with a geometric mean of <span class="num" data-num="tpch.nvme.scandal_pq.geomean_ms">17.96</span> ms, against <span class="num" data-num="tpch.nvme.df_parquet.total_ms">545.86</span> and <span class="num" data-num="tpch.nvme.df_parquet.geomean_ms">21.20</span> ms for <span data-label="df-parquet" data-form="short">DataFusion Parquet</span>: <span class="num" data-num="tpch.nvme.pq_vs_df_parquet.total_ratio">1.13×</span> by total and <span class="num" data-num="tpch.nvme.pq_vs_df_parquet.geomean_ratio">1.18×</span> by geometric mean. The same Parquet path against the same baseline gains <span class="tag-d">D</span><span class="num" data-num="tpch.s3.total_ratio.pq_vs_df_parquet">3.20×</span> by total on the simulated store. Engine, files and baseline are unchanged between the two media, so the medium accounts for the difference: most of the advantage over <span data-label="df-parquet" data-form="short">DataFusion Parquet</span> is an object-store advantage.</p>
+    <p>Q6 is the most favourable case. On the Parquet file, through the same core, it takes <span class="num" data-num="q6.s3.gets_scandal">1</span> GET and <span class="num" data-num="q6.s3.pq_ms">111.68</span> ms where <span data-label="df-parquet" data-form="short">DataFusion Parquet</span> takes <span class="num" data-num="q6.s3.gets_baseline">405</span> range requests (counted per range by the simulator), a speedup of <span class="num" data-num="q6.s3.speedup_pq">11.77×</span>. The single GET follows from two facts: the footer and zone statistics were cached at registration, and on object storage the adapter passes no morsel target, so the surviving rows are read as whole runs and not cut into the 16,384-row windows of the local-NVMe shape. The <span data-label="df-parquet" data-form="short">DataFusion Parquet</span> wall time of <span class="num" data-num="q6.s3.baseline_ms">1,314</span> ms is derived as the product of those two values and was not measured, and the repository does not break the <span class="num" data-num="q6.s3.gets_baseline">405</span> range requests down.</p>
+  </section>
+
+  <figure class="fig" id="fig-bench-explorer" data-fig="8.1" data-h="430" data-h-sm="400">
+    <div class="fig-controls" role="group" aria-label="Benchmark explorer controls">
+      <div class="seg" role="radiogroup" aria-label="Suite">
+        <button type="button" role="radio" aria-checked="true" data-value="tpch">TPC-H</button>
+        <button type="button" role="radio" aria-checked="false" data-value="clickbench">ClickBench</button>
+        <button type="button" role="radio" aria-checked="false" data-value="standalone">Standalone readers</button>
+        <button type="button" role="radio" aria-checked="false" data-value="drivers">Drivers</button>
       </div>
-      <div class="lab-body">
-        <div class="controls-row">
-          <div class="control-group">
-            <span class="control-label">Workload:</span>
-            <div id="ev-query-chips" style="display:flex;gap:0.35rem;flex-wrap:wrap;"></div>
-          </div>
-          <div class="control-group">
-            <span class="control-label">Selectivity:</span>
-            <input type="range" id="ev-sel-slider" min="0" max="1000" value="320" style="width:155px;">
-            <code id="ev-sel-label" style="min-width:56px;text-align:right;">1.9%</code>
-          </div>
-          <div class="control-group">
-            <button type="button" class="btn primary" id="ev-satisfy-btn">✓ Two-Sided Satisfy: ON</button>
-            <button type="button" class="btn subtle-active" id="ev-dyn-btn">⚡ Runtime DynamicFilter: ON</button>
-          </div>
-        </div>
-
-        <!-- Live Conjunct Status Cards -->
-        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.5rem;">
-          <span class="control-label">Compiled Conjuncts &amp; EWMA Execution Order (<code>score = cost_ns / (1 − sel)</code>):</span>
-          <code id="ev-rowset-badge" style="color:var(--accent);font-weight:700;">RowSet::Bitmap</code>
-        </div>
-        <div class="conjunct-grid" id="ev-conjunct-cards"></div>
-
-        <!-- 64-Zone Outcome Strip -->
-        <div style="margin:0.85rem 0 0.4rem;">
-          <span class="control-label">64 Morsel Zones (8,192 rows/zone):</span>
-          <div class="cell-strip" id="ev-zone-strip"></div>
-          <div class="zone-legend">
-            <span>▢ Dashed = Falsified (0 I/O)</span>
-            <span style="color:var(--teal);">■ Teal = Satisfied (Filter Col Skipped!)</span>
-            <span style="color:var(--accent);">■ Blue = Uncertain → Evaluated &amp; Late-Materialized</span>
-          </div>
-        </div>
-
-        <!-- SVG Waterfall -->
-        <div class="svg-stage" id="ev-svg-wrap" style="margin-top:0.9rem;"></div>
-
-        <div class="metrics-grid" id="ev-metrics"></div>
-        <div class="status-banner ok" id="ev-insight-banner"></div>
+      <div class="seg" role="radiogroup" aria-label="Medium">
+        <button type="button" role="radio" aria-checked="true" data-value="s3">Simulated S3</button>
+        <button type="button" role="radio" aria-checked="false" data-value="nvme">Local NVMe</button>
+      </div>
+      <div class="seg" role="radiogroup" aria-label="Metric">
+        <button type="button" role="radio" aria-checked="true" data-value="time">Wall time</button>
+        <button type="button" role="radio" aria-checked="false" data-value="gets">GETs</button>
+        <button type="button" role="radio" aria-checked="false" data-value="speed">Speedup</button>
       </div>
     </div>
+    <div class="fig-stage" role="group" aria-label="Recorded benchmark values, one row per query or case"></div>
+    <div class="fig-readout" aria-live="polite"></div>
+    <figcaption><span class="fig-num">Figure 8.1</span>In the default view (TPC-H on simulated S3, wall time, log scale) the markers of both scan-engine paths sit to the left of both baselines wherever both are recorded, which is the 22 of 22 result; Q6's DataFusion Parquet marker is derived. Each row is one query or case and each marker is one engine's recorded value; select a row for exact values and its source run. A ring marks a derived value, a diamond marks a scan-engine value whose source does not name the format, and "not recorded" means no source has a value.</figcaption>
+  </figure>
 
-    <article class="prose">
-      <section class="chapter">
-        <span class="section-num">3.2 · Adaptive RowSet &amp; Values-First Dictionary Evaluation</span>
-        <h2>Never Paying Dense Costs for Sparse (or Unfiltered) Data</h2>
-        <p>
-          Once coarse metadata pruning finishes on a morsel, the surviving candidate rows are tracked in an adaptive <code>RowSet</code> enum rather than forcing every stage through a fixed 65,536-bit mask:
-        </p>
-        <ul>
-          <li><strong><code>RowSet::Empty</code> / <code>RowSet::Range(start..end)</code> (24 bytes):</strong> Zero-allocation fast paths when a zone is completely pruned or 100% surviving.</li>
-          <li><strong><code>RowSet::Indices(Arc&lt;[u64]&gt;)</code> (&lt; 1.5% selectivity):</strong> Point and Bloom-filtered hits gather matching row positions directly without scanning thousands of all-zero bitmap words.</li>
-          <li><strong><code>RowSet::Bitmap</code> &amp; <code>RowSet::Runs</code> (mid / high selectivity):</strong> 64-bit word-level SIMD intersections for dense filters, coalescing into contiguous <code>Range&lt;u64&gt;</code> runs when page readers slice compressed streams.</li>
-          <li><strong><code>RowSet::Roaring</code> (Lakehouse Delete Vectors):</strong> Intersects Iceberg v3 Puffin 64-bit deletion vectors lazy-loaded <em>only</em> after zone pruning confirms a file actually has surviving rows.</li>
-        </ul>
+  <section class="prose">
+    <p>The per-query values, like every number here, were recorded from earlier benchmark runs at <code>a814d0b</code> and not re-measured for this explainer. They come from three runs: a twelve-query run, a seventeen-query run and the final sweep over all twenty-two queries. Each source prints some queries and some columns, so the table has gaps. The figure writes "not recorded" where no source has a value and never interpolates one, and the readout names the run behind each row. The same figure covers the ClickBench, standalone-reader and driver cases below, with each row's baseline in its legend.</p>
+    <p>Figure 8.2 tests the obvious explanation for the S3 results, that the speedup is the reduction in range requests.</p>
+  </section>
 
-        <h3>Evaluating Dictionaries Before Codes, and Cheap Filters Before Expensive Ones</h3>
-        <p>
-          When multiple conjuncts remain <code>Uncertain</code> on a morsel, <code>scandal</code> avoids two classic CPU traps before touching any payload column:
-        </p>
-        <p>
-          First, when a column is lowered to <code>Plan::Dict { codes, values }</code> (verified 100% dictionary-encoded via Parquet <code>page_encoding_stats</code> or Vortex <code>DictLayout</code>), the worker fetches and evaluates the predicate against the compact <code>values</code> dictionary <em>first</em>. If zero dictionary entries match <code>url LIKE '%google%'</code>, the RLE code pages are never even fetched from disk or S3. If 3 out of 1,000 entries match, string matching collapses into a cheap <code>u32</code> code membership test over the RLE stream. Conversely, non-filtered projection dictionary columns bypass <code>DictArray</code> allocation altogether and fuse multi-page RLE codes directly into flat Arrow/Vortex arrays in a single pass.
-        </p>
-        <p>
-          Second, residual conjuncts are ordered dynamically per worker using an exponentially weighted moving average (EWMA) of observed <code>eval_ns / (1.0 - selectivity)</code>. A 1-nanosecond integer range check that eliminates 90% of rows automatically moves ahead of a UTF-8 substring search, adapting on the fly if data distribution shifts mid-file.
-        </p>
+  <figure class="fig" id="fig-gets-vs-time" data-fig="8.2" data-h="340" data-h-sm="360">
+    <div class="fig-stage" role="group" aria-label="GET reduction against speedup, one dot per query"></div>
+    <div class="fig-readout" aria-live="polite"></div>
+    <figcaption><span class="fig-num">Figure 8.2</span>Thirteen of the twenty-two queries have a scan-engine GET count, a baseline GET count and a speedup against <span data-label="df-parquet" data-form="short">DataFusion Parquet</span>, and a dot is one query; Q6 is blue. Q9 sits at nearly the same GET reduction as Q6 with under a third of its speedup.</figcaption>
+  </figure>
 
-        <div class="callout-note">
-          <strong>Design Note — Property-Driven Custom Host Functions (<code>ScalarFnProperties</code>):</strong>
-          Host engines often push down domain-specific expressions like <code>date_trunc('day', ts) = '2025-03-01'</code> or <code>bucket(16, user_id) = 3</code>. Rather than hardcoding every host SQL function ID into the scan engine, a host implements <code>ScalarFnProperties</code> declaring algebraic contracts—<code>is_null_strict</code>, <code>is_infallible</code> (safe on unreferenced dictionary values), <code>stat_falsify</code>, and <code>stat_satisfy</code>—allowing custom predicates to plug directly into <code>FalsifyExpr</code>, <code>SatisfyExpr</code>, and <code>Plan::Dict</code> pushdown.
-        </div>
+  <section class="prose">
+    <p>Over the <span class="tag-d">D</span><span class="num" data-num="evidence.gets_scatter.plotted">13</span> queries that have all three values, the rank correlation between GET reduction and speedup is <span class="tag-d">D</span><span class="num" data-num="evidence.gets_scatter.rho">0.10</span>. Q9 and Q6 have nearly the same reduction, <span class="num" data-num="q9.s3.gets_reduction">342×</span> (<span class="num" data-num="q9.s3.gets_baseline">4,103</span> GETs to <span class="num" data-num="q9.s3.gets_scandal">12</span>) and <span class="num" data-num="q6.s3.gets_baseline">405</span> to <span class="num" data-num="q6.s3.gets_scandal">1</span>, and speedups of <span class="num" data-num="q9.s3.speedup">3.32×</span> and <span class="num" data-num="q6.s3.speedup_pq">11.77×</span>.</p>
+    <p>Two properties of the simulator are consistent with this, and no experiment separates them. First, bytes cost time. At <span class="num" data-num="method.bandwidth_mib_s">100</span> MiB/s the <span class="num" data-num="tpch.s3.vortex_df.mib">2,276</span> MiB of <span data-label="vortex-datafusion" data-form="short">vortex-datafusion today</span> take <span class="tag-d">D</span><span class="num" data-num="evidence.transfer.vortex_df_s">22.8</span> s to transfer, the <span class="num" data-num="tpch.s3.scandal_pq.mib">1,121.6</span> MiB of the Parquet path <span class="tag-d">D</span><span class="num" data-num="evidence.transfer.scandal_pq_s">11.2</span> s and the <span class="num" data-num="tpch.s3.scandal_vx.mib">455.6</span> MiB of the Vortex path <span class="tag-d">D</span><span class="num" data-num="evidence.transfer.scandal_vx_s">4.6</span> s, ignoring the starting allowance of five MiB per query. The measured totals are <span class="num" data-num="tpch.s3.vortex_df.total_s">24.03</span>, <span class="num" data-num="tpch.s3.scandal_pq.total_s">11.49</span> and <span class="num" data-num="tpch.s3.scandal_vx.total_s">7.45</span> s, so on this link most of the wall time of the larger totals is transfer. Second, a call with many ranges is counted as many GETs and charged one first-byte wait, so the counter measures a baseline's batching habits as well as its latency cost.</p>
+    <p>Filter-first reads with announcements save decode work and not object-store bytes, because the first round already fetches the announced columns, so the byte savings come from pruning and not from ordering. We conclude that the S3 ratios reflect bytes and calls jointly in this simulator. The repository holds no experiment that separates them, and the byte count of <span data-label="df-parquet" data-form="short">DataFusion Parquet</span> was not recorded, so the largest baseline cannot be checked this way. A faster link would make bytes cheaper and leave the first-byte wait unchanged; the simulator does not say where a real bucket sits.</p>
 
-        <div class="callout-note">
-          <strong>Design Note — IEEE-754 Float <code>±0.0</code> &amp; <code>NaN</code> Soundness Guards:</strong>
-          Floating-point statistics in Parquet carry subtle edge cases: under IEEE-754 equality <code>-0.0 == +0.0</code>, so a zone recording <code>min = +0.0</code> can legitimately contain <code>-0.0</code> bit patterns; legacy writers may emit <code>ColumnOrder::UNDEFINED</code> or deprecated <code>min</code>/<code>max</code> fields; and a <code>NaN</code> bound invalidates ordered comparisons. <code>scandal</code>’s <code>CompareMode::Float</code> widens zero bounds (<code>+0.0 → -0.0</code> on lower bounds, <code>-0.0 → +0.0</code> on upper bounds) and rejects <code>NaN</code> or undefined-order stats—unlocking safe float zone pruning without requiring Parquet’s optional <code>NanCount</code>.
-        </div>
-      </section>
-    </article>
-    <section class="callout-note">
-      <strong>Further Reading &amp; Related Work:</strong>
-      <a href="https://db.cs.cmu.edu/papers/2025/p19-prammer.pdf" target="_blank" rel="noopener">Prammer et al. (CIDR 2025, <em>Towards Functional Decomposition of Storage Formats</em>)</a> (SAL decoupled from compression blocks) ·
-      Abadi et al. (ICDE 2007, <em>Materialization Strategies in a Column-Oriented DBMS</em>).
-    </section>
-  </main>
+    <h2 id="clickbench">ClickBench-shaped data at one and ten million rows</h2>
+    <p>Q0, a COUNT(*), is answered by DataFusion's own statistics path from the provider's exact row count, so it reads no data and issues <span class="num" data-num="cb.q0.1m.gets">0</span> GETs; the opt-in aggregate-pushdown rules are not involved. Its speedup is <span class="num" data-num="cb.q0.1m.speedup_vs_vortex_df">509×</span> against <span data-label="vortex-datafusion" data-form="short">vortex-datafusion today</span> and <span class="num" data-num="cb.q0.1m.speedup_vs_df_parquet">217×</span> against <span data-label="df-parquet" data-form="short">DataFusion Parquet</span> at one million rows, and <span class="num" data-num="cb.q0.10m.speedup_vs_vortex_df">5,528×</span> against <span data-label="vortex-datafusion" data-form="short">vortex-datafusion today</span> at ten million, each versus a baseline path that did not answer from statistics in that run. The ratio grows with the table because the baselines scan it and the scan engine does not, so it measures the cost of the baselines and says nothing about the engine's speed. Selective queries land lower: Q1 is <span class="num" data-num="cb.q1.10m.speedup_vs_vortex_df">58.8×</span> faster than <span data-label="vortex-datafusion" data-form="short">vortex-datafusion today</span> on the simulated store and <span class="num" data-num="cb.q1.10m.nvme_speedup_vs_vortex_df">1.78×</span> on NVMe. Queries that read most of the data land lowest. Q23, a URL LIKE with a GROUP BY, reads the Parquet file with <span class="num" data-num="cb.q23.10m.gets">17</span> GETs where <span data-label="df-parquet" data-form="short">DataFusion Parquet</span> uses <span class="num" data-num="cb.q23.10m.gets_baseline">1,501</span>, and is <span class="tag-d">D</span><span class="num" data-num="cb.q23.10m.speedup">1.53×</span> faster; Q20, a substring scan, is <span class="tag-d">D</span><span class="num" data-num="cb.q20.10m.speedup">1.52×</span> faster. Because the generator clusters campaign ids, Q1 shows the pruned case by construction.</p>
 
-  <script src="data.js"></script>
-  <script src="shell.js"></script>
-  <script>
-    window.SCANDAL_SHELL.init(3);
-  </script>
-  <script src="evidence.js"></script>
+    <h2 id="standalone">Readers without an engine</h2>
+    <p>The standalone benches remove the query engine and keep the generated data and the simulated store. The scan engine's Parquet reader is compared with parquet-rs and wins <span class="num" data-num="parquet.standalone.wins">14/14</span> cases. On NVMe it is faster by <span class="num" data-num="parquet.standalone.nvme_range">12.14–42.4×</span>, and on a ClickBench-shaped case of one million rows it issues <span class="num" data-num="parquet.standalone.gets_ratio">35.3×</span> fewer GETs. The two readers produce different in-memory forms, Vortex arrays and Arrow arrays, so the work each does is not identical. A thousand-column table with five projected columns takes <span class="num" data-num="wide_1k.s3.ms">54.35</span> ms and <span class="num" data-num="wide_1k.s3.gets">1</span> GET on the simulated store.</p>
+    <p>Inside DuckDB the scan engine's table function matches DuckDB's own <span data-label="duckdb-read-parquet" data-form="short">DuckDB read_parquet</span>: <span class="num" data-num="duckdb.q1.scandal_ms">19.34</span> against <span class="num" data-num="duckdb.q1.native_ms">20.69</span> ms on a seven-column Q1, and <span class="num" data-num="duckdb.proj.scandal_ms">2.88</span> against <span class="num" data-num="duckdb.proj.native_ms">3.14</span> ms on a two-column projection of a wide table, both on NVMe. The two cases differ by less than ten percent, and with no recorded variance they support parity and nothing more.</p>
+
+    <h2 id="patterns">Probes, merges and deletes</h2>
+    <p>The <a href="patterns.html">patterns chapter</a> explains these mechanisms; this section states what was measured. Every case is design validation: a test or benchmark of a driver that no engine host runs by default. The baseline of each case is the same engine without the mechanism, so the cases show what a mechanism buys and compare with no other system. A sorted semi-join with a key set of one in ten thousand rows over six million rows skips <span class="num" data-num="sorted_probe.sf1.zones_skipped">727 of 733</span> zones and runs <span class="num" data-num="sorted_probe.sf1.speedup">19.0×</span> faster than a full scan on NVMe with eight threads; against the simulated store it reads <span class="num" data-num="sorted_probe.sf1.s3_bytes_ratio">65.0×</span> fewer bytes. A wave of a thousand point lookups has a warm median of <span class="num" data-num="probe.s3.p50_ms">0.50</span> ms, <span class="num" data-num="probe.s3.speedup">107.1×</span> faster than the same probe without its cache; the ratio is a cache hit against one simulated 50 ms first byte. A merge test needs <span class="num" data-num="merge.gets">12</span> GETs where a naive merge needs <span class="num" data-num="merge.gets_baseline">33</span>, and <span class="num" data-num="merge.passthrough">6 of 10</span> zones pass through unread. Four-way compaction through the passthrough writer runs <span class="num" data-num="merge.writer.keepall">3.21×</span> (keep all) and <span class="num" data-num="merge.writer.lww">4.08×</span> (last write wins) faster, and the sources do not name the baseline of those two ratios. Applying a delete mask to six million rows takes <span class="num" data-num="deletes.50.after_ms">0.98</span> ms against <span class="num" data-num="deletes.50.before_ms">9.66</span> ms for bit-by-bit iteration when half the rows are deleted.</p>
+    <p>The router result uses <span class="num" data-num="router.nodes">16</span> probe readers inside one process, each with its own cache, and not sixteen machines. With bounded load the busiest node reaches a load factor of <span class="num" data-num="router.max_load">1.25×</span> where strict jump hashing reaches <span class="num" data-num="router.jump_max_load">3.64×</span>, and the cluster issues <span class="num" data-num="router.gets_ratio">3.75×</span> fewer GETs than round-robin routing.</p>
+
+    <h2 id="cited">Results cited by other chapters</h2>
+    <p>Two figures in the planning and execution chapters have their sources here. The runtime-filter result of <a href="plan.html#runtime">chapter 4</a> comes from the embedding benchmark: a join that keeps 0.1% of a six-million-row Vortex file publishes mid-scan, and the scan drops <span class="num" data-num="dynfilter.zones_pruned">725 of 733</span> zones, runs <span class="num" data-num="dynfilter.nvme.speedup">16.5×</span> faster than the unpruned scan on NVMe with eight threads and reads <span class="num" data-num="dynfilter.nvme.bytes_ratio">70×</span> fewer bytes (<code>docs/BLOG_SCAN_ENGINE_MXN.md</code>); its baseline is the same file scanned without the runtime filter. The <a href="execution.html#war-story">per-morsel session</a> figure of <span class="num" data-num="session.cpu_pct">74%</span> of scan CPU is a profile of a ClickBench-shaped scan on NVMe, and the fix moved that scan from <span class="num" data-num="session.before_ms">15.48</span> to <span class="num" data-num="session.after_ms">1.37</span> ms (<code>docs/BLOG_NOTES.md</code>, <code>docs/UPSTREAM_VORTEX.md</code>). It is a finding about one defect, not a comparison with another engine.</p>
+
+    <h2 id="memory">Memory under a budget</h2>
+    <p>The scale-factor-ten run holds sixty million lineitem rows in sixteen partition files and scans them under a <span class="num" data-num="memory.sf10.budget_mib">64</span> MiB segment budget. The Parquet Q6 filter runs at <span class="num" data-num="memory.sf10.q6_rows_per_s">1.10B</span> rows per second (<span class="num" data-num="memory.sf10.q6_gib_s">15.0</span> GiB/s) with a resident set of <span class="num" data-num="memory.sf10.rss_mib">135</span> MiB, and the budget gauge ends at zero bytes in use. The harness sets in-flight bytes to half of the stated budget. Through DataFusion, Q1 takes <span class="num" data-num="memory.sf10.q1_ms">189.15</span> ms and the process resident set grows by <span class="num" data-num="memory.sf10.q1_rss_delta_mib">+0.1</span> MiB, where <span data-label="vortex-datafusion" data-form="short">vortex-datafusion today</span> grows by <span class="num" data-num="memory.sf10.q1_rss_delta_vortex_df_mib">+485.7</span> MiB. The resident set covers the whole process, while the budget bounds buffered segment bytes, which is why <span class="num" data-num="memory.sf10.rss_mib">135</span> MiB sits above <span class="num" data-num="memory.sf10.budget_mib">64</span>. The growth of <span data-label="df-parquet" data-form="short">DataFusion Parquet</span> was not recorded.</p>
+
+    <h2 id="losses">Where it does not win</h2>
+    <p>On NVMe the Parquet path loses to <span data-label="df-parquet" data-form="short">DataFusion Parquet</span> on <span class="num" data-num="tpch.nvme.pq_vs_df_parquet.losses">5</span> of twenty-two queries (<span class="num" data-num="tpch.nvme.pq_vs_df_parquet.wins">17/22</span> wins), and the Vortex path beats <span data-label="vortex-datafusion" data-form="short">vortex-datafusion today</span> on only <span class="num" data-num="tpch.nvme.vx_vs_vortex_df.wins">12/22</span>. The recorded sources do not identify the losing queries. Local NVMe has no first-byte wait for the engine's request scheduling to hide, which matches the smaller gap, but no experiment isolated it. The stream adapter adds <span class="num" data-num="host.stream_pct">+0.7–4.6%</span> over the raw scan.</p>
+    <p>One earlier loss was a statistics defect and not a property of the engine. With the scan's statistics missing, DataFusion's join selection inverted the build and probe sides of Q7, Q8, Q9 and Q21. Supplying row counts, compressed byte sizes and per-column bounds together moved Q21 from <span class="num" data-num="q21.nvme.before_ms">50.6</span> to <span class="num" data-num="q21.nvme.after_ms">18.46</span> ms, Q7 from <span class="num" data-num="q7.nvme.before_ms">29.4</span> to <span class="num" data-num="q7.nvme.after_ms">10.90</span> ms, Q8 from <span class="num" data-num="q8.nvme.before_ms">23.6</span> to <span class="num" data-num="q8.nvme.after_ms">11.43</span> ms and Q9 from <span class="num" data-num="q9.nvme.before_ms">30.5</span> to <span class="num" data-num="q9.nvme.after_ms">17.74</span> ms. The development notes record a total deficit of <span class="num" data-num="stats_fix.nvme.deficit_ms">54.8</span> ms becoming a lead of <span class="num" data-num="stats_fix.nvme.lead_ms">8.92</span> ms and do not name the baseline of that comparison. The repository does not isolate which of the three statistics mattered. No recorded NVMe loss on Q21 remains.</p>
+
+    <h2 id="correctness">How correctness is tested</h2>
+    <p>Three mechanisms apply. (1) Every DataFusion benchmark query is compared across engines: the first engine's warm-up output becomes the reference, a later engine whose output differs fails the run, and so does a query that returns no rows (<code class="path">crates/scandal-bench/benches/datafusion_tpch_clickbench.rs:1214</code>). (2) The row set and the probe kernels carry tests against brute-force oracles, and the concurrency primitives are model-checked under Loom. (3) Ten stress classes, listed below, each name a workload and a pass condition. The fault class injects TCP resets on a loopback HTTP range server every seventh request: <span class="num" data-num="fault.recovered">82 of 82</span> resets over <span class="num" data-num="fault.requests">580</span> requests were recovered, with <span class="num" data-num="fault.retries_ratio">10.7–16×</span> fewer total retries than parquet-rs. A fixed reset schedule tests recovery and result correctness, not the range of failures a real service produces.</p>
+  </section>
+
+  <div class="tbl-scroll tbl-wide">
+    <table class="tbl stack">
+      <thead><tr><th>Suite id</th><th>Class</th><th>What it exercises</th><th>Where it runs</th></tr></thead>
+      <tbody>
+        <tr><td data-th="Suite id">S0</td><td data-th="Class">Kernel chaos</td><td data-th="What it exercises">Model-checked cursor, flight table and waiter; sixteen workers under a two-MiB segment budget</td><td data-th="Where it runs"><code class="path">kernel/cursor.rs</code>, <code class="path">sync/flight.rs</code>, <code class="path">sync/waiter.rs</code> (feature <code>loom</code>); <code class="path">budget/segment_budget.rs</code></td></tr>
+        <tr><td data-th="Suite id">S1</td><td data-th="Class">Dictionary and variant</td><td data-th="What it exercises">Dictionary pushdown with nullable and unreferenced values, string matching over compressed strings, shredded variants</td><td data-th="Where it runs"><code class="path">crates/scandal/tests/chaos_gates.rs</code></td></tr>
+        <tr><td data-th="Suite id">S2</td><td data-th="Class">Very wide schemas</td><td data-th="What it exercises">Ten thousand columns with five projected</td><td data-th="Where it runs"><code class="path">crates/scandal/tests/chaos_gates.rs</code></td></tr>
+        <tr><td data-th="Suite id">S3</td><td data-th="Class">Deep nullable structs</td><td data-th="What it exercises">Sixteen levels of nesting with parent nulls, and Iceberg initial defaults</td><td data-th="Where it runs"><code class="path">crates/scandal/tests/chaos_gates.rs</code></td></tr>
+        <tr><td data-th="Suite id">S4</td><td data-th="Class">Large lists</td><td data-th="What it exercises">Very wide list fan-out; the offsets permit is dropped before elements are requested</td><td data-th="Where it runs"><code class="path">crates/scandal/tests/chaos_gates.rs</code></td></tr>
+        <tr><td data-th="Suite id">S5</td><td data-th="Class">Maps and vectors</td><td data-th="What it exercises">Filtered fixed-size vector lists skip unmatched vectors before decoding</td><td data-th="Where it runs"><code class="path">crates/scandal/tests/chaos_gates.rs</code></td></tr>
+        <tr><td data-th="Suite id">S6</td><td data-th="Class">Iceberg deletes</td><td data-th="What it exercises">Deletion vectors through SQL; pruned files issue no delete reads</td><td data-th="Where it runs"><code class="path">crates/scandal-datafusion/tests/df_e2e.rs</code></td></tr>
+        <tr><td data-th="Suite id">S7</td><td data-th="Class">Mixed formats</td><td data-th="What it exercises">One scan over Vortex, Parquet, ORC and delete-filtered children; aggregate semantics across engine configurations</td><td data-th="Where it runs"><code class="path">crates/scandal-bench/tests/mixed_format_s7.rs</code>, <code class="path">chaos_gates.rs</code></td></tr>
+        <tr><td data-th="Suite id">S8</td><td data-th="Class">Object-store faults</td><td data-th="What it exercises">Loopback HTTP range server with latency, jitter, resets and timeouts; the bench fails if rows differ or no reset occurs</td><td data-th="Where it runs"><code class="path">crates/scandal-bench/benches/sim_cloud.rs</code>, <code class="path">crates/scandal-bench/src/http_proxy.rs</code></td></tr>
+        <tr><td data-th="Suite id">S9</td><td data-th="Class">Slice pinning</td><td data-th="What it exercises">Small retained slices detach from large coalesced buffers; run-end chunking stays capped</td><td data-th="Where it runs"><code class="path">crates/scandal/tests/chaos_gates.rs</code></td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <section class="prose">
+    <h3 id="wrong-results">Known wrong-result paths</h3>
+    <p>Three paths can return wrong rows. Each sits inside a filter that the DataFusion adapter reports to the optimizer as <code>Exact</code> (<code>crates/scandal-datafusion/src/provider.rs:1052</code>), so DataFusion does not re-check the rows the scan returns.</p>
+    <ol>
+      <li><strong>Skipped conjuncts.</strong> <code>Worker::start_lease</code> evaluates the unsatisfied conjuncts only when the lease's plan is a struct, a dictionary, or a bare leaf with an active runtime filter (<code>crates/scandal/src/scan/worker.rs:1032-1038</code>). A lease whose plan is a multi-child <code>Concat</code>, a bare leaf under a static filter, or a <code>Nested</code> goes straight to projection with those conjuncts unapplied.</li>
+      <li><strong>Pending or failed delete fetch.</strong> The worker polls <code>fetch_deleted</code> once with a no-op waker and drops the future, so a source that is not ready, or that errs, leaves deleted rows live (<code>worker.rs:785-799</code> and <code>:917-933</code>; see <a href="patterns.html#deletes">deletes</a>).</li>
+      <li><strong>Float equality.</strong> The adapter compiles <code>col = literal</code> on a float column, for any literal but NaN, to an IEEE-754 comparison (<code>crates/scandal-datafusion/src/expr.rs:632-639</code>; <code>worker.rs:1957-1960</code>). DataFusion's own equality orders floats totally, so <code>col = 0.0</code> returns rows holding <code>-0.0</code> that DataFusion would not.</li>
+    </ol>
+  </section>
+
+  <section class="prose">
+    <h2 id="open-experiments">Open experiments</h2>
+    <p>Each experiment below would turn a caveat of this chapter into a measurement. None has been run.</p>
+    <ul>
+      <li>Baseline range counts through an <code>object_store</code> client that coalesces ranges, or through an HTTP proxy that counts real requests.</li>
+      <li>Baseline byte counts for DataFusion Parquet and for <span data-label="vortex-datafusion" data-form="short">vortex-datafusion today</span>.</li>
+      <li>A bandwidth and first-byte sweep, to separate the cost of bytes from the cost of calls.</li>
+      <li>DataFusion's Parquet scan with the same coalescing and announcement added, to ablate the scan scheduler.</li>
+      <li>The scan scheduler with arrow-rs decoders, to separate planning from Vortex arrays.</li>
+      <li>Shuffled data and dbgen-ordered data, where date pruning does not work by construction.</li>
+      <li>Scale factor 10 or more against a real bucket.</li>
+      <li>A filtered aggregate where zones are proved in, which the current benchmarks do not include.</li>
+      <li><code>ORDER BY ... LIMIT</code> against DataFusion 56 with sort pushdown.</li>
+      <li>A Parquet conformance run (<code>parquet-testing</code>) and an <code>sqllogictest</code> run.</li>
+      <li>Differential fuzzing against DataFusion, including <code>-0.0</code>, NaN and NULL.</li>
+    </ul>
+  </section>
+
+  <section class="limits">
+    <h2 id="limits">Limits, in one table</h2>
+    <div class="tbl-scroll tbl-wide">
+      <table class="tbl stack">
+        <thead><tr><th>Limit</th><th>What it means for the numbers</th><th>Where</th></tr></thead>
+        <tbody>
+          <tr><td data-th="Limit">Status</td><td data-th="What it means for the numbers">Developed in the <code>scandal</code> repository and being upstreamed into the Vortex crates; it is not in a Vortex release. The I/O scheduler corresponds to Vortex pull request <code>12594</code>, unmerged at revision <code>abf3b3aa</code>.</td><td data-th="Where"><a href="glossary.html#crate-map">crate map</a></td></tr>
+          <tr><td data-th="Limit">Provenance</td><td data-th="What it means for the numbers">The numbers are recorded from earlier benchmark runs at <code>a814d0b</code>, taken from the repository's README, notes and bench output as recorded in the explainer's data file. None was re-measured for this explainer. Each number's hover card names its source.</td><td data-th="Where"><a href="#method">Method</a></td></tr>
+          <tr><td data-th="Limit">Storage model</td><td data-th="What it means for the numbers">The object store is simulated: one fixed first-byte wait, one shared bandwidth cap, no throttling responses and no tail latency, and every range counted as a GET. No run used a real object store.</td><td data-th="Where"><a href="#storage">Storage</a></td></tr>
+          <tr><td data-th="Limit">Faults</td><td data-th="What it means for the numbers">The TPC-H and ClickBench runs inject none. Resets appear only in the loopback proxy of the fault suite, on a fixed schedule.</td><td data-th="Where"><a href="#correctness">Correctness</a></td></tr>
+          <tr><td data-th="Limit">Data</td><td data-th="What it means for the numbers">Generated, date-clustered and unaudited. Pruning results are an upper bound for tables ordered by the filter column and say nothing about tables that are not. No result is comparable with a published TPC-H or ClickBench number.</td><td data-th="Where"><a href="#data">Data</a></td></tr>
+          <tr><td data-th="Limit">Cold start</td><td data-th="What it means for the numbers">Footers are cached for every engine before timing, and the scan engine caches footers and zone statistics at registration, so GET counts exclude footer reads and no cold-start count exists.</td><td data-th="Where"><a href="#counting">Counting</a></td></tr>
+          <tr><td data-th="Limit">Variance</td><td data-th="What it means for the numbers">One machine, three timed iterations, the median reported, no variance recorded. Differences of a few percent are not resolved.</td><td data-th="Where"><a href="#machine">Machine</a></td></tr>
+          <tr><td data-th="Limit">Gaps and mixed runs</td><td data-th="What it means for the numbers">Per-query values come from three runs and many cells are not recorded. Best-format geometric means choose a format per query.</td><td data-th="Where"><a href="#tpch">TPC-H</a>, <a href="#geomean">geometric mean</a></td></tr>
+          <tr><td data-th="Limit">Derived values</td><td data-th="What it means for the numbers">Q6's <span data-label="df-parquet" data-form="short">DataFusion Parquet</span> wall time, its zone counts, GET reductions and transfer times are derived. The engine does not count Q6's contained zones and does not prove them in: it proves a zone in only for exact-constant zones, through the one zone source that reports per-zone statistics. The Q6 endpoint is measured on the Parquet file, and its baseline GETs are not decomposed.</td><td data-th="Where"><a href="#tpch">TPC-H</a>, <a href="plan.html#limits">planning limits</a></td></tr>
+          <tr><td data-th="Limit">Cause of the S3 ratios</td><td data-th="What it means for the numbers">The ratios are not split into bytes and calls, the simulator charges one wait per call and counts every range (a coalescing real client would send fewer requests), and the byte count of <span data-label="df-parquet" data-form="short">DataFusion Parquet</span> was not recorded.</td><td data-th="Where"><a href="#tpch">TPC-H</a></td></tr>
+          <tr><td data-th="Limit">Baselines</td><td data-th="What it means for the numbers"><span data-label="vortex-datafusion" data-form="short">vortex-datafusion today</span> is the project's earlier path and not a competitor. Driver baselines are the same engine without the mechanism, and the baseline of the compaction ratios is not named. No other engine's Vortex reader was run.</td><td data-th="Where"><a href="#baselines">Baselines</a>, <a href="#patterns">Patterns</a></td></tr>
+          <tr><td data-th="Limit">Engines reached</td><td data-th="What it means for the numbers">The DataFusion adapter implements filter, statistics, dynamic-filter and limit hooks, and not sort pushdown. The DuckDB adapter takes projection pushdown only, with the filter passed as a user string, and has no pruning at open, aggregates, partition statistics, dynamic filters or S3; it copies into flat vectors, and its two NVMe cases are a parity check, not evidence for the plan-level design. ClickHouse, Spark, Trino, Velox and GPU engines are not built.</td><td data-th="Where"><a href="interface.html#limits">interface limits</a></td></tr>
+          <tr><td data-th="Limit">Drivers reached</td><td data-th="What it means for the numbers">No engine host drives <code>Merge</code>, <code>Probe</code> or the <code>Splitter</code>; they run in tests and benchmarks, and the passthrough writer is called only from there. <code>SortedProbe</code> is reachable from DataFusion only with the off-by-default <code>probe</code> feature and a caller of <code>register_scandal_rules</code>. The router result is sixteen readers in one process. These numbers are design validation.</td><td data-th="Where"><a href="patterns.html#limits">patterns limits</a></td></tr>
+          <tr><td data-th="Limit">Opt-in and unwired</td><td data-th="What it means for the numbers">The aggregate-pushdown, top-K zone-order and sorted-probe-join rules are installed only by <code>register_scandal_rules</code>, whose one caller is a test; the TPC-H and ClickBench sweeps do not use them, and the top-K figure of 95% comes from a 20-zone test. What is live without them is runtime filters, exact row-count statistics and limit. <code>Plan::Nested</code> is declared but no live lowerer emits it. A pending plug-in future is polled once and dropped, with the consequences in <a href="#wrong-results">known wrong-result paths</a>.</td><td data-th="Where"><a href="#wrong-results">Wrong results</a></td></tr>
+          <tr><td data-th="Limit">Memory</td><td data-th="What it means for the numbers">The resident set covers the whole process and exceeds the segment budget by design. In-flight bytes are half the stated budget. The resident-set growth of <span data-label="df-parquet" data-form="short">DataFusion Parquet</span> was not recorded.</td><td data-th="Where"><a href="#memory">Memory</a></td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="prose">
+    <h2 id="reproduce">Reproduce</h2>
+    <p>The commands run in the <code>scandal</code> repository. The recorded numbers are not regenerated by one command: each benchmark below produces the values for the sections named in its comment, and the explainer's data file records which run each number came from.</p>
+<pre><code># tests, including the stress classes
+cargo test --workspace
+cargo test -p <span class="path">scandal-datafusion</span> --all-features
+RUSTFLAGS="--cfg loom" cargo test -p <span class="path">scandal</span> --features loom --lib loom_
+
+# TPC-H and ClickBench on DataFusion (--store s3|nvme, --iters, --partitions, --cb-rows)
+cargo bench -p <span class="path">scandal-bench</span> --bench datafusion_tpch_clickbench -- --sf 1.0
+
+# standalone readers, drivers, memory, merge, host overhead, faults
+cargo bench -p <span class="path">scandal-bench</span> --bench standalone_vs_native
+cargo bench -p <span class="path">scandal-bench</span> --bench parquet_vs_native
+cargo bench -p <span class="path">scandal-bench</span> --bench drivers_bench
+cargo bench -p <span class="path">scandal-bench</span> --bench probe_bench
+cargo bench -p <span class="path">scandal-bench</span> --bench sf10_memory_bench
+cargo bench -p <span class="path">scandal-bench</span> --bench lsm_compaction_bench
+cargo bench -p <span class="path">scandal-bench</span> --bench host_embed_bench
+cargo bench -p <span class="path">scandal-bench</span> --bench sim_cloud</code></pre>
+  </section>
+</main>
+<div id="sp-chapter-foot"></div>
+<noscript><nav class="noscript-nav" aria-label="Chapters">Chapters: <a href="index.html">Overview</a> · <a href="why.html">1 Why</a> · <a href="vortex.html">2 Vortex</a> · <a href="interface.html">3 Interface</a> · <a href="plan.html">4 Planning</a> · <a href="execution.html">5 Execution</a> · <a href="io.html">6 I/O</a> · <a href="patterns.html">7 Patterns</a> · <a href="evidence.html">8 Evidence</a> · <a href="glossary.html">Glossary</a></nav></noscript>
+<script src="data.js"></script>
+<script src="glossary.js"></script>
+<script src="glossary/why.js"></script>
+<script src="glossary/vortex.js"></script>
+<script src="glossary/interface.js"></script>
+<script src="glossary/plan.js"></script>
+<script src="glossary/execution.js"></script>
+<script src="glossary/io.js"></script>
+<script src="glossary/patterns.js"></script>
+<script src="glossary/evidence.js"></script>
+<script src="shell.js"></script>
+<script src="fig.js"></script>
+<script src="figs/evidence.js"></script>
 </body>
 </html>

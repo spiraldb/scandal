@@ -1,0 +1,327 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>Statistics prove zones out, and sometimes in · The Vortex Scan Engine</title>
+<link rel="icon" href="assets/favicon.svg">
+<link rel="stylesheet" href="styles.css">
+<style>
+#fig-zone-strip .zone-strip:focus-visible { outline: 2px solid var(--sp-focus-ring); }
+#fig-zone-strip rect.is-skip, #fig-runtime-filter rect.is-skip, #fig-agg-ladder rect.is-skip { stroke: var(--sp-edge); stroke-width: 0.75; }
+</style>
+</head>
+<body data-chapter="plan">
+<a class="skip-link" href="#main">Skip to content</a>
+<div id="sp-topbar"></div>
+<main id="main" class="page">
+  <header class="chapter-head">
+    <p class="eyebrow">Chapter 4</p>
+    <h1>Statistics prove zones out, and sometimes in</h1>
+    <p class="lede">A scan reads least when metadata decides for it. <a class="term" data-term="statistics" href="glossary.html#g-statistics">Statistics</a> give two proofs: that no row of a <a class="term" data-term="zone" href="glossary.html#g-zone">zone</a> can match, so the zone is never read, and that every row matches, so a filter or a whole column is never read. The first runs in three places and does most of the work. The second is narrower than it could be, and this chapter says exactly how narrow.</p>
+    <dl class="chapter-reqs">
+      <dt>You need</dt>
+      <dd><a class="term" data-term="conjunct" href="glossary.html#g-conjunct">conjuncts</a>, the <a class="term" data-term="blueprint" href="glossary.html#g-blueprint">blueprint</a>, the <a class="term" data-term="plan" href="glossary.html#g-plan">plan</a> and its <a class="term" data-term="zone-source" href="glossary.html#g-zone-source">zone sources</a>, and the <a class="term" data-term="host-adapter" href="glossary.html#g-host-adapter">host adapter</a> from chapter 3.</dd>
+      <dt>You get</dt>
+      <dd>The falsify and satisfy rules, where each one runs at this commit, how a filter learned mid-query prunes zones not yet read, when statistics answer an aggregate, and what the experimental evidence lattice would add.</dd>
+    </dl>
+  </header>
+  <nav class="toc" aria-label="On this page"></nav>
+
+  <section class="prose">
+    <h2 id="where">Statistics are consulted in three places</h2>
+    <p>Chapter 3 ended with a blueprint and a plan. Before the first row is decoded, statistics are consulted in three places. (1) The host adapter prunes while it builds the plan from a file. (2) A scan <a class="term" data-term="worker" href="glossary.html#g-worker">worker</a> prunes when it expands a zoned node of the plan into work. It tests each zone, records any conjunct proved true on every surviving row as one bit of a <a class="term" data-term="satisfy-mask" href="glossary.html#g-satisfy-mask">satisfy mask</a>, and hands the survivors on as a <a class="term" data-term="lease" href="glossary.html#g-lease">lease</a>, a claimed row range that one worker will decode; it checks once more when the lease starts (<a href="#expand">below</a>). (3) The query engine answers an aggregate from statistics the adapter reports. All of them evaluate the same compiled expressions, built once per conjunct when the blueprint is compiled.</p>
+    <p>Where a mechanism runs decides which queries get it. The table gives each one at this commit with a verdict for the running example, TPC-H Q6, which exercises three of them. The rest are shown on side examples: TPC-H Q5 for runtime filters, ClickBench Q0 for statistics answering an aggregate, and an adapter test for top-K zone order.</p>
+    <div class="tbl-scroll">
+    <table class="tbl stack">
+      <thead><tr><th>Mechanism</th><th>Runs in</th><th>Needs</th><th>For Q6</th><th>Shown on</th></tr></thead>
+      <tbody>
+        <tr><td data-th="Mechanism"><a class="term" data-term="falsify" href="glossary.html#g-falsify">Falsify</a> the file</td><td data-th="Runs in">adapter, building the plan</td><td data-th="Needs">whole-file statistics</td><td data-th="For Q6">tested; the file is kept</td><td data-th="Shown on">Q6</td></tr>
+        <tr><td data-th="Mechanism">Falsify zones</td><td data-th="Runs in">adapter, building the plan</td><td data-th="Needs">Vortex zone tables; Parquet <a class="term" data-term="row-group" href="glossary.html#g-row-group">row-group</a> statistics, Bloom filters and <a class="term" data-term="page" href="glossary.html#g-page">page</a> index</td><td data-th="For Q6"><span class="num" data-num="q6.zones.skipped">593</span> of <span class="num" data-num="q6.zones.total">733</span> zones out</td><td data-th="Shown on">Q6</td></tr>
+        <tr><td data-th="Mechanism">Adaptive conjunct order</td><td data-th="Runs in">worker, inside a lease</td><td data-th="Needs">nothing</td><td data-th="For Q6">orders all five conjuncts</td><td data-th="Shown on">Q6</td></tr>
+        <tr><td data-th="Mechanism">Static check</td><td data-th="Runs in">worker, expanding a zoned node</td><td data-th="Needs">a zone source that hands out per-zone statistics</td><td data-th="For Q6">not reached: the worker leases the struct above the zoned nodes</td><td data-th="Shown on">none measured</td></tr>
+        <tr><td data-th="Mechanism"><a class="term" data-term="runtime-filter" href="glossary.html#g-runtime-filter">Runtime-filter</a> check</td><td data-th="Runs in">worker, expanding a zoned node and inside a lease</td><td data-th="Needs">a published filter; per-zone minimum and maximum</td><td data-th="For Q6">no join, so no filter</td><td data-th="Shown on">Q5</td></tr>
+        <tr><td data-th="Mechanism">Satisfy check</td><td data-th="Runs in">worker, expanding a zoned node</td><td data-th="Needs">exact constant zones from a zone source that hands out statistics</td><td data-th="For Q6">mask stays zero</td><td data-th="Shown on">none measured</td></tr>
+        <tr><td data-th="Mechanism">Aggregate from statistics</td><td data-th="Runs in">DataFusion’s statistics rule; the adapter’s aggregate operator (opt-in); the worker’s fold (tests only)</td><td data-th="Needs">exact row counts; exact per-zone summaries</td><td data-th="For Q6">a sum over a product is not eligible</td><td data-th="Shown on">ClickBench Q0</td></tr>
+        <tr><td data-th="Mechanism">Zone order for <a class="term" data-term="top-k" href="glossary.html#g-top-k">top-K</a></td><td data-th="Runs in">DataFusion adapter, opt-in rule</td><td data-th="Needs">per-zone minimum or maximum of the sort column</td><td data-th="For Q6">no sort</td><td data-th="Shown on">an adapter test</td></tr>
+        <tr><td data-th="Mechanism"><a class="term" data-term="dictionary" href="glossary.html#g-dictionary">Dictionary</a> short circuit</td><td data-th="Runs in">worker, inside a lease</td><td data-th="Needs">a dictionary-encoded filter column</td><td data-th="For Q6">does not fire: <span class="num" data-num="q6.disc_values">3 of 11</span> discount values pass</td><td data-th="Shown on">none measured</td></tr>
+      </tbody>
+    </table>
+    </div>
+
+    <h2 id="falsify">Falsify: no row in this zone can match</h2>
+    <p>Compilation gives each conjunct a falsify expression: a function from one zone’s statistics to a boolean that is true only when no row of the zone can pass. The statistics are five fields per column per zone: a minimum, a maximum, a null count, a NaN count, and a flag that says whether the bounds are exact. A falsify expression may fail to prove. It answers false when a statistic is missing, when the conjunct has a shape it has no rule for, and when a bound cannot be trusted. It must never prove wrongly, because a falsified zone is not read and nothing downstream can recover its rows.</p>
+
+    <h3 id="falsify-rules">The rules are short, and each has a satisfy twin</h3>
+    <p>The table gives both proofs for each conjunct shape. The right-hand column belongs to the <a href="#satisfy">next section</a> and is printed here to show the asymmetry.</p>
+    <div class="tbl-scroll">
+    <table class="tbl stack">
+      <thead><tr><th>Conjunct</th><th>Proved out when</th><th>Proved in when</th></tr></thead>
+      <tbody>
+        <tr><td data-th="Conjunct"><code>col = lit</code></td><td data-th="Proved out when"><code>lit &lt; min</code> or <code>lit &gt; max</code></td><td data-th="Proved in when">the zone is an exact constant equal to <code>lit</code></td></tr>
+        <tr><td data-th="Conjunct"><code>col &lt; lit</code></td><td data-th="Proved out when"><code>lit &lt;= min</code></td><td data-th="Proved in when">the zone is an exact constant below <code>lit</code></td></tr>
+        <tr><td data-th="Conjunct"><code>col &gt;= lit</code></td><td data-th="Proved out when"><code>lit &gt; max</code></td><td data-th="Proved in when">the zone is an exact constant at or above <code>lit</code></td></tr>
+        <tr><td data-th="Conjunct"><code>col &lt;&gt; lit</code></td><td data-th="Proved out when">bounds are exact, no nulls, and <code>min = max = lit</code></td><td data-th="Proved in when">the zone is an exact constant other than <code>lit</code></td></tr>
+        <tr><td data-th="Conjunct"><code>col IS NULL</code></td><td data-th="Proved out when">the null count is zero</td><td data-th="Proved in when">the zone is exact and entirely null</td></tr>
+        <tr><td data-th="Conjunct"><code>col IS NOT NULL</code></td><td data-th="Proved out when">the zone is exact and entirely null</td><td data-th="Proved in when">the null count is zero</td></tr>
+        <tr><td data-th="Conjunct"><code>a &lt; b</code>, two columns</td><td data-th="Proved out when"><code>min(a) &gt;= max(b)</code></td><td data-th="Proved in when"><code>max(a) &lt; min(b)</code>, both exact, no nulls, no NaN</td></tr>
+        <tr><td data-th="Conjunct"><code>starts_with(col, p)</code></td><td data-th="Proved out when"><code>max &lt; p</code>, or <code>min &gt; p</code> and <code>min</code> does not start with <code>p</code></td><td data-th="Proved in when">exact, no nulls, and <code>min</code> and <code>max</code> both start with <code>p</code></td></tr>
+        <tr><td data-th="Conjunct"><code>ends_with(col, s)</code></td><td data-th="Proved out when">the zone is an exact constant that does not end with <code>s</code></td><td data-th="Proved in when">the zone is an exact constant, with no nulls, that ends with <code>s</code></td></tr>
+        <tr><td data-th="Conjunct"><code>x OR y</code></td><td data-th="Proved out when">both sides are proved out</td><td data-th="Proved in when">either side is proved in</td></tr>
+        <tr><td data-th="Conjunct"><code>NOT</code>, substring, custom predicates with no declared rules</td><td data-th="Proved out when">never</td><td data-th="Proved in when">never</td></tr>
+      </tbody>
+    </table>
+    </div>
+    <p>The remaining comparison operators mirror the rows shown. A nested <code>AND</code> is proved out when either side is and proved in when both are; a top-level <code>AND</code> never reaches these rules whole, since each of its terms is a conjunct of its own. A zone that is exact and entirely null is proved out for every comparison. A function registered with the engine can supply both tests itself; no host registers one at this commit.</p>
+  </section>
+
+  <aside class="in-code">
+    <header><span class="crate">vortex-scan</span><code class="path">crates/scandal/src/compile/stats_expr.rs</code><code class="sym">FalsifyExpr::eval</code><span class="loc">L295 @ a814d0b</span></header>
+    <pre><code>let requires_no_nan = *mode == CompareMode::TotalOrder || *op == CompareOp::NotEq;
+if requires_no_nan &amp;&amp; st.nan_count != Some(0) {
+    return false;
+}
+// … bounds widened across signed zero; cmp_lo = lit vs min, cmp_hi = lit vs max
+match op {
+    CompareOp::Eq =&gt; cmp_lo.is_lt() || cmp_hi.is_gt(),
+    CompareOp::NotEq =&gt; st.is_exact &amp;&amp; st.null_count == Some(0) &amp;&amp; cmp_lo.is_eq() &amp;&amp; cmp_hi.is_eq(),
+    CompareOp::Lt =&gt; cmp_lo.is_le(),
+    CompareOp::Lte =&gt; cmp_lo.is_lt(),
+    CompareOp::Gt =&gt; cmp_hi.is_ge(),
+    CompareOp::Gte =&gt; cmp_hi.is_gt(),
+}</code></pre>
+  </aside>
+
+  <section class="prose">
+    <h3 id="floats">Floats, NaN and signed zero</h3>
+    <p>Float columns bring two hazards to the rules, NaN and the two zeros, and every rule resolves them toward “no proof”: a zone whose NaN count is unknown, or whose bounds might omit a zero of the other sign, is not proved out. The row evaluator has one known divergence from DataFusion. The adapter compiles float equality with an ordinary literal to IEEE comparison, under which <code>-0.0 = 0.0</code>, while DataFusion compares floats in a total order where they differ. So <code>col = 0.0</code> also returns rows holding <code>-0.0</code>, inside a filter DataFusion was told is exact. A NaN literal is compiled under the total order and agrees with DataFusion. The case is listed with the other <a href="index.html#wrong-results">known wrong-result paths</a>.</p>
+  </section>
+
+  <section class="internals" data-for="rust" id="int-floats">
+    <h3>The float rules in detail</h3>
+    <p>Comparisons carry a <code>CompareMode</code>: <code>Float</code> (IEEE) or <code>TotalOrder</code>. The DataFusion translation emits <code>Float</code> only for <code>=</code> with a non-NaN literal and <code>TotalOrder</code> for everything else; a float range comparison against a zero literal is not pushed at all (<code class="path">crates/scandal-datafusion/src/expr.rs:624</code>, <code>:632</code>). Falsify returns no proof when a bound is NaN; under <code>TotalOrder</code>, and for every <code>&lt;&gt;</code>, it also needs a NaN count known to be zero, because NaN is a value that numeric bounds do not describe. Bounds are widened across signed zero before every comparison: a minimum of <code>+0.0</code> becomes <code>-0.0</code> and a maximum of <code>-0.0</code> becomes <code>+0.0</code>. The worker evaluates <code>Float</code> mode with <code>FloatOrder::Ieee754</code> (<code class="path">crates/scandal/src/scan/worker.rs:1959</code>), which is where <code>col = 0.0</code> parts from DataFusion. DuckDB uses a third convention: <code>NaN = NaN</code> holds, NaN sorts above every number, and <code>-0.0 = 0.0</code>.</p>
+  </section>
+
+  <section class="prose">
+    <h3 id="open-vortex">Vortex: one tail read, then elementary intervals</h3>
+    <p>With the file size known, which the DataFusion path always supplies, the Vortex opener reads about the last <span class="num" data-num="vortex.footer_tail_kib">64</span> KiB as one positional range, enough for the postscript and footer. Only when the size is unknown on object storage does it read a suffix of <span class="num" data-num="vortex.initial_read_mib">1</span> MiB. The DataFusion adapter goes further: it reads each file’s footer and zone-statistics <a class="term" data-term="segment" href="glossary.html#g-segment">segments</a> once when the table is registered and caches them, so pruning a query issues no metadata read. The pruner then works in two tiers. It first tests every conjunct against the file’s whole-column statistics; one proof drops the file. Otherwise it collects the zone boundaries of every filter column, cuts the file’s rows at their union, and tests each resulting elementary interval against the zone of each column that covers it. An interval is dropped when any one conjunct is proved out on it, and adjacent survivors merge into ranges.</p>
+    <p>Cutting at the union matters because nothing requires the columns of a Vortex file to share zone boundaries; each carries its own <a class="term" data-term="zone-map" href="glossary.html#g-zone-map">zone map</a>. The bench file uses zones of <span class="num" data-num="q6.zone_rows">8,192</span> rows throughout, and the pruner does not rely on that.</p>
+    <p>Whether a surviving range is cut further depends on a morsel target. The DataFusion adapter sets one, <span class="num" data-num="vortex.morsel_rows">16,384</span> rows, for local files and none for object storage. With a target, once more than 65,536 rows survive, each range is cut into windows of that size under a concat of struct nodes: Q6 on local NVMe gets <span class="num" data-num="q6.windows">70</span> windows. Without one, each range is lowered whole, and a single range becomes the root: Q6 on simulated S3 is <span class="num" data-num="q6.windows_s3">1</span> struct over every surviving row. The Parquet opener follows the same rule, with page-aligned windows locally and whole surviving runs on object storage.</p>
+  </section>
+
+  <figure class="fig" id="fig-zone-strip" data-fig="4.1" data-h="280" data-h-sm="330">
+    <div class="fig-controls" role="group" aria-label="Zone strip controls">
+      <div class="seg" role="radiogroup" aria-label="Granularity">
+        <button type="button" role="radio" aria-checked="true" data-value="zone">Vortex zones</button>
+        <button type="button" role="radio" aria-checked="false" data-value="rg">Parquet row groups</button>
+      </div>
+      <label class="range">One year from <code data-role="win">1994-01</code> <input type="range" min="0" max="72" value="24" step="1" aria-label="First month of the one-year ship-date window"></label>
+      <button type="button" class="btn">Reset</button>
+    </div>
+    <div class="fig-stage"></div>
+    <div class="fig-readout" aria-live="polite"></div>
+    <figcaption><span class="fig-num">Figure 4.1</span>Q6’s date window proves <span class="num" data-num="q6.zones.skipped">593</span> of <span class="num" data-num="q6.zones.total">733</span> zones out before any data is read. Of the <span class="num" data-num="q6.zones.kept">140</span> kept, <span class="num" data-num="q6.zones.contained">82</span> lie wholly inside the window and are still evaluated row by row. Verdicts are derived from the benchmark generator’s date formula, not counted by the engine. Move the window, or hover a zone for its bounds.</figcaption>
+  </figure>
+
+  <aside class="thread" data-stage="2">
+    <p class="eyebrow">Worked example · Q6 · stage 2 of 6</p>
+    <div class="thread-body">
+      <p>Q6 carries five conjuncts, and the opener tests all five on every elementary interval. The two on <code>l_shipdate</code> do the pruning, because <code>lineitem</code> was written in order-date order and ship dates follow within 90 days. <span class="tag-d" title="derived">D</span> <span class="num" data-num="q6.zones.skipped">593</span> of <span class="num" data-num="q6.zones.total">733</span> zones are proved out. The <span class="num" data-num="q6.zones.kept">140</span> survivors are one contiguous range of <span class="num" data-num="q6.rows_kept">1,146,880</span> rows, <span class="num" data-num="q6.zones.kept_pct">19.1%</span> of the file, which on simulated S3 stay <span class="num" data-num="q6.windows_s3">1</span> window (<span class="num" data-num="q6.windows">70</span> on local NVMe).</p>
+      <p><span class="tag-d" title="derived">D</span> <span class="num" data-num="q6.zones.contained">82</span> of the survivors have both date bounds inside 1994, so every one of their rows passes both date conjuncts; <span class="num" data-num="q6.zones.fringe">58</span> straddle a bound. The engine at this commit does not distinguish the two groups. No zone is proved in, no satisfy bit is set, and all five conjuncts are evaluated row by row on all <span class="num" data-num="q6.zones.kept">140</span> zones. The same query on the Parquet file keeps <span class="num" data-num="q6.rg.kept">11</span> of <span class="num" data-num="q6.rg.total">49</span> row groups of <span class="num" data-num="q6.rg_rows">122,880</span> rows from <a class="term" data-term="footer" href="glossary.html#g-footer">footer</a> statistics, then narrows inside them with the page index.</p>
+    </div>
+    <div class="thread-table"></div>
+  </aside>
+
+  <section class="prose">
+    <h3 id="open-parquet">Parquet: row group, Bloom filter, then pages with ragged bounds</h3>
+    <p>The Parquet opener prunes in three steps, cheapest first. (1) Row-group statistics from the footer. (2) For equality conjuncts on a flat column, the row group’s Bloom filter, fetched only for row groups that survived step 1 and before any page index is fetched. (3) The page index.</p>
+    <p>Pages of different columns in one row group do not align. The opener cuts the row group at every page boundary of every filter column, and each elementary interval inherits statistics from the page of each column that covers it. The inheritance is the delicate step. A sub-range of a page keeps the page’s minimum and maximum as outer bounds, but the row that set the minimum may lie outside the sub-range. So the opener keeps a null count only when it is zero or covers every row, keeps a NaN count only when it is zero, and keeps the exact flag only when the page is a single exact constant. Proving out against outer bounds stays sound. Proving in would not be, and the opener withholds exactly the fields a proof-in would read.</p>
+
+    <h2 id="satisfy">Satisfy: every row in this zone matches</h2>
+    <p>Each conjunct also compiles to a <a class="term" data-term="satisfy" href="glossary.html#g-satisfy">satisfy</a> expression, true only when every row of the zone passes. The payoff differs from falsify. The zone is still read, but the conjunct is not evaluated on it, and when every conjunct that mentions a column is proved, the column is not fetched.</p>
+
+    <h3 id="exact">Proving rows in needs exact statistics</h3>
+    <p>Proving out needs only bounds: a string maximum truncated to its first bytes still bounds every value. Proving in needs an <a class="term" data-term="exact-statistic" href="glossary.html#g-exact-statistic">exact statistic</a>, and in the core it needs more than that. The satisfy rule for a comparison with a literal demands an exact constant zone: exact bounds, minimum equal to maximum, a null count of zero and a NaN count of zero. The comparison is then evaluated once, on that value. A zone whose <code>l_shipdate</code> values all lie inside 1994 is not constant, so the core does not prove <code>l_shipdate &gt;= DATE '1994-01-01'</code> on it. The stronger rule, bounds containment, exists at this commit in one place only, the adapter’s opt-in <a href="#stats-answers">aggregate operator</a>.</p>
+
+    <h3 id="mask">A 64-bit mask records what was proved</h3>
+    <p>The worker records proofs in a satisfy mask: one <code>u64</code> carried with each unit of work, bit <em>i</em> for conjunct <em>i</em>. Conjuncts past the first <span class="num" data-num="satisfy.max_conjuncts">64</span> have no bit and are always evaluated. A bit is set when a worker expands a zoned node and the conjunct’s satisfy expression holds on every surviving zone under that node. The granularity is the node, not the zone: one unproved zone leaves the bit clear for all of them.</p>
+    <p>A set bit buys two things when decoding starts. (1) Conjunct elision: the filter loop skips any conjunct whose bit is set. (2) Column skipping: filter columns are fetched one conjunct at a time, so a column named only by proved conjuncts is never requested. When every bit is set and no runtime filter is active, the filter phase is skipped altogether and only the projected columns are fetched.</p>
+    <p>At this commit the reach is small. Two conditions must meet: a zone source that hands out per-zone statistics, and a zone that is an exact constant. The only live source of the first kind is the one the DataFusion adapter builds for runtime-filter columns (and, under the opt-in top-K rule, the sort column). <strong>For Q6:</strong> the mask stays zero. A stronger producer is the subject of <a href="#future">future work</a>.</p>
+  </section>
+
+  <aside class="in-code">
+    <header><span class="crate">vortex-scan</span><code class="path">crates/scandal/src/scan/worker.rs</code><code class="sym">Worker::expand_scout</code><span class="loc">L651 @ a814d0b</span></header>
+    <pre><code>if nzones &gt; 0 {
+    for (c_idx, c) in self.blueprint.conjuncts.iter().enumerate() {
+        if c_idx &gt;= 64 || (satisfied_mask &amp; (1_u64 &lt;&lt; c_idx)) != 0 {
+            continue;
+        }
+        let all_satisfied = (0..nzones)
+            .filter(|&amp;z| zone_live[z])
+            .all(|z| c.satisfy.eval(&amp;|col| zones.zone_stats(z, col)));
+        if all_satisfied {
+            satisfied_mask |= 1_u64 &lt;&lt; c_idx;
+        }
+    }
+}</code></pre>
+  </aside>
+
+  <section class="prose">
+    <h2 id="expand">A zoned node is expanded in five named steps</h2>
+    <p>Inside the scan, work starts as <a class="term" data-term="scout" href="glossary.html#g-scout">scouts</a>. A scout is a plan node and a row range nobody has examined. A worker that takes one looks at the node. A concat of several children becomes a shared run that workers claim child by child. A struct, a <a class="term" data-term="leaf" href="glossary.html#g-leaf">leaf</a> or a dictionary node becomes a lease, a claimed row range that one worker will decode. A zoned node goes through five steps, in this order.</p>
+    <p>The <em>static check</em> tests every conjunct whose bit is clear against each zone’s statistics. The <em>runtime-filter check</em> drops zones that miss the bounds a join or a sort has published. The <em>satisfy check</em> sets mask bits. The <em>aggregate fold</em>, with aggregates in the blueprint and no filter left, answers zones from summaries. The <em>hand-off</em> turns the survivors into work: if any zone was dropped, the surviving ranges become one lease over the node’s data child; if none was, the data child goes back on the queue as a scout. The mask travels with it either way. If nothing survives, the scout ends there and no read was ever queued for it.</p>
+    <p>The static and satisfy checks read per-zone statistics the zone source holds in memory. The static check also asks the source, once per conjunct, for a live-zone mask through a future; the Vortex and Parquet sources answer “all live”. The runtime-filter check and the aggregate fold ask for per-zone minima, maxima or summaries through futures too. Every such future is polled exactly once with a no-op waker. A source that would need I/O returns pending, the future is dropped, and that step is skipped for the node. Statistics that are not already in memory never delay a scan, and they never prune it either.</p>
+    <p><strong>For Q6:</strong> none of the five steps runs. The plan root is a struct on simulated S3 and a concat of structs on local disk; either way each struct becomes a lease directly, and the zoned wrappers sit below it in the fields.</p>
+  </section>
+
+  <figure class="fig" id="fig-expand-pipeline" data-fig="4.2" data-h="372" data-h-sm="500">
+    <div class="fig-controls" role="group" aria-label="Query">
+      <div class="seg" role="radiogroup" aria-label="Query">
+        <button type="button" role="radio" aria-checked="true" data-value="q6">Q6: filter</button>
+        <button type="button" role="radio" aria-checked="false" data-value="q5">Q5: joins</button>
+        <button type="button" role="radio" aria-checked="false" data-value="cb">ClickBench Q0: count</button>
+      </div>
+    </div>
+    <div class="fig-stage"></div>
+    <div class="fig-readout" aria-live="polite"></div>
+    <figcaption><span class="fig-num">Figure 4.2</span>Three queries are decided in three different places. Q6 is pruned while the adapter builds the plan, Q5 by runtime filters when zoned nodes expand, and ClickBench Q0 never scans: DataFusion answers it from the exact row count, with <span class="num" data-num="cb.q0.1m.gets">0</span> <a class="term" data-term="get" href="glossary.html#g-get">GETs</a>. Only the counts shown were recorded; the other steps run without a measured effect. Selecting a step shows what it reads.</figcaption>
+  </figure>
+
+  <section class="prose">
+    <h2 id="runtime">A runtime filter prunes zones that have not been read yet</h2>
+    <p>A runtime filter is a filter the engine learns after the scan has started. The scan receives it through one shared object with three parts: a generation counter, a snapshot behind an atomic pointer, and a lock that serialises writers. A writer can publish bounds, a minimum, a maximum, a set of values or a Bloom filter for a column. Every publication narrows. A minimum only rises, a maximum only falls, and a new value set is intersected with the old one. Bounds that cross mark the filter always-false, after which workers drop every unit of work they pick up. The generation increments only when a publication changed something.</p>
+    <p>Each worker keeps the last snapshot it loaded and its generation, so checking for news costs one atomic load. Workers check at three points. In the runtime-filter check, when a zoned node expands, a zone is dropped if its maximum is below the published minimum or its minimum is above the published maximum; value sets and Bloom filters are tested against a zone only when the zone holds a single value. When a lease starts, the worker reloads the snapshot and abandons the lease only if the filter has become always-false. Inside a lease, after the static conjuncts have run, the surviving rows are tested against bounds, set and Bloom filters one by one. A zone that was leased before a publication is not recalled; it is read and then filtered by rows.</p>
+    <p>Two restrictions keep this sound. A runtime filter never sets a satisfy bit, and while one is active no aggregate is folded from statistics, because a zone’s row count says nothing about how many of its rows the join will accept.</p>
+    <p>In the engine’s embedding benchmark, a join that keeps 0.1% of a 6M-row file publishes mid-scan, and the scan drops <span class="num" data-num="dynfilter.zones_pruned">725 of 733</span> zones, runs <span class="num" data-num="dynfilter.nvme.speedup">16.5×</span> faster than the unpruned scan on NVMe and reads <span class="num" data-num="dynfilter.nvme.bytes_ratio">70×</span> fewer bytes. Across the TPC-H run on simulated S3, runtime filters dropped <span class="num" data-num="tpch.s3.dyn_pruned.vx_zones">3,278</span> Vortex zones and <span class="num" data-num="tpch.s3.dyn_pruned.pq_rgs">510</span> Parquet row groups.</p>
+  </section>
+
+  <figure class="fig" id="fig-runtime-filter" data-fig="4.3" data-h="330" data-h-sm="330" data-illustrative>
+    <div class="fig-controls" role="group" aria-label="Filter generations"></div>
+    <div class="fig-stage"></div>
+    <div class="fig-readout" aria-live="polite"></div>
+    <figcaption><span class="fig-num">Figure 4.3</span>Each bar is one zone’s range of join keys, in the order workers reach them. A zone is tested against whichever generation of the filter is current when a worker reaches it, so later zones are dropped unread and zones already read are not revisited. Step through the publications. Schematic; not a measurement.</figcaption>
+  </figure>
+
+  <aside class="thread side">
+    <p class="eyebrow">Side example · Q5 on object storage</p>
+    <div class="thread-body">
+      <p>Q6 has no join, so it never meets a runtime filter. Q5 joins six tables, and each hash join publishes the range of keys its build side holds while the probe-side scans are running. <span class="tag-m" title="measured">M</span> In the 12-query run on simulated S3, the runtime-filter check dropped <span class="num" data-num="q5.s3.vx_zones">620</span> zones on the Vortex files and <span class="num" data-num="q5.s3.pq_rgs">86</span> row groups on the Parquet files, and Q5 ran <span class="num" data-num="q5.s3.speedup">5.59×</span> faster than <span data-label="df-parquet">DataFusion’s built-in Parquet scan</span>.</p>
+    </div>
+  </aside>
+
+  <section class="internals" data-for="datafusion" id="int-dynfilter">
+    <h3>How a DataFusion dynamic filter reaches the scan</h3>
+    <p>DataFusion pushes a hash join’s or a top-K sort’s <a class="term" data-term="dynamic-filter-expr" href="glossary.html#g-dynamic-filter-expr"><code>DynamicFilterPhysicalExpr</code></a> down to the scan as a filter whose contents change. The adapter does not evaluate that expression. It keeps the expressions and builds a hook (<code class="path">crates/scandal-datafusion/src/expr.rs:350</code>) holding one last-seen generation per expression. The partition stream calls the hook at the top of every <code>poll_next</code>, before it steps a worker (<code class="path">crates/scandal/src/host/partition_stream.rs:139</code>). When an expression’s generation has moved, the hook takes a snapshot of its current form and translates it as the table shows. Workers see the new generation at their next check.</p>
+    <div class="tbl-scroll">
+    <table class="tbl stack">
+      <thead><tr><th>DataFusion publishes</th><th>The adapter publishes</th></tr></thead>
+      <tbody>
+        <tr><td data-th="DataFusion publishes">a literal <code>false</code></td><td data-th="The adapter publishes"><code>publish_empty</code>: the filter is always-false</td></tr>
+        <tr><td data-th="DataFusion publishes">bounds on a column (<code>&gt;=</code>, <code>&lt;=</code>)</td><td data-th="The adapter publishes">a minimum and maximum; for string and composite keys this is all that is published</td></tr>
+        <tr><td data-th="DataFusion publishes">an <code>IN</code> list</td><td data-th="The adapter publishes">a value set</td></tr>
+        <tr><td data-th="DataFusion publishes">a partitioned join’s <code>CASE hash(key) % N WHEN i THEN …</code> with an <code>ELSE false</code></td><td data-th="The adapter publishes">the union of every branch’s bounds; which partition a row belongs to is dropped</td></tr>
+        <tr><td data-th="DataFusion publishes">an opaque hash-table lookup, from large builds</td><td data-th="The adapter publishes">evaluated once over every integer key between the bounds, if fewer than 256,000, and published as a value set or Bloom filter; otherwise nothing (<code>expr.rs:1082</code>)</td></tr>
+      </tbody>
+    </table>
+    </div>
+    <p> Integer bounds that cover a file’s whole range are recognised as tautologies and not published (<code>expr.rs:966</code>). For a Vortex file the adapter also wraps each window in a zoned node whose zone source decodes the zone table of each runtime-filter column (<code class="path">crates/scandal-datafusion/src/exec.rs:1980</code>), which is what gives the runtime-filter check something to test.</p>
+  </section>
+
+  <section class="prose">
+    <h2 id="stats-answers">Statistics answer an aggregate when no filter can exclude a row</h2>
+    <p>A zone’s row count is the answer to <code>COUNT(*)</code> for that zone, and its exact maximum is the answer to <code>MAX</code>, provided no filter removes any of its rows. An aggregate answered this way is a <a class="term" data-term="zero-io-aggregate" href="glossary.html#g-zero-io-aggregate">zero-I/O aggregate</a>. The condition is the satisfy condition again: every conjunct proved for the zone, and a dense <a class="term" data-term="row-space" href="glossary.html#g-row-space">row space</a>.</p>
+    <p>For real queries at this commit, the one that answers is DataFusion itself. The adapter reports an exact row count, and DataFusion’s own statistics rule replaces <code>COUNT(*)</code> with it before any scan starts. ClickBench Q0, a bare <code>COUNT(*)</code>, runs this way with <span class="num" data-num="cb.q0.1m.gets">0</span> GETs on a 1M-row file on simulated S3, <span class="num" data-num="cb.q0.1m.speedup_vs_vortex_df">509×</span> faster than <span data-label="vortex-datafusion">the upstream Vortex DataFusion integration</span>, which did not answer it from statistics in that run.</p>
+    <p>Two per-zone paths exist and neither runs for a host. The worker’s aggregate fold answers every zone for which each aggregate has a summary and leases the rest; no adapter passes aggregates in the blueprint, so only tests reach it. The adapter’s aggregate operator, installed by an opt-in rule that only a test registers, takes an ungrouped <code>COUNT</code>, <code>MIN</code>, <code>MAX</code> or <code>SUM</code> of plain columns and sorts zones into three piles: falsified zones contribute nothing, zones where the whole filter is proved in fold their summaries, and the rest are scanned with the filter. Its proof-in is stronger than the core’s: with exact bounds, no nulls and no NaN, a comparison holds on every row exactly when the negated comparison is proved out, so <code>l_shipdate &lt; DATE '1995-01-01'</code> holds for a whole zone whose maximum is below that date.</p>
+    <p><strong>For Q6:</strong> a sum over a product is eligible for none of these, and DataFusion sums the rows the scan returns.</p>
+  </section>
+
+  <aside class="in-code">
+    <header><span class="crate">vortex-datafusion</span><code class="path">crates/scandal-datafusion/src/agg_exec.rs</code><code class="sym">zone_satisfies_pred</code><span class="loc">L920 @ a814d0b</span></header>
+    <pre><code>PredicateExpr::Compare { op, mode, col, lit } =&gt; {
+    // … a null literal or a missing statistic returns false
+    // Every row in the zone must be non-null, non-NaN, and backed by exact non-truncated
+    // bounds; under those invariants, `forall x: x op lit` &lt;=&gt; `not exists x: x (~op) lit`!
+    if !st.is_exact || st.null_count != Some(0) || st.nan_count != Some(0) {
+        return false;
+    }
+    let negated = PredicateExpr::Compare {
+        op: negate_compare_op(*op), mode: *mode, col: *col, lit: lit.clone(),
+    };
+    FalsifyExpr::compile(&amp;negated).eval(&amp;|c| (c == *col).then_some(st))
+}</code></pre>
+  </aside>
+
+  <section class="prose">
+    <h2 id="agg-ladder">Aggregates push through layouts to the smallest child that answers them</h2>
+    <p>Answering from statistics is the first rung of a ladder for <a class="term" data-term="aggregate-pushdown" href="glossary.html#g-aggregate-pushdown">aggregate pushdown</a>. Each rung fetches more than the one above it, and a query should stop at the highest rung that can answer it. (1) Statistics: nothing but metadata is fetched. This rung is built: counts through DataFusion’s statistics rule today, and per-zone minima, maxima and sums in the opt-in operator, from a Vortex sum statistic or a constant zone. (2) A small child of the <a class="term" data-term="layout" href="glossary.html#g-layout">layout</a>. A dictionary layout stores its distinct values in a child of a few kilobytes, and a list layout stores its lengths in an <a class="term" data-term="offsets" href="glossary.html#g-offsets">offsets</a> child. <code>COUNT(DISTINCT)</code> over a dictionary column or a sum of list lengths needs only that child. (3) The encoded column: a sum over <a class="term" data-term="for" href="glossary.html#g-for">frame-of-reference</a> codes or <a class="term" data-term="run-end" href="glossary.html#g-run-end">run-end</a> runs can be computed without building a decoded <a class="term" data-term="array" href="glossary.html#g-array">array</a>. (4) Decode and aggregate in the engine, the fallback that Q6 takes.</p>
+    <p>Rungs 2 and 3 are design, not code. The plan already exposes part of what rung 2 needs: a dictionary node’s values and codes are separate child plans with their own reads, so an aggregate could be routed to the values child alone. A list column lowers to a leaf today, so the offsets-only case needs a new plan shape as well. The filter side already has one built case of the same idea, the dictionary short circuit in the <a href="#rowset">last section</a>.</p>
+  </section>
+
+  <figure class="fig" id="fig-agg-ladder" data-fig="4.4" data-h="300" data-h-sm="420" data-illustrative>
+    <div class="fig-stage"></div>
+    <div class="fig-readout" aria-live="polite"></div>
+    <figcaption><span class="fig-num">Figure 4.4</span>Four ways to answer an aggregate, by what must be fetched. The first rung fetches statistics alone and is built; the second and third are design and are drawn hatched; the fourth is the fallback every query can take, and the one Q6 takes. Schematic; not a measurement.</figcaption>
+  </figure>
+
+  <section class="prose">
+    <h2 id="topk">A limit turns ordering into pruning</h2>
+    <p>Top-K, <code>ORDER BY x LIMIT k</code>, is served without a sort operator in the core. The pruning comes from the runtime filter, and it is live for any host: DataFusion’s top-K operator publishes its <a class="term" data-term="cutoff" href="glossary.html#g-cutoff">cutoff</a>, the k-th best value it holds, as a bound, and the runtime-filter check drops zones that cannot beat it. Zones are then met in file order, so how early the cutoff tightens depends on where the best rows happen to lie.</p>
+    <p>An opt-in rule fixes the order. It recognises a sort with a fetch of at most 65,536 rows on a plain column directly over the scan, declines when the table has deletes, makes each window one zone, and orders the windows best first by their maximum (descending) or minimum (ascending) of the sort column; windows with no bound go first, where they cannot be wrongly deferred. One partition scans in that order and the others return nothing. The cutoff is then close to final after the first <a class="term" data-term="batch" href="glossary.html#g-batch">batches</a>. In the adapter’s 20-zone test, <span class="num" data-num="topk.zones_pruned_pct">95%</span> of zones are pruned this way; only that test installs the rule. <strong>For Q6:</strong> there is no sort.</p>
+
+    <h2 id="rowset">Below the zone, the same ideas run on rows</h2>
+    <p>Whatever survives pruning is described by a <a class="term" data-term="row-set" href="glossary.html#g-row-set">row set</a>, a set of row positions held in one of six forms chosen by size thresholds: empty, one range, a list of runs, a bitmap, a roaring bitmap, or sorted indices. Sorted indices are used up to 4,096 entries and plain bitmaps for spans up to 2<sup>20</sup> rows. A lease carries its live rows as a row set, the Parquet opener’s page pruning returns one, and deletes subtract one.</p>
+    <p>Two decisions inside a lease belong to planning. The first is <a class="term" data-term="conjunct-ordering" href="glossary.html#g-conjunct-ordering">conjunct ordering</a>. All workers of a scan share one table holding, per conjunct, a moving average of cost per eliminated row, updated after every evaluation with a weight of three to one in favour of history. Each lease sorts its conjuncts by that figure, with conjuncts never yet measured first. The worker records a constant cost at this commit, so the order is by elimination rate alone: the conjunct that has been removing the largest share of rows runs first.</p>
+    <p>The second is the dictionary short circuit. For a conjunct on a dictionary-encoded column, the worker fetches the values child first and evaluates the conjunct on the distinct values. If no value passes, no row can, and the lease ends without the codes child being fetched. This is a proof-out made from the dictionary’s values where statistics were too coarse. <strong>For Q6:</strong> the discount range accepts <span class="num" data-num="q6.disc_values">3 of 11</span> distinct values, so the short circuit does not fire; conjunct ordering runs on all five conjuncts.</p>
+  </section>
+
+  <section class="internals" data-for="rust" id="int-fn-props">
+    <h3>Registering a function is declaring its proofs</h3>
+    <p>The core has no list of known functions. A scalar function reaches it as an implementation of <code>ScalarFnProperties</code> (<code class="path">crates/scandal/src/compile/fn_props.rs:24</code>): a name, whether it is null-strict, whether it is infallible, an evaluator, and two optional methods, <code>stat_falsify</code> and <code>stat_satisfy</code>, each taking one column’s <code>ZoneStats</code> and returning <code>Option&lt;bool&gt;</code>. A conjunct that applies such a function to a single column compiles to a falsify and a satisfy expression that call those methods; <code>None</code> means no proof. An aggregate reaches the core as <code>AggregateFnProperties</code> (<code>:99</code>): a name, a float-ordering policy, an accumulator factory, and <code>can_answer_from_stats(stats, row_count)</code>, which returns a <code>Summary</code> when a zone’s statistics answer the aggregate. The aggregate fold uses those summaries. No host registers either kind at this commit. The built-in comparison rules above are the same idea written out as enum variants, so that the common cases need no dynamic call.</p>
+  </section>
+
+  <section class="internals" data-for="vortex" id="int-vortex-open">
+    <h3>What the Vortex opener reads, and when</h3>
+    <p><code>open_pruned_sans_io</code> (<code class="path">crates/scandal-vortex/src/lib.rs:647</code>) sizes its first read at <code>MAX_POSTSCRIPT_SIZE + EOF_SIZE</code>, read as a positional range when the file size is known; <code>OBJECT_STORE_INITIAL_READ_SIZE</code> (<code>1 &lt;&lt; 20</code>) applies only to a suffix read of unknown size on a coalesced object store (<code>:653</code>–<code>:675</code>). The DataFusion provider HEADs any object without a size (<code class="path">crates/scandal-datafusion/src/provider.rs:627</code>), reads footer and zone segments at registration (<code>:904</code>–<code>:935</code>), and queries then build plans through <code>build_vortex_from_cached</code> (<code class="path">crates/scandal-datafusion/src/exec.rs:1582</code>), which runs the same <code>VortexZonePruner::prune_windows</code> (<code class="path">crates/scandal-vortex/src/stats.rs:353</code>). If no conjunct has a falsify rule, the whole file survives; with no conjuncts at all, the plan is <code>Plan::Zoned</code> over a <code>VortexFileZoneSource</code> built from footer statistics. Otherwise surviving ranges are cut at the morsel target when one is set and more than 65,536 rows survive (<code>lib.rs:791</code>); the adapter passes <code>None</code> when the store is coalesced for the cloud. The opener proves rows out only; it has no satisfy step.</p>
+  </section>
+
+  <section class="prose">
+    <h2 id="future">Future work: an evidence lattice</h2>
+    <p>The live path leaves three things unused, all visible above. (1) The core proves a comparison in only on a constant zone, so the <span class="num" data-num="q6.zones.contained">82</span> zones of Q6 that lie inside 1994 are evaluated like the <span class="num" data-num="q6.zones.fringe">58</span> that straddle it. (2) The Parquet opener computes a proved-in row set for each conjunct and throws it away. (3) Proofs are recorded per plan node in a 64-bit mask, so proofs from different sources at different granularities cannot be combined, and one unproved zone hides its neighbours’ proofs. Bounds containment, the rule that would prove Q6’s inner zones, exists only in the opt-in aggregate operator.</p>
+    <p>An experimental module in the engine’s kernel replaces the mask with a lattice (<code class="path">crates/scandal/src/kernel/evidence.rs:17</code>). Each conjunct holds two row sets, the rows where it is proved false and the rows where it is proved true, and the runtime-filter generation at which it was last evaluated. A row in neither set is unknown. Updates are monotone: adding falsified rows unions them in and removes them from the satisfied set; adding satisfied rows never overrides a falsification. Zone-level proofs are applied through zone bounds that may be ragged, so a proof from one column’s pages and a proof from another’s combine by row-set algebra with no shared grid. Three questions are then cheap for any span of rows: which rows survive, whether every conjunct is proved on the survivors, and which conjuncts still need evaluating. A fourth says whether a newer filter generation calls for a recheck.</p>
+    <p>At this commit only tests and benchmarks construct the lattice; no <a class="term" data-term="driver" href="glossary.html#g-driver">driver</a> reads it. We are experimenting with wiring it into the scan together with bounds-containment satisfy in the core, and it may land soon. Q6 shows what would change. The 82 contained zones would be proved in for both date conjuncts. The scan would skip those two conjuncts on their rows and, since nothing else in Q6 reads <code>l_shipdate</code>, would not fetch that column for them. The 58 straddling zones would be read as they are now. Because the lattice holds row sets, the saving would not depend on how windows happen to group zones. Every Q6 number in this explainer was measured without it.</p>
+  </section>
+
+  <section class="limits">
+    <h2 id="limits">What is not built</h2>
+    <ul>
+      <li><strong>Bounds containment is not in the core.</strong> The core’s satisfy needs a constant zone. Only the adapter’s opt-in aggregate operator proves a comparison in from bounds.</li>
+      <li><strong>The satisfy mask has one producer.</strong> It needs per-zone statistics from the zone source, which the DataFusion adapter attaches only for runtime-filter columns and, under the opt-in top-K rule, the sort column. The Parquet opener discards its proved-in row sets.</li>
+      <li><strong>Only the first 64 conjuncts can be proved in.</strong> Later ones are always evaluated.</li>
+      <li><strong>The evidence lattice is not on the scan path.</strong> Tests and benchmarks construct it. The kernel also holds a row-set runtime filter of the same vintage that no worker reads; the live runtime filter is the bounds, set and Bloom object in the host layer.</li>
+      <li><strong>Per-zone aggregates and zone order are opt-in.</strong> The aggregate operator and the top-K rule are installed only by a test; the worker’s aggregate fold is reached only by tests. Hosts answer counts through DataFusion’s statistics rule. Rungs 2 and 3 of the aggregate ladder are design.</li>
+      <li><strong>Statistics that need I/O are skipped, not awaited.</strong> The runtime-filter check and the aggregate fold poll once and drop a pending future. A zone source that is not ready loses that node’s pruning.</li>
+      <li><strong>A leased zone is not recalled.</strong> A runtime filter published after a zone was leased filters its rows and saves none of its reads.</li>
+      <li><strong>Exact filters depend on plan shape.</strong> The worker evaluates conjuncts when a lease’s plan is a struct or a dictionary column. A lease over a concat of several children, a bare leaf or a nested node is projected without the filter, while the DataFusion adapter reports the filter as exact. Q6’s leases are structs, so it is unaffected. This and the float-equality case are among the <a href="index.html#wrong-results">known wrong-result paths</a>.</li>
+      <li><strong>Two unused hooks.</strong> The blueprint computes a self-pruning column for extremal aggregates that nothing reads, and the static check asks every zone source for a live-zone mask that only the PostgreSQL BRIN source fills in.</li>
+      <li><strong>Substring, <code>NOT</code> and undeclared custom predicates prove nothing.</strong> They are evaluated on rows.</li>
+    </ul>
+  </section>
+</main>
+<div id="sp-chapter-foot"></div>
+<noscript><nav class="noscript-nav" aria-label="Chapters">Chapters: <a href="index.html">Overview</a> · <a href="why.html">1 Why</a> · <a href="vortex.html">2 Vortex</a> · <a href="interface.html">3 Interface</a> · <a href="plan.html">4 Planning</a> · <a href="execution.html">5 Execution</a> · <a href="io.html">6 I/O</a> · <a href="patterns.html">7 Patterns</a> · <a href="evidence.html">8 Evidence</a> · <a href="glossary.html">Glossary</a></nav></noscript>
+<script src="data.js"></script>
+<script src="glossary.js"></script>
+<script src="glossary/why.js"></script>
+<script src="glossary/vortex.js"></script>
+<script src="glossary/interface.js"></script>
+<script src="glossary/plan.js"></script>
+<script src="glossary/execution.js"></script>
+<script src="glossary/io.js"></script>
+<script src="glossary/patterns.js"></script>
+<script src="glossary/evidence.js"></script>
+<script src="shell.js"></script>
+<script src="fig.js"></script>
+<script src="figs/plan.js"></script>
+</body>
+</html>

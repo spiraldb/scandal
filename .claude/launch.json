@@ -1,0 +1,6 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    { "name": "explainer", "runtimeExecutable": "python3", "runtimeArgs": ["-m", "http.server", "8765", "--directory", "docs/explainer"], "port": 8765 }
+  ]
+}

@@ -1,0 +1,296 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>The engine sends a request down and a format sends a plan up · The Vortex Scan Engine</title>
+<link rel="icon" href="assets/favicon.svg">
+<link rel="stylesheet" href="styles.css">
+<style>
+#fig-plan-tree text.strong, #fig-request-anatomy text.strong { font-family: var(--sp-font-mono); }
+#fig-pull-loop .rule.dashed { stroke: var(--sp-edge); }
+</style>
+</head>
+<body data-chapter="interface">
+<a class="skip-link" href="#main">Skip to content</a>
+<div id="sp-topbar"></div>
+<main id="main" class="page">
+  <header class="chapter-head">
+    <p class="eyebrow">Chapter 3</p>
+    <h1>The engine sends a request down and a format sends a plan up</h1>
+    <p class="lede">A <a class="term" data-term="query-engine" href="glossary.html#g-query-engine">query engine</a> says what it wants as a request: columns, a filter, aggregates, a row limit, an order, and for joins and compaction a stream of keys or a set of sorted runs. A format says what it has as a plan, a small tree built from its metadata. The <a class="term" data-term="scan-engine" href="glossary.html#g-scan-engine">scan engine</a> sits between the two, and those two shapes are the whole boundary.</p>
+    <dl class="chapter-reqs">
+      <dt>You need</dt>
+      <dd><a class="term" data-term="predicate-pushdown" href="glossary.html#g-predicate-pushdown">predicate pushdown</a>, <a class="term" data-term="operator-pushdown" href="glossary.html#g-operator-pushdown">operator pushdown</a>, <a class="term" data-term="statistics" href="glossary.html#g-statistics">statistics</a> and <a class="term" data-term="zone" href="glossary.html#g-zone">zones</a> from chapter 1; <a class="term" data-term="layout" href="glossary.html#g-layout">layouts</a>, <a class="term" data-term="lowerer" href="glossary.html#g-lowerer">lowerers</a> and <a class="term" data-term="array" href="glossary.html#g-array">arrays</a> from chapter 2.</dd>
+      <dt>You get</dt>
+      <dd>The request vocabulary, the eight plan node kinds and six traits a format implements, the pull loop an engine drives, and what a DataFusion or DuckDB adapter has to write.</dd>
+    </dl>
+  </header>
+  <nav class="toc" aria-label="On this page"></nav>
+
+  <section class="prose">
+    <h2 id="request">The engine pushes down operators, not only predicates</h2>
+    <p>Chapter 1 argued that the operators sitting directly on a scan belong below the engine, because they run fast only when they can see zones, <a class="term" data-term="encoding" href="glossary.html#g-encoding">encodings</a> and byte layout. This chapter gives those operators a vocabulary. A <a class="term" data-term="request" href="glossary.html#g-request">request</a> to the Vortex scan engine has two parts. The first is a <a class="term" data-term="blueprint" href="glossary.html#g-blueprint">blueprint</a>, compiled once per query and shared by every thread: (1) the filter, (2) the set of columns to return, (3) a list of aggregates and (4) the <a class="term" data-term="row-space" href="glossary.html#g-row-space">row space</a> of the source. The second is a <a class="term" data-term="driver" href="glossary.html#g-driver">driver</a>, which executes one access pattern and carries what is specific to it: a row limit and an order for a scan, a key stream for a join, a <a class="term" data-term="merge-policy" href="glossary.html#g-merge-policy">merge policy</a> for compaction.</p>
+    <p>The table lists what an engine can say. The rest of this section takes the rows in turn.</p>
+    <div class="tbl-scroll">
+    <table class="tbl stack">
+      <thead><tr><th>The engine says</th><th>Carried by</th><th>What the scan engine does with it</th></tr></thead>
+      <tbody>
+        <tr><td data-th="The engine says">Return these columns</td><td data-th="Carried by">blueprint: <a class="term" data-term="projection" href="glossary.html#g-projection">projection</a> mask</td><td data-th="What the scan engine does">Lowers and reads only the named columns.</td></tr>
+        <tr><td data-th="The engine says">Keep rows matching this filter</td><td data-th="Carried by">blueprint: <a class="term" data-term="conjunct" href="glossary.html#g-conjunct">conjuncts</a></td><td data-th="What the scan engine does">Prunes zones from statistics, then evaluates what is left row by row, most selective conjunct first.</td></tr>
+        <tr><td data-th="The engine says">Compute these aggregates</td><td data-th="Carried by">blueprint: aggregates (no adapter fills them yet)</td><td data-th="What the scan engine does">Folds zones whose statistics answer the aggregate and decodes only the rest; today DataFusion answers counts itself from the statistics the adapter reports.</td></tr>
+        <tr><td data-th="The engine says">Stop after n rows</td><td data-th="Carried by">Scan driver: row limit</td><td data-th="What the scan engine does">Shares one row budget across threads and cancels queued work when it is spent.</td></tr>
+        <tr><td data-th="The engine says">Keep row order</td><td data-th="Carried by">Scan driver: <a class="term" data-term="order-mode" href="glossary.html#g-order-mode">order mode</a></td><td data-th="What the scan engine does">Emits <a class="term" data-term="batch" href="glossary.html#g-batch">batches</a> as they finish, or buffers them back into row order.</td></tr>
+        <tr><td data-th="The engine says">Here is a filter I learned while running</td><td data-th="Carried by">Scan driver: <a class="term" data-term="runtime-filter" href="glossary.html#g-runtime-filter">runtime filter</a></td><td data-th="What the scan engine does">Re-checks zones not yet read against the new bounds.</td></tr>
+        <tr><td data-th="The engine says">Return rows whose key is in this sorted stream, or is not</td><td data-th="Carried by">SortedProbe driver</td><td data-th="What the scan engine does">Skips zones whose key range holds no probe key.</td></tr>
+        <tr><td data-th="The engine says">Fetch these keys or row ids</td><td data-th="Carried by">Probe driver</td><td data-th="What the scan engine does">Batches lookups into <a class="term" data-term="wave" href="glossary.html#g-wave">waves</a> and merges their reads.</td></tr>
+        <tr><td data-th="The engine says">Merge these sorted runs under this policy</td><td data-th="Carried by">Merge driver</td><td data-th="What the scan engine does">Passes non-overlapping zones through untouched and merges the rest.</td></tr>
+        <tr><td data-th="The engine says">Divide this table into n pieces</td><td data-th="Carried by">Splitter</td><td data-th="What the scan engine does">Balances live rows per piece after pruning and deletes.</td></tr>
+      </tbody>
+    </table>
+    </div>
+
+    <h3 id="projection">Projection is a column mask</h3>
+    <p>For a projection the engine passes a set of column ids. <a class="term" data-term="lowering" href="glossary.html#g-lowering">Lowering</a> honours the mask structurally: a node that holds columns is asked for the child plans of the named columns only, so a column outside the mask never becomes a plan node, has no statistics decoded and issues no read. Q6 names <span class="num" data-num="q6.columns_touched">4</span> of the <span class="num" data-num="lineitem.columns">15</span> columns of <code>lineitem</code>. On a table of 1,000 columns with five projected, the scan issues <span class="num" data-num="wide_1k.s3.gets">1</span> <a class="term" data-term="get" href="glossary.html#g-get">GET</a> and finishes in <span class="num" data-num="wide_1k.s3.ms">54.35</span> ms against simulated S3.</p>
+
+    <h3 id="filter">A filter is a list of conjuncts</h3>
+    <p>The filter is an expression tree over comparisons of a column with a literal or with another column, null tests, string prefix, suffix and substring tests, <code>AND</code>, <code>OR</code> and <code>NOT</code>, and functions the engine registers by declaring their properties. Compilation flattens the top-level <code>AND</code> into conjuncts. Each conjunct becomes three things: an evaluator over decoded rows, an expression over zone statistics that proves no row can match, and one that proves every row matches. Chapter 4 is about the second and third. Splitting matters because each conjunct can then be pruned, proved, ordered and skipped independently of its neighbours.</p>
+    <p>An adapter reports to its engine, per filter, whether the scan will apply it exactly, approximately or not at all. The engine keeps its own filter operator for anything short of exact.</p>
+
+    <h3 id="limit">Limit and order belong to the scan</h3>
+    <p>A scan opens with an order mode and an optional row limit. Unordered, the default both adapters use, emits each batch as soon as a thread finishes it; the limit is one counter that all threads decrement, and work still queued when it reaches zero is cancelled. On a 6M-row file, <code>LIMIT 100</code> runs <span class="num" data-num="limit100.nvme.speedup">35.6×</span> faster than the full scan and reads <span class="num" data-num="limit100.nvme.bytes_ratio">222×</span> fewer bytes. Row-ordered mode buffers finished batches until their predecessors have been emitted, and the limit becomes a row position past which nothing is started. The core has no sort operator. For <code>ORDER BY … LIMIT k</code> the scan prunes with the runtime filter DataFusion’s top-K operator publishes; reading zones best-first needs an opt-in rule. Both are in <a href="plan.html#topk">chapter 4</a>.</p>
+
+    <h3 id="selection">Row space says which positions hold rows</h3>
+    <p>A file is dense: positions 0 to n−1 each hold a row. A heap table with dead tuples is sparse: a position may hold nothing. The blueprint records which, and for a sparse source it adds an existence check to the filter and refuses to answer a count from metadata. Selecting specific rows by id is a different request, served by the Probe driver below.</p>
+
+    <h3 id="runtime">A runtime filter arrives after the scan has started</h3>
+    <p>A hash join that finishes its build side knows the range and often the exact set of keys it will accept. A <a class="term" data-term="top-k" href="glossary.html#g-top-k">top-K</a> sort knows the worst value it still holds. Both facts are filters the engine did not have at planning time. The scan accepts them through a shared object the engine writes and every scan thread reads without locking. <a href="plan.html#runtime">Chapter 4</a> shows where the scan consults it.</p>
+
+    <h3 id="drivers">Four drivers and a splitter cover the access patterns</h3>
+    <p>A filter with a projection is one way to read a table. Joins, lookups and compaction read it differently, and the engine knows which it is doing. We argue the request should say so. There are four drivers, each a state machine over the same plan and the same I/O layer.</p>
+    <div class="tbl-scroll">
+    <table class="tbl stack">
+      <thead><tr><th>Driver</th><th>The engine supplies</th><th>It returns</th><th>Replaces</th></tr></thead>
+      <tbody>
+        <tr><td data-th="Driver"><code>Scan</code></td><td data-th="The engine supplies">A blueprint, an order mode, optionally a limit and a runtime filter</td><td data-th="It returns">Batches of matching rows</td><td data-th="Replaces">A table scan with pushed filter, projection and limit</td></tr>
+        <tr><td data-th="Driver"><code>SortedProbe</code></td><td data-th="The engine supplies">Sorted keys, pushed in batches; include or exclude</td><td data-th="It returns">Rows whose key is, or is not, in the stream</td><td data-th="Replaces">A <a class="term" data-term="semi-join" href="glossary.html#g-semi-join">semi-join</a> or <a class="term" data-term="anti-join" href="glossary.html#g-anti-join">anti-join</a> against a table sorted on the key</td></tr>
+        <tr><td data-th="Driver"><code>Probe</code></td><td data-th="The engine supplies">Waves of keys or row ids</td><td data-th="It returns">Rows, placed back in request order</td><td data-th="Replaces"><a class="term" data-term="point-lookup" href="glossary.html#g-point-lookup">Point lookups</a> and index joins</td></tr>
+        <tr><td data-th="Driver"><code>Merge</code></td><td data-th="The engine supplies">Sorted runs and a policy: keep all, last write wins, or combine</td><td data-th="It returns">Merged batches, or a whole zone handed back unread</td><td data-th="Replaces">Compaction and reads over overlapping sorted files</td></tr>
+      </tbody>
+    </table>
+    </div>
+    <p>Only <code>Scan</code> is driven by an engine host today. DataFusion reaches <code>SortedProbe</code> only when built with the <code>probe</code> feature and given an opt-in rule; <code>Probe</code>, <code>Merge</code> and the splitter run in tests and benchmarks. Their numbers, in <a href="patterns.html">chapter 7</a>, are design validation with no host. Two show the idea. A <a class="term" data-term="sorted-probe" href="glossary.html#g-sorted-probe">sorted probe</a> with 0.01% of the keys skips <span class="num" data-num="sorted_probe.sf1.zones_skipped">727 of 733</span> zones of a 6M-row file, because it compares key ranges before it fetches anything. A merge of sorted runs hands back <span class="num" data-num="merge.passthrough">6 of 10</span> zones without decoding a key, because their key ranges overlap no other run. Engines already push key sets into scans as <code>IN</code> lists and probe primary-key indexes; what the drivers add is galloping over zones and searching the encoded column.</p>
+    <p>The <code>Splitter</code> is the fifth type. It takes a plan and a target count and returns that many plans with balanced numbers of live rows, counted after zone pruning and deletes. A distributed engine would call it at planning time to make its <a class="term" data-term="split" href="glossary.html#g-split">splits</a>; none does yet.</p>
+  </section>
+
+  <aside class="thread" data-stage="0">
+    <p class="eyebrow">Worked example · Q6 · stage 0 of 6</p>
+    <div class="thread-body">
+      <p>Q6 is a filter, a projection and a sum. DataFusion hands the adapter two columns to return and five comparisons on three others: two on <code>l_shipdate</code>, two on <code>l_discount</code> from the <code>BETWEEN</code>, one on <code>l_quantity</code>. The adapter compiles a blueprint with five conjuncts, a two-column projection, no aggregates and a dense row space, then opens a <code>Scan</code> with no limit in unordered mode. The sum stays in DataFusion, which adds up the rows the scan returns.</p>
+      <p>The file was opened when the table was registered: its footer and zone tables are cached, so the query issues no metadata read. With Q6’s filter the adapter prunes while it builds the plan, and on simulated S3 the plan the driver receives is the single struct in Figure 3.1.</p>
+    </div>
+    <div class="thread-table"></div>
+  </aside>
+
+  <section class="prose">
+    <h2 id="plan">A format lowers its footer into eight node kinds</h2>
+    <p>A <a class="term" data-term="plan" href="glossary.html#g-plan">plan</a> is a tree that says where things are. It holds no data. Lowering builds it from a format’s metadata, a Vortex layout tree or a Parquet <a class="term" data-term="footer" href="glossary.html#g-footer">footer</a>, before any column byte is fetched. Every node is one of eight kinds; the lowerers at this commit emit seven of them.</p>
+    <div class="tbl-scroll">
+    <table class="tbl stack">
+      <thead><tr><th>Kind</th><th>Group</th><th>Says</th></tr></thead>
+      <tbody>
+        <tr><td data-th="Kind"><code>Concat</code></td><td data-th="Group">structure</td><td data-th="Says">These children cover consecutive row ranges: chunks, <a class="term" data-term="row-group" href="glossary.html#g-row-group">row groups</a>, files.</td></tr>
+        <tr><td data-th="Kind"><code>Struct</code></td><td data-th="Group">structure</td><td data-th="Says">These columns sit side by side over the same rows.</td></tr>
+        <tr><td data-th="Kind"><code>Zoned</code></td><td data-th="Group">wrapper</td><td data-th="Says">The child’s rows divide into zones, and something is known about each.</td></tr>
+        <tr><td data-th="Kind"><code>Deleted</code></td><td data-th="Group">wrapper</td><td data-th="Says">Some of the child’s rows have been removed.</td></tr>
+        <tr><td data-th="Kind"><code>Dict</code></td><td data-th="Group">encoding</td><td data-th="Says">The column is a small set of values plus one code per row.</td></tr>
+        <tr><td data-th="Kind"><code>Lazy</code></td><td data-th="Group">deferred</td><td data-th="Says">The metadata under here has not been read.</td></tr>
+        <tr><td data-th="Kind"><code>Leaf</code></td><td data-th="Group">data</td><td data-th="Says">These bytes decode to this column.</td></tr>
+        <tr><td data-th="Kind"><code>Nested</code></td><td data-th="Group">data</td><td data-th="Says">This list or struct column is read as one unit. Declared; no live lowerer emits it.</td></tr>
+      </tbody>
+    </table>
+    </div>
+    <p>The two <a class="term" data-term="wrapper-node" href="glossary.html#g-wrapper-node">wrapper nodes</a> add knowledge to a child without changing where its rows live. <a class="term" data-term="dictionary" href="glossary.html#g-dictionary">Dictionary encoding</a> is the one encoding with its own node, because the engine can act on its values before fetching its codes (<a href="plan.html#rowset">chapter 4</a>). Every other encoding from chapter 2 stays inside a leaf. The plan does not describe it, and the array a leaf decodes may still carry it.</p>
+  </section>
+
+  <figure class="fig" id="fig-plan-tree" data-fig="3.1" data-h="412" data-h-sm="412" data-illustrative>
+    <div class="fig-controls" role="group" aria-label="Format">
+      <div class="seg" role="radiogroup" aria-label="Format">
+        <button type="button" role="radio" aria-checked="true" data-value="vortex">Vortex</button>
+        <button type="button" role="radio" aria-checked="false" data-value="parquet">Parquet</button>
+        <button type="button" role="radio" aria-checked="false" data-value="iceberg">Iceberg model</button>
+      </div>
+    </div>
+    <div class="fig-stage"></div>
+    <div class="fig-readout" aria-live="polite"></div>
+    <figcaption><span class="fig-num">Figure 3.1</span>Three formats lower into the same node kinds, and Q6 touches <span class="num" data-num="q6.columns_touched">4</span> of <span class="num" data-num="lineitem.columns">15</span> fields in either file format; the other eleven never become nodes. Node shapes follow the lowerers in the code, with each field’s chunks condensed to one leaf; which columns are dictionary-encoded is assumed. Selecting a node names the trait behind it. Schematic; not a measurement.</figcaption>
+  </figure>
+
+  <section class="prose">
+    <p>Read the Vortex tree from the top. The adapter pruned while building the plan, and on object storage it keeps a surviving range whole, so Q6’s root is <span class="num" data-num="q6.windows_s3">1</span> struct over all <span class="num" data-num="q6.rows_kept">1,146,880</span> surviving rows, with four fields lowered and eleven never looked at. On local disk the same range is cut into <span class="num" data-num="q6.windows">70</span> windows of <span class="num" data-num="vortex.morsel_rows">16,384</span> rows under a concat; <a href="plan.html#open-vortex">chapter 4</a> gives the rule. Each field keeps the zoned wrapper its layout wrote, although after pruning that wrapper only reports row counts.</p>
+    <p>The Parquet tree has the same kinds in a different order. The root is a concat of surviving row groups. Each row group is a zoned node whose zones are cut wherever any column’s <a class="term" data-term="page" href="glossary.html#g-page">page</a> ends, over a struct whose leaves are <a class="term" data-term="column-chunk" href="glossary.html#g-column-chunk">column chunks</a>. The Iceberg model shows the two kinds the file formats do not use at the top: a <a class="term" data-term="lazy-node" href="glossary.html#g-lazy-node">lazy node</a> for the snapshot and a deleted wrapper around each data file that has deletes. On the model’s opt-in pruning path, data files ruled out by their recorded bounds get no wrapper, so their delete files are never fetched: with nine of ten files pruned, the pruned files cost <span class="num" data-num="deletes.pruned_gets">0</span> GETs.</p>
+  </section>
+
+  <aside class="in-code">
+    <header><span class="crate">vortex-scan</span><code class="path">crates/scandal/src/plan/mod.rs</code><code class="sym">enum Plan</code><span class="loc">L47 @ a814d0b</span></header>
+    <pre><code>pub enum Plan {
+    Concat { row_count: u64, row_space: RowSpace, dtype: DType, children: Vec&lt;Arc&lt;Plan&gt;&gt; },
+    Struct { row_count: u64, fields: Arc&lt;dyn FieldTable&gt; },
+    Zoned { data: Arc&lt;Plan&gt;, zones: Arc&lt;dyn ZoneSource&gt; },
+    Dict { codes: Arc&lt;Plan&gt;, values: Arc&lt;Plan&gt;, all_values_referenced: bool, share_id: ShareId },
+    Deleted { data: Arc&lt;Plan&gt;, deletes: Arc&lt;dyn DeleteSource&gt; },
+    Nested(Arc&lt;dyn NestedNode&gt;),
+    Lazy(Arc&lt;dyn LazyNode&gt;),
+    Leaf(Arc&lt;dyn LeafNode&gt;),
+}   // fields folded onto one line each</code></pre>
+  </aside>
+
+  <section class="prose">
+    <h2 id="traits">Six traits are the whole plug-in surface</h2>
+    <p>The enum is closed. What a format supplies is the behaviour behind six of its variants, one trait each. Supporting a new format means implementing these six and writing the lowering that assembles them into a tree.</p>
+    <div class="tbl-scroll">
+    <table class="tbl stack">
+      <thead><tr><th>Trait</th><th>The question it answers</th><th>Vortex</th><th>Parquet</th></tr></thead>
+      <tbody>
+        <tr><td data-th="Trait"><code>LeafNode</code></td><td data-th="Question">Which bytes hold these rows, and what do they decode to?</td><td data-th="Vortex">a flat layout’s <a class="term" data-term="segment" href="glossary.html#g-segment">segment</a></td><td data-th="Parquet">a column chunk’s pages</td></tr>
+        <tr><td data-th="Trait"><code>FieldTable</code></td><td data-th="Question">What is the plan for column k?</td><td data-th="Vortex">a struct layout’s children</td><td data-th="Parquet">a row group’s column list</td></tr>
+        <tr><td data-th="Trait"><code>ZoneSource</code></td><td data-th="Question">Where do zones begin and end, and what is known about each?</td><td data-th="Vortex">a zoned layout’s statistics table; the footer</td><td data-th="Parquet">row-group statistics, the page index, Bloom filters</td></tr>
+        <tr><td data-th="Trait"><code>LazyNode</code></td><td data-th="Question">What is under here once the metadata is read?</td><td data-th="Vortex">an unopened file</td><td data-th="Parquet">an unopened file</td></tr>
+        <tr><td data-th="Trait"><code>NestedNode</code></td><td data-th="Question">What does this list or struct column hold for these rows?</td><td data-th="Vortex" colspan="2">declared for <a class="term" data-term="rep-def-levels" href="glossary.html#g-rep-def-levels">repetition and definition levels</a> and lists; both formats lower nested columns to leaves today</td></tr>
+        <tr><td data-th="Trait"><code>DeleteSource</code></td><td data-th="Question">Which of these rows are gone?</td><td data-th="Vortex" colspan="2"><a class="term" data-term="positional-delete" href="glossary.html#g-positional-delete">positional deletes</a> and <a class="term" data-term="deletion-vector" href="glossary.html#g-deletion-vector">deletion vectors</a>, in the Iceberg model</td></tr>
+      </tbody>
+    </table>
+    </div>
+    <p>A <a class="term" data-term="leaf" href="glossary.html#g-leaf">leaf</a> has two methods that matter. Given a set of rows it appends the byte ranges it needs to a list, and given those bytes it decodes an array. The split is what lets the engine collect the reads of many leaves, merge them and issue them together before any leaf decodes. A <a class="term" data-term="field-table" href="glossary.html#g-field-table">field table</a> takes a column mask and returns only those children, which is why opening a wide table costs in proportion to the columns named.</p>
+    <p>A <a class="term" data-term="zone-source" href="glossary.html#g-zone-source">zone source</a> has four methods: the zone boundaries, the statistics of one zone for one column, a mask of live zones for a statistic expression, and a summary of an aggregate per zone, such as an exact count or an exact minimum. Boundaries are either a fixed length or an explicit list of row ranges. The list form exists because Parquet pages of different columns end at different rows. Statistics are optional, and a source that returns none still serves counts. Chapter 4 turns on which sources return them.</p>
+    <p>A lazy node stands for a subtree whose metadata is unread, typically a file whose footer has not been fetched. It knows its row count and type and has two operations: expand, which reads the metadata and returns a concrete plan, and summarize, which may answer an aggregate without expanding. <a href="#embed">The embedding section</a> says who calls it.</p>
+  </section>
+
+  <aside class="in-code">
+    <header><span class="crate">vortex-scan</span><code class="path">crates/scandal/src/plan/traits.rs</code><code class="sym">trait LeafNode</code><span class="loc">L376 @ a814d0b</span></header>
+    <pre><code>pub trait LeafNode: Send + Sync + fmt::Debug + 'static {
+    fn row_count(&amp;self) -&gt; u64;
+    fn dtype(&amp;self) -&gt; &amp;DType;
+    fn seekable_granularity(&amp;self) -&gt; SeekGranularity { SeekGranularity::Row }
+    fn reads(&amp;self, rows: &amp;RowSet, out: &amp;mut Vec&lt;IoRequest&gt;);
+    fn decode(&amp;self, rows: &amp;RowSet, bufs: &amp;ReadBuffers, cx: &amp;mut EvalCx&lt;'_&gt;)
+        -&gt; VortexResult&lt;ArrayRef&gt;;
+    // plus an optional probe_sorted(keys, order, bufs); signatures condensed
+}</code></pre>
+  </aside>
+
+  <section class="prose">
+    <h2 id="why-enum">Why a concrete tree and not a reader trait</h2>
+    <p>The usual boundary between an engine and a format is a reader: a function from a projection and a predicate to a stream of batches. DataFusion’s <code>FileOpener</code>, DuckDB’s table function with its projection and filter pushdown flags, and Velox’s <code>ScanSpec</code> handed to a column reader all have this shape. It is small, it hides every format detail, and each format is free to be as clever as it likes behind it. Readers have grown smarter behind that boundary: DataFusion 56 already separates planning a file from fetching it, steals unopened files between partitions and reorders Parquet row groups by statistics for a top-K.</p>
+    <p>What a reader cannot do is share its structure. The pruning, read coalescing, decoding and compressed execution live inside one engine’s reader for one format, and each engine re-implements them for each format it reads. A plan lets one implementation per format serve every engine, and it adds what no single reader sees: zones cut across the boundaries of all filter columns, one scheduler that coalesces reads across columns, files and queries, and probes that search encoded columns.</p>
+    <p>A concrete tree inverts the arrangement. The format describes; the engine decides. A rule written against <code>Dict</code>, such as skipping the codes when no value passes, applies to a Vortex dictionary layout and a Parquet dictionary page alike. Because the enum is closed, every traversal matches all eight kinds, and adding a ninth is a compile error at each place that must handle it. <code>Plan</code> is public and not marked non-exhaustive, so those places include adapters that match on it, such as the DataFusion operator; code that only implements the six traits is unaffected.</p>
+    <p>The cost is expressiveness. A format whose structure fits none of the eight kinds must hide it inside a leaf, where the engine cannot use it. Chapter 4’s <a href="plan.html#agg-ladder">aggregate ladder</a> names cases where that already bites: a <a class="term" data-term="run-end" href="glossary.html#g-run-end">run-end</a> or list layout can answer aggregates the plan has no way to ask about today.</p>
+  </section>
+
+  <section class="prose">
+    <h2 id="pull">The engine pulls; the core never blocks</h2>
+    <p>A driver is a state machine with one method. For a scan, each engine thread takes a <a class="term" data-term="worker" href="glossary.html#g-worker">worker</a> from the shared scan and calls <code>step</code> on it. Each call returns a <a class="term" data-term="progress" href="glossary.html#g-progress">progress</a> value, one of four: a batch, a yield meaning “call again”, <a class="term" data-term="blocked" href="glossary.html#g-blocked">blocked</a>, or done.</p>
+    <p>Blocked is the unusual one. The core is <a class="term" data-term="sans-io" href="glossary.html#g-sans-io">sans-IO</a>: it issues no system call, starts no task and never sleeps. When a worker needs bytes it lists the byte ranges, hands them to the I/O scheduler of <a href="io.html">chapter 6</a> and returns blocked with a waiter attached. The host owns the other half. It executes the queued reads on the engine’s own runtime, as GETs or as file reads, and registers the current task’s waker on the waiter. When the bytes land, the task wakes and steps the worker again.</p>
+  </section>
+
+  <figure class="fig" id="fig-pull-loop" data-fig="3.2" data-h="330" data-h-sm="330">
+    <div class="fig-stage"></div>
+    <div class="fig-readout" aria-live="polite"></div>
+    <figcaption><span class="fig-num">Figure 3.2</span>One read as the host sees it: the worker returns <code>Blocked</code> instead of waiting, the host runs the read, and a wake brings control back to the same worker. Select a message to see the symbol in the code.</figcaption>
+  </figure>
+
+  <section class="prose">
+    <p>Three consequences follow. (1) The engine keeps its threading model. DataFusion steps workers from its async partition streams; DuckDB steps them from its own pipeline threads through a synchronous wrapper. (2) All I/O for a query passes through one scheduler that the engine’s runtime drains, so one set of concurrency and memory limits governs it. (3) Tests drive the core with no runtime at all: they step workers and complete reads by hand. Time itself is an argument. The host passes a nanosecond clock into <code>step</code>, and at this commit it feeds timing statistics only.</p>
+    <p>The trait methods that may need I/O, such as fetching deletes or a zone’s minimum, return futures. The worker polls each one once and never spawns it: a ready result is used, and a pending one is dropped, not resumed, so the step goes on without it. <code>Blocked</code> comes only from reads queued with the scheduler and from the buffer that restores row order. The other drivers step the same way with one extra state each: a sorted probe or a random probe can answer that it needs more keys, a merge can hand back a zone that needs no merging, and the splitter returns either blocked or its finished splits.</p>
+    <p>The host layer is thin. Stepping through the synchronous wrapper costs <span class="num" data-num="host.sync_pull_pct">+0.4%</span> over stepping a raw scan, and the async stream costs <span class="num" data-num="host.stream_pct">+0.7–4.6%</span>, both on local NVMe.</p>
+  </section>
+
+  <aside class="in-code">
+    <header><span class="crate">vortex-scan</span><code class="path">crates/scandal/src/scan/driver.rs</code><code class="sym">enum OrderMode, enum Progress</code><span class="loc">L25, L33 @ a814d0b</span></header>
+    <pre><code>pub enum OrderMode {
+    Unordered,
+    WorkerOrdered,
+    RowOrdered,
+}
+
+/// 4-arm progress result from `Worker::step(now_ns)`.
+pub enum Progress {
+    Batch(ArrayRef),
+    Yield,
+    Blocked(Waiter),
+    Done,
+}</code></pre>
+  </aside>
+
+  <section class="internals" data-for="rust" id="int-rules">
+    <h3>The core’s rules, in Rust terms</h3>
+    <p><code>Plan</code> is a plain enum and the six extension points are ordinary <code>dyn</code> traits; there are no hand-written vtables. Trait methods that may need I/O return <code>BoxFuture</code>, and the worker polls them once with <code>Waker::noop()</code>. A ready future continues inline; a pending one is dropped and never polled again. The cost depends on the call site: the runtime-filter zone check and the zone-aggregate fold are skipped for that node (<code class="path">crates/scandal/src/scan/worker.rs:597</code>, <code>:679</code>); a pending or failed delete fetch leaves that range’s deleted rows live (<code>:793</code>); a pending <code>NestedNode::execute</code> fails the scan (<code>:1863</code>). <code>Progress::Blocked</code> is returned only from pending scheduler reads and the order buffer. <code>Worker::step(now_ns)</code> takes the clock as an argument; the stream host computes it as nanoseconds since the stream started (<code class="path">crates/scandal/src/host/stream.rs:149</code>).</p>
+  </section>
+
+  <section class="prose">
+    <h2 id="embed">Embedding takes an adapter, not a reader</h2>
+    <p>An engine integrates by writing a <a class="term" data-term="host-adapter" href="glossary.html#g-host-adapter">host adapter</a> with four jobs. (1) Translate the engine’s expressions into a blueprint and report which filters it took exactly. (2) Open files into plans. (3) Step workers from the engine’s threads and run the reads they queue. (4) Convert the arrays that come back into the engine’s batch type. The scan engine provides (3) and (4) for any engine that takes Arrow: an async stream and a synchronous pull scanner, both of which step workers in turn, drive the I/O when a worker blocks, and export each array as a record batch.</p>
+    <p>Job (2) is larger than it sounds, because it includes reading footers and expanding lazy nodes. The scan worker does not expand one: a lazy node that reaches a worker fails when the worker tries to decode it. The DataFusion adapter has two modes. By default it reads each file’s footer, about the last <span class="num" data-num="vortex.footer_tail_kib">64</span> KiB, and its zone-statistics segments once when the table is registered, and caches them, so a query opens files with no metadata read. With lazy files on, it registers a table of <span class="num" data-num="lazy.files">1,000</span> files with <span class="num" data-num="lazy.eager_gets">0</span> footer GETs and expands the files when the query runs, with bounded concurrency, each expansion driven by the same <a class="term" data-term="io-pump" href="glossary.html#g-io-pump">I/O pump</a> as the scan. The splitter is the second component that expands lazy nodes, because it cannot balance rows it has not counted.</p>
+  </section>
+
+  <figure class="fig" id="fig-request-anatomy" data-fig="3.3" data-h="330" data-h-sm="540">
+    <div class="fig-stage"></div>
+    <div class="fig-readout" aria-live="polite"></div>
+    <figcaption><span class="fig-num">Figure 3.3</span>Two queries through the DataFusion adapter. Q6 pushes a projection and five conjuncts and keeps its sum above the line. ClickBench Q0 pushes nothing: DataFusion answers <code>COUNT(*)</code> from the exact row count the adapter reports, with <span class="num" data-num="cb.q0.1m.gets">0</span> GETs, <span class="num" data-num="cb.q0.1m.speedup_vs_vortex_df">509×</span> faster on simulated S3 than <span data-label="vortex-datafusion">the upstream Vortex DataFusion integration</span>, which did not answer it from statistics in that run. Selecting a clause shows where it goes.</figcaption>
+  </figure>
+
+  <section class="prose">
+    <h3 id="embed-datafusion">DataFusion: a table and an operator, plus opt-in rules</h3>
+    <p>The DataFusion adapter registers a <a class="term" data-term="table-provider" href="glossary.html#g-table-provider">table</a> and supplies the operator that scans it. For each filter it tells DataFusion whether the scan applies it exactly, approximately or not at all, using the same translation that builds the blueprint. It reports statistics: an exact row count and file-level bounds for integer and date columns. It accepts DataFusion’s row limit and its runtime filters. It does not accept a pushed sort. The operator opens the plan and the scan on first execution, in unordered mode, and gives each output partition a stream that steps one worker. Exact row counts are enough for DataFusion’s own statistics rule to answer ClickBench Q0, as Figure 3.3 shows.</p>
+    <p>Three optimizer rules go further: an operator that folds zone statistics for ungrouped <code>COUNT</code>, <code>MIN</code>, <code>MAX</code> and <code>SUM</code> of plain columns, a scan that visits zones best-first under a sort with a small limit, and a rewrite of a semi-join against a sorted table into a <code>SortedProbe</code>. They are opt-in, and at this commit only a test installs them.</p>
+
+    <h3 id="embed-duckdb">DuckDB: a table function that fills vectors</h3>
+    <p>The DuckDB adapter registers two <a class="term" data-term="table-function" href="glossary.html#g-table-function">table functions</a>, one per file format. Bind reads the schema. Init takes the column indices DuckDB projected, builds a blueprint, opens the file and the scan, and tells DuckDB how many threads may call in. Each call pulls from a synchronous scanner and copies up to 2,048 rows into the output <a class="term" data-term="data-chunk" href="glossary.html#g-data-chunk">DataChunk</a>.</p>
+    <p>This adapter is narrower than the DataFusion one, and the difference is instructive. It takes projection from DuckDB’s pushdown, but the filter arrives as a string argument of <code>AND</code>ed comparisons, and the file is lowered without pruning at open, so the filter runs row by row in the workers. Even so, on TPC-H Q1 over seven columns it runs in <span class="num" data-num="duckdb.q1.scandal_ms">19.34</span> ms against <span class="num" data-num="duckdb.q1.native_ms">20.69</span> ms for <span data-label="duckdb-read-parquet"></span>, and a two-column projection of a wide table takes <span class="num" data-num="duckdb.proj.scandal_ms">2.88</span> ms against <span class="num" data-num="duckdb.proj.native_ms">3.14</span> ms, on local NVMe.</p>
+  </section>
+
+  <section class="internals" data-for="datafusion" id="int-datafusion">
+    <h3>What the DataFusion adapter implements</h3>
+    <p><code>TableProvider::supports_filters_pushdown</code> maps the adapter’s translation result onto <code>Exact</code>, <code>Inexact</code> and <code>Unsupported</code> (<code class="path">crates/scandal-datafusion/src/provider.rs:1044</code>); <code>scan</code> at <code>:1060</code> collects the translated predicates into the operator. The operator calls <code>Scan::open_with_scheduler(…, OrderMode::Unordered)</code> and <code>with_row_limit</code> (<code class="path">crates/scandal-datafusion/src/exec.rs:1124</code>). Each partition stream runs a hook before stepping that copies any new <a class="term" data-term="dynamic-filter-expr" href="glossary.html#g-dynamic-filter-expr">DynamicFilterPhysicalExpr</a> state into the engine’s runtime filter (<code class="path">crates/scandal/src/host/partition_stream.rs:139</code>).</p>
+    <p>The operator also reports statistics: an exact row count, a byte size from fixed-width columns, and file-level minimum and maximum for integer and date columns (<code class="path">crates/scandal-datafusion/src/provider.rs:1562</code>). Before it reported statistics, DataFusion’s <code>JoinSelection</code> chose the wrong build side for Q7, Q8, Q9 and Q21 and ran them as a single-partition <code>CollectLeft</code>. Row counts, byte sizes and column bounds were added in one change, which took Q21 from <span class="num" data-num="q21.nvme.before_ms">50.6</span> ms to <span class="num" data-num="q21.nvme.after_ms">18.46</span> ms on NVMe; the effect of bounds alone was not isolated. The exact row count is also what DataFusion’s <code>AggregateStatistics</code> rule folds into ClickBench Q0. The three rules are registered together by <code>register_scandal_rules</code> (<code class="path">crates/scandal-datafusion/src/optimizer.rs:60</code>), whose only caller is <code class="path">crates/scandal-datafusion/tests/df_e2e.rs:1923</code>.</p>
+    <p>The adapter is a <code>TableProvider</code> with its own <code>ExecutionPlan</code>, not a <code>FileSource</code> under <code>DataSourceExec</code>. It therefore gets none of what <code>FileScanConfig</code> carries (file groups, output ordering, partition columns), no <code>PhysicalExtensionCodec</code> to serialise the plan for distributed execution, and no reservation against DataFusion’s <code>MemoryPool</code>: the scan’s own byte budget governs its memory.</p>
+  </section>
+
+  <section class="internals" data-for="duckdb" id="int-duckdb">
+    <h3>What the DuckDB adapter implements</h3>
+    <p>Both functions implement <code>VTab</code> with <code>supports_pushdown() == true</code>, which turns on projection pushdown, and a named <code>filter</code> parameter of type <code>VARCHAR</code>. <code>init_scan</code> reads <code>InitInfo::get_column_indices</code>, drops virtual columns, compiles the blueprint with no aggregates, opens the file through a local-file I/O driver and calls <code>Scan::open_with_scheduler(…, OrderMode::Unordered)</code> (<code class="path">crates/scandal-duckdb/src/lib.rs:187</code>). <code>poll_chunk</code> keeps a pool of <code>SyncPullScanner</code>s with one worker each, so each DuckDB <a class="term" data-term="pipeline" href="glossary.html#g-pipeline">pipeline</a> thread that calls the function steps its own worker (<code>:289</code>). <code>fill_data_chunk</code> copies Arrow buffers into <code>flat_vector</code>s 2,048 rows at a time (<code>:341</code>). DuckDB’s own filter pushdown callback is not wired, and the output is copied, not handed over.</p>
+  </section>
+
+  <section class="limits">
+    <h2 id="limits">What is not built</h2>
+    <ul>
+      <li><strong>No single request type.</strong> There are four drivers and a splitter, each with its own constructor and its own progress enum. Nothing unifies them into one request value an engine could serialise.</li>
+      <li><strong>Aggregates do not reach the blueprint from an adapter.</strong> The blueprint accepts aggregates and the worker can fold them, but at this commit only tests pass any. DataFusion answers counts from reported statistics and aggregates everything else itself; DuckDB’s aggregates are not pushed.</li>
+      <li><strong>One order mode is a placeholder.</strong> <code>WorkerOrdered</code> is declared, and the scan driver gives it no behaviour distinct from <code>Unordered</code>.</li>
+      <li><strong>The clock is injected into one driver only.</strong> <code>Worker::step</code> takes <code>now_ns</code> and uses it for timing statistics. The probe, merge and splitter steps take no clock.</li>
+      <li><strong>Lazy nodes are the opener’s job.</strong> The DataFusion adapter and the splitter expand them. A lazy node handed to a scan worker is an error at decode, and the DuckDB adapter opens files eagerly.</li>
+      <li><strong>Pending futures are dropped.</strong> A deleted node uses a preloaded mask if its source has one; otherwise a fetch that is pending or fails on its one poll leaves that range’s deleted rows in the output. A pending nested read fails the scan. The delete sources in the tree preload for this reason. The resulting wrong answers are listed in the <a href="index.html#wrong-results">known wrong-result paths</a>.</li>
+      <li><strong>One node kind has no producer.</strong> <code>Nested</code> is declared and handled by the worker, but no live lowerer emits it.</li>
+      <li><strong>The DataFusion rules are opt-in.</strong> Aggregate folding, best-first zone order and the sorted-probe rewrite are installed only by a test. Hosts get filters, statistics, runtime filters and limits.</li>
+      <li><strong>One driver has a host.</strong> Engines drive <code>Scan</code>. <code>SortedProbe</code> needs a feature flag and an opt-in rule; <code>Probe</code>, <code>Merge</code> and the splitter run in tests and benchmarks.</li>
+    </ul>
+  </section>
+</main>
+<div id="sp-chapter-foot"></div>
+<noscript><nav class="noscript-nav" aria-label="Chapters">Chapters: <a href="index.html">Overview</a> · <a href="why.html">1 Why</a> · <a href="vortex.html">2 Vortex</a> · <a href="interface.html">3 Interface</a> · <a href="plan.html">4 Planning</a> · <a href="execution.html">5 Execution</a> · <a href="io.html">6 I/O</a> · <a href="patterns.html">7 Patterns</a> · <a href="evidence.html">8 Evidence</a> · <a href="glossary.html">Glossary</a></nav></noscript>
+<script src="data.js"></script>
+<script src="glossary.js"></script>
+<script src="glossary/why.js"></script>
+<script src="glossary/vortex.js"></script>
+<script src="glossary/interface.js"></script>
+<script src="glossary/plan.js"></script>
+<script src="glossary/execution.js"></script>
+<script src="glossary/io.js"></script>
+<script src="glossary/patterns.js"></script>
+<script src="glossary/evidence.js"></script>
+<script src="shell.js"></script>
+<script src="fig.js"></script>
+<script src="figs/interface.js"></script>
+</body>
+</html>
