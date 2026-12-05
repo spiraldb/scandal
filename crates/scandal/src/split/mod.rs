@@ -5,7 +5,6 @@ pub(crate) mod prune;
 pub mod splitter;
 pub mod window;
 
-#[cfg(feature = "probe")]
 pub(crate) use prune::PinnedNodeFuture;
 
 pub use descriptor::{PrefetchedMetaEntry, PrefetchedMetaStore, SplitDescriptor};

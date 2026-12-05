@@ -1,6 +1,5 @@
 //! The 6 plain dyn-compatible plug-in traits and plan-facing descriptor types.
 
-use std::borrow::Cow;
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
@@ -23,10 +22,31 @@ use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
 pub use vortex_array::dtype::{Field, FieldMask, FieldName, FieldPath, FieldPathSet};
 pub use vortex_array::expr::BoundExpression;
+pub use vortex_array::scalar::NumericOperator;
 use vortex_array::scalar::{PValue, Scalar};
-use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
+pub use vortex_array::scalar_fn::builtin::operators::{
+    BooleanOperator, CompareMode as ScalarCompareMode, CompareOperator, FloatOrder,
+};
+pub use vortex_array::scalar_fn::{
+    Arity, ChildName, EmptyOptions as ScalarEmptyOptions, ExecutionArgs, ScalarFnExecutionResult,
+    ScalarFnId, ScalarFnVTable, ScalarFnVTableExt,
+};
 use vortex_error::{VortexResult, vortex_bail};
+pub use vortex_expr::{
+    ArrayExprExt, Expression, Lambda, ScalarFnExprExt, and, and_collect, bound, cast, checked_add,
+    col, compare, compare_with_mode, eq, get_item, gt, gt_eq, is_not_null, lit, lt, lt_eq, mask,
+    not, not_eq, numeric, or, or_collect, pack, root, var,
+};
+pub use vortex_functions::between::{Between, BetweenOptions, StrictComparison};
+pub use vortex_functions::dynamic::DynamicExprUpdates;
+pub use vortex_functions::dynamic_expression::{
+    DynamicExpression, DynamicExpressionOptions, DynamicExpressionSource,
+};
+pub use vortex_functions::expr::{
+    between, case_when, dynamic, dynamic_expression, ilike, in_list, in_list_of, is_nan, is_null,
+    like, list_contains, list_transform, not_ilike, not_like, select, select_exclude,
+};
 
 pub use crate::io::IoRequest;
 use crate::io::{IoScheduler, IoScope, IoSession, ReadTarget};
@@ -51,6 +71,96 @@ pub struct FieldId(pub usize);
 pub enum SeekGranularity {
     Row,
     RowGroup,
+}
+
+/// Per-conjunct satisfaction state carried across `Scout`s and `Lease`s (`0` heap allocs on `None`/`All`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ConjunctSatisfaction {
+    /// No rows in the current scope are proven satisfied yet.
+    #[default]
+    None,
+    /// Every surviving row in the current scope is proven satisfied (`0` filter I/O and `0` filter CPU).
+    All,
+    /// Strict subset of rows proven satisfied (e.g. 9 interior zones satisfied, 1 boundary zone unsatisfied).
+    Partial(RowSet),
+}
+
+impl ConjunctSatisfaction {
+    /// Returns `true` iff every surviving row is already proven satisfied.
+    #[inline]
+    #[must_use]
+    pub const fn is_all(&self) -> bool {
+        matches!(self, Self::All)
+    }
+
+    /// Returns `true` iff no rows are proven satisfied.
+    #[inline]
+    #[must_use]
+    pub const fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    /// Returns the rows inside `active_rows` that still require residual predicate evaluation.
+    #[must_use]
+    pub fn unsatisfied_rows(&self, active_rows: &RowSet) -> RowSet {
+        match self {
+            Self::None => active_rows.clone(),
+            Self::All => RowSet::empty(),
+            Self::Partial(sat) => active_rows.difference(sat),
+        }
+    }
+
+    /// Unions `newly_satisfied` into `self` and upgrades to `Self::All` if all `active_rows` are covered.
+    pub fn merge_satisfied(&mut self, newly_satisfied: &RowSet, active_rows: &RowSet) {
+        if self.is_all() || newly_satisfied.is_empty() {
+            return;
+        }
+        let combined = match self {
+            Self::None => newly_satisfied.intersect(active_rows),
+            Self::All => return,
+            Self::Partial(prev) => prev.union(newly_satisfied).intersect(active_rows),
+        };
+        if combined.is_empty() {
+            *self = Self::None;
+        } else if active_rows.difference(&combined).is_empty() {
+            *self = Self::All;
+        } else {
+            *self = Self::Partial(combined);
+        }
+    }
+
+    /// Slices and left-shifts `self` into child window `[offset..end)` with `local_live` surviving rows.
+    #[must_use]
+    pub fn slice_to_window(&self, offset: u64, end: u64, local_live: &RowSet) -> Self {
+        match self {
+            Self::None => Self::None,
+            Self::All => Self::All,
+            Self::Partial(sat) => {
+                let clipped = sat.intersect(&RowSet::from_range(offset..end));
+                if clipped.is_empty() {
+                    return Self::None;
+                }
+                let shifted = if offset == 0 {
+                    clipped
+                } else {
+                    let runs: Vec<Range<u64>> = clipped
+                        .to_runs_vec()
+                        .into_iter()
+                        .map(|r| (r.start - offset)..(r.end - offset))
+                        .collect();
+                    RowSet::from_ranges(runs)
+                };
+                let relevant = shifted.intersect(local_live);
+                if relevant.is_empty() {
+                    Self::None
+                } else if local_live.difference(&relevant).is_empty() {
+                    Self::All
+                } else {
+                    Self::Partial(relevant)
+                }
+            }
+        }
+    }
 }
 
 /// Safe, $O(K)$ [`FieldMask`] stepping, index resolution, and `DType` projection helpers.
@@ -204,6 +314,20 @@ impl FieldMaskOps {
             _ => dtype.clone(),
         }
     }
+
+    /// Extracts `Some(FieldPath)` iff `expr` is a pure `GetItem` chain from `BoundExpression::Root`
+    /// (`FieldPath::root()` when `expr` is `BoundExpression::Root`), or `None` for compound expressions.
+    #[must_use]
+    pub fn pure_field_path(expr: &BoundExpression) -> Option<FieldPath> {
+        extract_pure_field_path(expr)
+    }
+
+    /// Extracts the top-level `FieldId` when `expr` is a pure column reference (`FieldId(idx)` on
+    /// `DType::Struct`, or `FieldId(0)` on a non-struct single-column root).
+    #[must_use]
+    pub fn top_field_id(expr: &BoundExpression) -> Option<FieldId> {
+        extract_top_field_id(expr)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -306,6 +430,30 @@ impl ColMask {
         }
     }
 
+    /// Checks whether top-level `id` is referenced under `dtype` (exact even for `ColMaskInner::Masks`!).
+    #[must_use]
+    pub fn contains_in_dtype(&self, id: FieldId, dtype: &DType) -> bool {
+        match &self.0 {
+            ColMaskInner::All => true,
+            ColMaskInner::Indices(ids) => ids.binary_search(&id).is_ok(),
+            ColMaskInner::Masks(masks) => match dtype {
+                DType::Struct(sf, _) => {
+                    let Some(name) = sf.field_name(id.0) else {
+                        return false;
+                    };
+                    masks.iter().any(|m| match m {
+                        FieldMask::All => true,
+                        FieldMask::Exact(fp) | FieldMask::Prefix(fp) => {
+                            fp.parts().is_empty()
+                                || matches!(fp.parts().first(), Some(Field::Name(n)) if n == name)
+                        }
+                    })
+                }
+                _ => id == FieldId(0) && !masks.is_empty(),
+            },
+        }
+    }
+
     /// Returns `true` if no columns/paths are selected.
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -373,6 +521,11 @@ impl<'a> IoCx<'a> {
     #[must_use]
     pub fn scope(&self) -> Option<&IoScope> {
         self.scope
+    }
+
+    /// Flushes staged submits and releases on `self.session` into `self.scheduler` (retaining under `self.scope`).
+    pub fn flush(&mut self) {
+        self.scheduler.flush(self.session, self.scope);
     }
 }
 
@@ -515,7 +668,7 @@ pub struct KeySlice<'a> {
     pub len: usize,
 }
 
-/// Zone row-range boundaries for `ZoneSource`.
+/// Zone row-range boundaries for `EvidenceSource`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ZoneBounds {
     /// Fixed-width zones (e.g. Vortex `ZonedLayout`), avoiding O(Z) allocation.
@@ -572,29 +725,35 @@ impl ZoneBounds {
     }
 }
 
-/// Boolean mask over zones in a `ZoneSource`.
+/// Boolean mask over zones in an `EvidenceSource`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZoneMask {
     pub live: Vec<bool>,
 }
 
-/// Statistic operation for `StatExpr`.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum StatOp {
-    Min,
-    Max,
-    NullCount,
-    RowCount,
+/// Cost classification of an [`EvidenceSource`] for the two-factor Tier-1 `eval_index` ROI gate.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum EvidenceCost {
+    /// Zero-I/O in-memory metadata (Parquet footer/ColumnIndex, ORC RowIndex, preloaded Vortex stats).
+    #[default]
+    InMemory,
+    /// Secondary index or external stats requiring `estimated_bytes` of physical I/O.
+    IoIndex { estimated_bytes: usize },
 }
 
-/// Statistic expression evaluated against a `ZoneSource`.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct StatExpr {
-    pub column: FieldId,
-    pub op: StatOp,
+/// Row-level narrowing evidence returned by [`EvidenceSource::eval_index`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum IndexEvidence {
+    /// Index cannot narrow this conjunct.
+    #[default]
+    Unknown,
+    /// Superset of matching rows (false positives possible, e.g. Bloom/N-gram -> residual filter runs on candidates).
+    Candidates(RowSet),
+    /// Exact matching rows (zero false positives, e.g. B-Tree/Roaring bitmap -> conjunct is 100% satisfied on `Exact`).
+    Exact(RowSet),
 }
 
-/// Open Vortex v3 aggregate request evaluated by `Scan`, `LazyNode::summarize`, and `ZoneSource::eval_aggregate`.
+/// Open Vortex v3 aggregate request evaluated by `Scan`, `LazyNode::summarize`, and `EvidenceSource::eval_aggregate`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AggRequest {
     /// `None` for row-count (`COUNT(*)` — 0-I/O fast path);
@@ -707,50 +866,24 @@ impl AggRequest {
     /// compound scalar expressions.
     #[must_use]
     pub fn pure_field_path(&self) -> Option<FieldPath> {
-        let mut cur = self.input.as_ref()?;
-        let mut parts_rev = Vec::new();
-        loop {
-            if cur.is_root() {
-                parts_rev.reverse();
-                return Some(FieldPath::from(parts_rev));
-            }
-            if let Some(name) = cur.as_opt::<GetItem>()
-                && cur.children().len() == 1
-            {
-                parts_rev.push(Field::Name(name.clone()));
-                cur = cur.child(0);
-            } else {
-                return None;
-            }
-        }
+        extract_pure_field_path(self.input.as_ref()?)
     }
 
     /// Extracts the top-level `FieldId` when `self.input` is a pure column reference (`FieldId(idx)` on
     /// `DType::Struct`, or `FieldId(0)` on a non-struct single-column root).
     #[must_use]
     pub fn top_field_id(&self) -> Option<FieldId> {
-        let fp = self.pure_field_path()?;
-        let mut root = self.input.as_ref()?;
-        while !root.is_root() {
-            root = root.children().first()?;
-        }
-        match fp.parts() {
-            [] => Some(FieldId(0)),
-            [Field::Name(name), ..] => root.dtype().as_struct_fields_opt()?.find(name).map(FieldId),
-            _ => None,
-        }
+        extract_top_field_id(self.input.as_ref()?)
     }
 
     /// Extracts minimal [`FieldMask`]s required to evaluate `self.input` on fallback morsels
-    /// (empty for `COUNT(*)`, exact maximal `GetItem` paths for column/expression aggregates).
+    /// (empty for `COUNT(*)`, exact maximal `GetItem`/`Select` paths for column/expression aggregates).
     #[must_use]
     pub fn referenced_field_masks(&self) -> Vec<FieldMask> {
         let Some(ref expr) = self.input else {
             return Vec::new();
         };
-        let mut out = Vec::new();
-        collect_bound_expr_masks(expr, &mut out);
-        out
+        crate::compile::QueryMasks::referenced_field_masks(expr)
     }
 
     /// Synthesizes an exact `partial_dtype` `Scalar` from `(stats, zone_rows, col_dtype)` for built-in
@@ -851,32 +984,34 @@ impl AggRequest {
     }
 }
 
-fn collect_bound_expr_masks(node: &BoundExpression, out: &mut Vec<FieldMask>) {
-    let mut cur = node;
+pub(crate) fn extract_pure_field_path(mut cur: &BoundExpression) -> Option<FieldPath> {
     let mut parts_rev = Vec::new();
-    while let Some(name) = cur.as_opt::<GetItem>()
-        && cur.children().len() == 1
-    {
-        parts_rev.push(Field::Name(name.clone()));
-        cur = cur.child(0);
-    }
-    if cur.is_root() {
-        if parts_rev.is_empty() {
-            if !out.contains(&FieldMask::All) {
-                out.clear();
-                out.push(FieldMask::All);
-            }
-        } else if !out.contains(&FieldMask::All) {
+    loop {
+        if cur.is_root() {
             parts_rev.reverse();
-            let mask = FieldMask::Exact(FieldPath::from(parts_rev));
-            if !out.contains(&mask) {
-                out.push(mask);
-            }
+            return Some(FieldPath::from(parts_rev));
         }
-        return;
+        if let Some(name) = cur.as_opt::<GetItem>()
+            && cur.children().len() == 1
+        {
+            parts_rev.push(Field::Name(name.clone()));
+            cur = cur.child(0);
+        } else {
+            return None;
+        }
     }
-    for child in node.children() {
-        collect_bound_expr_masks(child, out);
+}
+
+pub(crate) fn extract_top_field_id(expr: &BoundExpression) -> Option<FieldId> {
+    let fp = extract_pure_field_path(expr)?;
+    let mut root = expr;
+    while !root.is_root() {
+        root = root.children().first()?;
+    }
+    match fp.parts() {
+        [] => Some(FieldId(0)),
+        [Field::Name(name), ..] => root.dtype().as_struct_fields_opt()?.find(name).map(FieldId),
+        _ => None,
     }
 }
 
@@ -989,15 +1124,117 @@ fn multiply_constant_sum_scalar(val: &Scalar, count: u64, return_dtype: &DType) 
 /// Mutually exclusive output mode of a [`crate::scan::Scan`] (`Emit::Project` batches vs `Emit::Aggregate` scalars).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Emit {
-    /// Emit projected row batches matching `Vec<FieldMask>` (upgraded to `BoundExpression` in Slice 4).
-    Project(Vec<FieldMask>),
+    /// Emit batches transformed by an open Vortex [`BoundExpression`] (`root()`, `select(...)`, `pack(...)`, or custom `ScalarFnVTable`).
+    Project(BoundExpression),
     /// Reduce surviving rows into open Vortex [`AggregateFnRef`] accumulators (with 0-I/O zone folding).
     Aggregate(Vec<AggRequest>),
 }
 
-impl Default for Emit {
-    fn default() -> Self {
-        Self::Project(vec![FieldMask::All])
+impl Emit {
+    /// Projects the entire `root_dtype` unchanged (`BoundExpression::new_root(root_dtype.clone())`).
+    #[must_use]
+    pub fn project_all(root_dtype: &DType) -> Self {
+        Self::Project(BoundExpression::new_root(root_dtype.clone()))
+    }
+
+    /// Wraps an already-bound projection expression into [`Emit::Project`].
+    #[must_use]
+    pub const fn project_expr(expr: BoundExpression) -> Self {
+        Self::Project(expr)
+    }
+
+    /// Projects named top-level struct fields from `root_dtype` via `vortex.select`.
+    pub fn project_fields(root_dtype: &DType, names: impl Into<FieldNames>) -> VortexResult<Self> {
+        select(names, root()).bind(root_dtype).map(Self::Project)
+    }
+
+    /// Projects `root_dtype` under explicit [`FieldMask`]s (handling flat `Select`, nested `Struct`
+    /// paths, and `List<Struct>` element pruning via `ListTransform`).
+    pub fn project_masks(root_dtype: &DType, masks: &[FieldMask]) -> VortexResult<Self> {
+        if masks.iter().any(FieldMask::matches_all) {
+            return Ok(Self::project_all(root_dtype));
+        }
+        let expr = build_projection_expr(root_dtype, masks, root(), 0)?;
+        expr.bind(root_dtype).map(Self::Project)
+    }
+
+    /// Projects `root_dtype` using a [`ColMask`] (`All`, `Indices`, or nested `Masks`).
+    pub fn project_col_mask(root_dtype: &DType, cols: &ColMask) -> VortexResult<Self> {
+        if cols.is_all() {
+            return Ok(Self::project_all(root_dtype));
+        }
+        let masks = cols.to_field_masks(root_dtype);
+        Self::project_masks(root_dtype, &masks)
+    }
+}
+
+fn build_projection_expr(
+    dtype: &DType,
+    masks: &[FieldMask],
+    child: Expression,
+    depth: usize,
+) -> VortexResult<Expression> {
+    if masks.iter().any(FieldMask::matches_all) {
+        return Ok(child);
+    }
+    match dtype {
+        DType::Struct(sf, nullability) => {
+            let indices = FieldMaskOps::resolve_struct_indices(dtype, masks);
+            let mut all_flat = true;
+            for &idx in &indices {
+                if let Some(name) = sf.field_name(idx) {
+                    let sub = FieldMaskOps::step(masks, &Field::Name(name.clone()));
+                    if !sub.iter().any(FieldMask::matches_all) {
+                        all_flat = false;
+                        break;
+                    }
+                }
+            }
+            if all_flat {
+                let names: FieldNames = indices
+                    .iter()
+                    .filter_map(|&idx| sf.field_name(idx).cloned())
+                    .collect();
+                return Ok(select(names, child));
+            }
+            let mut entries = Vec::with_capacity(indices.len());
+            for idx in indices {
+                if let (Some(name), Some(ft)) = (sf.field_name(idx), sf.field_by_index(idx)) {
+                    let sub = FieldMaskOps::step(masks, &Field::Name(name.clone()));
+                    let field_child = get_item(name.clone(), child.clone());
+                    let sub_expr = build_projection_expr(&ft, &sub, field_child, depth + 1)?;
+                    entries.push((name.clone(), sub_expr));
+                }
+            }
+            let packed = pack(entries, NonNullPackHelper::nullability(*nullability));
+            if nullability.is_nullable() {
+                Ok(mask(packed, is_not_null(child)))
+            } else {
+                Ok(packed)
+            }
+        }
+        DType::List(elem, _) => {
+            let sub = FieldMaskOps::step(masks, &Field::ElementType);
+            if sub.is_empty() || sub.iter().any(FieldMask::matches_all) {
+                return Ok(child);
+            }
+            let param_name = FieldName::from(format!("__scandal_elem_{depth}"));
+            let body = build_projection_expr(elem, &sub, var(param_name.clone()), depth + 1)?;
+            let lambda = Lambda::new([param_name], body)?;
+            Ok(list_transform(child, lambda))
+        }
+        _ => Ok(child),
+    }
+}
+
+struct NonNullPackHelper;
+
+impl NonNullPackHelper {
+    #[inline]
+    const fn nullability(n: Nullability) -> Nullability {
+        match n {
+            Nullability::Nullable | Nullability::NonNullable => Nullability::NonNullable,
+        }
     }
 }
 
@@ -1040,45 +1277,48 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
     ) -> BoxFuture<'_, VortexResult<Arc<Plan>>>;
 }
 
-pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
+pub trait EvidenceSource: Send + Sync + fmt::Debug + 'static {
     /// Supports both fixed Vortex `zone_len` and ragged Parquet `ColumnIndex` page spans.
     fn zone_bounds(&self) -> ZoneBounds;
-    /// Optional zero-I/O per-zone `ZoneStats` lookup enabling symbolic `FalsifyExpr` pruning and
-    /// `SatisfyExpr` filter elision directly in `Worker::expand_scout`.
-    fn zone_stats(
+
+    /// Binds an abstract `StatFn(input, agg)` request to an `N_zones`-length `ArrayRef`
+    /// (`Ok(None)` when this statistic is unavailable, which safely binds to typed `NULL`).
+    fn bind_zone_stat(
         &self,
-        _zone_idx: usize,
-        _col: FieldId,
-    ) -> Option<Cow<'_, crate::compile::ZoneStats>> {
-        None
+        _input: &BoundExpression,
+        _agg: &AggregateFnRef,
+        _stat_dtype: &DType,
+        _io: &mut IoCx<'_>,
+    ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
+        Box::pin(async { Ok(None) })
     }
-    /// Optional zero-I/O per-zone `ZoneStats` lookup by nested [`FieldPath`] (e.g. `user.address.zip`).
-    /// Defaults single-segment top-level paths to [`Self::zone_stats`] via `root_dtype`.
-    fn zone_stats_for_path(
-        &self,
-        zone_idx: usize,
-        path: &FieldPath,
-        root_dtype: Option<&DType>,
-    ) -> Option<Cow<'_, crate::compile::ZoneStats>> {
-        if let [Field::Name(name)] = path.parts()
-            && let Some(DType::Struct(sf, _)) = root_dtype
-            && let Some(idx) = sf.find(name)
-        {
-            return self.zone_stats(zone_idx, FieldId(idx));
-        }
-        None
-    }
-    fn eval_stat_expr(
-        &self,
-        expr: &StatExpr,
-        io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<ZoneMask>>;
+
+    /// Evaluates 0-I/O per-zone partial aggregate scalars over `live_zones` (`None` triggers per-zone leaf fallback).
     fn eval_aggregate(
         &self,
-        req: &AggRequest,
+        _req: &AggRequest,
         live_zones: &ZoneMask,
-        io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>>;
+        _io: &mut IoCx<'_>,
+    ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
+        let n = live_zones.live.len();
+        Box::pin(async move { Ok(vec![None; n]) })
+    }
+
+    /// Cost model for [`Self::eval_index`] (defaults to [`EvidenceCost::InMemory`]).
+    fn evidence_cost(&self) -> EvidenceCost {
+        EvidenceCost::InMemory
+    }
+
+    /// Optional secondary-index lookup (`Bloom`, `Roaring` bitmap, `Tantivy` inverted index, etc.)
+    /// gated by `Worker`'s two-factor ROI check (`idx_bytes / est_leaf_bytes <= 0.20` and `>= 1 MiB` on S3).
+    fn eval_index(
+        &self,
+        _conjunct: &BoundExpression,
+        _row_range: Range<u64>,
+        _io: &mut IoCx<'_>,
+    ) -> BoxFuture<'_, VortexResult<IndexEvidence>> {
+        Box::pin(async { Ok(IndexEvidence::Unknown) })
+    }
 }
 
 pub trait FieldTable: Send + Sync + fmt::Debug + 'static {

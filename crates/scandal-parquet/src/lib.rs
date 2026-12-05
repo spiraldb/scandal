@@ -1,7 +1,7 @@
 //! Parquet (v1/v2) sans-IO format lowering into `scandal::Plan` and the 6 plug-in traits.
 //!
 //! Lowers unmodified Parquet v1/v2 files into:
-//! `Plan::Concat[RowGroups / PageMorsels]` -> `Plan::Zoned(ParquetZoneSource)` ->
+//! `Plan::Concat[RowGroups / PageMorsels]` -> `Plan::Indexed(ParquetZoneSource)` ->
 //! `Plan::Struct(ParquetRowGroupFieldTable)` -> `{ParquetColumnChunk, Plan::Dict, ShreddedPack}`.
 
 pub mod bloom;
@@ -38,8 +38,6 @@ use vortex_expr::stats::StatsSession;
 use vortex_session::VortexSession;
 
 use scandal::compile::CompiledConjunct;
-#[cfg(feature = "probe")]
-use scandal::compile::{Blueprint, PredicateExpr};
 use scandal::io::{ByteRead, IoRequest, IoScheduler, ObjectId, PhysicalRead, ReadResult};
 #[cfg(feature = "probe")]
 use scandal::kernel::{ProbeKey, SortOrder};
@@ -278,21 +276,11 @@ impl ParquetPlanBuilder {
             loader = loader.with_tail_prefetch(tail);
         }
 
-        // Inject a non-falsifying `IsNull(key_col) OR IsNotNull(key_col)` marker conjunct ONLY during
-        // metadata loading so `load_pruned_with_options` selectively loads `ColumnIndex` for `key_col`
-        // (and `OffsetIndex` for `proj_cols ∪ key_col`) while reusing `cached_tail` in 1 S3 GET!
-        let key_index_marker = PredicateExpr::Or(
-            Box::new(PredicateExpr::IsNull(key_col)),
-            Box::new(PredicateExpr::IsNotNull(key_col)),
-        );
-        let mut meta_conjuncts =
-            Blueprint::compile(Some(&key_index_marker), proj_cols.clone()).conjuncts;
-        meta_conjuncts.extend(self.conjuncts.iter().cloned());
-
         let (enriched_meta, schema_map, pruned_rgs) = loader
-            .load_pruned_with_options(
+            .load_pruned_with_extra_cols(
                 &proj_cols,
-                &meta_conjuncts,
+                &self.conjuncts,
+                &[key_col],
                 !self.skip_offset_index,
                 &self.session,
                 io,
@@ -549,9 +537,9 @@ impl ParquetPlanBuilder {
                     fields: Arc::new(table),
                 });
 
-                rg_plans.push(Arc::new(Plan::Zoned {
+                rg_plans.push(Arc::new(Plan::Indexed {
                     data: data_plan,
-                    zones,
+                    evidence: zones,
                 }));
             }
         }
@@ -852,14 +840,12 @@ mod tests {
     use vortex_arrow::ArrowSessionExt;
     use vortex_error::{VortexResult, vortex_err};
 
-    use scandal::compile::{
-        Blueprint, CompareMode, CompareOp, CompiledConjunct, FalsifyExpr, PredicateExpr,
-        SatisfyExpr,
-    };
+    use scandal::compile::Blueprint;
     use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
     use scandal::morsel::{CanonicalSlots, ColumnCache};
     use scandal::plan::{
-        ColMask, EvalCx, FieldId, LeafNode, NestedNode, Plan, ReadBuffers, RowSet, SeekGranularity,
+        ColMask, CompareOperator, EvalCx, FieldId, FloatOrder, LeafNode, NestedNode, Plan,
+        ReadBuffers, RowSet, ScalarCompareMode, SeekGranularity, bound,
     };
     use scandal::scan::{OrderMode, Progress, Scan};
 
@@ -938,39 +924,42 @@ mod tests {
         let session = ParquetSession::new();
 
         // Filter: k >= 950 && k <= 1200 -> ONLY RowGroup 1 survives! Project ONLY col 1 (`v`).
-        let pred = PredicateExpr::And(vec![
-            PredicateExpr::Compare {
-                op: CompareOp::Gte,
-                mode: CompareMode::TotalOrder,
-                col: FieldId(0),
-                lit: Scalar::from(950_i32),
-            },
-            PredicateExpr::Compare {
-                op: CompareOp::Lte,
-                mode: CompareMode::TotalOrder,
-                col: FieldId(0),
-                lit: Scalar::from(1200_i32),
-            },
-        ]);
-        let conjunct = CompiledConjunct {
-            falsify: FalsifyExpr::compile(&pred),
-            satisfy: SatisfyExpr::compile(&pred),
-            eval: pred,
-            filter_cols: ColMask::from_indices(vec![FieldId(0)]),
-        };
+        let root_dt = vortex_array::dtype::DType::struct_(
+            [
+                (
+                    "k",
+                    vortex_array::dtype::DType::Primitive(
+                        vortex_array::dtype::PType::I32,
+                        vortex_array::dtype::Nullability::NonNullable,
+                    ),
+                ),
+                (
+                    "v",
+                    vortex_array::dtype::DType::Primitive(
+                        vortex_array::dtype::PType::I32,
+                        vortex_array::dtype::Nullability::NonNullable,
+                    ),
+                ),
+                (
+                    "unused_heavy",
+                    vortex_array::dtype::DType::Utf8(vortex_array::dtype::Nullability::NonNullable),
+                ),
+            ],
+            vortex_array::dtype::Nullability::NonNullable,
+        );
+        let pred = bound::and(
+            bound::gt_eq(bound::col("k", root_dt.clone()), bound::lit(950_i32)),
+            bound::lt_eq(bound::col("k", root_dt.clone()), bound::lit(1200_i32)),
+        );
         let proj_cols = ColMask::from_indices(vec![FieldId(1)]);
+        let bp = Blueprint::compile(&root_dt, Some(pred), proj_cols.clone())?;
 
         let loader = ParquetMetadataLoader::new(obj_id, file_len).with_tail_prefetch(0);
         let mut io_cx = scandal::plan::IoCx::new(&scheduler, &mut io_sess, Some(&scope));
         let ((meta, _map, surviving), _gets, _bytes) = run_sans_io(
             &scheduler,
             &file_bytes,
-            loader.load_pruned(
-                &proj_cols,
-                std::slice::from_ref(&conjunct),
-                &session,
-                &mut io_cx,
-            ),
+            loader.load_pruned(&proj_cols, &bp.conjuncts, &session, &mut io_cx),
         )?;
 
         assert_eq!(
@@ -1134,7 +1123,7 @@ mod tests {
         .ok_or_else(|| vortex_error::vortex_err!("missing st1"))?;
         assert!(st1[0].min.is_none() && st1[0].max.is_none());
 
-        // IEEE-754 `CompareMode::Float` pruning WITHOUT `NanCount` verified (`f_clean < 5.0` falsifies `[10.0, 20.0]`)!
+        // IEEE-754 `FloatOrder::Ieee754` pruning WITHOUT `NanCount` verified (`f_clean < 5.0` falsifies `[10.0, 20.0]`)!
         let st2 = ParquetStatsExtractor::extract_row_group_stats(
             &patched_meta,
             &schema_map,
@@ -1143,16 +1132,23 @@ mod tests {
         )?
         .ok_or_else(|| vortex_error::vortex_err!("missing st2"))?;
         assert_eq!(st2[0].nan_count, None);
-        let float_lt_pred = PredicateExpr::Compare {
-            op: CompareOp::Lt,
-            mode: CompareMode::Float,
-            col: FieldId(2),
-            lit: Scalar::from(5.0_f64),
-        };
-        let falsify = FalsifyExpr::compile(&float_lt_pred);
+        let root_dt = schema_map.vortex_dtype().clone();
+        let float_lt_pred = bound::compare_with_mode(
+            CompareOperator::Lt,
+            ScalarCompareMode::new(FloatOrder::Ieee754),
+            bound::col("f_clean", root_dt.clone()),
+            bound::lit(5.0_f64),
+        );
+        let bp_flt = Blueprint::compile(&root_dt, Some(float_lt_pred), ColMask::all())?;
+        let surv = ParquetStatsExtractor::prune_row_groups(
+            &patched_meta,
+            &schema_map,
+            &bp_flt.conjuncts,
+            &session,
+        )?;
         assert!(
-            falsify.eval(&|_| Some(&st2[0])),
-            "IEEE-754 CompareMode::Float must prune [10.0, 20.0] on < 5.0 even without NanCount!"
+            surv.is_empty(),
+            "IEEE-754 FloatOrder::Ieee754 must prune [10.0, 20.0] on < 5.0 even without NanCount!"
         );
 
         // Deprecated v1 stats (`old_format = true`) and `ColumnOrder::UNDEFINED` on BYTE_ARRAY must be suppressed!
@@ -1269,27 +1265,18 @@ mod tests {
         let scope = scheduler.scope();
         let mut io_sess = scheduler.session(&scope);
         let bloom_store = Arc::new(ParquetBloomStore::new(obj_id, Arc::clone(&meta_2rtt)));
+        let root_dt = schema_map.vortex_dtype().clone();
         let zone_src =
             ParquetZoneSource::new(0, Arc::clone(&meta_2rtt), schema_map, session, bloom_store);
 
         // `tiny == 25` sits INSIDE min..max `[10, 30]`, so min/max CANNOT prune it — ONLY 2-RTT `ArrowSbbf` prunes it!
-        let eq_absent = PredicateExpr::Compare {
-            op: CompareOp::Eq,
-            mode: CompareMode::TotalOrder,
-            col: FieldId(0),
-            lit: Scalar::from(25_i8),
-        };
-        let conj_absent = CompiledConjunct {
-            falsify: FalsifyExpr::compile(&eq_absent),
-            satisfy: SatisfyExpr::compile(&eq_absent),
-            eval: eq_absent,
-            filter_cols: ColMask::from_indices(vec![FieldId(0)]),
-        };
+        let eq_absent = bound::eq(bound::col("tiny", root_dt.clone()), bound::lit(25_i8));
+        let bp_absent = Blueprint::compile(&root_dt, Some(eq_absent), ColMask::all())?;
         let mut io_cx = scandal::plan::IoCx::new(&scheduler, &mut io_sess, Some(&scope));
         let ((falsified, _), gets, _) = run_sans_io(
             &scheduler,
             &file_bytes,
-            zone_src.eval_conjunct_row_sets(&conj_absent, &mut io_cx),
+            zone_src.eval_conjunct_row_sets(&bp_absent.conjuncts[0], &mut io_cx),
         )?;
         assert_eq!(
             falsified,
@@ -1301,28 +1288,23 @@ mod tests {
             "Missing bloom_filter_length must complete in 2-RTT header+bitset reads"
         );
 
-        // `flt == +0.0` (CompareMode::Float) MUST NOT prune a chunk containing `-0.0`!
-        let eq_pos_zero = PredicateExpr::Compare {
-            op: CompareOp::Eq,
-            mode: CompareMode::Float,
-            col: FieldId(1),
-            lit: Scalar::from(0.0_f64),
-        };
-        let conj_zero = CompiledConjunct {
-            falsify: FalsifyExpr::compile(&eq_pos_zero),
-            satisfy: SatisfyExpr::compile(&eq_pos_zero),
-            eval: eq_pos_zero,
-            filter_cols: ColMask::from_indices(vec![FieldId(1)]),
-        };
+        // `flt == +0.0` (FloatOrder::Ieee754) MUST NOT prune a chunk containing `-0.0`!
+        let eq_pos_zero = bound::compare_with_mode(
+            CompareOperator::Eq,
+            ScalarCompareMode::new(FloatOrder::Ieee754),
+            bound::col("flt", root_dt.clone()),
+            bound::lit(0.0_f64),
+        );
+        let bp_zero = Blueprint::compile(&root_dt, Some(eq_pos_zero), ColMask::all())?;
         let mut io_cx2 = scandal::plan::IoCx::new(&scheduler, &mut io_sess, Some(&scope));
         let ((falsified_zero, _), _, _) = run_sans_io(
             &scheduler,
             &file_bytes,
-            zone_src.eval_conjunct_row_sets(&conj_zero, &mut io_cx2),
+            zone_src.eval_conjunct_row_sets(&bp_zero.conjuncts[0], &mut io_cx2),
         )?;
         assert!(
             falsified_zero.is_empty(),
-            "Bloom filter must check both +0.0 and -0.0 under CompareMode::Float!"
+            "Bloom filter must check both +0.0 and -0.0 under FloatOrder::Ieee754!"
         );
         Ok(())
     }
@@ -1430,9 +1412,9 @@ mod tests {
         ));
         let plan = ParquetPlanBuilder::with_default_session(obj_id).build(Arc::clone(&meta))?;
 
-        // Inspect lowered fields in `Plan::Zoned -> Plan::Struct`:
-        let Plan::Zoned { data, .. } = plan.as_ref() else {
-            vortex_error::vortex_bail!("Expected Plan::Zoned");
+        // Inspect lowered fields in `Plan::Indexed -> Plan::Struct`:
+        let Plan::Indexed { data, .. } = plan.as_ref() else {
+            vortex_error::vortex_bail!("Expected Plan::Indexed");
         };
         let Plan::Struct { fields, .. } = data.as_ref() else {
             vortex_error::vortex_bail!("Expected Plan::Struct");
@@ -1471,7 +1453,7 @@ mod tests {
         }
 
         // Run full 4-worker `Scan` over all 6 columns and verify all 128 rows emit cleanly!
-        let bp = Arc::new(Blueprint::compile(None, ColMask::all()));
+        let bp = Arc::new(Blueprint::project_all(plan.dtype(), None));
         let scan =
             Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::RowOrdered);
         let mut workers: Vec<_> = (0..4).map(|_| scan.worker()).collect();
@@ -1543,7 +1525,7 @@ mod tests {
             Some(u64::try_from(file_bytes.len()).unwrap_or(0)),
         ));
         let plan = ParquetPlanBuilder::with_default_session(obj_id).build(meta)?;
-        let bp = Arc::new(Blueprint::compile(None, ColMask::all()));
+        let bp = Arc::new(Blueprint::project_all(plan.dtype(), None));
         let scan =
             Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::Unordered);
         let mut worker = scan.worker();
@@ -1841,7 +1823,7 @@ mod tests {
         ));
         let plan = ParquetPlanBuilder::new(session.clone(), obj_id).build(meta)?;
 
-        let bp = Arc::new(Blueprint::compile(None, ColMask::all()));
+        let bp = Arc::new(Blueprint::project_all(plan.dtype(), None));
         let scan =
             Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::RowOrdered);
         let mut worker = scan.worker();
@@ -1943,24 +1925,49 @@ mod tests {
         let mut io_sess = scheduler.session(&scope);
         let session = ParquetSession::new();
 
-        let filter = PredicateExpr::And(vec![
-            PredicateExpr::Compare {
-                op: CompareOp::Gte,
-                mode: CompareMode::TotalOrder,
-                col: FieldId(0),
-                lit: Scalar::from(10_400_i32),
-            },
-            PredicateExpr::Compare {
-                op: CompareOp::Lt,
-                mode: CompareMode::Float,
-                col: FieldId(1),
-                lit: Scalar::from(0.03_f64),
-            },
-        ]);
+        let root_dt = vortex_array::dtype::DType::struct_(
+            [
+                (
+                    "l_shipdate",
+                    vortex_array::dtype::DType::Primitive(
+                        vortex_array::dtype::PType::I32,
+                        vortex_array::dtype::Nullability::NonNullable,
+                    ),
+                ),
+                (
+                    "l_discount",
+                    vortex_array::dtype::DType::Primitive(
+                        vortex_array::dtype::PType::F64,
+                        vortex_array::dtype::Nullability::NonNullable,
+                    ),
+                ),
+                (
+                    "l_quantity",
+                    vortex_array::dtype::DType::Primitive(
+                        vortex_array::dtype::PType::F64,
+                        vortex_array::dtype::Nullability::NonNullable,
+                    ),
+                ),
+            ],
+            vortex_array::dtype::Nullability::NonNullable,
+        );
+        let filter = bound::and(
+            bound::gt_eq(
+                bound::col("l_shipdate", root_dt.clone()),
+                bound::lit(10_400_i32),
+            ),
+            bound::compare_with_mode(
+                CompareOperator::Lt,
+                ScalarCompareMode::new(FloatOrder::Ieee754),
+                bound::col("l_discount", root_dt.clone()),
+                bound::lit(0.03_f64),
+            ),
+        );
         let bp = Arc::new(Blueprint::compile(
-            Some(&filter),
+            &root_dt,
+            Some(filter),
             ColMask::from_indices(vec![FieldId(0), FieldId(1), FieldId(2)]),
-        ));
+        )?);
         let mut io_cx = scandal::plan::IoCx::new(&scheduler, &mut io_sess, Some(&scope));
         let (plan, _, _) = run_sans_io(
             &scheduler,
@@ -2043,13 +2050,31 @@ mod tests {
         // Probe an absent odd upper-half `u64` (`>= 2^63`) inside `[min, max]`:
         // Tier-2 SBBF must reinterpret `u64 -> i64` bits, reject the RowGroup, and skip Tier-3 PageIndex!
         let absent_high_u64 = high_base + 5;
-        let pred = PredicateExpr::Compare {
-            op: CompareOp::Eq,
-            mode: CompareMode::TotalOrder,
-            col: FieldId(0),
-            lit: Scalar::from(absent_high_u64),
-        };
-        let bp = Blueprint::compile(Some(&pred), ColMask::from_indices(vec![FieldId(1)]));
+        let root_dt = vortex_array::dtype::DType::struct_(
+            [
+                (
+                    "u64_id",
+                    vortex_array::dtype::DType::Primitive(
+                        vortex_array::dtype::PType::U64,
+                        vortex_array::dtype::Nullability::NonNullable,
+                    ),
+                ),
+                (
+                    "payload",
+                    vortex_array::dtype::DType::Utf8(vortex_array::dtype::Nullability::NonNullable),
+                ),
+            ],
+            vortex_array::dtype::Nullability::NonNullable,
+        );
+        let pred = bound::eq(
+            bound::col("u64_id", root_dt.clone()),
+            bound::lit(absent_high_u64),
+        );
+        let bp = Blueprint::compile(
+            &root_dt,
+            Some(pred),
+            ColMask::from_indices(vec![FieldId(1)]),
+        )?;
         let loader = ParquetMetadataLoader::new(obj_id, file_len).with_tail_prefetch(0);
         let mut io_cx = scandal::plan::IoCx::new(&scheduler, &mut io_sess, Some(&scope));
         let ((meta, _map, surviving), _gets, _bytes) = run_sans_io(
@@ -2069,7 +2094,7 @@ mod tests {
     }
 
     /// Slice 2 E2E Proof #2: Deep nested Parquet `Struct` + shredded `Variant` leaf pruning via `&[FieldMask]`
-    /// AND nested `FieldPath` 0-I/O `ZoneSource::zone_stats_for_path` lookup!
+    /// AND nested `FieldPath` 0-I/O `EvidenceSource::bind_zone_stat` lookup!
     #[test]
     fn nested_field_mask_prunes_parquet_struct_and_shredded_variant_leaves_with_zero_io()
     -> VortexResult<()> {
@@ -2243,9 +2268,9 @@ mod tests {
         let zip_path = scandal::plan::FieldPath::from_name("user")
             .push("address")
             .push("zip");
-        let z0_stats =
-            scandal::plan::ZoneSource::zone_stats_for_path(&zone_src, 0, &zip_path, None)
-                .ok_or_else(|| vortex_err!("expected zone_stats_for_path on user.address.zip"))?;
+        let z0_stats = zone_src
+            .zone_stats_for_path(0, &zip_path, None)
+            .ok_or_else(|| vortex_err!("expected zone_stats_for_path on user.address.zip"))?;
         assert_eq!(z0_stats.min, Some(Scalar::from(10_000_i32)));
         assert_eq!(z0_stats.null_count, Some(0));
 
@@ -2267,7 +2292,7 @@ mod tests {
             scandal::plan::FieldMask::Exact(zip_path),
             scandal::plan::FieldMask::Exact(ev_kept_path),
         ];
-        let bp = Arc::new(Blueprint::compile_masks(None, masks));
+        let bp = Arc::new(Blueprint::compile_masks(plan.dtype(), None, &masks)?);
         let scan =
             Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::RowOrdered);
         let mut worker = scan.worker();

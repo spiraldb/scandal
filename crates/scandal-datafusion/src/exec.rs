@@ -35,9 +35,7 @@ use futures::{Stream, StreamExt, TryStreamExt};
 use object_store::ObjectStoreExt;
 use parking_lot::RwLock;
 use rustc_hash::{FxHashMap, FxHashSet};
-use scandal::compile::{
-    Blueprint, CompiledConjunct, DictPushdownEligibility, PredicateExpr, ZoneStats,
-};
+use scandal::compile::{Blueprint, CompiledConjunct, DictPushdownEligibility, ZoneStats};
 use scandal::host::{
     DynamicFilterSyncHook, DynamicValue, HostScanTelemetry, IoPumpMetrics, PartitionStream,
     SharedIoPump,
@@ -47,9 +45,9 @@ use scandal::io::{
     ObjectSpec, Priority, ReadBatchBuilder, ReadBatchStep, ReadTarget,
 };
 use scandal::plan::{
-    AggRequest, AggregateEmptyOptions, AggregateFnVTableExt, ColMask, FieldId, IoCx, LeafNode,
-    NumericalAggregateOpts, Plan, ReadBuffers, RowSet, SeekGranularity, StatExpr, ZoneBounds,
-    ZoneMask, ZoneSource,
+    AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, ColMask,
+    EvidenceSource, Field, FieldId, FieldMaskOps, IoCx, LeafNode, NumericalAggregateOpts, Plan,
+    ReadBuffers, RowSet, SeekGranularity, ZoneBounds, ZoneMask,
 };
 use scandal::scan::{OrderMode, Scan};
 use scandal_parquet::{
@@ -61,6 +59,7 @@ use scandal_vortex::{
     VortexLowererRegistry, VortexPlanBuilder, VortexSharedState, VortexZonePruner,
 };
 use tokio::sync::OnceCell;
+use vortex_array::ArrayRef;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::fns::{
     max::Max, min::Min, null_count::NullCount, sum::Sum, sum_v2::SumV2,
@@ -69,6 +68,7 @@ use vortex_array::arrays::StructArray;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
+use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::{PValue, Scalar};
 use vortex_array::serde::SerializedArray;
 use vortex_array::stats::Stat;
@@ -81,8 +81,9 @@ use vortex_layout::segments::{SegmentFuture, SegmentId, SegmentSource};
 use vortex_session::VortexSession;
 
 use crate::expr::{
-    TranslatedFilter, build_dynamic_filter_hook_with_bounds, contains_dynamic_filter,
-    extract_dynamic_field_ids, remap_physical_expr_to_table, translate_physical_expr,
+    PushedPredicate, TranslatedFilter, build_dynamic_filter_hook_with_bounds,
+    contains_dynamic_filter, extract_dynamic_field_ids, remap_physical_expr_to_table,
+    translate_physical_expr,
 };
 use crate::provider::{
     CachedFileMetadata, CachedVortexZoneBounds, RegisteredMixedPartition, ScandalFormat,
@@ -219,7 +220,7 @@ pub struct ScandalExec {
     projection: Vec<usize>,
     col_perm: Arc<[usize]>,
     is_identity_perm: bool,
-    pushed_predicates: Vec<PredicateExpr>,
+    pushed_predicates: Vec<PushedPredicate>,
     has_inexact_pushed_filter: bool,
     dynamic_filters: Vec<Arc<dyn PhysicalExpr>>,
     limit: Option<usize>,
@@ -246,7 +247,7 @@ impl ScandalExec {
         storage: ScandalStorage,
         table_schema: SchemaRef,
         projection: Vec<usize>,
-        pushed_predicates: Vec<PredicateExpr>,
+        pushed_predicates: Vec<PushedPredicate>,
         limit: Option<usize>,
         output_partitions: usize,
         total_rows: u64,
@@ -479,7 +480,7 @@ impl ScandalExec {
 
     /// Static predicates pushed down into this scan.
     #[must_use]
-    pub fn pushed_predicates(&self) -> &[PredicateExpr] {
+    pub fn pushed_predicates(&self) -> &[PushedPredicate] {
         &self.pushed_predicates
     }
 
@@ -545,14 +546,21 @@ impl ScandalExec {
 
         let one_zone = one_zone_per_morsel || self.zone_sort_order.is_some();
 
-        let combined_filter = match self.pushed_predicates.len() {
-            0 => None,
-            1 => self.pushed_predicates.first().cloned(),
-            _ => Some(PredicateExpr::And(self.pushed_predicates.clone())),
-        };
+        let schema_fallback_dtype = self
+            .vortex_session
+            .arrow()
+            .from_arrow_schema(self.table_schema.as_ref())
+            .unwrap_or(DType::Null);
+
+        let initial_filter =
+            PushedPredicate::bind_conjunction(&self.pushed_predicates, &schema_fallback_dtype)
+                .map_err(vortex_to_df_err)?;
         let proj_ids: Vec<FieldId> = self.projection.iter().copied().map(FieldId).collect();
         let proj_mask = ColMask::from_indices(proj_ids);
-        let blueprint = Arc::new(Blueprint::compile(combined_filter.as_ref(), proj_mask));
+        let mut blueprint = Arc::new(
+            Blueprint::compile(&schema_fallback_dtype, initial_filter, proj_mask.clone())
+                .map_err(vortex_to_df_err)?,
+        );
 
         let mut open_cols = blueprint.masks.total_cols.clone();
         if !zone_cols.is_empty()
@@ -575,12 +583,6 @@ impl ScandalExec {
         ));
         let coalesce = self.config.effective_coalesce(&self.storage);
         let is_cloud_coalesced = coalesce.is_some_and(|c| c.distance >= 512 * 1024);
-
-        let schema_fallback_dtype = self
-            .vortex_session
-            .arrow()
-            .from_arrow_schema(self.table_schema.as_ref())
-            .unwrap_or(DType::Null);
 
         let (pump, all_file_plans) =
             if self.lazy_files {
@@ -888,7 +890,7 @@ impl ScandalExec {
         let fallback_dtype = all_file_plans
             .first()
             .and_then(|p| infer_plan_dtype(p).ok())
-            .unwrap_or(schema_fallback_dtype);
+            .unwrap_or_else(|| schema_fallback_dtype.clone());
         let mut live_file_plans: Vec<Arc<Plan>> = all_file_plans
             .into_iter()
             .filter(|p| p.row_count() > 0)
@@ -914,8 +916,22 @@ impl ScandalExec {
             })
         };
 
+        if let Ok(actual_dtype) = infer_plan_dtype(&root_plan)
+            && actual_dtype != schema_fallback_dtype
+        {
+            let rebound_filter =
+                PushedPredicate::bind_conjunction(&self.pushed_predicates, &actual_dtype)
+                    .map_err(vortex_to_df_err)?;
+            blueprint = Arc::new(
+                Blueprint::compile(&actual_dtype, rebound_filter, proj_mask)
+                    .map_err(vortex_to_df_err)?,
+            );
+        }
+
         if let Some((sort_col, sort_opts)) = self.zone_sort_order {
-            root_plan = reorder_plan_zones_for_topk(root_plan, sort_col, sort_opts, &scheduler);
+            root_plan =
+                reorder_plan_zones_for_topk(root_plan, sort_col, sort_opts, &scheduler, &pump)
+                    .await;
         }
 
         Ok((
@@ -1639,9 +1655,9 @@ async fn build_vortex_from_cached(
     if surviving_windows.len() == 1 && surviving_windows[0] == (0..full_rows) {
         let data_plan = registry.lower(root, &base_cx)?;
         if conjuncts.is_empty() {
-            return Ok(Arc::new(Plan::Zoned {
+            return Ok(Arc::new(Plan::Indexed {
                 data: data_plan,
-                zones: Arc::new(VortexFileZoneSource::new(
+                evidence: Arc::new(VortexFileZoneSource::new(
                     full_rows,
                     footer.statistics().cloned().map(Arc::new),
                     root.dtype().clone(),
@@ -1774,7 +1790,7 @@ pub(crate) fn infer_plan_dtype(plan: &Plan) -> VortexResult<DType> {
         Plan::Leaf(l) => Ok(l.dtype().clone()),
         Plan::Struct { fields, .. } => Ok(fields.dtype().clone()),
         Plan::Concat { dtype, .. } => Ok(dtype.clone()),
-        Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => infer_plan_dtype(data),
+        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => infer_plan_dtype(data),
         Plan::Dict { values, .. } => infer_plan_dtype(values),
         Plan::Nested(node) => Ok(node.dtype().clone()),
         Plan::Lazy(_) => Err(vortex_err!("Plan::Lazy has no synchronous DType")),
@@ -1835,7 +1851,7 @@ fn collect_generic_plan_targets(
             }
             Ok(())
         }
-        Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => {
+        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
             collect_generic_plan_targets(data, cols, out)
         }
         Plan::Nested(_) | Plan::Lazy(_) => Ok(()),
@@ -1885,32 +1901,49 @@ impl LeafNode for EmptyVortexLeaf {
 struct VortexWindowZoneStats {
     bounds: ZoneBounds,
     zone_offset: usize,
+    struct_dtype: DType,
     cols: Arc<FxHashMap<FieldId, Arc<[VortexZoneStatEntry]>>>,
 }
 
-impl ZoneSource for VortexWindowZoneStats {
+impl EvidenceSource for VortexWindowZoneStats {
     fn zone_bounds(&self) -> ZoneBounds {
         self.bounds.clone()
     }
 
-    fn zone_stats(&self, zone_idx: usize, col: FieldId) -> Option<std::borrow::Cow<'_, ZoneStats>> {
-        self.cols
-            .get(&col)
-            .and_then(|entries| entries.get(self.zone_offset + zone_idx))
-            .map(|e| std::borrow::Cow::Borrowed(&e.zone_stats))
-    }
-
-    fn eval_stat_expr(
+    fn bind_zone_stat(
         &self,
-        _expr: &StatExpr,
+        input: &BoundExpression,
+        agg: &AggregateFnRef,
+        stat_dtype: &DType,
         _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<ZoneMask>> {
-        let n = self.bounds.len();
-        Box::pin(async move {
-            Ok(ZoneMask {
-                live: vec![true; n],
+    ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
+        let Some(fp) = FieldMaskOps::pure_field_path(input) else {
+            return Box::pin(async { Ok(None) });
+        };
+        let col_idx = match fp.parts() {
+            [Field::Name(name)] => self
+                .struct_dtype
+                .as_struct_fields_opt()
+                .and_then(|sf| sf.find(name)),
+            [] if !self.struct_dtype.is_struct() => Some(0),
+            _ => None,
+        };
+        let Some(idx) = col_idx else {
+            return Box::pin(async { Ok(None) });
+        };
+        let Some(entries) = self.cols.get(&FieldId(idx)) else {
+            return Box::pin(async { Ok(None) });
+        };
+        let nzones = self.bounds.len();
+        let zones: Vec<Option<ZoneStats>> = (0..nzones)
+            .map(|z| {
+                entries
+                    .get(self.zone_offset + z)
+                    .map(|e| e.zone_stats.clone())
             })
-        })
+            .collect();
+        let res = ZoneStats::bind_stat_array(&zones, &self.bounds, input.dtype(), agg, stat_dtype);
+        Box::pin(async move { res })
     }
 
     fn eval_aggregate(
@@ -1926,6 +1959,7 @@ impl ZoneSource for VortexWindowZoneStats {
         let col_bounds = req.top_field_id().and_then(|c| self.cols.get(&c).cloned());
         Box::pin(async move {
             let n = bounds.len();
+            let col_dt = req.input.as_ref().map(BoundExpression::dtype);
             let mut out = Vec::with_capacity(n);
             for z in 0..n {
                 if !live_flags.get(z).copied().unwrap_or(false) {
@@ -1956,10 +1990,10 @@ impl ZoneSource for VortexWindowZoneStats {
                     {
                         SumV2::partial_from_sum(s.clone(), false).ok()
                     } else {
-                        req.try_satisfy_from_zone_stats(Some(&e.zone_stats), zone_rows, None)
+                        req.try_satisfy_from_zone_stats(Some(&e.zone_stats), zone_rows, col_dt)
                     }
                 } else {
-                    req.try_satisfy_from_zone_stats(Some(&e.zone_stats), zone_rows, None)
+                    req.try_satisfy_from_zone_stats(Some(&e.zone_stats), zone_rows, col_dt)
                 };
                 out.push(partial);
             }
@@ -2239,14 +2273,15 @@ async fn wrap_vortex_dynamic_zones(
                 && morsel_step >= base_zl
             {
                 let z_off = usize::try_from(pos / base_zl).unwrap_or(0);
-                children.push(Arc::new(Plan::Zoned {
+                children.push(Arc::new(Plan::Indexed {
                     data: child_data,
-                    zones: Arc::new(VortexWindowZoneStats {
+                    evidence: Arc::new(VortexWindowZoneStats {
                         bounds: ZoneBounds::Fixed {
                             zone_len: base_zl,
                             row_count: win_rows,
                         },
                         zone_offset: z_off,
+                        struct_dtype: root.dtype().clone(),
                         cols: Arc::clone(shared_map),
                     }),
                 }));
@@ -2296,11 +2331,12 @@ async fn wrap_vortex_dynamic_zones(
                 for (col, vec_entries) in per_col {
                     col_map.insert(col, Arc::from(vec_entries));
                 }
-                children.push(Arc::new(Plan::Zoned {
+                children.push(Arc::new(Plan::Indexed {
                     data: child_data,
-                    zones: Arc::new(VortexWindowZoneStats {
+                    evidence: Arc::new(VortexWindowZoneStats {
                         bounds,
                         zone_offset: 0,
+                        struct_dtype: root.dtype().clone(),
                         cols: Arc::new(col_map),
                     }),
                 }));
@@ -2395,7 +2431,7 @@ async fn expand_single_lazy_file(
                 let Plan::Lazy(ref node) = lazy_node else {
                     return Err(DataFusionError::Internal("expected Plan::Lazy".to_string()));
                 };
-                let open_masks = open_cols.to_field_masks(&fallback_dtype);
+                let open_masks = open_cols.to_field_masks(fallback_dtype);
                 drive_with_pump(node.expand(&open_masks, &mut io_cx), pump)
                     .await
                     .map_err(vortex_to_df_err)
@@ -2435,7 +2471,7 @@ async fn expand_single_lazy_file(
                 let Plan::Lazy(ref node) = lazy_node else {
                     return Err(DataFusionError::Internal("expected Plan::Lazy".to_string()));
                 };
-                let open_masks = open_cols.to_field_masks(&fallback_dtype);
+                let open_masks = open_cols.to_field_masks(fallback_dtype);
                 drive_with_pump(node.expand(&open_masks, &mut io_cx), pump)
                     .await
                     .map_err(vortex_to_df_err)
@@ -2476,11 +2512,12 @@ async fn expand_single_lazy_file(
     }
 }
 
-fn reorder_plan_zones_for_topk(
+async fn reorder_plan_zones_for_topk(
     plan: Arc<Plan>,
     sort_col: FieldId,
     opts: SortOptions,
     scheduler: &Arc<IoScheduler>,
+    pump: &Arc<SharedIoPump>,
 ) -> Arc<Plan> {
     fn collect_leaf_plans(p: &Arc<Plan>, out: &mut Vec<Arc<Plan>>) {
         match p.as_ref() {
@@ -2502,16 +2539,14 @@ fn reorder_plan_zones_for_topk(
     let scope = scheduler.scope();
     let mut sess = scheduler.session(&scope);
     let mut io_cx = IoCx::new(scheduler, &mut sess, Some(&scope));
-    let waker = std::task::Waker::noop();
-    let mut cx = Context::from_waker(waker);
 
     let mut keyed: Vec<(Option<DynamicValue>, bool, usize, Arc<Plan>)> =
         Vec::with_capacity(units.len());
     for (orig_idx, unit) in units.into_iter().enumerate() {
         let mut extreme: Option<DynamicValue> = None;
         let mut may_have_null = false;
-        if let Plan::Zoned { data, zones } = unit.as_ref() {
-            let nzones = zones.zone_bounds().len();
+        if let Plan::Indexed { data, evidence } = unit.as_ref() {
+            let nzones = evidence.zone_bounds().len();
             if nzones > 0 {
                 let mask = ZoneMask {
                     live: vec![true; nzones],
@@ -2522,30 +2557,30 @@ fn reorder_plan_zones_for_topk(
                 } else {
                     Min.bind(NumericalAggregateOpts::default())
                 };
-                if let Ok(req) = AggRequest::top_field(&unit_dtype, sort_col, bound_fn) {
-                    let mut fut = zones.eval_aggregate(&req, &mask, &mut io_cx);
-                    if let Poll::Ready(Ok(partials)) = fut.as_mut().poll(&mut cx) {
-                        for sc in partials.into_iter().flatten() {
-                            let dv_opt = if let Some(ext) = sc.as_extension_opt() {
-                                DynamicValue::from_scalar(&ext.to_storage_scalar())
-                            } else {
-                                DynamicValue::from_scalar(&sc)
-                            };
-                            if let Some(dv) = dv_opt {
-                                extreme = Some(match extreme {
-                                    None => dv,
-                                    Some(cur) => {
-                                        let better = if opts.descending {
-                                            dv.partial_cmp_value(&cur)
-                                                == Some(std::cmp::Ordering::Greater)
-                                        } else {
-                                            dv.partial_cmp_value(&cur)
-                                                == Some(std::cmp::Ordering::Less)
-                                        };
-                                        if better { dv } else { cur }
-                                    }
-                                });
-                            }
+                if let Ok(req) = AggRequest::top_field(&unit_dtype, sort_col, bound_fn)
+                    && let Ok(partials) =
+                        drive_with_pump(evidence.eval_aggregate(&req, &mask, &mut io_cx), pump)
+                            .await
+                {
+                    for sc in partials.into_iter().flatten() {
+                        let dv_opt = if let Some(ext) = sc.as_extension_opt() {
+                            DynamicValue::from_scalar(&ext.to_storage_scalar())
+                        } else {
+                            DynamicValue::from_scalar(&sc)
+                        };
+                        if let Some(dv) = dv_opt {
+                            extreme = Some(match extreme {
+                                None => dv,
+                                Some(cur) => {
+                                    let better = if opts.descending {
+                                        dv.partial_cmp_value(&cur)
+                                            == Some(std::cmp::Ordering::Greater)
+                                    } else {
+                                        dv.partial_cmp_value(&cur) == Some(std::cmp::Ordering::Less)
+                                    };
+                                    if better { dv } else { cur }
+                                }
+                            });
                         }
                     }
                 }
@@ -2555,8 +2590,12 @@ fn reorder_plan_zones_for_topk(
                         sort_col,
                         NullCount.bind(AggregateEmptyOptions),
                     ) {
-                        let mut cfut = zones.eval_aggregate(&nc_req, &mask, &mut io_cx);
-                        if let Poll::Ready(Ok(cnts)) = cfut.as_mut().poll(&mut cx) {
+                        if let Ok(cnts) = drive_with_pump(
+                            evidence.eval_aggregate(&nc_req, &mask, &mut io_cx),
+                            pump,
+                        )
+                        .await
+                        {
                             for cs in &cnts {
                                 match cs {
                                     Some(sc) => {

@@ -13,7 +13,7 @@ use crate::host::telemetry::SharedScanTelemetry;
 use crate::io::{IoLimits, IoScheduler};
 use crate::kernel::DynamicFilter;
 use crate::morsel::{CanonicalSlots, ConjunctEwmaTable};
-use crate::plan::{Emit, Plan};
+use crate::plan::{BoundExpression, Emit, Plan};
 use crate::split::Splitter;
 use crate::sync::{OrderBuffer, RowLimit, Waiter};
 
@@ -131,6 +131,13 @@ impl Scan {
     #[must_use]
     pub fn with_runtime_filter(mut self, filter: Arc<RuntimeDynamicFilter>) -> Self {
         self.runtime_filter = filter;
+        self
+    }
+
+    /// Configures or replaces the bound filter predicate on this `Scan` while preserving `Emit`.
+    #[must_use]
+    pub fn with_filter(mut self, filter: BoundExpression) -> Self {
+        self.blueprint = Arc::new(self.blueprint.with_filter(Some(filter)));
         self
     }
 

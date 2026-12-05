@@ -24,10 +24,12 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use crate::metadata::pq_err;
 use crate::{ParquetIoPump, ParquetPlanBuilder, ParquetSession};
-use scandal::compile::{Blueprint, CompareMode, CompareOp, PredicateExpr};
+use scandal::compile::Blueprint;
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
-use scandal::plan::{AggRequest, AggregateFnVTableExt, NumericalAggregateOpts};
-use scandal::plan::{ColMask, FieldId, Plan, RowSet};
+use scandal::plan::{
+    AggRequest, AggregateFnVTableExt, Expression, FieldId, NumericalAggregateOpts, Plan, RowSet,
+    col, eq, lit, lt,
+};
 use scandal::scan::{OrderMode, Progress, Scan};
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
@@ -50,7 +52,7 @@ fn parse_meta_with_index(
 fn scan_parquet_bytes(
     file_bytes: &Bytes,
     version_index: bool,
-    bp: Arc<Blueprint>,
+    bp: Option<Arc<Blueprint>>,
 ) -> VortexResult<(Vec<vortex_array::ArrayRef>, Vec<Scalar>, usize)> {
     let file_len = u64::try_from(file_bytes.len()).unwrap_or(0);
     let meta = if version_index {
@@ -79,6 +81,7 @@ fn scan_parquet_bytes(
         .with_file_len(file_len)
         .with_target_morsel_rows(Some(16))
         .build(meta)?;
+    let bp = bp.unwrap_or_else(|| Arc::new(Blueprint::project_all(plan.dtype(), None)));
     let scan = Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::RowOrdered);
     let mut worker = scan.worker();
     let mut batches = Vec::new();
@@ -200,8 +203,7 @@ fn differential_2level_nested_lists_nulls_empty_v1_and_v2_and_nullable_fsl() -> 
             let oracle = arrow_select::concat::concat_batches(&schema, &oracle_batches)
                 .map_err(|e| vortex_err!("{e}"))?;
 
-            let bp = Arc::new(Blueprint::compile(None, ColMask::all()));
-            let (vx_batches, _, _) = scan_parquet_bytes(&file_bytes, with_page_index, bp)?;
+            let (vx_batches, _, _) = scan_parquet_bytes(&file_bytes, with_page_index, None)?;
             let session = ParquetSession::new();
             let mut ctx = session.create_execution_ctx();
             let target_struct_field = Field::new_struct("root", schema.fields().clone(), false);
@@ -288,8 +290,7 @@ fn s3_parquet_16_level_nullable_structs_with_required_leaf_and_fast_1level_list(
     writer.close().map_err(pq_err)?;
     let file_bytes = Bytes::from(raw);
 
-    let bp = Arc::new(Blueprint::compile(None, ColMask::all()));
-    let (vx_batches, _, _) = scan_parquet_bytes(&file_bytes, true, bp)?;
+    let (vx_batches, _, _) = scan_parquet_bytes(&file_bytes, true, None)?;
     let session = ParquetSession::new();
     let mut ctx = session.create_execution_ctx();
     let target_struct_field = Field::new_struct("root", schema.fields().clone(), false);
@@ -377,7 +378,7 @@ fn zero_io_parquet_footer_pushdown_count_min_max() -> VortexResult<()> {
             )?,
         ],
     ));
-    let (batches, aggs, leaf_gets) = scan_parquet_bytes(&file_bytes, false, bp)?;
+    let (batches, aggs, leaf_gets) = scan_parquet_bytes(&file_bytes, false, Some(bp))?;
     assert!(
         batches.is_empty(),
         "Pure aggregate scan must emit 0 data batches"
@@ -587,8 +588,7 @@ fn differential_map_and_fixed_size_binary_flat_and_nested_vs_oracle() -> VortexR
 
             // 1. Verify `ParquetSession::new()` preserves `arrow.uuid` (`vortex.uuid`) on col 4!
             {
-                let bp = Arc::new(Blueprint::compile(None, ColMask::all()));
-                let (vx_batches, _, _) = scan_parquet_bytes(&file_bytes, true, bp)?;
+                let (vx_batches, _, _) = scan_parquet_bytes(&file_bytes, true, None)?;
                 let pq_session = ParquetSession::new();
                 let mut ctx = pq_session.create_execution_ctx();
                 let mut arrow_rbs = Vec::with_capacity(vx_batches.len());
@@ -617,38 +617,23 @@ fn differential_map_and_fixed_size_binary_flat_and_nested_vs_oracle() -> VortexR
 
             // 2. Verify bare `VortexSession::empty()` + `execute_arrow(None)` + `arrow_cast::cast`
             //    (exact `prop_parquet_dremel.rs` contract!) across 0%, 50%, 100%, and stripe==1!
-            let cases: Vec<(&str, Option<PredicateExpr>, Option<BooleanArray>)> = vec![
+            let cases: Vec<(&str, Option<Expression>, Option<BooleanArray>)> = vec![
                 ("100%", None, None),
                 (
                     "0%",
-                    Some(PredicateExpr::Compare {
-                        col: FieldId(0),
-                        op: CompareOp::Lt,
-                        lit: Scalar::from(0i32),
-                        mode: CompareMode::TotalOrder,
-                    }),
+                    Some(lt(col("id"), lit(0i32))),
                     Some(BooleanArray::from(vec![false; n])),
                 ),
                 (
                     "50%",
-                    Some(PredicateExpr::Compare {
-                        col: FieldId(0),
-                        op: CompareOp::Lt,
-                        lit: Scalar::from(400i32),
-                        mode: CompareMode::TotalOrder,
-                    }),
+                    Some(lt(col("id"), lit(400i32))),
                     Some(BooleanArray::from(
                         (0..n).map(|i| i < 400).collect::<Vec<_>>(),
                     )),
                 ),
                 (
                     "stripe",
-                    Some(PredicateExpr::Compare {
-                        col: FieldId(1),
-                        op: CompareOp::Eq,
-                        lit: Scalar::from(1i32),
-                        mode: CompareMode::TotalOrder,
-                    }),
+                    Some(eq(col("stripe"), lit(1i32))),
                     Some(BooleanArray::from(
                         (0..n).map(|i| i % 2 == 1).collect::<Vec<_>>(),
                     )),
@@ -685,7 +670,11 @@ fn differential_map_and_fixed_size_binary_flat_and_nested_vs_oracle() -> VortexR
                         .with_file_len(file_len)
                         .with_target_morsel_rows(Some(64))
                         .build(meta)?;
-                    let bp = Arc::new(Blueprint::compile(pred.as_ref(), ColMask::all()));
+                    let bound_pred = pred
+                        .as_ref()
+                        .map(|p| p.clone().bind(plan.dtype()))
+                        .transpose()?;
+                    let bp = Arc::new(Blueprint::project_all(plan.dtype(), bound_pred));
                     let scan = Scan::open_with_scheduler(
                         plan,
                         bp,

@@ -76,6 +76,7 @@ pub struct IoSession {
     pub(crate) releasing: Vec<(ReadTarget, MemoryPlacement)>,
     pub(crate) local_ready: Vec<Completion>,
     bytes_held: Arc<AtomicUsize>,
+    pub(crate) flushed_fetches: Arc<AtomicUsize>,
 }
 
 impl fmt::Debug for IoSession {
@@ -103,7 +104,13 @@ impl IoSession {
             releasing: Vec::with_capacity(32),
             local_ready: Vec::new(),
             bytes_held: Arc::new(AtomicUsize::new(0)),
+            flushed_fetches: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    #[inline]
+    pub(crate) fn flushed_fetches_counter(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.flushed_fetches)
     }
 
     /// Unique identifier of this session.

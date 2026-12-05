@@ -1,48 +1,56 @@
 //! `Worker` and `WorkerStats` (tracked strictly via explicit `now_ns: u64`, zero syscalls).
 
+#![allow(clippy::type_complexity)]
+
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll, Wake, Waker};
 
-use rustc_hash::FxHashMap;
+use rustc_hash::FxHashSet;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::arrays::bool::BoolArrayExt;
-use vortex_array::arrays::chunked::ChunkedArrayExt;
 use vortex_array::arrays::dict::DictArraySlotsExt;
+use vortex_array::arrays::scalar_fn::AnyScalarFn;
+use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{BoolArray, ChunkedArray, ConstantArray, DictArray, StructArray};
-use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, FieldNames};
+use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
-use vortex_array::scalar_fn::builtin::operators::{
-    BooleanOperator, CompareMode as VxCompareMode, CompareOperator, FloatOrder,
-};
 use vortex_array::validity::Validity;
-use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
+use vortex_array::{ArrayRef, Columnar, ExecutionCtx, IntoArray};
+use vortex_buffer::BitBufferMut;
 use vortex_error::VortexResult;
+use vortex_expr::ArrayExprExt;
+use vortex_functions::select::{FieldSelection, Select};
 use vortex_mask::Mask;
 
-use crate::compile::{Blueprint, CompareMode, CompareOp, DictPushdownEligibility, PredicateExpr};
+use crate::compile::{Blueprint, DictPushdownEligibility, EvidenceEvaluator};
 use crate::host::telemetry::SharedScanTelemetry;
 use crate::host::{
     DynamicFilter as RuntimeDynamicFilter, DynamicFilterSnapshot, HostScanTelemetry,
 };
 use crate::io::{
-    IoRequest, IoScheduler, IoScope, IoSession, Priority, ReadBatch, ReadBatchBuilder,
+    ByteRead, IoRequest, IoScheduler, IoScope, IoSession, Priority, ReadBatch, ReadBatchBuilder,
     ReadBatchStep, ReadTarget,
 };
 use crate::morsel::{CanonicalSlots, ColumnCache, ConjunctEwmaTable};
 use crate::plan::{
-    AggRequest, ColMask, EvalCx, Field, FieldId, FieldMask, FieldMaskOps, IoCx, Plan, ReadBuffers,
-    RowSet, SeekGranularity, StatExpr, StatOp,
+    AggRequest, ColMask, ConjunctSatisfaction, DeleteSource, Emit, EvalCx, EvidenceCost,
+    EvidenceSource, Field, FieldId, FieldMask, FieldMaskOps, IndexEvidence, IoCx, LazyNode,
+    NestedNode, Plan, ReadBuffers, RowSet, SeekGranularity, ZoneBounds, ZoneMask,
 };
-use crate::sync::{OrderBuffer, OrderedStep, RowLimit, SpanGuard};
+use crate::split::{PinnedNodeFuture, WindowedPlan};
+use crate::sync::{OrderBuffer, OrderedStep, RowLimit, SpanGuard, WaitQueue};
 
 use super::driver::Progress;
-use super::frontier::{ConcatRun, Frontier, FrontierWork, Lease, Scout};
+use super::frontier::{ConcatRun, Frontier, FrontierWork, Lease, SatisfactionVec, Scout};
+
+const OBJECT_STORE_MIN_LEAF_BYTES_FOR_IO_INDEX: u64 = 1_048_576;
+const IO_INDEX_MAX_COST_RATIO: f64 = 0.20;
 
 /// Per-worker execution & stall telemetry (tracked via explicit `now_ns: u64`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -92,6 +100,101 @@ impl WorkerStats {
 }
 
 #[derive(Debug)]
+struct WorkerWakeBridge {
+    queue: WaitQueue,
+}
+
+impl Wake for WorkerWakeBridge {
+    fn wake(self: Arc<Self>) {
+        let _ = self.queue.notify_all();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        let _ = self.queue.notify_all();
+    }
+}
+
+#[derive(Debug)]
+struct ResolvedEvidence {
+    falsified_zones: Vec<bool>,
+    satisfied_per_conjunct: Vec<Option<Mask>>,
+    index_per_conjunct: Vec<IndexEvidence>,
+}
+
+#[derive(Clone, Debug)]
+struct EvidenceTaskArgs {
+    bounds: ZoneBounds,
+    row_range: Range<u64>,
+    conjuncts: Vec<(
+        BoundExpression,
+        Option<BoundExpression>,
+        Option<BoundExpression>,
+        bool,
+        bool,
+    )>,
+    session: vortex_session::VortexSession,
+}
+
+#[derive(Debug)]
+enum PendingEvidence {
+    Scout {
+        row_range: Range<u64>,
+        data: Arc<Plan>,
+        evidence: Arc<dyn EvidenceSource>,
+        satisfaction: SatisfactionVec,
+        bounds: ZoneBounds,
+        task:
+            PinnedNodeFuture<dyn EvidenceSource, EvidenceTaskArgs, VortexResult<ResolvedEvidence>>,
+    },
+    Column {
+        lease: Lease,
+        satisfaction: SatisfactionVec,
+        order: Vec<usize>,
+        step: usize,
+        active_rows: RowSet,
+        carried_bufs: ReadBuffers,
+        bounds: ZoneBounds,
+        task:
+            PinnedNodeFuture<dyn EvidenceSource, EvidenceTaskArgs, VortexResult<ResolvedEvidence>>,
+    },
+}
+
+#[derive(Debug)]
+enum PendingNode {
+    ScoutDelete {
+        row_range: Range<u64>,
+        data: Arc<Plan>,
+        satisfaction: SatisfactionVec,
+        live_rows: RowSet,
+        task: PinnedNodeFuture<dyn DeleteSource, RowSet, VortexResult<RowSet>>,
+    },
+    ScoutLazy {
+        row_range: Range<u64>,
+        satisfaction: SatisfactionVec,
+        task: PinnedNodeFuture<dyn LazyNode, Vec<FieldMask>, VortexResult<Arc<Plan>>>,
+    },
+    LeaseDelete {
+        lease: Lease,
+        data: Arc<Plan>,
+        satisfaction: SatisfactionVec,
+        task: PinnedNodeFuture<dyn DeleteSource, RowSet, VortexResult<RowSet>>,
+    },
+    LeaseLazy {
+        lease: Lease,
+        satisfaction: SatisfactionVec,
+        task: PinnedNodeFuture<dyn LazyNode, Vec<FieldMask>, VortexResult<Arc<Plan>>>,
+    },
+    LeaseNested {
+        lease: Lease,
+        satisfaction: SatisfactionVec,
+        carried_bufs: ReadBuffers,
+        remaining: Vec<(usize, RowSet, Vec<FieldMask>, Arc<dyn NestedNode>)>,
+        current_key: (usize, RowSet, Vec<FieldMask>),
+        task: PinnedNodeFuture<dyn NestedNode, (RowSet, Vec<FieldMask>), VortexResult<ArrayRef>>,
+    },
+}
+
+#[derive(Debug)]
 enum LeasePhase {
     Filter {
         order: Vec<usize>,
@@ -125,7 +228,7 @@ enum LeasePhase {
 #[derive(Debug)]
 struct PendingIo {
     lease: Lease,
-    satisfied_mask: u64,
+    satisfaction: SatisfactionVec,
     phase: LeasePhase,
     batch: ReadBatch,
     targets: Vec<(ReadTarget, crate::io::MemoryPlacement)>,
@@ -133,19 +236,7 @@ struct PendingIo {
 }
 
 pub(crate) static WORKER_SESSION: std::sync::LazyLock<vortex_session::VortexSession> =
-    std::sync::LazyLock::new(|| {
-        let session = vortex_session::VortexSession::empty()
-            .with::<vortex_array::dtype::session::DTypeSession>()
-            .with::<vortex_array::session::ArraySession>()
-            .with::<vortex_array::optimizer::kernels::KernelSession>()
-            .with::<vortex_array::scalar_fn::session::ScalarFnSession>()
-            .with::<vortex_array::aggregate_fn::session::AggregateFnSession>()
-            .with::<vortex_array::memory::MemorySession>()
-            .with::<vortex_expr::stats::StatsSession>();
-        vortex_expr::initialize(&session);
-        vortex_functions::initialize(&session);
-        session
-    });
+    std::sync::LazyLock::new(|| EvidenceEvaluator::default_session().clone());
 
 /// Sans-IO scan worker with deterministic RAII `Drop`.
 #[derive(Debug)]
@@ -169,11 +260,19 @@ pub struct Worker {
     cancelled: Arc<AtomicBool>,
     span_guard: Option<SpanGuard<ArrayRef>>,
     pending_io: Option<PendingIo>,
+    pending_evidence: Option<PendingEvidence>,
+    pending_node: Option<PendingNode>,
+    nested_cache: Vec<((usize, RowSet, Vec<FieldMask>), ArrayRef)>,
+    dyn_filtered_this_lease: bool,
+    evaluated_col_evidence: FxHashSet<(usize, usize)>,
+    wake_queue: WaitQueue,
+    wake_bridge: Arc<WorkerWakeBridge>,
     local_run: Option<Arc<ConcatRun>>,
     stats: WorkerStats,
     last_ns: Option<u64>,
     last_returned_batch: bool,
     agg_state: crate::scan::ScanAggState,
+    session: vortex_session::VortexSession,
     exec_ctx: ExecutionCtx,
 }
 
@@ -230,6 +329,10 @@ impl Worker {
     ) -> Self {
         let io_scope = scheduler.scope();
         let io_session = scheduler.session(&io_scope);
+        let wake_queue = WaitQueue::new();
+        let wake_bridge = Arc::new(WorkerWakeBridge {
+            queue: wake_queue.clone(),
+        });
         Self {
             frontier,
             blueprint: Arc::clone(&blueprint),
@@ -250,13 +353,34 @@ impl Worker {
             cancelled,
             span_guard: None,
             pending_io: None,
+            pending_evidence: None,
+            pending_node: None,
+            nested_cache: Vec::new(),
+            dyn_filtered_this_lease: false,
+            evaluated_col_evidence: FxHashSet::default(),
+            wake_queue,
+            wake_bridge,
             local_run: None,
             stats: WorkerStats::default(),
             last_ns: None,
             last_returned_batch: false,
             agg_state: crate::scan::ScanAggState::new(blueprint.aggregates()),
-            exec_ctx: ExecutionCtx::new(session),
+            exec_ctx: ExecutionCtx::new(session.clone()),
+            session,
         }
+    }
+
+    #[inline]
+    fn ensure_satisfaction_len(&self, sat: &mut SatisfactionVec) {
+        let want = self.blueprint.conjuncts.len();
+        if sat.len() < want {
+            sat.resize(want, ConjunctSatisfaction::None);
+        }
+    }
+
+    #[inline]
+    fn has_unsatisfied_conjuncts(&self, sat: &[ConjunctSatisfaction]) -> bool {
+        (0..self.blueprint.conjuncts.len()).any(|idx| sat.get(idx).is_none_or(|s| !s.is_all()))
     }
 
     #[inline]
@@ -275,12 +399,9 @@ impl Worker {
     }
 
     #[inline]
-    fn has_unsatisfied_conjuncts(&self, satisfied_mask: u64) -> bool {
-        self.blueprint
-            .conjuncts
-            .iter()
-            .enumerate()
-            .any(|(idx, _)| idx >= 64 || (satisfied_mask & (1_u64 << idx)) == 0)
+    fn needs_residual_filter(&self, sat: &[ConjunctSatisfaction]) -> bool {
+        self.has_unsatisfied_conjuncts(sat)
+            || (self.has_active_dynamic_cols() && !self.dyn_filtered_this_lease)
     }
 
     #[inline]
@@ -374,11 +495,16 @@ impl Worker {
                 .local_run
                 .as_ref()
                 .is_some_and(|r| r.cursor.remaining() > 0)
-            || self.pending_io.is_some();
+            || self.pending_io.is_some()
+            || self.pending_evidence.is_some()
+            || self.pending_node.is_some();
         if had_remaining {
             self.telemetry.mark_cancelled_early();
         }
         let _ = self.pending_io.take();
+        let _ = self.pending_evidence.take();
+        let _ = self.pending_node.take();
+        self.nested_cache.clear();
         let _ = self.span_guard.take();
         self.local_run = None;
         Progress::Done
@@ -404,26 +530,30 @@ impl Worker {
             return Ok(self.abort_early());
         }
 
+        if let Some(pending_node) = self.pending_node.take() {
+            return self.poll_pending_node(pending_node, dt);
+        }
+
+        if let Some(pending_ev) = self.pending_evidence.take() {
+            return self.poll_pending_evidence(pending_ev, dt);
+        }
+
         if let Some(pending) = self.pending_io.take() {
             return self.poll_pending_io(pending, dt);
         }
 
-        match self.frontier.pop_with_satisfied() {
-            Some((FrontierWork::Lease(lease), satisfied_mask)) => {
+        match self.frontier.pop_with_satisfaction() {
+            Some((FrontierWork::Lease(lease), satisfaction)) => {
                 self.stats.cpu_work_ns = self.stats.cpu_work_ns.saturating_add(dt);
-                self.start_lease(lease, satisfied_mask)
+                self.start_lease(lease, satisfaction)
             }
-            Some((FrontierWork::Scout(scout), satisfied_mask)) => {
+            Some((FrontierWork::Scout(scout), satisfaction)) => {
                 self.stats.cpu_work_ns = self.stats.cpu_work_ns.saturating_add(dt);
-                let res = self.expand_scout(scout, satisfied_mask);
-                self.frontier.finish_scout();
-                res?;
-                self.stats.yields += 1;
-                Ok(Progress::Yield)
+                self.expand_scout_step(scout, satisfaction)
             }
             None => {
                 if let Some(ref run) = self.local_run {
-                    let run_satisfied = run.satisfied_mask;
+                    let run_sat = run.satisfaction.clone();
                     self.frontier.begin_scout();
                     if let Some(idx) = run.cursor.claim_next()
                         && let Some(child) =
@@ -435,11 +565,7 @@ impl Worker {
                             plan: Arc::clone(child),
                         };
                         self.stats.cpu_work_ns = self.stats.cpu_work_ns.saturating_add(dt);
-                        let res = self.expand_scout(scout, run_satisfied);
-                        self.frontier.finish_scout();
-                        res?;
-                        self.stats.yields += 1;
-                        return Ok(Progress::Yield);
+                        return self.expand_scout_step(scout, run_sat);
                     }
                     self.frontier.finish_scout();
                 }
@@ -490,14 +616,22 @@ impl Worker {
         }
     }
 
-    fn expand_scout(&mut self, scout: Scout, mut satisfied_mask: u64) -> VortexResult<()> {
+    fn expand_scout_step(
+        &mut self,
+        scout: Scout,
+        mut satisfaction: SatisfactionVec,
+    ) -> VortexResult<Progress> {
+        self.ensure_satisfaction_len(&mut satisfaction);
         if self.is_past_limit_cutoff(scout.row_range.start) {
             self.telemetry.mark_cancelled_early();
             if let Some(ref ob) = self.order_buffer {
                 drop(ob.guard(scout.row_range));
             }
-            return Ok(());
+            self.frontier.finish_scout();
+            self.stats.yields += 1;
+            return Ok(Progress::Yield);
         }
+
         match scout.plan.as_ref() {
             Plan::Concat { children, .. } => {
                 if children.len() > 1 {
@@ -507,7 +641,7 @@ impl Worker {
                             children.clone(),
                             SeekGranularity::Row,
                         )
-                        .with_satisfied_mask(satisfied_mask),
+                        .with_satisfaction(satisfaction),
                     );
                     self.frontier.push_concat_run(run);
                 } else {
@@ -515,319 +649,158 @@ impl Worker {
                     for child in children {
                         let len = child.row_count();
                         let end = offset.saturating_add(len);
-                        self.frontier.push_scout_with_satisfied(
+                        self.frontier.push_scout_with_satisfaction(
                             Scout {
                                 row_range: offset..end,
                                 plan: Arc::clone(child),
                             },
-                            satisfied_mask,
+                            satisfaction.clone(),
                         );
                         offset = end;
                     }
                 }
+                self.frontier.finish_scout();
+                self.stats.yields += 1;
+                Ok(Progress::Yield)
             }
-            Plan::Zoned { data, zones } => {
-                let bounds = zones.zone_bounds();
+            Plan::Indexed { data, evidence } => {
+                let bounds = evidence.zone_bounds();
                 let nzones = bounds.len();
-                let mut zone_live = vec![true; nzones];
-                let prev_pruned = self.stats.zones_pruned_static + self.stats.zones_pruned_dynamic;
-
-                // 1. Static Stage-1 `Blueprint` conjunct pruning (0 leaf I/O).
-                if !self.blueprint.conjuncts.is_empty() && nzones > 0 {
-                    let mut io_cx =
-                        IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
-                    let waker = Waker::noop();
-                    let mut cx = Context::from_waker(waker);
-                    for (c_idx, c) in self.blueprint.conjuncts.iter().enumerate() {
-                        if c_idx < 64 && (satisfied_mask & (1_u64 << c_idx)) != 0 {
-                            continue;
-                        }
-                        for (z, is_live) in zone_live.iter_mut().enumerate() {
-                            if *is_live && Self::eval_zone_falsify(zones.as_ref(), z, c) {
-                                *is_live = false;
-                                self.stats.zones_pruned_static += 1;
-                            }
-                        }
-                        if zone_live.iter().all(|&b| !b) {
-                            self.flush_telemetry();
-                            if let Some(ref ob) = self.order_buffer {
-                                drop(ob.guard(scout.row_range));
-                            }
-                            return Ok(());
-                        }
-                        if let Some(col) =
-                            c.filter_cols.indices().and_then(|ids| ids.first().copied())
-                        {
-                            let stat_expr = StatExpr {
-                                column: col,
-                                op: StatOp::Min,
-                            };
-                            let mut fut = zones.eval_stat_expr(&stat_expr, &mut io_cx);
-                            if let Poll::Ready(Ok(mask)) = fut.as_mut().poll(&mut cx)
-                                && mask.live.len() == nzones
-                            {
-                                for (z, &is_live) in mask.live.iter().enumerate() {
-                                    if zone_live[z] && !is_live {
-                                        zone_live[z] = false;
-                                        self.stats.zones_pruned_static += 1;
-                                    }
-                                }
-                                if zone_live.iter().all(|&b| !b) {
-                                    self.flush_telemetry();
-                                    if let Some(ref ob) = self.order_buffer {
-                                        drop(ob.guard(scout.row_range));
-                                    }
-                                    return Ok(());
-                                }
-                            }
-                        }
+                let total_rows = data.row_count();
+                if nzones == 0 || total_rows == 0 {
+                    if let Some(ref ob) = self.order_buffer
+                        && total_rows == 0
+                    {
+                        drop(ob.guard(scout.row_range));
+                        self.frontier.finish_scout();
+                        self.stats.yields += 1;
+                        return Ok(Progress::Yield);
                     }
+                    self.frontier.push_scout_with_satisfaction(
+                        Scout {
+                            row_range: scout.row_range,
+                            plan: Arc::clone(data),
+                        },
+                        satisfaction,
+                    );
+                    self.frontier.finish_scout();
+                    self.stats.yields += 1;
+                    return Ok(Progress::Yield);
                 }
 
-                // 2. Runtime `DynamicFilter` mid-scan zone pruning (1 `Acquire` load when unchanged; 0 leaf I/O).
-                self.refresh_dynamic_snapshot();
-                if nzones > 0
-                    && let Some(snap) = self.cached_dyn_snap.clone()
-                    && !snap.is_empty()
+                let live_rows = RowSet::from_range(0..total_rows);
+                if self.blueprint.conjuncts.is_empty()
+                    || !self.has_unsatisfied_conjuncts(&satisfaction)
                 {
-                    if snap.is_always_false() {
-                        let newly_pruned =
-                            u64::try_from(zone_live.iter().filter(|&&b| b).count()).unwrap_or(0);
-                        self.stats.zones_pruned_dynamic =
-                            self.stats.zones_pruned_dynamic.saturating_add(newly_pruned);
-                        self.flush_telemetry();
-                        if let Some(ref ob) = self.order_buffer {
-                            drop(ob.guard(scout.row_range));
-                        }
-                        return Ok(());
-                    }
-
-                    let mut io_cx =
-                        IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
-                    let waker = Waker::noop();
-                    let mut cx = Context::from_waker(waker);
-                    let cur_mask = crate::plan::ZoneMask {
-                        live: zone_live.clone(),
+                    let empty_res = ResolvedEvidence {
+                        falsified_zones: vec![false; nzones],
+                        satisfied_per_conjunct: vec![None; self.blueprint.conjuncts.len()],
+                        index_per_conjunct: vec![
+                            IndexEvidence::Unknown;
+                            self.blueprint.conjuncts.len()
+                        ],
                     };
-                    let data_dt = data.dtype();
-
-                    for (col_id, col_filter) in snap.columns() {
-                        let Ok(min_req) = AggRequest::top_field(
-                            data_dt,
-                            *col_id,
-                            Min.bind(NumericalAggregateOpts::default()),
-                        ) else {
-                            continue;
-                        };
-                        let Ok(max_req) = AggRequest::top_field(
-                            data_dt,
-                            *col_id,
-                            Max.bind(NumericalAggregateOpts::default()),
-                        ) else {
-                            continue;
-                        };
-                        let mins = {
-                            let mut fut = zones.eval_aggregate(&min_req, &cur_mask, &mut io_cx);
-                            match fut.as_mut().poll(&mut cx) {
-                                Poll::Ready(Ok(v)) if v.len() == nzones => Some(v),
-                                _ => None,
-                            }
-                        };
-                        let maxs = {
-                            let mut fut = zones.eval_aggregate(&max_req, &cur_mask, &mut io_cx);
-                            match fut.as_mut().poll(&mut cx) {
-                                Poll::Ready(Ok(v)) if v.len() == nzones => Some(v),
-                                _ => None,
-                            }
-                        };
-                        if mins.is_none() && maxs.is_none() {
-                            continue;
-                        }
-                        for z in 0..nzones {
-                            if !zone_live[z] {
-                                continue;
-                            }
-                            let z_min: Option<&Scalar> = mins
-                                .as_ref()
-                                .and_then(|v| v.get(z))
-                                .and_then(Option::as_ref)
-                                .filter(|s| !s.is_null());
-                            let z_max: Option<&Scalar> = maxs
-                                .as_ref()
-                                .and_then(|v| v.get(z))
-                                .and_then(Option::as_ref)
-                                .filter(|s| !s.is_null());
-                            if col_filter.falsifies_zone(z_min, z_max) {
-                                zone_live[z] = false;
-                                self.stats.zones_pruned_dynamic += 1;
-                            }
-                        }
-                        if zone_live.iter().all(|&b| !b) {
-                            self.flush_telemetry();
-                            if let Some(ref ob) = self.order_buffer {
-                                drop(ob.guard(scout.row_range));
-                            }
-                            return Ok(());
-                        }
-                    }
+                    let out = self.finish_scout_indexed(
+                        scout.row_range,
+                        Arc::clone(data),
+                        Arc::clone(evidence),
+                        satisfaction,
+                        &bounds,
+                        empty_res,
+                    );
+                    self.frontier.finish_scout();
+                    out?;
+                    self.stats.yields += 1;
+                    return Ok(Progress::Yield);
                 }
 
-                if self.stats.zones_pruned_static + self.stats.zones_pruned_dynamic > prev_pruned {
-                    self.flush_telemetry();
+                // Fast synchronous path for `EvidenceCost::InMemory` (`0` `PinnedNodeFuture` allocs).
+                if evidence.evidence_cost() == EvidenceCost::InMemory
+                    && let Some(sync_res) = self.try_eval_evidence_sync(
+                        evidence.as_ref(),
+                        data,
+                        &bounds,
+                        0..total_rows,
+                        &live_rows,
+                        &satisfaction,
+                        None,
+                    )
+                {
+                    let resolved = match sync_res {
+                        Ok(r) => r,
+                        Err(e) => {
+                            self.frontier.finish_scout();
+                            return Err(e);
+                        }
+                    };
+                    let res = self.finish_scout_indexed(
+                        scout.row_range,
+                        Arc::clone(data),
+                        Arc::clone(evidence),
+                        satisfaction,
+                        &bounds,
+                        resolved,
+                    );
+                    self.frontier.finish_scout();
+                    res?;
+                    self.stats.yields += 1;
+                    return Ok(Progress::Yield);
                 }
 
-                // 2b. Symbolic `satisfy(C_i)`: mark conjuncts guaranteed `DefinitelyTrue` across all surviving zones!
-                if nzones > 0 {
-                    for (c_idx, c) in self.blueprint.conjuncts.iter().enumerate() {
-                        if c_idx >= 64 || (satisfied_mask & (1_u64 << c_idx)) != 0 {
-                            continue;
-                        }
-                        let all_satisfied = (0..nzones)
-                            .filter(|&z| zone_live[z])
-                            .all(|z| Self::eval_zone_satisfy(zones.as_ref(), z, c));
-                        if all_satisfied {
-                            satisfied_mask |= 1_u64 << c_idx;
-                        }
-                    }
-                }
-
-                // 3. Zero-I/O aggregate summaries on per-zone satisfied zones when no dynamic filter is active.
-                if self.blueprint.is_aggregate() && !self.has_active_dynamic_cols() {
-                    let zone_satisfied: Vec<bool> = (0..nzones)
-                        .map(|z| {
-                            zone_live[z]
-                                && crate::scan::ScanAggState::can_pushdown(
-                                    !self.has_unsatisfied_conjuncts(satisfied_mask)
-                                        || self.blueprint.conjuncts.iter().enumerate().all(
-                                            |(c_idx, c)| {
-                                                (c_idx < 64
-                                                    && (satisfied_mask & (1_u64 << c_idx)) != 0)
-                                                    || Self::eval_zone_satisfy(zones.as_ref(), z, c)
-                                            },
-                                        ),
-                                )
-                        })
-                        .collect();
-
-                    if zone_satisfied.iter().any(|&b| b) {
-                        let live_mask = crate::plan::ZoneMask {
-                            live: zone_satisfied.clone(),
-                        };
-                        let mut io_cx =
-                            IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
-                        let waker = Waker::noop();
-                        let mut cx = Context::from_waker(waker);
-
-                        let reqs = self.blueprint.aggregates().to_vec();
-                        let mut per_agg_partials: Vec<Option<Vec<Option<Scalar>>>> =
-                            Vec::with_capacity(reqs.len());
-                        for req in &reqs {
-                            let mut fut = zones.eval_aggregate(req, &live_mask, &mut io_cx);
-                            let partials = match fut.as_mut().poll(&mut cx) {
-                                Poll::Ready(Ok(s)) if s.len() == nzones => Some(s),
-                                Poll::Ready(Err(e)) => return Err(e),
-                                _ => None,
-                            };
-                            per_agg_partials.push(partials);
-                        }
-
-                        let mut fallback_rows = RowSet::empty();
-                        for z in 0..nzones {
-                            if !zone_live[z] {
-                                continue;
-                            }
-                            let all_ok = zone_satisfied[z]
-                                && per_agg_partials.iter().all(|opt| {
-                                    opt.as_ref()
-                                        .and_then(|v| v.get(z))
-                                        .and_then(Option::as_ref)
-                                        .is_some()
-                                });
-                            if all_ok {
-                                for (idx, opt) in per_agg_partials.iter().enumerate() {
-                                    if let Some(partial) =
-                                        opt.as_ref().and_then(|v| v.get(z)).and_then(Option::as_ref)
-                                    {
-                                        self.agg_state.fold_partial(idx, partial)?;
-                                    }
-                                }
-                            } else if let Some(r) = bounds.range(z) {
-                                fallback_rows = fallback_rows.union(&RowSet::from_range(r));
-                            }
-                        }
-
-                        if fallback_rows.is_empty() {
-                            if let Some(ref ob) = self.order_buffer {
-                                drop(ob.guard(scout.row_range));
-                            }
-                            return Ok(());
-                        }
-                        self.push_sliced_leases(
-                            scout.row_range,
-                            data,
-                            fallback_rows,
-                            satisfied_mask,
-                        );
-                        return Ok(());
-                    }
-                }
-
-                // 4. Partial-zone pruning: push `Lease`(s) sliced strictly to surviving zone ranges!
-                if nzones > 0 && zone_live.iter().any(|&b| !b) {
-                    let mut surviving = Vec::new();
-                    for (z, &is_live) in zone_live.iter().enumerate() {
-                        if is_live && let Some(r) = bounds.range(z) {
-                            surviving.push(r);
-                        }
-                    }
-                    let live_rs = RowSet::from_ranges(surviving);
-                    if live_rs.is_empty() {
-                        if let Some(ref ob) = self.order_buffer {
-                            drop(ob.guard(scout.row_range));
-                        }
-                        return Ok(());
-                    }
-                    self.push_sliced_leases(scout.row_range, data, live_rs, satisfied_mask);
-                    return Ok(());
-                }
-
-                self.frontier.push_scout_with_satisfied(
-                    Scout {
-                        row_range: scout.row_range,
-                        plan: Arc::clone(data),
-                    },
-                    satisfied_mask,
+                // Async `PinnedNodeFuture` path for `IoIndex` or un-preloaded stats segment.
+                let task = self.spawn_evidence_task(
+                    Arc::clone(evidence),
+                    data,
+                    &bounds,
+                    0..total_rows,
+                    &live_rows,
+                    &satisfaction,
+                    None,
                 );
+                let pending = PendingEvidence::Scout {
+                    row_range: scout.row_range,
+                    data: Arc::clone(data),
+                    evidence: Arc::clone(evidence),
+                    satisfaction,
+                    bounds,
+                    task,
+                };
+                self.poll_pending_evidence(pending, 0)
             }
             Plan::Deleted { data, deletes } => {
                 let len = scout.row_range.end.saturating_sub(scout.row_range.start);
-                let mut live = RowSet::from_range(0..len);
+                let live = RowSet::from_range(0..len);
                 if let Some(init) = deletes.initial_mask() {
-                    live = live.difference(init);
-                } else {
-                    let mut io_cx =
-                        IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
-                    let waker = Waker::noop();
-                    let mut cx = Context::from_waker(waker);
-                    let mut fut = deletes.fetch_deleted(&live, &mut io_cx);
-                    if let Poll::Ready(Ok(deleted)) = fut.as_mut().poll(&mut cx) {
-                        live = live.difference(&deleted);
+                    let surviving = live.difference(init);
+                    if surviving.is_empty() {
+                        if let Some(ref ob) = self.order_buffer {
+                            drop(ob.guard(scout.row_range));
+                        }
+                        self.frontier.finish_scout();
+                        self.stats.yields += 1;
+                        return Ok(Progress::Yield);
                     }
+                    self.frontier.push_lease_with_satisfaction(
+                        Lease {
+                            row_range: scout.row_range,
+                            live_rows: surviving,
+                            plan: Arc::clone(data),
+                        },
+                        satisfaction,
+                    );
+                    self.frontier.finish_scout();
+                    self.stats.yields += 1;
+                    return Ok(Progress::Yield);
                 }
-                if live.is_empty() {
-                    if let Some(ref ob) = self.order_buffer {
-                        drop(ob.guard(scout.row_range));
-                    }
-                    return Ok(());
-                }
-                self.frontier.push_lease_with_satisfied(
-                    Lease {
-                        row_range: scout.row_range,
-                        live_rows: live,
-                        plan: Arc::clone(data),
-                    },
-                    satisfied_mask,
-                );
+                let task = self.spawn_delete_task(Arc::clone(deletes), live.clone());
+                let pending = PendingNode::ScoutDelete {
+                    row_range: scout.row_range,
+                    data: Arc::clone(data),
+                    satisfaction,
+                    live_rows: live,
+                    task,
+                };
+                self.poll_pending_node(pending, 0)
             }
             Plan::Lazy(lazy) => {
                 if lazy
@@ -838,10 +811,12 @@ impl Worker {
                     if let Some(ref ob) = self.order_buffer {
                         drop(ob.guard(scout.row_range));
                     }
-                    return Ok(());
+                    self.frontier.finish_scout();
+                    self.stats.yields += 1;
+                    return Ok(Progress::Yield);
                 }
-                let has_any_filter = self.has_unsatisfied_conjuncts(satisfied_mask)
-                    || self.has_active_dynamic_cols();
+                let has_any_filter =
+                    self.has_unsatisfied_conjuncts(&satisfaction) || self.has_active_dynamic_cols();
                 if self.blueprint.is_aggregate() && !has_any_filter {
                     let reqs = self.blueprint.aggregates().to_vec();
                     let summaries: Vec<Option<Scalar>> =
@@ -855,38 +830,827 @@ impl Worker {
                         if let Some(ref ob) = self.order_buffer {
                             drop(ob.guard(scout.row_range));
                         }
-                        return Ok(());
+                        self.frontier.finish_scout();
+                        self.stats.yields += 1;
+                        return Ok(Progress::Yield);
                     }
                 }
-                let len = scout.row_range.end.saturating_sub(scout.row_range.start);
-                self.frontier.push_lease_with_satisfied(
-                    Lease {
-                        row_range: scout.row_range,
-                        live_rows: RowSet::from_range(0..len),
-                        plan: scout.plan,
-                    },
-                    satisfied_mask,
-                );
+                let masks = self.blueprint.masks.total_cols.to_field_masks(lazy.dtype());
+                let task = self.spawn_lazy_task(Arc::clone(lazy), masks);
+                let pending = PendingNode::ScoutLazy {
+                    row_range: scout.row_range,
+                    satisfaction,
+                    task,
+                };
+                self.poll_pending_node(pending, 0)
             }
             Plan::Struct { .. } | Plan::Leaf(_) | Plan::Dict { .. } | Plan::Nested(_) => {
                 let len = scout.row_range.end.saturating_sub(scout.row_range.start);
-                self.frontier.push_lease_with_satisfied(
+                self.frontier.push_lease_with_satisfaction(
                     Lease {
                         row_range: scout.row_range,
                         live_rows: RowSet::from_range(0..len),
                         plan: scout.plan,
                     },
-                    satisfied_mask,
+                    satisfaction,
                 );
+                self.frontier.finish_scout();
+                self.stats.yields += 1;
+                Ok(Progress::Yield)
             }
         }
+    }
+
+    fn finish_scout_indexed(
+        &mut self,
+        row_range: Range<u64>,
+        data: Arc<Plan>,
+        evidence: Arc<dyn EvidenceSource>,
+        mut satisfaction: SatisfactionVec,
+        bounds: &ZoneBounds,
+        resolved: ResolvedEvidence,
+    ) -> VortexResult<()> {
+        let nzones = bounds.len();
+        let total_rows = data.row_count();
+        let mut zone_live = vec![true; nzones];
+        let prev_pruned = self.stats.zones_pruned_static + self.stats.zones_pruned_dynamic;
+
+        for (z, &falsified) in resolved.falsified_zones.iter().enumerate().take(nzones) {
+            if falsified {
+                zone_live[z] = false;
+                self.stats.zones_pruned_static += 1;
+            }
+        }
+
+        // Apply any secondary-index `Candidates` / `Exact` row sets before dynamic pruning.
+        let mut index_narrowed: Option<RowSet> = None;
+        for (c_idx, idx_ev) in resolved.index_per_conjunct.iter().enumerate() {
+            match idx_ev {
+                IndexEvidence::Unknown => {}
+                IndexEvidence::Candidates(cand) => {
+                    let base = index_narrowed.unwrap_or_else(|| RowSet::from_range(0..total_rows));
+                    index_narrowed = Some(base.intersect(cand));
+                }
+                IndexEvidence::Exact(exact) => {
+                    let base = index_narrowed.unwrap_or_else(|| RowSet::from_range(0..total_rows));
+                    index_narrowed = Some(base.intersect(exact));
+                    if let Some(slot) = satisfaction.get_mut(c_idx) {
+                        *slot = ConjunctSatisfaction::All;
+                    }
+                }
+            }
+        }
+        if let Some(ref idx_rows) = index_narrowed {
+            for (z, is_live) in zone_live.iter_mut().enumerate() {
+                if *is_live
+                    && let Some(r) = bounds.range(z)
+                    && idx_rows.intersect(&RowSet::from_range(r)).is_empty()
+                {
+                    *is_live = false;
+                    self.stats.zones_pruned_static += 1;
+                }
+            }
+        }
+
+        if zone_live.iter().all(|&b| !b) {
+            self.flush_telemetry();
+            if let Some(ref ob) = self.order_buffer {
+                drop(ob.guard(row_range));
+            }
+            return Ok(());
+        }
+
+        // 2. Runtime `DynamicFilter` mid-scan zone pruning (`0` leaf I/O).
+        self.refresh_dynamic_snapshot();
+        if nzones > 0
+            && let Some(snap) = self.cached_dyn_snap.clone()
+            && !snap.is_empty()
+        {
+            if snap.is_always_false() {
+                let newly_pruned =
+                    u64::try_from(zone_live.iter().filter(|&&b| b).count()).unwrap_or(0);
+                self.stats.zones_pruned_dynamic =
+                    self.stats.zones_pruned_dynamic.saturating_add(newly_pruned);
+                self.flush_telemetry();
+                if let Some(ref ob) = self.order_buffer {
+                    drop(ob.guard(row_range));
+                }
+                return Ok(());
+            }
+
+            let mut io_cx = IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            let cur_mask = ZoneMask {
+                live: zone_live.clone(),
+            };
+            let data_dt = data.dtype();
+
+            for (col_id, col_filter) in snap.columns() {
+                let Ok(min_req) = AggRequest::top_field(
+                    data_dt,
+                    *col_id,
+                    Min.bind(NumericalAggregateOpts::default()),
+                ) else {
+                    continue;
+                };
+                let Ok(max_req) = AggRequest::top_field(
+                    data_dt,
+                    *col_id,
+                    Max.bind(NumericalAggregateOpts::default()),
+                ) else {
+                    continue;
+                };
+                let mins = {
+                    let mut fut = evidence.eval_aggregate(&min_req, &cur_mask, &mut io_cx);
+                    match fut.as_mut().poll(&mut cx) {
+                        Poll::Ready(Ok(v)) if v.len() == nzones => Some(v),
+                        Poll::Ready(Err(e)) => return Err(e),
+                        _ => None,
+                    }
+                };
+                let maxs = {
+                    let mut fut = evidence.eval_aggregate(&max_req, &cur_mask, &mut io_cx);
+                    match fut.as_mut().poll(&mut cx) {
+                        Poll::Ready(Ok(v)) if v.len() == nzones => Some(v),
+                        Poll::Ready(Err(e)) => return Err(e),
+                        _ => None,
+                    }
+                };
+                if mins.is_none() && maxs.is_none() {
+                    continue;
+                }
+                for (z, live_slot) in zone_live.iter_mut().enumerate().take(nzones) {
+                    if !*live_slot {
+                        continue;
+                    }
+                    let z_min: Option<&Scalar> = mins
+                        .as_ref()
+                        .and_then(|v| v.get(z))
+                        .and_then(Option::as_ref)
+                        .filter(|s| !s.is_null());
+                    let z_max: Option<&Scalar> = maxs
+                        .as_ref()
+                        .and_then(|v| v.get(z))
+                        .and_then(Option::as_ref)
+                        .filter(|s| !s.is_null());
+                    if col_filter.falsifies_zone(z_min, z_max) {
+                        *live_slot = false;
+                        self.stats.zones_pruned_dynamic += 1;
+                    }
+                }
+                if zone_live.iter().all(|&b| !b) {
+                    self.flush_telemetry();
+                    if let Some(ref ob) = self.order_buffer {
+                        drop(ob.guard(row_range));
+                    }
+                    return Ok(());
+                }
+            }
+        }
+
+        if self.stats.zones_pruned_static + self.stats.zones_pruned_dynamic > prev_pruned {
+            self.flush_telemetry();
+        }
+
+        // Surviving row set across live zones (intersected with any `eval_index` rows).
+        let surviving_zone_ranges: Vec<Range<u64>> = (0..nzones)
+            .filter(|&z| zone_live[z])
+            .filter_map(|z| bounds.range(z))
+            .collect();
+        let mut live_rs = RowSet::from_ranges(surviving_zone_ranges);
+        if let Some(idx_rows) = index_narrowed {
+            live_rs = live_rs.intersect(&idx_rows);
+        }
+        if live_rs.is_empty() {
+            if let Some(ref ob) = self.order_buffer {
+                drop(ob.guard(row_range));
+            }
+            return Ok(());
+        }
+
+        // Update `ConjunctSatisfaction` (`All` or `Partial(RowSet)`) per conjunct!
+        for (c_idx, sat_mask_opt) in resolved.satisfied_per_conjunct.iter().enumerate() {
+            if satisfaction
+                .get(c_idx)
+                .is_some_and(ConjunctSatisfaction::is_all)
+            {
+                continue;
+            }
+            let Some(sat_mask) = sat_mask_opt else {
+                continue;
+            };
+            let live_zone_count = zone_live.iter().filter(|&&b| b).count();
+            let mut sat_ranges = Vec::new();
+            let mut sat_live_count = 0usize;
+            for (z, &is_live) in zone_live.iter().enumerate() {
+                if is_live && z < sat_mask.len() && sat_mask.value(z) {
+                    sat_live_count += 1;
+                    if let Some(r) = bounds.range(z) {
+                        sat_ranges.push(r);
+                    }
+                }
+            }
+            if live_zone_count > 0 && sat_live_count == live_zone_count {
+                satisfaction[c_idx] = ConjunctSatisfaction::All;
+            } else if !sat_ranges.is_empty() {
+                let sat_rs = RowSet::from_ranges(sat_ranges);
+                satisfaction[c_idx].merge_satisfied(&sat_rs, &live_rs);
+            }
+        }
+
+        // 3. Zero-I/O aggregate summaries on per-zone satisfied zones when no dynamic filter is active.
+        if self.blueprint.is_aggregate()
+            && !self.has_active_dynamic_cols()
+            && resolved
+                .index_per_conjunct
+                .iter()
+                .all(|ev| matches!(ev, IndexEvidence::Unknown))
+        {
+            let zone_satisfied: Vec<bool> = (0..nzones)
+                .map(|z| {
+                    zone_live[z]
+                        && crate::scan::ScanAggState::can_pushdown(
+                            !self.has_unsatisfied_conjuncts(&satisfaction)
+                                || (0..self.blueprint.conjuncts.len()).all(|c_idx| {
+                                    satisfaction
+                                        .get(c_idx)
+                                        .is_some_and(ConjunctSatisfaction::is_all)
+                                        || resolved
+                                            .satisfied_per_conjunct
+                                            .get(c_idx)
+                                            .and_then(Option::as_ref)
+                                            .is_some_and(|m| z < m.len() && m.value(z))
+                                }),
+                        )
+                })
+                .collect();
+
+            if zone_satisfied.iter().any(|&b| b) {
+                let live_mask = ZoneMask {
+                    live: zone_satisfied.clone(),
+                };
+                let mut io_cx =
+                    IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
+                let waker = Waker::noop();
+                let mut cx = Context::from_waker(waker);
+
+                let reqs = self.blueprint.aggregates().to_vec();
+                let mut per_agg_partials: Vec<Option<Vec<Option<Scalar>>>> =
+                    Vec::with_capacity(reqs.len());
+                for req in &reqs {
+                    let mut fut = evidence.eval_aggregate(req, &live_mask, &mut io_cx);
+                    let partials = match fut.as_mut().poll(&mut cx) {
+                        Poll::Ready(Ok(s)) if s.len() == nzones => Some(s),
+                        Poll::Ready(Err(e)) => return Err(e),
+                        _ => None,
+                    };
+                    per_agg_partials.push(partials);
+                }
+
+                let mut fallback_rows = RowSet::empty();
+                for z in 0..nzones {
+                    if !zone_live[z] {
+                        continue;
+                    }
+                    let all_ok = zone_satisfied[z]
+                        && per_agg_partials.iter().all(|opt| {
+                            opt.as_ref()
+                                .and_then(|v| v.get(z))
+                                .and_then(Option::as_ref)
+                                .is_some()
+                        });
+                    if all_ok {
+                        for (idx, opt) in per_agg_partials.iter().enumerate() {
+                            if let Some(partial) =
+                                opt.as_ref().and_then(|v| v.get(z)).and_then(Option::as_ref)
+                            {
+                                self.agg_state.fold_partial(idx, partial)?;
+                            }
+                        }
+                    } else if let Some(r) = bounds.range(z) {
+                        fallback_rows = fallback_rows.union(&RowSet::from_range(r));
+                    }
+                }
+
+                if fallback_rows.is_empty() {
+                    if let Some(ref ob) = self.order_buffer {
+                        drop(ob.guard(row_range));
+                    }
+                    return Ok(());
+                }
+                self.push_sliced_leases(row_range, &data, fallback_rows, &satisfaction);
+                return Ok(());
+            }
+        }
+
+        // 4. Push sliced `Lease`s whenever rows were narrowed OR any conjunct is partially satisfied!
+        let has_partial_sat = satisfaction
+            .iter()
+            .any(|s| matches!(s, ConjunctSatisfaction::Partial(_)));
+        if live_rs.len() < total_rows || has_partial_sat {
+            self.push_sliced_leases(row_range, &data, live_rs, &satisfaction);
+            return Ok(());
+        }
+
+        self.frontier.push_scout_with_satisfaction(
+            Scout {
+                row_range,
+                plan: data,
+            },
+            satisfaction,
+        );
         Ok(())
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn try_eval_evidence_sync(
+        &mut self,
+        evidence: &dyn EvidenceSource,
+        data: &Plan,
+        bounds: &ZoneBounds,
+        row_range: Range<u64>,
+        live_rows: &RowSet,
+        satisfaction: &[ConjunctSatisfaction],
+        only_conjunct: Option<usize>,
+    ) -> Option<VortexResult<ResolvedEvidence>> {
+        let nzones = bounds.len();
+        let n_conj = self.blueprint.conjuncts.len();
+        let mut falsified_zones = vec![false; nzones];
+        let mut satisfied_per_conjunct = vec![None; n_conj];
+        let mut index_per_conjunct = vec![IndexEvidence::Unknown; n_conj];
+
+        let waker = Waker::noop();
+        let mut task_cx = Context::from_waker(waker);
+
+        for c_idx in 0..n_conj {
+            if only_conjunct.is_some_and(|only| only != c_idx) {
+                continue;
+            }
+            if satisfaction
+                .get(c_idx)
+                .is_some_and(ConjunctSatisfaction::is_all)
+            {
+                continue;
+            }
+            let conj = &self.blueprint.conjuncts[c_idx];
+            let (eval_expr, falsify_opt, satisfy_opt) = if only_conjunct.is_some() {
+                let Some((_, ref col_expr)) = conj.single_col_expr else {
+                    continue;
+                };
+                (
+                    col_expr,
+                    conj.single_col_falsify.as_ref(),
+                    conj.single_col_satisfy.as_ref(),
+                )
+            } else {
+                (
+                    &conj.eval,
+                    conj.falsify_proof.as_ref(),
+                    conj.satisfy_proof.as_ref(),
+                )
+            };
+
+            if let Some(proof) = falsify_opt {
+                let mut io_cx =
+                    IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
+                match EvidenceEvaluator::eval_proof_now(
+                    proof,
+                    evidence,
+                    bounds,
+                    &mut io_cx,
+                    &mut self.exec_ctx,
+                ) {
+                    Some(Ok(mask)) => {
+                        for (z, f_slot) in falsified_zones
+                            .iter_mut()
+                            .enumerate()
+                            .take(nzones.min(mask.len()))
+                        {
+                            if mask.value(z) {
+                                *f_slot = true;
+                            }
+                        }
+                        if falsified_zones.iter().all(|&b| b) {
+                            return Some(Ok(ResolvedEvidence {
+                                falsified_zones,
+                                satisfied_per_conjunct,
+                                index_per_conjunct,
+                            }));
+                        }
+                    }
+                    Some(Err(e)) => return Some(Err(e)),
+                    None => return None,
+                }
+            }
+
+            if let Some(proof) = satisfy_opt {
+                let mut io_cx =
+                    IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
+                match EvidenceEvaluator::eval_proof_now(
+                    proof,
+                    evidence,
+                    bounds,
+                    &mut io_cx,
+                    &mut self.exec_ctx,
+                ) {
+                    Some(Ok(mask)) => satisfied_per_conjunct[c_idx] = Some(mask),
+                    Some(Err(e)) => return Some(Err(e)),
+                    None => return None,
+                }
+            }
+
+            if self.passes_eval_index_roi_gate(evidence, data, live_rows, &conj.filter_cols) {
+                let mut io_cx =
+                    IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
+                let mut fut = evidence.eval_index(eval_expr, row_range.clone(), &mut io_cx);
+                match fut.as_mut().poll(&mut task_cx) {
+                    Poll::Ready(Ok(ev)) => index_per_conjunct[c_idx] = ev,
+                    Poll::Ready(Err(e)) => return Some(Err(e)),
+                    Poll::Pending => return None,
+                }
+            }
+        }
+
+        Some(Ok(ResolvedEvidence {
+            falsified_zones,
+            satisfied_per_conjunct,
+            index_per_conjunct,
+        }))
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn spawn_evidence_task(
+        &self,
+        evidence: Arc<dyn EvidenceSource>,
+        data: &Plan,
+        bounds: &ZoneBounds,
+        row_range: Range<u64>,
+        live_rows: &RowSet,
+        satisfaction: &[ConjunctSatisfaction],
+        only_conjunct: Option<usize>,
+    ) -> PinnedNodeFuture<dyn EvidenceSource, EvidenceTaskArgs, VortexResult<ResolvedEvidence>>
+    {
+        let mut conj_specs = Vec::with_capacity(self.blueprint.conjuncts.len());
+        for (c_idx, conj) in self.blueprint.conjuncts.iter().enumerate() {
+            let skip = only_conjunct.is_some_and(|only| only != c_idx)
+                || satisfaction
+                    .get(c_idx)
+                    .is_some_and(ConjunctSatisfaction::is_all);
+            let run_idx = !skip
+                && self.passes_eval_index_roi_gate(
+                    evidence.as_ref(),
+                    data,
+                    live_rows,
+                    &conj.filter_cols,
+                );
+            if only_conjunct.is_some() {
+                if !skip && let Some((_, ref col_expr)) = conj.single_col_expr {
+                    conj_specs.push((
+                        col_expr.clone(),
+                        conj.single_col_falsify.clone(),
+                        conj.single_col_satisfy.clone(),
+                        skip,
+                        run_idx,
+                    ));
+                } else {
+                    conj_specs.push((conj.eval.clone(), None, None, true, false));
+                }
+            } else {
+                conj_specs.push((
+                    conj.eval.clone(),
+                    conj.falsify_proof.clone(),
+                    conj.satisfy_proof.clone(),
+                    skip,
+                    run_idx,
+                ));
+            }
+        }
+
+        let args = EvidenceTaskArgs {
+            bounds: bounds.clone(),
+            row_range,
+            conjuncts: conj_specs,
+            session: self.session.clone(),
+        };
+
+        PinnedNodeFuture::new(evidence, args, &self.scheduler, |src, a, io_cx| {
+            Box::pin(async move {
+                let nzones = a.bounds.len();
+                let n_conj = a.conjuncts.len();
+                let mut falsified_zones = vec![false; nzones];
+                let mut satisfied_per_conjunct = vec![None; n_conj];
+                let mut index_per_conjunct = vec![IndexEvidence::Unknown; n_conj];
+                let mut exec_ctx = ExecutionCtx::new(a.session.clone());
+
+                for (c_idx, (eval_expr, falsify_opt, satisfy_opt, skip, run_idx)) in
+                    a.conjuncts.iter().enumerate()
+                {
+                    if *skip {
+                        continue;
+                    }
+                    if let Some(proof) = falsify_opt {
+                        let mask = EvidenceEvaluator::eval_proof(
+                            proof,
+                            src,
+                            &a.bounds,
+                            io_cx,
+                            &mut exec_ctx,
+                        )
+                        .await?;
+                        for (z, f_slot) in falsified_zones
+                            .iter_mut()
+                            .enumerate()
+                            .take(nzones.min(mask.len()))
+                        {
+                            if mask.value(z) {
+                                *f_slot = true;
+                            }
+                        }
+                        if falsified_zones.iter().all(|&b| b) {
+                            return Ok(ResolvedEvidence {
+                                falsified_zones,
+                                satisfied_per_conjunct,
+                                index_per_conjunct,
+                            });
+                        }
+                    }
+                    if let Some(proof) = satisfy_opt {
+                        let mask = EvidenceEvaluator::eval_proof(
+                            proof,
+                            src,
+                            &a.bounds,
+                            io_cx,
+                            &mut exec_ctx,
+                        )
+                        .await?;
+                        satisfied_per_conjunct[c_idx] = Some(mask);
+                    }
+                    if *run_idx {
+                        index_per_conjunct[c_idx] = src
+                            .eval_index(eval_expr, a.row_range.clone(), io_cx)
+                            .await?;
+                    }
+                }
+
+                Ok(ResolvedEvidence {
+                    falsified_zones,
+                    satisfied_per_conjunct,
+                    index_per_conjunct,
+                })
+            })
+        })
+    }
+
+    fn poll_pending_evidence(
+        &mut self,
+        mut pending: PendingEvidence,
+        dt: u64,
+    ) -> VortexResult<Progress> {
+        self.stats.io_blocked_ns = self.stats.io_blocked_ns.saturating_add(dt);
+        let waiter = self.wake_queue.waiter();
+        let waker = Waker::from(Arc::clone(&self.wake_bridge));
+        let mut cx = Context::from_waker(&waker);
+
+        match &mut pending {
+            PendingEvidence::Scout { task, .. } | PendingEvidence::Column { task, .. } => {
+                match task.poll(&mut cx) {
+                    Poll::Pending => {
+                        if waiter.has_advanced() {
+                            self.pending_evidence = Some(pending);
+                            self.stats.yields += 1;
+                            return Ok(Progress::Yield);
+                        }
+                        self.pending_evidence = Some(pending);
+                        Ok(Progress::Blocked(waiter))
+                    }
+                    Poll::Ready(Err(e)) => {
+                        if matches!(pending, PendingEvidence::Scout { .. }) {
+                            self.frontier.finish_scout();
+                        }
+                        Err(e)
+                    }
+                    Poll::Ready(Ok(resolved)) => match pending {
+                        PendingEvidence::Scout {
+                            row_range,
+                            data,
+                            evidence,
+                            satisfaction,
+                            bounds,
+                            ..
+                        } => {
+                            let res = self.finish_scout_indexed(
+                                row_range,
+                                data,
+                                evidence,
+                                satisfaction,
+                                &bounds,
+                                resolved,
+                            );
+                            self.frontier.finish_scout();
+                            res?;
+                            self.stats.yields += 1;
+                            Ok(Progress::Yield)
+                        }
+                        PendingEvidence::Column {
+                            lease,
+                            mut satisfaction,
+                            order,
+                            step,
+                            mut active_rows,
+                            carried_bufs,
+                            bounds,
+                            ..
+                        } => {
+                            let c_idx = order[step];
+                            if !self.apply_column_evidence(
+                                c_idx,
+                                &bounds,
+                                resolved,
+                                &mut active_rows,
+                                &mut satisfaction,
+                            ) {
+                                let _ = self.span_guard.take();
+                                self.stats.yields += 1;
+                                return Ok(Progress::Yield);
+                            }
+                            self.advance_filter_step(
+                                lease,
+                                satisfaction,
+                                order,
+                                step,
+                                active_rows,
+                                &carried_bufs,
+                            )
+                        }
+                    },
+                }
+            }
+        }
+    }
+
+    /// Two-factor Tier-1 `eval_index` ROI gate (`#536` / `#537` / `#538`):
+    /// - `EvidenceCost::InMemory`: always eligible.
+    /// - `EvidenceCost::IoIndex { estimated_bytes }`: eligible iff
+    ///   `(estimated_bytes / est_leaf_bytes) <= 0.20` AND (when high-TTFB object-store coalescing
+    ///   is active on the object) `est_leaf_bytes >= 1 MiB`.
+    fn passes_eval_index_roi_gate(
+        &self,
+        evidence: &dyn EvidenceSource,
+        data: &Plan,
+        live_rows: &RowSet,
+        filter_cols: &ColMask,
+    ) -> bool {
+        match evidence.evidence_cost() {
+            EvidenceCost::InMemory => true,
+            EvidenceCost::IoIndex { estimated_bytes } => {
+                let est_leaf_bytes = self.estimate_leaf_bytes(data, live_rows, filter_cols);
+                if est_leaf_bytes == 0 {
+                    return false;
+                }
+                if (estimated_bytes as f64) > (est_leaf_bytes as f64) * IO_INDEX_MAX_COST_RATIO {
+                    return false;
+                }
+                let is_object_store = WindowedPlan::discover_single_object(data)
+                    .and_then(|oid| self.scheduler.registration(oid))
+                    .and_then(|spec| spec.coalesce)
+                    .is_some_and(|cfg| cfg.distance >= 512 * 1024);
+                !is_object_store || est_leaf_bytes >= OBJECT_STORE_MIN_LEAF_BYTES_FOR_IO_INDEX
+            }
+        }
+    }
+
+    fn estimate_leaf_bytes(&self, data: &Plan, live_rows: &RowSet, filter_cols: &ColMask) -> u64 {
+        let mut reqs = Vec::new();
+        if self
+            .collect_reads_masked(data, live_rows, filter_cols, &mut reqs)
+            .is_ok()
+            && !reqs.is_empty()
+        {
+            let mut seen = FxHashSet::default();
+            let mut total = 0_u64;
+            for r in reqs {
+                if seen.insert(r.target) {
+                    let len = match r.target.read {
+                        ByteRead::Range { len, .. } | ByteRead::Suffix { len } => u64::from(len),
+                    };
+                    total = total.saturating_add(len);
+                }
+            }
+            if total > 0 {
+                return total;
+            }
+        }
+        let elem_bytes = match Self::plan_dtype(data) {
+            Some(DType::Struct(sf, _)) => {
+                let masks = filter_cols.to_field_masks(data.dtype());
+                let indices = FieldMaskOps::resolve_struct_indices(data.dtype(), &masks);
+                indices
+                    .into_iter()
+                    .filter_map(|idx| sf.field_by_index(idx))
+                    .map(|dt| Self::dtype_elem_bytes(&dt))
+                    .sum::<u64>()
+                    .max(1)
+            }
+            Some(dt) => Self::dtype_elem_bytes(dt),
+            None => 4,
+        };
+        live_rows.len().saturating_mul(elem_bytes)
+    }
+
+    fn dtype_elem_bytes(dt: &DType) -> u64 {
+        match dt {
+            DType::Bool(_) => 1,
+            DType::Primitive(pt, _) => u64::try_from(pt.byte_width()).unwrap_or(8),
+            DType::Utf8(_) | DType::Binary(_) => 16,
+            DType::Decimal(d, _) => {
+                if d.precision() <= 18 {
+                    8
+                } else {
+                    16
+                }
+            }
+            DType::FixedSizeBinary(sz, _) => u64::from(*sz),
+            _ => 8,
+        }
+    }
+
+    fn apply_column_evidence(
+        &mut self,
+        c_idx: usize,
+        bounds: &ZoneBounds,
+        resolved: ResolvedEvidence,
+        active_rows: &mut RowSet,
+        satisfaction: &mut SatisfactionVec,
+    ) -> bool {
+        let nzones = bounds.len();
+        let mut falsified_ranges = Vec::new();
+        let prev_pruned = self.stats.zones_pruned_static;
+        for (z, &falsified) in resolved.falsified_zones.iter().enumerate().take(nzones) {
+            if falsified
+                && let Some(r) = bounds.range(z)
+                && !active_rows
+                    .intersect(&RowSet::from_range(r.clone()))
+                    .is_empty()
+            {
+                falsified_ranges.push(r);
+                self.stats.zones_pruned_static += 1;
+            }
+        }
+        if self.stats.zones_pruned_static > prev_pruned {
+            self.flush_telemetry();
+        }
+        if !falsified_ranges.is_empty() {
+            *active_rows = active_rows.difference(&RowSet::from_ranges(falsified_ranges));
+            if active_rows.is_empty() {
+                return false;
+            }
+        }
+
+        if let Some(idx_ev) = resolved.index_per_conjunct.get(c_idx) {
+            match idx_ev {
+                IndexEvidence::Unknown => {}
+                IndexEvidence::Candidates(cand) => {
+                    *active_rows = active_rows.intersect(cand);
+                    if active_rows.is_empty() {
+                        return false;
+                    }
+                }
+                IndexEvidence::Exact(exact) => {
+                    *active_rows = active_rows.intersect(exact);
+                    if active_rows.is_empty() {
+                        return false;
+                    }
+                    if let Some(slot) = satisfaction.get_mut(c_idx) {
+                        *slot = ConjunctSatisfaction::All;
+                    }
+                    return true;
+                }
+            }
+        }
+
+        if let Some(Some(sat_mask)) = resolved.satisfied_per_conjunct.get(c_idx) {
+            let mut sat_ranges = Vec::new();
+            for z in 0..nzones.min(sat_mask.len()) {
+                if sat_mask.value(z)
+                    && let Some(r) = bounds.range(z)
+                {
+                    sat_ranges.push(r);
+                }
+            }
+            if !sat_ranges.is_empty()
+                && let Some(slot) = satisfaction.get_mut(c_idx)
+            {
+                slot.merge_satisfied(&RowSet::from_ranges(sat_ranges), active_rows);
+            }
+        }
+        true
     }
 
     fn peel_dict_plan(plan: &Plan) -> Option<(&Arc<Plan>, &Arc<Plan>)> {
         match plan {
             Plan::Dict { codes, values, .. } => Some((codes, values)),
-            Plan::Zoned { data, .. } => Self::peel_dict_plan(data),
+            Plan::Indexed { data, .. } => Self::peel_dict_plan(data),
             _ => None,
         }
     }
@@ -910,11 +1674,36 @@ impl Worker {
         RowSet::from_indices(narrowed)
     }
 
+    /// Builds a positional `Mask` of length `superset.len()` marking every ordinal in `subset`
+    /// (`subset` MUST be a subset of `superset`).
+    fn subset_positional_mask(superset: &RowSet, subset: &RowSet) -> Mask {
+        let total = usize::try_from(superset.len()).unwrap_or(0);
+        if subset.is_empty() || total == 0 {
+            return Mask::new_false(total);
+        }
+        if subset.len() == superset.len() {
+            return Mask::new_true(total);
+        }
+        let sub_runs = subset.to_runs_vec();
+        let mut sub_idx = 0usize;
+        let mut bits = BitBufferMut::with_capacity(total);
+        for run in superset.to_runs_vec() {
+            for ord in run {
+                while sub_idx < sub_runs.len() && sub_runs[sub_idx].end <= ord {
+                    sub_idx += 1;
+                }
+                let hit = sub_idx < sub_runs.len() && sub_runs[sub_idx].start <= ord;
+                bits.append(hit);
+            }
+        }
+        Mask::from_buffer(bits.freeze())
+    }
+
     #[expect(clippy::too_many_arguments)]
     fn apply_dict_codes_filter(
         &mut self,
         bp: &Blueprint,
-        satisfied_mask: u64,
+        satisfaction: &[ConjunctSatisfaction],
         c_idx: usize,
         order: &[usize],
         step: usize,
@@ -924,6 +1713,7 @@ impl Worker {
         values_arr: ArrayRef,
         val_mask: &Mask,
         bufs: &ReadBuffers,
+        root_dtype: Option<&DType>,
     ) -> VortexResult<bool> {
         let codes_arr = self.decode_column_plan(codes_plan, active_rows, bufs)?;
         let len = codes_arr.len();
@@ -934,19 +1724,21 @@ impl Worker {
             .execute::<BoolArray>(&mut self.exec_ctx)?
             .to_mask_fill_null_false(&mut self.exec_ctx)?;
         let surv = mask.true_count();
-        let sel_ppm = if len > 0 {
-            u64::try_from(surv * 1_000_000 / len).unwrap_or(1_000_000)
-        } else {
-            0
-        };
+        let sel_ppm = (surv * 1_000_000)
+            .checked_div(len)
+            .map_or(0, |v| u64::try_from(v).unwrap_or(1_000_000));
         self.ewma.record(c_idx, 0, 1_000, sel_ppm);
         if surv == 0 {
             return Ok(false);
         }
         let decode_cols = bp.masks.decode_cols(bp.is_aggregate());
-        let still_needed = decode_cols.contains(target_col)
+        let in_decode = match root_dtype {
+            Some(dt) => decode_cols.contains_in_dtype(target_col, dt),
+            None => decode_cols.contains(target_col),
+        };
+        let still_needed = in_decode
             || order[step + 1..].iter().any(|&next_c| {
-                (next_c >= 64 || (satisfied_mask & (1_u64 << next_c)) == 0)
+                satisfaction.get(next_c).is_none_or(|s| !s.is_all())
                     && bp.conjuncts[next_c].filter_cols.contains(target_col)
             });
         let target_slot = bp.slot_for_field_id(target_col);
@@ -971,11 +1763,11 @@ impl Worker {
         row_range: Range<u64>,
         plan: &Arc<Plan>,
         live_rows: RowSet,
-        satisfied_mask: u64,
+        satisfaction: &[ConjunctSatisfaction],
     ) {
         if let Plan::Concat { children, .. } = plan.as_ref() {
             let mut offset = 0_u64;
-            let mut sub_leases: Vec<(Range<u64>, Arc<Plan>, RowSet)> =
+            let mut sub_leases: Vec<(Range<u64>, Arc<Plan>, RowSet, SatisfactionVec)> =
                 Vec::with_capacity(children.len());
             for child in children {
                 let child_len = child.row_count();
@@ -991,217 +1783,637 @@ impl Worker {
                     }
                 } else {
                     let shifted = Self::shift_rows_left(&local_rows, offset);
-                    sub_leases.push((global_range, Arc::clone(child), shifted));
+                    let sub_sat: SatisfactionVec = satisfaction
+                        .iter()
+                        .map(|s| s.slice_to_window(offset, end, &shifted))
+                        .collect();
+                    sub_leases.push((global_range, Arc::clone(child), shifted, sub_sat));
                 }
                 offset = end;
             }
-            for (sub_range, sub_plan, sub_rows) in sub_leases.into_iter().rev() {
-                self.push_sliced_leases(sub_range, &sub_plan, sub_rows, satisfied_mask);
+            for (sub_range, sub_plan, sub_rows, sub_sat) in sub_leases.into_iter().rev() {
+                self.push_sliced_leases(sub_range, &sub_plan, sub_rows, &sub_sat);
             }
             return;
         }
-        self.frontier.push_lease_with_satisfied(
+        self.frontier.push_lease_with_satisfaction(
             Lease {
                 row_range,
                 live_rows,
                 plan: Arc::clone(plan),
             },
-            satisfied_mask,
+            satisfaction.iter().cloned().collect(),
         );
     }
 
-    fn eval_zone_falsify(
-        zones: &dyn crate::plan::ZoneSource,
-        zone_idx: usize,
-        conjunct: &crate::compile::CompiledConjunct,
-    ) -> bool {
-        let Some(ids) = conjunct.filter_cols.indices() else {
-            return false;
-        };
-        let mut map: FxHashMap<FieldId, std::borrow::Cow<'_, crate::compile::ZoneStats>> =
-            FxHashMap::default();
-        for &col in ids {
-            if let Some(st) = zones.zone_stats(zone_idx, col) {
-                map.insert(col, st);
-            }
-        }
-        conjunct
-            .falsify
-            .eval(&|col| map.get(&col).map(AsRef::as_ref))
+    fn spawn_delete_task(
+        &self,
+        deletes: Arc<dyn DeleteSource>,
+        surviving: RowSet,
+    ) -> PinnedNodeFuture<dyn DeleteSource, RowSet, VortexResult<RowSet>> {
+        PinnedNodeFuture::new(deletes, surviving, &self.scheduler, |src, rows, io_cx| {
+            src.fetch_deleted(rows, io_cx)
+        })
     }
 
-    fn eval_zone_satisfy(
-        zones: &dyn crate::plan::ZoneSource,
-        zone_idx: usize,
-        conjunct: &crate::compile::CompiledConjunct,
-    ) -> bool {
-        let Some(ids) = conjunct.filter_cols.indices() else {
-            return false;
-        };
-        let mut map: FxHashMap<FieldId, std::borrow::Cow<'_, crate::compile::ZoneStats>> =
-            FxHashMap::default();
-        for &col in ids {
-            if let Some(st) = zones.zone_stats(zone_idx, col) {
-                map.insert(col, st);
-            }
-        }
-        conjunct
-            .satisfy
-            .eval(&|col| map.get(&col).map(AsRef::as_ref))
+    fn spawn_lazy_task(
+        &self,
+        lazy: Arc<dyn LazyNode>,
+        masks: Vec<FieldMask>,
+    ) -> PinnedNodeFuture<dyn LazyNode, Vec<FieldMask>, VortexResult<Arc<Plan>>> {
+        PinnedNodeFuture::new(lazy, masks, &self.scheduler, |node, m, io_cx| {
+            node.expand(m, io_cx)
+        })
     }
 
-    /// Unwraps any nested `Plan::Deleted` or `Plan::Zoned` wrappers on a `Lease`,
-    /// refining `lease.live_rows` and updating `satisfied_mask`. Returns `false` if empty.
-    fn peel_lease_wrappers(&mut self, lease: &mut Lease, satisfied_mask: &mut u64) -> bool {
+    fn spawn_nested_task(
+        &self,
+        nested: Arc<dyn NestedNode>,
+        rows: RowSet,
+        masks: Vec<FieldMask>,
+    ) -> PinnedNodeFuture<dyn NestedNode, (RowSet, Vec<FieldMask>), VortexResult<ArrayRef>> {
+        PinnedNodeFuture::new(
+            nested,
+            (rows, masks),
+            &self.scheduler,
+            |node, (r, m), io_cx| node.execute(r, m, io_cx),
+        )
+    }
+
+    fn poll_pending_node(&mut self, mut pending: PendingNode, dt: u64) -> VortexResult<Progress> {
+        self.stats.io_blocked_ns = self.stats.io_blocked_ns.saturating_add(dt);
         loop {
-            let cur_plan = Arc::clone(&lease.plan);
-            match cur_plan.as_ref() {
-                Plan::Deleted { data, deletes } => {
-                    if let Some(init) = deletes.initial_mask() {
-                        lease.live_rows = lease.live_rows.difference(init);
-                    } else {
-                        let mut io_cx =
-                            IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
-                        let waker = Waker::noop();
-                        let mut cx = Context::from_waker(waker);
-                        let mut fut = deletes.fetch_deleted(&lease.live_rows, &mut io_cx);
-                        if let Poll::Ready(Ok(deleted)) = fut.as_mut().poll(&mut cx) {
-                            lease.live_rows = lease.live_rows.difference(&deleted);
+            let waiter = self.wake_queue.waiter();
+            let waker = Waker::from(Arc::clone(&self.wake_bridge));
+            let mut cx = Context::from_waker(&waker);
+
+            match &mut pending {
+                PendingNode::ScoutDelete { task, .. } => match task.poll(&mut cx) {
+                    Poll::Pending => {
+                        if waiter.has_advanced() {
+                            self.pending_node = Some(pending);
+                            self.stats.yields += 1;
+                            return Ok(Progress::Yield);
                         }
-                    }
-                    if lease.live_rows.is_empty() {
-                        return false;
-                    }
-                    lease.plan = Arc::clone(data);
-                }
-                Plan::Zoned { data, zones } => {
-                    let bounds = zones.zone_bounds();
-                    let nzones = bounds.len();
-                    if nzones == 0 {
-                        lease.plan = Arc::clone(data);
-                        continue;
-                    }
-                    let mut zone_live: Vec<bool> = (0..nzones)
-                        .map(|z| {
-                            bounds.range(z).is_some_and(|r| {
-                                !lease.live_rows.intersect(&RowSet::from_range(r)).is_empty()
-                            })
-                        })
-                        .collect();
-                    let prev_pruned = self.stats.zones_pruned_static;
-                    let mut pruned_any = false;
-                    for (c_idx, c) in self.blueprint.conjuncts.iter().enumerate() {
-                        if c_idx < 64 && (*satisfied_mask & (1_u64 << c_idx)) != 0 {
-                            continue;
-                        }
-                        for (z, is_live) in zone_live.iter_mut().enumerate() {
-                            if *is_live && Self::eval_zone_falsify(zones.as_ref(), z, c) {
-                                *is_live = false;
-                                pruned_any = true;
-                                self.stats.zones_pruned_static += 1;
-                            }
-                        }
-                    }
-                    if self.stats.zones_pruned_static > prev_pruned {
-                        self.flush_telemetry();
-                    }
-                    if zone_live.iter().all(|&b| !b) {
-                        return false;
-                    }
-                    for (c_idx, c) in self.blueprint.conjuncts.iter().enumerate() {
-                        if c_idx >= 64 || (*satisfied_mask & (1_u64 << c_idx)) != 0 {
-                            continue;
-                        }
-                        if (0..nzones)
-                            .filter(|&z| zone_live[z])
-                            .all(|z| Self::eval_zone_satisfy(zones.as_ref(), z, c))
+                        if task.flushed_fetches() == 0
+                            && !self.scheduler.has_pending_io()
+                            && !waiter.has_advanced()
                         {
-                            *satisfied_mask |= 1_u64 << c_idx;
+                            self.frontier.finish_scout();
+                            vortex_error::vortex_bail!(
+                                "DeleteSource::fetch_deleted returned Poll::Pending with zero I/O submitted or in flight"
+                            );
                         }
+                        self.pending_node = Some(pending);
+                        return Ok(Progress::Blocked(waiter));
                     }
-                    if pruned_any {
-                        let surviving: Vec<_> = (0..nzones)
-                            .filter(|&z| zone_live[z])
-                            .filter_map(|z| bounds.range(z))
-                            .collect();
-                        lease.live_rows =
-                            lease.live_rows.intersect(&RowSet::from_ranges(surviving));
+                    Poll::Ready(Err(e)) => {
+                        self.frontier.finish_scout();
+                        return Err(e);
+                    }
+                    Poll::Ready(Ok(deleted)) => {
+                        let PendingNode::ScoutDelete {
+                            row_range,
+                            data,
+                            satisfaction,
+                            live_rows,
+                            ..
+                        } = pending
+                        else {
+                            vortex_error::vortex_bail!("PendingNode variant mismatch");
+                        };
+                        let surviving = live_rows.difference(&deleted);
+                        if surviving.is_empty() {
+                            if let Some(ref ob) = self.order_buffer {
+                                drop(ob.guard(row_range));
+                            }
+                            self.frontier.finish_scout();
+                            self.stats.yields += 1;
+                            return Ok(Progress::Yield);
+                        }
+                        self.frontier.push_lease_with_satisfaction(
+                            Lease {
+                                row_range,
+                                live_rows: surviving,
+                                plan: data,
+                            },
+                            satisfaction,
+                        );
+                        self.frontier.finish_scout();
+                        self.stats.yields += 1;
+                        return Ok(Progress::Yield);
+                    }
+                },
+                PendingNode::ScoutLazy { task, .. } => match task.poll(&mut cx) {
+                    Poll::Pending => {
+                        if waiter.has_advanced() {
+                            self.pending_node = Some(pending);
+                            self.stats.yields += 1;
+                            return Ok(Progress::Yield);
+                        }
+                        if task.flushed_fetches() == 0
+                            && !self.scheduler.has_pending_io()
+                            && !waiter.has_advanced()
+                        {
+                            self.frontier.finish_scout();
+                            vortex_error::vortex_bail!(
+                                "LazyNode::expand returned Poll::Pending with zero I/O submitted or in flight"
+                            );
+                        }
+                        self.pending_node = Some(pending);
+                        return Ok(Progress::Blocked(waiter));
+                    }
+                    Poll::Ready(Err(e)) => {
+                        self.frontier.finish_scout();
+                        return Err(e);
+                    }
+                    Poll::Ready(Ok(expanded)) => {
+                        let PendingNode::ScoutLazy {
+                            row_range,
+                            satisfaction,
+                            ..
+                        } = pending
+                        else {
+                            vortex_error::vortex_bail!("PendingNode variant mismatch");
+                        };
+                        self.frontier.push_scout_with_satisfaction(
+                            Scout {
+                                row_range,
+                                plan: expanded,
+                            },
+                            satisfaction,
+                        );
+                        self.frontier.finish_scout();
+                        self.stats.yields += 1;
+                        return Ok(Progress::Yield);
+                    }
+                },
+                PendingNode::LeaseDelete { task, .. } => match task.poll(&mut cx) {
+                    Poll::Pending => {
+                        if waiter.has_advanced() {
+                            self.pending_node = Some(pending);
+                            self.stats.yields += 1;
+                            return Ok(Progress::Yield);
+                        }
+                        if task.flushed_fetches() == 0
+                            && !self.scheduler.has_pending_io()
+                            && !waiter.has_advanced()
+                        {
+                            let _ = self.span_guard.take();
+                            vortex_error::vortex_bail!(
+                                "DeleteSource::fetch_deleted returned Poll::Pending with zero I/O submitted or in flight"
+                            );
+                        }
+                        self.pending_node = Some(pending);
+                        return Ok(Progress::Blocked(waiter));
+                    }
+                    Poll::Ready(Err(e)) => {
+                        let _ = self.span_guard.take();
+                        return Err(e);
+                    }
+                    Poll::Ready(Ok(deleted)) => {
+                        let PendingNode::LeaseDelete {
+                            mut lease,
+                            data,
+                            satisfaction,
+                            ..
+                        } = pending
+                        else {
+                            vortex_error::vortex_bail!("PendingNode variant mismatch");
+                        };
+                        lease.live_rows = lease.live_rows.difference(&deleted);
                         if lease.live_rows.is_empty() {
-                            return false;
+                            if let Some(guard) = self.span_guard.take() {
+                                drop(guard);
+                            } else if let Some(ref ob) = self.order_buffer {
+                                drop(ob.guard(lease.row_range));
+                            }
+                            self.stats.yields += 1;
+                            return Ok(Progress::Yield);
                         }
+                        lease.plan = data;
+                        return self.start_lease(lease, satisfaction);
                     }
-                    lease.plan = Arc::clone(data);
-                }
-                _ => return true,
+                },
+                PendingNode::LeaseLazy { task, .. } => match task.poll(&mut cx) {
+                    Poll::Pending => {
+                        if waiter.has_advanced() {
+                            self.pending_node = Some(pending);
+                            self.stats.yields += 1;
+                            return Ok(Progress::Yield);
+                        }
+                        if task.flushed_fetches() == 0
+                            && !self.scheduler.has_pending_io()
+                            && !waiter.has_advanced()
+                        {
+                            let _ = self.span_guard.take();
+                            vortex_error::vortex_bail!(
+                                "LazyNode::expand returned Poll::Pending with zero I/O submitted or in flight"
+                            );
+                        }
+                        self.pending_node = Some(pending);
+                        return Ok(Progress::Blocked(waiter));
+                    }
+                    Poll::Ready(Err(e)) => {
+                        let _ = self.span_guard.take();
+                        return Err(e);
+                    }
+                    Poll::Ready(Ok(expanded)) => {
+                        let PendingNode::LeaseLazy {
+                            mut lease,
+                            satisfaction,
+                            ..
+                        } = pending
+                        else {
+                            vortex_error::vortex_bail!("PendingNode variant mismatch");
+                        };
+                        lease.plan = expanded;
+                        return self.start_lease(lease, satisfaction);
+                    }
+                },
+                PendingNode::LeaseNested { task, .. } => match task.poll(&mut cx) {
+                    Poll::Pending => {
+                        if waiter.has_advanced() {
+                            self.pending_node = Some(pending);
+                            self.stats.yields += 1;
+                            return Ok(Progress::Yield);
+                        }
+                        if task.flushed_fetches() == 0
+                            && !self.scheduler.has_pending_io()
+                            && !waiter.has_advanced()
+                        {
+                            let _ = self.span_guard.take();
+                            vortex_error::vortex_bail!(
+                                "NestedNode::execute returned Poll::Pending with zero I/O submitted or in flight"
+                            );
+                        }
+                        self.pending_node = Some(pending);
+                        return Ok(Progress::Blocked(waiter));
+                    }
+                    Poll::Ready(Err(e)) => {
+                        let _ = self.span_guard.take();
+                        return Err(e);
+                    }
+                    Poll::Ready(Ok(arr)) => {
+                        let PendingNode::LeaseNested {
+                            lease,
+                            satisfaction,
+                            carried_bufs,
+                            mut remaining,
+                            current_key,
+                            ..
+                        } = pending
+                        else {
+                            vortex_error::vortex_bail!("PendingNode variant mismatch");
+                        };
+                        self.nested_cache.push((current_key, arr));
+                        if let Some((next_ptr, next_rows, next_masks, next_node)) = remaining.pop()
+                        {
+                            let next_task = self.spawn_nested_task(
+                                next_node,
+                                next_rows.clone(),
+                                next_masks.clone(),
+                            );
+                            pending = PendingNode::LeaseNested {
+                                lease,
+                                satisfaction,
+                                carried_bufs,
+                                remaining,
+                                current_key: (next_ptr, next_rows, next_masks),
+                                task: next_task,
+                            };
+                            continue;
+                        }
+                        return self.decode_lease(&lease, &satisfaction, &carried_bufs);
+                    }
+                },
             }
         }
     }
 
-    fn start_lease(&mut self, mut lease: Lease, mut satisfied_mask: u64) -> VortexResult<Progress> {
+    /// Unwraps synchronous `Plan::Indexed` on `lease` (`0` allocation).
+    fn apply_sync_lease_indexed(
+        &mut self,
+        lease: &mut Lease,
+        satisfaction: &mut SatisfactionVec,
+        data: &Arc<Plan>,
+        evidence: &Arc<dyn EvidenceSource>,
+    ) -> VortexResult<bool> {
+        let bounds = evidence.zone_bounds();
+        let nzones = bounds.len();
+        if nzones == 0 {
+            lease.plan = Arc::clone(data);
+            return Ok(true);
+        }
+        let local_span = 0..data.row_count();
+        if let Some(res) = self.try_eval_evidence_sync(
+            evidence.as_ref(),
+            data,
+            &bounds,
+            local_span,
+            &lease.live_rows,
+            satisfaction,
+            None,
+        ) {
+            let resolved = res?;
+            let mut zone_live: Vec<bool> = (0..nzones)
+                .map(|z| {
+                    bounds.range(z).is_some_and(|r| {
+                        !lease.live_rows.intersect(&RowSet::from_range(r)).is_empty()
+                    })
+                })
+                .collect();
+            let prev_pruned = self.stats.zones_pruned_static;
+            let mut pruned_any = false;
+            for (z, &falsified) in resolved.falsified_zones.iter().enumerate().take(nzones) {
+                if zone_live[z] && falsified {
+                    zone_live[z] = false;
+                    pruned_any = true;
+                    self.stats.zones_pruned_static += 1;
+                }
+            }
+            for (c_idx, idx_ev) in resolved.index_per_conjunct.iter().enumerate() {
+                match idx_ev {
+                    IndexEvidence::Unknown => {}
+                    IndexEvidence::Candidates(cand) => {
+                        lease.live_rows = lease.live_rows.intersect(cand);
+                        pruned_any = true;
+                    }
+                    IndexEvidence::Exact(exact) => {
+                        lease.live_rows = lease.live_rows.intersect(exact);
+                        pruned_any = true;
+                        if let Some(slot) = satisfaction.get_mut(c_idx) {
+                            *slot = ConjunctSatisfaction::All;
+                        }
+                    }
+                }
+            }
+            if self.stats.zones_pruned_static > prev_pruned {
+                self.flush_telemetry();
+            }
+            if zone_live.iter().all(|&b| !b) || lease.live_rows.is_empty() {
+                return Ok(false);
+            }
+            if pruned_any {
+                let surviving: Vec<_> = (0..nzones)
+                    .filter(|&z| zone_live[z])
+                    .filter_map(|z| bounds.range(z))
+                    .collect();
+                lease.live_rows = lease.live_rows.intersect(&RowSet::from_ranges(surviving));
+                if lease.live_rows.is_empty() {
+                    return Ok(false);
+                }
+            }
+            for (c_idx, sat_opt) in resolved.satisfied_per_conjunct.iter().enumerate() {
+                if let Some(sat_mask) = sat_opt
+                    && let Some(slot) = satisfaction.get_mut(c_idx)
+                    && !slot.is_all()
+                {
+                    let sat_ranges: Vec<_> = (0..nzones.min(sat_mask.len()))
+                        .filter(|&z| zone_live[z] && sat_mask.value(z))
+                        .filter_map(|z| bounds.range(z))
+                        .collect();
+                    if !sat_ranges.is_empty() {
+                        slot.merge_satisfied(&RowSet::from_ranges(sat_ranges), &lease.live_rows);
+                    }
+                }
+            }
+        }
+        lease.plan = Arc::clone(data);
+        Ok(true)
+    }
+
+    fn start_lease(
+        &mut self,
+        mut lease: Lease,
+        mut satisfaction: SatisfactionVec,
+    ) -> VortexResult<Progress> {
+        self.ensure_satisfaction_len(&mut satisfaction);
         if self.is_past_limit_cutoff(lease.row_range.start) {
             self.telemetry.mark_cancelled_early();
-            if let Some(ref ob) = self.order_buffer {
+            if let Some(guard) = self.span_guard.take() {
+                drop(guard);
+            } else if let Some(ref ob) = self.order_buffer {
                 drop(ob.guard(lease.row_range));
             }
             self.stats.yields += 1;
             return Ok(Progress::Yield);
         }
         self.col_cache.clear();
-        if let Some(ref ob) = self.order_buffer {
-            self.span_guard = Some(ob.guard(lease.row_range.clone()));
-        }
+        self.nested_cache.clear();
+        self.dyn_filtered_this_lease = false;
+        self.evaluated_col_evidence.clear();
         self.refresh_dynamic_snapshot();
         if self
             .cached_dyn_snap
             .as_ref()
             .is_some_and(|s| s.is_always_false())
         {
-            let _ = self.span_guard.take();
+            if let Some(guard) = self.span_guard.take() {
+                drop(guard);
+            } else if let Some(ref ob) = self.order_buffer {
+                drop(ob.guard(lease.row_range));
+            }
             self.stats.yields += 1;
             return Ok(Progress::Yield);
         }
-        if !self.peel_lease_wrappers(&mut lease, &mut satisfied_mask) {
-            let _ = self.span_guard.take();
+
+        // Unwrap `Deleted`, `Indexed`, `Lazy`, and `Concat` BEFORE acquiring a single-span `SpanGuard`
+        // so `Plan::Concat` decomposes into per-child sub-range leases cleanly and `DeleteSource` /
+        // `LazyNode` never drop pending I/O or swallow errors!
+        loop {
+            let cur_plan = Arc::clone(&lease.plan);
+            match cur_plan.as_ref() {
+                Plan::Deleted { data, deletes } => {
+                    if let Some(init) = deletes.initial_mask() {
+                        lease.live_rows = lease.live_rows.difference(init);
+                        if lease.live_rows.is_empty() {
+                            if let Some(guard) = self.span_guard.take() {
+                                drop(guard);
+                            } else if let Some(ref ob) = self.order_buffer {
+                                drop(ob.guard(lease.row_range));
+                            }
+                            self.stats.yields += 1;
+                            return Ok(Progress::Yield);
+                        }
+                        lease.plan = Arc::clone(data);
+                    } else {
+                        let task =
+                            self.spawn_delete_task(Arc::clone(deletes), lease.live_rows.clone());
+                        let pending = PendingNode::LeaseDelete {
+                            lease,
+                            data: Arc::clone(data),
+                            satisfaction,
+                            task,
+                        };
+                        return self.poll_pending_node(pending, 0);
+                    }
+                }
+                Plan::Indexed { data, evidence } => {
+                    if !self.apply_sync_lease_indexed(
+                        &mut lease,
+                        &mut satisfaction,
+                        data,
+                        evidence,
+                    )? {
+                        if let Some(guard) = self.span_guard.take() {
+                            drop(guard);
+                        } else if let Some(ref ob) = self.order_buffer {
+                            drop(ob.guard(lease.row_range));
+                        }
+                        self.stats.yields += 1;
+                        return Ok(Progress::Yield);
+                    }
+                }
+                Plan::Lazy(lazy) => {
+                    let masks = self.blueprint.masks.total_cols.to_field_masks(lazy.dtype());
+                    let task = self.spawn_lazy_task(Arc::clone(lazy), masks);
+                    let pending = PendingNode::LeaseLazy {
+                        lease,
+                        satisfaction,
+                        task,
+                    };
+                    return self.poll_pending_node(pending, 0);
+                }
+                Plan::Concat { children, .. } => {
+                    if children.is_empty() {
+                        if let Some(guard) = self.span_guard.take() {
+                            drop(guard);
+                        } else if let Some(ref ob) = self.order_buffer {
+                            drop(ob.guard(lease.row_range));
+                        }
+                        self.stats.yields += 1;
+                        return Ok(Progress::Yield);
+                    }
+                    if children.len() == 1 {
+                        lease.plan = Arc::clone(&children[0]);
+                        continue;
+                    }
+                    let _ = self.span_guard.take();
+                    self.push_sliced_leases(
+                        lease.row_range,
+                        &cur_plan,
+                        lease.live_rows,
+                        &satisfaction,
+                    );
+                    self.stats.yields += 1;
+                    return Ok(Progress::Yield);
+                }
+                _ => break,
+            }
+        }
+
+        if self.span_guard.is_none()
+            && let Some(ref ob) = self.order_buffer
+        {
+            self.span_guard = Some(ob.guard(lease.row_range.clone()));
+        }
+
+        let has_unsatisfied_static = self.has_unsatisfied_conjuncts(&satisfaction);
+        let can_column_filter = matches!(lease.plan.as_ref(), Plan::Struct { .. } | Plan::Leaf(_))
+            || Self::peel_dict_plan(&lease.plan).is_some();
+        if (has_unsatisfied_static || self.has_active_dynamic_cols()) && can_column_filter {
+            return self.start_filter_then_project(lease, satisfaction);
+        }
+
+        self.start_project_phase(lease, satisfaction, &ReadBuffers::empty())
+    }
+
+    fn start_project_phase(
+        &mut self,
+        lease: Lease,
+        satisfaction: SatisfactionVec,
+        bufs: &ReadBuffers,
+    ) -> VortexResult<Progress> {
+        let residual = self.needs_residual_filter(&satisfaction);
+        let needed_cols = if self.has_active_dynamic_cols() && !self.dyn_filtered_this_lease {
+            ColMask::all()
+        } else if residual {
+            self.blueprint.masks.total_cols.clone()
+        } else {
+            self.blueprint
+                .masks
+                .decode_cols(self.blueprint.is_aggregate())
+                .clone()
+        };
+
+        if !residual && self.blueprint.is_aggregate() && needed_cols.is_empty() {
+            return self.decode_lease(&lease, &satisfaction, bufs);
+        }
+        if !residual
+            && self.blueprint.is_aggregate()
+            && !self.has_active_dynamic_cols()
+            && self.try_fold_struct_indexed_aggregates(&lease)?
+        {
+            if let Some(guard) = self.span_guard.take() {
+                drop(guard);
+            }
             self.stats.yields += 1;
             return Ok(Progress::Yield);
         }
-        // Late materialization: if blueprint has unsatisfied conjuncts (or runtime DynamicFilter is active)
-        // and plan is Struct, Dict, or single-column Leaf, evaluate filter columns before projection.
-        let has_unsatisfied_static = self.has_unsatisfied_conjuncts(satisfied_mask);
-        let can_filter_plan = matches!(lease.plan.as_ref(), Plan::Struct { .. })
-            || Self::peel_dict_plan(&lease.plan).is_some()
-            || (self.has_active_dynamic_cols() && matches!(lease.plan.as_ref(), Plan::Leaf(_)));
-        if (has_unsatisfied_static || self.has_active_dynamic_cols()) && can_filter_plan {
-            return self.start_filter_then_project(lease, satisfied_mask);
-        }
-        let decode_cols = self
-            .blueprint
-            .masks
-            .decode_cols(self.blueprint.is_aggregate())
-            .clone();
-        if self.blueprint.is_aggregate() && decode_cols.is_empty() {
-            let bufs = ReadBuffers::empty();
-            return self.decode_lease(&lease, &bufs);
-        }
+
         let mut reqs = Vec::new();
-        self.collect_reads_masked(&lease.plan, &lease.live_rows, &decode_cols, &mut reqs)?;
-        if reqs.is_empty() {
-            let bufs = ReadBuffers::empty();
-            return self.decode_lease(&lease, &bufs);
+        self.collect_reads_masked(&lease.plan, &lease.live_rows, &needed_cols, &mut reqs)?;
+        let missing: Vec<_> = reqs
+            .into_iter()
+            .filter(|r| bufs.get_request(r).is_none())
+            .collect();
+        if !missing.is_empty() {
+            return self.submit_io(
+                lease,
+                satisfaction,
+                LeasePhase::Project,
+                missing,
+                bufs.clone(),
+            );
         }
-        self.submit_io(
-            lease,
-            satisfied_mask,
-            LeasePhase::Project,
-            reqs,
-            ReadBuffers::empty(),
-        )
+        self.finish_project_io(lease, satisfaction, bufs)
+    }
+
+    fn finish_project_io(
+        &mut self,
+        lease: Lease,
+        satisfaction: SatisfactionVec,
+        bufs: &ReadBuffers,
+    ) -> VortexResult<Progress> {
+        let needed_cols = if self.has_active_dynamic_cols() && !self.dyn_filtered_this_lease {
+            ColMask::all()
+        } else if self.needs_residual_filter(&satisfaction) {
+            self.blueprint.masks.total_cols.clone()
+        } else {
+            self.blueprint
+                .masks
+                .decode_cols(self.blueprint.is_aggregate())
+                .clone()
+        };
+        let masks = Self::masks_for_plan(&lease.plan, &needed_cols);
+        let mut uncached_nested = Vec::new();
+        self.collect_uncached_nested_nodes(
+            &lease.plan,
+            &lease.live_rows,
+            &masks,
+            true,
+            &mut uncached_nested,
+        )?;
+        if let Some((first_ptr, first_rows, first_masks, first_node)) = uncached_nested.pop() {
+            let task = self.spawn_nested_task(first_node, first_rows.clone(), first_masks.clone());
+            let pending = PendingNode::LeaseNested {
+                lease,
+                satisfaction,
+                carried_bufs: bufs.clone(),
+                remaining: uncached_nested,
+                current_key: (first_ptr, first_rows, first_masks),
+                task,
+            };
+            return self.poll_pending_node(pending, 0);
+        }
+        self.decode_lease(&lease, &satisfaction, bufs)
     }
 
     fn submit_io(
         &mut self,
         lease: Lease,
-        satisfied_mask: u64,
+        satisfaction: SatisfactionVec,
         phase: LeasePhase,
         reqs: Vec<IoRequest>,
         carried_bufs: ReadBuffers,
@@ -1219,7 +2431,7 @@ impl Worker {
         self.poll_pending_io(
             PendingIo {
                 lease,
-                satisfied_mask,
+                satisfaction,
                 phase,
                 batch,
                 targets,
@@ -1232,7 +2444,7 @@ impl Worker {
     fn start_filter_then_project(
         &mut self,
         lease: Lease,
-        satisfied_mask: u64,
+        satisfaction: SatisfactionVec,
     ) -> VortexResult<Progress> {
         let order = self
             .ewma
@@ -1240,7 +2452,7 @@ impl Worker {
         let active_rows = lease.live_rows.clone();
         self.advance_filter_step(
             lease,
-            satisfied_mask,
+            satisfaction,
             order,
             0,
             active_rows,
@@ -1251,7 +2463,7 @@ impl Worker {
     fn advance_filter_step(
         &mut self,
         lease: Lease,
-        satisfied_mask: u64,
+        mut satisfaction: SatisfactionVec,
         order: Vec<usize>,
         mut step: usize,
         mut active_rows: RowSet,
@@ -1259,36 +2471,140 @@ impl Worker {
     ) -> VortexResult<Progress> {
         let bp = Arc::clone(&self.blueprint);
         let decode_cols = bp.masks.decode_cols(bp.is_aggregate());
+        let root_dtype = Self::plan_dtype(&lease.plan).cloned();
 
         while step < order.len() {
             let c_idx = order[step];
-            if c_idx < 64 && (satisfied_mask & (1_u64 << c_idx)) != 0 {
+            if satisfaction
+                .get(c_idx)
+                .is_some_and(ConjunctSatisfaction::is_all)
+            {
                 step += 1;
                 continue;
             }
             let conjunct = &bp.conjuncts[c_idx];
+
+            let is_struct_root = matches!(lease.plan.as_ref(), Plan::Struct { .. });
             let filter_fields_opt: Option<Vec<(FieldId, Arc<Plan>)>> = match lease.plan.as_ref() {
                 Plan::Struct { fields, .. } => {
                     let f_masks = conjunct.filter_cols.to_field_masks(fields.dtype());
-                    Some(
-                        fields
-                            .fields(&f_masks)?
-                            .into_iter()
-                            .map(|(idx, p)| (FieldId(idx), p))
-                            .collect(),
-                    )
+                    let resolved: Vec<(FieldId, Arc<Plan>)> = fields
+                        .fields(&f_masks)?
+                        .into_iter()
+                        .map(|(idx, p)| (FieldId(idx), p))
+                        .collect();
+                    if resolved.iter().any(|(_, p)| Self::contains_nested_plan(p)) {
+                        None
+                    } else {
+                        Some(resolved)
+                    }
+                }
+                Plan::Leaf(_) => {
+                    if conjunct.filter_cols.is_empty() {
+                        Some(Vec::new())
+                    } else {
+                        Some(vec![(FieldId(0), Arc::clone(&lease.plan))])
+                    }
                 }
                 _ if Self::peel_dict_plan(&lease.plan).is_some() => {
-                    if conjunct.filter_cols.contains(FieldId(0)) {
-                        Some(vec![(FieldId(0), Arc::clone(&lease.plan))])
-                    } else {
+                    if conjunct.filter_cols.is_empty() {
                         Some(Vec::new())
+                    } else {
+                        Some(vec![(FieldId(0), Arc::clone(&lease.plan))])
                     }
                 }
                 _ => None,
             };
+
             if let Some(filter_fields) = filter_fields_opt {
-                if let DictPushdownEligibility::Eligible(target_col) = conjunct.dict_pushdown()
+                // 1. Per-column `Plan::Indexed` inspection (e.g. Vortex `StructLayout -> ZonedLayout` per column!):
+                //    runs zone falsification + partial-lease `ConjunctSatisfaction` BEFORE reading column leaf data!
+                if filter_fields.len() == 1
+                    && conjunct.single_col_expr.is_some()
+                    && let Plan::Indexed {
+                        data: ref col_data,
+                        evidence: ref col_ev,
+                    } = *filter_fields[0].1
+                    && self
+                        .evaluated_col_evidence
+                        .insert((c_idx, filter_fields[0].0.0))
+                {
+                    let bounds = col_ev.zone_bounds();
+                    if !bounds.is_empty() {
+                        let col_span = 0..col_data.row_count();
+                        if col_ev.evidence_cost() == EvidenceCost::InMemory
+                            && let Some(sync_res) = self.try_eval_evidence_sync(
+                                col_ev.as_ref(),
+                                col_data,
+                                &bounds,
+                                col_span.clone(),
+                                &active_rows,
+                                &satisfaction,
+                                Some(c_idx),
+                            )
+                        {
+                            let resolved = sync_res?;
+                            if !self.apply_column_evidence(
+                                c_idx,
+                                &bounds,
+                                resolved,
+                                &mut active_rows,
+                                &mut satisfaction,
+                            ) {
+                                let _ = self.span_guard.take();
+                                self.stats.yields += 1;
+                                return Ok(Progress::Yield);
+                            }
+                            if satisfaction
+                                .get(c_idx)
+                                .is_some_and(ConjunctSatisfaction::is_all)
+                            {
+                                step += 1;
+                                continue;
+                            }
+                        } else {
+                            let task = self.spawn_evidence_task(
+                                Arc::clone(col_ev),
+                                col_data,
+                                &bounds,
+                                col_span,
+                                &active_rows,
+                                &satisfaction,
+                                Some(c_idx),
+                            );
+                            return self.poll_pending_evidence(
+                                PendingEvidence::Column {
+                                    lease,
+                                    satisfaction,
+                                    order,
+                                    step,
+                                    active_rows,
+                                    carried_bufs: bufs.clone(),
+                                    bounds,
+                                    task,
+                                },
+                                0,
+                            );
+                        }
+                    }
+                }
+
+                let eval_rows = satisfaction
+                    .get(c_idx)
+                    .map_or_else(|| active_rows.clone(), |s| s.unsatisfied_rows(&active_rows));
+                if eval_rows.is_empty() {
+                    if let Some(slot) = satisfaction.get_mut(c_idx) {
+                        *slot = ConjunctSatisfaction::All;
+                    }
+                    step += 1;
+                    continue;
+                }
+
+                let is_partial = eval_rows.len() < active_rows.len();
+
+                // 2. `Plan::Dict` value pushdown when evaluating across `active_rows`.
+                if !is_partial
+                    && let DictPushdownEligibility::Eligible(target_col) = conjunct.dict_pushdown()
                     && self
                         .col_cache
                         .get(bp.slot_for_field_id(target_col), &active_rows)
@@ -1310,7 +2626,7 @@ impl Worker {
                     if !missing_vals.is_empty() {
                         return self.submit_io(
                             lease,
-                            satisfied_mask,
+                            satisfaction,
                             LeasePhase::DictValues {
                                 order,
                                 step,
@@ -1325,7 +2641,7 @@ impl Worker {
                     }
                     return self.finish_dict_values_step(
                         lease,
-                        satisfied_mask,
+                        satisfaction,
                         order,
                         step,
                         active_rows,
@@ -1336,16 +2652,43 @@ impl Worker {
                     );
                 }
 
+                // 3. Projected-filter coalescing (`#536` / `#537`):
+                //    - If a column is ALSO needed for `Project`/`Aggregate` (or a later conjunct outside `eval_rows`),
+                //      read & cache it ONCE across `active_rows`, then slice to `eval_rows` for predicate evaluation!
+                //    - If unprojected, read & decode STRICTLY on `eval_rows` (`0` I/O on satisfied interior zones!).
+                let mut col_needs_full: Vec<bool> = Vec::with_capacity(filter_fields.len());
                 let mut reqs = Vec::new();
                 for (id, child) in &filter_fields {
-                    if self
-                        .col_cache
-                        .get(bp.slot_for_field_id(*id), &active_rows)
-                        .is_none()
+                    let in_decode = match root_dtype.as_ref() {
+                        Some(dt) => decode_cols.contains_in_dtype(*id, dt),
+                        None => decode_cols.contains(*id),
+                    };
+                    let in_later_outside = is_partial
+                        && order[step + 1..].iter().any(|&next_c| {
+                            let next_referenced = match root_dtype.as_ref() {
+                                Some(dt) => {
+                                    bp.conjuncts[next_c].filter_cols.contains_in_dtype(*id, dt)
+                                }
+                                None => bp.conjuncts[next_c].filter_cols.contains(*id),
+                            };
+                            next_referenced
+                                && satisfaction.get(next_c).is_none_or(|s| {
+                                    !s.unsatisfied_rows(&active_rows)
+                                        .difference(&eval_rows)
+                                        .is_empty()
+                                })
+                        });
+                    let read_full = !is_partial || in_decode || in_later_outside;
+                    col_needs_full.push(read_full);
+                    let target_rows = if read_full { &active_rows } else { &eval_rows };
+                    let slot = bp.slot_for_field_id(*id);
+                    if self.col_cache.get(slot, target_rows).is_none()
+                        && (!is_partial || self.col_cache.get(slot, &active_rows).is_none())
                     {
-                        self.collect_reads(child, &active_rows, &mut reqs)?;
+                        self.collect_reads(child, target_rows, &mut reqs)?;
                     }
                 }
+
                 let missing: Vec<_> = reqs
                     .into_iter()
                     .filter(|r| bufs.get_request(r).is_none())
@@ -1353,7 +2696,7 @@ impl Worker {
                 if !missing.is_empty() {
                     return self.submit_io(
                         lease,
-                        satisfied_mask,
+                        satisfaction,
                         LeasePhase::Filter {
                             order,
                             step,
@@ -1363,59 +2706,195 @@ impl Worker {
                         bufs.clone(),
                     );
                 }
-                let mut decoded_cols = Vec::with_capacity(filter_fields.len());
-                for (id, child) in filter_fields {
-                    let slot = bp.slot_for_field_id(id);
-                    let arr = if let Some(cached) = self.col_cache.get(slot, &active_rows) {
-                        cached.clone()
-                    } else {
-                        let a = self.decode_column_plan(&child, &active_rows, bufs)?;
-                        self.col_cache.insert(slot, active_rows.clone(), a.clone());
-                        a
-                    };
-                    decoded_cols.push((id, arr));
-                }
-                let len = usize::try_from(active_rows.len()).unwrap_or(0);
-                let mask =
-                    Self::eval_predicate(&conjunct.eval, &decoded_cols, len, &mut self.exec_ctx)?;
-                let surv = mask.true_count();
-                let sel_ppm = if len > 0 {
-                    u64::try_from(surv * 1_000_000 / len).unwrap_or(1_000_000)
+
+                let eval_pos_mask = if is_partial {
+                    Some(Self::subset_positional_mask(&active_rows, &eval_rows))
                 } else {
-                    0
+                    None
                 };
-                self.ewma.record(c_idx, 0, 1_000, sel_ppm);
-                if surv == 0 {
-                    let _ = self.span_guard.take();
-                    self.stats.yields += 1;
-                    return Ok(Progress::Yield);
+
+                let mut eval_cols: Vec<(FieldId, ArrayRef)> =
+                    Vec::with_capacity(filter_fields.len());
+                let mut full_decoded_cols: Vec<(FieldId, ArrayRef)> = Vec::new();
+
+                for ((id, child), read_full) in filter_fields.into_iter().zip(col_needs_full) {
+                    let slot = bp.slot_for_field_id(id);
+                    if let Some(cached_full) = self.col_cache.get(slot, &active_rows) {
+                        let full_arr = cached_full.clone();
+                        let sub_arr = match &eval_pos_mask {
+                            Some(pm) => full_arr.filter(pm.clone())?,
+                            None => full_arr.clone(),
+                        };
+                        full_decoded_cols.push((id, full_arr));
+                        eval_cols.push((id, sub_arr));
+                    } else if read_full {
+                        let full_arr = self.decode_column_plan(&child, &active_rows, bufs)?;
+                        self.col_cache
+                            .insert(slot, active_rows.clone(), full_arr.clone());
+                        let sub_arr = match &eval_pos_mask {
+                            Some(pm) => full_arr.filter(pm.clone())?,
+                            None => full_arr.clone(),
+                        };
+                        full_decoded_cols.push((id, full_arr));
+                        eval_cols.push((id, sub_arr));
+                    } else {
+                        let sub_arr = if let Some(cached_sub) = self.col_cache.get(slot, &eval_rows)
+                        {
+                            cached_sub.clone()
+                        } else {
+                            self.decode_column_plan(&child, &eval_rows, bufs)?
+                        };
+                        eval_cols.push((id, sub_arr));
+                    }
                 }
-                if surv < len {
-                    active_rows = Self::narrow_active_rows(&active_rows, &mask, surv);
-                    for (id, arr) in decoded_cols {
-                        let still_needed = decode_cols.contains(id)
-                            || order[step + 1..].iter().any(|&next_c| {
-                                (next_c >= 64 || (satisfied_mask & (1_u64 << next_c)) == 0)
-                                    && bp.conjuncts[next_c].filter_cols.contains(id)
-                            });
-                        if still_needed && let Ok(filtered) = arr.filter(mask.clone()) {
-                            let slot = bp.slot_for_field_id(id);
-                            self.col_cache.insert(slot, active_rows.clone(), filtered);
+
+                let eval_len = usize::try_from(eval_rows.len()).unwrap_or(0);
+                let eval_mask = self.eval_conjunct_mask(
+                    conjunct,
+                    &eval_cols,
+                    eval_len,
+                    root_dtype.as_ref(),
+                    is_struct_root,
+                )?;
+                let surv_eval_count = eval_mask.true_count();
+                let sel_ppm = (surv_eval_count * 1_000_000)
+                    .checked_div(eval_len)
+                    .map_or(0, |v| u64::try_from(v).unwrap_or(1_000_000));
+                self.ewma.record(c_idx, 0, 1_000, sel_ppm);
+
+                if !is_partial {
+                    if surv_eval_count == 0 {
+                        let _ = self.span_guard.take();
+                        self.stats.yields += 1;
+                        return Ok(Progress::Yield);
+                    }
+                    if surv_eval_count < eval_len {
+                        active_rows =
+                            Self::narrow_active_rows(&active_rows, &eval_mask, surv_eval_count);
+                        for (id, full_arr) in full_decoded_cols {
+                            let in_decode = match root_dtype.as_ref() {
+                                Some(dt) => decode_cols.contains_in_dtype(id, dt),
+                                None => decode_cols.contains(id),
+                            };
+                            let still_needed = in_decode
+                                || order[step + 1..].iter().any(|&next_c| {
+                                    satisfaction.get(next_c).is_none_or(|s| !s.is_all())
+                                        && bp.conjuncts[next_c].filter_cols.contains(id)
+                                });
+                            if still_needed && let Ok(filtered) = full_arr.filter(eval_mask.clone())
+                            {
+                                let slot = bp.slot_for_field_id(id);
+                                self.col_cache.insert(slot, active_rows.clone(), filtered);
+                            }
                         }
                     }
+                } else if surv_eval_count < eval_len {
+                    let surv_eval_rows = if surv_eval_count == 0 {
+                        RowSet::empty()
+                    } else {
+                        Self::narrow_active_rows(&eval_rows, &eval_mask, surv_eval_count)
+                    };
+                    let failed_rows = eval_rows.difference(&surv_eval_rows);
+                    let new_active = active_rows.difference(&failed_rows);
+                    if new_active.is_empty() {
+                        let _ = self.span_guard.take();
+                        self.stats.yields += 1;
+                        return Ok(Progress::Yield);
+                    }
+                    if !full_decoded_cols.is_empty() {
+                        let keep_mask = Self::subset_positional_mask(&active_rows, &new_active);
+                        for (id, full_arr) in full_decoded_cols {
+                            let in_decode = match root_dtype.as_ref() {
+                                Some(dt) => decode_cols.contains_in_dtype(id, dt),
+                                None => decode_cols.contains(id),
+                            };
+                            let still_needed = in_decode
+                                || order[step + 1..].iter().any(|&next_c| {
+                                    satisfaction.get(next_c).is_none_or(|s| !s.is_all())
+                                        && bp.conjuncts[next_c].filter_cols.contains(id)
+                                });
+                            if still_needed && let Ok(filtered) = full_arr.filter(keep_mask.clone())
+                            {
+                                let slot = bp.slot_for_field_id(id);
+                                self.col_cache.insert(slot, new_active.clone(), filtered);
+                            }
+                        }
+                    }
+                    active_rows = new_active;
+                }
+
+                if let Some(slot) = satisfaction.get_mut(c_idx) {
+                    *slot = ConjunctSatisfaction::All;
                 }
             }
             step += 1;
         }
 
         self.refresh_dynamic_snapshot();
-        self.advance_dynamic_filter_step(lease, satisfied_mask, 0, active_rows, bufs)
+        self.advance_dynamic_filter_step(lease, satisfaction, 0, active_rows, bufs)
+    }
+
+    fn eval_conjunct_mask(
+        &mut self,
+        conjunct: &crate::compile::CompiledConjunct,
+        cols: &[(FieldId, ArrayRef)],
+        len: usize,
+        root_dtype: Option<&DType>,
+        is_struct_root: bool,
+    ) -> VortexResult<Mask> {
+        if len == 0 {
+            return Ok(Mask::new_false(0));
+        }
+        if cols.is_empty() {
+            let dummy = ConstantArray::new(Scalar::null(DType::Null), len).into_array();
+            return dummy
+                .apply_bound(&conjunct.eval)?
+                .execute::<BoolArray>(&mut self.exec_ctx)?
+                .to_mask_fill_null_false(&mut self.exec_ctx);
+        }
+        if !is_struct_root {
+            return cols[0]
+                .1
+                .clone()
+                .apply_bound(&conjunct.eval)?
+                .execute::<BoolArray>(&mut self.exec_ctx)?
+                .to_mask_fill_null_false(&mut self.exec_ctx);
+        }
+        // Fast single-column path on `Plan::Struct`: apply `col_expr` directly to the decoded column `ArrayRef`
+        // (`0` intermediate `StructArray` construction!).
+        if let Some((col_id, ref col_expr)) = conjunct.single_col_expr
+            && let Some((_, col_arr)) = cols.iter().find(|(id, _)| *id == col_id)
+        {
+            return col_arr
+                .clone()
+                .apply_bound(col_expr)?
+                .execute::<BoolArray>(&mut self.exec_ctx)?
+                .to_mask_fill_null_false(&mut self.exec_ctx);
+        }
+
+        let sf_opt = root_dtype.and_then(DType::as_struct_fields_opt);
+        let mut names = Vec::with_capacity(cols.len());
+        let mut arrays = Vec::with_capacity(cols.len());
+        for (id, arr) in cols {
+            let fname = sf_opt
+                .and_then(|sf| sf.field_name(id.0).cloned())
+                .unwrap_or_else(|| format!("c_{}", id.0).into());
+            names.push(fname);
+            arrays.push(arr.clone());
+        }
+        let scope =
+            StructArray::try_new(FieldNames::from(names), arrays, len, Validity::NonNullable)?
+                .into_array();
+        scope
+            .apply_bound(&conjunct.eval)?
+            .execute::<BoolArray>(&mut self.exec_ctx)?
+            .to_mask_fill_null_false(&mut self.exec_ctx)
     }
 
     fn advance_dynamic_filter_step(
         &mut self,
         mut lease: Lease,
-        satisfied_mask: u64,
+        satisfaction: SatisfactionVec,
         mut dyn_step: usize,
         mut active_rows: RowSet,
         bufs: &ReadBuffers,
@@ -1425,6 +2904,8 @@ impl Worker {
             .masks
             .decode_cols(self.blueprint.is_aggregate())
             .clone();
+        let root_dtype = Self::plan_dtype(&lease.plan).cloned();
+        let mut all_dyn_applied = true;
 
         if let Some(snap) = self.cached_dyn_snap.clone()
             && !snap.is_empty()
@@ -1441,7 +2922,12 @@ impl Worker {
                 let field_plan_opt: Option<Arc<Plan>> = match lease.plan.as_ref() {
                     Plan::Struct { fields, .. } => {
                         let d_masks = FieldMaskOps::from_field_indices(fields.dtype(), &[col_id.0]);
-                        fields.fields(&d_masks)?.into_iter().next().map(|(_, p)| p)
+                        fields
+                            .fields(&d_masks)?
+                            .into_iter()
+                            .next()
+                            .map(|(_, p)| p)
+                            .filter(|p| !Self::contains_nested_plan(p))
                     }
                     Plan::Leaf(_) | Plan::Dict { .. } if col_id == FieldId(0) => {
                         Some(Arc::clone(&lease.plan))
@@ -1462,7 +2948,7 @@ impl Worker {
                         if !missing.is_empty() {
                             return self.submit_io(
                                 lease,
-                                satisfied_mask,
+                                satisfaction,
                                 LeasePhase::DynamicFilter {
                                     dyn_step,
                                     active_rows,
@@ -1490,7 +2976,11 @@ impl Worker {
                     }
                     if surv < len {
                         active_rows = Self::narrow_active_rows(&active_rows, &mask, surv);
-                        let still_needed = decode_cols.contains(col_id)
+                        let in_decode = match root_dtype.as_ref() {
+                            Some(dt) => decode_cols.contains_in_dtype(col_id, dt),
+                            None => decode_cols.contains(col_id),
+                        };
+                        let still_needed = in_decode
                             || dyn_cols[dyn_step + 1..]
                                 .iter()
                                 .any(|(next_id, _)| *next_id == col_id);
@@ -1498,35 +2988,23 @@ impl Worker {
                             self.col_cache.insert(slot, active_rows.clone(), filtered);
                         }
                     }
+                } else {
+                    all_dyn_applied = false;
                 }
                 dyn_step += 1;
             }
         }
 
+        self.dyn_filtered_this_lease = all_dyn_applied;
         lease.live_rows = active_rows;
-        let mut proj_reqs = Vec::new();
-        self.collect_reads_masked(&lease.plan, &lease.live_rows, &decode_cols, &mut proj_reqs)?;
-        let missing_proj: Vec<_> = proj_reqs
-            .into_iter()
-            .filter(|r| bufs.get_request(r).is_none())
-            .collect();
-        if !missing_proj.is_empty() {
-            return self.submit_io(
-                lease,
-                satisfied_mask,
-                LeasePhase::Project,
-                missing_proj,
-                bufs.clone(),
-            );
-        }
-        self.decode_lease(&lease, bufs)
+        self.start_project_phase(lease, satisfaction, bufs)
     }
 
     #[expect(clippy::too_many_arguments)]
     fn finish_dict_values_step(
         &mut self,
         lease: Lease,
-        satisfied_mask: u64,
+        mut satisfaction: SatisfactionVec,
         order: Vec<usize>,
         step: usize,
         mut active_rows: RowSet,
@@ -1541,14 +3019,16 @@ impl Worker {
         let val_rows = RowSet::from_range(0..values_plan.row_count());
         let values_arr = self.decode_column_plan(values_plan, &val_rows, bufs)?;
         let val_len = values_arr.len();
+        let root_dtype = Self::plan_dtype(&lease.plan).cloned();
         let val_mask = if val_len == 0 {
             Mask::new_false(0)
         } else {
-            Self::eval_predicate(
-                &conjunct.eval,
+            self.eval_conjunct_mask(
+                conjunct,
                 &[(target_col, values_arr.clone())],
                 val_len,
-                &mut self.exec_ctx,
+                root_dtype.as_ref(),
+                true,
             )?
         };
         if val_mask.true_count() == 0 {
@@ -1566,7 +3046,7 @@ impl Worker {
         if !missing_codes.is_empty() {
             return self.submit_io(
                 lease,
-                satisfied_mask,
+                satisfaction,
                 LeasePhase::DictCodes {
                     order,
                     step,
@@ -1582,7 +3062,7 @@ impl Worker {
         }
         if !self.apply_dict_codes_filter(
             &bp,
-            satisfied_mask,
+            &satisfaction,
             c_idx,
             &order,
             step,
@@ -1592,12 +3072,16 @@ impl Worker {
             values_arr,
             &val_mask,
             bufs,
+            root_dtype.as_ref(),
         )? {
             let _ = self.span_guard.take();
             self.stats.yields += 1;
             return Ok(Progress::Yield);
         }
-        self.advance_filter_step(lease, satisfied_mask, order, step + 1, active_rows, bufs)
+        if let Some(slot) = satisfaction.get_mut(c_idx) {
+            *slot = ConjunctSatisfaction::All;
+        }
+        self.advance_filter_step(lease, satisfaction, order, step + 1, active_rows, bufs)
     }
 
     fn poll_pending_io(&mut self, pending: PendingIo, dt: u64) -> VortexResult<Progress> {
@@ -1608,7 +3092,7 @@ impl Worker {
                 let mut entries: Vec<_> = pending.carried_bufs.into_placed_entries();
                 entries.extend(pending.targets.into_iter().zip(handles));
                 let bufs = ReadBuffers::from_placed_entries(entries);
-                let satisfied_mask = pending.satisfied_mask;
+                let mut satisfaction = pending.satisfaction;
                 match pending.phase {
                     LeasePhase::Filter {
                         order,
@@ -1616,7 +3100,7 @@ impl Worker {
                         active_rows,
                     } => self.advance_filter_step(
                         pending.lease,
-                        satisfied_mask,
+                        satisfaction,
                         order,
                         step,
                         active_rows,
@@ -1631,7 +3115,7 @@ impl Worker {
                         values_plan,
                     } => self.finish_dict_values_step(
                         pending.lease,
-                        satisfied_mask,
+                        satisfaction,
                         order,
                         step,
                         active_rows,
@@ -1651,9 +3135,10 @@ impl Worker {
                     } => {
                         let bp = Arc::clone(&self.blueprint);
                         let c_idx = order[step];
+                        let root_dtype = Self::plan_dtype(&pending.lease.plan).cloned();
                         if !self.apply_dict_codes_filter(
                             &bp,
-                            satisfied_mask,
+                            &satisfaction,
                             c_idx,
                             &order,
                             step,
@@ -1663,14 +3148,18 @@ impl Worker {
                             values_arr,
                             &val_mask,
                             &bufs,
+                            root_dtype.as_ref(),
                         )? {
                             let _ = self.span_guard.take();
                             self.stats.yields += 1;
                             return Ok(Progress::Yield);
                         }
+                        if let Some(slot) = satisfaction.get_mut(c_idx) {
+                            *slot = ConjunctSatisfaction::All;
+                        }
                         self.advance_filter_step(
                             pending.lease,
-                            satisfied_mask,
+                            satisfaction,
                             order,
                             step + 1,
                             active_rows,
@@ -1682,12 +3171,14 @@ impl Worker {
                         active_rows,
                     } => self.advance_dynamic_filter_step(
                         pending.lease,
-                        satisfied_mask,
+                        satisfaction,
                         dyn_step,
                         active_rows,
                         &bufs,
                     ),
-                    LeasePhase::Project => self.decode_lease(&pending.lease, &bufs),
+                    LeasePhase::Project => {
+                        self.finish_project_io(pending.lease, satisfaction, &bufs)
+                    }
                 }
             }
             ReadBatchStep::Blocked(waiter) => {
@@ -1715,7 +3206,7 @@ impl Worker {
             Plan::Leaf(leaf) => Some(leaf.dtype()),
             Plan::Struct { fields, .. } => Some(fields.dtype()),
             Plan::Concat { dtype, .. } => Some(dtype),
-            Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => Self::plan_dtype(data),
+            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => Self::plan_dtype(data),
             Plan::Dict { values, .. } => Self::plan_dtype(values),
             Plan::Nested(nested) => Some(nested.dtype()),
             Plan::Lazy(lazy) => Some(lazy.dtype()),
@@ -1750,12 +3241,12 @@ impl Worker {
     ) -> VortexResult<()> {
         match plan {
             Plan::Leaf(leaf) => {
-                if !(is_root
+                let cached = is_root
                     && self
                         .col_cache
                         .get(self.blueprint.slot_for_field_id(FieldId(0)), rows)
-                        .is_some())
-                {
+                        .is_some();
+                if !masks.is_empty() && !cached {
                     leaf.reads(rows, out);
                 }
                 Ok(())
@@ -1778,7 +3269,7 @@ impl Worker {
                 }
                 Ok(())
             }
-            Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => {
+            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
                 self.collect_reads_with_masks(data, rows, masks, is_root, out)
             }
             Plan::Concat { children, .. } => {
@@ -1808,6 +3299,9 @@ impl Worker {
                 Ok(())
             }
             Plan::Dict { codes, values, .. } => {
+                if masks.is_empty() {
+                    return Ok(());
+                }
                 self.collect_reads_with_masks(codes, rows, &[FieldMask::All], false, out)?;
                 let val_rows = RowSet::from_range(0..values.row_count());
                 self.collect_reads_with_masks(values, &val_rows, masks, false, out)
@@ -1825,24 +3319,355 @@ impl Worker {
         self.collect_reads_with_masks(plan, rows, &[FieldMask::All], false, out)
     }
 
-    fn decode_lease(&mut self, lease: &Lease, bufs: &ReadBuffers) -> VortexResult<Progress> {
+    fn contains_nested_plan(plan: &Plan) -> bool {
+        match plan {
+            Plan::Nested(_) => true,
+            Plan::Leaf(_) => false,
+            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
+                Self::contains_nested_plan(data)
+            }
+            Plan::Dict { codes, values, .. } => {
+                Self::contains_nested_plan(codes) || Self::contains_nested_plan(values)
+            }
+            Plan::Concat { children, .. } => children.iter().any(|c| Self::contains_nested_plan(c)),
+            Plan::Struct { fields, .. } => fields
+                .fields(&[FieldMask::All])
+                .is_ok_and(|cols| cols.iter().any(|(_, p)| Self::contains_nested_plan(p))),
+            Plan::Lazy(_) => false,
+        }
+    }
+
+    fn collect_uncached_nested_nodes(
+        &self,
+        plan: &Plan,
+        rows: &RowSet,
+        masks: &[FieldMask],
+        is_root: bool,
+        out: &mut Vec<(usize, RowSet, Vec<FieldMask>, Arc<dyn NestedNode>)>,
+    ) -> VortexResult<()> {
+        match plan {
+            Plan::Leaf(_) => Ok(()),
+            Plan::Struct { fields, .. } => {
+                let sf_opt = fields.dtype().as_struct_fields_opt();
+                for (idx, child) in fields.fields(masks)? {
+                    let child_masks = match sf_opt.and_then(|sf| sf.field_name(idx)) {
+                        Some(name) => FieldMaskOps::step(masks, &Field::Name(name.clone())),
+                        None => vec![FieldMask::All],
+                    };
+                    let is_full_child = child_masks.iter().any(FieldMask::matches_all);
+                    let slot = self.blueprint.slot_for_field_id(FieldId(idx));
+                    if !(is_root && is_full_child && self.col_cache.get(slot, rows).is_some()) {
+                        self.collect_uncached_nested_nodes(&child, rows, &child_masks, false, out)?;
+                    }
+                }
+                if let Some(val_plan) = fields.validity()? {
+                    self.collect_uncached_nested_nodes(
+                        &val_plan,
+                        rows,
+                        &[FieldMask::All],
+                        false,
+                        out,
+                    )?;
+                }
+                Ok(())
+            }
+            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
+                self.collect_uncached_nested_nodes(data, rows, masks, is_root, out)
+            }
+            Plan::Concat { children, .. } => {
+                if children.len() == 1 {
+                    return self.collect_uncached_nested_nodes(
+                        &children[0],
+                        rows,
+                        masks,
+                        is_root,
+                        out,
+                    );
+                }
+                let mut offset = 0_u64;
+                for child in children {
+                    let child_len = child.row_count();
+                    let end = offset.saturating_add(child_len);
+                    let local_rows = rows.intersect(&RowSet::from_range(offset..end));
+                    if !local_rows.is_empty() {
+                        let shifted = Self::shift_rows_left(&local_rows, offset);
+                        self.collect_uncached_nested_nodes(child, &shifted, masks, is_root, out)?;
+                    }
+                    offset = end;
+                }
+                Ok(())
+            }
+            Plan::Dict { codes, values, .. } => {
+                if masks.is_empty() {
+                    return Ok(());
+                }
+                self.collect_uncached_nested_nodes(codes, rows, &[FieldMask::All], false, out)?;
+                let val_rows = RowSet::from_range(0..values.row_count());
+                self.collect_uncached_nested_nodes(values, &val_rows, masks, false, out)
+            }
+            Plan::Nested(nested) => {
+                let ptr_id = Arc::as_ptr(nested) as *const () as usize;
+                let already_cached = self
+                    .nested_cache
+                    .iter()
+                    .any(|((p, r, m), _)| *p == ptr_id && r == rows && m.as_slice() == masks);
+                if !already_cached {
+                    out.push((ptr_id, rows.clone(), masks.to_vec(), Arc::clone(nested)));
+                }
+                Ok(())
+            }
+            Plan::Lazy(_) => Ok(()),
+        }
+    }
+
+    /// Attempts 0-leaf-I/O aggregate folding when `lease.plan` is a `Plan::Struct` whose
+    /// aggregated columns are `Plan::Indexed` (e.g. Vortex `ZonedLayout`) and `lease.live_rows`
+    /// aligns cleanly to complete zones.
+    fn try_fold_struct_indexed_aggregates(&mut self, lease: &Lease) -> VortexResult<bool> {
+        let Plan::Struct { fields, .. } = lease.plan.as_ref() else {
+            return Ok(false);
+        };
+        if lease.live_rows.is_empty() {
+            return Ok(false);
+        }
+        let reqs = self.blueprint.aggregates().to_vec();
+        if reqs.is_empty() {
+            return Ok(false);
+        }
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut staged_partials: Vec<Vec<Scalar>> = Vec::with_capacity(reqs.len());
+
+        for req in &reqs {
+            if req.is_row_count() {
+                if let Some(sc) = req.try_satisfy_from_zone_stats(None, lease.live_rows.len(), None)
+                {
+                    staged_partials.push(vec![sc]);
+                    continue;
+                }
+                return Ok(false);
+            }
+            let Some(col_id) = req.top_field_id() else {
+                return Ok(false);
+            };
+            if req.pure_field_path().is_none_or(|fp| fp.parts().len() > 1) {
+                return Ok(false);
+            }
+            let masks = FieldMaskOps::from_field_indices(fields.dtype(), &[col_id.0]);
+            let Some((_, col_plan)) = fields.fields(&masks)?.into_iter().next() else {
+                return Ok(false);
+            };
+            let Plan::Indexed { data, evidence } = col_plan.as_ref() else {
+                return Ok(false);
+            };
+            if !matches!(evidence.evidence_cost(), EvidenceCost::InMemory) {
+                return Ok(false);
+            }
+            let bounds = evidence.zone_bounds();
+            let nzones = bounds.len();
+            if nzones == 0 {
+                return Ok(false);
+            }
+            let mut live_mask = vec![false; nzones];
+            let mut covered_rows = 0_u64;
+            for (z, slot) in live_mask.iter_mut().enumerate() {
+                let Some(r) = bounds.range(z) else {
+                    return Ok(false);
+                };
+                let z_len = r.end.saturating_sub(r.start);
+                let inter = lease.live_rows.intersect(&RowSet::from_range(r));
+                if inter.is_empty() {
+                    continue;
+                }
+                if inter.len() != z_len {
+                    // Partial zone survival -> cannot answer from whole-zone stats.
+                    return Ok(false);
+                }
+                *slot = true;
+                covered_rows = covered_rows.saturating_add(z_len);
+            }
+            if covered_rows != lease.live_rows.len() {
+                return Ok(false);
+            }
+            let col_req = AggRequest::root(data.dtype().clone(), req.func.clone());
+            let zm = ZoneMask {
+                live: live_mask.clone(),
+            };
+            let mut io_cx = IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
+            let mut fut = evidence.eval_aggregate(&col_req, &zm, &mut io_cx);
+            let partials = match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(Ok(p)) => p,
+                Poll::Ready(Err(e)) => return Err(e),
+                Poll::Pending => return Ok(false),
+            };
+            if partials.len() != nzones {
+                return Ok(false);
+            }
+            let mut zone_scalars = Vec::new();
+            for (z, &is_live) in live_mask.iter().enumerate() {
+                if !is_live {
+                    continue;
+                }
+                let Some(Some(sc)) = partials.get(z) else {
+                    return Ok(false);
+                };
+                zone_scalars.push(sc.clone());
+            }
+            staged_partials.push(zone_scalars);
+        }
+
+        for (idx, zone_scalars) in staged_partials.into_iter().enumerate() {
+            for sc in &zone_scalars {
+                self.agg_state.fold_partial(idx, sc)?;
+            }
+        }
+        Ok(true)
+    }
+
+    fn apply_residual_filters_to_decoded(
+        &mut self,
+        decoded: &mut ArrayRef,
+        live_rows: &RowSet,
+        satisfaction: &[ConjunctSatisfaction],
+        root_dtype: Option<&DType>,
+    ) -> VortexResult<bool> {
+        let bp = Arc::clone(&self.blueprint);
+        let mut cur_rows = live_rows.clone();
+        for (c_idx, conj) in bp.conjuncts.iter().enumerate() {
+            if satisfaction
+                .get(c_idx)
+                .is_some_and(ConjunctSatisfaction::is_all)
+            {
+                continue;
+            }
+            let len = decoded.len();
+            if len == 0 {
+                return Ok(false);
+            }
+            let eval_mask = decoded
+                .clone()
+                .apply_bound(&conj.eval)?
+                .execute::<BoolArray>(&mut self.exec_ctx)?
+                .to_mask_fill_null_false(&mut self.exec_ctx)?;
+            let final_mask = match satisfaction.get(c_idx) {
+                Some(ConjunctSatisfaction::Partial(sat_rs)) => {
+                    let sat_inter = cur_rows.intersect(sat_rs);
+                    if sat_inter.is_empty() {
+                        eval_mask
+                    } else {
+                        let sat_pos = Self::subset_positional_mask(&cur_rows, &sat_inter);
+                        Mask::from_buffer(&eval_mask.to_bit_buffer() | &sat_pos.to_bit_buffer())
+                    }
+                }
+                _ => eval_mask,
+            };
+            let surv = final_mask.true_count();
+            if surv == 0 {
+                return Ok(false);
+            }
+            if surv < len {
+                *decoded = decoded.filter(final_mask.clone())?;
+                cur_rows = Self::narrow_active_rows(&cur_rows, &final_mask, surv);
+            }
+        }
+
+        if !self.dyn_filtered_this_lease
+            && let Some(snap) = self.cached_dyn_snap.clone()
+            && !snap.is_empty()
+        {
+            if snap.is_always_false() {
+                return Ok(false);
+            }
+            let root_sf = root_dtype.and_then(DType::as_struct_fields_opt);
+            for &(col_id, ref col_filter) in snap.columns() {
+                let len = decoded.len();
+                if len == 0 {
+                    return Ok(false);
+                }
+                let col_arr_opt = if let Some(st) = decoded.as_opt::<vortex_array::arrays::Struct>()
+                {
+                    let target_name = root_sf
+                        .and_then(|sf| sf.field_name(col_id.0).cloned())
+                        .or_else(|| st.names().get(col_id.0).cloned());
+                    target_name
+                        .and_then(|nm| st.names().iter().position(|n| *n == nm))
+                        .map(|pos| st.unmasked_field(pos).clone())
+                } else if col_id == FieldId(0) {
+                    Some(decoded.clone())
+                } else {
+                    None
+                };
+                if let Some(col_arr) = col_arr_opt {
+                    let m = col_filter.eval_array(&col_arr, len, &mut self.exec_ctx)?;
+                    let surv = m.true_count();
+                    if surv == 0 {
+                        return Ok(false);
+                    }
+                    if surv < len {
+                        *decoded = decoded.filter(m)?;
+                    }
+                }
+            }
+        }
+
+        Ok(!decoded.is_empty())
+    }
+
+    fn decode_lease(
+        &mut self,
+        lease: &Lease,
+        satisfaction: &[ConjunctSatisfaction],
+        bufs: &ReadBuffers,
+    ) -> VortexResult<Progress> {
+        let residual = self.needs_residual_filter(satisfaction);
+        let root_dtype = Self::plan_dtype(&lease.plan).cloned();
+
         if self.blueprint.is_aggregate() {
             let agg_cols = self.blueprint.masks.agg_cols.clone();
-            if agg_cols.is_empty() {
+            if !residual && agg_cols.is_empty() {
                 self.agg_state.fold_row_count(lease.live_rows.len())?;
             } else {
+                let needed = if self.has_active_dynamic_cols() && !self.dyn_filtered_this_lease {
+                    ColMask::all()
+                } else if residual {
+                    self.blueprint.masks.total_cols.clone()
+                } else {
+                    agg_cols.clone()
+                };
                 let slot0 = self.blueprint.slot_for_field_id(FieldId(0));
-                let agg_arr = if (Self::peel_dict_plan(&lease.plan).is_some()
-                    || matches!(lease.plan.as_ref(), Plan::Leaf(_)))
+                let mut agg_arr = if !residual
+                    && (Self::peel_dict_plan(&lease.plan).is_some()
+                        || matches!(lease.plan.as_ref(), Plan::Leaf(_)))
                     && let Some(cached) = self.col_cache.get(slot0, &lease.live_rows)
                 {
                     cached.clone()
                 } else {
-                    self.decode_plan_with_cols(&lease.plan, &lease.live_rows, bufs, &agg_cols)?
+                    self.decode_plan_with_cols(&lease.plan, &lease.live_rows, bufs, &needed)?
                 };
-                let reqs = self.blueprint.aggregates().to_vec();
-                self.agg_state
-                    .fold_batch(&agg_arr, &reqs, &mut self.exec_ctx)?;
+                if residual
+                    && !self.apply_residual_filters_to_decoded(
+                        &mut agg_arr,
+                        &lease.live_rows,
+                        satisfaction,
+                        root_dtype.as_ref(),
+                    )?
+                {
+                    if let Some(guard) = self.span_guard.take() {
+                        drop(guard);
+                    } else if let Some(ref ob) = self.order_buffer {
+                        drop(ob.guard(lease.row_range.clone()));
+                    }
+                    self.stats.yields += 1;
+                    return Ok(Progress::Yield);
+                }
+                if agg_cols.is_empty() {
+                    self.agg_state
+                        .fold_row_count(u64::try_from(agg_arr.len()).unwrap_or(0))?;
+                } else {
+                    let reqs = self.blueprint.aggregates().to_vec();
+                    self.agg_state
+                        .fold_batch(&agg_arr, &reqs, &mut self.exec_ctx)?;
+                }
             }
             if let Some(guard) = self.span_guard.take() {
                 drop(guard);
@@ -1853,15 +3678,64 @@ impl Worker {
             return Ok(Progress::Yield);
         }
 
+        let Emit::Project(proj_expr) = self.blueprint.emit.clone() else {
+            vortex_error::vortex_bail!("Expected Emit::Project in non-aggregate decode_lease");
+        };
+
         let slot0 = self.blueprint.slot_for_field_id(FieldId(0));
-        let arr = if (Self::peel_dict_plan(&lease.plan).is_some()
-            || matches!(lease.plan.as_ref(), Plan::Leaf(_)))
+        let mut decoded = if !residual
+            && self.blueprint.masks.project_cols.is_empty()
+            && !matches!(lease.plan.as_ref(), Plan::Struct { .. })
+        {
+            let row_len = usize::try_from(lease.live_rows.len()).unwrap_or(0);
+            StructArray::try_new(
+                FieldNames::empty(),
+                Vec::new(),
+                row_len,
+                Validity::NonNullable,
+            )?
+            .into_array()
+        } else if !residual
+            && (Self::peel_dict_plan(&lease.plan).is_some()
+                || matches!(lease.plan.as_ref(), Plan::Leaf(_)))
             && let Some(cached) = self.col_cache.get(slot0, &lease.live_rows)
         {
             cached.clone()
+        } else if residual {
+            let needed = if self.has_active_dynamic_cols() && !self.dyn_filtered_this_lease {
+                ColMask::all()
+            } else {
+                self.blueprint.masks.total_cols.clone()
+            };
+            self.decode_plan_with_cols(&lease.plan, &lease.live_rows, bufs, &needed)?
         } else {
             self.decode_plan(&lease.plan, &lease.live_rows, bufs)?
         };
+
+        if residual
+            && !self.apply_residual_filters_to_decoded(
+                &mut decoded,
+                &lease.live_rows,
+                satisfaction,
+                root_dtype.as_ref(),
+            )?
+        {
+            if let Some(guard) = self.span_guard.take() {
+                drop(guard);
+            } else if let Some(ref ob) = self.order_buffer {
+                drop(ob.guard(lease.row_range.clone()));
+            }
+            self.stats.yields += 1;
+            return Ok(Progress::Yield);
+        }
+
+        let arr = if Self::is_direct_projection(&proj_expr, decoded.dtype()) {
+            decoded
+        } else {
+            let applied = decoded.apply_bound(&proj_expr)?;
+            Self::execute_projected_array(applied, &mut self.exec_ctx)?
+        };
+
         let n = u64::try_from(arr.len()).unwrap_or(u64::MAX);
         if let Some(ref ob) = self.order_buffer {
             let guard = self
@@ -1926,6 +3800,58 @@ impl Worker {
             }
         }
         Ok(Progress::Batch(arr))
+    }
+
+    fn is_direct_projection(proj_expr: &BoundExpression, decoded_dtype: &DType) -> bool {
+        if proj_expr.is_root() {
+            return true;
+        }
+        if let Some(FieldSelection::Include(_)) = proj_expr.as_opt::<Select>()
+            && proj_expr.children().len() == 1
+            && proj_expr.child(0).is_root()
+            && decoded_dtype == proj_expr.dtype()
+        {
+            return true;
+        }
+        false
+    }
+
+    fn contains_scalar_fn(arr: &ArrayRef) -> bool {
+        if arr.is::<AnyScalarFn>() {
+            return true;
+        }
+        arr.children().iter().any(Self::contains_scalar_fn)
+    }
+
+    fn execute_projected_array(arr: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        let arr = if arr.is::<AnyScalarFn>() {
+            arr.execute::<Columnar>(ctx)?.into_array()
+        } else {
+            arr
+        };
+        if !Self::contains_scalar_fn(&arr) {
+            return Ok(arr);
+        }
+        if let Some(st) = arr.as_opt::<vortex_array::arrays::Struct>() {
+            let nfields = st.struct_fields().nfields();
+            let names = st.names().clone();
+            let len = arr.len();
+            let validity = st.struct_validity();
+            let mut new_fields = Vec::with_capacity(nfields);
+            for i in 0..nfields {
+                new_fields.push(Self::execute_projected_array(
+                    st.unmasked_field(i).clone(),
+                    ctx,
+                )?);
+            }
+            return Ok(StructArray::try_new(names, new_fields, len, validity)?.into_array());
+        }
+        if let Some(dict) = arr.as_opt::<vortex_array::arrays::Dict>() {
+            let codes = Self::execute_projected_array(dict.codes().clone(), ctx)?;
+            let values = Self::execute_projected_array(dict.values().clone(), ctx)?;
+            return Ok(DictArray::try_new(codes, values)?.into_array());
+        }
+        Ok(arr.execute::<vortex_array::Canonical>(ctx)?.into_array())
     }
 
     fn decode_column_plan(
@@ -2019,7 +3945,7 @@ impl Worker {
                 let field_names: FieldNames = names.into_iter().collect();
                 Ok(StructArray::try_new(field_names, cols, len, validity)?.into_array())
             }
-            Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => {
+            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
                 self.decode_plan_with_masks(data, rows, bufs, masks, is_root)
             }
             Plan::Concat {
@@ -2062,308 +3988,24 @@ impl Worker {
                 Ok(DictArray::try_new(codes_arr, values_arr)?.into_array())
             }
             Plan::Nested(nested) => {
-                let mut io_cx =
-                    IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
-                let waker = Waker::noop();
-                let mut cx = Context::from_waker(waker);
-                let mut fut = nested.execute(rows, masks, &mut io_cx);
-                match fut.as_mut().poll(&mut cx) {
-                    Poll::Ready(res) => res,
-                    Poll::Pending => {
-                        vortex_error::vortex_bail!(
-                            "NestedNode::execute yielded Pending in decode_plan"
-                        )
-                    }
-                }
-            }
-            _ => vortex_error::vortex_bail!("unsupported Plan variant in Worker::decode_plan"),
-        }
-    }
-}
-
-enum Utf8ByteMatcher<'a> {
-    Contains(memchr::memmem::Finder<'a>),
-    StartsWith(&'a [u8]),
-    EndsWith(&'a [u8]),
-}
-
-impl Utf8ByteMatcher<'_> {
-    #[inline]
-    fn matches(&self, slice: &[u8]) -> bool {
-        match self {
-            Self::Contains(finder) => finder.find(slice).is_some(),
-            Self::StartsWith(prefix) => slice.starts_with(prefix),
-            Self::EndsWith(suffix) => slice.ends_with(suffix),
-        }
-    }
-}
-
-impl Worker {
-    /// Evaluates a residual `PredicateExpr` vectorized over decoded `(FieldId, ArrayRef)` columns,
-    /// preserving SQL 3-valued logic via nullable `BoolArray` + `to_mask_fill_null_false()`.
-    pub fn eval_predicate(
-        expr: &PredicateExpr,
-        cols: &[(FieldId, ArrayRef)],
-        len: usize,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Mask> {
-        if let PredicateExpr::CustomPredicate {
-            cols: arg_cols,
-            eval,
-        } = expr
-        {
-            let mut inputs = Vec::with_capacity(arg_cols.len());
-            for cid in arg_cols {
-                let arr = cols
+                let ptr_id = Arc::as_ptr(nested) as *const () as usize;
+                if let Some((_, arr)) = self
+                    .nested_cache
                     .iter()
-                    .find(|(id, _)| id == cid)
-                    .map(|(_, a)| a.clone())
-                    .ok_or_else(|| {
-                        vortex_error::vortex_err!("missing col {:?} for CustomPredicate", cid)
-                    })?;
-                inputs.push(arr);
-            }
-            return eval(&inputs, len, ctx);
-        }
-        let bool_arr = Self::eval_predicate_bool(expr, cols, len, ctx)?;
-        bool_arr
-            .execute::<BoolArray>(ctx)?
-            .to_mask_fill_null_false(ctx)
-    }
-
-    fn map_compare_op(op: CompareOp) -> CompareOperator {
-        match op {
-            CompareOp::Eq => CompareOperator::Eq,
-            CompareOp::NotEq => CompareOperator::NotEq,
-            CompareOp::Lt => CompareOperator::Lt,
-            CompareOp::Lte => CompareOperator::Lte,
-            CompareOp::Gt => CompareOperator::Gt,
-            CompareOp::Gte => CompareOperator::Gte,
-        }
-    }
-
-    fn map_compare_mode(mode: CompareMode) -> VxCompareMode {
-        match mode {
-            CompareMode::Float => VxCompareMode::new(FloatOrder::Ieee754),
-            CompareMode::TotalOrder => VxCompareMode::TOTAL_ORDER,
-        }
-    }
-
-    fn eval_predicate_bool(
-        expr: &PredicateExpr,
-        cols: &[(FieldId, ArrayRef)],
-        len: usize,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
-        match expr {
-            PredicateExpr::Literal(b) => Ok(ConstantArray::new(*b, len).into_array()),
-            PredicateExpr::Not(inner) => {
-                let v = Self::eval_predicate_bool(inner, cols, len, ctx)?;
-                v.not()
-            }
-            PredicateExpr::And(children) => {
-                let mut acc = ConstantArray::new(true, len).into_array();
-                for child in children {
-                    let rhs = Self::eval_predicate_bool(child, cols, len, ctx)?;
-                    acc = acc.boolean(rhs, BooleanOperator::And)?;
-                }
-                Ok(acc)
-            }
-            PredicateExpr::Or(lhs, rhs) => {
-                let l = Self::eval_predicate_bool(lhs, cols, len, ctx)?;
-                let r = Self::eval_predicate_bool(rhs, cols, len, ctx)?;
-                l.boolean(r, BooleanOperator::Or)
-            }
-            PredicateExpr::Contains { col, needle } => {
-                let arr = cols
-                    .iter()
-                    .find(|(id, _)| id == col)
-                    .map(|(_, a)| a)
-                    .ok_or_else(|| {
-                        vortex_error::vortex_err!("missing col {:?} for Contains", col)
-                    })?;
-                let matcher =
-                    Utf8ByteMatcher::Contains(memchr::memmem::Finder::new(needle.as_bytes()));
-                Self::eval_utf8_bytes_array(arr, &matcher, ctx)
-            }
-            PredicateExpr::StartsWith { col, prefix } => {
-                let arr = cols
-                    .iter()
-                    .find(|(id, _)| id == col)
-                    .map(|(_, a)| a)
-                    .ok_or_else(|| {
-                        vortex_error::vortex_err!("missing col {:?} for StartsWith", col)
-                    })?;
-                let matcher = Utf8ByteMatcher::StartsWith(prefix.as_bytes());
-                Self::eval_utf8_bytes_array(arr, &matcher, ctx)
-            }
-            PredicateExpr::EndsWith { col, suffix } => {
-                let arr = cols
-                    .iter()
-                    .find(|(id, _)| id == col)
-                    .map(|(_, a)| a)
-                    .ok_or_else(|| {
-                        vortex_error::vortex_err!("missing col {:?} for EndsWith", col)
-                    })?;
-                let matcher = Utf8ByteMatcher::EndsWith(suffix.as_bytes());
-                Self::eval_utf8_bytes_array(arr, &matcher, ctx)
-            }
-            PredicateExpr::IsNull(col) => {
-                let arr = cols
-                    .iter()
-                    .find(|(id, _)| id == col)
-                    .map(|(_, a)| a)
-                    .ok_or_else(|| vortex_error::vortex_err!("missing col {:?} for IsNull", col))?;
-                let mask = !arr.validity()?.execute_mask(len, ctx)?;
-                Ok(BoolArray::new(mask.to_bit_buffer(), Validity::NonNullable).into_array())
-            }
-            PredicateExpr::IsNotNull(col) => {
-                let arr = cols
-                    .iter()
-                    .find(|(id, _)| id == col)
-                    .map(|(_, a)| a)
-                    .ok_or_else(|| {
-                        vortex_error::vortex_err!("missing col {:?} for IsNotNull", col)
-                    })?;
-                let mask = arr.validity()?.execute_mask(len, ctx)?;
-                Ok(BoolArray::new(mask.to_bit_buffer(), Validity::NonNullable).into_array())
-            }
-            PredicateExpr::Compare { op, mode, col, lit } => {
-                let arr = cols
-                    .iter()
-                    .find(|(id, _)| id == col)
-                    .map(|(_, a)| a)
-                    .ok_or_else(|| {
-                        vortex_error::vortex_err!("missing col {:?} for Compare", col)
-                    })?;
-                let rhs = ConstantArray::new(lit.clone(), len).into_array();
-                arr.compare(
-                    rhs,
-                    Self::map_compare_op(*op),
-                    Self::map_compare_mode(*mode),
-                )
-            }
-            PredicateExpr::ColCmp { lhs, op, rhs, mode } => {
-                let lhs_arr = cols
-                    .iter()
-                    .find(|(id, _)| id == lhs)
-                    .map(|(_, a)| a)
-                    .ok_or_else(|| {
-                        vortex_error::vortex_err!("missing lhs col {:?} for ColCmp", lhs)
-                    })?;
-                let rhs_arr = cols
-                    .iter()
-                    .find(|(id, _)| id == rhs)
-                    .map(|(_, a)| a.clone())
-                    .ok_or_else(|| {
-                        vortex_error::vortex_err!("missing rhs col {:?} for ColCmp", rhs)
-                    })?;
-                lhs_arr.compare(
-                    rhs_arr,
-                    Self::map_compare_op(*op),
-                    Self::map_compare_mode(*mode),
-                )
-            }
-            PredicateExpr::Column(col) => cols
-                .iter()
-                .find(|(id, _)| id == col)
-                .map(|(_, a)| a.clone())
-                .ok_or_else(|| vortex_error::vortex_err!("missing col {:?} for Column", col)),
-            PredicateExpr::Fallible { op, .. } => {
-                vortex_error::vortex_bail!("fallible predicate {op} not supported in residual eval")
-            }
-            PredicateExpr::CustomScalar {
-                func,
-                cols: arg_cols,
-            } => {
-                let mut inputs = Vec::with_capacity(arg_cols.len());
-                for cid in arg_cols {
-                    let arr = cols
-                        .iter()
-                        .find(|(id, _)| id == cid)
-                        .map(|(_, a)| a.clone())
-                        .ok_or_else(|| {
-                            vortex_error::vortex_err!(
-                                "missing col {:?} for CustomScalar({})",
-                                cid,
-                                func.name()
-                            )
-                        })?;
-                    inputs.push(arr);
-                }
-                if inputs.len() == 1
-                    && func.is_null_strict()
-                    && func.is_infallible()
-                    && let Some(dict) = inputs[0].as_opt::<vortex_array::arrays::Dict>()
+                    .find(|((p, r, m), _)| *p == ptr_id && r == rows && m.as_slice() == masks)
                 {
-                    let vals = dict.values().clone();
-                    let val_bools = func.eval(std::slice::from_ref(&vals), vals.len())?;
-                    return DictArray::try_new(dict.codes().clone(), val_bools)
-                        .map(IntoArray::into_array);
+                    return Ok(arr.clone());
                 }
-                func.eval(&inputs, len)
+                vortex_error::vortex_bail!(
+                    "Internal error: NestedNode cache miss in Worker::decode_plan_with_masks"
+                )
             }
-            PredicateExpr::CustomPredicate {
-                cols: arg_cols,
-                eval,
-            } => {
-                let mut inputs = Vec::with_capacity(arg_cols.len());
-                for cid in arg_cols {
-                    let arr = cols
-                        .iter()
-                        .find(|(id, _)| id == cid)
-                        .map(|(_, a)| a.clone())
-                        .ok_or_else(|| {
-                            vortex_error::vortex_err!("missing col {:?} for CustomPredicate", cid)
-                        })?;
-                    inputs.push(arr);
-                }
-                let mask = eval(&inputs, len, ctx)?;
-                Ok(BoolArray::new(mask.to_bit_buffer(), Validity::NonNullable).into_array())
+            Plan::Lazy(_) => {
+                vortex_error::vortex_bail!(
+                    "Internal error: unexpanded Plan::Lazy in Worker::decode_plan_with_masks"
+                )
             }
         }
-    }
-
-    fn eval_utf8_bytes_array(
-        arr: &ArrayRef,
-        matcher: &Utf8ByteMatcher<'_>,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
-        if let Some(dict) = arr.as_opt::<vortex_array::arrays::Dict>() {
-            let val_bools = Self::eval_utf8_bytes_array(dict.values(), matcher, ctx)?;
-            return vortex_array::arrays::DictArray::try_new(dict.codes().clone(), val_bools)
-                .map(IntoArray::into_array);
-        }
-        if let Some(chunked) = arr.as_opt::<vortex_array::arrays::Chunked>() {
-            let mut out_chunks = Vec::with_capacity(chunked.nchunks());
-            for i in 0..chunked.nchunks() {
-                out_chunks.push(Self::eval_utf8_bytes_array(chunked.chunk(i), matcher, ctx)?);
-            }
-            return vortex_array::arrays::ChunkedArray::try_new(
-                out_chunks,
-                vortex_array::dtype::DType::Bool(arr.dtype().nullability()),
-            )
-            .map(IntoArray::into_array);
-        }
-        let vbv = arr
-            .clone()
-            .execute::<vortex_array::arrays::VarBinViewArray>(ctx)?;
-        let views = vbv.views();
-        let flags = views.iter().map(|v| {
-            let slice: &[u8] = if v.is_inlined() {
-                v.as_inlined().value()
-            } else {
-                let view = v.as_view();
-                let off = view.offset as usize;
-                let len = view.size as usize;
-                &vbv.buffer(view.buffer_index as usize).as_slice()[off..off + len]
-            };
-            matcher.matches(slice)
-        });
-        Ok(
-            BoolArray::new(vortex_buffer::BitBuffer::from_iter(flags), arr.validity()?)
-                .into_array(),
-        )
     }
 }
 
@@ -2372,5 +4014,8 @@ impl Drop for Worker {
         self.flush_telemetry();
         let _ = self.span_guard.take();
         let _ = self.pending_io.take();
+        let _ = self.pending_evidence.take();
+        let _ = self.pending_node.take();
+        self.nested_cache.clear();
     }
 }

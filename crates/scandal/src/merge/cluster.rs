@@ -239,19 +239,16 @@ impl ZoneClusterPlanner {
         let initial: Vec<Option<i64>> = runs.iter().map(|r| r.first().copied()).collect();
         let mut tree = LoserTree::new(initial, policy, Ord::cmp);
         let mut out = Vec::new();
-        loop {
-            match tree.next_step(
-                |src| {
-                    pos[src] += 1;
-                    runs[src].get(pos[src]).copied()
-                },
-                Ord::cmp,
-            ) {
-                MergeOutput::Single { key, .. }
-                | MergeOutput::LastWrite { key, .. }
-                | MergeOutput::Combined { key, .. } => out.push(key),
-                MergeOutput::Done => break,
-            }
+        while let MergeOutput::Single { key, .. }
+        | MergeOutput::LastWrite { key, .. }
+        | MergeOutput::Combined { key, .. } = tree.next_step(
+            |src| {
+                pos[src] += 1;
+                runs[src].get(pos[src]).copied()
+            },
+            Ord::cmp,
+        ) {
+            out.push(key);
         }
         out
     }

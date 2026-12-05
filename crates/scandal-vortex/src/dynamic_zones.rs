@@ -22,12 +22,18 @@ use vortex_layout::layouts::zoned::{MAX_IS_TRUNCATED, MIN_IS_TRUNCATED, Zoned};
 use vortex_layout::segments::{SegmentFuture, SegmentId, SegmentSource};
 use vortex_session::VortexSession;
 
+use scandal::compile::ZoneStats;
 use scandal::host::DynamicValue;
 use scandal::io::ObjectId;
-use scandal::plan::{AggRequest, FieldId, IoCx, Plan, StatExpr, ZoneBounds, ZoneMask, ZoneSource};
+use scandal::plan::{
+    AggRequest, EvidenceSource, FieldId, FieldMaskOps, IoCx, Plan, ZoneBounds, ZoneMask,
+};
+use vortex_array::ArrayRef;
+use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
-use vortex_array::dtype::Nullability;
+use vortex_array::dtype::{DType, Nullability};
+use vortex_array::expr::BoundExpression;
 
 use crate::{VortexLowerCx, VortexLowererRegistry, VortexSharedState};
 
@@ -48,7 +54,7 @@ struct SingleVortexZoneStats {
     cols: Arc<FxHashMap<FieldId, (Option<Scalar>, Option<Scalar>)>>,
 }
 
-impl ZoneSource for SingleVortexZoneStats {
+impl EvidenceSource for SingleVortexZoneStats {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
             zone_len: self.rows.max(1),
@@ -56,17 +62,34 @@ impl ZoneSource for SingleVortexZoneStats {
         }
     }
 
-    fn eval_stat_expr(
+    fn bind_zone_stat(
         &self,
-        _expr: &StatExpr,
+        input: &BoundExpression,
+        agg: &AggregateFnRef,
+        stat_dtype: &DType,
         _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<ZoneMask>> {
-        let non_empty = self.rows > 0;
-        Box::pin(async move {
-            Ok(ZoneMask {
-                live: vec![non_empty],
-            })
-        })
+    ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
+        if self.rows == 0
+            || !FieldMaskOps::pure_field_path(input).is_some_and(|fp| fp.parts().len() <= 1)
+        {
+            return Box::pin(async { Ok(None) });
+        }
+        let Some(col_id) = FieldMaskOps::top_field_id(input) else {
+            return Box::pin(async { Ok(None) });
+        };
+        let Some((lo, hi)) = self.cols.get(&col_id) else {
+            return Box::pin(async { Ok(None) });
+        };
+        let zs = ZoneStats {
+            min: lo.as_ref().map(ZoneStats::widen_min_zero),
+            max: hi.as_ref().map(ZoneStats::widen_max_zero),
+            null_count: None,
+            nan_count: (!input.dtype().is_float()).then_some(0),
+            is_exact: lo.is_some() && hi.is_some(),
+        };
+        let bounds = self.zone_bounds();
+        let res = ZoneStats::bind_stat_array(&[Some(zs)], &bounds, input.dtype(), agg, stat_dtype);
+        Box::pin(async move { res })
     }
 
     fn eval_aggregate(
@@ -99,12 +122,12 @@ impl ZoneSource for SingleVortexZoneStats {
 }
 
 /// Lowers a Vortex file (`Footer` + raw file `Bytes` or tail-cached segments) into a `Plan::Concat`
-/// of per-zone `Plan::Zoned` children so mid-scan [`scandal::host::DynamicFilter`] pushdown prunes
+/// of per-zone `Plan::Indexed` children so mid-scan [`scandal::host::DynamicFilter`] pushdown prunes
 /// remaining intra-file Vortex zones in 0 leaf I/O.
 pub struct VortexDynamicZones;
 
 impl VortexDynamicZones {
-    /// Builds a zone-partitioned Vortex `Plan` whose `Plan::Zoned` children expose exact per-zone
+    /// Builds a zone-partitioned Vortex `Plan` whose `Plan::Indexed` children expose exact per-zone
     /// `(Min, Max)` summaries for `indexed_cols` directly from the `ZonedLayout` stats segments.
     pub fn build_zoned_plan(
         footer: &Footer,
@@ -246,9 +269,9 @@ impl VortexDynamicZones {
                 }
             }
             let child_data = base_cx.with_row_window(Some(win)).lower(root)?;
-            let zoned_child = Arc::new(Plan::Zoned {
+            let zoned_child = Arc::new(Plan::Indexed {
                 data: child_data,
-                zones: Arc::new(SingleVortexZoneStats {
+                evidence: Arc::new(SingleVortexZoneStats {
                     rows: end - pos,
                     cols: Arc::new(col_map),
                 }),

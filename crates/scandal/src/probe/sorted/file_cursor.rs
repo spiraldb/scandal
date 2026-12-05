@@ -191,7 +191,7 @@ impl<K: ProbeKey> SortedFileState<K> {
 
 fn flatten_sorted_chunks<K>(plan: &Arc<Plan>, offset: &mut u64, out: &mut Vec<SortedChunkPlan<K>>) {
     match plan.as_ref() {
-        Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => {
+        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
             flatten_sorted_chunks(data, offset, out);
         }
         Plan::Concat { children, .. } => {

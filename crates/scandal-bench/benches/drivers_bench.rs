@@ -42,9 +42,10 @@ use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use roaring::RoaringTreemap;
-use scandal::compile::{Blueprint, CompareMode, CompareOp, PredicateExpr};
+use scandal::compile::Blueprint;
 use scandal::io::{ReadBatchBuilder, ReadBatchStep, ReadTarget};
 use scandal::merge::{CombineMode, Merge, MergeProgress};
+use scandal::plan::{col, gt_eq, lit};
 use scandal::semi_join::SemiJoinOrderMode;
 use scandal::split::SplitProgress;
 use scandal::{
@@ -63,7 +64,6 @@ use scandal_vortex::{
     VortexSemiJoinZones,
 };
 use vortex::VortexSessionDefault;
-use vortex::scalar::Scalar;
 use vortex_array::VortexSessionExecute;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, FieldNames, Nullability, StructFields};
@@ -702,12 +702,6 @@ async fn bench_semi_join_parquet(
     let order = SortOrder::ascending_sql();
     let mut samples = Vec::with_capacity(iters);
 
-    let key_marker = PredicateExpr::Or(
-        Box::new(PredicateExpr::IsNull(FieldId(0))),
-        Box::new(PredicateExpr::IsNotNull(FieldId(0))),
-    );
-    let meta_conjuncts = Blueprint::compile(Some(&key_marker), proj_mask.clone()).conjuncts;
-
     for iter in 0..=iters {
         if let Some(t) = throttled {
             prime_s3_bdp(t, path, file_size).await?;
@@ -748,9 +742,10 @@ async fn bench_semi_join_parquet(
             let meta_fut = async {
                 let mut io_cx = IoCx::new(&scheduler, &mut sess, Some(&scope));
                 let (meta, schema_map, surviving_rgs) = loader
-                    .load_pruned_with_options(
+                    .load_pruned_with_extra_cols(
                         &proj_mask,
-                        &meta_conjuncts,
+                        &[],
+                        &[FieldId(0)],
                         true,
                         session,
                         &mut io_cx,
@@ -1083,7 +1078,7 @@ async fn bench_full_scan_vortex(
         }
 
         let field = build_arrow_target_field_fast(session, &dtype, cols)?;
-        let bp = Arc::new(Blueprint::compile(None, proj_mask.clone()));
+        let bp = Arc::new(Blueprint::compile(&dtype, None, proj_mask.clone())?);
         let scan = Arc::new(Scan::open_with_scheduler(
             plan,
             bp,
@@ -1131,7 +1126,6 @@ async fn bench_full_scan_parquet(
 ) -> BenchResult<(f64, Option<ThrottledMetrics>)> {
     let is_cloud = local_fs_path.is_none();
     let proj_mask = ColMask::from_indices(cols.iter().copied().map(FieldId).collect());
-    let bp = Arc::new(Blueprint::compile(None, proj_mask.clone()));
     let mut samples = Vec::with_capacity(iters);
 
     for iter in 0..=iters {
@@ -1202,9 +1196,10 @@ async fn bench_full_scan_parquet(
         }
         scheduler.flush(&mut retain_sess, Some(&retain_scope));
 
+        let bp = Arc::new(Blueprint::compile(plan.dtype(), None, proj_mask.clone())?);
         let scan = Arc::new(Scan::open_with_scheduler(
             plan,
-            Arc::clone(&bp),
+            bp,
             Arc::clone(&scheduler),
             OrderMode::Unordered,
         ));
@@ -2080,7 +2075,6 @@ async fn bench_puffin_dv_vortex_nvme(
     iters: usize,
 ) -> BenchResult<f64> {
     let proj_mask = ColMask::from_indices(cols.iter().copied().map(FieldId).collect());
-    let bp = Arc::new(Blueprint::compile(None, proj_mask.clone()));
     let mut samples = Vec::with_capacity(iters);
 
     for iter in 0..=iters {
@@ -2181,9 +2175,10 @@ async fn bench_puffin_dv_vortex_nvme(
         )?;
 
         let field = build_arrow_target_field_fast(session, &dtype, cols)?;
+        let bp = Arc::new(Blueprint::compile(&dtype, None, proj_mask.clone())?);
         let scan = Arc::new(Scan::open_with_scheduler(
             deleted_plan,
-            Arc::clone(&bp),
+            bp,
             Arc::clone(&scheduler),
             OrderMode::Unordered,
         ));
@@ -2216,7 +2211,7 @@ async fn bench_puffin_dv_vortex_nvme(
 
 fn attach_dv_per_morsel(plan: &Arc<Plan>, dv: &RowSet, dtype: &DType) -> Arc<Plan> {
     let base = match plan.as_ref() {
-        Plan::Zoned { data, .. } => data,
+        Plan::Indexed { data, .. } => data,
         _ => plan,
     };
     if let Plan::Concat { children, .. } = base.as_ref() {
@@ -2316,13 +2311,8 @@ async fn bench_pruned_iceberg_zero_delete_io_s3(
     }
 
     let dt = vx_session.arrow().from_arrow_schema(schema.as_ref())?;
-    let pred = PredicateExpr::Compare {
-        op: CompareOp::Gte,
-        mode: CompareMode::TotalOrder,
-        col: FieldId(0),
-        lit: Scalar::from(10_400_i32),
-    };
-    let bp = Arc::new(Blueprint::compile(Some(&pred), ColMask::all()));
+    let pred = gt_eq(col("l_shipdate"), lit(10_400_i32)).bind(&dt)?;
+    let bp = Arc::new(Blueprint::project_all(&dt, Some(pred)));
 
     let mut samples = Vec::with_capacity(iters);
     for iter in 0..=iters {
@@ -2865,7 +2855,7 @@ fn collect_announce_reads(
                 collect_leaf_reads(&child, &rows, out);
             }
         }
-        Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => {
+        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
             collect_announce_reads(data, cols, out)?;
         }
         Plan::Concat { children, .. } => {

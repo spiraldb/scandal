@@ -1,23 +1,18 @@
-//! Miri-sound `PinnedNodeFuture` and sans-IO `ZoneSource` + `Blueprint` pruning driver for `Splitter`.
+//! Miri-sound `PinnedNodeFuture` and sans-IO `EvidenceSource` + `Blueprint` pruning driver for `Splitter`.
 
 use std::ops::Range;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use futures::future::BoxFuture;
-use rustc_hash::FxHashMap;
-use vortex_array::aggregate_fn::AggregateFnVTableExt;
-use vortex_array::aggregate_fn::NumericalAggregateOpts;
-use vortex_array::aggregate_fn::fns::count::Count;
-use vortex_array::aggregate_fn::fns::max::Max;
-use vortex_array::aggregate_fn::fns::min::Min;
-use vortex_array::dtype::{DType, PType};
-use vortex_array::scalar::{PValue, Scalar};
+use vortex_array::ExecutionCtx;
+use vortex_array::expr::BoundExpression;
 use vortex_error::VortexResult;
+use vortex_mask::Mask;
 
-use crate::compile::{Blueprint, FalsifyExpr, ZoneStats};
+use crate::compile::{Blueprint, EvidenceEvaluator};
 use crate::io::{IoScheduler, IoScope, IoSession};
-use crate::plan::{AggRequest, FieldId, IoCx, StatExpr, StatOp, ZoneBounds, ZoneMask, ZoneSource};
+use crate::plan::{EvidenceCost, EvidenceSource, IndexEvidence, IoCx, RowSet, ZoneBounds};
 
 struct TaskStorage<T: ?Sized + 'static, Arg> {
     owner: Arc<T>,
@@ -51,7 +46,7 @@ impl<T: ?Sized + 'static, Arg> Drop for InitAbortGuard<T, Arg> {
     }
 }
 
-/// Self-contained heap-pinned async plug-in task (`LazyNode::expand`, `ZoneSource::*`, `DeleteSource::*`).
+/// Self-contained heap-pinned async plug-in task (`LazyNode::expand`, `EvidenceSource::*`, `DeleteSource::*`).
 ///
 /// Each `PinnedNodeFuture` owns its own heap-allocated `TaskStorage` (including an independent
 /// `IoScope` and `IoSession` so concurrent frontier slots never alias `&mut IoSession`) and a
@@ -64,6 +59,7 @@ pub(crate) struct PinnedNodeFuture<
     fut: Option<BoxFuture<'static, Out>>,
     io_cx: *mut IoCx<'static>,
     storage: *mut TaskStorage<T, Arg>,
+    flushed_fetches: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 // SAFETY: `T: Send + Sync`, `Arg: Send + Sync`, `BoxFuture<'static, Out>: Send`, and each instance
@@ -95,6 +91,7 @@ impl<T: Send + Sync + ?Sized + 'static, Arg: Send + Sync + 'static, Out: Send + 
     {
         let scope = scheduler.scope();
         let session = scheduler.session(&scope);
+        let flushed_fetches = session.flushed_fetches_counter();
         let storage_ptr = Box::into_raw(Box::new(TaskStorage {
             owner,
             arg,
@@ -135,7 +132,14 @@ impl<T: Send + Sync + ?Sized + 'static, Arg: Send + Sync + 'static, Out: Send + 
             fut: Some(fut),
             io_cx: io_cx_ptr,
             storage: storage_ptr,
+            flushed_fetches,
         }
+    }
+
+    #[inline]
+    pub(crate) fn flushed_fetches(&self) -> usize {
+        self.flushed_fetches
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub(crate) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Out> {
@@ -181,84 +185,53 @@ impl<T: Send + Sync + ?Sized + 'static, Arg: Send + Sync + 'static, Out: Send + 
     }
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum AggQueryStep {
-    Min,
-    Max,
-    Count,
-}
-
 #[derive(Debug)]
 enum PrunePhase {
-    EvalStatExpr {
-        col_idx: usize,
-        task: PinnedNodeFuture<dyn ZoneSource, StatExpr, VortexResult<ZoneMask>>,
+    EvalFalsify {
+        c_idx: usize,
+        task:
+            PinnedNodeFuture<dyn EvidenceSource, (BoundExpression, ZoneBounds), VortexResult<Mask>>,
     },
-    EvalAggStats {
-        col_idx: usize,
-        step: AggQueryStep,
+    EvalIndex {
+        c_idx: usize,
         task: PinnedNodeFuture<
-            dyn ZoneSource,
-            (AggRequest, ZoneMask),
-            VortexResult<Vec<Option<Scalar>>>,
+            dyn EvidenceSource,
+            (BoundExpression, Range<u64>),
+            VortexResult<IndexEvidence>,
         >,
     },
 }
 
-/// Sans-IO state machine evaluating `Blueprint::conjuncts` against a `ZoneSource`.
+/// Sans-IO state machine evaluating `Blueprint::conjuncts` against an `EvidenceSource`.
 #[derive(Debug)]
-pub(crate) struct ZonedPruneDriver {
-    zones: Arc<dyn ZoneSource>,
-    root_dtype: DType,
+pub(crate) struct IndexedPruneDriver {
+    evidence: Arc<dyn EvidenceSource>,
+    total_rows: u64,
     bounds: ZoneBounds,
     blueprint: Arc<Blueprint>,
-    stat_cols: Vec<FieldId>,
-    agg_cols: Vec<(FieldId, Option<DType>)>,
     live: Vec<bool>,
-    col_mins: FxHashMap<FieldId, Vec<Option<Scalar>>>,
-    col_maxs: FxHashMap<FieldId, Vec<Option<Scalar>>>,
-    col_non_nulls: FxHashMap<FieldId, Vec<Option<u64>>>,
     phase: Option<PrunePhase>,
 }
 
-impl ZonedPruneDriver {
+impl IndexedPruneDriver {
     pub(crate) fn start(
-        zones: Arc<dyn ZoneSource>,
-        root_dtype: DType,
+        evidence: Arc<dyn EvidenceSource>,
+        total_rows: u64,
         blueprint: Arc<Blueprint>,
         scheduler: &Arc<IoScheduler>,
     ) -> Self {
-        let bounds = zones.zone_bounds();
+        let bounds = evidence.zone_bounds();
         let nzones = bounds.len();
-        let mut stat_cols = Vec::new();
-        let mut agg_cols: Vec<(FieldId, Option<DType>)> = Vec::new();
-
-        for c in &blueprint.conjuncts {
-            if let Some(ids) = c.filter_cols.indices() {
-                for &id in ids {
-                    if !stat_cols.contains(&id) {
-                        stat_cols.push(id);
-                    }
-                }
-            }
-            collect_falsify_cols(&c.falsify, &mut agg_cols);
-        }
-
         let mut driver = Self {
-            zones,
-            root_dtype,
+            evidence,
+            total_rows,
             bounds,
             blueprint,
-            stat_cols,
-            agg_cols,
             live: vec![true; nzones],
-            col_mins: FxHashMap::default(),
-            col_maxs: FxHashMap::default(),
-            col_non_nulls: FxHashMap::default(),
             phase: None,
         };
         if nzones > 0 {
-            driver.start_stat_or_agg(0, scheduler);
+            driver.advance_conjunct(0, scheduler);
         }
         driver
     }
@@ -267,7 +240,7 @@ impl ZonedPruneDriver {
         self.bounds.len()
     }
 
-    /// Polls active `ZoneSource` futures; returns `Poll::Ready(Ok(Some(surviving_runs)))` when
+    /// Polls active `EvidenceSource` futures; returns `Poll::Ready(Ok(Some(surviving_runs)))` when
     /// partial zones survive, `Poll::Ready(Ok(None))` when all zones survive unpruned, or
     /// `Poll::Ready(Ok(Some(vec![])))` when 100% of zones are pruned.
     pub(crate) fn poll(
@@ -286,18 +259,20 @@ impl ZonedPruneDriver {
             };
 
             match &mut phase {
-                PrunePhase::EvalStatExpr { col_idx, task } => match task.poll(cx) {
-                    Poll::Ready(Ok(mask)) => {
-                        for (z, &is_live) in mask.live.iter().enumerate().take(nzones) {
-                            if !is_live {
+                PrunePhase::EvalFalsify { c_idx, task } => match task.poll(cx) {
+                    Poll::Ready(Ok(falsified_mask)) => {
+                        for z in 0..nzones.min(falsified_mask.len()) {
+                            if falsified_mask.value(z) {
                                 self.live[z] = false;
                             }
                         }
                         if self.live.iter().all(|&b| !b) {
                             return Poll::Ready(Ok(Some(Vec::new())));
                         }
-                        let next_idx = *col_idx + 1;
-                        self.start_stat_or_agg(next_idx, scheduler);
+                        let cur_c = *c_idx;
+                        if !self.maybe_start_index(cur_c, scheduler) {
+                            self.advance_conjunct(cur_c + 1, scheduler);
+                        }
                     }
                     Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                     Poll::Pending => {
@@ -305,30 +280,23 @@ impl ZonedPruneDriver {
                         return Poll::Pending;
                     }
                 },
-                PrunePhase::EvalAggStats {
-                    col_idx,
-                    step,
-                    task,
-                } => match task.poll(cx) {
-                    Poll::Ready(Ok(summaries)) => {
-                        let (col, target_dt) = self.agg_cols[*col_idx].clone();
-                        match *step {
-                            AggQueryStep::Min => {
-                                let vals = extract_scalars(&summaries, nzones, target_dt.as_ref());
-                                self.col_mins.insert(col, vals);
-                                self.start_agg_step(*col_idx, AggQueryStep::Max, scheduler);
+                PrunePhase::EvalIndex { c_idx, task } => match task.poll(cx) {
+                    Poll::Ready(Ok(ev)) => {
+                        if let IndexEvidence::Candidates(cand) | IndexEvidence::Exact(cand) = ev {
+                            for (z, is_live) in self.live.iter_mut().enumerate() {
+                                if *is_live
+                                    && let Some(r) = self.bounds.range(z)
+                                    && cand.intersect(&RowSet::from_range(r)).is_empty()
+                                {
+                                    *is_live = false;
+                                }
                             }
-                            AggQueryStep::Max => {
-                                let vals = extract_scalars(&summaries, nzones, target_dt.as_ref());
-                                self.col_maxs.insert(col, vals);
-                                self.start_agg_step(*col_idx, AggQueryStep::Count, scheduler);
-                            }
-                            AggQueryStep::Count => {
-                                let counts = extract_counts(&summaries, nzones);
-                                self.col_non_nulls.insert(col, counts);
-                                self.start_agg_col(*col_idx + 1, scheduler);
+                            if self.live.iter().all(|&b| !b) {
+                                return Poll::Ready(Ok(Some(Vec::new())));
                             }
                         }
+                        let next_c = *c_idx + 1;
+                        self.advance_conjunct(next_c, scheduler);
                     }
                     Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                     Poll::Pending => {
@@ -340,165 +308,46 @@ impl ZonedPruneDriver {
         }
     }
 
-    fn start_stat_or_agg(&mut self, stat_idx: usize, scheduler: &Arc<IoScheduler>) {
-        if let Some(&col) = self.stat_cols.get(stat_idx) {
-            let expr = StatExpr {
-                column: col,
-                op: StatOp::Min,
-            };
-            let zones = Arc::clone(&self.zones);
-            let task = PinnedNodeFuture::new(zones, expr, scheduler, |z, ex, io_cx| {
-                z.eval_stat_expr(ex, io_cx)
-            });
-            self.phase = Some(PrunePhase::EvalStatExpr {
-                col_idx: stat_idx,
-                task,
-            });
-        } else {
-            self.start_agg_col(0, scheduler);
+    fn advance_conjunct(&mut self, mut c_idx: usize, scheduler: &Arc<IoScheduler>) {
+        while c_idx < self.blueprint.conjuncts.len() {
+            if let Some(ref proof) = self.blueprint.conjuncts[c_idx].falsify_proof {
+                let ev = Arc::clone(&self.evidence);
+                let arg = (proof.clone(), self.bounds.clone());
+                let task = PinnedNodeFuture::new(ev, arg, scheduler, |src, (pf, bnds), io_cx| {
+                    Box::pin(async move {
+                        let mut exec_ctx =
+                            ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
+                        EvidenceEvaluator::eval_proof(pf, src, bnds, io_cx, &mut exec_ctx).await
+                    })
+                });
+                self.phase = Some(PrunePhase::EvalFalsify { c_idx, task });
+                return;
+            }
+            if self.maybe_start_index(c_idx, scheduler) {
+                return;
+            }
+            c_idx += 1;
         }
+        self.phase = None;
     }
 
-    fn start_agg_col(&mut self, agg_idx: usize, scheduler: &Arc<IoScheduler>) {
-        if agg_idx < self.agg_cols.len() {
-            self.start_agg_step(agg_idx, AggQueryStep::Min, scheduler);
-        } else {
-            self.phase = None;
+    fn maybe_start_index(&mut self, c_idx: usize, scheduler: &Arc<IoScheduler>) -> bool {
+        if self.evidence.evidence_cost() != EvidenceCost::InMemory {
+            return false;
         }
-    }
-
-    fn start_agg_step(&mut self, agg_idx: usize, step: AggQueryStep, scheduler: &Arc<IoScheduler>) {
-        let (col, ref fallback_dt) = self.agg_cols[agg_idx];
-        let func = match step {
-            AggQueryStep::Min => Min.bind(NumericalAggregateOpts::default()),
-            AggQueryStep::Max => Max.bind(NumericalAggregateOpts::default()),
-            AggQueryStep::Count => Count.bind(NumericalAggregateOpts::default()),
+        let Some(conj) = self.blueprint.conjuncts.get(c_idx) else {
+            return false;
         };
-        let req_opt = AggRequest::top_field(&self.root_dtype, col, func.clone())
-            .ok()
-            .or_else(|| {
-                fallback_dt
-                    .clone()
-                    .filter(|_| col.0 == 0)
-                    .map(|dt| AggRequest::root(dt, func))
-            });
-        let Some(req) = req_opt else {
-            self.start_agg_col(agg_idx + 1, scheduler);
-            return;
-        };
-        let mask = ZoneMask {
-            live: self.live.clone(),
-        };
-        let zones = Arc::clone(&self.zones);
-        let task = PinnedNodeFuture::new(zones, (req, mask), scheduler, |z, (rq, mk), io_cx| {
-            z.eval_aggregate(rq, mk, io_cx)
+        let ev = Arc::clone(&self.evidence);
+        let arg = (conj.eval.clone(), 0..self.total_rows);
+        let task = PinnedNodeFuture::new(ev, arg, scheduler, |src, (ce, rr), io_cx| {
+            src.eval_index(ce, rr.clone(), io_cx)
         });
-        self.phase = Some(PrunePhase::EvalAggStats {
-            col_idx: agg_idx,
-            step,
-            task,
-        });
+        self.phase = Some(PrunePhase::EvalIndex { c_idx, task });
+        true
     }
 
     fn finalize_runs(&mut self) -> Option<Vec<Range<u64>>> {
-        let nzones = self.bounds.len();
-        if !self.agg_cols.is_empty() {
-            for z in 0..nzones {
-                if !self.live[z] {
-                    continue;
-                }
-                let Some(z_range) = self.bounds.range(z) else {
-                    continue;
-                };
-                let z_rows = z_range.end.saturating_sub(z_range.start);
-                let mut per_col: FxHashMap<FieldId, ZoneStats> = FxHashMap::default();
-                for (col, target_dt) in &self.agg_cols {
-                    let min = self
-                        .col_mins
-                        .get(col)
-                        .and_then(|v| v.get(z))
-                        .cloned()
-                        .flatten()
-                        .map(|s| ZoneStats::widen_min_zero(&s));
-                    let max = self
-                        .col_maxs
-                        .get(col)
-                        .and_then(|v| v.get(z))
-                        .cloned()
-                        .flatten()
-                        .map(|s| ZoneStats::widen_max_zero(&s));
-                    let non_null = self
-                        .col_non_nulls
-                        .get(col)
-                        .and_then(|v| v.get(z))
-                        .copied()
-                        .flatten();
-                    let null_count = non_null.filter(|&nn| nn <= z_rows).map(|nn| z_rows - nn);
-                    // `ZoneSource::eval_aggregate` does not report `NaNCount`: leave `nan_count`
-                    // as `None` for float columns (`R6`: `CompareMode::Float` `<`/`<=`/`>`/`>=`/`==`
-                    // remains 100% sound after `±0.0` widening, while `TotalOrder` & `!=` safely abstain).
-                    let nan_count = if target_dt.as_ref().is_some_and(DType::is_float) {
-                        None
-                    } else {
-                        Some(0)
-                    };
-                    if min.is_some() || max.is_some() || null_count.is_some() {
-                        per_col.insert(
-                            *col,
-                            ZoneStats {
-                                min,
-                                max,
-                                null_count,
-                                nan_count,
-                                is_exact: true,
-                            },
-                        );
-                    }
-                }
-                for c in &self.blueprint.conjuncts {
-                    let mut zone_map: FxHashMap<FieldId, std::borrow::Cow<'_, ZoneStats>> =
-                        FxHashMap::default();
-                    if let Some(ids) = c.filter_cols.indices() {
-                        for &fid in ids {
-                            if let Some(st) = self.zones.zone_stats(z, fid) {
-                                zone_map.insert(fid, st);
-                            }
-                        }
-                    }
-                    if c.falsify.eval(&|fid| {
-                        zone_map
-                            .get(&fid)
-                            .map(AsRef::as_ref)
-                            .or_else(|| per_col.get(&fid))
-                    }) {
-                        self.live[z] = false;
-                        break;
-                    }
-                }
-            }
-        } else if !self.blueprint.conjuncts.is_empty() {
-            for z in 0..nzones {
-                if !self.live[z] {
-                    continue;
-                }
-                for c in &self.blueprint.conjuncts {
-                    let mut zone_map: FxHashMap<FieldId, std::borrow::Cow<'_, ZoneStats>> =
-                        FxHashMap::default();
-                    if let Some(ids) = c.filter_cols.indices() {
-                        for &fid in ids {
-                            if let Some(st) = self.zones.zone_stats(z, fid) {
-                                zone_map.insert(fid, st);
-                            }
-                        }
-                    }
-                    if c.falsify.eval(&|fid| zone_map.get(&fid).map(AsRef::as_ref)) {
-                        self.live[z] = false;
-                        break;
-                    }
-                }
-            }
-        }
-
         if self.live.iter().all(|&b| b) {
             return None;
         }
@@ -521,146 +370,4 @@ impl ZonedPruneDriver {
         }
         Some(runs)
     }
-}
-
-fn collect_falsify_cols(expr: &FalsifyExpr, out: &mut Vec<(FieldId, Option<DType>)>) {
-    match expr {
-        FalsifyExpr::Never | FalsifyExpr::Always => {}
-        FalsifyExpr::IsNull(col)
-        | FalsifyExpr::IsNotNull(col)
-        | FalsifyExpr::StartsWith { col, .. }
-        | FalsifyExpr::EndsWith { col, .. }
-        | FalsifyExpr::CustomScalar { col, .. } => {
-            if !out.iter().any(|(c, _)| c == col) {
-                out.push((*col, None));
-            }
-        }
-        FalsifyExpr::ColCmp { lhs, rhs, .. } => {
-            if !out.iter().any(|(c, _)| c == lhs) {
-                out.push((*lhs, None));
-            }
-            if !out.iter().any(|(c, _)| c == rhs) {
-                out.push((*rhs, None));
-            }
-        }
-        FalsifyExpr::Compare { col, lit, .. } => {
-            if let Some(entry) = out.iter_mut().find(|(c, _)| c == col) {
-                if entry.1.is_none() {
-                    entry.1 = Some(lit.dtype().clone());
-                }
-            } else {
-                out.push((*col, Some(lit.dtype().clone())));
-            }
-        }
-        FalsifyExpr::And(a, b) | FalsifyExpr::Or(a, b) => {
-            collect_falsify_cols(a, out);
-            collect_falsify_cols(b, out);
-        }
-    }
-}
-
-fn extract_scalars(
-    summaries: &[Option<Scalar>],
-    nzones: usize,
-    target_dtype: Option<&DType>,
-) -> Vec<Option<Scalar>> {
-    if summaries.len() != nzones {
-        return vec![None; nzones];
-    }
-    summaries
-        .iter()
-        .map(|s| match s {
-            Some(sc) if !sc.is_null() => match target_dtype {
-                Some(dt) => coerce_exact_summary_scalar(sc, dt),
-                None => Some(sc.clone()),
-            },
-            _ => None,
-        })
-        .collect()
-}
-
-fn extract_counts(summaries: &[Option<Scalar>], nzones: usize) -> Vec<Option<u64>> {
-    if summaries.len() != nzones {
-        return vec![None; nzones];
-    }
-    summaries
-        .iter()
-        .map(|s| {
-            s.as_ref()
-                .and_then(|sc| sc.as_primitive_opt())
-                .and_then(|p| p.as_::<u64>())
-        })
-        .collect()
-}
-
-/// Losslessly aligns `Summary::Scalar` (which `VortexFileZoneSource` and `ParquetZoneSource`
-/// emit as exact `f64` for `|int| <= 2^53`) to `target_dtype` so `FalsifyExpr` compares matching `DType`s.
-fn coerce_exact_summary_scalar(sc: &Scalar, target_dtype: &DType) -> Option<Scalar> {
-    if sc.dtype() == target_dtype {
-        return Some(sc.clone());
-    }
-    if sc.dtype().eq_ignore_nullability(target_dtype) {
-        return sc.cast(target_dtype).ok();
-    }
-    let DType::Primitive(target_pt, target_null) = target_dtype else {
-        return None;
-    };
-    let prim = sc.as_primitive_opt()?;
-    let pv = prim.pvalue()?;
-
-    if let PValue::F64(f) = pv {
-        if !f.is_finite() {
-            return None;
-        }
-        return match target_pt {
-            PType::F64 => Some(Scalar::primitive(f, *target_null)),
-            PType::F32 => {
-                #[allow(clippy::cast_possible_truncation)]
-                let f32_v = f as f32;
-                (f64::from(f32_v) == f).then(|| Scalar::primitive(f32_v, *target_null))
-            }
-            PType::I8 | PType::I16 | PType::I32 | PType::I64 => {
-                if f.fract() != 0.0 || f.abs() > ((1_u64 << 53) as f64) {
-                    return None;
-                }
-                #[allow(clippy::cast_possible_truncation)]
-                let vi = f as i64;
-                match target_pt {
-                    PType::I8 => i8::try_from(vi)
-                        .ok()
-                        .map(|v| Scalar::primitive(v, *target_null)),
-                    PType::I16 => i16::try_from(vi)
-                        .ok()
-                        .map(|v| Scalar::primitive(v, *target_null)),
-                    PType::I32 => i32::try_from(vi)
-                        .ok()
-                        .map(|v| Scalar::primitive(v, *target_null)),
-                    PType::I64 => Some(Scalar::primitive(vi, *target_null)),
-                    _ => None,
-                }
-            }
-            PType::U8 | PType::U16 | PType::U32 | PType::U64 => {
-                if f < 0.0 || f.fract() != 0.0 || f > ((1_u64 << 53) as f64) {
-                    return None;
-                }
-                #[allow(clippy::cast_possible_truncation)]
-                let vu = f as u64;
-                match target_pt {
-                    PType::U8 => u8::try_from(vu)
-                        .ok()
-                        .map(|v| Scalar::primitive(v, *target_null)),
-                    PType::U16 => u16::try_from(vu)
-                        .ok()
-                        .map(|v| Scalar::primitive(v, *target_null)),
-                    PType::U32 => u32::try_from(vu)
-                        .ok()
-                        .map(|v| Scalar::primitive(v, *target_null)),
-                    PType::U64 => Some(Scalar::primitive(vu, *target_null)),
-                    _ => None,
-                }
-            }
-            _ => None,
-        };
-    }
-    None
 }

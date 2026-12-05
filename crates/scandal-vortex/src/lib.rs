@@ -767,9 +767,9 @@ impl VortexPlanBuilder {
         if surviving_windows.len() == 1 && surviving_windows[0] == (0..full_rows) {
             let data_plan = self.registry.lower(footer.layout(), &base_cx)?;
             let plan = if conjuncts.is_empty() {
-                Arc::new(Plan::Zoned {
+                Arc::new(Plan::Indexed {
                     data: data_plan,
-                    zones: Arc::new(VortexFileZoneSource::new(
+                    evidence: Arc::new(VortexFileZoneSource::new(
                         full_rows,
                         footer.statistics().cloned().map(Arc::new),
                         footer.layout().dtype().clone(),
@@ -929,7 +929,7 @@ fn root_plan_dtype(plan: &Plan) -> Option<&DType> {
         Plan::Struct { fields, .. } => Some(fields.dtype()),
         Plan::Nested(nested) => Some(nested.dtype()),
         Plan::Lazy(lazy) => Some(lazy.dtype()),
-        Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => root_plan_dtype(data),
+        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => root_plan_dtype(data),
         Plan::Concat { dtype, .. } => Some(dtype),
         Plan::Dict { values, .. } => root_plan_dtype(values),
     }
@@ -959,7 +959,7 @@ fn collect_plan_targets(
                 collect_plan_targets(&child, &sub_masks, reqs)?;
             }
         }
-        Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => {
+        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
             collect_plan_targets(data, masks, reqs)?;
         }
         Plan::Concat { children, .. } => {
@@ -1248,7 +1248,7 @@ mod tests {
         scheduler: Arc<IoScheduler>,
         file_bytes: &ByteBuffer,
     ) -> VortexResult<Vec<ArrayRef>> {
-        let bp = Arc::new(Blueprint::compile(None, proj));
+        let bp = Arc::new(Blueprint::compile(plan.dtype(), None, proj)?);
         let scan =
             Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::RowOrdered);
         let mut worker = scan.worker();
@@ -1609,7 +1609,7 @@ mod tests {
                 "all segments were already covered by tail Suffix GET"
             );
 
-            let bp = Arc::new(Blueprint::compile(None, proj));
+            let bp = Arc::new(Blueprint::compile(plan.dtype(), None, proj)?);
             let scan =
                 Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::Unordered);
             let mut worker = scan.worker();
@@ -1736,24 +1736,23 @@ mod tests {
 
             // 2. Per-zone `ZonedLayout` pruning (`l_shipdate >= 35_000 AND l_discount < 0.03`):
             // prunes the first 3 of 4 8,192-row zones (`0..24_576`) before lowering!
-            let pred = scandal::compile::PredicateExpr::And(vec![
-                scandal::compile::PredicateExpr::Compare {
-                    op: scandal::compile::CompareOp::Gte,
-                    mode: scandal::compile::CompareMode::TotalOrder,
-                    col: FieldId(0),
-                    lit: vortex_array::scalar::Scalar::from(35_000_i32),
-                },
-                scandal::compile::PredicateExpr::Compare {
-                    op: scandal::compile::CompareOp::Lt,
-                    mode: scandal::compile::CompareMode::Float,
-                    col: FieldId(1),
-                    lit: vortex_array::scalar::Scalar::from(0.03_f64),
-                },
-            ]);
+            let pred = scandal::plan::bound::and(
+                scandal::plan::bound::gt_eq(
+                    scandal::plan::bound::col("l_shipdate", root_dt.clone()),
+                    scandal::plan::bound::lit(35_000_i32),
+                ),
+                scandal::plan::bound::compare_with_mode(
+                    scandal::plan::CompareOperator::Lt,
+                    scandal::plan::ScalarCompareMode::new(scandal::plan::FloatOrder::Ieee754),
+                    scandal::plan::bound::col("l_discount", root_dt.clone()),
+                    scandal::plan::bound::lit(0.03_f64),
+                ),
+            );
             let bp_flt = Arc::new(Blueprint::compile(
-                Some(&pred),
+                &root_dt,
+                Some(pred),
                 ColMask::from_indices(vec![FieldId(0), FieldId(1)]),
-            ));
+            )?);
             let pruned_plan = {
                 let mut fut = Box::pin(async {
                     let mut io_cx =
@@ -1922,7 +1921,7 @@ mod tests {
             )?;
 
             let masks = vec![scandal::plan::FieldMask::Exact(zip_path.clone())];
-            let bp = Arc::new(Blueprint::compile_masks(None, masks));
+            let bp = Arc::new(Blueprint::compile_masks(plan.dtype(), None, &masks)?);
             assert_eq!(bp.slot_for_path(&zip_path), Some(scandal::plan::SlotId(0)));
 
             let scan =

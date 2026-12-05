@@ -17,10 +17,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use arrow_array::cast::AsArray;
-use arrow_array::types::{Float64Type, Int64Type};
+use arrow_array::types::{Float32Type, Float64Type, Int32Type, Int64Type};
 use arrow_array::{
-    BooleanArray, Date32Array, Decimal128Array, Float64Array, Int32Array, Int64Array, RecordBatch,
-    StringArray, UInt64Array,
+    Array as ArrowArray, BooleanArray, Date32Array, Decimal128Array, Float32Array, Float64Array,
+    Int32Array, Int64Array, RecordBatch, StringArray, UInt64Array,
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use async_trait::async_trait;
@@ -2575,6 +2575,320 @@ async fn sorted_probe_join_rule_semi_and_anti_join_parity() -> VortexResult<()> 
             false,
         )
         .await?;
+    }
+
+    Ok(())
+}
+
+type FloatBitRow = (i32, Option<u64>, Option<u32>);
+
+fn extract_float_bit_rows(batches: &[RecordBatch]) -> VortexResult<Vec<FloatBitRow>> {
+    let mut rows = Vec::new();
+    for rb in batches {
+        let ids = rb.column(0).as_primitive::<Int32Type>();
+        let f64s = rb.column(1).as_primitive::<Float64Type>();
+        let f32s = rb.column(2).as_primitive::<Float32Type>();
+        for r in 0..rb.num_rows() {
+            let id = ids.value(r);
+            let b64 = (!f64s.is_null(r)).then(|| f64s.value(r).to_bits());
+            let b32 = (!f32s.is_null(r)).then(|| f32s.value(r).to_bits());
+            rows.push((id, b64, b32));
+        }
+    }
+    rows.sort_unstable_by_key(|&(id, _, _)| id);
+    Ok(rows)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn float_signed_zero_nan_inf_null_bit_exact_differential_parity() -> VortexResult<()> {
+    let tmp = TempDir::new().map_err(|e| vortex_err!("{e}"))?;
+    let vx_session = make_vortex_writer_session();
+
+    // Cover every IEEE-754 edge pattern across multiple zones/RowGroups (some pure-zero, some
+    // pure-NaN, some all-null, some mixed `{-0.0, +0.0, ±1.5, NaN, -NaN, ±inf, NULL}`), plus Bloom
+    // filters enabled on Parquet so `ParquetBloomStore`, `ParquetStatsExtractor`, `VortexZonePruner`,
+    // and `DefaultExpressionConverter` (`FloatOrder::ZerosEqual`) are all exercised together!
+    let neg_nan_f64 = f64::from_bits(0xFFF8_0000_0000_0001);
+    let pos_nan_f64 = f64::from_bits(0x7FF8_0000_0000_0001);
+    let neg_nan_f32 = f32::from_bits(0xFFC0_0001);
+    let pos_nan_f32 = f32::from_bits(0x7FC0_0001);
+
+    let pattern_f64: [Option<f64>; 10] = [
+        Some(-0.0_f64),
+        Some(0.0_f64),
+        Some(-1.5_f64),
+        Some(1.5_f64),
+        Some(f64::NEG_INFINITY),
+        Some(f64::INFINITY),
+        Some(pos_nan_f64),
+        Some(neg_nan_f64),
+        None,
+        Some(42.25_f64),
+    ];
+    let pattern_f32: [Option<f32>; 10] = [
+        Some(-0.0_f32),
+        Some(0.0_f32),
+        Some(-1.5_f32),
+        Some(1.5_f32),
+        Some(f32::NEG_INFINITY),
+        Some(f32::INFINITY),
+        Some(pos_nan_f32),
+        Some(neg_nan_f32),
+        None,
+        Some(42.25_f32),
+    ];
+
+    let mut ids = Vec::new();
+    let mut f64_vals = Vec::new();
+    let mut f32_vals = Vec::new();
+    let mut next_id = 0_i32;
+
+    // Zone 0 (rows 0..8): pure `-0.0` (tests `widen_max_zero: max == -0.0 -> +0.0` & Bloom `±0.0`!)
+    for _ in 0..8 {
+        ids.push(next_id);
+        next_id += 1;
+        f64_vals.push(Some(-0.0_f64));
+        f32_vals.push(Some(-0.0_f32));
+    }
+    // Zone 1 (rows 8..16): pure `+0.0` (tests `widen_min_zero: min == +0.0 -> -0.0` & Bloom `±0.0`!)
+    for _ in 0..8 {
+        ids.push(next_id);
+        next_id += 1;
+        f64_vals.push(Some(0.0_f64));
+        f32_vals.push(Some(0.0_f32));
+    }
+    // Zone 2 (rows 16..24): positive finite + `NaN` (`[1.5, NaN]` — tests `NaN > +inf` under `ZerosEqual`!)
+    for i in 0..8 {
+        ids.push(next_id);
+        next_id += 1;
+        if i % 2 == 0 {
+            f64_vals.push(Some(1.5_f64));
+            f32_vals.push(Some(1.5_f32));
+        } else {
+            f64_vals.push(Some(pos_nan_f64));
+            f32_vals.push(Some(pos_nan_f32));
+        }
+    }
+    // Zone 3 (rows 24..32): all `NULL`
+    for _ in 0..8 {
+        ids.push(next_id);
+        next_id += 1;
+        f64_vals.push(None);
+        f32_vals.push(None);
+    }
+    // Zones 4..8 (rows 32..72): mixed edge values cycling `pattern_f64` / `pattern_f32`
+    for i in 0..40 {
+        ids.push(next_id);
+        next_id += 1;
+        f64_vals.push(pattern_f64[i % pattern_f64.len()]);
+        f32_vals.push(pattern_f32[i % pattern_f32.len()]);
+    }
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("f64_col", DataType::Float64, true),
+        Field::new("f32_col", DataType::Float32, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(ids)),
+            Arc::new(Float64Array::from(f64_vals)),
+            Arc::new(Float32Array::from(f32_vals)),
+        ],
+    )
+    .map_err(|e| vortex_err!("{e}"))?;
+
+    // Write Parquet with small RowGroups (8 rows), Page stats, AND Bloom filters enabled!
+    let pq_plain_path = tmp.path().join("flt_plain.parquet");
+    let pq_dict_path = tmp.path().join("flt_dict.parquet");
+    let vx_path = tmp.path().join("flt.vortex");
+
+    for (pq_out, dict_enabled) in [(&pq_plain_path, false), (&pq_dict_path, true)] {
+        let props = WriterProperties::builder()
+            .set_compression(Compression::SNAPPY)
+            .set_dictionary_enabled(dict_enabled)
+            .set_bloom_filter_enabled(true)
+            .set_statistics_enabled(EnabledStatistics::Page)
+            .set_max_row_group_row_count(Some(8))
+            .set_data_page_row_count_limit(4)
+            .build();
+        let mut buf = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut buf, Arc::clone(&schema), Some(props))
+            .map_err(|e| vortex_err!("{e}"))?;
+        let mut off = 0usize;
+        while off < batch.num_rows() {
+            let len = (batch.num_rows() - off).min(8);
+            writer
+                .write(&batch.slice(off, len))
+                .map_err(|e| vortex_err!("{e}"))?;
+            off += len;
+        }
+        writer.close().map_err(|e| vortex_err!("{e}"))?;
+        std::fs::write(pq_out, buf).map_err(|e| vortex_err!("{e}"))?;
+    }
+    std::fs::write(&vx_path, write_vortex_bytes(&vx_session, &batch, 8)?)
+        .map_err(|e| vortex_err!("{e}"))?;
+
+    let df_cfg = SessionConfig::new().with_target_partitions(4);
+    let oracle_ctx = SessionContext::new_with_config(df_cfg.clone());
+    let mem_tbl = MemTable::try_new(Arc::clone(&schema), vec![vec![batch]])
+        .map_err(|e| vortex_err!("{e}"))?;
+    oracle_ctx
+        .register_table("flt", Arc::new(mem_tbl))
+        .map_err(|e| vortex_err!("{e}"))?;
+
+    let ops = ["=", "!=", "<", "<=", ">", ">="];
+    let f64_lits = [
+        "CAST(0.0 AS DOUBLE)",
+        "CAST('-0.0' AS DOUBLE)",
+        "CAST(1.5 AS DOUBLE)",
+        "CAST(-1.5 AS DOUBLE)",
+        "CAST('NaN' AS DOUBLE)",
+        "CAST('-Infinity' AS DOUBLE)",
+        "CAST('Infinity' AS DOUBLE)",
+    ];
+    let f32_lits = [
+        "CAST(0.0 AS FLOAT)",
+        "CAST('-0.0' AS FLOAT)",
+        "CAST(1.5 AS FLOAT)",
+        "CAST(-1.5 AS FLOAT)",
+        "CAST('NaN' AS FLOAT)",
+        "CAST('-Infinity' AS FLOAT)",
+        "CAST('Infinity' AS FLOAT)",
+    ];
+
+    let mut sql_cases = Vec::new();
+    for op in ops {
+        for lit in f64_lits {
+            sql_cases.push(format!(
+                "SELECT id, f64_col, f32_col FROM flt WHERE f64_col {op} {lit}"
+            ));
+        }
+        for lit in f32_lits {
+            sql_cases.push(format!(
+                "SELECT id, f64_col, f32_col FROM flt WHERE f32_col {op} {lit}"
+            ));
+        }
+    }
+    // Also cover `IN`, `NOT IN`, `IS NULL`, `IS NOT NULL`, `BETWEEN`, `OR`, `CASE`, and col-vs-col!
+    sql_cases.extend([
+        "SELECT id, f64_col, f32_col FROM flt WHERE f64_col IN (CAST(0.0 AS DOUBLE), CAST(1.5 AS DOUBLE))".to_string(),
+        "SELECT id, f64_col, f32_col FROM flt WHERE f64_col IN (CAST('-0.0' AS DOUBLE), CAST('NaN' AS DOUBLE))".to_string(),
+        "SELECT id, f64_col, f32_col FROM flt WHERE f64_col NOT IN (CAST(0.0 AS DOUBLE), CAST(1.5 AS DOUBLE))".to_string(),
+        "SELECT id, f64_col, f32_col FROM flt WHERE f32_col IN (CAST(0.0 AS FLOAT), CAST('-Infinity' AS FLOAT))".to_string(),
+        "SELECT id, f64_col, f32_col FROM flt WHERE f32_col NOT IN (CAST('-0.0' AS FLOAT))".to_string(),
+        "SELECT id, f64_col, f32_col FROM flt WHERE f64_col IS NULL".to_string(),
+        "SELECT id, f64_col, f32_col FROM flt WHERE f64_col IS NOT NULL".to_string(),
+        "SELECT id, f64_col, f32_col FROM flt WHERE f64_col BETWEEN CAST(-0.0 AS DOUBLE) AND CAST(1.5 AS DOUBLE)".to_string(),
+        "SELECT id, f64_col, f32_col FROM flt WHERE CASE WHEN f64_col = 0.0 THEN true ELSE f64_col > 10.0 END".to_string(),
+        "SELECT id, f64_col, f32_col FROM flt WHERE CAST(f32_col AS DOUBLE) = f64_col".to_string(),
+    ]);
+
+    let mut expected_cache = Vec::with_capacity(sql_cases.len());
+    for sql in &sql_cases {
+        let batches = oracle_ctx
+            .sql(sql)
+            .await
+            .map_err(|e| vortex_err!("oracle plan failed on `{sql}`: {e}"))?
+            .collect()
+            .await
+            .map_err(|e| vortex_err!("oracle exec failed on `{sql}`: {e}"))?;
+        expected_cache.push(extract_float_bit_rows(&batches)?);
+    }
+
+    for (label, fmt, path) in [
+        ("vortex", ScandalFormat::Vortex, &vx_path),
+        ("parquet_plain", ScandalFormat::Parquet, &pq_plain_path),
+        ("parquet_dict", ScandalFormat::Parquet, &pq_dict_path),
+    ] {
+        let ctx = make_scandal_ctx(4);
+        let prov = ScandalTableProvider::try_from_local_path(fmt, path, ScandalTableConfig::new())
+            .await
+            .map_err(|e| vortex_err!("{e}"))?;
+        ctx.register_table("flt", Arc::new(prov))
+            .map_err(|e| vortex_err!("{e}"))?;
+
+        for (sql, expected_bits) in sql_cases.iter().zip(&expected_cache) {
+            let actual_batches = ctx
+                .sql(sql)
+                .await
+                .map_err(|e| vortex_err!("{label} plan failed on `{sql}`: {e}"))?
+                .collect()
+                .await
+                .map_err(|e| vortex_err!("{label} exec failed on `{sql}`: {e}"))?;
+            let actual_bits = extract_float_bit_rows(&actual_batches)?;
+            vortex_ensure!(
+                &actual_bits == expected_bits,
+                "Bit-exact float differential mismatch on `{label}` for `{sql}`:\nexpected={expected_bits:#x?}\n  actual={actual_bits:#x?}"
+            );
+        }
+    }
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn open_expression_pushdown_like_ilike_cast_case_colcmp_parity() -> VortexResult<()> {
+    let tmp = TempDir::new().map_err(|e| vortex_err!("{e}"))?;
+    let vx_session = make_vortex_writer_session();
+
+    let batch = build_fact_batch(1, 2_000)?;
+    let pq_path = tmp.path().join("open_expr.parquet");
+    let vx_path = tmp.path().join("open_expr.vortex");
+    std::fs::write(&pq_path, write_parquet_bytes(&batch, 500)?).map_err(|e| vortex_err!("{e}"))?;
+    std::fs::write(&vx_path, write_vortex_bytes(&vx_session, &batch, 500)?)
+        .map_err(|e| vortex_err!("{e}"))?;
+
+    let oracle_ctx =
+        SessionContext::new_with_config(SessionConfig::new().with_target_partitions(4));
+    let mem_tbl =
+        MemTable::try_new(batch.schema(), vec![vec![batch]]).map_err(|e| vortex_err!("{e}"))?;
+    oracle_ctx
+        .register_table("facts", Arc::new(mem_tbl))
+        .map_err(|e| vortex_err!("{e}"))?;
+
+    let queries: &[&str] = &[
+        // Case-insensitive `ILIKE` + `NOT ILIKE`
+        "SELECT id, pname FROM facts WHERE pname ILIKE '%GREEN%' ORDER BY id",
+        "SELECT id, note FROM facts WHERE note NOT ILIKE '%URGENT%' ORDER BY id",
+        // `CASE WHEN` pushed into Vortex open expressions
+        "SELECT id, amount FROM facts WHERE CASE WHEN region_id < 3 THEN amount > 150.0 ELSE active END ORDER BY id",
+        // Column-vs-column + arithmetic + `CAST`
+        "SELECT id, region_id FROM facts WHERE CAST(region_id AS BIGINT) * 100 >= id ORDER BY id",
+        // `IN` list (>10 literals -> `ListContains`) and nullable `NOT IN`
+        "SELECT id FROM facts WHERE region_id IN (0, 1, 2, 3, 4, 5, 6, 7, 8, 9) AND id < 50 ORDER BY id",
+        "SELECT id, note FROM facts WHERE note NOT IN ('urgent-0', 'normal-1') AND id < 100 ORDER BY id",
+    ];
+
+    for (fmt, path) in [
+        (ScandalFormat::Vortex, &vx_path),
+        (ScandalFormat::Parquet, &pq_path),
+    ] {
+        let ctx = make_scandal_ctx(4);
+        let prov = ScandalTableProvider::try_from_local_path(fmt, path, ScandalTableConfig::new())
+            .await
+            .map_err(|e| vortex_err!("{e}"))?;
+        ctx.register_table("facts", Arc::new(prov))
+            .map_err(|e| vortex_err!("{e}"))?;
+
+        // Verify `ILIKE` is pushed down (`FilterExec` eliminated above `ScandalExec`)!
+        let explain_batches = ctx
+            .sql("EXPLAIN SELECT id, pname FROM facts WHERE pname ILIKE '%GREEN%'")
+            .await
+            .map_err(|e| vortex_err!("{e}"))?
+            .collect()
+            .await
+            .map_err(|e| vortex_err!("{e}"))?;
+        let explain_txt = format_batches_canonical(&explain_batches)?.join("\n");
+        vortex_ensure!(
+            explain_txt.contains("ScandalExec") && !explain_txt.contains("FilterExec"),
+            "Expected DefaultExpressionConverter to push ILIKE into ScandalExec without FilterExec on {fmt:?}:\n{explain_txt}"
+        );
+
+        for &sql in queries {
+            assert_sql_parity(&oracle_ctx, &ctx, sql, true).await?;
+        }
     }
 
     Ok(())

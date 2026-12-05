@@ -1,45 +1,113 @@
-//! Stage 1 query compilation and symbolic stat pruning.
+//! Stage 1 query compilation, `BoundExpression` analysis, and vectorized `EvidenceEvaluator`.
 
 pub mod blueprint;
-pub mod conjunct;
 pub mod dict_pushdown;
-pub mod fn_props;
+pub mod evidence;
 pub mod mask;
 pub mod stats_expr;
 
 pub use blueprint::{AggFloatOrder, Blueprint, SumEmpty, SumNanPolicy, SumOverflow};
-pub use conjunct::{CompareMode, CompareOp, ConjunctSplitter, CustomPredicateEval, PredicateExpr};
 pub use dict_pushdown::{DictPushdownCompiler, DictPushdownEligibility, IneligibleReason};
-pub use fn_props::ScalarFnProperties;
+pub use evidence::EvidenceEvaluator;
 pub use mask::QueryMasks;
-pub use stats_expr::{CompiledConjunct, FalsifyExpr, SatisfyExpr, ZoneStats};
+pub use stats_expr::{CompiledConjunct, ZoneStats};
 
 #[cfg(test)]
 mod tests {
-    use vortex_array::aggregate_fn::AggregateFnVTableExt;
-    use vortex_array::aggregate_fn::NumericalAggregateOpts;
+    use std::sync::Arc;
+
+    use futures::FutureExt;
+    use futures::future::{BoxFuture, ready};
     use vortex_array::aggregate_fn::fns::max::Max;
     use vortex_array::aggregate_fn::fns::min::Min;
     use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
+    use vortex_array::aggregate_fn::{
+        AggregateFnRef, AggregateFnVTableExt, NumericalAggregateOpts,
+    };
     use vortex_array::dtype::{DType, Nullability, PType};
     use vortex_array::scalar::Scalar;
+    use vortex_array::scalar_fn::builtin::operators::{
+        CompareMode as VxCompareMode, CompareOperator, FloatOrder,
+    };
+    use vortex_array::{ArrayRef, ExecutionCtx};
+    use vortex_error::VortexResult;
+    use vortex_expr::{compare_with_mode, eq, lit, not, not_eq, or, root};
 
-    use crate::plan::{AggRequest, FieldId};
+    use crate::io::{IoLimits, IoScheduler};
+    use crate::plan::{
+        AggRequest, BoundExpression, EvidenceSource, FieldId, IoCx, ZoneBounds, ZoneMask,
+    };
 
     use super::{
-        Blueprint, CompareMode, CompareOp, DictPushdownCompiler, DictPushdownEligibility,
-        FalsifyExpr, IneligibleReason, PredicateExpr, SatisfyExpr, ZoneStats,
+        Blueprint, DictPushdownCompiler, DictPushdownEligibility, EvidenceEvaluator,
+        IneligibleReason, ZoneStats,
     };
+
+    #[derive(Debug)]
+    struct SingleColZones {
+        col_dtype: DType,
+        zones: Vec<Option<ZoneStats>>,
+    }
+
+    impl EvidenceSource for SingleColZones {
+        fn zone_bounds(&self) -> ZoneBounds {
+            ZoneBounds::Fixed {
+                zone_len: 100,
+                row_count: (self.zones.len() as u64) * 100,
+            }
+        }
+
+        fn bind_zone_stat(
+            &self,
+            _input: &BoundExpression,
+            agg: &AggregateFnRef,
+            stat_dtype: &DType,
+            _io: &mut IoCx<'_>,
+        ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
+            let bounds = self.zone_bounds();
+            let res =
+                ZoneStats::bind_stat_array(&self.zones, &bounds, &self.col_dtype, agg, stat_dtype);
+            ready(res).boxed()
+        }
+
+        fn eval_aggregate(
+            &self,
+            _req: &AggRequest,
+            _live_zones: &ZoneMask,
+            _io: &mut IoCx<'_>,
+        ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
+            ready(Ok(Vec::new())).boxed()
+        }
+    }
+
+    fn eval_proof_single(proof: Option<&BoundExpression>, dt: DType, st: ZoneStats) -> bool {
+        let Some(proof) = proof else {
+            return false;
+        };
+        let ev = SingleColZones {
+            col_dtype: dt,
+            zones: vec![Some(st)],
+        };
+        let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
+        let scope = sched.scope();
+        let mut sess = sched.session(&scope);
+        let mut io_cx = IoCx::new(&sched, &mut sess, Some(&scope));
+        let mut exec_ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
+        let bounds = ev.zone_bounds();
+        EvidenceEvaluator::eval_proof_now(proof, &ev, &bounds, &mut io_cx, &mut exec_ctx)
+            .expect("sync proof")
+            .expect("valid proof")
+            .value(0)
+    }
 
     #[test]
     fn float_falsify_f32_nan_and_signed_zero_soundness() {
-        let pred = PredicateExpr::Compare {
-            op: CompareOp::Eq,
-            mode: CompareMode::Float,
-            col: FieldId(0),
-            lit: Scalar::from(0.0_f32),
-        };
-        let falsify = FalsifyExpr::compile(&pred);
+        let f32_dt = DType::Primitive(PType::F32, Nullability::Nullable);
+        let ieee = VxCompareMode::new(FloatOrder::Ieee754);
+        let pred = compare_with_mode(CompareOperator::Eq, ieee, root(), lit(0.0_f32))
+            .bind(&f32_dt)
+            .expect("bind");
+        let falsify = EvidenceEvaluator::compile_falsify(&pred);
 
         // f32::NAN in min/max must NEVER falsify
         let st_nan = ZoneStats {
@@ -49,15 +117,13 @@ mod tests {
             nan_count: None,
             is_exact: true,
         };
-        assert!(!falsify.eval(&|_| Some(&st_nan)));
+        assert!(!eval_proof_single(falsify.as_ref(), f32_dt.clone(), st_nan));
 
         // f32::NAN literal must NEVER falsify
-        let nan_lit = FalsifyExpr::compile(&PredicateExpr::Compare {
-            op: CompareOp::Eq,
-            mode: CompareMode::Float,
-            col: FieldId(0),
-            lit: Scalar::from(f32::NAN),
-        });
+        let nan_pred = compare_with_mode(CompareOperator::Eq, ieee, root(), lit(f32::NAN))
+            .bind(&f32_dt)
+            .expect("bind");
+        let nan_falsify = EvidenceEvaluator::compile_falsify(&nan_pred);
         let st_clean = ZoneStats {
             min: Some(Scalar::from(1.0_f32)),
             max: Some(Scalar::from(5.0_f32)),
@@ -65,7 +131,11 @@ mod tests {
             nan_count: Some(0),
             is_exact: true,
         };
-        assert!(!nan_lit.eval(&|_| Some(&st_clean)));
+        assert!(!eval_proof_single(
+            nan_falsify.as_ref(),
+            f32_dt.clone(),
+            st_clean.clone()
+        ));
 
         // f32 +0.0 min widens to -0.0 so Eq(+0.0) does NOT falsify
         let st_pos_zero = ZoneStats {
@@ -75,21 +145,32 @@ mod tests {
             nan_count: None,
             is_exact: true,
         };
-        assert!(!falsify.eval(&|_| Some(&st_pos_zero)));
+        assert!(!eval_proof_single(
+            falsify.as_ref(),
+            f32_dt.clone(),
+            st_pos_zero
+        ));
 
-        // f32 [1.0, 5.0] falsifies Eq(0.0) without nan_count
-        assert!(falsify.eval(&|_| Some(&st_clean)));
+        // f32 [1.0, 5.0] falsifies Eq(0.0) in IEEE-754 mode even when nan_count is None!
+        let st_no_nan_count = ZoneStats {
+            min: Some(Scalar::from(1.0_f32)),
+            max: Some(Scalar::from(5.0_f32)),
+            null_count: Some(0),
+            nan_count: None,
+            is_exact: true,
+        };
+        assert!(eval_proof_single(falsify.as_ref(), f32_dt, st_no_nan_count));
     }
 
     #[test]
     fn satisfy_float_signed_zero_and_falsify_truncated_neq() {
-        // x != +0.0 (CompareMode::Float) on a zone of -0.0 must NOT be satisfied!
-        let satisfy = SatisfyExpr::compile(&PredicateExpr::Compare {
-            op: CompareOp::NotEq,
-            mode: CompareMode::Float,
-            col: FieldId(0),
-            lit: Scalar::from(0.0_f32),
-        });
+        let f32_dt = DType::Primitive(PType::F32, Nullability::Nullable);
+        let ieee = VxCompareMode::new(FloatOrder::Ieee754);
+        // x != +0.0 (FloatOrder::Ieee754) on a zone of -0.0 must NOT be satisfied!
+        let neq_zero = compare_with_mode(CompareOperator::NotEq, ieee, root(), lit(0.0_f32))
+            .bind(&f32_dt)
+            .expect("bind");
+        let satisfy = EvidenceEvaluator::compile_satisfy(&neq_zero);
         let st_neg_zero = ZoneStats {
             min: Some(Scalar::from(-0.0_f32)),
             max: Some(Scalar::from(-0.0_f32)),
@@ -97,15 +178,12 @@ mod tests {
             nan_count: Some(0),
             is_exact: true,
         };
-        assert!(!satisfy.eval(&|_| Some(&st_neg_zero)));
+        assert!(!eval_proof_single(satisfy.as_ref(), f32_dt, st_neg_zero));
 
         // NotEq on truncated (is_exact: false) bounds must NOT falsify!
-        let falsify_neq = FalsifyExpr::compile(&PredicateExpr::Compare {
-            op: CompareOp::NotEq,
-            mode: CompareMode::TotalOrder,
-            col: FieldId(0),
-            lit: Scalar::from("aaa"),
-        });
+        let utf8_dt = DType::Utf8(Nullability::Nullable);
+        let neq_str = not_eq(root(), lit("aaa")).bind(&utf8_dt).expect("bind");
+        let falsify_neq = EvidenceEvaluator::compile_falsify(&neq_str);
         let st_truncated = ZoneStats {
             min: Some(Scalar::from("aaa")),
             max: Some(Scalar::from("aaa")),
@@ -113,30 +191,27 @@ mod tests {
             nan_count: Some(0),
             is_exact: false,
         };
-        assert!(!falsify_neq.eval(&|_| Some(&st_truncated)));
+        assert!(!eval_proof_single(
+            falsify_neq.as_ref(),
+            utf8_dt,
+            st_truncated
+        ));
     }
 
     #[test]
     fn dict_pushdown_rejects_literal_inside_or_and_not() {
-        let cmp = PredicateExpr::Compare {
-            op: CompareOp::Eq,
-            mode: CompareMode::TotalOrder,
-            col: FieldId(0),
-            lit: Scalar::from(5_i64),
-        };
-        let or_lit = PredicateExpr::Or(
-            Box::new(PredicateExpr::Literal(true)),
-            Box::new(cmp.clone()),
-        );
+        let dt = DType::Primitive(PType::I64, Nullability::Nullable);
+        let or_lit = or(lit(true), eq(root(), lit(5_i64)))
+            .bind(&dt)
+            .expect("bind");
         assert_eq!(
             DictPushdownCompiler::check(&or_lit),
             DictPushdownEligibility::Ineligible(IneligibleReason::NotNullStrict)
         );
 
-        let not_and_lit = PredicateExpr::Not(Box::new(PredicateExpr::And(vec![
-            PredicateExpr::Literal(false),
-            cmp,
-        ])));
+        let not_and_lit = not(vortex_expr::and(lit(false), eq(root(), lit(5_i64))))
+            .bind(&dt)
+            .expect("bind");
         assert_eq!(
             DictPushdownCompiler::check(&not_and_lit),
             DictPushdownEligibility::Ineligible(IneligibleReason::NotNullStrict)
@@ -182,5 +257,164 @@ mod tests {
         assert!(bp_mixed.masks.total_cols.contains(FieldId(3)));
         assert!(bp_mixed.masks.total_cols.contains(FieldId(4)));
         assert_eq!(bp_mixed.extremal_self_prune_col, None);
+    }
+
+    #[test]
+    fn q19_or_common_conjunct_extraction_unlocks_single_col_dict_pushdown() -> VortexResult<()> {
+        use crate::plan::in_list;
+        use vortex_array::IntoArray;
+        use vortex_array::arrays::bool::BoolArrayExt;
+        use vortex_array::arrays::{BoolArray, PrimitiveArray, StructArray, VarBinViewArray};
+        use vortex_array::dtype::FieldNames;
+        use vortex_array::validity::Validity;
+        use vortex_expr::{ArrayExprExt, and, col, gt_eq, lt_eq};
+
+        let utf8_dt = DType::Utf8(Nullability::Nullable);
+        let f64_dt = DType::Primitive(PType::F64, Nullability::Nullable);
+        let root_dt = DType::struct_(
+            [
+                ("l_shipinstruct", utf8_dt.clone()),
+                ("l_shipmode", utf8_dt.clone()),
+                ("l_quantity", f64_dt.clone()),
+                ("l_extendedprice", f64_dt),
+            ],
+            Nullability::NonNullable,
+        );
+
+        let air_list = Scalar::list(
+            Arc::new(DType::Utf8(Nullability::NonNullable)),
+            vec![
+                Scalar::utf8("AIR", Nullability::NonNullable),
+                Scalar::utf8("REG AIR", Nullability::NonNullable),
+            ],
+            Nullability::NonNullable,
+        );
+        let shipinstruct_eq = || eq(col("l_shipinstruct"), lit("DELIVER IN PERSON"));
+        let shipmode_in = || in_list(col("l_shipmode"), lit(air_list.clone()));
+        let qty_between = |lo: f64, hi: f64| {
+            and(
+                gt_eq(col("l_quantity"), lit(lo)),
+                lt_eq(col("l_quantity"), lit(hi)),
+            )
+        };
+
+        let b0 = and(
+            and(shipinstruct_eq(), shipmode_in()),
+            qty_between(1.0, 11.0),
+        );
+        let b1 = and(
+            and(shipinstruct_eq(), shipmode_in()),
+            qty_between(10.0, 20.0),
+        );
+        let b2 = and(
+            and(shipinstruct_eq(), shipmode_in()),
+            qty_between(20.0, 30.0),
+        );
+        let q19_filter = or(or(b0, b1), b2).bind(&root_dt)?;
+
+        let bp = Blueprint::compile(
+            &root_dt,
+            Some(q19_filter.clone()),
+            crate::plan::ColMask::from_indices(vec![FieldId(3)]),
+        )?;
+
+        assert_eq!(
+            bp.conjuncts.len(),
+            3,
+            "Q19 3-branch OR must factor into [shipinstruct, shipmode, residual_qty_or]"
+        );
+        assert_eq!(
+            bp.conjuncts[0].dict_pushdown(),
+            DictPushdownEligibility::Eligible(FieldId(0)),
+            "l_shipinstruct = 'DELIVER IN PERSON' must be DictPushdownEligibility::Eligible(FieldId(0))"
+        );
+        assert_eq!(
+            bp.conjuncts[1].dict_pushdown(),
+            DictPushdownEligibility::Eligible(FieldId(1)),
+            "l_shipmode IN ('AIR', 'REG AIR') must be DictPushdownEligibility::Eligible(FieldId(1))"
+        );
+        assert_eq!(
+            bp.conjuncts[2].filter_cols,
+            crate::plan::ColMask::from_indices(vec![FieldId(2)]),
+            "Residual OR must reference ONLY l_quantity (FieldId(2))"
+        );
+        assert!(bp.conjuncts[2].single_col_expr.is_some());
+
+        // Verify exact Kleene 3VL parity across NULLs, hits, and misses against raw unfactored `q19_filter`!
+        let batch = StructArray::try_new(
+            FieldNames::from([
+                "l_shipinstruct",
+                "l_shipmode",
+                "l_quantity",
+                "l_extendedprice",
+            ]),
+            vec![
+                VarBinViewArray::from_iter(
+                    vec![
+                        Some("DELIVER IN PERSON"),
+                        Some("DELIVER IN PERSON"),
+                        None,
+                        Some("NONE"),
+                        Some("DELIVER IN PERSON"),
+                        Some("DELIVER IN PERSON"),
+                    ],
+                    utf8_dt.clone(),
+                )
+                .into_array(),
+                VarBinViewArray::from_iter(
+                    vec![
+                        Some("AIR"),
+                        Some("TRUCK"),
+                        Some("REG AIR"),
+                        Some("AIR"),
+                        None,
+                        Some("REG AIR"),
+                    ],
+                    utf8_dt,
+                )
+                .into_array(),
+                PrimitiveArray::from_option_iter([
+                    Some(5.0_f64),
+                    Some(15.0),
+                    Some(25.0),
+                    Some(5.0),
+                    Some(12.0),
+                    None,
+                ])
+                .into_array(),
+                PrimitiveArray::from_option_iter([
+                    Some(100.0_f64),
+                    Some(200.0),
+                    Some(300.0),
+                    Some(400.0),
+                    Some(500.0),
+                    Some(600.0),
+                ])
+                .into_array(),
+            ],
+            6,
+            Validity::NonNullable,
+        )?
+        .into_array();
+
+        let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
+        let raw_mask = batch
+            .clone()
+            .apply_bound(&q19_filter)?
+            .execute::<BoolArray>(&mut ctx)?
+            .to_mask_fill_null_false(&mut ctx)?;
+        let factored_expr = bp
+            .conjuncts
+            .iter()
+            .map(|c| c.eval.clone())
+            .reduce(crate::plan::bound::and)
+            .expect("non-empty factored conjuncts");
+        let factored_mask = batch
+            .apply_bound(&factored_expr)?
+            .execute::<BoolArray>(&mut ctx)?
+            .to_mask_fill_null_false(&mut ctx)?;
+        assert_eq!(raw_mask, factored_mask);
+        assert_eq!(factored_mask.true_count(), 1);
+        Ok(())
     }
 }

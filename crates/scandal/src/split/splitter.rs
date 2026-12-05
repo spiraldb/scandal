@@ -1,6 +1,6 @@
 //! Sans-IO distributed `Splitter` (`Split`, `SplitState`, `SplitProgress`, `Splitter`) (`DESIGN.md` §1).
 //!
-//! Expands only the minimal `Plan::{Lazy, Concat, Zoned, Deleted}` metadata hierarchy required
+//! Expands only the minimal `Plan::{Lazy, Concat, Indexed, Deleted}` metadata hierarchy required
 //! to produce `target_splits` load-balanced `Split`s through `IoScheduler`, skipping pruned
 //! files and zones via optional `Blueprint` and embedding `SplitDescriptor`s with pre-fetched
 //! footer bytes for 0-redundant-GET remote execution.
@@ -19,7 +19,7 @@ use crate::plan::{AggRequest, ColMask, DeleteSource, LazyNode, Plan, SeekGranula
 use crate::sync::{WaitQueue, Waiter};
 
 use super::descriptor::{PrefetchedMetaStore, SplitDescriptor};
-use super::prune::{PinnedNodeFuture, ZonedPruneDriver};
+use super::prune::{IndexedPruneDriver, PinnedNodeFuture};
 use super::window::{ResolvedDeleteSource, WindowedPlan};
 
 /// A balanced, self-contained distributed partition of a `Plan` (`DESIGN.md` §1).
@@ -114,10 +114,10 @@ enum FrontierSlot {
         seg: PlanSegment,
         task: PinnedNodeFuture<dyn LazyNode, Vec<crate::plan::FieldMask>, VortexResult<Arc<Plan>>>,
     },
-    PruningZoned {
+    PruningIndexed {
         seg: PlanSegment,
         data: Arc<Plan>,
-        driver: Box<ZonedPruneDriver>,
+        driver: Box<IndexedPruneDriver>,
     },
     FetchingDeletes {
         seg: PlanSegment,
@@ -333,7 +333,7 @@ impl Splitter {
                             next_slots.push(FrontierSlot::ExpandingLazy { seg, task });
                         }
                     },
-                    FrontierSlot::PruningZoned {
+                    FrontierSlot::PruningIndexed {
                         seg,
                         data,
                         mut driver,
@@ -354,7 +354,7 @@ impl Splitter {
                         }
                         Poll::Pending => {
                             any_pending = true;
-                            next_slots.push(FrontierSlot::PruningZoned { seg, data, driver });
+                            next_slots.push(FrontierSlot::PruningIndexed { seg, data, driver });
                         }
                     },
                     FrontierSlot::FetchingDeletes {
@@ -560,19 +560,19 @@ impl Splitter {
                             next.push(FrontierSlot::Unresolved(seg));
                         }
                     }
-                    Plan::Zoned { data, zones } => {
+                    Plan::Indexed { data, evidence } => {
                         if let Some(bp) = blueprint
                             && !bp.conjuncts.is_empty()
                         {
                             changed = true;
-                            let driver = ZonedPruneDriver::start(
-                                Arc::clone(zones),
-                                data.dtype().clone(),
+                            let driver = IndexedPruneDriver::start(
+                                Arc::clone(evidence),
+                                data.row_count(),
                                 Arc::clone(bp),
                                 scheduler,
                             );
                             stats.zones_evaluated += driver.num_zones();
-                            next.push(FrontierSlot::PruningZoned {
+                            next.push(FrontierSlot::PruningIndexed {
                                 seg,
                                 data: Arc::clone(data),
                                 driver: Box::new(driver),
@@ -581,7 +581,7 @@ impl Splitter {
                             && seg.estimated_rows <= ideal_split_rows
                             && !Self::contains_unresolved_inner(data, false, !can_stop_lazy)
                         {
-                            // Preserve outer `Plan::Zoned` for 0-I/O aggregate pushdown when whole!
+                            // Preserve outer `Plan::Indexed` for 0-I/O aggregate pushdown when whole!
                             Self::finalize_or_fetch_deletes(
                                 seg,
                                 scheduler,
@@ -720,7 +720,7 @@ impl Splitter {
         match plan {
             Plan::Lazy(_) => expand_lazy,
             Plan::Deleted { .. } => true,
-            Plan::Zoned { data, .. } => {
+            Plan::Indexed { data, .. } => {
                 has_filters || Self::contains_unresolved_inner(data, has_filters, expand_lazy)
             }
             Plan::Concat { children, .. } => children
@@ -906,7 +906,7 @@ impl Splitter {
         match slot {
             FrontierSlot::Unresolved(s)
             | FrontierSlot::ExpandingLazy { seg: s, .. }
-            | FrontierSlot::PruningZoned { seg: s, .. }
+            | FrontierSlot::PruningIndexed { seg: s, .. }
             | FrontierSlot::FetchingDeletes { seg: s, .. }
             | FrontierSlot::Ready(s) => s.estimated_rows,
         }

@@ -26,7 +26,7 @@ pub mod provider;
 pub use agg_exec::{ScandalAggExec, ScandalAggExpr, ScandalAggTelemetry};
 pub use exec::{ScandalExec, ScandalExecTelemetry};
 pub use expr::{
-    TranslatedFilter, build_dynamic_filter_hook, contains_dynamic_filter,
+    PushedPredicate, TranslatedFilter, build_dynamic_filter_hook, contains_dynamic_filter,
     extract_dynamic_field_ids, remap_physical_expr_to_table, translate_logical_expr,
     translate_physical_expr,
 };

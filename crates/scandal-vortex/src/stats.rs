@@ -1,4 +1,4 @@
-//! `ZoneSource`, file-level 0-I/O aggregate pushdown, and per-zone `ZonedLayout` pruning for Vortex.
+//! `EvidenceSource`, file-level 0-I/O aggregate pushdown, and per-zone `ZonedLayout` pruning for Vortex.
 
 use std::fmt;
 use std::ops::Range;
@@ -6,17 +6,19 @@ use std::sync::{Arc, OnceLock};
 
 use futures::future::BoxFuture;
 use rustc_hash::FxHashMap;
-use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::fns::sum::Sum;
 use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
 use vortex_array::aggregate_fn::{AggregateFnRef, AggregateFnSatisfaction};
-use vortex_array::arrays::StructArray;
 use vortex_array::arrays::struct_::StructArrayExt;
+use vortex_array::arrays::{ConstantArray, StructArray};
 use vortex_array::buffer::BufferHandle;
+use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, FieldPath};
+use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::{PValue, Scalar};
 use vortex_array::serde::SerializedArray;
 use vortex_array::stats::{Precision, Stat};
+use vortex_array::{ArrayRef, IntoArray, VortexSessionExecute};
 use vortex_error::{VortexResult, vortex_bail};
 use vortex_file::{FileStatistics, Footer, SegmentSpec};
 use vortex_layout::layouts::chunked::Chunked;
@@ -26,9 +28,12 @@ use vortex_layout::segments::SegmentSource;
 use vortex_layout::{LayoutId, LayoutRef};
 use vortex_session::VortexSession;
 
-use scandal::compile::{CompiledConjunct, ZoneStats};
+use scandal::compile::{CompiledConjunct, EvidenceEvaluator, ZoneStats};
 use scandal::io::{ByteRead, ObjectId, Priority, ReadBatchBuilder, ReadBatchStep, ReadTarget};
-use scandal::plan::{AggRequest, FieldId, IoCx, Plan, StatExpr, ZoneBounds, ZoneMask, ZoneSource};
+use scandal::plan::{
+    AggRequest, EvidenceCost, EvidenceSource, FieldId, FieldMaskOps, IoCx, Plan, ZoneBounds,
+    ZoneMask,
+};
 
 use super::registry::{VortexLayoutLowerer, VortexLowerCx, VortexSharedState};
 
@@ -73,7 +78,7 @@ impl VortexLayoutLowerer for ZonedLowerer {
             Some(_) => None,
         };
 
-        let zones = Arc::new(VortexZoneSource {
+        let evidence = Arc::new(VortexZoneSource {
             zone_len,
             row_count,
             col_dtype: data_layout.dtype().clone(),
@@ -86,9 +91,10 @@ impl VortexLayoutLowerer for ZonedLowerer {
             shared_state: Arc::clone(cx.shared_state()),
             session: cx.session().clone(),
             cached_stats_table: OnceLock::new(),
+            cached_zone_stats: OnceLock::new(),
         });
 
-        Ok(Arc::new(Plan::Zoned { data, zones }))
+        Ok(Arc::new(Plan::Indexed { data, evidence }))
     }
 }
 
@@ -109,7 +115,7 @@ impl VortexLayoutLowerer for LegacyStatsLowerer {
     }
 }
 
-/// Column-level [`ZoneSource`] backed by a Vortex `ZonedLayout` stats table.
+/// Column-level [`EvidenceSource`] backed by a Vortex `ZonedLayout` stats table.
 pub struct VortexZoneSource {
     zone_len: u64,
     row_count: u64,
@@ -123,6 +129,7 @@ pub struct VortexZoneSource {
     shared_state: Arc<VortexSharedState>,
     session: VortexSession,
     cached_stats_table: OnceLock<Option<StructArray>>,
+    cached_zone_stats: OnceLock<Vec<ZoneStats>>,
 }
 
 impl fmt::Debug for VortexZoneSource {
@@ -251,6 +258,19 @@ impl VortexZoneSource {
         let _ = self.cached_stats_table.set(Some(decoded.clone()));
         Ok(Some(decoded))
     }
+
+    fn get_or_extract_zone_stats(&self, st: &StructArray) -> VortexResult<&[ZoneStats]> {
+        if let Some(v) = self.cached_zone_stats.get() {
+            return Ok(v.as_slice());
+        }
+        let mut ctx = self.session.create_execution_ctx();
+        let extracted = extract_zone_stats_from_struct(st, &self.col_dtype, &mut ctx)?;
+        let _ = self.cached_zone_stats.set(extracted);
+        self.cached_zone_stats
+            .get()
+            .map(Vec::as_slice)
+            .ok_or_else(|| vortex_error::vortex_err!("OnceLock cached_zone_stats unset"))
+    }
 }
 
 fn decode_flat_stats_handle(
@@ -269,7 +289,7 @@ fn decode_flat_stats_handle(
     arr.execute::<StructArray>(&mut exec_ctx)
 }
 
-impl ZoneSource for VortexZoneSource {
+impl EvidenceSource for VortexZoneSource {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
             zone_len: self.zone_len,
@@ -277,16 +297,98 @@ impl ZoneSource for VortexZoneSource {
         }
     }
 
-    fn eval_stat_expr(
+    fn evidence_cost(&self) -> EvidenceCost {
+        if self.cached_stats_table.get().is_some() {
+            return EvidenceCost::InMemory;
+        }
+        let Some(ref sl) = self.stats_layout else {
+            return EvidenceCost::InMemory;
+        };
+        let Some(&seg_id) = sl.segment_ids().first() else {
+            return EvidenceCost::InMemory;
+        };
+        if self.shared_state.get_preloaded(*seg_id).is_some() {
+            return EvidenceCost::InMemory;
+        }
+        let idx = usize::try_from(*seg_id).unwrap_or(usize::MAX);
+        match self.segment_map.get(idx) {
+            Some(spec) => EvidenceCost::IoIndex {
+                estimated_bytes: usize::try_from(spec.length).unwrap_or(usize::MAX),
+            },
+            None => EvidenceCost::InMemory,
+        }
+    }
+
+    fn bind_zone_stat(
         &self,
-        _expr: &StatExpr,
-        _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<ZoneMask>> {
-        let num_zones = self.num_zones();
+        input: &BoundExpression,
+        agg: &AggregateFnRef,
+        stat_dtype: &DType,
+        io: &mut IoCx<'_>,
+    ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
+        let bounds = self.zone_bounds();
+        let nzones = bounds.len();
+        let is_col_root = FieldMaskOps::pure_field_path(input)
+            .is_some_and(|fp| fp.parts().is_empty() && nzones > 0);
+        let Some(base_z) = self.zone_base_idx.filter(|_| is_col_root) else {
+            return Box::pin(async { Ok(None) });
+        };
+
+        let agg = agg.clone();
+        let stat_dtype = stat_dtype.clone();
+        let (pre_decoded, staged_batch) = match self.try_decode_preloaded_stats() {
+            Ok(Some(st)) => (Some(st), None),
+            Ok(None) => (None, self.stage_stats_table_fetch(io)),
+            Err(e) => return Box::pin(async move { Err(e) }),
+        };
+
         Box::pin(async move {
-            Ok(ZoneMask {
-                live: vec![true; num_zones],
-            })
+            let Some(st) = self.resolve_stats_table(pre_decoded, staged_batch).await? else {
+                return Ok(None);
+            };
+            let z_stats = self.get_or_extract_zone_stats(&st)?;
+            if base_z.saturating_add(nzones) <= z_stats.len() {
+                let slice_opts: Vec<Option<ZoneStats>> = z_stats[base_z..(base_z + nzones)]
+                    .iter()
+                    .cloned()
+                    .map(Some)
+                    .collect();
+                if let Some(arr) = ZoneStats::bind_stat_array(
+                    &slice_opts,
+                    &bounds,
+                    &self.col_dtype,
+                    &agg,
+                    &stat_dtype,
+                )? {
+                    return Ok(Some(arr));
+                }
+            }
+
+            // Custom `AggregateFnVTable` fallback: match stored `ZonedLayout` columns directly.
+            let matched_col = self
+                .aggregate_fns
+                .iter()
+                .find(|stored| stored.can_satisfy(&agg) == AggregateFnSatisfaction::Exact)
+                .and_then(|stored| st.unmasked_field_by_name_opt(&stored.to_string()))
+                .or_else(|| {
+                    self.aggregate_fns
+                        .is_empty()
+                        .then(|| st.unmasked_field_by_name_opt(&agg.to_string()))
+                        .flatten()
+                });
+            if let Some(col_arr) = matched_col
+                && base_z.saturating_add(nzones) <= col_arr.len()
+            {
+                let sliced = col_arr.slice(base_z..(base_z + nzones))?;
+                let target_dt = stat_dtype.as_nullable();
+                let aligned = if sliced.dtype() == &target_dt {
+                    sliced
+                } else {
+                    sliced.cast(target_dt)?
+                };
+                return Ok(Some(aligned));
+            }
+            Ok(None)
         })
     }
 
@@ -303,7 +405,7 @@ impl ZoneSource for VortexZoneSource {
             && self.zone_base_idx.is_some()
             && req
                 .pure_field_path()
-                .is_some_and(|fp| fp.parts().is_empty());
+                .is_some_and(|fp| fp.parts().len() <= 1);
         let (pre_decoded, staged_batch) = if needs_table {
             match self.try_decode_preloaded_stats() {
                 Ok(Some(st)) => (Some(st), None),
@@ -378,7 +480,7 @@ impl ZoneSource for VortexZoneSource {
 
             // 2. Bridge stored legacy `vortex.sum` + `vortex.null_count` into `SumV2` partial scalars,
             //    and synthesize `Count`, `Min`, `Max`, `NullCount`, `NanCount`, or constant `Sum` from `ZoneStats`.
-            let z_stats = extract_zone_stats_from_struct(&st, &self.col_dtype, &mut ctx)?;
+            let z_stats = self.get_or_extract_zone_stats(&st)?;
             let sum_col = if let Some(sum_v2_opts) = req.func.as_opt::<SumV2>() {
                 self.aggregate_fns
                     .iter()
@@ -436,11 +538,11 @@ impl ZoneSource for VortexZoneSource {
     }
 }
 
-/// File-level [`ZoneSource`] wrapping a Vortex root `Plan` with `Footer::statistics()`.
+/// File-level [`EvidenceSource`] wrapping a Vortex root `Plan` with `Footer::statistics()`.
 ///
 /// Answers 0-I/O pushdown aggregates (`COUNT(*)`, `COUNT(col)`, `MIN`, `MAX`, `SUM`, `NULL_COUNT`,
-/// and any custom `AggregateFnVTable` recorded in `FileStatistics`) directly from the deserialized
-/// Vortex `Footer` in **0 data GETs** (`R8`).
+/// and any custom `AggregateFnVTable` recorded in `FileStatistics`) and file-level pruning proofs
+/// directly from the deserialized Vortex `Footer` in **0 data GETs** (`R8`).
 #[derive(Debug, Clone)]
 pub struct VortexFileZoneSource {
     row_count: u64,
@@ -526,7 +628,7 @@ impl VortexFileZoneSource {
     }
 }
 
-impl ZoneSource for VortexFileZoneSource {
+impl EvidenceSource for VortexFileZoneSource {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
             zone_len: self.row_count.max(1),
@@ -534,18 +636,50 @@ impl ZoneSource for VortexFileZoneSource {
         }
     }
 
-    fn eval_stat_expr(
+    fn bind_zone_stat(
         &self,
-        _expr: &StatExpr,
+        input: &BoundExpression,
+        agg: &AggregateFnRef,
+        stat_dtype: &DType,
         _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<ZoneMask>> {
-        let n = self.zone_bounds().len();
-        let non_empty = self.row_count > 0;
-        Box::pin(async move {
-            Ok(ZoneMask {
-                live: vec![non_empty; n],
-            })
-        })
+    ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
+        if self.row_count == 0 {
+            return Box::pin(async { Ok(None) });
+        }
+        let Some(path) = FieldMaskOps::pure_field_path(input) else {
+            return Box::pin(async { Ok(None) });
+        };
+        let Some((agg_stats, col_dtype)) = self.lookup_path_stats(&path) else {
+            return Box::pin(async { Ok(None) });
+        };
+        let bounds = self.zone_bounds();
+        let zs = zone_stats_from_aggregate_stats(agg_stats);
+        let built_res = ZoneStats::bind_stat_array(&[zs], &bounds, col_dtype, agg, stat_dtype);
+        match built_res {
+            Ok(Some(arr)) => return Box::pin(async move { Ok(Some(arr)) }),
+            Err(e) => return Box::pin(async move { Err(e) }),
+            Ok(None) => {}
+        }
+
+        for stat in agg_stats.iter() {
+            if stat.aggregate_fn().can_satisfy(agg) == AggregateFnSatisfaction::Exact
+                && let Precision::Exact(val) = stat.value()
+                && !val.is_null()
+            {
+                let target_dt = stat_dtype.as_nullable();
+                let nullable = val.clone().into_nullable();
+                let aligned = if nullable.dtype() == &target_dt {
+                    Ok(nullable)
+                } else {
+                    nullable.cast(&target_dt)
+                };
+                return Box::pin(async move {
+                    let sc = aligned?;
+                    Ok(Some(ConstantArray::new(sc, 1).into_array()))
+                });
+            }
+        }
+        Box::pin(async { Ok(None) })
     }
 
     fn eval_aggregate(
@@ -571,6 +705,45 @@ impl ZoneSource for VortexFileZoneSource {
     }
 }
 
+#[derive(Debug)]
+struct VortexElementaryZoneEvidence {
+    bounds: ZoneBounds,
+    root_dtype: DType,
+    col_zones: FxHashMap<FieldId, Vec<Option<ZoneStats>>>,
+}
+
+impl EvidenceSource for VortexElementaryZoneEvidence {
+    fn zone_bounds(&self) -> ZoneBounds {
+        self.bounds.clone()
+    }
+
+    fn bind_zone_stat(
+        &self,
+        input: &BoundExpression,
+        agg: &AggregateFnRef,
+        stat_dtype: &DType,
+        _io: &mut IoCx<'_>,
+    ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
+        if !FieldMaskOps::pure_field_path(input).is_some_and(|fp| fp.parts().len() <= 1) {
+            return Box::pin(async { Ok(None) });
+        }
+        let Some(col_id) = FieldMaskOps::top_field_id(input) else {
+            return Box::pin(async { Ok(None) });
+        };
+        let Some(zones) = self.col_zones.get(&col_id) else {
+            return Box::pin(async { Ok(None) });
+        };
+        let col_dtype = match &self.root_dtype {
+            DType::Struct(sf, _) => sf
+                .field_by_index(col_id.0)
+                .unwrap_or_else(|| input.dtype().clone()),
+            other => other.clone(),
+        };
+        let res = ZoneStats::bind_stat_array(zones, &self.bounds, &col_dtype, agg, stat_dtype);
+        Box::pin(async move { res })
+    }
+}
+
 /// Sans-IO file-level and per-zone `ZonedLayout` statistics pruner for Vortex scans.
 pub struct VortexZonePruner;
 
@@ -591,19 +764,15 @@ impl VortexZonePruner {
         if full_rows == 0 {
             return Ok(Vec::new());
         }
-        if conjuncts.is_empty()
-            || !conjuncts
-                .iter()
-                .any(|c| !matches!(c.falsify, scandal::compile::FalsifyExpr::Never))
-        {
+        if conjuncts.is_empty() || !conjuncts.iter().any(|c| c.falsify_proof.is_some()) {
             return Ok(vec![0..full_rows]);
         }
 
-        // Collect referenced filter columns ONLY from conjuncts whose `falsify != Never`.
+        // Collect referenced filter columns ONLY from conjuncts with a non-empty `falsify_proof`.
         let num_fields = root_layout.nslots().saturating_sub(1);
         let mut filter_cols: Vec<FieldId> = Vec::new();
         for c in conjuncts {
-            if matches!(c.falsify, scandal::compile::FalsifyExpr::Never) {
+            if c.falsify_proof.is_none() {
                 continue;
             }
             match c.filter_cols.indices() {
@@ -625,22 +794,28 @@ impl VortexZonePruner {
             }
         }
 
+        let mut exec_ctx = session.create_execution_ctx();
+
         // Tier 1: File-level `Footer::statistics()` falsification (`0` extra GETs!).
         if let Some(file_stats) = footer.statistics() {
-            let mut file_map: FxHashMap<FieldId, ZoneStats> = FxHashMap::default();
-            if let Some(sf) = root_layout.dtype().as_struct_fields_opt() {
-                for &col in &filter_cols {
-                    if let Some(name) = sf.field_name(col.0)
-                        && let Some((agg_st, _dt)) =
-                            file_stats.get_by_path(&FieldPath::from_name(name.clone()))
-                        && let Some(zs) = zone_stats_from_aggregate_stats(agg_st)
-                    {
-                        file_map.insert(col, zs);
-                    }
-                }
-            }
+            let file_source = VortexFileZoneSource::new(
+                full_rows,
+                Some(Arc::new(file_stats.clone())),
+                root_layout.dtype().clone(),
+            );
+            let file_bounds = file_source.zone_bounds();
             for c in conjuncts {
-                if c.falsify.eval(&|col| file_map.get(&col)) {
+                if let Some(ref proof) = c.falsify_proof
+                    && let Some(Ok(mask)) = EvidenceEvaluator::eval_proof_now(
+                        proof,
+                        &file_source,
+                        &file_bounds,
+                        io,
+                        &mut exec_ctx,
+                    )
+                    && mask.len() > 0
+                    && mask.value(0)
+                {
                     return Ok(Vec::new());
                 }
             }
@@ -683,35 +858,68 @@ impl VortexZonePruner {
         split_points.sort_unstable();
         split_points.dedup();
 
+        let spans: Vec<Range<u64>> = split_points
+            .windows(2)
+            .filter_map(|pair| (pair[0] < pair[1]).then_some(pair[0]..pair[1]))
+            .collect();
+        if spans.is_empty() {
+            return Ok(Vec::new());
+        }
+        let nzones = spans.len();
+        let mut col_zones: FxHashMap<FieldId, Vec<Option<ZoneStats>>> = FxHashMap::default();
+        for (&col, z_wins) in &col_zone_windows {
+            let mut per_span = Vec::with_capacity(nzones);
+            for span in &spans {
+                let idx = z_wins.partition_point(|(r, _)| r.end <= span.start);
+                let found = z_wins
+                    .get(idx)
+                    .filter(|(r, _)| r.start <= span.start && span.end <= r.end)
+                    .map(|(r, zs)| {
+                        zs.project_to_subrange(
+                            span.end.saturating_sub(span.start),
+                            r.end.saturating_sub(r.start),
+                        )
+                    });
+                per_span.push(found);
+            }
+            col_zones.insert(col, per_span);
+        }
+
+        let elem_evidence = VortexElementaryZoneEvidence {
+            bounds: ZoneBounds::Ragged(Arc::from(spans.clone())),
+            root_dtype: root_layout.dtype().clone(),
+            col_zones,
+        };
+        let mut falsified = vec![false; nzones];
+        for c in conjuncts {
+            if let Some(ref proof) = c.falsify_proof
+                && let Some(Ok(mask)) = EvidenceEvaluator::eval_proof_now(
+                    proof,
+                    &elem_evidence,
+                    &elem_evidence.bounds,
+                    io,
+                    &mut exec_ctx,
+                )
+            {
+                for z in 0..nzones.min(mask.len()) {
+                    if mask.value(z) {
+                        falsified[z] = true;
+                    }
+                }
+            }
+        }
+
         let mut surviving: Vec<Range<u64>> = Vec::new();
-        for pair in split_points.windows(2) {
-            let row_start = pair[0];
-            let row_end = pair[1];
-            if row_start >= row_end {
+        for (z, span) in spans.into_iter().enumerate() {
+            if falsified[z] {
                 continue;
             }
-            let mut local_map: FxHashMap<FieldId, ZoneStats> = FxHashMap::default();
-            for (&col, z_wins) in &col_zone_windows {
-                let idx = z_wins.partition_point(|(r, _)| r.end <= row_start);
-                if let Some((r, zs)) = z_wins.get(idx)
-                    && r.start <= row_start
-                    && row_end <= r.end
-                {
-                    local_map.insert(col, zs.clone());
-                }
-            }
-
-            let pruned = conjuncts
-                .iter()
-                .any(|c| c.falsify.eval(&|col| local_map.get(&col)));
-            if !pruned {
-                if let Some(last) = surviving.last_mut()
-                    && last.end == row_start
-                {
-                    last.end = row_end;
-                } else {
-                    surviving.push(row_start..row_end);
-                }
+            if let Some(last) = surviving.last_mut()
+                && last.end == span.start
+            {
+                last.end = span.end;
+            } else {
+                surviving.push(span);
             }
         }
 

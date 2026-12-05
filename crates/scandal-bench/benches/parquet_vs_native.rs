@@ -1,6 +1,6 @@
 //! Head-to-head benchmark: `scandal-parquet` vs `parquet-rs` across NVMe (`1..16` threads)
 //! and `ThrottledObjectStore` (`s3_50ms`: 50ms TTFB, 100 MB/s), including:
-//! - Selective `l_shipdate + l_discount` float pruning (`CompareMode::Float` without `NanCount`),
+//! - Selective `l_shipdate + l_discount` float pruning (`FloatOrder::Ieee754` without `NanCount`),
 //! - ClickBench `LIKE '%vortex%'` (`Plan::Dict` + `memchr::memmem::Finder` + skipped string decode),
 //! - Tier-1.5 `clickbench_10m` (`10,000,000` rows) 1..16T NVMe scaling with `IoIntent::Prefetch`.
 
@@ -28,9 +28,12 @@ use parquet::arrow::{ArrowWriter, ProjectionMask};
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::metadata::PageIndexPolicy;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
-use scandal::compile::{Blueprint, CompareMode, CompareOp, PredicateExpr};
+use scandal::compile::Blueprint;
 use scandal::io::ReadBatchBuilder;
-use scandal::plan::{AggRequest, AggregateFnVTableExt, NumericalAggregateOpts};
+use scandal::plan::{
+    AggRequest, AggregateFnVTableExt, CompareOperator, FloatOrder, NumericalAggregateOpts,
+    ScalarCompareMode, and, col, compare_with_mode, gt_eq, like, lit,
+};
 use scandal::{
     ByteRead, CoalesceConfig, ColMask, FieldId, IoCx, IoIntent, IoLimits, IoRequest, IoScheduler,
     ObjectIdentity, ObjectSpec, OrderMode, Plan, Priority, Progress, ReadResult, RowSet, Scan,
@@ -67,7 +70,7 @@ impl Wake for ThreadUnparker {
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum FilterKind {
     None,
-    /// `l_shipdate >= 10400 AND l_discount < 0.03` (`CompareMode::Float` without `NanCount`).
+    /// `l_shipdate >= 10400 AND l_discount < 0.03` (`FloatOrder::Ieee754` without `NanCount`).
     LineitemShipDiscount,
     /// `SearchPhrase LIKE '%vortex%' AND URL LIKE '%vortex%'` (`Plan::Dict` + `Finder` + skipped decode).
     ClickbenchLikeVortex,
@@ -701,58 +704,64 @@ async fn bench_parquet_rs(
     Ok(rows)
 }
 
-fn build_blueprint(spec: &QuerySpec) -> Arc<Blueprint> {
-    let proj_mask = ColMask::from_indices(spec.project_cols.iter().copied().map(FieldId).collect());
-    if spec.filter_kind == FilterKind::LineitemAgg {
-        use vortex_array::aggregate_fn::fns::{max::Max, min::Min};
-        use vortex_array::dtype::{DType, Nullability, PType};
-        let shipdate_dt = DType::Primitive(PType::I32, Nullability::NonNullable);
-        let lineitem_dt = DType::struct_([("l_shipdate", shipdate_dt)], Nullability::NonNullable);
-        let mut aggs = vec![AggRequest::row_count()];
-        if let Ok(r) = AggRequest::top_field(
-            &lineitem_dt,
-            FieldId(0),
-            Min.bind(NumericalAggregateOpts::default()),
-        ) {
-            aggs.push(r);
+fn build_pre_open_blueprint(
+    spec: &QuerySpec,
+    proj_mask: &ColMask,
+) -> BenchResult<Option<Arc<Blueprint>>> {
+    match spec.filter_kind {
+        FilterKind::None => Ok(None),
+        FilterKind::LineitemAgg => {
+            use vortex_array::aggregate_fn::fns::{max::Max, min::Min};
+            let lineitem_dt = DatasetGen::lineitem_dtype();
+            let mut aggs = vec![AggRequest::row_count()];
+            if let Ok(r) = AggRequest::top_field(
+                &lineitem_dt,
+                FieldId(0),
+                Min.bind(NumericalAggregateOpts::default()),
+            ) {
+                aggs.push(r);
+            }
+            if let Ok(r) = AggRequest::top_field(
+                &lineitem_dt,
+                FieldId(0),
+                Max.bind(NumericalAggregateOpts::default()),
+            ) {
+                aggs.push(r);
+            }
+            Ok(Some(Arc::new(Blueprint::compile_aggregates(None, aggs))))
         }
-        if let Ok(r) = AggRequest::top_field(
-            &lineitem_dt,
-            FieldId(0),
-            Max.bind(NumericalAggregateOpts::default()),
-        ) {
-            aggs.push(r);
+        FilterKind::LineitemShipDiscount => {
+            let dt = DatasetGen::lineitem_dtype();
+            let flt = and(
+                gt_eq(col("l_shipdate"), lit(10_400_i32)),
+                compare_with_mode(
+                    CompareOperator::Lt,
+                    ScalarCompareMode::new(FloatOrder::Ieee754),
+                    col("l_discount"),
+                    lit(0.03_f64),
+                ),
+            )
+            .bind(&dt)?;
+            Ok(Some(Arc::new(Blueprint::compile(
+                &dt,
+                Some(flt),
+                proj_mask.clone(),
+            )?)))
         }
-        return Arc::new(Blueprint::compile_aggregates(None, aggs));
+        FilterKind::ClickbenchLikeVortex => {
+            let dt = DatasetGen::clickbench_dtype();
+            let flt = and(
+                like(col("SearchPhrase"), lit("%vortex%")),
+                like(col("URL"), lit("%vortex%")),
+            )
+            .bind(&dt)?;
+            Ok(Some(Arc::new(Blueprint::compile(
+                &dt,
+                Some(flt),
+                proj_mask.clone(),
+            )?)))
+        }
     }
-    let filter = match spec.filter_kind {
-        FilterKind::None | FilterKind::LineitemAgg => None,
-        FilterKind::LineitemShipDiscount => Some(PredicateExpr::And(vec![
-            PredicateExpr::Compare {
-                op: CompareOp::Gte,
-                mode: CompareMode::TotalOrder,
-                col: FieldId(0),
-                lit: Scalar::from(10_400_i32),
-            },
-            PredicateExpr::Compare {
-                op: CompareOp::Lt,
-                mode: CompareMode::Float,
-                col: FieldId(1),
-                lit: Scalar::from(0.03_f64),
-            },
-        ])),
-        FilterKind::ClickbenchLikeVortex => Some(PredicateExpr::And(vec![
-            PredicateExpr::Contains {
-                col: FieldId(4),
-                needle: Arc::from("vortex"),
-            },
-            PredicateExpr::Contains {
-                col: FieldId(3),
-                needle: Arc::from("vortex"),
-            },
-        ])),
-    };
-    Arc::new(Blueprint::compile(filter.as_ref(), proj_mask))
 }
 
 async fn bench_scandal_parquet(
@@ -874,7 +883,8 @@ async fn run_single_scandal_parquet(
         Some(file_len),
     ));
 
-    let blueprint = build_blueprint(spec);
+    let proj_mask = ColMask::from_indices(spec.project_cols.iter().copied().map(FieldId).collect());
+    let pre_blueprint = build_pre_open_blueprint(spec, &proj_mask)?;
 
     #[cfg(unix)]
     let local_fd: Option<(Arc<File>, u64)> = match local_path {
@@ -897,15 +907,16 @@ async fn run_single_scandal_parquet(
         } else {
             Some(65_536)
         };
+        let open_cols = pre_blueprint
+            .as_ref()
+            .map_or(&proj_mask, |bp| &bp.masks.total_cols);
+        let open_conjuncts = pre_blueprint
+            .as_ref()
+            .map_or(&[][..], |bp| bp.conjuncts.as_slice());
         let open_fut = ParquetPlanBuilder::new(session.clone(), obj_id)
             .with_target_morsel_rows(morsel_target)
             .with_skip_offset_index(is_agg)
-            .open_pruned(
-                file_len,
-                &blueprint.masks.total_cols,
-                &blueprint.conjuncts,
-                &mut io_cx,
-            );
+            .open_pruned(file_len, open_cols, open_conjuncts, &mut io_cx);
         drive_open_future(
             open_fut,
             &scheduler,
@@ -916,6 +927,10 @@ async fn run_single_scandal_parquet(
             io_concurrency,
         )
         .await?
+    };
+    let blueprint = match pre_blueprint {
+        Some(bp) => bp,
+        None => Arc::new(Blueprint::compile(plan.dtype(), None, proj_mask)?),
     };
 
     if is_agg {
@@ -1261,7 +1276,7 @@ fn run_worker_blocking(
 fn count_plan_morsels(plan: &Plan) -> usize {
     match plan {
         Plan::Concat { children, .. } => children.iter().map(|c| count_plan_morsels(c)).sum(),
-        Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => count_plan_morsels(data),
+        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => count_plan_morsels(data),
         _ => 1,
     }
 }
@@ -1355,7 +1370,7 @@ fn collect_announce_reads(
                 collect_leaf_reads(&child, &rows, out);
             }
         }
-        Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => {
+        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
             collect_announce_reads(data, cols, out)?;
         }
         Plan::Concat { children, .. } => {

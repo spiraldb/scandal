@@ -23,7 +23,7 @@ impl MergePlanIo {
             Plan::Leaf(leaf) => Some(leaf.dtype()),
             Plan::Struct { fields, .. } => Some(fields.dtype()),
             Plan::Concat { dtype, .. } => Some(dtype),
-            Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => Self::plan_dtype(data),
+            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => Self::plan_dtype(data),
             Plan::Dict { values, .. } => Self::plan_dtype(values),
             _ => None,
         }
@@ -77,7 +77,7 @@ impl MergePlanIo {
 
     fn collect_natural_ranges(plan: &Plan, base: u64, out: &mut Vec<Range<u64>>) {
         match plan {
-            Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => {
+            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
                 Self::collect_natural_ranges(data, base, out);
             }
             Plan::Concat { children, .. } => {
@@ -111,7 +111,7 @@ impl MergePlanIo {
         };
         match plan {
             Plan::Leaf(leaf) => leaf.reads(rows, out),
-            Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => {
+            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
                 Self::collect_plan_reads(data, rows, cols, include_struct_validity, out)?;
             }
             Plan::Struct { fields, .. } => {
@@ -161,6 +161,7 @@ impl MergePlanIo {
     /// Decodes leaf chunks for a list of projected columns `proj_fids` directly into `out_cols`
     /// (`out_cols[i]` = chunks for `proj_fids[i]`), completely skipping intermediate `StructArray`
     /// and `ChunkedArray` construction and `swizzle_struct` transpositions!
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn decode_projected_col_chunks(
         plan: &Plan,
         rows: &RowSet,
@@ -183,7 +184,7 @@ impl MergePlanIo {
                 }
                 Ok(())
             }
-            Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => {
+            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
                 Self::decode_projected_col_chunks(
                     data,
                     rows,
@@ -302,7 +303,7 @@ impl MergePlanIo {
                 out_chunks.push(leaf.decode(rows, bufs, &mut cx)?);
                 Ok(())
             }
-            Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => {
+            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
                 Self::decode_scalar_col_chunks(
                     data,
                     rows,
@@ -391,7 +392,7 @@ impl MergePlanIo {
             return Ok(None);
         };
         match plan {
-            Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => {
+            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
                 Self::decode_struct_validity(data, rows, bufs, canonical_slots, col_cache, exec_ctx)
             }
             Plan::Struct { fields, .. } => {

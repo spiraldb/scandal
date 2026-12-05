@@ -48,6 +48,7 @@ Instead of repeating I/O scheduling, coalescing, memory-bounded prefetch, two-si
 - **Zero-Recompression `VortexPassthroughWriter` (`lsm_compaction_bench`)**: Up to **`3.21×`** (`KeepAll`) and **`4.08×`** (`LastWriteWins`, `746.3 MiB/s`) on 4-way Vortex LSM compaction (`10.39 MiB` spliced verbatim, `< 0.1%` size delta).
 - **DuckDB `v1.5.2` Host (`crates/scandal-duckdb`)**: `scandal_vortex` beats native `read_parquet` on 7-col TPC-H `Q1` (**`19.34 vs 20.69 ms`**) and `Wide 2-col proj` (**`2.88 vs 3.14 ms`**).
 - **DataFusion 56 `PhysicalOptimizerRule`s (`crates/scandal-datafusion`, `register_scandal_rules`)**: `AggregatePushdownRule` (`ScandalAggExec` `0`-leaf-I/O zone folding), `TopKZoneOrderRule` (`95%` zone pruning via TopK `DynamicFilter`), `SortedProbeJoinRule` (`ScandalSortedProbeExec` semi/anti-join pushdown), and `try_from_lazy_files` (`0`-GET 1,000-file lazy footer open).
+- **Vortex v3 Alignment Complete (Slices 1–5)**: Core uses `FieldPath`/`FieldMask`, `BoundExpression`/`ScalarFn`, `Emit::{Project, Aggregate}`, `AggregateFnRef`/`AccumulatorRef`, `Plan::Indexed`/`EvidenceSource`, and `MemoryPlacement::{Host, Device}`; post-Slice-4 22/22 TPC-H `SF=1.0` NVMe achieves **`11.64 ms` geomean** (`scandal-df-vx`) and **`18.18 ms` geomean** (`scandal-df-pq`, `13/22` wins vs `df-parquet`).
   - 16-node `ProbeRouter` (`1.25×` bounded load) achieves **`92.7%`** warm hit rate and **`3.75×`** fewer S3 GETs vs Round-Robin.
 
 ---

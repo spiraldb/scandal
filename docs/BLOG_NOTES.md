@@ -369,3 +369,9 @@ All format-specific logic (Vortex, Parquet, ORC, Iceberg) lowers into this singl
 - **`TopKZoneOrderRule`**: Reorders zones/RowGroups by `min` (ASC) or `max` (DESC) on the primary sort key so DataFusion `TopK` `DynamicFilter` tightens on the first morsels and prunes `95%`+ of remaining zones.
 - **`SortedProbeJoinRule` + `ScandalSortedProbeExec`**: Rewrites `LeftSemi` / `LeftAnti` joins against declared-sorted `ScandalExec` onto `SortedProbe` (`MatchMode::{Include, Exclude}`).
 - **`try_from_lazy_files` + `register_scandal_rules`**: Opens 1,000+ small files via `Plan::Lazy` with `0` eager footer GETs at registration time, expanding footers lazily with bounded concurrency inside `ScandalExec`.
+
+## Vortex v3 Alignment Complete (Slices 1–5)
+
+- **Clean Open Vortex v3 Core**: Replaced closed `PredicateExpr`, `CompareOp`, `StatOp`/`StatExpr`, `AggOp`/`AggSpec`, `ColMask`, `RowSpace::Sparse`, and `Plan::Zoned`/`ZoneSource` with upstream `vortex-array` / `vortex-expr` primitives: `FieldPath`/`FieldMask` + dense `SlotId`, `BoundExpression`/`ScalarFn` (`DefaultExpressionConverter` in `scandal-datafusion`), `Emit::{Project, Aggregate}` + `AggregateFnRef`/`AccumulatorRef`, `Plan::Indexed`/`EvidenceSource` + `EvidenceEvaluator`, and `MemoryPlacement::{Host, Device}` + Host/Device `SegmentBudget` + optional `vortex-io` adapters.
+- **Evidence ROI Gate & 3 Audit Soundness Fixes**: `evidence_roi_bench.rs` verified `EvidenceEvaluator` ROI; fixed all 3 audit soundness issues including `float_signed_zero_nan_inf_null_bit_exact_differential_parity` (94 SQL queries bit-for-bit across Vortex, plain Parquet, and dict + Bloom Parquet).
+- **Post-Slice-4 22/22 TPC-H `SF=1.0` NVMe (`16` partitions, `#554`/`#555`)**: `scandal-df-vx(dedic)` **`11.64 ms` geomean** (`331.97 ms` sum, `297.26 vs 307.76 ms` ex-`Q19` vs `vortex-datafusion`); `scandal-df-pq(dedic)` **`18.18 ms` geomean** (`508.17 vs 524.11 ms` `df-parquet`, `13/22` wins).

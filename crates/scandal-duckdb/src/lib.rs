@@ -18,11 +18,13 @@ use duckdb::core::{DataChunkHandle, Inserter, LogicalTypeHandle, LogicalTypeId};
 use duckdb::vtab::{BindInfo, InitInfo, TableFunctionInfo, VTab};
 use parking_lot::Mutex;
 use scandal::budget::SegmentBudget;
-use scandal::compile::{Blueprint, CompareMode, CompareOp, PredicateExpr};
+use scandal::compile::Blueprint;
 use scandal::host::{HostIoDriver, LocalFileDriver, SyncPullScanner};
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::kernel::CoalesceConfig;
-use scandal::plan::{ColMask, FieldId, Plan};
+use scandal::plan::{
+    BoundExpression, ColMask, CompareOperator, FieldId, FloatOrder, Plan, ScalarCompareMode, bound,
+};
 use scandal::scan::{OrderMode, Scan};
 use scandal_parquet::ParquetPlanBuilder;
 use scandal_vortex::VortexPlanBuilder;
@@ -37,12 +39,20 @@ pub fn register_scandal_functions(conn: &Connection) -> duckdb::Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Debug)]
+struct ParsedFilterClause {
+    col_name: String,
+    op: CompareOperator,
+    raw_lit: vortex_array::scalar::Scalar,
+    float_order: FloatOrder,
+}
+
 /// Bind data shared across DuckDB worker threads for `scandal_parquet` / `scandal_vortex`.
 pub struct ScandalBindData {
     path: String,
     arrow_schema: SchemaRef,
     is_vortex: bool,
-    filter: Option<PredicateExpr>,
+    filter_clauses: Vec<ParsedFilterClause>,
 }
 
 /// Init data shared across DuckDB worker threads.
@@ -171,16 +181,16 @@ fn bind_file(bind: &BindInfo, is_vortex: bool) -> Result<ScandalBindData, Box<dy
     }
 
     let filter_str = bind.get_named_parameter("filter").map(|v| v.to_string());
-    let filter = match filter_str {
-        Some(ref s) if !s.trim().is_empty() => parse_filter_expr(s, &arrow_schema)?,
-        _ => None,
+    let filter_clauses = match filter_str {
+        Some(ref s) if !s.trim().is_empty() => parse_filter_clauses(s, &arrow_schema)?,
+        _ => Vec::new(),
     };
 
     Ok(ScandalBindData {
         path,
         arrow_schema,
         is_vortex,
-        filter,
+        filter_clauses,
     })
 }
 
@@ -241,7 +251,6 @@ fn init_scan(init: &InitInfo) -> Result<ScandalInitData, Box<dyn Error>> {
 
     let projection: Vec<FieldId> = sorted_cols.iter().copied().map(FieldId).collect();
     let proj_mask = ColMask::from_indices(projection);
-    let blueprint = Arc::new(Blueprint::compile(bind.filter.as_ref(), proj_mask));
 
     let plan: Arc<Plan> = if bind.is_vortex {
         use vortex_io::session::RuntimeSessionExt;
@@ -263,6 +272,9 @@ fn init_scan(init: &InitInfo) -> Result<ScandalInitData, Box<dyn Error>> {
         );
         ParquetPlanBuilder::new(session.clone(), obj_id).build(meta)?
     };
+
+    let bound_filter = bind_filter_clauses(&bind.filter_clauses, plan.dtype())?;
+    let blueprint = Arc::new(Blueprint::compile(plan.dtype(), bound_filter, proj_mask)?);
 
     let scan = Arc::new(
         Scan::open_with_scheduler(plan, blueprint, scheduler, OrderMode::Unordered)
@@ -491,7 +503,10 @@ fn arrow_type_to_duckdb(dt: &DataType) -> Result<LogicalTypeHandle, Box<dyn Erro
     Ok(LogicalTypeHandle::from(id))
 }
 
-fn parse_filter_expr(s: &str, schema: &SchemaRef) -> Result<Option<PredicateExpr>, Box<dyn Error>> {
+fn parse_filter_clauses(
+    s: &str,
+    schema: &SchemaRef,
+) -> Result<Vec<ParsedFilterClause>, Box<dyn Error>> {
     use vortex_array::scalar::Scalar;
     let mut parts = Vec::new();
     for raw in s.split(" AND ") {
@@ -500,17 +515,17 @@ fn parse_filter_expr(s: &str, schema: &SchemaRef) -> Result<Option<PredicateExpr
             continue;
         }
         let (op_str, op) = if clause.contains(">=") {
-            (">=", CompareOp::Gte)
+            (">=", CompareOperator::Gte)
         } else if clause.contains("<=") {
-            ("<=", CompareOp::Lte)
+            ("<=", CompareOperator::Lte)
         } else if clause.contains("!=") {
-            ("!=", CompareOp::NotEq)
+            ("!=", CompareOperator::NotEq)
         } else if clause.contains('>') {
-            (">", CompareOp::Gt)
+            (">", CompareOperator::Gt)
         } else if clause.contains('<') {
-            ("<", CompareOp::Lt)
+            ("<", CompareOperator::Lt)
         } else if clause.contains('=') {
-            ("=", CompareOp::Eq)
+            ("=", CompareOperator::Eq)
         } else {
             return Err(format!("unsupported filter clause: {clause}").into());
         };
@@ -519,39 +534,70 @@ fn parse_filter_expr(s: &str, schema: &SchemaRef) -> Result<Option<PredicateExpr
             .ok_or_else(|| format!("invalid filter clause: {clause}"))?;
         let col_name = col_name.trim();
         let val_str = val_str.trim().trim_matches('\'');
-        let (idx, field) = schema
+        let field = schema
             .fields()
             .iter()
-            .enumerate()
-            .find(|(_, f)| f.name() == col_name)
+            .find(|f| f.name() == col_name)
             .ok_or_else(|| format!("unknown filter column: {col_name}"))?;
-        let (scalar, mode) = match field.data_type() {
+        let (raw_lit, float_order) = match field.data_type() {
             DataType::Int32 | DataType::Date32 => (
                 Scalar::from(val_str.parse::<i32>()?),
-                CompareMode::TotalOrder,
+                FloatOrder::TotalOrder,
             ),
             DataType::Int64 => (
                 Scalar::from(val_str.parse::<i64>()?),
-                CompareMode::TotalOrder,
+                FloatOrder::TotalOrder,
             ),
-            DataType::Float64 => (Scalar::from(val_str.parse::<f64>()?), CompareMode::Float),
+            DataType::Float64 => (Scalar::from(val_str.parse::<f64>()?), FloatOrder::Ieee754),
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
-                (Scalar::from(val_str), CompareMode::TotalOrder)
+                (Scalar::from(val_str), FloatOrder::TotalOrder)
             }
             other => {
                 return Err(format!("unsupported filter column type {other:?}").into());
             }
         };
-        parts.push(PredicateExpr::Compare {
-            col: FieldId(idx),
+        parts.push(ParsedFilterClause {
+            col_name: col_name.to_owned(),
             op,
-            lit: scalar,
-            mode,
+            raw_lit,
+            float_order,
         });
     }
-    Ok(match parts.len() {
-        0 => None,
-        1 => parts.into_iter().next(),
-        _ => Some(PredicateExpr::And(parts)),
-    })
+    Ok(parts)
+}
+
+fn bind_filter_clauses(
+    clauses: &[ParsedFilterClause],
+    root_dtype: &vortex_array::dtype::DType,
+) -> Result<Option<BoundExpression>, Box<dyn Error>> {
+    use vortex_array::dtype::DType;
+    use vortex_array::scalar::Scalar;
+    if clauses.is_empty() {
+        return Ok(None);
+    }
+    let mut exprs = Vec::with_capacity(clauses.len());
+    for c in clauses {
+        let col_expr = bound::col(c.col_name.as_str(), root_dtype.clone());
+        let col_nonnull = col_expr.dtype().as_nonnullable();
+        let aligned_lit = match &col_nonnull {
+            DType::Extension(ext_dt) => {
+                let storage_target = ext_dt.storage_dtype().as_nonnullable();
+                let storage_val = if c.raw_lit.dtype() == &storage_target {
+                    c.raw_lit.clone()
+                } else {
+                    c.raw_lit.cast(&storage_target)?
+                };
+                Scalar::extension_ref(ext_dt.clone(), storage_val)
+            }
+            target if c.raw_lit.dtype() == target => c.raw_lit.clone(),
+            target => c.raw_lit.cast(target)?,
+        };
+        exprs.push(bound::compare_with_mode(
+            c.op,
+            ScalarCompareMode::new(c.float_order),
+            col_expr,
+            bound::lit(aligned_lit),
+        ));
+    }
+    Ok(bound::and_collect(exprs))
 }

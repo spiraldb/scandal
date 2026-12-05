@@ -25,6 +25,10 @@ use parquet::arrow::ProjectionMask;
 #[allow(deprecated)]
 use parquet::arrow::async_reader::{ParquetObjectReader, ParquetRecordBatchStreamBuilder};
 use scandal::compile::Blueprint;
+use scandal::plan::{
+    AggRequest, AggregateFnVTableExt, CompareOperator, FloatOrder, NumericalAggregateOpts,
+    ScalarCompareMode, and, col, compare_with_mode, gt_eq, like, lit,
+};
 use scandal::{
     ByteRead, ColMask, FieldId, IoCx, IoLimits, IoScheduler, ObjectSpec, OrderMode, Progress,
     ReadResult, Scan, WorkerStats,
@@ -616,7 +620,7 @@ async fn bench_scandal_vortex(
 fn plan_parallelism(plan: &scandal::Plan) -> usize {
     match plan {
         scandal::Plan::Concat { children, .. } => children.len().max(1),
-        scandal::Plan::Zoned { data, .. } | scandal::Plan::Deleted { data, .. } => {
+        scandal::Plan::Indexed { data, .. } | scandal::Plan::Deleted { data, .. } => {
             plan_parallelism(data)
         }
         _ => 1,
@@ -762,7 +766,7 @@ async fn measure_scandal_vortex_median(
             .await?
         } else {
             let arrow_target_field = build_arrow_target_field(session, &dtype, cols)?;
-            let blueprint = Arc::new(Blueprint::compile(None, proj_mask));
+            let blueprint = Arc::new(Blueprint::compile(&dtype, None, proj_mask)?);
             let scan = Arc::new(Scan::open_with_scheduler(
                 plan,
                 blueprint,
@@ -953,7 +957,7 @@ async fn run_scandal_nvme_to_arrow(
     }
 
     let target_field = build_arrow_target_field(&session, dtype, cols)?;
-    let blueprint = Arc::new(Blueprint::compile(None, proj_mask));
+    let blueprint = Arc::new(Blueprint::compile(dtype, None, proj_mask)?);
     let scan = Arc::new(Scan::open_with_scheduler(
         plan,
         blueprint,
@@ -1589,42 +1593,31 @@ async fn bench_scandal_vortex_filtered_or_agg(
         let proj_mask = ColMask::from_indices(proj_cols.iter().map(|&c| FieldId(c)).collect());
         let blueprint = match qkind {
             FilteredQueryKind::LineitemFlt => {
-                let pred = scandal::compile::PredicateExpr::And(vec![
-                    scandal::compile::PredicateExpr::Compare {
-                        op: scandal::compile::CompareOp::Gte,
-                        mode: scandal::compile::CompareMode::TotalOrder,
-                        col: FieldId(0),
-                        lit: vortex_array::scalar::Scalar::from(10_400_i32),
-                    },
-                    scandal::compile::PredicateExpr::Compare {
-                        op: scandal::compile::CompareOp::Lt,
-                        mode: scandal::compile::CompareMode::Float,
-                        col: FieldId(1),
-                        lit: vortex_array::scalar::Scalar::from(0.03_f64),
-                    },
-                ]);
-                Arc::new(Blueprint::compile(Some(&pred), proj_mask))
+                let dt = DatasetGen::lineitem_dtype();
+                let pred = and(
+                    gt_eq(col("l_shipdate"), lit(10_400_i32)),
+                    compare_with_mode(
+                        CompareOperator::Lt,
+                        ScalarCompareMode::new(FloatOrder::Ieee754),
+                        col("l_discount"),
+                        lit(0.03_f64),
+                    ),
+                )
+                .bind(&dt)?;
+                Arc::new(Blueprint::compile(&dt, Some(pred), proj_mask)?)
             }
             FilteredQueryKind::ClickbenchLike => {
-                let pred = scandal::compile::PredicateExpr::And(vec![
-                    scandal::compile::PredicateExpr::Contains {
-                        col: FieldId(4),
-                        needle: Arc::from("vortex"),
-                    },
-                    scandal::compile::PredicateExpr::Contains {
-                        col: FieldId(3),
-                        needle: Arc::from("vortex"),
-                    },
-                ]);
-                Arc::new(Blueprint::compile(Some(&pred), proj_mask))
+                let dt = DatasetGen::clickbench_dtype();
+                let pred = and(
+                    like(col("SearchPhrase"), lit("%vortex%")),
+                    like(col("URL"), lit("%vortex%")),
+                )
+                .bind(&dt)?;
+                Arc::new(Blueprint::compile(&dt, Some(pred), proj_mask)?)
             }
             FilteredQueryKind::LineitemAgg => {
-                use scandal::plan::{AggRequest, AggregateFnVTableExt, NumericalAggregateOpts};
                 use vortex_array::aggregate_fn::fns::{max::Max, min::Min};
-                use vortex_array::dtype::{DType, Nullability, PType};
-                let shipdate_dt = DType::Primitive(PType::I32, Nullability::NonNullable);
-                let lineitem_dt =
-                    DType::struct_([("l_shipdate", shipdate_dt)], Nullability::NonNullable);
+                let lineitem_dt = DatasetGen::lineitem_dtype();
                 let mut aggs = vec![AggRequest::row_count()];
                 if let Ok(r) = AggRequest::top_field(
                     &lineitem_dt,

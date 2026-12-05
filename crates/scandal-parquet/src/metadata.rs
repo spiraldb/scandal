@@ -829,6 +829,21 @@ impl ParquetMetadataLoader {
         session: &VortexSession,
         io: &mut IoCx<'_>,
     ) -> VortexResult<(Arc<ParquetMetaData>, ParquetSchemaMap, Vec<usize>)> {
+        self.load_pruned_with_extra_cols(cols, conjuncts, &[], load_offset_index, session, io)
+            .await
+    }
+
+    /// Two-phase metadata load with extra `ColumnIndex`-fetched root columns (used by sorted `SemiJoin`
+    /// so `key_col` receives `ColumnIndex` + `OffsetIndex` in 1 S3 GET without fabricating predicates).
+    pub async fn load_pruned_with_extra_cols(
+        &self,
+        cols: &ColMask,
+        conjuncts: &[CompiledConjunct],
+        extra_indexed_cols: &[FieldId],
+        load_offset_index: bool,
+        session: &VortexSession,
+        io: &mut IoCx<'_>,
+    ) -> VortexResult<(Arc<ParquetMetaData>, ParquetSchemaMap, Vec<usize>)> {
         let (base_meta, cached_tail) = self.load_footer_with_tail(io).await?;
         let resolved_proj_roots: Option<Vec<FieldId>> = if cols.is_all() {
             None
@@ -856,14 +871,31 @@ impl ParquetMetadataLoader {
         };
         let selective_roots: Option<Vec<FieldId>> = match resolved_proj_roots {
             Some(mut roots) => {
+                roots.extend_from_slice(extra_indexed_cols);
                 let mut all_needed = false;
                 for c in conjuncts {
-                    match c.filter_cols.indices() {
-                        Some(f_ids) => roots.extend_from_slice(f_ids),
-                        None => {
-                            all_needed = true;
-                            break;
+                    if let Some(f_ids) = c.filter_cols.indices() {
+                        roots.extend_from_slice(f_ids);
+                    } else if let Some(f_masks) = c.filter_cols.field_masks() {
+                        let root_fields = base_meta
+                            .file_metadata()
+                            .schema_descr()
+                            .root_schema()
+                            .get_fields();
+                        for (idx, rf) in root_fields.iter().enumerate() {
+                            let step = scandal::plan::FieldMaskOps::step(
+                                f_masks,
+                                &scandal::plan::Field::Name(scandal::plan::FieldName::from(
+                                    rf.name(),
+                                )),
+                            );
+                            if !step.is_empty() {
+                                roots.push(FieldId(idx));
+                            }
                         }
+                    } else {
+                        all_needed = true;
+                        break;
                     }
                 }
                 if all_needed { None } else { Some(roots) }
@@ -890,25 +922,23 @@ impl ParquetMetadataLoader {
         let surviving_rgs = bloom_store
             .prune_row_groups(&tier1_rgs, conjuncts, &schema_map, io)
             .await?;
-        if surviving_rgs.is_empty() || (!load_offset_index && conjuncts.is_empty()) {
+        if surviving_rgs.is_empty()
+            || (!load_offset_index && conjuncts.is_empty() && extra_indexed_cols.is_empty())
+        {
             return Ok((base_meta, schema_map, surviving_rgs));
         }
 
         let parquet_schema = base_meta.file_metadata().schema_descr();
-        let mut filter_roots = Vec::new();
+        let mut filter_leaves = Vec::new();
         for c in conjuncts {
-            if let Some(ids) = c.filter_cols.indices() {
-                filter_roots.extend_from_slice(ids);
-            } else {
-                filter_roots.extend((0..schema_map.num_roots()).map(FieldId));
-            }
+            filter_leaves.extend(schema_map.expand_leaf_columns(&c.filter_cols, parquet_schema));
         }
-        let filter_mask = ColMask::from_indices(filter_roots);
-        let filter_leaves = if conjuncts.is_empty() {
-            Vec::new()
-        } else {
-            schema_map.expand_leaf_columns(&filter_mask, parquet_schema)
-        };
+        if !extra_indexed_cols.is_empty() {
+            let extra_mask = ColMask::from_indices(extra_indexed_cols.to_vec());
+            filter_leaves.extend(schema_map.expand_leaf_columns(&extra_mask, parquet_schema));
+        }
+        filter_leaves.sort_unstable();
+        filter_leaves.dedup();
 
         let mut offset_leaves = if load_offset_index {
             schema_map.expand_leaf_columns(cols, parquet_schema)

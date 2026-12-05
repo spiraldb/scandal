@@ -8,11 +8,13 @@
 //! 2. **Pinned-Index + S3-FIFO Segment Caching**: Resolves `Plan::Dict::values` and zone-stats into
 //!    `CacheTier::Pinned`, while key/payload data segments enter the scan-resistant `CacheTier::Data`
 //!    queue (`S3FifoCache<ReadTarget, BufferHandle>`).
+
+#![allow(clippy::type_complexity)]
 //! 3. **Two-Stage Key -> Payload Late Materialization**:
 //!    - For `ProbeWave::RowIds`: skips Stage-1 key reads completely (`0` key I/O!), filters out
 //!      deleted/out-of-bounds ordinals, fetches strictly surviving payload pages, and scatters
 //!      decoded rows back into exact caller `request_idx` order.
-//!    - For `ProbeWave::Keys`: prunes candidate chunks via `ZoneSource` `[min, max]` bounds,
+//!    - For `ProbeWave::Keys`: prunes candidate chunks via `EvidenceSource` `[min, max]` bounds,
 //!      fetches only key-column segments (`LeafNode::probe_sorted` fast path on sorted primary-key
 //!      leaves + vectorized residual equality verification on secondary composite columns), then
 //!      fetches payload columns strictly for matched rows and scatters back in caller `request_idx` order!
@@ -47,8 +49,8 @@ use crate::io::{
 use crate::kernel::SortOrder;
 use crate::morsel::{CanonicalSlots, ColumnCache};
 use crate::plan::{
-    AggRequest, ColMask, DeleteSource, EvalCx, FieldId, IoCx, IoRequest, KeySlice, Plan,
-    ReadBuffers, RowSet, ZoneMask, ZoneSource,
+    AggRequest, ColMask, DeleteSource, EvalCx, EvidenceSource, FieldId, IoCx, IoRequest, KeySlice,
+    Plan, ReadBuffers, RowSet, ZoneMask,
 };
 use crate::split::PinnedNodeFuture;
 
@@ -72,8 +74,8 @@ struct CachedProjStruct {
 struct ChunkDesc {
     local_range: Range<u64>,
     plan: Arc<Plan>,
-    /// `(ZoneSource, delta = chunk.local_range.start - zone_src_base_offset)`
-    zones: Vec<(Arc<dyn ZoneSource>, u64)>,
+    /// `(EvidenceSource, delta = chunk.local_range.start - evidence_src_base_offset)`
+    zones: Vec<(Arc<dyn EvidenceSource>, u64)>,
     /// `(DeleteSource, delta = chunk.local_range.start - delete_src_base_offset)`
     deletes: Vec<(Arc<dyn DeleteSource>, u64)>,
     /// Cached per-zone `(min, max)` bounds lazily extracted on first `Keys` wave (`0` recomputation!).
@@ -178,7 +180,7 @@ enum WaveExecState {
         surviving: RowSet,
         task: PinnedNodeFuture<dyn DeleteSource, RowSet, VortexResult<RowSet>>,
     },
-    /// Lazily populating `ZoneSource` `(min, max)` bounds for `key_cols` via sans-IO `PinnedNodeFuture`.
+    /// Lazily populating `EvidenceSource` `(min, max)` bounds for `key_cols` via sans-IO `PinnedNodeFuture`.
     ResolvingZoneBounds {
         pending_wave: ProbeWave,
         file_idx: usize,
@@ -189,7 +191,7 @@ enum WaveExecState {
         nzones: usize,
         acc_mins: Vec<Option<Scalar>>,
         task: PinnedNodeFuture<
-            dyn ZoneSource,
+            dyn EvidenceSource,
             (AggRequest, ZoneMask),
             VortexResult<Vec<Option<Scalar>>>,
         >,
@@ -720,8 +722,8 @@ impl Probe {
                 let key_cols = ks.key_cols.clone();
                 for fi in 0..self.files.len() {
                     for ci in 0..self.files[fi].chunks.len() {
-                        // Use the innermost `ZoneSource` (`zones.last()`) so chunk-specific zones
-                        // win while still supporting ancestor `Plan::Zoned(Plan::Concat)` wrappers!
+                        // Use the innermost `EvidenceSource` (`zones.last()`) so chunk-specific zones
+                        // win while still supporting ancestor `Plan::Indexed(Plan::Concat)` wrappers!
                         if let Some((z_src, _)) = self.files[fi].chunks[ci].zones.last().cloned() {
                             let zone_idx_pos = self.files[fi].chunks[ci].zones.len() - 1;
                             let nzones = z_src.zone_bounds().len();
@@ -1129,19 +1131,19 @@ impl Probe {
             // on a `LeafNode` implementing `probe_sorted`, narrow candidate rows via compressed
             // binary search (`ALP`, `FoR`, `FSST`, `BitPacked`, Parquet pages) BEFORE decoding!
             let mut narrowed_rows = task.candidate_rows.clone();
-            if let Some(sort_order) = ks.primary_sort {
-                if let Some(leaf_hits) = try_probe_sorted_primary_leaf(
+            if let Some(sort_order) = ks.primary_sort
+                && let Some(leaf_hits) = try_probe_sorted_primary_leaf(
                     &chunk_plan,
                     primary_col,
                     &task.candidates,
                     sort_order,
                     bufs,
-                )? {
-                    let bounded = leaf_hits.intersect(&RowSet::from_range(0..chunk_rows));
-                    narrowed_rows = narrowed_rows.intersect(&bounded);
-                    if narrowed_rows.is_empty() {
-                        continue;
-                    }
+                )?
+            {
+                let bounded = leaf_hits.intersect(&RowSet::from_range(0..chunk_rows));
+                narrowed_rows = narrowed_rows.intersect(&bounded);
+                if narrowed_rows.is_empty() {
+                    continue;
                 }
             }
 
@@ -1513,7 +1515,7 @@ impl Probe {
                 let mut cx = EvalCx::new(&self.canonical_slots, &mut self.col_cache);
                 leaf.decode(rows, bufs, &mut cx)
             }
-            Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => {
+            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
                 self.decode_projected_plan(data, rows, bufs)
             }
             Plan::Struct { fields, .. } => {
@@ -1613,7 +1615,7 @@ impl Probe {
                 let vals_arr = self.decode_projected_plan(values, &val_rows, bufs)?;
                 Ok(vec![DictArray::try_new(codes_arr, vals_arr)?.into_array()])
             }
-            Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => {
+            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
                 self.decode_selected_columns(data, rows, ordered_cols, bufs)
             }
             Plan::Struct { fields, .. } => {
@@ -1655,7 +1657,7 @@ impl Probe {
 fn unwrap_top_struct(plan: &Plan) -> Option<&Arc<dyn crate::plan::FieldTable>> {
     match plan {
         Plan::Struct { fields, .. } => Some(fields),
-        Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => unwrap_top_struct(data),
+        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => unwrap_top_struct(data),
         _ => None,
     }
 }
@@ -1665,7 +1667,7 @@ fn extract_plan_dtype(plan: &Plan) -> Option<&DType> {
         Plan::Leaf(leaf) => Some(leaf.dtype()),
         Plan::Struct { fields, .. } => Some(fields.dtype()),
         Plan::Concat { dtype, .. } => Some(dtype),
-        Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => extract_plan_dtype(data),
+        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => extract_plan_dtype(data),
         Plan::Dict { values, .. } => extract_plan_dtype(values),
         Plan::Nested(n) => Some(n.dtype()),
         Plan::Lazy(l) => Some(l.dtype()),
@@ -1675,13 +1677,13 @@ fn extract_plan_dtype(plan: &Plan) -> Option<&DType> {
 fn flatten_plan_chunks(
     plan: &Arc<Plan>,
     base_offset: u64,
-    inherited_zones: &mut Vec<(Arc<dyn ZoneSource>, u64)>,
+    inherited_zones: &mut Vec<(Arc<dyn EvidenceSource>, u64)>,
     inherited_deletes: &mut Vec<(Arc<dyn DeleteSource>, u64)>,
     out: &mut Vec<ChunkDesc>,
 ) {
     match plan.as_ref() {
-        Plan::Zoned { data, zones } => {
-            inherited_zones.push((Arc::clone(zones), base_offset));
+        Plan::Indexed { data, evidence } => {
+            inherited_zones.push((Arc::clone(evidence), base_offset));
             flatten_plan_chunks(data, base_offset, inherited_zones, inherited_deletes, out);
             inherited_zones.pop();
         }
@@ -1737,7 +1739,7 @@ fn collect_tiered_reads(
                 out.push((r, CacheTier::Data));
             }
         }
-        Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => {
+        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
             collect_tiered_reads(data, rows, cols, include_struct_validity, out)?;
         }
         Plan::Struct { fields, .. } => {
@@ -1814,7 +1816,7 @@ fn prune_chunk_zones_for_keys(
     for (req_i, key) in keys.iter().enumerate() {
         let mut any_zone_for_key = false;
         for (z, z_matched) in zone_has_match.iter_mut().enumerate() {
-            // Skip zones in an ancestor `ZoneSource` that do not overlap this chunk's row window!
+            // Skip zones in an ancestor `EvidenceSource` that do not overlap this chunk's row window!
             if let Some(zr) = bounds.range(z)
                 && (zr.end <= chunk_in_src_start || zr.start >= chunk_in_src_end)
             {
@@ -1942,7 +1944,7 @@ fn find_col_leaf(
 ) -> VortexResult<Option<Arc<dyn crate::plan::LeafNode>>> {
     match plan {
         Plan::Leaf(l) => Ok(Some(Arc::clone(l))),
-        Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => find_col_leaf(data, col),
+        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => find_col_leaf(data, col),
         Plan::Struct { fields, .. } => {
             let masks = crate::plan::FieldMaskOps::from_field_indices(fields.dtype(), &[col.0]);
             let mut v = fields.fields(&masks)?;

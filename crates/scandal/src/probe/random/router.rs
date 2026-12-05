@@ -168,7 +168,9 @@ impl ProbeRouter {
         let cap_per_node = match self.max_load_factor {
             Some(factor) => {
                 let avg = (total as f64) / (n as f64);
-                ((avg * factor).ceil() as usize).max(1)
+                #[allow(clippy::cast_possible_truncation)]
+                let c = ((avg * factor).ceil() as usize).max(1);
+                c
             }
             None => usize::MAX,
         };
@@ -252,7 +254,10 @@ fn jump_consistent_hash(mut key: u64, num_buckets: u32) -> u32 {
         b = j;
         key = key.wrapping_mul(2_862_933_555_777_941_757).wrapping_add(1);
         let denom = ((key >> 33) + 1) as f64;
-        j = (((b + 1) as f64) * ((1_i64 << 31) as f64) / denom) as i64;
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            j = (((b + 1) as f64) * ((1_i64 << 31) as f64) / denom) as i64;
+        }
     }
     u32::try_from(b.max(0)).unwrap_or(0)
 }

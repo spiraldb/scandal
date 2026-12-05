@@ -25,7 +25,7 @@ use parquet::file::metadata::ParquetMetaData;
 use parquet::file::statistics::Statistics as ParquetColStats;
 use rustc_hash::FxHashMap;
 use scandal::budget::SegmentBudget;
-use scandal::compile::ZoneStats;
+use scandal::compile::{EvidenceEvaluator, ZoneStats};
 use scandal::host::{HostIoDriver, IoPumpMode, LocalFileDriver, ObjectStoreDriver, SharedIoPump};
 use scandal::io::{
     ByteRead, CoalesceConfig, IoLimits, IoScheduler, IoScope, IoSession, ObjectId, ObjectIdentity,
@@ -77,6 +77,7 @@ pub fn default_scandal_session() -> VortexSession {
     vortex_temporal::initialize(&session);
     vortex_parquet_variant::initialize(&session);
     vortex_uuid::initialize(&session);
+    EvidenceEvaluator::register_rules(&session);
     session
 }
 

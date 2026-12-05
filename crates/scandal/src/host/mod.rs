@@ -27,6 +27,7 @@ pub mod vortex_io;
 
 pub use dynamic_filter::{
     DynamicBloom, DynamicColumnFilter, DynamicFilter, DynamicFilterSnapshot, DynamicValue,
+    HostDynamicExprSource,
 };
 pub use io_driver::{HostIoDriver, LocalFileDriver, MemoryObjectDriver, ObjectStoreDriver};
 #[cfg(feature = "arrow")]

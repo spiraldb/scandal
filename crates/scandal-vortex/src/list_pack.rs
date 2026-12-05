@@ -115,7 +115,7 @@ impl VortexListLeaf {
         }
         match plan {
             Plan::Leaf(leaf) => leaf.reads(rows, out),
-            Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => {
+            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
                 Self::collect_plan_reads(data, rows, out);
             }
             Plan::Concat { children, .. } => {
@@ -148,7 +148,7 @@ impl VortexListLeaf {
     ) -> VortexResult<ArrayRef> {
         match plan {
             Plan::Leaf(leaf) => leaf.decode(rows, bufs, cx),
-            Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => {
+            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
                 Self::decode_child_plan(data, rows, bufs, cx)
             }
             Plan::Concat {

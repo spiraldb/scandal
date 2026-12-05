@@ -6,12 +6,12 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use scandal::compile::{Blueprint, CompareMode, CompareOp, PredicateExpr};
+use scandal::compile::Blueprint;
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalRead};
 use scandal::plan::{
     AggRequest, AggregateArgs, AggregateEmptyOptions, AggregateFnId, AggregateFnRef,
-    AggregateFnVTable, AggregateFnVTableExt, FieldId, IoCx, NumericalAggregateOpts,
+    AggregateFnVTable, AggregateFnVTableExt, FieldId, IoCx, NumericalAggregateOpts, bound,
 };
 use scandal::scan::{OrderMode, Progress, Scan};
 use scandal_vortex::VortexPlanBuilder;
@@ -261,12 +261,7 @@ fn vortex_zoned_layout_folds_custom_aggregate_fn_vtable_in_zero_data_io() -> Vor
     })?;
 
     // Open via `VortexPlanBuilder` over `WHERE k >= 512` (prunes zones 0..4, 100% satisfies zones 4..8!).
-    let pred = PredicateExpr::Compare {
-        op: CompareOp::Gte,
-        mode: CompareMode::TotalOrder,
-        col: FieldId(0),
-        lit: Scalar::from(512_i64),
-    };
+    let pred = bound::gt_eq(bound::col("k", schema_dt.clone()), bound::lit(512_i64));
     let reqs = vec![
         AggRequest::row_count(),
         AggRequest::top_field(
@@ -285,7 +280,7 @@ fn vortex_zoned_layout_folds_custom_aggregate_fn_vtable_in_zero_data_io() -> Vor
             VortexSumOfSquares.bind(AggregateEmptyOptions),
         )?,
     ];
-    let bp = Arc::new(Blueprint::compile_aggregates(Some(&pred), reqs));
+    let bp = Arc::new(Blueprint::compile_aggregates(Some(pred), reqs));
 
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let obj = scheduler.register(ObjectSpec::new(

@@ -281,10 +281,10 @@ impl ReadBatch {
     pub fn poll(&self) -> ReadBatchStep {
         let waiter = self.inner.queue.waiter();
 
-        if self.inner.failed.load(Ordering::Acquire) {
-            if let Some(err) = self.inner.first_error.lock().clone() {
-                return ReadBatchStep::Ready(Err(err));
-            }
+        if self.inner.failed.load(Ordering::Acquire)
+            && let Some(err) = self.inner.first_error.lock().clone()
+        {
+            return ReadBatchStep::Ready(Err(err));
         }
 
         if self.inner.remaining.load(Ordering::Acquire) == 0 {
@@ -293,10 +293,8 @@ impl ReadBatch {
             }
             let mut slots = self.inner.slots.lock();
             let mut out = Vec::with_capacity(slots.len());
-            for entry in slots.drain(..) {
-                if let Some(buf) = entry {
-                    out.push(buf);
-                }
+            for buf in slots.drain(..).flatten() {
+                out.push(buf);
             }
             return ReadBatchStep::Ready(Ok(out));
         }

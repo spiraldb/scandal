@@ -3,7 +3,7 @@
 //! Proves that a downstream crate using **strictly public `scandal` APIs** can implement custom
 //! [`VortexLayoutLowerer`]s registered in [`VortexLowererRegistry`] / [`VortexPlanBuilder`]:
 //! 1. `CustomTenantStructLowerer` (`vortex.struct`): partitions a Vortex file into per-zone
-//!    `Plan::Zoned` + `Plan::Struct` (`CustomLazyFieldTable` implementing `FieldTable` in $O(K)$),
+//!    `Plan::Indexed` + `Plan::Struct` (`CustomLazyFieldTable` implementing `FieldTable` in $O(K)$),
 //!    delegating each projected field's child `LayoutRef` back into `VortexLowererRegistry::lower`.
 //! 2. `CustomZonedStatsLowerer` (`vortex.zoned`): decodes `slot(1)` zone bounds via public
 //!    `VortexLowerCx` (`segment_map`, `shared_state`, `session`) and delegates `slot(0)` back via
@@ -57,12 +57,13 @@ use vortex_layout::{LayoutId, LayoutRef};
 use vortex_session::VortexSession;
 
 // Strictly public `scandal` imports (compiled as an external integration test crate):
-use scandal::compile::{Blueprint, CompareMode, CompareOp, PredicateExpr};
+use scandal::compile::{Blueprint, ZoneStats};
 use scandal::host::{HostIoDriver, MemoryObjectDriver, RecordBatchStream};
 use scandal::io::{IoLimits, IoRequest, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::plan::{
-    AggRequest, ColMask, EvalCx, FieldId, FieldTable, IoCx, LeafNode, Plan, ReadBuffers, RowSet,
-    SeekGranularity, StatExpr, ZoneBounds, ZoneMask, ZoneSource,
+    AggRequest, AggregateFnRef, BoundExpression, ColMask, EvalCx, EvidenceSource, FieldId,
+    FieldMaskOps, FieldTable, IoCx, LeafNode, Plan, ReadBuffers, RowSet, SeekGranularity,
+    ZoneBounds, ZoneMask, bound,
 };
 use scandal::scan::{OrderMode, Scan};
 use scandal::split::SplitProgress;
@@ -214,7 +215,7 @@ impl VortexLayoutLowerer for CustomZonedDelegator {
 }
 
 // ============================================================================
-// 3. Custom `FieldTable`, `ZoneSource`, & `VortexLayoutLowerer` for `vortex.struct`
+// 3. Custom `FieldTable`, `EvidenceSource`, & `VortexLayoutLowerer` for `vortex.struct`
 // ============================================================================
 
 struct CustomLazyFieldTable {
@@ -282,7 +283,7 @@ struct CustomTenantZoneSource {
     metrics: Arc<CustomLowererMetrics>,
 }
 
-impl ZoneSource for CustomTenantZoneSource {
+impl EvidenceSource for CustomTenantZoneSource {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
             zone_len: self.rows.max(1),
@@ -290,13 +291,29 @@ impl ZoneSource for CustomTenantZoneSource {
         }
     }
 
-    fn eval_stat_expr(
+    fn bind_zone_stat(
         &self,
-        _expr: &StatExpr,
+        input: &BoundExpression,
+        agg: &AggregateFnRef,
+        stat_dtype: &DType,
         _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<ZoneMask>> {
-        let live = self.rows > 0;
-        Box::pin(async move { Ok(ZoneMask { live: vec![live] }) })
+    ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
+        if self.rows == 0
+            || !FieldMaskOps::pure_field_path(input).is_some_and(|fp| fp.parts().len() <= 1)
+            || FieldMaskOps::top_field_id(input) != Some(FieldId(0))
+        {
+            return Box::pin(async { Ok(None) });
+        }
+        let zs = ZoneStats {
+            min: Some(Scalar::from(self.min_key)),
+            max: Some(Scalar::from(self.max_key)),
+            null_count: Some(0),
+            nan_count: Some(0),
+            is_exact: true,
+        };
+        let bounds = self.zone_bounds();
+        let res = ZoneStats::bind_stat_array(&[Some(zs)], &bounds, input.dtype(), agg, stat_dtype);
+        Box::pin(async move { res })
     }
 
     fn eval_aggregate(
@@ -455,9 +472,9 @@ impl VortexLayoutLowerer for CustomTenantStructLowerer {
             }
             let end = (start + zone_len).min(full_rows);
             let struct_child = cx.with_row_window(Some(start..end)).lower(layout)?;
-            children.push(Arc::new(Plan::Zoned {
+            children.push(Arc::new(Plan::Indexed {
                 data: struct_child,
-                zones: Arc::new(CustomTenantZoneSource {
+                evidence: Arc::new(CustomTenantZoneSource {
                     rows: end - start,
                     min_key,
                     max_key,
@@ -602,17 +619,14 @@ fn custom_vortex_layout_lowerer_runs_through_scan_splitter_and_host_stream_dynam
     // ========================================================================
     // 1. Distributed `Splitter` + Parallel `Scan` (`id >= 11_536` -> prunes 6 of 10 zones!)
     // ========================================================================
-    let split_filter = PredicateExpr::Compare {
-        op: CompareOp::Gte,
-        mode: CompareMode::TotalOrder,
-        col: FieldId(0),
-        lit: Scalar::from(11_536_i64), // Zones 0..6 (`10_000..11_535`) pruned; Zones 6..10 (`1,024` rows) survive!
-    };
+    let root_dt = custom_plan.dtype().clone();
+    let split_filter = bound::gt_eq(bound::col("id", root_dt.clone()), bound::lit(11_536_i64));
     // Project ONLY `[FieldId(0), FieldId(2)]` — `FieldId(1)` (`unprojected_col`) must NEVER be lowered!
     let bp_split = Arc::new(Blueprint::compile(
-        Some(&split_filter),
+        &root_dt,
+        Some(split_filter),
         ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
-    ));
+    )?);
 
     let mut splitter = Scan::splitter(Arc::clone(&custom_plan), 4)
         .with_blueprint(Arc::clone(&bp_split))
@@ -676,9 +690,10 @@ fn custom_vortex_layout_lowerer_runs_through_scan_splitter_and_host_stream_dynam
     let decodes_before_dyn = metrics.leaf_decodes.load(Ordering::Relaxed);
 
     let bp_unfiltered = Arc::new(Blueprint::compile(
+        &root_dt,
         None,
         ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
-    ));
+    )?);
     let dyn_scan = Arc::new(Scan::open_with_scheduler(
         custom_plan,
         bp_unfiltered,

@@ -1,5 +1,5 @@
 //! Open Vortex v3 pushdown aggregate execution (`AggregateFnRef` + `AccumulatorRef`)
-//! with 0-I/O `ZoneSource::eval_aggregate` / `LazyNode::summarize` partial folding,
+//! with 0-I/O `EvidenceSource::eval_aggregate` / `LazyNode::summarize` partial folding,
 //! automatic per-zone leaf-decode fallback, expression evaluation, and cross-worker merge.
 
 use std::fmt;
@@ -111,7 +111,7 @@ impl ScanAggState {
         Ok(())
     }
 
-    /// Returns `true` iff 0-I/O `ZoneSource::eval_aggregate` pushdown is sound (`R8`).
+    /// Returns `true` iff 0-I/O `EvidenceSource::eval_aggregate` pushdown is sound (`R8`).
     #[inline]
     #[must_use]
     pub const fn can_pushdown(all_conjuncts_satisfied: bool) -> bool {
@@ -137,7 +137,7 @@ impl ScanAggState {
         Ok(())
     }
 
-    /// Folds a 0-I/O partial `Scalar` (from `ZoneSource::eval_aggregate` or `LazyNode::summarize`)
+    /// Folds a 0-I/O partial `Scalar` (from `EvidenceSource::eval_aggregate` or `LazyNode::summarize`)
     /// into slot `idx` via `AccumulatorRef::combine_partials`.
     pub fn fold_partial(&mut self, idx: usize, partial: &Scalar) -> VortexResult<()> {
         let Some(slot) = self.slots.get_mut(idx) else {

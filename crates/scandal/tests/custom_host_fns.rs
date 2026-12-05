@@ -1,12 +1,15 @@
-//! End-to-end validation of the Property-Driven Host `ScalarFn` / `AggregateFn` seam:
-//! 1. `DuckDbCheckedDiv`: fallible (`is_infallible() == false`) -> rejected from `Plan::Dict`
-//!    pushdown (`R5`), avoiding spurious divide-by-zero on unreferenced dictionary entries while
-//!    still surfacing runtime errors on live zero-divisor rows.
-//! 2. `ClickHouseAsciiLowerEq`: null-strict + infallible -> pushed onto `Plan::Dict::values`
-//!    with **0 `codes` I/O** on `all_false` dictionaries, single-$D$ evaluation on selective
-//!    dictionaries (preserving `NULL` codes -> `false`), plus monotonic ASCII case-envelope
-//!    `stat_falsify` and exact-constant `stat_satisfy`.
-//! 3. `DuckDbTotalOrderMax`: custom external `AggregateFnVTable` implementing IEEE-754
+//! End-to-end validation of Vortex v3 external `ScalarFnVTable` / `AggregateFnVTable` host seams:
+//! 1. `DuckDbCheckedDiv`: external `ScalarFnVTable` with `is_strict() == true` and
+//!    `is_infallible() == false` -> rejected from `Plan::Dict` pushdown (`R5`), avoiding spurious
+//!    divide-by-zero on unreferenced dictionary entries while still surfacing runtime errors on
+//!    live zero-divisor rows.
+//! 2. `CoalesceZeroEq`: external `ScalarFnVTable` with `is_strict() == false` -> rejected from
+//!    `Plan::Dict` pushdown (`NotNullStrict`).
+//! 3. `ClickHouseAsciiLowerEq`: external `ScalarFnVTable` with `is_strict() == true` and
+//!    `is_infallible() == true` -> pushed onto `Plan::Dict::values` with **0 `codes` I/O** on
+//!    `all_false` dictionaries, single-$D$ evaluation on selective dictionaries (preserving `NULL`
+//!    codes -> `false`), AND executed inside `Emit::Project(BoundExpression)`!
+//! 4. `DuckDbTotalOrderMax`: custom external `AggregateFnVTable` implementing IEEE-754
 //!    `f64::total_cmp` (`NaN > +inf > finite`, `+0.0 > -0.0`) -> 0-I/O zone folding when
 //!    `nan_count == Some(0)` and automatic per-zone leaf-decode fallback when `nan_count == None`.
 
@@ -16,10 +19,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use futures::future::BoxFuture;
+use vortex_array::AnyColumnar;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{BoolArray, PrimitiveArray, StructArray, VarBinViewArray};
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
+use vortex_array::kernel::SupportsFn;
+use vortex_array::require_input;
 use vortex_array::scalar::{PValue, Scalar};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, Columnar, ExecutionCtx, IntoArray};
@@ -29,57 +35,98 @@ use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
 use scandal::compile::{
-    Blueprint, CompareMode, CompareOp, DictPushdownCompiler, DictPushdownEligibility,
-    IneligibleReason, PredicateExpr, ScalarFnProperties, ZoneStats,
+    Blueprint, DictPushdownCompiler, DictPushdownEligibility, EvidenceEvaluator, IneligibleReason,
+    ZoneStats,
 };
 use scandal::io::{
     ByteRead, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler, ObjectId, ObjectIdentity,
     ObjectSpec, PhysicalRead, Priority, ReadResult, ReadTarget,
 };
 use scandal::plan::{
-    AggRequest, AggregateArgs, AggregateEmptyOptions, AggregateFnId, AggregateFnVTable,
-    AggregateFnVTableExt, ColMask, EvalCx, FieldId, FieldTable, IoCx, LeafNode, Plan, ReadBuffers,
-    RowSet, ShareId, StatExpr, ZoneBounds, ZoneMask, ZoneSource,
+    AggRequest, AggregateArgs, AggregateEmptyOptions, AggregateFnId, AggregateFnRef,
+    AggregateFnVTable, AggregateFnVTableExt, Arity, BoundExpression, ChildName, ColMask, EvalCx,
+    EvidenceSource, ExecutionArgs, FieldId, FieldMaskOps, FieldTable, IoCx, LeafNode, Plan,
+    ReadBuffers, RowSet, ScalarEmptyOptions, ScalarFnExecutionResult, ScalarFnExprExt, ScalarFnId,
+    ScalarFnVTable, ShareId, ZoneBounds, ZoneMask, and, col, eq, lit, not, pack,
 };
 use scandal::scan::{OrderMode, Progress, Scan};
 
 fn make_exec_ctx() -> ExecutionCtx {
-    ExecutionCtx::new(vortex_session::VortexSession::empty())
+    EvidenceEvaluator::pruning_execution_ctx()
 }
 
 // ============================================================================
-// 1. Host Fn #1: `DuckDbCheckedDiv` (`dividend / col > threshold`)
-//    - `is_null_strict() == true`
-//    - `is_infallible()  == false` (checked division errors on `denom == 0`!)
+// 1. Host ScalarFnVTable #1: `DuckDbCheckedDiv` (`dividend / col > gt_threshold`)
+//    - `is_strict()     == true`
+//    - `is_infallible() == false` (checked division errors on `denom == 0`!)
 // ============================================================================
 
-#[derive(Debug)]
-struct DuckDbCheckedDiv {
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct CheckedDivOpts {
     dividend: i64,
     gt_threshold: i64,
 }
 
-impl ScalarFnProperties for DuckDbCheckedDiv {
-    fn name(&self) -> &str {
-        "duckdb.checked_div_gt"
+impl std::fmt::Display for CheckedDivOpts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "dividend={},gt={}", self.dividend, self.gt_threshold)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct DuckDbCheckedDiv;
+
+impl ScalarFnVTable for DuckDbCheckedDiv {
+    type Options = CheckedDivOpts;
+
+    fn id(&self) -> ScalarFnId {
+        static ID: CachedId = CachedId::new("duckdb.checked_div_gt");
+        *ID
     }
 
-    fn is_null_strict(&self) -> bool {
-        true
+    fn serialize(&self, _options: &Self::Options) -> VortexResult<Option<Vec<u8>>> {
+        Ok(None)
     }
 
-    fn is_infallible(&self) -> bool {
-        false
+    fn deserialize(
+        &self,
+        _metadata: &[u8],
+        _session: &VortexSession,
+    ) -> VortexResult<Self::Options> {
+        vortex_bail!("DuckDbCheckedDiv is an in-memory host function")
     }
 
-    fn eval(&self, cols: &[ArrayRef], len: usize) -> VortexResult<ArrayRef> {
-        let [col] = cols else {
-            vortex_bail!("duckdb.checked_div_gt expects 1 column, got {}", cols.len());
-        };
-        vortex_ensure!(col.len() == len, "length mismatch in duckdb.checked_div_gt");
-        let mut ctx = make_exec_ctx();
-        let valid_mask = col.validity()?.execute_mask(len, &mut ctx)?;
-        let prim = col.clone().execute::<PrimitiveArray>(&mut ctx)?;
+    fn arity(&self, _options: &Self::Options) -> Arity {
+        Arity::Exact(1)
+    }
+
+    fn child_name(&self, _options: &Self::Options, _child_idx: usize) -> ChildName {
+        ChildName::from("denom")
+    }
+
+    fn return_dtype(&self, _options: &Self::Options, arg_dtypes: &[DType]) -> VortexResult<DType> {
+        Ok(DType::Bool(arg_dtypes[0].nullability()))
+    }
+
+    fn supports(
+        &self,
+        _supports: SupportsFn<'_>,
+        _options: &Self::Options,
+        args: &[DType],
+    ) -> bool {
+        matches!(args, [DType::Primitive(PType::I64, _)])
+    }
+
+    fn execute(
+        &self,
+        options: &Self::Options,
+        args: &dyn ExecutionArgs,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        let input = args.get(0)?;
+        let len = args.row_count();
+        let valid_mask = input.validity()?.execute_mask(len, ctx)?;
+        let prim = input.execute::<PrimitiveArray>(ctx)?;
         let denom_slice = prim.as_slice::<i64>();
 
         let mut out_bits = BitBufferMut::with_capacity(len);
@@ -93,164 +140,272 @@ impl ScalarFnProperties for DuckDbCheckedDiv {
                 valid_bits.append(false);
                 continue;
             }
-            let quot = self.dividend.checked_div(denom).ok_or_else(|| {
-                vortex_err!("DuckDB Division by zero (dividend={})", self.dividend)
+            let quot = options.dividend.checked_div(denom).ok_or_else(|| {
+                vortex_err!("DuckDB Division by zero (dividend={})", options.dividend)
             })?;
-            out_bits.append(quot > self.gt_threshold);
+            out_bits.append(quot > options.gt_threshold);
             valid_bits.append(true);
         }
 
         let validity = if any_null {
             Validity::from(valid_bits.freeze())
+        } else if prim.dtype().is_nullable() {
+            Validity::AllValid
         } else {
             Validity::NonNullable
         };
         Ok(BoolArray::new(out_bits.freeze(), validity).into_array())
     }
-}
 
-/// Non-null-strict companion (`COALESCE(col, 0) == target`) verifying `NotNullStrict` rejection.
-#[derive(Debug)]
-struct CoalesceZeroEq(i64);
-
-impl ScalarFnProperties for CoalesceZeroEq {
-    fn name(&self) -> &str {
-        "host.coalesce_zero_eq"
+    fn execute_step(
+        &self,
+        options: &Self::Options,
+        args: &dyn ExecutionArgs,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ScalarFnExecutionResult> {
+        require_input!(args, 0 => AnyColumnar);
+        self.execute(options, args, ctx)
+            .map(ScalarFnExecutionResult::done)
     }
 
-    fn is_null_strict(&self) -> bool {
-        false
-    }
-
-    fn is_infallible(&self) -> bool {
+    fn is_strict(&self, _options: &Self::Options) -> bool {
         true
     }
 
-    fn eval(&self, cols: &[ArrayRef], len: usize) -> VortexResult<ArrayRef> {
-        let [col] = cols else {
-            vortex_bail!("expected 1 col");
-        };
-        let mut ctx = make_exec_ctx();
-        let valid_mask = col.validity()?.execute_mask(len, &mut ctx)?;
-        let prim = col.clone().execute::<PrimitiveArray>(&mut ctx)?;
+    fn is_infallible(&self, _options: &Self::Options) -> bool {
+        false
+    }
+}
+
+// ============================================================================
+// 2. Host ScalarFnVTable #2: `CoalesceZeroEq` (`COALESCE(col, 0) == 0`)
+//    - `is_strict()     == false` (turns `NULL` into `true`!)
+//    - `is_infallible() == true`
+// ============================================================================
+
+#[derive(Clone, Debug)]
+struct CoalesceZeroEq;
+
+impl ScalarFnVTable for CoalesceZeroEq {
+    type Options = ScalarEmptyOptions;
+
+    fn id(&self) -> ScalarFnId {
+        static ID: CachedId = CachedId::new("host.coalesce_zero_eq");
+        *ID
+    }
+
+    fn serialize(&self, _options: &Self::Options) -> VortexResult<Option<Vec<u8>>> {
+        Ok(Some(Vec::new()))
+    }
+
+    fn deserialize(
+        &self,
+        _metadata: &[u8],
+        _session: &VortexSession,
+    ) -> VortexResult<Self::Options> {
+        Ok(ScalarEmptyOptions)
+    }
+
+    fn arity(&self, _options: &Self::Options) -> Arity {
+        Arity::Exact(1)
+    }
+
+    fn child_name(&self, _options: &Self::Options, _child_idx: usize) -> ChildName {
+        ChildName::from("input")
+    }
+
+    fn return_dtype(&self, _options: &Self::Options, _arg_dtypes: &[DType]) -> VortexResult<DType> {
+        Ok(DType::Bool(Nullability::NonNullable))
+    }
+
+    fn supports(
+        &self,
+        _supports: SupportsFn<'_>,
+        _options: &Self::Options,
+        args: &[DType],
+    ) -> bool {
+        matches!(args, [DType::Primitive(PType::I64, _)])
+    }
+
+    fn execute(
+        &self,
+        _options: &Self::Options,
+        args: &dyn ExecutionArgs,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        let input = args.get(0)?;
+        let len = args.row_count();
+        let valid_mask = input.validity()?.execute_mask(len, ctx)?;
+        let prim = input.execute::<PrimitiveArray>(ctx)?;
         let vals = prim.as_slice::<i64>();
         let mut bits = BitBufferMut::with_capacity(len);
         for (i, &v) in vals.iter().enumerate() {
             let effective = if valid_mask.value(i) { v } else { 0 };
-            bits.append(effective == self.0);
+            bits.append(effective == 0);
         }
         Ok(BoolArray::new(bits.freeze(), Validity::NonNullable).into_array())
     }
+
+    fn execute_step(
+        &self,
+        options: &Self::Options,
+        args: &dyn ExecutionArgs,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ScalarFnExecutionResult> {
+        require_input!(args, 0 => AnyColumnar);
+        self.execute(options, args, ctx)
+            .map(ScalarFnExecutionResult::done)
+    }
+
+    fn is_strict(&self, _options: &Self::Options) -> bool {
+        false
+    }
+
+    fn is_infallible(&self, _options: &Self::Options) -> bool {
+        true
+    }
 }
 
 // ============================================================================
-// 2. Host Fn #2: `ClickHouseAsciiLowerEq` (`lowerUTF8(col) == needle_lower`)
-//    - `is_null_strict() == true`
-//    - `is_infallible()  == true`
-//    - `stat_falsify`: ASCII case envelope `[needle.to_ascii_uppercase(), needle.to_ascii_lowercase()]`
-//    - `stat_satisfy`: `ExactConstant` case-insensitive equality
+// 3. Host ScalarFnVTable #3: `ClickHouseAsciiLowerEq` (`lowerUTF8(col) == needle_lower`)
+//    - `is_strict()     == true`
+//    - `is_infallible() == true`
 // ============================================================================
 
-#[derive(Debug)]
-struct ClickHouseAsciiLowerEq {
+#[derive(Clone, Debug)]
+struct AsciiLowerEqOpts {
     needle_lower: String,
-    needle_upper: String,
-    eval_calls: AtomicUsize,
-    eval_rows: AtomicUsize,
+    eval_calls: Arc<AtomicUsize>,
+    eval_rows: Arc<AtomicUsize>,
 }
+
+impl PartialEq for AsciiLowerEqOpts {
+    fn eq(&self, other: &Self) -> bool {
+        self.needle_lower == other.needle_lower
+    }
+}
+impl Eq for AsciiLowerEqOpts {}
+impl std::hash::Hash for AsciiLowerEqOpts {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.needle_lower.hash(state);
+    }
+}
+impl std::fmt::Display for AsciiLowerEqOpts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "needle={}", self.needle_lower)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ClickHouseAsciiLowerEq;
 
 impl ClickHouseAsciiLowerEq {
-    fn new(needle: &str) -> Arc<Self> {
-        let needle_lower = needle.to_ascii_lowercase();
-        let needle_upper = needle_lower.to_ascii_uppercase();
-        Arc::new(Self {
-            needle_lower,
-            needle_upper,
-            eval_calls: AtomicUsize::new(0),
-            eval_rows: AtomicUsize::new(0),
-        })
+    fn new_opts(needle: &str) -> (AsciiLowerEqOpts, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let rows = Arc::new(AtomicUsize::new(0));
+        (
+            AsciiLowerEqOpts {
+                needle_lower: needle.to_ascii_lowercase(),
+                eval_calls: Arc::clone(&calls),
+                eval_rows: Arc::clone(&rows),
+            },
+            calls,
+            rows,
+        )
     }
 }
 
-impl ScalarFnProperties for ClickHouseAsciiLowerEq {
-    fn name(&self) -> &str {
-        "clickhouse.ascii_lower_eq"
+impl ScalarFnVTable for ClickHouseAsciiLowerEq {
+    type Options = AsciiLowerEqOpts;
+
+    fn id(&self) -> ScalarFnId {
+        static ID: CachedId = CachedId::new("clickhouse.ascii_lower_eq");
+        *ID
     }
 
-    fn is_null_strict(&self) -> bool {
-        true
+    fn serialize(&self, _options: &Self::Options) -> VortexResult<Option<Vec<u8>>> {
+        Ok(None)
     }
 
-    fn is_infallible(&self) -> bool {
-        true
+    fn deserialize(
+        &self,
+        _metadata: &[u8],
+        _session: &VortexSession,
+    ) -> VortexResult<Self::Options> {
+        vortex_bail!("ClickHouseAsciiLowerEq is an in-memory host function")
     }
 
-    fn stat_falsify(&self, stats: &ZoneStats) -> Option<bool> {
-        if stats.is_exact_constant()
-            && let Some(val) = &stats.min
-            && let Some(utf8) = val.as_utf8_opt()
-            && let Some(s) = utf8.value()
-        {
-            return Some(!s.as_str().eq_ignore_ascii_case(&self.needle_lower));
-        }
-        let (Some(min_sc), Some(max_sc)) = (&stats.min, &stats.max) else {
-            return None;
-        };
-        let min_str = min_sc.as_utf8_opt()?.value()?;
-        let max_str = max_sc.as_utf8_opt()?.value()?;
-        // Every ASCII-case variant `s` of `needle_lower` satisfies `needle_upper <= s <= needle_lower`
-        // in unsigned UTF-8 byte order (`0x41..=0x5A` < `0x61..=0x7A`).
-        if min_str.as_str() > self.needle_lower.as_str()
-            || max_str.as_str() < self.needle_upper.as_str()
-        {
-            Some(true)
-        } else {
-            Some(false)
-        }
+    fn arity(&self, _options: &Self::Options) -> Arity {
+        Arity::Exact(1)
     }
 
-    fn stat_satisfy(&self, stats: &ZoneStats) -> Option<bool> {
-        if !stats.is_exact_constant() {
-            return Some(false);
-        }
-        let val = stats.min.as_ref()?;
-        let s = val.as_utf8_opt()?.value()?;
-        Some(s.as_str().eq_ignore_ascii_case(&self.needle_lower))
+    fn child_name(&self, _options: &Self::Options, _child_idx: usize) -> ChildName {
+        ChildName::from("input")
     }
 
-    fn eval(&self, cols: &[ArrayRef], len: usize) -> VortexResult<ArrayRef> {
-        let [col] = cols else {
-            vortex_bail!(
-                "clickhouse.ascii_lower_eq expects 1 column, got {}",
-                cols.len()
-            );
-        };
-        self.eval_calls.fetch_add(1, Ordering::Relaxed);
-        self.eval_rows.fetch_add(len, Ordering::Relaxed);
+    fn return_dtype(&self, _options: &Self::Options, arg_dtypes: &[DType]) -> VortexResult<DType> {
+        Ok(DType::Bool(arg_dtypes[0].nullability()))
+    }
 
-        let mut ctx = make_exec_ctx();
-        let valid_mask = col.validity()?.execute_mask(len, &mut ctx)?;
-        let vbv = col.clone().execute::<VarBinViewArray>(&mut ctx)?;
+    fn supports(
+        &self,
+        _supports: SupportsFn<'_>,
+        _options: &Self::Options,
+        args: &[DType],
+    ) -> bool {
+        matches!(args, [DType::Utf8(_)])
+    }
+
+    fn execute(
+        &self,
+        options: &Self::Options,
+        args: &dyn ExecutionArgs,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        let input = args.get(0)?;
+        let len = args.row_count();
+        options.eval_calls.fetch_add(1, Ordering::Relaxed);
+        options.eval_rows.fetch_add(len, Ordering::Relaxed);
+
+        let valid_mask = input.validity()?.execute_mask(len, ctx)?;
+        let vbv = input.clone().execute::<VarBinViewArray>(ctx)?;
         let mut bits = BitBufferMut::with_capacity(len);
         for idx in 0..len {
             if valid_mask.value(idx) {
                 let raw = vbv.bytes_at(idx);
-                let matched = raw
-                    .as_slice()
-                    .eq_ignore_ascii_case(self.needle_lower.as_bytes());
-                bits.append(matched);
+                bits.append(
+                    raw.as_slice()
+                        .eq_ignore_ascii_case(options.needle_lower.as_bytes()),
+                );
             } else {
                 bits.append(false);
             }
         }
-        Ok(BoolArray::new(bits.freeze(), col.validity()?).into_array())
+        Ok(BoolArray::new(bits.freeze(), input.validity()?).into_array())
+    }
+
+    fn execute_step(
+        &self,
+        options: &Self::Options,
+        args: &dyn ExecutionArgs,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ScalarFnExecutionResult> {
+        require_input!(args, 0 => AnyColumnar);
+        self.execute(options, args, ctx)
+            .map(ScalarFnExecutionResult::done)
+    }
+
+    fn is_strict(&self, _options: &Self::Options) -> bool {
+        true
+    }
+
+    fn is_infallible(&self, _options: &Self::Options) -> bool {
+        true
     }
 }
 
 // ============================================================================
-// 3. Host Fn #3: `DuckDbTotalOrderMax` (`TotalOrderNaNHigh`: `NaN > +Inf > +0.0 > -0.0 > -Inf`)
-//    - 0-I/O when `stats.is_exact && stats.nan_count == Some(0)`
-//    - Automatic fallback (`None`) when `stats.nan_count == None` (or `> 0`)
+// 4. Host AggregateFnVTable: `DuckDbTotalOrderMax` (`NaN > +Inf > +0.0 > -0.0 > -Inf`)
 // ============================================================================
 
 #[derive(Clone, Debug)]
@@ -272,9 +427,6 @@ impl DuckDbTotalOrderMax {
                 Nullability::Nullable,
             )));
         }
-        // Under IEEE-754 total order (`NaN > +Inf > finite`), `stats.max` is ONLY sound when
-        // `stats.is_exact && stats.nan_count == Some(0)`. When `nan_count == None`, an unseen
-        // `NaN` in leaf data would beat `stats.max`, so we MUST return `None` to trigger fallback!
         if stats.is_exact
             && stats.nan_count == Some(0)
             && let Some(max_sc) = &stats.max
@@ -378,13 +530,13 @@ impl AggregateFnVTable for DuckDbTotalOrderMax {
         batch: &Columnar,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<()> {
-        let col = match batch {
+        let col_arr = match batch {
             Columnar::Canonical(c) => c.clone().into_array(),
             Columnar::Constant(c) => c.clone().into_array(),
         };
-        let len = col.len();
-        let valid_mask = col.validity()?.execute_mask(len, ctx)?;
-        let prim = col.execute::<PrimitiveArray>(ctx)?;
+        let len = col_arr.len();
+        let valid_mask = col_arr.validity()?.execute_mask(len, ctx)?;
+        let prim = col_arr.execute::<PrimitiveArray>(ctx)?;
         for (idx, &v) in prim.as_slice::<f64>().iter().enumerate() {
             if valid_mask.value(idx) {
                 *partial = Self::total_max_opt(*partial, Some(v));
@@ -411,7 +563,7 @@ impl AggregateFnVTable for DuckDbTotalOrderMax {
 }
 
 // ============================================================================
-// Sans-IO Tracked Test Fixtures (`IoBackedArrayLeaf`, `SimpleFieldTable`, `TestFloatZoneSource`)
+// Sans-IO Tracked Test Fixtures
 // ============================================================================
 
 #[derive(Debug)]
@@ -506,7 +658,7 @@ impl FieldTable for TwoColTable {
 
     fn fields(&self, masks: &[scandal::plan::FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         let mut out = Vec::new();
-        for idx in scandal::plan::FieldMaskOps::resolve_struct_indices(&self.dtype, masks) {
+        for idx in FieldMaskOps::resolve_struct_indices(&self.dtype, masks) {
             match idx {
                 0 => out.push((0, Arc::clone(&self.c0))),
                 1 => out.push((1, Arc::clone(&self.c1))),
@@ -523,22 +675,24 @@ struct TestFloatZoneSource {
     zones: Vec<(Range<u64>, ZoneStats)>,
 }
 
-impl ZoneSource for TestFloatZoneSource {
+impl EvidenceSource for TestFloatZoneSource {
     fn zone_bounds(&self) -> ZoneBounds {
         self.bounds.clone()
     }
 
-    fn eval_stat_expr(
+    fn bind_zone_stat(
         &self,
-        _expr: &StatExpr,
+        input: &BoundExpression,
+        agg: &AggregateFnRef,
+        stat_dtype: &DType,
         _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<ZoneMask>> {
-        let n = self.zones.len();
-        Box::pin(async move {
-            Ok(ZoneMask {
-                live: vec![true; n],
-            })
-        })
+    ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
+        if !FieldMaskOps::pure_field_path(input).is_some_and(|fp| fp.parts().is_empty()) {
+            return Box::pin(async { Ok(None) });
+        }
+        let zs: Vec<Option<ZoneStats>> = self.zones.iter().map(|(_, s)| Some(s.clone())).collect();
+        let res = ZoneStats::bind_stat_array(&zs, &self.bounds, input.dtype(), agg, stat_dtype);
+        Box::pin(async move { res })
     }
 
     fn eval_aggregate(
@@ -628,35 +782,42 @@ fn drive_scan_sans_io(
 #[test]
 fn duckdb_checked_div_rejected_from_dict_pushdown_and_safe_on_unreferenced_zero() -> VortexResult<()>
 {
-    let checked_div: Arc<dyn ScalarFnProperties> = Arc::new(DuckDbCheckedDiv {
-        dividend: 100,
-        gt_threshold: 7,
-    });
+    let struct_dtype = DType::Struct(
+        StructFields::new(
+            FieldNames::from(["denom", "payload"]),
+            vec![
+                DType::Primitive(PType::I64, Nullability::NonNullable),
+                DType::Primitive(PType::I64, Nullability::NonNullable),
+            ],
+        ),
+        Nullability::NonNullable,
+    );
 
-    // 1. Property-driven `DictPushdownCompiler` checks `is_null_strict() && is_infallible()`
+    // 1. Property-driven `DictPushdownCompiler` checks `signature().is_strict() && signature().is_infallible()`
     //    with ZERO hardcoded function IDs!
-    let pred_div = PredicateExpr::CustomScalar {
-        func: Arc::clone(&checked_div),
-        cols: vec![FieldId(0)],
-    };
+    let pred_div = DuckDbCheckedDiv
+        .new_expr(
+            CheckedDivOpts {
+                dividend: 100,
+                gt_threshold: 7,
+            },
+            [col("denom")],
+        )
+        .bind(&struct_dtype)?;
     assert_eq!(
         DictPushdownCompiler::check(&pred_div),
         DictPushdownEligibility::Ineligible(IneligibleReason::Fallible)
     );
 
-    let pred_not_null_strict = PredicateExpr::CustomScalar {
-        func: Arc::new(CoalesceZeroEq(0)),
-        cols: vec![FieldId(0)],
-    };
+    let pred_not_null_strict = CoalesceZeroEq
+        .new_expr(ScalarEmptyOptions, [col("denom")])
+        .bind(&struct_dtype)?;
     assert_eq!(
         DictPushdownCompiler::check(&pred_not_null_strict),
         DictPushdownEligibility::Ineligible(IneligibleReason::NotNullStrict)
     );
 
-    let pred_multi_col = PredicateExpr::CustomScalar {
-        func: ClickHouseAsciiLowerEq::new("abc"),
-        cols: vec![FieldId(0), FieldId(1)],
-    };
+    let pred_multi_col = eq(col("denom"), col("payload")).bind(&struct_dtype)?;
     assert_eq!(
         DictPushdownCompiler::check(&pred_multi_col),
         DictPushdownEligibility::Ineligible(IneligibleReason::MultiColumn)
@@ -664,8 +825,6 @@ fn duckdb_checked_div_rejected_from_dict_pushdown_and_safe_on_unreferenced_zero(
 
     // 2. End-to-end `Plan::Dict` safety (`R5`): `dict.values` contains an unreferenced `0` at
     //    dictionary index `2` (`[10, 20, 0]`), while `codes` (`[0, 1, 0, 1]`) never references `2`.
-    //    Because `DuckDbCheckedDiv` is rejected from `Dict` pushdown, `Scan` MUST NOT evaluate it
-    //    on unreferenced `values[2] == 0` and succeeds cleanly returning rows `[0, 2]` (`100/10=10 > 7`)!
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let obj_vals = register_obj(&scheduler, "mem://div_vals");
     let obj_codes = register_obj(&scheduler, "mem://div_codes");
@@ -685,16 +844,6 @@ fn duckdb_checked_div_rejected_from_dict_pushdown_and_safe_on_unreferenced_zero(
         all_values_referenced: false,
         share_id: ShareId(1),
     });
-    let struct_dtype = DType::Struct(
-        StructFields::new(
-            FieldNames::from(["denom", "payload"]),
-            vec![
-                DType::Primitive(PType::I64, Nullability::NonNullable),
-                DType::Primitive(PType::I64, Nullability::NonNullable),
-            ],
-        ),
-        Nullability::NonNullable,
-    );
     let root_plan = Arc::new(Plan::Struct {
         row_count: 4,
         fields: Arc::new(TwoColTable {
@@ -705,9 +854,10 @@ fn duckdb_checked_div_rejected_from_dict_pushdown_and_safe_on_unreferenced_zero(
     });
 
     let bp = Arc::new(Blueprint::compile(
-        Some(&pred_div),
+        &struct_dtype,
+        Some(pred_div),
         ColMask::from_indices(vec![FieldId(1)]),
-    ));
+    )?);
     let scan =
         Scan::open_with_scheduler(root_plan, Arc::clone(&bp), scheduler, OrderMode::RowOrdered);
     let (batches, _, _) = drive_scan_sans_io(&scan)?;
@@ -757,63 +907,40 @@ fn duckdb_checked_div_rejected_from_dict_pushdown_and_safe_on_unreferenced_zero(
 }
 
 #[test]
-fn clickhouse_ascii_lower_eq_pushes_to_dict_values_with_zero_codes_io_on_all_false()
--> VortexResult<()> {
+fn clickhouse_ascii_lower_eq_pushes_to_dict_values_and_executes_in_emit_project() -> VortexResult<()>
+{
+    let struct_dtype = DType::Struct(
+        StructFields::new(
+            FieldNames::from(["tag", "id"]),
+            vec![
+                DType::Utf8(Nullability::Nullable),
+                DType::Primitive(PType::I64, Nullability::NonNullable),
+            ],
+        ),
+        Nullability::NonNullable,
+    );
+
     // 1. `DictPushdownCompiler` marks `ClickHouseAsciiLowerEq` eligible (both standalone and composed).
-    let ch_miss = ClickHouseAsciiLowerEq::new("delta");
-    let pred_miss = PredicateExpr::CustomScalar {
-        func: Arc::clone(&ch_miss) as Arc<dyn ScalarFnProperties>,
-        cols: vec![FieldId(0)],
-    };
+    let (ch_miss_opts, ch_miss_calls, ch_miss_rows) = ClickHouseAsciiLowerEq::new_opts("delta");
+    let pred_miss_expr = ClickHouseAsciiLowerEq.new_expr(ch_miss_opts, [col("tag")]);
+    let pred_miss = pred_miss_expr.clone().bind(&struct_dtype)?;
     assert_eq!(
         DictPushdownCompiler::check(&pred_miss),
         DictPushdownEligibility::Eligible(FieldId(0))
     );
-    let composed = PredicateExpr::And(vec![
-        pred_miss.clone(),
-        PredicateExpr::Not(Box::new(PredicateExpr::Compare {
-            op: CompareOp::Eq,
-            mode: CompareMode::TotalOrder,
-            col: FieldId(0),
-            lit: Scalar::from("NONE"),
-        })),
-    ]);
+    let composed = and(pred_miss_expr, not(eq(col("tag"), lit("NONE")))).bind(&struct_dtype)?;
     assert_eq!(
         DictPushdownCompiler::check(&composed),
         DictPushdownEligibility::Eligible(FieldId(0))
     );
 
-    // 2. Symbolic `stat_falsify` & `stat_satisfy` via `Blueprint::compile`.
     let bp_miss = Arc::new(Blueprint::compile(
-        Some(&pred_miss),
+        &struct_dtype,
+        Some(pred_miss),
         ColMask::from_indices(vec![FieldId(1)]),
-    ));
-    let z_high = ZoneStats {
-        min: Some(Scalar::from("echo")),
-        max: Some(Scalar::from("zulu")),
-        null_count: Some(0),
-        nan_count: Some(0),
-        is_exact: true,
-    };
-    let z_overlap = ZoneStats {
-        min: Some(Scalar::from("ALPHA")),
-        max: Some(Scalar::from("echo")),
-        null_count: Some(0),
-        nan_count: Some(0),
-        is_exact: true,
-    };
-    let z_exact_const = ZoneStats {
-        min: Some(Scalar::from("DeLtA")),
-        max: Some(Scalar::from("DeLtA")),
-        null_count: Some(0),
-        nan_count: Some(0),
-        is_exact: true,
-    };
-    assert!(bp_miss.conjuncts[0].falsify.eval(&|_| Some(&z_high)));
-    assert!(!bp_miss.conjuncts[0].falsify.eval(&|_| Some(&z_overlap)));
-    assert!(bp_miss.conjuncts[0].satisfy.eval(&|_| Some(&z_exact_const)));
+    )?);
 
-    // 3. `Plan::Dict` `all_false` -> `ClickHouseAsciiLowerEq` runs ONCE over `D = 4` dictionary
+    // 2. `Plan::Dict` `all_false` -> `ClickHouseAsciiLowerEq` runs ONCE over `D = 4` dictionary
     //    values and short-circuits with **ZERO `codes` I/O and ZERO `payload` I/O**!
     let dict_values = VarBinViewArray::from_iter(
         vec![Some("Alpha"), Some("BeTa"), Some("GAMMA"), None],
@@ -846,16 +973,6 @@ fn clickhouse_ascii_lower_eq_pushes_to_dict_values_with_zero_codes_io_on_all_fal
     let (payload_plan, payload_reads, payload_decodes) =
         IoBackedArrayLeaf::new(obj_miss_pay, 0, payload.clone());
 
-    let struct_dtype = DType::Struct(
-        StructFields::new(
-            FieldNames::from(["tag", "id"]),
-            vec![
-                DType::Utf8(Nullability::Nullable),
-                DType::Primitive(PType::I64, Nullability::NonNullable),
-            ],
-        ),
-        Nullability::NonNullable,
-    );
     let root_miss = Arc::new(Plan::Struct {
         row_count: u64::try_from(num_rows).unwrap_or(0),
         fields: Arc::new(TwoColTable {
@@ -891,25 +1008,33 @@ fn clickhouse_ascii_lower_eq_pushes_to_dict_values_with_zero_codes_io_on_all_fal
         miss_phys_reads.iter().all(|pr| pr.object == obj_miss_vals),
         "only Dict::values may be fetched on all_false: got {miss_phys_reads:?}"
     );
-    assert_eq!(ch_miss.eval_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(ch_miss_calls.load(Ordering::Relaxed), 1);
     assert_eq!(
-        ch_miss.eval_rows.load(Ordering::Relaxed),
+        ch_miss_rows.load(Ordering::Relaxed),
         4,
         "ClickHouseAsciiLowerEq must evaluate over D=4 dictionary values, NOT N=1024 rows!"
     );
 
-    // 4. Selective match (`"beta"` matches `values[1] == "BeTa"`): STILL evaluates ONCE over `D = 4`
-    //    dictionary values, maps `codes` (turning `NULL` codes & `NULL` dict value `3` -> `false`),
-    //    and late-materializes `id` strictly for surviving rows!
-    let ch_hit = ClickHouseAsciiLowerEq::new("beta");
-    let pred_hit = PredicateExpr::CustomScalar {
-        func: Arc::clone(&ch_hit) as Arc<dyn ScalarFnProperties>,
-        cols: vec![FieldId(0)],
-    };
-    let bp_hit = Arc::new(Blueprint::compile(
-        Some(&pred_hit),
-        ColMask::from_indices(vec![FieldId(0), FieldId(1)]),
-    ));
+    // 3. Selective match (`"beta"` matches `values[1] == "BeTa"`), AND ALSO execute
+    //    `ClickHouseAsciiLowerEq` inside `Emit::Project(BoundExpression)`!
+    let (ch_hit_opts, ch_hit_calls, ch_hit_rows) = ClickHouseAsciiLowerEq::new_opts("beta");
+    let pred_hit = ClickHouseAsciiLowerEq
+        .new_expr(ch_hit_opts, [col("tag")])
+        .bind(&struct_dtype)?;
+    let (ch_proj_opts, ch_proj_calls, _) = ClickHouseAsciiLowerEq::new_opts("beta");
+    let proj_expr = pack(
+        [
+            (
+                "is_beta",
+                ClickHouseAsciiLowerEq.new_expr(ch_proj_opts, [col("tag")]),
+            ),
+            ("id", col("id")),
+        ],
+        Nullability::NonNullable,
+    )
+    .bind(&struct_dtype)?;
+
+    let bp_hit = Arc::new(Blueprint::compile_project(Some(pred_hit), proj_expr));
     let sched_hit = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let obj_hit_vals = register_obj(&sched_hit, "mem://ch_hit_vals");
     let obj_hit_codes = register_obj(&sched_hit, "mem://ch_hit_codes");
@@ -933,11 +1058,15 @@ fn clickhouse_ascii_lower_eq_pushes_to_dict_values_with_zero_codes_io_on_all_fal
     let scan_hit = Scan::open_with_scheduler(root_hit, bp_hit, sched_hit, OrderMode::RowOrdered);
     let (hit_batches, _, _) = drive_scan_sans_io(&scan_hit)?;
     assert_eq!(codes_reads2.load(Ordering::Relaxed), 1);
-    assert_eq!(ch_hit.eval_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(ch_hit_calls.load(Ordering::Relaxed), 1);
     assert_eq!(
-        ch_hit.eval_rows.load(Ordering::Relaxed),
+        ch_hit_rows.load(Ordering::Relaxed),
         4,
         "Selective Dict pushdown must STILL run ClickHouseAsciiLowerEq only on D=4 values!"
+    );
+    assert!(
+        ch_proj_calls.load(Ordering::Relaxed) >= 1,
+        "Emit::Project(BoundExpression) must execute custom ScalarFnVTable!"
     );
 
     let expected_ids: Vec<i64> = codes_vec
@@ -949,6 +1078,11 @@ fn clickhouse_ascii_lower_eq_pushes_to_dict_values_with_zero_codes_io_on_all_fal
     let mut actual_ids = Vec::new();
     for b in hit_batches {
         let st = b.execute::<StructArray>(&mut ctx)?;
+        let is_beta = st
+            .unmasked_field(0)
+            .clone()
+            .execute::<BoolArray>(&mut ctx)?;
+        assert_eq!(is_beta.into_bit_buffer().true_count(), st.len());
         let ids = st
             .unmasked_field(1)
             .clone()
@@ -962,7 +1096,6 @@ fn clickhouse_ascii_lower_eq_pushes_to_dict_values_with_zero_codes_io_on_all_fal
 #[test]
 fn duckdb_total_order_max_zero_io_when_nan_free_and_automatic_fallback_when_nan_unknown()
 -> VortexResult<()> {
-    // 1. Direct property check: `nan_count == Some(0)` -> 0-I/O `Some(Scalar)`; `nan_count == None` -> `None`!
     let st_nan_zero = ZoneStats {
         min: Some(Scalar::from(-5.0_f64)),
         max: Some(Scalar::from(42.5_f64)),
@@ -987,8 +1120,6 @@ fn duckdb_total_order_max_zero_io_when_nan_free_and_automatic_fallback_when_nan_
         None
     );
 
-    // 2. End-to-end `Scan` when ALL zones have `nan_count == Some(0)`:
-    //    `0` leaf reads, `0` physical GETs, `0` leaf decodes!
     let float_dt = DType::Primitive(PType::F64, Nullability::NonNullable);
     let req_max = AggRequest::root(
         float_dt.clone(),
@@ -1053,8 +1184,8 @@ fn duckdb_total_order_max_zero_io_when_nan_free_and_automatic_fallback_when_nan_
         ],
     });
 
-    let zoned_clean_plan = Arc::new(Plan::Zoned {
-        zones: all_clean_zones,
+    let zoned_clean_plan = Arc::new(Plan::Indexed {
+        evidence: all_clean_zones,
         data: Arc::new(Plan::Concat {
             row_count: 12,
             dtype: float_dt.clone(),
@@ -1085,11 +1216,6 @@ fn duckdb_total_order_max_zero_io_when_nan_free_and_automatic_fallback_when_nan_
         vec![Scalar::primitive(88.25_f64, Nullability::Nullable)]
     );
 
-    // 3. Hybrid 0-I/O + automatic per-zone fallback when Zone 1 has `nan_count == None`!
-    //    - Zone 0 (`0..4`): `nan_count = Some(0)`, `max = 500.0` -> answered in 0 I/O!
-    //    - Zone 1 (`4..8`): `nan_count = None`, contains `[10.0, NaN, 99.0, 1.0]` -> falls back,
-    //      fetches ONLY `obj_h1` (Zone 1), discovers `NaN` (`NaN > 500.0` in total order)!
-    //    - Zone 2 (`8..12`): `nan_count = Some(0)`, `max = 300.0` -> answered in 0 I/O!
     let sched_mixed = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let obj_h0 = register_obj(&sched_mixed, "mem://agg_h0");
     let obj_h1 = register_obj(&sched_mixed, "mem://agg_h1");
@@ -1149,8 +1275,8 @@ fn duckdb_total_order_max_zero_io_when_nan_free_and_automatic_fallback_when_nan_
         ],
     });
 
-    let zoned_mixed_plan = Arc::new(Plan::Zoned {
-        zones: mixed_zones,
+    let zoned_mixed_plan = Arc::new(Plan::Indexed {
+        evidence: mixed_zones,
         data: Arc::new(Plan::Concat {
             row_count: 12,
             dtype: float_dt,
@@ -1189,8 +1315,6 @@ fn duckdb_total_order_max_zero_io_when_nan_free_and_automatic_fallback_when_nan_
         "DuckDbTotalOrderMax must return NaN (> 500.0) discovered in fallback Zone 1, got {final_val}"
     );
 
-    // 4. Cross-worker `ScanAggState::merge_from` (`+0.0 > -0.0`):
-    //    `combine_partials` + `merge_from` preserves IEEE-754 total-order signed zero (`+0.0 > -0.0`).
     let mut st_neg_zero = scandal::scan::ScanAggState::try_new(std::slice::from_ref(&req_max))?;
     let mut st_pos_zero = scandal::scan::ScanAggState::try_new(std::slice::from_ref(&req_max))?;
     st_neg_zero.fold_partial(0, &Scalar::primitive(-0.0_f64, Nullability::Nullable))?;

@@ -46,18 +46,20 @@ use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal::budget::SegmentBudget;
-use scandal::compile::{Blueprint, CompareMode, CompareOp, PredicateExpr};
+use scandal::compile::Blueprint;
 use scandal::host::{IoPumpMode, LocalFileDriver, PartitionStream, SharedIoPump};
 use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
-use scandal::plan::{ColMask, FieldId, IoCx, Plan};
+use scandal::plan::{
+    ColMask, CompareOperator, FieldId, FloatOrder, IoCx, Plan, ScalarCompareMode, and_collect, col,
+    compare_with_mode, gt_eq, lit, lt, lt_eq,
+};
 use scandal::scan::{OrderMode, Scan};
 use scandal_datafusion::{
     ScandalExec, ScandalFormat, ScandalTableConfig, ScandalTableProvider, default_scandal_session,
 };
 use scandal_parquet::ParquetPlanBuilder;
 use scandal_vortex::VortexPlanBuilder;
-use vortex::scalar::Scalar;
-use vortex_array::dtype::DType;
+use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::stream::ArrayStreamAdapter;
 use vortex_arrow::ArrowSessionExt;
 use vortex_datafusion::{VortexFormat, VortexFormatFactory};
@@ -1700,52 +1702,90 @@ async fn run_direct_segment_budget_suite(
                 let pump =
                     SharedIoPump::new(Arc::clone(&scheduler), driver, IoPumpMode::DedicatedThread);
 
+                let li_dtype = DType::struct_(
+                    [
+                        (
+                            "l_orderkey",
+                            DType::Primitive(PType::I64, Nullability::NonNullable),
+                        ),
+                        (
+                            "l_partkey",
+                            DType::Primitive(PType::I64, Nullability::NonNullable),
+                        ),
+                        (
+                            "l_suppkey",
+                            DType::Primitive(PType::I64, Nullability::NonNullable),
+                        ),
+                        (
+                            "l_linenumber",
+                            DType::Primitive(PType::I32, Nullability::NonNullable),
+                        ),
+                        (
+                            "l_quantity",
+                            DType::Primitive(PType::F64, Nullability::NonNullable),
+                        ),
+                        (
+                            "l_extendedprice",
+                            DType::Primitive(PType::F64, Nullability::NonNullable),
+                        ),
+                        (
+                            "l_discount",
+                            DType::Primitive(PType::F64, Nullability::NonNullable),
+                        ),
+                        (
+                            "l_tax",
+                            DType::Primitive(PType::F64, Nullability::NonNullable),
+                        ),
+                        ("l_returnflag", DType::Utf8(Nullability::NonNullable)),
+                        ("l_linestatus", DType::Utf8(Nullability::NonNullable)),
+                        (
+                            "l_shipdate",
+                            DType::Primitive(PType::I32, Nullability::NonNullable),
+                        ),
+                        (
+                            "l_commitdate",
+                            DType::Primitive(PType::I32, Nullability::NonNullable),
+                        ),
+                        (
+                            "l_receiptdate",
+                            DType::Primitive(PType::I32, Nullability::NonNullable),
+                        ),
+                        ("l_shipinstruct", DType::Utf8(Nullability::NonNullable)),
+                        ("l_shipmode", DType::Utf8(Nullability::NonNullable)),
+                    ],
+                    Nullability::NonNullable,
+                );
+                let float_mode = ScalarCompareMode::new(FloatOrder::Ieee754);
                 // `l_quantity`(4), `l_extendedprice`(5), `l_discount`(6), `l_tax`(7),
                 // `l_returnflag`(8), `l_linestatus`(9), `l_shipdate`(10)
                 let (pred_opt, proj_cols) = if selective {
-                    let pred = PredicateExpr::And(vec![
-                        PredicateExpr::Compare {
-                            op: CompareOp::Gte,
-                            mode: CompareMode::TotalOrder,
-                            col: FieldId(10),
-                            lit: Scalar::from(8_766i32),
-                        },
-                        PredicateExpr::Compare {
-                            op: CompareOp::Lt,
-                            mode: CompareMode::TotalOrder,
-                            col: FieldId(10),
-                            lit: Scalar::from(9_131i32),
-                        },
-                        PredicateExpr::Compare {
-                            op: CompareOp::Gte,
-                            mode: CompareMode::Float,
-                            col: FieldId(6),
-                            lit: Scalar::from(0.05f64),
-                        },
-                        PredicateExpr::Compare {
-                            op: CompareOp::Lte,
-                            mode: CompareMode::Float,
-                            col: FieldId(6),
-                            lit: Scalar::from(0.07f64),
-                        },
-                        PredicateExpr::Compare {
-                            op: CompareOp::Lt,
-                            mode: CompareMode::Float,
-                            col: FieldId(4),
-                            lit: Scalar::from(24.0f64),
-                        },
-                    ]);
-                    (
-                        Some(pred),
-                        ColMask::from_indices(vec![FieldId(5), FieldId(6)]),
-                    )
+                    let pred = and_collect([
+                        gt_eq(col("l_shipdate"), lit(8_766_i32)),
+                        lt(col("l_shipdate"), lit(9_131_i32)),
+                        compare_with_mode(
+                            CompareOperator::Gte,
+                            float_mode,
+                            col("l_discount"),
+                            lit(0.05_f64),
+                        ),
+                        compare_with_mode(
+                            CompareOperator::Lte,
+                            float_mode,
+                            col("l_discount"),
+                            lit(0.07_f64),
+                        ),
+                        compare_with_mode(
+                            CompareOperator::Lt,
+                            float_mode,
+                            col("l_quantity"),
+                            lit(24.0_f64),
+                        ),
+                    ])
+                    .map(|e| e.bind(&li_dtype))
+                    .transpose()?;
+                    (pred, ColMask::from_indices(vec![FieldId(5), FieldId(6)]))
                 } else {
-                    let pred = PredicateExpr::Compare {
-                        op: CompareOp::Lte,
-                        mode: CompareMode::TotalOrder,
-                        col: FieldId(10),
-                        lit: Scalar::from(10_471i32),
-                    };
+                    let pred = lt_eq(col("l_shipdate"), lit(10_471_i32)).bind(&li_dtype)?;
                     (
                         Some(pred),
                         ColMask::from_indices(vec![
@@ -1759,7 +1799,7 @@ async fn run_direct_segment_budget_suite(
                         ]),
                     )
                 };
-                let blueprint = Arc::new(Blueprint::compile(pred_opt.as_ref(), proj_cols));
+                let blueprint = Arc::new(Blueprint::compile(&li_dtype, pred_opt, proj_cols)?);
                 let open_cols = blueprint.masks.total_cols.clone();
                 let filter_mask = {
                     let mut all = Vec::new();
@@ -1801,7 +1841,7 @@ async fn run_direct_segment_budget_suite(
                 let total_plan_rows: u64 = child_plans.iter().map(|p| p.row_count()).sum();
                 let root_plan = Arc::new(Plan::Concat {
                     row_count: total_plan_rows,
-                    dtype: DType::Null,
+                    dtype: li_dtype,
                     children: child_plans,
                 });
 

@@ -22,13 +22,17 @@ use futures::future::BoxFuture;
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use rustc_hash::FxHashMap;
-use scandal::compile::{Blueprint, CompareMode, CompareOp, PredicateExpr};
+use scandal::compile::{Blueprint, ZoneStats};
 use scandal::io::{
     ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec,
     ReadResult,
 };
 use scandal::kernel::RowSet;
-use scandal::plan::{ColMask, DeleteSource, FieldId, IoCx, LazyNode, Plan};
+use scandal::plan::{
+    AggregateFnRef, BoundExpression, ColMask, CompareOperator, DeleteSource, EvidenceSource,
+    FieldId, FloatOrder, IoCx, LazyNode, Plan, ScalarCompareMode, ZoneBounds, and, col,
+    compare_with_mode, gt_eq, lit, lt, or,
+};
 use scandal::split::{
     LazyExpansion, PrefetchedMetaStore, Split, SplitDescriptor, SplitProgress, SplitState,
     WindowedPlan,
@@ -487,7 +491,7 @@ fn splitter_balanced_mixed_lazy_vortex_and_parquet_bit_identical_to_unsplit_scan
         }
     }
 
-    let bp = Arc::new(Blueprint::compile(None, ColMask::all()));
+    let bp = Arc::new(Blueprint::project_all(&table_dtype(), None));
 
     // Execute every `Split` independently via 2-worker `RowOrdered` `Scan`!
     let mut union_rows = Vec::with_capacity(8_000);
@@ -550,21 +554,13 @@ fn splitter_prunes_dead_vortex_and_parquet_files_before_balancing() -> VortexRes
     // Filter: `id >= 3_500 AND id < 5_500`!
     // Prunes 100% of files 0, 1, 2 (`0..3000`), RowGroup 0 of f3_pq (`3000..3500`),
     // and RowGroup 1 of f5_pq (`5500..6000`), leaving exactly `2,000` surviving rows (`3500..5500`)!
-    let pred = PredicateExpr::And(vec![
-        PredicateExpr::Compare {
-            op: CompareOp::Gte,
-            mode: CompareMode::TotalOrder,
-            col: FieldId(0),
-            lit: Scalar::from(3_500_i64),
-        },
-        PredicateExpr::Compare {
-            op: CompareOp::Lt,
-            mode: CompareMode::TotalOrder,
-            col: FieldId(0),
-            lit: Scalar::from(5_500_i64),
-        },
-    ]);
-    let bp = Arc::new(Blueprint::compile(Some(&pred), ColMask::all()));
+    let dt = table_dtype();
+    let pred = and(
+        gt_eq(col("id"), lit(3_500_i64)),
+        lt(col("id"), lit(5_500_i64)),
+    )
+    .bind(&dt)?;
+    let bp = Arc::new(Blueprint::project_all(&dt, Some(pred)));
 
     let scheduler = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
     let mut store = InMemStore::default();
@@ -575,7 +571,6 @@ fn splitter_prunes_dead_vortex_and_parquet_files_before_balancing() -> VortexRes
     let id4 = store.register_object(&scheduler, "f4.vortex", f4_vx.clone(), None);
     let id5 = store.register_object(&scheduler, "f5.parquet", f5_pq.clone(), None);
 
-    let dt = table_dtype();
     let conj_arc: Arc<[_]> = Arc::from(bp.conjuncts.clone());
     let plan = Arc::new(Plan::Concat {
         row_count: 6_000,
@@ -780,7 +775,7 @@ fn splitter_descriptor_wire_roundtrip_and_zero_metadata_gets_on_remote_workers()
         .map(|sp| SplitDescriptor::encode_batch(&sp.descriptors))
         .collect();
 
-    let bp = Arc::new(Blueprint::compile(None, ColMask::all()));
+    let bp = Arc::new(Blueprint::project_all(&table_dtype(), None));
     let mut remote_union_rows = Vec::with_capacity(4_000);
     let mut remote_metadata_gets = 0usize;
 
@@ -930,13 +925,9 @@ fn splitter_deleted_files_prune_before_delete_io_and_balance_live_rows() -> Vort
     let id2 = store.register_object(&scheduler, "del-2.vortex", f2_vx.clone(), None);
     let id3 = store.register_object(&scheduler, "del-3.parquet", f3_pq.clone(), None);
 
-    let pred = PredicateExpr::Compare {
-        op: CompareOp::Gte,
-        mode: CompareMode::TotalOrder,
-        col: FieldId(0),
-        lit: Scalar::from(1_000_i64),
-    };
-    let bp = Arc::new(Blueprint::compile(Some(&pred), ColMask::all()));
+    let dt = table_dtype();
+    let pred = gt_eq(col("id"), lit(1_000_i64)).bind(&dt)?;
+    let bp = Arc::new(Blueprint::project_all(&dt, Some(pred)));
 
     let calls_pruned = Arc::new(AtomicUsize::new(0));
     let calls_all_del = Arc::new(AtomicUsize::new(0));
@@ -946,7 +937,6 @@ fn splitter_deleted_files_prune_before_delete_io_and_balance_live_rows() -> Vort
     let every_4th: Vec<u64> = (0..1_000_u64).filter(|r| r % 4 == 0).collect();
     let del_quarter = RowSet::from_indices(every_4th);
 
-    let dt = table_dtype();
     let conj_arc: Arc<[_]> = Arc::from(bp.conjuncts.clone());
     let plan = Arc::new(Plan::Concat {
         row_count: 4_000,
@@ -1140,52 +1130,46 @@ struct MultiZoneSource {
     maxs: Vec<i64>,
 }
 
-impl scandal::plan::ZoneSource for MultiZoneSource {
-    fn zone_bounds(&self) -> scandal::plan::ZoneBounds {
-        scandal::plan::ZoneBounds::Fixed {
+impl EvidenceSource for MultiZoneSource {
+    fn zone_bounds(&self) -> ZoneBounds {
+        ZoneBounds::Fixed {
             zone_len: self.zone_len,
             row_count: self.row_count,
         }
     }
 
-    fn eval_stat_expr(
+    fn bind_zone_stat(
         &self,
-        _expr: &scandal::plan::StatExpr,
+        input: &BoundExpression,
+        agg: &AggregateFnRef,
+        stat_dtype: &DType,
         _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<scandal::plan::ZoneMask>> {
-        let n = self.mins.len();
-        Box::pin(async move {
-            Ok(scandal::plan::ZoneMask {
-                live: vec![true; n],
-            })
-        })
-    }
-
-    fn eval_aggregate(
-        &self,
-        req: &scandal::plan::AggRequest,
-        _live_zones: &scandal::plan::ZoneMask,
-        _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
-        use vortex_array::aggregate_fn::fns::{count::Count, max::Max, min::Min};
-        let out: Vec<Option<Scalar>> = if req.func.is::<Min>() {
+    ) -> BoxFuture<'_, VortexResult<Option<vortex_array::ArrayRef>>> {
+        let bounds = self.zone_bounds();
+        let col_dt = input.dtype().clone();
+        let agg = agg.clone();
+        let stat_dt = stat_dtype.clone();
+        let is_id = expr_is_field(input, "id");
+        let zones: Vec<Option<ZoneStats>> = if is_id {
             self.mins
                 .iter()
-                .map(|&v| Some(Scalar::from(v as f64)))
-                .collect()
-        } else if req.func.is::<Max>() {
-            self.maxs
-                .iter()
-                .map(|&v| Some(Scalar::from(v as f64)))
-                .collect()
-        } else if req.func.is::<Count>() {
-            (0..self.mins.len())
-                .map(|_| Some(Scalar::from(self.zone_len)))
+                .zip(&self.maxs)
+                .map(|(&lo, &hi)| {
+                    Some(ZoneStats {
+                        min: Some(Scalar::from(lo)),
+                        max: Some(Scalar::from(hi)),
+                        null_count: Some(0),
+                        nan_count: Some(0),
+                        is_exact: true,
+                    })
+                })
                 .collect()
         } else {
             vec![None; self.mins.len()]
         };
-        Box::pin(async move { Ok(out) })
+        Box::pin(
+            async move { ZoneStats::bind_stat_array(&zones, &bounds, &col_dt, &agg, &stat_dt) },
+        )
     }
 }
 
@@ -1205,9 +1189,9 @@ fn splitter_partial_zone_pruning_rowgroup_granularity_and_io_error_propagation()
         &mut store,
         &[("zoned.vortex", true, 1_500, vx_bytes)],
     )?;
-    let zoned_plan = Arc::new(Plan::Zoned {
+    let zoned_plan = Arc::new(Plan::Indexed {
         data: vx_plan_raw,
-        zones: Arc::new(MultiZoneSource {
+        evidence: Arc::new(MultiZoneSource {
             zone_len: 500,
             row_count: 1_500,
             mins: vec![0, 500, 1_000],
@@ -1215,21 +1199,13 @@ fn splitter_partial_zone_pruning_rowgroup_granularity_and_io_error_propagation()
         }),
     });
 
-    let pred = PredicateExpr::Or(
-        Box::new(PredicateExpr::Compare {
-            op: CompareOp::Lt,
-            mode: CompareMode::TotalOrder,
-            col: FieldId(0),
-            lit: Scalar::from(500_i64),
-        }),
-        Box::new(PredicateExpr::Compare {
-            op: CompareOp::Gte,
-            mode: CompareMode::TotalOrder,
-            col: FieldId(0),
-            lit: Scalar::from(1_000_i64),
-        }),
-    );
-    let bp = Arc::new(Blueprint::compile(Some(&pred), ColMask::all()));
+    let dt = table_dtype();
+    let pred = or(
+        lt(col("id"), lit(500_i64)),
+        gt_eq(col("id"), lit(1_000_i64)),
+    )
+    .bind(&dt)?;
+    let bp = Arc::new(Blueprint::project_all(&dt, Some(pred)));
 
     let mut splitter = Scan::splitter(zoned_plan, 4)
         .with_scheduler(Arc::clone(&sched))
@@ -1456,15 +1432,14 @@ impl LazyNode for TwoRttLazyNode {
 }
 
 fn plan_dtype_ref(plan: &Plan) -> &DType {
-    match plan {
-        Plan::Concat { dtype, .. } => dtype,
-        Plan::Struct { fields, .. } => fields.dtype(),
-        Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => plan_dtype_ref(data),
-        Plan::Dict { values, .. } => plan_dtype_ref(values),
-        Plan::Nested(n) => n.dtype(),
-        Plan::Lazy(n) => n.dtype(),
-        Plan::Leaf(n) => n.dtype(),
-    }
+    plan.dtype()
+}
+
+fn expr_is_field(expr: &BoundExpression, name: &str) -> bool {
+    let req =
+        scandal::plan::AggRequest::expr(expr.clone(), scandal::plan::AggRequest::row_count().func);
+    req.pure_field_path()
+        .is_some_and(|fp| fp == scandal::plan::FieldPath::from_name(name))
 }
 
 #[derive(Debug)]
@@ -1474,39 +1449,39 @@ struct FloatZeroZoneSource {
     max: f64,
 }
 
-impl scandal::plan::ZoneSource for FloatZeroZoneSource {
-    fn zone_bounds(&self) -> scandal::plan::ZoneBounds {
-        scandal::plan::ZoneBounds::Fixed {
+impl EvidenceSource for FloatZeroZoneSource {
+    fn zone_bounds(&self) -> ZoneBounds {
+        ZoneBounds::Fixed {
             zone_len: self.row_count,
             row_count: self.row_count,
         }
     }
 
-    fn eval_stat_expr(
+    fn bind_zone_stat(
         &self,
-        _expr: &scandal::plan::StatExpr,
+        input: &BoundExpression,
+        agg: &AggregateFnRef,
+        stat_dtype: &DType,
         _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<scandal::plan::ZoneMask>> {
-        Box::pin(async move { Ok(scandal::plan::ZoneMask { live: vec![true] }) })
-    }
-
-    fn eval_aggregate(
-        &self,
-        req: &scandal::plan::AggRequest,
-        _live_zones: &scandal::plan::ZoneMask,
-        _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
-        use vortex_array::aggregate_fn::fns::{count::Count, max::Max, min::Min};
-        let s = if req.func.is::<Min>() {
-            Some(Scalar::from(self.min))
-        } else if req.func.is::<Max>() {
-            Some(Scalar::from(self.max))
-        } else if req.func.is::<Count>() {
-            Some(Scalar::from(self.row_count))
+    ) -> BoxFuture<'_, VortexResult<Option<vortex_array::ArrayRef>>> {
+        let bounds = self.zone_bounds();
+        let col_dt = input.dtype().clone();
+        let agg = agg.clone();
+        let stat_dt = stat_dtype.clone();
+        let zones = if expr_is_field(input, "score") {
+            vec![Some(ZoneStats {
+                min: Some(Scalar::from(self.min)),
+                max: Some(Scalar::from(self.max)),
+                null_count: Some(0),
+                nan_count: None,
+                is_exact: true,
+            })]
         } else {
-            None
+            vec![None]
         };
-        Box::pin(async move { Ok(vec![s]) })
+        Box::pin(
+            async move { ZoneStats::bind_stat_array(&zones, &bounds, &col_dt, &agg, &stat_dt) },
+        )
     }
 }
 
@@ -1574,24 +1549,23 @@ fn splitter_multi_rtt_concurrent_lazy_nodes_and_r6_float_zero_nan_soundness() ->
         assert_eq!(sp.estimated_rows, 500);
     }
 
-    // R6 float signed-zero + unknown-NaN soundness checks on `ZonedPruneDriver`:
-    let float_zoned = Arc::new(Plan::Zoned {
+    // R6 float signed-zero + unknown-NaN soundness checks on `EvidenceEvaluator`:
+    let dt = table_dtype();
+    let float_mode = ScalarCompareMode::new(FloatOrder::Ieee754);
+    let float_zoned = Arc::new(Plan::Indexed {
         data: plan_a,
-        zones: Arc::new(FloatZeroZoneSource {
+        evidence: Arc::new(FloatZeroZoneSource {
             row_count: 1_000,
             min: 0.0_f64, // +0.0!
             max: 0.0_f64, // +0.0!
         }),
     });
 
-    // (a) `score == -0.0` under IEEE-754 `CompareMode::Float` MUST NOT prune a `[+0.0, +0.0]` zone!
-    let pred_neg_zero = PredicateExpr::Compare {
-        op: CompareOp::Eq,
-        mode: CompareMode::Float,
-        col: FieldId(2),
-        lit: Scalar::from(-0.0_f64),
-    };
-    let bp_neg_zero = Arc::new(Blueprint::compile(Some(&pred_neg_zero), ColMask::all()));
+    // (a) `score == -0.0` under IEEE-754 float compare mode MUST NOT prune a `[+0.0, +0.0]` zone!
+    let pred_neg_zero =
+        compare_with_mode(CompareOperator::Eq, float_mode, col("score"), lit(-0.0_f64))
+            .bind(&dt)?;
+    let bp_neg_zero = Arc::new(Blueprint::project_all(&dt, Some(pred_neg_zero)));
     let mut sp_nz = Scan::splitter(Arc::clone(&float_zoned), 2)
         .with_scheduler(Arc::clone(&sched))
         .with_blueprint(bp_neg_zero);
@@ -1603,13 +1577,14 @@ fn splitter_multi_rtt_concurrent_lazy_nodes_and_r6_float_zero_nan_soundness() ->
     );
 
     // (b) `score != 0.0` MUST NOT prune when `nan_count` is `None` (zone could contain NaN)!
-    let pred_neq = PredicateExpr::Compare {
-        op: CompareOp::NotEq,
-        mode: CompareMode::Float,
-        col: FieldId(2),
-        lit: Scalar::from(0.0_f64),
-    };
-    let bp_neq = Arc::new(Blueprint::compile(Some(&pred_neq), ColMask::all()));
+    let pred_neq = compare_with_mode(
+        CompareOperator::NotEq,
+        float_mode,
+        col("score"),
+        lit(0.0_f64),
+    )
+    .bind(&dt)?;
+    let bp_neq = Arc::new(Blueprint::project_all(&dt, Some(pred_neq)));
     let mut sp_neq = Scan::splitter(Arc::clone(&float_zoned), 2)
         .with_scheduler(Arc::clone(&sched))
         .with_blueprint(bp_neq);
@@ -1620,21 +1595,17 @@ fn splitter_multi_rtt_concurrent_lazy_nodes_and_r6_float_zero_nan_soundness() ->
         "`nan_count: None` on float column must abstain from `!=` pruning!"
     );
 
-    // (c) `score > 10.0` under IEEE-754 `CompareMode::Float` DOES soundly prune `[+0.0, +0.0]`!
-    let pred_gt = PredicateExpr::Compare {
-        op: CompareOp::Gt,
-        mode: CompareMode::Float,
-        col: FieldId(2),
-        lit: Scalar::from(10.0_f64),
-    };
-    let bp_gt = Arc::new(Blueprint::compile(Some(&pred_gt), ColMask::all()));
+    // (c) `score > 10.0` under IEEE-754 float compare mode DOES soundly prune `[+0.0, +0.0]`!
+    let pred_gt = compare_with_mode(CompareOperator::Gt, float_mode, col("score"), lit(10.0_f64))
+        .bind(&dt)?;
+    let bp_gt = Arc::new(Blueprint::project_all(&dt, Some(pred_gt)));
     let mut sp_gt = Scan::splitter(float_zoned, 2)
         .with_scheduler(Arc::clone(&sched))
         .with_blueprint(bp_gt);
     let (gt_splits, _) = drive_splitter(&mut sp_gt, &mut store, None)?;
     assert!(
         gt_splits.is_empty(),
-        "`CompareMode::Float` `score > 10.0` must prune `[0.0, 0.0]` zone!"
+        "`FloatOrder::Ieee754` `score > 10.0` must prune `[0.0, 0.0]` zone!"
     );
     Ok(())
 }

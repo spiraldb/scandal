@@ -556,9 +556,10 @@ mod tests {
             fields: table,
         });
         let bp = Arc::new(Blueprint::compile(
+            root.dtype(),
             None,
             ColMask::from_indices(vec![FieldId(0)]),
-        ));
+        )?);
         let scan =
             Scan::open_with_scheduler(root, bp, Arc::clone(&scheduler), OrderMode::RowOrdered);
         let actual = drive_scan(&scan, &driver, 2)?;
@@ -937,9 +938,10 @@ mod tests {
             children,
         });
         let bp = Arc::new(Blueprint::compile(
+            root.dtype(),
             None,
             ColMask::from_indices(vec![FieldId(0)]),
-        ));
+        )?);
         let scan =
             Scan::open_with_scheduler(root, bp, Arc::clone(&scheduler), OrderMode::RowOrdered);
         let actual = drive_scan(&scan, &driver, 2)?;
@@ -1015,9 +1017,10 @@ mod tests {
             fields: SingleColTable::new("x", Arc::new(Plan::Leaf(leaf_a))),
         });
         let bp_a = Arc::new(Blueprint::compile(
+            root_a.dtype(),
             None,
             ColMask::from_indices(vec![FieldId(0)]),
-        ));
+        )?);
         let scan_a = Scan::open_with_scheduler(root_a, bp_a, scheduler_a, OrderMode::RowOrdered);
         let out_a = drive_scan(&scan_a, &read_at_driver, 2)?;
         assert_eq!(out_a, vals_a);
@@ -1096,9 +1099,10 @@ mod tests {
             children: vec![c0, c1],
         });
         let bp_b = Arc::new(Blueprint::compile(
+            root_b.dtype(),
             None,
             ColMask::from_indices(vec![FieldId(0)]),
-        ));
+        )?);
         let scan_b = Scan::open_with_scheduler(root_b, bp_b, scheduler_b, OrderMode::RowOrdered);
         let out_b = drive_scan(&scan_b, &seg_driver, 2)?;
         assert_eq!(out_b, vec![10, 20, 30, 40, 50, 60, 70, 80]);

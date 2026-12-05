@@ -1,4 +1,4 @@
-//! Driver 1 (`Scan`): `Frontier`, `DynamicFilter`, `Worker`, `WorkerStats`, `Progress`.
+//! Driver 1 (`Scan`): `Frontier`, `Worker`, `WorkerStats`, `Progress`.
 
 pub mod agg;
 pub mod driver;
@@ -8,7 +8,7 @@ pub mod worker;
 pub use agg::{ScanAggSlot, ScanAggState};
 
 pub use driver::{OrderMode, Progress, Scan};
-pub use frontier::{ConcatRun, Frontier, FrontierWork, Lease, Scout};
+pub use frontier::{ConcatRun, Frontier, FrontierWork, Lease, SatisfactionVec, Scout};
 pub use worker::{Worker, WorkerStats};
 
 #[cfg(test)]
@@ -16,20 +16,25 @@ mod tests {
     use std::sync::Arc;
 
     use bytes::Bytes;
+    use futures::FutureExt;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::buffer::BufferHandle;
     use vortex_array::dtype::{DType, Nullability, PType};
+    use vortex_array::scalar::Scalar;
     use vortex_array::{ArrayRef, IntoArray};
     use vortex_buffer::{Alignment, ByteBuffer};
     use vortex_error::VortexResult;
+    use vortex_expr::{and, col, eq, gt_eq, lit, root};
 
-    use crate::compile::Blueprint;
+    use crate::compile::{Blueprint, ZoneStats};
     use crate::io::{
         ByteRead, IoIntent, IoRequest, IoRequestId, ObjectId, ObjectIdentity, ObjectSpec, Priority,
         ReadResult, ReadTarget,
     };
     use crate::plan::{
-        ColMask, EvalCx, FieldId, FieldTable, LeafNode, Plan, ReadBuffers, RowSet, ZoneSource,
+        AggRequest, AggregateFnRef, AggregateFnVTableExt, BoundExpression, ColMask, EvalCx,
+        EvidenceSource, FieldId, FieldTable, IoCx, LeafNode, NumericalAggregateOpts, Plan,
+        ReadBuffers, RowSet, ZoneBounds, ZoneMask,
     };
 
     use super::{OrderMode, Progress, Scan};
@@ -159,7 +164,7 @@ mod tests {
             })
         };
 
-        let bp = Arc::new(Blueprint::compile(None, ColMask::all()));
+        let bp = Arc::new(Blueprint::project_all(&struct_dtype, None));
         let dummy_plan = Arc::new(Plan::Concat {
             row_count: 200,
             dtype: struct_dtype.clone(),
@@ -242,16 +247,11 @@ mod tests {
     }
 
     #[test]
-    fn zoned_pruning_issues_zero_leaf_io_requests() {
-        use crate::compile::{CompareMode, CompareOp, PredicateExpr};
-        use crate::plan::{AggRequest, IoCx, StatExpr, ZoneBounds, ZoneMask, ZoneSource};
-        use futures::future::BoxFuture;
-        use vortex_array::scalar::Scalar;
-
+    fn indexed_pruning_issues_zero_leaf_io_requests() {
         #[derive(Debug)]
-        struct AllFalseZoneSource;
+        struct BoundedZoneEvidence;
 
-        impl ZoneSource for AllFalseZoneSource {
+        impl EvidenceSource for BoundedZoneEvidence {
             fn zone_bounds(&self) -> ZoneBounds {
                 ZoneBounds::Fixed {
                     zone_len: 100,
@@ -259,12 +259,25 @@ mod tests {
                 }
             }
 
-            fn eval_stat_expr(
+            fn bind_zone_stat(
                 &self,
-                _expr: &StatExpr,
+                _input: &BoundExpression,
+                agg: &AggregateFnRef,
+                stat_dtype: &DType,
                 _io: &mut IoCx<'_>,
-            ) -> BoxFuture<'_, VortexResult<ZoneMask>> {
-                Box::pin(async move { Ok(ZoneMask { live: vec![false] }) })
+            ) -> futures::future::BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
+                let st = ZoneStats {
+                    min: Some(Scalar::from(10_i32)),
+                    max: Some(Scalar::from(20_i32)),
+                    null_count: Some(0),
+                    nan_count: Some(0),
+                    is_exact: true,
+                };
+                let col_dt = DType::Primitive(PType::I32, Nullability::NonNullable);
+                let bounds = self.zone_bounds();
+                let res =
+                    ZoneStats::bind_stat_array(&[Some(st)], &bounds, &col_dt, agg, stat_dtype);
+                std::future::ready(res).boxed()
             }
 
             fn eval_aggregate(
@@ -272,8 +285,8 @@ mod tests {
                 _req: &AggRequest,
                 _live_zones: &ZoneMask,
                 _io: &mut IoCx<'_>,
-            ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
-                Box::pin(async move { Ok(Vec::new()) })
+            ) -> futures::future::BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
+                std::future::ready(Ok(Vec::new())).boxed()
             }
         }
 
@@ -282,20 +295,15 @@ mod tests {
             object: ObjectId(0),
             offset: 0,
             rows: 100,
-            dtype: i32_dtype,
+            dtype: i32_dtype.clone(),
         })));
-        let zoned = Arc::new(Plan::Zoned {
+        let indexed = Arc::new(Plan::Indexed {
             data: leaf,
-            zones: Arc::new(AllFalseZoneSource),
+            evidence: Arc::new(BoundedZoneEvidence),
         });
-        let filter = PredicateExpr::Compare {
-            op: CompareOp::Eq,
-            mode: CompareMode::TotalOrder,
-            col: FieldId(0),
-            lit: Scalar::from(999_i32),
-        };
-        let bp = Arc::new(Blueprint::compile(Some(&filter), ColMask::all()));
-        let scan = Scan::open(zoned, bp, OrderMode::Unordered);
+        let filter = eq(root(), lit(999_i32)).bind(&i32_dtype).expect("bind");
+        let bp = Arc::new(Blueprint::project_all(&i32_dtype, Some(filter)));
+        let scan = Scan::open(indexed, bp, OrderMode::Unordered);
         let mut w = scan.worker();
         let mut phys_reads = Vec::new();
         let mut now_ns = 1_000_u64;
@@ -345,10 +353,10 @@ mod tests {
             .collect();
         let plan = Arc::new(Plan::Concat {
             row_count: 320,
-            dtype: i32_dtype,
+            dtype: i32_dtype.clone(),
             children,
         });
-        let bp = Arc::new(Blueprint::compile(None, ColMask::all()));
+        let bp = Arc::new(Blueprint::project_all(&i32_dtype, None));
         let scan = Scan::open_with_scheduler(plan, bp, scheduler, OrderMode::RowOrdered);
 
         let mut workers = [scan.worker(), scan.worker(), scan.worker(), scan.worker()];
@@ -407,9 +415,7 @@ mod tests {
 
     #[test]
     fn late_materialization_skips_projection_io_on_filtered_morsels() {
-        use crate::compile::{CompareMode, CompareOp, PredicateExpr};
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use vortex_array::scalar::Scalar;
 
         #[derive(Debug)]
         struct CountingMemLeaf {
@@ -464,21 +470,22 @@ mod tests {
         let plan = Arc::new(Plan::Struct {
             row_count: 100,
             fields: Arc::new(TwoColTable {
-                dtype: struct_dtype,
+                dtype: struct_dtype.clone(),
                 c0: f_leaf,
                 c1: p_leaf,
             }),
         });
-        let filter = PredicateExpr::Compare {
-            op: CompareOp::Eq,
-            mode: CompareMode::TotalOrder,
-            col: FieldId(0),
-            lit: Scalar::from(999_i32),
-        };
-        let bp = Arc::new(Blueprint::compile(
-            Some(&filter),
-            ColMask::from_indices(vec![FieldId(1)]),
-        ));
+        let filter = eq(col("f"), lit(999_i32))
+            .bind(&struct_dtype)
+            .expect("bind");
+        let bp = Arc::new(
+            Blueprint::compile(
+                &struct_dtype,
+                Some(filter),
+                ColMask::from_indices(vec![FieldId(1)]),
+            )
+            .expect("compile"),
+        );
         let scan = Scan::open(plan, bp, OrderMode::RowOrdered);
         let mut w = scan.worker();
         let mut now_ns = 1_000_u64;
@@ -495,9 +502,6 @@ mod tests {
 
     #[test]
     fn io_backed_multi_conjunct_late_materialization() {
-        use crate::compile::{CompareMode, CompareOp, PredicateExpr};
-        use vortex_array::scalar::Scalar;
-
         let scheduler = Arc::new(crate::io::IoScheduler::new(
             crate::io::IoLimits::default(),
             None,
@@ -517,7 +521,6 @@ mod tests {
             ],
             Nullability::NonNullable,
         );
-        // 10 rows: f0 at offset 0, f1 at offset 40, p at offset 80
         let f0 = Arc::new(Plan::Leaf(Arc::new(IoLeaf {
             object: obj,
             offset: 0,
@@ -568,31 +571,23 @@ mod tests {
         let plan = Arc::new(Plan::Struct {
             row_count: 10,
             fields: Arc::new(ThreeColTable {
-                dtype: struct_dtype,
+                dtype: struct_dtype.clone(),
                 c0: f0,
                 c1: f1,
                 c2: p,
             }),
         });
-        // f0 >= 5 AND f1 == 7 -> only row 7 survives!
-        let filter = PredicateExpr::And(vec![
-            PredicateExpr::Compare {
-                op: CompareOp::Gte,
-                mode: CompareMode::TotalOrder,
-                col: FieldId(0),
-                lit: Scalar::from(5_i32),
-            },
-            PredicateExpr::Compare {
-                op: CompareOp::Eq,
-                mode: CompareMode::TotalOrder,
-                col: FieldId(1),
-                lit: Scalar::from(7_i32),
-            },
-        ]);
-        let bp = Arc::new(Blueprint::compile(
-            Some(&filter),
-            ColMask::from_indices(vec![FieldId(2)]),
-        ));
+        let filter = and(gt_eq(col("f0"), lit(5_i32)), eq(col("f1"), lit(7_i32)))
+            .bind(&struct_dtype)
+            .expect("bind");
+        let bp = Arc::new(
+            Blueprint::compile(
+                &struct_dtype,
+                Some(filter),
+                ColMask::from_indices(vec![FieldId(2)]),
+            )
+            .expect("compile"),
+        );
         let scan = Scan::open_with_scheduler(plan, bp, scheduler, OrderMode::RowOrdered);
         let mut w = scan.worker();
         let mut now_ns = 1_000_u64;
@@ -671,10 +666,10 @@ mod tests {
             .collect();
         let plan = Arc::new(Plan::Concat {
             row_count: 20_000,
-            dtype,
+            dtype: dtype.clone(),
             children,
         });
-        let bp = Arc::new(Blueprint::compile(None, ColMask::all()));
+        let bp = Arc::new(Blueprint::project_all(&dtype, None));
         let scan = Scan::open_with_scheduler(plan, bp, scheduler, OrderMode::RowOrdered)
             .with_row_limit(100);
         let mut workers: Vec<crate::scan::Worker> = (0..4).map(|_| scan.worker()).collect();
@@ -730,38 +725,31 @@ mod tests {
 
     #[test]
     fn zero_io_pushdown_aggregates_and_fallback() {
-        use crate::plan::{
-            AggRequest, AggregateFnVTableExt, IoCx, NumericalAggregateOpts, StatExpr, ZoneBounds,
-            ZoneMask, ZoneSource,
-        };
-        use futures::FutureExt;
         use std::future::ready;
         use vortex_array::aggregate_fn::fns::count::Count;
         use vortex_array::aggregate_fn::fns::max::Max;
         use vortex_array::aggregate_fn::fns::min::Min;
-        use vortex_array::scalar::Scalar;
 
         #[derive(Debug)]
         struct AggZones {
             fallback_zone1: bool,
         }
 
-        impl ZoneSource for AggZones {
+        impl EvidenceSource for AggZones {
             fn zone_bounds(&self) -> ZoneBounds {
                 ZoneBounds::Fixed {
                     zone_len: 500,
                     row_count: 1_000,
                 }
             }
-            fn eval_stat_expr(
+            fn bind_zone_stat(
                 &self,
-                _expr: &StatExpr,
+                _input: &BoundExpression,
+                _agg: &AggregateFnRef,
+                _stat_dtype: &DType,
                 _io: &mut IoCx<'_>,
-            ) -> futures::future::BoxFuture<'_, VortexResult<ZoneMask>> {
-                ready(Ok(ZoneMask {
-                    live: vec![true, true],
-                }))
-                .boxed()
+            ) -> futures::future::BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
+                ready(Ok(None)).boxed()
             }
             fn eval_aggregate(
                 &self,
@@ -800,7 +788,6 @@ mod tests {
             AggRequest::root(dtype.clone(), Max.bind(NumericalAggregateOpts::default())),
         ];
 
-        // (a) Exact zones => 0 leaf IoRequests!
         let scheduler = Arc::new(crate::io::IoScheduler::new(
             crate::io::IoLimits::default(),
             None,
@@ -811,14 +798,14 @@ mod tests {
             coalesce: Some(crate::io::CoalesceConfig::in_memory()),
             identity: crate::io::ObjectIdentity::named("agg-exact"),
         });
-        let plan = Arc::new(Plan::Zoned {
+        let plan = Arc::new(Plan::Indexed {
             data: Arc::new(Plan::Leaf(Arc::new(IoLeaf {
                 object: obj_id,
                 offset: 0,
                 rows: 1_000,
                 dtype: dtype.clone(),
             }))),
-            zones: Arc::new(AggZones {
+            evidence: Arc::new(AggZones {
                 fallback_zone1: false,
             }),
         });
@@ -842,7 +829,6 @@ mod tests {
         assert_eq!(out[1], Scalar::from(Some(5_i32)));
         assert_eq!(out[2], Scalar::from(Some(120_i32)));
 
-        // (b) Mixed zones (zone 0 exact, zone 1 None fallback): leaf I/O ONLY for zone 1 (500 rows)
         let scheduler_b = Arc::new(crate::io::IoScheduler::new(
             crate::io::IoLimits::default(),
             None,
@@ -853,14 +839,14 @@ mod tests {
             coalesce: Some(crate::io::CoalesceConfig::in_memory()),
             identity: crate::io::ObjectIdentity::named("agg-mixed"),
         });
-        let plan_b = Arc::new(Plan::Zoned {
+        let plan_b = Arc::new(Plan::Indexed {
             data: Arc::new(Plan::Leaf(Arc::new(IoLeaf {
                 object: obj_b,
                 offset: 0,
                 rows: 1_000,
-                dtype: dtype.clone(),
+                dtype,
             }))),
-            zones: Arc::new(AggZones {
+            evidence: Arc::new(AggZones {
                 fallback_zone1: true,
             }),
         });
@@ -901,28 +887,26 @@ mod tests {
     }
 
     #[test]
-    fn zoned_wrapping_multi_child_concat_projects_chunked_dtype() {
-        use crate::plan::{AggRequest, IoCx, StatExpr, ZoneBounds, ZoneMask};
-        use futures::FutureExt;
-        use vortex_array::scalar::Scalar;
-
+    fn indexed_wrapping_multi_child_concat_projects_chunked_dtype() {
         #[derive(Debug)]
         struct KeepAllZones {
             len: u64,
         }
-        impl ZoneSource for KeepAllZones {
+        impl EvidenceSource for KeepAllZones {
             fn zone_bounds(&self) -> ZoneBounds {
                 ZoneBounds::Fixed {
                     zone_len: self.len,
                     row_count: self.len,
                 }
             }
-            fn eval_stat_expr(
+            fn bind_zone_stat(
                 &self,
-                _expr: &StatExpr,
+                _input: &BoundExpression,
+                _agg: &AggregateFnRef,
+                _stat_dtype: &DType,
                 _io: &mut IoCx<'_>,
-            ) -> futures::future::BoxFuture<'_, VortexResult<ZoneMask>> {
-                futures::future::ready(Ok(ZoneMask { live: vec![true] })).boxed()
+            ) -> futures::future::BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
+                futures::future::ready(Ok(None)).boxed()
             }
             fn eval_aggregate(
                 &self,
@@ -931,32 +915,6 @@ mod tests {
                 _io: &mut IoCx<'_>,
             ) -> futures::future::BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
                 futures::future::ready(Ok(vec![None])).boxed()
-            }
-        }
-
-        #[derive(Debug)]
-        struct TwoColTable {
-            dtype: DType,
-            c0: Arc<Plan>,
-            c1: Arc<Plan>,
-        }
-        impl FieldTable for TwoColTable {
-            fn dtype(&self) -> &DType {
-                &self.dtype
-            }
-            fn fields(
-                &self,
-                masks: &[crate::plan::FieldMask],
-            ) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
-                let mut out = Vec::new();
-                for idx in crate::plan::FieldMaskOps::resolve_struct_indices(&self.dtype, masks) {
-                    match idx {
-                        0 => out.push((0, Arc::clone(&self.c0))),
-                        1 => out.push((1, Arc::clone(&self.c1))),
-                        _ => {}
-                    }
-                }
-                Ok(out)
             }
         }
 
@@ -1000,24 +958,21 @@ mod tests {
             })
         };
 
-        // Plan::Zoned wrapping a 2-child Plan::Concat keeps both children inside one morsel,
-        // exercising Worker::decode_plan_with_cols on Plan::Concat with chunks.len() == 2
-        // when only FieldId(1) is projected!
         let children = vec![make_child(0), make_child(80)];
         let concat = Arc::new(Plan::Concat {
             row_count: 20,
-            dtype: full_dtype,
+            dtype: full_dtype.clone(),
             children,
         });
-        let plan = Arc::new(Plan::Zoned {
+        let plan = Arc::new(Plan::Indexed {
             data: concat,
-            zones: Arc::new(KeepAllZones { len: 20 }),
+            evidence: Arc::new(KeepAllZones { len: 20 }),
         });
 
-        let bp = Arc::new(Blueprint::compile(
-            None,
-            ColMask::from_indices(vec![FieldId(1)]),
-        ));
+        let bp = Arc::new(
+            Blueprint::compile(&full_dtype, None, ColMask::from_indices(vec![FieldId(1)]))
+                .expect("compile"),
+        );
         let scan =
             Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::RowOrdered);
         let mut w = scan.worker();
@@ -1063,7 +1018,6 @@ mod tests {
         assert_eq!(sf.nfields(), 1);
         assert_eq!(sf.field_name(0).map(|n| n.as_ref()), Some("projected_b"));
 
-        // Verify child 0 (offset 40) and child 1 (offset 120) did NOT alias in `col_cache`!
         use vortex_array::arrays::struct_::StructArrayExt;
         let mut exec_ctx = vortex_array::ExecutionCtx::new(super::worker::WORKER_SESSION.clone());
         let mut all_vals = Vec::new();

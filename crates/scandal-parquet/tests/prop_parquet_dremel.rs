@@ -19,15 +19,14 @@ use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::basic::{Compression, Encoding};
 use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
-use scandal::compile::{Blueprint, CompareMode, CompareOp, PredicateExpr};
+use scandal::compile::Blueprint;
 use scandal::io::{
     ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, ReadResult,
 };
-use scandal::plan::{ColMask, FieldId, IoCx};
+use scandal::plan::{ColMask, Expression, IoCx, col, eq, gt_eq, lit};
 use scandal::{OrderMode, Progress, Scan};
 use scandal_parquet::ParquetPlanBuilder;
 use vortex_array::buffer::BufferHandle;
-use vortex_array::scalar::Scalar;
 use vortex_arrow::ExecuteArrowExt;
 use vortex_buffer::ByteBuffer;
 use vortex_session::VortexSession;
@@ -79,7 +78,7 @@ fn drive_scheduler(scheduler: &IoScheduler, obj_id: scandal::io::ObjectId, data:
     }
 }
 
-fn read_with_scandal(bytes: &Bytes, filter: Option<&PredicateExpr>) -> Option<RecordBatch> {
+fn read_with_scandal(bytes: &Bytes, filter: Option<&Expression>) -> Option<RecordBatch> {
     let session = VortexSession::empty();
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let len = u64::try_from(bytes.len()).unwrap_or(0);
@@ -105,7 +104,8 @@ fn read_with_scandal(bytes: &Bytes, filter: Option<&PredicateExpr>) -> Option<Re
             }
         }
     };
-    let bp = Arc::new(Blueprint::compile(filter, ColMask::all()));
+    let bound_filter = filter.map(|f| f.clone().bind(plan.dtype()).expect("bind"));
+    let bp = Arc::new(Blueprint::project_all(plan.dtype(), bound_filter));
     let scan = Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::RowOrdered);
     let mut w = scan.worker();
     let mut batches = Vec::new();
@@ -350,12 +350,7 @@ fn differential_flat_encodings_compressions_v1_v2_and_selectivities() {
         let bytes = Bytes::from(out);
 
         for (label, thresh) in thresholds {
-            let filter = PredicateExpr::Compare {
-                op: CompareOp::Gte,
-                mode: CompareMode::TotalOrder,
-                col: FieldId(0),
-                lit: Scalar::from(thresh),
-            };
+            let filter = gt_eq(col("id"), lit(thresh));
             let mask_bools: Vec<bool> = (0..n)
                 .map(|i| i32::try_from(i).unwrap_or(0) >= thresh)
                 .collect();
@@ -366,35 +361,20 @@ fn differential_flat_encodings_compressions_v1_v2_and_selectivities() {
             );
         }
 
-        let extra_filters: Vec<(&str, PredicateExpr, Vec<bool>)> = vec![
+        let extra_filters: Vec<(&str, Expression, Vec<bool>)> = vec![
             (
                 "single_0",
-                PredicateExpr::Compare {
-                    op: CompareOp::Eq,
-                    mode: CompareMode::TotalOrder,
-                    col: FieldId(0),
-                    lit: Scalar::from(0_i32),
-                },
+                eq(col("id"), lit(0_i32)),
                 (0..n).map(|i| i == 0).collect(),
             ),
             (
                 "single_last",
-                PredicateExpr::Compare {
-                    op: CompareOp::Eq,
-                    mode: CompareMode::TotalOrder,
-                    col: FieldId(0),
-                    lit: Scalar::from(i32::try_from(n - 1).unwrap_or(0)),
-                },
+                eq(col("id"), lit(i32::try_from(n - 1).unwrap_or(0))),
                 (0..n).map(|i| i == n - 1).collect(),
             ),
             (
                 "alternating_stripe",
-                PredicateExpr::Compare {
-                    op: CompareOp::Eq,
-                    mode: CompareMode::TotalOrder,
-                    col: FieldId(1),
-                    lit: Scalar::from(1_i32),
-                },
+                eq(col("stripe"), lit(1_i32)),
                 (0..n).map(|i| i % 2 == 1).collect(),
             ),
         ];
@@ -598,45 +578,17 @@ fn differential_nested_dremel_lists_structs_maps_and_fsl() {
     }
     let bytes = Bytes::from(out);
 
-    let cases: Vec<(&str, PredicateExpr, Vec<bool>)> = vec![
-        (
-            "0%",
-            PredicateExpr::Compare {
-                op: CompareOp::Gte,
-                mode: CompareMode::TotalOrder,
-                col: FieldId(0),
-                lit: Scalar::from(i32::MAX),
-            },
-            vec![false; n],
-        ),
-        (
-            "100%",
-            PredicateExpr::Compare {
-                op: CompareOp::Gte,
-                mode: CompareMode::TotalOrder,
-                col: FieldId(0),
-                lit: Scalar::from(0_i32),
-            },
-            vec![true; n],
-        ),
+    let cases: Vec<(&str, Expression, Vec<bool>)> = vec![
+        ("0%", gt_eq(col("id"), lit(i32::MAX)), vec![false; n]),
+        ("100%", gt_eq(col("id"), lit(0_i32)), vec![true; n]),
         (
             "50%",
-            PredicateExpr::Compare {
-                op: CompareOp::Gte,
-                mode: CompareMode::TotalOrder,
-                col: FieldId(0),
-                lit: Scalar::from(128_i32),
-            },
+            gt_eq(col("id"), lit(128_i32)),
             (0..n).map(|i| i >= 128).collect(),
         ),
         (
             "alternating_stripe",
-            PredicateExpr::Compare {
-                op: CompareOp::Eq,
-                mode: CompareMode::TotalOrder,
-                col: FieldId(1),
-                lit: Scalar::from(1_i32),
-            },
+            eq(col("stripe"), lit(1_i32)),
             (0..n).map(|i| i % 2 == 1).collect(),
         ),
     ];

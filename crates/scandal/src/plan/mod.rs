@@ -2,25 +2,34 @@
 
 pub mod combinators;
 pub mod dict;
+pub mod indexed;
 pub mod traits;
-pub mod zoned;
 
 use std::sync::Arc;
 
 use vortex_array::dtype::DType;
 
 pub use combinators::{
-    CastLeaf, ConstantLeaf, ConstantZoneSource, FieldMapping, RemapFieldTable, RowIdLeaf,
+    CastLeaf, ConstantEvidenceSource, ConstantLeaf, FieldMapping, RemapFieldTable, RowIdLeaf,
 };
-
+pub use indexed::IndexedSplit;
 pub use traits::{
     Accumulator, AccumulatorRef, AggRequest, AggregateArgs, AggregateDTypes, AggregateEmptyOptions,
     AggregateFn, AggregateFnId, AggregateFnRef, AggregateFnSatisfaction, AggregateFnVTable,
-    AggregateFnVTableExt, BoundExpression, ColMask, DeleteSource, DynAccumulator, Emit, EvalCx,
-    Field, FieldId, FieldMask, FieldMaskOps, FieldName, FieldPath, FieldPathSet, FieldTable, IoCx,
-    IoRequest, KeySlice, LazyNode, LeafNode, NestedNode, NumericalAggregateOpts, ReadBuffers,
-    RowSet, SeekGranularity, ShareId, SlotId, SortOrder, StatExpr, StatOp, ZoneBounds, ZoneMask,
-    ZoneSource,
+    AggregateFnVTableExt, Arity, ArrayExprExt, Between, BetweenOptions, BooleanOperator,
+    BoundExpression, ChildName, ColMask, CompareOperator, ConjunctSatisfaction, DeleteSource,
+    DynAccumulator, DynamicExprUpdates, DynamicExpression, DynamicExpressionOptions,
+    DynamicExpressionSource, Emit, EvalCx, EvidenceCost, EvidenceSource, ExecutionArgs, Expression,
+    Field, FieldId, FieldMask, FieldMaskOps, FieldName, FieldPath, FieldPathSet, FieldTable,
+    FloatOrder, IndexEvidence, IoCx, IoRequest, KeySlice, Lambda, LazyNode, LeafNode, NestedNode,
+    NumericOperator, NumericalAggregateOpts, ReadBuffers, RowSet, ScalarCompareMode,
+    ScalarEmptyOptions, ScalarFnExecutionResult, ScalarFnExprExt, ScalarFnId, ScalarFnVTable,
+    ScalarFnVTableExt, SeekGranularity, ShareId, SlotId, SortOrder, StrictComparison, ZoneBounds,
+    ZoneMask, and, and_collect, between, bound, case_when, cast, checked_add, col, compare,
+    compare_with_mode, dynamic, dynamic_expression, eq, get_item, gt, gt_eq, ilike, in_list,
+    in_list_of, is_nan, is_not_null, is_null, like, list_contains, list_transform, lit, lt, lt_eq,
+    mask, not, not_eq, not_ilike, not_like, numeric, or, or_collect, pack, root, select,
+    select_exclude, var,
 };
 
 /// Output chunk boundary contract for emitted batches.
@@ -46,9 +55,9 @@ pub enum Plan {
         row_count: u64,
         fields: Arc<dyn FieldTable>,
     },
-    Zoned {
+    Indexed {
         data: Arc<Plan>,
-        zones: Arc<dyn ZoneSource>,
+        evidence: Arc<dyn EvidenceSource>,
     },
     Dict {
         codes: Arc<Plan>,
@@ -71,7 +80,7 @@ impl Plan {
     pub fn row_count(&self) -> u64 {
         match self {
             Self::Concat { row_count, .. } | Self::Struct { row_count, .. } => *row_count,
-            Self::Zoned { data, .. } | Self::Deleted { data, .. } => data.row_count(),
+            Self::Indexed { data, .. } | Self::Deleted { data, .. } => data.row_count(),
             Self::Dict { codes, .. } => codes.row_count(),
             Self::Nested(node) => node.row_count(),
             Self::Lazy(node) => node.row_count(),
@@ -85,7 +94,7 @@ impl Plan {
         match self {
             Self::Concat { dtype, .. } => dtype,
             Self::Struct { fields, .. } => fields.dtype(),
-            Self::Zoned { data, .. } | Self::Deleted { data, .. } => data.dtype(),
+            Self::Indexed { data, .. } | Self::Deleted { data, .. } => data.dtype(),
             Self::Dict { values, .. } => values.dtype(),
             Self::Nested(node) => node.dtype(),
             Self::Lazy(node) => node.dtype(),

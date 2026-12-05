@@ -145,9 +145,13 @@ impl PhysicalOptimizerRule for AggregatePushdownRule {
                         && partial_agg.group_expr().is_empty()
                         && partial_agg.filter_expr().iter().all(Option::is_none)
                         && physical_exprs_equal_aggs(agg_exec.aggr_expr(), partial_agg.aggr_expr())
-                        && let Some(scandal_exec) = extract_direct_scandal(partial_agg.input())
-                        && let Some(lowered) =
-                            try_lower_aggs(partial_agg.aggr_expr(), &scandal_exec)
+                        && let Some((scandal_exec, proj_map)) =
+                            extract_direct_scandal(partial_agg.input())
+                        && let Some(lowered) = try_lower_aggs(
+                            partial_agg.aggr_expr(),
+                            &scandal_exec,
+                            proj_map.as_deref(),
+                        )
                     {
                         let collapsed = ScandalAggExec::new(
                             scandal_exec,
@@ -161,10 +165,13 @@ impl PhysicalOptimizerRule for AggregatePushdownRule {
                     Ok(Transformed::no(node))
                 }
                 AggregateMode::Single | AggregateMode::Partial => {
-                    let Some(scandal_exec) = extract_direct_scandal(agg_exec.input()) else {
+                    let Some((scandal_exec, proj_map)) = extract_direct_scandal(agg_exec.input())
+                    else {
                         return Ok(Transformed::no(node));
                     };
-                    let Some(lowered) = try_lower_aggs(agg_exec.aggr_expr(), &scandal_exec) else {
+                    let Some(lowered) =
+                        try_lower_aggs(agg_exec.aggr_expr(), &scandal_exec, proj_map.as_deref())
+                    else {
                         return Ok(Transformed::no(node));
                     };
                     let out_parts = agg_exec.properties().partitioning.partition_count().max(1);
@@ -466,8 +473,11 @@ fn peel_coop(plan: &Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
     cur
 }
 
-fn extract_direct_scandal(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<ScandalExec>> {
+fn extract_direct_scandal(
+    plan: &Arc<dyn ExecutionPlan>,
+) -> Option<(Arc<ScandalExec>, Option<Vec<usize>>)> {
     let mut cur = Arc::clone(plan);
+    let mut composed_proj: Option<Vec<usize>> = None;
     loop {
         cur = peel_coop(&cur);
         if (cur.as_ref() as &dyn Any).is::<ScandalExec>() {
@@ -480,7 +490,26 @@ fn extract_direct_scandal(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<ScandalEx
             {
                 return None;
             }
-            return Some(scandal);
+            return Some((scandal, composed_proj));
+        }
+        if let Some(proj) = downcast_plan::<ProjectionExec>(&cur) {
+            let mut step_indices = Vec::with_capacity(proj.expr().len());
+            for pe in proj.expr() {
+                let col = (pe.expr.as_ref() as &dyn Any).downcast_ref::<Column>()?;
+                step_indices.push(col.index());
+            }
+            composed_proj = Some(match composed_proj {
+                None => step_indices,
+                Some(outer) => {
+                    let mut next = Vec::with_capacity(outer.len());
+                    for slot in outer {
+                        next.push(*step_indices.get(slot)?);
+                    }
+                    next
+                }
+            });
+            cur = Arc::clone(proj.input());
+            continue;
         }
         if (downcast_plan::<RepartitionExec>(&cur).is_some()
             || downcast_plan::<CoalescePartitionsExec>(&cur).is_some()
@@ -574,9 +603,22 @@ fn physical_exprs_equal_aggs(
     })
 }
 
+fn resolve_agg_table_col(
+    col: &Column,
+    scandal_exec: &ScandalExec,
+    proj_map: Option<&[usize]>,
+) -> Option<usize> {
+    let scan_proj_slot = match proj_map {
+        Some(map) => *map.get(col.index())?,
+        None => col.index(),
+    };
+    scandal_exec.projection().get(scan_proj_slot).copied()
+}
+
 fn try_lower_aggs(
     aggs: &[Arc<AggregateFunctionExpr>],
     scandal_exec: &ScandalExec,
+    proj_map: Option<&[usize]>,
 ) -> Option<Vec<ScandalAggExpr>> {
     let mut out = Vec::with_capacity(aggs.len());
     for agg in aggs {
@@ -606,7 +648,7 @@ fn try_lower_aggs(
                 continue;
             }
             let col = (exprs[0].as_ref() as &dyn Any).downcast_ref::<Column>()?;
-            let &tbl_idx = scandal_exec.projection().get(col.index())?;
+            let tbl_idx = resolve_agg_table_col(col, scandal_exec, proj_map)?;
             let col_dt = scandal_exec
                 .table_schema()
                 .fields()
@@ -623,7 +665,7 @@ fn try_lower_aggs(
                 return None;
             }
             let col = (exprs[0].as_ref() as &dyn Any).downcast_ref::<Column>()?;
-            let &tbl_idx = scandal_exec.projection().get(col.index())?;
+            let tbl_idx = resolve_agg_table_col(col, scandal_exec, proj_map)?;
             if fn_name.eq_ignore_ascii_case("min") {
                 out.push(ScandalAggExpr::Min {
                     col: FieldId(tbl_idx),
@@ -645,7 +687,7 @@ fn try_lower_aggs(
                 return None;
             }
             let col = (exprs[0].as_ref() as &dyn Any).downcast_ref::<Column>()?;
-            let &tbl_idx = scandal_exec.projection().get(col.index())?;
+            let tbl_idx = resolve_agg_table_col(col, scandal_exec, proj_map)?;
             let src_dt = scandal_exec
                 .table_schema()
                 .fields()

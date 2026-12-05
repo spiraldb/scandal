@@ -62,10 +62,9 @@ impl IoPumpMetrics {
     /// Mean wake-to-dispatch scheduling lag in microseconds (`0` if `pump_wakes == 0`).
     #[must_use]
     pub const fn mean_wake_lag_us(&self) -> u64 {
-        if self.pump_wakes == 0 {
-            0
-        } else {
-            (self.wake_to_dispatch_ns_sum / self.pump_wakes) / 1_000
+        match self.wake_to_dispatch_ns_sum.checked_div(self.pump_wakes) {
+            Some(ns) => ns / 1_000,
+            None => 0,
         }
     }
 

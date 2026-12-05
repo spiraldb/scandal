@@ -19,7 +19,7 @@ use super::state::CombineMode;
 const COMBINED_TAG: u64 = 1u64 << 63;
 
 #[inline]
-#[expect(clippy::cast_possible_truncation)]
+#[allow(clippy::cast_possible_truncation)]
 fn rebase_binary_view(view: BinaryView, buf_offset: u32) -> BinaryView {
     let raw = view.as_u128();
     if (raw as u32) <= 12 || buf_offset == 0 {
@@ -132,7 +132,7 @@ impl MergeRecipePlan {
     }
 
     #[inline]
-    #[expect(clippy::cast_possible_truncation)]
+    #[allow(clippy::cast_possible_truncation)]
     fn combined_slice(&self, op: u64) -> &[(u32, u32)] {
         let off = ((op >> 32) & 0x7FFF_FFFF) as usize;
         let arity = (op & 0xFFFF_FFFF) as usize;
@@ -196,7 +196,7 @@ impl MergeBatchAssembler {
     }
 }
 
-#[expect(clippy::cast_possible_truncation)]
+#[allow(clippy::cast_possible_truncation)]
 fn assemble_struct_validity(
     stream_struct_valid: &[Option<BoolArray>],
     struct_nullable: bool,
@@ -469,7 +469,7 @@ where
     Ok((PrimitiveArray::new(buf.freeze(), validity), mask))
 }
 
-#[expect(clippy::cast_possible_truncation)]
+#[allow(clippy::cast_possible_truncation)]
 fn assemble_prim<T>(
     per_stream_chunks: &[&[ArrayRef]],
     plan: &MergeRecipePlan,
@@ -741,7 +741,7 @@ fn flatten_bool_chunks(
     Ok((vals.freeze(), mask))
 }
 
-#[expect(clippy::cast_possible_truncation)]
+#[allow(clippy::cast_possible_truncation)]
 fn assemble_bool(
     per_stream_chunks: &[&[ArrayRef]],
     plan: &MergeRecipePlan,
@@ -890,7 +890,7 @@ impl StreamViews {
 /// Single-pass `VarBinViewArray` assembly: shares all $K$ streams' & chunks' `BufferHandle`s in ONE
 /// buffer table, pre-rebases multi-chunk stream views via `u128` add (`residual_offset == 0`), and
 /// gathers with uninitialized `with_capacity_aligned` (eliminating `10.75 MB` of page-zeroing!).
-#[expect(clippy::cast_possible_truncation)]
+#[allow(clippy::cast_possible_truncation)]
 fn assemble_varbin(
     dtype: &DType,
     per_stream_chunks: &[&[ArrayRef]],

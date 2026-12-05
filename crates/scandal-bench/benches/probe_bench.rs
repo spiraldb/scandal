@@ -40,7 +40,7 @@ use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal::budget::S3FifoCache;
-use scandal::compile::{Blueprint, PredicateExpr};
+use scandal::compile::Blueprint;
 use scandal::host::{HostIoDriver, LocalFileDriver, ObjectStoreDriver};
 use scandal::io::{
     CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, ReadBatchStep,
@@ -763,7 +763,7 @@ async fn bench_full_scan_single_pass(
         p
     };
 
-    let bp = Arc::new(Blueprint::compile(None, proj_mask));
+    let bp = Arc::new(Blueprint::compile(plan.dtype(), None, proj_mask)?);
     let scan = Arc::new(
         Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::Unordered)
             .with_session(session.clone()),
@@ -1445,12 +1445,6 @@ async fn bench_sorted_probe_mode(
     let proj_mask = ColMask::from_indices(vec![FieldId(1), FieldId(2)]);
     let order = SortOrder::ascending_sql();
 
-    let key_marker = PredicateExpr::Or(
-        Box::new(PredicateExpr::IsNull(FieldId(0))),
-        Box::new(PredicateExpr::IsNotNull(FieldId(0))),
-    );
-    let pq_meta_conjuncts = Blueprint::compile(Some(&key_marker), proj_mask.clone()).conjuncts;
-
     let mut samples: Vec<SortedModeResult> = Vec::with_capacity(iters);
 
     for iter in 0..=iters {
@@ -1547,9 +1541,10 @@ async fn bench_sorted_probe_mode(
                 async {
                     let mut io_cx = IoCx::new(&scheduler, &mut io_sess, Some(&scope));
                     let (meta, schema_map, surviving_rgs) = loader
-                        .load_pruned_with_options(
+                        .load_pruned_with_extra_cols(
                             &proj_mask,
-                            &pq_meta_conjuncts,
+                            &[],
+                            &[FieldId(0)],
                             true,
                             session,
                             &mut io_cx,

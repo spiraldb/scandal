@@ -18,7 +18,7 @@ mod tests {
     use vortex_array::dtype::{DType, Nullability, PType};
 
     use scandal::io::{IoLimits, IoScheduler};
-    use scandal::plan::{ColMask, DeleteSource, IoCx, LazyNode, Plan, RowSet};
+    use scandal::plan::{DeleteSource, IoCx, LazyNode, Plan, RowSet};
 
     use super::{
         DataFileEntry, IcebergSnapshotNode, ManifestContent, PosDeleteSource, PuffinDv,
@@ -182,7 +182,7 @@ mod tests {
         })));
         let deletes = Arc::new(PosDeleteSource::preloaded(RowSet::from_indices(vec![1, 3])));
         let deleted_plan = Arc::new(Plan::Deleted { data, deletes });
-        let bp = Arc::new(Blueprint::compile(None, ColMask::all()));
+        let bp = Arc::new(Blueprint::project_all(&dtype, None));
         let scan = Scan::open(deleted_plan, bp, OrderMode::RowOrdered);
         let mut w = scan.worker();
         let mut now_ns = 1_000_u64;

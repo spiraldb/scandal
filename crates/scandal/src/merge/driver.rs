@@ -7,6 +7,8 @@
 //!   and in Stage 2 (`FetchingPayloads`) fetches & decodes payload leaf chunks **strictly for
 //!   winning rows** (skipping payload I/O completely on runs/chunks whose keys were 100% superseded!).
 
+#![allow(clippy::type_complexity)]
+
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
@@ -465,7 +467,7 @@ impl<K: MergeKey> Merge<K> {
         let mut builder = ReadBatchBuilder::with_capacity(reqs.len());
         let mut targets = Vec::with_capacity(reqs.len());
         for req in reqs {
-            builder.add_fetch(req.target.clone());
+            builder.add_fetch(req.target);
             targets.push(req.target);
         }
         let batch = self.io_session.submit_batch(builder, Priority::Demand);
@@ -611,7 +613,7 @@ impl<K: MergeKey> Merge<K> {
         let mut builder = ReadBatchBuilder::with_capacity(payload_reqs.len());
         let mut targets = Vec::with_capacity(payload_reqs.len());
         for req in payload_reqs {
-            builder.add_fetch(req.target.clone());
+            builder.add_fetch(req.target);
             targets.push(req.target);
         }
         let batch = self.io_session.submit_batch(builder, Priority::Demand);

@@ -43,13 +43,13 @@ use vortex_layout::session::LayoutSession;
 use vortex_session::VortexSession;
 
 use scandal::budget::SegmentBudget;
-use scandal::compile::{Blueprint, CompareMode, CompareOp, PredicateExpr};
+use scandal::compile::Blueprint;
 use scandal::host::{
     DynamicFilter, HostIoDriver, IoPumpMode, LocalFileDriver, MemoryObjectDriver,
     ObjectStoreDriver, PartitionStream, RecordBatchStream, SharedIoPump, SyncPullScanner,
 };
 use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
-use scandal::plan::{ColMask, FieldId, Plan};
+use scandal::plan::{ColMask, FieldId, Plan, and, col, gt_eq, lit, lt};
 use scandal::scan::{OrderMode, Scan};
 use scandal_parquet::ParquetPlanBuilder;
 use scandal_vortex::{VortexDynamicZones, VortexPlanBuilder};
@@ -243,9 +243,10 @@ fn mid_scan_dynamic_filter_prunes_vortex_and_parquet_zones_with_zero_extra_leaf_
         let vx_footer = decode_vortex_footer(&session, &vx_bytes)?;
 
         let bp = Arc::new(Blueprint::compile(
+            vx_footer.layout().dtype(),
             None,
             ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
-        ));
+        )?);
 
         // --- Baseline full scan GET counts (without DynamicFilter) ---
         let full_vx_gets = {
@@ -477,9 +478,10 @@ fn limit_100_early_cancel_stops_cleanly_with_bounded_io_and_zero_leaked_budget_p
         let open_gets = drv.object_gets(obj);
 
         let bp = Arc::new(Blueprint::compile(
+            plan.dtype(),
             None,
             ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
-        ));
+        )?);
 
         // 1. Engine-enforced `LIMIT 100` (`with_row_limit(100)`) via `SyncPullScanner`:
         let scan_lim = Arc::new(
@@ -591,24 +593,14 @@ fn heterogeneous_vortex_plus_parquet_concat_streams_identical_arrow_batches() ->
         let vx_footer = decode_vortex_footer(&session, &vx_bytes)?;
 
         // Filter `150 <= id < 1050` spanning BOTH Vortex (`150..600`) AND Parquet (`600..1050`)!
-        let filter = PredicateExpr::And(vec![
-            PredicateExpr::Compare {
-                op: CompareOp::Gte,
-                mode: CompareMode::TotalOrder,
-                col: FieldId(0),
-                lit: vortex_array::scalar::Scalar::from(150_i64),
-            },
-            PredicateExpr::Compare {
-                op: CompareOp::Lt,
-                mode: CompareMode::TotalOrder,
-                col: FieldId(0),
-                lit: vortex_array::scalar::Scalar::from(1050_i64),
-            },
-        ]);
+        let tbl_dt = vx_footer.layout().dtype();
+        let filter =
+            and(gt_eq(col("id"), lit(150_i64)), lt(col("id"), lit(1050_i64))).bind(tbl_dt)?;
         let bp = Arc::new(Blueprint::compile(
-            Some(&filter),
+            tbl_dt,
+            Some(filter),
             ColMask::from_indices(vec![FieldId(0), FieldId(1), FieldId(2)]),
-        ));
+        )?);
 
         // --- Path A: Async `RecordBatchStream` backed by `ObjectStoreDriver` (`InMemory` ObjectStore) ---
         let mem_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -825,7 +817,7 @@ fn heterogeneous_vortex_plus_parquet_concat_streams_identical_arrow_batches() ->
 fn dynamic_filter_constant_zone_hash_eq_nan_monotonic_bloom_and_single_leaf() -> VortexResult<()> {
     let session = make_vortex_session();
 
-    // 1. `Hash`/`Eq` law across `I64`, `U64`, and `F64`-normalized `ZoneSource::eval_aggregate` bounds:
+    // 1. `Hash`/`Eq` law across `I64`, `U64`, and `F64`-normalized `EvidenceSource::eval_aggregate` bounds:
     let pairs = [
         (
             scandal::host::DynamicValue::I64(310),
@@ -873,9 +865,10 @@ fn dynamic_filter_constant_zone_hash_eq_nan_monotonic_bloom_and_single_leaf() ->
         drv.insert(obj, const_pq.clone());
         let plan = open_parquet_plan_sync(&session, &sched, &drv, obj, const_pq.len() as u64)?;
         let bp = Arc::new(Blueprint::compile(
+            plan.dtype(),
             None,
             ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
-        ));
+        )?);
         let df = Arc::new(DynamicFilter::new());
         // Verify `f64::NAN` bounds are safely ignored without poisoning `min`/`max`:
         assert_eq!(df.publish_bounds(FieldId(0), f64::NAN, f64::NAN), 0);
@@ -944,7 +937,7 @@ fn dynamic_filter_constant_zone_hash_eq_nan_monotonic_bloom_and_single_leaf() ->
     let leaf_plan = Arc::new(Plan::Leaf(Arc::new(MemPrimLeaf(
         PrimitiveArray::from_iter([10_i64, 25, 40, 55, 70]).into_array(),
     ))));
-    let leaf_bp = Arc::new(Blueprint::compile(None, ColMask::all()));
+    let leaf_bp = Arc::new(Blueprint::project_all(leaf_plan.dtype(), None));
     let leaf_df = Arc::new(DynamicFilter::new());
     leaf_df.publish_bounds(FieldId(0), 20_i64, 55_i64);
     let leaf_scan = Arc::new(
@@ -1025,9 +1018,10 @@ fn multi_partition_shared_io_pump_modes_and_sibling_early_drop_isolation() -> Vo
             )?;
 
             let bp = Arc::new(Blueprint::compile(
+                vx_footer.layout().dtype(),
                 None,
                 ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
-            ));
+            )?);
             let scan = Arc::new(Scan::open_with_scheduler(
                 zoned_vx,
                 bp,
@@ -1130,9 +1124,10 @@ fn multi_partition_shared_io_pump_modes_and_sibling_early_drop_isolation() -> Vo
         mem_drv.insert(pq_obj, pq_bytes.clone());
         let pq_plan = open_parquet_plan_sync(&session, &sched, &mem_drv, pq_obj, file_len)?;
         let bp = Arc::new(Blueprint::compile(
+            vx_footer.layout().dtype(),
             None,
             ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
-        ));
+        )?);
         let scan = Arc::new(Scan::open_with_scheduler(
             pq_plan,
             bp,
@@ -1203,9 +1198,10 @@ fn multi_partition_shared_io_pump_modes_and_sibling_early_drop_isolation() -> Vo
                 &[FieldId(0)],
             )?;
             let bp = Arc::new(Blueprint::compile(
+                vx_footer.layout().dtype(),
                 None,
                 ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
-            ));
+            )?);
 
             // Share ONE `SharedIoPump` across two completely staggered scans (`active_partitions`
             // drops `1 -> 0` after `p0` finishes, then `p1` starts fresh `0 -> 1 -> 0`!):

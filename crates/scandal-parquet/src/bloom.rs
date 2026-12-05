@@ -15,12 +15,17 @@ use parquet::bloom_filter::{Sbbf, SbbfPushDecoder};
 use parquet::file::metadata::ParquetMetaData;
 use parquet::schema::types::ColumnDescriptor;
 use rustc_hash::FxHashMap;
+use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::{DecimalValue, PValue, Scalar};
+use vortex_array::scalar_fn::builtin::boolean::Boolean;
+use vortex_array::scalar_fn::builtin::compare::Compare;
+use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_error::VortexResult;
+use vortex_functions::list_contains::ListContains;
 
-use scandal::compile::{CompareMode, CompareOp, CompiledConjunct, PredicateExpr};
+use scandal::compile::CompiledConjunct;
 use scandal::io::{ObjectId, Priority};
-use scandal::plan::{FieldId, IoCx};
+use scandal::plan::{BooleanOperator, CompareOperator, FieldId, FieldMaskOps, FloatOrder, IoCx};
 
 use super::metadata::{ParquetRangeSlicer, ParquetSchemaMap, pq_err};
 
@@ -129,7 +134,7 @@ impl ParquetBloomStore {
     pub async fn falsifies_row_group(
         &self,
         row_group_idx: usize,
-        pred: &PredicateExpr,
+        pred: &BoundExpression,
         schema_map: &ParquetSchemaMap,
         io: &mut IoCx<'_>,
     ) -> VortexResult<bool> {
@@ -163,7 +168,7 @@ impl ParquetBloomStore {
                 &sbbf,
                 col_descr.as_ref(),
                 &eq_clause.literals,
-                eq_clause.mode,
+                eq_clause.float_order,
             ) {
                 return Ok(true);
             }
@@ -176,7 +181,7 @@ impl ParquetBloomStore {
         sbbf: &Sbbf,
         col_descr: &ColumnDescriptor,
         literals: &[Scalar],
-        mode: CompareMode,
+        float_order: FloatOrder,
     ) -> bool {
         if literals.is_empty() {
             return false;
@@ -185,7 +190,7 @@ impl ParquetBloomStore {
             if lit.is_null() {
                 return false;
             }
-            let Some(might_contain) = Self::probe_scalar(sbbf, col_descr, lit, mode) else {
+            let Some(might_contain) = Self::probe_scalar(sbbf, col_descr, lit, float_order) else {
                 return false;
             };
             if might_contain {
@@ -197,12 +202,12 @@ impl ParquetBloomStore {
 
     /// Probes `sbbf` directly for `scalar` using Parquet physical bit representations (zero Arrow arrays!):
     /// - Reinterprets unsigned `U8`/`U16`/`U32` into physical `i32` bits and `U64` into physical `i64` bits (`#151`)!
-    /// - Rejects `NaN` (`None`) and checks both `+0.0` and `-0.0` under IEEE-754 `CompareMode::Float` (`R6`)!
+    /// - Rejects `NaN` (`None`) and checks both `+0.0` and `-0.0` under IEEE-754 `FloatOrder::Ieee754` (`R6`)!
     fn probe_scalar(
         sbbf: &Sbbf,
         col_descr: &ColumnDescriptor,
         scalar: &Scalar,
-        mode: CompareMode,
+        float_order: FloatOrder,
     ) -> Option<bool> {
         let storage = match scalar.as_extension_opt() {
             Some(ext) => ext.to_storage_scalar(),
@@ -227,8 +232,8 @@ impl ParquetBloomStore {
                 if v.is_nan() {
                     return None;
                 }
-                if mode == CompareMode::Float && v == 0.0 {
-                    // xxHash64 hashes `+0.0` and `-0.0` differently; check both under IEEE-754!
+                if float_order != FloatOrder::TotalOrder && v == 0.0 {
+                    // xxHash64 hashes `+0.0` and `-0.0` differently; check both whenever `-0.0 == +0.0`!
                     Some(sbbf.check(&0.0_f32) || sbbf.check(&(-0.0_f32)))
                 } else {
                     Some(sbbf.check(&v))
@@ -239,7 +244,7 @@ impl ParquetBloomStore {
                 if v.is_nan() {
                     return None;
                 }
-                if mode == CompareMode::Float && v == 0.0 {
+                if float_order != FloatOrder::TotalOrder && v == 0.0 {
                     Some(sbbf.check(&0.0_f64) || sbbf.check(&(-0.0_f64)))
                 } else {
                     Some(sbbf.check(&v))
@@ -395,25 +400,59 @@ impl ParquetBloomStore {
         }
     }
 
-    fn extract_conjunctive_eq_sets(pred: &PredicateExpr, out: &mut Vec<EqClause>) {
-        match pred {
-            PredicateExpr::Compare {
-                op: CompareOp::Eq,
-                mode,
-                col,
-                lit,
-            } => out.push(EqClause {
-                col: *col,
-                mode: *mode,
-                literals: vec![lit.clone()],
-            }),
-            PredicateExpr::And(children) => {
-                for child in children {
-                    Self::extract_conjunctive_eq_sets(child, out);
+    fn extract_single_eq_leaf(expr: &BoundExpression) -> Option<EqClause> {
+        if let Some(cmp) = expr.as_opt::<Compare>()
+            && cmp.operator() == CompareOperator::Eq
+            && expr.children().len() == 2
+        {
+            let float_order = cmp.compare_mode().float_order();
+            for (col_side, lit_side) in [
+                (expr.child(0), expr.child(1)),
+                (expr.child(1), expr.child(0)),
+            ] {
+                if FieldMaskOps::pure_field_path(col_side).is_some_and(|fp| fp.parts().len() <= 1)
+                    && let Some(col) = FieldMaskOps::top_field_id(col_side)
+                    && let Some(lit) = lit_side.as_opt::<Literal>()
+                {
+                    return Some(EqClause {
+                        col,
+                        float_order,
+                        literals: vec![lit.clone()],
+                    });
                 }
             }
-            PredicateExpr::Or(lhs, rhs) => {
-                if let Some(clause) = Self::extract_same_col_or_eq(lhs, rhs) {
+        }
+        if let Some(lc_opts) = expr.as_opt::<ListContains>()
+            && expr.children().len() == 2
+            && let Some(list_lit) = expr.child(0).as_opt::<Literal>()
+            && let Some(list_sc) = list_lit.as_list_opt()
+            && let Some(elems) = list_sc.elements()
+            && !elems.is_empty()
+            && elems.iter().all(|s| !s.is_null())
+            && FieldMaskOps::pure_field_path(expr.child(1)).is_some_and(|fp| fp.parts().len() <= 1)
+            && let Some(col) = FieldMaskOps::top_field_id(expr.child(1))
+        {
+            return Some(EqClause {
+                col,
+                float_order: lc_opts.compare_mode.float_order(),
+                literals: elems,
+            });
+        }
+        None
+    }
+
+    fn extract_conjunctive_eq_sets(pred: &BoundExpression, out: &mut Vec<EqClause>) {
+        if let Some(clause) = Self::extract_single_eq_leaf(pred) {
+            out.push(clause);
+            return;
+        }
+        match pred.as_opt::<Boolean>() {
+            Some(BooleanOperator::And) if pred.children().len() == 2 => {
+                Self::extract_conjunctive_eq_sets(pred.child(0), out);
+                Self::extract_conjunctive_eq_sets(pred.child(1), out);
+            }
+            Some(BooleanOperator::Or) if pred.children().len() == 2 => {
+                if let Some(clause) = Self::extract_same_col_or_eq(pred.child(0), pred.child(1)) {
                     out.push(clause);
                 }
             }
@@ -421,51 +460,109 @@ impl ParquetBloomStore {
         }
     }
 
-    fn extract_same_col_or_eq(lhs: &PredicateExpr, rhs: &PredicateExpr) -> Option<EqClause> {
+    fn extract_same_col_or_eq(lhs: &BoundExpression, rhs: &BoundExpression) -> Option<EqClause> {
         let mut lits = Vec::new();
-        let mut target: Option<(FieldId, CompareMode)> = None;
+        let mut target: Option<(FieldId, FloatOrder)> = None;
         Self::collect_or_leaves(lhs, &mut target, &mut lits)?;
         Self::collect_or_leaves(rhs, &mut target, &mut lits)?;
-        let (col, mode) = target?;
+        let (col, float_order) = target?;
         Some(EqClause {
             col,
-            mode,
+            float_order,
             literals: lits,
         })
     }
 
     fn collect_or_leaves(
-        expr: &PredicateExpr,
-        target: &mut Option<(FieldId, CompareMode)>,
+        expr: &BoundExpression,
+        target: &mut Option<(FieldId, FloatOrder)>,
         lits: &mut Vec<Scalar>,
     ) -> Option<()> {
-        match expr {
-            PredicateExpr::Compare {
-                op: CompareOp::Eq,
-                mode,
-                col,
-                lit,
-            } => {
-                match *target {
-                    None => *target = Some((*col, *mode)),
-                    Some((c, m)) if c == *col && m == *mode => {}
-                    Some(_) => return None,
-                }
-                lits.push(lit.clone());
-                Some(())
+        if let Some(clause) = Self::extract_single_eq_leaf(expr) {
+            match *target {
+                None => *target = Some((clause.col, clause.float_order)),
+                Some((c, fo)) if c == clause.col && fo == clause.float_order => {}
+                Some(_) => return None,
             }
-            PredicateExpr::Or(a, b) => {
-                Self::collect_or_leaves(a, target, lits)?;
-                Self::collect_or_leaves(b, target, lits)
-            }
-            _ => None,
+            lits.extend(clause.literals);
+            return Some(());
         }
+        if expr.as_opt::<Boolean>() == Some(&BooleanOperator::Or) && expr.children().len() == 2 {
+            Self::collect_or_leaves(expr.child(0), target, lits)?;
+            return Self::collect_or_leaves(expr.child(1), target, lits);
+        }
+        None
     }
 }
 
 #[derive(Clone, Debug)]
 struct EqClause {
     col: FieldId,
-    mode: CompareMode,
+    float_order: FloatOrder,
     literals: Vec<Scalar>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use parquet::schema::types::{ColumnPath, Type as SchemaType};
+    use scandal::plan::{ScalarCompareMode, ScalarFnExprExt, col, lit};
+    use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
+    use vortex_functions::list_contains::ListContainsOptions;
+
+    #[test]
+    fn list_contains_signed_zero_respects_compare_mode_float_order() -> VortexResult<()> {
+        let mut sbbf = Sbbf::new_with_ndv_fpp(16, 0.01).expect("sbbf");
+        sbbf.insert(&(-0.0_f64));
+
+        let prim_ty = SchemaType::primitive_type_builder("x", PhysicalType::DOUBLE)
+            .build()
+            .expect("double type");
+        let col_descr = ColumnDescriptor::new(Arc::new(prim_ty), 0, 0, ColumnPath::from("x"));
+
+        let st_dt = DType::Struct(
+            StructFields::new(
+                FieldNames::from(["x"]),
+                vec![DType::Primitive(PType::F64, Nullability::NonNullable)],
+            ),
+            Nullability::NonNullable,
+        );
+        let list_sc = Scalar::list(
+            Arc::new(DType::Primitive(PType::F64, Nullability::NonNullable)),
+            vec![Scalar::from(0.0_f64)],
+            Nullability::NonNullable,
+        );
+
+        for (fo, expect_hit) in [
+            (FloatOrder::Ieee754, true),
+            (FloatOrder::ZerosEqual, true),
+            (FloatOrder::Canonical, true),
+            (FloatOrder::TotalOrder, false),
+        ] {
+            let expr = ListContains
+                .new_expr(
+                    ListContainsOptions {
+                        compare_mode: ScalarCompareMode::new(fo),
+                        sql_null_semantics: true,
+                    },
+                    [lit(list_sc.clone()), col("x")],
+                )
+                .bind(&st_dt)?;
+            let clause =
+                ParquetBloomStore::extract_single_eq_leaf(&expr).expect("ListContains clause");
+            assert_eq!(clause.float_order, fo);
+            let res = ParquetBloomStore::probe_scalar(
+                &sbbf,
+                &col_descr,
+                &clause.literals[0],
+                clause.float_order,
+            );
+            assert_eq!(
+                res,
+                Some(expect_hit),
+                "FloatOrder {fo:?} mismatch on -0.0 vs +0.0"
+            );
+        }
+        Ok(())
+    }
 }

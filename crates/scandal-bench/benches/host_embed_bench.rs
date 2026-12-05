@@ -45,8 +45,8 @@ use scandal::compile::{Blueprint, ZoneStats};
 use scandal::host::{HostIoDriver, ObjectStoreDriver, RecordBatchStream, SyncPullScanner};
 use scandal::io::{PhysicalRead, ReadBatchBuilder, ReadBatchStep, ReadTarget};
 use scandal::plan::{
-    AggRequest, EvalCx, LeafNode, ReadBuffers, SeekGranularity, StatExpr, ZoneBounds, ZoneMask,
-    ZoneSource,
+    AggRequest, AggregateFnRef, BoundExpression, EvalCx, EvidenceSource, FieldMaskOps, FieldPath,
+    LeafNode, ReadBuffers, SeekGranularity, ZoneBounds, ZoneMask,
 };
 use scandal::{
     ByteRead, CoalesceConfig, ColMask, FieldId, IoCx, IoIntent, IoLimits, IoRequest, IoRequestId,
@@ -385,7 +385,6 @@ async fn bench_host_shape_nvme(
     iters: usize,
 ) -> BenchResult<f64> {
     let proj_mask = ColMask::from_indices(cols.iter().copied().map(FieldId).collect());
-    let bp = Arc::new(Blueprint::compile(None, proj_mask.clone()));
     let mut samples = Vec::with_capacity(iters + 2);
     let total_runs = iters + 2;
 
@@ -467,9 +466,10 @@ async fn bench_host_shape_nvme(
             }));
         }
 
+        let bp = Arc::new(Blueprint::compile(plan.dtype(), None, proj_mask.clone())?);
         let scan = Arc::new(Scan::open_with_scheduler(
             plan,
-            Arc::clone(&bp),
+            bp,
             Arc::clone(&scheduler),
             OrderMode::Unordered,
         ));
@@ -603,7 +603,7 @@ struct VortexOrderkeyZoneSource {
     max: Option<Scalar>,
 }
 
-impl ZoneSource for VortexOrderkeyZoneSource {
+impl EvidenceSource for VortexOrderkeyZoneSource {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
             zone_len: self.rows.max(1),
@@ -611,17 +611,32 @@ impl ZoneSource for VortexOrderkeyZoneSource {
         }
     }
 
-    fn eval_stat_expr(
+    fn bind_zone_stat(
         &self,
-        _expr: &StatExpr,
+        input: &BoundExpression,
+        agg: &AggregateFnRef,
+        stat_dtype: &DType,
         _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, vortex::error::VortexResult<ZoneMask>> {
-        let non_empty = self.rows > 0;
-        Box::pin(async move {
-            Ok(ZoneMask {
-                live: vec![non_empty],
-            })
-        })
+    ) -> BoxFuture<'_, vortex::error::VortexResult<Option<ArrayRef>>> {
+        let bounds = self.zone_bounds();
+        let col_dt = input.dtype().clone();
+        let agg = agg.clone();
+        let stat_dt = stat_dtype.clone();
+        let zones =
+            if FieldMaskOps::pure_field_path(input) == Some(FieldPath::from_name("l_orderkey")) {
+                vec![Some(ZoneStats {
+                    min: self.min.clone(),
+                    max: self.max.clone(),
+                    null_count: (self.min.is_some() && self.max.is_some()).then_some(0),
+                    nan_count: None,
+                    is_exact: true,
+                })]
+            } else {
+                vec![None]
+            };
+        Box::pin(
+            async move { ZoneStats::bind_stat_array(&zones, &bounds, &col_dt, &agg, &stat_dt) },
+        )
     }
 
     fn eval_aggregate(
@@ -894,7 +909,6 @@ async fn bench_dynamic_filter_case(
     iters: usize,
 ) -> BenchResult<(f64, u64, u64, u64)> {
     let proj_mask = ColMask::from_indices(vec![FieldId(0), FieldId(1), FieldId(3)]);
-    let bp = Arc::new(Blueprint::compile(None, proj_mask.clone()));
     let mut samples = Vec::with_capacity(iters);
 
     for iter in 0..=iters {
@@ -1004,9 +1018,10 @@ async fn bench_dynamic_filter_case(
             }
         }
 
+        let bp = Arc::new(Blueprint::compile(plan.dtype(), None, proj_mask.clone())?);
         let scan = Arc::new(Scan::open_with_scheduler(
             plan,
-            Arc::clone(&bp),
+            bp,
             Arc::clone(&scheduler),
             OrderMode::Unordered,
         ));
@@ -1160,7 +1175,7 @@ async fn open_vortex_zoned_plan_sans_io(
     };
 
     let base = match raw_plan.as_ref() {
-        Plan::Zoned { data, .. } => data,
+        Plan::Indexed { data, .. } => data,
         _ => &raw_plan,
     };
     if let Plan::Concat {
@@ -1195,9 +1210,9 @@ async fn open_vortex_zoned_plan_sans_io(
             } else {
                 (None, None)
             };
-            zoned_children.push(Arc::new(Plan::Zoned {
+            zoned_children.push(Arc::new(Plan::Indexed {
                 data: Arc::clone(child),
-                zones: Arc::new(VortexOrderkeyZoneSource {
+                evidence: Arc::new(VortexOrderkeyZoneSource {
                     rows: c_len,
                     min,
                     max,
@@ -1289,7 +1304,6 @@ async fn bench_row_limit_case(
     iters: usize,
 ) -> BenchResult<(f64, u64, u64, usize)> {
     let proj_mask = ColMask::from_indices(vec![FieldId(0), FieldId(1), FieldId(3)]);
-    let bp = Arc::new(Blueprint::compile(None, proj_mask.clone()));
     let mut samples = Vec::with_capacity(iters);
 
     for iter in 0..=iters {
@@ -1402,8 +1416,8 @@ async fn bench_row_limit_case(
         } else {
             OrderMode::Unordered
         };
-        let mut scan_raw =
-            Scan::open_with_scheduler(plan, Arc::clone(&bp), Arc::clone(&scheduler), order_mode);
+        let bp = Arc::new(Blueprint::compile(plan.dtype(), None, proj_mask.clone())?);
+        let mut scan_raw = Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), order_mode);
         if let Some(lim) = row_limit {
             scan_raw = scan_raw.with_row_limit(lim);
         }
@@ -1814,7 +1828,7 @@ async fn bench_orc_1rtt_vs_multi_rtt(
         ],
         Nullability::NonNullable,
     );
-    let bp = Arc::new(Blueprint::compile(None, ColMask::all()));
+    let bp = Arc::new(Blueprint::project_all(&orc_dtype, None));
     let mut samples = Vec::with_capacity(iters);
 
     for iter in 0..=iters {
@@ -2060,7 +2074,7 @@ async fn bench_four_format_unified_stream(
         ],
         Nullability::NonNullable,
     );
-    let bp = Arc::new(Blueprint::compile(None, ColMask::all()));
+    let bp = Arc::new(Blueprint::project_all(&orc_dtype, None));
 
     let mut samples = Vec::with_capacity(iters);
     for iter in 0..=iters {
@@ -2453,7 +2467,7 @@ async fn ensure_s7_four_format_files(
 
 fn attach_dv_to_plan(plan: &Arc<Plan>, dv: &RowSet, dtype: &DType) -> Arc<Plan> {
     let base = match plan.as_ref() {
-        Plan::Zoned { data, .. } => data,
+        Plan::Indexed { data, .. } => data,
         _ => plan,
     };
     if let Plan::Concat { children, .. } = base.as_ref() {
@@ -2579,7 +2593,7 @@ fn collect_leaf_requests(
                 collect_inner_leaf(&child, &rows, out);
             }
         }
-        Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => {
+        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
             collect_leaf_requests(data, cols, out)?;
         }
         Plan::Concat { children, .. } => {

@@ -51,12 +51,12 @@ use vortex_layout::layouts::zoned::Zoned;
 use vortex_layout::session::LayoutSession;
 use vortex_session::VortexSession;
 
-use scandal::compile::{Blueprint, CompareMode, CompareOp, PredicateExpr};
+use scandal::compile::Blueprint;
 use scandal::host::{HostIoDriver, LocalFileDriver, MemoryObjectDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::kernel::{MergePolicy, SortOrder};
 use scandal::merge::{CombineMode, Merge};
-use scandal::plan::{ColMask, FieldId, IoCx};
+use scandal::plan::{ColMask, FieldId, IoCx, bound};
 use scandal::scan::{OrderMode, Progress, Scan};
 use scandal_vortex::{
     PassthroughRunSource, VortexMergeExt, VortexMergeRun, VortexPassthroughWriter,
@@ -324,23 +324,25 @@ async fn read_with_scandal_vortex(
         .register_file(oid, path)
         .map_err(|e| vortex_err!("register_file failed: {e}"))?;
 
+    let root_dt = DType::Struct(
+        vortex_array::dtype::StructFields::new(
+            ["key", "seq", "metric", "payload"].into_iter().collect(),
+            vec![
+                DType::Primitive(vortex_array::dtype::PType::I64, Nullability::NonNullable),
+                DType::Primitive(vortex_array::dtype::PType::I64, Nullability::NonNullable),
+                DType::Primitive(vortex_array::dtype::PType::F64, Nullability::NonNullable),
+                DType::Utf8(Nullability::NonNullable),
+            ],
+        ),
+        Nullability::NonNullable,
+    );
     let pred = key_filter.map(|(lo, hi)| {
-        PredicateExpr::And(vec![
-            PredicateExpr::Compare {
-                col: FieldId(0),
-                op: CompareOp::Gte,
-                mode: CompareMode::TotalOrder,
-                lit: lo.into(),
-            },
-            PredicateExpr::Compare {
-                col: FieldId(0),
-                op: CompareOp::Lte,
-                mode: CompareMode::TotalOrder,
-                lit: hi.into(),
-            },
-        ])
+        bound::and(
+            bound::gt_eq(bound::col("key", root_dt.clone()), bound::lit(lo)),
+            bound::lt_eq(bound::col("key", root_dt.clone()), bound::lit(hi)),
+        )
     });
-    let bp = Arc::new(Blueprint::compile(pred.as_ref(), ColMask::all()));
+    let bp = Arc::new(Blueprint::compile(&root_dt, pred, ColMask::all())?);
 
     let scope = scheduler.scope();
     let mut io_sess = scheduler.session(&scope);

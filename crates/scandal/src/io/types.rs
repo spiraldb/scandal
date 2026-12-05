@@ -403,6 +403,7 @@ impl PhysicalReadId {
     /// Extracts the per-shard read sequence number.
     #[inline]
     #[must_use]
+    #[allow(clippy::cast_possible_truncation)]
     pub const fn read_seq(self) -> u32 {
         self.0 as u32
     }

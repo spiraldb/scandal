@@ -1,5 +1,7 @@
 //! Owned hardened sans-IO `IoScheduler` (`DESIGN.md` §4.1–4.2, `PR #12594`, `R4`, `R12`, `R19`, `S2`, `S9`).
 
+#![allow(clippy::type_complexity)]
+
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Arc;
@@ -457,6 +459,14 @@ impl IoScheduler {
         self.in_flight_bytes.0.load(Ordering::Acquire)
     }
 
+    /// Returns `true` iff any `PhysicalRead` is currently in flight or any demand seed is queued.
+    #[inline]
+    #[must_use]
+    pub fn has_pending_io(&self) -> bool {
+        self.in_flight_reads.0.load(Ordering::Acquire) > 0
+            || self.formable_len.0.load(Ordering::Acquire) > 0
+    }
+
     /// Epoch-checked [`Waiter`] notified whenever new formable demand arrives for the I/O driver.
     #[must_use]
     pub fn driver_waiter(&self) -> Waiter {
@@ -511,6 +521,16 @@ impl IoScheduler {
 
         // 2. Process staged submits grouped by consecutive `ObjectId` (1 shard lock per object run!).
         if !session.flushing.is_empty() {
+            let fetch_cnt = session
+                .flushing
+                .iter()
+                .filter(|(r, _)| r.intent.delivers_completion())
+                .count();
+            if fetch_cnt > 0 {
+                session
+                    .flushed_fetches
+                    .fetch_add(fetch_cnt, Ordering::Release);
+            }
             let reg = self.registry.read();
             let mut immediate_hits: SmallVec<
                 [(

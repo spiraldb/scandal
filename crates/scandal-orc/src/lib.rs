@@ -19,12 +19,14 @@ mod tests {
     use vortex_array::dtype::{DType, Nullability, PType};
     use vortex_buffer::ByteBuffer;
 
-    use scandal::compile::{CompareMode, CompareOp, FalsifyExpr, PredicateExpr, ZoneStats};
+    use scandal::compile::{EvidenceEvaluator, ZoneStats};
     use scandal::io::{
         CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, Priority,
         ReadBatchBuilder,
     };
-    use scandal::plan::{FieldId, ZoneBounds, ZoneSource};
+    use scandal::plan::{
+        CompareOperator, EvidenceSource, FloatOrder, IoCx, ScalarCompareMode, ZoneBounds, bound,
+    };
 
     use super::{OrcBlockCache, OrcBlockKey, OrcGroup, OrcRowIndexZoneSource, OrcStripeLayout};
 
@@ -123,12 +125,28 @@ mod tests {
                 row_count: 20_000
             }
         );
-        let falsify = FalsifyExpr::compile(&PredicateExpr::Compare {
-            op: CompareOp::Eq,
-            mode: CompareMode::Float,
-            col: FieldId(0),
-            lit: 0.0_f64.into(),
-        });
-        assert!(falsify.eval(&|_| zs.stats(0)));
+        let f64_dt = DType::Primitive(PType::F64, Nullability::Nullable);
+        let pred = bound::compare_with_mode(
+            CompareOperator::Eq,
+            ScalarCompareMode::new(FloatOrder::Ieee754),
+            bound::root(f64_dt),
+            bound::lit(0.0_f64),
+        );
+        let falsify = EvidenceEvaluator::compile_falsify(&pred).expect("falsify proof");
+        let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
+        let scope = sched.scope();
+        let mut io_sess = sched.session(&scope);
+        let mut io_cx = IoCx::new(&sched, &mut io_sess, Some(&scope));
+        let mut exec_ctx = EvidenceEvaluator::pruning_execution_ctx();
+        let mask = EvidenceEvaluator::eval_proof_now(
+            &falsify,
+            &zs,
+            &zs.zone_bounds(),
+            &mut io_cx,
+            &mut exec_ctx,
+        )
+        .expect("ready")
+        .expect("ok");
+        assert!(mask.value(0) && mask.value(1));
     }
 }

@@ -10,7 +10,7 @@ pub enum MorselState {
     Init { live_rows: RowSet },
     /// Evaluating or fetching `DeleteSource` mask.
     CheckDeletes { live_rows: RowSet },
-    /// Attempting 0-I/O `ZoneSource::eval_aggregate` fast path.
+    /// Attempting 0-I/O `EvidenceSource::eval_aggregate` fast path.
     TryZoneAgg { live_rows: RowSet },
     /// Staging and awaiting `ReadBatch` (`Fetch` + `Announce`) for next conjunct or projection.
     AwaitIo {

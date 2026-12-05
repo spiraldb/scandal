@@ -18,20 +18,18 @@ use vortex_mask::{AllOr, Mask};
 /// - `Bitmap`: dense bitmask over `[base..base + mask.len())`.
 /// - `Roaring`: 64K-block hybrid treemap (e.g., zero-copy Iceberg v3 Puffin DVs).
 /// - `Indices`: sorted, strictly increasing `u64` point ordinals.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub enum RowSet {
+    #[default]
     Empty,
     Range(Range<u64>),
     Runs(Arc<[Range<u64>]>),
-    Bitmap { base: u64, mask: Mask },
+    Bitmap {
+        base: u64,
+        mask: Mask,
+    },
     Roaring(Arc<RoaringTreemap>),
     Indices(Arc<[u64]>),
-}
-
-impl Default for RowSet {
-    fn default() -> Self {
-        Self::Empty
-    }
 }
 
 impl PartialEq for RowSet {
@@ -588,7 +586,7 @@ impl RowSet {
                 AllOr::All => {
                     let len = u64::try_from(mask.len()).unwrap_or(0);
                     if len > 0 {
-                        vec![*base..*base + len]
+                        std::iter::once(*base..*base + len).collect()
                     } else {
                         Vec::new()
                     }

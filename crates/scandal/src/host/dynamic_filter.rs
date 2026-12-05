@@ -6,7 +6,7 @@
 //!
 //! - **Zero contention when unchanged**: Workers inspect a single `Acquire` `AtomicU64` generation
 //!   against their worker-local cached generation (`0` locks, `0` atomic RMWs, `0` `Arc` clones).
-//! - **Zero restart**: Newly claimed `Plan::Zoned` scouts prune whole zones in 0 leaf I/O, and
+//! - **Zero restart**: Newly claimed `Plan::Indexed` scouts prune whole zones in 0 leaf I/O, and
 //!   active morsels tighten chunk filters before fetching payload projection columns.
 
 use std::cmp::Ordering as CmpOrdering;
@@ -128,7 +128,7 @@ impl Hash for DynamicValue {
                     f64::NAN.to_bits().hash(state);
                 } else if v.is_finite() && v.fract() == 0.0 {
                     // Canonicalize integral `f64` values (including `-0.0` & `+0.0` and
-                    // `f64`-normalized `ZoneSource::eval_aggregate` bounds!) into the exact
+                    // `f64`-normalized `EvidenceSource::eval_aggregate` bounds!) into the exact
                     // `0_u8` (`u64`) / `1_u8` (`i64`) domain so `a == b ==> hash(a) == hash(b)`.
                     if *v >= 0.0 && *v < 18_446_744_073_709_551_616.0 {
                         0_u8.hash(state);
@@ -185,7 +185,7 @@ impl DynamicValue {
         matches!(self, Self::F64(v) if v.is_nan())
     }
 
-    /// Converts a Vortex `Scalar` (including `f64`-normalized `ZoneSource::eval_aggregate` summaries)
+    /// Converts a Vortex `Scalar` (including `f64`-normalized `EvidenceSource::eval_aggregate` summaries)
     /// into a `DynamicValue` when non-null and non-NaN.
     #[must_use]
     pub fn from_scalar(s: &Scalar) -> Option<Self> {
@@ -233,7 +233,7 @@ impl DynamicValue {
     }
 
     /// Exact cross-numeric & string/binary comparison (`-0.0 == +0.0`, `NaN -> None`, exact `i128`
-    /// comparison between `I64`/`U64` and `F64`-normalized `ZoneSource::eval_aggregate` bounds).
+    /// comparison between `I64`/`U64` and `F64`-normalized `EvidenceSource::eval_aggregate` bounds).
     #[must_use]
     pub fn partial_cmp_value(&self, other: &Self) -> Option<CmpOrdering> {
         match (self, other) {
@@ -317,6 +317,7 @@ impl DynamicBloom {
         let mask = num_blocks - 1;
         for h in hashes {
             let b_idx = ((h >> 32) as usize) & mask;
+            #[allow(clippy::cast_possible_truncation)]
             let low = h as u32;
             for (word_i, &salt) in Self::SALTS.iter().enumerate() {
                 let bit = (low.wrapping_mul(salt)) >> 26;
@@ -334,6 +335,7 @@ impl DynamicBloom {
     pub fn might_contain_hash(&self, hash: u64) -> bool {
         let mask = self.blocks.len() - 1;
         let block = &self.blocks[((hash >> 32) as usize) & mask];
+        #[allow(clippy::cast_possible_truncation)]
         let low = hash as u32;
         for (word_i, &salt) in Self::SALTS.iter().enumerate() {
             let bit = (low.wrapping_mul(salt)) >> 26;
@@ -994,4 +996,183 @@ impl DynamicFilter {
         self.generation.store(new_gen, Ordering::Release);
         new_gen
     }
+
+    /// Bridges `col` of this [`DynamicFilter`] into an open Vortex [`vortex_array::expr::BoundExpression`]
+    /// via [`vortex_functions::dynamic_expression::DynamicExpressionSource`] so standard
+    /// `vortex_expr::stats` `falsify`/`satisfy` and `DynamicExprUpdates` track generation updates!
+    pub fn bind_column_expr(
+        self: &Arc<Self>,
+        root_dtype: &DType,
+        col: FieldId,
+    ) -> VortexResult<vortex_array::expr::BoundExpression> {
+        use vortex_expr::{get_item, root};
+        use vortex_functions::expr::dynamic_expression;
+
+        let input_expr = match root_dtype {
+            DType::Struct(sf, _) => {
+                let Some(name) = sf.field_name(col.0) else {
+                    vortex_error::vortex_bail!(
+                        "DynamicFilter::bind_column_expr FieldId({}) out of bounds",
+                        col.0
+                    );
+                };
+                get_item(name.clone(), root())
+            }
+            _ if col.0 == 0 => root(),
+            other => vortex_error::vortex_bail!(
+                "DynamicFilter::bind_column_expr FieldId({}) invalid for non-struct {other}",
+                col.0
+            ),
+        };
+        let source: Arc<dyn vortex_functions::dynamic_expression::DynamicExpressionSource> =
+            Arc::new(HostDynamicExprSource {
+                filter: Arc::clone(self),
+                col,
+            });
+        dynamic_expression(source, [input_expr]).bind(root_dtype)
+    }
+}
+
+/// [`vortex_functions::dynamic_expression::DynamicExpressionSource`] adapter over [`DynamicFilter`].
+#[derive(Clone, Debug)]
+pub struct HostDynamicExprSource {
+    filter: Arc<DynamicFilter>,
+    col: FieldId,
+}
+
+impl HostDynamicExprSource {
+    /// Wraps `filter` for column `col`.
+    #[must_use]
+    pub const fn new(filter: Arc<DynamicFilter>, col: FieldId) -> Self {
+        Self { filter, col }
+    }
+}
+
+impl std::fmt::Display for HostDynamicExprSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "scandal_dynamic_col_{}", self.col.0)
+    }
+}
+
+impl vortex_functions::dynamic_expression::DynamicExpressionSource for HostDynamicExprSource {
+    fn generation(&self) -> u64 {
+        self.filter.generation()
+    }
+
+    fn current(&self, scope: &DType) -> VortexResult<vortex_array::expr::BoundExpression> {
+        use vortex_array::scalar_fn::builtin::operators::{
+            CompareMode as VxCompareMode, CompareOperator, FloatOrder,
+        };
+        use vortex_expr::{and_collect, compare_with_mode, get_item, lit, root};
+        use vortex_functions::dynamic_expression::input_field_name;
+        use vortex_functions::expr::in_list_of_with_mode;
+
+        let snap = self.filter.snapshot();
+        if snap.is_always_false() {
+            return lit(false).bind(scope);
+        }
+        let Some((_, col_filter)) = snap.columns().iter().find(|(cid, _)| *cid == self.col) else {
+            return lit(true).bind(scope);
+        };
+        let sf = scope
+            .as_struct_fields_opt()
+            .ok_or_else(|| vortex_error::vortex_err!("DynamicExpression scope must be Struct"))?;
+        let col_dt = sf
+            .field_by_index(0)
+            .ok_or_else(|| vortex_error::vortex_err!("DynamicExpression scope missing field 0"))?;
+        let mode = if col_dt.is_float() {
+            VxCompareMode::new(FloatOrder::Ieee754)
+        } else {
+            VxCompareMode::TOTAL_ORDER
+        };
+        let input_ref = get_item(input_field_name(0), root());
+        let mut clauses = Vec::new();
+
+        if let Some(ref lo) = col_filter.min
+            && let Some(sc) = dynamic_value_to_scalar(lo, &col_dt)
+        {
+            clauses.push(compare_with_mode(
+                CompareOperator::Gte,
+                mode,
+                input_ref.clone(),
+                lit(sc),
+            ));
+        }
+        if let Some(ref hi) = col_filter.max
+            && let Some(sc) = dynamic_value_to_scalar(hi, &col_dt)
+        {
+            clauses.push(compare_with_mode(
+                CompareOperator::Lte,
+                mode,
+                input_ref.clone(),
+                lit(sc),
+            ));
+        }
+        if let Some(ref set) = col_filter.in_set
+            && col_filter.blooms.is_empty()
+        {
+            let mut elems = Vec::with_capacity(set.len());
+            let mut all_converted = true;
+            for dv in set.iter() {
+                if let Some(sc) = dynamic_value_to_scalar(dv, &col_dt) {
+                    elems.push(sc);
+                } else {
+                    all_converted = false;
+                    break;
+                }
+            }
+            if all_converted {
+                if elems.is_empty() {
+                    return lit(false).bind(scope);
+                }
+                if let Ok(in_expr) = in_list_of_with_mode(input_ref, col_dt, elems, mode) {
+                    clauses.push(in_expr);
+                }
+            }
+        }
+
+        match and_collect(clauses) {
+            Some(combined) => combined.bind(scope),
+            None => lit(true).bind(scope),
+        }
+    }
+}
+
+fn dynamic_value_to_scalar(val: &DynamicValue, target_dtype: &DType) -> Option<Scalar> {
+    let non_null = target_dtype.as_nonnullable();
+    match (val, &non_null) {
+        (DynamicValue::I64(v), DType::Primitive(pt, _)) => match pt {
+            PType::I8 => i8::try_from(*v).ok().map(Scalar::from),
+            PType::I16 => i16::try_from(*v).ok().map(Scalar::from),
+            PType::I32 => i32::try_from(*v).ok().map(Scalar::from),
+            PType::I64 => Some(Scalar::from(*v)),
+            PType::U8 => u8::try_from(*v).ok().map(Scalar::from),
+            PType::U16 => u16::try_from(*v).ok().map(Scalar::from),
+            PType::U32 => u32::try_from(*v).ok().map(Scalar::from),
+            PType::U64 => u64::try_from(*v).ok().map(Scalar::from),
+            _ => None,
+        },
+        (DynamicValue::U64(v), DType::Primitive(pt, _)) => match pt {
+            PType::U8 => u8::try_from(*v).ok().map(Scalar::from),
+            PType::U16 => u16::try_from(*v).ok().map(Scalar::from),
+            PType::U32 => u32::try_from(*v).ok().map(Scalar::from),
+            PType::U64 => Some(Scalar::from(*v)),
+            PType::I64 => i64::try_from(*v).ok().map(Scalar::from),
+            PType::I32 => i32::try_from(*v).ok().map(Scalar::from),
+            _ => None,
+        },
+        (DynamicValue::F64(v), DType::Primitive(pt, _)) => match pt {
+            PType::F32 => {
+                #[allow(clippy::cast_possible_truncation)]
+                let f = *v as f32;
+                Some(Scalar::from(f))
+            }
+            PType::F64 => Some(Scalar::from(*v)),
+            _ => None,
+        },
+        (DynamicValue::Utf8(s), DType::Utf8(_)) => Some(Scalar::from(s.as_ref())),
+        (DynamicValue::Bytes(b), DType::Binary(_)) => Some(Scalar::from(b.as_ref())),
+        _ => None,
+    }
+    .and_then(|s| s.cast(target_dtype).ok())
 }

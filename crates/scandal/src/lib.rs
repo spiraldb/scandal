@@ -40,16 +40,19 @@ pub use morsel::{
     MinMaxAccumulator, MorselRunner, MorselState, SumAccumulator, SumResult,
 };
 pub use plan::dict::DictPushdown;
+pub use plan::indexed::IndexedSplit;
 pub use plan::traits::{
     Accumulator, AccumulatorRef, AggRequest, AggregateArgs, AggregateDTypes, AggregateEmptyOptions,
     AggregateFn, AggregateFnId, AggregateFnRef, AggregateFnSatisfaction, AggregateFnVTable,
-    AggregateFnVTableExt, BoundExpression, ColMask, DeleteSource, DynAccumulator, Emit, EvalCx,
-    Field, FieldId, FieldMask, FieldMaskOps, FieldName, FieldPath, FieldPathSet, FieldTable, IoCx,
-    KeySlice, LazyNode, LeafNode, NestedNode, NumericalAggregateOpts, ReadBuffers, SeekGranularity,
-    ShareId, SlotId, StatExpr, StatOp, ZoneBounds, ZoneMask, ZoneSource,
+    AggregateFnVTableExt, ArrayExprExt, Between, BetweenOptions, BoundExpression, ColMask,
+    ConjunctSatisfaction, DeleteSource, DynAccumulator, DynamicExprUpdates, DynamicExpression,
+    DynamicExpressionOptions, DynamicExpressionSource, Emit, EvalCx, EvidenceCost, EvidenceSource,
+    Expression, Field, FieldId, FieldMask, FieldMaskOps, FieldName, FieldPath, FieldPathSet,
+    FieldTable, IndexEvidence, IoCx, KeySlice, Lambda, LazyNode, LeafNode, NestedNode,
+    NumericalAggregateOpts, ReadBuffers, ScalarFnExprExt, SeekGranularity, ShareId, SlotId,
+    StrictComparison, ZoneBounds, ZoneMask,
 };
-pub use plan::zoned::ZonedSplit;
-pub use plan::{Chunking, Plan};
+pub use plan::{Chunking, ConstantEvidenceSource, Plan};
 #[cfg(feature = "probe")]
 pub use probe::{
     CompositeKey, FileCursor, KeySchema, KeyStream, MatchMode, NodeId, PointProbeProgress,

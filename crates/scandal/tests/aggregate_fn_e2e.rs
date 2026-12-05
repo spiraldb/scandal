@@ -28,16 +28,16 @@ use vortex_expr::{col, get_item, lit, numeric};
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
-use scandal::compile::{Blueprint, CompareMode, CompareOp, PredicateExpr, ZoneStats};
+use scandal::compile::{Blueprint, ZoneStats};
 use scandal::io::{
     ByteRead, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler, ObjectId, ObjectIdentity,
     ObjectSpec, PhysicalRead, Priority, ReadResult, ReadTarget,
 };
 use scandal::plan::{
-    AggRequest, AggregateArgs, AggregateEmptyOptions, AggregateFnId, AggregateFnVTable,
-    AggregateFnVTableExt, ColMask, Emit, EvalCx, FieldId, FieldMask, FieldMaskOps, FieldTable,
-    IoCx, LazyNode, LeafNode, NumericalAggregateOpts, Plan, ReadBuffers, RowSet, StatExpr,
-    ZoneBounds, ZoneMask, ZoneSource,
+    AggRequest, AggregateArgs, AggregateEmptyOptions, AggregateFnId, AggregateFnRef,
+    AggregateFnVTable, AggregateFnVTableExt, BoundExpression, Emit, EvalCx, EvidenceSource,
+    FieldId, FieldMask, FieldMaskOps, FieldTable, IoCx, LazyNode, LeafNode, NumericalAggregateOpts,
+    Plan, ReadBuffers, RowSet, ZoneBounds, ZoneMask, bound,
 };
 use scandal::scan::{OrderMode, Progress, Scan, ScanAggState};
 
@@ -201,29 +201,35 @@ struct MockZoneSource {
     per_zone: Vec<Vec<(FieldId, ZoneColEntry)>>,
 }
 
-impl ZoneSource for MockZoneSource {
+impl EvidenceSource for MockZoneSource {
     fn zone_bounds(&self) -> ZoneBounds {
         self.bounds.clone()
     }
 
-    fn zone_stats(&self, zone_idx: usize, col: FieldId) -> Option<std::borrow::Cow<'_, ZoneStats>> {
-        self.per_zone
-            .get(zone_idx)?
-            .iter()
-            .find_map(|(cid, e)| (*cid == col).then_some(std::borrow::Cow::Borrowed(&e.stats)))
-    }
-
-    fn eval_stat_expr(
+    fn bind_zone_stat(
         &self,
-        _expr: &StatExpr,
+        input: &BoundExpression,
+        agg: &AggregateFnRef,
+        stat_dtype: &DType,
         _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<ZoneMask>> {
-        let n = self.bounds.len();
-        Box::pin(async move {
-            Ok(ZoneMask {
-                live: vec![true; n],
+    ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
+        if !FieldMaskOps::pure_field_path(input).is_some_and(|fp| fp.parts().len() <= 1) {
+            return Box::pin(async { Ok(None) });
+        }
+        let Some(col) = FieldMaskOps::top_field_id(input) else {
+            return Box::pin(async { Ok(None) });
+        };
+        let nzones = self.bounds.len();
+        let zones: Vec<Option<ZoneStats>> = (0..nzones)
+            .map(|z| {
+                self.per_zone
+                    .get(z)?
+                    .iter()
+                    .find_map(|(cid, e)| (*cid == col).then(|| e.stats.clone()))
             })
-        })
+            .collect();
+        let res = ZoneStats::bind_stat_array(&zones, &self.bounds, input.dtype(), agg, stat_dtype);
+        Box::pin(async move { res })
     }
 
     fn eval_aggregate(
@@ -815,9 +821,9 @@ fn zero_io_zone_and_lazy_folding_across_builtin_aggregates_and_overflow_err() ->
             ],
         ],
     });
-    let zoned_plan = Arc::new(Plan::Zoned {
+    let zoned_plan = Arc::new(Plan::Indexed {
         data: zoned_data,
-        zones,
+        evidence: zones,
     });
 
     // `LazyNode` whose `summarize` folds directly when unfiltered!
@@ -878,13 +884,8 @@ fn zero_io_zone_and_lazy_folding_across_builtin_aggregates_and_overflow_err() ->
     ];
 
     // Part A: `WHERE k >= 4` over `zoned_plan` -> Zone 0 pruned, Zones 1 & 2 100% satisfied -> ZERO I/O!
-    let pred_aligned = PredicateExpr::Compare {
-        op: CompareOp::Gte,
-        mode: CompareMode::TotalOrder,
-        col: FieldId(0),
-        lit: Scalar::from(4_i64),
-    };
-    let bp_proj = Arc::new(Blueprint::compile(Some(&pred_aligned), ColMask::all()));
+    let pred_aligned = bound::gt_eq(bound::col("k", schema_dt.clone()), bound::lit(4_i64));
+    let bp_proj = Arc::new(Blueprint::project_all(&schema_dt, Some(pred_aligned)));
     let scan_aligned = Scan::open_with_scheduler(
         Arc::clone(&zoned_plan),
         bp_proj,
@@ -959,13 +960,8 @@ fn zero_io_zone_and_lazy_folding_across_builtin_aggregates_and_overflow_err() ->
     // - Zone 0 (`0..3`) pruned in 0 I/O
     // - Zone 1 (`4..7`) uncertain -> reads ONLY Zone 1 (`k = 6, 7` -> `val = 20, 30`)
     // - Zone 2 (`8..11`) satisfied -> folds in 0 I/O (`val = None, None, 40, 50`)
-    let pred_boundary = PredicateExpr::Compare {
-        op: CompareOp::Gte,
-        mode: CompareMode::TotalOrder,
-        col: FieldId(0),
-        lit: Scalar::from(6_i64),
-    };
-    let bp_boundary = Arc::new(Blueprint::compile_aggregates(Some(&pred_boundary), aggs));
+    let pred_boundary = bound::gt_eq(bound::col("k", schema_dt.clone()), bound::lit(6_i64));
+    let bp_boundary = Arc::new(Blueprint::compile_aggregates(Some(pred_boundary), aggs));
     let scan_boundary =
         Scan::open_with_scheduler(zoned_plan, bp_boundary, scheduler, OrderMode::Unordered);
     let (boundary_out, boundary_reads) = drive_aggregate_scan(&scan_boundary, 2)?;
@@ -1258,7 +1254,7 @@ fn custom_external_aggregate_fn_vtable_xor_hash_and_sum_of_squares_e2e() -> Vort
         ],
     });
 
-    let zoned_part = Arc::new(Plan::Zoned {
+    let zoned_part = Arc::new(Plan::Indexed {
         data: Arc::new(Plan::Concat {
             row_count: 8,
             dtype: schema_dt.clone(),
@@ -1273,7 +1269,7 @@ fn custom_external_aggregate_fn_vtable_xor_hash_and_sum_of_squares_e2e() -> Vort
                 }),
             ],
         }),
-        zones,
+        evidence: zones,
     });
 
     let (lk, lk_r, _) =

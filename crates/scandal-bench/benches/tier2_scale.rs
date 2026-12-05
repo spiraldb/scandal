@@ -37,9 +37,12 @@ use parquet::arrow::{ArrowWriter, ProjectionMask};
 use parquet::basic::Compression;
 use parquet::file::metadata::PageIndexPolicy;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
-use scandal::compile::{Blueprint, CompareMode, CompareOp, PredicateExpr};
+use scandal::compile::Blueprint;
 use scandal::io::ReadBatchBuilder;
-use scandal::plan::{AggRequest, AggregateFnVTableExt, NumericalAggregateOpts};
+use scandal::plan::{
+    AggRequest, AggregateFnVTableExt, CompareOperator, FloatOrder, NumericalAggregateOpts,
+    ScalarCompareMode, and, col, compare_with_mode, eq, gt_eq, lit, lt,
+};
 use scandal::{
     ByteRead, CoalesceConfig, ColMask, FieldId, IoCx, IoIntent, IoLimits, IoRequest, IoScheduler,
     ObjectIdentity, ObjectSpec, OrderMode, Plan, Priority, Progress, ReadResult, RowSet, Scan,
@@ -1276,71 +1279,118 @@ async fn measure_scandal_parquet_nvme(
     Ok(samples[samples.len() / 2])
 }
 
-fn build_blueprint(cols: &[usize], mode: QueryMode) -> Arc<Blueprint> {
-    let proj_mask = ColMask::from_indices(cols.iter().copied().map(FieldId).collect());
-    if matches!(mode, QueryMode::LineitemZeroIoAgg { .. }) {
-        use vortex_array::aggregate_fn::fns::{max::Max, min::Min};
-        use vortex_array::dtype::PType;
-        let shipdate_dt = DType::Primitive(PType::I32, Nullability::NonNullable);
-        let lineitem_dt = DType::struct_([("l_shipdate", shipdate_dt)], Nullability::NonNullable);
-        let mut aggs = vec![AggRequest::row_count()];
-        if let Ok(r) = AggRequest::top_field(
-            &lineitem_dt,
-            FieldId(0),
-            Min.bind(NumericalAggregateOpts::default()),
-        ) {
-            aggs.push(r);
-        }
-        if let Ok(r) = AggRequest::top_field(
-            &lineitem_dt,
-            FieldId(0),
-            Max.bind(NumericalAggregateOpts::default()),
-        ) {
-            aggs.push(r);
-        }
-        return Arc::new(Blueprint::compile_aggregates(None, aggs));
+fn vector_1536_arrow_schema() -> Arc<Schema> {
+    let item_field = Arc::new(Field::new("item", DataType::Float32, false));
+    Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("tag", DataType::Int32, false),
+        Field::new(
+            "embedding",
+            DataType::FixedSizeList(item_field, 1_536),
+            false,
+        ),
+    ]))
+}
+
+fn variant_shredded_arrow_schema() -> Arc<Schema> {
+    const NUM_SHREDDED: usize = 36;
+    let mut typed_fields = Vec::with_capacity(NUM_SHREDDED);
+    for s in 0..NUM_SHREDDED {
+        let dt = match s % 3 {
+            0 => DataType::Int64,
+            1 => DataType::Float64,
+            _ => DataType::Utf8,
+        };
+        typed_fields.push(Field::new(format!("s_{s:02}"), dt, true));
     }
-    let filter = match mode {
-        QueryMode::Project | QueryMode::LineitemZeroIoAgg { .. } => None,
-        QueryMode::LineitemFilter => Some(PredicateExpr::And(vec![
-            PredicateExpr::Compare {
-                op: CompareOp::Gte,
-                mode: CompareMode::TotalOrder,
-                col: FieldId(0),
-                lit: Scalar::from(10_400_i32),
-            },
-            PredicateExpr::Compare {
-                op: CompareOp::Lt,
-                mode: CompareMode::Float,
-                col: FieldId(1),
-                lit: Scalar::from(0.03_f64),
-            },
-        ])),
-        QueryMode::VectorTagLt { max_tag } => Some(PredicateExpr::Compare {
-            op: CompareOp::Lt,
-            mode: CompareMode::TotalOrder,
-            col: FieldId(1),
-            lit: Scalar::from(max_tag),
-        }),
+    let typed_fields_arc = Fields::from(typed_fields);
+    let variant_fields = Fields::from(vec![
+        Field::new("metadata", DataType::Binary, false),
+        Field::new("value", DataType::Binary, true),
+        Field::new("typed_value", DataType::Struct(typed_fields_arc), true),
+    ]);
+    Arc::new(Schema::new(vec![
+        Field::new("event_ts", DataType::Int64, false),
+        Field::new("tenant_id", DataType::Int32, false),
+        Field::new("variant_payload", DataType::Struct(variant_fields), false),
+    ]))
+}
+
+fn build_pre_open_blueprint(
+    session: &VortexSession,
+    proj_mask: &ColMask,
+    mode: QueryMode,
+) -> BenchResult<Option<Arc<Blueprint>>> {
+    match mode {
+        QueryMode::Project => Ok(None),
+        QueryMode::LineitemZeroIoAgg { .. } => {
+            use vortex_array::aggregate_fn::fns::{max::Max, min::Min};
+            let lineitem_dt = DatasetGen::lineitem_dtype();
+            let mut aggs = vec![AggRequest::row_count()];
+            if let Ok(r) = AggRequest::top_field(
+                &lineitem_dt,
+                FieldId(0),
+                Min.bind(NumericalAggregateOpts::default()),
+            ) {
+                aggs.push(r);
+            }
+            if let Ok(r) = AggRequest::top_field(
+                &lineitem_dt,
+                FieldId(0),
+                Max.bind(NumericalAggregateOpts::default()),
+            ) {
+                aggs.push(r);
+            }
+            Ok(Some(Arc::new(Blueprint::compile_aggregates(None, aggs))))
+        }
+        QueryMode::LineitemFilter => {
+            let dt = DatasetGen::lineitem_dtype();
+            let flt = and(
+                gt_eq(col("l_shipdate"), lit(10_400_i32)),
+                compare_with_mode(
+                    CompareOperator::Lt,
+                    ScalarCompareMode::new(FloatOrder::Ieee754),
+                    col("l_discount"),
+                    lit(0.03_f64),
+                ),
+            )
+            .bind(&dt)?;
+            Ok(Some(Arc::new(Blueprint::compile(
+                &dt,
+                Some(flt),
+                proj_mask.clone(),
+            )?)))
+        }
+        QueryMode::VectorTagLt { max_tag } => {
+            let dt = session
+                .arrow()
+                .from_arrow_schema(vector_1536_arrow_schema().as_ref())?;
+            let flt = lt(col("tag"), lit(max_tag)).bind(&dt)?;
+            Ok(Some(Arc::new(Blueprint::compile(
+                &dt,
+                Some(flt),
+                proj_mask.clone(),
+            )?)))
+        }
         QueryMode::VariantTenantFilter {
             target_tenant,
             min_ts,
-        } => Some(PredicateExpr::And(vec![
-            PredicateExpr::Compare {
-                op: CompareOp::Gte,
-                mode: CompareMode::TotalOrder,
-                col: FieldId(0),
-                lit: Scalar::from(min_ts),
-            },
-            PredicateExpr::Compare {
-                op: CompareOp::Eq,
-                mode: CompareMode::TotalOrder,
-                col: FieldId(1),
-                lit: Scalar::from(target_tenant),
-            },
-        ])),
-    };
-    Arc::new(Blueprint::compile(filter.as_ref(), proj_mask))
+        } => {
+            let dt = session
+                .arrow()
+                .from_arrow_schema(variant_shredded_arrow_schema().as_ref())?;
+            let flt = and(
+                gt_eq(col("event_ts"), lit(min_ts)),
+                eq(col("tenant_id"), lit(target_tenant)),
+            )
+            .bind(&dt)?;
+            Ok(Some(Arc::new(Blueprint::compile(
+                &dt,
+                Some(flt),
+                proj_mask.clone(),
+            )?)))
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1382,7 +1432,8 @@ async fn run_single_scandal_parquet(
         Some(file_len),
     ));
 
-    let blueprint = build_blueprint(cols, mode);
+    let proj_mask = ColMask::from_indices(cols.iter().copied().map(FieldId).collect());
+    let pre_blueprint = build_pre_open_blueprint(session, &proj_mask, mode)?;
 
     #[cfg(unix)]
     let local_fd: Option<(Arc<File>, u64)> = match local_path {
@@ -1415,12 +1466,13 @@ async fn run_single_scandal_parquet(
         if is_local {
             pb = pb.with_tail_prefetch(64 * 1024);
         }
-        let open_fut = pb.open_pruned(
-            file_len,
-            &blueprint.masks.total_cols,
-            &blueprint.conjuncts,
-            &mut io_cx,
-        );
+        let open_cols = pre_blueprint
+            .as_ref()
+            .map_or(&proj_mask, |bp| &bp.masks.total_cols);
+        let open_conjuncts = pre_blueprint
+            .as_ref()
+            .map_or(&[][..], |bp| bp.conjuncts.as_slice());
+        let open_fut = pb.open_pruned(file_len, open_cols, open_conjuncts, &mut io_cx);
         drive_open_future(
             open_fut,
             &scheduler,
@@ -1431,6 +1483,10 @@ async fn run_single_scandal_parquet(
             io_concurrency,
         )
         .await?
+    };
+    let blueprint = match pre_blueprint {
+        Some(bp) => bp,
+        None => Arc::new(Blueprint::compile(plan.dtype(), None, proj_mask)?),
     };
 
     if let QueryMode::LineitemZeroIoAgg { expected_count } = mode {
@@ -2005,7 +2061,8 @@ async fn run_single_scandal_vortex(
         builder = builder.with_initial_read_size(4 << 20);
     }
 
-    let blueprint = build_blueprint(cols, mode);
+    let proj_mask = ColMask::from_indices(cols.iter().copied().map(FieldId).collect());
+    let pre_blueprint = build_pre_open_blueprint(session, &proj_mask, mode)?;
 
     #[cfg(unix)]
     let opened_local_fd: Option<Arc<File>> = match local_fs_path {
@@ -2019,10 +2076,13 @@ async fn run_single_scandal_vortex(
         let scope = scheduler.scope();
         let mut io_sess = scheduler.session(&scope);
         let known_sz = local_fs_path.map(|_| file_size);
+        let open_conjuncts = pre_blueprint
+            .as_ref()
+            .map_or(&[][..], |bp| bp.conjuncts.as_slice());
         let mut open_fut = Box::pin(async {
             let mut io_cx = IoCx::new(&scheduler, &mut io_sess, Some(&scope));
             builder
-                .open_pruned_sans_io(known_sz, &blueprint.conjuncts, &mut io_cx)
+                .open_pruned_sans_io(known_sz, open_conjuncts, &mut io_cx)
                 .await
         });
         let (footer, plan) = loop {
@@ -2058,6 +2118,10 @@ async fn run_single_scandal_vortex(
             }
         };
         (footer.layout().dtype().clone(), plan)
+    };
+    let blueprint = match pre_blueprint {
+        Some(bp) => bp,
+        None => Arc::new(Blueprint::compile(&dtype, None, proj_mask)?),
     };
 
     if let QueryMode::LineitemZeroIoAgg { expected_count } = mode {
@@ -2533,7 +2597,7 @@ where
 fn count_plan_morsels(plan: &Plan) -> usize {
     match plan {
         Plan::Concat { children, .. } => children.iter().map(|c| count_plan_morsels(c)).sum(),
-        Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => count_plan_morsels(data),
+        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => count_plan_morsels(data),
         _ => 1,
     }
 }
@@ -2566,7 +2630,7 @@ fn collect_announce_reads(
                 collect_leaf_reads(&child, &rows, out);
             }
         }
-        Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => {
+        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
             collect_announce_reads(data, cols, out)?;
         }
         Plan::Concat { children, .. } => {

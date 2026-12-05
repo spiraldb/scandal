@@ -651,7 +651,7 @@ impl HttpRangeObjectStore {
         if status_code == 404 {
             return Ok((404, 0, 0..0, Bytes::new()));
         }
-        if (!expect_body && status_code != 200) || (status_code != 200 && status_code != 206) {
+        if !(status_code == 200 || (expect_body && status_code == 206)) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::ConnectionReset,
                 format!("unexpected HTTP status {status_code}"),

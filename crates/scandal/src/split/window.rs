@@ -217,7 +217,7 @@ impl WindowedPlan {
                 all_values_referenced: false,
                 share_id: *share_id,
             }),
-            Plan::Zoned { data, .. } => Self::slice(data, clamped),
+            Plan::Indexed { data, .. } => Self::slice(data, clamped),
             Plan::Deleted { data, deletes } => {
                 let sliced_data = Self::slice(data, clamped.clone());
                 if let Some(mask) = deletes.initial_mask() {
@@ -291,7 +291,7 @@ impl WindowedPlan {
         match plan {
             Plan::Concat { dtype, .. } => dtype.clone(),
             Plan::Struct { fields, .. } => fields.dtype().clone(),
-            Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => Self::dtype(data),
+            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => Self::dtype(data),
             Plan::Dict { codes, values, .. } => {
                 let v_dt = Self::dtype(values);
                 if Self::dtype(codes).is_nullable() {
@@ -322,7 +322,7 @@ impl WindowedPlan {
                 }
             }
             Plan::Dict { codes, .. } => Self::seek_granularity(codes),
-            Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => Self::seek_granularity(data),
+            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => Self::seek_granularity(data),
             Plan::Concat { children, .. } => {
                 for c in children {
                     if Self::seek_granularity(c) == SeekGranularity::RowGroup {
@@ -387,7 +387,7 @@ impl WindowedPlan {
             Plan::Dict { codes, values, .. } => {
                 Self::visit_objects(codes, found) && Self::visit_objects(values, found)
             }
-            Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => {
+            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
                 Self::visit_objects(data, found)
             }
             Plan::Concat { children, .. } => {

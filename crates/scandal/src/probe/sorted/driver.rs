@@ -1,5 +1,7 @@
 //! Sorted key-stream `SortedProbe` (`SemiJoin`) over `Plan` through `IoScheduler` (`R9`, `R10`).
 
+#![allow(clippy::type_complexity)]
+
 use std::collections::VecDeque;
 use std::fmt;
 use std::ops::Range;
@@ -790,7 +792,7 @@ impl<K: ProbeKey> SortedProbe<K> {
     fn merge_key_ordered_wave(&self, batches: Vec<ArrayRef>) -> VortexResult<ArrayRef> {
         let mut exec_ctx = ExecutionCtx::new(crate::scan::worker::WORKER_SESSION.clone());
         let first_dtype = batches[0].dtype().clone();
-        let concatenated = ChunkedArray::try_new(batches, first_dtype.clone())?
+        let concatenated = ChunkedArray::try_new(batches, first_dtype)?
             .into_array()
             .execute::<Canonical>(&mut exec_ctx)?
             .into_array();
@@ -845,7 +847,7 @@ impl<K: ProbeKey> SortedProbe<K> {
                     leaf.dtype()
                 )
             }
-            Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => {
+            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
                 self.probe_chunk_plan(data, keys, bufs)
             }
             Plan::Struct { fields, .. } => {
@@ -917,7 +919,7 @@ impl<K: ProbeKey> SortedProbe<K> {
                 let mut cx = EvalCx::new(&self.canonical_slots, &mut self.col_cache);
                 leaf.decode(rows, bufs, &mut cx)
             }
-            Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => {
+            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
                 self.decode_chunk_plan(data, rows, bufs)
             }
             Plan::Struct { fields, .. } => {
@@ -1001,7 +1003,7 @@ fn collect_plan_reads(
 ) -> VortexResult<()> {
     match plan {
         Plan::Leaf(leaf) => leaf.reads(rows, out),
-        Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => {
+        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
             collect_plan_reads(data, rows, cols, include_struct_validity, out)?;
         }
         Plan::Struct { fields, .. } => {

@@ -7,7 +7,7 @@ use bytes::Bytes;
 use scandal::budget::{DetachPolicy, SegmentBudget};
 use scandal::compile::{
     AggFloatOrder, Blueprint, DictPushdownCompiler, DictPushdownEligibility, IneligibleReason,
-    PredicateExpr, SumEmpty, SumNanPolicy, SumOverflow,
+    SumEmpty, SumNanPolicy, SumOverflow,
 };
 use scandal::io::IoRequest;
 use scandal::morsel::{
@@ -16,6 +16,7 @@ use scandal::morsel::{
 };
 use scandal::plan::{
     Chunking, ColMask, EvalCx, FieldId, FieldTable, LeafNode, Plan, ReadBuffers, RowSet,
+    checked_add, col, eq, gt, lit,
 };
 use scandal::scan::{OrderMode, Progress, Scan};
 use vortex_array::arrays::PrimitiveArray;
@@ -29,10 +30,13 @@ use vortex_mask::Mask;
 
 #[test]
 fn s1_dict_pushdown_fallible_rejection_and_zero_codes_short_circuit() {
-    let fallible = PredicateExpr::Fallible {
-        op: "checked_div",
-        col: FieldId(0),
-    };
+    let dt = DType::struct_(
+        [("a", DType::Primitive(PType::I32, Nullability::Nullable))],
+        Nullability::NonNullable,
+    );
+    let fallible = gt(checked_add(col("a"), lit(1_i32)), lit(10_i32))
+        .bind(&dt)
+        .expect("bind fallible");
     assert_eq!(
         DictPushdownCompiler::check(&fallible),
         DictPushdownEligibility::Ineligible(IneligibleReason::Fallible)
@@ -125,7 +129,7 @@ fn s2_ultra_wide_10k_columns_projects_ok() {
         FieldId(5000),
         FieldId(9999),
     ]);
-    let bp = Arc::new(Blueprint::compile(None, proj));
+    let bp = Arc::new(Blueprint::compile(plan.dtype(), None, proj).expect("compile"));
     let scan = Scan::open(plan, bp, OrderMode::RowOrdered);
     let mut w = scan.worker();
     let mut now_ns = 1_000_u64;
@@ -212,8 +216,6 @@ fn s4_large_list_statpopgen_fanout_drops_offsets_permit() {
 
 #[test]
 fn s5_filtered_fixed_size_list_1536_skips_unmatched_vectors() {
-    use scandal::compile::{CompareMode, CompareOp};
-
     #[derive(Debug)]
     struct FilterLeaf {
         dtype: DType,
@@ -312,16 +314,15 @@ fn s5_filtered_fixed_size_list_1536_skips_unmatched_vectors() {
             }))),
         }),
     });
-    let filter = PredicateExpr::Compare {
-        op: CompareOp::Eq,
-        mode: CompareMode::TotalOrder,
-        col: FieldId(0),
-        lit: Scalar::from(17_i32),
-    };
-    let bp = Arc::new(Blueprint::compile(
-        Some(&filter),
-        ColMask::from_indices(vec![FieldId(1)]),
-    ));
+    let filter = eq(col("f0"), lit(17_i32)).bind(plan.dtype()).expect("bind");
+    let bp = Arc::new(
+        Blueprint::compile(
+            plan.dtype(),
+            Some(filter),
+            ColMask::from_indices(vec![FieldId(1)]),
+        )
+        .expect("compile"),
+    );
     let scan = Scan::open(plan, bp, OrderMode::RowOrdered);
     let mut w = scan.worker();
     let mut now_ns = 1_000_u64;

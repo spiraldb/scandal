@@ -7,7 +7,6 @@ use std::cmp::Ordering as CmpOrdering;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::task::{Context, Poll, Waker};
 
 use arrow_array::{ArrayRef as ArrowArrayRef, RecordBatch};
 use arrow_schema::{DataType, SchemaRef};
@@ -26,26 +25,25 @@ use datafusion::physical_plan::metrics::{
 use datafusion::physical_plan::statistics::StatisticsArgs;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
-use rustc_hash::FxHashMap;
-use scandal::compile::{Blueprint, CompareOp, FalsifyExpr, PredicateExpr, SatisfyExpr, ZoneStats};
+use scandal::compile::{Blueprint, EvidenceEvaluator};
 use scandal::host::{DynamicValue, SharedIoPump};
 use scandal::io::IoScheduler;
 use scandal::plan::{
-    AggRequest, AggregateEmptyOptions, AggregateFnVTableExt, FieldId, IoCx, NumericalAggregateOpts,
-    Plan, ZoneMask,
+    AggRequest, AggregateFnVTableExt, FieldId, IoCx, NumericalAggregateOpts, Plan, ZoneMask,
 };
 use scandal::scan::{OrderMode, Scan, ScanAggState};
 use scandal::split::WindowedPlan;
-use vortex_array::aggregate_fn::fns::{
-    count::Count as VxCount, max::Max, min::Min, nan_count::NanCount, sum_v2::SumV2,
-};
+use vortex_array::VortexSessionExecute;
+use vortex_array::aggregate_fn::fns::{count::Count as VxCount, max::Max, min::Min, sum_v2::SumV2};
 use vortex_array::dtype::DType;
+use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::{PValue, Scalar};
 use vortex_arrow::ArrowSessionExt;
 use vortex_error::VortexError;
 
 use crate::exec::ScandalExec;
-use crate::provider::vortex_to_df_err;
+use crate::expr::PushedPredicate;
+use crate::provider::{drive_with_pump, vortex_to_df_err};
 
 /// Supported pushdown aggregate descriptor lowered onto [`ScandalAggExec`].
 #[derive(Clone, Debug)]
@@ -128,7 +126,7 @@ impl ScandalAggExpr {
 /// Telemetry counters recorded by a [`ScandalAggExec`] execution.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct ScandalAggTelemetry {
-    /// Number of zones answered completely in 0 leaf I/O from `ZoneSource` summaries.
+    /// Number of zones answered completely in 0 leaf I/O from `EvidenceSource` summaries.
     pub zones_folded_zero_io: u64,
     /// Number of uncertain or fallback zones requiring leaf column reads.
     pub zones_scanned_fallback: u64,
@@ -195,21 +193,40 @@ impl SharedAggCounters {
 struct DTypeAggGroup {
     dtype: DType,
     requests: Vec<AggRequest>,
+    combined_filter: Option<BoundExpression>,
+    falsify_proofs: Vec<Option<BoundExpression>>,
+    satisfy_proofs: Vec<Option<BoundExpression>>,
     agg_state: ScanAggState,
     satisfied_fallback_by_slots: Vec<(Vec<usize>, Vec<Arc<Plan>>)>,
     uncertain_plans: Vec<Arc<Plan>>,
 }
 
 impl DTypeAggGroup {
-    fn try_new(dtype: DType, aggs: &[ScandalAggExpr]) -> DFResult<Self> {
+    fn try_new(
+        dtype: DType,
+        aggs: &[ScandalAggExpr],
+        pushed_preds: &[PushedPredicate],
+    ) -> DFResult<Self> {
         let requests: Vec<AggRequest> = aggs
             .iter()
             .map(|a| a.to_agg_request(&dtype))
             .collect::<DFResult<_>>()?;
+        let combined_filter =
+            PushedPredicate::bind_conjunction(pushed_preds, &dtype).map_err(vortex_to_df_err)?;
+        let mut falsify_proofs = Vec::with_capacity(pushed_preds.len());
+        let mut satisfy_proofs = Vec::with_capacity(pushed_preds.len());
+        for pred in pushed_preds {
+            let bound = pred.bind(&dtype).map_err(vortex_to_df_err)?;
+            falsify_proofs.push(EvidenceEvaluator::compile_falsify(&bound));
+            satisfy_proofs.push(EvidenceEvaluator::compile_satisfy(&bound));
+        }
         let agg_state = ScanAggState::try_new(&requests).map_err(map_agg_vortex_err)?;
         Ok(Self {
             dtype,
             requests,
+            combined_filter,
+            falsify_proofs,
+            satisfy_proofs,
             agg_state,
             satisfied_fallback_by_slots: Vec::new(),
             uncertain_plans: Vec::new(),
@@ -294,9 +311,10 @@ impl ScandalAggExec {
     }
 
     async fn evaluate_single_row(&self) -> DFResult<RecordBatch> {
+        let pushed_preds = self.source.pushed_predicates();
         let mut zone_cols = Vec::new();
-        for pred in self.source.pushed_predicates() {
-            collect_predicate_cols(pred, &mut zone_cols);
+        for pred in pushed_preds {
+            zone_cols.extend_from_slice(pred.referenced_cols());
         }
         for agg in &self.aggs {
             if let Some(col) = agg.column() {
@@ -321,20 +339,6 @@ impl ScandalAggExec {
         let mut units = Vec::new();
         flatten_concat_units(&root_plan, &mut units);
 
-        let mut filter_cols = Vec::new();
-        for pred in self.source.pushed_predicates() {
-            collect_predicate_cols(pred, &mut filter_cols);
-        }
-        filter_cols.sort_unstable();
-        filter_cols.dedup();
-
-        let compiled_falsifiers: Vec<FalsifyExpr> = self
-            .source
-            .pushed_predicates()
-            .iter()
-            .map(FalsifyExpr::compile)
-            .collect();
-
         let mut groups: Vec<DTypeAggGroup> = Vec::new();
         let mut folded_zones = 0_u64;
         let mut fallback_zones = 0_u64;
@@ -343,8 +347,7 @@ impl ScandalAggExec {
             let io_scope = scheduler.scope();
             let mut io_sess = scheduler.session(&io_scope);
             let mut io_cx = IoCx::new(&scheduler, &mut io_sess, Some(&io_scope));
-            let waker = Waker::noop();
-            let mut cx = Context::from_waker(waker);
+            let mut prune_ctx = self.source.vortex_session().create_execution_ctx();
 
             for unit in units {
                 if unit.row_count() == 0 {
@@ -352,175 +355,110 @@ impl ScandalAggExec {
                 }
                 let unit_dtype = crate::exec::infer_plan_dtype(&unit)
                     .unwrap_or_else(|_| fallback_schema_dtype.clone());
-                let g_idx = find_or_insert_group(&mut groups, &unit_dtype, &self.aggs)?;
+                let g_idx =
+                    find_or_insert_group(&mut groups, &unit_dtype, &self.aggs, pushed_preds)?;
 
-                let Plan::Zoned {
+                let Plan::Indexed {
                     ref data,
-                    ref zones,
+                    ref evidence,
                 } = *unit
                 else {
                     fallback_zones += 1;
                     groups[g_idx].uncertain_plans.push(unit);
                     continue;
                 };
-                let bounds = zones.zone_bounds();
+                let bounds = evidence.zone_bounds();
                 let nzones = bounds.len();
                 if nzones == 0 {
                     continue;
                 }
-                let live_mask = ZoneMask {
-                    live: vec![true; nzones],
-                };
 
-                // Query sound `ZoneStats` on filter columns when predicates exist.
-                let mut filter_col_stats: FxHashMap<FieldId, Vec<(ZoneStats, u64)>> =
-                    FxHashMap::default();
-                for &fcol in &filter_cols {
-                    let has_direct = zones.zone_stats(0, fcol).is_some();
-                    let mins = if has_direct {
-                        None
-                    } else {
-                        AggRequest::top_field(
-                            &unit_dtype,
-                            fcol,
-                            Min.bind(NumericalAggregateOpts { skip_nans: true }),
-                        )
-                        .ok()
-                        .and_then(|req| {
-                            poll_zone_agg(
-                                zones.as_ref(),
-                                &req,
-                                &live_mask,
-                                nzones,
-                                &mut io_cx,
-                                &mut cx,
-                            )
-                        })
-                    };
-                    let maxs = if has_direct {
-                        None
-                    } else {
-                        AggRequest::top_field(
-                            &unit_dtype,
-                            fcol,
-                            Max.bind(NumericalAggregateOpts { skip_nans: true }),
-                        )
-                        .ok()
-                        .and_then(|req| {
-                            poll_zone_agg(
-                                zones.as_ref(),
-                                &req,
-                                &live_mask,
-                                nzones,
-                                &mut io_cx,
-                                &mut cx,
-                            )
-                        })
-                    };
-                    let cnts = if has_direct {
-                        None
-                    } else {
-                        AggRequest::top_field(
-                            &unit_dtype,
-                            fcol,
-                            VxCount.bind(NumericalAggregateOpts { skip_nans: false }),
-                        )
-                        .ok()
-                        .and_then(|req| {
-                            poll_zone_agg(
-                                zones.as_ref(),
-                                &req,
-                                &live_mask,
-                                nzones,
-                                &mut io_cx,
-                                &mut cx,
-                            )
-                        })
-                    };
-
-                    let is_float_col = match &unit_dtype {
-                        DType::Struct(sf, _) => {
-                            sf.field_by_index(fcol.0).is_some_and(|dt| dt.is_float())
+                // 1. Vectorized falsification across all zones of `unit`.
+                let mut falsified = vec![false; nzones];
+                for fproof in groups[g_idx].falsify_proofs.iter().flatten() {
+                    if let Ok(mask) = drive_with_pump(
+                        EvidenceEvaluator::eval_proof(
+                            fproof,
+                            evidence.as_ref(),
+                            &bounds,
+                            &mut io_cx,
+                            &mut prune_ctx,
+                        ),
+                        &pump,
+                    )
+                    .await
+                    {
+                        for (z, slot) in falsified
+                            .iter_mut()
+                            .enumerate()
+                            .take(nzones.min(mask.len()))
+                        {
+                            if mask.value(z) {
+                                *slot = true;
+                            }
                         }
-                        dt => dt.is_float(),
-                    };
-                    let nans = if has_direct || !is_float_col {
-                        None
-                    } else {
-                        AggRequest::top_field(
-                            &unit_dtype,
-                            fcol,
-                            NanCount.bind(AggregateEmptyOptions),
-                        )
-                        .ok()
-                        .and_then(|req| {
-                            poll_zone_agg(
-                                zones.as_ref(),
-                                &req,
-                                &live_mask,
-                                nzones,
-                                &mut io_cx,
-                                &mut cx,
-                            )
-                        })
-                    };
-
-                    let mut z_vec = Vec::with_capacity(nzones);
-                    for z in 0..nzones {
-                        let z_rows = bounds.range(z).map_or(0, |r| r.end.saturating_sub(r.start));
-                        if let Some(direct_st) = zones.zone_stats(z, fcol) {
-                            z_vec.push((direct_st.into_owned(), z_rows));
-                            continue;
-                        }
-                        let lo = mins
-                            .as_ref()
-                            .and_then(|v| v.get(z))
-                            .and_then(Option::as_ref)
-                            .filter(|s| !s.is_null())
-                            .map(ZoneStats::widen_min_zero);
-                        let hi = maxs
-                            .as_ref()
-                            .and_then(|v| v.get(z))
-                            .and_then(Option::as_ref)
-                            .filter(|s| !s.is_null())
-                            .map(ZoneStats::widen_max_zero);
-                        let null_count = cnts
-                            .as_ref()
-                            .and_then(|v| v.get(z))
-                            .and_then(Option::as_ref)
-                            .and_then(|s| s.as_primitive_opt()?.as_::<u64>())
-                            .filter(|&nn| nn <= z_rows)
-                            .map(|nn| z_rows - nn);
-                        let has_exact_bounds = lo.is_some() && hi.is_some();
-                        let nan_count = if !is_float_col {
-                            Some(0)
-                        } else {
-                            nans.as_ref()
-                                .and_then(|v| v.get(z))
-                                .and_then(Option::as_ref)
-                                .and_then(|s| s.as_primitive_opt()?.as_::<u64>())
-                                .filter(|&nc| nc <= z_rows)
-                        };
-                        z_vec.push((
-                            ZoneStats {
-                                min: lo,
-                                max: hi,
-                                null_count,
-                                nan_count,
-                                is_exact: has_exact_bounds,
-                            },
-                            z_rows,
-                        ));
                     }
-                    filter_col_stats.insert(fcol, z_vec);
                 }
+
+                // 2. Vectorized satisfaction across surviving zones when predicates exist.
+                let mut all_satisfied = vec![true; nzones];
+                if !pushed_preds.is_empty() {
+                    for sproof_opt in &groups[g_idx].satisfy_proofs {
+                        let Some(sproof) = sproof_opt else {
+                            all_satisfied.fill(false);
+                            break;
+                        };
+                        match drive_with_pump(
+                            EvidenceEvaluator::eval_proof(
+                                sproof,
+                                evidence.as_ref(),
+                                &bounds,
+                                &mut io_cx,
+                                &mut prune_ctx,
+                            ),
+                            &pump,
+                        )
+                        .await
+                        {
+                            Ok(mask) => {
+                                for (z, sat_slot) in
+                                    all_satisfied.iter_mut().enumerate().take(nzones)
+                                {
+                                    if z >= mask.len() || !mask.value(z) {
+                                        *sat_slot = false;
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                all_satisfied.fill(false);
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                let live_mask = ZoneMask {
+                    live: (0..nzones)
+                        .map(|z| !falsified[z] && all_satisfied[z])
+                        .collect(),
+                };
+                let has_any_satisfied = live_mask.live.iter().any(|&b| b);
 
                 let mut per_agg_partials: Vec<Option<Vec<Option<Scalar>>>> =
                     Vec::with_capacity(self.aggs.len());
-                for req in &groups[g_idx].requests {
-                    let partials =
-                        poll_zone_agg(zones.as_ref(), req, &live_mask, nzones, &mut io_cx, &mut cx);
-                    per_agg_partials.push(partials);
+                if has_any_satisfied {
+                    for req in &groups[g_idx].requests {
+                        let partials = drive_with_pump(
+                            evidence.eval_aggregate(req, &live_mask, &mut io_cx),
+                            &pump,
+                        )
+                        .await
+                        .ok()
+                        .filter(|v| v.len() == nzones);
+                        per_agg_partials.push(partials);
+                    }
+                } else {
+                    per_agg_partials.resize_with(self.aggs.len(), || None);
                 }
 
                 for z in 0..nzones {
@@ -530,27 +468,17 @@ impl ScandalAggExec {
                     if z_range.start >= z_range.end {
                         continue;
                     }
-                    // Check if ANY predicate falsifies zone `z` (pruned in 0 leaf I/O!).
-                    if self
-                        .source
-                        .pushed_predicates()
-                        .iter()
-                        .zip(&compiled_falsifiers)
-                        .any(|(p, cf)| zone_falsifies_pred(p, cf, z, &filter_col_stats))
-                    {
+                    if falsified[z] {
                         folded_zones += 1;
                         continue;
                     }
-                    let all_satisfied = self
-                        .source
-                        .pushed_predicates()
-                        .iter()
-                        .all(|p| zone_satisfies_pred(p, z, &filter_col_stats));
 
-                    if ScanAggState::can_pushdown(all_satisfied) {
+                    if ScanAggState::can_pushdown(all_satisfied[z]) {
                         let mut missing_slots = Vec::new();
-                        for idx in 0..self.aggs.len() {
-                            let partial_opt = per_agg_partials[idx]
+                        for (idx, partials_slot) in
+                            per_agg_partials.iter().enumerate().take(self.aggs.len())
+                        {
+                            let partial_opt = partials_slot
                                 .as_ref()
                                 .and_then(|v| v.get(z))
                                 .and_then(Option::as_ref);
@@ -577,12 +505,6 @@ impl ScandalAggExec {
                 }
             }
         }
-
-        let combined_filter = match self.source.pushed_predicates().len() {
-            0 => None,
-            1 => self.source.pushed_predicates().first().cloned(),
-            _ => Some(PredicateExpr::And(self.source.pushed_predicates().to_vec())),
-        };
 
         let mut group_outputs: Vec<Vec<Scalar>> = Vec::with_capacity(groups.len());
         for mut group in groups {
@@ -617,7 +539,7 @@ impl ScandalAggExec {
                 && let Some(mut unc_state) = run_aggregate_scan(
                     group.uncertain_plans,
                     &group.dtype,
-                    combined_filter.as_ref(),
+                    group.combined_filter.clone(),
                     group.requests.clone(),
                     &scheduler,
                     &pump,
@@ -804,12 +726,13 @@ fn find_or_insert_group(
     groups: &mut Vec<DTypeAggGroup>,
     dtype: &DType,
     aggs: &[ScandalAggExpr],
+    pushed_preds: &[PushedPredicate],
 ) -> DFResult<usize> {
     if let Some(pos) = groups.iter().position(|g| &g.dtype == dtype) {
         return Ok(pos);
     }
     let idx = groups.len();
-    groups.push(DTypeAggGroup::try_new(dtype.clone(), aggs)?);
+    groups.push(DTypeAggGroup::try_new(dtype.clone(), aggs, pushed_preds)?);
     Ok(idx)
 }
 
@@ -825,7 +748,7 @@ fn map_agg_vortex_err(err: VortexError) -> DataFusionError {
 async fn run_aggregate_scan(
     plans: Vec<Arc<Plan>>,
     dtype: &DType,
-    filter: Option<&PredicateExpr>,
+    filter: Option<BoundExpression>,
     requests: Vec<AggRequest>,
     scheduler: &Arc<IoScheduler>,
     pump: &Arc<SharedIoPump>,
@@ -863,121 +786,6 @@ fn flatten_concat_units(plan: &Arc<Plan>, out: &mut Vec<Arc<Plan>>) {
             }
         }
         _ => out.push(Arc::clone(plan)),
-    }
-}
-
-fn collect_predicate_cols(pred: &PredicateExpr, out: &mut Vec<FieldId>) {
-    match pred {
-        PredicateExpr::Column(c) | PredicateExpr::IsNull(c) | PredicateExpr::IsNotNull(c) => {
-            out.push(*c);
-        }
-        PredicateExpr::Compare { col, .. }
-        | PredicateExpr::Contains { col, .. }
-        | PredicateExpr::StartsWith { col, .. }
-        | PredicateExpr::EndsWith { col, .. }
-        | PredicateExpr::Fallible { col, .. } => out.push(*col),
-        PredicateExpr::ColCmp { lhs, rhs, .. } => {
-            out.push(*lhs);
-            out.push(*rhs);
-        }
-        PredicateExpr::And(children) => {
-            for c in children {
-                collect_predicate_cols(c, out);
-            }
-        }
-        PredicateExpr::Or(a, b) => {
-            collect_predicate_cols(a, out);
-            collect_predicate_cols(b, out);
-        }
-        PredicateExpr::Not(inner) => collect_predicate_cols(inner, out),
-        PredicateExpr::CustomScalar { cols, .. } => out.extend_from_slice(cols),
-        PredicateExpr::CustomPredicate { cols, .. } => out.extend_from_slice(cols),
-        _ => {}
-    }
-}
-
-fn poll_zone_agg(
-    zones: &dyn scandal::plan::ZoneSource,
-    req: &AggRequest,
-    live_mask: &ZoneMask,
-    nzones: usize,
-    io_cx: &mut IoCx<'_>,
-    cx: &mut Context<'_>,
-) -> Option<Vec<Option<Scalar>>> {
-    let mut fut = zones.eval_aggregate(req, live_mask, io_cx);
-    match fut.as_mut().poll(cx) {
-        Poll::Ready(Ok(v)) if v.len() == nzones => Some(v),
-        _ => None,
-    }
-}
-
-const fn negate_compare_op(op: CompareOp) -> CompareOp {
-    match op {
-        CompareOp::Eq => CompareOp::NotEq,
-        CompareOp::NotEq => CompareOp::Eq,
-        CompareOp::Lt => CompareOp::Gte,
-        CompareOp::Lte => CompareOp::Gt,
-        CompareOp::Gt => CompareOp::Lte,
-        CompareOp::Gte => CompareOp::Lt,
-    }
-}
-
-fn zone_falsifies_pred(
-    pred: &PredicateExpr,
-    compiled: &FalsifyExpr,
-    z: usize,
-    stats: &FxHashMap<FieldId, Vec<(ZoneStats, u64)>>,
-) -> bool {
-    if let PredicateExpr::IsNotNull(col) = pred
-        && let Some((st, zone_rows)) = stats.get(col).and_then(|v| v.get(z))
-        && st.null_count == Some(*zone_rows)
-    {
-        return true;
-    }
-    compiled.eval(&|col| stats.get(&col).and_then(|v| v.get(z)).map(|(st, _)| st))
-}
-
-fn zone_satisfies_pred(
-    pred: &PredicateExpr,
-    z: usize,
-    stats: &FxHashMap<FieldId, Vec<(ZoneStats, u64)>>,
-) -> bool {
-    match pred {
-        PredicateExpr::Literal(true) => true,
-        PredicateExpr::And(children) => children.iter().all(|c| zone_satisfies_pred(c, z, stats)),
-        PredicateExpr::Or(a, b) => {
-            zone_satisfies_pred(a, z, stats) || zone_satisfies_pred(b, z, stats)
-        }
-        PredicateExpr::IsNotNull(col) => stats
-            .get(col)
-            .and_then(|v| v.get(z))
-            .is_some_and(|(st, _)| st.null_count == Some(0)),
-        PredicateExpr::IsNull(col) => stats
-            .get(col)
-            .and_then(|v| v.get(z))
-            .is_some_and(|(st, zone_rows)| st.null_count == Some(*zone_rows)),
-        PredicateExpr::Compare { op, mode, col, lit } => {
-            if lit.is_null() {
-                return false;
-            }
-            let Some((st, _)) = stats.get(col).and_then(|v| v.get(z)) else {
-                return false;
-            };
-            // Every row in the zone must be non-null, non-NaN, and backed by exact non-truncated
-            // bounds; under those invariants, `forall x: x op lit` <=> `not exists x: x (~op) lit`!
-            if !st.is_exact || st.null_count != Some(0) || st.nan_count != Some(0) {
-                return false;
-            }
-            let negated = PredicateExpr::Compare {
-                op: negate_compare_op(*op),
-                mode: *mode,
-                col: *col,
-                lit: lit.clone(),
-            };
-            FalsifyExpr::compile(&negated).eval(&|c| (c == *col).then_some(st))
-        }
-        other => SatisfyExpr::compile(other)
-            .eval(&|col| stats.get(&col).and_then(|v| v.get(z)).map(|(st, _)| st)),
     }
 }
 

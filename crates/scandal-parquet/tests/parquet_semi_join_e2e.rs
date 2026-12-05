@@ -149,7 +149,7 @@ fn measure_full_parquet_scan_io(
         )?
     };
 
-    let bp = Arc::new(Blueprint::compile(None, proj));
+    let bp = Arc::new(Blueprint::compile(plan.dtype(), None, proj)?);
     let scan = Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::Unordered);
     let mut worker = scan.worker();
     let mut now_ns = 1_000u64;
