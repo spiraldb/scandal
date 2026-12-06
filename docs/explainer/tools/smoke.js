@@ -43,7 +43,7 @@ const r = Fig.coalesce([{ start: 0, end: MiB }, { start: 1.5 * MiB, end: 2 * MiB
 (r.length === 3 && r[0].members.join() === "0,1" && r[1].members.join() === "2" && r[2].members.join() === "3" ? ok : fail)("coalesce object_store: " + JSON.stringify(r.map((x) => x.members)));
 
 // 5. Pages.
-const pages = process.argv.slice(2).length ? process.argv.slice(2) : ["index.html", "why.html", "plan.html", "execution.html", "io.html", "patterns.html", "evidence.html"];
+const pages = process.argv.slice(2).length ? process.argv.slice(2) : ["index.html", "why.html", "plan.html", "execution.html", "io.html", "patterns.html", "evidence.html", "matrix.html"];
 const labels = D.crateMap.map((c) => c.label);
 for (const p of pages) {
   const file = fs.existsSync(path.resolve(p)) ? path.resolve(p) : path.resolve(dir, p);

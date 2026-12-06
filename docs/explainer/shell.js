@@ -23,7 +23,9 @@
     { id: "patterns", n: 5, href: "patterns.html", short: "Patterns", title: "Probes, merges, deletes and splits",
       promise: "Point-lookup waves, sorted galloping probes, zero-decode passthrough merges, async deletes and balanced splits." },
     { id: "evidence", n: 6, href: "evidence.html", short: "Evidence", title: "Benchmarks, methodology and verification",
-      promise: "Measured S3 and NVMe results across TPC-H, ClickBench, standalone readers and differential verification." }
+      promise: "Measured S3 and NVMe results across TPC-H, ClickBench, standalone readers and differential verification." },
+    { id: "matrix", n: 7, href: "matrix.html", short: "Capabilities", title: "Host engines and format capabilities",
+      promise: "Side-by-side feature and optimization grids across host query engines and storage formats." }
   ];
 
   var BRAND = "Vortex Scan Engine";

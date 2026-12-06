@@ -1,0 +1,562 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>Host engines and format capabilities · The Vortex Scan Engine</title>
+<link rel="icon" href="assets/favicon.svg">
+<link rel="stylesheet" href="styles.css">
+<style>
+.grid-controls { display: flex; flex-wrap: wrap; gap: 0.5rem 1rem; align-items: center; margin-top: 1.5rem; }
+.grid-legend { display: flex; flex-wrap: wrap; gap: 0.5rem 1.25rem; align-items: center; margin-top: 1.25rem; font-size: 0.875rem; color: var(--sp-ink-muted); }
+.grid-legend .lg-item { display: inline-flex; align-items: center; gap: 0.375rem; }
+.st {
+  display: inline-block; font-family: var(--sp-font-mono); font-size: 0.6875rem; line-height: 1.15;
+  padding: 0.15em 0.45em; border-radius: var(--sp-radius); border: 1px solid var(--sp-control-border);
+  vertical-align: 0.05em; white-space: nowrap; margin-right: 0.35rem;
+}
+.st-wired { background: var(--sp-ink); color: var(--sp-inverted-ink); border-color: var(--sp-ink); }
+.st-opt   { background: var(--sp-accent-soft); color: var(--sp-accent-ink); border-color: var(--sp-accent-edge); }
+.st-part  { background: var(--sp-surface-raised); color: var(--sp-ink); }
+.st-plan  { border-style: dashed; color: var(--sp-ink-muted); background: transparent; }
+.st-na    { border-color: transparent; color: var(--sp-ink-faint); padding: 0; margin-right: 0; }
+.grid-tbl td .detail { display: block; font-size: 0.8125rem; line-height: 1.4; color: var(--sp-ink-muted); margin-top: 0.2rem; }
+.grid-tbl tr.is-hidden { display: none; }
+.grid-tbl tr.cat-row td {
+  background: var(--sp-surface-shade); font-family: var(--sp-font-mono); font-size: 0.75rem;
+  text-transform: uppercase; letter-spacing: 0.04em; color: var(--sp-ink); padding: 0.4rem 0.75rem;
+  border-top: 1px solid var(--sp-edge); border-bottom: 1px solid var(--sp-edge);
+}
+.grid-tbl td:first-child { min-width: 14rem; }
+.grid-count { font-family: var(--sp-font-mono); font-size: 0.75rem; color: var(--sp-ink-muted); margin-left: auto; }
+@media (max-width: 599px) {
+  .grid-tbl td:first-child { min-width: 0; }
+  .grid-tbl tr.cat-row td { padding: 0.4rem 0.25rem; }
+}
+</style>
+</head>
+<body data-chapter="matrix">
+<a class="skip-link" href="#main">Skip to content</a>
+<div id="sp-topbar"></div>
+<main id="main" class="page">
+  <header class="chapter-head">
+    <p class="eyebrow">Chapter 7 · Capabilities</p>
+    <h1>Host engines and format capabilities</h1>
+    <p class="lede">Every optimization in <code>vortex-scan</code> sits at a specific seam: inside the sans-IO core, inside a host query engine's optimizer rules, or inside a storage format lowerer. The two matrices below map every implemented, opt-in, partial and planned capability across both sides of the M + N boundary.</p>
+  </header>
+
+  <nav class="toc" aria-label="On this page"></nav>
+
+  <section class="prose">
+    <h2 id="legend">How to read the grids</h2>
+    <p>Each cell records both integration status and the exact mechanism or remaining gap. Host engines support two integration modes: their native multi-file scan path (DataFusion <code>VortexSource</code> / DuckDB <code>read_vortex</code>) and the table-provider path over a single cross-file <code>Plan::Concat</code> (<code>VortexV3DataSource</code> / <code>vortex_table_scan</code>).</p>
+    <div class="grid-legend" role="list" aria-label="Status legend">
+      <span class="lg-item" role="listitem"><span class="st st-wired">Wired</span> Active by default on the V3 path</span>
+      <span class="lg-item" role="listitem"><span class="st st-opt">Opt-in</span> Implemented behind an optimizer rule or feature flag</span>
+      <span class="lg-item" role="listitem"><span class="st st-part">Partial</span> Core primitive ready or subset supported</span>
+      <span class="lg-item" role="listitem"><span class="st st-plan">Planned</span> Designed on roadmap, not yet implemented</span>
+      <span class="lg-item" role="listitem"><span class="st st-na">—</span> Not applicable to this host or format</span>
+    </div>
+  </section>
+
+  <section class="prose">
+    <h2 id="host-grid">Host engines &amp; optimizer pushdowns</h2>
+    <p>What <code>vortex-scan</code> core handles once versus what each host adapter and physical optimizer integrates today. Filter by category to inspect execution, pruning, encoding pushdowns or optimizer rewrite rules.</p>
+  </section>
+
+  <div class="tbl-wide">
+    <div class="grid-controls" data-filter-target="tbl-hosts">
+      <div class="seg" role="radiogroup" aria-label="Filter host capabilities">
+        <button type="button" role="radio" aria-checked="true" data-value="all">All</button>
+        <button type="button" role="radio" aria-checked="false" data-value="exec">Execution &amp; I/O</button>
+        <button type="button" role="radio" aria-checked="false" data-value="filter">Filters &amp; Pruning</button>
+        <button type="button" role="radio" aria-checked="false" data-value="proj">Projection &amp; Encodings</button>
+        <button type="button" role="radio" aria-checked="false" data-value="rewrite">Optimizer Rewrites</button>
+      </div>
+      <span class="grid-count" aria-live="polite"></span>
+    </div>
+  </div>
+
+  <div class="tbl-scroll tbl-wide">
+    <table class="tbl stack grid-tbl" id="tbl-hosts">
+      <thead>
+        <tr>
+          <th>Feature / Optimization</th>
+          <th>Core (<code>vortex-scan</code>)</th>
+          <th>DataFusion</th>
+          <th>DuckDB</th>
+          <th>Embedded / Other</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr class="cat-row" data-cat="exec"><td colspan="5">Execution, Scheduling &amp; Memory</td></tr>
+
+        <tr data-cat="exec">
+          <td data-th="Feature"><strong>Unified host driver loop</strong><span class="detail">Zero-discretion I/O + compute stepping</span></td>
+          <td data-th="Core"><span class="st st-wired">Wired</span><span class="detail"><code>Worker::drive</code>, <code>WorkerExecutor</code>, <code>Step::Compute</code></span></td>
+          <td data-th="DataFusion"><span class="st st-wired">Wired</span><span class="detail"><code>ScanV3ArrayStream</code> &amp; <code>PartitionStream</code></span></td>
+          <td data-th="DuckDB"><span class="st st-wired">Wired</span><span class="detail"><code>DuckDbIo::step_worker</code> on DuckDB async tasks</span></td>
+          <td data-th="Embedded"><span class="st st-wired">Wired</span><span class="detail"><code>RecordBatchStream</code>, <code>SyncPullScanner</code>, custom hosts</span></td>
+        </tr>
+
+        <tr data-cat="exec">
+          <td data-th="Feature"><strong>1-Scan N-Worker work stealing</strong><span class="detail">Shared frontier &amp; lookahead stealing</span></td>
+          <td data-th="Core"><span class="st st-wired">Wired</span><span class="detail"><code>Frontier</code>, <code>ConcatRun</code> bisect, <code>WorkerDeque</code> + <code>StealPool</code></span></td>
+          <td data-th="DataFusion"><span class="st st-wired">Wired</span><span class="detail"><code>SharedV3FileScans</code> joins byte-range partitions onto 1 <code>Scan</code></span></td>
+          <td data-th="DuckDB"><span class="st st-wired">Wired</span><span class="detail"><code>V3FileScan::try_join_worker</code> &amp; <code>V3TableScan</code></span></td>
+          <td data-th="Embedded"><span class="st st-wired">Wired</span><span class="detail">Any thread pool calling <code>scan.worker()</code></span></td>
+        </tr>
+
+        <tr data-cat="exec">
+          <td data-th="Feature"><strong>Dual multi-file &amp; table-provider modes</strong><span class="detail">Native file reader vs single <code>Plan::Concat</code></span></td>
+          <td data-th="Core"><span class="st st-wired">Wired</span><span class="detail"><code>Plan::Concat</code> over <code>Plan::Lazy</code> file nodes</span></td>
+          <td data-th="DataFusion"><span class="st st-wired">Wired</span><span class="detail"><code>VortexSource</code> (ListingTable) + <code>VortexV3DataSource</code></span></td>
+          <td data-th="DuckDB"><span class="st st-wired">Wired</span><span class="detail"><code>read_vortex</code> (MultiFile) + <code>vortex_table_scan</code></span></td>
+          <td data-th="Embedded"><span class="st st-wired">Wired</span><span class="detail">Direct <code>VortexQueryPlan::build_table_plan</code></span></td>
+        </tr>
+
+        <tr data-cat="exec">
+          <td data-th="Feature"><strong>Native host I/O (zero forced runtime)</strong><span class="detail">Sans-IO reads without Tokio <code>Handle</code></span></td>
+          <td data-th="Core"><span class="st st-wired">Wired</span><span class="detail"><code>IoScheduler::take_reads</code> / <code>complete</code></span></td>
+          <td data-th="DataFusion"><span class="st st-wired">Wired</span><span class="detail"><code>VortexReadAtDriver</code> over <code>ObjectStore</code></span></td>
+          <td data-th="DuckDB"><span class="st st-wired">Wired</span><span class="detail"><code>DuckDbFileSystem</code> + native C++ async tasks</span></td>
+          <td data-th="Embedded"><span class="st st-wired">Wired</span><span class="detail">Any sync/async I/O pump (e.g. io_uring, C++ pool)</span></td>
+        </tr>
+
+        <tr data-cat="exec">
+          <td data-th="Feature"><strong>Bounded memory &amp; host pool accounting</strong><span class="detail">Exact segment byte cap + Pioneer deadlock freedom</span></td>
+          <td data-th="Core"><span class="st st-wired">Wired</span><span class="detail"><code>SegmentBudget</code> + <code>HostMemoryAccountant</code></span></td>
+          <td data-th="DataFusion"><span class="st st-wired">Wired</span><span class="detail"><code>DataFusionMemoryAccountant</code> (<code>FairSpillPool</code>)</span></td>
+          <td data-th="DuckDB"><span class="st st-part">Partial</span><span class="detail">Query-scoped <code>SegmentBudget</code>; DuckDB <code>BufferManager</code> hook planned</span></td>
+          <td data-th="Embedded"><span class="st st-wired">Wired</span><span class="detail"><code>ScanRuntime</code> shared budget + <code>S3FifoCache</code></span></td>
+        </tr>
+
+        <tr data-cat="exec">
+          <td data-th="Feature"><strong>Ordering modes &amp; contiguous <code>LIMIT</code></strong><span class="detail"><code>Unordered</code> vs <code>RowOrdered</code> + early cancel</span></td>
+          <td data-th="Core"><span class="st st-wired">Wired</span><span class="detail"><code>OrderBuffer</code> keyed by <code>Range&lt;u64&gt;</code> + <code>SpanGuard</code></span></td>
+          <td data-th="DataFusion"><span class="st st-wired">Wired</span><span class="detail"><code>OrderMode</code> + <code>with_row_limit</code> + <code>CancelOnDropStream</code></span></td>
+          <td data-th="DuckDB"><span class="st st-part">Partial</span><span class="detail"><code>OrderMode::Unordered</code>; <code>LIMIT</code> cancel via early drop</span></td>
+          <td data-th="Embedded"><span class="st st-wired">Wired</span><span class="detail">Full <code>OrderMode</code> + <code>Scan::cancel()</code></span></td>
+        </tr>
+
+        <tr data-cat="exec">
+          <td data-th="Feature"><strong>GPU-direct placement &amp; VRAM budget</strong><span class="detail">Zero host-bounce device buffers</span></td>
+          <td data-th="Core"><span class="st st-wired">Wired</span><span class="detail"><code>MemoryPlacement::{Host, Device}</code> + split budget</span></td>
+          <td data-th="DataFusion"><span class="st st-na">—</span><span class="detail">CPU Arrow host</span></td>
+          <td data-th="DuckDB"><span class="st st-na">—</span><span class="detail">CPU Vector host</span></td>
+          <td data-th="Embedded"><span class="st st-part">Partial</span><span class="detail"><code>vortex-cuda</code> / GDS drivers via <code>BufferHandle::Device</code></span></td>
+        </tr>
+
+        <tr class="cat-row" data-cat="filter"><td colspan="5">Filter Pushdown, Pruning &amp; Runtime Dynamic Filters</td></tr>
+
+        <tr data-cat="filter">
+          <td data-th="Feature"><strong>Late materialization + EWMA conjunct order</strong><span class="detail">Adaptive filter ordering before payload fetch</span></td>
+          <td data-th="Core"><span class="st st-wired">Wired</span><span class="detail"><code>ConjunctEwmaTable</code> (<code>cost/(1-sel)</code>, 1-col-first, neutral prior)</span></td>
+          <td data-th="DataFusion"><span class="st st-wired">Wired</span><span class="detail">Automatic on all pushed <code>vortex_predicate</code>s</span></td>
+          <td data-th="DuckDB"><span class="st st-wired">Wired</span><span class="detail">Automatic on table filters + complex filters</span></td>
+          <td data-th="Embedded"><span class="st st-wired">Wired</span><span class="detail">Automatic on every <code>Blueprint</code> filter</span></td>
+        </tr>
+
+        <tr data-cat="filter">
+          <td data-th="Feature"><strong>3VL zone pruning &amp; partial satisfaction</strong><span class="detail">Falsify, satisfy, interior-zone filter skip</span></td>
+          <td data-th="Core"><span class="st st-wired">Wired</span><span class="detail"><code>EvidenceSource</code> + 1-RTT <code>PreFilterWave</code> + IEEE-754 <code>±0.0</code></span></td>
+          <td data-th="DataFusion"><span class="st st-wired">Wired</span><span class="detail"><code>FilePruner</code> + per-zone <code>VortexZoneSource</code></span></td>
+          <td data-th="DuckDB"><span class="st st-wired">Wired</span><span class="detail"><code>can_skip</code> + per-zone <code>VortexZoneSource</code></span></td>
+          <td data-th="Embedded"><span class="st st-wired">Wired</span><span class="detail">Automatic via <code>Plan::Indexed</code></span></td>
+        </tr>
+
+        <tr data-cat="filter">
+          <td data-th="Feature"><strong>Dict values filter pushdown &amp; 0-codes skip</strong><span class="detail">Evaluate single-col filter once on <code>values</code></span></td>
+          <td data-th="Core"><span class="st st-wired">Wired</span><span class="detail"><code>ShareId</code> filter cache, <code>AllFalse</code>/<code>AllTrue</code> 0-codes I/O, sparse-take</span></td>
+          <td data-th="DataFusion"><span class="st st-wired">Wired</span><span class="detail">Automatic across static &amp; dynamic predicates</span></td>
+          <td data-th="DuckDB"><span class="st st-wired">Wired</span><span class="detail">Automatic across static &amp; dynamic predicates</span></td>
+          <td data-th="Embedded"><span class="st st-wired">Wired</span><span class="detail">Automatic on <code>Plan::Dict</code></span></td>
+        </tr>
+
+        <tr data-cat="filter">
+          <td data-th="Feature"><strong>Secondary index &amp; Bloom ROI gate</strong><span class="detail">Cost-gated index probe before leaf reads</span></td>
+          <td data-th="Core"><span class="st st-wired">Wired</span><span class="detail"><code>EvidenceSource::eval_index</code> + two-factor ROI gate</span></td>
+          <td data-th="DataFusion"><span class="st st-wired">Wired</span><span class="detail">Automatic when format exposes index evidence</span></td>
+          <td data-th="DuckDB"><span class="st st-wired">Wired</span><span class="detail">Automatic when format exposes index evidence</span></td>
+          <td data-th="Embedded"><span class="st st-wired">Wired</span><span class="detail">Automatic on <code>Plan::Indexed</code></span></td>
+        </tr>
+
+        <tr data-cat="filter">
+          <td data-th="Feature"><strong>Fused native <code>DynamicExpression</code> pruning</strong><span class="detail">Mid-scan Top-K &amp; HashJoin bound tightening</span></td>
+          <td data-th="Core"><span class="st st-wired">Wired</span><span class="detail">Native Vortex <code>DynamicExpression</code> + <code>DynamicExprUpdates</code></span></td>
+          <td data-th="DataFusion"><span class="st st-wired">Wired</span><span class="detail"><code>DataFusionDynamicFilter</code> (Top-K &amp; HashJoin bounds)</span></td>
+          <td data-th="DuckDB"><span class="st st-wired">Wired</span><span class="detail">DuckDB <code>DynamicFilterData</code> -> <code>DynamicExpression</code></span></td>
+          <td data-th="Embedded"><span class="st st-wired">Wired</span><span class="detail">Any custom <code>DynamicExpressionSource</code></span></td>
+        </tr>
+
+        <tr data-cat="filter">
+          <td data-th="Feature"><strong><code>OR</code> common-conjunct factoring &amp; range merge</strong><span class="detail">Factors shared terms &amp; collapses <code>Between</code></span></td>
+          <td data-th="Core"><span class="st st-wired">Wired</span><span class="detail">Blueprint conjunct factoring + <code>find_between</code></span></td>
+          <td data-th="DataFusion"><span class="st st-wired">Wired</span><span class="detail">Runs automatically during <code>Blueprint::compile</code></span></td>
+          <td data-th="DuckDB"><span class="st st-wired">Wired</span><span class="detail">Runs automatically during <code>Blueprint::compile</code></span></td>
+          <td data-th="Embedded"><span class="st st-wired">Wired</span><span class="detail">Runs automatically during <code>Blueprint::compile</code></span></td>
+        </tr>
+
+        <tr data-cat="filter">
+          <td data-th="Feature"><strong><code>OR</code>-branch pushable envelope extraction</strong><span class="detail">Extracts advisory bounds around non-pushable UDFs</span></td>
+          <td data-th="Core"><span class="st st-plan">Planned</span><span class="detail">Advisory envelope conjuncts kept non-exact</span></td>
+          <td data-th="DataFusion"><span class="st st-plan">Planned</span><span class="detail">Emit advisory filter with <code>PushedDown::No</code></span></td>
+          <td data-th="DuckDB"><span class="st st-plan">Planned</span><span class="detail">Keep residual filter above scan</span></td>
+          <td data-th="Embedded"><span class="st st-plan">Planned</span><span class="detail">Optional compiler pass</span></td>
+        </tr>
+
+        <tr class="cat-row" data-cat="proj"><td colspan="5">Projection, Encodings &amp; Nested Column Pruning</td></tr>
+
+        <tr data-cat="proj">
+          <td data-th="Feature"><strong>Arbitrary-depth <code>FieldMask</code> pruning</strong><span class="detail">Sub-field pruning through <code>Struct</code> &amp; <code>List</code></span></td>
+          <td data-th="Core"><span class="st st-wired">Wired</span><span class="detail">Recursive <code>FieldMask</code> + <code>ListTransform</code> lambda rebinding</span></td>
+          <td data-th="DataFusion"><span class="st st-wired">Wired</span><span class="detail"><code>struct_pruning</code> + <code>VortexSource</code> nested projection</span></td>
+          <td data-th="DuckDB"><span class="st st-wired">Wired</span><span class="detail"><code>projection_expression_pushdown</code> + struct sub-fields</span></td>
+          <td data-th="Embedded"><span class="st st-wired">Wired</span><span class="detail">Automatic from <code>BoundExpression</code> projection &amp; filter</span></td>
+        </tr>
+
+        <tr data-cat="proj">
+          <td data-th="Feature"><strong>Full narrowed <code>BoundExpression</code> pushdown</strong><span class="detail">Push expressions into nested layouts &amp; element zonemaps</span></td>
+          <td data-th="Core"><span class="st st-plan">Planned</span><span class="detail">Replace mask-only descent with narrowed <code>BoundExpression</code></span></td>
+          <td data-th="DataFusion"><span class="st st-part">Partial</span><span class="detail">Top-level projection exprs pushed; nested element pushdown planned</span></td>
+          <td data-th="DuckDB"><span class="st st-part">Partial</span><span class="detail"><code>projection_expression_pushdown</code> at struct level</span></td>
+          <td data-th="Embedded"><span class="st st-plan">Planned</span><span class="detail">Unifies <code>List</code> zonemap, <code>Dict</code> &amp; custom <code>NestedNode</code> pushdown</span></td>
+        </tr>
+
+        <tr data-cat="proj">
+          <td data-th="Feature"><strong>Cross-chunk dictionary reuse at export</strong><span class="detail">Stable <code>Arc</code> identity for host dictionary caches</span></td>
+          <td data-th="Core"><span class="st st-wired">Wired</span><span class="detail"><code>with_retained_segments()</code> + <code>CanonicalSlots</code> + <code>Chunking::Aligned</code></span></td>
+          <td data-th="DataFusion"><span class="st st-wired">Wired</span><span class="detail">Shared <code>CanonicalSlots</code> + <code>DecodedSegmentCache</code> per file</span></td>
+          <td data-th="DuckDB"><span class="st st-wired">Wired</span><span class="detail">Preserves <code>values.addr()</code> for <code>ConversionCache</code> / <code>ReusableDict</code></span></td>
+          <td data-th="Embedded"><span class="st st-wired">Wired</span><span class="detail">Shared <code>ShareId</code> values across workers</span></td>
+        </tr>
+
+        <tr data-cat="proj">
+          <td data-th="Feature"><strong>Zero-copy projection &amp; virtual <code>row_idx</code></strong><span class="detail">Direct column pass-through + file-relative row IDs</span></td>
+          <td data-th="Core"><span class="st st-wired">Wired</span><span class="detail"><code>is_direct_projection</code> + <code>with_row_idx_offset</code></span></td>
+          <td data-th="DataFusion"><span class="st st-wired">Wired</span><span class="detail"><code>vortex_datafusion::row_index()</code> + zero-copy Arrow export</span></td>
+          <td data-th="DuckDB"><span class="st st-wired">Wired</span><span class="detail"><code>file_row_number</code> virtual column + zero-copy vector export</span></td>
+          <td data-th="Embedded"><span class="st st-wired">Wired</span><span class="detail"><code>vortex.row_idx</code> expression</span></td>
+        </tr>
+
+        <tr data-cat="proj">
+          <td data-th="Feature"><strong>Two-phase list &amp; nested assembly</strong><span class="detail">Offsets wave compacted before elements wave</span></td>
+          <td data-th="Core"><span class="st st-wired">Wired</span><span class="detail"><code>Plan::List</code> (<code>Small</code>/<code>Large</code>/<code>Giant</code> fanout regimes)</span></td>
+          <td data-th="DataFusion"><span class="st st-wired">Wired</span><span class="detail">Automatic for nested list columns</span></td>
+          <td data-th="DuckDB"><span class="st st-wired">Wired</span><span class="detail">Automatic + <code>ListView</code> exporter</span></td>
+          <td data-th="Embedded"><span class="st st-wired">Wired</span><span class="detail">Automatic on <code>Plan::List</code> / <code>Plan::Nested</code></span></td>
+        </tr>
+
+        <tr class="cat-row" data-cat="rewrite"><td colspan="5">Engine Optimizer Rewrites &amp; Specialized Access Drivers</td></tr>
+
+        <tr data-cat="rewrite">
+          <td data-th="Feature"><strong>Top-K late materialization (payload pruning)</strong><span class="detail">Scan keys + row IDs first, probe wide payload for K winners</span></td>
+          <td data-th="Core"><span class="st st-wired">Wired</span><span class="detail"><code>DeleteSource::initial_keep</code> + O(K log C) sparse chunk skip + <code>PointProbe</code></span></td>
+          <td data-th="DataFusion"><span class="st st-opt">Opt-in</span><span class="detail"><code>VortexTopKOptimizeRule</code> -> <code>VortexLateMaterializeExec</code></span></td>
+          <td data-th="DuckDB"><span class="st st-wired">Wired</span><span class="detail"><code>fn.late_materialization = true</code> + sparse <code>IncludeByIndex</code> fast path</span></td>
+          <td data-th="Embedded"><span class="st st-wired">Wired</span><span class="detail"><code>PointProbe</code> (<code>ProbeWave::RowIds</code>)</span></td>
+        </tr>
+
+        <tr data-cat="rewrite">
+          <td data-th="Feature"><strong>Top-K best-first file &amp; zone scheduling</strong><span class="detail">Visit extreme-stat files &amp; zones first to tighten Top-K fast</span></td>
+          <td data-th="Core"><span class="st st-wired">Wired</span><span class="detail">Advisory <code>PriorityOrder</code> on <code>Scan</code> + coalescing guard</span></td>
+          <td data-th="DataFusion"><span class="st st-opt">Opt-in</span><span class="detail"><code>VortexTopKOptimizeRule</code> reorders files + sets <code>PriorityOrder</code></span></td>
+          <td data-th="DuckDB"><span class="st st-plan">Planned</span><span class="detail">Hook DuckDB TopN optimizer extension -> <code>PriorityOrder</code></span></td>
+          <td data-th="Embedded"><span class="st st-wired">Wired</span><span class="detail"><code>Scan::with_priority_order</code></span></td>
+        </tr>
+
+        <tr data-cat="rewrite">
+          <td data-th="Feature"><strong>Zero-I/O aggregate pushdown</strong><span class="detail"><code>COUNT(*)</code>, <code>COUNT</code>, <code>MIN</code>, <code>MAX</code>, <code>SUM</code>, <code>AVG</code> from stats</span></td>
+          <td data-th="Core"><span class="st st-wired">Wired</span><span class="detail"><code>Emit::Aggregate</code> + <code>ScanAggState</code> + <code>eval_aggregate</code></span></td>
+          <td data-th="DataFusion"><span class="st st-opt">Opt-in</span><span class="detail"><code>VortexAggregatePushdownRule</code> (columns &amp; scalar exprs)</span></td>
+          <td data-th="DuckDB"><span class="st st-wired">Wired</span><span class="detail"><code>aggregate_fn_pushdown.cpp</code> -> Scan v3 <code>Emit::Aggregate</code> (bare cols; exprs planned)</span></td>
+          <td data-th="Embedded"><span class="st st-wired">Wired</span><span class="detail">Open <code>AggregateFnVTable</code> via <code>Emit::Aggregate</code></span></td>
+        </tr>
+
+        <tr data-cat="rewrite">
+          <td data-th="Feature"><strong>Compressed-domain <code>DISTINCT</code> &amp; <code>Dict</code> <code>GROUP BY</code></strong><span class="detail">0-codes distinct + direct code-indexed partial aggregation</span></td>
+          <td data-th="Core"><span class="st st-part">Partial</span><span class="detail"><code>DictHistogram</code> + <code>GroupByKeyNormalizer</code> kernels ready</span></td>
+          <td data-th="DataFusion"><span class="st st-plan">Planned</span><span class="detail">Partial <code>GROUP BY</code> / <code>DISTINCT</code> physical rule over <code>Plan::Dict</code></span></td>
+          <td data-th="DuckDB"><span class="st st-plan">Planned</span><span class="detail">Optimizer extension for single-key dict <code>GROUP BY</code></span></td>
+          <td data-th="Embedded"><span class="st st-part">Partial</span><span class="detail">Direct kernel access</span></td>
+        </tr>
+
+        <tr data-cat="rewrite">
+          <td data-th="Feature"><strong>Semi-join <code>SortedProbe</code> &amp; Dict Bloom/<code>InSet</code></strong><span class="detail">Compressed-domain key gallop &amp; dict-values join pruning</span></td>
+          <td data-th="Core"><span class="st st-wired">Wired</span><span class="detail"><code>SortedProbe</code> driver + <code>DynamicExpression</code> on <code>Dict</code> values</span></td>
+          <td data-th="DataFusion"><span class="st st-opt">Opt-in</span><span class="detail"><code>SortedProbeJoinRule</code> (in workspace); dynamic join bounds wired; Bloom/<code>InSet</code> planned</span></td>
+          <td data-th="DuckDB"><span class="st st-part">Partial</span><span class="detail">Dynamic join min/max wired; <code>InSet</code>/<code>SortedProbe</code> rule planned</span></td>
+          <td data-th="Embedded"><span class="st st-wired">Wired</span><span class="detail"><code>SortedProbe</code> driver</span></td>
+        </tr>
+
+        <tr data-cat="rewrite">
+          <td data-th="Feature"><strong>Point lookup &amp; vector hydration (<code>PointProbe</code>)</strong><span class="detail">Batched random <code>RowIds</code> &amp; composite <code>Keys</code> probes</span></td>
+          <td data-th="Core"><span class="st st-wired">Wired</span><span class="detail"><code>PointProbe</code> driver + <code>S3FifoCache</code> + spatial grouping</span></td>
+          <td data-th="DataFusion"><span class="st st-part">Partial</span><span class="detail">Sparse Top-K hydration wired; index-join rewrite planned</span></td>
+          <td data-th="DuckDB"><span class="st st-part">Partial</span><span class="detail">Sparse <code>IncludeByIndex</code> chunk-skipping wired</span></td>
+          <td data-th="Embedded"><span class="st st-wired">Wired</span><span class="detail"><code>PointProbe</code> (<code>RowIds</code> &amp; <code>Keys</code> waves)</span></td>
+        </tr>
+
+        <tr data-cat="rewrite">
+          <td data-th="Feature"><strong>Reverse scan &amp; zonemap sort elimination</strong><span class="detail">Backward compressed decode + monotonicity proof</span></td>
+          <td data-th="Core"><span class="st st-plan">Planned</span><span class="detail">Requires reverse canonicalization in <code>vortex-array</code> encodings</span></td>
+          <td data-th="DataFusion"><span class="st st-part">Partial</span><span class="detail">Forward <code>try_pushdown_sort</code> wired; reverse &amp; zonemap-proved sort planned</span></td>
+          <td data-th="DuckDB"><span class="st st-plan">Planned</span><span class="detail">Sort-order pushdown not yet exposed</span></td>
+          <td data-th="Embedded"><span class="st st-plan">Planned</span><span class="detail">Encoding-level reverse decode</span></td>
+        </tr>
+
+        <tr data-cat="rewrite">
+          <td data-th="Feature"><strong>Deletes, schema evolution &amp; distributed splits</strong><span class="detail">Delete vectors, field remapping, balanced remote splits</span></td>
+          <td data-th="Core"><span class="st st-wired">Wired</span><span class="detail"><code>DeleteSource</code>, <code>RemapFieldTable</code>, <code>Splitter</code>, <code>Merge</code></span></td>
+          <td data-th="DataFusion"><span class="st st-wired">Wired</span><span class="detail"><code>PhysicalExprAdapter</code> schema evolution + <code>VortexAccessPlan</code></span></td>
+          <td data-th="DuckDB"><span class="st st-part">Partial</span><span class="detail"><code>Selection</code> deletes wired; schema evolution planned</span></td>
+          <td data-th="Embedded"><span class="st st-wired">Wired</span><span class="detail"><code>Scan::splitter(n)</code> for Spark/Trino/Ray</span></td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <section class="prose">
+    <h2 id="format-grid">Storage &amp; table formats</h2>
+    <p>Every storage format lowers into the same concrete <code>Plan</code> IR and six plug-in traits (<code>LeafNode</code>, <code>LazyNode</code>, <code>EvidenceSource</code>, <code>FieldTable</code>, <code>NestedNode</code>, <code>DeleteSource</code>). Capabilities that depend on physical file structure—such as row-granular seeking, compressed-domain probes, or zero-recompression compaction—vary by format as shown below.</p>
+  </section>
+
+  <div class="tbl-wide">
+    <div class="grid-controls" data-filter-target="tbl-formats">
+      <div class="seg" role="radiogroup" aria-label="Filter format capabilities">
+        <button type="button" role="radio" aria-checked="true" data-value="all">All</button>
+        <button type="button" role="radio" aria-checked="false" data-value="ir">Layout &amp; Plan IR</button>
+        <button type="button" role="radio" aria-checked="false" data-value="io">I/O &amp; Caching</button>
+        <button type="button" role="radio" aria-checked="false" data-value="stats">Stats &amp; Indexes</button>
+        <button type="button" role="radio" aria-checked="false" data-value="probe">Probes &amp; Compaction</button>
+      </div>
+      <span class="grid-count" aria-live="polite"></span>
+    </div>
+  </div>
+
+  <div class="tbl-scroll tbl-wide">
+    <table class="tbl stack grid-tbl" id="tbl-formats">
+      <thead>
+        <tr>
+          <th>Capability / Feature</th>
+          <th>Vortex<span class="detail"><code>vortex-scan-v3-file</code></span></th>
+          <th>Parquet<span class="detail"><code>scandal-parquet</code></span></th>
+          <th>Iceberg / Delta<span class="detail">Table layer</span></th>
+          <th>ORC &amp; <code>.duckdb</code><span class="detail">Experimental</span></th>
+          <th>Custom Layout<span class="detail"><code>Plan</code> traits</span></th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr class="cat-row" data-cat="ir"><td colspan="6">Layout &amp; Plan IR Lowering</td></tr>
+
+        <tr data-cat="ir">
+          <td data-th="Capability"><strong>Leaf decode &amp; O(log C) buffer lookup</strong><span class="detail"><code>Plan::Leaf</code> + <code>ReadBuffers</code></span></td>
+          <td data-th="Vortex"><span class="st st-wired">Wired</span><span class="detail"><code>VortexFlatLeaf</code> + retained segment cache</span></td>
+          <td data-th="Parquet"><span class="st st-wired">Wired</span><span class="detail">Page-level column-chunk leaf decoder</span></td>
+          <td data-th="Iceberg / Delta"><span class="st st-wired">Wired</span><span class="detail">Delegates to Vortex / Parquet data-file leaves</span></td>
+          <td data-th="ORC &amp; .duckdb"><span class="st st-wired">Wired</span><span class="detail">ORC stripe streams &amp; <code>.duckdb</code> v1.5.2 vectors</span></td>
+          <td data-th="Custom Layout"><span class="st st-wired">Wired</span><span class="detail">Implement <code>LeafNode</code></span></td>
+        </tr>
+
+        <tr data-cat="ir">
+          <td data-th="Capability"><strong>Lazy O(K) struct column pruning</strong><span class="detail"><code>Plan::Struct</code> + <code>FieldTable</code></span></td>
+          <td data-th="Vortex"><span class="st st-wired">Wired</span><span class="detail"><code>VortexFieldTable</code> (0 I/O on unprojected cols)</span></td>
+          <td data-th="Parquet"><span class="st st-wired">Wired</span><span class="detail">Per-row-group column-chunk <code>FieldTable</code></span></td>
+          <td data-th="Iceberg / Delta"><span class="st st-wired">Wired</span><span class="detail">Schema-ID pruned field tables</span></td>
+          <td data-th="ORC &amp; .duckdb"><span class="st st-wired">Wired</span><span class="detail">Stripe / row-group column pruning</span></td>
+          <td data-th="Custom Layout"><span class="st st-wired">Wired</span><span class="detail">Implement <code>FieldTable</code></span></td>
+        </tr>
+
+        <tr data-cat="ir">
+          <td data-th="Capability"><strong>Cross-chunk dictionary sharing &amp; pushdown</strong><span class="detail"><code>Plan::Dict</code> + <code>ShareId</code></span></td>
+          <td data-th="Vortex"><span class="st st-wired">Wired</span><span class="detail"><code>DictLowerer</code> + retained values + <code>all_values_referenced</code></span></td>
+          <td data-th="Parquet"><span class="st st-wired">Wired</span><span class="detail">Gated strictly on 100% dict pages via <code>encoding_stats</code></span></td>
+          <td data-th="Iceberg / Delta"><span class="st st-wired">Wired</span><span class="detail">Inherited from underlying file format</span></td>
+          <td data-th="ORC &amp; .duckdb"><span class="st st-part">Partial</span><span class="detail"><code>.duckdb</code> dict chunks wired; ORC stripe dict planned</span></td>
+          <td data-th="Custom Layout"><span class="st st-wired">Wired</span><span class="detail">Lower to <code>Plan::Dict</code></span></td>
+        </tr>
+
+        <tr data-cat="ir">
+          <td data-th="Capability"><strong>Nested lists &amp; repeated fields</strong><span class="detail"><code>Plan::List</code> vs <code>Plan::Nested</code></span></td>
+          <td data-th="Vortex"><span class="st st-wired">Wired</span><span class="detail"><code>Plan::List</code> 2-wave offsets + deep <code>FieldMask</code></span></td>
+          <td data-th="Parquet"><span class="st st-wired">Wired</span><span class="detail"><code>ShreddedPack</code> (Dremel in parent coords)</span></td>
+          <td data-th="Iceberg / Delta"><span class="st st-wired">Wired</span><span class="detail">Inherited from data file format</span></td>
+          <td data-th="ORC &amp; .duckdb"><span class="st st-part">Partial</span><span class="detail">ORC <code>OrcGroup</code> modeled; <code>.duckdb</code> flat/struct</span></td>
+          <td data-th="Custom Layout"><span class="st st-wired">Wired</span><span class="detail"><code>Plan::List</code> or <code>NestedNode</code></span></td>
+        </tr>
+
+        <tr data-cat="ir">
+          <td data-th="Capability"><strong>Lazy 1-RTT open &amp; manifest summaries</strong><span class="detail"><code>Plan::Lazy</code> + <code>ByteRead::Suffix</code></span></td>
+          <td data-th="Vortex"><span class="st st-wired">Wired</span><span class="detail"><code>VortexLazyTableFile</code> + 1-RTT footer tail read</span></td>
+          <td data-th="Parquet"><span class="st st-wired">Wired</span><span class="detail">Lazy footer + page-index suffix fetch</span></td>
+          <td data-th="Iceberg / Delta"><span class="st st-wired">Wired</span><span class="detail">Manifest-level <code>LazyNode::summarize</code> pruning</span></td>
+          <td data-th="ORC &amp; .duckdb"><span class="st st-wired">Wired</span><span class="detail"><code>.duckdb</code> 1-RTT header/meta; ORC coalesced stripe tail</span></td>
+          <td data-th="Custom Layout"><span class="st st-wired">Wired</span><span class="detail">Implement <code>LazyNode</code></span></td>
+        </tr>
+
+        <tr data-cat="ir">
+          <td data-th="Capability"><strong>Positional deletes &amp; lazy delete fetch</strong><span class="detail"><code>Plan::Deleted</code> + <code>DeleteSource</code></span></td>
+          <td data-th="Vortex"><span class="st st-wired">Wired</span><span class="detail"><code>SelectionDeleteSource</code> (dense mask &amp; sparse <code>Keep</code>)</span></td>
+          <td data-th="Parquet"><span class="st st-wired">Wired</span><span class="detail">Wrapped by table layer <code>Plan::Deleted</code></span></td>
+          <td data-th="Iceberg / Delta"><span class="st st-wired">Wired</span><span class="detail">Two-phase expand, v3 Puffin Roaring DVs, v2 pos-deletes (eq-deletes deferred)</span></td>
+          <td data-th="ORC &amp; .duckdb"><span class="st st-part">Partial</span><span class="detail"><code>.duckdb</code> delete vectors; ORC ACID planned</span></td>
+          <td data-th="Custom Layout"><span class="st st-wired">Wired</span><span class="detail">Implement <code>DeleteSource</code></span></td>
+        </tr>
+
+        <tr data-cat="ir">
+          <td data-th="Capability"><strong>Schema evolution &amp; default values</strong><span class="detail"><code>RemapFieldTable</code> + field-ID mapping</span></td>
+          <td data-th="Vortex"><span class="st st-wired">Wired</span><span class="detail"><code>RemapFieldTable</code> + DataFusion <code>PhysicalExprAdapter</code></span></td>
+          <td data-th="Parquet"><span class="st st-wired">Wired</span><span class="detail"><code>RemapFieldTable</code> field-ID + cast leaves</span></td>
+          <td data-th="Iceberg / Delta"><span class="st st-wired">Wired</span><span class="detail">Field-ID remap + v3 <code>initial-default</code> constants</span></td>
+          <td data-th="ORC &amp; .duckdb"><span class="st st-part">Partial</span><span class="detail">Name/position remap via <code>RemapFieldTable</code></span></td>
+          <td data-th="Custom Layout"><span class="st st-wired">Wired</span><span class="detail">Wrap any <code>FieldTable</code> with <code>RemapFieldTable</code></span></td>
+        </tr>
+
+        <tr class="cat-row" data-cat="io"><td colspan="6">I/O Scheduling, Coalescing &amp; Caching</td></tr>
+
+        <tr data-cat="io">
+          <td data-th="Capability"><strong>Bidirectional coalescing &amp; waste guard</strong><span class="detail"><code>Coalescer</code> + <code>IoIntent::Announce</code></span></td>
+          <td data-th="Vortex"><span class="st st-wired">Wired</span><span class="detail">Segment-aligned coalescing across filter + projected cols</span></td>
+          <td data-th="Parquet"><span class="st st-wired">Wired</span><span class="detail">Collapses scattered pages into contiguous range GETs</span></td>
+          <td data-th="Iceberg / Delta"><span class="st st-wired">Wired</span><span class="detail">Coalesces manifest, delete &amp; data ranges per object</span></td>
+          <td data-th="ORC &amp; .duckdb"><span class="st st-wired">Wired</span><span class="detail">Coalesces ORC <code>StripeFooter+Index</code> &amp; <code>.duckdb</code> blocks</span></td>
+          <td data-th="Custom Layout"><span class="st st-wired">Wired</span><span class="detail">Automatic from <code>LeafNode::reads</code></span></td>
+        </tr>
+
+        <tr data-cat="io">
+          <td data-th="Capability"><strong>Storage-aware sizing presets</strong><span class="detail">NVMe, S3/GCS, in-memory &amp; <code>PointProbe</code></span></td>
+          <td data-th="Vortex"><span class="st st-wired">Wired</span><span class="detail">Auto-selected from URI scheme (<code>ObjectSpec</code>)</span></td>
+          <td data-th="Parquet"><span class="st st-wired">Wired</span><span class="detail">Auto-selected from URI scheme</span></td>
+          <td data-th="Iceberg / Delta"><span class="st st-wired">Wired</span><span class="detail">Per-file <code>ObjectSpec</code></span></td>
+          <td data-th="ORC &amp; .duckdb"><span class="st st-wired">Wired</span><span class="detail">NVMe &amp; S3 presets verified on <code>.duckdb</code></span></td>
+          <td data-th="Custom Layout"><span class="st st-wired">Wired</span><span class="detail">Configured via <code>ObjectSpec</code></span></td>
+        </tr>
+
+        <tr data-cat="io">
+          <td data-th="Capability"><strong><code>S3FifoCache</code>, <code>Pinned</code> tier &amp; Detach-on-Retain</strong><span class="detail">Scan-resistant cache without 16 MiB slice pinning</span></td>
+          <td data-th="Vortex"><span class="st st-wired">Wired</span><span class="detail">Footers, zone stats &amp; dict values pinned; segments detached</span></td>
+          <td data-th="Parquet"><span class="st st-wired">Wired</span><span class="detail">Footers, page indexes &amp; dict pages pinned</span></td>
+          <td data-th="Iceberg / Delta"><span class="st st-wired">Wired</span><span class="detail">Manifests &amp; Puffin DVs cached in <code>Pinned</code> tier</span></td>
+          <td data-th="ORC &amp; .duckdb"><span class="st st-wired">Wired</span><span class="detail"><code>.duckdb</code> metadata pinned; ORC blocks detached</span></td>
+          <td data-th="Custom Layout"><span class="st st-wired">Wired</span><span class="detail">Automatic inside <code>IoScheduler</code></span></td>
+        </tr>
+
+        <tr data-cat="io">
+          <td data-th="Capability"><strong>GPU-direct placement (<code>MemoryPlacement::Device</code>)</strong><span class="detail">Read compressed segments straight into VRAM</span></td>
+          <td data-th="Vortex"><span class="st st-part">Partial</span><span class="detail"><code>ReadBuffers</code> supports <code>Device</code>; GPU decoders in <code>vortex-cuda</code></span></td>
+          <td data-th="Parquet"><span class="st st-plan">Planned</span><span class="detail">Needs GPU page decoder</span></td>
+          <td data-th="Iceberg / Delta"><span class="st st-part">Partial</span><span class="detail">Delegates to Vortex data files</span></td>
+          <td data-th="ORC &amp; .duckdb"><span class="st st-na">—</span><span class="detail">Host CPU formats</span></td>
+          <td data-th="Custom Layout"><span class="st st-wired">Wired</span><span class="detail">Request <code>MemoryPlacement::Device</code> in <code>LeafNode</code></span></td>
+        </tr>
+
+        <tr class="cat-row" data-cat="stats"><td colspan="6">Statistics, Pruning &amp; Secondary Indexes</td></tr>
+
+        <tr data-cat="stats">
+          <td data-th="Capability"><strong>3VL zone statistics (<code>falsify</code> &amp; <code>satisfy</code>)</strong><span class="detail">Exact vs truncated stats + IEEE-754 float pruning</span></td>
+          <td data-th="Vortex"><span class="st st-wired">Wired</span><span class="detail"><code>VortexFileZoneSource</code> + <code>VortexZoneSource</code> (8K zones)</span></td>
+          <td data-th="Parquet"><span class="st st-wired">Wired</span><span class="detail">Row-group + <code>ColumnIndex</code> stats (restores float pruning without <code>nan_count</code>)</span></td>
+          <td data-th="Iceberg / Delta"><span class="st st-wired">Wired</span><span class="detail">Manifest lower/upper bounds + null/NaN counts</span></td>
+          <td data-th="ORC &amp; .duckdb"><span class="st st-wired">Wired</span><span class="detail">ORC 10K <code>RowIndex</code> + <code>.duckdb</code> row-group stats</span></td>
+          <td data-th="Custom Layout"><span class="st st-wired">Wired</span><span class="detail">Implement <code>EvidenceSource</code></span></td>
+        </tr>
+
+        <tr data-cat="stats">
+          <td data-th="Capability"><strong>Secondary indexes &amp; Bloom filters</strong><span class="detail"><code>EvidenceSource::eval_index</code> + ROI gate</span></td>
+          <td data-th="Vortex"><span class="st st-wired">Wired</span><span class="detail">Extensible via custom <code>VortexLayoutLowerer</code></span></td>
+          <td data-th="Parquet"><span class="st st-wired">Wired</span><span class="detail">Split-block Bloom filters (SBBF) behind ROI gate</span></td>
+          <td data-th="Iceberg / Delta"><span class="st st-part">Partial</span><span class="detail">Uses underlying file Bloom/index evidence</span></td>
+          <td data-th="ORC &amp; .duckdb"><span class="st st-part">Partial</span><span class="detail">ORC Bloom streams modeled</span></td>
+          <td data-th="Custom Layout"><span class="st st-wired">Wired</span><span class="detail">Implement <code>EvidenceSource::eval_index</code></span></td>
+        </tr>
+
+        <tr data-cat="stats">
+          <td data-th="Capability"><strong>Zero-I/O aggregate folding</strong><span class="detail"><code>COUNT(*)</code>, <code>COUNT</code>, <code>MIN</code>, <code>MAX</code>, <code>SUM</code></span></td>
+          <td data-th="Vortex"><span class="st st-wired">Wired</span><span class="detail"><code>FileStatistics</code> + <code>ZonedLayout</code> + <code>SumV2</code> bridge</span></td>
+          <td data-th="Parquet"><span class="st st-wired">Wired</span><span class="detail">Row-group/page <code>COUNT</code>, <code>MIN</code>, <code>MAX</code> (no <code>SUM</code> in format)</span></td>
+          <td data-th="Iceberg / Delta"><span class="st st-wired">Wired</span><span class="detail">Manifest <code>record_count</code>, <code>min</code>, <code>max</code> (when delete-free)</span></td>
+          <td data-th="ORC &amp; .duckdb"><span class="st st-wired">Wired</span><span class="detail"><code>.duckdb</code> 0-GET aggs; ORC stripe stats incl. <code>SUM</code></span></td>
+          <td data-th="Custom Layout"><span class="st st-wired">Wired</span><span class="detail">Implement <code>eval_aggregate</code> / <code>summarize</code></span></td>
+        </tr>
+
+        <tr data-cat="stats">
+          <td data-th="Capability"><strong>Best-first <code>PriorityOrder</code> scheduling</strong><span class="detail">Order files &amp; zones by extreme stats for Top-K</span></td>
+          <td data-th="Vortex"><span class="st st-wired">Wired</span><span class="detail">Uses <code>VortexLazyTableFile::summarize</code> + <code>eval_aggregate</code></span></td>
+          <td data-th="Parquet"><span class="st st-wired">Wired</span><span class="detail">Row-group &amp; file min/max ordering via <code>eval_aggregate</code></span></td>
+          <td data-th="Iceberg / Delta"><span class="st st-wired">Wired</span><span class="detail">Manifest lower/upper bounds before opening files</span></td>
+          <td data-th="ORC &amp; .duckdb"><span class="st st-wired">Wired</span><span class="detail">Row-group / stripe stats via <code>eval_aggregate</code></span></td>
+          <td data-th="Custom Layout"><span class="st st-wired">Wired</span><span class="detail">Automatic via <code>LazyNode</code> &amp; <code>EvidenceSource</code></span></td>
+        </tr>
+
+        <tr data-cat="stats">
+          <td data-th="Capability"><strong>Nested element zonemap pushdown</strong><span class="detail">Filter &amp; prune inside list element sub-layouts</span></td>
+          <td data-th="Vortex"><span class="st st-plan">Planned</span><span class="detail">Requires narrowed <code>BoundExpression</code> descent + element zonemap</span></td>
+          <td data-th="Parquet"><span class="st st-na">—</span><span class="detail">No per-element zonemaps in Dremel pages</span></td>
+          <td data-th="Iceberg / Delta"><span class="st st-na">—</span><span class="detail">Manifest stats track top-level/struct leaves only</span></td>
+          <td data-th="ORC &amp; .duckdb"><span class="st st-na">—</span><span class="detail">No nested element zonemaps</span></td>
+          <td data-th="Custom Layout"><span class="st st-plan">Planned</span><span class="detail">Expression-aware <code>NestedNode</code> / <code>LazyNode</code></span></td>
+        </tr>
+
+        <tr class="cat-row" data-cat="probe"><td colspan="6">Random Access, Compressed Probes &amp; Compaction</td></tr>
+
+        <tr data-cat="probe">
+          <td data-th="Capability"><strong>Row-granular seek &amp; sparse <code>IncludeByIndex</code></strong><span class="detail">Fast Top-K late materialization &amp; point lookup</span></td>
+          <td data-th="Vortex"><span class="st st-wired">Wired</span><span class="detail"><code>SeekGranularity::Row</code> + O(K log C) chunk skip + random-access encodings</span></td>
+          <td data-th="Parquet"><span class="st st-part">Partial</span><span class="detail">Page-granular with <code>OffsetIndex</code>; <code>RowGroup</code> fallback without</span></td>
+          <td data-th="Iceberg / Delta"><span class="st st-part">Partial</span><span class="detail">Depends on data file format + delete vector check</span></td>
+          <td data-th="ORC &amp; .duckdb"><span class="st st-part">Partial</span><span class="detail">ORC 10K stride seek; <code>.duckdb</code> vector-granular seek</span></td>
+          <td data-th="Custom Layout"><span class="st st-wired">Wired</span><span class="detail">Declare <code>SeekGranularity</code> on <code>LeafNode</code></span></td>
+        </tr>
+
+        <tr data-cat="probe">
+          <td data-th="Capability"><strong>Compressed-domain <code>SortedProbe</code></strong><span class="detail">Galloping search without full decode</span></td>
+          <td data-th="Vortex"><span class="st st-wired">Wired</span><span class="detail"><code>FOR</code>, <code>ALP</code>, <code>FSST</code>, <code>Dict</code>, <code>RunEnd</code> compressed probe</span></td>
+          <td data-th="Parquet"><span class="st st-wired">Wired</span><span class="detail">Page-index gallop + decoded/dict page binary search</span></td>
+          <td data-th="Iceberg / Delta"><span class="st st-wired">Wired</span><span class="detail">File-level manifest gallop -> data-file <code>SortedProbe</code></span></td>
+          <td data-th="ORC &amp; .duckdb"><span class="st st-wired">Wired</span><span class="detail"><code>.duckdb</code> <code>Probe::Sorted</code> verified; ORC via <code>RowIndex</code></span></td>
+          <td data-th="Custom Layout"><span class="st st-wired">Wired</span><span class="detail">Implement <code>LeafNode::probe_sorted</code></span></td>
+        </tr>
+
+        <tr data-cat="probe">
+          <td data-th="Capability"><strong>Zero-recompression <code>Merge</code> compaction</strong><span class="detail">Copy disjoint sorted zones verbatim</span></td>
+          <td data-th="Vortex"><span class="st st-wired">Wired</span><span class="detail"><code>MergeProgress::PassthroughZone</code> + <code>VortexPassthroughWriter</code></span></td>
+          <td data-th="Parquet"><span class="st st-part">Partial</span><span class="detail">Core <code>Merge</code> driver works; raw row-group passthrough writer planned</span></td>
+          <td data-th="Iceberg / Delta"><span class="st st-part">Partial</span><span class="detail">Compaction over Vortex runs wired</span></td>
+          <td data-th="ORC &amp; .duckdb"><span class="st st-na">—</span><span class="detail">Read-only format lowerers</span></td>
+          <td data-th="Custom Layout"><span class="st st-wired">Wired</span><span class="detail">Any sorted <code>Plan</code> feeds <code>Merge</code></span></td>
+        </tr>
+
+        <tr data-cat="probe">
+          <td data-th="Capability"><strong>Reverse-order encoding canonicalization</strong><span class="detail">Decode backward without post-decode reversal</span></td>
+          <td data-th="Vortex"><span class="st st-plan">Planned</span><span class="detail"><code>BitPacked</code>, <code>FOR</code>, <code>RunEnd</code>, <code>Dict</code>, <code>VarBinView</code> reverse kernels</span></td>
+          <td data-th="Parquet"><span class="st st-na">—</span><span class="detail">Stream-compressed pages decode forward only</span></td>
+          <td data-th="Iceberg / Delta"><span class="st st-part">Partial</span><span class="detail">Reverse file order trivial; intra-file depends on format</span></td>
+          <td data-th="ORC &amp; .duckdb"><span class="st st-na">—</span><span class="detail">Forward block decompression</span></td>
+          <td data-th="Custom Layout"><span class="st st-plan">Planned</span><span class="detail">Optional reverse decode hook</span></td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <section class="prose">
+    <h2 id="next-steps">Key architectural takeaways</h2>
+    <p>Two structural patterns stand out across both matrices. First, putting the execution core (work-stealing frontier, 3-valued zone evidence, dictionary pushdown, segment coalescing, memory budgeting, probes and merges) behind <code>Worker::drive</code> means every new host engine inherits almost the entire optimization stack on day one, leaving only query-planner rewrites—such as Top-K late materialization, best-first scheduling hints and aggregate pushdown—to the host optimizer.</p>
+    <p>Second, the biggest remaining step-change across both hosts and formats is generalizing top-down <code>FieldMask</code> pruning into full narrowed <code>BoundExpression</code> pushdown: pushing expressions directly into nested <code>Plan::List</code> element zonemaps, <code>Plan::Dict</code> / <code>RunEnd</code> compressed-domain <code>GROUP BY</code> and custom layouts unlocks every remaining column- and encoding-level optimization through one uniform IR seam.</p>
+  </section>
+</main>
+<div id="sp-chapter-foot"></div>
+
+<script src="data.js"></script>
+<script src="glossary.js"></script>
+<script src="glossary/why.js"></script>
+<script src="glossary/plan.js"></script>
+<script src="glossary/execution.js"></script>
+<script src="glossary/io.js"></script>
+<script src="glossary/patterns.js"></script>
+<script src="glossary/evidence.js"></script>
+<script src="shell.js"></script>
+<script src="fig.js"></script>
+<script src="figs/matrix.js"></script>
+</body>
+</html>
