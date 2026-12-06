@@ -125,11 +125,11 @@
         </tr>
 
         <tr data-cat="exec">
-          <td data-th="Feature"><strong>Bounded memory &amp; host pool accounting</strong><span class="detail">Exact segment byte cap + Pioneer deadlock freedom</span></td>
-          <td data-th="Core"><span class="st st-wired">Wired</span><span class="detail"><code>SegmentBudget</code> + <code>HostMemoryAccountant</code></span></td>
-          <td data-th="DataFusion"><span class="st st-wired">Wired</span><span class="detail"><code>DataFusionMemoryAccountant</code> (<code>FairSpillPool</code>)</span></td>
-          <td data-th="DuckDB"><span class="st st-part">Partial</span><span class="detail">Query-scoped <code>SegmentBudget</code>; DuckDB <code>BufferManager</code> hook planned</span></td>
-          <td data-th="Embedded"><span class="st st-wired">Wired</span><span class="detail"><code>ScanRuntime</code> shared budget + <code>S3FifoCache</code></span></td>
+          <td data-th="Feature"><strong>Bounded memory &amp; host pool accounting</strong><span class="detail">Exact segment byte cap + host allocator + Pioneer deadlock freedom</span></td>
+          <td data-th="Core"><span class="st st-wired">Wired</span><span class="detail"><code>SegmentBudget</code>, <code>HostMemoryAccountant</code> &amp; <code>ScanV3SessionExt</code></span></td>
+          <td data-th="DataFusion"><span class="st st-wired">Wired</span><span class="detail"><code>DataFusionMemoryAccountant</code> (<code>FairSpillPool</code>) + <code>ScanV3SessionExt</code></span></td>
+          <td data-th="DuckDB"><span class="st st-wired">Wired</span><span class="detail"><code>DuckDbAllocator</code> (<code>duckdb_malloc</code>/<code>duckdb_free</code>) + <code>ScanV3SessionExt</code></span></td>
+          <td data-th="Embedded"><span class="st st-wired">Wired</span><span class="detail"><code>ScanRuntime</code> shared budget + <code>SegmentPageCache</code> (S3-FIFO)</span></td>
         </tr>
 
         <tr data-cat="exec">
@@ -217,11 +217,11 @@
         </tr>
 
         <tr data-cat="proj">
-          <td data-th="Feature"><strong>Full narrowed <code>BoundExpression</code> pushdown</strong><span class="detail">Push expressions into nested layouts &amp; element zonemaps</span></td>
-          <td data-th="Core"><span class="st st-plan">Planned</span><span class="detail">Replace mask-only descent with narrowed <code>BoundExpression</code></span></td>
-          <td data-th="DataFusion"><span class="st st-part">Partial</span><span class="detail">Top-level projection exprs pushed; nested element pushdown planned</span></td>
-          <td data-th="DuckDB"><span class="st st-part">Partial</span><span class="detail"><code>projection_expression_pushdown</code> at struct level</span></td>
-          <td data-th="Embedded"><span class="st st-plan">Planned</span><span class="detail">Unifies <code>List</code> zonemap, <code>Dict</code> &amp; custom <code>NestedNode</code> pushdown</span></td>
+          <td data-th="Feature"><strong>Narrowed <code>ScanQuery</code> expression &amp; agg pushdown</strong><span class="detail">Push filters, projections &amp; aggregates into nested &amp; custom layouts</span></td>
+          <td data-th="Core"><span class="st st-wired">Wired</span><span class="detail"><code>ScanQuery</code> (<code>filters</code>, <code>output</code>, <code>field_masks</code>, <code>has_opaque_filters</code>)</span></td>
+          <td data-th="DataFusion"><span class="st st-wired">Wired</span><span class="detail">Plumbed through <code>VortexQueryPlan</code> &amp; <code>VortexLowerCx::scan_query()</code></span></td>
+          <td data-th="DuckDB"><span class="st st-wired">Wired</span><span class="detail">Plumbed through <code>VortexQueryPlan</code> &amp; <code>VortexLowerCx::scan_query()</code></span></td>
+          <td data-th="Embedded"><span class="st st-wired">Wired</span><span class="detail">Unifies <code>Struct</code>, <code>List</code> element zonemaps &amp; custom lowerers</span></td>
         </tr>
 
         <tr data-cat="proj">
@@ -275,11 +275,11 @@
         </tr>
 
         <tr data-cat="rewrite">
-          <td data-th="Feature"><strong>Compressed-domain <code>DISTINCT</code> &amp; <code>Dict</code> <code>GROUP BY</code></strong><span class="detail">0-codes distinct + direct code-indexed partial aggregation</span></td>
-          <td data-th="Core"><span class="st st-part">Partial</span><span class="detail"><code>DictHistogram</code> + <code>GroupByKeyNormalizer</code> kernels ready</span></td>
-          <td data-th="DataFusion"><span class="st st-plan">Planned</span><span class="detail">Partial <code>GROUP BY</code> / <code>DISTINCT</code> physical rule over <code>Plan::Dict</code></span></td>
+          <td data-th="Feature"><strong>Compressed-domain <code>DISTINCT</code> &amp; <code>Dict</code> <code>GROUP BY</code></strong><span class="detail">0-I/O constant-zone fold, 0-codes distinct &amp; code-indexed partials</span></td>
+          <td data-th="Core"><span class="st st-wired">Wired</span><span class="detail"><code>Emit::GroupBy</code> + constant-zone fold + 0-codes <code>Dict</code> <code>DISTINCT</code></span></td>
+          <td data-th="DataFusion"><span class="st st-opt">Opt-in</span><span class="detail"><code>VortexGroupByExec</code> in <code>VortexAggregatePushdownRule</code></span></td>
           <td data-th="DuckDB"><span class="st st-plan">Planned</span><span class="detail">Optimizer extension for single-key dict <code>GROUP BY</code></span></td>
-          <td data-th="Embedded"><span class="st st-part">Partial</span><span class="detail">Direct kernel access</span></td>
+          <td data-th="Embedded"><span class="st st-wired">Wired</span><span class="detail">Direct <code>Emit::GroupBy</code> streaming partials</span></td>
         </tr>
 
         <tr data-cat="rewrite">
@@ -490,12 +490,12 @@
         </tr>
 
         <tr data-cat="stats">
-          <td data-th="Capability"><strong>Nested element zonemap pushdown</strong><span class="detail">Filter &amp; prune inside list element sub-layouts</span></td>
-          <td data-th="Vortex"><span class="st st-plan">Planned</span><span class="detail">Requires narrowed <code>BoundExpression</code> descent + element zonemap</span></td>
+          <td data-th="Capability"><strong>Nested element zonemap &amp; <code>ScanQuery</code> pushdown</strong><span class="detail">Filter &amp; fold aggregates inside nested struct &amp; list sub-layouts</span></td>
+          <td data-th="Vortex"><span class="st st-wired">Wired</span><span class="detail"><code>ScanQuery</code> narrows <code>Struct</code>/<code>List</code> filters &amp; <code>ListSum</code> aggregates</span></td>
           <td data-th="Parquet"><span class="st st-na">—</span><span class="detail">No per-element zonemaps in Dremel pages</span></td>
           <td data-th="Iceberg / Delta"><span class="st st-na">—</span><span class="detail">Manifest stats track top-level/struct leaves only</span></td>
           <td data-th="ORC &amp; .duckdb"><span class="st st-na">—</span><span class="detail">No nested element zonemaps</span></td>
-          <td data-th="Custom Layout"><span class="st st-plan">Planned</span><span class="detail">Expression-aware <code>NestedNode</code> / <code>LazyNode</code></span></td>
+          <td data-th="Custom Layout"><span class="st st-wired">Wired</span><span class="detail"><code>VortexLowerCx::scan_query()</code> for custom lowerers</span></td>
         </tr>
 
         <tr class="cat-row" data-cat="probe"><td colspan="6">Random Access, Compressed Probes &amp; Compaction</td></tr>
@@ -542,7 +542,7 @@
   <section class="prose">
     <h2 id="next-steps">Key architectural takeaways</h2>
     <p>Two structural patterns stand out across both matrices. First, putting the execution core (work-stealing frontier, 3-valued zone evidence, dictionary pushdown, segment coalescing, memory budgeting, probes and merges) behind <code>Worker::drive</code> means every new host engine inherits almost the entire optimization stack on day one, leaving only query-planner rewrites—such as Top-K late materialization, best-first scheduling hints and aggregate pushdown—to the host optimizer.</p>
-    <p>Second, the biggest remaining step-change across both hosts and formats is generalizing top-down <code>FieldMask</code> pruning into full narrowed <code>BoundExpression</code> pushdown: pushing expressions directly into nested <code>Plan::List</code> element zonemaps, <code>Plan::Dict</code> / <code>RunEnd</code> compressed-domain <code>GROUP BY</code> and custom layouts unlocks every remaining column- and encoding-level optimization through one uniform IR seam.</p>
+    <p>Second, generalizing top-down <code>FieldMask</code> pruning into unified narrowed <code>ScanQuery</code> pushdown and compressed-domain <code>Emit::GroupBy</code> execution lets filters, projections, constant-zone folds, and <code>Plan::Dict</code> / <code>Plan::List</code> aggregates descend through one uniform IR seam—leaving reverse-order encoding canonicalization and <code>OR</code>-branch advisory envelopes as the main remaining roadmap items.</p>
   </section>
 </main>
 <div id="sp-chapter-foot"></div>
