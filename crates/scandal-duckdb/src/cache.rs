@@ -13,6 +13,9 @@ use scandal::host::{HostIoDriver, LocalFileDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::kernel::CoalesceConfig;
 use scandal::plan::{IoCx, Plan};
+use crate::http_driver::{
+    HttpRangeDriver, http_get_range_sync, http_head_len_sync, is_http_url,
+};
 use scandal_duckdb_format::{DuckDbDatabase, DuckDbFileHeader};
 use scandal_parquet::ParquetPlanBuilder;
 use scandal_vortex::VortexPlanBuilder;
@@ -38,15 +41,22 @@ struct FileStatKey {
     modified: Option<SystemTime>,
 }
 
+/// Backing storage handle for a cached plan.
+#[derive(Clone)]
+pub(crate) enum SourceBacking {
+    Local(Arc<File>),
+    Http(String),
+}
+
 struct CachedDuckDbEntry {
-    file: Arc<File>,
+    backing: SourceBacking,
     object_id: ObjectId,
     database: Arc<DuckDbDatabase>,
     table_plans: RwLock<FxHashMap<String, Arc<Plan>>>,
 }
 
 struct CachedFlatFileEntry {
-    file: Arc<File>,
+    backing: SourceBacking,
     object_id: ObjectId,
     plan: Arc<Plan>,
 }
@@ -78,23 +88,32 @@ pub(crate) fn shared_session() -> &'static VortexSession {
 
 /// Cached, ready-to-scan file handle and lowered `scandal::Plan`.
 pub(crate) struct LoadedSourcePlan {
-    pub(crate) file: Arc<File>,
+    pub(crate) backing: SourceBacking,
     pub(crate) file_len: u64,
     pub(crate) object_id: ObjectId,
     pub(crate) plan: Arc<Plan>,
 }
 
 impl LoadedSourcePlan {
-    /// Opens or reuses a checksum-validated `.duckdb` table plan.
+    /// Opens or reuses a checksum-validated `.duckdb` table plan (local file or `http://`).
     pub(crate) fn open_duckdb_table(path: &str, table_name: &str) -> VortexResult<Self> {
-        let probe_file = Arc::new(
-            File::open(path).map_err(|e| vortex_err!("failed to open DuckDB file '{path}': {e}"))?,
-        );
-        let file_len = probe_file
-            .metadata()
-            .map_err(|e| vortex_err!("failed to stat DuckDB file '{path}': {e}"))?
-            .len();
-        let hdr_bytes = read_prefix_at_zero(probe_file.as_ref(), file_len)?;
+        let (backing, file_len, hdr_bytes) = if is_http_url(path) {
+            let len = http_head_len_sync(path)?;
+            let prefix_len = len.min(DUCKDB_HEADER_PREFIX_LEN as u64);
+            let buf = http_get_range_sync(path, 0, prefix_len)?;
+            (SourceBacking::Http(path.to_owned()), len, buf.as_ref().to_vec())
+        } else {
+            let probe_file = Arc::new(
+                File::open(path)
+                    .map_err(|e| vortex_err!("failed to open DuckDB file '{path}': {e}"))?,
+            );
+            let file_len = probe_file
+                .metadata()
+                .map_err(|e| vortex_err!("failed to stat DuckDB file '{path}': {e}"))?
+                .len();
+            let hdr_bytes = read_prefix_at_zero(probe_file.as_ref(), file_len)?;
+            (SourceBacking::Local(probe_file), file_len, hdr_bytes)
+        };
         let hdr = DuckDbFileHeader::parse_prefix(&hdr_bytes)?;
         let key = DuckDbCacheKey {
             path: path.to_owned(),
@@ -108,25 +127,39 @@ impl LoadedSourcePlan {
             Arc::clone(existing)
         } else {
             let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+            let coalesce = match &backing {
+                SourceBacking::Local(_) => CoalesceConfig::nvme(),
+                SourceBacking::Http(_) => CoalesceConfig::object_store(),
+            };
             let obj_id = scheduler.register(ObjectSpec::new(
                 ObjectIdentity::named(path),
                 MAX_DUCKDB_SCAN_THREADS,
-                Some(CoalesceConfig::nvme()),
+                Some(coalesce),
                 Some(file_len),
             ));
-            let driver = LocalFileDriver::new();
-            driver.insert(obj_id, Arc::clone(&probe_file), file_len);
+            let driver: Arc<dyn HostIoDriver> = match &backing {
+                SourceBacking::Local(f) => {
+                    let d = LocalFileDriver::new();
+                    d.insert(obj_id, Arc::clone(f), file_len);
+                    Arc::new(d)
+                }
+                SourceBacking::Http(url) => {
+                    let d = HttpRangeDriver::new();
+                    d.insert(obj_id, url.clone(), file_len);
+                    Arc::new(d)
+                }
+            };
 
             let scope = scheduler.scope();
             let mut io_session = scheduler.session(&scope);
             let mut io_cx = IoCx::new(&scheduler, &mut io_session, Some(&scope));
             let db = Arc::new(drive_sans_io_sync(
                 &scheduler,
-                &driver,
+                driver.as_ref(),
                 DuckDbDatabase::open(obj_id, &mut io_cx),
             )?);
             let created = Arc::new(CachedDuckDbEntry {
-                file: Arc::clone(&probe_file),
+                backing: backing.clone(),
                 object_id: obj_id,
                 database: db,
                 table_plans: RwLock::new(FxHashMap::default()),
@@ -137,7 +170,7 @@ impl LoadedSourcePlan {
 
         if let Some(plan) = entry.table_plans.read().get(table_name) {
             return Ok(Self {
-                file: Arc::clone(&entry.file),
+                backing: entry.backing.clone(),
                 file_len,
                 object_id: entry.object_id,
                 plan: Arc::clone(plan),
@@ -150,15 +183,77 @@ impl LoadedSourcePlan {
             .write()
             .insert(table_name.to_owned(), Arc::clone(&plan));
         Ok(Self {
-            file: Arc::clone(&entry.file),
+            backing: entry.backing.clone(),
             file_len,
             object_id: entry.object_id,
             plan,
         })
     }
 
-    /// Opens or reuses a stat-validated `.parquet` plan.
+    /// Opens or reuses a stat-validated `.parquet` plan (local file or `http://`).
     pub(crate) fn open_parquet_file(path: &str) -> VortexResult<Self> {
+        if is_http_url(path) {
+            let file_len = http_head_len_sync(path)?;
+            let key = FileStatKey {
+                path: path.to_owned(),
+                file_len,
+                modified: None,
+            };
+            if let Some(existing) = PARQUET_CACHE.read().get(&key) {
+                return Ok(Self {
+                    backing: existing.backing.clone(),
+                    file_len,
+                    object_id: existing.object_id,
+                    plan: Arc::clone(&existing.plan),
+                });
+            }
+            let scheduler = IoScheduler::new(IoLimits::unlimited(), None);
+            let obj_id = scheduler.register(ObjectSpec::new(
+                ObjectIdentity::named(path),
+                MAX_DUCKDB_SCAN_THREADS,
+                Some(CoalesceConfig::object_store()),
+                Some(file_len),
+            ));
+            let tail_len = file_len.min(512 * 1024);
+            let tail_start = file_len - tail_len;
+            let tail_buf = http_get_range_sync(path, tail_start, file_len)?;
+            let tail_bytes = bytes::Bytes::copy_from_slice(tail_buf.as_ref());
+            let mut reader = parquet::file::metadata::ParquetMetaDataReader::new()
+                .with_page_index_policy(parquet::file::metadata::PageIndexPolicy::Optional);
+            let meta = if reader.try_parse_sized(&tail_bytes, file_len).is_ok() {
+                reader.finish().map_err(|e| vortex_err!("parse parquet footer: {e}"))?
+            } else {
+                // Fallback: fetch full footer using exact footer length from last 8 bytes
+                let footer_len = u64::from(u32::from_le_bytes(
+                    tail_bytes[tail_bytes.len() - 8..tail_bytes.len() - 4]
+                        .try_into()
+                        .map_err(|_| vortex_err!("short parquet tail"))?,
+                ));
+                let full_tail = http_get_range_sync(path, file_len - footer_len - 8, file_len)?;
+                let full_bytes = bytes::Bytes::copy_from_slice(full_tail.as_ref());
+                let mut r2 = parquet::file::metadata::ParquetMetaDataReader::new()
+                    .with_page_index_policy(parquet::file::metadata::PageIndexPolicy::Optional);
+                r2.try_parse_sized(&full_bytes, file_len)
+                    .map_err(|e| vortex_err!("parse parquet footer fallback: {e}"))?;
+                r2.finish().map_err(|e| vortex_err!("finish parquet footer: {e}"))?
+            };
+            let plan = ParquetPlanBuilder::new(shared_session().clone(), obj_id)
+                .build(Arc::new(meta))?;
+            let backing = SourceBacking::Http(path.to_owned());
+            let entry = Arc::new(CachedFlatFileEntry {
+                backing: backing.clone(),
+                object_id: obj_id,
+                plan: Arc::clone(&plan),
+            });
+            PARQUET_CACHE.write().insert(key, entry);
+            return Ok(Self {
+                backing,
+                file_len,
+                object_id: obj_id,
+                plan,
+            });
+        }
+
         let file = Arc::new(
             File::open(path)
                 .map_err(|e| vortex_err!("failed to open Parquet file '{path}': {e}"))?,
@@ -174,7 +269,7 @@ impl LoadedSourcePlan {
         };
         if let Some(existing) = PARQUET_CACHE.read().get(&key) {
             return Ok(Self {
-                file: Arc::clone(&existing.file),
+                backing: existing.backing.clone(),
                 file_len,
                 object_id: existing.object_id,
                 plan: Arc::clone(&existing.plan),
@@ -195,37 +290,50 @@ impl LoadedSourcePlan {
                 .map_err(|e| vortex_err!("failed to parse Parquet metadata for '{path}': {e}"))?,
         );
         let plan = ParquetPlanBuilder::new(shared_session().clone(), obj_id).build(meta)?;
+        let backing = SourceBacking::Local(file);
         let entry = Arc::new(CachedFlatFileEntry {
-            file: Arc::clone(&file),
+            backing: backing.clone(),
             object_id: obj_id,
             plan: Arc::clone(&plan),
         });
         PARQUET_CACHE.write().insert(key, entry);
         Ok(Self {
-            file,
+            backing,
             file_len,
             object_id: obj_id,
             plan,
         })
     }
 
-    /// Opens or reuses a stat-validated `.vortex` plan.
+    /// Opens or reuses a stat-validated `.vortex` plan (local file or `http://`).
     pub(crate) fn open_vortex_file(path: &str) -> VortexResult<Self> {
-        let file = Arc::new(
-            File::open(path).map_err(|e| vortex_err!("failed to open Vortex file '{path}': {e}"))?,
-        );
-        let fmeta = file
-            .metadata()
-            .map_err(|e| vortex_err!("failed to stat Vortex file '{path}': {e}"))?;
-        let file_len = fmeta.len();
-        let key = FileStatKey {
-            path: path.to_owned(),
-            file_len,
-            modified: fmeta.modified().ok(),
+        let (backing, file_len, key) = if is_http_url(path) {
+            let file_len = http_head_len_sync(path)?;
+            let key = FileStatKey {
+                path: path.to_owned(),
+                file_len,
+                modified: None,
+            };
+            (SourceBacking::Http(path.to_owned()), file_len, key)
+        } else {
+            let file = Arc::new(
+                File::open(path)
+                    .map_err(|e| vortex_err!("failed to open Vortex file '{path}': {e}"))?,
+            );
+            let fmeta = file
+                .metadata()
+                .map_err(|e| vortex_err!("failed to stat Vortex file '{path}': {e}"))?;
+            let file_len = fmeta.len();
+            let key = FileStatKey {
+                path: path.to_owned(),
+                file_len,
+                modified: fmeta.modified().ok(),
+            };
+            (SourceBacking::Local(file), file_len, key)
         };
         if let Some(existing) = VORTEX_CACHE.read().get(&key) {
             return Ok(Self {
-                file: Arc::clone(&existing.file),
+                backing: existing.backing.clone(),
                 file_len,
                 object_id: existing.object_id,
                 plan: Arc::clone(&existing.plan),
@@ -233,14 +341,28 @@ impl LoadedSourcePlan {
         }
 
         let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+        let coalesce = match &backing {
+            SourceBacking::Local(_) => CoalesceConfig::nvme(),
+            SourceBacking::Http(_) => CoalesceConfig::object_store(),
+        };
         let obj_id = scheduler.register(ObjectSpec::new(
             ObjectIdentity::named(path),
             MAX_DUCKDB_SCAN_THREADS,
-            Some(CoalesceConfig::nvme()),
+            Some(coalesce),
             Some(file_len),
         ));
-        let driver = LocalFileDriver::new();
-        driver.insert(obj_id, Arc::clone(&file), file_len);
+        let driver: Arc<dyn HostIoDriver> = match &backing {
+            SourceBacking::Local(f) => {
+                let d = LocalFileDriver::new();
+                d.insert(obj_id, Arc::clone(f), file_len);
+                Arc::new(d)
+            }
+            SourceBacking::Http(url) => {
+                let d = HttpRangeDriver::new();
+                d.insert(obj_id, url.clone(), file_len);
+                Arc::new(d)
+            }
+        };
 
         let scope = scheduler.scope();
         let mut io_session = scheduler.session(&scope);
@@ -248,17 +370,17 @@ impl LoadedSourcePlan {
         let builder = VortexPlanBuilder::new(shared_session().clone(), obj_id);
         let (_footer, plan) = drive_sans_io_sync(
             &scheduler,
-            &driver,
+            driver.as_ref(),
             builder.open_pruned_sans_io(Some(file_len), &[], &mut io_cx),
         )?;
         let entry = Arc::new(CachedFlatFileEntry {
-            file: Arc::clone(&file),
+            backing: backing.clone(),
             object_id: obj_id,
             plan: Arc::clone(&plan),
         });
         VORTEX_CACHE.write().insert(key, entry);
         Ok(Self {
-            file,
+            backing,
             file_len,
             object_id: obj_id,
             plan,
@@ -268,7 +390,7 @@ impl LoadedSourcePlan {
 
 fn drive_sans_io_sync<T>(
     scheduler: &IoScheduler,
-    driver: &LocalFileDriver,
+    driver: &dyn HostIoDriver,
     fut: impl Future<Output = VortexResult<T>>,
 ) -> VortexResult<T> {
     let mut pinned = Box::pin(fut);

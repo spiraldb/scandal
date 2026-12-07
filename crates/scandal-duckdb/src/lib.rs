@@ -9,8 +9,8 @@
 mod c_api;
 mod cache;
 mod filter;
+mod http_driver;
 
-use std::fs::File;
 use std::sync::Arc;
 
 use scandal::budget::SegmentBudget;
@@ -35,8 +35,9 @@ pub use vortex_duckdb::duckdb::{
 };
 
 use crate::c_api::{BindInfo, InitInfo, TableFunction, register_table_function};
-use crate::cache::{LoadedSourcePlan, MAX_DUCKDB_SCAN_THREADS, shared_session};
+use crate::cache::{LoadedSourcePlan, MAX_DUCKDB_SCAN_THREADS, SourceBacking, shared_session};
 use crate::filter::ParsedFilterClause;
+use crate::http_driver::HttpRangeDriver;
 
 const CONVERSION_CACHE_RESET_INTERVAL: usize = 256;
 const DEFAULT_SEGMENT_BUDGET_BYTES: usize = 256 * 1024 * 1024;
@@ -53,7 +54,7 @@ pub fn register_scandal_functions(conn: &ConnectionRef) -> VortexResult<()> {
 /// Bind data shared immutably across DuckDB worker threads.
 pub struct ScandalBindData {
     path: String,
-    file: Arc<File>,
+    backing: SourceBacking,
     file_len: u64,
     expected_object_id: ObjectId,
     plan: Arc<Plan>,
@@ -111,8 +112,15 @@ impl LocalScanState {
                     }
                     return Ok(Some(arr));
                 }
-                Progress::Yield | Progress::Blocked(_) => {
+                Progress::Yield => {
                     let _ = init.io_driver.drive_sync(init.scan.scheduler(), 32);
+                }
+                Progress::Blocked(waiter) => {
+                    let driven = init.io_driver.drive_sync(init.scan.scheduler(), 32);
+                    if driven == 0 {
+                        std::thread::yield_now();
+                        drop(waiter);
+                    }
                 }
                 Progress::Done => {
                     self.done = true;
@@ -336,7 +344,7 @@ fn finish_bind(
 
     Ok(ScandalBindData {
         path,
-        file: loaded.file,
+        backing: loaded.backing,
         file_len: loaded.file_len,
         expected_object_id: loaded.object_id,
         plan: loaded.plan,
@@ -361,10 +369,14 @@ fn init_scan(info: &InitInfo, bind: &ScandalBindData) -> VortexResult<ScandalIni
 
     let budget = Some(SegmentBudget::new(DEFAULT_SEGMENT_BUDGET_BYTES));
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), budget));
+    let coalesce = match &bind.backing {
+        SourceBacking::Local(_) => CoalesceConfig::nvme(),
+        SourceBacking::Http(_) => CoalesceConfig::object_store(),
+    };
     let obj_id = scheduler.register(ObjectSpec::new(
         ObjectIdentity::named(bind.path.as_str()),
         MAX_DUCKDB_SCAN_THREADS,
-        Some(CoalesceConfig::nvme()),
+        Some(coalesce),
         Some(bind.file_len),
     ));
     if obj_id != bind.expected_object_id {
@@ -374,9 +386,18 @@ fn init_scan(info: &InitInfo, bind: &ScandalBindData) -> VortexResult<ScandalIni
             obj_id
         );
     }
-    let driver = LocalFileDriver::new();
-    driver.insert(obj_id, Arc::clone(&bind.file), bind.file_len);
-    let io_driver: Arc<dyn HostIoDriver> = Arc::new(driver);
+    let io_driver: Arc<dyn HostIoDriver> = match &bind.backing {
+        SourceBacking::Local(f) => {
+            let driver = LocalFileDriver::new();
+            driver.insert(obj_id, Arc::clone(f), bind.file_len);
+            Arc::new(driver)
+        }
+        SourceBacking::Http(url) => {
+            let driver = HttpRangeDriver::new();
+            driver.insert(obj_id, url.clone(), bind.file_len);
+            Arc::new(driver)
+        }
+    };
 
     let bound_filter = ParsedFilterClause::bind_all(&bind.filter_clauses, root_dtype)?;
 

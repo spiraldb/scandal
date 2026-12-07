@@ -21,7 +21,7 @@ futures = { version = "0.3.31", default-features = false, features = ["alloc"] }
 object_store = { version = "0.14.2", default-features = false }
 parking_lot = "0.12.5"
 rustc-hash = "2.1.1"
-tokio = { version = "1.52", default-features = false, features = ["sync", "rt", "rt-multi-thread"] }
+tokio = { version = "1.52", default-features = false, features = ["sync", "rt", "rt-multi-thread", "net", "io-util", "time"] }
 vortex = { path = "../../../vortex-wt/scan-engine-api/vortex", default-features = false, features = ["files", "zstd"] }
 vortex-array = { path = "../../../vortex-wt/scan-engine-api/vortex-array", default-features = false }
 vortex-arrow = { path = "../../../vortex-wt/scan-engine-api/vortex-arrow", default-features = false }
