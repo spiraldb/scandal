@@ -1,0 +1,264 @@
+# Scandal Benchmarks
+
+Comprehensive benchmark results comparing **Scandal** (`vortex-scan`) integrations directly against native query engine and format readers across local NVMe and simulated cloud object storage.
+
+---
+
+## Test Environment & Methodology
+
+| Parameter | Configuration |
+| :--- | :--- |
+| **Hardware** | Apple M5 Max |
+| **Local Storage** | Local NVMe SSD |
+| **Simulated Cloud Object Storage (`s3_50ms`)** | In-process throttled `object_store`: `50 ms` time-to-first-byte (TTFB), `100 MiB/s` throughput, `5 MiB` token bucket, `1 MiB` range coalescing |
+| **Native Baselines** | Apache DataFusion `56.0` built-in Parquet reader (`df-parquet`), DuckDB `v2.0.0` `read_parquet` (`duckdb-pq`) & native `.duckdb` storage (`duckdb-db`), `parquet-rs` `60.2` Arrow reader |
+| **GET Counting** | Steady-state data HTTP GETs; an untimed warmup caches footers for every engine and counters reset before timed iterations |
+| **Correctness** | Every SQL query asserts row-count and value parity against the native baseline |
+
+---
+
+## 1. Apache DataFusion 56 — TPC-H (SF=1 & SF=10)
+
+All 22 TPC-H queries run with 16 partitions on both local NVMe and simulated Cloud S3 (`s3_50ms`), comparing DataFusion's native Parquet reader against Scandal reading **the exact same Parquet files** (`DataFusion + Scandal (Parquet)`) and Scandal reading **Vortex files** (`DataFusion + Scandal (Vortex)`).
+
+### Summary Across Scale Factors & Storage Tiers
+
+| Workload | Native DataFusion (Parquet) | DataFusion + Scandal (Parquet) | DataFusion + Scandal (Vortex) |
+| :--- | ---: | ---: | ---: |
+| **TPC-H SF=1 · NVMe (22q)** | `382.8 ms` *(gm `14.4 ms`)* | `339.6 ms` (**1.13×** sum / **1.29×** gm) | `226.5 ms` (**1.69×** sum / **1.98×** gm, 21/22 wins) |
+| **TPC-H SF=1 · Cloud S3 (22q)** | `37.27 s` · `2,005` GETs · `2,174 MiB` | `11.15 s` (**3.34×**) · `234` GETs (**8.6×** fewer) | `6.73 s` (**5.54×**, 22/22 wins) · `211` GETs (**9.5×** fewer) · `445 MiB` (**4.9×** less) |
+| **TPC-H SF=10 · NVMe (22q, 86.6M rows)** | `3,373.6 ms` *(gm `107.2 ms`)* | `2,713.1 ms` (**1.24×** sum / **1.39×** gm) | `1,548.0 ms` (**2.18×** sum / **2.89×** gm) |
+| **TPC-H SF=10 · Cloud S3 (22q, 86.6M rows)** | `125.97 s` · `18,231` GETs | `59.95 s` (**2.10×** sum / **3.15×** gm, 20/22 wins) · `5,416` GETs (**3.4×** fewer) | `36.52 s` (**3.45×** sum / **4.64×** gm, 22/22 wins) · `1,665` GETs (**11.0×** fewer) |
+
+### TPC-H SF=1 Per-Query Breakdown — Local NVMe (22 Queries, Median ms)
+
+| Query | Native DF (Parquet) | DF + Scandal (Parquet) | Speedup (PQ) | DF + Scandal (Vortex) | Speedup (VX) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| **Q1** | `20.00 ms` | `22.37 ms` | `0.89×` | `20.50 ms` | `0.98×` |
+| **Q2** | `11.59 ms` | `11.82 ms` | `0.98×` | `8.80 ms` | **1.32×** |
+| **Q3** | `10.05 ms` | `6.84 ms` | **1.47×** | `4.80 ms` | **2.09×** |
+| **Q4** | `4.76 ms` | `2.65 ms` | **1.80×** | `2.58 ms` | **1.84×** |
+| **Q5** | `11.37 ms` | `6.58 ms` | **1.73×** | `5.44 ms` | **2.09×** |
+| **Q6** | `7.39 ms` | `4.88 ms` | **1.51×** | `1.67 ms` | **4.43×** |
+| **Q7** | `19.19 ms` | `17.24 ms` | **1.11×** | `11.09 ms` | **1.73×** |
+| **Q8** | `21.73 ms` | `14.87 ms` | **1.46×** | `10.32 ms` | **2.11×** |
+| **Q9** | `34.79 ms` | `36.07 ms` | `0.96×` | `19.40 ms` | **1.79×** |
+| **Q10** | `23.48 ms` | `10.09 ms` | **2.33×** | `10.62 ms` | **2.21×** |
+| **Q11** | `7.76 ms` | `8.36 ms` | `0.93×` | `5.40 ms` | **1.44×** |
+| **Q12** | `10.46 ms` | `8.57 ms` | **1.22×** | `4.82 ms` | **2.17×** |
+| **Q13** | `10.61 ms` | `8.48 ms` | **1.25×** | `6.83 ms` | **1.55×** |
+| **Q14** | `10.16 ms` | `3.57 ms` | **2.85×** | `2.27 ms` | **4.48×** |
+| **Q15** | `14.29 ms` | `7.38 ms` | **1.94×** | `4.69 ms` | **3.05×** |
+| **Q16** | `9.31 ms` | `6.64 ms` | **1.40×** | `5.90 ms` | **1.58×** |
+| **Q17** | `24.26 ms` | `26.98 ms` | `0.90×` | `10.62 ms` | **2.28×** |
+| **Q18** | `64.15 ms` | `67.57 ms` | `0.95×` | `56.83 ms` | **1.13×** |
+| **Q19** | `20.48 ms` | `25.85 ms` | `0.79×` | `6.87 ms` | **2.98×** |
+| **Q20** | `13.79 ms` | `10.10 ms` | **1.37×** | `6.32 ms` | **2.18×** |
+| **Q21** | `25.83 ms` | `26.93 ms` | `0.96×` | `16.61 ms` | **1.56×** |
+| **Q22** | `7.35 ms` | `5.79 ms` | **1.27×** | `4.16 ms` | **1.77×** |
+| **Total (Sum)** | **`382.80 ms`** | **`339.63 ms`** | **1.13×** | **`226.54 ms`** | **1.69×** |
+| **Geomean** | **`14.41 ms`** | **`11.17 ms`** | **1.29×** | **`7.29 ms`** | **1.98×** |
+
+### TPC-H SF=1 Per-Query Breakdown — Simulated Cloud S3 (`s3_50ms`, 22 Queries)
+
+| Query | Native DF (Parquet) | DF + Scandal (Parquet) | DF + Scandal (Vortex) | Best Speedup vs Native PQ |
+| :--- | ---: | ---: | ---: | ---: |
+| **Q1** | `958.6 ms` (`52` GETs) | `607.3 ms` (`8` GETs) | `240.0 ms` (`6` GETs) | **3.99×** |
+| **Q2** | `1,660.7 ms` (`73` GETs) | `178.3 ms` (`9` GETs) | `227.8 ms` (`11` GETs) | **9.31×** |
+| **Q3** | `1,367.1 ms` (`36` GETs) | `407.5 ms` (`7` GETs) | `393.6 ms` (`9` GETs) | **3.47×** |
+| **Q4** | `1,076.6 ms` (`10` GETs) | `296.8 ms` (`50` GETs) | `223.2 ms` (`5` GETs) | **4.82×** |
+| **Q5** | `1,419.6 ms` (`45` GETs) | `684.0 ms` (`12` GETs) | `230.6 ms` (`11` GETs) | **6.16×** |
+| **Q6** | `1,322.5 ms` (`45` GETs) | `110.2 ms` (`1` GET) | `281.3 ms` (`6` GETs) | **12.00×** |
+| **Q7** | `1,864.0 ms` (`116` GETs) | `351.0 ms` (`8` GETs) | `223.9 ms` (`14` GETs) | **8.32×** |
+| **Q8** | `2,406.1 ms` (`108` GETs) | `699.9 ms` (`14` GETs) | `421.4 ms` (`14` GETs) | **5.71×** |
+| **Q9** | `2,434.1 ms` (`234` GETs) | `798.2 ms` (`13` GETs) | `518.9 ms` (`12` GETs) | **4.69×** |
+| **Q10** | `1,390.3 ms` (`25` GETs) | `358.7 ms` (`7` GETs) | `333.7 ms` (`8` GETs) | **4.17×** |
+| **Q11** | `765.6 ms` (`46` GETs) | `236.5 ms` (`6` GETs) | `222.0 ms` (`6` GETs) | **3.45×** |
+| **Q12** | `1,520.0 ms` (`51` GETs) | `181.6 ms` (`13` GETs) | `478.0 ms` (`11` GETs) | **8.37×** |
+| **Q13** | `291.8 ms` (`44` GETs) | `130.0 ms` (`2` GETs) | `179.4 ms` (`3` GETs) | **2.24×** |
+| **Q14** | `1,451.4 ms` (`16` GETs) | `124.7 ms` (`2` GETs) | `177.1 ms` (`6` GETs) | **11.64×** |
+| **Q15** | `2,293.7 ms` (`29` GETs) | `185.2 ms` (`3` GETs) | `291.2 ms` (`11` GETs) | **12.38×** |
+| **Q16** | `1,135.4 ms` (`37` GETs) | `114.6 ms` (`3` GETs) | `122.5 ms` (`3` GETs) | **9.90×** |
+| **Q17** | `2,967.0 ms` (`211` GETs) | `1,305.9 ms` (`16` GETs) | `425.8 ms` (`16` GETs) | **6.97×** |
+| **Q18** | `2,612.9 ms` (`229` GETs) | `1,369.3 ms` (`18` GETs) | `326.0 ms` (`14` GETs) | **8.01×** |
+| **Q19** | `2,437.9 ms` (`259` GETs) | `677.9 ms` (`6` GETs) | `317.7 ms` (`10` GETs) | **7.67×** |
+| **Q20** | `1,829.7 ms` (`73` GETs) | `187.2 ms` (`5` GETs) | `327.4 ms` (`11` GETs) | **9.77×** |
+| **Q21** | `3,618.3 ms` (`235` GETs) | `2,022.2 ms` (`28` GETs) | `587.9 ms` (`20` GETs) | **6.15×** |
+| **Q22** | `442.6 ms` (`31` GETs) | `169.9 ms` (`3` GETs) | `176.8 ms` (`4` GETs) | **2.61×** |
+| **Total (22q)** | **`37.27 s`** (`2,005` GETs) | **`11.15 s`** (`234` GETs · **3.34×**) | **`6.73 s`** (`211` GETs · **5.54×**) | **22/22 wins** |
+
+Across SF=1 S3, dynamic join-filter pushdown pruned **4,194** Vortex zones and **664** Parquet row groups mid-flight (e.g., Q5 dynamically pruned 620 Vortex zones and 86 Parquet row groups).
+
+---
+
+## 2. Apache DataFusion 56 — ClickBench & Opt-In Optimizer Rules
+
+### Full 43-Query ClickBench Suite (NVMe)
+
+| Engine | Total Time (43q) | Geomean | Speedup vs Native PQ | Wins |
+| :--- | ---: | ---: | ---: | ---: |
+| **Native DataFusion (Parquet)** | `11,453.2 ms` | `82.52 ms` | `1.00×` | — |
+| **DataFusion + Scandal (Vortex)** | **`6,767.7 ms`** | **`46.22 ms`** | **1.69×** sum / **1.79×** gm | **39 / 43** |
+
+### 3-Way ClickBench Comparison (1M Rows, NVMe, 5 Representative Queries)
+
+| Query | Native DF (Parquet) | DF + Scandal (Parquet) | DF + Scandal (Vortex) |
+| :--- | ---: | ---: | ---: |
+| **CB-Q0** (`COUNT(*)`) | `0.18 ms` | `0.05 ms` (**3.60×**) | `0.05 ms` (**3.60×**) |
+| **CB-Q1** (Selective filter) | `0.66 ms` | `0.93 ms` (`0.71×`) | `0.45 ms` (**1.47×**) |
+| **CB-Q20** (Substring scan) | `3.56 ms` | `3.07 ms` (**1.16×**) | `1.43 ms` (**2.49×**) |
+| **CB-Q23** (`URL LIKE` + `GROUP BY`) | `4.65 ms` | `3.90 ms` (**1.19×**) | `2.52 ms` (**1.85×**) |
+| **CB-Q29** (`GROUP BY UserID`) | `4.16 ms` | `3.44 ms` (**1.21×**) | `3.00 ms` (**1.39×**) |
+| **Total (5q)** | **`13.21 ms`** | **`11.39 ms`** (**1.16×** sum / **1.34×** gm) | **`7.45 ms`** (**1.77×** sum / **2.02×** gm) |
+
+On **10M-row ClickBench over Cloud S3 (`s3_50ms`)**:
+- **CB-Q0 (`COUNT(*)`)**: `0.56 ms` (`0` data GETs via exact statistics) vs `1,558.0 ms` on native DataFusion Parquet.
+- **CB-Q23 (`URL LIKE` + `GROUP BY`, Parquet)**: `1,549.7 ms` (**17 GETs**) vs `2,374.1 ms` (**1,501 GETs**) on native DataFusion Parquet (**88×** fewer HTTP GETs, **1.53×** faster).
+- **CB-Q20 (Substring scan)**: `1,461.9 ms` (`48` GETs) vs `2,217.2 ms` (`101` GETs) on native DataFusion Parquet (**1.52×** faster).
+
+### Opt-In DataFusion Physical Optimizer Rules (`optimizer_rules_bench`)
+
+Comparing default scan execution against Scandal's opt-in DataFusion physical optimizer rules (5/5 wins on NVMe & S3):
+
+| Optimizer Rule | Query Pattern | Scandal (Parquet) | Scandal (Vortex) | Cloud S3 I/O Impact |
+| :--- | :--- | ---: | ---: | :--- |
+| **`NestedFieldProjectionRule`** | `SELECT user['address']['zip']` (200K nested rows) | **6.54×** NVMe | **2.76×** NVMe | **27.8×** less S3 MiB (`0 B` sibling column I/O) |
+| **`TopKZoneOrderRule`** | `ORDER BY l_orderkey DESC LIMIT 20` (6M rows) | **6.32×** S3 | **12.62×** NVMe | `95%+` zones pruned before I/O |
+| **`AggregatePushdownRule`** | `COUNT`/`MIN`/`MAX`/`SUM` (6M rows) | **4.50×** NVMe | **3.30×** NVMe | **66×** less S3 MiB |
+| **`SortedProbeRule` (Semi-join)** | Sorted semi-join (6M rows) | **9.87×** NVMe (`1.19 ms`) | **8.34×** NVMe (`0.88 ms`) | Skips non-matching key zones |
+| **`SortedProbeRule` (Anti-join)** | Sorted anti-join (6M rows) | **1.41×** NVMe (`8.25 ms`) | **2.40×** NVMe (`1.59 ms`) | `99.2%` key blocks skipped at `0.01%` keys |
+
+---
+
+## 3. DuckDB v2.0 — Multi-Format Storage, TPC-H, & ClickBench
+
+`scandal-duckdb` integrates Scandal directly into DuckDB v2.0.0 using `vortex-duckdb`'s native C++ `ArrayExporter` (zero Arrow detour) to scan Vortex, Parquet, and `.duckdb` files through a single scan engine.
+
+### 5-Way Storage & Scan Suite (6M-Row `lineitem`, DuckDB v2.0.0, 16 Threads, NVMe)
+
+| Query | Native DuckDB (`.duckdb`)* | Native DuckDB (`read_parquet`) | DuckDB + Scandal (`.duckdb`) | DuckDB + Scandal (Parquet) | DuckDB + Scandal (Vortex) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| **Q1** (7-col aggregate) | `5.01 ms` | `15.04 ms` | `12.85 ms` | `12.56 ms` | **`8.61 ms`** |
+| **Q6** (1.9% selective filter) | `1.07 ms` | `4.18 ms` | `3.17 ms` | `3.85 ms` | **`2.54 ms`** |
+| **Range** (`l_orderkey`) | `0.35 ms` | `1.31 ms` | `0.72 ms` | `0.54 ms` | **`0.50 ms`** |
+| **Wide 2-col projection** | `0.35 ms` | `1.61 ms` | `0.75 ms` | `0.72 ms` | **`0.55 ms`** |
+| **Q14** (`lineitem ⋈ part`) | `2.45 ms` | `4.88 ms` | `3.18 ms` | `4.65 ms` | **`2.79 ms`** |
+| **Total (Median)** | **`9.23 ms`** | **`27.01 ms`** | **`20.66 ms`** (**1.31×** vs PQ) | **`22.32 ms`** (**1.21×** vs PQ, 5/5) | **`15.00 ms`** (**1.80×** vs PQ, 5/5) |
+
+*\*Note: Native `.duckdb` keeps the 79 MiB table pinned inside DuckDB's in-process `BufferManager` with SIMD C++ codecs, whereas `scandal-db` uses scalar pure-Rust `.duckdb` decoders and issues fresh `pread` syscalls per query. Even so, all three Scandal formats beat DuckDB v2.0's built-in `read_parquet` on 5/5 queries.*
+
+### DuckDB Full SQL Suites (NVMe)
+
+| Suite | Native DuckDB (`read_parquet`) | DuckDB + Scandal (Vortex) | Speedup vs Native PQ | Wins |
+| :--- | ---: | ---: | ---: | ---: |
+| **TPC-H SF=1 (22 queries)** | `411.8 ms` *(gm `17.03 ms`)* | **`231.6 ms`** *(gm `9.34 ms`)* | **1.78×** sum / **1.82×** gm | **22 / 22** |
+| **ClickBench (43 queries)** | `11,090.0 ms` *(gm `93.87 ms`)* | **`7,146.6 ms`** *(gm `48.60 ms`)* | **1.55×** sum / **1.93×** gm | **40 / 43** |
+
+### Pure-Rust `.duckdb` Format Reader on Cloud S3 (`s3_50ms`)
+
+Using `scandal-duckdb-format` to read remote `.duckdb` files directly over object storage without C++ DuckDB:
+- **Pipelined 1-RTT open**: `53.3 ms` (`2` GETs, `262 KiB`) on 6M-row `tpch_sf1.duckdb`.
+- **Metadata aggregates (`COUNT(*)`, `MIN`, `MAX`)**: `0` data GETs.
+- **Range pruning (`l_orderkey 100K..120K`)**: `48 / 49` row groups pruned (`-99.4%` data I/O).
+- **Q6 pruning**: `38 / 49` row groups pruned (`-90.2%` data I/O).
+- **Q1 7-column scan throughput**: `87.1 MiB/s` goodput on a `100 MiB/s` link.
+
+---
+
+## 4. Standalone Parquet Reader (`scandal-parquet` vs `parquet-rs`)
+
+Direct comparison of `scandal-parquet` against `parquet-rs`'s `ArrowReader` across 5 workloads on NVMe and simulated Cloud S3 (14/14 wins across the full matrix):
+
+| Workload | NVMe (`parquet-rs`) | NVMe (`scandal-parquet`) | NVMe Speedup | S3 (`parquet-rs`) | S3 (`scandal-parquet`) | S3 GETs |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **TPC-H SF=1 selective filter** (6M rows) | `20.78 ms` | **`0.49 ms`** | **42.4×** | `845.4 ms` | **`108.0 ms`** (**7.8×**) | `43 → 2` |
+| **Nested `List<i32>`** (5K × 4K) | `30.58 ms` | **`0.81 ms`** | **37.8×** | `246.2 ms` | **`118.3 ms`** (**2.1×**) | `4 → 2` |
+| **ClickBench URL `LIKE`** (10M NVMe / 1M S3) | `247.95 ms` | **`16.65 ms`** | **14.9×** | `360.3 ms` | **`169.7 ms`** (**2.1×**) | `106 → 3` (**35.3×**) |
+| **ClickBench / SF=1 projection** | `127.44 ms` | **`10.50 ms`** | **12.1×** | `715.9 ms` | **`112.3 ms`** (**6.4×**) | `33 → 2` |
+| **Shredded Variant** (200K rows, 38 leaves) | `13.76 ms` | **`6.19 ms`** | **2.2×** | `720.6 ms` | **`122.9 ms`** (**5.9×**) | `393 → 2` (**196.5×**) |
+
+Additional standalone milestones:
+- **1,000-column wide table (5 projected, S3)**: `54.35 ms` in **1 HTTP GET** (`734 KiB`).
+- **1,000-file lazy table open**: **0 eager metadata GETs** until files are actually visited.
+- **Standalone Vortex scan (6M `lineitem`, 16T NVMe)**: **`5.49B rows/s`** (`1.09 ms`).
+
+---
+
+## 5. Multi-Query Runtime, Memory Budgets, `Probe`, `Merge`, & Resilience
+
+### 7-Query Simultaneous `ScanRuntime` + `S3FifoCache` (`runtime_bench`)
+
+Seven concurrent TPC-H SF=1 queries (`Q1, Q3, Q5, Q6, Q12, Q14, Q18`) sharing one `ScanRuntime` with a `72 MiB` (`64 MiB` data + `8 MiB` pinned) native `S3FifoCache` inside `FairSpillPool`:
+
+| Configuration | Wall Time (`s3_50ms`) | Speedup vs Native DF PQ | S3 GETs / Cache Hit | NVMe RSS Delta |
+| :--- | ---: | ---: | :--- | ---: |
+| **Native DataFusion (Parquet)** | `8,097.5 ms` | `1.0×` | — | `384.6 MiB` |
+| **Scandal (Parquet) · Cold shared runtime** | `1,440.4 ms` | **5.6×** | `-38.1%` MiB vs isolated | **`127.8 MiB`** (**3.0×** lower) |
+| **Scandal (Parquet) · Warm `S3FifoCache`** | **`383.7 ms`** | **21.1×** | `31` GETs (`84.8%` hit) | `0 B` pool leak |
+| **Scandal (Vortex) · Cold shared runtime** | `787.4 ms` | **10.3×** | `-36.5%` GETs vs isolated | `0 B` pool leak |
+| **Scandal (Vortex) · Warm `S3FifoCache`** | **`88.4 ms`** | **91.6×** | **`0` GETs (`100%` hit)** | `0 B` pool leak |
+
+### Tight Memory Budgets (`sf10_memory_bench`)
+
+- **TPC-H SF=10 Q6 filter (Parquet, NVMe, `64 MiB` `SegmentBudget`)**: **`1.10B rows/s`** (`15.0 GiB/s` logical) at `135 MiB` total process RSS.
+- **TPC-H SF=10 Q1 aggregate (DataFusion, NVMe, `64 MiB` `SegmentBudget`)**: `189.15 ms` with **`+0.1 MiB` RSS delta**.
+
+### `Probe` (Point Lookups & Sorted Semi/Anti-Joins)
+
+| Pattern | Setup | Result |
+| :--- | :--- | :--- |
+| **`Probe::Random` + `S3FifoCache` (Vortex)** | 1,000 row IDs/wave, 6M rows, `s3_50ms` + scan pollution | **`0.50 ms` p50** (**107.1×** faster than uncached), **`99.7%`** hit rate |
+| **`Probe::Random` + `S3FifoCache` (Parquet)** | 1,000 row IDs/wave, 6M rows, `s3_50ms` + scan pollution | **`2.83 ms` p50** (**19.6×** faster than uncached), **`98.6%`** hit rate |
+| **16-Node `ProbeRouter`** | 18% hot-key skew across 16 nodes | Caps max load at **`1.25×`** (vs `3.64×` strict JumpHash), **`92.7%`** hit rate, **3.75×** fewer S3 GETs vs round-robin |
+| **`Probe::Sorted` (Semi-join)** | 0.01% keys, 6M-row Vortex `lineitem`, 8T NVMe / S3 | **19.0×** faster NVMe (`0.63 ms`), **65.0×** fewer S3 bytes (`727/733` zones skipped) |
+| **`Probe::Sorted` (Anti-join / `Exclude`)** | 0.01% keys, 6M rows | Skips **`99.2%`** of key blocks |
+
+### `Merge` (Zero-Recompression LSM Compaction)
+
+| Pattern | Setup | Result |
+| :--- | :--- | :--- |
+| **4-Way Vortex LSM Compaction (`KeepAll`)** | 524K rows, NVMe | **3.21×** faster than decode+re-encode compaction |
+| **4-Way Vortex LSM Compaction (`LastWriteWins`)** | 524K rows, NVMe | **4.08×** faster (**`746.3 MiB/s`**) via zero-decode `PassthroughZone` |
+| **8-Way Sorted Merge (`LastWriteWins`)** | 1.05M rows, NVMe / S3 | `3.26 ms` vs `17.36 ms` 20-thread naive merge (`68%` `PassthroughZone`s) |
+
+### Fault Tolerance & Mid-Scan Adaptivity
+
+- **Loopback HTTP fault injection** (mid-stream TCP resets every 7th request across 580 requests): **82 / 82** resets recovered cleanly with `0` hangs and **10.7×–16×** fewer total retries than `parquet-rs`.
+- **Dynamic mid-scan filter** (6M Vortex `lineitem`, 0.1% join, 8T NVMe): **16.5×** faster, **70×** fewer bytes (`725 / 733` zones pruned mid-flight).
+- **Early stop (`LIMIT 100`)** (6M Vortex `lineitem`, NVMe): **35.6×** faster, **222×** fewer bytes.
+- **Deletion vectors (`DeleteSource`)** (6M rows, NVMe): `+0.03 ms` (`1.02×`) overhead at 1% deletes; `0.98 ms` at 50% deletes; `0.37 ms` at 99% deletes; **`0` delete GETs** on pruned S3 files.
+
+---
+
+## Reproducing These Benchmarks
+
+All workspace benchmarks compile and run directly from the repository root:
+
+```bash
+# DataFusion 56 TPC-H (SF=1 & SF=10) & ClickBench on NVMe and simulated S3
+cargo bench -p scandal-bench --bench datafusion_tpch_clickbench
+
+# Opt-in DataFusion physical optimizer rules (NestedProj, TopK, AggPushdown, SortedProbe)
+cargo bench -p scandal-bench --bench optimizer_rules_bench
+
+# 7-query simultaneous ScanRuntime + native S3FifoCache
+cargo bench -p scandal-bench --bench runtime_bench
+
+# Standalone Parquet vs parquet-rs
+cargo bench -p scandal-bench --bench parquet_vs_native
+
+# Point lookups (Probe::Random), S3FifoCache, ProbeRouter, & Probe::Sorted
+cargo bench -p scandal-bench --bench probe_bench
+
+# Zero-recompression LSM compaction (Merge)
+cargo bench -p scandal-bench --bench lsm_compaction_bench
+
+# SF=10 64 MiB tight memory budget
+cargo bench -p scandal-bench --bench sf10_memory_bench
+
+# DuckDB v2.0 5-way storage & scan benchmark (standalone crate)
+cargo run --manifest-path crates/scandal-duckdb/Cargo.toml --release --example duckdb_scandal_bench
+
+# Pure-Rust .duckdb reader over simulated Cloud S3
+cargo run -p scandal-duckdb-format --release --example duckdb_s3_bench
+```
