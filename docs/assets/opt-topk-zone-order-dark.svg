@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="472" viewBox="0 0 1200 472" role="img" aria-labelledby="t d">
+<title id="t">TopKZoneOrderRule: best-first zone scheduling for ORDER BY … LIMIT K</title>
+<desc id="d">Before: TopKExec pulls every zone from ScanExec in file order, so every zone is fetched and decoded. After: PriorityOrder visits zones by descending max statistic; the first two zones fill the top-K heap, and a DynamicExpression col &gt;= kth_val feeds back into the scan frontier so every remaining zone whose max is below kth_val is pruned before I/O (95%+ zones skipped, 12.6x faster on NVMe, 6.3x on S3).</desc>
+<defs>
+<filter id="sh" x="-10%" y="-10%" width="120%" height="130%"><feDropShadow dx="0" dy="1" stdDeviation="1.5" flood-color="#000" flood-opacity="0.0"/></filter>
+<pattern id="hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="6" height="6" fill="#161c24"/><line x1="0" y1="0" x2="0" y2="6" stroke="#2f3742" stroke-width="2"/></pattern>
+<linearGradient id="bar" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#8b83f6"/><stop offset="1" stop-color="#7d74f8"/></linearGradient>
+<marker id="arrM" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M1 1.5 L8.5 5 L1 8.5" fill="none" stroke="#8d96a0" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
+<marker id="arrA" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M1 1.5 L8.5 5 L1 8.5" fill="none" stroke="#8b83f6" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
+<marker id="arrW" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M1 1.5 L8.5 5 L1 8.5" fill="none" stroke="#f0883e" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
+<marker id="arrO" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M1 1.5 L8.5 5 L1 8.5" fill="none" stroke="#3fb950" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
+</defs>
+<rect x="0.5" y="0.5" width="1199" height="471" rx="18" fill="#0d1117" stroke="#262c36"/>
+<text x="32" y="46" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="600" fill="#a9a3ff" text-anchor="start" letter-spacing="0.6">ScanDAL · TopKZoneOrderRule · DataFusion</text>
+<text x="32" y="76" font-size="21" font-weight="650"><tspan font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" fill="#f0f3f6">Best-first zone scheduling for </tspan><tspan font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" fill="#a9a3ff">ORDER BY … LIMIT K</tspan></text>
+<rect x="1090.8" y="52" width="77.2" height="28" rx="8" fill="#16152c" stroke="#3b3790" stroke-width="0.8"/>
+<text x="1102.8" y="70.5" font-size="12.5"><tspan font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-weight="700" fill="#a9a3ff">6.3×</tspan><tspan font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" fill="#c9d1d9" dx="6">S3</tspan></text>
+<rect x="984.2" y="52" width="98.5" height="28" rx="8" fill="#16152c" stroke="#3b3790" stroke-width="0.8"/>
+<text x="996.2" y="70.5" font-size="12.5"><tspan font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-weight="700" fill="#a9a3ff">12.6×</tspan><tspan font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" fill="#c9d1d9" dx="6">NVMe</tspan></text>
+<rect x="832.0" y="52" width="144.2" height="28" rx="8" fill="#16152c" stroke="#3b3790" stroke-width="0.8"/>
+<text x="844.0" y="70.5" font-size="12.5"><tspan font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-weight="700" fill="#a9a3ff">95%+</tspan><tspan font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" fill="#c9d1d9" dx="6">zones pruned</tspan></text>
+<rect x="32" y="104" width="360" height="344" rx="14" fill="#141a22" stroke="#2a313c" filter="url(#sh)"/>
+<rect x="56" y="128" width="178.2" height="22" rx="11" fill="#2a1b12"/>
+<text x="145.1" y="143" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700" fill="#f0883e" text-anchor="middle" letter-spacing="0.8">BEFORE · STANDARD PLAN</text>
+<rect x="56" y="166" width="312" height="44" rx="10" fill="#141a22" stroke="#2a313c"/>
+<text x="70" y="185.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="13" font-weight="700" fill="#f0f3f6" text-anchor="start">TopKExec</text>
+<text x="70" y="201.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="400" fill="#8d96a0" text-anchor="start">ORDER BY col DESC LIMIT K</text>
+<line x1="120" y1="252" x2="120" y2="214" stroke="#f0883e" stroke-width="1.8" marker-end="url(#arrW)"/>
+<text x="132" y="237" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="500" fill="#f0883e" text-anchor="start">every row</text>
+<rect x="56" y="256" width="312" height="44" rx="10" fill="#141a22" stroke="#2a313c"/>
+<text x="70" y="275.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="13" font-weight="700" fill="#f0f3f6" text-anchor="start">ScanExec</text>
+<text x="70" y="291.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="400" fill="#8d96a0" text-anchor="start">file order · no zone priority</text>
+<rect x="71" y="348.0" width="26" height="44.0" rx="4" fill="#f0883e" fill-opacity="0.78"/>
+<text x="84" y="407" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10" font-weight="600" fill="#8d96a0" text-anchor="middle">Z1</text>
+<rect x="108" y="326.0" width="26" height="66.0" rx="4" fill="#f0883e" fill-opacity="0.78"/>
+<text x="121" y="407" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10" font-weight="600" fill="#8d96a0" text-anchor="middle">Z2</text>
+<rect x="145" y="370.0" width="26" height="22.0" rx="4" fill="#f0883e" fill-opacity="0.78"/>
+<text x="158" y="407" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10" font-weight="600" fill="#8d96a0" text-anchor="middle">Z3</text>
+<rect x="182" y="357.0" width="26" height="35.0" rx="4" fill="#f0883e" fill-opacity="0.78"/>
+<text x="195" y="407" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10" font-weight="600" fill="#8d96a0" text-anchor="middle">Z4</text>
+<rect x="219" y="376.0" width="26" height="16.0" rx="4" fill="#f0883e" fill-opacity="0.78"/>
+<text x="232" y="407" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10" font-weight="600" fill="#8d96a0" text-anchor="middle">Z5</text>
+<rect x="256" y="317.0" width="26" height="75.0" rx="4" fill="#f0883e" fill-opacity="0.78"/>
+<text x="269" y="407" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10" font-weight="600" fill="#8d96a0" text-anchor="middle">Z6</text>
+<rect x="293" y="364.0" width="26" height="28.0" rx="4" fill="#f0883e" fill-opacity="0.78"/>
+<text x="306" y="407" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10" font-weight="600" fill="#8d96a0" text-anchor="middle">Z7</text>
+<rect x="330" y="340.0" width="26" height="52.0" rx="4" fill="#f0883e" fill-opacity="0.78"/>
+<text x="343" y="407" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10" font-weight="600" fill="#8d96a0" text-anchor="middle">Z8</text>
+<text x="56" y="430" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#f0883e" text-anchor="start">8 / 8 zones fetched &amp; decoded</text>
+<circle cx="412" cy="276" r="15" fill="#141a22" stroke="#2a313c"/>
+<path d="M407 269 L414 276 L407 283" fill="none" stroke="#8b83f6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="432" y="104" width="736" height="344" rx="14" fill="#141a22" stroke="#2a313c" filter="url(#sh)"/>
+<rect x="456" y="128" width="199.5" height="22" rx="11" fill="#16152c" stroke="#3b3790" stroke-width="0.8"/>
+<text x="555.8" y="143" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700" fill="#a9a3ff" text-anchor="middle" letter-spacing="0.8">AFTER · TopKZoneOrderRule</text>
+<text x="667.5" y="143.5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500" fill="#c9d1d9" text-anchor="start">visit zones with the most extreme max first</text>
+<text x="472" y="196" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="650" fill="#f0f3f6" text-anchor="start">ScanExec frontier</text>
+<text x="582" y="196" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="400" fill="#8d96a0" text-anchor="start">PriorityOrder · max ↓</text>
+<rect x="472" y="222" width="30" height="150" rx="5" fill="url(#bar)"/>
+<text x="487" y="388" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10" font-weight="700" fill="#a9a3ff" text-anchor="middle">Z6</text>
+<rect x="514" y="240" width="30" height="132" rx="5" fill="url(#bar)"/>
+<text x="529" y="388" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10" font-weight="700" fill="#a9a3ff" text-anchor="middle">Z2</text>
+<rect x="556.5" y="268.5" width="29" height="103" rx="5" fill="url(#hatch)" stroke="#4a525c" stroke-dasharray="3 2.5"/>
+<text x="571" y="388" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10" font-weight="500" fill="#8d96a0" text-anchor="middle">Z8</text>
+<rect x="598.5" y="284.5" width="29" height="87" rx="5" fill="url(#hatch)" stroke="#4a525c" stroke-dasharray="3 2.5"/>
+<text x="613" y="388" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10" font-weight="500" fill="#8d96a0" text-anchor="middle">Z1</text>
+<rect x="640.5" y="302.5" width="29" height="69" rx="5" fill="url(#hatch)" stroke="#4a525c" stroke-dasharray="3 2.5"/>
+<text x="655" y="388" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10" font-weight="500" fill="#8d96a0" text-anchor="middle">Z4</text>
+<rect x="682.5" y="316.5" width="29" height="55" rx="5" fill="url(#hatch)" stroke="#4a525c" stroke-dasharray="3 2.5"/>
+<text x="697" y="388" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10" font-weight="500" fill="#8d96a0" text-anchor="middle">Z7</text>
+<rect x="724.5" y="328.5" width="29" height="43" rx="5" fill="url(#hatch)" stroke="#4a525c" stroke-dasharray="3 2.5"/>
+<text x="739" y="388" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10" font-weight="500" fill="#8d96a0" text-anchor="middle">Z3</text>
+<rect x="766.5" y="340.5" width="29" height="31" rx="5" fill="url(#hatch)" stroke="#4a525c" stroke-dasharray="3 2.5"/>
+<text x="781" y="388" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10" font-weight="500" fill="#8d96a0" text-anchor="middle">Z5</text>
+<line x1="466" y1="372" x2="804" y2="372" stroke="#2a313c"/>
+<line x1="466" y1="252" x2="806" y2="252" stroke="#8b83f6" stroke-width="1.6" stroke-dasharray="5 4"/>
+<text x="636" y="271" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="600" fill="#a9a3ff" text-anchor="start">max &lt; kth_val → pruned</text>
+<path d="M472 393 V398 H544 V393" fill="none" stroke="#a9a3ff" stroke-width="1.2"/>
+<text x="508.0" y="414" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#a9a3ff" text-anchor="middle">fetched</text>
+<path d="M556 393 V398 H796 V393" fill="none" stroke="#8d96a0" stroke-width="1.2"/>
+<text x="676.0" y="414" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#8d96a0" text-anchor="middle">pruned before I/O · 0 bytes fetched</text>
+<path d="M550 232 C700 232 760 224 896 224" fill="none" stroke="#8b83f6" stroke-width="1.8" marker-end="url(#arrA)"/>
+<text x="722" y="220" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="600" fill="#a9a3ff" text-anchor="middle">rows from Z6 · Z2</text>
+<rect x="900" y="196" width="244" height="56" rx="10" fill="#1b1a35" stroke="#3b3790"/>
+<text x="914" y="221.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="13" font-weight="700" fill="#a9a3ff" text-anchor="start">TopKExec</text>
+<text x="914" y="237.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="400" fill="#8d96a0" text-anchor="start">heap of K rows → kth_val</text>
+<line x1="1022" y1="254" x2="1022" y2="292" stroke="#8b83f6" stroke-width="1.8" marker-end="url(#arrA)"/>
+<text x="1032" y="278" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="500" fill="#a9a3ff" text-anchor="start">tightens</text>
+<rect x="900" y="296" width="244" height="72" rx="10" fill="#16152c" stroke="#8b83f6" stroke-width="1.2"/>
+<text x="914" y="318" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="13" font-weight="700" fill="#a9a3ff" text-anchor="start">DynamicExpression</text>
+<text x="914" y="337" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="500" fill="#c9d1d9" text-anchor="start">col &gt;= kth_val</text>
+<text x="914" y="355" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#8d96a0" text-anchor="start">pushed into the live scan frontier</text>
+<path d="M898 332 C850 332 852 252 810 252" fill="none" stroke="#8b83f6" stroke-width="1.8" marker-end="url(#arrA)"/>
+<text x="900" y="400" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#8d96a0" text-anchor="start">Remaining zones are cancelled as soon</text>
+<text x="900" y="417" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#8d96a0" text-anchor="start">as their max falls below the heap’s k-th value.</text>
+</svg>

@@ -1,0 +1,247 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="606" viewBox="0 0 1280 606" role="img" aria-labelledby="t d">
+<title id="t">ScanDAL optimizer rules: sorted semi/anti-join probes and dynamic join-filter pushdown</title>
+<desc id="d">A: SortedProbeRule replaces a semi/anti HashJoin that scans the whole probe side with Probe::Sorted(Include / Exclude), galloping sorted build keys over zone min/max to skip 99.2% of non-matching blocks (9.9x less NVMe I/O, 65x fewer S3 bytes). B: when a HashJoin build side completes it broadcasts a live DynamicExpression (min/max, InSet, Bloom) into the active Scan, so mid-flight workers prune remaining zones before I/O (4,194 Vortex zones and 664 Parquet row groups on TPC-H SF=1 over S3).</desc>
+<defs>
+<linearGradient id="core" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2c20f0"/><stop offset="1" stop-color="#6b62f7"/></linearGradient>
+<filter id="sh" x="-10%" y="-10%" width="120%" height="130%"><feDropShadow dx="0" dy="1" stdDeviation="1.5" flood-color="#000" flood-opacity="0.0"/></filter>
+</defs>
+<rect x="0.5" y="0.5" width="1279" height="605" rx="18" fill="#0d1117" stroke="#262c36"/>
+<text x="32" y="50" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="600" fill="#a9a3ff" text-anchor="start" letter-spacing="1.2">ScanDAL · OPTIMIZER RULES · JOINS</text>
+<text x="32" y="80" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="22" font-weight="650" fill="#f0f3f6" text-anchor="start">Turn joins into <tspan fill="#a9a3ff">pruning before I/O</tspan></text>
+<rect x="791.2" y="61" width="14" height="12" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<text x="812.2" y="72" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#8d96a0" text-anchor="start">reads / materializes</text>
+<rect x="961.4" y="61" width="14" height="12" rx="4" fill="url(#core)"/>
+<text x="982.4" y="72" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#8d96a0" text-anchor="start">pushed into ScanDAL</text>
+<rect x="1125.2" y="61" width="14" height="12" rx="4" fill="none" stroke="#7d8590" stroke-opacity="0.7" stroke-dasharray="3 2.5"/>
+<text x="1146.2" y="72" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#8d96a0" text-anchor="start">pruned · 0 B I/O</text>
+<rect x="32" y="112" width="596" height="462" rx="14" fill="#141a22" stroke="#2a313c" filter="url(#sh)"/>
+<rect x="52" y="132" width="22" height="22" rx="6" fill="#16152c" stroke="#3b3790" stroke-width="0.8"/>
+<text x="63" y="147" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700" fill="#a9a3ff" text-anchor="middle">A</text>
+<text x="86" y="148" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="14.5" font-weight="700" fill="#f0f3f6" text-anchor="start">SortedProbeRule</text>
+<text x="86" y="168" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#8d96a0" text-anchor="start">Semi / anti joins become Probe::Sorted(Include / Exclude)</text>
+<rect x="52" y="184" width="556" height="140" rx="10" fill="#0d1117" stroke="#2a313c"/>
+<rect x="66" y="198" width="62" height="22" rx="11" fill="#2a1b12"/>
+<text x="97" y="213" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700" fill="#f0883e" text-anchor="middle" letter-spacing="0.8">BEFORE</text>
+<text x="140" y="213" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500" fill="#c9d1d9" text-anchor="start">Hash join scans the entire probe side</text>
+<line x1="330" y1="324" x2="330" y2="328" stroke="#2a313c" stroke-width="1"/>
+<line x1="330" y1="354" x2="330" y2="358" stroke="#3b3790" stroke-width="1"/>
+<circle cx="330" cy="341" r="13" fill="#141a22" stroke="#2a313c"/>
+<path d="M324 338 L330 344 L336 338" fill="none" stroke="#8b83f6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="354" y="345" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10" font-weight="600" fill="#a9a3ff" text-anchor="start" letter-spacing="1">REWRITE</text>
+<rect x="52" y="358" width="556" height="196" rx="10" fill="#16152c"/>
+<rect x="52.5" y="358.5" width="555" height="195" rx="9.5" fill="none" stroke="#3b3790"/>
+<rect x="66" y="372" width="56" height="22" rx="11" fill="#1b1a35" stroke="#3b3790" stroke-width="0.8"/>
+<text x="94" y="387" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700" fill="#a9a3ff" text-anchor="middle" letter-spacing="0.8">AFTER</text>
+<text x="134" y="387" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500" fill="#c9d1d9" text-anchor="start">Sorted build keys gallop over zone min/max</text>
+<rect x="66" y="492" width="169.3" height="46" rx="8" fill="#1b1a35" stroke="#33306a"/>
+<text x="78" y="513" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="15" font-weight="700" fill="#a9a3ff" text-anchor="start">99.2%</text>
+<text x="78" y="529" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#8d96a0" text-anchor="start">non-matching blocks skipped</text>
+<rect x="245.3" y="492" width="169.3" height="46" rx="8" fill="#1b1a35" stroke="#33306a"/>
+<text x="257.3" y="513" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="15" font-weight="700" fill="#a9a3ff" text-anchor="start">9.9×</text>
+<text x="257.3" y="529" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#8d96a0" text-anchor="start">less NVMe I/O</text>
+<rect x="424.7" y="492" width="169.3" height="46" rx="8" fill="#1b1a35" stroke="#33306a"/>
+<text x="436.7" y="513" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="15" font-weight="700" fill="#a9a3ff" text-anchor="start">65×</text>
+<text x="436.7" y="529" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#8d96a0" text-anchor="start">fewer S3 bytes</text>
+<rect x="66" y="232" width="218" height="28" rx="8" fill="#141a22" stroke="#2a313c"/>
+<text x="175" y="250" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="600" fill="#f0f3f6" text-anchor="middle">HashJoin (Semi / Anti)</text>
+<path d="M175 260 V270 M107 280 V270 H221 V280" fill="none" stroke="#4d5664" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="66" y="280" width="82" height="28" rx="8" fill="#141a22" stroke="#2a313c"/>
+<text x="107" y="297.8" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="600" fill="#c9d1d9" text-anchor="middle">build</text>
+<rect x="158" y="280" width="126" height="28" rx="8" fill="#141a22" stroke="#2a313c"/>
+<text x="221" y="297.8" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="600" fill="#f0883e" text-anchor="middle">probe: full scan</text>
+<text x="304" y="246" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="500" fill="#8d96a0" text-anchor="start">probe-side zones</text>
+<rect x="304" y="254" width="7.1" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="313.1" y="254" width="7.1" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="322.2" y="254" width="7.1" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="331.3" y="254" width="7.1" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="340.4" y="254" width="7.1" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="349.5" y="254" width="7.1" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="358.6" y="254" width="7.1" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="367.7" y="254" width="7.1" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="376.8" y="254" width="7.1" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="385.8" y="254" width="7.1" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="394.9" y="254" width="7.1" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="404" y="254" width="7.1" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="413.1" y="254" width="7.1" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="422.2" y="254" width="7.1" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="431.3" y="254" width="7.1" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="440.4" y="254" width="7.1" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="449.5" y="254" width="7.1" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="458.6" y="254" width="7.1" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="467.7" y="254" width="7.1" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="476.8" y="254" width="7.1" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="485.9" y="254" width="7.1" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="495" y="254" width="7.1" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="504.1" y="254" width="7.1" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="513.2" y="254" width="7.1" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="522.2" y="254" width="7.1" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="531.3" y="254" width="7.1" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="540.4" y="254" width="7.1" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="549.5" y="254" width="7.1" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="558.6" y="254" width="7.1" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="567.7" y="254" width="7.1" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="576.8" y="254" width="7.1" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="585.9" y="254" width="7.1" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<text x="304" y="304" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="500" fill="#8d96a0" text-anchor="start">100% of blocks fetched, hashed, probed</text>
+<rect x="66" y="408" width="104" height="64" rx="8" fill="#1b1a35" stroke="#33306a"/>
+<text x="78" y="426" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700" fill="#f0f3f6" text-anchor="start">build keys</text>
+<rect x="80" y="457" width="6" height="5" rx="1.5" fill="url(#core)"/>
+<rect x="90" y="454" width="6" height="8" rx="1.5" fill="url(#core)"/>
+<rect x="100" y="451" width="6" height="11" rx="1.5" fill="url(#core)"/>
+<rect x="110" y="448" width="6" height="14" rx="1.5" fill="url(#core)"/>
+<rect x="120" y="445" width="6" height="17" rx="1.5" fill="url(#core)"/>
+<rect x="130" y="442" width="6" height="20" rx="1.5" fill="url(#core)"/>
+<rect x="140" y="439" width="6" height="23" rx="1.5" fill="url(#core)"/>
+<rect x="150" y="436" width="6" height="26" rx="1.5" fill="url(#core)"/>
+<line x1="172" y1="440" x2="186" y2="440" stroke="#8b83f6" stroke-width="1.6" stroke-linecap="round"/>
+<path d="M182.3 442.6 L186 440 L182.3 437.4" fill="none" stroke="#8b83f6" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="188" y="408" width="120" height="64" rx="8" fill="#1b1a35" stroke="#8b83f6" stroke-width="1.2"/>
+<text x="248" y="430" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700" fill="#a9a3ff" text-anchor="middle">Probe::Sorted</text>
+<rect x="195" y="442" width="51.9" height="18" rx="5" fill="#24224a" stroke="#3d3a7a" stroke-width="0.8"/>
+<text x="220.9" y="454.4" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="500" fill="#c4bfff" text-anchor="middle">Include</text>
+<rect x="251" y="442" width="51.9" height="18" rx="5" fill="#24224a" stroke="#3d3a7a" stroke-width="0.8"/>
+<text x="276.9" y="454.4" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="500" fill="#c4bfff" text-anchor="middle">Exclude</text>
+<line x1="310" y1="440" x2="322" y2="440" stroke="#8b83f6" stroke-width="1.6" stroke-linecap="round"/>
+<path d="M318.3 442.6 L322 440 L318.3 437.4" fill="none" stroke="#8b83f6" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="326" y="440" width="8.7" height="24" rx="4" fill="none" stroke="#7d8590" stroke-opacity="0.7" stroke-dasharray="3 2.5"/>
+<rect x="337.2" y="440" width="8.7" height="24" rx="4" fill="none" stroke="#7d8590" stroke-opacity="0.7" stroke-dasharray="3 2.5"/>
+<rect x="348.4" y="440" width="8.7" height="24" rx="4" fill="none" stroke="#7d8590" stroke-opacity="0.7" stroke-dasharray="3 2.5"/>
+<rect x="359.6" y="440" width="8.7" height="24" rx="4" fill="none" stroke="#7d8590" stroke-opacity="0.7" stroke-dasharray="3 2.5"/>
+<rect x="370.8" y="440" width="8.7" height="24" rx="4" fill="none" stroke="#7d8590" stroke-opacity="0.7" stroke-dasharray="3 2.5"/>
+<rect x="382" y="440" width="8.7" height="24" rx="4" fill="none" stroke="#7d8590" stroke-opacity="0.7" stroke-dasharray="3 2.5"/>
+<rect x="393.2" y="440" width="8.7" height="24" rx="4" fill="none" stroke="#7d8590" stroke-opacity="0.7" stroke-dasharray="3 2.5"/>
+<rect x="404.5" y="440" width="8.7" height="24" rx="4" fill="none" stroke="#7d8590" stroke-opacity="0.7" stroke-dasharray="3 2.5"/>
+<rect x="415.7" y="440" width="8.7" height="24" rx="4" fill="none" stroke="#7d8590" stroke-opacity="0.7" stroke-dasharray="3 2.5"/>
+<rect x="426.9" y="440" width="8.7" height="24" rx="4" fill="none" stroke="#7d8590" stroke-opacity="0.7" stroke-dasharray="3 2.5"/>
+<rect x="438.1" y="440" width="8.7" height="24" rx="4" fill="none" stroke="#7d8590" stroke-opacity="0.7" stroke-dasharray="3 2.5"/>
+<rect x="449.3" y="440" width="8.7" height="24" rx="4" fill="none" stroke="#7d8590" stroke-opacity="0.7" stroke-dasharray="3 2.5"/>
+<rect x="460.5" y="440" width="8.7" height="24" rx="4" fill="none" stroke="#7d8590" stroke-opacity="0.7" stroke-dasharray="3 2.5"/>
+<rect x="471.7" y="440" width="8.7" height="24" rx="4" fill="none" stroke="#7d8590" stroke-opacity="0.7" stroke-dasharray="3 2.5"/>
+<rect x="482.9" y="440" width="8.7" height="24" rx="4" fill="none" stroke="#7d8590" stroke-opacity="0.7" stroke-dasharray="3 2.5"/>
+<rect x="494.1" y="440" width="8.7" height="24" rx="4" fill="none" stroke="#7d8590" stroke-opacity="0.7" stroke-dasharray="3 2.5"/>
+<rect x="505.3" y="440" width="8.7" height="24" rx="4" fill="none" stroke="#7d8590" stroke-opacity="0.7" stroke-dasharray="3 2.5"/>
+<rect x="516.5" y="440" width="8.7" height="24" rx="4" fill="url(#core)"/>
+<rect x="527.8" y="440" width="8.7" height="24" rx="4" fill="none" stroke="#7d8590" stroke-opacity="0.7" stroke-dasharray="3 2.5"/>
+<rect x="539" y="440" width="8.7" height="24" rx="4" fill="none" stroke="#7d8590" stroke-opacity="0.7" stroke-dasharray="3 2.5"/>
+<rect x="550.2" y="440" width="8.7" height="24" rx="4" fill="none" stroke="#7d8590" stroke-opacity="0.7" stroke-dasharray="3 2.5"/>
+<rect x="561.4" y="440" width="8.7" height="24" rx="4" fill="none" stroke="#7d8590" stroke-opacity="0.7" stroke-dasharray="3 2.5"/>
+<rect x="572.6" y="440" width="8.7" height="24" rx="4" fill="none" stroke="#7d8590" stroke-opacity="0.7" stroke-dasharray="3 2.5"/>
+<rect x="583.8" y="440" width="8.7" height="24" rx="4" fill="none" stroke="#7d8590" stroke-opacity="0.7" stroke-dasharray="3 2.5"/>
+<path d="M330.4 438 Q336 426.2 341.6 438" fill="none" stroke="#8b83f6" stroke-width="1.2" stroke-linecap="round" stroke-opacity="0.85"/>
+<path d="M341.6 438 Q352.8 424.4 364 438" fill="none" stroke="#8b83f6" stroke-width="1.2" stroke-linecap="round" stroke-opacity="0.85"/>
+<path d="M364 438 Q386.4 420.8 408.8 438" fill="none" stroke="#8b83f6" stroke-width="1.2" stroke-linecap="round" stroke-opacity="0.85"/>
+<path d="M408.8 438 Q453.7 413.6 498.5 438" fill="none" stroke="#8b83f6" stroke-width="1.2" stroke-linecap="round" stroke-opacity="0.85"/>
+<path d="M498.5 438 Q520.9 420.8 543.3 438" fill="none" stroke="#8b83f6" stroke-width="1.2" stroke-linecap="round" stroke-opacity="0.85"/>
+<path d="M543.3 438 Q532.1 424.4 520.9 438" fill="none" stroke="#8b83f6" stroke-width="1.2" stroke-linecap="round" stroke-opacity="0.85" stroke-dasharray="2.5 2"/>
+<circle cx="330.4" cy="438" r="1.8" fill="#8b83f6"/>
+<circle cx="341.6" cy="438" r="1.8" fill="#8b83f6"/>
+<circle cx="364" cy="438" r="1.8" fill="#8b83f6"/>
+<circle cx="408.8" cy="438" r="1.8" fill="#8b83f6"/>
+<circle cx="498.5" cy="438" r="1.8" fill="#8b83f6"/>
+<circle cx="543.3" cy="438" r="1.8" fill="#8b83f6"/>
+<circle cx="520.9" cy="438" r="1.8" fill="#8b83f6"/>
+<text x="326" y="480" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="500" fill="#8d96a0" text-anchor="start">gallop over zone min/max · skip misses</text>
+<rect x="652" y="112" width="596" height="462" rx="14" fill="#141a22" stroke="#2a313c" filter="url(#sh)"/>
+<rect x="672" y="132" width="22" height="22" rx="6" fill="#16152c" stroke="#3b3790" stroke-width="0.8"/>
+<text x="683" y="147" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700" fill="#a9a3ff" text-anchor="middle">B</text>
+<text x="706" y="148" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="14.5" font-weight="700" fill="#f0f3f6" text-anchor="start">Dynamic join-filter pushdown</text>
+<text x="706" y="168" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#8d96a0" text-anchor="start">Build side completes → live DynamicExpression into the active Scan</text>
+<rect x="672" y="184" width="556" height="140" rx="10" fill="#0d1117" stroke="#2a313c"/>
+<rect x="686" y="198" width="62" height="22" rx="11" fill="#2a1b12"/>
+<text x="717" y="213" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700" fill="#f0883e" text-anchor="middle" letter-spacing="0.8">BEFORE</text>
+<text x="760" y="213" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500" fill="#c9d1d9" text-anchor="start">Probe scan reads every zone; join filters after I/O</text>
+<line x1="950" y1="324" x2="950" y2="328" stroke="#2a313c" stroke-width="1"/>
+<line x1="950" y1="354" x2="950" y2="358" stroke="#3b3790" stroke-width="1"/>
+<circle cx="950" cy="341" r="13" fill="#141a22" stroke="#2a313c"/>
+<path d="M944 338 L950 344 L956 338" fill="none" stroke="#8b83f6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="974" y="345" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10" font-weight="600" fill="#a9a3ff" text-anchor="start" letter-spacing="1">REWRITE</text>
+<rect x="672" y="358" width="556" height="196" rx="10" fill="#16152c"/>
+<rect x="672.5" y="358.5" width="555" height="195" rx="9.5" fill="none" stroke="#3b3790"/>
+<rect x="686" y="372" width="56" height="22" rx="11" fill="#1b1a35" stroke="#3b3790" stroke-width="0.8"/>
+<text x="714" y="387" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700" fill="#a9a3ff" text-anchor="middle" letter-spacing="0.8">AFTER</text>
+<text x="754" y="387" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500" fill="#c9d1d9" text-anchor="start">Build side broadcasts a live filter mid-flight</text>
+<rect x="686" y="492" width="169.3" height="46" rx="8" fill="#1b1a35" stroke="#33306a"/>
+<text x="698" y="513" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="15" font-weight="700" fill="#a9a3ff" text-anchor="start">4,194</text>
+<text x="698" y="529" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#8d96a0" text-anchor="start">Vortex zones pruned</text>
+<rect x="865.3" y="492" width="169.3" height="46" rx="8" fill="#1b1a35" stroke="#33306a"/>
+<text x="877.3" y="513" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="15" font-weight="700" fill="#a9a3ff" text-anchor="start">664</text>
+<text x="877.3" y="529" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#8d96a0" text-anchor="start">Parquet row groups pruned</text>
+<rect x="1044.7" y="492" width="169.3" height="46" rx="8" fill="#1b1a35" stroke="#33306a"/>
+<text x="1056.7" y="513" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="15" font-weight="700" fill="#a9a3ff" text-anchor="start">SF=1</text>
+<text x="1056.7" y="529" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#8d96a0" text-anchor="start">TPC-H on S3, mid-flight</text>
+<rect x="686" y="232" width="218" height="28" rx="8" fill="#141a22" stroke="#2a313c"/>
+<text x="795" y="249.8" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="600" fill="#f0883e" text-anchor="middle">Scan(probe) · static predicate</text>
+<line x1="795" y1="262" x2="795" y2="278" stroke="#7d8590" stroke-width="1.4" stroke-linecap="round"/>
+<path d="M792.7 274.7 L795 278 L797.3 274.7" fill="none" stroke="#7d8590" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="686" y="280" width="218" height="28" rx="8" fill="#141a22" stroke="#2a313c"/>
+<text x="795" y="297.8" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="600" fill="#c9d1d9" text-anchor="middle">HashJoin · drop non-matches</text>
+<text x="924" y="246" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="500" fill="#8d96a0" text-anchor="start">scan progress →</text>
+<rect x="924" y="254" width="9.5" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="936.1" y="254" width="9.5" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="948.2" y="254" width="9.5" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="960.4" y="254" width="9.5" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="972.5" y="254" width="9.5" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="984.6" y="254" width="9.5" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="996.8" y="254" width="9.5" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="1008.9" y="254" width="9.5" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="1021" y="254" width="9.5" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="1033.1" y="254" width="9.5" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="1045.2" y="254" width="9.5" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="1057.4" y="254" width="9.5" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="1069.5" y="254" width="9.5" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="1081.6" y="254" width="9.5" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="1093.8" y="254" width="9.5" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="1105.9" y="254" width="9.5" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="1118" y="254" width="9.5" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="1130.1" y="254" width="9.5" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="1142.2" y="254" width="9.5" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="1154.4" y="254" width="9.5" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="1166.5" y="254" width="9.5" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="1178.6" y="254" width="9.5" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="1190.8" y="254" width="9.5" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="1202.9" y="254" width="9.5" height="30" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<text x="924" y="304" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="500" fill="#8d96a0" text-anchor="start">every remaining zone fetched &amp; decoded</text>
+<rect x="686" y="408" width="118" height="64" rx="8" fill="#1b1a35" stroke="#33306a"/>
+<text x="698" y="428" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="700" fill="#f0f3f6" text-anchor="start">HashJoin</text>
+<text x="698" y="444" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#8d96a0" text-anchor="start">build side</text>
+<circle cx="702" cy="458" r="4" fill="#3fb950"/>
+<text x="712" y="462" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="500" fill="#c9d1d9" text-anchor="start">complete</text>
+<line x1="808" y1="430" x2="972" y2="430" stroke="#8b83f6" stroke-width="2" stroke-linecap="round"/>
+<path d="M967.5 433.2 L972 430 L967.5 426.8" fill="none" stroke="#8b83f6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="890" y="422" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700" fill="#a9a3ff" text-anchor="middle">DynamicExpression</text>
+<rect x="816" y="440" width="51.9" height="18" rx="5" fill="#24224a" stroke="#3d3a7a" stroke-width="0.8"/>
+<text x="842" y="452.4" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="500" fill="#c4bfff" text-anchor="middle">min/max</text>
+<rect x="873.9" y="440" width="40.5" height="18" rx="5" fill="#24224a" stroke="#3d3a7a" stroke-width="0.8"/>
+<text x="894.1" y="452.4" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="500" fill="#c4bfff" text-anchor="middle">InSet</text>
+<rect x="920.4" y="440" width="40.5" height="18" rx="5" fill="#24224a" stroke="#3d3a7a" stroke-width="0.8"/>
+<text x="940.6" y="452.4" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="500" fill="#c4bfff" text-anchor="middle">Bloom</text>
+<text x="984" y="420" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="600" fill="#c9d1d9" text-anchor="start">active Scan</text>
+<rect x="984" y="430" width="7.5" height="26" rx="4" fill="#1d242e" stroke="#313946"/>
+<rect x="993.6" y="430" width="7.5" height="26" rx="4" fill="#1d242e" stroke="#313946"/>
+<rect x="1003.2" y="430" width="7.5" height="26" rx="4" fill="#1d242e" stroke="#313946"/>
+<rect x="1012.9" y="430" width="7.5" height="26" rx="4" fill="#1d242e" stroke="#313946"/>
+<rect x="1022.5" y="430" width="7.5" height="26" rx="4" fill="#1d242e" stroke="#313946"/>
+<rect x="1032.1" y="430" width="7.5" height="26" rx="4" fill="#1d242e" stroke="#313946"/>
+<rect x="1041.8" y="430" width="7.5" height="26" rx="4" fill="#1d242e" stroke="#313946"/>
+<rect x="1051.4" y="430" width="7.5" height="26" rx="4" fill="#1d242e" stroke="#313946"/>
+<rect x="1061" y="430" width="7.5" height="26" rx="4" fill="#1d242e" stroke="#313946"/>
+<rect x="1070.6" y="430" width="7.5" height="26" rx="4" fill="none" stroke="#7d8590" stroke-opacity="0.7" stroke-dasharray="3 2.5"/>
+<rect x="1080.2" y="430" width="7.5" height="26" rx="4" fill="none" stroke="#7d8590" stroke-opacity="0.7" stroke-dasharray="3 2.5"/>
+<rect x="1089.9" y="430" width="7.5" height="26" rx="4" fill="none" stroke="#7d8590" stroke-opacity="0.7" stroke-dasharray="3 2.5"/>
+<rect x="1099.5" y="430" width="7.5" height="26" rx="4" fill="none" stroke="#7d8590" stroke-opacity="0.7" stroke-dasharray="3 2.5"/>
+<rect x="1109.1" y="430" width="7.5" height="26" rx="4" fill="url(#core)"/>
+<rect x="1118.8" y="430" width="7.5" height="26" rx="4" fill="none" stroke="#7d8590" stroke-opacity="0.7" stroke-dasharray="3 2.5"/>
+<rect x="1128.4" y="430" width="7.5" height="26" rx="4" fill="none" stroke="#7d8590" stroke-opacity="0.7" stroke-dasharray="3 2.5"/>
+<rect x="1138" y="430" width="7.5" height="26" rx="4" fill="none" stroke="#7d8590" stroke-opacity="0.7" stroke-dasharray="3 2.5"/>
+<rect x="1147.6" y="430" width="7.5" height="26" rx="4" fill="none" stroke="#7d8590" stroke-opacity="0.7" stroke-dasharray="3 2.5"/>
+<rect x="1157.2" y="430" width="7.5" height="26" rx="4" fill="none" stroke="#7d8590" stroke-opacity="0.7" stroke-dasharray="3 2.5"/>
+<rect x="1166.9" y="430" width="7.5" height="26" rx="4" fill="none" stroke="#7d8590" stroke-opacity="0.7" stroke-dasharray="3 2.5"/>
+<rect x="1176.5" y="430" width="7.5" height="26" rx="4" fill="url(#core)"/>
+<rect x="1186.1" y="430" width="7.5" height="26" rx="4" fill="none" stroke="#7d8590" stroke-opacity="0.7" stroke-dasharray="3 2.5"/>
+<rect x="1195.8" y="430" width="7.5" height="26" rx="4" fill="none" stroke="#7d8590" stroke-opacity="0.7" stroke-dasharray="3 2.5"/>
+<rect x="1205.4" y="430" width="7.5" height="26" rx="4" fill="none" stroke="#7d8590" stroke-opacity="0.7" stroke-dasharray="3 2.5"/>
+<line x1="1069.6" y1="422" x2="1069.6" y2="464" stroke="#8b83f6" stroke-width="1.6" stroke-linecap="round"/>
+<path d="M1065.6 418 L1073.6 418 L1069.6 424 Z" fill="#8b83f6" stroke="#8b83f6" stroke-width="1" stroke-linejoin="round"/>
+<text x="1065.6" y="474" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="500" fill="#8d96a0" text-anchor="end">read</text>
+<text x="1074.6" y="474" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="600" fill="#a9a3ff" text-anchor="start">pruned before I/O</text>
+</svg>
