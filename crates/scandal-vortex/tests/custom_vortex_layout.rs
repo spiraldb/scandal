@@ -15,6 +15,25 @@
 //! Verified end-to-end through **`Scan`**, **`Splitter`**, and **`host::RecordBatchStream` +
 //! mid-scan `host::DynamicFilter`**.
 
+#![allow(
+    clippy::absolute_paths,
+    clippy::cast_possible_truncation,
+    clippy::clone_on_ref_ptr,
+    clippy::cognitive_complexity,
+    clippy::disallowed_methods,
+    clippy::exit,
+    clippy::expect_used,
+    clippy::many_single_char_names,
+    clippy::new_ret_no_self,
+    clippy::nonminimal_bool,
+    clippy::panic,
+    clippy::redundant_clone,
+    clippy::tests_outside_test_module,
+    clippy::type_complexity,
+    clippy::unwrap_used,
+    clippy::use_debug
+)]
+
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -57,6 +76,9 @@ use vortex_layout::{LayoutId, LayoutRef};
 use vortex_session::VortexSession;
 
 // Strictly public `scandal` imports (compiled as an external integration test crate):
+use vortex_array::aggregate_fn::fns::count::Count;
+use vortex_array::aggregate_fn::fns::max::Max;
+use vortex_array::aggregate_fn::fns::min::Min;
 use scandal::compile::{Blueprint, ZoneStats};
 use scandal::host::{HostIoDriver, MemoryObjectDriver, RecordBatchStream};
 use scandal::io::{IoLimits, IoRequest, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
@@ -71,9 +93,6 @@ use scandal_vortex::{
     FlatLowerer, VortexLayoutLowerer, VortexLowerCx, VortexLowererRegistry, VortexPlanBuilder,
     VortexSharedState,
 };
-use vortex_array::aggregate_fn::fns::count::Count;
-use vortex_array::aggregate_fn::fns::max::Max;
-use vortex_array::aggregate_fn::fns::min::Min;
 
 const TENANT_OFFSET: i64 = 10_000;
 
@@ -245,7 +264,10 @@ impl FieldTable for CustomLazyFieldTable {
         self.layout.dtype()
     }
 
-    fn fields(&self, masks: &[scandal::plan::FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+    fn fields(
+        &self,
+        masks: &[scandal::plan::FieldMask],
+    ) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         let Some(_sf) = self.layout.dtype().as_struct_fields_opt() else {
             vortex_bail!("expected struct dtype");
         };
@@ -261,7 +283,7 @@ impl FieldTable for CustomLazyFieldTable {
         .with_window_and_state(Some(self.window.clone()), Arc::clone(&self.shared_state));
 
         let mut out = Vec::new();
-        for idx in scandal::plan::FieldMaskOps::resolve_struct_indices(self.layout.dtype(), masks) {
+        for idx in FieldMaskOps::resolve_struct_indices(self.layout.dtype(), masks) {
             if let Some(child_layout) = self.layout.slot(idx + 1)? {
                 self.metrics
                     .field_projections
@@ -684,19 +706,44 @@ fn custom_vortex_layout_lowerer_runs_through_scan_splitter_and_host_stream_dynam
     assert!(metrics.flat_delegations.load(Ordering::Relaxed) > 0);
 
     // ========================================================================
-    // 2. `host::RecordBatchStream` + Mid-Scan `host::DynamicFilter` over `custom_plan`
+    // 2. `host::RecordBatchStream` + Mid-Scan Vortex `DynamicExpression` over `custom_plan`
     // ========================================================================
     let gets_before_dyn = driver.object_gets(obj_id);
     let decodes_before_dyn = metrics.leaf_decodes.load(Ordering::Relaxed);
 
-    let bp_unfiltered = Arc::new(Blueprint::compile(
+    let dyn_lo: Arc<parking_lot::Mutex<Option<vortex_array::scalar::ScalarValue>>> =
+        Arc::new(parking_lot::Mutex::new(None));
+    let dyn_hi: Arc<parking_lot::Mutex<Option<vortex_array::scalar::ScalarValue>>> =
+        Arc::new(parking_lot::Mutex::new(None));
+    let dyn_lo_r = Arc::clone(&dyn_lo);
+    let dyn_hi_r = Arc::clone(&dyn_hi);
+    let i64_dt = DType::Primitive(vortex_array::dtype::PType::I64, Nullability::NonNullable);
+    let dyn_pred = scandal::plan::and(
+        scandal::plan::dynamic(
+            vortex_array::scalar_fn::builtin::operators::CompareOperator::Gte,
+            move || dyn_lo_r.lock().clone(),
+            i64_dt.clone(),
+            true,
+            scandal::plan::col("id"),
+        ),
+        scandal::plan::dynamic(
+            vortex_array::scalar_fn::builtin::operators::CompareOperator::Lte,
+            move || dyn_hi_r.lock().clone(),
+            i64_dt,
+            true,
+            scandal::plan::col("id"),
+        ),
+    )
+    .bind(&root_dt)?;
+
+    let bp_dyn = Arc::new(Blueprint::compile(
         &root_dt,
-        None,
+        Some(dyn_pred),
         ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
     )?);
     let dyn_scan = Arc::new(Scan::open_with_scheduler(
         custom_plan,
-        bp_unfiltered,
+        bp_dyn,
         Arc::clone(&scheduler),
         OrderMode::RowOrdered,
     ));
@@ -713,10 +760,8 @@ fn custom_vortex_layout_lowerer_runs_through_scan_splitter_and_host_stream_dynam
         // Mid-scan HashJoin build finishes: publish `[10_300, 10_400]` in transformed tenant space!
         // - Zone 1 (`10_256..10_512`) overlaps -> tightened at chunk level to `101` rows (`10_300..=10_400`)!
         // - Zones `2..10` (`8/9 = 88.9% >= 80%`) -> pruned in 0 leaf I/O via `CustomTenantZoneSource`!
-        let g = stream
-            .dynamic_filter()
-            .publish_bounds(FieldId(0), 10_300_i64, 10_400_i64);
-        assert_eq!(g, 1);
+        *dyn_lo.lock() = Scalar::from(10_300_i64).into_value();
+        *dyn_hi.lock() = Scalar::from(10_400_i64).into_value();
 
         let mut ids = b0.column(0).as_primitive::<Int64Type>().values().to_vec();
         while let Some(rb) = stream.next().await {

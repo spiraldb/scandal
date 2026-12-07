@@ -99,7 +99,7 @@ fn differential_plain_dict_across_selectivities_and_codecs() -> VortexResult<()>
     // Optional column with 0 nulls -> exercises single-present-run AllValid fast path & NEON i16!
     let i16_all_valid: Int16Array = (0..n)
         .map(|i| {
-            let v = i16::try_from((i % 500) as i32 - 250).unwrap_or(0);
+            let v = i16::try_from(i32::try_from(i % 500).unwrap_or(0) - 250).unwrap_or(0);
             Some(v)
         })
         .collect();
@@ -355,7 +355,7 @@ fn differential_delta_binary_packed_and_byte_stream_split() -> VortexResult<()> 
             if i % 6 == 0 {
                 None
             } else {
-                Some((i as i32) * 13 - 999)
+                Some(i32::try_from(i).unwrap_or(0) * 13 - 999)
             }
         })
         .collect();
@@ -623,7 +623,9 @@ fn straddling_morsels_hit_page_cache_and_fuse_varbinview_flat() -> VortexResult<
         let slices: Vec<(Range<u64>, Bytes)> = ranges
             .into_iter()
             .map(|r| {
-                let b = parquet_bytes.slice(r.start as usize..r.end as usize);
+                let lo = usize::try_from(r.start).unwrap_or(0);
+                let hi = usize::try_from(r.end).unwrap_or(0);
+                let b = parquet_bytes.slice(lo..hi);
                 (r, b)
             })
             .collect();
@@ -637,7 +639,7 @@ fn straddling_morsels_hit_page_cache_and_fuse_varbinview_flat() -> VortexResult<
             "Expected fused flat VarBinViewArray across straddling pages, got {}",
             arr.encoding_id()
         );
-        let arrow_arr = arr.execute_arrow(Some(schema.field(1).as_ref()), &mut exec_ctx)?;
+        let arrow_arr = arr.execute_arrow(Some(schema.field(1)), &mut exec_ctx)?;
         gathered_batches.push(arrow_arr);
         cursor = end;
     }

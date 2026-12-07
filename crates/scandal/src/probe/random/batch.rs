@@ -42,7 +42,7 @@ impl RowAddress {
 }
 
 /// Logical scalar or composite point-lookup key (`(k0)` or `(k0, k1, ...)`).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompositeKey {
     fields: Vec<Scalar>,
 }

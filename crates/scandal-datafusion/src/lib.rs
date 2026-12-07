@@ -26,15 +26,15 @@ pub mod orc;
 pub mod probe_exec;
 pub mod provider;
 pub mod runtime;
+pub mod vortex_opt;
 
 pub use agg_exec::{ScandalAggExec, ScandalAggExpr, ScandalAggTelemetry};
 #[cfg(feature = "duckdb")]
 pub use duckdb::{DuckDbPartitionEntry, IntoDuckDbObjects};
 pub use exec::{ScandalExec, ScandalExecTelemetry};
 pub use expr::{
-    PushedPredicate, TranslatedFilter, build_dynamic_filter_hook, contains_dynamic_filter,
-    extract_dynamic_field_ids, remap_physical_expr_to_table, translate_logical_expr,
-    translate_physical_expr,
+    PushedPredicate, TranslatedFilter, contains_dynamic_filter, extract_dynamic_field_ids,
+    remap_physical_expr_to_table, translate_logical_expr, translate_physical_expr,
 };
 #[cfg(feature = "iceberg")]
 pub use iceberg::{IcebergDataFormat, IcebergPartitionEntry, IcebergPuffinLocation};
@@ -53,4 +53,9 @@ pub use provider::{
 };
 pub use runtime::DataFusionMemoryAccountant;
 pub use scandal::host::{HostScanTelemetry, IoPumpMetrics, IoPumpMode};
-pub use scandal::{HostMemoryAccountant, ScandalRuntime, ScandalRuntimeBuilder};
+pub use scandal::{HostMemoryAccountant, ScanRuntime, ScanRuntimeBuilder};
+pub use vortex_opt::{
+    DEFAULT_LATE_MATERIALIZE_MAX_ROWS, ScandalVortexSource, VortexAggregatePushdownRule,
+    VortexScanV3RewriteRule, VortexTopKOptimizeRule, VortexUnnestOptimizeRule,
+    install_vortex_v3_optimizer_rules, install_vortex_v3_scan_rule,
+};

@@ -9,6 +9,7 @@
 //!    `IoPumpMode::DedicatedThread`!
 //! 3. Multi-file tables + `ObjectStoreDriver` (`InMemory`) + `LIMIT` early-stop + `SegmentBudget`
 //!    enforcement + explicit `Utf8` schema override reconciliation + `ExecutionPlan::reset_state`!
+#![allow(clippy::tests_outside_test_module, clippy::cast_possible_truncation)]
 
 use std::fmt;
 use std::ops::Range;
@@ -57,7 +58,7 @@ use scandal::plan::SortOrder;
 use scandal_datafusion::ScandalSortedProbeExec;
 use scandal_datafusion::{
     DataFusionMemoryAccountant, IoPumpMode, ScandalAggExec, ScandalExec, ScandalFormat,
-    ScandalObjectEntry, ScandalRuntimeBuilder, ScandalTableConfig, ScandalTableProvider,
+    ScandalObjectEntry, ScanRuntimeBuilder, ScandalTableConfig, ScandalTableProvider,
     register_scandal_rules,
 };
 use tempfile::TempDir;
@@ -560,9 +561,10 @@ async fn hash_join_dynamic_filter_prunes_zones_on_vortex_and_parquet() -> Vortex
                         if let Some(mset) = exec.metrics() {
                             let s = mset.to_string();
                             probe_metrics_ok = s.contains("zones_pruned_dynamic")
+                                && s.contains("zones_pruned_static")
+                                && s.contains("rows_emitted")
                                 && s.contains("physical_gets")
-                                && s.contains("bytes_read")
-                                && s.contains("cpu_work_ns");
+                                && s.contains("bytes_read");
                         }
                     }
                     Ok(TreeNodeRecursion::Continue)
@@ -3050,11 +3052,11 @@ async fn shared_scandal_runtime_fair_spill_pool_tracks_live_bytes_and_returns_to
         )
         .map_err(|e| vortex_err!("{e}"))?;
 
-    // Single `FairSpillPool` shared across DataFusion's `RuntimeEnv` AND `ScandalRuntime`!
+    // Single `FairSpillPool` shared across DataFusion's `RuntimeEnv` AND `ScanRuntime`!
     let pool_tracker = PeakTrackingMemoryPool::new(POOL_CAP);
     let pool: Arc<dyn MemoryPool> = Arc::clone(&pool_tracker) as Arc<dyn MemoryPool>;
     let accountant = DataFusionMemoryAccountant::new(&pool, "ScandalSharedRuntime");
-    let runtime = ScandalRuntimeBuilder::new()
+    let runtime = ScanRuntimeBuilder::new()
         .with_memory_budget_bytes(RUNTIME_BUDGET)
         .with_accountant(
             Arc::clone(&accountant) as Arc<dyn scandal_datafusion::HostMemoryAccountant>
@@ -3115,7 +3117,7 @@ async fn shared_scandal_runtime_fair_spill_pool_tracks_live_bytes_and_returns_to
     let sql_q1 = "SELECT region_id, COUNT(*), SUM(amount) FROM facts_vx WHERE active AND id >= 500 GROUP BY region_id ORDER BY region_id";
     let sql_q2 = "SELECT id, pname, amount FROM facts_pq WHERE region_id IN (1, 3, 7) AND amount > 50.0 ORDER BY id LIMIT 250";
 
-    // Execute BOTH queries concurrently on the shared `SessionContext`, `ScandalRuntime`, and `FairSpillPool`!
+    // Execute BOTH queries concurrently on the shared `SessionContext`, `ScanRuntime`, and `FairSpillPool`!
     let (res_q1, res_q2) = tokio::try_join!(
         async {
             ctx.sql(sql_q1)
@@ -3220,7 +3222,7 @@ async fn shared_scandal_runtime_fair_spill_pool_tracks_live_bytes_and_returns_to
     );
     vortex_ensure!(
         runtime.budget().in_use_bytes() == 0 && runtime.budget().cached_bytes() == 0,
-        "ScandalRuntime SegmentBudget non-zero after completion: {:?}",
+        "ScanRuntime SegmentBudget non-zero after completion: {:?}",
         runtime.budget()
     );
     drop(limit_plan);

@@ -1830,9 +1830,13 @@ fn slice_present_direct(arr: &ArrayRef, range: Range<usize>) -> VortexResult<Arr
                 for &o in &src[range.start..=range.end] {
                     out.push(o - base);
                 }
+                let lo = usize::try_from(base)
+                    .map_err(|e| vortex_err!("VarBin offset overflow: {e}"))?;
+                let hi = usize::try_from(end)
+                    .map_err(|e| vortex_err!("VarBin offset overflow: {e}"))?;
                 (
                     PrimitiveArray::new(out.freeze(), Validity::NonNullable).into_array(),
-                    vb.bytes().slice((base as usize)..(end as usize)),
+                    vb.bytes().slice(lo..hi),
                 )
             }
             PType::I64 => {
@@ -1843,9 +1847,13 @@ fn slice_present_direct(arr: &ArrayRef, range: Range<usize>) -> VortexResult<Arr
                 for &o in &src[range.start..=range.end] {
                     out.push(o - base);
                 }
+                let lo = usize::try_from(base)
+                    .map_err(|e| vortex_err!("VarBin offset overflow: {e}"))?;
+                let hi = usize::try_from(end)
+                    .map_err(|e| vortex_err!("VarBin offset overflow: {e}"))?;
                 (
                     PrimitiveArray::new(out.freeze(), Validity::NonNullable).into_array(),
-                    vb.bytes().slice((base as usize)..(end as usize)),
+                    vb.bytes().slice(lo..hi),
                 )
             }
             other => vortex_bail!("Unsupported VarBin offset ptype {other}"),
@@ -1990,7 +1998,11 @@ fn concat_present_chunks(
                         let s = offs_prim.as_slice::<i32>();
                         let start = *s.first().unwrap_or(&0);
                         let end = *s.last().unwrap_or(&0);
-                        bytes_out.extend_from_slice(&raw[(start as usize)..(end as usize)]);
+                        let lo = usize::try_from(start)
+                            .map_err(|e| vortex_err!("VarBin offset overflow: {e}"))?;
+                        let hi = usize::try_from(end)
+                            .map_err(|e| vortex_err!("VarBin offset overflow: {e}"))?;
+                        bytes_out.extend_from_slice(&raw[lo..hi]);
                         for &o in &s[1..] {
                             offs_out.push(base + (o - start));
                         }
@@ -2000,7 +2012,11 @@ fn concat_present_chunks(
                         let s = offs_prim.as_slice::<i64>();
                         let start = *s.first().unwrap_or(&0);
                         let end = *s.last().unwrap_or(&0);
-                        bytes_out.extend_from_slice(&raw[(start as usize)..(end as usize)]);
+                        let lo = usize::try_from(start)
+                            .map_err(|e| vortex_err!("VarBin offset overflow: {e}"))?;
+                        let hi = usize::try_from(end)
+                            .map_err(|e| vortex_err!("VarBin offset overflow: {e}"))?;
+                        bytes_out.extend_from_slice(&raw[lo..hi]);
                         for &o in &s[1..] {
                             #[allow(clippy::cast_possible_truncation)]
                             offs_out.push(base + ((o - start) as i32));

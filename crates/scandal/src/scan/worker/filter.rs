@@ -1,0 +1,915 @@
+//! Static & dynamic filter stepping, dictionary pushdown cache, and pre-filter evidence waves.
+
+use super::*;
+
+impl Worker {
+    pub(super) fn lookup_dict_filter_cache(
+        &self,
+        share_id: ShareId,
+        values_plan: &Arc<Plan>,
+        c_idx: usize,
+    ) -> Option<CachedDictFilter> {
+        let (values_ptr, owner) = DictValuesOwner::from_values_plan(values_plan);
+        let cur_gen = self.conjunct_dyn_gen(c_idx);
+        let guard = self.dict_filter_cache.read();
+        let entry = guard.get(&(share_id, values_ptr, c_idx))?;
+        if entry.dyn_gen == cur_gen && entry.owner.is_alive() && entry.owner.ptr_eq(&owner) {
+            Some(entry.cached.clone())
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn insert_dict_filter_cache(
+        &mut self,
+        share_id: ShareId,
+        values_plan: &Arc<Plan>,
+        c_idx: usize,
+        dyn_gen: u64,
+        cached: CachedDictFilter,
+    ) {
+        let (values_ptr, owner) = DictValuesOwner::from_values_plan(values_plan);
+        let key = (share_id, values_ptr, c_idx);
+        let mut guard = self.dict_filter_cache.write();
+        if !guard.contains_key(&key) {
+            guard.retain(|_, v| v.owner.is_alive());
+            if guard.len() >= MAX_DICT_FILTER_CACHE_ENTRIES
+                && let Some(&evict_key) = guard.keys().next()
+            {
+                guard.remove(&evict_key);
+            }
+        }
+        guard.insert(
+            key,
+            CachedDictFilterEntry {
+                owner,
+                dyn_gen,
+                cached,
+            },
+        );
+    }
+
+    #[inline]
+    pub(super) fn conjunct_dyn_gen(&self, c_idx: usize) -> u64 {
+        match self
+            .conjunct_dyn_updates
+            .get(c_idx)
+            .and_then(Option::as_ref)
+        {
+            Some(updates) => updates.version(),
+            None => 0,
+        }
+    }
+
+    pub(super) fn start_filter_then_project(
+        &mut self,
+        state: LeaseState,
+        is_lookahead: bool,
+    ) -> VortexResult<()> {
+        let order = self
+            .ewma
+            .ordered_conjuncts(self.blueprint.conjuncts.len(), 0);
+        let active_rows = state.lease.live_rows.clone();
+        if order.len() > 1 && matches!(state.lease.plan.as_ref(), Plan::Struct { .. }) {
+            return self.start_prefilter_evidence_wave(state, order, active_rows, is_lookahead);
+        }
+        self.advance_filter_step(
+            state,
+            order,
+            0,
+            active_rows,
+            &ReadBuffers::empty(),
+            is_lookahead,
+        )
+    }
+
+    pub(super) fn start_prefilter_evidence_wave(
+        &mut self,
+        mut state: LeaseState,
+        order: Vec<usize>,
+        mut active_rows: RowSet,
+        is_lookahead: bool,
+    ) -> VortexResult<()> {
+        let plan = Arc::clone(&state.lease.plan);
+        let Plan::Struct { .. } = plan.as_ref() else {
+            return self.advance_filter_step(
+                state,
+                order,
+                0,
+                active_rows,
+                &ReadBuffers::empty(),
+                is_lookahead,
+            );
+        };
+        let bp = Arc::clone(&self.blueprint);
+        let mut io_candidates: Vec<(usize, bool, Arc<dyn EvidenceSource>, Arc<Plan>, ZoneBounds)> =
+            Vec::new();
+
+        // Pass 1: evaluate all in-memory zone maps synchronously (0 I/O, 0 task allocs).
+        for &c_idx in &order {
+            if state
+                .satisfaction
+                .get(c_idx)
+                .is_some_and(ConjunctSatisfaction::is_all)
+            {
+                continue;
+            }
+            let conjunct = &bp.conjuncts[c_idx];
+            if self
+                .conjunct_dyn_updates
+                .get(c_idx)
+                .and_then(Option::as_ref)
+                .is_some()
+            {
+                let live_eval = Blueprint::snapshot_dynamic_expr(&conjunct.eval);
+                if live_eval
+                    .as_opt::<Literal>()
+                    .and_then(|s| s.as_bool_opt())
+                    .is_some_and(|b| b.value() != Some(true))
+                {
+                    let cur_gen = self.conjunct_dyn_gen(c_idx);
+                    self.ewma.record(c_idx, 0, 100, 0);
+                    self.ewma.record_dynamic_selectivity(c_idx, cur_gen, 0);
+                    return Ok(());
+                }
+            }
+            let Some((target_path, _)) = &conjunct.single_path_expr else {
+                continue;
+            };
+            let Some(resolved_path) = resolve_path_in_plan(&plan, target_path)? else {
+                continue;
+            };
+            let Plan::Indexed {
+                data: col_data,
+                evidence: col_ev,
+            } = resolved_path.leaf_plan.as_ref()
+            else {
+                continue;
+            };
+            if !self.can_use_path_evidence(c_idx, resolved_path.any_ancestor_nullable) {
+                continue;
+            }
+            let bounds = col_ev.zone_bounds();
+            let ev_ptr = Arc::as_ptr(col_ev) as *const () as usize;
+            if bounds.is_empty() || !state.evaluated_col_evidence.insert((c_idx, ev_ptr)) {
+                continue;
+            }
+            let col_span = 0..col_data.row_count();
+            if col_ev.evidence_cost() == EvidenceCost::InMemory
+                && let Some(sync_res) = self.try_eval_evidence_sync(
+                    col_ev.as_ref(),
+                    col_data,
+                    &bounds,
+                    col_span,
+                    &active_rows,
+                    &state.satisfaction,
+                    Some((c_idx, resolved_path.any_ancestor_nullable)),
+                )
+            {
+                let resolved = sync_res?;
+                if !self.apply_column_evidence(
+                    c_idx,
+                    &bounds,
+                    resolved,
+                    &mut active_rows,
+                    &mut state.satisfaction,
+                ) {
+                    return Ok(());
+                }
+                continue;
+            }
+            if col_ev.evidence_cost() == EvidenceCost::InMemory
+                || self.passes_eval_index_roi_gate_with_fallback(
+                    col_ev.as_ref(),
+                    col_data,
+                    Some(&plan),
+                    &active_rows,
+                    &ColMask::all(),
+                )
+            {
+                io_candidates.push((
+                    c_idx,
+                    resolved_path.any_ancestor_nullable,
+                    Arc::clone(col_ev),
+                    Arc::clone(col_data),
+                    bounds,
+                ));
+            }
+        }
+
+        // Pass 2: launch all remaining ROI-approved `IoIndex` columns together in 1 parallel wave.
+        if !io_candidates.is_empty() {
+            let mut est_bytes = 0usize;
+            let mut tasks = Vec::with_capacity(io_candidates.len());
+            for (c_idx, any_ancestor_nullable, col_ev, col_data, bounds) in io_candidates {
+                if let EvidenceCost::IoIndex { estimated_bytes } = col_ev.evidence_cost() {
+                    est_bytes = est_bytes.saturating_add(estimated_bytes);
+                }
+                let col_span = 0..col_data.row_count();
+                let task = self.spawn_evidence_task(
+                    col_ev,
+                    &col_data,
+                    &bounds,
+                    col_span,
+                    &active_rows,
+                    &state.satisfaction,
+                    Some((c_idx, any_ancestor_nullable)),
+                );
+                tasks.push(PreFilterEvidenceTask {
+                    c_idx,
+                    bounds,
+                    task,
+                });
+            }
+            let _ = self.poll_pending_evidence_slot(
+                PendingEvidence::PreFilterWave {
+                    state,
+                    order,
+                    active_rows,
+                    tasks,
+                },
+                est_bytes,
+            )?;
+            return Ok(());
+        }
+
+        self.advance_filter_step(
+            state,
+            order,
+            0,
+            active_rows,
+            &ReadBuffers::empty(),
+            is_lookahead,
+        )
+    }
+
+    pub(super) fn advance_filter_step(
+        &mut self,
+        mut state: LeaseState,
+        order: Vec<usize>,
+        mut step: usize,
+        mut active_rows: RowSet,
+        bufs: &ReadBuffers,
+        is_lookahead: bool,
+    ) -> VortexResult<()> {
+        let bp = Arc::clone(&self.blueprint);
+        let decode_cols = bp.masks.decode_cols(bp.is_aggregate());
+        let root_dtype = plan_dtype(&state.lease.plan).cloned();
+
+        while step < order.len() {
+            let c_idx = order[step];
+            if state
+                .satisfaction
+                .get(c_idx)
+                .is_some_and(ConjunctSatisfaction::is_all)
+            {
+                step += 1;
+                continue;
+            }
+            let conjunct = &bp.conjuncts[c_idx];
+            if self
+                .conjunct_dyn_updates
+                .get(c_idx)
+                .and_then(Option::as_ref)
+                .is_some()
+            {
+                let live_eval = Blueprint::snapshot_dynamic_expr(&conjunct.eval);
+                if live_eval
+                    .as_opt::<Literal>()
+                    .and_then(|s| s.as_bool_opt())
+                    .is_some_and(|b| b.value() != Some(true))
+                {
+                    let cur_gen = self.conjunct_dyn_gen(c_idx);
+                    self.ewma.record(c_idx, 0, 100, 0);
+                    self.ewma.record_dynamic_selectivity(c_idx, cur_gen, 0);
+                    return Ok(());
+                }
+            }
+
+            let is_struct_root = matches!(state.lease.plan.as_ref(), Plan::Struct { .. });
+            let filter_fields_opt: Option<Vec<(FieldId, Arc<Plan>, Vec<FieldMask>)>> =
+                match state.lease.plan.as_ref() {
+                    Plan::Struct { fields, .. } => {
+                        let f_masks = conjunct.filter_cols.to_field_masks(fields.dtype());
+                        let sf_opt = fields.dtype().as_struct_fields_opt();
+                        let resolved: Vec<(FieldId, Arc<Plan>, Vec<FieldMask>)> = fields
+                            .fields(&f_masks)?
+                            .into_iter()
+                            .map(|(idx, p)| {
+                                let child_masks = match sf_opt.and_then(|sf| sf.field_name(idx)) {
+                                    Some(name) => {
+                                        FieldMaskOps::step(&f_masks, &Field::Name(name.clone()))
+                                    }
+                                    None => vec![FieldMask::All],
+                                };
+                                (FieldId(idx), p, child_masks)
+                            })
+                            .collect();
+                        if resolved
+                            .iter()
+                            .any(|(_, p, m)| Self::contains_nested_plan_masked(p, m))
+                        {
+                            None
+                        } else {
+                            Some(resolved)
+                        }
+                    }
+                    Plan::Leaf(_) => {
+                        if conjunct.filter_cols.is_empty() {
+                            Some(Vec::new())
+                        } else {
+                            Some(vec![(
+                                FieldId(0),
+                                Arc::clone(&state.lease.plan),
+                                vec![FieldMask::All],
+                            )])
+                        }
+                    }
+                    _ if peel_dict_plan(&state.lease.plan).is_some() => {
+                        if conjunct.filter_cols.is_empty() {
+                            Some(Vec::new())
+                        } else {
+                            Some(vec![(
+                                FieldId(0),
+                                Arc::clone(&state.lease.plan),
+                                vec![FieldMask::All],
+                            )])
+                        }
+                    }
+                    _ => None,
+                };
+
+            if let Some(filter_fields) = filter_fields_opt {
+                // 1. Per-column / nested-path `Plan::Indexed` inspection.
+                if filter_fields.len() == 1
+                    && let Some((target_path, _)) = &conjunct.single_path_expr
+                    && let Some(resolved_path) =
+                        resolve_path_in_plan(&state.lease.plan, target_path)?
+                    && let Plan::Indexed {
+                        data: col_data,
+                        evidence: col_ev,
+                    } = resolved_path.leaf_plan.as_ref()
+                    && self.can_use_path_evidence(c_idx, resolved_path.any_ancestor_nullable)
+                    && state
+                        .evaluated_col_evidence
+                        .insert((c_idx, Arc::as_ptr(col_ev) as *const () as usize))
+                {
+                    let bounds = col_ev.zone_bounds();
+                    if !bounds.is_empty() {
+                        let col_span = 0..col_data.row_count();
+                        if col_ev.evidence_cost() == EvidenceCost::InMemory
+                            && let Some(sync_res) = self.try_eval_evidence_sync(
+                                col_ev.as_ref(),
+                                col_data,
+                                &bounds,
+                                col_span.clone(),
+                                &active_rows,
+                                &state.satisfaction,
+                                Some((c_idx, resolved_path.any_ancestor_nullable)),
+                            )
+                        {
+                            let resolved = sync_res?;
+                            if !self.apply_column_evidence(
+                                c_idx,
+                                &bounds,
+                                resolved,
+                                &mut active_rows,
+                                &mut state.satisfaction,
+                            ) {
+                                return Ok(());
+                            }
+                            if state
+                                .satisfaction
+                                .get(c_idx)
+                                .is_some_and(ConjunctSatisfaction::is_all)
+                            {
+                                step += 1;
+                                continue;
+                            }
+                        } else if col_ev.evidence_cost() == EvidenceCost::InMemory
+                            || self.passes_eval_index_roi_gate_with_fallback(
+                                col_ev.as_ref(),
+                                col_data,
+                                Some(&state.lease.plan),
+                                &active_rows,
+                                &ColMask::all(),
+                            )
+                        {
+                            let est_bytes = match col_ev.evidence_cost() {
+                                EvidenceCost::InMemory => 0,
+                                EvidenceCost::IoIndex { estimated_bytes } => estimated_bytes,
+                            };
+                            let task = self.spawn_evidence_task(
+                                Arc::clone(col_ev),
+                                col_data,
+                                &bounds,
+                                col_span,
+                                &active_rows,
+                                &state.satisfaction,
+                                Some((c_idx, resolved_path.any_ancestor_nullable)),
+                            );
+                            let _ = self.poll_pending_evidence_slot(
+                                PendingEvidence::Column {
+                                    state,
+                                    order,
+                                    step,
+                                    active_rows,
+                                    carried_bufs: bufs.clone(),
+                                    bounds,
+                                    task,
+                                },
+                                est_bytes,
+                            )?;
+                            return Ok(());
+                        }
+                    }
+                }
+
+                let eval_rows = state
+                    .satisfaction
+                    .get(c_idx)
+                    .map_or_else(|| active_rows.clone(), |s| s.unsatisfied_rows(&active_rows));
+                if eval_rows.is_empty() {
+                    if let Some(slot) = state.satisfaction.get_mut(c_idx) {
+                        *slot = ConjunctSatisfaction::All;
+                    }
+                    step += 1;
+                    continue;
+                }
+
+                let is_partial = eval_rows.len() < active_rows.len();
+
+                // 2. `Plan::Dict` value pushdown with cross-morsel cache (supports arbitrary `FieldPath`).
+                if !is_partial
+                    && filter_fields.len() == 1
+                    && let Some((cand_path, _)) = &conjunct.single_path_expr
+                    && let Some(resolved_path) =
+                        resolve_path_in_plan(&state.lease.plan, cand_path)?
+                    && let Some((codes_plan, values_plan, share_id)) =
+                        peel_dict_plan(&resolved_path.leaf_plan)
+                {
+                    let effective_nullable = WindowedPlan::dtype(codes_plan).is_nullable()
+                        || resolved_path.any_ancestor_nullable;
+                    let elig = match conjunct.dict_pushdown_path() {
+                        DictPathPushdownEligibility::Eligible(p) => {
+                            DictPathPushdownEligibility::Eligible(p.clone())
+                        }
+                        DictPathPushdownEligibility::Ineligible(IneligibleReason::NotNullStrict)
+                            if !effective_nullable =>
+                        {
+                            DictPushdownCompiler::check_path_with_nullability(&conjunct.eval, false)
+                        }
+                        DictPathPushdownEligibility::Ineligible(IneligibleReason::NotNullStrict)
+                            if self
+                                .conjunct_dyn_updates
+                                .get(c_idx)
+                                .and_then(Option::as_ref)
+                                .is_some() =>
+                        {
+                            DictPushdownCompiler::check_path_with_nullability(
+                                &Blueprint::snapshot_dynamic_expr(&conjunct.eval),
+                                effective_nullable,
+                            )
+                        }
+                        other => other.clone(),
+                    };
+                    let top_col = resolved_path.top_field_id;
+                    let top_cached = state
+                        .col_cache
+                        .get(bp.slot_for_field_id(top_col), &active_rows)
+                        .is_some();
+                    let path_cached = bp
+                        .slot_for_path(cand_path)
+                        .is_some_and(|s| state.col_cache.get(s, &active_rows).is_some());
+                    if let DictPathPushdownEligibility::Eligible(target_path) = elig
+                        && &target_path == cand_path
+                        && filter_fields[0].0 == top_col
+                        && !top_cached
+                        && !path_cached
+                    {
+                        let codes_plan = Arc::clone(codes_plan);
+                        let ancestor_validities = resolved_path.ancestor_validities;
+                        if let Some(cached) =
+                            self.lookup_dict_filter_cache(share_id, values_plan, c_idx)
+                        {
+                            return self.apply_cached_dict_values_step(
+                                state,
+                                order,
+                                step,
+                                active_rows,
+                                target_path,
+                                top_col,
+                                ancestor_validities,
+                                codes_plan,
+                                share_id,
+                                cached,
+                                bufs,
+                                is_lookahead,
+                            );
+                        }
+                        let values_plan = Arc::clone(values_plan);
+                        let val_rows = RowSet::from_range(0..values_plan.row_count());
+                        let mut val_reqs = Vec::new();
+                        state.collect_reads(
+                            &self.blueprint,
+                            &values_plan,
+                            &val_rows,
+                            &mut val_reqs,
+                        )?;
+                        let missing_vals: Vec<_> = val_reqs
+                            .into_iter()
+                            .filter(|r| bufs.get_request(r).is_none())
+                            .collect();
+                        if !missing_vals.is_empty() {
+                            return self.submit_io(
+                                state,
+                                LeasePhase::DictValues {
+                                    order,
+                                    step,
+                                    active_rows,
+                                    target_path,
+                                    top_col,
+                                    ancestor_validities,
+                                    codes_plan,
+                                    values_plan,
+                                    share_id,
+                                },
+                                missing_vals,
+                                bufs.clone(),
+                                is_lookahead,
+                            );
+                        }
+                        return self.queue_dict_values_compute(
+                            state,
+                            order,
+                            step,
+                            active_rows,
+                            target_path,
+                            top_col,
+                            ancestor_validities,
+                            codes_plan,
+                            values_plan,
+                            share_id,
+                            bufs.clone(),
+                        );
+                    }
+                }
+
+                // 3. Projected-filter coalescing & read collection.
+                let mut col_needs_full: Vec<bool> = Vec::with_capacity(filter_fields.len());
+                let mut reqs = Vec::new();
+                for (id, child, child_masks) in &filter_fields {
+                    let is_full_child = child_masks.iter().any(FieldMask::matches_all);
+                    let in_decode = match root_dtype.as_ref() {
+                        Some(dt) => decode_cols.contains_in_dtype(*id, dt),
+                        None => decode_cols.contains(*id),
+                    };
+                    let in_later_outside = is_partial
+                        && order[step + 1..].iter().any(|&next_c| {
+                            let next_referenced = match root_dtype.as_ref() {
+                                Some(dt) => {
+                                    bp.conjuncts[next_c].filter_cols.contains_in_dtype(*id, dt)
+                                }
+                                None => bp.conjuncts[next_c].filter_cols.contains(*id),
+                            };
+                            next_referenced
+                                && state.satisfaction.get(next_c).is_none_or(|s| {
+                                    !s.unsatisfied_rows(&active_rows)
+                                        .difference(&eval_rows)
+                                        .is_empty()
+                                })
+                        });
+                    let read_full =
+                        !is_partial || (is_full_child && (in_decode || in_later_outside));
+                    col_needs_full.push(read_full);
+                    let target_rows = if read_full { &active_rows } else { &eval_rows };
+                    let slot = bp.slot_for_field_id(*id);
+                    if state.col_cache.get(slot, target_rows).is_none()
+                        && (!is_partial || state.col_cache.get(slot, &active_rows).is_none())
+                    {
+                        state.collect_reads_with_masks(
+                            &self.blueprint,
+                            child,
+                            target_rows,
+                            child_masks,
+                            false,
+                            &mut reqs,
+                        )?;
+                    }
+                }
+
+                let missing: Vec<_> = reqs
+                    .into_iter()
+                    .filter(|r| bufs.get_request(r).is_none())
+                    .collect();
+                if !missing.is_empty() {
+                    return self.submit_io(
+                        state,
+                        LeasePhase::Filter {
+                            order,
+                            step,
+                            active_rows,
+                        },
+                        missing,
+                        bufs.clone(),
+                        is_lookahead,
+                    );
+                }
+
+                // Check if any filter column has unresolved `Plan::List` offsets ready to decode.
+                let mut has_ready_list = false;
+                for ((id, child, child_masks), &read_full) in
+                    filter_fields.iter().zip(&col_needs_full)
+                {
+                    let target_rows = if read_full { &active_rows } else { &eval_rows };
+                    let slot = bp.slot_for_field_id(*id);
+                    if state.col_cache.get(slot, target_rows).is_none()
+                        && (!is_partial || state.col_cache.get(slot, &active_rows).is_none())
+                        && state.has_ready_unresolved_lists(
+                            &self.blueprint,
+                            child,
+                            target_rows,
+                            child_masks,
+                            false,
+                            bufs,
+                        )?
+                    {
+                        has_ready_list = true;
+                        break;
+                    }
+                }
+                if has_ready_list {
+                    let est_bytes = bufs.total_bytes();
+                    let work = ComputeWork::new(
+                        true,
+                        self.lease_runtime(),
+                        state,
+                        bufs.clone(),
+                        ComputeKind::ResolveFilterLists {
+                            order,
+                            step,
+                            active_rows,
+                            eval_rows,
+                            is_partial,
+                            filter_fields,
+                            col_needs_full,
+                        },
+                    );
+                    self.push_ready_compute(work, est_bytes);
+                    return Ok(());
+                }
+
+                // Hand pure-CPU filter decode + evaluation back to the host as `ComputeWork`!
+                let est_bytes = bufs.total_bytes();
+                let work = ComputeWork::new(
+                    true,
+                    self.lease_runtime(),
+                    state,
+                    bufs.clone(),
+                    ComputeKind::FilterStep {
+                        order,
+                        step,
+                        active_rows,
+                        eval_rows,
+                        is_partial,
+                        is_struct_root,
+                        root_dtype,
+                        filter_fields,
+                        col_needs_full,
+                    },
+                );
+                self.push_ready_compute(work, est_bytes);
+                return Ok(());
+            }
+            step += 1;
+        }
+
+        state.lease.live_rows = active_rows;
+        self.start_project_phase(state, bufs, is_lookahead)
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub(super) fn queue_dict_values_compute(
+        &mut self,
+        state: LeaseState,
+        order: Vec<usize>,
+        step: usize,
+        active_rows: RowSet,
+        target_path: FieldPath,
+        top_col: FieldId,
+        ancestor_validities: Vec<Arc<Plan>>,
+        codes_plan: Arc<Plan>,
+        values_plan: Arc<Plan>,
+        share_id: ShareId,
+        bufs: ReadBuffers,
+    ) -> VortexResult<()> {
+        let c_idx = order[step];
+        if let Some(cached) = self.lookup_dict_filter_cache(share_id, &values_plan, c_idx) {
+            return self.apply_cached_dict_values_step(
+                state,
+                order,
+                step,
+                active_rows,
+                target_path,
+                top_col,
+                ancestor_validities,
+                codes_plan,
+                share_id,
+                cached,
+                &bufs,
+                false,
+            );
+        }
+        let gen_before = self.conjunct_dyn_gen(c_idx);
+        let est_bytes = bufs.total_bytes();
+        let work = ComputeWork::new(
+            true,
+            self.lease_runtime(),
+            state,
+            bufs,
+            ComputeKind::DictValues {
+                order,
+                step,
+                active_rows,
+                target_path,
+                top_col,
+                ancestor_validities,
+                codes_plan,
+                values_plan,
+                share_id,
+                gen_before,
+            },
+        );
+        self.push_ready_compute(work, est_bytes);
+        Ok(())
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub(super) fn apply_cached_dict_values_step(
+        &mut self,
+        mut state: LeaseState,
+        order: Vec<usize>,
+        step: usize,
+        active_rows: RowSet,
+        target_path: FieldPath,
+        top_col: FieldId,
+        ancestor_validities: Vec<Arc<Plan>>,
+        codes_plan: Arc<Plan>,
+        share_id: ShareId,
+        cached: CachedDictFilter,
+        bufs: &ReadBuffers,
+        is_lookahead: bool,
+    ) -> VortexResult<()> {
+        let bp = Arc::clone(&self.blueprint);
+        let c_idx = order[step];
+        let is_dyn = self
+            .conjunct_dyn_updates
+            .get(c_idx)
+            .and_then(Option::as_ref)
+            .is_some();
+        if cached.val_mask.true_count() == 0 {
+            self.ewma.record(c_idx, 0, 1_000, 0);
+            if is_dyn {
+                self.ewma
+                    .record_dynamic_selectivity(c_idx, cached.dyn_gen, 0);
+            }
+            return Ok(());
+        }
+        let root_dtype = plan_dtype(&state.lease.plan).cloned();
+        let decode_cols = bp.masks.decode_cols(bp.is_aggregate());
+        let in_decode = col_mask_contains_path(decode_cols, &target_path, root_dtype.as_ref());
+        let still_needed = in_decode
+            || order[step + 1..].iter().any(|&next_c| {
+                state.satisfaction.get(next_c).is_none_or(|s| !s.is_all())
+                    && col_mask_contains_path(
+                        &bp.conjuncts[next_c].filter_cols,
+                        &target_path,
+                        root_dtype.as_ref(),
+                    )
+            });
+        if cached.val_mask.all_true()
+            && !WindowedPlan::dtype(&codes_plan).is_nullable()
+            && ancestor_validities.is_empty()
+            && !still_needed
+        {
+            self.ewma.record(c_idx, 0, 1_000, 1_000_000);
+            if is_dyn {
+                self.ewma
+                    .record_dynamic_selectivity(c_idx, cached.dyn_gen, 1_000_000);
+                state.note_satisfied_dyn_gen(c_idx, cached.dyn_gen);
+            }
+            if let Some(slot) = state.satisfaction.get_mut(c_idx) {
+                *slot = ConjunctSatisfaction::All;
+            }
+            return self.advance_filter_step(
+                state,
+                order,
+                step + 1,
+                active_rows,
+                bufs,
+                is_lookahead,
+            );
+        }
+        let mut codes_reqs = Vec::new();
+        state.collect_reads(&self.blueprint, &codes_plan, &active_rows, &mut codes_reqs)?;
+        for val_plan in &ancestor_validities {
+            state.collect_reads(&self.blueprint, val_plan, &active_rows, &mut codes_reqs)?;
+        }
+        let missing_codes: Vec<_> = codes_reqs
+            .into_iter()
+            .filter(|r| bufs.get_request(r).is_none())
+            .collect();
+        if !missing_codes.is_empty() {
+            return self.submit_io(
+                state,
+                LeasePhase::DictCodes {
+                    order,
+                    step,
+                    active_rows,
+                    target_path,
+                    top_col,
+                    ancestor_validities,
+                    codes_plan,
+                    share_id,
+                    cached,
+                },
+                missing_codes,
+                bufs.clone(),
+                is_lookahead,
+            );
+        }
+        let est_bytes = bufs.total_bytes();
+        let work = ComputeWork::new(
+            true,
+            self.lease_runtime(),
+            state,
+            bufs.clone(),
+            ComputeKind::DictCodes {
+                order,
+                step,
+                active_rows,
+                target_path,
+                top_col,
+                ancestor_validities,
+                codes_plan,
+                share_id,
+                cached,
+            },
+        );
+        self.push_ready_compute(work, est_bytes);
+        Ok(())
+    }
+
+    pub(super) fn contains_nested_plan_masked(plan: &Plan, masks: &[FieldMask]) -> bool {
+        if masks.is_empty() {
+            return false;
+        }
+        match plan {
+            Plan::Nested(_) => true,
+            Plan::Leaf(_) => false,
+            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
+                Self::contains_nested_plan_masked(data, masks)
+            }
+            Plan::Dict { codes, values, .. } => {
+                Self::contains_nested_plan_masked(codes, &[FieldMask::All])
+                    || Self::contains_nested_plan_masked(values, masks)
+            }
+            Plan::List {
+                offsets,
+                elements,
+                validity,
+                ..
+            } => {
+                let elem_masks = crate::scan::compute::step_list_element_masks(masks);
+                Self::contains_nested_plan_masked(offsets, &[FieldMask::All])
+                    || Self::contains_nested_plan_masked(elements, &elem_masks)
+                    || validity
+                        .as_deref()
+                        .is_some_and(|v| Self::contains_nested_plan_masked(v, &[FieldMask::All]))
+            }
+            Plan::Concat { children, .. } => children
+                .iter()
+                .any(|c| Self::contains_nested_plan_masked(c, masks)),
+            Plan::Sequence(_) => false,
+            Plan::Struct { fields, .. } => {
+                let sf_opt = fields.dtype().as_struct_fields_opt();
+                let child_has_nested = fields.fields(masks).is_ok_and(|cols| {
+                    cols.into_iter().any(|(idx, p)| {
+                        let sub = match sf_opt.and_then(|sf| sf.field_name(idx)) {
+                            Some(name) => FieldMaskOps::step(masks, &Field::Name(name.clone())),
+                            None => vec![FieldMask::All],
+                        };
+                        Self::contains_nested_plan_masked(&p, &sub)
+                    })
+                });
+                child_has_nested
+                    || fields
+                        .validity()
+                        .ok()
+                        .flatten()
+                        .is_some_and(|v| Self::contains_nested_plan_masked(&v, &[FieldMask::All]))
+            }
+            Plan::Lazy(_) => false,
+        }
+    }
+}

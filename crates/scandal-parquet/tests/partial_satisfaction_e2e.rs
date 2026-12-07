@@ -77,9 +77,13 @@ fn make_uncoalesced_scheduler(
     (scheduler, obj_id)
 }
 
-#[test]
-fn ten_page_parquet_partial_satisfaction_skips_9_interior_pages_and_coalesces_projected_filter()
--> VortexResult<()> {
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ten_page_parquet_partial_satisfaction_skips_9_interior_pages_and_coalesces_projected_filter()
+    -> VortexResult<()> {
     let schema = Arc::new(Schema::new(vec![
         Field::new("filter_col", DataType::Int64, false),
         Field::new("payload_col", DataType::Int64, false),
@@ -236,10 +240,8 @@ fn ten_page_parquet_partial_satisfaction_skips_9_interior_pages_and_coalesces_pr
     let mut worker1 = scan1.worker();
     let mut scan1_read_ranges: Vec<Range<u64>> = Vec::new();
     let mut scan1_batches = Vec::new();
-    let mut now_ns = 1_000_u64;
     loop {
-        now_ns += 500;
-        match worker1.step(now_ns)? {
+        match worker1.step()? {
             Progress::Batch(arr) => scan1_batches.push(arr),
             Progress::Done => break,
             Progress::Yield | Progress::Blocked(_) => {}
@@ -326,8 +328,7 @@ fn ten_page_parquet_partial_satisfaction_skips_9_interior_pages_and_coalesces_pr
     let mut scan2_read_ranges: Vec<Range<u64>> = Vec::new();
     let mut scan2_batches = Vec::new();
     loop {
-        now_ns += 500;
-        match worker2.step(now_ns)? {
+        match worker2.step()? {
             Progress::Batch(arr) => scan2_batches.push(arr),
             Progress::Done => break,
             Progress::Yield | Progress::Blocked(_) => {}
@@ -375,4 +376,5 @@ fn ten_page_parquet_partial_satisfaction_skips_9_interior_pages_and_coalesces_pr
     assert_eq!(got_payload2, expected_payload);
 
     Ok(())
+}
 }

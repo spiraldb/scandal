@@ -780,7 +780,7 @@ async fn bench_full_scan_single_pass(
             if done[i] {
                 continue;
             }
-            match w.step(0)? {
+            match w.step()? {
                 Progress::Batch(arr) => {
                     total_rows += arr.len();
                     any_progress = true;

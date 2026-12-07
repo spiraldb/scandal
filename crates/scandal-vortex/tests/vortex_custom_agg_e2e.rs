@@ -2,19 +2,25 @@
 //! arbitrary custom `AggregateFnVTable`s persisted inside real Vortex `ZonedLayout` auxiliary
 //! stats tables via `can_satisfy == Exact` in **0 data-segment I/O**!
 
+#![allow(
+    clippy::absolute_paths,
+    clippy::cast_possible_truncation,
+    clippy::clone_on_ref_ptr,
+    clippy::cognitive_complexity,
+    clippy::expect_used,
+    clippy::many_single_char_names,
+    clippy::panic,
+    clippy::redundant_clone,
+    clippy::tests_outside_test_module,
+    clippy::type_complexity,
+    clippy::unwrap_used,
+    clippy::use_debug
+)]
+
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use scandal::compile::Blueprint;
-use scandal::host::{HostIoDriver, MemoryObjectDriver};
-use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalRead};
-use scandal::plan::{
-    AggRequest, AggregateArgs, AggregateEmptyOptions, AggregateFnId, AggregateFnRef,
-    AggregateFnVTable, AggregateFnVTableExt, FieldId, IoCx, NumericalAggregateOpts, bound,
-};
-use scandal::scan::{OrderMode, Progress, Scan};
-use scandal_vortex::VortexPlanBuilder;
 use vortex_array::aggregate_fn::fns::{
     count::Count, max::Max, min::Min, null_count::NullCount, sum_v2::SumV2,
 };
@@ -40,6 +46,15 @@ use vortex_layout::layouts::collect::CollectStrategy;
 use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
 use vortex_layout::layouts::zoned::writer::{ZonedLayoutOptions, ZonedStrategy};
 use vortex_layout::session::LayoutSession;
+use scandal::compile::Blueprint;
+use scandal::host::{HostIoDriver, MemoryObjectDriver};
+use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalRead};
+use scandal::plan::{
+    AggRequest, AggregateArgs, AggregateEmptyOptions, AggregateFnId, AggregateFnRef,
+    AggregateFnVTable, AggregateFnVTableExt, FieldId, IoCx, NumericalAggregateOpts, bound,
+};
+use scandal::scan::{OrderMode, Progress, Scan};
+use scandal_vortex::VortexPlanBuilder;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
@@ -249,7 +264,10 @@ fn vortex_zoned_layout_folds_custom_aggregate_fn_vtable_in_zero_data_io() -> Vor
         let strategy = WriteStrategyBuilder::from_session(&sess)
             .with_row_block_size(ZONE_ROWS)
             .with_data_block_target_bytes(None)
-            .with_field_writer(scandal::plan::FieldPath::from_name("val"), val_zoned_writer)
+            .with_field_writer(
+                scandal::plan::FieldPath::from_name("val"),
+                val_zoned_writer,
+            )
             .build();
         let mut out = ByteBufferMut::empty();
         sess.write_options()
@@ -324,10 +342,8 @@ fn vortex_zoned_layout_folds_custom_aggregate_fn_vtable_in_zero_data_io() -> Vor
     let scan = Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::Unordered)
         .with_session(session);
     let mut worker = scan.worker();
-    let mut now_ns = 1_000_u64;
     loop {
-        now_ns += 500;
-        match worker.step(now_ns)? {
+        match worker.step()? {
             Progress::Done => break,
             Progress::Batch(_) | Progress::Yield | Progress::Blocked(_) => {}
         }

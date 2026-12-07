@@ -55,8 +55,13 @@ struct DemandEntry {
     state: EntryState,
     /// Active `Fetch` subscribers awaiting completion delivery.
     fetches: SmallVec<[FetchWaiter; 2]>,
-    /// Retaining scopes (`Announce` or `Prefetch`) keeping coalesced hits in `EntryState::Held`.
+    /// One-shot retaining scopes (`Announce` or `Prefetch`) keeping coalesced hits in `EntryState::Held`
+    /// until the first `Fetch` from that scope consumes them.
     retainers: SmallVec<[ScopeId; 2]>,
+    /// Multi-consumer retaining scopes (`IoRequest::scope_retain`) keeping shared segments (e.g.
+    /// multi-morsel column chunks, `Dict::values`, straddled `List` elements, zone stats) in
+    /// `EntryState::Held` across sibling workers sharing one `IoScope` until budget-evicted or dropped.
+    shared_scopes: SmallVec<[ScopeId; 2]>,
 }
 
 struct InFlightGroup {
@@ -65,6 +70,16 @@ struct InFlightGroup {
     byte_len: usize,
     budget_reserved: bool,
     members: Vec<DemandKey>,
+}
+
+struct CoalescedSlab {
+    placement: MemoryPlacement,
+    offset: u64,
+    end: u64,
+    buffer: BufferHandle,
+    scopes: SmallVec<[ScopeId; 2]>,
+    sessions: SmallVec<[SessionId; 2]>,
+    _permit: Option<CachedPermit>,
 }
 
 struct Demand {
@@ -79,6 +94,12 @@ struct Demand {
     /// Priority-ordered seed queues `[Pioneer, Demand, Prefetch]` using ring buffers (0 BTreeMap allocs!).
     seeds: [VecDeque<(u64, DemandKey)>; 3],
     in_flight: HashMap<u32, InFlightGroup, FxBuildHasher>,
+    /// Budget-accounted, scope-bound cache of recently completed coalesced reads that bridged
+    /// inter-member gaps. Eliminates Wave-2 re-reads of gap bytes (e.g. `Dict` codes or sibling
+    /// projected columns sitting between Wave-1 filter chunks) without issuing extra I/O or
+    /// violating `AllFalse` zero-read invariants. Evicted first under budget pressure and dropped
+    /// automatically when retaining scopes drop.
+    gap_slabs: VecDeque<CoalescedSlab>,
 }
 
 impl Demand {
@@ -92,6 +113,7 @@ impl Demand {
             wanted_sorted: true,
             seeds: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
             in_flight: HashMap::with_hasher(FxBuildHasher),
+            gap_slabs: VecDeque::new(),
         }
     }
 
@@ -374,13 +396,26 @@ impl Demand {
         }
     }
 
-    /// Evicts retained `EntryState::Held` Host slices inside this shard up to `target_bytes`.
-    fn evict_held_host_bytes(&mut self, target_bytes: usize) -> usize {
+    /// Evicts retained `gap_slabs` (first) and `EntryState::Held` Host slices up to `target_bytes`.
+    /// Returns `(total_freed_bytes, freed_gap_slab_bytes)`.
+    fn evict_held_host_bytes(&mut self, target_bytes: usize) -> (usize, usize) {
         if target_bytes == 0 {
-            return 0;
+            return (0, 0);
+        }
+        let mut freed_slabs = 0usize;
+        while freed_slabs < target_bytes {
+            let Some(slab) = self.gap_slabs.pop_front() else {
+                break;
+            };
+            freed_slabs = freed_slabs.saturating_add(slab.buffer.len());
+            drop(slab);
+        }
+        let mut freed = freed_slabs;
+        if freed >= target_bytes {
+            return (freed, freed_slabs);
         }
         let mut held_keys: SmallVec<[DemandKey; 8]> = SmallVec::new();
-        let mut planned_reclaim = 0usize;
+        let mut planned_reclaim = freed;
         for (&key, entry) in &self.entries {
             if key.1 == MemoryPlacement::Host
                 && let EntryState::Held { buffer, .. } = &entry.state
@@ -392,7 +427,6 @@ impl Demand {
                 }
             }
         }
-        let mut freed = 0usize;
         for key in held_keys {
             if let Some(removed) = self.entries.remove(&key)
                 && let EntryState::Held { buffer, _permit } = removed.state
@@ -401,7 +435,7 @@ impl Demand {
                 drop(_permit);
             }
         }
-        freed
+        (freed, freed_slabs)
     }
 }
 
@@ -439,11 +473,15 @@ pub struct IoScheduler {
     registry: RwLock<Registry>,
     formable: Mutex<VecDeque<Arc<ObjectShard>>>,
     formable_len: PaddedUsize,
+    forming_reads: PaddedUsize,
     in_flight_reads: PaddedUsize,
     in_flight_bytes: PaddedUsize,
+    gap_slab_bytes: PaddedUsize,
+    held_host_bytes: PaddedUsize,
     next_seed_seq: PaddedU64,
     next_session_id: AtomicU32,
     next_scope_id: AtomicU32,
+    active_sessions: Arc<AtomicUsize>,
     driver_queue: WaitQueue,
 }
 
@@ -481,11 +519,15 @@ impl IoScheduler {
             }),
             formable: Mutex::new(VecDeque::new()),
             formable_len: PaddedUsize(AtomicUsize::new(0)),
+            forming_reads: PaddedUsize(AtomicUsize::new(0)),
             in_flight_reads: PaddedUsize(AtomicUsize::new(0)),
             in_flight_bytes: PaddedUsize(AtomicUsize::new(0)),
+            gap_slab_bytes: PaddedUsize(AtomicUsize::new(0)),
+            held_host_bytes: PaddedUsize(AtomicUsize::new(0)),
             next_seed_seq: PaddedU64(AtomicU64::new(1)),
             next_session_id: AtomicU32::new(1),
             next_scope_id: AtomicU32::new(1),
+            active_sessions: Arc::new(AtomicUsize::new(0)),
             driver_queue: WaitQueue::new(),
         }
     }
@@ -534,9 +576,41 @@ impl IoScheduler {
 
     /// Unregisters an `ObjectId` from the scheduler.
     pub fn unregister(&self, id: ObjectId) -> bool {
-        let mut reg = self.registry.write();
-        if let Some(shard) = reg.by_id.remove(&id) {
-            let _ = reg.by_identity.remove(&shard.spec.identity);
+        let removed = {
+            let mut reg = self.registry.write();
+            if let Some(shard) = reg.by_id.remove(&id) {
+                let _ = reg.by_identity.remove(&shard.spec.identity);
+                Some(shard)
+            } else {
+                None
+            }
+        };
+        if let Some(shard) = removed {
+            let (drained_slab_bytes, drained_held_bytes) = {
+                let mut demand = shard.demand.lock();
+                let slabs: usize = demand.gap_slabs.drain(..).map(|s| s.buffer.len()).sum();
+                let held: usize = demand
+                    .entries
+                    .drain()
+                    .filter_map(|(k, e)| match e.state {
+                        EntryState::Held { buffer, .. } if k.1 == MemoryPlacement::Host => {
+                            Some(buffer.len())
+                        }
+                        _ => None,
+                    })
+                    .sum();
+                (slabs, held)
+            };
+            if drained_slab_bytes > 0 {
+                self.gap_slab_bytes
+                    .0
+                    .fetch_sub(drained_slab_bytes, Ordering::Relaxed);
+            }
+            if drained_held_bytes > 0 {
+                self.held_host_bytes
+                    .0
+                    .fetch_sub(drained_held_bytes, Ordering::Relaxed);
+            }
             true
         } else {
             false
@@ -554,7 +628,14 @@ impl IoScheduler {
     #[must_use]
     pub fn session(&self, scope: &IoScope) -> IoSession {
         let id = SessionId(self.next_session_id.fetch_add(1, Ordering::Relaxed));
-        IoSession::new(id, scope.id())
+        IoSession::new(id, scope.id(), Arc::clone(&self.active_sessions))
+    }
+
+    /// Number of currently live [`IoSession`]s sharing this scheduler across workers/partitions.
+    #[inline]
+    #[must_use]
+    pub fn active_sessions(&self) -> usize {
+        self.active_sessions.load(Ordering::Relaxed)
     }
 
     /// Current number of in-flight `PhysicalRead`s.
@@ -571,18 +652,65 @@ impl IoScheduler {
         self.in_flight_bytes.0.load(Ordering::Acquire)
     }
 
-    /// Returns `true` iff any `PhysicalRead` is currently in flight or any demand seed is queued.
+    /// Lock-free remaining byte headroom available for speculative `IoIntent::Prefetch` staging,
+    /// bounded by both `IoLimits::in_flight_bytes` and `SegmentBudget`'s 75% prefetch ceiling.
+    #[inline]
+    #[must_use]
+    pub fn prefetch_headroom_bytes(&self) -> usize {
+        const FALLBACK_PREFETCH_CAP: usize = 16 * 1024 * 1024;
+        let bdp_headroom = if self.limits.in_flight_bytes > 0 {
+            self.limits
+                .in_flight_bytes
+                .saturating_sub(self.in_flight_bytes())
+        } else {
+            FALLBACK_PREFETCH_CAP
+        };
+        match &self.budget {
+            Some(budget) => {
+                // Evictable `gap_slabs` and Host `EntryState::Held` slices are reclaimed on demand,
+                // so exclude them before comparing against the 75% prefetch ceiling (never letting
+                // `in_use` above the ceiling look like positive headroom).
+                let reclaimable = self
+                    .gap_slab_bytes
+                    .0
+                    .load(Ordering::Relaxed)
+                    .saturating_add(self.held_host_bytes.0.load(Ordering::Relaxed));
+                let ceiling = budget.capacity_bytes().saturating_sub(budget.capacity_bytes() / 4);
+                let non_reclaimable = budget.total_bytes().saturating_sub(reclaimable);
+                let effective = ceiling.saturating_sub(non_reclaimable);
+                bdp_headroom.min(effective)
+            }
+            None => bdp_headroom.min(FALLBACK_PREFETCH_CAP),
+        }
+    }
+
+    /// Returns `true` iff any `PhysicalRead` is currently in flight, being formed in `take_reads`,
+    /// or any demand seed is queued.
     #[inline]
     #[must_use]
     pub fn has_pending_io(&self) -> bool {
         self.in_flight_reads.0.load(Ordering::Acquire) > 0
+            || self.forming_reads.0.load(Ordering::Acquire) > 0
             || self.formable_len.0.load(Ordering::Acquire) > 0
+    }
+
+    /// Lock-free check for whether new demand seeds are waiting to be formed by `take_reads`.
+    #[inline]
+    #[must_use]
+    pub fn has_formable_io(&self) -> bool {
+        self.formable_len.0.load(Ordering::Acquire) > 0
     }
 
     /// Epoch-checked [`Waiter`] notified whenever new formable demand arrives for the I/O driver.
     #[must_use]
     pub fn driver_waiter(&self) -> Waiter {
         self.driver_queue.waiter()
+    }
+
+    /// Wakes any task waiting on [`Self::driver_waiter`] (for example when shutting down a shared
+    /// multi-worker I/O pump).
+    pub fn notify_driver(&self) {
+        let _ = self.driver_queue.notify_all();
     }
 
     /// Returns the known byte length of `object_id` if provided at registration or resolved via a `Suffix` read.
@@ -622,9 +750,23 @@ impl IoScheduler {
                 }
                 if let Some(shard) = reg.by_id.get(&obj) {
                     let mut demand = shard.demand.lock();
+                    let mut released_held_bytes = 0usize;
+                    let mut any_removed_held = false;
                     for &(target, placement) in &session.releasing[run_start..r_idx] {
                         let norm = demand.normalize_read(target.read);
-                        Self::release_scope_on_entry(&mut demand, (norm, placement), scope_id);
+                        let (removed_held, freed_host) =
+                            Self::release_scope_on_entry(&mut demand, (norm, placement), scope_id);
+                        any_removed_held |= removed_held;
+                        released_held_bytes = released_held_bytes.saturating_add(freed_host);
+                    }
+                    drop(demand);
+                    if released_held_bytes > 0 {
+                        self.held_host_bytes
+                            .0
+                            .fetch_sub(released_held_bytes, Ordering::Relaxed);
+                    }
+                    if any_removed_held && self.formable_len.0.load(Ordering::Acquire) > 0 {
+                        newly_formable = true;
                     }
                 }
             }
@@ -714,6 +856,7 @@ impl IoScheduler {
                             wanted_ranges,
                             wanted_sorted,
                             seeds,
+                            gap_slabs,
                             ..
                         } = &mut *demand;
 
@@ -729,15 +872,27 @@ impl IoScheduler {
                                 }
                             }
 
+                            if req.scope_retain() && !entry.shared_scopes.contains(&scope_id) {
+                                entry.shared_scopes.push(scope_id);
+                            }
+
                             match &mut entry.state {
                                 EntryState::Held { buffer, .. } => {
                                     if req.intent.delivers_completion() {
                                         let buf_clone = buffer.clone();
-                                        let should_evict_held = entry.retainers.is_empty()
-                                            || (entry.retainers.len() == 1
-                                                && entry.retainers[0] == scope_id);
+                                        let should_evict_held = entry.shared_scopes.is_empty()
+                                            && (entry.retainers.is_empty()
+                                                || (entry.retainers.len() == 1
+                                                    && entry.retainers[0] == scope_id));
                                         if should_evict_held {
+                                            if placement == MemoryPlacement::Host {
+                                                self.held_host_bytes
+                                                    .0
+                                                    .fetch_sub(buf_clone.len(), Ordering::Relaxed);
+                                            }
                                             let _ = entries.remove(&d_key);
+                                        } else {
+                                            entry.retainers.retain(|s| *s != scope_id);
                                         }
                                         immediate_hits.push((
                                             req.request_id,
@@ -808,6 +963,42 @@ impl IoScheduler {
                                 }
                             }
                         } else {
+                            // Fast path: check recently completed coalesced gap slabs before
+                            // issuing a second physical read over bytes already read in Wave 1!
+                            if req.intent.delivers_completion()
+                                && let ByteRead::Range {
+                                    offset,
+                                    len,
+                                    alignment,
+                                } = norm_read
+                                && let Some(end) = offset.checked_add(u64::from(len))
+                                && let Some(slab) = gap_slabs.iter().rev().find(|s| {
+                                    s.placement == placement && s.offset <= offset && end <= s.end
+                                })
+                            {
+                                let rel_start =
+                                    usize::try_from(offset - slab.offset).unwrap_or(0);
+                                let rel_end = rel_start.saturating_add(len as usize);
+                                if rel_end <= slab.buffer.len() {
+                                    let detach = DetachPolicy::should_detach(
+                                        len as usize,
+                                        slab.buffer.len(),
+                                    );
+                                    let sliced = DetachPolicy::slice_handle(
+                                        &slab.buffer,
+                                        rel_start..rel_end,
+                                        alignment,
+                                        detach,
+                                    );
+                                    immediate_hits.push((
+                                        req.request_id,
+                                        batch_opt.take(),
+                                        Ok(sliced),
+                                    ));
+                                    continue;
+                                }
+                            }
+
                             let seed_key = req.intent.seed_priority().map(|prio| {
                                 let seq = self.next_seed_seq.0.fetch_add(1, Ordering::Relaxed);
                                 let key = (prio, seq);
@@ -818,6 +1009,10 @@ impl IoScheduler {
 
                             let mut fetches = SmallVec::new();
                             let mut retainers = SmallVec::new();
+                            let mut shared_scopes = SmallVec::new();
+                            if req.scope_retain() {
+                                shared_scopes.push(scope_id);
+                            }
                             if req.intent.delivers_completion() {
                                 let sink = match batch_opt.take() {
                                     Some((batch, slot)) => CompletionSink::Batch { batch, slot },
@@ -850,6 +1045,7 @@ impl IoScheduler {
                                     state: EntryState::Wanted { seed_key },
                                     fetches,
                                     retainers,
+                                    shared_scopes,
                                 },
                             );
                         }
@@ -881,6 +1077,14 @@ impl IoScheduler {
         if max == 0 || self.formable_len.0.load(Ordering::Acquire) == 0 {
             return 0;
         }
+        struct FormingGuard<'a>(&'a AtomicUsize);
+        impl Drop for FormingGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        self.forming_reads.0.fetch_add(1, Ordering::AcqRel);
+        let _forming = FormingGuard(&self.forming_reads.0);
 
         let start_len = out.len();
         let mut spins_remaining = self.formable_len.0.load(Ordering::Acquire);
@@ -944,6 +1148,7 @@ impl IoScheduler {
 
                     // Reserve-Before-Dispatch for Device VRAM budgets (and Host RAM budgets when
                     // `SegmentBudget::reserves_host_io()` is enabled, e.g. `ScandalRuntime` / `HostMemoryAccountant`)!
+                    let seed_has_fetchers = !seed_entry.fetches.is_empty();
                     let mut budget_reserved = false;
                     let mut was_overshoot = false;
                     let seed_len_bytes = seed_read.len();
@@ -954,7 +1159,7 @@ impl IoScheduler {
                             .is_some_and(SegmentBudget::reserves_host_io);
 
                     if enforce_host_budget && let Some(budget) = &self.budget {
-                        let allow_overshoot = prio != Priority::Prefetch
+                        let allow_overshoot = (prio != Priority::Prefetch || seed_has_fetchers)
                             && self.in_flight_reads.0.load(Ordering::Acquire) == 0
                             && budget.in_use_bytes() == 0;
                         let mut reserve_res =
@@ -974,9 +1179,12 @@ impl IoScheduler {
                                 was_overshoot = seed_len_bytes > budget.capacity_bytes();
                             }
                             Ok(false) => {
-                                if prio == Priority::Prefetch {
+                                if prio == Priority::Prefetch && !seed_has_fetchers {
                                     if let Some(ent) = demand.entries.get_mut(&seed_key) {
-                                        if ent.fetches.is_empty() && ent.retainers.is_empty() {
+                                        if ent.fetches.is_empty()
+                                            && ent.retainers.is_empty()
+                                            && ent.shared_scopes.is_empty()
+                                        {
                                             demand.entries.remove(&seed_key);
                                             demand.wanted_ranges.retain(|&(p, o, l, _)| {
                                                 (ByteRead::range(o, l), p) != seed_key
@@ -1012,18 +1220,21 @@ impl IoScheduler {
                         && let Some(budget) = &self.budget
                         && budget.device_capacity_bytes(dev).is_some()
                     {
-                        let allow_overshoot =
-                            prio != Priority::Prefetch && budget.device_in_use_bytes(dev) == 0;
+                        let allow_overshoot = (prio != Priority::Prefetch || seed_has_fetchers)
+                            && budget.device_in_use_bytes(dev) == 0;
                         if budget.try_reserve_for(seed_len_bytes, seed_placement) {
                             budget_reserved = true;
                         } else if allow_overshoot {
                             budget.force_reserve_for(seed_len_bytes, seed_placement);
                             budget_reserved = true;
                             was_overshoot = true;
-                        } else if prio == Priority::Prefetch {
-                            // Speculative `Prefetch` never blocks or overshoots: demote to unseeded or drop.
+                        } else if prio == Priority::Prefetch && !seed_has_fetchers {
+                            // Fire-and-forget speculative `Prefetch` never blocks or overshoots: demote or drop.
                             if let Some(ent) = demand.entries.get_mut(&seed_key) {
-                                if ent.fetches.is_empty() && ent.retainers.is_empty() {
+                                if ent.fetches.is_empty()
+                                    && ent.retainers.is_empty()
+                                    && ent.shared_scopes.is_empty()
+                                {
                                     demand.entries.remove(&seed_key);
                                     demand.wanted_ranges.retain(|&(p, o, l, _)| {
                                         (ByteRead::range(o, l), p) != seed_key
@@ -1097,7 +1308,7 @@ impl IoScheduler {
                         && let Some(budget) = &self.budget
                         && !budget_reserved
                     {
-                        let allow_overshoot = prio != Priority::Prefetch
+                        let allow_overshoot = (prio != Priority::Prefetch || seed_has_fetchers)
                             && self.in_flight_reads.0.load(Ordering::Acquire) == 0
                             && budget.in_use_bytes() == 0;
                         let mut phys_res =
@@ -1300,6 +1511,17 @@ impl IoScheduler {
             return;
         };
 
+        // Keep `has_pending_io()` true across slicing + completion delivery so no concurrent
+        // worker observes `in_flight_reads == 0` before its batch/inbox waiter has been woken.
+        struct CompletingGuard<'a>(&'a AtomicUsize);
+        impl Drop for CompletingGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        self.forming_reads.0.fetch_add(1, Ordering::AcqRel);
+        let _completing = CompletingGuard(&self.forming_reads.0);
+
         let mut per_session_deliveries: SmallVec<
             [(SessionId, Arc<SessionInbox>, Vec<Completion>); 2],
         > = SmallVec::new();
@@ -1339,20 +1561,60 @@ impl IoScheduler {
                 Ok(r) => r.bytes.len(),
                 Err(_) => 0,
             };
+            // Only copy-detach retained slices when total retained bytes across this `PhysicalRead`
+            // are sparse relative to `parent_len` (`S9`: a 4 KiB retained slice never pins a 14 MiB
+            // buffer), while dense coalesced `Prefetch` waves slice zero-copy without memcpying!
+            let total_retained_bytes: usize = group
+                .members
+                .iter()
+                .filter_map(|k| {
+                    let entry = demand.entries.get(k)?;
+                    let retained = !entry.shared_scopes.is_empty()
+                        || entry
+                            .retainers
+                            .iter()
+                            .any(|s| !entry.fetches.iter().any(|fw| fw.scope_id == *s));
+                    retained.then_some(k.0.len())
+                })
+                .fold(0usize, usize::saturating_add);
+            let detach_retained = DetachPolicy::should_detach(total_retained_bytes, parent_len);
 
             let member_count_hint = group.members.len();
+            let mut member_useful_bytes = 0usize;
+            let mut slab_scopes: SmallVec<[ScopeId; 2]> = SmallVec::new();
+            let mut slab_sessions: SmallVec<[SessionId; 2]> = SmallVec::new();
             for member_key in group.members {
                 let (member_read, member_placement) = member_key;
+                member_useful_bytes = member_useful_bytes.saturating_add(member_read.len());
                 let Some(mut entry) = demand.entries.remove(&member_key) else {
                     continue;
                 };
+                for fw in &entry.fetches {
+                    if !slab_scopes.contains(&fw.scope_id) {
+                        slab_scopes.push(fw.scope_id);
+                    }
+                    if !slab_sessions.contains(&fw.session_id) {
+                        slab_sessions.push(fw.session_id);
+                    }
+                }
+                for &sc in &entry.retainers {
+                    if !slab_scopes.contains(&sc) {
+                        slab_scopes.push(sc);
+                    }
+                }
+                for &sc in &entry.shared_scopes {
+                    if !slab_scopes.contains(&sc) {
+                        slab_scopes.push(sc);
+                    }
+                }
 
-                // Prune any retainers that also fetched in this wave; retain in `Held` if any
-                // non-fetching retainer scopes remain!
+                // Prune any one-shot retainers that also fetched in this wave; retain in `Held` if
+                // any non-fetching retainer scopes OR multi-consumer `shared_scopes` remain!
                 for fw in &entry.fetches {
                     entry.retainers.retain(|s| *s != fw.scope_id);
                 }
-                let retain_in_held = !entry.retainers.is_empty();
+                let retain_in_held =
+                    !entry.retainers.is_empty() || !entry.shared_scopes.is_empty();
 
                 let member_result: SharedVortexResult<BufferHandle> = match &result {
                     Ok(read_ok) => Self::slice_member(
@@ -1361,7 +1623,7 @@ impl IoScheduler {
                         member_read,
                         entry.alignment,
                         parent_len,
-                        retain_in_held,
+                        retain_in_held && detach_retained,
                     ),
                     Err(err) => Err(Arc::clone(err)),
                 };
@@ -1402,21 +1664,122 @@ impl IoScheduler {
                     }
                 }
 
-                // Retain in `EntryState::Held` ONLY if an active `Announce`/`Prefetch` scope still
-                // wants it AND `SegmentBudget` allows caching (with Detach-on-Retain already applied!).
+                // Retain in `EntryState::Held` if an active `Announce`/`Prefetch` or `shared_scopes`
+                // scope still wants it AND `SegmentBudget` allows caching (reclaiming older cached
+                // entries on Host if needed, with Detach-on-Retain already applied!).
                 if retain_in_held && let Ok(detached_buf) = member_result {
+                    let buf_len = detached_buf.len();
                     let permit = match &self.budget {
-                        Some(budget) => budget
-                            .try_reserve_cached_external_for(detached_buf.len(), member_placement),
+                        Some(budget) => {
+                            let mut p =
+                                budget.try_reserve_cached_external_for(buf_len, member_placement);
+                            if p.is_none() && member_placement == MemoryPlacement::Host {
+                                let (freed, freed_slabs) = demand.evict_held_host_bytes(buf_len);
+                                if freed_slabs > 0 {
+                                    self.gap_slab_bytes
+                                        .0
+                                        .fetch_sub(freed_slabs, Ordering::Relaxed);
+                                }
+                                let freed_held = freed.saturating_sub(freed_slabs);
+                                if freed_held > 0 {
+                                    self.held_host_bytes
+                                        .0
+                                        .fetch_sub(freed_held, Ordering::Relaxed);
+                                }
+                                if freed > 0 {
+                                    p = budget
+                                        .try_reserve_cached_external_for(buf_len, member_placement);
+                                }
+                            }
+                            p
+                        }
                         None => None,
                     };
                     if self.budget.is_none() || permit.is_some() {
+                        if member_placement == MemoryPlacement::Host {
+                            self.held_host_bytes.0.fetch_add(buf_len, Ordering::Relaxed);
+                        }
                         entry.state = EntryState::Held {
                             buffer: detached_buf,
                             _permit: permit,
                         };
                         demand.entries.insert(member_key, entry);
                     }
+                }
+            }
+
+            // Retain recently completed coalesced Host reads that actually bridged inter-member
+            // gaps so follow-up waves (e.g. `Dict` codes or projected columns lying inside the
+            // gap) hit RAM in 0 syscalls instead of re-reading the same byte range!
+            if let Ok(read_ok) = &result
+                && group.placement == MemoryPlacement::Host
+                && !slab_scopes.is_empty()
+                && read_ok.bytes.len() > member_useful_bytes
+                && let ByteRead::Range { offset, .. } = group.physical_read
+                && let Some(end) = offset.checked_add(read_ok.bytes.len() as u64)
+            {
+                // Reclaim superseded earlier slabs owned ONLY by the same `SessionId`(s) behind
+                // this sequential frontier (keeping the most recent prior slab per session so
+                // double-buffered Wave N+1 completing never evicts Wave N's active slab, and
+                // sibling workers sharing `Scan::io_scope` never evict each other's slabs!).
+                let mut reclaimed_slab_bytes = 0usize;
+                if !slab_sessions.is_empty() {
+                    let mut kept_prior_for_session = false;
+                    let mut idx = demand.gap_slabs.len();
+                    while idx > 0 {
+                        idx -= 1;
+                        let same_session_behind = {
+                            let s = &demand.gap_slabs[idx];
+                            s.placement == group.placement
+                                && s.end <= offset
+                                && !s.sessions.is_empty()
+                                && s.sessions.iter().all(|sid| slab_sessions.contains(sid))
+                        };
+                        if same_session_behind {
+                            if !kept_prior_for_session {
+                                kept_prior_for_session = true;
+                            } else if let Some(evicted) = demand.gap_slabs.remove(idx) {
+                                reclaimed_slab_bytes =
+                                    reclaimed_slab_bytes.saturating_add(evicted.buffer.len());
+                            }
+                        }
+                    }
+                }
+                if reclaimed_slab_bytes > 0 {
+                    self.gap_slab_bytes
+                        .0
+                        .fetch_sub(reclaimed_slab_bytes, Ordering::Relaxed);
+                }
+
+                let slab_len = read_ok.bytes.len();
+                let (can_keep, permit) = match &self.budget {
+                    Some(budget) => {
+                        let p =
+                            budget.try_reserve_cached_external_for(slab_len, MemoryPlacement::Host);
+                        (p.is_some(), p)
+                    }
+                    None => {
+                        while demand.gap_slabs.len() >= 2 {
+                            if let Some(evicted) = demand.gap_slabs.pop_front() {
+                                self.gap_slab_bytes
+                                    .0
+                                    .fetch_sub(evicted.buffer.len(), Ordering::Relaxed);
+                            }
+                        }
+                        (true, None)
+                    }
+                };
+                if can_keep {
+                    self.gap_slab_bytes.0.fetch_add(slab_len, Ordering::Relaxed);
+                    demand.gap_slabs.push_back(CoalescedSlab {
+                        placement: group.placement,
+                        offset,
+                        end,
+                        buffer: read_ok.bytes.clone(),
+                        scopes: slab_scopes,
+                        sessions: slab_sessions,
+                        _permit: permit,
+                    });
                 }
             }
 
@@ -1447,21 +1810,33 @@ impl IoScheduler {
         current_demand: &mut Demand,
         target_bytes: usize,
     ) -> usize {
-        let mut freed = current_demand.evict_held_host_bytes(target_bytes);
-        if freed >= target_bytes {
-            return freed;
-        }
-        let reg = self.registry.read();
-        for (&id, shard) in &reg.by_id {
-            if id == current_id {
-                continue;
-            }
-            if let Some(mut sibling) = shard.demand.try_lock() {
-                freed = freed.saturating_add(sibling.evict_held_host_bytes(target_bytes - freed));
-                if freed >= target_bytes {
-                    break;
+        let (mut freed, mut freed_slabs) = current_demand.evict_held_host_bytes(target_bytes);
+        if freed < target_bytes {
+            let reg = self.registry.read();
+            for (&id, shard) in &reg.by_id {
+                if id == current_id {
+                    continue;
+                }
+                if let Some(mut sibling) = shard.demand.try_lock() {
+                    let (f, fs) = sibling.evict_held_host_bytes(target_bytes - freed);
+                    freed = freed.saturating_add(f);
+                    freed_slabs = freed_slabs.saturating_add(fs);
+                    if freed >= target_bytes {
+                        break;
+                    }
                 }
             }
+        }
+        if freed_slabs > 0 {
+            self.gap_slab_bytes
+                .0
+                .fetch_sub(freed_slabs, Ordering::Relaxed);
+        }
+        let freed_held = freed.saturating_sub(freed_slabs);
+        if freed_held > 0 {
+            self.held_host_bytes
+                .0
+                .fetch_sub(freed_held, Ordering::Relaxed);
         }
         freed
     }
@@ -1476,10 +1851,34 @@ impl IoScheduler {
                 };
                 let mut demand = shard.demand.lock();
                 let keys: Vec<DemandKey> = demand.entries.keys().copied().collect();
+                let mut dropped_held_bytes = 0usize;
                 for key in keys {
-                    if Self::release_scope_on_entry(&mut demand, key, scope_id) {
-                        released_held = true;
+                    let (removed_held, freed_host) =
+                        Self::release_scope_on_entry(&mut demand, key, scope_id);
+                    released_held |= removed_held;
+                    if freed_host > 0 {
+                        dropped_held_bytes = dropped_held_bytes.saturating_add(freed_host);
                     }
+                }
+                if dropped_held_bytes > 0 {
+                    self.held_host_bytes
+                        .0
+                        .fetch_sub(dropped_held_bytes, Ordering::Relaxed);
+                }
+                let mut dropped_slab_bytes = 0usize;
+                demand.gap_slabs.retain_mut(|slab| {
+                    slab.scopes.retain(|s| *s != scope_id);
+                    let keep = !slab.scopes.is_empty();
+                    if !keep {
+                        dropped_slab_bytes = dropped_slab_bytes.saturating_add(slab.buffer.len());
+                    }
+                    keep
+                });
+                if dropped_slab_bytes > 0 {
+                    self.gap_slab_bytes
+                        .0
+                        .fetch_sub(dropped_slab_bytes, Ordering::Relaxed);
+                    released_held = true;
                 }
             }
         }
@@ -1488,21 +1887,37 @@ impl IoScheduler {
         }
     }
 
-    /// Releases `scope_id` from `key`, returning `true` if a `Held` entry was evicted.
-    fn release_scope_on_entry(demand: &mut Demand, key: DemandKey, scope_id: ScopeId) -> bool {
-        let mut was_held = false;
+    /// Releases `scope_id` from `key`, returning `(removed_held, freed_host_held_bytes)`.
+    fn release_scope_on_entry(
+        demand: &mut Demand,
+        key: DemandKey,
+        scope_id: ScopeId,
+    ) -> (bool, usize) {
+        let mut removed_held = false;
+        let mut freed_host_held = 0usize;
         let should_remove = if let Some(entry) = demand.entries.get_mut(&key) {
             entry.retainers.retain(|s| *s != scope_id);
+            entry.shared_scopes.retain(|s| *s != scope_id);
             entry.fetches.retain(|fw| fw.scope_id != scope_id);
 
             match &mut entry.state {
-                EntryState::Held { .. } => {
-                    let remove = entry.retainers.is_empty() && entry.fetches.is_empty();
-                    was_held = remove;
+                EntryState::Held { buffer, .. } => {
+                    let remove = entry.retainers.is_empty()
+                        && entry.shared_scopes.is_empty()
+                        && entry.fetches.is_empty();
+                    if remove {
+                        removed_held = true;
+                        if key.1 == MemoryPlacement::Host {
+                            freed_host_held = buffer.len();
+                        }
+                    }
                     remove
                 }
                 EntryState::Wanted { seed_key } => {
-                    if entry.retainers.is_empty() && entry.fetches.is_empty() {
+                    if entry.retainers.is_empty()
+                        && entry.shared_scopes.is_empty()
+                        && entry.fetches.is_empty()
+                    {
                         let _ = seed_key.take();
                         true
                     } else {
@@ -1528,7 +1943,7 @@ impl IoScheduler {
             }
             let _ = demand.entries.remove(&key);
         }
-        was_held
+        (removed_held, freed_host_held)
     }
 
     fn slice_member(
@@ -1889,5 +2304,54 @@ mod tests {
         done.clear();
         assert_eq!(session.poll_completions(&mut done), 4);
         assert!(done.iter().all(|c| c.result.is_ok()));
+    }
+
+    #[test]
+    fn shared_scope_retains_multi_morsel_segment_across_sibling_sessions_in_zero_extra_reads() {
+        let budget = SegmentBudget::new(4 * 1024 * 1024);
+        let sched = Arc::new(IoScheduler::new(IoLimits::nvme(), Some(budget.clone())));
+        let obj = sched.register(ObjectSpec::nvme("shared-seg.vortex", Some(1 << 20)));
+        let scope = sched.scope();
+        let mut s1 = sched.session(&scope);
+        let mut s2 = sched.session(&scope);
+        let mut s3 = sched.session(&scope);
+
+        let target = ReadTarget::new(obj, ByteRead::range(4096, 65_536));
+        let mut b1 = super::super::read_batch::ReadBatchBuilder::with_capacity(1);
+        b1.add_fetch_retained(target, true);
+        let batch1 = b1.submit_into(&mut s1, Priority::Demand);
+        sched.flush(&mut s1, Some(&scope));
+
+        let mut phys = Vec::new();
+        assert_eq!(sched.take_reads(4, &mut phys), 1);
+        sched.complete(
+            phys[0].id,
+            Ok(ReadResult::new(
+                BufferHandle::new_host(ByteBuffer::full(0x7A, 65_536)),
+                None,
+            )),
+        );
+        assert!(batch1.is_ready());
+        assert_eq!(budget.cached_bytes(), 65_536);
+
+        // Sibling workers sharing `scope` hit `EntryState::Held` synchronously with 0 physical reads!
+        let mut b2 = super::super::read_batch::ReadBatchBuilder::with_capacity(1);
+        b2.add_fetch_retained(target, true);
+        let batch2 = b2.submit_into(&mut s2, Priority::Demand);
+        sched.flush(&mut s2, Some(&scope));
+        assert!(batch2.is_ready());
+        phys.clear();
+        assert_eq!(sched.take_reads(4, &mut phys), 0);
+
+        let mut b3 = super::super::read_batch::ReadBatchBuilder::with_capacity(1);
+        b3.add_fetch_retained(target, true);
+        let batch3 = b3.submit_into(&mut s3, Priority::Demand);
+        sched.flush(&mut s3, Some(&scope));
+        assert!(batch3.is_ready());
+        assert_eq!(sched.take_reads(4, &mut phys), 0);
+
+        // Dropping `scope` deterministically releases the shared cached segment.
+        drop(scope);
+        assert_eq!(budget.cached_bytes(), 0);
     }
 }

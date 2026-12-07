@@ -1,4 +1,47 @@
-//! `scandal` — Shared-core, sans-IO columnar access engine (`Scan` / `Probe` / `Merge`).
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+//! `scandal` — Sans-IO columnar scan engine core for Vortex v3.
+//!
+//! Pure sans-IO scheduling, range coalescing, segment memory budgeting, monotone 3-valued
+//! evidence pruning, and morsel-driven execution built directly on Vortex v3's
+//! [`BoundExpression`], [`ScalarFnVTable`], [`AggregateFnRef`], [`FieldMask`], and
+//! [`BufferHandle`](vortex_array::buffer::BufferHandle).
+
+#![allow(
+    clippy::absolute_paths,
+    clippy::cast_possible_truncation,
+    clippy::clone_on_ref_ptr,
+    clippy::cognitive_complexity,
+    clippy::expect_used,
+    clippy::if_then_some_else_none,
+    clippy::inline_always,
+    clippy::manual_assert,
+    clippy::manual_is_variant_and,
+    clippy::many_single_char_names,
+    clippy::or_fun_call,
+    clippy::panic,
+    clippy::redundant_clone,
+    clippy::ref_option,
+    clippy::same_name_method,
+    clippy::unwrap_in_result,
+    clippy::unwrap_used,
+    clippy::use_debug,
+    let_underscore_drop,
+    unused_qualifications
+)]
+#![cfg_attr(
+    test,
+    allow(
+        clippy::manual_is_multiple_of,
+        clippy::mem_forget,
+        clippy::new_ret_no_self,
+        clippy::tests_outside_test_module,
+        clippy::type_complexity,
+        clippy::unnecessary_fallible_conversions,
+        clippy::useless_conversion
+    )
+)]
 
 pub mod budget;
 pub mod compile;
@@ -13,7 +56,7 @@ pub mod plan;
 pub mod probe;
 pub mod runtime;
 pub mod scan;
-/// Backwards-compatible sorted probe module alias (`scandal::probe::sorted`).
+pub mod session;
 #[cfg(feature = "probe")]
 pub mod semi_join {
     pub use crate::probe::sorted::*;
@@ -53,10 +96,10 @@ pub use plan::traits::{
     DynamicExpressionOptions, DynamicExpressionSource, Emit, EvalCx, EvidenceCost, EvidenceSource,
     Expression, Field, FieldId, FieldMask, FieldMaskOps, FieldName, FieldPath, FieldPathSet,
     FieldTable, IndexEvidence, IoCx, KeySlice, Lambda, LazyNode, LeafNode, NestedNode,
-    NumericalAggregateOpts, ReadBuffers, ScalarFnExprExt, SeekGranularity, ShareId, SlotId,
-    StrictComparison, ZoneBounds, ZoneMask,
+    NumericalAggregateOpts, PlanSequence, ReadBuffers, ScalarFnExprExt, SeekGranularity, ShareId,
+    SlotId, StrictComparison, ZoneBounds, ZoneMask,
 };
-pub use plan::{Chunking, ConstantEvidenceSource, Plan};
+pub use plan::{Chunking, ConstantEvidenceSource, Plan, ScanQuery, UnnestNullHandling, UnnestSpec};
 #[cfg(feature = "probe")]
 pub use probe::{
     CompositeKey, FileCursor, KeySchema, KeyStream, MatchMode, NodeId, PointProbeProgress,
@@ -65,9 +108,127 @@ pub use probe::{
     SemiJoinStats, SortedProbe, SortedProbeOrderMode, SortedProbeProgress, SortedProbeState,
     SortedProbeStats,
 };
-pub use runtime::{RuntimeIoGuard, RuntimeIoRouter, ScandalRuntime, ScandalRuntimeBuilder};
+pub use runtime::{RuntimeIoGuard, RuntimeIoRouter, ScanRuntime, ScanRuntimeBuilder};
 pub use scan::{
-    Frontier, FrontierWork, Lease, OrderMode, Progress, Scan, Scout, Worker, WorkerStats,
+    ComputeResult, ComputeWork, DriveStep, Frontier, FrontierWork, InlineExecutor, Lease,
+    OrderMode, PriorityOrder, Progress, Scan, Scout, Step, Worker, WorkerExecutor, WorkerStats,
 };
+pub use session::{ScanV3Session, ScanV3SessionExt, SegmentPageCache};
 pub use split::{Split, SplitProgress, SplitState, Splitter};
 pub use sync::{FlightTable, OrderBuffer, RowLimit, SpanGuard, Waiter};
+
+/// Unified Vortex scan engine selection across DataFusion, DuckDB, and benchmark CLIs.
+///
+/// Configured via the `VORTEX_SCAN` environment variable (`v1`, `v2`, `v3`, or `v3+opt`), with
+/// backwards-compatible fallback to legacy `VORTEX_SCAN_V3=1` and `VORTEX_SCAN_V2=1`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum ScanEngineMode {
+    /// Legacy `LayoutReader`-based V1 scan.
+    #[default]
+    V1 = 1,
+    /// Planner-driven V2 scan (`vortex-scan::planning`).
+    V2 = 2,
+    /// Sans-IO V3 scan (`scandal`), strict drop-in parity (no host optimizer rules).
+    V3 = 3,
+    /// Sans-IO V3 scan with host physical optimizer rules enabled (Top-K late materialization,
+    /// best-first file/zone scheduling, aggregate & compressed group-by pushdown).
+    V3Opt = 4,
+}
+
+impl ScanEngineMode {
+    /// Environment variable name controlling the default scan mode (`v1|v2|v3|v3+opt`).
+    pub const ENV_VAR: &'static str = "VORTEX_SCAN";
+
+    /// Parses a scan mode string (`v1`, `v2`, `v3`, `v3+opt`, `v3_opt`, `v3-opt`).
+    #[must_use]
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "v1" | "1" => Some(Self::V1),
+            "v2" | "2" => Some(Self::V2),
+            "v3" | "3" => Some(Self::V3),
+            "v3+opt" | "v3_opt" | "v3-opt" | "v3opt" => Some(Self::V3Opt),
+            _ => None,
+        }
+    }
+
+    /// Reads the scan mode from `VORTEX_SCAN` (falling back to legacy `VORTEX_SCAN_V3=1` and
+    /// `VORTEX_SCAN_V2=1` if `VORTEX_SCAN` is unset). Returns `None` if no env var is set.
+    #[must_use]
+    pub fn from_env_opt() -> Option<Self> {
+        if let Ok(val) = std::env::var(Self::ENV_VAR)
+            && let Some(mode) = Self::parse_str(&val)
+        {
+            return Some(mode);
+        }
+        if std::env::var("VORTEX_SCAN_V3").is_ok_and(|v| v == "1") {
+            return Some(Self::V3);
+        }
+        if std::env::var("VORTEX_SCAN_V2").is_ok_and(|v| v == "1") {
+            return Some(Self::V2);
+        }
+        None
+    }
+
+    /// Reads the scan mode from the environment, defaulting to [`Self::V1`].
+    #[must_use]
+    pub fn from_env() -> Self {
+        Self::from_env_opt().unwrap_or(Self::V1)
+    }
+
+    /// Canonical string representation (`"v1"`, `"v2"`, `"v3"`, `"v3+opt"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::V1 => "v1",
+            Self::V2 => "v2",
+            Self::V3 => "v3",
+            Self::V3Opt => "v3+opt",
+        }
+    }
+
+    /// Returns `true` for [`Self::V2`].
+    #[must_use]
+    pub const fn uses_v2(self) -> bool {
+        matches!(self, Self::V2)
+    }
+
+    /// Returns `true` for [`Self::V3`] or [`Self::V3Opt`].
+    #[must_use]
+    pub const fn uses_v3(self) -> bool {
+        matches!(self, Self::V3 | Self::V3Opt)
+    }
+
+    /// Returns `true` for [`Self::V3Opt`].
+    #[must_use]
+    pub const fn uses_v3_opt(self) -> bool {
+        matches!(self, Self::V3Opt)
+    }
+
+    /// Converts from the `repr(u8)` discriminant.
+    #[must_use]
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            2 => Self::V2,
+            3 => Self::V3,
+            4 => Self::V3Opt,
+            _ => Self::V1,
+        }
+    }
+}
+
+impl std::fmt::Display for ScanEngineMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for ScanEngineMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse_str(s).ok_or_else(|| {
+            format!("invalid scan mode '{s}'; expected one of: v1, v2, v3, v3+opt")
+        })
+    }
+}

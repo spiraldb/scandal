@@ -49,7 +49,7 @@ impl ZoneClusterPlanner {
         let mut front_mins: Vec<Option<K>> = Vec::with_capacity(runs.len());
         for r in runs.iter() {
             if r.zone_cursor < r.zones.len()
-                && let Some(ZoneKeySpan::Bounded { ref min, .. }) = r.zones[r.zone_cursor].1
+                && let Some(ZoneKeySpan::Bounded { min, .. }) = &r.zones[r.zone_cursor].1
             {
                 front_mins.push(Some(min.clone()));
             } else {
@@ -58,8 +58,7 @@ impl ZoneClusterPlanner {
         }
         let tree = LoserTree::new(front_mins, policy, |a, b| a.cmp_order(b, order));
         let (win_s, _) = tree.peek_winner()?;
-        let Some(ZoneKeySpan::Bounded { ref max, .. }) =
-            runs[win_s].zones[runs[win_s].zone_cursor].1
+        let Some(ZoneKeySpan::Bounded { max, .. }) = &runs[win_s].zones[runs[win_s].zone_cursor].1
         else {
             return None;
         };
@@ -104,8 +103,8 @@ impl ZoneClusterPlanner {
                     seed_s = match seed_s {
                         None => Some(s),
                         Some(best_s) => {
-                            if let Some(ZoneKeySpan::Bounded { min: ref b_min, .. }) =
-                                runs[best_s].zones[runs[best_s].zone_cursor].1
+                            if let Some(ZoneKeySpan::Bounded { min: b_min, .. }) =
+                                &runs[best_s].zones[runs[best_s].zone_cursor].1
                             {
                                 if min.cmp_order(b_min, order).is_lt() {
                                     Some(s)

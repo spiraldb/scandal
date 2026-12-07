@@ -46,7 +46,6 @@ use scandal::plan::{
 use scandal::{
     ByteRead, CoalesceConfig, ColMask, FieldId, IoCx, IoIntent, IoLimits, IoRequest, IoScheduler,
     ObjectIdentity, ObjectSpec, OrderMode, Plan, Priority, Progress, ReadResult, RowSet, Scan,
-    WorkerStats,
 };
 use scandal_bench::{DatasetGen, DatasetKind, RunMetrics, ThrottledMetrics, ThrottledObjectStore};
 use scandal_parquet::{ParquetPlanBuilder, ParquetSession};
@@ -1498,8 +1497,7 @@ async fn run_single_scandal_parquet(
         ));
         let mut w = scan.worker();
         loop {
-            let now_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            match w.step(now_ns)? {
+            match w.step()? {
                 Progress::Batch(_) | Progress::Yield => {}
                 Progress::Blocked(_) => {
                     return Err("expected 0 leaf I/O on 0-I/O lineitem_agg!".into());
@@ -1514,19 +1512,13 @@ async fn run_single_scandal_parquet(
         {
             return Err(format!("scandal-pq agg mismatch: {scalars:?}").into());
         }
-        let st = w.stats();
         let elapsed = t0.elapsed();
-        let total_ns = st
-            .cpu_work_ns
-            .saturating_add(st.io_blocked_ns)
-            .saturating_add(st.frontier_blocked_ns)
-            .max(1) as f64;
         return Ok(RunMetrics {
             wall_ms: elapsed.as_secs_f64() * 1000.0,
             rows: expected_count,
             rows_per_sec: (expected_count as f64) / elapsed.as_secs_f64().max(1e-9),
-            cpu_util_pct: (st.cpu_work_ns as f64) * 100.0 / total_ns,
-            io_wait_pct: (st.io_blocked_ns as f64) * 100.0 / total_ns,
+            cpu_util_pct: 100.0,
+            io_wait_pct: 0.0,
             frontier_wait_pct: 0.0,
             budget_wait_pct: 0.0,
         });
@@ -1650,16 +1642,13 @@ async fn run_single_scandal_parquet(
     let mut total_rows = 0u64;
     let mut total_cpu = 0u64;
     let mut total_io = 0u64;
-    let mut total_frontier = 0u64;
-    let mut total_budget = 0u64;
 
     if is_local && workers_n == 1 {
-        let (st, arrow_rows) = run_pq_worker_blocking(&scan, session, local_fd.as_ref(), t0)?;
-        total_rows = u64::try_from(arrow_rows).unwrap_or(st.rows_emitted);
-        total_cpu = st.cpu_work_ns;
-        total_io = st.io_blocked_ns;
-        total_frontier = st.frontier_blocked_ns;
-        total_budget = st.budget_blocked_ns;
+        let (rows_emitted, cpu_ns, wait_ns, arrow_rows) =
+            run_pq_worker_blocking(&scan, session, local_fd.as_ref())?;
+        total_rows = u64::try_from(arrow_rows).unwrap_or(rows_emitted);
+        total_cpu = cpu_ns;
+        total_io = wait_ns;
     } else {
         let mut handles = Vec::with_capacity(workers_n);
         for _ in 0..workers_n {
@@ -1667,7 +1656,7 @@ async fn run_single_scandal_parquet(
             let sess_w = session.clone();
             let fd_w = local_fd.clone();
             handles.push(tokio::task::spawn_blocking(move || {
-                run_pq_worker_blocking(&scan_w, &sess_w, fd_w.as_ref(), t0)
+                run_pq_worker_blocking(&scan_w, &sess_w, fd_w.as_ref())
             }));
         }
 
@@ -1734,12 +1723,10 @@ async fn run_single_scandal_parquet(
         }
 
         for h in handles {
-            let (st, arrow_rows) = h.await??;
-            total_rows += u64::try_from(arrow_rows).unwrap_or(st.rows_emitted);
-            total_cpu += st.cpu_work_ns;
-            total_io += st.io_blocked_ns;
-            total_frontier += st.frontier_blocked_ns;
-            total_budget += st.budget_blocked_ns;
+            let (rows_emitted, cpu_ns, wait_ns, arrow_rows) = h.await??;
+            total_rows += u64::try_from(arrow_rows).unwrap_or(rows_emitted);
+            total_cpu += cpu_ns;
+            total_io += wait_ns;
         }
     }
 
@@ -1751,19 +1738,15 @@ async fn run_single_scandal_parquet(
     drop(retain_scope);
 
     let elapsed = t0.elapsed();
-    let total_ns = total_cpu
-        .saturating_add(total_io)
-        .saturating_add(total_frontier)
-        .saturating_add(total_budget)
-        .max(1) as f64;
+    let total_ns = total_cpu.saturating_add(total_io).max(1) as f64;
     Ok(RunMetrics {
         wall_ms: elapsed.as_secs_f64() * 1000.0,
         rows: total_rows,
         rows_per_sec: (total_rows as f64) / elapsed.as_secs_f64().max(1e-9),
         cpu_util_pct: (total_cpu as f64) * 100.0 / total_ns,
         io_wait_pct: (total_io as f64) * 100.0 / total_ns,
-        frontier_wait_pct: (total_frontier as f64) * 100.0 / total_ns,
-        budget_wait_pct: (total_budget as f64) * 100.0 / total_ns,
+        frontier_wait_pct: 0.0,
+        budget_wait_pct: 0.0,
     })
 }
 
@@ -1771,8 +1754,7 @@ fn run_pq_worker_blocking(
     scan: &Scan,
     session: &VortexSession,
     local_fd: Option<&(Arc<File>, u64)>,
-    t0: Instant,
-) -> vortex::error::VortexResult<(WorkerStats, usize)> {
+) -> vortex::error::VortexResult<(u64, u64, u64, usize)> {
     let mut w = scan.worker();
     let mut exec_ctx = session.create_execution_ctx();
     let export_opts = ArrowExportOptions::default().with(CompactBuffers(false));
@@ -1780,9 +1762,14 @@ fn run_pq_worker_blocking(
     let waker = Waker::from(unparker);
     let mut arrow_rows = 0usize;
     let mut inline_reads = Vec::new();
+    let mut cpu_ns = 0_u64;
+    let mut wait_ns = 0_u64;
     loop {
-        let now_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        match w.step(now_ns)? {
+        let step_t0 = Instant::now();
+        let step = w.step()?;
+        cpu_ns = cpu_ns
+            .saturating_add(u64::try_from(step_t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        match step {
             Progress::Batch(arr) => {
                 let arrow = arr.execute_arrow_with_options(None, &export_opts, &mut exec_ctx)?;
                 let rb = RecordBatch::from(arrow.as_struct().clone());
@@ -1790,6 +1777,7 @@ fn run_pq_worker_blocking(
             }
             Progress::Yield => {}
             Progress::Blocked(waiter) => {
+                let block_t0 = Instant::now();
                 #[cfg(unix)]
                 if let Some((file, flen)) = local_fd {
                     inline_reads.clear();
@@ -1799,6 +1787,9 @@ fn run_pq_worker_blocking(
                             let res = exec_local_pread(file, *flen, pr.read);
                             scan.scheduler().complete(pr.id, res);
                         }
+                        wait_ns = wait_ns.saturating_add(
+                            u64::try_from(block_t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                        );
                         continue;
                     }
                 }
@@ -1806,11 +1797,14 @@ fn run_pq_worker_blocking(
                 if !waiter.register(waker.clone()) {
                     std::thread::park();
                 }
+                wait_ns = wait_ns.saturating_add(
+                    u64::try_from(block_t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                );
             }
             Progress::Done => break,
         }
     }
-    Ok((w.stats(), arrow_rows))
+    Ok((w.stats().rows_emitted, cpu_ns, wait_ns, arrow_rows))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2133,8 +2127,7 @@ async fn run_single_scandal_vortex(
         ));
         let mut w = scan.worker();
         loop {
-            let now_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            match w.step(now_ns)? {
+            match w.step()? {
                 Progress::Batch(_) | Progress::Yield => {}
                 Progress::Blocked(_) => {
                     return Err("expected 0 leaf I/O on 0-I/O Vortex lineitem_agg!".into());
@@ -2149,19 +2142,13 @@ async fn run_single_scandal_vortex(
         {
             return Err(format!("scandal-vortex agg mismatch: {scalars:?}").into());
         }
-        let st = w.stats();
         let elapsed = t0.elapsed();
-        let total_ns = st
-            .cpu_work_ns
-            .saturating_add(st.io_blocked_ns)
-            .saturating_add(st.frontier_blocked_ns)
-            .max(1) as f64;
         return Ok(RunMetrics {
             wall_ms: elapsed.as_secs_f64() * 1000.0,
             rows: expected_count,
             rows_per_sec: (expected_count as f64) / elapsed.as_secs_f64().max(1e-9),
-            cpu_util_pct: (st.cpu_work_ns as f64) * 100.0 / total_ns,
-            io_wait_pct: (st.io_blocked_ns as f64) * 100.0 / total_ns,
+            cpu_util_pct: 100.0,
+            io_wait_pct: 0.0,
             frontier_wait_pct: 0.0,
             budget_wait_pct: 0.0,
         });
@@ -2313,9 +2300,10 @@ async fn run_vx_nvme_scan(
     let mut arrow_total_rows = 0usize;
     let mut stats = Vec::with_capacity(workers_n);
     if workers_n == 1 {
-        let (st, r) = run_vx_worker_blocking(&scan, &session, &target_field, &file, file_len, t0)?;
+        let (cpu_ns, wait_ns, r) =
+            run_vx_worker_blocking(&scan, &session, &target_field, &file, file_len)?;
         arrow_total_rows = r;
-        stats.push(st);
+        stats.push((cpu_ns, wait_ns));
     } else {
         let mut handles = Vec::with_capacity(workers_n);
         for _ in 0..workers_n {
@@ -2324,13 +2312,13 @@ async fn run_vx_nvme_scan(
             let field_w = Arc::clone(&target_field);
             let file_w = Arc::clone(&file);
             handles.push(tokio::task::spawn_blocking(move || {
-                run_vx_worker_blocking(&scan_w, &sess_w, &field_w, &file_w, file_len, t0)
+                run_vx_worker_blocking(&scan_w, &sess_w, &field_w, &file_w, file_len)
             }));
         }
         for h in handles {
-            let (st, r) = h.await??;
+            let (cpu_ns, wait_ns, r) = h.await??;
             arrow_total_rows += r;
-            stats.push(st);
+            stats.push((cpu_ns, wait_ns));
         }
     }
 
@@ -2343,27 +2331,19 @@ async fn run_vx_nvme_scan(
     let total_rows = u64::try_from(arrow_total_rows).unwrap_or(0);
     let mut total_cpu = 0u64;
     let mut total_io = 0u64;
-    let mut total_frontier = 0u64;
-    let mut total_budget = 0u64;
-    for st in stats {
-        total_cpu += st.cpu_work_ns;
-        total_io += st.io_blocked_ns;
-        total_frontier += st.frontier_blocked_ns;
-        total_budget += st.budget_blocked_ns;
+    for (cpu_ns, wait_ns) in stats {
+        total_cpu += cpu_ns;
+        total_io += wait_ns;
     }
-    let total_ns = total_cpu
-        .saturating_add(total_io)
-        .saturating_add(total_frontier)
-        .saturating_add(total_budget)
-        .max(1) as f64;
+    let total_ns = total_cpu.saturating_add(total_io).max(1) as f64;
     Ok(RunMetrics {
         wall_ms: elapsed.as_secs_f64() * 1000.0,
         rows: total_rows,
         rows_per_sec: (total_rows as f64) / elapsed.as_secs_f64().max(1e-9),
         cpu_util_pct: (total_cpu as f64) * 100.0 / total_ns,
         io_wait_pct: (total_io as f64) * 100.0 / total_ns,
-        frontier_wait_pct: (total_frontier as f64) * 100.0 / total_ns,
-        budget_wait_pct: (total_budget as f64) * 100.0 / total_ns,
+        frontier_wait_pct: 0.0,
+        budget_wait_pct: 0.0,
     })
 }
 
@@ -2373,19 +2353,23 @@ fn run_vx_worker_blocking(
     target_field: &Field,
     file: &File,
     file_len: u64,
-    t0: Instant,
-) -> vortex::error::VortexResult<(WorkerStats, usize)> {
+) -> vortex::error::VortexResult<(u64, u64, usize)> {
     let mut w = scan.worker();
     let mut exec_ctx = session.create_execution_ctx();
     let unparker = Arc::new(ThreadUnparker(std::thread::current()));
     let waker = Waker::from(unparker);
     let mut arrow_rows = 0usize;
     let mut inline_reads = Vec::with_capacity(2);
+    let mut cpu_ns = 0_u64;
+    let mut wait_ns = 0_u64;
     #[cfg(not(unix))]
     let _ = (file, file_len);
     loop {
-        let now_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        match w.step(now_ns)? {
+        let step_t0 = Instant::now();
+        let step = w.step()?;
+        cpu_ns = cpu_ns
+            .saturating_add(u64::try_from(step_t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        match step {
             Progress::Batch(arr) => {
                 let arrow = arr.execute_arrow(Some(target_field), &mut exec_ctx)?;
                 let rb = RecordBatch::from(arrow.as_struct().clone());
@@ -2393,6 +2377,7 @@ fn run_vx_worker_blocking(
             }
             Progress::Yield => {}
             Progress::Blocked(waiter) => {
+                let block_t0 = Instant::now();
                 inline_reads.clear();
                 scan.scheduler().take_reads(2, &mut inline_reads);
                 if !inline_reads.is_empty() {
@@ -2401,16 +2386,22 @@ fn run_vx_worker_blocking(
                         let res = exec_local_pread(file, file_len, pr.read);
                         scan.scheduler().complete(pr.id, res);
                     }
+                    wait_ns = wait_ns.saturating_add(
+                        u64::try_from(block_t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                    );
                     continue;
                 }
                 if !waiter.register(waker.clone()) {
                     std::thread::park();
                 }
+                wait_ns = wait_ns.saturating_add(
+                    u64::try_from(block_t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                );
             }
             Progress::Done => break,
         }
     }
-    Ok((w.stats(), arrow_rows))
+    Ok((cpu_ns, wait_ns, arrow_rows))
 }
 
 async fn run_vx_cloud_scan(
@@ -2431,15 +2422,21 @@ async fn run_vx_cloud_scan(
         let sess_w = session.clone();
         let field_w = Arc::clone(&target_field);
         handles.push(tokio::task::spawn_blocking(
-            move || -> vortex::error::VortexResult<(WorkerStats, usize)> {
+            move || -> vortex::error::VortexResult<(u64, u64, usize)> {
                 let mut w = scan_w.worker();
                 let mut exec_ctx = sess_w.create_execution_ctx();
                 let unparker = Arc::new(ThreadUnparker(std::thread::current()));
                 let waker = Waker::from(unparker);
                 let mut arrow_rows = 0usize;
+                let mut cpu_ns = 0_u64;
+                let mut wait_ns = 0_u64;
                 loop {
-                    let now_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                    match w.step(now_ns)? {
+                    let step_t0 = Instant::now();
+                    let step = w.step()?;
+                    cpu_ns = cpu_ns.saturating_add(
+                        u64::try_from(step_t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                    );
+                    match step {
                         Progress::Batch(arr) => {
                             let arrow = arr.execute_arrow(Some(field_w.as_ref()), &mut exec_ctx)?;
                             let rb = RecordBatch::from(arrow.as_struct().clone());
@@ -2447,14 +2444,18 @@ async fn run_vx_cloud_scan(
                         }
                         Progress::Yield => {}
                         Progress::Blocked(waiter) => {
+                            let block_t0 = Instant::now();
                             if !waiter.register(waker.clone()) {
                                 std::thread::park();
                             }
+                            wait_ns = wait_ns.saturating_add(
+                                u64::try_from(block_t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                            );
                         }
                         Progress::Done => break,
                     }
                 }
-                Ok((w.stats(), arrow_rows))
+                Ok((cpu_ns, wait_ns, arrow_rows))
             },
         ));
     }
@@ -2504,32 +2505,24 @@ async fn run_vx_cloud_scan(
     let mut arrow_total_rows = 0usize;
     let mut total_cpu = 0u64;
     let mut total_io = 0u64;
-    let mut total_frontier = 0u64;
-    let mut total_budget = 0u64;
     for h in handles {
-        let (st, r) = h.await??;
+        let (cpu_ns, wait_ns, r) = h.await??;
         arrow_total_rows += r;
-        total_cpu += st.cpu_work_ns;
-        total_io += st.io_blocked_ns;
-        total_frontier += st.frontier_blocked_ns;
-        total_budget += st.budget_blocked_ns;
+        total_cpu += cpu_ns;
+        total_io += wait_ns;
     }
 
     let elapsed = t0.elapsed();
     let total_rows = u64::try_from(arrow_total_rows).unwrap_or(0);
-    let total_ns = total_cpu
-        .saturating_add(total_io)
-        .saturating_add(total_frontier)
-        .saturating_add(total_budget)
-        .max(1) as f64;
+    let total_ns = total_cpu.saturating_add(total_io).max(1) as f64;
     Ok(RunMetrics {
         wall_ms: elapsed.as_secs_f64() * 1000.0,
         rows: total_rows,
         rows_per_sec: (total_rows as f64) / elapsed.as_secs_f64().max(1e-9),
         cpu_util_pct: (total_cpu as f64) * 100.0 / total_ns,
         io_wait_pct: (total_io as f64) * 100.0 / total_ns,
-        frontier_wait_pct: (total_frontier as f64) * 100.0 / total_ns,
-        budget_wait_pct: (total_budget as f64) * 100.0 / total_ns,
+        frontier_wait_pct: 0.0,
+        budget_wait_pct: 0.0,
     })
 }
 

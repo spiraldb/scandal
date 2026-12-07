@@ -114,10 +114,8 @@ mod tests {
         ) -> Option<VortexResult<RowSet>> {
             self.probe_calls.fetch_add(1, Ordering::Relaxed);
             let mut matched = Vec::new();
-            for chunk in keys.data.chunks_exact(8) {
-                let k = i64::from_le_bytes([
-                    chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-                ]);
+            for &chunk in keys.data.as_chunks::<8>().0 {
+                let k = i64::from_le_bytes(chunk);
                 if let Ok(idx) = self.values.binary_search(&k) {
                     matched.push(u64::try_from(idx).unwrap_or(0));
                 }

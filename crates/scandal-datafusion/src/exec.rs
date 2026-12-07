@@ -38,12 +38,12 @@ use futures::{Stream, StreamExt, TryStreamExt};
 use object_store::ObjectStoreExt;
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::{FxHashMap, FxHashSet};
-use scandal::ScandalRuntime;
+use scandal::ScanRuntime;
 use scandal::compile::{Blueprint, CompiledConjunct, DictPushdownEligibility, ZoneStats};
 use scandal::host::{
-    DynamicFilterSyncHook, DynamicValue, HostScanTelemetry, IoPumpMetrics, PartitionStream,
-    SharedIoPump,
+    HostScanTelemetry, IoPumpMetrics, PartitionStream, SharedIoPump,
 };
+use crate::expr::DynamicValue;
 use scandal::io::{
     ByteRead, IoIntent, IoLimits, IoRequest, IoScheduler, IoScope, ObjectId, ObjectIdentity,
     ObjectSpec, Priority, ReadBatchBuilder, ReadBatchStep, ReadTarget,
@@ -59,7 +59,7 @@ use scandal_parquet::{
     ParquetSchemaMap, ParquetStatsExtractor,
 };
 use scandal_vortex::{
-    DEFAULT_VORTEX_MORSEL_ROWS, VortexFileZoneSource, VortexLazyFileNode, VortexLowerCx,
+    DEFAULT_VORTEX_MORSEL_ROWS, VortexFileZoneSource, VortexLazyTableFile, VortexLowerCx,
     VortexLowererRegistry, VortexPlanBuilder, VortexSharedState, VortexZonePruner,
 };
 use tokio::sync::OnceCell;
@@ -85,9 +85,9 @@ use vortex_layout::segments::{SegmentFuture, SegmentId, SegmentSource};
 use vortex_session::VortexSession;
 
 use crate::expr::{
-    OpenTimeDynamicPruning, PushedPredicate, TranslatedFilter,
-    build_dynamic_filter_hook_with_bounds, contains_dynamic_filter, extract_dynamic_field_ids,
-    extract_open_time_dynamic_pruning, remap_physical_expr_to_table, translate_physical_expr,
+    OpenTimeDynamicPruning, PushedPredicate, TranslatedFilter, contains_dynamic_filter,
+    convert_dynamic_filter_to_vortex, extract_dynamic_field_ids, extract_open_time_dynamic_pruning,
+    remap_physical_expr_to_table, translate_physical_expr,
 };
 use crate::provider::{
     CachedFileMetadata, CachedVortexZoneBounds, RegisteredMixedPartition, ScandalFormat,
@@ -100,7 +100,7 @@ use crate::provider::{
 /// Combined `scandal` worker telemetry and `SharedIoPump` I/O wake-lag diagnostics for a [`ScandalExec`].
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct ScandalExecTelemetry {
-    /// Aggregated CPU / I/O / frontier timings and static/dynamic zone pruning counts across workers.
+    /// Aggregated static/dynamic zone pruning and emitted-row counters across workers.
     pub scan: HostScanTelemetry,
     /// Shared I/O pump wake-to-dispatch lag, physical GETs, bytes read, and peak concurrency.
     pub pump: IoPumpMetrics,
@@ -108,16 +108,13 @@ pub struct ScandalExecTelemetry {
 
 #[derive(Debug)]
 struct GlobalScanCounters {
-    cpu_work_ns: Count,
-    prev_cpu_work_ns: AtomicU64,
-    io_blocked_ns: Count,
-    prev_io_blocked_ns: AtomicU64,
-    frontier_blocked_ns: Count,
-    prev_frontier_blocked_ns: AtomicU64,
     zones_pruned_static: Count,
     prev_zones_pruned_static: AtomicU64,
     zones_pruned_dynamic: Count,
     prev_zones_pruned_dynamic: AtomicU64,
+    rows_emitted: Count,
+    prev_rows_emitted: AtomicU64,
+    cancelled_early: Gauge,
     physical_gets: Count,
     prev_physical_gets: AtomicU64,
     bytes_read: Count,
@@ -129,17 +126,14 @@ struct GlobalScanCounters {
 impl GlobalScanCounters {
     fn new(metrics: &ExecutionPlanMetricsSet) -> Self {
         Self {
-            cpu_work_ns: MetricBuilder::new(metrics).global_counter("cpu_work_ns"),
-            prev_cpu_work_ns: AtomicU64::new(0),
-            io_blocked_ns: MetricBuilder::new(metrics).global_counter("io_blocked_ns"),
-            prev_io_blocked_ns: AtomicU64::new(0),
-            frontier_blocked_ns: MetricBuilder::new(metrics).global_counter("frontier_blocked_ns"),
-            prev_frontier_blocked_ns: AtomicU64::new(0),
             zones_pruned_static: MetricBuilder::new(metrics).global_counter("zones_pruned_static"),
             prev_zones_pruned_static: AtomicU64::new(0),
             zones_pruned_dynamic: MetricBuilder::new(metrics)
                 .global_counter("zones_pruned_dynamic"),
             prev_zones_pruned_dynamic: AtomicU64::new(0),
+            rows_emitted: MetricBuilder::new(metrics).global_counter("rows_emitted"),
+            prev_rows_emitted: AtomicU64::new(0),
+            cancelled_early: MetricBuilder::new(metrics).gauge("cancelled_early", 0),
             physical_gets: MetricBuilder::new(metrics).global_counter("physical_gets"),
             prev_physical_gets: AtomicU64::new(0),
             bytes_read: MetricBuilder::new(metrics).global_counter("bytes_read"),
@@ -151,21 +145,6 @@ impl GlobalScanCounters {
 
     fn sync_from(&self, scan_t: &HostScanTelemetry, pump_m: &IoPumpMetrics) {
         add_monotonic_delta(
-            &self.cpu_work_ns,
-            &self.prev_cpu_work_ns,
-            scan_t.cpu_work_ns,
-        );
-        add_monotonic_delta(
-            &self.io_blocked_ns,
-            &self.prev_io_blocked_ns,
-            scan_t.io_blocked_ns,
-        );
-        add_monotonic_delta(
-            &self.frontier_blocked_ns,
-            &self.prev_frontier_blocked_ns,
-            scan_t.frontier_blocked_ns,
-        );
-        add_monotonic_delta(
             &self.zones_pruned_static,
             &self.prev_zones_pruned_static,
             scan_t.zones_pruned_static,
@@ -175,6 +154,12 @@ impl GlobalScanCounters {
             &self.prev_zones_pruned_dynamic,
             scan_t.zones_pruned_dynamic,
         );
+        add_monotonic_delta(
+            &self.rows_emitted,
+            &self.prev_rows_emitted,
+            scan_t.rows_emitted,
+        );
+        self.cancelled_early.set(usize::from(scan_t.cancelled_early));
         add_monotonic_delta(
             &self.physical_gets,
             &self.prev_physical_gets,
@@ -232,39 +217,63 @@ impl ExecStreamTicket {
         }
     }
 
-    fn release(&mut self) {
+    fn release(&mut self, dropped_early: bool) {
         if self.released {
             return;
         }
         self.released = true;
+        if dropped_early
+            && let Some(state) = self.shared_state.get()
+            && let Some(scan) = state.scan.lock().as_ref()
+        {
+            scan.cancel();
+        }
         let prev_live = self.slots.live_streams.fetch_sub(1, Ordering::AcqRel);
         if prev_live == 1
             && let Some(state) = self.shared_state.get()
             && (self.slots.created_streams.load(Ordering::Acquire) >= self.expected_streams
-                || state.scan.is_cancelled())
+                || state.is_cancelled())
         {
             let _ = state.announce_scope.lock().take();
+            if let Some(scan) = state.scan.lock().take() {
+                *state.final_telemetry.lock() = Some(scan.telemetry());
+            }
         }
     }
 }
 
 impl Drop for ExecStreamTicket {
     fn drop(&mut self) {
-        self.release();
+        self.release(true);
     }
 }
 
 struct SharedScanState {
-    scan: Arc<Scan>,
+    scan: Mutex<Option<Arc<Scan>>>,
+    final_telemetry: Mutex<Option<HostScanTelemetry>>,
     pump: Arc<SharedIoPump>,
-    hook: Option<DynamicFilterSyncHook>,
     announce_scope: Mutex<Option<IoScope>>,
+}
+
+impl SharedScanState {
+    fn is_cancelled(&self) -> bool {
+        self.scan
+            .lock()
+            .as_ref()
+            .is_none_or(|s| s.is_cancelled())
+    }
+
+    fn telemetry(&self) -> HostScanTelemetry {
+        if let Some(scan) = self.scan.lock().as_ref() {
+            return scan.telemetry();
+        }
+        (*self.final_telemetry.lock()).unwrap_or_default()
+    }
 }
 
 impl fmt::Debug for SharedScanState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SharedScanState")
-            .field("has_hook", &self.hook.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -406,16 +415,16 @@ impl ScandalExec {
         self
     }
 
-    /// Attaches a shared process-wide [`ScandalRuntime`] to this `ScandalExec`.
+    /// Attaches a shared process-wide [`ScanRuntime`] to this `ScandalExec`.
     #[must_use]
-    pub fn with_runtime(mut self, runtime: Arc<ScandalRuntime>) -> Self {
+    pub fn with_runtime(mut self, runtime: Arc<ScanRuntime>) -> Self {
         self.config = self.config.with_runtime(runtime);
         self
     }
 
-    /// Returns the attached shared [`ScandalRuntime`], if configured.
+    /// Returns the attached shared [`ScanRuntime`], if configured.
     #[must_use]
-    pub const fn runtime(&self) -> Option<&Arc<ScandalRuntime>> {
+    pub const fn runtime(&self) -> Option<&Arc<ScanRuntime>> {
         self.config.runtime()
     }
 
@@ -464,7 +473,7 @@ impl ScandalExec {
         let Some(state) = self.shared_state.get() else {
             return ScandalExecTelemetry::default();
         };
-        let scan = state.scan.telemetry();
+        let scan = state.telemetry();
         let pump = state.pump.metrics();
         self.global_counters.sync_from(&scan, &pump);
         ScandalExecTelemetry { scan, pump }
@@ -683,8 +692,20 @@ impl ScandalExec {
             .from_arrow_schema(self.table_schema.as_ref())
             .unwrap_or(DType::Null);
 
+        let mut all_preds = self.pushed_predicates.clone();
+        for dyn_expr in &self.dynamic_filters {
+            if let Some(pred) = convert_dynamic_filter_to_vortex(
+                dyn_expr,
+                &self.projection,
+                &self.table_schema,
+                &self.projected_schema,
+                &self.vortex_session,
+            ) {
+                all_preds.push(pred);
+            }
+        }
         let initial_filter =
-            PushedPredicate::bind_conjunction(&self.pushed_predicates, &schema_fallback_dtype)
+            PushedPredicate::bind_conjunction(&all_preds, &schema_fallback_dtype)
                 .map_err(vortex_to_df_err)?;
         let proj_ids: Vec<FieldId> = self.projection.iter().copied().map(FieldId).collect();
         let proj_mask = ColMask::from_indices(proj_ids);
@@ -700,8 +721,15 @@ impl ScandalExec {
             )
         };
 
+        let static_filter =
+            PushedPredicate::bind_conjunction(&self.pushed_predicates, &schema_fallback_dtype)
+                .map_err(vortex_to_df_err)?;
+        let static_bp = Arc::new(
+            Blueprint::compile(&schema_fallback_dtype, static_filter, proj_mask.clone())
+                .map_err(vortex_to_df_err)?,
+        );
         let open_pruning_bp: Arc<Blueprint> = if open_dyn.predicates.is_empty() {
-            Arc::clone(&blueprint)
+            Arc::clone(&static_bp)
         } else {
             let mut merged_preds = self.pushed_predicates.clone();
             for p in &open_dyn.predicates {
@@ -992,6 +1020,7 @@ impl ScandalExec {
                                 let pmp = Arc::clone(&pump);
                                 let sess = self.vortex_session.clone();
                                 let bp = Arc::clone(&blueprint);
+                                let st_bp = Arc::clone(&static_bp);
                                 let open_bp = Arc::clone(&open_pruning_bp);
                                 let dyn_counter = Arc::clone(&dyn_pruned_counter);
                                 let cols_for_open = open_cols.clone();
@@ -1016,7 +1045,8 @@ impl ScandalExec {
                                                 ParquetPlanBuilder::new(sess.clone(), obj_id)
                                                     .with_dict_pushdown_cols(
                                                         eligible_dict_pushdown_cols(&bp.conjuncts),
-                                                    );
+                                                    )
+                                                    .with_dynamic_zone_cols(dyn_cols);
                                             let multi_rg_cached = matches!(
                                                 cached_item,
                                                 Some(CachedFileMetadata::Parquet {
@@ -1046,7 +1076,7 @@ impl ScandalExec {
                                                         len,
                                                         metadata,
                                                         schema_map,
-                                                        &bp.conjuncts,
+                                                        &st_bp.conjuncts,
                                                         &open_bp.conjuncts,
                                                         has_open_dyn_preds,
                                                         one_zone,
@@ -1119,7 +1149,7 @@ impl ScandalExec {
                                                         Some(&decoded_zone_stats),
                                                         obj_id,
                                                         &sess,
-                                                        &bp.conjuncts,
+                                                        &st_bp.conjuncts,
                                                         &open_bp.conjuncts,
                                                         has_open_dyn_preds,
                                                         &dyn_cols,
@@ -1319,9 +1349,8 @@ impl ScandalExec {
         if let Ok(actual_dtype) = infer_plan_dtype(&root_plan)
             && actual_dtype != schema_fallback_dtype
         {
-            let rebound_filter =
-                PushedPredicate::bind_conjunction(&self.pushed_predicates, &actual_dtype)
-                    .map_err(vortex_to_df_err)?;
+            let rebound_filter = PushedPredicate::bind_conjunction(&all_preds, &actual_dtype)
+                .map_err(vortex_to_df_err)?;
             blueprint = if let Some(ref masks) = self.nested_field_masks {
                 Arc::new(
                     Blueprint::compile_masks(&actual_dtype, rebound_filter, masks)
@@ -1635,26 +1664,10 @@ impl ScandalExec {
         }
         let scan = Arc::new(scan);
 
-        let hook = if self.dynamic_filters.is_empty() {
-            None
-        } else {
-            let raw_dyn: Vec<Arc<dyn PhysicalExpr>> =
-                self.dynamic_filters.iter().map(Arc::clone).collect();
-            let proj_arc: Arc<[usize]> = Arc::from(self.projection.as_slice());
-            let h = build_dynamic_filter_hook_with_bounds(
-                raw_dyn,
-                proj_arc,
-                Arc::clone(&self.table_schema),
-                Arc::clone(&self.file_int_bounds),
-            );
-            h(scan.runtime_filter());
-            Some(h)
-        };
-
         Ok(SharedScanState {
-            scan,
+            scan: Mutex::new(Some(scan)),
+            final_telemetry: Mutex::new(None),
             pump,
-            hook,
             announce_scope: Mutex::new(announce_scope),
         })
     }
@@ -1919,7 +1932,7 @@ impl ExecutionPlan for ScandalExec {
     fn metrics(&self) -> Option<MetricsSet> {
         if let Some(state) = self.shared_state.get() {
             self.global_counters
-                .sync_from(&state.scan.telemetry(), &state.pump.metrics());
+                .sync_from(&state.telemetry(), &state.pump.metrics());
         }
         Some(self.metrics.clone_inner())
     }
@@ -1996,25 +2009,27 @@ impl ExecutionPlan for ScandalExec {
                 .shared_state
                 .get_or_try_init(|| exec_clone.init_shared_state())
                 .await?;
-            let mut ps = PartitionStream::new(Arc::clone(&state.scan), Arc::clone(&state.pump));
-            if exec_clone.nested_field_masks.is_none()
-                && exec_clone.is_identity_perm
-                && !exec_clone.projected_schema.fields().is_empty()
-            {
-                ps = ps.with_schema(Arc::clone(&exec_clone.projected_schema));
-            }
-            if let Some(ref hook) = state.hook {
-                ps = ps.with_on_poll_hook(Arc::clone(hook));
-            }
+            let maybe_scan = state.scan.lock().clone();
+            let inner = maybe_scan.map(|scan| {
+                let mut ps = PartitionStream::new(scan, Arc::clone(&state.pump));
+                if exec_clone.nested_field_masks.is_none()
+                    && exec_clone.is_identity_perm
+                    && !exec_clone.projected_schema.fields().is_empty()
+                {
+                    ps = ps.with_schema(Arc::clone(&exec_clone.projected_schema));
+                }
+                ps
+            });
+            let done = inner.is_none();
             Ok::<ScandalDfPartitionStream, DataFusionError>(ScandalDfPartitionStream {
-                inner: ps,
+                inner,
                 ticket,
                 projected_schema: Arc::clone(&exec_clone.projected_schema),
                 col_perm: Arc::clone(&exec_clone.col_perm),
                 is_identity_perm: exec_clone.is_identity_perm,
                 baseline,
                 counters,
-                done: false,
+                done,
             })
         };
 
@@ -2026,7 +2041,7 @@ impl ExecutionPlan for ScandalExec {
 }
 
 struct ScandalDfPartitionStream {
-    inner: PartitionStream,
+    inner: Option<PartitionStream>,
     ticket: ExecStreamTicket,
     projected_schema: SchemaRef,
     col_perm: Arc<[usize]>,
@@ -2042,23 +2057,32 @@ impl Stream for ScandalDfPartitionStream {
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = &mut *self;
         if this.done {
+            this.inner = None;
+            this.ticket.release(false);
             return Poll::Ready(None);
         }
-        match Pin::new(&mut this.inner).poll_next(cx) {
+        let Some(inner) = this.inner.as_mut() else {
+            this.done = true;
+            this.ticket.release(false);
+            return Poll::Ready(None);
+        };
+        match Pin::new(&mut *inner).poll_next(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(None) => {
                 this.done = true;
                 this.counters
-                    .sync_from(&this.inner.telemetry(), &this.inner.pump_metrics());
+                    .sync_from(&inner.telemetry(), &inner.pump_metrics());
                 this.baseline.done();
-                this.ticket.release();
+                this.inner = None;
+                this.ticket.release(false);
                 Poll::Ready(None)
             }
             Poll::Ready(Some(Err(err))) => {
                 this.done = true;
                 this.counters
-                    .sync_from(&this.inner.telemetry(), &this.inner.pump_metrics());
-                this.ticket.release();
+                    .sync_from(&inner.telemetry(), &inner.pump_metrics());
+                this.inner = None;
+                this.ticket.release(true);
                 Poll::Ready(Some(Err(vortex_to_df_err(err))))
             }
             Poll::Ready(Some(Ok(batch))) => {
@@ -2085,9 +2109,12 @@ impl RecordBatchStream for ScandalDfPartitionStream {
 
 impl Drop for ScandalDfPartitionStream {
     fn drop(&mut self) {
-        self.counters
-            .sync_from(&self.inner.telemetry(), &self.inner.pump_metrics());
-        self.ticket.release();
+        if let Some(inner) = self.inner.take() {
+            self.counters
+                .sync_from(&inner.telemetry(), &inner.pump_metrics());
+            drop(inner);
+        }
+        self.ticket.release(!self.done);
     }
 }
 
@@ -2344,7 +2371,7 @@ async fn build_vortex_from_cached(
 
     let skip_zone_evidence =
         !one_zone_per_morsel && !static_conjuncts.is_empty() && satisfiable_cols.is_empty();
-    let zone_evidence_cols =
+    let _zone_evidence_cols =
         (!one_zone_per_morsel && !static_conjuncts.is_empty() && !satisfiable_cols.is_empty())
             .then_some(satisfiable_cols);
     let registry = VortexLowererRegistry::with_builtins();
@@ -2352,7 +2379,6 @@ async fn build_vortex_from_cached(
         VortexSharedState::with_preloaded_segments(zone_segments.clone())
             .with_zone_stats_cache(zone_stats_cache)
             .with_skip_zone_evidence(skip_zone_evidence)
-            .with_zone_evidence_cols(zone_evidence_cols)
             .with_defer_canonical(true),
     );
     let segments: Arc<dyn SegmentSource> = Arc::new(UnreachableVortexSegSource);
@@ -2900,6 +2926,8 @@ pub(crate) fn infer_plan_dtype(plan: &Plan) -> VortexResult<DType> {
         Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => infer_plan_dtype(data),
         Plan::Dict { values, .. } => infer_plan_dtype(values),
         Plan::Nested(node) => Ok(node.dtype().clone()),
+        Plan::Sequence(seq) => Ok(seq.dtype().clone()),
+        Plan::List { dtype, .. } => Ok(dtype.clone()),
         Plan::Lazy(_) => Err(vortex_err!("Plan::Lazy has no synchronous DType")),
     }
 }
@@ -2995,6 +3023,13 @@ fn collect_generic_plan_targets_masks(
                 leaf.reads(&RowSet::from_range(0..n), out);
             }
             Ok(())
+        }
+        Plan::Sequence(_) => Ok(()),
+        Plan::List {
+            offsets, elements, ..
+        } => {
+            collect_generic_plan_targets_masks(offsets, &[FieldMask::All], out)?;
+            collect_generic_plan_targets_masks(elements, &[FieldMask::All], out)
         }
         Plan::Dict { codes, values, .. } => {
             collect_generic_plan_targets_masks(values, &[FieldMask::All], out)?;
@@ -3442,7 +3477,7 @@ async fn wrap_vortex_dynamic_zones(
 
     let skip_zone_evidence =
         !one_zone_per_morsel && satisfiable_cols.is_empty() && decoded_cols.len() == dyn_cols.len();
-    let zone_evidence_cols = (!one_zone_per_morsel
+    let _zone_evidence_cols = (!one_zone_per_morsel
         && !satisfiable_cols.is_empty()
         && decoded_cols.len() == dyn_cols.len())
     .then_some(satisfiable_cols);
@@ -3451,7 +3486,6 @@ async fn wrap_vortex_dynamic_zones(
         VortexSharedState::with_preloaded_segments(preloaded_zones.clone())
             .with_zone_stats_cache(zone_stats_cache)
             .with_skip_zone_evidence(skip_zone_evidence)
-            .with_zone_evidence_cols(zone_evidence_cols)
             .with_defer_canonical(true),
     );
     let segments: Arc<dyn SegmentSource> = Arc::new(UnreachableVortexSegSource);
@@ -3721,13 +3755,21 @@ async fn expand_single_lazy_file(
                 None => Some(DEFAULT_VORTEX_MORSEL_ROWS),
             };
             if zone_cols.is_empty() && blueprint.conjuncts.is_empty() && !one_zone {
-                let builder = VortexPlanBuilder::new(session.clone(), object_id)
-                    .with_target_morsel_rows(target_rows);
-                let lazy_node = Plan::Lazy(Arc::new(VortexLazyFileNode::new(
-                    builder,
-                    1,
+                let qp = Arc::new(
+                    scandal_vortex::VortexQueryPlan::compile_project_with_session(
+                        None,
+                        vortex_expr::root()
+                            .bind(fallback_dtype)
+                            .map_err(vortex_to_df_err)?,
+                        fallback_dtype,
+                        session,
+                    ),
+                );
+                let lazy_node = Plan::Lazy(Arc::new(VortexLazyTableFile::new(
+                    object_id,
                     fallback_dtype.clone(),
-                    file_len,
+                    session.clone(),
+                    qp,
                 )));
                 let Plan::Lazy(ref node) = lazy_node else {
                     return Err(DataFusionError::Internal("expected Plan::Lazy".to_string()));

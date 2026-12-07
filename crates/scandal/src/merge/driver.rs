@@ -555,7 +555,7 @@ impl<K: MergeKey> Merge<K> {
         let mut winning_key_chunks: Vec<Vec<ArrayRef>> = (0..k).map(|_| Vec::new()).collect();
 
         for s in 0..k {
-            let Some(ref win_range) = kw.window_ranges[s] else {
+            let Some(win_range) = &kw.window_ranges[s] else {
                 continue;
             };
             let surv_count = winning_counts[s];

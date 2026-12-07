@@ -24,7 +24,7 @@ use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::file::metadata::ParquetMetaData;
 use parquet::file::statistics::Statistics as ParquetColStats;
 use rustc_hash::FxHashMap;
-use scandal::ScandalRuntime;
+use scandal::ScanRuntime;
 use scandal::budget::SegmentBudget;
 use scandal::compile::{EvidenceEvaluator, ZoneStats};
 use scandal::host::{HostIoDriver, IoPumpMode, LocalFileDriver, ObjectStoreDriver, SharedIoPump};
@@ -311,9 +311,9 @@ pub struct ScandalTableConfig {
     pub sort_order: Vec<(String, SortOrder)>,
     /// Maximum concurrent `Plan::Lazy` footer expansions when scanning lazy small-file tables (`32` default).
     pub lazy_footer_concurrency: usize,
-    /// Optional shared process-wide [`ScandalRuntime`] coordinating `SegmentBudget`, `IoScheduler`,
+    /// Optional shared process-wide [`ScanRuntime`] coordinating `SegmentBudget`, `IoScheduler`,
     /// `S3FifoCache`, and `SharedIoPump` across concurrent scans and DataFusion `MemoryPool`s.
-    pub runtime: Option<Arc<ScandalRuntime>>,
+    pub runtime: Option<Arc<ScanRuntime>>,
     /// Target table name inside `.duckdb` files when scanning [`ScandalFormat::DuckDb`].
     #[cfg(feature = "duckdb")]
     pub duckdb_table: Option<String>,
@@ -420,19 +420,19 @@ impl ScandalTableConfig {
         self
     }
 
-    /// Attaches a shared [`ScandalRuntime`] (inheriting its `IoPumpMode`, `IoLimits`, `SegmentBudget`,
+    /// Attaches a shared [`ScanRuntime`] (inheriting its `IoPumpMode`, `IoLimits`, `SegmentBudget`,
     /// `IoScheduler`, and `S3FifoCache`).
     #[must_use]
-    pub fn with_runtime(mut self, runtime: Arc<ScandalRuntime>) -> Self {
+    pub fn with_runtime(mut self, runtime: Arc<ScanRuntime>) -> Self {
         self.io_pump_mode = runtime.pump_mode();
         self.io_limits = runtime.io_limits();
         self.runtime = Some(runtime);
         self
     }
 
-    /// Returns the attached shared [`ScandalRuntime`], if configured.
+    /// Returns the attached shared [`ScanRuntime`], if configured.
     #[must_use]
-    pub const fn runtime(&self) -> Option<&Arc<ScandalRuntime>> {
+    pub const fn runtime(&self) -> Option<&Arc<ScanRuntime>> {
         self.runtime.as_ref()
     }
 
@@ -451,7 +451,7 @@ impl ScandalTableConfig {
     }
 
     /// Constructs a per-scan `SegmentBudget` if `segment_budget_bytes` is configured (or clones the
-    /// shared [`ScandalRuntime`]'s `SegmentBudget`).
+    /// shared [`ScanRuntime`]'s `SegmentBudget`).
     #[must_use]
     pub fn build_budget(&self) -> Option<SegmentBudget> {
         if let Some(ref rt) = self.runtime {
@@ -949,16 +949,16 @@ impl ScandalTableProvider {
         &self.vortex_session
     }
 
-    /// Attaches a shared [`ScandalRuntime`] to this table provider.
+    /// Attaches a shared [`ScanRuntime`] to this table provider.
     #[must_use]
-    pub fn with_runtime(mut self, runtime: Arc<ScandalRuntime>) -> Self {
+    pub fn with_runtime(mut self, runtime: Arc<ScanRuntime>) -> Self {
         self.config = self.config.with_runtime(runtime);
         self
     }
 
-    /// Returns the attached shared [`ScandalRuntime`], if configured.
+    /// Returns the attached shared [`ScanRuntime`], if configured.
     #[must_use]
-    pub const fn runtime(&self) -> Option<&Arc<ScandalRuntime>> {
+    pub const fn runtime(&self) -> Option<&Arc<ScanRuntime>> {
         self.config.runtime()
     }
 
@@ -1405,7 +1405,7 @@ pub(crate) fn register_storage_objects(
 
 pub(crate) fn register_storage_objects_with_runtime(
     storage: &ScandalStorage,
-    runtime: &Arc<ScandalRuntime>,
+    runtime: &Arc<ScanRuntime>,
     coalesce: Option<CoalesceConfig>,
 ) -> VortexResult<Vec<RegisteredObjectSpec>> {
     match storage {
@@ -1584,7 +1584,7 @@ pub(crate) fn register_mixed_partitions(
 pub(crate) fn register_mixed_partitions_with_runtime(
     store: &Arc<dyn ObjectStore>,
     partitions: &[ScandalPartition],
-    runtime: &Arc<ScandalRuntime>,
+    runtime: &Arc<ScanRuntime>,
     coalesce: Option<CoalesceConfig>,
 ) -> Vec<RegisteredMixedPartition> {
     let mut out = Vec::with_capacity(partitions.len());

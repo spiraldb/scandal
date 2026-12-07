@@ -447,11 +447,9 @@ async fn verify_and_bench_row_ordered_limit_100() -> BenchResult {
     );
 
     let mut emitted_rows = 0u64;
-    let mut now_ns = 1_000u64;
     let mut phys_reads = Vec::new();
     for _ in 0..64 {
-        now_ns += 1_000;
-        match worker.step(now_ns)? {
+        match worker.step()? {
             Progress::Batch(arr) => {
                 emitted_rows += u64::try_from(arr.len()).unwrap_or(0);
                 if emitted_rows >= 100 {
@@ -1078,7 +1076,6 @@ async fn run_scandal_parquet_once(
     location: ObjPath,
     file_len: u64,
 ) -> BenchResult<usize> {
-    let t0 = Instant::now();
     let scheduler = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
     let obj_id = scheduler.register(ObjectSpec::new(
         ObjectIdentity::unique(location.as_ref()),
@@ -1130,8 +1127,7 @@ async fn run_scandal_parquet_once(
         Arc::clone(&scheduler),
         OrderMode::Unordered,
     ));
-    let rows =
-        drive_scan_to_arrow(&scan, session, None, &store, &location, workers_n, 32, t0).await?;
+    let rows = drive_scan_to_arrow(&scan, session, None, &store, &location, workers_n, 32).await?;
     drop(retain_scope);
     Ok(rows)
 }
@@ -1142,7 +1138,6 @@ async fn run_scandal_vortex_once(
     store: Arc<dyn ObjectStore>,
     location: ObjPath,
 ) -> BenchResult<usize> {
-    let t0 = Instant::now();
     let scheduler = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
     let obj_id = scheduler.register(ObjectSpec::object_storage(location.as_ref(), None));
     let proj_mask = ColMask::from_indices(spec.project_cols.iter().map(|&c| FieldId(c)).collect());
@@ -1211,7 +1206,6 @@ async fn run_scandal_vortex_once(
         &location,
         workers_n,
         64,
-        t0,
     )
     .await?;
     drop(retain_scope);
@@ -1277,7 +1271,6 @@ where
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn drive_scan_to_arrow(
     scan: &Arc<Scan>,
     session: &VortexSession,
@@ -1286,7 +1279,6 @@ async fn drive_scan_to_arrow(
     location: &ObjPath,
     num_workers: usize,
     max_io: usize,
-    t0: Instant,
 ) -> BenchResult<usize> {
     let mut handles = Vec::with_capacity(num_workers);
     for _ in 0..num_workers {
@@ -1302,8 +1294,7 @@ async fn drive_scan_to_arrow(
                 let waker = Waker::from(unparker);
                 let mut arrow_rows = 0usize;
                 loop {
-                    let now_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                    match w.step(now_ns)? {
+                    match w.step()? {
                         Progress::Batch(arr) => {
                             let arrow = match &field_w {
                                 Some(f) => arr.execute_arrow(Some(f.as_ref()), &mut exec_ctx)?,

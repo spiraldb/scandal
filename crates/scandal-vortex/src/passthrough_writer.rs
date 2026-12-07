@@ -55,7 +55,9 @@ use vortex_session::VortexSession;
 use vortex_session::registry::ReadContext;
 
 use scandal::host::HostIoDriver;
-use scandal::io::{ByteRead, IoScheduler, ObjectId, Priority, ReadBatchBuilder, ReadBatchStep};
+use scandal::io::{
+    ByteRead, IoScheduler, ObjectId, Priority, ReadBatchBuilder, ReadBatchStep,
+};
 use scandal::merge::{Merge, MergeKey, MergeProgress, MergeStats};
 
 use crate::VortexMergeRun;
@@ -1358,9 +1360,9 @@ fn assemble_column_data_layout(
 
 fn unwrap_aux_wrappers(layout: &LayoutRef) -> VortexResult<LayoutRef> {
     let id = layout.encoding_id();
-    if (id == vortex_layout::LayoutId::new("vortex.zoned")
-        || id == vortex_layout::LayoutId::new("vortex.stats")
-        || id == vortex_layout::LayoutId::new("vortex.indexed"))
+    if (id == crate::layout_ids::zoned()
+        || id == crate::layout_ids::stats()
+        || id == crate::layout_ids::indexed())
         && let Some(data) = layout.slot(0)?
     {
         return unwrap_aux_wrappers(&data);

@@ -182,21 +182,22 @@ pub(crate) fn load_leaf_pages(
             let page =
                 decode_indexed_page(reader, col_meta, file_len, rg_rows, compression, phys, loc)?;
 
-            if dict.is_none() && is_dict_encoding(page.encoding()) {
-                if let Some(dict_page) = PageStream::decode_dictionary_only(
+            if dict.is_none()
+                && is_dict_encoding(page.encoding())
+                && let Some(dict_page) = PageStream::decode_dictionary_only(
                     Arc::clone(reader),
                     col_meta,
                     rg_rows,
                     locs[0].clone(),
-                )? {
-                    let decoded = Arc::new(ParquetDictDecoder::decode_dictionary_page(
-                        &dict_page, &descr, leaf_dtype,
-                    )?);
-                    if let Some(slot) = shared_dict_slot {
-                        let _ = slot.set(Arc::clone(&decoded));
-                    }
-                    dict = Some(decoded);
+                )?
+            {
+                let decoded = Arc::new(ParquetDictDecoder::decode_dictionary_page(
+                    &dict_page, &descr, leaf_dtype,
+                )?);
+                if let Some(slot) = shared_dict_slot {
+                    let _ = slot.set(Arc::clone(&decoded));
                 }
+                dict = Some(decoded);
             }
 
             let split = split_nested_page(&page, max_rep, max_def)?;
@@ -276,14 +277,13 @@ pub(crate) fn split_nested_page(
                 .map_err(|e| vortex_err!("Nested DataPage num_values overflow: {e}"))?;
             let mut cursor = 0usize;
             let rep_bytes = if max_rep > 0 {
-                let slice = slice_v1_level_stream(
+                slice_v1_level_stream(
                     buf,
                     &mut cursor,
                     *rep_level_encoding,
                     level_bit_width(max_rep),
                     count,
-                )?;
-                slice
+                )?
             } else {
                 Bytes::new()
             };

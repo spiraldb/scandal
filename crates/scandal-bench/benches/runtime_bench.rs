@@ -1,4 +1,4 @@
-//! Wave 15C — Multi-Query Shared `ScandalRuntime` Concurrent Benchmark (`NVMe` & Fair Coalesced `s3_50ms`).
+//! Wave 15C — Multi-Query Shared `ScanRuntime` Concurrent Benchmark (`NVMe` & Fair Coalesced `s3_50ms`).
 //!
 //! Benchmarks 7 concurrent DataFusion 56 TPC-H SQL queries (`Q1`, `Q3`, `Q5`, `Q6`, `Q12`, `Q14`, `Q18`)
 //! executing simultaneously against `SF=1.0` (`6M` `lineitem`, `8.66M` total rows across 8 tables) under
@@ -6,9 +6,9 @@
 //! 1. `df-parquet`: DataFusion 56 native `ListingTable(ParquetFormat)` sharing `FairSpillPool`.
 //! 2. `vortex-datafusion`: Upstream `vortex-datafusion` (`ListingTable(VortexFormat)`) sharing `FairSpillPool`.
 //! 3. `scandal-pq(isolated)` / `scandal-vx(isolated)`: Isolated per-scan `ScandalExec` (`runtime = None`).
-//! 4. `scandal-pq(rt-cold)` / `scandal-vx(rt-cold)`: Shared process-wide `ScandalRuntime`
+//! 4. `scandal-pq(rt-cold)` / `scandal-vx(rt-cold)`: Shared process-wide `ScanRuntime`
 //!    (`IoScheduler` + `SharedIoPump` + `DataFusionMemoryAccountant` wired into `FairSpillPool`, uncached).
-//! 5. `scandal-pq(rt-warm)` / `scandal-vx(rt-warm)` (`s3_50ms`): Shared `ScandalRuntime` + `S3FifoCache`
+//! 5. `scandal-pq(rt-warm)` / `scandal-vx(rt-warm)` (`s3_50ms`): Shared `ScanRuntime` + `S3FifoCache`
 //!    demonstrating cross-query & multi-wave block reuse alongside `IoScheduler` deduplication.
 //!
 //! Verifies 100% exact SQL parity across all concurrent queries and asserts `pool.reserved() == 0`
@@ -60,7 +60,7 @@ use parking_lot::RwLock;
 use scandal::budget::S3FifoStats;
 use scandal::host::IoPumpMode;
 use scandal::io::IoLimits;
-use scandal::{HostMemoryAccountant, ScandalRuntime, ScandalRuntimeBuilder};
+use scandal::{HostMemoryAccountant, ScanRuntime, ScanRuntimeBuilder};
 use scandal_bench::{ThrottledMetrics, ThrottledObjectStore};
 use scandal_datafusion::{
     DataFusionMemoryAccountant, ScandalFormat, ScandalObjectEntry, ScandalTableConfig,
@@ -765,7 +765,7 @@ struct ModeEngine {
     mode: RuntimeBenchMode,
     ctx: SessionContext,
     pool_tracker: Arc<PeakTrackingMemoryPool>,
-    runtime: Option<Arc<ScandalRuntime>>,
+    runtime: Option<Arc<ScanRuntime>>,
     accountant: Option<Arc<DataFusionMemoryAccountant>>,
     throttled_s3: Option<Arc<BenchS3Store>>,
     s3_prime_target: Option<(ObjPath, u64)>,
@@ -810,7 +810,7 @@ fn main() -> BenchResult {
     let query_ids: Vec<&str> = queries.iter().map(|q| q.id).collect();
 
     println!(
-        "=== Wave 15C: Multi-Query Shared ScandalRuntime Concurrent Benchmark (TPC-H SF={:.1}) ===",
+        "=== Wave 15C: Multi-Query Shared ScanRuntime Concurrent Benchmark (TPC-H SF={:.1}) ===",
         args.sf
     );
     println!(
@@ -819,7 +819,7 @@ fn main() -> BenchResult {
         query_ids.join(", ")
     );
     println!(
-        "  Shared FairSpillPool = {} MiB | ScandalRuntime SegmentBudget = {} MiB | S3FifoCache = {}+{} MiB | partitions/query = {}",
+        "  Shared FairSpillPool = {} MiB | ScanRuntime SegmentBudget = {} MiB | S3FifoCache = {}+{} MiB | partitions/query = {}",
         args.pool_mib,
         args.runtime_budget_mib,
         args.cache_data_mib,
@@ -932,7 +932,7 @@ async fn run_backend_suite(
 
         // Verify registration left 0 B of active scan memory in `FairSpillPool`
         // (for `rt-warm` S3 modes, footer/stats blocks inspected during table setup are already
-        // accounted directly inside `FairSpillPool` via `ScandalRuntime`'s native `S3FifoCache`!).
+        // accounted directly inside `FairSpillPool` via `ScanRuntime`'s native `S3FifoCache`!).
         let reg_cached = eng
             .runtime
             .as_ref()
@@ -982,7 +982,7 @@ async fn run_backend_suite(
                 || rt.block_cache_resident_bytes() != 0
             {
                 return Err(format!(
-                    "[{}] ScandalRuntime leaked bytes after clear_caches(): {:?}, block_cache={} B",
+                    "[{}] ScanRuntime leaked bytes after clear_caches(): {:?}, block_cache={} B",
                     mode.label(),
                     rt.budget(),
                     rt.block_cache_resident_bytes(),
@@ -1043,7 +1043,7 @@ async fn build_mode_engine(
             StorageBackend::Nvme => IoLimits::unlimited(),
             StorageBackend::S350ms => IoLimits::new(128 * MIB_USIZE, 128),
         };
-        let mut builder = ScandalRuntimeBuilder::new()
+        let mut builder = ScanRuntimeBuilder::new()
             .with_memory_budget_bytes(runtime_budget_bytes)
             .with_accountant(Arc::clone(&acc) as Arc<dyn HostMemoryAccountant>)
             .with_io_limits(io_limits)
@@ -1349,7 +1349,7 @@ async fn execute_concurrent_wave(
             && rt.budget().in_use_bytes() != 0
         {
             return Err(format!(
-                "[{}] ScandalRuntime SegmentBudget in_use leaked {} B!",
+                "[{}] ScanRuntime SegmentBudget in_use leaked {} B!",
                 eng.mode.label(),
                 rt.budget().in_use_bytes()
             )

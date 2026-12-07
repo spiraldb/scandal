@@ -279,14 +279,12 @@ impl SharedIoPump {
     pub async fn drive_aggregate(self: &Arc<Self>, scan: Arc<Scan>) -> VortexResult<ScanAggState> {
         let mut lease = self.acquire_lease(Arc::clone(&scan));
         let mut worker = Some(scan.worker());
-        let started_at = Instant::now();
         poll_fn(|cx| {
             loop {
                 let Some(ref mut w) = worker else {
                     return Poll::Ready(Ok(ScanAggState::default()));
                 };
-                let now_ns = u64::try_from(started_at.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                match w.step(now_ns) {
+                match w.step() {
                     Ok(Progress::Batch(_) | Progress::Yield) => continue,
                     Ok(Progress::Blocked(waiter)) => {
                         self.kick();
@@ -406,7 +404,7 @@ impl SharedIoPump {
         if guard.permanently_closed {
             return Arc::clone(&self.active_notify.lock());
         }
-        if let Some(ref existing) = guard.active {
+        if let Some(existing) = &guard.active {
             let n = match existing {
                 ActiveBgWorker::SharedTask { notify, .. }
                 | ActiveBgWorker::DedicatedThreads { notify, .. } => Arc::clone(notify),

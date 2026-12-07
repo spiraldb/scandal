@@ -375,21 +375,95 @@ impl EvidenceEvaluator {
         stats.register_rewrite(LikePrefixSatisfyRule);
     }
 
-    /// Compiles an optional `falsify` proof for `predicate` (returns `None` when unprovable).
+    /// Ensures Scan v3's additional `StatsRewriteRule`s (`CompareEqNotEqSatisfyRule`,
+    /// `Ieee754FloatFalsifyRule`, `LikePrefixSatisfyRule`) are registered once idempotently on
+    /// `session` so both extension rules (e.g. `vortex-spatial`) and Scan v3 rules participate in
+    /// the same `falsify`/`satisfy` rewrite pass without re-invalidating `rewrite_cache`.
+    pub fn ensure_rules_registered(session: &VortexSession) {
+        use vortex_session::SessionExt;
+        if session.get_opt::<StatsSession>().is_some() {
+            let guard = session.get::<crate::session::ScanV3Session>();
+            guard.ensure_prune_rules_once(|| Self::register_rules(session));
+        }
+    }
+
+    /// Compiles an optional `falsify` proof for `predicate` using the default `PRUNE_SESSION`.
     #[must_use]
     pub fn compile_falsify(predicate: &BoundExpression) -> Option<BoundExpression> {
         predicate.falsify(&PRUNE_SESSION).ok().flatten()
     }
 
-    /// Compiles an optional `satisfy` proof for `predicate` (returns `None` when unprovable).
+    /// Compiles an optional `falsify` proof for `predicate` using caller `session` (with Scan v3
+    /// rules registered once idempotently alongside extension rules such as `vortex-spatial`),
+    /// falling back to `PRUNE_SESSION` only when `session` lacks `StatsSession`.
+    #[must_use]
+    pub fn compile_falsify_with_session(
+        predicate: &BoundExpression,
+        session: &VortexSession,
+    ) -> Option<BoundExpression> {
+        use vortex_session::SessionExt;
+        if session.get_opt::<StatsSession>().is_some() {
+            Self::ensure_rules_registered(session);
+            predicate.falsify(session).ok().flatten()
+        } else {
+            predicate.falsify(&PRUNE_SESSION).ok().flatten()
+        }
+    }
+
+    /// Compiles an optional `satisfy` proof for `predicate` using the default `PRUNE_SESSION`.
     #[must_use]
     pub fn compile_satisfy(predicate: &BoundExpression) -> Option<BoundExpression> {
         predicate.satisfy(&PRUNE_SESSION).ok().flatten()
     }
 
+    /// Compiles an optional `satisfy` proof for `predicate` using caller `session` (with Scan v3
+    /// rules registered once idempotently alongside extension rules), falling back to
+    /// `PRUNE_SESSION` only when `session` lacks `StatsSession`.
+    #[must_use]
+    pub fn compile_satisfy_with_session(
+        predicate: &BoundExpression,
+        session: &VortexSession,
+    ) -> Option<BoundExpression> {
+        use vortex_session::SessionExt;
+        if session.get_opt::<StatsSession>().is_some() {
+            Self::ensure_rules_registered(session);
+            predicate.satisfy(session).ok().flatten()
+        } else {
+            predicate.satisfy(&PRUNE_SESSION).ok().flatten()
+        }
+    }
+
     /// Evaluates a `falsify` or `satisfy` `proof` vector-wise across all zones of `evidence`
-    /// in a single pass (`true` at index `z` => zone `z` is proven).
+    /// in a single pass (`true` at index `z` => zone `z` is proven), using any source-level
+    /// file-wide proof cache when available.
     pub fn eval_proof<'a>(
+        proof: &'a BoundExpression,
+        evidence: &'a dyn EvidenceSource,
+        bounds: &'a ZoneBounds,
+        io: &'a mut IoCx<'_>,
+        ctx: &'a mut ExecutionCtx,
+    ) -> BoxFuture<'a, VortexResult<Mask>> {
+        Box::pin(async move {
+            let nzones = bounds.len();
+            if nzones == 0 {
+                return Ok(Mask::new_false(0));
+            }
+            if let Some(cached) = evidence.try_cached_proof(proof, bounds) {
+                return Ok(cached);
+            }
+            if let Some(fut) = evidence.eval_proof_cached(proof, bounds, io, ctx)
+                && let Some(mask) = fut.await?
+            {
+                return Ok(mask);
+            }
+            Self::eval_proof_uncached(proof, evidence, bounds, io, ctx).await
+        })
+    }
+
+    /// Evaluates a `falsify` or `satisfy` `proof` directly against `evidence` without consulting
+    /// [`EvidenceSource::eval_proof_cached`] (used both as the default path and by sources
+    /// populating a file-wide cache).
+    pub fn eval_proof_uncached<'a>(
         proof: &'a BoundExpression,
         evidence: &'a dyn EvidenceSource,
         bounds: &'a ZoneBounds,
@@ -495,6 +569,9 @@ impl EvidenceEvaluator {
         io: &mut IoCx<'_>,
         ctx: &mut ExecutionCtx,
     ) -> Option<VortexResult<Mask>> {
+        if let Some(cached) = evidence.try_cached_proof(proof, bounds) {
+            return Some(Ok(cached));
+        }
         let waker = Waker::noop();
         let mut task_cx = Context::from_waker(waker);
         let mut fut = Self::eval_proof(proof, evidence, bounds, io, ctx);

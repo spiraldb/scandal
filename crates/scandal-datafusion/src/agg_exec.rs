@@ -26,7 +26,8 @@ use datafusion::physical_plan::statistics::StatisticsArgs;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use scandal::compile::{Blueprint, EvidenceEvaluator};
-use scandal::host::{DynamicValue, SharedIoPump};
+use scandal::host::SharedIoPump;
+use crate::expr::DynamicValue;
 use scandal::io::IoScheduler;
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, FieldId, IoCx, NumericalAggregateOpts, Plan, ZoneMask,

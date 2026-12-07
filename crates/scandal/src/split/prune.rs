@@ -310,7 +310,7 @@ impl IndexedPruneDriver {
 
     fn advance_conjunct(&mut self, mut c_idx: usize, scheduler: &Arc<IoScheduler>) {
         while c_idx < self.blueprint.conjuncts.len() {
-            if let Some(ref proof) = self.blueprint.conjuncts[c_idx].falsify_proof {
+            if let Some(proof) = &self.blueprint.conjuncts[c_idx].falsify_proof {
                 let ev = Arc::clone(&self.evidence);
                 let arg = (proof.clone(), self.bounds.clone());
                 let task = PinnedNodeFuture::new(ev, arg, scheduler, |src, (pf, bnds), io_cx| {

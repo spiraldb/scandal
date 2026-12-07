@@ -2,25 +2,20 @@
 //! translation into open `vortex_expr::Expression`s and `scandal::host::DynamicFilter`.
 
 use std::any::Any;
-use std::cmp::Ordering as CmpOrdering;
+use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use arrow_array::{
-    Array as ArrowArray, ArrayRef as ArrowArrayRef, BooleanArray, Date32Array, Int8Array,
-    Int16Array, Int32Array, Int64Array, RecordBatch, UInt8Array, UInt16Array, UInt32Array,
-    UInt64Array, new_null_array,
-};
+use arrow_array::{Array as ArrowArray, BooleanArray, RecordBatch, new_null_array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
-use bytes::Bytes;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::execution::context::ExecutionProps;
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion::logical_expr::{ColumnarValue, Expr, Operator};
 use datafusion::physical_expr::expressions::{
-    BinaryExpr as PhysicalBinaryExpr, CaseExpr, CastExpr, Column as PhysicalColumn,
-    DynamicFilterPhysicalExpr, InListExpr, IsNullExpr, Literal as PhysicalLiteral, TryCastExpr,
+    BinaryExpr as PhysicalBinaryExpr, CastExpr, Column as PhysicalColumn,
+    DynamicFilterPhysicalExpr, IsNullExpr, Literal as PhysicalLiteral, TryCastExpr,
 };
 use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_expr::{
@@ -30,19 +25,79 @@ use datafusion::physical_expr::{
 use datafusion::physical_expr_common::physical_expr::{
     snapshot_generation, snapshot_physical_expr,
 };
-use rustc_hash::{FxHashMap, FxHashSet};
-use scandal::host::{DynamicFilter, DynamicFilterSyncHook, DynamicRowPredicate, DynamicValue};
+use rustc_hash::FxHashMap;
 use scandal::plan::FieldId;
-use vortex::mask::Mask;
-use vortex_array::dtype::DType;
+
+/// Lightweight comparable scalar used for zone-stat min/max ordering in `agg_exec` and `exec`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum DynamicValue {
+    I64(i64),
+    U64(u64),
+    F64(f64),
+    Utf8(Arc<str>),
+    Bytes(bytes::Bytes),
+}
+
+impl DynamicValue {
+    pub(crate) fn from_scalar(s: &vortex_array::scalar::Scalar) -> Option<Self> {
+        if let Some(p) = s.as_primitive_opt() {
+            if let Some(v) = p.as_::<i64>() {
+                return Some(Self::I64(v));
+            }
+            if let Some(v) = p.as_::<u64>() {
+                return Some(Self::U64(v));
+            }
+            if let Some(v) = p.as_::<f64>() {
+                return (!v.is_nan()).then_some(Self::F64(v));
+            }
+        }
+        if let Some(u) = s.as_utf8_opt() {
+            return u.value().map(|v| Self::Utf8(Arc::from(v.as_str())));
+        }
+        if let Some(b) = s.as_binary_opt() {
+            return b.value().map(|v| Self::Bytes(bytes::Bytes::copy_from_slice(v.as_slice())));
+        }
+        None
+    }
+
+    pub(crate) fn partial_cmp_value(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        self.partial_cmp(other)
+    }
+}
+
+impl PartialOrd for DynamicValue {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        match (self, other) {
+            (Self::I64(a), Self::I64(b)) => a.partial_cmp(b),
+            (Self::U64(a), Self::U64(b)) => a.partial_cmp(b),
+            (Self::F64(a), Self::F64(b)) => a.partial_cmp(b),
+            (Self::Utf8(a), Self::Utf8(b)) => a.partial_cmp(b),
+            (Self::Bytes(a), Self::Bytes(b)) => a.partial_cmp(b),
+            _ => None,
+        }
+    }
+}
+use vortex::expr::dynamic_expression;
+use vortex::functions::between::find_between;
+use vortex::functions::dynamic_expression::{DynamicExpressionSource, input_field_name};
+use vortex_array::arrays::BoolArray;
+use vortex_array::dtype::{DType, Nullability};
 use vortex_array::expr::BoundExpression;
-use vortex_array::{ArrayRef, ExecutionCtx};
-use vortex_arrow::{ArrowExportOptions, ArrowSessionExt, CompactBuffers, ExecuteArrowExt};
-use vortex_buffer::{BitBuffer, BitBufferMut, ByteBuffer};
+use vortex_array::kernel::SupportsFn;
+use vortex_array::validity::Validity;
+use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
+use vortex_arrow::{ArrowSessionExt, ExecuteArrowExt};
+use vortex_buffer::BitBufferMut;
 use vortex_datafusion::convert::{DefaultExpressionConverter, ExpressionConverter};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
-use vortex_expr::{Expression, and_collect};
+use vortex_expr::{
+    Expression, and_collect, get_item, lit, root, transform::replace as replace_expr,
+};
+use scandal::plan::{
+    Arity, ChildName, ExecutionArgs, ScalarFnExprExt, ScalarFnId, ScalarFnVTable,
+};
 use vortex_session::VortexSession;
+use vortex_session::registry::CachedId;
 
 #[inline]
 fn expr_any(expr: &Arc<dyn PhysicalExpr>) -> &dyn Any {
@@ -647,857 +702,37 @@ pub(crate) fn extract_open_time_dynamic_pruning(
     out
 }
 
-/// Builds a lock-free [`DynamicFilterSyncHook`] that synchronizes DataFusion 56's
-/// `DynamicFilterPhysicalExpr` generations into `scandal`'s [`DynamicFilter`] on `poll_next`.
-///
-/// Note: `dynamic_exprs` MUST be the original un-remapped `DynamicFilterPhysicalExpr` handles
-/// shared with `HashJoinExec` / `SortExec` (whose runtime snapshots emit `PhysicalColumn` indices
-/// relative to `projection`), which are mapped through `projection` to table [`FieldId`]s!
-#[must_use]
-pub fn build_dynamic_filter_hook(
-    dynamic_exprs: Vec<Arc<dyn PhysicalExpr>>,
-    projection: Arc<[usize]>,
-    table_schema: SchemaRef,
-) -> DynamicFilterSyncHook {
-    build_dynamic_filter_hook_with_bounds(
-        dynamic_exprs,
-        projection,
-        table_schema,
-        Arc::new(FxHashMap::default()),
-    )
-}
-
-/// Builds a lock-free [`DynamicFilterSyncHook`] with exact per-column non-null `[file_min, file_max]`
-/// bounds so 100%-tautological join bounds (e.g. `l_suppkey >= 1 AND l_suppkey <= 10000`) are elided
-/// without paying an extra runtime `DynamicFilter` pass.
-#[must_use]
-pub fn build_dynamic_filter_hook_with_bounds(
-    dynamic_exprs: Vec<Arc<dyn PhysicalExpr>>,
-    projection: Arc<[usize]>,
-    table_schema: SchemaRef,
-    file_int_bounds: Arc<FxHashMap<FieldId, (i64, i64)>>,
-) -> DynamicFilterSyncHook {
-    let seen_gens: Vec<AtomicU64> = dynamic_exprs.iter().map(|_| AtomicU64::new(0)).collect();
-    let single_proj_cols: Vec<Option<usize>> = dynamic_exprs
-        .iter()
-        .map(|e| {
-            let cols = collect_columns(e);
-            if e.children().len() == 1 && cols.len() == 1 {
-                cols.into_iter().next().map(|c| c.index())
-            } else {
-                None
-            }
-        })
-        .collect();
-    Arc::new(move |runtime_filter: &DynamicFilter| {
-        for (idx, expr) in dynamic_exprs.iter().enumerate() {
-            let cur_gen = snapshot_generation(expr);
-            if cur_gen == 0 {
-                continue;
-            }
-            let prev = seen_gens[idx].load(Ordering::Acquire);
-            if cur_gen <= prev {
-                continue;
-            }
-            if seen_gens[idx]
-                .compare_exchange(prev, cur_gen, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-            {
-                continue;
-            }
-            if let Ok(snapshot) = snapshot_physical_expr(Arc::clone(expr)) {
-                apply_dynamic_snapshot(
-                    &snapshot,
-                    single_proj_cols[idx],
-                    &projection,
-                    table_schema.as_ref(),
-                    &file_int_bounds,
-                    runtime_filter,
-                );
-            }
-        }
-    })
-}
-
-fn apply_dynamic_snapshot(
-    snapshot: &Arc<dyn PhysicalExpr>,
-    single_proj_idx: Option<usize>,
-    projection: &[usize],
-    table_schema: &Schema,
-    file_int_bounds: &FxHashMap<FieldId, (i64, i64)>,
-    runtime_filter: &DynamicFilter,
-) {
-    if let Some(lit) = expr_any(snapshot).downcast_ref::<PhysicalLiteral>() {
-        if matches!(lit.value(), ScalarValue::Boolean(Some(false) | None)) {
-            let _ = runtime_filter.publish_empty(FieldId(0));
-        }
-        return;
-    }
-
-    if let Some(case_expr) = expr_any(snapshot).downcast_ref::<CaseExpr>() {
-        let else_is_false = case_expr
-            .else_expr()
-            .and_then(|e| expr_any(e).downcast_ref::<PhysicalLiteral>())
-            .is_some_and(|l| matches!(l.value(), ScalarValue::Boolean(Some(false) | None)));
-        if else_is_false {
-            publish_unioned_case_bounds(case_expr, projection, table_schema, runtime_filter);
-        }
-        return;
-    }
-
-    let mut all_bound_cols: FxHashSet<FieldId> = FxHashSet::default();
-    let mut int_bounds: FxHashMap<FieldId, (usize, Option<i64>, Option<i64>)> =
-        FxHashMap::default();
-    let mut opaque_conjuncts: Vec<Arc<dyn PhysicalExpr>> = Vec::new();
-    for conjunct in split_physical_conjunction(snapshot) {
-        for phys_col in collect_columns(conjunct) {
-            if let Some(&tbl_idx) = projection.get(phys_col.index()) {
-                all_bound_cols.insert(FieldId(tbl_idx));
-            }
-        }
-        if !apply_dynamic_conjunct(
-            conjunct,
-            projection,
-            table_schema,
-            file_int_bounds,
-            runtime_filter,
-            &mut all_bound_cols,
-            &mut int_bounds,
-        ) {
-            opaque_conjuncts.push(Arc::clone(conjunct));
-        }
-    }
-
-    for conj in &opaque_conjuncts {
-        try_extract_opaque_lookup_filter(
-            conj,
-            single_proj_idx,
-            projection,
-            table_schema,
-            &all_bound_cols,
-            &int_bounds,
-            file_int_bounds,
-            runtime_filter,
-        );
-    }
-}
-
-fn apply_dynamic_conjunct(
-    conjunct: &Arc<dyn PhysicalExpr>,
-    projection: &[usize],
-    table_schema: &Schema,
-    file_int_bounds: &FxHashMap<FieldId, (i64, i64)>,
-    runtime_filter: &DynamicFilter,
-    all_bound_cols: &mut FxHashSet<FieldId>,
-    int_bounds: &mut FxHashMap<FieldId, (usize, Option<i64>, Option<i64>)>,
-) -> bool {
-    let any = expr_any(conjunct);
-    if let Some(lit) = any.downcast_ref::<PhysicalLiteral>() {
-        if matches!(lit.value(), ScalarValue::Boolean(Some(false) | None)) {
-            let _ = runtime_filter.publish_empty(FieldId(0));
-        }
-        return true;
-    }
-    if let Some(bin) = any.downcast_ref::<PhysicalBinaryExpr>() {
-        // DataFusion 56 TopK `nulls_first: true` emits `(col IS NULL) OR (col > threshold)`
-        // (and multi-column TopK emits `primary_cmp OR (col = threshold AND ...)`).
-        // When `col` is non-nullable in `table_schema`, `col IS NULL` is statically FALSE!
-        if *bin.op() == Operator::Or {
-            if let Some(unwrapped) = unwrap_non_nullable_is_null_or(bin, projection, table_schema) {
-                return apply_dynamic_conjunct(
-                    &unwrapped,
-                    projection,
-                    table_schema,
-                    file_int_bounds,
-                    runtime_filter,
-                    all_bound_cols,
-                    int_bounds,
-                );
-            }
-            if let Some((col, proj_idx, relaxed_op, sv)) =
-                extract_topk_lex_prefix_bound(bin, projection, table_schema)
-            {
-                all_bound_cols.insert(col);
-                record_int_bound(col, proj_idx, relaxed_op, &sv, int_bounds);
-                if !is_tautological_int_bound(col, relaxed_op, &sv, file_int_bounds) {
-                    apply_dynamic_bound(col, relaxed_op, &sv, runtime_filter);
-                }
-                return true;
-            }
-        }
-        if let (Some((col, _)), Some(sv)) = (
-            extract_physical_col(bin.left(), projection, table_schema),
-            extract_physical_lit(bin.right()),
-        ) {
-            all_bound_cols.insert(col);
-            if let Some(proj_idx) = extract_physical_proj_idx(bin.left()) {
-                record_int_bound(col, proj_idx, *bin.op(), sv, int_bounds);
-            }
-            if !is_tautological_int_bound(col, *bin.op(), sv, file_int_bounds) {
-                apply_dynamic_bound(col, *bin.op(), sv, runtime_filter);
-            }
-            return true;
-        }
-        if let (Some(sv), Some((col, _))) = (
-            extract_physical_lit(bin.left()),
-            extract_physical_col(bin.right(), projection, table_schema),
-        ) && let Some(flipped) = flip_operator(*bin.op())
-        {
-            all_bound_cols.insert(col);
-            if let Some(proj_idx) = extract_physical_proj_idx(bin.right()) {
-                record_int_bound(col, proj_idx, flipped, sv, int_bounds);
-            }
-            if !is_tautological_int_bound(col, flipped, sv, file_int_bounds) {
-                apply_dynamic_bound(col, flipped, sv, runtime_filter);
-            }
-            return true;
-        }
-        return false;
-    }
-    if let Some(in_list) = any.downcast_ref::<InListExpr>()
-        && !in_list.negated()
-    {
-        let Some((col, _)) = extract_physical_col(in_list.expr(), projection, table_schema) else {
-            return true;
-        };
-        all_bound_cols.insert(col);
-        if in_list.is_empty() {
-            let _ = runtime_filter.publish_empty(col);
-            return true;
-        }
-        let mut values = Vec::with_capacity(in_list.list().len());
-        for item in in_list.list() {
-            let Some(sv) = extract_physical_lit(item) else {
-                return true;
-            };
-            if sv.is_null() {
-                continue;
-            }
-            let Some(dv) = df_scalar_to_dynamic_value(sv) else {
-                return true;
-            };
-            values.push(dv);
-        }
-        if values.is_empty() {
-            let _ = runtime_filter.publish_empty(col);
-        } else if values.len() <= 256 {
-            let _ = runtime_filter.publish_in_set(col, values);
-        } else {
-            let min_bits = values.len().saturating_mul(10).max(256);
-            let _ = runtime_filter.publish_bloom(col, min_bits, values);
-        }
-        return true;
-    }
-    false
-}
-
-fn extract_physical_proj_idx(expr: &Arc<dyn PhysicalExpr>) -> Option<usize> {
-    let any = expr_any(expr);
-    if let Some(col) = any.downcast_ref::<PhysicalColumn>() {
-        return Some(col.index());
-    }
-    if let Some(cast) = any.downcast_ref::<CastExpr>() {
-        return extract_physical_proj_idx(cast.expr());
-    }
-    if let Some(cast) = any.downcast_ref::<TryCastExpr>() {
-        return extract_physical_proj_idx(cast.expr());
-    }
-    None
-}
-
-fn scalar_to_i64(sv: &ScalarValue) -> Option<i64> {
-    match sv {
-        ScalarValue::Int8(Some(v)) => Some(i64::from(*v)),
-        ScalarValue::Int16(Some(v)) => Some(i64::from(*v)),
-        ScalarValue::Int32(Some(v)) | ScalarValue::Date32(Some(v)) => Some(i64::from(*v)),
-        ScalarValue::Int64(Some(v)) | ScalarValue::Date64(Some(v)) => Some(*v),
-        ScalarValue::UInt8(Some(v)) => Some(i64::from(*v)),
-        ScalarValue::UInt16(Some(v)) => Some(i64::from(*v)),
-        ScalarValue::UInt32(Some(v)) => Some(i64::from(*v)),
-        ScalarValue::UInt64(Some(v)) => i64::try_from(*v).ok(),
-        _ => None,
-    }
-}
-
 fn is_tautological_int_bound(
     col: FieldId,
-    op: Operator,
+    op: datafusion::logical_expr::Operator,
     sv: &ScalarValue,
     file_int_bounds: &FxHashMap<FieldId, (i64, i64)>,
 ) -> bool {
-    let Some(&(file_lo, file_hi)) = file_int_bounds.get(&col) else {
+    let Some(&(file_min, file_max)) = file_int_bounds.get(&col) else {
         return false;
     };
-    let Some(val) = scalar_to_i64(sv) else {
-        return false;
+    let val = match sv {
+        ScalarValue::Int8(Some(v)) => i64::from(*v),
+        ScalarValue::Int16(Some(v)) => i64::from(*v),
+        ScalarValue::Int32(Some(v)) => i64::from(*v),
+        ScalarValue::Int64(Some(v)) | ScalarValue::Date64(Some(v)) => *v,
+        ScalarValue::Date32(Some(v)) => i64::from(*v),
+        _ => return false,
     };
+    use datafusion::logical_expr::Operator;
     match op {
-        Operator::GtEq => val <= file_lo,
-        Operator::Gt => val < file_lo,
-        Operator::LtEq => val >= file_hi,
-        Operator::Lt => val > file_hi,
+        Operator::GtEq => val <= file_min,
+        Operator::Gt => val < file_min,
+        Operator::LtEq => val >= file_max,
+        Operator::Lt => val > file_max,
         _ => false,
     }
 }
 
-fn record_int_bound(
-    col: FieldId,
-    proj_idx: usize,
-    op: Operator,
-    sv: &ScalarValue,
-    int_bounds: &mut FxHashMap<FieldId, (usize, Option<i64>, Option<i64>)>,
-) {
-    let Some(val) = scalar_to_i64(sv) else {
-        return;
-    };
-    let entry = int_bounds.entry(col).or_insert((proj_idx, None, None));
-    entry.0 = proj_idx;
-    match op {
-        Operator::Eq => {
-            entry.1 = Some(entry.1.map_or(val, |lo| lo.max(val)));
-            entry.2 = Some(entry.2.map_or(val, |hi| hi.min(val)));
-        }
-        Operator::GtEq => {
-            entry.1 = Some(entry.1.map_or(val, |lo| lo.max(val)));
-        }
-        Operator::Gt => {
-            let next = val.saturating_add(1);
-            entry.1 = Some(entry.1.map_or(next, |lo| lo.max(next)));
-        }
-        Operator::LtEq => {
-            entry.2 = Some(entry.2.map_or(val, |hi| hi.min(val)));
-        }
-        Operator::Lt => {
-            let prev = val.saturating_sub(1);
-            entry.2 = Some(entry.2.map_or(prev, |hi| hi.min(prev)));
-        }
-        _ => {}
-    }
-}
-
-/// Evaluates an opaque single-column DataFusion runtime filter conjunct (e.g. `HashJoinExec`'s
-/// `HashTableLookupExpr`, whose `children()` is empty so `collect_columns` returns `{}`) **once**
-/// over a bounded integer key domain `[lo..=hi]` (`<= 256,000` keys) when the snapshot generation
-/// advances, publishing an L1-resident Bloom filter / `InSet` into `scandal`'s `DynamicFilter`!
-#[expect(clippy::too_many_arguments)]
-fn try_extract_opaque_lookup_filter(
-    conj: &Arc<dyn PhysicalExpr>,
-    single_proj_idx: Option<usize>,
-    projection: &[usize],
-    table_schema: &Schema,
-    all_bound_cols: &FxHashSet<FieldId>,
-    int_bounds: &FxHashMap<FieldId, (usize, Option<i64>, Option<i64>)>,
-    file_int_bounds: &FxHashMap<FieldId, (i64, i64)>,
-    runtime_filter: &DynamicFilter,
-) {
-    let cols = collect_columns(conj);
-    let resolved_col: Option<(FieldId, usize)> = if cols.len() == 1 {
-        cols.into_iter().next().and_then(|phys_col| {
-            let proj_idx = phys_col.index();
-            if let Some(expected_idx) = single_proj_idx
-                && expected_idx != proj_idx
-            {
-                return None;
-            }
-            let &table_idx = projection.get(proj_idx)?;
-            Some((FieldId(table_idx), proj_idx))
-        })
-    } else if cols.is_empty()
-        && let Some(expected_proj_idx) = single_proj_idx
-        && all_bound_cols.len() <= 1
-        && format!("{conj}") == "hash_lookup"
-    {
-        projection.get(expected_proj_idx).and_then(|&table_idx| {
-            let col = FieldId(table_idx);
-            if !all_bound_cols.is_empty() && !all_bound_cols.contains(&col) {
-                return None;
-            }
-            Some((col, expected_proj_idx))
-        })
-    } else {
-        None
-    };
-
-    let Some((col, proj_idx)) = resolved_col else {
-        return;
-    };
-    if proj_idx >= projection.len() {
-        return;
-    }
-    let Some(field) = table_schema.fields().get(col.0) else {
-        return;
-    };
-
-    // Fast path for bounded small-span integer keys: pre-probe `[lo..=hi]` once into an L1
-    // `InSet` (`<= 256` keys) or split-block `DynamicBloom` (`< 50%` density) so worker scan
-    // loops evaluate pure primitive slices without per-morsel Arrow conversion.
-    // Whenever `span >= 256_000`, `file_span > 500_000`, density `>= 50%`, bounds are absent,
-    // or the key type is non-integer (`Utf8`, `Decimal128`, etc.), attach `conj` directly via
-    // `publish_opaque_row_predicate` (`O(N)` per surviving morsel, zero domain enumeration!).
-    if let Some(&(_, Some(lo), Some(hi))) = int_bounds.get(&col) {
-        if lo > hi {
-            return;
-        }
-        let is_small_probe_int = matches!(
-            field.data_type(),
-            DataType::Int8
-                | DataType::Int16
-                | DataType::Int32
-                | DataType::Date32
-                | DataType::Int64
-                | DataType::UInt8
-                | DataType::UInt16
-                | DataType::UInt32
-                | DataType::UInt64
-        );
-        let skip_for_large_file = file_int_bounds
-            .get(&col)
-            .and_then(|&(file_lo, file_hi)| {
-                let file_span = usize::try_from(file_hi.checked_sub(file_lo)?).ok()?;
-                let span = usize::try_from(hi.checked_sub(lo)?).ok()?;
-                Some(file_span > 500_000 && span.saturating_mul(4) <= file_span)
-            })
-            .unwrap_or(false);
-        if is_small_probe_int
-            && !skip_for_large_file
-            && let Some(span) = hi.checked_sub(lo).and_then(|d| usize::try_from(d).ok())
-            && span < 256_000
-            && try_preprobe_small_int_domain(
-                conj,
-                col,
-                proj_idx,
-                lo,
-                span + 1,
-                field.data_type(),
-                projection,
-                table_schema,
-                runtime_filter,
-            )
-        {
-            return;
-        }
-    }
-
-    publish_opaque_row_predicate(
-        conj,
-        col,
-        proj_idx,
-        projection,
-        table_schema,
-        runtime_filter,
-    );
-}
-
-#[expect(clippy::too_many_arguments)]
-fn try_preprobe_small_int_domain(
-    conj: &Arc<dyn PhysicalExpr>,
-    col: FieldId,
-    proj_idx: usize,
-    lo: i64,
-    domain_len: usize,
-    dt: &DataType,
-    projection: &[usize],
-    table_schema: &Schema,
-    runtime_filter: &DynamicFilter,
-) -> bool {
-    let is_unsigned = matches!(
-        dt,
-        DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64
-    );
-    const PROBE_CHUNK: usize = 8192;
-    let base_chunk = domain_len.min(PROBE_CHUNK);
-    let mut proj_fields = Vec::with_capacity(projection.len());
-    let mut template_null_cols: Vec<ArrowArrayRef> = Vec::with_capacity(projection.len());
-    for (slot, &tbl_idx) in projection.iter().enumerate() {
-        let Some(f) = table_schema.fields().get(tbl_idx) else {
-            return false;
-        };
-        if slot == proj_idx {
-            proj_fields.push(Arc::clone(f));
-        } else {
-            proj_fields.push(Arc::new(f.as_ref().clone().with_nullable(true)));
-        }
-        template_null_cols.push(new_null_array(f.data_type(), base_chunk));
-    }
-    let probe_schema = Arc::new(Schema::new(proj_fields));
-
-    let mut values: Vec<DynamicValue> = Vec::new();
-    let mut offset = 0_usize;
-    while offset < domain_len {
-        let chunk_len = (domain_len - offset).min(PROBE_CHUNK);
-        let chunk_lo = lo + i64::try_from(offset).unwrap_or(0);
-        let chunk_hi = chunk_lo + i64::try_from(chunk_len - 1).unwrap_or(0);
-
-        let Some(key_arr) = build_domain_chunk_array(dt, chunk_lo, chunk_hi) else {
-            return false;
-        };
-        let mut batch_cols = Vec::with_capacity(projection.len());
-        for (slot, null_col) in template_null_cols.iter().enumerate() {
-            if slot == proj_idx {
-                batch_cols.push(Arc::clone(&key_arr));
-            } else if chunk_len == null_col.len() {
-                batch_cols.push(Arc::clone(null_col));
-            } else {
-                batch_cols.push(null_col.slice(0, chunk_len));
-            }
-        }
-        let Ok(probe_batch) = RecordBatch::try_new(Arc::clone(&probe_schema), batch_cols) else {
-            return false;
-        };
-        match conj.evaluate(&probe_batch) {
-            Ok(ColumnarValue::Array(res_arr)) => {
-                let Some(bool_arr) = res_arr.as_any().downcast_ref::<BooleanArray>() else {
-                    return false;
-                };
-                if bool_arr.len() != chunk_len {
-                    return false;
-                }
-                if bool_arr.true_count() > 0 {
-                    if bool_arr.null_count() == 0 {
-                        for i in bool_arr.values().set_indices() {
-                            let v_i64 = chunk_lo + i64::try_from(i).unwrap_or(0);
-                            if is_unsigned {
-                                if let Ok(u) = u64::try_from(v_i64) {
-                                    values.push(DynamicValue::U64(u));
-                                }
-                            } else {
-                                values.push(DynamicValue::I64(v_i64));
-                            }
-                        }
-                    } else {
-                        for i in 0..chunk_len {
-                            if bool_arr.is_valid(i) && bool_arr.value(i) {
-                                let v_i64 = chunk_lo + i64::try_from(i).unwrap_or(0);
-                                if is_unsigned {
-                                    if let Ok(u) = u64::try_from(v_i64) {
-                                        values.push(DynamicValue::U64(u));
-                                    }
-                                } else {
-                                    values.push(DynamicValue::I64(v_i64));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            Ok(ColumnarValue::Scalar(ScalarValue::Boolean(Some(true)))) => {
-                for i in 0..chunk_len {
-                    let v_i64 = chunk_lo + i64::try_from(i).unwrap_or(0);
-                    if is_unsigned {
-                        if let Ok(u) = u64::try_from(v_i64) {
-                            values.push(DynamicValue::U64(u));
-                        }
-                    } else {
-                        values.push(DynamicValue::I64(v_i64));
-                    }
-                }
-            }
-            Ok(ColumnarValue::Scalar(ScalarValue::Boolean(Some(false) | None))) => {}
-            _ => return false,
-        }
-        offset += chunk_len;
-    }
-
-    if values.is_empty() {
-        let _ = runtime_filter.publish_empty(col);
-        return true;
-    }
-    if values.len().saturating_mul(2) >= domain_len {
-        // `>= 50%` of `[lo..=hi]` matched: probing `HashTableLookupExpr` at scan time costs more
-        // than letting upstream `HashJoinExec` probe once.
-        return true;
-    }
-    if values.len() <= 256 {
-        let _ = runtime_filter.publish_in_set(col, values);
-    } else {
-        let min_bits = values.len().saturating_mul(16).max(256);
-        let _ = runtime_filter.publish_bloom(col, min_bits, values);
-    }
-    true
-}
-
-fn publish_opaque_row_predicate(
-    conj: &Arc<dyn PhysicalExpr>,
-    col: FieldId,
-    proj_idx: usize,
-    projection: &[usize],
-    table_schema: &Schema,
-    runtime_filter: &DynamicFilter,
-) {
-    const TEMPLATE_LEN: usize = 8192;
-    let mut proj_fields = Vec::with_capacity(projection.len());
-    let mut template_null_cols: Vec<ArrowArrayRef> = Vec::with_capacity(projection.len());
-    for &tbl_idx in projection {
-        let Some(f) = table_schema.fields().get(tbl_idx) else {
-            return;
-        };
-        proj_fields.push(Arc::new(f.as_ref().clone().with_nullable(true)));
-        template_null_cols.push(new_null_array(f.data_type(), TEMPLATE_LEN));
-    }
-    let probe_schema: SchemaRef = Arc::new(Schema::new(proj_fields));
-    let template_null_cols: Arc<[ArrowArrayRef]> = Arc::from(template_null_cols);
-    let expr = Arc::clone(conj);
-    let source_id = Arc::as_ptr(&expr) as *const () as usize;
-
-    let row_pred = DynamicRowPredicate::with_source_id(
-        source_id,
-        move |arr: &ArrayRef, len: usize, ctx: &mut ExecutionCtx| -> VortexResult<Mask> {
-            if len == 0 {
-                return Ok(Mask::new_false(0));
-            }
-            let export_opts = ArrowExportOptions::default().with(CompactBuffers(false));
-            let arrow_col = arr.clone().execute_arrow_with_options(
-                Some(probe_schema.field(proj_idx)),
-                &export_opts,
-                ctx,
-            )?;
-            let mut batch_cols = Vec::with_capacity(template_null_cols.len());
-            for (slot, null_col) in template_null_cols.iter().enumerate() {
-                if slot == proj_idx {
-                    batch_cols.push(Arc::clone(&arrow_col));
-                } else if len == null_col.len() {
-                    batch_cols.push(Arc::clone(null_col));
-                } else if len < null_col.len() {
-                    batch_cols.push(null_col.slice(0, len));
-                } else {
-                    batch_cols.push(new_null_array(null_col.data_type(), len));
-                }
-            }
-            let probe_batch = RecordBatch::try_new(Arc::clone(&probe_schema), batch_cols)
-                .map_err(|e| vortex_err!("DynamicRowPredicate RecordBatch build failed: {e}"))?;
-            let eval_res = expr
-                .evaluate(&probe_batch)
-                .map_err(|e| vortex_err!("DynamicRowPredicate evaluate failed: {e}"))?;
-            match eval_res {
-                ColumnarValue::Array(res_arr) => {
-                    let Some(bool_arr) = res_arr.as_any().downcast_ref::<BooleanArray>() else {
-                        return Ok(Mask::new_true(len));
-                    };
-                    Ok(arrow_boolean_array_to_mask(bool_arr, len))
-                }
-                ColumnarValue::Scalar(ScalarValue::Boolean(Some(true))) => Ok(Mask::new_true(len)),
-                ColumnarValue::Scalar(ScalarValue::Boolean(Some(false) | None)) => {
-                    Ok(Mask::new_false(len))
-                }
-                _ => Ok(Mask::new_true(len)),
-            }
-        },
-    );
-    let _ = runtime_filter.publish_row_predicate(col, row_pred);
-}
-
-fn arrow_boolean_array_to_mask(bool_arr: &BooleanArray, len: usize) -> Mask {
-    let n = len.min(bool_arr.len());
-    if n == 0 || bool_arr.true_count() == 0 {
-        return Mask::new_false(len);
-    }
-    let combined = match bool_arr.nulls() {
-        Some(nulls) => bool_arr.values() & nulls.inner(),
-        None => bool_arr.values().clone(),
-    };
-    if combined.offset() == 0 && n == len {
-        let byte_len = len.div_ceil(8);
-        return Mask::from_buffer(BitBuffer::new(
-            ByteBuffer::copy_from(&combined.values()[..byte_len]),
-            len,
-        ));
-    }
-    let mut bits = BitBufferMut::with_capacity(len);
-    for i in 0..n {
-        bits.append(combined.value(i));
-    }
-    for _ in n..len {
-        bits.append(false);
-    }
-    Mask::from_buffer(bits.freeze())
-}
-
-fn build_domain_chunk_array(dt: &DataType, lo: i64, hi: i64) -> Option<ArrowArrayRef> {
-    match dt {
-        DataType::Int8 => {
-            let (lo8, hi8) = (i8::try_from(lo).ok()?, i8::try_from(hi).ok()?);
-            Some(Arc::new(Int8Array::from_iter_values(lo8..=hi8)))
-        }
-        DataType::Int16 => {
-            let (lo16, hi16) = (i16::try_from(lo).ok()?, i16::try_from(hi).ok()?);
-            Some(Arc::new(Int16Array::from_iter_values(lo16..=hi16)))
-        }
-        DataType::Int32 => {
-            let (lo32, hi32) = (i32::try_from(lo).ok()?, i32::try_from(hi).ok()?);
-            Some(Arc::new(Int32Array::from_iter_values(lo32..=hi32)))
-        }
-        DataType::Date32 => {
-            let (lo32, hi32) = (i32::try_from(lo).ok()?, i32::try_from(hi).ok()?);
-            Some(Arc::new(Date32Array::from_iter_values(lo32..=hi32)))
-        }
-        DataType::Int64 => Some(Arc::new(Int64Array::from_iter_values(lo..=hi))),
-        DataType::UInt8 => {
-            let (lo8, hi8) = (u8::try_from(lo).ok()?, u8::try_from(hi).ok()?);
-            Some(Arc::new(UInt8Array::from_iter_values(lo8..=hi8)))
-        }
-        DataType::UInt16 => {
-            let (lo16, hi16) = (u16::try_from(lo).ok()?, u16::try_from(hi).ok()?);
-            Some(Arc::new(UInt16Array::from_iter_values(lo16..=hi16)))
-        }
-        DataType::UInt32 => {
-            let (lo32, hi32) = (u32::try_from(lo).ok()?, u32::try_from(hi).ok()?);
-            Some(Arc::new(UInt32Array::from_iter_values(lo32..=hi32)))
-        }
-        DataType::UInt64 => {
-            let (lo64, hi64) = (u64::try_from(lo).ok()?, u64::try_from(hi).ok()?);
-            Some(Arc::new(UInt64Array::from_iter_values(lo64..=hi64)))
-        }
-        _ => None,
-    }
-}
-
-fn publish_unioned_case_bounds(
-    case_expr: &CaseExpr,
-    projection: &[usize],
-    table_schema: &Schema,
-    runtime_filter: &DynamicFilter,
-) {
-    let mut non_false_branches = 0usize;
-    let mut branch_bounds: FxHashMap<FieldId, (Option<DynamicValue>, Option<DynamicValue>, usize)> =
-        FxHashMap::default();
-
-    for (_, then_expr) in case_expr.when_then_expr() {
-        if expr_any(then_expr)
-            .downcast_ref::<PhysicalLiteral>()
-            .is_some_and(|l| matches!(l.value(), ScalarValue::Boolean(Some(false) | None)))
-        {
-            continue;
-        }
-        non_false_branches += 1;
-        let mut local: FxHashMap<FieldId, (Option<DynamicValue>, Option<DynamicValue>)> =
-            FxHashMap::default();
-        for conjunct in split_physical_conjunction(then_expr) {
-            let Some(bin) = expr_any(conjunct).downcast_ref::<PhysicalBinaryExpr>() else {
-                continue;
-            };
-            let resolved = if let (Some((col, _)), Some(sv)) = (
-                extract_physical_col(bin.left(), projection, table_schema),
-                extract_physical_lit(bin.right()),
-            ) {
-                Some((col, *bin.op(), sv))
-            } else if let (Some(sv), Some((col, _))) = (
-                extract_physical_lit(bin.left()),
-                extract_physical_col(bin.right(), projection, table_schema),
-            ) && let Some(flipped) = flip_operator(*bin.op())
-            {
-                Some((col, flipped, sv))
-            } else {
-                None
-            };
-            if let Some((col, op, sv)) = resolved
-                && let Some(dv) = df_scalar_to_dynamic_value(sv)
-            {
-                let entry = local.entry(col).or_insert((None, None));
-                match op {
-                    Operator::GtEq | Operator::Gt | Operator::Eq => entry.0 = Some(dv.clone()),
-                    _ => {}
-                }
-                match op {
-                    Operator::LtEq | Operator::Lt | Operator::Eq => entry.1 = Some(dv),
-                    _ => {}
-                }
-            }
-        }
-        for (col, (lo_opt, hi_opt)) in local {
-            let acc = branch_bounds.entry(col).or_insert((None, None, 0));
-            if let (Some(lo), Some(hi)) = (lo_opt, hi_opt) {
-                acc.0 = Some(match acc.0.take() {
-                    Some(cur)
-                        if lo
-                            .partial_cmp_value(&cur)
-                            .is_none_or(|o| o != CmpOrdering::Less) =>
-                    {
-                        cur
-                    }
-                    _ => lo,
-                });
-                acc.1 = Some(match acc.1.take() {
-                    Some(cur)
-                        if hi
-                            .partial_cmp_value(&cur)
-                            .is_none_or(|o| o != CmpOrdering::Greater) =>
-                    {
-                        cur
-                    }
-                    _ => hi,
-                });
-                acc.2 += 1;
-            }
-        }
-    }
-
-    if non_false_branches == 0 {
-        let _ = runtime_filter.publish_empty(FieldId(0));
-        return;
-    }
-
-    for (col, (lo_opt, hi_opt, count)) in branch_bounds {
-        if count == non_false_branches
-            && let (Some(lo), Some(hi)) = (lo_opt, hi_opt)
-        {
-            let _ = runtime_filter.publish_bounds(col, lo, hi);
-        }
-    }
-}
-
-fn apply_dynamic_bound(
-    col: FieldId,
-    op: Operator,
-    sv: &ScalarValue,
-    runtime_filter: &DynamicFilter,
-) {
-    if sv.is_null() {
-        let _ = runtime_filter.publish_empty(col);
-        return;
-    }
-    let Some(dv) = df_scalar_to_dynamic_value(sv) else {
-        return;
-    };
-    match op {
-        Operator::Eq => {
-            let _ = runtime_filter.publish_bounds(col, dv.clone(), dv);
-        }
-        Operator::GtEq | Operator::Gt => {
-            let _ = runtime_filter.publish_min(col, dv);
-        }
-        Operator::LtEq | Operator::Lt => {
-            let _ = runtime_filter.publish_max(col, dv);
-        }
-        _ => {}
-    }
-}
-
-fn df_scalar_to_dynamic_value(sv: &ScalarValue) -> Option<DynamicValue> {
-    match sv {
-        ScalarValue::Int8(Some(v)) => Some(DynamicValue::I64(i64::from(*v))),
-        ScalarValue::Int16(Some(v)) => Some(DynamicValue::I64(i64::from(*v))),
-        ScalarValue::Int32(Some(v)) | ScalarValue::Date32(Some(v)) => {
-            Some(DynamicValue::I64(i64::from(*v)))
-        }
-        ScalarValue::Int64(Some(v)) | ScalarValue::Date64(Some(v)) => Some(DynamicValue::I64(*v)),
-        ScalarValue::UInt8(Some(v)) => Some(DynamicValue::U64(u64::from(*v))),
-        ScalarValue::UInt16(Some(v)) => Some(DynamicValue::U64(u64::from(*v))),
-        ScalarValue::UInt32(Some(v)) => Some(DynamicValue::U64(u64::from(*v))),
-        ScalarValue::UInt64(Some(v)) => Some(DynamicValue::U64(*v)),
-        ScalarValue::Float32(Some(v)) if !v.is_nan() => Some(DynamicValue::F64(f64::from(*v))),
-        ScalarValue::Float64(Some(v)) if !v.is_nan() => Some(DynamicValue::F64(*v)),
-        ScalarValue::Utf8(Some(s))
-        | ScalarValue::LargeUtf8(Some(s))
-        | ScalarValue::Utf8View(Some(s)) => Some(DynamicValue::Utf8(Arc::from(s.as_str()))),
-        ScalarValue::Binary(Some(b))
-        | ScalarValue::LargeBinary(Some(b))
-        | ScalarValue::BinaryView(Some(b))
-        | ScalarValue::FixedSizeBinary(_, Some(b)) => {
-            Some(DynamicValue::Bytes(Bytes::copy_from_slice(b)))
-        }
-        ScalarValue::Dictionary(_, inner) => df_scalar_to_dynamic_value(inner),
-        _ => None,
-    }
+fn extract_physical_proj_idx(expr: &Arc<dyn PhysicalExpr>) -> Option<usize> {
+    expr_any(expr)
+        .downcast_ref::<PhysicalColumn>()
+        .map(PhysicalColumn::index)
 }
 
 fn extract_physical_col<'a>(
@@ -1638,6 +873,320 @@ fn extract_topk_lex_prefix_bound(
         })
     });
     has_matching_eq.then_some((col, proj_idx, relaxed_op, sv))
+}
+
+#[derive(Clone)]
+struct OpaquePhysicalFilterOpts {
+    expr: Arc<dyn PhysicalExpr>,
+    projected_schema: SchemaRef,
+    /// Projected column index for each input child passed to this scalar function.
+    input_proj_indices: Arc<[usize]>,
+}
+
+impl fmt::Debug for OpaquePhysicalFilterOpts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpaquePhysicalFilterOpts")
+            .field("expr", &format_args!("{}", self.expr))
+            .field("input_proj_indices", &self.input_proj_indices)
+            .finish()
+    }
+}
+
+impl fmt::Display for OpaquePhysicalFilterOpts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.expr, f)
+    }
+}
+
+impl PartialEq for OpaquePhysicalFilterOpts {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.expr, &other.expr) && self.input_proj_indices == other.input_proj_indices
+    }
+}
+
+impl Eq for OpaquePhysicalFilterOpts {}
+
+impl Hash for OpaquePhysicalFilterOpts {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (Arc::as_ptr(&self.expr) as *const () as usize).hash(state);
+        self.input_proj_indices.hash(state);
+    }
+}
+
+#[derive(Clone, Debug)]
+struct DataFusionOpaqueFilterFn;
+
+impl ScalarFnVTable for DataFusionOpaqueFilterFn {
+    type Options = OpaquePhysicalFilterOpts;
+
+    fn id(&self) -> ScalarFnId {
+        static ID: CachedId = CachedId::new("scandal.df.opaque_physical_filter");
+        *ID
+    }
+
+    fn serialize(&self, _options: &Self::Options) -> VortexResult<Option<Vec<u8>>> {
+        Ok(None)
+    }
+
+    fn deserialize(
+        &self,
+        _metadata: &[u8],
+        _session: &VortexSession,
+    ) -> VortexResult<Self::Options> {
+        vortex_bail!("DataFusionOpaqueFilterFn is an in-memory host function")
+    }
+
+    fn arity(&self, options: &Self::Options) -> Arity {
+        Arity::Exact(options.input_proj_indices.len())
+    }
+
+    fn child_name(&self, _options: &Self::Options, child_idx: usize) -> ChildName {
+        ChildName::from(Arc::<str>::from(format!("col_{child_idx}")))
+    }
+
+    fn return_dtype(&self, _options: &Self::Options, _arg_dtypes: &[DType]) -> VortexResult<DType> {
+        Ok(DType::Bool(Nullability::Nullable))
+    }
+
+    fn supports(
+        &self,
+        _supports: SupportsFn<'_>,
+        options: &Self::Options,
+        args: &[DType],
+    ) -> bool {
+        args.len() == options.input_proj_indices.len()
+    }
+
+    fn execute(
+        &self,
+        options: &Self::Options,
+        args: &dyn ExecutionArgs,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        let len = args.row_count();
+        let nullable_fields: Vec<Arc<Field>> = options
+            .projected_schema
+            .fields()
+            .iter()
+            .map(|f| Arc::new(f.as_ref().clone().with_nullable(true)))
+            .collect();
+        let eval_schema = Arc::new(Schema::new(nullable_fields));
+        let mut columns: Vec<arrow_array::ArrayRef> = eval_schema
+            .fields()
+            .iter()
+            .map(|f| new_null_array(f.data_type(), len))
+            .collect();
+        for (arg_idx, &proj_idx) in options.input_proj_indices.iter().enumerate() {
+            let vx_arr = args.get(arg_idx)?;
+            let target_field = eval_schema.field(proj_idx);
+            let arrow_arr = vx_arr.execute_arrow(Some(target_field), ctx)?;
+            if let Some(slot) = columns.get_mut(proj_idx) {
+                *slot = arrow_arr;
+            }
+        }
+        let batch = RecordBatch::try_new_with_options(
+            eval_schema,
+            columns,
+            &arrow_array::RecordBatchOptions::new().with_row_count(Some(len)),
+        )
+        .map_err(|e| vortex_err!("opaque filter RecordBatch build failed: {e}"))?;
+        let val = options
+            .expr
+            .evaluate(&batch)
+            .map_err(|e| vortex_err!("opaque filter eval failed: {e}"))?;
+        let bool_arr = match val {
+            ColumnarValue::Array(a) => a,
+            ColumnarValue::Scalar(s) => s
+                .to_array_of_size(len)
+                .map_err(|e| vortex_err!("opaque filter scalar expand failed: {e}"))?,
+        };
+        let b = bool_arr
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .ok_or_else(|| vortex_err!("opaque filter returned non-boolean array"))?;
+        let mut vals = BitBufferMut::with_capacity(len);
+        let mut valids = BitBufferMut::with_capacity(len);
+        let mut any_null = false;
+        for i in 0..len {
+            if b.is_null(i) {
+                any_null = true;
+                vals.append(false);
+                valids.append(false);
+            } else {
+                vals.append(b.value(i));
+                valids.append(true);
+            }
+        }
+        let validity = if any_null {
+            Validity::from(valids.freeze())
+        } else {
+            Validity::AllValid
+        };
+        Ok(BoolArray::new(vals.freeze(), validity).into_array())
+    }
+}
+
+struct ScandalDynamicFilterSource {
+    expression: Arc<dyn PhysicalExpr>,
+    projection: Arc<[usize]>,
+    table_schema: SchemaRef,
+    projected_schema: SchemaRef,
+    /// Table [`FieldId`]s passed as inputs (`input_0`, `input_1`, ...).
+    cols: Arc<[FieldId]>,
+    /// Projected schema index corresponding to each entry in `cols`.
+    input_proj_indices: Arc<[usize]>,
+    session: VortexSession,
+}
+
+impl fmt::Debug for ScandalDynamicFilterSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.expression, f)
+    }
+}
+
+impl fmt::Display for ScandalDynamicFilterSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.expression, f)
+    }
+}
+
+impl DynamicExpressionSource for ScandalDynamicFilterSource {
+    fn generation(&self) -> u64 {
+        snapshot_generation(&self.expression)
+    }
+
+    fn current(&self, scope: &DType) -> VortexResult<BoundExpression> {
+        let Ok(snapshot) = snapshot_physical_expr(Arc::clone(&self.expression)) else {
+            return lit(true).bind(scope);
+        };
+        if let Some(l) = expr_any(&snapshot).downcast_ref::<PhysicalLiteral>()
+            && matches!(l.value(), ScalarValue::Boolean(Some(false) | None))
+        {
+            return lit(false).bind(scope);
+        }
+
+        let mut parts: Vec<Expression> = Vec::new();
+        for conj in split_physical_conjunction(&snapshot) {
+            if contains_dynamic_filter(conj) {
+                continue;
+            }
+            if let Some(l) = expr_any(conj).downcast_ref::<PhysicalLiteral>() {
+                match l.value() {
+                    ScalarValue::Boolean(Some(true)) => continue,
+                    ScalarValue::Boolean(Some(false) | None) => return lit(false).bind(scope),
+                    _ => {}
+                }
+            }
+            match translate_physical_expr(
+                conj,
+                &self.projection,
+                self.table_schema.as_ref(),
+                &self.session,
+            ) {
+                TranslatedFilter::Exact(pred) | TranslatedFilter::Inexact(pred) => {
+                    parts.push(pred.expr().clone());
+                    continue;
+                }
+                TranslatedFilter::Unsupported => {}
+            }
+            if let Some(or_bin) = expr_any(conj).downcast_ref::<PhysicalBinaryExpr>()
+                && *or_bin.op() == Operator::Or
+                && let Some((col, proj_idx, relaxed_op, sv)) = extract_topk_lex_prefix_bound(
+                    or_bin,
+                    &self.projection,
+                    self.table_schema.as_ref(),
+                )
+            {
+                let col_name = self.table_schema.field(col.0).name();
+                let synthetic: Arc<dyn PhysicalExpr> = Arc::new(PhysicalBinaryExpr::new(
+                    Arc::new(PhysicalColumn::new(col_name, proj_idx)),
+                    relaxed_op,
+                    Arc::new(PhysicalLiteral::new(sv)),
+                ));
+                if let TranslatedFilter::Exact(pred) | TranslatedFilter::Inexact(pred) =
+                    translate_physical_expr(
+                        &synthetic,
+                        &self.projection,
+                        self.table_schema.as_ref(),
+                        &self.session,
+                    )
+                {
+                    parts.push(pred.expr().clone());
+                    continue;
+                }
+            }
+
+            // Opaque runtime filter conjunct (e.g. DataFusion `HashTableLookupExpr`): evaluate
+            // directly against the input columns inside the scan filter loop!
+            if !self.input_proj_indices.is_empty() {
+                let opts = OpaquePhysicalFilterOpts {
+                    expr: Arc::clone(conj),
+                    projected_schema: Arc::clone(&self.projected_schema),
+                    input_proj_indices: Arc::clone(&self.input_proj_indices),
+                };
+                let fn_children: Vec<Expression> = self
+                    .cols
+                    .iter()
+                    .map(|c| get_item(self.table_schema.field(c.0).name().as_str(), root()))
+                    .collect();
+                parts.push(DataFusionOpaqueFilterFn.new_expr(opts, fn_children));
+            }
+        }
+
+        let expr = if parts.is_empty() {
+            lit(true)
+        } else {
+            let mut combined = and_collect(parts).unwrap_or_else(|| lit(true));
+            for (idx, c) in self.cols.iter().enumerate() {
+                let col_expr = get_item(self.table_schema.field(c.0).name().as_str(), root());
+                let input_expr = get_item(input_field_name(idx), root());
+                combined = replace_expr(combined, &col_expr, input_expr);
+            }
+            combined
+        };
+        find_between(expr.bind(scope)?)
+    }
+}
+
+/// Bridges a DataFusion runtime [`DynamicFilterPhysicalExpr`] into a Vortex `dynamic_expression`
+/// [`PushedPredicate`] supporting live zone pruning (TopK / HashJoin bounds) and row-level
+/// evaluation (including opaque `HashTableLookupExpr` runtime probes).
+#[must_use]
+pub(crate) fn convert_dynamic_filter_to_vortex(
+    dyn_expr: &Arc<dyn PhysicalExpr>,
+    projection: &[usize],
+    table_schema: &SchemaRef,
+    projected_schema: &SchemaRef,
+    session: &VortexSession,
+) -> Option<PushedPredicate> {
+    let cols = extract_dynamic_field_ids(
+        std::slice::from_ref(dyn_expr),
+        projection,
+        table_schema.as_ref(),
+    );
+    if cols.is_empty() {
+        return None;
+    }
+    let mut input_proj_indices = Vec::with_capacity(cols.len());
+    for c in &cols {
+        let proj_idx = projection.iter().position(|&p| p == c.0)?;
+        input_proj_indices.push(proj_idx);
+    }
+    let inputs: Vec<Expression> = cols
+        .iter()
+        .map(|c| get_item(table_schema.field(c.0).name().as_str(), root()))
+        .collect();
+    let source = ScandalDynamicFilterSource {
+        expression: Arc::clone(dyn_expr),
+        projection: Arc::from(projection),
+        table_schema: Arc::clone(table_schema),
+        projected_schema: Arc::clone(projected_schema),
+        cols: Arc::from(cols.as_slice()),
+        input_proj_indices: Arc::from(input_proj_indices.as_slice()),
+        session: session.clone(),
+    };
+    let vx_expr = dynamic_expression(Arc::new(source), inputs);
+    Some(PushedPredicate::new(vx_expr, cols))
 }
 
 #[cfg(test)]

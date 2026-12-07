@@ -932,6 +932,28 @@ impl<K: ProbeKey> SortedProbe<K> {
                 }
                 Ok(RowSet::from_indices(matched))
             }
+            Plan::Sequence(seq) => {
+                let mut combined = RowSet::empty();
+                for i in 0..seq.len() {
+                    let cr = seq.child_row_range(i);
+                    let child = seq.materialize(i, None)?;
+                    let sub = self.probe_chunk_plan(&child, keys, bufs)?;
+                    if !sub.is_empty() {
+                        let shifted = if cr.start == 0 {
+                            sub
+                        } else {
+                            let runs: Vec<Range<u64>> = sub
+                                .to_runs_vec()
+                                .into_iter()
+                                .map(|r| (r.start + cr.start)..(r.end + cr.start))
+                                .collect();
+                            RowSet::from_sorted_disjoint_runs(runs)
+                        };
+                        combined = combined.union(&shifted);
+                    }
+                }
+                Ok(combined)
+            }
             Plan::Concat { children, .. } => {
                 let mut offset = 0u64;
                 let mut combined = RowSet::empty();
@@ -1007,6 +1029,37 @@ impl<K: ProbeKey> SortedProbe<K> {
                 let vals_arr = self.decode_chunk_plan(values, &val_rows, bufs)?;
                 Ok(DictArray::try_new(codes_arr, vals_arr)?.into_array())
             }
+            Plan::Sequence(seq) => {
+                let mut chunks = Vec::new();
+                if let Some(bounds) = rows.bounds() {
+                    let start_idx = seq.child_index_at_row(bounds.start).unwrap_or(seq.len());
+                    for i in start_idx..seq.len() {
+                        let cr = seq.child_row_range(i);
+                        if cr.start >= bounds.end {
+                            break;
+                        }
+                        let local = rows.intersect(&RowSet::from_range(cr.clone()));
+                        if !local.is_empty() {
+                            let shifted = if cr.start == 0 {
+                                local
+                            } else {
+                                let runs: Vec<_> = local
+                                    .to_runs_vec()
+                                    .into_iter()
+                                    .map(|r| (r.start - cr.start)..(r.end - cr.start))
+                                    .collect();
+                                RowSet::from_sorted_disjoint_runs(runs)
+                            };
+                            let child = seq.materialize(i, None)?;
+                            chunks.push(self.decode_chunk_plan(&child, &shifted, bufs)?);
+                        }
+                    }
+                }
+                if chunks.len() == 1 {
+                    return Ok(chunks.remove(0));
+                }
+                Ok(ChunkedArray::try_new(chunks, seq.dtype().clone())?.into_array())
+            }
             Plan::Concat {
                 children, dtype, ..
             } => {
@@ -1070,6 +1123,32 @@ fn collect_plan_reads(
             collect_plan_reads(codes, rows, cols, include_struct_validity, out)?;
             let val_rows = RowSet::from_range(0..values.row_count());
             collect_plan_reads(values, &val_rows, cols, include_struct_validity, out)?;
+        }
+        Plan::Sequence(seq) => {
+            if let Some(bounds) = rows.bounds() {
+                let start_idx = seq.child_index_at_row(bounds.start).unwrap_or(seq.len());
+                for i in start_idx..seq.len() {
+                    let cr = seq.child_row_range(i);
+                    if cr.start >= bounds.end {
+                        break;
+                    }
+                    let local = rows.intersect(&RowSet::from_range(cr.clone()));
+                    if !local.is_empty() {
+                        let shifted = if cr.start == 0 {
+                            local
+                        } else {
+                            let runs: Vec<_> = local
+                                .to_runs_vec()
+                                .into_iter()
+                                .map(|r| (r.start - cr.start)..(r.end - cr.start))
+                                .collect();
+                            RowSet::from_sorted_disjoint_runs(runs)
+                        };
+                        let child = seq.materialize(i, None)?;
+                        collect_plan_reads(&child, &shifted, cols, include_struct_validity, out)?;
+                    }
+                }
+            }
         }
         Plan::Concat { children, .. } => {
             let mut offset = 0u64;

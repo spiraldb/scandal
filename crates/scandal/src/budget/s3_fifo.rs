@@ -122,7 +122,7 @@ impl<K, V> Drop for S3FifoInner<K, V> {
             .saturating_add(self.small_bytes)
             .saturating_add(self.main_bytes);
         if reclaimed > 0
-            && let Some(ref acc) = self.accountant
+            && let Some(acc) = &self.accountant
         {
             acc.shrink(reclaimed);
         }
@@ -167,8 +167,8 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoInner<K, V> {
         if bytes == 0 {
             return true;
         }
-        match self.accountant {
-            Some(ref acc) => acc.try_grow(bytes).is_ok(),
+        match &self.accountant {
+            Some(acc) => acc.try_grow(bytes).is_ok(),
             None => true,
         }
     }
@@ -176,7 +176,7 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoInner<K, V> {
     #[inline]
     fn shrink_accountant(&self, bytes: usize) {
         if bytes > 0
-            && let Some(ref acc) = self.accountant
+            && let Some(acc) = &self.accountant
         {
             acc.shrink(bytes);
         }
@@ -220,7 +220,7 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoInner<K, V> {
             let loc = existing.loc;
             if weight > old_w {
                 let delta = weight - old_w;
-                if let Some(ref acc) = self.accountant
+                if let Some(acc) = &self.accountant
                     && acc.try_grow(delta).is_err()
                 {
                     return false;

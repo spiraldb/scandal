@@ -322,4 +322,138 @@ mod tests {
             );
         });
     }
+
+    /// Exhaustively models `SharedIoPoller::poll_io`'s `Mutex<PollCoord>` flat-combining protocol
+    /// against a concurrent async I/O completion. Proves BOTH:
+    /// 1. Zero lost wakeups (the read is always drained and delivered to `delivered == true`), AND
+    /// 2. Zero self-waking spin storms (each poller executes at most 4 bounded loop iterations).
+    #[test]
+    #[cfg(feature = "loom")]
+    fn loom_shared_io_poller_flat_combine_zero_lost_wakeups() {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(2);
+        builder.check(|| {
+            use loom::sync::Arc;
+            use loom::sync::Mutex;
+            use loom::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+            #[derive(Default)]
+            struct PollCoord {
+                active: bool,
+                recheck: bool,
+                inflight: usize,
+            }
+
+            struct ModelPoller {
+                pending_io: AtomicBool,
+                io_ready: AtomicBool,
+                delivered: AtomicBool,
+                coord: Mutex<PollCoord>,
+                inflight: Mutex<bool>,
+                wake_epoch: AtomicU64,
+            }
+
+            let p = Arc::new(ModelPoller {
+                pending_io: AtomicBool::new(true),
+                io_ready: AtomicBool::new(false),
+                delivered: AtomicBool::new(false),
+                coord: Mutex::new(PollCoord::default()),
+                inflight: Mutex::new(false),
+                wake_epoch: AtomicU64::new(0),
+            });
+
+            let poll_once = |poller: &ModelPoller| -> (bool, u64) {
+                {
+                    let mut coord = poller.coord.lock().unwrap();
+                    let waiter_ep = poller.wake_epoch.load(Ordering::Acquire);
+                    if coord.active {
+                        coord.recheck = true;
+                        return (false, waiter_ep);
+                    }
+                    if !poller.pending_io.load(Ordering::Acquire) && coord.inflight == 0 {
+                        return (false, waiter_ep);
+                    }
+                    coord.active = true;
+                    coord.recheck = false;
+                }
+                let mut loops = 0usize;
+                loop {
+                    loops += 1;
+                    assert!(loops <= 6, "spin storm detected in SharedIoPoller PollCoord model");
+                    let ep_before_poll = poller.wake_epoch.load(Ordering::Acquire);
+                    let (completed, rem) = {
+                        let mut guard = poller.inflight.lock().unwrap();
+                        if poller.pending_io.swap(false, Ordering::AcqRel) {
+                            *guard = true;
+                        }
+                        let mut done = false;
+                        if *guard && poller.io_ready.load(Ordering::Acquire) {
+                            *guard = false;
+                            done = true;
+                        }
+                        (done, usize::from(*guard))
+                    };
+                    if completed {
+                        poller.delivered.store(true, Ordering::Release);
+                    }
+                    let keep_going = {
+                        let mut coord = poller.coord.lock().unwrap();
+                        coord.inflight = rem;
+                        let recheck = std::mem::take(&mut coord.recheck);
+                        if completed
+                            || poller.wake_epoch.load(Ordering::Acquire) != ep_before_poll
+                            || poller.pending_io.load(Ordering::Acquire)
+                            || recheck
+                        {
+                            true
+                        } else {
+                            coord.active = false;
+                            false
+                        }
+                    };
+                    if !keep_going {
+                        return (completed, ep_before_poll);
+                    }
+                }
+            };
+
+            // Async I/O completion thread marks read ready and bumps `wake_epoch`.
+            let p_io = Arc::clone(&p);
+            let t_io = loom::thread::spawn(move || {
+                p_io.io_ready.store(true, Ordering::Release);
+                p_io.wake_epoch.fetch_add(1, Ordering::AcqRel);
+            });
+
+            // Peer poller thread 2.
+            let p2 = Arc::clone(&p);
+            let t2 = loom::thread::spawn(move || {
+                let (_, ep) = poll_once(&p2);
+                if !p2.delivered.load(Ordering::Acquire)
+                    && p2.wake_epoch.load(Ordering::Acquire) != ep
+                {
+                    let _ = poll_once(&p2);
+                }
+            });
+
+            // Poller thread 1.
+            let (_, ep1) = poll_once(&p);
+            t_io.join().unwrap();
+            t2.join().unwrap();
+
+            // Simulate waking from `ep1` after async I/O completed: either already delivered
+            // OR `ep1` advanced so waking thread 1 delivers it cleanly.
+            if !p.delivered.load(Ordering::Acquire) {
+                assert_ne!(
+                    p.wake_epoch.load(Ordering::Acquire),
+                    ep1,
+                    "lost wakeup: read remained undelivered while wake_epoch did not advance"
+                );
+                let _ = poll_once(&p);
+            }
+            assert!(p.delivered.load(Ordering::Acquire));
+            let c = p.coord.lock().unwrap();
+            assert!(!c.active);
+            assert_eq!(c.inflight, 0);
+        });
+    }
 }

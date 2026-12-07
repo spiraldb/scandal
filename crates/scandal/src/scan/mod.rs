@@ -1,13 +1,17 @@
-//! Driver 1 (`Scan`): `Frontier`, `Worker`, `WorkerStats`, `Progress`.
+//! Driver 1 (`Scan`): `Frontier`, `Worker`, `Step`, `ComputeWork`, `WorkerStats`, `Progress`.
 
 pub mod agg;
+pub mod compute;
 pub mod driver;
 pub mod frontier;
+pub mod group_by;
+pub(crate) mod steal;
+pub(crate) mod unnest;
 pub mod worker;
 
 pub use agg::{ScanAggSlot, ScanAggState};
-
-pub use driver::{OrderMode, Progress, Scan};
+pub use compute::{ComputeResult, ComputeWork, DriveStep, InlineExecutor, Step, WorkerExecutor};
+pub use driver::{OrderMode, PriorityOrder, Progress, Scan};
 pub use frontier::{ConcatRun, Frontier, FrontierWork, Lease, SatisfactionVec, Scout};
 pub use worker::{Worker, WorkerStats};
 
@@ -195,14 +199,12 @@ mod tests {
 
         let mut workers = [scan.worker(), scan.worker(), scan.worker(), scan.worker()];
         let mut total_rows = 0usize;
-        let mut now_ns = 1_000_u64;
         let mut phys_reads = Vec::new();
 
         for _ in 0..32 {
             let mut any_active = false;
             for w in &mut workers {
-                now_ns += 1_000;
-                match w.step(now_ns).expect("worker step") {
+                match w.step().expect("worker step") {
                     Progress::Batch(arr) => {
                         assert!(arr.dtype().is_struct());
                         total_rows += arr.len();
@@ -242,8 +244,8 @@ mod tests {
         }
 
         assert_eq!(total_rows, 200);
-        let total_io_ns: u64 = workers.iter().map(|w| w.stats().io_blocked_ns).sum();
-        assert!(total_io_ns > 0);
+        let total_emitted: u64 = workers.iter().map(|w| w.stats().rows_emitted).sum();
+        assert_eq!(total_emitted, 200);
     }
 
     #[test]
@@ -306,10 +308,8 @@ mod tests {
         let scan = Scan::open(indexed, bp, OrderMode::Unordered);
         let mut w = scan.worker();
         let mut phys_reads = Vec::new();
-        let mut now_ns = 1_000_u64;
         loop {
-            now_ns += 1_000;
-            match w.step(now_ns).expect("step") {
+            match w.step().expect("step") {
                 Progress::Done => break,
                 Progress::Batch(_) => panic!("pruned zone must not emit batches"),
                 Progress::Yield | Progress::Blocked(_) => {}
@@ -361,14 +361,12 @@ mod tests {
 
         let mut workers = [scan.worker(), scan.worker(), scan.worker(), scan.worker()];
         let mut total_rows = 0usize;
-        let mut now_ns = 1_000_u64;
         let mut phys_reads = Vec::new();
 
         for _ in 0..64 {
             let mut any_active = false;
             for w in &mut workers {
-                now_ns += 1_000;
-                match w.step(now_ns).expect("step") {
+                match w.step().expect("step") {
                     Progress::Batch(arr) => {
                         total_rows += arr.len();
                         any_active = true;
@@ -488,10 +486,8 @@ mod tests {
         );
         let scan = Scan::open(plan, bp, OrderMode::RowOrdered);
         let mut w = scan.worker();
-        let mut now_ns = 1_000_u64;
         loop {
-            now_ns += 1_000;
-            match w.step(now_ns).expect("step") {
+            match w.step().expect("step") {
                 Progress::Done => break,
                 Progress::Batch(_) => panic!("0%-match morsel must not emit batches"),
                 Progress::Yield | Progress::Blocked(_) => {}
@@ -590,13 +586,11 @@ mod tests {
         );
         let scan = Scan::open_with_scheduler(plan, bp, scheduler, OrderMode::RowOrdered);
         let mut w = scan.worker();
-        let mut now_ns = 1_000_u64;
         let mut phys_reads = Vec::new();
         let mut emitted = Vec::new();
 
         for _ in 0..32 {
-            now_ns += 1_000;
-            match w.step(now_ns).expect("step") {
+            match w.step().expect("step") {
                 Progress::Batch(arr) => emitted.push(arr),
                 Progress::Done => break,
                 Progress::Yield | Progress::Blocked(_) => {}
@@ -673,7 +667,6 @@ mod tests {
         let scan = Scan::open_with_scheduler(plan, bp, scheduler, OrderMode::RowOrdered)
             .with_row_limit(100);
         let mut workers: Vec<crate::scan::Worker> = (0..4).map(|_| scan.worker()).collect();
-        let mut now_ns = 1_000_u64;
         let mut phys_reads = Vec::new();
         let mut total_rows = 0usize;
 
@@ -681,10 +674,9 @@ mod tests {
             if workers.is_empty() {
                 break;
             }
-            now_ns += 1_000;
             let mut active = Vec::with_capacity(workers.len());
             for mut w in workers.drain(..) {
-                match w.step(now_ns).expect("step") {
+                match w.step().expect("step") {
                     Progress::Batch(arr) => {
                         total_rows += arr.len();
                         active.push(w);
@@ -814,8 +806,8 @@ mod tests {
             Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::Unordered);
         let mut w = scan.worker();
         let mut phys_reads = Vec::new();
-        for i in 0..32 {
-            if matches!(w.step((i + 1) * 1_000).expect("step"), Progress::Done) {
+        for _ in 0..32 {
+            if matches!(w.step().expect("step"), Progress::Done) {
                 break;
             }
             scheduler.take_reads(16, &mut phys_reads);
@@ -855,8 +847,8 @@ mod tests {
             Scan::open_with_scheduler(plan_b, bp_b, Arc::clone(&scheduler_b), OrderMode::Unordered);
         let mut wb = scan_b.worker();
         let mut reads_b = Vec::new();
-        for i in 0..32 {
-            if matches!(wb.step((i + 1) * 1_000).expect("step"), Progress::Done) {
+        for _ in 0..32 {
+            if matches!(wb.step().expect("step"), Progress::Done) {
                 break;
             }
             reads_b.clear();
@@ -979,9 +971,9 @@ mod tests {
         let mut phys_reads = Vec::new();
         let mut batches = Vec::new();
 
-        for step_idx in 0..32_u64 {
+        for _ in 0..32_u64 {
             match w
-                .step((step_idx + 1) * 1_000)
+                .step()
                 .expect("step must succeed with projected dtype")
             {
                 Progress::Batch(arr) => batches.push(arr),

@@ -53,6 +53,7 @@ use crate::io::{IoScheduler, IoScope, IoSession, ReadTarget};
 pub use crate::kernel::{RowSet, SortOrder};
 use crate::morsel::{CanonicalSlots, ColumnCache};
 use crate::plan::Plan;
+pub use super::unnest::{UnnestNullHandling, UnnestSpec};
 
 /// Identifier for shared dictionary values across morsels.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -529,10 +530,40 @@ impl<'a> IoCx<'a> {
     }
 }
 
+const READ_BUFFERS_SORT_THRESHOLD: usize = 16;
+
+#[inline]
+const fn read_target_key(target: &ReadTarget) -> (u32, u8, u64, u32) {
+    match target.read {
+        crate::io::ByteRead::Range { offset, len, .. } => (target.object.0, 0, offset, len),
+        crate::io::ByteRead::Suffix { len } => (target.object.0, 1, 0, len),
+    }
+}
+
+#[inline]
+const fn placement_key(placement: crate::io::MemoryPlacement) -> (u8, u32) {
+    match placement {
+        crate::io::MemoryPlacement::Host => (0, 0),
+        crate::io::MemoryPlacement::Device(dev) => (1, dev.0),
+    }
+}
+
+#[inline]
+const fn placed_target_key(
+    target: &ReadTarget,
+    placement: crate::io::MemoryPlacement,
+) -> ((u32, u8, u64, u32), (u8, u32)) {
+    (read_target_key(target), placement_key(placement))
+}
+
 /// Plan-facing read buffers passed to `LeafNode::decode` and `LeafNode::probe_sorted`.
+///
+/// Uses an L1-friendly linear scan for small batches (`<= 16` buffers) and sorts in-place for
+/// $O(\log C)$ binary-search lookup on wide tables (e.g. `1,000–5,000` columns).
 #[derive(Clone, Debug, Default)]
 pub struct ReadBuffers {
     entries: Vec<((ReadTarget, crate::io::MemoryPlacement), BufferHandle)>,
+    sorted: bool,
 }
 
 impl ReadBuffers {
@@ -541,32 +572,45 @@ impl ReadBuffers {
     pub fn empty() -> Self {
         Self {
             entries: Vec::new(),
+            sorted: false,
         }
     }
 
     /// Creates `ReadBuffers` from `(ReadTarget, BufferHandle)` entries (defaulting placement to `Host`).
     #[must_use]
     pub fn from_entries(entries: Vec<(ReadTarget, BufferHandle)>) -> Self {
-        Self {
-            entries: entries
-                .into_iter()
-                .map(|(t, b)| ((t, crate::io::MemoryPlacement::Host), b))
-                .collect(),
-        }
+        let placed = entries
+            .into_iter()
+            .map(|(t, b)| ((t, crate::io::MemoryPlacement::Host), b))
+            .collect();
+        Self::from_placed_entries(placed)
     }
 
     /// Creates `ReadBuffers` from `((ReadTarget, MemoryPlacement), BufferHandle)` entries.
     #[must_use]
     pub fn from_placed_entries(
-        entries: Vec<((ReadTarget, crate::io::MemoryPlacement), BufferHandle)>,
+        mut entries: Vec<((ReadTarget, crate::io::MemoryPlacement), BufferHandle)>,
     ) -> Self {
-        Self { entries }
+        let sorted = entries.len() > READ_BUFFERS_SORT_THRESHOLD;
+        if sorted {
+            entries.sort_unstable_by_key(|((t, p), _)| placed_target_key(t, *p));
+        }
+        Self { entries, sorted }
     }
 
     /// Consumes `ReadBuffers` into `(ReadTarget, BufferHandle)` entries.
     #[must_use]
     pub fn into_entries(self) -> Vec<(ReadTarget, BufferHandle)> {
         self.entries.into_iter().map(|((t, _), b)| (t, b)).collect()
+    }
+
+    /// Total byte length across all buffered entries.
+    #[must_use]
+    pub fn total_bytes(&self) -> usize {
+        self.entries
+            .iter()
+            .map(|((t, _), _)| t.read.len())
+            .fold(0usize, usize::saturating_add)
     }
 
     /// Consumes `ReadBuffers` into `((ReadTarget, MemoryPlacement), BufferHandle)` entries.
@@ -581,6 +625,19 @@ impl ReadBuffers {
     /// unique, or preferring `Host` if both exist; use [`Self::get_placed`] for placement-exact lookup).
     #[must_use]
     pub fn get(&self, target: &ReadTarget) -> Option<&BufferHandle> {
+        if self.sorted {
+            let want = read_target_key(target);
+            // Because `Host` sorts before `Device(_)` for the same `ReadTarget`, the first entry
+            // with `read_target_key >= want` is `Host` if present, else the first `Device` match.
+            let pos = self
+                .entries
+                .partition_point(|((t, _), _)| read_target_key(t) < want);
+            return self
+                .entries
+                .get(pos)
+                .filter(|((t, _), _)| read_target_key(t) == want)
+                .map(|(_, b)| b);
+        }
         self.entries
             .iter()
             .find(|((t, p), _)| t == target && p.is_host())
@@ -595,6 +652,14 @@ impl ReadBuffers {
         target: &ReadTarget,
         placement: crate::io::MemoryPlacement,
     ) -> Option<&BufferHandle> {
+        if self.sorted {
+            let want = placed_target_key(target, placement);
+            return self
+                .entries
+                .binary_search_by_key(&want, |((t, p), _)| placed_target_key(t, *p))
+                .ok()
+                .map(|idx| &self.entries[idx].1);
+        }
         self.entries
             .iter()
             .find(|((t, p), _)| t == target && *p == placement)
@@ -880,7 +945,7 @@ impl AggRequest {
     /// (empty for `COUNT(*)`, exact maximal `GetItem`/`Select` paths for column/expression aggregates).
     #[must_use]
     pub fn referenced_field_masks(&self) -> Vec<FieldMask> {
-        let Some(ref expr) = self.input else {
+        let Some(expr) = &self.input else {
             return Vec::new();
         };
         crate::compile::QueryMasks::referenced_field_masks(expr)
@@ -1121,13 +1186,28 @@ fn multiply_constant_sum_scalar(val: &Scalar, count: u64, return_dtype: &DType) 
     }
 }
 
-/// Mutually exclusive output mode of a [`crate::scan::Scan`] (`Emit::Project` batches vs `Emit::Aggregate` scalars).
+/// Output mode of a [`crate::scan::Scan`]: row projection, ungrouped scalar aggregation, or
+/// streaming partial grouped aggregation (`GROUP BY` / `DISTINCT`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Emit {
     /// Emit batches transformed by an open Vortex [`BoundExpression`] (`root()`, `select(...)`, `pack(...)`, or custom `ScalarFnVTable`).
     Project(BoundExpression),
     /// Reduce surviving rows into open Vortex [`AggregateFnRef`] accumulators (with 0-I/O zone folding).
     Aggregate(Vec<AggRequest>),
+    /// Emit streaming partial grouped aggregate batches (`StructArray` with columns
+    /// `[k0, ..., a0, ...]`, where `aggs = []` computes `DISTINCT keys`).
+    ///
+    /// Exploits 0-I/O satisfied constant zones, 0-codes `Plan::Dict` `DISTINCT`
+    /// (`all_values_referenced`), compressed `DictArray` code-indexed accumulation,
+    /// `ConstantArray`/`RunEndArray` fast paths, and exact streaming-partial fallback for the host
+    /// engine's final hash-aggregate to merge.
+    GroupBy {
+        keys: Vec<BoundExpression>,
+        aggs: Vec<AggRequest>,
+    },
+    /// Fused `UNNEST` over a single `List` / `FixedSizeList` column path with two-phase element
+    /// zone pruning + filtering, struct subfield pruning, and `RunEnd`-encoded parent columns.
+    Unnest(Box<super::UnnestSpec>),
 }
 
 impl Emit {
@@ -1141,6 +1221,12 @@ impl Emit {
     #[must_use]
     pub const fn project_expr(expr: BoundExpression) -> Self {
         Self::Project(expr)
+    }
+
+    /// Wraps an [`super::UnnestSpec`] into [`Emit::Unnest`].
+    #[must_use]
+    pub fn unnest(spec: super::UnnestSpec) -> Self {
+        Self::Unnest(Box::new(spec))
     }
 
     /// Projects named top-level struct fields from `root_dtype` via `vortex.select`.
@@ -1275,6 +1361,71 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
         masks: &[FieldMask],
         io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<Arc<Plan>>>;
+
+    /// Expands this lazy node with the full runtime [`super::ScanQuery`] (unsatisfied filters,
+    /// output/emit, field masks, and `has_opaque_filters`), enabling late query pushdown into
+    /// I/O-bearing table manifests, lazy files, and external sub-layouts.
+    ///
+    /// Defaults to delegating to [`Self::expand`] with `&query.field_masks`.
+    fn expand_query<'a>(
+        &'a self,
+        query: &'a super::ScanQuery,
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
+        self.expand(&query.field_masks, io)
+    }
+}
+
+/// Synchronous, random-access sequence of child [`Plan`]s materialized on demand as workers claim
+/// indices from a `Cursor`.
+///
+/// Unlike [`LazyNode`] (which is for I/O-bearing metadata/footer expansion), `PlanSequence` backs
+/// already-in-memory multi-window layouts (such as large `StructLayout`s) in $O(1)$ at `open()`
+/// with zero upfront `Vec<Arc<Plan>>` allocation, zero batch/threshold magic constants, full
+/// `N`-worker bisect-on-steal parallelism, and late runtime [`super::ScanQuery`] pushdown.
+pub trait PlanSequence: Send + Sync + fmt::Debug + 'static {
+    /// Total number of child plans (`0..len()`).
+    fn len(&self) -> usize;
+
+    /// Returns `true` if the sequence has zero children.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Total logical row count across all children.
+    fn row_count(&self) -> u64;
+
+    /// Output `DType` of every child plan.
+    fn dtype(&self) -> &DType;
+
+    /// Logical row range (`0..row_count()`) covered by child `idx`.
+    ///
+    /// Ranges MUST be contiguous, non-decreasing, and partition `0..row_count()`.
+    fn child_row_range(&self, idx: usize) -> Range<u64>;
+
+    /// Materializes child `idx` on demand, optionally narrowing with a runtime [`super::ScanQuery`]
+    /// (e.g. after parent zone pruning satisfied a conjunct or `Plan::Deleted` restricted rows).
+    /// Passing `None` uses the sequence's compiled query.
+    fn materialize(&self, idx: usize, query: Option<&super::ScanQuery>) -> VortexResult<Arc<Plan>>;
+
+    /// Binary-searches the child index containing `row` (`0..row_count()`).
+    fn child_index_at_row(&self, row: u64) -> Option<usize> {
+        let n = self.len();
+        if n == 0 || row >= self.row_count() {
+            return None;
+        }
+        let mut lo = 0usize;
+        let mut hi = n;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.child_row_range(mid).end <= row {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        (lo < n && self.child_row_range(lo).contains(&row)).then_some(lo)
+    }
 }
 
 pub trait EvidenceSource: Send + Sync + fmt::Debug + 'static {
@@ -1291,6 +1442,29 @@ pub trait EvidenceSource: Send + Sync + fmt::Debug + 'static {
         _io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
         Box::pin(async { Ok(None) })
+    }
+
+    /// Synchronous cache probe for a static zone proof (`falsify_proof` / `satisfy_proof`)
+    /// matching [`Self::eval_proof_cached`]. Returns `Some(mask)` in O(1) when already cached.
+    fn try_cached_proof(
+        &self,
+        _proof: &BoundExpression,
+        _bounds: &ZoneBounds,
+    ) -> Option<vortex_mask::Mask> {
+        None
+    }
+
+    /// Optional source-level cached proof evaluation (e.g. evaluating a static `ZonedLayout`
+    /// proof once across the entire file and slicing per morsel). Returning `Ok(None)` falls back
+    /// to standard per-morsel `EvidenceEvaluator::eval_proof_uncached`.
+    fn eval_proof_cached<'a>(
+        &'a self,
+        _proof: &'a BoundExpression,
+        _bounds: &'a ZoneBounds,
+        _io: &'a mut IoCx<'_>,
+        _ctx: &'a mut vortex_array::ExecutionCtx,
+    ) -> Option<BoxFuture<'a, VortexResult<Option<vortex_mask::Mask>>>> {
+        None
     }
 
     /// Evaluates 0-I/O per-zone partial aggregate scalars over `live_zones` (`None` triggers per-zone leaf fallback).
@@ -1343,8 +1517,13 @@ pub trait NestedNode: Send + Sync + fmt::Debug + 'static {
 }
 
 pub trait DeleteSource: Send + Sync + fmt::Debug + 'static {
-    /// Pre-loaded selection mask if already in memory (0 I/O), else lazy post-pruning fetch.
+    /// Pre-loaded deleted-row mask if already in memory (0 I/O), else lazy post-pruning fetch.
     fn initial_mask(&self) -> Option<&RowSet> {
+        None
+    }
+    /// Pre-loaded surviving-row keep set (e.g. sparse `Selection::IncludeByIndex`), avoiding an
+    /// $O(N)$ negated delete bitmap across multi-million-row files.
+    fn initial_keep(&self) -> Option<&RowSet> {
         None
     }
     fn fetch_deleted(

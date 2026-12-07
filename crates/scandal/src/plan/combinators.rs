@@ -470,7 +470,9 @@ impl CastLeaf {
                     children: new_children,
                 }))
             }
+            Plan::Sequence(seq) if seq.dtype() == &target_dtype => Ok(Arc::clone(plan)),
             Plan::Struct { fields, .. } if fields.dtype() == &target_dtype => Ok(Arc::clone(plan)),
+            Plan::List { dtype, .. } if dtype == &target_dtype => Ok(Arc::clone(plan)),
             Plan::Nested(node) if node.dtype() == &target_dtype => Ok(Arc::clone(plan)),
             Plan::Lazy(node) if node.dtype() == &target_dtype => Ok(Arc::clone(plan)),
             other => vortex_bail!(
@@ -514,7 +516,7 @@ impl LeafNode for CastLeaf {
 }
 
 /// Resolution rule for a single table-schema column in [`RemapFieldTable`].
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FieldMapping {
     /// Resolves to `file_col` in the underlying file [`FieldTable`], automatically inserting
     /// [`CastLeaf`] when the file column's [`DType`] differs from the table column's [`DType`].
@@ -545,7 +547,7 @@ impl RemapFieldTable {
         table_dtype: DType,
         mappings: Vec<FieldMapping>,
     ) -> VortexResult<Self> {
-        let DType::Struct(ref fields, _) = table_dtype else {
+        let DType::Struct(fields, _) = &table_dtype else {
             vortex_bail!(
                 "RemapFieldTable requires DType::Struct table_dtype, got {:?}",
                 table_dtype
@@ -583,7 +585,7 @@ impl FieldTable for RemapFieldTable {
     }
 
     fn fields(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
-        let DType::Struct(ref struct_fields, _) = self.table_dtype else {
+        let DType::Struct(struct_fields, _) = &self.table_dtype else {
             vortex_bail!("RemapFieldTable table_dtype is not Struct");
         };
         let requested = FieldMaskOps::resolve_struct_indices(&self.table_dtype, masks);

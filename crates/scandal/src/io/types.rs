@@ -342,6 +342,27 @@ impl IoRequest {
         self
     }
 
+    /// Marks this request's target slice for multi-consumer retention in `EntryState::Held`
+    /// across sibling workers sharing the same [`super::IoScope`] (until evicted under
+    /// [`crate::budget::SegmentBudget`] pressure or dropped with the scope).
+    #[inline]
+    #[must_use]
+    pub const fn with_scope_retain(mut self, retain: bool) -> Self {
+        if retain {
+            self.request_id = IoRequestId(self.request_id.0 | SCOPE_RETAIN_TAG);
+        } else {
+            self.request_id = IoRequestId(self.request_id.0 & !SCOPE_RETAIN_TAG);
+        }
+        self
+    }
+
+    /// Returns `true` if this request opts into multi-consumer scope retention in `EntryState::Held`.
+    #[inline]
+    #[must_use]
+    pub const fn scope_retain(self) -> bool {
+        (self.request_id.0 & SCOPE_RETAIN_TAG) != 0
+    }
+
     /// Required [`Alignment`] of this request's target read.
     #[inline]
     #[must_use]
@@ -351,8 +372,9 @@ impl IoRequest {
 }
 
 const DEVICE_PLACEMENT_TAG: u64 = 1_u64 << 63;
+const SCOPE_RETAIN_TAG: u64 = 1_u64 << 62;
 const DEVICE_ID_SHIFT: u32 = 40;
-const DEVICE_ID_MASK: u64 = 0x007F_FFFF; // 23 bits of DeviceId (up to 8,388,608 devices), leaving low 40 bits intact!
+const DEVICE_ID_MASK: u64 = 0x003F_FFFF; // 22 bits of DeviceId (up to 4,194,304 devices), leaving bit 62 for SCOPE_RETAIN_TAG and low 40 bits intact!
 const LOW_40_MASK: u64 = (1_u64 << 40) - 1;
 
 #[inline]
@@ -360,12 +382,14 @@ pub(crate) const fn encode_request_id_placement(
     id: IoRequestId,
     placement: MemoryPlacement,
 ) -> IoRequestId {
-    let low = id.0 & LOW_40_MASK;
+    let preserved = id.0 & (LOW_40_MASK | SCOPE_RETAIN_TAG);
     match placement {
-        MemoryPlacement::Host => IoRequestId(id.0 & !DEVICE_PLACEMENT_TAG),
+        MemoryPlacement::Host => IoRequestId(
+            (id.0 & !(DEVICE_PLACEMENT_TAG | (DEVICE_ID_MASK << DEVICE_ID_SHIFT))) | preserved,
+        ),
         MemoryPlacement::Device(dev) => {
             let dev_bits = (dev.0 as u64) & DEVICE_ID_MASK;
-            IoRequestId(DEVICE_PLACEMENT_TAG | (dev_bits << DEVICE_ID_SHIFT) | low)
+            IoRequestId(DEVICE_PLACEMENT_TAG | (dev_bits << DEVICE_ID_SHIFT) | preserved)
         }
     }
 }

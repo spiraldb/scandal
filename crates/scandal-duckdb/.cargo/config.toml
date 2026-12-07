@@ -1,6 +1,2 @@
-[env]
-DUCKDB_LIB_DIR = "/opt/homebrew/lib"
-DUCKDB_INCLUDE_DIR = "/opt/homebrew/include"
-
-[target.'cfg(target_os = "macos")']
-rustflags = ["-C", "link-arg=-Wl,-rpath,/opt/homebrew/lib"]
+# DuckDB library linking and rpath are propagated automatically from `vortex-duckdb`
+# via `DEP_DUCKDB_LIB_DIR` in `build.rs`.

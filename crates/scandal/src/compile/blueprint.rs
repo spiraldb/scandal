@@ -3,12 +3,15 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
-use vortex_array::dtype::{DType, Nullability};
+use vortex_array::arrays::bool::BoolArrayExt;
+use vortex_array::arrays::{BoolArray, ConstantArray};
+use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::{PValue, Scalar};
+use vortex_array::{ExecutionCtx, IntoArray};
 use vortex_array::scalar_fn::builtin::boolean::Boolean;
 use vortex_array::scalar_fn::builtin::cast::{Cast, cast_is_infallible_for_values};
 use vortex_array::scalar_fn::builtin::compare::Compare;
@@ -19,16 +22,23 @@ use vortex_array::scalar_fn::builtin::operators::{
 };
 use vortex_error::VortexResult;
 use vortex_expr::ScalarFnExprExt;
-use vortex_expr::bound::compare_with_mode as bound_cmp_mode;
-use vortex_expr::traversal::{NodeExt, Transformed};
+use vortex_expr::bound::{compare_with_mode as bound_cmp_mode, lit as bound_lit};
+use vortex_expr::traversal::{NodeExt, Transformed, TraversalOrder, pre_order_visit_down};
 use vortex_functions::between::{Between, BetweenOptions, StrictComparison};
+use vortex_functions::byte_length::ByteLength;
+use vortex_functions::dynamic::DynamicComparison;
+use vortex_functions::dynamic_expression::{DynamicExpression, input_field_name};
+use vortex_functions::is_negative_cost;
 use vortex_functions::select::{FieldSelection, Select};
 
-use crate::plan::{AggRequest, ColMask, Emit, FieldId, FieldMask, FieldPath, SlotId};
+use crate::plan::{
+    AggRequest, ColMask, Emit, Field, FieldId, FieldMask, FieldMaskOps, FieldPath, SlotId,
+    UnnestSpec,
+};
 
 use super::dict_pushdown::DictPushdownCompiler;
 use super::evidence::EvidenceEvaluator;
-use super::mask::QueryMasks;
+use super::mask::{QueryMasks, UnnestMaskSplit, apply_bound_rebound};
 use super::stats_expr::{CompiledConjunct, ZoneStats};
 
 /// Overflow handling for `SumAccumulator` (`R13`).
@@ -60,13 +70,46 @@ pub enum AggFloatOrder {
     TotalOrderNaNHigh,
 }
 
+#[derive(Clone)]
+struct SharedDynamicUpdates(Arc<[Option<crate::plan::DynamicExprUpdates>]>);
+
+impl std::fmt::Debug for SharedDynamicUpdates {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("SharedDynamicUpdates")
+            .field(&self.0.len())
+            .finish()
+    }
+}
+
+impl PartialEq for SharedDynamicUpdates {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.len() == other.0.len()
+            && self
+                .0
+                .iter()
+                .zip(other.0.iter())
+                .all(|(a, b)| a.is_some() == b.is_some())
+    }
+}
+
+impl Eq for SharedDynamicUpdates {}
+
+/// Precompiled element conjuncts and partitioned parent/element masks for [`Emit::Unnest`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompiledUnnest {
+    pub masks: UnnestMaskSplit,
+    pub elem_conjuncts: Vec<CompiledConjunct>,
+}
+
 /// Immutable compiled query blueprint produced by Stage 1 compilation.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Blueprint {
     raw_filter: Option<BoundExpression>,
     pub conjuncts: Vec<CompiledConjunct>,
     pub masks: QueryMasks,
     pub emit: Emit,
+    /// Precompiled element conjuncts and mask split when `self.emit` is [`Emit::Unnest`].
+    pub unnest: Option<CompiledUnnest>,
     /// Deterministic ordered table of interned [`FieldPath`]s (`SlotId(0..slots.len())`).
     pub slots: Arc<[FieldPath]>,
     slot_by_path: FxHashMap<FieldPath, SlotId>,
@@ -74,6 +117,20 @@ pub struct Blueprint {
     /// `Some(col)` iff `emit` is `Emit::Aggregate` where ALL aggregates are `Min`/`Max` on the
     /// exact same top-level `col` (enabling single-column extremal self-pruning).
     pub extremal_self_prune_col: Option<FieldId>,
+    /// Top-level `FieldId`s whose `Plan::Dict` `values` are ONLY consumed by negative-cost,
+    /// safe-on-values projection subexpressions (e.g. `cast(byte_length($.URL) as i64?)`),
+    /// allowing `Dict::values` to skip eager `CanonicalSlots` decompression.
+    dict_pushdown_only_cols: FxHashSet<FieldId>,
+    /// Arbitrary-depth [`FieldPath`]s whose `Plan::Dict` `values` are ONLY consumed by
+    /// negative-cost, safe-on-values projection subexpressions (e.g. `cast(byte_length($.a.b.url) as i64?)`).
+    dict_pushdown_only_paths: FxHashSet<FieldPath>,
+    /// Scan-shared monotonic `DynamicExprUpdates` trackers aligned 1-to-1 with `self.conjuncts`
+    /// so lazily-spawned workers observe the exact same `dyn_gen` as existing workers.
+    dyn_updates: SharedDynamicUpdates,
+    /// Whether purely-dynamic pushdown conjuncts (`DynamicExpression` / `DynamicComparison`) may
+    /// adaptively back off when unselective (off by default; host engines whose upstream operators
+    /// re-apply dynamic filters opt in via [`Self::with_skip_unselective_dynamic`]).
+    skip_unselective_dynamic: bool,
 }
 
 impl Blueprint {
@@ -89,6 +146,7 @@ impl Blueprint {
             filter,
             emit,
             project_cols.field_masks(),
+            None,
         ))
     }
 
@@ -112,7 +170,12 @@ impl Blueprint {
         project_masks: &[FieldMask],
     ) -> VortexResult<Self> {
         let emit = Emit::project_masks(root_dtype, project_masks)?;
-        Ok(Self::compile_emit_inner(filter, emit, Some(project_masks)))
+        Ok(Self::compile_emit_inner(
+            filter,
+            emit,
+            Some(project_masks),
+            None,
+        ))
     }
 
     /// Compiles an optional bound filter predicate and open [`AggRequest`]s into a `Blueprint` (`Emit::Aggregate`).
@@ -127,32 +190,48 @@ impl Blueprint {
     /// Compiles an optional bound filter predicate and mutually exclusive [`Emit`] (`Project` or `Aggregate`).
     #[must_use]
     pub fn compile_emit(filter: Option<BoundExpression>, emit: Emit) -> Self {
-        Self::compile_emit_inner(filter, emit, None)
+        Self::compile_emit_inner(filter, emit, None, None)
+    }
+
+    /// Compiles an optional bound filter predicate and [`Emit`] using `session` for
+    /// `StatsRewriteRule` lookup (`falsify` / `satisfy`), enabling extension rules such as
+    /// `vortex-spatial` AABB pruning registered on `session`.
+    #[must_use]
+    pub fn compile_emit_with_session(
+        filter: Option<BoundExpression>,
+        emit: Emit,
+        session: &vortex_session::VortexSession,
+    ) -> Self {
+        Self::compile_emit_inner(filter, emit, None, Some(session))
     }
 
     fn compile_emit_inner(
         filter: Option<BoundExpression>,
         emit: Emit,
         explicit_project_masks: Option<&[FieldMask]>,
+        session: Option<&vortex_session::VortexSession>,
     ) -> Self {
         let emit = Self::normalize_emit(emit);
         let raw_conjuncts: Vec<BoundExpression> = match &filter {
             Some(f) => Self::split_conjuncts(f),
             None => Vec::new(),
         };
-        let masks = QueryMasks::compute_for_emit_with_explicit_masks(
+        let mut masks = QueryMasks::compute_for_emit_with_explicit_masks(
             &raw_conjuncts,
             &emit,
             explicit_project_masks,
         );
         let extremal_self_prune_col = match &emit {
-            Emit::Project(_) => None,
+            Emit::Project(_) | Emit::GroupBy { .. } | Emit::Unnest(_) => None,
             Emit::Aggregate(reqs) => Self::compute_extremal_self_prune_col(reqs),
         };
 
         let mut slots_vec: Vec<FieldPath> = Vec::new();
         let mut slot_by_path: FxHashMap<FieldPath, SlotId> = FxHashMap::default();
-        for col_mask in [&masks.project_cols, &masks.agg_cols] {
+        for col_mask in [&masks.project_cols, &masks.agg_cols]
+            .into_iter()
+            .chain(masks.filter_cols.iter())
+        {
             if let Some(fms) = col_mask.field_masks() {
                 for fm in fms {
                     if let FieldMask::Exact(fp) | FieldMask::Prefix(fp) = fm
@@ -173,43 +252,594 @@ impl Blueprint {
             }
         }
 
-        let conjuncts = raw_conjuncts
+        let mut exec_ctx = ExecutionCtx::new(
+            session
+                .cloned()
+                .unwrap_or_else(|| EvidenceEvaluator::default_session().clone()),
+        );
+
+        let mut conjuncts: Vec<CompiledConjunct> = raw_conjuncts
             .into_iter()
             .zip(masks.filter_cols.iter().cloned())
             .map(|(eval, filter_cols)| {
-                let falsify_proof = EvidenceEvaluator::compile_falsify(&eval);
-                let satisfy_proof = EvidenceEvaluator::compile_satisfy(&eval);
-                let dict_pushdown = DictPushdownCompiler::check(&eval);
-                let single_col_expr = DictPushdownCompiler::rewrite_single_column(&eval);
-                let (single_col_falsify, single_col_satisfy) = match &single_col_expr {
-                    Some((_, col_expr)) => (
-                        EvidenceEvaluator::compile_falsify(col_expr),
-                        EvidenceEvaluator::compile_satisfy(col_expr),
-                    ),
-                    None => (None, None),
-                };
-                CompiledConjunct {
-                    eval,
-                    falsify_proof,
-                    satisfy_proof,
-                    filter_cols,
-                    dict_pushdown,
-                    single_col_expr,
-                    single_col_falsify,
-                    single_col_satisfy,
-                }
+                Self::compile_single_conjunct(eval, filter_cols, session, &mut exec_ctx)
             })
             .collect();
+        // Order single-path (and single-leaf) conjuncts ahead of multi-path conjuncts by default
+        // so cheap 1-column predicates narrow rows before decoding 2+ column predicates on the first morsel.
+        conjuncts.sort_by_key(|c| {
+            (
+                u8::from(c.single_path_expr.is_none()),
+                u8::from(QueryMasks::referenced_field_masks(&c.eval).len() > 1),
+            )
+        });
+        masks.filter_cols = conjuncts.iter().map(|c| c.filter_cols.clone()).collect();
+        let (dict_pushdown_only_paths, dict_pushdown_only_cols) =
+            Self::compute_dict_pushdown_only_paths(&emit, &conjuncts);
+        let dyn_updates = SharedDynamicUpdates(
+            conjuncts
+                .iter()
+                .map(|c| crate::plan::DynamicExprUpdates::new(&c.eval))
+                .collect(),
+        );
+
+        let unnest = match &emit {
+            Emit::Unnest(spec) => {
+                let split = QueryMasks::split_unnest_masks(spec);
+                let mut elem_conjuncts = Vec::new();
+                if let Some(ef) = &spec.element_filter {
+                    let raw_elem = Self::split_conjuncts(ef);
+                    let elem_masks_q = QueryMasks::compute_for_emit(
+                        &raw_elem,
+                        &Emit::Project(BoundExpression::new_root(
+                            Self::find_expr_root_dtype(ef)
+                                .cloned()
+                                .unwrap_or(DType::Null),
+                        )),
+                    );
+                    elem_conjuncts = raw_elem
+                        .into_iter()
+                        .zip(elem_masks_q.filter_cols)
+                        .map(|(eval, filter_cols)| {
+                            Self::compile_single_conjunct(eval, filter_cols, session, &mut exec_ctx)
+                        })
+                        .collect();
+                    elem_conjuncts.sort_by_key(|c| {
+                        (
+                            u8::from(c.single_path_expr.is_none()),
+                            u8::from(QueryMasks::referenced_field_masks(&c.eval).len() > 1),
+                        )
+                    });
+                }
+                Some(CompiledUnnest {
+                    masks: split,
+                    elem_conjuncts,
+                })
+            }
+            Emit::Project(_) | Emit::Aggregate(_) | Emit::GroupBy { .. } => None,
+        };
 
         Self {
             raw_filter: filter,
             conjuncts,
             masks,
             emit,
+            unnest,
             slots: Arc::from(slots_vec),
             slot_by_path,
             slot_by_field_id,
             extremal_self_prune_col,
+            dict_pushdown_only_cols,
+            dict_pushdown_only_paths,
+            dyn_updates,
+            skip_unselective_dynamic: false,
+        }
+    }
+
+    fn compile_single_conjunct(
+        eval: BoundExpression,
+        filter_cols: ColMask,
+        session: Option<&vortex_session::VortexSession>,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> CompiledConjunct {
+        let compile_falsify = |expr: &BoundExpression| match session {
+            Some(s) => EvidenceEvaluator::compile_falsify_with_session(expr, s),
+            None => EvidenceEvaluator::compile_falsify(expr),
+        };
+        let compile_satisfy = |expr: &BoundExpression| match session {
+            Some(s) => EvidenceEvaluator::compile_satisfy_with_session(expr, s),
+            None => EvidenceEvaluator::compile_satisfy(expr),
+        };
+
+        let is_dynamic = crate::plan::DynamicExprUpdates::new(&eval).is_some();
+        let snap = if is_dynamic {
+            Self::snapshot_dynamic_expr(&eval)
+        } else {
+            eval.clone()
+        };
+        let falsify_proof = compile_falsify(&snap);
+        // Dynamic conjuncts can tighten mid-scan (e.g. `lit(true) -> col <= X`), so never
+        // record cross-lease `satisfy` proofs that would mark queued future leases `All`.
+        let satisfy_proof = (!is_dynamic).then(|| compile_satisfy(&eval)).flatten();
+        let dict_pushdown = DictPushdownCompiler::check(&eval);
+        let dict_pushdown_path = DictPushdownCompiler::check_path(&eval);
+
+        let single_col_expr = DictPushdownCompiler::rewrite_single_column(&eval);
+        let (single_col_falsify, single_col_satisfy) = match &single_col_expr {
+            Some((_, col_expr)) => {
+                let col_snap = if is_dynamic {
+                    Self::snapshot_dynamic_expr(col_expr)
+                } else {
+                    col_expr.clone()
+                };
+                (
+                    compile_falsify(&col_snap),
+                    (!is_dynamic).then(|| compile_satisfy(col_expr)).flatten(),
+                )
+            }
+            None => (None, None),
+        };
+
+        let root_dt = Self::find_expr_root_dtype(&eval);
+        let single_path_expr = DictPushdownCompiler::rewrite_single_field_path(&eval);
+        let (single_path_falsify, single_path_satisfy, single_path_null_can_satisfy) =
+            match &single_path_expr {
+                Some((fp, path_expr)) => {
+                    let path_snap = if is_dynamic {
+                        Self::snapshot_dynamic_expr(path_expr)
+                    } else {
+                        path_expr.clone()
+                    };
+                    let null_sat = if root_dt.is_none_or(|dt| Self::path_has_nullable_ancestor(dt, fp))
+                    {
+                        Self::leaf_expr_null_can_satisfy(&path_snap, exec_ctx)
+                    } else {
+                        true
+                    };
+                    (
+                        compile_falsify(&path_snap),
+                        (!is_dynamic).then(|| compile_satisfy(path_expr)).flatten(),
+                        null_sat,
+                    )
+                }
+                None => (None, None, true),
+            };
+
+        CompiledConjunct {
+            eval,
+            falsify_proof,
+            satisfy_proof,
+            filter_cols,
+            dict_pushdown,
+            dict_pushdown_path,
+            single_col_expr,
+            single_col_falsify,
+            single_col_satisfy,
+            single_path_expr,
+            single_path_falsify,
+            single_path_satisfy,
+            single_path_null_can_satisfy,
+            advisory_dynamic: false,
+        }
+    }
+
+    /// Returns `true` when any enclosing struct along `path` in `root_dtype` (excluding the leaf
+    /// itself) is nullable. When `false`, `any_ancestor_nullable` can never trigger at runtime so
+    /// compile-time 1-row `NULL` probing (`leaf_expr_null_can_satisfy`) is skipped cleanly.
+    #[must_use]
+    pub(crate) fn path_has_nullable_ancestor(root_dtype: &DType, path: &FieldPath) -> bool {
+        let mut cur = root_dtype.clone();
+        for part in path.parts() {
+            if cur.is_nullable() {
+                return true;
+            }
+            let Field::Name(name) = part else {
+                return true;
+            };
+            let Some(sf) = cur.as_struct_fields_opt() else {
+                return true;
+            };
+            let Some(next) = sf.field(name) else {
+                return true;
+            };
+            cur = next;
+        }
+        false
+    }
+
+    /// Evaluates `leaf_expr` (rooted at the target column's `DType`) on a 1-row `NULL` scalar to
+    /// test whether a `NULL` leaf (caused by a `NULL` enclosing struct) can ever evaluate to `true`.
+    pub(crate) fn leaf_expr_null_can_satisfy(
+        leaf_expr: &BoundExpression,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> bool {
+        let Some(root_dt) = Self::find_expr_root_dtype(leaf_expr) else {
+            return true;
+        };
+        let null_arr = ConstantArray::new(Scalar::null(root_dt.as_nullable()), 1).into_array();
+        let Ok(applied) = apply_bound_rebound(null_arr, leaf_expr) else {
+            return true;
+        };
+        let Ok(bools) = applied.execute::<BoolArray>(exec_ctx) else {
+            return true;
+        };
+        let Ok(mask) = bools.to_mask_fill_null_false(exec_ctx) else {
+            return true;
+        };
+        mask.true_count() > 0
+    }
+
+    /// Enables or disables adaptive unselective backoff for advisory dynamic conjuncts
+    /// (`DynamicExpression` / `DynamicComparison`).
+    ///
+    /// Off by default so exact dynamic filters are never skipped; enable ONLY when the producer
+    /// (e.g. DataFusion `SortExec(TopK)` or `HashJoinExec`) re-applies the dynamic predicate upstream.
+    #[must_use]
+    pub fn with_skip_unselective_dynamic(mut self, enabled: bool) -> Self {
+        self.skip_unselective_dynamic = enabled;
+        let can_skip = enabled && matches!(self.emit, Emit::Project(_) | Emit::Unnest(_));
+        for conj in &mut self.conjuncts {
+            conj.advisory_dynamic = can_skip && Self::is_pure_dynamic_conjunct(&conj.eval);
+        }
+        self
+    }
+
+    /// Returns whether adaptive unselective dynamic-filter backoff is enabled on this `Blueprint`.
+    #[inline]
+    #[must_use]
+    pub const fn skip_unselective_dynamic(&self) -> bool {
+        self.skip_unselective_dynamic
+    }
+
+    /// Returns the shared monotonic `DynamicExprUpdates` trackers aligned 1-to-1 with `conjuncts`.
+    #[inline]
+    #[must_use]
+    pub fn dyn_updates(&self) -> &Arc<[Option<crate::plan::DynamicExprUpdates>]> {
+        &self.dyn_updates.0
+    }
+
+    /// Returns `true` if `Plan::Dict` `values` for top-level `field` should be eagerly
+    /// canonicalized via `CanonicalSlots` (i.e. `false` when `field` is only consumed via
+    /// negative-cost safe pushdown projection subexpressions such as `byte_length`).
+    #[inline]
+    #[must_use]
+    pub fn should_canonicalize_dict_field(&self, field: FieldId) -> bool {
+        !self.dict_pushdown_only_cols.contains(&field)
+    }
+
+    /// Returns `true` if `Plan::Dict` `values` at `path` should be eagerly canonicalized via
+    /// `CanonicalSlots` (`false` when `path` is only consumed via negative-cost safe pushdown
+    /// projection subexpressions at any struct nesting depth).
+    #[inline]
+    #[must_use]
+    pub fn should_canonicalize_dict_path(&self, path: &FieldPath) -> bool {
+        !self.dict_pushdown_only_paths.contains(path)
+    }
+
+    /// Returns `true` if any column or nested path in this blueprint skips eager `Dict::values`
+    /// canonicalization in favor of pushdown projection evaluation.
+    #[inline]
+    #[must_use]
+    pub fn has_dict_projection_pushdown(&self) -> bool {
+        !self.dict_pushdown_only_paths.is_empty()
+    }
+
+    /// Snapshots any live `DynamicComparison` or `DynamicExpression` nodes inside `expr` into
+    /// their current concrete `BoundExpression`s at the time of the call.
+    ///
+    /// Used both to refresh zone-pruning proofs (`falsify_proof`) when `dyn_gen` advances and to
+    /// populate live concrete predicates in [`crate::plan::ScanQuery::filters`] for `LazyNode` /
+    /// `PlanSequence` expansion.
+    #[must_use]
+    pub fn snapshot_dynamic_expr(expr: &BoundExpression) -> BoundExpression {
+        if crate::plan::DynamicExprUpdates::new(expr).is_none() {
+            return expr.clone();
+        }
+        Self::snapshot_dynamic_node(expr)
+    }
+
+    fn snapshot_dynamic_node(node: &BoundExpression) -> BoundExpression {
+        if let Some(dyn_cmp) = node.as_opt::<DynamicComparison>()
+            && node.children().len() == 1
+        {
+            let lhs = Self::snapshot_dynamic_node(node.child(0));
+            return match dyn_cmp.scalar() {
+                Some(scalar) => bound_cmp_mode(
+                    dyn_cmp.operator(),
+                    dyn_cmp.compare_mode(),
+                    lhs,
+                    bound_lit(scalar),
+                ),
+                None => bound_lit(Scalar::bool(dyn_cmp.default(), node.dtype().nullability())),
+            };
+        }
+        if let Some(dyn_expr) = node.as_opt::<DynamicExpression>() {
+            let snapped_children: Vec<BoundExpression> = node
+                .children()
+                .iter()
+                .map(Self::snapshot_dynamic_node)
+                .collect();
+            let child_dtypes: Vec<DType> = snapped_children
+                .iter()
+                .map(|c| c.dtype().clone())
+                .collect();
+            let names: FieldNames = (0..child_dtypes.len()).map(input_field_name).collect();
+            let input_scope = DType::Struct(
+                StructFields::new(names, child_dtypes),
+                Nullability::NonNullable,
+            );
+            if let Ok(cur_pred) = dyn_expr
+                .current(&input_scope)
+                .and_then(|e| e.optimize_recursive())
+                && let Ok(rebound) = cur_pred.transform_down(|sub| {
+                    if let Some(fname) = sub.as_opt::<GetItem>()
+                        && sub.children().len() == 1
+                        && sub.child(0).is_root()
+                        && let Ok(idx) = fname.as_ref().parse::<usize>()
+                        && let Some(arg) = snapped_children.get(idx)
+                    {
+                        return Ok(Transformed::yes(arg.clone()));
+                    }
+                    Ok(Transformed::no(sub))
+                })
+            {
+                return rebound.into_inner();
+            }
+        }
+        if node.children().is_empty() {
+            return node.clone();
+        }
+        let mut changed = false;
+        let mut new_children = Vec::with_capacity(node.children().len());
+        for child in node.children() {
+            let next = Self::snapshot_dynamic_node(child);
+            if next != *child {
+                changed = true;
+            }
+            new_children.push(next);
+        }
+        if !changed {
+            return node.clone();
+        }
+        node.clone()
+            .with_children(new_children)
+            .unwrap_or_else(|_| node.clone())
+    }
+
+    /// Returns `true` iff `expr` consists solely of `DynamicExpression` / `DynamicComparison`
+    /// predicates (or `Boolean::And` combinations thereof), ensuring exact static predicates or
+    /// mixed `static OR dynamic` disjunctions are NEVER treated as skippable advisory filters.
+    #[must_use]
+    pub fn is_pure_dynamic_conjunct(expr: &BoundExpression) -> bool {
+        if expr.is::<DynamicComparison>() || expr.is::<DynamicExpression>() {
+            return true;
+        }
+        if matches!(expr.as_opt::<Boolean>(), Some(BooleanOperator::And))
+            && !expr.children().is_empty()
+        {
+            return expr.children().iter().all(Self::is_pure_dynamic_conjunct);
+        }
+        false
+    }
+
+    /// Mirrors `v1` `DictReader::is_safe_on_values`: returns `true` when evaluating `node` on all
+    /// dictionary `values` (`0..D`) is infallible and (when `nullable_codes` is `true`) null-strict.
+    #[must_use]
+    pub fn is_safe_dict_values_node(node: &BoundExpression, nullable_codes: bool) -> bool {
+        let Some(scalar_fn) = node.as_scalar() else {
+            return true;
+        };
+        let signature = scalar_fn.signature();
+        if nullable_codes && !signature.is_strict() {
+            return false;
+        }
+        if signature.is_infallible() {
+            return true;
+        }
+        if scalar_fn.is::<Cast>() && !node.children().is_empty() {
+            let child = node.child(0);
+            let from = child.dtype();
+            let to = node.dtype();
+            let null_safe = to.is_nullable() || !from.is_nullable();
+            // Any in-memory Vortex string/binary value has `byte_length <= isize::MAX <= i64::MAX`,
+            // so `cast(byte_length(x), i64/u64)` cannot fail on any dictionary entry even when
+            // `!all_values_referenced` (e.g. DuckDB ClickBench Q27 `cast(byte_length($.URL) as i64?)`).
+            let byte_len_int64_safe = child.as_opt::<ByteLength>().is_some()
+                && matches!(to, DType::Primitive(PType::I64 | PType::U64, _));
+            return null_safe && (cast_is_infallible_for_values(from, to) || byte_len_int64_safe);
+        }
+        false
+    }
+
+    /// Returns `true` when a single-column expression `col_expr` (where `root()` is the column)
+    /// contains at least one negative-cost scalar function (`byte_length`, `ext_storage`, nested
+    /// `get_item`), references `root()`, contains no `row_idx`, and every node in `col_expr`
+    /// passes [`Self::is_safe_dict_values_node`].
+    #[must_use]
+    pub fn is_dict_pushable_col_expr(col_expr: &BoundExpression, nullable_codes: bool) -> bool {
+        if col_expr.is_root() || col_expr.is::<Literal>() {
+            return false;
+        }
+        let mut refs_root = false;
+        let mut has_neg_cost = false;
+        let mut all_safe = true;
+        let _ = pre_order_visit_down(col_expr, |node: &BoundExpression| {
+            if node.is_root() {
+                refs_root = true;
+                return Ok(TraversalOrder::Continue);
+            }
+            if let Some(sf) = node.as_scalar() {
+                if sf.id().as_ref() == "vortex.row_idx" {
+                    all_safe = false;
+                    return Ok(TraversalOrder::Stop);
+                }
+                if !sf.is::<Literal>() && is_negative_cost(sf.id()) {
+                    has_neg_cost = true;
+                }
+            }
+            if !Self::is_safe_dict_values_node(node, nullable_codes) {
+                all_safe = false;
+                return Ok(TraversalOrder::Stop);
+            }
+            Ok(TraversalOrder::Continue)
+        });
+        refs_root && has_neg_cost && all_safe
+    }
+
+    fn compute_dict_pushdown_only_paths(
+        emit: &Emit,
+        conjuncts: &[CompiledConjunct],
+    ) -> (FxHashSet<FieldPath>, FxHashSet<FieldId>) {
+        let Emit::Project(proj_expr) = emit else {
+            return (FxHashSet::default(), FxHashSet::default());
+        };
+        let Some(root_dt) = Self::find_expr_root_dtype(proj_expr) else {
+            return (FxHashSet::default(), FxHashSet::default());
+        };
+        let mut pushable = FxHashSet::default();
+        let mut non_pushable = FxHashSet::default();
+        Self::collect_dict_path_usage(proj_expr, &mut pushable, &mut non_pushable);
+        if pushable.is_empty() {
+            return (FxHashSet::default(), FxHashSet::default());
+        }
+        // Exclude paths also read by multi-path residual filters.
+        for conj in conjuncts {
+            if conj.single_path_expr.is_none() {
+                for mask in QueryMasks::referenced_field_masks(&conj.eval) {
+                    match mask {
+                        FieldMask::All => {
+                            Self::mark_non_pushable_subtree(
+                                &FieldPath::root(),
+                                root_dt,
+                                &mut non_pushable,
+                            );
+                        }
+                        FieldMask::Exact(fp) | FieldMask::Prefix(fp) => {
+                            let parts = fp.parts();
+                            for k in 1..parts.len() {
+                                non_pushable.insert(FieldPath::from(parts[..k].to_vec()));
+                            }
+                            if let Some(sub_dt) = Self::resolve_path_dtype(root_dt, &fp) {
+                                Self::mark_non_pushable_subtree(&fp, &sub_dt, &mut non_pushable);
+                            } else {
+                                non_pushable.insert(fp);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pushable.retain(|p| !non_pushable.contains(p));
+        let mut cols = FxHashSet::default();
+        match root_dt {
+            DType::Struct(sf, _) => {
+                for fp in &pushable {
+                    if let [Field::Name(name)] = fp.parts()
+                        && let Some(idx) = sf.find(name)
+                    {
+                        cols.insert(FieldId(idx));
+                    }
+                }
+            }
+            _ => {
+                if pushable.contains(&FieldPath::root()) {
+                    cols.insert(FieldId(0));
+                }
+            }
+        }
+        (pushable, cols)
+    }
+
+    fn resolve_path_dtype(root_dt: &DType, path: &FieldPath) -> Option<DType> {
+        let mut cur = root_dt.clone();
+        for part in path.parts() {
+            let Field::Name(name) = part else {
+                return None;
+            };
+            let sf = cur.as_struct_fields_opt()?;
+            let idx = sf.find(name)?;
+            cur = sf.field_by_index(idx)?;
+        }
+        Some(cur)
+    }
+
+    fn mark_non_pushable_subtree(
+        base: &FieldPath,
+        dtype: &DType,
+        non_pushable: &mut FxHashSet<FieldPath>,
+    ) {
+        non_pushable.insert(base.clone());
+        if let DType::Struct(sf, _) = dtype {
+            for (idx, fname) in sf.names().iter().enumerate() {
+                let child_fp = base.clone().push(Field::Name(fname.clone()));
+                if let Some(ft) = sf.field_by_index(idx) {
+                    Self::mark_non_pushable_subtree(&child_fp, &ft, non_pushable);
+                } else {
+                    non_pushable.insert(child_fp);
+                }
+            }
+        }
+    }
+
+    fn find_expr_root_dtype(expr: &BoundExpression) -> Option<&DType> {
+        if expr.is_root() {
+            return Some(expr.dtype());
+        }
+        for child in expr.children() {
+            if let Some(dt) = Self::find_expr_root_dtype(child) {
+                return Some(dt);
+            }
+        }
+        None
+    }
+
+    fn collect_dict_path_usage(
+        node: &BoundExpression,
+        pushable: &mut FxHashSet<FieldPath>,
+        non_pushable: &mut FxHashSet<FieldPath>,
+    ) {
+        if let Some(FieldSelection::Include(fields)) = node.as_opt::<Select>()
+            && node.children().len() == 1
+            && let Some(base_fp) = FieldMaskOps::pure_field_path(node.child(0))
+        {
+            let base_parts = base_fp.parts();
+            for k in 1..=base_parts.len() {
+                pushable.insert(FieldPath::from(base_parts[..k].to_vec()));
+            }
+            let child_sf = node.child(0).dtype().as_struct_fields_opt();
+            for fname in fields.iter() {
+                let sub_fp = base_fp.clone().push(Field::Name(fname.clone()));
+                if let Some(sf) = child_sf
+                    && let Some(idx) = sf.find(fname)
+                    && let Some(ft) = sf.field_by_index(idx)
+                {
+                    Self::mark_non_pushable_subtree(&sub_fp, &ft, non_pushable);
+                } else {
+                    non_pushable.insert(sub_fp);
+                }
+            }
+            return;
+        }
+        if let Some((fp, col_expr)) = DictPushdownCompiler::rewrite_single_field_path(node) {
+            if Self::is_dict_pushable_col_expr(&col_expr, true) {
+                let parts = fp.parts();
+                for k in 1..parts.len() {
+                    pushable.insert(FieldPath::from(parts[..k].to_vec()));
+                }
+                pushable.insert(fp);
+                return;
+            }
+            if col_expr.is_root() {
+                let parts = fp.parts();
+                for k in 1..parts.len() {
+                    pushable.insert(FieldPath::from(parts[..k].to_vec()));
+                }
+                Self::mark_non_pushable_subtree(&fp, node.dtype(), non_pushable);
+                return;
+            }
+        }
+        for child in node.children() {
+            Self::collect_dict_path_usage(child, pushable, non_pushable);
         }
     }
 
@@ -224,12 +854,14 @@ impl Blueprint {
     #[must_use]
     pub fn with_filter(&self, filter: Option<BoundExpression>) -> Self {
         Self::compile_emit(filter, self.emit.clone())
+            .with_skip_unselective_dynamic(self.skip_unselective_dynamic)
     }
 
     /// Returns a copy of this `Blueprint` re-compiled for `emit` while preserving `self.raw_filter`.
     #[must_use]
     pub fn with_emit(&self, emit: Emit) -> Self {
         Self::compile_emit(self.raw_filter.clone(), emit)
+            .with_skip_unselective_dynamic(self.skip_unselective_dynamic)
     }
 
     /// Returns `true` iff `self.emit` is [`Emit::Aggregate`].
@@ -239,23 +871,73 @@ impl Blueprint {
         matches!(self.emit, Emit::Aggregate(_))
     }
 
+    /// Returns `true` iff `self.emit` is [`Emit::GroupBy`].
+    #[inline]
+    #[must_use]
+    pub const fn is_group_by(&self) -> bool {
+        matches!(self.emit, Emit::GroupBy { .. })
+    }
+
+    /// Returns `true` iff `self.emit` is [`Emit::Unnest`].
+    #[inline]
+    #[must_use]
+    pub const fn is_unnest(&self) -> bool {
+        matches!(self.emit, Emit::Unnest(_))
+    }
+
+    /// Returns the [`UnnestSpec`] when `self.emit` is [`Emit::Unnest`].
+    #[inline]
+    #[must_use]
+    pub fn unnest_spec(&self) -> Option<&UnnestSpec> {
+        match &self.emit {
+            Emit::Unnest(spec) => Some(spec.as_ref()),
+            Emit::Project(_) | Emit::Aggregate(_) | Emit::GroupBy { .. } => None,
+        }
+    }
+
+    /// Returns the precompiled [`CompiledUnnest`] when `self.emit` is [`Emit::Unnest`].
+    #[inline]
+    #[must_use]
+    pub const fn compiled_unnest(&self) -> Option<&CompiledUnnest> {
+        self.unnest.as_ref()
+    }
+
+    /// Returns `true` iff `self.emit` is [`Emit::Aggregate`] or [`Emit::GroupBy`] (both benefit
+    /// from per-zone statistics for 0-I/O satisfied-zone folding).
+    #[inline]
+    #[must_use]
+    pub const fn uses_zone_aggregates(&self) -> bool {
+        matches!(self.emit, Emit::Aggregate(_) | Emit::GroupBy { .. })
+    }
+
     /// Returns the projection [`BoundExpression`] when `self.emit` is [`Emit::Project`].
     #[inline]
     #[must_use]
     pub const fn projection(&self) -> Option<&BoundExpression> {
         match &self.emit {
             Emit::Project(expr) => Some(expr),
-            Emit::Aggregate(_) => None,
+            Emit::Aggregate(_) | Emit::GroupBy { .. } | Emit::Unnest(_) => None,
         }
     }
 
-    /// Returns the slice of [`AggRequest`]s when `self.emit` is [`Emit::Aggregate`], or `&[]` for `Emit::Project`.
+    /// Returns the slice of [`AggRequest`]s when `self.emit` is [`Emit::Aggregate`] or
+    /// [`Emit::GroupBy`], or `&[]` for `Emit::Project` / `Emit::Unnest`.
     #[inline]
     #[must_use]
     pub fn aggregates(&self) -> &[AggRequest] {
         match &self.emit {
-            Emit::Project(_) => &[],
-            Emit::Aggregate(reqs) => reqs,
+            Emit::Project(_) | Emit::Unnest(_) => &[],
+            Emit::Aggregate(reqs) | Emit::GroupBy { aggs: reqs, .. } => reqs,
+        }
+    }
+
+    /// Returns the `(keys, aggs)` pair when `self.emit` is [`Emit::GroupBy`].
+    #[inline]
+    #[must_use]
+    pub fn group_by(&self) -> Option<(&[BoundExpression], &[AggRequest])> {
+        match &self.emit {
+            Emit::GroupBy { keys, aggs } => Some((keys.as_slice(), aggs.as_slice())),
+            Emit::Project(_) | Emit::Aggregate(_) | Emit::Unnest(_) => None,
         }
     }
 
@@ -263,6 +945,74 @@ impl Blueprint {
     #[must_use]
     pub fn slot_for_path(&self, path: &FieldPath) -> Option<SlotId> {
         self.slot_by_path.get(path).copied()
+    }
+
+    /// Returns the set of top-level struct [`FieldId`]s that can actually benefit from per-zone
+    /// statistics (`falsify`, `satisfy`, dynamic filter updates, or aggregate pushdown).
+    ///
+    /// Callers can pass `.with_skip_zone_evidence(cols.is_empty())` and
+    /// `.with_zone_evidence_cols((!cols.is_empty()).then(|| Arc::new(cols)))` to skip constructing
+    /// `VortexZoneSource` wrappers on unfiltered scans, unprunable predicates (e.g. `%substr%`
+    /// `LIKE`), and projection-only columns.
+    #[must_use]
+    pub fn zone_evidence_field_ids(&self, root_dtype: &DType) -> rustc_hash::FxHashSet<FieldId> {
+        let mut cols = rustc_hash::FxHashSet::default();
+        for c in &self.conjuncts {
+            if c.falsify_proof.is_some()
+                || c.satisfy_proof.is_some()
+                || c.single_path_falsify.is_some()
+                || c.single_path_satisfy.is_some()
+                || crate::plan::DynamicExprUpdates::new(&c.eval).is_some()
+            {
+                let masks = c.filter_cols.to_field_masks(root_dtype);
+                for idx in crate::plan::FieldMaskOps::resolve_struct_indices(root_dtype, &masks) {
+                    cols.insert(FieldId(idx));
+                }
+            }
+        }
+        if self.is_aggregate() {
+            let masks = self.masks.agg_cols.to_field_masks(root_dtype);
+            for idx in crate::plan::FieldMaskOps::resolve_struct_indices(root_dtype, &masks) {
+                cols.insert(FieldId(idx));
+            }
+        }
+        if self.is_group_by() {
+            let masks = self.masks.project_cols.to_field_masks(root_dtype);
+            for idx in crate::plan::FieldMaskOps::resolve_struct_indices(root_dtype, &masks) {
+                cols.insert(FieldId(idx));
+            }
+        }
+        if let (Emit::Unnest(spec), Some(cu)) = (&self.emit, &self.unnest)
+            && cu.elem_conjuncts.iter().any(|c| {
+                c.falsify_proof.is_some()
+                    || c.satisfy_proof.is_some()
+                    || c.single_path_falsify.is_some()
+                    || c.single_path_satisfy.is_some()
+                    || crate::plan::DynamicExprUpdates::new(&c.eval).is_some()
+            })
+            && let Some(Field::Name(top)) = spec.list_path.parts().first()
+            && let Some(sf) = root_dtype.as_struct_fields_opt()
+            && let Some(idx) = sf.find(top)
+        {
+            cols.insert(FieldId(idx));
+        }
+        cols
+    }
+
+    /// Returns the sorted top-level struct [`FieldId`]s referenced by this query's filter,
+    /// projection, or aggregates (used by layout lowerers to compute chunk split boundaries from
+    /// the actual touched columns rather than an arbitrary column prefix).
+    #[must_use]
+    pub fn referenced_field_ids(&self, root_dtype: &DType) -> Vec<FieldId> {
+        let masks = self.masks.total_cols.to_field_masks(root_dtype);
+        let mut ids: Vec<FieldId> =
+            crate::plan::FieldMaskOps::resolve_struct_indices(root_dtype, &masks)
+                .into_iter()
+                .map(FieldId)
+                .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
     }
 
     /// Returns a collision-free [`SlotId`] for top-level `field_id` (used by `ColumnCache`).
@@ -284,11 +1034,20 @@ impl Blueprint {
     /// Normalizes `Select(Exclude)` into `Select(Include)` so `Worker::decode_lease` can decode
     /// strictly the included fields without `Select::execute` failing on pruned excluded fields.
     fn normalize_emit(emit: Emit) -> Emit {
-        let Emit::Project(proj) = emit else {
-            return emit;
-        };
-        let normalized = proj
-            .clone()
+        match emit {
+            Emit::Project(proj) => Emit::Project(Self::normalize_select_exclude(proj)),
+            Emit::Unnest(mut spec) => {
+                spec.element_filter = spec.element_filter.map(Self::normalize_select_exclude);
+                spec.post_filter = spec.post_filter.map(Self::normalize_select_exclude);
+                spec.projection = Self::normalize_select_exclude(spec.projection);
+                Emit::Unnest(spec)
+            }
+            other @ (Emit::Aggregate(_) | Emit::GroupBy { .. }) => other,
+        }
+    }
+
+    fn normalize_select_exclude(expr: BoundExpression) -> BoundExpression {
+        expr.clone()
             .transform_down(|node| {
                 if let Some(selection @ FieldSelection::Exclude(_)) = node.as_opt::<Select>()
                     && !node.children().is_empty()
@@ -303,8 +1062,7 @@ impl Blueprint {
                 }
                 Ok(Transformed::no(node))
             })
-            .map_or(proj, Transformed::into_inner);
-        Emit::Project(normalized)
+            .map_or(expr, Transformed::into_inner)
     }
 
     fn split_conjuncts(expr: &BoundExpression) -> Vec<BoundExpression> {

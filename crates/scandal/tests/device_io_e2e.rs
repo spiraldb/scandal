@@ -10,6 +10,23 @@
 //! 5. Optional `#[cfg(feature = "vortex-io")]` `VortexReadAtDriver` & `SegmentSourceDriver` E2E
 //!    preserving `BufferHandle::Device` zero-copy across `Range`, `Suffix`, and `SegmentId` fetches.
 
+#![allow(
+    clippy::absolute_paths,
+    clippy::cast_possible_truncation,
+    clippy::clone_on_ref_ptr,
+    clippy::cognitive_complexity,
+    clippy::expect_used,
+    clippy::many_single_char_names,
+    clippy::new_ret_no_self,
+    clippy::panic,
+    clippy::redundant_clone,
+    clippy::tests_outside_test_module,
+    clippy::type_complexity,
+    clippy::unnecessary_fallible_conversions,
+    clippy::unwrap_used,
+    clippy::use_debug
+)]
+
 use std::any::Any;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
@@ -38,7 +55,9 @@ use scandal::io::{
     IoScheduler, MemoryPlacement, ObjectId, ObjectIdentity, ObjectSpec, PhysicalRead, Priority,
     ReadResult, ReadTarget,
 };
-use scandal::plan::{ColMask, EvalCx, FieldId, FieldTable, LeafNode, Plan, ReadBuffers, RowSet};
+use scandal::plan::{
+    ColMask, EvalCx, FieldId, FieldTable, LeafNode, Plan, ReadBuffers, RowSet,
+};
 use scandal::scan::{OrderMode, Progress, Scan};
 
 // ============================================================================
@@ -385,8 +404,12 @@ impl FieldTable for SingleColTable {
         &self.dtype
     }
 
-    fn fields(&self, masks: &[scandal::plan::FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
-        let indices = scandal::plan::FieldMaskOps::resolve_struct_indices(&self.dtype, masks);
+    fn fields(
+        &self,
+        masks: &[scandal::plan::FieldMask],
+    ) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+        let indices =
+            scandal::plan::FieldMaskOps::resolve_struct_indices(&self.dtype, masks);
         if indices.contains(&0) {
             Ok(vec![(0, Arc::clone(&self.col))])
         } else {
@@ -410,14 +433,12 @@ fn drive_scan(scan: &Scan, driver: &dyn HostIoDriver, nworkers: usize) -> Vortex
     let mut workers: Vec<_> = (0..nworkers).map(|_| scan.worker()).collect();
     let mut out_vals = Vec::new();
     let mut reads_buf = Vec::new();
-    let mut now_ns = 1_000_u64;
     let mut exec_ctx = ExecutionCtx::new(vortex_session::VortexSession::empty());
 
     for _ in 0..512 {
         let mut all_done = true;
         for w in &mut workers {
-            now_ns += 100;
-            match w.step(now_ns)? {
+            match w.step()? {
                 Progress::Batch(arr) => {
                     all_done = false;
                     if !arr.is_empty() {
@@ -959,10 +980,10 @@ mod tests {
     #[cfg(feature = "vortex-io")]
     #[test]
     fn vortex_read_at_and_segment_source_drivers_preserve_device_buffers() -> VortexResult<()> {
-        use scandal::host::{SegmentSourceDriver, VortexReadAtDriver};
         use vortex_io::VortexReadAt;
         use vortex_io::segments::{SegmentId, SegmentSource};
         use vortex_io_mocks::{MockGpuVortexReadAt, MockHybridSegmentSource};
+        use scandal::host::{SegmentSourceDriver, VortexReadAtDriver};
 
         let host_copies = Arc::new(AtomicUsize::new(0));
 

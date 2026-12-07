@@ -11,7 +11,7 @@ probe = ["scandal/probe"]
 semi-join = ["probe"]
 
 [dependencies]
-scandal = { path = "../scandal", default-features = false }
+scandal = { workspace = true }
 parquet = { workspace = true, features = ["experimental", "variant_experimental", "arrow_canonical_extension_types"] }
 arrow-array.workspace = true
 arrow-buffer.workspace = true

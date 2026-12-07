@@ -14,11 +14,11 @@ use vortex_array::arrays::{ConstantArray, StructArray};
 use vortex_array::buffer::BufferHandle;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, FieldPath};
-use vortex_array::expr::BoundExpression;
+use vortex_array::expr::{BoundExpression, ExactBoundExpr};
 use vortex_array::scalar::{PValue, Scalar};
 use vortex_array::serde::SerializedArray;
 use vortex_array::stats::{Precision, Stat};
-use vortex_array::{ArrayRef, IntoArray, VortexSessionExecute};
+use vortex_array::{ArrayRef, ExecutionCtx, IntoArray, VortexSessionExecute};
 use vortex_error::{VortexResult, vortex_bail};
 use vortex_file::{FileStatistics, Footer, SegmentSpec};
 use vortex_layout::layouts::chunked::Chunked;
@@ -26,13 +26,16 @@ use vortex_layout::layouts::flat::Flat;
 use vortex_layout::layouts::zoned::{MAX_IS_TRUNCATED, MIN_IS_TRUNCATED, Zoned};
 use vortex_layout::segments::SegmentSource;
 use vortex_layout::{LayoutId, LayoutRef};
+use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
 use scandal::compile::{CompiledConjunct, EvidenceEvaluator, ZoneStats};
-use scandal::io::{ByteRead, ObjectId, Priority, ReadBatchBuilder, ReadBatchStep, ReadTarget};
+use scandal::io::{
+    ByteRead, ObjectId, Priority, ReadBatchBuilder, ReadBatchStep, ReadTarget,
+};
 use scandal::plan::{
-    AggRequest, EvidenceCost, EvidenceSource, FieldId, FieldMaskOps, IoCx, Plan, ZoneBounds,
-    ZoneMask,
+    AggRequest, DynamicExprUpdates, EvidenceCost, EvidenceSource, FieldId, FieldMaskOps, IoCx,
+    Plan, ZoneBounds, ZoneMask,
 };
 
 use super::registry::{
@@ -46,7 +49,7 @@ pub struct ZonedLowerer;
 
 impl VortexLayoutLowerer for ZonedLowerer {
     fn id(&self) -> LayoutId {
-        LayoutId::new("vortex.zoned")
+        crate::layout_ids::zoned()
     }
 
     fn lower(&self, layout: &LayoutRef, cx: &VortexLowerCx<'_>) -> VortexResult<Arc<Plan>> {
@@ -65,14 +68,7 @@ impl VortexLayoutLowerer for ZonedLowerer {
             .max(1);
         let row_count = data.row_count();
         let stats_layout = cx.shared_state().get_or_try_slot(layout, 1)?;
-        let aggregate_fns = layout
-            .new_plan()
-            .ok()
-            .and_then(|p| {
-                p.as_opt::<vortex_scan::plan::Zoned>()
-                    .map(|z| Arc::clone(z.aggregate_fns()))
-            })
-            .unwrap_or_default();
+        let aggregate_fns = cx.shared_state().get_or_init_zoned_agg_fns(layout);
         let zone_base_idx = match cx.row_window() {
             None => Some(0usize),
             Some(win)
@@ -87,6 +83,7 @@ impl VortexLayoutLowerer for ZonedLowerer {
         let evidence = Arc::new(VortexZoneSource {
             zone_len,
             row_count,
+            full_row_count: layout.row_count(),
             col_dtype: data_layout.dtype().clone(),
             aggregate_fns,
             zone_base_idx,
@@ -110,7 +107,7 @@ pub struct LegacyStatsLowerer;
 
 impl VortexLayoutLowerer for LegacyStatsLowerer {
     fn id(&self) -> LayoutId {
-        LayoutId::new("vortex.stats")
+        crate::layout_ids::stats()
     }
 
     fn lower(&self, layout: &LayoutRef, cx: &VortexLowerCx<'_>) -> VortexResult<Arc<Plan>> {
@@ -125,6 +122,7 @@ impl VortexLayoutLowerer for LegacyStatsLowerer {
 pub struct VortexZoneSource {
     zone_len: u64,
     row_count: u64,
+    full_row_count: u64,
     col_dtype: DType,
     aggregate_fns: Arc<[AggregateFnRef]>,
     zone_base_idx: Option<usize>,
@@ -179,11 +177,36 @@ impl VortexZoneSource {
         &self.aggregate_fns
     }
 
+    fn stats_segment_id(&self) -> Option<u32> {
+        let sl = self.stats_layout.as_ref()?;
+        let _ = sl.as_opt::<Flat>()?;
+        sl.segment_ids().first().map(|id| **id)
+    }
+
+    fn full_file_view(&self) -> Self {
+        Self {
+            zone_len: self.zone_len,
+            row_count: self.full_row_count,
+            full_row_count: self.full_row_count,
+            col_dtype: self.col_dtype.clone(),
+            aggregate_fns: Arc::clone(&self.aggregate_fns),
+            zone_base_idx: Some(0),
+            stats_layout: self.stats_layout.clone(),
+            segments: Arc::clone(&self.segments),
+            segment_map: Arc::clone(&self.segment_map),
+            object_id: self.object_id,
+            shared_state: Arc::clone(&self.shared_state),
+            session: self.session.clone(),
+            cached_stats_table: OnceLock::new(),
+            cached_zone_stats: OnceLock::new(),
+        }
+    }
+
     fn try_decode_preloaded_stats(&self) -> VortexResult<Option<StructArray>> {
         if let Some(cached) = self.cached_stats_table.get() {
             return Ok(cached.clone());
         }
-        let Some(ref sl) = self.stats_layout else {
+        let Some(sl) = &self.stats_layout else {
             let _ = self.cached_stats_table.set(None);
             return Ok(None);
         };
@@ -198,7 +221,9 @@ impl VortexZoneSource {
         let raw_id = *seg_id;
         if let Some((table, z_stats)) = self.shared_state.decoded_zone_stats().get(raw_id) {
             let _ = self.cached_stats_table.set(Some(table.clone()));
-            let _ = self.cached_zone_stats.set(z_stats);
+            if !z_stats.is_empty() {
+                let _ = self.cached_zone_stats.set(z_stats);
+            }
             return Ok(Some(table));
         }
         let Some(handle) = self.shared_state.get_preloaded(raw_id) else {
@@ -206,25 +231,18 @@ impl VortexZoneSource {
         };
         let decoded = decode_flat_stats_handle(sl, flat, handle, &self.session)?;
         let mut ctx = self.session.create_execution_ctx();
-        let extracted: Arc<[ZoneStats]> = Arc::from(extract_zone_stats_from_struct(
+        let prebuilt = Arc::new(build_prebuilt_from_struct(
             &decoded,
             &self.col_dtype,
             &mut ctx,
         )?);
-        let prebuilt = Arc::new(build_prebuilt_stat_columns(
-            &extracted,
-            &self.col_dtype,
-            self.zone_len,
-            self.zone_len.saturating_mul(extracted.len() as u64),
-        ));
         self.shared_state.decoded_zone_stats().insert_with_prebuilt(
             raw_id,
             decoded.clone(),
-            Arc::clone(&extracted),
+            Arc::from([]),
             prebuilt,
         );
         let _ = self.cached_stats_table.set(Some(decoded.clone()));
-        let _ = self.cached_zone_stats.set(extracted);
         Ok(Some(decoded))
     }
 
@@ -239,10 +257,9 @@ impl VortexZoneSource {
             ByteRead::range_aligned(spec.offset, spec.length, spec.alignment),
         );
         let mut b = ReadBatchBuilder::with_capacity(1);
-        b.add_fetch(target);
-        let batch = io.session_mut().submit_batch(b, Priority::Pioneer);
-        let scheduler = Arc::clone(io.scheduler());
-        scheduler.flush(io.session_mut(), None);
+        b.add_fetch_retained(target, true);
+        let batch = b.submit_into(io.session_mut(), Priority::Pioneer);
+        io.flush();
         Some(batch)
     }
 
@@ -260,52 +277,59 @@ impl VortexZoneSource {
         let Some(batch) = staged_batch else {
             return Ok(None);
         };
-        let Some(ref sl) = self.stats_layout else {
+        let Some(sl) = &self.stats_layout else {
             return Ok(None);
         };
         let Some(flat) = sl.as_opt::<Flat>() else {
             return Ok(None);
         };
-        let handle = std::future::poll_fn(|cx| match batch.poll() {
-            ReadBatchStep::Ready(Ok(mut bufs)) => {
-                if let Some(h) = bufs.pop() {
-                    std::task::Poll::Ready(Ok(h))
-                } else {
-                    std::task::Poll::Ready(Err(vortex_error::vortex_err!("empty zone ReadBatch")))
+        let handle = std::future::poll_fn(|cx| {
+            loop {
+                match batch.poll() {
+                    ReadBatchStep::Ready(Ok(mut bufs)) => {
+                        if let Some(h) = bufs.pop() {
+                            return std::task::Poll::Ready(Ok(h));
+                        }
+                        return std::task::Poll::Ready(Err(vortex_error::vortex_err!(
+                            "empty zone ReadBatch"
+                        )));
+                    }
+                    ReadBatchStep::Ready(Err(err)) => {
+                        return std::task::Poll::Ready(Err(vortex_error::vortex_err!("{err}")));
+                    }
+                    ReadBatchStep::Blocked(waiter) => {
+                        if waiter.register(cx.waker().clone()) {
+                            continue;
+                        }
+                        return std::task::Poll::Pending;
+                    }
                 }
-            }
-            ReadBatchStep::Ready(Err(err)) => {
-                std::task::Poll::Ready(Err(vortex_error::vortex_err!("{err}")))
-            }
-            ReadBatchStep::Blocked(waiter) => {
-                if waiter.register(cx.waker().clone()) {
-                    cx.waker().wake_by_ref();
-                }
-                std::task::Poll::Pending
             }
         })
         .await?;
+        if let Some(&seg_id) = sl.segment_ids().first()
+            && let Some((existing, z_stats)) = self.shared_state.decoded_zone_stats().get(*seg_id)
+        {
+            if !z_stats.is_empty() {
+                let _ = self.cached_zone_stats.set(z_stats);
+            }
+            let _ = self.cached_stats_table.set(Some(existing.clone()));
+            return Ok(Some(existing));
+        }
         let decoded = decode_flat_stats_handle(sl, flat, handle, &self.session)?;
         if let Some(&seg_id) = sl.segment_ids().first() {
             let mut ctx = self.session.create_execution_ctx();
-            let extracted: Arc<[ZoneStats]> = Arc::from(extract_zone_stats_from_struct(
+            let prebuilt = Arc::new(build_prebuilt_from_struct(
                 &decoded,
                 &self.col_dtype,
                 &mut ctx,
             )?);
-            let prebuilt = Arc::new(build_prebuilt_stat_columns(
-                &extracted,
-                &self.col_dtype,
-                self.zone_len,
-                self.zone_len.saturating_mul(extracted.len() as u64),
-            ));
             self.shared_state.decoded_zone_stats().insert_with_prebuilt(
                 *seg_id,
                 decoded.clone(),
-                Arc::clone(&extracted),
+                Arc::from([]),
                 prebuilt,
             );
-            let _ = self.cached_zone_stats.set(extracted);
         }
         let _ = self.cached_stats_table.set(Some(decoded.clone()));
         Ok(Some(decoded))
@@ -357,7 +381,7 @@ impl EvidenceSource for VortexZoneSource {
         if self.cached_stats_table.get().is_some() {
             return EvidenceCost::InMemory;
         }
-        let Some(ref sl) = self.stats_layout else {
+        let Some(sl) = &self.stats_layout else {
             return EvidenceCost::InMemory;
         };
         let Some(&seg_id) = sl.segment_ids().first() else {
@@ -401,11 +425,11 @@ impl EvidenceSource for VortexZoneSource {
         };
 
         Box::pin(async move {
-            if let Some(ref sl) = self.stats_layout
+            if let Some(sl) = &self.stats_layout
                 && let Some(&seg_id) = sl.segment_ids().first()
-                && let Some((_, z_arc, prebuilt)) =
+                && let Some((st, _, prebuilt)) =
                     self.shared_state.decoded_zone_stats().get_full(*seg_id)
-                && base_z.saturating_add(nzones) <= z_arc.len()
+                && base_z.saturating_add(nzones) <= st.len()
                 && let Some(arr) = lookup_prebuilt_stat(
                     &prebuilt,
                     &agg,
@@ -419,6 +443,20 @@ impl EvidenceSource for VortexZoneSource {
             let Some(st) = self.resolve_stats_table(pre_decoded, staged_batch).await? else {
                 return Ok(None);
             };
+            if let Some(sl) = &self.stats_layout
+                && let Some(&seg_id) = sl.segment_ids().first()
+                && let Some((cached_st, _, prebuilt)) =
+                    self.shared_state.decoded_zone_stats().get_full(*seg_id)
+                && base_z.saturating_add(nzones) <= cached_st.len()
+                && let Some(arr) = lookup_prebuilt_stat(
+                    &prebuilt,
+                    &agg,
+                    &stat_dtype,
+                    Some(base_z..(base_z + nzones)),
+                )?
+            {
+                return Ok(Some(arr));
+            }
             let z_stats = self.get_or_extract_zone_stats(&st)?;
             if base_z.saturating_add(nzones) <= z_stats.len() {
                 let slice_opts: Vec<Option<ZoneStats>> = z_stats[base_z..(base_z + nzones)]
@@ -442,11 +480,11 @@ impl EvidenceSource for VortexZoneSource {
                 .aggregate_fns
                 .iter()
                 .find(|stored| stored.can_satisfy(&agg) == AggregateFnSatisfaction::Exact)
-                .and_then(|stored| st.unmasked_field_by_name_opt(&stored.to_string()))
+                .and_then(|stored| st.unmasked_field_by_name_opt(stored.to_string()))
                 .or_else(|| {
                     self.aggregate_fns
                         .is_empty()
-                        .then(|| st.unmasked_field_by_name_opt(&agg.to_string()))
+                        .then(|| st.unmasked_field_by_name_opt(agg.to_string()))
                         .flatten()
                 });
             if let Some(col_arr) = matched_col
@@ -463,6 +501,54 @@ impl EvidenceSource for VortexZoneSource {
             }
             Ok(None)
         })
+    }
+
+    fn try_cached_proof(&self, proof: &BoundExpression, bounds: &ZoneBounds) -> Option<Mask> {
+        if DynamicExprUpdates::new(proof).is_some() {
+            return None;
+        }
+        let base_z = self.zone_base_idx?;
+        let seg_id = self.stats_segment_id()?;
+        let nzones = bounds.len();
+        let full = self
+            .shared_state
+            .get_zone_proof(seg_id, &ExactBoundExpr(proof.clone()))?;
+        (base_z.saturating_add(nzones) <= full.len()).then(|| full.slice(base_z..(base_z + nzones)))
+    }
+
+    fn eval_proof_cached<'a>(
+        &'a self,
+        proof: &'a BoundExpression,
+        bounds: &'a ZoneBounds,
+        io: &'a mut IoCx<'_>,
+        ctx: &'a mut ExecutionCtx,
+    ) -> Option<BoxFuture<'a, VortexResult<Option<Mask>>>> {
+        if DynamicExprUpdates::new(proof).is_some() {
+            return None;
+        }
+        let base_z = self.zone_base_idx?;
+        let seg_id = self.stats_segment_id()?;
+        let nzones = bounds.len();
+        Some(Box::pin(async move {
+            let key = ExactBoundExpr(proof.clone());
+            if let Some(full) = self.shared_state.get_zone_proof(seg_id, &key)
+                && base_z.saturating_add(nzones) <= full.len()
+            {
+                return Ok(Some(full.slice(base_z..(base_z + nzones))));
+            }
+            let full_view = self.full_file_view();
+            let full_bounds = full_view.zone_bounds();
+            let full_mask =
+                EvidenceEvaluator::eval_proof_uncached(proof, &full_view, &full_bounds, io, ctx)
+                    .await?;
+            self.shared_state
+                .insert_zone_proof(seg_id, key, full_mask.clone());
+            if base_z.saturating_add(nzones) <= full_mask.len() {
+                Ok(Some(full_mask.slice(base_z..(base_z + nzones))))
+            } else {
+                Ok(None)
+            }
+        }))
     }
 
     fn eval_aggregate(
@@ -526,11 +612,11 @@ impl EvidenceSource for VortexZoneSource {
                 .aggregate_fns
                 .iter()
                 .find(|stored| stored.can_satisfy(&req.func) == AggregateFnSatisfaction::Exact)
-                .and_then(|stored| st.unmasked_field_by_name_opt(&stored.to_string()))
+                .and_then(|stored| st.unmasked_field_by_name_opt(stored.to_string()))
                 .or_else(|| {
                     self.aggregate_fns
                         .is_empty()
-                        .then(|| st.unmasked_field_by_name_opt(&req.func.to_string()))
+                        .then(|| st.unmasked_field_by_name_opt(req.func.to_string()))
                         .flatten()
                 });
 
@@ -558,7 +644,7 @@ impl EvidenceSource for VortexZoneSource {
                 self.aggregate_fns
                     .iter()
                     .find(|stored| stored.as_opt::<Sum>() == Some(sum_v2_opts))
-                    .and_then(|stored| st.unmasked_field_by_name_opt(&stored.to_string()))
+                    .and_then(|stored| st.unmasked_field_by_name_opt(stored.to_string()))
                     .map(|c| canon_opt(Some(c), &mut ctx))
                     .transpose()?
                     .flatten()
@@ -579,7 +665,7 @@ impl EvidenceSource for VortexZoneSource {
                 let zone_rows = range.end - range.start;
                 let z_idx = base_z + z;
 
-                if let Some(ref s_col) = sum_col
+                if let Some(s_col) = &sum_col
                     && z_idx < s_col.len()
                     && let Some(nc) = z_stats.get(z_idx).and_then(|zs| zs.null_count)
                 {
@@ -679,7 +765,7 @@ impl VortexFileZoneSource {
 
         // 2. Bridge recorded `vortex.sum` + `vortex.null_count` into `SumV2` partial scalar!
         if let Some(sum_v2_opts) = req.func.as_opt::<SumV2>()
-            && let Some(ref zs) = z_stats
+            && let Some(zs) = &z_stats
             && let Some(nc) = zs.null_count
         {
             if nc == self.row_count {
@@ -888,7 +974,6 @@ impl VortexZonePruner {
     /// When `any_zone_satisfiable` is `false` and no dynamic filters are active, all surviving
     /// zones require row-level filter evaluation and zero zones can achieve `ConjunctSatisfaction::All`,
     /// allowing `ZonedLowerer` to skip redundant per-morsel `VortexZoneSource` wrappers.
-    #[expect(clippy::single_range_in_vec_init)]
     pub async fn prune_windows_cached(
         footer: &Footer,
         conjuncts: &[CompiledConjunct],
@@ -907,7 +992,6 @@ impl VortexZonePruner {
 
     /// Evaluates `conjuncts` using an optional [`DecodedZoneStatsCache`] (populating it on miss),
     /// returning `(surviving_windows, satisfiable_cols)`.
-    #[expect(clippy::single_range_in_vec_init)]
     pub async fn prune_windows_with_satisfiable_cols(
         footer: &Footer,
         conjuncts: &[CompiledConjunct],
@@ -927,7 +1011,10 @@ impl VortexZonePruner {
                 .iter()
                 .any(|c| c.falsify_proof.is_some() || c.satisfy_proof.is_some())
         {
-            return Ok((vec![0..full_rows], FxHashSet::default()));
+            return Ok((
+                std::iter::once(0..full_rows).collect(),
+                FxHashSet::default(),
+            ));
         }
 
         // Collect referenced filter columns from conjuncts with a falsify or satisfy proof.
@@ -967,7 +1054,7 @@ impl VortexZonePruner {
             );
             let file_bounds = file_source.zone_bounds();
             for c in conjuncts {
-                if let Some(ref proof) = c.falsify_proof
+                if let Some(proof) = &c.falsify_proof
                     && let Some(Ok(mask)) = EvidenceEvaluator::eval_proof_now(
                         proof,
                         &file_source,
@@ -975,7 +1062,7 @@ impl VortexZonePruner {
                         io,
                         &mut exec_ctx,
                     )
-                    && mask.len() > 0
+                    && !mask.is_empty()
                     && mask.value(0)
                 {
                     return Ok((Vec::new(), FxHashSet::default()));
@@ -999,7 +1086,10 @@ impl VortexZonePruner {
         .await?
         {
             if uniform_cols.is_empty() || nzones == 0 {
-                return Ok((vec![0..full_rows], FxHashSet::default()));
+                return Ok((
+                    std::iter::once(0..full_rows).collect(),
+                    FxHashSet::default(),
+                ));
             }
             let uniform_ev = VortexUniformZoneEvidence {
                 bounds: ZoneBounds::Fixed {
@@ -1011,7 +1101,7 @@ impl VortexZonePruner {
             };
             let mut falsified = vec![false; nzones];
             for c in conjuncts {
-                if let Some(ref proof) = c.falsify_proof
+                if let Some(proof) = &c.falsify_proof
                     && let Some(Ok(mask)) = EvidenceEvaluator::eval_proof_now(
                         proof,
                         &uniform_ev,
@@ -1034,7 +1124,7 @@ impl VortexZonePruner {
             let mut satisfiable_cols: FxHashSet<FieldId> = FxHashSet::default();
             if falsified.iter().any(|&f| !f) {
                 for c in conjuncts {
-                    if let Some(ref proof) = c.satisfy_proof
+                    if let Some(proof) = &c.satisfy_proof
                         && let Some(Ok(mask)) = EvidenceEvaluator::eval_proof_now(
                             proof,
                             &uniform_ev,
@@ -1110,7 +1200,10 @@ impl VortexZonePruner {
         }
 
         if col_zone_windows.is_empty() {
-            return Ok((vec![0..full_rows], FxHashSet::default()));
+            return Ok((
+                std::iter::once(0..full_rows).collect(),
+                FxHashSet::default(),
+            ));
         }
 
         split_points.sort_unstable();
@@ -1150,7 +1243,7 @@ impl VortexZonePruner {
         };
         let mut falsified = vec![false; nzones];
         for c in conjuncts {
-            if let Some(ref proof) = c.falsify_proof
+            if let Some(proof) = &c.falsify_proof
                 && let Some(Ok(mask)) = EvidenceEvaluator::eval_proof_now(
                     proof,
                     &elem_evidence,
@@ -1159,9 +1252,9 @@ impl VortexZonePruner {
                     &mut exec_ctx,
                 )
             {
-                for z in 0..nzones.min(mask.len()) {
+                for (z, f) in falsified.iter_mut().enumerate().take(nzones.min(mask.len())) {
                     if mask.value(z) {
-                        falsified[z] = true;
+                        *f = true;
                     }
                 }
             }
@@ -1170,7 +1263,7 @@ impl VortexZonePruner {
         let mut satisfiable_cols: FxHashSet<FieldId> = FxHashSet::default();
         if falsified.iter().any(|&f| !f) {
             for c in conjuncts {
-                if let Some(ref proof) = c.satisfy_proof
+                if let Some(proof) = &c.satisfy_proof
                     && let Some(Ok(mask)) = EvidenceEvaluator::eval_proof_now(
                         proof,
                         &elem_evidence,
@@ -1434,14 +1527,14 @@ fn extract_zone_stats_from_struct(
     let min_col = canon_opt(
         Stat::Min
             .aggregate_fn()
-            .and_then(|f| st.unmasked_field_by_name_opt(&f.to_string()))
+            .and_then(|f| st.unmasked_field_by_name_opt(f.to_string()))
             .or_else(|| st.unmasked_field_by_name_opt(Stat::Min.name())),
         ctx,
     )?;
     let max_col = canon_opt(
         Stat::Max
             .aggregate_fn()
-            .and_then(|f| st.unmasked_field_by_name_opt(&f.to_string()))
+            .and_then(|f| st.unmasked_field_by_name_opt(f.to_string()))
             .or_else(|| st.unmasked_field_by_name_opt(Stat::Max.name())),
         ctx,
     )?;
@@ -1450,14 +1543,14 @@ fn extract_zone_stats_from_struct(
     let nc_col = canon_opt(
         Stat::NullCount
             .aggregate_fn()
-            .and_then(|f| st.unmasked_field_by_name_opt(&f.to_string()))
+            .and_then(|f| st.unmasked_field_by_name_opt(f.to_string()))
             .or_else(|| st.unmasked_field_by_name_opt(Stat::NullCount.name())),
         ctx,
     )?;
     let nan_col = canon_opt(
         Stat::NaNCount
             .aggregate_fn()
-            .and_then(|f| st.unmasked_field_by_name_opt(&f.to_string()))
+            .and_then(|f| st.unmasked_field_by_name_opt(f.to_string()))
             .or_else(|| st.unmasked_field_by_name_opt(Stat::NaNCount.name())),
         ctx,
     )?;
@@ -1674,6 +1767,88 @@ async fn try_collect_uniform_prebuilt_cols(
         (Some(zl), Some(nz)) => Ok(Some((zl, nz, cols))),
         _ => Ok(None),
     }
+}
+
+/// Zero-copy columnar extraction of `min`, `max`, `null_count`, and `nan_count` directly from a
+/// decoded `ZonedLayout` `StructArray`, avoiding per-zone `Scalar` unpacking and array rebuilding
+/// on the 99% non-float, non-truncated common case.
+fn build_prebuilt_from_struct(
+    st: &StructArray,
+    col_dtype: &DType,
+    ctx: &mut vortex_array::ExecutionCtx,
+) -> VortexResult<PrebuiltZoneStatColumns> {
+    let n = st.len();
+    if n == 0 || col_dtype.is_struct() {
+        return Ok(PrebuiltZoneStatColumns {
+            col_dtype: Some(col_dtype.clone()),
+            ..PrebuiltZoneStatColumns::default()
+        });
+    }
+
+    let is_all_false_bool =
+        |col: Option<&ArrayRef>, ctx: &mut vortex_array::ExecutionCtx| -> VortexResult<bool> {
+            let Some(arr) = col else {
+                return Ok(true);
+            };
+            let b = arr
+                .clone()
+                .execute::<vortex_array::arrays::BoolArray>(ctx)?;
+            Ok(b.all_valid(ctx)? && b.into_bit_buffer().true_count() == 0)
+        };
+
+    let min_arr = if !col_dtype.is_float()
+        && is_all_false_bool(st.unmasked_field_by_name_opt(MIN_IS_TRUNCATED), ctx)?
+    {
+        Stat::Min
+            .aggregate_fn()
+            .and_then(|f| st.unmasked_field_by_name_opt(f.to_string()))
+            .or_else(|| st.unmasked_field_by_name_opt(Stat::Min.name()))
+            .cloned()
+    } else {
+        None
+    };
+
+    let max_arr = if !col_dtype.is_float()
+        && is_all_false_bool(st.unmasked_field_by_name_opt(MAX_IS_TRUNCATED), ctx)?
+    {
+        Stat::Max
+            .aggregate_fn()
+            .and_then(|f| st.unmasked_field_by_name_opt(f.to_string()))
+            .or_else(|| st.unmasked_field_by_name_opt(Stat::Max.name()))
+            .cloned()
+    } else {
+        None
+    };
+
+    let null_count_arr = Stat::NullCount
+        .aggregate_fn()
+        .and_then(|f| st.unmasked_field_by_name_opt(f.to_string()))
+        .or_else(|| st.unmasked_field_by_name_opt(Stat::NullCount.name()))
+        .cloned();
+
+    let nan_count_arr = if !col_dtype.is_float() {
+        Some(
+            ConstantArray::new(
+                Scalar::primitive(0u64, vortex_array::dtype::Nullability::Nullable),
+                n,
+            )
+            .into_array(),
+        )
+    } else {
+        Stat::NaNCount
+            .aggregate_fn()
+            .and_then(|f| st.unmasked_field_by_name_opt(f.to_string()))
+            .or_else(|| st.unmasked_field_by_name_opt(Stat::NaNCount.name()))
+            .cloned()
+    };
+
+    Ok(PrebuiltZoneStatColumns {
+        col_dtype: Some(col_dtype.clone()),
+        min_arr,
+        max_arr,
+        null_count_arr,
+        nan_count_arr,
+    })
 }
 
 fn build_prebuilt_stat_columns(

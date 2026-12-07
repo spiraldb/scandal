@@ -56,17 +56,16 @@ impl ParquetPageDecoder {
     fn supports_dtype(phys: PhysicalType, dtype: &DType) -> bool {
         match dtype {
             DType::Bool(_) => phys == PhysicalType::BOOLEAN,
-            DType::Primitive(p, _) => match (phys, p) {
+            DType::Primitive(p, _) => matches!(
+                (phys, p),
                 (
                     PhysicalType::INT32,
                     PType::I8 | PType::I16 | PType::I32 | PType::U8 | PType::U16 | PType::U32,
-                ) => true,
-                (PhysicalType::INT64, PType::I64 | PType::U64) => true,
-                (PhysicalType::FLOAT, PType::F32) => true,
-                (PhysicalType::DOUBLE, PType::F64) => true,
-                (PhysicalType::INT96, PType::I64) => true,
-                _ => false,
-            },
+                ) | (PhysicalType::INT64, PType::I64 | PType::U64)
+                    | (PhysicalType::FLOAT, PType::F32)
+                    | (PhysicalType::DOUBLE, PType::F64)
+                    | (PhysicalType::INT96, PType::I64)
+            ),
             DType::Decimal(..) => matches!(
                 phys,
                 PhysicalType::INT32 | PhysicalType::INT64 | PhysicalType::FIXED_LEN_BYTE_ARRAY

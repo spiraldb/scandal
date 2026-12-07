@@ -18,29 +18,29 @@ impl OrcStripeLayout {
     /// Emits `IndexStreams` and `StripeFooter` `IoRequest`s together so `IoScheduler`
     /// coalesces them into 1 `PhysicalRead` on S3 (`CoalesceConfig::object_store()`).
     pub fn emit_1rtt_metadata_reads(&self, base_req_id: u64, out: &mut Vec<IoRequest>) {
-        out.push(IoRequest {
-            request_id: IoRequestId(base_req_id),
-            target: ReadTarget {
-                object: self.object,
-                read: ByteRead::Range {
+        out.push(IoRequest::new(
+            IoRequestId(base_req_id),
+            ReadTarget::new(
+                self.object,
+                ByteRead::Range {
                     offset: self.index_offset,
                     len: self.index_len,
                     alignment: Alignment::new(1),
                 },
-            },
-            intent: IoIntent::Fetch(Priority::Pioneer),
-        });
-        out.push(IoRequest {
-            request_id: IoRequestId(base_req_id + 1),
-            target: ReadTarget {
-                object: self.object,
-                read: ByteRead::Range {
+            ),
+            IoIntent::Fetch(Priority::Pioneer),
+        ));
+        out.push(IoRequest::new(
+            IoRequestId(base_req_id + 1),
+            ReadTarget::new(
+                self.object,
+                ByteRead::Range {
                     offset: self.footer_offset,
                     len: self.footer_len,
                     alignment: Alignment::new(1),
                 },
-            },
-            intent: IoIntent::Fetch(Priority::Pioneer),
-        });
+            ),
+            IoIntent::Fetch(Priority::Pioneer),
+        ));
     }
 }

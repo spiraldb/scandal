@@ -56,7 +56,7 @@ use scandal::probe::{
     RowAddress,
 };
 use scandal_parquet::{ParquetPlanBuilder, ParquetSession};
-use scandal_vortex::{VortexDynamicZones, VortexPlanBuilder};
+use scandal_vortex::{VortexPlanBuilder};
 
 const ZONE_ROWS: usize = 512;
 const NUM_ZONES: usize = 16;

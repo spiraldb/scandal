@@ -29,6 +29,7 @@ use scandal_parquet::ParquetPlanBuilder;
 use vortex_array::buffer::BufferHandle;
 use vortex_arrow::ExecuteArrowExt;
 use vortex_buffer::ByteBuffer;
+use vortex_error::{VortexResult, vortex_err};
 use vortex_session::VortexSession;
 
 struct Rng(u64);
@@ -78,7 +79,10 @@ fn drive_scheduler(scheduler: &IoScheduler, obj_id: scandal::io::ObjectId, data:
     }
 }
 
-fn read_with_scandal(bytes: &Bytes, filter: Option<&Expression>) -> Option<RecordBatch> {
+fn read_with_scandal(
+    bytes: &Bytes,
+    filter: Option<&Expression>,
+) -> VortexResult<Option<RecordBatch>> {
     let session = VortexSession::empty();
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let len = u64::try_from(bytes.len()).unwrap_or(0);
@@ -99,25 +103,27 @@ fn read_with_scandal(bytes: &Bytes, filter: Option<&Expression>) -> Option<Recor
         let mut cx = std::task::Context::from_waker(waker);
         loop {
             match fut.as_mut().poll(&mut cx) {
-                std::task::Poll::Ready(res) => break res.expect("open_pruned"),
+                std::task::Poll::Ready(res) => break res?,
                 std::task::Poll::Pending => drive_scheduler(&scheduler, obj_id, bytes),
             }
         }
     };
-    let bound_filter = filter.map(|f| f.clone().bind(plan.dtype()).expect("bind"));
+    let bound_filter = filter.map(|f| f.clone().bind(plan.dtype())).transpose()?;
     let bp = Arc::new(Blueprint::project_all(plan.dtype(), bound_filter));
     let scan = Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::RowOrdered);
     let mut w = scan.worker();
     let mut batches = Vec::new();
     let mut done = false;
-    for i in 0..10_000 {
-        match w.step((i + 1) * 1_000).expect("step") {
+    for _ in 0..10_000 {
+        match w.step()? {
             Progress::Batch(arr) => {
                 let mut ctx = vortex_array::ExecutionCtx::new(VortexSession::empty());
-                let arrow = arr.execute_arrow(None, &mut ctx).expect("into_arrow");
-                let rb =
-                    RecordBatch::from(arrow.as_any().downcast_ref::<StructArray>().expect("st"));
-                batches.push(rb);
+                let arrow = arr.execute_arrow(None, &mut ctx)?;
+                let st = arrow
+                    .as_any()
+                    .downcast_ref::<StructArray>()
+                    .ok_or_else(|| vortex_err!("expected StructArray"))?;
+                batches.push(RecordBatch::from(st));
             }
             Progress::Done => {
                 done = true;
@@ -132,38 +138,49 @@ fn read_with_scandal(bytes: &Bytes, filter: Option<&Expression>) -> Option<Recor
         "Scan did not reach Progress::Done within 10_000 steps"
     );
     if batches.is_empty() {
-        None
+        Ok(None)
     } else {
         let schema = batches[0].schema();
-        Some(concat_batches(&schema, &batches).expect("concat"))
+        Ok(Some(
+            concat_batches(&schema, &batches).map_err(|e| vortex_err!("{e}"))?,
+        ))
     }
 }
 
-fn read_with_oracle(bytes: &Bytes, keep_mask: Option<&BooleanArray>) -> Option<RecordBatch> {
+fn read_with_oracle(
+    bytes: &Bytes,
+    keep_mask: Option<&BooleanArray>,
+) -> VortexResult<Option<RecordBatch>> {
     let reader = ParquetRecordBatchReaderBuilder::try_new(bytes.clone())
-        .expect("oracle builder")
+        .map_err(|e| vortex_err!("{e}"))?
         .build()
-        .expect("oracle build");
-    let batches: Vec<RecordBatch> = reader.map(|r| r.expect("oracle batch")).collect();
+        .map_err(|e| vortex_err!("{e}"))?;
+    let batches: Vec<RecordBatch> = reader
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| vortex_err!("{e}"))?;
     if batches.is_empty() {
-        return None;
+        return Ok(None);
     }
     let schema = batches[0].schema();
-    let full = concat_batches(&schema, &batches).expect("oracle concat");
+    let full = concat_batches(&schema, &batches).map_err(|e| vortex_err!("{e}"))?;
     match keep_mask {
         Some(m) => {
-            let filtered = filter_record_batch(&full, m).expect("oracle filter");
+            let filtered = filter_record_batch(&full, m).map_err(|e| vortex_err!("{e}"))?;
             if filtered.num_rows() == 0 {
-                None
+                Ok(None)
             } else {
-                Some(filtered)
+                Ok(Some(filtered))
             }
         }
-        None => Some(full),
+        None => Ok(Some(full)),
     }
 }
 
-fn assert_batches_equal(actual: Option<RecordBatch>, expected: Option<RecordBatch>, ctx: &str) {
+fn assert_batches_equal(
+    actual: Option<RecordBatch>,
+    expected: Option<RecordBatch>,
+    ctx: &str,
+) -> VortexResult<()> {
     assert_eq!(
         actual.as_ref().map(RecordBatch::num_rows),
         expected.as_ref().map(RecordBatch::num_rows),
@@ -172,7 +189,7 @@ fn assert_batches_equal(actual: Option<RecordBatch>, expected: Option<RecordBatc
     if let (Some(a), Some(e)) = (actual, expected) {
         for c in 0..a.num_columns() {
             let ac = arrow_cast::cast(a.column(c), e.column(c).data_type())
-                .expect("cast to oracle dtype");
+                .map_err(|err| vortex_err!("{err}"))?;
             assert_eq!(
                 ac.as_ref(),
                 e.column(c).as_ref(),
@@ -180,9 +197,10 @@ fn assert_batches_equal(actual: Option<RecordBatch>, expected: Option<RecordBatc
             );
         }
     }
+    Ok(())
 }
 
-fn build_flat_batch(rng: &mut Rng, n: usize) -> RecordBatch {
+fn build_flat_batch(rng: &mut Rng, n: usize) -> VortexResult<RecordBatch> {
     let i32_vals: Vec<i32> = (0..n).map(|i| i32::try_from(i).unwrap_or(0)).collect();
     let stripe_vals: Vec<i32> = (0..n).map(|i| i32::try_from(i % 2).unwrap_or(0)).collect();
     let i64_vals: Vec<Option<i64>> = (0..n)
@@ -267,18 +285,22 @@ fn build_flat_batch(rng: &mut Rng, n: usize) -> RecordBatch {
             Arc::new(BinaryArray::from(bin_vals)),
             Arc::new(
                 FixedSizeBinaryArray::try_from_iter(fsb_vals.iter().map(|b| b.as_slice()))
-                    .expect("fsb"),
+                    .map_err(|e| vortex_err!("{e}"))?,
             ),
         ],
     )
-    .expect("flat batch")
+    .map_err(|e| vortex_err!("{e}"))
 }
 
-#[test]
-fn differential_flat_encodings_compressions_v1_v2_and_selectivities() {
-    let mut rng = Rng(0x5EED_C0DE_0001);
-    let n = 1_000;
-    let batch = build_flat_batch(&mut rng, n);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn differential_flat_encodings_compressions_v1_v2_and_selectivities() -> VortexResult<()> {
+        let mut rng = Rng(0x5EED_C0DE_0001);
+        let n = 1_000;
+        let batch = build_flat_batch(&mut rng, n)?;
 
     let configs = [
         (
@@ -343,9 +365,9 @@ fn differential_flat_encodings_compressions_v1_v2_and_selectivities() {
         let mut out = Vec::new();
         {
             let mut writer = ArrowWriter::try_new(&mut out, batch.schema(), Some(props.build()))
-                .expect("writer");
-            writer.write(&batch).expect("write");
-            writer.close().expect("close");
+                .map_err(|e| vortex_err!("{e}"))?;
+            writer.write(&batch).map_err(|e| vortex_err!("{e}"))?;
+            writer.close().map_err(|e| vortex_err!("{e}"))?;
         }
         let bytes = Bytes::from(out);
 
@@ -355,10 +377,10 @@ fn differential_flat_encodings_compressions_v1_v2_and_selectivities() {
                 .map(|i| i32::try_from(i).unwrap_or(0) >= thresh)
                 .collect();
             assert_batches_equal(
-                read_with_scandal(&bytes, Some(&filter)),
-                read_with_oracle(&bytes, Some(&BooleanArray::from(mask_bools))),
+                read_with_scandal(&bytes, Some(&filter))?,
+                read_with_oracle(&bytes, Some(&BooleanArray::from(mask_bools)))?,
                 &format!("{ver:?} {comp:?} {enc:?} {label}"),
-            );
+            )?;
         }
 
         let extra_filters: Vec<(&str, Expression, Vec<bool>)> = vec![
@@ -380,16 +402,17 @@ fn differential_flat_encodings_compressions_v1_v2_and_selectivities() {
         ];
         for (label, filter, mask_bools) in extra_filters {
             assert_batches_equal(
-                read_with_scandal(&bytes, Some(&filter)),
-                read_with_oracle(&bytes, Some(&BooleanArray::from(mask_bools))),
+                read_with_scandal(&bytes, Some(&filter))?,
+                read_with_oracle(&bytes, Some(&BooleanArray::from(mask_bools)))?,
                 &format!("{ver:?} {comp:?} {enc:?} {label}"),
-            );
+            )?;
         }
     }
+    Ok(())
 }
 
 #[test]
-fn differential_nested_dremel_lists_structs_maps_and_fsl() {
+fn differential_nested_dremel_lists_structs_maps_and_fsl() -> VortexResult<()> {
     let n = 256;
     let id_arr = Int32Array::from_iter_values(0..i32::try_from(n).unwrap_or(0));
     let stripe_arr =
@@ -408,7 +431,7 @@ fn differential_nested_dremel_lists_structs_maps_and_fsl() {
             l_i64_off.push(*l_i64_off.last().unwrap_or(&0));
         } else {
             l_i64_nulls.push(true);
-            l_i64_vals.push(Some(i64::from(i as i32) * 10));
+            l_i64_vals.push(Some(i64::from(i32::try_from(i).unwrap_or(0)) * 10));
             l_i64_vals.push(None);
             l_i64_off.push(l_i64_off.last().unwrap_or(&0) + 2);
         }
@@ -448,7 +471,7 @@ fn differential_nested_dremel_lists_structs_maps_and_fsl() {
         if i % 3 == 0 {
             outer_off.push(*outer_off.last().unwrap_or(&0));
         } else {
-            inner_vals.push(i as i32);
+            inner_vals.push(i32::try_from(i).unwrap_or(0));
             inner_off.push(inner_off.last().unwrap_or(&0) + 1);
             outer_off.push(outer_off.last().unwrap_or(&0) + 1);
         }
@@ -551,7 +574,7 @@ fn differential_nested_dremel_lists_structs_maps_and_fsl() {
         Field::new("m", DataType::Map(map_struct_field, false), true),
     ]));
     let batch = RecordBatch::try_new(
-        schema.clone(),
+        Arc::clone(&schema),
         vec![
             Arc::new(id_arr),
             Arc::new(stripe_arr),
@@ -563,7 +586,7 @@ fn differential_nested_dremel_lists_structs_maps_and_fsl() {
             Arc::new(map_arr),
         ],
     )
-    .expect("nested batch");
+    .map_err(|e| vortex_err!("{e}"))?;
 
     let props = WriterProperties::builder()
         .set_writer_version(WriterVersion::PARQUET_2_0)
@@ -572,9 +595,10 @@ fn differential_nested_dremel_lists_structs_maps_and_fsl() {
         .build();
     let mut out = Vec::new();
     {
-        let mut writer = ArrowWriter::try_new(&mut out, schema, Some(props)).expect("writer");
-        writer.write(&batch).expect("write");
-        writer.close().expect("close");
+        let mut writer = ArrowWriter::try_new(&mut out, schema, Some(props))
+            .map_err(|e| vortex_err!("{e}"))?;
+        writer.write(&batch).map_err(|e| vortex_err!("{e}"))?;
+        writer.close().map_err(|e| vortex_err!("{e}"))?;
     }
     let bytes = Bytes::from(out);
 
@@ -594,9 +618,11 @@ fn differential_nested_dremel_lists_structs_maps_and_fsl() {
     ];
     for (label, filter, mask_bools) in cases {
         assert_batches_equal(
-            read_with_scandal(&bytes, Some(&filter)),
-            read_with_oracle(&bytes, Some(&BooleanArray::from(mask_bools))),
+            read_with_scandal(&bytes, Some(&filter))?,
+            read_with_oracle(&bytes, Some(&BooleanArray::from(mask_bools)))?,
             label,
-        );
+        )?;
     }
+    Ok(())
+}
 }

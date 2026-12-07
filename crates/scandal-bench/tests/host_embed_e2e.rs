@@ -52,7 +52,7 @@ use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectS
 use scandal::plan::{ColMask, FieldId, Plan, and, col, gt_eq, lit, lt};
 use scandal::scan::{OrderMode, Scan};
 use scandal_parquet::ParquetPlanBuilder;
-use scandal_vortex::{VortexDynamicZones, VortexPlanBuilder};
+use scandal_vortex::{VortexPlanBuilder};
 
 fn make_vortex_session() -> VortexSession {
     let session = VortexSession::empty()

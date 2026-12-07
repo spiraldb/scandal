@@ -18,7 +18,6 @@ pub mod probe;
 pub mod stats;
 pub mod types;
 
-use scandal::compile::EvidenceEvaluator;
 use vortex_array::aggregate_fn::session::AggregateFnSession;
 use vortex_array::dtype::session::DTypeSession;
 use vortex_array::memory::MemorySession;
@@ -26,6 +25,7 @@ use vortex_array::optimizer::kernels::KernelSession;
 use vortex_array::scalar_fn::session::ScalarFnSession;
 use vortex_array::session::ArraySession;
 use vortex_expr::stats::StatsSession;
+use scandal::compile::EvidenceEvaluator;
 use vortex_session::VortexSession;
 
 pub use catalog::{

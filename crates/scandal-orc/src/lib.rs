@@ -18,6 +18,7 @@ mod tests {
     use vortex_array::buffer::BufferHandle;
     use vortex_array::dtype::{DType, Nullability, PType};
     use vortex_buffer::ByteBuffer;
+    use vortex_error::{VortexResult, vortex_err};
 
     use scandal::compile::{EvidenceEvaluator, ZoneStats};
     use scandal::io::{
@@ -65,7 +66,7 @@ mod tests {
     }
 
     #[test]
-    fn s7_orc_misaligned_compression_block_span_and_detached_cache_hit() {
+    fn s7_orc_misaligned_compression_block_span_and_detached_cache_hit() -> VortexResult<()> {
         let (off, len) = OrcBlockCache::compression_block_span(100_003, 256 * 1024);
         assert_eq!(off, 100_003);
         assert_eq!(len, 256 * 1024 + 3);
@@ -81,7 +82,9 @@ mod tests {
         let parent_start = parent_buf.as_host().as_ptr() as usize;
         let parent_range = parent_start..(parent_start + parent_buf.len());
         cache.insert_slice(key, &parent_buf, 100..200);
-        let cached = cache.get(&key).expect("cached");
+        let cached = cache
+            .get(&key)
+            .ok_or_else(|| vortex_err!("missing cached block"))?;
         let cached_ptr = cached.as_host().as_ptr() as usize;
         assert!(!parent_range.contains(&cached_ptr));
         assert_eq!(OrcGroup::stride_for_row(25_000), 2);
@@ -90,10 +93,11 @@ mod tests {
             DType::Primitive(PType::I32, Nullability::NonNullable),
             cache,
         );
+        Ok(())
     }
 
     #[test]
-    fn s7_orc_row_index_10k_stride_pruning() {
+    fn s7_orc_row_index_10k_stride_pruning() -> VortexResult<()> {
         let z0 = ZoneStats {
             min: Some(1.0_f64.into()),
             max: Some(5.0_f64.into()),
@@ -102,7 +106,10 @@ mod tests {
             is_exact: true,
         };
         let zs = OrcRowIndexZoneSource::new(20_000, 10_000, vec![z0.clone(), z0]);
-        let widened_min = zs.stats(0).and_then(|s| s.min.as_ref()).expect("min");
+        let widened_min = zs
+            .stats(0)
+            .and_then(|s| s.min.as_ref())
+            .ok_or_else(|| vortex_err!("missing min"))?;
         assert_eq!(widened_min, &1.0_f64.into());
         let z_zero = OrcRowIndexZoneSource::new(
             10_000,
@@ -115,8 +122,11 @@ mod tests {
                 is_exact: true,
             }],
         );
-        let min_f =
-            f64::try_from(z_zero.stats(0).and_then(|s| s.min.as_ref()).expect("min")).expect("f64");
+        let zero_min = z_zero
+            .stats(0)
+            .and_then(|s| s.min.as_ref())
+            .ok_or_else(|| vortex_err!("missing zero min"))?;
+        let min_f = f64::try_from(zero_min)?;
         assert!(min_f == 0.0 && min_f.is_sign_negative());
         assert_eq!(
             zs.zone_bounds(),
@@ -132,7 +142,8 @@ mod tests {
             bound::root(f64_dt),
             bound::lit(0.0_f64),
         );
-        let falsify = EvidenceEvaluator::compile_falsify(&pred).expect("falsify proof");
+        let falsify = EvidenceEvaluator::compile_falsify(&pred)
+            .ok_or_else(|| vortex_err!("missing falsify proof"))?;
         let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
         let scope = sched.scope();
         let mut io_sess = sched.session(&scope);
@@ -145,8 +156,8 @@ mod tests {
             &mut io_cx,
             &mut exec_ctx,
         )
-        .expect("ready")
-        .expect("ok");
+        .ok_or_else(|| vortex_err!("expected ready proof"))??;
         assert!(mask.value(0) && mask.value(1));
+        Ok(())
     }
 }

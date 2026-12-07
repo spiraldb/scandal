@@ -147,12 +147,10 @@ impl<K: ProbeKey> SortedFileState<K> {
             return Vec::new();
         }
 
-        let Some(ref spans) = self.dense_spans else {
+        let Some(spans) = &self.dense_spans else {
             // No zone-map bounds installed: every chunk may contain keys in `wave`.
             let all_k: Vec<usize> = (0..wave.len()).collect();
-            for flag in &mut self.probed_zone_flags {
-                *flag = true;
-            }
+            self.probed_zone_flags.fill(true);
             return (0..self.chunks.len())
                 .map(|c_idx| (c_idx, all_k.clone()))
                 .collect();
@@ -193,6 +191,13 @@ fn flatten_sorted_chunks<K>(plan: &Arc<Plan>, offset: &mut u64, out: &mut Vec<So
     match plan.as_ref() {
         Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
             flatten_sorted_chunks(data, offset, out);
+        }
+        Plan::Sequence(seq) => {
+            for i in 0..seq.len() {
+                if let Ok(child) = seq.materialize(i, None) {
+                    flatten_sorted_chunks(&child, offset, out);
+                }
+            }
         }
         Plan::Concat { children, .. } => {
             for child in children {

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use futures::future::BoxFuture;
-use futures::stream::{FuturesUnordered, StreamExt};
+use futures::stream::{BoxStream, FuturesUnordered, StreamExt};
 use object_store::path::Path as ObjectPath;
 use object_store::{GetOptions, GetRange, ObjectStore};
 use parking_lot::RwLock;
@@ -18,7 +18,12 @@ use vortex_array::buffer::BufferHandle;
 use vortex_buffer::{Alignment, ByteBuffer, ByteBufferMut};
 use vortex_error::{SharedVortexResult, vortex_err};
 
-use crate::io::{ByteRead, IoScheduler, ObjectId, PhysicalRead, ReadResult};
+use crate::io::{ByteRead, IoScheduler, ObjectId, PhysicalRead, PhysicalReadId, ReadResult};
+
+/// Stream of `(PhysicalReadId, SharedVortexResult<ReadResult>)` completions yielded as each
+/// individual read in a [`HostIoDriver::execute_batch`] submission finishes.
+pub type HostIoBatchStream =
+    BoxStream<'static, (PhysicalReadId, SharedVortexResult<ReadResult>)>;
 
 /// Host I/O execution adapter bridging `scandal`'s sans-IO [`IoScheduler`] to async or blocking storage.
 pub trait HostIoDriver: Send + Sync + fmt::Debug + 'static {
@@ -42,6 +47,21 @@ pub trait HostIoDriver: Send + Sync + fmt::Debug + 'static {
         &'a self,
         pr: PhysicalRead,
     ) -> BoxFuture<'a, SharedVortexResult<ReadResult>>;
+
+    /// Submits a batch of popped [`PhysicalRead`]s together and yields each `(PhysicalReadId, result)`
+    /// as soon as it completes (avoiding per-read async task spawns when the underlying storage
+    /// supports multi-range batching such as `VortexReadAt::read_ranges`).
+    fn execute_batch(self: Arc<Self>, reads: Vec<PhysicalRead>) -> HostIoBatchStream {
+        let futs: FuturesUnordered<_> = reads
+            .into_iter()
+            .map(move |pr| {
+                let driver = Arc::clone(&self);
+                let id = pr.id;
+                async move { (id, driver.execute_read(pr).await) }
+            })
+            .collect();
+        Box::pin(futs)
+    }
 
     /// Drains up to `max_batch` queued [`PhysicalRead`]s from `scheduler` and completes them synchronously.
     /// Returns the number of physical reads completed.
@@ -550,7 +570,7 @@ impl HostIoDriver for ObjectStoreDriver {
     }
 
     fn drive_sync(&self, scheduler: &IoScheduler, max_batch: usize) -> usize {
-        let Some(ref handle) = self.runtime else {
+        let Some(handle) = &self.runtime else {
             return 0;
         };
         let mut reads = Vec::new();

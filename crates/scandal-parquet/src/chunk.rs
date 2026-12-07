@@ -862,6 +862,8 @@ pub struct ParquetRowGroupFieldTable {
     shared_dicts: Arc<SharedRowGroupDictCache>,
     sorted_key_col: Option<FieldId>,
     dict_pushdown_cols: Option<ColMask>,
+    dynamic_zone_cols: Vec<FieldId>,
+    zone_source: Option<Arc<crate::stats::ParquetZoneSource>>,
     cached_fields: RwLock<FxHashMap<usize, Arc<Plan>>>,
 }
 
@@ -906,6 +908,8 @@ impl ParquetRowGroupFieldTable {
             shared_dicts,
             sorted_key_col: None,
             dict_pushdown_cols: None,
+            dynamic_zone_cols: Vec::new(),
+            zone_source: None,
             cached_fields: RwLock::new(FxHashMap::default()),
         }
     }
@@ -926,11 +930,39 @@ impl ParquetRowGroupFieldTable {
         self
     }
 
+    /// Attaches a shared RowGroup [`ParquetZoneSource`] and per-column dynamic zone columns so
+    /// mid-scan dynamic filters prune single-column leaves in 0 I/O even after lookahead scouting.
+    #[must_use]
+    pub fn with_dynamic_zone_source(
+        mut self,
+        zone_source: Option<Arc<crate::stats::ParquetZoneSource>>,
+        dynamic_zone_cols: Vec<FieldId>,
+    ) -> Self {
+        self.zone_source = zone_source;
+        self.dynamic_zone_cols = dynamic_zone_cols;
+        self
+    }
+
     fn get_or_lower_field(&self, field_id: FieldId) -> VortexResult<Arc<Plan>> {
         if let Some(existing) = self.cached_fields.read().get(&field_id.0) {
             return Ok(Arc::clone(existing));
         }
-        let lowered = self.lower_single_field(field_id)?;
+        let mut lowered = self.lower_single_field(field_id)?;
+        if let Some(ref zones) = self.zone_source
+            && self.dynamic_zone_cols.contains(&field_id)
+            && self
+                .schema_map
+                .leaf_range(field_id)
+                .is_some_and(|r| r.len() == 1)
+        {
+            lowered = Arc::new(Plan::Indexed {
+                data: lowered,
+                evidence: Arc::new(crate::stats::ParquetColumnZoneSource::new(
+                    Arc::clone(zones),
+                    field_id,
+                )),
+            });
+        }
         let mut guard = self.cached_fields.write();
         let entry = guard
             .entry(field_id.0)
@@ -1159,7 +1191,6 @@ impl ParquetRowGroupFieldTable {
     }
 
     /// Helper constructs projected `StructFields` when needed.
-    #[must_use]
     pub fn projected_dtype(&self, cols: &ColMask) -> VortexResult<DType> {
         let DType::Struct(sf, nullability) = self.schema_map.vortex_dtype() else {
             return Ok(self.schema_map.vortex_dtype().clone());

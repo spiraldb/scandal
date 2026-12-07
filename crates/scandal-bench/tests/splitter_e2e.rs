@@ -41,7 +41,7 @@ use scandal::{OrderMode, Progress, Scan};
 use scandal_parquet::{
     ParquetLazyFileNode, ParquetMetadataLoader, ParquetPlanBuilder, ParquetSession,
 };
-use scandal_vortex::{VortexLazyFileNode, VortexPlanBuilder};
+use scandal_vortex::{VortexLazyTableFile, VortexPlanBuilder};
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{PrimitiveArray, StructArray, VarBinViewArray};
@@ -266,14 +266,12 @@ fn execute_scan_rows(
     let scan = Scan::open_with_scheduler(plan, blueprint, scheduler, OrderMode::RowOrdered);
     let mut workers: Vec<_> = (0..num_workers.max(1)).map(|_| scan.worker()).collect();
     let mut batches = Vec::new();
-    let mut now_ns = 1_000u64;
 
     loop {
         let mut all_done = true;
         let mut any_blocked = false;
         for w in &mut workers {
-            now_ns += 100;
-            match w.step(now_ns)? {
+            match w.step()? {
                 Progress::Batch(arr) => {
                     all_done = false;
                     batches.push(arr);
@@ -421,7 +419,7 @@ fn splitter_balanced_mixed_lazy_vortex_and_parquet_bit_identical_to_unsplit_scan
 
     let dt = table_dtype();
     let lazy_children: Vec<Arc<Plan>> = vec![
-        Arc::new(Plan::Lazy(Arc::new(VortexLazyFileNode::new(
+        Arc::new(Plan::Lazy(Arc::new(VortexLazyTableFile::new(
             VortexPlanBuilder::new(session.clone(), id_0)
                 .with_target_morsel_rows(Some(512))
                 .with_initial_read_size(512),
@@ -436,7 +434,7 @@ fn splitter_balanced_mixed_lazy_vortex_and_parquet_bit_identical_to_unsplit_scan
             Arc::from([]),
             session.clone(),
         )))),
-        Arc::new(Plan::Lazy(Arc::new(VortexLazyFileNode::new(
+        Arc::new(Plan::Lazy(Arc::new(VortexLazyTableFile::new(
             VortexPlanBuilder::new(session.clone(), id_2)
                 .with_target_morsel_rows(Some(512))
                 .with_initial_read_size(512),
@@ -576,7 +574,7 @@ fn splitter_prunes_dead_vortex_and_parquet_files_before_balancing() -> VortexRes
         row_count: 6_000,
         dtype: dt.clone(),
         children: vec![
-            Arc::new(Plan::Lazy(Arc::new(VortexLazyFileNode::new(
+            Arc::new(Plan::Lazy(Arc::new(VortexLazyTableFile::new(
                 VortexPlanBuilder::new(session.clone(), id0).with_initial_read_size(512),
                 1_000,
                 dt.clone(),
@@ -589,7 +587,7 @@ fn splitter_prunes_dead_vortex_and_parquet_files_before_balancing() -> VortexRes
                 Arc::clone(&conj_arc),
                 session.clone(),
             )))),
-            Arc::new(Plan::Lazy(Arc::new(VortexLazyFileNode::new(
+            Arc::new(Plan::Lazy(Arc::new(VortexLazyTableFile::new(
                 VortexPlanBuilder::new(session.clone(), id2).with_initial_read_size(512),
                 1_000,
                 dt.clone(),
@@ -602,7 +600,7 @@ fn splitter_prunes_dead_vortex_and_parquet_files_before_balancing() -> VortexRes
                 Arc::clone(&conj_arc),
                 session.clone(),
             )))),
-            Arc::new(Plan::Lazy(Arc::new(VortexLazyFileNode::new(
+            Arc::new(Plan::Lazy(Arc::new(VortexLazyTableFile::new(
                 VortexPlanBuilder::new(session.clone(), id4).with_initial_read_size(512),
                 1_000,
                 dt.clone(),
@@ -745,7 +743,7 @@ fn splitter_descriptor_wire_roundtrip_and_zero_metadata_gets_on_remote_workers()
         row_count: 4_000,
         dtype: dt.clone(),
         children: vec![
-            Arc::new(Plan::Lazy(Arc::new(VortexLazyFileNode::new(
+            Arc::new(Plan::Lazy(Arc::new(VortexLazyTableFile::new(
                 VortexPlanBuilder::new(session.clone(), vx_id).with_initial_read_size(4_096),
                 2_000,
                 dt.clone(),
@@ -944,7 +942,7 @@ fn splitter_deleted_files_prune_before_delete_io_and_balance_live_rows() -> Vort
         children: vec![
             // File 0 (`0..1000`): Pruned by `id >= 1000` -> `CountingDeleteSource` MUST NOT be called!
             Arc::new(Plan::Deleted {
-                data: Arc::new(Plan::Lazy(Arc::new(VortexLazyFileNode::new(
+                data: Arc::new(Plan::Lazy(Arc::new(VortexLazyTableFile::new(
                     VortexPlanBuilder::new(session.clone(), id0).with_initial_read_size(512),
                     1_000,
                     dt.clone(),
@@ -971,7 +969,7 @@ fn splitter_deleted_files_prune_before_delete_io_and_balance_live_rows() -> Vort
             }),
             // File 2 (`2000..3000`): 250 deleted -> 750 live!
             Arc::new(Plan::Deleted {
-                data: Arc::new(Plan::Lazy(Arc::new(VortexLazyFileNode::new(
+                data: Arc::new(Plan::Lazy(Arc::new(VortexLazyTableFile::new(
                     VortexPlanBuilder::new(session.clone(), id2).with_initial_read_size(512),
                     1_000,
                     dt.clone(),
@@ -1282,7 +1280,7 @@ fn splitter_partial_zone_pruning_rowgroup_granularity_and_io_error_propagation()
     // 3. Sans-IO error propagation when backing storage fails during `LazyNode::expand`:
     let err_sched = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
     let bad_id = err_sched.register(ObjectSpec::nvme("broken.vortex", Some(4_096)));
-    let bad_lazy = Arc::new(Plan::Lazy(Arc::new(VortexLazyFileNode::new(
+    let bad_lazy = Arc::new(Plan::Lazy(Arc::new(VortexLazyTableFile::new(
         VortexPlanBuilder::new(session, bad_id).with_initial_read_size(512),
         1_000,
         table_dtype(),

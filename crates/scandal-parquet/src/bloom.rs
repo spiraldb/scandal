@@ -21,7 +21,7 @@ use vortex_array::scalar_fn::builtin::boolean::Boolean;
 use vortex_array::scalar_fn::builtin::compare::Compare;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_error::VortexResult;
-use vortex_functions::list_contains::ListContains;
+use vortex_functions::list_contains::{InList, ListContains};
 
 use scandal::compile::CompiledConjunct;
 use scandal::io::{ObjectId, Priority};
@@ -29,13 +29,15 @@ use scandal::plan::{BooleanOperator, CompareOperator, FieldId, FieldMaskOps, Flo
 
 use super::metadata::{ParquetRangeSlicer, ParquetSchemaMap, pq_err};
 
+type SbbfCacheMap = FxHashMap<(usize, usize), Option<Arc<Sbbf>>>;
+
 /// Scan-scoped thread-safe cache of decoded Parquet Split-Block Bloom Filters (`Sbbf`),
 /// keyed by `(row_group_idx, parquet_leaf_idx)`.
 #[derive(Debug)]
 pub struct ParquetBloomStore {
     object_id: ObjectId,
     metadata: Arc<ParquetMetaData>,
-    cache: RwLock<FxHashMap<(usize, usize), Option<Arc<Sbbf>>>>,
+    cache: RwLock<SbbfCacheMap>,
 }
 
 impl ParquetBloomStore {
@@ -422,19 +424,27 @@ impl ParquetBloomStore {
                 }
             }
         }
-        if let Some(lc_opts) = expr.as_opt::<ListContains>()
-            && expr.children().len() == 2
-            && let Some(list_lit) = expr.child(0).as_opt::<Literal>()
+        let membership = expr
+            .as_opt::<ListContains>()
+            .filter(|_| expr.children().len() == 2)
+            .map(|mode| (*mode, expr.child(0), expr.child(1)))
+            .or_else(|| {
+                expr.as_opt::<InList>()
+                    .filter(|_| expr.children().len() == 2)
+                    .map(|mode| (*mode, expr.child(1), expr.child(0)))
+            });
+        if let Some((compare_mode, list_child, needle_child)) = membership
+            && let Some(list_lit) = list_child.as_opt::<Literal>()
             && let Some(list_sc) = list_lit.as_list_opt()
             && let Some(elems) = list_sc.elements()
             && !elems.is_empty()
             && elems.iter().all(|s| !s.is_null())
-            && FieldMaskOps::pure_field_path(expr.child(1)).is_some_and(|fp| fp.parts().len() <= 1)
-            && let Some(col) = FieldMaskOps::top_field_id(expr.child(1))
+            && FieldMaskOps::pure_field_path(needle_child).is_some_and(|fp| fp.parts().len() <= 1)
+            && let Some(col) = FieldMaskOps::top_field_id(needle_child)
         {
             return Some(EqClause {
                 col,
-                float_order: lc_opts.compare_mode.float_order(),
+                float_order: compare_mode.float_order(),
                 literals: elems,
             });
         }
@@ -506,18 +516,18 @@ struct EqClause {
 mod tests {
     use super::*;
     use parquet::schema::types::{ColumnPath, Type as SchemaType};
-    use scandal::plan::{ScalarCompareMode, ScalarFnExprExt, col, lit};
     use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
-    use vortex_functions::list_contains::ListContainsOptions;
+    use vortex_error::vortex_err;
+    use scandal::plan::{ScalarCompareMode, ScalarFnExprExt, col, lit};
 
     #[test]
     fn list_contains_signed_zero_respects_compare_mode_float_order() -> VortexResult<()> {
-        let mut sbbf = Sbbf::new_with_ndv_fpp(16, 0.01).expect("sbbf");
+        let mut sbbf = Sbbf::new_with_ndv_fpp(16, 0.01).map_err(pq_err)?;
         sbbf.insert(&(-0.0_f64));
 
         let prim_ty = SchemaType::primitive_type_builder("x", PhysicalType::DOUBLE)
             .build()
-            .expect("double type");
+            .map_err(pq_err)?;
         let col_descr = ColumnDescriptor::new(Arc::new(prim_ty), 0, 0, ColumnPath::from("x"));
 
         let st_dt = DType::Struct(
@@ -539,29 +549,30 @@ mod tests {
             (FloatOrder::Canonical, true),
             (FloatOrder::TotalOrder, false),
         ] {
-            let expr = ListContains
-                .new_expr(
-                    ListContainsOptions {
-                        compare_mode: ScalarCompareMode::new(fo),
-                        sql_null_semantics: true,
-                    },
-                    [lit(list_sc.clone()), col("x")],
-                )
+            let mode = ScalarCompareMode::new(fo);
+            let lc_expr = ListContains
+                .new_expr(mode, [lit(list_sc.clone()), col("x")])
                 .bind(&st_dt)?;
-            let clause =
-                ParquetBloomStore::extract_single_eq_leaf(&expr).expect("ListContains clause");
-            assert_eq!(clause.float_order, fo);
-            let res = ParquetBloomStore::probe_scalar(
-                &sbbf,
-                &col_descr,
-                &clause.literals[0],
-                clause.float_order,
-            );
-            assert_eq!(
-                res,
-                Some(expect_hit),
-                "FloatOrder {fo:?} mismatch on -0.0 vs +0.0"
-            );
+            let il_expr = InList
+                .new_expr(mode, [col("x"), lit(list_sc.clone())])
+                .bind(&st_dt)?;
+
+            for expr in [&lc_expr, &il_expr] {
+                let clause = ParquetBloomStore::extract_single_eq_leaf(expr)
+                    .ok_or_else(|| vortex_err!("missing membership clause"))?;
+                assert_eq!(clause.float_order, fo);
+                let res = ParquetBloomStore::probe_scalar(
+                    &sbbf,
+                    &col_descr,
+                    &clause.literals[0],
+                    clause.float_order,
+                );
+                assert_eq!(
+                    res,
+                    Some(expect_hit),
+                    "FloatOrder {fo:?} mismatch on -0.0 vs +0.0"
+                );
+            }
         }
         Ok(())
     }

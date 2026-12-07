@@ -43,6 +43,9 @@ use scandal::plan::{
 use super::bloom::ParquetBloomStore;
 use super::metadata::ParquetSchemaMap;
 
+/// Page-level `(page_row_ranges, zone_stats)` extracted from Parquet `ColumnIndex` + `OffsetIndex`.
+pub type PageZoneStats = (Arc<[Range<u64>]>, Vec<ZoneStats>);
+
 /// Hardened statistics extractor wrapping `parquet::arrow::arrow_reader::statistics::StatisticsConverter`.
 pub struct ParquetStatsExtractor;
 
@@ -227,8 +230,10 @@ impl ParquetStatsExtractor {
             Some(metadata.file_metadata().column_order(leaf_idx)),
         );
 
-        let mins_vx = Self::import_stat_bounds_array(mins_arrow.clone(), arrow_field, session)?;
-        let maxes_vx = Self::import_stat_bounds_array(maxes_arrow.clone(), arrow_field, session)?;
+        let mins_vx =
+            Self::import_stat_bounds_array(Arc::clone(&mins_arrow), arrow_field, session)?;
+        let maxes_vx =
+            Self::import_stat_bounds_array(Arc::clone(&maxes_arrow), arrow_field, session)?;
         let mut exec_ctx = session.create_execution_ctx();
 
         let mut out = Vec::with_capacity(num_rgs);
@@ -273,7 +278,7 @@ impl ParquetStatsExtractor {
         row_group_idx: usize,
         field: FieldId,
         session: &VortexSession,
-    ) -> VortexResult<Option<(Arc<[Range<u64>]>, Vec<ZoneStats>)>> {
+    ) -> VortexResult<Option<PageZoneStats>> {
         let Some(leaf_range) = schema_map.leaf_range(field) else {
             return Ok(None);
         };
@@ -299,7 +304,7 @@ impl ParquetStatsExtractor {
         leaf_idx: usize,
         arrow_field: &Field,
         session: &VortexSession,
-    ) -> VortexResult<Option<(Arc<[Range<u64>]>, Vec<ZoneStats>)>> {
+    ) -> VortexResult<Option<PageZoneStats>> {
         let Some(page_index) = metadata.page_index() else {
             return Ok(None);
         };
@@ -369,8 +374,10 @@ impl ParquetStatsExtractor {
         ) && col_descr.logical_type_ref()
             != Some(&LogicalType::Float16);
 
-        let mins_vx = Self::import_stat_bounds_array(mins_arrow.clone(), arrow_field, session)?;
-        let maxes_vx = Self::import_stat_bounds_array(maxes_arrow.clone(), arrow_field, session)?;
+        let mins_vx =
+            Self::import_stat_bounds_array(Arc::clone(&mins_arrow), arrow_field, session)?;
+        let maxes_vx =
+            Self::import_stat_bounds_array(Arc::clone(&maxes_arrow), arrow_field, session)?;
         let mut exec_ctx = session.create_execution_ctx();
 
         let mut stats = Vec::with_capacity(num_pages);
@@ -501,9 +508,13 @@ impl ParquetStatsExtractor {
                     &mut exec_ctx,
                 )
             {
-                for z in 0..nzones.min(mask.len()) {
+                for (z, slot) in falsified
+                    .iter_mut()
+                    .enumerate()
+                    .take(nzones.min(mask.len()))
+                {
                     if mask.value(z) {
-                        falsified[z] = true;
+                        *slot = true;
                     }
                 }
             }
@@ -1477,5 +1488,61 @@ impl EvidenceSource for ParquetZoneSource {
 
             Ok(partials)
         })
+    }
+}
+
+/// Per-column `EvidenceSource` view into a shared [`ParquetZoneSource`] for dynamic mid-scan
+/// single-column zone pruning inside `Plan::Struct` (matching Vortex per-column `ZonedLayout`s
+/// even when worker lookahead scouts past the outer RowGroup `Plan::Indexed`).
+#[derive(Debug)]
+pub struct ParquetColumnZoneSource {
+    parent: Arc<ParquetZoneSource>,
+    col: FieldId,
+}
+
+impl ParquetColumnZoneSource {
+    /// Creates a single-column `EvidenceSource` sharing `parent`'s cached RowGroup/Page stats.
+    #[must_use]
+    pub const fn new(parent: Arc<ParquetZoneSource>, col: FieldId) -> Self {
+        Self { parent, col }
+    }
+}
+
+impl EvidenceSource for ParquetColumnZoneSource {
+    fn zone_bounds(&self) -> ZoneBounds {
+        self.parent.zone_bounds()
+    }
+
+    fn bind_zone_stat(
+        &self,
+        input: &BoundExpression,
+        agg: &AggregateFnRef,
+        stat_dtype: &DType,
+        _io: &mut IoCx<'_>,
+    ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
+        let data = match self.parent.get_or_extract_column(self.col) {
+            Ok(d) => d,
+            Err(e) => return Box::pin(async move { Err(e) }),
+        };
+        if matches!(data, ColumnZoneData::Unavailable) {
+            return Box::pin(async { Ok(None) });
+        }
+        let bounds = self.parent.bounds_ref();
+        let nzones = bounds.len();
+        let mut zones = Vec::with_capacity(nzones);
+        for z_idx in 0..nzones {
+            let Some(compacted_sub) = bounds.range(z_idx) else {
+                zones.push(None);
+                continue;
+            };
+            let orig_sub = self.parent.orig_subrange(z_idx).unwrap_or(compacted_sub);
+            zones.push(ParquetZoneSource::stats_for_subrange(
+                &data,
+                &orig_sub,
+                self.parent.rg_rows,
+            ));
+        }
+        let res = ZoneStats::bind_stat_array(&zones, bounds, input.dtype(), agg, stat_dtype);
+        Box::pin(async move { res })
     }
 }

@@ -10,7 +10,6 @@ use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
-use vortex_expr::ArrayExprExt;
 
 use crate::plan::{AccumulatorRef, AggRequest, AggregateFnRef};
 
@@ -191,13 +190,13 @@ impl ScanAggState {
                 ScanAggSlot::Accumulator {
                     input_dtype, acc, ..
                 } => {
-                    let Some(ref expr) = req.input else {
+                    let Some(expr) = &req.input else {
                         continue;
                     };
                     let evaluated = if expr.is_root() {
                         batch.clone()
                     } else {
-                        batch.clone().apply_bound(expr)?
+                        crate::compile::apply_bound_rebound(batch.clone(), expr)?
                     };
                     let typed_batch = if evaluated.dtype() != input_dtype
                         && evaluated.dtype().eq_ignore_nullability(input_dtype)

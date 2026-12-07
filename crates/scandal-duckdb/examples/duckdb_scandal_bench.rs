@@ -1,4 +1,4 @@
-//! 5-Way DuckDB v1.5.2 Storage & Engine Head-to-Head Benchmark (`6M`-row `tpch_sf1`, NVMe, 16 threads):
+//! 5-Way DuckDB v2.0.0 Storage & Engine Head-to-Head Benchmark (`6M`-row `tpch_sf1`, NVMe, 16 threads):
 //! 1. `duckdb-db`: Native DuckDB scanning its own `.duckdb` table (`SELECT ... FROM lineitem`)
 //! 2. `duckdb-pq`: Native DuckDB `read_parquet('.../lineitem.parquet')`
 //! 3. `scandal-db`: DuckDB scanning `.duckdb` via `scandal_duckdb('.../tpch_sf1.duckdb', 'lineitem')`
@@ -12,19 +12,21 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 use std::time::Instant;
 
-use arrow_array::Int64Array;
-use duckdb::Connection;
 use scandal::compile::{Blueprint, EvidenceEvaluator};
-use scandal::host::{HostIoDriver, LocalFileDriver, SyncPullScanner};
+use scandal::host::{HostIoDriver, LocalFileDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::kernel::CoalesceConfig;
 use scandal::plan::{
     ColMask, CompareOperator, FieldId, FloatOrder, IoCx, ScalarCompareMode, bound,
 };
 use scandal::scan::{OrderMode, Progress, Scan};
-use scandal_duckdb::register_scandal_functions;
+use scandal_duckdb::{ConnectionRef, Database, ExtractedValue, register_scandal_functions};
 use scandal_duckdb_format::DuckDbDatabase;
+use vortex_array::ExecutionCtx;
+use vortex_array::arrays::struct_::StructArrayExt;
+use vortex_array::arrays::{PrimitiveArray, StructArray};
 use vortex_array::scalar::Scalar;
+use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_session::VortexSession;
 
 struct QuerySpec {
@@ -36,10 +38,33 @@ struct QuerySpec {
     sql_scandal_vx: String,
 }
 
-fn bench_query<F: FnMut() -> Result<i64, duckdb::Error>>(
+fn query_i64(conn: &ConnectionRef, sql: &str) -> VortexResult<i64> {
+    let result = conn.query(sql)?;
+    for chunk in result {
+        let len = chunk.len();
+        if len > 0 {
+            let val = chunk
+                .get_vector(0)
+                .get_value(0, len)
+                .ok_or_else(|| vortex_err!("missing scalar result for: {sql}"))?
+                .extract();
+            return match val {
+                ExtractedValue::BigInt(v) => Ok(v),
+                ExtractedValue::Integer(v) => Ok(i64::from(v)),
+                ExtractedValue::HugeInt(v) => {
+                    i64::try_from(v).map_err(|_| vortex_err!("hugeint {v} overflows i64"))
+                }
+                other => vortex_bail!("expected BIGINT result, got {other:?}"),
+            };
+        }
+    }
+    vortex_bail!("empty query result for: {sql}")
+}
+
+fn bench_query<F: FnMut() -> VortexResult<i64>>(
     iters: usize,
     mut f: F,
-) -> Result<(f64, f64, i64), duckdb::Error> {
+) -> VortexResult<(f64, f64, i64)> {
     // Untimed warmup pass (warms OS page cache and table metadata identically across all 5 engines).
     let warmup_val = f()?;
     let mut samples = Vec::with_capacity(iters);
@@ -59,12 +84,12 @@ fn bench_query<F: FnMut() -> Result<i64, duckdb::Error>>(
     Ok((med_ms, best_ms, warmup_val))
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> VortexResult<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
-        .ok_or("missing parent")?
+        .ok_or_else(|| vortex_err!("missing parent"))?
         .parent()
-        .ok_or("missing workspace root")?;
+        .ok_or_else(|| vortex_err!("missing workspace root"))?;
     let pq_li = root.join("target/bench-data/tpch_sf1/parquet/lineitem.parquet");
     let vx_li = root.join("target/bench-data/tpch_sf1/vortex/lineitem.vortex");
     let pq_part = root.join("target/bench-data/tpch_sf1/parquet/part.parquet");
@@ -72,30 +97,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let duckdb_file = root.join("target/bench-data/tpch_sf1/tpch_sf1.duckdb");
 
     let need_create = !duckdb_file.exists();
-    let conn = Connection::open(&duckdb_file)?;
-    conn.execute_batch("PRAGMA threads=16;")?;
+    let db = Database::open(&duckdb_file)?;
+    let conn = db.connect()?;
+    conn.query("PRAGMA threads=16;")?;
     register_scandal_functions(&conn)?;
 
     if need_create {
         eprintln!("Creating native .duckdb tables (lineitem + part)...");
-        conn.execute_batch(&format!(
-            "CREATE TABLE lineitem AS SELECT * FROM read_parquet('{}'); \
-             CREATE TABLE part AS SELECT * FROM read_parquet('{}'); \
-             CHECKPOINT;",
-            pq_li.display(),
+        conn.query(&format!(
+            "CREATE TABLE lineitem AS SELECT * FROM read_parquet('{}');",
+            pq_li.display()
+        ))?;
+        conn.query(&format!(
+            "CREATE TABLE part AS SELECT * FROM read_parquet('{}');",
             pq_part.display()
         ))?;
+        conn.query("CHECKPOINT;")?;
     } else {
-        conn.execute_batch("CHECKPOINT;")?;
+        conn.query("CHECKPOINT;")?;
     }
 
     let mut hdr = [0u8; 64];
     if let Ok(mut f) = File::open(&duckdb_file) {
         let _ = f.read(&mut hdr);
+        let file_len = std::fs::metadata(&duckdb_file)
+            .map_err(|e| vortex_err!("stat duckdb file: {e}"))?
+            .len();
         println!(
-            "=== .duckdb v1.5.2 Header (64B) ===\n  magic_at_8: {:?}, file_size: {:.2} MiB",
+            "=== .duckdb Header (64B) ===\n  magic_at_8: {:?}, file_size: {:.2} MiB",
             std::str::from_utf8(&hdr[8..12]).unwrap_or("?"),
-            (std::fs::metadata(&duckdb_file)?.len() as f64) / (1024.0 * 1024.0),
+            (file_len as f64) / (1024.0 * 1024.0),
         );
     }
 
@@ -105,13 +136,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pq_part_s = pq_part.display().to_string();
     let vx_part_s = vx_part.display().to_string();
 
-    let q1_wrap = |src: &str| {
+    let q1_wrap = |src: &str, where_clause: &str| {
         format!(
             "SELECT CAST(SUM(l_extendedprice * (1 - l_discount) * (1 + l_tax)) AS BIGINT) \
              FROM (SELECT l_returnflag, l_linestatus, SUM(l_quantity), SUM(l_extendedprice), \
                           SUM(l_extendedprice * (1 - l_discount)) AS l_extendedprice, \
                           AVG(l_discount) AS l_discount, AVG(l_tax) AS l_tax, COUNT(*) \
-                   FROM {src} WHERE l_shipdate <= 10471 \
+                   FROM {src} {where_clause} \
                    GROUP BY l_returnflag, l_linestatus)"
         )
     };
@@ -120,17 +151,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let queries = vec![
         QuerySpec {
             name: "Q1 (7-col agg)",
-            sql_duckdb_db: q1_wrap("lineitem"),
-            sql_duckdb_pq: q1_wrap(&format!("read_parquet('{pq_li_s}')")),
-            sql_scandal_db: q1_wrap(&format!(
-                "scandal_duckdb('{db_s}', 'lineitem', filter := 'l_shipdate <= 10471')"
-            )),
-            sql_scandal_pq: q1_wrap(&format!(
-                "scandal_parquet('{pq_li_s}', filter := 'l_shipdate <= 10471')"
-            )),
-            sql_scandal_vx: q1_wrap(&format!(
-                "scandal_vortex('{vx_li_s}', filter := 'l_shipdate <= 10471')"
-            )),
+            sql_duckdb_db: q1_wrap("lineitem", "WHERE l_shipdate <= 10471"),
+            sql_duckdb_pq: q1_wrap(
+                &format!("read_parquet('{pq_li_s}')"),
+                "WHERE l_shipdate <= 10471",
+            ),
+            sql_scandal_db: q1_wrap(
+                &format!("scandal_duckdb('{db_s}', 'lineitem', filter := 'l_shipdate <= 10471')"),
+                "",
+            ),
+            sql_scandal_pq: q1_wrap(
+                &format!("scandal_parquet('{pq_li_s}', filter := 'l_shipdate <= 10471')"),
+                "",
+            ),
+            sql_scandal_vx: q1_wrap(
+                &format!("scandal_vortex('{vx_li_s}', filter := 'l_shipdate <= 10471')"),
+                "",
+            ),
         },
         QuerySpec {
             name: "Q6 (1.9% filter)",
@@ -207,7 +244,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let iters = 5usize;
     println!(
-        "\n=== DuckDB v1.5.2 5-Way Storage & Scan Benchmark (PRAGMA threads=16, NVMe, iters={iters}, med / best ms) ==="
+        "\n=== DuckDB v2.0.0 5-Way Storage & Scan Benchmark (PRAGMA threads=16, NVMe, iters={iters}, med / best ms) ==="
     );
     println!(
         "{:<17} | {:>15} | {:>15} | {:>15} | {:>15} | {:>15} | {:>11}",
@@ -222,13 +259,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut sum_sc_vx = 0.0;
 
     for q in &queries {
-        let run =
-            |sql: &str| -> Result<i64, duckdb::Error> { conn.query_row(sql, [], |r| r.get(0)) };
-        let (m_ddb, b_ddb, v_ddb) = bench_query(iters, || run(&q.sql_duckdb_db))?;
-        let (m_dpq, b_dpq, v_dpq) = bench_query(iters, || run(&q.sql_duckdb_pq))?;
-        let (m_sdb, b_sdb, v_sdb) = bench_query(iters, || run(&q.sql_scandal_db))?;
-        let (m_spq, b_spq, v_spq) = bench_query(iters, || run(&q.sql_scandal_pq))?;
-        let (m_svx, b_svx, v_svx) = bench_query(iters, || run(&q.sql_scandal_vx))?;
+        let (m_ddb, b_ddb, v_ddb) = bench_query(iters, || query_i64(&conn, &q.sql_duckdb_db))?;
+        let (m_dpq, b_dpq, v_dpq) = bench_query(iters, || query_i64(&conn, &q.sql_duckdb_pq))?;
+        let (m_sdb, b_sdb, v_sdb) = bench_query(iters, || query_i64(&conn, &q.sql_scandal_db))?;
+        let (m_spq, b_spq, v_spq) = bench_query(iters, || query_i64(&conn, &q.sql_scandal_pq))?;
+        let (m_svx, b_svx, v_svx) = bench_query(iters, || query_i64(&conn, &q.sql_scandal_vx))?;
 
         assert!(v_ddb > 0, "{} returned non-positive result", q.name);
         assert_eq!(v_ddb, v_dpq, "{} duckdb-pq parity mismatch", q.name);
@@ -270,25 +305,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         sum_dk_db / sum_sc_db,
     );
 
-    // Section 2: Direct pure-Rust `scandal::Scan` over `.duckdb` (bypassing C `VTab` DataChunk FFI)
+    // Section 2: Direct pure-Rust `scandal::Scan` over `.duckdb` (isolating C FFI overhead)
     run_direct_scandal_vs_duckdb(&conn, &duckdb_file, iters)?;
 
     Ok(())
 }
 
 fn run_direct_scandal_vs_duckdb(
-    conn: &Connection,
+    conn: &ConnectionRef,
     duckdb_file: &Path,
     iters: usize,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> VortexResult<()> {
     use vortex::VortexSessionDefault;
     let session = VortexSession::default();
     vortex_file::register_default_encodings(&session);
     vortex_temporal::initialize(&session);
     EvidenceEvaluator::register_rules(&session);
 
-    let file = Arc::new(File::open(duckdb_file)?);
-    let file_len = file.metadata()?.len();
+    let file = Arc::new(
+        File::open(duckdb_file).map_err(|e| vortex_err!("open duckdb file: {e}"))?,
+    );
+    let file_len = file
+        .metadata()
+        .map_err(|e| vortex_err!("stat duckdb file: {e}"))?
+        .len();
     let open_sched = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let obj_id = open_sched.register(ObjectSpec::new(
         ObjectIdentity::named(duckdb_file.to_string_lossy().as_ref()),
@@ -318,7 +358,7 @@ fn run_direct_scandal_vs_duckdb(
     let dtype = li_plan.dtype().clone();
 
     println!(
-        "\n=== Direct Pure-Rust `scandal::Scan(.duckdb)` vs `duckdb-db` (Isolating C VTab FFI Overhead) ==="
+        "\n=== Direct Pure-Rust `scandal::Scan(.duckdb)` vs `duckdb-db` (Isolating C FFI Overhead) ==="
     );
     println!(
         "{:<22} | {:>15} | {:>15} | {:>11}",
@@ -348,10 +388,9 @@ fn run_direct_scandal_vs_duckdb(
     )?);
 
     let (m_dk_rng, b_dk_rng, v_dk_rng) = bench_query(iters, || {
-        conn.query_row(
+        query_i64(
+            conn,
             "SELECT COUNT(*) FROM lineitem WHERE l_orderkey BETWEEN 100000 AND 120000",
-            [],
-            |r| r.get(0),
         )
     })?;
     let (m_sc_rng, b_sc_rng, v_sc_rng) = bench_query(iters, || {
@@ -374,11 +413,12 @@ fn run_direct_scandal_vs_duckdb(
         .with_session(session.clone());
         let mut w = scan.worker();
         let mut total = 0_i64;
-        let mut tick = 1_000_u64;
         loop {
-            tick += 250;
-            match w.step(tick).expect("step") {
-                Progress::Batch(arr) => total += arr.len() as i64,
+            match w.step()? {
+                Progress::Batch(arr) => {
+                    total += i64::try_from(arr.len())
+                        .map_err(|_| vortex_err!("batch len overflow"))?;
+                }
                 Progress::Yield | Progress::Blocked(_) => {
                     let _ = drv.drive_sync(&sched, 32);
                 }
@@ -405,10 +445,9 @@ fn run_direct_scandal_vs_duckdb(
         ColMask::from_indices(vec![FieldId(0), FieldId(1)]),
     )?);
     let (m_dk_wide, b_dk_wide, v_dk_wide) = bench_query(iters, || {
-        conn.query_row(
+        query_i64(
+            conn,
             "SELECT CAST(SUM(l_orderkey + l_partkey) AS BIGINT) FROM lineitem WHERE l_orderkey BETWEEN 100000 AND 120000",
-            [],
-            |r| r.get(0),
         )
     })?;
     let (m_sc_wide, b_sc_wide, v_sc_wide) = bench_query(iters, || {
@@ -421,31 +460,36 @@ fn run_direct_scandal_vs_duckdb(
         ));
         let drv = LocalFileDriver::new();
         drv.insert(oid, Arc::clone(&file), file_len);
-        let io_drv: Arc<dyn HostIoDriver> = Arc::new(drv);
-        let scan = Arc::new(
-            Scan::open_with_scheduler(
-                Arc::clone(&li_plan),
-                Arc::clone(&bp_wide),
-                sched,
-                OrderMode::Unordered,
-            )
-            .with_session(session.clone()),
-        );
-        let mut pull = SyncPullScanner::new(scan, 1, io_drv);
+        let scan = Scan::open_with_scheduler(
+            Arc::clone(&li_plan),
+            Arc::clone(&bp_wide),
+            Arc::clone(&sched),
+            OrderMode::Unordered,
+        )
+        .with_session(session.clone());
+        let mut w = scan.worker();
+        let mut exec_ctx = ExecutionCtx::new(session.clone());
         let mut sum = 0_i64;
-        while let Some(rb) = pull.next_batch().expect("batch") {
-            let c0 = rb
-                .column(0)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("i64");
-            let c1 = rb
-                .column(1)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("i64");
-            for (&a, &b) in c0.values().iter().zip(c1.values().iter()) {
-                sum += a + b;
+        loop {
+            match w.step()? {
+                Progress::Batch(arr) => {
+                    let struct_arr = arr.execute::<StructArray>(&mut exec_ctx)?;
+                    let c0 = struct_arr
+                        .unmasked_field(0)
+                        .clone()
+                        .execute::<PrimitiveArray>(&mut exec_ctx)?;
+                    let c1 = struct_arr
+                        .unmasked_field(1)
+                        .clone()
+                        .execute::<PrimitiveArray>(&mut exec_ctx)?;
+                    for (&a, &b) in c0.as_slice::<i64>().iter().zip(c1.as_slice::<i64>().iter()) {
+                        sum += a + b;
+                    }
+                }
+                Progress::Yield | Progress::Blocked(_) => {
+                    let _ = drv.drive_sync(&sched, 32);
+                }
+                Progress::Done => break,
             }
         }
         Ok(sum)

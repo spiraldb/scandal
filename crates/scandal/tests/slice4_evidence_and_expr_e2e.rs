@@ -8,26 +8,30 @@
 //!   acceptance (`<= 0.20` and `>= 1 MiB` on S3) and rejection (`> 0.20` or `< 1 MiB` on S3,
 //!   while NVMe `< 1 MiB` at `<= 0.20` is accepted!).
 
+#![allow(
+    clippy::absolute_paths,
+    clippy::cast_possible_truncation,
+    clippy::clone_on_ref_ptr,
+    clippy::cognitive_complexity,
+    clippy::expect_used,
+    clippy::many_single_char_names,
+    clippy::new_ret_no_self,
+    clippy::nonminimal_bool,
+    clippy::panic,
+    clippy::redundant_clone,
+    clippy::ref_patterns,
+    clippy::tests_outside_test_module,
+    clippy::type_complexity,
+    clippy::unwrap_used,
+    clippy::use_debug
+)]
+
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use futures::future::BoxFuture;
-use scandal::compile::{Blueprint, EvidenceEvaluator};
-use scandal::host::DynamicFilter;
-use scandal::io::{
-    ByteRead, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler, ObjectId, ObjectIdentity,
-    ObjectSpec, PhysicalRead, Priority, ReadResult, ReadTarget,
-};
-use scandal::kernel::CoalesceConfig;
-use scandal::plan::{
-    Arity, BoundExpression, ChildName, ColMask, EvalCx, EvidenceCost, EvidenceSource,
-    ExecutionArgs, FieldId, FieldMask, FieldMaskOps, FieldTable, IndexEvidence, IoCx, LeafNode,
-    NumericOperator, Plan, ReadBuffers, RowSet, ScalarFnExecutionResult, ScalarFnExprExt,
-    ScalarFnId, ScalarFnVTable, ZoneBounds, and, col, gt, lit, numeric, pack,
-};
-use scandal::scan::{OrderMode, Progress, Scan};
 use vortex_array::AnyColumnar;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::struct_::StructArrayExt;
@@ -41,6 +45,19 @@ use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_bail};
 use vortex_expr::ArrayExprExt;
+use scandal::compile::{Blueprint, EvidenceEvaluator};
+use scandal::io::{
+    ByteRead, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler, ObjectId, ObjectIdentity,
+    ObjectSpec, PhysicalRead, Priority, ReadResult, ReadTarget,
+};
+use scandal::kernel::CoalesceConfig;
+use scandal::plan::{
+    Arity, BoundExpression, ChildName, ColMask, EvalCx, EvidenceCost, EvidenceSource,
+    ExecutionArgs, FieldId, FieldMask, FieldMaskOps, FieldTable, IndexEvidence, IoCx, LeafNode,
+    NumericOperator, Plan, ReadBuffers, RowSet, ScalarFnExecutionResult, ScalarFnExprExt,
+    ScalarFnId, ScalarFnVTable, ZoneBounds, and, col, gt, lit, numeric, pack,
+};
+use scandal::scan::{OrderMode, Progress, Scan};
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
@@ -304,10 +321,8 @@ fn drive_scan(
     let mut worker = scan.worker();
     let mut batches = Vec::new();
     let mut phys_ranges = Vec::new();
-    let mut now_ns = 1_000_u64;
     for _ in 0..4_096 {
-        now_ns += 500;
-        match worker.step(now_ns)? {
+        match worker.step()? {
             Progress::Batch(b) => batches.push(b),
             Progress::Done => return Ok((batches, phys_ranges)),
             Progress::Yield | Progress::Blocked(_) => pump_dummy_reads(scheduler, &mut phys_ranges),
@@ -455,9 +470,19 @@ fn external_scalar_fn_in_filter_and_project_with_compound_expr_and_dynamic_sourc
     assert_eq!(got_margins, vec![1_200, 1_920, 3_200]);
     assert_eq!(got_nets, vec![90.0, 150.0, 200.0]);
 
-    // Also verify `DynamicFilter::bind_column_expr` live `DynamicExpressionSource` updates!
-    let dyn_filter = Arc::new(DynamicFilter::new());
-    let dyn_bound = dyn_filter.bind_column_expr(&schema_dt, FieldId(0))?;
+    // Also verify native Vortex `DynamicExpression` live mid-flight tightening!
+    let dyn_hi = Arc::new(parking_lot::Mutex::new(
+        None::<vortex_array::scalar::ScalarValue>,
+    ));
+    let dyn_hi_reader = Arc::clone(&dyn_hi);
+    let dyn_bound = scandal::plan::dynamic(
+        vortex_array::scalar_fn::builtin::operators::CompareOperator::Lte,
+        move || dyn_hi_reader.lock().clone(),
+        DType::Primitive(PType::I64, Nullability::NonNullable),
+        true,
+        col("id"),
+    )
+    .bind(&schema_dt)?;
     let full_arr = StructArray::try_new(
         FieldNames::from(["id", "revenue", "cost", "price", "discount"]),
         vec![ids, revs, costs, prices, discs],
@@ -466,7 +491,7 @@ fn external_scalar_fn_in_filter_and_project_with_compound_expr_and_dynamic_sourc
     )?
     .into_array();
 
-    // Before tightening: `latest()` is `None` -> `lit(true)` -> all 6 rows true!
+    // Before tightening: `rhs` is `None` -> `lit(true)` -> all 6 rows true!
     let m_initial = full_arr
         .clone()
         .apply_bound(&dyn_bound)?
@@ -474,8 +499,8 @@ fn external_scalar_fn_in_filter_and_project_with_compound_expr_and_dynamic_sourc
         .to_mask_fill_null_false(&mut ctx)?;
     assert_eq!(m_initial.true_count(), 6);
 
-    // Tighten to `id IN {10, 20, 30}`: live `DynamicExpressionSource` updates the ALREADY-BOUND `dyn_bound`!
-    dyn_filter.publish_in_set(FieldId(0), [10_i64, 20, 30]);
+    // Tighten to `id <= 30`: live dynamic comparison updates the ALREADY-BOUND `dyn_bound`!
+    *dyn_hi.lock() = vortex_array::scalar::Scalar::from(30_i64).into_value();
     let m_tightened = full_arr
         .apply_bound(&dyn_bound)?
         .execute::<BoolArray>(&mut ctx)?
@@ -784,13 +809,17 @@ impl scandal::plan::DeleteSource for AsyncIoDeleteSource {
         io.flush();
 
         Box::pin(async move {
-            let _ = std::future::poll_fn(|cx| match batch.poll() {
+            let _read = std::future::poll_fn(|cx| match batch.poll() {
                 scandal::io::ReadBatchStep::Ready(res) => std::task::Poll::Ready(res),
                 scandal::io::ReadBatchStep::Blocked(waiter) => {
                     if waiter.register(cx.waker().clone()) {
                         match batch.poll() {
-                            scandal::io::ReadBatchStep::Ready(res) => std::task::Poll::Ready(res),
-                            scandal::io::ReadBatchStep::Blocked(_) => std::task::Poll::Pending,
+                            scandal::io::ReadBatchStep::Ready(res) => {
+                                std::task::Poll::Ready(res)
+                            }
+                            scandal::io::ReadBatchStep::Blocked(_) => {
+                                std::task::Poll::Pending
+                            }
                         }
                     } else {
                         std::task::Poll::Pending
@@ -860,13 +889,17 @@ impl scandal::plan::NestedNode for AsyncStructNestedNode {
         io.flush();
 
         Box::pin(async move {
-            let _ = std::future::poll_fn(|cx| match batch.poll() {
+            let _read = std::future::poll_fn(|cx| match batch.poll() {
                 scandal::io::ReadBatchStep::Ready(res) => std::task::Poll::Ready(res),
                 scandal::io::ReadBatchStep::Blocked(waiter) => {
                     if waiter.register(cx.waker().clone()) {
                         match batch.poll() {
-                            scandal::io::ReadBatchStep::Ready(res) => std::task::Poll::Ready(res),
-                            scandal::io::ReadBatchStep::Blocked(_) => std::task::Poll::Pending,
+                            scandal::io::ReadBatchStep::Ready(res) => {
+                                std::task::Poll::Ready(res)
+                            }
+                            scandal::io::ReadBatchStep::Blocked(_) => {
+                                std::task::Poll::Pending
+                            }
                         }
                     } else {
                         std::task::Poll::Pending
@@ -953,7 +986,9 @@ fn multi_child_concat_bare_leaf_and_nested_never_skip_filter_conjuncts() -> Vort
     // Wrapping in `Plan::Deleted` forces `expand_scout_step` to push a single `Lease` holding `Plan::Concat`!
     let wrapped_concat = Arc::new(Plan::Deleted {
         data: concat_plan,
-        deletes: Arc::new(scandal::split::ResolvedDeleteSource::new(RowSet::empty())),
+        deletes: Arc::new(scandal::split::ResolvedDeleteSource::new(
+            RowSet::empty(),
+        )),
     });
 
     let pred_concat = gt(col("x"), lit(15_i64)).bind(&struct_dt)?;
@@ -1183,8 +1218,8 @@ fn async_and_failing_delete_source_never_drop_deletes_or_errors() -> VortexResul
     let mut w_fail = scan_fail.worker();
     let mut emitted_before_err = 0usize;
     let mut saw_err = false;
-    for step_i in 1..64_u64 {
-        match w_fail.step(step_i * 100) {
+    for _ in 1..64_u64 {
+        match w_fail.step() {
             Ok(Progress::Batch(b)) => emitted_before_err += b.len(),
             Ok(Progress::Done) => break,
             Ok(Progress::Yield | Progress::Blocked(_)) => {}
@@ -1221,7 +1256,7 @@ fn async_and_failing_delete_source_never_drop_deletes_or_errors() -> VortexResul
     let scan_zero = Scan::open_with_scheduler(zero_plan, bp, sched_zero, OrderMode::RowOrdered);
     let mut w_zero = scan_zero.worker();
     let err_zero = w_zero
-        .step(1_000)
+        .step()
         .expect_err("Zero-I/O Pending DeleteSource must fail closed!");
     assert!(err_zero.to_string().contains("zero I/O submitted"));
 
@@ -1230,10 +1265,10 @@ fn async_and_failing_delete_source_never_drop_deletes_or_errors() -> VortexResul
 
 #[test]
 fn is_constant_stat_array_preserves_three_valued_null_when_unknown() -> VortexResult<()> {
-    use scandal::compile::ZoneStats;
-    use scandal::plan::{AggregateEmptyOptions, AggregateFnVTableExt};
     use vortex_array::aggregate_fn::fns::is_constant::IsConstant;
     use vortex_array::scalar::Scalar;
+    use scandal::compile::ZoneStats;
+    use scandal::plan::{AggregateEmptyOptions, AggregateFnVTableExt};
 
     let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
     let zones = vec![

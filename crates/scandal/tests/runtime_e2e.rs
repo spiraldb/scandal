@@ -1,5 +1,5 @@
-//! End-to-end integration tests for process-wide [`ScandalRuntime`] and [`HostMemoryAccountant`]:
-//! 1. Concurrent multi-worker scans sharing one `ScandalRuntime` stay strictly under a shared
+//! End-to-end integration tests for process-wide [`ScanRuntime`] and [`HostMemoryAccountant`]:
+//! 1. Concurrent multi-worker scans sharing one `ScanRuntime` stay strictly under a shared
 //!    `SegmentBudget` + `HostMemoryAccountant` ceiling and return to **exact `0 B`** on completion.
 //! 2. Early stream/worker drop (`LIMIT 10` / abrupt cancellation) with active `Announce`d
 //!    `EntryState::Held` slices and in-flight reads returns `HostMemoryAccountant` to **exact `0 B`**.
@@ -7,6 +7,22 @@
 //!    when active permits exist, and surfaces hard OOM errors (`0 B` leaked, zero hang) when `in_use == 0`.
 //! 4. Dropping a `SegmentBudget` with cached segments shrinks `HostMemoryAccountant` to **exact `0 B`**.
 //! 5. Under `--features loom`, exhaustively model-checks concurrent `SegmentBudget` + `HostMemoryAccountant`.
+
+#![allow(
+    clippy::absolute_paths,
+    clippy::cast_possible_truncation,
+    clippy::clone_on_ref_ptr,
+    clippy::cognitive_complexity,
+    clippy::expect_used,
+    clippy::many_single_char_names,
+    clippy::new_ret_no_self,
+    clippy::panic,
+    clippy::redundant_clone,
+    clippy::tests_outside_test_module,
+    clippy::type_complexity,
+    clippy::unwrap_used,
+    clippy::use_debug
+)]
 
 #[cfg(not(feature = "loom"))]
 mod runtime_suite {
@@ -19,6 +35,13 @@ mod runtime_suite {
     use futures::future::{BoxFuture, try_join3};
     use parking_lot::RwLock;
     use rustc_hash::FxHashMap;
+    use vortex_array::arrays::struct_::StructArrayExt;
+    use vortex_array::arrays::{PrimitiveArray, StructArray};
+    use vortex_array::buffer::BufferHandle;
+    use vortex_array::dtype::{DType, Nullability, PType};
+    use vortex_array::{ArrayRef, ExecutionCtx, IntoArray, VortexSessionExecute};
+    use vortex_buffer::{Alignment, ByteBuffer};
+    use vortex_error::{SharedVortexResult, VortexResult, vortex_ensure, vortex_err};
     use scandal::budget::{BudgetAcquire, BudgetIntent, CacheKey, PioneerKey};
     use scandal::compile::Blueprint;
     use scandal::host::{HostIoDriver, IoPumpMode};
@@ -31,14 +54,7 @@ mod runtime_suite {
         RowSet,
     };
     use scandal::scan::{OrderMode, Progress, Scan};
-    use scandal::{HostMemoryAccountant, ScandalRuntime, SegmentBudget};
-    use vortex_array::arrays::struct_::StructArrayExt;
-    use vortex_array::arrays::{PrimitiveArray, StructArray};
-    use vortex_array::buffer::BufferHandle;
-    use vortex_array::dtype::{DType, Nullability, PType};
-    use vortex_array::{ArrayRef, ExecutionCtx, IntoArray, VortexSessionExecute};
-    use vortex_buffer::{Alignment, ByteBuffer};
-    use vortex_error::{SharedVortexResult, VortexResult, vortex_ensure, vortex_err};
+    use scandal::{HostMemoryAccountant, ScanRuntime, SegmentBudget};
 
     /// Exact atomic [`HostMemoryAccountant`] verifying hard ceiling, peak usage, zero underflow, and `0 B` final state.
     #[derive(Debug)]
@@ -362,7 +378,7 @@ mod runtime_suite {
     }
 
     async fn drive_worker_values(
-        runtime: &Arc<ScandalRuntime>,
+        runtime: &Arc<ScanRuntime>,
         scan: Arc<Scan>,
         max_batches: Option<usize>,
     ) -> VortexResult<Vec<i64>> {
@@ -370,7 +386,6 @@ mod runtime_suite {
         let mut exec_ctx = scan.session().create_execution_ctx();
         let mut worker = scan.worker();
         let pump = Arc::clone(runtime.pump());
-        let mut now_ns = 1_000_u64;
         let mut vals = Vec::new();
         let mut batches = 0usize;
 
@@ -381,8 +396,7 @@ mod runtime_suite {
                 {
                     return Poll::Ready(Ok(std::mem::take(&mut vals)));
                 }
-                now_ns = now_ns.saturating_add(1_000);
-                match worker.step(now_ns) {
+                match worker.step() {
                     Ok(Progress::Batch(arr)) => {
                         if let Err(e) = extract_struct_i64(arr, &mut exec_ctx, &mut vals) {
                             return Poll::Ready(Err(e));
@@ -406,7 +420,7 @@ mod runtime_suite {
     }
 
     async fn drain_scan_values(
-        runtime: &Arc<ScandalRuntime>,
+        runtime: &Arc<ScanRuntime>,
         plan: Arc<Plan>,
         blueprint: Arc<Blueprint>,
         partitions: usize,
@@ -424,7 +438,7 @@ mod runtime_suite {
         Ok(combined)
     }
 
-    fn block_on_rt<F: std::future::Future>(fut: F) -> F::Output {
+    fn block_on_rt<F: Future>(fut: F) -> F::Output {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -443,7 +457,7 @@ mod runtime_suite {
             const ROWS_PER_MORSEL: u64 = 2_048; // 2,048 * 8 B = 16 KiB per morsel
 
             let accountant = StrictHostAccountant::new(CAP_BYTES);
-            let runtime = ScandalRuntime::builder()
+            let runtime = ScanRuntime::builder()
                 .with_memory_budget_bytes(CAP_BYTES)
                 .with_accountant(Arc::clone(&accountant) as Arc<dyn HostMemoryAccountant>)
                 .with_io_limits(IoLimits::new(CAP_BYTES * 2, 12))
@@ -527,7 +541,7 @@ mod runtime_suite {
             const ROWS_PER_MORSEL: u64 = 1_024; // 8 KiB per morsel
 
             let accountant = StrictHostAccountant::new(CAP_BYTES);
-            let runtime = ScandalRuntime::builder()
+            let runtime = ScanRuntime::builder()
                 .with_memory_budget_bytes(CAP_BYTES)
                 .with_accountant(Arc::clone(&accountant) as Arc<dyn HostMemoryAccountant>)
                 .with_io_limits(IoLimits::new(CAP_BYTES, 8))
@@ -697,10 +711,10 @@ mod runtime_suite {
                 "0 B must remain reserved after hard OOM rejection"
             );
 
-            // 6. End-to-end scan over `ScandalRuntime` with an oversized 64 KiB morsel against a 16 KiB
+            // 6. End-to-end scan over `ScanRuntime` with an oversized 64 KiB morsel against a 16 KiB
             //    `StrictHostAccountant`: worker surfaces the OOM error cleanly without hanging!
             let tiny_acc = StrictHostAccountant::new(16 * 1024);
-            let tiny_rt = ScandalRuntime::builder()
+            let tiny_rt = ScanRuntime::builder()
                 .with_memory_budget_bytes(16 * 1024)
                 .with_accountant(Arc::clone(&tiny_acc) as Arc<dyn HostMemoryAccountant>)
                 .build();
@@ -806,7 +820,7 @@ mod runtime_suite {
             let mut comps = Vec::new();
             sess.poll_completions(&mut comps);
             for c in comps {
-                let _ = c.result?;
+                drop(c.result?);
                 completed_ids.push(c.request_id);
             }
         }
@@ -906,7 +920,7 @@ mod runtime_suite {
     fn sync_inline_pump_drains_backpressured_waves_and_handles_async_transition() -> VortexResult<()>
     {
         // Regression test for #588 (2):
-        // 100% synchronous `MemoryObjectDriver` on `ScandalRuntime` (`SharedRuntime` mode) under a tight
+        // 100% synchronous `MemoryObjectDriver` on `ScanRuntime` (`SharedRuntime` mode) under a tight
         // 32 KiB `StrictHostAccountant` over 128 KiB data (`8 × 16 KiB` morsels), followed by dynamic
         // registration of an async `YieldingAsyncDriver` object on the SAME runtime!
         block_on_rt(async {
@@ -915,7 +929,7 @@ mod runtime_suite {
             const ROWS_PER_MORSEL: u64 = 2_048; // 16 KiB per morsel -> 128 KiB total (4x cap!)
 
             let accountant = StrictHostAccountant::new(CAP_BYTES);
-            let runtime = ScandalRuntime::builder()
+            let runtime = ScanRuntime::builder()
                 .with_memory_budget_bytes(CAP_BYTES)
                 .with_accountant(Arc::clone(&accountant) as Arc<dyn HostMemoryAccountant>)
                 .with_io_limits(IoLimits::new(CAP_BYTES, 4))
@@ -977,13 +991,15 @@ mod runtime_suite {
     }
 
     #[test]
-    fn selective_dynamic_row_predicate_runs_before_multicol_static_conjunct() -> VortexResult<()> {
-        use scandal::host::{DynamicFilter, DynamicRowPredicate};
+    fn selective_dynamic_expr_runs_before_multicol_static_conjunct() -> VortexResult<()> {
+        use parking_lot::Mutex;
         use vortex_array::dtype::{FieldNames, StructFields};
+        use vortex_array::scalar::Scalar;
+        use vortex_array::scalar_fn::builtin::operators::CompareOperator;
         use vortex_array::validity::Validity;
         use vortex_buffer::Buffer;
         use vortex_expr::{and, col, gt_eq, lit, lt};
-        use vortex_mask::Mask;
+        use scandal::plan::dynamic;
 
         #[derive(Debug)]
         struct CountingI64Leaf {
@@ -1042,7 +1058,7 @@ mod runtime_suite {
             }
         }
 
-        let i64_dt = DType::Primitive(vortex_array::dtype::PType::I64, Nullability::NonNullable);
+        let i64_dt = DType::Primitive(PType::I64, Nullability::NonNullable);
         let st_dt = DType::Struct(
             StructFields::new(
                 FieldNames::from(["k_single", "k_join", "d_commit", "d_receipt"]),
@@ -1092,10 +1108,35 @@ mod runtime_suite {
             children: morsels,
         });
 
-        // Static filter has BOTH a 1-col conjunct (`k_single >= 0`) AND a 2-col conjunct (`d_commit < d_receipt`).
+        // Filter has a 1-col static conjunct (`k_single >= 0`), a 2-col static conjunct
+        // (`d_commit < d_receipt`), AND a 1-col Vortex `DynamicExpression` range `[1_000_512, 1_000_514]`
+        // on `k_join` matching ONLY 3 rows in morsel 2 (only `512` and `514` satisfy `d_commit < d_receipt`).
+        let dyn_lo = Arc::new(Mutex::new(Scalar::from(1_000_512_i64).into_value()));
+        let dyn_hi = Arc::new(Mutex::new(Scalar::from(1_000_514_i64).into_value()));
+        let dyn_lo_r = Arc::clone(&dyn_lo);
+        let dyn_hi_r = Arc::clone(&dyn_hi);
+        let dyn_range = and(
+            dynamic(
+                CompareOperator::Gte,
+                move || dyn_lo_r.lock().clone(),
+                i64_dt.clone(),
+                true,
+                col("k_join"),
+            ),
+            dynamic(
+                CompareOperator::Lte,
+                move || dyn_hi_r.lock().clone(),
+                i64_dt.clone(),
+                true,
+                col("k_join"),
+            ),
+        );
         let filter = and(
-            gt_eq(col("k_single"), lit(0_i64)),
-            lt(col("d_commit"), col("d_receipt")),
+            and(
+                gt_eq(col("k_single"), lit(0_i64)),
+                lt(col("d_commit"), col("d_receipt")),
+            ),
+            dyn_range,
         )
         .bind(&st_dt)?;
         let bp = Arc::new(Blueprint::compile(
@@ -1104,28 +1145,13 @@ mod runtime_suite {
             ColMask::from_indices(vec![FieldId(1)]),
         )?);
 
-        // Publish a vectorized `DynamicRowPredicate` on `k_join` (`FieldId(1)`) matching ONLY 3 rows
-        // in morsel 2 (`1_000_512`, `1_000_513`, `1_000_514`; only `512` and `514` satisfy `d_commit < d_receipt`!).
-        let dyn_filter = Arc::new(DynamicFilter::new());
-        dyn_filter.publish_row_predicate(
-            FieldId(1),
-            DynamicRowPredicate::new(|arr, len, ctx| {
-                let prim = arr.clone().execute::<PrimitiveArray>(ctx)?;
-                let slice = prim.as_slice::<i64>();
-                Ok(Mask::from_iter((0..len).map(|i| {
-                    matches!(slice[i], 1_000_512 | 1_000_513 | 1_000_514)
-                })))
-            }),
-        );
-
-        let sched = Arc::new(scandal::io::IoScheduler::new(IoLimits::unlimited(), None));
-        let scan = Scan::open_with_scheduler(root_plan, bp, sched, OrderMode::RowOrdered)
-            .with_runtime_filter(dyn_filter);
+        let sched = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+        let scan = Scan::open_with_scheduler(root_plan, bp, sched, OrderMode::RowOrdered);
         let mut worker = scan.worker();
         let mut exec_ctx = scan.session().create_execution_ctx();
         let mut out_vals = Vec::new();
-        for step in 1..=256_u64 {
-            match worker.step(step * 1_000)? {
+        for _ in 1..=256_u64 {
+            match worker.step()? {
                 Progress::Batch(arr) => extract_struct_i64(arr, &mut exec_ctx, &mut out_vals)?,
                 Progress::Yield => {}
                 Progress::Blocked(_) => vortex_error::vortex_bail!("unexpected I/O block"),
@@ -1134,9 +1160,10 @@ mod runtime_suite {
         }
 
         assert_eq!(out_vals, vec![1_000_512, 1_000_514]);
-        // `d_commit` and `d_receipt` MUST ONLY be decoded on the 3 rows surviving `DynamicRowPredicate`
-        // (`3 * 2 = 6` element decodes total, NEVER `1024 * 2 = 2048` across all 4 morsels!).
+        // `d_commit` and `d_receipt` MUST ONLY be decoded on the 3 rows surviving the 1-col
+        // `DynamicExpression` (`3 * 2 = 6` element decodes total, NEVER `1024 * 2 = 2048`!).
         assert_eq!(date_decoded_rows.load(Ordering::Acquire), 6);
+        drop((dyn_lo, dyn_hi));
         Ok(())
     }
 
@@ -1154,7 +1181,7 @@ mod runtime_suite {
             const TOTAL_ROWS_A: usize = MORSELS_A * (ROWS_PER_MORSEL as usize);
 
             let accountant = StrictHostAccountant::new(POOL_CAP);
-            let runtime = ScandalRuntime::builder()
+            let runtime = ScanRuntime::builder()
                 .with_memory_budget_bytes(2 * 1024 * 1024)
                 .with_accountant(Arc::clone(&accountant) as Arc<dyn HostMemoryAccountant>)
                 .with_io_limits(IoLimits::new(1024 * 1024, 8))
@@ -1315,7 +1342,7 @@ mod runtime_suite {
             assert_eq!(accountant.reserved_bytes(), 0);
             assert_eq!(accountant.underflows(), 0);
 
-            // (d2) Re-populate warm blocks and drop `ScandalRuntime` WITHOUT calling `clear_caches()` ->
+            // (d2) Re-populate warm blocks and drop `ScanRuntime` WITHOUT calling `clear_caches()` ->
             // `S3FifoInner::drop` must shrink `HostMemoryAccountant` to exact `0 B`!
             let (plan_a3, bp_a3) =
                 SingleI64Table::build_morsel_plan(obj_a, MORSELS_A, ROWS_PER_MORSEL);
@@ -1328,7 +1355,7 @@ mod runtime_suite {
             assert_eq!(
                 accountant.reserved_bytes(),
                 0,
-                "dropping ScandalRuntime must shrink all cached block bytes to 0 B"
+                "dropping ScanRuntime must shrink all cached block bytes to 0 B"
             );
             assert_eq!(accountant.underflows(), 0);
             Ok(())
@@ -1350,7 +1377,7 @@ mod runtime_suite {
             const TOTAL_ROWS: usize = MORSELS * (ROWS_PER_MORSEL as usize);
 
             let tight_acc = StrictHostAccountant::new(TIGHT_CAP);
-            let rt_oom = ScandalRuntime::builder()
+            let rt_oom = ScanRuntime::builder()
                 .with_memory_budget_bytes(TIGHT_CAP)
                 .with_accountant(Arc::clone(&tight_acc) as Arc<dyn HostMemoryAccountant>)
                 .with_io_limits(IoLimits::new(BLOCK_BYTES, 1))
@@ -1393,7 +1420,7 @@ mod runtime_suite {
             // `S3FifoCache` blocks instead of failing with OOM!
             const SHARED_CAP: usize = 224 * 1024;
             let shared_acc = StrictHostAccountant::new(SHARED_CAP);
-            let rt_evict = ScandalRuntime::builder()
+            let rt_evict = ScanRuntime::builder()
                 .with_memory_budget_bytes(SHARED_CAP)
                 .with_accountant(Arc::clone(&shared_acc) as Arc<dyn HostMemoryAccountant>)
                 .with_io_limits(IoLimits::new(64 * 1024, 2))
@@ -1413,7 +1440,7 @@ mod runtime_suite {
             );
             driver.insert(obj_1, payload);
             let (p1, b1) = SingleI64Table::build_morsel_plan(obj_1, MORSELS, ROWS_PER_MORSEL);
-            let _ = drain_scan_values(&rt_evict, p1, b1, 2).await?;
+            drop(drain_scan_values(&rt_evict, p1, b1, 2).await?);
             assert_eq!(rt_evict.block_cache_resident_bytes(), 192 * 1024);
             assert_eq!(shared_acc.reserved_bytes(), 192 * 1024);
 
@@ -1451,9 +1478,9 @@ mod loom_suite {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use vortex_error::{VortexResult, vortex_err};
     use scandal::budget::{BudgetAcquire, BudgetIntent, PioneerKey};
     use scandal::{HostMemoryAccountant, SegmentBudget};
-    use vortex_error::{VortexResult, vortex_err};
 
     #[derive(Debug)]
     struct LoomAccountant {

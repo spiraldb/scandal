@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-scandal = { path = "../scandal", default-features = false }
+scandal = { workspace = true }
 bytes.workspace = true
 futures.workspace = true
 parking_lot.workspace = true

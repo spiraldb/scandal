@@ -491,9 +491,7 @@ async fn bench_host_shape_nvme(
                             let waker = Waker::from(unpark);
                             let mut count = 0usize;
                             loop {
-                                let now_ns =
-                                    u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                                match w.step(now_ns)? {
+                                match w.step()? {
                                     Progress::Batch(arr) => {
                                         let arrow = arr.execute_arrow_with_options(
                                             None,

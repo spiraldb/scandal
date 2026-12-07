@@ -14,11 +14,17 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use roaring::RoaringTreemap;
-    use vortex_array::ExecutionCtx;
+    use vortex_array::arrays::PrimitiveArray;
     use vortex_array::dtype::{DType, Nullability, PType};
+    use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
+    use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-    use scandal::io::{IoLimits, IoScheduler};
-    use scandal::plan::{DeleteSource, IoCx, LazyNode, Plan, RowSet};
+    use scandal::compile::Blueprint;
+    use scandal::io::{IoLimits, IoRequest, IoScheduler};
+    use scandal::plan::{
+        DeleteSource, EvalCx, FieldMask, IoCx, LazyNode, LeafNode, Plan, ReadBuffers, RowSet,
+    };
+    use scandal::scan::{OrderMode, Progress, Scan};
 
     use super::{
         DataFileEntry, IcebergSnapshotNode, ManifestContent, PosDeleteSource, PuffinDv,
@@ -26,29 +32,30 @@ mod tests {
     };
 
     #[test]
-    fn puffin_dv_roundtrip_and_corrupt_crc_rejection() {
+    fn puffin_dv_roundtrip_and_corrupt_crc_rejection() -> VortexResult<()> {
         let mut tm = RoaringTreemap::new();
         tm.insert(0);
         tm.insert(42);
         tm.insert(1_000_000);
-        let mut blob = PuffinDv::encode(&tm).expect("encode");
-        let parsed = PuffinDv::parse(&blob).expect("parse");
+        let mut blob = PuffinDv::encode(&tm)?;
+        let parsed = PuffinDv::parse(&blob)?;
         match parsed {
             RowSet::Roaring(got) => assert_eq!(*got, tm),
-            other => panic!("expected RowSet::Roaring, got {other:?}"),
+            other => vortex_bail!("expected RowSet::Roaring, got {other:?}"),
         }
 
         // Corrupt last CRC byte -> must error
         let last = blob.len() - 1;
         blob[last] ^= 0xFF;
         assert!(PuffinDv::parse(&blob).is_err());
+        Ok(())
     }
 
     #[test]
-    fn v2_pos_delete_sparse_and_dense_accuracy() {
+    fn v2_pos_delete_sparse_and_dense_accuracy() -> VortexResult<()> {
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
-            .expect("rt");
+            .map_err(|e| vortex_err!("tokio rt: {e}"))?;
         let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
         let scope = sched.scope();
         let mut session = sched.session(&scope);
@@ -57,26 +64,23 @@ mod tests {
         // Sparse 0.1%: 1 delete in 1000 rows
         let sparse_calls = Arc::new(AtomicUsize::new(0));
         let sparse = PosDeleteSource::lazy_sorted(vec![500], sparse_calls);
-        let del = rt
-            .block_on(sparse.fetch_deleted(&RowSet::from_range(0..1000), &mut io))
-            .expect("fetch");
+        let del = rt.block_on(sparse.fetch_deleted(&RowSet::from_range(0..1000), &mut io))?;
         assert_eq!(del.len(), 1);
         assert!(del.contains(500));
 
         // Dense 99%: 990 deletes in 1000 rows
         let dense_pos: Vec<u64> = (0..990).collect();
         let dense = PosDeleteSource::lazy_sorted(dense_pos, Arc::new(AtomicUsize::new(0)));
-        let del_dense = rt
-            .block_on(dense.fetch_deleted(&RowSet::from_range(0..1000), &mut io))
-            .expect("fetch");
+        let del_dense = rt.block_on(dense.fetch_deleted(&RowSet::from_range(0..1000), &mut io))?;
         assert_eq!(del_dense.len(), 990);
+        Ok(())
     }
 
     #[test]
-    fn pruned_data_files_issue_zero_delete_io_and_equality_deletes_rejected() {
+    fn pruned_data_files_issue_zero_delete_io_and_equality_deletes_rejected() -> VortexResult<()> {
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
-            .expect("rt");
+            .map_err(|e| vortex_err!("tokio rt: {e}"))?;
         let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
         let scope = sched.scope();
         let mut session = sched.session(&scope);
@@ -105,9 +109,7 @@ mod tests {
             }],
             Some(999),
         );
-        let expanded = rt
-            .block_on(snap.expand(&[scandal::plan::FieldMask::All], &mut io))
-            .expect("expand");
+        let expanded = rt.block_on(snap.expand(&[FieldMask::All], &mut io))?;
         assert_eq!(expanded.row_count(), 0);
         assert_eq!(pruned_calls.load(Ordering::Relaxed), 0);
 
@@ -118,34 +120,23 @@ mod tests {
             Vec::new(),
             None,
         );
-        assert!(
-            rt.block_on(eq_snap.expand(&[scandal::plan::FieldMask::All], &mut io))
-                .is_err()
-        );
+        assert!(rt.block_on(eq_snap.expand(&[FieldMask::All], &mut io)).is_err());
+        Ok(())
     }
 
     #[test]
-    fn v3_initial_default_masked_inside_null_parent_structs() {
+    fn v3_initial_default_masked_inside_null_parent_structs() -> VortexResult<()> {
         let arr = V3DefaultMasker::materialize_i64(42, &[true, false, true]);
         let mut ctx = ExecutionCtx::new(vortex_session::VortexSession::empty());
-        let mask = arr
-            .validity()
-            .expect("val")
-            .execute_mask(3, &mut ctx)
-            .expect("mask");
+        let mask = arr.validity()?.execute_mask(3, &mut ctx)?;
         assert!(mask.value(0));
         assert!(!mask.value(1));
         assert!(mask.value(2));
+        Ok(())
     }
 
     #[test]
-    fn iceberg_snapshot_deleted_scan_omits_deleted_rows() {
-        use scandal::compile::Blueprint;
-        use scandal::plan::{EvalCx, LeafNode, ReadBuffers};
-        use scandal::scan::{OrderMode, Progress, Scan};
-        use vortex_array::IntoArray;
-        use vortex_array::arrays::PrimitiveArray;
-
+    fn iceberg_snapshot_deleted_scan_omits_deleted_rows() -> VortexResult<()> {
         #[derive(Debug)]
         struct SeqLeaf {
             rows: u64,
@@ -158,13 +149,13 @@ mod tests {
             fn dtype(&self) -> &DType {
                 &self.dtype
             }
-            fn reads(&self, _rows: &RowSet, _out: &mut Vec<scandal::io::IoRequest>) {}
+            fn reads(&self, _rows: &RowSet, _out: &mut Vec<IoRequest>) {}
             fn decode(
                 &self,
                 rows: &RowSet,
                 _bufs: &ReadBuffers,
                 _cx: &mut EvalCx<'_>,
-            ) -> vortex_error::VortexResult<vortex_array::ArrayRef> {
+            ) -> VortexResult<ArrayRef> {
                 let mut out = Vec::with_capacity(usize::try_from(rows.len()).unwrap_or(0));
                 for r in rows.to_runs_vec() {
                     for id in r {
@@ -185,14 +176,12 @@ mod tests {
         let bp = Arc::new(Blueprint::project_all(&dtype, None));
         let scan = Scan::open(deleted_plan, bp, OrderMode::RowOrdered);
         let mut w = scan.worker();
-        let mut now_ns = 1_000_u64;
         let mut got = Vec::new();
         let mut ctx = ExecutionCtx::new(vortex_session::VortexSession::empty());
         loop {
-            now_ns += 1_000;
-            match w.step(now_ns).expect("step") {
+            match w.step()? {
                 Progress::Batch(arr) => {
-                    let prim = arr.execute::<PrimitiveArray>(&mut ctx).expect("prim");
+                    let prim = arr.execute::<PrimitiveArray>(&mut ctx)?;
                     got.extend_from_slice(prim.as_slice::<i64>());
                 }
                 Progress::Done => break,
@@ -200,5 +189,6 @@ mod tests {
             }
         }
         assert_eq!(got, vec![0, 2, 4]);
+        Ok(())
     }
 }

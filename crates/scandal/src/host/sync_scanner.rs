@@ -5,7 +5,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::task::{Wake, Waker};
 use std::thread::{Thread, ThreadId};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
@@ -13,10 +13,9 @@ use vortex_array::ExecutionCtx;
 use vortex_arrow::{ArrowExportOptions, CompactBuffers};
 use vortex_error::VortexResult;
 
-use crate::scan::{Progress, Scan, Worker};
+use crate::scan::{DriveStep, InlineExecutor, Scan, Worker};
 use crate::sync::Waiter;
 
-use super::dynamic_filter::DynamicFilter;
 use super::io_driver::HostIoDriver;
 use super::stream::array_to_record_batch;
 use super::telemetry::HostScanTelemetry;
@@ -33,12 +32,16 @@ impl Wake for ThreadParkWaker {
     }
 }
 
+enum WorkerSlot {
+    Active(Box<Worker>),
+    Done,
+}
+
 /// Synchronous pull-based scanner yielding Arrow `RecordBatch`es over an explicit worker pool
 /// with bounded memory (`SegmentBudget` + `IoScheduler`).
 pub struct SyncPullScanner {
     scan: Arc<Scan>,
-    workers: Vec<Worker>,
-    worker_done: Vec<bool>,
+    workers: Vec<WorkerSlot>,
     pending_waiters: Vec<Waiter>,
     cached_waker: Option<(ThreadId, Waker)>,
     rr_cursor: usize,
@@ -46,15 +49,13 @@ pub struct SyncPullScanner {
     export_opts: ArrowExportOptions,
     exec_ctx: ExecutionCtx,
     cached_schema: Option<SchemaRef>,
-    started_at: Instant,
-    finished: bool,
 }
 
 impl fmt::Debug for SyncPullScanner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SyncPullScanner")
             .field("num_workers", &self.workers.len())
-            .field("finished", &self.finished)
+            .field("finished", &self.workers.is_empty())
             .finish_non_exhaustive()
     }
 }
@@ -64,13 +65,14 @@ impl SyncPullScanner {
     #[must_use]
     pub fn new(scan: Arc<Scan>, num_workers: usize, io_driver: Arc<dyn HostIoDriver>) -> Self {
         let n = num_workers.max(1);
-        let workers = (0..n).map(|_| scan.worker()).collect();
+        let workers = (0..n)
+            .map(|_| WorkerSlot::Active(Box::new(scan.worker())))
+            .collect();
         let export_opts = ArrowExportOptions::default().with(CompactBuffers(false));
         let exec_ctx = ExecutionCtx::new(scan.session().clone());
         Self {
             scan,
             workers,
-            worker_done: vec![false; n],
             pending_waiters: Vec::with_capacity(n),
             cached_waker: None,
             rr_cursor: 0,
@@ -78,8 +80,6 @@ impl SyncPullScanner {
             export_opts,
             exec_ctx,
             cached_schema: None,
-            started_at: Instant::now(),
-            finished: false,
         }
     }
 
@@ -87,12 +87,6 @@ impl SyncPullScanner {
     #[must_use]
     pub fn scan(&self) -> &Arc<Scan> {
         &self.scan
-    }
-
-    /// Returns the runtime [`DynamicFilter`] handle for mid-scan HashJoin pushdown.
-    #[must_use]
-    pub fn dynamic_filter(&self) -> &Arc<DynamicFilter> {
-        self.scan.runtime_filter()
     }
 
     /// Returns the observed (or pre-configured) Arrow `SchemaRef`.
@@ -116,7 +110,7 @@ impl SyncPullScanner {
 
     /// Pulls the next non-empty Arrow `RecordBatch`, or `Ok(None)` when the scan is exhausted / `LIMIT`-reached.
     pub fn next_batch(&mut self) -> VortexResult<Option<RecordBatch>> {
-        if self.finished {
+        if self.workers.is_empty() {
             return Ok(None);
         }
 
@@ -124,15 +118,14 @@ impl SyncPullScanner {
             let num_w = self.workers.len();
             let mut saw_yield = false;
             self.pending_waiters.clear();
-            let now_ns = u64::try_from(self.started_at.elapsed().as_nanos()).unwrap_or(u64::MAX);
 
             for offset in 0..num_w {
                 let idx = (self.rr_cursor + offset) % num_w;
-                if self.worker_done[idx] {
+                let WorkerSlot::Active(ref mut worker) = self.workers[idx] else {
                     continue;
-                }
-                match self.workers[idx].step(now_ns) {
-                    Ok(Progress::Batch(arr)) => {
+                };
+                match worker.drive(&mut self.exec_ctx, &mut InlineExecutor) {
+                    Ok(DriveStep::Batch(arr)) => {
                         self.rr_cursor = (idx + 1) % num_w;
                         if arr.is_empty() {
                             saw_yield = true;
@@ -144,17 +137,13 @@ impl SyncPullScanner {
                         }
                         return Ok(Some(rb));
                     }
-                    Ok(Progress::Yield) => {
-                        saw_yield = true;
-                    }
-                    Ok(Progress::Blocked(waiter)) => {
+                    Ok(DriveStep::Blocked(waiter)) => {
                         self.pending_waiters.push(waiter);
                     }
-                    Ok(Progress::Done) => {
-                        self.worker_done[idx] = true;
+                    Ok(DriveStep::Done) => {
+                        self.workers[idx] = WorkerSlot::Done;
                     }
                     Err(e) => {
-                        self.finished = true;
                         self.scan.cancel();
                         self.workers.clear();
                         self.pending_waiters.clear();
@@ -163,8 +152,11 @@ impl SyncPullScanner {
                 }
             }
 
-            if self.worker_done.iter().all(|&d| d) {
-                self.finished = true;
+            if self
+                .workers
+                .iter()
+                .all(|slot| matches!(slot, WorkerSlot::Done))
+            {
                 self.workers.clear();
                 self.pending_waiters.clear();
                 return Ok(None);
@@ -205,7 +197,7 @@ impl SyncPullScanner {
 
 impl Drop for SyncPullScanner {
     fn drop(&mut self) {
-        if !self.finished {
+        if !self.workers.is_empty() {
             self.scan.cancel();
         }
         self.workers.clear();

@@ -415,10 +415,10 @@ impl Splitter {
     }
 
     fn effective_cols(&self) -> ColMask {
-        if let Some(ref c) = self.cols {
+        if let Some(c) = &self.cols {
             return c.clone();
         }
-        if let Some(ref bp) = self.blueprint {
+        if let Some(bp) = &self.blueprint {
             return bp.masks.total_cols.clone();
         }
         ColMask::all()
@@ -609,6 +609,28 @@ impl Splitter {
                             );
                         }
                     }
+                    Plan::Sequence(seq) => {
+                        if seg.pending_deletes.is_none()
+                            && (slots.len() + next.len() < target_splits
+                                || seg.estimated_rows > ideal_split_rows)
+                        {
+                            changed = true;
+                            let mut children = Vec::with_capacity(seq.len());
+                            for i in 0..seq.len() {
+                                if let Ok(c) = seq.materialize(i, None) {
+                                    children.push(c);
+                                }
+                            }
+                            Self::expand_concat_children(&seg, &children, &mut next);
+                        } else {
+                            Self::finalize_or_fetch_deletes(
+                                seg,
+                                scheduler,
+                                &mut next,
+                                &mut changed,
+                            );
+                        }
+                    }
                     Plan::Concat { children, .. } => {
                         if seg.pending_deletes.is_none()
                             && Self::should_descend_concat(
@@ -640,7 +662,11 @@ impl Splitter {
                             );
                         }
                     }
-                    Plan::Struct { .. } | Plan::Leaf(_) | Plan::Dict { .. } | Plan::Nested(_) => {
+                    Plan::Struct { .. }
+                    | Plan::Leaf(_)
+                    | Plan::Dict { .. }
+                    | Plan::List { .. }
+                    | Plan::Nested(_) => {
                         Self::finalize_or_fetch_deletes(seg, scheduler, &mut next, &mut changed);
                     }
                 }
@@ -696,6 +722,25 @@ impl Splitter {
     ) -> bool {
         if Self::contains_unresolved_inner(plan, has_filters, expand_lazy) {
             return true;
+        }
+        if let Plan::Sequence(seq) = plan {
+            if seq.is_empty() {
+                return false;
+            }
+            if seq.len() == 1 {
+                return seq.materialize(0, None).ok().is_some_and(|c| {
+                    Self::should_descend_concat(
+                        &c,
+                        current_count,
+                        target_splits,
+                        seg_rows,
+                        ideal_split_rows,
+                        has_filters,
+                        expand_lazy,
+                    )
+                });
+            }
+            return current_count < target_splits || seg_rows > ideal_split_rows;
         }
         if let Plan::Concat { children, .. } = plan {
             if children.len() <= 1 {

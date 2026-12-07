@@ -13,6 +13,25 @@
 //!    `f64::total_cmp` (`NaN > +inf > finite`, `+0.0 > -0.0`) -> 0-I/O zone folding when
 //!    `nan_count == Some(0)` and automatic per-zone leaf-decode fallback when `nan_count == None`.
 
+#![allow(
+    clippy::absolute_paths,
+    clippy::cast_possible_truncation,
+    clippy::clone_on_ref_ptr,
+    clippy::cognitive_complexity,
+    clippy::expect_used,
+    clippy::filter_map_bool_then,
+    clippy::many_single_char_names,
+    clippy::new_ret_no_self,
+    clippy::nonminimal_bool,
+    clippy::panic,
+    clippy::redundant_clone,
+    clippy::ref_patterns,
+    clippy::tests_outside_test_module,
+    clippy::type_complexity,
+    clippy::unwrap_used,
+    clippy::use_debug
+)]
+
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -656,7 +675,10 @@ impl FieldTable for TwoColTable {
         &self.dtype
     }
 
-    fn fields(&self, masks: &[scandal::plan::FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+    fn fields(
+        &self,
+        masks: &[scandal::plan::FieldMask],
+    ) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         let mut out = Vec::new();
         for idx in FieldMaskOps::resolve_struct_indices(&self.dtype, masks) {
             match idx {
@@ -737,14 +759,12 @@ fn drive_scan_sans_io(
     scan: &Scan,
 ) -> VortexResult<(Vec<ArrayRef>, Vec<PhysicalRead>, Vec<Scalar>)> {
     let mut worker = scan.worker();
-    let mut now_ns = 1_000_u64;
     let mut batches = Vec::new();
     let mut all_phys_reads = Vec::new();
     let mut scratch_reads = Vec::new();
 
     for _ in 0..64 {
-        now_ns += 1_000;
-        match worker.step(now_ns)? {
+        match worker.step()? {
             Progress::Batch(arr) => batches.push(arr),
             Progress::Done => break,
             Progress::Yield | Progress::Blocked(_) => {}
@@ -1315,8 +1335,10 @@ fn duckdb_total_order_max_zero_io_when_nan_free_and_automatic_fallback_when_nan_
         "DuckDbTotalOrderMax must return NaN (> 500.0) discovered in fallback Zone 1, got {final_val}"
     );
 
-    let mut st_neg_zero = scandal::scan::ScanAggState::try_new(std::slice::from_ref(&req_max))?;
-    let mut st_pos_zero = scandal::scan::ScanAggState::try_new(std::slice::from_ref(&req_max))?;
+    let mut st_neg_zero =
+        scandal::scan::ScanAggState::try_new(std::slice::from_ref(&req_max))?;
+    let mut st_pos_zero =
+        scandal::scan::ScanAggState::try_new(std::slice::from_ref(&req_max))?;
     st_neg_zero.fold_partial(0, &Scalar::primitive(-0.0_f64, Nullability::Nullable))?;
     st_pos_zero.fold_partial(0, &Scalar::primitive(0.0_f64, Nullability::Nullable))?;
     st_neg_zero.merge_from(&mut st_pos_zero)?;

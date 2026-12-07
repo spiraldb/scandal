@@ -127,6 +127,7 @@ pub struct ParquetSession;
 impl ParquetSession {
     /// Creates a new sans-IO `VortexSession` with all Parquet extension importers/exporters registered.
     #[must_use]
+    #[allow(clippy::new_ret_no_self)]
     pub fn new() -> VortexSession {
         let session = VortexSession::empty()
             .with::<DTypeSession>()
@@ -160,6 +161,7 @@ pub struct ParquetPlanBuilder {
     sorted_key_col: Option<FieldId>,
     page_granular_key_zones: bool,
     dict_pushdown_cols: Option<ColMask>,
+    dynamic_zone_cols: Vec<FieldId>,
 }
 
 impl ParquetPlanBuilder {
@@ -183,6 +185,7 @@ impl ParquetPlanBuilder {
             sorted_key_col: None,
             page_granular_key_zones: false,
             dict_pushdown_cols: None,
+            dynamic_zone_cols: Vec::new(),
         }
     }
 
@@ -226,6 +229,14 @@ impl ParquetPlanBuilder {
     #[must_use]
     pub fn with_dict_pushdown_cols(mut self, cols: ColMask) -> Self {
         self.dict_pushdown_cols = Some(cols);
+        self
+    }
+
+    /// Wraps listed top-level columns with a per-column [`stats::ParquetColumnZoneSource`] inside
+    /// `Plan::Struct` so mid-scan dynamic filters prune leaves in 0 I/O even under worker lookahead.
+    #[must_use]
+    pub fn with_dynamic_zone_cols(mut self, cols: Vec<FieldId>) -> Self {
+        self.dynamic_zone_cols = cols;
         self
     }
 
@@ -532,7 +543,11 @@ impl ParquetPlanBuilder {
                     Arc::clone(&shared_dicts),
                 )
                 .with_sorted_key_col(self.sorted_key_col)
-                .with_dict_pushdown_cols(self.dict_pushdown_cols.clone());
+                .with_dict_pushdown_cols(self.dict_pushdown_cols.clone())
+                .with_dynamic_zone_source(
+                    (!self.dynamic_zone_cols.is_empty()).then(|| Arc::clone(&zones)),
+                    self.dynamic_zone_cols.clone(),
+                );
 
                 let data_plan = Arc::new(Plan::Struct {
                     row_count: win_len,
@@ -571,6 +586,7 @@ impl ParquetPlanBuilder {
     /// Partitions a seekable RowGroup (`OffsetIndex` present) into parallel morsel windows over
     /// `live_rows` so 1..16 workers scale across single-RowGroup files while skipping pruned pages!
     /// Never splits a RowGroup lacking `OffsetIndex` (`SeekGranularity::RowGroup`, `R15`).
+    #[allow(clippy::single_range_in_vec_init)]
     fn compute_row_group_windows(
         &self,
         metadata: &ParquetMetaData,
@@ -1447,8 +1463,8 @@ mod tests {
         }
 
         // Field 1..5 MUST be `Plan::Leaf` with `SeekGranularity::RowGroup` (no OffsetIndex).
-        for idx in 1..=5 {
-            let Plan::Leaf(leaf) = all_fields[idx].1.as_ref() else {
+        for (idx, (_, field_plan)) in all_fields.iter().enumerate().take(6).skip(1) {
+            let Plan::Leaf(leaf) = field_plan.as_ref() else {
                 vortex_error::vortex_bail!("Expected Plan::Leaf for col {idx}");
             };
             assert_eq!(leaf.seekable_granularity(), SeekGranularity::RowGroup);
@@ -1460,12 +1476,10 @@ mod tests {
             Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::RowOrdered);
         let mut workers: Vec<_> = (0..4).map(|_| scan.worker()).collect();
         let mut emitted_rows = 0usize;
-        let mut now_ns = 1_000u64;
         loop {
             let mut all_done = true;
             for w in &mut workers {
-                now_ns += 100;
-                match w.step(now_ns)? {
+                match w.step()? {
                     Progress::Batch(arr) => {
                         emitted_rows += arr.len();
                         all_done = false;
@@ -1532,8 +1546,8 @@ mod tests {
             Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::Unordered);
         let mut worker = scan.worker();
         let mut total = 0usize;
-        for step in 0..16 {
-            match worker.step(step * 100)? {
+        for _ in 0..16 {
+            match worker.step()? {
                 Progress::Batch(arr) => total += arr.len(),
                 Progress::Done => break,
                 Progress::Blocked(_) | Progress::Yield => {
@@ -1570,11 +1584,10 @@ mod tests {
         let total_elems = num_parents * elems_per_parent;
         let mut struct_cols: Vec<ArrowArrayRef> = Vec::with_capacity(50);
         let mut struct_fields_vec = Vec::with_capacity(50);
-        for c in 0..50 {
+        for c in 0..50_i32 {
             struct_fields_vec.push(Field::new(format!("f_{c}"), DataType::Int32, true));
-            let c_i32 = i32::try_from(c).unwrap_or(0);
             struct_cols.push(Arc::new(Int32Array::from_iter_values(
-                (0..i32::try_from(total_elems).unwrap_or(0)).map(|i| i + c_i32 * 1000),
+                (0..i32::try_from(total_elems).unwrap_or(0)).map(|i| i + c * 1000),
             )));
         }
         let inner_struct = StructArray::new(Fields::from(struct_fields_vec), struct_cols, None);
@@ -1830,8 +1843,8 @@ mod tests {
             Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::RowOrdered);
         let mut worker = scan.worker();
         let mut batches = Vec::new();
-        for step in 0..32 {
-            match worker.step(step * 50)? {
+        for _ in 0..32 {
+            match worker.step()? {
                 Progress::Batch(arr) => batches.push(arr),
                 Progress::Done => break,
                 Progress::Blocked(_) | Progress::Yield => {
@@ -1983,8 +1996,8 @@ mod tests {
             Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::Unordered);
         let mut worker = scan.worker();
         let mut total = 0usize;
-        for step in 0..256 {
-            match worker.step(step * 100)? {
+        for _ in 0..256 {
+            match worker.step()? {
                 Progress::Batch(arr) => total += arr.len(),
                 Progress::Done => break,
                 Progress::Blocked(_) | Progress::Yield => {
@@ -2103,7 +2116,9 @@ mod tests {
         let n = 256_usize;
 
         // Build `Struct { user: Struct { address: Struct { zip: Int32, street: Utf8, city: Utf8 }, bio: Utf8 }, payload: Int64 }`:
-        let zip_arr = Int32Array::from_iter_values((0..n).map(|i| 10_000 + (i as i32) * 3));
+        let zip_arr = Int32Array::from_iter_values(
+            (0..n).map(|i| 10_000 + i32::try_from(i).unwrap_or(0) * 3),
+        );
         let street_arr =
             StringArray::from_iter_values((0..n).map(|i| format!("street_heavy_leaf_{i:064}")));
         let city_arr =
@@ -2175,14 +2190,14 @@ mod tests {
         )
         .map_err(|e| vortex_err!("{e}"))?;
         let mut var_field = Field::new("ev", DataType::Struct(var_fields), false);
-        var_field.set_metadata(
-            [(
-                "ARROW:extension:name".to_string(),
-                "arrow.parquet.variant".to_string(),
-            )]
-            .into_iter()
-            .collect::<std::collections::HashMap<_, _>>(),
-        );
+        #[allow(clippy::disallowed_types)]
+        let ext_meta: std::collections::HashMap<_, _> = [(
+            "ARROW:extension:name".to_string(),
+            "arrow.parquet.variant".to_string(),
+        )]
+        .into_iter()
+        .collect();
+        var_field.set_metadata(ext_meta);
 
         let schema = Arc::new(Schema::new(vec![
             Field::new("user", DataType::Struct(user_fields), false),
@@ -2301,8 +2316,8 @@ mod tests {
         let mut read_ranges = Vec::new();
         let mut batches = Vec::new();
 
-        for step in 0..1024_u64 {
-            match worker.step(step * 100)? {
+        for _ in 0..1024_u64 {
+            match worker.step()? {
                 Progress::Batch(arr) => batches.push(arr),
                 Progress::Yield => {}
                 Progress::Blocked(_) => {
@@ -2387,7 +2402,9 @@ mod tests {
             ));
             assert_eq!(ev_col.len(), b.len());
         }
-        let expected_zips: Vec<i32> = (0..n).map(|i| 10_000 + (i as i32) * 3).collect();
+        let expected_zips: Vec<i32> = (0..n)
+            .map(|i| 10_000 + i32::try_from(i).unwrap_or(0) * 3)
+            .collect();
         assert_eq!(actual_zips, expected_zips);
         Ok(())
     }

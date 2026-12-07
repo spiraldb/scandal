@@ -245,6 +245,7 @@ impl SegmentBudget {
 
     /// Registers an auxiliary cache eviction callback (e.g. `ScandalRuntime`'s `S3FifoCache`)
     /// invoked when the external [`HostMemoryAccountant`] pushes back on a Host reservation.
+    #[allow(dead_code)]
     pub(crate) fn set_aux_evictor(&self, evictor: AuxCacheEvictor) {
         *self.inner.aux_evictor.write() = Some(evictor);
     }
@@ -331,6 +332,15 @@ impl SegmentBudget {
     #[must_use]
     pub fn allows_prefetch(&self, bytes: usize) -> bool {
         self.total_bytes().saturating_add(bytes) <= self.inner.prefetch_ceiling_bytes
+    }
+
+    /// Lock-free remaining byte headroom below the 75% Host prefetch ceiling (`R3`).
+    #[inline]
+    #[must_use]
+    pub fn prefetch_headroom_bytes(&self) -> usize {
+        self.inner
+            .prefetch_ceiling_bytes
+            .saturating_sub(self.total_bytes())
     }
 
     /// Read-only fast check for whether a speculative `Prefetch` of `bytes` on `placement` fits

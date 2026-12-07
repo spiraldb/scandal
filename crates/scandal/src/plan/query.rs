@@ -1,0 +1,918 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+//! Subtree-scoped [`ScanQuery`] (`filters` + `Option<Emit>` + `field_masks`).
+//!
+//! Unifies root and nested layout lowering around one vocabulary ([`BoundExpression`] filters,
+//! [`Emit`] output mode `Project | Aggregate | GroupBy`, and [`FieldMask`]s), narrowing cleanly as
+//! layout lowering steps into `Struct` fields and `List` elements.
+
+use vortex_array::aggregate_fn::fns::sum::Sum;
+use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
+use vortex_array::dtype::{DType, Field, FieldMask, FieldName, FieldNames, FieldPath, Nullability};
+use vortex_array::expr::BoundExpression;
+use vortex_array::scalar_fn::ScalarFnVTableExt;
+use vortex_array::scalar_fn::builtin::boolean::Boolean;
+use vortex_array::scalar_fn::builtin::compare::{Compare, CompareOptions};
+use vortex_array::scalar_fn::builtin::get_item::GetItem;
+use vortex_array::scalar_fn::builtin::is_not_null::IsNotNull;
+use vortex_array::scalar_fn::builtin::literal::Literal;
+use vortex_array::scalar_fn::builtin::mask::Mask as MaskScalarFn;
+use vortex_array::scalar_fn::builtin::operators::{BooleanOperator, CompareOperator};
+use vortex_array::scalar_fn::builtin::pack::{Pack, PackOptions};
+use vortex_error::VortexResult;
+use vortex_expr::{BoundLambda, Expression, Lambda};
+use vortex_functions::list_contains::ListContains;
+use vortex_functions::list_length::ListLength;
+use vortex_functions::list_sum::ListSum;
+use vortex_functions::list_transform::{ListTransform, ListTransformOptions};
+use vortex_functions::select::Select;
+
+use crate::compile::Blueprint;
+use crate::plan::{AggRequest, Emit, FieldMaskOps, UnnestSpec};
+
+/// Subtree-scoped query descriptor forwarded through layout lowering at every tree depth.
+///
+/// # `List` Element Filter Semantics
+///
+/// When narrowed through [`ScanQuery::narrow_list_elements`] / [`ScanQuery::narrow_list_elements_for_layout`],
+/// element `filters` (derived from `ListContains` or `ListTransform`) represent **existential
+/// zone-pruning predicates only** (e.g. falsifying dead element zones where zero elements match, or
+/// substituting constant witness zones when `output == None`). Custom element lowerers **must
+/// never** drop or compact individual element rows out of `Plan::List::elements`, because
+/// `Plan::List::offsets` indexes into the uncompacted element coordinate space.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScanQuery {
+    pub filters: Vec<BoundExpression>,
+    pub output: Option<Emit>,
+    pub field_masks: Vec<FieldMask>,
+    /// `true` when an ancestor filter conjunct (e.g. a sibling predicate `country = 'US'` or
+    /// cross-column predicate `a.x < b.y`), outer list window, nullable list validity, or
+    /// `ListView` layout restricts which rows of this subtree participate in the parent query
+    /// without being represented in `self.filters`.
+    pub has_opaque_filters: bool,
+}
+
+impl ScanQuery {
+    /// Creates a new [`ScanQuery`] from explicit `filters`, `output`, and `field_masks`.
+    #[must_use]
+    pub fn new(
+        filters: Vec<BoundExpression>,
+        output: Option<Emit>,
+        field_masks: Vec<FieldMask>,
+    ) -> Self {
+        Self {
+            filters,
+            output,
+            field_masks,
+            has_opaque_filters: false,
+        }
+    }
+
+    /// Creates a [`ScanQuery`] carrying only `field_masks` (`filters = []`, `output = None`).
+    #[must_use]
+    pub fn from_field_masks(field_masks: Vec<FieldMask>) -> Self {
+        Self {
+            filters: Vec::new(),
+            output: None,
+            field_masks,
+            has_opaque_filters: false,
+        }
+    }
+
+    /// Builds the root [`ScanQuery`] from a compiled [`Blueprint`] and `root_dtype`, snapshotting
+    /// any live `DynamicComparison` or `DynamicExpression` conjuncts into their current concrete
+    /// [`BoundExpression`]s at expansion time.
+    #[must_use]
+    pub fn from_blueprint(blueprint: &Blueprint, root_dtype: &DType) -> Self {
+        let filters = blueprint
+            .conjuncts
+            .iter()
+            .map(|c| Blueprint::snapshot_dynamic_expr(&c.eval))
+            .collect();
+        let output = Some(blueprint.emit.clone());
+        let field_masks = blueprint.masks.total_cols.to_field_masks(root_dtype);
+        Self {
+            filters,
+            output,
+            field_masks,
+            has_opaque_filters: false,
+        }
+    }
+
+    /// Replaces `self.filters`.
+    #[must_use]
+    pub fn with_filters(mut self, filters: Vec<BoundExpression>) -> Self {
+        self.filters = filters;
+        self
+    }
+
+    /// Replaces `self.output`.
+    #[must_use]
+    pub fn with_output(mut self, output: Option<Emit>) -> Self {
+        self.output = output;
+        self
+    }
+
+    /// Replaces `self.field_masks`.
+    #[must_use]
+    pub fn with_field_masks(mut self, field_masks: Vec<FieldMask>) -> Self {
+        self.field_masks = field_masks;
+        self
+    }
+
+    /// Replaces `self.has_opaque_filters`.
+    #[must_use]
+    pub const fn with_has_opaque_filters(mut self, has_opaque_filters: bool) -> Self {
+        self.has_opaque_filters = has_opaque_filters;
+        self
+    }
+
+    /// Returns `true` when `filters` is empty, `output` is `None`, `field_masks` is empty, and
+    /// `has_opaque_filters` is `false`.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.filters.is_empty()
+            && self.output.is_none()
+            && self.field_masks.is_empty()
+            && !self.has_opaque_filters
+    }
+
+    /// Returns the narrowed projection [`BoundExpression`] when `self.output` is `Some(Emit::Project(_))`.
+    #[inline]
+    #[must_use]
+    pub const fn projection(&self) -> Option<&BoundExpression> {
+        match &self.output {
+            Some(Emit::Project(expr)) => Some(expr),
+            None | Some(Emit::Aggregate(_) | Emit::GroupBy { .. } | Emit::Unnest(_)) => None,
+        }
+    }
+
+    /// Returns the narrowed [`AggRequest`] slice when `self.output` is `Aggregate` or `GroupBy`.
+    #[inline]
+    #[must_use]
+    pub fn aggregates(&self) -> &[AggRequest] {
+        match &self.output {
+            Some(Emit::Aggregate(reqs) | Emit::GroupBy { aggs: reqs, .. }) => reqs,
+            None | Some(Emit::Project(_) | Emit::Unnest(_)) => &[],
+        }
+    }
+
+    /// Returns `(keys, aggs)` when `self.output` is `Some(Emit::GroupBy { .. })`.
+    #[inline]
+    #[must_use]
+    pub fn group_by(&self) -> Option<(&[BoundExpression], &[AggRequest])> {
+        match &self.output {
+            Some(Emit::GroupBy { keys, aggs }) => Some((keys.as_slice(), aggs.as_slice())),
+            None | Some(Emit::Project(_) | Emit::Aggregate(_) | Emit::Unnest(_)) => None,
+        }
+    }
+
+    /// Returns the [`UnnestSpec`] when `self.output` is `Some(Emit::Unnest(_))`.
+    #[inline]
+    #[must_use]
+    pub fn unnest(&self) -> Option<&UnnestSpec> {
+        match &self.output {
+            Some(Emit::Unnest(spec)) => Some(spec.as_ref()),
+            None | Some(Emit::Project(_) | Emit::Aggregate(_) | Emit::GroupBy { .. }) => None,
+        }
+    }
+
+    /// Steps one level into `Struct` child `(field_name, field_dtype)`:
+    /// - Narrows `field_masks` via [`FieldMaskOps::step`].
+    /// - Strips outer `GetItem(field_name, Root)` (and `Select` / `Pack` wrappers), producing
+    ///   child-rooted `filters` and `output: Option<Emit>` bound to `field_dtype`.
+    /// - Sets `has_opaque_filters = true` (and downgrades `Aggregate` / `GroupBy` to `Project`)
+    ///   whenever any ancestor filter conjunct fails to narrow solely into `field_name`.
+    #[must_use]
+    pub fn narrow_struct_field(
+        &self,
+        field_name: impl Into<FieldName>,
+        field_dtype: &DType,
+    ) -> Self {
+        let name: FieldName = field_name.into();
+        let field_masks = FieldMaskOps::step(&self.field_masks, &Field::Name(name.clone()));
+
+        let mut filters = Vec::new();
+        let mut has_opaque_filters = self.has_opaque_filters;
+        if let Some(Emit::Unnest(spec)) = &self.output
+            && spec.list_path.parts().first() != Some(&Field::Name(name.clone()))
+        {
+            // Parent row multiplicity depends on unnested list lengths, so sibling columns cannot
+            // push down aggregates.
+            has_opaque_filters = true;
+        }
+        for f in &self.filters {
+            let mut conjuncts = Vec::new();
+            split_and_conjuncts(f, &mut conjuncts);
+            for c in conjuncts {
+                if let Some(narrowed) = narrow_expr_to_struct_field(c, &name, field_dtype) {
+                    push_unique(&mut filters, narrowed);
+                } else {
+                    has_opaque_filters = true;
+                }
+            }
+        }
+
+        let output = self.output.as_ref().and_then(|emit| {
+            narrow_emit_to_struct_field(emit, &name, field_dtype, has_opaque_filters)
+        });
+
+        Self {
+            filters,
+            output,
+            field_masks,
+            has_opaque_filters,
+        }
+    }
+
+    /// Steps one level into non-nullable, full-range `List` / `FixedSizeList` elements (`elem_dtype`).
+    ///
+    /// Narrowed element `filters` (from `ListContains` or `ListTransform`) are **existential
+    /// zone-pruning predicates only** and must never compact individual elements out of
+    /// `Plan::List::elements`. For `ListView`, nullable lists, or outer row windows, call
+    /// [`Self::narrow_list_elements_for_layout`] with `allow_agg_pushdown = false`.
+    #[must_use]
+    pub fn narrow_list_elements(&self, elem_dtype: &DType) -> Self {
+        self.narrow_list_elements_for_layout(elem_dtype, true)
+    }
+
+    /// Steps one level into `List` / `ListView` elements (`elem_dtype`), controlling whether
+    /// outer `ListSum` aggregates may push down as element-level `Emit::Aggregate`.
+    ///
+    /// Element-level aggregate/group-by pushdown is enabled ONLY when `allow_agg_pushdown` is
+    /// `true` (non-nullable `vortex.list` over the full outer row range) AND zero outer or
+    /// list-level filters exist (`!self.has_opaque_filters && self.filters.is_empty()`).
+    #[must_use]
+    pub fn narrow_list_elements_for_layout(
+        &self,
+        elem_dtype: &DType,
+        allow_agg_pushdown: bool,
+    ) -> Self {
+        let field_masks = FieldMaskOps::step(&self.field_masks, &Field::ElementType);
+
+        let mut filters = Vec::new();
+        let mut has_opaque_filters = self.has_opaque_filters || !allow_agg_pushdown;
+        let mut had_any_parent_filter = false;
+        for f in &self.filters {
+            let mut conjuncts = Vec::new();
+            split_and_conjuncts(f, &mut conjuncts);
+            for c in conjuncts {
+                had_any_parent_filter = true;
+                if let Some(narrowed) = narrow_filter_to_list_elements(c, elem_dtype) {
+                    push_unique(&mut filters, narrowed);
+                } else {
+                    has_opaque_filters = true;
+                }
+            }
+        }
+        // Even an existential list predicate (`list_contains(items, 500)`) filters outer list
+        // rows rather than individual elements within surviving lists, so `SUM(elements) !=
+        // SUM(list_sum(items))` whenever any parent list filter is present.
+        if had_any_parent_filter {
+            has_opaque_filters = true;
+        }
+        if let Some(Emit::Unnest(spec)) = &self.output
+            && spec.list_path.is_root()
+        {
+            has_opaque_filters = true;
+            if let Some(ef) = &spec.element_filter {
+                let mut ef_conjuncts = Vec::new();
+                split_and_conjuncts(ef, &mut ef_conjuncts);
+                for c in ef_conjuncts {
+                    if c.dtype().is_boolean() {
+                        push_unique(&mut filters, c.clone());
+                    }
+                }
+            }
+        }
+        let can_push_agg = allow_agg_pushdown
+            && !has_opaque_filters
+            && !matches!(self.output, Some(Emit::Unnest(_)));
+
+        let output = self
+            .output
+            .as_ref()
+            .and_then(|emit| narrow_emit_to_list_elements(emit, elem_dtype, can_push_agg));
+
+        Self {
+            filters,
+            output,
+            field_masks,
+            has_opaque_filters,
+        }
+    }
+}
+
+fn push_unique(dst: &mut Vec<BoundExpression>, expr: BoundExpression) {
+    if !dst.contains(&expr) {
+        dst.push(expr);
+    }
+}
+
+fn pack_expressions(exprs: Vec<BoundExpression>) -> Option<BoundExpression> {
+    match exprs.len() {
+        0 => None,
+        1 => exprs.into_iter().next(),
+        n => {
+            let names: FieldNames = (0..n).map(|i| FieldName::from(format!("__f{i}"))).collect();
+            let sf = Pack.bind(PackOptions {
+                names,
+                nullability: Nullability::NonNullable,
+            });
+            BoundExpression::try_new(sf, exprs).ok()
+        }
+    }
+}
+
+fn split_and_conjuncts<'a>(expr: &'a BoundExpression, out: &mut Vec<&'a BoundExpression>) {
+    if expr.as_opt::<Boolean>() == Some(&BooleanOperator::And) && expr.children().len() == 2 {
+        split_and_conjuncts(expr.child(0), out);
+        split_and_conjuncts(expr.child(1), out);
+    } else {
+        out.push(expr);
+    }
+}
+
+fn references_solely_struct_field(expr: &BoundExpression, field_name: &FieldName) -> bool {
+    let mut saw_field = false;
+    let mut valid = true;
+    inspect_sole_struct_field(expr, field_name, &mut saw_field, &mut valid);
+    saw_field && valid
+}
+
+fn inspect_sole_struct_field(
+    node: &BoundExpression,
+    field_name: &FieldName,
+    saw_field: &mut bool,
+    valid: &mut bool,
+) {
+    if !*valid {
+        return;
+    }
+    if let Some(name) = node.as_opt::<GetItem>()
+        && node.children().len() == 1
+        && node.child(0).is_root()
+    {
+        if name == field_name {
+            *saw_field = true;
+        } else {
+            *valid = false;
+        }
+        return;
+    }
+    if node.is_root() {
+        *valid = false;
+        return;
+    }
+    for child in node.children() {
+        inspect_sole_struct_field(child, field_name, saw_field, valid);
+    }
+}
+
+fn narrow_expr_to_struct_field(
+    expr: &BoundExpression,
+    field_name: &FieldName,
+    field_dtype: &DType,
+) -> Option<BoundExpression> {
+    if !references_solely_struct_field(expr, field_name) {
+        return None;
+    }
+    rewrite_getitem_root_to_child(expr, field_name, field_dtype).ok()
+}
+
+fn rewrite_getitem_root_to_child(
+    expr: &BoundExpression,
+    field_name: &FieldName,
+    target_dtype: &DType,
+) -> VortexResult<BoundExpression> {
+    if let Some(name) = expr.as_opt::<GetItem>()
+        && expr.children().len() == 1
+        && expr.child(0).is_root()
+        && name == field_name
+    {
+        return Ok(BoundExpression::new_root(target_dtype.clone()));
+    }
+    if expr.is_root() {
+        return Ok(BoundExpression::new_root(target_dtype.clone()));
+    }
+    let children: Vec<BoundExpression> = expr
+        .children()
+        .iter()
+        .map(|c| rewrite_getitem_root_to_child(c, field_name, target_dtype))
+        .collect::<VortexResult<_>>()?;
+    rebuild_scalar_expr_with_children(expr, children)
+}
+
+fn narrow_emit_to_struct_field(
+    emit: &Emit,
+    field_name: &FieldName,
+    field_dtype: &DType,
+    has_opaque_filters: bool,
+) -> Option<Emit> {
+    match emit {
+        Emit::Project(proj) => {
+            let mut exprs = Vec::new();
+            collect_struct_field_projections(proj, field_name, field_dtype, &mut exprs);
+            pack_expressions(exprs).map(Emit::Project)
+        }
+        Emit::Aggregate(reqs) => {
+            if has_opaque_filters {
+                let mut exprs = Vec::new();
+                for req in reqs {
+                    if let Some(input) = &req.input {
+                        collect_struct_field_projections(
+                            input,
+                            field_name,
+                            field_dtype,
+                            &mut exprs,
+                        );
+                    }
+                }
+                return pack_expressions(exprs).map(Emit::Project);
+            }
+            let mut child_reqs = Vec::new();
+            let mut fallback_exprs = Vec::new();
+            let mut has_cross_col_agg = false;
+            for req in reqs {
+                if let Some(input) = &req.input {
+                    if let Some(narrowed) =
+                        narrow_expr_to_struct_field(input, field_name, field_dtype)
+                    {
+                        push_unique(&mut fallback_exprs, narrowed.clone());
+                        let cr = AggRequest::expr(narrowed, req.func.clone());
+                        if !child_reqs.contains(&cr) {
+                            child_reqs.push(cr);
+                        }
+                    } else {
+                        let before = fallback_exprs.len();
+                        collect_struct_field_projections(
+                            input,
+                            field_name,
+                            field_dtype,
+                            &mut fallback_exprs,
+                        );
+                        if fallback_exprs.len() > before {
+                            has_cross_col_agg = true;
+                        }
+                    }
+                }
+            }
+            if has_cross_col_agg {
+                pack_expressions(fallback_exprs).map(Emit::Project)
+            } else {
+                (!child_reqs.is_empty()).then_some(Emit::Aggregate(child_reqs))
+            }
+        }
+        Emit::GroupBy { keys, aggs } => {
+            let mut child_keys = Vec::new();
+            let mut narrowed_key_count = 0usize;
+            for k in keys {
+                if let Some(nk) = narrow_expr_to_struct_field(k, field_name, field_dtype) {
+                    narrowed_key_count += 1;
+                    push_unique(&mut child_keys, nk);
+                }
+            }
+            let mut child_aggs = Vec::new();
+            let mut has_cross_col_agg = false;
+            for req in aggs {
+                if let Some(input) = &req.input {
+                    if let Some(narrowed) =
+                        narrow_expr_to_struct_field(input, field_name, field_dtype)
+                    {
+                        let cr = AggRequest::expr(narrowed, req.func.clone());
+                        if !child_aggs.contains(&cr) {
+                            child_aggs.push(cr);
+                        }
+                    } else {
+                        let mut tmp = Vec::new();
+                        collect_struct_field_projections(
+                            input,
+                            field_name,
+                            field_dtype,
+                            &mut tmp,
+                        );
+                        if !tmp.is_empty() {
+                            has_cross_col_agg = true;
+                        }
+                    }
+                }
+            }
+            // Soundness: `Emit::GroupBy` may be forwarded ONLY when 100% of grouping keys live
+            // inside `field_name`, zero opaque parent filters exist, and no aggregate input
+            // mixes `field_name` with sibling columns. Otherwise downgrade to `Emit::Project`
+            // (never `Emit::Aggregate` or a partial-key `Emit::GroupBy`).
+            if !has_opaque_filters
+                && !keys.is_empty()
+                && narrowed_key_count == keys.len()
+                && !has_cross_col_agg
+            {
+                return Some(Emit::GroupBy {
+                    keys: child_keys,
+                    aggs: child_aggs,
+                });
+            }
+            let mut exprs = Vec::new();
+            for k in keys {
+                collect_struct_field_projections(k, field_name, field_dtype, &mut exprs);
+            }
+            for req in aggs {
+                if let Some(input) = &req.input {
+                    collect_struct_field_projections(input, field_name, field_dtype, &mut exprs);
+                }
+            }
+            pack_expressions(exprs).map(Emit::Project)
+        }
+        Emit::Unnest(spec) => match spec.list_path.parts().split_first() {
+            Some((Field::Name(first), rest)) if first == field_name => {
+                let stepped_path = FieldPath::from(rest.to_vec());
+                let Ok(virtual_dt) =
+                    UnnestSpec::virtual_row_dtype(field_dtype, &stepped_path, spec.null_handling)
+                else {
+                    return None;
+                };
+                let mut exprs = Vec::new();
+                if let Some(pf) = &spec.post_filter {
+                    collect_struct_field_projections(pf, field_name, &virtual_dt, &mut exprs);
+                }
+                collect_struct_field_projections(
+                    &spec.projection,
+                    field_name,
+                    &virtual_dt,
+                    &mut exprs,
+                );
+                let narrowed_proj = pack_expressions(exprs)
+                    .unwrap_or_else(|| BoundExpression::new_root(virtual_dt));
+                Some(Emit::unnest(UnnestSpec {
+                    list_path: stepped_path,
+                    null_handling: spec.null_handling,
+                    element_filter: spec.element_filter.clone(),
+                    post_filter: None,
+                    projection: narrowed_proj,
+                }))
+            }
+            _ => {
+                let mut exprs = Vec::new();
+                if let Some(pf) = &spec.post_filter {
+                    collect_struct_field_projections(pf, field_name, field_dtype, &mut exprs);
+                }
+                collect_struct_field_projections(
+                    &spec.projection,
+                    field_name,
+                    field_dtype,
+                    &mut exprs,
+                );
+                pack_expressions(exprs).map(Emit::Project)
+            }
+        },
+    }
+}
+
+fn collect_struct_field_projections(
+    proj: &BoundExpression,
+    field_name: &FieldName,
+    field_dtype: &DType,
+    out: &mut Vec<BoundExpression>,
+) {
+    if proj.is_root() {
+        push_unique(out, BoundExpression::new_root(field_dtype.clone()));
+        return;
+    }
+    if proj.as_opt::<MaskScalarFn>().is_some()
+        && proj.children().len() == 2
+        && proj.child(1).as_opt::<IsNotNull>().is_some()
+        && proj.child(1).children().len() == 1
+        && proj.child(1).child(0).is_root()
+    {
+        collect_struct_field_projections(proj.child(0), field_name, field_dtype, out);
+        return;
+    }
+    if let Some(selection) = proj.as_opt::<Select>()
+        && proj.children().len() == 1
+        && proj.child(0).is_root()
+    {
+        if let Some(sf) = proj.child(0).dtype().as_struct_fields_opt()
+            && let Ok(included) = selection.normalize_to_included_fields(sf.names())
+            && included.iter().any(|inc| inc == field_name)
+        {
+            push_unique(out, BoundExpression::new_root(field_dtype.clone()));
+        }
+        return;
+    }
+    if let Some(name) = proj.as_opt::<GetItem>()
+        && proj.children().len() == 1
+        && proj.child(0).is_root()
+    {
+        if name == field_name {
+            push_unique(out, BoundExpression::new_root(field_dtype.clone()));
+        }
+        return;
+    }
+    if proj.as_opt::<Pack>().is_some() {
+        for child in proj.children() {
+            collect_struct_field_projections(child, field_name, field_dtype, out);
+        }
+        return;
+    }
+    if let Some(narrowed) = narrow_expr_to_struct_field(proj, field_name, field_dtype) {
+        push_unique(out, narrowed);
+        return;
+    }
+    for child in proj.children() {
+        collect_struct_field_projections(child, field_name, field_dtype, out);
+    }
+}
+
+fn unwrap_list_transform_on_root(
+    expr: &BoundExpression,
+    elem_dtype: &DType,
+) -> Option<BoundExpression> {
+    let opts = expr.as_opt::<ListTransform>()?;
+    if expr.children().len() != 1 || !expr.child(0).is_root() {
+        return None;
+    }
+    match opts {
+        ListTransformOptions::Bound(bound_lambda) => {
+            rebind_lambda_body_to_elem_root(bound_lambda, elem_dtype).ok()
+        }
+        ListTransformOptions::Lambda(lambda) => {
+            let bound = lambda.bind(std::slice::from_ref(elem_dtype)).ok()?;
+            rebind_lambda_body_to_elem_root(&bound, elem_dtype).ok()
+        }
+    }
+}
+
+fn rebind_lambda_body_to_elem_root(
+    bound_lambda: &BoundLambda,
+    elem_dtype: &DType,
+) -> VortexResult<BoundExpression> {
+    let Some(param_name) = bound_lambda.params().names().as_ref().first() else {
+        return Ok(bound_lambda.body().clone());
+    };
+    rewrite_getitem_root_to_child(bound_lambda.body(), param_name, elem_dtype)
+}
+
+fn narrow_filter_to_list_elements(
+    conjunct: &BoundExpression,
+    elem_dtype: &DType,
+) -> Option<BoundExpression> {
+    if let Some(body) = unwrap_list_transform_on_root(conjunct, elem_dtype)
+        && matches!(body.dtype(), DType::Bool(_))
+    {
+        return Some(body);
+    }
+
+    if let Some(cmp_mode) = conjunct.as_opt::<ListContains>()
+        && conjunct.children().len() == 2
+    {
+        let list_arg = conjunct.child(0);
+        let needle_arg = conjunct.child(1);
+        let needle_lit = needle_arg.as_opt::<Literal>()?;
+        if needle_lit.is_null() {
+            return None;
+        }
+        if list_arg.is_root() {
+            return BoundExpression::try_new(
+                Compare.bind(CompareOptions::new(CompareOperator::Eq, *cmp_mode)),
+                [
+                    BoundExpression::new_root(elem_dtype.clone()),
+                    needle_arg.clone(),
+                ],
+            )
+            .ok();
+        }
+        if let Some(elem_expr) = unwrap_list_transform_on_root(list_arg, elem_dtype) {
+            if matches!(elem_expr.dtype(), DType::Bool(_))
+                && needle_lit.as_bool_opt().and_then(|b| b.value()) == Some(true)
+            {
+                return Some(elem_expr);
+            }
+            return BoundExpression::try_new(
+                Compare.bind(CompareOptions::new(CompareOperator::Eq, *cmp_mode)),
+                [elem_expr, needle_arg.clone()],
+            )
+            .ok();
+        }
+    }
+
+    None
+}
+
+fn narrow_emit_to_list_elements(
+    emit: &Emit,
+    elem_dtype: &DType,
+    can_push_agg: bool,
+) -> Option<Emit> {
+    match emit {
+        Emit::Project(proj) => {
+            let mut exprs = Vec::new();
+            collect_list_element_projections(proj, elem_dtype, &mut exprs);
+            pack_expressions(exprs).map(Emit::Project)
+        }
+        Emit::Aggregate(reqs) => {
+            if !can_push_agg {
+                let mut exprs = Vec::new();
+                for req in reqs {
+                    if let Some(input) = &req.input {
+                        collect_list_element_projections(input, elem_dtype, &mut exprs);
+                    }
+                }
+                return pack_expressions(exprs).map(Emit::Project);
+            }
+            let mut child_reqs = Vec::new();
+            let mut fallback_exprs = Vec::new();
+            let mut has_non_pushable_ref = false;
+            for req in reqs {
+                if let Some(input) = &req.input {
+                    if let Some(nr) = narrow_agg_to_list_elements(req, elem_dtype) {
+                        if let Some(nr_in) = &nr.input {
+                            push_unique(&mut fallback_exprs, nr_in.clone());
+                        }
+                        if !child_reqs.contains(&nr) {
+                            child_reqs.push(nr);
+                        }
+                    } else {
+                        let before = fallback_exprs.len();
+                        collect_list_element_projections(input, elem_dtype, &mut fallback_exprs);
+                        if fallback_exprs.len() > before {
+                            has_non_pushable_ref = true;
+                        }
+                    }
+                }
+            }
+            if has_non_pushable_ref {
+                pack_expressions(fallback_exprs).map(Emit::Project)
+            } else {
+                (!child_reqs.is_empty()).then_some(Emit::Aggregate(child_reqs))
+            }
+        }
+        Emit::GroupBy { keys, aggs } => {
+            let mut child_keys = Vec::new();
+            let mut narrowed_key_count = 0usize;
+            for k in keys {
+                if let Some(nk) = unwrap_list_transform_on_root(k, elem_dtype) {
+                    narrowed_key_count += 1;
+                    push_unique(&mut child_keys, nk);
+                }
+            }
+            let mut child_aggs = Vec::new();
+            let mut has_non_pushable_ref = false;
+            for req in aggs {
+                if let Some(input) = &req.input {
+                    if let Some(nr) = narrow_agg_to_list_elements(req, elem_dtype) {
+                        if !child_aggs.contains(&nr) {
+                            child_aggs.push(nr);
+                        }
+                    } else {
+                        let mut tmp = Vec::new();
+                        collect_list_element_projections(input, elem_dtype, &mut tmp);
+                        if !tmp.is_empty() {
+                            has_non_pushable_ref = true;
+                        }
+                    }
+                }
+            }
+            if can_push_agg
+                && !keys.is_empty()
+                && narrowed_key_count == keys.len()
+                && !has_non_pushable_ref
+            {
+                return Some(Emit::GroupBy {
+                    keys: child_keys,
+                    aggs: child_aggs,
+                });
+            }
+            let mut exprs = Vec::new();
+            for k in keys {
+                collect_list_element_projections(k, elem_dtype, &mut exprs);
+            }
+            for req in aggs {
+                if let Some(input) = &req.input {
+                    collect_list_element_projections(input, elem_dtype, &mut exprs);
+                }
+            }
+            pack_expressions(exprs).map(Emit::Project)
+        }
+        Emit::Unnest(spec) => {
+            if spec.list_path.is_root() {
+                if !spec.null_handling.preserves_nulls() && !spec.projection.is_root() {
+                    Some(Emit::Project(spec.projection.clone()))
+                } else {
+                    Some(Emit::Project(BoundExpression::new_root(elem_dtype.clone())))
+                }
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn collect_list_element_projections(
+    proj: &BoundExpression,
+    elem_dtype: &DType,
+    out: &mut Vec<BoundExpression>,
+) {
+    if proj.is_root() {
+        push_unique(out, BoundExpression::new_root(elem_dtype.clone()));
+        return;
+    }
+    if proj.as_opt::<ListLength>().is_some() && proj.children().len() == 1 && proj.child(0).is_root()
+    {
+        return;
+    }
+    if let Some(body) = unwrap_list_transform_on_root(proj, elem_dtype) {
+        push_unique(out, body);
+        return;
+    }
+    if proj.as_opt::<ListSum>().is_some() && proj.children().len() == 1 {
+        let inner = proj.child(0);
+        if inner.is_root() {
+            push_unique(out, BoundExpression::new_root(elem_dtype.clone()));
+            return;
+        }
+        if let Some(body) = unwrap_list_transform_on_root(inner, elem_dtype) {
+            push_unique(out, body);
+            return;
+        }
+    }
+    for child in proj.children() {
+        collect_list_element_projections(child, elem_dtype, out);
+    }
+}
+
+fn narrow_agg_to_list_elements(req: &AggRequest, elem_dtype: &DType) -> Option<AggRequest> {
+    let input = req.input.as_ref()?;
+    if let Some(body) = unwrap_list_transform_on_root(input, elem_dtype)
+        && req.func.return_dtype(body.dtype()).is_some()
+    {
+        return Some(AggRequest::expr(body, req.func.clone()));
+    }
+    if input.as_opt::<ListSum>().is_some()
+        && input.children().len() == 1
+        && (req.func.is::<Sum>() || req.func.is::<SumV2>())
+    {
+        let list_child = input.child(0);
+        let elem_input = if list_child.is_root() {
+            Some(BoundExpression::new_root(elem_dtype.clone()))
+        } else {
+            unwrap_list_transform_on_root(list_child, elem_dtype)
+        }?;
+        if req.func.return_dtype(elem_input.dtype()).is_some() {
+            return Some(AggRequest::expr(elem_input, req.func.clone()));
+        }
+    }
+    None
+}
+
+fn rebuild_scalar_expr_with_children(
+    orig: &BoundExpression,
+    children: Vec<BoundExpression>,
+) -> VortexResult<BoundExpression> {
+    let Some(scalar_fn) = orig.as_scalar() else {
+        return Ok(orig.clone());
+    };
+    if let Some(ListTransformOptions::Bound(bound_lambda)) = scalar_fn.as_opt::<ListTransform>()
+        && let Some(DType::List(elem_dt, _)) = children.first().map(BoundExpression::dtype)
+        && !bound_lambda.is_bound_to(std::slice::from_ref(elem_dt.as_ref()))
+    {
+        let unbound_lambda = unbind_bound_lambda(bound_lambda)?;
+        let rebound_sf = ListTransform.bind(ListTransformOptions::Lambda(unbound_lambda));
+        return BoundExpression::try_new(rebound_sf, children);
+    }
+    BoundExpression::try_new(scalar_fn.clone(), children)
+}
+
+fn unbind_bound_lambda(bound_lambda: &BoundLambda) -> VortexResult<Lambda> {
+    let param_names = bound_lambda.params().names();
+    let body = unbind_lambda_body(bound_lambda.body(), param_names.as_ref())?;
+    Lambda::new(param_names.iter().cloned(), body)
+}
+
+fn unbind_lambda_body(expr: &BoundExpression, params: &[FieldName]) -> VortexResult<Expression> {
+    if expr.is_root() {
+        return Ok(Expression::Root);
+    }
+    if let Some(field_name) = expr.as_opt::<GetItem>()
+        && expr.children().len() == 1
+        && expr.child(0).is_root()
+        && params.contains(field_name)
+    {
+        return Ok(vortex_expr::var(field_name.clone()));
+    }
+    let children: Vec<Expression> = expr
+        .children()
+        .iter()
+        .map(|c| unbind_lambda_body(c, params))
+        .collect::<VortexResult<_>>()?;
+    let Some(scalar_fn) = expr.as_scalar() else {
+        return Ok(Expression::Root);
+    };
+    if let Some(ListTransformOptions::Bound(inner)) = scalar_fn.as_opt::<ListTransform>() {
+        let inner_lambda = unbind_bound_lambda(inner)?;
+        return Expression::try_new(
+            ListTransform.bind(ListTransformOptions::Lambda(inner_lambda)),
+            children,
+        );
+    }
+    Expression::try_new(scalar_fn.clone(), children)
+}

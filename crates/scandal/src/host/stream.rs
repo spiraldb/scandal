@@ -5,7 +5,6 @@ use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Instant;
 
 use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
@@ -16,10 +15,9 @@ use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_arrow::{ArrowExportOptions, CompactBuffers, ExecuteArrowExt};
 use vortex_error::VortexResult;
 
-use crate::scan::{Progress, Scan, Worker};
+use crate::scan::{DriveStep, InlineExecutor, Scan, Worker};
 use crate::sync::Waiter;
 
-use super::dynamic_filter::DynamicFilter;
 use super::io_driver::HostIoDriver;
 use super::telemetry::HostScanTelemetry;
 
@@ -45,6 +43,17 @@ pub(crate) fn array_to_record_batch(
     }
 }
 
+enum WorkerSlot {
+    Active(Box<Worker>),
+    Done,
+}
+
+enum IoPumpState {
+    Idle,
+    WaitingForDemand(Waiter),
+    InFlight(BoxFuture<'static, usize>),
+}
+
 /// Async pull stream yielding Arrow `RecordBatch`es from a multi-format `scandal::Scan`
 /// (DataFusion `ExecutionPlan::execute -> SendableRecordBatchStream` reference shape).
 ///
@@ -57,30 +66,26 @@ pub(crate) fn array_to_record_batch(
 ///
 /// Each `RecordBatchStream` owns its in-flight `HostIoDriver::drive_async` future and drops it on
 /// completion or early `LIMIT` cancellation; if two async streams share one `IoScheduler`, one
-/// stream finishing early and dropping `inflight_io` could cancel `PhysicalRead`s popped via
+/// stream finishing early and dropping the in-flight wave could cancel `PhysicalRead`s popped via
 /// `take_reads` on behalf of the sibling stream. (Synchronous drivers whose `drive_async` resolves
-/// immediately in `Poll::Ready` never park `inflight_io` and are unaffected.)
+/// immediately in `Poll::Ready` never park in-flight I/O and are unaffected.)
 pub struct RecordBatchStream {
     scan: Arc<Scan>,
-    workers: Vec<Worker>,
-    worker_done: Vec<bool>,
+    workers: Vec<WorkerSlot>,
     pending_waiters: Vec<Waiter>,
-    idle_driver_waiter: Option<Waiter>,
+    io_pump: IoPumpState,
     rr_cursor: usize,
     io_driver: Arc<dyn HostIoDriver>,
-    inflight_io: Option<BoxFuture<'static, usize>>,
     export_opts: ArrowExportOptions,
     exec_ctx: ExecutionCtx,
     cached_schema: Option<SchemaRef>,
-    started_at: Instant,
-    finished: bool,
 }
 
 impl fmt::Debug for RecordBatchStream {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RecordBatchStream")
             .field("num_workers", &self.workers.len())
-            .field("finished", &self.finished)
+            .field("finished", &self.workers.is_empty())
             .finish_non_exhaustive()
     }
 }
@@ -94,23 +99,21 @@ impl RecordBatchStream {
     #[must_use]
     pub fn new(scan: Arc<Scan>, num_workers: usize, io_driver: Arc<dyn HostIoDriver>) -> Self {
         let n = num_workers.max(1);
-        let workers = (0..n).map(|_| scan.worker()).collect();
+        let workers = (0..n)
+            .map(|_| WorkerSlot::Active(Box::new(scan.worker())))
+            .collect();
         let export_opts = ArrowExportOptions::default().with(CompactBuffers(false));
         let exec_ctx = ExecutionCtx::new(scan.session().clone());
         Self {
             scan,
             workers,
-            worker_done: vec![false; n],
             pending_waiters: Vec::with_capacity(n),
-            idle_driver_waiter: None,
+            io_pump: IoPumpState::Idle,
             rr_cursor: 0,
             io_driver,
-            inflight_io: None,
             export_opts,
             exec_ctx,
             cached_schema: None,
-            started_at: Instant::now(),
-            finished: false,
         }
     }
 
@@ -118,12 +121,6 @@ impl RecordBatchStream {
     #[must_use]
     pub fn scan(&self) -> &Arc<Scan> {
         &self.scan
-    }
-
-    /// Returns the runtime [`DynamicFilter`] handle for mid-scan HashJoin pushdown.
-    #[must_use]
-    pub fn dynamic_filter(&self) -> &Arc<DynamicFilter> {
-        self.scan.runtime_filter()
     }
 
     /// Returns the Arrow `SchemaRef` once observed (or configured via [`Self::with_schema`]).
@@ -144,10 +141,6 @@ impl RecordBatchStream {
     pub fn telemetry(&self) -> HostScanTelemetry {
         self.scan.telemetry()
     }
-
-    fn elapsed_ns(&self) -> u64 {
-        u64::try_from(self.started_at.elapsed().as_nanos()).unwrap_or(u64::MAX)
-    }
 }
 
 impl Stream for RecordBatchStream {
@@ -155,17 +148,19 @@ impl Stream for RecordBatchStream {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = &mut *self;
-        if this.finished {
+        if this.workers.is_empty() {
             return Poll::Ready(None);
         }
 
         loop {
             // 1. Poll any in-flight async I/O batch first.
-            if let Some(mut fut) = this.inflight_io.take() {
+            if let IoPumpState::InFlight(mut fut) =
+                std::mem::replace(&mut this.io_pump, IoPumpState::Idle)
+            {
                 match fut.as_mut().poll(cx) {
                     Poll::Ready(_) => {}
                     Poll::Pending => {
-                        this.inflight_io = Some(fut);
+                        this.io_pump = IoPumpState::InFlight(fut);
                     }
                 }
             }
@@ -174,40 +169,36 @@ impl Stream for RecordBatchStream {
             let num_w = this.workers.len();
             let mut saw_yield = false;
             this.pending_waiters.clear();
-            let now_ns = u64::try_from(this.started_at.elapsed().as_nanos()).unwrap_or(u64::MAX);
 
             for offset in 0..num_w {
                 let idx = (this.rr_cursor + offset) % num_w;
-                if this.worker_done[idx] {
+                let WorkerSlot::Active(ref mut worker) = this.workers[idx] else {
                     continue;
-                }
-                match this.workers[idx].step(now_ns) {
-                    Ok(Progress::Batch(arr)) => {
+                };
+                match worker.drive(&mut this.exec_ctx, &mut InlineExecutor) {
+                    Ok(DriveStep::Batch(arr)) => {
                         this.rr_cursor = (idx + 1) % num_w;
                         if arr.is_empty() {
                             saw_yield = true;
                             continue;
                         }
                         let res = array_to_record_batch(arr, &this.export_opts, &mut this.exec_ctx);
-                        if let Ok(ref rb) = res
+                        if let Ok(rb) = &res
                             && this.cached_schema.is_none()
                         {
                             this.cached_schema = Some(rb.schema());
                         }
                         return Poll::Ready(Some(res));
                     }
-                    Ok(Progress::Yield) => {
-                        saw_yield = true;
-                    }
-                    Ok(Progress::Blocked(waiter)) => {
+                    Ok(DriveStep::Blocked(waiter)) => {
                         this.pending_waiters.push(waiter);
                     }
-                    Ok(Progress::Done) => {
-                        this.worker_done[idx] = true;
+                    Ok(DriveStep::Done) => {
+                        this.workers[idx] = WorkerSlot::Done;
                     }
                     Err(e) => {
-                        this.finished = true;
                         this.scan.cancel();
+                        this.io_pump = IoPumpState::Idle;
                         this.workers.clear();
                         this.pending_waiters.clear();
                         return Poll::Ready(Some(Err(e)));
@@ -215,9 +206,12 @@ impl Stream for RecordBatchStream {
                 }
             }
 
-            if this.worker_done.iter().all(|&d| d) {
-                this.finished = true;
-                this.inflight_io = None;
+            if this
+                .workers
+                .iter()
+                .all(|slot| matches!(slot, WorkerSlot::Done))
+            {
+                this.io_pump = IoPumpState::Idle;
                 this.workers.clear();
                 this.pending_waiters.clear();
                 return Poll::Ready(None);
@@ -231,12 +225,12 @@ impl Stream for RecordBatchStream {
 
             // 3. Kick off a new async I/O wave only when no wave is running AND the scheduler's
             //    formable-demand epoch may have advanced since the last empty drain.
-            if this.inflight_io.is_none()
-                && this
-                    .idle_driver_waiter
-                    .as_ref()
-                    .is_none_or(Waiter::has_advanced)
-            {
+            let should_drive = match &this.io_pump {
+                IoPumpState::Idle => true,
+                IoPumpState::WaitingForDemand(w) => w.has_advanced(),
+                IoPumpState::InFlight(_) => false,
+            };
+            if should_drive {
                 let pre_drive_waiter = this.scan.scheduler().driver_waiter();
                 let driver = Arc::clone(&this.io_driver);
                 let sched = Arc::clone(this.scan.scheduler());
@@ -245,14 +239,13 @@ impl Stream for RecordBatchStream {
                 match fut.as_mut().poll(cx) {
                     Poll::Ready(completed) => {
                         if completed > 0 {
-                            this.idle_driver_waiter = None;
+                            this.io_pump = IoPumpState::Idle;
                             continue;
                         }
-                        this.idle_driver_waiter = Some(pre_drive_waiter);
+                        this.io_pump = IoPumpState::WaitingForDemand(pre_drive_waiter);
                     }
                     Poll::Pending => {
-                        this.idle_driver_waiter = None;
-                        this.inflight_io = Some(fut);
+                        this.io_pump = IoPumpState::InFlight(fut);
                     }
                 }
             }
@@ -261,25 +254,23 @@ impl Stream for RecordBatchStream {
                 continue;
             }
 
-            // 4. Register waker on all blocked `Waiter`s (plus `idle_driver_waiter` if parked with
-            //    no `inflight_io`); retry immediately if any epoch advanced.
+            // 4. Register waker on all blocked `Waiter`s (plus `WaitingForDemand` if parked);
+            //    retry immediately if any epoch advanced.
             let mut any_advanced = false;
             for w in &this.pending_waiters {
                 if w.register(cx.waker().clone()) {
                     any_advanced = true;
                 }
             }
-            if this.inflight_io.is_none()
-                && let Some(ref dw) = this.idle_driver_waiter
+            if let IoPumpState::WaitingForDemand(dw) = &this.io_pump
                 && dw.register(cx.waker().clone())
             {
-                this.idle_driver_waiter = None;
+                this.io_pump = IoPumpState::Idle;
                 any_advanced = true;
             }
             if any_advanced {
                 continue;
             }
-            let _ = this.elapsed_ns();
             return Poll::Pending;
         }
     }
@@ -287,10 +278,10 @@ impl Stream for RecordBatchStream {
 
 impl Drop for RecordBatchStream {
     fn drop(&mut self) {
-        if !self.finished {
+        if !self.workers.is_empty() {
             self.scan.cancel();
         }
-        self.inflight_io = None;
+        self.io_pump = IoPumpState::Idle;
         self.workers.clear();
     }
 }

@@ -234,6 +234,34 @@ impl WindowedPlan {
                     sliced_data
                 }
             }
+            Plan::Sequence(seq) => {
+                let mut sliced_children = Vec::new();
+                let start_idx = seq.child_index_at_row(clamped.start).unwrap_or(seq.len());
+                for i in start_idx..seq.len() {
+                    let cr = seq.child_row_range(i);
+                    if cr.start >= clamped.end {
+                        break;
+                    }
+                    let c_rows = cr.end.saturating_sub(cr.start);
+                    let sub_lo = clamped.start.saturating_sub(cr.start);
+                    let sub_hi = (clamped.end - cr.start).min(c_rows);
+                    if sub_lo < sub_hi
+                        && let Ok(child) = seq.materialize(i, None)
+                    {
+                        sliced_children.push(Self::slice(&child, sub_lo..sub_hi));
+                    }
+                }
+                if sliced_children.len() == 1
+                    && let Some(only) = sliced_children.pop()
+                {
+                    return only;
+                }
+                Arc::new(Plan::Concat {
+                    row_count: win_len,
+                    dtype: seq.dtype().clone(),
+                    children: sliced_children,
+                })
+            }
             Plan::Concat {
                 dtype, children, ..
             } => {
@@ -265,6 +293,26 @@ impl WindowedPlan {
                     children: sliced_children,
                 })
             }
+            Plan::List {
+                dtype,
+                offsets,
+                elements,
+                validity,
+                ..
+            } => {
+                let offsets_win = if win_len == 0 {
+                    0..0
+                } else {
+                    clamped.start..(clamped.end + 1)
+                };
+                Arc::new(Plan::List {
+                    row_count: win_len,
+                    dtype: dtype.clone(),
+                    offsets: Self::slice(offsets, offsets_win),
+                    elements: Arc::clone(elements),
+                    validity: validity.as_ref().map(|v| Self::slice(v, clamped)),
+                })
+            }
             Plan::Lazy(_) | Plan::Nested(_) => Arc::clone(plan),
         }
     }
@@ -289,7 +337,8 @@ impl WindowedPlan {
     #[must_use]
     pub fn dtype(plan: &Plan) -> DType {
         match plan {
-            Plan::Concat { dtype, .. } => dtype.clone(),
+            Plan::Concat { dtype, .. } | Plan::List { dtype, .. } => dtype.clone(),
+            Plan::Sequence(seq) => seq.dtype().clone(),
             Plan::Struct { fields, .. } => fields.dtype().clone(),
             Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => Self::dtype(data),
             Plan::Dict { codes, values, .. } => {
@@ -323,6 +372,15 @@ impl WindowedPlan {
             }
             Plan::Dict { codes, .. } => Self::seek_granularity(codes),
             Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => Self::seek_granularity(data),
+            Plan::Sequence(seq) => {
+                if !seq.is_empty()
+                    && let Ok(first) = seq.materialize(0, None)
+                {
+                    Self::seek_granularity(&first)
+                } else {
+                    SeekGranularity::Row
+                }
+            }
             Plan::Concat { children, .. } => {
                 for c in children {
                     if Self::seek_granularity(c) == SeekGranularity::RowGroup {
@@ -331,6 +389,7 @@ impl WindowedPlan {
                 }
                 SeekGranularity::Row
             }
+            Plan::List { offsets, .. } => Self::seek_granularity(offsets),
             Plan::Lazy(_) | Plan::Nested(_) => SeekGranularity::RowGroup,
         }
     }
@@ -398,6 +457,20 @@ impl WindowedPlan {
             Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
                 Self::visit_objects(data, found)
             }
+            Plan::Sequence(seq) => {
+                if seq.is_empty() {
+                    return true;
+                }
+                let sample = [0, seq.len() / 2, seq.len() - 1];
+                for idx in sample {
+                    if let Ok(c) = seq.materialize(idx, None)
+                        && !Self::visit_objects(&c, found)
+                    {
+                        return false;
+                    }
+                }
+                true
+            }
             Plan::Concat { children, .. } => {
                 if children.is_empty() {
                     return true;
@@ -425,6 +498,9 @@ impl WindowedPlan {
                         && Self::visit_objects(&children[children.len() - 1], found)
                 }
             }
+            Plan::List {
+                offsets, elements, ..
+            } => Self::visit_objects(offsets, found) && Self::visit_objects(elements, found),
             Plan::Lazy(_) | Plan::Nested(_) => true,
         }
     }

@@ -60,7 +60,7 @@ use scandal_parquet::{
     ParquetMetadataLoader, ParquetPlanBuilder, ParquetSession, ParquetStatsExtractor,
 };
 use scandal_vortex::{
-    ObjectStoreIoPump, VortexLazyFileNode, VortexMergeExt, VortexMergeRun, VortexPlanBuilder,
+    ObjectStoreIoPump, VortexLazyTableFile, VortexMergeExt, VortexMergeRun, VortexPlanBuilder,
     VortexSemiJoinZones,
 };
 use vortex::VortexSessionDefault;
@@ -2344,7 +2344,7 @@ async fn bench_pruned_iceberg_zero_delete_io_s3(
             by_id_path.push((vx_id, vx_obj, vx_sz));
             by_id_path.push((dv_id, dv_obj, dv_sz));
 
-            let lazy_vx = Arc::new(Plan::Lazy(Arc::new(VortexLazyFileNode::new(
+            let lazy_vx = Arc::new(Plan::Lazy(Arc::new(VortexLazyTableFile::new(
                 VortexPlanBuilder::new(vx_session.clone(), vx_id).with_initial_read_size(65_536),
                 600_000,
                 dt.clone(),
@@ -2464,8 +2464,7 @@ async fn run_multi_obj_cloud_scan(
                 let waker = Waker::from(unparker);
                 let mut rows = 0usize;
                 loop {
-                    let now_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                    match w.step(now_ns)? {
+                    match w.step()? {
                         Progress::Batch(arr) => {
                             let arrow = arr.execute_arrow(Some(field_w.as_ref()), &mut exec_ctx)?;
                             let rb = RecordBatch::from(arrow.as_struct().clone());
@@ -2599,8 +2598,7 @@ async fn run_scan_workers(
                 let mut rows = 0usize;
                 let mut inline_reads = Vec::with_capacity(4);
                 loop {
-                    let now_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                    match w.step(now_ns)? {
+                    match w.step()? {
                         Progress::Batch(arr) => {
                             let arrow = match field_w.as_deref() {
                                 Some(f) => arr.execute_arrow(Some(f), &mut exec_ctx)?,

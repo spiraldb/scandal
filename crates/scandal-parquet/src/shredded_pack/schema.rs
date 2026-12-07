@@ -472,13 +472,13 @@ impl DremelNode {
                 );
 
                 let mut child_nodes = Vec::with_capacity(sf.nfields());
-                for idx in 0..sf.nfields() {
+                for (idx, field_ty) in fields.iter().enumerate().take(sf.nfields()) {
                     let child_dt = sf
                         .field_by_index(idx)
                         .ok_or_else(|| vortex_err!("Missing struct field {idx}"))?;
                     let child_af = arrow_sub_fields.and_then(|s| s.get(idx).map(Arc::as_ref));
                     child_nodes.push(Self::build_node(
-                        fields[idx].as_ref(),
+                        field_ty.as_ref(),
                         child_af,
                         &child_dt,
                         struct_def,

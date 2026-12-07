@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-scandal = { path = "../scandal", default-features = false, features = ["probe", "merge"] }
+scandal = { workspace = true, features = ["probe", "merge"] }
 bytes.workspace = true
 futures.workspace = true
 parking_lot.workspace = true
@@ -21,7 +21,7 @@ vortex-session.workspace = true
 vortex-temporal.workspace = true
 
 [dev-dependencies]
-scandal-vortex = { path = "../scandal-vortex", default-features = false, features = ["merge"] }
+scandal-vortex = { workspace = true, features = ["merge"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 tempfile.workspace = true
 vortex-file.workspace = true

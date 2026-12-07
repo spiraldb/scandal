@@ -1,9 +1,32 @@
 //! Day-1 adversarial integration gate suite (`S1`–`S9`) dogfooding ONLY `scandal`'s public API.
 
+#![allow(
+    clippy::absolute_paths,
+    clippy::cast_possible_truncation,
+    clippy::clone_on_ref_ptr,
+    clippy::cognitive_complexity,
+    clippy::expect_used,
+    clippy::manual_is_multiple_of,
+    clippy::many_single_char_names,
+    clippy::panic,
+    clippy::redundant_clone,
+    clippy::tests_outside_test_module,
+    clippy::unwrap_used,
+    clippy::use_debug
+)]
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
+use vortex_array::arrays::PrimitiveArray;
+use vortex_array::buffer::BufferHandle;
+use vortex_array::dtype::{DType, Nullability, PType};
+use vortex_array::scalar::Scalar;
+use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
+use vortex_buffer::{Alignment, ByteBuffer};
+use vortex_error::VortexResult;
+use vortex_mask::Mask;
 use scandal::budget::{DetachPolicy, SegmentBudget};
 use scandal::compile::{
     AggFloatOrder, Blueprint, DictPushdownCompiler, DictPushdownEligibility, IneligibleReason,
@@ -19,14 +42,6 @@ use scandal::plan::{
     checked_add, col, eq, gt, lit,
 };
 use scandal::scan::{OrderMode, Progress, Scan};
-use vortex_array::arrays::PrimitiveArray;
-use vortex_array::buffer::BufferHandle;
-use vortex_array::dtype::{DType, Nullability, PType};
-use vortex_array::scalar::Scalar;
-use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
-use vortex_buffer::{Alignment, ByteBuffer};
-use vortex_error::VortexResult;
-use vortex_mask::Mask;
 
 #[test]
 fn s1_dict_pushdown_fallible_rejection_and_zero_codes_short_circuit() {
@@ -89,10 +104,14 @@ fn s2_ultra_wide_10k_columns_projects_ok() {
             &self,
             masks: &[scandal::plan::FieldMask],
         ) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
-            if masks.iter().any(scandal::plan::FieldMask::matches_all) {
+            if masks
+                .iter()
+                .any(scandal::plan::FieldMask::matches_all)
+            {
                 vortex_error::vortex_bail!("expected explicit K=5 projection, got FieldMask::All");
             }
-            let ids = scandal::plan::FieldMaskOps::resolve_struct_indices(&self.dtype, masks);
+            let ids =
+                scandal::plan::FieldMaskOps::resolve_struct_indices(&self.dtype, masks);
             Ok(ids
                 .into_iter()
                 .map(|id| {
@@ -132,11 +151,9 @@ fn s2_ultra_wide_10k_columns_projects_ok() {
     let bp = Arc::new(Blueprint::compile(plan.dtype(), None, proj).expect("compile"));
     let scan = Scan::open(plan, bp, OrderMode::RowOrdered);
     let mut w = scan.worker();
-    let mut now_ns = 1_000_u64;
     let mut emitted = Vec::new();
     loop {
-        now_ns += 1_000;
-        match w.step(now_ns).expect("step") {
+        match w.step().expect("step") {
             Progress::Batch(arr) => emitted.push(arr),
             Progress::Done => break,
             Progress::Yield | Progress::Blocked(_) => {}
@@ -190,7 +207,9 @@ fn s4_large_list_statpopgen_fanout_drops_offsets_permit() {
     let budget = SegmentBudget::new(1024 * 1024);
     let permit = match budget.try_acquire(
         4096,
-        scandal::budget::BudgetIntent::Demand(scandal::budget::PioneerKey::new(0, 0, 0)),
+        scandal::budget::BudgetIntent::Demand(scandal::budget::PioneerKey::new(
+            0, 0, 0,
+        )),
     ) {
         scandal::budget::BudgetAcquire::Granted(p) => Some(p),
         _ => panic!("expected permit"),
@@ -284,7 +303,9 @@ fn s5_filtered_fixed_size_list_1536_skips_unmatched_vectors() {
             masks: &[scandal::plan::FieldMask],
         ) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
             let mut out = Vec::new();
-            for idx in scandal::plan::FieldMaskOps::resolve_struct_indices(&self.dtype, masks) {
+            for idx in
+                scandal::plan::FieldMaskOps::resolve_struct_indices(&self.dtype, masks)
+            {
                 match idx {
                     0 => out.push((0, Arc::clone(&self.c0))),
                     1 => out.push((1, Arc::clone(&self.c1))),
@@ -325,10 +346,8 @@ fn s5_filtered_fixed_size_list_1536_skips_unmatched_vectors() {
     );
     let scan = Scan::open(plan, bp, OrderMode::RowOrdered);
     let mut w = scan.worker();
-    let mut now_ns = 1_000_u64;
     loop {
-        now_ns += 1_000;
-        if matches!(w.step(now_ns).expect("step"), Progress::Done) {
+        if matches!(w.step().expect("step"), Progress::Done) {
             break;
         }
     }

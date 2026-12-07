@@ -41,7 +41,6 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_mask::Mask;
 
 use crate::budget::{CacheTier, PinnedKind, S3FifoCache};
-use crate::host::DynamicValue;
 use crate::io::{
     IoLimits, IoScheduler, IoScope, IoSession, Priority, ReadBatch, ReadBatchBuilder,
     ReadBatchStep, ReadTarget,
@@ -704,7 +703,7 @@ impl Probe {
             }
 
             ProbeWave::Keys(_) => {
-                let Some(ref ks) = self.key_schema else {
+                let Some(ks) = &self.key_schema else {
                     vortex_bail!(
                         "Probe::with_key_schema(...) must be configured before pushing ProbeWave::Keys"
                     );
@@ -804,7 +803,8 @@ impl Probe {
             .end
             .saturating_sub(chunk.local_range.start);
         while del_idx < chunk.deletes.len() && !surviving.is_empty() {
-            let (ref d, delta) = chunk.deletes[del_idx];
+            let (d, delta) = &chunk.deletes[del_idx];
+            let delta = *delta;
             if let Some(deleted_in_src) = d.initial_mask() {
                 let window_in_src = RowSet::from_range(delta..delta.saturating_add(chunk_rows));
                 let local_del =
@@ -866,7 +866,7 @@ impl Probe {
             return None;
         }
         let chunk_local = file_row - chunk.local_range.start;
-        if let Some(ref del) = chunk.resolved_deleted
+        if let Some(del) = &chunk.resolved_deleted
             && !RowSet::from_indices(vec![chunk_local])
                 .intersect(del)
                 .is_empty()
@@ -967,8 +967,8 @@ impl Probe {
                 }
 
                 // Exclude deleted rows from `cand_rows` before issuing key I/O!
-                let live_cand_rows = match chunk.resolved_deleted {
-                    Some(ref del) => cand_rows.difference(del),
+                let live_cand_rows = match &chunk.resolved_deleted {
+                    Some(del) => cand_rows.difference(del),
                     None => cand_rows,
                 };
                 if live_cand_rows.is_empty() {
@@ -1393,7 +1393,7 @@ impl Probe {
                 let last_set = RowSet::from_range((chunk_rows - 1)..chunk_rows);
                 let mut r_last = Vec::new();
                 let all = ColMask::all();
-                if let Some(ref vp) = validity_plan {
+                if let Some(vp) = &validity_plan {
                     collect_tiered_reads(vp, &full_set, &all, true, &mut r_full)?;
                     collect_tiered_reads(vp, &one_set, &all, true, &mut r_one)?;
                     collect_tiered_reads(vp, &last_set, &all, true, &mut r_last)?;
@@ -1449,7 +1449,7 @@ impl Probe {
     ) -> VortexResult<()> {
         self.ensure_chunk_proj_cached(fi, ci)?;
         let chunk = &self.files[fi].chunks[ci];
-        if let Some(ref targets) = chunk.cached_chunk_reads {
+        if let Some(targets) = &chunk.cached_chunk_reads {
             for &(target, tier) in targets {
                 out.push((
                     IoRequest::new(
@@ -1462,9 +1462,9 @@ impl Probe {
             }
             return Ok(());
         }
-        if let Some(ref cps) = chunk.cached_proj_struct {
+        if let Some(cps) = &chunk.cached_proj_struct {
             let all = ColMask::all();
-            if let Some(ref vp) = cps.validity_plan {
+            if let Some(vp) = &cps.validity_plan {
                 collect_tiered_reads(vp, rows, &all, true, out)?;
             }
             for fp in &cps.field_plans {
@@ -1491,7 +1491,7 @@ impl Probe {
             let len = cols
                 .first()
                 .map_or_else(|| usize::try_from(rows.len()).unwrap_or(0), ArrayRef::len);
-            let validity = if let Some(ref val_plan) = cps.validity_plan {
+            let validity = if let Some(val_plan) = &cps.validity_plan {
                 let val_arr = self.decode_projected_plan(val_plan, rows, bufs)?;
                 let bool_arr = val_arr.execute::<BoolArray>(&mut self.exec_ctx)?;
                 Validity::from(bool_arr.to_bit_buffer())
@@ -1555,6 +1555,9 @@ impl Probe {
                 let vals_arr = self.decode_projected_plan(values, &val_rows, bufs)?;
                 Ok(DictArray::try_new(codes_arr, vals_arr)?.into_array())
             }
+            Plan::List { .. } => {
+                vortex_bail!("Plan::List is not yet supported in random-access Probe decode")
+            }
             Plan::Nested(nested) => {
                 let mut io_cx =
                     IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
@@ -1568,6 +1571,34 @@ impl Probe {
                         vortex_bail!("NestedNode::execute yielded Pending inside Probe decode")
                     }
                 }
+            }
+            Plan::Sequence(seq) => {
+                let mut chunks = Vec::new();
+                if let Some(bounds) = rows.bounds() {
+                    let start_idx = seq.child_index_at_row(bounds.start).unwrap_or(seq.len());
+                    for i in start_idx..seq.len() {
+                        let cr = seq.child_row_range(i);
+                        if cr.start >= bounds.end {
+                            break;
+                        }
+                        let local = rows.intersect(&RowSet::from_range(cr.clone()));
+                        if !local.is_empty() {
+                            let shifted = shift_row_set_left(&local, cr.start);
+                            let child = seq.materialize(i, None)?;
+                            self.col_cache.clear();
+                            chunks.push(self.decode_projected_plan(&child, &shifted, bufs)?);
+                            self.col_cache.clear();
+                        }
+                    }
+                }
+                if chunks.len() == 1 {
+                    return Ok(chunks.remove(0));
+                }
+                let out_dt = chunks.first().map_or_else(
+                    || project_dtype(seq.dtype(), &self.proj_cols),
+                    |c| c.dtype().clone(),
+                );
+                Ok(ChunkedArray::try_new(chunks, out_dt)?.into_array())
             }
             Plan::Concat {
                 children, dtype, ..
@@ -1668,7 +1699,8 @@ fn extract_plan_dtype(plan: &Plan) -> Option<&DType> {
     match plan {
         Plan::Leaf(leaf) => Some(leaf.dtype()),
         Plan::Struct { fields, .. } => Some(fields.dtype()),
-        Plan::Concat { dtype, .. } => Some(dtype),
+        Plan::Concat { dtype, .. } | Plan::List { dtype, .. } => Some(dtype),
+        Plan::Sequence(seq) => Some(seq.dtype()),
         Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => extract_plan_dtype(data),
         Plan::Dict { values, .. } => extract_plan_dtype(values),
         Plan::Nested(n) => Some(n.dtype()),
@@ -1693,6 +1725,20 @@ fn flatten_plan_chunks(
             inherited_deletes.push((Arc::clone(deletes), base_offset));
             flatten_plan_chunks(data, base_offset, inherited_zones, inherited_deletes, out);
             inherited_deletes.pop();
+        }
+        Plan::Sequence(seq) => {
+            for i in 0..seq.len() {
+                if let Ok(child) = seq.materialize(i, None) {
+                    let cr = seq.child_row_range(i);
+                    flatten_plan_chunks(
+                        &child,
+                        base_offset.saturating_add(cr.start),
+                        inherited_zones,
+                        inherited_deletes,
+                        out,
+                    );
+                }
+            }
         }
         Plan::Concat { children, .. } => {
             let mut cur = base_offset;
@@ -1768,6 +1814,29 @@ fn collect_tiered_reads(
             for (r, _) in val_reqs {
                 // Dictionary values are pinned so cold payload misses NEVER evict shared dicts!
                 out.push((r, CacheTier::Pinned(PinnedKind::DictValues)));
+            }
+        }
+        Plan::Sequence(seq) => {
+            if let Some(bounds) = rows.bounds() {
+                let start_idx = seq.child_index_at_row(bounds.start).unwrap_or(seq.len());
+                for i in start_idx..seq.len() {
+                    let cr = seq.child_row_range(i);
+                    if cr.start >= bounds.end {
+                        break;
+                    }
+                    let local = rows.intersect(&RowSet::from_range(cr.clone()));
+                    if !local.is_empty() {
+                        let shifted = shift_row_set_left(&local, cr.start);
+                        let child = seq.materialize(i, None)?;
+                        collect_tiered_reads(
+                            &child,
+                            &shifted,
+                            cols,
+                            include_struct_validity,
+                            out,
+                        )?;
+                    }
+                }
             }
         }
         Plan::Concat { children, .. } => {
@@ -2117,7 +2186,7 @@ fn match_decoded_keys_to_requests(
                 }
                 row_tail = Some(tail);
             }
-            if let Some(ref rt) = row_tail
+            if let Some(rt) = &row_tail
                 && rt.as_slice() == &target_fields[1..]
             {
                 out.push((local_ord, *req_idx));
@@ -2192,5 +2261,80 @@ fn project_dtype(dtype: &DType, proj_cols: &ColMask) -> DType {
             Nullability::NonNullable,
         ),
         _ => dtype.clone(),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum DynamicValue {
+    I64(i64),
+    U64(u64),
+    F64Bits(u64),
+    Bool(bool),
+    Utf8(String),
+    Bytes(Vec<u8>),
+}
+
+impl DynamicValue {
+    fn from_scalar(s: &Scalar) -> Option<Self> {
+        if s.is_null() {
+            return None;
+        }
+        if let Some(p) = s.as_primitive_opt() {
+            return match p.pvalue()? {
+                vortex_array::scalar::PValue::I8(v) => Some(Self::I64(i64::from(v))),
+                vortex_array::scalar::PValue::I16(v) => Some(Self::I64(i64::from(v))),
+                vortex_array::scalar::PValue::I32(v) => Some(Self::I64(i64::from(v))),
+                vortex_array::scalar::PValue::I64(v) => Some(Self::I64(v)),
+                vortex_array::scalar::PValue::U8(v) => Some(Self::U64(u64::from(v))),
+                vortex_array::scalar::PValue::U16(v) => Some(Self::U64(u64::from(v))),
+                vortex_array::scalar::PValue::U32(v) => Some(Self::U64(u64::from(v))),
+                vortex_array::scalar::PValue::U64(v) => Some(Self::U64(v)),
+                vortex_array::scalar::PValue::F16(v) => {
+                    let f = f64::from(v.to_f32());
+                    Some(Self::F64Bits(if f == 0.0 {
+                        0.0_f64.to_bits()
+                    } else {
+                        f.to_bits()
+                    }))
+                }
+                vortex_array::scalar::PValue::F32(v) => {
+                    let f = f64::from(v);
+                    Some(Self::F64Bits(if f == 0.0 {
+                        0.0_f64.to_bits()
+                    } else {
+                        f.to_bits()
+                    }))
+                }
+                vortex_array::scalar::PValue::F64(v) => Some(Self::F64Bits(if v == 0.0 {
+                    0.0_f64.to_bits()
+                } else {
+                    v.to_bits()
+                })),
+            };
+        }
+        if let Some(b) = s.as_bool_opt() {
+            return b.value().map(Self::Bool);
+        }
+        if let Some(u) = s.as_utf8_opt() {
+            return u.value().map(|bs| Self::Utf8(bs.as_str().to_owned()));
+        }
+        if let Some(bin) = s.as_binary_opt() {
+            return bin.value().map(|b| Self::Bytes(b.as_slice().to_vec()));
+        }
+        None
+    }
+
+    fn partial_cmp_value(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        match (self, other) {
+            (Self::I64(a), Self::I64(b)) => Some(a.cmp(b)),
+            (Self::U64(a), Self::U64(b)) => Some(a.cmp(b)),
+            (Self::F64Bits(a), Self::F64Bits(b)) => {
+                f64::from_bits(*a).partial_cmp(&f64::from_bits(*b))
+            }
+            (Self::Bool(a), Self::Bool(b)) => Some(a.cmp(b)),
+            (Self::Utf8(a), Self::Utf8(b)) => Some(a.cmp(b)),
+            (Self::Bytes(a), Self::Bytes(b)) => Some(a.cmp(b)),
+            _ => None,
+        }
     }
 }

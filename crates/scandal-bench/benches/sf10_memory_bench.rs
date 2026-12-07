@@ -2194,8 +2194,6 @@ fn collect_scandal_telemetry(plan: &dyn ExecutionPlan) -> (bool, f64, f64, u64, 
     fn walk(
         node: &dyn ExecutionPlan,
         found: &mut bool,
-        cpu: &mut u64,
-        iow: &mut u64,
         st_pr: &mut u64,
         dy_pr: &mut u64,
         bytes: &mut u64,
@@ -2203,33 +2201,21 @@ fn collect_scandal_telemetry(plan: &dyn ExecutionPlan) -> (bool, f64, f64, u64, 
         if let Some(sc) = (node as &dyn std::any::Any).downcast_ref::<ScandalExec>() {
             *found = true;
             let t = sc.telemetry();
-            *cpu += t.scan.cpu_work_ns;
-            *iow += t.scan.io_blocked_ns;
             *st_pr += t.scan.zones_pruned_static;
             *dy_pr += t.scan.zones_pruned_dynamic;
             *bytes += t.pump.bytes_read;
         }
         for child in node.children() {
-            walk(child.as_ref(), found, cpu, iow, st_pr, dy_pr, bytes);
+            walk(child.as_ref(), found, st_pr, dy_pr, bytes);
         }
     }
 
-    let (mut found, mut cpu, mut iow, mut st_pr, mut dy_pr, mut bytes) = (false, 0, 0, 0, 0, 0);
-    walk(
-        plan, &mut found, &mut cpu, &mut iow, &mut st_pr, &mut dy_pr, &mut bytes,
-    );
+    let (mut found, mut st_pr, mut dy_pr, mut bytes) = (false, 0, 0, 0);
+    walk(plan, &mut found, &mut st_pr, &mut dy_pr, &mut bytes);
     if !found {
         return (false, 0.0, 0.0, 0, 0, 0);
     }
-    let tot = (cpu + iow).max(1) as f64;
-    (
-        true,
-        (cpu as f64) * 100.0 / tot,
-        (iow as f64) * 100.0 / tot,
-        st_pr,
-        dy_pr,
-        bytes,
-    )
+    (true, 0.0, 0.0, st_pr, dy_pr, bytes)
 }
 
 // ============================================================================

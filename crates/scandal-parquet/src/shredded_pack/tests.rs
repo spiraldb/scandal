@@ -86,8 +86,8 @@ fn scan_parquet_bytes(
     let mut worker = scan.worker();
     let mut batches = Vec::new();
     let mut gets = 0usize;
-    for step in 0..256 {
-        match worker.step(step * 100)? {
+    for _ in 0..256 {
+        match worker.step()? {
             Progress::Batch(arr) => batches.push(arr),
             Progress::Done => break,
             Progress::Blocked(_) | Progress::Yield => {
@@ -401,8 +401,9 @@ fn zero_io_parquet_footer_pushdown_count_min_max() -> VortexResult<()> {
 #[test]
 fn differential_map_and_fixed_size_binary_flat_and_nested_vs_oracle() -> VortexResult<()> {
     let n = 800usize;
-    let id_arr = Int32Array::from_iter_values(0..(n as i32));
-    let stripe_arr = Int32Array::from_iter_values((0..n).map(|i| (i % 2) as i32));
+    let id_arr = Int32Array::from_iter_values(0..i32::try_from(n).unwrap_or(0));
+    let stripe_arr =
+        Int32Array::from_iter_values((0..n).map(|i| i32::try_from(i % 2).unwrap_or(0)));
 
     let fb_nonnull = FixedSizeBinaryArray::try_from_iter((0..n).map(|i| {
         let mut b = [0u8; 16];
@@ -418,7 +419,7 @@ fn differential_map_and_fixed_size_binary_flat_and_nested_vs_oracle() -> VortexR
             fb_null_builder.append_null();
         } else {
             // Low cardinality (`i % 5`) so RLE_DICTIONARY exercises dictionary-encoded FixedSizeBinary!
-            let tag = ((i % 5) as u8).wrapping_mul(37);
+            let tag = u8::try_from(i % 5).unwrap_or(0).wrapping_mul(37);
             fb_null_builder
                 .append_value([tag; 16])
                 .map_err(|e| vortex_err!("{e}"))?;
@@ -432,7 +433,7 @@ fn differential_map_and_fixed_size_binary_flat_and_nested_vs_oracle() -> VortexR
         .map_err(|e| vortex_err!("{e}"))?;
     let uuid_arr = FixedSizeBinaryArray::try_from_iter((0..n).map(|i| {
         let mut b = [0x42u8; 16];
-        b[0..4].copy_from_slice(&((i % 4) as u32).to_be_bytes());
+        b[0..4].copy_from_slice(&u32::try_from(i % 4).unwrap_or(0).to_be_bytes());
         b
     }))
     .map_err(|e| vortex_err!("{e}"))?;
@@ -475,7 +476,7 @@ fn differential_map_and_fixed_size_binary_flat_and_nested_vs_oracle() -> VortexR
                 if (i + j) % 4 == 0 {
                     list_fb_builder.values().append_null();
                 } else {
-                    let byte = ((i + j) % 6) as u8;
+                    let byte = u8::try_from((i + j) % 6).unwrap_or(0);
                     list_fb_builder
                         .values()
                         .append_value([byte; 16])
@@ -501,7 +502,7 @@ fn differential_map_and_fixed_size_binary_flat_and_nested_vs_oracle() -> VortexR
             tok7_b.append_null();
         } else {
             tok7_b
-                .append_value([(i % 9) as u8; 7])
+                .append_value([u8::try_from(i % 9).unwrap_or(0); 7])
                 .map_err(|e| vortex_err!("{e}"))?;
         }
         if !is_st_valid || i % 8 == 0 {
@@ -683,8 +684,8 @@ fn differential_map_and_fixed_size_binary_flat_and_nested_vs_oracle() -> VortexR
                     );
                     let mut worker = scan.worker();
                     let mut rbs = Vec::new();
-                    for step in 0..1024 {
-                        match worker.step(step * 100)? {
+                    for _ in 0..1024 {
+                        match worker.step()? {
                             Progress::Batch(arr) => {
                                 let mut ctx = vortex_array::ExecutionCtx::new(
                                     vortex_session::VortexSession::empty(),

@@ -17,6 +17,21 @@
 //! 4. Asserts **100% bit-exact row & value parity** against an in-memory reference oracle AND
 //!    asserts `write_stats.passthrough_zones > 0` and **`write_stats.passthrough_bytes_copied > 0`**!
 
+#![allow(
+    clippy::absolute_paths,
+    clippy::cast_possible_truncation,
+    clippy::clone_on_ref_ptr,
+    clippy::cognitive_complexity,
+    clippy::expect_used,
+    clippy::many_single_char_names,
+    clippy::panic,
+    clippy::redundant_clone,
+    clippy::tests_outside_test_module,
+    clippy::type_complexity,
+    clippy::unwrap_used,
+    clippy::use_debug
+)]
+
 use std::collections::BTreeMap;
 use std::future::poll_fn;
 use std::sync::Arc;
@@ -376,10 +391,8 @@ async fn read_with_scandal_vortex(
     let mut w = scan.worker();
     let mut ctx = session.create_execution_ctx();
     let mut rows = Vec::new();
-    let mut now = 1_000_u64;
     loop {
-        now += 1_000;
-        match w.step(now)? {
+        match w.step()? {
             Progress::Batch(arr) => rows.extend(decode_compact_rows(&arr, &mut ctx)?),
             Progress::Yield => {}
             Progress::Blocked(_) => {

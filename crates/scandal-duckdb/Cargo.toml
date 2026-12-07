@@ -8,30 +8,30 @@ rust-version = "1.95"
 license = "Apache-2.0"
 
 [dependencies]
-scandal = { path = "../scandal", default-features = false, features = ["arrow"] }
+scandal = { path = "../scandal", default-features = false, features = ["arrow", "probe", "merge", "vortex-io"] }
+scandal-vortex = { path = "../scandal-vortex", default-features = false, features = ["probe", "merge"] }
+vortex-duckdb = { path = "../vortex-duckdb", features = ["static-extensions"] }
 scandal-duckdb-format = { path = "../scandal-duckdb-format" }
 scandal-parquet = { path = "../scandal-parquet", default-features = false }
-scandal-vortex = { path = "../scandal-vortex", default-features = false }
-duckdb = { version = "1.20000.2", default-features = false, features = ["vtab", "vtab-arrow"] }
 arrow-array = "60.2"
 arrow-schema = "60.2"
-parquet = { version = "60.2", default-features = false, features = ["arrow"] }
+parquet = { version = "60.2", default-features = false, features = ["arrow", "snap", "brotli", "flate2-zlib-rs", "lz4", "zstd", "base64", "simdutf8"] }
 bytes = "1.11.1"
 futures = { version = "0.3.31", default-features = false, features = ["alloc"] }
 object_store = { version = "0.14.2", default-features = false }
 parking_lot = "0.12.5"
-rustc-hash = "2.1"
+rustc-hash = "2.1.1"
 tokio = { version = "1.52", default-features = false, features = ["sync", "rt", "rt-multi-thread"] }
-vortex = { git = "https://github.com/vortex-data/vortex", rev = "abf3b3aaf7e5978f3d8700039669816aadf6632a", default-features = false }
-vortex-array = { git = "https://github.com/vortex-data/vortex", rev = "abf3b3aaf7e5978f3d8700039669816aadf6632a", default-features = false }
-vortex-arrow = { git = "https://github.com/vortex-data/vortex", rev = "abf3b3aaf7e5978f3d8700039669816aadf6632a", default-features = false }
-vortex-buffer = { git = "https://github.com/vortex-data/vortex", rev = "abf3b3aaf7e5978f3d8700039669816aadf6632a", default-features = false, features = ["arrow"] }
-vortex-error = { git = "https://github.com/vortex-data/vortex", rev = "abf3b3aaf7e5978f3d8700039669816aadf6632a", default-features = false }
-vortex-expr = { git = "https://github.com/vortex-data/vortex", rev = "abf3b3aaf7e5978f3d8700039669816aadf6632a", default-features = false }
-vortex-file = { git = "https://github.com/vortex-data/vortex", rev = "abf3b3aaf7e5978f3d8700039669816aadf6632a", default-features = false }
-vortex-io = { git = "https://github.com/vortex-data/vortex", rev = "abf3b3aaf7e5978f3d8700039669816aadf6632a", default-features = false, features = ["tokio"] }
-vortex-session = { git = "https://github.com/vortex-data/vortex", rev = "abf3b3aaf7e5978f3d8700039669816aadf6632a", default-features = false }
-vortex-temporal = { git = "https://github.com/vortex-data/vortex", rev = "abf3b3aaf7e5978f3d8700039669816aadf6632a", default-features = false }
+vortex = { path = "../../../vortex-wt/scan-engine-api/vortex", default-features = false, features = ["files", "zstd"] }
+vortex-array = { path = "../../../vortex-wt/scan-engine-api/vortex-array", default-features = false }
+vortex-arrow = { path = "../../../vortex-wt/scan-engine-api/vortex-arrow", default-features = false }
+vortex-buffer = { path = "../../../vortex-wt/scan-engine-api/vortex-buffer", default-features = false, features = ["arrow"] }
+vortex-error = { path = "../../../vortex-wt/scan-engine-api/vortex-error", default-features = false }
+vortex-expr = { path = "../../../vortex-wt/scan-engine-api/vortex-expr", default-features = false }
+vortex-file = { path = "../../../vortex-wt/scan-engine-api/vortex-file", default-features = false }
+vortex-io = { path = "../../../vortex-wt/scan-engine-api/vortex-io", default-features = false, features = ["tokio"] }
+vortex-session = { path = "../../../vortex-wt/scan-engine-api/vortex-session", default-features = false }
+vortex-temporal = { path = "../../../vortex-wt/scan-engine-api/vortex-extensions/vortex-temporal", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"

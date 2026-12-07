@@ -1,5 +1,6 @@
 [package]
 name = "scandal-vortex"
+description = "Vortex file and layout lowerer for scandal"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
@@ -8,34 +9,35 @@ license.workspace = true
 [features]
 default = ["probe", "merge"]
 probe = ["scandal/probe"]
-semi-join = ["probe"]
 merge = ["probe", "scandal/merge"]
 
 [dependencies]
-scandal = { path = "../scandal", default-features = false }
-flatbuffers.workspace = true
-vortex-array.workspace = true
-vortex-buffer.workspace = true
-vortex-error.workspace = true
-vortex-expr.workspace = true
-vortex-file.workspace = true
-vortex-io.workspace = true
-vortex-layout.workspace = true
-vortex-mask.workspace = true
-vortex-scan.workspace = true
-vortex-session.workspace = true
-object_store.workspace = true
-futures.workspace = true
-bytes.workspace = true
-parking_lot.workspace = true
-rustc-hash.workspace = true
+async-trait = { workspace = true }
+bytes = { workspace = true }
+flatbuffers = { workspace = true }
+futures = { workspace = true, features = ["alloc"] }
+object_store = { workspace = true }
+parking_lot = { workspace = true }
+rustc-hash = { workspace = true }
+scandal = { workspace = true, features = ["vortex-io"] }
+vortex-array = { workspace = true }
+vortex-buffer = { workspace = true }
+vortex-error = { workspace = true }
+vortex-expr = { workspace = true }
+vortex-file = { workspace = true }
+vortex-io = { workspace = true }
+vortex-layout = { workspace = true }
+vortex-mask = { workspace = true }
+vortex-scan = { workspace = true }
+vortex-session = { workspace = true }
+vortex-utils = { workspace = true }
 
 [dev-dependencies]
-scandal = { path = "../scandal", default-features = false, features = ["arrow"] }
-arrow-array.workspace = true
-vortex-functions.workspace = true
+arrow-array = { workspace = true }
+scandal = { workspace = true, features = ["arrow", "vortex-io"] }
+tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
-tempfile.workspace = true
+vortex-functions = { workspace = true }
 
 [[test]]
 name = "semi_join_e2e"

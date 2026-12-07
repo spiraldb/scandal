@@ -1,24 +1,144 @@
-//! Driver 1 (`Scan`): `open`, `splitter`, `worker`, `scheduler`, `dynamic_filter`, `runtime_filter`, `telemetry`.
+//! Driver 1 (`Scan`): `open`, `splitter`, `worker`, `scheduler`, `dynamic_filter`, `telemetry`.
 
+use std::cmp::Ordering as CmpOrdering;
+use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use vortex_array::ArrayRef;
+use vortex_array::aggregate_fn::AggregateFnVTableExt;
+use vortex_array::aggregate_fn::fns::max::Max;
+use vortex_array::aggregate_fn::fns::min::Min;
+use vortex_array::scalar::Scalar;
 use vortex_session::VortexSession;
 
 use crate::compile::Blueprint;
-use crate::host::DynamicFilter as RuntimeDynamicFilter;
 use crate::host::HostScanTelemetry;
 use crate::host::telemetry::SharedScanTelemetry;
-use crate::io::{IoLimits, IoScheduler};
+use crate::io::{IoIntent, IoLimits, IoRequest, IoScheduler, IoScope};
 use crate::kernel::DynamicFilter;
 use crate::morsel::{CanonicalSlots, ConjunctEwmaTable};
-use crate::plan::{BoundExpression, Emit, Plan};
+use crate::plan::{
+    AggRequest, BoundExpression, Chunking, Emit, NumericalAggregateOpts, Plan, SeekGranularity,
+};
 use crate::split::Splitter;
 use crate::sync::{OrderBuffer, RowLimit, Waiter};
 
-use super::frontier::{Frontier, Scout};
-use super::worker::Worker;
+use super::frontier::{ConcatRun, Frontier, Scout};
+use super::steal::StealPool;
+use super::worker::{SharedDictFilterCache, Worker};
+
+/// Advisory scheduling preference for [`OrderMode::Unordered`] scans.
+///
+/// Never affects correctness or output ordering — only reorders `Plan::Concat` children
+/// (using [`crate::plan::LazyNode::summarize`]) and `Plan::Indexed` zones (using
+/// [`crate::plan::EvidenceSource::eval_aggregate`]) so an upstream Top-K `DynamicExpression`
+/// converges within the first 1–2 files or zones.
+#[derive(Clone, Debug)]
+pub struct PriorityOrder {
+    /// Bound sort-key expression evaluated against file/zone `min`/`max` stats.
+    pub expr: BoundExpression,
+    /// `true` for `DESC` (visit highest `max` first), `false` for `ASC` (visit lowest `min` first).
+    pub descending: bool,
+    /// Minimum average zone span (in rows) before intra-file zone reordering activates,
+    /// preserving contiguous read coalescing on fine-grained object-store layouts.
+    pub min_zone_rows: u64,
+}
+
+impl PriorityOrder {
+    /// Default minimum zone span (64K rows) for intra-file zone reordering.
+    pub const DEFAULT_MIN_ZONE_ROWS: u64 = 65_536;
+
+    /// Constructs an ascending (`min`-first) priority scheduling hint.
+    #[must_use]
+    pub const fn ascending(expr: BoundExpression) -> Self {
+        Self {
+            expr,
+            descending: false,
+            min_zone_rows: Self::DEFAULT_MIN_ZONE_ROWS,
+        }
+    }
+
+    /// Constructs a descending (`max`-first) priority scheduling hint.
+    #[must_use]
+    pub const fn descending(expr: BoundExpression) -> Self {
+        Self {
+            expr,
+            descending: true,
+            min_zone_rows: Self::DEFAULT_MIN_ZONE_ROWS,
+        }
+    }
+
+    /// Overrides the minimum average zone span (in rows) for intra-file zone reordering.
+    #[must_use]
+    pub const fn with_min_zone_rows(mut self, min_zone_rows: u64) -> Self {
+        self.min_zone_rows = min_zone_rows;
+        self
+    }
+
+    /// Returns the extreme-value [`AggRequest`] (`Max` for descending, `Min` for ascending).
+    #[must_use]
+    pub(crate) fn agg_request(&self) -> AggRequest {
+        let func = if self.descending {
+            Max.bind(NumericalAggregateOpts::default())
+        } else {
+            Min.bind(NumericalAggregateOpts::default())
+        };
+        AggRequest::expr(self.expr.clone(), func)
+    }
+
+    /// Compares two optional extreme-value scalars so best candidates sort first; missing/null
+    /// stats sort last.
+    #[must_use]
+    pub(crate) fn compare_scalars(a: Option<&Scalar>, b: Option<&Scalar>, descending: bool) -> CmpOrdering {
+        let a = a.filter(|s| !s.is_null());
+        let b = b.filter(|s| !s.is_null());
+        match (a, b) {
+            (Some(sa), Some(sb)) => {
+                let ord = sa.partial_cmp(sb).unwrap_or(CmpOrdering::Equal);
+                if descending { ord.reverse() } else { ord }
+            }
+            (Some(_), None) => CmpOrdering::Less,
+            (None, Some(_)) => CmpOrdering::Greater,
+            (None, None) => CmpOrdering::Equal,
+        }
+    }
+
+    /// Reorders `Plan::Concat` children best-first using `LazyNode::summarize` while preserving
+    /// every child's original row range. Returns `None` if no child has summary stats.
+    pub(crate) fn order_concat_children(
+        &self,
+        base_offset: u64,
+        children: &[Arc<Plan>],
+    ) -> Option<Vec<(Range<u64>, Arc<Plan>)>> {
+        if children.len() <= 1 {
+            return None;
+        }
+        let req = self.agg_request();
+        let mut any_stat = false;
+        let mut scored: Vec<(Option<Scalar>, Range<u64>, Arc<Plan>)> =
+            Vec::with_capacity(children.len());
+        let mut off = base_offset;
+        for child in children {
+            let end = off.saturating_add(child.row_count());
+            let stat = match child.as_ref() {
+                Plan::Lazy(lazy) => lazy.summarize(&req),
+                _ => None,
+            };
+            if stat.as_ref().is_some_and(|s| !s.is_null()) {
+                any_stat = true;
+            }
+            scored.push((stat, off..end, Arc::clone(child)));
+            off = end;
+        }
+        if !any_stat {
+            return None;
+        }
+        let desc = self.descending;
+        scored.sort_by(|a, b| Self::compare_scalars(a.0.as_ref(), b.0.as_ref(), desc));
+        Some(scored.into_iter().map(|(_, range, child)| (range, child)).collect())
+    }
+}
 
 /// Output ordering contract for `Scan`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -28,7 +148,7 @@ pub enum OrderMode {
     RowOrdered,
 }
 
-/// 4-arm progress result from `Worker::step(now_ns)`.
+/// 4-arm progress result from `Worker::step()`.
 #[derive(Debug)]
 pub enum Progress {
     Batch(ArrayRef),
@@ -37,27 +157,98 @@ pub enum Progress {
     Done,
 }
 
+/// Explicit mutually-exclusive output ordering and row-limit state shared between [`Scan`] and
+/// its [`Worker`]s (eliminating impossible `RowOrdered` + `unordered_remaining` combinations).
+#[derive(Clone, Debug)]
+pub(crate) enum OutputControl {
+    Unordered {
+        limit: Option<Arc<RowLimit>>,
+        remaining: Option<Arc<AtomicU64>>,
+    },
+    RowOrdered(Arc<OrderBuffer<ArrayRef>>),
+}
+
+impl OutputControl {
+    #[inline]
+    pub(crate) fn order_buffer(&self) -> Option<&Arc<OrderBuffer<ArrayRef>>> {
+        match self {
+            Self::RowOrdered(ob) => Some(ob),
+            Self::Unordered { .. } => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_done(&self) -> bool {
+        match self {
+            Self::RowOrdered(ob) => ob.is_done(),
+            Self::Unordered { remaining, .. } => remaining
+                .as_ref()
+                .is_some_and(|rem| rem.load(Ordering::Acquire) == 0),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn has_row_limit(&self) -> bool {
+        match self {
+            Self::RowOrdered(ob) => ob.row_limit().initial_limit().is_some(),
+            Self::Unordered { limit, remaining } => limit.is_some() || remaining.is_some(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_past_limit_cutoff(&self, row_start: u64) -> bool {
+        match self {
+            Self::RowOrdered(ob) => row_start >= ob.row_limit().speculative_cutoff_row(),
+            Self::Unordered { limit, .. } => limit
+                .as_ref()
+                .is_some_and(|rl| row_start >= rl.speculative_cutoff_row()),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_pioneer(&self, row_start: u64) -> bool {
+        match self {
+            Self::RowOrdered(ob) => row_start <= ob.next_expected_row(),
+            Self::Unordered { limit, .. } => limit.is_some() && row_start == 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn mark_pruned(&self, row_range: Range<u64>) {
+        if let Self::RowOrdered(ob) = self {
+            drop(ob.guard(row_range));
+        }
+    }
+}
+
 /// Driver 1: parallel work-stealing `Scan` over a `Plan` + `Blueprint`.
 #[derive(Debug)]
 pub struct Scan {
     plan: Arc<Plan>,
     blueprint: Arc<Blueprint>,
     frontier: Arc<Frontier>,
+    steal_pool: Arc<StealPool>,
     scheduler: Arc<IoScheduler>,
+    io_scope: Arc<IoScope>,
     session: VortexSession,
     canonical_slots: Arc<CanonicalSlots>,
+    dict_filter_cache: SharedDictFilterCache,
     ewma: Arc<ConjunctEwmaTable>,
     dynamic_filter: Arc<DynamicFilter>,
-    runtime_filter: Arc<RuntimeDynamicFilter>,
     telemetry: Arc<SharedScanTelemetry>,
     cancelled: Arc<AtomicBool>,
-    order_buffer: Option<Arc<OrderBuffer<ArrayRef>>>,
-    row_limit: Option<Arc<RowLimit>>,
-    unordered_remaining: Option<Arc<AtomicU64>>,
+    active_workers: Arc<AtomicUsize>,
+    expected_workers: usize,
+    output: OutputControl,
     order_mode: OrderMode,
+    priority_order: Option<PriorityOrder>,
+    row_idx_offset: u64,
+    chunking: Chunking,
 }
 
 impl Scan {
+    /// Default emitted batch chunking (`Aligned { max_rows: 65_536 }`).
+    pub const DEFAULT_CHUNKING: Chunking = Chunking::Aligned { max_rows: 65_536 };
     /// Opens a `Scan` over `plan` and `blueprint` with a default `IoScheduler`.
     #[must_use]
     pub fn open(plan: Arc<Plan>, blueprint: Arc<Blueprint>, order_mode: OrderMode) -> Self {
@@ -79,58 +270,110 @@ impl Scan {
     ) -> Self {
         let frontier = Arc::new(Frontier::new());
         let rows = plan.row_count();
-        if rows > 0 {
-            frontier.push_scout(Scout {
-                row_range: 0..rows,
-                plan: Arc::clone(&plan),
-            });
-        }
-        let order_buffer = if order_mode == OrderMode::RowOrdered && !blueprint.is_aggregate() {
-            Some(Arc::new(OrderBuffer::new(rows, None)))
-        } else {
-            None
+        let has_lazy_work = match plan.as_ref() {
+            Plan::Lazy(_) => true,
+            Plan::Concat { children, .. } => {
+                children.iter().any(|c| matches!(c.as_ref(), Plan::Lazy(_)))
+            }
+            _ => false,
         };
+        if rows > 0 || has_lazy_work {
+            if let Plan::Sequence(seq) = plan.as_ref()
+                && seq.len() > 1
+            {
+                frontier.push_concat_run(Arc::new(ConcatRun::from_sequence(
+                    0,
+                    Arc::clone(seq),
+                    SeekGranularity::Row,
+                )));
+            } else if let Plan::Concat { children, .. } = plan.as_ref()
+                && children.len() > 1
+            {
+                frontier.push_concat_run(Arc::new(ConcatRun::new(
+                    0,
+                    children.clone(),
+                    SeekGranularity::Row,
+                )));
+            } else {
+                frontier.push_scout(Scout {
+                    row_range: 0..rows,
+                    plan: Arc::clone(&plan),
+                });
+            }
+        }
+        let output = if order_mode == OrderMode::RowOrdered && !blueprint.is_aggregate() {
+            OutputControl::RowOrdered(Arc::new(OrderBuffer::new(rows, None)))
+        } else {
+            OutputControl::Unordered {
+                limit: None,
+                remaining: None,
+            }
+        };
+        let io_scope = Arc::new(scheduler.scope());
         Self {
             plan,
             blueprint,
             frontier,
+            steal_pool: StealPool::new(),
             scheduler,
+            io_scope,
             session: super::worker::WORKER_SESSION.clone(),
             canonical_slots: Arc::new(CanonicalSlots::new()),
+            dict_filter_cache: Arc::new(parking_lot::RwLock::new(rustc_hash::FxHashMap::default())),
             ewma: Arc::new(ConjunctEwmaTable::new()),
             dynamic_filter: Arc::new(DynamicFilter::new()),
-            runtime_filter: Arc::new(RuntimeDynamicFilter::new()),
             telemetry: Arc::new(SharedScanTelemetry::new()),
             cancelled: Arc::new(AtomicBool::new(false)),
-            order_buffer,
-            row_limit: None,
-            unordered_remaining: None,
+            active_workers: Arc::new(AtomicUsize::new(0)),
+            expected_workers: 1,
+            output,
             order_mode,
+            priority_order: None,
+            row_idx_offset: 0,
+            chunking: Self::DEFAULT_CHUNKING,
         }
+    }
+
+    /// Attaches an advisory [`PriorityOrder`] scheduling hint (best-first file/zone ordering for
+    /// [`OrderMode::Unordered`] Top-K scans). Ignored when `order_mode != OrderMode::Unordered`.
+    #[must_use]
+    pub fn with_priority_order(mut self, order: PriorityOrder) -> Self {
+        if self.order_mode != OrderMode::Unordered {
+            return self;
+        }
+        // If the root plan is a multi-child `Plan::Concat` with `LazyNode` stats, rebuild the
+        // initial frontier run in best-first order before any worker starts claiming children.
+        if let Plan::Concat { children, .. } = self.plan.as_ref()
+            && let Some(ordered) = order.order_concat_children(0, children)
+        {
+            let fresh_frontier = Arc::new(Frontier::new());
+            fresh_frontier.push_concat_run(Arc::new(ConcatRun::from_ordered_children(
+                ordered,
+                SeekGranularity::Row,
+            )));
+            self.frontier = fresh_frontier;
+        }
+        self.priority_order = Some(order);
+        self
     }
 
     /// Configures a contiguous `RowLimit` for this `Scan`.
     #[must_use]
     pub fn with_row_limit(mut self, limit: u64) -> Self {
-        if self.order_mode == OrderMode::RowOrdered {
-            let ob = Arc::new(OrderBuffer::new(self.plan.row_count(), Some(limit)));
-            self.row_limit = Some(Arc::new(RowLimit::bounded(limit)));
-            self.order_buffer = Some(ob);
-            self.unordered_remaining = None;
+        if self.order_mode == OrderMode::RowOrdered && !self.blueprint.is_aggregate() {
+            self.output = OutputControl::RowOrdered(Arc::new(OrderBuffer::new(
+                self.plan.row_count(),
+                Some(limit),
+            )));
         } else {
-            self.row_limit = Some(Arc::new(RowLimit::bounded(limit)));
-            self.unordered_remaining = Some(Arc::new(AtomicU64::new(limit)));
+            self.output = OutputControl::Unordered {
+                limit: Some(Arc::new(RowLimit::bounded(limit))),
+                remaining: Some(Arc::new(AtomicU64::new(limit))),
+            };
         }
         if limit == 0 && self.plan.row_count() > 0 {
             self.telemetry.mark_cancelled_early();
         }
-        self
-    }
-
-    /// Attaches an external [`crate::host::DynamicFilter`] handle (e.g. shared with a HashJoin build operator).
-    #[must_use]
-    pub fn with_runtime_filter(mut self, filter: Arc<RuntimeDynamicFilter>) -> Self {
-        self.runtime_filter = filter;
         self
     }
 
@@ -147,7 +390,10 @@ impl Scan {
         let is_agg = matches!(emit, Emit::Aggregate(_));
         self.blueprint = Arc::new(self.blueprint.with_emit(emit));
         if is_agg {
-            self.order_buffer = None;
+            self.output = OutputControl::Unordered {
+                limit: None,
+                remaining: None,
+            };
         }
         self
     }
@@ -156,6 +402,43 @@ impl Scan {
     #[must_use]
     pub fn with_session(mut self, session: VortexSession) -> Self {
         self.session = session;
+        self
+    }
+
+    /// Attaches an external shared [`CanonicalSlots`] cache (e.g. shared across partitions of a
+    /// single file in DataFusion so dictionary values are canonicalized once per file).
+    #[must_use]
+    pub fn with_canonical_slots(mut self, slots: Arc<CanonicalSlots>) -> Self {
+        self.canonical_slots = slots;
+        self
+    }
+
+    /// Sets the global row-index base offset added to `vortex.row_idx` projections (e.g. when
+    /// scanning a sub-range `[start..end)` of a file).
+    #[must_use]
+    pub const fn with_row_idx_offset(mut self, offset: u64) -> Self {
+        self.row_idx_offset = offset;
+        self
+    }
+
+    /// Configures output batch [`Chunking`] (used to bound fan-out batch sizes under [`Emit::Unnest`]).
+    #[must_use]
+    pub const fn with_chunking(mut self, chunking: Chunking) -> Self {
+        self.chunking = chunking;
+        self
+    }
+
+    /// Returns the configured [`Chunking`] contract.
+    #[must_use]
+    pub const fn chunking(&self) -> Chunking {
+        self.chunking
+    }
+
+    /// Hints the expected number of concurrent workers joining this [`Scan`] so the first worker
+    /// partitions budget headroom and unclaimed chunks fairly before sibling workers arrive.
+    #[must_use]
+    pub fn with_expected_workers(mut self, expected_workers: usize) -> Self {
+        self.expected_workers = expected_workers.max(1);
         self
     }
 
@@ -176,30 +459,87 @@ impl Scan {
     pub fn worker(&self) -> Worker {
         Worker::new_with_host(
             Arc::clone(&self.frontier),
+            Arc::clone(&self.steal_pool),
             Arc::clone(&self.blueprint),
             &self.scheduler,
+            Arc::clone(&self.io_scope),
             self.session.clone(),
             Arc::clone(&self.canonical_slots),
             Arc::clone(&self.ewma),
-            self.order_buffer.clone(),
-            self.row_limit.clone(),
-            self.unordered_remaining.clone(),
-            Arc::clone(&self.runtime_filter),
+            self.output.clone(),
+            Arc::clone(&self.active_workers),
+            self.expected_workers,
             Arc::clone(&self.telemetry),
             Arc::clone(&self.cancelled),
+            Arc::clone(&self.dict_filter_cache),
+            self.priority_order.clone(),
+            self.row_idx_offset,
+            self.chunking,
         )
+    }
+
+    /// Announces prospective [`IoRequest`] targets on this scan's shared [`IoScope`] via
+    /// [`IoIntent::Announce`] (`seed_priority == None`), enabling column-major coalescing across
+    /// chunks on the first worker's `Fetch` without initiating speculative physical reads.
+    pub fn announce_reads(&self, reqs: impl IntoIterator<Item = IoRequest>) {
+        let mut session = self.scheduler.session(self.io_scope.as_ref());
+        let mut any = false;
+        for req in reqs {
+            let _ = session.submit_placed(req.target, IoIntent::Announce, req.placement());
+            if req.scope_retain()
+                && let Some((staged, _)) = session.submits.last_mut()
+            {
+                *staged = staged.with_scope_retain(true);
+            }
+            any = true;
+        }
+        if any {
+            self.scheduler
+                .flush(&mut session, Some(self.io_scope.as_ref()));
+        }
     }
 
     /// Signals early cancellation across all workers of this `Scan`.
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
         self.telemetry.mark_cancelled_early();
+        self.frontier.notify_waiters();
+        self.steal_pool.notify_all();
     }
 
     /// Returns `true` if [`Self::cancel`] has been called.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` while the scan still has unclaimed work units (or expanding scouts /
+    /// stealable lookahead slots) for additional host worker threads to claim.
+    #[must_use]
+    pub fn has_unclaimed_work(&self) -> bool {
+        !self.is_cancelled()
+            && (self.frontier.has_unclaimed_work() || self.steal_pool.total_len() > 0)
+    }
+
+    /// Returns the number of unclaimed work units currently queued on the scan frontier plus
+    /// stealable lookahead slots across active workers.
+    #[must_use]
+    pub fn unclaimed_work(&self) -> usize {
+        if self.is_cancelled() {
+            0
+        } else {
+            self.frontier
+                .unclaimed_work()
+                .saturating_add(self.steal_pool.total_len())
+        }
+    }
+
+    /// Returns `true` when the scan is cancelled or has no queued frontier items, active scouts,
+    /// unclaimed `ConcatRun` chunks, or stealable worker slots.
+    #[must_use]
+    pub fn is_exhausted(&self) -> bool {
+        self.is_cancelled()
+            || (self.frontier.is_exhausted() && self.steal_pool.total_len() == 0)
     }
 
     /// Returns a live [`HostScanTelemetry`] snapshot aggregated across all workers.
@@ -223,12 +563,6 @@ impl Scan {
     #[must_use]
     pub fn dynamic_filter(&self) -> &Arc<DynamicFilter> {
         &self.dynamic_filter
-    }
-
-    /// Returns the column-value runtime [`crate::host::DynamicFilter`] for HashJoin pushdown.
-    #[must_use]
-    pub fn runtime_filter(&self) -> &Arc<RuntimeDynamicFilter> {
-        &self.runtime_filter
     }
 
     /// Returns the `OrderMode`.

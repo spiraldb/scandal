@@ -63,7 +63,7 @@ impl EvidenceSource for OrcRowIndexZoneSource {
         stat_dtype: &DType,
         _io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
-        if !FieldMaskOps::pure_field_path(input).is_some_and(|fp| fp.parts().len() <= 1) {
+        if FieldMaskOps::pure_field_path(input).is_none_or(|fp| fp.parts().len() > 1) {
             return Box::pin(async { Ok(None) });
         }
         let bounds = self.zone_bounds();

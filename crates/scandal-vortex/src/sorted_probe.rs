@@ -26,6 +26,9 @@ use scandal::kernel::{ProbeKey, SortOrder, ZoneKeySpan};
 use scandal::plan::{ColMask, FieldId, Plan};
 use scandal::probe::sorted::{SortedProbe, SortedProbeOrderMode};
 
+/// Per-zone `(row_range, ZoneKeySpan<K>)` list returned by [`VortexZoneMeta::decode_spans`].
+pub type ZoneKeySpanList<K> = Vec<(Range<u64>, ZoneKeySpan<K>)>;
+
 /// Resolved Vortex `ZonedLayout` statistics segment descriptor (`slot(1)`) without an active `ReadBatch`,
 /// scoped to `[base_row .. base_row + row_count)`.
 #[derive(Clone, Debug)]
@@ -149,7 +152,7 @@ impl VortexSemiJoinZones {
         meta: &VortexZoneMetaFetch,
         handle: BufferHandle,
         order: SortOrder,
-    ) -> VortexResult<Option<Vec<(Range<u64>, ZoneKeySpan<K>)>>> {
+    ) -> VortexResult<Option<ZoneKeySpanList<K>>> {
         Self::decode_spans_from_spec::<K>(
             0,
             meta.zone_len,
@@ -166,7 +169,7 @@ impl VortexSemiJoinZones {
         spec: &VortexZoneMetaSpec,
         handle: BufferHandle,
         order: SortOrder,
-    ) -> VortexResult<Option<Vec<(Range<u64>, ZoneKeySpan<K>)>>> {
+    ) -> VortexResult<Option<ZoneKeySpanList<K>>> {
         Self::decode_spans_from_spec::<K>(
             spec.base_row,
             spec.zone_len,
@@ -186,7 +189,7 @@ impl VortexSemiJoinZones {
         session: &VortexSession,
         handle: BufferHandle,
         order: SortOrder,
-    ) -> VortexResult<Option<Vec<(Range<u64>, ZoneKeySpan<K>)>>> {
+    ) -> VortexResult<Option<ZoneKeySpanList<K>>> {
         let Some(flat) = stats_layout.as_opt::<Flat>() else {
             return Ok(None);
         };
@@ -431,7 +434,7 @@ fn canon_stat_col(
     };
     let col = stat
         .aggregate_fn()
-        .and_then(|f| st.unmasked_field_by_name_opt(&f.to_string()))
+        .and_then(|f| st.unmasked_field_by_name_opt(f.to_string()))
         .or_else(|| st.unmasked_field_by_name_opt(stat.name()))
         .or_else(|| {
             if prefix_a.is_empty() {

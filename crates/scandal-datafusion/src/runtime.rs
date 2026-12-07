@@ -1,4 +1,4 @@
-//! DataFusion [`MemoryPool`] integration for process-wide [`ScandalRuntime`] memory accounting.
+//! DataFusion [`MemoryPool`] integration for process-wide [`ScanRuntime`] memory accounting.
 
 use std::fmt;
 use std::sync::Arc;
@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use parking_lot::Mutex;
 use scandal::host::IoPumpMode;
-use scandal::{HostMemoryAccountant, IoLimits, ScandalRuntime, ScandalRuntimeBuilder};
+use scandal::{HostMemoryAccountant, IoLimits, ScanRuntime, ScanRuntimeBuilder};
 use vortex_error::{VortexResult, vortex_err};
 
 /// Bridges a DataFusion [`MemoryPool`] (`FairSpillPool` / `GreedyMemoryPool`) into `scandal`'s
@@ -30,7 +30,7 @@ impl fmt::Debug for DataFusionMemoryAccountant {
 
 impl DataFusionMemoryAccountant {
     /// Registers a named [`MemoryConsumer`] on `pool` and returns an `Arc<Self>` ready for
-    /// [`scandal::SegmentBudget::with_accountant`] or [`ScandalRuntimeBuilder::with_accountant`].
+    /// [`scandal::SegmentBudget::with_accountant`] or [`ScanRuntimeBuilder::with_accountant`].
     #[must_use]
     pub fn new(pool: &Arc<dyn MemoryPool>, consumer_name: impl Into<String>) -> Arc<Self> {
         let reservation = MemoryConsumer::new(consumer_name).register(pool);
@@ -48,7 +48,7 @@ impl DataFusionMemoryAccountant {
         })
     }
 
-    /// Builds a shareable [`ScandalRuntime`] backed by `pool` (`budget_bytes` ceiling, `io_limits`,
+    /// Builds a shareable [`ScanRuntime`] backed by `pool` (`budget_bytes` ceiling, `io_limits`,
     /// and `pump_mode`).
     #[must_use]
     pub fn build_runtime(
@@ -56,9 +56,9 @@ impl DataFusionMemoryAccountant {
         budget_bytes: usize,
         io_limits: IoLimits,
         pump_mode: IoPumpMode,
-    ) -> Arc<ScandalRuntime> {
-        let accountant = Self::new(pool, "ScandalRuntime");
-        ScandalRuntimeBuilder::new()
+    ) -> Arc<ScanRuntime> {
+        let accountant = Self::new(pool, "ScanRuntime");
+        ScanRuntimeBuilder::new()
             .with_memory_budget_bytes(budget_bytes)
             .with_accountant(accountant)
             .with_io_limits(io_limits)
@@ -176,13 +176,13 @@ mod tests {
         let spec = rt
             .scheduler()
             .registration(oid)
-            .ok_or("missing registered ObjectSpec on ScandalRuntime")?;
+            .ok_or("missing registered ObjectSpec on ScanRuntime")?;
         assert_eq!(
             spec.coalesce,
             Some(
                 CoalesceConfig::new(256 * 1024, 16 * 1024 * 1024).with_unconditional_gap(64 * 1024),
             ),
-            "ScandalRuntime-backed cloud tables must register 256 KiB / 64 KiB CoalesceConfig!"
+            "ScanRuntime-backed cloud tables must register 256 KiB / 64 KiB CoalesceConfig!"
         );
         Ok(())
     }

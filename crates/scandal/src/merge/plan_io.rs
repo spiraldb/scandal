@@ -23,6 +23,7 @@ impl MergePlanIo {
             Plan::Leaf(leaf) => Some(leaf.dtype()),
             Plan::Struct { fields, .. } => Some(fields.dtype()),
             Plan::Concat { dtype, .. } => Some(dtype),
+            Plan::Sequence(seq) => Some(seq.dtype()),
             Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => Self::plan_dtype(data),
             Plan::Dict { values, .. } => Self::plan_dtype(values),
             _ => None,
@@ -80,6 +81,14 @@ impl MergePlanIo {
             Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
                 Self::collect_natural_ranges(data, base, out);
             }
+            Plan::Sequence(seq) => {
+                for i in 0..seq.len() {
+                    let cr = seq.child_row_range(i);
+                    if cr.end > cr.start {
+                        out.push(base.saturating_add(cr.start)..base.saturating_add(cr.end));
+                    }
+                }
+            }
             Plan::Concat { children, .. } => {
                 let mut cur = base;
                 for c in children {
@@ -128,6 +137,27 @@ impl MergePlanIo {
                 Self::collect_plan_reads(codes, rows, cols, include_struct_validity, out)?;
                 let val_rows = RowSet::from_range(0..values.row_count());
                 Self::collect_plan_reads(values, &val_rows, cols, include_struct_validity, out)?;
+            }
+            Plan::Sequence(seq) => {
+                let start_idx = seq.child_index_at_row(bounds.start).unwrap_or(seq.len());
+                for i in start_idx..seq.len() {
+                    let cr = seq.child_row_range(i);
+                    if cr.start >= bounds.end {
+                        break;
+                    }
+                    let local = rows.intersect(&RowSet::from_range(cr.clone()));
+                    if !local.is_empty() {
+                        let shifted = Self::shift_row_set_left(&local, cr.start);
+                        let child = seq.materialize(i, None)?;
+                        Self::collect_plan_reads(
+                            &child,
+                            &shifted,
+                            cols,
+                            include_struct_validity,
+                            out,
+                        )?;
+                    }
+                }
             }
             Plan::Concat { children, .. } => {
                 let mut offset = 0u64;
@@ -252,6 +282,31 @@ impl MergePlanIo {
                 }
                 Ok(())
             }
+            Plan::Sequence(seq) => {
+                let start_idx = seq.child_index_at_row(bounds.start).unwrap_or(seq.len());
+                for i in start_idx..seq.len() {
+                    let cr = seq.child_row_range(i);
+                    if cr.start >= bounds.end {
+                        break;
+                    }
+                    let local = rows.intersect(&RowSet::from_range(cr.clone()));
+                    if !local.is_empty() {
+                        let shifted = Self::shift_row_set_left(&local, cr.start);
+                        let child = seq.materialize(i, None)?;
+                        Self::decode_projected_col_chunks(
+                            &child,
+                            &shifted,
+                            proj_fids,
+                            col_mask,
+                            bufs,
+                            canonical_slots,
+                            col_cache,
+                            out_cols,
+                        )?;
+                    }
+                }
+                Ok(())
+            }
             Plan::Concat { children, .. } => {
                 let mut offset = 0u64;
                 for child in children {
@@ -350,6 +405,29 @@ impl MergePlanIo {
                 }
                 Ok(())
             }
+            Plan::Sequence(seq) => {
+                let start_idx = seq.child_index_at_row(bounds.start).unwrap_or(seq.len());
+                for i in start_idx..seq.len() {
+                    let cr = seq.child_row_range(i);
+                    if cr.start >= bounds.end {
+                        break;
+                    }
+                    let local = rows.intersect(&RowSet::from_range(cr.clone()));
+                    if !local.is_empty() {
+                        let shifted = Self::shift_row_set_left(&local, cr.start);
+                        let child = seq.materialize(i, None)?;
+                        Self::decode_scalar_col_chunks(
+                            &child,
+                            &shifted,
+                            bufs,
+                            canonical_slots,
+                            col_cache,
+                            out_chunks,
+                        )?;
+                    }
+                }
+                Ok(())
+            }
             Plan::Concat { children, .. } => {
                 let mut offset = 0u64;
                 for child in children {
@@ -416,6 +494,46 @@ impl MergePlanIo {
                 } else {
                     let dt = chunks[0].dtype().clone();
                     ChunkedArray::try_new(chunks, dt)?.into_array()
+                };
+                Ok(Some(arr.execute::<BoolArray>(exec_ctx)?))
+            }
+            Plan::Sequence(seq) => {
+                let mut parts = Vec::new();
+                let mut saw_validity = false;
+                let start_idx = seq.child_index_at_row(bounds.start).unwrap_or(seq.len());
+                for i in start_idx..seq.len() {
+                    let cr = seq.child_row_range(i);
+                    if cr.start >= bounds.end {
+                        break;
+                    }
+                    let local = rows.intersect(&RowSet::from_range(cr.clone()));
+                    if !local.is_empty() {
+                        let shifted = Self::shift_row_set_left(&local, cr.start);
+                        let child = seq.materialize(i, None)?;
+                        if let Some(b) = Self::decode_struct_validity(
+                            &child,
+                            &shifted,
+                            bufs,
+                            canonical_slots,
+                            col_cache,
+                            exec_ctx,
+                        )? {
+                            saw_validity = true;
+                            parts.push(b.into_array());
+                        } else {
+                            let n = usize::try_from(shifted.len()).unwrap_or(0);
+                            parts.push(BoolArray::from_iter(std::iter::repeat_n(true, n)).into_array());
+                        }
+                    }
+                }
+                if !saw_validity || parts.is_empty() {
+                    return Ok(None);
+                }
+                let arr = if parts.len() == 1 {
+                    parts.remove(0)
+                } else {
+                    let dt = parts[0].dtype().clone();
+                    ChunkedArray::try_new(parts, dt)?.into_array()
                 };
                 Ok(Some(arr.execute::<BoolArray>(exec_ctx)?))
             }

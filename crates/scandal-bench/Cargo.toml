@@ -33,7 +33,7 @@ rustc-hash = { workspace = true }
 parquet = { workspace = true, features = ["async", "object_store", "variant_experimental", "arrow_canonical_extension_types"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["time", "fs", "rt-multi-thread", "net", "io-util", "macros", "signal"] }
-vortex = { git = "https://github.com/vortex-data/vortex", rev = "abf3b3aaf7e5978f3d8700039669816aadf6632a", default-features = false, features = ["files", "zstd"] }
+vortex = { workspace = true, features = ["files", "zstd"] }
 vortex-array = { workspace = true }
 vortex-arrow = { workspace = true }
 vortex-buffer = { workspace = true }

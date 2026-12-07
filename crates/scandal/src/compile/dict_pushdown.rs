@@ -1,13 +1,13 @@
 //! Null-strict infallible single-column `Plan::Dict` pushdown eligibility over `BoundExpression`.
 
-use vortex_array::dtype::DType;
+use vortex_array::dtype::{DType, Field, FieldName, FieldPath};
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar_fn::builtin::boolean::Boolean;
 use vortex_array::scalar_fn::builtin::cast::{Cast, cast_is_infallible_for_values};
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_expr::traversal::{NodeExt, Transformed, TraversalOrder, pre_order_visit_down};
-use vortex_functions::list_contains::ListContains;
+use vortex_functions::list_contains::{InList, ListContains};
 
 use crate::plan::FieldId;
 
@@ -19,15 +19,23 @@ pub enum IneligibleReason {
     Fallible,
 }
 
-/// Eligibility result for pushing a predicate onto `Plan::Dict` `values (0..D)`.
+/// Eligibility result for pushing a predicate onto top-level `Plan::Dict` `values (0..D)`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum DictPushdownEligibility {
     Eligible(FieldId),
     Ineligible(IneligibleReason),
 }
 
+/// Arbitrary-depth [`FieldPath`] eligibility result for pushing a predicate onto nested or
+/// top-level `Plan::Dict` `values (0..D)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DictPathPushdownEligibility {
+    Eligible(FieldPath),
+    Ineligible(IneligibleReason),
+}
+
 /// Checks whether a [`BoundExpression`] is eligible for `Plan::Dict` value pushdown, and rewrites
-/// single-column predicates from struct root (`$.col`) to column root (`$`).
+/// single-column / single-field-path predicates from struct root (`$.a.b.col`) to target root (`$`).
 #[derive(Debug, Default)]
 pub struct DictPushdownCompiler;
 
@@ -47,11 +55,44 @@ impl DictPushdownCompiler {
         let Some((col, col_expr)) = Self::rewrite_single_column(expr) else {
             return DictPushdownEligibility::Ineligible(IneligibleReason::MultiColumn);
         };
+        match Self::check_col_expr(&col_expr, nullable_codes) {
+            Ok(()) => DictPushdownEligibility::Eligible(col),
+            Err(reason) => DictPushdownEligibility::Ineligible(reason),
+        }
+    }
+
+    /// Evaluates arbitrary-depth [`FieldPath`] pushdown eligibility for `expr` assuming `codes`
+    /// (or an enclosing `Plan::Struct`) may be nullable (`nullable_codes = true`).
+    #[must_use]
+    pub fn check_path(expr: &BoundExpression) -> DictPathPushdownEligibility {
+        Self::check_path_with_nullability(expr, true)
+    }
+
+    /// Evaluates arbitrary-depth [`FieldPath`] pushdown eligibility for `expr` with explicit
+    /// `nullable_codes` (must be `true` if `codes` OR any enclosing `Plan::Struct` is nullable).
+    #[must_use]
+    pub fn check_path_with_nullability(
+        expr: &BoundExpression,
+        nullable_codes: bool,
+    ) -> DictPathPushdownEligibility {
+        let Some((path, col_expr)) = Self::rewrite_single_field_path(expr) else {
+            return DictPathPushdownEligibility::Ineligible(IneligibleReason::MultiColumn);
+        };
+        match Self::check_col_expr(&col_expr, nullable_codes) {
+            Ok(()) => DictPathPushdownEligibility::Eligible(path),
+            Err(reason) => DictPathPushdownEligibility::Ineligible(reason),
+        }
+    }
+
+    fn check_col_expr(
+        col_expr: &BoundExpression,
+        nullable_codes: bool,
+    ) -> Result<(), IneligibleReason> {
         if col_expr.is::<Literal>() {
-            return DictPushdownEligibility::Ineligible(IneligibleReason::NotNullStrict);
+            return Err(IneligibleReason::NotNullStrict);
         }
         let mut fail_reason: Option<IneligibleReason> = None;
-        let _ = pre_order_visit_down(&col_expr, |node: &BoundExpression| {
+        let _ = pre_order_visit_down(col_expr, |node: &BoundExpression| {
             if let Err(reason) = Self::check_node_safe(node, nullable_codes) {
                 fail_reason = Some(reason);
                 return Ok(TraversalOrder::Stop);
@@ -59,9 +100,93 @@ impl DictPushdownCompiler {
             Ok(TraversalOrder::Continue)
         });
         match fail_reason {
-            Some(reason) => DictPushdownEligibility::Ineligible(reason),
-            None => DictPushdownEligibility::Eligible(col),
+            Some(reason) => Err(reason),
+            None => Ok(()),
         }
+    }
+
+    /// If `expr` references a single non-empty [`FieldPath`] prefix across all `Root` accesses
+    /// (either `$.f_1...f_k` on a `DType::Struct` root, or `$` directly as `FieldPath::root()` on
+    /// a single-column non-struct root), returns `(FieldPath, target_rooted_expr)` with every
+    /// occurrence of that `GetItem` chain replaced by `BoundExpression::new_root(target_dtype)`.
+    #[must_use]
+    pub fn rewrite_single_field_path(expr: &BoundExpression) -> Option<(FieldPath, BoundExpression)> {
+        let root_dt = Self::find_root_dtype(expr)?;
+        match root_dt {
+            DType::Struct(..) => {
+                let mut chains: Vec<Vec<FieldName>> = Vec::new();
+                if !Self::collect_maximal_root_chains(expr, &mut chains) || chains.is_empty() {
+                    return None;
+                }
+                let first = &chains[0];
+                let common_len = chains[1..].iter().fold(first.len(), |len, c| {
+                    first[..len]
+                        .iter()
+                        .zip(c.iter())
+                        .take_while(|(a, b)| a == b)
+                        .count()
+                });
+                if common_len == 0 {
+                    return None;
+                }
+                let target_parts = &first[..common_len];
+                let rewritten = Self::rewrite_prefix_to_root(expr, target_parts)?;
+                let fp = target_parts
+                    .iter()
+                    .cloned()
+                    .fold(FieldPath::root(), |acc, name| acc.push(Field::Name(name)));
+                Some((fp, rewritten))
+            }
+            _ => Some((FieldPath::root(), expr.clone())),
+        }
+    }
+
+    /// Extracts `Some(vec![f_1, ..., f_k])` iff `node` is a pure `GetItem` chain rooted at
+    /// `BoundExpression::Root` (`Some(vec![])` when `node.is_root()`).
+    pub(crate) fn extract_get_item_chain(node: &BoundExpression) -> Option<Vec<FieldName>> {
+        if node.is_root() {
+            return Some(Vec::new());
+        }
+        let fname = node.as_opt::<GetItem>()?;
+        if node.children().len() != 1 {
+            return None;
+        }
+        let mut chain = Self::extract_get_item_chain(node.child(0))?;
+        chain.push(fname.clone());
+        Some(chain)
+    }
+
+    fn collect_maximal_root_chains(
+        node: &BoundExpression,
+        out: &mut Vec<Vec<FieldName>>,
+    ) -> bool {
+        if let Some(chain) = Self::extract_get_item_chain(node) {
+            if chain.is_empty() {
+                return false;
+            }
+            out.push(chain);
+            return true;
+        }
+        node.children()
+            .iter()
+            .all(|c| Self::collect_maximal_root_chains(c, out))
+    }
+
+    fn rewrite_prefix_to_root(
+        expr: &BoundExpression,
+        target_parts: &[FieldName],
+    ) -> Option<BoundExpression> {
+        expr.clone()
+            .transform_down(|node| {
+                if Self::extract_get_item_chain(&node).as_deref() == Some(target_parts) {
+                    return Ok(Transformed::yes(BoundExpression::new_root(
+                        node.dtype().clone(),
+                    )));
+                }
+                Ok(Transformed::no(node))
+            })
+            .ok()
+            .map(Transformed::into_inner)
     }
 
     /// If `expr` references exactly one top-level column `FieldId` (either `$.field` on a `DType::Struct`
@@ -156,6 +281,9 @@ impl DictPushdownCompiler {
         if scalar_fn.is::<Literal>() {
             return Ok(());
         }
+        if scalar_fn.id().as_ref() == "vortex.row_idx" {
+            return Err(IneligibleReason::Fallible);
+        }
 
         // Guard against constant-valued subtrees (e.g. `lit(true) OR col == 5`) that could evaluate
         // non-null on a NULL input row when `nullable_codes` is true!
@@ -173,19 +301,26 @@ impl DictPushdownCompiler {
             return Ok(());
         }
 
-        // For SQL `ListContains` (`elem IN (v_1, ..., v_k)`), `signature().is_strict()` is `false`
-        // in general because `NULL IN ()` is `false` on an empty list, AND `v IN (v, NULL)` is `true`.
-        // However, whenever `sql_null_semantics == true`, child 0 is a non-empty `Literal` list, and
-        // child 1 references `$`, `$ == NULL` evaluates `NULL IN (v_1, ..., v_k) == NULL` (`k >= 1`),
-        // which is strictly null-propagating on `$` and 100% infallible!
-        if let Some(lc_opts) = node.as_opt::<ListContains>()
-            && lc_opts.sql_null_semantics
-            && node.children().len() == 2
-            && let Some(list_lit) = node.child(0).as_opt::<Literal>()
-            && list_lit
-                .as_list_opt()
+        // For SQL `InList` (`needle IN (v_1, ..., v_k)`) and `ListContains` (`list_contains(list, needle)`),
+        // `signature().is_strict()` is `false` in general because `NULL IN ()` is `false` on an empty list,
+        // AND `v IN (v, NULL)` is `true`. Whenever the literal list is non-empty and the needle references `$`,
+        // `$ == NULL` evaluates to `NULL` (`k >= 1`), which is strictly null-propagating on `$` and infallible.
+        let is_nonempty_literal_list = |e: &BoundExpression| {
+            e.as_opt::<Literal>()
+                .and_then(|lit| lit.as_list_opt())
                 .and_then(|l| l.elements())
                 .is_some_and(|elems| !elems.is_empty())
+        };
+        if node.as_opt::<InList>().is_some()
+            && node.children().len() == 2
+            && is_nonempty_literal_list(node.child(1))
+            && (!nullable_codes || Self::references_root(node.child(0)))
+        {
+            return Ok(());
+        }
+        if node.as_opt::<ListContains>().is_some()
+            && node.children().len() == 2
+            && is_nonempty_literal_list(node.child(0))
             && (!nullable_codes || Self::references_root(node.child(1)))
         {
             return Ok(());

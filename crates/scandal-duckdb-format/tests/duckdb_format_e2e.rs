@@ -12,14 +12,6 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
 use bytes::Bytes;
-use scandal::compile::Blueprint;
-use scandal::host::{HostIoDriver, LocalFileDriver, MemoryObjectDriver};
-use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
-use scandal::plan::{
-    AggRequest, AggregateFnVTableExt, ColMask, FieldId, FieldPath, IoCx, NumericalAggregateOpts,
-    Plan, bound,
-};
-use scandal::scan::{OrderMode, Progress, Scan};
 use scandal_duckdb_format::{
     DuckDbCatalog, DuckDbDatabase, DuckDbLazyTable, DuckDbOpenOptions, DuckDbSession,
     DuckDbStatValue, DuckDbStats,
@@ -37,6 +29,14 @@ use vortex_array::arrays::{
 };
 use vortex_array::validity::Validity;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
+use scandal::compile::Blueprint;
+use scandal::host::{HostIoDriver, LocalFileDriver, MemoryObjectDriver};
+use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
+use scandal::plan::{
+    AggRequest, AggregateFnVTableExt, ColMask, FieldId, FieldPath, IoCx, NumericalAggregateOpts,
+    Plan, bound,
+};
+use scandal::scan::{OrderMode, Progress, Scan};
 
 const DUCKDB_BIN: &str = "/opt/homebrew/bin/duckdb";
 
@@ -89,7 +89,7 @@ fn execute_scan_parallel<D: HostIoDriver>(
 
     std::thread::scope(|s| {
         let mut handles = Vec::with_capacity(num_workers);
-        for w_idx in 0..num_workers {
+        for _ in 0..num_workers {
             let scan_ref = &scan;
             let sched_ref = &scheduler;
             let drv_ref = &driver;
@@ -97,10 +97,8 @@ fn execute_scan_parallel<D: HostIoDriver>(
                 s.spawn(move || -> VortexResult<Vec<vortex_array::ArrayRef>> {
                     let mut worker = scan_ref.worker();
                     let mut local_batches = Vec::new();
-                    let mut now_ns = 1_000_000_u64 + (w_idx as u64) * 1_000;
                     loop {
-                        now_ns += 250;
-                        match worker.step(now_ns)? {
+                        match worker.step()? {
                             Progress::Batch(arr) => local_batches.push(arr),
                             Progress::Done => break,
                             Progress::Yield | Progress::Blocked(_) => {
@@ -777,10 +775,8 @@ fn duckdb_v152_zero_io_zone_pruning_projection_and_aggregate_folding() -> Vortex
         Scan::open_with_scheduler(plan_agg, bp_agg, Arc::clone(&sched), OrderMode::Unordered)
             .with_session(DuckDbSession::new());
     let mut agg_worker = scan_agg.worker();
-    let mut now_ns = 10_000_u64;
     loop {
-        now_ns += 100;
-        match agg_worker.step(now_ns)? {
+        match agg_worker.step()? {
             Progress::Done => break,
             Progress::Batch(_) | Progress::Yield | Progress::Blocked(_) => {
                 let _ = mem_drv.drive_sync(&sched, 32);
@@ -1456,10 +1452,8 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
     )
     .with_session(DuckDbSession::new());
     let mut cnt_worker = scan_cnt.worker();
-    let mut tick = 1_000_u64;
     loop {
-        tick += 100;
-        match cnt_worker.step(tick)? {
+        match cnt_worker.step()? {
             Progress::Done => break,
             Progress::Batch(_) | Progress::Yield | Progress::Blocked(_) => {
                 let _ = lazy_drv.drive_sync(&lazy_sched, 32);
@@ -1555,8 +1549,7 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
     .with_session(DuckDbSession::new());
     let mut tbl_w = scan_tbl_cnt.worker();
     loop {
-        tick += 100;
-        match tbl_w.step(tick)? {
+        match tbl_w.step()? {
             Progress::Done => break,
             Progress::Batch(_) | Progress::Yield | Progress::Blocked(_) => {
                 let _ = tbl_drv.drive_sync(&tbl_sched, 32);
@@ -1600,8 +1593,7 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
     .with_session(DuckDbSession::new());
     let mut tbl_mm_w = scan_tbl_mm.worker();
     loop {
-        tick += 100;
-        match tbl_mm_w.step(tick)? {
+        match tbl_mm_w.step()? {
             Progress::Done => break,
             Progress::Batch(_) | Progress::Yield | Progress::Blocked(_) => {
                 let _ = tbl_drv.drive_sync(&tbl_sched, 32);
@@ -1688,8 +1680,7 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
     .with_session(DuckDbSession::new());
     let mut sf_w = sf_scan.worker();
     loop {
-        tick += 100;
-        match sf_w.step(tick)? {
+        match sf_w.step()? {
             Progress::Done => break,
             Progress::Batch(_) | Progress::Yield | Progress::Blocked(_) => {
                 let _ = sf_drv.drive_sync(&sf_sched, 32);
@@ -1987,12 +1978,12 @@ fn duckdb_v152_sorted_probe_include_and_exclude_skips_90pct_row_groups_exact_par
 
 #[test]
 fn duckdb_v152_random_probe_row_ids_and_keys_with_pinned_s3fifo_cache_parity() -> VortexResult<()> {
+    use scandal_duckdb_format::DuckDbRandomProbeExt;
     use scandal::budget::S3FifoCache;
     use scandal::kernel::{CoalesceConfig, SortOrder};
     use scandal::probe::random::{
         KeySchema, PointProbeProgress, ProbeWave, RandomProbe, RowAddress,
     };
-    use scandal_duckdb_format::DuckDbRandomProbeExt;
 
     let dir = tempfile::tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
     let db_path = dir.path().join("random_probe.duckdb");
@@ -2293,10 +2284,8 @@ fn materialize_passthrough_range(
     let scan = Scan::open_with_scheduler(plan, bp, Arc::clone(sched), OrderMode::RowOrdered);
     let mut w = scan.worker();
     let mut all_rows = Vec::new();
-    let mut now = 1_000_u64;
     loop {
-        now += 1_000;
-        match w.step(now)? {
+        match w.step()? {
             Progress::Batch(arr) => all_rows.extend(decode_merge_test_rows(&arr, ctx)?),
             Progress::Yield => {}
             Progress::Blocked(_) => {
@@ -2394,9 +2383,9 @@ fn duckdb_v152_three_way_merge_passthrough_keepall_lww_combine_and_vortex_mixed_
 -> VortexResult<()> {
     use std::collections::BTreeMap;
 
+    use scandal_duckdb_format::DuckDbMergeExt;
     use scandal::kernel::{MergePolicy, SortOrder};
     use scandal::merge::{CombineMode, Merge, MergeProgress, RunZoneSpanDecoder};
-    use scandal_duckdb_format::DuckDbMergeExt;
     use scandal_vortex::{VortexPlanBuilder, VortexSemiJoinZones};
 
     let dir = tempfile::tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;

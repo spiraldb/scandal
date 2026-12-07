@@ -340,8 +340,8 @@ fn s7_mixed_format_vortex_parquet_iceberg_orc_single_scan() {
     let mut collected = Vec::new();
     let mut ctx = ExecutionCtx::new(session);
 
-    for step_idx in 0..128 {
-        match w.step((step_idx + 1) * 1_000).expect("step") {
+    for _ in 0..128 {
+        match w.step().expect("step") {
             Progress::Batch(arr) => {
                 let st = arr.execute::<StructArray>(&mut ctx).expect("struct");
                 let col = st.unmasked_field(0).clone();
@@ -484,8 +484,8 @@ fn s3_nullable_vortex_struct_validity_propagation() {
     let mut w = scan.worker();
     let mut ctx = ExecutionCtx::new(session);
     let mut batches = Vec::new();
-    for step_idx in 0..64 {
-        match w.step((step_idx + 1) * 1_000).expect("step") {
+    for _ in 0..64 {
+        match w.step().expect("step") {
             Progress::Batch(arr) => batches.push(arr),
             Progress::Done => break,
             Progress::Yield | Progress::Blocked(_) => {}

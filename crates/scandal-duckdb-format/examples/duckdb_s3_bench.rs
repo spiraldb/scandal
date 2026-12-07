@@ -14,16 +14,6 @@ use bytes::Bytes;
 use futures::future::BoxFuture;
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
-use scandal::compile::Blueprint;
-use scandal::host::{HostIoDriver, IoPumpMode, SharedIoPump};
-use scandal::io::{
-    ByteRead, IoLimits, IoScheduler, ObjectId, ObjectSpec, PhysicalRead, ReadResult,
-};
-use scandal::plan::{
-    AggRequest, AggregateFnVTableExt, ColMask, CompareOperator, FieldId, FieldPath, FloatOrder,
-    IoCx, NumericOperator, NumericalAggregateOpts, Plan, ScalarCompareMode, bound,
-};
-use scandal::scan::{OrderMode, Progress, Scan, ScanAggState};
 use scandal_duckdb_format::{
     DuckDbCatalog, DuckDbDatabase, DuckDbLazyTable, DuckDbOpenOptions, DuckDbSession,
 };
@@ -38,6 +28,16 @@ use vortex_array::dtype::DType;
 use vortex_array::scalar::{PValue, Scalar};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{SharedVortexResult, VortexResult, vortex_bail, vortex_ensure, vortex_err};
+use scandal::compile::Blueprint;
+use scandal::host::{HostIoDriver, IoPumpMode, SharedIoPump};
+use scandal::io::{
+    ByteRead, IoLimits, IoScheduler, ObjectId, ObjectSpec, PhysicalRead, ReadResult,
+};
+use scandal::plan::{
+    AggRequest, AggregateFnVTableExt, ColMask, CompareOperator, FieldId, FieldPath, FloatOrder,
+    IoCx, NumericOperator, NumericalAggregateOpts, Plan, ScalarCompareMode, bound,
+};
+use scandal::scan::{OrderMode, Progress, Scan, ScanAggState};
 use vortex_temporal::datetime::{Date, TimeUnit};
 
 const DUCKDB_BIN: &str = "/opt/homebrew/bin/duckdb";
@@ -344,7 +344,7 @@ where
     // Pre-split root `Plan::Concat` onto `Frontier` so all `workers` pop RowGroups concurrently!
     {
         let mut seed_worker = scan.worker();
-        let _ = seed_worker.step(1_000)?;
+        let _ = seed_worker.step()?;
     }
 
     let fold_fn = Arc::new(fold_batch);
@@ -357,11 +357,9 @@ where
             let mut acc = Acc::default();
             let mut ctx = DuckDbSession::new().create_execution_ctx();
             let mut worker = s.worker();
-            let t0 = Instant::now();
             poll_fn(|cx| {
                 loop {
-                    let now_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                    match worker.step(now_ns) {
+                    match worker.step() {
                         Ok(Progress::Batch(arr)) => {
                             if let Err(e) = fold_c(&mut acc, arr, &mut ctx) {
                                 s.cancel();

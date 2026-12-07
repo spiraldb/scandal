@@ -1704,8 +1704,6 @@ async fn execute_query_bench(
 }
 
 fn extract_scandal_plan_metrics(plan: &dyn ExecutionPlan) -> ScandalPlanMetrics {
-    let mut cpu_ns = 0u64;
-    let mut iow_ns = 0u64;
     let mut static_pruned = 0u64;
     let mut dyn_pruned = 0u64;
     let mut max_wake_us = 0u64;
@@ -1719,8 +1717,6 @@ fn extract_scandal_plan_metrics(plan: &dyn ExecutionPlan) -> ScandalPlanMetrics 
     visit_plan_metrics(
         plan,
         &mut found,
-        &mut cpu_ns,
-        &mut iow_ns,
         &mut static_pruned,
         &mut dyn_pruned,
         &mut sum_wake_us,
@@ -1735,11 +1731,10 @@ fn extract_scandal_plan_metrics(plan: &dyn ExecutionPlan) -> ScandalPlanMetrics 
         return ScandalPlanMetrics::default();
     }
 
-    let total_ns = (cpu_ns + iow_ns).max(1);
     ScandalPlanMetrics {
         present: true,
-        cpu_pct: (cpu_ns as f64) * 100.0 / (total_ns as f64),
-        io_wait_pct: (iow_ns as f64) * 100.0 / (total_ns as f64),
+        cpu_pct: 0.0,
+        io_wait_pct: 0.0,
         static_pruned,
         dyn_pruned,
         mean_wake_lag_us: sum_wake_us.checked_div(wake_nodes).unwrap_or(0),
@@ -1754,8 +1749,6 @@ fn extract_scandal_plan_metrics(plan: &dyn ExecutionPlan) -> ScandalPlanMetrics 
 fn visit_plan_metrics(
     plan: &dyn ExecutionPlan,
     found: &mut bool,
-    cpu_ns: &mut u64,
-    iow_ns: &mut u64,
     static_pruned: &mut u64,
     dyn_pruned: &mut u64,
     sum_wake_us: &mut u64,
@@ -1768,8 +1761,6 @@ fn visit_plan_metrics(
     if let Some(sc_exec) = (plan as &dyn std::any::Any).downcast_ref::<ScandalExec>() {
         *found = true;
         let tel = sc_exec.telemetry();
-        *cpu_ns += tel.scan.cpu_work_ns;
-        *iow_ns += tel.scan.io_blocked_ns;
         *static_pruned += tel.scan.zones_pruned_static;
         *dyn_pruned += tel.scan.zones_pruned_dynamic;
         let mean_us = tel.pump.mean_wake_lag_us();
@@ -1790,8 +1781,6 @@ fn visit_plan_metrics(
             let name = entry.value().name();
             let val = entry.value().as_usize() as u64;
             match name {
-                "cpu_work_ns" => *cpu_ns += val,
-                "io_blocked_ns" => *iow_ns += val,
                 "zones_pruned_static" => *static_pruned += val,
                 "zones_pruned_dynamic" => *dyn_pruned += val,
                 "io_pump_wake_lag_us" | "io_pump_mean_wake_lag_us" => {
@@ -1814,8 +1803,6 @@ fn visit_plan_metrics(
         visit_plan_metrics(
             child.as_ref(),
             found,
-            cpu_ns,
-            iow_ns,
             static_pruned,
             dyn_pruned,
             sum_wake_us,

@@ -1,4 +1,7 @@
-//! Relaxed segment-only memory budget and detached LRU segment cache (`R3`, `R4`, `S0`, `S9`).
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+//! Relaxed segment-only memory budget and detached LRU segment cache.
 
 pub mod s3_fifo;
 pub mod segment_budget;

@@ -3,7 +3,9 @@
 pub mod combinators;
 pub mod dict;
 pub mod indexed;
+pub mod query;
 pub mod traits;
+pub mod unnest;
 
 use std::sync::Arc;
 
@@ -13,6 +15,8 @@ pub use combinators::{
     CastLeaf, ConstantEvidenceSource, ConstantLeaf, FieldMapping, RemapFieldTable, RowIdLeaf,
 };
 pub use indexed::IndexedSplit;
+pub use query::ScanQuery;
+pub use unnest::{UnnestNullHandling, UnnestSpec};
 pub use traits::{
     Accumulator, AccumulatorRef, AggRequest, AggregateArgs, AggregateDTypes, AggregateEmptyOptions,
     AggregateFn, AggregateFnId, AggregateFnRef, AggregateFnSatisfaction, AggregateFnVTable,
@@ -22,7 +26,7 @@ pub use traits::{
     DynamicExpressionSource, Emit, EvalCx, EvidenceCost, EvidenceSource, ExecutionArgs, Expression,
     Field, FieldId, FieldMask, FieldMaskOps, FieldName, FieldPath, FieldPathSet, FieldTable,
     FloatOrder, IndexEvidence, IoCx, IoRequest, KeySlice, Lambda, LazyNode, LeafNode, NestedNode,
-    NumericOperator, NumericalAggregateOpts, ReadBuffers, RowSet, ScalarCompareMode,
+    NumericOperator, NumericalAggregateOpts, PlanSequence, ReadBuffers, RowSet, ScalarCompareMode,
     ScalarEmptyOptions, ScalarFnExecutionResult, ScalarFnExprExt, ScalarFnId, ScalarFnVTable,
     ScalarFnVTableExt, SeekGranularity, ShareId, SlotId, SortOrder, StrictComparison, ZoneBounds,
     ZoneMask, and, and_collect, between, bound, case_when, cast, checked_add, col, compare,
@@ -51,6 +55,8 @@ pub enum Plan {
         dtype: DType,
         children: Vec<Arc<Plan>>,
     },
+    /// Random-access sequence of child plans materialized synchronously on demand by workers.
+    Sequence(Arc<dyn PlanSequence>),
     Struct {
         row_count: u64,
         fields: Arc<dyn FieldTable>,
@@ -69,6 +75,14 @@ pub enum Plan {
         data: Arc<Plan>,
         deletes: Arc<dyn DeleteSource>,
     },
+    /// Built-in two-phase list assembly (`offsets` + `validity` wave -> `elements` wave -> `ListArray`).
+    List {
+        row_count: u64,
+        dtype: DType,
+        offsets: Arc<Plan>,
+        elements: Arc<Plan>,
+        validity: Option<Arc<Plan>>,
+    },
     Nested(Arc<dyn NestedNode>),
     Lazy(Arc<dyn LazyNode>),
     Leaf(Arc<dyn LeafNode>),
@@ -79,7 +93,10 @@ impl Plan {
     #[must_use]
     pub fn row_count(&self) -> u64 {
         match self {
-            Self::Concat { row_count, .. } | Self::Struct { row_count, .. } => *row_count,
+            Self::Concat { row_count, .. }
+            | Self::Struct { row_count, .. }
+            | Self::List { row_count, .. } => *row_count,
+            Self::Sequence(seq) => seq.row_count(),
             Self::Indexed { data, .. } | Self::Deleted { data, .. } => data.row_count(),
             Self::Dict { codes, .. } => codes.row_count(),
             Self::Nested(node) => node.row_count(),
@@ -92,7 +109,8 @@ impl Plan {
     #[must_use]
     pub fn dtype(&self) -> &DType {
         match self {
-            Self::Concat { dtype, .. } => dtype,
+            Self::Concat { dtype, .. } | Self::List { dtype, .. } => dtype,
+            Self::Sequence(seq) => seq.dtype(),
             Self::Struct { fields, .. } => fields.dtype(),
             Self::Indexed { data, .. } | Self::Deleted { data, .. } => data.dtype(),
             Self::Dict { values, .. } => values.dtype(),

@@ -19,14 +19,14 @@ use vortex_array::{ArrayRef, IntoArray};
 use vortex_buffer::BufferAllocatorRef;
 use vortex_error::VortexResult;
 
-use crate::plan::{ColMask, FieldId, ZoneBounds};
+use crate::plan::{ColMask, FieldId, FieldPath, ZoneBounds};
 
-use super::dict_pushdown::DictPushdownEligibility;
+use super::dict_pushdown::{DictPathPushdownEligibility, DictPushdownEligibility};
 
 /// Zone-level statistics for a single column.
 ///
 /// `min` and `max` must already exclude deprecated v1 stats (e.g. Parquet `is_min_max_deprecated()`).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZoneStats {
     pub min: Option<Scalar>,
     pub max: Option<Scalar>,
@@ -307,6 +307,8 @@ pub struct CompiledConjunct {
     pub filter_cols: ColMask,
     /// `Plan::Dict` values-pushdown eligibility (`nullable_codes = true` conservative check).
     pub dict_pushdown: DictPushdownEligibility,
+    /// Arbitrary-depth [`FieldPath`] `Plan::Dict` values-pushdown eligibility (`nullable_codes = true`).
+    pub dict_pushdown_path: DictPathPushdownEligibility,
     /// When `eval` references a single top-level column `col_id`, holds `(col_id, col_rooted_expr)`
     /// where `get_item(col_name, root())` has been rewritten to `root()` at `col_dtype`.
     pub single_col_expr: Option<(FieldId, BoundExpression)>,
@@ -314,13 +316,41 @@ pub struct CompiledConjunct {
     pub single_col_falsify: Option<BoundExpression>,
     /// Precompiled `satisfy` proof for `single_col_expr` (used on per-column `Plan::Indexed`, e.g. `VortexZoneSource`).
     pub single_col_satisfy: Option<BoundExpression>,
+    /// When `eval` references a single arbitrary-depth [`FieldPath`], holds `(path, path_rooted_expr)`
+    /// where the `GetItem` chain for `path` has been rewritten to `root()` at the target `DType`.
+    pub single_path_expr: Option<(FieldPath, BoundExpression)>,
+    /// Precompiled `falsify` proof for `single_path_expr` (used on nested & top-level `Plan::Indexed`).
+    pub single_path_falsify: Option<BoundExpression>,
+    /// Precompiled `satisfy` proof for `single_path_expr` (used on nested & top-level `Plan::Indexed`).
+    pub single_path_satisfy: Option<BoundExpression>,
+    /// `true` iff evaluating `single_path_expr` on a 1-row `NULL` leaf can yield `true`
+    /// (suppresses `single_path_falsify` when an enclosing `Plan::Struct` along `path` is nullable).
+    pub single_path_null_can_satisfy: bool,
+    /// `true` iff this conjunct is a purely-dynamic pushdown filter (e.g. Top-K or HashJoin
+    /// `DynamicExpression` / `DynamicComparison`) whose producer re-applies the predicate upstream,
+    /// allowing adaptive unselective backoff with periodic and `dyn_gen` re-probing.
+    pub advisory_dynamic: bool,
 }
 
 impl CompiledConjunct {
-    /// Returns `Plan::Dict` pushdown eligibility (`nullable_codes = true`).
+    /// Returns top-level `Plan::Dict` pushdown eligibility (`nullable_codes = true`).
     #[inline]
     #[must_use]
     pub const fn dict_pushdown(&self) -> DictPushdownEligibility {
         self.dict_pushdown
+    }
+
+    /// Returns arbitrary-depth [`FieldPath`] `Plan::Dict` pushdown eligibility (`nullable_codes = true`).
+    #[inline]
+    #[must_use]
+    pub const fn dict_pushdown_path(&self) -> &DictPathPushdownEligibility {
+        &self.dict_pushdown_path
+    }
+
+    /// Returns `true` iff this conjunct is eligible for advisory unselective dynamic backoff.
+    #[inline]
+    #[must_use]
+    pub const fn is_advisory_dynamic(&self) -> bool {
+        self.advisory_dynamic
     }
 }

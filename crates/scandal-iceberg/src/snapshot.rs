@@ -6,7 +6,7 @@ use futures::future::BoxFuture;
 use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_bail};
 
-use scandal::plan::{DeleteSource, IoCx, LazyNode, Plan};
+use scandal::plan::{DeleteSource, FieldMask, IoCx, LazyNode, Plan};
 
 /// Iceberg manifest content kind.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -67,7 +67,7 @@ impl LazyNode for IcebergSnapshotNode {
 
     fn expand(
         &self,
-        _masks: &[scandal::plan::FieldMask],
+        _masks: &[FieldMask],
         _io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<Arc<Plan>>> {
         Box::pin(async move {

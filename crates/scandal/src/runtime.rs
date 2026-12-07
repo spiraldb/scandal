@@ -1,4 +1,4 @@
-//! Process-wide shareable [`ScandalRuntime`] coordinating [`SegmentBudget`], [`IoScheduler`],
+//! Process-wide shareable [`ScanRuntime`] coordinating [`SegmentBudget`], [`IoScheduler`],
 //! [`S3FifoCache`], and multi-table [`RuntimeIoRouter`] / [`SharedIoPump`] across concurrent scans.
 
 use std::fmt;
@@ -43,7 +43,7 @@ pub const DEFAULT_RUNTIME_PAGE_CACHE_DATA_BYTES: usize = 16 * 1024 * 1024;
 /// Default `S3FifoCache` pinned metadata/dictionary tier capacity (`4 MiB`).
 pub const DEFAULT_RUNTIME_PAGE_CACHE_PINNED_BYTES: usize = 4 * 1024 * 1024;
 
-/// Default fixed block size (`256 KiB`) for [`ScandalRuntimeBuilder::with_block_cache`].
+/// Default fixed block size (`256 KiB`) for [`ScanRuntimeBuilder::with_block_cache`].
 pub const DEFAULT_RUNTIME_BLOCK_CACHE_BLOCK_BYTES: usize = 256 * 1024;
 
 /// Block-aligned [`S3FifoCache`] keyed by `(ObjectId, block_idx)` storing detached [`ByteBuffer`] blocks.
@@ -247,7 +247,7 @@ fn assemble_cached_blocks(
     effective_size: Option<u64>,
 ) -> SharedVortexResult<ReadResult> {
     if b_first * block_size <= req_range.start && blocks.len() == 1 {
-        let Some(ref blk) = blocks[0] else {
+        let Some(blk) = &blocks[0] else {
             return Err(Arc::new(vortex_err!(
                 "RuntimeIoRouter missing single cached block"
             )));
@@ -326,10 +326,11 @@ impl HostIoDriver for RuntimeIoRouter {
         };
         let drv_is_sync = drv.is_synchronous();
         if pr.placement == MemoryPlacement::Host
-            && let Some((ref cache, block_size)) = self.block_cache
+            && let Some((cache, block_size)) = &self.block_cache
             && let Some(meta) = self.lookup_meta(obj)
             && meta.cacheable
         {
+            let block_size = *block_size;
             let req_alignment = pr.read.alignment();
             let req_range_opt = match pr.read {
                 ByteRead::Range { offset, len, .. } => {
@@ -490,10 +491,11 @@ impl HostIoDriver for RuntimeIoRouter {
             });
         };
         if pr.placement == MemoryPlacement::Host
-            && let Some((ref cache, block_size)) = self.block_cache
+            && let Some((cache, block_size)) = &self.block_cache
             && let Some(meta) = self.lookup_meta(obj)
             && meta.cacheable
         {
+            let block_size = *block_size;
             let cache = Arc::clone(cache);
             return Box::pin(async move {
                 let req_alignment = pr.read.alignment();
@@ -694,7 +696,7 @@ impl HostIoDriver for RuntimeIoRouter {
     }
 }
 
-/// RAII activity guard keeping [`ScandalRuntime`]'s shared [`SharedIoPump`] active across
+/// RAII activity guard keeping [`ScanRuntime`]'s shared [`SharedIoPump`] active across
 /// concurrent metadata/footer inspections while sibling scan partitions start and finish.
 pub struct RuntimeIoGuard {
     _lease: PartitionLease,
@@ -706,8 +708,8 @@ impl fmt::Debug for RuntimeIoGuard {
     }
 }
 
-/// Builder for a process-wide [`ScandalRuntime`].
-pub struct ScandalRuntimeBuilder {
+/// Builder for a process-wide [`ScanRuntime`].
+pub struct ScanRuntimeBuilder {
     memory_budget_bytes: usize,
     custom_budget: Option<SegmentBudget>,
     accountant: Option<Arc<dyn HostMemoryAccountant>>,
@@ -717,15 +719,15 @@ pub struct ScandalRuntimeBuilder {
     block_cache_cfg: Option<BlockCacheConfig>,
 }
 
-impl Default for ScandalRuntimeBuilder {
+impl Default for ScanRuntimeBuilder {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl fmt::Debug for ScandalRuntimeBuilder {
+impl fmt::Debug for ScanRuntimeBuilder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ScandalRuntimeBuilder")
+        f.debug_struct("ScanRuntimeBuilder")
             .field("memory_budget_bytes", &self.memory_budget_bytes)
             .field("has_custom_budget", &self.custom_budget.is_some())
             .field("has_accountant", &self.accountant.is_some())
@@ -737,7 +739,7 @@ impl fmt::Debug for ScandalRuntimeBuilder {
     }
 }
 
-impl ScandalRuntimeBuilder {
+impl ScanRuntimeBuilder {
     /// Creates a new builder with default `256 MiB` segment budget, `IoLimits::default()`,
     /// `IoPumpMode::SharedRuntime`, and a `16 MiB + 4 MiB` `S3FifoCache`.
     #[must_use]
@@ -825,8 +827,8 @@ impl ScandalRuntimeBuilder {
         if capacity_bytes == 0 {
             self.block_cache_cfg = None;
         } else {
-            let pinned = match self.block_cache_cfg {
-                Some(ref existing) => existing.pinned_cap_bytes,
+            let pinned = match &self.block_cache_cfg {
+                Some(existing) => existing.pinned_cap_bytes,
                 None => 0,
             };
             self.block_cache_cfg = Some(BlockCacheConfig {
@@ -890,9 +892,9 @@ impl ScandalRuntimeBuilder {
         self
     }
 
-    /// Builds the shareable `Arc<ScandalRuntime>`.
+    /// Builds the shareable `Arc<ScanRuntime>`.
     #[must_use]
-    pub fn build(self) -> Arc<ScandalRuntime> {
+    pub fn build(self) -> Arc<ScanRuntime> {
         let mut budget = self
             .custom_budget
             .unwrap_or_else(|| SegmentBudget::new(self.memory_budget_bytes))
@@ -902,8 +904,8 @@ impl ScandalRuntimeBuilder {
         }
         let attached_accountant = budget.accountant().cloned();
 
-        let page_cache = self.page_cache.map(|pc| match attached_accountant {
-            Some(ref acc) => match Arc::try_unwrap(pc) {
+        let page_cache = self.page_cache.map(|pc| match &attached_accountant {
+            Some(acc) => match Arc::try_unwrap(pc) {
                 Ok(owned) => Arc::new(owned.with_accountant(Arc::clone(acc))),
                 Err(shared) => shared,
             },
@@ -916,7 +918,7 @@ impl ScandalRuntimeBuilder {
                 cfg.pinned_cap_bytes,
                 cfg.block_size_bytes,
             );
-            if let Some(ref acc) = attached_accountant {
+            if let Some(acc) = &attached_accountant {
                 cache = cache.with_accountant(Arc::clone(acc));
             }
             (Arc::new(cache), cfg.block_size_bytes)
@@ -928,13 +930,13 @@ impl ScandalRuntimeBuilder {
             if bc_weak.is_some() || pc_weak.is_some() {
                 budget.set_aux_evictor(Arc::new(move |target_bytes| {
                     let mut freed = 0usize;
-                    if let Some(ref w) = bc_weak
+                    if let Some(w) = &bc_weak
                         && let Some(bc) = w.upgrade()
                     {
                         freed = freed.saturating_add(bc.evict_bytes(target_bytes));
                     }
                     if freed < target_bytes
-                        && let Some(ref w) = pc_weak
+                        && let Some(w) = &pc_weak
                         && let Some(pc) = w.upgrade()
                     {
                         freed = freed.saturating_add(pc.evict_bytes(target_bytes - freed));
@@ -971,7 +973,7 @@ impl ScandalRuntimeBuilder {
             None => (None, None),
         };
 
-        Arc::new(ScandalRuntime {
+        Arc::new(ScanRuntime {
             budget: budget_arc,
             scheduler,
             page_cache,
@@ -988,7 +990,7 @@ impl ScandalRuntimeBuilder {
 
 /// Process-wide shareable `scandal` runtime coordinating a single [`SegmentBudget`], [`IoScheduler`],
 /// optional [`S3FifoCache`] page & block caches, and [`SharedIoPump`] across multiple concurrent `Scan`s.
-pub struct ScandalRuntime {
+pub struct ScanRuntime {
     budget: Arc<SegmentBudget>,
     scheduler: Arc<IoScheduler>,
     page_cache: Option<Arc<S3FifoCache<ReadTarget, BufferHandle>>>,
@@ -1001,15 +1003,15 @@ pub struct ScandalRuntime {
     io_limits: IoLimits,
 }
 
-impl Drop for ScandalRuntime {
+impl Drop for ScanRuntime {
     fn drop(&mut self) {
         let _ = self.clear_caches();
     }
 }
 
-impl fmt::Debug for ScandalRuntime {
+impl fmt::Debug for ScanRuntime {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ScandalRuntime")
+        f.debug_struct("ScanRuntime")
             .field("budget", &self.budget)
             .field("scheduler", &self.scheduler)
             .field("has_page_cache", &self.page_cache.is_some())
@@ -1021,8 +1023,8 @@ impl fmt::Debug for ScandalRuntime {
     }
 }
 
-impl ScandalRuntime {
-    /// Creates a `ScandalRuntime` with `memory_budget_bytes` and default I/O and cache settings.
+impl ScanRuntime {
+    /// Creates a `ScanRuntime` with `memory_budget_bytes` and default I/O and cache settings.
     #[must_use]
     pub fn new(memory_budget_bytes: usize) -> Arc<Self> {
         Self::builder()
@@ -1030,11 +1032,11 @@ impl ScandalRuntime {
             .build()
     }
 
-    /// Returns a [`ScandalRuntimeBuilder`] for configuring memory budget, accountant, I/O limits,
+    /// Returns a [`ScanRuntimeBuilder`] for configuring memory budget, accountant, I/O limits,
     /// `S3FifoCache`, and `IoPumpMode`.
     #[must_use]
-    pub fn builder() -> ScandalRuntimeBuilder {
-        ScandalRuntimeBuilder::new()
+    pub fn builder() -> ScanRuntimeBuilder {
+        ScanRuntimeBuilder::new()
     }
 
     /// Shared [`SegmentBudget`] governing all in-flight and cached segments on this runtime.
@@ -1211,10 +1213,10 @@ impl ScandalRuntime {
     /// returning total bytes reclaimed across all caches.
     pub fn clear_caches(&self) -> usize {
         let mut reclaimed = 0usize;
-        if let Some(ref bc) = self.block_cache {
+        if let Some(bc) = &self.block_cache {
             reclaimed = reclaimed.saturating_add(bc.clear_reclaimed());
         }
-        if let Some(ref pc) = self.page_cache {
+        if let Some(pc) = &self.page_cache {
             reclaimed = reclaimed.saturating_add(pc.clear_reclaimed());
         }
         reclaimed.saturating_add(self.budget.clear_cache())

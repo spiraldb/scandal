@@ -10,6 +10,24 @@
 //! 4. `Like` (`PROMO%`, `%BRASS`, `\u{10FFFF}%`) `Plan::Dict` value-pushdown + UTF-8 prefix-range
 //!    pruning and multi-column arithmetic `price * (1 - discount) > 1000` late-materialization.
 
+#![allow(
+    clippy::absolute_paths,
+    clippy::cast_possible_truncation,
+    clippy::clone_on_ref_ptr,
+    clippy::cognitive_complexity,
+    clippy::expect_used,
+    clippy::many_single_char_names,
+    clippy::new_ret_no_self,
+    clippy::nonminimal_bool,
+    clippy::panic,
+    clippy::redundant_clone,
+    clippy::ref_patterns,
+    clippy::tests_outside_test_module,
+    clippy::type_complexity,
+    clippy::unwrap_used,
+    clippy::use_debug
+)]
+
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -257,9 +275,12 @@ impl FieldTable for VecFieldTable {
         &self.dtype
     }
 
-    fn fields(&self, masks: &[scandal::plan::FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+    fn fields(
+        &self,
+        masks: &[scandal::plan::FieldMask],
+    ) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         let mut out = Vec::new();
-        for idx in scandal::plan::FieldMaskOps::resolve_struct_indices(&self.dtype, masks) {
+        for idx in FieldMaskOps::resolve_struct_indices(&self.dtype, masks) {
             if idx < self.cols.len() {
                 out.push((idx, Arc::clone(&self.cols[idx])));
             }
@@ -328,12 +349,10 @@ fn drive_scan_with_mem_io(scan: &Scan, nworkers: usize) -> VortexResult<(Vec<Arr
     let mut workers: Vec<_> = (0..nworkers).map(|_| scan.worker()).collect();
     let mut batches = Vec::new();
     let mut reads_buf: Vec<PhysicalRead> = Vec::new();
-    let mut now_ns = 1_000_u64;
     for _ in 0..512 {
         let mut all_done = true;
         for w in &mut workers {
-            now_ns += 100;
-            match w.step(now_ns)? {
+            match w.step()? {
                 Progress::Batch(arr) => {
                     all_done = false;
                     if !arr.is_empty() {
@@ -497,10 +516,8 @@ fn hive_partition_constant_zone_prunes_dead_partition_and_satisfies_filter_zero_
     ));
     let scan_cnt = Scan::open_with_scheduler(root_plan, bp_cnt, scheduler, OrderMode::Unordered);
     let mut w = scan_cnt.worker();
-    let mut now_ns = 1_000_u64;
     for _ in 0..64 {
-        now_ns += 50;
-        if matches!(w.step(now_ns)?, Progress::Done) {
+        if matches!(w.step()?, Progress::Done) {
             break;
         }
     }
