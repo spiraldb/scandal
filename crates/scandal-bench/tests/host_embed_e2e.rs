@@ -7,7 +7,16 @@
 //!    `RecordBatch`es through both async `RecordBatchStream` (over `ObjectStoreDriver`) and sync
 //!    `SyncPullScanner` (over `MemoryObjectDriver`).
 
+#![allow(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    clippy::unwrap_used
+)]
+
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use parking_lot::RwLock;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float64Type, Int64Type};
@@ -45,14 +54,107 @@ use vortex_session::VortexSession;
 use scandal::budget::SegmentBudget;
 use scandal::compile::Blueprint;
 use scandal::host::{
-    DynamicFilter, HostIoDriver, IoPumpMode, LocalFileDriver, MemoryObjectDriver,
-    ObjectStoreDriver, PartitionStream, RecordBatchStream, SharedIoPump, SyncPullScanner,
+    HostIoDriver, IoPumpMode, LocalFileDriver, MemoryObjectDriver, ObjectStoreDriver,
+    PartitionStream, RecordBatchStream, SharedIoPump, SyncPullScanner,
 };
 use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
-use scandal::plan::{ColMask, FieldId, Plan, and, col, gt_eq, lit, lt};
+use scandal::plan::{
+    BoundExpression, ColMask, DynamicExpression, DynamicExpressionOptions, DynamicExpressionSource,
+    Expression, FieldId, Plan, ScalarFnExprExt, and, col, eq, get_item, gt_eq, lit, lt, lt_eq, or,
+    root,
+};
 use scandal::scan::{OrderMode, Scan};
 use scandal_parquet::ParquetPlanBuilder;
-use scandal_vortex::{VortexPlanBuilder};
+use scandal_vortex::VortexPlanBuilder;
+
+fn open_vortex_plan_sync(
+    session: &VortexSession,
+    scheduler: &Arc<IoScheduler>,
+    driver: &MemoryObjectDriver,
+    obj_id: scandal::io::ObjectId,
+    file_len: u64,
+) -> VortexResult<Arc<Plan>> {
+    let scope = scheduler.scope();
+    let mut io_session = scheduler.session(&scope);
+    let mut io_cx = scandal::plan::IoCx::new(scheduler, &mut io_session, Some(&scope));
+    let builder = VortexPlanBuilder::new(session.clone(), obj_id)
+        .with_target_morsel_rows(Some(256))
+        .with_initial_read_size(16_384);
+    let mut fut = Box::pin(builder.open_sans_io(Some(file_len), &mut io_cx));
+    let waker = std::task::Waker::noop();
+    let mut cx = std::task::Context::from_waker(waker);
+    loop {
+        match fut.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(res) => return res.map(|(_, plan)| plan),
+            std::task::Poll::Pending => {
+                let _ = driver.drive_sync(scheduler, 64);
+            }
+        }
+    }
+}
+
+fn build_vortex_zoned_plan(
+    session: &VortexSession,
+    obj_id: scandal::io::ObjectId,
+    footer: &vortex_file::Footer,
+) -> VortexResult<Arc<Plan>> {
+    VortexPlanBuilder::new(session.clone(), obj_id)
+        .with_target_morsel_rows(Some(256))
+        .build_footer(footer)
+}
+
+#[derive(Debug)]
+struct TestDynamicExprSource {
+    generation: AtomicU64,
+    expr: RwLock<Expression>,
+}
+
+impl std::fmt::Display for TestDynamicExprSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "test_dynamic_expr")
+    }
+}
+
+impl DynamicExpressionSource for TestDynamicExprSource {
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    fn current(&self, scope: &DType) -> VortexResult<BoundExpression> {
+        self.expr.read().clone().bind(scope)
+    }
+}
+
+impl TestDynamicExprSource {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            generation: AtomicU64::new(0),
+            expr: RwLock::new(lit(true)),
+        })
+    }
+
+    fn publish_expr(&self, expr: Expression) -> u64 {
+        *self.expr.write() = expr;
+        self.generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    fn publish_bounds(&self, lo: i64, hi: i64) -> u64 {
+        self.publish_expr(and(
+            gt_eq(get_item("0", root()), lit(lo)),
+            lt_eq(get_item("0", root()), lit(hi)),
+        ))
+    }
+
+    fn bound_expr(
+        self: &Arc<Self>,
+        inputs: impl IntoIterator<Item = BoundExpression>,
+    ) -> VortexResult<BoundExpression> {
+        DynamicExpression.try_new_bound_expr(
+            DynamicExpressionOptions::new(Arc::clone(self) as Arc<dyn DynamicExpressionSource>),
+            inputs,
+        )
+    }
+}
 
 fn make_vortex_session() -> VortexSession {
     let session = VortexSession::empty()
@@ -180,7 +282,8 @@ fn open_parquet_plan_sync(
     let scope = scheduler.scope();
     let mut io_session = scheduler.session(&scope);
     let mut io_cx = scandal::plan::IoCx::new(scheduler, &mut io_session, Some(&scope));
-    let builder = ParquetPlanBuilder::new(session.clone(), obj_id);
+    let builder =
+        ParquetPlanBuilder::new(session.clone(), obj_id).with_dynamic_zone_cols(vec![FieldId(0)]);
     let all_cols = ColMask::all();
     let mut fut = Box::pin(builder.open_pruned(file_len, &all_cols, &[], &mut io_cx));
     let waker = std::task::Waker::noop();
@@ -259,13 +362,8 @@ fn mid_scan_dynamic_filter_prunes_vortex_and_parquet_zones_with_zero_extra_leaf_
             });
             let drv = Arc::new(MemoryObjectDriver::new());
             drv.insert(obj, vx_bytes.clone());
-            let plan = VortexDynamicZones::build_zoned_plan(
-                &vx_footer,
-                &vx_bytes,
-                obj,
-                &session,
-                &[FieldId(0)],
-            )?;
+            let plan = open_vortex_plan_sync(&session, &sched, &drv, obj, vx_bytes.len() as u64)?;
+            let open_gets = drv.object_gets(obj);
             let scan = Arc::new(Scan::open_with_scheduler(
                 plan,
                 Arc::clone(&bp),
@@ -274,7 +372,7 @@ fn mid_scan_dynamic_filter_prunes_vortex_and_parquet_zones_with_zero_extra_leaf_
             ));
             let mut scanner = SyncPullScanner::new(scan, 1, Arc::clone(&drv) as _);
             while scanner.next_batch()?.is_some() {}
-            drv.object_gets(obj)
+            drv.object_gets(obj) - open_gets
         };
         let full_pq_gets = {
             let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
@@ -309,16 +407,26 @@ fn mid_scan_dynamic_filter_prunes_vortex_and_parquet_zones_with_zero_extra_leaf_
         });
         let vx_drv = Arc::new(MemoryObjectDriver::new());
         vx_drv.insert(vx_obj, vx_bytes.clone());
-        let vx_plan = VortexDynamicZones::build_zoned_plan(
-            &vx_footer,
-            &vx_bytes,
-            vx_obj,
+        let vx_plan = open_vortex_plan_sync(
             &session,
-            &[FieldId(0)],
+            &vx_sched,
+            &vx_drv,
+            vx_obj,
+            vx_bytes.len() as u64,
         )?;
+        let vx_open_gets = vx_drv.object_gets(vx_obj);
+        let vx_dyn = TestDynamicExprSource::new();
+        let vx_bp = Arc::new(
+            Blueprint::compile(
+                vx_footer.layout().dtype(),
+                Some(vx_dyn.bound_expr([col("id").bind(vx_footer.layout().dtype())?])?),
+                ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
+            )?
+            .with_skip_unselective_dynamic(false),
+        );
         let vx_scan = Arc::new(Scan::open_with_scheduler(
             vx_plan,
-            Arc::clone(&bp),
+            vx_bp,
             vx_sched,
             OrderMode::RowOrdered,
         ));
@@ -331,14 +439,12 @@ fn mid_scan_dynamic_filter_prunes_vortex_and_parquet_zones_with_zero_extra_leaf_
             .await
             .ok_or_else(|| vortex_error::vortex_err!("missing first vx batch"))??;
         assert_eq!(first_vx.num_rows(), ZONE_ROWS);
-        let vx_gets_after_b0 = vx_drv.object_gets(vx_obj);
+        let vx_gets_after_b0 = vx_drv.object_gets(vx_obj) - vx_open_gets;
 
-        // HashJoin build finishes mid-scan: publish `[300, 450]` on `FieldId(0)`!
+        // HashJoin build finishes mid-scan: publish `[300, 450]` on `id`!
         // - Zone 1 (`256..512`) overlaps `[300, 450]` -> survives zone prune, tightened at chunk level to `151` rows!
         // - Zones `2..10` (`512..2560` = `8` of `9` remaining zones = `88.9% >= 80%`) -> pruned in 0 leaf I/O!
-        let dyn_gen = vx_stream
-            .dynamic_filter()
-            .publish_bounds(FieldId(0), 300_i64, 450_i64);
+        let dyn_gen = vx_dyn.publish_bounds(300_i64, 450_i64);
         assert_eq!(dyn_gen, 1);
 
         let mut vx_batches = vec![first_vx];
@@ -346,7 +452,7 @@ fn mid_scan_dynamic_filter_prunes_vortex_and_parquet_zones_with_zero_extra_leaf_
             vx_batches.push(rb?);
         }
         let vx_tel = vx_stream.telemetry();
-        let vx_dyn_gets = vx_drv.object_gets(vx_obj);
+        let vx_dyn_gets = vx_drv.object_gets(vx_obj) - vx_open_gets;
         let vx_extra_gets_after_b0 = vx_dyn_gets - vx_gets_after_b0;
 
         eprintln!(
@@ -386,9 +492,18 @@ fn mid_scan_dynamic_filter_prunes_vortex_and_parquet_zones_with_zero_extra_leaf_
             open_parquet_plan_sync(&session, &pq_sched, &pq_drv, pq_obj, pq_bytes.len() as u64)?;
         let pq_open_gets = pq_drv.object_gets(pq_obj);
 
+        let pq_dyn = TestDynamicExprSource::new();
+        let pq_bp = Arc::new(
+            Blueprint::compile(
+                vx_footer.layout().dtype(),
+                Some(pq_dyn.bound_expr([col("id").bind(vx_footer.layout().dtype())?])?),
+                ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
+            )?
+            .with_skip_unselective_dynamic(false),
+        );
         let pq_scan = Arc::new(Scan::open_with_scheduler(
             pq_plan,
-            Arc::clone(&bp),
+            pq_bp,
             pq_sched,
             OrderMode::RowOrdered,
         ));
@@ -401,12 +516,22 @@ fn mid_scan_dynamic_filter_prunes_vortex_and_parquet_zones_with_zero_extra_leaf_
         assert_eq!(first_pq.num_rows(), ZONE_ROWS);
         let pq_gets_after_b0 = pq_drv.object_gets(pq_obj) - pq_open_gets;
 
-        // Publish exact HashJoin `InSet` `[310, 320, 440]` mid-scan!
-        // Derives `[310, 440]` bounds -> prunes RowGroups `2..10` (`8/9 = 88.9% >= 80%`) in 0 leaf I/O,
+        // Publish exact HashJoin predicate (`[310, 440]` + exact keys `310, 320, 440`) mid-scan!
+        // Prunes RowGroups `2..10` (`8/9 = 88.9% >= 80%`) in 0 leaf I/O,
         // AND tightens RowGroup 1 (`256..512`) to the exact `3` matching keys!
-        let pq_gen = pq_scanner
-            .dynamic_filter()
-            .publish_in_set(FieldId(0), [310_i64, 320, 440]);
+        let pq_gen = pq_dyn.publish_expr(and(
+            and(
+                gt_eq(get_item("0", root()), lit(310_i64)),
+                lt_eq(get_item("0", root()), lit(440_i64)),
+            ),
+            or(
+                eq(get_item("0", root()), lit(310_i64)),
+                or(
+                    eq(get_item("0", root()), lit(320_i64)),
+                    eq(get_item("0", root()), lit(440_i64)),
+                ),
+            ),
+        ));
         assert_eq!(pq_gen, 1);
 
         let mut pq_batches = vec![first_pq];
@@ -632,13 +757,7 @@ fn heterogeneous_vortex_plus_parquet_concat_streams_identical_arrow_batches() ->
         obj_driver.register_path(async_vx_id, vx_path);
         obj_driver.register_path(async_pq_id, pq_path);
 
-        let async_vx_plan = VortexDynamicZones::build_zoned_plan(
-            &vx_footer,
-            &vx_bytes,
-            async_vx_id,
-            &session,
-            &[FieldId(0)],
-        )?;
+        let async_vx_plan = build_vortex_zoned_plan(&session, async_vx_id, &vx_footer)?;
         let async_pq_plan = {
             let scope = async_sched.scope();
             let mut io_sess = async_sched.session(&scope);
@@ -721,13 +840,7 @@ fn heterogeneous_vortex_plus_parquet_concat_streams_identical_arrow_batches() ->
         mem_driver.insert(sync_vx_id, vx_bytes.clone());
         mem_driver.insert(sync_pq_id, pq_bytes.clone());
 
-        let sync_vx_plan = VortexDynamicZones::build_zoned_plan(
-            &vx_footer,
-            &vx_bytes,
-            sync_vx_id,
-            &session,
-            &[FieldId(0)],
-        )?;
+        let sync_vx_plan = build_vortex_zoned_plan(&session, sync_vx_id, &vx_footer)?;
         let sync_pq_plan = open_parquet_plan_sync(
             &session,
             &sync_sched,
@@ -802,58 +915,28 @@ fn heterogeneous_vortex_plus_parquet_concat_streams_identical_arrow_batches() ->
             assert_eq!(tag, &format!("{expected_prefix}-{expected_id:04}"));
         }
 
-        // Also verify `DynamicFilter::publish_bloom` & `publish_empty` monotonicity directly.
-        let df = DynamicFilter::new();
+        // Verify `TestDynamicExprSource` generation monotonicity directly.
+        let df = TestDynamicExprSource::new();
         assert_eq!(df.generation(), 0);
-        assert_eq!(df.publish_bloom(FieldId(0), 1024, [10_i64, 20, 30]), 1);
-        assert_eq!(df.publish_empty(FieldId(0)), 2);
-        assert!(df.snapshot().is_always_false());
+        assert_eq!(df.publish_bounds(10_i64, 30_i64), 1);
+        assert_eq!(df.publish_expr(lit(false)), 2);
 
         Ok(())
     })
 }
 
 #[test]
-fn dynamic_filter_constant_zone_hash_eq_nan_monotonic_bloom_and_single_leaf() -> VortexResult<()> {
+fn dynamic_filter_constant_zone_and_single_leaf() -> VortexResult<()> {
     let session = make_vortex_session();
 
-    // 1. `Hash`/`Eq` law across `I64`, `U64`, and `F64`-normalized `EvidenceSource::eval_aggregate` bounds:
-    let pairs = [
-        (
-            scandal::host::DynamicValue::I64(310),
-            scandal::host::DynamicValue::F64(310.0),
-        ),
-        (
-            scandal::host::DynamicValue::U64(310),
-            scandal::host::DynamicValue::F64(310.0),
-        ),
-        (
-            scandal::host::DynamicValue::I64(-42),
-            scandal::host::DynamicValue::F64(-42.0),
-        ),
-        (
-            scandal::host::DynamicValue::I64(0),
-            scandal::host::DynamicValue::F64(-0.0),
-        ),
-    ];
-    for (a, b) in &pairs {
-        assert_eq!(a, b);
-        assert_eq!(
-            a.hash64(),
-            b.hash64(),
-            "Equal DynamicValues must produce identical hashes: {a:?} vs {b:?}"
-        );
-    }
-
-    // 2. End-to-end constant-RowGroup Parquet file (`all 256 rows == 310_i64`) with `InSet` & monotonic `Bloom`:
-    //    `ParquetZoneSource::eval_aggregate` returns `Scalar::from(310.0_f64)`; `falsifies_zone` MUST NOT
-    //    falsely prune the matching constant RowGroup!
+    // 1. End-to-end constant-RowGroup Parquet file (`all 256 rows == 310_i64`) with `DynamicExpression`:
+    //    must NEVER falsely prune the matching constant RowGroup!
     let const_ids = vec![310_i64; 256];
     let const_scores = vec![1.0_f64; 256];
     let const_tags = vec!["hit".to_owned(); 256];
     let const_pq = write_zoned_parquet_file(&const_ids, &const_scores, &const_tags, 256)?;
 
-    for use_bloom in [false, true] {
+    {
         let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
         let obj = sched.register(ObjectSpec {
             len: Some(const_pq.len() as u64),
@@ -864,36 +947,32 @@ fn dynamic_filter_constant_zone_hash_eq_nan_monotonic_bloom_and_single_leaf() ->
         let drv = Arc::new(MemoryObjectDriver::new());
         drv.insert(obj, const_pq.clone());
         let plan = open_parquet_plan_sync(&session, &sched, &drv, obj, const_pq.len() as u64)?;
-        let bp = Arc::new(Blueprint::compile(
-            plan.dtype(),
-            None,
-            ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
-        )?);
-        let df = Arc::new(DynamicFilter::new());
-        // Verify `f64::NAN` bounds are safely ignored without poisoning `min`/`max`:
-        assert_eq!(df.publish_bounds(FieldId(0), f64::NAN, f64::NAN), 0);
-        if use_bloom {
-            // Two sequential `publish_bloom` calls must intersect monotonically (`blooms.len() == 2`)!
-            df.publish_bloom(FieldId(0), 2048, [100_i64, 310]);
-            df.publish_bloom(FieldId(0), 2048, [310_i64, 999]);
-            df.publish_bloom(FieldId(2), 2048, ["hit", "other"]);
-            assert_eq!(df.snapshot().columns()[0].1.blooms.len(), 2);
-            // Constant zone `100.0` was in Bloom #1, NOT in Bloom #2 -> MUST be falsified!
-            let s100 = vortex_array::scalar::Scalar::from(100.0_f64);
-            assert!(
-                df.snapshot().columns()[0]
-                    .1
-                    .falsifies_zone(Some(&s100), Some(&s100))
-            );
-        } else {
-            df.publish_in_set(FieldId(0), [310_i64, 500]);
-            df.publish_in_set(FieldId(2), ["hit"]);
-        }
-
-        let scan = Arc::new(
-            Scan::open_with_scheduler(plan, bp, sched, OrderMode::RowOrdered)
-                .with_runtime_filter(df),
+        let df = TestDynamicExprSource::new();
+        df.publish_expr(and(
+            or(
+                eq(get_item("0", root()), lit(310_i64)),
+                eq(get_item("0", root()), lit(500_i64)),
+            ),
+            eq(get_item("1", root()), lit("hit")),
+        ));
+        let bp = Arc::new(
+            Blueprint::compile(
+                plan.dtype(),
+                Some(df.bound_expr([
+                    col("id").bind(plan.dtype())?,
+                    col("tag").bind(plan.dtype())?,
+                ])?),
+                ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
+            )?
+            .with_skip_unselective_dynamic(false),
         );
+
+        let scan = Arc::new(Scan::open_with_scheduler(
+            plan,
+            bp,
+            sched,
+            OrderMode::RowOrdered,
+        ));
         let mut scanner = SyncPullScanner::new(scan, 1, drv as _);
         let mut total = 0;
         while let Some(rb) = scanner.next_batch()? {
@@ -901,12 +980,12 @@ fn dynamic_filter_constant_zone_hash_eq_nan_monotonic_bloom_and_single_leaf() ->
         }
         assert_eq!(
             total, 256,
-            "Constant RowGroup with key=310 must NEVER be falsely pruned (use_bloom={use_bloom})"
+            "Constant RowGroup with key=310 must NEVER be falsely pruned"
         );
         assert_eq!(scanner.telemetry().zones_pruned_dynamic, 0);
     }
 
-    // 3. Single-column `Plan::Leaf` dynamic filtering on `FieldId(0)`:
+    // 2. Single-column `Plan::Leaf` dynamic filtering on `root()`:
     #[derive(Debug)]
     struct MemPrimLeaf(vortex_array::ArrayRef);
     impl scandal::plan::LeafNode for MemPrimLeaf {
@@ -937,12 +1016,16 @@ fn dynamic_filter_constant_zone_hash_eq_nan_monotonic_bloom_and_single_leaf() ->
     let leaf_plan = Arc::new(Plan::Leaf(Arc::new(MemPrimLeaf(
         PrimitiveArray::from_iter([10_i64, 25, 40, 55, 70]).into_array(),
     ))));
-    let leaf_bp = Arc::new(Blueprint::project_all(leaf_plan.dtype(), None));
-    let leaf_df = Arc::new(DynamicFilter::new());
-    leaf_df.publish_bounds(FieldId(0), 20_i64, 55_i64);
-    let leaf_scan = Arc::new(
-        Scan::open(leaf_plan, leaf_bp, OrderMode::RowOrdered).with_runtime_filter(leaf_df),
+    let leaf_df = TestDynamicExprSource::new();
+    leaf_df.publish_bounds(20_i64, 55_i64);
+    let leaf_bp = Arc::new(
+        Blueprint::project_all(
+            leaf_plan.dtype(),
+            Some(leaf_df.bound_expr([root().bind(leaf_plan.dtype())?])?),
+        )
+        .with_skip_unselective_dynamic(false),
     );
+    let leaf_scan = Arc::new(Scan::open(leaf_plan, leaf_bp, OrderMode::RowOrdered));
     let mut leaf_scanner = SyncPullScanner::new(leaf_scan, 1, Arc::new(MemoryObjectDriver::new()));
     let rb = leaf_scanner
         .next_batch()?
@@ -1009,19 +1092,18 @@ fn multi_partition_shared_io_pump_modes_and_sibling_early_drop_isolation() -> Vo
             let obj_driver = Arc::new(ObjectStoreDriver::new(store, None));
             obj_driver.register_path(vx_obj, vx_path.clone());
 
-            let zoned_vx = VortexDynamicZones::build_zoned_plan(
-                &vx_footer,
-                &vx_bytes,
-                vx_obj,
-                &session,
-                &[FieldId(0)],
-            )?;
+            let zoned_vx = build_vortex_zoned_plan(&session, vx_obj, &vx_footer)?;
+            let dyn_src = TestDynamicExprSource::new();
+            dyn_src.publish_bounds(0_i64, 4_095_i64);
 
-            let bp = Arc::new(Blueprint::compile(
-                vx_footer.layout().dtype(),
-                None,
-                ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
-            )?);
+            let bp = Arc::new(
+                Blueprint::compile(
+                    vx_footer.layout().dtype(),
+                    Some(dyn_src.bound_expr([col("id").bind(vx_footer.layout().dtype())?])?),
+                    ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
+                )?
+                .with_skip_unselective_dynamic(false),
+            );
             let scan = Arc::new(Scan::open_with_scheduler(
                 zoned_vx,
                 bp,
@@ -1030,21 +1112,11 @@ fn multi_partition_shared_io_pump_modes_and_sibling_early_drop_isolation() -> Vo
             ));
             let pump = SharedIoPump::new(Arc::clone(&sched), obj_driver as _, mode);
 
-            let hook_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let hook_calls_c = Arc::clone(&hook_calls);
-            let sync_hook: scandal::host::DynamicFilterSyncHook = Arc::new(move |df| {
-                if hook_calls_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
-                    // Publish bounds `[0 .. 4095]` (first 16 of 32 zones = 4,096 rows) via hook!
-                    df.publish_bounds(FieldId(0), 0_i64, 4_095_i64);
-                }
-            });
-
             // Spawn 8 concurrent `PartitionStream`s sharing ONE `Scan` + ONE `SharedIoPump`!
             // Partition 0 drops after 1 batch to prove sibling early-drop isolation!
             let mut handles = Vec::with_capacity(8);
             for p_idx in 0..8usize {
-                let mut stream = PartitionStream::new(Arc::clone(&scan), Arc::clone(&pump))
-                    .with_on_poll_hook(Arc::clone(&sync_hook));
+                let mut stream = PartitionStream::new(Arc::clone(&scan), Arc::clone(&pump));
                 handles.push(tokio::spawn(async move {
                     let mut batches = Vec::new();
                     while let Some(res) = stream.next().await {
@@ -1095,10 +1167,6 @@ fn multi_partition_shared_io_pump_modes_and_sibling_early_drop_isolation() -> Vo
             vortex_ensure!(
                 pm.physical_gets > 0 && pm.bytes_read > 0 && pm.max_in_flight_reads >= 1 && pm.pump_wakes >= 1,
                 "Expected populated IoPumpMetrics ({mode:?}), got {pm:?}"
-            );
-            vortex_ensure!(
-                hook_calls.load(std::sync::atomic::Ordering::Acquire) >= 8,
-                "Expected on_poll_hook invoked across partitions"
             );
             Ok::<(), vortex_error::VortexError>(())
         })?;
@@ -1183,20 +1251,8 @@ fn multi_partition_shared_io_pump_modes_and_sibling_early_drop_isolation() -> Vo
             let obj_driver = Arc::new(ObjectStoreDriver::new(store, None));
             obj_driver.register_path(vx_obj, vx_path);
 
-            let vx_plan1 = VortexDynamicZones::build_zoned_plan(
-                &vx_footer,
-                &vx_bytes,
-                vx_obj,
-                &session,
-                &[FieldId(0)],
-            )?;
-            let vx_plan2 = VortexDynamicZones::build_zoned_plan(
-                &vx_footer,
-                &vx_bytes,
-                vx_obj,
-                &session,
-                &[FieldId(0)],
-            )?;
+            let vx_plan1 = build_vortex_zoned_plan(&session, vx_obj, &vx_footer)?;
+            let vx_plan2 = build_vortex_zoned_plan(&session, vx_obj, &vx_footer)?;
             let bp = Arc::new(Blueprint::compile(
                 vx_footer.layout().dtype(),
                 None,

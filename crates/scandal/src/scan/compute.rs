@@ -168,6 +168,16 @@ impl ComputeWork {
         self.unlocks_io
     }
 
+    /// Reclaims the underlying `(Lease, SatisfactionVec)` when this work unit is unordered
+    /// (`span_guard.is_none()`) so an early-retiring `Worker` can return it to `Frontier`.
+    pub(super) fn into_reclaimable_lease(self) -> Option<(Lease, SatisfactionVec)> {
+        let state = self.inner.state;
+        if state.span_guard.is_some() {
+            return None;
+        }
+        Some((state.lease, state.satisfaction))
+    }
+
     /// Logical starting row of the underlying lease (used for Pioneer / FIFO prioritization).
     #[inline]
     #[must_use]

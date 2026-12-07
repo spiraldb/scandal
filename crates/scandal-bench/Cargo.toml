@@ -10,7 +10,7 @@ workspace = true
 
 [dependencies]
 scandal = { workspace = true, features = ["arrow", "probe", "merge"] }
-scandal-vortex = { workspace = true }
+scandal-vortex = { workspace = true, features = ["probe", "merge"] }
 scandal-parquet = { workspace = true }
 scandal-iceberg = { workspace = true }
 scandal-orc = { workspace = true }

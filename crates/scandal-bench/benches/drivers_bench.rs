@@ -47,6 +47,7 @@ use scandal::io::{ReadBatchBuilder, ReadBatchStep, ReadTarget};
 use scandal::merge::{CombineMode, Merge, MergeProgress};
 use scandal::plan::{col, gt_eq, lit};
 use scandal::semi_join::SemiJoinOrderMode;
+use scandal::host::{HostIoDriver, ObjectStoreDriver};
 use scandal::split::SplitProgress;
 use scandal::{
     ByteRead, CoalesceConfig, ColMask, DeleteSource, FieldId, IoCx, IoIntent, IoLimits, IoRequest,
@@ -60,7 +61,7 @@ use scandal_parquet::{
     ParquetMetadataLoader, ParquetPlanBuilder, ParquetSession, ParquetStatsExtractor,
 };
 use scandal_vortex::{
-    ObjectStoreIoPump, VortexLazyTableFile, VortexMergeExt, VortexMergeRun, VortexPlanBuilder,
+    VortexLazyTableFile, VortexMergeExt, VortexMergeRun, VortexPlanBuilder, VortexQueryPlan,
     VortexSemiJoinZones,
 };
 use vortex::VortexSessionDefault;
@@ -617,7 +618,9 @@ async fn bench_semi_join_vortex(
                                 pump_local_fd(&scheduler, f, file_size);
                                 continue;
                             }
-                            let n = ObjectStoreIoPump::pump_once(&scheduler, &store, 64).await;
+                            let n = ObjectStoreDriver::new(Arc::clone(&store), None)
+                                .drive_async(&scheduler, 64)
+                                .await;
                             if n == 0 {
                                 wait_on_waiter(drv).await;
                             }
@@ -734,6 +737,7 @@ async fn bench_semi_join_parquet(
         let local_fd: Option<(Arc<File>, u64)> = None;
 
         // Load Parquet footer + selective `l_orderkey` `ColumnIndex` + projected `OffsetIndex` ONCE!
+        #[allow(clippy::type_complexity)]
         let (plan, spans): (Arc<Plan>, Vec<(Range<u64>, ZoneKeySpan<i64>)>) = {
             let scope = scheduler.scope();
             let mut sess = scheduler.session(&scope);
@@ -2313,6 +2317,7 @@ async fn bench_pruned_iceberg_zero_delete_io_s3(
     let dt = vx_session.arrow().from_arrow_schema(schema.as_ref())?;
     let pred = gt_eq(col("l_shipdate"), lit(10_400_i32)).bind(&dt)?;
     let bp = Arc::new(Blueprint::project_all(&dt, Some(pred)));
+    let qp = Arc::new(VortexQueryPlan::from_blueprint(Arc::clone(&bp), &dt));
 
     let mut samples = Vec::with_capacity(iters);
     for iter in 0..=iters {
@@ -2344,12 +2349,11 @@ async fn bench_pruned_iceberg_zero_delete_io_s3(
             by_id_path.push((vx_id, vx_obj, vx_sz));
             by_id_path.push((dv_id, dv_obj, dv_sz));
 
-            let lazy_vx = Arc::new(Plan::Lazy(Arc::new(VortexLazyTableFile::new(
-                VortexPlanBuilder::new(vx_session.clone(), vx_id).with_initial_read_size(65_536),
-                600_000,
-                dt.clone(),
-                Some(vx_sz),
-            ))));
+            let lazy_vx = Arc::new(Plan::Lazy(Arc::new(
+                VortexLazyTableFile::new(vx_id, dt.clone(), vx_session.clone(), Arc::clone(&qp))
+                    .with_known_row_count(600_000)
+                    .with_known_file_size(Some(vx_sz)),
+            )));
             children.push(Arc::new(Plan::Deleted {
                 data: lazy_vx,
                 deletes: Arc::new(LazyObjectPuffinDvSource {
@@ -2450,7 +2454,6 @@ async fn run_multi_obj_cloud_scan(
     target_field: Arc<Field>,
     workers_n: usize,
 ) -> BenchResult<usize> {
-    let t0 = Instant::now();
     let mut handles = Vec::with_capacity(workers_n);
     for _ in 0..workers_n {
         let scan_w = Arc::clone(&scan);
@@ -2546,7 +2549,6 @@ async fn run_scan_workers(
     num_workers: usize,
     is_cloud: bool,
 ) -> BenchResult<usize> {
-    let t0 = Instant::now();
     let stop_prefetch = Arc::new(AtomicBool::new(false));
     #[cfg(unix)]
     let pump_handles = if !is_cloud && let Some((ref f, flen)) = local_fd {
@@ -2716,7 +2718,9 @@ where
             pump_local_fd(scheduler, f, file_size);
             continue;
         }
-        let n = ObjectStoreIoPump::pump_once(scheduler, store, 64).await;
+        let n = ObjectStoreDriver::new(Arc::clone(store), None)
+            .drive_async(scheduler, 64)
+            .await;
         if n == 0 {
             wait_on_waiter(drv).await;
         }

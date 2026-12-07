@@ -2150,6 +2150,62 @@ impl Drop for Worker {
     fn drop(&mut self) {
         self.active_workers.fetch_sub(1, Ordering::AcqRel);
         self.flush_telemetry();
+        let preserve_work =
+            !self.cancelled.load(Ordering::Acquire) && !self.output.is_done();
+        if preserve_work {
+            let mut returned_any = false;
+            for run in self.local_runs.drain(..) {
+                run.owned.store(false, Ordering::Release);
+                if run.cursor.remaining() > 0 {
+                    returned_any = true;
+                }
+            }
+            for slot in self.slots.drain(..) {
+                if slot.holds_active_scout() {
+                    self.frontier.finish_scout();
+                }
+                match slot {
+                    PipelineSlot::PendingIo { pending, .. } => {
+                        if pending.state.span_guard.is_none() {
+                            self.frontier.push_lease_with_satisfaction(
+                                pending.state.lease,
+                                pending.state.satisfaction,
+                            );
+                            returned_any = true;
+                        }
+                    }
+                    PipelineSlot::ReadyCompute { work, .. } => {
+                        if let Some((lease, sat)) = work.into_reclaimable_lease() {
+                            self.frontier.push_lease_with_satisfaction(lease, sat);
+                            returned_any = true;
+                        }
+                    }
+                    PipelineSlot::PendingEvidence { .. } | PipelineSlot::PendingNode { .. } => {}
+                }
+            }
+            for slot in self.deque.drain_all() {
+                match slot {
+                    StealableSlot::PendingIo { pending, .. } => {
+                        if pending.state.span_guard.is_none() {
+                            self.frontier.push_lease_with_satisfaction(
+                                pending.state.lease,
+                                pending.state.satisfaction,
+                            );
+                            returned_any = true;
+                        }
+                    }
+                    StealableSlot::ReadyCompute { work, .. } => {
+                        if let Some((lease, sat)) = work.into_reclaimable_lease() {
+                            self.frontier.push_lease_with_satisfaction(lease, sat);
+                            returned_any = true;
+                        }
+                    }
+                }
+            }
+            if returned_any {
+                self.frontier.notify_waiters();
+            }
+        }
         self.release_all_slots();
         self.steal_pool.unregister(&self.deque);
     }

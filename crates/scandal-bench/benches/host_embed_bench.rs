@@ -45,8 +45,10 @@ use scandal::compile::{Blueprint, ZoneStats};
 use scandal::host::{HostIoDriver, ObjectStoreDriver, RecordBatchStream, SyncPullScanner};
 use scandal::io::{PhysicalRead, ReadBatchBuilder, ReadBatchStep, ReadTarget};
 use scandal::plan::{
-    AggRequest, AggregateFnRef, BoundExpression, EvalCx, EvidenceSource, FieldMaskOps, FieldPath,
-    LeafNode, ReadBuffers, SeekGranularity, ZoneBounds, ZoneMask,
+    AggRequest, AggregateFnRef, BoundExpression, DynamicExpression, DynamicExpressionOptions,
+    DynamicExpressionSource, EvalCx, EvidenceSource, FieldMaskOps, FieldPath, LeafNode,
+    ReadBuffers, ScalarFnExprExt, SeekGranularity, ZoneBounds, ZoneMask, and, col, get_item, gt_eq,
+    lit, lt_eq, root,
 };
 use scandal::{
     ByteRead, CoalesceConfig, ColMask, FieldId, IoCx, IoIntent, IoLimits, IoRequest, IoRequestId,
@@ -666,6 +668,7 @@ impl EvidenceSource for VortexOrderkeyZoneSource {
 
 struct HashJoinSpec {
     label: &'static str,
+    #[allow(dead_code)]
     build_keys: Vec<i64>,
     build_set: FxHashSet<i64>,
     min_key: i64,
@@ -983,11 +986,13 @@ async fn bench_dynamic_filter_case(
             let mut sess = scheduler.session(&scope);
             let mut fut = Box::pin(async {
                 let mut io_cx = IoCx::new(&scheduler, &mut sess, Some(&scope));
-                ParquetPlanBuilder::new(session.clone(), obj_id)
+                let mut builder = ParquetPlanBuilder::new(session.clone(), obj_id)
                     .with_target_morsel_rows(Some(100_000))
-                    .with_skip_offset_index(is_cloud && !publish_dynamic)
-                    .open_pruned(file_len, &proj_mask, &[], &mut io_cx)
-                    .await
+                    .with_skip_offset_index(is_cloud && !publish_dynamic);
+                if publish_dynamic {
+                    builder = builder.with_dynamic_zone_cols(vec![FieldId(0)]);
+                }
+                builder.open_pruned(file_len, &proj_mask, &[], &mut io_cx).await
             });
             drive_host_driver_future(fut.as_mut(), &scheduler, host_drv.as_ref()).await?
         };
@@ -1016,18 +1021,63 @@ async fn bench_dynamic_filter_case(
             }
         }
 
-        let bp = Arc::new(Blueprint::compile(plan.dtype(), None, proj_mask.clone())?);
+        #[derive(Debug)]
+        struct BenchDynamicBounds {
+            generation: AtomicU64,
+            expr: RwLock<scandal::plan::Expression>,
+        }
+        impl std::fmt::Display for BenchDynamicBounds {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "bench_dynamic_bounds")
+            }
+        }
+        impl DynamicExpressionSource for BenchDynamicBounds {
+            fn generation(&self) -> u64 {
+                self.generation.load(Ordering::Acquire)
+            }
+            fn current(&self, scope: &DType) -> vortex::error::VortexResult<BoundExpression> {
+                self.expr.read().clone().bind(scope)
+            }
+        }
+        impl BenchDynamicBounds {
+            fn new() -> Arc<Self> {
+                Arc::new(Self {
+                    generation: AtomicU64::new(0),
+                    expr: RwLock::new(lit(true)),
+                })
+            }
+            fn publish_bounds(&self, lo: i64, hi: i64) {
+                *self.expr.write() = and(
+                    gt_eq(get_item("0", root()), lit(lo)),
+                    lt_eq(get_item("0", root()), lit(hi)),
+                );
+                self.generation.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+
+        let dyn_handle = BenchDynamicBounds::new();
+        let dyn_filter = if publish_dynamic {
+            Some(DynamicExpression.try_new_bound_expr(
+                DynamicExpressionOptions::new(
+                    Arc::clone(&dyn_handle) as Arc<dyn DynamicExpressionSource>
+                ),
+                [col("l_orderkey").bind(plan.dtype())?],
+            )?)
+        } else {
+            None
+        };
+        let bp = Arc::new(Blueprint::compile(
+            plan.dtype(),
+            dyn_filter,
+            proj_mask.clone(),
+        )?);
         let scan = Arc::new(Scan::open_with_scheduler(
             plan,
             bp,
             Arc::clone(&scheduler),
             OrderMode::Unordered,
         ));
-        let dyn_handle = Arc::clone(scan.runtime_filter());
         let published = Arc::new(AtomicBool::new(false));
-
-        let bloom_bits = (spec.build_keys.len() * 12).max(4_096);
-        let build_keys_arc = Arc::new(spec.build_keys.clone());
         let min_k = spec.min_key;
         let max_k = spec.max_key;
 
@@ -1040,12 +1090,7 @@ async fn bench_dynamic_filter_case(
             while let Some(item) = stream.next().await {
                 let rb = item?;
                 if publish_dynamic && !published.swap(true, Ordering::AcqRel) {
-                    let _ = dyn_handle.publish_bounds(FieldId(0), min_k, max_k);
-                    let _ = dyn_handle.publish_bloom(
-                        FieldId(0),
-                        bloom_bits,
-                        build_keys_arc.iter().copied(),
-                    );
+                    dyn_handle.publish_bounds(min_k, max_k);
                 }
                 let Some(k_col) = rb.column(0).as_any().downcast_ref::<Int64Array>() else {
                     return Err("expected Int64 l_orderkey column".into());
@@ -1064,16 +1109,13 @@ async fn bench_dynamic_filter_case(
                 let drv_p = Arc::clone(&host_drv);
                 let dyn_p = Arc::clone(&dyn_handle);
                 let pub_p = Arc::clone(&published);
-                let keys_p = Arc::clone(&build_keys_arc);
                 join_handles.push(tokio::spawn(async move {
                     let mut stream = RecordBatchStream::new(scan_p, 1, drv_p);
                     let mut batches = Vec::new();
                     while let Some(item) = stream.next().await {
                         let rb = item?;
                         if publish_dynamic && !pub_p.swap(true, Ordering::AcqRel) {
-                            let _ = dyn_p.publish_bounds(FieldId(0), min_k, max_k);
-                            let _ =
-                                dyn_p.publish_bloom(FieldId(0), bloom_bits, keys_p.iter().copied());
+                            dyn_p.publish_bounds(min_k, max_k);
                         }
                         batches.push(rb);
                     }

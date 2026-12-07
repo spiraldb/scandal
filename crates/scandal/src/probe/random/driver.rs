@@ -711,6 +711,48 @@ impl Probe {
                 let key_cols = ks.key_cols.clone();
                 for fi in 0..self.files.len() {
                     for ci in 0..self.files[fi].chunks.len() {
+                        // If no outer `Plan::Indexed` wraps this chunk, synthesize a composite
+                        // `EvidenceSource` from per-column `Plan::Indexed` children inside
+                        // `Plan::Struct` (e.g. Vortex `ZonedLayout` per-column zone maps).
+                        if self.files[fi].chunks[ci].zones.is_empty()
+                            && let Some(fields) = unwrap_top_struct(&self.files[fi].chunks[ci].plan)
+                        {
+                            let col_indices: Vec<usize> =
+                                key_cols.iter().map(|c| c.0).collect();
+                            let masks = crate::plan::FieldMaskOps::from_field_indices(
+                                fields.dtype(),
+                                &col_indices,
+                            );
+                            if let Ok(fetched) = fields.fields(&masks) {
+                                let mut col_evs: FxHashMap<
+                                    FieldId,
+                                    (DType, Arc<dyn EvidenceSource>),
+                                > = FxHashMap::default();
+                                let mut common_bounds: Option<crate::plan::ZoneBounds> = None;
+                                for (idx, child_plan) in fetched {
+                                    if let Plan::Indexed { data, evidence } = child_plan.as_ref() {
+                                        let b = evidence.zone_bounds();
+                                        if !b.is_empty() {
+                                            if common_bounds.is_none() {
+                                                common_bounds = Some(b);
+                                            }
+                                            col_evs.insert(
+                                                FieldId(idx),
+                                                (data.dtype().clone(), Arc::clone(evidence)),
+                                            );
+                                        }
+                                    }
+                                }
+                                if let Some(bounds) = common_bounds {
+                                    let base = self.files[fi].chunks[ci].local_range.start;
+                                    let adapter = Arc::new(PerColumnStructZoneSource {
+                                        bounds,
+                                        cols: col_evs,
+                                    });
+                                    self.files[fi].chunks[ci].zones.push((adapter, base));
+                                }
+                            }
+                        }
                         // Use the innermost `EvidenceSource` (`zones.last()`) so chunk-specific zones
                         // win while still supporting ancestor `Plan::Indexed(Plan::Concat)` wrappers!
                         if let Some((z_src, _)) = self.files[fi].chunks[ci].zones.last().cloned() {
@@ -1671,6 +1713,70 @@ impl Probe {
                 }
                 Ok(out)
             }
+            Plan::Sequence(seq) => {
+                let mut per_col: Vec<Vec<ArrayRef>> = vec![Vec::new(); ordered_cols.len()];
+                if let Some(bounds) = rows.bounds() {
+                    let start_idx = seq.child_index_at_row(bounds.start).unwrap_or(seq.len());
+                    for i in start_idx..seq.len() {
+                        let cr = seq.child_row_range(i);
+                        if cr.start >= bounds.end {
+                            break;
+                        }
+                        let local = rows.intersect(&RowSet::from_range(cr.clone()));
+                        if !local.is_empty() {
+                            let shifted = shift_row_set_left(&local, cr.start);
+                            let child = seq.materialize(i, None)?;
+                            self.col_cache.clear();
+                            let cols =
+                                self.decode_selected_columns(&child, &shifted, ordered_cols, bufs)?;
+                            self.col_cache.clear();
+                            for (slot, arr) in per_col.iter_mut().zip(cols) {
+                                slot.push(arr);
+                            }
+                        }
+                    }
+                }
+                let mut out = Vec::with_capacity(per_col.len());
+                for mut chunks in per_col {
+                    if chunks.len() == 1 {
+                        out.push(chunks.remove(0));
+                    } else if let Some(first) = chunks.first() {
+                        let dt = first.dtype().clone();
+                        out.push(ChunkedArray::try_new(chunks, dt)?.into_array());
+                    }
+                }
+                Ok(out)
+            }
+            Plan::Concat { children, .. } => {
+                let mut per_col: Vec<Vec<ArrayRef>> = vec![Vec::new(); ordered_cols.len()];
+                let mut offset = 0u64;
+                for child in children {
+                    let c_len = child.row_count();
+                    let end = offset.saturating_add(c_len);
+                    let local = rows.intersect(&RowSet::from_range(offset..end));
+                    if !local.is_empty() {
+                        let shifted = shift_row_set_left(&local, offset);
+                        self.col_cache.clear();
+                        let cols =
+                            self.decode_selected_columns(child, &shifted, ordered_cols, bufs)?;
+                        self.col_cache.clear();
+                        for (slot, arr) in per_col.iter_mut().zip(cols) {
+                            slot.push(arr);
+                        }
+                    }
+                    offset = end;
+                }
+                let mut out = Vec::with_capacity(per_col.len());
+                for mut chunks in per_col {
+                    if chunks.len() == 1 {
+                        out.push(chunks.remove(0));
+                    } else if let Some(first) = chunks.first() {
+                        let dt = first.dtype().clone();
+                        out.push(ChunkedArray::try_new(chunks, dt)?.into_array());
+                    }
+                }
+                Ok(out)
+            }
             _ => vortex_bail!("unsupported Plan variant in Probe::decode_selected_columns"),
         }
     }
@@ -1684,6 +1790,34 @@ impl Probe {
             .unwrap_or(DType::Null);
         let out_dt = project_dtype(&base_dt, &self.proj_cols);
         Ok(Canonical::empty(&out_dt).into_array())
+    }
+}
+
+#[derive(Debug)]
+struct PerColumnStructZoneSource {
+    bounds: crate::plan::ZoneBounds,
+    cols: FxHashMap<FieldId, (DType, Arc<dyn EvidenceSource>)>,
+}
+
+impl EvidenceSource for PerColumnStructZoneSource {
+    fn zone_bounds(&self) -> crate::plan::ZoneBounds {
+        self.bounds.clone()
+    }
+
+    fn eval_aggregate(
+        &self,
+        req: &AggRequest,
+        mask: &ZoneMask,
+        io: &mut IoCx<'_>,
+    ) -> futures::future::BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
+        let Some(col_id) = req.top_field_id() else {
+            return Box::pin(async { Ok(Vec::new()) });
+        };
+        let Some((col_dtype, ev)) = self.cols.get(&col_id) else {
+            return Box::pin(async { Ok(Vec::new()) });
+        };
+        let root_req = AggRequest::root(col_dtype.clone(), req.func.clone());
+        ev.eval_aggregate(&root_req, mask, io)
     }
 }
 

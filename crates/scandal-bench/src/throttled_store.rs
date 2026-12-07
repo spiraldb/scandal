@@ -209,6 +209,7 @@ mod tests {
     use std::ops::Range;
 
     #[tokio::test]
+    #[allow(clippy::expect_used)]
     async fn get_ranges_coalesces_adjacent_ranges_to_single_get() {
         let mem = Arc::new(InMemory::new());
         let path = Path::from("test.bin");

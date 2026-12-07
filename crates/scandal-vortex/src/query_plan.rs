@@ -1090,6 +1090,13 @@ impl VortexLazyTableFile {
         self
     }
 
+    /// Attaches a known row count so `LazyNode::row_count` is exact before opening the footer.
+    #[must_use]
+    pub fn with_known_row_count(mut self, row_count: u64) -> Self {
+        self.known_row_count = Some(row_count);
+        self
+    }
+
     /// Attaches a pre-parsed [`Footer`] so expanding this file performs zero footer I/O.
     #[must_use]
     pub fn with_cached_footer(mut self, footer: Footer) -> Self {

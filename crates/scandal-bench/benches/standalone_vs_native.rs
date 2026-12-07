@@ -29,12 +29,13 @@ use scandal::plan::{
     AggRequest, AggregateFnVTableExt, CompareOperator, FloatOrder, NumericalAggregateOpts,
     ScalarCompareMode, and, col, compare_with_mode, gt_eq, like, lit,
 };
+use scandal::host::{HostIoDriver, ObjectStoreDriver};
 use scandal::{
     ByteRead, ColMask, FieldId, IoCx, IoLimits, IoScheduler, ObjectSpec, OrderMode, Progress,
     ReadResult, Scan,
 };
 use scandal_bench::{DatasetGen, DatasetKind, RunMetrics, ThrottledObjectStore};
-use scandal_vortex::{ObjectStoreIoPump, VortexPlanBuilder};
+use scandal_vortex::VortexPlanBuilder;
 use vortex::VortexSessionDefault;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::stream::ArrayStreamAdapter;
@@ -709,7 +710,9 @@ async fn measure_scandal_vortex_median(
                     }
                     continue;
                 }
-                let pumped = ObjectStoreIoPump::pump_once(&scheduler, &store, io_concurrency).await;
+                let pumped = ObjectStoreDriver::new(Arc::clone(&store), None)
+                    .drive_async(&scheduler, io_concurrency)
+                    .await;
                 if pumped == 0 {
                     poll_fn(|cx| {
                         if drv_waiter.register(cx.waker().clone()) {
@@ -1680,7 +1683,9 @@ async fn bench_scandal_vortex_filtered_or_agg(
                     }
                     continue;
                 }
-                let pumped = ObjectStoreIoPump::pump_once(&scheduler, &store, 64).await;
+                let pumped = ObjectStoreDriver::new(Arc::clone(&store), None)
+                    .drive_async(&scheduler, 64)
+                    .await;
                 if pumped == 0 {
                     poll_fn(|cx| {
                         if drv_waiter.register(cx.waker().clone()) {

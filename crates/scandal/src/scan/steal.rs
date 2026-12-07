@@ -286,6 +286,24 @@ impl WorkerDeque {
         })
     }
 
+    /// Drains and returns all slots in this deque (used when returning unclaimed work on `Drop`).
+    pub(crate) fn drain_all(&self) -> Vec<StealableSlot> {
+        if self.len.load(Ordering::Acquire) == 0 {
+            return Vec::new();
+        }
+        let drained: Vec<StealableSlot> = {
+            let mut guard = self.slots.lock();
+            let items: Vec<StealableSlot> = guard.drain(..).collect();
+            self.len.store(0, Ordering::Release);
+            self.est_bytes.store(0, Ordering::Relaxed);
+            items
+        };
+        if !drained.is_empty() {
+            self.pool.dec_total(drained.len());
+        }
+        drained
+    }
+
     /// Drains and drops all slots in this deque (used on `abort_early` / `Drop`).
     pub(crate) fn clear(&self) {
         if self.len.load(Ordering::Acquire) == 0 {

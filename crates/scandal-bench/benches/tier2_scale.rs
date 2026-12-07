@@ -43,13 +43,14 @@ use scandal::plan::{
     AggRequest, AggregateFnVTableExt, CompareOperator, FloatOrder, NumericalAggregateOpts,
     ScalarCompareMode, and, col, compare_with_mode, eq, gt_eq, lit, lt,
 };
+use scandal::host::{HostIoDriver, ObjectStoreDriver};
 use scandal::{
     ByteRead, CoalesceConfig, ColMask, FieldId, IoCx, IoIntent, IoLimits, IoRequest, IoScheduler,
     ObjectIdentity, ObjectSpec, OrderMode, Plan, Priority, Progress, ReadResult, RowSet, Scan,
 };
 use scandal_bench::{DatasetGen, DatasetKind, RunMetrics, ThrottledMetrics, ThrottledObjectStore};
 use scandal_parquet::{ParquetPlanBuilder, ParquetSession};
-use scandal_vortex::{ObjectStoreIoPump, VortexPlanBuilder};
+use scandal_vortex::VortexPlanBuilder;
 use vortex::VortexSessionDefault;
 use vortex::scalar::Scalar;
 use vortex_array::VortexSessionExecute;
@@ -313,7 +314,7 @@ fn run_wide_10k_suite(
     let vx_1k_obj =
         ObjPath::from_filesystem_path(&abs_vx_1k).map_err(|e| format!("vx_1k obj path: {e:?}"))?;
 
-    let _ = rt.block_on(bench_scandal_vortex(
+    rt.block_on(bench_scandal_vortex(
         vx_session,
         "wide_1k",
         "nvme",
@@ -2099,7 +2100,9 @@ async fn run_single_scandal_vortex(
                 }
                 continue;
             }
-            let pumped = ObjectStoreIoPump::pump_once(&scheduler, &store, io_concurrency).await;
+            let pumped = ObjectStoreDriver::new(Arc::clone(&store), None)
+                .drive_async(&scheduler, io_concurrency)
+                .await;
             if pumped == 0 {
                 poll_fn(|cx| {
                     if drv_waiter.register(cx.waker().clone()) {
@@ -2834,12 +2837,16 @@ fn ensure_vector_1536_parquet(cache_dir: &Path) -> BenchResult<PathBuf> {
             // Cluster tags into 20-page cycles (`[0..50)`, `[50..100)`, ..., `[950..1000)`) so
             // `tag < 10` (`1.0%`) and `tag < 1` (`0.1%`) skip 95% of 3 MB vector pages via
             // `OffsetIndex` AND gather only 20% / 2% of vectors inside surviving pages!
-            let tag = ((page_idx % 20) * 50 + (r % 50)) as i32;
+            let tag = i32::try_from((page_idx % 20) * 50 + (r % 50)).unwrap_or(i32::MAX);
             ids.push(r as i64);
             tags.push(tag);
-            let base = (r as u32).wrapping_mul(2_654_435_761);
+            let base = u32::try_from(r).unwrap_or(u32::MAX).wrapping_mul(2_654_435_761);
             for d in 0..DIM_USIZE {
-                let bits = base.wrapping_add((d as u32).wrapping_mul(2_246_822_519));
+                let bits = base.wrapping_add(
+                    u32::try_from(d)
+                        .unwrap_or(u32::MAX)
+                        .wrapping_mul(2_246_822_519),
+                );
                 elems.push((bits >> 8) as f32 * (1.0 / 16_777_216.0));
             }
         }
@@ -3036,7 +3043,7 @@ fn ensure_variant_shredded_parquet(cache_dir: &Path) -> BenchResult<PathBuf> {
         for local in 0..RG_ROWS {
             let r = rg_start + local;
             ts_vec.push(r as i64);
-            tenant_vec.push(((r * 7 + r / PAGE_ROWS) % 100) as i32);
+            tenant_vec.push(i32::try_from((r * 7 + r / PAGE_ROWS) % 100).unwrap_or(0));
             meta_vec.push(dict_meta_hdr);
             if r % 19 == 0 {
                 val_vec.push(Some(format!("{{\"unshredded\":{r}}}").into_bytes()));

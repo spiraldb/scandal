@@ -1563,6 +1563,16 @@ impl VortexPlanBuilder {
         self.registry.lower(layout, &cx)
     }
 
+    /// Lowers an already-parsed [`Footer`] into a sans-IO `scandal::Plan` (all I/O goes through
+    /// `IoScheduler` on `self.object_id`).
+    pub fn build_footer(&self, footer: &Footer) -> VortexResult<Arc<Plan>> {
+        self.build(
+            footer.layout(),
+            Arc::new(UnreachableSegmentSource),
+            Arc::clone(footer.segment_map()),
+        )
+    }
+
     /// Announces non-preloaded segment [`ReadTarget`]s of `cols` in `plan` via `IoIntent::Announce`
     /// onto `session` (retained by `scope`).
     ///

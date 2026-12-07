@@ -763,6 +763,7 @@ fn build_pre_open_blueprint(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn bench_scandal_parquet(
     session: &VortexSession,
     spec: &QuerySpec,

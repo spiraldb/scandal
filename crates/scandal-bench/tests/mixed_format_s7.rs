@@ -4,7 +4,15 @@
 //!   2. A real Parquet file (`ParquetPlanBuilder`)
 //!   3. An Iceberg `Plan::Deleted` child (`PuffinDvSource`)
 //!   4. An ORC `OrcGroup` child
-//! and verifies exact combined rows + cross-engine aggregate parity (`DuckDB i128`, `Spark ANSI i64`, `ClickHouse Wrap+Zero`).
+//!
+//! Verifies exact combined rows + cross-engine aggregate parity (`DuckDB i128`, `Spark ANSI i64`, `ClickHouse Wrap+Zero`).
+
+#![allow(
+    clippy::expect_used,
+    clippy::redundant_clone,
+    clippy::tests_outside_test_module,
+    clippy::unwrap_used
+)]
 
 use std::sync::Arc;
 
