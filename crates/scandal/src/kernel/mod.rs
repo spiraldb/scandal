@@ -15,6 +15,8 @@ pub mod key_runs;
 pub mod late_mat;
 pub mod loser_tree;
 pub mod probe;
+#[cfg(any(feature = "probe", feature = "merge"))]
+pub mod row_key;
 pub mod row_set;
 
 pub use coalesce::{CoalesceCandidate, CoalesceConfig, CoalescedRead, Coalescer};
@@ -30,4 +32,6 @@ pub use probe::{
     AlpExponents, AlpF64Chunk, CompressedProbe, ForI64Chunk, FsstChunk, FsstSymbolTable, KeyEncode,
     NullsOrder, ProbeKey, SortDirection, SortOrder, SortedNullSpan,
 };
+#[cfg(any(feature = "probe", feature = "merge"))]
+pub use row_key::{CompositeKeySpec, RowKey, RowKeyTable, RowKeyView, SortKeyColumn};
 pub use row_set::RowSet;

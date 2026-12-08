@@ -10,8 +10,8 @@ license.workspace = true
 default = ["vortex-io", "probe", "merge"]
 arrow = ["dep:arrow-array", "dep:arrow-schema", "dep:vortex-arrow", "vortex-buffer/arrow"]
 loom = ["dep:loom"]
-merge = ["probe"]
-probe = []
+merge = ["probe", "dep:vortex-row"]
+probe = ["dep:vortex-row"]
 vortex-io = ["dep:vortex-io"]
 
 [dependencies]
@@ -37,6 +37,7 @@ vortex-expr = { workspace = true }
 vortex-functions = { workspace = true }
 vortex-io = { workspace = true, optional = true }
 vortex-mask = { workspace = true }
+vortex-row = { workspace = true, optional = true }
 vortex-session = { workspace = true }
 vortex-utils = { workspace = true }
 

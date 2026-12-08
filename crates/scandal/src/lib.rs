@@ -80,6 +80,8 @@ pub use kernel::{
     NullsOrder, ObjectLatencyProfile, ProbeKey, RowSet, SortDirection, SortOrder, ZoneGallop,
     ZoneKeySpan,
 };
+#[cfg(any(feature = "probe", feature = "merge"))]
+pub use kernel::{CompositeKeySpec, RowKey, RowKeyTable, RowKeyView, SortKeyColumn};
 #[cfg(feature = "merge")]
 pub use merge::{Merge, MergeProgress, MergeState};
 pub use morsel::{

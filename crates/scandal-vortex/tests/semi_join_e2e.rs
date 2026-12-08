@@ -58,13 +58,15 @@ use scandal::compile::Blueprint;
 use scandal::io::{
     ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, ReadResult,
 };
-use scandal::kernel::{NullsOrder, SortDirection, SortOrder, ZoneKeySpan};
+use scandal::kernel::{
+    CompositeKeySpec, NullsOrder, RowKey, SortDirection, SortKeyColumn, SortOrder, ZoneKeySpan,
+};
 use scandal::plan::{ColMask, FieldId, IoCx, Plan};
 use scandal::scan::{OrderMode, Progress, Scan};
 use scandal::semi_join::{
-    ProbeKey, ProbeProgress, SemiJoin, SemiJoinOrderMode, SemiJoinStats,
+    MatchMode, ProbeKey, ProbeProgress, SemiJoin, SemiJoinOrderMode, SemiJoinStats,
 };
-use scandal_vortex::{VortexPlanBuilder, VortexSortedProbeExt};
+use scandal_vortex::{VortexCompositeSortedProbeExt, VortexPlanBuilder, VortexSortedProbeExt};
 
 const ZONE_ROWS: usize = 1_024;
 
@@ -1004,5 +1006,121 @@ fn semi_join_vortex_dict_runend_and_descending_sort_order() -> VortexResult<()> 
     }
     assert_eq!(got_dz_ords, expected_desc_ords);
     assert_eq!(sj_dz.stats().zones_skipped, 2);
+    Ok(())
+}
+
+#[test]
+fn semi_join_composite_vortex_row_zone_gallop_and_anti_join() -> VortexResult<()> {
+    use vortex_array::scalar::Scalar;
+
+    let session = make_vortex_session();
+    let mut exec_ctx = session.create_execution_ctx();
+    let zone_rows = 128usize;
+
+    // 4 zones (512 rows) sorted on `(tenant_id: Utf8 ASC, ts: i64 DESC)`:
+    // - Zone 0: `tenant_0` (`ts = 1000..872`) -> skipped!
+    // - Zone 1: `tenant_1` (`ts = 1000..872`) -> probed!
+    // - Zone 2: `tenant_1` (`ts = 500..372`)  -> probed (leading key `tenant_1` ties across Zone 1 & Zone 2)!
+    // - Zone 3: `tenant_9` (`ts = 1000..872`) -> skipped!
+    let mut tenants = Vec::with_capacity(512);
+    let mut timestamps = Vec::with_capacity(512);
+    let mut payloads = Vec::with_capacity(512);
+
+    for i in 0..128_i64 {
+        tenants.push("tenant_0");
+        timestamps.push(1_000 - i);
+        payloads.push(i);
+    }
+    for i in 0..128_i64 {
+        tenants.push("tenant_1");
+        timestamps.push(1_000 - i);
+        payloads.push(1_000 + i);
+    }
+    for i in 0..128_i64 {
+        tenants.push("tenant_1");
+        timestamps.push(500 - i);
+        payloads.push(2_000 + i);
+    }
+    for i in 0..128_i64 {
+        tenants.push("tenant_9");
+        timestamps.push(1_000 - i);
+        payloads.push(3_000 + i);
+    }
+
+    let st = StructArray::try_new(
+        FieldNames::from(["tenant_id", "ts", "payload"]),
+        vec![
+            VarBinViewArray::from_iter_str(tenants).into_array(),
+            PrimitiveArray::from_iter(timestamps).into_array(),
+            PrimitiveArray::from_iter(payloads).into_array(),
+        ],
+        512,
+        Validity::NonNullable,
+    )?;
+    let bytes = write_vortex_chunked(&session, st, zone_rows)?;
+    let (sched, obj, footer, plan, _) =
+        open_vortex_uncoalesced(&session, &bytes, Some(zone_rows as u64))?;
+
+    let key_spec = CompositeKeySpec::try_new([
+        SortKeyColumn::ascending(FieldId(0)),
+        SortKeyColumn::descending(FieldId(1)),
+    ])?;
+
+    // Probe sorted composite keys in `(tenant_id ASC, ts DESC)` order:
+    // - `("tenant_1", 995)` -> hits row 5 of Zone 1 (`payload = 1005`)
+    // - `("tenant_1", 700)` -> miss between Zone 1 and Zone 2
+    // - `("tenant_1", 490)` -> hits row 10 of Zone 2 (`payload = 2010`)
+    let probe_keys = key_spec.encode_scalar_rows(
+        &[
+            vec![Scalar::from("tenant_1"), Scalar::from(995_i64)],
+            vec![Scalar::from("tenant_1"), Scalar::from(700_i64)],
+            vec![Scalar::from("tenant_1"), Scalar::from(490_i64)],
+        ],
+        &mut exec_ctx,
+    )?;
+
+    let mut sj: SemiJoin<RowKey> = SemiJoin::open_vortex_composite(
+        &footer,
+        Arc::clone(&plan),
+        obj,
+        &session,
+        key_spec.clone(),
+        ColMask::from_indices(vec![FieldId(2)]),
+        SemiJoinOrderMode::KeyOrdered,
+        Arc::clone(&sched),
+    )?;
+    let (batches, _, _) = run_semi_join_batches(&mut sj, &[probe_keys.clone()], &bytes)?;
+    let mut got_payloads = Vec::new();
+    for b in batches {
+        let s = b.execute::<StructArray>(&mut exec_ctx)?;
+        let p = s
+            .unmasked_field(0)
+            .clone()
+            .execute::<PrimitiveArray>(&mut exec_ctx)?;
+        got_payloads.extend_from_slice(p.as_slice::<i64>());
+    }
+    assert_eq!(got_payloads, vec![1_005, 2_010]);
+    // Zones 0 (`tenant_0`) and 3 (`tenant_9`) MUST be skipped via leading-column `ZoneGallop`!
+    assert_eq!(sj.stats().zones_skipped, 2);
+    assert_eq!(sj.stats().zones_probed, 2);
+
+    // Also verify `MatchMode::Exclude` anti-join on composite keys emits `512 - 2 = 510` rows!
+    let (sched_ex, obj_ex, footer_ex, plan_ex, _) =
+        open_vortex_uncoalesced(&session, &bytes, Some(zone_rows as u64))?;
+    let mut sj_ex: SemiJoin<RowKey> = SemiJoin::open_vortex_composite(
+        &footer_ex,
+        plan_ex,
+        obj_ex,
+        &session,
+        key_spec,
+        ColMask::from_indices(vec![FieldId(2)]),
+        SemiJoinOrderMode::KeyOrdered,
+        Arc::clone(&sched_ex),
+    )?
+    .with_match_mode(MatchMode::Exclude);
+    let (ex_batches, _, _) = run_semi_join_batches(&mut sj_ex, &[probe_keys], &bytes)?;
+    let total_ex_rows: usize = ex_batches.iter().map(ArrayRef::len).sum();
+    assert_eq!(total_ex_rows, 510);
+    assert_eq!(sj_ex.stats().zones_skipped, 2);
     Ok(())
 }

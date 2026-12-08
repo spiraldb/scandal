@@ -3,17 +3,17 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use vortex_array::arrays::{BoolArray, ChunkedArray, DictArray};
-use vortex_array::dtype::{DType, Nullability};
+use vortex_array::arrays::{BoolArray, ChunkedArray, DictArray, StructArray};
+use vortex_array::dtype::{DType, FieldNames, Nullability};
 use vortex_array::validity::Validity;
-use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
+use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_buffer::BitBuffer;
 use vortex_error::{VortexResult, vortex_bail};
 
 use crate::kernel::ZoneKeySpan;
 use crate::morsel::{CanonicalSlots, ColumnCache};
 use crate::plan::{
-    ColMask, EvalCx, FieldId, IoRequest, Plan, PreloadedDeletes, ReadBuffers, RowSet,
+    ColMask, EvalCx, FieldId, FieldMask, IoRequest, Plan, PreloadedDeletes, ReadBuffers, RowSet,
 };
 
 /// `Plan` inspection, `IoRequest` collection, and direct leaf-chunk decoding for `Merge`.
@@ -197,6 +197,25 @@ impl MergePlanIo {
                 Self::collect_plan_reads(codes, rows, cols, include_struct_validity, out)?;
                 let val_rows = RowSet::from_range(0..values.row_count());
                 Self::collect_plan_reads(values, &val_rows, cols, include_struct_validity, out)?;
+            }
+            Plan::List {
+                offsets,
+                elements,
+                validity,
+                ..
+            } => {
+                let all = ColMask::all();
+                let off_rows = if let Some(b) = rows.bounds() {
+                    RowSet::from_range(b.start..b.end.saturating_add(1).min(offsets.row_count()))
+                } else {
+                    RowSet::empty()
+                };
+                Self::collect_plan_reads(offsets, &off_rows, &all, true, out)?;
+                if let Some(val_plan) = validity {
+                    Self::collect_plan_reads(val_plan, rows, &all, true, out)?;
+                }
+                let elem_rows = RowSet::from_range(0..elements.row_count());
+                Self::collect_plan_reads(elements, &elem_rows, &all, true, out)?;
             }
             Plan::Sequence(seq) => {
                 let start_idx = seq.child_index_at_row(bounds.start).unwrap_or(seq.len());
@@ -462,6 +481,140 @@ impl MergePlanIo {
                         ChunkedArray::try_new(val_chunks, dt)?.into_array()
                     };
                     out_chunks.push(DictArray::try_new(c_arr, v_arr)?.into_array());
+                }
+                Ok(())
+            }
+            Plan::Struct { fields, .. } => {
+                let Some(sf) = fields.dtype().as_struct_fields_opt() else {
+                    vortex_bail!("Nested Plan::Struct missing StructFields");
+                };
+                let all_masks = [FieldMask::All];
+                let field_plans = fields.fields(&all_masks)?;
+                let mut col_arrays = Vec::with_capacity(field_plans.len());
+                let mut names = Vec::with_capacity(field_plans.len());
+                for (f_idx, f_plan) in field_plans {
+                    let mut sub_chunks = Vec::new();
+                    Self::decode_scalar_col_chunks(
+                        &f_plan,
+                        rows,
+                        bufs,
+                        canonical_slots,
+                        col_cache,
+                        &mut sub_chunks,
+                    )?;
+                    let f_dt = sf
+                        .field_by_index(f_idx)
+                        .unwrap_or_else(|| f_plan.dtype().clone());
+                    let arr = if sub_chunks.is_empty() {
+                        Canonical::try_empty(&f_dt)?.into_array()
+                    } else if sub_chunks.len() == 1 {
+                        sub_chunks.remove(0)
+                    } else {
+                        ChunkedArray::try_new(sub_chunks, f_dt)?.into_array()
+                    };
+                    names.push(
+                        sf.field_name(f_idx)
+                            .cloned()
+                            .unwrap_or_else(|| format!("c_{f_idx}").into()),
+                    );
+                    col_arrays.push(arr);
+                }
+                let out_len = usize::try_from(rows.len()).unwrap_or(0);
+                let validity = if fields.dtype().is_nullable() {
+                    let mut exec_ctx = ExecutionCtx::new(crate::scan::worker::WORKER_SESSION.clone());
+                    match Self::decode_struct_validity(
+                        plan,
+                        rows,
+                        bufs,
+                        canonical_slots,
+                        col_cache,
+                        &mut exec_ctx,
+                    )? {
+                        Some(b) => Validity::Array(b.into_array()),
+                        None => Validity::AllValid,
+                    }
+                } else {
+                    Validity::NonNullable
+                };
+                let fnames: FieldNames = names.into_iter().collect();
+                out_chunks.push(StructArray::try_new(fnames, col_arrays, out_len, validity)?.into_array());
+                Ok(())
+            }
+            Plan::List {
+                row_count,
+                offsets,
+                elements,
+                validity,
+                ..
+            } => {
+                let full_rows = RowSet::from_range(0..*row_count);
+                let full_off_rows = RowSet::from_range(0..offsets.row_count());
+                let full_elem_rows = RowSet::from_range(0..elements.row_count());
+                let mut off_chunks = Vec::new();
+                Self::decode_scalar_col_chunks(
+                    offsets,
+                    &full_off_rows,
+                    bufs,
+                    canonical_slots,
+                    col_cache,
+                    &mut off_chunks,
+                )?;
+                let mut elem_chunks = Vec::new();
+                Self::decode_scalar_col_chunks(
+                    elements,
+                    &full_elem_rows,
+                    bufs,
+                    canonical_slots,
+                    col_cache,
+                    &mut elem_chunks,
+                )?;
+                let off_arr = if off_chunks.len() == 1 {
+                    off_chunks.remove(0)
+                } else {
+                    ChunkedArray::try_new(off_chunks, offsets.dtype().clone())?.into_array()
+                };
+                let elem_arr = if elem_chunks.is_empty() {
+                    Canonical::try_empty(elements.dtype())?.into_array()
+                } else if elem_chunks.len() == 1 {
+                    elem_chunks.remove(0)
+                } else {
+                    ChunkedArray::try_new(elem_chunks, elements.dtype().clone())?.into_array()
+                };
+                let val = match validity {
+                    Some(vp) => {
+                        let mut v_chunks = Vec::new();
+                        Self::decode_scalar_col_chunks(
+                            vp,
+                            &full_rows,
+                            bufs,
+                            canonical_slots,
+                            col_cache,
+                            &mut v_chunks,
+                        )?;
+                        let va = if v_chunks.len() == 1 {
+                            v_chunks.remove(0)
+                        } else {
+                            ChunkedArray::try_new(v_chunks, vp.dtype().clone())?.into_array()
+                        };
+                        Validity::Array(va)
+                    }
+                    None if plan.dtype().is_nullable() => Validity::AllValid,
+                    None => Validity::NonNullable,
+                };
+                let mut exec_ctx = ExecutionCtx::new(crate::scan::worker::WORKER_SESSION.clone());
+                let full_list = vortex_array::arrays::ListArray::try_new(
+                    elem_arr,
+                    off_arr,
+                    val,
+                    &mut exec_ctx,
+                )?
+                .into_array();
+                if let Some(mask) = rows.slice_to_mask(0..*row_count) {
+                    if mask.all_true() {
+                        out_chunks.push(full_list);
+                    } else if !mask.all_false() {
+                        out_chunks.push(full_list.filter(mask)?);
+                    }
                 }
                 Ok(())
             }

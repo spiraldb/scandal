@@ -13,17 +13,20 @@ use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
 
-use vortex_array::arrays::{BoolArray, PrimitiveArray};
+use vortex_array::arrays::{BoolArray, ChunkedArray, PrimitiveArray};
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, FieldNames};
-use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
+use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use crate::io::{
     IoLimits, IoScheduler, IoScope, IoSession, Priority, ReadBatch, ReadBatchBuilder,
     ReadBatchStep, ReadTarget,
 };
-use crate::kernel::{LoserTree, MergeOutput, MergePolicy, SortOrder, ZoneKeySpan};
+use crate::kernel::{
+    CompositeKeySpec, LoserTree, MergeOutput, MergePolicy, RowKey, RowKeyTable, SortOrder,
+    ZoneKeySpan,
+};
 use crate::morsel::{CanonicalSlots, ColumnCache};
 use crate::plan::{ColMask, EvalCx, FieldId, Plan, ReadBuffers, RowSet};
 
@@ -44,7 +47,8 @@ struct PendingKeyWave {
 #[derive(Debug)]
 struct PendingPayloadWave {
     abs_winning_rows: Vec<RowSet>,
-    winning_key_chunks: Vec<Vec<ArrayRef>>,
+    /// Per-stream, per-key-column winning chunk lists (`winning_key_chunks[stream_idx][key_slot]`).
+    winning_key_chunks: Vec<Vec<Vec<ArrayRef>>>,
     recipe_plan: MergeRecipePlan,
     batch: ReadBatch,
     targets: Vec<ReadTarget>,
@@ -91,6 +95,7 @@ pub struct Merge<K = i64> {
 
     runs: Vec<RunState<K>>,
     key_col: FieldId,
+    composite_spec: Option<CompositeKeySpec>,
     proj_cols: ColMask,
     order: SortOrder,
     policy: MergePolicy,
@@ -124,6 +129,7 @@ impl Merge<i64> {
             overlapping_runs: Vec::new(),
             runs: Vec::new(),
             key_col: FieldId(0),
+            composite_spec: None,
             proj_cols: ColMask::all(),
             order: SortOrder::ascending_sql(),
             policy,
@@ -248,6 +254,41 @@ impl Merge<i64> {
     }
 }
 
+impl Merge<RowKey> {
+    /// Opens a sans-IO $K$-way `Merge` over sorted `(Plan, optional_zone_spans)` runs (`0..K`, oldest -> newest)
+    /// ordered by a multi-column (or general complex-type) [`CompositeKeySpec`] powered by `vortex-row`!
+    ///
+    /// - Each column in `key_spec` carries an independent [`SortOrder`] (`ASC`/`DESC` and `NULLS FIRST`/`LAST`).
+    /// - Zone spans (`ZoneKeySpan<RowKey>`) use the encoded leading-column order (`key_spec.leading().order.nulls`)
+    ///   for sound zero-decode `PassthroughZone` and connected-overlap cluster detection!
+    #[must_use]
+    pub fn open_composite_runs(
+        runs: Vec<(Arc<Plan>, Option<Vec<(Range<u64>, ZoneKeySpan<RowKey>)>>)>,
+        key_spec: CompositeKeySpec,
+        proj_cols: ColMask,
+        policy: MergePolicy,
+        scheduler: Arc<IoScheduler>,
+    ) -> Self {
+        let leading = key_spec.leading();
+        let zone_order = SortOrder {
+            direction: crate::kernel::SortDirection::Ascending,
+            nulls: leading.order.nulls,
+            null_eq: leading.order.null_eq,
+            nan_eq: leading.order.nan_eq,
+        };
+        let mut merge =
+            Self::open_runs(runs, leading.field, proj_cols, zone_order, policy, scheduler);
+        merge.composite_spec = Some(key_spec);
+        merge
+    }
+
+    /// Borrows the active [`CompositeKeySpec`] when opened in multi-column / `vortex-row` mode.
+    #[must_use]
+    pub const fn composite_key_spec(&self) -> Option<&CompositeKeySpec> {
+        self.composite_spec.as_ref()
+    }
+}
+
 impl<K: MergeKey> Merge<K> {
     /// Opens a sans-IO $K$-way `Merge` over sorted `(Plan, optional_zone_spans)` runs (`0..K`, oldest -> newest).
     #[must_use]
@@ -282,6 +323,7 @@ impl<K: MergeKey> Merge<K> {
             overlapping_runs: Vec::new(),
             runs: run_states,
             key_col,
+            composite_spec: None,
             proj_cols,
             order,
             policy,
@@ -451,7 +493,7 @@ impl<K: MergeKey> Merge<K> {
 
         let window_ranges =
             ZoneClusterPlanner::pop_connected_overlap_cluster(&mut self.runs, self.order);
-        let key_mask = ColMask::from_indices(vec![self.key_col]);
+        let key_mask = self.key_col_mask();
         let mut reqs = Vec::new();
         let mut window_rows = Vec::with_capacity(window_ranges.len());
         for (s, opt_range) in window_ranges.iter().enumerate() {
@@ -494,6 +536,28 @@ impl<K: MergeKey> Merge<K> {
         Ok(None)
     }
 
+    fn unique_key_fids(&self) -> Vec<FieldId> {
+        if let Some(spec) = &self.composite_spec {
+            let mut ids = Vec::with_capacity(spec.len());
+            for col in spec.columns() {
+                if !ids.contains(&col.field) {
+                    ids.push(col.field);
+                }
+            }
+            ids
+        } else {
+            vec![self.key_col]
+        }
+    }
+
+    fn key_col_mask(&self) -> ColMask {
+        if let Some(spec) = &self.composite_spec {
+            spec.col_mask()
+        } else {
+            ColMask::from_indices(vec![self.key_col])
+        }
+    }
+
     fn poll_key_wave(&mut self) -> VortexResult<Option<MergeProgress>> {
         let MergeWave::Keys(kw) = std::mem::replace(&mut self.wave, MergeWave::Idle) else {
             self.state = MergeState::Active;
@@ -509,16 +573,20 @@ impl<K: MergeKey> Merge<K> {
         let entries: Vec<_> = kw.targets.into_iter().zip(handles).collect();
         let key_bufs = ReadBuffers::from_entries(entries);
         let k = self.runs.len();
-        let key_fids = [self.key_col];
-        let key_mask = ColMask::from_indices(vec![self.key_col]);
+        let key_fids = self.unique_key_fids();
+        let num_key_slots = key_fids.len();
+        let key_mask = ColMask::from_indices(key_fids.clone());
 
-        let mut raw_key_chunks: Vec<Vec<ArrayRef>> = (0..k).map(|_| Vec::new()).collect();
+        let mut raw_key_chunks: Vec<Vec<Vec<ArrayRef>>> = (0..k)
+            .map(|_| (0..num_key_slots).map(|_| Vec::new()).collect())
+            .collect();
         let mut extracted_keys: Vec<Option<ExtractedKeys<K>>> = (0..k).map(|_| None).collect();
 
         for (s, rows) in kw.window_rows.iter().enumerate() {
             if !rows.is_empty() {
                 let run_plan = Arc::clone(&self.runs[s].plan);
-                let mut col_slots = vec![Vec::new()];
+                let mut col_slots: Vec<Vec<ArrayRef>> =
+                    (0..num_key_slots).map(|_| Vec::new()).collect();
                 MergePlanIo::decode_projected_col_chunks(
                     &run_plan,
                     rows,
@@ -529,15 +597,47 @@ impl<K: MergeKey> Merge<K> {
                     &mut self.col_cache,
                     &mut col_slots,
                 )?;
-                let chunks = col_slots.remove(0);
-                extracted_keys[s] = Some(K::extract_keys_from_chunks(&chunks, &mut self.exec_ctx)?);
-                raw_key_chunks[s] = chunks;
+                if let Some(spec) = &self.composite_spec {
+                    let mut encode_cols = Vec::with_capacity(spec.len());
+                    for skc in spec.columns() {
+                        let slot_idx = key_fids
+                            .iter()
+                            .position(|&fid| fid == skc.field)
+                            .unwrap_or(0);
+                        let chunks = &col_slots[slot_idx];
+                        let arr = if chunks.is_empty() {
+                            vortex_bail!("Composite Merge decoded empty key column {:?}", skc.field);
+                        } else if chunks.len() == 1 {
+                            chunks[0].clone()
+                        } else {
+                            let dt = chunks[0].dtype().clone();
+                            ChunkedArray::try_new(chunks.clone(), dt)?
+                                .into_array()
+                                .execute::<Canonical>(&mut self.exec_ctx)?
+                                .into_array()
+                        };
+                        encode_cols.push(arr);
+                    }
+                    let table = spec.encode_columns(&encode_cols, &mut self.exec_ctx)?;
+                    extracted_keys[s] = Some(ExtractedKeys::RowEncoded(table));
+                } else {
+                    let chunks = &col_slots[0];
+                    extracted_keys[s] = Some(K::extract_keys_ordered_from_chunks(
+                        chunks,
+                        self.order,
+                        &mut self.exec_ctx,
+                    )?);
+                }
+                raw_key_chunks[s] = col_slots;
             }
         }
 
         let all_non_null_prim = extracted_keys
             .iter()
             .all(|opt| matches!(opt, None | Some(ExtractedKeys::NonNullPrim(_))));
+        let all_row_encoded = extracted_keys
+            .iter()
+            .all(|opt| matches!(opt, None | Some(ExtractedKeys::RowEncoded(_))));
         let order = self.order;
         let policy = self.policy;
 
@@ -559,12 +659,30 @@ impl<K: MergeKey> Merge<K> {
                 outcome.winning_counts,
                 outcome.winning_local_indices,
             )
+        } else if all_row_encoded {
+            let tables: Vec<Option<&RowKeyTable>> = extracted_keys
+                .iter()
+                .map(|opt| match opt {
+                    Some(ExtractedKeys::RowEncoded(tbl)) => Some(tbl),
+                    _ => None,
+                })
+                .collect();
+            let outcome = SliceMerger::merge_row_tables(&tables, policy);
+            self.stats.superseded_rows += outcome.superseded_rows;
+            self.stats.combined_groups += outcome.combined_groups;
+            (
+                outcome.plan,
+                outcome.winning_counts,
+                outcome.winning_local_indices,
+            )
         } else {
             self.merge_nullable_streams(&mut extracted_keys, &kw.window_rows)
         };
 
         let mut abs_winning_rows: Vec<RowSet> = vec![RowSet::empty(); k];
-        let mut winning_key_chunks: Vec<Vec<ArrayRef>> = (0..k).map(|_| Vec::new()).collect();
+        let mut winning_key_chunks: Vec<Vec<Vec<ArrayRef>>> = (0..k)
+            .map(|_| (0..num_key_slots).map(|_| Vec::new()).collect())
+            .collect();
 
         for s in 0..k {
             let win_rows = &kw.window_rows[s];
@@ -605,22 +723,24 @@ impl<K: MergeKey> Merge<K> {
                     }
                 };
                 let local_rs = RowSet::from_sorted_unique_indices(local_indices);
-                let mut filtered_chunks = Vec::new();
-                let mut c_off = 0u64;
-                for ch in raw_key_chunks[s].drain(..) {
-                    let c_len = u64::try_from(ch.len()).unwrap_or(0);
-                    if let Some(m) = local_rs.slice_to_mask(c_off..c_off + c_len)
-                        && !m.all_false()
-                    {
-                        if m.all_true() {
-                            filtered_chunks.push(ch);
-                        } else {
-                            filtered_chunks.push(ch.filter(m)?);
+                for slot in 0..num_key_slots {
+                    let mut filtered_chunks = Vec::new();
+                    let mut c_off = 0u64;
+                    for ch in raw_key_chunks[s][slot].drain(..) {
+                        let c_len = u64::try_from(ch.len()).unwrap_or(0);
+                        if let Some(m) = local_rs.slice_to_mask(c_off..c_off + c_len)
+                            && !m.all_false()
+                        {
+                            if m.all_true() {
+                                filtered_chunks.push(ch);
+                            } else {
+                                filtered_chunks.push(ch.filter(m)?);
+                            }
                         }
+                        c_off += c_len;
                     }
-                    c_off += c_len;
+                    winning_key_chunks[s][slot] = filtered_chunks;
                 }
-                winning_key_chunks[s] = filtered_chunks;
                 abs_winning_rows[s] = RowSet::from_sorted_unique_indices(abs_indices);
             }
         }
@@ -691,7 +811,7 @@ impl<K: MergeKey> Merge<K> {
                 Some(ExtractedKeys::Nullable(v)) => v,
                 Some(ExtractedKeys::NonNullPrim(prim)) => K::borrow_prim_slice(&prim)
                     .map_or_else(Vec::new, |sl| sl.iter().cloned().map(Some).collect()),
-                None => Vec::new(),
+                Some(ExtractedKeys::RowEncoded(_)) | None => Vec::new(),
             })
             .collect();
         let mut next_to_load: Vec<usize> = vec![0; k];
@@ -806,10 +926,11 @@ impl<K: MergeKey> Merge<K> {
         let Some(sf) = root_dt.as_struct_fields_opt() else {
             return (ColMask::from_indices(Vec::new()), false);
         };
+        let key_fids = self.unique_key_fids();
         let mut payload_ids = Vec::new();
         for idx in 0..sf.nfields() {
             let fid = FieldId(idx);
-            if self.proj_cols.contains(fid) && fid != self.key_col {
+            if self.proj_cols.contains(fid) && !key_fids.contains(&fid) {
                 payload_ids.push(fid);
             }
         }
@@ -819,7 +940,7 @@ impl<K: MergeKey> Merge<K> {
     fn decode_and_assemble_window(
         &mut self,
         abs_winning_rows: &[RowSet],
-        mut winning_key_chunks: Vec<Vec<ArrayRef>>,
+        mut winning_key_chunks: Vec<Vec<Vec<ArrayRef>>>,
         recipe_plan: &MergeRecipePlan,
         bufs: &ReadBuffers,
     ) -> VortexResult<ArrayRef> {
@@ -832,13 +953,13 @@ impl<K: MergeKey> Merge<K> {
             let col_dtypes = vec![root_dt];
             let stream_col_chunks: Vec<Vec<Vec<ArrayRef>>> = winning_key_chunks
                 .into_iter()
-                .map(|chunks| vec![chunks])
+                .map(|mut slots| vec![slots.drain(..).next().unwrap_or_default()])
                 .collect();
             let stream_valid = vec![None; k];
             return MergeBatchAssembler::assemble_from_chunks(
                 None,
                 &col_dtypes,
-                Some(0),
+                &[0],
                 &stream_col_chunks,
                 &stream_valid,
                 false,
@@ -848,15 +969,19 @@ impl<K: MergeKey> Merge<K> {
             );
         };
 
+        let key_fids = self.unique_key_fids();
         let mut proj_fids = Vec::new();
         let mut names_vec = Vec::new();
         let mut col_dtypes = Vec::new();
-        let mut key_pos_in_proj = None;
+        let mut key_positions_in_proj = Vec::with_capacity(key_fids.len());
+        let mut key_slot_to_proj_pos: Vec<Option<usize>> = vec![None; key_fids.len()];
         for idx in 0..sf.nfields() {
             let fid = FieldId(idx);
             if self.proj_cols.contains(fid) {
-                if fid == self.key_col {
-                    key_pos_in_proj = Some(proj_fids.len());
+                if let Some(slot_idx) = key_fids.iter().position(|&kf| kf == fid) {
+                    let proj_pos = proj_fids.len();
+                    key_positions_in_proj.push(proj_pos);
+                    key_slot_to_proj_pos[slot_idx] = Some(proj_pos);
                 }
                 proj_fids.push(fid);
                 names_vec.push(
@@ -879,7 +1004,7 @@ impl<K: MergeKey> Merge<K> {
         let mut payload_proj_positions = Vec::with_capacity(proj_fids.len());
         let mut payload_fids = Vec::with_capacity(proj_fids.len());
         for (proj_i, &fid) in proj_fids.iter().enumerate() {
-            if fid != self.key_col {
+            if !key_fids.contains(&fid) {
                 payload_proj_positions.push(proj_i);
                 payload_fids.push(fid);
             }
@@ -890,8 +1015,10 @@ impl<K: MergeKey> Merge<K> {
             if rs.is_empty() {
                 continue;
             }
-            if let Some(kp) = key_pos_in_proj {
-                stream_col_chunks[s][kp] = std::mem::take(&mut winning_key_chunks[s]);
+            for (slot_idx, opt_proj_pos) in key_slot_to_proj_pos.iter().enumerate() {
+                if let Some(kp) = *opt_proj_pos {
+                    stream_col_chunks[s][kp] = std::mem::take(&mut winning_key_chunks[s][slot_idx]);
+                }
             }
             let run_plan = Arc::clone(&self.runs[s].plan);
             if !payload_fids.is_empty() {
@@ -927,7 +1054,7 @@ impl<K: MergeKey> Merge<K> {
         MergeBatchAssembler::assemble_from_chunks(
             Some(&field_names),
             &col_dtypes,
-            key_pos_in_proj,
+            &key_positions_in_proj,
             &stream_col_chunks,
             &stream_valid,
             root_dt.is_nullable(),

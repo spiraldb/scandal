@@ -30,8 +30,10 @@ use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::aggregate_fn::{
     AggregateFnRef, AggregateFnVTableExt, EmptyOptions, NumericalAggregateOpts,
 };
-use vortex_array::arrays::StructArray;
+use vortex_array::arrays::chunked::ChunkedArrayExt;
+use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_array::arrays::struct_::StructArrayExt;
+use vortex_array::arrays::{Chunked as ChunkedEnc, Dict as DictEnc, DictArray, StructArray};
 use vortex_array::buffer::BufferHandle;
 use vortex_array::builders::{ArrayBuilder, builder_with_capacity_in};
 use vortex_array::dtype::{DType, FieldName, Nullability, StructFields};
@@ -39,7 +41,9 @@ use vortex_array::flatbuffers::array as fba;
 use vortex_array::memory::BufferAllocatorRef;
 use vortex_array::serde::{SerializeOptions, SerializedArray};
 use vortex_array::validity::Validity;
-use vortex_array::{ArrayContext, ArrayRef, IntoArray, MaskFuture, VortexSessionExecute};
+use vortex_array::{
+    ArrayContext, ArrayRef, Canonical, IntoArray, MaskFuture, VortexSessionExecute,
+};
 use vortex_buffer::{Alignment, ByteBuffer, ByteBufferMut};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_file::{Footer, MAGIC_BYTES, SegmentSpec, WriteOptionsSessionExt, WriteStrategyBuilder};
@@ -987,6 +991,7 @@ impl VortexPassthroughWriter {
                     let slot_arr = reader
                         .projection_evaluation(&row_range, &expr, mask)?
                         .await?;
+                    let slot_arr = strip_shared_for_serialize(slot_arr, &self.session)?;
 
                     let bufs = slot_arr.serialize(
                         &self.array_ctx,
@@ -1052,8 +1057,6 @@ impl VortexPassthroughWriter {
         );
         let batch_rows = u64::try_from(batch.len()).unwrap_or(0);
 
-        // Compress `batch` through `vortex-file` into an in-memory mini-file using `zone_block_rows`,
-        // then splice its compressed subtrees into `self.segments` + `self.field_pieces`!
         let strategy = WriteStrategyBuilder::from_session(&self.session)
             .with_row_block_size(self.zone_block_rows)
             .with_data_block_target_bytes(None)
@@ -1288,6 +1291,40 @@ impl VortexPassthroughWriter {
                 let arr = reader
                     .projection_evaluation(&(0..layout.row_count()), &expr, mask)?
                     .await?;
+                if let Some(chunked) = arr.as_opt::<ChunkedEnc>() {
+                    let mut flat_children = Vec::with_capacity(chunked.nchunks());
+                    for sub in chunked.iter_chunks() {
+                        let clean = strip_shared_for_serialize(sub.clone(), &self.session)?;
+                        let bufs = clean.serialize(
+                            &self.array_ctx,
+                            &self.session,
+                            &SerializeOptions {
+                                offset: 0,
+                                include_padding: true,
+                            },
+                        )?;
+                        let align = bufs
+                            .first()
+                            .map_or_else(Alignment::none, ByteBuffer::alignment);
+                        let seg_id = self.segments.append_segment(&bufs, align)?;
+                        flat_children.push(
+                            FlatLayout::new(
+                                u64::try_from(clean.len()).unwrap_or(0),
+                                clean.dtype().clone(),
+                                seg_id,
+                                ReadContext::new(self.array_ctx.to_ids()),
+                            )
+                            .into_layout(),
+                        );
+                    }
+                    return Ok(ChunkedLayout::new(
+                        layout.row_count(),
+                        layout.dtype().clone(),
+                        layout_children(flat_children),
+                    )
+                    .into_layout());
+                }
+                let arr = strip_shared_for_serialize(arr, &self.session)?;
                 let bufs = arr.serialize(
                     &self.array_ctx,
                     &self.session,
@@ -1323,6 +1360,44 @@ impl VortexPassthroughWriter {
             )
         })
     }
+}
+
+/// Unwraps in-memory `vortex.shared` / `vortex.scalar_fn` wrappers attached by `DictLayoutReader`
+/// (e.g. `ScalarFn(GetItem, Shared(StructArray))` around `DictArray::values()`) so `DictArray` can
+/// serialize cleanly into a self-contained `FlatLayout` segment while preserving 100% of dictionary
+/// compression.
+fn strip_shared_for_serialize(arr: ArrayRef, session: &VortexSession) -> VortexResult<ArrayRef> {
+    if let Some(dict) = arr.as_opt::<DictEnc>() {
+        let mut ctx = session.create_execution_ctx();
+        let codes = if contains_unserializable_node(dict.codes()) {
+            dict.codes()
+                .clone()
+                .execute::<Canonical>(&mut ctx)?
+                .into_array()
+        } else {
+            dict.codes().clone()
+        };
+        let vals = dict
+            .values()
+            .clone()
+            .execute::<Canonical>(&mut ctx)?
+            .into_array();
+        return DictArray::try_new(codes, vals).map(IntoArray::into_array);
+    }
+    if contains_unserializable_node(&arr) {
+        let mut ctx = session.create_execution_ctx();
+        return arr.execute::<Canonical>(&mut ctx).map(IntoArray::into_array);
+    }
+    Ok(arr)
+}
+
+fn contains_unserializable_node(arr: &ArrayRef) -> bool {
+    let enc_id = arr.encoding_id();
+    let id = enc_id.as_ref();
+    if id == "vortex.shared" || id == "vortex.scalar_fn" || id == "vortex.chunked" {
+        return true;
+    }
+    arr.children().iter().any(contains_unserializable_node)
 }
 
 struct InMemorySliceSegmentSource {
@@ -1601,8 +1676,8 @@ fn remap_flat_segment_zero_decode(
         );
         let fb_start = raw_segment.len() - 4 - fb_len;
         (
-            raw_segment.slice(0..fb_start),
-            raw_segment.slice(fb_start..fb_start + fb_len),
+            raw_segment.slice_with_alignment(0..fb_start, segment_alignment),
+            raw_segment.slice_with_alignment(fb_start..fb_start + fb_len, Alignment::none()),
         )
     };
 

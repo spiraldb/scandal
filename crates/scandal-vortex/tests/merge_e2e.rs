@@ -36,6 +36,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::task::Poll;
 
+use futures::TryStreamExt;
 use rustc_hash::FxHashMap;
 use vortex_array::aggregate_fn::session::AggregateFnSession;
 use vortex_array::arrays::struct_::StructArrayExt;
@@ -53,21 +54,29 @@ use vortex_array::{ArrayRef, ExecutionCtx, IntoArray, VortexSessionExecute};
 use vortex_buffer::{BitBufferMut, BufferMut, ByteBuffer, ByteBufferMut};
 use vortex_error::{VortexError, VortexResult, vortex_ensure, vortex_err};
 use vortex_expr::stats::StatsSession;
-use vortex_file::{WriteOptionsSessionExt, WriteStrategyBuilder, register_default_encodings};
+use vortex_file::{
+    OpenOptionsSessionExt, WriteOptionsSessionExt, WriteStrategyBuilder, register_default_encodings,
+};
 use vortex_io::runtime::single::block_on as vx_block_on;
 use vortex_io::session::{RuntimeSession, RuntimeSessionExt};
 use vortex_layout::session::LayoutSession;
 use vortex_session::VortexSession;
 
 use scandal::compile::Blueprint;
+use scandal::host::MemoryObjectDriver;
 use scandal::io::{
     ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, ReadResult,
 };
-use scandal::kernel::{MergePolicy, NullsOrder, SortDirection, SortOrder};
+use scandal::kernel::{
+    CompositeKeySpec, MergePolicy, NullsOrder, RowKey, SortDirection, SortKeyColumn, SortOrder,
+};
 use scandal::merge::{CombineMode, Merge, MergeKey, MergeProgress, MergeState, MergeStats};
 use scandal::plan::{ColMask, FieldId, IoCx, Plan};
 use scandal::scan::{OrderMode, Progress, Scan};
-use scandal_vortex::{VortexMergeExt, VortexMergeRun, VortexPlanBuilder};
+use scandal_vortex::{
+    PassthroughRunSource, VortexCompositeMergeExt, VortexMergeExt, VortexMergeRun,
+    VortexPassthroughWriter, VortexPlanBuilder,
+};
 
 const ZONE_ROWS: usize = 512;
 
@@ -1023,5 +1032,600 @@ fn partial_superseded_window_skips_dead_chunk_payload_io_and_filters_live_chunk(
             "Mismatch at key {k}: got {row:?}"
         );
     }
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CompositeLsmRow {
+    tenant_id: Option<String>,
+    ts: Option<i64>,
+    seq: Option<i64>,
+    amount_cents: i64,
+    payload: Option<String>,
+}
+
+fn cmp_composite_oracle(a: &CompositeLsmRow, b: &CompositeLsmRow) -> std::cmp::Ordering {
+    // `(tenant_id ASC NULLS LAST, ts DESC NULLS FIRST, seq ASC NULLS LAST)`
+    use std::cmp::Ordering;
+    let c0 = match (&a.tenant_id, &b.tenant_id) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater, // NULLS LAST
+        (Some(_), None) => Ordering::Less,
+        (Some(sa), Some(sb)) => sa.cmp(sb), // ASC
+    };
+    if c0 != Ordering::Equal {
+        return c0;
+    }
+    let c1 = match (a.ts, b.ts) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Less, // NULLS FIRST
+        (Some(_), None) => Ordering::Greater,
+        (Some(ta), Some(tb)) => tb.cmp(&ta), // DESC!
+    };
+    if c1 != Ordering::Equal {
+        return c1;
+    }
+    match (a.seq, b.seq) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater, // NULLS LAST
+        (Some(_), None) => Ordering::Less,
+        (Some(qa), Some(qb)) => qa.cmp(&qb), // ASC
+    }
+}
+
+fn build_composite_struct_array(rows: &[CompositeLsmRow]) -> VortexResult<StructArray> {
+    use vortex_array::arrays::DecimalArray;
+    use vortex_array::dtype::DecimalDType;
+
+    let dec_dtype = DecimalDType::new(14, 2);
+    let tenant_arr = VarBinViewArray::from_iter(
+        rows.iter().map(|r| r.tenant_id.as_deref()),
+        DType::Utf8(Nullability::Nullable),
+    )
+    .into_array();
+    let ts_arr = PrimitiveArray::from_option_iter(rows.iter().map(|r| r.ts)).into_array();
+    let seq_arr = PrimitiveArray::from_option_iter(rows.iter().map(|r| r.seq)).into_array();
+    let amt_arr = DecimalArray::from_iter(rows.iter().map(|r| r.amount_cents), dec_dtype).into_array();
+    let payload_arr = VarBinViewArray::from_iter(
+        rows.iter().map(|r| r.payload.as_deref()),
+        DType::Utf8(Nullability::Nullable),
+    )
+    .into_array();
+
+    StructArray::try_new(
+        FieldNames::from(["tenant_id", "ts", "seq", "amount", "payload"]),
+        vec![tenant_arr, ts_arr, seq_arr, amt_arr, payload_arr],
+        rows.len(),
+        Validity::NonNullable,
+    )
+}
+
+fn decode_composite_rows(arr: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Vec<CompositeLsmRow>> {
+    use vortex_array::arrays::DecimalArray;
+    use vortex_array::arrays::decimal::DecimalArrayExt;
+
+    let st = arr.clone().execute::<StructArray>(ctx)?;
+    let n = st.len();
+    let t_col = st.unmasked_field(0).clone();
+    let t_mask = t_col.validity()?.execute_mask(n, ctx)?;
+    let t_vbv = t_col.execute::<VarBinViewArray>(ctx)?;
+
+    let ts_col = st.unmasked_field(1).clone();
+    let ts_mask = ts_col.validity()?.execute_mask(n, ctx)?;
+    let ts_prim = ts_col.execute::<PrimitiveArray>(ctx)?;
+    let ts_sl = ts_prim.as_slice::<i64>();
+
+    let seq_col = st.unmasked_field(2).clone();
+    let seq_mask = seq_col.validity()?.execute_mask(n, ctx)?;
+    let seq_prim = seq_col.execute::<PrimitiveArray>(ctx)?;
+    let seq_sl = seq_prim.as_slice::<i64>();
+
+    let amt_dec = st.unmasked_field(3).clone().execute::<DecimalArray>(ctx)?;
+    let amt_buf = amt_dec.buffer::<i64>();
+    let amt_sl = amt_buf.as_slice();
+
+    let p_col = st.unmasked_field(4).clone();
+    let p_mask = p_col.validity()?.execute_mask(n, ctx)?;
+    let p_vbv = p_col.execute::<VarBinViewArray>(ctx)?;
+
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let tenant_id = if t_mask.value(i) {
+            Some(
+                std::str::from_utf8(t_vbv.bytes_at(i).as_slice())
+                    .map_err(|e| vortex_err!("{e}"))?
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
+        let ts = ts_mask.value(i).then(|| ts_sl[i]);
+        let seq = seq_mask.value(i).then(|| seq_sl[i]);
+        let payload = if p_mask.value(i) {
+            Some(
+                std::str::from_utf8(p_vbv.bytes_at(i).as_slice())
+                    .map_err(|e| vortex_err!("{e}"))?
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
+        out.push(CompositeLsmRow {
+            tenant_id,
+            ts,
+            seq,
+            amount_cents: amt_sl[i],
+            payload,
+        });
+    }
+    Ok(out)
+}
+
+#[test]
+fn composite_vortex_row_merge_policies_mixed_nulls_and_passthrough_soundness() -> VortexResult<()> {
+
+    let session = make_vortex_session();
+    let mut ctx = session.create_execution_ctx();
+    let zone_rows = 64usize;
+
+    let key_spec = CompositeKeySpec::try_new([
+        SortKeyColumn::ascending(FieldId(0)).with_nulls(NullsOrder::Last),
+        SortKeyColumn::descending(FieldId(1)).with_nulls(NullsOrder::First),
+        SortKeyColumn::ascending(FieldId(2)).with_nulls(NullsOrder::Last),
+    ])?;
+
+    // Design 3 sorted runs (`zone_rows = 64`) specifically testing EVERY composite edge case:
+    // - Run 0 Zone 0: `tenant_id = "00_cold_a"` (64 rows) -> strictly disjoint leading key -> MUST emit `PassthroughZone`!
+    // - Run 0 Zone 1: `tenant_id = "10_tie"` with `ts` in `[199..=136]` (DESC!)
+    // - Run 1 Zone 0: `tenant_id = "10_tie"` with `ts` in `[300..=237]` (DESC!)
+    //   CRITICAL SOUNDNESS TRAP: Run 0 Zone 1 and Run 1 Zone 0 have DISJOINT secondary keys (`ts`),
+    //   and Run 0 is stream 0 while Run 1 is stream 1, EXCEPT in `ts DESC` order Run 1's `ts=300..237`
+    //   sorts BEFORE Run 0's `ts=199..136`! Because leading key `"10_tie"` ties across both zones,
+    //   `PassthroughZone` MUST NOT prematurely emit Run 0 Zone 1 before Run 1 Zone 0!
+    // - Overlapping hot window (`tenant_id = "20_hot"` + trailing `tenant_id = NULL` with mixed
+    //   `ts = NULL` (`NULLS FIRST`) and `seq = NULL` (`NULLS LAST`)) across all 3 runs with
+    //   duplicate composite keys so `KeepAll`, `LastWriteWins`, and `Combine` (`Decimal` sum + `LatestNonNull` payload)
+    //   are all differentially verified!
+    // - Run 2 Zone 2: `tenant_id = "90_cold_z"` (64 rows, non-null) -> strictly after `"20_hot"` and BEFORE
+    //   Run 0/1's `NULL` tenant (`NULLS LAST`) -> wait: Run 0 & 1 have `NULL` in their final zone, so
+    //   let's place `"90_cold_z"` BEFORE any `NULL` zone, and give Run 2 a disjoint `"05_cold_b"` zone too!
+
+    let mut r0 = Vec::new();
+    // Run 0 Zone 0 (64 rows): disjoint `"00_cold_a"` -> PassthroughZone!
+    for i in 0..64_i64 {
+        r0.push(CompositeLsmRow {
+            tenant_id: Some("00_cold_a".to_owned()),
+            ts: Some(1_000 - i),
+            seq: Some(i),
+            amount_cents: 100 + i,
+            payload: Some(format!("r0-cold-{i}")),
+        });
+    }
+    // Run 0 Zone 1 (64 rows): `"10_tie"` with `ts = 199..=136` (sorts AFTER Run 1's `ts = 300..=237`!)
+    for i in 0..64_i64 {
+        r0.push(CompositeLsmRow {
+            tenant_id: Some("10_tie".to_owned()),
+            ts: Some(199 - i),
+            seq: Some(1),
+            amount_cents: 500,
+            payload: Some(format!("r0-tie-{i}")),
+        });
+    }
+    // Run 0 Zone 2 (64 rows): `"20_hot"` + trailing `tenant_id = NULL` (`NULLS LAST`)
+    for i in 0..48_i64 {
+        r0.push(CompositeLsmRow {
+            tenant_id: Some("20_hot".to_owned()),
+            ts: if i < 4 { None } else { Some(500 - i * 2) },
+            seq: if i % 7 == 0 { None } else { Some(i % 3) },
+            amount_cents: 1_000 + i * 10,
+            payload: Some(format!("r0-hot-{i}")),
+        });
+    }
+    for i in 0..16_i64 {
+        r0.push(CompositeLsmRow {
+            tenant_id: None,
+            ts: if i < 2 { None } else { Some(100 - i) },
+            seq: Some(i),
+            amount_cents: 50,
+            payload: Some(format!("r0-nulltenant-{i}")),
+        });
+    }
+    r0.sort_by(cmp_composite_oracle);
+
+    let mut r1 = Vec::new();
+    // Run 1 Zone 0 (64 rows): `"10_tie"` with `ts = 300..=237` (disjoint secondary key, tying leading key!)
+    for i in 0..64_i64 {
+        r1.push(CompositeLsmRow {
+            tenant_id: Some("10_tie".to_owned()),
+            ts: Some(300 - i),
+            seq: Some(1),
+            amount_cents: 700,
+            payload: Some(format!("r1-tie-{i}")),
+        });
+    }
+    // Run 1 Zone 1 (64 rows): `"20_hot"` + `tenant_id = NULL` overlapping Run 0 Zone 2!
+    for i in 0..48_i64 {
+        r1.push(CompositeLsmRow {
+            tenant_id: Some("20_hot".to_owned()),
+            ts: if i < 4 { None } else { Some(500 - i * 2) },
+            seq: if i % 7 == 0 { None } else { Some(i % 3) },
+            amount_cents: 2_000 + i * 10,
+            payload: if i % 2 == 0 {
+                None // partial-row NULL in newer run to exercise `LatestNonNull`!
+            } else {
+                Some(format!("r1-hot-{i}"))
+            },
+        });
+    }
+    for i in 0..16_i64 {
+        r1.push(CompositeLsmRow {
+            tenant_id: None,
+            ts: if i < 2 { None } else { Some(100 - i) },
+            seq: Some(i),
+            amount_cents: 75,
+            payload: Some(format!("r1-nulltenant-{i}")),
+        });
+    }
+    r1.sort_by(cmp_composite_oracle);
+
+    let mut r2 = Vec::new();
+    // Run 2 Zone 0 (64 rows): disjoint `"05_cold_b"` -> PassthroughZone!
+    for i in 0..64_i64 {
+        r2.push(CompositeLsmRow {
+            tenant_id: Some("05_cold_b".to_owned()),
+            ts: Some(9_000 - i),
+            seq: Some(0),
+            amount_cents: 300 + i,
+            payload: Some(format!("r2-coldb-{i}")),
+        });
+    }
+    // Run 2 Zone 1 (64 rows): `"20_hot"` overlapping Run 0 & Run 1 (every even index collides!)
+    for i in 0..64_i64 {
+        r2.push(CompositeLsmRow {
+            tenant_id: Some("20_hot".to_owned()),
+            ts: if i < 2 { None } else { Some(500 - i * 4) },
+            seq: if (i * 2) % 7 == 0 && i < 24 {
+                None
+            } else {
+                Some((i * 2) % 3)
+            },
+            amount_cents: 4_000 + i,
+            payload: Some(format!("r2-hot-{i}")),
+        });
+    }
+    r2.sort_by(cmp_composite_oracle);
+
+    // Ensure within each run, keys are unique so LWW/Combine within-run assumption holds!
+    let dedup_run = |mut v: Vec<CompositeLsmRow>| {
+        v.sort_by(cmp_composite_oracle);
+        let mut unique = Vec::with_capacity(v.len());
+        for (idx, mut row) in v.into_iter().enumerate() {
+            if unique
+                .last()
+                .is_some_and(|prev| cmp_composite_oracle(prev, &row) == std::cmp::Ordering::Equal)
+            {
+                row.seq = Some(10_000 + idx as i64);
+            }
+            unique.push(row);
+        }
+        unique.sort_by(cmp_composite_oracle);
+        unique
+    };
+    // Keep exact 64-row zone boundaries for `"00_cold_a"`, `"05_cold_b"`, and `"10_tie"`!
+    let r0 = {
+        let mut z0 = r0[0..64].to_vec();
+        let mut z1 = r0[64..128].to_vec();
+        let mut z2 = dedup_run(r0[128..].to_vec());
+        z0.append(&mut z1);
+        z0.append(&mut z2);
+        z0
+    };
+    let r1 = {
+        let mut z0 = r1[0..64].to_vec();
+        let mut z1 = dedup_run(r1[64..].to_vec());
+        z0.append(&mut z1);
+        z0
+    };
+    let r2 = {
+        let mut z0 = r2[0..64].to_vec();
+        let mut z1 = dedup_run(r2[64..].to_vec());
+        z0.append(&mut z1);
+        z0
+    };
+
+    let files = vec![
+        (
+            "comp_r0.vortex".to_owned(),
+            write_vortex_zoned(&session, build_composite_struct_array(&r0)?, zone_rows)?,
+        ),
+        (
+            "comp_r1.vortex".to_owned(),
+            write_vortex_zoned(&session, build_composite_struct_array(&r1)?, zone_rows)?,
+        ),
+        (
+            "comp_r2.vortex".to_owned(),
+            write_vortex_zoned(&session, build_composite_struct_array(&r2)?, zone_rows)?,
+        ),
+    ];
+
+    let build_oracle = |policy: MergePolicy, combine_mode: CombineMode| -> Vec<CompositeLsmRow> {
+        let all_runs = [&r0, &r1, &r2];
+        let mut tagged: Vec<(usize, CompositeLsmRow)> = Vec::new();
+        for (s_idx, run) in all_runs.iter().enumerate() {
+            for row in *run {
+                tagged.push((s_idx, row.clone()));
+            }
+        }
+        tagged.sort_by(|(sa, ra), (sb, rb)| {
+            cmp_composite_oracle(ra, rb).then_with(|| sa.cmp(sb))
+        });
+
+        match policy {
+            MergePolicy::KeepAll => tagged.into_iter().map(|(_, r)| r).collect(),
+            MergePolicy::LastWriteWins => {
+                let mut out: Vec<CompositeLsmRow> = Vec::new();
+                for (_, row) in tagged {
+                    if let Some(last) = out.last_mut()
+                        && cmp_composite_oracle(last, &row) == std::cmp::Ordering::Equal
+                    {
+                        *last = row;
+                    } else {
+                        out.push(row);
+                    }
+                }
+                out
+            }
+            MergePolicy::Combine => {
+                let mut out: Vec<CompositeLsmRow> = Vec::new();
+                for (_, row) in tagged {
+                    if let Some(last) = out.last_mut()
+                        && cmp_composite_oracle(last, &row) == std::cmp::Ordering::Equal
+                    {
+                        match combine_mode {
+                            CombineMode::SumNumeric => {
+                                last.amount_cents += row.amount_cents;
+                                if row.payload.is_some() {
+                                    last.payload = row.payload;
+                                }
+                            }
+                            CombineMode::LatestNonNull => {
+                                last.amount_cents = row.amount_cents;
+                                if row.payload.is_some() {
+                                    last.payload = row.payload;
+                                }
+                            }
+                        }
+                    } else {
+                        out.push(row);
+                    }
+                }
+                out
+            }
+        }
+    };
+
+    for (policy, combine_mode) in [
+        (MergePolicy::KeepAll, CombineMode::SumNumeric),
+        (MergePolicy::LastWriteWins, CombineMode::SumNumeric),
+        (MergePolicy::Combine, CombineMode::SumNumeric),
+        (MergePolicy::Combine, CombineMode::LatestNonNull),
+    ] {
+        let (sched, obj_map, runs, _) = open_vortex_runs_on_shared_scheduler(&session, &files)?;
+        let pt_sources: Vec<PassthroughRunSource> =
+            runs.iter().map(PassthroughRunSource::from).collect();
+        let dtype = pt_sources[0].footer.dtype().clone();
+
+        let mut merge = Merge::<RowKey>::open_vortex_composite_runs(
+            runs,
+            key_spec.clone(),
+            ColMask::all(),
+            policy,
+            Arc::clone(&sched),
+        )?
+        .with_combine_mode(combine_mode);
+
+        let mem_driver = MemoryObjectDriver::new();
+        for (i, (_, buf)) in files.iter().enumerate() {
+            mem_driver.insert(pt_sources[i].object_id, bytes::Bytes::copy_from_slice(buf.as_slice()));
+        }
+
+        let writer = VortexPassthroughWriter::try_with_zone_block_rows(
+            session.clone(),
+            pt_sources,
+            dtype,
+            zone_rows,
+        )?;
+        let temp_file = tempfile::NamedTempFile::new().map_err(|e| vortex_err!("{e}"))?;
+        let out_path = temp_file.path().to_path_buf();
+
+        let res = vx_block_on(|handle| {
+            let sess = session.clone().with_handle(handle);
+            let _ = sess;
+            let out_p = out_path.clone();
+            async move {
+                let mut out_buf = ByteBufferMut::empty();
+                let res = writer
+                    .compact(&mut merge, &sched, &mem_driver, &mut out_buf)
+                    .await?;
+                std::fs::write(&out_p, out_buf.freeze().as_slice())
+                    .map_err(|e| vortex_err!("{e}"))?;
+                Ok::<_, VortexError>(res)
+            }
+        })?;
+        let _ = &obj_map;
+
+        // Exactly the 2 disjoint leading-key zones (`"00_cold_a"` and `"05_cold_b"`) MUST be
+        // emitted as zero-decode `PassthroughZone`s, while `"10_tie"` (tying leading key with
+        // inverted `ts DESC` secondary order!) MUST be merged!
+        vortex_ensure!(
+            res.write_stats.passthrough_zones == 2 && res.write_stats.passthrough_bytes_copied > 0,
+            "[{policy:?}/{combine_mode:?}] expected exactly 2 composite PassthroughZones, got {:?}",
+            res.write_stats
+        );
+
+        let compacted_rows = vx_block_on(|handle| {
+            let sess = session.clone().with_handle(handle);
+            let out_p = out_path.clone();
+            async move {
+                let vxf = sess.open_options().open_path(&out_p).await?;
+                let chunks: Vec<ArrayRef> = vxf.scan()?.into_array_stream()?.try_collect().await?;
+                let mut local_ctx = sess.create_execution_ctx();
+                let mut decoded = Vec::new();
+                for ch in chunks {
+                    decoded.extend(decode_composite_rows(&ch, &mut local_ctx)?);
+                }
+                Ok::<_, VortexError>(decoded)
+            }
+        })?;
+        let _ = &mut ctx;
+
+        let expected = build_oracle(policy, combine_mode);
+        vortex_ensure!(
+            compacted_rows == expected,
+            "[{policy:?}/{combine_mode:?}] composite compaction output diverged from oracle (got {} rows, expected {} rows)",
+            compacted_rows.len(),
+            expected.len()
+        );
+    }
+
+    Ok(())
+}
+
+/// Regression test exercising `VortexPassthroughWriter` on 2,048-row composite `(tenant_id ASC, ts DESC)`
+/// SST runs where low-cardinality `tenant_id` triggers `DictLayout` (`ScalarFn(GetItem, Shared)`)
+/// inside `WriteStrategyBuilder` during hot-zone recompression.
+#[test]
+fn composite_low_cardinality_dict_layout_passthrough_writer_roundtrip() -> VortexResult<()> {
+    let session = make_vortex_session();
+    let zone_rows = 8_192usize;
+    let key_spec = CompositeKeySpec::try_new(vec![
+        SortKeyColumn::new(FieldId(0), SortOrder::ascending_sql()),
+        SortKeyColumn::new(
+            FieldId(1),
+            SortOrder {
+                direction: SortDirection::Descending,
+                nulls: NullsOrder::First,
+                null_eq: true,
+                nan_eq: true,
+            },
+        ),
+    ])?;
+
+    let make_run = |cold_slot: usize, run_idx: usize| -> Vec<CompositeLsmRow> {
+        let mut rows = Vec::with_capacity(zone_rows * 2);
+        // Zone 0: disjoint cold tenant range -> PassthroughZone.
+        for r in 0..zone_rows {
+            let sub = r / 256;
+            let within = (r % 256) as i64;
+            rows.push(CompositeLsmRow {
+                tenant_id: Some(format!("tenant-cold-{cold_slot:02}-sub-{sub:02}")),
+                ts: Some(1_700_000_000 - within * 10),
+                seq: Some((run_idx as i64) * 100_000 + (r as i64)),
+                amount_cents: ((r + 1) * 10) as i64,
+                payload: Some(format!("cold-r{run_idx}-{r}")),
+            });
+        }
+        // Zone 1: overlapping low-cardinality hot tenants (`4` unique strings across 1,024 rows)
+        // forcing `BtrBlocks` / `WriteStrategyBuilder` to choose `DictLayout`!
+        for r in 0..zone_rows {
+            let pos = r + run_idx * 64;
+            let tenant_num = pos / 256;
+            let within = (pos % 256) as i64;
+            rows.push(CompositeLsmRow {
+                tenant_id: Some(format!("tenant-hot-{tenant_num:05}")),
+                ts: Some(1_700_000_000 - within * 10),
+                seq: Some((run_idx as i64) * 100_000 + 10_000 + (r as i64)),
+                amount_cents: ((r + 1) * 25) as i64,
+                payload: Some(format!("hot-r{run_idx}-{r}")),
+            });
+        }
+        rows
+    };
+
+    let r0 = make_run(0, 0);
+    let r1 = make_run(1, 1);
+    let files = vec![
+        (
+            "dict_comp_r0.vortex".to_owned(),
+            write_vortex_zoned(&session, build_composite_struct_array(&r0)?, zone_rows)?,
+        ),
+        (
+            "dict_comp_r1.vortex".to_owned(),
+            write_vortex_zoned(&session, build_composite_struct_array(&r1)?, zone_rows)?,
+        ),
+    ];
+
+    for policy in [MergePolicy::KeepAll, MergePolicy::LastWriteWins] {
+        let (sched, _map, runs, _) = open_vortex_runs_on_shared_scheduler(&session, &files)?;
+        let pt_sources: Vec<PassthroughRunSource> =
+            runs.iter().map(PassthroughRunSource::from).collect();
+        let dtype = pt_sources[0].footer.dtype().clone();
+
+        let mut merge = Merge::<RowKey>::open_vortex_composite_runs(
+            runs,
+            key_spec.clone(),
+            ColMask::all(),
+            policy,
+            Arc::clone(&sched),
+        )?;
+        let mem_driver = MemoryObjectDriver::new();
+        for (i, (_, buf)) in files.iter().enumerate() {
+            mem_driver.insert(
+                pt_sources[i].object_id,
+                bytes::Bytes::copy_from_slice(buf.as_slice()),
+            );
+        }
+
+        let temp_file = tempfile::NamedTempFile::new().map_err(|e| vortex_err!("{e}"))?;
+        let out_path = temp_file.path().to_path_buf();
+        let sess_for_write = session.clone();
+
+        let res = vx_block_on(|handle| {
+            let sess = sess_for_write.with_handle(handle);
+            let out_p = out_path.clone();
+            async move {
+                let writer = VortexPassthroughWriter::try_with_zone_block_rows(
+                    sess,
+                    pt_sources,
+                    dtype,
+                    zone_rows,
+                )?;
+                let mut out_buf = ByteBufferMut::empty();
+                let res = writer
+                    .compact(&mut merge, &sched, &mem_driver, &mut out_buf)
+                    .await?;
+                std::fs::write(&out_p, out_buf.freeze().as_slice())
+                    .map_err(|e| vortex_err!("{e}"))?;
+                Ok::<_, VortexError>(res)
+            }
+        })?;
+
+        vortex_ensure!(
+            res.write_stats.passthrough_zones == 2 && res.write_stats.passthrough_bytes_copied > 0,
+            "expected 2 passthrough zones on dict composite test, got {:?}",
+            res.write_stats
+        );
+
+        let compacted_count = vx_block_on(|handle| {
+            let sess = session.clone().with_handle(handle);
+            let out_p = out_path.clone();
+            async move {
+                let vxf = sess.open_options().open_path(&out_p).await?;
+                let chunks: Vec<ArrayRef> = vxf.scan()?.into_array_stream()?.try_collect().await?;
+                Ok::<_, VortexError>(chunks.iter().map(ArrayRef::len).sum::<usize>())
+            }
+        })?;
+
+        let expected_count = match policy {
+            MergePolicy::KeepAll => zone_rows * 4,
+            // 2 * 1024 cold rows + (1024 + 64) unique hot rows!
+            MergePolicy::LastWriteWins | MergePolicy::Combine => zone_rows * 2 + zone_rows + 64,
+        };
+        vortex_ensure!(
+            compacted_count == expected_count,
+            "[{policy:?}] expected {expected_count} rows, got {compacted_count}"
+        );
+    }
+
     Ok(())
 }

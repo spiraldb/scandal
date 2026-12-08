@@ -1,20 +1,25 @@
-//! Typed ordered `MergeKey` extraction and null-aware `SortOrder` comparator for Driver 3 (`Merge`).
+//! Typed ordered `MergeKey` extraction, zero-alloc `RowKeyTable` support, and null-aware
+//! `SortOrder` comparator for Driver 3 (`Merge`).
 
 use std::cmp::Ordering;
 
 use vortex_array::arrays::chunked::ChunkedArrayExt;
-use vortex_array::arrays::{Chunked, PrimitiveArray, VarBinViewArray};
+use vortex_array::arrays::{Chunked, ChunkedArray, PrimitiveArray, VarBinViewArray};
 use vortex_array::validity::Validity;
-use vortex_array::{ArrayRef, ExecutionCtx};
+use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_buffer::BufferMut;
 use vortex_error::VortexResult;
+use vortex_row::{RowEncoder, RowSortField};
 
-use crate::kernel::{NullsOrder, ProbeKey, SortOrder};
+use crate::kernel::{NullsOrder, ProbeKey, RowKey, RowKeyTable, SortDirection, SortOrder};
 
-/// Zero-copy non-null view vs nullable fallback for decoded `MergeKey` columns.
+/// Zero-copy non-null primitive slice, zero-per-row-alloc `vortex-row` table, or nullable fallback
+/// for decoded `MergeKey` columns.
 pub enum ExtractedKeys<K> {
     /// Zero-copy `PrimitiveArray` slice when `mask.all_true()` (zero heap allocation!).
     NonNullPrim(PrimitiveArray),
+    /// Contiguous `vortex-row` `ListView<u8>` buffer table (`0` per-row `String`/`Vec<u8>` allocations!).
+    RowEncoded(RowKeyTable),
     /// General nullable or owned key vector (`None` = SQL `NULL`).
     Nullable(Vec<Option<K>>),
 }
@@ -50,10 +55,49 @@ pub trait MergeKey: ProbeKey + Send + Sync + 'static {
         Ok(ExtractedKeys::Nullable(out))
     }
 
+    /// Extracts keys with access to the column's [`SortOrder`], enabling `String`/`Vec<u8>`/`RowKey`
+    /// to encode directly into a contiguous [`RowKeyTable`] via `vortex-row` with **zero per-row
+    /// `String`/`Vec<u8>` heap allocations**!
+    fn extract_keys_ordered_from_chunks(
+        chunks: &[ArrayRef],
+        _order: SortOrder,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ExtractedKeys<Self>> {
+        Self::extract_keys_from_chunks(chunks, ctx)
+    }
+
     /// Borrows the underlying slice of `PrimitiveArray` when `Self` is a native primitive key.
     fn borrow_prim_slice(_prim: &PrimitiveArray) -> Option<&[Self]> {
         None
     }
+}
+
+fn encode_single_col_chunks_to_row_table(
+    chunks: &[ArrayRef],
+    order: SortOrder,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<RowKeyTable> {
+    if chunks.is_empty() {
+        return Ok(RowKeyTable::empty());
+    }
+    let arr = if chunks.len() == 1 {
+        chunks[0].clone()
+    } else {
+        let dt = chunks[0].dtype().clone();
+        ChunkedArray::try_new(chunks.to_vec(), dt)?
+            .into_array()
+            .execute::<Canonical>(ctx)?
+            .into_array()
+    };
+    if arr.is_empty() {
+        return Ok(RowKeyTable::empty());
+    }
+    let field = RowSortField::new(
+        matches!(order.direction, SortDirection::Descending),
+        matches!(order.nulls, NullsOrder::First),
+    );
+    let lv = RowEncoder::new([field]).encode(&[arr], ctx)?;
+    RowKeyTable::from_list_view(lv, ctx)
 }
 
 /// Null-aware wrapper around `K` ordered according to an explicit [`SortOrder`].
@@ -227,5 +271,73 @@ impl MergeKey for String {
             }
         }
         Ok(out)
+    }
+
+    fn extract_keys_ordered_from_chunks(
+        chunks: &[ArrayRef],
+        order: SortOrder,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ExtractedKeys<Self>> {
+        let table = encode_single_col_chunks_to_row_table(chunks, order, ctx)?;
+        Ok(ExtractedKeys::RowEncoded(table))
+    }
+}
+
+impl MergeKey for Vec<u8> {
+    fn extract_column(arr: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Vec<Option<Self>>> {
+        let len = arr.len();
+        let mask = arr.validity()?.execute_mask(len, ctx)?;
+        let vbv = arr.clone().execute::<VarBinViewArray>(ctx)?;
+        let mut out = Vec::with_capacity(len);
+        let all_valid = mask.all_true();
+        for idx in 0..len {
+            if all_valid || mask.value(idx) {
+                out.push(Some(vbv.bytes_at(idx).as_slice().to_vec()));
+            } else {
+                out.push(None);
+            }
+        }
+        Ok(out)
+    }
+
+    fn extract_keys_ordered_from_chunks(
+        chunks: &[ArrayRef],
+        order: SortOrder,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ExtractedKeys<Self>> {
+        let table = encode_single_col_chunks_to_row_table(chunks, order, ctx)?;
+        Ok(ExtractedKeys::RowEncoded(table))
+    }
+}
+
+impl MergeKey for RowKey {
+    fn extract_column(arr: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Vec<Option<Self>>> {
+        let table = encode_single_col_chunks_to_row_table(
+            std::slice::from_ref(arr),
+            SortOrder::ascending_sql(),
+            ctx,
+        )?;
+        Ok((0..table.len()).map(|i| Some(table.key_at(i))).collect())
+    }
+
+    fn extract_keys_fast(
+        arr: &ArrayRef,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ExtractedKeys<Self>> {
+        let table = encode_single_col_chunks_to_row_table(
+            std::slice::from_ref(arr),
+            SortOrder::ascending_sql(),
+            ctx,
+        )?;
+        Ok(ExtractedKeys::RowEncoded(table))
+    }
+
+    fn extract_keys_ordered_from_chunks(
+        chunks: &[ArrayRef],
+        order: SortOrder,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ExtractedKeys<Self>> {
+        let table = encode_single_col_chunks_to_row_table(chunks, order, ctx)?;
+        Ok(ExtractedKeys::RowEncoded(table))
     }
 }
