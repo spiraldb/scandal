@@ -1,0 +1,92 @@
+<!doctype html>
+<!-- Chapter skeleton for The ScanDAL Explainer. Copy to <chapter>.html; see WRITERS.md.
+     Replace every "Planning"/"plan" placeholder. Keep the head, the script list and the footer exactly. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>Statistics prove zones out, and sometimes in · The ScanDAL Explainer</title>
+<link rel="icon" href="assets/favicon.svg">
+<link rel="stylesheet" href="styles.css">
+<style>
+/* Chapter figure CSS: scoped under #fig-<slug>, --sp-* tokens and styles.css classes only, no colour literals. */
+#fig-zone-strip .zone-strip:focus-visible { outline: 2px solid var(--sp-focus-ring); }
+</style>
+</head>
+<body data-chapter="plan">
+<a class="skip-link" href="#main">Skip to content</a>
+<div id="sp-topbar"></div>
+<main id="main" class="page">
+  <header class="chapter-head">
+    <p class="eyebrow">Chapter 4</p>
+    <h1>Statistics prove zones out, and sometimes in</h1>
+    <p class="lede">One or two sentences: the promise of the chapter.</p>
+    <dl class="chapter-reqs">
+      <dt>You need</dt><dd><a class="term" data-term="zone" href="glossary.html#g-zone">zone</a>, <a class="term" data-term="conjunct" href="glossary.html#g-conjunct">conjunct</a></dd>
+      <dt>You get</dt><dd>falsify, satisfy, runtime filter, row set</dd>
+    </dl>
+  </header>
+  <nav class="toc" aria-label="On this page"></nav>
+
+  <section class="prose">
+    <h2 id="falsify">Falsify: no row in this zone can match</h2>
+    <p>First use of a term on the page is a link: <a class="term" data-term="falsify" href="glossary.html#g-falsify">falsify</a>. Numbers come from data.js: Q6 keeps <span class="num" data-num="q6.zones.kept">140</span> of <span class="num" data-num="q6.zones.total">733</span> zones. Benchmark ids go through labels: <span data-label="df-parquet">DataFusion's built-in Parquet scan</span>.</p>
+    <h3 id="floats">Floats, NaN and signed zero</h3>
+    <p>…</p>
+  </section>
+
+  <figure class="fig" id="fig-zone-strip" data-fig="4.1" data-h="360" data-h-sm="420">
+    <div class="fig-controls" role="group" aria-label="Zone strip controls">
+      <div class="seg" role="radiogroup" aria-label="Granularity">
+        <button type="button" role="radio" aria-checked="true" data-value="zone">Zones (8,192)</button>
+        <button type="button" role="radio" aria-checked="false" data-value="rg">Row groups (122,880)</button>
+      </div>
+      <label class="range">Date window <input type="range" min="0" max="100" value="30"></label>
+      <button type="button" class="btn">Reset</button>
+    </div>
+    <div class="fig-stage"></div>
+    <div class="fig-readout" aria-live="polite"></div>
+    <figcaption><span class="fig-num">Figure 4.1</span>What to notice, in one sentence.</figcaption>
+  </figure>
+
+  <aside class="thread" data-stage="2">
+    <p class="eyebrow">Worked example · Q6 · stage 2 of 6</p>
+    <div class="thread-body"><p>…</p></div>
+    <div class="thread-table"></div>
+  </aside>
+
+  <section class="internals" data-for="datafusion" id="int-dynfilter">
+    <h3>How this maps to DynamicFilterPhysicalExpr</h3>
+    <p>…</p>
+  </section>
+
+  <aside class="in-code">
+    <header><span class="crate">vortex-scan</span><code class="path">crates/scandal/src/scan/worker.rs</code><code class="sym">Worker::expand_scout</code><span class="loc">L471 @ a814d0b</span></header>
+    <pre><code>// at most 14 lines, elided with // …</code></pre>
+  </aside>
+
+  <aside class="note prior"><p class="eyebrow">Prior art</p><p>…</p></aside>
+
+  <section class="limits">
+    <h2 id="limits">What is not built</h2>
+    <ul><li>…</li></ul>
+  </section>
+</main>
+<div id="sp-chapter-foot"></div>
+<noscript><nav class="noscript-nav" aria-label="Chapters">Chapters: <a href="index.html">Overview</a> · <a href="why.html">1 Why</a> · <a href="vortex.html">2 Vortex</a> · <a href="interface.html">3 Interface</a> · <a href="plan.html">4 Planning</a> · <a href="execution.html">5 Execution</a> · <a href="io.html">6 I/O</a> · <a href="patterns.html">7 Patterns</a> · <a href="evidence.html">8 Evidence</a> · <a href="glossary.html">Glossary</a></nav></noscript>
+<script src="data.js"></script>
+<script src="glossary.js"></script>
+<script src="glossary/why.js"></script>
+<script src="glossary/vortex.js"></script>
+<script src="glossary/interface.js"></script>
+<script src="glossary/plan.js"></script>
+<script src="glossary/execution.js"></script>
+<script src="glossary/io.js"></script>
+<script src="glossary/patterns.js"></script>
+<script src="glossary/evidence.js"></script>
+<script src="shell.js"></script>
+<script src="fig.js"></script>
+<script src="figs/plan.js"></script>
+</body>
+</html>

@@ -1,16 +1,17 @@
-// Glossary entries owned by patterns.html. Each def <= 40 words.
+// Glossary entries owned by patterns.html. Only the patterns chapter edits this file.
+// Each def: at most 40 words, plain text. "where" is the chapter section that defines the term.
 SCANDAL_GLOSSARY.define("patterns", {
-  "point-lookup": { def: "Fetching sparse rows by global row ID or indexed key in batched waves over S3FifoCache.", where: "patterns.html#probe", code: "Probe" },
-  "wave": { def: "A bounded batch of point lookups sorted and deduplicated by chunk to coalesce random reads.", where: "patterns.html#probe", code: "WaveExecState" },
-  "sorted-probe": { def: "Forward-only driver matching a sorted key stream against zone bounds for semi-joins and anti-joins.", where: "patterns.html#sorted-probe", code: "SortedProbe" },
-  "semi-join": { def: "Returning table rows whose key appears in a sorted probe stream (MatchMode::Include).", where: "patterns.html#sorted-probe", code: "MatchMode::Include" },
-  "anti-join": { def: "Returning table rows absent from a sorted probe stream while skipping unmatched zones (MatchMode::Exclude).", where: "patterns.html#sorted-probe", code: "MatchMode::Exclude" },
-  "gallop": { def: "Exponential-then-binary search advancing monotonically across zone bounds in O(K log(Z/K)) comparisons.", where: "patterns.html#sorted-probe", code: "ZoneGallop" },
-  "k-way-merge": { def: "Compacting K sorted runs into one sorted stream by combining zero-decode passthrough zones with overlap clusters.", where: "patterns.html#merge", code: "Merge" },
-  "loser-tree": { def: "Tournament tree maintaining the smallest front key and runner-up across K sorted runs in O(log K) comparisons.", where: "patterns.html#merge", code: "LoserTree" },
-  "passthrough-zone": { def: "Non-null zone whose max key strictly precedes every other run's front min key, spliced raw without decoding.", where: "patterns.html#merge", code: "PassthroughZone" },
-  "merge-policy": { def: "Duplicate-key semantics across overlapping runs: KeepAll, LastWriteWins or Combine.", where: "patterns.html#merge", code: "MergePolicy" },
-  "positional-delete": { def: "Iceberg v2 delete file listing sorted deleted row positions per data file, subtracted asynchronously via Plan::Deleted.", where: "patterns.html#deletes", code: "DeleteSource" },
-  "deletion-vector": { def: "Iceberg v3 Roaring bitmap of deleted row positions applied in 64-row word masks before column reads.", where: "patterns.html#deletes", code: "RowSet::Roaring" },
-  "split": { def: "Row-balanced partition produced from cached zone stats and delete cardinalities with zero remote data GETs.", where: "patterns.html#split", code: "Splitter" }
+  "point-lookup": { def: "A read that fetches a handful of rows by row id or key instead of scanning. The Probe driver serves point lookups in waves over a segment cache.", where: "patterns.html#probe", code: "Probe" },
+  "wave": { def: "A batch of point lookups executed together. Probe queues waves first in, first out and runs one at a time; each wave sorts and deduplicates its row ids per chunk and submits the reads as one batch.", where: "patterns.html#probe", code: "WaveExecState" },
+  "sorted-probe": { def: "The driver that matches a sorted key stream against a file's zones with a forward-only cursor. It returns the matching rows, or in Exclude mode every other row.", where: "patterns.html#sorted-probe", code: "SortedProbe" },
+  "semi-join": { def: "A join that keeps the rows of one input that have at least one match in the other, and returns no columns from the match. SortedProbe runs it as MatchMode::Include.", where: "patterns.html#sorted-probe", code: "MatchMode::Include" },
+  "anti-join": { def: "A join that keeps the rows of one input that have no match in the other. SortedProbe runs it as MatchMode::Exclude, emitting all rows of a chunk except the matched ones.", where: "patterns.html#sorted-probe", code: "MatchMode::Exclude" },
+  "gallop": { def: "Exponential-then-binary search from a cursor that only moves forward: probe 1, 2, 4 zones ahead until the predicate flips, then bisect. Cost grows with the distance moved, not with the zone count.", where: "patterns.html#sorted-probe", code: "ZoneGallop" },
+  "k-way-merge": { def: "A merge of K sorted runs into one sorted output. The Merge driver reads zone key ranges first and decodes only the zones whose ranges overlap another run.", where: "patterns.html#merge", code: "Merge" },
+  "loser-tree": { def: "A tournament tree that stores the loser of each match at its internal nodes, so the winner and the runner-up of K runs are found along one leaf-to-root path.", where: "patterns.html#merge", code: "LoserTree" },
+  "passthrough-zone": { def: "A zone of one sorted run with no nulls whose key range ends strictly before every other run's next zone begins. A merge copies its bytes without reading keys or payload.", where: "patterns.html#merge", code: "check_passthrough_zone" },
+  "merge-policy": { def: "How a merge treats equal keys: KeepAll emits every row, LastWriteWins keeps the newest run's row, Combine folds duplicates by SumNumeric or LatestNonNull.", where: "patterns.html#merge", code: "MergePolicy" },
+  "positional-delete": { def: "A delete recorded as a file path and row position instead of by value. Iceberg v2 stores positional deletes in delete files that name the data file.", where: "patterns.html#deletes", code: "DeleteSource" },
+  "deletion-vector": { def: "A bitmap of the deleted row positions of one data file, stored as a Puffin blob in Iceberg v3. The engine holds it as a compressed RowSet and subtracts it from the live rows.", where: "patterns.html#deletes", code: "RowSet::Roaring" },
+  "split": { def: "A contiguous row range of a scan assigned to one worker or node. The Splitter balances live rows after zone pruning and deletes, and cuts at an exact row where the plan can seek.", where: "patterns.html#split", code: "Splitter" }
 });

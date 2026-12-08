@@ -1,4 +1,4 @@
-// Interactive category filters for Chapter 7 capability grids (matrix.html).
+// Interactive category filters for Chapter 9 capability grids (matrix.html).
 // Classic script, zero network, zero colour literals.
 (function () {
   "use strict";
