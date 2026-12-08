@@ -28,7 +28,7 @@ use parking_lot::RwLock;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use vortex_array::arrays::chunked::ChunkedArrayExt;
-use vortex_array::arrays::{Chunked, ChunkedArray};
+use vortex_array::arrays::{Chunked, ChunkedArray, PrimitiveArray};
 use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
@@ -456,7 +456,10 @@ impl Worker {
         row_limit: Option<Arc<RowLimit>>,
     ) -> Self {
         let output = match order_buffer {
-            Some(ob) => OutputControl::RowOrdered(ob),
+            Some(buffer) => OutputControl::RowOrdered {
+                buffer,
+                reverse_rows: false,
+            },
             None => {
                 let remaining = row_limit
                     .as_ref()
@@ -467,6 +470,11 @@ impl Worker {
                 }
             }
         };
+        let conjunct_dyn_updates: Arc<[Option<DynamicExprUpdates>]> = blueprint
+            .conjuncts
+            .iter()
+            .map(|c| DynamicExprUpdates::new(&c.eval))
+            .collect();
         Self::new_with_host(
             frontier,
             StealPool::new(),
@@ -482,6 +490,7 @@ impl Worker {
             Arc::new(SharedScanTelemetry::new()),
             Arc::new(AtomicBool::new(false)),
             Arc::new(RwLock::new(FxHashMap::default())),
+            conjunct_dyn_updates,
             None,
             0,
             super::Scan::DEFAULT_CHUNKING,
@@ -505,6 +514,7 @@ impl Worker {
         telemetry: Arc<SharedScanTelemetry>,
         cancelled: Arc<AtomicBool>,
         dict_filter_cache: SharedDictFilterCache,
+        conjunct_dyn_updates: Arc<[Option<DynamicExprUpdates>]>,
         priority_order: Option<PriorityOrder>,
         row_idx_offset: u64,
         chunking: Chunking,
@@ -516,8 +526,40 @@ impl Worker {
         let wake_bridge = Arc::new(WorkerWakeBridge {
             queue: wake_queue.clone(),
         });
-        let conjunct_dyn_updates = Arc::clone(blueprint.dyn_updates());
-        let conjunct_dyn_proofs = vec![None; conjunct_dyn_updates.len()];
+        let mut conjunct_dyn_proofs = vec![None; conjunct_dyn_updates.len()];
+        let mut init_exec_ctx = ExecutionCtx::new(session.clone());
+        for (c_idx, upd_opt) in conjunct_dyn_updates.iter().enumerate() {
+            if let Some(upd) = upd_opt.as_ref() {
+                let cur_gen = upd.version();
+                let conj = &blueprint.conjuncts[c_idx];
+                let snap_eval = Blueprint::snapshot_dynamic_expr(&conj.eval);
+                let falsify_proof =
+                    EvidenceEvaluator::compile_falsify_with_session(&snap_eval, &session);
+                let (single_path_snap_eval, single_path_falsify, single_path_null_can_satisfy) =
+                    match &conj.single_path_expr {
+                        Some((_, path_expr)) => {
+                            let path_snap = Blueprint::snapshot_dynamic_expr(path_expr);
+                            let path_falsify = EvidenceEvaluator::compile_falsify_with_session(
+                                &path_snap, &session,
+                            );
+                            let null_sat = Blueprint::leaf_expr_null_can_satisfy(
+                                &path_snap,
+                                &mut init_exec_ctx,
+                            );
+                            (Some(path_snap), path_falsify, null_sat)
+                        }
+                        None => (None, None, true),
+                    };
+                conjunct_dyn_proofs[c_idx] = Some(CachedDynamicProofs {
+                    dyn_gen: cur_gen,
+                    snap_eval,
+                    falsify_proof,
+                    single_path_snap_eval,
+                    single_path_falsify,
+                    single_path_null_can_satisfy,
+                });
+            }
+        }
         Self {
             frontier,
             steal_pool,
@@ -914,7 +956,17 @@ impl Worker {
             return Ok(());
         }
         match self.output.clone() {
-            OutputControl::RowOrdered(ob) => {
+            OutputControl::RowOrdered {
+                buffer: ob,
+                reverse_rows,
+            } => {
+                let arr = if reverse_rows && arr.len() > 1 {
+                    let rev_idx =
+                        PrimitiveArray::from_iter((0..arr.len() as u64).rev()).into_array();
+                    arr.take(rev_idx)?
+                } else {
+                    arr
+                };
                 let n = u64::try_from(arr.len()).unwrap_or(u64::MAX);
                 let guard = span_guard.unwrap_or_else(|| ob.guard(row_range));
                 guard.emit_batch(n, arr, 0);
@@ -1447,7 +1499,7 @@ impl Worker {
                 match output {
                     DecodedOutput::Empty => {
                         if !state.pending_unnest_subpages.is_empty()
-                            && let OutputControl::RowOrdered(_) = &self.output
+                            && let OutputControl::RowOrdered { .. } = &self.output
                             && let Some(next_p) = next_uncompleted_parent
                         {
                             let sub_end = state.lease.row_range.start.saturating_add(next_p);
@@ -1476,7 +1528,7 @@ impl Worker {
                         if !self.has_ready_unlock() {
                             self.flush_io_if_dirty();
                         }
-                        if let OutputControl::RowOrdered(ob) = self.output.clone() {
+                        if let OutputControl::RowOrdered { buffer: ob, .. } = self.output.clone() {
                             match ob.pop_next() {
                                 OrderedStep::Batch {
                                     payload,
@@ -1538,7 +1590,7 @@ impl Worker {
                             }
                             Ok(out)
                         }
-                        OutputControl::RowOrdered(ob) => {
+                        OutputControl::RowOrdered { buffer: ob, .. } => {
                             let lease_range = state.lease.row_range.clone();
                             let sub_end_opt = next_uncompleted_parent
                                 .map(|p| lease_range.start.saturating_add(p));
@@ -1730,9 +1782,20 @@ impl Worker {
                     Ok(None)
                 }
                 DecodedOutput::Project(arr) => {
-                    let n = u64::try_from(arr.len()).unwrap_or(u64::MAX);
                     match self.output.clone() {
-                        OutputControl::RowOrdered(ob) => {
+                        OutputControl::RowOrdered {
+                            buffer: ob,
+                            reverse_rows,
+                        } => {
+                            let arr = if reverse_rows && arr.len() > 1 {
+                                let rev_idx =
+                                    PrimitiveArray::from_iter((0..arr.len() as u64).rev())
+                                        .into_array();
+                                arr.take(rev_idx)?
+                            } else {
+                                arr
+                            };
+                            let n = u64::try_from(arr.len()).unwrap_or(u64::MAX);
                             let guard = span_guard.unwrap_or_else(|| ob.guard(row_range));
                             guard.emit_batch(n, arr, 0);
                             match ob.pop_next() {

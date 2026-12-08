@@ -561,14 +561,31 @@ impl Worker {
         }
 
         let mut index_narrowed: Option<RowSet> = None;
+        let mut any_dyn_index = false;
         for (c_idx, idx_ev) in resolved.index_per_conjunct.iter().enumerate() {
             match idx_ev {
                 IndexEvidence::Unknown => {}
                 IndexEvidence::Candidates(cand) => {
+                    if self
+                        .conjunct_dyn_updates
+                        .get(c_idx)
+                        .and_then(Option::as_ref)
+                        .is_some()
+                    {
+                        any_dyn_index = true;
+                    }
                     let base = index_narrowed.unwrap_or_else(|| RowSet::from_range(0..total_rows));
                     index_narrowed = Some(base.intersect(cand));
                 }
                 IndexEvidence::Exact(exact) => {
+                    if self
+                        .conjunct_dyn_updates
+                        .get(c_idx)
+                        .and_then(Option::as_ref)
+                        .is_some()
+                    {
+                        any_dyn_index = true;
+                    }
                     let base = index_narrowed.unwrap_or_else(|| RowSet::from_range(0..total_rows));
                     index_narrowed = Some(base.intersect(exact));
                     if let Some(slot) = satisfaction.get_mut(c_idx) {
@@ -584,7 +601,11 @@ impl Worker {
                     && idx_rows.intersect(&RowSet::from_range(r)).is_empty()
                 {
                     *is_live = false;
-                    self.stats.zones_pruned_static += 1;
+                    if any_dyn_index {
+                        self.stats.zones_pruned_dynamic += 1;
+                    } else {
+                        self.stats.zones_pruned_static += 1;
+                    }
                 }
             }
         }
@@ -1505,11 +1526,17 @@ impl Worker {
         }
     }
 
-    pub(super) fn estimate_scout_index_bytes(&self, evidence: &dyn EvidenceSource) -> usize {
+    fn estimate_scout_index_bytes(&mut self, evidence: &dyn EvidenceSource) -> usize {
+        self.refresh_all_dynamic_proofs();
         let mut total = 0usize;
-        for conj in &self.blueprint.conjuncts {
+        for (c_idx, conj) in self.blueprint.conjuncts.iter().enumerate() {
+            let eval_expr = self
+                .conjunct_dyn_proofs
+                .get(c_idx)
+                .and_then(Option::as_ref)
+                .map_or(&conj.eval, |dp| &dp.snap_eval);
             if let Some(EvidenceCost::IoIndex { estimated_bytes }) =
-                evidence.index_cost(&conj.eval)
+                evidence.index_cost(eval_expr)
             {
                 total = total.saturating_add(estimated_bytes);
             }
@@ -1645,6 +1672,10 @@ impl Worker {
                 }
             }
             DType::FixedSizeBinary(sz, _) => u64::from(*sz),
+            DType::FixedSizeList(elem, sz, _) => {
+                Self::dtype_elem_bytes(elem).saturating_mul(u64::from(*sz))
+            }
+            DType::Extension(ext) => Self::dtype_elem_bytes(ext.storage_dtype()),
             _ => 8,
         }
     }
@@ -1699,13 +1730,57 @@ impl Worker {
             match idx_ev {
                 IndexEvidence::Unknown => {}
                 IndexEvidence::Candidates(cand) => {
+                    let before = active_rows.clone();
                     *active_rows = active_rows.intersect(cand);
+                    if *active_rows != before {
+                        let mut newly_dead = 0_u64;
+                        for z in 0..nzones {
+                            if let Some(r) = bounds.range(z) {
+                                let rs = RowSet::from_range(r);
+                                if !before.intersect(&rs).is_empty()
+                                    && active_rows.intersect(&rs).is_empty()
+                                {
+                                    newly_dead += 1;
+                                }
+                            }
+                        }
+                        if newly_dead > 0 {
+                            if is_dyn {
+                                self.stats.zones_pruned_dynamic += newly_dead;
+                            } else {
+                                self.stats.zones_pruned_static += newly_dead;
+                            }
+                            self.flush_telemetry();
+                        }
+                    }
                     if active_rows.is_empty() {
                         return false;
                     }
                 }
                 IndexEvidence::Exact(exact) => {
+                    let before = active_rows.clone();
                     *active_rows = active_rows.intersect(exact);
+                    if *active_rows != before {
+                        let mut newly_dead = 0_u64;
+                        for z in 0..nzones {
+                            if let Some(r) = bounds.range(z) {
+                                let rs = RowSet::from_range(r);
+                                if !before.intersect(&rs).is_empty()
+                                    && active_rows.intersect(&rs).is_empty()
+                                {
+                                    newly_dead += 1;
+                                }
+                            }
+                        }
+                        if newly_dead > 0 {
+                            if is_dyn {
+                                self.stats.zones_pruned_dynamic += newly_dead;
+                            } else {
+                                self.stats.zones_pruned_static += newly_dead;
+                            }
+                            self.flush_telemetry();
+                        }
+                    }
                     if active_rows.is_empty() {
                         return false;
                     }

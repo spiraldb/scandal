@@ -15,7 +15,8 @@ use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext
 use datafusion::logical_expr::{ColumnarValue, Expr, Operator};
 use datafusion::physical_expr::expressions::{
     BinaryExpr as PhysicalBinaryExpr, CastExpr, Column as PhysicalColumn,
-    DynamicFilterPhysicalExpr, IsNullExpr, Literal as PhysicalLiteral, TryCastExpr,
+    DynamicFilterPhysicalExpr, InListExpr as PhysicalInListExpr, IsNullExpr,
+    Literal as PhysicalLiteral, TryCastExpr,
 };
 use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_expr::{
@@ -28,10 +29,11 @@ use datafusion::physical_expr_common::physical_expr::{
 use rustc_hash::FxHashMap;
 use scandal::plan::FieldId;
 
-/// Lightweight comparable scalar used for zone-stat min/max ordering in `agg_exec` and `exec`.
+/// Lightweight comparable scalar used for zone-stat min/max ordering in `agg_exec`, `exec`, and `rules`.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum DynamicValue {
     I64(i64),
+    I128(i128),
     U64(u64),
     F64(f64),
     Utf8(Arc<str>),
@@ -40,6 +42,9 @@ pub(crate) enum DynamicValue {
 
 impl DynamicValue {
     pub(crate) fn from_scalar(s: &vortex_array::scalar::Scalar) -> Option<Self> {
+        if let Some(ext) = s.as_extension_opt() {
+            return Self::from_scalar(&ext.to_storage_scalar());
+        }
         if let Some(p) = s.as_primitive_opt() {
             if let Some(v) = p.as_::<i64>() {
                 return Some(Self::I64(v));
@@ -51,11 +56,24 @@ impl DynamicValue {
                 return (!v.is_nan()).then_some(Self::F64(v));
             }
         }
+        if let Some(d) = s.as_decimal_opt() {
+            let v = match d.decimal_value()? {
+                vortex_array::scalar::DecimalValue::I8(x) => i128::from(x),
+                vortex_array::scalar::DecimalValue::I16(x) => i128::from(x),
+                vortex_array::scalar::DecimalValue::I32(x) => i128::from(x),
+                vortex_array::scalar::DecimalValue::I64(x) => i128::from(x),
+                vortex_array::scalar::DecimalValue::I128(x) => x,
+                vortex_array::scalar::DecimalValue::I256(_) => return None,
+            };
+            return Some(Self::I128(v));
+        }
         if let Some(u) = s.as_utf8_opt() {
             return u.value().map(|v| Self::Utf8(Arc::from(v.as_str())));
         }
         if let Some(b) = s.as_binary_opt() {
-            return b.value().map(|v| Self::Bytes(bytes::Bytes::copy_from_slice(v.as_slice())));
+            return b
+                .value()
+                .map(|v| Self::Bytes(bytes::Bytes::copy_from_slice(v.as_slice())));
         }
         None
     }
@@ -69,6 +87,7 @@ impl PartialOrd for DynamicValue {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         match (self, other) {
             (Self::I64(a), Self::I64(b)) => a.partial_cmp(b),
+            (Self::I128(a), Self::I128(b)) => a.partial_cmp(b),
             (Self::U64(a), Self::U64(b)) => a.partial_cmp(b),
             (Self::F64(a), Self::F64(b)) => a.partial_cmp(b),
             (Self::Utf8(a), Self::Utf8(b)) => a.partial_cmp(b),
@@ -80,12 +99,13 @@ impl PartialOrd for DynamicValue {
 use vortex::expr::dynamic_expression;
 use vortex::functions::between::find_between;
 use vortex::functions::dynamic_expression::{DynamicExpressionSource, input_field_name};
+use vortex::functions::expr::in_list_of_with_mode;
 use vortex_array::arrays::BoolArray;
 use vortex_array::dtype::{DType, Nullability};
 use vortex_array::expr::BoundExpression;
 use vortex_array::kernel::SupportsFn;
 use vortex_array::validity::Validity;
-use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
+use vortex_array::{ArrayRef, ExecutionCtx, IntoArray, VortexSessionExecute};
 use vortex_arrow::{ArrowSessionExt, ExecuteArrowExt};
 use vortex_buffer::BitBufferMut;
 use vortex_datafusion::convert::{DefaultExpressionConverter, ExpressionConverter};
@@ -94,7 +114,8 @@ use vortex_expr::{
     Expression, and_collect, get_item, lit, root, transform::replace as replace_expr,
 };
 use scandal::plan::{
-    Arity, ChildName, ExecutionArgs, ScalarFnExprExt, ScalarFnId, ScalarFnVTable,
+    Arity, ChildName, ExecutionArgs, FloatOrder, ScalarCompareMode, ScalarFnExprExt, ScalarFnId,
+    ScalarFnVTable,
 };
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
@@ -253,6 +274,11 @@ fn translate_remapped_physical_expr(
     let Ok(table_dtype) = session.arrow().from_arrow_schema(table_schema) else {
         return TranslatedFilter::Unsupported;
     };
+    if let Some(in_list_filter) =
+        try_translate_pure_col_in_list(remapped, table_schema, &table_dtype, session)
+    {
+        return in_list_filter;
+    }
     let converter = DefaultExpressionConverter::new(session.clone());
     let Ok(Some(vx_expr)) = converter.try_convert(remapped, table_schema) else {
         return try_translate_decimal_cast_comparison(
@@ -281,6 +307,126 @@ fn translate_remapped_physical_expr(
     cols.dedup();
 
     TranslatedFilter::Exact(PushedPredicate::new(vx_expr, cols))
+}
+
+/// Translates `col IN (lit_1, ..., lit_k)` (including `FixedSizeBinary(16)` UUID columns and
+/// lossless `Utf8`/`Utf8View` or `Binary`/`BinaryView` cast wrappers) directly into a pure-column
+/// Vortex `InList` predicate so `ParquetBloomStore` SBBF and Vortex secondary indexes recognize
+/// the top-level column `FieldId` without cast indirection.
+fn try_translate_pure_col_in_list(
+    remapped: &Arc<dyn PhysicalExpr>,
+    table_schema: &Schema,
+    table_dtype: &DType,
+    session: &VortexSession,
+) -> Option<TranslatedFilter> {
+    let in_list = expr_any(remapped).downcast_ref::<PhysicalInListExpr>()?;
+    if in_list.negated() || in_list.list().is_empty() {
+        return None;
+    }
+    let (col_id, field) = try_unwrap_lossless_col(in_list.expr(), table_schema)?;
+    let col_dtype = table_dtype
+        .as_struct_fields_opt()?
+        .field_by_index(col_id.0)?;
+
+    let mut scalars = Vec::with_capacity(in_list.list().len());
+    let mut exec_ctx = session.create_execution_ctx();
+    for item in in_list.list() {
+        let lit_expr = expr_any(item).downcast_ref::<PhysicalLiteral>()?;
+        let sv = lit_expr.value();
+        if sv.is_null() {
+            return None;
+        }
+        let vx_sc = df_scalar_to_vortex_for_field(sv, field, &col_dtype, session, &mut exec_ctx)?;
+        scalars.push(vx_sc);
+    }
+    if scalars.is_empty() {
+        return None;
+    }
+
+    let elem_dt = col_dtype.as_nonnullable();
+    let mut non_null_scalars = Vec::with_capacity(scalars.len());
+    for sc in scalars {
+        let coerced = if sc.dtype() == &elem_dt {
+            sc
+        } else {
+            sc.cast(&elem_dt).ok()?
+        };
+        non_null_scalars.push(coerced);
+    }
+    let needle = get_item(field.name().as_str(), root());
+    let vx_expr = in_list_of_with_mode(
+        needle,
+        elem_dt,
+        non_null_scalars,
+        ScalarCompareMode::new(FloatOrder::ZerosEqual),
+    )
+    .ok()?;
+    let bound = vx_expr.bind(table_dtype).ok()?;
+    if !matches!(bound.dtype(), DType::Bool(_)) {
+        return None;
+    }
+    Some(TranslatedFilter::Exact(PushedPredicate::new(
+        vx_expr,
+        vec![col_id],
+    )))
+}
+
+fn try_unwrap_lossless_col<'a>(
+    expr: &Arc<dyn PhysicalExpr>,
+    table_schema: &'a Schema,
+) -> Option<(FieldId, &'a Field)> {
+    let any = expr_any(expr);
+    if let Some(col) = any.downcast_ref::<PhysicalColumn>() {
+        let idx = col.index();
+        let field = table_schema.fields().get(idx)?;
+        return Some((FieldId(idx), field.as_ref()));
+    }
+    let (inner, target_dt) = if let Some(c) = any.downcast_ref::<CastExpr>() {
+        (c.expr(), c.cast_type())
+    } else if let Some(c) = any.downcast_ref::<TryCastExpr>() {
+        (c.expr(), c.cast_type())
+    } else {
+        return None;
+    };
+    let (id, field) = try_unwrap_lossless_col(inner, table_schema)?;
+    let src_dt = field.data_type();
+    let lossless_str = is_lossless_string_view_cast(src_dt) && is_lossless_string_view_cast(target_dt);
+    let lossless_bin = matches!(
+        src_dt,
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView
+    ) && matches!(
+        target_dt,
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView
+    );
+    (lossless_str || lossless_bin).then_some((id, field))
+}
+
+pub(crate) fn df_scalar_to_vortex_for_field(
+    sv: &ScalarValue,
+    field: &Field,
+    col_dtype: &DType,
+    session: &VortexSession,
+    exec_ctx: &mut ExecutionCtx,
+) -> Option<vortex_array::scalar::Scalar> {
+    if let (ScalarValue::FixedSizeBinary(_, Some(bytes)), DataType::FixedSizeBinary(w)) =
+        (sv, field.data_type())
+        && usize::try_from(*w).ok() == Some(bytes.len())
+        && field.extension_type_name().is_none()
+        && matches!(col_dtype, DType::Binary(_))
+    {
+        return Some(vortex_array::scalar::Scalar::binary(
+            vortex_buffer::ByteBuffer::copy_from(bytes.as_slice()),
+            col_dtype.nullability(),
+        ));
+    }
+    let arr = sv.to_array_of_size(1).ok()?;
+    let casted = if arr.data_type() == field.data_type() {
+        arr
+    } else {
+        arrow_cast::cast(arr.as_ref(), field.data_type()).ok()?
+    };
+    let vx_arr = session.arrow().from_arrow_array(casted, field).ok()?;
+    vx_arr.execute_scalar(0, exec_ctx).ok()
 }
 
 fn combine_and(lhs: TranslatedFilter, rhs: TranslatedFilter) -> TranslatedFilter {
@@ -1065,6 +1211,35 @@ impl DynamicExpressionSource for ScandalDynamicFilterSource {
             return lit(false).bind(scope);
         }
 
+        let mut scope_override_schema: Option<Schema> = None;
+        if let Some(sf) = scope.as_struct_fields_opt() {
+            let mut need_override = false;
+            let mut override_fields: Vec<Arc<Field>> = self.table_schema.fields().to_vec();
+            for (slot_idx, &col_id) in self.cols.iter().enumerate() {
+                if let (Some(actual_dt), Some(orig_f)) =
+                    (sf.field_by_index(slot_idx), override_fields.get(col_id.0))
+                    && matches!(actual_dt, DType::Binary(_))
+                    && matches!(orig_f.data_type(), DataType::FixedSizeBinary(_))
+                {
+                    override_fields[col_id.0] = Arc::new(Field::new(
+                        orig_f.name(),
+                        DataType::Binary,
+                        orig_f.is_nullable(),
+                    ));
+                    need_override = true;
+                }
+            }
+            if need_override {
+                scope_override_schema = Some(Schema::new_with_metadata(
+                    override_fields,
+                    self.table_schema.metadata().clone(),
+                ));
+            }
+        }
+        let eff_table_schema: &Schema = scope_override_schema
+            .as_ref()
+            .unwrap_or_else(|| self.table_schema.as_ref());
+
         let mut parts: Vec<Expression> = Vec::new();
         for conj in split_physical_conjunction(&snapshot) {
             if contains_dynamic_filter(conj) {
@@ -1080,7 +1255,7 @@ impl DynamicExpressionSource for ScandalDynamicFilterSource {
             match translate_physical_expr(
                 conj,
                 &self.projection,
-                self.table_schema.as_ref(),
+                eff_table_schema,
                 &self.session,
             ) {
                 TranslatedFilter::Exact(pred) | TranslatedFilter::Inexact(pred) => {

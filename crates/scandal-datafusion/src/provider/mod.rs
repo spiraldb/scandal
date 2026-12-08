@@ -321,6 +321,8 @@ pub struct ScandalTableConfig {
     pub duckdb_table: Option<String>,
     /// Whether any inspected table/partition carries committed row-level delete vectors.
     pub has_deletes: bool,
+    /// Optional per-zone Split-Block Bloom Filter secondary index for Vortex tables (`RuntimeBloomFilterPushdown`).
+    pub vortex_bloom_index: Option<Arc<crate::rules::VortexZoneBloomIndex>>,
 }
 
 impl Default for ScandalTableConfig {
@@ -340,6 +342,7 @@ impl Default for ScandalTableConfig {
             #[cfg(feature = "duckdb")]
             duckdb_table: None,
             has_deletes: false,
+            vortex_bloom_index: None,
         }
     }
 }
@@ -436,6 +439,17 @@ impl ScandalTableConfig {
     #[must_use]
     pub const fn runtime(&self) -> Option<&Arc<ScanRuntime>> {
         self.runtime.as_ref()
+    }
+
+    /// Attaches a per-zone Split-Block Bloom Filter secondary index for Vortex tables
+    /// (`RuntimeBloomFilterPushdown` / `EvidenceSource::eval_index`).
+    #[must_use]
+    pub fn with_vortex_bloom_index(
+        mut self,
+        index: Arc<crate::rules::VortexZoneBloomIndex>,
+    ) -> Self {
+        self.vortex_bloom_index = Some(index);
+        self
     }
 
     /// Effective `CoalesceConfig` for `storage`.

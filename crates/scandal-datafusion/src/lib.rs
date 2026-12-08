@@ -25,6 +25,7 @@ pub mod orc;
 #[cfg(feature = "probe")]
 pub mod probe_exec;
 pub mod provider;
+pub mod rules;
 pub mod runtime;
 pub mod vortex_opt;
 
@@ -50,6 +51,12 @@ pub use probe_exec::{ScandalSortedProbeExec, ScandalSortedProbeTelemetry};
 pub use provider::{
     CachedFileMetadata, ScandalFormat, ScandalObjectEntry, ScandalPartition, ScandalStorage,
     ScandalTableConfig, ScandalTableProvider, VortexZoneStatEntry, default_scandal_session,
+};
+pub use rules::{
+    ReverseScanRule, RuntimeBloomAttachment, RuntimeBloomFilterPushdown, RuntimeBloomTelemetry,
+    ScandalProbeHydrateExec, ScandalProbeHydrateTelemetry, TopKLateMaterializeProbeRule,
+    VortexZoneBloomIndex, ZonemapSortEliminationRule, register_scandal_new_rules,
+    scandal_new_rules,
 };
 pub use runtime::DataFusionMemoryAccountant;
 pub use scandal::host::{HostScanTelemetry, IoPumpMetrics, IoPumpMode};
