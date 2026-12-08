@@ -223,12 +223,9 @@ impl DuckDbChecksum {
     #[must_use]
     pub fn compute(payload: &[u8]) -> u64 {
         let mut result: u64 = 5381;
-        let chunks = payload.chunks_exact(8);
-        let rem = chunks.remainder();
+        let (chunks, rem) = payload.as_chunks::<8>();
         for chunk in chunks {
-            let mut arr = [0u8; 8];
-            arr.copy_from_slice(chunk);
-            let x = u64::from_le_bytes(arr);
+            let x = u64::from_le_bytes(*chunk);
             result ^= x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
         }
         if !rem.is_empty() {

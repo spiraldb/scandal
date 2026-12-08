@@ -32,6 +32,7 @@ use crate::io::{
     ByteRead, CoalesceConfig, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, PhysicalRead,
     PhysicalReadId, ReadResult,
 };
+use crate::kernel::ObjectLatencyProfile;
 
 type RegisteredReader = (Arc<dyn VortexReadAt>, Option<u64>);
 
@@ -78,6 +79,11 @@ impl VortexReadAtDriver {
 
     /// Registers `reader` on `scheduler` (translating `reader.coalesce_config()` & `reader.concurrency()`
     /// into an [`ObjectSpec`]) and binds the resulting `ObjectId` in this driver.
+    ///
+    /// The object's [`ObjectLatencyProfile`] comes from [`Self::latency_profile_for`], not from
+    /// the copied coalesce distance. A caller that knows where the bytes live (e.g. the
+    /// object-store URL scheme) should use [`Self::register_with_profile`] instead, because
+    /// `ObjectStoreReadAt` reports the object-storage preset even over a local filesystem.
     pub fn register_on(
         &self,
         scheduler: &IoScheduler,
@@ -85,18 +91,54 @@ impl VortexReadAtDriver {
         reader: Arc<dyn VortexReadAt>,
         known_len: Option<u64>,
     ) -> ObjectId {
+        let profile = Self::latency_profile_for(reader.as_ref());
+        self.register_with_profile(scheduler, name, reader, known_len, profile)
+    }
+
+    /// Like [`Self::register_on`], but with an explicit [`ObjectLatencyProfile`] for the
+    /// storage tier, which drives the adaptive late-materialization gate and run-ahead probing.
+    pub fn register_with_profile(
+        &self,
+        scheduler: &IoScheduler,
+        name: &str,
+        reader: Arc<dyn VortexReadAt>,
+        known_len: Option<u64>,
+        profile: ObjectLatencyProfile,
+    ) -> ObjectId {
         let coalesce = reader
             .coalesce_config()
             .map(|c| CoalesceConfig::new(c.distance, c.max_size));
         let concurrency = reader.concurrency().max(1);
-        let id = scheduler.register(ObjectSpec::new(
+        let spec = ObjectSpec::new(
             ObjectIdentity::unique(name),
             concurrency,
             coalesce,
             known_len,
-        ));
+        )
+        .with_latency_profile(profile);
+        let id = scheduler.register(spec);
         self.insert(id, reader, known_len);
         id
+    }
+
+    /// Best-effort [`ObjectLatencyProfile`] for a reader whose storage tier the caller does not
+    /// know. `VortexReadAt` exposes no storage kind, so this keys on upstream's coalesce presets:
+    /// - [`vortex_io::CoalesceConfig::file`] (`FileReadAt`) -> [`ObjectLatencyProfile::nvme`].
+    ///   Its 1 MiB distance must not be read as object storage.
+    /// - Anything else -> [`ObjectLatencyProfile::infer_from_coalesce`], so the
+    ///   [`vortex_io::CoalesceConfig::object_storage`] preset stays a `50 ms` object store and a
+    ///   reader without a coalesce config is treated as in-memory.
+    #[must_use]
+    pub fn latency_profile_for(reader: &dyn VortexReadAt) -> ObjectLatencyProfile {
+        let local_file = vortex_io::CoalesceConfig::file();
+        match reader.coalesce_config() {
+            Some(c) if c.distance == local_file.distance && c.max_size == local_file.max_size => {
+                ObjectLatencyProfile::nvme()
+            }
+            other => ObjectLatencyProfile::infer_from_coalesce(
+                other.map(|c| CoalesceConfig::new(c.distance, c.max_size)),
+            ),
+        }
     }
 
     /// Total `VortexReadAt::read_at` calls completed across all registered objects.
@@ -503,151 +545,4 @@ impl HostIoDriver for SegmentSourceDriver {
 }
 
 #[cfg(test)]
-mod tests {
-    use futures::FutureExt;
-    use vortex_array::buffer::BufferHandle;
-    use vortex_buffer::{Alignment, ByteBuffer};
-    use vortex_error::VortexResult;
-
-    use super::*;
-    use crate::io::{IoLimits, Priority, ReadBatchBuilder, ReadBatchStep, ReadTarget};
-
-    struct CountingReadAt {
-        payload: ByteBuffer,
-        read_at_calls: AtomicUsize,
-        read_ranges_calls: AtomicUsize,
-        truncate_after: Option<usize>,
-    }
-
-    impl VortexReadAt for CountingReadAt {
-        fn concurrency(&self) -> usize {
-            16
-        }
-
-        fn size(&self) -> BoxFuture<'static, VortexResult<u64>> {
-            let len = self.payload.len() as u64;
-            async move { Ok(len) }.boxed()
-        }
-
-        fn read_at(
-            &self,
-            offset: u64,
-            length: usize,
-            alignment: Alignment,
-        ) -> BoxFuture<'static, VortexResult<BufferHandle>> {
-            self.read_at_calls.fetch_add(1, Ordering::Relaxed);
-            self.payload.read_at(offset, length, alignment)
-        }
-
-        fn read_ranges(&self, requests: Arc<[ReadAtRequest]>) -> ReadAtStream {
-            self.read_ranges_calls.fetch_add(1, Ordering::Relaxed);
-            let payload = self.payload.clone();
-            let limit = self.truncate_after.unwrap_or(requests.len());
-            let items: Vec<_> = requests
-                .iter()
-                .copied()
-                .take(limit)
-                .map(|req| {
-                    let s = usize::try_from(req.offset).unwrap_or(0);
-                    let e = s + req.length;
-                    let buf = BufferHandle::new_host(
-                        payload.slice_unaligned(s..e).aligned(req.alignment),
-                    );
-                    (req, Ok(buf))
-                })
-                .collect();
-            stream::iter(items).boxed()
-        }
-    }
-
-    #[tokio::test]
-    async fn execute_batch_groups_same_object_ranges_into_one_read_ranges_call() {
-        let bytes: Vec<u8> = (0u8..=255).collect();
-        let reader = Arc::new(CountingReadAt {
-            payload: ByteBuffer::copy_from(&bytes),
-            read_at_calls: AtomicUsize::new(0),
-            read_ranges_calls: AtomicUsize::new(0),
-            truncate_after: None,
-        });
-
-        let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
-        let driver = Arc::new(VortexReadAtDriver::new());
-        let obj = driver.register_on(
-            &scheduler,
-            "counted.vortex",
-            Arc::clone(&reader) as Arc<dyn VortexReadAt>,
-            Some(bytes.len() as u64),
-        );
-
-        let scope = scheduler.scope();
-        let mut session = scheduler.session(&scope);
-        let mut builder = ReadBatchBuilder::with_capacity(4);
-        let s0 = builder.add_fetch(ReadTarget::new(obj, ByteRead::range(0, 16)));
-        let s1 = builder.add_fetch(ReadTarget::new(obj, ByteRead::range(64, 24)));
-        let s2 = builder.add_fetch(ReadTarget::new(obj, ByteRead::range(128, 32)));
-        let s3 = builder.add_fetch(ReadTarget::new(obj, ByteRead::suffix(20)));
-        let batch = builder.submit_into(&mut session, Priority::Demand);
-        scheduler.flush(&mut session, Some(&scope));
-
-        let mut reads = Vec::new();
-        assert_eq!(scheduler.take_reads(32, &mut reads), 4);
-
-        let completions: Vec<_> = Arc::clone(&driver).execute_batch(reads).collect().await;
-        assert_eq!(completions.len(), 4);
-        assert_eq!(reader.read_ranges_calls.load(Ordering::Relaxed), 1);
-        assert_eq!(reader.read_at_calls.load(Ordering::Relaxed), 0);
-
-        for (id, res) in completions {
-            scheduler.complete(id, res);
-        }
-        let ReadBatchStep::Ready(Ok(bufs)) = batch.poll() else {
-            unreachable!("expected ReadBatch to be Ready(Ok(..))");
-        };
-        assert_eq!(bufs[s0.0 as usize].as_host().as_ref(), &bytes[0..16]);
-        assert_eq!(bufs[s1.0 as usize].as_host().as_ref(), &bytes[64..88]);
-        assert_eq!(bufs[s2.0 as usize].as_host().as_ref(), &bytes[128..160]);
-        assert_eq!(bufs[s3.0 as usize].as_host().as_ref(), &bytes[236..256]);
-    }
-
-    #[tokio::test]
-    async fn execute_batch_completes_leftovers_with_error_if_read_ranges_terminates_early() {
-        let bytes: Vec<u8> = (0u8..=255).collect();
-        let reader = Arc::new(CountingReadAt {
-            payload: ByteBuffer::copy_from(&bytes),
-            read_at_calls: AtomicUsize::new(0),
-            read_ranges_calls: AtomicUsize::new(0),
-            truncate_after: Some(1),
-        });
-
-        let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
-        let driver = Arc::new(VortexReadAtDriver::new());
-        let obj = driver.register_on(
-            &scheduler,
-            "truncated.vortex",
-            Arc::clone(&reader) as Arc<dyn VortexReadAt>,
-            Some(bytes.len() as u64),
-        );
-
-        let scope = scheduler.scope();
-        let mut session = scheduler.session(&scope);
-        let mut builder = ReadBatchBuilder::with_capacity(3);
-        builder.add_fetch(ReadTarget::new(obj, ByteRead::range(0, 16)));
-        builder.add_fetch(ReadTarget::new(obj, ByteRead::range(64, 16)));
-        builder.add_fetch(ReadTarget::new(obj, ByteRead::range(128, 16)));
-        let batch = builder.submit_into(&mut session, Priority::Demand);
-        scheduler.flush(&mut session, Some(&scope));
-
-        let mut reads = Vec::new();
-        assert_eq!(scheduler.take_reads(32, &mut reads), 3);
-
-        let completions: Vec<_> = Arc::clone(&driver).execute_batch(reads).collect().await;
-        assert_eq!(completions.len(), 3);
-        assert_eq!(completions.iter().filter(|(_, r)| r.is_ok()).count(), 1);
-        assert_eq!(completions.iter().filter(|(_, r)| r.is_err()).count(), 2);
-
-        for (id, res) in completions {
-            scheduler.complete(id, res);
-        }
-        assert!(matches!(batch.poll(), ReadBatchStep::Ready(Err(_))));
-    }
-}
+mod tests;

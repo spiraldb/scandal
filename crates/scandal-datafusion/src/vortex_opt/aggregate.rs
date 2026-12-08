@@ -1084,6 +1084,7 @@ async fn execute_partition_aggregates(
             vxf.session(),
             &file.object_meta,
             reader,
+            v3_caches.latency_profile,
         );
         let segment_source = shared_segment_source(
             caches.segment_sources(),
@@ -1731,6 +1732,7 @@ async fn next_group_by_batch(
             vxf.session(),
             &file.object_meta,
             reader,
+            v3_caches.latency_profile,
         );
         let segment_source = shared_segment_source(
             caches.segment_sources(),

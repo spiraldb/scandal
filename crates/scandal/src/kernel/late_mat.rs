@@ -67,6 +67,17 @@ impl ObjectLatencyProfile {
         )
     }
 
+    /// Round-trip latency at or above which storage counts as remote/high-latency (`1 ms`): far
+    /// above local NVMe (`50 µs`), far below any cloud object store.
+    pub const HIGH_LATENCY_RTT_NS: u64 = 1_000_000;
+
+    /// Whether this profile describes remote, high-latency storage (cloud object store) rather
+    /// than local disk or memory.
+    #[must_use]
+    pub const fn is_high_latency(&self) -> bool {
+        self.rtt_ns >= Self::HIGH_LATENCY_RTT_NS
+    }
+
     /// Infers a conservative [`ObjectLatencyProfile`] from an optional [`CoalesceConfig`] when no
     /// explicit latency profile was attached to an [`crate::io::ObjectSpec`]:
     /// - `distance >= 256 KiB` (cloud object store presets) -> [`Self::object_store()`] (`50 ms`, `100 MiB/s`)

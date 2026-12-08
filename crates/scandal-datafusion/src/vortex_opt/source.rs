@@ -45,6 +45,7 @@ use object_store::ObjectMeta;
 use object_store::ObjectStore;
 use object_store::path::Path as ObjectPath;
 use parking_lot::Mutex;
+use scandal::ObjectLatencyProfile;
 use scandal::plan::FieldId;
 use scandal_vortex::VortexQueryPlanCache;
 use scandal_vortex::VortexSharedState;
@@ -75,14 +76,17 @@ use super::scan_v3::SharedV3FileScans;
 #[derive(Clone)]
 pub(crate) struct V3StoreCaches {
     scope: CacheScope,
+    /// Storage tier of this store's objects, from its URL scheme (see [`latency_profile_for_store`]).
+    pub(crate) latency_profile: ObjectLatencyProfile,
     pub(crate) scan_v3_states: Arc<FileCache<Weak<VortexSharedState>>>,
     pub(crate) scan_v3_ios: Arc<FileCache<Weak<SharedV3FileIo>>>,
 }
 
 impl V3StoreCaches {
-    pub(crate) fn new(scope: CacheScope) -> Self {
+    pub(crate) fn new(scope: CacheScope, latency_profile: ObjectLatencyProfile) -> Self {
         Self {
             scope,
+            latency_profile,
             scan_v3_states: Arc::default(),
             scan_v3_ios: Arc::default(),
         }
@@ -90,6 +94,23 @@ impl V3StoreCaches {
 
     pub(crate) fn matches_scope(&self, scope: &CacheScope) -> bool {
         self.scope.matches(scope)
+    }
+}
+
+/// [`ObjectLatencyProfile`] for objects behind `url`, keyed on its scheme.
+///
+/// `ObjectStoreReadAt` reports the object-storage coalesce preset for every store, including
+/// `LocalFileSystem`, so the reader cannot tell local from remote; the URL can.
+/// `file://` -> NVMe, `memory://` -> in-memory, anything else -> cloud object store.
+pub(crate) fn latency_profile_for_store(url: &ObjectStoreUrl) -> ObjectLatencyProfile {
+    let scheme = url
+        .as_str()
+        .split_once(':')
+        .map_or("", |(scheme, _)| scheme);
+    match scheme {
+        "file" => ObjectLatencyProfile::nvme(),
+        "memory" => ObjectLatencyProfile::in_memory(),
+        _ => ObjectLatencyProfile::object_store(),
     }
 }
 
@@ -113,6 +134,7 @@ pub(crate) fn shared_scan_v3_file_io(
     session: &VortexSession,
     meta: &ObjectMeta,
     read_at: Arc<dyn VortexReadAt>,
+    latency_profile: ObjectLatencyProfile,
 ) -> Arc<SharedV3FileIo> {
     shared_weak_entry(scan_v3_ios, meta, Weak::upgrade, Arc::downgrade, || {
         Ok::<_, Infallible>(Arc::new(SharedV3FileIo::new(
@@ -120,6 +142,7 @@ pub(crate) fn shared_scan_v3_file_io(
             meta.location.as_ref(),
             read_at,
             meta.size,
+            latency_profile,
         )))
     })
     .unwrap_or_else(|e| match e {})
@@ -259,12 +282,18 @@ impl ScandalVortexSource {
             match self.v3_store_caches.entry(object_store_url.clone()) {
                 Entry::Occupied(mut entry) => {
                     if !entry.get().matches_scope(&cache_scope) {
-                        entry.insert(V3StoreCaches::new(cache_scope.clone()));
+                        entry.insert(V3StoreCaches::new(
+                            cache_scope.clone(),
+                            latency_profile_for_store(object_store_url),
+                        ));
                     }
                     entry.get().clone()
                 }
                 Entry::Vacant(entry) => entry
-                    .insert(V3StoreCaches::new(cache_scope.clone()))
+                    .insert(V3StoreCaches::new(
+                        cache_scope.clone(),
+                        latency_profile_for_store(object_store_url),
+                    ))
                     .clone(),
             }
         };
@@ -327,6 +356,7 @@ impl FileSource for ScandalVortexSource {
             segment_sources: Arc::clone(caches.segment_sources()),
             scan_v3_states: v3_caches.scan_v3_states,
             scan_v3_ios: v3_caches.scan_v3_ios,
+            latency_profile: v3_caches.latency_profile,
             scan_v3_plans: Arc::clone(&self.scan_v3_plans),
             scan_v3_shared_scans: Some(shared_scans),
             claimed_table_worker: Arc::new(AtomicBool::new(false)),

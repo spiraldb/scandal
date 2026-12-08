@@ -702,11 +702,12 @@ async fn init_shared_unnest_scan(
         let mut file_plans = Vec::with_capacity(opened.len());
         let mut total_rows: u64 = 0;
         for (file, vxf, reader) in opened {
-            let object_id = io_driver.register_on(
+            let object_id = io_driver.register_with_profile(
                 &scheduler,
                 file.object_meta.location.as_ref(),
                 reader,
                 Some(file.object_meta.size),
+                v3_caches.latency_profile,
             );
             let shared_state = shared_scan_v3_state(&v3_caches.scan_v3_states, &file.object_meta);
             let segment_source = shared_segment_source(
@@ -1070,6 +1071,7 @@ async fn open_per_file_worker(
         vxf.session(),
         &file.object_meta,
         reader,
+        v3_caches.latency_profile,
     );
     let segment_source = shared_segment_source(
         caches.segment_sources(),

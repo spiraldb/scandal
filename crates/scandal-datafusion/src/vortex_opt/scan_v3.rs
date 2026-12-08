@@ -47,6 +47,7 @@ use futures::stream;
 use futures::stream::BoxStream;
 use object_store::path::Path as ObjectPath;
 use parking_lot::Mutex;
+use scandal::ObjectLatencyProfile;
 use scandal::ScanV3SessionExt;
 use scandal::budget::SegmentBudget;
 use scandal::host::VortexReadAtDriver;
@@ -116,6 +117,7 @@ impl SharedV3FileIo {
         object_name: &str,
         read_at: Arc<dyn VortexReadAt>,
         file_size: u64,
+        latency_profile: ObjectLatencyProfile,
     ) -> Self {
         let budget = session
             .scan_budget()
@@ -123,7 +125,13 @@ impl SharedV3FileIo {
         let limits = session.scan_io_limits().unwrap_or_default();
         let scheduler = Arc::new(IoScheduler::new(limits, Some(budget)));
         let io_driver = Arc::new(VortexReadAtDriver::new());
-        let object_id = io_driver.register_on(&scheduler, object_name, read_at, Some(file_size));
+        let object_id = io_driver.register_with_profile(
+            &scheduler,
+            object_name,
+            read_at,
+            Some(file_size),
+            latency_profile,
+        );
         let io_poller = SharedIoPoller::for_scheduler(Arc::clone(&scheduler), io_driver);
         Self {
             scheduler,
@@ -786,11 +794,12 @@ async fn init_single_file_table_scan(
     let limits = vxf.session().scan_io_limits().unwrap_or_default();
     let scheduler = Arc::new(IoScheduler::new(limits, Some(budget)));
     let io_driver = Arc::new(VortexReadAtDriver::new());
-    let object_id = io_driver.register_on(
+    let object_id = io_driver.register_with_profile(
         &scheduler,
         file.object_meta.location.as_ref(),
         reader,
         Some(file.object_meta.size),
+        opener.latency_profile,
     );
     let io_poller = SharedIoPoller::for_scheduler(Arc::clone(&scheduler), io_driver);
 
@@ -980,11 +989,12 @@ async fn init_multi_file_table_scan(
             opener.metrics_registry.as_ref(),
             vec![Label::new(PATH_LABEL, pfile.path().to_string())],
         ));
-        let object_id = io_driver.register_on(
+        let object_id = io_driver.register_with_profile(
             &scheduler,
             pfile.object_meta.location.as_ref(),
             reader,
             Some(pfile.object_meta.size),
+            opener.latency_profile,
         );
         let mut lazy = VortexLazyTableFile::new(
             object_id,
