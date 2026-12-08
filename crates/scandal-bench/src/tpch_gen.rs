@@ -96,13 +96,26 @@ const TAX_RATES: [f64; 9] = [0.00, 0.01, 0.02, 0.03, 0.04, 0.05, 0.06, 0.07, 0.0
 impl SqlDatasetGen {
     /// Ensures all 8 TPC-H tables at `scale_factor` (`0.1` or `1.0`) and ClickBench `hits`
     /// (`cb_rows`) exist under `base_cache_dir`, generating any missing Parquet/Vortex files.
+    #[allow(dead_code)]
     pub fn ensure_all(
         base_cache_dir: &Path,
         scale_factor: f64,
         cb_rows: usize,
         vx_session: &VortexSession,
     ) -> GenResult<SqlBenchDatasets> {
-        let sf_tag = if (scale_factor - 1.0).abs() < 1e-6 {
+        Self::ensure_all_with_rg(base_cache_dir, scale_factor, cb_rows, 122_880, vx_session)
+    }
+
+    /// Same as [`Self::ensure_all`], but configures the Parquet row-group size (`parquet_rg_rows`)
+    /// and isolates the cache directory when a non-default row-group size is requested.
+    pub fn ensure_all_with_rg(
+        base_cache_dir: &Path,
+        scale_factor: f64,
+        cb_rows: usize,
+        parquet_rg_rows: usize,
+        vx_session: &VortexSession,
+    ) -> GenResult<SqlBenchDatasets> {
+        let base_tag = if (scale_factor - 1.0).abs() < 1e-6 {
             "tpch_sf1_v3".to_owned()
         } else if (scale_factor - 0.1).abs() < 1e-6 {
             "tpch_sf01_v3".to_owned()
@@ -114,6 +127,13 @@ impl SqlDatasetGen {
             "tpch_sf10".to_owned()
         } else {
             format!("tpch_sf_{scale_factor:.2}_v3")
+        };
+        let sf_tag = if parquet_rg_rows == 122_880 {
+            base_tag
+        } else if parquet_rg_rows == 1_000_000 && (scale_factor - 1.0).abs() < 1e-6 {
+            "tpch_sf1_rg1m".to_owned()
+        } else {
+            format!("{base_tag}_rg{parquet_rg_rows}")
         };
         let tpch_pq_dir = base_cache_dir.join(&sf_tag).join("parquet");
         let tpch_vx_dir = base_cache_dir.join(&sf_tag).join("vortex");
@@ -284,7 +304,7 @@ impl SqlDatasetGen {
             &tpch_pq_dir,
             &tpch_vx_dir,
             num_orders,
-            122_880,
+            parquet_rg_rows,
             num_orders.div_ceil(ord_chunk),
             |idx| {
                 let pos = idx * ord_chunk;
@@ -301,7 +321,7 @@ impl SqlDatasetGen {
             &tpch_pq_dir,
             &tpch_vx_dir,
             num_lineitems,
-            122_880,
+            parquet_rg_rows,
             num_orders.div_ceil(li_orders_per_chunk),
             |idx| {
                 let ord_pos = idx * li_orders_per_chunk;
