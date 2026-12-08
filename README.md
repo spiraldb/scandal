@@ -34,14 +34,14 @@ Today, every analytical engine re-implements the hardest parts of columnar I/O �
 
 ## Headline Performance
 
-Measured on Apple M5 Max against **native engine readers** (`DataFusion 56` Parquet, `DuckDB v2.0` native `.duckdb` & `read_parquet`, and `parquet-rs 60.2`). Cloud S3 uses a realistic throttled `object_store` (`50 ms` TTFB, `100 MiB/s`, `1 MiB` coalescing).
+Measured on Apple M5 Max against **native engine readers** (`DataFusion 56` Parquet with default settings and standard `1M`-row Parquet row groups, `DuckDB v2.0` native `.duckdb` & `read_parquet`, and `parquet-rs 60.2`). Cloud S3 uses a realistic throttled `object_store` (`50 ms` TTFB, `100 MiB/s`; ScanDAL waste-guarded `256 KiB` gap / `16 MiB` max coalescing vs `object_store` `1 MiB` gap).
 
 ### Apache DataFusion 56 (vs. Native DataFusion Parquet)
 
 | Benchmark | Native DataFusion (Parquet) | DataFusion + ScanDAL (Parquet) | DataFusion + ScanDAL (Vortex) |
 | :--- | ---: | ---: | ---: |
 | **TPC-H SF=1 · NVMe** (22q) | `382.8 ms` | `339.6 ms` (**1.13×** sum / **1.29×** gm) | **`226.5 ms`** (**1.69×** sum / **1.98×** gm) |
-| **TPC-H SF=1 · Cloud S3** (22q) | `37.27 s` (`2,005` GETs) | `11.15 s` (**3.34×** · **8.6×** fewer GETs) | **`6.73 s`** (**5.54×** · **9.5×** fewer GETs · 22/22) |
+| **TPC-H SF=1 · Cloud S3** (22q, `1M` RGs) | `21.71 s` (`432` GETs · `2.02 GiB`) | `5.31 s` (**4.09×** · `353` GETs · **5.9×** less I/O) | **`4.69 s`** (**4.63×** · `243` GETs · **5.7×** less I/O · 22/22) |
 | **TPC-H SF=10 · NVMe** (22q, 86.6M) | `3,373.6 ms` | `2,713.1 ms` (**1.24×** sum / **1.39×** gm) | **`1,548.0 ms`** (**2.18×** sum / **2.89×** gm) |
 | **TPC-H SF=10 · Cloud S3** (22q, 86.6M) | `125.97 s` (`18,231` GETs) | `59.95 s` (**2.10×** sum / **3.15×** gm) | **`36.52 s`** (**3.45×** sum / **4.64×** gm · **11.0×** fewer GETs) |
 | **ClickBench · NVMe** (43q, 100M) | `16.67 s` (`152.7 ms` gm) | `16.84 s` (**1.07×** gm · 26/43 wins) | **`14.04 s`** (**1.19×** sum / **1.47×** gm · 30/43 wins) |
@@ -69,7 +69,7 @@ Measured on Apple M5 Max against **native engine readers** (`DataFusion 56` Parq
 | **Standalone Parquet vs `parquet-rs`** | **12×–42×** faster on NVMe, up to **35×** fewer S3 GETs (`196×` on 38-leaf shredded Variant), **14/14** wins |
 | **Multi-Query `ScanRuntime` + S3-FIFO Cache** | 7 concurrent TPC-H queries on S3 (`72 MiB` storage-agnostic S3-FIFO block cache): **21×** (Parquet) / **92×** (Vortex, `0` GETs) vs native DF PQ; **3.0×** lower NVMe RSS |
 | **Point Lookups (`Probe::Random`)** | **`0.50 ms` p50** on S3 (**107×** faster, `99.7%` warm hit rate on Vortex; **20×** / `98.6%` on Parquet) |
-| **LSM Compaction (`Merge`)** | **3.2×–4.1×** faster (`746 MiB/s`) via zero-decode, zero-recompression `PassthroughZone`s |
+| **LSM Compaction (`Merge`)** | **1.79×–2.39×** faster than DataFusion 56 + Parquet (`15.66 ms` / **`826.5 MiB/s`** on 80%-disjoint LWW) and **3.2×–4.1×** faster than decode+re-encode via zero-decode `PassthroughZone`s (plus hybrid `vortex-row` composite keys) |
 
 > **Full per-query tables, optimizer rule ablations, memory profiles, and reproduction commands:** see [**`docs/BENCHMARKS.md`**](docs/BENCHMARKS.md).
 
@@ -88,8 +88,8 @@ Every capability below links directly to its technical deep dive in [**`docs/CAP
 | **Overall Readiness** | **🟢 Complete** | **🟢 Feature-Complete** | **🟡 Core + Pushdowns** | **🟢 Complete** |
 | ***[Execution, Scheduling & Memory](docs/CAPABILITIES.md#execution-scheduling--memory)*** | *Core* | *DataFusion 56* | *DuckDB v2.0* | *Custom Host* |
 | [Sans-IO driver loop & 1-Scan N-Worker work-stealing](docs/CAPABILITIES.md#sans-io-execution-core--work-stealing) | 🟢 | 🟢 | 🟢 | 🟢 |
-| [Bounded memory & host pool accounting (`FairSpillPool` / `DuckDbAllocator` / Pioneer)](docs/CAPABILITIES.md#bounded-memory-budgets--host-pool-accounting) | 🟢 | 🟢 (`FairSpillPool`) | 🟡 (`DuckDbAllocator`) | 🟢 (`HostMemoryAccountant`) |
-| [Shared `ScanRuntime`, S3-FIFO block cache & detach-on-retain](docs/CAPABILITIES.md#shared-scanruntime-s3-fifo-block-cache--detach-on-retain) | 🟢 | 🟢 | 🔴 | 🟢 |
+| [Bounded memory & host pool accounting (`FairSpillPool` / `DuckDbAllocator` / Pioneer)](docs/CAPABILITIES.md#bounded-memory-budgets--host-pool-accounting) | 🟢 | 🟢 (`FairSpillPool`) | 🟢 (`DuckDbAllocator` + `DuckDbMemoryAccountant`) | 🟢 (`HostMemoryAccountant`) |
+| [Shared `ScanRuntime`, S3-FIFO block cache & detach-on-retain](docs/CAPABILITIES.md#shared-scanruntime-s3-fifo-block-cache--detach-on-retain) | 🟢 | 🟢 | 🟢 (`S3FifoCache`) | 🟢 |
 | [Bidirectional coalescing, waste guard & dedicated I/O pump / AIMD](docs/CAPABILITIES.md#bidirectional-range-coalescing-waste-guard--aimd-concurrency) | 🟢 | 🟢 (`SharedIoPump`) | 🟡 (`DuckDbVfs` / HTTP) | 🟢 |
 | [Host VFS / object-store bridge (`ObjectStore` / `DuckDbVfs`)](docs/CAPABILITIES.md#host-vfs--object-store-interop) | 🟢 (`HostIoDriver`) | 🟢 (`ObjectStore` + NVMe) | 🟢 (`DuckDbVfs` + HTTP) | 🟢 |
 | [GPU-direct placement & split Host/VRAM budget](docs/CAPABILITIES.md#gpu-direct-placement--split-hostvram-budget) | 🟢 (`MemoryPlacement`) | 🔴 | 🔴 | 🟢 |
@@ -105,15 +105,15 @@ Every capability below links directly to its technical deep dive in [**`docs/CAP
 | [Narrowed `ScanQuery` pushdown & two-phase list assembly](docs/CAPABILITIES.md#narrowed-scanquery-pushdown--two-phase-list-assembly) | 🟢 | 🟢 | 🟢 | 🟢 |
 | [Zero-copy encoding-preserving export (`Arrow` / DuckDB `ArrayExporter`) & virtual `row_idx`](docs/CAPABILITIES.md#zero-copy-encoding-preserving-export--virtual-row_idx) | 🟢 (`ArrayRef`) | 🟢 (Arrow zero-copy) | 🟢 (C++ `ArrayExporter`) | 🟢 |
 | ***[Optimizer Rewrites & Access Patterns](docs/CAPABILITIES.md#optimizer-rewrites-deletes-schema-evolution--splits)*** | *Core* | *DataFusion 56* | *DuckDB v2.0* | *Custom Host* |
-| [Best-first `TopK` file & zone scheduling (`PriorityOrder`)](docs/CAPABILITIES.md#best-first-topk-file--zone-scheduling) | 🟢 | 🟡 (`TopKZoneOrderRule`) | 🔴 | 🟢 |
-| [Zero-I/O metadata & compressed aggregate pushdown](docs/CAPABILITIES.md#zero-io-metadata--compressed-aggregate-pushdown) | 🟢 | 🟡 (`AggregatePushdownRule`) | 🟡 (`aggregate_fn_pushdown`) | 🟢 |
-| [Compressed-domain `DISTINCT` & Dictionary `GROUP BY`](docs/CAPABILITIES.md#compressed-domain-distinct--dictionary-group-by) | 🟢 | 🟡 (`VortexAggregatePushdownRule`) | 🔴 | 🟢 |
-| [`UNNEST` pushdown (`Emit::Unnest`)](docs/CAPABILITIES.md#unnest-pushdown) | 🟢 | 🟡 (`VortexUnnestOptimizeRule`) | 🟡 (`unnest_pushdown`) | 🟢 |
-| [Reverse scan & zonemap sort elimination](docs/CAPABILITIES.md#reverse-scan--zonemap-sort-elimination) | 🟢 | 🔴 | 🔴 | 🟢 |
+| [Best-first `TopK` file & zone scheduling (`PriorityOrder`)](docs/CAPABILITIES.md#best-first-topk-file--zone-scheduling) | 🟢 | 🟢 (`TopKZoneOrderRule`) | 🔴 | 🟢 |
+| [Zero-I/O metadata & compressed aggregate pushdown](docs/CAPABILITIES.md#zero-io-metadata--compressed-aggregate-pushdown) | 🟢 | 🟢 (`AggregatePushdownRule`) | 🟡 (`aggregate_fn_pushdown`) | 🟢 |
+| [Compressed-domain `DISTINCT` & Dictionary `GROUP BY`](docs/CAPABILITIES.md#compressed-domain-distinct--dictionary-group-by) | 🟢 | 🟢 (`ScandalGroupByExec`) | 🔴 | 🟢 |
+| [`UNNEST` pushdown (`Emit::Unnest`)](docs/CAPABILITIES.md#unnest-pushdown) | 🟢 | 🟢 (`ScandalUnnestRule`) | 🟡 (`unnest_pushdown`) | 🟢 |
+| [Reverse scan & zonemap sort elimination](docs/CAPABILITIES.md#reverse-scan--zonemap-sort-elimination) | 🟢 | 🟢 (`ZonemapSortEliminationRule` / `ReverseScanRule`) | 🔴 | 🟢 |
 | [Exact scan statistics & cardinality (`JoinSelection`)](docs/CAPABILITIES.md#exact-scan-statistics--cardinality-reporting) | 🟢 | 🟢 | 🟢 (cardinality) | 🟢 |
 | [Balanced remote splits (`TableSplitter`, `0` footer GETs)](docs/CAPABILITIES.md#schema-evolution-default-columns--distributed-splits) | 🟢 | 🟡 (`ScandalPartition`) | 🟡 (morsel work-stealing) | 🟢 |
-| [**`Probe::Random`** (point lookups + `S3-FIFO` + `ProbeRouter`)](docs/CAPABILITIES.md#proberandom-point-lookups-vector-hydration--proberouter) | 🟢 | 🟡 (Top-K late payload probe) | 🔴 | 🟢 |
-| [**`Probe::Sorted`** (compressed-domain semi/anti-join)](docs/CAPABILITIES.md#probesorted-compressed-domain-semi-join--anti-join) | 🟢 | 🟡 (`SortedProbeJoinRule`) | 🔴 | 🟢 |
+| [**`Probe::Random`** (point lookups + `S3-FIFO` + `ProbeRouter`)](docs/CAPABILITIES.md#proberandom-point-lookups-vector-hydration--proberouter) | 🟢 | 🟢 (`TopKLateMaterializeProbeRule`) | 🔴 | 🟢 |
+| [**`Probe::Sorted`** (compressed-domain semi/anti-join)](docs/CAPABILITIES.md#probesorted-compressed-domain-semi-join--anti-join) | 🟢 | 🟢 (`SortedProbeJoinRule`) | 🔴 | 🟢 |
 | [**`Merge`** (zero-recompression LSM compaction)](docs/CAPABILITIES.md#merge-zero-recompression-k-way-lsm-compaction) | 🟢 | ⚪ | ⚪ | 🟢 |
 
 ### Storage & Table Format Matrix
@@ -186,7 +186,8 @@ Everything in [`crates/scandal`](crates/scandal) compiles into a single concrete
 | **Formats** | [`crates/scandal-iceberg`](crates/scandal-iceberg) | Iceberg table layer (manifest pruning, positional deletes, Puffin Roaring deletion vectors) |
 | **Formats** | [`crates/scandal-duckdb-format`](crates/scandal-duckdb-format) | Pure-Rust `.duckdb` storage reader (`Scan`, `Probe`, `Merge`, deletes, 1-RTT cloud open) |
 | **Formats** | [`crates/scandal-orc`](crates/scandal-orc) | Experimental ORC stripe & Bloom-filter lowerer |
-| **Hosts** | [`crates/scandal-datafusion`](crates/scandal-datafusion) | DataFusion 56 `TableProvider`, `ScandalExec`, `ScanRuntime`, and physical optimizer rules (`NestedFieldProjection`, `TopKZoneOrder`, `AggregatePushdown`, `SortedProbeJoin`, `Unnest`) |
+| **Hosts** | [`crates/scandal-datafusion`](crates/scandal-datafusion) | DataFusion 56 `TableProvider`, `ScandalExec`, `ScanRuntime`, and safe-by-default `ScandalOptimizerRules` (`NestedFieldProjection`, `TopKZoneOrder`, `AggregatePushdown`, `ScandalGroupByExec`, `ScandalUnnest`, `SortedProbeJoin`, `ZonemapSortElimination`/`ReverseScan`, `TopKLateMaterializeProbe`, `RuntimeBloomFilterPushdown`) |
+| **Hosts** | [`crates/scandal-ffi`](crates/scandal-ffi) | Thin C ABI (`cdylib`/`staticlib`, [`include/scandal.h`](crates/scandal-ffi/include/scandal.h)) exporting `Scan`, `Probe::Random`, `TableSplitter`, and custom C I/O callbacks over the Arrow C Data Interface (`FFI_ArrowArrayStream`) |
 | **Hosts** | [`crates/vortex-datafusion`](crates/vortex-datafusion) | Vendored DataFusion expression/statistics/pruning bridge for Vortex |
 | **Hosts** | [`crates/scandal-duckdb`](crates/scandal-duckdb) | Multi-format DuckDB v2.0 extension (`scandal_vortex`, `scandal_parquet`, `scandal_duckdb`) via native C++ `ArrayExporter` *(standalone crate)* |
 | **Hosts** | [`crates/vortex-duckdb`](crates/vortex-duckdb) | Vendored DuckDB C++ bridge (`ArrayExporter`, `DuckDbAllocator`, `DuckDbVfs`, aggregate & unnest pushdowns) *(standalone crate)* |
