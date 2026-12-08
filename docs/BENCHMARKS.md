@@ -138,7 +138,7 @@ Comparing default scan execution against ScanDAL's opt-in DataFusion physical op
 
 ## 3. DuckDB v2.0 — Multi-Format Storage, TPC-H, & ClickBench
 
-`scandal-duckdb` integrates ScanDAL directly into DuckDB v2.0.0 using `vortex-duckdb`'s native C++ `ArrayExporter` (zero Arrow detour) to scan Vortex, Parquet, and `.duckdb` files through a single scan engine.
+`scandal-duckdb` integrates ScanDAL directly into DuckDB v2.0.0 using its native C++ `ArrayExporter` (zero Arrow detour) to scan Vortex, Parquet, and `.duckdb` files through a single scan engine.
 
 ### 5-Way Storage & Scan Suite — Local NVMe (6M-Row `lineitem`, DuckDB v2.0.0, 16 Threads)
 
