@@ -1,0 +1,161 @@
+[workspace]
+
+[package]
+name = "vortex-duckdb"
+version = "0.1.0"
+description = "Vortex DuckDB extension"
+repository = "https://github.com/vortex-data/vortex"
+authors = ["Vortex Authors <hello@vortex.dev>"]
+license = "Apache-2.0"
+publish = false
+keywords = ["vortex"]
+include = [
+    "build.rs",
+    "src/**/*.rs",
+    "Cargo.toml",
+    "proto/**/*.proto",
+    "flatbuffers/**/*.fbs",
+    "README.md",
+]
+edition = "2024"
+rust-version = "1.95"
+categories = ["database-implementations", "data-structures", "compression"]
+readme = "README.md"
+
+# The `links` key enables DEP_DUCKDB_* environment variables in dependent build scripts.
+# See: https://doc.rust-lang.org/cargo/reference/build-scripts.html#the-links-manifest-key
+links = "duckdb"
+
+[lib]
+name = "vortex_duckdb"
+path = "src/lib.rs"
+crate-type = ["rlib"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+custom-labels = "0.4.4"
+
+[dependencies]
+allocator-api2 = "0.2.21"
+async-fs = "2.2.0"
+async-lock = "3.4"
+bitvec = "1.0.1"
+futures = { version = "0.3.31", default-features = false }
+itertools = "0.14.0"
+num-traits = "0.2.19"
+object_store = { version = "0.14.2", default-features = false, features = ["aws"] }
+parking_lot = "0.12.5"
+paste = "1.0.15"
+prost = "0.14"
+scandal = { path = "../scandal", default-features = false, features = ["vortex-io"] }
+scandal-vortex = { path = "../scandal-vortex", default-features = false }
+static_assertions = "1.1"
+tracing = { version = "0.1.41", default-features = false }
+tracing-subscriber = "0.3"
+url = "2.5.7"
+vortex = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", features = [
+    "files",
+    "hf",
+    "tokio",
+    "object_store",
+    "object_store_registry",
+] }
+vortex-spatial = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
+vortex-utils = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false, features = ["dashmap"] }
+
+[features]
+_test-harness = []
+opendal = ["vortex/opendal"]
+static-extensions = []
+
+[dev-dependencies]
+anyhow = "1.0.100"
+divan = { package = "codspeed-divan-compat", version = "6.0.0" }
+geo-types = "0.7.19"
+mimalloc = "0.1.42"
+rstest = "0.26.1"
+tempfile = "3"
+vortex-array = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false, features = ["_test-harness"] }
+vortex-duckdb = { path = ".", features = ["static-extensions"] }
+vortex-sequence = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
+wkb = "0.9.2"
+
+[[bench]]
+name = "bool_export"
+harness = false
+
+[[bench]]
+name = "decimal_export"
+harness = false
+
+[build-dependencies]
+bindgen = "0.72.0"
+cbindgen = "0.29.0"
+cc = "=1.8.0"
+reqwest = { version = "0.13.0", features = [
+    "blocking",
+    "charset",
+    "http2",
+    "rustls",
+    "system-proxy",
+], default-features = false }
+zip = "9.0.0"
+
+[lints.rust]
+let_underscore_drop = "deny"
+macro_use_extern_crate = "deny"
+redundant_lifetimes = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+unused_lifetimes = "deny"
+unused_qualifications = "deny"
+unexpected_cfgs = { level = "deny", check-cfg = [
+    "cfg(codspeed)",
+    'cfg(target_os, values("unknown"))',
+] }
+warnings = "warn"
+
+[lints.clippy]
+absolute_paths = "deny"
+all = { level = "deny", priority = -1 }
+as_ptr_cast_mut = "deny"
+borrow_as_ptr = "deny"
+cargo = { level = "deny", priority = -1 }
+cast_possible_truncation = "deny"
+cognitive_complexity = "deny"
+collection_is_never_read = "deny"
+dbg_macro = "deny"
+debug_assert_with_mut_call = "deny"
+derive_partial_eq_without_eq = "deny"
+equatable_if_let = "deny"
+exit = "deny"
+expect_fun_call = "deny"
+expect_used = "deny"
+fallible_impl_from = "deny"
+get_unwrap = "deny"
+host_endian_bytes = "deny"
+if_then_some_else_none = "deny"
+inconsistent_struct_constructor = "deny"
+inline_always = "deny"
+manual_assert = "deny"
+manual_is_variant_and = "deny"
+many_single_char_names = "deny"
+mem_forget = "deny"
+multiple_crate_versions = "allow"
+needless_range_loop = "allow"
+or_fun_call = "deny"
+ref_option = "deny"
+ref_option_ref = "deny"
+panic = "deny"
+clone_on_ref_ptr = "deny"
+redundant_clone = "deny"
+redundant_static_lifetimes = "deny"
+ref_binding_to_reference = "deny"
+ref_patterns = "deny"
+repeat_vec_with_capacity = "deny"
+reserve_after_initialization = "deny"
+same_name_method = "deny"
+tests_outside_test_module = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_in_result = "deny"
+unwrap_used = "deny"
+use_debug = "deny"

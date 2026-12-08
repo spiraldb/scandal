@@ -1,569 +1,767 @@
-//! DuckDB table function integration (`scandal_parquet`, `scandal_vortex`) for `scandal`.
+//! Direct Vortex-to-DuckDB table function integration (`scandal_parquet`, `scandal_vortex`,
+//! `scandal_duckdb`) powered by `scandal` and `vortex-duckdb`.
+//!
+//! Exports Vortex `StructArray` batches directly into DuckDB `DataChunkRef` via
+//! `vortex_duckdb`'s `ArrayExporter` (preserving dictionary, constant, run-end, sequence,
+//! and zero-copy string-view encodings) with zero Arrow intermediates and zero per-chunk
+//! global locks.
 
-use std::error::Error;
-use std::fs::File;
+mod c_api;
+mod cache;
+mod filter;
+mod http_driver;
+
 use std::sync::Arc;
+use std::task::{Wake, Waker};
 
-use arrow_array::types::{
-    Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type,
-    UInt32Type, UInt64Type,
-};
-use arrow_array::{
-    Array, ArrowPrimitiveType, BooleanArray, Date32Array, LargeStringArray, PrimitiveArray,
-    RecordBatch, StringArray, StringViewArray,
-};
-use arrow_schema::{DataType, SchemaRef};
-use duckdb::Connection;
-use duckdb::core::{DataChunkHandle, Inserter, LogicalTypeHandle, LogicalTypeId};
-use duckdb::vtab::{BindInfo, InitInfo, TableFunctionInfo, VTab};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
+use rustc_hash::FxHashSet;
 use scandal::budget::SegmentBudget;
-use scandal::compile::{Blueprint, CompareMode, CompareOp, PredicateExpr};
-use scandal::host::{HostIoDriver, LocalFileDriver, SyncPullScanner};
-use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
+use scandal::compile::{Blueprint, EvidenceEvaluator};
+use scandal::host::{HostIoDriver, IoPumpMode, LocalFileDriver, SharedIoPump};
+use scandal::io::{
+    IoIntent, IoLimits, IoScheduler, IoScope, IoSession, ObjectId, ObjectIdentity, ObjectSpec,
+};
 use scandal::kernel::CoalesceConfig;
-use scandal::plan::{ColMask, FieldId, Plan, RowSpace};
-use scandal::scan::{OrderMode, Scan};
-use scandal_parquet::ParquetPlanBuilder;
+use scandal::plan::{
+    ColMask, EvidenceCost, Field, FieldMask, FieldMaskOps, IoCx, IoRequest, Plan, RowSet,
+};
+use scandal::scan::{OrderMode, Progress, Scan, Worker};
 use scandal_vortex::VortexPlanBuilder;
-use vortex_arrow::ArrowSessionExt;
-use vortex_file::OpenOptionsSessionExt;
-use vortex_session::VortexSession;
+use vortex_array::arrays::chunked::ChunkedArrayExt as _;
+use vortex_array::arrays::{Chunked, StructArray};
+use vortex_array::dtype::{DType, Nullability};
+use vortex_array::{ArrayRef, ExecutionCtx};
+use vortex_duckdb::_benchmarking::{ArrayExporter, ConversionCache};
+use vortex_duckdb::duckdb::duckdb_vector_size;
+use vortex_error::{VortexResult, vortex_bail, vortex_err};
+use vortex_expr::{get_item, pack, root};
 
-/// Register `scandal_parquet` and `scandal_vortex` table functions on `conn`.
-pub fn register_scandal_functions(conn: &Connection) -> duckdb::Result<()> {
-    conn.register_table_function::<ScandalParquetVTab>("scandal_parquet")?;
-    conn.register_table_function::<ScandalVortexVTab>("scandal_vortex")?;
+pub use vortex_duckdb::duckdb::{
+    Connection, ConnectionRef, DataChunk, DataChunkRef, Database, DatabaseRef, ExtractedValue,
+    LogicalType, QueryResult,
+};
+
+use crate::c_api::{BindInfo, InitInfo, TableFunction, register_table_function};
+use crate::cache::{
+    LoadedSourcePlan, MAX_DUCKDB_SCAN_THREADS, SourceBacking, SourceFormat, shared_session,
+};
+use crate::filter::ParsedFilterClause;
+use crate::http_driver::HttpRangeDriver;
+
+const CONVERSION_CACHE_RESET_INTERVAL: usize = 256;
+const DEFAULT_SEGMENT_BUDGET_BYTES: usize = 256 * 1024 * 1024;
+const HTTP_MAX_IN_FLIGHT_PER_OBJECT: usize = 64;
+const ROWS_PER_DUCKDB_THREAD: u64 = 122_880;
+
+/// Registers `scandal_parquet`, `scandal_vortex`, and `scandal_duckdb` table functions on `conn`.
+pub fn register_scandal_functions(conn: &ConnectionRef) -> VortexResult<()> {
+    register_table_function::<ScandalParquetFn>(conn, "scandal_parquet")?;
+    register_table_function::<ScandalVortexFn>(conn, "scandal_vortex")?;
+    register_table_function::<ScandalDuckDbFn>(conn, "scandal_duckdb")?;
     Ok(())
 }
 
-/// Bind data shared across DuckDB worker threads for `scandal_parquet` / `scandal_vortex`.
+/// Bind data shared immutably across DuckDB worker threads.
 pub struct ScandalBindData {
     path: String,
-    arrow_schema: SchemaRef,
-    is_vortex: bool,
-    filter: Option<PredicateExpr>,
+    format: SourceFormat,
+    backing: SourceBacking,
+    file_len: u64,
+    expected_object_id: ObjectId,
+    plan: Arc<Plan>,
+    filter_clauses: Vec<ParsedFilterClause>,
 }
 
-/// Init data shared across DuckDB worker threads.
+enum ScanIoMode {
+    Local(Arc<LocalFileDriver>),
+    Http {
+        pump: Arc<SharedIoPump>,
+        announce_scope: Option<IoScope>,
+    },
+}
+
+/// Global init data shared immutably across DuckDB worker threads.
 pub struct ScandalInitData {
     scan: Arc<Scan>,
-    io_driver: Arc<dyn HostIoDriver>,
-    proj_schema: SchemaRef,
-    /// Maps DuckDB output column index -> index in `RecordBatch` (which is sorted by `FieldId`).
-    col_remap: Vec<usize>,
-    /// Shared pool of remaining `(RecordBatch, offset)` slices so no batch is ever stranded.
-    pending_batches: Mutex<Vec<(RecordBatch, usize)>>,
-    /// Pool of reusable `SyncPullScanner` workers.
-    scanners: Mutex<Vec<SyncPullScanner>>,
+    io: ScanIoMode,
+    count_only: bool,
 }
 
-/// DuckDB `VTab` for `scandal_parquet(path)`.
-pub struct ScandalParquetVTab;
-
-/// DuckDB `VTab` for `scandal_vortex(path)`.
-pub struct ScandalVortexVTab;
-
-impl VTab for ScandalParquetVTab {
-    type InitData = ScandalInitData;
-    type BindData = ScandalBindData;
-
-    fn bind(bind: &BindInfo) -> Result<Self::BindData, Box<dyn Error>> {
-        bind_file(bind, false)
-    }
-
-    fn init(init: &InitInfo) -> Result<Self::InitData, Box<dyn Error>> {
-        init_scan(init)
-    }
-
-    fn func(
-        func: &TableFunctionInfo<Self>,
-        output: &mut DataChunkHandle,
-    ) -> Result<(), Box<dyn Error>> {
-        let init = func.get_init_data();
-        poll_chunk(init, output)
-    }
-
-    fn supports_pushdown() -> bool {
-        true
-    }
-
-    fn parameters() -> Option<Vec<LogicalTypeHandle>> {
-        Some(vec![LogicalTypeHandle::from(LogicalTypeId::Varchar)])
-    }
-
-    fn named_parameters() -> Option<Vec<(String, LogicalTypeHandle)>> {
-        Some(vec![(
-            "filter".to_string(),
-            LogicalTypeHandle::from(LogicalTypeId::Varchar),
-        )])
-    }
-}
-
-impl VTab for ScandalVortexVTab {
-    type InitData = ScandalInitData;
-    type BindData = ScandalBindData;
-
-    fn bind(bind: &BindInfo) -> Result<Self::BindData, Box<dyn Error>> {
-        bind_file(bind, true)
-    }
-
-    fn init(init: &InitInfo) -> Result<Self::InitData, Box<dyn Error>> {
-        init_scan(init)
-    }
-
-    fn func(
-        func: &TableFunctionInfo<Self>,
-        output: &mut DataChunkHandle,
-    ) -> Result<(), Box<dyn Error>> {
-        let init = func.get_init_data();
-        poll_chunk(init, output)
-    }
-
-    fn supports_pushdown() -> bool {
-        true
-    }
-
-    fn parameters() -> Option<Vec<LogicalTypeHandle>> {
-        Some(vec![LogicalTypeHandle::from(LogicalTypeId::Varchar)])
-    }
-
-    fn named_parameters() -> Option<Vec<(String, LogicalTypeHandle)>> {
-        Some(vec![(
-            "filter".to_string(),
-            LogicalTypeHandle::from(LogicalTypeId::Varchar),
-        )])
-    }
-}
-
-fn default_vortex_session() -> VortexSession {
-    use vortex::VortexSessionDefault;
-    let session = VortexSession::default();
-    vortex_file::register_default_encodings(&session);
-    session
-}
-
-fn bind_file(bind: &BindInfo, is_vortex: bool) -> Result<ScandalBindData, Box<dyn Error>> {
-    let path = bind.get_parameter(0).to_string();
-    let file = File::open(&path)?;
-
-    let arrow_schema: SchemaRef = if is_vortex {
-        use vortex_io::session::RuntimeSessionExt;
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        let _guard = rt.enter();
-        let session = default_vortex_session().with_tokio();
-        let vf = rt.block_on(session.open_options().open_path(&path))?;
-        Arc::new(session.arrow().to_arrow_schema(vf.dtype())?)
-    } else {
-        let meta = parquet::file::metadata::ParquetMetaDataReader::new().parse_and_finish(&file)?;
-        let arrow_schema = parquet::arrow::parquet_to_arrow_schema(
-            meta.file_metadata().schema_descr(),
-            meta.file_metadata().key_value_metadata(),
-        )?;
-        Arc::new(arrow_schema)
-    };
-
-    for field in arrow_schema.fields() {
-        let logical = arrow_type_to_duckdb(field.data_type())?;
-        bind.add_result_column(field.name(), logical);
-    }
-
-    let filter_str = bind.get_named_parameter("filter").map(|v| v.to_string());
-    let filter = match filter_str {
-        Some(ref s) if !s.trim().is_empty() => parse_filter_expr(s, &arrow_schema)?,
-        _ => None,
-    };
-
-    Ok(ScandalBindData {
-        path,
-        arrow_schema,
-        is_vortex,
-        filter,
-    })
-}
-
-fn init_scan(init: &InitInfo) -> Result<ScandalInitData, Box<dyn Error>> {
-    let bind_ptr = init.get_bind_data::<ScandalBindData>();
-    // SAFETY: DuckDB guarantees `bind_data` is non-null, properly aligned, and lives for the query.
-    let bind = unsafe { &*bind_ptr };
-
-    let nfields = bind.arrow_schema.fields().len();
-    // Filter out DuckDB virtual columns such as COLUMN_IDENTIFIER_ROW_ID (u64::MAX).
-    let col_indices: Vec<usize> = init
-        .get_column_indices()
-        .into_iter()
-        .filter_map(|i| usize::try_from(i).ok().filter(|&idx| idx < nfields))
-        .collect();
-    let has_projected_cols = !col_indices.is_empty();
-    let projected_cols = if col_indices.is_empty() {
-        if nfields > 0 { vec![0] } else { Vec::new() }
-    } else {
-        col_indices
-    };
-
-    let mut sorted_cols = projected_cols.clone();
-    sorted_cols.sort_unstable();
-    sorted_cols.dedup();
-    let col_remap: Vec<usize> = if !has_projected_cols {
-        Vec::new()
-    } else {
-        projected_cols
-            .iter()
-            .map(|c| sorted_cols.binary_search(c).unwrap_or(0))
-            .collect()
-    };
-    let proj_fields: Vec<_> = sorted_cols
-        .iter()
-        .map(|&i| bind.arrow_schema.field(i).clone())
-        .collect();
-    let proj_schema = Arc::new(arrow_schema::Schema::new(proj_fields));
-
-    let max_threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4);
-
-    let file = Arc::new(File::open(&bind.path)?);
-    let file_len = file.metadata()?.len();
-    let budget = Some(SegmentBudget::new(256 * 1024 * 1024));
-    let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), budget));
-    let obj_id = scheduler.register(ObjectSpec::new(
-        ObjectIdentity::named(bind.path.as_str()),
-        max_threads.max(16),
-        Some(CoalesceConfig::nvme()),
-        Some(file_len),
-    ));
-    let driver = LocalFileDriver::new();
-    driver.insert(obj_id, Arc::clone(&file), file_len);
-    let io_driver: Arc<dyn HostIoDriver> = Arc::new(driver);
-    let session = default_vortex_session();
-
-    let projection: Vec<FieldId> = sorted_cols.iter().copied().map(FieldId).collect();
-    let proj_mask = ColMask::from_indices(projection);
-    let blueprint = Arc::new(Blueprint::compile(
-        bind.filter.as_ref(),
-        proj_mask,
-        Vec::new(),
-        RowSpace::Dense,
-    ));
-
-    let plan: Arc<Plan> = if bind.is_vortex {
-        use vortex_io::session::RuntimeSessionExt;
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        let _guard = rt.enter();
-        let sess_with_rt = session.clone().with_tokio();
-        let vf = rt.block_on(sess_with_rt.open_options().open_path(&bind.path))?;
-        VortexPlanBuilder::new(session.clone(), obj_id).build(
-            vf.footer().layout(),
-            vf.segment_source(),
-            Arc::clone(vf.footer().segment_map()),
-        )?
-    } else {
-        let meta = Arc::new(
-            parquet::file::metadata::ParquetMetaDataReader::new()
-                .parse_and_finish(file.as_ref())?,
-        );
-        ParquetPlanBuilder::new(session.clone(), obj_id).build(meta)?
-    };
-
-    let scan = Arc::new(
-        Scan::open_with_scheduler(plan, blueprint, scheduler, OrderMode::Unordered)
-            .with_session(session),
-    );
-
-    init.set_max_threads(max_threads as u64);
-
-    Ok(ScandalInitData {
-        scan,
-        io_driver,
-        proj_schema,
-        col_remap,
-        pending_batches: Mutex::new(Vec::new()),
-        scanners: Mutex::new(Vec::new()),
-    })
-}
-
-fn poll_chunk(
-    init: &ScandalInitData,
-    output: &mut DataChunkHandle,
-) -> Result<(), Box<dyn Error>> {
-    loop {
-        if let Some((batch, offset)) = {
-            let mut pending = init.pending_batches.lock();
-            if let Some((batch, offset)) = pending.pop() {
-                let remaining = batch.num_rows() - offset;
-                let take = remaining.min(2048);
-                if offset + take < batch.num_rows() {
-                    pending.push((batch.clone(), offset + take));
-                }
-                Some((batch, offset))
-            } else {
-                None
-            }
-        } {
-            let take = (batch.num_rows() - offset).min(2048);
-            if take == 0 {
-                continue;
-            }
-            fill_data_chunk(&batch, &init.col_remap, offset, take, output)?;
-            return Ok(());
+impl Drop for ScandalInitData {
+    fn drop(&mut self) {
+        self.scan.cancel();
+        if let ScanIoMode::Http {
+            pump,
+            announce_scope,
+        } = &mut self.io
+        {
+            drop(announce_scope.take());
+            pump.shutdown();
         }
+    }
+}
 
-        let mut scanner = {
-            let mut pool = init.scanners.lock();
-            pool.pop().unwrap_or_else(|| {
-                SyncPullScanner::new(Arc::clone(&init.scan), 1, Arc::clone(&init.io_driver))
-                    .with_schema(Arc::clone(&init.proj_schema))
-            })
-        };
+#[derive(Default)]
+struct BlockLatch {
+    ready: Mutex<bool>,
+    condvar: Condvar,
+}
 
-        match scanner.next_batch()? {
-            Some(batch) => {
-                init.scanners.lock().push(scanner);
-                if batch.num_rows() > 0 {
-                    init.pending_batches.lock().push((batch, 0));
+impl BlockLatch {
+    fn reset(&self) {
+        *self.ready.lock() = false;
+    }
+
+    fn wait(&self) {
+        let mut ready = self.ready.lock();
+        while !*ready {
+            self.condvar.wait(&mut ready);
+        }
+    }
+}
+
+impl Wake for BlockLatch {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        *self.ready.lock() = true;
+        self.condvar.notify_all();
+    }
+}
+
+/// Thread-local scan state owned exclusively by one DuckDB worker thread (zero locks).
+pub struct LocalScanState {
+    worker: Option<Worker>,
+    latch: Option<(Arc<BlockLatch>, Waker)>,
+    exporter: Option<ArrayExporter>,
+    pending: Vec<ArrayRef>,
+    cache: ConversionCache,
+    batches_exported: usize,
+    pending_count_rows: usize,
+    done: bool,
+}
+
+impl LocalScanState {
+    fn new() -> Self {
+        Self {
+            worker: None,
+            latch: None,
+            exporter: None,
+            pending: Vec::new(),
+            cache: ConversionCache::default(),
+            batches_exported: 0,
+            pending_count_rows: 0,
+            done: false,
+        }
+    }
+
+    fn latch(&mut self) -> &(Arc<BlockLatch>, Waker) {
+        self.latch.get_or_insert_with(|| {
+            let latch = Arc::new(BlockLatch::default());
+            let waker = Waker::from(Arc::clone(&latch));
+            (latch, waker)
+        })
+    }
+
+    fn next_batch(&mut self, init: &ScandalInitData) -> VortexResult<Option<ArrayRef>> {
+        if let Some(arr) = self.pending.pop() {
+            return Ok(Some(arr));
+        }
+        if self.done {
+            return Ok(None);
+        }
+        let _ = self.worker.get_or_insert_with(|| init.scan.worker());
+        loop {
+            let step = {
+                let worker = self
+                    .worker
+                    .as_mut()
+                    .ok_or_else(|| vortex_err!("missing local scan worker"))?;
+                worker.step()?
+            };
+            match step {
+                Progress::Batch(arr) => {
+                    if let Some(chunked) = arr.as_opt::<Chunked>() {
+                        self.pending.extend(chunked.chunks().into_iter().rev());
+                        if let Some(first) = self.pending.pop() {
+                            return Ok(Some(first));
+                        }
+                        continue;
+                    }
+                    return Ok(Some(arr));
+                }
+                Progress::Yield => match &init.io {
+                    ScanIoMode::Local(driver) => {
+                        let _ = driver.drive_sync(init.scan.scheduler(), 32);
+                    }
+                    ScanIoMode::Http { pump, .. } => {
+                        pump.kick();
+                    }
+                },
+                Progress::Blocked(waiter) => match &init.io {
+                    ScanIoMode::Local(driver) => {
+                        let driven = driver.drive_sync(init.scan.scheduler(), 32);
+                        if driven == 0 {
+                            let (latch, waker) = self.latch();
+                            latch.reset();
+                            if !waiter.register(waker.clone())
+                                && driver.drive_sync(init.scan.scheduler(), 32) == 0
+                            {
+                                latch.wait();
+                            }
+                        }
+                    }
+                    ScanIoMode::Http { pump, .. } => {
+                        pump.kick();
+                        let (latch, waker) = self.latch();
+                        latch.reset();
+                        if !waiter.register(waker.clone()) {
+                            pump.kick();
+                            latch.wait();
+                        }
+                    }
+                },
+                Progress::Done => {
+                    self.done = true;
+                    return Ok(None);
                 }
             }
-            None => {
-                init.scanners.lock().push(scanner);
-                if init.pending_batches.lock().is_empty() {
+        }
+    }
+
+    fn poll_count_only(
+        &mut self,
+        init: &ScandalInitData,
+        output: &mut DataChunkRef,
+    ) -> VortexResult<()> {
+        let vec_size = duckdb_vector_size();
+        loop {
+            if self.pending_count_rows > 0 {
+                let take = self.pending_count_rows.min(vec_size);
+                self.pending_count_rows -= take;
+                output.reset();
+                output.set_len(take);
+                return Ok(());
+            }
+            match self.next_batch(init)? {
+                Some(arr) => {
+                    let n = arr.len();
+                    if n == 0 {
+                        continue;
+                    }
+                    let take = n.min(vec_size);
+                    self.pending_count_rows = n - take;
+                    output.reset();
+                    output.set_len(take);
+                    return Ok(());
+                }
+                None => {
+                    output.reset();
                     output.set_len(0);
                     return Ok(());
                 }
             }
         }
     }
-}
 
-fn fill_data_chunk(
-    batch: &RecordBatch,
-    col_remap: &[usize],
-    offset: usize,
-    len: usize,
-    output: &mut DataChunkHandle,
-) -> Result<(), Box<dyn Error>> {
-    for (col_idx, &batch_col_idx) in col_remap.iter().enumerate() {
-        let col = batch.column(batch_col_idx);
-        match col.data_type() {
-            DataType::Int8 => copy_prim::<Int8Type>(col, offset, len, output, col_idx)?,
-            DataType::Int16 => copy_prim::<Int16Type>(col, offset, len, output, col_idx)?,
-            DataType::Int32 => copy_prim::<Int32Type>(col, offset, len, output, col_idx)?,
-            DataType::Int64 => copy_prim::<Int64Type>(col, offset, len, output, col_idx)?,
-            DataType::UInt8 => copy_prim::<UInt8Type>(col, offset, len, output, col_idx)?,
-            DataType::UInt16 => copy_prim::<UInt16Type>(col, offset, len, output, col_idx)?,
-            DataType::UInt32 => copy_prim::<UInt32Type>(col, offset, len, output, col_idx)?,
-            DataType::UInt64 => copy_prim::<UInt64Type>(col, offset, len, output, col_idx)?,
-            DataType::Float32 => copy_prim::<Float32Type>(col, offset, len, output, col_idx)?,
-            DataType::Float64 => copy_prim::<Float64Type>(col, offset, len, output, col_idx)?,
-            DataType::Date32 => {
-                let arr = col
-                    .as_any()
-                    .downcast_ref::<Date32Array>()
-                    .ok_or("expected Date32Array")?;
-                let mut vec = output.flat_vector(col_idx);
-                // SAFETY: Date32 is i32 days since epoch, matching DuckDB DATE.
-                let dst = unsafe { vec.as_mut_slice::<i32>() };
-                dst[..len].copy_from_slice(&arr.values()[offset..offset + len]);
-                if arr.null_count() > 0 {
-                    for i in 0..len {
-                        if arr.is_null(offset + i) {
-                            vec.set_null(i);
-                        }
-                    }
+    fn poll_chunk(
+        &mut self,
+        init: &ScandalInitData,
+        output: &mut DataChunkRef,
+    ) -> VortexResult<()> {
+        if init.count_only {
+            return self.poll_count_only(init, output);
+        }
+
+        loop {
+            if let Some(exporter) = self.exporter.as_mut() {
+                if exporter.export(output, None)? {
+                    return Ok(());
                 }
+                self.exporter = None;
             }
-            DataType::Boolean => {
-                let arr = col
-                    .as_any()
-                    .downcast_ref::<BooleanArray>()
-                    .ok_or("expected BooleanArray")?;
-                let mut vec = output.flat_vector(col_idx);
-                let has_nulls = arr.null_count() > 0;
-                // SAFETY: DuckDB BOOLEAN is 1-byte (0 or 1); writing via u8 avoids &mut [bool] UB.
-                {
-                    let dst = unsafe { vec.as_mut_slice::<u8>() };
-                    for i in 0..len {
-                        if !has_nulls || !arr.is_null(offset + i) {
-                            dst[i] = u8::from(arr.value(offset + i));
-                        }
-                    }
-                }
-                if has_nulls {
-                    for i in 0..len {
-                        if arr.is_null(offset + i) {
-                            vec.set_null(i);
-                        }
-                    }
-                }
+
+            let Some(arr) = self.next_batch(init)? else {
+                output.reset();
+                output.set_len(0);
+                return Ok(());
+            };
+            if arr.is_empty() {
+                continue;
             }
-            DataType::Utf8 => {
-                let arr = col
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .ok_or("expected StringArray")?;
-                let mut vec = output.flat_vector(col_idx);
-                for i in 0..len {
-                    if arr.is_null(offset + i) {
-                        vec.set_null(i);
-                    } else {
-                        vec.insert(i, arr.value(offset + i));
-                    }
-                }
+
+            self.batches_exported += 1;
+            if self.batches_exported.is_multiple_of(CONVERSION_CACHE_RESET_INTERVAL) {
+                self.cache = ConversionCache::default();
             }
-            DataType::LargeUtf8 => {
-                let arr = col
-                    .as_any()
-                    .downcast_ref::<LargeStringArray>()
-                    .ok_or("expected LargeStringArray")?;
-                let mut vec = output.flat_vector(col_idx);
-                for i in 0..len {
-                    if arr.is_null(offset + i) {
-                        vec.set_null(i);
-                    } else {
-                        vec.insert(i, arr.value(offset + i));
-                    }
-                }
-            }
-            DataType::Utf8View => {
-                let arr = col
-                    .as_any()
-                    .downcast_ref::<StringViewArray>()
-                    .ok_or("expected StringViewArray")?;
-                let mut vec = output.flat_vector(col_idx);
-                for i in 0..len {
-                    if arr.is_null(offset + i) {
-                        vec.set_null(i);
-                    } else {
-                        vec.insert(i, arr.value(offset + i));
-                    }
-                }
-            }
-            other => {
-                return Err(format!("unsupported Arrow DataType in scandal-duckdb: {other:?}").into());
-            }
+
+            let mut ctx = ExecutionCtx::new(shared_session().clone());
+            let struct_arr = arr.execute::<StructArray>(&mut ctx)?;
+            self.exporter = Some(ArrayExporter::try_new(&struct_arr, &self.cache, ctx)?);
         }
     }
-    output.set_len(len);
-    Ok(())
 }
 
-fn copy_prim<P: ArrowPrimitiveType>(
-    col: &Arc<dyn Array>,
-    offset: usize,
-    len: usize,
-    output: &mut DataChunkHandle,
-    col_idx: usize,
-) -> Result<(), Box<dyn Error>> {
-    let arr = col
-        .as_any()
-        .downcast_ref::<PrimitiveArray<P>>()
-        .ok_or("unexpected PrimitiveArray type")?;
-    let mut vec = output.flat_vector(col_idx);
-    // SAFETY: Caller matched DataType to P::Native, which has identical layout in DuckDB FlatVector.
-    let dst = unsafe { vec.as_mut_slice::<P::Native>() };
-    dst[..len].copy_from_slice(&arr.values()[offset..offset + len]);
-    if arr.null_count() > 0 {
-        for i in 0..len {
-            if arr.is_null(offset + i) {
-                vec.set_null(i);
-            }
-        }
+fn varchar_logical_type() -> VortexResult<LogicalType> {
+    LogicalType::try_from(&DType::Utf8(Nullability::NonNullable))
+}
+
+struct ScandalParquetFn;
+struct ScandalVortexFn;
+struct ScandalDuckDbFn;
+
+impl TableFunction for ScandalParquetFn {
+    type BindData = ScandalBindData;
+    type InitData = ScandalInitData;
+    type LocalInitData = LocalScanState;
+
+    fn parameters() -> VortexResult<Vec<LogicalType>> {
+        Ok(vec![varchar_logical_type()?])
     }
-    Ok(())
+
+    fn named_parameters() -> VortexResult<Vec<(&'static str, LogicalType)>> {
+        Ok(vec![("filter", varchar_logical_type()?)])
+    }
+
+    fn bind(info: &BindInfo) -> VortexResult<Self::BindData> {
+        let path = info.parameter_string(0)?;
+        let loaded = LoadedSourcePlan::open_parquet_file(&path)?;
+        finish_bind(info, path, loaded)
+    }
+
+    fn init(info: &InitInfo, bind: &Self::BindData) -> VortexResult<Self::InitData> {
+        init_scan(info, bind)
+    }
+
+    fn local_init(_info: &InitInfo, _bind: &Self::BindData) -> VortexResult<Self::LocalInitData> {
+        Ok(LocalScanState::new())
+    }
+
+    fn func(
+        init: &Self::InitData,
+        local: &mut Self::LocalInitData,
+        output: &mut DataChunkRef,
+    ) -> VortexResult<()> {
+        local.poll_chunk(init, output)
+    }
 }
 
-fn arrow_type_to_duckdb(dt: &DataType) -> Result<LogicalTypeHandle, Box<dyn Error>> {
-    let id = match dt {
-        DataType::Boolean => LogicalTypeId::Boolean,
-        DataType::Int8 => LogicalTypeId::Tinyint,
-        DataType::Int16 => LogicalTypeId::Smallint,
-        DataType::Int32 => LogicalTypeId::Integer,
-        DataType::Int64 => LogicalTypeId::Bigint,
-        DataType::UInt8 => LogicalTypeId::UTinyint,
-        DataType::UInt16 => LogicalTypeId::USmallint,
-        DataType::UInt32 => LogicalTypeId::UInteger,
-        DataType::UInt64 => LogicalTypeId::UBigint,
-        DataType::Float32 => LogicalTypeId::Float,
-        DataType::Float64 => LogicalTypeId::Double,
-        DataType::Date32 => LogicalTypeId::Date,
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => LogicalTypeId::Varchar,
-        other => {
-            return Err(format!("unsupported Arrow DataType for DuckDB schema: {other:?}").into());
-        }
+impl TableFunction for ScandalVortexFn {
+    type BindData = ScandalBindData;
+    type InitData = ScandalInitData;
+    type LocalInitData = LocalScanState;
+
+    fn parameters() -> VortexResult<Vec<LogicalType>> {
+        Ok(vec![varchar_logical_type()?])
+    }
+
+    fn named_parameters() -> VortexResult<Vec<(&'static str, LogicalType)>> {
+        Ok(vec![("filter", varchar_logical_type()?)])
+    }
+
+    fn bind(info: &BindInfo) -> VortexResult<Self::BindData> {
+        let path = info.parameter_string(0)?;
+        let loaded = LoadedSourcePlan::open_vortex_file(&path)?;
+        finish_bind(info, path, loaded)
+    }
+
+    fn init(info: &InitInfo, bind: &Self::BindData) -> VortexResult<Self::InitData> {
+        init_scan(info, bind)
+    }
+
+    fn local_init(_info: &InitInfo, _bind: &Self::BindData) -> VortexResult<Self::LocalInitData> {
+        Ok(LocalScanState::new())
+    }
+
+    fn func(
+        init: &Self::InitData,
+        local: &mut Self::LocalInitData,
+        output: &mut DataChunkRef,
+    ) -> VortexResult<()> {
+        local.poll_chunk(init, output)
+    }
+}
+
+impl TableFunction for ScandalDuckDbFn {
+    type BindData = ScandalBindData;
+    type InitData = ScandalInitData;
+    type LocalInitData = LocalScanState;
+
+    fn parameters() -> VortexResult<Vec<LogicalType>> {
+        Ok(vec![varchar_logical_type()?, varchar_logical_type()?])
+    }
+
+    fn named_parameters() -> VortexResult<Vec<(&'static str, LogicalType)>> {
+        Ok(vec![("filter", varchar_logical_type()?)])
+    }
+
+    fn bind(info: &BindInfo) -> VortexResult<Self::BindData> {
+        let path = info.parameter_string(0)?;
+        let table_name = info.parameter_string(1)?;
+        let loaded = LoadedSourcePlan::open_duckdb_table(&path, &table_name)?;
+        finish_bind(info, path, loaded)
+    }
+
+    fn init(info: &InitInfo, bind: &Self::BindData) -> VortexResult<Self::InitData> {
+        init_scan(info, bind)
+    }
+
+    fn local_init(_info: &InitInfo, _bind: &Self::BindData) -> VortexResult<Self::LocalInitData> {
+        Ok(LocalScanState::new())
+    }
+
+    fn func(
+        init: &Self::InitData,
+        local: &mut Self::LocalInitData,
+        output: &mut DataChunkRef,
+    ) -> VortexResult<()> {
+        local.poll_chunk(init, output)
+    }
+}
+
+fn finish_bind(
+    info: &BindInfo,
+    path: String,
+    loaded: LoadedSourcePlan,
+) -> VortexResult<ScandalBindData> {
+    let root_dtype = loaded.plan.dtype();
+    let DType::Struct(struct_fields, _) = root_dtype else {
+        vortex_bail!("expected Struct root DType for table plan, got {root_dtype:?}");
     };
-    Ok(LogicalTypeHandle::from(id))
+
+    for (name, field_dtype) in struct_fields.names().iter().zip(struct_fields.fields()) {
+        let logical = LogicalType::try_from(&field_dtype)?;
+        info.add_result_column(name.as_ref(), &logical)?;
+    }
+
+    let filter_clauses = match info.named_parameter_string("filter")? {
+        Some(ref s) if !s.trim().is_empty() => ParsedFilterClause::parse_all(s, root_dtype)?,
+        _ => Vec::new(),
+    };
+
+    info.set_cardinality(loaded.plan.row_count(), filter_clauses.is_empty());
+
+    Ok(ScandalBindData {
+        path,
+        format: loaded.format,
+        backing: loaded.backing,
+        file_len: loaded.file_len,
+        expected_object_id: loaded.object_id,
+        plan: loaded.plan,
+        filter_clauses,
+    })
 }
 
-fn parse_filter_expr(
-    s: &str,
-    schema: &SchemaRef,
-) -> Result<Option<PredicateExpr>, Box<dyn Error>> {
-    use vortex_array::scalar::Scalar;
-    let mut parts = Vec::new();
-    for raw in s.split(" AND ") {
-        let clause = raw.trim();
-        if clause.is_empty() {
-            continue;
-        }
-        let (op_str, op) = if clause.contains(">=") {
-            (">=", CompareOp::Gte)
-        } else if clause.contains("<=") {
-            ("<=", CompareOp::Lte)
-        } else if clause.contains("!=") {
-            ("!=", CompareOp::NotEq)
-        } else if clause.contains('>') {
-            (">", CompareOp::Gt)
-        } else if clause.contains('<') {
-            ("<", CompareOp::Lt)
-        } else if clause.contains('=') {
-            ("=", CompareOp::Eq)
-        } else {
-            return Err(format!("unsupported filter clause: {clause}").into());
-        };
-        let (col_name, val_str) = clause
-            .split_once(op_str)
-            .ok_or_else(|| format!("invalid filter clause: {clause}"))?;
-        let col_name = col_name.trim();
-        let val_str = val_str.trim().trim_matches('\'');
-        let (idx, field) = schema
-            .fields()
+fn init_scan(info: &InitInfo, bind: &ScandalBindData) -> VortexResult<ScandalInitData> {
+    let root_dtype = bind.plan.dtype();
+    let DType::Struct(struct_fields, _) = root_dtype else {
+        vortex_bail!("expected Struct root DType for table plan, got {root_dtype:?}");
+    };
+    let nfields = struct_fields.nfields();
+
+    // Filter out DuckDB virtual columns such as COLUMN_IDENTIFIER_ROW_ID (u64::MAX).
+    let col_indices: Vec<usize> = info
+        .column_indices()
+        .into_iter()
+        .filter_map(|i| usize::try_from(i).ok().filter(|&idx| idx < nfields))
+        .collect();
+    let count_only = col_indices.is_empty();
+
+    let budget = Some(SegmentBudget::new(DEFAULT_SEGMENT_BUDGET_BYTES));
+    let (io_limits, coalesce, max_in_flight) = match &bind.backing {
+        SourceBacking::Local(_) => (
+            IoLimits::unlimited(),
+            CoalesceConfig::nvme(),
+            MAX_DUCKDB_SCAN_THREADS,
+        ),
+        SourceBacking::Http(_) => (
+            IoLimits::object_storage(),
+            CoalesceConfig::object_store(),
+            HTTP_MAX_IN_FLIGHT_PER_OBJECT,
+        ),
+    };
+    let scheduler = Arc::new(IoScheduler::new(io_limits, budget));
+    let obj_id = scheduler.register(ObjectSpec::new(
+        ObjectIdentity::named(bind.path.as_str()),
+        max_in_flight,
+        Some(coalesce),
+        Some(bind.file_len),
+    ));
+    if obj_id != bind.expected_object_id {
+        vortex_bail!(
+            "ObjectId mismatch on cached Plan: expected {:?}, got {:?}",
+            bind.expected_object_id,
+            obj_id
+        );
+    }
+
+    let bound_filter = ParsedFilterClause::bind_all(&bind.filter_clauses, root_dtype)?;
+
+    let blueprint = if count_only {
+        Arc::new(Blueprint::compile(
+            root_dtype,
+            bound_filter,
+            ColMask::from_indices(Vec::new()),
+        )?)
+    } else if col_indices.len() == nfields
+        && col_indices
             .iter()
             .enumerate()
-            .find(|(_, f)| f.name() == col_name)
-            .ok_or_else(|| format!("unknown filter column: {col_name}"))?;
-        let (scalar, mode) = match field.data_type() {
-            DataType::Int32 | DataType::Date32 => (
-                Scalar::from(val_str.parse::<i32>()?),
-                CompareMode::TotalOrder,
-            ),
-            DataType::Int64 => (
-                Scalar::from(val_str.parse::<i64>()?),
-                CompareMode::TotalOrder,
-            ),
-            DataType::Float64 => (
-                Scalar::from(val_str.parse::<f64>()?),
-                CompareMode::Float,
-            ),
-            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
-                (Scalar::from(val_str), CompareMode::TotalOrder)
+            .all(|(pos, &idx)| pos == idx)
+    {
+        Arc::new(Blueprint::project_all(root_dtype, bound_filter))
+    } else {
+        // Emit fields in the exact column order DuckDB expects so `ArrayExporter` writes
+        // chunk columns `0..col_indices.len()` directly with zero remapping.
+        let mut pack_fields = Vec::with_capacity(col_indices.len());
+        for (pos, &field_idx) in col_indices.iter().enumerate() {
+            let field_name = struct_fields
+                .field_name(field_idx)
+                .ok_or_else(|| vortex_err!("column index {field_idx} out of bounds"))?;
+            pack_fields.push((format!("c_{pos}"), get_item(field_name.clone(), root())));
+        }
+        let proj_expr = pack(pack_fields, Nullability::NonNullable).bind(root_dtype)?;
+        Arc::new(Blueprint::compile_project(bound_filter, proj_expr))
+    };
+
+    let io = match &bind.backing {
+        SourceBacking::Local(f) => {
+            let driver = LocalFileDriver::new();
+            driver.insert(obj_id, Arc::clone(f), bind.file_len);
+            ScanIoMode::Local(Arc::new(driver))
+        }
+        SourceBacking::Http(url) => {
+            let driver = HttpRangeDriver::new();
+            driver.insert(obj_id, url.clone(), bind.file_len);
+            let driver: Arc<dyn HostIoDriver> = Arc::new(driver);
+            let pump = SharedIoPump::new(
+                Arc::clone(&scheduler),
+                driver,
+                IoPumpMode::DedicatedThread,
+            );
+            let scope = scheduler.scope();
+            let mut announce_session = scheduler.session(&scope);
+            let staged_prefetch = stage_http_plan_reads(
+                bind.format,
+                &bind.plan,
+                &blueprint,
+                &scheduler,
+                &mut announce_session,
+                &scope,
+            )?;
+            if staged_prefetch > 0 {
+                pump.kick();
             }
-            other => {
-                return Err(format!("unsupported filter column type {other:?}").into());
+            ScanIoMode::Http {
+                pump,
+                announce_scope: Some(scope),
             }
-        };
-        parts.push(PredicateExpr::Compare {
-            col: FieldId(idx),
-            op,
-            lit: scalar,
-            mode,
-        });
-    }
-    Ok(match parts.len() {
-        0 => None,
-        1 => parts.into_iter().next(),
-        _ => Some(PredicateExpr::And(parts)),
+        }
+    };
+
+    let desired_threads = (bind.plan.row_count().div_ceil(ROWS_PER_DUCKDB_THREAD))
+        .clamp(1, MAX_DUCKDB_SCAN_THREADS as u64);
+    let expected_workers = usize::try_from(desired_threads).unwrap_or(1);
+
+    let scan = Arc::new(
+        Scan::open_with_scheduler(
+            Arc::clone(&bind.plan),
+            blueprint,
+            scheduler,
+            OrderMode::Unordered,
+        )
+        .with_session(shared_session().clone())
+        .with_expected_workers(expected_workers),
+    );
+
+    info.set_max_threads(desired_threads);
+
+    Ok(ScandalInitData {
+        scan,
+        io,
+        count_only,
     })
+}
+
+/// Announces surviving-zone reads (and prefetches unfiltered scans) on `scheduler` for remote
+/// HTTP/S3 scans so late-materialized filter + payload columns coalesce into single-RTT waves.
+/// Returns the number of `IoIntent::Prefetch` reads staged (non-zero when `pump.kick()` should run).
+fn stage_http_plan_reads(
+    format: SourceFormat,
+    plan: &Plan,
+    blueprint: &Blueprint,
+    scheduler: &Arc<IoScheduler>,
+    session: &mut IoSession,
+    scope: &IoScope,
+) -> VortexResult<usize> {
+    let cols = &blueprint.masks.total_cols;
+    if cols.is_empty() {
+        return Ok(0);
+    }
+    let unfiltered = blueprint.conjuncts.is_empty();
+    match format {
+        SourceFormat::Vortex => {
+            let _ = VortexPlanBuilder::announce_plan_reads(plan, cols, scheduler, session, scope);
+            if unfiltered {
+                Ok(VortexPlanBuilder::prefetch_plan_reads(
+                    plan, cols, scheduler, session, scope,
+                )
+                .unwrap_or(0))
+            } else {
+                Ok(0)
+            }
+        }
+        SourceFormat::Parquet | SourceFormat::DuckDb => {
+            let masks = cols.to_field_masks(plan.dtype());
+            let mut reqs = Vec::new();
+            let mut eval_session = scheduler.session(scope);
+            let mut io_cx = IoCx::new(scheduler, &mut eval_session, Some(scope));
+            let mut eval_ctx = EvidenceEvaluator::pruning_execution_ctx();
+            collect_surviving_plan_targets(
+                plan,
+                &masks,
+                blueprint,
+                &mut io_cx,
+                &mut eval_ctx,
+                &mut reqs,
+            )?;
+            if reqs.is_empty() {
+                return Ok(0);
+            }
+            let intent = if unfiltered {
+                IoIntent::Prefetch
+            } else {
+                IoIntent::Announce
+            };
+            let mut seen = FxHashSet::default();
+            let mut staged = 0usize;
+            for req in reqs {
+                if seen.insert(req.target) {
+                    let _ = session.submit(req.target, intent);
+                    staged += 1;
+                }
+            }
+            scheduler.flush(session, Some(scope));
+            Ok(if unfiltered { staged } else { 0 })
+        }
+    }
+}
+
+fn collect_surviving_plan_targets(
+    plan: &Plan,
+    masks: &[FieldMask],
+    blueprint: &Blueprint,
+    io_cx: &mut IoCx<'_>,
+    eval_ctx: &mut ExecutionCtx,
+    out: &mut Vec<IoRequest>,
+) -> VortexResult<()> {
+    match plan {
+        Plan::Leaf(leaf) => {
+            let n = leaf.row_count();
+            if n > 0 {
+                leaf.reads(&RowSet::from_range(0..n), out);
+            }
+            Ok(())
+        }
+        Plan::List {
+            offsets, elements, ..
+        } => {
+            collect_surviving_plan_targets(
+                offsets,
+                &[FieldMask::All],
+                blueprint,
+                io_cx,
+                eval_ctx,
+                out,
+            )?;
+            collect_surviving_plan_targets(
+                elements,
+                &[FieldMask::All],
+                blueprint,
+                io_cx,
+                eval_ctx,
+                out,
+            )
+        }
+        Plan::Dict { codes, values, .. } => {
+            collect_surviving_plan_targets(
+                values,
+                &[FieldMask::All],
+                blueprint,
+                io_cx,
+                eval_ctx,
+                out,
+            )?;
+            collect_surviving_plan_targets(
+                codes,
+                &[FieldMask::All],
+                blueprint,
+                io_cx,
+                eval_ctx,
+                out,
+            )
+        }
+        Plan::Struct { fields, .. } => {
+            if fields.dtype().is_nullable()
+                && let Some(val_plan) = fields.validity()?
+            {
+                collect_surviving_plan_targets(
+                    &val_plan,
+                    &[FieldMask::All],
+                    blueprint,
+                    io_cx,
+                    eval_ctx,
+                    out,
+                )?;
+            }
+            let sf_opt = fields.dtype().as_struct_fields_opt();
+            for (idx, child) in fields.fields(masks)? {
+                let sub_masks = sf_opt.and_then(|sf| sf.field_name(idx)).map_or_else(
+                    || vec![FieldMask::All],
+                    |fname| FieldMaskOps::step(masks, &Field::Name(fname.clone())),
+                );
+                collect_surviving_plan_targets(
+                    &child, &sub_masks, blueprint, io_cx, eval_ctx, out,
+                )?;
+            }
+            Ok(())
+        }
+        Plan::Concat { children, .. } => {
+            for child in children {
+                collect_surviving_plan_targets(child, masks, blueprint, io_cx, eval_ctx, out)?;
+            }
+            Ok(())
+        }
+        Plan::Indexed { data, evidence } => {
+            if !blueprint.conjuncts.is_empty()
+                && evidence.evidence_cost() == EvidenceCost::InMemory
+            {
+                let bounds = evidence.zone_bounds();
+                if !bounds.is_empty() {
+                    for conj in &blueprint.conjuncts {
+                        if let Some(proof) = conj.falsify_proof.as_ref()
+                            && let Some(Ok(falsified)) = EvidenceEvaluator::eval_proof_now(
+                                proof,
+                                evidence.as_ref(),
+                                &bounds,
+                                io_cx,
+                                eval_ctx,
+                            )
+                            && falsified.all_true()
+                        {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            collect_surviving_plan_targets(data, masks, blueprint, io_cx, eval_ctx, out)
+        }
+        Plan::Deleted { data, .. } => {
+            collect_surviving_plan_targets(data, masks, blueprint, io_cx, eval_ctx, out)
+        }
+        Plan::Sequence(_) | Plan::Nested(_) | Plan::Lazy(_) => Ok(()),
+    }
 }

@@ -1,5 +1,6 @@
-// plan.html figures: F4.1 fig-zone-strip, F4.2 fig-expand-pipeline, F4.3 fig-runtime-filter,
-// F4.4 fig-agg-ladder. All four describe the path that runs at a814d0b; what is design is hatched.
+// plan.html figures: F4.1 fig-zone-strip (out / in / straddle), F4.2 fig-expand-pipeline (three
+// queries, where each is decided), F4.3 fig-runtime-filter (generations), F4.4 fig-agg-fold
+// (a filtered aggregate folded from statistics). Code facts are cited in plan.html.
 (function () {
   "use strict";
 
@@ -12,13 +13,18 @@
     return t;
   }
   function onSelect(root, fn) { root.addEventListener("fig:select", function (ev) { fn(ev.detail ? ev.detail._d : null); }); }
-  function num(c) { return Number(String(c.text).replace(/,/g, "")); }
+  function txt(C, k, dflt) { return C[k] && C[k].text != null ? C[k].text : dflt; }
+  function num(C, k, dflt) { var t = txt(C, k, null); return t == null ? dflt : Number(String(t).replace(/,/g, "")); }
   var DAY = 86400000;
   function iso(d) { return new Date(d * DAY).toISOString().slice(0, 10); }
 
+  // Three verdicts, three classes. Passed straight to Fig.zoneStrip (unknown states are used as classes).
+  var CLS = { out: "is-skip", "in": "is-claim", straddle: "is-series-2" };
+
   // ------------------------------------------------------------------ F4.1 fig-zone-strip
-  // Fig.q6Zones gives each zone's l_shipdate range from the generator formula. The slider moves a
-  // one-year window; the default is Q6's own (1994). "contained" zones are kept and still evaluated.
+  // Fig.q6Zones gives each zone's l_shipdate range from the generator formula. "contained" zones have
+  // both bounds inside the window: bounds containment proves both date conjuncts on them. That is a
+  // derivation from the generator's bounds, not a count the engine reported.
   Fig.mount("fig-zone-strip", function (ctx) {
     var C = ctx.data.canon;
     var range = ctx.controls.querySelector('input[type="range"]');
@@ -33,43 +39,45 @@
       zones = Fig.q6Zones({ granularity: gran, shipLo: lo, shipHi: hi });
       if (win) win.textContent = iso(lo).slice(0, 7);
     }
-    function st(i) { var v = zones[i].verdict; return v === "skip" ? "skip" : v === "contained" ? "pair" : "claim"; }
+    function verdict(i) { var v = zones[i].verdict; return v === "skip" ? "out" : v === "contained" ? "in" : "straddle"; }
     function unit() { return gran === "zone" ? "Zone" : "Row group"; }
     function show(i) {
       var n = zones.counts;
       if (i == null) {
         Fig.readout(ctx.readout, [
           { label: unit() + "s", value: n.total },
-          { label: "Proved out at open", value: n.skip, claim: true },
-          { label: "Kept", value: n.kept },
-          { label: "Kept: inside / straddling", value: Fig.fmt.int(n.contained) + " / " + Fig.fmt.int(n.fringe) },
-          { note: Fig.fmt.int(n.rowsKept) + " rows are left to evaluate, " + Fig.fmt.pct(n.rowsKept / num(C["q6.rows"])) + " of the file. Window: " + iso(lo) + " up to " + iso(hi) + "." }
+          { label: "Out (falsified)", value: n.skip },
+          { label: "In (derived)", value: n.contained, claim: true },
+          { label: "Straddling", value: n.fringe },
+          { note: "In: both date conjuncts provable from the zone's bounds; the other three conjuncts still run. Window " + iso(lo) + " up to " + iso(hi) + ". " + Fig.fmt.int(n.rowsKept) + " rows kept, " + Fig.fmt.pct(n.rowsKept / num(C, "q6.rows", 6000008)) + " of the file." }
         ]);
         return;
       }
-      var z = zones[i], why;
-      if (z.verdict === "skip") {
+      var z = zones[i], v = verdict(i), why;
+      if (v === "out") {
         why = z.shipMax < lo
-          ? "Proved out: its maximum is below the window, so l_shipdate >= " + iso(lo) + " cannot hold for any row."
-          : "Proved out: its minimum is at or past the end, so l_shipdate < " + iso(hi) + " cannot hold for any row.";
-      } else if (z.verdict === "contained") {
-        why = "Kept. Both bounds lie inside the window, so every row passes the two date conjuncts. The engine does not use that today and evaluates them row by row.";
+          ? "Out: the maximum is below " + iso(lo) + ", so l_shipdate >= " + iso(lo) + " holds for no row. Never read."
+          : "Out: the minimum is at or past " + iso(hi) + ", so l_shipdate < " + iso(hi) + " holds for no row. Never read.";
+      } else if (v === "in") {
+        why = "In: min >= " + iso(lo) + " and max < " + iso(hi) + ", so both date conjuncts hold on every row. They are skipped here; discount and quantity still run.";
       } else {
-        why = "Kept. The range straddles a bound of the window, so the date conjuncts must be evaluated row by row.";
+        why = z.shipMin < lo
+          ? "Straddles the lower bound: l_shipdate >= " + iso(lo) + " must run row by row. The upper-bound conjunct is still proved here."
+          : "Straddles the upper bound: l_shipdate < " + iso(hi) + " must run row by row. The lower-bound conjunct is still proved here.";
       }
       Fig.readout(ctx.readout, [
         { label: unit() + " " + Fig.fmt.int(z.i), value: "rows " + Fig.fmt.int(z.row0) + " to " + Fig.fmt.int(z.row1 - 1) },
-        { label: "l_shipdate, min to max", value: iso(z.shipMin) + " to " + iso(z.shipMax), claim: z.verdict !== "skip" },
+        { label: "l_shipdate, min to max", value: iso(z.shipMin) + " to " + iso(z.shipMax), claim: v === "in" },
         { note: why }
       ]);
     }
     function draw() {
       var el = Fig.svg(ctx.stage), W = el.w, H = el.h;
-      var per = gran === "zone" ? C["q6.zone_rows"].text : C["q6.rg_rows"].text;
+      var per = gran === "zone" ? txt(C, "q6.zone_rows", "8,192") : txt(C, "q6.rg_rows", "122,880");
       fit(el("text", { x: 0, y: 12, text: "One square is one " + unit().toLowerCase() + " of " + per + " rows, in file order from the top left." }), W);
       Fig.zoneStrip(el.svg, {
-        zones: zones, state: st, x: 0, y: 22, w: W, h: H - 24, onHover: show,
-        label: zones.counts.total + " " + unit().toLowerCase() + "s of lineitem; " + zones.counts.skip + " proved out, " + zones.counts.kept + " kept"
+        zones: zones, state: function (i) { return CLS[verdict(i)]; }, x: 0, y: 22, w: W, h: H - 24, onHover: show,
+        label: zones.counts.total + " " + unit().toLowerCase() + "s of lineitem: " + zones.counts.skip + " out, " + zones.counts.contained + " in, " + zones.counts.fringe + " straddling"
       });
       show(null);
     }
@@ -77,103 +85,82 @@
     range.addEventListener("input", function () { compute(); draw(); });
     if (reset) reset.addEventListener("click", function () { range.value = DEF; compute(); draw(); });
     Fig.legend(ctx.root, [
-      { label: "proved out at open, never read", cls: "is-skip" },
-      { label: "kept, straddles a bound", cls: "is-claim" },
-      { label: "kept, wholly inside the window (still evaluated)", cls: "is-pair" }
+      { label: "out: falsified, never read", cls: CLS.out },
+      { label: "in: both date conjuncts proved (derived)", cls: CLS["in"] },
+      { label: "straddling: evaluated row by row", cls: CLS.straddle }
     ]);
     compute();
     return draw;
   });
 
   // ------------------------------------------------------------------ F4.2 fig-expand-pipeline
-  // Where statistics are consulted, in the order a query meets them. reads: which statistics call.
+  // Where statistics are consulted, in the order a query meets them. status: the shared badge vocabulary.
   var LANES = [
-    { title: "Host adapter, while it builds the plan", short: "Adapter, building the plan", rows: [
-      { id: "file", name: "File statistics", reads: "whole-file statistics in the footer",
-        sym: "VortexZonePruner::prune_windows · ParquetStatsExtractor::prune_row_groups",
-        what: "Each conjunct's falsify expression is tested against the file's own statistics. One proof drops the file." },
-      { id: "zone", name: "Zone statistics", reads: "per-zone tables (Vortex); row group, Bloom filter, page index (Parquet)",
-        sym: "prune_windows (tier 2) · ParquetStatsExtractor::prune",
-        what: "Rows are cut at every boundary of every filter column. An interval is dropped when any conjunct is falsified on it; adjacent survivors merge." }
+    { title: "Opener, while it builds the plan", short: "Opener", rows: [
+      { id: "file", name: "Falsify the file", status: "Live", reads: "whole-file statistics",
+        sym: "VortexZonePruner · ParquetStatsExtractor",
+        what: "Each conjunct's falsify proof is tested against the file's own statistics. One proof drops the file." },
+      { id: "zone", name: "Falsify zones", status: "Live", reads: "Vortex zone maps; Parquet row-group statistics, Bloom filters and page index",
+        sym: "VortexZonePruner::prune_windows_with_satisfiable_cols",
+        what: "Rows are cut at the union of every filter column's zone boundaries, and an interval is dropped when any conjunct is falsified on it. The opener also asks whether any surviving zone could be proved in; if none can, it leaves the zone maps out of the plan." }
     ] },
-    { title: "Scan worker, when a scout on a zoned node expands", short: "Worker, scout expands", rows: [
-      { id: "s1", name: "Static check", reads: "ZoneSource::zone_stats; eval_stat_expr, polled once",
-        sym: "Worker::expand_scout (static check)",
-        what: "Every conjunct not already proved is tested against each zone. Only zone sources that hand out per-zone statistics take part." },
-      { id: "s2", name: "Runtime-filter check", reads: "ZoneSource::eval_aggregate (Min, Max), polled once",
-        sym: "expand_scout (runtime-filter check) · DynamicColumnFilter::falsifies_zone",
-        what: "The worker reloads the filter if its generation moved, then drops zones whose range misses the published bounds. A pending answer is dropped and the check skipped." },
-      { id: "s2b", name: "Satisfy check", reads: "ZoneSource::zone_stats",
-        sym: "expand_scout (satisfy check)",
-        what: "A conjunct's bit is set when its satisfy expression holds on every surviving zone of this node. It needs exact constant zones." },
-      { id: "s3", name: "Aggregate fold", reads: "ZoneSource::eval_aggregate, polled once",
-        sym: "expand_scout (aggregate fold) · ScanAggState::can_pushdown",
-        what: "If the blueprint carries aggregates and no filter remains, zone summaries are folded and those zones are not leased. Only tests pass aggregates today." },
-      { id: "s4", name: "Hand-off", reads: "nothing",
-        sym: "expand_scout (hand-off)",
-        what: "Surviving zone ranges become leases over the data child, carrying the satisfy mask." }
+    { title: "Worker, expanding an indexed node", short: "Worker, scout", rows: [
+      { id: "ev", name: "Falsify and satisfy per zone", status: "Live", reads: "EvidenceSource::bind_zone_stat, one array per statistic",
+        sym: "Worker::finish_scout_indexed",
+        what: "Every conjunct not already proved is tested on every zone in one vectorised pass, runtime-filter conjuncts included. Falsified zones are dropped; proved-in zones become row sets in the conjunct's satisfaction." },
+      { id: "fold", name: "Fold aggregates", status: "Opt-in", reads: "EvidenceSource::eval_aggregate",
+        sym: "finish_scout_indexed (zero-I/O fold) · ScandalAggExec",
+        what: "A zone on which every conjunct is proved answers COUNT, MIN and MAX from its summary and is never leased." }
     ] },
-    { title: "Scan worker, when a lease starts", short: "Worker, lease starts", rows: [
-      { id: "start", name: "Evaluate conjuncts", reads: "decoded filter columns",
-        sym: "Worker::start_lease · advance_filter_step",
-        what: "The runtime filter is reloaded once more. Conjuncts whose bit is clear run row by row, most selective first. Filter columns are fetched per conjunct, so a column named only by proved conjuncts is not fetched." }
-    ] },
-    { title: "Aggregates answered from statistics", short: "Aggregates from statistics", rows: [
-      { id: "dfstats", name: "DataFusion statistics rule", reads: "the exact row count the adapter reports",
-        sym: "datafusion AggregateStatistics · ScandalTableProvider::statistics",
-        what: "DataFusion replaces COUNT(*) with the reported exact row count before any scan starts. Live for every host." },
-      { id: "agg", name: "Adapter aggregate operator", reads: "zone_stats, else eval_aggregate (Min, Max, Count)",
-        sym: "evaluate_single_row · zone_satisfies_pred",
-        what: "Opt-in; only a test installs it. Falsified zones are skipped, zones whose bounds prove the whole filter fold their summaries, and the rest are scanned with the filter." }
+    { title: "Worker, inside a struct lease", short: "Worker, lease", rows: [
+      { id: "wave", name: "Per-column evidence wave", status: "Live", reads: "each filter column's own zone map",
+        sym: "Worker::start_prefilter_evidence_wave",
+        what: "With two or more conjuncts, each single-column conjunct is tested against its column's zone grid before any data is read. Resident maps are evaluated at once; the rest are fetched in one parallel wave." },
+      { id: "rows", name: "Evaluate unproved rows", status: "Live", reads: "decoded filter columns",
+        sym: "Worker::advance_filter_step",
+        what: "Each conjunct runs only on rows it has not been proved on, and a column read only for that conjunct is read only for those rows." },
+      { id: "regen", name: "Re-prune on a new generation", status: "Live", reads: "retained zone evidence",
+        sym: "prune_live_rows_with_retained_evidence",
+        what: "When a runtime filter publishes a new generation, queued scouts and leases are re-tested against the zone evidence they carry, and a lease in flight re-runs its filter." }
     ] }
   ];
   function pipelineQueries(C) {
-    var s3w = C["q6.windows_s3"] ? C["q6.windows_s3"].text : "1";
     return {
       q6: { title: "TPC-H Q6",
-        head: C["q6.zones.skipped"].text + " of " + C["q6.zones.total"].text + " zones, while the plan is built",
-        note: "Q6 has no runtime filter and no aggregate answered from statistics, and its plan has no zoned node above its struct: " + s3w + " struct on simulated S3, " + C["q6.windows"].text + " on local disk. All of its pruning happens in the adapter.",
+        head: txt(C, "q6.zones.skipped", "593") + " of " + txt(C, "q6.zones.total", "733") + " zones out, at open",
+        note: "Five static conjuncts, no join and no pushed aggregate. The two date conjuncts do the pruning when the file is opened; the per-column wave runs inside the lease, and its proved-in rows were not counted.",
         r: {
-          file: ["run", "tested; the file is not ruled out"],
-          zone: ["fire", C["q6.zones.skipped"].text + " of " + C["q6.zones.total"].text + " zones proved out"],
-          s1: ["off", "not reached: no zoned node above the struct"],
-          s2: ["off", "no runtime filter"],
-          s2b: ["off", "not reached: no bit is set"],
-          s3: ["off", "no aggregate in the blueprint"],
-          s4: ["off", "not reached: the struct is leased whole"],
-          start: ["fire", "5 conjuncts, row by row, on all " + C["q6.zones.kept"].text + " kept zones"],
-          dfstats: ["off", "SUM over a product has no statistic"],
-          agg: ["off", "not installed; SUM over a product is not eligible"]
+          file: ["run", "tested; the file is kept"],
+          zone: ["fire", txt(C, "q6.zones.skipped", "593") + " of " + txt(C, "q6.zones.total", "733") + " Vortex zones; " + txt(C, "q6.rg.kept", "11") + " of " + txt(C, "q6.rg.total", "49") + " Parquet row groups kept (derived)"],
+          ev: ["off", "not reached: the plan's root is a struct"],
+          fold: ["off", "a sum of a product has no summary"],
+          wave: ["run", "runs on the Vortex file; outcome not counted"],
+          rows: ["fire", "all five conjuncts, on rows not proved"],
+          regen: ["off", "no runtime filter"]
         } },
       q5: { title: "TPC-H Q5",
-        head: C["q5.s3.vx_zones"].text + " zones, by runtime filters",
-        note: "Hash joins publish their key ranges while the scan runs. The same query over Parquet prunes " + C["q5.s3.pq_rgs"].text + " row groups at this stage. Counts for the other stages were not recorded.",
+        head: "runtime-filter counter: " + txt(C, "q5.s3.vx_zones", "620") + " on Vortex",
+        note: "Hash joins publish their build-side keys while the probe-side scans run. Measured on simulated S3, the runtime-filter counter read " + txt(C, "q5.s3.vx_zones", "620") + " on the Vortex files and " + txt(C, "q5.s3.pq_rgs", "86") + " on the Parquet files. It sums zones workers drop with the opener's estimates in rows per zone and whole files, so neither is an exact zone count.",
         r: {
           file: ["run", "runs where a table has a static filter"],
-          zone: ["run", "runs where a table has a static filter"],
-          s1: ["run", "runs; statistics cover runtime-filter columns only"],
-          s2: ["fire", C["q5.s3.vx_zones"].text + " zones pruned (Vortex), " + C["q5.s3.pq_rgs"].text + " row groups (Parquet)"],
-          s2b: ["run", "runs; needs a constant zone to set a bit"],
-          s3: ["off", "no aggregate in the blueprint"],
-          s4: ["run", "surviving ranges leased"],
-          start: ["run", "filter reloaded; remaining conjuncts evaluated"],
-          dfstats: ["off", "the aggregate sits above the joins"],
-          agg: ["off", "not installed"]
+          zone: ["run", "static filters, and runtime filters already published when a file opens"],
+          ev: ["fire", "runtime-filter conjuncts drop zones; counted with the opener's estimates"],
+          fold: ["off", "the aggregate sits above the joins"],
+          wave: ["run", "runs on column zone maps"],
+          rows: ["run", "runtime-filter conjuncts evaluated with the rest"],
+          regen: ["fire", "queued work re-tested at each generation"]
         } },
-      cb: { title: "ClickBench Q0",
-        head: "the exact row count answers; " + C["cb.q0.1m.gets"].text + " GETs",
-        note: "With no filter there is nothing to falsify. DataFusion's statistics rule replaces COUNT(*) with the row count the adapter reports, and no scan starts.",
+      agg: { title: "Filtered aggregate",
+        head: txt(C, "rules.agg.s3_mib_ratio", "66×") + " fewer MiB from simulated S3",
+        note: "COUNT, MIN and MAX over lineitem WHERE l_orderkey >= 1000000, with the opt-in aggregate rule. l_orderkey is sorted, so zones are out, in, or the one that straddles the constant.",
         r: {
-          file: ["off", "no filter"],
-          zone: ["off", "no filter"],
-          s1: ["off", "no scan is started"],
-          s2: ["off", "no scan is started"],
-          s2b: ["off", "no scan is started"],
-          s3: ["off", "no scan is started"],
-          s4: ["off", "no scan is started"],
-          start: ["off", "no scan is started"],
-          dfstats: ["fire", "COUNT(*) replaced by the row count; " + C["cb.q0.1m.gets"].text + " GETs"],
-          agg: ["off", "not installed"]
+          file: ["run", "tested; the file is kept"],
+          zone: ["run", "zones below the constant are out"],
+          ev: ["run", "out and in, per zone"],
+          fold: ["fire", "every proved-in zone answered from its summary"],
+          wave: ["off", "only the straddling zone is scanned"],
+          rows: ["run", "the straddling zone, row by row"],
+          regen: ["off", "no runtime filter"]
         } }
     };
   }
@@ -184,14 +171,14 @@
       if (!d) {
         Fig.readout(ctx.readout, [
           { label: "Query", value: q.title },
-          { label: "What prunes", value: q.head, claim: true },
+          { label: "Decided by", value: q.head, claim: true },
           { note: q.note }
         ]);
         return;
       }
       var res = q.r[d.id];
       Fig.readout(ctx.readout, [
-        { label: "Step", value: d.name },
+        { label: "Step", value: d.name + " (" + d.status + ")" },
         { label: "For " + q.title, value: res[1], claim: res[0] === "fire" },
         { label: "Reads", value: d.reads },
         { note: d.what + " In the code: " + d.sym + "." }
@@ -202,15 +189,15 @@
       var el = Fig.svg(ctx.stage), W = el.w, H = el.h, q = Q[cur];
       var narrow = W < 560, hatch = Fig.pattern(el, "hatch");
       var nRows = 0; LANES.forEach(function (l) { nRows += l.rows.length; });
-      var headH = 24, rowH = Math.min(narrow ? 40 : 28, (H - 4 - LANES.length * headH) / nRows);
-      var y = 2, groups = [], nameW = narrow ? W - 24 : Math.min(190, W * 0.3);
+      var headH = 24, rowH = Math.min(narrow ? 40 : 30, (H - 4 - LANES.length * headH) / nRows);
+      var y = 2, groups = [], nameW = narrow ? W - 24 : Math.min(210, W * 0.33);
       LANES.forEach(function (lane) {
         fit(el("text", { x: 0, y: y + 16, "class": "strong", text: narrow ? lane.short : lane.title }), W);
         el("line", { x1: 0, x2: W, y1: y + headH - 3, y2: y + headH - 3, "class": "rule" });
         y += headH;
         lane.rows.forEach(function (r) {
           var res = q.r[r.id], state = res[0];
-          var g = el("g", { role: "img", "aria-label": r.name + ": " + res[1] });
+          var g = el("g", { role: "img", "aria-label": r.name + " (" + r.status + "): " + res[1] });
           el("rect", { x: 0, y: y, width: W, height: rowH, fill: "transparent", "pointer-events": "all" }, g);
           var my = y + (narrow ? 8 : rowH / 2 - 5);
           if (state === "off") {
@@ -230,23 +217,23 @@
     }
     Fig.seg(ctx.controls, function (v) { cur = v; draw(); });
     Fig.legend(ctx.root, [
-      { label: "prunes or evaluates for this query", cls: "is-claim" },
-      { label: "runs, with no recorded effect", cls: "is-keep" },
+      { label: "decides this query", cls: "is-claim" },
+      { label: "runs, no recorded effect", cls: "is-keep" },
       { label: "not reached", pattern: "hatch" }
     ]);
     return draw;
   });
 
   // ------------------------------------------------------------------ F4.3 fig-runtime-filter
-  // Schematic. Zones in claim order with their key ranges; the filter publishes twice. A zone is
-  // tested against whatever generation is current when a worker reaches it; read zones stay read.
+  // Schematic. Zones in claim order with their key ranges; the filter publishes twice. A queued zone is
+  // re-tested against the newest generation before it is read; a zone already read is not recalled.
   var RF_ZONES = [[5, 22], [12, 30], [20, 41], [64, 86], [28, 47], [70, 90], [3, 18], [76, 97], [35, 56], [58, 78], [44, 63], [50, 72], [38, 52], [46, 58]];
   // fate: [state, generation current when a worker reached the zone]. Generations never decrease down the list.
   var RF_FATE = [["read0", 0], ["read0", 0], ["read", 1], ["pruned", 1], ["read", 1], ["pruned", 1], ["pruned", 1], ["pruned", 1], ["read", 2], ["pruned", 2], ["read", 2], ["read", 2], ["read", 2], ["read", 2]];
   var RF_STEPS = [
-    { gen: 0, bounds: null, note: "Generation 0. The join's build side is still running, so nothing is published. Workers have read the first two zones. Outlined zones have not been reached." },
-    { gen: 1, bounds: [40, 60], note: "Generation 1. The build side publishes its key range. Of the next six zones workers reach, four lie wholly outside the range and are dropped unread; two overlap it and are read. The two zones read earlier are not recalled." },
-    { gen: 2, bounds: [44, 52], note: "Generation 2. A second publication narrows the range; bounds only tighten. Of the last six zones, one falls outside. Five overlap the range and are read, then filtered row by row." }
+    { gen: 0, bounds: null, note: "Generation 0. The join's build side is still running, so the filter is the placeholder true. Workers have read the first two zones. Outlined zones are queued." },
+    { gen: 1, bounds: [40, 60], note: "Generation 1. The build side publishes its key range. Queued zones are re-tested against it before they are read: four of the next six lie outside and are dropped unread. The two zones read earlier are not recalled." },
+    { gen: 2, bounds: [44, 52], note: "Generation 2. A second publication narrows the range, and queued work is re-tested again. One of the last six zones falls outside; five overlap and are read, then filtered row by row." }
   ];
   Fig.mount("fig-runtime-filter", function (ctx) {
     var step = RF_STEPS.length - 1;
@@ -266,7 +253,7 @@
       var pitch = (bot - top) / RF_ZONES.length, bh = Math.max(4, Math.min(12, pitch - 4));
       if (s.bounds) {
         el("rect", { x: x(s.bounds[0]), y: top - 4, width: x(s.bounds[1]) - x(s.bounds[0]), height: bot - top + 8, "class": "is-pair", opacity: 0.4 });
-        el("text", { x: (x(s.bounds[0]) + x(s.bounds[1])) / 2, y: 12, "text-anchor": "middle", "class": "strong", text: "published range" });
+        el("text", { x: (x(s.bounds[0]) + x(s.bounds[1])) / 2, y: 12, "text-anchor": "middle", "class": "strong", text: "published range, generation " + s.gen });
       } else {
         el("text", { x: (left + W - right) / 2, y: 12, "text-anchor": "middle", text: "no filter published yet" });
       }
@@ -302,80 +289,56 @@
     return draw;
   });
 
-  // ------------------------------------------------------------------ F4.4 fig-agg-ladder
-  // Schematic. Each rung fills the cells it must fetch, left to right; no byte counts are claimed.
-  var CELLS = ["statistics", "small child", "encoded column", "decoded rows"];
-  var CELLS_SHORT = ["stats", "child", "encoded", "decoded"];
-  var RUNGS = [
-    { n: 1, name: "Answer from statistics", ex: "COUNT(*) · MAX(l_shipdate)", built: true, fill: 1,
-      status: "built",
-      how: "Statistics answer a count, a minimum, a maximum or a sum of a plain column where no filter can exclude a row. Live hosts get counts through DataFusion's statistics rule; per-zone minima, maxima and sums need the opt-in aggregate operator. No data segment is fetched." },
-    { n: 2, name: "Answer from a small child", ex: "COUNT(DISTINCT l_returnflag) · SUM(cardinality(tags))", built: false, fill: 2,
-      status: "design, not built",
-      how: "A dictionary layout holds its distinct values in a child of a few kilobytes; a list layout holds its lengths in an offsets child. An aggregate that needs only that child would fetch only that child." },
-    { n: 3, name: "Aggregate on encoded data", ex: "SUM(l_quantity) over frame-of-reference codes", built: false, fill: 3,
-      status: "design, not built",
-      how: "The column is fetched and summed in its encoded form: codes plus one reference, or run values times run lengths, with no canonical array built. Filters already do this for dictionaries; aggregates do not." },
-    { n: 4, name: "Decode, aggregate in the engine", ex: "SUM(l_extendedprice * l_discount)", built: true, fill: 4,
-      status: "built (the fallback)",
-      how: "The scan returns decoded rows and the query engine's own aggregate operator sums them. Q6 takes this rung." }
-  ];
-  Fig.mount("fig-agg-ladder", function (ctx) {
-    var C = ctx.data.canon;
-    function show(r) {
-      if (!r) {
-        Fig.readout(ctx.readout, [
-          { label: "Built", value: "rungs 1 and 4" },
-          { label: "ClickBench Q0 on rung 1", value: C["cb.q0.1m.gets"].text + " GETs", claim: true },
-          { note: "Each rung fetches everything to its left as well. Q0's count is answered by DataFusion from the exact row count the adapter reports, " + C["cb.q0.1m.speedup_vs_vortex_df"].text + " faster on a 1M-row file on simulated S3 than " + Fig.label("vortex-datafusion") + ", which did not answer it from statistics in that run. Cell widths carry no scale." }
-        ]);
-        return;
+  // ------------------------------------------------------------------ F4.4 fig-agg-fold
+  // Schematic. 24 zones of one key column; WHERE key >= t. Clustered: zone z holds keys
+  // [100z, 100z + 99]. Scattered: every zone spans most of the key range (seeded). A zone is out when
+  // max < t, in when min >= t (folded from its summary), and straddling otherwise (scanned).
+  var NZ = 24;
+  var SCATTER = (function () {
+    var r = Fig.rng(7), out = [];
+    for (var i = 0; i < NZ; i++) { var a = r.int(0, 300), b = r.int(2100, 2399); out.push([a, b]); }
+    return out;
+  })();
+  Fig.mount("fig-agg-fold", function (ctx) {
+    var range = ctx.controls.querySelector('input[type="range"]');
+    var lab = ctx.controls.querySelector("[data-role=t]");
+    var mode = "clustered";
+    function zr(i) { return mode === "clustered" ? [100 * i, 100 * i + 99] : SCATTER[i]; }
+    function verdict(i, t) { var z = zr(i); return z[1] < t ? "out" : z[0] >= t ? "in" : "straddle"; }
+    function draw() {
+      var el = Fig.svg(ctx.stage), W = el.w, H = el.h, t = Number(range.value);
+      if (lab) lab.textContent = String(t);
+      var left = 4, right = 4, top = 26, bot = H - 22;
+      var x = Fig.scale.linear([0, 2400], [left, W - right]);
+      var pitch = (bot - top) / NZ, bh = Math.max(3, Math.min(9, pitch - 2));
+      var c = { out: 0, "in": 0, straddle: 0 };
+      for (var i = 0; i < NZ; i++) {
+        var z = zr(i), v = verdict(i, t), y = top + pitch * i + (pitch - bh) / 2;
+        c[v]++;
+        el("rect", { x: x(z[0]), y: y, width: Math.max(2, x(z[1] + 1) - x(z[0])), height: bh, "class": CLS[v] });
       }
+      el("line", { x1: x(t), x2: x(t), y1: top - 6, y2: bot + 4, "class": "line is-keep", "stroke-width": 1.5 });
+      var anchor = x(t) > W * 0.7 ? "end" : "start";
+      el("text", { x: x(t) + (anchor === "end" ? -4 : 4), y: top - 10, "text-anchor": anchor, "class": "strong", text: "key >= " + t });
+      el("text", { x: left, y: H - 4, text: W < 480 ? "key range per zone, in file order" : "key range of each zone (one row per zone, in file order)" });
       Fig.readout(ctx.readout, [
-        { label: "Rung " + r.n, value: r.name, claim: r.built },
-        { label: "Status", value: r.status },
-        { label: "Example", value: r.ex },
-        { note: r.how }
+        { label: "Answered from summaries", value: c["in"] + " zones", claim: true },
+        { label: "Scanned with the filter", value: c.straddle + " zones" },
+        { label: "Out, never read", value: c.out + " zones" },
+        { note: mode === "clustered"
+          ? "Sorted keys: at most one zone straddles the constant, whatever its value. The scan costs one zone at any selectivity."
+          : c.straddle === NZ
+            ? "Scattered keys: every zone straddles the constant, so nothing is proved in or out and every zone is scanned."
+            : "Scattered keys: only a constant beyond the edge of the key range decides zones, and then it decides all of them. Anywhere in between, every zone is scanned." }
       ]);
     }
-    onSelect(ctx.root, show);
+    Fig.seg(ctx.controls, function (v) { mode = v; draw(); });
+    range.addEventListener("input", draw);
     Fig.legend(ctx.root, [
-      { label: "fetched, from statistics alone (built)", cls: "is-claim" },
-      { label: "fetched, the fallback (built)", cls: "is-keep" },
-      { label: "would be fetched (design, not built)", pattern: "hatch" },
-      { label: "not fetched", cls: "is-skip" }
+      { label: "in: folded from the zone's summary", cls: CLS["in"] },
+      { label: "straddling: scanned with the filter", cls: CLS.straddle },
+      { label: "out: never read", cls: CLS.out }
     ]);
-    return function draw() {
-      var el = Fig.svg(ctx.stage), W = el.w, H = el.h;
-      var narrow = W < 600, hatch = Fig.pattern(el, "hatch");
-      var textW = narrow ? W : Math.min(360, W * 0.48), barX = narrow ? 0 : textW + 16, barW = W - barX;
-      var head = 20, rowH = (H - head - 4) / RUNGS.length, cw = barW / CELLS.length;
-      (narrow ? CELLS_SHORT : CELLS).forEach(function (c, i) {
-        el("text", { x: barX + cw * i + cw / 2, y: 13, "text-anchor": "middle", text: c });
-      });
-      var groups = RUNGS.map(function (r, k) {
-        var y = head + rowH * k;
-        var g = el("g", { role: "img", "aria-label": "Rung " + r.n + ": " + r.name + ", " + r.status });
-        el("rect", { x: 0, y: y, width: W, height: rowH, fill: "transparent", "pointer-events": "all" }, g);
-        fit(el("text", { x: 0, y: y + 18, "class": "strong", text: r.n + "  " + r.name }, g), textW - (narrow ? 120 : 0));
-        if (narrow) el("text", { x: W, y: y + 18, "text-anchor": "end", text: r.built ? "built" : "design" }, g);
-        fit(el("text", { x: 0, y: y + 35, "class": "mono", text: r.ex.split(" · ")[0] }, g), textW);
-        if (!narrow) el("text", { x: 0, y: y + 52, text: r.status }, g);
-        var by = narrow ? y + 44 : y + 10, bh = narrow ? Math.max(10, rowH - 58) : Math.min(30, rowH - 22);
-        for (var i = 0; i < CELLS.length; i++) {
-          var on = i < r.fill;
-          var a = { x: barX + cw * i + 1, y: by, width: cw - 2, height: bh };
-          if (!on) a["class"] = "is-skip";
-          else if (r.built) a["class"] = r.n === 1 ? "is-claim" : "is-keep";
-          else a.fill = hatch;
-          el("rect", a, g);
-          if (on && !r.built) el("rect", { x: a.x, y: by, width: a.width, height: bh, "class": "stroke is-keep", "stroke-width": 0.75 }, g);
-        }
-        g._d = r;
-        return g;
-      });
-      Fig.selectable(ctx.root, groups);
-      show(null);
-    };
+    return draw;
   });
 })();

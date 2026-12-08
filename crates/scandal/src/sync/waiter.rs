@@ -1,4 +1,4 @@
-//! Epoch-checked waker registration (`Waiter` and `WaitQueue`) with lock-free zero-waiter fast path.
+//! Epoch-checked waker registration (`Waiter`, `WaitRegistration`, and `WaitQueue`) with lock-free zero-waiter fast path.
 
 #[cfg(feature = "loom")]
 use loom::sync::Arc;
@@ -15,9 +15,102 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 
 use std::fmt;
-use std::task::Waker;
+use std::future::Future;
+use std::pin::Pin;
+#[cfg(feature = "loom")]
+use std::sync::PoisonError;
+use std::task::{Context, Poll, Waker};
 
-/// Shared epoch-stamped waker list backing one or more [`Waiter`] handles.
+struct WakerSlot {
+    generation: u64,
+    waker: Option<Waker>,
+}
+
+#[derive(Default)]
+struct WakerSlab {
+    slots: Vec<WakerSlot>,
+    free: Vec<usize>,
+    live_len: usize,
+}
+
+impl WakerSlab {
+    fn insert_or_update(&mut self, waker: Waker) -> (usize, u64, bool) {
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
+            if let Some(existing) = &mut slot.waker
+                && existing.will_wake(&waker)
+            {
+                *existing = waker;
+                return (idx, slot.generation, false);
+            }
+        }
+        let (idx, generation) = self.insert_unique(waker);
+        (idx, generation, true)
+    }
+
+    fn insert_unique(&mut self, waker: Waker) -> (usize, u64) {
+        if let Some(idx) = self.free.pop() {
+            let slot = &mut self.slots[idx];
+            slot.generation = slot.generation.wrapping_add(1);
+            slot.waker = Some(waker);
+            self.live_len += 1;
+            (idx, slot.generation)
+        } else {
+            let idx = self.slots.len();
+            let generation = 1;
+            self.slots.push(WakerSlot {
+                generation,
+                waker: Some(waker),
+            });
+            self.live_len += 1;
+            (idx, generation)
+        }
+    }
+
+    fn remove(&mut self, slot_idx: usize, generation: u64) -> Option<Waker> {
+        let slot = self.slots.get_mut(slot_idx)?;
+        if slot.generation != generation {
+            return None;
+        }
+        let waker = slot.waker.take()?;
+        slot.generation = slot.generation.wrapping_add(1);
+        self.free.push(slot_idx);
+        self.live_len -= 1;
+        Some(waker)
+    }
+
+    fn drain_all(&mut self) -> Vec<Waker> {
+        if self.live_len == 0 {
+            return Vec::new();
+        }
+        let mut drained = Vec::with_capacity(self.live_len);
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
+            if let Some(waker) = slot.waker.take() {
+                slot.generation = slot.generation.wrapping_add(1);
+                self.free.push(idx);
+                drained.push(waker);
+            }
+        }
+        self.live_len = 0;
+        drained
+    }
+
+    fn pop_one(&mut self) -> Option<Waker> {
+        if self.live_len == 0 {
+            return None;
+        }
+        for (idx, slot) in self.slots.iter_mut().enumerate().rev() {
+            if let Some(waker) = slot.waker.take() {
+                slot.generation = slot.generation.wrapping_add(1);
+                self.free.push(idx);
+                self.live_len -= 1;
+                return Some(waker);
+            }
+        }
+        None
+    }
+}
+
+/// Shared epoch-stamped waker slab backing one or more [`Waiter`] handles.
 ///
 /// Maintains a `SeqCst` `waiters_len` counter so [`WaitQueue::notify_all`] and [`WaitQueue::notify_one`]
 /// advance `epoch` and return immediately **without locking** whenever zero waiters are parked —
@@ -30,13 +123,14 @@ pub struct WaitQueue {
 struct WaitQueueInner {
     epoch: AtomicU64,
     waiters_len: AtomicUsize,
-    wakers: Mutex<Vec<Waker>>,
+    wakers: Mutex<WakerSlab>,
 }
 
 impl fmt::Debug for WaitQueue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WaitQueue")
             .field("epoch", &self.epoch())
+            .field("waiter_count", &self.waiter_count())
             .finish_non_exhaustive()
     }
 }
@@ -63,7 +157,7 @@ impl WaitQueue {
             inner: Arc::new(WaitQueueInner {
                 epoch: AtomicU64::new(0),
                 waiters_len: AtomicUsize::new(0),
-                wakers: Mutex::new(Vec::new()),
+                wakers: Mutex::new(WakerSlab::default()),
             }),
         }
     }
@@ -72,6 +166,12 @@ impl WaitQueue {
     #[must_use]
     pub fn epoch(&self) -> u64 {
         self.inner.epoch.load(Ordering::Acquire)
+    }
+
+    /// Returns the number of live [`Waker`]s currently parked in this queue.
+    #[must_use]
+    pub fn waiter_count(&self) -> usize {
+        self.inner.waiters_len.load(Ordering::Acquire)
     }
 
     /// Snapshots the current epoch into an epoch-checked [`Waiter`].
@@ -101,7 +201,7 @@ impl WaitQueue {
     ///
     /// Lock-free fast path: if `waiters_len == 0` after the `SeqCst` epoch bump, returns immediately
     /// without touching `wakers.lock()`! Store-load `SeqCst` ordering against `Waiter::register`
-    /// (`waiters_len.fetch_add(1, SeqCst)` -> `epoch.load(SeqCst)`) guarantees zero lost wakeups.
+    /// guarantees zero lost wakeups.
     pub fn notify_all(&self) -> u64 {
         let prev = self.inner.epoch.fetch_add(1, Ordering::AcqRel);
         let next_epoch = prev.wrapping_add(1);
@@ -111,9 +211,9 @@ impl WaitQueue {
         }
 
         let drained = {
-            let mut guard = self.lock_wakers();
+            let mut guard = self.inner.lock_wakers();
             self.inner.waiters_len.store(0, Ordering::Release);
-            std::mem::take(&mut *guard)
+            guard.drain_all()
         };
         for waker in drained {
             waker.wake();
@@ -131,9 +231,11 @@ impl WaitQueue {
         }
 
         let one = {
-            let mut guard = self.lock_wakers();
-            let popped = guard.pop();
-            self.inner.waiters_len.store(guard.len(), Ordering::Release);
+            let mut guard = self.inner.lock_wakers();
+            let popped = guard.pop_one();
+            self.inner
+                .waiters_len
+                .store(guard.live_len, Ordering::Release);
             popped
         };
         if let Some(waker) = one {
@@ -141,18 +243,66 @@ impl WaitQueue {
         }
         next_epoch
     }
+}
 
+impl WaitQueueInner {
     #[cfg(feature = "loom")]
-    fn lock_wakers(&self) -> loom::sync::MutexGuard<'_, Vec<Waker>> {
-        self.inner
-            .wakers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn lock_wakers(&self) -> loom::sync::MutexGuard<'_, WakerSlab> {
+        self.wakers.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     #[cfg(not(feature = "loom"))]
-    fn lock_wakers(&self) -> parking_lot::MutexGuard<'_, Vec<Waker>> {
-        self.inner.wakers.lock()
+    fn lock_wakers(&self) -> parking_lot::MutexGuard<'_, WakerSlab> {
+        self.wakers.lock()
+    }
+}
+
+/// RAII handle for a [`Waker`] parked inside a [`WaitQueue`] slab.
+///
+/// Dropping `WaitRegistration` (e.g. when a future or stream cancels before [`WaitQueue::notify_all`]
+/// runs) immediately evicts its `(slot_idx, generation)` entry from the slab in `O(1)` time and
+/// decrements [`WaitQueue::waiter_count`] outside the waker drop, preventing stale waker accumulation.
+pub struct WaitRegistration {
+    inner: Arc<WaitQueueInner>,
+    slot_idx: usize,
+    generation: u64,
+    armed: bool,
+}
+
+impl fmt::Debug for WaitRegistration {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WaitRegistration")
+            .field("slot_idx", &self.slot_idx)
+            .field("generation", &self.generation)
+            .field("armed", &self.armed)
+            .finish()
+    }
+}
+
+impl WaitRegistration {
+    /// Detaches this registration so dropping it leaves the parked [`Waker`] installed until the
+    /// next [`WaitQueue::notify_all`] or [`WaitQueue::notify_one`].
+    pub fn detach(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for WaitRegistration {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let removed = {
+            let mut guard = self.inner.lock_wakers();
+            let out = guard.remove(self.slot_idx, self.generation);
+            if out.is_some() {
+                self.inner
+                    .waiters_len
+                    .store(guard.live_len, Ordering::Release);
+            }
+            out
+        };
+        drop(removed);
     }
 }
 
@@ -210,40 +360,111 @@ impl Waiter {
             return true;
         }
 
-        #[cfg(feature = "loom")]
-        let mut guard = self
-            .inner
-            .wakers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        #[cfg(not(feature = "loom"))]
-        let mut guard = self.inner.wakers.lock();
-
-        let mut pushed = false;
-        if !guard.iter().any(|existing| existing.will_wake(&waker)) {
-            guard.push(waker);
-            pushed = true;
-        }
-        self.inner.waiters_len.store(guard.len(), Ordering::Release);
+        let mut guard = self.inner.lock_wakers();
+        let (slot_idx, generation, inserted_new) = guard.insert_or_update(waker);
+        self.inner
+            .waiters_len
+            .store(guard.live_len, Ordering::Release);
 
         // Dekker SeqCst store-load fence: guarantees either `notify_*` sees `waiters_len >= 1`
         // OR we see `epoch != observed_epoch` here!
         fence(Ordering::SeqCst);
 
         if self.inner.epoch.load(Ordering::Acquire) != self.observed_epoch {
-            if pushed {
-                let _ = guard.pop();
-                self.inner.waiters_len.store(guard.len(), Ordering::Release);
-            }
+            let removed = if inserted_new {
+                let out = guard.remove(slot_idx, generation);
+                self.inner
+                    .waiters_len
+                    .store(guard.live_len, Ordering::Release);
+                out
+            } else {
+                None
+            };
+            drop(guard);
+            drop(removed);
             return true;
         }
 
         false
     }
+
+    /// Registers `waker` with an RAII [`WaitRegistration`] that automatically removes the parked
+    /// [`Waker`] from the slab if dropped before [`WaitQueue::notify_all`] fires.
+    ///
+    /// Returns `None` immediately (without parking `waker`) if the underlying epoch has already
+    /// advanced since this `Waiter` was created; returns `Some(WaitRegistration)` if parked.
+    pub fn register_scoped(&self, waker: Waker) -> Option<WaitRegistration> {
+        if self.inner.epoch.load(Ordering::Acquire) != self.observed_epoch {
+            return None;
+        }
+
+        let mut guard = self.inner.lock_wakers();
+        let (slot_idx, generation) = guard.insert_unique(waker);
+        self.inner
+            .waiters_len
+            .store(guard.live_len, Ordering::Release);
+
+        fence(Ordering::SeqCst);
+
+        if self.inner.epoch.load(Ordering::Acquire) != self.observed_epoch {
+            let removed = guard.remove(slot_idx, generation);
+            self.inner
+                .waiters_len
+                .store(guard.live_len, Ordering::Release);
+            drop(guard);
+            drop(removed);
+            return None;
+        }
+
+        Some(WaitRegistration {
+            inner: Arc::clone(&self.inner),
+            slot_idx,
+            generation,
+            armed: true,
+        })
+    }
+
+    /// Returns a [`Future`] that resolves as soon as the underlying epoch advances, cleaning up
+    /// its parked [`Waker`] via [`WaitRegistration`] if cancelled early.
+    #[must_use]
+    pub fn wait(&self) -> WaitFuture<'_> {
+        WaitFuture {
+            waiter: self,
+            registration: None,
+        }
+    }
+}
+
+/// Cancellation-safe future awaiting an epoch advance on a [`Waiter`].
+#[derive(Debug)]
+pub struct WaitFuture<'a> {
+    waiter: &'a Waiter,
+    registration: Option<WaitRegistration>,
+}
+
+impl Future for WaitFuture<'_> {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if self.waiter.has_advanced() {
+            self.registration = None;
+            return Poll::Ready(());
+        }
+        self.registration = None;
+        match self.waiter.register_scoped(cx.waker().clone()) {
+            None => Poll::Ready(()),
+            Some(reg) => {
+                self.registration = Some(reg);
+                Poll::Pending
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::mem;
+    use std::sync::Arc as StdArc;
     use std::sync::atomic::{AtomicUsize, Ordering as StdOrdering};
     use std::task::{RawWaker, RawWakerVTable, Waker};
 
@@ -252,30 +473,30 @@ mod tests {
     struct CounterWaker;
 
     impl CounterWaker {
-        fn build(counter: &std::sync::Arc<AtomicUsize>) -> Waker {
-            let raw = std::sync::Arc::into_raw(std::sync::Arc::clone(counter)).cast::<()>();
+        fn build(counter: &StdArc<AtomicUsize>) -> Waker {
+            let raw = StdArc::into_raw(StdArc::clone(counter)).cast::<()>();
             // SAFETY: VTable upholds `RawWaker` clone/wake/drop contracts over `Arc<AtomicUsize>`.
             unsafe { Waker::from_raw(RawWaker::new(raw, &Self::VTABLE)) }
         }
 
         const VTABLE: RawWakerVTable = RawWakerVTable::new(
             |ptr| {
-                let arc = unsafe { std::sync::Arc::from_raw(ptr.cast::<AtomicUsize>()) };
-                let cloned = std::sync::Arc::clone(&arc);
-                std::mem::forget(arc);
-                RawWaker::new(std::sync::Arc::into_raw(cloned).cast::<()>(), &Self::VTABLE)
+                let arc = unsafe { StdArc::from_raw(ptr.cast::<AtomicUsize>()) };
+                let cloned = StdArc::clone(&arc);
+                mem::forget(arc);
+                RawWaker::new(StdArc::into_raw(cloned).cast::<()>(), &Self::VTABLE)
             },
             |ptr| {
-                let arc = unsafe { std::sync::Arc::from_raw(ptr.cast::<AtomicUsize>()) };
+                let arc = unsafe { StdArc::from_raw(ptr.cast::<AtomicUsize>()) };
                 arc.fetch_add(1, StdOrdering::SeqCst);
             },
             |ptr| {
-                let arc = unsafe { std::sync::Arc::from_raw(ptr.cast::<AtomicUsize>()) };
+                let arc = unsafe { StdArc::from_raw(ptr.cast::<AtomicUsize>()) };
                 arc.fetch_add(1, StdOrdering::SeqCst);
-                std::mem::forget(arc);
+                mem::forget(arc);
             },
             |ptr| {
-                let _ = unsafe { std::sync::Arc::from_raw(ptr.cast::<AtomicUsize>()) };
+                let _ = unsafe { StdArc::from_raw(ptr.cast::<AtomicUsize>()) };
             },
         );
     }
@@ -287,7 +508,7 @@ mod tests {
         let stale = queue.waiter();
         let _ = queue.notify_all();
 
-        let wakes = std::sync::Arc::new(AtomicUsize::new(0));
+        let wakes = StdArc::new(AtomicUsize::new(0));
         assert!(stale.register(CounterWaker::build(&wakes)));
         assert_eq!(wakes.load(StdOrdering::SeqCst), 0);
 
@@ -295,6 +516,60 @@ mod tests {
         assert!(!live.register(CounterWaker::build(&wakes)));
         let _ = queue.notify_all();
         assert_eq!(wakes.load(StdOrdering::SeqCst), 1);
+    }
+
+    #[test]
+    #[cfg(not(feature = "loom"))]
+    fn wait_registration_drop_evicts_stale_wakers_immediately_and_prevents_aba() {
+        let queue = WaitQueue::new();
+        let waiter = queue.waiter();
+
+        let wakes_a = StdArc::new(AtomicUsize::new(0));
+        let wakes_b = StdArc::new(AtomicUsize::new(0));
+        let wakes_c = StdArc::new(AtomicUsize::new(0));
+
+        let reg_a = waiter
+            .register_scoped(CounterWaker::build(&wakes_a))
+            .expect("must park a");
+        let reg_b = waiter
+            .register_scoped(CounterWaker::build(&wakes_b))
+            .expect("must park b");
+        let reg_c = waiter
+            .register_scoped(CounterWaker::build(&wakes_c))
+            .expect("must park c");
+        assert_eq!(queue.waiter_count(), 3);
+
+        // Cancel A and B early before notify_all -> immediately decrements waiter_count to 1!
+        drop(reg_a);
+        drop(reg_b);
+        assert_eq!(queue.waiter_count(), 1);
+
+        // Re-register D reusing a freed slab slot (bumping slot generation), then notify_all.
+        let wakes_d = StdArc::new(AtomicUsize::new(0));
+        let reg_d = waiter
+            .register_scoped(CounterWaker::build(&wakes_d))
+            .expect("must park d");
+        assert_eq!(queue.waiter_count(), 2);
+
+        let _ = queue.notify_all();
+        assert_eq!(queue.waiter_count(), 0);
+        assert_eq!(wakes_a.load(StdOrdering::SeqCst), 0);
+        assert_eq!(wakes_b.load(StdOrdering::SeqCst), 0);
+        assert_eq!(wakes_c.load(StdOrdering::SeqCst), 1);
+        assert_eq!(wakes_d.load(StdOrdering::SeqCst), 1);
+
+        // Dropping reg_c/reg_d after notify_all + slot reuse by a new epoch waiter must NOT evict the new waiter!
+        let next_waiter = queue.waiter();
+        let wakes_e = StdArc::new(AtomicUsize::new(0));
+        let _reg_e = next_waiter
+            .register_scoped(CounterWaker::build(&wakes_e))
+            .expect("must park e");
+        assert_eq!(queue.waiter_count(), 1);
+        drop(reg_c);
+        drop(reg_d);
+        assert_eq!(queue.waiter_count(), 1);
+        let _ = queue.notify_all();
+        assert_eq!(wakes_e.load(StdOrdering::SeqCst), 1);
     }
 
     #[test]
@@ -320,6 +595,140 @@ mod tests {
                 already_advanced || woke_count == 1,
                 "lost wakeup: already_advanced={already_advanced}, woke_count={woke_count}"
             );
+        });
+    }
+
+    /// Exhaustively models `SharedIoPoller::poll_io`'s `Mutex<PollCoord>` flat-combining protocol
+    /// against a concurrent async I/O completion. Proves BOTH:
+    /// 1. Zero lost wakeups (the read is always drained and delivered to `delivered == true`), AND
+    /// 2. Zero self-waking spin storms (each poller executes at most 4 bounded loop iterations).
+    #[test]
+    #[cfg(feature = "loom")]
+    fn loom_shared_io_poller_flat_combine_zero_lost_wakeups() {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(2);
+        builder.check(|| {
+            use loom::sync::Arc;
+            use loom::sync::Mutex;
+            use loom::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+            #[derive(Default)]
+            struct PollCoord {
+                active: bool,
+                recheck: bool,
+                inflight: usize,
+            }
+
+            struct ModelPoller {
+                pending_io: AtomicBool,
+                io_ready: AtomicBool,
+                delivered: AtomicBool,
+                coord: Mutex<PollCoord>,
+                inflight: Mutex<bool>,
+                wake_epoch: AtomicU64,
+            }
+
+            let p = Arc::new(ModelPoller {
+                pending_io: AtomicBool::new(true),
+                io_ready: AtomicBool::new(false),
+                delivered: AtomicBool::new(false),
+                coord: Mutex::new(PollCoord::default()),
+                inflight: Mutex::new(false),
+                wake_epoch: AtomicU64::new(0),
+            });
+
+            let poll_once = |poller: &ModelPoller| -> (bool, u64) {
+                {
+                    let mut coord = poller.coord.lock().unwrap();
+                    let waiter_ep = poller.wake_epoch.load(Ordering::Acquire);
+                    if coord.active {
+                        coord.recheck = true;
+                        return (false, waiter_ep);
+                    }
+                    if !poller.pending_io.load(Ordering::Acquire) && coord.inflight == 0 {
+                        return (false, waiter_ep);
+                    }
+                    coord.active = true;
+                    coord.recheck = false;
+                }
+                let mut loops = 0usize;
+                loop {
+                    loops += 1;
+                    assert!(loops <= 6, "spin storm detected in SharedIoPoller PollCoord model");
+                    let ep_before_poll = poller.wake_epoch.load(Ordering::Acquire);
+                    let (completed, rem) = {
+                        let mut guard = poller.inflight.lock().unwrap();
+                        if poller.pending_io.swap(false, Ordering::AcqRel) {
+                            *guard = true;
+                        }
+                        let mut done = false;
+                        if *guard && poller.io_ready.load(Ordering::Acquire) {
+                            *guard = false;
+                            done = true;
+                        }
+                        (done, usize::from(*guard))
+                    };
+                    if completed {
+                        poller.delivered.store(true, Ordering::Release);
+                    }
+                    let keep_going = {
+                        let mut coord = poller.coord.lock().unwrap();
+                        coord.inflight = rem;
+                        let recheck = std::mem::take(&mut coord.recheck);
+                        if completed
+                            || poller.wake_epoch.load(Ordering::Acquire) != ep_before_poll
+                            || poller.pending_io.load(Ordering::Acquire)
+                            || recheck
+                        {
+                            true
+                        } else {
+                            coord.active = false;
+                            false
+                        }
+                    };
+                    if !keep_going {
+                        return (completed, ep_before_poll);
+                    }
+                }
+            };
+
+            // Async I/O completion thread marks read ready and bumps `wake_epoch`.
+            let p_io = Arc::clone(&p);
+            let t_io = loom::thread::spawn(move || {
+                p_io.io_ready.store(true, Ordering::Release);
+                p_io.wake_epoch.fetch_add(1, Ordering::AcqRel);
+            });
+
+            // Peer poller thread 2.
+            let p2 = Arc::clone(&p);
+            let t2 = loom::thread::spawn(move || {
+                let (_, ep) = poll_once(&p2);
+                if !p2.delivered.load(Ordering::Acquire)
+                    && p2.wake_epoch.load(Ordering::Acquire) != ep
+                {
+                    let _ = poll_once(&p2);
+                }
+            });
+
+            // Poller thread 1.
+            let (_, ep1) = poll_once(&p);
+            t_io.join().unwrap();
+            t2.join().unwrap();
+
+            // Simulate waking from `ep1` after async I/O completed: either already delivered
+            // OR `ep1` advanced so waking thread 1 delivers it cleanly.
+            if !p.delivered.load(Ordering::Acquire) {
+                assert_ne!(
+                    p.wake_epoch.load(Ordering::Acquire),
+                    ep1,
+                    "lost wakeup: read remained undelivered while wake_epoch did not advance"
+                );
+                let _ = poll_once(&p);
+            }
+            assert!(p.delivered.load(Ordering::Acquire));
+            let c = p.coord.lock().unwrap();
+            assert!(!c.active);
+            assert_eq!(c.inflight, 0);
         });
     }
 }

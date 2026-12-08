@@ -1,0 +1,184 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="606" viewBox="0 0 1280 606" role="img" aria-labelledby="t d">
+<title id="t">ScanDAL optimizer rules: nested field projection and UNNEST pushdown</title>
+<desc id="d">A: NestedFieldProjectionRule turns GetField(user, 'address', 'zip') over a full struct scan into a FieldPath pushed into Plan::Struct or a shredded Variant leaf, reading only user.address.zip (0 B sibling I/O, 27.8x less S3 MiB, 393 to 2 S3 GETs on a 38-leaf Variant). B: UNNEST pushdown replaces UnnestExec over materialized parent ListArray batches with Scan(Emit::Unnest), which compacts offsets before elements inside scan workers and streams flat vectors zero-copy to the host (DataFusion VortexUnnestOptimizeRule, DuckDB unnest_pushdown).</desc>
+<defs>
+<linearGradient id="core" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2c20f0"/><stop offset="1" stop-color="#6b62f7"/></linearGradient>
+<filter id="sh" x="-10%" y="-10%" width="120%" height="130%"><feDropShadow dx="0" dy="1" stdDeviation="1.5" flood-color="#000" flood-opacity="0.0"/></filter>
+</defs>
+<rect x="0.5" y="0.5" width="1279" height="605" rx="18" fill="#0d1117" stroke="#262c36"/>
+<text x="32" y="50" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="600" fill="#a9a3ff" text-anchor="start" letter-spacing="1.2">ScanDAL · OPTIMIZER RULES · NESTED DATA</text>
+<text x="32" y="80" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="22" font-weight="650" fill="#f0f3f6" text-anchor="start">Push field paths and UNNEST <tspan fill="#a9a3ff">into the scan</tspan></text>
+<rect x="784.8" y="61" width="14" height="12" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<text x="805.8" y="72" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#8d96a0" text-anchor="start">reads / materializes</text>
+<rect x="955" y="61" width="14" height="12" rx="4" fill="url(#core)"/>
+<text x="976" y="72" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#8d96a0" text-anchor="start">pushed into ScanDAL</text>
+<rect x="1118.9" y="61" width="14" height="12" rx="4" fill="none" stroke="#7d8590" stroke-opacity="0.7" stroke-dasharray="3 2.5"/>
+<text x="1139.9" y="72" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#8d96a0" text-anchor="start">skipped · 0 B I/O</text>
+<rect x="32" y="112" width="596" height="462" rx="14" fill="#141a22" stroke="#2a313c" filter="url(#sh)"/>
+<rect x="52" y="132" width="22" height="22" rx="6" fill="#16152c" stroke="#3b3790" stroke-width="0.8"/>
+<text x="63" y="147" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700" fill="#a9a3ff" text-anchor="middle">A</text>
+<text x="86" y="148" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="14.5" font-weight="700" fill="#f0f3f6" text-anchor="start">NestedFieldProjectionRule</text>
+<text x="86" y="168" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#8d96a0" text-anchor="start">GetField chains become a FieldMask pushed into the leaf plan</text>
+<rect x="52" y="184" width="556" height="140" rx="10" fill="#0d1117" stroke="#2a313c"/>
+<rect x="66" y="198" width="62" height="22" rx="11" fill="#2a1b12"/>
+<text x="97" y="213" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700" fill="#f0883e" text-anchor="middle" letter-spacing="0.8">BEFORE</text>
+<text x="140" y="213" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500" fill="#c9d1d9" text-anchor="start">Engine scans the whole struct, then extracts</text>
+<line x1="330" y1="324" x2="330" y2="328" stroke="#2a313c" stroke-width="1"/>
+<line x1="330" y1="354" x2="330" y2="358" stroke="#3b3790" stroke-width="1"/>
+<circle cx="330" cy="341" r="13" fill="#141a22" stroke="#2a313c"/>
+<path d="M324 338 L330 344 L336 338" fill="none" stroke="#8b83f6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="354" y="345" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10" font-weight="600" fill="#a9a3ff" text-anchor="start" letter-spacing="1">REWRITE</text>
+<rect x="52" y="358" width="556" height="196" rx="10" fill="#16152c"/>
+<rect x="52.5" y="358.5" width="555" height="195" rx="9.5" fill="none" stroke="#3b3790"/>
+<rect x="66" y="372" width="56" height="22" rx="11" fill="#1b1a35" stroke="#3b3790" stroke-width="0.8"/>
+<text x="94" y="387" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700" fill="#a9a3ff" text-anchor="middle" letter-spacing="0.8">AFTER</text>
+<text x="134" y="387" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500" fill="#c9d1d9" text-anchor="start">FieldPath pushed straight into the leaf plan</text>
+<rect x="66" y="492" width="169.3" height="46" rx="8" fill="#1b1a35" stroke="#33306a"/>
+<text x="78" y="513" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="15" font-weight="700" fill="#a9a3ff" text-anchor="start">0 B</text>
+<text x="78" y="529" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#8d96a0" text-anchor="start">sibling-column I/O</text>
+<rect x="245.3" y="492" width="169.3" height="46" rx="8" fill="#1b1a35" stroke="#33306a"/>
+<text x="257.3" y="513" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="15" font-weight="700" fill="#a9a3ff" text-anchor="start">27.8×</text>
+<text x="257.3" y="529" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#8d96a0" text-anchor="start">less S3 MiB read</text>
+<rect x="424.7" y="492" width="169.3" height="46" rx="8" fill="#1b1a35" stroke="#33306a"/>
+<text x="436.7" y="513" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="15" font-weight="700" fill="#a9a3ff" text-anchor="start">393 → 2</text>
+<text x="436.7" y="529" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#8d96a0" text-anchor="start">S3 GETs · 38-leaf Variant</text>
+<rect x="66" y="232" width="226" height="30" rx="8" fill="#141a22" stroke="#2a313c"/>
+<text x="179" y="250.8" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="600" fill="#f0f3f6" text-anchor="middle">GetField(user, 'address', 'zip')</text>
+<line x1="179" y1="276" x2="179" y2="265" stroke="#7d8590" stroke-width="1.4" stroke-linecap="round"/>
+<path d="M181.3 268.3 L179 265 L176.7 268.3" fill="none" stroke="#7d8590" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="66" y="276" width="226" height="30" rx="8" fill="#141a22" stroke="#2a313c"/>
+<text x="179" y="294.8" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="600" fill="#f0883e" text-anchor="middle">Scan(user) · all leaves</text>
+<path d="M314 243 V238 H594 V243" fill="none" stroke="#4d5664" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="454" y="234" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="500" fill="#8d96a0" text-anchor="middle">user</text>
+<path d="M455.6 259 V254 H594 V259" fill="none" stroke="#4d5664" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="524.8" y="250" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="500" fill="#8d96a0" text-anchor="middle">address</text>
+<rect x="314" y="262" width="44" height="26" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<text x="336" y="278.4" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="600" fill="#f0883e" text-anchor="middle">id</text>
+<rect x="361.2" y="262" width="44" height="26" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<text x="383.2" y="278.4" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="600" fill="#f0883e" text-anchor="middle">name</text>
+<rect x="408.4" y="262" width="44" height="26" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<text x="430.4" y="278.4" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="600" fill="#f0883e" text-anchor="middle">email</text>
+<rect x="455.6" y="262" width="44" height="26" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<text x="477.6" y="278.4" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="600" fill="#f0883e" text-anchor="middle">street</text>
+<rect x="502.8" y="262" width="44" height="26" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<text x="524.8" y="278.4" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="600" fill="#f0883e" text-anchor="middle">city</text>
+<rect x="550" y="262" width="44" height="26" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<text x="572" y="278.4" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="600" fill="#f0883e" text-anchor="middle">zip</text>
+<text x="314" y="306" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="500" fill="#8d96a0" text-anchor="start">6 / 6 leaves fetched · siblings wasted</text>
+<rect x="66" y="408" width="226" height="64" rx="8" fill="#1b1a35" stroke="#8b83f6" stroke-width="1.2"/>
+<text x="78" y="428" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="700" fill="#a9a3ff" text-anchor="start">Plan::Struct ▸ FieldPath</text>
+<text x="78" y="446" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="600" fill="#f0f3f6" text-anchor="start">user.address.zip</text>
+<text x="78" y="462" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#8d96a0" text-anchor="start">or a shredded Variant leaf</text>
+<path d="M314 417 V412 H594 V417" fill="none" stroke="#4d5664" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="454" y="408" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="500" fill="#8d96a0" text-anchor="middle">user</text>
+<path d="M455.6 433 V428 H594 V433" fill="none" stroke="#4d5664" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="524.8" y="424" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="500" fill="#8d96a0" text-anchor="middle">address</text>
+<rect x="314" y="436" width="44" height="26" rx="4" fill="none" stroke="#7d8590" stroke-opacity="0.7" stroke-dasharray="3 2.5"/>
+<text x="336" y="452.4" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="600" fill="#7d8590" text-anchor="middle">id</text>
+<rect x="361.2" y="436" width="44" height="26" rx="4" fill="none" stroke="#7d8590" stroke-opacity="0.7" stroke-dasharray="3 2.5"/>
+<text x="383.2" y="452.4" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="600" fill="#7d8590" text-anchor="middle">name</text>
+<rect x="408.4" y="436" width="44" height="26" rx="4" fill="none" stroke="#7d8590" stroke-opacity="0.7" stroke-dasharray="3 2.5"/>
+<text x="430.4" y="452.4" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="600" fill="#7d8590" text-anchor="middle">email</text>
+<rect x="455.6" y="436" width="44" height="26" rx="4" fill="none" stroke="#7d8590" stroke-opacity="0.7" stroke-dasharray="3 2.5"/>
+<text x="477.6" y="452.4" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="600" fill="#7d8590" text-anchor="middle">street</text>
+<rect x="502.8" y="436" width="44" height="26" rx="4" fill="none" stroke="#7d8590" stroke-opacity="0.7" stroke-dasharray="3 2.5"/>
+<text x="524.8" y="452.4" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="600" fill="#7d8590" text-anchor="middle">city</text>
+<rect x="550" y="436" width="44" height="26" rx="4" fill="url(#core)"/>
+<text x="572" y="452.4" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="600" fill="#ffffff" text-anchor="middle">zip</text>
+<text x="314" y="480" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="500" fill="#8d96a0" text-anchor="start">1 / 6 leaves fetched · 0 B sibling I/O</text>
+<rect x="652" y="112" width="596" height="462" rx="14" fill="#141a22" stroke="#2a313c" filter="url(#sh)"/>
+<rect x="672" y="132" width="22" height="22" rx="6" fill="#16152c" stroke="#3b3790" stroke-width="0.8"/>
+<text x="683" y="147" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700" fill="#a9a3ff" text-anchor="middle">B</text>
+<text x="706" y="148" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="14.5" font-weight="700" fill="#f0f3f6" text-anchor="start">UNNEST → Emit::Unnest</text>
+<text x="706" y="168" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#8d96a0" text-anchor="start">DataFusion VortexUnnestOptimizeRule · DuckDB unnest_pushdown</text>
+<rect x="672" y="184" width="556" height="140" rx="10" fill="#0d1117" stroke="#2a313c"/>
+<rect x="686" y="198" width="62" height="22" rx="11" fill="#2a1b12"/>
+<text x="717" y="213" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700" fill="#f0883e" text-anchor="middle" letter-spacing="0.8">BEFORE</text>
+<text x="760" y="213" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500" fill="#c9d1d9" text-anchor="start">Host explodes fully materialized parent lists</text>
+<line x1="950" y1="324" x2="950" y2="328" stroke="#2a313c" stroke-width="1"/>
+<line x1="950" y1="354" x2="950" y2="358" stroke="#3b3790" stroke-width="1"/>
+<circle cx="950" cy="341" r="13" fill="#141a22" stroke="#2a313c"/>
+<path d="M944 338 L950 344 L956 338" fill="none" stroke="#8b83f6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="974" y="345" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10" font-weight="600" fill="#a9a3ff" text-anchor="start" letter-spacing="1">REWRITE</text>
+<rect x="672" y="358" width="556" height="196" rx="10" fill="#16152c"/>
+<rect x="672.5" y="358.5" width="555" height="195" rx="9.5" fill="none" stroke="#3b3790"/>
+<rect x="686" y="372" width="56" height="22" rx="11" fill="#1b1a35" stroke="#3b3790" stroke-width="0.8"/>
+<text x="714" y="387" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700" fill="#a9a3ff" text-anchor="middle" letter-spacing="0.8">AFTER</text>
+<text x="754" y="387" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500" fill="#c9d1d9" text-anchor="start">Unnest + compaction run inside scan workers</text>
+<rect x="686" y="492" width="169.3" height="46" rx="8" fill="#1b1a35" stroke="#33306a"/>
+<text x="698" y="513" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="15" font-weight="700" fill="#a9a3ff" text-anchor="start">DataFusion</text>
+<text x="698" y="529" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="500" fill="#8d96a0" text-anchor="start">VortexUnnestOptimizeRule</text>
+<rect x="865.3" y="492" width="169.3" height="46" rx="8" fill="#1b1a35" stroke="#33306a"/>
+<text x="877.3" y="513" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="15" font-weight="700" fill="#a9a3ff" text-anchor="start">DuckDB</text>
+<text x="877.3" y="529" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="500" fill="#8d96a0" text-anchor="start">unnest_pushdown</text>
+<rect x="1044.7" y="492" width="169.3" height="46" rx="8" fill="#1b1a35" stroke="#33306a"/>
+<text x="1056.7" y="513" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="15" font-weight="700" fill="#a9a3ff" text-anchor="start">2-phase</text>
+<text x="1056.7" y="529" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="500" fill="#8d96a0" text-anchor="start">offsets before elements</text>
+<rect x="686" y="245" width="104" height="48" rx="8" fill="#141a22" stroke="#2a313c"/>
+<text x="738" y="267" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="700" fill="#f0f3f6" text-anchor="middle">ScanExec</text>
+<text x="738" y="283" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#8d96a0" text-anchor="middle">host scan</text>
+<line x1="792" y1="269" x2="806" y2="269" stroke="#7d8590" stroke-width="1.4" stroke-linecap="round"/>
+<path d="M802.7 271.3 L806 269 L802.7 266.7" fill="none" stroke="#7d8590" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="808" y="232" width="264" height="76" rx="8" fill="#141a22" stroke="#2a313c"/>
+<text x="820" y="249" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10" font-weight="600" fill="#c9d1d9" text-anchor="start">parent ListArray batches</text>
+<text x="1060" y="249" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="600" fill="#f0883e" text-anchor="end">materialized</text>
+<text x="820" y="272" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="500" fill="#8d96a0" text-anchor="start">offsets</text>
+<rect x="874" y="260" width="22" height="16" rx="4" fill="#1d242e" stroke="#313946"/>
+<text x="885" y="271.2" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9" font-weight="600" fill="#8d96a0" text-anchor="middle">0</text>
+<rect x="898" y="260" width="22" height="16" rx="4" fill="#1d242e" stroke="#313946"/>
+<text x="909" y="271.2" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9" font-weight="600" fill="#8d96a0" text-anchor="middle">3</text>
+<rect x="922" y="260" width="22" height="16" rx="4" fill="#1d242e" stroke="#313946"/>
+<text x="933" y="271.2" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9" font-weight="600" fill="#8d96a0" text-anchor="middle">5</text>
+<rect x="946" y="260" width="22" height="16" rx="4" fill="#1d242e" stroke="#313946"/>
+<text x="957" y="271.2" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9" font-weight="600" fill="#8d96a0" text-anchor="middle">9</text>
+<rect x="970" y="260" width="22" height="16" rx="4" fill="#1d242e" stroke="#313946"/>
+<text x="981" y="271.2" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9" font-weight="600" fill="#8d96a0" text-anchor="middle">12</text>
+<text x="820" y="295" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="500" fill="#8d96a0" text-anchor="start">elements</text>
+<rect x="874" y="283" width="13.5" height="16" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="889.5" y="283" width="13.5" height="16" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="905" y="283" width="13.5" height="16" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="920.5" y="283" width="13.5" height="16" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="936" y="283" width="13.5" height="16" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="951.5" y="283" width="13.5" height="16" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="967" y="283" width="13.5" height="16" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="982.5" y="283" width="13.5" height="16" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="998" y="283" width="13.5" height="16" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="1013.5" y="283" width="13.5" height="16" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="1029" y="283" width="13.5" height="16" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<rect x="1044.5" y="283" width="13.5" height="16" rx="4" fill="#2a1b12" stroke="#f0883e" stroke-opacity="0.55"/>
+<line x1="1074" y1="269" x2="1088" y2="269" stroke="#7d8590" stroke-width="1.4" stroke-linecap="round"/>
+<path d="M1084.7 271.3 L1088 269 L1084.7 266.7" fill="none" stroke="#7d8590" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="1090" y="245" width="124" height="48" rx="8" fill="#141a22" stroke="#2a313c"/>
+<text x="1152" y="267" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="700" fill="#f0f3f6" text-anchor="middle">UnnestExec</text>
+<text x="1152" y="283" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#8d96a0" text-anchor="middle">explode + copy</text>
+<rect x="686" y="406" width="300" height="68" rx="8" fill="#1b1a35" stroke="#8b83f6" stroke-width="1.2"/>
+<text x="698" y="426" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="700" fill="#a9a3ff" text-anchor="start">Scan(Emit::Unnest)</text>
+<text x="974" y="426" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#8d96a0" text-anchor="end">scan workers</text>
+<rect x="698" y="438" width="126" height="24" rx="6" fill="#24224a" stroke="#3d3a7a" stroke-width="0.8"/>
+<circle cx="711" cy="450" r="7" fill="url(#core)"/>
+<text x="711" y="453.4" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9" font-weight="700" fill="#ffffff" text-anchor="middle">1</text>
+<text x="724" y="453.6" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10" font-weight="500" fill="#c4bfff" text-anchor="start">offsets first</text>
+<rect x="844" y="438" width="130" height="24" rx="6" fill="#24224a" stroke="#3d3a7a" stroke-width="0.8"/>
+<circle cx="857" cy="450" r="7" fill="url(#core)"/>
+<text x="857" y="453.4" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9" font-weight="700" fill="#ffffff" text-anchor="middle">2</text>
+<text x="870" y="453.6" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10" font-weight="500" fill="#c4bfff" text-anchor="start">compact elements</text>
+<line x1="826" y1="450" x2="840" y2="450" stroke="#8b83f6" stroke-width="1.4" stroke-linecap="round"/>
+<path d="M836.7 452.3 L840 450 L836.7 447.7" fill="none" stroke="#8b83f6" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+<line x1="988" y1="440" x2="1002" y2="440" stroke="#8b83f6" stroke-width="1.6" stroke-linecap="round"/>
+<path d="M998.3 442.6 L1002 440 L998.3 437.4" fill="none" stroke="#8b83f6" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="1061" y="424" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="600" fill="#a9a3ff" text-anchor="middle">flat vector</text>
+<rect x="1006" y="431" width="12" height="18" rx="4" fill="url(#core)"/>
+<rect x="1020" y="431" width="12" height="18" rx="4" fill="url(#core)"/>
+<rect x="1034" y="431" width="12" height="18" rx="4" fill="url(#core)"/>
+<rect x="1048" y="431" width="12" height="18" rx="4" fill="url(#core)"/>
+<rect x="1062" y="431" width="12" height="18" rx="4" fill="url(#core)"/>
+<rect x="1076" y="431" width="12" height="18" rx="4" fill="url(#core)"/>
+<rect x="1090" y="431" width="12" height="18" rx="4" fill="url(#core)"/>
+<rect x="1104" y="431" width="12" height="18" rx="4" fill="url(#core)"/>
+<text x="1061" y="464" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="500" fill="#8d96a0" text-anchor="middle">streamed</text>
+<line x1="1120" y1="440" x2="1136" y2="440" stroke="#8b83f6" stroke-width="1.6" stroke-linecap="round"/>
+<path d="M1132.3 442.6 L1136 440 L1132.3 437.4" fill="none" stroke="#8b83f6" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="1140" y="411" width="74" height="58" rx="8" fill="#1b1a35" stroke="#33306a"/>
+<text x="1177" y="438" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="700" fill="#f0f3f6" text-anchor="middle">Host</text>
+<text x="1177" y="454" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#8d96a0" text-anchor="middle">zero-copy</text>
+</svg>

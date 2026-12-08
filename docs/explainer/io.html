@@ -4,16 +4,16 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light">
-<title>The core never reads; it schedules · The Vortex Scan Engine</title>
+<title>The core never reads; it schedules · The ScanDAL Explainer</title>
 <link rel="icon" href="assets/favicon.svg">
 <link rel="stylesheet" href="styles.css">
 <style>
 /* Chapter figure CSS: scoped under #fig-<slug>, --sp-* tokens and styles.css classes only, no colour literals. */
 #fig-coalesce rect[data-cell], #fig-pump rect[data-cell] { fill: var(--sp-surface-raised); stroke: var(--sp-edge); stroke-width: 1; }
 #fig-pump text[data-on="claim"] { fill: var(--sp-surface-raised); }
-#fig-coalesce .fig-legend, #fig-budget .fig-legend { min-height: 1.5rem; }
-#fig-coalesce .fig-readout { min-height: 4.5rem; }
-@media (max-width: 719px) { #fig-coalesce .fig-readout { min-height: 11rem; } #fig-budget .fig-readout { min-height: 6.5rem; } }
+#fig-coalesce .fig-legend { min-height: 1.5rem; }
+#fig-coalesce .fig-readout { min-height: 5.5rem; }
+#io-who td .st, #io-pumps td .st, #io-presets td .st { margin: 0 0.25rem 0.125rem 0; }
 </style>
 </head>
 <body data-chapter="io">
@@ -23,188 +23,238 @@
   <header class="chapter-head">
     <p class="eyebrow">Chapter 6</p>
     <h1>The core never reads; it schedules</h1>
-    <p class="lede">Workers do not read bytes. They tell a scheduler which byte ranges they need and why, and the host performs the requests the scheduler forms. This chapter covers how many small wanted ranges become a few requests, where memory is bounded, who runs the requests, and which parts of the machinery a live scan uses today.</p>
+    <p class="lede">Workers do not read bytes. They tell one scheduler which byte ranges they need and why, and the host performs the requests the scheduler forms. Because one scheduler sees every wanted range of every worker of a scan before it reads, it can merge them, hold them, bound them and share them. This chapter follows those decisions, and ends on the one Q6 result they do not yet explain.</p>
     <dl class="chapter-reqs">
       <dt>You need</dt><dd><a class="term" data-term="sans-io" href="glossary.html#g-sans-io">sans-IO</a>, <a class="term" data-term="lease" href="glossary.html#g-lease">lease</a>, <a class="term" data-term="blocked" href="glossary.html#g-blocked">blocked</a>, <a class="term" data-term="get" href="glossary.html#g-get">GET</a>, <a class="term" data-term="ttfb" href="glossary.html#g-ttfb">time to first byte</a>, <a class="term" data-term="column-chunk" href="glossary.html#g-column-chunk">column chunk</a></dd>
-      <dt>You get</dt><dd>I/O intent, announce, physical read, coalescing, gap, in-flight budget, prefetch gate, detach, pinned tier, S3-FIFO, I/O pump, host driver, memory placement</dd>
+      <dt>You get</dt><dd>I/O intent, announce, scope, physical read, coalescing, gap, bandwidth-delay product, amplification guard, gap slab, in-flight budget, prefetch gate, detach, scan runtime, block cache, S3-FIFO, pinned tier, I/O pump, host driver, memory placement</dd>
     </dl>
   </header>
   <nav class="toc" aria-label="On this page"></nav>
 
   <section class="prose">
-    <p>TPC-H Q9 on object storage ran <span class="num" data-num="q9.s3.speedup">3.32×</span> faster through the scan engine than through DataFusion’s built-in Parquet scan. The setting is synthetic: scale factor 1, a simulated S3 with 50 ms to the first byte and one shared 100 MiB/s link, and a 12-query run with footers already cached (<a href="evidence.html#counting">chapter 8</a>). The simulator counted <span class="num" data-num="q9.s3.gets_baseline">4,103</span> range requests for the baseline, one per column chunk, against <span class="num" data-num="q9.s3.gets_scandal">12</span> GETs for the scan engine. A real <code>object_store</code> client merges ranges within 1 MiB before sending, so the baseline’s true request count would be lower than the simulator’s.</p>
-    <p>Two effects produce the speedup: fewer requests, and fewer bytes, because the scan engine prunes zones and reads only the column chunks a query needs. Baseline bytes were not recorded, so the split is not measured, and across the 22 TPC-H queries the rank correlation between request reduction and speedup is only <span class="num" data-num="evidence.gets_scatter.rho">0.10</span> (<a href="evidence.html#tpch">chapter 8</a>). This chapter covers the request side: no worker issues a request. Workers state which bytes they want, a scheduler that sees every worker’s wants decides which requests to make, and the host performs them.</p>
+    <p>A Parquet reader asks for one row group’s column chunks at a time, so whatever merges its ranges stops at the edge of each call. On Q6 over simulated object storage, DataFusion’s built-in reader makes <span class="num" data-num="q6.s3.df_parquet.gets">45</span> GETs; ScanDAL, inside the same DataFusion on the same file, makes <span class="num" data-num="q6.s3.scandal_pq.gets">1</span>. Across the 22 TPC-H queries at scale factor 1 the counts are <span class="num" data-num="tpch.sf1.s3.df_parquet.gets">2,005</span> against <span class="num" data-num="tpch.sf1.s3.scandal_pq.gets">234</span>. The scheduler that forms ScanDAL’s requests sees every column, every row group and every worker’s wants before any request leaves; this chapter is about what it does with that view. That view is one scan’s: in DataFusion each <code>ScandalExec</code> has its own scheduler unless the host shares an opt-in runtime, and reads merge only within one object. Q6’s single GET is a harder case than it looks, and <a href="#q6">the Q6 section</a> shows why.</p>
 
-    <h2 id="sans-io">Sans-IO means the core emits intentions and the host performs them</h2>
-    <p>The scan core makes no system calls, spawns no tasks and reads no clock. A lease that needs bytes builds a batch of byte ranges, registers it with the scheduler, and returns <a class="term" data-term="blocked" href="glossary.html#g-blocked">Blocked</a> with a waiter. Some other code, the <a class="term" data-term="io-pump" href="glossary.html#g-io-pump">I/O pump</a>, later takes requests from the scheduler, gives them to the <a class="term" data-term="host-driver" href="glossary.html#g-host-driver">host driver</a> to perform, and hands the completed buffers back. The scheduler wakes the waiter and the next step of the worker finds its bytes.</p>
-    <p>The split buys three things. The core runs on any scheduler: DataFusion drives it from Tokio tasks and DuckDB from its own pipeline threads, with the same code. Reads from all workers meet in one place before any request is made, which is what lets them merge. And a test can replay completions in any order and inject failures without a network or a runtime. The one exception is the plug-in futures described in <a href="execution.html#phases">chapter 5</a>, which are polled once and never resumed.</p>
+    <h2 id="sans-io">Sans-IO: the core emits intentions and the host performs them</h2>
+    <p>The scan core makes no system calls, spawns no tasks and reads no clock. A lease that needs bytes builds a batch of byte ranges, registers it with the scheduler, and returns <code>Blocked</code> with a waiter. The <a class="term" data-term="io-pump" href="glossary.html#g-io-pump">I/O pump</a>, host code, takes formed requests from the scheduler, gives them to the <a class="term" data-term="host-driver" href="glossary.html#g-host-driver">host driver</a>, and hands the buffers back. The scheduler wakes the waiter, and the worker’s next poll finds its bytes. This is the I/O half of the split <a href="execution.html#compute-split">chapter 5</a> describes for CPU work: the core decides, the host executes.</p>
+    <p>The split buys three things. The same core runs on Tokio, on DuckDB’s threads, or in a test loop. Reads from all workers meet in one place before any request is made, which is what lets them merge. And a test can replay completions in any order and inject failures without a network.</p>
 
     <h2 id="intents">A read is announced before it is needed</h2>
-    <p>Every wanted range carries an <a class="term" data-term="io-intent" href="glossary.html#g-io-intent">I/O intent</a> saying why it is wanted. <code>Fetch</code> means a lease needs the bytes now; it carries a priority, either demand or <a class="term" data-term="pioneer" href="glossary.html#g-pioneer">pioneer</a>, and it seeds a request. Pioneer is the priority of metadata fetches at first use (footers, zone maps, page indexes): the scheduler pops pioneer seeds before demand seeds and exempts them from the byte gate. <code>Prefetch</code> means the bytes will probably be needed and may seed a request at the lowest priority. <code>Announce</code> means the bytes will be needed later and must never seed a request of their own. A range is either a positional range or a suffix of unknown absolute offset. When the file size is known, which is always the case on the DataFusion path, a Vortex footer is read as a positional range over about the last <span class="num" data-num="vortex.footer_tail_kib">64</span> KiB; the suffix form is for unknown size on object storage. The DataFusion provider reads each footer and its zone-statistics segments once, when the table is registered, and caches them, so a scan itself issues no metadata read.</p>
-    <p>Live scans use two of the three. Workers send demand fetches, and the openers send the pioneer fetches for metadata. Hosts send announcements: before the first worker step, the DataFusion adapter walks the lowered plan and <a class="term" data-term="announce" href="glossary.html#g-announce">announces</a> every column range of every surviving zone that the plan can read, when the files are on object storage or are Parquet and the query has neither a limit nor a zone sort order. An announced range sits in the scheduler’s wanted list and costs nothing until a demand read starts nearby. Then <a class="term" data-term="coalescing" href="glossary.html#g-coalescing">coalescing</a> absorbs it into that read, and the scheduler holds its bytes for as long as the host’s announcement lives, normally until the scan ends. When a lease later fetches the same range, the scheduler serves it from the held bytes and starts no request. The announcement is what lets a lease that reads one filter column per round still cost one request for all of its columns. No live path sends <code>Prefetch</code>.</p>
-    <p>A <a class="term" data-term="scope" href="glossary.html#g-scope">scope</a> is the lifetime handle that reads and held bytes are registered under. The host’s announcement lives in one scope for the whole scan; each worker has its own.</p>
-    <p>Requests for the same bytes are made once. The scheduler keeps one entry per wanted range with a list of subscribers; a second worker that asks for a range already wanted or in flight joins the list, and one completion wakes both. An entry leaves the scheduler when its read completes, unless a scope such as the host’s announcement holds it. (<a href="execution.html#dedup">Chapter 5</a> describes the same sharing from the worker’s side.)</p>
+    <p>Every wanted range carries an <a class="term" data-term="io-intent" href="glossary.html#g-io-intent">I/O intent</a> saying why it is wanted. <code>Fetch</code> means a lease needs the bytes now. It carries a priority: demand, or <a class="term" data-term="pioneer" href="glossary.html#g-pioneer">pioneer</a> for metadata at first use, which is popped first and exempt from the byte gate. <code>Prefetch</code> means the bytes will probably be needed and may start a read at the lowest priority. <code>Announce</code> means the bytes will be needed later and must never start a read of their own.</p>
+    <p>An <a class="term" data-term="announce" href="glossary.html#g-announce">announced</a> range is the cheapest thing in the system. It sits in the scheduler’s wanted list and costs nothing until a demand read starts nearby. Then <a class="term" data-term="coalescing" href="glossary.html#g-coalescing">coalescing</a> absorbs it into that read, and the scheduler holds its bytes. When a lease later fetches the range, it is served from memory with no request. That is how a lease that reads one filter column per round can still pay one request for all its columns. Three parties announce or prefetch:</p>
+    <ul>
+      <li><strong>The host, for the whole plan.</strong> DataFusion announces every column range of every surviving zone before the first worker step, on object storage, and for Parquet on local disk when no dynamic filter is still unresolved at open, provided the query has no <code>LIMIT</code> and no zone sort order.</li>
+      <li><strong>The host, as prefetch.</strong> When the query on object storage also has no filter, no unresolved dynamic filter, no scan runtime and no memory budget, DataFusion announces the ranges and then also sends them as <code>Prefetch</code> and kicks the pump, so reading starts before any worker asks. scandal-duckdb does the same over HTTP for unfiltered scans, and announces for filtered ones.</li>
+      <li><strong>The worker, for itself.</strong> While a lease filters, its worker announces the dictionary’s codes once its running estimate shows any rows pass the dictionary filter, and the sibling projected columns once the estimate shows more than half the rows passing.</li>
+    </ul>
+    <p>Held bytes live under a <a class="term" data-term="scope" href="glossary.html#g-scope">scope</a>, a lifetime handle. The host’s announcement has one scope for the whole scan. All workers of a scan share one more, so a Vortex leaf that uses only part of a segment can mark it retained, and the sibling lease that needs the rest finds it held. Cancelling the scan clears the scope.</p>
+    <p>Requests for the same bytes are made once. The scheduler keeps one entry per wanted range with a list of subscribers; a second request for a range already wanted or in flight joins the list, and one completion wakes both (<a href="execution.html#dedup">chapter 5</a>).</p>
   </section>
 
   <aside class="in-code">
-    <header><span class="crate">vortex-io</span><code class="path">crates/scandal/src/io/types.rs</code><code class="sym">enum IoIntent</code><span class="loc">L240 @ a814d0b</span></header>
+    <header><span class="crate">vortex-io</span><code class="path">crates/scandal/src/io/types.rs</code><code class="sym">enum IoIntent</code><span class="loc">L240 @ b73d573</span></header>
     <pre><code>pub enum IoIntent {
-    /// Active demand read (Pioneer or Demand priority): seeds a physical read immediately.
+    /// Active demand read (`Pioneer` or `Demand` priority) — seeds a physical read immediately.
     Fetch(Priority),
-    /// Speculative read: seeds a physical read at Priority::Prefetch when within budget.
+    /// Speculative read — seeds a physical read at `Priority::Prefetch` when within budget.
     Prefetch,
-    /// Coalescing-only hint: never seeds its own physical read, but piggybacks
-    /// onto nearby Fetch/Prefetch reads into EntryState::Held.
+    /// Coalescing-only hint for sibling projected columns — **never** seeds its own physical read,
+    /// but opportunistically piggybacks onto nearby `Fetch`/`Prefetch` reads into `EntryState::Held`!
     Announce,
 }</code></pre>
   </aside>
 
-  <aside class="thread" data-stage="3">
-    <p class="eyebrow">Worked example · Q6 · stage 3 of 6</p>
+  <section class="prose">
+    <h2 id="coalesce">Nearby ranges merge when a gap is cheaper than a round trip</h2>
+    <p>A <a class="term" data-term="physical-read" href="glossary.html#g-physical-read">physical read</a> is one contiguous byte range of one object: one GET on object storage. The unwanted bytes inside it are the <a class="term" data-term="gap" href="glossary.html#g-gap">gap</a>, read and thrown away. When is a gap worth reading? Compare it with the request it saves. A request costs one first-byte latency; reading a gap costs its size over the bandwidth. They break even at latency × bandwidth, the same <a class="term" data-term="bdp" href="glossary.html#g-bdp">bandwidth-delay product</a> that sizes a worker’s run-ahead window: <span class="num" data-num="method.bdp_mib">5</span> MiB at 50 ms and 100 MiB/s. On a local drive, at tens of microseconds per request, it is a few kilobytes.</p>
+    <p>The scheduler takes a seed in priority order and grows it over the object’s sorted wanted list, rightward then leftward. It stops at the first range whose gap exceeds the preset’s <em>distance</em>, and skips any range that would make the read longer than the preset’s <em>maximum size</em>. A third rule, the <a class="term" data-term="amplification-guard" href="glossary.html#g-amplification-guard">read-amplification guard</a>, limits waste. Gaps up to an <em>unconditional gap</em> are always bridged. A wider gap, up to the distance, is bridged only if the merged read stays within twice the bytes actually wanted. A range the guard rejects is remembered, and joins the read if a later range on that side is accepted.</p>
+    <p>Why a guard, when the break-even says bridge up to 5 MiB? The code’s own comment states the aim: keep sparse, narrow projections from amplifying transfer more than 2× across unprojected columns, while dense multi-column reads still merge. The DataFusion adapter is more conservative still. On object storage it bridges gaps up to <span class="num" data-num="method.scandal_df_gap_kib">256</span> KiB, unconditionally up to 64 KiB, far below the 5 MiB break-even.</p>
+    <div class="tbl-scroll">
+      <table class="tbl stack" id="io-presets">
+        <thead><tr><th>Preset</th><th>Distance</th><th>Max size</th><th>Unconditional gap</th><th>Used by</th></tr></thead>
+        <tbody>
+          <tr><td data-th="Preset">DataFusion object storage</td><td data-th="Distance">256 KiB</td><td data-th="Max size">16 MiB</td><td data-th="Unconditional gap">64 KiB</td><td data-th="Used by">DataFusion on S3, GCS, Azure and mixed tables</td></tr>
+          <tr><td data-th="Preset">object store</td><td data-th="Distance">1 MiB</td><td data-th="Max size">16 MiB</td><td data-th="Unconditional gap">128 KiB</td><td data-th="Used by">scandal-duckdb over HTTP; vortex-duckdb V3 (opt-in)</td></tr>
+          <tr><td data-th="Preset">NVMe</td><td data-th="Distance">128 KiB</td><td data-th="Max size">2 MiB</td><td data-th="Unconditional gap">= distance</td><td data-th="Used by">local files in every adapter</td></tr>
+          <tr><td data-th="Preset">point probe</td><td data-th="Distance">32 KiB</td><td data-th="Max size">2 MiB</td><td data-th="Unconditional gap">= distance</td><td data-th="Used by">random lookups, in tests only</td></tr>
+          <tr><td data-th="Preset">in memory</td><td data-th="Distance">0</td><td data-th="Max size">64 KiB</td><td data-th="Unconditional gap">0</td><td data-th="Used by">no live caller</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>Figure 6.1 runs the rule on the real byte offsets of three of the row groups Q6 keeps in the benchmark’s Parquet file. Inside a row group the four Q6 columns lie within about <span class="num" data-num="q6.pq.rg_span_kib">602</span> KiB, with one 20 KiB gap; between row groups lie about <span class="num" data-num="q6.pq.rg_gap_kib">916</span> KiB of other columns. Under the DataFusion default each row group becomes one read, and the later rounds are served from held bytes. Switch to two columns and the object-store preset: the 1 MiB distance would allow a merge, but the guard refuses to read three times the wanted bytes.</p>
+  </section>
+
+  <figure class="fig" id="fig-coalesce" data-fig="6.1" data-h="215" data-h-sm="225">
+    <div class="fig-controls" role="group" aria-label="Coalescing controls">
+      <div class="seg" role="radiogroup" aria-label="Coalescing preset">
+        <button type="button" role="radio" aria-checked="true" data-value="df">DataFusion default</button>
+        <button type="button" role="radio" aria-checked="false" data-value="os">Object store</button>
+        <button type="button" role="radio" aria-checked="false" data-value="old">1 MiB, no guard</button>
+        <button type="button" role="radio" aria-checked="false" data-value="nvme">NVMe</button>
+      </div>
+      <div class="seg" role="radiogroup" aria-label="Columns wanted">
+        <button type="button" role="radio" aria-checked="true" data-value="q6">Q6: four columns</button>
+        <button type="button" role="radio" aria-checked="false" data-value="two">Two columns</button>
+      </div>
+      <div class="seg" role="radiogroup" aria-label="Announcement">
+        <button type="button" role="radio" aria-checked="true" data-value="on">Announced</button>
+        <button type="button" role="radio" aria-checked="false" data-value="off">Not announced</button>
+      </div>
+      <label class="range">First byte <code data-role="ttfb">50</code> ms <input type="range" min="1" max="200" value="50" step="1" aria-label="First-byte latency in milliseconds"></label>
+    </div>
+    <div class="fig-stage" role="group" aria-label="Coalesced reads over three Q6 row groups of the Parquet file"></div>
+    <div class="fig-readout" aria-live="polite"></div>
+    <figcaption><span class="fig-num">Figure 6.1</span>With Q6 announced under the DataFusion default, each row group is one read and every later round is served from held bytes; only the rule without the guard merges all three row groups into one read that is mostly gap. Real offsets of row groups 12–14 of the benchmark Parquet file; the rule is the scheduler’s, ported; the time estimate charges each round one first byte plus its bytes at 100 MiB/s.</figcaption>
+  </figure>
+
+  <aside class="in-code">
+    <header><span class="crate">vortex-io</span><code class="path">crates/scandal/src/io/scheduler/demand.rs</code><code class="sym">DemandIndex::plan_coalesced_range</code><span class="loc">L268-276 @ b73d573</span></header>
+    <pre><code>let span = cand_end.saturating_sub(aligned_start);
+if span &lt;= config.max_size &amp;&amp; span &lt;= u64::from(u32::MAX) {
+    let allows = gap &lt;= config.unconditional_gap
+        || Self::within_member_waste_budget(&amp;members, &amp;skipped_right, (off, cand_right), span);
+    // within_member_waste_budget: span &lt;= 2 × (union of member bytes)
+    if allows { /* absorb remembered skips, then this range */ } else { /* remember it */ }
+}</code></pre>
+  </aside>
+
+  <aside class="in-code">
+    <header><span class="crate">vortex-datafusion</span><code class="path">crates/scandal-datafusion/src/provider/mod.rs</code><code class="sym">effective_coalesce</code><span class="loc">L443-453 @ b73d573</span></header>
+    <pre><code>match storage {
+    ScandalStorage::LocalFiles { .. } =&gt; Some(CoalesceConfig::nvme()),
+    ScandalStorage::ObjectStore { .. } | ScandalStorage::Mixed { .. } =&gt; Some(
+        CoalesceConfig::new(256 * 1024, 16 * 1024 * 1024).with_unconditional_gap(64 * 1024),
+    ),
+}</code></pre>
+  </aside>
+
+  <section class="prose">
+    <h3 id="gap-slabs">A merged read is kept for a moment, because its gap may be wanted next</h3>
+    <p>Gap bytes are usually thrown away. But a gap often holds exactly what the next round wants: the dictionary codes beside a filter column, or the projected column between two filter columns. So when a host read completes with more bytes than its members wanted, the scheduler keeps the whole buffer as a <a class="term" data-term="gap-slab" href="glossary.html#g-gap-slab">gap slab</a>, tagged with the scopes and sessions that wanted it. A later fetch that lies entirely inside a slab is served with no I/O. Slabs are double-buffered: each session keeps its previous slab and evicts older ones, and without a memory budget at most two are kept per object. With a budget, a slab must reserve room like any held byte. Together with worker announcements, gap slabs make late materialization cheap on object storage even when the host announced nothing.</p>
+  </section>
+
+  <aside class="thread" data-stage="4">
+    <p class="eyebrow">Worked example · Q6 · stage 4, I/O schedule</p>
     <div class="thread-body">
-      <p>Before Q6’s first worker step, the host announces the four columns the plan reads (<code>l_shipdate</code>, <code>l_discount</code>, <code>l_quantity</code>, <code>l_extendedprice</code>) over the kept zones. Kept zones are contiguous because the generator clusters rows by date, so the first demand reads absorb the announced ranges near them and the later filter and projection rounds are served from held bytes. On simulated S3 the host cuts no windows, so the scan is one contiguous window per file and one seed. On the Parquet file this cost <span class="num" data-num="q6.s3.gets_scandal">1</span> GET against <span class="num" data-num="q6.s3.gets_baseline">405</span> range requests for DataFusion’s built-in Parquet scan (the simulator counts each range as a GET), and the query took <span class="num" data-num="q6.s3.pq_ms">111.68</span> ms. Footers and zone statistics were already cached at registration, so no metadata request is in that count.</p>
+      <p>Before Q6’s first worker step, DataFusion announces the four columns over the kept row groups. The rule predicts the rest: whichever conjunct a lease runs first, its read grows across the row group’s other three announced columns, bridging one 20 KiB gap, and every later round is served from held bytes. Footers and statistics were cached at registration, so no metadata read is in the count. The measured result is <span class="num" data-num="q6.s3.scandal_pq.gets">1</span> GET and <span class="num" data-num="q6.s3.scandal_pq.ms">110.2</span> ms. The rule just described predicts eleven reads, not one; the next section shows why, and what that leaves open.</p>
     </div>
     <div class="thread-table"></div>
   </aside>
 
   <section class="prose">
-    <h2 id="coalesce">Nearby ranges merge when a gap is cheaper than a round trip</h2>
-    <p>A <a class="term" data-term="physical-read" href="glossary.html#g-physical-read">physical read</a> is one contiguous byte range of one object, one GET on object storage. Coalescing turns one wanted range, the seed, into a physical read that also covers other wanted ranges near it. The scheduler takes a seed in priority order and grows it in two passes over the object’s sorted wanted list. The right pass walks forward from the seed. It stops at the first range that starts more than the preset’s distance past the current end, and it skips, without stopping, any range that would make the read longer than the preset’s maximum size. The left pass then walks backward with the same two rules. Every absorbed range leaves the wanted list. A seed already at the maximum size is read alone. Coalescing is alignment-aware: each wanted range carries an alignment, and the merged read’s start is rounded down to the largest alignment among its members.</p>
-    <p>The unwanted bytes between two absorbed ranges are the <a class="term" data-term="gap" href="glossary.html#g-gap">gap</a>, read and discarded. The distance is the largest gap worth reading instead of paying another request. At 100 MiB/s a 1 MiB gap costs about 10 ms of transfer against a 50 ms first byte, so on object storage a megabyte of waste is cheaper than a second request. On NVMe a request costs tens of microseconds, so the distance shrinks to 128 KiB. Each storage kind gets a preset.</p>
-    <div class="table-wrap">
-      <table>
-        <thead><tr><th>Preset</th><th>Distance</th><th>Max size</th><th>Used by</th></tr></thead>
+    <h2 id="q6">Q6: the Vortex file is smaller and slower on S3, and the cause is open</h2>
+    <p>The Vortex file is smaller and better encoded than the Parquet file, so on object storage it should win. It does not. On simulated S3, ScanDAL reads Q6 from the Parquet file in <span class="num" data-num="q6.s3.scandal_pq.gets">1</span> GET and <span class="num" data-num="q6.s3.scandal_pq.ms">110.2</span> ms, and from the Vortex file in <span class="num" data-num="q6.s3.scandal_vx.gets">6</span> GETs and <span class="num" data-num="q6.s3.scandal_vx.ms">281.3</span> ms, <span class="num" data-num="q6.s3.pq_vs_vx_ratio">2.55×</span> slower. On NVMe the order flips: the Vortex file is fastest, at <span class="num" data-num="q6.nvme.scandal_vx.ms">1.67</span> ms against <span class="num" data-num="q6.nvme.scandal_pq.ms">4.88</span> ms. The DuckDB extension on its own simulated store shows the same pattern: <span class="num" data-num="duckdb.s3.q6.scandal_pq_gets">11</span> GETs and <span class="num" data-num="duckdb.s3.q6.scandal_pq_ms">75.4</span> ms for Parquet, <span class="num" data-num="duckdb.s3.q6.scandal_vx_gets">6</span> GETs and <span class="num" data-num="duckdb.s3.q6.scandal_vx_ms">244.6</span> ms for Vortex.</p>
+    <p><strong>What the code and the file establish.</strong> Q6’s eleven kept Parquet row groups are contiguous, and the four wanted columns hold <span class="num" data-num="q6.pq.useful_mib">6.25</span> MiB. Run today’s rule on the real offsets and the DataFusion default makes one read per row group: the 20 KiB gap inside a row group is under 64 KiB, and the 916 KiB gap between row groups is over 256 KiB. That is <span class="num" data-num="q6.pq.rule_reads">11</span> reads, <span class="num" data-num="q6.pq.rule_mib">6.47</span> MiB in total. The object-store preset gives the same eleven: from a 93 KiB seed, bridging 916 KiB would read far more than twice the wanted bytes, so the guard refuses. Only the rule without the guard, a plain 1 MiB distance, merges all 44 column chunks into one read of <span class="num" data-num="q6.pq.unguarded_mib">15.42</span> MiB, which fits under the 16 MiB maximum. The DuckDB run, which uses the guarded object-store preset, records eleven GETs, as the rule predicts.</p>
+    <p><strong>What is open.</strong> The measured single GET matches only the unguarded rule. But the guard and the 256 KiB default are older than the benchmark table, and the table does not record which build produced it. So the one-GET figure is a measurement this chapter cannot yet reproduce from the code. On the Vortex side, which ranges the six GETs cover has not been traced, because the file’s segment map was not inspected. The writer buffers up to 2 MiB per column before flushing, which suggests each column is stored as a few long runs, far apart. That would fit merges that cannot bridge columns and filter-first rounds that each wait for their own GET. 281.3 ms is about five and a half first-byte latencies. Whether the six GETs ran in sequence was not recorded, so this is a hypothesis, not a finding.</p>
+    <p>The lesson does not depend on the answer. Bytes saved and round trips paid trade against each other, and the medium sets the exchange rate. A layout that keeps together the columns one query reads wins where a request costs 5 MiB of transfer. A smaller file wins where a request costs almost nothing. A scheduler that sees the whole scan can choose between them only if the layout gives it the choice. <a href="evidence.html#q6-end">Chapter 8</a> closes the Q6 thread.</p>
+  </section>
+
+  <section class="prose">
+    <h2 id="budget">Memory is bounded at the scheduler, not the operator</h2>
+    <p>Every byte a scan reads passes through the scheduler, so the scheduler is where memory is bounded. There are three bounds: on requests outstanding, on reservations against a budget, and on what one held slice keeps alive.</p>
+
+    <h3 id="in-flight">In-flight limits bound the requests outstanding</h3>
+    <p>The <a class="term" data-term="in-flight-budget" href="glossary.html#g-in-flight-budget">in-flight limit</a> caps the bytes and requests outstanding. A demand read starts only if the bytes in flight plus its seed fit under the limit, or if nothing is in flight, so one oversized read can never deadlock the scan; in-flight bytes can overshoot by at most one merged read. Pioneer reads are exempt. Each adapter sizes its limits to the medium:</p>
+    <div class="tbl-scroll">
+      <table class="tbl stack">
+        <thead><tr><th>Adapter, storage</th><th>Bytes in flight</th><th>Reads in flight</th><th>Per object</th></tr></thead>
         <tbody>
-          <tr><td>object store</td><td>1 MiB</td><td>16 MiB</td><td>scans of S3, GCS and Azure objects</td></tr>
-          <tr><td>NVMe</td><td>128 KiB</td><td>2 MiB</td><td>scans of local files</td></tr>
-          <tr><td>point probe</td><td>32 KiB</td><td>2 MiB</td><td>tests and benchmarks only</td></tr>
-          <tr><td>in memory</td><td>0</td><td>64 KiB</td><td>no live caller</td></tr>
+          <tr><td data-th="Adapter, storage">DataFusion, local</td><td data-th="Bytes in flight">unlimited</td><td data-th="Reads in flight">unlimited</td><td data-th="Per object">128</td></tr>
+          <tr><td data-th="Adapter, storage">DataFusion, object storage, many files</td><td data-th="Bytes in flight">32 MiB × min(files, 32), at least 128 MiB</td><td data-th="Reads in flight">192</td><td data-th="Per object">128</td></tr>
+          <tr><td data-th="Adapter, storage">DataFusion, object storage, one file</td><td data-th="Bytes in flight">64 MiB</td><td data-th="Reads in flight">128</td><td data-th="Per object">128</td></tr>
+          <tr><td data-th="Adapter, storage">scandal-duckdb, local</td><td data-th="Bytes in flight">unlimited</td><td data-th="Reads in flight">unlimited</td><td data-th="Per object">16</td></tr>
+          <tr><td data-th="Adapter, storage">scandal-duckdb, HTTP</td><td data-th="Bytes in flight">64 MiB</td><td data-th="Reads in flight">128</td><td data-th="Per object">64</td></tr>
         </tbody>
       </table>
     </div>
-    <p>Figure 6.1 runs this rule on one illustrative region of a <code>lineitem</code> file with the four Q6 columns wanted. A lease reads one filter column per round, then projects. With the host’s announcement and the object-store preset, the first round’s read for <code>l_shipdate</code> grows left across the three other columns and every later round is served from held bytes: one request. With the NVMe preset, <code>l_extendedprice</code> alone is larger than the 2 MiB maximum and the gap before <code>l_shipdate</code> is wider than 128 KiB, so each filter round issues its own request. Without the announcement, the object-store preset has nothing to absorb in the filter rounds, and the projection’s read re-fetches <code>l_discount</code> beside <code>l_extendedprice</code>, because nobody held its bytes.</p>
-  </section>
+    <p>The code names the many-file bound <code>bdp_bytes</code>. Bytes leave the in-flight count when their read completes, not when they are decoded, so this limit bounds requests, not the resident set.</p>
 
-  <figure class="fig" id="fig-coalesce" data-fig="6.1" data-h="215" data-h-sm="225" data-illustrative>
-    <div class="fig-controls" role="group" aria-label="Coalescing controls">
-      <div class="seg" role="radiogroup" aria-label="Coalescing preset">
-        <button type="button" role="radio" aria-checked="true" data-value="object_store">Object store</button>
-        <button type="button" role="radio" aria-checked="false" data-value="nvme">NVMe</button>
-        <button type="button" role="radio" aria-checked="false" data-value="point_probe">Point probe</button>
-        <button type="button" role="radio" aria-checked="false" data-value="in_memory">In memory</button>
-      </div>
-      <div class="seg" role="radiogroup" aria-label="Host announcement">
-        <button type="button" role="radio" aria-checked="true" data-value="on">Announced</button>
-        <button type="button" role="radio" aria-checked="false" data-value="off">Not announced</button>
-      </div>
-    </div>
-    <div class="fig-stage" role="group" aria-label="Physical reads per lease round over the byte layout of the column chunks"></div>
-    <div class="fig-readout" aria-live="polite"></div>
-    <figcaption><span class="fig-num">Figure 6.1</span>With the host’s announcement and the object-store preset, the first demand read absorbs all four wanted columns and later rounds start no request; any other preset, or no announcement, costs four or five requests. The merge is a port of the scheduler’s rule; chunk sizes are invented and the S3 time assumes 50 ms per round plus 100 MiB/s. Schematic; not a measurement.</figcaption>
-  </figure>
-
-  <aside class="in-code">
-    <header><span class="crate">vortex-scan</span><code class="path">crates/scandal/src/kernel/coalesce.rs</code><code class="sym">CoalesceConfig presets</code><span class="loc">L29–L54 @ a814d0b</span></header>
-    <pre><code>pub const fn in_memory() -> Self { Self::new(0, 64 * 1024) }
-pub const fn point_probe() -> Self { Self::new(32 * 1024, 2 &lt;&lt; 20) }
-pub const fn nvme() -> Self { Self::new(128 * 1024, 2 &lt;&lt; 20) }
-pub const fn object_store() -> Self { Self::new(1 &lt;&lt; 20, 16 &lt;&lt; 20) }
-//                                      distance ^   max_size ^</code></pre>
-  </aside>
-
-  <aside class="in-code">
-    <header><span class="crate">vortex-io</span><code class="path">crates/scandal/src/io/scheduler.rs</code><code class="sym">form_coalesced_range</code><span class="loc">L190 @ a814d0b</span></header>
-    <pre><code>// Grow right across offsets >= seed_offset.
-for &amp;(_, off, len, align) in &amp;plc_slice[seed_pos..] {
-    if off == seed_offset &amp;&amp; len == seed_len { continue; }
-    if off > end.saturating_add(config.distance) { break; }      // gap too wide: stop
-    let cand_end = end.max(off.saturating_add(u64::from(len)));
-    if cand_end.saturating_sub(aligned_start) &lt;= config.max_size {
-        start = aligned_start; end = cand_end; members.push(/* … */);
-    }                                                             // too big: skip, keep going
-}
-// Grow left across offsets &lt; seed_offset, in reverse, with the same two rules.</code></pre>
-  </aside>
-
-  <section class="prose">
-    <p>The scan engine’s request counts on object storage follow from this rule and the announcement. Over the 22 TPC-H queries at scale factor 1 on simulated S3, <span data-label="scandal-df-vx">vortex-scan (Vortex files) on DataFusion</span> issued <span class="num" data-num="tpch.s3.scandal_vx.gets">214</span> data GETs and <span data-label="scandal-df-pq">vortex-scan (Parquet files) on DataFusion</span> issued <span class="num" data-num="tpch.s3.scandal_pq.gets">237</span>, against <span class="num" data-num="tpch.s3.df_parquet.gets">21,380</span> range requests for <span data-label="df-parquet">DataFusion’s built-in Parquet scan</span>, each range counted as a GET by the simulator. Merging reads also reads gap bytes, so request count and bytes trade off: the Parquet path moved <span class="num" data-num="tpch.s3.scandal_pq.mib">1,121.6</span> MiB, more than twice the <span class="num" data-num="tpch.s3.scandal_vx.mib">455.6</span> MiB of the Vortex path, and <span data-label="vortex-datafusion">vortex-datafusion today (pre-scan-engine)</span> moved <span class="num" data-num="tpch.s3.vortex_df.mib">2,276</span> MiB because it prunes less before it reads. Wall time tracks bytes and calls together, which is why fewer requests alone do not predict the speedup.</p>
-
-    <h2 id="budget">Memory is bounded at the scheduler, not the operator</h2>
-    <p>Every byte a scan reads passes through the scheduler, so the scheduler is where the engine bounds memory. Two limits apply on every live scan; a third exists only when the host configures a memory budget.</p>
-
-    <h3 id="in-flight">In-flight bytes and request concurrency bound every scan</h3>
-    <p>The <a class="term" data-term="in-flight-budget" href="glossary.html#g-in-flight-budget">in-flight budget</a> caps the bytes and the number of requests outstanding at once, by default 64 MiB of bytes and 128 requests in flight, and at most 128 requests per object. The DataFusion adapter lifts the byte and request limits to unlimited for local files unless the host sets them; the DuckDB adapter keeps the defaults and allows <code>max(threads, 16)</code> requests per object. The byte check uses the seed: a demand read starts only if the bytes in flight plus the seed’s length fit under the limit, or if nothing is in flight at all, so one oversized read can never deadlock the scan. Once a read starts, the counter grows by the coalesced length. In-flight bytes can therefore exceed the limit by at most one coalesced read, 16 MiB on object storage. A seed that does not fit goes back to its queue and is retried when a completion frees room.</p>
-    <p>Bytes leave the in-flight count when their read completes, not when they are decoded. Completed buffers wait in their lease’s pending batch until the lease resumes, and held announced bytes stay until the scan ends. The in-flight limit therefore bounds the requests outstanding, not the scan’s resident set.</p>
-  </section>
-
-  <figure class="fig" id="fig-budget" data-fig="6.2" data-h="170" data-h-sm="185" data-illustrative>
-    <div class="fig-stage" role="group" aria-label="Reads admitted against a 64 MiB in-flight limit"></div>
-    <div class="fig-readout" aria-live="polite"></div>
-    <figcaption><span class="fig-num">Figure 6.2</span>The gate checks each seed, not the read it grows into, so five 2 MiB seeds that coalesce to 14 MiB each are admitted and in-flight bytes reach 70 MiB against a 64 MiB limit; the sixth seed waits. Seed and read sizes are invented; the rule is the scheduler’s. Schematic; not a measurement.</figcaption>
-  </figure>
-
-  <section class="prose">
-    <h3 id="prefetch-gate">A memory budget holds announced bytes; permits and the prefetch gate are test-only</h3>
-    <p>A host may also give the scan a memory budget. DuckDB does, at 256 MiB; the DataFusion adapter does not by default. With a budget, bytes the scheduler holds for announced ranges must reserve room in it, and when a reservation fails the scheduler does not keep them; a lease that later asks for those bytes reads them again. Demand bytes never reserve. The budget code also has a <a class="term" data-term="prefetch-gate" href="glossary.html#g-prefetch-gate">prefetch gate</a> that refuses speculative reads once the budget is 75% reserved, and pioneer permits that let one read per scan through regardless. Both run only in tests: no live path sends prefetch reads, and no live path takes a permit. Pioneer <em>priority</em> is a separate, live mechanism: every metadata fetch uses it, as described above.</p>
-    <p>The budget is the scan engine’s own counter. It does not draw on DataFusion’s <code>MemoryPool</code> or on DuckDB’s buffer manager, so a host that sets a memory limit must size the scan’s budget separately, and the two do not compose into one bound.</p>
-    <p>With a <span class="num" data-num="memory.sf10.budget_mib">64</span> MiB budget and in-flight bytes set to half of it, a Q6 filter over the Parquet file at scale factor 10 held resident memory at <span class="num" data-num="memory.sf10.rss_mib">135</span> MiB on local NVMe. TPC-H Q1 at scale factor 10 in DataFusion grew resident memory by <span class="num" data-num="memory.sf10.q1_rss_delta_mib">+0.1</span> MiB, against <span class="num" data-num="memory.sf10.q1_rss_delta_vortex_df_mib">+485.7</span> MiB for <span data-label="vortex-datafusion">vortex-datafusion today (pre-scan-engine)</span>.</p>
+    <h3 id="prefetch-gate">A memory budget reserves bytes before they are requested</h3>
+    <p>A host may give the scan a memory budget: scandal-duckdb always does, at 256 MiB; DataFusion does when configured. With a budget, every host read reserves its bytes before it is dispatched. The scheduler reserves the seed, then shrinks the coalescing maximum to the budget’s free space, so a merge can never be what overruns memory. It reserves the merged length, and if that is refused it falls back to the seed alone. Reservations are released when the read completes. Held announced bytes and gap slabs reserve too, and are evicted under pressure. The <a class="term" data-term="prefetch-gate" href="glossary.html#g-prefetch-gate">prefetch gate</a> drops speculative reads once the budget is 75% reserved. It is live on scandal-duckdb over HTTP, which sends prefetch with a budget. DataFusion’s prefetch-all path runs only without a budget, so the gate never applies there. Only tests use the budget’s pioneer permits.</p>
+    <p>A scan’s budget used to be its own counter, separate from the engine’s memory limit. Through a <a class="term" data-term="scan-runtime" href="glossary.html#g-scan-runtime">scan runtime</a>, DataFusion can now compose the two, if the host opts in. Every reservation becomes a <code>try_grow</code> on a DataFusion <code>MemoryPool</code> reservation, so in-flight reads, held bytes, slabs and caches all count against the query’s memory limit, and pool pressure evicts the runtime’s caches. DuckDB has no such composition; its budget is fixed.</p>
+    <p>With a <span class="num" data-num="memory.sf10.budget_mib">64</span> MiB budget, a Q6 filter over the Parquet file at scale factor 10 held resident memory at <span class="num" data-num="memory.sf10.rss_mib">135</span> MiB on local NVMe, and TPC-H Q1 at scale factor 10 in DataFusion grew resident memory by <span class="num" data-num="memory.sf10.q1_rss_delta_mib">+0.1</span> MiB.</p>
 
     <h3 id="detach">A small slice must not pin a large buffer</h3>
-    <p>A coalesced read returns one buffer, and every absorbed range is a slice of it. A 4 KiB slice of a 16 MiB buffer keeps all 16 MiB alive for as long as the slice lives. When the scheduler holds a slice for a scope and the slice is less than a quarter of its parent buffer, it <a class="term" data-term="detach" href="glossary.html#g-detach">detaches</a> the slice: it copies those bytes into their own allocation and drops its reference to the parent. Slices delivered straight to a waiting lease are not copied; the lease consumes them before the next round, so the parent is freed soon anyway.</p>
-
-    <h2 id="cache">Metadata is pinned; data competes</h2>
-    <p>Sequential scans keep no shared byte cache; held announced bytes are their only reuse across rounds. The engine has one byte cache, an <a class="term" data-term="s3-fifo" href="glossary.html#g-s3-fifo">S3-FIFO</a> cache with a small queue for new entries, a main queue for entries used twice, and a ghost list that readmits recently evicted keys straight to main. Its <a class="term" data-term="pinned-tier" href="glossary.html#g-pinned-tier">pinned tier</a> reserves room for metadata (footers, zone maps, Bloom filters, dictionary values) that data segments cannot evict. Only the random-lookup probe uses this cache today, where repeated lookups revisit the same few segments; <a href="patterns.html">chapter 7</a> describes it.</p>
-
-    <h2 id="pump">The host’s pump runs the reads, on the shared runtime or its own thread</h2>
-    <p>The pump is the loop that takes ready reads from the scheduler, gives them to the host driver, and returns completions. The DataFusion adapter runs one pump per scan in one of two modes. In the default, <code>SharedRuntime</code>, the pump is one more task on the Tokio pool that also runs joins, aggregates and shuffles. When that pool is saturated, a finished read waits for a free worker thread before its completion is processed, and every lease blocked on it waits too. In the dedicated mode, the pump runs its own single-threaded runtime on its own OS thread and handles completions while the pool is busy. The DuckDB adapter has no pump: each pipeline thread that finds all its workers blocked drives the host driver itself and parks, so a thread is blocked for every I/O round of its lease.</p>
-    <p>On local NVMe, where reads finish in microseconds and the pump is often the one waiting, the dedicated thread was <span class="num" data-num="pump.dedicated_ratio">1.08–1.23×</span> faster on CPU-saturated DataFusion queries and <span class="num" data-num="pump.oversub_ratio">1.34–3.20×</span> faster with external CPU oversubscription. Both measurements are on local NVMe. On object storage the same DataFusion queries ran in <span class="num" data-num="pump.s3_waves">1–18</span> waves of requests, and each wave’s first-byte latency dwarfs any scheduling delay.</p>
-  </section>
-
-  <figure class="fig" id="fig-pump" data-fig="6.3" data-h="240" data-h-sm="400">
-    <div class="fig-stage" role="group" aria-label="Shared runtime and dedicated pump thread, with measured speedups"></div>
-    <div class="fig-readout" aria-live="polite"></div>
-    <figcaption><span class="fig-num">Figure 6.3</span>On the shared runtime, I/O completions queue behind operator work on the same threads; a dedicated pump thread handles them at once, which measured <span class="num" data-num="pump.dedicated_ratio">1.08–1.23×</span> faster on saturated queries and <span class="num" data-num="pump.oversub_ratio">1.34–3.20×</span> under oversubscription on local NVMe. The left panels are structural; the ranges are measured.</figcaption>
-  </figure>
-
-  <section class="internals" data-for="datafusion" id="int-objectstore">
-    <h3>The object_store driver and where Tokio starves</h3>
-    <p>For object storage the host driver is <code>ObjectStoreDriver</code>, a thin layer over the <code>object_store</code> crate the adapter already uses for listing. Each physical read becomes one <code>get_opts</code> call with a bounded range, or a suffix range for a footer. Retries, timeouts and connection reuse are the <code>object_store</code> client’s; the scan core has no retry code. <code>SharedIoPump</code> is shared by every partition stream of one execution, and <code>IoPumpMode::SharedRuntime</code>, the default, spawns its loop with <code>tokio::spawn</code> on the caller’s runtime. Starvation shows up there as wake lag: the pump’s metrics record the time from a worker waking the pump to the pump dispatching its reads. <code>IoPumpMode::DedicatedThread</code> starts a <code>current_thread</code> runtime on a named OS thread and moves the same loop onto it. Local files use a driver that issues positional reads into the spare capacity of a preallocated buffer, so no zeroing pass precedes the read.</p>
+    <p>A merged read returns one buffer, and every member is a slice of it. A 4 KiB slice of a 16 MiB buffer keeps all 16 MiB alive. So when the scheduler retains members of a read for a scope, it compares their total with the buffer: if the retained bytes are less than a quarter of it, it <a class="term" data-term="detach" href="glossary.html#g-detach">detaches</a> them into their own allocation and drops the parent. A dense read whose members are mostly retained stays zero-copy.</p>
   </section>
 
   <section class="internals" data-for="rust" id="int-scheduler">
     <h3>register, flush, take_reads, complete</h3>
-    <p>Workers talk to the scheduler through an <code>IoSession</code> that buffers registrations and swaps its buffer out on <code>flush</code>, so one lease round is one lock acquisition. Each wanted range has a <code>DemandEntry</code> in one of three states: <code>Wanted</code>, <code>InFlight</code> or <code>Held</code>. <code>take_reads</code> pops seeds from per-object priority rings (pioneer, then demand, then prefetch, FIFO within a ring), applies the byte gate, runs <code>form_coalesced_range</code>, and marks every member in flight. <code>complete</code> slices the buffer per member, wakes subscribers and moves retained members to <code>Held</code>, detaching small slices. A <code>ReadBatch</code> stores all of a round’s ranges in one allocation, which cut <span class="num" data-num="micro.readbatch_allocs_before">1,677</span> allocations to <span class="num" data-num="micro.readbatch_allocs_after">9</span> and <span class="num" data-num="micro.readbatch_before_ms">2.21</span> ms to <span class="num" data-num="micro.readbatch_after_us">302</span> µs in its microbenchmark; the scheduler’s hot path went from <span class="num" data-num="micro.scheduler_before_us">6.89</span> µs to <span class="num" data-num="micro.scheduler_after_ns">526</span> ns. The separate <code>kernel::Coalescer</code>, which merges <span class="num" data-num="micro.coalesce_ns">251</span> ns per 5,000 candidates, is a benchmark kernel; the live path coalesces inside the scheduler as shown above.</p>
+    <p>Workers talk to the scheduler through an <code>IoSession</code> that buffers registrations and swaps its buffer out on <code>flush</code>, so one lease round is one lock acquisition. Each wanted range has a <code>DemandEntry</code> in one of three states: <code>Wanted</code>, <code>InFlight</code> or <code>Held</code>. At flush, a <code>Prefetch</code> is dropped when the budget refuses it, and a <code>Fetch</code> that lies inside a gap slab completes at once from the slab. <code>take_reads</code> pops seeds from per-object priority rings (pioneer, then demand, then prefetch), applies the byte gate, reserves the seed against a host-reserving budget, clamps <code>max_size</code> to the free budget, runs <code>plan_coalesced_range</code>, reserves the merged span or falls back to the seed, and marks every member in flight. <code>complete</code> releases the reservation, slices the buffer per member, wakes subscribers, moves retained members to <code>Held</code> under the detach rule, and keeps the buffer as a slab when it bridged gaps. Wanted lists are kept per memory placement, so a read never merges ranges bound for host and device memory. A <code>ReadBatch</code> stores a round’s ranges in one allocation, which cut <span class="num" data-num="micro.readbatch_allocs_before">1,677</span> allocations to <span class="num" data-num="micro.readbatch_allocs_after">9</span> in its microbenchmark; the scheduler’s hot path went from <span class="num" data-num="micro.scheduler_before_us">6.89</span> µs to <span class="num" data-num="micro.scheduler_after_ns">526</span> ns.</p>
+  </section>
+
+  <section class="prose">
+    <h2 id="cache">One runtime, one cache, many queries</h2>
+    <p>Everything so far lives for one scan, so two queries over the same file each pay for its bytes. A scan runtime moves the scheduler, budget and pump up a level, so that concurrent queries share them. It is opt-in: the host creates one runtime and passes it to every scan. Registration deduplicates by object identity, so two queries on the same file share demand entries, flights and merges: a range one query is already reading is not requested again by the other. A router sends each object to its driver, local, object store or memory, so one pump serves every table.</p>
+    <p>A runtime can also carry a <a class="term" data-term="block-cache" href="glossary.html#g-block-cache">block cache</a>, an <a class="term" data-term="s3-fifo" href="glossary.html#g-s3-fifo">S3-FIFO</a> cache of 256 KiB blocks. On a miss, the physical read is widened to block boundaries over the missing blocks. A file’s tail block, or a whole file no larger than a block, goes to the <a class="term" data-term="pinned-tier" href="glossary.html#g-pinned-tier">pinned tier</a>, so footers survive a scan that floods the data tier. Seven concurrent TPC-H queries through one runtime with a <span class="num" data-num="runtime.cache_mib">72</span> MiB cache took <span class="num" data-num="runtime.7q.pq_cold_ms">1,440.4</span> ms cold on the Parquet files, against <span class="num" data-num="runtime.7q.native_ms">8,097.5</span> ms for DataFusion’s built-in scan, and <span class="num" data-num="runtime.7q.pq_warm_ms">383.7</span> ms warm with <span class="num" data-num="runtime.7q.pq_warm_hit_pct">84.8%</span> of blocks hit. Warm on the Vortex files it took <span class="num" data-num="runtime.7q.vx_warm_ms">88.4</span> ms and <span class="num" data-num="runtime.7q.vx_warm_gets">0</span> GETs, which is consistent with their smaller files fitting in the cache entirely; the benchmark does not report that directly. That benchmark also installs the optional optimizer rules, so its numbers are not the scan alone. Without a runtime, which is the default in every adapter, scans keep no byte cache across queries.</p>
+
+    <h3 id="footer">Metadata is read first, once, and from the tail</h3>
+    <p>Metadata reads get pioneer priority, so a footer never queues behind data. DataFusion reads each file’s footer and zone statistics once, when the table is registered, and caches them. It also learns every object’s size then, so a Vortex footer is a positional read of about the last <span class="num" data-num="vortex.footer_tail_kib">64</span> KiB rather than a suffix request. A scan therefore issues no metadata read, which is why no count in this explainer includes one.</p>
+
+    <h2 id="pump">Who runs the reads: a pump per adapter</h2>
+    <p>The pump takes formed reads from the scheduler, gives them to the host driver, and returns completions. Where it runs decides what an I/O wait costs the host.</p>
+    <div class="tbl-scroll">
+      <table class="tbl stack" id="io-pumps">
+        <thead><tr><th>Adapter, storage</th><th>Pump</th><th>What a blocked worker costs</th></tr></thead>
+        <tbody>
+          <tr><td data-th="Adapter, storage">DataFusion, default</td><td data-th="Pump">one task on the Tokio pool; for local reads, the polling thread performs them inline</td><td data-th="What a blocked worker costs">nothing: the partition stream returns pending and the thread runs other operators</td></tr>
+          <tr><td data-th="Adapter, storage">DataFusion, dedicated</td><td data-th="Pump">opt-in: its own OS threads, four for local reads, one otherwise</td><td data-th="What a blocked worker costs">nothing; completions are handled even while the pool is saturated</td></tr>
+          <tr><td data-th="Adapter, storage">scandal-duckdb, local</td><td data-th="Pump">none: the pipeline thread drives <code>pread</code> itself</td><td data-th="What a blocked worker costs">the pipeline thread, parked until its reads finish</td></tr>
+          <tr><td data-th="Adapter, storage">scandal-duckdb, HTTP</td><td data-th="Pump">one dedicated pump thread for all pipeline threads</td><td data-th="What a blocked worker costs">the pipeline thread, waiting on a latch, but reads from all threads merge in one pump</td></tr>
+          <tr><td data-th="Adapter, storage">vortex-duckdb V3</td><td data-th="Pump">opt-in: DuckDB’s own async read tasks</td><td data-th="What a blocked worker costs">nothing: the DuckDB task is parked without holding a thread</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>The shared-runtime default has one cost. When the Tokio pool is saturated with joins and aggregates, a finished read waits for a free thread before its completion is processed, and every lease blocked on it waits too. On local NVMe, where reads finish in microseconds, the dedicated pump measured <span class="num" data-num="pump.dedicated_ratio">1.08–1.23×</span> faster on CPU-saturated DataFusion queries and <span class="num" data-num="pump.oversub_ratio">1.34–3.20×</span> faster under external CPU oversubscription. If a pump stops mid-scan, every read it had taken is completed with an error, so no lease waits forever and no in-flight count leaks.</p>
+  </section>
+
+  <figure class="fig" id="fig-pump" data-fig="6.2" data-h="240" data-h-sm="400">
+    <div class="fig-stage" role="group" aria-label="Shared runtime and dedicated pump thread, with measured speedups"></div>
+    <div class="fig-readout" aria-live="polite"></div>
+    <figcaption><span class="fig-num">Figure 6.2</span>On the shared runtime, I/O completions queue behind operator work on the same threads; a dedicated pump handles them at once, which measured <span class="num" data-num="pump.dedicated_ratio">1.08–1.23×</span> faster on saturated queries and <span class="num" data-num="pump.oversub_ratio">1.34–3.20×</span> under oversubscription on local NVMe. The left panels are structural; the ranges are measured.</figcaption>
+  </figure>
+
+  <section class="internals" data-for="datafusion" id="int-objectstore">
+    <h3>How the simulated store charges a request</h3>
+    <p>Most S3 numbers in this explainer come from <code>ThrottledObjectStore</code> in the benchmark crate, and what it counts decides what a GET means. Three do not: the 64-column coalescing result below uses <code>SimObjectStore</code> on a virtual clock, the fault test uses an HTTP range server and its client, and the DuckDB tables use their own HTTP simulator. It overrides only <code>get_opts</code>: each call adds one GET and its range length to the byte count, then sleeps the first-byte latency plus a token-bucket wait. It does not override <code>get_ranges</code>, so a caller that asks for many ranges at once gets <code>object_store</code>’s own merge, which joins ranges at most 1 MiB apart with no size cap and fetches merged ranges in parallel; each merged range is one counted GET. DataFusion’s Parquet reader calls <code>get_ranges</code> once per row group or page set, so a baseline GET is one 1 MiB-merged span <em>within one call</em>, and merging never crosses calls. ScanDAL’s object-store driver calls <code>get_opts</code> once per physical read, so a ScanDAL GET is exactly one read formed by the rule above, not by the 1 MiB rule. Gap bytes count toward bytes and bandwidth on both sides.</p>
+    <p>One untimed warmup runs with throttling off and fills both engines’ metadata caches. Each timed iteration builds a fresh store whose token bucket starts full, holding one second of bandwidth, which is also its cap. Before timing, concurrent GETs drain all but a bandwidth-delay product of it, <span class="num" data-num="method.bdp_mib">5</span> MiB, and the counters are reset. The drain GETs sleep through their <span class="num" data-num="method.ttfb_ms">50</span> ms first-byte wait while the bucket refills, so a timed run starts with somewhat more than a bandwidth-delay product, up to about twice it. Concurrent GETs overlap their first-byte waits, with no cap on concurrency. Reported counts are from the last timed iteration. The DuckDB tables use a different simulator: an HTTP range server in the example program, with a bucket capped at 5 MiB, against which DuckDB’s <code>httpfs</code> does its own merging. <a href="index.html#numbers">How to read the numbers</a> and <a href="evidence.html#method">chapter 8</a> state the conditions that hold for every number.</p>
   </section>
 
   <section class="prose">
     <h2 id="faults">Fewer requests is also fewer failures</h2>
-    <p>Each request is a chance for a reset, a throttle or a timeout, so a scan that makes a hundredth of the requests meets about a hundredth of the failures. In a fault test with a TCP reset injected on every seventh HTTP request, four reader queries needed <span class="num" data-num="fault.retries_ratio">10.7–16×</span> fewer retries in total than parquet-rs, and the scan recovered from <span class="num" data-num="fault.recovered">82 of 82</span> mid-stream resets with no hangs. The recovery itself is the <code>object_store</code> client’s retry loop; the scan engine’s contribution is fewer requests to retry.</p>
-    <p>A simulated object store with 50 ms to the first byte isolates the merge itself. A scan of 64 equally spaced column ranges through the live scheduler issued <span class="num" data-num="coalesce.sim_64cols.gets_before">64</span> GETs without a coalescing preset and <span class="num" data-num="coalesce.sim_64cols.gets_after">1</span> with the object-store preset, and finished <span class="num" data-num="coalesce.sim_64cols.speedup">55.8×</span> faster.</p>
+    <p>Each request is a chance for a reset, a throttle or a timeout, so a scan that makes a tenth of the requests meets about a tenth of the failures. In a fault test with a TCP reset injected on every seventh HTTP request, four reader queries needed <span class="num" data-num="fault.retries_ratio">10.7–16×</span> fewer retries in total than parquet-rs, and the scan recovered from <span class="num" data-num="fault.recovered">82 of 82</span> mid-stream resets with no hangs. The retry loop is the benchmark’s HTTP client’s, <code>HttpRangeObjectStore::execute_with_retry</code>, which both readers go through; the scheduler’s contribution is fewer requests to retry. The merge alone, isolated on a simulated store: 64 equally spaced column ranges took <span class="num" data-num="coalesce.sim_64cols.gets_before">64</span> GETs without coalescing and <span class="num" data-num="coalesce.sim_64cols.gets_after">1</span> with it, <span class="num" data-num="coalesce.sim_64cols.speedup">55.8×</span> faster.</p>
+
+    <h2 id="who-saves">Where the requests go</h2>
+    <p>Each mechanism in chapters 4 to 6 saves something different. A scan’s request count is what survives all of them.</p>
+    <div class="tbl-scroll">
+      <table class="tbl stack" id="io-who">
+        <thead><tr><th>Mechanism</th><th>Saves</th><th>Chapter</th></tr></thead>
+        <tbody>
+          <tr><td data-th="Mechanism">Prune zones out</td><td data-th="Saves">bytes and requests for data the filter excludes</td><td data-th="Chapter"><a href="plan.html#falsify">4</a></td></tr>
+          <tr><td data-th="Mechanism">Prove zones in</td><td data-th="Saves">decoding filter columns for rows the statistics settle</td><td data-th="Chapter"><a href="plan.html#satisfy">4</a></td></tr>
+          <tr><td data-th="Mechanism">Filter first</td><td data-th="Saves">bytes and decoding of projected columns for rows that fail</td><td data-th="Chapter"><a href="execution.html#late">5</a></td></tr>
+          <tr><td data-th="Mechanism">Dictionary first</td><td data-th="Saves">code reads when no value matches; per-row predicate work</td><td data-th="Chapter"><a href="execution.html#dict-pushdown">5</a></td></tr>
+          <tr><td data-th="Mechanism">Run-ahead window</td><td data-th="Saves">first-byte waits, by overlapping rounds of different leases</td><td data-th="Chapter"><a href="execution.html#worker">5</a></td></tr>
+          <tr><td data-th="Mechanism">Announce and hold</td><td data-th="Saves">a request per later round of a lease</td><td data-th="Chapter"><a href="#intents">6</a></td></tr>
+          <tr><td data-th="Mechanism">Coalesce, with the guard</td><td data-th="Saves">a request per nearby range, at bounded extra bytes</td><td data-th="Chapter"><a href="#coalesce">6</a></td></tr>
+          <tr><td data-th="Mechanism">Gap slabs</td><td data-th="Saves">a request for bytes a previous read already carried</td><td data-th="Chapter"><a href="#gap-slabs">6</a></td></tr>
+        </tbody>
+      </table>
+    </div>
 
     <h2 id="devices">Reads carry a memory placement, but no scan asks for device memory yet</h2>
-    <p>Every wanted range also carries a <a class="term" data-term="memory-placement" href="glossary.html#g-memory-placement">memory placement</a>, host memory or a numbered device, and the scheduler keeps one wanted list per object, sorted by placement and then offset, and coalescing grows a read only within its seed’s placement, so a read never merges ranges bound for different memories. A driver that can read straight into GPU memory would receive device-placed reads as their own requests. This is plumbing only: the types, the per-placement lists and adapters for the Vortex I/O traits exist, but no lowerer or host requests device placement, so every live read is host-placed.</p>
+    <p>Every wanted range carries a <a class="term" data-term="memory-placement" href="glossary.html#g-memory-placement">memory placement</a>, host memory or a numbered device, and a read never merges ranges bound for different memories. The budget keeps per-device pools, reserves device reads before dispatch, and clamps merges to free device memory, so a driver that reads straight into GPU memory would slot in. No lowerer or host requests device placement yet, so every live read is host-placed.</p>
   </section>
 
-  <aside class="thread side">
-    <p class="eyebrow">Side example · Q9 on object storage</p>
-    <div class="thread-body">
-      <p>Q9 joins six tables and reads parts of <code>lineitem</code>, <code>partsupp</code>, <code>orders</code>, <code>part</code>, <code>supplier</code> and <code>nation</code>. DataFusion’s built-in Parquet scan fetched it in <span class="num" data-num="q9.s3.gets_baseline">4,103</span> range requests, each counted as a GET by the simulator. With the plan announced up front and the object-store preset, the scan engine fetched it in <span class="num" data-num="q9.s3.gets_scandal">12</span> GETs and ran <span class="num" data-num="q9.s3.speedup">3.32×</span> faster, in the 12-query run on simulated S3 with footers cached for every engine. Baseline bytes were not recorded, so how much of the speedup is fewer bytes is not known.</p>
-    </div>
-  </aside>
-
-  <aside class="note prior"><p class="eyebrow">Prior art</p><p>Coalescing nearby ranges is old: Arrow C++’s <code>ReadRangeCache</code> merges a Parquet reader’s column-chunk ranges within a hole-size limit before prefetching them. The difference here is scope: one scheduler sees every worker’s ranges, including announced ranges no worker has asked for yet. S3-FIFO is from Yang et al. (SOSP 2023).</p></aside>
+  <aside class="note prior"><p class="eyebrow">Prior art</p><p>Coalescing nearby ranges is old: Arrow C++’s <code>ReadRangeCache</code> merges a Parquet reader’s column-chunk ranges within a hole-size limit, and <code>object_store</code> merges a call’s ranges within 1 MiB. The difference here is scope, one scheduler over every worker’s and every announced range of a scan, plus the amplification guard. Sizing outstanding bytes to the bandwidth-delay product is TCP’s window (Jacobson, 1988). S3-FIFO is from Yang et al. (SOSP 2023).</p></aside>
 
   <section class="limits">
     <h2 id="limits">What is not built</h2>
     <ul>
-      <li>The scheduler and budget code is destined for vortex-io; today it lives beside the scan core.</li>
-      <li>No live path sends <code>Prefetch</code>. The 75% prefetch gate and the pioneer permits that would chain reads level by level run only in tests; pioneer priority for metadata fetches is live.</li>
-      <li>Host demand bytes are never reserved against a memory budget, and without a budget nothing bounds held announced bytes; in-flight limits bound only outstanding requests. The budget does not compose with DataFusion’s <code>MemoryPool</code> or DuckDB’s buffer manager.</li>
-      <li>The DuckDB adapter blocks a pipeline thread per I/O round, and the DataFusion pump shares the Tokio runtime with operators unless the dedicated mode is chosen.</li>
-      <li>Dropping a scope cancels only reads not yet dispatched; a request already sent runs to completion.</li>
-      <li>The S3-FIFO cache serves only the random-lookup probe; sequential scans re-read across leases what was not announced.</li>
-      <li>Device placement is plumbing: no lowerer or host emits a device-placed read.</li>
-      <li>The dedicated pump thread is opt-in and was measured only on local NVMe.</li>
+      <li>The measured single GET for Q6 on the Parquet file is not reproduced by the current coalescing rule, and the Vortex file’s six GETs are not traced (<a href="#q6">above</a>).</li>
+      <li>No adapter builds a scan runtime by default: budget composition with DataFusion’s <code>MemoryPool</code>, cross-query sharing and the block cache need a host that passes one. DuckDB has no composition.</li>
+      <li>scandal-duckdb blocks a pipeline thread per I/O round, locally and over HTTP.</li>
+      <li>Dropping a scope cancels only reads not yet dispatched; a request already sent runs to completion unless its pump stops.</li>
+      <li>The dedicated pump is opt-in and was measured only on local NVMe.</li>
     </ul>
   </section>
 </main>

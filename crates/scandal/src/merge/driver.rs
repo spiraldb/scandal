@@ -7,6 +7,8 @@
 //!   and in Stage 2 (`FetchingPayloads`) fetches & decodes payload leaf chunks **strictly for
 //!   winning rows** (skipping payload I/O completely on runs/chunks whose keys were 100% superseded!).
 
+#![allow(clippy::type_complexity)]
+
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
@@ -34,7 +36,7 @@ use super::state::{CombineMode, MergeProgress, MergeState, MergeStats};
 
 #[derive(Debug)]
 struct PendingKeyWave {
-    window_ranges: Vec<Option<Range<u64>>>,
+    window_rows: Vec<RowSet>,
     batch: ReadBatch,
     targets: Vec<ReadTarget>,
 }
@@ -264,10 +266,12 @@ impl<K: MergeKey> Merge<K> {
             .into_iter()
             .map(|(plan, opt_spans)| {
                 let zones = MergePlanIo::build_run_zones(&plan, opt_spans);
+                let preloaded_deleted = MergePlanIo::extract_preloaded_deletes(&plan);
                 RunState {
                     plan,
                     zones,
                     zone_cursor: 0,
+                    preloaded_deleted,
                 }
             })
             .collect();
@@ -449,15 +453,25 @@ impl<K: MergeKey> Merge<K> {
             ZoneClusterPlanner::pop_connected_overlap_cluster(&mut self.runs, self.order);
         let key_mask = ColMask::from_indices(vec![self.key_col]);
         let mut reqs = Vec::new();
+        let mut window_rows = Vec::with_capacity(window_ranges.len());
         for (s, opt_range) in window_ranges.iter().enumerate() {
             if let Some(r) = opt_range {
-                MergePlanIo::collect_plan_reads(
-                    &self.runs[s].plan,
-                    &RowSet::from_range(r.clone()),
-                    &key_mask,
-                    false,
-                    &mut reqs,
-                )?;
+                let mut rows = RowSet::from_range(r.clone());
+                if !self.runs[s].preloaded_deleted.is_empty() {
+                    rows = rows.difference(&self.runs[s].preloaded_deleted);
+                }
+                if !rows.is_empty() {
+                    MergePlanIo::collect_plan_reads(
+                        &self.runs[s].plan,
+                        &rows,
+                        &key_mask,
+                        false,
+                        &mut reqs,
+                    )?;
+                }
+                window_rows.push(rows);
+            } else {
+                window_rows.push(RowSet::empty());
             }
         }
         self.stats.key_io_requests += reqs.len();
@@ -465,7 +479,7 @@ impl<K: MergeKey> Merge<K> {
         let mut builder = ReadBatchBuilder::with_capacity(reqs.len());
         let mut targets = Vec::with_capacity(reqs.len());
         for req in reqs {
-            builder.add_fetch(req.target.clone());
+            builder.add_fetch(req.target);
             targets.push(req.target);
         }
         let batch = self.io_session.submit_batch(builder, Priority::Demand);
@@ -473,7 +487,7 @@ impl<K: MergeKey> Merge<K> {
             .flush(&mut self.io_session, Some(&self.io_scope));
         self.state = MergeState::FetchingKeys;
         self.wave = MergeWave::Keys(PendingKeyWave {
-            window_ranges,
+            window_rows,
             batch,
             targets,
         });
@@ -501,13 +515,13 @@ impl<K: MergeKey> Merge<K> {
         let mut raw_key_chunks: Vec<Vec<ArrayRef>> = (0..k).map(|_| Vec::new()).collect();
         let mut extracted_keys: Vec<Option<ExtractedKeys<K>>> = (0..k).map(|_| None).collect();
 
-        for (s, opt_r) in kw.window_ranges.iter().enumerate() {
-            if let Some(r) = opt_r {
+        for (s, rows) in kw.window_rows.iter().enumerate() {
+            if !rows.is_empty() {
                 let run_plan = Arc::clone(&self.runs[s].plan);
                 let mut col_slots = vec![Vec::new()];
                 MergePlanIo::decode_projected_col_chunks(
                     &run_plan,
-                    &RowSet::from_range(r.clone()),
+                    rows,
                     &key_fids,
                     &key_mask,
                     &key_bufs,
@@ -546,32 +560,50 @@ impl<K: MergeKey> Merge<K> {
                 outcome.winning_local_indices,
             )
         } else {
-            self.merge_nullable_streams(&mut extracted_keys, &kw.window_ranges)
+            self.merge_nullable_streams(&mut extracted_keys, &kw.window_rows)
         };
 
         let mut abs_winning_rows: Vec<RowSet> = vec![RowSet::empty(); k];
         let mut winning_key_chunks: Vec<Vec<ArrayRef>> = (0..k).map(|_| Vec::new()).collect();
 
         for s in 0..k {
-            let Some(ref win_range) = kw.window_ranges[s] else {
+            let win_rows = &kw.window_rows[s];
+            if win_rows.is_empty() {
                 continue;
-            };
+            }
             let surv_count = winning_counts[s];
             if surv_count == 0 {
                 self.stats.skipped_payload_runs += 1;
                 continue;
             }
-            let win_len = win_range.end.saturating_sub(win_range.start);
+            let win_len = win_rows.len();
             if u64::try_from(surv_count).unwrap_or(0) == win_len {
-                // Fast O(1) path: 100% of rows in stream `s` survived!
+                // Fast O(1) path: 100% of surviving rows in stream `s` won!
                 winning_key_chunks[s] = std::mem::take(&mut raw_key_chunks[s]);
-                abs_winning_rows[s] = RowSet::from_range(win_range.clone());
+                abs_winning_rows[s] = win_rows.clone();
             } else {
                 let local_indices = std::mem::take(&mut winning_local_indices[s]);
-                let abs_indices: Vec<u64> = local_indices
-                    .iter()
-                    .map(|&idx| win_range.start.saturating_add(idx))
-                    .collect();
+                let abs_indices = match win_rows {
+                    RowSet::Range(r) => local_indices
+                        .iter()
+                        .map(|&idx| r.start.saturating_add(idx))
+                        .collect(),
+                    _ => {
+                        let surv_ords: Vec<u64> = win_rows
+                            .to_runs_vec()
+                            .into_iter()
+                            .flatten()
+                            .collect();
+                        local_indices
+                            .iter()
+                            .filter_map(|&idx| {
+                                usize::try_from(idx)
+                                    .ok()
+                                    .and_then(|i| surv_ords.get(i).copied())
+                            })
+                            .collect()
+                    }
+                };
                 let local_rs = RowSet::from_sorted_unique_indices(local_indices);
                 let mut filtered_chunks = Vec::new();
                 let mut c_off = 0u64;
@@ -611,7 +643,7 @@ impl<K: MergeKey> Merge<K> {
         let mut builder = ReadBatchBuilder::with_capacity(payload_reqs.len());
         let mut targets = Vec::with_capacity(payload_reqs.len());
         for req in payload_reqs {
-            builder.add_fetch(req.target.clone());
+            builder.add_fetch(req.target);
             targets.push(req.target);
         }
         let batch = self.io_session.submit_batch(builder, Priority::Demand);
@@ -632,7 +664,7 @@ impl<K: MergeKey> Merge<K> {
     fn merge_nullable_streams(
         &mut self,
         extracted_keys: &mut [Option<ExtractedKeys<K>>],
-        window_ranges: &[Option<Range<u64>>],
+        window_rows: &[RowSet],
     ) -> (MergeRecipePlan, Vec<usize>, Vec<Vec<u64>>) {
         let k = extracted_keys.len();
         let order = self.order;
@@ -641,17 +673,16 @@ impl<K: MergeKey> Merge<K> {
         let mut winning_counts: Vec<usize> = vec![0; k];
         let mut winning_local_indices: Vec<Vec<u64>> = vec![Vec::new(); k];
         if !is_keep_all {
-            for (s, opt_r) in window_ranges.iter().enumerate() {
-                if let Some(r) = opt_r {
-                    winning_local_indices[s]
-                        .reserve(usize::try_from(r.end.saturating_sub(r.start)).unwrap_or(0));
+            for (s, rows) in window_rows.iter().enumerate() {
+                let len = usize::try_from(rows.len()).unwrap_or(0);
+                if len > 0 {
+                    winning_local_indices[s].reserve(len);
                 }
             }
         }
-        let total_in_rows: usize = window_ranges
+        let total_in_rows: usize = window_rows
             .iter()
-            .flatten()
-            .map(|r| usize::try_from(r.end.saturating_sub(r.start)).unwrap_or(0))
+            .map(|r| usize::try_from(r.len()).unwrap_or(0))
             .sum();
         let mut plan = MergeRecipePlan::with_capacity(total_in_rows / 4 + 16);
 

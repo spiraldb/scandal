@@ -1,197 +1,509 @@
+//! 5-Way DuckDB v2.0.0 Storage & Engine Head-to-Head Benchmark (`6M`-row `tpch_sf1`, NVMe, 16 threads):
+//! 1. `duckdb-db`: Native DuckDB scanning its own `.duckdb` table (`SELECT ... FROM lineitem`)
+//! 2. `duckdb-pq`: Native DuckDB `read_parquet('.../lineitem.parquet')`
+//! 3. `scandal-db`: DuckDB scanning `.duckdb` via `scandal_duckdb('.../tpch_sf1.duckdb', 'lineitem')`
+//! 4. `scandal-pq`: DuckDB scanning `.parquet` via `scandal_parquet('.../lineitem.parquet')`
+//! 5. `scandal-vx`: DuckDB scanning `.vortex` via `scandal_vortex('.../lineitem.vortex')`
+
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
+use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
 use std::time::Instant;
 
-use duckdb::Connection;
-use scandal_duckdb::register_scandal_functions;
+use scandal::compile::{Blueprint, EvidenceEvaluator};
+use scandal::host::{HostIoDriver, LocalFileDriver};
+use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
+use scandal::kernel::CoalesceConfig;
+use scandal::plan::{
+    ColMask, CompareOperator, FieldId, FloatOrder, IoCx, ScalarCompareMode, bound,
+};
+use scandal::scan::{OrderMode, Progress, Scan};
+use scandal_duckdb::{ConnectionRef, Database, ExtractedValue, register_scandal_functions};
+use scandal_duckdb_format::DuckDbDatabase;
+use vortex_array::ExecutionCtx;
+use vortex_array::arrays::struct_::StructArrayExt;
+use vortex_array::arrays::{PrimitiveArray, StructArray};
+use vortex_array::scalar::Scalar;
+use vortex_error::{VortexResult, vortex_bail, vortex_err};
+use vortex_session::VortexSession;
 
-fn bench_query<F: FnMut() -> i64>(iters: usize, mut f: F) -> (f64, i64) {
-    let mut best_ms = f64::MAX;
-    let mut val = 0;
-    for _ in 0..iters {
-        let t0 = Instant::now();
-        val = f();
-        let ms = t0.elapsed().as_secs_f64() * 1000.0;
-        if ms < best_ms {
-            best_ms = ms;
-        }
-    }
-    (best_ms, val)
+struct QuerySpec {
+    name: &'static str,
+    sql_duckdb_db: String,
+    sql_duckdb_pq: String,
+    sql_scandal_db: String,
+    sql_scandal_pq: String,
+    sql_scandal_vx: String,
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn query_i64(conn: &ConnectionRef, sql: &str) -> VortexResult<i64> {
+    let result = conn.query(sql)?;
+    for chunk in result {
+        let len = chunk.len();
+        if len > 0 {
+            let val = chunk
+                .get_vector(0)
+                .get_value(0, len)
+                .ok_or_else(|| vortex_err!("missing scalar result for: {sql}"))?
+                .extract();
+            return match val {
+                ExtractedValue::BigInt(v) => Ok(v),
+                ExtractedValue::Integer(v) => Ok(i64::from(v)),
+                ExtractedValue::HugeInt(v) => {
+                    i64::try_from(v).map_err(|_| vortex_err!("hugeint {v} overflows i64"))
+                }
+                other => vortex_bail!("expected BIGINT result, got {other:?}"),
+            };
+        }
+    }
+    vortex_bail!("empty query result for: {sql}")
+}
+
+fn bench_query<F: FnMut() -> VortexResult<i64>>(
+    iters: usize,
+    mut f: F,
+) -> VortexResult<(f64, f64, i64)> {
+    // Untimed warmup pass (warms OS page cache and table metadata identically across all 5 engines).
+    let warmup_val = f()?;
+    let mut samples = Vec::with_capacity(iters);
+    for _ in 0..iters {
+        let t0 = Instant::now();
+        let v = f()?;
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(
+            v, warmup_val,
+            "non-deterministic query output across iterations"
+        );
+        samples.push(ms);
+    }
+    samples.sort_by(f64::total_cmp);
+    let best_ms = samples[0];
+    let med_ms = samples[samples.len() / 2];
+    Ok((med_ms, best_ms, warmup_val))
+}
+
+fn main() -> VortexResult<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
-        .unwrap()
+        .ok_or_else(|| vortex_err!("missing parent"))?
         .parent()
-        .unwrap();
+        .ok_or_else(|| vortex_err!("missing workspace root"))?;
     let pq_li = root.join("target/bench-data/tpch_sf1/parquet/lineitem.parquet");
     let vx_li = root.join("target/bench-data/tpch_sf1/vortex/lineitem.vortex");
     let pq_part = root.join("target/bench-data/tpch_sf1/parquet/part.parquet");
     let vx_part = root.join("target/bench-data/tpch_sf1/vortex/part.vortex");
-
     let duckdb_file = root.join("target/bench-data/tpch_sf1/tpch_sf1.duckdb");
+
     let need_create = !duckdb_file.exists();
-    let conn = Connection::open(&duckdb_file)?;
-    conn.execute_batch("PRAGMA threads=16;")?;
+    let db = Database::open(&duckdb_file)?;
+    let conn = db.connect()?;
+    conn.query("PRAGMA threads=16;")?;
     register_scandal_functions(&conn)?;
 
     if need_create {
-        eprintln!("Creating native .duckdb table...");
-        conn.execute_batch(&format!(
-            "CREATE TABLE lineitem AS SELECT * FROM read_parquet('{}'); \
-             CREATE TABLE part AS SELECT * FROM read_parquet('{}');",
-            pq_li.display(),
+        eprintln!("Creating native .duckdb tables (lineitem + part)...");
+        conn.query(&format!(
+            "CREATE TABLE lineitem AS SELECT * FROM read_parquet('{}');",
+            pq_li.display()
+        ))?;
+        conn.query(&format!(
+            "CREATE TABLE part AS SELECT * FROM read_parquet('{}');",
             pq_part.display()
         ))?;
+        conn.query("CHECKPOINT;")?;
+    } else {
+        conn.query("CHECKPOINT;")?;
     }
 
-    // Step 4: .duckdb v1.5.2 Format Recon
     let mut hdr = [0u8; 64];
     if let Ok(mut f) = File::open(&duckdb_file) {
         let _ = f.read(&mut hdr);
+        let file_len = std::fs::metadata(&duckdb_file)
+            .map_err(|e| vortex_err!("stat duckdb file: {e}"))?
+            .len();
         println!(
-            "=== .duckdb v1.5.2 Header (64B) ===\nmagic_at_8: {:?}, bytes[0..32]: {:02x?}",
+            "=== .duckdb Header (64B) ===\n  magic_at_8: {:?}, file_size: {:.2} MiB",
             std::str::from_utf8(&hdr[8..12]).unwrap_or("?"),
-            &hdr[0..32]
+            (file_len as f64) / (1024.0 * 1024.0),
         );
     }
-    {
-        let mut stmt = conn.prepare(
-            "SELECT column_name, segment_type, compression, SUM(count) AS rows \
-             FROM pragma_storage_info('lineitem') \
-             GROUP BY column_name, segment_type, compression \
-             ORDER BY column_name LIMIT 12",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, i64>(3)?,
-            ))
-        })?;
-        println!("=== PRAGMA storage_info('lineitem') (sample) ===");
-        for r in rows {
-            let (col, seg, comp, cnt) = r?;
-            println!("  {col:18} {seg:10} {comp:14} rows={cnt}");
-        }
-    }
 
+    let db_s = duckdb_file.display().to_string();
     let pq_li_s = pq_li.display().to_string();
     let vx_li_s = vx_li.display().to_string();
     let pq_part_s = pq_part.display().to_string();
     let vx_part_s = vx_part.display().to_string();
 
-    let queries: Vec<(&str, String, String, String, String)> = vec![
-        (
-            "Q1 (7-col agg)",
-            format!(
-                "SELECT CAST(SUM(l_extendedprice * (1 - l_discount) * (1 + l_tax)) AS BIGINT) \
-                 FROM (SELECT l_returnflag, l_linestatus, SUM(l_quantity), SUM(l_extendedprice), \
-                              SUM(l_extendedprice * (1 - l_discount)) AS l_extendedprice, \
-                              AVG(l_discount) AS l_discount, AVG(l_tax) AS l_tax, COUNT(*) \
-                       FROM read_parquet('{pq_li_s}') WHERE l_shipdate <= 10471 \
-                       GROUP BY l_returnflag, l_linestatus)"
-            ),
+    let q1_wrap = |src: &str, where_clause: &str| {
+        format!(
             "SELECT CAST(SUM(l_extendedprice * (1 - l_discount) * (1 + l_tax)) AS BIGINT) \
              FROM (SELECT l_returnflag, l_linestatus, SUM(l_quantity), SUM(l_extendedprice), \
                           SUM(l_extendedprice * (1 - l_discount)) AS l_extendedprice, \
                           AVG(l_discount) AS l_discount, AVG(l_tax) AS l_tax, COUNT(*) \
-                   FROM lineitem WHERE l_shipdate <= 10471 \
+                   FROM {src} {where_clause} \
                    GROUP BY l_returnflag, l_linestatus)"
+        )
+    };
+    let q6_filter = "l_shipdate >= 8766 AND l_shipdate < 9131 AND l_discount >= 0.05 AND l_discount <= 0.07 AND l_quantity < 24";
+
+    let queries = vec![
+        QuerySpec {
+            name: "Q1 (7-col agg)",
+            sql_duckdb_db: q1_wrap("lineitem", "WHERE l_shipdate <= 10471"),
+            sql_duckdb_pq: q1_wrap(
+                &format!("read_parquet('{pq_li_s}')"),
+                "WHERE l_shipdate <= 10471",
+            ),
+            sql_scandal_db: q1_wrap(
+                &format!("scandal_duckdb('{db_s}', 'lineitem', filter := 'l_shipdate <= 10471')"),
+                "",
+            ),
+            sql_scandal_pq: q1_wrap(
+                &format!("scandal_parquet('{pq_li_s}', filter := 'l_shipdate <= 10471')"),
+                "",
+            ),
+            sql_scandal_vx: q1_wrap(
+                &format!("scandal_vortex('{vx_li_s}', filter := 'l_shipdate <= 10471')"),
+                "",
+            ),
+        },
+        QuerySpec {
+            name: "Q6 (1.9% filter)",
+            sql_duckdb_db: format!(
+                "SELECT CAST(SUM(l_extendedprice * l_discount) AS BIGINT) FROM lineitem WHERE {q6_filter}"
+            ),
+            sql_duckdb_pq: format!(
+                "SELECT CAST(SUM(l_extendedprice * l_discount) AS BIGINT) FROM read_parquet('{pq_li_s}') WHERE {q6_filter}"
+            ),
+            sql_scandal_db: format!(
+                "SELECT CAST(SUM(l_extendedprice * l_discount) AS BIGINT) FROM scandal_duckdb('{db_s}', 'lineitem', filter := '{q6_filter}')"
+            ),
+            sql_scandal_pq: format!(
+                "SELECT CAST(SUM(l_extendedprice * l_discount) AS BIGINT) FROM scandal_parquet('{pq_li_s}', filter := '{q6_filter}')"
+            ),
+            sql_scandal_vx: format!(
+                "SELECT CAST(SUM(l_extendedprice * l_discount) AS BIGINT) FROM scandal_vortex('{vx_li_s}', filter := '{q6_filter}')"
+            ),
+        },
+        QuerySpec {
+            name: "Range (orderkey)",
+            sql_duckdb_db: "SELECT COUNT(*) FROM lineitem WHERE l_orderkey BETWEEN 100000 AND 120000"
                 .to_string(),
-            format!(
-                "SELECT CAST(SUM(l_extendedprice * (1 - l_discount) * (1 + l_tax)) AS BIGINT) \
-                 FROM (SELECT l_returnflag, l_linestatus, SUM(l_quantity), SUM(l_extendedprice), \
-                              SUM(l_extendedprice * (1 - l_discount)) AS l_extendedprice, \
-                              AVG(l_discount) AS l_discount, AVG(l_tax) AS l_tax, COUNT(*) \
-                       FROM scandal_parquet('{pq_li_s}') WHERE l_shipdate <= 10471 \
-                       GROUP BY l_returnflag, l_linestatus)"
+            sql_duckdb_pq: format!(
+                "SELECT COUNT(*) FROM read_parquet('{pq_li_s}') WHERE l_orderkey BETWEEN 100000 AND 120000"
             ),
-            format!(
-                "SELECT CAST(SUM(l_extendedprice * (1 - l_discount) * (1 + l_tax)) AS BIGINT) \
-                 FROM (SELECT l_returnflag, l_linestatus, SUM(l_quantity), SUM(l_extendedprice), \
-                              SUM(l_extendedprice * (1 - l_discount)) AS l_extendedprice, \
-                              AVG(l_discount) AS l_discount, AVG(l_tax) AS l_tax, COUNT(*) \
-                       FROM scandal_vortex('{vx_li_s}') WHERE l_shipdate <= 10471 \
-                       GROUP BY l_returnflag, l_linestatus)"
+            sql_scandal_db: format!(
+                "SELECT COUNT(*) FROM scandal_duckdb('{db_s}', 'lineitem', filter := 'l_orderkey >= 100000 AND l_orderkey <= 120000')"
             ),
-        ),
-        (
-            "Q6 (1.9% filter)",
-            format!(
-                "SELECT CAST(SUM(l_extendedprice * l_discount) AS BIGINT) FROM read_parquet('{pq_li_s}') \
-                 WHERE l_shipdate >= 8766 AND l_shipdate < 9131 AND l_discount BETWEEN 0.05 AND 0.07 AND l_quantity < 24"
+            sql_scandal_pq: format!(
+                "SELECT COUNT(*) FROM scandal_parquet('{pq_li_s}', filter := 'l_orderkey >= 100000 AND l_orderkey <= 120000')"
             ),
-            "SELECT CAST(SUM(l_extendedprice * l_discount) AS BIGINT) FROM lineitem \
-             WHERE l_shipdate >= 8766 AND l_shipdate < 9131 AND l_discount BETWEEN 0.05 AND 0.07 AND l_quantity < 24"
-                .to_string(),
-            format!(
-                "SELECT CAST(SUM(l_extendedprice * l_discount) AS BIGINT) FROM scandal_parquet('{pq_li_s}', \
-                 filter := 'l_shipdate >= 8766 AND l_shipdate < 9131 AND l_discount >= 0.05 AND l_discount <= 0.07 AND l_quantity < 24')"
+            sql_scandal_vx: format!(
+                "SELECT COUNT(*) FROM scandal_vortex('{vx_li_s}', filter := 'l_orderkey >= 100000 AND l_orderkey <= 120000')"
             ),
-            format!(
-                "SELECT CAST(SUM(l_extendedprice * l_discount) AS BIGINT) FROM scandal_vortex('{vx_li_s}', \
-                 filter := 'l_shipdate >= 8766 AND l_shipdate < 9131 AND l_discount >= 0.05 AND l_discount <= 0.07 AND l_quantity < 24')"
+        },
+        QuerySpec {
+            name: "Wide 2-col proj",
+            sql_duckdb_db:
+                "SELECT CAST(SUM(l_orderkey + l_partkey) AS BIGINT) FROM lineitem WHERE l_orderkey BETWEEN 100000 AND 120000"
+                    .to_string(),
+            sql_duckdb_pq: format!(
+                "SELECT CAST(SUM(l_orderkey + l_partkey) AS BIGINT) FROM read_parquet('{pq_li_s}') WHERE l_orderkey BETWEEN 100000 AND 120000"
             ),
-        ),
-        (
-            "Range (orderkey)",
-            format!("SELECT COUNT(*) FROM read_parquet('{pq_li_s}') WHERE l_orderkey BETWEEN 100000 AND 120000"),
-            "SELECT COUNT(*) FROM lineitem WHERE l_orderkey BETWEEN 100000 AND 120000".to_string(),
-            format!("SELECT COUNT(*) FROM scandal_parquet('{pq_li_s}', filter := 'l_orderkey >= 100000 AND l_orderkey <= 120000')"),
-            format!("SELECT COUNT(*) FROM scandal_vortex('{vx_li_s}', filter := 'l_orderkey >= 100000 AND l_orderkey <= 120000')"),
-        ),
-        (
-            "Wide 2-col proj",
-            format!("SELECT SUM(l_orderkey + l_partkey) FROM read_parquet('{pq_li_s}') WHERE l_orderkey BETWEEN 100000 AND 120000"),
-            "SELECT SUM(l_orderkey + l_partkey) FROM lineitem WHERE l_orderkey BETWEEN 100000 AND 120000".to_string(),
-            format!("SELECT SUM(l_orderkey + l_partkey) FROM scandal_parquet('{pq_li_s}', filter := 'l_orderkey >= 100000 AND l_orderkey <= 120000')"),
-            format!("SELECT SUM(l_orderkey + l_partkey) FROM scandal_vortex('{vx_li_s}', filter := 'l_orderkey >= 100000 AND l_orderkey <= 120000')"),
-        ),
-        (
-            "Q14 (li ⋈ part)",
-            format!(
-                "SELECT COUNT(*) FROM read_parquet('{pq_li_s}') l JOIN read_parquet('{pq_part_s}') p ON l.l_partkey = p.p_partkey \
-                 WHERE l.l_shipdate >= 9009 AND l.l_shipdate < 9039"
+            sql_scandal_db: format!(
+                "SELECT CAST(SUM(l_orderkey + l_partkey) AS BIGINT) FROM scandal_duckdb('{db_s}', 'lineitem', filter := 'l_orderkey >= 100000 AND l_orderkey <= 120000')"
             ),
-            "SELECT COUNT(*) FROM lineitem l JOIN part p ON l.l_partkey = p.p_partkey \
-             WHERE l.l_shipdate >= 9009 AND l.l_shipdate < 9039"
-                .to_string(),
-            format!(
-                "SELECT COUNT(*) FROM scandal_parquet('{pq_li_s}') l JOIN scandal_parquet('{pq_part_s}') p ON l.l_partkey = p.p_partkey \
-                 WHERE l.l_shipdate >= 9009 AND l.l_shipdate < 9039"
+            sql_scandal_pq: format!(
+                "SELECT CAST(SUM(l_orderkey + l_partkey) AS BIGINT) FROM scandal_parquet('{pq_li_s}', filter := 'l_orderkey >= 100000 AND l_orderkey <= 120000')"
             ),
-            format!(
-                "SELECT COUNT(*) FROM scandal_vortex('{vx_li_s}') l JOIN scandal_vortex('{vx_part_s}') p ON l.l_partkey = p.p_partkey \
-                 WHERE l.l_shipdate >= 9009 AND l.l_shipdate < 9039"
+            sql_scandal_vx: format!(
+                "SELECT CAST(SUM(l_orderkey + l_partkey) AS BIGINT) FROM scandal_vortex('{vx_li_s}', filter := 'l_orderkey >= 100000 AND l_orderkey <= 120000')"
             ),
-        ),
+        },
+        QuerySpec {
+            name: "Q14 (li ⋈ part)",
+            sql_duckdb_db:
+                "SELECT COUNT(*) FROM lineitem l JOIN part p ON l.l_partkey = p.p_partkey WHERE l.l_shipdate >= 9009 AND l.l_shipdate < 9039"
+                    .to_string(),
+            sql_duckdb_pq: format!(
+                "SELECT COUNT(*) FROM read_parquet('{pq_li_s}') l JOIN read_parquet('{pq_part_s}') p ON l.l_partkey = p.p_partkey WHERE l.l_shipdate >= 9009 AND l.l_shipdate < 9039"
+            ),
+            sql_scandal_db: format!(
+                "SELECT COUNT(*) FROM scandal_duckdb('{db_s}', 'lineitem', filter := 'l_shipdate >= 9009 AND l_shipdate < 9039') l JOIN scandal_duckdb('{db_s}', 'part') p ON l.l_partkey = p.p_partkey"
+            ),
+            sql_scandal_pq: format!(
+                "SELECT COUNT(*) FROM scandal_parquet('{pq_li_s}', filter := 'l_shipdate >= 9009 AND l_shipdate < 9039') l JOIN scandal_parquet('{pq_part_s}') p ON l.l_partkey = p.p_partkey"
+            ),
+            sql_scandal_vx: format!(
+                "SELECT COUNT(*) FROM scandal_vortex('{vx_li_s}', filter := 'l_shipdate >= 9009 AND l_shipdate < 9039') l JOIN scandal_vortex('{vx_part_s}') p ON l.l_partkey = p.p_partkey"
+            ),
+        },
     ];
 
-    println!("\n=== DuckDB v1.5.2 (PRAGMA threads=16, NVMe, iters=3 best ms) ===");
+    let iters = 5usize;
     println!(
-        "{:<18} | {:>10} | {:>10} | {:>10} | {:>10}",
-        "Query", "duckdb-pq", "duckdb-db", "scandal-pq", "scandal-vx"
+        "\n=== DuckDB v2.0.0 5-Way Storage & Scan Benchmark (PRAGMA threads=16, NVMe, iters={iters}, med / best ms) ==="
     );
-    println!("{}", "-".repeat(70));
-    for (name, q_pq, q_db, q_spq, q_svx) in queries {
-        let run = |sql: &str| -> Result<i64, duckdb::Error> { conn.query_row(sql, [], |r| r.get(0)) };
-        let (t_pq, v_pq) = bench_query(3, || run(&q_pq).unwrap_or(-1));
-        let (t_db, v_db) = bench_query(3, || run(&q_db).unwrap_or(-1));
-        let (t_spq, v_spq) = bench_query(3, || run(&q_spq).unwrap_or(-1));
-        let (t_svx, v_svx) = bench_query(3, || run(&q_svx).unwrap_or(-1));
-        assert!(v_pq > 0, "{name} returned non-positive result");
-        assert_eq!(v_pq, v_db);
-        assert_eq!(v_pq, v_spq);
-        assert_eq!(v_pq, v_svx);
+    println!(
+        "{:<17} | {:>15} | {:>15} | {:>15} | {:>15} | {:>15} | {:>11}",
+        "Query", "duckdb-db", "duckdb-pq", "scandal-db", "scandal-pq", "scandal-vx", "sc-db/dk-db"
+    );
+    println!("{}", "-".repeat(121));
+
+    let mut sum_dk_db = 0.0;
+    let mut sum_dk_pq = 0.0;
+    let mut sum_sc_db = 0.0;
+    let mut sum_sc_pq = 0.0;
+    let mut sum_sc_vx = 0.0;
+
+    for q in &queries {
+        let (m_ddb, b_ddb, v_ddb) = bench_query(iters, || query_i64(&conn, &q.sql_duckdb_db))?;
+        let (m_dpq, b_dpq, v_dpq) = bench_query(iters, || query_i64(&conn, &q.sql_duckdb_pq))?;
+        let (m_sdb, b_sdb, v_sdb) = bench_query(iters, || query_i64(&conn, &q.sql_scandal_db))?;
+        let (m_spq, b_spq, v_spq) = bench_query(iters, || query_i64(&conn, &q.sql_scandal_pq))?;
+        let (m_svx, b_svx, v_svx) = bench_query(iters, || query_i64(&conn, &q.sql_scandal_vx))?;
+
+        assert!(v_ddb > 0, "{} returned non-positive result", q.name);
+        assert_eq!(v_ddb, v_dpq, "{} duckdb-pq parity mismatch", q.name);
+        assert_eq!(v_ddb, v_sdb, "{} scandal-db parity mismatch", q.name);
+        assert_eq!(v_ddb, v_spq, "{} scandal-pq parity mismatch", q.name);
+        assert_eq!(v_ddb, v_svx, "{} scandal-vx parity mismatch", q.name);
+
+        sum_dk_db += m_ddb;
+        sum_dk_pq += m_dpq;
+        sum_sc_db += m_sdb;
+        sum_sc_pq += m_spq;
+        sum_sc_vx += m_svx;
+
         println!(
-            "{:<18} | {:>7.2} ms | {:>7.2} ms | {:>7.2} ms | {:>7.2} ms",
-            name, t_pq, t_db, t_spq, t_svx
+            "{:<17} | {:>6.2}/{:>5.2} ms | {:>6.2}/{:>5.2} ms | {:>6.2}/{:>5.2} ms | {:>6.2}/{:>5.2} ms | {:>6.2}/{:>5.2} ms | {:>9.2}x",
+            q.name,
+            m_ddb,
+            b_ddb,
+            m_dpq,
+            b_dpq,
+            m_sdb,
+            b_sdb,
+            m_spq,
+            b_spq,
+            m_svx,
+            b_svx,
+            m_ddb / m_sdb,
         );
     }
+    println!("{}", "-".repeat(121));
+    println!(
+        "{:<17} | {:>12.2} ms | {:>12.2} ms | {:>12.2} ms | {:>12.2} ms | {:>12.2} ms | {:>9.2}x",
+        "TOTAL (med_ms)",
+        sum_dk_db,
+        sum_dk_pq,
+        sum_sc_db,
+        sum_sc_pq,
+        sum_sc_vx,
+        sum_dk_db / sum_sc_db,
+    );
+
+    // Section 2: Direct pure-Rust `scandal::Scan` over `.duckdb` (isolating C FFI overhead)
+    run_direct_scandal_vs_duckdb(&conn, &duckdb_file, iters)?;
+
+    Ok(())
+}
+
+fn run_direct_scandal_vs_duckdb(
+    conn: &ConnectionRef,
+    duckdb_file: &Path,
+    iters: usize,
+) -> VortexResult<()> {
+    use vortex::VortexSessionDefault;
+    let session = VortexSession::default();
+    vortex_file::register_default_encodings(&session);
+    vortex_temporal::initialize(&session);
+    EvidenceEvaluator::register_rules(&session);
+
+    let file = Arc::new(
+        File::open(duckdb_file).map_err(|e| vortex_err!("open duckdb file: {e}"))?,
+    );
+    let file_len = file
+        .metadata()
+        .map_err(|e| vortex_err!("stat duckdb file: {e}"))?
+        .len();
+    let open_sched = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+    let obj_id = open_sched.register(ObjectSpec::new(
+        ObjectIdentity::named(duckdb_file.to_string_lossy().as_ref()),
+        16,
+        Some(CoalesceConfig::nvme()),
+        Some(file_len),
+    ));
+    let open_drv = LocalFileDriver::new();
+    open_drv.insert(obj_id, Arc::clone(&file), file_len);
+    let scope = open_sched.scope();
+    let mut io_sess = open_sched.session(&scope);
+    let mut io_cx = IoCx::new(&open_sched, &mut io_sess, Some(&scope));
+
+    let db = {
+        let mut pinned = Box::pin(DuckDbDatabase::open(obj_id, &mut io_cx));
+        let mut cx = Context::from_waker(Waker::noop());
+        loop {
+            match pinned.as_mut().poll(&mut cx) {
+                Poll::Ready(res) => break res?,
+                Poll::Pending => {
+                    let _ = open_drv.drive_sync(&open_sched, 64);
+                }
+            }
+        }
+    };
+    let li_plan = db.table_plan("lineitem")?;
+    let dtype = li_plan.dtype().clone();
+
+    println!(
+        "\n=== Direct Pure-Rust `scandal::Scan(.duckdb)` vs `duckdb-db` (Isolating C FFI Overhead) ==="
+    );
+    println!(
+        "{:<22} | {:>15} | {:>15} | {:>11}",
+        "Case", "duckdb-db", "direct-scandal", "speedup"
+    );
+    println!("{}", "-".repeat(72));
+
+    // 1. Range COUNT(*) (`l_orderkey BETWEEN 100000 AND 120000`)
+    let range_expr = bound::and_collect([
+        bound::compare_with_mode(
+            CompareOperator::Gte,
+            ScalarCompareMode::new(FloatOrder::TotalOrder),
+            bound::col("l_orderkey", dtype.clone()),
+            bound::lit(Scalar::from(100_000_i64)),
+        ),
+        bound::compare_with_mode(
+            CompareOperator::Lte,
+            ScalarCompareMode::new(FloatOrder::TotalOrder),
+            bound::col("l_orderkey", dtype.clone()),
+            bound::lit(Scalar::from(120_000_i64)),
+        ),
+    ]);
+    let bp_range = Arc::new(Blueprint::compile(
+        &dtype,
+        range_expr.clone(),
+        ColMask::from_indices(vec![]),
+    )?);
+
+    let (m_dk_rng, b_dk_rng, v_dk_rng) = bench_query(iters, || {
+        query_i64(
+            conn,
+            "SELECT COUNT(*) FROM lineitem WHERE l_orderkey BETWEEN 100000 AND 120000",
+        )
+    })?;
+    let (m_sc_rng, b_sc_rng, v_sc_rng) = bench_query(iters, || {
+        let sched = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+        let oid = sched.register(ObjectSpec::new(
+            ObjectIdentity::named(duckdb_file.to_string_lossy().as_ref()),
+            16,
+            Some(CoalesceConfig::nvme()),
+            Some(file_len),
+        ));
+        debug_assert_eq!(oid, obj_id);
+        let drv = LocalFileDriver::new();
+        drv.insert(oid, Arc::clone(&file), file_len);
+        let scan = Scan::open_with_scheduler(
+            Arc::clone(&li_plan),
+            Arc::clone(&bp_range),
+            Arc::clone(&sched),
+            OrderMode::Unordered,
+        )
+        .with_session(session.clone());
+        let mut w = scan.worker();
+        let mut total = 0_i64;
+        loop {
+            match w.step()? {
+                Progress::Batch(arr) => {
+                    total += i64::try_from(arr.len())
+                        .map_err(|_| vortex_err!("batch len overflow"))?;
+                }
+                Progress::Yield | Progress::Blocked(_) => {
+                    let _ = drv.drive_sync(&sched, 32);
+                }
+                Progress::Done => break,
+            }
+        }
+        Ok(total)
+    })?;
+    assert_eq!(v_dk_rng, v_sc_rng);
+    println!(
+        "{:<22} | {:>6.2}/{:>5.2} ms | {:>6.2}/{:>5.2} ms | {:>9.2}x",
+        "Range COUNT(*)",
+        m_dk_rng,
+        b_dk_rng,
+        m_sc_rng,
+        b_sc_rng,
+        m_dk_rng / m_sc_rng,
+    );
+
+    // 2. Wide 2-col projection (`SUM(l_orderkey + l_partkey)` where `l_orderkey BETWEEN 100000 AND 120000`)
+    let bp_wide = Arc::new(Blueprint::compile(
+        &dtype,
+        range_expr,
+        ColMask::from_indices(vec![FieldId(0), FieldId(1)]),
+    )?);
+    let (m_dk_wide, b_dk_wide, v_dk_wide) = bench_query(iters, || {
+        query_i64(
+            conn,
+            "SELECT CAST(SUM(l_orderkey + l_partkey) AS BIGINT) FROM lineitem WHERE l_orderkey BETWEEN 100000 AND 120000",
+        )
+    })?;
+    let (m_sc_wide, b_sc_wide, v_sc_wide) = bench_query(iters, || {
+        let sched = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+        let oid = sched.register(ObjectSpec::new(
+            ObjectIdentity::named(duckdb_file.to_string_lossy().as_ref()),
+            16,
+            Some(CoalesceConfig::nvme()),
+            Some(file_len),
+        ));
+        let drv = LocalFileDriver::new();
+        drv.insert(oid, Arc::clone(&file), file_len);
+        let scan = Scan::open_with_scheduler(
+            Arc::clone(&li_plan),
+            Arc::clone(&bp_wide),
+            Arc::clone(&sched),
+            OrderMode::Unordered,
+        )
+        .with_session(session.clone());
+        let mut w = scan.worker();
+        let mut exec_ctx = ExecutionCtx::new(session.clone());
+        let mut sum = 0_i64;
+        loop {
+            match w.step()? {
+                Progress::Batch(arr) => {
+                    let struct_arr = arr.execute::<StructArray>(&mut exec_ctx)?;
+                    let c0 = struct_arr
+                        .unmasked_field(0)
+                        .clone()
+                        .execute::<PrimitiveArray>(&mut exec_ctx)?;
+                    let c1 = struct_arr
+                        .unmasked_field(1)
+                        .clone()
+                        .execute::<PrimitiveArray>(&mut exec_ctx)?;
+                    for (&a, &b) in c0.as_slice::<i64>().iter().zip(c1.as_slice::<i64>().iter()) {
+                        sum += a + b;
+                    }
+                }
+                Progress::Yield | Progress::Blocked(_) => {
+                    let _ = drv.drive_sync(&sched, 32);
+                }
+                Progress::Done => break,
+            }
+        }
+        Ok(sum)
+    })?;
+    assert_eq!(v_dk_wide, v_sc_wide);
+    println!(
+        "{:<22} | {:>6.2}/{:>5.2} ms | {:>6.2}/{:>5.2} ms | {:>9.2}x",
+        "Wide 2-col SUM",
+        m_dk_wide,
+        b_dk_wide,
+        m_sc_wide,
+        b_sc_wide,
+        m_dk_wide / m_sc_wide,
+    );
 
     Ok(())
 }

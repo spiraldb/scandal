@@ -106,6 +106,12 @@ impl SqlDatasetGen {
             "tpch_sf1_v3".to_owned()
         } else if (scale_factor - 0.1).abs() < 1e-6 {
             "tpch_sf01_v3".to_owned()
+        } else if (scale_factor - 10.0).abs() < 1e-6
+            && base_cache_dir
+                .join("tpch_sf10/parquet/lineitem/_COMPLETE")
+                .exists()
+        {
+            "tpch_sf10".to_owned()
         } else {
             format!("tpch_sf_{scale_factor:.2}_v3")
         };
@@ -136,6 +142,58 @@ impl SqlDatasetGen {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?;
+
+        let cb_chunk = 200_000usize;
+        let clickbench_hits = Self::ensure_table_chunked(
+            &rt,
+            vx_session,
+            "hits",
+            &cb_pq_dir,
+            &cb_vx_dir,
+            cb_rows,
+            100_000,
+            cb_rows.max(1).div_ceil(cb_chunk),
+            |idx| {
+                let pos = idx * cb_chunk;
+                let end = (pos + cb_chunk).min(cb_rows);
+                build_clickbench_hits_chunk(pos, end, cb_rows)
+            },
+        )?;
+
+        // Reuse pre-generated sharded SF=10 dataset (`target/bench-data/tpch_sf10`) when present.
+        if (scale_factor - 10.0).abs() < 1e-6 {
+            let sf10_pq = base_cache_dir.join("tpch_sf10").join("parquet");
+            let sf10_vx = base_cache_dir.join("tpch_sf10").join("vortex");
+            let specs: [(&'static str, usize); 8] = [
+                ("region", 5),
+                ("nation", 25),
+                ("supplier", num_suppliers),
+                ("customer", num_customers),
+                ("part", num_parts),
+                ("partsupp", num_partsupp),
+                ("orders", num_orders),
+                ("lineitem", num_lineitems),
+            ];
+            let all_ready = specs.iter().all(|(name, _)| {
+                sf10_pq.join(name).join("_COMPLETE").exists()
+                    && sf10_vx.join(name).join("_COMPLETE").exists()
+            });
+            if all_ready {
+                let tpch_tables = specs
+                    .into_iter()
+                    .map(|(name, row_count)| TableFiles {
+                        name,
+                        parquet_path: sf10_pq.join(name),
+                        vortex_path: sf10_vx.join(name),
+                        row_count,
+                    })
+                    .collect();
+                return Ok(SqlBenchDatasets {
+                    tpch_tables,
+                    clickbench_hits,
+                });
+            }
+        }
 
         let region = Self::ensure_table_chunked(
             &rt,
@@ -249,23 +307,6 @@ impl SqlDatasetGen {
                 let ord_pos = idx * li_orders_per_chunk;
                 let ord_end = (ord_pos + li_orders_per_chunk).min(num_orders);
                 build_lineitem_chunk(ord_pos, ord_end, num_orders, num_parts, num_suppliers)
-            },
-        )?;
-
-        let cb_chunk = 200_000usize;
-        let clickbench_hits = Self::ensure_table_chunked(
-            &rt,
-            vx_session,
-            "hits",
-            &cb_pq_dir,
-            &cb_vx_dir,
-            cb_rows,
-            100_000,
-            cb_rows.max(1).div_ceil(cb_chunk),
-            |idx| {
-                let pos = idx * cb_chunk;
-                let end = (pos + cb_chunk).min(cb_rows);
-                build_clickbench_hits_chunk(pos, end, cb_rows)
             },
         )?;
 

@@ -1,0 +1,509 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>Host engines and format capabilities · ScanDAL</title>
+<link rel="icon" href="assets/favicon.svg">
+<link rel="stylesheet" href="styles.css">
+<style>
+.grid-controls { display: flex; flex-wrap: wrap; gap: 0.5rem 1rem; align-items: center; margin-top: 1.5rem; }
+.grid-legend { display: flex; flex-wrap: wrap; gap: 0.5rem 1.25rem; align-items: center; margin-top: 1.25rem; font-size: 0.875rem; color: var(--sp-ink-muted); }
+.grid-legend .lg-item { display: inline-flex; align-items: center; gap: 0.375rem; }
+.grid-tbl td .detail, .grid-tbl th .detail { display: block; font-size: 0.8125rem; line-height: 1.4; color: var(--sp-ink-muted); margin-top: 0.2rem; font-weight: 400; }
+.grid-tbl td .st { margin-right: 0.35rem; }
+.grid-tbl td .na { color: var(--sp-ink-faint); margin-right: 0.35rem; }
+.grid-tbl tr.is-hidden { display: none; }
+.grid-tbl tr.cat-row td {
+  background: var(--sp-surface-shade); font-family: var(--sp-font-mono); font-size: 0.75rem;
+  text-transform: uppercase; letter-spacing: 0.04em; color: var(--sp-ink); padding: 0.4rem 0.75rem;
+  border-top: 1px solid var(--sp-edge); border-bottom: 1px solid var(--sp-edge);
+}
+.grid-tbl td:first-child { min-width: 14rem; }
+.grid-count { font-family: var(--sp-font-mono); font-size: 0.75rem; color: var(--sp-ink-muted); margin-left: auto; }
+@media (max-width: 599px) {
+  .grid-tbl td:first-child { min-width: 0; }
+  .grid-tbl tr.cat-row td { padding: 0.4rem 0.25rem; }
+}
+</style>
+</head>
+<body data-chapter="matrix">
+<a class="skip-link" href="#main">Skip to content</a>
+<div id="sp-topbar"></div>
+<main id="main" class="page">
+  <header class="chapter-head">
+    <p class="eyebrow">Chapter 9 · Capabilities</p>
+    <h1>Host engines and format capabilities</h1>
+    <p class="lede">What is built, and where it is switched on. The same optimizations show up at three seams: the <a class="term" data-term="host-adapter" href="glossary.html#g-host-adapter">host adapter</a>, the engine's optimizer rules, and the format lowerer. Each cell gives a status badge and the code name behind it. Rows link to the chapter that explains the mechanism.</p>
+  </header>
+
+  <nav class="toc" aria-label="On this page"></nav>
+
+  <section class="prose">
+    <h2 id="legend">How to read the grids</h2>
+    <p>There are two grids. The first crosses mechanisms with four host stacks; the second crosses capabilities with the formats that lower into the shared <a class="term" data-term="plan" href="glossary.html#g-plan">plan</a>. Cells are default configuration unless they say otherwise. Measurement conditions are in <a href="index.html#numbers">How to read the numbers</a>.</p>
+    <div class="grid-legend" role="list" aria-label="Status legend">
+      <span class="lg-item" role="listitem"><span class="st st-live">Live</span> on by default in a shipped host path</span>
+      <span class="lg-item" role="listitem"><span class="st st-opt">Opt-in</span> behind an optimizer rule, feature flag or host choice</span>
+      <span class="lg-item" role="listitem"><span class="st st-test">Test-only</span> only tests or benchmarks run it</span>
+      <span class="lg-item" role="listitem"><span class="st st-design">Design</span> not built</span>
+      <span class="lg-item" role="listitem">— not applicable, or not wired</span>
+    </div>
+    <p>Four stacks sit behind the numbers in this explainer. The first and third are the defaults. The second and fourth are the Vortex V3 paths: on DataFusion it is the <code>vortex_opt</code> module of <code>scandal-datafusion</code>, which rewrites the vendored <code>vortex-datafusion</code> source, and on DuckDB it is a scan mode of the vendored <code>vortex-duckdb</code> adapter.</p>
+    <dl class="key">
+      <dt><code>scandal-datafusion</code></dt>
+      <dd><code>ScandalTableProvider</code> and <code>ScandalExec</code>. Produced every DataFusion headline number. Its optimizer rules are opt-in through <code>register_scandal_rules</code>, which installs three (<code>AggregatePushdownRule</code>, <code>NestedFieldProjectionRule</code>, <code>TopKZoneOrderRule</code>), four with the <code>probe</code> cargo feature (<code>SortedProbeJoinRule</code>). The TPC-H and ClickBench sweeps do not install them; <code>optimizer_rules_bench</code>, <code>runtime_bench</code> and <code>examples/duckdb_tpch_22_bench</code> do. <code>AggregatePushdownRule</code> folds ungrouped aggregates only. Each <code>ScandalExec</code> has its own <code>IoScheduler</code> unless the host shares an opt-in <code>ScanRuntime</code>, and <code>.duckdb</code> files need the non-default <code>duckdb</code> feature.</dd>
+      <dt><code>vortex-datafusion</code> V3</dt>
+      <dd>The <code>vortex_opt</code> module of <code>scandal-datafusion</code>: <code>install_vortex_v3_scan_rule</code> and <code>install_vortex_v3_optimizer_rules</code> rewrite the vendored <code>VortexSource</code>. Only tests call the installers, so every built cell here is Test-only. It is the only DataFusion path to <code>Emit::GroupBy</code> and <code>Emit::Unnest</code>.</dd>
+      <dt><code>scandal-duckdb</code></dt>
+      <dd>A library behind the 5-way suites, not an auto-loaded extension: the host calls <code>register_scandal_functions</code> to register its three table functions, <code>scandal_parquet</code>, <code>scandal_vortex</code> and <code>scandal_duckdb</code>. Own HTTP driver, fixed memory budget, top-level column projection, filters only as an <code>AND</code>-joined <code>filter :=</code> string, no runtime filters or aggregates.</dd>
+      <dt><code>vortex-duckdb</code> V3</dt>
+      <dd>The vendored extension with the V3 scan. Off by default: <code>VORTEX_SCAN=v3</code> or <code>set_scan_mode</code> selects it, and <code>v3+opt</code> adds only the unnest path. It has no top-K zone ordering, and its aggregate pushdown is ungrouped only.</dd>
+    </dl>
+  </section>
+
+  <section class="prose">
+    <h2 id="host-grid">Host stacks and optimizer rules</h2>
+    <p>Mechanisms that live in the core, such as late materialization and dictionary pushdown, take the status of the stack's scan path. The optimizer rewrites are separate: each needs a rule installed in the engine.</p>
+  </section>
+
+  <div class="tbl-wide">
+    <div class="grid-controls" data-filter-target="tbl-hosts">
+      <div class="seg" role="radiogroup" aria-label="Filter host mechanisms">
+        <button type="button" role="radio" aria-checked="true" data-value="all">All</button>
+        <button type="button" role="radio" aria-checked="false" data-value="exec">Execution and I/O</button>
+        <button type="button" role="radio" aria-checked="false" data-value="filter">Filters and pruning</button>
+        <button type="button" role="radio" aria-checked="false" data-value="proj">Projection and nesting</button>
+        <button type="button" role="radio" aria-checked="false" data-value="rewrite">Optimizer rewrites</button>
+      </div>
+      <span class="grid-count" aria-live="polite"></span>
+    </div>
+  </div>
+  <div class="tbl-scroll tbl-wide">
+    <table class="tbl stack grid-tbl" id="tbl-hosts">
+      <thead>
+        <tr>
+          <th>Mechanism</th>
+          <th><code>scandal-datafusion</code><span class="detail"><code>ScandalExec</code>, headline sweeps</span></th>
+          <th><code>vortex-datafusion</code> V3<span class="detail"><code>vortex_opt</code> rules</span></th>
+          <th><code>scandal-duckdb</code><span class="detail">5-way suites</span></th>
+          <th><code>vortex-duckdb</code> V3<span class="detail">full SQL suites, <code>V3Opt</code></span></th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr class="cat-row" data-cat="exec"><td colspan="5">Execution, I/O and memory</td></tr>
+        <tr data-cat="exec">
+          <td data-th="Mechanism"><strong><a href="interface.html#drivers">Driver loop</a></strong><span class="detail">Core: <code>Worker::drive</code>, <code>Step::Compute</code>. The host steps the worker on a thread it owns.</span></td>
+          <td data-th="scandal-datafusion"><span class="st st-live">Live</span><span class="detail"><code>ScandalExec</code> streams batches from one <code>Scan</code></span></td>
+          <td data-th="vortex-datafusion V3"><span class="st st-test">Test-only</span><span class="detail"><code>ScanV3ArrayStream</code></span></td>
+          <td data-th="scandal-duckdb"><span class="st st-live">Live</span><span class="detail">one thread-local <code>Worker</code> per DuckDB thread</span></td>
+          <td data-th="vortex-duckdb V3"><span class="st st-opt">Opt-in</span><span class="detail"><code>DuckDbIo::step_worker</code></span></td>
+        </tr>
+        <tr data-cat="exec">
+          <td data-th="Mechanism"><strong><a href="execution.html#frontier">One scan, many workers</a></strong><span class="detail">Core: <code>Frontier</code>, <code>WorkerDeque</code>, <code>StealPool</code>.</span></td>
+          <td data-th="scandal-datafusion"><span class="st st-live">Live</span><span class="detail">one <code>Arc&lt;Scan&gt;</code> and <code>SharedIoPump</code> behind all output partitions</span></td>
+          <td data-th="vortex-datafusion V3"><span class="st st-test">Test-only</span><span class="detail"><code>SharedV3FileScans</code></span></td>
+          <td data-th="scandal-duckdb"><span class="st st-live">Live</span><span class="detail">workers share one <code>Scan</code></span></td>
+          <td data-th="vortex-duckdb V3"><span class="st st-opt">Opt-in</span><span class="detail"><code>V3FileScan::try_join_worker</code>, <code>V3TableScan</code></span></td>
+        </tr>
+        <tr data-cat="exec">
+          <td data-th="Mechanism"><strong><a href="io.html#pump">Object-storage I/O</a></strong><span class="detail">Core: <code>IoScheduler</code>; the host supplies the driver.</span></td>
+          <td data-th="scandal-datafusion"><span class="st st-live">Live</span><span class="detail"><code>object_store</code> through the ScanDAL scheduler; one <code>IoScheduler</code> per <code>ScandalExec</code> unless a <code>ScanRuntime</code> is shared, and reads merge within one object only</span></td>
+          <td data-th="vortex-datafusion V3"><span class="st st-test">Test-only</span><span class="detail"><code>VortexReadAtDriver</code> over <code>ObjectStore</code></span></td>
+          <td data-th="scandal-duckdb"><span class="st st-live">Live</span><span class="detail">own HTTP driver on a dedicated pump thread; blocks a pipeline thread per I/O round</span></td>
+          <td data-th="vortex-duckdb V3"><span class="st st-opt">Opt-in</span><span class="detail">DuckDB <code>DuckDbFileSystem</code> (V3)</span></td>
+        </tr>
+        <tr data-cat="exec">
+          <td data-th="Mechanism"><strong><a href="io.html#budget">Memory budget composed with the host</a></strong><span class="detail">Core: <code>SegmentBudget</code>, plus a host accountant.</span></td>
+          <td data-th="scandal-datafusion"><span class="st st-opt">Opt-in</span><span class="detail">host passes a <code>ScanRuntime</code>, which bridges the DataFusion <code>MemoryPool</code>; <code>segment_budget_bytes</code> alone sets a per-scan budget that is not composed</span></td>
+          <td data-th="vortex-datafusion V3"><span class="st st-test">Test-only</span><span class="detail">session <code>scan_budget</code> or a fixed default (64 MiB floor, 32 MiB per worker); not composed with the <code>MemoryPool</code></span></td>
+          <td data-th="scandal-duckdb"><span class="st st-live">Live</span><span class="detail">fixed 256 MiB budget, not composed with DuckDB</span></td>
+          <td data-th="vortex-duckdb V3"><span class="st st-opt">Opt-in</span><span class="detail">V3 always uses <code>default_segment_budget</code>, max(128 MiB, 32 MiB × threads), since nothing outside tests sets a <code>ScanV3SessionExt</code> budget; not composed with DuckDB. <code>DuckDbAllocator</code> routes buffers through <code>duckdb_malloc</code> but does no accounting against DuckDB's limit</span></td>
+        </tr>
+        <tr data-cat="exec">
+          <td data-th="Mechanism"><strong><a href="io.html#cache">Shared runtime and block cache</a></strong><span class="detail">Core: <code>ScanRuntime</code>, S3-FIFO block cache, cross-query sharing.</span></td>
+          <td data-th="scandal-datafusion"><span class="st st-opt">Opt-in</span><span class="detail">host passes one; exercised by <code>runtime_bench</code></span></td>
+          <td data-th="vortex-datafusion V3"><span class="na">—</span></td>
+          <td data-th="scandal-duckdb"><span class="na">—</span></td>
+          <td data-th="vortex-duckdb V3"><span class="na">—</span></td>
+        </tr>
+        <tr data-cat="exec">
+          <td data-th="Mechanism"><strong><a href="io.html#prefetch-gate">Prefetch</a></strong><span class="detail">Announces surviving reads ahead of the decoder.</span></td>
+          <td data-th="scandal-datafusion"><span class="st st-live">Live</span><span class="detail">object storage, unfiltered scans with no unresolved dynamic filter, no budget and no runtime; announces, then also prefetches</span></td>
+          <td data-th="vortex-datafusion V3"><span class="na">—</span></td>
+          <td data-th="scandal-duckdb"><span class="st st-live">Live</span><span class="detail">over HTTP, behind the 75% prefetch gate</span></td>
+          <td data-th="vortex-duckdb V3"><span class="na">—</span></td>
+        </tr>
+        <tr data-cat="exec">
+          <td data-th="Mechanism"><strong><a href="execution.html#order">Ordering and LIMIT</a></strong><span class="detail">Core: <code>OrderMode</code>, <code>Scan::cancel</code>.</span></td>
+          <td data-th="scandal-datafusion"><span class="st st-live">Live</span><span class="detail"><code>OrderMode::Unordered</code> with <code>with_row_limit</code></span></td>
+          <td data-th="vortex-datafusion V3"><span class="st st-test">Test-only</span><span class="detail"><code>try_pushdown_sort</code> sets <code>set_ordered</code>; <code>CancelOnDropStream</code></span></td>
+          <td data-th="scandal-duckdb"><span class="st st-live">Live</span><span class="detail"><code>OrderMode::Unordered</code>; the scan is cancelled when DuckDB drops it; no row limit is passed</span></td>
+          <td data-th="vortex-duckdb V3"><span class="st st-opt">Opt-in</span><span class="detail"><code>OrderMode::Unordered</code>; <code>Scan::cancel</code> on drop; no row limit is passed</span></td>
+        </tr>
+        <tr data-cat="exec">
+          <td data-th="Mechanism"><strong><a href="io.html#devices">GPU placement</a></strong><span class="detail">Core: <code>MemoryPlacement::{Host, Device}</code> is plumbed through <code>io/</code> and <code>budget/</code> only.</span></td>
+          <td data-th="scandal-datafusion"><span class="st st-design">Design</span><span class="detail">no device driver</span></td>
+          <td data-th="vortex-datafusion V3"><span class="st st-design">Design</span><span class="detail">no device driver</span></td>
+          <td data-th="scandal-duckdb"><span class="st st-design">Design</span><span class="detail">no device driver</span></td>
+          <td data-th="vortex-duckdb V3"><span class="st st-design">Design</span><span class="detail">no device driver</span></td>
+        </tr>
+        <tr class="cat-row" data-cat="filter"><td colspan="5">Filters and pruning</td></tr>
+        <tr data-cat="filter">
+          <td data-th="Mechanism"><strong><a href="plan.html#satisfy">Projection, pushed filters, falsify, satisfy</a></strong><span class="detail">Falsify drops zones. Satisfy proves them in: <code>ConjunctSatisfaction::{None, All, Partial(RowSet)}</code>.</span></td>
+          <td data-th="scandal-datafusion"><span class="st st-live">Live</span></td>
+          <td data-th="vortex-datafusion V3"><span class="st st-test">Test-only</span><span class="detail">installer called only by tests</span></td>
+          <td data-th="scandal-duckdb"><span class="st st-live">Live</span><span class="detail">filter only through the <code>filter :=</code> string; the plan opens unpruned and pruning happens in the scan</span></td>
+          <td data-th="vortex-duckdb V3"><span class="st st-opt">Opt-in</span><span class="detail"><code>VORTEX_SCAN</code> / <code>set_scan_mode</code>; the default is the upstream V1 path</span></td>
+        </tr>
+        <tr data-cat="filter">
+          <td data-th="Mechanism"><strong><a href="execution.html#conjunct-order">Late materialization, EWMA conjunct order</a></strong><span class="detail">Core: <code>ConjunctEwmaTable</code>, one-column-first, per-conjunct narrowing.</span></td>
+          <td data-th="scandal-datafusion"><span class="st st-live">Live</span></td>
+          <td data-th="vortex-datafusion V3"><span class="st st-test">Test-only</span></td>
+          <td data-th="scandal-duckdb"><span class="st st-live">Live</span></td>
+          <td data-th="vortex-duckdb V3"><span class="st st-opt">Opt-in</span></td>
+        </tr>
+        <tr data-cat="filter">
+          <td data-th="Mechanism"><strong><a href="execution.html#dict-pushdown">Dictionary-values filter</a></strong><span class="detail">Core: evaluate once on <code>Plan::Dict</code> values, skip the codes.</span></td>
+          <td data-th="scandal-datafusion"><span class="st st-live">Live</span></td>
+          <td data-th="vortex-datafusion V3"><span class="st st-test">Test-only</span></td>
+          <td data-th="scandal-duckdb"><span class="st st-live">Live</span></td>
+          <td data-th="vortex-duckdb V3"><span class="st st-opt">Opt-in</span></td>
+        </tr>
+        <tr data-cat="filter">
+          <td data-th="Mechanism"><strong><a href="plan.html#falsify">OR factoring, range merge</a></strong><span class="detail">Core: common-conjunct factoring and interval fusion in <code>Blueprint::compile</code>. Range merge into a between uses Vortex's <code>vortex::functions::between::find_between</code>, called from <code>scandal-datafusion</code>'s <code>expr.rs</code> and <code>vortex-datafusion</code>'s <code>v2/dynamic_filters.rs</code>.</span></td>
+          <td data-th="scandal-datafusion"><span class="st st-live">Live</span></td>
+          <td data-th="vortex-datafusion V3"><span class="st st-test">Test-only</span></td>
+          <td data-th="scandal-duckdb"><span class="st st-live">Live</span><span class="detail">interval fusion only: the <code>filter :=</code> string has no <code>OR</code></span></td>
+          <td data-th="vortex-duckdb V3"><span class="st st-opt">Opt-in</span></td>
+        </tr>
+        <tr data-cat="filter">
+          <td data-th="Mechanism"><strong><a href="plan.html#runtime">Runtime (dynamic) filters</a></strong><span class="detail">Core: dynamic conjuncts, generation-tracked re-pruning.</span></td>
+          <td data-th="scandal-datafusion"><span class="st st-live">Live</span><span class="detail"><code>DynamicFilterPhysicalExpr</code> bridged directly (<code>expr.rs</code>)</span></td>
+          <td data-th="vortex-datafusion V3"><span class="st st-test">Test-only</span></td>
+          <td data-th="scandal-duckdb"><span class="na">—</span><span class="detail">string clauses only; not wired</span></td>
+          <td data-th="vortex-duckdb V3"><span class="st st-opt">Opt-in</span><span class="detail">DuckDB dynamic table filters become a <code>DynamicExpression</code></span></td>
+        </tr>
+        <tr data-cat="filter">
+          <td data-th="Mechanism"><strong>Exact scan statistics and cardinality</strong><span class="detail">Row counts and exact stats reported to the planner.</span></td>
+          <td data-th="scandal-datafusion"><span class="st st-live">Live</span><span class="detail"><code>statistics()</code> in <code>provider/mod.rs</code>; unknown when files open lazily</span></td>
+          <td data-th="vortex-datafusion V3"><span class="na">—</span><span class="detail">statistics come from upstream <code>VortexFormat::infer_stats</code>; the V3 rewrite adds none</span></td>
+          <td data-th="scandal-duckdb"><span class="st st-live">Live</span><span class="detail"><code>set_cardinality</code>, exact when no <code>filter :=</code></span></td>
+          <td data-th="vortex-duckdb V3"><span class="st st-opt">Opt-in</span><span class="detail"><code>GetCardinality</code> in <code>multi_file_reader.cpp</code></span></td>
+        </tr>
+        <tr data-cat="filter">
+          <td data-th="Mechanism"><strong>OR-branch envelope extraction</strong><span class="detail">Advisory bounds around a non-pushable branch.</span></td>
+          <td data-th="scandal-datafusion"><span class="st st-design">Design</span></td>
+          <td data-th="vortex-datafusion V3"><span class="st st-design">Design</span></td>
+          <td data-th="scandal-duckdb"><span class="st st-design">Design</span></td>
+          <td data-th="vortex-duckdb V3"><span class="st st-design">Design</span></td>
+        </tr>
+        <tr class="cat-row" data-cat="proj"><td colspan="5">Projection and nesting</td></tr>
+        <tr data-cat="proj">
+          <td data-th="Mechanism"><strong><a href="execution.html#nested">Struct sub-field pruning</a></strong><span class="detail">Core: recursive <code>FieldMask</code> through <code>Struct</code> and <code>List</code>.</span></td>
+          <td data-th="scandal-datafusion"><span class="st st-opt">Opt-in</span><span class="detail"><code>NestedFieldProjectionRule</code> sets the nested masks; without it a projected struct column is read whole</span></td>
+          <td data-th="vortex-datafusion V3"><span class="st st-test">Test-only</span></td>
+          <td data-th="scandal-duckdb"><span class="na">—</span><span class="detail">top-level column projection only</span></td>
+          <td data-th="vortex-duckdb V3"><span class="st st-opt">Opt-in</span></td>
+        </tr>
+        <tr data-cat="proj">
+          <td data-th="Mechanism"><strong><a href="execution.html#nested">Nested projection and UNNEST rules</a></strong><span class="detail">Core: <code>Emit::Unnest</code> with element-zone pruning.</span></td>
+          <td data-th="scandal-datafusion"><span class="st st-opt">Opt-in</span><span class="detail"><code>NestedFieldProjectionRule</code>, nested projection only; no <code>UNNEST</code> path</span></td>
+          <td data-th="vortex-datafusion V3"><span class="st st-test">Test-only</span><span class="detail"><code>VortexUnnestOptimizeRule</code></span></td>
+          <td data-th="scandal-duckdb"><span class="na">—</span><span class="detail">not wired</span></td>
+          <td data-th="vortex-duckdb V3"><span class="st st-opt">Opt-in</span><span class="detail"><code>TryPushdownUnnest</code>; needs V3Opt</span></td>
+        </tr>
+        <tr class="cat-row" data-cat="rewrite"><td colspan="5">Optimizer rewrites and access drivers</td></tr>
+        <tr data-cat="rewrite">
+          <td data-th="Mechanism"><strong><a href="plan.html#agg-ladder">Aggregate fold from statistics</a></strong><span class="detail">Core: <code>Emit::Aggregate</code>, folds at lazy-file, zone and struct level.</span></td>
+          <td data-th="scandal-datafusion"><span class="st st-opt">Opt-in</span><span class="detail"><code>AggregatePushdownRule</code> via <code>register_scandal_rules</code>, ungrouped only; the headline sweeps do not install it</span></td>
+          <td data-th="vortex-datafusion V3"><span class="st st-test">Test-only</span><span class="detail"><code>VortexAggregatePushdownRule</code></span></td>
+          <td data-th="scandal-duckdb"><span class="na">—</span><span class="detail">not wired</span></td>
+          <td data-th="vortex-duckdb V3"><span class="st st-opt">Opt-in</span><span class="detail">ungrouped, bare columns, V3</span></td>
+        </tr>
+        <tr data-cat="rewrite">
+          <td data-th="Mechanism"><strong><a href="plan.html#agg-ladder">GROUP BY folds, DISTINCT over a dictionary</a></strong><span class="detail">Core: <code>Emit::GroupBy</code>, constant-zone folds, values-only <code>DISTINCT</code>.</span></td>
+          <td data-th="scandal-datafusion"><span class="na">—</span><span class="detail"><code>AggregatePushdownRule</code> and <code>ScandalAggExec</code> decline grouped aggregates; <code>Emit::GroupBy</code> is reached only through <code>vortex_opt</code></span></td>
+          <td data-th="vortex-datafusion V3"><span class="st st-test">Test-only</span><span class="detail"><code>VortexGroupByExec</code></span></td>
+          <td data-th="scandal-duckdb"><span class="na">—</span><span class="detail">not wired</span></td>
+          <td data-th="vortex-duckdb V3"><span class="na">—</span><span class="detail">aggregate pushdown is ungrouped only (<code>aggregate_fn_pushdown.cpp</code>)</span></td>
+        </tr>
+        <tr data-cat="rewrite">
+          <td data-th="Mechanism"><strong><a href="plan.html#topk">Top-K zone order</a></strong><span class="detail">Core: advisory <code>PriorityOrder</code>.</span></td>
+          <td data-th="scandal-datafusion"><span class="st st-opt">Opt-in</span><span class="detail"><code>TopKZoneOrderRule</code>; ordering only</span></td>
+          <td data-th="vortex-datafusion V3"><span class="st st-test">Test-only</span><span class="detail"><code>VortexTopKOptimizeRule</code></span></td>
+          <td data-th="scandal-duckdb"><span class="na">—</span><span class="detail">not wired</span></td>
+          <td data-th="vortex-duckdb V3"><span class="na">—</span><span class="detail">no best-first zone order; DuckDB's top-N dynamic filter reaches the scan as a runtime filter</span></td>
+        </tr>
+        <tr data-cat="rewrite">
+          <td data-th="Mechanism"><strong><a href="plan.html#topk">Top-K late materialization</a></strong><span class="detail">Keys and row ids first, payload for the K winners.</span></td>
+          <td data-th="scandal-datafusion"><span class="st st-design">Design</span><span class="detail"><code>ScandalExec</code> has none</span></td>
+          <td data-th="vortex-datafusion V3"><span class="st st-test">Test-only</span><span class="detail"><code>VortexTopKOptimizeRule</code> into <code>VortexLateMaterializeExec</code></span></td>
+          <td data-th="scandal-duckdb"><span class="na">—</span></td>
+          <td data-th="vortex-duckdb V3"><span class="na">—</span><span class="detail">DuckDB's own late materialization (<code>fn.late_materialization = true</code>, set in every mode), not a ScanDAL path</span></td>
+        </tr>
+        <tr data-cat="rewrite">
+          <td data-th="Mechanism"><strong><a href="patterns.html#sorted-probe">SortedProbe join</a></strong><span class="detail">Core: <code>SortedProbe</code>. Semi and anti joins gallop through compressed keys.</span></td>
+          <td data-th="scandal-datafusion"><span class="st st-opt">Opt-in</span><span class="detail">cargo feature <code>probe</code> plus <code>SortedProbeJoinRule</code>; declines tables with deletes</span></td>
+          <td data-th="vortex-datafusion V3"><span class="na">—</span></td>
+          <td data-th="scandal-duckdb"><span class="na">—</span></td>
+          <td data-th="vortex-duckdb V3"><span class="na">—</span></td>
+        </tr>
+        <tr data-cat="rewrite">
+          <td data-th="Mechanism"><strong><a href="patterns.html#probe">Probe, Merge, Splitter</a></strong><span class="detail">Core drivers with no engine host of their own.</span></td>
+          <td data-th="scandal-datafusion"><span class="na">—</span><span class="detail">not wired; tests and benches call the core drivers directly</span></td>
+          <td data-th="vortex-datafusion V3"><span class="na">—</span></td>
+          <td data-th="scandal-duckdb"><span class="na">—</span><span class="detail">not wired</span></td>
+          <td data-th="vortex-duckdb V3"><span class="na">—</span></td>
+        </tr>
+        <tr data-cat="rewrite">
+          <td data-th="Mechanism"><strong><a href="patterns.html#deletes">Deletes</a></strong><span class="detail">Core: <code>Plan::Deleted</code>, <code>DeleteSource</code>.</span></td>
+          <td data-th="scandal-datafusion"><span class="st st-opt">Opt-in</span><span class="detail">cargo features: <code>duckdb</code> for <code>.duckdb</code> deletes, <code>iceberg</code> for positional and DV files through caller-built entries</span></td>
+          <td data-th="vortex-datafusion V3"><span class="st st-test">Test-only</span><span class="detail"><code>VortexAccessPlan</code> selections become <code>Plan::Deleted</code> (<code>selection_to_deletes</code>)</span></td>
+          <td data-th="scandal-duckdb"><span class="st st-live">Live</span><span class="detail"><code>scandal_duckdb</code> on a table with deleted rows: <code>DuckDbDeleteSource</code></span></td>
+          <td data-th="vortex-duckdb V3"><span class="st st-opt">Opt-in</span><span class="detail">DuckDB row selections become <code>Plan::Deleted</code> (<code>selection_to_deletes</code>)</span></td>
+        </tr>
+        <tr data-cat="rewrite">
+          <td data-th="Mechanism"><strong>Schema evolution</strong><span class="detail">Core: <code>RemapFieldTable</code>, which no lowerer constructs.</span></td>
+          <td data-th="scandal-datafusion"><span class="na">—</span><span class="detail">not wired; <code>RemapFieldTable</code> is built only by core tests</span></td>
+          <td data-th="vortex-datafusion V3"><span class="st st-test">Test-only</span><span class="detail"><code>PhysicalExprAdapter</code> and <code>VortexAccessPlan</code> in <code>vortex_opt/opener.rs</code></span></td>
+          <td data-th="scandal-duckdb"><span class="na">—</span></td>
+          <td data-th="vortex-duckdb V3"><span class="na">—</span></td>
+        </tr>
+        <tr data-cat="rewrite">
+          <td data-th="Mechanism"><strong>Reverse scan</strong><span class="detail">Only forward ordering exists.</span></td>
+          <td data-th="scandal-datafusion"><span class="st st-design">Design</span></td>
+          <td data-th="vortex-datafusion V3"><span class="st st-design">Design</span><span class="detail">forward <code>try_pushdown_sort</code> only</span></td>
+          <td data-th="scandal-duckdb"><span class="st st-design">Design</span></td>
+          <td data-th="vortex-duckdb V3"><span class="st st-design">Design</span></td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <section class="prose">
+    <h2 id="format-grid">Storage and table formats</h2>
+    <p>Every format lowers into the same <code>Plan</code> kinds through six traits: <code>LeafNode</code>, <code>LazyNode</code>, <code>EvidenceSource</code>, <code>FieldTable</code>, <code>NestedNode</code> and <code>DeleteSource</code>. Badges here say how a host reaches the capability. In <code>scandal-datafusion</code>, Iceberg, ORC and <code>.duckdb</code> sit behind cargo features (<code>default = []</code>), so they top out at Opt-in there. <code>scandal-duckdb</code> always builds the <code>.duckdb</code> reader, so what its <code>scandal_duckdb</code> function reaches is Live. The ORC column is a synthetic test container, not Apache ORC. Iceberg reads no manifests: it takes caller-built data-file entries.</p>
+  </section>
+
+  <div class="tbl-wide">
+    <div class="grid-controls" data-filter-target="tbl-formats">
+      <div class="seg" role="radiogroup" aria-label="Filter format capabilities">
+        <button type="button" role="radio" aria-checked="true" data-value="all">All</button>
+        <button type="button" role="radio" aria-checked="false" data-value="ir">Layout and lowering</button>
+        <button type="button" role="radio" aria-checked="false" data-value="io">I/O and caching</button>
+        <button type="button" role="radio" aria-checked="false" data-value="stats">Statistics and indexes</button>
+        <button type="button" role="radio" aria-checked="false" data-value="probe">Probes and compaction</button>
+      </div>
+      <span class="grid-count" aria-live="polite"></span>
+    </div>
+  </div>
+  <div class="tbl-scroll tbl-wide">
+    <table class="tbl stack grid-tbl" id="tbl-formats">
+      <thead>
+        <tr>
+          <th>Capability</th>
+          <th>Vortex<span class="detail"><code>scandal-vortex</code></span></th>
+          <th>Parquet<span class="detail"><code>scandal-parquet</code></span></th>
+          <th>Iceberg<span class="detail">feature <code>iceberg</code></span></th>
+          <th>ORC<span class="detail">feature <code>orc</code>, synthetic</span></th>
+          <th><code>.duckdb</code><span class="detail">feature <code>duckdb</code> in DataFusion; always in <code>scandal-duckdb</code></span></th>
+          <th>Custom<span class="detail"><code>Plan</code> traits</span></th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr class="cat-row" data-cat="ir"><td colspan="7">Layout and plan lowering</td></tr>
+        <tr data-cat="ir">
+          <td data-th="Capability"><strong><a href="interface.html#traits">Leaf decode</a></strong><span class="detail"><code>Plan::Leaf</code>, <code>LeafNode::{reads, decode}</code>.</span></td>
+          <td data-th="Vortex"><span class="st st-live">Live</span><span class="detail"><code>VortexFlatLeaf</code></span></td>
+          <td data-th="Parquet"><span class="st st-live">Live</span><span class="detail">page-level column-chunk leaf</span></td>
+          <td data-th="Iceberg"><span class="st st-opt">Opt-in</span><span class="detail">delegates to Vortex or Parquet data-file leaves</span></td>
+          <td data-th="ORC (synthetic)"><span class="st st-test">Test-only</span><span class="detail">the only decoder reads the <code>SCORC001</code> container; <code>OrcGroup::execute</code> bails</span></td>
+          <td data-th=".duckdb"><span class="st st-live">Live</span><span class="detail"><code>DuckDbColumnLeaf</code>, DuckDB column vectors. Live through <code>scandal_duckdb</code>; opt-in through the <code>duckdb</code> feature in DataFusion</span></td>
+          <td data-th="Custom format"><span class="detail">implement <code>LeafNode</code></span></td>
+        </tr>
+        <tr data-cat="ir">
+          <td data-th="Capability"><strong><a href="interface.html#traits">Lazy struct pruning</a></strong><span class="detail"><code>Plan::Struct</code>, <code>FieldTable::fields(masks)</code> builds only projected children.</span></td>
+          <td data-th="Vortex"><span class="st st-live">Live</span><span class="detail"><code>VortexFieldTable</code></span></td>
+          <td data-th="Parquet"><span class="st st-live">Live</span><span class="detail"><code>ParquetRowGroupFieldTable</code></span></td>
+          <td data-th="Iceberg"><span class="st st-opt">Opt-in</span><span class="detail">delegates to the data file's <code>FieldTable</code>; no schema-ID logic</span></td>
+          <td data-th="ORC (synthetic)"><span class="st st-test">Test-only</span><span class="detail"><code>OrcStripeFieldTable</code></span></td>
+          <td data-th=".duckdb"><span class="st st-live">Live</span><span class="detail"><code>DuckDbFieldTable</code>. Live through <code>scandal_duckdb</code>; opt-in through the <code>duckdb</code> feature in DataFusion</span></td>
+          <td data-th="Custom format"><span class="detail">implement <code>FieldTable</code></span></td>
+        </tr>
+        <tr data-cat="ir">
+          <td data-th="Capability"><strong><a href="execution.html#dict-pushdown">Shared dictionaries</a></strong><span class="detail"><code>Plan::Dict</code>, <code>ShareId</code>.</span></td>
+          <td data-th="Vortex"><span class="st st-live">Live</span><span class="detail">retained values, <code>all_values_referenced</code></span></td>
+          <td data-th="Parquet"><span class="st st-live">Live</span><span class="detail">only when every page is dictionary-encoded (<code>encoding_stats</code>)</span></td>
+          <td data-th="Iceberg"><span class="st st-opt">Opt-in</span><span class="detail">inherited from the data file</span></td>
+          <td data-th="ORC (synthetic)"><span class="st st-design">Design</span></td>
+          <td data-th=".duckdb"><span class="na">—</span><span class="detail">decodes dictionary segments flat; no <code>Plan::Dict</code></span></td>
+          <td data-th="Custom format"><span class="detail">lower to <code>Plan::Dict</code></span></td>
+        </tr>
+        <tr data-cat="ir">
+          <td data-th="Capability"><strong><a href="execution.html#nested">Nested lists and repeated fields</a></strong><span class="detail"><code>Plan::List</code> and <code>Plan::Nested</code>.</span></td>
+          <td data-th="Vortex"><span class="st st-live">Live</span><span class="detail"><code>Plan::List</code> two-wave offsets</span></td>
+          <td data-th="Parquet"><span class="st st-live">Live</span><span class="detail"><code>ShreddedPack</code>, Dremel levels in parent coordinates</span></td>
+          <td data-th="Iceberg"><span class="st st-opt">Opt-in</span><span class="detail">inherited from the data file</span></td>
+          <td data-th="ORC (synthetic)"><span class="na">—</span><span class="detail">flat only; <code>OrcGroup</code> is a stub</span></td>
+          <td data-th=".duckdb"><span class="na">—</span><span class="detail">flat scalar types only</span></td>
+          <td data-th="Custom format"><span class="detail"><code>Plan::List</code> or <code>NestedNode</code></span></td>
+        </tr>
+        <tr data-cat="ir">
+          <td data-th="Capability"><strong><a href="vortex.html">Lazy open</a></strong><span class="detail"><code>Plan::Lazy</code>, <code>LazyNode</code>, suffix reads.</span></td>
+          <td data-th="Vortex"><span class="st st-opt">Opt-in</span><span class="detail"><code>VortexLazyTableFile</code>, footer tail in one round trip; DataFusion only through <code>try_from_lazy_files</code> (default registration reads footers eagerly), and the <code>vortex-duckdb</code> V3 table scan</span></td>
+          <td data-th="Parquet"><span class="st st-opt">Opt-in</span><span class="detail">lazy footer plus page-index suffix fetch, through <code>try_from_lazy_files</code></span></td>
+          <td data-th="Iceberg"><span class="st st-opt">Opt-in</span><span class="detail"><code>IcebergSnapshotNode</code> is a <code>LazyNode</code> with no <code>summarize</code>; prunes on caller-supplied <code>min_key</code> and <code>max_key</code>; reads no manifest files</span></td>
+          <td data-th="ORC (synthetic)"><span class="st st-test">Test-only</span><span class="detail">synthetic container</span></td>
+          <td data-th=".duckdb"><span class="st st-test">Test-only</span><span class="detail"><code>DuckDbLazyRowGroup</code> only under the <code>lazy_row_groups</code> open presets, which no host selects; DataFusion's <code>s3()</code> preset reads header and metadata in one round trip</span></td>
+          <td data-th="Custom format"><span class="detail">implement <code>LazyNode</code></span></td>
+        </tr>
+        <tr data-cat="ir">
+          <td data-th="Capability"><strong><a href="patterns.html#deletes">Deletes</a></strong><span class="detail"><code>Plan::Deleted</code>, <code>DeleteSource</code>.</span></td>
+          <td data-th="Vortex"><span class="st st-opt">Opt-in</span><span class="detail"><code>SelectionDeleteSource</code>, dense mask or sparse keep; built from row selections by <code>vortex-duckdb</code> V3 and by <code>vortex_opt</code> in tests</span></td>
+          <td data-th="Parquet"><span class="st st-opt">Opt-in</span><span class="detail">wrapped by a table layer's <code>Plan::Deleted</code></span></td>
+          <td data-th="Iceberg"><span class="st st-opt">Opt-in</span><span class="detail"><code>PosDeleteSource</code>, Puffin <code>PuffinDv</code>; equality deletes rejected</span></td>
+          <td data-th="ORC (synthetic)"><span class="na">—</span></td>
+          <td data-th=".duckdb"><span class="st st-live">Live</span><span class="detail"><code>DuckDbDeleteSource</code>. Live through <code>scandal_duckdb</code>; opt-in through the <code>duckdb</code> feature in DataFusion</span></td>
+          <td data-th="Custom format"><span class="detail">implement <code>DeleteSource</code></span></td>
+        </tr>
+        <tr data-cat="ir">
+          <td data-th="Capability"><strong>Schema evolution</strong><span class="detail"><code>RemapFieldTable</code>: exists in core, no lowerer constructs it.</span></td>
+          <td data-th="Vortex"><span class="st st-design">Design</span></td>
+          <td data-th="Parquet"><span class="st st-design">Design</span></td>
+          <td data-th="Iceberg"><span class="st st-design">Design</span></td>
+          <td data-th="ORC (synthetic)"><span class="st st-design">Design</span></td>
+          <td data-th=".duckdb"><span class="st st-design">Design</span></td>
+          <td data-th="Custom format"><span class="detail">wrap a <code>FieldTable</code> in <code>RemapFieldTable</code> (core tests only)</span></td>
+        </tr>
+        <tr class="cat-row" data-cat="io"><td colspan="7">I/O and caching</td></tr>
+        <tr data-cat="io">
+          <td data-th="Capability"><strong><a href="io.html#coalesce">Coalescing</a></strong><span class="detail">Core <code>Demand::plan_coalesced_range</code> in the scheduler; every format's <code>LeafNode::reads</code> feeds it.</span></td>
+          <td data-th="Vortex"><span class="st st-live">Live</span></td>
+          <td data-th="Parquet"><span class="st st-live">Live</span></td>
+          <td data-th="Iceberg"><span class="st st-opt">Opt-in</span><span class="detail">delete (Puffin) and data ranges</span></td>
+          <td data-th="ORC (synthetic)"><span class="st st-test">Test-only</span></td>
+          <td data-th=".duckdb"><span class="st st-live">Live</span><span class="detail">Live through <code>scandal_duckdb</code>; opt-in through the <code>duckdb</code> feature in DataFusion</span></td>
+          <td data-th="Custom format"><span class="detail">automatic from <code>LeafNode::reads</code></span></td>
+        </tr>
+        <tr data-cat="io">
+          <td data-th="Capability"><strong><a href="io.html#cache">Block cache</a></strong><span class="detail">Byte-level and format-agnostic; a tail block or a small whole file goes to the pinned Footer tier. Needs a host-supplied <code>ScanRuntime</code>.</span></td>
+          <td data-th="Vortex"><span class="st st-opt">Opt-in</span></td>
+          <td data-th="Parquet"><span class="st st-opt">Opt-in</span></td>
+          <td data-th="Iceberg"><span class="st st-opt">Opt-in</span></td>
+          <td data-th="ORC (synthetic)"><span class="st st-test">Test-only</span><span class="detail">synthetic container</span></td>
+          <td data-th=".duckdb"><span class="st st-opt">Opt-in</span></td>
+          <td data-th="Custom format"><span class="detail">automatic inside the scheduler</span></td>
+        </tr>
+        <tr data-cat="io">
+          <td data-th="Capability"><strong><a href="io.html#devices">GPU placement</a></strong><span class="detail"><code>MemoryPlacement::Device</code> is plumbed in <code>io/</code> and <code>budget/</code> only.</span></td>
+          <td data-th="Vortex"><span class="st st-design">Design</span><span class="detail">no device driver</span></td>
+          <td data-th="Parquet"><span class="st st-design">Design</span><span class="detail">needs a GPU page decoder</span></td>
+          <td data-th="Iceberg"><span class="st st-design">Design</span><span class="detail">delegates to the data file</span></td>
+          <td data-th="ORC (synthetic)"><span class="na">—</span></td>
+          <td data-th=".duckdb"><span class="na">—</span></td>
+          <td data-th="Custom format"><span class="detail">request <code>Device</code> from a <code>LeafNode</code></span></td>
+        </tr>
+        <tr class="cat-row" data-cat="stats"><td colspan="7">Statistics and indexes</td></tr>
+        <tr data-cat="stats">
+          <td data-th="Capability"><strong><a href="plan.html#falsify">Zone statistics: falsify, satisfy</a></strong><span class="detail"><code>EvidenceSource</code>, <code>ZoneBounds::{Fixed, Ragged}</code>.</span></td>
+          <td data-th="Vortex"><span class="st st-live">Live</span><span class="detail"><code>VortexFileZoneSource</code> over 8,192-row zones</span></td>
+          <td data-th="Parquet"><span class="st st-live">Live</span><span class="detail">row-group and <code>ColumnIndex</code> statistics</span></td>
+          <td data-th="Iceberg"><span class="st st-opt">Opt-in</span><span class="detail">caller-supplied key bounds; no manifest parsing</span></td>
+          <td data-th="ORC (synthetic)"><span class="st st-test">Test-only</span><span class="detail">synthetic container</span></td>
+          <td data-th=".duckdb"><span class="st st-live">Live</span><span class="detail">row-group statistics; proving in covered by <code>duckdb_format_e2e.rs</code>. Live through <code>scandal_duckdb</code>; opt-in through the <code>duckdb</code> feature in DataFusion</span></td>
+          <td data-th="Custom format"><span class="detail">implement <code>EvidenceSource</code></span></td>
+        </tr>
+        <tr data-cat="stats">
+          <td data-th="Capability"><strong><a href="plan.html#satisfy">Secondary index, Bloom filter</a></strong><span class="detail">The core's ROI gate fronts <code>EvidenceSource::eval_index</code>; no format implements it.</span></td>
+          <td data-th="Vortex"><span class="st st-design">Design</span></td>
+          <td data-th="Parquet"><span class="st st-live">Live</span><span class="detail">split-block Bloom filters (<code>ParquetBloomStore</code>) inside row-group falsify</span></td>
+          <td data-th="Iceberg"><span class="st st-opt">Opt-in</span><span class="detail">reuses the Parquet Bloom store</span></td>
+          <td data-th="ORC (synthetic)"><span class="st st-design">Design</span></td>
+          <td data-th=".duckdb"><span class="st st-design">Design</span></td>
+          <td data-th="Custom format"><span class="detail">implement <code>eval_index</code></span></td>
+        </tr>
+        <tr data-cat="stats">
+          <td data-th="Capability"><strong><a href="plan.html#agg-ladder">Zero-I/O aggregate folding</a></strong><span class="detail"><code>eval_aggregate</code>, <code>summarize</code>; reached through the opt-in host rules.</span></td>
+          <td data-th="Vortex"><span class="st st-opt">Opt-in</span><span class="detail"><code>COUNT</code>, <code>MIN</code>, <code>MAX</code>, <code>SUM</code></span></td>
+          <td data-th="Parquet"><span class="st st-opt">Opt-in</span><span class="detail"><code>COUNT</code>, <code>MIN</code>, <code>MAX</code>; the format has no <code>SUM</code></span></td>
+          <td data-th="Iceberg"><span class="st st-opt">Opt-in</span><span class="detail"><code>MIN</code> and <code>MAX</code> from the stat binding; the manifest <code>eval_aggregate</code> returns <code>None</code></span></td>
+          <td data-th="ORC (synthetic)"><span class="st st-test">Test-only</span><span class="detail"><code>COUNT</code>, <code>MIN</code>, <code>MAX</code>; no <code>SUM</code></span></td>
+          <td data-th=".duckdb"><span class="st st-opt">Opt-in</span><span class="detail">answered with no GETs</span></td>
+          <td data-th="Custom format"><span class="detail">implement <code>eval_aggregate</code></span></td>
+        </tr>
+        <tr data-cat="stats">
+          <td data-th="Capability"><strong><a href="plan.html#falsify">Nested element zone maps</a></strong><span class="detail"><code>ScanQuery</code> narrows struct and list filters.</span></td>
+          <td data-th="Vortex"><span class="st st-opt">Opt-in</span><span class="detail">needs a <code>VortexQueryPlan</code>: the <code>vortex-duckdb</code> V3 scan, or <code>vortex_opt</code> in tests; the default <code>VortexPlanBuilder</code> path in DataFusion and <code>scandal-duckdb</code> attaches no <code>ScanQuery</code></span></td>
+          <td data-th="Parquet"><span class="na">—</span><span class="detail">none in Dremel pages</span></td>
+          <td data-th="Iceberg"><span class="na">—</span><span class="detail">top-level and struct leaves only</span></td>
+          <td data-th="ORC (synthetic)"><span class="na">—</span></td>
+          <td data-th=".duckdb"><span class="na">—</span></td>
+          <td data-th="Custom format"><span class="detail"><code>VortexLowerCx::scan_query()</code></span></td>
+        </tr>
+        <tr class="cat-row" data-cat="probe"><td colspan="7">Random access, probes and compaction</td></tr>
+        <tr data-cat="probe">
+          <td data-th="Capability"><strong><a href="execution.html#late">Row-granular seek</a></strong><span class="detail"><code>SeekGranularity</code>, sparse <code>IncludeByIndex</code>.</span></td>
+          <td data-th="Vortex"><span class="st st-live">Live</span><span class="detail"><code>SeekGranularity::Row</code></span></td>
+          <td data-th="Parquet"><span class="st st-live">Live</span><span class="detail">page-granular with <code>OffsetIndex</code>; row-group fallback without it</span></td>
+          <td data-th="Iceberg"><span class="st st-opt">Opt-in</span><span class="detail">depends on the data file</span></td>
+          <td data-th="ORC (synthetic)"><span class="st st-test">Test-only</span><span class="detail"><code>SeekGranularity::Row</code></span></td>
+          <td data-th=".duckdb"><span class="st st-live">Live</span><span class="detail"><code>SeekGranularity::Row</code>. Live through <code>scandal_duckdb</code>; opt-in through the <code>duckdb</code> feature in DataFusion</span></td>
+          <td data-th="Custom format"><span class="detail">declare <code>SeekGranularity</code></span></td>
+        </tr>
+        <tr data-cat="probe">
+          <td data-th="Capability"><strong><a href="patterns.html#sorted-probe">Compressed-domain SortedProbe</a></strong><span class="detail"><code>LeafNode::probe_sorted</code>.</span></td>
+          <td data-th="Vortex"><span class="st st-opt">Opt-in</span><span class="detail">natively on <code>ALP</code>, <code>FSST</code>, <code>RunEnd</code> and <code>Dict</code>; <code>FoR</code> and other integer encodings get an endpoint clamp, then decode</span></td>
+          <td data-th="Parquet"><span class="st st-opt">Opt-in</span><span class="detail">page-index gallop, dictionary-page search</span></td>
+          <td data-th="Iceberg"><span class="st st-design">Design</span><span class="detail">no <code>probe_sorted</code></span></td>
+          <td data-th="ORC (synthetic)"><span class="st st-design">Design</span><span class="detail">no <code>probe_sorted</code></span></td>
+          <td data-th=".duckdb"><span class="st st-test">Test-only</span><span class="detail"><code>probe_sorted</code> in <code>plan.rs</code></span></td>
+          <td data-th="Custom format"><span class="detail">implement <code>probe_sorted</code></span></td>
+        </tr>
+        <tr data-cat="probe">
+          <td data-th="Capability"><strong><a href="patterns.html#merge">Zero-recompression Merge</a></strong><span class="detail"><code>MergeProgress::PassthroughZone</code>.</span></td>
+          <td data-th="Vortex"><span class="st st-test">Test-only</span><span class="detail"><code>VortexPassthroughWriter</code></span></td>
+          <td data-th="Parquet"><span class="st st-design">Design</span><span class="detail">raw row-group passthrough writer not built</span></td>
+          <td data-th="Iceberg"><span class="na">—</span></td>
+          <td data-th="ORC (synthetic)"><span class="na">—</span></td>
+          <td data-th=".duckdb"><span class="st st-test">Test-only</span><span class="detail"><code>DuckDbMergeExt</code>, mixed Vortex and <code>.duckdb</code> runs</span></td>
+          <td data-th="Custom format"><span class="detail">any sorted <code>Plan</code> feeds <code>Merge</code></span></td>
+        </tr>
+        <tr data-cat="probe">
+          <td data-th="Capability"><strong>Reverse-order decode</strong><span class="detail">Backward canonicalization in the encodings.</span></td>
+          <td data-th="Vortex"><span class="st st-design">Design</span></td>
+          <td data-th="Parquet"><span class="na">—</span></td>
+          <td data-th="Iceberg"><span class="st st-design">Design</span></td>
+          <td data-th="ORC (synthetic)"><span class="na">—</span></td>
+          <td data-th=".duckdb"><span class="na">—</span></td>
+          <td data-th="Custom format"><span class="detail">optional hook</span></td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <section class="prose">
+    <h2 id="limits">Limits</h2>
+    <ul>
+      <li>The grids were read from the code, not run. A badge says a path exists and who reaches it, not that it is fast.</li>
+      <li>Not audited: the core's own column, storage-aware sizing presets, per-format <code>PriorityOrder</code>, and the details of the Iceberg column beyond its feature gate.</li>
+      <li>The Parquet-versus-Vortex-file gap and other results are in <a href="evidence.html">chapter 8</a>, not here.</li>
+    </ul>
+  </section>
+</main>
+<div id="sp-chapter-foot"></div>
+
+<script src="data.js"></script>
+<script src="glossary.js"></script>
+<script src="glossary/why.js"></script>
+<script src="glossary/plan.js"></script>
+<script src="glossary/execution.js"></script>
+<script src="glossary/io.js"></script>
+<script src="glossary/patterns.js"></script>
+<script src="glossary/evidence.js"></script>
+<script src="shell.js"></script>
+<script src="fig.js"></script>
+<script src="figs/matrix.js"></script>
+</body>
+</html>

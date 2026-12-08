@@ -819,10 +819,10 @@ impl SkippedPageDecoder {
                     .ok_or_else(|| vortex_err!("Expected Primitive VarBin offsets"))?;
                 let get_off = |i: usize| -> usize {
                     match offs_prim.ptype() {
-                        PType::I32 => offs_prim.as_slice::<i32>()[i] as usize,
-                        PType::I64 => offs_prim.as_slice::<i64>()[i] as usize,
-                        PType::U32 => offs_prim.as_slice::<u32>()[i] as usize,
-                        PType::U64 => offs_prim.as_slice::<u64>()[i] as usize,
+                        PType::I32 => usize::try_from(offs_prim.as_slice::<i32>()[i]).unwrap_or(0),
+                        PType::I64 => usize::try_from(offs_prim.as_slice::<i64>()[i]).unwrap_or(0),
+                        PType::U32 => usize::try_from(offs_prim.as_slice::<u32>()[i]).unwrap_or(0),
+                        PType::U64 => usize::try_from(offs_prim.as_slice::<u64>()[i]).unwrap_or(0),
                         _ => 0,
                     }
                 };
@@ -1561,10 +1561,7 @@ impl SkippedPageDecoder {
                 _ => None,
             };
             if let Some(w) = elem_width {
-                let need = page_valid
-                    .present_count()
-                    .checked_mul(w)
-                    .unwrap_or(usize::MAX);
+                let need = page_valid.present_count().saturating_mul(w);
                 vortex_ensure!(values.len() >= need, "Truncated PLAIN {phys:?} page");
                 let sub_bytes = values.slice((r.start * w)..(r.end * w));
                 let sub_valid = match page_valid {
@@ -1626,10 +1623,7 @@ impl SkippedPageDecoder {
         match (phys, encoding) {
             // 1. O(|S|) direct byte-offset gather on PLAIN fixed-width primitives & decimals!
             (PhysicalType::INT32, Encoding::PLAIN) => {
-                let need = page_valid
-                    .present_count()
-                    .checked_mul(4)
-                    .unwrap_or(usize::MAX);
+                let need = page_valid.present_count().saturating_mul(4);
                 vortex_ensure!(values.len() >= need, "Truncated PLAIN INT32 page");
                 let mut gathered = Vec::with_capacity(sel_present);
                 for &p_idx in &present_indices {
@@ -1656,10 +1650,7 @@ impl SkippedPageDecoder {
                 }
             }
             (PhysicalType::INT64, Encoding::PLAIN) => {
-                let need = page_valid
-                    .present_count()
-                    .checked_mul(8)
-                    .unwrap_or(usize::MAX);
+                let need = page_valid.present_count().saturating_mul(8);
                 vortex_ensure!(values.len() >= need, "Truncated PLAIN INT64 page");
                 let mut gathered = Vec::with_capacity(sel_present);
                 for &p_idx in &present_indices {
@@ -1701,10 +1692,7 @@ impl SkippedPageDecoder {
                 }
             }
             (PhysicalType::FLOAT, Encoding::PLAIN) => {
-                let need = page_valid
-                    .present_count()
-                    .checked_mul(4)
-                    .unwrap_or(usize::MAX);
+                let need = page_valid.present_count().saturating_mul(4);
                 vortex_ensure!(values.len() >= need, "Truncated PLAIN FLOAT page");
                 let mut gathered = Vec::with_capacity(sel_present);
                 for &p_idx in &present_indices {
@@ -1724,10 +1712,7 @@ impl SkippedPageDecoder {
                 .into_array())
             }
             (PhysicalType::DOUBLE, Encoding::PLAIN) => {
-                let need = page_valid
-                    .present_count()
-                    .checked_mul(8)
-                    .unwrap_or(usize::MAX);
+                let need = page_valid.present_count().saturating_mul(8);
                 vortex_ensure!(values.len() >= need, "Truncated PLAIN DOUBLE page");
                 let mut gathered = Vec::with_capacity(sel_present);
                 for &p_idx in &present_indices {
@@ -1906,10 +1891,7 @@ impl SkippedPageDecoder {
             (PhysicalType::FIXED_LEN_BYTE_ARRAY, Encoding::PLAIN) => {
                 let width = usize::try_from(fixed_type_len)
                     .map_err(|e| vortex_err!("Invalid FIXED_LEN_BYTE_ARRAY length: {e}"))?;
-                let need = page_valid
-                    .present_count()
-                    .checked_mul(width)
-                    .unwrap_or(usize::MAX);
+                let need = page_valid.present_count().saturating_mul(width);
                 vortex_ensure!(
                     values.len() >= need,
                     "Truncated PLAIN FIXED_LEN_BYTE_ARRAY page"

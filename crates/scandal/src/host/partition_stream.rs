@@ -9,7 +9,6 @@ use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Instant;
 
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
@@ -18,37 +17,37 @@ use vortex_array::ExecutionCtx;
 use vortex_arrow::{ArrowExportOptions, CompactBuffers};
 use vortex_error::VortexResult;
 
-use crate::scan::{Progress, Scan, Worker};
+use crate::scan::{DriveStep, Scan, Worker, WorkerExecutor};
+use crate::sync::WaitRegistration;
 
-use super::dynamic_filter::DynamicFilter;
+use super::lease::StreamLease;
 use super::shared_pump::{IoPumpMetrics, PartitionLease, SharedIoPump};
 use super::stream::array_to_record_batch;
 use super::telemetry::HostScanTelemetry;
 
-/// Optional lightweight callback invoked on each `PartitionStream::poll_next` so host engines
-/// (e.g. DataFusion 56 `DynamicFilterPhysicalExpr`) can synchronize HashJoin build bounds into
-/// `scandal`'s lock-free [`DynamicFilter`] mid-flight.
-pub type DynamicFilterSyncHook = Arc<dyn Fn(&DynamicFilter) + Send + Sync>;
+#[derive(Debug)]
+enum PartitionState {
+    Active(Box<Worker>),
+    Finished,
+}
 
 /// Per-partition async `RecordBatch` stream sharing a common `Arc<Scan>` and `Arc<SharedIoPump>`.
 pub struct PartitionStream {
     scan: Arc<Scan>,
     pump: Arc<SharedIoPump>,
     lease: PartitionLease,
-    worker: Option<Worker>,
-    on_poll_hook: Option<DynamicFilterSyncHook>,
+    stream_lease: Option<StreamLease>,
+    parked_registration: Option<WaitRegistration>,
+    state: PartitionState,
     export_opts: ArrowExportOptions,
     exec_ctx: ExecutionCtx,
     cached_schema: Option<SchemaRef>,
-    started_at: Instant,
-    finished: bool,
 }
 
 impl fmt::Debug for PartitionStream {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PartitionStream")
-            .field("finished", &self.finished)
-            .field("has_hook", &self.on_poll_hook.is_some())
+            .field("finished", &matches!(self.state, PartitionState::Finished))
             .finish_non_exhaustive()
     }
 }
@@ -65,28 +64,27 @@ impl PartitionStream {
             scan,
             pump,
             lease,
-            worker: Some(worker),
-            on_poll_hook: None,
+            stream_lease: None,
+            parked_registration: None,
+            state: PartitionState::Active(Box::new(worker)),
             export_opts,
             exec_ctx,
             cached_schema: None,
-            started_at: Instant::now(),
-            finished: false,
         }
+    }
+
+    /// Attaches a per-scan RAII [`StreamLease`] so dropping all sibling partition streams early
+    /// immediately cancels this [`Scan`] even when sharing a multi-scan [`SharedIoPump`].
+    #[must_use]
+    pub fn with_stream_lease(mut self, lease: StreamLease) -> Self {
+        self.stream_lease = Some(lease);
+        self
     }
 
     /// Pre-populates the partition stream's Arrow `SchemaRef` (matching DataFusion `RecordBatchStream::schema()`).
     #[must_use]
     pub fn with_schema(mut self, schema: SchemaRef) -> Self {
         self.cached_schema = Some(schema);
-        self
-    }
-
-    /// Attaches a lightweight `on_poll` synchronization hook called before stepping the worker
-    /// (e.g., polling DataFusion 56's `DynamicFilterPhysicalExpr` generation and updating [`DynamicFilter`]).
-    #[must_use]
-    pub fn with_on_poll_hook(mut self, hook: DynamicFilterSyncHook) -> Self {
-        self.on_poll_hook = Some(hook);
         self
     }
 
@@ -108,12 +106,6 @@ impl PartitionStream {
         &self.pump
     }
 
-    /// Returns the shared runtime [`DynamicFilter`] handle.
-    #[must_use]
-    pub fn dynamic_filter(&self) -> &Arc<DynamicFilter> {
-        self.scan.runtime_filter()
-    }
-
     /// Returns a live [`HostScanTelemetry`] snapshot aggregated across all partitions of `scan`.
     #[must_use]
     pub fn telemetry(&self) -> HostScanTelemetry {
@@ -127,66 +119,71 @@ impl PartitionStream {
     }
 }
 
+struct PumpExecutor<'a>(&'a Arc<SharedIoPump>);
+
+impl WorkerExecutor for PumpExecutor<'_> {
+    #[inline]
+    fn kick_io(&mut self) {
+        self.0.kick();
+    }
+}
+
 impl Stream for PartitionStream {
     type Item = VortexResult<RecordBatch>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = &mut *self;
-        if this.finished {
+        this.parked_registration = None;
+        if matches!(this.state, PartitionState::Finished) {
             return Poll::Ready(None);
         }
 
-        if let Some(ref hook) = this.on_poll_hook {
-            hook(this.scan.runtime_filter());
-        }
-
         loop {
-            let Some(ref mut worker) = this.worker else {
-                this.finished = true;
-                this.lease.mark_completed_cleanly();
-                this.lease.release();
+            let PartitionState::Active(ref mut worker) = this.state else {
                 return Poll::Ready(None);
             };
 
-            let now_ns = u64::try_from(this.started_at.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            match worker.step(now_ns) {
-                Ok(Progress::Batch(arr)) => {
+            let mut exec = PumpExecutor(&this.pump);
+            match worker.drive(&mut this.exec_ctx, &mut exec) {
+                Ok(DriveStep::Batch(arr)) => {
                     if arr.is_empty() {
                         continue;
                     }
                     let res = array_to_record_batch(arr, &this.export_opts, &mut this.exec_ctx);
-                    if let Ok(ref rb) = res
+                    if let Ok(rb) = &res
                         && this.cached_schema.is_none()
                     {
                         this.cached_schema = Some(rb.schema());
                     }
                     return Poll::Ready(Some(res));
                 }
-                Ok(Progress::Yield) => {
-                    continue;
-                }
-                Ok(Progress::Blocked(waiter)) => {
-                    // Kick the shared pump first (for synchronous drivers in `SharedRuntime` mode,
-                    // `kick()` completes `PhysicalRead`s inline so `waiter.register(...)` immediately
-                    // observes the advanced epoch and loops with zero task suspension!).
+                Ok(DriveStep::Blocked(waiter)) => {
                     this.pump.kick();
-                    if waiter.register(cx.waker().clone()) {
-                        continue;
+                    match waiter.register_scoped(cx.waker().clone()) {
+                        None => continue,
+                        Some(reg) => {
+                            this.parked_registration = Some(reg);
+                            return Poll::Pending;
+                        }
                     }
-                    return Poll::Pending;
                 }
-                Ok(Progress::Done) => {
-                    this.worker = None;
-                    this.finished = true;
+                Ok(DriveStep::Done) => {
+                    this.state = PartitionState::Finished;
                     this.lease.mark_completed_cleanly();
                     this.lease.release();
+                    if let Some(sl) = &mut this.stream_lease {
+                        sl.mark_completed_cleanly();
+                        sl.release();
+                    }
                     return Poll::Ready(None);
                 }
                 Err(e) => {
-                    this.worker = None;
-                    this.finished = true;
+                    this.state = PartitionState::Finished;
                     this.scan.cancel();
                     this.lease.release();
+                    if let Some(sl) = &mut this.stream_lease {
+                        sl.release();
+                    }
                     return Poll::Ready(Some(Err(e)));
                 }
             }
@@ -196,9 +193,13 @@ impl Stream for PartitionStream {
 
 impl Drop for PartitionStream {
     fn drop(&mut self) {
-        // Drop our `Worker` FIRST so its held `SpanGuard` / `PendingIo` / `SegmentPermit`s release
-        // immediately before releasing the `PartitionLease`.
-        self.worker = None;
+        // Drop any parked waker registration and our `Worker` FIRST so held `SpanGuard` /
+        // `PendingIo` / `SegmentPermit`s release before releasing the stream and pump leases.
+        self.parked_registration = None;
+        self.state = PartitionState::Finished;
         self.lease.release();
+        if let Some(sl) = &mut self.stream_lease {
+            sl.release();
+        }
     }
 }

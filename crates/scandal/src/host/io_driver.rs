@@ -1,24 +1,33 @@
 //! Pluggable sans-IO -> host storage driver bridge (`HostIoDriver`, `MemoryObjectDriver`,
 //! `ObjectStoreDriver`, `LocalFileDriver`).
 
+#[cfg(unix)]
+use core::ffi::{c_int, c_void};
 use std::fmt;
 use std::fs::File;
+use std::io;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use futures::future::BoxFuture;
-use futures::stream::{FuturesUnordered, StreamExt};
+use futures::stream::{BoxStream, FuturesUnordered, StreamExt};
 use object_store::path::Path as ObjectPath;
 use object_store::{GetOptions, GetRange, ObjectStore};
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
+use tokio::runtime::Handle as TokioHandle;
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::{Alignment, ByteBuffer, ByteBufferMut};
 use vortex_error::{SharedVortexResult, vortex_err};
 
-use crate::io::{ByteRead, IoScheduler, ObjectId, PhysicalRead, ReadResult};
+use crate::io::{ByteRead, IoScheduler, ObjectId, PhysicalRead, PhysicalReadId, ReadResult};
+
+/// Stream of `(PhysicalReadId, SharedVortexResult<ReadResult>)` completions yielded as each
+/// individual read in a [`HostIoDriver::execute_batch`] submission finishes.
+pub type HostIoBatchStream =
+    BoxStream<'static, (PhysicalReadId, SharedVortexResult<ReadResult>)>;
 
 /// Host I/O execution adapter bridging `scandal`'s sans-IO [`IoScheduler`] to async or blocking storage.
 pub trait HostIoDriver: Send + Sync + fmt::Debug + 'static {
@@ -43,9 +52,27 @@ pub trait HostIoDriver: Send + Sync + fmt::Debug + 'static {
         pr: PhysicalRead,
     ) -> BoxFuture<'a, SharedVortexResult<ReadResult>>;
 
+    /// Submits a batch of popped [`PhysicalRead`]s together and yields each `(PhysicalReadId, result)`
+    /// as soon as it completes (avoiding per-read async task spawns when the underlying storage
+    /// supports multi-range batching such as `VortexReadAt::read_ranges`).
+    fn execute_batch(self: Arc<Self>, reads: Vec<PhysicalRead>) -> HostIoBatchStream {
+        let futs: FuturesUnordered<_> = reads
+            .into_iter()
+            .map(move |pr| {
+                let driver = Arc::clone(&self);
+                let id = pr.id;
+                async move { (id, driver.execute_read(pr).await) }
+            })
+            .collect();
+        Box::pin(futs)
+    }
+
     /// Drains up to `max_batch` queued [`PhysicalRead`]s from `scheduler` and completes them synchronously.
     /// Returns the number of physical reads completed.
     fn drive_sync(&self, scheduler: &IoScheduler, max_batch: usize) -> usize;
+
+    /// Releases any driver-internal file descriptor, path entry, or memory buffer associated with `id`.
+    fn unregister_object(&self, _id: ObjectId) {}
 
     /// Drains up to `max_batch` queued [`PhysicalRead`]s from `scheduler` and completes them asynchronously.
     /// Returns the number of physical reads completed.
@@ -102,6 +129,20 @@ impl MemoryObjectDriver {
         self.objects
             .write()
             .insert(id, (data, Arc::new(ObjectCounter::default())));
+    }
+
+    /// Removes the in-memory object buffer bound to `id`, dropping its backing [`Bytes`] outside the lock.
+    pub fn unregister(&self, id: ObjectId) -> bool {
+        let removed = self.objects.write().remove(&id);
+        let was_present = removed.is_some();
+        drop(removed);
+        was_present
+    }
+
+    /// Number of currently registered in-memory objects.
+    #[must_use]
+    pub fn registered_count(&self) -> usize {
+        self.objects.read().len()
     }
 
     /// Total `PhysicalRead` GETs served across all objects.
@@ -205,6 +246,10 @@ impl HostIoDriver for MemoryObjectDriver {
     ) -> BoxFuture<'a, usize> {
         Box::pin(async move { self.drive_sync(scheduler, max_batch) })
     }
+
+    fn unregister_object(&self, id: ObjectId) {
+        let _ = self.unregister(id);
+    }
 }
 
 /// Direct positional-`pread` (`FileExt::read_exact_at` / `seek_read`) local NVMe [`HostIoDriver`]
@@ -224,7 +269,7 @@ impl LocalFileDriver {
     }
 
     /// Opens `path` and registers its `File` handle + byte length under `id`.
-    pub fn register_file(&self, id: ObjectId, path: impl AsRef<Path>) -> std::io::Result<u64> {
+    pub fn register_file(&self, id: ObjectId, path: impl AsRef<Path>) -> io::Result<u64> {
         let file = File::open(path.as_ref())?;
         let len = file.metadata()?.len();
         self.insert(id, Arc::new(file), len);
@@ -234,6 +279,21 @@ impl LocalFileDriver {
     /// Registers an already-opened `Arc<File>` with known `file_len` under `id`.
     pub fn insert(&self, id: ObjectId, file: Arc<File>, file_len: u64) {
         self.files.write().insert(id, (file, file_len));
+    }
+
+    /// Unregisters `id`, dropping its `Arc<File>` handle outside the lock so the OS file descriptor
+    /// closes immediately once no `pread` is in flight.
+    pub fn unregister(&self, id: ObjectId) -> bool {
+        let removed = self.files.write().remove(&id);
+        let was_present = removed.is_some();
+        drop(removed);
+        was_present
+    }
+
+    /// Number of currently registered open local files.
+    #[must_use]
+    pub fn registered_count(&self) -> usize {
+        self.files.read().len()
     }
 
     /// Total `pread` calls served across all registered files.
@@ -299,15 +359,15 @@ impl LocalFileDriver {
 #[cfg(unix)]
 fn read_exact_positional_aligned(
     _keep_alive: &Arc<File>,
-    raw_fd: core::ffi::c_int,
+    raw_fd: c_int,
     length: usize,
     align: Alignment,
     offset: u64,
 ) -> SharedVortexResult<ByteBuffer> {
     unsafe extern "C" {
         fn pread(
-            fd: core::ffi::c_int,
-            buf: *mut core::ffi::c_void,
+            fd: c_int,
+            buf: *mut c_void,
             count: usize,
             offset: i64,
         ) -> isize;
@@ -342,7 +402,7 @@ fn read_exact_positional_aligned(
         let rc = unsafe {
             pread(
                 raw_fd,
-                base_ptr.add(done).cast::<core::ffi::c_void>(),
+                base_ptr.add(done).cast::<c_void>(),
                 length - done,
                 cur_off,
             )
@@ -363,8 +423,8 @@ fn read_exact_positional_aligned(
                 offset.saturating_add(u64::try_from(done).unwrap_or(0))
             )));
         } else {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
             return Err(Arc::new(vortex_err!(
@@ -456,13 +516,17 @@ impl HostIoDriver for LocalFileDriver {
     ) -> BoxFuture<'a, usize> {
         Box::pin(async move { self.drive_sync(scheduler, max_batch) })
     }
+
+    fn unregister_object(&self, id: ObjectId) {
+        let _ = self.unregister(id);
+    }
 }
 
 /// `object_store::ObjectStore`-backed [`HostIoDriver`] for S3, GCS, Azure, HTTP, and local FS.
 pub struct ObjectStoreDriver {
     store: Arc<dyn ObjectStore>,
     paths: RwLock<FxHashMap<ObjectId, ObjectPath>>,
-    runtime: Option<tokio::runtime::Handle>,
+    runtime: Option<TokioHandle>,
     total_gets: AtomicUsize,
     total_bytes: AtomicU64,
 }
@@ -479,7 +543,7 @@ impl fmt::Debug for ObjectStoreDriver {
 impl ObjectStoreDriver {
     /// Creates an `ObjectStoreDriver` over `store` (`runtime` is optional and used only by `drive_sync`).
     #[must_use]
-    pub fn new(store: Arc<dyn ObjectStore>, runtime: Option<tokio::runtime::Handle>) -> Self {
+    pub fn new(store: Arc<dyn ObjectStore>, runtime: Option<TokioHandle>) -> Self {
         Self {
             store,
             paths: RwLock::new(FxHashMap::default()),
@@ -492,6 +556,20 @@ impl ObjectStoreDriver {
     /// Maps an [`ObjectId`] registered in `IoScheduler` to its [`ObjectPath`] in `ObjectStore`.
     pub fn register_path(&self, id: ObjectId, path: impl Into<ObjectPath>) {
         self.paths.write().insert(id, path.into());
+    }
+
+    /// Unregisters the [`ObjectPath`] mapping for `id`.
+    pub fn unregister(&self, id: ObjectId) -> bool {
+        let removed = self.paths.write().remove(&id);
+        let was_present = removed.is_some();
+        drop(removed);
+        was_present
+    }
+
+    /// Number of [`ObjectId`] path mappings currently registered on this store driver.
+    #[must_use]
+    pub fn registered_count(&self) -> usize {
+        self.paths.read().len()
     }
 
     /// Returns total GETs executed against the underlying `ObjectStore`.
@@ -550,7 +628,7 @@ impl HostIoDriver for ObjectStoreDriver {
     }
 
     fn drive_sync(&self, scheduler: &IoScheduler, max_batch: usize) -> usize {
-        let Some(ref handle) = self.runtime else {
+        let Some(handle) = &self.runtime else {
             return 0;
         };
         let mut reads = Vec::new();
@@ -578,27 +656,37 @@ impl HostIoDriver for ObjectStoreDriver {
         }
         count
     }
+
+    fn unregister_object(&self, id: ObjectId) {
+        let _ = self.unregister(id);
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::fs::{File, OpenOptions};
+    use std::env;
+    use std::fs::{self, File, OpenOptions};
     use std::io::Write;
+    use std::path::PathBuf;
+    use std::process;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use vortex_buffer::Alignment;
 
-    use crate::io::{ByteRead, ObjectId, ObjectIdentity, PhysicalRead, PhysicalReadId, Priority};
+    use crate::io::{
+        ByteRead, MemoryPlacement, ObjectId, ObjectIdentity, PhysicalRead, PhysicalReadId,
+        Priority,
+    };
 
     use super::{HostIoDriver, LocalFileDriver};
 
-    fn unique_temp_path(tag: &str) -> std::path::PathBuf {
+    fn unique_temp_path(tag: &str) -> PathBuf {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!(
+        env::temp_dir().join(format!(
             "scandal_local_file_driver_{tag}_{}_{id}.bin",
-            std::process::id()
+            process::id()
         ))
     }
 
@@ -636,7 +724,7 @@ mod tests {
             identity: ObjectIdentity::unique("local_test"),
             read,
             priority: Priority::Demand,
-            placement: crate::io::MemoryPlacement::Host,
+            placement: MemoryPlacement::Host,
         };
 
         // 1. Aligned interior range (`Alignment::new(64)`)
@@ -690,7 +778,7 @@ mod tests {
         assert_eq!(driver.total_gets(), 3);
         assert_eq!(driver.total_bytes(), 4_096 + 512);
 
-        let _ = std::fs::remove_file(&path);
+        let _ = fs::remove_file(&path);
         let _ = Arc::new(File::open("/dev/null"));
     }
 }

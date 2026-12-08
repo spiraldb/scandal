@@ -1,0 +1,694 @@
+mod nested;
+
+use std::future::Future;
+use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
+
+use arrow_array::{Decimal128Array, Float64Array, Int8Array, Int32Array, RecordBatch, StringArray};
+use arrow_schema::{DataType, Field, Schema};
+use bytes::Bytes;
+use parquet::DecodeResult;
+use parquet::arrow::ArrowWriter;
+use parquet::arrow::arrow_reader::ArrowReaderOptions;
+use parquet::basic::{ColumnOrder, Encoding};
+use parquet::data_type::{Int96, Int96Type};
+use parquet::file::metadata::{
+    PageIndexPolicy, ParquetMetaDataPushDecoder, ParquetMetaDataReader,
+};
+use parquet::file::page_index::offset_index::OffsetIndexMetaData;
+use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
+use parquet::file::statistics::Statistics;
+use parquet::file::writer::SerializedFileWriter;
+use parquet::schema::parser::parse_message_type;
+use parquet::schema::types::SchemaDescriptor;
+use vortex_array::dtype::{DType, Nullability, PType};
+use vortex_array::scalar::PValue;
+use vortex_error::{VortexResult, vortex_bail, vortex_err};
+
+use scandal::compile::Blueprint;
+use scandal::io::{ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
+use scandal::plan::{
+    ColMask, CompareOperator, FieldId, FieldMask, FloatOrder, IoCx, Plan, RowSet,
+    ScalarCompareMode, SeekGranularity, bound,
+};
+use scandal::scan::{OrderMode, Progress, Scan};
+
+use crate::metadata::pq_err;
+use crate::{
+    ParquetBloomStore, ParquetIoPump, ParquetMetadataLoader, ParquetPlanBuilder, ParquetSchemaMap,
+    ParquetSession, ParquetStatsExtractor, ParquetZoneSource, is_all_dictionary_encoded,
+};
+
+/// Drives an async sans-IO future to completion against an in-memory `Bytes` buffer via `ParquetIoPump`.
+pub(super) fn run_sans_io<T, F: Future<Output = VortexResult<T>>>(
+    scheduler: &IoScheduler,
+    file_bytes: &Bytes,
+    fut: F,
+) -> VortexResult<(T, usize, u64)> {
+    let mut pinned = Box::pin(fut);
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    let mut total_gets = 0usize;
+    let mut total_bytes = 0u64;
+    for _ in 0..1024 {
+        match pinned.as_mut().poll(&mut cx) {
+            Poll::Ready(res) => return Ok((res?, total_gets, total_bytes)),
+            Poll::Pending => {
+                let (g, b) = ParquetIoPump::pump_in_memory(scheduler, file_bytes);
+                total_gets += g;
+                total_bytes += b;
+            }
+        }
+    }
+    vortex_bail!("Sans-IO future did not resolve within 1024 pump steps")
+}
+
+#[test]
+fn two_phase_metadata_prunes_row_groups_and_skips_unneeded_page_indexes() -> VortexResult<()> {
+    // Build 3 row groups of 100 rows each: RG0=[0..100), RG1=[1000..1100), RG2=[2000..2100),
+    // with 3 columns (c0 filter, c1 projected, c2 unprojected heavy string).
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int32, false),
+        Field::new("v", DataType::Int32, false),
+        Field::new("unused_heavy", DataType::Utf8, false),
+    ]));
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(100))
+        .set_data_page_row_count_limit(25)
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .build();
+    let mut out = Vec::new();
+    let mut writer =
+        ArrowWriter::try_new(&mut out, Arc::clone(&schema), Some(props)).map_err(pq_err)?;
+    for base in [0_i32, 1000, 2000] {
+        let k = Int32Array::from_iter_values(base..base + 100);
+        let v = Int32Array::from_iter_values((base..base + 100).map(|x| x * 2));
+        let s = StringArray::from_iter_values((0..100).map(|i| format!("payload_{base}_{i:064}")));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(k), Arc::new(v), Arc::new(s)],
+        )
+        .map_err(|e| vortex_err!("{e}"))?;
+        writer.write(&batch).map_err(pq_err)?;
+    }
+    writer.close().map_err(pq_err)?;
+    let file_bytes = Bytes::from(out);
+    let file_len = u64::try_from(file_bytes.len()).unwrap_or(0);
+
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+    let obj_id = scheduler.register(ObjectSpec::new(
+        ObjectIdentity::unique("pq-two-phase"),
+        16,
+        Some(CoalesceConfig::nvme()),
+        Some(file_len),
+    ));
+    let scope = scheduler.scope();
+    let mut io_sess = scheduler.session(&scope);
+    let session = ParquetSession::new();
+
+    // Filter: k >= 950 && k <= 1200 -> ONLY RowGroup 1 survives! Project ONLY col 1 (`v`).
+    let root_dt = DType::struct_(
+        [
+            ("k", DType::Primitive(PType::I32, Nullability::NonNullable)),
+            ("v", DType::Primitive(PType::I32, Nullability::NonNullable)),
+            ("unused_heavy", DType::Utf8(Nullability::NonNullable)),
+        ],
+        Nullability::NonNullable,
+    );
+    let pred = bound::and(
+        bound::gt_eq(bound::col("k", root_dt.clone()), bound::lit(950_i32)),
+        bound::lt_eq(bound::col("k", root_dt.clone()), bound::lit(1200_i32)),
+    );
+    let proj_cols = ColMask::from_indices(vec![FieldId(1)]);
+    let bp = Blueprint::compile(&root_dt, Some(pred), proj_cols.clone())?;
+
+    let loader = ParquetMetadataLoader::new(obj_id, file_len).with_tail_prefetch(0);
+    let mut io_cx = IoCx::new(&scheduler, &mut io_sess, Some(&scope));
+    let ((meta, _map, surviving), _gets, _bytes) = run_sans_io(
+        &scheduler,
+        &file_bytes,
+        loader.load_pruned(&proj_cols, &bp.conjuncts, &session, &mut io_cx),
+    )?;
+
+    assert_eq!(
+        surviving,
+        vec![1],
+        "Only RowGroup 1 should survive min/max pruning"
+    );
+    let pi = meta
+        .page_index()
+        .ok_or_else(|| vortex_err!("Expected selective PageIndex"))?;
+
+    // RG 0 & RG 2 must NOT have any loaded ColumnIndex or OffsetIndex!
+    assert!(pi.column_index(0, 0).is_none());
+    assert!(pi.offset_index(0, 1).is_none());
+    assert!(pi.column_index(2, 0).is_none());
+    // Unprojected col 2 (`unused_heavy`) in surviving RG 1 must NOT have ColumnIndex or OffsetIndex!
+    assert!(pi.column_index(1, 2).is_none());
+    assert!(pi.offset_index(1, 2).is_none());
+    // Surviving RG 1 has ColumnIndex for filter col 0 and OffsetIndex for cols 0 & 1!
+    assert!(pi.column_index(1, 0).is_some());
+    assert!(pi.offset_index(1, 0).is_some());
+    assert!(pi.offset_index(1, 1).is_some());
+    Ok(())
+}
+
+#[test]
+fn statistics_converter_gotchas_and_ieee754_float_pruning_without_nan_count() -> VortexResult<()> {
+    // 1. Guard 4: Empty `OffsetIndex` must return `None` without panicking (`last().unwrap()`).
+    let empty_oi = OffsetIndexMetaData {
+        page_locations: Vec::new(),
+        unencoded_byte_array_data_bytes: None,
+    };
+    assert!(ParquetStatsExtractor::compute_page_row_ranges(&empty_oi, 100).is_none());
+
+    // 2. Write a Parquet file with:
+    //    - col 0 (`f_pos_zero`): [+0.0, 5.0] (no nan_count / or omitted null_count if disabled)
+    //    - col 1 (`f_with_nan`): [1.0, f64::NAN, 3.0]
+    //    - col 2 (`f_clean`): [10.0, 20.0]
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("f_pos_zero", DataType::Float64, true),
+        Field::new("f_with_nan", DataType::Float64, true),
+        Field::new("f_clean", DataType::Float64, false),
+    ]));
+    let props = WriterProperties::builder()
+        .set_statistics_enabled(EnabledStatistics::Chunk)
+        .build();
+    let mut buf = Vec::new();
+    let mut writer =
+        ArrowWriter::try_new(&mut buf, Arc::clone(&schema), Some(props)).map_err(pq_err)?;
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Float64Array::from(vec![
+                Some(0.0_f64),
+                Some(2.5_f64),
+                Some(5.0_f64),
+            ])),
+            Arc::new(Float64Array::from(vec![
+                Some(1.0_f64),
+                Some(f64::NAN),
+                Some(3.0_f64),
+            ])),
+            Arc::new(Float64Array::from(vec![10.0_f64, 20.0_f64, 15.0_f64])),
+        ],
+    )
+    .map_err(|e| vortex_err!("{e}"))?;
+    writer.write(&batch).map_err(pq_err)?;
+    writer.close().map_err(pq_err)?;
+    let file_bytes = Bytes::from(buf);
+
+    let raw_meta = ParquetMetaDataReader::new()
+        .parse_and_finish(&file_bytes)
+        .map_err(pq_err)?;
+
+    // Craft custom metadata testing:
+    // - omitted `null_count` (`None` -> must stay `None`, NOT `Some(0)`!),
+    // - omitted `nan_count` (`None` -> `CompareMode::Float` STILL prunes `f_clean < 5.0`!),
+    // - `is_min_max_deprecated() == true` (`old_format = true` -> suppressed!),
+    // - `NaN` min bound -> suppressed!
+    let mut rg_builder = raw_meta.row_group(0).clone().into_builder();
+    // Col 0: `+0.0` min, omitted null_count, omitted nan_count
+    let c0_descr = raw_meta.row_group(0).column(0).column_descr_ptr();
+    let c0_stats = Statistics::double(Some(0.0_f64), Some(5.0_f64), None, None, false);
+    let c0_meta = raw_meta
+        .row_group(0)
+        .column(0)
+        .clone()
+        .into_builder()
+        .set_statistics(c0_stats)
+        .build()
+        .map_err(pq_err)?;
+
+    // Col 1: corrupt `NaN` min bound
+    let c1_stats = Statistics::double(Some(f64::NAN), Some(3.0_f64), None, Some(0), false);
+    let c1_meta = raw_meta
+        .row_group(0)
+        .column(1)
+        .clone()
+        .into_builder()
+        .set_statistics(c1_stats)
+        .build()
+        .map_err(pq_err)?;
+
+    // Col 2: `[10.0, 20.0]` with `nan_count = None` (simulating writers omitting `nan_count`)
+    let c2_stats = Statistics::double(Some(10.0_f64), Some(20.0_f64), None, Some(0), false);
+    let c2_meta = raw_meta
+        .row_group(0)
+        .column(2)
+        .clone()
+        .into_builder()
+        .set_statistics(c2_stats)
+        .build()
+        .map_err(pq_err)?;
+    let _ = c0_descr;
+
+    rg_builder = rg_builder.set_column_metadata(vec![c0_meta, c1_meta, c2_meta]);
+    let patched_rg = rg_builder.build().map_err(pq_err)?;
+    let patched_meta = Arc::new(
+        raw_meta
+            .clone()
+            .into_builder()
+            .set_row_groups(vec![patched_rg])
+            .build(),
+    );
+
+    let session = ParquetSession::new();
+    let schema_map =
+        ParquetSchemaMap::try_new(&patched_meta, ArrowReaderOptions::new(), &session)?;
+
+    let st0 = ParquetStatsExtractor::extract_row_group_stats(
+        &patched_meta,
+        &schema_map,
+        FieldId(0),
+        &session,
+    )?
+    .ok_or_else(|| vortex_err!("missing st0"))?;
+    // Gotcha 1 verified: missing null_count stays `None`, NOT `Some(0)`!
+    assert_eq!(st0[0].null_count, None);
+    // Signed-zero widening verified: `+0.0` min widened to `-0.0`!
+    let min_bits = st0[0]
+        .min
+        .as_ref()
+        .and_then(|s| s.as_primitive_opt()?.pvalue())
+        .and_then(|p| match p {
+            PValue::F64(v) => Some(v.to_bits()),
+            _ => None,
+        });
+    assert_eq!(min_bits, Some((-0.0_f64).to_bits()));
+
+    // NaN bound rejection verified:
+    let st1 = ParquetStatsExtractor::extract_row_group_stats(
+        &patched_meta,
+        &schema_map,
+        FieldId(1),
+        &session,
+    )?
+    .ok_or_else(|| vortex_err!("missing st1"))?;
+    assert!(st1[0].min.is_none() && st1[0].max.is_none());
+
+    // IEEE-754 `FloatOrder::Ieee754` pruning WITHOUT `NanCount` verified (`f_clean < 5.0` falsifies `[10.0, 20.0]`)!
+    let st2 = ParquetStatsExtractor::extract_row_group_stats(
+        &patched_meta,
+        &schema_map,
+        FieldId(2),
+        &session,
+    )?
+    .ok_or_else(|| vortex_err!("missing st2"))?;
+    assert_eq!(st2[0].nan_count, None);
+    let root_dt = schema_map.vortex_dtype().clone();
+    let float_lt_pred = bound::compare_with_mode(
+        CompareOperator::Lt,
+        ScalarCompareMode::new(FloatOrder::Ieee754),
+        bound::col("f_clean", root_dt.clone()),
+        bound::lit(5.0_f64),
+    );
+    let bp_flt = Blueprint::compile(&root_dt, Some(float_lt_pred), ColMask::all())?;
+    let surv = ParquetStatsExtractor::prune_row_groups(
+        &patched_meta,
+        &schema_map,
+        &bp_flt.conjuncts,
+        &session,
+    )?;
+    assert!(
+        surv.is_empty(),
+        "IEEE-754 FloatOrder::Ieee754 must prune [10.0, 20.0] on < 5.0 even without NanCount!"
+    );
+
+    // Deprecated v1 stats (`old_format = true`) and `ColumnOrder::UNDEFINED` on BYTE_ARRAY must be suppressed!
+    let dep_stats = Statistics::double(Some(10.0), Some(20.0), None, Some(0), true);
+    let dep_c2 = raw_meta
+        .row_group(0)
+        .column(2)
+        .clone()
+        .into_builder()
+        .set_statistics(dep_stats)
+        .build()
+        .map_err(pq_err)?;
+    let dep_rg = raw_meta
+        .row_group(0)
+        .clone()
+        .into_builder()
+        .set_column_metadata(vec![
+            raw_meta.row_group(0).column(0).clone(),
+            raw_meta.row_group(0).column(1).clone(),
+            dep_c2,
+        ])
+        .build()
+        .map_err(pq_err)?;
+    let dep_meta = Arc::new(raw_meta.into_builder().set_row_groups(vec![dep_rg]).build());
+    let st_dep = ParquetStatsExtractor::extract_row_group_stats(
+        &dep_meta,
+        &schema_map,
+        FieldId(2),
+        &session,
+    )?
+    .ok_or_else(|| vortex_err!("missing st_dep"))?;
+    assert!(st_dep[0].min.is_none() && !st_dep[0].is_exact);
+
+    let ba_schema =
+        parse_message_type("message m { OPTIONAL BYTE_ARRAY s (UTF8); }").map_err(pq_err)?;
+    let ba_descr = SchemaDescriptor::new(Arc::new(ba_schema));
+    assert!(
+        !ParquetStatsExtractor::is_column_order_sound(
+            ba_descr.column(0).as_ref(),
+            Some(ColumnOrder::UNDEFINED)
+        ),
+        "BYTE_ARRAY with ColumnOrder::UNDEFINED must be rejected"
+    );
+    Ok(())
+}
+
+#[test]
+fn bloom_filter_1rtt_and_2rtt_arrow_sbbf_and_signed_zero_pruning() -> VortexResult<()> {
+    // Test logical `Int8` stored physically as `INT32` + `Float64` `-0.0` signed-zero safety!
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("tiny", DataType::Int8, false),
+        Field::new("flt", DataType::Float64, false),
+    ]));
+    let props = WriterProperties::builder()
+        .set_bloom_filter_enabled(true)
+        .build();
+    let mut out = Vec::new();
+    let mut writer =
+        ArrowWriter::try_new(&mut out, Arc::clone(&schema), Some(props)).map_err(pq_err)?;
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int8Array::from(vec![10_i8, 20_i8, 30_i8])),
+            Arc::new(Float64Array::from(vec![-0.0_f64, 42.0_f64, 99.0_f64])),
+        ],
+    )
+    .map_err(|e| vortex_err!("{e}"))?;
+    writer.write(&batch).map_err(pq_err)?;
+    writer.close().map_err(pq_err)?;
+    let file_bytes = Bytes::from(out);
+
+    let meta_1rtt = Arc::new(
+        ParquetMetaDataReader::new()
+            .parse_and_finish(&file_bytes)
+            .map_err(pq_err)?,
+    );
+    // Build a 2-RTT variant with `bloom_filter_length = None` to exercise `SbbfPushDecoder` header->bitset!
+    let c0_no_len = meta_1rtt
+        .row_group(0)
+        .column(0)
+        .clone()
+        .into_builder()
+        .set_bloom_filter_length(None)
+        .build()
+        .map_err(pq_err)?;
+    let rg_2rtt = meta_1rtt
+        .row_group(0)
+        .clone()
+        .into_builder()
+        .set_column_metadata(vec![c0_no_len, meta_1rtt.row_group(0).column(1).clone()])
+        .build()
+        .map_err(pq_err)?;
+    let meta_2rtt = Arc::new(
+        (*meta_1rtt)
+            .clone()
+            .into_builder()
+            .set_row_groups(vec![rg_2rtt])
+            .build(),
+    );
+
+    let session = ParquetSession::new();
+    let schema_map = ParquetSchemaMap::try_new(&meta_2rtt, ArrowReaderOptions::new(), &session)?;
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+    let obj_id = scheduler.register(ObjectSpec::new(
+        ObjectIdentity::unique("pq-bloom"),
+        16,
+        None,
+        Some(u64::try_from(file_bytes.len()).unwrap_or(0)),
+    ));
+    let scope = scheduler.scope();
+    let mut io_sess = scheduler.session(&scope);
+    let bloom_store = Arc::new(ParquetBloomStore::new(obj_id, Arc::clone(&meta_2rtt)));
+    let root_dt = schema_map.vortex_dtype().clone();
+    let zone_src = ParquetZoneSource::new(0, Arc::clone(&meta_2rtt), schema_map, session, bloom_store);
+
+    // `tiny == 25` sits INSIDE min..max `[10, 30]`, so min/max CANNOT prune it — ONLY 2-RTT `ArrowSbbf` prunes it!
+    let eq_absent = bound::eq(bound::col("tiny", root_dt.clone()), bound::lit(25_i8));
+    let bp_absent = Blueprint::compile(&root_dt, Some(eq_absent), ColMask::all())?;
+    let mut io_cx = IoCx::new(&scheduler, &mut io_sess, Some(&scope));
+    let ((falsified, _), gets, _) = run_sans_io(
+        &scheduler,
+        &file_bytes,
+        zone_src.eval_conjunct_row_sets(&bp_absent.conjuncts[0], &mut io_cx),
+    )?;
+    assert_eq!(
+        falsified,
+        RowSet::from_range(0..3),
+        "Bloom filter must prune in-range missing value 25"
+    );
+    assert_eq!(
+        gets, 2,
+        "Missing bloom_filter_length must complete in 2-RTT header+bitset reads"
+    );
+
+    // `flt == +0.0` (FloatOrder::Ieee754) MUST NOT prune a chunk containing `-0.0`!
+    let eq_pos_zero = bound::compare_with_mode(
+        CompareOperator::Eq,
+        ScalarCompareMode::new(FloatOrder::Ieee754),
+        bound::col("flt", root_dt.clone()),
+        bound::lit(0.0_f64),
+    );
+    let bp_zero = Blueprint::compile(&root_dt, Some(eq_pos_zero), ColMask::all())?;
+    let mut io_cx2 = IoCx::new(&scheduler, &mut io_sess, Some(&scope));
+    let ((falsified_zero, _), _, _) = run_sans_io(
+        &scheduler,
+        &file_bytes,
+        zone_src.eval_conjunct_row_sets(&bp_zero.conjuncts[0], &mut io_cx2),
+    )?;
+    assert!(
+        falsified_zero.is_empty(),
+        "Bloom filter must check both +0.0 and -0.0 under FloatOrder::Ieee754!"
+    );
+    Ok(())
+}
+
+#[test]
+fn r18_dict_gate_zero_codes_io_and_eager_special_encodings() -> VortexResult<()> {
+    // Test:
+    // - col 0 (`pure_dict`): low-cardinality strings -> 100% dict pages -> `Plan::Dict` (`0` data-page I/O on `values`!)
+    // - col 1 (`mixed_dict_fallback`): tiny 64B dict cap -> switches dict->PLAIN mid-chunk -> MUST NOT lower to `Plan::Dict`!
+    // - col 2 (`delta_i32`): `DELTA_BINARY_PACKED`
+    // - col 3 (`bss_f64`): `BYTE_STREAM_SPLIT`
+    // - col 4 (`be_dec`): BE `FIXED_LEN_BYTE_ARRAY` Decimal128(18, 4)
+    // - col 5 (`nullable_plain`): nullable `PLAIN` Int32
+    // Also disable page index (`EnabledStatistics::Chunk`) to verify `SeekGranularity::RowGroup`!
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("pure_dict", DataType::Utf8, false),
+        Field::new("mixed_dict_fallback", DataType::Utf8, false),
+        Field::new("delta_i32", DataType::Int32, false),
+        Field::new("bss_f64", DataType::Float64, false),
+        Field::new("be_dec", DataType::Decimal128(18, 4), false),
+        Field::new("nullable_plain", DataType::Int32, true),
+    ]));
+
+    let props = WriterProperties::builder()
+        .set_writer_version(WriterVersion::PARQUET_2_0)
+        .set_statistics_enabled(EnabledStatistics::Chunk)
+        .set_data_page_row_count_limit(32)
+        .set_column_dictionary_enabled("pure_dict".into(), true)
+        .set_column_dictionary_enabled("mixed_dict_fallback".into(), true)
+        .set_dictionary_page_size_limit(64)
+        .set_column_dictionary_enabled("delta_i32".into(), false)
+        .set_column_encoding("delta_i32".into(), Encoding::DELTA_BINARY_PACKED)
+        .set_column_dictionary_enabled("bss_f64".into(), false)
+        .set_column_encoding("bss_f64".into(), Encoding::BYTE_STREAM_SPLIT)
+        .set_column_dictionary_enabled("be_dec".into(), false)
+        .set_column_dictionary_enabled("nullable_plain".into(), false)
+        .set_column_encoding("nullable_plain".into(), Encoding::PLAIN)
+        .build();
+
+    let n = 128usize;
+    let pure_dict =
+        StringArray::from_iter_values((0..n).map(|i| if i % 2 == 0 { "A" } else { "B" }));
+    let mixed_dict = StringArray::from_iter_values(
+        (0..n).map(|i| format!("unique_long_string_entry_{i:032}")),
+    );
+    let delta_i32 = Int32Array::from_iter_values((0..128_i32).map(|i| i * 3 - 50));
+    let bss_f64 = Float64Array::from_iter_values(
+        (0..n).map(|i| f64::from(u32::try_from(i).unwrap_or(0)) * 1.25),
+    );
+    let be_dec = Decimal128Array::from_iter_values((0..128_i128).map(|i| i * 10_005))
+        .with_precision_and_scale(18, 4)
+        .map_err(|e| vortex_err!("{e}"))?;
+    let nullable_plain = Int32Array::from_iter((0..128_i32).map(|i| (i % 3 != 0).then_some(i)));
+
+    let mut buf = Vec::new();
+    let mut writer =
+        ArrowWriter::try_new(&mut buf, Arc::clone(&schema), Some(props)).map_err(pq_err)?;
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(pure_dict),
+            Arc::new(mixed_dict),
+            Arc::new(delta_i32),
+            Arc::new(bss_f64),
+            Arc::new(be_dec),
+            Arc::new(nullable_plain),
+        ],
+    )
+    .map_err(|e| vortex_err!("{e}"))?;
+    writer.write(&batch).map_err(pq_err)?;
+    writer.close().map_err(pq_err)?;
+    let file_bytes = Bytes::from(buf);
+
+    // Decode metadata with `PageIndexPolicy::Skip` so `OffsetIndex` is absent -> `SeekGranularity::RowGroup`!
+    let mut meta_dec =
+        ParquetMetaDataPushDecoder::try_new(u64::try_from(file_bytes.len()).unwrap_or(0))
+            .map_err(pq_err)?
+            .with_page_index_policy(PageIndexPolicy::Skip);
+    meta_dec
+        .push_range(
+            0..u64::try_from(file_bytes.len()).unwrap_or(0),
+            file_bytes.clone(),
+        )
+        .map_err(pq_err)?;
+    let DecodeResult::Data(raw_meta) = meta_dec.try_decode().map_err(pq_err)? else {
+        vortex_bail!("Expected metadata");
+    };
+    let meta = Arc::new(raw_meta);
+
+    assert!(is_all_dictionary_encoded(meta.row_group(0).column(0)));
+    assert!(
+        !is_all_dictionary_encoded(meta.row_group(0).column(1)),
+        "Dict->PLAIN fallback chunk MUST NOT report 100% dict!"
+    );
+
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+    let obj_id = scheduler.register(ObjectSpec::new(
+        ObjectIdentity::unique("pq-r18"),
+        16,
+        Some(CoalesceConfig::nvme()),
+        Some(u64::try_from(file_bytes.len()).unwrap_or(0)),
+    ));
+    let plan = ParquetPlanBuilder::with_default_session(obj_id).build(Arc::clone(&meta))?;
+
+    // Inspect lowered fields in `Plan::Indexed -> Plan::Struct`:
+    let Plan::Indexed { data, .. } = plan.as_ref() else {
+        vortex_bail!("Expected Plan::Indexed");
+    };
+    let Plan::Struct { fields, .. } = data.as_ref() else {
+        vortex_bail!("Expected Plan::Struct");
+    };
+    let all_fields = fields.fields(&[FieldMask::All])?;
+
+    // Field 0 (`pure_dict`) MUST be `Plan::Dict`, and decoding `values` alone reads ONLY the dict page (< data_page_offset)!
+    let Plan::Dict { values, codes, .. } = all_fields[0].1.as_ref() else {
+        vortex_bail!("Expected Plan::Dict for pure_dict");
+    };
+    let Plan::Leaf(val_leaf) = values.as_ref() else {
+        vortex_bail!("Expected values Leaf");
+    };
+    let Plan::Leaf(codes_leaf) = codes.as_ref() else {
+        vortex_bail!("Expected codes Leaf");
+    };
+    assert_eq!(codes_leaf.seekable_granularity(), SeekGranularity::RowGroup);
+    let mut dict_reqs = Vec::new();
+    val_leaf.reads(&RowSet::from_range(0..1), &mut dict_reqs);
+    assert_eq!(dict_reqs.len(), 1);
+    let data_off = u64::try_from(meta.row_group(0).column(0).data_page_offset()).unwrap_or(0);
+    if let ByteRead::Range { offset, len, .. } = dict_reqs[0].target.read {
+        assert_eq!(
+            offset + u64::from(len),
+            data_off,
+            "Values leaf must read ZERO data-page bytes!"
+        );
+    }
+
+    // Field 1..5 MUST be `Plan::Leaf` with `SeekGranularity::RowGroup` (no OffsetIndex).
+    for (idx, (_, field_plan)) in all_fields.iter().enumerate().take(6).skip(1) {
+        let Plan::Leaf(leaf) = field_plan.as_ref() else {
+            vortex_bail!("Expected Plan::Leaf for col {idx}");
+        };
+        assert_eq!(leaf.seekable_granularity(), SeekGranularity::RowGroup);
+    }
+
+    // Run full 4-worker `Scan` over all 6 columns and verify all 128 rows emit cleanly!
+    let bp = Arc::new(Blueprint::project_all(plan.dtype(), None));
+    let scan = Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::RowOrdered);
+    let mut workers: Vec<_> = (0..4).map(|_| scan.worker()).collect();
+    let mut emitted_rows = 0usize;
+    loop {
+        let mut all_done = true;
+        for w in &mut workers {
+            match w.step()? {
+                Progress::Batch(arr) => {
+                    emitted_rows += arr.len();
+                    all_done = false;
+                }
+                Progress::Blocked(_) | Progress::Yield => {
+                    all_done = false;
+                }
+                Progress::Done => {}
+            }
+        }
+        let _ = ParquetIoPump::pump_in_memory(&scheduler, &file_bytes);
+        if all_done {
+            break;
+        }
+    }
+    assert_eq!(emitted_rows, 128);
+    Ok(())
+}
+
+#[test]
+fn eager_int96_timestamp_decode() -> VortexResult<()> {
+    // Write a genuine legacy Parquet INT96 column via `SerializedFileWriter` and verify eager decode!
+    let msg = "message schema { REQUIRED INT96 ts; }";
+    let schema_type = Arc::new(parse_message_type(msg).map_err(pq_err)?);
+    let props = Arc::new(WriterProperties::builder().build());
+    let mut out = Vec::new();
+    let mut file_writer =
+        SerializedFileWriter::new(&mut out, schema_type, props).map_err(pq_err)?;
+    {
+        let mut rg = file_writer.next_row_group().map_err(pq_err)?;
+        if let Some(mut col) = rg.next_column().map_err(pq_err)? {
+            // Julian day 2440588 = 1970-01-01 + nanos
+            let mut v1 = Int96::new();
+            v1.set_data(1_000_000, 0, 2_440_588);
+            let mut v2 = Int96::new();
+            v2.set_data(2_000_000, 0, 2_440_588);
+            col.typed::<Int96Type>()
+                .write_batch(&[v1, v2], None, None)
+                .map_err(pq_err)?;
+            col.close().map_err(pq_err)?;
+        }
+        rg.close().map_err(pq_err)?;
+    }
+    file_writer.close().map_err(pq_err)?;
+    let file_bytes = Bytes::from(out);
+
+    let meta = Arc::new(
+        ParquetMetaDataReader::new()
+            .parse_and_finish(&file_bytes)
+            .map_err(pq_err)?,
+    );
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+    let obj_id = scheduler.register(ObjectSpec::new(
+        ObjectIdentity::unique("pq-int96"),
+        4,
+        None,
+        Some(u64::try_from(file_bytes.len()).unwrap_or(0)),
+    ));
+    let plan = ParquetPlanBuilder::with_default_session(obj_id).build(meta)?;
+    let bp = Arc::new(Blueprint::project_all(plan.dtype(), None));
+    let scan = Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::Unordered);
+    let mut worker = scan.worker();
+    let mut total = 0usize;
+    for _ in 0..16 {
+        match worker.step()? {
+            Progress::Batch(arr) => total += arr.len(),
+            Progress::Done => break,
+            Progress::Blocked(_) | Progress::Yield => {
+                let _ = ParquetIoPump::pump_in_memory(&scheduler, &file_bytes);
+            }
+        }
+    }
+    assert_eq!(total, 2);
+    Ok(())
+}

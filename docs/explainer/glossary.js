@@ -1,4 +1,4 @@
-// Glossary registry for The Vortex Scan Engine explainer. Global: window.SCANDAL_GLOSSARY.
+// Glossary registry for The ScanDAL Explainer explainer. Global: window.SCANDAL_GLOSSARY.
 //
 // This file seeds every frozen slug as a stub { term, chapter, group, def: "", where, code }.
 // Each chapter fills its own slugs in glossary/<chapter>.js:
@@ -64,12 +64,16 @@
     // ch3 interface.html
     "blueprint": ["blueprint", "interface", "planning", "Blueprint"],
     "conjunct": ["conjunct", "interface", "planning"],
-    "row-space": ["row space", "interface", "planning", "RowSpace"],
+    "row-space": ["row space (retired)", "interface", "planning", "RowSpace"],
     "plan": ["plan (IR)", "interface", "planning", "enum Plan"],
     "lowering": ["lowering", "interface", "planning"],
     "leaf": ["leaf", "interface", "planning", "LeafNode"],
     "lazy-node": ["lazy node", "interface", "planning", "LazyNode"],
-    "zone-source": ["zone source", "interface", "planning", "ZoneSource"],
+    "zone-source": ["zone source (retired)", "interface", "planning", "ZoneSource"],
+    "evidence-source": ["evidence source", "interface", "planning", "EvidenceSource"],
+    "emit": ["emit", "interface", "planning", "Emit"],
+    "plan-sequence": ["sequence node", "interface", "planning", "PlanSequence"],
+    "compute-work": ["compute work", "interface", "execution", "ComputeWork"],
     "field-table": ["field table", "interface", "planning", "FieldTable"],
     "wrapper-node": ["wrapper node", "interface", "planning"],
     "driver": ["driver", "interface", "execution"],
@@ -84,7 +88,7 @@
     "falsify": ["falsify", "plan", "planning", "FalsifyExpr"],
     "satisfy": ["satisfy", "plan", "planning", "SatisfyExpr"],
     "exact-statistic": ["exact statistic", "plan", "planning"],
-    "satisfy-mask": ["satisfy mask", "plan", "planning"],
+    "satisfy-mask": ["satisfy mask (retired)", "plan", "planning"],
     "runtime-filter": ["runtime filter", "plan", "planning", "DynamicFilter"],
     "zero-io-aggregate": ["zero-I/O aggregate", "plan", "planning"],
     "aggregate-pushdown": ["aggregate pushdown", "plan", "planning"],
@@ -105,6 +109,9 @@
     "dict-pushdown": ["dictionary pushdown", "execution", "execution"],
     "order-buffer": ["order buffer", "execution", "execution", "OrderBuffer"],
     "flight": ["flight (deduplicated read)", "execution", "execution", "FlightTable"],
+    "pipeline-slot": ["pipeline slot", "execution", "execution"],
+    "run-ahead": ["run-ahead window", "execution", "execution"],
+    "compute-unit": ["compute unit", "execution", "execution", "ComputeWork"],
     "offsets": ["offsets", "execution", "storage"],
     "rep-def-levels": ["repetition and definition levels", "execution", "storage"],
     // ch6 io.html
@@ -122,6 +129,11 @@
     "s3-fifo": ["S3-FIFO", "io", "io", "S3FifoCache"],
     "io-pump": ["I/O pump", "io", "io", "SharedIoPump"],
     "host-driver": ["host driver", "io", "io", "HostIoDriver"],
+    "bdp": ["bandwidth-delay product", "io", "io"],
+    "amplification-guard": ["amplification guard", "io", "io"],
+    "gap-slab": ["gap slab", "io", "io"],
+    "scan-runtime": ["scan runtime", "io", "io", "ScanRuntime"],
+    "block-cache": ["block cache", "io", "io"],
     "memory-placement": ["memory placement", "io", "io", "MemoryPlacement"],
     // ch7 patterns.html
     "point-lookup": ["point lookup", "patterns", "execution"],

@@ -10,7 +10,7 @@ use futures::future::{Either, poll_fn, select};
 use futures::stream::{FuturesUnordered, StreamExt};
 use object_store::path::Path as ObjPath;
 use object_store::{ObjectStore, ObjectStoreExt};
-use scandal::{Progress, Scan, WorkerStats};
+use scandal::{Progress, Scan};
 use vortex::buffer::ByteBuffer;
 use vortex::error::{VortexResult, vortex_err};
 use vortex_array::buffer::BufferHandle;
@@ -163,16 +163,23 @@ impl ScandalRunner {
             let scan_w = Arc::clone(&scan);
             let local_c = local_file.clone();
             handles.push(tokio::task::spawn_blocking(
-                move || -> VortexResult<WorkerStats> {
+                move || -> VortexResult<(u64, u64, u64)> {
                     let mut w = scan_w.worker();
                     let unparker = Arc::new(ThreadUnparker(std::thread::current()));
                     let waker = Waker::from(unparker);
                     let mut inline_reads = Vec::with_capacity(8);
+                    let mut cpu_ns = 0_u64;
+                    let mut wait_ns = 0_u64;
                     loop {
-                        let now_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                        match w.step(now_ns)? {
+                        let step_t0 = Instant::now();
+                        let step = w.step()?;
+                        cpu_ns = cpu_ns.saturating_add(
+                            u64::try_from(step_t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                        );
+                        match step {
                             Progress::Batch(_) | Progress::Yield => {}
                             Progress::Blocked(waiter) => {
+                                let block_t0 = Instant::now();
                                 #[cfg(unix)]
                                 if let Some((ref file, file_len)) = local_c {
                                     inline_reads.clear();
@@ -183,6 +190,10 @@ impl ScandalRunner {
                                                 exec_local_pread_fast(file, file_len, pr.read);
                                             scan_w.scheduler().complete(pr.id, res);
                                         }
+                                        wait_ns = wait_ns.saturating_add(
+                                            u64::try_from(block_t0.elapsed().as_nanos())
+                                                .unwrap_or(u64::MAX),
+                                        );
                                         continue;
                                     }
                                 }
@@ -190,11 +201,15 @@ impl ScandalRunner {
                                 if !waiter.register(waker.clone()) {
                                     std::thread::park();
                                 }
+                                wait_ns = wait_ns.saturating_add(
+                                    u64::try_from(block_t0.elapsed().as_nanos())
+                                        .unwrap_or(u64::MAX),
+                                );
                             }
                             Progress::Done => break,
                         }
                     }
-                    Ok(w.stats())
+                    Ok((w.stats().rows_emitted, cpu_ns, wait_ns))
                 },
             ));
         }
@@ -300,15 +315,11 @@ impl ScandalRunner {
         let mut total_rows = 0_u64;
         let mut total_cpu = 0_u64;
         let mut total_io = 0_u64;
-        let mut total_frontier = 0_u64;
-        let mut total_budget = 0_u64;
         for h in handles {
-            let st = h.await??;
-            total_rows = total_rows.saturating_add(st.rows_emitted);
-            total_cpu = total_cpu.saturating_add(st.cpu_work_ns);
-            total_io = total_io.saturating_add(st.io_blocked_ns);
-            total_frontier = total_frontier.saturating_add(st.frontier_blocked_ns);
-            total_budget = total_budget.saturating_add(st.budget_blocked_ns);
+            let (rows_emitted, cpu_ns, wait_ns) = h.await??;
+            total_rows = total_rows.saturating_add(rows_emitted);
+            total_cpu = total_cpu.saturating_add(cpu_ns);
+            total_io = total_io.saturating_add(wait_ns);
         }
         stop_prefetch.store(true, Ordering::Relaxed);
         #[cfg(unix)]
@@ -323,19 +334,15 @@ impl ScandalRunner {
         } else {
             0.0
         };
-        let total_ns = total_cpu
-            .saturating_add(total_io)
-            .saturating_add(total_frontier)
-            .saturating_add(total_budget)
-            .max(1) as f64;
+        let total_ns = total_cpu.saturating_add(total_io).max(1) as f64;
         Ok(RunMetrics {
             wall_ms,
             rows: total_rows,
             rows_per_sec,
             cpu_util_pct: (total_cpu as f64) * 100.0 / total_ns,
             io_wait_pct: (total_io as f64) * 100.0 / total_ns,
-            frontier_wait_pct: (total_frontier as f64) * 100.0 / total_ns,
-            budget_wait_pct: (total_budget as f64) * 100.0 / total_ns,
+            frontier_wait_pct: 0.0,
+            budget_wait_pct: 0.0,
         })
     }
 }

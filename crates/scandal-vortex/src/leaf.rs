@@ -9,6 +9,7 @@ use std::sync::Arc;
 use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_array::arrays::runend::{RunEndArrayExt, RunEndArraySlotsExt};
 use vortex_array::arrays::{Dict, DictArray, PrimitiveArray, RunEnd, VarBinViewArray};
+use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, PType};
 use vortex_array::scalar::PValue;
 use vortex_array::serde::SerializedArray;
@@ -40,7 +41,7 @@ pub struct FlatLowerer;
 
 impl VortexLayoutLowerer for FlatLowerer {
     fn id(&self) -> LayoutId {
-        LayoutId::new("vortex.flat")
+        crate::layout_ids::flat()
     }
 
     fn lower(&self, layout: &LayoutRef, cx: &VortexLowerCx<'_>) -> VortexResult<Arc<Plan>> {
@@ -54,8 +55,8 @@ impl VortexLayoutLowerer for FlatLowerer {
         let segment_map = cx.segment_map();
         let mut segment_specs = Vec::with_capacity(segment_ids.len());
         for seg_id in &segment_ids {
-            let idx = usize::try_from(**seg_id)
-                .map_err(|e| vortex_error::vortex_err!("SegmentId overflow: {e}"))?;
+            let idx =
+                usize::try_from(**seg_id).map_err(|e| vortex_err!("SegmentId overflow: {e}"))?;
             let Some(spec) = segment_map.get(idx) else {
                 vortex_bail!(
                     "SegmentId({idx}) out of bounds for segment_map (len={})",
@@ -73,7 +74,7 @@ impl VortexLayoutLowerer for FlatLowerer {
         let row_count = row_window.end.saturating_sub(row_window.start);
         let preloaded = segment_ids
             .first()
-            .and_then(|seg_id| cx.shared_state().get_preloaded(**seg_id));
+            .and_then(|seg_id| cx.shared_state().get_preloaded_for_object(cx.object_id(), **seg_id));
 
         let leaf = VortexFlatLeaf {
             layout: Arc::clone(layout),
@@ -87,6 +88,8 @@ impl VortexLayoutLowerer for FlatLowerer {
             array_ctx: flat.array_ctx().clone(),
             array_tree: flat.array_tree().cloned(),
             cache_segment: cx.retain_segments(),
+            in_list_elements: cx.in_list_elements(),
+            defer_canonical: cx.shared_state().defer_canonical(),
             decoded_cache: Arc::clone(cx.shared_state().decoded_segments()),
             object_id: cx.object_id(),
             session: cx.session().clone(),
@@ -107,10 +110,12 @@ pub struct VortexFlatLeaf {
     row_count: u64,
     segment_ids: Vec<SegmentId>,
     segment_specs: Vec<SegmentSpec>,
-    preloaded: Option<vortex_array::buffer::BufferHandle>,
+    preloaded: Option<BufferHandle>,
     array_ctx: ReadContext,
     array_tree: Option<ByteBuffer>,
     cache_segment: bool,
+    in_list_elements: bool,
+    defer_canonical: bool,
     decoded_cache: Arc<DecodedSegmentCache>,
     object_id: ObjectId,
     session: VortexSession,
@@ -141,14 +146,43 @@ impl VortexFlatLeaf {
         &self.segment_ids
     }
 
-    fn decode_raw_segment(&self, bufs: &ReadBuffers) -> VortexResult<ArrayRef> {
+    #[inline]
+    fn consumed_span(&self, rows: Option<&RowSet>) -> u64 {
+        if self.in_list_elements
+            && let Some(rs) = rows
+        {
+            rs.bounds()
+                .map_or(self.row_count, |b| b.end.saturating_sub(b.start))
+                .min(self.row_count)
+        } else {
+            self.row_count
+        }
+    }
+
+    #[inline]
+    fn should_cache_segment(&self, rows: Option<&RowSet>) -> bool {
+        self.cache_segment
+            || self.row_window.start > 0
+            || self.row_window.end < self.full_row_count
+            || (self.in_list_elements
+                && rows.is_some_and(|rs| {
+                    rs.bounds()
+                        .is_some_and(|b| b.start > 0 || b.end < self.row_count)
+                }))
+    }
+
+    fn decode_raw_segment(
+        &self,
+        rows: Option<&RowSet>,
+        bufs: &ReadBuffers,
+    ) -> VortexResult<ArrayRef> {
         let Some(&seg_id) = self.segment_ids.first() else {
             vortex_bail!("VortexFlatLeaf has no segments");
         };
-        let use_cache = self.cache_segment
-            || self.row_window.start > 0
-            || self.row_window.end < self.full_row_count;
-        if use_cache && let Some(cached) = self.decoded_cache.get(*seg_id) {
+        let use_cache = self.should_cache_segment(rows);
+        if use_cache
+            && let Some(cached) = self.decoded_cache.get_for_object(self.object_id, *seg_id)
+        {
             return Ok(cached);
         }
 
@@ -161,13 +195,13 @@ impl VortexFlatLeaf {
         );
         let buf = match &self.preloaded {
             Some(pre) => pre,
-            None => bufs.get(&target).ok_or_else(|| {
-                vortex_error::vortex_err!("missing segment buffer in ReadBuffers")
-            })?,
+            None => bufs
+                .get(&target)
+                .ok_or_else(|| vortex_err!("missing segment buffer in ReadBuffers"))?,
         };
 
         let full_rows = usize::try_from(self.full_row_count)
-            .map_err(|e| vortex_error::vortex_err!("FlatLayout row count overflow: {e}"))?;
+            .map_err(|e| vortex_err!("FlatLayout row count overflow: {e}"))?;
 
         let decode_fn = || -> VortexResult<ArrayRef> {
             let parts = match &self.array_tree {
@@ -177,9 +211,13 @@ impl VortexFlatLeaf {
                 None => SerializedArray::try_from(buf.clone())?,
             };
             let mut raw = parts.decode(&self.dtype, full_rows, &self.array_ctx, &self.session)?;
-            // For shared cached segments, canonicalize embedded `DictArray::values()` or retained
-            // segments ONCE inside `DecodedSegmentCache` so multiple morsels never re-decompress!
-            if use_cache {
+            // For shared cached segments when eager canonicalization is requested (`!defer_canonical`),
+            // canonicalize embedded `DictArray::values()` or retained segments ONCE inside
+            // `DecodedSegmentCache`. When `defer_canonical` is true, preserve compressed encodings
+            // (`FSST`, `OnPair`, `BitPacked`, `Dict`) so filter pushdown kernels (`Like(FSST)`,
+            // `Like(OnPair)`, compressed comparisons) run directly on encoded bytes while dense
+            // projections memoize canonical values on demand via `CanonicalSlots`.
+            if use_cache && !self.defer_canonical {
                 if let Some(dict) = raw.as_opt::<Dict>() {
                     let mut exec_ctx = self.session.create_execution_ctx();
                     let canon_vals = dict
@@ -200,8 +238,12 @@ impl VortexFlatLeaf {
         };
 
         if use_cache {
-            self.decoded_cache
-                .get_or_try_insert_with(*seg_id, decode_fn)
+            self.decoded_cache.get_or_try_insert_for_object_opts(
+                self.object_id,
+                *seg_id,
+                self.cache_segment,
+                decode_fn,
+            )
         } else {
             decode_fn()
         }
@@ -225,25 +267,32 @@ impl LeafNode for VortexFlatLeaf {
         if rows.is_empty() || self.row_count == 0 || self.preloaded.is_some() {
             return;
         }
-        let use_cache = self.cache_segment
-            || self.row_window.start > 0
-            || self.row_window.end < self.full_row_count;
-        if use_cache
+        // Only suppress `IoRequest`s in `reads()` when the segment is permanently pinned
+        // (`self.cache_segment == true` and admitted into `DecodedSegmentCache::pinned`),
+        // keeping `reads()` strictly monotonic across concurrent workers even when FIFO-bounded
+        // transient entries in `DecodedSegmentCache` are evicted.
+        if self.cache_segment
             && let Some(&seg_id) = self.segment_ids.first()
-            && self.decoded_cache.get(*seg_id).is_some()
+            && self
+                .decoded_cache
+                .get_pinned_for_object(self.object_id, *seg_id)
+                .is_some()
         {
             return;
         }
+        let use_cache = self.should_cache_segment(Some(rows));
+        let consumed_span = self.consumed_span(Some(rows));
+        let retain_raw =
+            self.cache_segment || (use_cache && consumed_span < self.full_row_count);
         for spec in &self.segment_specs {
             let target = ReadTarget::new(
                 self.object_id,
                 ByteRead::range_aligned(spec.offset, spec.length, spec.alignment),
             );
-            out.push(IoRequest::new(
-                IoRequestId(0),
-                target,
-                IoIntent::Fetch(Priority::Demand),
-            ));
+            out.push(
+                IoRequest::new(IoRequestId(0), target, IoIntent::Fetch(Priority::Demand))
+                    .with_scope_retain(retain_raw),
+            );
         }
     }
 
@@ -260,7 +309,7 @@ impl LeafNode for VortexFlatLeaf {
             return Canonical::try_empty(&self.dtype).map(IntoArray::into_array);
         }
 
-        let mut array = self.decode_raw_segment(bufs)?;
+        let mut array = self.decode_raw_segment(Some(rows), bufs)?;
         // Handle embedded `DictArray` BEFORE `slice`/`filter` so lazy `SliceArray`/`FilterArray`
         // wrappers never hide `Dict` from predicate pushdown:
         // - When filtered `codes.len() < values.len()` (e.g. 4,915 codes vs 10,000 FSST URLs),
@@ -277,6 +326,13 @@ impl LeafNode for VortexFlatLeaf {
             }
             if !mask.all_true() {
                 codes = codes.filter(mask)?;
+            }
+            // When `defer_canonical` is enabled and active row count exceeds dictionary cardinality
+            // (e.g. low-cardinality `l_shipinstruct` / `l_shipmode` with 4–7 values across 8,192 rows),
+            // keep compressed `BitPacked` codes inside `DictArray` so Vortex's `Dict` kernel evaluates
+            // predicates in O(|values|) + compressed `BitPacked` SIMD without unpacking codes!
+            if self.defer_canonical && codes.len() >= dict.values().len() {
+                return DictArray::try_new(codes, dict.values().clone()).map(IntoArray::into_array);
             }
             let mut exec_ctx = self.session.create_execution_ctx();
             let canon_codes = codes.execute::<Canonical>(&mut exec_ctx)?.into_array();
@@ -306,9 +362,15 @@ impl LeafNode for VortexFlatLeaf {
             array = array.filter(mask)?;
         }
 
-        // Execute SIMD decompression (`FastLanes`, `ALP`, `FSST`) using `self.session`'s full
-        // kernel registry on worker threads.
-        if !self.dtype.is_struct() && !matches!(self.dtype, DType::List(..)) {
+        // When `defer_canonical` is false (standalone `Scan` without `vortex-file` session),
+        // decompress eagerly using `self.session`; when `defer_canonical` is true (`ScandalExec` /
+        // `ScandalAggExec` where `Scan` carries the full `vortex-file` session), keep compressed
+        // Vortex encodings (`BitPacked`, `FoR`, `ALP`, `DateTimeParts`) intact so predicate
+        // evaluation runs Vortex's compressed SIMD kernels directly!
+        if !self.defer_canonical
+            && !self.dtype.is_struct()
+            && !matches!(self.dtype, DType::List(..))
+        {
             let mut exec_ctx = self.session.create_execution_ctx();
             array = array.execute::<Canonical>(&mut exec_ctx)?.into_array();
         }
@@ -341,7 +403,7 @@ impl VortexFlatLeaf {
         order: SortOrder,
         bufs: &ReadBuffers,
     ) -> VortexResult<RowSet> {
-        let raw = self.decode_raw_segment(bufs)?;
+        let raw = self.decode_raw_segment(None, bufs)?;
         let mut exec_ctx = self.session.create_execution_ctx();
         let nulls = if raw.dtype().is_nullable() {
             let mask = raw.validity()?.execute_mask(raw.len(), &mut exec_ctx)?;
@@ -453,10 +515,8 @@ impl VortexFlatLeaf {
 
         let mut symbols = [0u64; 256];
         let n_sym = sym_lens.len().min(256).min(sym_bytes.len() / 8);
-        for (i, chunk) in sym_bytes.chunks_exact(8).take(n_sym).enumerate() {
-            symbols[i] = u64::from_le_bytes([
-                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-            ]);
+        for (i, chunk) in sym_bytes.as_chunks::<8>().0.iter().take(n_sym).enumerate() {
+            symbols[i] = u64::from_le_bytes(*chunk);
         }
 
         let uncomp_prim = raw

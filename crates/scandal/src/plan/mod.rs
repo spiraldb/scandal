@@ -1,34 +1,108 @@
-//! Core Plan IR (`RowSpace`, `Chunking`, `Plan`) and sub-plan helpers.
+//! Core Plan IR (`Chunking`, `Plan`) and sub-plan helpers.
 
 pub mod combinators;
 pub mod dict;
+pub mod indexed;
+pub mod query;
 pub mod traits;
-pub mod zoned;
+pub mod unnest;
 
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use vortex_array::dtype::DType;
 
 pub use combinators::{
-    CastLeaf, ConstantLeaf, ConstantZoneSource, FieldMapping, RemapFieldTable, RowIdLeaf,
+    CastLeaf, ConstantEvidenceSource, ConstantLeaf, FieldMapping, RemapFieldTable, RowIdLeaf,
 };
-
+pub use indexed::IndexedSplit;
+pub use query::ScanQuery;
+pub use unnest::{UnnestNullHandling, UnnestSpec};
 pub use traits::{
-    AggOp, AggSpec, ColMask, DeleteSource, EvalCx, FieldId, FieldTable, IoCx, IoRequest, KeySlice,
-    LazyNode, LeafNode, NestedNode, ReadBuffers, RowSet, SeekGranularity, ShareId, SortOrder,
-    StatExpr, StatOp, Summary, SummaryQuery, ZoneBounds, ZoneMask, ZoneSource,
+    Accumulator, AccumulatorRef, AggRequest, AggregateArgs, AggregateDTypes, AggregateEmptyOptions,
+    AggregateFn, AggregateFnId, AggregateFnRef, AggregateFnSatisfaction, AggregateFnVTable,
+    AggregateFnVTableExt, Arity, ArrayExprExt, Between, BetweenOptions, BooleanOperator,
+    BoundExpression, ChildName, ColMask, CompareOperator, ConjunctSatisfaction, DeleteSource,
+    DynAccumulator, DynamicExprUpdates, DynamicExpression, DynamicExpressionOptions,
+    DynamicExpressionSource, Emit, EvalCx, EvidenceCost, EvidenceSource, ExecutionArgs, Expression,
+    Field, FieldId, FieldMask, FieldMaskOps, FieldName, FieldPath, FieldPathSet, FieldTable,
+    FloatOrder, IndexEvidence, IoCx, IoRequest, KeySlice, Lambda, LazyNode, LeafNode, LowerBound,
+    NestedNode, NumericOperator, NumericalAggregateOpts, PlanSequence, PreloadedDeletes,
+    ReadBuffers, RowSet, ScalarCompareMode, ScalarEmptyOptions, ScalarFnExecutionResult,
+    ScalarFnExprExt, ScalarFnId, ScalarFnVTable, ScalarFnVTableExt, SeekGranularity, ShareId,
+    SlotId, SortOrder, StrictComparison, UpperBound, ZoneBounds, ZoneMask, and, and_collect, between, bound, case_when, cast, checked_add, col, compare,
+    compare_with_mode, dynamic, dynamic_expression, eq, get_item, gt, gt_eq, ilike, in_list,
+    in_list_of, is_nan, is_not_null, is_null, like, list_contains, list_transform, lit, lt, lt_eq,
+    mask, not, not_eq, not_ilike, not_like, numeric, or, or_collect, pack, root, select,
+    select_exclude, var,
 };
 
-/// Ordinal row-addressing density over `[0..row_count)`.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum RowSpace {
-    /// Every ordinal in `0..N` is one logical pre-filter row (Vortex, Parquet, ORC, Iceberg).
-    /// Enables 0-I/O `COUNT(*)` whenever live_rows equals `[lo..hi)`.
-    Dense,
-    /// Conservative monotonic upper bound (PostgreSQL `blkno * MaxHeapTuplesPerPage + offnum`).
-    /// Injects mandatory leaf-only `C_exists`: `VisibilityMap::all_visible` proves only `C_mvcc`,
-    /// never existence — preventing sparse dead/empty TIDs from corrupting aggregates.
-    Sparse { stride: u64 },
+/// ABA-safe identity map/set key pinning an [`Arc<T>`] for the key's entire lifetime.
+///
+/// Hashes the data pointer (`Arc::as_ptr(&self.0) as *const () as usize`) and compares pointer
+/// identity via [`Arc::ptr_eq`], guaranteeing that the referent allocation cannot be freed and
+/// recycled at the same address while this key resides in a cache or hash table.
+pub struct PinnedArcKey<T: ?Sized>(Arc<T>);
+
+impl<T: ?Sized> PinnedArcKey<T> {
+    /// Wraps `arc` in an identity-hashed [`PinnedArcKey`].
+    #[inline]
+    #[must_use]
+    pub const fn new(arc: Arc<T>) -> Self {
+        Self(arc)
+    }
+
+    /// Borrows the pinned [`Arc<T>`].
+    #[inline]
+    #[must_use]
+    pub const fn arc(&self) -> &Arc<T> {
+        &self.0
+    }
+
+    /// Consumes the key and returns the inner [`Arc<T>`].
+    #[inline]
+    #[must_use]
+    pub fn into_inner(self) -> Arc<T> {
+        self.0
+    }
+}
+
+impl<T: ?Sized> Clone for PinnedArcKey<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<T: ?Sized> std::fmt::Debug for PinnedArcKey<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("PinnedArcKey")
+            .field(&(Arc::as_ptr(&self.0) as *const ()))
+            .finish()
+    }
+}
+
+impl<T: ?Sized> PartialEq for PinnedArcKey<T> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl<T: ?Sized> Eq for PinnedArcKey<T> {}
+
+impl<T: ?Sized> Hash for PinnedArcKey<T> {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (Arc::as_ptr(&self.0) as *const () as usize).hash(state);
+    }
+}
+
+impl<T: ?Sized> From<Arc<T>> for PinnedArcKey<T> {
+    #[inline]
+    fn from(arc: Arc<T>) -> Self {
+        Self::new(arc)
+    }
 }
 
 /// Output chunk boundary contract for emitted batches.
@@ -42,24 +116,50 @@ pub enum Chunking {
     Unaligned { target_rows: usize },
 }
 
+impl Chunking {
+    /// Maximum/target row count per emitted batch for pagination (`>= 1`).
+    #[inline]
+    #[must_use]
+    pub const fn max_rows(self) -> usize {
+        match self {
+            Self::Aligned { max_rows } => {
+                if max_rows == 0 {
+                    1
+                } else {
+                    max_rows
+                }
+            }
+            Self::Unaligned { target_rows } => {
+                if target_rows == 0 {
+                    1
+                } else {
+                    target_rows
+                }
+            }
+        }
+    }
+}
+
 /// Concrete physical plan IR: pattern-matched directly with plain Rust `match` (zero VTable downcasts).
 #[derive(Clone, Debug)]
 pub enum Plan {
     Concat {
         row_count: u64,
-        row_space: RowSpace,
         dtype: DType,
         children: Vec<Arc<Plan>>,
     },
+    /// Random-access sequence of child plans materialized synchronously on demand by workers.
+    Sequence(Arc<dyn PlanSequence>),
     Struct {
         row_count: u64,
         fields: Arc<dyn FieldTable>,
     },
-    Zoned {
+    Indexed {
         data: Arc<Plan>,
-        zones: Arc<dyn ZoneSource>,
+        evidence: Arc<dyn EvidenceSource>,
     },
     Dict {
+        dtype: DType,
         codes: Arc<Plan>,
         values: Arc<Plan>,
         all_values_referenced: bool,
@@ -69,22 +169,70 @@ pub enum Plan {
         data: Arc<Plan>,
         deletes: Arc<dyn DeleteSource>,
     },
+    /// Built-in two-phase list assembly (`offsets` + `validity` wave -> `elements` wave -> `ListArray`).
+    List {
+        row_count: u64,
+        dtype: DType,
+        offsets: Arc<Plan>,
+        elements: Arc<Plan>,
+        validity: Option<Arc<Plan>>,
+    },
     Nested(Arc<dyn NestedNode>),
     Lazy(Arc<dyn LazyNode>),
     Leaf(Arc<dyn LeafNode>),
 }
 
 impl Plan {
+    /// Constructs a [`Plan::Dict`] computing `dtype = values.dtype().union_nullability(codes.dtype().nullability())`
+    /// so `Plan::dtype` strictly matches `DictArray` nullability when `codes` is nullable and `values` is non-nullable.
+    #[must_use]
+    pub fn dict(
+        codes: Arc<Plan>,
+        values: Arc<Plan>,
+        all_values_referenced: bool,
+        share_id: ShareId,
+    ) -> Self {
+        let dtype = values
+            .dtype()
+            .union_nullability(codes.dtype().nullability());
+        Self::Dict {
+            dtype,
+            codes,
+            values,
+            all_values_referenced,
+            share_id,
+        }
+    }
+
     /// Returns the total logical row count of this plan node.
     #[must_use]
     pub fn row_count(&self) -> u64 {
         match self {
-            Self::Concat { row_count, .. } | Self::Struct { row_count, .. } => *row_count,
-            Self::Zoned { data, .. } | Self::Deleted { data, .. } => data.row_count(),
+            Self::Concat { row_count, .. }
+            | Self::Struct { row_count, .. }
+            | Self::List { row_count, .. } => *row_count,
+            Self::Sequence(seq) => seq.row_count(),
+            Self::Indexed { data, .. } | Self::Deleted { data, .. } => data.row_count(),
             Self::Dict { codes, .. } => codes.row_count(),
             Self::Nested(node) => node.row_count(),
             Self::Lazy(node) => node.row_count(),
             Self::Leaf(node) => node.row_count(),
+        }
+    }
+
+    /// Returns the logical output `DType` of this plan node.
+    #[must_use]
+    pub fn dtype(&self) -> &DType {
+        match self {
+            Self::Concat { dtype, .. }
+            | Self::Dict { dtype, .. }
+            | Self::List { dtype, .. } => dtype,
+            Self::Sequence(seq) => seq.dtype(),
+            Self::Struct { fields, .. } => fields.dtype(),
+            Self::Indexed { data, .. } | Self::Deleted { data, .. } => data.dtype(),
+            Self::Nested(node) => node.dtype(),
+            Self::Lazy(node) => node.dtype(),
+            Self::Leaf(node) => node.dtype(),
         }
     }
 }

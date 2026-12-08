@@ -4,7 +4,15 @@
 //!   2. A real Parquet file (`ParquetPlanBuilder`)
 //!   3. An Iceberg `Plan::Deleted` child (`PuffinDvSource`)
 //!   4. An ORC `OrcGroup` child
-//! and verifies exact combined rows + cross-engine aggregate parity (`DuckDB i128`, `Spark ANSI i64`, `ClickHouse Wrap+Zero`).
+//!
+//! Verifies exact combined rows + cross-engine aggregate parity (`DuckDB i128`, `Spark ANSI i64`, `ClickHouse Wrap+Zero`).
+
+#![allow(
+    clippy::expect_used,
+    clippy::redundant_clone,
+    clippy::tests_outside_test_module,
+    clippy::unwrap_used
+)]
 
 use std::sync::Arc;
 
@@ -18,7 +26,7 @@ use scandal::io::{
     ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, ReadResult,
 };
 use scandal::morsel::SumResult;
-use scandal::plan::{ColMask, Plan, RowSpace};
+use scandal::plan::{ColMask, Plan};
 use scandal::{OrderMode, Progress, Scan, SumAccumulator};
 use scandal_iceberg::PosDeleteSource;
 use scandal_orc::OrcRowIndexZoneSource;
@@ -308,9 +316,9 @@ fn s7_mixed_format_vortex_parquet_iceberg_orc_single_scan() {
         object: orc_id,
         dtype: struct_dtype.clone(),
     })));
-    let orc_plan = Arc::new(Plan::Zoned {
+    let orc_plan = Arc::new(Plan::Indexed {
         data: orc_leaf,
-        zones: Arc::new(OrcRowIndexZoneSource::new(
+        evidence: Arc::new(OrcRowIndexZoneSource::new(
             2,
             2,
             vec![ZoneStats {
@@ -324,18 +332,12 @@ fn s7_mixed_format_vortex_parquet_iceberg_orc_single_scan() {
     });
 
     // Combine all 4 formats in ONE Plan::Concat and ONE Scan!
+    let bp = Arc::new(Blueprint::project_all(&struct_dtype, None));
     let combined_plan = Arc::new(Plan::Concat {
         row_count: 11,
         dtype: struct_dtype,
         children: vec![vx_plan, pq_plan, ice_plan, orc_plan],
-        row_space: RowSpace::Dense,
     });
-    let bp = Arc::new(Blueprint::compile(
-        None,
-        ColMask::all(),
-        Vec::new(),
-        RowSpace::Dense,
-    ));
     let scan = Scan::open_with_scheduler(
         combined_plan,
         bp,
@@ -346,8 +348,8 @@ fn s7_mixed_format_vortex_parquet_iceberg_orc_single_scan() {
     let mut collected = Vec::new();
     let mut ctx = ExecutionCtx::new(session);
 
-    for step_idx in 0..128 {
-        match w.step((step_idx + 1) * 1_000).expect("step") {
+    for _ in 0..128 {
+        match w.step().expect("step") {
             Progress::Batch(arr) => {
                 let st = arr.execute::<StructArray>(&mut ctx).expect("struct");
                 let col = st.unmasked_field(0).clone();
@@ -484,19 +486,14 @@ fn s3_nullable_vortex_struct_validity_propagation() {
         }
     };
 
-    let bp = Arc::new(Blueprint::compile(
-        None,
-        ColMask::all(),
-        Vec::new(),
-        RowSpace::Dense,
-    ));
+    let bp = Arc::new(Blueprint::project_all(vx_plan.dtype(), None));
     let scan =
         Scan::open_with_scheduler(vx_plan, bp, Arc::clone(&scheduler), OrderMode::RowOrdered);
     let mut w = scan.worker();
     let mut ctx = ExecutionCtx::new(session);
     let mut batches = Vec::new();
-    for step_idx in 0..64 {
-        match w.step((step_idx + 1) * 1_000).expect("step") {
+    for _ in 0..64 {
+        match w.step().expect("step") {
             Progress::Batch(arr) => batches.push(arr),
             Progress::Done => break,
             Progress::Yield | Progress::Blocked(_) => {}

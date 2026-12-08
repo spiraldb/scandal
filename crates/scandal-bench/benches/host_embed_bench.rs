@@ -45,13 +45,15 @@ use scandal::compile::{Blueprint, ZoneStats};
 use scandal::host::{HostIoDriver, ObjectStoreDriver, RecordBatchStream, SyncPullScanner};
 use scandal::io::{PhysicalRead, ReadBatchBuilder, ReadBatchStep, ReadTarget};
 use scandal::plan::{
-    AggOp, AggSpec, EvalCx, LeafNode, ReadBuffers, SeekGranularity, StatExpr, Summary, ZoneBounds,
-    ZoneMask, ZoneSource,
+    AggRequest, AggregateFnRef, BoundExpression, DynamicExpression, DynamicExpressionOptions,
+    DynamicExpressionSource, EvalCx, EvidenceSource, FieldMaskOps, FieldPath, LeafNode,
+    ReadBuffers, ScalarFnExprExt, SeekGranularity, ZoneBounds, ZoneMask, and, col, get_item, gt_eq,
+    lit, lt_eq, root,
 };
 use scandal::{
     ByteRead, CoalesceConfig, ColMask, FieldId, IoCx, IoIntent, IoLimits, IoRequest, IoRequestId,
     IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, OrderMode, Plan, Priority, Progress,
-    ReadResult, RowSet, RowSpace, Scan, SortOrder, ZoneKeySpan,
+    ReadResult, RowSet, Scan, SortOrder, ZoneKeySpan,
 };
 use scandal_bench::ThrottledObjectStore;
 use scandal_bench::runner::pread_exact_uninit;
@@ -385,12 +387,6 @@ async fn bench_host_shape_nvme(
     iters: usize,
 ) -> BenchResult<f64> {
     let proj_mask = ColMask::from_indices(cols.iter().copied().map(FieldId).collect());
-    let bp = Arc::new(Blueprint::compile(
-        None,
-        proj_mask.clone(),
-        Vec::new(),
-        RowSpace::Dense,
-    ));
     let mut samples = Vec::with_capacity(iters + 2);
     let total_runs = iters + 2;
 
@@ -472,9 +468,10 @@ async fn bench_host_shape_nvme(
             }));
         }
 
+        let bp = Arc::new(Blueprint::compile(plan.dtype(), None, proj_mask.clone())?);
         let scan = Arc::new(Scan::open_with_scheduler(
             plan,
-            Arc::clone(&bp),
+            bp,
             Arc::clone(&scheduler),
             OrderMode::Unordered,
         ));
@@ -496,9 +493,7 @@ async fn bench_host_shape_nvme(
                             let waker = Waker::from(unpark);
                             let mut count = 0usize;
                             loop {
-                                let now_ns =
-                                    u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                                match w.step(now_ns)? {
+                                match w.step()? {
                                     Progress::Batch(arr) => {
                                         let arrow = arr.execute_arrow_with_options(
                                             None,
@@ -608,7 +603,7 @@ struct VortexOrderkeyZoneSource {
     max: Option<Scalar>,
 }
 
-impl ZoneSource for VortexOrderkeyZoneSource {
+impl EvidenceSource for VortexOrderkeyZoneSource {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
             zone_len: self.rows.max(1),
@@ -616,46 +611,64 @@ impl ZoneSource for VortexOrderkeyZoneSource {
         }
     }
 
-    fn eval_stat_expr(
+    fn bind_zone_stat(
         &self,
-        _expr: &StatExpr,
+        input: &BoundExpression,
+        agg: &AggregateFnRef,
+        stat_dtype: &DType,
         _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, vortex::error::VortexResult<ZoneMask>> {
-        let non_empty = self.rows > 0;
-        Box::pin(async move {
-            Ok(ZoneMask {
-                live: vec![non_empty],
-            })
-        })
+    ) -> BoxFuture<'_, vortex::error::VortexResult<Option<ArrayRef>>> {
+        let bounds = self.zone_bounds();
+        let col_dt = input.dtype().clone();
+        let agg = agg.clone();
+        let stat_dt = stat_dtype.clone();
+        let zones =
+            if FieldMaskOps::pure_field_path(input) == Some(FieldPath::from_name("l_orderkey")) {
+                vec![Some(ZoneStats {
+                    min: self.min.clone(),
+                    max: self.max.clone(),
+                    null_count: (self.min.is_some() && self.max.is_some()).then_some(0),
+                    nan_count: None,
+                    is_exact: true,
+                })]
+            } else {
+                vec![None]
+            };
+        Box::pin(
+            async move { ZoneStats::bind_stat_array(&zones, &bounds, &col_dt, &agg, &stat_dt) },
+        )
     }
 
     fn eval_aggregate(
         &self,
-        agg: &AggSpec,
+        req: &AggRequest,
         live_zones: &ZoneMask,
         _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, vortex::error::VortexResult<Vec<Summary>>> {
+    ) -> BoxFuture<'_, vortex::error::VortexResult<Vec<Option<vortex::scalar::Scalar>>>> {
+        use vortex_array::aggregate_fn::fns::{max::Max, min::Min};
         let is_live = live_zones.live.first().copied().unwrap_or(false);
-        let summary = if !is_live {
-            Summary::ExactCount(0)
-        } else {
-            match (agg.op, agg.column) {
-                (AggOp::Count, None) => Summary::ExactCount(self.rows),
-                (AggOp::Min, Some(FieldId(0))) => {
-                    self.min.clone().map_or(Summary::Fallback, Summary::Scalar)
-                }
-                (AggOp::Max, Some(FieldId(0))) => {
-                    self.max.clone().map_or(Summary::Fallback, Summary::Scalar)
-                }
-                _ => Summary::Fallback,
+        let partial = if !is_live {
+            None
+        } else if req.is_row_count() {
+            Some(vortex::scalar::Scalar::from(self.rows))
+        } else if req.top_field_id() == Some(FieldId(0)) {
+            if req.func.is::<Min>() {
+                self.min.clone()
+            } else if req.func.is::<Max>() {
+                self.max.clone()
+            } else {
+                None
             }
+        } else {
+            None
         };
-        Box::pin(async move { Ok(vec![summary]) })
+        Box::pin(async move { Ok(vec![partial]) })
     }
 }
 
 struct HashJoinSpec {
     label: &'static str,
+    #[allow(dead_code)]
     build_keys: Vec<i64>,
     build_set: FxHashSet<i64>,
     min_key: i64,
@@ -897,12 +910,6 @@ async fn bench_dynamic_filter_case(
     iters: usize,
 ) -> BenchResult<(f64, u64, u64, u64)> {
     let proj_mask = ColMask::from_indices(vec![FieldId(0), FieldId(1), FieldId(3)]);
-    let bp = Arc::new(Blueprint::compile(
-        None,
-        proj_mask.clone(),
-        Vec::new(),
-        RowSpace::Dense,
-    ));
     let mut samples = Vec::with_capacity(iters);
 
     for iter in 0..=iters {
@@ -979,11 +986,13 @@ async fn bench_dynamic_filter_case(
             let mut sess = scheduler.session(&scope);
             let mut fut = Box::pin(async {
                 let mut io_cx = IoCx::new(&scheduler, &mut sess, Some(&scope));
-                ParquetPlanBuilder::new(session.clone(), obj_id)
+                let mut builder = ParquetPlanBuilder::new(session.clone(), obj_id)
                     .with_target_morsel_rows(Some(100_000))
-                    .with_skip_offset_index(is_cloud && !publish_dynamic)
-                    .open_pruned(file_len, &proj_mask, &[], &mut io_cx)
-                    .await
+                    .with_skip_offset_index(is_cloud && !publish_dynamic);
+                if publish_dynamic {
+                    builder = builder.with_dynamic_zone_cols(vec![FieldId(0)]);
+                }
+                builder.open_pruned(file_len, &proj_mask, &[], &mut io_cx).await
             });
             drive_host_driver_future(fut.as_mut(), &scheduler, host_drv.as_ref()).await?
         };
@@ -1012,17 +1021,63 @@ async fn bench_dynamic_filter_case(
             }
         }
 
+        #[derive(Debug)]
+        struct BenchDynamicBounds {
+            generation: AtomicU64,
+            expr: RwLock<scandal::plan::Expression>,
+        }
+        impl std::fmt::Display for BenchDynamicBounds {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "bench_dynamic_bounds")
+            }
+        }
+        impl DynamicExpressionSource for BenchDynamicBounds {
+            fn generation(&self) -> u64 {
+                self.generation.load(Ordering::Acquire)
+            }
+            fn current(&self, scope: &DType) -> vortex::error::VortexResult<BoundExpression> {
+                self.expr.read().clone().bind(scope)
+            }
+        }
+        impl BenchDynamicBounds {
+            fn new() -> Arc<Self> {
+                Arc::new(Self {
+                    generation: AtomicU64::new(0),
+                    expr: RwLock::new(lit(true)),
+                })
+            }
+            fn publish_bounds(&self, lo: i64, hi: i64) {
+                *self.expr.write() = and(
+                    gt_eq(get_item("0", root()), lit(lo)),
+                    lt_eq(get_item("0", root()), lit(hi)),
+                );
+                self.generation.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+
+        let dyn_handle = BenchDynamicBounds::new();
+        let dyn_filter = if publish_dynamic {
+            Some(DynamicExpression.try_new_bound_expr(
+                DynamicExpressionOptions::new(
+                    Arc::clone(&dyn_handle) as Arc<dyn DynamicExpressionSource>
+                ),
+                [col("l_orderkey").bind(plan.dtype())?],
+            )?)
+        } else {
+            None
+        };
+        let bp = Arc::new(Blueprint::compile(
+            plan.dtype(),
+            dyn_filter,
+            proj_mask.clone(),
+        )?);
         let scan = Arc::new(Scan::open_with_scheduler(
             plan,
-            Arc::clone(&bp),
+            bp,
             Arc::clone(&scheduler),
             OrderMode::Unordered,
         ));
-        let dyn_handle = Arc::clone(scan.runtime_filter());
         let published = Arc::new(AtomicBool::new(false));
-
-        let bloom_bits = (spec.build_keys.len() * 12).max(4_096);
-        let build_keys_arc = Arc::new(spec.build_keys.clone());
         let min_k = spec.min_key;
         let max_k = spec.max_key;
 
@@ -1035,12 +1090,7 @@ async fn bench_dynamic_filter_case(
             while let Some(item) = stream.next().await {
                 let rb = item?;
                 if publish_dynamic && !published.swap(true, Ordering::AcqRel) {
-                    let _ = dyn_handle.publish_bounds(FieldId(0), min_k, max_k);
-                    let _ = dyn_handle.publish_bloom(
-                        FieldId(0),
-                        bloom_bits,
-                        build_keys_arc.iter().copied(),
-                    );
+                    dyn_handle.publish_bounds(min_k, max_k);
                 }
                 let Some(k_col) = rb.column(0).as_any().downcast_ref::<Int64Array>() else {
                     return Err("expected Int64 l_orderkey column".into());
@@ -1059,16 +1109,13 @@ async fn bench_dynamic_filter_case(
                 let drv_p = Arc::clone(&host_drv);
                 let dyn_p = Arc::clone(&dyn_handle);
                 let pub_p = Arc::clone(&published);
-                let keys_p = Arc::clone(&build_keys_arc);
                 join_handles.push(tokio::spawn(async move {
                     let mut stream = RecordBatchStream::new(scan_p, 1, drv_p);
                     let mut batches = Vec::new();
                     while let Some(item) = stream.next().await {
                         let rb = item?;
                         if publish_dynamic && !pub_p.swap(true, Ordering::AcqRel) {
-                            let _ = dyn_p.publish_bounds(FieldId(0), min_k, max_k);
-                            let _ =
-                                dyn_p.publish_bloom(FieldId(0), bloom_bits, keys_p.iter().copied());
+                            dyn_p.publish_bounds(min_k, max_k);
                         }
                         batches.push(rb);
                     }
@@ -1168,12 +1215,11 @@ async fn open_vortex_zoned_plan_sans_io(
     };
 
     let base = match raw_plan.as_ref() {
-        Plan::Zoned { data, .. } => data,
+        Plan::Indexed { data, .. } => data,
         _ => &raw_plan,
     };
     if let Plan::Concat {
         row_count,
-        row_space,
         dtype,
         children,
     } = base.as_ref()
@@ -1204,9 +1250,9 @@ async fn open_vortex_zoned_plan_sans_io(
             } else {
                 (None, None)
             };
-            zoned_children.push(Arc::new(Plan::Zoned {
+            zoned_children.push(Arc::new(Plan::Indexed {
                 data: Arc::clone(child),
-                zones: Arc::new(VortexOrderkeyZoneSource {
+                evidence: Arc::new(VortexOrderkeyZoneSource {
                     rows: c_len,
                     min,
                     max,
@@ -1216,7 +1262,6 @@ async fn open_vortex_zoned_plan_sans_io(
         }
         return Ok(Arc::new(Plan::Concat {
             row_count: *row_count,
-            row_space: *row_space,
             dtype: dtype.clone(),
             children: zoned_children,
         }));
@@ -1299,12 +1344,6 @@ async fn bench_row_limit_case(
     iters: usize,
 ) -> BenchResult<(f64, u64, u64, usize)> {
     let proj_mask = ColMask::from_indices(vec![FieldId(0), FieldId(1), FieldId(3)]);
-    let bp = Arc::new(Blueprint::compile(
-        None,
-        proj_mask.clone(),
-        Vec::new(),
-        RowSpace::Dense,
-    ));
     let mut samples = Vec::with_capacity(iters);
 
     for iter in 0..=iters {
@@ -1417,8 +1456,8 @@ async fn bench_row_limit_case(
         } else {
             OrderMode::Unordered
         };
-        let mut scan_raw =
-            Scan::open_with_scheduler(plan, Arc::clone(&bp), Arc::clone(&scheduler), order_mode);
+        let bp = Arc::new(Blueprint::compile(plan.dtype(), None, proj_mask.clone())?);
+        let mut scan_raw = Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), order_mode);
         if let Some(lim) = row_limit {
             scan_raw = scan_raw.with_row_limit(lim);
         }
@@ -1829,12 +1868,7 @@ async fn bench_orc_1rtt_vs_multi_rtt(
         ],
         Nullability::NonNullable,
     );
-    let bp = Arc::new(Blueprint::compile(
-        None,
-        ColMask::all(),
-        Vec::new(),
-        RowSpace::Dense,
-    ));
+    let bp = Arc::new(Blueprint::project_all(&orc_dtype, None));
     let mut samples = Vec::with_capacity(iters);
 
     for iter in 0..=iters {
@@ -1998,7 +2032,6 @@ async fn bench_orc_1rtt_vs_multi_rtt(
 
         let plan = Arc::new(Plan::Concat {
             row_count: total_surv_rows,
-            row_space: RowSpace::Dense,
             dtype: orc_dtype.clone(),
             children,
         });
@@ -2081,12 +2114,7 @@ async fn bench_four_format_unified_stream(
         ],
         Nullability::NonNullable,
     );
-    let bp = Arc::new(Blueprint::compile(
-        None,
-        ColMask::all(),
-        Vec::new(),
-        RowSpace::Dense,
-    ));
+    let bp = Arc::new(Blueprint::project_all(&orc_dtype, None));
 
     let mut samples = Vec::with_capacity(iters);
     for iter in 0..=iters {
@@ -2258,14 +2286,12 @@ async fn bench_four_format_unified_stream(
         }
         let orc_plan = Arc::new(Plan::Concat {
             row_count: orc_total,
-            row_space: RowSpace::Dense,
             dtype: orc_dtype.clone(),
             children: orc_morsels,
         });
 
         let unified_root = Arc::new(Plan::Concat {
             row_count: vx_plan.row_count() + pq_plan.row_count() + ice_plan.row_count() + orc_total,
-            row_space: RowSpace::Dense,
             dtype: orc_dtype.clone(),
             children: vec![vx_plan, pq_plan, ice_plan, orc_plan],
         });
@@ -2481,15 +2507,10 @@ async fn ensure_s7_four_format_files(
 
 fn attach_dv_to_plan(plan: &Arc<Plan>, dv: &RowSet, dtype: &DType) -> Arc<Plan> {
     let base = match plan.as_ref() {
-        Plan::Zoned { data, .. } => data,
+        Plan::Indexed { data, .. } => data,
         _ => plan,
     };
-    if let Plan::Concat {
-        children,
-        row_space,
-        ..
-    } = base.as_ref()
-    {
+    if let Plan::Concat { children, .. } = base.as_ref() {
         let mut out_children = Vec::with_capacity(children.len());
         let mut offset = 0u64;
         let mut kept_rows = 0u64;
@@ -2514,7 +2535,6 @@ fn attach_dv_to_plan(plan: &Arc<Plan>, dv: &RowSet, dtype: &DType) -> Arc<Plan> 
         }
         return Arc::new(Plan::Concat {
             row_count: kept_rows,
-            row_space: *row_space,
             dtype: dtype.clone(),
             children: out_children,
         });
@@ -2608,11 +2628,12 @@ fn collect_leaf_requests(
         }
         Plan::Struct { row_count, fields } => {
             let rows = RowSet::from_range(0..*row_count);
-            for (_, child) in fields.fields(cols)? {
+            let masks = cols.to_field_masks(fields.dtype());
+            for (_, child) in fields.fields(&masks)? {
                 collect_inner_leaf(&child, &rows, out);
             }
         }
-        Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => {
+        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
             collect_leaf_requests(data, cols, out)?;
         }
         Plan::Concat { children, .. } => {

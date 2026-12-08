@@ -31,7 +31,7 @@ use vortex_error::{VortexResult, vortex_bail};
 use scandal::compile::Blueprint;
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::kernel::{NullsOrder, SortDirection, SortOrder};
-use scandal::plan::{ColMask, FieldId, IoCx, RowSpace};
+use scandal::plan::{ColMask, FieldId, IoCx};
 use scandal::scan::{OrderMode, Progress, Scan};
 use scandal::semi_join::{ProbeKey, ProbeProgress, SemiJoin, SemiJoinOrderMode, SemiJoinStats};
 use scandal_parquet::{
@@ -149,15 +149,13 @@ fn measure_full_parquet_scan_io(
         )?
     };
 
-    let bp = Arc::new(Blueprint::compile(None, proj, Vec::new(), RowSpace::Dense));
+    let bp = Arc::new(Blueprint::compile(plan.dtype(), None, proj)?);
     let scan = Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::Unordered);
     let mut worker = scan.worker();
-    let mut now_ns = 1_000u64;
     let mut rows = 0usize;
 
     loop {
-        now_ns += 100;
-        match worker.step(now_ns)? {
+        match worker.step()? {
             Progress::Batch(b) => rows += b.len(),
             Progress::Yield => {}
             Progress::Blocked(_) => {
@@ -240,8 +238,12 @@ fn run_semi_join_batches<K: ProbeKey>(
     Ok((batches, io, seek_hints))
 }
 
-#[test]
-fn parquet_semi_join_sorted_int64_plain_and_dict_selectivities() -> VortexResult<()> {
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parquet_semi_join_sorted_int64_plain_and_dict_selectivities() -> VortexResult<()> {
     let session = ParquetSession::new();
     let n_rows = 4 * RG_ROWS; // 4 RowGroups * 4 pages * 1,024 rows = 16,384 rows (16 page zones!)
     let keys_col: Vec<i64> = (0..n_rows as i64)
@@ -285,7 +287,8 @@ fn parquet_semi_join_sorted_int64_plain_and_dict_selectivities() -> VortexResult
         ("DELTA_V2", WriterVersion::PARQUET_2_0, false),
         ("RLE_DICTIONARY", WriterVersion::PARQUET_2_0, true),
     ] {
-        let file_bytes = write_parquet_batches_versioned(&[batch.clone()], version, dict_enabled)?;
+        let file_bytes =
+            write_parquet_batches_versioned(std::slice::from_ref(&batch), version, dict_enabled)?;
         let meta = ParquetMetaDataReader::new()
             .with_page_index_policy(parquet::file::metadata::PageIndexPolicy::Required)
             .parse_and_finish(&file_bytes)
@@ -478,7 +481,8 @@ fn parquet_semi_join_sorted_float64_minus_zero_and_nullable() -> VortexResult<()
         ("DELTA_V2", WriterVersion::PARQUET_2_0, false),
         ("RLE_DICTIONARY", WriterVersion::PARQUET_2_0, true),
     ] {
-        let file_bytes = write_parquet_batches_versioned(&[batch.clone()], version, dict_enabled)?;
+        let file_bytes =
+            write_parquet_batches_versioned(std::slice::from_ref(&batch), version, dict_enabled)?;
         let proj = ColMask::from_indices(vec![FieldId(0), FieldId(1)]);
         let (_, full_io) = measure_full_parquet_scan_io(&file_bytes, proj.clone())?;
 
@@ -601,7 +605,8 @@ fn parquet_semi_join_sorted_utf8_plain_dict_and_descending_long_strings() -> Vor
         ("DELTA_V2", WriterVersion::PARQUET_2_0, false),
         ("RLE_DICTIONARY", WriterVersion::PARQUET_2_0, true),
     ] {
-        let file_bytes = write_parquet_batches_versioned(&[batch.clone()], version, dict_enabled)?;
+        let file_bytes =
+            write_parquet_batches_versioned(std::slice::from_ref(&batch), version, dict_enabled)?;
         let proj = ColMask::from_indices(vec![FieldId(0), FieldId(1)]);
         let (_, full_io) = measure_full_parquet_scan_io(&file_bytes, proj.clone())?;
 
@@ -913,7 +918,7 @@ fn parquet_semi_join_multi_run_key_ordered_merge_and_shared_64b_prefix_soundness
         .with_file_len(b0.len() as u64)
         .with_sorted_key_col(FieldId(0))
         .build_with_schema_map(m0, sm0)?;
-    let plan1 = ParquetPlanBuilder::new(session.clone(), id1)
+    let plan1 = ParquetPlanBuilder::new(session, id1)
         .with_file_len(b1.len() as u64)
         .with_sorted_key_col(FieldId(0))
         .build_with_schema_map(m1, sm1)?;
@@ -983,4 +988,5 @@ fn parquet_semi_join_multi_run_key_ordered_merge_and_shared_64b_prefix_soundness
     assert!(merged_keys.windows(2).all(|w| w[0] <= w[1]));
     assert!(multi_sj.stats().zones_skipped >= 4);
     Ok(())
+}
 }

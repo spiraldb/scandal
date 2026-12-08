@@ -1,4 +1,5 @@
-// vortex.html figures: F2.1 fig-encoding-tree, F2.2 fig-compressed-filter, F2.3 fig-vector-handoff.
+// vortex.html figures: F2.1 fig-encoding-tree, F2.2 fig-compressed-filter.
+// (The old F2.3 vector hand-off moved to interface.html as a table.)
 (function () {
   "use strict";
 
@@ -163,14 +164,20 @@
       { label: "not read", cls: "is-track" }
     ]);
 
-    function matches(v) { return pred === "q6" ? v >= 0.05 - 1e-9 && v <= 0.07 + 1e-9 : v > 0.10 + 1e-9; }
+    function matches(v) {
+      if (pred === "q6") return v >= 0.05 - 1e-9 && v <= 0.07 + 1e-9;
+      if (pred === "all") return v <= 0.10 + 1e-9;
+      return v > 0.10 + 1e-9;
+    }
 
     function draw() {
       var el = Fig.svg(ctx.stage), W = el.w, H = el.h;
       var narrow = W < 480;
       var labW = narrow ? 0 : 120, x0 = labW, gw = W - labW - 2;
-      var anyMatch = VALUES.some(matches);
-      var codesRead = strat === "decode" || anyMatch;
+      var anyMatch = VALUES.some(matches), allMatch = VALUES.every(matches);
+      // Dictionary first: no match ends the range; an all-match proves the conjunct (codes unread when
+      // the column is not needed later and has no nulls; filter.rs apply_cached_dict_values_step).
+      var codesRead = strat === "decode" || (anyMatch && !allMatch);
 
       // row 1: dictionary values
       var rowGap = narrow ? 34 : 26, vy = narrow ? 18 : 8;
@@ -201,8 +208,9 @@
         el("rect", { x: x0 + r * cw + 0.5, y: dy, width: Math.max(0.5, cw - 1), height: ch, "class": cls, "data-sel": "", "data-key": "v" + c });
       });
       var note = strat === "decode" ? "every code is decoded to a double, then compared"
+        : allMatch ? "every value matches: the conjunct is proved for the range and the codes are not read (unless the column is projected or nullable)"
         : anyMatch ? "the 3 matching codes become a row mask; no doubles are built"
-        : "no value matches: the codes are never read";
+        : "no value matches: the range ends and the codes are never read";
 
       ctx.root.removeAttribute("data-has-active");
       Fig.selectable(ctx.root, valueEls);
@@ -231,106 +239,4 @@
     return draw;
   });
 
-  // ================================================================== F2.3 Vortex arrays as the hub
-  // Sources lower into Vortex arrays; host adapters hand them to engine vectors. Status is the
-  // engine's today, from the code: only the Arrow edge is live and copy-free for canonical arrays.
-  Fig.mount("fig-vector-handoff", function (ctx) {
-    var SRC = [
-      { id: "vortex", name: "Vortex file", kind: "live", edge: "Layouts lower to Vortex arrays as stored: dictionary, run-end and bit-packed arrays stay encoded." },
-      { id: "parquet", name: "Parquet file", kind: "live", edge: "Pages decode into Vortex arrays; an all-dictionary chunk arrives as a dictionary array." },
-      { id: "iceberg", name: "Iceberg table", kind: "model", edge: "In-memory model of snapshots and deletes over the same arrays; no catalog integration." }
-    ];
-    var DST = [
-      { id: "arrow", name: "Arrow → DataFusion", kind: "claim", edge: "Canonical arrays export without copying their buffers when the schema declares text as Utf8View and no dictionaries; compressed arrays decode once on the way out." },
-      { id: "duckdb", name: "DuckDB vectors", kind: "live", edge: "The adapter converts to Arrow and copies into flat vectors today; upstream vortex-duckdb keeps constant, dictionary and sequence vectors." },
-      { id: "velox", name: "Velox vectors", kind: "not-built", edge: "Not built. Velox has flat, constant, dictionary, sequence and biased vectors to receive encoded arrays." },
-      { id: "device", name: "Device memory", kind: "not-built", edge: "Placement plumbing only: the I/O layer can reserve device bytes; no plan node requests it and no GPU engine is integrated." }
-    ];
-    var STATUS = { live: "live", claim: "live, copy-free", model: "in-memory model", "not-built": "not built" };
-    Fig.legend(ctx.root, [
-      { label: "live, copy-free", cls: "is-claim" },
-      { label: "live", cls: "is-keep" },
-      { label: "in-memory model", pattern: "dots" },
-      { label: "not built", pattern: "hatch" }
-    ]);
-    var onSel = function () {};
-    ctx.root.addEventListener("fig:select", function (ev) { onSel(ev.detail); });
-
-    return function draw() {
-      var el = Fig.svg(ctx.stage), W = el.w, H = el.h;
-      var stacked = W < 560;
-      var bw = stacked ? Math.min(150, W / 2 - 24) : Math.min(170, W * 0.24), bh = 30;
-      var hubW = stacked ? Math.min(220, W * 0.7) : Math.min(200, W * 0.26), hubH = 56;
-      var hub, srcPos, dstPos;
-      if (!stacked) {
-        hub = { x: W / 2 - hubW / 2, y: H / 2 - hubH / 2 };
-        srcPos = SRC.map(function (s, i) { return { x: 0, y: H * (i + 1) / (SRC.length + 1) - bh / 2 }; });
-        dstPos = DST.map(function (d, i) { return { x: W - bw, y: H * (i + 1) / (DST.length + 1) - bh / 2 }; });
-      } else {
-        // sources on top in a row, hub in the middle, destinations as a 2 x 2 grid below
-        var sw = (W - 8) / SRC.length - 6;
-        srcPos = SRC.map(function (s, i) { return { x: i * (sw + 6) + 4, y: 6, w: sw }; });
-        hub = { x: W / 2 - hubW / 2, y: H * 0.36 };
-        dstPos = DST.map(function (d, i) { return { x: (i % 2) * (W / 2) + (W / 2 - bw) / 2, y: H * 0.64 + Math.floor(i / 2) * (bh + 30), row: Math.floor(i / 2), col: i % 2 }; });
-      }
-      function fillFor(kind) {
-        if (kind === "claim") return { cls: "is-claim" };
-        if (kind === "live") return { cls: "is-keep" };
-        if (kind === "model") return { fill: Fig.pattern(el, "dots") };
-        return { fill: Fig.pattern(el, "hatch") };
-      }
-      function box(it, p, side) {
-        var w = p.w || bw, key = side + ":" + it.id;
-        var d;
-        if (!stacked) {
-          d = side === "s" ? "M" + (p.x + w) + "," + (p.y + bh / 2) + " L" + hub.x + "," + (hub.y + hubH / 2)
-            : "M" + (hub.x + hubW) + "," + (hub.y + hubH / 2) + " L" + p.x + "," + (p.y + bh / 2);
-        } else if (side === "s") {
-          d = "M" + (p.x + w / 2) + "," + (p.y + bh) + " L" + W / 2 + "," + hub.y;
-        } else if (p.row === 0) {
-          d = "M" + W / 2 + "," + (hub.y + hubH) + " L" + (p.x + w / 2) + "," + p.y;
-        } else {
-          // second row: leave the hub sideways and run down the outer gutter, clear of the first row
-          var left = p.col === 0, gx = left ? 5 : W - 5, hx = left ? hub.x : hub.x + hubW;
-          d = "M" + hx + "," + (hub.y + hubH / 2) + " L" + gx + "," + (hub.y + hubH / 2) + " L" + gx + "," + (p.y + bh / 2) + " L" + (left ? p.x : p.x + w) + "," + (p.y + bh / 2);
-        }
-        var lineCls = it.kind === "claim" ? "is-claim" : it.kind === "live" ? "is-keep" : "is-muted";
-        el("path", { d: d, "class": "line " + lineCls + (it.kind === "live" || it.kind === "claim" ? "" : " dashed"), "data-sel": "", "data-key": key });
-        var g = el("g", { "data-key": key, "aria-label": it.name + ", " + STATUS[it.kind] + ": " + it.edge });
-        var f = fillFor(it.kind);
-        Fig.el("rect", { x: p.x, y: p.y, width: w, height: bh, rx: 2, "class": f.cls || "is-track", fill: f.fill }, g);
-        var t = Fig.el("text", { x: p.x + w / 2, y: p.y + bh / 2 + 4, "text-anchor": "middle", "class": "strong", text: stacked && it.name.length > 14 ? it.name.split(" ")[0] : it.name }, g);
-        if (f.cls) t.setAttribute("style", "fill: var(--sp-surface)");
-        return g;
-      }
-      var targets = SRC.map(function (s, i) { return box(s, srcPos[i], "s"); }).concat(DST.map(function (d, i) { return box(d, dstPos[i], "d"); }));
-      var hg = el("g", { "data-sel": "" });
-      Fig.el("rect", { x: hub.x, y: hub.y, width: hubW, height: hubH, rx: 2, "class": "is-track" }, hg);
-      Fig.el("text", { x: hub.x + hubW / 2, y: hub.y + 24, "text-anchor": "middle", "class": "strong", text: "Vortex arrays" }, hg);
-      Fig.el("text", { x: hub.x + hubW / 2, y: hub.y + 41, "text-anchor": "middle", "class": "mono", text: "compressed, in memory" }, hg);
-
-      ctx.root.removeAttribute("data-has-active");
-      Fig.selectable(ctx.root, targets);
-      onSel = function (sel) {
-        if (!sel) { readout(); return; }
-        var key = sel.getAttribute("data-key");
-        activateKey(ctx.root, key);
-        hg.setAttribute("data-active", "");
-        var id = key.slice(2), it = SRC.concat(DST).filter(function (x) { return x.id === id; })[0];
-        Fig.readout(ctx.readout, [
-          { label: it.name.split(" ")[0], value: STATUS[it.kind], claim: it.kind === "claim" },
-          { note: it.edge }
-        ]);
-      };
-      function readout() {
-        Fig.readout(ctx.readout, [
-          { label: "Live sources", value: "2 of " + SRC.length },
-          { label: "Live destinations", value: "2 of " + DST.length },
-          { label: "Copy-free", value: "Arrow", claim: true },
-          { note: "Canonical arrays export to Arrow without copying under a Utf8View, non-dictionary schema; DuckDB copies into flat vectors, and Velox and device memory are not built." }
-        ]);
-      }
-      readout();
-    };
-  });
 })();

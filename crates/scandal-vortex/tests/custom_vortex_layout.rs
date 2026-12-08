@@ -3,7 +3,7 @@
 //! Proves that a downstream crate using **strictly public `scandal` APIs** can implement custom
 //! [`VortexLayoutLowerer`]s registered in [`VortexLowererRegistry`] / [`VortexPlanBuilder`]:
 //! 1. `CustomTenantStructLowerer` (`vortex.struct`): partitions a Vortex file into per-zone
-//!    `Plan::Zoned` + `Plan::Struct` (`CustomLazyFieldTable` implementing `FieldTable` in $O(K)$),
+//!    `Plan::Indexed` + `Plan::Struct` (`CustomLazyFieldTable` implementing `FieldTable` in $O(K)$),
 //!    delegating each projected field's child `LayoutRef` back into `VortexLowererRegistry::lower`.
 //! 2. `CustomZonedStatsLowerer` (`vortex.zoned`): decodes `slot(1)` zone bounds via public
 //!    `VortexLowerCx` (`segment_map`, `shared_state`, `session`) and delegates `slot(0)` back via
@@ -14,6 +14,25 @@
 //!
 //! Verified end-to-end through **`Scan`**, **`Splitter`**, and **`host::RecordBatchStream` +
 //! mid-scan `host::DynamicFilter`**.
+
+#![allow(
+    clippy::absolute_paths,
+    clippy::cast_possible_truncation,
+    clippy::clone_on_ref_ptr,
+    clippy::cognitive_complexity,
+    clippy::disallowed_methods,
+    clippy::exit,
+    clippy::expect_used,
+    clippy::many_single_char_names,
+    clippy::new_ret_no_self,
+    clippy::nonminimal_bool,
+    clippy::panic,
+    clippy::redundant_clone,
+    clippy::tests_outside_test_module,
+    clippy::type_complexity,
+    clippy::unwrap_used,
+    clippy::use_debug
+)]
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -57,12 +76,16 @@ use vortex_layout::{LayoutId, LayoutRef};
 use vortex_session::VortexSession;
 
 // Strictly public `scandal` imports (compiled as an external integration test crate):
-use scandal::compile::{Blueprint, CompareMode, CompareOp, PredicateExpr};
+use vortex_array::aggregate_fn::fns::count::Count;
+use vortex_array::aggregate_fn::fns::max::Max;
+use vortex_array::aggregate_fn::fns::min::Min;
+use scandal::compile::{Blueprint, ZoneStats};
 use scandal::host::{HostIoDriver, MemoryObjectDriver, RecordBatchStream};
 use scandal::io::{IoLimits, IoRequest, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::plan::{
-    AggOp, AggSpec, ColMask, EvalCx, FieldId, FieldTable, IoCx, LeafNode, Plan, ReadBuffers,
-    RowSet, RowSpace, SeekGranularity, StatExpr, Summary, ZoneBounds, ZoneMask, ZoneSource,
+    AggRequest, AggregateFnRef, BoundExpression, ColMask, EvalCx, EvidenceSource, FieldId,
+    FieldMaskOps, FieldTable, IoCx, LeafNode, Plan, ReadBuffers, RowSet, SeekGranularity,
+    ZoneBounds, ZoneMask, bound,
 };
 use scandal::scan::{OrderMode, Scan};
 use scandal::split::SplitProgress;
@@ -211,7 +234,7 @@ impl VortexLayoutLowerer for CustomZonedDelegator {
 }
 
 // ============================================================================
-// 3. Custom `FieldTable`, `ZoneSource`, & `VortexLayoutLowerer` for `vortex.struct`
+// 3. Custom `FieldTable`, `EvidenceSource`, & `VortexLayoutLowerer` for `vortex.struct`
 // ============================================================================
 
 struct CustomLazyFieldTable {
@@ -241,8 +264,11 @@ impl FieldTable for CustomLazyFieldTable {
         self.layout.dtype()
     }
 
-    fn fields(&self, cols: &ColMask) -> VortexResult<Vec<(FieldId, Arc<Plan>)>> {
-        let Some(sf) = self.layout.dtype().as_struct_fields_opt() else {
+    fn fields(
+        &self,
+        masks: &[scandal::plan::FieldMask],
+    ) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+        let Some(_sf) = self.layout.dtype().as_struct_fields_opt() else {
             vortex_bail!("expected struct dtype");
         };
         let cx = VortexLowerCx::new(
@@ -257,17 +283,14 @@ impl FieldTable for CustomLazyFieldTable {
         .with_window_and_state(Some(self.window.clone()), Arc::clone(&self.shared_state));
 
         let mut out = Vec::new();
-        for idx in 0..sf.nfields() {
-            let fid = FieldId(idx);
-            if cols.contains(fid)
-                && let Some(child_layout) = self.layout.slot(idx + 1)?
-            {
+        for idx in FieldMaskOps::resolve_struct_indices(self.layout.dtype(), masks) {
+            if let Some(child_layout) = self.layout.slot(idx + 1)? {
                 self.metrics
                     .field_projections
                     .fetch_add(1, Ordering::Relaxed);
                 // Delegate each projected column's `LayoutRef` back into `VortexLowererRegistry`!
                 let field_plan = self.registry.lower(&child_layout, &cx)?;
-                out.push((fid, field_plan));
+                out.push((idx, field_plan));
             }
         }
         Ok(out)
@@ -282,7 +305,7 @@ struct CustomTenantZoneSource {
     metrics: Arc<CustomLowererMetrics>,
 }
 
-impl ZoneSource for CustomTenantZoneSource {
+impl EvidenceSource for CustomTenantZoneSource {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
             zone_len: self.rows.max(1),
@@ -290,21 +313,37 @@ impl ZoneSource for CustomTenantZoneSource {
         }
     }
 
-    fn eval_stat_expr(
+    fn bind_zone_stat(
         &self,
-        _expr: &StatExpr,
+        input: &BoundExpression,
+        agg: &AggregateFnRef,
+        stat_dtype: &DType,
         _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<ZoneMask>> {
-        let live = self.rows > 0;
-        Box::pin(async move { Ok(ZoneMask { live: vec![live] }) })
+    ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
+        if self.rows == 0
+            || !FieldMaskOps::pure_field_path(input).is_some_and(|fp| fp.parts().len() <= 1)
+            || FieldMaskOps::top_field_id(input) != Some(FieldId(0))
+        {
+            return Box::pin(async { Ok(None) });
+        }
+        let zs = ZoneStats {
+            min: Some(Scalar::from(self.min_key)),
+            max: Some(Scalar::from(self.max_key)),
+            null_count: Some(0),
+            nan_count: Some(0),
+            is_exact: true,
+        };
+        let bounds = self.zone_bounds();
+        let res = ZoneStats::bind_stat_array(&[Some(zs)], &bounds, input.dtype(), agg, stat_dtype);
+        Box::pin(async move { res })
     }
 
     fn eval_aggregate(
         &self,
-        agg: &AggSpec,
+        req: &AggRequest,
         live_zones: &ZoneMask,
         _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Vec<Summary>>> {
+    ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
         self.metrics
             .zone_agg_queries
             .fetch_add(1, Ordering::Relaxed);
@@ -312,19 +351,20 @@ impl ZoneSource for CustomTenantZoneSource {
         let rows = self.rows;
         let min_key = self.min_key;
         let max_key = self.max_key;
-        let summary = if !is_live {
-            Summary::ExactCount(0)
+        let partial = if !is_live {
+            None
+        } else if req.is_row_count()
+            || (req.func.is::<Count>() && req.top_field_id() == Some(FieldId(0)))
+        {
+            Some(Scalar::primitive(rows, Nullability::NonNullable))
+        } else if req.func.is::<Min>() && req.top_field_id() == Some(FieldId(0)) {
+            Some(Scalar::from(Some(min_key)))
+        } else if req.func.is::<Max>() && req.top_field_id() == Some(FieldId(0)) {
+            Some(Scalar::from(Some(max_key)))
         } else {
-            match (agg.op, agg.column) {
-                (AggOp::Count, None) | (AggOp::Count, Some(FieldId(0))) => {
-                    Summary::ExactCount(rows)
-                }
-                (AggOp::Min, Some(FieldId(0))) => Summary::Scalar(Scalar::from(min_key)),
-                (AggOp::Max, Some(FieldId(0))) => Summary::Scalar(Scalar::from(max_key)),
-                _ => Summary::Fallback,
-            }
+            None
         };
-        Box::pin(async move { Ok(vec![summary]) })
+        Box::pin(async move { Ok(vec![partial]) })
     }
 }
 
@@ -345,7 +385,8 @@ impl CustomTenantStructLowerer {
         };
         let Some(zl) = key_layout
             .as_opt::<Zoned>()
-            .map(|z| u64::try_from(z.zone_len()).unwrap_or(0))
+            .and_then(|z| z.zone_maps().first())
+            .and_then(|zm| u64::try_from(zm.zone_len()).ok())
             .filter(|&zl| zl > 0)
         else {
             return Ok(None);
@@ -454,9 +495,9 @@ impl VortexLayoutLowerer for CustomTenantStructLowerer {
             }
             let end = (start + zone_len).min(full_rows);
             let struct_child = cx.with_row_window(Some(start..end)).lower(layout)?;
-            children.push(Arc::new(Plan::Zoned {
+            children.push(Arc::new(Plan::Indexed {
                 data: struct_child,
-                zones: Arc::new(CustomTenantZoneSource {
+                evidence: Arc::new(CustomTenantZoneSource {
                     rows: end - start,
                     min_key,
                     max_key,
@@ -467,7 +508,6 @@ impl VortexLayoutLowerer for CustomTenantStructLowerer {
 
         Ok(Arc::new(Plan::Concat {
             row_count: full_rows,
-            row_space: RowSpace::Dense,
             dtype: layout.dtype().clone(),
             children,
         }))
@@ -602,19 +642,14 @@ fn custom_vortex_layout_lowerer_runs_through_scan_splitter_and_host_stream_dynam
     // ========================================================================
     // 1. Distributed `Splitter` + Parallel `Scan` (`id >= 11_536` -> prunes 6 of 10 zones!)
     // ========================================================================
-    let split_filter = PredicateExpr::Compare {
-        op: CompareOp::Gte,
-        mode: CompareMode::TotalOrder,
-        col: FieldId(0),
-        lit: Scalar::from(11_536_i64), // Zones 0..6 (`10_000..11_535`) pruned; Zones 6..10 (`1,024` rows) survive!
-    };
+    let root_dt = custom_plan.dtype().clone();
+    let split_filter = bound::gt_eq(bound::col("id", root_dt.clone()), bound::lit(11_536_i64));
     // Project ONLY `[FieldId(0), FieldId(2)]` — `FieldId(1)` (`unprojected_col`) must NEVER be lowered!
     let bp_split = Arc::new(Blueprint::compile(
-        Some(&split_filter),
+        &root_dt,
+        Some(split_filter),
         ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
-        Vec::new(),
-        RowSpace::Dense,
-    ));
+    )?);
 
     let mut splitter = Scan::splitter(Arc::clone(&custom_plan), 4)
         .with_blueprint(Arc::clone(&bp_split))
@@ -672,20 +707,44 @@ fn custom_vortex_layout_lowerer_runs_through_scan_splitter_and_host_stream_dynam
     assert!(metrics.flat_delegations.load(Ordering::Relaxed) > 0);
 
     // ========================================================================
-    // 2. `host::RecordBatchStream` + Mid-Scan `host::DynamicFilter` over `custom_plan`
+    // 2. `host::RecordBatchStream` + Mid-Scan Vortex `DynamicExpression` over `custom_plan`
     // ========================================================================
     let gets_before_dyn = driver.object_gets(obj_id);
     let decodes_before_dyn = metrics.leaf_decodes.load(Ordering::Relaxed);
 
-    let bp_unfiltered = Arc::new(Blueprint::compile(
-        None,
+    let dyn_lo: Arc<parking_lot::Mutex<Option<vortex_array::scalar::ScalarValue>>> =
+        Arc::new(parking_lot::Mutex::new(None));
+    let dyn_hi: Arc<parking_lot::Mutex<Option<vortex_array::scalar::ScalarValue>>> =
+        Arc::new(parking_lot::Mutex::new(None));
+    let dyn_lo_r = Arc::clone(&dyn_lo);
+    let dyn_hi_r = Arc::clone(&dyn_hi);
+    let i64_dt = DType::Primitive(vortex_array::dtype::PType::I64, Nullability::NonNullable);
+    let dyn_pred = scandal::plan::and(
+        scandal::plan::dynamic(
+            vortex_array::scalar_fn::builtin::operators::CompareOperator::Gte,
+            move || dyn_lo_r.lock().clone(),
+            i64_dt.clone(),
+            true,
+            scandal::plan::col("id"),
+        ),
+        scandal::plan::dynamic(
+            vortex_array::scalar_fn::builtin::operators::CompareOperator::Lte,
+            move || dyn_hi_r.lock().clone(),
+            i64_dt,
+            true,
+            scandal::plan::col("id"),
+        ),
+    )
+    .bind(&root_dt)?;
+
+    let bp_dyn = Arc::new(Blueprint::compile(
+        &root_dt,
+        Some(dyn_pred),
         ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
-        Vec::new(),
-        RowSpace::Dense,
-    ));
+    )?);
     let dyn_scan = Arc::new(Scan::open_with_scheduler(
         custom_plan,
-        bp_unfiltered,
+        bp_dyn,
         Arc::clone(&scheduler),
         OrderMode::RowOrdered,
     ));
@@ -702,10 +761,8 @@ fn custom_vortex_layout_lowerer_runs_through_scan_splitter_and_host_stream_dynam
         // Mid-scan HashJoin build finishes: publish `[10_300, 10_400]` in transformed tenant space!
         // - Zone 1 (`10_256..10_512`) overlaps -> tightened at chunk level to `101` rows (`10_300..=10_400`)!
         // - Zones `2..10` (`8/9 = 88.9% >= 80%`) -> pruned in 0 leaf I/O via `CustomTenantZoneSource`!
-        let g = stream
-            .dynamic_filter()
-            .publish_bounds(FieldId(0), 10_300_i64, 10_400_i64);
-        assert_eq!(g, 1);
+        *dyn_lo.lock() = Scalar::from(10_300_i64).into_value();
+        *dyn_hi.lock() = Scalar::from(10_400_i64).into_value();
 
         let mut ids = b0.column(0).as_primitive::<Int64Type>().values().to_vec();
         while let Some(rb) = stream.next().await {

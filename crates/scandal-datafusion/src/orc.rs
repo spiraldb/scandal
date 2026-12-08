@@ -12,21 +12,23 @@ use arrow_array::{Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use bytes::Bytes;
 use futures::future::BoxFuture;
-use scandal::compile::{CompiledConjunct, ZoneStats};
+use scandal::compile::{CompiledConjunct, EvidenceEvaluator, ZoneStats};
 use scandal::io::{
     ByteRead, IoIntent, IoRequest, IoRequestId, ObjectId, Priority, ReadBatchBuilder,
     ReadBatchStep, ReadTarget,
 };
 use scandal::plan::{
-    AggSpec, ColMask, EvalCx, FieldId, FieldTable, IoCx, LeafNode, Plan, ReadBuffers, RowSet,
-    RowSpace, SeekGranularity, StatExpr, Summary, ZoneBounds, ZoneMask, ZoneSource,
+    AggRequest, EvalCx, EvidenceSource, FieldMaskOps, FieldTable, IoCx, LeafNode, Plan,
+    ReadBuffers, RowSet, SeekGranularity, ZoneBounds, ZoneMask,
 };
 use scandal_orc::{
     ORC_ROW_INDEX_STRIDE, OrcBlockCache, OrcBlockKey, OrcRowIndexZoneSource, OrcStripeLayout,
 };
+use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::arrays::{BoolArray, PrimitiveArray, VarBinViewArray};
 use vortex_array::buffer::BufferHandle;
-use vortex_array::dtype::{DType, FieldNames, Nullability, PType};
+use vortex_array::dtype::{DType, Field as VxField, FieldNames, Nullability, PType};
+use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, IntoArray};
@@ -679,7 +681,7 @@ async fn read_orc_metadata_1rtt(
                 min: lo,
                 max: hi,
                 null_count: Some(nulls),
-                nan_count: None,
+                nan_count: (!matches!(desc.kind, OrcColKind::Float64)).then_some(0),
                 is_exact,
             });
         }
@@ -738,7 +740,7 @@ pub(crate) async fn inspect_orc_stripe(
     Ok((Arc::new(Schema::new(fields)), parsed.row_count))
 }
 
-/// Lowers an ORC stripe object into a `scandal::Plan` (`Plan::Zoned(Plan::Struct)` over surviving
+/// Lowers an ORC stripe object into a `scandal::Plan` (`Plan::Indexed(Plan::Struct)` over surviving
 /// 10,000-row `OrcRowIndexZoneSource` strides, backed by `OrcBlockCache`).
 pub(crate) async fn open_orc_stripe(
     object_id: ObjectId,
@@ -773,6 +775,7 @@ pub(crate) async fn open_orc_stripe(
     let cols_arc: Arc<[OrcColFooterDesc]> = Arc::from(parsed.cols);
     let mut children: Vec<Arc<Plan>> = Vec::new();
     let mut total_surv_rows = 0_u64;
+    let mut prune_ctx = EvidenceEvaluator::pruning_execution_ctx();
 
     for z_idx in 0..parsed.num_zones {
         let win_start = (z_idx as u64).saturating_mul(ORC_ROW_INDEX_STRIDE);
@@ -782,27 +785,38 @@ pub(crate) async fn open_orc_stripe(
         if win_start >= win_end {
             continue;
         }
+        let win_rows = win_end - win_start;
+        let stride_stats: Vec<Option<ZoneStats>> = parsed
+            .col_zone_sources
+            .iter()
+            .map(|zs| zs.stats(z_idx).cloned())
+            .collect();
+        let evidence = OrcStrideZoneSource {
+            row_count: win_rows,
+            struct_dtype: struct_dtype.clone(),
+            col_stats: stride_stats,
+        };
+        let stride_bounds = evidence.zone_bounds();
         let is_falsified = !conjuncts.is_empty()
             && conjuncts.iter().any(|c| {
-                c.falsify.eval(&|col| {
-                    parsed
-                        .col_zone_sources
-                        .get(col.0)
-                        .and_then(|zs| zs.stats(z_idx))
+                c.falsify_proof.as_ref().is_some_and(|proof| {
+                    matches!(
+                        EvidenceEvaluator::eval_proof_now(
+                            proof,
+                            &evidence,
+                            &stride_bounds,
+                            io,
+                            &mut prune_ctx,
+                        ),
+                        Some(Ok(mask)) if !mask.is_empty() && mask.value(0)
+                    )
                 })
             });
         if is_falsified {
             continue;
         }
 
-        let win_rows = win_end - win_start;
         total_surv_rows = total_surv_rows.saturating_add(win_rows);
-        let stride_stats: Vec<Option<ZoneStats>> = parsed
-            .col_zone_sources
-            .iter()
-            .map(|zs| zs.stats(z_idx).cloned())
-            .collect();
-
         let table = OrcStripeFieldTable {
             object_id,
             total_file_rows: parsed.row_count,
@@ -811,16 +825,12 @@ pub(crate) async fn open_orc_stripe(
             cols: Arc::clone(&cols_arc),
             block_cache: Arc::clone(&block_cache),
         };
-        let zones = OrcStrideZoneSource {
-            row_count: win_rows,
-            col_stats: stride_stats,
-        };
-        children.push(Arc::new(Plan::Zoned {
+        children.push(Arc::new(Plan::Indexed {
             data: Arc::new(Plan::Struct {
                 row_count: win_rows,
                 fields: Arc::new(table),
             }),
-            zones: Arc::new(zones),
+            evidence: Arc::new(evidence),
         }));
     }
 
@@ -836,7 +846,6 @@ pub(crate) async fn open_orc_stripe(
     }
     Ok(Arc::new(Plan::Concat {
         row_count: total_surv_rows,
-        row_space: RowSpace::Dense,
         dtype: struct_dtype,
         children,
     }))
@@ -868,10 +877,11 @@ impl LeafNode for EmptyOrcLeaf {
 #[derive(Debug)]
 struct OrcStrideZoneSource {
     row_count: u64,
+    struct_dtype: DType,
     col_stats: Vec<Option<ZoneStats>>,
 }
 
-impl ZoneSource for OrcStrideZoneSource {
+impl EvidenceSource for OrcStrideZoneSource {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
             zone_len: self.row_count.max(1),
@@ -879,42 +889,55 @@ impl ZoneSource for OrcStrideZoneSource {
         }
     }
 
-    fn eval_stat_expr(
+    fn bind_zone_stat(
         &self,
-        _expr: &StatExpr,
+        input: &BoundExpression,
+        agg: &AggregateFnRef,
+        stat_dtype: &DType,
         _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<ZoneMask>> {
-        Box::pin(async move { Ok(ZoneMask { live: vec![true] }) })
+    ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
+        let Some(fp) = FieldMaskOps::pure_field_path(input) else {
+            return Box::pin(async { Ok(None) });
+        };
+        let col_idx = match fp.parts() {
+            [VxField::Name(name)] => self
+                .struct_dtype
+                .as_struct_fields_opt()
+                .and_then(|sf| sf.find(name)),
+            [] if !self.struct_dtype.is_struct() => Some(0),
+            _ => None,
+        };
+        let Some(idx) = col_idx else {
+            return Box::pin(async { Ok(None) });
+        };
+        let Some(st_opt) = self.col_stats.get(idx) else {
+            return Box::pin(async { Ok(None) });
+        };
+        let bounds = self.zone_bounds();
+        let zones = [st_opt.clone()];
+        let res = ZoneStats::bind_stat_array(&zones, &bounds, input.dtype(), agg, stat_dtype);
+        Box::pin(async move { res })
     }
 
     fn eval_aggregate(
         &self,
-        agg: &AggSpec,
+        req: &AggRequest,
         live_zones: &ZoneMask,
         _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Vec<Summary>>> {
+    ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
         if live_zones.live.first().copied() != Some(true) {
-            return Box::pin(async move { Ok(vec![Summary::Fallback]) });
+            return Box::pin(async move { Ok(vec![None]) });
         }
-        let summary = match (agg.op, agg.column) {
-            (scandal::plan::AggOp::Count, None) => Summary::ExactCount(self.row_count),
-            (scandal::plan::AggOp::Min, Some(col)) => self
-                .col_stats
-                .get(col.0)
+        let col_dt = req.input.as_ref().map(BoundExpression::dtype);
+        let partial = if req.is_row_count() {
+            req.try_satisfy_from_zone_stats(None, self.row_count, None)
+        } else {
+            req.top_field_id()
+                .and_then(|col| self.col_stats.get(col.0))
                 .and_then(Option::as_ref)
-                .filter(|s| s.is_exact && s.null_count == Some(0))
-                .and_then(|s| s.min.clone())
-                .map_or(Summary::Fallback, Summary::Scalar),
-            (scandal::plan::AggOp::Max, Some(col)) => self
-                .col_stats
-                .get(col.0)
-                .and_then(Option::as_ref)
-                .filter(|s| s.is_exact && s.null_count == Some(0))
-                .and_then(|s| s.max.clone())
-                .map_or(Summary::Fallback, Summary::Scalar),
-            _ => Summary::Fallback,
+                .and_then(|st| req.try_satisfy_from_zone_stats(Some(st), self.row_count, col_dt))
         };
-        Box::pin(async move { Ok(vec![summary]) })
+        Box::pin(async move { Ok(vec![partial]) })
     }
 }
 
@@ -933,13 +956,12 @@ impl FieldTable for OrcStripeFieldTable {
         &self.struct_dtype
     }
 
-    fn fields(&self, cols: &ColMask) -> VortexResult<Vec<(FieldId, Arc<Plan>)>> {
+    fn fields(&self, masks: &[scandal::plan::FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         let mut out = Vec::new();
-        for (idx, desc) in self.cols.iter().enumerate() {
-            let fid = FieldId(idx);
-            if !cols.contains(fid) {
+        for idx in scandal::plan::FieldMaskOps::resolve_struct_indices(&self.struct_dtype, masks) {
+            let Some(desc) = self.cols.get(idx) else {
                 continue;
-            }
+            };
             let stream_id = u32::try_from(idx).unwrap_or(0);
             let leaf = OrcColumnStreamLeaf {
                 object_id: self.object_id,
@@ -950,7 +972,7 @@ impl FieldTable for OrcStripeFieldTable {
                 dtype: desc.kind.vortex_dtype(desc.nullable),
                 block_cache: Arc::clone(&self.block_cache),
             };
-            out.push((fid, Arc::new(Plan::Leaf(Arc::new(leaf)))));
+            out.push((idx, Arc::new(Plan::Leaf(Arc::new(leaf)))));
         }
         Ok(out)
     }

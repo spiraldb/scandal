@@ -55,7 +55,9 @@ use vortex_session::VortexSession;
 use vortex_session::registry::ReadContext;
 
 use scandal::host::HostIoDriver;
-use scandal::io::{ByteRead, IoScheduler, ObjectId, Priority, ReadBatchBuilder, ReadBatchStep};
+use scandal::io::{
+    ByteRead, IoScheduler, ObjectId, Priority, ReadBatchBuilder, ReadBatchStep,
+};
 use scandal::merge::{Merge, MergeKey, MergeProgress, MergeStats};
 
 use crate::VortexMergeRun;
@@ -182,7 +184,11 @@ impl ColumnZoneBuilder {
             return Ok(Some(Vec::new()));
         }
         if let Some(zoned) = source_field_layout.as_opt::<Zoned>() {
-            let src_zone_len = u64::try_from(zoned.zone_len()).unwrap_or(0);
+            let src_zone_len = zoned
+                .zone_maps()
+                .first()
+                .and_then(|zm| u64::try_from(zm.zone_len()).ok())
+                .unwrap_or(0);
             if src_zone_len == 0 || !row_range.start.is_multiple_of(src_zone_len) {
                 return Ok(None);
             }
@@ -1358,9 +1364,9 @@ fn assemble_column_data_layout(
 
 fn unwrap_aux_wrappers(layout: &LayoutRef) -> VortexResult<LayoutRef> {
     let id = layout.encoding_id();
-    if (id == vortex_layout::LayoutId::new("vortex.zoned")
-        || id == vortex_layout::LayoutId::new("vortex.stats")
-        || id == vortex_layout::LayoutId::new("vortex.indexed"))
+    if (id == crate::layout_ids::zoned()
+        || id == crate::layout_ids::stats()
+        || id == crate::layout_ids::indexed())
         && let Some(data) = layout.slot(0)?
     {
         return unwrap_aux_wrappers(&data);

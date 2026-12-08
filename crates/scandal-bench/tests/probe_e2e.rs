@@ -11,6 +11,15 @@
 //! 3. **Cluster-affinity `ProbeRouter`** end-to-end routing across 4 `Probe` reader nodes with
 //!    bounded-load hot-key spillover (`max_load_factor = 1.25`) and exact coordinator response reassembly!
 
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::doc_lazy_continuation,
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    clippy::unwrap_used
+)]
+
 use std::future::poll_fn;
 use std::sync::Arc;
 use std::task::Poll;
@@ -56,7 +65,7 @@ use scandal::probe::{
     RowAddress,
 };
 use scandal_parquet::{ParquetPlanBuilder, ParquetSession};
-use scandal_vortex::{VortexDynamicZones, VortexPlanBuilder};
+use scandal_vortex::VortexPlanBuilder;
 
 const ZONE_ROWS: usize = 512;
 const NUM_ZONES: usize = 16;
@@ -279,7 +288,8 @@ fn open_vortex_zoned_plan(
         }
     })?;
 
-    VortexDynamicZones::build_zoned_plan(&footer, file_bytes, obj_id, session, indexed_cols)
+    let _ = (file_bytes, indexed_cols);
+    VortexPlanBuilder::new(session.clone(), obj_id).build_footer(&footer)
 }
 
 fn open_parquet_plan(

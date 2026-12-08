@@ -24,10 +24,16 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use crate::metadata::pq_err;
 use crate::{ParquetIoPump, ParquetPlanBuilder, ParquetSession};
-use scandal::compile::{AggFloatOrder, AggKind, Blueprint, CompareMode, CompareOp, PredicateExpr};
+use scandal::compile::Blueprint;
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
-use scandal::plan::{ColMask, FieldId, Plan, RowSet, RowSpace};
+use scandal::plan::{
+    AggRequest, AggregateFnVTableExt, Expression, FieldId, NumericalAggregateOpts, Plan, RowSet,
+    col, eq, lit, lt,
+};
 use scandal::scan::{OrderMode, Progress, Scan};
+use vortex_array::aggregate_fn::fns::max::Max;
+use vortex_array::aggregate_fn::fns::min::Min;
+use vortex_array::dtype::{DType, Nullability, PType};
 
 fn parse_meta_with_index(
     file_bytes: &Bytes,
@@ -46,7 +52,7 @@ fn parse_meta_with_index(
 fn scan_parquet_bytes(
     file_bytes: &Bytes,
     version_index: bool,
-    bp: Arc<Blueprint>,
+    bp: Option<Arc<Blueprint>>,
 ) -> VortexResult<(Vec<vortex_array::ArrayRef>, Vec<Scalar>, usize)> {
     let file_len = u64::try_from(file_bytes.len()).unwrap_or(0);
     let meta = if version_index {
@@ -75,12 +81,13 @@ fn scan_parquet_bytes(
         .with_file_len(file_len)
         .with_target_morsel_rows(Some(16))
         .build(meta)?;
+    let bp = bp.unwrap_or_else(|| Arc::new(Blueprint::project_all(plan.dtype(), None)));
     let scan = Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::RowOrdered);
     let mut worker = scan.worker();
     let mut batches = Vec::new();
     let mut gets = 0usize;
-    for step in 0..256 {
-        match worker.step(step * 100)? {
+    for _ in 0..256 {
+        match worker.step()? {
             Progress::Batch(arr) => batches.push(arr),
             Progress::Done => break,
             Progress::Blocked(_) | Progress::Yield => {
@@ -89,7 +96,7 @@ fn scan_parquet_bytes(
             }
         }
     }
-    let aggs = worker.agg_state().clone().finish();
+    let aggs = worker.finish_aggregates()?;
     Ok((batches, aggs, gets))
 }
 
@@ -196,13 +203,7 @@ fn differential_2level_nested_lists_nulls_empty_v1_and_v2_and_nullable_fsl() -> 
             let oracle = arrow_select::concat::concat_batches(&schema, &oracle_batches)
                 .map_err(|e| vortex_err!("{e}"))?;
 
-            let bp = Arc::new(Blueprint::compile(
-                None,
-                ColMask::all(),
-                Vec::new(),
-                RowSpace::Dense,
-            ));
-            let (vx_batches, _, _) = scan_parquet_bytes(&file_bytes, with_page_index, bp)?;
+            let (vx_batches, _, _) = scan_parquet_bytes(&file_bytes, with_page_index, None)?;
             let session = ParquetSession::new();
             let mut ctx = session.create_execution_ctx();
             let target_struct_field = Field::new_struct("root", schema.fields().clone(), false);
@@ -289,13 +290,7 @@ fn s3_parquet_16_level_nullable_structs_with_required_leaf_and_fast_1level_list(
     writer.close().map_err(pq_err)?;
     let file_bytes = Bytes::from(raw);
 
-    let bp = Arc::new(Blueprint::compile(
-        None,
-        ColMask::all(),
-        Vec::new(),
-        RowSpace::Dense,
-    ));
-    let (vx_batches, _, _) = scan_parquet_bytes(&file_bytes, true, bp)?;
+    let (vx_batches, _, _) = scan_parquet_bytes(&file_bytes, true, None)?;
     let session = ParquetSession::new();
     let mut ctx = session.create_execution_ctx();
     let target_struct_field = Field::new_struct("root", schema.fields().clone(), false);
@@ -354,23 +349,36 @@ fn zero_io_parquet_footer_pushdown_count_min_max() -> VortexResult<()> {
     writer.close().map_err(pq_err)?;
     let file_bytes = Bytes::from(raw);
 
-    let bp = Arc::new(Blueprint::compile(
-        None,
-        ColMask::from_indices(Vec::new()),
-        vec![
-            AggKind::CountStar,
-            AggKind::Min {
-                col: FieldId(0),
-                order: AggFloatOrder::TotalOrderNaNHigh,
-            },
-            AggKind::Max {
-                col: FieldId(0),
-                order: AggFloatOrder::TotalOrderNaNHigh,
-            },
+    let root_dt = DType::struct_(
+        [
+            (
+                "l_shipdate",
+                DType::Primitive(PType::I32, Nullability::NonNullable),
+            ),
+            (
+                "l_payload",
+                DType::Primitive(PType::I64, Nullability::NonNullable),
+            ),
         ],
-        RowSpace::Dense,
+        Nullability::NonNullable,
+    );
+    let bp = Arc::new(Blueprint::compile_aggregates(
+        None,
+        vec![
+            AggRequest::row_count(),
+            AggRequest::top_field(
+                &root_dt,
+                FieldId(0),
+                Min.bind(NumericalAggregateOpts::default()),
+            )?,
+            AggRequest::top_field(
+                &root_dt,
+                FieldId(0),
+                Max.bind(NumericalAggregateOpts::default()),
+            )?,
+        ],
     ));
-    let (batches, aggs, leaf_gets) = scan_parquet_bytes(&file_bytes, false, bp)?;
+    let (batches, aggs, leaf_gets) = scan_parquet_bytes(&file_bytes, false, Some(bp))?;
     assert!(
         batches.is_empty(),
         "Pure aggregate scan must emit 0 data batches"
@@ -383,8 +391,8 @@ fn zero_io_parquet_footer_pushdown_count_min_max() -> VortexResult<()> {
         aggs,
         vec![
             Scalar::from(500_u64),
-            Scalar::from(8_000.0_f64),
-            Scalar::from(8_499.0_f64),
+            Scalar::from(Some(8_000_i32)),
+            Scalar::from(Some(8_499_i32)),
         ]
     );
     Ok(())
@@ -393,8 +401,9 @@ fn zero_io_parquet_footer_pushdown_count_min_max() -> VortexResult<()> {
 #[test]
 fn differential_map_and_fixed_size_binary_flat_and_nested_vs_oracle() -> VortexResult<()> {
     let n = 800usize;
-    let id_arr = Int32Array::from_iter_values(0..(n as i32));
-    let stripe_arr = Int32Array::from_iter_values((0..n).map(|i| (i % 2) as i32));
+    let id_arr = Int32Array::from_iter_values(0..i32::try_from(n).unwrap_or(0));
+    let stripe_arr =
+        Int32Array::from_iter_values((0..n).map(|i| i32::try_from(i % 2).unwrap_or(0)));
 
     let fb_nonnull = FixedSizeBinaryArray::try_from_iter((0..n).map(|i| {
         let mut b = [0u8; 16];
@@ -410,7 +419,7 @@ fn differential_map_and_fixed_size_binary_flat_and_nested_vs_oracle() -> VortexR
             fb_null_builder.append_null();
         } else {
             // Low cardinality (`i % 5`) so RLE_DICTIONARY exercises dictionary-encoded FixedSizeBinary!
-            let tag = ((i % 5) as u8).wrapping_mul(37);
+            let tag = u8::try_from(i % 5).unwrap_or(0).wrapping_mul(37);
             fb_null_builder
                 .append_value([tag; 16])
                 .map_err(|e| vortex_err!("{e}"))?;
@@ -424,7 +433,7 @@ fn differential_map_and_fixed_size_binary_flat_and_nested_vs_oracle() -> VortexR
         .map_err(|e| vortex_err!("{e}"))?;
     let uuid_arr = FixedSizeBinaryArray::try_from_iter((0..n).map(|i| {
         let mut b = [0x42u8; 16];
-        b[0..4].copy_from_slice(&((i % 4) as u32).to_be_bytes());
+        b[0..4].copy_from_slice(&u32::try_from(i % 4).unwrap_or(0).to_be_bytes());
         b
     }))
     .map_err(|e| vortex_err!("{e}"))?;
@@ -467,7 +476,7 @@ fn differential_map_and_fixed_size_binary_flat_and_nested_vs_oracle() -> VortexR
                 if (i + j) % 4 == 0 {
                     list_fb_builder.values().append_null();
                 } else {
-                    let byte = ((i + j) % 6) as u8;
+                    let byte = u8::try_from((i + j) % 6).unwrap_or(0);
                     list_fb_builder
                         .values()
                         .append_value([byte; 16])
@@ -493,7 +502,7 @@ fn differential_map_and_fixed_size_binary_flat_and_nested_vs_oracle() -> VortexR
             tok7_b.append_null();
         } else {
             tok7_b
-                .append_value([(i % 9) as u8; 7])
+                .append_value([u8::try_from(i % 9).unwrap_or(0); 7])
                 .map_err(|e| vortex_err!("{e}"))?;
         }
         if !is_st_valid || i % 8 == 0 {
@@ -580,13 +589,7 @@ fn differential_map_and_fixed_size_binary_flat_and_nested_vs_oracle() -> VortexR
 
             // 1. Verify `ParquetSession::new()` preserves `arrow.uuid` (`vortex.uuid`) on col 4!
             {
-                let bp = Arc::new(Blueprint::compile(
-                    None,
-                    ColMask::all(),
-                    Vec::new(),
-                    RowSpace::Dense,
-                ));
-                let (vx_batches, _, _) = scan_parquet_bytes(&file_bytes, true, bp)?;
+                let (vx_batches, _, _) = scan_parquet_bytes(&file_bytes, true, None)?;
                 let pq_session = ParquetSession::new();
                 let mut ctx = pq_session.create_execution_ctx();
                 let mut arrow_rbs = Vec::with_capacity(vx_batches.len());
@@ -615,38 +618,23 @@ fn differential_map_and_fixed_size_binary_flat_and_nested_vs_oracle() -> VortexR
 
             // 2. Verify bare `VortexSession::empty()` + `execute_arrow(None)` + `arrow_cast::cast`
             //    (exact `prop_parquet_dremel.rs` contract!) across 0%, 50%, 100%, and stripe==1!
-            let cases: Vec<(&str, Option<PredicateExpr>, Option<BooleanArray>)> = vec![
+            let cases: Vec<(&str, Option<Expression>, Option<BooleanArray>)> = vec![
                 ("100%", None, None),
                 (
                     "0%",
-                    Some(PredicateExpr::Compare {
-                        col: FieldId(0),
-                        op: CompareOp::Lt,
-                        lit: Scalar::from(0i32),
-                        mode: CompareMode::TotalOrder,
-                    }),
+                    Some(lt(col("id"), lit(0i32))),
                     Some(BooleanArray::from(vec![false; n])),
                 ),
                 (
                     "50%",
-                    Some(PredicateExpr::Compare {
-                        col: FieldId(0),
-                        op: CompareOp::Lt,
-                        lit: Scalar::from(400i32),
-                        mode: CompareMode::TotalOrder,
-                    }),
+                    Some(lt(col("id"), lit(400i32))),
                     Some(BooleanArray::from(
                         (0..n).map(|i| i < 400).collect::<Vec<_>>(),
                     )),
                 ),
                 (
                     "stripe",
-                    Some(PredicateExpr::Compare {
-                        col: FieldId(1),
-                        op: CompareOp::Eq,
-                        lit: Scalar::from(1i32),
-                        mode: CompareMode::TotalOrder,
-                    }),
+                    Some(eq(col("stripe"), lit(1i32))),
                     Some(BooleanArray::from(
                         (0..n).map(|i| i % 2 == 1).collect::<Vec<_>>(),
                     )),
@@ -683,12 +671,11 @@ fn differential_map_and_fixed_size_binary_flat_and_nested_vs_oracle() -> VortexR
                         .with_file_len(file_len)
                         .with_target_morsel_rows(Some(64))
                         .build(meta)?;
-                    let bp = Arc::new(Blueprint::compile(
-                        pred.as_ref(),
-                        ColMask::all(),
-                        Vec::new(),
-                        RowSpace::Dense,
-                    ));
+                    let bound_pred = pred
+                        .as_ref()
+                        .map(|p| p.clone().bind(plan.dtype()))
+                        .transpose()?;
+                    let bp = Arc::new(Blueprint::project_all(plan.dtype(), bound_pred));
                     let scan = Scan::open_with_scheduler(
                         plan,
                         bp,
@@ -697,8 +684,8 @@ fn differential_map_and_fixed_size_binary_flat_and_nested_vs_oracle() -> VortexR
                     );
                     let mut worker = scan.worker();
                     let mut rbs = Vec::new();
-                    for step in 0..1024 {
-                        match worker.step(step * 100)? {
+                    for _ in 0..1024 {
+                        match worker.step()? {
                             Progress::Batch(arr) => {
                                 let mut ctx = vortex_array::ExecutionCtx::new(
                                     vortex_session::VortexSession::empty(),

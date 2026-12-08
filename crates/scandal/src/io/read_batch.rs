@@ -10,7 +10,8 @@ use vortex_error::{SharedVortexResult, VortexError};
 
 use crate::sync::{WaitQueue, Waiter};
 
-use super::types::{MemoryPlacement, ReadTarget};
+use super::session::IoSession;
+use super::types::{IoIntent, IoRequest, MemoryPlacement, Priority, ReadTarget};
 
 /// Slot index within a [`ReadBatch`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -57,6 +58,7 @@ impl Clone for ReadBatch {
 pub struct ReadBatchBuilder {
     fetches: Vec<ReadTarget>,
     fetch_placements: Vec<MemoryPlacement>,
+    fetch_retains: Vec<bool>,
     announces: Vec<ReadTarget>,
     announce_placements: Vec<MemoryPlacement>,
 }
@@ -68,6 +70,7 @@ impl ReadBatchBuilder {
         Self {
             fetches: Vec::with_capacity(fetch_cap),
             fetch_placements: Vec::with_capacity(fetch_cap),
+            fetch_retains: Vec::with_capacity(fetch_cap),
             announces: Vec::new(),
             announce_placements: Vec::new(),
         }
@@ -76,7 +79,12 @@ impl ReadBatchBuilder {
     /// Adds a required `Fetch` read (defaulting to [`MemoryPlacement::Host`]) and returns its O(1)
     /// [`BatchSlotId`] index inside the batch.
     pub fn add_fetch(&mut self, target: ReadTarget) -> BatchSlotId {
-        self.add_fetch_placed(target, MemoryPlacement::Host)
+        self.add_fetch_placed_opts(target, MemoryPlacement::Host, false)
+    }
+
+    /// Adds a required `Fetch` read with optional scope-shared `EntryState::Held` retention.
+    pub fn add_fetch_retained(&mut self, target: ReadTarget, retain_in_scope: bool) -> BatchSlotId {
+        self.add_fetch_placed_opts(target, MemoryPlacement::Host, retain_in_scope)
     }
 
     /// Adds a required `Fetch` read with explicit [`MemoryPlacement`] (`Host` or `Device(DeviceId)`).
@@ -85,10 +93,47 @@ impl ReadBatchBuilder {
         target: ReadTarget,
         placement: MemoryPlacement,
     ) -> BatchSlotId {
+        self.add_fetch_placed_opts(target, placement, false)
+    }
+
+    /// Adds a required `Fetch` read with explicit [`MemoryPlacement`] and scope-shared retention flag.
+    pub fn add_fetch_placed_opts(
+        &mut self,
+        target: ReadTarget,
+        placement: MemoryPlacement,
+        retain_in_scope: bool,
+    ) -> BatchSlotId {
         let idx = u32::try_from(self.fetches.len()).unwrap_or(u32::MAX);
         self.fetches.push(target);
         self.fetch_placements.push(placement);
+        self.fetch_retains.push(retain_in_scope);
         BatchSlotId(idx)
+    }
+
+    /// Submits all staged `Fetch` reads (preserving per-slot `retain_in_scope` flags) and sibling
+    /// `Announce` hints into `session` at `priority`, returning the single-allocation [`ReadBatch`].
+    pub fn submit_into(self, session: &mut IoSession, priority: Priority) -> ReadBatch {
+        let batch = ReadBatch::with_slots(self.fetches.len());
+        session
+            .submits
+            .reserve(self.fetches.len() + self.announces.len());
+        for (idx, ((target, placement), retain)) in self
+            .fetches
+            .into_iter()
+            .zip(self.fetch_placements)
+            .zip(self.fetch_retains)
+            .enumerate()
+        {
+            let req = IoRequest::new(session.next_request_id(), target, IoIntent::Fetch(priority))
+                .with_placement(placement)
+                .with_scope_retain(retain);
+            let slot_id = BatchSlotId(u32::try_from(idx).unwrap_or(u32::MAX));
+            session.submits.push((req, Some((batch.clone(), slot_id))));
+        }
+        for (target, placement) in self.announces.into_iter().zip(self.announce_placements) {
+            let _ = session.submit_placed(target, IoIntent::Announce, placement);
+        }
+        batch
     }
 
     /// Adds a coalescing-only `IoIntent::Announce` hint (occupies zero completion slots).
@@ -126,26 +171,7 @@ impl ReadBatchBuilder {
         let batch = ReadBatch::with_slots(self.fetches.len());
         (batch, self.fetches, self.announces)
     }
-
-    #[must_use]
-    pub(crate) fn build_parts_placed(self) -> PlacedReadBatchParts {
-        let batch = ReadBatch::with_slots(self.fetches.len());
-        let fetches = self
-            .fetches
-            .into_iter()
-            .zip(self.fetch_placements)
-            .collect();
-        let announces = self
-            .announces
-            .into_iter()
-            .zip(self.announce_placements)
-            .collect();
-        (batch, fetches, announces)
-    }
 }
-
-pub(crate) type PlacedTarget = (ReadTarget, MemoryPlacement);
-pub(crate) type PlacedReadBatchParts = (ReadBatch, Vec<PlacedTarget>, Vec<PlacedTarget>);
 
 /// Non-blocking poll result of [`ReadBatch::poll`].
 #[derive(Debug)]
@@ -195,6 +221,14 @@ impl ReadBatch {
     #[must_use]
     pub fn is_ready(&self) -> bool {
         self.remaining() == 0 || self.inner.failed.load(Ordering::Acquire)
+    }
+
+    /// Returns a [`Waiter`] if this batch is still pending, or `None` if it is already ready
+    /// without draining completed buffers (unlike [`Self::poll`]).
+    #[must_use]
+    pub fn waiter(&self) -> Option<Waiter> {
+        let waiter = self.inner.queue.waiter();
+        if self.is_ready() { None } else { Some(waiter) }
     }
 
     /// Delivers multiple slot completions under a **single** lock acquisition and atomic `fetch_sub(n)`,
@@ -281,10 +315,10 @@ impl ReadBatch {
     pub fn poll(&self) -> ReadBatchStep {
         let waiter = self.inner.queue.waiter();
 
-        if self.inner.failed.load(Ordering::Acquire) {
-            if let Some(err) = self.inner.first_error.lock().clone() {
-                return ReadBatchStep::Ready(Err(err));
-            }
+        if self.inner.failed.load(Ordering::Acquire)
+            && let Some(err) = self.inner.first_error.lock().clone()
+        {
+            return ReadBatchStep::Ready(Err(err));
         }
 
         if self.inner.remaining.load(Ordering::Acquire) == 0 {
@@ -293,10 +327,8 @@ impl ReadBatch {
             }
             let mut slots = self.inner.slots.lock();
             let mut out = Vec::with_capacity(slots.len());
-            for entry in slots.drain(..) {
-                if let Some(buf) = entry {
-                    out.push(buf);
-                }
+            for buf in slots.drain(..).flatten() {
+                out.push(buf);
             }
             return ReadBatchStep::Ready(Ok(out));
         }

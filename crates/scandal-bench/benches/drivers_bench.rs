@@ -42,16 +42,18 @@ use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use roaring::RoaringTreemap;
-use scandal::compile::{Blueprint, CompareMode, CompareOp, PredicateExpr};
+use scandal::compile::Blueprint;
 use scandal::io::{ReadBatchBuilder, ReadBatchStep, ReadTarget};
 use scandal::merge::{CombineMode, Merge, MergeProgress};
+use scandal::plan::{col, gt_eq, lit};
 use scandal::semi_join::SemiJoinOrderMode;
+use scandal::host::{HostIoDriver, ObjectStoreDriver};
 use scandal::split::SplitProgress;
 use scandal::{
     ByteRead, CoalesceConfig, ColMask, DeleteSource, FieldId, IoCx, IoIntent, IoLimits, IoRequest,
     IoScheduler, LoserTree, MergeOutput, MergePolicy, ObjectId, ObjectIdentity, ObjectSpec,
-    OrderMode, Plan, Priority, ProbeProgress, Progress, ReadResult, RowSet, RowSpace, Scan,
-    SemiJoin, SortOrder, ZoneKeySpan,
+    OrderMode, Plan, Priority, ProbeProgress, Progress, ReadResult, RowSet, Scan, SemiJoin,
+    SortOrder, ZoneKeySpan,
 };
 use scandal_bench::{DatasetGen, DatasetKind, ThrottledMetrics, ThrottledObjectStore};
 use scandal_iceberg::{PosDeleteSource, PuffinDv};
@@ -59,11 +61,10 @@ use scandal_parquet::{
     ParquetMetadataLoader, ParquetPlanBuilder, ParquetSession, ParquetStatsExtractor,
 };
 use scandal_vortex::{
-    ObjectStoreIoPump, VortexLazyFileNode, VortexMergeExt, VortexMergeRun, VortexPlanBuilder,
+    VortexLazyTableFile, VortexMergeExt, VortexMergeRun, VortexPlanBuilder, VortexQueryPlan,
     VortexSemiJoinZones,
 };
 use vortex::VortexSessionDefault;
-use vortex::scalar::Scalar;
 use vortex_array::VortexSessionExecute;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, FieldNames, Nullability, StructFields};
@@ -617,7 +618,9 @@ async fn bench_semi_join_vortex(
                                 pump_local_fd(&scheduler, f, file_size);
                                 continue;
                             }
-                            let n = ObjectStoreIoPump::pump_once(&scheduler, &store, 64).await;
+                            let n = ObjectStoreDriver::new(Arc::clone(&store), None)
+                                .drive_async(&scheduler, 64)
+                                .await;
                             if n == 0 {
                                 wait_on_waiter(drv).await;
                             }
@@ -702,18 +705,6 @@ async fn bench_semi_join_parquet(
     let order = SortOrder::ascending_sql();
     let mut samples = Vec::with_capacity(iters);
 
-    let key_marker = PredicateExpr::Or(
-        Box::new(PredicateExpr::IsNull(FieldId(0))),
-        Box::new(PredicateExpr::IsNotNull(FieldId(0))),
-    );
-    let meta_conjuncts = Blueprint::compile(
-        Some(&key_marker),
-        proj_mask.clone(),
-        Vec::new(),
-        RowSpace::Dense,
-    )
-    .conjuncts;
-
     for iter in 0..=iters {
         if let Some(t) = throttled {
             prime_s3_bdp(t, path, file_size).await?;
@@ -746,6 +737,7 @@ async fn bench_semi_join_parquet(
         let local_fd: Option<(Arc<File>, u64)> = None;
 
         // Load Parquet footer + selective `l_orderkey` `ColumnIndex` + projected `OffsetIndex` ONCE!
+        #[allow(clippy::type_complexity)]
         let (plan, spans): (Arc<Plan>, Vec<(Range<u64>, ZoneKeySpan<i64>)>) = {
             let scope = scheduler.scope();
             let mut sess = scheduler.session(&scope);
@@ -754,9 +746,10 @@ async fn bench_semi_join_parquet(
             let meta_fut = async {
                 let mut io_cx = IoCx::new(&scheduler, &mut sess, Some(&scope));
                 let (meta, schema_map, surviving_rgs) = loader
-                    .load_pruned_with_options(
+                    .load_pruned_with_extra_cols(
                         &proj_mask,
-                        &meta_conjuncts,
+                        &[],
+                        &[FieldId(0)],
                         true,
                         session,
                         &mut io_cx,
@@ -1089,12 +1082,7 @@ async fn bench_full_scan_vortex(
         }
 
         let field = build_arrow_target_field_fast(session, &dtype, cols)?;
-        let bp = Arc::new(Blueprint::compile(
-            None,
-            proj_mask.clone(),
-            Vec::new(),
-            RowSpace::Dense,
-        ));
+        let bp = Arc::new(Blueprint::compile(&dtype, None, proj_mask.clone())?);
         let scan = Arc::new(Scan::open_with_scheduler(
             plan,
             bp,
@@ -1142,12 +1130,6 @@ async fn bench_full_scan_parquet(
 ) -> BenchResult<(f64, Option<ThrottledMetrics>)> {
     let is_cloud = local_fs_path.is_none();
     let proj_mask = ColMask::from_indices(cols.iter().copied().map(FieldId).collect());
-    let bp = Arc::new(Blueprint::compile(
-        None,
-        proj_mask.clone(),
-        Vec::new(),
-        RowSpace::Dense,
-    ));
     let mut samples = Vec::with_capacity(iters);
 
     for iter in 0..=iters {
@@ -1218,9 +1200,10 @@ async fn bench_full_scan_parquet(
         }
         scheduler.flush(&mut retain_sess, Some(&retain_scope));
 
+        let bp = Arc::new(Blueprint::compile(plan.dtype(), None, proj_mask.clone())?);
         let scan = Arc::new(Scan::open_with_scheduler(
             plan,
-            Arc::clone(&bp),
+            bp,
             Arc::clone(&scheduler),
             OrderMode::Unordered,
         ));
@@ -2096,12 +2079,6 @@ async fn bench_puffin_dv_vortex_nvme(
     iters: usize,
 ) -> BenchResult<f64> {
     let proj_mask = ColMask::from_indices(cols.iter().copied().map(FieldId).collect());
-    let bp = Arc::new(Blueprint::compile(
-        None,
-        proj_mask.clone(),
-        Vec::new(),
-        RowSpace::Dense,
-    ));
     let mut samples = Vec::with_capacity(iters);
 
     for iter in 0..=iters {
@@ -2202,9 +2179,10 @@ async fn bench_puffin_dv_vortex_nvme(
         )?;
 
         let field = build_arrow_target_field_fast(session, &dtype, cols)?;
+        let bp = Arc::new(Blueprint::compile(&dtype, None, proj_mask.clone())?);
         let scan = Arc::new(Scan::open_with_scheduler(
             deleted_plan,
-            Arc::clone(&bp),
+            bp,
             Arc::clone(&scheduler),
             OrderMode::Unordered,
         ));
@@ -2237,15 +2215,10 @@ async fn bench_puffin_dv_vortex_nvme(
 
 fn attach_dv_per_morsel(plan: &Arc<Plan>, dv: &RowSet, dtype: &DType) -> Arc<Plan> {
     let base = match plan.as_ref() {
-        Plan::Zoned { data, .. } => data,
+        Plan::Indexed { data, .. } => data,
         _ => plan,
     };
-    if let Plan::Concat {
-        children,
-        row_space,
-        ..
-    } = base.as_ref()
-    {
+    if let Plan::Concat { children, .. } = base.as_ref() {
         let mut out_children = Vec::with_capacity(children.len());
         let mut offset = 0u64;
         let mut kept_rows = 0u64;
@@ -2270,7 +2243,6 @@ fn attach_dv_per_morsel(plan: &Arc<Plan>, dv: &RowSet, dtype: &DType) -> Arc<Pla
         }
         return Arc::new(Plan::Concat {
             row_count: kept_rows,
-            row_space: *row_space,
             dtype: dtype.clone(),
             children: out_children,
         });
@@ -2343,18 +2315,9 @@ async fn bench_pruned_iceberg_zero_delete_io_s3(
     }
 
     let dt = vx_session.arrow().from_arrow_schema(schema.as_ref())?;
-    let pred = PredicateExpr::Compare {
-        op: CompareOp::Gte,
-        mode: CompareMode::TotalOrder,
-        col: FieldId(0),
-        lit: Scalar::from(10_400_i32),
-    };
-    let bp = Arc::new(Blueprint::compile(
-        Some(&pred),
-        ColMask::all(),
-        Vec::new(),
-        RowSpace::Dense,
-    ));
+    let pred = gt_eq(col("l_shipdate"), lit(10_400_i32)).bind(&dt)?;
+    let bp = Arc::new(Blueprint::project_all(&dt, Some(pred)));
+    let qp = Arc::new(VortexQueryPlan::from_blueprint(Arc::clone(&bp), &dt));
 
     let mut samples = Vec::with_capacity(iters);
     for iter in 0..=iters {
@@ -2386,12 +2349,11 @@ async fn bench_pruned_iceberg_zero_delete_io_s3(
             by_id_path.push((vx_id, vx_obj, vx_sz));
             by_id_path.push((dv_id, dv_obj, dv_sz));
 
-            let lazy_vx = Arc::new(Plan::Lazy(Arc::new(VortexLazyFileNode::new(
-                VortexPlanBuilder::new(vx_session.clone(), vx_id).with_initial_read_size(65_536),
-                600_000,
-                dt.clone(),
-                Some(vx_sz),
-            ))));
+            let lazy_vx = Arc::new(Plan::Lazy(Arc::new(
+                VortexLazyTableFile::new(vx_id, dt.clone(), vx_session.clone(), Arc::clone(&qp))
+                    .with_known_row_count(600_000)
+                    .with_known_file_size(Some(vx_sz)),
+            )));
             children.push(Arc::new(Plan::Deleted {
                 data: lazy_vx,
                 deletes: Arc::new(LazyObjectPuffinDvSource {
@@ -2405,7 +2367,6 @@ async fn bench_pruned_iceberg_zero_delete_io_s3(
 
         let root_plan = Arc::new(Plan::Concat {
             row_count: 6_000_000,
-            row_space: RowSpace::Dense,
             dtype: dt.clone(),
             children,
         });
@@ -2440,7 +2401,6 @@ async fn bench_pruned_iceberg_zero_delete_io_s3(
         let surv_rows_count: u64 = split_plans.iter().map(|p| p.row_count()).sum();
         let surv_root = Arc::new(Plan::Concat {
             row_count: surv_rows_count,
-            row_space: RowSpace::Dense,
             dtype: dt.clone(),
             children: split_plans,
         });
@@ -2494,7 +2454,6 @@ async fn run_multi_obj_cloud_scan(
     target_field: Arc<Field>,
     workers_n: usize,
 ) -> BenchResult<usize> {
-    let t0 = Instant::now();
     let mut handles = Vec::with_capacity(workers_n);
     for _ in 0..workers_n {
         let scan_w = Arc::clone(&scan);
@@ -2508,8 +2467,7 @@ async fn run_multi_obj_cloud_scan(
                 let waker = Waker::from(unparker);
                 let mut rows = 0usize;
                 loop {
-                    let now_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                    match w.step(now_ns)? {
+                    match w.step()? {
                         Progress::Batch(arr) => {
                             let arrow = arr.execute_arrow(Some(field_w.as_ref()), &mut exec_ctx)?;
                             let rb = RecordBatch::from(arrow.as_struct().clone());
@@ -2591,7 +2549,6 @@ async fn run_scan_workers(
     num_workers: usize,
     is_cloud: bool,
 ) -> BenchResult<usize> {
-    let t0 = Instant::now();
     let stop_prefetch = Arc::new(AtomicBool::new(false));
     #[cfg(unix)]
     let pump_handles = if !is_cloud && let Some((ref f, flen)) = local_fd {
@@ -2643,8 +2600,7 @@ async fn run_scan_workers(
                 let mut rows = 0usize;
                 let mut inline_reads = Vec::with_capacity(4);
                 loop {
-                    let now_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                    match w.step(now_ns)? {
+                    match w.step()? {
                         Progress::Batch(arr) => {
                             let arrow = match field_w.as_deref() {
                                 Some(f) => arr.execute_arrow(Some(f), &mut exec_ctx)?,
@@ -2762,7 +2718,9 @@ where
             pump_local_fd(scheduler, f, file_size);
             continue;
         }
-        let n = ObjectStoreIoPump::pump_once(scheduler, store, 64).await;
+        let n = ObjectStoreDriver::new(Arc::clone(store), None)
+            .drive_async(scheduler, 64)
+            .await;
         if n == 0 {
             wait_on_waiter(drv).await;
         }
@@ -2894,11 +2852,12 @@ fn collect_announce_reads(
         }
         Plan::Struct { row_count, fields } => {
             let rows = RowSet::from_range(0..*row_count);
-            for (_, child) in fields.fields(cols)? {
+            let masks = cols.to_field_masks(fields.dtype());
+            for (_, child) in fields.fields(&masks)? {
                 collect_leaf_reads(&child, &rows, out);
             }
         }
-        Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => {
+        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
             collect_announce_reads(data, cols, out)?;
         }
         Plan::Concat { children, .. } => {

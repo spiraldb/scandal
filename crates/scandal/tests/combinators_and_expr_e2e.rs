@@ -1,14 +1,32 @@
-//! End-to-end verification of Wave 13 Track A core combinators & general `PredicateExpr`:
-//! 1. `ConstantLeaf` + `ConstantZoneSource` (`FalsifyExpr` partition pruning + `SatisfyExpr`
+//! End-to-end verification of core combinators & open `BoundExpression` pruning/pushdown:
+//! 1. `ConstantLeaf` + `ConstantEvidenceSource` (`falsify` partition pruning + `satisfy`
 //!    filter elision + 0-I/O `COUNT(*)` pushdown).
 //! 2. `RemapFieldTable` + `CastLeaf` + `ConstantLeaf` + `RowIdLeaf` schema evolution (`FieldId`
 //!    reordering, `Int32 -> Int64` / `Float32 -> Float64` / `Int32 -> Float64` widening including
 //!    `Plan::Dict`, Iceberg v3 `initial-default` & missing `NULL` columns, and exact `_row_id`
-//!    lineage across `Plan::Zoned`, `Plan::Deleted`, and multi-worker `Plan::Concat` stealing).
-//! 3. `PredicateExpr::ColCmp` cross-column zone interval `FalsifyExpr` / `SatisfyExpr` + vectorized
-//!    late-materialization skipping payload I/O (preserving SQL 3VL on `NULL`s).
-//! 4. `PredicateExpr::{StartsWith, EndsWith}` (`Plan::Dict` value-pushdown + UTF-8 prefix-range
-//!    pruning incl. `\u{10FFFF}` boundary) and `PredicateExpr::CustomPredicate` late-materialization.
+//!    lineage across `Plan::Indexed`, `Plan::Deleted`, and multi-worker `Plan::Concat` stealing).
+//! 3. Cross-column `Compare` (`l_receiptdate > l_commitdate`) zone interval `falsify` / `satisfy` +
+//!    vectorized late-materialization skipping payload I/O (preserving SQL 3VL on `NULL`s).
+//! 4. `Like` (`PROMO%`, `%BRASS`, `\u{10FFFF}%`) `Plan::Dict` value-pushdown + UTF-8 prefix-range
+//!    pruning and multi-column arithmetic `price * (1 - discount) > 1000` late-materialization.
+
+#![allow(
+    clippy::absolute_paths,
+    clippy::cast_possible_truncation,
+    clippy::clone_on_ref_ptr,
+    clippy::cognitive_complexity,
+    clippy::expect_used,
+    clippy::many_single_char_names,
+    clippy::new_ret_no_self,
+    clippy::nonminimal_bool,
+    clippy::panic,
+    clippy::redundant_clone,
+    clippy::ref_patterns,
+    clippy::tests_outside_test_module,
+    clippy::type_complexity,
+    clippy::unwrap_used,
+    clippy::use_debug
+)]
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -16,34 +34,36 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use futures::future::BoxFuture;
+use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::struct_::StructArrayExt;
-use vortex_array::arrays::{PrimitiveArray, StructArray, VarBinViewArray};
+use vortex_array::arrays::{BoolArray, PrimitiveArray, StructArray, VarBinViewArray};
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
 use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
-use vortex_buffer::{BitBufferMut, Buffer, ByteBuffer};
+use vortex_buffer::{Buffer, ByteBuffer};
 use vortex_error::{VortexResult, vortex_ensure};
-use vortex_mask::Mask;
 
 use scandal::compile::{
-    AggKind, Blueprint, CompareMode, CompareOp, DictPushdownCompiler, DictPushdownEligibility,
-    FalsifyExpr, IneligibleReason, PredicateExpr, SatisfyExpr, ZoneStats,
+    Blueprint, DictPushdownCompiler, DictPushdownEligibility, EvidenceEvaluator, IneligibleReason,
+    ZoneStats,
 };
 use scandal::io::{
     ByteRead, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler, ObjectId, ObjectIdentity,
     ObjectSpec, PhysicalRead, Priority, ReadResult, ReadTarget,
 };
 use scandal::plan::{
-    AggSpec, CastLeaf, ColMask, ConstantLeaf, ConstantZoneSource, DeleteSource, EvalCx, FieldId,
-    FieldMapping, FieldTable, IoCx, LeafNode, Plan, ReadBuffers, RemapFieldTable, RowSet, RowSpace,
-    ShareId, StatExpr, Summary, ZoneBounds, ZoneMask, ZoneSource,
+    AggRequest, AggregateFnRef, ArrayExprExt, BoundExpression, CastLeaf, ColMask,
+    ConstantEvidenceSource, ConstantLeaf, DeleteSource, EvalCx, EvidenceSource, FieldId,
+    FieldMapping, FieldMaskOps, FieldTable, IoCx, LeafNode, NumericOperator, Plan, ReadBuffers,
+    RemapFieldTable, RowSet, ShareId, ZoneBounds, and, col, eq, gt, gt_eq, is_null, like, lit, not,
+    numeric, root,
 };
 use scandal::scan::{OrderMode, Progress, Scan};
 
 fn make_exec_ctx() -> ExecutionCtx {
-    ExecutionCtx::new(vortex_session::VortexSession::empty())
+    EvidenceEvaluator::pruning_execution_ctx()
 }
 
 fn plan_leaf(leaf: Arc<dyn LeafNode>) -> Arc<Plan> {
@@ -54,8 +74,8 @@ fn plan_struct(fields: Arc<dyn FieldTable>, row_count: u64) -> Arc<Plan> {
     Arc::new(Plan::Struct { row_count, fields })
 }
 
-fn plan_zoned(data: Arc<Plan>, zones: Arc<dyn ZoneSource>) -> Arc<Plan> {
-    Arc::new(Plan::Zoned { data, zones })
+fn plan_indexed(data: Arc<Plan>, evidence: Arc<dyn EvidenceSource>) -> Arc<Plan> {
+    Arc::new(Plan::Indexed { data, evidence })
 }
 
 fn plan_deleted(data: Arc<Plan>, deletes: Arc<dyn DeleteSource>) -> Arc<Plan> {
@@ -63,19 +83,13 @@ fn plan_deleted(data: Arc<Plan>, deletes: Arc<dyn DeleteSource>) -> Arc<Plan> {
 }
 
 fn plan_dict(codes: Arc<Plan>, values: Arc<Plan>, share_id: u64) -> Arc<Plan> {
-    Arc::new(Plan::Dict {
-        codes,
-        values,
-        all_values_referenced: false,
-        share_id: ShareId(share_id),
-    })
+    Arc::new(Plan::dict(codes, values, false, ShareId(share_id)))
 }
 
-fn plan_concat(children: Vec<Arc<Plan>>, dtype: DType, row_space: RowSpace) -> Arc<Plan> {
+fn plan_concat(children: Vec<Arc<Plan>>, dtype: DType) -> Arc<Plan> {
     let row_count = children.iter().map(|c| c.row_count()).sum();
     Arc::new(Plan::Concat {
         row_count,
-        row_space,
         dtype,
         children,
     })
@@ -256,12 +270,14 @@ impl FieldTable for VecFieldTable {
         &self.dtype
     }
 
-    fn fields(&self, mask: &ColMask) -> VortexResult<Vec<(FieldId, Arc<Plan>)>> {
+    fn fields(
+        &self,
+        masks: &[scandal::plan::FieldMask],
+    ) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         let mut out = Vec::new();
-        for idx in 0..self.cols.len() {
-            let fid = FieldId(idx);
-            if mask.contains(fid) {
-                out.push((fid, Arc::clone(&self.cols[idx])));
+        for idx in FieldMaskOps::resolve_struct_indices(&self.dtype, masks) {
+            if idx < self.cols.len() {
+                out.push((idx, Arc::clone(&self.cols[idx])));
             }
         }
         Ok(out)
@@ -274,40 +290,35 @@ struct MultiZoneStatsSource {
     per_zone: Vec<Vec<(FieldId, ZoneStats)>>,
 }
 
-impl ZoneSource for MultiZoneStatsSource {
+impl EvidenceSource for MultiZoneStatsSource {
     fn zone_bounds(&self) -> ZoneBounds {
         self.bounds.clone()
     }
 
-    fn zone_stats(&self, zone_idx: usize, col: FieldId) -> Option<&ZoneStats> {
-        self.per_zone
-            .get(zone_idx)?
-            .iter()
-            .find(|(fid, _)| *fid == col)
-            .map(|(_, st)| st)
-    }
-
-    fn eval_stat_expr(
+    fn bind_zone_stat(
         &self,
-        _expr: &StatExpr,
+        input: &BoundExpression,
+        agg: &AggregateFnRef,
+        stat_dtype: &DType,
         _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<ZoneMask>> {
-        let n = self.bounds.len();
-        Box::pin(async move {
-            Ok(ZoneMask {
-                live: vec![true; n],
+    ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
+        if !FieldMaskOps::pure_field_path(input).is_some_and(|fp| fp.parts().len() <= 1) {
+            return Box::pin(async { Ok(None) });
+        }
+        let Some(col_id) = FieldMaskOps::top_field_id(input) else {
+            return Box::pin(async { Ok(None) });
+        };
+        let nzones = self.bounds.len();
+        let zones: Vec<Option<ZoneStats>> = (0..nzones)
+            .map(|z| {
+                self.per_zone
+                    .get(z)?
+                    .iter()
+                    .find_map(|(fid, st)| (*fid == col_id).then(|| st.clone()))
             })
-        })
-    }
-
-    fn eval_aggregate(
-        &self,
-        _agg: &AggSpec,
-        live_zones: &ZoneMask,
-        _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Vec<Summary>>> {
-        let n = live_zones.live.len();
-        Box::pin(async move { Ok(vec![Summary::Fallback; n]) })
+            .collect();
+        let res = ZoneStats::bind_stat_array(&zones, &self.bounds, input.dtype(), agg, stat_dtype);
+        Box::pin(async move { res })
     }
 }
 
@@ -333,12 +344,10 @@ fn drive_scan_with_mem_io(scan: &Scan, nworkers: usize) -> VortexResult<(Vec<Arr
     let mut workers: Vec<_> = (0..nworkers).map(|_| scan.worker()).collect();
     let mut batches = Vec::new();
     let mut reads_buf: Vec<PhysicalRead> = Vec::new();
-    let mut now_ns = 1_000_u64;
     for _ in 0..512 {
         let mut all_done = true;
         for w in &mut workers {
-            now_ns += 100;
-            match w.step(now_ns)? {
+            match w.step()? {
                 Progress::Batch(arr) => {
                     all_done = false;
                     if !arr.is_empty() {
@@ -379,8 +388,8 @@ fn drive_scan_with_mem_io(scan: &Scan, nworkers: usize) -> VortexResult<(Vec<Arr
 }
 
 // ============================================================================
-// Test 1: Hive Partition `ConstantLeaf` + `ConstantZoneSource`
-//         (`FalsifyExpr` 0-I/O prune + `SatisfyExpr` filter elision + 0-I/O `COUNT(*)`)
+// Test 1: Hive Partition `ConstantLeaf` + `ConstantEvidenceSource`
+//         (`falsify` 0-I/O prune + `satisfy` filter elision + 0-I/O `COUNT(*)`)
 // ============================================================================
 
 #[test]
@@ -432,39 +441,33 @@ fn hive_partition_constant_zone_prunes_dead_partition_and_satisfies_filter_zero_
     );
     let struct_dt = ft_a.dtype().clone();
 
-    let part_a = ConstantZoneSource::wrap(
+    let part_a = ConstantEvidenceSource::wrap(
         plan_struct(ft_a, 4),
         [(
             FieldId(0),
             Scalar::utf8("2025-01-01", Nullability::Nullable),
         )],
     );
-    let part_b = ConstantZoneSource::wrap(
+    let part_b = ConstantEvidenceSource::wrap(
         plan_struct(ft_b, 4),
         [(
             FieldId(0),
             Scalar::utf8("2025-01-02", Nullability::Nullable),
         )],
     );
-    let root = plan_concat(vec![part_a, part_b], struct_dt, RowSpace::Dense);
+    let root_plan = plan_concat(vec![part_a, part_b], struct_dt.clone());
 
     // Query literal is NonNullable while partition scalar is Nullable — tests nullability-normalized stats!
-    let pred = PredicateExpr::Compare {
-        op: CompareOp::Eq,
-        mode: CompareMode::TotalOrder,
-        col: FieldId(0),
-        lit: Scalar::from("2025-01-01"),
-    };
+    let pred = eq(col("dt"), lit("2025-01-01")).bind(&struct_dt)?;
 
     // Subtest A: `SELECT payload FROM t WHERE dt = '2025-01-01'`
     let bp_proj = Arc::new(Blueprint::compile(
-        Some(&pred),
+        &struct_dt,
+        Some(pred.clone()),
         ColMask::from_indices(vec![FieldId(1)]),
-        Vec::new(),
-        RowSpace::Dense,
-    ));
+    )?);
     let scan_proj = Scan::open_with_scheduler(
-        Arc::clone(&root),
+        Arc::clone(&root_plan),
         bp_proj,
         Arc::clone(&scheduler),
         OrderMode::RowOrdered,
@@ -484,52 +487,48 @@ fn hive_partition_constant_zone_prunes_dead_partition_and_satisfies_filter_zero_
     assert_eq!(
         dt_decodes_a.load(Ordering::Relaxed) + dt_decodes_b.load(Ordering::Relaxed),
         0,
-        "SatisfyExpr must elide `dt = '2025-01-01'` completely (0 ConstantLeaf::decode calls!)"
+        "Satisfy proof must elide `dt = '2025-01-01'` completely (0 ConstantLeaf::decode calls!)"
     );
 
     let mut ctx = make_exec_ctx();
     let mut got_vals = Vec::new();
     for b in batches {
         let st = b.execute::<StructArray>(&mut ctx)?;
-        let col = st
+        let col_arr = st
             .unmasked_field(0)
             .clone()
             .execute::<PrimitiveArray>(&mut ctx)?;
-        got_vals.extend_from_slice(col.as_slice::<i64>());
+        got_vals.extend_from_slice(col_arr.as_slice::<i64>());
     }
     assert_eq!(got_vals, vec![10, 20, 30, 40]);
 
     // Subtest B: `SELECT COUNT(*) FROM t WHERE dt = '2025-01-01'` -> 0 payload I/O on BOTH partitions!
     payload_reads_a.store(0, Ordering::Relaxed);
     payload_reads_b.store(0, Ordering::Relaxed);
-    let bp_cnt = Arc::new(Blueprint::compile(
-        Some(&pred),
-        ColMask::from_indices(Vec::new()),
-        vec![AggKind::CountStar],
-        RowSpace::Dense,
+    let bp_cnt = Arc::new(Blueprint::compile_aggregates(
+        Some(pred),
+        vec![AggRequest::row_count()],
     ));
-    let scan_cnt = Scan::open_with_scheduler(root, bp_cnt, scheduler, OrderMode::Unordered);
+    let scan_cnt = Scan::open_with_scheduler(root_plan, bp_cnt, scheduler, OrderMode::Unordered);
     let mut w = scan_cnt.worker();
-    let mut now_ns = 1_000_u64;
     for _ in 0..64 {
-        now_ns += 50;
-        if matches!(w.step(now_ns)?, Progress::Done) {
+        if matches!(w.step()?, Progress::Done) {
             break;
         }
     }
     assert_eq!(
         payload_reads_a.load(Ordering::Relaxed) + payload_reads_b.load(Ordering::Relaxed),
         0,
-        "SatisfyExpr + ConstantZoneSource COUNT(*) must execute in ZERO payload I/O"
+        "Satisfy proof + ConstantEvidenceSource COUNT(*) must execute in ZERO payload I/O"
     );
-    let final_aggs = w.agg_state().clone().finish();
+    let final_aggs = w.finish_aggregates()?;
     assert_eq!(final_aggs, vec![Scalar::from(4_u64)]);
     Ok(())
 }
 
 // ============================================================================
 // Test 2: Schema Evolution (`RemapFieldTable` + `CastLeaf` + `ConstantLeaf` + `RowIdLeaf`)
-//         across `Plan::Zoned`, `Plan::Deleted`, `Plan::Dict`, and 4-worker `Plan::Concat`
+//         across `Plan::Indexed`, `Plan::Deleted`, `Plan::Dict`, and 4-worker `Plan::Concat`
 // ============================================================================
 
 #[test]
@@ -644,8 +643,8 @@ fn schema_evolution_remap_cast_defaults_and_exact_row_id_across_zoned_deleted_co
             )],
         ],
     });
-    // Nesting order 1: `Zoned(Deleted(Struct))` — deletes local rows `{0, 7}` -> surviving File 1 rows `{1, 2, 6, 8}`.
-    let f1_plan = plan_zoned(
+    // Nesting order 1: `Indexed(Deleted(Struct))` — deletes local rows `{0, 7}` -> surviving File 1 rows `{1, 2, 6, 8}`.
+    let f1_plan = plan_indexed(
         plan_deleted(
             f1_struct,
             Arc::new(StaticDeleteMask(RowSet::from_indices(vec![0, 7]))),
@@ -726,9 +725,9 @@ fn schema_evolution_remap_cast_defaults_and_exact_row_id_across_zoned_deleted_co
             )],
         ],
     });
-    // Nesting order 2: `Deleted(Zoned(Struct))` — deletes local rows `{1, 4}` -> surviving File 2 rows `{3, 5}`.
+    // Nesting order 2: `Deleted(Indexed(Struct))` — deletes local rows `{1, 4}` -> surviving File 2 rows `{3, 5}`.
     let f2_plan = plan_deleted(
-        plan_zoned(f2_struct, f2_zones),
+        plan_indexed(f2_struct, f2_zones),
         Arc::new(StaticDeleteMask(RowSet::from_indices(vec![1, 4]))),
     );
 
@@ -753,24 +752,17 @@ fn schema_evolution_remap_cast_defaults_and_exact_row_id_across_zoned_deleted_co
     )?
     .into_plan();
 
-    let root = plan_concat(
-        vec![f1_plan, f2_plan, f3_plan],
-        table_dtype,
-        RowSpace::Dense,
-    );
+    let root_plan = plan_concat(vec![f1_plan, f2_plan, f3_plan], table_dtype.clone());
 
     // Filter: `user_id >= 100 AND nickname IS NULL`
-    let pred = PredicateExpr::And(vec![
-        PredicateExpr::Compare {
-            op: CompareOp::Gte,
-            mode: CompareMode::TotalOrder,
-            col: FieldId(1),
-            lit: Scalar::from(100_i64),
-        },
-        PredicateExpr::IsNull(FieldId(4)),
-    ]);
+    let pred = and(
+        gt_eq(col("user_id"), lit(100_i64)),
+        is_null(col("nickname")),
+    )
+    .bind(&table_dtype)?;
     let bp = Arc::new(Blueprint::compile(
-        Some(&pred),
+        &table_dtype,
+        Some(pred),
         ColMask::from_indices(vec![
             FieldId(0),
             FieldId(1),
@@ -778,11 +770,9 @@ fn schema_evolution_remap_cast_defaults_and_exact_row_id_across_zoned_deleted_co
             FieldId(3),
             FieldId(4),
         ]),
-        Vec::new(),
-        RowSpace::Dense,
-    ));
+    )?);
 
-    let scan = Scan::open_with_scheduler(root, bp, scheduler, OrderMode::RowOrdered);
+    let scan = Scan::open_with_scheduler(root_plan, bp, scheduler, OrderMode::RowOrdered);
     let (batches, pruned) = drive_scan_with_mem_io(&scan, 4)?;
     assert_eq!(
         pruned, 2,
@@ -883,11 +873,32 @@ fn schema_evolution_remap_cast_defaults_and_exact_row_id_across_zoned_deleted_co
         matches!(wrapped_dict.as_ref(), Plan::Dict { .. }),
         "CastLeaf::wrap_plan must preserve Plan::Dict by casting its dictionary values"
     );
+
+    // Verify `CastLeaf::wrap_plan` passes through unchanged `Plan::Struct` zero-cost!
+    let nested_dt = DType::Struct(
+        StructFields::new(
+            ["x"].into_iter().collect(),
+            vec![DType::Primitive(PType::I32, Nullability::NonNullable)],
+        ),
+        Nullability::NonNullable,
+    );
+    let nested_struct = plan_struct(
+        VecFieldTable::new(
+            &["x"],
+            vec![plan_leaf(MemArrayLeaf::inline(
+                PrimitiveArray::from_iter([1_i32, 2]).into_array(),
+            ))],
+            vec![DType::Primitive(PType::I32, Nullability::NonNullable)],
+        ),
+        2,
+    );
+    let passed_struct = CastLeaf::wrap_plan(&nested_struct, nested_dt)?;
+    assert!(Arc::ptr_eq(&nested_struct, &passed_struct));
     Ok(())
 }
 
 // ============================================================================
-// Test 3: `PredicateExpr::ColCmp` Cross-Column Zone Pruning (`FalsifyExpr` + `SatisfyExpr`)
+// Test 3: `BoundExpression` Cross-Column Zone Pruning (`vortex_expr::stats::{falsify, satisfy}`)
 //         & Late-Materialization Skipping Payload I/O + SQL 3VL `NULL` Handling
 // ============================================================================
 
@@ -906,25 +917,13 @@ fn col_cmp_cross_column_zone_pruning_and_late_materialization_skips_payload_io()
     let obj_m2 = register_obj(&scheduler, "m2");
     let obj_m3 = register_obj(&scheduler, "m3");
 
-    // Query: `SELECT payload FROM lineitem WHERE l_receiptdate > l_commitdate`
-    let pred = PredicateExpr::ColCmp {
-        lhs: FieldId(0),
-        op: CompareOp::Gt,
-        rhs: FieldId(1),
-        mode: CompareMode::TotalOrder,
-    };
-    assert_eq!(
-        DictPushdownCompiler::check(&pred),
-        DictPushdownEligibility::Ineligible(IneligibleReason::MultiColumn)
-    );
-
     let col_types = vec![
         DType::Primitive(PType::I32, Nullability::Nullable),
         DType::Primitive(PType::I32, Nullability::NonNullable),
         DType::Primitive(PType::I64, Nullability::NonNullable),
     ];
 
-    // Morsel 0: receipt in [10, 20], commit in [20, 30] -> `FalsifyExpr::ColCmp` prunes in ZERO I/O!
+    // Morsel 0: receipt in [10, 20], commit in [20, 30] -> cross-column `falsify` prunes in ZERO I/O!
     let (m0_rec, m0_rec_reads) = MemArrayLeaf::io_backed(
         PrimitiveArray::from_option_iter([Some(10_i32), Some(20), Some(15), Some(18)]).into_array(),
         obj_m0,
@@ -946,7 +945,15 @@ fn col_cmp_cross_column_zone_pruning_and_late_materialization_skips_payload_io()
         col_types.clone(),
     );
     let schema_dt = m0_ft.dtype().clone();
-    let m0 = plan_zoned(
+
+    // Query: `SELECT payload FROM lineitem WHERE receipt > commit`
+    let pred = gt(col("receipt"), col("commit")).bind(&schema_dt)?;
+    assert_eq!(
+        DictPushdownCompiler::check(&pred),
+        DictPushdownEligibility::Ineligible(IneligibleReason::MultiColumn)
+    );
+
+    let m0 = plan_indexed(
         plan_struct(m0_ft, 4),
         Arc::new(MultiZoneStatsSource {
             bounds: ZoneBounds::Fixed {
@@ -995,7 +1002,7 @@ fn col_cmp_cross_column_zone_pruning_and_late_materialization_skips_payload_io()
         obj_m1,
         128..192,
     );
-    let m1 = plan_zoned(
+    let m1 = plan_indexed(
         plan_struct(
             VecFieldTable::new(
                 &["receipt", "commit", "payload"],
@@ -1060,7 +1067,7 @@ fn col_cmp_cross_column_zone_pruning_and_late_materialization_skips_payload_io()
     );
 
     // Morsel 3: receipt in [100, 120], commit in [50, 80] (`null_count == 0`, `is_exact == true`)
-    // -> `SatisfyExpr::ColCmp` proves `receipt > commit` for ALL rows -> ZERO filter-column reads!
+    // -> `satisfy` proof proves `receipt > commit` for ALL rows -> ZERO filter-column reads!
     let (m3_rec, m3_rec_reads) = MemArrayLeaf::io_backed(
         PrimitiveArray::from_option_iter([Some(100_i32), Some(120)]).into_array(),
         obj_m3,
@@ -1076,7 +1083,7 @@ fn col_cmp_cross_column_zone_pruning_and_late_materialization_skips_payload_io()
         obj_m3,
         128..192,
     );
-    let m3 = plan_zoned(
+    let m3 = plan_indexed(
         plan_struct(
             VecFieldTable::new(
                 &["receipt", "commit", "payload"],
@@ -1115,17 +1122,16 @@ fn col_cmp_cross_column_zone_pruning_and_late_materialization_skips_payload_io()
         }),
     );
 
-    let root = plan_concat(vec![m0, m1, m2, m3], schema_dt, RowSpace::Dense);
+    let root_plan = plan_concat(vec![m0, m1, m2, m3], schema_dt.clone());
     let bp = Arc::new(Blueprint::compile(
-        Some(&pred),
+        &schema_dt,
+        Some(pred),
         ColMask::from_indices(vec![FieldId(2)]),
-        Vec::new(),
-        RowSpace::Dense,
-    ));
-    let scan = Scan::open_with_scheduler(root, bp, scheduler, OrderMode::RowOrdered);
+    )?);
+    let scan = Scan::open_with_scheduler(root_plan, bp, scheduler, OrderMode::RowOrdered);
     let (batches, pruned) = drive_scan_with_mem_io(&scan, 2)?;
 
-    assert_eq!(pruned, 1, "Morsel 0 must be pruned by FalsifyExpr::ColCmp");
+    assert_eq!(pruned, 1, "Morsel 0 must be pruned by falsify proof");
     assert_eq!(
         m0_rec_reads.load(Ordering::Relaxed)
             + m0_com_reads.load(Ordering::Relaxed)
@@ -1146,7 +1152,7 @@ fn col_cmp_cross_column_zone_pruning_and_late_materialization_skips_payload_io()
     assert_eq!(
         m3_rec_reads.load(Ordering::Relaxed) + m3_com_reads.load(Ordering::Relaxed),
         0,
-        "Morsel 3 SatisfyExpr::ColCmp must skip filter-column I/O completely"
+        "Morsel 3 satisfy proof must skip filter-column I/O completely"
     );
     assert_eq!(m3_pay_reads.load(Ordering::Relaxed), 1);
 
@@ -1172,23 +1178,31 @@ fn col_cmp_cross_column_zone_pruning_and_late_materialization_skips_payload_io()
 #[test]
 fn starts_with_ends_with_dict_pushdown_utf8_bounds_and_custom_predicate_late_mat()
 -> VortexResult<()> {
-    // 1. UTF-8 prefix-range `FalsifyExpr` & `SatisfyExpr` edge cases (including `\u{10FFFF}`!)
-    let sw_promo = PredicateExpr::StartsWith {
-        col: FieldId(0),
-        prefix: Arc::from("PROMO"),
-    };
-    let ew_brass = PredicateExpr::EndsWith {
-        col: FieldId(0),
-        suffix: Arc::from("BRASS"),
-    };
-    let composed_dict = PredicateExpr::And(vec![sw_promo.clone(), ew_brass]);
-    assert_eq!(
-        DictPushdownCompiler::check(&composed_dict),
-        DictPushdownEligibility::Eligible(FieldId(0))
-    );
+    // 1. UTF-8 prefix-range `falsify` & `satisfy` edge cases (including `\u{10FFFF}`!)
+    let utf8_dt = DType::Utf8(Nullability::Nullable);
+    let sw_promo_root = like(root(), lit("PROMO%")).bind(&utf8_dt)?;
+    let f_promo = EvidenceEvaluator::compile_falsify(&sw_promo_root).expect("falsify");
+    let s_promo = EvidenceEvaluator::compile_satisfy(&sw_promo_root).expect("satisfy");
 
-    let f_promo = FalsifyExpr::compile(&sw_promo);
-    let s_promo = SatisfyExpr::compile(&sw_promo);
+    let eval_single_utf8_proof = |proof: &BoundExpression, st: ZoneStats| -> bool {
+        let src = MultiZoneStatsSource {
+            bounds: ZoneBounds::Fixed {
+                zone_len: 10,
+                row_count: 10,
+            },
+            per_zone: vec![vec![(FieldId(0), st)]],
+        };
+        let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
+        let scope = sched.scope();
+        let mut sess = sched.session(&scope);
+        let mut io_cx = IoCx::new(&sched, &mut sess, Some(&scope));
+        let mut ctx = make_exec_ctx();
+        EvidenceEvaluator::eval_proof_now(proof, &src, &src.bounds, &mut io_cx, &mut ctx)
+            .expect("ready")
+            .expect("ok")
+            .value(0)
+    };
+
     let mk_utf8_zone = |lo: &str, hi: &str, nulls: u64, exact: bool| ZoneStats {
         min: Some(Scalar::from(lo)),
         max: Some(Scalar::from(hi)),
@@ -1202,27 +1216,35 @@ fn starts_with_ends_with_dict_pushdown_utf8_bounds_and_custom_predicate_late_mat
     let z_overlap = mk_utf8_zone("PROMO_A", "ZULU", 0, true);
     let z_sat = mk_utf8_zone("PROMO_A", "PROMO_Z", 0, true);
     let z_sat_null = mk_utf8_zone("PROMO_A", "PROMO_Z", 1, true);
-    let z_sat_inexact = mk_utf8_zone("PROMO_A", "PROMO_Z", 0, false);
-    assert!(f_promo.eval(&|_| Some(&z_lo)));
-    assert!(f_promo.eval(&|_| Some(&z_hi)));
-    assert!(!f_promo.eval(&|_| Some(&z_prefix_span)));
-    assert!(!f_promo.eval(&|_| Some(&z_overlap)));
-    assert!(s_promo.eval(&|_| Some(&z_sat)));
-    assert!(!s_promo.eval(&|_| Some(&z_sat_null)));
-    assert!(!s_promo.eval(&|_| Some(&z_sat_inexact)));
+    let z_sat_upper_spill = mk_utf8_zone("PROMO_A", "PROMP", 0, false);
+    assert!(eval_single_utf8_proof(&f_promo, z_lo));
+    assert!(eval_single_utf8_proof(&f_promo, z_hi));
+    assert!(!eval_single_utf8_proof(&f_promo, z_prefix_span));
+    assert!(!eval_single_utf8_proof(&f_promo, z_overlap));
+    assert!(eval_single_utf8_proof(&s_promo, z_sat));
+    assert!(!eval_single_utf8_proof(&s_promo, z_sat_null));
+    assert!(!eval_single_utf8_proof(&s_promo, z_sat_upper_spill));
+
+    let exact_promo = like(root(), lit("PROMO")).bind(&utf8_dt)?;
+    let s_exact_promo = EvidenceEvaluator::compile_satisfy(&exact_promo).expect("exact satisfy");
+    assert!(eval_single_utf8_proof(
+        &s_exact_promo,
+        mk_utf8_zone("PROMO", "PROMO", 0, true)
+    ));
+    assert!(!eval_single_utf8_proof(
+        &s_exact_promo,
+        mk_utf8_zone("PROMO", "PROMO", 0, false)
+    ));
 
     // Max Unicode scalar `\u{10FFFF}` prefix boundary (no `next_prefix` UTF-8 overflow hazard!)
-    let sw_max_u = PredicateExpr::StartsWith {
-        col: FieldId(0),
-        prefix: Arc::from("\u{10FFFF}"),
-    };
-    let f_max_u = FalsifyExpr::compile(&sw_max_u);
+    let sw_max_u = like(root(), lit("\u{10FFFF}%")).bind(&utf8_dt)?;
+    let f_max_u = EvidenceEvaluator::compile_falsify(&sw_max_u).expect("max_u falsify");
     let z_ascii = mk_utf8_zone("A", "Z", 0, true);
     let z_max_u = mk_utf8_zone("\u{10FFFF}", "\u{10FFFF}z", 0, true);
-    assert!(f_max_u.eval(&|_| Some(&z_ascii)));
-    assert!(!f_max_u.eval(&|_| Some(&z_max_u)));
+    assert!(eval_single_utf8_proof(&f_max_u, z_ascii));
+    assert!(!eval_single_utf8_proof(&f_max_u, z_max_u));
 
-    // 2. E2E `Plan::Dict` pushdown + `CustomPredicate` (`price * (1 - discount) > 1000`) late-materialization!
+    // 2. E2E `Plan::Dict` pushdown + multi-column `price * (1 - discount) > 1000` late-materialization!
     let scheduler = Arc::new(IoScheduler::new(
         IoLimits {
             in_flight_bytes: 16 << 20,
@@ -1286,10 +1308,26 @@ fn starts_with_ends_with_dict_pushdown_utf8_bounds_and_custom_predicate_late_mat
     );
     let schema_dt = m_a_ft.dtype().clone();
 
+    let composed_dict = and(
+        like(col("p_type"), lit("PROMO%")),
+        like(col("p_type"), lit("%BRASS")),
+    )
+    .bind(&schema_dt)?;
+    // `Blueprint::compile` splits top-level `AND`, so also verify a single-conjunct `OR` / `LIKE` on `p_type`:
+    let promo_and_brass_single = and(
+        like(col("p_type"), lit("PROMO%")),
+        like(col("p_type"), lit("%BRASS")),
+    )
+    .bind(&schema_dt)?;
+    assert_eq!(
+        DictPushdownCompiler::check(&promo_and_brass_single),
+        DictPushdownEligibility::Eligible(FieldId(0))
+    );
+
     // Morsel B (`dict-hit`):
     //   row 0: "PROMO_POLISHED_BRASS", net = 1200 * 0.9 = 1080 > 1000 -> MATCH (payload 21)
     //   row 1: NULL code,              net = 5000 * 0.9 = 4500        -> filtered by Dict NULL -> false!
-    //   row 2: "PROMO_BRUSHED_BRASS",  net = 1000 * 0.5 = 500 <= 1000 -> filtered by CustomPredicate!
+    //   row 2: "PROMO_BRUSHED_BRASS",  net = 1000 * 0.5 = 500 <= 1000 -> filtered by net > 1000!
     //   row 3: "STANDARD_STEEL",       net = 9000 * 0.9 = 8100        -> filtered by Dict!
     //   row 4: "PROMO_BURNISHED_BRASS",net = 1500 * 0.8 = 1200 > 1000 -> MATCH (payload 25)
     let (m_b_vals, _) = MemArrayLeaf::io_backed(
@@ -1338,37 +1376,32 @@ fn starts_with_ends_with_dict_pushdown_utf8_bounds_and_custom_predicate_late_mat
         col_types,
     );
 
-    let net_gt_1000 =
-        PredicateExpr::custom_predicate([FieldId(1), FieldId(2)], |cols, len, ctx| {
-            let price = cols[0].clone().execute::<PrimitiveArray>(ctx)?;
-            let disc = cols[1].clone().execute::<PrimitiveArray>(ctx)?;
-            let p_s = price.as_slice::<f64>();
-            let d_s = disc.as_slice::<f64>();
-            let mut bits = BitBufferMut::with_capacity(len);
-            for i in 0..len {
-                bits.append(p_s[i] * (1.0 - d_s[i]) > 1000.0);
-            }
-            Ok(Mask::from_buffer(bits.freeze()))
-        });
+    let net_gt_1000 = gt(
+        numeric(
+            NumericOperator::Mul,
+            col("price"),
+            numeric(NumericOperator::Sub, lit(1.0_f64), col("discount")),
+        ),
+        lit(1000.0_f64),
+    )
+    .bind(&schema_dt)?;
     assert_eq!(
         DictPushdownCompiler::check(&net_gt_1000),
-        DictPushdownEligibility::Ineligible(IneligibleReason::Fallible)
+        DictPushdownEligibility::Ineligible(IneligibleReason::MultiColumn)
     );
 
-    let full_pred = PredicateExpr::And(vec![composed_dict, net_gt_1000]);
+    let full_pred = scandal::plan::bound::and(composed_dict, net_gt_1000);
     let bp = Arc::new(Blueprint::compile(
-        Some(&full_pred),
+        &schema_dt,
+        Some(full_pred),
         ColMask::from_indices(vec![FieldId(3)]),
-        Vec::new(),
-        RowSpace::Dense,
-    ));
+    )?);
 
-    let root = plan_concat(
+    let root_plan = plan_concat(
         vec![plan_struct(m_a_ft, 4), plan_struct(m_b_ft, 5)],
         schema_dt,
-        RowSpace::Dense,
     );
-    let scan = Scan::open_with_scheduler(root, bp, scheduler, OrderMode::RowOrdered);
+    let scan = Scan::open_with_scheduler(root_plan, bp, scheduler, OrderMode::RowOrdered);
     let (batches, _) = drive_scan_with_mem_io(&scan, 2)?;
 
     assert_eq!(m_a_vals_reads.load(Ordering::Relaxed), 1);
@@ -1377,7 +1410,7 @@ fn starts_with_ends_with_dict_pushdown_utf8_bounds_and_custom_predicate_late_mat
             + m_a_price_reads.load(Ordering::Relaxed)
             + m_a_pay_reads.load(Ordering::Relaxed),
         0,
-        "Morsel A all-false Dict values must skip codes, CustomPredicate cols, and payload I/O!"
+        "Morsel A all-false Dict values must skip codes, price/discount cols, and payload I/O!"
     );
     assert!(m_b_codes_reads.load(Ordering::Relaxed) >= 1);
     assert!(m_b_pay_reads.load(Ordering::Relaxed) >= 1);
@@ -1386,35 +1419,22 @@ fn starts_with_ends_with_dict_pushdown_utf8_bounds_and_custom_predicate_late_mat
     let mut payloads = Vec::new();
     for b in batches {
         let st = b.execute::<StructArray>(&mut ctx)?;
-        let col = st
+        let col_arr = st
             .unmasked_field(0)
             .clone()
             .execute::<PrimitiveArray>(&mut ctx)?;
-        payloads.extend_from_slice(col.as_slice::<i64>());
+        payloads.extend_from_slice(col_arr.as_slice::<i64>());
     }
     assert_eq!(payloads, vec![21, 25]);
 
-    // Verify CustomPredicate nested inside Boolean NOT (`NOT (v > 10)`) via `Worker::eval_predicate`!
-    let not_custom = PredicateExpr::Not(Box::new(PredicateExpr::custom_predicate(
-        [FieldId(0)],
-        |cols, len, ctx| {
-            let p = cols[0].clone().execute::<PrimitiveArray>(ctx)?;
-            let mut bits = BitBufferMut::with_capacity(len);
-            for &v in p.as_slice::<i32>() {
-                bits.append(v > 10);
-            }
-            Ok(Mask::from_buffer(bits.freeze()))
-        },
-    )));
-    let mask = scandal::scan::Worker::eval_predicate(
-        &not_custom,
-        &[(
-            FieldId(0),
-            PrimitiveArray::from_iter([5_i32, 15, 10]).into_array(),
-        )],
-        3,
-        &mut ctx,
-    )?;
+    // Verify Boolean NOT (`NOT (v > 10)`) via `BoundExpression`!
+    let i32_dt = DType::Primitive(PType::I32, Nullability::NonNullable);
+    let not_gt_10 = not(gt(root(), lit(10_i32))).bind(&i32_dt)?;
+    let mask = PrimitiveArray::from_iter([5_i32, 15, 10])
+        .into_array()
+        .apply_bound(&not_gt_10)?
+        .execute::<BoolArray>(&mut ctx)?
+        .to_mask_fill_null_false(&mut ctx)?;
     assert_eq!(mask.true_count(), 2);
     assert!(mask.value(0) && !mask.value(1) && mask.value(2));
     Ok(())

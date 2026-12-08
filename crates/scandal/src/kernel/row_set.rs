@@ -18,20 +18,18 @@ use vortex_mask::{AllOr, Mask};
 /// - `Bitmap`: dense bitmask over `[base..base + mask.len())`.
 /// - `Roaring`: 64K-block hybrid treemap (e.g., zero-copy Iceberg v3 Puffin DVs).
 /// - `Indices`: sorted, strictly increasing `u64` point ordinals.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub enum RowSet {
+    #[default]
     Empty,
     Range(Range<u64>),
     Runs(Arc<[Range<u64>]>),
-    Bitmap { base: u64, mask: Mask },
+    Bitmap {
+        base: u64,
+        mask: Mask,
+    },
     Roaring(Arc<RoaringTreemap>),
     Indices(Arc<[u64]>),
-}
-
-impl Default for RowSet {
-    fn default() -> Self {
-        Self::Empty
-    }
 }
 
 impl PartialEq for RowSet {
@@ -44,6 +42,17 @@ impl PartialEq for RowSet {
             (Self::Range(a), Self::Range(b)) => a == b,
             (Self::Runs(a), Self::Runs(b)) => a == b,
             (Self::Indices(a), Self::Indices(b)) => a == b,
+            (Self::Roaring(a), Self::Roaring(b)) => Arc::ptr_eq(a, b) || a == b,
+            (
+                Self::Bitmap {
+                    base: b1,
+                    mask: m1,
+                },
+                Self::Bitmap {
+                    base: b2,
+                    mask: m2,
+                },
+            ) => Self::bitmap_eq(*b1, m1, *b2, m2),
             _ => self.to_runs_vec() == other.to_runs_vec(),
         }
     }
@@ -61,6 +70,52 @@ impl RowSet {
     #[must_use]
     pub const fn empty() -> Self {
         Self::Empty
+    }
+
+    fn bitmap_eq(b1: u64, m1: &Mask, b2: u64, m2: &Mask) -> bool {
+        let k = m1.true_count();
+        if k == 0 {
+            return true;
+        }
+        if b1 == b2 {
+            if let (Mask::Values(v1), Mask::Values(v2)) = (m1, m2)
+                && Arc::ptr_eq(v1, v2)
+            {
+                return true;
+            }
+            if m1.len() == m2.len() {
+                return m1 == m2;
+            }
+        }
+        if let (Mask::Values(v1), Mask::Values(v2)) = (m1, m2) {
+            let (lo_base, lo_buf, hi_base, hi_buf) = if b1 <= b2 {
+                (b1, v1.bit_buffer(), b2, v2.bit_buffer())
+            } else {
+                (b2, v2.bit_buffer(), b1, v1.bit_buffer())
+            };
+            let Ok(shift) = usize::try_from(hi_base - lo_base) else {
+                return false;
+            };
+            if shift >= lo_buf.len() {
+                return false;
+            }
+            let lo_tail = lo_buf.slice(shift..lo_buf.len());
+            if lo_tail.true_count() != k {
+                return false;
+            }
+            let common = lo_tail.len().min(hi_buf.len());
+            return lo_tail.slice(0..common) == hi_buf.slice(0..common);
+        }
+        Self::Bitmap {
+            base: b1,
+            mask: m1.clone(),
+        }
+        .to_runs_vec()
+            == Self::Bitmap {
+                base: b2,
+                mask: m2.clone(),
+            }
+            .to_runs_vec()
     }
 
     /// Constructs a contiguous `RowSet` over `range`, normalizing empty ranges to `Empty`.
@@ -588,7 +643,7 @@ impl RowSet {
                 AllOr::All => {
                     let len = u64::try_from(mask.len()).unwrap_or(0);
                     if len > 0 {
-                        vec![*base..*base + len]
+                        std::iter::once(*base..*base + len).collect()
                     } else {
                         Vec::new()
                     }
@@ -1483,5 +1538,58 @@ mod tests {
                 assert_eq!(m.value(i), i % 2 == 0 || i == 8_191);
             }
         }
+    }
+
+    #[test]
+    fn bitmap_and_roaring_partial_eq_handles_ptr_eq_shifted_base_and_trailing_zeros() {
+        // 1. Same `Arc<MaskValues>` (`ptr_eq`) and distinct `Arc` with identical bits.
+        let mut bits_a = vec![false; 256];
+        bits_a[100] = true;
+        bits_a[105] = true;
+        bits_a[199] = true;
+        let rs_a = RowSet::from_mask(1_000, Mask::from_iter(bits_a.clone()));
+        let rs_a_clone = rs_a.clone();
+        let rs_a_fresh = RowSet::from_mask(1_000, Mask::from_iter(bits_a.clone()));
+        assert!(matches!(rs_a, RowSet::Bitmap { .. }));
+        assert_eq!(rs_a, rs_a_clone);
+        assert_eq!(rs_a, rs_a_fresh);
+
+        // 2. Different `base` (`1_100` vs `1_000`) and different trailing zero words (`400` vs `256`)
+        //    representing the exact same logical ordinals `{1100, 1105, 1199}`.
+        let mut bits_shifted_padded = vec![false; 400];
+        bits_shifted_padded[0] = true;
+        bits_shifted_padded[5] = true;
+        bits_shifted_padded[99] = true;
+        let rs_shifted_padded = RowSet::from_mask(1_100, Mask::from_iter(bits_shifted_padded));
+        assert!(matches!(rs_shifted_padded, RowSet::Bitmap { .. }));
+        assert_eq!(rs_a, rs_shifted_padded);
+        assert_eq!(rs_shifted_padded, rs_a);
+
+        // 3. Same `base`, different trailing zero words (`256` vs `384`).
+        let mut bits_same_base_padded = bits_a;
+        bits_same_base_padded.resize(384, false);
+        let rs_same_base_padded = RowSet::from_mask(1_000, Mask::from_iter(bits_same_base_padded));
+        assert_eq!(rs_a, rs_same_base_padded);
+        assert_eq!(rs_same_base_padded, rs_a);
+
+        // 4. Negative cases: same popcount (`3`), different bit positions or shifted base mismatch.
+        let mut bits_diff = vec![false; 256];
+        bits_diff[99] = true;
+        bits_diff[105] = true;
+        bits_diff[199] = true;
+        let rs_diff = RowSet::from_mask(1_000, Mask::from_iter(bits_diff));
+        assert_ne!(rs_a, rs_diff);
+        let rs_wrong_base = RowSet::from_mask(1_101, Mask::from_iter([true, false, false, false, false, true, false, true]));
+        assert_ne!(rs_a, rs_wrong_base);
+
+        // 5. Roaring `ptr_eq` and value equality.
+        let mut rb1 = RoaringTreemap::new();
+        rb1.insert(10);
+        rb1.insert(100_000);
+        let r1 = RowSet::from_roaring(rb1.clone());
+        let r2 = r1.clone();
+        let r3 = RowSet::from_roaring(rb1);
+        assert_eq!(r1, r2);
+        assert_eq!(r1, r3);
     }
 }

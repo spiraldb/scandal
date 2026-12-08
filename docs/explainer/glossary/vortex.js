@@ -12,8 +12,8 @@ SCANDAL_GLOSSARY.define("vortex", {
   "fsst": { def: "Fast static symbol table: a string encoding that replaces frequent substrings of up to eight bytes with one-byte codes and decodes each string independently.", where: "vortex.html#extensible", code: "" },
   "layout": { def: "How a Vortex file arranges a column's arrays into byte ranges: struct, chunked, flat, dictionary, zoned and others. Layouts nest; the scan engine lowers each into plan nodes.", where: "vortex.html#layouts", code: "LayoutRef" },
   "segment": { def: "A contiguous byte range in a Vortex file that holds one serialized array. It is the unit the scan engine fetches, coalesces and caches.", where: "vortex.html#layouts", code: "SegmentId" },
-  "zone-map": { def: "A table of statistics, such as minimum, maximum and null count, for each fixed run of rows in a Vortex column, stored beside the data and read before it.", where: "vortex.html#layouts", code: "" },
+  "zone-map": { def: "A table of statistics, such as minimum, maximum and null count, for each fixed run of rows in a Vortex column. It is its own segment, so it is read before, and without, the data.", where: "vortex.html#layouts", code: "" },
   "compressed-domain": { def: "Running an operation on encoded data rather than decoded values: comparing dictionary values instead of rows, searching run ends, or comparing integers inside ALP and frame-of-reference arrays.", where: "vortex.html#compute", code: "" },
-  "vector": { def: "A query engine's own in-memory column format: Arrow arrays in DataFusion, vectors in DuckDB and Velox. A host adapter converts Vortex arrays into it.", where: "vortex.html#handoff", code: "" },
+  "vector": { def: "A query engine's own in-memory column format: Arrow arrays in DataFusion, vectors in DuckDB and Velox. A host adapter converts Vortex arrays into it.", where: "interface.html#vectors", code: "" },
   "lowerer": { def: "Code that turns one Vortex layout into scan-engine plan nodes. Nine are registered by default; an unknown layout is an error, not a silent fallback.", where: "vortex.html#extensible", code: "VortexLayoutLowerer" }
 });

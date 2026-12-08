@@ -41,13 +41,16 @@ use parquet::arrow::arrow_reader::{ArrowPredicateFn, ArrowReaderOptions, RowFilt
 )]
 use parquet::arrow::async_reader::{ParquetObjectReader, ParquetRecordBatchStreamBuilder};
 use parquet::file::metadata::PageIndexPolicy;
-use scandal::compile::{Blueprint, CompareMode, CompareOp, PredicateExpr};
+use scandal::compile::Blueprint;
 use scandal::io::ReadBatchBuilder;
+use scandal::plan::{
+    CompareOperator, FloatOrder, ScalarCompareMode, and, col, compare_with_mode, gt_eq, like, lit,
+};
 use scandal::{
     ByteRead, CanonicalSlots, CoalesceConfig, ColMask, ConjunctEwmaTable, DynamicFilter, EvalCx,
     FieldId, FieldTable, Frontier, IoCx, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler,
     LeafNode, ObjectId, ObjectIdentity, ObjectSpec, OrderBuffer, OrderMode, Plan, Priority,
-    Progress, ReadBuffers, ReadResult, ReadTarget, RowLimit, RowSet, RowSpace, Scan, Scout, Worker,
+    Progress, ReadBuffers, ReadResult, ReadTarget, RowLimit, RowSet, Scan, Scout, Worker,
 };
 use scandal_bench::{
     ClientMetrics, DatasetGen, DatasetKind, HttpRangeObjectStore, HttpRangeProxyServer,
@@ -62,7 +65,6 @@ use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, Nullability, PType};
-use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, IntoArray};
 use vortex_arrow::{ArrowExportOptions, ArrowSessionExt, CompactBuffers, ExecuteArrowExt};
 use vortex_file::{OpenOptionsSessionExt, VortexFile};
@@ -143,12 +145,11 @@ impl FieldTable for WideStructTable {
         &self.dtype
     }
 
-    fn fields(&self, cols: &ColMask) -> VortexResult<Vec<(FieldId, Arc<Plan>)>> {
+    fn fields(&self, masks: &[scandal::plan::FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         let mut out = Vec::new();
-        for (idx, plan) in self.cols.iter().enumerate() {
-            let fid = FieldId(idx);
-            if cols.contains(fid) {
-                out.push((fid, Arc::clone(plan)));
+        for idx in scandal::plan::FieldMaskOps::resolve_struct_indices(&self.dtype, masks) {
+            if let Some(plan) = self.cols.get(idx) {
+                out.push((idx, Arc::clone(plan)));
             }
         }
         Ok(out)
@@ -248,12 +249,7 @@ async fn verify_and_bench_s3_coalescing() -> BenchResult {
                 cols: col_plans,
             }),
         });
-        let bp = Arc::new(Blueprint::compile(
-            None,
-            ColMask::all(),
-            Vec::new(),
-            RowSpace::Dense,
-        ));
+        let bp = Arc::new(Blueprint::project_all(&struct_dt, None));
         let scan = Arc::new(Scan::open_with_scheduler(
             plan,
             bp,
@@ -437,12 +433,7 @@ async fn verify_and_bench_row_ordered_limit_100() -> BenchResult {
             plan: child,
         });
     }
-    let bp = Arc::new(Blueprint::compile(
-        None,
-        ColMask::all(),
-        Vec::new(),
-        RowSpace::Dense,
-    ));
+    let bp = Arc::new(Blueprint::project_all(&struct_dt, None));
     let order_buf = Arc::new(OrderBuffer::new(total_rows, Some(100)));
     let row_limit = Arc::new(RowLimit::bounded(100));
     let mut worker = Worker::new(
@@ -456,11 +447,9 @@ async fn verify_and_bench_row_ordered_limit_100() -> BenchResult {
     );
 
     let mut emitted_rows = 0u64;
-    let mut now_ns = 1_000u64;
     let mut phys_reads = Vec::new();
     for _ in 0..64 {
-        now_ns += 1_000;
-        match worker.step(now_ns)? {
+        match worker.step()? {
             Progress::Batch(arr) => {
                 emitted_rows += u64::try_from(arr.len()).unwrap_or(0);
                 if emitted_rows >= 100 {
@@ -595,18 +584,12 @@ async fn verify_and_bench_rung2_http_fault_recovery() -> BenchResult {
         })
         .collect();
 
+    let bp = Arc::new(Blueprint::project_all(&struct_dt, None));
     let plan = Arc::new(Plan::Concat {
         row_count: total_rows,
-        row_space: RowSpace::Dense,
         dtype: struct_dt,
         children,
     });
-    let bp = Arc::new(Blueprint::compile(
-        None,
-        ColMask::all(),
-        Vec::new(),
-        RowSpace::Dense,
-    ));
     let scan = Arc::new(Scan::open_with_scheduler(
         plan,
         bp,
@@ -903,41 +886,44 @@ fn print_rung2_row(
     );
 }
 
-fn build_scandal_blueprint(spec: &Rung2QuerySpec) -> Arc<Blueprint> {
-    let proj_mask = ColMask::from_indices(spec.project_cols.iter().map(|&c| FieldId(c)).collect());
-    let pred = match spec.filter {
-        Rung2Filter::None => None,
-        Rung2Filter::LineitemShipDiscount => Some(PredicateExpr::And(vec![
-            PredicateExpr::Compare {
-                op: CompareOp::Gte,
-                mode: CompareMode::TotalOrder,
-                col: FieldId(0),
-                lit: Scalar::from(10_400_i32),
-            },
-            PredicateExpr::Compare {
-                op: CompareOp::Lt,
-                mode: CompareMode::Float,
-                col: FieldId(1),
-                lit: Scalar::from(0.03_f64),
-            },
-        ])),
-        Rung2Filter::ClickbenchLikeVortex => Some(PredicateExpr::And(vec![
-            PredicateExpr::Contains {
-                col: FieldId(4),
-                needle: Arc::from("vortex"),
-            },
-            PredicateExpr::Contains {
-                col: FieldId(3),
-                needle: Arc::from("vortex"),
-            },
-        ])),
-    };
-    Arc::new(Blueprint::compile(
-        pred.as_ref(),
-        proj_mask,
-        Vec::new(),
-        RowSpace::Dense,
-    ))
+fn build_pre_open_scandal_blueprint(
+    spec: &Rung2QuerySpec,
+    proj_mask: &ColMask,
+) -> BenchResult<Option<Arc<Blueprint>>> {
+    match spec.filter {
+        Rung2Filter::None => Ok(None),
+        Rung2Filter::LineitemShipDiscount => {
+            let dt = DatasetGen::lineitem_dtype();
+            let flt = and(
+                gt_eq(col("l_shipdate"), lit(10_400_i32)),
+                compare_with_mode(
+                    CompareOperator::Lt,
+                    ScalarCompareMode::new(FloatOrder::Ieee754),
+                    col("l_discount"),
+                    lit(0.03_f64),
+                ),
+            )
+            .bind(&dt)?;
+            Ok(Some(Arc::new(Blueprint::compile(
+                &dt,
+                Some(flt),
+                proj_mask.clone(),
+            )?)))
+        }
+        Rung2Filter::ClickbenchLikeVortex => {
+            let dt = DatasetGen::clickbench_dtype();
+            let flt = and(
+                like(col("SearchPhrase"), lit("%vortex%")),
+                like(col("URL"), lit("%vortex%")),
+            )
+            .bind(&dt)?;
+            Ok(Some(Arc::new(Blueprint::compile(
+                &dt,
+                Some(flt),
+                proj_mask.clone(),
+            )?)))
+        }
+    }
 }
 
 async fn run_parquet_rs_once(
@@ -1090,7 +1076,6 @@ async fn run_scandal_parquet_once(
     location: ObjPath,
     file_len: u64,
 ) -> BenchResult<usize> {
-    let t0 = Instant::now();
     let scheduler = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
     let obj_id = scheduler.register(ObjectSpec::new(
         ObjectIdentity::unique(location.as_ref()),
@@ -1098,21 +1083,27 @@ async fn run_scandal_parquet_once(
         Some(CoalesceConfig::object_store()),
         Some(file_len),
     ));
-    let blueprint = build_scandal_blueprint(spec);
+    let proj_mask = ColMask::from_indices(spec.project_cols.iter().map(|&c| FieldId(c)).collect());
+    let pre_blueprint = build_pre_open_scandal_blueprint(spec, &proj_mask)?;
 
     let open_scope = scheduler.scope();
     let mut open_sess = scheduler.session(&open_scope);
     let plan = {
         let mut io_cx = IoCx::new(&scheduler, &mut open_sess, Some(&open_scope));
+        let open_cols = pre_blueprint
+            .as_ref()
+            .map_or(&proj_mask, |bp| &bp.masks.total_cols);
+        let open_conjuncts = pre_blueprint
+            .as_ref()
+            .map_or(&[][..], |bp| bp.conjuncts.as_slice());
         let open_fut = ParquetPlanBuilder::new(session.clone(), obj_id)
             .with_target_morsel_rows(Some(65_536))
-            .open_pruned(
-                file_len,
-                &blueprint.masks.total_cols,
-                &blueprint.conjuncts,
-                &mut io_cx,
-            );
+            .open_pruned(file_len, open_cols, open_conjuncts, &mut io_cx);
         drive_sans_io_future(open_fut, &scheduler, &store, &location, 32).await?
+    };
+    let blueprint = match pre_blueprint {
+        Some(bp) => bp,
+        None => Arc::new(Blueprint::compile(plan.dtype(), None, proj_mask)?),
     };
 
     let retain_scope = scheduler.scope();
@@ -1136,8 +1127,7 @@ async fn run_scandal_parquet_once(
         Arc::clone(&scheduler),
         OrderMode::Unordered,
     ));
-    let rows =
-        drive_scan_to_arrow(&scan, session, None, &store, &location, workers_n, 32, t0).await?;
+    let rows = drive_scan_to_arrow(&scan, session, None, &store, &location, workers_n, 32).await?;
     drop(retain_scope);
     Ok(rows)
 }
@@ -1148,18 +1138,25 @@ async fn run_scandal_vortex_once(
     store: Arc<dyn ObjectStore>,
     location: ObjPath,
 ) -> BenchResult<usize> {
-    let t0 = Instant::now();
     let scheduler = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
     let obj_id = scheduler.register(ObjectSpec::object_storage(location.as_ref(), None));
-    let blueprint = build_scandal_blueprint(spec);
+    let proj_mask = ColMask::from_indices(spec.project_cols.iter().map(|&c| FieldId(c)).collect());
+    let pre_blueprint = build_pre_open_scandal_blueprint(spec, &proj_mask)?;
 
     let open_scope = scheduler.scope();
     let mut open_sess = scheduler.session(&open_scope);
     let (footer, plan) = {
         let mut io_cx = IoCx::new(&scheduler, &mut open_sess, Some(&open_scope));
+        let open_conjuncts = pre_blueprint
+            .as_ref()
+            .map_or(&[][..], |bp| bp.conjuncts.as_slice());
         let builder = VortexPlanBuilder::new(session.clone(), obj_id).with_target_morsel_rows(None);
-        let open_fut = builder.open_pruned_sans_io(None, &blueprint.conjuncts, &mut io_cx);
+        let open_fut = builder.open_pruned_sans_io(None, open_conjuncts, &mut io_cx);
         drive_sans_io_future(open_fut, &scheduler, &store, &location, 64).await?
+    };
+    let blueprint = match pre_blueprint {
+        Some(bp) => bp,
+        None => Arc::new(Blueprint::compile(footer.dtype(), None, proj_mask)?),
     };
 
     let retain_scope = scheduler.scope();
@@ -1209,7 +1206,6 @@ async fn run_scandal_vortex_once(
         &location,
         workers_n,
         64,
-        t0,
     )
     .await?;
     drop(retain_scope);
@@ -1275,7 +1271,6 @@ where
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn drive_scan_to_arrow(
     scan: &Arc<Scan>,
     session: &VortexSession,
@@ -1284,7 +1279,6 @@ async fn drive_scan_to_arrow(
     location: &ObjPath,
     num_workers: usize,
     max_io: usize,
-    t0: Instant,
 ) -> BenchResult<usize> {
     let mut handles = Vec::with_capacity(num_workers);
     for _ in 0..num_workers {
@@ -1300,8 +1294,7 @@ async fn drive_scan_to_arrow(
                 let waker = Waker::from(unparker);
                 let mut arrow_rows = 0usize;
                 loop {
-                    let now_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                    match w.step(now_ns)? {
+                    match w.step()? {
                         Progress::Batch(arr) => {
                             let arrow = match &field_w {
                                 Some(f) => arr.execute_arrow(Some(f.as_ref()), &mut exec_ctx)?,
@@ -1423,7 +1416,7 @@ async fn exec_store_read(
 fn count_plan_morsels(plan: &Plan) -> usize {
     match plan {
         Plan::Concat { children, .. } => children.iter().map(|c| count_plan_morsels(c)).sum(),
-        Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => count_plan_morsels(data),
+        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => count_plan_morsels(data),
         _ => 1,
     }
 }
@@ -1440,11 +1433,12 @@ fn collect_announce_reads(
         }
         Plan::Struct { row_count, fields } => {
             let rows = RowSet::from_range(0..*row_count);
-            for (_, child) in fields.fields(cols)? {
+            let masks = cols.to_field_masks(fields.dtype());
+            for (_, child) in fields.fields(&masks)? {
                 collect_leaf_reads(&child, &rows, out);
             }
         }
-        Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => {
+        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
             collect_announce_reads(data, cols, out)?;
         }
         Plan::Concat { children, .. } => {

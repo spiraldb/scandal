@@ -1,11 +1,11 @@
-//! Pure synchronous zero-I/O execution kernels (`AGENTS.md` #5).
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+//! Pure synchronous zero-I/O execution kernels.
 //!
-//! Contains all selection-set algebra (`RowSet`), per-conjunct pruning `Evidence` + lock-free
-//! `DynamicFilter`, cache-line-aligned single-`AtomicU64` Bisect-on-Steal `Cursor`, bidirectional
-//! aligned range `Coalescer`, exponential `ZoneGallop`, compressed sorted probes (`CompressedProbe`),
-//! cross-batch RLE `KeyRunEncoder`, and $K$-way tournament `LoserTree`.
-//!
-//! Zero naked `pub fn`s; zero syscalls or clocks.
+//! Contains selection-set algebra (`RowSet`), per-conjunct pruning `Evidence` + lock-free
+//! `DynamicFilter`, cache-line-aligned single-`AtomicU64` Bisect-on-Steal `Cursor`, and
+//! bidirectional aligned range `Coalescer`.
 
 pub mod coalesce;
 pub mod cursor;

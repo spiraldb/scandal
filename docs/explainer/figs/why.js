@@ -1,4 +1,4 @@
-// why.html figures: F1.1 fig-parquet-read, F1.2 fig-six-coupled, F1.3 fig-mxn.
+// why.html figures: F1.1 fig-parquet-read, F1.2 fig-runtime-chain. (The M x N figure is F0.1 in figs/index.js.)
 (function () {
   "use strict";
 
@@ -158,225 +158,118 @@
     return draw;
   });
 
-  // ================================================================== F1.2 six coupled problems
-  Fig.mount("fig-six-coupled", function (ctx) {
-    var NODES = [
-      { id: "skip", label: "What to skip", short: "Skip", desc: "Prove zones out (and in) from statistics, soundly for nulls, NaN and signed zero." },
-      { id: "fetch", label: "What to fetch together", short: "Fetch together", desc: "Merge nearby byte ranges when a round trip costs more than the gap between them." },
-      { id: "memory", label: "How much to hold", short: "Hold in memory", desc: "Bound the bytes in flight and read ahead no further than memory allows." },
-      { id: "order", label: "What to decode first", short: "Decode order", desc: "Filter columns first, most selective first; projected columns only for passing rows." },
-      { id: "share", label: "How threads share", short: "Share threads", desc: "Divide the file without a coordinator, rebalance, never fetch a range twice." },
-      { id: "react", label: "How to react mid-query", short: "React mid-query", desc: "Use runtime filters from joins and top-K that arrive after the scan has started." }
+  // ================================================================== F1.2 one runtime filter, five steps
+  // Schematic: 40 zones. Statistics keep two runs at open; the scheduler plans four merged reads; two
+  // workers lease the head of each run; a join's runtime filter then rules out zones 10-15 and 28-31.
+  // Queued zones it rules out are dropped and never requested, so the planned reads over them shrink;
+  // the two reads already in flight complete unchanged (bytes already read are not recalled).
+  Fig.mount("fig-runtime-chain", function (ctx) {
+    var N = 40;
+    var KEPT = function (i) { return (i >= 6 && i <= 17) || (i >= 22 && i <= 33); };
+    var FILTERED = function (i) { return (i >= 10 && i <= 15) || (i >= 28 && i <= 31); };
+    var LEASED = { 6: "W1", 7: "W1", 8: "W1", 22: "W2", 23: "W2", 24: "W2" };
+    var READS = [
+      { a: 6, b: 11, inflight: true }, { a: 12, b: 17, after: [16, 17] },
+      { a: 22, b: 27, inflight: true }, { a: 28, b: 33, after: [32, 33] }
     ];
-    var EDGES = [
-      ["skip", "fetch", "What survives pruning decides which byte ranges sit close enough to merge."],
-      ["fetch", "memory", "A merged request is larger and holds its bytes until its rows are decoded."],
-      ["memory", "fetch", "The bound on bytes in flight caps how many requests may be outstanding."],
-      ["order", "fetch", "Projection reads wait for the filter's result, so they are planned separately."],
-      ["order", "memory", "Rows that passed the filter are held until their projected columns arrive."],
-      ["share", "fetch", "Threads that split the file must not fetch the same range twice."],
-      ["skip", "share", "Only surviving zones are divided among threads, so pruning changes the balance."],
-      ["react", "share", "Work already handed to a thread is not taken back when a filter tightens."],
-      ["react", "skip", "A runtime filter rules out zones after the first requests are in flight.", true]
+    var STEPS = [
+      { t: "Open", touches: "What to skip", note: "Statistics keep 24 of 40 zones in two runs; the rest are skipped." },
+      { t: "Plan reads", touches: "What to fetch together", note: "The scheduler merges each run’s wanted ranges into reads of six zones." },
+      { t: "Lease", touches: "How threads share · How much to hold", note: "Two workers take the head of each run; their two reads are in flight and hold memory." },
+      { t: "Filter arrives", touches: "How to react mid-query → What to skip", note: "A join publishes its key range: 10 queued zones can no longer match and are dropped." },
+      { t: "Re-plan", touches: "What to fetch together · How much to hold · How threads share", note: "Dropped zones are never requested: two planned reads shrink to two zones each. The reads in flight finish unchanged." }
     ];
-    function node(id) { for (var i = 0; i < NODES.length; i++) if (NODES[i].id === id) return NODES[i]; return null; }
-    var onSel = function () {};
+    var step = STEPS.length - 1, onSel = function () {};
     ctx.root.addEventListener("fig:select", function (ev) { onSel(ev.detail); });
+    Fig.legend(ctx.root, [
+      { label: "skipped by statistics", cls: "is-track" },
+      { label: "kept, queued; read planned", cls: "is-muted" },
+      { label: "leased by a worker; read issued", cls: "is-keep" },
+      { label: "dropped by the runtime filter (outline: dropped from a planned read)", cls: "is-claim" }
+    ]);
 
-    return function draw() {
+    function zoneState(i, s) {
+      if (s >= 0 && !KEPT(i)) return "skip";
+      if (s >= 3 && FILTERED(i) && !LEASED[i]) return "dropped";
+      if (s >= 2 && LEASED[i]) return "leased";
+      return "queued";
+    }
+    var CLS = { skip: "is-track", queued: "is-muted", leased: "is-keep", dropped: "is-claim" };
+    var LABEL = { skip: "skipped by statistics at open", queued: "kept and queued", leased: "leased by a worker", dropped: "dropped by the runtime filter before it was read" };
+    function readSpan(r, s) { return s >= 4 && r.after ? r.after : [r.a, r.b]; }
+    function readState(r, s) { if (s < 1) return null; if (r.inflight && s >= 2) return s >= 4 ? "done" : "inflight"; return "planned"; }
+
+    var st = Fig.stepper(ctx.root, { steps: STEPS.length, initial: "last", onStep: function (i) { step = i; if (drawn) draw(); } });
+    var drawn = false;
+
+    function draw() {
+      drawn = true;
       var el = Fig.svg(ctx.stage), W = el.w, H = el.h;
-      var cx = W / 2, cy = H / 2;
       var narrow = W < 520;
-      var rx = Math.min(W / 2 - (narrow ? 70 : 110), narrow ? 120 : 260), ry = H / 2 - 34;
-      var bw = narrow ? Math.min(140, W * 0.42) : 168, bh = 30;
-      // ring order on a 2 x 3 grid when narrow: skip, fetch, memory down the right, order, share, react up the left
-      var GRID = [[0, 0], [1, 0], [1, 1], [1, 2], [0, 2], [0, 1]];
-      NODES.forEach(function (n, i) {
-        if (narrow) { n.x = W * (GRID[i][0] ? 0.74 : 0.26); n.y = 24 + GRID[i][1] * (H - 48) / 2; return; }
-        var a = -Math.PI / 2 + i * 2 * Math.PI / NODES.length;
-        n.x = cx + rx * Math.cos(a); n.y = cy + ry * Math.sin(a);
-      });
-      // arrow markers (fill from classes)
-      var defs = el("defs");
-      [["arr-k", "is-keep"], ["arr-c", "is-claim"]].forEach(function (m) {
-        var mk = Fig.el("marker", { id: "why-" + m[0], viewBox: "0 0 8 8", refX: 7, refY: 4, markerWidth: 7, markerHeight: 7, orient: "auto-start-reverse" }, defs);
-        Fig.el("path", { d: "M0,0 L8,4 L0,8 z", "class": m[1] }, mk);
-      });
-      // edge endpoint: where the segment from a to b leaves a's box
-      function exit(a, b) {
-        var dx = b.x - a.x, dy = b.y - a.y;
-        var t = Math.min(Math.abs((bw / 2 + 4) / (dx || 1e-9)), Math.abs((bh / 2 + 4) / (dy || 1e-9)));
-        return { x: a.x + dx * t, y: a.y + dy * t };
+      var labW = narrow ? 0 : 58, x0 = labW, gw = W - labW - 4, zw = gw / N;
+      var zy = narrow ? 34 : 26, zh = 34, ry = zy + zh + 18, rh = 12, ty = H - 46;
+      if (!narrow) {
+        el("text", { x: 0, y: zy + zh / 2 + 4, "class": "mono", text: "zones" });
+        el("text", { x: 0, y: ry + rh - 1, "class": "mono", text: "reads" });
+        el("text", { x: 0, y: ty + 4, "class": "mono", text: "time" });
+      } else {
+        el("text", { x: 0, y: zy - 16, "class": "mono", text: "zones, with reads below" });
       }
-      var edgeEls = [];
-      EDGES.forEach(function (e, i) {
-        var a = node(e[0]), b = node(e[1]);
-        var p0 = exit(a, b), p1 = exit(b, a);
-        // bow pairs that run both ways so they do not overlap
-        var reverse = EDGES.some(function (f) { return f[0] === e[1] && f[1] === e[0]; });
-        var mx = (p0.x + p1.x) / 2, my = (p0.y + p1.y) / 2;
-        var nx = -(p1.y - p0.y), ny = p1.x - p0.x, nl = Math.hypot(nx, ny) || 1;
-        var bow = reverse ? 14 : 0;
-        var d = "M" + p0.x + "," + p0.y + " Q" + (mx + nx / nl * bow) + "," + (my + ny / nl * bow) + " " + p1.x + "," + p1.y;
-        var g = el("g", { "data-edge": i, "aria-label": node(e[0]).label + " constrains " + node(e[1]).label + ": " + e[2] });
-        Fig.el("path", { d: d, "class": "line " + (e[3] ? "is-claim" : "is-keep"), "marker-end": "url(#why-" + (e[3] ? "arr-c" : "arr-k") + ")" }, g);
-        Fig.el("path", { d: d, "class": "line is-track", "stroke-width": 12, "stroke-opacity": 0, "pointer-events": "stroke" }, g);
-        g.setAttribute("data-key", "e" + i);
-        edgeEls.push(g);
+      var targets = [];
+      for (var i = 0; i < N; i++) {
+        var s = zoneState(i, step);
+        var g = el("g", { "data-z": i, "aria-label": "Zone " + i + ": " + LABEL[s] });
+        Fig.el("rect", { x: x0 + i * zw + 0.5, y: zy, width: Math.max(1, zw - 1.5), height: zh, rx: 1, "class": CLS[s] }, g);
+        targets.push(g);
+      }
+      if (step >= 2) Object.keys(LEASED).forEach(function (k) {
+        var i = Number(k);
+        if (i === 6 || i === 22) el("text", { x: x0 + i * zw, y: zy - 5, "class": "mono ink", text: LEASED[k] });
       });
-      var nodeEls = NODES.map(function (n) {
-        var g = el("g", { "data-node": n.id, "aria-label": n.label + ": " + n.desc });
-        Fig.el("rect", { x: n.x - bw / 2, y: n.y - bh / 2, width: bw, height: bh, rx: 2, "class": "is-track" }, g);
-        Fig.el("text", { x: n.x, y: n.y + 4, "text-anchor": "middle", "class": "strong", text: narrow ? n.short : n.label }, g);
-        return g;
+      READS.forEach(function (r, k) {
+        var rs = readState(r, step); if (!rs) return;
+        var sp = readSpan(r, step);
+        var g = el("g", { "data-r": k, "aria-label": "Read over zones " + sp[0] + "–" + sp[1] + ": " + rs });
+        var cls = rs === "planned" ? "is-muted" : "is-keep";
+        Fig.el("rect", { x: x0 + sp[0] * zw + 0.5, y: ry, width: (sp[1] - sp[0] + 1) * zw - 1.5, height: rh, rx: 1, "class": cls }, g);
+        if (step >= 4 && r.after) Fig.el("rect", { x: x0 + r.a * zw + 0.5, y: ry, width: (r.after[0] - r.a) * zw - 1.5, height: rh, rx: 1, "class": "line is-claim dashed" }, g);
+        targets.push(g);
+      });
+      // time axis: five moments; the filter's arrival is the claim
+      var tx = function (k) { return x0 + 8 + k * (gw - 16) / (STEPS.length - 1); };
+      el("line", { x1: tx(0), x2: tx(STEPS.length - 1), y1: ty, y2: ty, "class": "line is-muted" });
+      STEPS.forEach(function (S, k) {
+        var cur = k === step;
+        el("circle", { cx: tx(k), cy: ty, r: cur ? 6 : 4, "class": k === 3 ? "is-claim" : (k <= step ? "is-keep" : "is-muted") });
+        var anchor = k === 0 ? "start" : k === STEPS.length - 1 ? "end" : "middle";
+        el("text", { x: tx(k), y: ty + 22, "text-anchor": anchor, "class": cur ? "strong" : "mono", text: (k + 1) + (narrow ? "" : " " + S.t) });
       });
       ctx.root.removeAttribute("data-has-active");
-      Fig.selectable(ctx.root, nodeEls.concat(edgeEls));
-      onSel = function (sel) {
-        if (!sel) { readout(); return; }
-        if (sel.hasAttribute("data-node")) {
-          var id = sel.getAttribute("data-node"), n = node(id), outs = [], ins = [];
-          EDGES.forEach(function (e, i) {
-            if (e[0] !== id && e[1] !== id) return;
-            edgeEls[i].setAttribute("data-active", "");
-            var other = e[0] === id ? e[1] : e[0];
-            nodeEls[NODES.indexOf(node(other))].setAttribute("data-active", "");
-            (e[0] === id ? outs : ins).push(node(other).label);
-          });
-          Fig.readout(ctx.readout, [{ label: "Constrains", value: outs.length }, { label: "Constrained by", value: ins.length },
-            { note: n.label + ": " + n.desc + " Constrains " + (outs.join(", ") || "none") + "; constrained by " + (ins.join(", ") || "none") + "." }]);
+      Fig.selectable(ctx.root, targets);
+      onSel = function (node) {
+        if (!node) { readout(); return; }
+        if (node.hasAttribute("data-z")) {
+          var i = Number(node.getAttribute("data-z"));
+          Fig.readout(ctx.readout, [{ label: "Zone", value: String(i) }, { label: "State at step " + (step + 1), value: LABEL[zoneState(i, step)], claim: zoneState(i, step) === "dropped" }]);
         } else {
-          var e = EDGES[Number(sel.getAttribute("data-edge"))];
-          nodeEls[NODES.indexOf(node(e[0]))].setAttribute("data-active", "");
-          nodeEls[NODES.indexOf(node(e[1]))].setAttribute("data-active", "");
-          Fig.readout(ctx.readout, [{ label: "From", value: node(e[0]).short, claim: !!e[3] }, { label: "To", value: node(e[1]).short, claim: !!e[3] }, { note: e[2] }]);
+          var r = READS[Number(node.getAttribute("data-r"))], sp = readSpan(r, step);
+          Fig.readout(ctx.readout, [{ label: "Read", value: "zones " + sp[0] + "–" + sp[1] }, { label: "State", value: { inflight: "in flight", done: "complete", planned: "planned" }[readState(r, step)] },
+            { note: r.inflight ? "Issued before the filter arrived; it completes with all six zones." : step >= 4 ? "Planned over six zones; four were dropped, so it now covers two." : "Planned, not yet issued." }]);
         }
       };
       function readout() {
-        Fig.readout(ctx.readout, [{ label: "Problems", value: NODES.length }, { label: "Constraints between them", value: EDGES.length },
-          { label: "Arrives last", value: "runtime filter", claim: true }]);
+        var dropped = 0, planned = 0;
+        for (var i = 0; i < N; i++) if (zoneState(i, step) === "dropped") dropped++;
+        READS.forEach(function (r) { if (readState(r, step)) { var sp = readSpan(r, step); planned += sp[1] - sp[0] + 1; } });
+        Fig.readout(ctx.readout, [
+          { label: "Step " + (step + 1), value: STEPS[step].t, claim: step === 3 },
+          { label: "Zones in reads", value: step >= 1 ? planned : 0 },
+          { label: "Dropped by filter", value: dropped, claim: dropped > 0 },
+          { note: STEPS[step].note + " Decision: " + STEPS[step].touches + "." }
+        ]);
       }
       readout();
-    };
-  });
-
-  // ================================================================== F1.3 M x N vs M + N
-  // Rewrite of initCh1MxnLab (plans.js @ a814d0b): formats and engines from data.js with honest
-  // status; the storage axis and per-item colours are gone.
-  Fig.mount("fig-mxn", function (ctx) {
-    var D = ctx.data, F = D.formats || [], E = D.hosts || [];
-    var OPS = ["projection and filter", "limit and top-K", "aggregates from statistics", "runtime join filters", "key probes", "merges", "deletes"];
-    var STATUS = { live: "live", model: "in-memory model", synthetic: "synthetic container", "not-built": "not built" };
-
-    function fillFor(el, status) {
-      if (status === "live") return { cls: "is-keep" };
-      if (status === "not-built") return { fill: Fig.pattern(el, "hatch") };
-      return { fill: Fig.pattern(el, "dots") };
     }
-    Fig.legend(ctx.root, [
-      { label: "an integration per format and engine", cls: "is-muted" },
-      { label: "vortex-scan core", cls: "is-claim" },
-      { label: "adapter, live", cls: "is-keep" },
-      { label: "adapter, model or synthetic", pattern: "dots" },
-      { label: "not built", pattern: "hatch" }
-    ]);
-
-    var onSel = function () {};
-    ctx.root.addEventListener("fig:select", function (ev) { onSel(ev.detail); });
-
-    return function draw() {
-      var el = Fig.svg(ctx.stage), W = el.w, H = el.h;
-      var stacked = W < 640;
-      var L = stacked ? { x: 0, y: 0, w: W, h: H * 0.48 } : { x: 0, y: 0, w: W * 0.5, h: H };
-      var R = stacked ? { x: 0, y: H * 0.52, w: W, h: H * 0.48 } : { x: W * 0.54, y: 0, w: W * 0.46, h: H };
-      var targets = [];
-
-      // ---- left: the M x N grid
-      var labW = stacked ? 92 : 104, headH = stacked ? 80 : 74;
-      text(el, L.x, L.y + 13, "Without a scan engine", "strong");
-      var gx = L.x + labW, gy = L.y + headH, gw = L.w - labW - 44, gh = L.h - headH - 26;
-      var cw = gw / E.length, chh = gh / F.length;
-      E.forEach(function (h, j) {
-        var g = el("g", { "data-key": "h:" + h.id, "aria-label": h.name + ": " + F.length + " integrations without a scan engine; one adapter with, " + STATUS[h.status] });
-        var tx = gx + cw * j + cw / 2, ty = gy - 6;
-        Fig.el("rect", { x: gx + cw * j, y: gy - headH + 22, width: cw, height: headH - 22, "class": "is-track", "fill-opacity": 0 }, g);
-        Fig.el("text", { x: tx, y: ty, "class": "ink", transform: "rotate(" + (stacked ? -60 : -35) + " " + tx + " " + ty + ")", text: stacked && h.name.length > 10 ? h.name.split(" ")[0] : h.name }, g);
-        targets.push(g);
-      });
-      F.forEach(function (f, i) {
-        var g = el("g", { "data-key": "f:" + f.id, "aria-label": f.name + ": " + E.length + " integrations without a scan engine; one adapter with, " + STATUS[f.status] });
-        Fig.el("rect", { x: L.x, y: gy + chh * i, width: labW - 4, height: chh, "class": "is-track", "fill-opacity": 0 }, g);
-        Fig.el("text", { x: L.x, y: gy + chh * i + chh / 2 + 4, "class": "ink", text: f.name }, g);
-        targets.push(g);
-        E.forEach(function (h, j) {
-          var x = gx + cw * j, y = gy + chh * i, pad = 2;
-          var cell = el("g", { "data-sel": "", "data-cell": f.id + "|" + h.id });
-          Fig.el("rect", { x: x + pad, y: y + pad, width: cw - 2 * pad, height: chh - 2 * pad, "class": "is-muted" }, cell);
-          // operator ticks per cell: the planning each integration writes for its pair
-          var tw = (cw - 2 * pad - 8) / OPS.length;
-          if (tw >= 2.5) for (var k = 0; k < OPS.length; k++)
-            Fig.el("rect", { x: x + pad + 4 + k * tw, y: y + chh * 0.3, width: Math.max(1, tw - 1.5), height: chh * 0.4, "class": "is-keep" }, cell);
-        });
-      });
-      text(el, stacked ? L.x : gx, gy + gh + 18, F.length + " × " + E.length + " = " + F.length * E.length + " integration cells" + (stacked ? "" : ", each planning its own operators"), "mono");
-
-      // ---- right: M + N around one core
-      text(el, R.x, R.y + 13, "With a scan engine", "strong");
-      var colW = Math.min(stacked ? 110 : 116, R.w * (stacked ? 0.28 : 0.3));
-      var coreW = Math.min(160, Math.max(R.w * 0.32, R.w - 2 * colW - 20));
-      var core = { x: R.x + R.w / 2 - coreW / 2, y: R.y + 26 + (R.h - 26) / 2 - 36, w: coreW, h: 72 };
-      function stackOf(list, x, side) {
-        var top = R.y + 26, avail = R.h - 30, bh = Math.min(26, avail / list.length - 6), step = avail / list.length;
-        return list.map(function (it, i) {
-          var y = top + step * i + (step - bh) / 2;
-          var key = (side === "f" ? "f:" : "h:") + it.id;
-          var ln = el("line", { x1: side === "f" ? x + colW : x, y1: y + bh / 2, x2: side === "f" ? core.x : core.x + core.w, y2: core.y + core.h / 2,
-            "class": "line " + (it.status === "live" ? "is-keep" : "is-muted") + (it.status === "not-built" ? " dashed" : ""), "data-sel": "", "data-key": key });
-          var g = el("g", { "data-key": key, "aria-label": it.name + " adapter: " + STATUS[it.status] + (it.note ? ". " + it.note : "") });
-          var f = fillFor(el, it.status);
-          Fig.el("rect", { x: x, y: y, width: colW, height: bh, "class": f.cls || "is-track", fill: f.fill }, g);
-          var label = it.name.length > 10 && colW < 110 ? it.name.split(" ")[0] : it.name;
-          var t = Fig.el("text", { x: x + colW / 2, y: y + bh / 2 + 4, "text-anchor": "middle", "class": "ink", text: label }, g);
-          if (it.status === "live") { t.setAttribute("class", "strong"); t.setAttribute("style", "fill: var(--sp-surface)"); }
-          targets.push(g);
-          return ln;
-        });
-      }
-      stackOf(F, R.x, "f");
-      stackOf(E, R.x + R.w - colW, "h");
-      var cg = el("g", { "data-sel": "" });
-      Fig.el("rect", { x: core.x, y: core.y, width: core.w, height: core.h, "class": "is-claim" }, cg);
-      Fig.el("text", { x: core.x + core.w / 2, y: core.y + 30, "text-anchor": "middle", "class": "mono", style: "fill: var(--sp-on-accent)", text: "vortex-scan" }, cg);
-      Fig.el("text", { x: core.x + core.w / 2, y: core.y + 48, "text-anchor": "middle", style: "fill: var(--sp-on-accent)", text: core.w < 130 ? "planning" : "planning, once" }, cg);
-
-      ctx.root.removeAttribute("data-has-active");
-      Fig.selectable(ctx.root, targets);
-      onSel = function (sel) {
-        if (!sel) { readout(); return; }
-        var key = sel.getAttribute("data-key");
-        activateKey(ctx.root, key);
-        cg.setAttribute("data-active", "");
-        var kind = key.slice(0, 2), id = key.slice(2);
-        ctx.root.querySelectorAll("[data-cell]").forEach(function (c) {
-          var parts = c.getAttribute("data-cell").split("|");
-          if ((kind === "f:" && parts[0] === id) || (kind === "h:" && parts[1] === id)) c.setAttribute("data-active", "");
-        });
-        var it = (kind === "f:" ? F : E).filter(function (x) { return x.id === id; })[0];
-        var n = kind === "f:" ? E.length : F.length;
-        Fig.readout(ctx.readout, [
-          { label: "Without", value: n + " integrations" },
-          { label: "With", value: "1 adapter", claim: true },
-          { note: it.name + ", " + STATUS[it.status] + (it.note ? ". " + it.note : "") + " Without a scan engine, each of its " + n + " integrations plans its own operators against this format or engine." }
-        ]);
-      };
-      function readout() {
-        Fig.readout(ctx.readout, [
-          { label: "Without", value: F.length * E.length + " integration cells" },
-          { label: "With", value: "1 core + " + (F.length + E.length) + " adapters", claim: true },
-          { note: "A count of integrations, not of engineering cost: what repeats per cell is format-internal planning (pruning, coalescing, decoding). Only DataFusion and DuckDB adapters are live, and the DuckDB one is projection only." }
-        ]);
-      }
-      readout();
-    };
+    return draw;
   });
 })();

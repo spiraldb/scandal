@@ -6,7 +6,7 @@ use std::sync::Arc;
 use vortex_array::dtype::DType;
 
 use crate::kernel::{LoserTree, MergeOutput, MergePolicy, NullsOrder, SortOrder, ZoneKeySpan};
-use crate::plan::{Plan, RowSpace};
+use crate::plan::{Plan, RowSet};
 
 use super::key::MergeKey;
 
@@ -16,6 +16,7 @@ pub(crate) struct RunState<K> {
     pub(crate) plan: Arc<Plan>,
     pub(crate) zones: Vec<(Range<u64>, Option<ZoneKeySpan<K>>)>,
     pub(crate) zone_cursor: usize,
+    pub(crate) preloaded_deleted: RowSet,
 }
 
 /// Zone-level passthrough check and transitive overlapping-cluster builder across `RunState<K>`s.
@@ -49,7 +50,7 @@ impl ZoneClusterPlanner {
         let mut front_mins: Vec<Option<K>> = Vec::with_capacity(runs.len());
         for r in runs.iter() {
             if r.zone_cursor < r.zones.len()
-                && let Some(ZoneKeySpan::Bounded { ref min, .. }) = r.zones[r.zone_cursor].1
+                && let Some(ZoneKeySpan::Bounded { min, .. }) = &r.zones[r.zone_cursor].1
             {
                 front_mins.push(Some(min.clone()));
             } else {
@@ -58,8 +59,7 @@ impl ZoneClusterPlanner {
         }
         let tree = LoserTree::new(front_mins, policy, |a, b| a.cmp_order(b, order));
         let (win_s, _) = tree.peek_winner()?;
-        let Some(ZoneKeySpan::Bounded { ref max, .. }) =
-            runs[win_s].zones[runs[win_s].zone_cursor].1
+        let Some(ZoneKeySpan::Bounded { max, .. }) = &runs[win_s].zones[runs[win_s].zone_cursor].1
         else {
             return None;
         };
@@ -67,8 +67,16 @@ impl ZoneClusterPlanner {
             return None;
         }
         let z_idx = runs[win_s].zone_cursor;
-        runs[win_s].zone_cursor += 1;
         let z_range = runs[win_s].zones[z_idx].0.clone();
+        if !runs[win_s].preloaded_deleted.is_empty()
+            && !runs[win_s]
+                .preloaded_deleted
+                .intersect(&RowSet::from_range(z_range.clone()))
+                .is_empty()
+        {
+            return None;
+        }
+        runs[win_s].zone_cursor += 1;
         Some((win_s, Arc::clone(&runs[win_s].plan), z_range))
     }
 
@@ -104,8 +112,8 @@ impl ZoneClusterPlanner {
                     seed_s = match seed_s {
                         None => Some(s),
                         Some(best_s) => {
-                            if let Some(ZoneKeySpan::Bounded { min: ref b_min, .. }) =
-                                runs[best_s].zones[runs[best_s].zone_cursor].1
+                            if let Some(ZoneKeySpan::Bounded { min: b_min, .. }) =
+                                &runs[best_s].zones[runs[best_s].zone_cursor].1
                             {
                                 if min.cmp_order(b_min, order).is_lt() {
                                     Some(s)
@@ -229,7 +237,6 @@ impl ZoneClusterPlanner {
     pub(crate) fn empty_null_plan() -> Arc<Plan> {
         Arc::new(Plan::Concat {
             row_count: 0,
-            row_space: RowSpace::Dense,
             dtype: DType::Null,
             children: Vec::new(),
         })
@@ -240,19 +247,16 @@ impl ZoneClusterPlanner {
         let initial: Vec<Option<i64>> = runs.iter().map(|r| r.first().copied()).collect();
         let mut tree = LoserTree::new(initial, policy, Ord::cmp);
         let mut out = Vec::new();
-        loop {
-            match tree.next_step(
-                |src| {
-                    pos[src] += 1;
-                    runs[src].get(pos[src]).copied()
-                },
-                Ord::cmp,
-            ) {
-                MergeOutput::Single { key, .. }
-                | MergeOutput::LastWrite { key, .. }
-                | MergeOutput::Combined { key, .. } => out.push(key),
-                MergeOutput::Done => break,
-            }
+        while let MergeOutput::Single { key, .. }
+        | MergeOutput::LastWrite { key, .. }
+        | MergeOutput::Combined { key, .. } = tree.next_step(
+            |src| {
+                pos[src] += 1;
+                runs[src].get(pos[src]).copied()
+            },
+            Ord::cmp,
+        ) {
+            out.push(key);
         }
         out
     }

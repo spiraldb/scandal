@@ -1,0 +1,33 @@
+[package]
+name = "scandal-duckdb-format"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+scandal = { workspace = true, features = ["probe", "merge"] }
+bytes.workspace = true
+futures.workspace = true
+parking_lot.workspace = true
+rustc-hash.workspace = true
+vortex-array.workspace = true
+vortex-buffer.workspace = true
+vortex-error.workspace = true
+vortex-expr.workspace = true
+vortex-functions.workspace = true
+vortex-mask.workspace = true
+vortex-session.workspace = true
+vortex-temporal.workspace = true
+
+[dev-dependencies]
+scandal-vortex = { workspace = true, features = ["merge"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+tempfile.workspace = true
+vortex-file.workspace = true
+vortex-io.workspace = true
+vortex-layout.workspace = true
+vortex-scan.workspace = true
+
+[lints]
+workspace = true

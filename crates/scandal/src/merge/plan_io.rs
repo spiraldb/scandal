@@ -12,7 +12,9 @@ use vortex_error::{VortexResult, vortex_bail};
 
 use crate::kernel::ZoneKeySpan;
 use crate::morsel::{CanonicalSlots, ColumnCache};
-use crate::plan::{ColMask, EvalCx, FieldId, IoRequest, Plan, ReadBuffers, RowSet};
+use crate::plan::{
+    ColMask, EvalCx, FieldId, IoRequest, Plan, PreloadedDeletes, ReadBuffers, RowSet,
+};
 
 /// `Plan` inspection, `IoRequest` collection, and direct leaf-chunk decoding for `Merge`.
 pub(crate) struct MergePlanIo;
@@ -22,9 +24,9 @@ impl MergePlanIo {
         match plan {
             Plan::Leaf(leaf) => Some(leaf.dtype()),
             Plan::Struct { fields, .. } => Some(fields.dtype()),
-            Plan::Concat { dtype, .. } => Some(dtype),
-            Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => Self::plan_dtype(data),
-            Plan::Dict { values, .. } => Self::plan_dtype(values),
+            Plan::Concat { dtype, .. } | Plan::Dict { dtype, .. } => Some(dtype),
+            Plan::Sequence(seq) => Some(seq.dtype()),
+            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => Self::plan_dtype(data),
             _ => None,
         }
     }
@@ -45,6 +47,65 @@ impl MergePlanIo {
                     .collect();
                 RowSet::from_sorted_disjoint_runs(runs)
             }
+        }
+    }
+
+    pub(crate) fn extract_preloaded_deletes(plan: &Plan) -> RowSet {
+        let total = plan.row_count();
+        if total == 0 {
+            return RowSet::empty();
+        }
+        let full = RowSet::from_range(0..total);
+        let surv = Self::surviving_preloaded_rows(plan, 0..total);
+        full.difference(&surv)
+    }
+
+    fn surviving_preloaded_rows(plan: &Plan, domain: Range<u64>) -> RowSet {
+        match plan {
+            Plan::Indexed { data, .. } => Self::surviving_preloaded_rows(data, domain),
+            Plan::Deleted { data, deletes } => {
+                let inner = Self::surviving_preloaded_rows(data, domain);
+                match deletes.preloaded() {
+                    PreloadedDeletes::Excluded(mask) => inner.difference(mask),
+                    PreloadedDeletes::Included(keep) => inner.intersect(keep),
+                    PreloadedDeletes::Lazy => inner,
+                }
+            }
+            Plan::Sequence(seq) => {
+                let mut out = Vec::new();
+                for i in 0..seq.len() {
+                    let cr = seq.child_row_range(i);
+                    let len = cr.end.saturating_sub(cr.start);
+                    if len == 0 {
+                        continue;
+                    }
+                    if let Ok(child) = seq.materialize(i, None) {
+                        let c_surv = Self::surviving_preloaded_rows(&child, 0..len);
+                        for r in c_surv.to_runs_vec() {
+                            out.push((r.start + cr.start)..(r.end + cr.start));
+                        }
+                    } else {
+                        out.push(cr);
+                    }
+                }
+                RowSet::from_ranges(out)
+            }
+            Plan::Concat { children, .. } => {
+                let mut out = Vec::new();
+                let mut off = 0u64;
+                for child in children {
+                    let len = child.row_count();
+                    if len > 0 {
+                        let c_surv = Self::surviving_preloaded_rows(child, 0..len);
+                        for r in c_surv.to_runs_vec() {
+                            out.push((r.start + off)..(r.end + off));
+                        }
+                        off = off.saturating_add(len);
+                    }
+                }
+                RowSet::from_ranges(out)
+            }
+            _ => RowSet::from_range(domain),
         }
     }
 
@@ -77,8 +138,16 @@ impl MergePlanIo {
 
     fn collect_natural_ranges(plan: &Plan, base: u64, out: &mut Vec<Range<u64>>) {
         match plan {
-            Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => {
+            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
                 Self::collect_natural_ranges(data, base, out);
+            }
+            Plan::Sequence(seq) => {
+                for i in 0..seq.len() {
+                    let cr = seq.child_row_range(i);
+                    if cr.end > cr.start {
+                        out.push(base.saturating_add(cr.start)..base.saturating_add(cr.end));
+                    }
+                }
             }
             Plan::Concat { children, .. } => {
                 let mut cur = base;
@@ -111,7 +180,7 @@ impl MergePlanIo {
         };
         match plan {
             Plan::Leaf(leaf) => leaf.reads(rows, out),
-            Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => {
+            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
                 Self::collect_plan_reads(data, rows, cols, include_struct_validity, out)?;
             }
             Plan::Struct { fields, .. } => {
@@ -119,7 +188,8 @@ impl MergePlanIo {
                 if include_struct_validity && let Some(val_plan) = fields.validity()? {
                     Self::collect_plan_reads(&val_plan, rows, &all, true, out)?;
                 }
-                for (_, child) in fields.fields(cols)? {
+                let masks = cols.to_field_masks(fields.dtype());
+                for (_, child) in fields.fields(&masks)? {
                     Self::collect_plan_reads(&child, rows, &all, true, out)?;
                 }
             }
@@ -127,6 +197,27 @@ impl MergePlanIo {
                 Self::collect_plan_reads(codes, rows, cols, include_struct_validity, out)?;
                 let val_rows = RowSet::from_range(0..values.row_count());
                 Self::collect_plan_reads(values, &val_rows, cols, include_struct_validity, out)?;
+            }
+            Plan::Sequence(seq) => {
+                let start_idx = seq.child_index_at_row(bounds.start).unwrap_or(seq.len());
+                for i in start_idx..seq.len() {
+                    let cr = seq.child_row_range(i);
+                    if cr.start >= bounds.end {
+                        break;
+                    }
+                    let local = rows.intersect(&RowSet::from_range(cr.clone()));
+                    if !local.is_empty() {
+                        let shifted = Self::shift_row_set_left(&local, cr.start);
+                        let child = seq.materialize(i, None)?;
+                        Self::collect_plan_reads(
+                            &child,
+                            &shifted,
+                            cols,
+                            include_struct_validity,
+                            out,
+                        )?;
+                    }
+                }
             }
             Plan::Concat { children, .. } => {
                 let mut offset = 0u64;
@@ -160,6 +251,7 @@ impl MergePlanIo {
     /// Decodes leaf chunks for a list of projected columns `proj_fids` directly into `out_cols`
     /// (`out_cols[i]` = chunks for `proj_fids[i]`), completely skipping intermediate `StructArray`
     /// and `ChunkedArray` construction and `swizzle_struct` transpositions!
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn decode_projected_col_chunks(
         plan: &Plan,
         rows: &RowSet,
@@ -182,7 +274,7 @@ impl MergePlanIo {
                 }
                 Ok(())
             }
-            Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => {
+            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
                 Self::decode_projected_col_chunks(
                     data,
                     rows,
@@ -195,9 +287,10 @@ impl MergePlanIo {
                 )
             }
             Plan::Struct { fields, .. } => {
-                let projected = fields.fields(col_mask)?;
-                for (id, child) in projected {
-                    if let Some(pos) = proj_fids.iter().position(|&f| f == id) {
+                let masks = col_mask.to_field_masks(fields.dtype());
+                let projected = fields.fields(&masks)?;
+                for (idx, child) in projected {
+                    if let Some(pos) = proj_fids.iter().position(|f| f.0 == idx) {
                         Self::decode_scalar_col_chunks(
                             &child,
                             rows,
@@ -245,6 +338,31 @@ impl MergePlanIo {
                     };
                     if let Some(slot) = out_cols.first_mut() {
                         slot.push(DictArray::try_new(c_arr, v_arr)?.into_array());
+                    }
+                }
+                Ok(())
+            }
+            Plan::Sequence(seq) => {
+                let start_idx = seq.child_index_at_row(bounds.start).unwrap_or(seq.len());
+                for i in start_idx..seq.len() {
+                    let cr = seq.child_row_range(i);
+                    if cr.start >= bounds.end {
+                        break;
+                    }
+                    let local = rows.intersect(&RowSet::from_range(cr.clone()));
+                    if !local.is_empty() {
+                        let shifted = Self::shift_row_set_left(&local, cr.start);
+                        let child = seq.materialize(i, None)?;
+                        Self::decode_projected_col_chunks(
+                            &child,
+                            &shifted,
+                            proj_fids,
+                            col_mask,
+                            bufs,
+                            canonical_slots,
+                            col_cache,
+                            out_cols,
+                        )?;
                     }
                 }
                 Ok(())
@@ -300,7 +418,7 @@ impl MergePlanIo {
                 out_chunks.push(leaf.decode(rows, bufs, &mut cx)?);
                 Ok(())
             }
-            Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => {
+            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
                 Self::decode_scalar_col_chunks(
                     data,
                     rows,
@@ -347,6 +465,29 @@ impl MergePlanIo {
                 }
                 Ok(())
             }
+            Plan::Sequence(seq) => {
+                let start_idx = seq.child_index_at_row(bounds.start).unwrap_or(seq.len());
+                for i in start_idx..seq.len() {
+                    let cr = seq.child_row_range(i);
+                    if cr.start >= bounds.end {
+                        break;
+                    }
+                    let local = rows.intersect(&RowSet::from_range(cr.clone()));
+                    if !local.is_empty() {
+                        let shifted = Self::shift_row_set_left(&local, cr.start);
+                        let child = seq.materialize(i, None)?;
+                        Self::decode_scalar_col_chunks(
+                            &child,
+                            &shifted,
+                            bufs,
+                            canonical_slots,
+                            col_cache,
+                            out_chunks,
+                        )?;
+                    }
+                }
+                Ok(())
+            }
             Plan::Concat { children, .. } => {
                 let mut offset = 0u64;
                 for child in children {
@@ -389,7 +530,7 @@ impl MergePlanIo {
             return Ok(None);
         };
         match plan {
-            Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => {
+            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
                 Self::decode_struct_validity(data, rows, bufs, canonical_slots, col_cache, exec_ctx)
             }
             Plan::Struct { fields, .. } => {
@@ -413,6 +554,46 @@ impl MergePlanIo {
                 } else {
                     let dt = chunks[0].dtype().clone();
                     ChunkedArray::try_new(chunks, dt)?.into_array()
+                };
+                Ok(Some(arr.execute::<BoolArray>(exec_ctx)?))
+            }
+            Plan::Sequence(seq) => {
+                let mut parts = Vec::new();
+                let mut saw_validity = false;
+                let start_idx = seq.child_index_at_row(bounds.start).unwrap_or(seq.len());
+                for i in start_idx..seq.len() {
+                    let cr = seq.child_row_range(i);
+                    if cr.start >= bounds.end {
+                        break;
+                    }
+                    let local = rows.intersect(&RowSet::from_range(cr.clone()));
+                    if !local.is_empty() {
+                        let shifted = Self::shift_row_set_left(&local, cr.start);
+                        let child = seq.materialize(i, None)?;
+                        if let Some(b) = Self::decode_struct_validity(
+                            &child,
+                            &shifted,
+                            bufs,
+                            canonical_slots,
+                            col_cache,
+                            exec_ctx,
+                        )? {
+                            saw_validity = true;
+                            parts.push(b.into_array());
+                        } else {
+                            let n = usize::try_from(shifted.len()).unwrap_or(0);
+                            parts.push(BoolArray::from_iter(std::iter::repeat_n(true, n)).into_array());
+                        }
+                    }
+                }
+                if !saw_validity || parts.is_empty() {
+                    return Ok(None);
+                }
+                let arr = if parts.len() == 1 {
+                    parts.remove(0)
+                } else {
+                    let dt = parts[0].dtype().clone();
+                    ChunkedArray::try_new(parts, dt)?.into_array()
                 };
                 Ok(Some(arr.execute::<BoolArray>(exec_ctx)?))
             }

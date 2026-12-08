@@ -14,6 +14,22 @@
 //! 3. **Soundness guards**: `has_nulls == true` blocks unsafe `PassthroughZone` emission, and
 //!    `SortDirection::Descending` + `String` sort keys merge accurately through `IoScheduler`.
 
+#![allow(
+    clippy::absolute_paths,
+    clippy::cast_possible_truncation,
+    clippy::clone_on_ref_ptr,
+    clippy::cognitive_complexity,
+    clippy::expect_used,
+    clippy::many_single_char_names,
+    clippy::new_ret_no_self,
+    clippy::panic,
+    clippy::redundant_clone,
+    clippy::tests_outside_test_module,
+    clippy::type_complexity,
+    clippy::unwrap_used,
+    clippy::use_debug
+)]
+
 use std::collections::BTreeMap;
 use std::future::poll_fn;
 use std::ops::Range;
@@ -49,7 +65,7 @@ use scandal::io::{
 };
 use scandal::kernel::{MergePolicy, NullsOrder, SortDirection, SortOrder};
 use scandal::merge::{CombineMode, Merge, MergeKey, MergeProgress, MergeState, MergeStats};
-use scandal::plan::{ColMask, FieldId, IoCx, Plan, RowSpace};
+use scandal::plan::{ColMask, FieldId, IoCx, Plan};
 use scandal::scan::{OrderMode, Progress, Scan};
 use scandal_vortex::{VortexMergeExt, VortexMergeRun, VortexPlanBuilder};
 
@@ -319,19 +335,12 @@ fn materialize_passthrough_for_oracle(
     objects: &FxHashMap<String, ByteBuffer>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Vec<LsmRow>> {
-    let bp = Arc::new(Blueprint::compile(
-        None,
-        ColMask::all(),
-        Vec::new(),
-        RowSpace::Dense,
-    ));
+    let bp = Arc::new(Blueprint::project_all(plan.dtype(), None));
     let scan = Scan::open_with_scheduler(plan, bp, Arc::clone(scheduler), OrderMode::RowOrdered);
     let mut w = scan.worker();
     let mut all_rows = Vec::new();
-    let mut now = 1_000u64;
     loop {
-        now += 1_000;
-        match w.step(now)? {
+        match w.step()? {
             Progress::Batch(arr) => all_rows.extend(decode_lsm_rows(&arr, ctx)?),
             Progress::Yield => {}
             Progress::Blocked(_) => {
@@ -407,19 +416,12 @@ fn measure_full_3file_scan_io(
     let (scheduler, obj_map, runs, _open_m) = open_vortex_runs_on_shared_scheduler(session, files)?;
     let mut total = PumpMetrics::default();
     for vr in runs {
-        let bp = Arc::new(Blueprint::compile(
-            None,
-            ColMask::all(),
-            Vec::new(),
-            RowSpace::Dense,
-        ));
+        let bp = Arc::new(Blueprint::project_all(vr.plan.dtype(), None));
         let scan =
             Scan::open_with_scheduler(vr.plan, bp, Arc::clone(&scheduler), OrderMode::RowOrdered);
         let mut w = scan.worker();
-        let mut now = 1_000u64;
         loop {
-            now += 1_000;
-            match w.step(now)? {
+            match w.step()? {
                 Progress::Batch(_) | Progress::Yield => {}
                 Progress::Blocked(_) => {
                     let m = pump_multi_object_scheduler(&scheduler, &obj_map);

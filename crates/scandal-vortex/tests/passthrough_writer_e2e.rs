@@ -17,6 +17,21 @@
 //! 4. Asserts **100% bit-exact row & value parity** against an in-memory reference oracle AND
 //!    asserts `write_stats.passthrough_zones > 0` and **`write_stats.passthrough_bytes_copied > 0`**!
 
+#![allow(
+    clippy::absolute_paths,
+    clippy::cast_possible_truncation,
+    clippy::clone_on_ref_ptr,
+    clippy::cognitive_complexity,
+    clippy::expect_used,
+    clippy::many_single_char_names,
+    clippy::panic,
+    clippy::redundant_clone,
+    clippy::tests_outside_test_module,
+    clippy::type_complexity,
+    clippy::unwrap_used,
+    clippy::use_debug
+)]
+
 use std::collections::BTreeMap;
 use std::future::poll_fn;
 use std::sync::Arc;
@@ -51,12 +66,12 @@ use vortex_layout::layouts::zoned::Zoned;
 use vortex_layout::session::LayoutSession;
 use vortex_session::VortexSession;
 
-use scandal::compile::{Blueprint, CompareMode, CompareOp, PredicateExpr};
+use scandal::compile::Blueprint;
 use scandal::host::{HostIoDriver, LocalFileDriver, MemoryObjectDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::kernel::{MergePolicy, SortOrder};
 use scandal::merge::{CombineMode, Merge};
-use scandal::plan::{ColMask, FieldId, IoCx, RowSpace};
+use scandal::plan::{ColMask, FieldId, IoCx, bound};
 use scandal::scan::{OrderMode, Progress, Scan};
 use scandal_vortex::{
     PassthroughRunSource, VortexMergeExt, VortexMergeRun, VortexPassthroughWriter,
@@ -324,28 +339,25 @@ async fn read_with_scandal_vortex(
         .register_file(oid, path)
         .map_err(|e| vortex_err!("register_file failed: {e}"))?;
 
+    let root_dt = DType::Struct(
+        vortex_array::dtype::StructFields::new(
+            ["key", "seq", "metric", "payload"].into_iter().collect(),
+            vec![
+                DType::Primitive(vortex_array::dtype::PType::I64, Nullability::NonNullable),
+                DType::Primitive(vortex_array::dtype::PType::I64, Nullability::NonNullable),
+                DType::Primitive(vortex_array::dtype::PType::F64, Nullability::NonNullable),
+                DType::Utf8(Nullability::NonNullable),
+            ],
+        ),
+        Nullability::NonNullable,
+    );
     let pred = key_filter.map(|(lo, hi)| {
-        PredicateExpr::And(vec![
-            PredicateExpr::Compare {
-                col: FieldId(0),
-                op: CompareOp::Gte,
-                mode: CompareMode::TotalOrder,
-                lit: lo.into(),
-            },
-            PredicateExpr::Compare {
-                col: FieldId(0),
-                op: CompareOp::Lte,
-                mode: CompareMode::TotalOrder,
-                lit: hi.into(),
-            },
-        ])
+        bound::and(
+            bound::gt_eq(bound::col("key", root_dt.clone()), bound::lit(lo)),
+            bound::lt_eq(bound::col("key", root_dt.clone()), bound::lit(hi)),
+        )
     });
-    let bp = Arc::new(Blueprint::compile(
-        pred.as_ref(),
-        ColMask::all(),
-        Vec::new(),
-        RowSpace::Dense,
-    ));
+    let bp = Arc::new(Blueprint::compile(&root_dt, pred, ColMask::all())?);
 
     let scope = scheduler.scope();
     let mut io_sess = scheduler.session(&scope);
@@ -379,10 +391,8 @@ async fn read_with_scandal_vortex(
     let mut w = scan.worker();
     let mut ctx = session.create_execution_ctx();
     let mut rows = Vec::new();
-    let mut now = 1_000_u64;
     loop {
-        now += 1_000;
-        match w.step(now)? {
+        match w.step()? {
             Progress::Batch(arr) => rows.extend(decode_compact_rows(&arr, &mut ctx)?),
             Progress::Yield => {}
             Progress::Blocked(_) => {

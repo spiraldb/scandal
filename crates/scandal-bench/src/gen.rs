@@ -13,6 +13,7 @@ use arrow_schema::{DataType, Field, Fields, Schema};
 use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
+use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::stream::ArrayStreamAdapter;
 use vortex_arrow::ArrowSessionExt;
 use vortex_file::VortexWriteOptions;
@@ -98,6 +99,59 @@ impl DatasetGen {
         };
         Self::write_parquet_with_rg(&parquet, &batch, max_rg)?;
         Ok(parquet)
+    }
+
+    /// Returns the Vortex `DType::Struct` for `LineitemSf01` / `LineitemSf1`.
+    #[must_use]
+    pub fn lineitem_dtype() -> DType {
+        DType::struct_(
+            [
+                (
+                    "l_shipdate",
+                    DType::Primitive(PType::I32, Nullability::NonNullable),
+                ),
+                (
+                    "l_discount",
+                    DType::Primitive(PType::F64, Nullability::NonNullable),
+                ),
+                (
+                    "l_quantity",
+                    DType::Primitive(PType::F64, Nullability::NonNullable),
+                ),
+                (
+                    "l_extendedprice",
+                    DType::Primitive(PType::F64, Nullability::NonNullable),
+                ),
+                ("l_returnflag", DType::Utf8(Nullability::NonNullable)),
+                ("l_linestatus", DType::Utf8(Nullability::NonNullable)),
+                ("l_comment", DType::Utf8(Nullability::NonNullable)),
+            ],
+            Nullability::NonNullable,
+        )
+    }
+
+    /// Returns the Vortex `DType::Struct` for `Clickbench1M` / `clickbench_10m`.
+    #[must_use]
+    pub fn clickbench_dtype() -> DType {
+        DType::struct_(
+            [
+                (
+                    "EventTime",
+                    DType::Primitive(PType::I64, Nullability::NonNullable),
+                ),
+                (
+                    "WatchID",
+                    DType::Primitive(PType::I64, Nullability::NonNullable),
+                ),
+                (
+                    "UserID",
+                    DType::Primitive(PType::I64, Nullability::NonNullable),
+                ),
+                ("URL", DType::Utf8(Nullability::NonNullable)),
+                ("SearchPhrase", DType::Utf8(Nullability::NonNullable)),
+            ],
+            Nullability::NonNullable,
+        )
     }
 
     const fn stem(kind: DatasetKind) -> &'static str {

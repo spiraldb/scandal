@@ -76,6 +76,14 @@ pub struct IoSession {
     pub(crate) releasing: Vec<(ReadTarget, MemoryPlacement)>,
     pub(crate) local_ready: Vec<Completion>,
     bytes_held: Arc<AtomicUsize>,
+    pub(crate) flushed_fetches: Arc<AtomicUsize>,
+    active_sessions: Arc<AtomicUsize>,
+}
+
+impl Drop for IoSession {
+    fn drop(&mut self) {
+        self.active_sessions.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl fmt::Debug for IoSession {
@@ -91,7 +99,8 @@ impl fmt::Debug for IoSession {
 }
 
 impl IoSession {
-    pub(crate) fn new(id: SessionId, scope_id: ScopeId) -> Self {
+    pub(crate) fn new(id: SessionId, scope_id: ScopeId, active_sessions: Arc<AtomicUsize>) -> Self {
+        active_sessions.fetch_add(1, Ordering::AcqRel);
         Self {
             id,
             scope_id,
@@ -103,7 +112,14 @@ impl IoSession {
             releasing: Vec::with_capacity(32),
             local_ready: Vec::new(),
             bytes_held: Arc::new(AtomicUsize::new(0)),
+            flushed_fetches: Arc::new(AtomicUsize::new(0)),
+            active_sessions,
         }
+    }
+
+    #[inline]
+    pub(crate) fn flushed_fetches_counter(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.flushed_fetches)
     }
 
     /// Unique identifier of this session.
@@ -120,12 +136,13 @@ impl IoSession {
         self.scope_id
     }
 
-    /// Allocates a fresh session-unique `IoRequestId`.
+    /// Allocates a fresh session-unique `IoRequestId` (bits `61..40` carry 22-bit `SessionId` /
+    /// `DeviceId`, keeping bit 62 clear for `SCOPE_RETAIN_TAG`).
     #[inline]
     pub fn next_request_id(&mut self) -> IoRequestId {
         let seq = self.next_req_seq;
         self.next_req_seq = self.next_req_seq.wrapping_add(1);
-        IoRequestId((((self.id.0 as u64) & 0x007F_FFFF) << 40) | (seq & 0x00FF_FFFF_FFFF))
+        IoRequestId((((self.id.0 as u64) & 0x003F_FFFF) << 40) | (seq & 0x00FF_FFFF_FFFF))
     }
 
     /// Stages a single `IoRequest` into the local submit buffer (zero locks).
@@ -149,22 +166,11 @@ impl IoSession {
         request_id
     }
 
-    /// Stages an entire [`ReadBatchBuilder`] (`Fetch` reads at `priority` + sibling `Announce` hints)
-    /// into a single-allocation [`ReadBatch`] for $O(1)$ completion wake (`R12`, `S2`) with zero
-    /// side-map allocations!
+    /// Stages an entire [`ReadBatchBuilder`] (`Fetch` reads at `priority` + sibling `Announce` hints,
+    /// preserving per-slot `retain_in_scope` flags) into a single-allocation [`ReadBatch`] for $O(1)$
+    /// completion wake (`R12`, `S2`) with zero side-map allocations!
     pub fn submit_batch(&mut self, builder: ReadBatchBuilder, priority: Priority) -> ReadBatch {
-        let (batch, fetches, announces) = builder.build_parts_placed();
-        self.submits.reserve(fetches.len() + announces.len());
-        for (idx, (target, placement)) in fetches.into_iter().enumerate() {
-            let req = IoRequest::new(self.next_request_id(), target, IoIntent::Fetch(priority))
-                .with_placement(placement);
-            let slot_id = BatchSlotId(u32::try_from(idx).unwrap_or(u32::MAX));
-            self.submits.push((req, Some((batch.clone(), slot_id))));
-        }
-        for (target, placement) in announces {
-            let _ = self.submit_placed(target, IoIntent::Announce, placement);
-        }
-        batch
+        builder.submit_into(self, priority)
     }
 
     /// Stages withdrawal / release of `Announce` or `Held` interest on `target` (zero locks).

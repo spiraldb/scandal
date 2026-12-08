@@ -1,7 +1,7 @@
 // Headless checks for the explainer (no browser): node docs/explainer/tools/smoke.js [page.html ...]
 // Loads data.js, glossary.js, glossary/*.js, shell.js and fig.js in a vm without a DOM, then checks
 // each page's data-num keys and fallbacks, data-label ids, .term slugs, in-code crate labels,
-// thread-table drift, Q6 derived values against Fig.q6Zones, and the coalesce port.
+// thread-table drift and Q6 derived values against Fig.q6Zones.
 "use strict";
 const fs = require("fs"), path = require("path"), vm = require("vm");
 const dir = path.resolve(__dirname, "..");
@@ -37,10 +37,38 @@ for (const [k, e] of Object.entries(D.canon)) {
 }
 ok(Object.keys(D.canon).length + " canon entries have src");
 
-// 4. Coalesce port: object-store preset merges near ranges, splits far ones, skips oversized.
-const MiB = 1 << 20;
-const r = Fig.coalesce([{ start: 0, end: MiB }, { start: 1.5 * MiB, end: 2 * MiB }, { start: 10 * MiB, end: 11 * MiB }, { start: 2.2 * MiB, end: 30 * MiB }], Fig.coalesce.presets.object_store);
-(r.length === 3 && r[0].members.join() === "0,1" && r[1].members.join() === "2" && r[2].members.join() === "3" ? ok : fail)("coalesce object_store: " + JSON.stringify(r.map((x) => x.members)));
+// 3b. Every src is "file[:line] :: exact substring" and the substring exists in the current file.
+//     Several sources are joined with "; ". Files outside the repo (~/...) only warn when absent.
+const root = path.resolve(dir, "..", "..");
+const fileCache = {};
+const readSrc = (f) => {
+  const ext = f.startsWith("~/");
+  const p = ext ? path.join(process.env.HOME || "", f.slice(2)) : path.join(root, f);
+  if (!(p in fileCache)) { try { fileCache[p] = fs.statSync(p).isFile() ? fs.readFileSync(p, "utf8") : null; } catch (e) { fileCache[p] = null; } }
+  return { text: fileCache[p], ext };
+};
+let srcBad = 0;
+for (const [k, e] of Object.entries(D.canon)) {
+  for (const part of e.src.split(/;\s+(?=[\w\/.~\-]+(?::[\d~\-]+)? ::)/)) {
+    const m = part.match(/^(.+?) :: ([\s\S]+)$/);
+    if (!m) { fail(`canon ${k}: src "${part.slice(0, 60)}" is not "file :: substring"`); srcBad++; continue; }
+    const f = m[1].trim().replace(/:[~\d\-]+$/, ""), r = readSrc(f);
+    if (r.text === null) { if (r.ext) warnings.push(`canon ${k}: external source ${f} not found`); else { fail(`canon ${k}: src file ${f} not found`); srcBad++; } }
+    else if (!r.text.includes(m[2])) { fail(`canon ${k}: "${m[2].slice(0, 60)}" not found in ${f}`); srcBad++; }
+  }
+}
+if (!srcBad) ok("every canon src substring exists in its file");
+
+// 3c. Units and Q6 consistency: GETs are GETs now, and the Q6 values agree with each other.
+for (const [k, e] of Object.entries(D.canon)) if (/range request/i.test(e.unit)) fail(`canon ${k} still counts "range requests"`);
+const q = (k) => D.canon[k].v;
+const near = (a, b, tol) => Math.abs(a - b) <= tol;
+(near(q("q6.s3.df_parquet.ms") / q("q6.s3.scandal_pq.ms"), q("q6.s3.speedup_pq"), 0.01) ? ok : fail)("q6.s3.speedup_pq = df_parquet.ms / scandal_pq.ms");
+(near(q("q6.s3.df_parquet.ms") / q("q6.s3.scandal_vx.ms"), q("q6.s3.speedup_vx"), 0.01) ? ok : fail)("q6.s3.speedup_vx = df_parquet.ms / scandal_vx.ms");
+(near(q("q6.s3.scandal_vx.ms") / q("q6.s3.scandal_pq.ms"), q("q6.s3.pq_vs_vx_ratio"), 0.01) ? ok : fail)("q6.s3.pq_vs_vx_ratio = scandal_vx.ms / scandal_pq.ms");
+(near(q("q6.nvme.scandal_pq.ms") / q("q6.nvme.scandal_vx.ms"), q("q6.nvme.vx_vs_pq_ratio"), 0.01) ? ok : fail)("q6.nvme.vx_vs_pq_ratio = pq.ms / vx.ms");
+const q6row = D.tpch.perQuery[5];
+(q6row.s3.df_parquet_ms === q("q6.s3.df_parquet.ms") && q6row.s3.pq_gets === q("q6.s3.scandal_pq.gets") && q6row.s3.vx_gets === q("q6.s3.scandal_vx.gets") && q6row.s3.df_parquet_gets === q("q6.s3.df_parquet.gets") ? ok : fail)("tpch.perQuery Q6 row agrees with the q6.s3 canon keys");
 
 // 5. Pages.
 const pages = process.argv.slice(2).length ? process.argv.slice(2) : ["index.html", "glossary.html", "_template.html"];

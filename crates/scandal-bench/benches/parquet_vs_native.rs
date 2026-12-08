@@ -1,6 +1,6 @@
 //! Head-to-head benchmark: `scandal-parquet` vs `parquet-rs` across NVMe (`1..16` threads)
 //! and `ThrottledObjectStore` (`s3_50ms`: 50ms TTFB, 100 MB/s), including:
-//! - Selective `l_shipdate + l_discount` float pruning (`CompareMode::Float` without `NanCount`),
+//! - Selective `l_shipdate + l_discount` float pruning (`FloatOrder::Ieee754` without `NanCount`),
 //! - ClickBench `LIKE '%vortex%'` (`Plan::Dict` + `memchr::memmem::Finder` + skipped string decode),
 //! - Tier-1.5 `clickbench_10m` (`10,000,000` rows) 1..16T NVMe scaling with `IoIntent::Prefetch`.
 
@@ -28,12 +28,15 @@ use parquet::arrow::{ArrowWriter, ProjectionMask};
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::metadata::PageIndexPolicy;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
-use scandal::compile::{AggFloatOrder, AggKind, Blueprint, CompareMode, CompareOp, PredicateExpr};
+use scandal::compile::Blueprint;
 use scandal::io::ReadBatchBuilder;
+use scandal::plan::{
+    AggRequest, AggregateFnVTableExt, CompareOperator, FloatOrder, NumericalAggregateOpts,
+    ScalarCompareMode, and, col, compare_with_mode, gt_eq, like, lit,
+};
 use scandal::{
     ByteRead, CoalesceConfig, ColMask, FieldId, IoCx, IoIntent, IoLimits, IoRequest, IoScheduler,
-    ObjectIdentity, ObjectSpec, OrderMode, Plan, Priority, Progress, ReadResult, RowSet, RowSpace,
-    Scan, WorkerStats,
+    ObjectIdentity, ObjectSpec, OrderMode, Plan, Priority, Progress, ReadResult, RowSet, Scan,
 };
 use scandal_bench::{DatasetGen, DatasetKind, RunMetrics, ThrottledObjectStore};
 use scandal_parquet::{ParquetPlanBuilder, ParquetSession};
@@ -66,7 +69,7 @@ impl Wake for ThreadUnparker {
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum FilterKind {
     None,
-    /// `l_shipdate >= 10400 AND l_discount < 0.03` (`CompareMode::Float` without `NanCount`).
+    /// `l_shipdate >= 10400 AND l_discount < 0.03` (`FloatOrder::Ieee754` without `NanCount`).
     LineitemShipDiscount,
     /// `SearchPhrase LIKE '%vortex%' AND URL LIKE '%vortex%'` (`Plan::Dict` + `Finder` + skipped decode).
     ClickbenchLikeVortex,
@@ -700,63 +703,67 @@ async fn bench_parquet_rs(
     Ok(rows)
 }
 
-fn build_blueprint(spec: &QuerySpec) -> Arc<Blueprint> {
-    let proj_mask = ColMask::from_indices(spec.project_cols.iter().copied().map(FieldId).collect());
-    let (filter, aggs) = match spec.filter_kind {
-        FilterKind::None => (None, Vec::new()),
-        FilterKind::LineitemShipDiscount => (
-            Some(PredicateExpr::And(vec![
-                PredicateExpr::Compare {
-                    op: CompareOp::Gte,
-                    mode: CompareMode::TotalOrder,
-                    col: FieldId(0),
-                    lit: Scalar::from(10_400_i32),
-                },
-                PredicateExpr::Compare {
-                    op: CompareOp::Lt,
-                    mode: CompareMode::Float,
-                    col: FieldId(1),
-                    lit: Scalar::from(0.03_f64),
-                },
-            ])),
-            Vec::new(),
-        ),
-        FilterKind::ClickbenchLikeVortex => (
-            Some(PredicateExpr::And(vec![
-                PredicateExpr::Contains {
-                    col: FieldId(4),
-                    needle: Arc::from("vortex"),
-                },
-                PredicateExpr::Contains {
-                    col: FieldId(3),
-                    needle: Arc::from("vortex"),
-                },
-            ])),
-            Vec::new(),
-        ),
-        FilterKind::LineitemAgg => (
-            None,
-            vec![
-                AggKind::CountStar,
-                AggKind::Min {
-                    col: FieldId(0),
-                    order: AggFloatOrder::TotalOrderNaNHigh,
-                },
-                AggKind::Max {
-                    col: FieldId(0),
-                    order: AggFloatOrder::TotalOrderNaNHigh,
-                },
-            ],
-        ),
-    };
-    Arc::new(Blueprint::compile(
-        filter.as_ref(),
-        proj_mask,
-        aggs,
-        RowSpace::Dense,
-    ))
+fn build_pre_open_blueprint(
+    spec: &QuerySpec,
+    proj_mask: &ColMask,
+) -> BenchResult<Option<Arc<Blueprint>>> {
+    match spec.filter_kind {
+        FilterKind::None => Ok(None),
+        FilterKind::LineitemAgg => {
+            use vortex_array::aggregate_fn::fns::{max::Max, min::Min};
+            let lineitem_dt = DatasetGen::lineitem_dtype();
+            let mut aggs = vec![AggRequest::row_count()];
+            if let Ok(r) = AggRequest::top_field(
+                &lineitem_dt,
+                FieldId(0),
+                Min.bind(NumericalAggregateOpts::default()),
+            ) {
+                aggs.push(r);
+            }
+            if let Ok(r) = AggRequest::top_field(
+                &lineitem_dt,
+                FieldId(0),
+                Max.bind(NumericalAggregateOpts::default()),
+            ) {
+                aggs.push(r);
+            }
+            Ok(Some(Arc::new(Blueprint::compile_aggregates(None, aggs))))
+        }
+        FilterKind::LineitemShipDiscount => {
+            let dt = DatasetGen::lineitem_dtype();
+            let flt = and(
+                gt_eq(col("l_shipdate"), lit(10_400_i32)),
+                compare_with_mode(
+                    CompareOperator::Lt,
+                    ScalarCompareMode::new(FloatOrder::Ieee754),
+                    col("l_discount"),
+                    lit(0.03_f64),
+                ),
+            )
+            .bind(&dt)?;
+            Ok(Some(Arc::new(Blueprint::compile(
+                &dt,
+                Some(flt),
+                proj_mask.clone(),
+            )?)))
+        }
+        FilterKind::ClickbenchLikeVortex => {
+            let dt = DatasetGen::clickbench_dtype();
+            let flt = and(
+                like(col("SearchPhrase"), lit("%vortex%")),
+                like(col("URL"), lit("%vortex%")),
+            )
+            .bind(&dt)?;
+            Ok(Some(Arc::new(Blueprint::compile(
+                &dt,
+                Some(flt),
+                proj_mask.clone(),
+            )?)))
+        }
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn bench_scandal_parquet(
     session: &VortexSession,
     spec: &QuerySpec,
@@ -876,7 +883,8 @@ async fn run_single_scandal_parquet(
         Some(file_len),
     ));
 
-    let blueprint = build_blueprint(spec);
+    let proj_mask = ColMask::from_indices(spec.project_cols.iter().copied().map(FieldId).collect());
+    let pre_blueprint = build_pre_open_blueprint(spec, &proj_mask)?;
 
     #[cfg(unix)]
     let local_fd: Option<(Arc<File>, u64)> = match local_path {
@@ -899,15 +907,16 @@ async fn run_single_scandal_parquet(
         } else {
             Some(65_536)
         };
+        let open_cols = pre_blueprint
+            .as_ref()
+            .map_or(&proj_mask, |bp| &bp.masks.total_cols);
+        let open_conjuncts = pre_blueprint
+            .as_ref()
+            .map_or(&[][..], |bp| bp.conjuncts.as_slice());
         let open_fut = ParquetPlanBuilder::new(session.clone(), obj_id)
             .with_target_morsel_rows(morsel_target)
             .with_skip_offset_index(is_agg)
-            .open_pruned(
-                file_len,
-                &blueprint.masks.total_cols,
-                &blueprint.conjuncts,
-                &mut io_cx,
-            );
+            .open_pruned(file_len, open_cols, open_conjuncts, &mut io_cx);
         drive_open_future(
             open_fut,
             &scheduler,
@@ -919,6 +928,10 @@ async fn run_single_scandal_parquet(
         )
         .await?
     };
+    let blueprint = match pre_blueprint {
+        Some(bp) => bp,
+        None => Arc::new(Blueprint::compile(plan.dtype(), None, proj_mask)?),
+    };
 
     if is_agg {
         let scan = Arc::new(Scan::open_with_scheduler(
@@ -929,8 +942,7 @@ async fn run_single_scandal_parquet(
         ));
         let mut w = scan.worker();
         loop {
-            let now_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            match w.step(now_ns)? {
+            match w.step()? {
                 Progress::Batch(_) | Progress::Yield => {}
                 Progress::Blocked(_) => {
                     return Err("expected 0 leaf I/O on 0-I/O lineitem_agg!".into());
@@ -938,27 +950,29 @@ async fn run_single_scandal_parquet(
                 Progress::Done => break,
             }
         }
-        let scalars = w.agg_state().clone().finish();
+        let scalars = w.finish_aggregates()?;
         if scalars.first() != Some(&Scalar::from(600_000_u64))
-            || scalars.get(1) != Some(&Scalar::from(8_000.0_f64))
-            || scalars.get(2) != Some(&Scalar::from(10_505.0_f64))
+            || scalars.get(1)
+                != Some(&Scalar::primitive(
+                    8_000_i32,
+                    vortex_array::dtype::Nullability::Nullable,
+                ))
+            || scalars.get(2)
+                != Some(&Scalar::primitive(
+                    10_505_i32,
+                    vortex_array::dtype::Nullability::Nullable,
+                ))
         {
             return Err(format!("scandal-parquet lineitem_agg mismatch: {scalars:?}").into());
         }
-        let st = w.stats();
         let elapsed = t0.elapsed();
         let wall_ms = elapsed.as_secs_f64() * 1000.0;
-        let total_ns = st
-            .cpu_work_ns
-            .saturating_add(st.io_blocked_ns)
-            .saturating_add(st.frontier_blocked_ns)
-            .max(1) as f64;
         return Ok(RunMetrics {
             wall_ms,
             rows: 600_000,
             rows_per_sec: 600_000.0 / elapsed.as_secs_f64().max(1e-9),
-            cpu_util_pct: (st.cpu_work_ns as f64) * 100.0 / total_ns,
-            io_wait_pct: (st.io_blocked_ns as f64) * 100.0 / total_ns,
+            cpu_util_pct: 100.0,
+            io_wait_pct: 0.0,
             frontier_wait_pct: 0.0,
             budget_wait_pct: 0.0,
         });
@@ -1016,8 +1030,6 @@ async fn run_single_scandal_parquet(
     let mut total_rows = 0_u64;
     let mut total_cpu = 0_u64;
     let mut total_io = 0_u64;
-    let mut total_frontier = 0_u64;
-    let mut total_budget = 0_u64;
 
     // On sub-2MiB NVMe files (`lineitem_sf01` 137 KiB, `lineitem_flt`, `statpopgen_5k`), drain
     // queued `Prefetch` reads inline in ~15us with zero extra thread spawn; on >=2MiB NVMe files
@@ -1086,12 +1098,11 @@ async fn run_single_scandal_parquet(
     };
 
     if is_local && workers_n == 1 {
-        let (st, arrow_rows) = run_worker_blocking(&scan, session, local_fd.as_ref(), t0)?;
-        total_rows = u64::try_from(arrow_rows).unwrap_or(st.rows_emitted);
-        total_cpu = st.cpu_work_ns;
-        total_io = st.io_blocked_ns;
-        total_frontier = st.frontier_blocked_ns;
-        total_budget = st.budget_blocked_ns;
+        let (rows_emitted, cpu_ns, wait_ns, arrow_rows) =
+            run_worker_blocking(&scan, session, local_fd.as_ref())?;
+        total_rows = u64::try_from(arrow_rows).unwrap_or(rows_emitted);
+        total_cpu = cpu_ns;
+        total_io = wait_ns;
     } else {
         let mut handles = Vec::with_capacity(workers_n);
         for _ in 0..workers_n {
@@ -1099,7 +1110,7 @@ async fn run_single_scandal_parquet(
             let sess_w = session.clone();
             let local_fd_w = local_fd.clone();
             handles.push(tokio::task::spawn_blocking(move || {
-                run_worker_blocking(&scan_w, &sess_w, local_fd_w.as_ref(), t0)
+                run_worker_blocking(&scan_w, &sess_w, local_fd_w.as_ref())
             }));
         }
 
@@ -1166,13 +1177,11 @@ async fn run_single_scandal_parquet(
         }
 
         for h in handles {
-            let (st, arrow_rows) = h.await??;
+            let (rows_emitted, cpu_ns, wait_ns, arrow_rows) = h.await??;
             total_rows =
-                total_rows.saturating_add(u64::try_from(arrow_rows).unwrap_or(st.rows_emitted));
-            total_cpu = total_cpu.saturating_add(st.cpu_work_ns);
-            total_io = total_io.saturating_add(st.io_blocked_ns);
-            total_frontier = total_frontier.saturating_add(st.frontier_blocked_ns);
-            total_budget = total_budget.saturating_add(st.budget_blocked_ns);
+                total_rows.saturating_add(u64::try_from(arrow_rows).unwrap_or(rows_emitted));
+            total_cpu = total_cpu.saturating_add(cpu_ns);
+            total_io = total_io.saturating_add(wait_ns);
         }
     }
 
@@ -1190,19 +1199,15 @@ async fn run_single_scandal_parquet(
     } else {
         0.0
     };
-    let total_ns = total_cpu
-        .saturating_add(total_io)
-        .saturating_add(total_frontier)
-        .saturating_add(total_budget)
-        .max(1) as f64;
+    let total_ns = total_cpu.saturating_add(total_io).max(1) as f64;
     Ok(RunMetrics {
         wall_ms,
         rows: total_rows,
         rows_per_sec,
         cpu_util_pct: (total_cpu as f64) * 100.0 / total_ns,
         io_wait_pct: (total_io as f64) * 100.0 / total_ns,
-        frontier_wait_pct: (total_frontier as f64) * 100.0 / total_ns,
-        budget_wait_pct: (total_budget as f64) * 100.0 / total_ns,
+        frontier_wait_pct: 0.0,
+        budget_wait_pct: 0.0,
     })
 }
 
@@ -1210,8 +1215,7 @@ fn run_worker_blocking(
     scan: &Scan,
     session: &VortexSession,
     local_fd: Option<&(Arc<File>, u64)>,
-    t0: Instant,
-) -> vortex::error::VortexResult<(WorkerStats, usize)> {
+) -> vortex::error::VortexResult<(u64, u64, u64, usize)> {
     let mut w = scan.worker();
     let mut exec_ctx = session.create_execution_ctx();
     let export_opts = ArrowExportOptions::default().with(CompactBuffers(false));
@@ -1219,9 +1223,14 @@ fn run_worker_blocking(
     let waker = Waker::from(unparker);
     let mut arrow_rows = 0usize;
     let mut inline_reads = Vec::new();
+    let mut cpu_ns = 0_u64;
+    let mut wait_ns = 0_u64;
     loop {
-        let now_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        match w.step(now_ns)? {
+        let step_t0 = Instant::now();
+        let step = w.step()?;
+        cpu_ns = cpu_ns
+            .saturating_add(u64::try_from(step_t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        match step {
             Progress::Batch(arr) => {
                 let arrow = arr.execute_arrow_with_options(None, &export_opts, &mut exec_ctx)?;
                 let rb = RecordBatch::from(arrow.as_struct().clone());
@@ -1229,6 +1238,7 @@ fn run_worker_blocking(
             }
             Progress::Yield => {}
             Progress::Blocked(waiter) => {
+                let block_t0 = Instant::now();
                 #[cfg(unix)]
                 if let Some((file, flen)) = local_fd {
                     inline_reads.clear();
@@ -1238,6 +1248,9 @@ fn run_worker_blocking(
                             let res = exec_local_pread(file, *flen, pr.read);
                             scan.scheduler().complete(pr.id, res);
                         }
+                        wait_ns = wait_ns.saturating_add(
+                            u64::try_from(block_t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                        );
                         continue;
                     }
                 }
@@ -1245,17 +1258,20 @@ fn run_worker_blocking(
                 if !waiter.register(waker.clone()) {
                     std::thread::park();
                 }
+                wait_ns = wait_ns.saturating_add(
+                    u64::try_from(block_t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                );
             }
             Progress::Done => break,
         }
     }
-    Ok((w.stats(), arrow_rows))
+    Ok((w.stats().rows_emitted, cpu_ns, wait_ns, arrow_rows))
 }
 
 fn count_plan_morsels(plan: &Plan) -> usize {
     match plan {
         Plan::Concat { children, .. } => children.iter().map(|c| count_plan_morsels(c)).sum(),
-        Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => count_plan_morsels(data),
+        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => count_plan_morsels(data),
         _ => 1,
     }
 }
@@ -1344,11 +1360,12 @@ fn collect_announce_reads(
         }
         Plan::Struct { row_count, fields } => {
             let rows = RowSet::from_range(0..*row_count);
-            for (_, child) in fields.fields(cols)? {
+            let masks = cols.to_field_masks(fields.dtype());
+            for (_, child) in fields.fields(&masks)? {
                 collect_leaf_reads(&child, &rows, out);
             }
         }
-        Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => {
+        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
             collect_announce_reads(data, cols, out)?;
         }
         Plan::Concat { children, .. } => {

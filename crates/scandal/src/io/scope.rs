@@ -61,6 +61,15 @@ impl IoScope {
     pub fn record_touched(&self, object: ObjectId) {
         self.touched.lock().insert(object);
     }
+
+    /// Synchronously purges all `Announce`, `Prefetch`, `EntryState::Held`, and gap-slab interests
+    /// recorded under this scope without waiting for all `Arc<IoScope>` clones to drop.
+    pub fn clear(&self) {
+        let objects: Vec<ObjectId> = self.touched.lock().drain().collect();
+        if !objects.is_empty() {
+            self.scheduler.drop_scope(self.id, &objects);
+        }
+    }
 }
 
 impl Drop for IoScope {

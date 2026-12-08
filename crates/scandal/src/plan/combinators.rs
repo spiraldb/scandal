@@ -1,10 +1,10 @@
 //! Reusable zero-variant schema-evolution, partition-column, and virtual-column combinators.
 //!
-//! Provides composable [`LeafNode`], [`ZoneSource`], and [`FieldTable`] building blocks without
+//! Provides composable [`LeafNode`], [`EvidenceSource`], and [`FieldTable`] building blocks without
 //! adding any new [`Plan`] enum variants:
-//! - [`ConstantLeaf`] & [`ConstantZoneSource`]: zero-I/O partition/default columns (`dt = '2025-01-01'`,
-//!   `_file_name`, missing `NULL`, Iceberg v3 `initial-default`) with 0-I/O `FalsifyExpr` pruning
-//!   and `SatisfyExpr` filter elision.
+//! - [`ConstantLeaf`] & [`ConstantEvidenceSource`]: zero-I/O partition/default columns (`dt = '2025-01-01'`,
+//!   `_file_name`, missing `NULL`, Iceberg v3 `initial-default`) with 0-I/O `falsify` pruning
+//!   and `satisfy` filter elision.
 //! - [`RowIdLeaf`]: zero-I/O virtual lineage / Iceberg v3 `_row_id` (`base_row_id + row_ordinal`),
 //!   exact across zone pruning, `Plan::Deleted`, and `Plan::Concat` work-stealing.
 //! - [`CastLeaf`] & [`RemapFieldTable`]: `O(K)` table-to-file schema evolution (field-ID remapping,
@@ -28,12 +28,13 @@ use crate::compile::ZoneStats;
 
 use super::Plan;
 use super::traits::{
-    AggOp, AggSpec, ColMask, EvalCx, FieldId, FieldTable, IoCx, IoRequest, LeafNode, ReadBuffers,
-    RowSet, SeekGranularity, StatExpr, Summary, ZoneBounds, ZoneMask, ZoneSource,
+    AggRequest, AggregateFnRef, BoundExpression, EvalCx, EvidenceSource, FieldId, FieldMask,
+    FieldMaskOps, FieldTable, IoCx, IoRequest, LeafNode, ReadBuffers, RowSet, SeekGranularity,
+    ZoneBounds, ZoneMask, extract_top_field_id,
 };
 
 // ============================================================================
-// 1. ConstantLeaf & ConstantZoneSource
+// 1. ConstantLeaf & ConstantEvidenceSource
 // ============================================================================
 
 /// Zero-I/O [`LeafNode`] materializing `ConstantArray::new(value, rows.len())` in $O(1)$ memory.
@@ -98,22 +99,22 @@ impl LeafNode for ConstantLeaf {
     }
 }
 
-/// Zero-I/O [`ZoneSource`] exposing exact `ZoneStats` for one or more constant columns over
+/// Zero-I/O [`EvidenceSource`] exposing exact `ZoneStats` for one or more constant columns over
 /// `[0..row_count)`.
 ///
-/// Pairing [`ConstantZoneSource`] with [`ConstantLeaf`] allows predicates like
+/// Pairing [`ConstantEvidenceSource`] with [`ConstantLeaf`] allows predicates like
 /// `WHERE dt = '2025-01-01'` to:
-/// 1. Prune non-matching partitions (`dt = '2025-01-02'`) in **0 I/O** via `FalsifyExpr`, and
+/// 1. Prune non-matching partitions (`dt = '2025-01-02'`) in **0 I/O** via `falsify`, and
 /// 2. Elide the filter completely on matching partitions (`dt = '2025-01-01'`) in **0 I/O** via
-///    `SatisfyExpr`!
+///    `satisfy`!
 #[derive(Clone, Debug)]
-pub struct ConstantZoneSource {
+pub struct ConstantEvidenceSource {
     row_count: u64,
     cols: FxHashMap<FieldId, (Scalar, ZoneStats)>,
 }
 
-impl ConstantZoneSource {
-    /// Creates a [`ConstantZoneSource`] over `row_count` rows for the given `(FieldId, Scalar)` pairs.
+impl ConstantEvidenceSource {
+    /// Creates a [`ConstantEvidenceSource`] over `row_count` rows for the given `(FieldId, Scalar)` pairs.
     #[must_use]
     pub fn new(row_count: u64, columns: impl IntoIterator<Item = (FieldId, Scalar)>) -> Self {
         let mut cols = FxHashMap::default();
@@ -124,14 +125,14 @@ impl ConstantZoneSource {
         Self { row_count, cols }
     }
 
-    /// Wraps `data` in `Plan::Zoned` with a [`ConstantZoneSource`] over `data.row_count()`.
+    /// Wraps `data` in `Plan::Indexed` with a [`ConstantEvidenceSource`] over `data.row_count()`.
     #[must_use]
     pub fn wrap(
         data: Arc<Plan>,
         columns: impl IntoIterator<Item = (FieldId, Scalar)>,
     ) -> Arc<Plan> {
-        let zones = Arc::new(Self::new(data.row_count(), columns));
-        Arc::new(Plan::Zoned { data, zones })
+        let evidence = Arc::new(Self::new(data.row_count(), columns));
+        Arc::new(Plan::Indexed { data, evidence })
     }
 
     /// Looks up the precomputed [`ZoneStats`] for `col`, if registered.
@@ -141,7 +142,7 @@ impl ConstantZoneSource {
     }
 }
 
-impl ZoneSource for ConstantZoneSource {
+impl EvidenceSource for ConstantEvidenceSource {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
             zone_len: self.row_count.max(1),
@@ -149,60 +150,56 @@ impl ZoneSource for ConstantZoneSource {
         }
     }
 
-    fn zone_stats(&self, zone_idx: usize, col: FieldId) -> Option<&ZoneStats> {
-        if zone_idx == 0 && self.row_count > 0 {
-            self.stats_for(col)
-        } else {
-            None
-        }
-    }
-
-    fn eval_stat_expr(
+    fn bind_zone_stat(
         &self,
-        _expr: &StatExpr,
+        input: &BoundExpression,
+        agg: &AggregateFnRef,
+        stat_dtype: &DType,
         _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<ZoneMask>> {
-        let n = self.zone_bounds().len();
-        ready(Ok(ZoneMask {
-            live: vec![true; n],
-        }))
-        .boxed()
+    ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
+        if self.row_count == 0 {
+            return ready(Ok(None)).boxed();
+        }
+        let Some(col) = extract_top_field_id(input) else {
+            return ready(Ok(None)).boxed();
+        };
+        let Some((val, st)) = self.cols.get(&col) else {
+            return ready(Ok(None)).boxed();
+        };
+        let bounds = self.zone_bounds();
+        let res = ZoneStats::bind_stat_array(
+            std::slice::from_ref(&Some(st.clone())),
+            &bounds,
+            val.dtype(),
+            agg,
+            stat_dtype,
+        );
+        ready(res).boxed()
     }
 
     fn eval_aggregate(
         &self,
-        agg: &AggSpec,
+        req: &AggRequest,
         live_zones: &ZoneMask,
         _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Vec<Summary>>> {
+    ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
         let n = self.zone_bounds().len();
         if n == 0 {
             return ready(Ok(Vec::new())).boxed();
         }
         let is_live = live_zones.live.first().copied().unwrap_or(false);
         if !is_live {
-            return ready(Ok(vec![Summary::Fallback])).boxed();
+            return ready(Ok(vec![None])).boxed();
         }
-        let summary = match (agg.op, agg.column) {
-            (AggOp::Count, None) => Summary::ExactCount(self.row_count),
-            (AggOp::Count, Some(col)) => match self.cols.get(&col) {
-                Some((val, _)) => {
-                    if val.is_null() {
-                        Summary::ExactCount(0)
-                    } else {
-                        Summary::ExactCount(self.row_count)
-                    }
-                }
-                None => Summary::Fallback,
-            },
-            (AggOp::Min | AggOp::Max, Some(col)) => match self.cols.get(&col) {
-                Some((val, st)) if st.is_exact_constant() => scalar_to_exact_f64(val)
-                    .map_or(Summary::Fallback, |v| Summary::Scalar(Scalar::from(v))),
-                _ => Summary::Fallback,
-            },
-            _ => Summary::Fallback,
-        };
-        ready(Ok(vec![summary])).boxed()
+        if req.is_row_count() {
+            let cnt = req.try_satisfy_from_zone_stats(None, self.row_count, None);
+            return ready(Ok(vec![cnt])).boxed();
+        }
+        let partial = req.top_field_id().and_then(|col| {
+            let (val, st) = self.cols.get(&col)?;
+            req.try_satisfy_from_zone_stats(Some(st), self.row_count, Some(val.dtype()))
+        });
+        ready(Ok(vec![partial])).boxed()
     }
 }
 
@@ -246,38 +243,13 @@ fn is_float_nan(s: &Scalar) -> bool {
     }
 }
 
-fn scalar_to_exact_f64(s: &Scalar) -> Option<f64> {
-    let pv = s.as_primitive_opt()?.pvalue()?;
-    match pv {
-        PValue::I8(v) => Some(f64::from(v)),
-        PValue::I16(v) => Some(f64::from(v)),
-        PValue::I32(v) => Some(f64::from(v)),
-        PValue::I64(v) => {
-            #[allow(clippy::cast_precision_loss)]
-            let f = v as f64;
-            (v.unsigned_abs() <= (1_u64 << 53)).then_some(f)
-        }
-        PValue::U8(v) => Some(f64::from(v)),
-        PValue::U16(v) => Some(f64::from(v)),
-        PValue::U32(v) => Some(f64::from(v)),
-        PValue::U64(v) => {
-            #[allow(clippy::cast_precision_loss)]
-            let f = v as f64;
-            (v <= (1_u64 << 53)).then_some(f)
-        }
-        PValue::F16(v) => (!v.is_nan()).then(|| f64::from(v.to_f32())),
-        PValue::F32(v) => (!v.is_nan()).then(|| f64::from(v)),
-        PValue::F64(v) => (!v.is_nan()).then_some(v),
-    }
-}
-
 // ============================================================================
 // 2. RowIdLeaf (Virtual Lineage / Iceberg v3 `_row_id`)
 // ============================================================================
 
 /// Zero-I/O [`LeafNode`] emitting `base_row_id + row_ordinal` directly from `rows: &RowSet`.
 ///
-/// Because `Plan::Zoned`, `Plan::Deleted`, and late-materialization filters preserve uncompacted
+/// Because `Plan::Indexed`, `Plan::Deleted`, and late-materialization filters preserve uncompacted
 /// file-local `[0..row_count)` row ordinals inside `RowSet`, `RowIdLeaf` produces exact row
 /// lineage across zone pruning, deletion vectors, and `Plan::Concat` work-stealing.
 #[derive(Clone, Debug)]
@@ -448,7 +420,7 @@ impl CastLeaf {
     /// - Returns `Arc::clone(plan)` unchanged when a [`Plan::Leaf`] already matches `target_dtype`.
     /// - Pushes the cast onto `values` inside [`Plan::Dict`] (casting $D$ dictionary entries
     ///   instead of $N$ row codes!).
-    /// - Preserves [`Plan::Zoned`], [`Plan::Deleted`], and [`Plan::Concat`] wrappers transparently.
+    /// - Preserves [`Plan::Indexed`], [`Plan::Deleted`], and [`Plan::Concat`] wrappers transparently.
     pub fn wrap_plan(plan: &Arc<Plan>, target_dtype: DType) -> VortexResult<Arc<Plan>> {
         match plan.as_ref() {
             Plan::Leaf(leaf) => {
@@ -466,18 +438,19 @@ impl CastLeaf {
                 values,
                 all_values_referenced,
                 share_id,
+                ..
             } => {
                 let cast_values = Self::wrap_plan(values, target_dtype)?;
-                Ok(Arc::new(Plan::Dict {
-                    codes: Arc::clone(codes),
-                    values: cast_values,
-                    all_values_referenced: *all_values_referenced,
-                    share_id: *share_id,
-                }))
+                Ok(Arc::new(Plan::dict(
+                    Arc::clone(codes),
+                    cast_values,
+                    *all_values_referenced,
+                    *share_id,
+                )))
             }
-            Plan::Zoned { data, zones } => Ok(Arc::new(Plan::Zoned {
+            Plan::Indexed { data, evidence } => Ok(Arc::new(Plan::Indexed {
                 data: Self::wrap_plan(data, target_dtype)?,
-                zones: Arc::clone(zones),
+                evidence: Arc::clone(evidence),
             })),
             Plan::Deleted { data, deletes } => Ok(Arc::new(Plan::Deleted {
                 data: Self::wrap_plan(data, target_dtype)?,
@@ -485,7 +458,6 @@ impl CastLeaf {
             })),
             Plan::Concat {
                 row_count,
-                row_space,
                 children,
                 ..
             } => {
@@ -495,13 +467,17 @@ impl CastLeaf {
                 }
                 Ok(Arc::new(Plan::Concat {
                     row_count: *row_count,
-                    row_space: *row_space,
                     dtype: target_dtype,
                     children: new_children,
                 }))
             }
+            Plan::Sequence(seq) if seq.dtype() == &target_dtype => Ok(Arc::clone(plan)),
+            Plan::Struct { fields, .. } if fields.dtype() == &target_dtype => Ok(Arc::clone(plan)),
+            Plan::List { dtype, .. } if dtype == &target_dtype => Ok(Arc::clone(plan)),
+            Plan::Nested(node) if node.dtype() == &target_dtype => Ok(Arc::clone(plan)),
+            Plan::Lazy(node) if node.dtype() == &target_dtype => Ok(Arc::clone(plan)),
             other => vortex_bail!(
-                "CastLeaf::wrap_plan requires scalar/dict/zoned/concat column plan, got {:?}",
+                "CastLeaf::wrap_plan requires scalar/dict/indexed/concat column plan, got {:?}",
                 other
             ),
         }
@@ -541,7 +517,7 @@ impl LeafNode for CastLeaf {
 }
 
 /// Resolution rule for a single table-schema column in [`RemapFieldTable`].
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FieldMapping {
     /// Resolves to `file_col` in the underlying file [`FieldTable`], automatically inserting
     /// [`CastLeaf`] when the file column's [`DType`] differs from the table column's [`DType`].
@@ -572,7 +548,7 @@ impl RemapFieldTable {
         table_dtype: DType,
         mappings: Vec<FieldMapping>,
     ) -> VortexResult<Self> {
-        let DType::Struct(ref fields, _) = table_dtype else {
+        let DType::Struct(fields, _) = &table_dtype else {
             vortex_bail!(
                 "RemapFieldTable requires DType::Struct table_dtype, got {:?}",
                 table_dtype
@@ -609,41 +585,34 @@ impl FieldTable for RemapFieldTable {
         &self.table_dtype
     }
 
-    fn fields(&self, cols: &ColMask) -> VortexResult<Vec<(FieldId, Arc<Plan>)>> {
-        let DType::Struct(ref struct_fields, _) = self.table_dtype else {
+    fn fields(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+        let DType::Struct(struct_fields, _) = &self.table_dtype else {
             vortex_bail!("RemapFieldTable table_dtype is not Struct");
         };
-        let nfields = struct_fields.nfields();
+        let requested = FieldMaskOps::resolve_struct_indices(&self.table_dtype, masks);
 
-        let requested: Vec<FieldId> = match cols.indices() {
-            Some(ids) => ids.iter().copied().filter(|id| id.0 < nfields).collect(),
-            None => (0..nfields).map(FieldId).collect(),
-        };
-
-        // Batch all required physical file `FieldId`s into ONE `O(K)` call to `self.inner.fields`.
-        let mut phys_ids = Vec::with_capacity(requested.len());
-        for &tid in &requested {
-            if let FieldMapping::Physical(src_id) = self.mappings[tid.0] {
-                phys_ids.push(src_id);
+        // Batch all required physical file field indices into ONE `O(K)` call to `self.inner.fields`.
+        let mut phys_indices = Vec::with_capacity(requested.len());
+        for &t_idx in &requested {
+            if let FieldMapping::Physical(src_id) = self.mappings[t_idx] {
+                phys_indices.push(src_id.0);
             }
         }
-        let phys_plans: FxHashMap<FieldId, Arc<Plan>> = if phys_ids.is_empty() {
+        let phys_plans: FxHashMap<usize, Arc<Plan>> = if phys_indices.is_empty() {
             FxHashMap::default()
         } else {
-            self.inner
-                .fields(&ColMask::from_indices(phys_ids))?
-                .into_iter()
-                .collect()
+            let inner_masks = FieldMaskOps::from_field_indices(self.inner.dtype(), &phys_indices);
+            self.inner.fields(&inner_masks)?.into_iter().collect()
         };
 
         let mut out = Vec::with_capacity(requested.len());
-        for tid in requested {
+        for t_idx in requested {
             let target_dt = struct_fields
-                .field_by_index(tid.0)
-                .ok_or_else(|| vortex_err!("missing struct field {}", tid.0))?;
-            let plan = match &self.mappings[tid.0] {
+                .field_by_index(t_idx)
+                .ok_or_else(|| vortex_err!("missing struct field {t_idx}"))?;
+            let plan = match &self.mappings[t_idx] {
                 FieldMapping::Physical(src_id) => {
-                    let src_plan = phys_plans.get(src_id).ok_or_else(|| {
+                    let src_plan = phys_plans.get(&src_id.0).ok_or_else(|| {
                         vortex_err!(
                             "RemapFieldTable inner FieldTable missing physical {:?}",
                             src_id
@@ -663,7 +632,7 @@ impl FieldTable for RemapFieldTable {
                     RowIdLeaf::with_dtype(*base_row_id, self.row_count, target_dt)?.into_plan()
                 }
             };
-            out.push((tid, plan));
+            out.push((t_idx, plan));
         }
 
         Ok(out)

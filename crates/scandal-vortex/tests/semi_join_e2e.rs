@@ -9,6 +9,23 @@
 //!   exact 0-false-positive / 0-false-negative parity against brute-force oracles, and verified
 //!   zone & physical GET/byte skipping vs full `Scan`.
 
+#![allow(
+    clippy::absolute_paths,
+    clippy::cast_possible_truncation,
+    clippy::clone_on_ref_ptr,
+    clippy::cloned_ref_to_slice_refs,
+    clippy::cognitive_complexity,
+    clippy::expect_used,
+    clippy::many_single_char_names,
+    clippy::panic,
+    clippy::redundant_clone,
+    clippy::tests_outside_test_module,
+    clippy::type_complexity,
+    clippy::unwrap_used,
+    clippy::use_debug,
+    clippy::useless_vec
+)]
+
 use std::future::poll_fn;
 use std::sync::Arc;
 use std::task::Poll;
@@ -42,9 +59,11 @@ use scandal::io::{
     ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, ReadResult,
 };
 use scandal::kernel::{NullsOrder, SortDirection, SortOrder, ZoneKeySpan};
-use scandal::plan::{ColMask, FieldId, IoCx, Plan, RowSpace};
+use scandal::plan::{ColMask, FieldId, IoCx, Plan};
 use scandal::scan::{OrderMode, Progress, Scan};
-use scandal::semi_join::{ProbeKey, ProbeProgress, SemiJoin, SemiJoinOrderMode, SemiJoinStats};
+use scandal::semi_join::{
+    ProbeKey, ProbeProgress, SemiJoin, SemiJoinOrderMode, SemiJoinStats,
+};
 use scandal_vortex::{VortexPlanBuilder, VortexSortedProbeExt};
 
 const ZONE_ROWS: usize = 1_024;
@@ -200,17 +219,12 @@ fn measure_full_scan_io(
 ) -> VortexResult<(usize, PumpStats)> {
     let (scheduler, _obj_id, _footer, plan, mut io_stats) =
         open_vortex_uncoalesced(session, file_bytes, Some(ZONE_ROWS as u64))?;
-    let bp = Arc::new(Blueprint::compile(
-        None,
-        proj_cols,
-        Vec::new(),
-        RowSpace::Dense,
-    ));
+    let bp = Arc::new(Blueprint::compile(plan.dtype(), None, proj_cols)?);
     let scan = Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::Unordered);
     let mut worker = scan.worker();
     let mut total_rows = 0usize;
     loop {
-        match worker.step(0)? {
+        match worker.step()? {
             Progress::Batch(arr) => total_rows += arr.len(),
             Progress::Yield => {}
             Progress::Blocked(_) => {

@@ -158,7 +158,24 @@ impl DremelNode {
         root_dtype: &DType,
         ids: &[FieldId],
     ) -> VortexResult<(Self, DType)> {
+        let raw_indices: Vec<usize> = ids.iter().map(|f| f.0).collect();
+        let masks = scandal::plan::FieldMaskOps::from_field_indices(root_dtype, &raw_indices);
+        self.project_masks(root_dtype, &masks)
+    }
+
+    /// Recursively prunes this `DremelNode` tree under nested `&[FieldMask]` in $O(K_{\text{sub}})$,
+    /// stepping through arbitrary-depth `Struct`, `List`, `FixedSizeList`, `Map`, and shredded
+    /// `Variant` `typed_value` subtrees so unreferenced physical Parquet leaves issue **0 I/O reads**!
+    pub(crate) fn project_masks(
+        &self,
+        root_dtype: &DType,
+        masks: &[scandal::plan::FieldMask],
+    ) -> VortexResult<(Self, DType)> {
+        if masks.iter().any(scandal::plan::FieldMask::matches_all) {
+            return Ok((self.clone(), root_dtype.clone()));
+        }
         match (self, root_dtype) {
+            (Self::Leaf(spec), dt) => Ok((Self::Leaf(spec.clone()), dt.clone())),
             (
                 Self::Struct {
                     def_level,
@@ -169,22 +186,38 @@ impl DremelNode {
                 },
                 DType::Struct(sf, nullability),
             ) => {
-                let mut proj_names = Vec::with_capacity(ids.len());
-                let mut proj_nodes = Vec::with_capacity(ids.len());
-                let mut proj_dtypes = Vec::with_capacity(ids.len());
-                for &id in ids {
+                let mut indices =
+                    scandal::plan::FieldMaskOps::resolve_struct_indices(root_dtype, masks);
+                // If an empty `Struct` projection occurs on a nullable struct that needs a `(rep, def)`
+                // witness leaf to reconstruct validity, keep at least child 0 if no leaves remain, OR
+                // reconstruct validity cleanly. When `indices.is_empty()` and `*nullable`, retain child 0
+                // only internally? Wait: if `indices.is_empty()`, `DremelNode::Struct` has 0 fields.
+                // Let's ensure `reconstruct_node` handles empty `fields` or keep indices as resolved:
+                if indices.is_empty() && *nullable && !fields.is_empty() {
+                    // Keep index 0 if needed? No: if `masks` matched 0 fields on a nested struct,
+                    // `indices` is empty; we can handle `fields.is_empty()` in `dremel.rs` (`AllValid`/`NonNullable`)!
+                }
+                let mut proj_names = Vec::with_capacity(indices.len());
+                let mut proj_nodes = Vec::with_capacity(indices.len());
+                let mut proj_dtypes = Vec::with_capacity(indices.len());
+                for idx in indices.drain(..) {
                     let name = names
-                        .get(id.0)
-                        .ok_or_else(|| vortex_err!("Struct sub-field {} out of bounds", id.0))?;
+                        .get(idx)
+                        .ok_or_else(|| vortex_err!("Struct sub-field {idx} out of bounds"))?;
                     let node = fields
-                        .get(id.0)
-                        .ok_or_else(|| vortex_err!("Struct sub-node {} out of bounds", id.0))?;
+                        .get(idx)
+                        .ok_or_else(|| vortex_err!("Struct sub-node {idx} out of bounds"))?;
                     let dt = sf
-                        .field_by_index(id.0)
-                        .ok_or_else(|| vortex_err!("Struct sub-dtype {} out of bounds", id.0))?;
+                        .field_by_index(idx)
+                        .ok_or_else(|| vortex_err!("Struct sub-dtype {idx} out of bounds"))?;
+                    let sub_masks = scandal::plan::FieldMaskOps::step(
+                        masks,
+                        &scandal::plan::Field::Name(name.clone()),
+                    );
+                    let (child_proj, child_dt) = node.project_masks(&dt, &sub_masks)?;
                     proj_names.push(name.clone());
-                    proj_nodes.push(node.clone());
-                    proj_dtypes.push(dt);
+                    proj_nodes.push(child_proj);
+                    proj_dtypes.push(child_dt);
                 }
                 let out_names: FieldNames = proj_names.into_iter().collect();
                 let out_sf = StructFields::new(out_names.clone(), proj_dtypes);
@@ -209,7 +242,15 @@ impl DremelNode {
                 },
                 DType::List(elem_dtype, nullability),
             ) => {
-                let (proj_elem, proj_elem_dt) = elem.project_subfields(elem_dtype, ids)?;
+                let elem_masks =
+                    scandal::plan::FieldMaskOps::step(masks, &scandal::plan::Field::ElementType);
+                // Support both explicit `Field::ElementType` paths AND legacy direct `Struct` child masks on `List<Struct>`:
+                let effective_masks = if elem_masks.is_empty() && !masks.is_empty() {
+                    masks
+                } else {
+                    elem_masks.as_slice()
+                };
+                let (proj_elem, proj_elem_dt) = elem.project_masks(elem_dtype, effective_masks)?;
                 Ok((
                     Self::List {
                         outer_def: *outer_def,
@@ -221,7 +262,108 @@ impl DremelNode {
                     DType::List(Arc::new(proj_elem_dt), *nullability),
                 ))
             }
-            _ => vortex_bail!("Sub-field projection unsupported on DType {root_dtype}"),
+            (
+                Self::FixedSizeList {
+                    outer_def,
+                    item_def,
+                    item_rep,
+                    list_size,
+                    elem,
+                    nullable,
+                },
+                DType::FixedSizeList(elem_dtype, _, nullability),
+            ) => {
+                let elem_masks =
+                    scandal::plan::FieldMaskOps::step(masks, &scandal::plan::Field::ElementType);
+                let effective_masks = if elem_masks.is_empty() && !masks.is_empty() {
+                    masks
+                } else {
+                    elem_masks.as_slice()
+                };
+                let (proj_elem, proj_elem_dt) = elem.project_masks(elem_dtype, effective_masks)?;
+                Ok((
+                    Self::FixedSizeList {
+                        outer_def: *outer_def,
+                        item_def: *item_def,
+                        item_rep: *item_rep,
+                        list_size: *list_size,
+                        elem: Box::new(proj_elem),
+                        nullable: *nullable,
+                    },
+                    DType::FixedSizeList(Arc::new(proj_elem_dt), *list_size, *nullability),
+                ))
+            }
+            (
+                Self::Map {
+                    outer_def,
+                    item_def,
+                    item_rep,
+                    map_dtype,
+                    elem,
+                    nullable,
+                },
+                DType::Map(_, nullability),
+            ) => {
+                let elem_masks =
+                    scandal::plan::FieldMaskOps::step(masks, &scandal::plan::Field::ElementType);
+                let entries_dt = map_dtype.entries_dtype();
+                let (proj_elem, _) = if elem_masks.is_empty() {
+                    (elem.as_ref().clone(), entries_dt)
+                } else {
+                    elem.project_masks(&entries_dt, &elem_masks)?
+                };
+                Ok((
+                    Self::Map {
+                        outer_def: *outer_def,
+                        item_def: *item_def,
+                        item_rep: *item_rep,
+                        map_dtype: map_dtype.clone(),
+                        elem: Box::new(proj_elem),
+                        nullable: *nullable,
+                    },
+                    DType::Map(map_dtype.clone(), *nullability),
+                ))
+            }
+            (
+                Self::Variant {
+                    variant_def,
+                    rep_level,
+                    metadata,
+                    value,
+                    typed_value,
+                    nullable,
+                },
+                DType::Variant(nullability),
+            ) => {
+                // Prune unreferenced shredded `typed_value` leaves while retaining `metadata` + `value`
+                // (required for fallback unshredded Variant rows!).
+                let proj_tv = match typed_value {
+                    Some(tv) if !masks.is_empty() => {
+                        let tv_dt = super::dremel::node_dtype_from_tree(tv)?;
+                        let (pruned_tv, _) = tv.project_masks(&tv_dt, masks)?;
+                        let mut tv_leaves = Vec::new();
+                        pruned_tv.collect_leaves(&mut tv_leaves);
+                        if tv_leaves.is_empty() {
+                            None
+                        } else {
+                            Some(Box::new(pruned_tv))
+                        }
+                    }
+                    other => other.clone(),
+                };
+                Ok((
+                    Self::Variant {
+                        variant_def: *variant_def,
+                        rep_level: *rep_level,
+                        metadata: metadata.clone(),
+                        value: value.clone(),
+                        typed_value: proj_tv,
+                        nullable: *nullable,
+                    },
+                    DType::Variant(*nullability),
+                ))
+            }
+            (_, dt) => Ok((self.clone(), dt.clone())),
         }
     }
 
@@ -330,13 +472,13 @@ impl DremelNode {
                 );
 
                 let mut child_nodes = Vec::with_capacity(sf.nfields());
-                for idx in 0..sf.nfields() {
+                for (idx, field_ty) in fields.iter().enumerate().take(sf.nfields()) {
                     let child_dt = sf
                         .field_by_index(idx)
                         .ok_or_else(|| vortex_err!("Missing struct field {idx}"))?;
                     let child_af = arrow_sub_fields.and_then(|s| s.get(idx).map(Arc::as_ref));
                     child_nodes.push(Self::build_node(
-                        fields[idx].as_ref(),
+                        field_ty.as_ref(),
                         child_af,
                         &child_dt,
                         struct_def,

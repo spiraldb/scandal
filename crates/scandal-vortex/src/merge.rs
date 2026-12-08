@@ -49,7 +49,8 @@ impl<K: MergeKey> VortexMergeExt<K> for Merge<K> {
         policy: MergePolicy,
         scheduler: Arc<IoScheduler>,
     ) -> VortexResult<Self> {
-        let plain_runs: Vec<(Arc<Plan>, Option<Vec<(Range<u64>, ZoneKeySpan<K>)>>)> = vortex_runs
+        type PlainRun<K> = (Arc<Plan>, Option<Vec<(Range<u64>, ZoneKeySpan<K>)>>);
+        let plain_runs: Vec<PlainRun<K>> = vortex_runs
             .iter()
             .map(|vr| (Arc::clone(&vr.plan), None))
             .collect();

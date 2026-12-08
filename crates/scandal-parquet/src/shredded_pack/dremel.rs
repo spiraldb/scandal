@@ -35,7 +35,7 @@ use vortex_parquet_variant::ParquetVariant;
 use vortex_session::VortexSession;
 
 use scandal::morsel::ColumnCache;
-use scandal::plan::{FieldId, RowSet};
+use scandal::plan::RowSet;
 
 use super::super::chunk::SharedRowGroupDictCache;
 use super::super::pages::decompress::SparseChunkReader;
@@ -53,12 +53,12 @@ struct DecodedLeafStream {
     present_values: ArrayRef,
 }
 
-/// Shared Dremel cache keys for a `ShreddedPack` root field (`S4`).
+/// Shared Dremel cache tags for a `ShreddedPack` root field (`S4`).
 pub(crate) struct DremelShellCache<'a> {
     pub col_cache: &'a mut ColumnCache,
     pub rows: &'a RowSet,
-    pub offsets_key: FieldId,
-    pub validity_key: FieldId,
+    pub offsets_tag: u64,
+    pub validity_tag: u64,
     pub stats: &'a DremelCacheStats,
 }
 
@@ -537,6 +537,20 @@ fn reconstruct_node(
             let DType::Struct(sf, _) = target_dtype else {
                 vortex_bail!("Expected DType::Struct, got {target_dtype}");
             };
+            if fields.is_empty() {
+                let validity = if *nullable {
+                    Validity::AllValid
+                } else {
+                    Validity::NonNullable
+                };
+                return Ok(StructArray::try_new(
+                    names.clone(),
+                    Vec::new(),
+                    expected_len,
+                    validity,
+                )?
+                .into_array());
+            }
             let first = node
                 .first_leaf()
                 .and_then(|s| streams.get(&s.leaf_idx))
@@ -606,7 +620,7 @@ fn reconstruct_node(
             {
                 if let Some(cached_offsets) = cache_ctx
                     .col_cache
-                    .get(cache_ctx.offsets_key, cache_ctx.rows)
+                    .get_shared(cache_ctx.offsets_tag, cache_ctx.rows)
                     .cloned()
                 {
                     cache_ctx.stats.hits.fetch_add(1, Ordering::Relaxed);
@@ -614,7 +628,7 @@ fn reconstruct_node(
                         Validity::NonNullable
                     } else if let Some(val_arr) = cache_ctx
                         .col_cache
-                        .get(cache_ctx.validity_key, cache_ctx.rows)
+                        .get_shared(cache_ctx.validity_tag, cache_ctx.rows)
                         .cloned()
                     {
                         Validity::Array(val_arr)
@@ -630,6 +644,10 @@ fn reconstruct_node(
                     let elements = reconstruct_node(
                         elem, elem_dt, *item_def, *item_rep, child_len, streams, None, exec_ctx,
                     )?;
+                    // SAFETY: `cached_offsets` was produced by `build_list_shell` for these exact
+                    // `(rep, def)` levels (non-null monotonic `i32` offsets of length `expected_len + 1`
+                    // ending at `child_len`), `elements.len() == child_len`, and `list_validity` matches
+                    // `expected_len` and `*nullable`.
                     let rebuilt = unsafe {
                         ListArray::new_unchecked(elements, cached_offsets, list_validity)
                     };
@@ -648,14 +666,14 @@ fn reconstruct_node(
                     expected_len,
                 )?;
                 cache_ctx.stats.misses.fetch_add(1, Ordering::Relaxed);
-                cache_ctx.col_cache.insert(
-                    cache_ctx.offsets_key,
+                cache_ctx.col_cache.insert_shared(
+                    cache_ctx.offsets_tag,
                     cache_ctx.rows.clone(),
                     offsets_arr.clone(),
                 );
                 if let Validity::Array(ref val_arr) = list_validity {
-                    cache_ctx.col_cache.insert(
-                        cache_ctx.validity_key,
+                    cache_ctx.col_cache.insert_shared(
+                        cache_ctx.validity_tag,
                         cache_ctx.rows.clone(),
                         val_arr.clone(),
                     );
@@ -663,6 +681,9 @@ fn reconstruct_node(
                 let elements = reconstruct_node(
                     elem, elem_dt, *item_def, *item_rep, child_len, streams, None, exec_ctx,
                 )?;
+                // SAFETY: `build_list_shell` constructs non-null monotonic `i32` offsets of length
+                // `expected_len + 1` bounded by `child_len`, `reconstruct_node` returns `elements`
+                // of length `child_len`, and `list_validity` matches `expected_len`.
                 let rebuilt =
                     unsafe { ListArray::new_unchecked(elements, offsets_arr, list_validity) };
                 return Ok(rebuilt.into_array());
@@ -682,6 +703,9 @@ fn reconstruct_node(
             let elements = reconstruct_node(
                 elem, elem_dt, *item_def, *item_rep, child_len, streams, None, exec_ctx,
             )?;
+            // SAFETY: `build_list_shell` constructs non-null monotonic `i32` offsets of length
+            // `expected_len + 1` bounded by `child_len`, `reconstruct_node` returns `elements`
+            // of length `child_len`, and `list_validity` matches `expected_len`.
             let rebuilt = unsafe { ListArray::new_unchecked(elements, offsets_arr, list_validity) };
             Ok(rebuilt.into_array())
         }
@@ -889,7 +913,21 @@ fn reconstruct_node(
                         exec_ctx,
                     )?)
                 }
-                None => None,
+                None => {
+                    if typed_value.is_none() {
+                        // Shredded Variant whose `typed_value` was pruned by `FieldMask` when `value`
+                        // was omitted in the Parquet schema: supply an all-null Binary placeholder so
+                        // `ParquetVariant::try_new` invariant (`value.is_some() || typed_value.is_some()`) holds!
+                        let mut b = builder_with_capacity(
+                            &DType::Binary(Nullability::Nullable),
+                            expected_len,
+                        );
+                        b.append_nulls(expected_len);
+                        Some(b.finish())
+                    } else {
+                        None
+                    }
+                }
             };
 
             let typed_arr = match typed_value {
@@ -1340,6 +1378,10 @@ fn with_all_valid_leaf(arr: &ArrayRef, nullable_dt: &DType) -> VortexResult<Arra
         return Ok(retag_primitive(&prim, Validity::AllValid));
     }
     if let Some(vb) = arr.as_opt::<VarBin>() {
+        // SAFETY: `vb` is an already-validated non-nullable `VarBinArray` (so every slice in
+        // `vb.offsets()`/`vb.bytes_handle()` is in-bounds and UTF-8 valid when `nullable_dt` is
+        // `Utf8`); promoting `Validity::NonNullable` -> `Validity::AllValid` with `nullable_dt`
+        // preserves all buffer and UTF-8 invariants.
         let out = unsafe {
             VarBinArray::new_unchecked_from_handle(
                 vb.offsets().clone(),
@@ -1398,6 +1440,9 @@ fn strip_to_non_nullable(arr: ArrayRef, non_null_dt: &DType) -> VortexResult<Arr
         return Ok(retag_primitive(&prim, Validity::NonNullable));
     }
     if let Some(vb) = arr.as_opt::<VarBin>() {
+        // SAFETY: Called only on present (non-null) Dremel leaf values; `vb.offsets()` and
+        // `vb.bytes_handle()` come from a validated `VarBinArray` where all present slices are
+        // in-bounds and UTF-8 valid when `non_null_dt` is `Utf8`.
         let out = unsafe {
             VarBinArray::new_unchecked_from_handle(
                 vb.offsets().clone(),
@@ -1472,6 +1517,9 @@ fn retag_primitive(prim: &vortex_array::ArrayView<'_, Primitive>, validity: Vali
 
 fn retag_decimal(dec: &vortex_array::ArrayView<'_, Decimal>, validity: Validity) -> ArrayRef {
     let dt = dec.decimal_dtype();
+    // SAFETY: `dec` is an already-validated `DecimalArray` whose backing buffer matches
+    // `dec.values_type()` and precision `dt`; `validity` is `AllValid` or `NonNullable` (no
+    // length mismatch with `dec.len()`).
     unsafe {
         match dec.values_type() {
             DecimalType::I8 => {
@@ -1536,6 +1584,8 @@ pub(crate) fn empty_nested_array(node: &DremelNode, dtype: &DType) -> VortexResu
             } else {
                 Validity::NonNullable
             };
+            // SAFETY: 0-row `ListArray` has `offsets_arr = [0i32]` (length `0 + 1`, non-null,
+            // bounded by `empty_elems.len() == 0`) and `validity` compatible with `*nullable`.
             let arr = unsafe { ListArray::new_unchecked(empty_elems, offsets_arr, validity) };
             Ok(arr.into_array())
         }
@@ -1559,6 +1609,9 @@ pub(crate) fn empty_nested_array(node: &DremelNode, dtype: &DType) -> VortexResu
             } else {
                 Validity::NonNullable
             };
+            // SAFETY: 0-row `ListViewArray` has `lv_offsets.len() == 0`, `lv_sizes.len() == 0`,
+            // `empty_elems.len() == 0` (vacuously sorted/disjoint for `with_zero_copy_to_list`),
+            // and `validity` compatible with `*nullable`.
             let list_view = unsafe {
                 ListViewArray::new_unchecked(empty_elems, lv_offsets, lv_sizes, validity)
                     .with_zero_copy_to_list(true)
@@ -1643,6 +1696,8 @@ fn empty_leaf_array(dtype: &DType) -> VortexResult<ArrayRef> {
         } else {
             Validity::NonNullable
         };
+        // SAFETY: 0-row `VarBinViewArray` has empty `views` and empty `buffers`, matching `dtype`
+        // (`Utf8` or `Binary`) and `validity` nullability.
         let arr = unsafe {
             VarBinViewArray::new_unchecked(
                 Buffer::<BinaryView>::empty(),
@@ -1656,7 +1711,7 @@ fn empty_leaf_array(dtype: &DType) -> VortexResult<ArrayRef> {
     Ok(builder_with_capacity(dtype, 0).finish())
 }
 
-fn node_dtype_from_tree(node: &DremelNode) -> VortexResult<DType> {
+pub(crate) fn node_dtype_from_tree(node: &DremelNode) -> VortexResult<DType> {
     let nullability = |n: bool| {
         if n {
             Nullability::Nullable
@@ -1775,9 +1830,13 @@ fn slice_present_direct(arr: &ArrayRef, range: Range<usize>) -> VortexResult<Arr
                 for &o in &src[range.start..=range.end] {
                     out.push(o - base);
                 }
+                let lo = usize::try_from(base)
+                    .map_err(|e| vortex_err!("VarBin offset overflow: {e}"))?;
+                let hi = usize::try_from(end)
+                    .map_err(|e| vortex_err!("VarBin offset overflow: {e}"))?;
                 (
                     PrimitiveArray::new(out.freeze(), Validity::NonNullable).into_array(),
-                    vb.bytes().slice((base as usize)..(end as usize)),
+                    vb.bytes().slice(lo..hi),
                 )
             }
             PType::I64 => {
@@ -1788,13 +1847,21 @@ fn slice_present_direct(arr: &ArrayRef, range: Range<usize>) -> VortexResult<Arr
                 for &o in &src[range.start..=range.end] {
                     out.push(o - base);
                 }
+                let lo = usize::try_from(base)
+                    .map_err(|e| vortex_err!("VarBin offset overflow: {e}"))?;
+                let hi = usize::try_from(end)
+                    .map_err(|e| vortex_err!("VarBin offset overflow: {e}"))?;
                 (
                     PrimitiveArray::new(out.freeze(), Validity::NonNullable).into_array(),
-                    vb.bytes().slice((base as usize)..(end as usize)),
+                    vb.bytes().slice(lo..hi),
                 )
             }
             other => vortex_bail!("Unsupported VarBin offset ptype {other}"),
         };
+        // SAFETY: `new_offsets` shifts `vb`'s validated monotonic offsets `[range.start..=range.end]`
+        // down by `base = src[range.start]` (`0..=end-base`, length `range.len() + 1`), matching
+        // `sliced_bytes = vb.bytes().slice(base..end)` (preserving UTF-8 when `arr.dtype()` is `Utf8`)
+        // and `validity` sliced to `range.len()`.
         let out = unsafe {
             VarBinArray::new_unchecked(new_offsets, sliced_bytes, arr.dtype().clone(), validity)
         };
@@ -1824,6 +1891,8 @@ fn slice_present_direct(arr: &ArrayRef, range: Range<usize>) -> VortexResult<Arr
     if let Some(dec) = arr.as_opt::<Decimal>() {
         let validity = dec.validity()?.slice(range.clone())?;
         let dt = dec.decimal_dtype();
+        // SAFETY: Both `dec.buffer::<T>().slice(range)` and `validity` are sliced from the same
+        // validated `DecimalArray` over `range`, preserving `dt` precision bounds and length.
         let out = unsafe {
             match dec.values_type() {
                 DecimalType::I8 => {
@@ -1929,7 +1998,11 @@ fn concat_present_chunks(
                         let s = offs_prim.as_slice::<i32>();
                         let start = *s.first().unwrap_or(&0);
                         let end = *s.last().unwrap_or(&0);
-                        bytes_out.extend_from_slice(&raw[(start as usize)..(end as usize)]);
+                        let lo = usize::try_from(start)
+                            .map_err(|e| vortex_err!("VarBin offset overflow: {e}"))?;
+                        let hi = usize::try_from(end)
+                            .map_err(|e| vortex_err!("VarBin offset overflow: {e}"))?;
+                        bytes_out.extend_from_slice(&raw[lo..hi]);
                         for &o in &s[1..] {
                             offs_out.push(base + (o - start));
                         }
@@ -1939,7 +2012,11 @@ fn concat_present_chunks(
                         let s = offs_prim.as_slice::<i64>();
                         let start = *s.first().unwrap_or(&0);
                         let end = *s.last().unwrap_or(&0);
-                        bytes_out.extend_from_slice(&raw[(start as usize)..(end as usize)]);
+                        let lo = usize::try_from(start)
+                            .map_err(|e| vortex_err!("VarBin offset overflow: {e}"))?;
+                        let hi = usize::try_from(end)
+                            .map_err(|e| vortex_err!("VarBin offset overflow: {e}"))?;
+                        bytes_out.extend_from_slice(&raw[lo..hi]);
                         for &o in &s[1..] {
                             #[allow(clippy::cast_possible_truncation)]
                             offs_out.push(base + ((o - start) as i32));
@@ -1954,6 +2031,10 @@ fn concat_present_chunks(
             }
             let offsets_arr =
                 PrimitiveArray::new(offs_out.freeze(), Validity::NonNullable).into_array();
+            // SAFETY: `offs_out` starts at `0`, monotonically appends each validated chunk's
+            // non-negative deltas (`total_len + 1` non-null `i32` entries, guarded by
+            // `i32::try_from(total_bytes).is_ok()`), ends at `bytes_out.len()`, and preserves UTF-8
+            // across concatenated `VarBin` chunks for `non_null_dt`.
             let out = unsafe {
                 VarBinArray::new_unchecked(
                     offsets_arr,
@@ -1995,6 +2076,9 @@ fn scatter_decimal(
                 out.push(T::default());
             }
         }
+        // SAFETY: `out` has exact length `valid.len()` matching `validity`; valid slots copy
+        // precision-validated elements from `dec` and null slots store `T::default()` (`0`, valid
+        // for every `DecimalDType` precision).
         unsafe { DecimalArray::new_unchecked(out.freeze(), dt, validity).into_array() }
     }
     let dt = dec.decimal_dtype();

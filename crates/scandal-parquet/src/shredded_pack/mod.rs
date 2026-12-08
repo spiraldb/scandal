@@ -42,7 +42,7 @@ use scandal::io::{
 };
 use scandal::morsel::ColumnCache;
 use scandal::plan::{
-    ColMask, EvalCx, FieldId, IoCx, LeafNode, NestedNode, Plan, ReadBuffers, RowSet,
+    EvalCx, FieldId, FieldMask, IoCx, LeafNode, NestedNode, Plan, ReadBuffers, RowSet,
     SeekGranularity,
 };
 
@@ -54,8 +54,8 @@ use fast_list::{try_decode_fast_1level_list, try_decode_fast_fixed_size_list};
 use page_io::{load_leaf_pages, plan_multi_leaf_ranges};
 use schema::DremelNode;
 
-/// Synthetic `FieldId` namespace in `ColumnCache` for shared Dremel list offsets & validity (`S4`).
-const DREMEL_CACHE_TAG_BASE: usize = usize::MAX - (1 << 20);
+/// Shared tag base in `ColumnCache::get_shared`/`insert_shared` for Dremel list shells (`S4`).
+const DREMEL_CACHE_TAG_BASE: u64 = 0xD1E3_E100_0000_0000;
 
 /// Telemetry counters verifying `S4` Dremel `ColumnCache` sharing across nested struct leaves.
 #[derive(Debug, Default)]
@@ -180,7 +180,7 @@ impl ShreddedPack {
     /// Creates a sub-leaf `LeafNode` for child `sub_field_idx` inside a `List<Struct<...>>` or
     /// `Struct<...>` column, sharing this `ShreddedPack`'s Dremel topology cache key (`S4`)!
     pub fn subfield_leaf(&self, sub_field_idx: usize) -> VortexResult<ShreddedSubFieldLeaf> {
-        let sub_leaves = self
+        let sub_leaves_range = self
             .sub_field_leaf_ranges
             .get(sub_field_idx)
             .cloned()
@@ -195,10 +195,25 @@ impl ShreddedPack {
             root_node.project_subfields(&self.dtype, &[FieldId(sub_field_idx)])?;
         Ok(ShreddedSubFieldLeaf {
             pack: self.clone(),
-            sub_leaves,
+            sub_leaves: Arc::from_iter(sub_leaves_range),
             projected_node: Arc::new(projected_node),
             projected_dtype,
         })
+    }
+
+    /// Projects this `ShreddedPack` under nested `masks: &[FieldMask]` into a pruned `Plan::Leaf`,
+    /// reading strictly the referenced physical Parquet leaf columns (`0` I/O on unreferenced leaves!).
+    pub fn into_projected_leaf(self, masks: &[FieldMask]) -> VortexResult<Arc<Plan>> {
+        if masks.iter().any(FieldMask::matches_all) {
+            return Ok(Arc::new(Plan::Leaf(Arc::new(self))));
+        }
+        let (projected_node, leaves, projected_dtype) = self.resolve_node_and_leaves(masks)?;
+        Ok(Arc::new(Plan::Leaf(Arc::new(ShreddedSubFieldLeaf {
+            pack: self,
+            sub_leaves: Arc::from(leaves),
+            projected_node,
+            projected_dtype,
+        }))))
     }
 
     /// Returns telemetry counters for Dremel `ColumnCache` reuse (`S4`).
@@ -294,23 +309,21 @@ impl ShreddedPack {
 
     fn resolve_node_and_leaves(
         &self,
-        cols: &ColMask,
+        masks: &[FieldMask],
     ) -> VortexResult<(Arc<DremelNode>, Vec<usize>, DType)> {
         let root_node = self.root_node()?;
-        if cols.is_all()
-            || self.sub_field_leaf_ranges.is_empty()
-            || matches!(self.dtype, DType::Variant(_) | DType::Extension(_))
-        {
+        if masks.iter().any(FieldMask::matches_all) || matches!(self.dtype, DType::Extension(_)) {
             return Ok((
                 Arc::clone(root_node),
                 self.leaf_range.clone().collect(),
                 self.dtype.clone(),
             ));
         }
-        let ids = cols.indices().unwrap_or(&[]);
-        let (proj_node, proj_dtype) = root_node.project_subfields(&self.dtype, ids)?;
+        let (proj_node, proj_dtype) = root_node.project_masks(&self.dtype, masks)?;
         let mut leaves = Vec::new();
         proj_node.collect_leaves(&mut leaves);
+        leaves.sort_unstable();
+        leaves.dedup();
         Ok((Arc::new(proj_node), leaves, proj_dtype))
     }
 
@@ -408,15 +421,14 @@ impl ShreddedPack {
 
         // Only populate `ColumnCache` Dremel shell when this root column has multiple struct sub-fields (`S4`)!
         let shell_cache = if !self.sub_field_leaf_ranges.is_empty() {
+            let root_tag = (self.row_group_idx as u64)
+                .wrapping_mul(1_000_003)
+                .wrapping_add((self.root_field_id.0 as u64).wrapping_mul(3));
             col_cache.map(|cc| DremelShellCache {
                 col_cache: cc,
                 rows,
-                offsets_key: FieldId(
-                    DREMEL_CACHE_TAG_BASE.saturating_add(self.root_field_id.0 * 3),
-                ),
-                validity_key: FieldId(
-                    DREMEL_CACHE_TAG_BASE.saturating_add(self.root_field_id.0 * 3 + 1),
-                ),
+                offsets_tag: DREMEL_CACHE_TAG_BASE.wrapping_add(root_tag),
+                validity_tag: DREMEL_CACHE_TAG_BASE.wrapping_add(root_tag + 1),
                 stats: &self.cache_stats,
             })
         } else {
@@ -498,14 +510,14 @@ impl NestedNode for ShreddedPack {
     fn execute(
         &self,
         rows: &RowSet,
-        cols: &ColMask,
+        masks: &[FieldMask],
         io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<ArrayRef>> {
         let rows = rows.clone();
         let scheduler = Arc::clone(io.scheduler());
         // Stage required read batch synchronously on the caller's `IoCx` session before awaiting!
         let prep =
-            self.resolve_node_and_leaves(cols)
+            self.resolve_node_and_leaves(masks)
                 .and_then(|(proj_node, leaves, proj_dtype)| {
                     let needed = self.planned_ranges(&rows, &leaves)?;
                     let targets = ParquetRangeSlicer::build_targets(self.object_id, &needed)?;
@@ -615,7 +627,7 @@ impl LeafNode for ShreddedPack {
 #[derive(Debug)]
 pub struct ShreddedSubFieldLeaf {
     pack: ShreddedPack,
-    sub_leaves: Range<usize>,
+    sub_leaves: Arc<[usize]>,
     projected_node: Arc<DremelNode>,
     projected_dtype: DType,
 }
@@ -634,8 +646,7 @@ impl LeafNode for ShreddedSubFieldLeaf {
     }
 
     fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
-        let leaves: Vec<usize> = self.sub_leaves.clone().collect();
-        if let Ok(ranges) = self.pack.planned_ranges(rows, &leaves)
+        if let Ok(ranges) = self.pack.planned_ranges(rows, &self.sub_leaves)
             && let Ok(targets) = ParquetRangeSlicer::build_targets(self.pack.object_id, &ranges)
         {
             for target in targets {
@@ -654,8 +665,7 @@ impl LeafNode for ShreddedSubFieldLeaf {
         bufs: &ReadBuffers,
         cx: &mut EvalCx<'_>,
     ) -> VortexResult<ArrayRef> {
-        let leaves: Vec<usize> = self.sub_leaves.clone().collect();
-        let needed = self.pack.planned_ranges(rows, &leaves)?;
+        let needed = self.pack.planned_ranges(rows, &self.sub_leaves)?;
         let slices = slice_range_pairs_from_read_buffers(self.pack.object_id, &needed, bufs)?;
         self.pack.decode_from_slices(
             rows,

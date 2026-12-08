@@ -1,360 +1,310 @@
-//! Zero-I/O pushdown aggregate execution (`COUNT(*)`, `MIN`/`MAX`, `SUM`, `FIRST`/`LAST`)
-//! with automatic per-zone fallback to decoded-batch folding and cross-worker merge.
+//! Open Vortex v3 pushdown aggregate execution (`AggregateFnRef` + `AccumulatorRef`)
+//! with 0-I/O `EvidenceSource::eval_aggregate` / `LazyNode::summarize` partial folding,
+//! automatic per-zone leaf-decode fallback, expression evaluation, and cross-worker merge.
 
-use std::task::{Context, Poll};
+use std::fmt;
 
-use vortex_array::ArrayRef;
-use vortex_array::arrays::Struct;
-use vortex_array::arrays::struct_::StructArrayExt;
+use vortex_array::aggregate_fn::fns::sum::Sum;
+use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
-use vortex_error::VortexResult;
+use vortex_array::{ArrayRef, ExecutionCtx};
+use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-use crate::compile::{AggKind, AggregateFnProperties, CustomAggAccumulator, ZoneStats};
-use crate::morsel::{FirstLastAccumulator, MinMaxAccumulator, SumAccumulator};
-use crate::plan::{
-    AggOp, AggSpec, FieldId, IoCx, RowSpace, Summary, ZoneBounds, ZoneMask, ZoneSource,
-};
+use crate::plan::{AccumulatorRef, AggRequest, AggregateFnRef};
 
-fn scalar_to_f64(s: &Scalar) -> Option<f64> {
-    let p = s.as_primitive_opt()?;
-    p.as_::<f64>()
-        .or_else(|| p.as_::<f32>().map(f64::from))
-        .or_else(|| p.as_::<i64>().map(|v| v as f64))
-        .or_else(|| p.as_::<i32>().map(f64::from))
-        .or_else(|| p.as_::<u64>().map(|v| v as f64))
-        .or_else(|| p.as_::<u32>().map(f64::from))
+/// Overflow checking policy applied before `AccumulatorRef::finish`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SumOverflowCheck {
+    None,
+    LegacySum,
+    SqlSumV2,
 }
 
 /// Per-aggregate accumulator slot for a scan worker.
-#[derive(Clone, Debug)]
 pub enum ScanAggSlot {
+    /// 0-I/O row counter for `COUNT(*)` (`req.input.is_none()`).
     CountStar(u64),
-    MinMax(MinMaxAccumulator),
-    Sum { acc: SumAccumulator, is_i64: bool },
-    FirstLast(FirstLastAccumulator),
-    Custom(Box<dyn CustomAggAccumulator>),
+    /// Open Vortex `AccumulatorRef` (built-in or custom `AggregateFnVTable`).
+    Accumulator {
+        func: AggregateFnRef,
+        input_dtype: DType,
+        partial_dtype: Option<DType>,
+        overflow_check: SumOverflowCheck,
+        acc: AccumulatorRef,
+    },
+    /// Deferred initialization error surfaced cleanly on first step/finish (keeps `Scan::worker` infallible).
+    Invalid(String),
 }
 
-/// Worker-local aggregate state across all `Blueprint::aggregates`.
-#[derive(Clone, Debug, Default)]
+impl fmt::Debug for ScanAggSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CountStar(n) => f.debug_tuple("CountStar").field(n).finish(),
+            Self::Accumulator {
+                func, input_dtype, ..
+            } => f
+                .debug_struct("Accumulator")
+                .field("func", func)
+                .field("input_dtype", input_dtype)
+                .finish(),
+            Self::Invalid(msg) => f.debug_tuple("Invalid").field(msg).finish(),
+        }
+    }
+}
+
+/// Worker-local aggregate state across all [`AggRequest`]s in `Emit::Aggregate`.
+#[derive(Debug, Default)]
 pub struct ScanAggState {
     pub slots: Vec<ScanAggSlot>,
 }
 
 impl ScanAggState {
-    /// Initializes empty accumulators for `specs`.
+    /// Initializes empty accumulators for `requests` (deferring any unsupported-dtype errors into `ScanAggSlot::Invalid`).
     #[must_use]
-    pub fn new(specs: &[AggKind]) -> Self {
-        let slots = specs
+    pub fn new(requests: &[AggRequest]) -> Self {
+        let slots = requests
             .iter()
-            .map(|spec| match spec {
-                AggKind::CountStar => ScanAggSlot::CountStar(0),
-                AggKind::Min { order, .. } => {
-                    ScanAggSlot::MinMax(MinMaxAccumulator::new(true, *order))
+            .map(|req| {
+                if req.is_row_count() {
+                    return ScanAggSlot::CountStar(0);
                 }
-                AggKind::Max { order, .. } => {
-                    ScanAggSlot::MinMax(MinMaxAccumulator::new(false, *order))
+                let input_dtype = req.input_dtype();
+                let partial_dtype = req.func.state_dtype(&input_dtype);
+                let overflow_check = if req.func.is::<SumV2>() {
+                    SumOverflowCheck::SqlSumV2
+                } else if req.func.is::<Sum>() {
+                    SumOverflowCheck::LegacySum
+                } else {
+                    SumOverflowCheck::None
+                };
+                match req.func.accumulator(&input_dtype) {
+                    Ok(acc) => ScanAggSlot::Accumulator {
+                        func: req.func.clone(),
+                        input_dtype,
+                        partial_dtype,
+                        overflow_check,
+                        acc,
+                    },
+                    Err(e) => ScanAggSlot::Invalid(e.to_string()),
                 }
-                AggKind::Sum {
-                    accum_type,
-                    overflow,
-                    empty,
-                    nan_policy,
-                    ..
-                } => {
-                    let is_i64 = accum_type.is_int();
-                    ScanAggSlot::Sum {
-                        acc: SumAccumulator::new(*overflow, *empty, *nan_policy, is_i64),
-                        is_i64,
-                    }
-                }
-                AggKind::First { .. } => ScanAggSlot::FirstLast(FirstLastAccumulator::new(true)),
-                AggKind::Last { .. } => ScanAggSlot::FirstLast(FirstLastAccumulator::new(false)),
-                AggKind::GroupBy { .. } => ScanAggSlot::CountStar(0),
-                AggKind::Custom { func, .. } => ScanAggSlot::Custom(func.create_accumulator()),
             })
             .collect();
         Self { slots }
     }
 
-    /// Returns `true` iff 0-I/O `ZoneSource::eval_aggregate` pushdown is sound (`R8`).
-    ///
-    /// `RowSpace::Sparse` MUST NEVER run 0-I/O `COUNT(*)` or unverified zone summaries.
-    #[must_use]
-    pub const fn can_pushdown(row_space: RowSpace, all_conjuncts_satisfied: bool) -> bool {
-        matches!(row_space, RowSpace::Dense) && all_conjuncts_satisfied
+    /// Fallible constructor returning `Err` immediately if any `AggRequest` cannot build an accumulator.
+    pub fn try_new(requests: &[AggRequest]) -> VortexResult<Self> {
+        let state = Self::new(requests);
+        state.check_valid()?;
+        Ok(state)
     }
 
-    /// Converts an `AggKind` into a plan-level `AggSpec` for `ZoneSource::eval_aggregate`.
-    #[must_use]
-    pub fn to_agg_spec(kind: &AggKind) -> Option<AggSpec> {
-        match kind {
-            AggKind::CountStar => Some(AggSpec {
-                column: None,
-                op: AggOp::Count,
-            }),
-            AggKind::Min { col, .. } => Some(AggSpec {
-                column: Some(*col),
-                op: AggOp::Min,
-            }),
-            AggKind::Max { col, .. } => Some(AggSpec {
-                column: Some(*col),
-                op: AggOp::Max,
-            }),
-            AggKind::Sum { col, .. } => Some(AggSpec {
-                column: Some(*col),
-                op: AggOp::Sum,
-            }),
-            AggKind::First { .. }
-            | AggKind::Last { .. }
-            | AggKind::GroupBy { .. }
-            | AggKind::Custom { .. } => None,
-        }
-    }
-
-    /// Queries `(Min, Max, Count)` zone summaries from `zones` and invokes
-    /// [`AggregateFnProperties::can_answer_from_stats`] per live zone.
-    pub fn eval_custom_zone_summaries(
-        zones: &dyn ZoneSource,
-        func: &dyn AggregateFnProperties,
-        col: FieldId,
-        bounds: &ZoneBounds,
-        live_mask: &ZoneMask,
-        io_cx: &mut IoCx<'_>,
-        cx: &mut Context<'_>,
-    ) -> Option<Vec<Summary>> {
-        let nzones = bounds.len();
-        let mut poll_op = |op: AggOp| -> Option<Vec<Summary>> {
-            let spec = AggSpec {
-                column: Some(col),
-                op,
-            };
-            let mut fut = zones.eval_aggregate(&spec, live_mask, io_cx);
-            match fut.as_mut().poll(cx) {
-                Poll::Ready(Ok(s)) if s.len() == nzones => Some(s),
-                _ => None,
-            }
-        };
-        let mins = poll_op(AggOp::Min);
-        let maxs = poll_op(AggOp::Max);
-        let cnts = poll_op(AggOp::Count);
-
-        let mut out = Vec::with_capacity(nzones);
-        for z in 0..nzones {
-            if !live_mask.live.get(z).copied().unwrap_or(false) {
-                out.push(Summary::ExactCount(0));
-                continue;
-            }
-            let z_rows = bounds.range(z).map_or(0, |r| r.end.saturating_sub(r.start));
-            let min = mins.as_ref().and_then(|v| match v.get(z) {
-                Some(Summary::Scalar(s)) => Some(s.clone()),
-                _ => None,
-            });
-            let max = maxs.as_ref().and_then(|v| match v.get(z) {
-                Some(Summary::Scalar(s)) => Some(s.clone()),
-                _ => None,
-            });
-            let null_count = cnts.as_ref().and_then(|v| match v.get(z) {
-                Some(Summary::ExactCount(nn)) => z_rows.checked_sub(*nn),
-                _ => None,
-            });
-            let exact_nan_free = min.is_some() || max.is_some() || null_count == Some(z_rows);
-            let z_stats = ZoneStats {
-                min,
-                max,
-                null_count,
-                nan_count: if exact_nan_free { Some(0) } else { None },
-                is_exact: exact_nan_free,
-            };
-            out.push(func.can_answer_from_stats(&z_stats, z_rows));
-        }
-        Some(out)
-    }
-
-    /// Returns `true` if `fold_summary(idx, summary)` will succeed without fallback.
-    #[must_use]
-    pub fn can_fold_summary(&self, idx: usize, summary: &Summary) -> bool {
-        let Some(slot) = self.slots.get(idx) else {
-            return false;
-        };
-        match (slot, summary) {
-            (ScanAggSlot::CountStar(_), Summary::ExactCount(_)) => true,
-            (ScanAggSlot::MinMax(_), Summary::Scalar(s)) => {
-                s.as_primitive_opt().and_then(|p| p.as_::<f64>()).is_some()
-            }
-            (ScanAggSlot::Sum { is_i64, .. }, Summary::Scalar(s)) => {
-                if *is_i64 {
-                    s.as_primitive_opt().and_then(|p| p.as_::<i64>()).is_some()
-                } else {
-                    s.as_primitive_opt().and_then(|p| p.as_::<f64>()).is_some()
-                }
-            }
-            (ScanAggSlot::Custom(acc), s) => acc.can_fold_summary(s),
-            _ => false,
-        }
-    }
-
-    /// Attempts to fold a zone `Summary` directly with 0 leaf I/O.
-    /// Returns `false` when `Summary::Fallback` is returned (caller must decode that zone).
-    pub fn fold_summary(&mut self, idx: usize, summary: &Summary) -> bool {
-        let Some(slot) = self.slots.get_mut(idx) else {
-            return false;
-        };
-        match (slot, summary) {
-            (ScanAggSlot::CountStar(total), Summary::ExactCount(n)) => {
-                *total = total.saturating_add(*n);
-                true
-            }
-            (ScanAggSlot::MinMax(acc), Summary::Scalar(s)) => {
-                if let Some(v) = s.as_primitive_opt().and_then(|p| p.as_::<f64>()) {
-                    acc.push_f64(v);
-                    true
-                } else {
-                    false
-                }
-            }
-            (ScanAggSlot::Sum { acc, is_i64 }, Summary::Scalar(s)) => {
-                if *is_i64 {
-                    if let Some(v) = s.as_primitive_opt().and_then(|p| p.as_::<i64>()) {
-                        acc.push_i64(v);
-                        return true;
-                    }
-                } else if let Some(v) = s.as_primitive_opt().and_then(|p| p.as_::<f64>()) {
-                    acc.push_f64(v);
-                    return true;
-                }
-                false
-            }
-            (ScanAggSlot::Custom(acc), s) => acc.fold_summary(s),
-            _ => false,
-        }
-    }
-
-    /// Folds a decoded `StructArray` (or single-column leaf) batch into all accumulators.
-    pub fn fold_batch(
-        &mut self,
-        arr: &ArrayRef,
-        specs: &[AggKind],
-        project_cols: &crate::plan::ColMask,
-        row_offset: u64,
-    ) -> VortexResult<()> {
-        let n = u64::try_from(arr.len()).unwrap_or(u64::MAX);
-        let st = arr.as_opt::<Struct>();
-        let mut ctx = vortex_array::ExecutionCtx::new(crate::scan::worker::WORKER_SESSION.clone());
-        let resolve_field = |col: crate::plan::FieldId| -> Option<&ArrayRef> {
-            if let Some(ref st) = st {
-                let slot = project_cols
-                    .indices()
-                    .and_then(|ids| ids.binary_search(&col).ok())
-                    .unwrap_or(col.0);
-                st.unmasked_field_opt(slot)
-            } else if col.0 == 0 {
-                Some(arr)
-            } else {
-                None
-            }
-        };
-        for (slot, spec) in self.slots.iter_mut().zip(specs) {
-            match (slot, spec) {
-                (ScanAggSlot::CountStar(total), AggKind::CountStar) => {
-                    *total = total.saturating_add(n);
-                }
-                (ScanAggSlot::MinMax(acc), AggKind::Min { col, .. } | AggKind::Max { col, .. }) => {
-                    if let Some(field) = resolve_field(*col) {
-                        for r in 0..field.len() {
-                            if let Ok(s) = field.execute_scalar(r, &mut ctx)
-                                && let Some(v) = scalar_to_f64(&s)
-                            {
-                                acc.push_f64(v);
-                            }
-                        }
-                    }
-                }
-                (ScanAggSlot::Sum { acc, is_i64 }, AggKind::Sum { col, .. }) => {
-                    if let Some(field) = resolve_field(*col) {
-                        for r in 0..field.len() {
-                            if let Ok(s) = field.execute_scalar(r, &mut ctx) {
-                                if *is_i64 {
-                                    if let Some(v) =
-                                        s.as_primitive_opt().and_then(|p| p.as_::<i64>())
-                                    {
-                                        acc.push_i64(v);
-                                    }
-                                } else if let Some(v) =
-                                    s.as_primitive_opt().and_then(|p| p.as_::<f64>())
-                                {
-                                    acc.push_f64(v);
-                                }
-                            }
-                        }
-                    }
-                }
-                (ScanAggSlot::FirstLast(acc), AggKind::First { col } | AggKind::Last { col }) => {
-                    if let Some(field) = resolve_field(*col) {
-                        for r in 0..field.len() {
-                            if let Ok(s) = field.execute_scalar(r, &mut ctx) {
-                                acc.push(
-                                    row_offset.saturating_add(u64::try_from(r).unwrap_or(0)),
-                                    s,
-                                );
-                            }
-                        }
-                    }
-                }
-                (ScanAggSlot::Custom(acc), AggKind::Custom { col, .. }) => {
-                    if let Some(field) = resolve_field(*col) {
-                        acc.update_batch(field)?;
-                    }
-                }
-                _ => {}
+    /// Checks whether any slot failed accumulator construction.
+    pub fn check_valid(&self) -> VortexResult<()> {
+        for slot in &self.slots {
+            if let ScanAggSlot::Invalid(msg) = slot {
+                vortex_bail!("{msg}");
             }
         }
         Ok(())
     }
 
-    /// Commutatively merges `other` into `self` across workers.
-    pub fn merge(&mut self, other: &Self) {
-        for (dst, src) in self.slots.iter_mut().zip(&other.slots) {
-            match (dst, src) {
-                (ScanAggSlot::CountStar(a), ScanAggSlot::CountStar(b)) => {
-                    *a = a.saturating_add(*b);
-                }
-                (ScanAggSlot::MinMax(a), ScanAggSlot::MinMax(b)) => a.merge(b),
-                (ScanAggSlot::Sum { acc: a, .. }, ScanAggSlot::Sum { acc: b, .. }) => a.merge(b),
-                (ScanAggSlot::FirstLast(a), ScanAggSlot::FirstLast(b)) => a.merge(b.clone()),
-                (ScanAggSlot::Custom(a), ScanAggSlot::Custom(b)) => a.merge(b.as_ref()),
-                _ => {}
+    /// Returns `true` iff 0-I/O `EvidenceSource::eval_aggregate` pushdown is sound (`R8`).
+    #[inline]
+    #[must_use]
+    pub const fn can_pushdown(all_conjuncts_satisfied: bool) -> bool {
+        all_conjuncts_satisfied
+    }
+
+    /// Returns `true` if `self` has no aggregate slots.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    /// Folds an exact row count directly into all `CountStar` slots (`0` leaf reads/decodes).
+    pub fn fold_row_count(&mut self, rows: u64) -> VortexResult<()> {
+        for slot in &mut self.slots {
+            match slot {
+                ScanAggSlot::CountStar(total) => *total = total.saturating_add(rows),
+                ScanAggSlot::Accumulator { .. } => {}
+                ScanAggSlot::Invalid(msg) => vortex_bail!("{msg}"),
             }
+        }
+        Ok(())
+    }
+
+    /// Folds a 0-I/O partial `Scalar` (from `EvidenceSource::eval_aggregate` or `LazyNode::summarize`)
+    /// into slot `idx` via `AccumulatorRef::combine_partials`.
+    pub fn fold_partial(&mut self, idx: usize, partial: &Scalar) -> VortexResult<()> {
+        let Some(slot) = self.slots.get_mut(idx) else {
+            vortex_bail!("Aggregate slot index {idx} out of bounds");
+        };
+        match slot {
+            ScanAggSlot::CountStar(total) => {
+                let n = partial
+                    .as_primitive_opt()
+                    .and_then(|p| p.as_::<u64>())
+                    .ok_or_else(|| {
+                        vortex_err!(
+                            "COUNT(*) partial must be u64 scalar, got {}",
+                            partial.dtype()
+                        )
+                    })?;
+                *total = total.saturating_add(n);
+                Ok(())
+            }
+            ScanAggSlot::Accumulator {
+                partial_dtype, acc, ..
+            } => {
+                if let Some(expected_dt) = partial_dtype
+                    && partial.dtype() != expected_dt
+                    && partial.dtype().eq_ignore_nullability(expected_dt)
+                    && (!partial.is_null() || expected_dt.is_nullable())
+                {
+                    let aligned = align_scalar_nullability(partial, expected_dt)?;
+                    acc.combine_partials(&aligned)
+                } else {
+                    acc.combine_partials(partial)
+                }
+            }
+            ScanAggSlot::Invalid(msg) => vortex_bail!("{msg}"),
         }
     }
 
-    /// Finalizes all accumulators into output `Scalar`s.
-    #[must_use]
-    pub fn finish(self) -> Vec<Scalar> {
-        self.slots
-            .into_iter()
-            .map(|slot| match slot {
-                ScanAggSlot::CountStar(n) => Scalar::from(n),
-                ScanAggSlot::MinMax(acc) => acc.finish().into(),
-                ScanAggSlot::Sum { acc, is_i64 } => {
-                    if is_i64 {
-                        match acc.finish_i64() {
-                            crate::morsel::SumResult::Value(v) => i64::try_from(v)
-                                .map(Scalar::from)
-                                .unwrap_or_else(|_| Scalar::null(DType::Null)),
-                            _ => Scalar::null(DType::Null),
-                        }
-                    } else {
-                        acc.finish_f64().into()
-                    }
+    /// Evaluates each `req.input` (`BoundExpression`) over `batch` and accumulates into the corresponding slot.
+    pub fn fold_batch(
+        &mut self,
+        batch: &ArrayRef,
+        requests: &[AggRequest],
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<()> {
+        let n = u64::try_from(batch.len()).unwrap_or(u64::MAX);
+        for (slot, req) in self.slots.iter_mut().zip(requests) {
+            match slot {
+                ScanAggSlot::CountStar(total) => {
+                    *total = total.saturating_add(n);
                 }
-                ScanAggSlot::FirstLast(acc) => acc
-                    .finish()
-                    .map(|(_, s)| s)
-                    .unwrap_or_else(|| Scalar::null(DType::Null)),
-                ScanAggSlot::Custom(acc) => acc.evaluate(),
-            })
-            .collect()
+                ScanAggSlot::Accumulator {
+                    input_dtype, acc, ..
+                } => {
+                    let Some(expr) = &req.input else {
+                        continue;
+                    };
+                    let evaluated = if expr.is_root() {
+                        batch.clone()
+                    } else {
+                        crate::compile::apply_bound_rebound(batch.clone(), expr)?
+                    };
+                    let typed_batch = if evaluated.dtype() != input_dtype
+                        && evaluated.dtype().eq_ignore_nullability(input_dtype)
+                    {
+                        vortex_array::builtins::ArrayBuiltins::cast(
+                            &evaluated,
+                            input_dtype.clone(),
+                        )?
+                    } else {
+                        evaluated
+                    };
+                    acc.accumulate(&typed_batch, ctx)?;
+                }
+                ScanAggSlot::Invalid(msg) => vortex_bail!("{msg}"),
+            }
+        }
+        Ok(())
+    }
+
+    /// Drains and merges `other` into `self` across workers via `AccumulatorRef::merge_from`.
+    pub fn merge_from(&mut self, other: &mut Self) -> VortexResult<()> {
+        for (dst, src) in self.slots.iter_mut().zip(&mut other.slots) {
+            merge_single_slot(dst, src)?;
+        }
+        Ok(())
+    }
+
+    /// Drains and merges slot `src_idx` of `other` into slot `dst_idx` of `self`.
+    pub fn merge_slot_from(
+        &mut self,
+        dst_idx: usize,
+        other: &mut Self,
+        src_idx: usize,
+    ) -> VortexResult<()> {
+        let Some(dst) = self.slots.get_mut(dst_idx) else {
+            vortex_bail!("Destination aggregate slot {dst_idx} out of bounds");
+        };
+        let Some(src) = other.slots.get_mut(src_idx) else {
+            vortex_bail!("Source aggregate slot {src_idx} out of bounds");
+        };
+        merge_single_slot(dst, src)
+    }
+
+    /// Finalizes all accumulators into output `Scalar`s, surfacing checked integer/decimal `SUM`
+    /// overflow as `Err` rather than silent `NULL`.
+    pub fn finish(&mut self) -> VortexResult<Vec<Scalar>> {
+        let mut out = Vec::with_capacity(self.slots.len());
+        for slot in &mut self.slots {
+            match slot {
+                ScanAggSlot::CountStar(n) => {
+                    let count = *n;
+                    *n = 0;
+                    out.push(Scalar::from(count));
+                }
+                ScanAggSlot::Accumulator {
+                    overflow_check,
+                    acc,
+                    ..
+                } => {
+                    match overflow_check {
+                        SumOverflowCheck::SqlSumV2 => {
+                            let ps = acc.partial_scalar()?;
+                            let overflowed = ps
+                                .as_struct_opt()
+                                .and_then(|st| st.field("is_overflow"))
+                                .and_then(|f| f.as_bool_opt().and_then(|b| b.value()))
+                                .unwrap_or(false);
+                            if overflowed {
+                                vortex_bail!("Arithmetic overflow in SUM aggregate");
+                            }
+                        }
+                        SumOverflowCheck::LegacySum => {
+                            if acc.partial_scalar()?.is_null() {
+                                vortex_bail!("Arithmetic overflow in SUM aggregate");
+                            }
+                        }
+                        SumOverflowCheck::None => {}
+                    }
+                    out.push(acc.finish()?);
+                }
+                ScanAggSlot::Invalid(msg) => vortex_bail!("{msg}"),
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn merge_single_slot(dst: &mut ScanAggSlot, src: &mut ScanAggSlot) -> VortexResult<()> {
+    match (dst, src) {
+        (ScanAggSlot::CountStar(a), ScanAggSlot::CountStar(b)) => {
+            *a = a.saturating_add(*b);
+            *b = 0;
+        }
+        (ScanAggSlot::Accumulator { acc: a, .. }, ScanAggSlot::Accumulator { acc: b, .. }) => {
+            a.merge_from(b.as_mut())?;
+        }
+        (ScanAggSlot::Invalid(msg), _) | (_, ScanAggSlot::Invalid(msg)) => {
+            vortex_bail!("{msg}");
+        }
+        _ => vortex_bail!("Mismatched ScanAggSlot variants in merge_from"),
+    }
+    Ok(())
+}
+
+fn align_scalar_nullability(scalar: &Scalar, expected_dt: &DType) -> VortexResult<Scalar> {
+    if expected_dt.is_nullable() {
+        Ok(scalar.clone().into_nullable())
+    } else {
+        scalar.cast(expected_dt)
     }
 }

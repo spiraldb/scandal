@@ -2,13 +2,30 @@
 //!
 //! Keyed by `(ShareId, ArrayRef::addr())` at the `scandal` scan/morsel boundary so compressed
 //! `ScalarFn` kernels run directly on bare `values` before consulting/caching canonical `values`.
+//! Each cached slot pins a clone of the source `values: ArrayRef` while resident in the bounded
+//! FIFO table (`MAX_CANONICAL_SLOTS`), preventing heap-address reuse (ABA) across ephemeral lazy
+//! file plans even if external callers reuse `ShareId`s, while capping resident entries across
+//! multi-hundred-file scans.
 
-use parking_lot::RwLock;
+use std::collections::VecDeque;
+use std::mem;
+use std::sync::Arc;
+
+use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
 use vortex_array::ArrayRef;
+use vortex_array::expr::BoundExpression;
 use vortex_mask::Mask;
 
-use crate::plan::ShareId;
+use crate::plan::{Plan, ShareId};
+
+/// Maximum number of canonicalized dictionary `values` arrays retained concurrently in one
+/// [`CanonicalSlots`] instance before FIFO eviction reclaims the oldest entry.
+pub(crate) const MAX_CANONICAL_SLOTS: usize = 256;
+
+type RawValuesKey = (ShareId, usize);
+type CanonicalSlotKey = (ShareId, usize);
+type DictEvalSlotKey = (usize, BoundExpression);
 
 /// Result of a 0-`codes`-I/O short-circuit check on `Plan::Dict` `values`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -21,10 +38,134 @@ pub enum DictShortCircuit {
     Mixed,
 }
 
-/// Scan-scoped cache of canonicalized `Plan::Dict` `values` arrays.
+#[derive(Debug)]
+struct SlotCell {
+    /// Pinned source `values` array: keeps `source.addr()` allocated on the heap for as long as
+    /// this cell remains in `CanonicalSlots`, making allocator ABA reuse impossible while cached.
+    source: ArrayRef,
+    value: Mutex<Option<ArrayRef>>,
+}
+
+impl SlotCell {
+    #[inline]
+    fn matches(&self, values: &ArrayRef) -> bool {
+        self.source.addr() == values.addr()
+            && self.source.len() == values.len()
+            && self.source.dtype() == values.dtype()
+    }
+}
+
+#[derive(Debug)]
+struct RawSlotCell {
+    /// Pinned `values` `Arc<Plan>` so `Arc::as_ptr(&self.plan)` cannot suffer ABA reuse while cached.
+    plan: Arc<Plan>,
+    value: Mutex<Option<ArrayRef>>,
+}
+
+impl RawSlotCell {
+    #[inline]
+    fn matches(&self, values_plan: &Arc<Plan>) -> bool {
+        Arc::ptr_eq(&self.plan, values_plan)
+    }
+}
+
+#[derive(Debug, Default)]
+struct CanonicalSlotsInner {
+    raw_map: FxHashMap<RawValuesKey, Arc<RawSlotCell>>,
+    raw_fifo: VecDeque<RawValuesKey>,
+    map: FxHashMap<CanonicalSlotKey, Arc<SlotCell>>,
+    fifo: VecDeque<CanonicalSlotKey>,
+    eval_map: FxHashMap<DictEvalSlotKey, Arc<SlotCell>>,
+    eval_fifo: VecDeque<DictEvalSlotKey>,
+}
+
+enum PendingSlot {
+    Canonical {
+        key: CanonicalSlotKey,
+        cell: Arc<SlotCell>,
+    },
+    Raw {
+        key: RawValuesKey,
+        cell: Arc<RawSlotCell>,
+    },
+    Eval {
+        key: DictEvalSlotKey,
+        cell: Arc<SlotCell>,
+    },
+}
+
+struct UninitSlotGuard<'a> {
+    slots: &'a CanonicalSlots,
+    pending: Option<PendingSlot>,
+}
+
+impl UninitSlotGuard<'_> {
+    fn disarm(&mut self) {
+        self.pending = None;
+    }
+}
+
+impl Drop for UninitSlotGuard<'_> {
+    fn drop(&mut self) {
+        let Some(pending) = self.pending.take() else {
+            return;
+        };
+        match pending {
+            PendingSlot::Canonical { key, cell } => {
+                let removed = {
+                    let mut guard = self.slots.inner.write();
+                    if guard.map.get(&key).is_some_and(|c| Arc::ptr_eq(c, &cell)) {
+                        guard.fifo.retain(|k| *k != key);
+                        guard.map.remove(&key)
+                    } else {
+                        None
+                    }
+                };
+                drop(removed);
+                drop(cell);
+            }
+            PendingSlot::Raw { key, cell } => {
+                let removed = {
+                    let mut guard = self.slots.inner.write();
+                    if guard
+                        .raw_map
+                        .get(&key)
+                        .is_some_and(|c| Arc::ptr_eq(c, &cell))
+                    {
+                        guard.raw_fifo.retain(|k| *k != key);
+                        guard.raw_map.remove(&key)
+                    } else {
+                        None
+                    }
+                };
+                drop(removed);
+                drop(cell);
+            }
+            PendingSlot::Eval { key, cell } => {
+                let removed = {
+                    let mut guard = self.slots.inner.write();
+                    if guard
+                        .eval_map
+                        .get(&key)
+                        .is_some_and(|c| Arc::ptr_eq(c, &cell))
+                    {
+                        guard.eval_fifo.retain(|k| *k != key);
+                        guard.eval_map.remove(&key)
+                    } else {
+                        None
+                    }
+                };
+                drop(removed);
+                drop(cell);
+            }
+        }
+    }
+}
+
+/// Scan-scoped singleflight cache of canonicalized and pushdown-evaluated `Plan::Dict` `values` arrays.
 #[derive(Debug, Default)]
 pub struct CanonicalSlots {
-    entries: RwLock<FxHashMap<(ShareId, usize), ArrayRef>>,
+    inner: RwLock<CanonicalSlotsInner>,
 }
 
 impl CanonicalSlots {
@@ -34,14 +175,48 @@ impl CanonicalSlots {
         Self::default()
     }
 
+    /// Returns the number of currently cached canonical dictionary entries.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.inner.read().map.len()
+    }
+
+    /// Returns the number of currently cached raw decoded dictionary `values` entries.
+    #[must_use]
+    pub fn raw_len(&self) -> usize {
+        self.inner.read().raw_map.len()
+    }
+
+    /// Returns the number of currently cached pushdown-evaluated dictionary `values` entries.
+    #[must_use]
+    pub fn eval_len(&self) -> usize {
+        self.inner.read().eval_map.len()
+    }
+
+    /// Returns `true` when zero dictionary entries are cached across all tables.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        let guard = self.inner.read();
+        guard.raw_map.is_empty() && guard.map.is_empty() && guard.eval_map.is_empty()
+    }
+
     /// Looks up a previously canonicalized `values` array by `(share_id, values.addr())`.
     #[must_use]
     pub fn get(&self, share_id: ShareId, values: &ArrayRef) -> Option<ArrayRef> {
         let key = (share_id, values.addr());
-        self.entries.read().get(&key).cloned()
+        let cell = self
+            .inner
+            .read()
+            .map
+            .get(&key)
+            .filter(|c| c.matches(values))
+            .cloned()?;
+        let guard = cell.value.lock();
+        guard.clone()
     }
 
-    /// Inserts or returns the cached canonical `values` array.
+    /// Inserts or returns the cached canonical `values` array with singleflight deduplication so
+    /// concurrent worker threads never decompress the same shared dictionary `values` in parallel.
     pub fn get_or_insert_with<F, E>(
         &self,
         share_id: ShareId,
@@ -52,13 +227,211 @@ impl CanonicalSlots {
         F: FnOnce(&ArrayRef) -> Result<ArrayRef, E>,
     {
         let key = (share_id, values.addr());
-        if let Some(existing) = self.entries.read().get(&key).cloned() {
-            return Ok(existing);
+        let fast = self
+            .inner
+            .read()
+            .map
+            .get(&key)
+            .filter(|c| c.matches(values))
+            .cloned();
+        let cell = match fast {
+            Some(existing) => existing,
+            None => {
+                let mut evicted: Vec<Arc<SlotCell>> = Vec::new();
+                let inserted = {
+                    let mut guard = self.inner.write();
+                    if let Some(existing) = guard.map.get(&key).filter(|c| c.matches(values)) {
+                        Arc::clone(existing)
+                    } else {
+                        while guard.map.len() >= MAX_CANONICAL_SLOTS {
+                            let Some(old_key) = guard.fifo.pop_front() else {
+                                break;
+                            };
+                            if let Some(removed) = guard.map.remove(&old_key) {
+                                evicted.push(removed);
+                            }
+                        }
+                        let fresh = Arc::new(SlotCell {
+                            source: values.clone(),
+                            value: Mutex::new(None),
+                        });
+                        if let Some(replaced) = guard.map.insert(key, Arc::clone(&fresh)) {
+                            evicted.push(replaced);
+                        } else {
+                            guard.fifo.push_back(key);
+                        }
+                        fresh
+                    }
+                };
+                // Drop evicted cells outside the write lock (and strictly AFTER their keys have
+                // been removed from `guard.map`, so subsequent heap reuse of `source.addr()` can
+                // never hit a stale map entry).
+                drop(evicted);
+                inserted
+            }
+        };
+        let mut cleanup = UninitSlotGuard {
+            slots: self,
+            pending: None,
+        };
+        let mut slot = cell.value.lock();
+        if let Some(existing) = slot.as_ref() {
+            return Ok(existing.clone());
         }
+        cleanup.pending = Some(PendingSlot::Canonical {
+            key,
+            cell: Arc::clone(&cell),
+        });
         let canonical = canonicalize(values)?;
-        let mut guard = self.entries.write();
-        let entry = guard.entry(key).or_insert_with(|| canonical.clone());
-        Ok(entry.clone())
+        *slot = Some(canonical.clone());
+        cleanup.disarm();
+        Ok(canonical)
+    }
+
+    /// Decodes or returns the cached uncanonical `values` array for `(share_id, values_plan)`
+    /// with singleflight deduplication and ABA-safe `Arc<Plan>` pinning, ensuring all morsels
+    /// sharing a dictionary reuse one `values: ArrayRef` allocation (`values.addr()`).
+    pub fn get_or_decode_values<F, E>(
+        &self,
+        share_id: ShareId,
+        values_plan: &Arc<Plan>,
+        decode: F,
+    ) -> Result<ArrayRef, E>
+    where
+        F: FnOnce() -> Result<ArrayRef, E>,
+    {
+        let key = (share_id, Arc::as_ptr(values_plan) as usize);
+        let fast = self
+            .inner
+            .read()
+            .raw_map
+            .get(&key)
+            .filter(|c| c.matches(values_plan))
+            .cloned();
+        let cell = match fast {
+            Some(existing) => existing,
+            None => {
+                let mut evicted: Vec<Arc<RawSlotCell>> = Vec::new();
+                let inserted = {
+                    let mut guard = self.inner.write();
+                    if let Some(existing) =
+                        guard.raw_map.get(&key).filter(|c| c.matches(values_plan))
+                    {
+                        Arc::clone(existing)
+                    } else {
+                        while guard.raw_map.len() >= MAX_CANONICAL_SLOTS {
+                            let Some(old_key) = guard.raw_fifo.pop_front() else {
+                                break;
+                            };
+                            if let Some(removed) = guard.raw_map.remove(&old_key) {
+                                evicted.push(removed);
+                            }
+                        }
+                        let fresh = Arc::new(RawSlotCell {
+                            plan: Arc::clone(values_plan),
+                            value: Mutex::new(None),
+                        });
+                        if let Some(replaced) = guard.raw_map.insert(key, Arc::clone(&fresh)) {
+                            evicted.push(replaced);
+                        } else {
+                            guard.raw_fifo.push_back(key);
+                        }
+                        fresh
+                    }
+                };
+                drop(evicted);
+                inserted
+            }
+        };
+        let mut cleanup = UninitSlotGuard {
+            slots: self,
+            pending: None,
+        };
+        let mut slot = cell.value.lock();
+        if let Some(existing) = slot.as_ref() {
+            return Ok(existing.clone());
+        }
+        cleanup.pending = Some(PendingSlot::Raw {
+            key,
+            cell: Arc::clone(&cell),
+        });
+        let decoded = decode()?;
+        *slot = Some(decoded.clone());
+        cleanup.disarm();
+        Ok(decoded)
+    }
+
+    /// Evaluates or returns a cached pushdown subexpression `expr(values)` over uncanonical
+    /// dictionary `values` (`O(|dict|)`) with singleflight deduplication and ABA-safe `source`
+    /// pinning bounded to `MAX_CANONICAL_SLOTS` entries.
+    pub fn eval_or_insert_with<F, E>(
+        &self,
+        values: &ArrayRef,
+        expr: &BoundExpression,
+        evaluate: F,
+    ) -> Result<ArrayRef, E>
+    where
+        F: FnOnce(&ArrayRef) -> Result<ArrayRef, E>,
+    {
+        let key = (values.addr(), expr.clone());
+        let fast = self
+            .inner
+            .read()
+            .eval_map
+            .get(&key)
+            .filter(|c| c.matches(values))
+            .cloned();
+        let cell = match fast {
+            Some(existing) => existing,
+            None => {
+                let mut evicted: Vec<Arc<SlotCell>> = Vec::new();
+                let inserted = {
+                    let mut guard = self.inner.write();
+                    if let Some(existing) = guard.eval_map.get(&key).filter(|c| c.matches(values)) {
+                        Arc::clone(existing)
+                    } else {
+                        while guard.eval_map.len() >= MAX_CANONICAL_SLOTS {
+                            let Some(old_key) = guard.eval_fifo.pop_front() else {
+                                break;
+                            };
+                            if let Some(removed) = guard.eval_map.remove(&old_key) {
+                                evicted.push(removed);
+                            }
+                        }
+                        let fresh = Arc::new(SlotCell {
+                            source: values.clone(),
+                            value: Mutex::new(None),
+                        });
+                        if let Some(replaced) =
+                            guard.eval_map.insert(key.clone(), Arc::clone(&fresh))
+                        {
+                            evicted.push(replaced);
+                        } else {
+                            guard.eval_fifo.push_back(key.clone());
+                        }
+                        fresh
+                    }
+                };
+                drop(evicted);
+                inserted
+            }
+        };
+        let mut cleanup = UninitSlotGuard {
+            slots: self,
+            pending: None,
+        };
+        let mut slot = cell.value.lock();
+        if let Some(existing) = slot.as_ref() {
+            return Ok(existing.clone());
+        }
+        cleanup.pending = Some(PendingSlot::Eval {
+            key,
+            cell: Arc::clone(&cell),
+        });
+        let evaluated = evaluate(values)?;
+        *slot = Some(evaluated.clone());
+        cleanup.disarm();
+        Ok(evaluated)
     }
 
     /// Returns `true` if `live_rows_len * 16 < dict_len` (sparse-take escape hatch:
@@ -80,8 +453,137 @@ impl CanonicalSlots {
         }
     }
 
-    /// Clears all cached entries (e.g., on scan completion).
+    /// Non-blockingly clears all cached entries (e.g., on scan completion or `Scan::cancel`),
+    /// dropping all pinned `ArrayRef`s and `Arc<Plan>`s outside the internal `RwLock`.
     pub fn clear(&self) {
-        self.entries.write().clear();
+        let old = {
+            let mut guard = self.inner.write();
+            mem::take(&mut *guard)
+        };
+        drop(old);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::Arc;
+
+    use vortex_array::IntoArray;
+    use vortex_array::arrays::VarBinViewArray;
+    use vortex_array::dtype::DType;
+    use vortex_error::{VortexResult, vortex_err};
+    use vortex_expr::{eq, lit, root};
+
+    use crate::plan::{Plan, ShareId};
+
+    use super::{CanonicalSlots, MAX_CANONICAL_SLOTS};
+
+    #[test]
+    fn colliding_share_id_ephemeral_dicts_never_aba_and_bound_cache_size() -> VortexResult<()> {
+        let slots = CanonicalSlots::new();
+        let colliding_id = ShareId(1);
+
+        for iter in 0..1_024_usize {
+            let expected_len = if iter % 2 == 0 { 133 } else { 257 };
+            let values = VarBinViewArray::from_iter_str(
+                (0..expected_len).map(|i| format!("ephemeral_dict_{iter}_{i:016}")),
+            )
+            .into_array();
+
+            let canon = slots.get_or_insert_with(colliding_id, &values, |v| {
+                VortexResult::Ok(v.clone())
+            })?;
+            assert_eq!(
+                canon.len(),
+                expected_len,
+                "ABA stale canonical hit at iter={iter}: got len={}, expected={expected_len}",
+                canon.len()
+            );
+            assert!(
+                slots.len() <= MAX_CANONICAL_SLOTS,
+                "CanonicalSlots exceeded cap {}: got {}",
+                MAX_CANONICAL_SLOTS,
+                slots.len()
+            );
+            drop(canon);
+            drop(values);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn error_and_panic_evict_uninitialized_slots_and_clear_empties_all_maps() -> VortexResult<()> {
+        let slots = CanonicalSlots::new();
+        let share_id = ShareId(42);
+        let values = VarBinViewArray::from_iter_str(["alpha", "beta", "gamma"]).into_array();
+        let dummy_plan = Arc::new(Plan::Concat {
+            row_count: 0,
+            dtype: DType::Null,
+            children: Vec::new(),
+        });
+        let expr = eq(root(), lit("beta")).bind(values.dtype())?;
+
+        // 1. Err during compute must remove the uninitialized cell from all 3 maps.
+        assert!(
+            slots
+                .get_or_insert_with(share_id, &values, |_| Err(vortex_err!("canon failed")))
+                .is_err()
+        );
+        assert!(
+            slots
+                .get_or_decode_values(share_id, &dummy_plan, || Err(vortex_err!("decode failed")))
+                .is_err()
+        );
+        assert!(
+            slots
+                .eval_or_insert_with(&values, &expr, |_| Err(vortex_err!("eval failed")))
+                .is_err()
+        );
+        assert!(slots.is_empty());
+        assert_eq!(slots.len(), 0);
+        assert_eq!(slots.raw_len(), 0);
+        assert_eq!(slots.eval_len(), 0);
+
+        // 2. Panic unwind during compute must also remove uninitialized cells cleanly without deadlocking.
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                let _: VortexResult<_> =
+                    slots.get_or_insert_with(share_id, &values, |_| panic!("boom canon"));
+            }))
+            .is_err()
+        );
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                let _: VortexResult<_> =
+                    slots.get_or_decode_values(share_id, &dummy_plan, || panic!("boom raw"));
+            }))
+            .is_err()
+        );
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                let _: VortexResult<_> =
+                    slots.eval_or_insert_with(&values, &expr, |_| panic!("boom eval"));
+            }))
+            .is_err()
+        );
+        assert!(slots.is_empty());
+
+        // 3. Subsequent retry with the exact same keys succeeds, and `clear()` purges all 3 tables.
+        let _ = slots.get_or_insert_with(share_id, &values, |v| VortexResult::Ok(v.clone()))?;
+        let _ =
+            slots.get_or_decode_values(share_id, &dummy_plan, || VortexResult::Ok(values.clone()))?;
+        let _ = slots.eval_or_insert_with(&values, &expr, |v| VortexResult::Ok(v.clone()))?;
+        assert!(!slots.is_empty());
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots.raw_len(), 1);
+        assert_eq!(slots.eval_len(), 1);
+
+        slots.clear();
+        assert!(slots.is_empty());
+        assert_eq!(slots.len(), 0);
+        assert_eq!(slots.raw_len(), 0);
+        assert_eq!(slots.eval_len(), 0);
+        Ok(())
     }
 }

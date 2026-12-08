@@ -18,13 +18,16 @@ mod tests {
     use vortex_array::buffer::BufferHandle;
     use vortex_array::dtype::{DType, Nullability, PType};
     use vortex_buffer::ByteBuffer;
+    use vortex_error::{VortexResult, vortex_err};
 
-    use scandal::compile::{CompareMode, CompareOp, FalsifyExpr, PredicateExpr, ZoneStats};
+    use scandal::compile::{EvidenceEvaluator, ZoneStats};
     use scandal::io::{
         CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, Priority,
         ReadBatchBuilder,
     };
-    use scandal::plan::{FieldId, ZoneBounds, ZoneSource};
+    use scandal::plan::{
+        CompareOperator, EvidenceSource, FloatOrder, IoCx, ScalarCompareMode, ZoneBounds, bound,
+    };
 
     use super::{OrcBlockCache, OrcBlockKey, OrcGroup, OrcRowIndexZoneSource, OrcStripeLayout};
 
@@ -63,7 +66,7 @@ mod tests {
     }
 
     #[test]
-    fn s7_orc_misaligned_compression_block_span_and_detached_cache_hit() {
+    fn s7_orc_misaligned_compression_block_span_and_detached_cache_hit() -> VortexResult<()> {
         let (off, len) = OrcBlockCache::compression_block_span(100_003, 256 * 1024);
         assert_eq!(off, 100_003);
         assert_eq!(len, 256 * 1024 + 3);
@@ -79,7 +82,9 @@ mod tests {
         let parent_start = parent_buf.as_host().as_ptr() as usize;
         let parent_range = parent_start..(parent_start + parent_buf.len());
         cache.insert_slice(key, &parent_buf, 100..200);
-        let cached = cache.get(&key).expect("cached");
+        let cached = cache
+            .get(&key)
+            .ok_or_else(|| vortex_err!("missing cached block"))?;
         let cached_ptr = cached.as_host().as_ptr() as usize;
         assert!(!parent_range.contains(&cached_ptr));
         assert_eq!(OrcGroup::stride_for_row(25_000), 2);
@@ -88,10 +93,11 @@ mod tests {
             DType::Primitive(PType::I32, Nullability::NonNullable),
             cache,
         );
+        Ok(())
     }
 
     #[test]
-    fn s7_orc_row_index_10k_stride_pruning() {
+    fn s7_orc_row_index_10k_stride_pruning() -> VortexResult<()> {
         let z0 = ZoneStats {
             min: Some(1.0_f64.into()),
             max: Some(5.0_f64.into()),
@@ -100,7 +106,10 @@ mod tests {
             is_exact: true,
         };
         let zs = OrcRowIndexZoneSource::new(20_000, 10_000, vec![z0.clone(), z0]);
-        let widened_min = zs.stats(0).and_then(|s| s.min.as_ref()).expect("min");
+        let widened_min = zs
+            .stats(0)
+            .and_then(|s| s.min.as_ref())
+            .ok_or_else(|| vortex_err!("missing min"))?;
         assert_eq!(widened_min, &1.0_f64.into());
         let z_zero = OrcRowIndexZoneSource::new(
             10_000,
@@ -113,8 +122,11 @@ mod tests {
                 is_exact: true,
             }],
         );
-        let min_f =
-            f64::try_from(z_zero.stats(0).and_then(|s| s.min.as_ref()).expect("min")).expect("f64");
+        let zero_min = z_zero
+            .stats(0)
+            .and_then(|s| s.min.as_ref())
+            .ok_or_else(|| vortex_err!("missing zero min"))?;
+        let min_f = f64::try_from(zero_min)?;
         assert!(min_f == 0.0 && min_f.is_sign_negative());
         assert_eq!(
             zs.zone_bounds(),
@@ -123,12 +135,109 @@ mod tests {
                 row_count: 20_000
             }
         );
-        let falsify = FalsifyExpr::compile(&PredicateExpr::Compare {
-            op: CompareOp::Eq,
-            mode: CompareMode::Float,
-            col: FieldId(0),
-            lit: 0.0_f64.into(),
-        });
-        assert!(falsify.eval(&|_| zs.stats(0)));
+        let f64_dt = DType::Primitive(PType::F64, Nullability::Nullable);
+        let pred = bound::compare_with_mode(
+            CompareOperator::Eq,
+            ScalarCompareMode::new(FloatOrder::Ieee754),
+            bound::root(f64_dt),
+            bound::lit(0.0_f64),
+        );
+        let falsify = EvidenceEvaluator::compile_falsify(&pred)
+            .ok_or_else(|| vortex_err!("missing falsify proof"))?;
+        let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
+        let scope = sched.scope();
+        let mut io_sess = sched.session(&scope);
+        let mut io_cx = IoCx::new(&sched, &mut io_sess, Some(&scope));
+        let mut exec_ctx = EvidenceEvaluator::pruning_execution_ctx();
+        let mask = EvidenceEvaluator::eval_proof_now(
+            &falsify,
+            &zs,
+            &zs.zone_bounds(),
+            &mut io_cx,
+            &mut exec_ctx,
+        )
+        .ok_or_else(|| vortex_err!("expected ready proof"))??;
+        assert!(mask.value(0) && mask.value(1));
+        Ok(())
+    }
+
+    #[test]
+    fn orc_row_index_rejects_nan_bounds_and_sets_non_float_zero_nan_count() -> VortexResult<()> {
+        let zs = OrcRowIndexZoneSource::new(
+            30_000,
+            10_000,
+            vec![
+                ZoneStats {
+                    min: Some(1.0_f64.into()),
+                    max: Some(f64::NAN.into()),
+                    null_count: Some(0),
+                    nan_count: None,
+                    is_exact: true,
+                },
+                ZoneStats {
+                    min: Some(f32::NAN.into()),
+                    max: Some(10.0_f32.into()),
+                    null_count: Some(0),
+                    nan_count: None,
+                    is_exact: true,
+                },
+                ZoneStats {
+                    min: Some(42_i64.into()),
+                    max: Some(42_i64.into()),
+                    null_count: Some(0),
+                    nan_count: None,
+                    is_exact: true,
+                },
+            ],
+        );
+
+        let st0 = zs
+            .stats(0)
+            .ok_or_else(|| vortex_err!("missing zone 0 stats"))?;
+        assert_eq!(st0.min, None);
+        assert_eq!(st0.max, None);
+        assert!(!st0.is_exact);
+
+        let st1 = zs
+            .stats(1)
+            .ok_or_else(|| vortex_err!("missing zone 1 stats"))?;
+        assert_eq!(st1.min, None);
+        assert_eq!(st1.max, None);
+        assert!(!st1.is_exact);
+
+        let st2 = zs
+            .stats(2)
+            .ok_or_else(|| vortex_err!("missing zone 2 stats"))?;
+        assert_eq!(st2.nan_count, Some(0));
+        assert!(st2.is_exact_constant());
+
+        // Ensure a zone with NaN bounds is NEVER falsely pruned by `col < 10.0`.
+        let f64_dt = DType::Primitive(PType::F64, Nullability::Nullable);
+        let pred = bound::compare_with_mode(
+            CompareOperator::Lt,
+            ScalarCompareMode::new(FloatOrder::Ieee754),
+            bound::root(f64_dt),
+            bound::lit(0.5_f64),
+        );
+        let falsify = EvidenceEvaluator::compile_falsify(&pred)
+            .ok_or_else(|| vortex_err!("missing falsify proof"))?;
+        let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
+        let scope = sched.scope();
+        let mut io_sess = sched.session(&scope);
+        let mut io_cx = IoCx::new(&sched, &mut io_sess, Some(&scope));
+        let mut exec_ctx = EvidenceEvaluator::pruning_execution_ctx();
+        let mask = EvidenceEvaluator::eval_proof_now(
+            &falsify,
+            &zs,
+            &zs.zone_bounds(),
+            &mut io_cx,
+            &mut exec_ctx,
+        )
+        .ok_or_else(|| vortex_err!("expected ready proof"))??;
+        assert!(
+            !mask.value(0),
+            "zone with suppressed NaN bound must not be falsely pruned"
+        );
+        Ok(())
     }
 }

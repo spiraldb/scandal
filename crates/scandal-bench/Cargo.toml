@@ -10,12 +10,11 @@ workspace = true
 
 [dependencies]
 scandal = { workspace = true, features = ["arrow", "probe", "merge"] }
-scandal-vortex = { workspace = true }
+scandal-vortex = { workspace = true, features = ["probe", "merge"] }
 scandal-parquet = { workspace = true }
 scandal-iceberg = { workspace = true }
 scandal-orc = { workspace = true }
-scandal-postgres = { workspace = true }
-scandal-datafusion = { workspace = true }
+scandal-datafusion = { workspace = true, features = ["probe", "duckdb"] }
 datafusion = { workspace = true, features = ["sql", "string_expressions"] }
 vortex-datafusion = { workspace = true }
 arrow-array = { workspace = true }
@@ -34,7 +33,7 @@ rustc-hash = { workspace = true }
 parquet = { workspace = true, features = ["async", "object_store", "variant_experimental", "arrow_canonical_extension_types"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["time", "fs", "rt-multi-thread", "net", "io-util", "macros", "signal"] }
-vortex = { git = "https://github.com/vortex-data/vortex", rev = "abf3b3aaf7e5978f3d8700039669816aadf6632a", default-features = false, features = ["files", "zstd"] }
+vortex = { workspace = true, features = ["files", "zstd"] }
 vortex-array = { workspace = true }
 vortex-arrow = { workspace = true }
 vortex-buffer = { workspace = true }
@@ -85,6 +84,18 @@ harness = false
 
 [[bench]]
 name = "lsm_compaction_bench"
+harness = false
+
+[[bench]]
+name = "evidence_roi_bench"
+harness = false
+
+[[bench]]
+name = "runtime_bench"
+harness = false
+
+[[bench]]
+name = "optimizer_rules_bench"
 harness = false
 
 [[bin]]

@@ -12,6 +12,8 @@ use std::sync::Arc;
 
 use std::fmt;
 use std::hash::Hash;
+#[cfg(feature = "loom")]
+use std::sync::PoisonError;
 
 use hashbrown::HashMap;
 use rustc_hash::FxBuildHasher;
@@ -200,8 +202,7 @@ where
 
     #[cfg(feature = "loom")]
     fn lock_map(map: &Mutex<TableMap<K, V>>) -> loom::sync::MutexGuard<'_, TableMap<K, V>> {
-        map.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        map.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     #[cfg(not(feature = "loom"))]
@@ -211,9 +212,7 @@ where
 
     #[cfg(feature = "loom")]
     fn lock_slot(state: &Mutex<FlightState<V>>) -> loom::sync::MutexGuard<'_, FlightState<V>> {
-        state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     #[cfg(not(feature = "loom"))]

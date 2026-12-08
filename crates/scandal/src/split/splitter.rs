@@ -1,6 +1,6 @@
 //! Sans-IO distributed `Splitter` (`Split`, `SplitState`, `SplitProgress`, `Splitter`) (`DESIGN.md` §1).
 //!
-//! Expands only the minimal `Plan::{Lazy, Concat, Zoned, Deleted}` metadata hierarchy required
+//! Expands only the minimal `Plan::{Lazy, Concat, Indexed, Deleted}` metadata hierarchy required
 //! to produce `target_splits` load-balanced `Split`s through `IoScheduler`, skipping pruned
 //! files and zones via optional `Blueprint` and embedding `SplitDescriptor`s with pre-fetched
 //! footer bytes for 0-redundant-GET remote execution.
@@ -15,11 +15,13 @@ use vortex_error::VortexResult;
 use crate::compile::Blueprint;
 use crate::io::{IoLimits, IoScheduler};
 use crate::kernel::RowSet;
-use crate::plan::{ColMask, DeleteSource, LazyNode, Plan, SeekGranularity, Summary, SummaryQuery};
+use crate::plan::{
+    AggRequest, ColMask, DeleteSource, LazyNode, Plan, PreloadedDeletes, SeekGranularity,
+};
 use crate::sync::{WaitQueue, Waiter};
 
 use super::descriptor::{PrefetchedMetaStore, SplitDescriptor};
-use super::prune::{PinnedNodeFuture, ZonedPruneDriver};
+use super::prune::{IndexedPruneDriver, PinnedNodeFuture};
 use super::window::{ResolvedDeleteSource, WindowedPlan};
 
 /// A balanced, self-contained distributed partition of a `Plan` (`DESIGN.md` §1).
@@ -112,12 +114,12 @@ enum FrontierSlot {
     Unresolved(PlanSegment),
     ExpandingLazy {
         seg: PlanSegment,
-        task: PinnedNodeFuture<dyn LazyNode, ColMask, VortexResult<Arc<Plan>>>,
+        task: PinnedNodeFuture<dyn LazyNode, Vec<crate::plan::FieldMask>, VortexResult<Arc<Plan>>>,
     },
-    PruningZoned {
+    PruningIndexed {
         seg: PlanSegment,
         data: Arc<Plan>,
-        driver: Box<ZonedPruneDriver>,
+        driver: Box<IndexedPruneDriver>,
     },
     FetchingDeletes {
         seg: PlanSegment,
@@ -333,7 +335,7 @@ impl Splitter {
                             next_slots.push(FrontierSlot::ExpandingLazy { seg, task });
                         }
                     },
-                    FrontierSlot::PruningZoned {
+                    FrontierSlot::PruningIndexed {
                         seg,
                         data,
                         mut driver,
@@ -354,7 +356,7 @@ impl Splitter {
                         }
                         Poll::Pending => {
                             any_pending = true;
-                            next_slots.push(FrontierSlot::PruningZoned { seg, data, driver });
+                            next_slots.push(FrontierSlot::PruningIndexed { seg, data, driver });
                         }
                     },
                     FrontierSlot::FetchingDeletes {
@@ -415,10 +417,10 @@ impl Splitter {
     }
 
     fn effective_cols(&self) -> ColMask {
-        if let Some(ref c) = self.cols {
+        if let Some(c) = &self.cols {
             return c.clone();
         }
-        if let Some(ref bp) = self.blueprint {
+        if let Some(bp) = &self.blueprint {
             return bp.masks.total_cols.clone();
         }
         ColMask::all()
@@ -517,10 +519,11 @@ impl Splitter {
                 let plan_ref = Arc::clone(&seg.plan);
                 match plan_ref.as_ref() {
                     Plan::Lazy(lazy) => {
-                        if matches!(
-                            lazy.summarize(&SummaryQuery::default()),
-                            Summary::ExactCount(0)
-                        ) {
+                        if lazy
+                            .summarize(&AggRequest::row_count())
+                            .and_then(|s| s.as_primitive_opt()?.as_::<u64>())
+                            == Some(0)
+                        {
                             changed = true;
                             stats.segments_pruned += 1;
                             stats.pruned_rows =
@@ -533,53 +536,69 @@ impl Splitter {
                             changed = true;
                             stats.lazy_expansions += 1;
                             let lazy_arc = Arc::clone(lazy);
-                            let cols_owned = expand_cols.clone();
+                            let masks_owned = expand_cols.to_field_masks(lazy.dtype());
                             let task = PinnedNodeFuture::new(
                                 lazy_arc,
-                                cols_owned,
+                                masks_owned,
                                 scheduler,
-                                |node, cols, io_cx| node.expand(cols, io_cx),
+                                |node, masks, io_cx| node.expand(masks, io_cx),
                             );
                             next.push(FrontierSlot::ExpandingLazy { seg, task });
                         }
                     }
                     Plan::Deleted { data, deletes } => {
                         changed = true;
-                        if let Some(init_mask) = deletes.initial_mask() {
-                            if let Some(ready) =
-                                Self::apply_delete_mask(seg, Arc::clone(data), init_mask, stats)
-                            {
-                                next.push(FrontierSlot::Unresolved(ready));
+                        match deletes.preloaded() {
+                            PreloadedDeletes::Excluded(init_mask) => {
+                                if let Some(ready) =
+                                    Self::apply_delete_mask(seg, Arc::clone(data), init_mask, stats)
+                                {
+                                    next.push(FrontierSlot::Unresolved(ready));
+                                }
                             }
-                        } else {
-                            // Push `DeleteSource` inward past `Lazy`/`Zoned`/`Concat` so data
-                            // min/max pruning runs BEFORE any delete-file I/O (`DESIGN.md` §0.8 / `R7`)!
-                            seg.plan = Arc::clone(data);
-                            seg.pending_deletes = Some(Arc::clone(deletes));
-                            next.push(FrontierSlot::Unresolved(seg));
+                            PreloadedDeletes::Included(keep) => {
+                                let excluded =
+                                    RowSet::from_range(0..data.row_count()).difference(keep);
+                                if let Some(ready) = Self::apply_delete_mask(
+                                    seg,
+                                    Arc::clone(data),
+                                    &excluded,
+                                    stats,
+                                ) {
+                                    next.push(FrontierSlot::Unresolved(ready));
+                                }
+                            }
+                            PreloadedDeletes::Lazy => {
+                                // Push `DeleteSource` inward past `Lazy`/`Zoned`/`Concat` so data
+                                // min/max pruning runs BEFORE any delete-file I/O (`DESIGN.md` §0.8 / `R7`)!
+                                seg.plan = Arc::clone(data);
+                                seg.pending_deletes = Some(Arc::clone(deletes));
+                                next.push(FrontierSlot::Unresolved(seg));
+                            }
                         }
                     }
-                    Plan::Zoned { data, zones } => {
+                    Plan::Indexed { data, evidence } => {
                         if let Some(bp) = blueprint
                             && !bp.conjuncts.is_empty()
                         {
                             changed = true;
-                            let driver = ZonedPruneDriver::start(
-                                Arc::clone(zones),
+                            let driver = IndexedPruneDriver::start(
+                                Arc::clone(evidence),
+                                data.row_count(),
                                 Arc::clone(bp),
                                 scheduler,
                             );
                             stats.zones_evaluated += driver.num_zones();
-                            next.push(FrontierSlot::PruningZoned {
+                            next.push(FrontierSlot::PruningIndexed {
                                 seg,
                                 data: Arc::clone(data),
                                 driver: Box::new(driver),
                             });
-                        } else if blueprint.is_some_and(|bp| !bp.aggregates.is_empty())
+                        } else if blueprint.is_some_and(|bp| bp.is_aggregate())
                             && seg.estimated_rows <= ideal_split_rows
                             && !Self::contains_unresolved_inner(data, false, !can_stop_lazy)
                         {
-                            // Preserve outer `Plan::Zoned` for 0-I/O aggregate pushdown when whole!
+                            // Preserve outer `Plan::Indexed` for 0-I/O aggregate pushdown when whole!
                             Self::finalize_or_fetch_deletes(
                                 seg,
                                 scheduler,
@@ -598,6 +617,28 @@ impl Splitter {
                             changed = true;
                             seg.plan = Arc::clone(data);
                             next.push(FrontierSlot::Unresolved(seg));
+                        } else {
+                            Self::finalize_or_fetch_deletes(
+                                seg,
+                                scheduler,
+                                &mut next,
+                                &mut changed,
+                            );
+                        }
+                    }
+                    Plan::Sequence(seq) => {
+                        if seg.pending_deletes.is_none()
+                            && (slots.len() + next.len() < target_splits
+                                || seg.estimated_rows > ideal_split_rows)
+                        {
+                            changed = true;
+                            let mut children = Vec::with_capacity(seq.len());
+                            for i in 0..seq.len() {
+                                if let Ok(c) = seq.materialize(i, None) {
+                                    children.push(c);
+                                }
+                            }
+                            Self::expand_concat_children(&seg, &children, &mut next);
                         } else {
                             Self::finalize_or_fetch_deletes(
                                 seg,
@@ -638,7 +679,11 @@ impl Splitter {
                             );
                         }
                     }
-                    Plan::Struct { .. } | Plan::Leaf(_) | Plan::Dict { .. } | Plan::Nested(_) => {
+                    Plan::Struct { .. }
+                    | Plan::Leaf(_)
+                    | Plan::Dict { .. }
+                    | Plan::List { .. }
+                    | Plan::Nested(_) => {
                         Self::finalize_or_fetch_deletes(seg, scheduler, &mut next, &mut changed);
                     }
                 }
@@ -695,6 +740,25 @@ impl Splitter {
         if Self::contains_unresolved_inner(plan, has_filters, expand_lazy) {
             return true;
         }
+        if let Plan::Sequence(seq) = plan {
+            if seq.is_empty() {
+                return false;
+            }
+            if seq.len() == 1 {
+                return seq.materialize(0, None).ok().is_some_and(|c| {
+                    Self::should_descend_concat(
+                        &c,
+                        current_count,
+                        target_splits,
+                        seg_rows,
+                        ideal_split_rows,
+                        has_filters,
+                        expand_lazy,
+                    )
+                });
+            }
+            return current_count < target_splits || seg_rows > ideal_split_rows;
+        }
         if let Plan::Concat { children, .. } = plan {
             if children.len() <= 1 {
                 return children.first().is_some_and(|c| {
@@ -718,7 +782,7 @@ impl Splitter {
         match plan {
             Plan::Lazy(_) => expand_lazy,
             Plan::Deleted { .. } => true,
-            Plan::Zoned { data, .. } => {
+            Plan::Indexed { data, .. } => {
                 has_filters || Self::contains_unresolved_inner(data, has_filters, expand_lazy)
             }
             Plan::Concat { children, .. } => children
@@ -904,7 +968,7 @@ impl Splitter {
         match slot {
             FrontierSlot::Unresolved(s)
             | FrontierSlot::ExpandingLazy { seg: s, .. }
-            | FrontierSlot::PruningZoned { seg: s, .. }
+            | FrontierSlot::PruningIndexed { seg: s, .. }
             | FrontierSlot::FetchingDeletes { seg: s, .. }
             | FrontierSlot::Ready(s) => s.estimated_rows,
         }
@@ -995,11 +1059,9 @@ impl Splitter {
                     Self::push_coalesced_descriptor(&mut last.descriptors, d);
                 }
                 let dtype = WindowedPlan::dtype(&last.plan);
-                let row_space = WindowedPlan::row_space(&last.plan);
                 let combined_rows = last.plan.row_count() + tail_split.plan.row_count();
                 last.plan = Arc::new(Plan::Concat {
                     row_count: combined_rows,
-                    row_space,
                     dtype,
                     children: vec![Arc::clone(&last.plan), tail_split.plan],
                 });
@@ -1111,13 +1173,9 @@ impl Splitter {
             let dtype = children
                 .first()
                 .map_or(vortex_array::dtype::DType::Null, |p| WindowedPlan::dtype(p));
-            let row_space = children
-                .first()
-                .map_or(crate::plan::RowSpace::Dense, |p| WindowedPlan::row_space(p));
             let total_rows: u64 = children.iter().map(|c| c.row_count()).sum();
             Arc::new(Plan::Concat {
                 row_count: total_rows,
-                row_space,
                 dtype,
                 children,
             })

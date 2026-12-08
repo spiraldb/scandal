@@ -10,6 +10,23 @@
 //! 5. Optional `#[cfg(feature = "vortex-io")]` `VortexReadAtDriver` & `SegmentSourceDriver` E2E
 //!    preserving `BufferHandle::Device` zero-copy across `Range`, `Suffix`, and `SegmentId` fetches.
 
+#![allow(
+    clippy::absolute_paths,
+    clippy::cast_possible_truncation,
+    clippy::clone_on_ref_ptr,
+    clippy::cognitive_complexity,
+    clippy::expect_used,
+    clippy::many_single_char_names,
+    clippy::new_ret_no_self,
+    clippy::panic,
+    clippy::redundant_clone,
+    clippy::tests_outside_test_module,
+    clippy::type_complexity,
+    clippy::unnecessary_fallible_conversions,
+    clippy::unwrap_used,
+    clippy::use_debug
+)]
+
 use std::any::Any;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
@@ -39,7 +56,7 @@ use scandal::io::{
     ReadResult, ReadTarget,
 };
 use scandal::plan::{
-    ColMask, EvalCx, FieldId, FieldTable, LeafNode, Plan, ReadBuffers, RowSet, RowSpace,
+    ColMask, EvalCx, FieldId, FieldTable, LeafNode, Plan, ReadBuffers, RowSet,
 };
 use scandal::scan::{OrderMode, Progress, Scan};
 
@@ -387,9 +404,14 @@ impl FieldTable for SingleColTable {
         &self.dtype
     }
 
-    fn fields(&self, mask: &ColMask) -> VortexResult<Vec<(FieldId, Arc<Plan>)>> {
-        if mask.contains(FieldId(0)) {
-            Ok(vec![(FieldId(0), Arc::clone(&self.col))])
+    fn fields(
+        &self,
+        masks: &[scandal::plan::FieldMask],
+    ) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+        let indices =
+            scandal::plan::FieldMaskOps::resolve_struct_indices(&self.dtype, masks);
+        if indices.contains(&0) {
+            Ok(vec![(0, Arc::clone(&self.col))])
         } else {
             Ok(Vec::new())
         }
@@ -411,14 +433,12 @@ fn drive_scan(scan: &Scan, driver: &dyn HostIoDriver, nworkers: usize) -> Vortex
     let mut workers: Vec<_> = (0..nworkers).map(|_| scan.worker()).collect();
     let mut out_vals = Vec::new();
     let mut reads_buf = Vec::new();
-    let mut now_ns = 1_000_u64;
     let mut exec_ctx = ExecutionCtx::new(vortex_session::VortexSession::empty());
 
     for _ in 0..512 {
         let mut all_done = true;
         for w in &mut workers {
-            now_ns += 100;
-            match w.step(now_ns)? {
+            match w.step()? {
                 Progress::Batch(arr) => {
                     all_done = false;
                     if !arr.is_empty() {
@@ -557,11 +577,10 @@ mod tests {
             fields: table,
         });
         let bp = Arc::new(Blueprint::compile(
+            root.dtype(),
             None,
             ColMask::from_indices(vec![FieldId(0)]),
-            Vec::new(),
-            RowSpace::Dense,
-        ));
+        )?);
         let scan =
             Scan::open_with_scheduler(root, bp, Arc::clone(&scheduler), OrderMode::RowOrdered);
         let actual = drive_scan(&scan, &driver, 2)?;
@@ -793,14 +812,14 @@ mod tests {
             "Host read proceeds unaffected by full GPU 0 budget"
         );
         assert_eq!(budget.device_in_use_bytes(DeviceId(0)), 8_192);
-        assert_eq!(budget.in_use_bytes(), 0);
+        assert_eq!(budget.in_use_bytes(), 16_384);
         assert!(
             !budget.allows_prefetch_for(1_024, MemoryPlacement::Device(DeviceId(0))),
             "GPU 0 at 100% must suppress Device(0) prefetch"
         );
         assert!(
             budget.allows_prefetch_for(1_024, MemoryPlacement::Host),
-            "Host at 0% must still allow Host prefetch"
+            "Host at 25% (< 75%) must still allow Host prefetch"
         );
 
         // Complete Wave 1 -> frees GPU 0 reservation so the 3rd Device(0) read can now dispatch!
@@ -829,6 +848,8 @@ mod tests {
 
         let mut done = Vec::new();
         assert_eq!(session.poll_completions(&mut done), 4);
+        drop(done);
+        assert_eq!(budget.in_use_bytes(), 0);
 
         // Verify forward-progress invariant on an oversized single `Demand` Device(0) segment
         // (`12,288 B > 8,192 B` cap when `device_in_use_bytes == 0`) AND strict decline of oversized `Prefetch`!
@@ -936,16 +957,14 @@ mod tests {
         };
         let root = Arc::new(Plan::Concat {
             row_count: 16,
-            row_space: RowSpace::Dense,
             dtype: struct_dt,
             children,
         });
         let bp = Arc::new(Blueprint::compile(
+            root.dtype(),
             None,
             ColMask::from_indices(vec![FieldId(0)]),
-            Vec::new(),
-            RowSpace::Dense,
-        ));
+        )?);
         let scan =
             Scan::open_with_scheduler(root, bp, Arc::clone(&scheduler), OrderMode::RowOrdered);
         let actual = drive_scan(&scan, &driver, 2)?;
@@ -963,10 +982,10 @@ mod tests {
     #[cfg(feature = "vortex-io")]
     #[test]
     fn vortex_read_at_and_segment_source_drivers_preserve_device_buffers() -> VortexResult<()> {
-        use scandal::host::{SegmentSourceDriver, VortexReadAtDriver};
         use vortex_io::VortexReadAt;
         use vortex_io::segments::{SegmentId, SegmentSource};
         use vortex_io_mocks::{MockGpuVortexReadAt, MockHybridSegmentSource};
+        use scandal::host::{SegmentSourceDriver, VortexReadAtDriver};
 
         let host_copies = Arc::new(AtomicUsize::new(0));
 
@@ -1021,11 +1040,10 @@ mod tests {
             fields: SingleColTable::new("x", Arc::new(Plan::Leaf(leaf_a))),
         });
         let bp_a = Arc::new(Blueprint::compile(
+            root_a.dtype(),
             None,
             ColMask::from_indices(vec![FieldId(0)]),
-            Vec::new(),
-            RowSpace::Dense,
-        ));
+        )?);
         let scan_a = Scan::open_with_scheduler(root_a, bp_a, scheduler_a, OrderMode::RowOrdered);
         let out_a = drive_scan(&scan_a, &read_at_driver, 2)?;
         assert_eq!(out_a, vals_a);
@@ -1100,16 +1118,14 @@ mod tests {
         });
         let root_b = Arc::new(Plan::Concat {
             row_count: 8,
-            row_space: RowSpace::Dense,
             dtype: struct_dt,
             children: vec![c0, c1],
         });
         let bp_b = Arc::new(Blueprint::compile(
+            root_b.dtype(),
             None,
             ColMask::from_indices(vec![FieldId(0)]),
-            Vec::new(),
-            RowSpace::Dense,
-        ));
+        )?);
         let scan_b = Scan::open_with_scheduler(root_b, bp_b, scheduler_b, OrderMode::RowOrdered);
         let out_b = drive_scan(&scan_b, &seg_driver, 2)?;
         assert_eq!(out_b, vec![10, 20, 30, 40, 50, 60, 70, 80]);

@@ -1,79 +1,179 @@
-use std::path::Path;
+use std::fs::File;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arrow_array::{
-    BooleanArray, Date32Array, Int64Array, LargeStringArray, RecordBatch, StringArray,
+    BooleanArray, Date32Array, Float32Array, Float64Array, Int64Array, LargeStringArray,
+    RecordBatch, StringArray,
 };
 use arrow_schema::{DataType, Field, Schema};
-use duckdb::Connection;
 use parquet::arrow::ArrowWriter;
-use scandal_duckdb::register_scandal_functions;
+use scandal_duckdb::{
+    ConnectionRef, Database, ExtractedValue, QueryResult, register_scandal_functions,
+};
 use tempfile::tempdir;
 use vortex::VortexSessionDefault;
 use vortex_array::arrays::{BoolArray, PrimitiveArray, StructArray, VarBinArray};
-use vortex_array::dtype::FieldNames;
+use vortex_array::dtype::{DType, FieldNames, Nullability};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, IntoArray};
+use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_file::WriteOptionsSessionExt;
 use vortex_io::session::RuntimeSessionExt;
 use vortex_session::VortexSession;
 
-fn tpch_path(name: &str) -> Option<String> {
-    let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+fn find_tpch_dir() -> Option<PathBuf> {
+    let bench_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()?
         .parent()?
-        .join("target/bench-data/tpch_sf1")
-        .join(name);
-    if p.exists() {
-        Some(p.to_string_lossy().into_owned())
-    } else {
-        None
+        .join("target/bench-data");
+    for candidate in ["tpch_sf1", "tpch_sf1_v3"] {
+        let dir = bench_root.join(candidate);
+        if dir.join("parquet/lineitem.parquet").exists()
+            && dir.join("vortex/lineitem.vortex").exists()
+        {
+            return Some(dir);
+        }
+    }
+    None
+}
+
+fn collect_rows(result: QueryResult) -> VortexResult<Vec<Vec<ExtractedValue>>> {
+    let mut rows = Vec::new();
+    for chunk in result {
+        let len = chunk.len();
+        let ncols = chunk.column_count();
+        for row_idx in 0..len {
+            let mut row = Vec::with_capacity(ncols);
+            for col_idx in 0..ncols {
+                let val = chunk
+                    .get_vector(col_idx)
+                    .get_value(row_idx, len)
+                    .map_or(ExtractedValue::Null, |v| v.extract());
+                row.push(val);
+            }
+            rows.push(row);
+        }
+    }
+    Ok(rows)
+}
+
+fn query_single_row(conn: &ConnectionRef, sql: &str) -> VortexResult<Vec<ExtractedValue>> {
+    let rows = collect_rows(conn.query(sql)?)?;
+    rows.into_iter()
+        .next()
+        .ok_or_else(|| vortex_err!("expected 1 row for query: {sql}"))
+}
+
+fn as_i64(val: &ExtractedValue) -> VortexResult<i64> {
+    match val {
+        ExtractedValue::BigInt(v) => Ok(*v),
+        ExtractedValue::Integer(v) => Ok(i64::from(*v)),
+        ExtractedValue::HugeInt(v) => {
+            i64::try_from(*v).map_err(|_| vortex_err!("hugeint {v} overflows i64"))
+        }
+        other => vortex_bail!("expected i64, got {other:?}"),
     }
 }
 
-#[test]
-fn duckdb_scandal_parquet_and_vortex_parity_on_tpch_lineitem() {
-    let Some(pq_path) = tpch_path("parquet/lineitem.parquet") else {
-        eprintln!(
-            "skipping tpch parity: target/bench-data/tpch_sf1/parquet/lineitem.parquet not found"
-        );
-        return;
-    };
-    let Some(vx_path) = tpch_path("vortex/lineitem.vortex") else {
-        eprintln!(
-            "skipping tpch parity: target/bench-data/tpch_sf1/vortex/lineitem.vortex not found"
-        );
-        return;
-    };
+fn as_opt_i64(val: &ExtractedValue) -> VortexResult<Option<i64>> {
+    match val {
+        ExtractedValue::Null => Ok(None),
+        other => Ok(Some(as_i64(other)?)),
+    }
+}
 
-    let conn = Connection::open_in_memory().expect("open duckdb");
-    conn.execute_batch("PRAGMA threads=8;").expect("set threads");
-    register_scandal_functions(&conn).expect("register scandal functions");
+fn as_i32(val: &ExtractedValue) -> VortexResult<i32> {
+    match val {
+        ExtractedValue::Integer(v) | ExtractedValue::Date(v) => Ok(*v),
+        other => vortex_bail!("expected i32/date, got {other:?}"),
+    }
+}
+
+fn as_opt_i32(val: &ExtractedValue) -> VortexResult<Option<i32>> {
+    match val {
+        ExtractedValue::Null => Ok(None),
+        other => Ok(Some(as_i32(other)?)),
+    }
+}
+
+fn as_opt_bool(val: &ExtractedValue) -> VortexResult<Option<bool>> {
+    match val {
+        ExtractedValue::Null => Ok(None),
+        ExtractedValue::Boolean(b) => Ok(Some(*b)),
+        other => vortex_bail!("expected Option<bool>, got {other:?}"),
+    }
+}
+
+fn as_string(val: &ExtractedValue) -> VortexResult<String> {
+    match val {
+        ExtractedValue::Varchar(s) => Ok(s.as_str().to_owned()),
+        other => vortex_bail!("expected VARCHAR, got {other:?}"),
+    }
+}
+
+fn as_opt_string(val: &ExtractedValue) -> VortexResult<Option<String>> {
+    match val {
+        ExtractedValue::Null => Ok(None),
+        ExtractedValue::Varchar(s) => Ok(Some(s.as_str().to_owned())),
+        other => vortex_bail!("expected Option<VARCHAR>, got {other:?}"),
+    }
+}
+
+fn query_i64(conn: &ConnectionRef, sql: &str) -> VortexResult<i64> {
+    let row = query_single_row(conn, sql)?;
+    as_i64(&row[0])
+}
+
+#[test]
+fn duckdb_scandal_parquet_vortex_and_duckdb_parity_on_tpch_lineitem() -> VortexResult<()> {
+    let Some(tpch_dir) = find_tpch_dir() else {
+        eprintln!("skipping tpch parity: target/bench-data/tpch_sf1* not found");
+        return Ok(());
+    };
+    let pq_path = tpch_dir
+        .join("parquet/lineitem.parquet")
+        .to_string_lossy()
+        .into_owned();
+    let vx_path = tpch_dir
+        .join("vortex/lineitem.vortex")
+        .to_string_lossy()
+        .into_owned();
+
+    let db_file = tpch_dir.join("tpch_sf1.duckdb");
+    let has_db = db_file.exists();
+    let db_path = db_file.to_string_lossy().into_owned();
+
+    let db = Database::open_in_memory()?;
+    let conn = db.connect()?;
+    conn.query("PRAGMA threads=8;")?;
+    register_scandal_functions(&conn)?;
 
     // 1. Unfiltered SELECT COUNT(*) (tests COLUMN_IDENTIFIER_ROW_ID filtering)
-    let ref_total: i64 = conn
-        .query_row(&format!("SELECT COUNT(*) FROM read_parquet('{pq_path}')"), [], |r| {
-            r.get(0)
-        })
-        .expect("ref count(*)");
-    let pq_total: i64 = conn
-        .query_row(
-            &format!("SELECT COUNT(*) FROM scandal_parquet('{pq_path}')"),
-            [],
-            |r| r.get(0),
-        )
-        .expect("pq count(*)");
-    let vx_total: i64 = conn
-        .query_row(
-            &format!("SELECT COUNT(*) FROM scandal_vortex('{vx_path}')"),
-            [],
-            |r| r.get(0),
-        )
-        .expect("vx count(*)");
+    let ref_total = query_i64(
+        &conn,
+        &format!("SELECT COUNT(*) FROM read_parquet('{pq_path}')"),
+    )?;
+    let pq_total = query_i64(
+        &conn,
+        &format!("SELECT COUNT(*) FROM scandal_parquet('{pq_path}')"),
+    )?;
+    let vx_total = query_i64(
+        &conn,
+        &format!("SELECT COUNT(*) FROM scandal_vortex('{vx_path}')"),
+    )?;
     assert_eq!(pq_total, ref_total);
     assert_eq!(vx_total, ref_total);
 
-    // 2. Q6-style selective aggregate + reversed-order projection
+    if has_db {
+        let db_total = query_i64(
+            &conn,
+            &format!("SELECT COUNT(*) FROM scandal_duckdb('{db_path}', 'lineitem')"),
+        )?;
+        assert_eq!(db_total, ref_total);
+    }
+
+    // 2. Q6-style selective aggregate + pushed filter parity
     let sql_for = |tbl_expr: &str| {
         format!(
             "SELECT COUNT(*), CAST(SUM(l_extendedprice * l_discount) AS BIGINT) \
@@ -84,30 +184,30 @@ fn duckdb_scandal_parquet_and_vortex_parity_on_tpch_lineitem() {
                AND l_quantity < 24"
         )
     };
+    let query_cnt_sum = |sql: &str| -> VortexResult<(i64, Option<i64>)> {
+        let row = query_single_row(&conn, sql)?;
+        Ok((as_i64(&row[0])?, as_opt_i64(&row[1])?))
+    };
 
-    let (ref_cnt, ref_sum): (i64, i64) = conn
-        .query_row(&sql_for(&format!("read_parquet('{pq_path}')")), [], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
-        .expect("read_parquet q6");
-
-    let (pq_cnt, pq_sum): (i64, Option<i64>) = conn
-        .query_row(&sql_for(&format!("scandal_parquet('{pq_path}')")), [], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
-        .expect("scandal_parquet q6");
-
-    let (vx_cnt, vx_sum): (i64, Option<i64>) = conn
-        .query_row(&sql_for(&format!("scandal_vortex('{vx_path}')")), [], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
-        .expect("scandal_vortex q6");
+    let (ref_cnt, ref_sum) = query_cnt_sum(&sql_for(&format!("read_parquet('{pq_path}')")))?;
+    let (pq_cnt, pq_sum) = query_cnt_sum(&sql_for(&format!("scandal_parquet('{pq_path}')")))?;
+    let (vx_cnt, vx_sum) = query_cnt_sum(&sql_for(&format!("scandal_vortex('{vx_path}')")))?;
 
     assert!(ref_cnt > 0);
     assert_eq!(pq_cnt, ref_cnt);
     assert_eq!(vx_cnt, ref_cnt);
-    assert_eq!(pq_sum, Some(ref_sum));
-    assert_eq!(vx_sum, Some(ref_sum));
+    assert_eq!(pq_sum, ref_sum);
+    assert_eq!(vx_sum, ref_sum);
+
+    if has_db {
+        let (db_cnt, db_sum) = query_cnt_sum(&format!(
+            "SELECT COUNT(*), CAST(SUM(l_extendedprice * l_discount) AS BIGINT) \
+             FROM scandal_duckdb('{db_path}', 'lineitem', \
+             filter := 'l_shipdate >= 8766 AND l_shipdate < 9131 AND l_discount >= 0.05 AND l_discount <= 0.07 AND l_quantity < 24')"
+        ))?;
+        assert_eq!(db_cnt, ref_cnt);
+        assert_eq!(db_sum, ref_sum);
+    }
 
     // 3. Reversed-order projection + GROUP BY parity
     let rev_sql = |tbl_expr: &str| {
@@ -120,24 +220,180 @@ fn duckdb_scandal_parquet_and_vortex_parity_on_tpch_lineitem() {
              LIMIT 20"
         )
     };
-    let collect_rev = |sql: &str| -> Vec<(i32, String, String, i64)> {
-        let mut stmt = conn.prepare(sql).expect("prepare");
-        let rows = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-            .expect("query");
-        rows.map(|r| r.expect("row")).collect()
+    let collect_rev = |sql: &str| -> VortexResult<Vec<(i32, String, String, i64)>> {
+        collect_rows(conn.query(sql)?)?
+            .iter()
+            .map(|r| Ok((as_i32(&r[0])?, as_string(&r[1])?, as_string(&r[2])?, as_i64(&r[3])?)))
+            .collect()
     };
-    let ref_rev = collect_rev(&rev_sql(&format!("read_parquet('{pq_path}')")));
-    let pq_rev = collect_rev(&rev_sql(&format!("scandal_parquet('{pq_path}')")));
-    let vx_rev = collect_rev(&rev_sql(&format!("scandal_vortex('{vx_path}')")));
+    let ref_rev = collect_rev(&rev_sql(&format!("read_parquet('{pq_path}')")))?;
+    let pq_rev = collect_rev(&rev_sql(&format!("scandal_parquet('{pq_path}')")))?;
+    let vx_rev = collect_rev(&rev_sql(&format!("scandal_vortex('{vx_path}')")))?;
     assert!(!ref_rev.is_empty());
     assert_eq!(pq_rev, ref_rev);
     assert_eq!(vx_rev, ref_rev);
+
+    if has_db {
+        let db_rev = collect_rev(&rev_sql(&format!(
+            "scandal_duckdb('{db_path}', 'lineitem', filter := 'l_orderkey <= 5000')"
+        )))?;
+        assert_eq!(db_rev, ref_rev);
+    }
+    Ok(())
 }
 
 #[test]
-fn duckdb_scandal_nulls_bool_date32_utf8_large_utf8_parity() {
-    let dir = tempdir().expect("tempdir");
+fn duckdb_scandal_duckdb_multi_row_group_codecs_filters_and_live_deletes_parity()
+-> VortexResult<()> {
+    let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
+    let db_file = dir.path().join("vtab_parity.duckdb");
+    let db_path = db_file.to_string_lossy().into_owned();
+
+    let db = Database::open(&db_file)?;
+    let conn = db.connect()?;
+    conn.query("PRAGMA threads=4;")?;
+    register_scandal_functions(&conn)?;
+
+    // 260,000 rows -> 3 DuckDB RowGroups (122,880 + 122,880 + 14,240), exercising:
+    // BitPacking, ALP floats, DECIMAL(12,2), DATE, BOOLEAN, short inline VARCHAR,
+    // FSST/Dictionary VARCHAR, > 5 KiB overflow strings, and NULL bitmaps!
+    conn.query(
+        "CREATE TABLE orders_audit AS
+         SELECT
+             i::BIGINT AS id,
+             CASE WHEN i % 11 = 0 THEN NULL ELSE (i % 50)::INTEGER END AS tier,
+             CASE WHEN i % 13 = 0 THEN NULL ELSE (i % 2 = 0) END AS active,
+             CASE WHEN i % 17 = 0 THEN NULL ELSE (DATE '1994-01-01' + (i % 730)::INTEGER) END AS ship_dt,
+             CASE WHEN i % 19 = 0 THEN NULL
+                  WHEN i % 23 = 0 THEN -0.0::DOUBLE
+                  ELSE (i % 1000) * 1.25::DOUBLE END AS amount,
+             CASE WHEN i % 29 = 0 THEN NULL ELSE ((i % 9000) * 0.15)::DECIMAL(12, 2) END AS price,
+             CASE WHEN i % 7 = 0 THEN NULL
+                  WHEN i % 3 = 0 THEN 'ALPHA'
+                  WHEN i % 3 = 1 THEN 'BETA'
+                  ELSE 'GAMMA' END AS code,
+             CASE WHEN i % 31 = 0 THEN NULL
+                  WHEN i % 2500 = 1 THEN repeat('OVERFLOW_PAYLOAD_', 350) || i::VARCHAR
+                  ELSE 'note_entry_for_row_' || (i % 400)::VARCHAR END AS note
+         FROM range(0, 260000) t(i);",
+    )?;
+    conn.query("CHECKPOINT;")?;
+
+    // 1. Unfiltered COUNT(*)
+    let native_cnt = query_i64(&conn, "SELECT COUNT(*) FROM orders_audit")?;
+    let scandal_cnt = query_i64(
+        &conn,
+        &format!("SELECT COUNT(*) FROM scandal_duckdb('{db_path}', 'orders_audit')"),
+    )?;
+    assert_eq!(scandal_cnt, 260_000);
+    assert_eq!(scandal_cnt, native_cnt);
+
+    // 2. Reversed-order multi-type projection + GROUP BY parity across all 3 RowGroups
+    type GroupRow = (
+        Option<String>,
+        Option<bool>,
+        i64,
+        Option<i64>,
+        i64,
+        Option<i64>,
+    );
+    let agg_sql = |tbl: &str| {
+        format!(
+            "SELECT
+                 code,
+                 active,
+                 COUNT(*) AS cnt,
+                 SUM(id)::BIGINT AS sum_id,
+                 COUNT(ship_dt) AS cnt_dt,
+                 MAX(LENGTH(note))::BIGINT AS max_note_len
+             FROM {tbl}
+             GROUP BY code, active
+             ORDER BY code NULLS FIRST, active NULLS FIRST"
+        )
+    };
+    let collect_groups = |c: &ConnectionRef, sql: &str| -> VortexResult<Vec<GroupRow>> {
+        collect_rows(c.query(sql)?)?
+            .iter()
+            .map(|r| {
+                Ok((
+                    as_opt_string(&r[0])?,
+                    as_opt_bool(&r[1])?,
+                    as_i64(&r[2])?,
+                    as_opt_i64(&r[3])?,
+                    as_i64(&r[4])?,
+                    as_opt_i64(&r[5])?,
+                ))
+            })
+            .collect()
+    };
+
+    let expected_groups = collect_groups(&conn, &agg_sql("orders_audit"))?;
+    let actual_groups = collect_groups(
+        &conn,
+        &agg_sql(&format!("scandal_duckdb('{db_path}', 'orders_audit')")),
+    )?;
+    assert_eq!(actual_groups, expected_groups);
+
+    // Verify DECIMAL(12, 2), DATE, and DOUBLE aggregates match exactly as well.
+    let query_dec_agg = |tbl: &str| -> VortexResult<(i64, i64, String)> {
+        let row = query_single_row(
+            &conn,
+            &format!(
+                "SELECT
+                     CAST(ROUND(SUM(price) * 100) AS BIGINT),
+                     CAST(ROUND(SUM(amount) * 100) AS BIGINT),
+                     CAST(MAX(ship_dt) AS VARCHAR)
+                 FROM {tbl}"
+            ),
+        )?;
+        Ok((as_i64(&row[0])?, as_i64(&row[1])?, as_string(&row[2])?))
+    };
+    let (exp_price_cents, exp_amt, exp_max_dt) = query_dec_agg("orders_audit")?;
+    let (act_price_cents, act_amt, act_max_dt) =
+        query_dec_agg(&format!("scandal_duckdb('{db_path}', 'orders_audit')"))?;
+    assert_eq!(act_price_cents, exp_price_cents);
+    assert_eq!(act_amt, exp_amt);
+    assert_eq!(act_max_dt, exp_max_dt);
+
+    // 3. Selective RowGroup-pruning filter (`id >= 250000 AND code = 'GAMMA'`)
+    type FilteredRow = (i64, Option<i32>, Option<String>);
+    let collect_filtered = |sql: &str| -> VortexResult<Vec<FilteredRow>> {
+        collect_rows(conn.query(sql)?)?
+            .iter()
+            .map(|r| Ok((as_i64(&r[0])?, as_opt_i32(&r[1])?, as_opt_string(&r[2])?)))
+            .collect()
+    };
+    let exp_filtered = collect_filtered(
+        "SELECT id, tier, note FROM orders_audit
+         WHERE id >= 250000 AND code = 'GAMMA' AND tier <= 5
+         ORDER BY id",
+    )?;
+    let act_filtered = collect_filtered(&format!(
+        "SELECT id, tier, note FROM scandal_duckdb('{db_path}', 'orders_audit',
+             filter := 'id >= 250000 AND code = ''GAMMA'' AND tier <= 5')
+         ORDER BY id"
+    ))?;
+    assert!(!exp_filtered.is_empty());
+    assert_eq!(act_filtered, exp_filtered);
+
+    // 4. Live in-place `DELETE` + `CHECKPOINT`: proves checksummed `DatabaseHeader::iteration`
+    //    cache invalidation AND `DuckDbDeleteSource` RowVersionManager delete-vector parity!
+    conn.query("DELETE FROM orders_audit WHERE id % 9 = 0 OR (id >= 120000 AND id < 130000);")?;
+    conn.query("CHECKPOINT;")?;
+
+    let expected_after_delete = collect_groups(&conn, &agg_sql("orders_audit"))?;
+    let actual_after_delete = collect_groups(
+        &conn,
+        &agg_sql(&format!("scandal_duckdb('{db_path}', 'orders_audit')")),
+    )?;
+    assert_ne!(expected_after_delete, expected_groups);
+    assert_eq!(actual_after_delete, expected_after_delete);
+    Ok(())
+}
+
+#[test]
+fn duckdb_scandal_nulls_bool_date32_utf8_large_utf8_parity() -> VortexResult<()> {
+    let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
     let pq_file = dir.path().join("types.parquet");
     let vx_file = dir.path().join("types.vortex");
 
@@ -151,10 +407,25 @@ fn duckdb_scandal_nulls_bool_date32_utf8_large_utf8_parity() {
     let batch = RecordBatch::try_new(
         Arc::clone(&schema),
         vec![
-            Arc::new(StringArray::from(vec![Some("alpha"), None, Some("gamma"), Some("delta")])),
+            Arc::new(StringArray::from(vec![
+                Some("alpha"),
+                None,
+                Some("gamma"),
+                Some("delta"),
+            ])),
             Arc::new(Int64Array::from(vec![1, 2, 3, 4])),
-            Arc::new(BooleanArray::from(vec![Some(true), None, Some(false), Some(true)])),
-            Arc::new(Date32Array::from(vec![Some(19000), Some(19001), None, Some(19003)])),
+            Arc::new(BooleanArray::from(vec![
+                Some(true),
+                None,
+                Some(false),
+                Some(true),
+            ])),
+            Arc::new(Date32Array::from(vec![
+                Some(19000),
+                Some(19001),
+                None,
+                Some(19003),
+            ])),
             Arc::new(LargeStringArray::from(vec![
                 Some("L-alpha"),
                 Some("L-beta"),
@@ -163,19 +434,20 @@ fn duckdb_scandal_nulls_bool_date32_utf8_large_utf8_parity() {
             ])),
         ],
     )
-    .expect("record batch");
+    .map_err(|e| vortex_err!("record batch: {e}"))?;
 
     {
-        let f = std::fs::File::create(&pq_file).expect("create pq");
-        let mut w = ArrowWriter::try_new(f, Arc::clone(&schema), None).expect("writer");
-        w.write(&batch).expect("write");
-        w.close().expect("close");
+        let f = File::create(&pq_file).map_err(|e| vortex_err!("create pq: {e}"))?;
+        let mut w = ArrowWriter::try_new(f, Arc::clone(&schema), None)
+            .map_err(|e| vortex_err!("writer: {e}"))?;
+        w.write(&batch).map_err(|e| vortex_err!("write: {e}"))?;
+        w.close().map_err(|e| vortex_err!("close: {e}"))?;
     }
     {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .expect("rt");
+            .map_err(|e| vortex_err!("rt: {e}"))?;
         let _g = rt.enter();
         let sess = VortexSession::default().with_tokio();
         vortex_file::register_default_encodings(&sess);
@@ -188,12 +460,12 @@ fn duckdb_scandal_nulls_bool_date32_utf8_large_utf8_parity() {
                     .into_array(),
                 VarBinArray::from_iter(
                     [Some("alpha"), None, Some("gamma"), Some("delta")],
-                    vortex_array::dtype::DType::Utf8(vortex_array::dtype::Nullability::Nullable),
+                    DType::Utf8(Nullability::Nullable),
                 )
                 .into_array(),
                 VarBinArray::from_iter(
                     [Some("L-alpha"), Some("L-beta"), None, Some("L-delta")],
-                    vortex_array::dtype::DType::Utf8(vortex_array::dtype::Nullability::Nullable),
+                    DType::Utf8(Nullability::Nullable),
                 )
                 .into_array(),
             ],
@@ -202,50 +474,197 @@ fn duckdb_scandal_nulls_bool_date32_utf8_large_utf8_parity() {
         )
         .into_array();
         rt.block_on(async {
-            let mut f = tokio::fs::File::create(&vx_file).await.expect("create vx");
+            let mut f = tokio::fs::File::create(&vx_file)
+                .await
+                .map_err(|e| vortex_err!("create vx: {e}"))?;
             sess.write_options()
                 .write(&mut f, vx_arr.to_array_stream())
-                .await
-                .expect("write vx");
-        });
+                .await?;
+            VortexResult::Ok(())
+        })?;
     }
 
-    let conn = Connection::open_in_memory().expect("open duckdb");
-    register_scandal_functions(&conn).expect("register");
+    let db = Database::open_in_memory()?;
+    let conn = db.connect()?;
+    register_scandal_functions(&conn)?;
 
-    let query = |tbl: &str| {
-        let sql = format!(
-            "SELECT ls, s, CAST(dt AS VARCHAR), flag, id FROM {tbl} ORDER BY id"
-        );
-        let mut stmt = conn.prepare(&sql).expect("prepare");
-        let rows = stmt
-            .query_map([], |r| {
+    type MixedRow = (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<bool>,
+        i64,
+    );
+    let query = |tbl: &str| -> VortexResult<Vec<MixedRow>> {
+        let sql = format!("SELECT ls, s, CAST(dt AS VARCHAR), flag, id FROM {tbl} ORDER BY id");
+        collect_rows(conn.query(&sql)?)?
+            .iter()
+            .map(|r| {
                 Ok((
-                    r.get::<_, Option<String>>(0)?,
-                    r.get::<_, Option<String>>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                    r.get::<_, Option<bool>>(3)?,
-                    r.get::<_, i64>(4)?,
+                    as_opt_string(&r[0])?,
+                    as_opt_string(&r[1])?,
+                    as_opt_string(&r[2])?,
+                    as_opt_bool(&r[3])?,
+                    as_i64(&r[4])?,
                 ))
             })
-            .expect("query");
-        rows.map(|r| r.expect("row")).collect::<Vec<_>>()
+            .collect()
     };
 
-    let pq_cnt: i64 = conn
-        .query_row(
-            &format!("SELECT COUNT(*) FROM scandal_parquet('{}')", pq_file.display()),
-            [],
-            |r| r.get(0),
-        )
-        .expect("utf8-first count(*)");
+    let pq_cnt = query_i64(
+        &conn,
+        &format!(
+            "SELECT COUNT(*) FROM scandal_parquet('{}')",
+            pq_file.display()
+        ),
+    )?;
     assert_eq!(pq_cnt, 4);
 
-    let ref_rows = query(&format!("read_parquet('{}')", pq_file.display()));
-    let pq_rows = query(&format!("scandal_parquet('{}')", pq_file.display()));
-    let vx_rows = query(&format!("scandal_vortex('{}')", vx_file.display()));
+    let ref_rows = query(&format!("read_parquet('{}')", pq_file.display()))?;
+    let pq_rows = query(&format!("scandal_parquet('{}')", pq_file.display()))?;
+    let vx_rows = query(&format!("scandal_vortex('{}')", vx_file.display()))?;
     assert_eq!(pq_rows, ref_rows);
     for (vx, rf) in vx_rows.iter().zip(ref_rows.iter()) {
         assert_eq!((&vx.0, &vx.1, vx.3, vx.4), (&rf.0, &rf.1, rf.3, rf.4));
     }
+    Ok(())
+}
+
+#[test]
+fn duckdb_scandal_float_nan_canonical_filter_parity() -> VortexResult<()> {
+    let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
+    let pq_file = dir.path().join("floats.parquet");
+    let vx_file = dir.path().join("floats.vortex");
+    let db_file = dir.path().join("floats.duckdb");
+
+    let ids: Vec<i64> = (0..10).collect();
+    let f32_vals: Vec<Option<f32>> = vec![
+        Some(f32::NEG_INFINITY),
+        Some(-1.0),
+        Some(-0.0),
+        Some(0.0),
+        Some(5.0),
+        Some(10.0),
+        Some(25.0),
+        Some(f32::INFINITY),
+        Some(f32::NAN),
+        None,
+    ];
+    let f64_vals: Vec<Option<f64>> = vec![
+        Some(f64::NEG_INFINITY),
+        Some(-1.0),
+        Some(-0.0),
+        Some(0.0),
+        Some(5.0),
+        Some(10.0),
+        Some(25.0),
+        Some(f64::INFINITY),
+        Some(f64::NAN),
+        None,
+    ];
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("x32", DataType::Float32, true),
+        Field::new("x64", DataType::Float64, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(ids.clone())),
+            Arc::new(Float32Array::from(f32_vals.clone())),
+            Arc::new(Float64Array::from(f64_vals.clone())),
+        ],
+    )
+    .map_err(|e| vortex_err!("record batch: {e}"))?;
+    {
+        let f = File::create(&pq_file).map_err(|e| vortex_err!("create pq: {e}"))?;
+        let mut w = ArrowWriter::try_new(f, Arc::clone(&schema), None)
+            .map_err(|e| vortex_err!("writer: {e}"))?;
+        w.write(&batch).map_err(|e| vortex_err!("write: {e}"))?;
+        w.close().map_err(|e| vortex_err!("close: {e}"))?;
+    }
+    {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| vortex_err!("rt: {e}"))?;
+        let _g = rt.enter();
+        let sess = VortexSession::default().with_tokio();
+        vortex_file::register_default_encodings(&sess);
+        let vx_arr: ArrayRef = StructArray::new(
+            FieldNames::from(["id", "x32", "x64"]),
+            vec![
+                PrimitiveArray::from_iter(ids).into_array(),
+                PrimitiveArray::from_option_iter(f32_vals).into_array(),
+                PrimitiveArray::from_option_iter(f64_vals).into_array(),
+            ],
+            10,
+            Validity::NonNullable,
+        )
+        .into_array();
+        rt.block_on(async {
+            let mut f = tokio::fs::File::create(&vx_file)
+                .await
+                .map_err(|e| vortex_err!("create vx: {e}"))?;
+            sess.write_options()
+                .write(&mut f, vx_arr.to_array_stream())
+                .await?;
+            VortexResult::Ok(())
+        })?;
+    }
+
+    let db = Database::open(&db_file)?;
+    let conn = db.connect()?;
+    register_scandal_functions(&conn)?;
+    conn.query(&format!(
+        "CREATE TABLE floats AS SELECT * FROM read_parquet('{}'); CHECKPOINT;",
+        pq_file.display()
+    ))?;
+
+    let collect_ids = |sql: &str| -> VortexResult<Vec<i64>> {
+        collect_rows(conn.query(sql)?)?
+            .iter()
+            .map(|r| as_i64(&r[0]))
+            .collect()
+    };
+
+    // DuckDB SQL float semantics (`FloatOrder::Canonical`): NaN == NaN and NaN > +Inf > 10.0,
+    // so `WHERE col > 10.0` MUST include both +Inf (id=7) and NaN (id=8).
+    for (sql_pred, push_pred) in [
+        ("x64 > 10.0", "x64 > 10.0"),
+        ("x64 >= 10.0", "x64 >= 10.0"),
+        ("x64 < 10.0", "x64 < 10.0"),
+        ("x64 != 10.0", "x64 != 10.0"),
+        ("x64 = 0.0", "x64 = 0.0"),
+        ("x64 = 'NaN'::DOUBLE", "x64 = NaN"),
+        ("x32 > 10.0", "x32 > 10.0"),
+        ("x32 = 'NaN'::FLOAT", "x32 = NaN"),
+    ] {
+        let expected = collect_ids(&format!(
+            "SELECT id FROM floats WHERE {sql_pred} ORDER BY id"
+        ))?;
+        let pq_ids = collect_ids(&format!(
+            "SELECT id FROM scandal_parquet('{}', filter := '{push_pred}') ORDER BY id",
+            pq_file.display()
+        ))?;
+        let vx_ids = collect_ids(&format!(
+            "SELECT id FROM scandal_vortex('{}', filter := '{push_pred}') ORDER BY id",
+            vx_file.display()
+        ))?;
+        let db_ids = collect_ids(&format!(
+            "SELECT id FROM scandal_duckdb('{}', 'floats', filter := '{push_pred}') ORDER BY id",
+            db_file.display()
+        ))?;
+        assert_eq!(pq_ids, expected, "parquet mismatch on `{push_pred}`");
+        assert_eq!(vx_ids, expected, "vortex mismatch on `{push_pred}`");
+        assert_eq!(db_ids, expected, "duckdb mismatch on `{push_pred}`");
+        if push_pred.ends_with("> 10.0") {
+            assert!(
+                expected.contains(&8),
+                "DuckDB canonical order must include NaN (id=8) for `{sql_pred}`"
+            );
+        }
+    }
+    Ok(())
 }

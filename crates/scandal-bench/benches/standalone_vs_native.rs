@@ -25,12 +25,17 @@ use parquet::arrow::ProjectionMask;
 #[allow(deprecated)]
 use parquet::arrow::async_reader::{ParquetObjectReader, ParquetRecordBatchStreamBuilder};
 use scandal::compile::Blueprint;
+use scandal::plan::{
+    AggRequest, AggregateFnVTableExt, CompareOperator, FloatOrder, NumericalAggregateOpts,
+    ScalarCompareMode, and, col, compare_with_mode, gt_eq, like, lit,
+};
+use scandal::host::{HostIoDriver, ObjectStoreDriver};
 use scandal::{
     ByteRead, ColMask, FieldId, IoCx, IoLimits, IoScheduler, ObjectSpec, OrderMode, Progress,
-    ReadResult, RowSpace, Scan, WorkerStats,
+    ReadResult, Scan,
 };
 use scandal_bench::{DatasetGen, DatasetKind, RunMetrics, ThrottledObjectStore};
-use scandal_vortex::{ObjectStoreIoPump, VortexPlanBuilder};
+use scandal_vortex::VortexPlanBuilder;
 use vortex::VortexSessionDefault;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::stream::ArrayStreamAdapter;
@@ -616,7 +621,7 @@ async fn bench_scandal_vortex(
 fn plan_parallelism(plan: &scandal::Plan) -> usize {
     match plan {
         scandal::Plan::Concat { children, .. } => children.len().max(1),
-        scandal::Plan::Zoned { data, .. } | scandal::Plan::Deleted { data, .. } => {
+        scandal::Plan::Indexed { data, .. } | scandal::Plan::Deleted { data, .. } => {
             plan_parallelism(data)
         }
         _ => 1,
@@ -705,7 +710,9 @@ async fn measure_scandal_vortex_median(
                     }
                     continue;
                 }
-                let pumped = ObjectStoreIoPump::pump_once(&scheduler, &store, io_concurrency).await;
+                let pumped = ObjectStoreDriver::new(Arc::clone(&store), None)
+                    .drive_async(&scheduler, io_concurrency)
+                    .await;
                 if pumped == 0 {
                     poll_fn(|cx| {
                         if drv_waiter.register(cx.waker().clone()) {
@@ -762,12 +769,7 @@ async fn measure_scandal_vortex_median(
             .await?
         } else {
             let arrow_target_field = build_arrow_target_field(session, &dtype, cols)?;
-            let blueprint = Arc::new(Blueprint::compile(
-                None,
-                proj_mask,
-                Vec::new(),
-                RowSpace::Dense,
-            ));
+            let blueprint = Arc::new(Blueprint::compile(&dtype, None, proj_mask)?);
             let scan = Arc::new(Scan::open_with_scheduler(
                 plan,
                 blueprint,
@@ -865,19 +867,23 @@ fn run_nvme_worker_blocking(
     target_field: &Field,
     file: &File,
     file_len: u64,
-    t0: Instant,
-) -> vortex::error::VortexResult<(WorkerStats, usize)> {
+) -> vortex::error::VortexResult<(u64, u64, usize)> {
     let mut w = scan.worker();
     let mut exec_ctx = session.create_execution_ctx();
     let unparker = Arc::new(ThreadUnparker(std::thread::current()));
     let waker = Waker::from(unparker);
     let mut arrow_rows = 0usize;
     let mut inline_reads = Vec::with_capacity(2);
+    let mut cpu_ns = 0_u64;
+    let mut wait_ns = 0_u64;
     #[cfg(not(unix))]
     let _ = (file, file_len);
     loop {
-        let now_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        match w.step(now_ns)? {
+        let step_t0 = Instant::now();
+        let step = w.step()?;
+        cpu_ns = cpu_ns
+            .saturating_add(u64::try_from(step_t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        match step {
             Progress::Batch(arr) => {
                 let arrow = arr.execute_arrow(Some(target_field), &mut exec_ctx)?;
                 let rb = RecordBatch::from(arrow.as_struct().clone());
@@ -885,6 +891,7 @@ fn run_nvme_worker_blocking(
             }
             Progress::Yield => {}
             Progress::Blocked(waiter) => {
+                let block_t0 = Instant::now();
                 inline_reads.clear();
                 scan.scheduler().take_reads(1, &mut inline_reads);
                 if !inline_reads.is_empty() {
@@ -893,16 +900,22 @@ fn run_nvme_worker_blocking(
                         let res = execute_local_pread(file, file_len, pr.read);
                         scan.scheduler().complete(pr.id, res);
                     }
+                    wait_ns = wait_ns.saturating_add(
+                        u64::try_from(block_t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                    );
                     continue;
                 }
                 if !waiter.register(waker.clone()) {
                     std::thread::park();
                 }
+                wait_ns = wait_ns.saturating_add(
+                    u64::try_from(block_t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                );
             }
             Progress::Done => break,
         }
     }
-    Ok((w.stats(), arrow_rows))
+    Ok((cpu_ns, wait_ns, arrow_rows))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -958,12 +971,7 @@ async fn run_scandal_nvme_to_arrow(
     }
 
     let target_field = build_arrow_target_field(&session, dtype, cols)?;
-    let blueprint = Arc::new(Blueprint::compile(
-        None,
-        proj_mask,
-        Vec::new(),
-        RowSpace::Dense,
-    ));
+    let blueprint = Arc::new(Blueprint::compile(dtype, None, proj_mask)?);
     let scan = Arc::new(Scan::open_with_scheduler(
         plan,
         blueprint,
@@ -974,10 +982,10 @@ async fn run_scandal_nvme_to_arrow(
     let mut arrow_total_rows = 0usize;
     let mut stats = Vec::with_capacity(workers_n);
     if workers_n == 1 {
-        let (st, r) =
-            run_nvme_worker_blocking(&scan, &session, &target_field, &file, file_len, t0)?;
+        let (cpu_ns, wait_ns, r) =
+            run_nvme_worker_blocking(&scan, &session, &target_field, &file, file_len)?;
         arrow_total_rows = r;
-        stats.push(st);
+        stats.push((cpu_ns, wait_ns));
     } else {
         let mut handles = Vec::with_capacity(workers_n);
         for _ in 0..workers_n {
@@ -986,13 +994,13 @@ async fn run_scandal_nvme_to_arrow(
             let field_w = Arc::clone(&target_field);
             let file_w = Arc::clone(&file);
             handles.push(tokio::task::spawn_blocking(move || {
-                run_nvme_worker_blocking(&scan_w, &sess_w, &field_w, &file_w, file_len, t0)
+                run_nvme_worker_blocking(&scan_w, &sess_w, &field_w, &file_w, file_len)
             }));
         }
         for h in handles {
-            let (st, r) = h.await??;
+            let (cpu_ns, wait_ns, r) = h.await??;
             arrow_total_rows = arrow_total_rows.saturating_add(r);
-            stats.push(st);
+            stats.push((cpu_ns, wait_ns));
         }
     }
 
@@ -1011,27 +1019,19 @@ async fn run_scandal_nvme_to_arrow(
     };
     let mut total_cpu = 0_u64;
     let mut total_io = 0_u64;
-    let mut total_frontier = 0_u64;
-    let mut total_budget = 0_u64;
-    for st in stats {
-        total_cpu = total_cpu.saturating_add(st.cpu_work_ns);
-        total_io = total_io.saturating_add(st.io_blocked_ns);
-        total_frontier = total_frontier.saturating_add(st.frontier_blocked_ns);
-        total_budget = total_budget.saturating_add(st.budget_blocked_ns);
+    for (cpu_ns, wait_ns) in stats {
+        total_cpu = total_cpu.saturating_add(cpu_ns);
+        total_io = total_io.saturating_add(wait_ns);
     }
-    let total_ns = total_cpu
-        .saturating_add(total_io)
-        .saturating_add(total_frontier)
-        .saturating_add(total_budget)
-        .max(1) as f64;
+    let total_ns = total_cpu.saturating_add(total_io).max(1) as f64;
     Ok(RunMetrics {
         wall_ms,
         rows: total_rows,
         rows_per_sec,
         cpu_util_pct: (total_cpu as f64) * 100.0 / total_ns,
         io_wait_pct: (total_io as f64) * 100.0 / total_ns,
-        frontier_wait_pct: (total_frontier as f64) * 100.0 / total_ns,
-        budget_wait_pct: (total_budget as f64) * 100.0 / total_ns,
+        frontier_wait_pct: 0.0,
+        budget_wait_pct: 0.0,
     })
 }
 
@@ -1054,15 +1054,21 @@ async fn run_scandal_cloud_to_arrow(
         let sess_w = session.clone();
         let field_w = Arc::clone(&target_field);
         handles.push(tokio::task::spawn_blocking(
-            move || -> vortex::error::VortexResult<(WorkerStats, usize)> {
+            move || -> vortex::error::VortexResult<(u64, u64, u64, usize)> {
                 let mut w = scan_w.worker();
                 let mut exec_ctx = sess_w.create_execution_ctx();
                 let unparker = Arc::new(ThreadUnparker(std::thread::current()));
                 let waker = Waker::from(unparker);
                 let mut arrow_rows = 0usize;
+                let mut cpu_ns = 0_u64;
+                let mut wait_ns = 0_u64;
                 loop {
-                    let now_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                    match w.step(now_ns)? {
+                    let step_t0 = Instant::now();
+                    let step = w.step()?;
+                    cpu_ns = cpu_ns.saturating_add(
+                        u64::try_from(step_t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                    );
+                    match step {
                         Progress::Batch(arr) => {
                             let arrow = arr.execute_arrow(Some(field_w.as_ref()), &mut exec_ctx)?;
                             let rb = RecordBatch::from(arrow.as_struct().clone());
@@ -1070,14 +1076,18 @@ async fn run_scandal_cloud_to_arrow(
                         }
                         Progress::Yield => {}
                         Progress::Blocked(waiter) => {
+                            let block_t0 = Instant::now();
                             if !waiter.register(waker.clone()) {
                                 std::thread::park();
                             }
+                            wait_ns = wait_ns.saturating_add(
+                                u64::try_from(block_t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                            );
                         }
                         Progress::Done => break,
                     }
                 }
-                Ok((w.stats(), arrow_rows))
+                Ok((w.stats().rows_emitted, cpu_ns, wait_ns, arrow_rows))
             },
         ));
     }
@@ -1128,16 +1138,12 @@ async fn run_scandal_cloud_to_arrow(
     let mut total_rows = 0_u64;
     let mut total_cpu = 0_u64;
     let mut total_io = 0_u64;
-    let mut total_frontier = 0_u64;
-    let mut total_budget = 0_u64;
     for h in handles {
-        let (st, arrow_rows) = h.await??;
+        let (rows_emitted, cpu_ns, wait_ns, arrow_rows) = h.await??;
         total_rows =
-            total_rows.saturating_add(u64::try_from(arrow_rows).unwrap_or(st.rows_emitted));
-        total_cpu = total_cpu.saturating_add(st.cpu_work_ns);
-        total_io = total_io.saturating_add(st.io_blocked_ns);
-        total_frontier = total_frontier.saturating_add(st.frontier_blocked_ns);
-        total_budget = total_budget.saturating_add(st.budget_blocked_ns);
+            total_rows.saturating_add(u64::try_from(arrow_rows).unwrap_or(rows_emitted));
+        total_cpu = total_cpu.saturating_add(cpu_ns);
+        total_io = total_io.saturating_add(wait_ns);
     }
 
     let elapsed = t0.elapsed();
@@ -1147,19 +1153,15 @@ async fn run_scandal_cloud_to_arrow(
     } else {
         0.0
     };
-    let total_ns = total_cpu
-        .saturating_add(total_io)
-        .saturating_add(total_frontier)
-        .saturating_add(total_budget)
-        .max(1) as f64;
+    let total_ns = total_cpu.saturating_add(total_io).max(1) as f64;
     Ok(RunMetrics {
         wall_ms,
         rows: total_rows,
         rows_per_sec,
         cpu_util_pct: (total_cpu as f64) * 100.0 / total_ns,
         io_wait_pct: (total_io as f64) * 100.0 / total_ns,
-        frontier_wait_pct: (total_frontier as f64) * 100.0 / total_ns,
-        budget_wait_pct: (total_budget as f64) * 100.0 / total_ns,
+        frontier_wait_pct: 0.0,
+        budget_wait_pct: 0.0,
     })
 }
 
@@ -1596,60 +1598,52 @@ async fn bench_scandal_vortex_filtered_or_agg(
             builder = builder.with_initial_read_size(65_536);
         }
 
-        let (pred_opt, aggs) = match qkind {
-            FilteredQueryKind::LineitemFlt => (
-                Some(scandal::compile::PredicateExpr::And(vec![
-                    scandal::compile::PredicateExpr::Compare {
-                        op: scandal::compile::CompareOp::Gte,
-                        mode: scandal::compile::CompareMode::TotalOrder,
-                        col: FieldId(0),
-                        lit: vortex_array::scalar::Scalar::from(10_400_i32),
-                    },
-                    scandal::compile::PredicateExpr::Compare {
-                        op: scandal::compile::CompareOp::Lt,
-                        mode: scandal::compile::CompareMode::Float,
-                        col: FieldId(1),
-                        lit: vortex_array::scalar::Scalar::from(0.03_f64),
-                    },
-                ])),
-                Vec::new(),
-            ),
-            FilteredQueryKind::ClickbenchLike => (
-                Some(scandal::compile::PredicateExpr::And(vec![
-                    scandal::compile::PredicateExpr::Contains {
-                        col: FieldId(4),
-                        needle: Arc::from("vortex"),
-                    },
-                    scandal::compile::PredicateExpr::Contains {
-                        col: FieldId(3),
-                        needle: Arc::from("vortex"),
-                    },
-                ])),
-                Vec::new(),
-            ),
-            FilteredQueryKind::LineitemAgg => (
-                None,
-                vec![
-                    scandal::compile::AggKind::CountStar,
-                    scandal::compile::AggKind::Min {
-                        col: FieldId(0),
-                        order: scandal::compile::AggFloatOrder::TotalOrderNaNHigh,
-                    },
-                    scandal::compile::AggKind::Max {
-                        col: FieldId(0),
-                        order: scandal::compile::AggFloatOrder::TotalOrderNaNHigh,
-                    },
-                ],
-            ),
-        };
-
         let proj_mask = ColMask::from_indices(proj_cols.iter().map(|&c| FieldId(c)).collect());
-        let blueprint = Arc::new(Blueprint::compile(
-            pred_opt.as_ref(),
-            proj_mask,
-            aggs,
-            RowSpace::Dense,
-        ));
+        let blueprint = match qkind {
+            FilteredQueryKind::LineitemFlt => {
+                let dt = DatasetGen::lineitem_dtype();
+                let pred = and(
+                    gt_eq(col("l_shipdate"), lit(10_400_i32)),
+                    compare_with_mode(
+                        CompareOperator::Lt,
+                        ScalarCompareMode::new(FloatOrder::Ieee754),
+                        col("l_discount"),
+                        lit(0.03_f64),
+                    ),
+                )
+                .bind(&dt)?;
+                Arc::new(Blueprint::compile(&dt, Some(pred), proj_mask)?)
+            }
+            FilteredQueryKind::ClickbenchLike => {
+                let dt = DatasetGen::clickbench_dtype();
+                let pred = and(
+                    like(col("SearchPhrase"), lit("%vortex%")),
+                    like(col("URL"), lit("%vortex%")),
+                )
+                .bind(&dt)?;
+                Arc::new(Blueprint::compile(&dt, Some(pred), proj_mask)?)
+            }
+            FilteredQueryKind::LineitemAgg => {
+                use vortex_array::aggregate_fn::fns::{max::Max, min::Min};
+                let lineitem_dt = DatasetGen::lineitem_dtype();
+                let mut aggs = vec![AggRequest::row_count()];
+                if let Ok(r) = AggRequest::top_field(
+                    &lineitem_dt,
+                    FieldId(0),
+                    Min.bind(NumericalAggregateOpts::default()),
+                ) {
+                    aggs.push(r);
+                }
+                if let Ok(r) = AggRequest::top_field(
+                    &lineitem_dt,
+                    FieldId(0),
+                    Max.bind(NumericalAggregateOpts::default()),
+                ) {
+                    aggs.push(r);
+                }
+                Arc::new(Blueprint::compile_aggregates(None, aggs))
+            }
+        };
 
         #[cfg(unix)]
         let opened_local_fd: Option<Arc<File>> = match local_fs_path {
@@ -1689,7 +1683,9 @@ async fn bench_scandal_vortex_filtered_or_agg(
                     }
                     continue;
                 }
-                let pumped = ObjectStoreIoPump::pump_once(&scheduler, &store, 64).await;
+                let pumped = ObjectStoreDriver::new(Arc::clone(&store), None)
+                    .drive_async(&scheduler, 64)
+                    .await;
                 if pumped == 0 {
                     poll_fn(|cx| {
                         if drv_waiter.register(cx.waker().clone()) {
@@ -1712,10 +1708,8 @@ async fn bench_scandal_vortex_filtered_or_agg(
                 OrderMode::Unordered,
             ));
             let mut w = scan.worker();
-            let t_w = Instant::now();
             loop {
-                let now_ns = u64::try_from(t_w.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                match w.step(now_ns)? {
+                match w.step()? {
                     Progress::Batch(_) | Progress::Yield => {}
                     Progress::Blocked(_) => {
                         return Err("expected 0 leaf I/O on 0-I/O lineitem_agg!".into());
@@ -1723,26 +1717,28 @@ async fn bench_scandal_vortex_filtered_or_agg(
                     Progress::Done => break,
                 }
             }
-            let scalars = w.agg_state().clone().finish();
+            let scalars = w.finish_aggregates()?;
             if scalars.first() != Some(&vortex_array::scalar::Scalar::from(600_000_u64))
-                || scalars.get(1) != Some(&vortex_array::scalar::Scalar::from(8_000.0_f64))
-                || scalars.get(2) != Some(&vortex_array::scalar::Scalar::from(10_505.0_f64))
+                || scalars.get(1)
+                    != Some(&vortex_array::scalar::Scalar::primitive(
+                        8_000_i32,
+                        vortex_array::dtype::Nullability::Nullable,
+                    ))
+                || scalars.get(2)
+                    != Some(&vortex_array::scalar::Scalar::primitive(
+                        10_505_i32,
+                        vortex_array::dtype::Nullability::Nullable,
+                    ))
             {
                 return Err(format!("scandal-vortex agg mismatch: {scalars:?}").into());
             }
-            let st = w.stats();
             let total_elapsed = t0.elapsed();
-            let total_ns = st
-                .cpu_work_ns
-                .saturating_add(st.io_blocked_ns)
-                .saturating_add(st.frontier_blocked_ns)
-                .max(1) as f64;
             let m = RunMetrics {
                 wall_ms: total_elapsed.as_secs_f64() * 1000.0,
                 rows: expected_rows as u64,
                 rows_per_sec: (expected_rows as f64) / total_elapsed.as_secs_f64().max(1e-9),
-                cpu_util_pct: (st.cpu_work_ns as f64) * 100.0 / total_ns,
-                io_wait_pct: (st.io_blocked_ns as f64) * 100.0 / total_ns,
+                cpu_util_pct: 100.0,
+                io_wait_pct: 0.0,
                 frontier_wait_pct: 0.0,
                 budget_wait_pct: 0.0,
             };
@@ -1892,10 +1888,10 @@ async fn run_vortex_scan_nvme_to_arrow(
     let mut arrow_total_rows = 0usize;
     let mut stats = Vec::with_capacity(workers_n);
     if workers_n == 1 {
-        let (st, r) =
-            run_nvme_worker_blocking(&scan, &session, &target_field, &file, file_len, t0)?;
+        let (cpu_ns, wait_ns, r) =
+            run_nvme_worker_blocking(&scan, &session, &target_field, &file, file_len)?;
         arrow_total_rows = r;
-        stats.push(st);
+        stats.push((cpu_ns, wait_ns));
     } else {
         let mut handles = Vec::with_capacity(workers_n);
         for _ in 0..workers_n {
@@ -1904,13 +1900,13 @@ async fn run_vortex_scan_nvme_to_arrow(
             let field_w = Arc::clone(&target_field);
             let file_w = Arc::clone(&file);
             handles.push(tokio::task::spawn_blocking(move || {
-                run_nvme_worker_blocking(&scan_w, &sess_w, &field_w, &file_w, file_len, t0)
+                run_nvme_worker_blocking(&scan_w, &sess_w, &field_w, &file_w, file_len)
             }));
         }
         for h in handles {
-            let (st, r) = h.await??;
+            let (cpu_ns, wait_ns, r) = h.await??;
             arrow_total_rows = arrow_total_rows.saturating_add(r);
-            stats.push(st);
+            stats.push((cpu_ns, wait_ns));
         }
     }
 
@@ -1923,26 +1919,18 @@ async fn run_vortex_scan_nvme_to_arrow(
     let total_rows = u64::try_from(arrow_total_rows).unwrap_or(0);
     let mut total_cpu = 0_u64;
     let mut total_io = 0_u64;
-    let mut total_frontier = 0_u64;
-    let mut total_budget = 0_u64;
-    for st in stats {
-        total_cpu = total_cpu.saturating_add(st.cpu_work_ns);
-        total_io = total_io.saturating_add(st.io_blocked_ns);
-        total_frontier = total_frontier.saturating_add(st.frontier_blocked_ns);
-        total_budget = total_budget.saturating_add(st.budget_blocked_ns);
+    for (cpu_ns, wait_ns) in stats {
+        total_cpu = total_cpu.saturating_add(cpu_ns);
+        total_io = total_io.saturating_add(wait_ns);
     }
-    let total_ns = total_cpu
-        .saturating_add(total_io)
-        .saturating_add(total_frontier)
-        .saturating_add(total_budget)
-        .max(1) as f64;
+    let total_ns = total_cpu.saturating_add(total_io).max(1) as f64;
     Ok(RunMetrics {
         wall_ms: elapsed.as_secs_f64() * 1000.0,
         rows: total_rows,
         rows_per_sec: (total_rows as f64) / elapsed.as_secs_f64().max(1e-9),
         cpu_util_pct: (total_cpu as f64) * 100.0 / total_ns,
         io_wait_pct: (total_io as f64) * 100.0 / total_ns,
-        frontier_wait_pct: (total_frontier as f64) * 100.0 / total_ns,
-        budget_wait_pct: (total_budget as f64) * 100.0 / total_ns,
+        frontier_wait_pct: 0.0,
+        budget_wait_pct: 0.0,
     })
 }

@@ -11,6 +11,12 @@
 //! 5. `LazyExpansion::MinimalHierarchy` stops after expanding a top-level manifest `LazyNode`
 //!    without expanding child shard/file `LazyNode`s once `target_splits` can already balance.
 
+#![allow(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    clippy::unwrap_used
+)]
+
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -22,13 +28,17 @@ use futures::future::BoxFuture;
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use rustc_hash::FxHashMap;
-use scandal::compile::{Blueprint, CompareMode, CompareOp, PredicateExpr};
+use scandal::compile::{Blueprint, ZoneStats};
 use scandal::io::{
     ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec,
     ReadResult,
 };
 use scandal::kernel::RowSet;
-use scandal::plan::{ColMask, DeleteSource, FieldId, IoCx, LazyNode, Plan, RowSpace};
+use scandal::plan::{
+    AggregateFnRef, BoundExpression, ColMask, CompareOperator, DeleteSource, EvidenceSource,
+    FieldId, FloatOrder, IoCx, LazyNode, Plan, ScalarCompareMode, ZoneBounds, and, col,
+    compare_with_mode, gt_eq, lit, lt, or,
+};
 use scandal::split::{
     LazyExpansion, PrefetchedMetaStore, Split, SplitDescriptor, SplitProgress, SplitState,
     WindowedPlan,
@@ -37,7 +47,7 @@ use scandal::{OrderMode, Progress, Scan};
 use scandal_parquet::{
     ParquetLazyFileNode, ParquetMetadataLoader, ParquetPlanBuilder, ParquetSession,
 };
-use scandal_vortex::{VortexLazyFileNode, VortexPlanBuilder};
+use scandal_vortex::{VortexLazyTableFile, VortexPlanBuilder, VortexQueryPlan};
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{PrimitiveArray, StructArray, VarBinViewArray};
@@ -262,14 +272,12 @@ fn execute_scan_rows(
     let scan = Scan::open_with_scheduler(plan, blueprint, scheduler, OrderMode::RowOrdered);
     let mut workers: Vec<_> = (0..num_workers.max(1)).map(|_| scan.worker()).collect();
     let mut batches = Vec::new();
-    let mut now_ns = 1_000u64;
 
     loop {
         let mut all_done = true;
         let mut any_blocked = false;
         for w in &mut workers {
-            now_ns += 100;
-            match w.step(now_ns)? {
+            match w.step()? {
                 Progress::Batch(arr) => {
                     all_done = false;
                     batches.push(arr);
@@ -392,7 +400,6 @@ fn open_eager_multi_file_plan(
 
     Ok(Arc::new(Plan::Concat {
         row_count: total_rows,
-        row_space: RowSpace::Dense,
         dtype: table_dtype(),
         children,
     }))
@@ -417,15 +424,16 @@ fn splitter_balanced_mixed_lazy_vortex_and_parquet_bit_identical_to_unsplit_scan
     let id_3 = store.register_object(&scheduler, "s3://lake/part-3.parquet", pq_3.clone(), None);
 
     let dt = table_dtype();
+    let qp = Arc::new(VortexQueryPlan::from_blueprint(
+        Arc::new(Blueprint::project_all(&dt, None)),
+        &dt,
+    ));
     let lazy_children: Vec<Arc<Plan>> = vec![
-        Arc::new(Plan::Lazy(Arc::new(VortexLazyFileNode::new(
-            VortexPlanBuilder::new(session.clone(), id_0)
-                .with_target_morsel_rows(Some(512))
-                .with_initial_read_size(512),
-            600,
-            dt.clone(),
-            Some(vx_0.len() as u64),
-        )))),
+        Arc::new(Plan::Lazy(Arc::new(
+            VortexLazyTableFile::new(id_0, dt.clone(), session.clone(), Arc::clone(&qp))
+                .with_known_row_count(600)
+                .with_known_file_size(Some(vx_0.len() as u64)),
+        ))),
         Arc::new(Plan::Lazy(Arc::new(ParquetLazyFileNode::new(
             ParquetMetadataLoader::new(id_1, pq_1.len() as u64),
             2_400,
@@ -433,14 +441,11 @@ fn splitter_balanced_mixed_lazy_vortex_and_parquet_bit_identical_to_unsplit_scan
             Arc::from([]),
             session.clone(),
         )))),
-        Arc::new(Plan::Lazy(Arc::new(VortexLazyFileNode::new(
-            VortexPlanBuilder::new(session.clone(), id_2)
-                .with_target_morsel_rows(Some(512))
-                .with_initial_read_size(512),
-            1_500,
-            dt.clone(),
-            Some(vx_2.len() as u64),
-        )))),
+        Arc::new(Plan::Lazy(Arc::new(
+            VortexLazyTableFile::new(id_2, dt.clone(), session.clone(), Arc::clone(&qp))
+                .with_known_row_count(1_500)
+                .with_known_file_size(Some(vx_2.len() as u64)),
+        ))),
         Arc::new(Plan::Lazy(Arc::new(ParquetLazyFileNode::new(
             ParquetMetadataLoader::new(id_3, pq_3.len() as u64),
             3_500,
@@ -451,7 +456,6 @@ fn splitter_balanced_mixed_lazy_vortex_and_parquet_bit_identical_to_unsplit_scan
     ];
     let root_lazy_plan = Arc::new(Plan::Concat {
         row_count: 8_000,
-        row_space: RowSpace::Dense,
         dtype: dt,
         children: lazy_children,
     });
@@ -489,12 +493,7 @@ fn splitter_balanced_mixed_lazy_vortex_and_parquet_bit_identical_to_unsplit_scan
         }
     }
 
-    let bp = Arc::new(Blueprint::compile(
-        None,
-        ColMask::all(),
-        Vec::new(),
-        RowSpace::Dense,
-    ));
+    let bp = Arc::new(Blueprint::project_all(&table_dtype(), None));
 
     // Execute every `Split` independently via 2-worker `RowOrdered` `Scan`!
     let mut union_rows = Vec::with_capacity(8_000);
@@ -557,26 +556,13 @@ fn splitter_prunes_dead_vortex_and_parquet_files_before_balancing() -> VortexRes
     // Filter: `id >= 3_500 AND id < 5_500`!
     // Prunes 100% of files 0, 1, 2 (`0..3000`), RowGroup 0 of f3_pq (`3000..3500`),
     // and RowGroup 1 of f5_pq (`5500..6000`), leaving exactly `2,000` surviving rows (`3500..5500`)!
-    let pred = PredicateExpr::And(vec![
-        PredicateExpr::Compare {
-            op: CompareOp::Gte,
-            mode: CompareMode::TotalOrder,
-            col: FieldId(0),
-            lit: Scalar::from(3_500_i64),
-        },
-        PredicateExpr::Compare {
-            op: CompareOp::Lt,
-            mode: CompareMode::TotalOrder,
-            col: FieldId(0),
-            lit: Scalar::from(5_500_i64),
-        },
-    ]);
-    let bp = Arc::new(Blueprint::compile(
-        Some(&pred),
-        ColMask::all(),
-        Vec::new(),
-        RowSpace::Dense,
-    ));
+    let dt = table_dtype();
+    let pred = and(
+        gt_eq(col("id"), lit(3_500_i64)),
+        lt(col("id"), lit(5_500_i64)),
+    )
+    .bind(&dt)?;
+    let bp = Arc::new(Blueprint::project_all(&dt, Some(pred)));
 
     let scheduler = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
     let mut store = InMemStore::default();
@@ -587,19 +573,17 @@ fn splitter_prunes_dead_vortex_and_parquet_files_before_balancing() -> VortexRes
     let id4 = store.register_object(&scheduler, "f4.vortex", f4_vx.clone(), None);
     let id5 = store.register_object(&scheduler, "f5.parquet", f5_pq.clone(), None);
 
-    let dt = table_dtype();
     let conj_arc: Arc<[_]> = Arc::from(bp.conjuncts.clone());
+    let qp = Arc::new(VortexQueryPlan::from_blueprint(Arc::clone(&bp), &dt));
     let plan = Arc::new(Plan::Concat {
         row_count: 6_000,
-        row_space: RowSpace::Dense,
         dtype: dt.clone(),
         children: vec![
-            Arc::new(Plan::Lazy(Arc::new(VortexLazyFileNode::new(
-                VortexPlanBuilder::new(session.clone(), id0).with_initial_read_size(512),
-                1_000,
-                dt.clone(),
-                Some(f0_vx.len() as u64),
-            )))),
+            Arc::new(Plan::Lazy(Arc::new(
+                VortexLazyTableFile::new(id0, dt.clone(), session.clone(), Arc::clone(&qp))
+                    .with_known_row_count(1_000)
+                    .with_known_file_size(Some(f0_vx.len() as u64)),
+            ))),
             Arc::new(Plan::Lazy(Arc::new(ParquetLazyFileNode::new(
                 ParquetMetadataLoader::new(id1, f1_pq.len() as u64),
                 1_000,
@@ -607,12 +591,11 @@ fn splitter_prunes_dead_vortex_and_parquet_files_before_balancing() -> VortexRes
                 Arc::clone(&conj_arc),
                 session.clone(),
             )))),
-            Arc::new(Plan::Lazy(Arc::new(VortexLazyFileNode::new(
-                VortexPlanBuilder::new(session.clone(), id2).with_initial_read_size(512),
-                1_000,
-                dt.clone(),
-                Some(f2_vx.len() as u64),
-            )))),
+            Arc::new(Plan::Lazy(Arc::new(
+                VortexLazyTableFile::new(id2, dt.clone(), session.clone(), Arc::clone(&qp))
+                    .with_known_row_count(1_000)
+                    .with_known_file_size(Some(f2_vx.len() as u64)),
+            ))),
             Arc::new(Plan::Lazy(Arc::new(ParquetLazyFileNode::new(
                 ParquetMetadataLoader::new(id3, f3_pq.len() as u64),
                 1_000,
@@ -620,12 +603,11 @@ fn splitter_prunes_dead_vortex_and_parquet_files_before_balancing() -> VortexRes
                 Arc::clone(&conj_arc),
                 session.clone(),
             )))),
-            Arc::new(Plan::Lazy(Arc::new(VortexLazyFileNode::new(
-                VortexPlanBuilder::new(session.clone(), id4).with_initial_read_size(512),
-                1_000,
-                dt.clone(),
-                Some(f4_vx.len() as u64),
-            )))),
+            Arc::new(Plan::Lazy(Arc::new(
+                VortexLazyTableFile::new(id4, dt.clone(), session.clone(), Arc::clone(&qp))
+                    .with_known_row_count(1_000)
+                    .with_known_file_size(Some(f4_vx.len() as u64)),
+            ))),
             Arc::new(Plan::Lazy(Arc::new(ParquetLazyFileNode::new(
                 ParquetMetadataLoader::new(id5, f5_pq.len() as u64),
                 1_000,
@@ -759,17 +741,19 @@ fn splitter_descriptor_wire_roundtrip_and_zero_metadata_gets_on_remote_workers()
     );
 
     let dt = table_dtype();
+    let qp = Arc::new(VortexQueryPlan::from_blueprint(
+        Arc::new(Blueprint::project_all(&dt, None)),
+        &dt,
+    ));
     let coord_plan = Arc::new(Plan::Concat {
         row_count: 4_000,
-        row_space: RowSpace::Dense,
         dtype: dt.clone(),
         children: vec![
-            Arc::new(Plan::Lazy(Arc::new(VortexLazyFileNode::new(
-                VortexPlanBuilder::new(session.clone(), vx_id).with_initial_read_size(4_096),
-                2_000,
-                dt.clone(),
-                Some(vx_bytes.len() as u64),
-            )))),
+            Arc::new(Plan::Lazy(Arc::new(
+                VortexLazyTableFile::new(vx_id, dt.clone(), session.clone(), qp)
+                    .with_known_row_count(2_000)
+                    .with_known_file_size(Some(vx_bytes.len() as u64)),
+            ))),
             Arc::new(Plan::Lazy(Arc::new(ParquetLazyFileNode::new(
                 ParquetMetadataLoader::new(pq_id, pq_bytes.len() as u64),
                 2_000,
@@ -794,12 +778,7 @@ fn splitter_descriptor_wire_roundtrip_and_zero_metadata_gets_on_remote_workers()
         .map(|sp| SplitDescriptor::encode_batch(&sp.descriptors))
         .collect();
 
-    let bp = Arc::new(Blueprint::compile(
-        None,
-        ColMask::all(),
-        Vec::new(),
-        RowSpace::Dense,
-    ));
+    let bp = Arc::new(Blueprint::project_all(&table_dtype(), None));
     let mut remote_union_rows = Vec::with_capacity(4_000);
     let mut remote_metadata_gets = 0usize;
 
@@ -949,18 +928,9 @@ fn splitter_deleted_files_prune_before_delete_io_and_balance_live_rows() -> Vort
     let id2 = store.register_object(&scheduler, "del-2.vortex", f2_vx.clone(), None);
     let id3 = store.register_object(&scheduler, "del-3.parquet", f3_pq.clone(), None);
 
-    let pred = PredicateExpr::Compare {
-        op: CompareOp::Gte,
-        mode: CompareMode::TotalOrder,
-        col: FieldId(0),
-        lit: Scalar::from(1_000_i64),
-    };
-    let bp = Arc::new(Blueprint::compile(
-        Some(&pred),
-        ColMask::all(),
-        Vec::new(),
-        RowSpace::Dense,
-    ));
+    let dt = table_dtype();
+    let pred = gt_eq(col("id"), lit(1_000_i64)).bind(&dt)?;
+    let bp = Arc::new(Blueprint::project_all(&dt, Some(pred)));
 
     let calls_pruned = Arc::new(AtomicUsize::new(0));
     let calls_all_del = Arc::new(AtomicUsize::new(0));
@@ -970,21 +940,19 @@ fn splitter_deleted_files_prune_before_delete_io_and_balance_live_rows() -> Vort
     let every_4th: Vec<u64> = (0..1_000_u64).filter(|r| r % 4 == 0).collect();
     let del_quarter = RowSet::from_indices(every_4th);
 
-    let dt = table_dtype();
     let conj_arc: Arc<[_]> = Arc::from(bp.conjuncts.clone());
+    let qp = Arc::new(VortexQueryPlan::from_blueprint(Arc::clone(&bp), &dt));
     let plan = Arc::new(Plan::Concat {
         row_count: 4_000,
-        row_space: RowSpace::Dense,
         dtype: dt.clone(),
         children: vec![
             // File 0 (`0..1000`): Pruned by `id >= 1000` -> `CountingDeleteSource` MUST NOT be called!
             Arc::new(Plan::Deleted {
-                data: Arc::new(Plan::Lazy(Arc::new(VortexLazyFileNode::new(
-                    VortexPlanBuilder::new(session.clone(), id0).with_initial_read_size(512),
-                    1_000,
-                    dt.clone(),
-                    Some(f0_pruned.len() as u64),
-                )))),
+                data: Arc::new(Plan::Lazy(Arc::new(
+                    VortexLazyTableFile::new(id0, dt.clone(), session.clone(), Arc::clone(&qp))
+                        .with_known_row_count(1_000)
+                        .with_known_file_size(Some(f0_pruned.len() as u64)),
+                ))),
                 deletes: Arc::new(CountingDeleteSource {
                     deleted: del_quarter.clone(),
                     fetch_calls: Arc::clone(&calls_pruned),
@@ -1006,12 +974,11 @@ fn splitter_deleted_files_prune_before_delete_io_and_balance_live_rows() -> Vort
             }),
             // File 2 (`2000..3000`): 250 deleted -> 750 live!
             Arc::new(Plan::Deleted {
-                data: Arc::new(Plan::Lazy(Arc::new(VortexLazyFileNode::new(
-                    VortexPlanBuilder::new(session.clone(), id2).with_initial_read_size(512),
-                    1_000,
-                    dt.clone(),
-                    Some(f2_vx.len() as u64),
-                )))),
+                data: Arc::new(Plan::Lazy(Arc::new(
+                    VortexLazyTableFile::new(id2, dt.clone(), session.clone(), Arc::clone(&qp))
+                        .with_known_row_count(1_000)
+                        .with_known_file_size(Some(f2_vx.len() as u64)),
+                ))),
                 deletes: Arc::new(CountingDeleteSource {
                     deleted: del_quarter.clone(),
                     fetch_calls: Arc::clone(&calls_f2),
@@ -1095,13 +1062,12 @@ impl LazyNode for CountingManifestNode {
 
     fn expand(
         &self,
-        _cols: &ColMask,
+        _masks: &[scandal::plan::FieldMask],
         _io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<Arc<Plan>>> {
         self.expansions.fetch_add(1, Ordering::SeqCst);
         let plan = Arc::new(Plan::Concat {
             row_count: self.row_count,
-            row_space: RowSpace::Dense,
             dtype: self.dtype.clone(),
             children: self.children.clone(),
         });
@@ -1166,50 +1132,46 @@ struct MultiZoneSource {
     maxs: Vec<i64>,
 }
 
-impl scandal::plan::ZoneSource for MultiZoneSource {
-    fn zone_bounds(&self) -> scandal::plan::ZoneBounds {
-        scandal::plan::ZoneBounds::Fixed {
+impl EvidenceSource for MultiZoneSource {
+    fn zone_bounds(&self) -> ZoneBounds {
+        ZoneBounds::Fixed {
             zone_len: self.zone_len,
             row_count: self.row_count,
         }
     }
 
-    fn eval_stat_expr(
+    fn bind_zone_stat(
         &self,
-        _expr: &scandal::plan::StatExpr,
+        input: &BoundExpression,
+        agg: &AggregateFnRef,
+        stat_dtype: &DType,
         _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<scandal::plan::ZoneMask>> {
-        let n = self.mins.len();
-        Box::pin(async move {
-            Ok(scandal::plan::ZoneMask {
-                live: vec![true; n],
-            })
-        })
-    }
-
-    fn eval_aggregate(
-        &self,
-        agg: &scandal::plan::AggSpec,
-        _live_zones: &scandal::plan::ZoneMask,
-        _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Vec<scandal::plan::Summary>>> {
-        let out: Vec<scandal::plan::Summary> = match agg.op {
-            scandal::plan::AggOp::Min => self
-                .mins
+    ) -> BoxFuture<'_, VortexResult<Option<vortex_array::ArrayRef>>> {
+        let bounds = self.zone_bounds();
+        let col_dt = input.dtype().clone();
+        let agg = agg.clone();
+        let stat_dt = stat_dtype.clone();
+        let is_id = expr_is_field(input, "id");
+        let zones: Vec<Option<ZoneStats>> = if is_id {
+            self.mins
                 .iter()
-                .map(|&v| scandal::plan::Summary::Scalar(Scalar::from(v as f64)))
-                .collect(),
-            scandal::plan::AggOp::Max => self
-                .maxs
-                .iter()
-                .map(|&v| scandal::plan::Summary::Scalar(Scalar::from(v as f64)))
-                .collect(),
-            scandal::plan::AggOp::Count => (0..self.mins.len())
-                .map(|_| scandal::plan::Summary::ExactCount(self.zone_len))
-                .collect(),
-            scandal::plan::AggOp::Sum => vec![scandal::plan::Summary::Fallback; self.mins.len()],
+                .zip(&self.maxs)
+                .map(|(&lo, &hi)| {
+                    Some(ZoneStats {
+                        min: Some(Scalar::from(lo)),
+                        max: Some(Scalar::from(hi)),
+                        null_count: Some(0),
+                        nan_count: Some(0),
+                        is_exact: true,
+                    })
+                })
+                .collect()
+        } else {
+            vec![None; self.mins.len()]
         };
-        Box::pin(async move { Ok(out) })
+        Box::pin(
+            async move { ZoneStats::bind_stat_array(&zones, &bounds, &col_dt, &agg, &stat_dt) },
+        )
     }
 }
 
@@ -1229,9 +1191,9 @@ fn splitter_partial_zone_pruning_rowgroup_granularity_and_io_error_propagation()
         &mut store,
         &[("zoned.vortex", true, 1_500, vx_bytes)],
     )?;
-    let zoned_plan = Arc::new(Plan::Zoned {
+    let zoned_plan = Arc::new(Plan::Indexed {
         data: vx_plan_raw,
-        zones: Arc::new(MultiZoneSource {
+        evidence: Arc::new(MultiZoneSource {
             zone_len: 500,
             row_count: 1_500,
             mins: vec![0, 500, 1_000],
@@ -1239,26 +1201,13 @@ fn splitter_partial_zone_pruning_rowgroup_granularity_and_io_error_propagation()
         }),
     });
 
-    let pred = PredicateExpr::Or(
-        Box::new(PredicateExpr::Compare {
-            op: CompareOp::Lt,
-            mode: CompareMode::TotalOrder,
-            col: FieldId(0),
-            lit: Scalar::from(500_i64),
-        }),
-        Box::new(PredicateExpr::Compare {
-            op: CompareOp::Gte,
-            mode: CompareMode::TotalOrder,
-            col: FieldId(0),
-            lit: Scalar::from(1_000_i64),
-        }),
-    );
-    let bp = Arc::new(Blueprint::compile(
-        Some(&pred),
-        ColMask::all(),
-        Vec::new(),
-        RowSpace::Dense,
-    ));
+    let dt = table_dtype();
+    let pred = or(
+        lt(col("id"), lit(500_i64)),
+        gt_eq(col("id"), lit(1_000_i64)),
+    )
+    .bind(&dt)?;
+    let bp = Arc::new(Blueprint::project_all(&dt, Some(pred)));
 
     let mut splitter = Scan::splitter(zoned_plan, 4)
         .with_scheduler(Arc::clone(&sched))
@@ -1335,12 +1284,16 @@ fn splitter_partial_zone_pruning_rowgroup_granularity_and_io_error_propagation()
     // 3. Sans-IO error propagation when backing storage fails during `LazyNode::expand`:
     let err_sched = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
     let bad_id = err_sched.register(ObjectSpec::nvme("broken.vortex", Some(4_096)));
-    let bad_lazy = Arc::new(Plan::Lazy(Arc::new(VortexLazyFileNode::new(
-        VortexPlanBuilder::new(session, bad_id).with_initial_read_size(512),
-        1_000,
-        table_dtype(),
-        Some(4_096),
-    ))));
+    let bad_dt = table_dtype();
+    let bad_qp = Arc::new(VortexQueryPlan::from_blueprint(
+        Arc::new(Blueprint::project_all(&bad_dt, None)),
+        &bad_dt,
+    ));
+    let bad_lazy = Arc::new(Plan::Lazy(Arc::new(
+        VortexLazyTableFile::new(bad_id, bad_dt, session, bad_qp)
+            .with_known_row_count(1_000)
+            .with_known_file_size(Some(4_096)),
+    )));
     let mut bad_splitter = Scan::splitter(bad_lazy, 2).with_scheduler(Arc::clone(&err_sched));
     match bad_splitter.step()? {
         SplitProgress::Blocked(_) => {
@@ -1404,7 +1357,11 @@ impl LazyNode for TwoRttLazyNode {
         plan_dtype_ref(&self.resolved_plan)
     }
 
-    fn expand(&self, cols: &ColMask, io: &mut IoCx<'_>) -> BoxFuture<'_, VortexResult<Arc<Plan>>> {
+    fn expand(
+        &self,
+        masks: &[scandal::plan::FieldMask],
+        io: &mut IoCx<'_>,
+    ) -> BoxFuture<'_, VortexResult<Arc<Plan>>> {
         let mut b1 = scandal::io::ReadBatchBuilder::with_capacity(1);
         b1.add_fetch(scandal::io::ReadTarget::new(
             self.object_id,
@@ -1416,7 +1373,8 @@ impl LazyNode for TwoRttLazyNode {
         let sched_1 = Arc::clone(io.scheduler());
         sched_1.flush(io.session_mut(), None);
 
-        let cols_ptr = TestSendConstPtr(std::ptr::from_ref(cols));
+        let masks_ptr = TestSendConstPtr(masks.as_ptr());
+        let masks_len = masks.len();
         let io_ptr = TestSendMutPtr(std::ptr::from_mut(io).cast::<IoCx<'static>>());
 
         Box::pin(async move {
@@ -1438,10 +1396,12 @@ impl LazyNode for TwoRttLazyNode {
             .await
             .map_err(|e| vortex_error::vortex_err!("{e}"))?;
 
-            // RTT 2 AFTER `.await` #1 on `Splitter::step()` #2: directly dereferences `cols` and
+            // RTT 2 AFTER `.await` #1 on `Splitter::step()` #2: directly dereferences `masks` and
             // `io.session_mut()` from `PinnedNodeFuture`'s heap `TaskStorage` + `Box<IoCx>`!
-            let cols_ref = unsafe { &*cols_ptr.get() };
-            if !cols_ref.contains(self.expected_col_check) {
+            let masks_ref = unsafe { std::slice::from_raw_parts(masks_ptr.get(), masks_len) };
+            let resolved =
+                scandal::plan::FieldMaskOps::resolve_struct_indices(self.dtype(), masks_ref);
+            if !resolved.contains(&self.expected_col_check.0) {
                 vortex_error::vortex_bail!("missing expected projected column after first await");
             }
             let io_ref = unsafe { &mut *io_ptr.get() };
@@ -1478,15 +1438,14 @@ impl LazyNode for TwoRttLazyNode {
 }
 
 fn plan_dtype_ref(plan: &Plan) -> &DType {
-    match plan {
-        Plan::Concat { dtype, .. } => dtype,
-        Plan::Struct { fields, .. } => fields.dtype(),
-        Plan::Zoned { data, .. } | Plan::Deleted { data, .. } => plan_dtype_ref(data),
-        Plan::Dict { values, .. } => plan_dtype_ref(values),
-        Plan::Nested(n) => n.dtype(),
-        Plan::Lazy(n) => n.dtype(),
-        Plan::Leaf(n) => n.dtype(),
-    }
+    plan.dtype()
+}
+
+fn expr_is_field(expr: &BoundExpression, name: &str) -> bool {
+    let req =
+        scandal::plan::AggRequest::expr(expr.clone(), scandal::plan::AggRequest::row_count().func);
+    req.pure_field_path()
+        .is_some_and(|fp| fp == scandal::plan::FieldPath::from_name(name))
 }
 
 #[derive(Debug)]
@@ -1496,35 +1455,39 @@ struct FloatZeroZoneSource {
     max: f64,
 }
 
-impl scandal::plan::ZoneSource for FloatZeroZoneSource {
-    fn zone_bounds(&self) -> scandal::plan::ZoneBounds {
-        scandal::plan::ZoneBounds::Fixed {
+impl EvidenceSource for FloatZeroZoneSource {
+    fn zone_bounds(&self) -> ZoneBounds {
+        ZoneBounds::Fixed {
             zone_len: self.row_count,
             row_count: self.row_count,
         }
     }
 
-    fn eval_stat_expr(
+    fn bind_zone_stat(
         &self,
-        _expr: &scandal::plan::StatExpr,
+        input: &BoundExpression,
+        agg: &AggregateFnRef,
+        stat_dtype: &DType,
         _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<scandal::plan::ZoneMask>> {
-        Box::pin(async move { Ok(scandal::plan::ZoneMask { live: vec![true] }) })
-    }
-
-    fn eval_aggregate(
-        &self,
-        agg: &scandal::plan::AggSpec,
-        _live_zones: &scandal::plan::ZoneMask,
-        _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Vec<scandal::plan::Summary>>> {
-        let s = match agg.op {
-            scandal::plan::AggOp::Min => scandal::plan::Summary::Scalar(Scalar::from(self.min)),
-            scandal::plan::AggOp::Max => scandal::plan::Summary::Scalar(Scalar::from(self.max)),
-            scandal::plan::AggOp::Count => scandal::plan::Summary::ExactCount(self.row_count),
-            scandal::plan::AggOp::Sum => scandal::plan::Summary::Fallback,
+    ) -> BoxFuture<'_, VortexResult<Option<vortex_array::ArrayRef>>> {
+        let bounds = self.zone_bounds();
+        let col_dt = input.dtype().clone();
+        let agg = agg.clone();
+        let stat_dt = stat_dtype.clone();
+        let zones = if expr_is_field(input, "score") {
+            vec![Some(ZoneStats {
+                min: Some(Scalar::from(self.min)),
+                max: Some(Scalar::from(self.max)),
+                null_count: Some(0),
+                nan_count: None,
+                is_exact: true,
+            })]
+        } else {
+            vec![None]
         };
-        Box::pin(async move { Ok(vec![s]) })
+        Box::pin(
+            async move { ZoneStats::bind_stat_array(&zones, &bounds, &col_dt, &agg, &stat_dt) },
+        )
     }
 }
 
@@ -1553,7 +1516,6 @@ fn splitter_multi_rtt_concurrent_lazy_nodes_and_r6_float_zero_nan_soundness() ->
 
     let root = Arc::new(Plan::Concat {
         row_count: 2_000,
-        row_space: RowSpace::Dense,
         dtype: table_dtype(),
         children: vec![
             Arc::new(Plan::Lazy(Arc::new(TwoRttLazyNode {
@@ -1593,29 +1555,23 @@ fn splitter_multi_rtt_concurrent_lazy_nodes_and_r6_float_zero_nan_soundness() ->
         assert_eq!(sp.estimated_rows, 500);
     }
 
-    // R6 float signed-zero + unknown-NaN soundness checks on `ZonedPruneDriver`:
-    let float_zoned = Arc::new(Plan::Zoned {
+    // R6 float signed-zero + unknown-NaN soundness checks on `EvidenceEvaluator`:
+    let dt = table_dtype();
+    let float_mode = ScalarCompareMode::new(FloatOrder::Ieee754);
+    let float_zoned = Arc::new(Plan::Indexed {
         data: plan_a,
-        zones: Arc::new(FloatZeroZoneSource {
+        evidence: Arc::new(FloatZeroZoneSource {
             row_count: 1_000,
             min: 0.0_f64, // +0.0!
             max: 0.0_f64, // +0.0!
         }),
     });
 
-    // (a) `score == -0.0` under IEEE-754 `CompareMode::Float` MUST NOT prune a `[+0.0, +0.0]` zone!
-    let pred_neg_zero = PredicateExpr::Compare {
-        op: CompareOp::Eq,
-        mode: CompareMode::Float,
-        col: FieldId(2),
-        lit: Scalar::from(-0.0_f64),
-    };
-    let bp_neg_zero = Arc::new(Blueprint::compile(
-        Some(&pred_neg_zero),
-        ColMask::all(),
-        Vec::new(),
-        RowSpace::Dense,
-    ));
+    // (a) `score == -0.0` under IEEE-754 float compare mode MUST NOT prune a `[+0.0, +0.0]` zone!
+    let pred_neg_zero =
+        compare_with_mode(CompareOperator::Eq, float_mode, col("score"), lit(-0.0_f64))
+            .bind(&dt)?;
+    let bp_neg_zero = Arc::new(Blueprint::project_all(&dt, Some(pred_neg_zero)));
     let mut sp_nz = Scan::splitter(Arc::clone(&float_zoned), 2)
         .with_scheduler(Arc::clone(&sched))
         .with_blueprint(bp_neg_zero);
@@ -1627,18 +1583,14 @@ fn splitter_multi_rtt_concurrent_lazy_nodes_and_r6_float_zero_nan_soundness() ->
     );
 
     // (b) `score != 0.0` MUST NOT prune when `nan_count` is `None` (zone could contain NaN)!
-    let pred_neq = PredicateExpr::Compare {
-        op: CompareOp::NotEq,
-        mode: CompareMode::Float,
-        col: FieldId(2),
-        lit: Scalar::from(0.0_f64),
-    };
-    let bp_neq = Arc::new(Blueprint::compile(
-        Some(&pred_neq),
-        ColMask::all(),
-        Vec::new(),
-        RowSpace::Dense,
-    ));
+    let pred_neq = compare_with_mode(
+        CompareOperator::NotEq,
+        float_mode,
+        col("score"),
+        lit(0.0_f64),
+    )
+    .bind(&dt)?;
+    let bp_neq = Arc::new(Blueprint::project_all(&dt, Some(pred_neq)));
     let mut sp_neq = Scan::splitter(Arc::clone(&float_zoned), 2)
         .with_scheduler(Arc::clone(&sched))
         .with_blueprint(bp_neq);
@@ -1649,26 +1601,17 @@ fn splitter_multi_rtt_concurrent_lazy_nodes_and_r6_float_zero_nan_soundness() ->
         "`nan_count: None` on float column must abstain from `!=` pruning!"
     );
 
-    // (c) `score > 10.0` under IEEE-754 `CompareMode::Float` DOES soundly prune `[+0.0, +0.0]`!
-    let pred_gt = PredicateExpr::Compare {
-        op: CompareOp::Gt,
-        mode: CompareMode::Float,
-        col: FieldId(2),
-        lit: Scalar::from(10.0_f64),
-    };
-    let bp_gt = Arc::new(Blueprint::compile(
-        Some(&pred_gt),
-        ColMask::all(),
-        Vec::new(),
-        RowSpace::Dense,
-    ));
+    // (c) `score > 10.0` under IEEE-754 float compare mode DOES soundly prune `[+0.0, +0.0]`!
+    let pred_gt = compare_with_mode(CompareOperator::Gt, float_mode, col("score"), lit(10.0_f64))
+        .bind(&dt)?;
+    let bp_gt = Arc::new(Blueprint::project_all(&dt, Some(pred_gt)));
     let mut sp_gt = Scan::splitter(float_zoned, 2)
         .with_scheduler(Arc::clone(&sched))
         .with_blueprint(bp_gt);
     let (gt_splits, _) = drive_splitter(&mut sp_gt, &mut store, None)?;
     assert!(
         gt_splits.is_empty(),
-        "`CompareMode::Float` `score > 10.0` must prune `[0.0, 0.0]` zone!"
+        "`FloatOrder::Ieee754` `score > 10.0` must prune `[0.0, 0.0]` zone!"
     );
     Ok(())
 }

@@ -48,7 +48,7 @@ impl DetachPolicy {
         }
 
         let parent_len = parent.len();
-        let sub_slice = &parent.as_slice()[range.clone()];
+        let sub_slice = &parent.as_slice()[range];
 
         if (retain && Self::should_detach(slice_len, parent_len))
             || parent.alignment() < alignment

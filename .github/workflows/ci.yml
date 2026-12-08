@@ -33,7 +33,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Install DuckDB v1.5.2 CLI for fixture generation
+        run: |
+          curl -fsSL -o /tmp/duckdb_cli.zip https://github.com/duckdb/duckdb/releases/download/v1.5.2/duckdb_cli-linux-amd64.zip
+          unzip -q /tmp/duckdb_cli.zip -d /usr/local/bin
+          chmod +x /usr/local/bin/duckdb
+          sudo mkdir -p /opt/homebrew/bin
+          sudo ln -sf /usr/local/bin/duckdb /opt/homebrew/bin/duckdb
       - run: cargo test --workspace --all-features
+      - run: cargo test -p scandal-duckdb-format
       - run: cargo test -p scandal --no-default-features
 
   loom:

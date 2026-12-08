@@ -1,62 +1,91 @@
 # Upstream Vortex Feature Requests & Bugfixes
 
-Running log of upstream Vortex API gaps, performance traps, and missing hooks discovered while building `vortex-scandal` against `vortex` rev `abf3b3aaf` (2026-12-04).
+Running log of upstream Vortex API gaps, performance traps, and resolved friction points discovered while building `vortex-scan` (`scandal`) against `vortex` rev `abf3b3aaf` (updated 2026-12-05).
 
 ---
 
-## 1. Fn-Property-Driven Rules (`vortex-array` / `vortex-expr`)
-- **Problem**: Host engines define custom `ScalarFn` and `AggregateFn` implementations to model exact engine semantics. Matching on hardcoded built-in fn IDs prevents host-defined functions from participating in optimizer/pushdown rules.
-- **Impact**: Dictionary pushdown, symbolic stat pruning, and 0-I/O aggregate summaries fall back to unpushed execution for custom engine functions.
-- **Proposed Upstream Fix**: Expose property traits or metadata on `ScalarFn` and `AggregateFn` (`is_null_strict`, `is_infallible`, `float_order`, `overflow_policy`, `nan_policy`, `empty_policy`) so pushdown and pruning rules can dispatch on semantic properties rather than hardcoded fn IDs.
+## Resolved / Eliminated in Slices 1–5 (Direct Upstream Reuse)
 
-## 2. Float Stat Pruning Without `nan_count` (`vortex-expr`, `stats/rewrite/helpers.rs:177-200`)
-- **Problem**: `with_non_nan_guards` requires `nan_count` to be present before rewriting float comparisons against zone/page min-max statistics.
-- **Impact**: Blocks 100% of Parquet and ORC float pruning when `nan_count` is absent (which is common in Parquet/ORC metadata).
-- **Proposed Upstream Fix**: Allow IEEE-754 `==`, `<`, `<=`, `>`, `>=` against non-NaN literals to prune soundly without `nan_count` after widening `±0.0` bounds.
+- **Open Function & Expression Vocabulary (`vortex-array` / `vortex-expr`)**: `scandal` eliminated its closed `PredicateExpr`, `AggOp`, `StatOp`, `FalsifyExpr`, and `SatisfyExpr` enums and now compiles arbitrary `BoundExpression` trees, `ScalarFnVTable` (`is_null_sensitive`, `is_fallible`), `AggregateFnRef` / `AccumulatorRef`, and `vortex_expr::stats::{falsify, satisfy, bind_stats}` directly. *(Supersedes the closed-enum blocker in former Item #1; only minor per-function property refinements remain below.)*
+- **DataFusion Expression Pushdown (`vortex-datafusion`)**: `vortex_datafusion::convert::DefaultExpressionConverter` is `pub` in `abf3b3aaf` and now powers `crates/scandal-datafusion/src/expr.rs` directly across `LIKE`, `ILIKE`, `CAST`, `CASE`, `IN`, checked arithmetic, and column-to-column comparisons.
+- **Nested Path Projection (`vortex-dtype`)**: `vortex_array::dtype::{FieldMask, FieldPath}` replaced `scandal`'s flat `ColMask`, enabling `O(K)` nested struct and shredded `Variant` pruning.
 
-## 3. `Buffer<T>` Backing Capacity & Detach Helper (`vortex-buffer`, `buffer.rs:55-64`)
-- **Problem**: `Buffer<T>::backing` is `pub(crate)` with no public `backing_capacity()` or detach/shrink-to-fit helper.
-- **Impact**: External I/O schedulers and caches must manually track coalesced parent buffer lengths to avoid retaining a 4,000× larger coalesced allocation when slicing out a small range (`R4`/`S9` slice pinning).
-- **Proposed Upstream Fix**: Expose `Buffer<T>::backing_capacity(&self) -> usize` (or `is_shared_slice` / `detach(&self) -> Buffer<T>` when backing capacity exceeds slice length).
+---
 
-## 4. `CanonicalSlots` / `WeakArrayRef` & `IoScheduler` (`vortex-array` PR `#12625`, `vortex-io` PR `#12594`)
-- **Problem**: Both PR `#12625` (`CanonicalSlots` / `WeakArrayRef`) and PR `#12594` (`IoScheduler` with Pioneer priority, Detach-on-Retain on `EntryState::Held`, and `IoLimits`) are unmerged in `abf3b3aaf`.
-- **Impact**: Currently owned and hardened inside `scandal`.
-- **Proposed Upstream Fix**: Land PR `#12625` and PR `#12594` upstream so `scandal` can share canonical slot and I/O scheduling primitives directly with Vortex.
+## Open `vortex-expr` / `vortex-functions` / `vortex-dtype` Gaps (Slice 4)
 
-## 5. Wide-Table $O(N)$ Metadata Traps (`vortex-file`, `footer/mod.rs:118`, `footer/deserializer.rs:298`, `footer/file_statistics.rs:46-93`)
+### 1. Missing `StatsRewriteRule::satisfy` on `Compare` (`Eq`, `NotEq`) and Prefix `Like`
 - **Problem**:
-  - `Footer` and `FileStatistics` use default FlatBuffers `VerifierOptions` (unlike `LAYOUT_VERIFIER`), which can hit table/depth limits or $O(N)$ verification overhead on wide schemas.
-  - `FileStatistics::from_parts` eagerly builds a `HashMap<FieldPath, usize>` over all $N$ columns on file open.
-- **Impact**: $O(N)$ open-time latency and memory allocation on wide tables even when only a small column projection is scanned. Empirically quantified on `wide_10k` (`10,000` columns, $K=5$): `~4.2 ms` (`84%` of NVMe open+scan across `vortex-v1`, `vortex-v2`, and `scandal-vortex`) sits inside `FileStatistics::from_parts` + `10,000`-field `DType` deserialization on `Footer` open, whereas `scandal`'s `VortexFieldTable` + `ReadBatch` take `< 0.3 ms`.
-- **Proposed Upstream Fix**: Use relaxed/bounded `VerifierOptions` matching `LAYOUT_VERIFIER` and make `FileStatistics` field-path lookup lazy or on-demand for projected columns only.
+  - `Compare` in `vortex-expr` implements `falsify` for all 6 operators and `satisfy` for `<`, `<=`, `>`, `>=` (plus `Between` and `And`/`Or`), **but** returns `None` from `satisfy` for `CompareOperator::Eq` and `CompareOperator::NotEq`.
+  - `Like` / `ILike` implements `falsify` for constant prefix patterns (`'abc%'`), **but** omits `satisfy` when exact `[min, max]` bounds lie strictly inside `[prefix, next_prefix)` with `null_count == 0`.
+- **Impact**: Zones where `min == max == lit && null_count == 0` (`Eq`) or `(max < lit || min > lit) && null_count == 0` (`NotEq`) cannot prove `ConjunctSatisfaction::All` via upstream `satisfy` alone (`scandal` currently supplements constant-zone `Eq`/`NotEq` in `compile/stats_expr.rs`).
+- **Proposed Upstream Fix**: Implement `StatsRewriteRule::satisfy` for `CompareOperator::Eq`, `CompareOperator::NotEq` (guarded against `NaN`), and constant-prefix `Like`.
 
-## 6. Typed `field_slot(i)` Helper on `StructLayout` (`vortex-layout`, `layouts/struct_/mod.rs`)
-- **Problem**: `StructLayout` stores validity at `slot(0)` and field `i` at `slot(i + 1)`. Callers indexing `slot(i)` directly are prone to off-by-1 bugs on nullable structs.
-- **Impact**: Easy to introduce subtle validity/field misalignment bugs in external layout readers.
-- **Proposed Upstream Fix**: Add a typed `field_slot(&self, field_idx: usize)` (and `validity_slot(&self)`) helper on `StructLayout` / `LayoutRef` to make $O(1)$ lazy child access self-documenting and safe.
+### 2. Float Stat Pruning Without `nan_count` (`vortex-expr`, `stats/rewrite/helpers.rs:177-200`)
+- **Problem**: `with_non_nan_guards` requires `nan_count` to be present before rewriting float comparisons against zone/page min-max statistics.
+- **Impact**: Blocks Parquet and ORC float pruning when `nan_count` is absent in file metadata unless the caller synthesizes `nan_count == 0` after verifying non-`NaN` bounds and widening `±0.0`.
+- **Proposed Upstream Fix**: Allow IEEE-754 `==`, `<`, `<=`, `>`, `>=` against non-`NaN` literals to prune soundly without `nan_count` once bounds are verified non-`NaN` and `±0.0`-widened.
 
-## 7. `VariantGet::execute` on Mixed-Shredded `Chunked(Variant)` (`vortex-functions`, `variant_get/mod.rs:182`)
-- **Problem**: `VariantGet::execute` falls back to row-by-row `execute_scalar` when given a mixed-shredded `Chunked(Variant)` array.
-- **Impact**: Severe throughput regression on shredded/unshredded mixed `Variant` chunks.
-- **Proposed Upstream Fix**: Evaluate `VariantGet` per chunk over the child arrays of `ChunkedArray` instead of falling back to scalar row-by-row execution.
+### 3. `ListContains` Unconditional Null Sensitivity on Non-Null Needle (`vortex-functions`)
+- **Problem**: `ListContains` reports `is_null_sensitive = true` unconditionally even when the needle literal is non-null (where `list_contains(NULL, 'a') -> NULL` is strictly null-propagating on the list input).
+- **Impact**: Prevents generic null-strict dictionary and validity fast paths from firing on `list_contains(col, 'tag')` without function-specific special-casing.
+- **Proposed Upstream Fix**: Inspect needle nullability in `ListContains`'s `ScalarFnVTable::is_null_sensitive` implementation.
 
-## 8. `FlatLayout` Direct Synchronous Decode (`vortex-layout`)
-- **Problem**: Decoding an already-fetched `ByteBuffer` from a `FlatLayout` requires constructing a `LayoutReader`, returning a `BoxFuture`, and driving it via `block_on` per chunk.
-- **Impact**: Unnecessary async/future allocation and executor overhead on sans-IO hot paths where the buffer is already resident in memory.
-- **Proposed Upstream Fix**: Provide a direct synchronous decode method on `FlatLayout` taking an already-fetched `ByteBuffer` and row range/selection.
+### 4. `FieldPath::starts_with_field` Panics on `root()` or `ElementType` (`vortex-dtype`)
+- **Problem**: Calling `FieldPath::starts_with_field` on `FieldPath::root()` (empty steps) or a path starting with `FieldPathStep::ElementType` panics instead of returning `false`.
+- **Impact**: Callers building `FieldMask` tries (`FieldMaskOps` in `scandal`) must manually match `path.parts().first()` to avoid panics on root projections and list-element paths.
+- **Proposed Upstream Fix**: Make `FieldPath::starts_with_field(&self, field: &FieldName) -> bool` total (`matches!(self.parts().first(), Some(FieldPathStep::Field(f)) if f == field)`).
 
-## 9. `ByteBuffer::slice_ref_with_alignment` Panics When `parent.alignment() < alignment` (`vortex-buffer`)
-- **Problem**: `ByteBuffer::slice_ref_with_alignment(sub_slice, alignment)` panics with `"slice_ref subset alignment must at least align to the buffer alignment"` when `parent` comes from `ByteBuffer::from(bytes::Bytes)` (`parent.alignment() == 1`) and `alignment > 1` (e.g. `4`/`8`/`64`), even when `alignment.is_ptr_aligned(sub_slice.as_ptr())` is `true`.
-- **Impact**: Zero-copy slicing of aligned sub-ranges out of `Bytes`-backed `ByteBuffer`s panics instead of succeeding or detaching.
-- **Proposed Upstream Fix**: Allow `slice_ref_with_alignment` to succeed whenever `alignment.is_ptr_aligned(sub_slice.as_ptr())` holds, regardless of `parent.alignment()`.
+### 5. Aggregate Overflow / Empty / NaN Semantic Policies (`vortex-array`)
+- **Problem**: Host engines differ in `SUM` overflow (`Checked` vs `Wrapping`), empty-group output (`Null` vs `Zero`), and float `NaN` ordering (`SkipNaN` vs `TotalOrderNaNHigh`).
+- **Impact**: `scandal` models `SumOverflow`, `SumEmpty`, `SumNanPolicy`, and `AggFloatOrder` alongside `AggregateFnRef` to preserve exact SQL engine parity.
+- **Proposed Upstream Fix**: Standardize aggregate option metadata on built-in Vortex `AggregateFn`s so host adapters can configure engine-exact semantics without wrapper accumulators.
 
-## 10. `VortexSession::empty()` Registry Construction Cost (`vortex-session`)
-- **Problem**: `VortexSession::empty()` lazily constructs and drops `ArrayKernels`, `ArraySession`, and `ScalarFnSession` registries (`~125 µs` of `ArcSwapMap` + `HashMap` heap churn per call).
-- **Impact**: Calling `ExecutionCtx::new(VortexSession::empty())` per morsel in a parallel scan accounted for `74%` of scan CPU (`17.3 ms` out of `23.3 ms`) and global `malloc` contention across 16 threads.
-- **Proposed Upstream Fix**: Provide a cheap/shared static default `VortexSession::shared_empty()` (or lightweight `ExecutionCtx::without_session()` / `LazyLock`-backed empty session) so callers don't accidentally rebuild registries on hot paths.
+---
 
-## 11. `vortex-arrow` `from_arrow_field` Gaps (`DataType::Map` and Plain `FixedSizeBinary(N)`)
-- **Problem**: `from_arrow_field` does not support Arrow `DataType::Map` or plain `DataType::FixedSizeBinary(N)` without an `ARROW:extension:name = vortex.uuid` extension.
-- **Impact**: Discovered by `prop_parquet_dremel.rs` (`#286`): `FixedSizeBinary(16)` fails with `Arrow data type not supported: FixedSizeBinary(16)`, and Parquet `Map<Utf8, Int64>` fails in `ShreddedPack` schema lowering.
-- **Proposed Upstream Fix**: Map `FixedSizeBinary(N)` cleanly to `FixedSizeList<u8, N>` (or a dedicated fixed-size binary DType) and support `DataType::Map` in `vortex-arrow` / `DType` schema conversion. *(Note: `scandal` cleanly worked around both gaps recursively in `formats/parquet/metadata.rs` & `stats.rs`.)*
+## Open `vortex-duckdb` Gaps (Wave 15A)
+
+### 6. In-Source Codegen in `vortex-duckdb/build.rs` (`build.rs:584-585, 644`)
+- **Problem**: `bindgen_c2rust` writes `CARGO_MANIFEST_DIR/src/cpp.rs` (loaded via `#[path = "./cpp.rs"] mod cpp;` in `src/lib.rs:39`, untracked in git) and `cbindgen_rust2c` writes `CARGO_MANIFEST_DIR/include/vortex.h` instead of writing into `OUT_DIR`.
+- **Impact**: Consuming `vortex-duckdb` as a Cargo git or registry dependency from a read-only checkout/sandbox fails immediately with `Operation not permitted (os error 1)`. In addition, `DUCKDB_SOURCE_DIR` (`build.rs:724-735`) returns early without emitting `cargo:rustc-link-lib` or allowing a separate `DUCKDB_LIB_DIR`, and `vortex-duckdb` (`v2.0.0` C++ ABI) cannot coexist with `duckdb-rs` (`libduckdb-sys`) due to `links = "duckdb"`.
+- **Proposed Upstream Fix**: Emit `cpp.rs` (and generated headers when building as a dependency) into `env!("OUT_DIR")`, and support an explicit `DUCKDB_LIB_DIR` alongside `DUCKDB_SOURCE_DIR` for offline prebuilt linking.
+
+### 7. Promote `ArrayExporter` & `ConversionCache` out of `#[doc(hidden)] pub mod _benchmarking` (`vortex-duckdb/src/lib.rs:50-53`)
+- **Problem**: `ArrayExporter` and `ConversionCache` (which zero-copy export Vortex `StructArray`, `DictArray` via `ReusableDict`, `RunEnd`, `Sequence`, and `Constant` directly into DuckDB `DataChunkRef`s) are only exposed under `#[doc(hidden)] pub mod _benchmarking`.
+- **Impact**: External scan engines (`vortex-scan` over Vortex, Parquet, and Iceberg) have no stable public exporter API to emit Vortex batches into DuckDB vectors.
+- **Proposed Upstream Fix**: Expose `pub mod exporter { pub use ...::{ArrayExporter, ColumnExporter, ConversionCache, DictionaryParts}; }` as a first-class public module.
+
+### 8. Expose `TableFunction` Registration & Filter/Aggregate Converters (`vortex-duckdb/src/{table_function.rs, convert/}`)
+- **Problem**: `BindState` (`src/table_function.rs:91`) and `convert::{try_from_table_filter, try_from_bound_expression, try_from_projection_aggregate}` are `pub(crate)`.
+- **Impact**: External format lowerers (`vortex-parquet`, `scandal-iceberg`) cannot register custom DuckDB table functions reusing `vortex-duckdb`'s C++ `TableFilterSet`, complex filter, and aggregate pushdown plumbing (unlike `vortex-datafusion`, where `DefaultExpressionConverter` is `pub`).
+- **Proposed Upstream Fix**: Expose a public `TableFunction` trait / builder and `pub mod convert` mirroring `vortex_datafusion::convert`.
+
+---
+
+## Open Storage, Buffer, Layout & Session Gaps
+
+### 9. `Buffer<T>` Backing Capacity & Detach Helper (`vortex-buffer`, `buffer.rs:55-64`)
+- **Problem**: `Buffer<T>::backing` is `pub(crate)` with no public `backing_capacity()` or `detach()` helper.
+- **Impact**: `IoScheduler` (`DemandEntry`) and `SegmentCache` must manually track coalesced parent buffer lengths to compact small retained slices (`< 25%`) and avoid pinning 16 MiB coalesced S3 buffers in RAM.
+- **Proposed Upstream Fix**: Expose `Buffer<T>::backing_capacity(&self) -> usize` and `Buffer<T>::detach(&self) -> Buffer<T>`.
+
+### 10. `CanonicalSlots` / `WeakArrayRef` & `IoScheduler` (`vortex-array` PR `#12625`, `vortex-io` PR `#12594`)
+- **Problem**: Both PR `#12625` (`CanonicalSlots` / `WeakArrayRef`) and PR `#12594` (`IoScheduler` with Pioneer priority, Detach-on-Retain, split `MemoryPlacement::{Host, Device}` `SegmentBudget`, and `IoLimits`) remain unmerged in `abf3b3aaf`.
+- **Proposed Upstream Fix**: Land PR `#12625` and PR `#12594` upstream so `vortex-scan` and `vortex-file` share one scheduler and budget layer.
+
+### 11. Wide-Table `O(N)` Metadata Traps (`vortex-file`, `footer/mod.rs:118`, `footer/file_statistics.rs:46-93`)
+- **Problem**: `Footer` uses default FlatBuffers `VerifierOptions`, and `FileStatistics::from_parts` eagerly builds a `HashMap<FieldPath, usize>` over all `N` columns on open (`~4.2 ms` / `84%` of NVMe open+scan on `wide_10k` with `K = 5`).
+- **Proposed Upstream Fix**: Match `LAYOUT_VERIFIER` options and resolve `FileStatistics` lazily for projected `FieldMask` paths only.
+
+### 12. Typed `field_slot(i)` Helper on `StructLayout` (`vortex-layout`) & Synchronous `FlatLayout` Decode
+- **Problem**: `StructLayout` indexes validity at `slot(0)` and field `i` at `slot(i + 1)`, while `FlatLayout` requires an async `LayoutReader` even when a `ByteBuffer` is already resident in memory.
+- **Proposed Upstream Fix**: Add `StructLayout::field_slot(i)` / `validity_slot()` and a synchronous buffer decode entry point on `FlatLayout`.
+
+### 13. `VariantGet::execute` Row-by-Row Fallback on `Chunked(Variant)` (`vortex-functions`, `variant_get/mod.rs:182`)
+- **Problem**: `VariantGet::execute` falls back to row-by-row `execute_scalar` on mixed-shredded `Chunked(Variant)`.
+- **Proposed Upstream Fix**: Dispatch `VariantGet` per child chunk of `ChunkedArray`.
+
+### 14. `ByteBuffer::slice_ref_with_alignment` & `VortexSession::empty()` Cost & `vortex-arrow` `Map`/`FixedSizeBinary`
+- **`ByteBuffer::slice_ref_with_alignment` (`vortex-buffer`)**: Panics when `parent.alignment() == 1` (e.g. `Bytes::into()`) even if `alignment.is_ptr_aligned(sub_slice.as_ptr())` holds.
+- **`VortexSession::empty()` (`vortex-session`)**: Allocates fresh registries (`~125 µs` churn per call; `74%` of scan CPU if called per morsel instead of hoisted per scan).
+- **`vortex-arrow` `from_arrow_field`**: Rejects `DataType::Map` and non-UUID `DataType::FixedSizeBinary(N)` (handled in `scandal-parquet` via recursive schema/stats mapping).

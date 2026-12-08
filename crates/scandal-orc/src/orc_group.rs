@@ -7,7 +7,7 @@ use vortex_array::ArrayRef;
 use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
 
-use scandal::plan::{ColMask, IoCx, NestedNode, RowSet};
+use scandal::plan::{FieldMask, IoCx, NestedNode, RowSet};
 
 use super::block_cache::OrcBlockCache;
 use super::stats::ORC_ROW_INDEX_STRIDE;
@@ -56,7 +56,7 @@ impl NestedNode for OrcGroup {
     fn execute(
         &self,
         _rows: &RowSet,
-        _cols: &ColMask,
+        _masks: &[FieldMask],
         _io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<ArrayRef>> {
         Box::pin(async move {

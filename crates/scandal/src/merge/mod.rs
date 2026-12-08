@@ -19,7 +19,7 @@ mod tests {
     use vortex_array::dtype::{DType, Nullability, PType};
 
     use crate::kernel::{MergePolicy, ZoneKeySpan};
-    use crate::plan::{Plan, RowSpace};
+    use crate::plan::Plan;
 
     use super::{Merge, MergeProgress};
 
@@ -28,13 +28,11 @@ mod tests {
         let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
         let p0 = Arc::new(Plan::Concat {
             row_count: 100,
-            row_space: RowSpace::Dense,
             dtype: dtype.clone(),
             children: Vec::new(),
         });
         let p1 = Arc::new(Plan::Concat {
             row_count: 100,
-            row_space: RowSpace::Dense,
             dtype,
             children: Vec::new(),
         });

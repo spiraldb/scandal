@@ -12,20 +12,25 @@
 //!   with zero byte-range coalescing overhead.
 
 use std::fmt;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::task::{Context, Poll};
 
+use futures::Stream;
 use futures::future::BoxFuture;
+use futures::stream::{self, FuturesUnordered, StreamExt};
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 use vortex_error::{SharedVortexResult, vortex_err};
-use vortex_io::VortexReadAt;
 use vortex_io::segments::{SegmentId, SegmentSource};
+use vortex_io::{ReadAtRequest, ReadAtStream, VortexReadAt};
 
-use crate::host::HostIoDriver;
+use crate::host::{HostIoBatchStream, HostIoDriver};
 use crate::io::{
     ByteRead, CoalesceConfig, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, PhysicalRead,
-    ReadResult,
+    PhysicalReadId, ReadResult,
 };
 
 type RegisteredReader = (Arc<dyn VortexReadAt>, Option<u64>);
@@ -61,6 +66,14 @@ impl VortexReadAtDriver {
     /// Binds an already-registered `ObjectId` (with optional known `byte_len`) to `reader`.
     pub fn insert(&self, id: ObjectId, reader: Arc<dyn VortexReadAt>, known_len: Option<u64>) {
         self.readers.write().insert(id, (reader, known_len));
+    }
+
+    /// Unregisters `id`, dropping its `Arc<dyn VortexReadAt>` outside the lock.
+    pub fn unregister(&self, id: ObjectId) -> bool {
+        let removed = self.readers.write().remove(&id);
+        let was_present = removed.is_some();
+        drop(removed);
+        was_present
     }
 
     /// Registers `reader` on `scheduler` (translating `reader.coalesce_config()` & `reader.concurrency()`
@@ -152,8 +165,191 @@ impl HostIoDriver for VortexReadAtDriver {
         })
     }
 
+    fn execute_batch(self: Arc<Self>, reads: Vec<PhysicalRead>) -> HostIoBatchStream {
+        if reads.is_empty() {
+            return Box::pin(stream::empty());
+        }
+        if reads.len() == 1 {
+            let Some(pr) = reads.into_iter().next() else {
+                return Box::pin(stream::empty());
+            };
+            let id = pr.id;
+            return Box::pin(stream::once(async move {
+                (id, self.execute_read(pr).await)
+            }));
+        }
+
+        // Group `PhysicalRead`s by `ObjectId` so multi-range batches on the same file invoke
+        // `VortexReadAt::read_ranges` once (1 `spawn_io` task instead of N per-read spawns).
+        let mut groups: SmallVec<[(ObjectId, Vec<PhysicalRead>); 2]> = SmallVec::new();
+        for pr in reads {
+            if let Some((_, existing)) = groups.iter_mut().find(|(id, _)| *id == pr.object) {
+                existing.push(pr);
+            } else {
+                let obj = pr.object;
+                groups.push((obj, vec![pr]));
+            }
+        }
+
+        type ResolvedGroup = (ObjectId, Option<RegisteredReader>, Vec<PhysicalRead>);
+        let resolved: SmallVec<[ResolvedGroup; 2]> = {
+            let guard = self.readers.read();
+            groups
+                .into_iter()
+                .map(|(obj, grp)| (obj, guard.get(&obj).cloned(), grp))
+                .collect()
+        };
+
+        let mut streams: Vec<HostIoBatchStream> = Vec::with_capacity(resolved.len());
+        let mut fallback_prs: Vec<PhysicalRead> = Vec::new();
+        let mut immediate_errs: Vec<(PhysicalReadId, SharedVortexResult<ReadResult>)> = Vec::new();
+
+        for (obj_id, entry_opt, grp) in resolved {
+            let Some((reader, cached_len)) = entry_opt else {
+                let err = Arc::new(vortex_err!(
+                    "VortexReadAtDriver missing ObjectId {:?}",
+                    obj_id
+                ));
+                for pr in grp {
+                    immediate_errs.push((pr.id, Err(Arc::clone(&err))));
+                }
+                continue;
+            };
+
+            if grp.len() == 1 {
+                fallback_prs.extend(grp);
+                continue;
+            }
+
+            let mut range_prs: Vec<(PhysicalRead, ReadAtRequest)> = Vec::with_capacity(grp.len());
+            for pr in grp {
+                let align = pr.read.alignment();
+                match (pr.read, cached_len) {
+                    (ByteRead::Range { offset, len, .. }, _) => {
+                        let length = usize::try_from(len).unwrap_or(0);
+                        range_prs.push((pr, ReadAtRequest::new(offset, length, align)));
+                    }
+                    (ByteRead::Suffix { len }, Some(total_size)) => {
+                        let actual = u64::from(len).min(total_size);
+                        let offset = total_size - actual;
+                        let length = usize::try_from(actual).unwrap_or(0);
+                        range_prs.push((pr, ReadAtRequest::new(offset, length, align)));
+                    }
+                    (ByteRead::Suffix { .. }, None) => {
+                        fallback_prs.push(pr);
+                    }
+                }
+            }
+
+            if range_prs.len() <= 1 {
+                for (pr, _) in range_prs {
+                    fallback_prs.push(pr);
+                }
+                continue;
+            }
+
+            let mut id_lookup: RangeIdLookup = FxHashMap::default();
+            let mut req_vec: Vec<ReadAtRequest> = Vec::with_capacity(range_prs.len());
+            for (pr, req) in range_prs {
+                id_lookup
+                    .entry((req.offset, req.length, req.alignment.as_usize()))
+                    .or_default()
+                    .push((pr.id, cached_len));
+                req_vec.push(req);
+            }
+
+            let raw = reader.read_ranges(Arc::from(req_vec));
+            streams.push(Box::pin(ReadRangesBatchStream {
+                raw,
+                id_lookup,
+                leftover: Vec::new(),
+                raw_done: false,
+                driver: Arc::clone(&self),
+            }));
+        }
+
+        if !fallback_prs.is_empty() {
+            let futs: FuturesUnordered<_> = fallback_prs
+                .into_iter()
+                .map(|pr| {
+                    let driver = Arc::clone(&self);
+                    let id = pr.id;
+                    async move { (id, driver.execute_read(pr).await) }
+                })
+                .collect();
+            streams.push(Box::pin(futs));
+        }
+        if !immediate_errs.is_empty() {
+            streams.push(Box::pin(stream::iter(immediate_errs)));
+        }
+
+        match streams.len() {
+            0 => Box::pin(stream::empty()),
+            1 => streams.pop().unwrap_or_else(|| Box::pin(stream::empty())),
+            _ => Box::pin(stream::select_all(streams)),
+        }
+    }
+
     fn drive_sync(&self, _scheduler: &IoScheduler, _max_batch: usize) -> usize {
         0
+    }
+
+    fn unregister_object(&self, id: ObjectId) {
+        let _ = self.unregister(id);
+    }
+}
+
+type RangeIdLookup = FxHashMap<(u64, usize, usize), SmallVec<[(PhysicalReadId, Option<u64>); 2]>>;
+
+struct ReadRangesBatchStream {
+    raw: ReadAtStream,
+    id_lookup: RangeIdLookup,
+    leftover: Vec<(PhysicalReadId, SharedVortexResult<ReadResult>)>,
+    raw_done: bool,
+    driver: Arc<VortexReadAtDriver>,
+}
+
+impl Stream for ReadRangesBatchStream {
+    type Item = (PhysicalReadId, SharedVortexResult<ReadResult>);
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        while !this.raw_done {
+            match this.raw.poll_next_unpin(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Some((req, res))) => {
+                    let key = (req.offset, req.length, req.alignment.as_usize());
+                    let Some((id, obj_len)) = this.id_lookup.get_mut(&key).and_then(SmallVec::pop)
+                    else {
+                        continue;
+                    };
+                    let out = match res {
+                        Ok(handle) => {
+                            let nbytes = u64::try_from(handle.len()).unwrap_or(0);
+                            this.driver.total_gets.fetch_add(1, Ordering::AcqRel);
+                            this.driver.total_bytes.fetch_add(nbytes, Ordering::AcqRel);
+                            Ok(ReadResult::new(handle, obj_len))
+                        }
+                        Err(err) => Err(Arc::new(err)),
+                    };
+                    return Poll::Ready(Some((id, out)));
+                }
+                Poll::Ready(None) => {
+                    this.raw_done = true;
+                    if this.id_lookup.values().any(|v| !v.is_empty()) {
+                        let err = Arc::new(vortex_err!(
+                            "VortexReadAt::read_ranges stream terminated early"
+                        ));
+                        for (_, mut ids) in this.id_lookup.drain() {
+                            for (id, _) in ids.drain(..) {
+                                this.leftover.push((id, Err(Arc::clone(&err))));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Poll::Ready(this.leftover.pop())
     }
 }
 
@@ -198,6 +394,14 @@ impl SegmentSourceDriver {
         self.segments
             .write()
             .insert(object_id, (source, segment_id));
+    }
+
+    /// Unregisters `object_id`, dropping its `Arc<dyn SegmentSource>` outside the lock.
+    pub fn unregister(&self, object_id: ObjectId) -> bool {
+        let removed = self.segments.write().remove(&object_id);
+        let was_present = removed.is_some();
+        drop(removed);
+        was_present
     }
 
     /// Registers one `ObjectId` (`coalesce: None`) on `scheduler` for `(source, segment_id)` with
@@ -291,5 +495,159 @@ impl HostIoDriver for SegmentSourceDriver {
 
     fn drive_sync(&self, _scheduler: &IoScheduler, _max_batch: usize) -> usize {
         0
+    }
+
+    fn unregister_object(&self, id: ObjectId) {
+        let _ = self.unregister(id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures::FutureExt;
+    use vortex_array::buffer::BufferHandle;
+    use vortex_buffer::{Alignment, ByteBuffer};
+    use vortex_error::VortexResult;
+
+    use super::*;
+    use crate::io::{IoLimits, Priority, ReadBatchBuilder, ReadBatchStep, ReadTarget};
+
+    struct CountingReadAt {
+        payload: ByteBuffer,
+        read_at_calls: AtomicUsize,
+        read_ranges_calls: AtomicUsize,
+        truncate_after: Option<usize>,
+    }
+
+    impl VortexReadAt for CountingReadAt {
+        fn concurrency(&self) -> usize {
+            16
+        }
+
+        fn size(&self) -> BoxFuture<'static, VortexResult<u64>> {
+            let len = self.payload.len() as u64;
+            async move { Ok(len) }.boxed()
+        }
+
+        fn read_at(
+            &self,
+            offset: u64,
+            length: usize,
+            alignment: Alignment,
+        ) -> BoxFuture<'static, VortexResult<BufferHandle>> {
+            self.read_at_calls.fetch_add(1, Ordering::Relaxed);
+            self.payload.read_at(offset, length, alignment)
+        }
+
+        fn read_ranges(&self, requests: Arc<[ReadAtRequest]>) -> ReadAtStream {
+            self.read_ranges_calls.fetch_add(1, Ordering::Relaxed);
+            let payload = self.payload.clone();
+            let limit = self.truncate_after.unwrap_or(requests.len());
+            let items: Vec<_> = requests
+                .iter()
+                .copied()
+                .take(limit)
+                .map(|req| {
+                    let s = usize::try_from(req.offset).unwrap_or(0);
+                    let e = s + req.length;
+                    let buf = BufferHandle::new_host(
+                        payload.slice_unaligned(s..e).aligned(req.alignment),
+                    );
+                    (req, Ok(buf))
+                })
+                .collect();
+            stream::iter(items).boxed()
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_batch_groups_same_object_ranges_into_one_read_ranges_call() {
+        let bytes: Vec<u8> = (0u8..=255).collect();
+        let reader = Arc::new(CountingReadAt {
+            payload: ByteBuffer::copy_from(&bytes),
+            read_at_calls: AtomicUsize::new(0),
+            read_ranges_calls: AtomicUsize::new(0),
+            truncate_after: None,
+        });
+
+        let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+        let driver = Arc::new(VortexReadAtDriver::new());
+        let obj = driver.register_on(
+            &scheduler,
+            "counted.vortex",
+            Arc::clone(&reader) as Arc<dyn VortexReadAt>,
+            Some(bytes.len() as u64),
+        );
+
+        let scope = scheduler.scope();
+        let mut session = scheduler.session(&scope);
+        let mut builder = ReadBatchBuilder::with_capacity(4);
+        let s0 = builder.add_fetch(ReadTarget::new(obj, ByteRead::range(0, 16)));
+        let s1 = builder.add_fetch(ReadTarget::new(obj, ByteRead::range(64, 24)));
+        let s2 = builder.add_fetch(ReadTarget::new(obj, ByteRead::range(128, 32)));
+        let s3 = builder.add_fetch(ReadTarget::new(obj, ByteRead::suffix(20)));
+        let batch = builder.submit_into(&mut session, Priority::Demand);
+        scheduler.flush(&mut session, Some(&scope));
+
+        let mut reads = Vec::new();
+        assert_eq!(scheduler.take_reads(32, &mut reads), 4);
+
+        let completions: Vec<_> = Arc::clone(&driver).execute_batch(reads).collect().await;
+        assert_eq!(completions.len(), 4);
+        assert_eq!(reader.read_ranges_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(reader.read_at_calls.load(Ordering::Relaxed), 0);
+
+        for (id, res) in completions {
+            scheduler.complete(id, res);
+        }
+        let ReadBatchStep::Ready(Ok(bufs)) = batch.poll() else {
+            unreachable!("expected ReadBatch to be Ready(Ok(..))");
+        };
+        assert_eq!(bufs[s0.0 as usize].as_host().as_ref(), &bytes[0..16]);
+        assert_eq!(bufs[s1.0 as usize].as_host().as_ref(), &bytes[64..88]);
+        assert_eq!(bufs[s2.0 as usize].as_host().as_ref(), &bytes[128..160]);
+        assert_eq!(bufs[s3.0 as usize].as_host().as_ref(), &bytes[236..256]);
+    }
+
+    #[tokio::test]
+    async fn execute_batch_completes_leftovers_with_error_if_read_ranges_terminates_early() {
+        let bytes: Vec<u8> = (0u8..=255).collect();
+        let reader = Arc::new(CountingReadAt {
+            payload: ByteBuffer::copy_from(&bytes),
+            read_at_calls: AtomicUsize::new(0),
+            read_ranges_calls: AtomicUsize::new(0),
+            truncate_after: Some(1),
+        });
+
+        let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+        let driver = Arc::new(VortexReadAtDriver::new());
+        let obj = driver.register_on(
+            &scheduler,
+            "truncated.vortex",
+            Arc::clone(&reader) as Arc<dyn VortexReadAt>,
+            Some(bytes.len() as u64),
+        );
+
+        let scope = scheduler.scope();
+        let mut session = scheduler.session(&scope);
+        let mut builder = ReadBatchBuilder::with_capacity(3);
+        builder.add_fetch(ReadTarget::new(obj, ByteRead::range(0, 16)));
+        builder.add_fetch(ReadTarget::new(obj, ByteRead::range(64, 16)));
+        builder.add_fetch(ReadTarget::new(obj, ByteRead::range(128, 16)));
+        let batch = builder.submit_into(&mut session, Priority::Demand);
+        scheduler.flush(&mut session, Some(&scope));
+
+        let mut reads = Vec::new();
+        assert_eq!(scheduler.take_reads(32, &mut reads), 3);
+
+        let completions: Vec<_> = Arc::clone(&driver).execute_batch(reads).collect().await;
+        assert_eq!(completions.len(), 3);
+        assert_eq!(completions.iter().filter(|(_, r)| r.is_ok()).count(), 1);
+        assert_eq!(completions.iter().filter(|(_, r)| r.is_err()).count(), 2);
+
+        for (id, res) in completions {
+            scheduler.complete(id, res);
+        }
+        assert!(matches!(batch.poll(), ReadBatchStep::Ready(Err(_))));
     }
 }

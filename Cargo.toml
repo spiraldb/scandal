@@ -6,10 +6,11 @@ members = [
     "crates/scandal-parquet",
     "crates/scandal-iceberg",
     "crates/scandal-orc",
-    "crates/scandal-postgres",
+    "crates/scandal-duckdb-format",
     "crates/scandal-datafusion",
     "crates/scandal-bench",
 ]
+exclude = ["crates/scandal-duckdb", "crates/vortex-duckdb", "crates/vortex-datafusion"]
 
 [workspace.package]
 edition = "2024"
@@ -17,25 +18,25 @@ rust-version = "1.95"
 license = "Apache-2.0"
 
 [workspace.dependencies]
-# Pinned Vortex crates (rev abf3b3aaf7e5978f3d8700039669816aadf6632a, default-features = false to avoid wasm-bindgen)
-# Note: vortex-dtype and vortex-scalar live inside vortex_array::{dtype, scalar} at this rev.
-vortex-array = { git = "https://github.com/vortex-data/vortex", rev = "abf3b3aaf7e5978f3d8700039669816aadf6632a", default-features = false }
-vortex-arrow = { git = "https://github.com/vortex-data/vortex", rev = "abf3b3aaf7e5978f3d8700039669816aadf6632a", default-features = false }
-vortex-buffer = { git = "https://github.com/vortex-data/vortex", rev = "abf3b3aaf7e5978f3d8700039669816aadf6632a", default-features = false }
-vortex-datafusion = { git = "https://github.com/vortex-data/vortex", rev = "abf3b3aaf7e5978f3d8700039669816aadf6632a", default-features = false }
-vortex-error = { git = "https://github.com/vortex-data/vortex", rev = "abf3b3aaf7e5978f3d8700039669816aadf6632a", default-features = false }
-vortex-expr = { git = "https://github.com/vortex-data/vortex", rev = "abf3b3aaf7e5978f3d8700039669816aadf6632a", default-features = false }
-vortex-file = { git = "https://github.com/vortex-data/vortex", rev = "abf3b3aaf7e5978f3d8700039669816aadf6632a", default-features = false }
-vortex-functions = { git = "https://github.com/vortex-data/vortex", rev = "abf3b3aaf7e5978f3d8700039669816aadf6632a", default-features = false }
-vortex-io = { git = "https://github.com/vortex-data/vortex", rev = "abf3b3aaf7e5978f3d8700039669816aadf6632a", default-features = false }
-vortex-layout = { git = "https://github.com/vortex-data/vortex", rev = "abf3b3aaf7e5978f3d8700039669816aadf6632a", default-features = false }
-vortex-mask = { git = "https://github.com/vortex-data/vortex", rev = "abf3b3aaf7e5978f3d8700039669816aadf6632a", default-features = false }
-vortex-parquet-variant = { git = "https://github.com/vortex-data/vortex", rev = "abf3b3aaf7e5978f3d8700039669816aadf6632a", default-features = false }
-vortex-scan = { git = "https://github.com/vortex-data/vortex", rev = "abf3b3aaf7e5978f3d8700039669816aadf6632a", default-features = false }
-vortex-session = { git = "https://github.com/vortex-data/vortex", rev = "abf3b3aaf7e5978f3d8700039669816aadf6632a", default-features = false }
-vortex-temporal = { git = "https://github.com/vortex-data/vortex", rev = "abf3b3aaf7e5978f3d8700039669816aadf6632a", default-features = false }
-vortex-utils = { git = "https://github.com/vortex-data/vortex", rev = "abf3b3aaf7e5978f3d8700039669816aadf6632a", default-features = false }
-vortex-uuid = { git = "https://github.com/vortex-data/vortex", rev = "abf3b3aaf7e5978f3d8700039669816aadf6632a", default-features = false }
+# Upstream Vortex (vortex-data/vortex @ develop, incl. #12975)
+vortex = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
+vortex-array = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
+vortex-arrow = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
+vortex-buffer = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
+vortex-datafusion = { path = "crates/vortex-datafusion", default-features = false }
+vortex-error = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
+vortex-expr = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
+vortex-file = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
+vortex-functions = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
+vortex-io = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
+vortex-layout = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
+vortex-mask = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
+vortex-parquet-variant = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
+vortex-scan = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
+vortex-session = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
+vortex-temporal = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
+vortex-utils = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
+vortex-uuid = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
 
 # Arrow & Parquet 60.2
 arrow-array = "60.2"
@@ -48,37 +49,56 @@ arrow-schema = "60.2"
 arrow-select = "60.2"
 parquet = { version = "60.2", default-features = false, features = ["arrow", "snap", "brotli", "flate2-zlib-rs", "lz4", "zstd", "base64", "simdutf8"] }
 datafusion = { version = "56.0.0", default-features = false, features = ["parquet", "nested_expressions", "unicode_expressions", "regex_expressions", "datetime_expressions", "compression", "crypto_expressions"] }
+datafusion-catalog = "56.0.0"
+datafusion-common = "56.0.0"
+datafusion-common-runtime = "56.0.0"
+datafusion-datasource = { version = "56.0.0", default-features = false }
+datafusion-execution = "56.0.0"
+datafusion-expr = "56.0.0"
+datafusion-functions = "56.0.0"
+datafusion-functions-nested = "56.0.0"
+datafusion-physical-expr = "56.0.0"
+datafusion-physical-expr-adapter = "56.0.0"
+datafusion-physical-expr-common = "56.0.0"
+datafusion-physical-optimizer = "56.0.0"
+datafusion-physical-plan = "56.0.0"
+datafusion-pruning = "56.0.0"
 
 # Storage & Async
+async-trait = "0.1.89"
 object_store = { version = "0.14.2", default-features = false }
 futures = { version = "0.3.31", default-features = false, features = ["alloc"] }
 tokio = { version = "1.52", default-features = false, features = ["sync", "rt"] }
+tokio-stream = "0.1.17"
 bytes = "1.11.1"
 
 # Sync & Concurrency
 parking_lot = "0.12.5"
 arc-swap = "1.9"
 loom = "0.7.3"
+once_cell = "1.21.4"
 
 # Data Structures & Hashing
+itertools = "0.14.0"
 roaring = "0.11.4"
 memchr = "2.8"
 flatbuffers = "25.2.10"
 smallvec = "1.15.2"
 hashbrown = "0.17.1"
 rustc-hash = "2.1.1"
+tracing = { version = "0.1.41", default-features = false }
 
 # Benchmarking & Testing
 divan = "0.1.21"
 tempfile = "3"
 
 # Internal
-scandal = { path = "crates/scandal" }
-scandal-vortex = { path = "crates/scandal-vortex" }
+scandal = { path = "crates/scandal", default-features = false }
+scandal-vortex = { path = "crates/scandal-vortex", default-features = false }
 scandal-parquet = { path = "crates/scandal-parquet" }
 scandal-iceberg = { path = "crates/scandal-iceberg" }
 scandal-orc = { path = "crates/scandal-orc" }
-scandal-postgres = { path = "crates/scandal-postgres" }
+scandal-duckdb-format = { path = "crates/scandal-duckdb-format" }
 scandal-datafusion = { path = "crates/scandal-datafusion" }
 
 [profile.release]

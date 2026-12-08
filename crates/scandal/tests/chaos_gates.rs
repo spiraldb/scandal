@@ -1,23 +1,24 @@
 //! Day-1 adversarial integration gate suite (`S1`–`S9`) dogfooding ONLY `scandal`'s public API.
 
+#![allow(
+    clippy::absolute_paths,
+    clippy::cast_possible_truncation,
+    clippy::clone_on_ref_ptr,
+    clippy::cognitive_complexity,
+    clippy::expect_used,
+    clippy::manual_is_multiple_of,
+    clippy::many_single_char_names,
+    clippy::panic,
+    clippy::redundant_clone,
+    clippy::tests_outside_test_module,
+    clippy::unwrap_used,
+    clippy::use_debug
+)]
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
-use scandal::budget::{DetachPolicy, SegmentBudget};
-use scandal::compile::{
-    AggFloatOrder, Blueprint, DictPushdownCompiler, DictPushdownEligibility, IneligibleReason,
-    PredicateExpr, SumEmpty, SumNanPolicy, SumOverflow,
-};
-use scandal::io::IoRequest;
-use scandal::morsel::{
-    CanonicalSlots, ChunkPlanner, DictShortCircuit, FirstLastAccumulator, ListReadState,
-    ListRegime, MinMaxAccumulator, SumAccumulator, SumResult,
-};
-use scandal::plan::{
-    Chunking, ColMask, EvalCx, FieldId, FieldTable, LeafNode, Plan, ReadBuffers, RowSet, RowSpace,
-};
-use scandal::scan::{OrderMode, Progress, Scan};
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, Nullability, PType};
@@ -26,13 +27,31 @@ use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_buffer::{Alignment, ByteBuffer};
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
+use scandal::budget::{DetachPolicy, SegmentBudget};
+use scandal::compile::{
+    AggFloatOrder, Blueprint, DictPushdownCompiler, DictPushdownEligibility, IneligibleReason,
+    SumEmpty, SumNanPolicy, SumOverflow,
+};
+use scandal::io::IoRequest;
+use scandal::morsel::{
+    CanonicalSlots, ChunkPlanner, DictShortCircuit, FirstLastAccumulator, ListReadState,
+    ListRegime, MinMaxAccumulator, SumAccumulator, SumResult,
+};
+use scandal::plan::{
+    Chunking, ColMask, EvalCx, FieldId, FieldTable, LeafNode, Plan, ReadBuffers, RowSet,
+    checked_add, col, eq, gt, lit,
+};
+use scandal::scan::{OrderMode, Progress, Scan};
 
 #[test]
 fn s1_dict_pushdown_fallible_rejection_and_zero_codes_short_circuit() {
-    let fallible = PredicateExpr::Fallible {
-        op: "checked_div",
-        col: FieldId(0),
-    };
+    let dt = DType::struct_(
+        [("a", DType::Primitive(PType::I32, Nullability::Nullable))],
+        Nullability::NonNullable,
+    );
+    let fallible = gt(checked_add(col("a"), lit(1_i32)), lit(10_i32))
+        .bind(&dt)
+        .expect("bind fallible");
     assert_eq!(
         DictPushdownCompiler::check(&fallible),
         DictPushdownEligibility::Ineligible(IneligibleReason::Fallible)
@@ -81,13 +100,21 @@ fn s2_ultra_wide_10k_columns_projects_ok() {
         fn dtype(&self) -> &DType {
             &self.dtype
         }
-        fn fields(&self, cols: &ColMask) -> VortexResult<Vec<(FieldId, Arc<Plan>)>> {
-            let ids = cols
-                .indices()
-                .ok_or_else(|| vortex_error::vortex_err!("expected explicit K=5 projection"))?;
-            Ok(ids
+        fn fields(
+            &self,
+            masks: &[scandal::plan::FieldMask],
+        ) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+            if masks
                 .iter()
-                .map(|&id| {
+                .any(scandal::plan::FieldMask::matches_all)
+            {
+                vortex_error::vortex_bail!("expected explicit K=5 projection, got FieldMask::All");
+            }
+            let ids =
+                scandal::plan::FieldMaskOps::resolve_struct_indices(&self.dtype, masks);
+            Ok(ids
+                .into_iter()
+                .map(|id| {
                     (
                         id,
                         Arc::new(Plan::Leaf(Arc::new(WideLeaf {
@@ -121,14 +148,12 @@ fn s2_ultra_wide_10k_columns_projects_ok() {
         FieldId(5000),
         FieldId(9999),
     ]);
-    let bp = Arc::new(Blueprint::compile(None, proj, Vec::new(), RowSpace::Dense));
+    let bp = Arc::new(Blueprint::compile(plan.dtype(), None, proj).expect("compile"));
     let scan = Scan::open(plan, bp, OrderMode::RowOrdered);
     let mut w = scan.worker();
-    let mut now_ns = 1_000_u64;
     let mut emitted = Vec::new();
     loop {
-        now_ns += 1_000;
-        match w.step(now_ns).expect("step") {
+        match w.step().expect("step") {
             Progress::Batch(arr) => emitted.push(arr),
             Progress::Done => break,
             Progress::Yield | Progress::Blocked(_) => {}
@@ -182,7 +207,9 @@ fn s4_large_list_statpopgen_fanout_drops_offsets_permit() {
     let budget = SegmentBudget::new(1024 * 1024);
     let permit = match budget.try_acquire(
         4096,
-        scandal::budget::BudgetIntent::Demand(scandal::budget::PioneerKey::new(0, 0, 0)),
+        scandal::budget::BudgetIntent::Demand(scandal::budget::PioneerKey::new(
+            0, 0, 0,
+        )),
     ) {
         scandal::budget::BudgetAcquire::Granted(p) => Some(p),
         _ => panic!("expected permit"),
@@ -208,8 +235,6 @@ fn s4_large_list_statpopgen_fanout_drops_offsets_permit() {
 
 #[test]
 fn s5_filtered_fixed_size_list_1536_skips_unmatched_vectors() {
-    use scandal::compile::{CompareMode, CompareOp};
-
     #[derive(Debug)]
     struct FilterLeaf {
         dtype: DType,
@@ -273,13 +298,19 @@ fn s5_filtered_fixed_size_list_1536_skips_unmatched_vectors() {
         fn dtype(&self) -> &DType {
             &self.dtype
         }
-        fn fields(&self, cols: &ColMask) -> VortexResult<Vec<(FieldId, Arc<Plan>)>> {
+        fn fields(
+            &self,
+            masks: &[scandal::plan::FieldMask],
+        ) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
             let mut out = Vec::new();
-            if cols.contains(FieldId(0)) {
-                out.push((FieldId(0), Arc::clone(&self.c0)));
-            }
-            if cols.contains(FieldId(1)) {
-                out.push((FieldId(1), Arc::clone(&self.c1)));
+            for idx in
+                scandal::plan::FieldMaskOps::resolve_struct_indices(&self.dtype, masks)
+            {
+                match idx {
+                    0 => out.push((0, Arc::clone(&self.c0))),
+                    1 => out.push((1, Arc::clone(&self.c1))),
+                    _ => {}
+                }
             }
             Ok(out)
         }
@@ -304,24 +335,19 @@ fn s5_filtered_fixed_size_list_1536_skips_unmatched_vectors() {
             }))),
         }),
     });
-    let filter = PredicateExpr::Compare {
-        op: CompareOp::Eq,
-        mode: CompareMode::TotalOrder,
-        col: FieldId(0),
-        lit: Scalar::from(17_i32),
-    };
-    let bp = Arc::new(Blueprint::compile(
-        Some(&filter),
-        ColMask::from_indices(vec![FieldId(1)]),
-        Vec::new(),
-        RowSpace::Dense,
-    ));
+    let filter = eq(col("f0"), lit(17_i32)).bind(plan.dtype()).expect("bind");
+    let bp = Arc::new(
+        Blueprint::compile(
+            plan.dtype(),
+            Some(filter),
+            ColMask::from_indices(vec![FieldId(1)]),
+        )
+        .expect("compile"),
+    );
     let scan = Scan::open(plan, bp, OrderMode::RowOrdered);
     let mut w = scan.worker();
-    let mut now_ns = 1_000_u64;
     loop {
-        now_ns += 1_000;
-        if matches!(w.step(now_ns).expect("step"), Progress::Done) {
+        if matches!(w.step().expect("step"), Progress::Done) {
             break;
         }
     }

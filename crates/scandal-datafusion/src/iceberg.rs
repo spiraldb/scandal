@@ -6,19 +6,30 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Poll;
 
+use futures::future::BoxFuture;
 use object_store::path::Path as ObjectPath;
 use rustc_hash::FxHashMap;
-use scandal::compile::{CompiledConjunct, ZoneStats};
-use scandal::io::{ByteRead, ObjectId, Priority, ReadBatchBuilder, ReadBatchStep, ReadTarget};
-use scandal::plan::{ColMask, FieldId, IoCx, LeafNode, Plan, RowSet, RowSpace};
+use scandal::compile::{CompiledConjunct, EvidenceEvaluator, ZoneStats};
+use scandal::io::{
+    ByteRead, IoLimits, IoScheduler, ObjectId, Priority, ReadBatchBuilder, ReadBatchStep,
+    ReadTarget,
+};
+use scandal::plan::{
+    AggRequest, ColMask, EvidenceSource, FieldId, FieldMaskOps, IoCx, LeafNode, Plan, RowSet,
+    ZoneBounds, ZoneMask,
+};
 use scandal_iceberg::{PosDeleteSource, PuffinDv};
 use scandal_parquet::{
     ParquetBloomStore, ParquetMetadataLoader, ParquetPlanBuilder, ParquetSchemaMap,
     ParquetStatsExtractor,
 };
 use scandal_vortex::{VortexPlanBuilder, VortexZonePruner};
+use vortex_array::ArrayRef;
+use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::buffer::BufferHandle;
-use vortex_array::dtype::DType;
+use vortex_array::dtype::{DType, Field};
+use vortex_array::expr::BoundExpression;
+use vortex_array::scalar::Scalar;
 use vortex_buffer::Alignment;
 use vortex_error::{VortexResult, vortex_err};
 use vortex_session::VortexSession;
@@ -137,13 +148,88 @@ impl IcebergPartitionEntry {
 
     /// Returns `true` iff `conjuncts` prove 0 rows in this manifest entry can match (`R7`).
     #[must_use]
-    pub fn is_pruned_by_manifest(&self, conjuncts: &[CompiledConjunct]) -> bool {
-        if self.bounds.is_empty() || conjuncts.is_empty() {
+    pub fn is_pruned_by_manifest(
+        &self,
+        root_dtype: &DType,
+        conjuncts: &[CompiledConjunct],
+    ) -> bool {
+        if self.bounds.is_empty() || conjuncts.is_empty() || self.row_count == 0 {
             return false;
         }
-        conjuncts
-            .iter()
-            .any(|c| c.falsify.eval(&|col| self.bounds.get(&col)))
+        let sched = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+        let scope = sched.scope();
+        let mut sess = sched.session(&scope);
+        let mut io = IoCx::new(&sched, &mut sess, Some(&scope));
+        let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
+        let ev = ManifestBoundsEvidence {
+            row_count: self.row_count,
+            root_dtype: root_dtype.clone(),
+            bounds: self.bounds.clone(),
+        };
+        let zbounds = ev.zone_bounds();
+        conjuncts.iter().any(|c| {
+            c.falsify_proof.as_ref().is_some_and(|proof| {
+                matches!(
+                    EvidenceEvaluator::eval_proof_now(proof, &ev, &zbounds, &mut io, &mut ctx),
+                    Some(Ok(mask)) if !mask.is_empty() && mask.value(0)
+                )
+            })
+        })
+    }
+}
+
+#[derive(Debug)]
+struct ManifestBoundsEvidence {
+    row_count: u64,
+    root_dtype: DType,
+    bounds: FxHashMap<FieldId, ZoneStats>,
+}
+
+impl EvidenceSource for ManifestBoundsEvidence {
+    fn zone_bounds(&self) -> ZoneBounds {
+        ZoneBounds::Fixed {
+            zone_len: self.row_count.max(1),
+            row_count: self.row_count,
+        }
+    }
+
+    fn bind_zone_stat(
+        &self,
+        input: &BoundExpression,
+        agg: &AggregateFnRef,
+        stat_dtype: &DType,
+        _io: &mut IoCx<'_>,
+    ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
+        let Some(fp) = FieldMaskOps::pure_field_path(input) else {
+            return Box::pin(async { Ok(None) });
+        };
+        let col_idx = match fp.parts() {
+            [Field::Name(name)] => self
+                .root_dtype
+                .as_struct_fields_opt()
+                .and_then(|sf| sf.find(name)),
+            [] if !self.root_dtype.is_struct() => Some(0),
+            _ => None,
+        };
+        let Some(idx) = col_idx else {
+            return Box::pin(async { Ok(None) });
+        };
+        let Some(st) = self.bounds.get(&FieldId(idx)) else {
+            return Box::pin(async { Ok(None) });
+        };
+        let zbounds = self.zone_bounds();
+        let zones = [Some(st.clone())];
+        let res = ZoneStats::bind_stat_array(&zones, &zbounds, input.dtype(), agg, stat_dtype);
+        Box::pin(async move { res })
+    }
+
+    fn eval_aggregate(
+        &self,
+        _req: &AggRequest,
+        _live_zones: &ZoneMask,
+        _io: &mut IoCx<'_>,
+    ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
+        Box::pin(async move { Ok(vec![None]) })
     }
 }
 
@@ -193,7 +279,7 @@ pub(crate) async fn open_iceberg_partition<'a>(
     io: &mut IoCx<'_>,
 ) -> VortexResult<Arc<Plan>> {
     // Phase 1 (`R7`): 0-I/O manifest pruning BEFORE any data or Puffin DV I/O!
-    if entry.is_pruned_by_manifest(conjuncts) {
+    if entry.is_pruned_by_manifest(&fallback_dtype, conjuncts) {
         return Ok(Arc::new(Plan::Leaf(Arc::new(EmptyIcebergLeaf {
             dtype: fallback_dtype,
         }))));
@@ -293,7 +379,6 @@ pub(crate) async fn open_iceberg_partition<'a>(
                 .unwrap_or(fallback_dtype);
             Ok(Arc::new(Plan::Concat {
                 row_count: total_rows,
-                row_space: RowSpace::Dense,
                 dtype: concat_dtype,
                 children: rg_children,
             }))
@@ -380,13 +465,12 @@ async fn fetch_single_range(
         .ok_or_else(|| vortex_err!("Empty ReadBatch response for Puffin DV"))
 }
 
-/// Attaches window-local `Plan::Deleted` (`PosDeleteSource::preloaded`) inside `Plan::Zoned` /
+/// Attaches window-local `Plan::Deleted` (`PosDeleteSource::preloaded`) inside `Plan::Indexed` /
 /// `Plan::Concat` trees so zone pruning AND late materialization compose seamlessly with Puffin DVs.
 fn attach_deletes_to_plan(plan: &Arc<Plan>, base_row: u64, deleted_global: &RowSet) -> Arc<Plan> {
     match plan.as_ref() {
         Plan::Concat {
             row_count,
-            row_space,
             dtype,
             children,
         } => {
@@ -399,14 +483,13 @@ fn attach_deletes_to_plan(plan: &Arc<Plan>, base_row: u64, deleted_global: &RowS
             }
             Arc::new(Plan::Concat {
                 row_count: *row_count,
-                row_space: *row_space,
                 dtype: dtype.clone(),
                 children: next_children,
             })
         }
-        Plan::Zoned { data, zones } => Arc::new(Plan::Zoned {
+        Plan::Indexed { data, evidence } => Arc::new(Plan::Indexed {
             data: attach_deletes_to_plan(data, base_row, deleted_global),
-            zones: Arc::clone(zones),
+            evidence: Arc::clone(evidence),
         }),
         _ => {
             let len = plan.row_count();

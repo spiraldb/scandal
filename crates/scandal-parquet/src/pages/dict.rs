@@ -480,8 +480,10 @@ impl ParquetDictDecoder {
                 non_null_dt,
             ),
             DType::Primitive(p, _) => {
-                let phys = match p.byte_width() {
-                    8 => PhysicalType::INT64,
+                let phys = match p {
+                    vortex_array::dtype::PType::F32 => PhysicalType::FLOAT,
+                    vortex_array::dtype::PType::F64 => PhysicalType::DOUBLE,
+                    other if other.byte_width() == 8 => PhysicalType::INT64,
                     _ => PhysicalType::INT32,
                 };
                 PlainDecoder::decode_values_with_validity(

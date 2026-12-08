@@ -1,4 +1,4 @@
-//! DataFusion 56 integration for `scandal` over Vortex, Parquet, Iceberg, and ORC.
+//! DataFusion 56 integration for `scandal` over Vortex, Parquet, Iceberg, ORC, and DuckDB.
 //!
 //! - [`ScandalTableProvider`]: DataFusion [`TableProvider`](datafusion::catalog::TableProvider)
 //!   supporting single-file, multi-file, and lazy 1,000+-small-file tables over local NVMe (`pread`
@@ -9,9 +9,12 @@
 //!   output partitions, absorbing static filters, `LIMIT` (`fetch`), TopK zone ordering, and runtime
 //!   `HashJoinExec` / `SortExec` `DynamicFilterPhysicalExpr` pushdown.
 //! - [`optimizer`] (`register_scandal_rules`): [`AggregatePushdownRule`] ([`ScandalAggExec`]),
-//!   [`TopKZoneOrderRule`], and (`#[cfg(feature = "probe")]`) [`SortedProbeJoinRule`] ([`ScandalSortedProbeExec`]).
+//!   [`NestedFieldProjectionRule`], [`TopKZoneOrderRule`], and (`#[cfg(feature = "probe")]`)
+//!   `SortedProbeJoinRule` (`ScandalSortedProbeExec`).
 
 pub mod agg_exec;
+#[cfg(feature = "duckdb")]
+pub mod duckdb;
 pub mod exec;
 pub mod expr;
 #[cfg(feature = "iceberg")]
@@ -22,19 +25,24 @@ pub mod orc;
 #[cfg(feature = "probe")]
 pub mod probe_exec;
 pub mod provider;
+pub mod runtime;
+pub mod vortex_opt;
 
 pub use agg_exec::{ScandalAggExec, ScandalAggExpr, ScandalAggTelemetry};
+#[cfg(feature = "duckdb")]
+pub use duckdb::{DuckDbPartitionEntry, IntoDuckDbObjects};
 pub use exec::{ScandalExec, ScandalExecTelemetry};
 pub use expr::{
-    TranslatedFilter, build_dynamic_filter_hook, contains_dynamic_filter,
-    extract_dynamic_field_ids, remap_physical_expr_to_table, translate_logical_expr,
-    translate_physical_expr,
+    PushedPredicate, TranslatedFilter, contains_dynamic_filter, extract_dynamic_field_ids,
+    remap_physical_expr_to_table, translate_logical_expr, translate_physical_expr,
 };
 #[cfg(feature = "iceberg")]
 pub use iceberg::{IcebergDataFormat, IcebergPartitionEntry, IcebergPuffinLocation};
 #[cfg(feature = "probe")]
 pub use optimizer::SortedProbeJoinRule;
-pub use optimizer::{AggregatePushdownRule, TopKZoneOrderRule, register_scandal_rules};
+pub use optimizer::{
+    AggregatePushdownRule, NestedFieldProjectionRule, TopKZoneOrderRule, register_scandal_rules,
+};
 #[cfg(feature = "orc")]
 pub use orc::encode_orc_stripe_bytes;
 #[cfg(feature = "probe")]
@@ -43,4 +51,11 @@ pub use provider::{
     CachedFileMetadata, ScandalFormat, ScandalObjectEntry, ScandalPartition, ScandalStorage,
     ScandalTableConfig, ScandalTableProvider, VortexZoneStatEntry, default_scandal_session,
 };
+pub use runtime::DataFusionMemoryAccountant;
 pub use scandal::host::{HostScanTelemetry, IoPumpMetrics, IoPumpMode};
+pub use scandal::{HostMemoryAccountant, ScanRuntime, ScanRuntimeBuilder};
+pub use vortex_opt::{
+    DEFAULT_LATE_MATERIALIZE_MAX_ROWS, ScandalVortexSource, VortexAggregatePushdownRule,
+    VortexScanV3RewriteRule, VortexTopKOptimizeRule, VortexUnnestOptimizeRule,
+    install_vortex_v3_optimizer_rules, install_vortex_v3_scan_rule,
+};

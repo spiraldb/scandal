@@ -1,76 +1,47 @@
 [package]
 name = "scandal"
+description = "Sans-IO columnar scan engine"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
-[lints]
-workspace = true
-
 [features]
-default = ["probe", "merge"]
-probe = []
-semi-join = ["probe"]
-merge = ["probe"]
+default = ["vortex-io", "probe", "merge"]
 arrow = ["dep:arrow-array", "dep:arrow-schema", "dep:vortex-arrow", "vortex-buffer/arrow"]
-vortex-io = ["dep:vortex-io"]
 loom = ["dep:loom"]
+merge = ["probe"]
+probe = []
+vortex-io = ["dep:vortex-io"]
 
 [dependencies]
-# Core Vortex array/expression types (format-agnostic)
+arc-swap = { workspace = true }
+arrow-array = { workspace = true, optional = true }
+arrow-schema = { workspace = true, optional = true }
+bytes = { workspace = true }
+futures = { workspace = true, features = ["alloc"] }
+hashbrown = { workspace = true }
+loom = { workspace = true, optional = true }
+memchr = { workspace = true }
+object_store = { workspace = true }
+parking_lot = { workspace = true }
+roaring = { workspace = true }
+rustc-hash = { workspace = true }
+smallvec = { workspace = true }
+tokio = { workspace = true, features = ["rt", "sync"] }
 vortex-array = { workspace = true }
+vortex-arrow = { workspace = true, optional = true }
 vortex-buffer = { workspace = true }
 vortex-error = { workspace = true }
 vortex-expr = { workspace = true }
 vortex-functions = { workspace = true }
+vortex-io = { workspace = true, optional = true }
 vortex-mask = { workspace = true }
 vortex-session = { workspace = true }
 vortex-utils = { workspace = true }
 
-# Optional Arrow host-stream bridge (`feature = "arrow"`)
-arrow-array = { workspace = true, optional = true }
-arrow-schema = { workspace = true, optional = true }
-vortex-arrow = { workspace = true, optional = true }
-vortex-io = { workspace = true, optional = true }
-
-# Storage & Async
-object_store = { workspace = true }
-futures = { workspace = true }
-tokio = { workspace = true }
-bytes = { workspace = true }
-
-# Sync & Concurrency
-parking_lot = { workspace = true }
-arc-swap = { workspace = true }
-loom = { workspace = true, optional = true }
-
-# Data Structures & Hashing
-roaring = { workspace = true }
-memchr = { workspace = true }
-smallvec = { workspace = true }
-hashbrown = { workspace = true }
-rustc-hash = { workspace = true }
-
 [dev-dependencies]
-divan = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
-[[bench]]
-name = "row_set"
-harness = false
-
-[[bench]]
-name = "coalesce"
-harness = false
-
-[[bench]]
-name = "sorted_probe"
-harness = false
-
-[[bench]]
-name = "loser_tree"
-harness = false
-
-[[bench]]
-name = "scheduler"
-harness = false
+[lints]
+workspace = true
