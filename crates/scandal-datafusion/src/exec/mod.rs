@@ -63,7 +63,6 @@ use announce::*;
 pub(crate) use announce::{UnreachableVortexSegSource, infer_plan_dtype};
 pub use shared::ScandalExecTelemetry;
 pub(crate) use shared::{ExecStreamTicket, GlobalScanCounters, SharedScanState, StreamSlotTracker};
-use shared::*;
 pub(crate) use stream::reconcile_batch;
 use stream::*;
 pub(crate) use stream::{
