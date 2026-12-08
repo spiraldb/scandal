@@ -9,8 +9,8 @@ Architectural notes for a deep-dive on why scan execution should be factored out
 Query engines ($M$: DuckDB, DataFusion, ClickHouse, Spark/Trino, Postgres, CUDA) and table/file formats ($N$: Vortex, Parquet, ORC, Iceberg, custom proprietary formats) face an $M \times N$ integration tax. Re-implementing S3 range coalescing, late materialization, dynamic conjunct ordering, zone/Bloom pruning, dictionary pushdown, `OrderBuffer` + `LIMIT`, memory budgets, and work-stealing $M \times N$ times guarantees that most combinations miss critical optimizations.
 
 `vortex-scandal` collapses $M \times N \to M + N$:
-- **6 plain `dyn`-compatible format traits** (`LeafNode`, `LazyNode`, `ZoneSource`, `FieldTable`, `NestedNode`, `DeleteSource`) lowering into a **concrete `enum Plan`** (zero manual VTables).
-- **3 finite physical-order drivers** (`Scan`, `SemiJoin`, `Merge`) + **`Splitter`** sharing ~85% of the core.
+- **7 plain `dyn`-compatible format traits** (`LeafNode`, `LazyNode`, `PlanSequence`, `EvidenceSource`, `FieldTable`, `NestedNode`, `DeleteSource`) lowering into a **concrete `enum Plan`** (zero manual VTables).
+- **3 finite physical-order access patterns** (`Scan`, `Probe` [`Sorted`, formerly `SemiJoin`, and `Random`], `Merge`) + **`Splitter`** sharing ~85% of the core.
 
 ---
 
@@ -19,7 +19,7 @@ Query engines ($M$: DuckDB, DataFusion, ClickHouse, Spark/Trino, Postgres, CUDA)
 A scan engine must **never** own threads, Tokio runtimes, syscalls, or `Instant::now()`.
 
 `vortex-scandal` exposes a pure pull-based state machine:
-- Explicit `now_ns: u64` passed into `Worker::step(now_ns)`
+- No clock inside the core: `Worker::poll()` / `Worker::step()` take no time argument, and the only time input is explicit host timestamps (`IoScheduler::observe_transfer_sample_ns`)
 - Declarative `IoScheduler::take_reads` / `complete`
 - Epoch-checked `Waiter::register(waker)`
 
@@ -28,7 +28,7 @@ This lets every host engine embed `scandal` natively:
 - **DataFusion**: Async `Stream`s (`DynamicFilter` generation-bumped pruning).
 - **ClickHouse**: Pull `ISource` (zero `FlightTable` / `Frontier` hangs).
 - **Spark / Trino**: `Scan::splitter(plan, n)` for distributed split generation.
-- **Postgres**: `RowSpace::Sparse` (ctid/visibility-aware), `CurrentResourceOwner`, `ReadStream`.
+- **Postgres** (prototype since removed): a sparse ctid/visibility-aware row space, `CurrentResourceOwner`, `ReadStream`.
 - **CUDA**: `Chunking::Aligned` eliminating nested `ChunkedArray`s.
 
 ---
@@ -96,7 +96,7 @@ Head-to-head DataFusion 56 SQL benchmark (`crates/scandal-datafusion` + `crates/
   - `Q4` (`5.06×` / `4.55×`, `703` dyn zones, NVMe `#1` `3.58 ms`), `Q7` (`4.01×`, `991 -> 8` GETs), `Q9` (`DynamicBloom` pushdown cutting PQ NVMe `46.5 -> 34.99 ms` beating `df-parquet`, S3 `4,103 -> 13` GETs), `Q10` (NVMe `#1` `10.40 ms` = `1.65×` vs VX-DF, `2.41×` vs DF-PQ), `Q14` (`12.13×` S3 `187 -> 2` GETs, `2.22×` PQ NVMe), `Q18` (NVMe `#1` `41.09 ms`, S3 `7.96×`/`6.25×`), `Q19` (`3,861 -> 10` GETs = `386×` fewer GETs).
   - **`10M`-Row ClickBench**: `CB-Q1` (`58.8×` S3 / `1.78×` NVMe), `CB-Q29` (`16.07×` S3 / `#1` NVMe `16.92 ms`), `DedicatedThread` `1.19×–1.23×` NVMe wins on CPU-saturated `CB-Q20`/`CB-Q23`.
 - **Unified 3-Pattern Storage Taxonomy (`Scan` / `Probe` [`Sorted` & `Random`] / `Merge`)**: Driver 4 (`Probe::Random` for unsorted streaming Iceberg `_row_id` & composite keys, zero read-ahead, `CoalesceConfig::point_probe()`), `S3FifoCache` with protected `CacheTier::Pinned(Footer|ZoneMap|Bloom|DictValues)` resisting scan pollution under Zipf(1.1) (`>= 90%` warm cache hit rate, `0` physical GETs), and `ProbeRouter` (Jump Consistent Hash + bounded-load spillover) as the cluster-affinity dual of `Scan::splitter`.
-- **Modularity & Crate-Split Readiness**: slim `--no-default-features` `Scan`-only `scandal` core (`48/48` tests), optional `semi-join`/`merge`/`probe` driver features, and zero `pub(crate)` backdoors across all 36 files (`25,250` LOC) of all 5 formats (`docs/CRATE_SPLIT_PLAN.md`).
+- **Modularity & Crate-Split Readiness**: slim `--no-default-features` `Scan`-only `scandal` core (`48/48` tests), optional `semi-join`/`merge`/`probe` driver features, and zero `pub(crate)` backdoors across all 36 files (`25,250` LOC) of all 5 formats; the split has since landed as `scandal-{vortex,parquet,iceberg,orc}`.
 
 ---
 
@@ -144,5 +144,5 @@ Head-to-head DataFusion 56 SQL benchmark (`crates/scandal-datafusion` + `crates/
 
 - **`SF=10` (`60M` rows, `86.6M` total) Tight-Budget & OS Peak RSS (`sf10_memory_bench.rs`)**: Direct `Q6-filter` Parquet **`1.10B rows/s`** (`15.0 GiB/s`, `135 MiB` RSS) and `Q1-full` Vortex `73.29 ms` (`10.7 GiB/s`) at exact `64.00 / 127.99 MiB` `SegmentBudget` (`0` deadlocks, `0 B` leaked); DataFusion `SF=10` (`60/60` parity) `scandal-vx(64M)` `#1` on `Q1` (`189.15 ms` @ `FairSpillPool` with **`+0.1 MiB` RSS delta** vs `+485.7 MiB` on `vortex-datafusion`), `Q3` (`30.36 ms`, `3,764` dyn zones), `Q5` (`52.7 ms`, `1.79×`/`5.10×`, `6,202` dyn zones), `Q18` (`922.3 ms`).
 - **Zero-Recompression `VortexPassthroughWriter` (`lsm_compaction_bench.rs`)**: `6/6` sweep on 4-way Vortex LSM compaction (`524K` rows, `FoR+BitPacked`/`ALP`/`FSST`), up to **`3.21×`** (`484.2 MiB/s`) on `KeepAll` and **`4.08×`** (`17.35 ms` vs `70.72 ms`, `746.3 MiB/s`) on `LastWriteWins` at `80%` disjoint (`10.39 MiB` spliced verbatim, `< 0.1%` size delta, L1→L2 multi-level zero-decode compaction verified, 100% bit-exact parity via upstream `vortex-file`).
-- **Standalone `crates/scandal-duckdb`**: Multi-threaded DuckDB `v1.5.2` `VTab` (`scandal_parquet`, `scandal_vortex`, projection + `filter := '...'` pushdown); real 7-col TPC-H `Q1` (`scandal-vx` **`19.34 ms`** beats `duckdb-pq` `20.69 ms`) and `Wide 2-col proj` (`scandal-vx` **`2.88 ms`** beats `duckdb-pq` `3.14 ms`).
+- **Standalone `crates/scandal-duckdb`**: Multi-threaded DuckDB `v1.5.2` `VTab` (`scandal_parquet`, `scandal_vortex`, projection + `filter := '...'` pushdown; since then DuckDB `v2.0`, a third `scandal_duckdb` function, `row_limit :=`, and one process-wide `ScanRuntime` and block cache); real 7-col TPC-H `Q1` (`scandal-vx` **`19.34 ms`** beats `duckdb-pq` `20.69 ms`) and `Wide 2-col proj` (`scandal-vx` **`2.88 ms`** beats `duckdb-pq` `3.14 ms`).
 - **Zero-Variant Core Combinators (`scandal::plan::combinators`)**: `ConstantLeaf` + `ConstantZoneSource` (`0`-I/O Hive pruning & `SatisfyExpr` filter elision), `RowIdLeaf`, `CastLeaf`, `RemapFieldTable` (`O(K)` batched).

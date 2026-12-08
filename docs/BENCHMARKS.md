@@ -257,7 +257,7 @@ Seven concurrent TPC-H SF=1 queries (`Q1, Q3, Q5, Q6, Q12, Q14, Q18`) sharing on
 All workspace benchmarks compile and run directly from the repository root:
 
 ```bash
-# DataFusion 56 TPC-H (SF=1 & SF=10, 1M Parquet RGs, DF default pushdown_filters=false) & ClickBench on NVMe and simulated S3
+# DataFusion 56 TPC-H SF=1 on simulated S3 (headline: 1M Parquet RGs, DF default pushdown_filters=false)
 cargo bench -p scandal-bench --bench datafusion_tpch_clickbench -- --store s3 --only tpch --iters 3 --parquet-rg-rows 1000000 --df-pushdown-filters false
 
 # DataFusion 56 3-way 43-query ClickBench suite (100M rows, NVMe)

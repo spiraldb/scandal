@@ -234,7 +234,7 @@
   // Each clause: where it ends up. side "above" = stays in the query engine, "below" = pushed down.
   var QUERIES = [
     { title: "TPC-H Q6", sub: "aggregate over an expression",
-      above: [{ sql: "SUM(l_extendedprice * l_discount)", to: "stays in DataFusion", detail: "DataFusion sums the rows the scan returns. The opt-in aggregate rule takes only plain columns, Q6 sums a product, and the headline runs install no rules." }],
+      above: [{ sql: "SUM(l_extendedprice * l_discount)", to: "stays in DataFusion", detail: "DataFusion sums the rows the scan returns. The aggregate rule that could fold it into the scan is opt-in, and the headline runs install no optimizer rules." }],
       below: [
         { sql: "FROM lineitem", to: "Scan driver, unordered", detail: "The table provider opens the file into a plan and starts a Scan with no ordering contract." },
         { sql: "l_extendedprice, l_discount", to: "projection mask, Emit::Project", detail: "Named columns become a projection mask. With the three filter columns, the scan touches 4 of 15." },

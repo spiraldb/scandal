@@ -73,7 +73,7 @@
     }
     function draw() {
       var el = Fig.svg(ctx.stage), W = el.w, H = el.h;
-      var per = gran === "zone" ? txt(C, "q6.zone_rows", "8,192") : txt(C, "q6.rg_rows", "122,880");
+      var per = gran === "zone" ? txt(C, "q6.zone_rows", "8,192") : txt(C, "q6.rg_rows", "1,000,000");
       fit(el("text", { x: 0, y: 12, text: "One square is one " + unit().toLowerCase() + " of " + per + " rows, in file order from the top left." }), W);
       Fig.zoneStrip(el.svg, {
         zones: zones, state: function (i) { return CLS[verdict(i)]; }, x: 0, y: 22, w: W, h: H - 24, onHover: show,
@@ -131,7 +131,7 @@
         note: "Five static conjuncts, no join and no pushed aggregate. The two date conjuncts do the pruning when the file is opened; the per-column wave runs inside the lease, and its proved-in rows were not counted.",
         r: {
           file: ["run", "tested; the file is kept"],
-          zone: ["fire", txt(C, "q6.zones.skipped", "593") + " of " + txt(C, "q6.zones.total", "733") + " Vortex zones; " + txt(C, "q6.rg.kept", "11") + " of " + txt(C, "q6.rg.total", "49") + " Parquet row groups kept (derived)"],
+          zone: ["fire", txt(C, "q6.zones.skipped", "593") + " of " + txt(C, "q6.zones.total", "733") + " Vortex zones; " + txt(C, "q6.rg.kept", "2") + " of " + txt(C, "q6.rg.total", "7") + " Parquet row groups kept (derived)"],
           ev: ["off", "not reached: the plan's root is a struct"],
           fold: ["off", "a sum of a product has no summary"],
           wave: ["run", "runs on the Vortex file; outcome not counted"],
@@ -139,8 +139,8 @@
           regen: ["off", "no runtime filter"]
         } },
       q5: { title: "TPC-H Q5",
-        head: "runtime-filter counter: " + txt(C, "q5.s3.vx_zones", "620") + " on Vortex",
-        note: "Hash joins publish their build-side keys while the probe-side scans run. Measured on simulated S3, the runtime-filter counter read " + txt(C, "q5.s3.vx_zones", "620") + " on the Vortex files and " + txt(C, "q5.s3.pq_rgs", "86") + " on the Parquet files. It sums zones workers drop with the opener's estimates in rows per zone and whole files, so neither is an exact zone count.",
+        head: "runtime filters, re-tested mid-scan",
+        note: "Hash joins publish their build-side keys while the probe-side scans run, and workers re-test queued zones against each new generation. The benchmark tables report the runtime-filter counter per query only for Q21 (" + txt(C, "q21.s3.vx_zones", "1,131") + " on the Vortex files); it sums zones workers drop with the opener's estimates, so it is not an exact zone count. On simulated S3, ScanDAL's faster file ran Q5 " + txt(C, "q5.s3.speedup_best", "5.72\u00d7") + " faster than DataFusion Parquet.",
         r: {
           file: ["run", "runs where a table has a static filter"],
           zone: ["run", "static filters, and runtime filters already published when a file opens"],

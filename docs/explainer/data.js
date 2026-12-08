@@ -25,9 +25,10 @@
   var MACHINE = "Apple M5 Max";
   var S3 = "simulated S3 (50 ms first byte, 100 MiB/s)";
   var S3H = "simulated S3 over an HTTP range server (50 ms first byte, 100 MiB/s)";
+  var S3A = S3 + ", 1,000,000-row Parquet row groups, DataFusion pushdown_filters = false (its default)";
+  var S3B = S3 + ", 122,880-row Parquet row groups, DataFusion pushdown_filters = false";
   var NVME = "local NVMe";
   var MEM = "in memory";
-  var CODE = "code at develop b73d573";
 
   // c("21,380", "GETs", {...}) -> entry. The string keeps the decimals the source printed.
   function c(raw, unit, o) {
@@ -60,31 +61,37 @@
   var CB10M = "ClickBench, 10M rows, DataFusion 56";
   var DDB5 = "6M-row lineitem, 5 queries, DuckDB v2.0.0, 16 threads";
   var BASEGET = "A baseline GET is one 1 MiB-gap-merged span inside one object_store get_ranges call; a ScanDAL GET is one scheduler read.";
+  var DYNCOUNT = "Dynamic join-filter pruning, summed over the sweep. The counter mixes estimates, so compare within a format, not across: when a file is opened, a Vortex file counts the rows a runtime filter removes per 8,192, a Parquet file counts each dropped row group as its page count and page-pruned rows per 65,536; workers add the zones they drop mid-scan (scandal-datafusion exec/stream.rs:129, :242, :367).";
 
   var canon = {
     // ---- TPC-H SF=1 on simulated S3, all 22 queries (BENCHMARKS.md section 1) ----
-    "tpch.sf1.s3.df_parquet.total_s": c("37.27", "s", { scale: SF1, storage: S3, baseline: "df-parquet", src: BENCH + " :: `37.27 s`", note: "DataFusion's built-in Parquet scan, sum of 22 medians." }),
-    "tpch.sf1.s3.df_parquet.gets": c("2,005", "GETs", { scale: SF1, storage: S3, baseline: "df-parquet", src: BENCH + " :: `2,005` GETs", note: BASEGET + " The earlier per-range count was 21,380; the two are not comparable." }),
-    "tpch.sf1.s3.df_parquet.mib": c("2,174", "MiB", { scale: SF1, storage: S3, baseline: "df-parquet", src: BENCH + " :: `2,174 MiB`", note: "Gap bytes inside merged spans are counted." }),
-    "tpch.sf1.s3.scandal_pq.total_s": c("11.15", "s", { scale: SF1, storage: S3, src: BENCH + " :: `11.15 s` (**3.34×**)", note: "ScanDAL reading the same Parquet files." }),
-    "tpch.sf1.s3.scandal_pq.gets": c("234", "GETs", { scale: SF1, storage: S3, src: BENCH + " :: `234` GETs (**8.6×** fewer)", note: "The wave log prints 234–241 across runs." }),
-    "tpch.sf1.s3.scandal_pq.mib": c("1,115", "MiB", { scale: SF1, storage: S3, src: NOTES + " :: `1,115 MiB`" }),
-    "tpch.sf1.s3.scandal_vx.total_s": c("6.73", "s", { scale: SF1, storage: S3, src: BENCH + " :: `6.73 s` (**5.54×**, 22/22 wins)", note: "ScanDAL reading Vortex files." }),
-    "tpch.sf1.s3.scandal_vx.gets": c("211", "GETs", { scale: SF1, storage: S3, src: BENCH + " :: `211` GETs (**9.5×** fewer)" }),
-    "tpch.sf1.s3.scandal_vx.mib": c("445", "MiB", { scale: SF1, storage: S3, src: BENCH + " :: `445 MiB` (**4.9×** less)", note: "The wave log prints 444.7 MiB." }),
-    "tpch.sf1.s3.vortex_df.total_s": c("23.96", "s", { scale: SF1, storage: S3, baseline: "vortex-datafusion", src: NOTES + " :: `23.96 s`", note: "vortex-datafusion on Vortex files, the vendored upstream crate at Vortex f76cabae. Only the wave log records it; BENCHMARKS.md has no vortex-datafusion column." }),
-    "tpch.sf1.s3.vortex_df.gets": c("511", "GETs", { scale: SF1, storage: S3, baseline: "vortex-datafusion", src: NOTES + " :: `511` GETs" }),
-    "tpch.sf1.s3.vortex_df.mib": c("2,260", "MiB", { scale: SF1, storage: S3, baseline: "vortex-datafusion", src: NOTES + " :: `2,260 MiB`" }),
-    "tpch.sf1.s3.ratio.total_vx_vs_df_parquet": c("5.54", "x", { scale: SF1, storage: S3, baseline: "df-parquet", src: BENCH + " :: **5.54×**, 22/22 wins" }),
-    "tpch.sf1.s3.ratio.total_pq_vs_df_parquet": c("3.34", "x", { scale: SF1, storage: S3, baseline: "df-parquet", src: BENCH + " :: `11.15 s` (**3.34×**)" }),
-    "tpch.sf1.s3.ratio.total_vx_vs_vortex_df": c("3.56", "x", { scale: SF1, storage: S3, baseline: "vortex-datafusion", src: NOTES + " :: `3.56×` vs `vortex-datafusion`" }),
-    "tpch.sf1.s3.ratio.gets_vx_vs_df_parquet": c("9.5", "x", { scale: SF1, storage: S3, baseline: "df-parquet", src: BENCH + " :: `211` GETs (**9.5×** fewer)", note: "2,005 / 211 = 9.50. Coalesced counts on both sides." }),
-    "tpch.sf1.s3.ratio.gets_pq_vs_df_parquet": c("8.6", "x", { scale: SF1, storage: S3, baseline: "df-parquet", src: BENCH + " :: `234` GETs (**8.6×** fewer)", note: "2,005 / 234 = 8.57." }),
-    "tpch.sf1.s3.ratio.mib_vx_vs_df_parquet": c("4.9", "x", { scale: SF1, storage: S3, baseline: "df-parquet", src: BENCH + " :: `445 MiB` (**4.9×** less)" }),
-    "tpch.sf1.s3.ratio.mib_vx_vs_vortex_df": c("5.08", "x", { scale: SF1, storage: S3, baseline: "vortex-datafusion", src: NOTES + " :: **`5.08×` fewer MiB**" }),
-    "tpch.sf1.s3.wins.vx": c("22", "", { scale: SF1, storage: S3, baseline: "df-parquet", text: "22/22", src: BENCH + " :: **22/22 wins**", note: "ScanDAL on the Vortex file beats DataFusion Parquet on every query. The Parquet file is also faster on all 22 (every PQ time in the S3 table is below its baseline)." }),
-    "tpch.sf1.s3.dyn_pruned.vx_zones": c("4,194", "zones", { scale: SF1, storage: S3, src: BENCH + " :: **4,194** Vortex zones", note: "Dynamic join-filter pruning, summed over the sweep." }),
-    "tpch.sf1.s3.dyn_pruned.pq_rgs": c("664", "row groups", { scale: SF1, storage: S3, src: BENCH + " :: **664** Parquet row groups" }),
+    // Headline: 1,000,000-row Parquet row groups, DataFusion at its default pushdown_filters = false (S3A).
+    "tpch.sf1.s3.df_parquet.total_s": c("21.71", "s", { scale: SF1, storage: S3A, baseline: "df-parquet", src: BENCH + " :: `21.71 s` · `432` GETs · `2,018 MiB`", note: "DataFusion's built-in Parquet scan at its defaults, sum of 22 medians." }),
+    "tpch.sf1.s3.df_parquet.gets": c("432", "GETs", { scale: SF1, storage: S3A, baseline: "df-parquet", src: BENCH + " :: `21.71 s` · `432` GETs · `2,018 MiB`", note: BASEGET }),
+    "tpch.sf1.s3.df_parquet.mib": c("2,018", "MiB", { scale: SF1, storage: S3A, baseline: "df-parquet", src: BENCH + " :: `21.71 s` · `432` GETs · `2,018 MiB`", note: "Gap bytes inside merged spans are counted." }),
+    "tpch.sf1.s3.scandal_pq.total_s": c("5.31", "s", { scale: SF1, storage: S3A, src: BENCH + " :: `5.31 s` (**4.09×**)", note: "ScanDAL reading the same Parquet files." }),
+    "tpch.sf1.s3.scandal_pq.gets": c("353", "GETs", { scale: SF1, storage: S3A, src: BENCH + " :: `353` GETs · `343 MiB` (**5.9×** less)" }),
+    "tpch.sf1.s3.scandal_pq.mib": c("343", "MiB", { scale: SF1, storage: S3A, src: BENCH + " :: `353` GETs · `343 MiB` (**5.9×** less)" }),
+    "tpch.sf1.s3.scandal_vx.total_s": c("4.69", "s", { scale: SF1, storage: S3A, src: BENCH + " :: **`4.69 s`** (**4.63×**, 22/22 wins)", note: "ScanDAL reading Vortex files. The Vortex file does not depend on the Parquet row-group size." }),
+    "tpch.sf1.s3.scandal_vx.gets": c("243", "GETs", { scale: SF1, storage: S3A, src: BENCH + " :: `243` GETs (**1.8×** fewer)" }),
+    "tpch.sf1.s3.scandal_vx.mib": c("356", "MiB", { scale: SF1, storage: S3A, src: BENCH + " :: `356 MiB` (**5.7×** less)" }),
+    "tpch.sf1.s3.ratio.total_vx_vs_df_parquet": c("4.63", "x", { scale: SF1, storage: S3A, baseline: "df-parquet", src: BENCH + " :: **`4.69 s`** (**4.63×**, 22/22 wins)" }),
+    "tpch.sf1.s3.ratio.total_pq_vs_df_parquet": c("4.09", "x", { scale: SF1, storage: S3A, baseline: "df-parquet", src: BENCH + " :: `5.31 s` (**4.09×**)" }),
+    "tpch.sf1.s3.ratio.gets_vx_vs_df_parquet": c("1.8", "x", { scale: SF1, storage: S3A, baseline: "df-parquet", src: BENCH + " :: `243` GETs (**1.8×** fewer)", note: "432 / 243 = 1.78. Coalesced counts on both sides." }),
+    "tpch.sf1.s3.ratio.mib_vx_vs_df_parquet": c("5.7", "x", { scale: SF1, storage: S3A, baseline: "df-parquet", src: BENCH + " :: `356 MiB` (**5.7×** less)", note: "2,018 / 356 = 5.67." }),
+    "tpch.sf1.s3.ratio.mib_pq_vs_df_parquet": c("5.9", "x", { scale: SF1, storage: S3A, baseline: "df-parquet", src: BENCH + " :: `353` GETs · `343 MiB` (**5.9×** less)", note: "2,018 / 343 = 5.88." }),
+    "tpch.sf1.s3.dyn_pruned.vx_zones": c("4,185", "zones", { scale: SF1, storage: S3A, src: BENCH + " :: **4,185** Vortex zones", note: DYNCOUNT }),
+    "tpch.sf1.s3.dyn_pruned.pq_page_zones": c("3,408", "page-index zones", { scale: SF1, storage: S3A, src: BENCH + " :: **3,408** Parquet page-index zones", note: DYNCOUNT }),
+    "q21.s3.vx_zones": c("1,131", "zones", { scale: SF1, storage: S3A, src: BENCH + " :: Q21 dynamically pruned 1,131 Vortex zones and 1,102 Parquet zones", note: DYNCOUNT }),
+    "q21.s3.pq_zones": c("1,102", "page-index zones", { scale: SF1, storage: S3A, src: BENCH + " :: Q21 dynamically pruned 1,131 Vortex zones and 1,102 Parquet zones", note: DYNCOUNT }),
+    "q21.s3.speedup_best": c("5.88", "x", { scale: SF1, storage: S3A, baseline: "df-parquet", src: BENCH + " :: **5.88×**", note: "The Vortex file: 2,459.1 / 418.1 = 5.88." }),
+    // Baseline sensitivity: the same sweep at the generator's default 122,880-row row groups (BENCHMARKS.md row marked *),
+    // and DataFusion alone with pushdown_filters = true on those row groups (the audit footnote; the earlier headline).
+    "tpch.sf1.s3rg122k.df_parquet.total_s": c("26.13", "s", { scale: SF1, storage: S3B, baseline: "df-parquet", src: BENCH + " :: `26.13 s` · `872` GETs · `2,370 MiB`" }),
+    "tpch.sf1.s3rg122k.ratio.total_pq": c("3.09", "x", { scale: SF1, storage: S3B, baseline: "df-parquet", src: BENCH + " :: `8.47 s` (**3.09×**) · `926` GETs" }),
+    "tpch.sf1.s3rg122k.ratio.total_vx": c("3.37", "x", { scale: SF1, storage: S3B, baseline: "df-parquet", src: BENCH + " :: `7.75 s` (**3.37×**) · `243` GETs", note: "The Vortex file is the same in both sweeps (243 GETs and 356 MiB in each), yet takes 7.75 s here against 4.69 s in the headline sweep. No build id is recorded, so this row is not a controlled comparison with the headline." }),
+    "tpch.sf1.s3rg122k.scandal_vx.total_s": c("7.75", "s", { scale: SF1, storage: S3B, src: BENCH + " :: `7.75 s` (**3.37×**) · `243` GETs" }),
+    "tpch.sf1.s3.audit_pushdown.df_parquet.total_s": c("36.94", "s", { scale: SF1, storage: "simulated S3, 122,880-row Parquet row groups, DataFusion pushdown_filters = true", baseline: "df-parquet", src: BENCH + " :: `36.94 s`, `2,005` GETs, `2,174 MiB`", note: "The configuration the earlier version of this explainer compared against (37.27 s then)." }),
 
     // ---- TPC-H SF=1 on NVMe, all 22 queries ----
     "tpch.sf1.nvme.df_parquet.total_ms": c("382.80", "ms", { scale: SF1, storage: NVME, baseline: "df-parquet", src: BENCH + " :: **`382.80 ms`**", note: "The previous baseline run read 545.86 ms with an identical DataFusion config; the cause is undocumented, so do not compare ratios across runs." }),
@@ -126,52 +133,45 @@
     "tpch.sf10.s3.wins.vx": c("22", "", { scale: SF10, storage: S3, baseline: "df-parquet", text: "22/22", src: BENCH + " :: 22/22 wins) · `1,665` GETs" }),
 
     // ---- Q6, the worked example (BENCHMARKS.md S3 row and NVMe row) ----
-    "q6.s3.df_parquet.ms": c("1,322.5", "ms", { scale: SF1, storage: S3, baseline: "df-parquet", src: BENCH + " :: `1,322.5 ms` (`45` GETs)", note: "Measured. The previous registry derived 1,314 ms from 111.68 x 11.77." }),
-    "q6.s3.df_parquet.gets": c("45", "GETs", { scale: SF1, storage: S3, baseline: "df-parquet", src: BENCH + " :: `1,322.5 ms` (`45` GETs)", note: BASEGET + " Under the old per-range count the same query read 405; the two are different units." }),
-    "q6.s3.scandal_pq.ms": c("110.2", "ms", { scale: SF1, storage: S3, src: BENCH + " :: `110.2 ms` (`1` GET)", note: "The Parquet file through ScanDAL. This is the thread's endpoint." }),
-    "q6.s3.scandal_pq.gets": c("1", "GET", { scale: SF1, storage: S3, src: BENCH + " :: `110.2 ms` (`1` GET)", note: "As measured. Today's coalescing rule run on the file's offsets predicts 11 reads, not 1; the benchmark table records no build id, so chapter 6 treats the single GET as open (io.html#q6)." }),
-    "q6.s3.scandal_vx.ms": c("281.3", "ms", { scale: SF1, storage: S3, src: BENCH + " :: `281.3 ms` (`6` GETs)", note: "The Vortex file through ScanDAL is the slower of the two on S3: 2.55x the Parquet file's time and 6 GETs against 1. The DuckDB S3 table gives a cause for its own Vortex Q6 (sequential late-materialization round trips across gaps over 1 MiB); for DataFusion that is a candidate, not a verified cause." }),
-    "q6.s3.scandal_vx.gets": c("6", "GETs", { scale: SF1, storage: S3, src: BENCH + " :: `281.3 ms` (`6` GETs)" }),
-    "q6.s3.speedup_pq": c("12.00", "x", { scale: SF1, storage: S3, baseline: "df-parquet", src: BENCH + " :: **12.00×**", note: "The table's best-speedup column; it is the Parquet file (1,322.5 / 110.2 = 12.00)." }),
-    "q6.s3.speedup_vx": c("4.70", "x", { scale: SF1, storage: S3, baseline: "df-parquet", tag: "D", src: BENCH + " :: `281.3 ms` (`6` GETs)", note: "1,322.5 / 281.3 = 4.70." }),
-    "q6.pq.useful_mib": c("6.25", "MiB", { scale: SF1, tag: "D", src: GEN + " :: .set_max_row_group_row_count(Some(rg_rows))", note: "Sum of the 44 wanted column-chunk lengths: 6.25 MiB. Measured from the footer offsets of the 11 row groups Q6 keeps in the SF=1 lineitem.parquet the generator writes (4 columns x 11 row groups = 44 chunks)." }),
-    "q6.pq.rule_reads": c("11", "reads", { scale: SF1, tag: "D", src: GEN + " :: .set_max_row_group_row_count(Some(rg_rows))", note: "Today's coalescing rule (256 KiB distance, 64 KiB unconditional, 2x amplification guard) run on the offsets: one read per row group. Measured from the footer offsets of the 11 row groups Q6 keeps in the SF=1 lineitem.parquet the generator writes (4 columns x 11 row groups = 44 chunks)." }),
-    "q6.pq.rule_mib": c("6.47", "MiB", { scale: SF1, tag: "D", src: GEN + " :: .set_max_row_group_row_count(Some(rg_rows))", note: "Bytes read by those 11 reads, including the small gaps inside each row group. Measured from the footer offsets of the 11 row groups Q6 keeps in the SF=1 lineitem.parquet the generator writes (4 columns x 11 row groups = 44 chunks)." }),
-    "q6.pq.unguarded_mib": c("15.42", "MiB", { scale: SF1, tag: "D", src: GEN + " :: .set_max_row_group_row_count(Some(rg_rows))", note: "Span from the first wanted byte to the last: what a plain 1 MiB-distance merge with no guard reads as one request. Measured from the footer offsets of the 11 row groups Q6 keeps in the SF=1 lineitem.parquet the generator writes (4 columns x 11 row groups = 44 chunks)." }),
-    "q6.pq.rg_span_kib": c("602", "KiB", { scale: SF1, tag: "D", src: GEN + " :: .set_max_row_group_row_count(Some(rg_rows))", note: "Span of the four Q6 columns inside one row group; 602 to 603 KiB in all 11. Measured from the footer offsets of the 11 row groups Q6 keeps in the SF=1 lineitem.parquet the generator writes (4 columns x 11 row groups = 44 chunks)." }),
-    "q6.pq.rg_gap_kib": c("916", "KiB", { scale: SF1, tag: "D", src: GEN + " :: .set_max_row_group_row_count(Some(rg_rows))", note: "Median gap between consecutive kept row groups; the ten gaps range from 911 to 920 KiB. Measured from the footer offsets of the 11 row groups Q6 keeps in the SF=1 lineitem.parquet the generator writes (4 columns x 11 row groups = 44 chunks)." }),
+    "q6.s3.df_parquet.ms": c("707.6", "ms", { scale: SF1, storage: S3A, baseline: "df-parquet", src: BENCH + " :: `707.6 ms` (`4` GETs)" }),
+    "q6.s3.df_parquet.gets": c("4", "GETs", { scale: SF1, storage: S3A, baseline: "df-parquet", src: BENCH + " :: `707.6 ms` (`4` GETs)", note: BASEGET }),
+    "q6.s3.scandal_pq.ms": c("67.5", "ms", { scale: SF1, storage: S3A, src: BENCH + " :: `67.5 ms` (`8` GETs)", note: "The Parquet file through ScanDAL." }),
+    "q6.s3.scandal_pq.gets": c("8", "GETs", { scale: SF1, storage: S3A, src: BENCH + " :: `67.5 ms` (`8` GETs)", note: "As measured: four columns times the two row groups Q6 keeps. Today's coalescing rule run on the file's column-chunk offsets predicts 2 reads, one per row group; which ranges the eight GETs covered was not recorded, so chapter 6 treats the count as unexplained (io.html#q6)." }),
+    "q6.s3.scandal_vx.ms": c("54.3", "ms", { scale: SF1, storage: S3A, src: BENCH + " :: `54.3 ms` (`6` GETs)", note: "The Vortex file through ScanDAL, the fastest of the three on S3. BENCHMARKS.md attributes it to LateMatCostGate collapsing the scan into a single S3 round trip; this explainer has not checked that per GET." }),
+    "q6.s3.scandal_vx.gets": c("6", "GETs", { scale: SF1, storage: S3A, src: BENCH + " :: `54.3 ms` (`6` GETs)" }),
+    "q6.s3.speedup_pq": c("10.48", "x", { scale: SF1, storage: S3A, baseline: "df-parquet", tag: "D", src: BENCH + " :: `67.5 ms` (`8` GETs)", note: "707.6 / 67.5 = 10.48." }),
+    "q6.s3.speedup_vx": c("13.03", "x", { scale: SF1, storage: S3A, baseline: "df-parquet", src: BENCH + " :: **13.03×**", note: "The table's best-speedup column; it is the Vortex file (707.6 / 54.3 = 13.03)." }),
+    "q6.s3.vx_vs_pq_ratio": c("1.24", "x", { scale: SF1, storage: S3A, baseline: "scandal-df-pq", tag: "D", src: BENCH + " :: `54.3 ms` (`6` GETs)", note: "67.5 / 54.3 = 1.24: on S3 the Vortex file reads Q6 about a quarter faster than the Parquet file." }),
+    // Column-chunk offsets of the two row groups Q6 keeps in the headline Parquet file, read from its footer with DuckDB's
+    // parquet_metadata (target/bench-data/tpch_sf1_rg1m/parquet/lineitem.parquet, written by the c245b63 sweep). The rule is
+    // today's DataFusion object-storage preset: 256 KiB distance, 64 KiB unconditional gap, 2x amplification guard, 16 MiB cap.
+    "q6.pq.useful_mib": c("9.05", "MiB", { scale: SF1, tag: "D", src: GEN + " :: .set_max_row_group_row_count(Some(rg_rows))", note: "Sum of the 8 wanted column chunks (4 columns x 2 row groups): 9,491,110 bytes. From the footer offsets of the 1,000,000-row-group lineitem.parquet." }),
+    "q6.pq.rule_reads": c("2", "reads", { scale: SF1, tag: "D", src: GEN + " :: .set_max_row_group_row_count(Some(rg_rows))", note: "Today's coalescing rule run on the column-chunk offsets with all four columns announced: one read per row group. With nothing announced the same rule makes 8, one per column per round per row group. Which of these the measured 8 GETs were is not known." }),
+    "q6.pq.rule_mib": c("9.39", "MiB", { scale: SF1, tag: "D", src: GEN + " :: .set_max_row_group_row_count(Some(rg_rows))", note: "Bytes read by those 2 reads, including the 166 and 183 KiB gaps inside each row group: 9,848,494 bytes." }),
+    "q6.pq.rg_span_kib": c("4,798–4,819", "KiB", { scale: SF1, tag: "D", src: GEN + " :: .set_max_row_group_row_count(Some(rg_rows))", note: "Span of the four Q6 columns inside each kept row group (l_quantity through l_shipdate), from the footer offsets." }),
+    "q6.pq.inner_gap_kib": c("166–183", "KiB", { scale: SF1, tag: "D", src: GEN + " :: .set_max_row_group_row_count(Some(rg_rows))", note: "The one gap inside each kept row group, between l_discount and l_shipdate: the l_tax, l_returnflag and l_linestatus chunks. The other three columns are adjacent." }),
+    "q6.pq.rg_gap_kib": c("6,694", "KiB", { scale: SF1, tag: "D", src: GEN + " :: .set_max_row_group_row_count(Some(rg_rows))", note: "Gap between the two kept row groups, from the end of the first one's l_shipdate to the start of the second one's l_quantity." }),
+    // The same measurement on the generator's default file (122,880-row row groups, tpch_sf1_v3), where Q6 keeps 11 row groups.
+    // Figure 6.1 offers this file because its small gaps show the amplification guard at work.
+    "q6.pq122k.rg_span_kib": c("602", "KiB", { scale: SF1 + ", 122,880-row row groups", tag: "D", src: GEN + " :: .set_max_row_group_row_count(Some(rg_rows))", note: "Span of the four Q6 columns inside one row group; 602 to 603 KiB in all 11 kept row groups. From the footer offsets of the 122,880-row-group lineitem.parquet." }),
+    "q6.pq122k.rg_gap_kib": c("916", "KiB", { scale: SF1 + ", 122,880-row row groups", tag: "D", src: GEN + " :: .set_max_row_group_row_count(Some(rg_rows))", note: "Median gap between consecutive kept row groups; the ten gaps range from 911 to 920 KiB." }),
     "duckdb.s3.q6.scandal_pq_gets": c("11", "GETs", { scale: "TPC-H Q6 (1.9% selective filter), 6M-row lineitem, DuckDB v2.0.0", storage: S3H, src: BENCH + " :: **`75.4 ms`** (`11` GETs)" }),
     "duckdb.s3.q6.scandal_vx_gets": c("6", "GETs", { scale: "TPC-H Q6 (1.9% selective filter), 6M-row lineitem, DuckDB v2.0.0", storage: S3H, src: BENCH + " :: `244.6 ms` (**`6` GETs**)" }),
-    "q6.s3.pq_vs_vx_ratio": c("2.55", "x", { scale: SF1, storage: S3, baseline: "scandal-df-vx", tag: "D", src: BENCH + " :: `110.2 ms` (`1` GET)", note: "281.3 / 110.2 = 2.55: on S3 the Parquet file reads Q6 about 2.5 times faster than the Vortex file." }),
-    "q6.s3.gets_ratio_pq": c("45", "x", { scale: SF1, storage: S3, baseline: "df-parquet", tag: "D", src: BENCH + " :: `110.2 ms` (`1` GET)", note: "45 GETs / 1 GET." }),
     "q6.nvme.df_parquet.ms": c("7.39", "ms", { scale: SF1, storage: NVME, baseline: "df-parquet", src: BENCH + " :: | **Q6** | `7.39 ms` | `4.88 ms` |" }),
     "q6.nvme.scandal_pq.ms": c("4.88", "ms", { scale: SF1, storage: NVME, src: BENCH + " :: | **Q6** | `7.39 ms` | `4.88 ms` |" }),
     "q6.nvme.scandal_vx.ms": c("1.67", "ms", { scale: SF1, storage: NVME, src: BENCH + " :: `1.67 ms` | **4.43×**", note: "On NVMe the Vortex file is the fastest of the three." }),
     "q6.nvme.speedup_pq": c("1.51", "x", { scale: SF1, storage: NVME, baseline: "df-parquet", src: BENCH + " :: **1.51×**" }),
     "q6.nvme.speedup_vx": c("4.43", "x", { scale: SF1, storage: NVME, baseline: "df-parquet", src: BENCH + " :: `1.67 ms` | **4.43×**" }),
-    "q6.nvme.vx_vs_pq_ratio": c("2.92", "x", { scale: SF1, storage: NVME, baseline: "scandal-df-pq", tag: "D", src: BENCH + " :: | **Q6** | `7.39 ms` | `4.88 ms` |", note: "4.88 / 1.67 = 2.92: the order flips against S3." }),
+    "q6.nvme.vx_vs_pq_ratio": c("2.92", "x", { scale: SF1, storage: NVME, baseline: "scandal-df-pq", tag: "D", src: BENCH + " :: | **Q6** | `7.39 ms` | `4.88 ms` |", note: "4.88 / 1.67 = 2.92: the Vortex file is the faster one on NVMe too, by more than on S3." }),
 
     // ---- Other queries (BENCHMARKS.md S3 table; Best Speedup is the faster ScanDAL file against DataFusion Parquet) ----
-    "q4.s3.df_parquet.gets": c("10", "GETs", { scale: SF1, storage: S3, baseline: "df-parquet", src: BENCH + " :: `1,076.6 ms` (`10` GETs)", note: "Q4 reverses the request gap: DataFusion issues 10 GETs, ScanDAL on the Parquet file 50, on the Vortex file 5." }),
-    "q4.s3.scandal_pq.gets": c("50", "GETs", { scale: SF1, storage: S3, src: BENCH + " :: `296.8 ms` (`50` GETs)" }),
-    "q4.s3.scandal_vx.gets": c("5", "GETs", { scale: SF1, storage: S3, src: BENCH + " :: `223.2 ms` (`5` GETs)" }),
-    "q5.s3.vx_zones": c("620", "zones", { scale: SF1, storage: S3, src: BENCH + " :: Q5 dynamically pruned 620 Vortex zones and 86 Parquet row groups", note: "The benchmark labels these zones and row groups, but the counter mixes units: Vortex counts surviving-row reductions in 8,192-row zones, Parquet counts page-pruned rows per 65,536 plus whole files as one (scandal-datafusion exec/stream.rs:366, :243; exec/mod.rs:925). Compare within an engine, not across." }),
-    "q5.s3.pq_rgs": c("86", "row groups", { scale: SF1, storage: S3, src: BENCH + " :: 620 Vortex zones and 86 Parquet row groups", note: "The benchmark labels these zones and row groups, but the counter mixes units: Vortex counts surviving-row reductions in 8,192-row zones, Parquet counts page-pruned rows per 65,536 plus whole files as one (scandal-datafusion exec/stream.rs:366, :243; exec/mod.rs:925). Compare within an engine, not across." }),
-    "q5.s3.speedup_best": c("6.16", "x", { scale: SF1, storage: S3, baseline: "df-parquet", src: BENCH + " :: **6.16×**" }),
-    "q7.s3.df_parquet.gets": c("116", "GETs", { scale: SF1, storage: S3, baseline: "df-parquet", src: BENCH + " :: `1,864.0 ms` (`116` GETs)" }),
-    "q7.s3.scandal_pq.gets": c("8", "GETs", { scale: SF1, storage: S3, src: BENCH + " :: `351.0 ms` (`8` GETs)" }),
-    "q7.s3.scandal_vx.gets": c("14", "GETs", { scale: SF1, storage: S3, src: BENCH + " :: `223.9 ms` (`14` GETs)" }),
-    "q9.s3.df_parquet.gets": c("234", "GETs", { scale: SF1, storage: S3, baseline: "df-parquet", src: BENCH + " :: `2,434.1 ms` (`234` GETs)" }),
-    "q9.s3.scandal_pq.gets": c("13", "GETs", { scale: SF1, storage: S3, src: BENCH + " :: `798.2 ms` (`13` GETs)" }),
-    "q9.s3.scandal_vx.gets": c("12", "GETs", { scale: SF1, storage: S3, src: BENCH + " :: `518.9 ms` (`12` GETs)" }),
-    "q9.s3.speedup_best": c("4.69", "x", { scale: SF1, storage: S3, baseline: "df-parquet", src: BENCH + " :: **4.69×**" }),
-    "q9.s3.gets_ratio_vx": c("19.5", "x", { scale: SF1, storage: S3, baseline: "df-parquet", tag: "D", src: BENCH + " :: `2,434.1 ms` (`234` GETs)", note: "234 / 12 = 19.5 (Vortex file). The earlier 342x compared per-range counts." }),
-    "q14.s3.df_parquet.gets": c("16", "GETs", { scale: SF1, storage: S3, baseline: "df-parquet", src: BENCH + " :: `1,451.4 ms` (`16` GETs)" }),
-    "q14.s3.scandal_pq.gets": c("2", "GETs", { scale: SF1, storage: S3, src: BENCH + " :: `124.7 ms` (`2` GETs)" }),
-    "q14.s3.scandal_vx.gets": c("6", "GETs", { scale: SF1, storage: S3, src: BENCH + " :: `177.1 ms` (`6` GETs)" }),
-    "q19.s3.df_parquet.gets": c("259", "GETs", { scale: SF1, storage: S3, baseline: "df-parquet", src: BENCH + " :: `2,437.9 ms` (`259` GETs)" }),
-    "q19.s3.scandal_pq.gets": c("6", "GETs", { scale: SF1, storage: S3, src: BENCH + " :: `677.9 ms` (`6` GETs)" }),
-    "q19.s3.scandal_vx.gets": c("10", "GETs", { scale: SF1, storage: S3, src: BENCH + " :: `317.7 ms` (`10` GETs)" }),
+    "q4.s3.df_parquet.gets": c("6", "GETs", { scale: SF1, storage: S3A, baseline: "df-parquet", src: BENCH + " :: `798.6 ms` (`6` GETs)", note: "DataFusion issues the fewest GETs on Q4: 6, against 9 for ScanDAL on the Parquet file and 7 on the Vortex file." }),
+    "q4.s3.scandal_pq.gets": c("9", "GETs", { scale: SF1, storage: S3A, src: BENCH + " :: `110.0 ms` (`9` GETs)" }),
+    "q4.s3.speedup_pq": c("7.26", "x", { scale: SF1, storage: S3A, baseline: "df-parquet", tag: "D", src: BENCH + " :: `110.0 ms` (`9` GETs)", note: "798.6 / 110.0 = 7.26 (Parquet file)." }),
+    "q5.s3.speedup_best": c("5.72", "x", { scale: SF1, storage: S3A, baseline: "df-parquet", src: BENCH + " :: **5.72×**", note: "The Vortex file: 931.2 / 162.9 = 5.72. BENCHMARKS.md no longer prints a Q5 pruning count; Q21 is its example (q21.s3.*)." }),
+    "q19.s3.df_parquet.gets": c("25", "GETs", { scale: SF1, storage: S3A, baseline: "df-parquet", src: BENCH + " :: `1,062.6 ms` (`25` GETs)" }),
+    "q19.s3.scandal_pq.gets": c("19", "GETs", { scale: SF1, storage: S3A, src: BENCH + " :: `372.0 ms` (`19` GETs)" }),
+    "q19.s3.speedup_pq": c("2.86", "x", { scale: SF1, storage: S3A, baseline: "df-parquet", tag: "D", src: BENCH + " :: `372.0 ms` (`19` GETs)", note: "1,062.6 / 372.0 = 2.86 (Parquet file)." }),
     "q21.nvme.before_ms": c("50.6", "ms", { scale: SF1, storage: NVME, src: CAP + " :: from `50.6 ms` to `18.5 ms`", note: "Historical: before scan statistics reached DataFusion's JoinSelection. The wave log prints 50.6 -> 18.46 ms. Current NVMe Q21: DataFusion Parquet 25.83, ScanDAL Parquet 26.93, ScanDAL Vortex 16.61 ms (BENCHMARKS.md)." }),
     "q21.nvme.after_ms": c("18.46", "ms", { scale: SF1, storage: NVME, src: NOTES + " :: `50.6 -> 18.46 ms`", note: "Historical wave-log value." }),
     "q7.nvme.before_ms": c("29.4", "ms", { scale: SF1, storage: NVME, src: NOTES + " :: `Q7` `29.4 -> 10.90 ms`", note: "Historical statistics-fix run." }),
@@ -245,7 +245,7 @@
     "duckdb.s3.ratio.gets_vx_vs_read_parquet": c("8.3", "x", { scale: DDB5, storage: S3H, baseline: "duckdb-read-parquet", src: BENCH + " :: **8.3×** vs `read_parquet`" }),
     "duckdb.s3.q6.read_parquet_ms": c("121.8", "ms", { scale: "TPC-H Q6 (1.9% selective filter), 6M-row lineitem, DuckDB v2.0.0", storage: S3H, baseline: "duckdb-read-parquet", src: BENCH + " :: `121.8 ms` (`33` GETs)" }),
     "duckdb.s3.q6.scandal_pq_ms": c("75.4", "ms", { scale: "TPC-H Q6 (1.9% selective filter), 6M-row lineitem, DuckDB v2.0.0", storage: S3H, src: BENCH + " :: **`75.4 ms`** (`11` GETs)" }),
-    "duckdb.s3.q6.scandal_vx_ms": c("244.6", "ms", { scale: "TPC-H Q6 (1.9% selective filter), 6M-row lineitem, DuckDB v2.0.0", storage: S3H, src: BENCH + " :: `244.6 ms` (**`6` GETs**)", note: "Same pattern as DataFusion Q6: the Vortex file is slower than the Parquet file on S3. The cause has not been traced; see io.html#q6." }),
+    "duckdb.s3.q6.scandal_vx_ms": c("244.6", "ms", { scale: "TPC-H Q6 (1.9% selective filter), 6M-row lineitem, DuckDB v2.0.0", storage: S3H, src: BENCH + " :: `244.6 ms` (**`6` GETs**)", note: "On DuckDB's simulated store the Vortex file is still the slower of the two on Q6, unlike through DataFusion. BENCHMARKS.md attributes it to sequential late-materialization round trips across column gaps over 1 MiB; this explainer has not traced it." }),
     "duckdb.s3.q1.scandal_vx_ms": c("233.8", "ms", { scale: "TPC-H Q1, 7 columns, 6M-row lineitem, DuckDB v2.0.0", storage: S3H, src: BENCH + " :: **`233.8 ms`** (**`5` GETs**)" }),
     "duckdb.suite.tpch.duckdb_db_ms": c("193.3", "ms", { scale: "TPC-H SF=1, 22 queries, DuckDB v2.0.0 via vortex-duckdb at V3Opt", storage: NVME, baseline: "duckdb-db", src: BENCH + " :: **`193.3 ms`** (`7.25 ms` gm)" }),
     "duckdb.suite.tpch.read_parquet_ms": c("432.3", "ms", { scale: "TPC-H SF=1, 22 queries, DuckDB v2.0.0 via vortex-duckdb at V3Opt", storage: NVME, baseline: "duckdb-read-parquet", src: BENCH + " :: `432.3 ms` (`17.62 ms` gm)" }),
@@ -316,10 +316,10 @@
     "wide_1k.s3.gets": c("1", "GET", { scale: "1,000-column table, 5 projected", storage: S3, src: BENCH + " :: `54.35 ms` in **1 HTTP GET** (`734 KiB`)" }),
     "lazy.files": c("1,000", "files", { scale: "lazy small-file table", machine: "", src: BENCH + " :: **1,000-file lazy table open**" }),
     "lazy.eager_gets": c("0", "GETs", { scale: "lazy small-file table", machine: "", src: BENCH + " :: **0 eager metadata GETs**" }),
-    "vortex.initial_read_mib": c("1", "MiB", { scale: "constant", storage: "object storage, file size unknown", machine: "", src: "crates/scandal-vortex/src/lib.rs:151 :: pub const OBJECT_STORE_INITIAL_READ_SIZE: u32 = 1 << 20;", note: "Used when the file size is unknown and the registered coalescing distance is at least 512 KiB (crates/scandal-vortex/src/builder.rs:439-452)." }),
+    "vortex.initial_read_mib": c("1", "MiB", { scale: "constant", storage: "object storage, file size unknown", machine: "", src: "crates/scandal-vortex/src/lib.rs:152 :: pub const OBJECT_STORE_INITIAL_READ_SIZE: u32 = 1 << 20;", note: "Used when the file size is unknown and the registered coalescing distance is at least 512 KiB (crates/scandal-vortex/src/builder.rs:439-452)." }),
     "df.metadata_size_hint_kib": c("512", "KiB", { scale: "constant", machine: "", baseline: "df-parquet", src: "~/git/datafusion-56/datafusion/common/src/config.rs:1353 :: metadata_size_hint: Option<usize>, default = Some(512 * 1024)", note: "DataFusion 56 reads the Parquet footer in one suffix read by default. External checkout, not part of this repo." }),
     "vortex.footer_tail_kib": c("64", "KiB", { scale: "constant", machine: "", tag: "D", src: "crates/scandal-vortex/src/builder.rs:439 :: usize::from(MAX_POSTSCRIPT_SIZE) + EOF_SIZE", note: "About 64 KiB (the code falls back to 65,536): the tail read when the file size is known." }),
-    "vortex.morsel_rows": c("16,384", "rows", { scale: "constant", machine: "", src: "crates/scandal-vortex/src/lib.rs:138 :: pub const DEFAULT_VORTEX_MORSEL_ROWS: u64 = 16_384;" }),
+    "vortex.morsel_rows": c("16,384", "rows", { scale: "constant", machine: "", src: "crates/scandal-vortex/src/lib.rs:139 :: pub const DEFAULT_VORTEX_MORSEL_ROWS: u64 = 16_384;" }),
 
     // ---- Interface and hosts ----
     "host.sync_pull_pct": c("0.4", "%", { scale: "raw Scan vs adapter", storage: NVME, text: "+0.4%", src: MXN + " :: `SyncPullScanner` **`+0.4%`", note: "Wave-log figure; CAPABILITIES.md prints the stream overhead only." }),
@@ -332,13 +332,13 @@
     "limit100.nvme.speedup": c("35.6", "x", { scale: "6M-row Vortex lineitem, LIMIT 100", storage: NVME, baseline: "full scan", src: BENCH + " :: **35.6×** faster" }),
     "limit100.nvme.bytes_ratio": c("222", "x", { scale: "6M-row Vortex lineitem, LIMIT 100", storage: NVME, baseline: "full scan", src: BENCH + " :: **222×** fewer bytes" }),
     "s3.ttfb_ms": c("50", "ms", { scale: "simulated S3 profile", storage: "in-process throttled object store", machine: "", src: BENCH + " :: `50 ms` time-to-first-byte (TTFB)" }),
-    "q6.rg_rows": c("122,880", "rows", { scale: "bench Parquet lineitem", machine: "", tag: "D", src: GEN + ":300-304 :: 122_880" }),
-    "q6.zone_rows": c("8,192", "rows", { scale: "bench Vortex lineitem", machine: "", tag: "D", src: GEN + ":410 :: .with_row_block_size(8_192)" }),
-    "lineitem.columns": c("15", "columns", { scale: "bench lineitem schema", machine: "", tag: "D", src: GEN + ":884-898 :: Field::new(\"l_orderkey\", DataType::Int64, false)", note: "Fifteen fields; the generator has no l_comment." }),
+    "q6.rg_rows": c("1,000,000", "rows", { scale: "bench Parquet lineitem, S3 headline sweep", machine: "", tag: "M", src: BENCH + " :: --parquet-rg-rows 1000000 --df-pushdown-filters false", note: "The headline S3 sweep writes 1,000,000-row row groups; lineitem's 6,000,008 rows make seven, the last holding 8 rows. The generator's default is 122,880 (method.rg_rows_default)." }),
+    "q6.zone_rows": c("8,192", "rows", { scale: "bench Vortex lineitem", machine: "", tag: "D", src: GEN + ":430 :: .with_row_block_size(8_192)" }),
+    "lineitem.columns": c("15", "columns", { scale: "bench lineitem schema", machine: "", tag: "D", src: GEN + ":904-918 :: Field::new(\"l_orderkey\", DataType::Int64, false)", note: "Fifteen fields; the generator has no l_comment." }),
     "q6.disc_distinct": c("11", "values", { scale: "l_discount", machine: "", tag: "D", src: GEN + ":90 :: const DISC_RATES: [f64; 11]" }),
-    "q6.qty_distinct": c("50", "values", { scale: "l_quantity", machine: "", tag: "D", src: GEN + ":938 :: 1 + i32::try_from((seed >> 20) % 50)", note: "Uniform 1..=50 except heavy Q18 orders (45..=50)." }),
-    "probe.cache.data_mib": c("32", "MiB", { scale: "default probe S3-FIFO data tier", machine: "", tag: "M", src: "crates/scandal/src/probe/random/driver/mod.rs:51 :: const DEFAULT_DATA_CACHE_BYTES: usize = 32 * 1024 * 1024;" }),
-    "probe.cache.pinned_mib": c("8", "MiB", { scale: "default probe S3-FIFO pinned tier", machine: "", tag: "M", src: "crates/scandal/src/probe/random/driver/mod.rs:52 :: const DEFAULT_PINNED_CACHE_BYTES: usize = 8 * 1024 * 1024;" }),
+    "q6.qty_distinct": c("50", "values", { scale: "l_quantity", machine: "", tag: "D", src: GEN + ":958 :: 1 + i32::try_from((seed >> 20) % 50)", note: "Uniform 1..=50 except heavy Q18 orders (45..=50)." }),
+    "probe.cache.data_mib": c("32", "MiB", { scale: "default probe S3-FIFO data tier", machine: "", tag: "M", src: "crates/scandal/src/probe/random/driver/mod.rs:48 :: const DEFAULT_DATA_CACHE_BYTES: usize = 32 * 1024 * 1024;" }),
+    "probe.cache.pinned_mib": c("8", "MiB", { scale: "default probe S3-FIFO pinned tier", machine: "", tag: "M", src: "crates/scandal/src/probe/random/driver/mod.rs:49 :: const DEFAULT_PINNED_CACHE_BYTES: usize = 8 * 1024 * 1024;" }),
     "probe.s3.wave_ids": c("1,000", "row ids", { scale: "point-lookup bench", machine: "", tag: "M", src: "crates/scandal-bench/benches/probe_bench.rs:369 :: const WAVE_LEN: usize = 1_000;" }),
     "router.hot_key_pct": c("18", "%", { scale: "ProbeRouter bench, 16 nodes", machine: "", tag: "M", src: BENCH + " :: 18% hot-key skew across 16 nodes" }),
     "method.datafusion": c("56", "", { scale: "DataFusion version", machine: "", tag: "M", src: "Cargo.toml :: datafusion = { version = \"56.0.0\"" }),
@@ -347,11 +347,13 @@
     "method.ttfb_ms": c("50", "ms", { scale: "simulated S3", machine: "", tag: "M", src: BENCH + " :: `50 ms` time-to-first-byte (TTFB)" }),
     "method.bandwidth_mib_s": c("100", "MiB/s", { scale: "simulated S3", machine: "", tag: "M", src: BENCH + " :: `100 MiB/s` throughput" }),
     "method.bdp_mib": c("5", "MiB", { scale: "bandwidth-delay product (bucket level after the pre-iteration drain)", machine: "", tag: "M", src: BENCH + " :: `5 MiB` token bucket", note: "A fresh bucket starts full at 100 MiB. Before each timed iteration the harness drains all but 5 MiB with concurrent GETs, whose 50 ms first-byte waits let it refill, so a timed run starts with roughly 5 to 10 MiB (datafusion_tpch_clickbench.rs reset_steady_state)." }),
-    "method.scandal_df_gap_kib": c("256", "KiB", { scale: "ScanDAL DataFusion adapter coalescing gap, object storage", machine: "", tag: "M", src: "crates/scandal-datafusion/src/provider/mod.rs:450 :: CoalesceConfig::new(256 * 1024, 16 * 1024 * 1024).with_unconditional_gap(64 * 1024)", note: "16 MiB maximum read and a 64 KiB unconditional gap; beyond 64 KiB a merge must keep the span within twice its useful bytes." }),
-    "parquet.page_rows": c("8,192", "rows", { scale: "benchmark Parquet data page row limit", machine: "", tag: "M", src: "crates/scandal-bench/src/tpch_gen.rs:364 :: set_data_page_row_count_limit(8_192)" }),
-    "method.coalesce_mib": c("1", "MiB", { scale: "object_store default coalescing gap", machine: "", tag: "M", src: BENCH + " :: `1 MiB` range coalescing", note: "Applies to baseline engines through get_ranges (no size cap). ScanDAL's driver issues one get_opts per scheduler read and does not use this merge." }),
-    "method.rg_rows": c("122,880", "rows", { scale: "bench Parquet row group", machine: "", tag: "D", src: GEN + ":300-304 :: 122_880" }),
-    "vortex.zone_rows": c("8,192", "rows", { scale: "bench Vortex zone", machine: "", tag: "D", src: GEN + ":410 :: .with_row_block_size(8_192)" }),
+    "method.scandal_df_gap_kib": c("256", "KiB", { scale: "ScanDAL DataFusion adapter coalescing gap, object storage", machine: "", tag: "M", src: "crates/scandal-datafusion/src/provider/mod.rs:461 :: CoalesceConfig::new(256 * 1024, 16 * 1024 * 1024).with_unconditional_gap(64 * 1024)", note: "16 MiB maximum read and a 64 KiB unconditional gap; beyond 64 KiB a merge must keep the span within twice its useful bytes." }),
+    "parquet.page_rows": c("8,192", "rows", { scale: "benchmark Parquet data page row limit", machine: "", tag: "M", src: "crates/scandal-bench/src/tpch_gen.rs:384 :: set_data_page_row_count_limit(8_192)" }),
+    "method.coalesce_mib": c("1", "MiB", { scale: "object_store default coalescing gap", machine: "", tag: "M", src: BENCH + " :: vs `object_store` `1 MiB` gap", note: "Applies to baseline engines through get_ranges (no size cap). ScanDAL's driver issues one get_opts per scheduler read and does not use this merge." }),
+    "method.rg_rows": c("1,000,000", "rows", { scale: "bench Parquet row group, TPC-H SF=1 S3 headline sweep", machine: "", tag: "M", src: BENCH + " :: --parquet-rg-rows 1000000 --df-pushdown-filters false" }),
+    "method.rg_rows_default": c("122,880", "rows", { scale: "bench Parquet row group, generator and harness default", machine: "", tag: "M", src: "crates/scandal-bench/benches/datafusion_tpch_clickbench.rs:110 :: let mut parquet_rg_rows = 122_880usize;", note: "The NVMe, SF=10 and ClickBench runs predate the --parquet-rg-rows flag and used this size." }),
+    "method.df_pushdown_filters": c("false", "", { scale: "DataFusion pushdown_filters in the headline sweeps (its default)", machine: "", tag: "M", src: BENCH + " :: default `pushdown_filters = false`; `1M`-row and `122K`-row Parquet RGs both reported below", note: "The harness flag --df-pushdown-filters defaults to false (datafusion_tpch_clickbench.rs:109). Earlier sweeps, including the NVMe, SF=10 and ClickBench tables, hard-coded true." }),
+    "vortex.zone_rows": c("8,192", "rows", { scale: "bench Vortex zone", machine: "", tag: "D", src: GEN + ":430 :: .with_row_block_size(8_192)" }),
 
     // ---- Execution ----
     "session.before_ms": c("15.48", "ms", { scale: "clickbench_like scan", storage: NVME, src: NOTES + " :: (`15.48 ms -> 1.37 ms` = `11.3×` win)", note: "Historical wave-log figure." }),
@@ -377,12 +379,11 @@
     "fault.recovered": c("82", "resets", { scale: "580 HTTP requests", storage: "loopback HTTP with reset injection", text: "82 of 82", src: BENCH + " :: **82 / 82** resets recovered cleanly with `0` hangs" }),
 
     // ---- Evidence: bytes over the link (derived) ----
-    "evidence.transfer.df_parquet_s": c("21.7", "s", { scale: "2,174 MiB at 100 MiB/s", machine: "", tag: "D", baseline: "df-parquet", src: BENCH + " :: `2,174 MiB`", note: "2,174 / 100 = 21.7 s of pure transfer, against 37.27 s measured." }),
-    "evidence.transfer.vortex_df_s": c("22.6", "s", { scale: "2,260 MiB at 100 MiB/s", machine: "", tag: "D", baseline: "vortex-datafusion", src: NOTES + " :: `2,260 MiB`", note: "2,260 / 100." }),
-    "evidence.transfer.scandal_pq_s": c("11.2", "s", { scale: "1,115 MiB at 100 MiB/s", machine: "", tag: "D", src: NOTES + " :: `1,115 MiB`", note: "1,115 / 100 = 11.15 s, against 11.15 s measured." }),
-    "evidence.transfer.scandal_vx_s": c("4.4", "s", { scale: "444.7 MiB at 100 MiB/s", machine: "", tag: "D", src: NOTES + " :: `444.7 MiB`", note: "444.7 / 100 = 4.45 s of transfer, against 6.73 s measured." }),
+    "evidence.transfer.df_parquet_s": c("20.2", "s", { scale: "2,018 MiB at 100 MiB/s", machine: "", tag: "D", baseline: "df-parquet", src: BENCH + " :: `21.71 s` · `432` GETs · `2,018 MiB`", note: "2,018 / 100 = 20.2 s of pure transfer, against 21.71 s measured." }),
+    "evidence.transfer.scandal_pq_s": c("3.4", "s", { scale: "343 MiB at 100 MiB/s", machine: "", tag: "D", src: BENCH + " :: `353` GETs · `343 MiB` (**5.9×** less)", note: "343 / 100 = 3.4 s of transfer, against 5.31 s measured." }),
+    "evidence.transfer.scandal_vx_s": c("3.6", "s", { scale: "356 MiB at 100 MiB/s", machine: "", tag: "D", src: BENCH + " :: `356 MiB` (**5.7×** less)", note: "356 / 100 = 3.6 s of transfer, against 4.69 s measured." }),
     "evidence.gets_scatter.plotted": c("22", "queries", { scale: "TPC-H SF=1 S3, every query has GET counts for both engines", machine: "", tag: "D", src: BENCH + " :: ### TPC-H SF=1 Per-Query Breakdown — Simulated Cloud S3", note: "The per-query table now records GETs for every query." }),
-    "evidence.gets_scatter.rho": c("0.11", "", { scale: "Spearman rank correlation over 22 queries: (DataFusion GETs / ScanDAL Parquet GETs) against (DataFusion ms / ScanDAL Parquet ms)", machine: "", tag: "D", src: BENCH + " :: ### TPC-H SF=1 Per-Query Breakdown — Simulated Cloud S3", note: "Computed from the BENCHMARKS.md S3 table (rho = 0.1056). A weak rank correlation: fewer GETs do not predict a faster query." }),
+    "evidence.gets_scatter.rho": c("−0.79", "", { scale: "Spearman rank correlation over 22 queries: (DataFusion GETs / ScanDAL Parquet GETs) against (DataFusion ms / ScanDAL Parquet ms)", machine: "", tag: "D", src: BENCH + " :: ### TPC-H SF=1 Per-Query Breakdown — Simulated Cloud S3", note: "Computed from the BENCHMARKS.md S3 table at 1,000,000-row row groups (rho = -0.792; the Vortex file gives -0.821). Queries where ScanDAL sends more GETs than DataFusion tend to gain more, not less; the cause is not established." }),
 
     // ---- Access patterns ----
     "probe.s3.p50_ms": c("0.50", "ms", { scale: "1,000 row ids per wave, 6M-row Vortex file", storage: S3, src: BENCH + " :: **`0.50 ms` p50**" }),
@@ -405,8 +406,11 @@
     "merge.gets": c("12", "GETs", { scale: "tests/merge_e2e.rs, LastWriteWins", baseline: "naive merge", src: MXN + " :: **`2.75×` fewer GETs (`12` vs `33`)**" }),
     "merge.gets_baseline": c("33", "GETs", { scale: "tests/merge_e2e.rs", baseline: "naive merge", src: MXN + " :: (`12` vs `33`)" }),
     "merge.compaction_passthrough_pct": c("68", "%", { scale: "8-way sorted merge, 1.05M rows", src: BENCH + " :: (`68%` `PassthroughZone`s)" }),
-    "merge.writer.keepall": c("3.21", "x", { scale: "4-way Vortex LSM compaction, 524K rows", storage: NVME, src: BENCH + " :: **3.21×** faster than decode+re-encode compaction" }),
-    "merge.writer.lww": c("4.08", "x", { scale: "4-way Vortex LSM compaction, 524K rows", storage: NVME, src: BENCH + " :: **4.08×** faster (**`746.3 MiB/s`**)" }),
+    "merge.writer.keepall": c("3.21", "x", { scale: "4-way Vortex LSM compaction, 524K rows", storage: NVME, src: BENCH + " :: **3.21×** (`KeepAll`) / **4.08×** (`LastWriteWins`, **`746.3 MiB/s`**) faster than decode+re-encode compaction" }),
+    "merge.writer.lww": c("4.08", "x", { scale: "4-way Vortex LSM compaction, 524K rows", storage: NVME, src: BENCH + " :: (`LastWriteWins`, **`746.3 MiB/s`**)" }),
+    "merge.dfpq.lww80.df_ms": c("28.00", "ms", { scale: "4-way LSM compaction, LastWriteWins, single-key i64, 524K rows, 80% disjoint", storage: NVME, baseline: "DataFusion 56 + Parquet", src: BENCH + " :: `80%` disjoint: DF+PQ `28.00 ms` vs ScanDAL **`15.66 ms`**" }),
+    "merge.dfpq.lww80.scandal_ms": c("15.66", "ms", { scale: "4-way LSM compaction, LastWriteWins, single-key i64, 524K rows, 80% disjoint", storage: NVME, src: BENCH + " :: `80%` disjoint: DF+PQ `28.00 ms` vs ScanDAL **`15.66 ms`**", note: "52 zones passed through without decoding." }),
+    "merge.dfpq.lww80.ratio": c("1.79", "x", { scale: "4-way LSM compaction, LastWriteWins, single-key i64, 524K rows, 80% disjoint", storage: NVME, baseline: "DataFusion 56 + Parquet", tag: "D", src: BENCH + " :: `80%` disjoint: DF+PQ `28.00 ms` vs ScanDAL **`15.66 ms`**", note: "28.00 / 15.66 = 1.79. BENCHMARKS.md prints 1.79×–2.39× and does not say where the upper bound comes from, so only the ratio of the two printed times is used." }),
     "merge.writer.lww_mib_s": c("746.3", "MiB/s", { scale: "4-way Vortex LSM compaction, 524K rows", storage: NVME, src: BENCH + " :: **`746.3 MiB/s`**" }),
     "merge.sorted8.ms": c("3.26", "ms", { scale: "8-way sorted merge, last write wins, 1.05M rows", storage: NVME, src: BENCH + " :: `3.26 ms` vs `17.36 ms` 20-thread naive merge" }),
     "merge.sorted8.naive_ms": c("17.36", "ms", { scale: "8-way sorted merge, last write wins, 1.05M rows", storage: NVME, baseline: "20-thread naive merge", src: BENCH + " :: `3.26 ms` vs `17.36 ms` 20-thread naive merge" }),
@@ -422,6 +426,9 @@
     "split.footer_gets": c("0", "GETs", { scale: "tests/splitter_e2e.rs", src: MXN + " :: **`0` remote metadata/footer GETs**" })
   };
 
+  // c() reads a leading minus as a range separator, so the one negative value is set here.
+  canon["evidence.gets_scatter.rho"].v = -0.79;
+
   // ---- Q6 derived values (thread.q6). Computed with Fig.q6Zones' formula; the smoke test re-checks. ----
   var dq = { scale: "TPC-H SF=1 lineitem as generated by crates/scandal-bench/src/tpch_gen.rs", machine: "", tag: "D" };
   function d(raw, unit, note, extra) { var o = Object.assign({}, dq, extra || {}); o.note = note; o.src = GEN + " :: order_date_days"; return c(raw, unit, o); }
@@ -435,8 +442,8 @@
     "q6.zones.fringe": d("58", "zones", "kept zones that straddle a date bound"),
     "q6.zones.kept_pct": d("19.1", "%", "140 / 733"),
     "q6.rows_kept": d("1,146,880", "rows", "140 zones × 8,192"),
-    "q6.rg.total": d("49", "row groups", "ceil(6,000,008 / 122,880)"),
-    "q6.rg.kept": d("11", "row groups", "row groups whose l_shipdate range meets [8766, 9131)"),
+    "q6.rg.total": d("7", "row groups", "ceil(6,000,008 / 1,000,000): six of 1,000,000 rows and a last one of 8 rows. The file's footer agrees"),
+    "q6.rg.kept": d("2", "row groups", "row groups whose l_shipdate range meets [8766, 9131): the second (8436 to 8930) and the third (8837 to 9330). Neither lies wholly inside the year, so neither can be proved in. The footer's statistics agree"),
     "q6.rows_date": d("911,000", "rows", "about 910,983: rows with 8766 <= l_shipdate < 9131 (15.2%)", { text: "911,000" }),
     "q6.date_pct": d("15.2", "%", "365 / 2,404 days, smoothed by the 1..90 ship offset"),
     "q6.disc_values": d("3", "of 11", "DISC_RATES 0.05, 0.06, 0.07 of 0.00..0.10", { text: "3 of 11" }),
@@ -449,7 +456,7 @@
   var data = {
     meta: {
       machine: MACHINE,
-      rev: "b73d573",
+      rev: "f5a1577",
       vortexRev: "f76cabae",
       datafusion: "56",
       duckdb: "2.0.0",
@@ -499,6 +506,8 @@
         paths: ["crates/scandal-datafusion/", "crates/vortex-datafusion/"] },
       { label: "vortex-duckdb", today: "crates/scandal-duckdb (plus the vendored crates/vortex-duckdb)", upstream: "vortex-duckdb", status: "being upstreamed",
         paths: ["crates/scandal-duckdb/", "crates/vortex-duckdb/"] },
+      { label: "scandal-ffi", today: "crates/scandal-ffi (C ABI over the Arrow C Data and Stream interfaces; include/scandal.h)", upstream: "none yet: tests are its only consumer", status: "experimental",
+        paths: ["crates/scandal-ffi/"] },
       { label: "upstream gap", today: "docs/UPSTREAM_VORTEX.md (function properties, float pruning without nan_count, buffer detach, wide-footer O(N))", upstream: "vortex-expr / vortex-buffer / vortex-file", status: "proposed upstream",
         paths: ["docs/UPSTREAM_VORTEX.md"] }
     ],
@@ -514,7 +523,7 @@
     ],
     hosts: [
       { id: "datafusion", name: "DataFusion", status: "live", series: 1, crate: "scandal-datafusion",
-        note: "Live. ScandalTableProvider and ScandalExec read every format and produced every headline DataFusion number. Optimizer rules (ungrouped aggregate pushdown, nested field projection, top-K zone order, and sorted-probe join with the probe feature) are opt-in through register_scandal_rules; no headline sweep installs them, the rule benchmarks and the 7-query runtime do. A second path rewrites upstream vortex-datafusion scans into ScanDAL scans and is installed only by tests.",
+        note: "Live. ScandalTableProvider and ScandalExec read every format and produced every headline DataFusion number. Optimizer rules (aggregate and single-key group-by pushdown, unnest, nested field projection, top-K zone order, and sorted-probe join with the probe feature) are opt-in through register_scandal_rules; no headline sweep installs them, the rule benchmarks and the 7-query runtime do. Sort elimination, reverse scan, top-K late materialization and runtime Bloom pushdown are installed only by tests (register_scandal_new_rules). A second path rewrites upstream vortex-datafusion scans into ScanDAL scans and is installed only by tests.",
         adapters: [
           { id: "scandal-datafusion", crate: "scandal-datafusion", status: "live", note: "ScandalTableProvider / ScandalExec, multi-format; rules opt-in." },
           { id: "vortex-datafusion-v3", crate: "scandal-datafusion (vortex_opt)", status: "test-only", note: "scandal-datafusion's vortex_opt module rewrites the vendored vortex-datafusion VortexSource into a ScanDAL source; only tests install it." }
@@ -522,7 +531,7 @@
       { id: "duckdb", name: "DuckDB", status: "live", series: 2, crate: "scandal-duckdb, vortex-duckdb",
         note: "Two adapters. scandal-duckdb is a library that registers table functions scandal_parquet, scandal_vortex and scandal_duckdb on a connection, with projection pushdown and a string filter parameter, its own HTTP range driver, and encoding-preserving export. It has no dynamic filters, aggregates or unnest. vortex-duckdb is the vendored upstream extension with the ScanDAL V3 path, which is opt-in (default scan mode is V1); V3 adds filter, dynamic-filter and ungrouped aggregate pushdown, and unnest needs V3Opt. The 5-way suites use scandal-duckdb; the full SQL suites use vortex-duckdb at V3Opt.",
         adapters: [
-          { id: "scandal-duckdb", crate: "scandal-duckdb", status: "live", note: "String filters, own HTTP driver, fixed 256 MiB budget." },
+          { id: "scandal-duckdb", crate: "scandal-duckdb", status: "live", note: "String filters and row_limit, own HTTP driver, one process-wide ScanRuntime (256 MiB budget, 64 MiB block cache, one pump)." },
           { id: "vortex-duckdb", crate: "vortex-duckdb", status: "opt-in", note: "V3 path through VORTEX_SCAN=v3 or set_scan_mode; V1 is the default." }
         ] },
       { id: "clickhouse", name: "ClickHouse", status: "not-built", series: 3 },
@@ -531,17 +540,17 @@
       { id: "gpu", name: "GPU engines", status: "not-built", series: 6, note: "MemoryPlacement::Device is plumbed in the I/O and budget layers only; no device driver exists and no GPU engine is integrated." }
     ],
 
-    // The worked example: TPC-H Q6 against lineitem on simulated S3. The thread teaches Q6 on the Parquet file
-    // (the 1-GET result) and contrasts it with the Vortex file.
+    // The worked example: TPC-H Q6 against lineitem on simulated S3. The thread follows Q6 on both files: the Vortex file
+    // is the fastest on S3 and on NVMe, and the Parquet file's eight GETs are the result chapter 6 cannot yet explain.
     thread: {
       q6: {
         sql: "SELECT SUM(l_extendedprice * l_discount) AS revenue\nFROM lineitem\nWHERE l_shipdate >= 8766 AND l_shipdate < 9131\n  AND l_discount >= 0.05 AND l_discount <= 0.07\n  AND l_quantity < 24.0",
-        sqlSrc: "crates/scandal-bench/benches/datafusion_tpch_clickbench.rs:353",
-        setup: "TPC-H SF=1 lineitem as written by scandal-bench: one Parquet file (49 row groups of 122,880 rows) read through ScanDAL on DataFusion 56, 16 partitions, Apple M5 Max, simulated S3 (50 ms first byte, 100 MiB/s). The same table is also written as a Vortex file (733 zones of 8,192 rows) for contrast.",
-        endpointNote: "The thread teaches Q6 on the Parquet file: 110.2 ms and 1 GET, against 1,322.5 ms and 45 GETs for DataFusion's built-in Parquet scan (12.00×). The Vortex file through the same core takes 281.3 ms and 6 GETs on S3 (4.70× over the baseline), and is the fastest on NVMe (1.67 ms against 4.88 ms for the Parquet file).",
+        sqlSrc: "crates/scandal-bench/benches/datafusion_tpch_clickbench.rs:367",
+        setup: "TPC-H SF=1 lineitem as written by scandal-bench, as a Vortex file (733 zones of 8,192 rows) and as a Parquet file (7 row groups of 1,000,000 rows, the last holding 8), read through ScanDAL on DataFusion 56, 16 partitions, Apple M5 Max, simulated S3 (50 ms first byte, 100 MiB/s). The baseline is DataFusion's built-in Parquet scan at its default pushdown_filters = false.",
+        endpointNote: "On S3 the Vortex file through ScanDAL takes 54.3 ms and 6 GETs, 13.03× faster than DataFusion's built-in Parquet scan (707.6 ms, 4 GETs). The Parquet file through the same core takes 67.5 ms and 8 GETs (10.48×). The Vortex file is also the fastest on NVMe (1.67 ms against 4.88 ms for the Parquet file).",
         // Generator constants for Fig.q6Zones / Fig.zoneStrip (tpch_gen.rs).
         rows: 6000008, orderGroups: 214286, linesPerGroup: 28, ordersPerGroup: 7,
-        zoneRows: 8192, rgRows: 122880, morselRows: 16384,
+        zoneRows: 8192, rgRows: 1000000, morselRows: 16384,
         dayMin: 8035, daySpan: 2404, jitter: 5, shipLo: 8766, shipHi: 9131, shipOffMin: 1, shipOffMax: 90,
         discRates: [0.00, 0.01, 0.02, 0.03, 0.04, 0.05, 0.06, 0.07, 0.08, 0.09, 0.10], discLo: 0.05, discHi: 0.07,
         qtyMax: 50, qtyLt: 24,
@@ -552,95 +561,97 @@
             numbers: [{ tag: "D", key: "q6.columns_touched", text: "4 of 15 columns touched" }] },
           { n: 1, title: "File and plan", chapters: ["vortex", "interface"],
             what: "How the file is opened and described to the engine, and what the format's lowerer produces for it.",
-            numbers: [{ tag: "D", key: "q6.rows", text: "6,000,008 rows" }, { tag: "D", key: "q6.rg.total", text: "Parquet: 49 row groups of 122,880" }, { tag: "D", key: "q6.zones.total", text: "Vortex: 733 zones of 8,192 rows" }] },
+            numbers: [{ tag: "D", key: "q6.rows", text: "6,000,008 rows" }, { tag: "D", key: "q6.rg.total", text: "Parquet: 7 row groups of up to 1,000,000" }, { tag: "D", key: "q6.zones.total", text: "Vortex: 733 zones of 8,192 rows" }] },
           { n: 2, title: "Pruning", chapters: ["plan"],
             what: "Which parts of the file the filters rule out from statistics before any column data is read.",
-            numbers: [{ tag: "D", key: "q6.rg.kept", text: "Parquet row groups: 11 of 49 kept" }, { tag: "D", key: "q6.zones.kept", text: "Vortex zones: 140 of 733 kept" }] },
+            numbers: [{ tag: "D", key: "q6.rg.kept", text: "Parquet row groups: 2 of 7 kept" }, { tag: "D", key: "q6.zones.kept", text: "Vortex zones: 140 of 733 kept" }] },
           { n: 3, title: "Decode", chapters: ["execution"],
             what: "In what order the surviving columns are decoded and how each filter narrows the rows that reach the next column.",
             numbers: [{ tag: "D", key: "q6.date_pct", text: "15.2% pass the date filter" }, { tag: "D", key: "q6.disc_pct", text: "27.3% pass discount" }, { tag: "D", key: "q6.qty_pct", text: "about 46% pass quantity" }, { tag: "D", key: "q6.rows_out_pct", text: "about 1.9% of rows out" }] },
           { n: 4, title: "I/O schedule", chapters: ["io"],
             what: "Which byte ranges are announced and demanded, how the scheduler merges them, and how many requests reach storage.",
-            numbers: [{ tag: "M", key: "q6.s3.scandal_pq.gets", text: "1 GET on the Parquet file" }, { tag: "M", key: "q6.s3.scandal_vx.gets", text: "6 GETs on the Vortex file" }, { tag: "M", key: "q6.s3.df_parquet.gets", text: "45 GETs for DataFusion Parquet" }] },
+            numbers: [{ tag: "M", key: "q6.s3.scandal_vx.gets", text: "6 GETs on the Vortex file" }, { tag: "M", key: "q6.s3.scandal_pq.gets", text: "8 GETs on the Parquet file" }, { tag: "M", key: "q6.s3.df_parquet.gets", text: "4 GETs for DataFusion Parquet" }] },
           { n: 5, title: "Result", chapters: ["index", "evidence"],
             what: "What the host receives and how the end-to-end time compares with the baseline and with the other file format.",
-            numbers: [{ tag: "M", key: "q6.s3.scandal_pq.ms", text: "110.2 ms on the Parquet file" }, { tag: "M", key: "q6.s3.speedup_pq", text: "12.00× vs DataFusion Parquet" }, { tag: "M", key: "q6.s3.scandal_vx.ms", text: "281.3 ms on the Vortex file" }] }
+            numbers: [{ tag: "M", key: "q6.s3.scandal_vx.ms", text: "54.3 ms on the Vortex file" }, { tag: "M", key: "q6.s3.speedup_vx", text: "13.03× vs DataFusion Parquet" }, { tag: "M", key: "q6.s3.scandal_pq.ms", text: "67.5 ms on the Parquet file" }] }
         ]
       }
     },
 
     // Per-query TPC-H SF=1 values, rebuilt from BENCHMARKS.md (NVMe and S3 per-query tables). Every query now has
-    // DataFusion Parquet (df_parquet), ScanDAL Parquet (pq) and ScanDAL Vortex (vx) times, and GETs on S3.
+    // DataFusion Parquet (df_parquet), ScanDAL Parquet (pq) and ScanDAL Vortex (vx) times, and GETs on S3. The S3 rows
+    // are the 1,000,000-row-group sweep with DataFusion at its default pushdown_filters = false; the NVMe rows predate
+    // the harness flags (122,880-row row groups, pushdown_filters = true).
     // speedup_vs_df_parquet is the table's best-speedup column; speedup_pq and speedup_vx are df_parquet_ms / ms.
     // vortex-datafusion and `unattributed` values are no longer recorded per query (null).
     tpch: {
       queries: 22,
       perQuery: [
-      { q: 1, run: "BENCHMARKS.md sweep", src: BENCH + " :: `958.6 ms` (`52` GETs)",
-        s3: { vx_ms: 240, vx_gets: 6, pq_ms: 607.3, pq_gets: 8, unattributed: null, df_parquet_ms: 958.6, df_parquet_gets: 52, vortex_df_ms: null, speedup_vs_df_parquet: 3.99, speedup_pq: 1.58, speedup_vx: 3.99, speedup_vs_vortex_df: null },
+      { q: 1, run: "BENCHMARKS.md sweeps (S3 at 1,000,000-row row groups)", src: BENCH + " :: `940.0 ms` (`8` GETs)",
+        s3: { vx_ms: 245.5, vx_gets: 6, pq_ms: 274.3, pq_gets: 7, unattributed: null, df_parquet_ms: 940, df_parquet_gets: 8, vortex_df_ms: null, speedup_vs_df_parquet: 3.83, speedup_pq: 3.43, speedup_vx: 3.83, speedup_vs_vortex_df: null },
         nvme: { vx_ms: 20.5, pq_ms: 22.37, df_parquet_ms: 20, vortex_df_ms: null, speedup_pq: 0.89, speedup_vx: 0.98 } },
-      { q: 2, run: "BENCHMARKS.md sweep", src: BENCH + " :: `1,660.7 ms` (`73` GETs)",
-        s3: { vx_ms: 227.8, vx_gets: 11, pq_ms: 178.3, pq_gets: 9, unattributed: null, df_parquet_ms: 1660.7, df_parquet_gets: 73, vortex_df_ms: null, speedup_vs_df_parquet: 9.31, speedup_pq: 9.31, speedup_vx: 7.29, speedup_vs_vortex_df: null },
+      { q: 2, run: "BENCHMARKS.md sweeps (S3 at 1,000,000-row row groups)", src: BENCH + " :: `517.2 ms` (`35` GETs)",
+        s3: { vx_ms: 165, vx_gets: 13, pq_ms: 171.9, pq_gets: 9, unattributed: null, df_parquet_ms: 517.2, df_parquet_gets: 35, vortex_df_ms: null, speedup_vs_df_parquet: 3.13, speedup_pq: 3.01, speedup_vx: 3.13, speedup_vs_vortex_df: null },
         nvme: { vx_ms: 8.8, pq_ms: 11.82, df_parquet_ms: 11.59, vortex_df_ms: null, speedup_pq: 0.98, speedup_vx: 1.32 } },
-      { q: 3, run: "BENCHMARKS.md sweep", src: BENCH + " :: `1,367.1 ms` (`36` GETs)",
-        s3: { vx_ms: 393.6, vx_gets: 9, pq_ms: 407.5, pq_gets: 7, unattributed: null, df_parquet_ms: 1367.1, df_parquet_gets: 36, vortex_df_ms: null, speedup_vs_df_parquet: 3.47, speedup_pq: 3.35, speedup_vx: 3.47, speedup_vs_vortex_df: null },
+      { q: 3, run: "BENCHMARKS.md sweeps (S3 at 1,000,000-row row groups)", src: BENCH + " :: `892.6 ms` (`11` GETs)",
+        s3: { vx_ms: 163.3, vx_gets: 10, pq_ms: 183.4, pq_gets: 12, unattributed: null, df_parquet_ms: 892.6, df_parquet_gets: 11, vortex_df_ms: null, speedup_vs_df_parquet: 5.47, speedup_pq: 4.87, speedup_vx: 5.47, speedup_vs_vortex_df: null },
         nvme: { vx_ms: 4.8, pq_ms: 6.84, df_parquet_ms: 10.05, vortex_df_ms: null, speedup_pq: 1.47, speedup_vx: 2.09 } },
-      { q: 4, run: "BENCHMARKS.md sweep", src: BENCH + " :: `1,076.6 ms` (`10` GETs)",
-        s3: { vx_ms: 223.2, vx_gets: 5, pq_ms: 296.8, pq_gets: 50, unattributed: null, df_parquet_ms: 1076.6, df_parquet_gets: 10, vortex_df_ms: null, speedup_vs_df_parquet: 4.82, speedup_pq: 3.63, speedup_vx: 4.82, speedup_vs_vortex_df: null },
+      { q: 4, run: "BENCHMARKS.md sweeps (S3 at 1,000,000-row row groups)", src: BENCH + " :: `798.6 ms` (`6` GETs)",
+        s3: { vx_ms: 107.9, vx_gets: 7, pq_ms: 110, pq_gets: 9, unattributed: null, df_parquet_ms: 798.6, df_parquet_gets: 6, vortex_df_ms: null, speedup_vs_df_parquet: 7.4, speedup_pq: 7.26, speedup_vx: 7.4, speedup_vs_vortex_df: null },
         nvme: { vx_ms: 2.58, pq_ms: 2.65, df_parquet_ms: 4.76, vortex_df_ms: null, speedup_pq: 1.8, speedup_vx: 1.84 } },
-      { q: 5, run: "BENCHMARKS.md sweep", src: BENCH + " :: `1,419.6 ms` (`45` GETs)",
-        s3: { vx_ms: 230.6, vx_gets: 11, pq_ms: 684, pq_gets: 12, unattributed: null, df_parquet_ms: 1419.6, df_parquet_gets: 45, vortex_df_ms: null, speedup_vs_df_parquet: 6.16, speedup_pq: 2.08, speedup_vx: 6.16, speedup_vs_vortex_df: null },
+      { q: 5, run: "BENCHMARKS.md sweeps (S3 at 1,000,000-row row groups)", src: BENCH + " :: `931.2 ms` (`21` GETs)",
+        s3: { vx_ms: 162.9, vx_gets: 15, pq_ms: 180.8, pq_gets: 25, unattributed: null, df_parquet_ms: 931.2, df_parquet_gets: 21, vortex_df_ms: null, speedup_vs_df_parquet: 5.72, speedup_pq: 5.15, speedup_vx: 5.72, speedup_vs_vortex_df: null },
         nvme: { vx_ms: 5.44, pq_ms: 6.58, df_parquet_ms: 11.37, vortex_df_ms: null, speedup_pq: 1.73, speedup_vx: 2.09 } },
-      { q: 6, run: "BENCHMARKS.md sweep", src: BENCH + " :: `1,322.5 ms` (`45` GETs)",
-        s3: { vx_ms: 281.3, vx_gets: 6, pq_ms: 110.2, pq_gets: 1, unattributed: null, df_parquet_ms: 1322.5, df_parquet_gets: 45, vortex_df_ms: null, speedup_vs_df_parquet: 12, speedup_pq: 12, speedup_vx: 4.7, speedup_vs_vortex_df: null },
+      { q: 6, run: "BENCHMARKS.md sweeps (S3 at 1,000,000-row row groups)", src: BENCH + " :: `707.6 ms` (`4` GETs)",
+        s3: { vx_ms: 54.3, vx_gets: 6, pq_ms: 67.5, pq_gets: 8, unattributed: null, df_parquet_ms: 707.6, df_parquet_gets: 4, vortex_df_ms: null, speedup_vs_df_parquet: 13.03, speedup_pq: 10.48, speedup_vx: 13.03, speedup_vs_vortex_df: null },
         nvme: { vx_ms: 1.67, pq_ms: 4.88, df_parquet_ms: 7.39, vortex_df_ms: null, speedup_pq: 1.51, speedup_vx: 4.43 } },
-      { q: 7, run: "BENCHMARKS.md sweep", src: BENCH + " :: `1,864.0 ms` (`116` GETs)",
-        s3: { vx_ms: 223.9, vx_gets: 14, pq_ms: 351, pq_gets: 8, unattributed: null, df_parquet_ms: 1864, df_parquet_gets: 116, vortex_df_ms: null, speedup_vs_df_parquet: 8.32, speedup_pq: 5.31, speedup_vx: 8.33, speedup_vs_vortex_df: null },
+      { q: 7, run: "BENCHMARKS.md sweeps (S3 at 1,000,000-row row groups)", src: BENCH + " :: `959.8 ms` (`23` GETs)",
+        s3: { vx_ms: 251.2, vx_gets: 16, pq_ms: 302.8, pq_gets: 27, unattributed: null, df_parquet_ms: 959.8, df_parquet_gets: 23, vortex_df_ms: null, speedup_vs_df_parquet: 3.82, speedup_pq: 3.17, speedup_vx: 3.82, speedup_vs_vortex_df: null },
         nvme: { vx_ms: 11.09, pq_ms: 17.24, df_parquet_ms: 19.19, vortex_df_ms: null, speedup_pq: 1.11, speedup_vx: 1.73 } },
-      { q: 8, run: "BENCHMARKS.md sweep", src: BENCH + " :: `2,406.1 ms` (`108` GETs)",
-        s3: { vx_ms: 421.4, vx_gets: 14, pq_ms: 699.9, pq_gets: 14, unattributed: null, df_parquet_ms: 2406.1, df_parquet_gets: 108, vortex_df_ms: null, speedup_vs_df_parquet: 5.71, speedup_pq: 3.44, speedup_vx: 5.71, speedup_vs_vortex_df: null },
+      { q: 8, run: "BENCHMARKS.md sweeps (S3 at 1,000,000-row row groups)", src: BENCH + " :: `1,090.5 ms` (`33` GETs)",
+        s3: { vx_ms: 169.6, vx_gets: 21, pq_ms: 216, pq_gets: 31, unattributed: null, df_parquet_ms: 1090.5, df_parquet_gets: 33, vortex_df_ms: null, speedup_vs_df_parquet: 6.43, speedup_pq: 5.05, speedup_vx: 6.43, speedup_vs_vortex_df: null },
         nvme: { vx_ms: 10.32, pq_ms: 14.87, df_parquet_ms: 21.73, vortex_df_ms: null, speedup_pq: 1.46, speedup_vx: 2.11 } },
-      { q: 9, run: "BENCHMARKS.md sweep", src: BENCH + " :: `2,434.1 ms` (`234` GETs)",
-        s3: { vx_ms: 518.9, vx_gets: 12, pq_ms: 798.2, pq_gets: 13, unattributed: null, df_parquet_ms: 2434.1, df_parquet_gets: 234, vortex_df_ms: null, speedup_vs_df_parquet: 4.69, speedup_pq: 3.05, speedup_vx: 4.69, speedup_vs_vortex_df: null },
+      { q: 9, run: "BENCHMARKS.md sweeps (S3 at 1,000,000-row row groups)", src: BENCH + " :: `1,392.9 ms` (`31` GETs)",
+        s3: { vx_ms: 507.6, vx_gets: 13, pq_ms: 574.1, pq_gets: 17, unattributed: null, df_parquet_ms: 1392.9, df_parquet_gets: 31, vortex_df_ms: null, speedup_vs_df_parquet: 2.74, speedup_pq: 2.43, speedup_vx: 2.74, speedup_vs_vortex_df: null },
         nvme: { vx_ms: 19.4, pq_ms: 36.07, df_parquet_ms: 34.79, vortex_df_ms: null, speedup_pq: 0.96, speedup_vx: 1.79 } },
-      { q: 10, run: "BENCHMARKS.md sweep", src: BENCH + " :: `1,390.3 ms` (`25` GETs)",
-        s3: { vx_ms: 333.7, vx_gets: 8, pq_ms: 358.7, pq_gets: 7, unattributed: null, df_parquet_ms: 1390.3, df_parquet_gets: 25, vortex_df_ms: null, speedup_vs_df_parquet: 4.17, speedup_pq: 3.88, speedup_vx: 4.17, speedup_vs_vortex_df: null },
+      { q: 10, run: "BENCHMARKS.md sweeps (S3 at 1,000,000-row row groups)", src: BENCH + " :: `887.6 ms` (`13` GETs)",
+        s3: { vx_ms: 225.3, vx_gets: 10, pq_ms: 237.9, pq_gets: 14, unattributed: null, df_parquet_ms: 887.6, df_parquet_gets: 13, vortex_df_ms: null, speedup_vs_df_parquet: 3.94, speedup_pq: 3.73, speedup_vx: 3.94, speedup_vs_vortex_df: null },
         nvme: { vx_ms: 10.62, pq_ms: 10.09, df_parquet_ms: 23.48, vortex_df_ms: null, speedup_pq: 2.33, speedup_vx: 2.21 } },
-      { q: 11, run: "BENCHMARKS.md sweep", src: BENCH + " :: `765.6 ms` (`46` GETs)",
-        s3: { vx_ms: 222, vx_gets: 6, pq_ms: 236.5, pq_gets: 6, unattributed: null, df_parquet_ms: 765.6, df_parquet_gets: 46, vortex_df_ms: null, speedup_vs_df_parquet: 3.45, speedup_pq: 3.24, speedup_vx: 3.45, speedup_vs_vortex_df: null },
+      { q: 11, run: "BENCHMARKS.md sweeps (S3 at 1,000,000-row row groups)", src: BENCH + " :: `462.7 ms` (`26` GETs)",
+        s3: { vx_ms: 217.4, vx_gets: 8, pq_ms: 217.6, pq_gets: 6, unattributed: null, df_parquet_ms: 462.7, df_parquet_gets: 26, vortex_df_ms: null, speedup_vs_df_parquet: 2.13, speedup_pq: 2.13, speedup_vx: 2.13, speedup_vs_vortex_df: null },
         nvme: { vx_ms: 5.4, pq_ms: 8.36, df_parquet_ms: 7.76, vortex_df_ms: null, speedup_pq: 0.93, speedup_vx: 1.44 } },
-      { q: 12, run: "BENCHMARKS.md sweep", src: BENCH + " :: `1,520.0 ms` (`51` GETs)",
-        s3: { vx_ms: 478, vx_gets: 11, pq_ms: 181.6, pq_gets: 13, unattributed: null, df_parquet_ms: 1520, df_parquet_gets: 51, vortex_df_ms: null, speedup_vs_df_parquet: 8.37, speedup_pq: 8.37, speedup_vx: 3.18, speedup_vs_vortex_df: null },
+      { q: 12, run: "BENCHMARKS.md sweeps (S3 at 1,000,000-row row groups)", src: BENCH + " :: `812.8 ms` (`8` GETs)",
+        s3: { vx_ms: 112.2, vx_gets: 11, pq_ms: 128.1, pq_gets: 12, unattributed: null, df_parquet_ms: 812.8, df_parquet_gets: 8, vortex_df_ms: null, speedup_vs_df_parquet: 7.24, speedup_pq: 6.35, speedup_vx: 7.24, speedup_vs_vortex_df: null },
         nvme: { vx_ms: 4.82, pq_ms: 8.57, df_parquet_ms: 10.46, vortex_df_ms: null, speedup_pq: 1.22, speedup_vx: 2.17 } },
-      { q: 13, run: "BENCHMARKS.md sweep", src: BENCH + " :: `291.8 ms` (`44` GETs)",
-        s3: { vx_ms: 179.4, vx_gets: 3, pq_ms: 130, pq_gets: 2, unattributed: null, df_parquet_ms: 291.8, df_parquet_gets: 44, vortex_df_ms: null, speedup_vs_df_parquet: 2.24, speedup_pq: 2.24, speedup_vx: 1.63, speedup_vs_vortex_df: null },
+      { q: 13, run: "BENCHMARKS.md sweeps (S3 at 1,000,000-row row groups)", src: BENCH + " :: `195.2 ms` (`8` GETs)",
+        s3: { vx_ms: 113.1, vx_gets: 3, pq_ms: 134.4, pq_gets: 6, unattributed: null, df_parquet_ms: 195.2, df_parquet_gets: 8, vortex_df_ms: null, speedup_vs_df_parquet: 1.73, speedup_pq: 1.45, speedup_vx: 1.73, speedup_vs_vortex_df: null },
         nvme: { vx_ms: 6.83, pq_ms: 8.48, df_parquet_ms: 10.61, vortex_df_ms: null, speedup_pq: 1.25, speedup_vx: 1.55 } },
-      { q: 14, run: "BENCHMARKS.md sweep", src: BENCH + " :: `1,451.4 ms` (`16` GETs)",
-        s3: { vx_ms: 177.1, vx_gets: 6, pq_ms: 124.7, pq_gets: 2, unattributed: null, df_parquet_ms: 1451.4, df_parquet_gets: 16, vortex_df_ms: null, speedup_vs_df_parquet: 11.64, speedup_pq: 11.64, speedup_vx: 8.2, speedup_vs_vortex_df: null },
+      { q: 14, run: "BENCHMARKS.md sweeps (S3 at 1,000,000-row row groups)", src: BENCH + " :: `906.1 ms` (`9` GETs)",
+        s3: { vx_ms: 108.7, vx_gets: 7, pq_ms: 115.4, pq_gets: 8, unattributed: null, df_parquet_ms: 906.1, df_parquet_gets: 9, vortex_df_ms: null, speedup_vs_df_parquet: 8.33, speedup_pq: 7.85, speedup_vx: 8.34, speedup_vs_vortex_df: null },
         nvme: { vx_ms: 2.27, pq_ms: 3.57, df_parquet_ms: 10.16, vortex_df_ms: null, speedup_pq: 2.85, speedup_vx: 4.48 } },
-      { q: 15, run: "BENCHMARKS.md sweep", src: BENCH + " :: `2,293.7 ms` (`29` GETs)",
-        s3: { vx_ms: 291.2, vx_gets: 11, pq_ms: 185.2, pq_gets: 3, unattributed: null, df_parquet_ms: 2293.7, df_parquet_gets: 29, vortex_df_ms: null, speedup_vs_df_parquet: 12.38, speedup_pq: 12.38, speedup_vx: 7.88, speedup_vs_vortex_df: null },
+      { q: 15, run: "BENCHMARKS.md sweeps (S3 at 1,000,000-row row groups)", src: BENCH + " :: `1,485.3 ms` (`8` GETs)",
+        s3: { vx_ms: 163.2, vx_gets: 11, pq_ms: 182.3, pq_gets: 17, unattributed: null, df_parquet_ms: 1485.3, df_parquet_gets: 8, vortex_df_ms: null, speedup_vs_df_parquet: 9.1, speedup_pq: 8.15, speedup_vx: 9.1, speedup_vs_vortex_df: null },
         nvme: { vx_ms: 4.69, pq_ms: 7.38, df_parquet_ms: 14.29, vortex_df_ms: null, speedup_pq: 1.94, speedup_vx: 3.05 } },
-      { q: 16, run: "BENCHMARKS.md sweep", src: BENCH + " :: `1,135.4 ms` (`37` GETs)",
-        s3: { vx_ms: 122.5, vx_gets: 3, pq_ms: 114.6, pq_gets: 3, unattributed: null, df_parquet_ms: 1135.4, df_parquet_gets: 37, vortex_df_ms: null, speedup_vs_df_parquet: 9.9, speedup_pq: 9.91, speedup_vx: 9.27, speedup_vs_vortex_df: null },
+      { q: 16, run: "BENCHMARKS.md sweeps (S3 at 1,000,000-row row groups)", src: BENCH + " :: `319.7 ms` (`16` GETs)",
+        s3: { vx_ms: 111.1, vx_gets: 5, pq_ms: 118, pq_gets: 11, unattributed: null, df_parquet_ms: 319.7, df_parquet_gets: 16, vortex_df_ms: null, speedup_vs_df_parquet: 2.88, speedup_pq: 2.71, speedup_vx: 2.88, speedup_vs_vortex_df: null },
         nvme: { vx_ms: 5.9, pq_ms: 6.64, df_parquet_ms: 9.31, vortex_df_ms: null, speedup_pq: 1.4, speedup_vx: 1.58 } },
-      { q: 17, run: "BENCHMARKS.md sweep", src: BENCH + " :: `2,967.0 ms` (`211` GETs)",
-        s3: { vx_ms: 425.8, vx_gets: 16, pq_ms: 1305.9, pq_gets: 16, unattributed: null, df_parquet_ms: 2967, df_parquet_gets: 211, vortex_df_ms: null, speedup_vs_df_parquet: 6.97, speedup_pq: 2.27, speedup_vx: 6.97, speedup_vs_vortex_df: null },
+      { q: 17, run: "BENCHMARKS.md sweeps (S3 at 1,000,000-row row groups)", src: BENCH + " :: `1,876.4 ms` (`33` GETs)",
+        s3: { vx_ms: 418.6, vx_gets: 18, pq_ms: 512.3, pq_gets: 27, unattributed: null, df_parquet_ms: 1876.4, df_parquet_gets: 33, vortex_df_ms: null, speedup_vs_df_parquet: 4.48, speedup_pq: 3.66, speedup_vx: 4.48, speedup_vs_vortex_df: null },
         nvme: { vx_ms: 10.62, pq_ms: 26.98, df_parquet_ms: 24.26, vortex_df_ms: null, speedup_pq: 0.9, speedup_vx: 2.28 } },
-      { q: 18, run: "BENCHMARKS.md sweep", src: BENCH + " :: `2,612.9 ms` (`229` GETs)",
-        s3: { vx_ms: 326, vx_gets: 14, pq_ms: 1369.3, pq_gets: 18, unattributed: null, df_parquet_ms: 2612.9, df_parquet_gets: 229, vortex_df_ms: null, speedup_vs_df_parquet: 8.01, speedup_pq: 1.91, speedup_vx: 8.02, speedup_vs_vortex_df: null },
+      { q: 18, run: "BENCHMARKS.md sweeps (S3 at 1,000,000-row row groups)", src: BENCH + " :: `1,670.1 ms` (`35` GETs)",
+        s3: { vx_ms: 333.9, vx_gets: 14, pq_ms: 319.1, pq_gets: 30, unattributed: null, df_parquet_ms: 1670.1, df_parquet_gets: 35, vortex_df_ms: null, speedup_vs_df_parquet: 5.23, speedup_pq: 5.23, speedup_vx: 5.0, speedup_vs_vortex_df: null },
         nvme: { vx_ms: 56.83, pq_ms: 67.57, df_parquet_ms: 64.15, vortex_df_ms: null, speedup_pq: 0.95, speedup_vx: 1.13 } },
-      { q: 19, run: "BENCHMARKS.md sweep", src: BENCH + " :: `2,437.9 ms` (`259` GETs)",
-        s3: { vx_ms: 317.7, vx_gets: 10, pq_ms: 677.9, pq_gets: 6, unattributed: null, df_parquet_ms: 2437.9, df_parquet_gets: 259, vortex_df_ms: null, speedup_vs_df_parquet: 7.67, speedup_pq: 3.6, speedup_vx: 7.67, speedup_vs_vortex_df: null },
+      { q: 19, run: "BENCHMARKS.md sweeps (S3 at 1,000,000-row row groups)", src: BENCH + " :: `1,062.6 ms` (`25` GETs)",
+        s3: { vx_ms: 306.1, vx_gets: 11, pq_ms: 372, pq_gets: 19, unattributed: null, df_parquet_ms: 1062.6, df_parquet_gets: 25, vortex_df_ms: null, speedup_vs_df_parquet: 3.47, speedup_pq: 2.86, speedup_vx: 3.47, speedup_vs_vortex_df: null },
         nvme: { vx_ms: 6.87, pq_ms: 25.85, df_parquet_ms: 20.48, vortex_df_ms: null, speedup_pq: 0.79, speedup_vx: 2.98 } },
-      { q: 20, run: "BENCHMARKS.md sweep", src: BENCH + " :: `1,829.7 ms` (`73` GETs)",
-        s3: { vx_ms: 327.4, vx_gets: 11, pq_ms: 187.2, pq_gets: 5, unattributed: null, df_parquet_ms: 1829.7, df_parquet_gets: 73, vortex_df_ms: null, speedup_vs_df_parquet: 9.77, speedup_pq: 9.77, speedup_vx: 5.59, speedup_vs_vortex_df: null },
+      { q: 20, run: "BENCHMARKS.md sweeps (S3 at 1,000,000-row row groups)", src: BENCH + " :: `1,036.9 ms` (`24` GETs)",
+        s3: { vx_ms: 164.4, vx_gets: 11, pq_ms: 180, pq_gets: 23, unattributed: null, df_parquet_ms: 1036.9, df_parquet_gets: 24, vortex_df_ms: null, speedup_vs_df_parquet: 6.31, speedup_pq: 5.76, speedup_vx: 6.31, speedup_vs_vortex_df: null },
         nvme: { vx_ms: 6.32, pq_ms: 10.1, df_parquet_ms: 13.79, vortex_df_ms: null, speedup_pq: 1.37, speedup_vx: 2.18 } },
-      { q: 21, run: "BENCHMARKS.md sweep", src: BENCH + " :: `3,618.3 ms` (`235` GETs)",
-        s3: { vx_ms: 587.9, vx_gets: 20, pq_ms: 2022.2, pq_gets: 28, unattributed: null, df_parquet_ms: 3618.3, df_parquet_gets: 235, vortex_df_ms: null, speedup_vs_df_parquet: 6.15, speedup_pq: 1.79, speedup_vx: 6.15, speedup_vs_vortex_df: null },
+      { q: 21, run: "BENCHMARKS.md sweeps (S3 at 1,000,000-row row groups)", src: BENCH + " :: `2,459.1 ms` (`44` GETs)",
+        s3: { vx_ms: 418.1, vx_gets: 23, pq_ms: 507.4, pq_gets: 28, unattributed: null, df_parquet_ms: 2459.1, df_parquet_gets: 44, vortex_df_ms: null, speedup_vs_df_parquet: 5.88, speedup_pq: 4.85, speedup_vx: 5.88, speedup_vs_vortex_df: null },
         nvme: { vx_ms: 16.61, pq_ms: 26.93, df_parquet_ms: 25.83, vortex_df_ms: null, speedup_pq: 0.96, speedup_vx: 1.56 } },
-      { q: 22, run: "BENCHMARKS.md sweep", src: BENCH + " :: `442.6 ms` (`31` GETs)",
-        s3: { vx_ms: 176.8, vx_gets: 4, pq_ms: 169.9, pq_gets: 3, unattributed: null, df_parquet_ms: 442.6, df_parquet_gets: 31, vortex_df_ms: null, speedup_vs_df_parquet: 2.61, speedup_pq: 2.61, speedup_vx: 2.5, speedup_vs_vortex_df: null },
+      { q: 22, run: "BENCHMARKS.md sweeps (S3 at 1,000,000-row row groups)", src: BENCH + " :: `306.7 ms` (`11` GETs)",
+        s3: { vx_ms: 168.2, vx_gets: 4, pq_ms: 201.3, pq_gets: 7, unattributed: null, df_parquet_ms: 306.7, df_parquet_gets: 11, vortex_df_ms: null, speedup_vs_df_parquet: 1.82, speedup_pq: 1.52, speedup_vx: 1.82, speedup_vs_vortex_df: null },
         nvme: { vx_ms: 4.16, pq_ms: 5.79, df_parquet_ms: 7.35, vortex_df_ms: null, speedup_pq: 1.27, speedup_vx: 1.77 } }
       ]
     },

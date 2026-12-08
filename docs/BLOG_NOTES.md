@@ -325,7 +325,7 @@ All format-specific logic (Vortex, Parquet, ORC, Iceberg) lowers into this singl
   - Added **Driver 4 (`Probe::Random`)** for unsorted streaming Iceberg `_row_id` & composite keys with zero read-ahead (`CoalesceConfig::point_probe()`).
   - **`S3FifoCache`**: protects `CacheTier::Pinned(Footer | ZoneMap | Bloom | DictValues)` from scan pollution under Zipf(1.1), achieving `>= 90%` warm cache hit rate with `0` physical GETs.
   - **`ProbeRouter`**: Jump Consistent Hash + bounded-load spillover as the cluster-affinity dual of `Scan::splitter`.
-- **Modularity & Crate-Split Readiness**: slim `--no-default-features` `Scan`-only `scandal` core (`48/48` tests), optional `semi-join` / `merge` / `probe` driver Cargo features, and zero `pub(crate)` backdoors across all 36 files (`25,250` LOC) of all 5 formats (`docs/CRATE_SPLIT_PLAN.md`).
+- **Modularity & Crate-Split Readiness**: slim `--no-default-features` `Scan`-only `scandal` core (`48/48` tests), optional `semi-join` / `merge` / `probe` driver Cargo features, and zero `pub(crate)` backdoors across all 36 files (`25,250` LOC) of all 5 formats; the split has since landed as `scandal-{vortex,parquet,iceberg,orc}`.
 
 ## Wave 8: Clean Acyclic 8-Crate Workspace Split & Unified `Scan / Probe / Merge` Taxonomy
 
