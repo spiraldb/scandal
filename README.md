@@ -42,9 +42,9 @@ Measured on Apple M5 Max against **native engine readers** (`DataFusion 56` Parq
 | Suite | Native DuckDB (`.duckdb`) | Native DuckDB (`read_parquet`) | DuckDB + ScanDAL (`.duckdb`) | DuckDB + ScanDAL (Parquet) | DuckDB + ScanDAL (Vortex) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
 | **NVMe** (5 queries) | **`9.23 ms`** | `27.01 ms` | `20.66 ms` (**1.31×** vs PQ) | `22.32 ms` (**1.21×** vs PQ) | **`15.00 ms`** (**1.80×** vs PQ) |
-| **Cloud S3** (50 ms RTT, 5 queries) | `738.4 ms` (`180` GETs) | `645.7 ms` (`141` GETs) | `1,317.2 ms` (`145` GETs)* | `922.6 ms` (`109` GETs)* | `833.8 ms` (**`66` GETs**)* |
+| **Cloud S3** (50 ms RTT, 5 queries) | `753.1 ms` (`180` GETs) | `664.5 ms` (`141` GETs) | `1,429.7 ms` (`43` GETs) | **`666.5 ms`** (**`69` GETs**) | `834.5 ms` (**`17` GETs**)* |
 
-*\*On NVMe, native `.duckdb` is fastest in-RAM; on Cloud S3, native `.duckdb` issues the most GETs (`180`, slower than `read_parquet` — e.g. Q1 `422 ms` vs `307 ms`, while `ScanDAL Parquet` runs Q1 in `229 ms` / `51` GETs and `ScanDAL Vortex` in `246 ms` / `29` GETs), and wiring `IoIntent::Announce` + `SharedIoPump` into `scandal-duckdb` will collapse its remaining multi-RTT selective fetches.*
+*\*On NVMe, native `.duckdb` is fastest in-RAM; on Cloud S3, `ScanDAL Parquet` (`SharedIoPump` + surviving-zone read announcement) matches native `read_parquet` (`666.5 ms` vs `664.5 ms`) at **2.0× fewer GETs** and beats both native `.duckdb` and `read_parquet` on Q1 & Q6 (`75.4 ms` vs `100.1 ms` / `121.8 ms`), while `ScanDAL Vortex` cuts GETs by **10.6×** (`17` vs `180`, **8.3×** fewer than `read_parquet`), with remaining Vortex Q6 latency due to sequential late-materialization RTTs across `> 1 MiB` column gaps.*
 
 ### DuckDB v2.0 · Full SQL Suites (NVMe)
 

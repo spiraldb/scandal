@@ -154,14 +154,14 @@ Comparing default scan execution against ScanDAL's opt-in DataFusion physical op
 
 | Query | Native DuckDB (`.duckdb`) | Native DuckDB (`read_parquet`) | DuckDB + ScanDAL (`.duckdb`) | DuckDB + ScanDAL (Parquet) | DuckDB + ScanDAL (Vortex) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| **Q1** (7-col aggregate) | `422.2 ms` (`135` GETs) | `307.3 ms` (`98` GETs) | `516.6 ms` (`94` GETs) | **`229.1 ms`** (`51` GETs) | `246.1 ms` (**`29` GETs**) |
-| **Q6** (1.9% selective filter) | **`97.6 ms`** (`28` GETs) | `118.9 ms` (`33` GETs) | `268.2 ms` (`32` GETs) | `265.9 ms` (`40` GETs) | `266.5 ms` (`29` GETs) |
-| **Range** (`l_orderkey`) | `53.5 ms` (`1` GET) | `54.5 ms` (`1` GET) | `106.1 ms` (`2` GETs) | `53.6 ms` (`1` GET) | **`52.9 ms`** (`1` GET) |
-| **Wide 2-col projection** | **`53.6 ms`** (`2` GETs) | `54.5 ms` (`1` GET) | `158.9 ms` (`3` GETs) | `106.2 ms` (`3` GETs) | `106.3 ms` (`2` GETs) |
-| **Q14** (`lineitem ⋈ part`) | `111.6 ms` (`14` GETs) | **`110.5 ms`** (`8` GETs) | `267.4 ms` (`14` GETs) | `267.8 ms` (`14` GETs) | `161.9 ms` (**`5` GETs**) |
-| **Total** | `738.4 ms` (`180` GETs) | **`645.7 ms`** (`141` GETs) | `1,317.2 ms` (`145` GETs) | `922.6 ms` (`109` GETs) | `833.8 ms` (**`66` GETs**) |
+| **Q1** (7-col aggregate) | `424.1 ms` (`135` GETs) | `308.6 ms` (`98` GETs) | `632.1 ms` (`12` GETs) | **`259.2 ms`** (`49` GETs) | **`233.8 ms`** (**`5` GETs**) |
+| **Q6** (1.9% selective filter) | `100.1 ms` (`28` GETs) | `121.8 ms` (`33` GETs) | `195.8 ms` (`14` GETs) | **`75.4 ms`** (`11` GETs) | `244.6 ms` (**`6` GETs**) |
+| **Range** (`l_orderkey`) | `54.3 ms` (`1` GET) | `55.2 ms` (`1` GET) | `108.9 ms` (`2` GETs) | `59.7 ms` (`1` GET) | `55.5 ms` (`1` GET) |
+| **Wide 2-col projection** | `58.1 ms` (`2` GETs) | `56.7 ms` (`1` GET) | `211.7 ms` (`3` GETs) | `71.6 ms` (`1` GET) | `110.3 ms` (`2` GETs) |
+| **Q14** (`lineitem ⋈ part`) | `116.5 ms` (`14` GETs) | `122.2 ms` (`8` GETs) | `281.2 ms` (`12` GETs) | `200.6 ms` (`7` GETs) | `190.3 ms` (**`3` GETs**) |
+| **Total** | `753.1 ms` (`180` GETs) | `664.5 ms` (`141` GETs) | `1,429.7 ms` (`43` GETs) | **`666.5 ms`** (**`69` GETs**) | `834.5 ms` (**`17` GETs**) |
 
-*Architectural note: Over Cloud S3, native `.duckdb` issues the most HTTP GETs (`180` vs `141` on `read_parquet` vs **`66`** on `DuckDB + ScanDAL (Vortex)`) and is slower than `read_parquet` (`422.2 ms` vs `307.3 ms` on Q1, where `ScanDAL (Parquet)` reaches **`229.1 ms`** and `ScanDAL (Vortex)` **`246.1 ms`**). Unlike `scandal-datafusion`, `scandal-duckdb`'s `HttpRangeDriver` does not yet wire `IoIntent::Announce` + `SharedIoPump` lookahead coalescing, resulting in multi-RTT serial rounds on Q6, Wide 2-col projection, and Q14 despite issuing **2.1×–2.7× fewer total GETs**.*
+*Architectural note: Over Cloud S3 with `SharedIoPump` (`DedicatedThread`) + surviving-zone read announcement wired into `scandal-duckdb`, `ScanDAL (Parquet)` now matches native `read_parquet` (`666.5 ms` vs `664.5 ms`) at **2.0× fewer GETs** (`69` vs `141`) and beats both native `.duckdb` and `read_parquet` on Q1 (`259.2 ms` vs `424.1 ms` / `308.6 ms`) and Q6 (`75.4 ms` vs `100.1 ms` / `121.8 ms`). `ScanDAL (Vortex)` cuts total HTTP GETs by **10.6×** vs native `.duckdb` (`17` vs `180`) and **8.3×** vs `read_parquet` (`17` vs `141`) and wins Q1 outright (`233.8 ms` / `5` GETs), while remaining Vortex Q6 latency (`244.6 ms` / `6` GETs) reflects sequential late-materialization RTTs across `> 1 MiB` column-major gaps.*
 
 ### DuckDB Full SQL Suites (NVMe)
 
