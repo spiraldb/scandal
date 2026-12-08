@@ -54,7 +54,7 @@ impl TableOpener for ParquetOpener {
         // The footer is read directly below; the scan registers a driver for the object at init.
         let object_id = shared_runtime()
             .scheduler()
-            .register(backing.spec(identity.clone(), file_len));
+            .register(backing.open_spec(identity.clone(), file_len));
         let metadata = read_metadata(&backing, path, file_len)?;
         let plan = ParquetPlanBuilder::new(shared_session().clone(), object_id)
             .build(Arc::new(metadata))?;

@@ -183,7 +183,7 @@ impl ScandalBindData {
         let runtime = shared_runtime();
 
         let registered = runtime.register_custom_object(
-            self.backing.spec(self.identity.clone(), self.file_len),
+            self.backing.scan_spec(self.identity.clone(), self.file_len),
             self.backing.driver(self.object_id, self.file_len),
         );
         if registered != self.object_id {

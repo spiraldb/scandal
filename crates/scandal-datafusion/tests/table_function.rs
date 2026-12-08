@@ -130,3 +130,24 @@ async fn object_store_prefix_resolves_through_the_session() -> DFResult<()> {
     );
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn current_thread_runtime_fails_planning_instead_of_hanging() -> DFResult<()> {
+    let dir = TempDir::new()?;
+    std::fs::write(dir.path().join("a.parquet"), parquet_bytes(0)?)?;
+    let ctx = SessionContext::new();
+    register_scandal_table_functions(&ctx);
+    let planned = ctx
+        .sql(&format!(
+            "SELECT * FROM scandal_parquet('{}/')",
+            dir.path().display()
+        ))
+        .await;
+    assert!(
+        planned
+            .as_ref()
+            .is_err_and(|err| err.to_string().contains("multi-threaded Tokio runtime")),
+        "a current-thread runtime must be rejected"
+    );
+    Ok(())
+}

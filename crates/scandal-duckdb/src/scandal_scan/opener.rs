@@ -30,7 +30,7 @@ use super::http_driver::{HttpRangeDriver, http_head_len_sync, is_http_url};
 use super::prefetch::stage_plan_reads;
 use super::runtime::{MAX_DUCKDB_SCAN_THREADS, shared_runtime};
 
-/// Concurrent range requests per HTTP object.
+/// Concurrent range requests per HTTP object while scanning.
 const HTTP_MAX_IN_FLIGHT: usize = 64;
 
 /// Opens one table source for the generic [`ScandalScan`](super::ScandalScan) table function.
@@ -101,12 +101,25 @@ impl TableBacking {
         ))
     }
 
-    /// The scheduler spec for this backing's object: range coalescing and read concurrency suited
-    /// to its storage. The [`ObjectId`] follows from `identity` alone.
-    pub(crate) fn spec(&self, identity: ObjectIdentity, len: u64) -> ObjectSpec {
-        let (coalesce, max_in_flight) = match self {
-            Self::Local(_) => (CoalesceConfig::nvme(), MAX_DUCKDB_SCAN_THREADS),
-            Self::Http(_) => (CoalesceConfig::object_store(), HTTP_MAX_IN_FLIGHT),
+    /// The scheduler spec for scanning this backing's object: range coalescing and read
+    /// concurrency suited to its storage. The [`ObjectId`] follows from `identity` alone.
+    pub(crate) fn scan_spec(&self, identity: ObjectIdentity, len: u64) -> ObjectSpec {
+        let max_in_flight = match self {
+            Self::Local(_) => MAX_DUCKDB_SCAN_THREADS,
+            Self::Http(_) => HTTP_MAX_IN_FLIGHT,
+        };
+        self.spec(identity, len, max_in_flight)
+    }
+
+    /// The scheduler spec for reading this backing's metadata at bind time.
+    pub(crate) fn open_spec(&self, identity: ObjectIdentity, len: u64) -> ObjectSpec {
+        self.spec(identity, len, MAX_DUCKDB_SCAN_THREADS)
+    }
+
+    fn spec(&self, identity: ObjectIdentity, len: u64, max_in_flight: usize) -> ObjectSpec {
+        let coalesce = match self {
+            Self::Local(_) => CoalesceConfig::nvme(),
+            Self::Http(_) => CoalesceConfig::object_store(),
         };
         ObjectSpec::new(identity, max_in_flight, Some(coalesce), Some(len))
     }
@@ -129,7 +142,7 @@ impl TableBacking {
 
     /// Registers the object with the shared runtime, with a driver, so it can be read at bind.
     pub(crate) fn register(&self, identity: ObjectIdentity, len: u64) -> ObjectId {
-        let spec = self.spec(identity, len);
+        let spec = self.open_spec(identity, len);
         let object_id = shared_runtime().scheduler().register(spec.clone());
         shared_runtime().register_custom_object(spec, self.driver(object_id, len));
         object_id

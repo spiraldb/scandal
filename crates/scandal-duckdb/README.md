@@ -20,8 +20,9 @@ the upstream fixes that would let it become a plain dependency again. Upstream f
 The `scandal_*` functions are one `ScandalScan<O>` parameterized by a `TableOpener`. An opener
 turns a path, plus any extra positional arguments, into a ScanDAL `Plan` and says where its bytes
 live (a local file or an `http://` URL). Binding, projection and filter pushdown, worker threads
-and export into DuckDB vectors are shared. To add a format, implement `TableOpener` and call
-`register_scandal_scan::<MyOpener>(conn, "scandal_myformat")`.
+and export into DuckDB vectors are shared. To add a format, write an opener next to the existing
+ones in `src/scandal_scan/opener/` (they share crate-internal helpers for file backing, caching
+and sans-IO metadata reads) and register it with `register_scandal_scan`.
 
 `VORTEX_SCAN=v1|v2|v3|v3+opt` (or `set_scan_mode`) chooses the executor behind `read_vortex`.
 `v1` and `v2` are the stock Vortex scans, kept as benchmark baselines. `v3` and `v3+opt` run

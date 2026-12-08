@@ -1,22 +1,23 @@
 //! `scandal_*` SQL table functions: `SELECT * FROM scandal_parquet('s3://bucket/lineitem/')`.
 //!
-//! Each call resolves its path like a `ListingTable` does (a file, a directory, or a glob, on any
-//! object store registered with the session) and returns one [`ScandalTableProvider`] over every
+//! Each call resolves its path like a `ListingTable` does: a file or directory on any object store
+//! registered with the session, or a glob over local files and returns one [`ScandalTableProvider`] over every
 //! matching file. ScanDAL concatenates the files itself, so there is no `FileFormat` and no
 //! per-file `DataSourceExec`: one [`ScandalExec`](crate::ScandalExec) scans them all.
 
 use std::fmt;
 use std::future::Future;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use datafusion::catalog::{Session, TableFunctionArgs, TableFunctionImpl, TableProvider};
-use datafusion::common::{Result as DFResult, ScalarValue, plan_datafusion_err, plan_err};
+use datafusion::common::{
+    DataFusionError, Result as DFResult, ScalarValue, plan_datafusion_err, plan_err,
+};
 use datafusion::datasource::listing::ListingTableUrl;
 use datafusion::logical_expr::Expr;
 use datafusion::prelude::SessionContext;
 use futures::TryStreamExt;
-use object_store::path::Path as ObjectPath;
+use object_store::local::LocalFileSystem;
 use tokio::runtime::{Handle, RuntimeFlavor};
 
 use crate::provider::{
@@ -40,8 +41,8 @@ pub fn register_scandal_table_functions(ctx: &SessionContext) {
 /// A table function opening one file format into a [`ScandalTableProvider`].
 ///
 /// Arguments are string literals: the path, then (for DuckDB) the table name. The path is a local
-/// path or a URL whose object store is registered with the session; a directory or glob selects
-/// every file with the format's extension. Local files are read with `pread`, bypassing the
+/// path (globs allowed) or a URL whose object store is registered with the session; a directory or
+/// glob selects every file with the format's extension. Local files are read with `pread`, bypassing the
 /// object store.
 ///
 /// The call opens file footers while DataFusion plans the query, which happens synchronously, so
@@ -129,7 +130,12 @@ impl ScandalTableFunction {
         entries.sort_by(|a, b| a.path.as_ref().cmp(b.path.as_ref()));
 
         if url.scheme() == "file" {
-            let paths = entries.iter().map(|entry| local_path(&entry.path));
+            let fs = LocalFileSystem::new();
+            let paths = entries
+                .iter()
+                .map(|entry| fs.path_to_filesystem(&entry.path))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| DataFusionError::ObjectStore(Box::new(e)))?;
             ScandalTableProvider::try_from_local_paths(self.format, paths, config).await
         } else {
             ScandalTableProvider::try_from_object_store(self.format, store, entries, config).await
@@ -190,11 +196,6 @@ fn string_literal(function: &str, expr: &Expr) -> DFResult<String> {
         ) => Ok(s.clone()),
         other => plan_err!("{function} arguments must be string literals, got {other}"),
     }
-}
-
-/// The local filesystem path of an object on the `file://` store, whose root is `/`.
-fn local_path(location: &ObjectPath) -> PathBuf {
-    PathBuf::from(format!("/{location}"))
 }
 
 /// Runs `fut` to completion from DataFusion's synchronous planning call.
