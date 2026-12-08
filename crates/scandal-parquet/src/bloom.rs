@@ -21,7 +21,7 @@ use vortex_array::scalar_fn::builtin::boolean::Boolean;
 use vortex_array::scalar_fn::builtin::compare::Compare;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_error::VortexResult;
-use vortex_functions::list_contains::{InList, ListContains};
+use vortex_functions::list_contains::{InList, ListContains, PreparedSet};
 
 use scandal::compile::CompiledConjunct;
 use scandal::io::{ObjectId, Priority};
@@ -272,6 +272,19 @@ impl ParquetBloomStore {
                     }
                     return Some(sbbf.check(val.as_slice()));
                 }
+                if storage.dtype().is_fixed_size_list()
+                    && let Some(elems) = storage.as_list_opt().and_then(|l| l.elements())
+                    && elems.len() == type_len
+                {
+                    let mut bytes = Vec::with_capacity(type_len);
+                    for elem in elems {
+                        let PValue::U8(b) = elem.as_primitive_opt()?.pvalue()? else {
+                            return None;
+                        };
+                        bytes.push(b);
+                    }
+                    return Some(sbbf.check(bytes.as_slice()));
+                }
                 if let Some(dec) = storage.as_decimal_opt() {
                     let v = Self::decimal_to_i128(dec.decimal_value()?)?;
                     let bytes = Self::encode_be_decimal(v, type_len)?;
@@ -434,7 +447,9 @@ impl ParquetBloomStore {
                     .map(|mode| (*mode, expr.child(1), expr.child(0)))
             });
         if let Some((compare_mode, list_child, needle_child)) = membership
-            && let Some(list_lit) = list_child.as_opt::<Literal>()
+            && let Some(list_lit) = list_child
+                .as_opt::<Literal>()
+                .or_else(|| list_child.as_opt::<PreparedSet>().map(|set| set.list()))
             && let Some(list_sc) = list_lit.as_list_opt()
             && let Some(elems) = list_sc.elements()
             && !elems.is_empty()

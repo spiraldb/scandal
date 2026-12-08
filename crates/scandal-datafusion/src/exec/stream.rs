@@ -14,7 +14,7 @@ use arrow_array::{
 use arrow_schema::{DataType, Field as ArrowField, SchemaRef};
 use datafusion::common::{DataFusionError, Result as DFResult};
 use datafusion::execution::RecordBatchStream;
-use datafusion::physical_expr::{EquivalenceProperties, Partitioning};
+use datafusion::physical_expr::{EquivalenceProperties, LexOrdering, Partitioning};
 use datafusion::physical_plan::PlanProperties;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::metrics::BaselineMetrics;
@@ -50,6 +50,7 @@ pub(super) struct ScandalDfPartitionStream {
     pub(super) projected_schema: SchemaRef,
     pub(super) col_perm: Arc<[usize]>,
     pub(super) is_identity_perm: bool,
+    pub(super) intra_zone_sort: Option<LexOrdering>,
     pub(super) baseline: BaselineMetrics,
     pub(super) counters: Arc<GlobalScanCounters>,
     pub(super) done: bool,
@@ -90,12 +91,15 @@ impl Stream for ScandalDfPartitionStream {
                 Poll::Ready(Some(Err(vortex_to_df_err(err))))
             }
             Poll::Ready(Some(Ok(batch))) => {
-                let reconciled = reconcile_batch(
+                let mut reconciled = reconcile_batch(
                     batch,
                     &this.projected_schema,
                     &this.col_perm,
                     this.is_identity_perm,
                 );
+                if let (Ok(rb), Some(ordering)) = (&reconciled, this.intra_zone_sort.as_ref()) {
+                    reconciled = crate::rules::sort_elim::ensure_batch_sorted(rb.clone(), ordering);
+                }
                 if let Ok(ref rb) = reconciled {
                     this.baseline.output_rows().add(rb.num_rows());
                 }
@@ -909,9 +913,24 @@ pub(super) fn try_dummy_non_null_array(dt: &DataType, len: usize) -> Option<Arro
 }
 
 pub(crate) fn build_plan_properties(schema: &SchemaRef, partitions: usize) -> PlanProperties {
+    build_plan_properties_with_ordering(schema, partitions, None)
+}
+
+pub(super) fn build_plan_properties_with_ordering(
+    schema: &SchemaRef,
+    partitions: usize,
+    ordering: Option<&LexOrdering>,
+) -> PlanProperties {
+    let p = partitions.max(1);
+    let eq = match ordering {
+        Some(lex) if p == 1 => {
+            EquivalenceProperties::new_with_orderings(Arc::clone(schema), [lex.clone()])
+        }
+        _ => EquivalenceProperties::new(Arc::clone(schema)),
+    };
     PlanProperties::new(
-        EquivalenceProperties::new(Arc::clone(schema)),
-        Partitioning::UnknownPartitioning(partitions.max(1)),
+        eq,
+        Partitioning::UnknownPartitioning(p),
         EmissionType::Incremental,
         Boundedness::Bounded,
     )

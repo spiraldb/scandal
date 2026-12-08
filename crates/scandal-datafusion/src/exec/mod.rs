@@ -5,12 +5,12 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use arrow_schema::{Schema, SchemaRef, SortOptions};
+use arrow_schema::{DataType, Field as ArrowField, Schema, SchemaRef, SortOptions};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{DataFusionError, Result as DFResult, Statistics};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::{LexOrdering, PhysicalExpr};
 use datafusion::physical_plan::execution_plan::{
     ChildrenPropertiesMode, ReplaceChildrenOptions, apply_expression_roots,
 };
@@ -63,12 +63,20 @@ use announce::*;
 pub(crate) use announce::{UnreachableVortexSegSource, infer_plan_dtype};
 pub use shared::ScandalExecTelemetry;
 pub(crate) use shared::{ExecStreamTicket, GlobalScanCounters, SharedScanState, StreamSlotTracker};
-#[cfg(any(test, feature = "probe"))]
+use shared::*;
 pub(crate) use stream::reconcile_batch;
 use stream::*;
 pub(crate) use stream::{
     build_plan_properties, can_construct_placeholder_field, reconcile_column_array,
 };
+
+#[derive(Clone, Debug)]
+pub(crate) struct OrderedScanSpec {
+    pub(crate) lead_col: FieldId,
+    pub(crate) page_granular_parquet: bool,
+    pub(crate) verify_intra_zone: bool,
+    pub(crate) output_ordering: LexOrdering,
+}
 
 #[derive(Debug)]
 pub struct ScandalExec {
@@ -87,6 +95,10 @@ pub struct ScandalExec {
     total_rows: u64,
     total_bytes: u64,
     lazy_files: bool,
+    order_mode: OrderMode,
+    ordered_sort_spec: Option<OrderedScanSpec>,
+    with_row_address: bool,
+    runtime_bloom: Option<Arc<crate::rules::RuntimeBloomAttachment>>,
     zone_sort_order: Option<(FieldId, SortOptions)>,
     nested_field_masks: Option<Arc<[FieldMask]>>,
     file_int_bounds: Arc<FxHashMap<FieldId, (i64, i64)>>,
@@ -164,6 +176,10 @@ impl ScandalExec {
             total_rows,
             total_bytes,
             lazy_files: false,
+            order_mode: OrderMode::Unordered,
+            ordered_sort_spec: None,
+            with_row_address: false,
+            runtime_bloom: None,
             zone_sort_order: None,
             nested_field_masks: None,
             file_int_bounds: Arc::new(FxHashMap::default()),
@@ -343,6 +359,137 @@ impl ScandalExec {
         self.zone_sort_order
     }
 
+    /// Output [`OrderMode`] (`Unordered`, `RowOrdered`, or `Reverse`).
+    #[must_use]
+    pub const fn order_mode(&self) -> OrderMode {
+        self.order_mode
+    }
+
+    /// Declared physical output [`LexOrdering`] when rewritten by [`ZonemapSortEliminationRule`](crate::ZonemapSortEliminationRule).
+    #[must_use]
+    pub fn output_ordering(&self) -> Option<&LexOrdering> {
+        self.ordered_sort_spec
+            .as_ref()
+            .map(|s| &s.output_ordering)
+    }
+
+    /// Clones this `ScandalExec` configured for a single-partition ordered (`RowOrdered` or `Reverse`)
+    /// scan eliminating `SortExec`.
+    #[must_use]
+    pub fn clone_with_ordered_scan(
+        &self,
+        order_mode: OrderMode,
+        lead_col: FieldId,
+        page_granular_parquet: bool,
+        verify_intra_zone: bool,
+        output_ordering: LexOrdering,
+        limit: Option<usize>,
+    ) -> Self {
+        let mut next = self.fresh_clone();
+        next.order_mode = order_mode;
+        next.zone_sort_order = None;
+        next.output_partitions = 1;
+        next.limit = limit;
+        next.cache = Arc::new(build_plan_properties_with_ordering(
+            &next.projected_schema,
+            1,
+            Some(&output_ordering),
+        ));
+        next.ordered_sort_spec = Some(OrderedScanSpec {
+            lead_col,
+            page_granular_parquet,
+            verify_intra_zone,
+            output_ordering,
+        });
+        next
+    }
+
+    /// Returns `true` if virtual `(__scandal_file_id, __scandal_row_idx)` columns are appended.
+    #[must_use]
+    pub const fn has_row_address(&self) -> bool {
+        self.with_row_address
+    }
+
+    /// Clones this `ScandalExec` with a narrowed `projection` and optional trailing virtual
+    /// `(__scandal_file_id: UInt32, __scandal_row_idx: UInt64)` columns (`TopKLateMaterializeProbeRule`).
+    pub fn clone_with_projection_and_row_address(
+        &self,
+        projection: Vec<usize>,
+        with_row_address: bool,
+    ) -> DFResult<Self> {
+        let extra = usize::from(with_row_address) * 2;
+        let mut proj_fields = Vec::with_capacity(projection.len() + extra);
+        for &idx in &projection {
+            let field = self.table_schema.fields().get(idx).ok_or_else(|| {
+                DataFusionError::Plan(format!(
+                    "Projection index {idx} out of bounds for schema with {} fields",
+                    self.table_schema.fields().len()
+                ))
+            })?;
+            proj_fields.push(Arc::clone(field));
+        }
+        let mut sorted_unique = projection.clone();
+        sorted_unique.sort_unstable();
+        sorted_unique.dedup();
+        let mut perm_vec = Vec::with_capacity(projection.len() + extra);
+        for &idx in &projection {
+            let pos = sorted_unique.binary_search(&idx).unwrap_or(0);
+            perm_vec.push(pos);
+        }
+        if with_row_address {
+            let base = sorted_unique.len();
+            proj_fields.push(Arc::new(ArrowField::new(
+                crate::rules::topk_probe::ROW_ADDR_FILE_ID_COL,
+                DataType::UInt32,
+                false,
+            )));
+            proj_fields.push(Arc::new(ArrowField::new(
+                crate::rules::topk_probe::ROW_ADDR_ROW_IDX_COL,
+                DataType::UInt64,
+                false,
+            )));
+            perm_vec.push(base);
+            perm_vec.push(base + 1);
+        }
+        let is_identity_perm = (projection.len() + extra) == (sorted_unique.len() + extra)
+            && perm_vec.iter().enumerate().all(|(i, &p)| i == p);
+        let projected_schema = Arc::new(Schema::new_with_metadata(
+            proj_fields,
+            self.table_schema.metadata().clone(),
+        ));
+
+        let mut next = self.fresh_clone();
+        next.projection = projection;
+        next.projected_schema = projected_schema;
+        next.col_perm = Arc::from(perm_vec);
+        next.is_identity_perm = is_identity_perm;
+        next.with_row_address = with_row_address;
+        next.ordered_sort_spec = None;
+        next.order_mode = OrderMode::Unordered;
+        next.cache = Arc::new(build_plan_properties(
+            &next.projected_schema,
+            next.output_partitions,
+        ));
+        Ok(next)
+    }
+
+    /// Returns the attached [`RuntimeBloomAttachment`](crate::rules::RuntimeBloomAttachment), if configured.
+    #[must_use]
+    pub const fn runtime_bloom(&self) -> Option<&Arc<crate::rules::RuntimeBloomAttachment>> {
+        self.runtime_bloom.as_ref()
+    }
+
+    /// Clones this `ScandalExec` with a [`RuntimeBloomAttachment`](crate::rules::RuntimeBloomAttachment).
+    #[must_use]
+    pub fn clone_with_runtime_bloom(
+        &self,
+        attachment: Arc<crate::rules::RuntimeBloomAttachment>,
+    ) -> Self {
+        let mut next = self.fresh_clone();
+        next.runtime_bloom = Some(attachment);
+        next
+    }
+
     /// Optional narrowed nested [`FieldMask`]s pushed down by [`NestedFieldProjectionRule`](crate::NestedFieldProjectionRule).
     #[must_use]
     pub fn nested_field_masks(&self) -> Option<&[FieldMask]> {
@@ -443,6 +590,10 @@ impl ScandalExec {
             total_rows: self.total_rows,
             total_bytes: self.total_bytes,
             lazy_files: self.lazy_files,
+            order_mode: self.order_mode,
+            ordered_sort_spec: self.ordered_sort_spec.clone(),
+            with_row_address: self.with_row_address,
+            runtime_bloom: self.runtime_bloom.as_ref().map(Arc::clone),
             zone_sort_order: self.zone_sort_order,
             nested_field_masks: self.nested_field_masks.as_ref().map(Arc::clone),
             file_int_bounds: Arc::clone(&self.file_int_bounds),
@@ -549,17 +700,44 @@ impl ScandalExec {
         {
             zone_cols.push(sort_col);
         }
+        if let Some(ref ord_spec) = self.ordered_sort_spec
+            && !zone_cols.contains(&ord_spec.lead_col)
+        {
+            zone_cols.push(ord_spec.lead_col);
+        }
+        if let Some(ref rb) = self.runtime_bloom {
+            for col in rb.monitored_cols() {
+                if !zone_cols.contains(&col) {
+                    zone_cols.push(col);
+                }
+            }
+        }
         zone_cols.sort_unstable();
         zone_cols.dedup();
 
         let is_topk_zone_order = self.zone_sort_order.is_some();
-        let one_zone = one_zone_per_morsel || is_topk_zone_order;
+        let is_ordered_scan = self.ordered_sort_spec.is_some();
+        let ordered_lead_col = self.ordered_sort_spec.as_ref().map(|s| s.lead_col);
+        let ordered_page_pq = self
+            .ordered_sort_spec
+            .as_ref()
+            .is_some_and(|s| s.page_granular_parquet);
+        let with_row_addr = self.with_row_address;
+        let runtime_bloom_opt = self.runtime_bloom.clone();
+        let vx_bloom_idx_opt = self.config.vortex_bloom_index.clone();
+        let has_runtime_bloom = runtime_bloom_opt.is_some() || vx_bloom_idx_opt.is_some();
+        let one_zone = one_zone_per_morsel || is_topk_zone_order || is_ordered_scan || has_runtime_bloom;
 
-        let schema_fallback_dtype = self
+        let base_table_dtype = self
             .vortex_session
             .arrow()
             .from_arrow_schema(self.table_schema.as_ref())
             .unwrap_or(DType::Null);
+        let schema_fallback_dtype = if with_row_addr {
+            crate::rules::topk_probe::extend_dtype_with_row_address(&base_table_dtype)
+        } else {
+            base_table_dtype
+        };
 
         let mut all_preds = self.pushed_predicates.clone();
         for dyn_expr in &self.dynamic_filters {
@@ -573,7 +751,17 @@ impl ScandalExec {
                 all_preds.push(pred);
             }
         }
-        let proj_ids: Vec<FieldId> = self.projection.iter().copied().map(FieldId).collect();
+        if let Some(ref rb) = runtime_bloom_opt {
+            for pred in rb.build_dynamic_predicates(&self.table_schema, &self.vortex_session) {
+                all_preds.push(pred);
+            }
+        }
+        let mut proj_ids: Vec<FieldId> = self.projection.iter().copied().map(FieldId).collect();
+        if with_row_addr {
+            let n_tbl = self.table_schema.fields().len();
+            proj_ids.push(FieldId(n_tbl));
+            proj_ids.push(FieldId(n_tbl + 1));
+        }
         let proj_mask = ColMask::from_indices(proj_ids);
         let mut blueprint = if let Some(compile_fn) = custom_compile_bp {
             compile_fn(&schema_fallback_dtype, &all_preds)?
@@ -926,6 +1114,8 @@ impl ScandalExec {
                                 let fmt = self.format;
                                 #[cfg(feature = "duckdb")]
                                 let duck_tbl = self.config.duckdb_table.clone();
+                                let rb_for_file = runtime_bloom_opt.clone();
+                                let vx_idx_for_file = vx_bloom_idx_opt.clone();
                                 let cached_item = self
                                     .cached_files
                                     .as_ref()
@@ -954,7 +1144,15 @@ impl ScandalExec {
                                                     ..
                                                 }) if metadata.num_row_groups() > 1
                                             );
-                                            if is_topk_zone_order && !multi_rg_cached {
+                                            if is_ordered_scan {
+                                                if ordered_page_pq
+                                                    && let Some(lead) = ordered_lead_col
+                                                {
+                                                    builder = builder.with_sorted_key_col(lead);
+                                                } else {
+                                                    builder = builder.with_target_morsel_rows(None);
+                                                }
+                                            } else if is_topk_zone_order && !multi_rg_cached {
                                                 builder = builder.with_target_morsel_rows(Some(1));
                                             } else if one_zone {
                                                 builder = builder.with_target_morsel_rows(None);
@@ -964,10 +1162,33 @@ impl ScandalExec {
                                             } else if is_cloud_coalesced {
                                                 builder = builder.with_target_morsel_rows(None);
                                             }
-                                            if let Some(CachedFileMetadata::Parquet {
+                                            let raw_plan = if with_row_addr {
+                                                if let Some(CachedFileMetadata::Parquet {
+                                                    metadata,
+                                                    schema_map,
+                                                }) = cached_item.clone()
+                                                {
+                                                    builder
+                                                        .with_file_len(len)
+                                                        .build_with_schema_map(metadata, schema_map)
+                                                        .map_err(vortex_to_df_err)?
+                                                } else {
+                                                    drive_with_pump(
+                                                        builder.open_pruned(
+                                                            len,
+                                                            &cols_for_open,
+                                                            &[],
+                                                            &mut io_cx,
+                                                        ),
+                                                        &pmp,
+                                                    )
+                                                    .await
+                                                    .map_err(vortex_to_df_err)?
+                                                }
+                                            } else if let Some(CachedFileMetadata::Parquet {
                                                 metadata,
                                                 schema_map,
-                                            }) = cached_item
+                                            }) = cached_item.clone()
                                             {
                                                 let (plan, dyn_pruned) = drive_with_pump(
                                                     build_parquet_from_cached(
@@ -979,7 +1200,7 @@ impl ScandalExec {
                                                         &st_bp.conjuncts,
                                                         &open_bp.conjuncts,
                                                         has_open_dyn_preds,
-                                                        one_zone,
+                                                        one_zone && !is_ordered_scan && !has_runtime_bloom,
                                                         &sess,
                                                         &mut io_cx,
                                                     ),
@@ -991,7 +1212,7 @@ impl ScandalExec {
                                                     dyn_counter
                                                         .fetch_add(dyn_pruned, Ordering::Relaxed);
                                                 }
-                                                Ok(plan)
+                                                plan
                                             } else {
                                                 let static_rows = if has_open_dyn_preds {
                                                     let mut st_scope = sched.scope();
@@ -1014,7 +1235,30 @@ impl ScandalExec {
                                                 if static_rows.is_some() && plan.row_count() == 0 {
                                                     dyn_counter.fetch_add(1, Ordering::Relaxed);
                                                 }
-                                                Ok(plan)
+                                                plan
+                                            };
+                                            let bloom_plan = if let Some(ref rb) = rb_for_file {
+                                                crate::rules::runtime_bloom::wrap_parquet_plan_with_sbbf_index(
+                                                    raw_plan,
+                                                    obj_id,
+                                                    cached_item.as_ref(),
+                                                    rb,
+                                                )
+                                            } else {
+                                                raw_plan
+                                            };
+                                            if with_row_addr {
+                                                let fid = u32::try_from(file_idx).map_err(|_| {
+                                                    DataFusionError::Execution(
+                                                        "file_idx exceeds u32".to_string(),
+                                                    )
+                                                })?;
+                                                crate::rules::topk_probe::wrap_file_plan_with_row_address(
+                                                    bloom_plan, fid,
+                                                )
+                                                .map_err(vortex_to_df_err)
+                                            } else {
+                                                Ok(bloom_plan)
                                             }
                                         }
                                         ScandalFormat::Vortex => {
@@ -1028,19 +1272,36 @@ impl ScandalExec {
                                                 Some(rows) => Some(rows),
                                                 None if is_cloud_coalesced
                                                     || (one_zone_per_morsel
-                                                        && !is_topk_zone_order) =>
+                                                        && !is_topk_zone_order
+                                                        && !is_ordered_scan) =>
                                                 {
                                                     None
                                                 }
                                                 None => Some(default_nvme_morsel),
                                             };
-                                            if let Some(CachedFileMetadata::Vortex {
+                                            let want_one_zone_vx = is_topk_zone_order
+                                                || is_ordered_scan
+                                                || rb_for_file.is_some()
+                                                || vx_idx_for_file.is_some();
+                                            let raw_plan = if let Some(CachedFileMetadata::Vortex {
                                                 footer,
                                                 zone_segments,
                                                 decoded_zone_bounds,
                                                 decoded_zone_stats,
                                             }) = cached_item
                                             {
+                                                let st_conj: &[scandal::compile::CompiledConjunct] =
+                                                    if with_row_addr {
+                                                        &[]
+                                                    } else {
+                                                        &st_bp.conjuncts
+                                                    };
+                                                let op_conj: &[scandal::compile::CompiledConjunct] =
+                                                    if with_row_addr {
+                                                        &[]
+                                                    } else {
+                                                        &open_bp.conjuncts
+                                                    };
                                                 let (plan, dyn_pruned) = drive_with_pump(
                                                     build_vortex_from_cached(
                                                         &footer,
@@ -1049,14 +1310,14 @@ impl ScandalExec {
                                                         Some(&decoded_zone_stats),
                                                         obj_id,
                                                         &sess,
-                                                        &st_bp.conjuncts,
-                                                        &open_bp.conjuncts,
-                                                        has_open_dyn_preds,
+                                                        st_conj,
+                                                        op_conj,
+                                                        has_open_dyn_preds && !with_row_addr,
                                                         &dyn_cols,
                                                         sq,
                                                         target_rows,
-                                                        cfg_morsel.is_none(),
-                                                        is_topk_zone_order,
+                                                        cfg_morsel.is_none() && !want_one_zone_vx,
+                                                        want_one_zone_vx,
                                                         &mut io_cx,
                                                     ),
                                                     &pmp,
@@ -1067,16 +1328,22 @@ impl ScandalExec {
                                                     dyn_counter
                                                         .fetch_add(dyn_pruned, Ordering::Relaxed);
                                                 }
-                                                Ok(plan)
+                                                plan
                                             } else {
                                                 let builder =
                                                     VortexPlanBuilder::new(sess.clone(), obj_id)
                                                         .with_target_morsel_rows(target_rows)
                                                         .with_scan_query(sq.clone());
+                                                let init_conj: &[scandal::compile::CompiledConjunct] =
+                                                    if with_row_addr {
+                                                        &[]
+                                                    } else {
+                                                        &open_bp.conjuncts
+                                                    };
                                                 let (footer, static_plan) = drive_with_pump(
                                                     builder.open_pruned_sans_io(
                                                         file_len,
-                                                        &open_bp.conjuncts,
+                                                        init_conj,
                                                         &mut io_cx,
                                                     ),
                                                     &pmp,
@@ -1084,7 +1351,7 @@ impl ScandalExec {
                                                 .await
                                                 .map_err(vortex_to_df_err)?;
 
-                                                if has_open_dyn_preds {
+                                                if has_open_dyn_preds && !with_row_addr {
                                                     let pruned_rows = footer
                                                         .layout()
                                                         .row_count()
@@ -1101,35 +1368,67 @@ impl ScandalExec {
                                                     }
                                                 }
 
-                                                if dyn_cols.is_empty()
+                                                if (dyn_cols.is_empty() && !want_one_zone_vx)
                                                     || static_plan.row_count() == 0
                                                 {
-                                                    return Ok(static_plan);
+                                                    static_plan
+                                                } else {
+                                                    let wrap_conj: &[scandal::compile::CompiledConjunct] =
+                                                        if with_row_addr {
+                                                            &[]
+                                                        } else {
+                                                            &open_bp.conjuncts
+                                                        };
+                                                    let (plan, _) = drive_with_pump(
+                                                        wrap_vortex_dynamic_zones(
+                                                            &footer,
+                                                            &FxHashMap::default(),
+                                                            None,
+                                                            None,
+                                                            obj_id,
+                                                            &sess,
+                                                            wrap_conj,
+                                                            wrap_conj,
+                                                            false,
+                                                            &dyn_cols,
+                                                            sq,
+                                                            target_rows,
+                                                            cfg_morsel.is_none()
+                                                                && !want_one_zone_vx,
+                                                            want_one_zone_vx,
+                                                            &mut io_cx,
+                                                        ),
+                                                        &pmp,
+                                                    )
+                                                    .await
+                                                    .map_err(vortex_to_df_err)?;
+                                                    plan
                                                 }
-
-                                                let (plan, _) = drive_with_pump(
-                                                    wrap_vortex_dynamic_zones(
-                                                        &footer,
-                                                        &FxHashMap::default(),
-                                                        None,
-                                                        None,
-                                                        obj_id,
-                                                        &sess,
-                                                        &bp.conjuncts,
-                                                        &open_bp.conjuncts,
-                                                        false,
-                                                        &dyn_cols,
-                                                        sq,
-                                                        target_rows,
-                                                        cfg_morsel.is_none(),
-                                                        is_topk_zone_order,
-                                                        &mut io_cx,
-                                                    ),
-                                                    &pmp,
+                                            };
+                                            let bloom_plan = if vx_idx_for_file.is_some()
+                                                || rb_for_file.is_some()
+                                            {
+                                                crate::rules::runtime_bloom::wrap_vortex_plan_with_bloom_index(
+                                                    raw_plan,
+                                                    file_idx,
+                                                    vx_idx_for_file.as_ref(),
+                                                    rb_for_file.as_deref(),
                                                 )
-                                                .await
-                                                .map_err(vortex_to_df_err)?;
-                                                Ok(plan)
+                                            } else {
+                                                raw_plan
+                                            };
+                                            if with_row_addr {
+                                                let fid = u32::try_from(file_idx).map_err(|_| {
+                                                    DataFusionError::Execution(
+                                                        "file_idx exceeds u32".to_string(),
+                                                    )
+                                                })?;
+                                                crate::rules::topk_probe::wrap_file_plan_with_row_address(
+                                                    bloom_plan, fid,
+                                                )
+                                                .map_err(vortex_to_df_err)
+                                            } else {
+                                                Ok(bloom_plan)
                                             }
                                         }
                                         #[cfg(feature = "orc")]
@@ -1234,7 +1533,9 @@ impl ScandalExec {
                 .first()
                 .and_then(|p| infer_plan_dtype(p).ok())
                 .unwrap_or(fallback_dtype);
-            let children = if !one_zone {
+            let children = if is_ordered_scan {
+                flatten_multi_file_morsels(live_file_plans, false)
+            } else if !one_zone {
                 flatten_multi_file_morsels(
                     live_file_plans,
                     is_cloud_coalesced && self.limit.is_none(),
@@ -1488,13 +1789,28 @@ impl ScandalExec {
             &self.projection,
             self.table_schema.as_ref(),
         );
-        let open_dyn = extract_open_time_dynamic_pruning(
+        let raw_open_dyn = extract_open_time_dynamic_pruning(
             &self.dynamic_filters,
             &self.projection,
             self.table_schema.as_ref(),
             &self.file_int_bounds,
             &self.vortex_session,
         );
+        // When `RuntimeBloomFilterPushdown` is active, evaluate discrete-set / `IN`-list predicates
+        // dynamically via `Worker` -> two-factor Bloom ROI gate -> `EvidenceSource::eval_index`
+        // (preserving fast `always_false` empty-build short-circuiting).
+        let open_dyn = if (self.runtime_bloom.is_some()
+            || self.config.vortex_bloom_index.is_some())
+            && !raw_open_dyn.always_false
+        {
+            OpenTimeDynamicPruning {
+                predicates: Vec::new(),
+                always_false: false,
+                has_unresolved: true,
+            }
+        } else {
+            raw_open_dyn
+        };
         let (
             root_plan,
             blueprint,
@@ -1511,7 +1827,10 @@ impl ScandalExec {
             self.format == ScandalFormat::Parquet && !open_dyn.has_unresolved;
         let should_announce = (is_cloud_coalesced || nvme_parquet_announce)
             && self.limit.is_none()
-            && self.zone_sort_order.is_none();
+            && self.zone_sort_order.is_none()
+            && self.runtime_bloom.is_none()
+            && self.config.vortex_bloom_index.is_none()
+            && self.order_mode == OrderMode::Unordered;
         let should_cloud_prefetch_all = should_announce
             && is_cloud_coalesced
             && !open_dyn.has_unresolved
@@ -1570,7 +1889,7 @@ impl ScandalExec {
             root_plan,
             blueprint,
             Arc::clone(&scheduler),
-            OrderMode::Unordered,
+            self.order_mode,
         )
         .with_session(self.vortex_session.clone());
         if let Some(lim) = self.limit {
@@ -1633,6 +1952,15 @@ impl DisplayAs for ScandalExec {
         if let Some(ref masks) = self.nested_field_masks {
             write!(f, ", nested_masks={}", masks.len())?;
         }
+        if self.order_mode != OrderMode::Unordered {
+            write!(f, ", order_mode={:?}", self.order_mode)?;
+        }
+        if self.with_row_address {
+            write!(f, ", row_address=true")?;
+        }
+        if self.runtime_bloom.is_some() {
+            write!(f, ", runtime_bloom=true")?;
+        }
         Ok(())
     }
 }
@@ -1689,6 +2017,9 @@ impl ExecutionPlan for ScandalExec {
         target_partitions: usize,
         _config: &ConfigOptions,
     ) -> DFResult<Option<Arc<dyn ExecutionPlan>>> {
+        if self.order_mode != OrderMode::Unordered {
+            return Ok(None);
+        }
         let next_p = target_partitions.max(1);
         if next_p == self.output_partitions {
             return Ok(None);
@@ -1908,6 +2239,10 @@ impl ExecutionPlan for ScandalExec {
             total_rows: self.total_rows,
             total_bytes: self.total_bytes,
             lazy_files: self.lazy_files,
+            order_mode: self.order_mode,
+            ordered_sort_spec: self.ordered_sort_spec.clone(),
+            with_row_address: self.with_row_address,
+            runtime_bloom: self.runtime_bloom.as_ref().map(Arc::clone),
             zone_sort_order: self.zone_sort_order,
             nested_field_masks: self.nested_field_masks.as_ref().map(Arc::clone),
             file_int_bounds: Arc::clone(&self.file_int_bounds),
@@ -1942,12 +2277,18 @@ impl ExecutionPlan for ScandalExec {
                 ps
             });
             let done = inner.is_none();
+            let intra_zone_sort = exec_clone
+                .ordered_sort_spec
+                .as_ref()
+                .filter(|s| s.verify_intra_zone)
+                .map(|s| s.output_ordering.clone());
             Ok::<ScandalDfPartitionStream, DataFusionError>(ScandalDfPartitionStream {
                 inner,
                 ticket,
                 projected_schema: Arc::clone(&exec_clone.projected_schema),
                 col_perm: Arc::clone(&exec_clone.col_perm),
                 is_identity_perm: exec_clone.is_identity_perm,
+                intra_zone_sort,
                 baseline,
                 counters,
                 done,

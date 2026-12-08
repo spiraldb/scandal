@@ -13,7 +13,7 @@ orc = ["dep:scandal-orc"]
 probe = ["scandal/probe", "scandal-vortex/probe", "scandal-parquet/probe"]
 
 [dependencies]
-scandal = { workspace = true, features = ["arrow", "vortex-io"] }
+scandal = { workspace = true, features = ["arrow", "vortex-io", "probe"] }
 scandal-vortex = { workspace = true }
 scandal-parquet = { path = "../scandal-parquet", default-features = false }
 scandal-duckdb-format = { workspace = true, optional = true }
@@ -32,7 +32,9 @@ datafusion-physical-optimizer.workspace = true
 datafusion-physical-plan.workspace = true
 arrow-array.workspace = true
 arrow-cast.workspace = true
+arrow-ord.workspace = true
 arrow-schema.workspace = true
+arrow-select.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 futures.workspace = true
@@ -58,7 +60,6 @@ vortex-utils = { workspace = true, features = ["dashmap"] }
 vortex-uuid.workspace = true
 
 [dev-dependencies]
-arrow-select.workspace = true
 roaring.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "fs"] }

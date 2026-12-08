@@ -33,7 +33,9 @@ impl From<OrderMode> for SortedProbeOrderMode {
     fn from(mode: OrderMode) -> Self {
         match mode {
             OrderMode::Unordered => Self::Unordered,
-            OrderMode::WorkerOrdered | OrderMode::RowOrdered => Self::KeyOrdered,
+            OrderMode::WorkerOrdered | OrderMode::RowOrdered | OrderMode::Reverse => {
+                Self::KeyOrdered
+            }
         }
     }
 }
