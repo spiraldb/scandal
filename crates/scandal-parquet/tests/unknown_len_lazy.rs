@@ -10,7 +10,7 @@ use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
-use scandal::plan::{FieldMask, IoCx, LazyNode, Plan};
+use scandal::plan::{FieldMask, FieldPath, IoCx, LazyNode, Plan};
 use scandal_parquet::{ParquetIoPump, ParquetLazyFileNode, ParquetMetadataLoader, ParquetSession};
 use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
@@ -18,9 +18,13 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 const ROWS: i64 = 5_000;
 
 fn parquet_file() -> VortexResult<Bytes> {
-    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
     let ids = Int64Array::from_iter_values(0..ROWS);
-    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(ids)])
+    let vs = Int64Array::from_iter_values((0..ROWS).map(|i| i * 3));
+    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(ids), Arc::new(vs)])
         .map_err(|e| vortex_err!("{e}"))?;
     let mut buf = Vec::new();
     let mut writer =
@@ -30,11 +34,14 @@ fn parquet_file() -> VortexResult<Bytes> {
     Ok(Bytes::from(buf))
 }
 
-fn id_dtype(ptype: PType) -> DType {
+fn table_dtype(id: PType) -> DType {
     DType::Struct(
         StructFields::new(
-            FieldNames::from(["id"]),
-            vec![DType::Primitive(ptype, Nullability::NonNullable)],
+            FieldNames::from(["id", "v"]),
+            vec![
+                DType::Primitive(id, Nullability::NonNullable),
+                DType::Primitive(PType::I64, Nullability::NonNullable),
+            ],
         ),
         Nullability::NonNullable,
     )
@@ -46,10 +53,20 @@ fn expand(
     scheduler: &Arc<IoScheduler>,
     file: &Bytes,
 ) -> VortexResult<(Arc<Plan>, usize)> {
+    expand_projected(node, &[FieldMask::All], scheduler, file)
+}
+
+/// Expands `node` for the columns `masks` project.
+fn expand_projected(
+    node: &ParquetLazyFileNode,
+    masks: &[FieldMask],
+    scheduler: &Arc<IoScheduler>,
+    file: &Bytes,
+) -> VortexResult<(Arc<Plan>, usize)> {
     let scope = scheduler.scope();
     let mut session = scheduler.session(&scope);
     let mut io = IoCx::new(scheduler, &mut session, Some(&scope));
-    let mut fut = node.expand(&[FieldMask::All], &mut io);
+    let mut fut = node.expand(masks, &mut io);
     let mut cx = Context::from_waker(Waker::noop());
     let mut reads = 0;
     for _ in 0..1_024 {
@@ -76,7 +93,7 @@ fn scheduler_with(len: Option<u64>) -> (Arc<IoScheduler>, scandal::io::ObjectId)
 fn unknown_length_resolves_in_the_footer_read() -> VortexResult<()> {
     let file = parquet_file()?;
     let len = file.len() as u64;
-    let dtype = id_dtype(PType::I64);
+    let dtype = table_dtype(PType::I64);
 
     let (known_sched, known_id) = scheduler_with(Some(len));
     let known = ParquetLazyFileNode::new(
@@ -114,11 +131,44 @@ fn unknown_length_file_with_another_schema_is_rejected() -> VortexResult<()> {
     let (sched, id) = scheduler_with(None);
     let node = ParquetLazyFileNode::with_unknown_len(
         id,
-        id_dtype(PType::I32),
+        table_dtype(PType::I32),
         Arc::from([]),
         ParquetSession::new(),
     );
     let err = expand(&node, &sched, &file).map(|_| ());
+    assert!(
+        err.as_ref()
+            .is_err_and(|e| e.to_string().contains("does not match the table schema")),
+        "{err:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn unknown_length_file_projecting_some_columns_fits_the_table() -> VortexResult<()> {
+    // A pruned file schema types the columns it skips as `Null`; they still fit the table.
+    let file = parquet_file()?;
+    let (sched, id) = scheduler_with(None);
+    let node = ParquetLazyFileNode::with_unknown_len(
+        id,
+        table_dtype(PType::I64),
+        Arc::from([]),
+        ParquetSession::new(),
+    );
+    let masks = [FieldMask::Exact(FieldPath::from_name("v"))];
+    let (plan, _) = expand_projected(&node, &masks, &sched, &file)?;
+    assert_eq!(plan.row_count(), ROWS as u64);
+
+    // The projection doesn't hide a type mismatch in a column the scan decodes.
+    let (sched, id) = scheduler_with(None);
+    let node = ParquetLazyFileNode::with_unknown_len(
+        id,
+        table_dtype(PType::I32),
+        Arc::from([]),
+        ParquetSession::new(),
+    );
+    let masks = [FieldMask::Exact(FieldPath::from_name("id"))];
+    let err = expand_projected(&node, &masks, &sched, &file).map(|_| ());
     assert!(
         err.as_ref()
             .is_err_and(|e| e.to_string().contains("does not match the table schema")),
