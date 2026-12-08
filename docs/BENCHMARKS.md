@@ -196,6 +196,17 @@ Direct comparison of `scandal-parquet` against `parquet-rs`'s `ArrowReader` acro
 | **ClickBench / SF=1 projection** | `127.44 ms` | **`10.50 ms`** | **12.1×** | `715.9 ms` | **`112.3 ms`** (**6.4×**) | `33 → 2` |
 | **Shredded Variant** (200K rows, 38 leaves) | `13.76 ms` | **`6.19 ms`** | **2.2×** | `720.6 ms` | **`122.9 ms`** (**5.9×**) | `393 → 2` (**196.5×**) |
 
+### Nested `List` & `List<Struct<List>>` over Cloud S3 (`nested_s3_bench`)
+
+Comparing ScanDAL's cost-gated 1-RTT speculative nested element prefetch (`LateMaterializationMode::Adaptive`, default) against strict sequential `offsets → elements` late materialization (`AlwaysLate`), `scandal-parquet` shredded Dremel (`ShreddedPack`), and `parquet-rs` over simulated Cloud S3 (`s3_50ms`: `50 ms` TTFB, `100 MiB/s`, 3 iterations, exact row parity):
+
+| Workload | `scandal-vx` (AlwaysLate) | `scandal-vx` (Adaptive) | `scandal-pq` (Shredded) | `parquet-rs` | Adaptive Speedup |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| **`list_i32_full`** (`10K × 64 i32`, full) | `105.54 ms` (`2` GETs) | **`54.15 ms`** (`1` GET · `0.01 MiB`) | `55.29 ms` (`1` GET · `2.15 MiB`) | `56.68 ms` (`1` GET · `2.15 MiB`) | **1.95×** vs AlwaysLate · **1.05×** vs `parquet-rs` |
+| **`list_i32_flt2pct`** (`tag < 200`, 2%) | `157.43 ms` (`3` GETs) | **`53.06 ms`** (`1` GET · `0.01 MiB`) | `56.44 ms` (`1` GET · `2.19 MiB`) | `105.25 ms` (`2` GETs · `1.21 MiB`) | **2.97×** vs AlwaysLate · **1.98×** vs `parquet-rs` |
+| **`doubly_nested_full`** (`List<Struct<List<i64>>>`, 4K) | `157.80 ms` (`4` GETs) | **`53.22 ms`** (`1` GET · `0.60 MiB`) | `56.11 ms` (`1` GET · `0.70 MiB`) | `55.67 ms` (`1` GET · `0.70 MiB`) | **2.97×** vs AlwaysLate · **1.05×** vs `parquet-rs` |
+| **`large_payload_flt1pct`** (`List<Binary>`, 16 MiB, 1%) | `157.00 ms` (`3` GETs · `4.00 MiB`) | **`105.19 ms`** (`3` GETs · `4.00 MiB`) | `157.20 ms` (`3` GETs · `1.02 MiB`) | `104.55 ms` (`2` GETs · `1.02 MiB`) | **1.49×** vs AlwaysLate · defers 16 MiB elements (`12 MiB` saved) |
+
 Additional standalone milestones:
 - **1,000-column wide table (5 projected, S3)**: `54.35 ms` in **1 HTTP GET** (`734 KiB`).
 - **1,000-file lazy table open**: **0 eager metadata GETs** until files are actually visited.
@@ -271,6 +282,9 @@ cargo bench -p scandal-bench --bench runtime_bench
 
 # Standalone Parquet vs parquet-rs
 cargo bench -p scandal-bench --bench parquet_vs_native
+
+# Nested List & List<Struct<List>> over simulated Cloud S3 (50 ms TTFB, 100 MiB/s)
+cargo bench -p scandal-bench --bench nested_s3_bench -- --iters 3
 
 # Point lookups (Probe::Random), S3FifoCache, ProbeRouter, & Probe::Sorted
 cargo bench -p scandal-bench --bench probe_bench

@@ -2428,6 +2428,55 @@ impl Worker {
                     break;
                 }
 
+                // First drain any ready `Lease` or non-lazy `Scout` on `self.frontier` (such as
+                // `Plan::Indexed` children unwrapped during lookahead or sliced zone `Lease`s
+                // pushed by an enclosing `Plan::Indexed`) into our stealable `WorkerDeque` so
+                // multi-window Parquet and zoned Vortex plans coalesce into a single RTT!
+                // Skip when `priority_order` or any dynamic filter conjunct is active (Top-K /
+                // HashJoin dynamic pruning): zones queued on `frontier` must wait for the first
+                // batch to tighten the dynamic threshold before later zones are admitted.
+                if self.priority_order.is_none()
+                    && !self.has_any_dynamic_conjunct()
+                    && let Some((work, satisfaction, retained_evidence)) =
+                        self.frontier.pop_front_if(|front_rs, is_lazy_scout| {
+                            let lazy_ok = active_lazy_scouts == 0 || !is_lazy_scout;
+                            let ob_ok = self
+                                .output
+                                .order_buffer()
+                                .is_none_or(|ob| ob.try_admit(front_rs).is_ok());
+                            lazy_ok && !self.is_past_limit_cutoff(front_rs) && ob_ok
+                        })
+                {
+                    let prev_pending = pending_count;
+                    let was_scout = matches!(work, FrontierWork::Scout(_));
+                    admitted_any = true;
+                    match work {
+                        FrontierWork::Lease(mut lease) => {
+                            if lease.lease_evidence.is_empty() && !retained_evidence.is_empty() {
+                                lease.lease_evidence = retained_evidence;
+                            }
+                            self.start_lease(LeaseState::new(lease, satisfaction), true)?;
+                        }
+                        FrontierWork::Scout(scout) => {
+                            self.expand_scout(scout, satisfaction, retained_evidence, true)?;
+                        }
+                    }
+                    let now_pending = self
+                        .slots
+                        .iter()
+                        .filter(|s| s.is_pending())
+                        .count()
+                        .saturating_add(self.deque.summary().pending_count);
+                    if now_pending == prev_pending {
+                        if !was_scout || self.frontier.peek_front_row_start().is_none() {
+                            zero_io_lookahead_admits += 1;
+                        }
+                    } else if has_ready_emit && !initial_has_pending_io {
+                        launched_bg_wave = true;
+                    }
+                    continue;
+                }
+
                 // Claim next lookahead chunk into our stealable `WorkerDeque` so contiguous small
                 // chunks coalesce into 1 `PhysicalRead` while remaining stealable by idle peers!
                 let Some(top_run) = self.local_runs.last().cloned() else {
@@ -2487,7 +2536,9 @@ impl Worker {
                     .count()
                     .saturating_add(self.deque.summary().pending_count);
                 if now_pending == prev_pending {
-                    zero_io_lookahead_admits += 1;
+                    if self.frontier.peek_front_row_start().is_none() {
+                        zero_io_lookahead_admits += 1;
+                    }
                 } else if has_ready_emit && !initial_has_pending_io {
                     launched_bg_wave = true;
                 }

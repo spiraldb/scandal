@@ -21,6 +21,14 @@ use crate::sync::SpanGuard;
 
 use super::{dtype_contains_list, masks_for_plan, slice_and_shift_rows, step_list_element_masks};
 
+/// Speculative Wave-1 element prefetch candidate for one unresolved [`Plan::List`] node.
+pub(crate) struct SpeculativeListCandidate {
+    pub(crate) live_rows_len: u64,
+    pub(crate) list_row_count: u64,
+    pub(crate) single_segment_elements: bool,
+    pub(crate) reqs: Vec<IoRequest>,
+}
+
 /// Wave-1 resolved state for one [`Plan::List`] node within a lease: holds the exact
 /// element rows to fetch in Wave 2 alongside pre-rebased/compacted offsets and validity so Wave 2
 /// coalesces all list elements into one `ReadBatch` and final decode just calls `ListArray::try_new`.
@@ -494,6 +502,199 @@ impl LeaseState {
         }
     }
 
+    /// Collects speculative Wave-1 element read candidates for unresolved [`Plan::List`] nodes
+    /// reached under `cols` (recursing through nested `List<Struct<List<...>>>` subtrees).
+    pub(crate) fn collect_speculative_list_candidates(
+        &self,
+        blueprint: &Blueprint,
+        plan: &Plan,
+        rows: &RowSet,
+        cols: &ColMask,
+        out: &mut Vec<SpeculativeListCandidate>,
+    ) -> VortexResult<()> {
+        let masks = masks_for_plan(plan, cols);
+        if masks.is_empty() || rows.is_empty() || !dtype_contains_list(plan.dtype()) {
+            return Ok(());
+        }
+        self.collect_speculative_list_candidates_at_path(
+            blueprint,
+            plan,
+            rows,
+            &masks,
+            &PlanPath::root(),
+            true,
+            out,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn collect_speculative_list_candidates_at_path(
+        &self,
+        blueprint: &Blueprint,
+        plan: &Plan,
+        rows: &RowSet,
+        masks: &[FieldMask],
+        plan_path: &PlanPath,
+        is_root: bool,
+        out: &mut Vec<SpeculativeListCandidate>,
+    ) -> VortexResult<()> {
+        if masks.is_empty() || rows.is_empty() || !dtype_contains_list(plan.dtype()) {
+            return Ok(());
+        }
+        match plan {
+            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => self
+                .collect_speculative_list_candidates_at_path(
+                    blueprint, data, rows, masks, plan_path, is_root, out,
+                ),
+            Plan::Struct { fields, .. } => {
+                let sf_opt = fields.dtype().as_struct_fields_opt();
+                for (idx, child) in fields.fields(masks)? {
+                    let child_masks = match sf_opt.and_then(|sf| sf.field_name(idx)) {
+                        Some(name) => FieldMaskOps::step(masks, &Field::Name(name.clone())),
+                        None => vec![FieldMask::All],
+                    };
+                    if is_root && child_masks.iter().any(FieldMask::matches_all) {
+                        let slot = blueprint.slot_for_field_id(FieldId(idx));
+                        if self.col_cache.get(slot, rows).is_some() {
+                            continue;
+                        }
+                    }
+                    let next_path =
+                        plan_path.push(PlanStep::Field(u32::try_from(idx).unwrap_or(u32::MAX)));
+                    self.collect_speculative_list_candidates_at_path(
+                        blueprint,
+                        &child,
+                        rows,
+                        &child_masks,
+                        &next_path,
+                        false,
+                        out,
+                    )?;
+                }
+                Ok(())
+            }
+            Plan::Concat { children, .. } => {
+                if children.len() == 1 {
+                    let child_path = plan_path.push(PlanStep::Child(0));
+                    return self.collect_speculative_list_candidates_at_path(
+                        blueprint,
+                        &children[0],
+                        rows,
+                        masks,
+                        &child_path,
+                        is_root,
+                        out,
+                    );
+                }
+                let Some(bounds) = rows.bounds() else {
+                    return Ok(());
+                };
+                let mut offset = 0_u64;
+                for (i, child) in children.iter().enumerate() {
+                    let child_len = child.row_count();
+                    let end = offset.saturating_add(child_len);
+                    if end <= bounds.start {
+                        offset = end;
+                        continue;
+                    }
+                    if offset >= bounds.end {
+                        break;
+                    }
+                    let shifted = slice_and_shift_rows(rows, &bounds, offset, end);
+                    if !shifted.is_empty() {
+                        let child_path =
+                            plan_path.push(PlanStep::Child(u32::try_from(i).unwrap_or(u32::MAX)));
+                        self.collect_speculative_list_candidates_at_path(
+                            blueprint,
+                            child,
+                            &shifted,
+                            masks,
+                            &child_path,
+                            is_root,
+                            out,
+                        )?;
+                    }
+                    offset = end;
+                }
+                Ok(())
+            }
+            Plan::Sequence(seq) => {
+                let Some(bounds) = rows.bounds() else {
+                    return Ok(());
+                };
+                let start_idx = seq.child_index_at_row(bounds.start).unwrap_or(seq.len());
+                for i in start_idx..seq.len() {
+                    let cr = seq.child_row_range(i);
+                    if cr.start >= bounds.end {
+                        break;
+                    }
+                    let shifted = slice_and_shift_rows(rows, &bounds, cr.start, cr.end);
+                    if !shifted.is_empty() {
+                        let child = seq.materialize(i, None)?;
+                        let child_path =
+                            plan_path.push(PlanStep::Child(u32::try_from(i).unwrap_or(u32::MAX)));
+                        self.collect_speculative_list_candidates_at_path(
+                            blueprint,
+                            &child,
+                            &shifted,
+                            masks,
+                            &child_path,
+                            is_root,
+                            out,
+                        )?;
+                    }
+                }
+                Ok(())
+            }
+            Plan::List {
+                row_count,
+                elements,
+                ..
+            } => {
+                let elem_masks = step_list_element_masks(masks);
+                let elem_path = plan_path.push(PlanStep::ListElements);
+                if let Some(resolved) = self.get_resolved_list(plan_path, rows) {
+                    if !resolved.elem_rows.is_empty() {
+                        self.collect_speculative_list_candidates_at_path(
+                            blueprint,
+                            elements,
+                            &resolved.elem_rows,
+                            &elem_masks,
+                            &elem_path,
+                            false,
+                            out,
+                        )?;
+                    }
+                    return Ok(());
+                }
+                let elem_total = elements.row_count();
+                if elem_total == 0 {
+                    return Ok(());
+                }
+                let all_elem_rows = RowSet::from_range(0..elem_total);
+                let mut elem_reqs = Vec::new();
+                collect_all_nested_leaf_reads(
+                    elements,
+                    &all_elem_rows,
+                    &elem_masks,
+                    &mut elem_reqs,
+                )?;
+                if !elem_reqs.is_empty() {
+                    let single_segment_elements =
+                        is_single_segment_plan(elements, &all_elem_rows, &elem_masks);
+                    out.push(SpeculativeListCandidate {
+                        live_rows_len: rows.len(),
+                        list_row_count: *row_count,
+                        single_segment_elements,
+                        reqs: elem_reqs,
+                    });
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub(crate) fn collect_uncached_nested_nodes(
         &self,
         blueprint: &Blueprint,
@@ -940,5 +1141,179 @@ impl LeaseState {
                 Ok(offset_reqs.iter().all(|r| bufs.get_request(r).is_some()))
             }
         }
+    }
+}
+
+/// Recursively collects every physical leaf [`IoRequest`] required by `plan` over `rows` & `masks`,
+/// stepping through nested `Plan::Struct`, `Plan::Dict`, `Plan::Concat`, `Plan::Sequence`, and
+/// inner `Plan::List` (`offsets` + `validity` + `elements`) so doubly-nested lists can collapse
+/// into a single S3 RTT when approved by [`crate::kernel::LateMatCostGate`].
+fn collect_all_nested_leaf_reads(
+    plan: &Plan,
+    rows: &RowSet,
+    masks: &[FieldMask],
+    out: &mut Vec<IoRequest>,
+) -> VortexResult<()> {
+    if masks.is_empty() || rows.is_empty() {
+        return Ok(());
+    }
+    match plan {
+        Plan::Leaf(leaf) => {
+            leaf.reads(rows, out);
+            Ok(())
+        }
+        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
+            collect_all_nested_leaf_reads(data, rows, masks, out)
+        }
+        Plan::Dict { codes, values, .. } => {
+            collect_all_nested_leaf_reads(codes, rows, &[FieldMask::All], out)?;
+            let val_rows = RowSet::from_range(0..values.row_count());
+            collect_all_nested_leaf_reads(values, &val_rows, masks, out)
+        }
+        Plan::Struct { fields, .. } => {
+            let sf_opt = fields.dtype().as_struct_fields_opt();
+            for (idx, child) in fields.fields(masks)? {
+                let child_masks = match sf_opt.and_then(|sf| sf.field_name(idx)) {
+                    Some(name) => FieldMaskOps::step(masks, &Field::Name(name.clone())),
+                    None => vec![FieldMask::All],
+                };
+                collect_all_nested_leaf_reads(&child, rows, &child_masks, out)?;
+            }
+            if fields.dtype().is_nullable()
+                && let Some(val_plan) = fields.validity()?
+            {
+                collect_all_nested_leaf_reads(&val_plan, rows, &[FieldMask::All], out)?;
+            }
+            Ok(())
+        }
+        Plan::Concat { children, .. } => {
+            let Some(bounds) = rows.bounds() else {
+                return Ok(());
+            };
+            let mut offset = 0_u64;
+            for child in children {
+                let child_len = child.row_count();
+                let end = offset.saturating_add(child_len);
+                if end <= bounds.start {
+                    offset = end;
+                    continue;
+                }
+                if offset >= bounds.end {
+                    break;
+                }
+                let shifted = slice_and_shift_rows(rows, &bounds, offset, end);
+                if !shifted.is_empty() {
+                    collect_all_nested_leaf_reads(child, &shifted, masks, out)?;
+                }
+                offset = end;
+            }
+            Ok(())
+        }
+        Plan::Sequence(seq) => {
+            let Some(bounds) = rows.bounds() else {
+                return Ok(());
+            };
+            let start_idx = seq.child_index_at_row(bounds.start).unwrap_or(seq.len());
+            for i in start_idx..seq.len() {
+                let cr = seq.child_row_range(i);
+                if cr.start >= bounds.end {
+                    break;
+                }
+                let shifted = slice_and_shift_rows(rows, &bounds, cr.start, cr.end);
+                if !shifted.is_empty() {
+                    let child = seq.materialize(i, None)?;
+                    collect_all_nested_leaf_reads(&child, &shifted, masks, out)?;
+                }
+            }
+            Ok(())
+        }
+        Plan::List {
+            row_count,
+            offsets,
+            elements,
+            validity,
+            ..
+        } => {
+            let Some(bounds) = rows.bounds() else {
+                return Ok(());
+            };
+            let lo = bounds.start.min(*row_count);
+            let hi = bounds.end.min(*row_count);
+            if lo < hi {
+                let off_rows = RowSet::from_range(lo..(hi + 1));
+                collect_all_nested_leaf_reads(offsets, &off_rows, &[FieldMask::All], out)?;
+                if let Some(val_plan) = validity {
+                    let val_rows = RowSet::from_range(lo..hi);
+                    collect_all_nested_leaf_reads(val_plan, &val_rows, &[FieldMask::All], out)?;
+                }
+            }
+            let elem_total = elements.row_count();
+            if elem_total > 0 {
+                let elem_masks = step_list_element_masks(masks);
+                let all_elem_rows = RowSet::from_range(0..elem_total);
+                collect_all_nested_leaf_reads(elements, &all_elem_rows, &elem_masks, out)?;
+            }
+            Ok(())
+        }
+        Plan::Nested(_) | Plan::Lazy(_) => Ok(()),
+    }
+}
+
+/// Returns `true` when every leaf column in `plan` over `rows` & `masks` emits at most 1 physical
+/// read segment (not split across multi-page leaves or multi-chunk `Plan::Concat`/`Plan::Sequence`),
+/// meaning any non-empty parent selection must read the entire element segment (`0` wasted bytes).
+fn is_single_segment_plan(plan: &Plan, rows: &RowSet, masks: &[FieldMask]) -> bool {
+    match plan {
+        Plan::Leaf(leaf) => {
+            let mut probe = Vec::new();
+            leaf.reads(rows, &mut probe);
+            probe.len() <= 1
+        }
+        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
+            is_single_segment_plan(data, rows, masks)
+        }
+        Plan::Concat { children, .. } => {
+            children.len() <= 1
+                && children
+                    .first()
+                    .is_none_or(|c| is_single_segment_plan(c, rows, masks))
+        }
+        Plan::Sequence(seq) => {
+            seq.is_empty()
+                || (seq.len() == 1
+                    && seq
+                        .materialize(0, None)
+                        .is_ok_and(|c| is_single_segment_plan(&c, rows, masks)))
+        }
+        Plan::Dict { codes, values, .. } => {
+            let val_rows = RowSet::from_range(0..values.row_count());
+            is_single_segment_plan(codes, rows, &[FieldMask::All])
+                && is_single_segment_plan(values, &val_rows, masks)
+        }
+        Plan::Struct { fields, .. } => {
+            let sf_opt = fields.dtype().as_struct_fields_opt();
+            fields.fields(masks).is_ok_and(|cols| {
+                cols.into_iter().all(|(idx, child)| {
+                    let sub = match sf_opt.and_then(|sf| sf.field_name(idx)) {
+                        Some(name) => FieldMaskOps::step(masks, &Field::Name(name.clone())),
+                        None => vec![FieldMask::All],
+                    };
+                    is_single_segment_plan(&child, rows, &sub)
+                })
+            })
+        }
+        Plan::List {
+            row_count,
+            offsets,
+            elements,
+            ..
+        } => {
+            let off_rows = RowSet::from_range(0..row_count.saturating_add(1));
+            let elem_rows = RowSet::from_range(0..elements.row_count());
+            let elem_masks = step_list_element_masks(masks);
+            is_single_segment_plan(offsets, &off_rows, &[FieldMask::All])
+                && is_single_segment_plan(elements, &elem_rows, &elem_masks)
+        }
+        Plan::Nested(_) | Plan::Lazy(_) => false,
     }
 }
