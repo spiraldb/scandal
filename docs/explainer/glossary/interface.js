@@ -39,6 +39,6 @@ SCANDAL_GLOSSARY.define("interface", {
     where: "interface.html#pull", code: "" },
   "host-adapter": { def: "The code that binds ScanDAL to one query engine: it translates the engine's expressions into a request, opens files into plans, drives workers and hands arrays to the engine in its own vector format.",
     where: "interface.html#embed", code: "" },
-  "order-mode": { def: "The ordering contract a scan is opened with. Unordered emits batches as workers finish them; RowOrdered buffers them back into row order.",
+  "order-mode": { def: "The ordering contract a scan is opened with. Unordered emits batches as workers finish them; RowOrdered buffers them back into row order; Reverse does the same from the last row, reversing each batch. WorkerOrdered behaves as Unordered.",
     where: "interface.html#limit", code: "OrderMode" }
 });

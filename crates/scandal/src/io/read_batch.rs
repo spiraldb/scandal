@@ -17,7 +17,7 @@ use super::types::{IoIntent, IoRequest, MemoryPlacement, Priority, ReadTarget};
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct BatchSlotId(pub u32);
 
-/// Single-allocation batch completion collector (`DESIGN.md` §3.4, §6 `R12`, `S2`).
+/// Single-allocation batch completion collector (`DESIGN.md` §6 `R12`, `S2`).
 ///
 /// Replaces `futures::future::try_join_all` (which allocates $C$ futures and re-polls all $C$ slots
 /// in $O(C^2)$ on every wakeup across 5,000 projected columns!). `ReadBatch` allocates ONE

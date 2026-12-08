@@ -65,7 +65,7 @@ const q = (k) => D.canon[k].v;
 const near = (a, b, tol) => Math.abs(a - b) <= tol;
 (near(q("q6.s3.df_parquet.ms") / q("q6.s3.scandal_pq.ms"), q("q6.s3.speedup_pq"), 0.01) ? ok : fail)("q6.s3.speedup_pq = df_parquet.ms / scandal_pq.ms");
 (near(q("q6.s3.df_parquet.ms") / q("q6.s3.scandal_vx.ms"), q("q6.s3.speedup_vx"), 0.01) ? ok : fail)("q6.s3.speedup_vx = df_parquet.ms / scandal_vx.ms");
-(near(q("q6.s3.scandal_vx.ms") / q("q6.s3.scandal_pq.ms"), q("q6.s3.pq_vs_vx_ratio"), 0.01) ? ok : fail)("q6.s3.pq_vs_vx_ratio = scandal_vx.ms / scandal_pq.ms");
+(near(q("q6.s3.scandal_pq.ms") / q("q6.s3.scandal_vx.ms"), q("q6.s3.vx_vs_pq_ratio"), 0.01) ? ok : fail)("q6.s3.vx_vs_pq_ratio = scandal_pq.ms / scandal_vx.ms");
 (near(q("q6.nvme.scandal_pq.ms") / q("q6.nvme.scandal_vx.ms"), q("q6.nvme.vx_vs_pq_ratio"), 0.01) ? ok : fail)("q6.nvme.vx_vs_pq_ratio = pq.ms / vx.ms");
 const q6row = D.tpch.perQuery[5];
 (q6row.s3.df_parquet_ms === q("q6.s3.df_parquet.ms") && q6row.s3.pq_gets === q("q6.s3.scandal_pq.gets") && q6row.s3.vx_gets === q("q6.s3.scandal_vx.gets") && q6row.s3.df_parquet_gets === q("q6.s3.df_parquet.gets") ? ok : fail)("tpch.perQuery Q6 row agrees with the q6.s3 canon keys");

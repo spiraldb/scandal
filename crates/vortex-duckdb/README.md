@@ -2,6 +2,8 @@
 
 User documentation is on the [docs website](https://docs.vortex.dev/user-guide/duckdb).
 
+> **In this repository** this crate is a vendored copy of upstream `vortex-duckdb`, used by `scandal-duckdb` (linked `libduckdb`, handle types, `ArrayExporter`, `DuckDbAllocator`) and by the DuckDB benchmark examples. It is excluded from the workspace, so build and test it with `--manifest-path crates/vortex-duckdb/Cargo.toml` rather than `-p vortex-duckdb`. The sqllogictest crate and the `duckdb-vortex` release steps below refer to the upstream Vortex repository.
+
 ## Build
 
 Install `ninja`, `cmake`, and a C++20 compiler.

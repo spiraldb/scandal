@@ -1,6 +1,6 @@
 # Upstream Vortex Feature Requests & Bugfixes
 
-Running log of upstream Vortex API gaps, performance traps, and resolved friction points discovered while building `vortex-scan` (`scandal`) against `vortex` rev `abf3b3aaf` (updated 2026-12-05).
+Running log of upstream Vortex API gaps, performance traps, and resolved friction points discovered while building ScanDAL (`crates/scandal`) against `vortex` rev `abf3b3aaf` (updated 2026-12-05). The workspace now pins rev `f76cabae` (`Cargo.toml`); entries below cite `abf3b3aaf` file:line locations and have not been re-checked against the new rev.
 
 ---
 

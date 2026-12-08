@@ -2,7 +2,7 @@
 // Each def: at most 40 words, plain text. "where" is the chapter section that defines the term.
 SCANDAL_GLOSSARY.define("why", {
   "footer": { def: "The metadata block at the end of a Parquet or Vortex file: schema, the byte location of every column chunk or segment, and statistics. A reader fetches it before it can plan any other read.", where: "why.html#footer", code: "" },
-  "row-group": { def: "A horizontal slice of a Parquet file, holding one column chunk per column. The benchmark lineitem file has 49 row groups of 122,880 rows.", where: "why.html#row-groups", code: "" },
+  "row-group": { def: "A horizontal slice of a Parquet file, holding one column chunk per column. The headline lineitem file has 7 row groups: six of 1,000,000 rows and one of 8.", where: "why.html#row-groups", code: "" },
   "column-chunk": { def: "The contiguous bytes of one column within one Parquet row group. It is the unit a reader fetches when it projects a column, and it is split into pages.", where: "why.html#row-groups", code: "" },
   "page": { def: "The unit Parquet encodes and compresses inside a column chunk. An optional page index stores per-page statistics and offsets; page boundaries differ from column to column.", where: "why.html#pushdown", code: "" },
   "statistics": { def: "Summaries a file stores for a run of rows of one column, such as minimum, maximum, null count and NaN count. A reader compares them with a filter to skip rows without reading them.", where: "why.html#row-groups", code: "ZoneStats" },

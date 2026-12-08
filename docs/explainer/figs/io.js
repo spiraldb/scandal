@@ -4,13 +4,13 @@
   var KiB = 1024, MiB = 1024 * KiB;
 
   // ---------------------------------------------------------------- live coalescing rule
-  // Port of DemandIndex::plan_coalesced_range (crates/scandal/src/io/scheduler/demand.rs:212) at
-  // b73d573, alignment taken as 1 byte. `wanted` is the object's wanted list sorted by offset; it
+  // Port of DemandIndex::plan_coalesced_range (crates/scandal/src/io/scheduler/demand.rs:211) at
+  // f5a1577, alignment taken as 1 byte. `wanted` is the object's wanted list sorted by offset; it
   // includes the seed and any announced ranges. Right pass from the seed, then left pass:
   //  - stop at the first candidate whose gap from the current edge exceeds cfg.gap (distance);
   //  - skip, without stopping, a candidate that would make the read longer than cfg.max;
   //  - bridge a gap <= cfg.ucond (unconditional_gap) always; a wider gap only if the merged span is
-  //    at most twice the union of member bytes (within_member_waste_budget, demand.rs:366);
+  //    at most twice the union of member bytes (within_member_waste_budget, demand.rs:335);
   //  - a guard-rejected candidate is remembered (skipped_right / skipped_left) and joins the read if
   //    a later candidate on that side is accepted.
   // A seed of at least cfg.max is read alone. Absorbed members leave `wanted`.
@@ -84,14 +84,23 @@
   })();
 
   // ======================================================================= F6.1
-  // Byte offsets of the four Q6 column chunks in row groups 12-14 of the benchmark's Parquet
-  // lineitem file (target/bench-data/tpch_sf1_v3/parquet/lineitem.parquet, read with DuckDB's
-  // parquet_metadata). Row groups 12-22 survive Q6's date filter; three are drawn.
-  var Q6PQ = [
-    [12, "l_quantity", 19353297, 86320], [12, "l_extendedprice", 19439617, 374996], [12, "l_discount", 19814613, 41104], [12, "l_shipdate", 19876550, 93013],
-    [13, "l_quantity", 20907382, 85938], [13, "l_extendedprice", 20993320, 375576], [13, "l_discount", 21368896, 41136], [13, "l_shipdate", 21431087, 93411],
-    [14, "l_quantity", 22466675, 85600], [14, "l_extendedprice", 22552275, 375095], [14, "l_discount", 22927370, 41085], [14, "l_shipdate", 22989489, 93276]
-  ];
+  // Byte offsets of the four Q6 column chunks in the benchmark's Parquet lineitem files, read with
+  // DuckDB's parquet_metadata (dictionary page offset, total compressed size).
+  //  - rg1m: target/bench-data/tpch_sf1_rg1m/parquet/lineitem.parquet, 1,000,000-row row groups, the
+  //    S3 headline file. Q6 keeps row groups 1 and 2 (0-based) of 7; both are drawn.
+  //  - rg122k: target/bench-data/tpch_sf1_v3/parquet/lineitem.parquet, 122,880-row row groups, the
+  //    generator's default. Q6 keeps row groups 12-22; three are drawn.
+  var FILES = {
+    rg1m: { rgs: [1, 2], name: "1,000,000-row row groups", chunks: [
+      [1, "l_quantity", 16550292, 699508], [1, "l_extendedprice", 17249800, 2882063], [1, "l_discount", 20131863, 333908], [1, "l_shipdate", 20635815, 827832],
+      [2, "l_quantity", 28317870, 704782], [2, "l_extendedprice", 29022652, 2881749], [2, "l_discount", 31904401, 333887], [2, "l_shipdate", 32425628, 827381]
+    ] },
+    rg122k: { rgs: [12, 13, 14], name: "122,880-row row groups", chunks: [
+      [12, "l_quantity", 19353297, 86320], [12, "l_extendedprice", 19439617, 374996], [12, "l_discount", 19814613, 41104], [12, "l_shipdate", 19876550, 93013],
+      [13, "l_quantity", 20907382, 85938], [13, "l_extendedprice", 20993320, 375576], [13, "l_discount", 21368896, 41136], [13, "l_shipdate", 21431087, 93411],
+      [14, "l_quantity", 22466675, 85600], [14, "l_extendedprice", 22552275, 375095], [14, "l_discount", 22927370, 41085], [14, "l_shipdate", 22989489, 93276]
+    ] }
+  };
   var SHORT = { l_quantity: "qty", l_extendedprice: "price", l_discount: "disc", l_shipdate: "ship" };
   var LAYOUTS = {
     q6: { cols: ["l_shipdate", "l_discount", "l_quantity", "l_extendedprice"],
@@ -111,9 +120,10 @@
 
   Fig.mount("fig-coalesce", function (ctx) {
     var segs = ctx.root.querySelectorAll(".seg");
-    var preset = Fig.seg(segs[0], function () { draw(); });
-    var layout = Fig.seg(segs[1], function () { draw(); });
-    var ann = Fig.seg(segs[2], function () { draw(); });
+    var file = Fig.seg(segs[0], function () { draw(); });
+    var preset = Fig.seg(segs[1], function () { draw(); });
+    var layout = Fig.seg(segs[2], function () { draw(); });
+    var ann = Fig.seg(segs[3], function () { draw(); });
     var slider = ctx.root.querySelector('input[type="range"]'), ttfbOut = ctx.root.querySelector('[data-role="ttfb"]');
     if (slider) slider.addEventListener("input", function () { if (ttfbOut) ttfbOut.textContent = slider.value; readout(null); });
     var state = null;
@@ -126,10 +136,12 @@
     ctx.root.addEventListener("fig:select", function (ev) { readout(ev.detail ? ev.detail._read : null); });
 
     function draw() {
-      if (!preset.value || !layout.value || !ann.value) return;
+      if (!file.value || !preset.value || !layout.value || !ann.value) return;
+      var F = FILES[file.value() || "rg1m"], Q6PQ = F.chunks;
       var cfg = PRESETS[preset.value() || "df"], L = LAYOUTS[layout.value() || "q6"], announce = ann.value() !== "off";
       var ranges = Q6PQ.filter(function (q) { return L.cols.indexOf(q[1]) >= 0; }).map(function (q) { return { rg: q[0], col: q[1], off: q[2], len: q[3] }; });
-      var lo = Q6PQ[0][2] - 40 * KiB, hi = Q6PQ[Q6PQ.length - 1][2] + Q6PQ[Q6PQ.length - 1][3] + 40 * KiB;
+      var pad = (Q6PQ[Q6PQ.length - 1][2] + Q6PQ[Q6PQ.length - 1][3] - Q6PQ[0][2]) / 40;
+      var lo = Q6PQ[0][2] - pad, hi = Q6PQ[Q6PQ.length - 1][2] + Q6PQ[Q6PQ.length - 1][3] + pad;
       var res = schedule(ranges, L.rounds, announce, cfg);
       state = { cfg: cfg, res: res, ranges: ranges, L: L };
       var el = Fig.svg(ctx.stage), W = el.w, H = el.h;
@@ -164,7 +176,7 @@
         el("rect", { x: x(h.r.off), y: top + h.round * rowH + 3, width: Math.max(2, x(h.r.off + h.r.len) - x(h.r.off)), height: rowH - 9, rx: 2, "class": "is-pair" });
       });
       if (!narrow) el("text", { x: 0, y: stripY + stripH / 2 + 4, text: "file bytes" });
-      [12, 13, 14].forEach(function (rg) {
+      F.rgs.forEach(function (rg) {
         var q = Q6PQ.filter(function (z) { return z[0] === rg; }), s = q[0][2], e = q[3][2] + q[3][3];
         el("text", { x: (x(s) + x(e)) / 2, y: stripY + stripH + 14, "text-anchor": "middle", "class": "mono ink", text: narrow ? "rg " + rg : "row group " + rg });
       });
@@ -200,6 +212,7 @@
         { label: "Bytes read", value: Fig.fmt.bytes(bytes) },
         { label: "Gap bytes", value: Fig.fmt.bytes(gap) },
         { label: "Rounds × first byte + transfer", value: "≈ " + Fig.fmt.ms(ms) },
+        { note: "The estimate runs the rounds one after another and charges every byte; the measured run starts with a few MiB of bandwidth already in the bucket, so it is an upper bound, not a prediction." },
         { note: "At " + ttfb() + " ms a gap below " + Fig.fmt.bytes(breakEven) + " is cheaper to read than a new request; " + cfg.name + " bridges up to " + Fig.fmt.bytes(cfg.gap) + (cfg.ucond < cfg.gap ? ", and gaps over " + Fig.fmt.bytes(cfg.ucond) + " only if the read stays within 2× its wanted bytes." : ", unconditionally.") }
       ]);
     }

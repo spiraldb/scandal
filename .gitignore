@@ -4,3 +4,6 @@ target/
 .claude/
 crates/vortex-duckdb/duckdb
 .wrangler/
+
+# Local tool history
+.history

@@ -1456,7 +1456,7 @@ impl NonNullPackHelper {
     }
 }
 
-// --- The ONLY 6 traits in the entire engine (strictly at format/storage plug-in seams) ---
+// --- The ONLY 7 traits in the entire engine (strictly at format/storage plug-in seams) ---
 
 pub trait LeafNode: Send + Sync + fmt::Debug + 'static {
     fn row_count(&self) -> u64;
