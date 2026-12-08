@@ -102,6 +102,10 @@ harness = false
 name = "optimizer_rules_bench"
 harness = false
 
+[[bench]]
+name = "nested_s3_bench"
+harness = false
+
 [[bin]]
 name = "r2_proxy"
 path = "src/bin/r2_proxy.rs"

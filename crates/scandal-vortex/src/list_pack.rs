@@ -23,7 +23,7 @@ use vortex_session::VortexSession;
 use scandal::io::{
     IoRequest, MemoryPlacement, Priority, ReadBatchBuilder, ReadBatchStep, ReadTarget,
 };
-use scandal::kernel::RowSet;
+use scandal::kernel::{ObjectLatencyProfile, RowSet};
 use scandal::morsel::{CanonicalSlots, ColumnCache};
 use scandal::plan::{EvalCx, Field, FieldMask, FieldMaskOps, IoCx, NestedNode, Plan, ReadBuffers};
 
@@ -257,6 +257,7 @@ impl NestedNode for VortexListViewNestedNode {
         let masks_owned = masks.to_vec();
         let elem_masks = step_element_masks(masks);
         let scheduler = Arc::clone(io.scheduler());
+        let late_mat_gate = io.late_mat_gate();
         Box::pin(async move {
             let projected_dtype = FieldMaskOps::project_dtype(&self.dtype, &masks_owned);
             let DType::List(elem_dtype, nullability) = &projected_dtype else {
@@ -271,26 +272,103 @@ impl NestedNode for VortexListViewNestedNode {
             let scope = scheduler.scope();
             let mut owned_sess = scheduler.session(&scope);
             let mut sub_io = IoCx::new(&scheduler, &mut owned_sess, Some(&scope));
+            sub_io.set_late_mat_gate(late_mat_gate);
 
             let all_masks = [FieldMask::All];
-            let offsets_arr = execute_subplan_sans_io(
+            // Batch Wave-1 reads (`offsets` + `sizes` + `validity`) into ONE `ReadBatch` wave
+            // instead of 3 sequential RTTs, and speculatively include `elements` in the same
+            // Wave-1 batch when the active `LateMatCostGate` approves on high-RTT storage.
+            let mut wave1_reqs = Vec::new();
+            collect_subplan_leaf_reads(&self.offsets, &rows, &all_masks, false, &mut wave1_reqs)?;
+            collect_subplan_leaf_reads(&self.sizes, &rows, &all_masks, false, &mut wave1_reqs)?;
+            if let Some(val_plan) = &self.validity {
+                collect_subplan_leaf_reads(val_plan, &rows, &all_masks, false, &mut wave1_reqs)?;
+            }
+            let total_elems = self.elements.row_count();
+            if total_elems > 0 {
+                let all_elem_rows = RowSet::from_range(0..total_elems);
+                let mut elem_reqs = Vec::new();
+                collect_subplan_leaf_reads(
+                    &self.elements,
+                    &all_elem_rows,
+                    &elem_masks,
+                    true,
+                    &mut elem_reqs,
+                )?;
+                let mut unique_elem_reqs: Vec<IoRequest> = Vec::new();
+                for req in elem_reqs {
+                    let placement = req.placement();
+                    if let Some(existing) = wave1_reqs
+                        .iter_mut()
+                        .chain(unique_elem_reqs.iter_mut())
+                        .find(|r| r.target == req.target && r.placement() == placement)
+                    {
+                        if req.alignment() > existing.alignment() {
+                            *existing = existing.with_alignment(req.alignment());
+                        }
+                        if req.scope_retain() && !existing.scope_retain() {
+                            *existing = existing.with_scope_retain(true);
+                        }
+                        continue;
+                    }
+                    unique_elem_reqs.push(req);
+                }
+                if !unique_elem_reqs.is_empty() {
+                    let elem_bytes: u64 = unique_elem_reqs
+                        .iter()
+                        .map(|r| r.target.read.len() as u64)
+                        .fold(0_u64, u64::saturating_add);
+                    let obj_id = unique_elem_reqs[0].target.object;
+                    let profile = scheduler
+                        .latency_profile(obj_id)
+                        .unwrap_or_else(ObjectLatencyProfile::in_memory);
+                    let headroom = scheduler.prefetch_headroom_bytes() as u64;
+                    let single_seg =
+                        is_single_segment_subplan(&self.elements, &all_elem_rows, &elem_masks);
+                    if late_mat_gate
+                        .evaluate_list_elements_prefetch(
+                            profile,
+                            elem_bytes,
+                            rows.len(),
+                            self.row_count,
+                            single_seg,
+                            headroom,
+                            1,
+                        )
+                        .should_fuse()
+                    {
+                        wave1_reqs.extend(unique_elem_reqs);
+                    }
+                }
+            }
+            let wave1_bufs = fetch_leaf_buffers(&wave1_reqs, &mut sub_io).await?;
+
+            let offsets_arr = execute_subplan_with_bufs(
                 &self.offsets,
                 &rows,
                 &all_masks,
                 &self.session,
+                &wave1_bufs,
                 &mut sub_io,
             )
             .await?;
-            let sizes_arr =
-                execute_subplan_sans_io(&self.sizes, &rows, &all_masks, &self.session, &mut sub_io)
-                    .await?;
+            let sizes_arr = execute_subplan_with_bufs(
+                &self.sizes,
+                &rows,
+                &all_masks,
+                &self.session,
+                &wave1_bufs,
+                &mut sub_io,
+            )
+            .await?;
             let validity_arr = match &self.validity {
                 Some(val_plan) => Some(
-                    execute_subplan_sans_io(
+                    execute_subplan_with_bufs(
                         val_plan,
                         &rows,
                         &all_masks,
                         &self.session,
+                        &wave1_bufs,
                         &mut sub_io,
                     )
                     .await?,
@@ -357,11 +435,33 @@ impl NestedNode for VortexListViewNestedNode {
             let elements_arr = if elem_rows.is_empty() {
                 Canonical::try_empty(elem_dtype.as_ref())?.into_array()
             } else {
-                execute_subplan_sans_io(
+                // Batch any non-speculative Wave-2 element leaf reads not already satisfied by
+                // Wave 1 into ONE Wave-2 RTT (without over-fetching inner `Plan::List` elements
+                // when Wave 1's cost gate declined speculative prefetch).
+                let mut elem_reqs = Vec::new();
+                collect_subplan_leaf_reads(
+                    &self.elements,
+                    &elem_rows,
+                    &elem_masks,
+                    false,
+                    &mut elem_reqs,
+                )?;
+                let missing_elem_reqs: Vec<IoRequest> = elem_reqs
+                    .into_iter()
+                    .filter(|r| wave1_bufs.get_request(r).is_none())
+                    .collect();
+                let elem_bufs = if missing_elem_reqs.is_empty() {
+                    wave1_bufs
+                } else {
+                    let fetched = fetch_leaf_buffers(&missing_elem_reqs, &mut sub_io).await?;
+                    wave1_bufs.merged(fetched)
+                };
+                execute_subplan_with_bufs(
                     &self.elements,
                     &elem_rows,
                     &elem_masks,
                     &self.session,
+                    &elem_bufs,
                     &mut sub_io,
                 )
                 .await?
@@ -654,11 +754,222 @@ fn concat_chunk_arrays(
         .map(IntoArray::into_array)
 }
 
-fn execute_subplan_sans_io<'a>(
+fn collect_subplan_leaf_reads(
+    plan: &Plan,
+    rows: &RowSet,
+    masks: &[FieldMask],
+    speculate_list_elements: bool,
+    out: &mut Vec<IoRequest>,
+) -> VortexResult<()> {
+    if masks.is_empty() || rows.is_empty() {
+        return Ok(());
+    }
+    let clipped = rows.intersect(&RowSet::from_range(0..plan.row_count()));
+    if clipped.is_empty() {
+        return Ok(());
+    }
+    match plan {
+        Plan::Leaf(leaf) => {
+            leaf.reads(&clipped, out);
+            Ok(())
+        }
+        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
+            collect_subplan_leaf_reads(data, &clipped, masks, speculate_list_elements, out)
+        }
+        Plan::Dict { codes, values, .. } => {
+            collect_subplan_leaf_reads(
+                codes,
+                &clipped,
+                &[FieldMask::All],
+                speculate_list_elements,
+                out,
+            )?;
+            let all_vals = RowSet::from_range(0..values.row_count());
+            collect_subplan_leaf_reads(values, &all_vals, masks, speculate_list_elements, out)
+        }
+        Plan::Concat { children, .. } => {
+            let mut cur = 0_u64;
+            for child in children {
+                let c_end = cur.saturating_add(child.row_count());
+                let sub_rows = shift_row_set(&clipped, cur, c_end);
+                if !sub_rows.is_empty() {
+                    collect_subplan_leaf_reads(
+                        child,
+                        &sub_rows,
+                        masks,
+                        speculate_list_elements,
+                        out,
+                    )?;
+                }
+                cur = c_end;
+            }
+            Ok(())
+        }
+        Plan::Sequence(seq) => {
+            for idx in 0..seq.len() {
+                let range = seq.child_row_range(idx);
+                let sub_rows = shift_row_set(&clipped, range.start, range.end);
+                if !sub_rows.is_empty() {
+                    let child = seq.materialize(idx, None)?;
+                    collect_subplan_leaf_reads(
+                        &child,
+                        &sub_rows,
+                        masks,
+                        speculate_list_elements,
+                        out,
+                    )?;
+                }
+            }
+            Ok(())
+        }
+        Plan::Struct { fields, .. } => {
+            let sf_opt = fields.dtype().as_struct_fields_opt();
+            for (f_idx, f_plan) in fields.fields(masks)? {
+                let sub_masks = match sf_opt.and_then(|sf| sf.field_name(f_idx)) {
+                    Some(fname) if !masks.iter().any(FieldMask::matches_all) => {
+                        let stepped = FieldMaskOps::step(masks, &Field::Name(fname.clone()));
+                        if stepped.is_empty() {
+                            vec![FieldMask::All]
+                        } else {
+                            stepped
+                        }
+                    }
+                    _ => vec![FieldMask::All],
+                };
+                collect_subplan_leaf_reads(
+                    &f_plan,
+                    &clipped,
+                    &sub_masks,
+                    speculate_list_elements,
+                    out,
+                )?;
+            }
+            if fields.dtype().is_nullable()
+                && let Some(v_plan) = fields.validity()?
+            {
+                collect_subplan_leaf_reads(
+                    &v_plan,
+                    &clipped,
+                    &[FieldMask::All],
+                    speculate_list_elements,
+                    out,
+                )?;
+            }
+            Ok(())
+        }
+        Plan::List {
+            offsets,
+            elements,
+            validity,
+            ..
+        } => {
+            let runs = clipped.to_runs_vec();
+            let mut off_ranges = Vec::with_capacity(runs.len());
+            for r in &runs {
+                if r.start < r.end {
+                    off_ranges.push(r.start..(r.end + 1));
+                }
+            }
+            let off_rows = RowSet::from_ranges(off_ranges);
+            collect_subplan_leaf_reads(
+                offsets,
+                &off_rows,
+                &[FieldMask::All],
+                speculate_list_elements,
+                out,
+            )?;
+            if let Some(vp) = validity {
+                collect_subplan_leaf_reads(
+                    vp,
+                    &clipped,
+                    &[FieldMask::All],
+                    speculate_list_elements,
+                    out,
+                )?;
+            }
+            if speculate_list_elements {
+                let elem_total = elements.row_count();
+                if elem_total > 0 {
+                    let inner_masks = step_element_masks(masks);
+                    let all_elems = RowSet::from_range(0..elem_total);
+                    collect_subplan_leaf_reads(elements, &all_elems, &inner_masks, true, out)?;
+                }
+            }
+            Ok(())
+        }
+        Plan::Nested(_) | Plan::Lazy(_) => Ok(()),
+    }
+}
+
+fn is_single_segment_subplan(plan: &Plan, rows: &RowSet, masks: &[FieldMask]) -> bool {
+    match plan {
+        Plan::Leaf(leaf) => {
+            let mut probe = Vec::new();
+            leaf.reads(rows, &mut probe);
+            probe.len() <= 1
+        }
+        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
+            is_single_segment_subplan(data, rows, masks)
+        }
+        Plan::Concat { children, .. } => {
+            children.len() <= 1
+                && children
+                    .first()
+                    .is_none_or(|c| is_single_segment_subplan(c, rows, masks))
+        }
+        Plan::Sequence(seq) => {
+            seq.is_empty()
+                || (seq.len() == 1
+                    && seq
+                        .materialize(0, None)
+                        .is_ok_and(|c| is_single_segment_subplan(&c, rows, masks)))
+        }
+        Plan::Dict { codes, values, .. } => {
+            let val_rows = RowSet::from_range(0..values.row_count());
+            is_single_segment_subplan(codes, rows, &[FieldMask::All])
+                && is_single_segment_subplan(values, &val_rows, masks)
+        }
+        Plan::Struct { fields, .. } => {
+            let sf_opt = fields.dtype().as_struct_fields_opt();
+            fields.fields(masks).is_ok_and(|cols| {
+                cols.into_iter().all(|(f_idx, f_plan)| {
+                    let sub_masks = match sf_opt.and_then(|sf| sf.field_name(f_idx)) {
+                        Some(fname) if !masks.iter().any(FieldMask::matches_all) => {
+                            let stepped = FieldMaskOps::step(masks, &Field::Name(fname.clone()));
+                            if stepped.is_empty() {
+                                vec![FieldMask::All]
+                            } else {
+                                stepped
+                            }
+                        }
+                        _ => vec![FieldMask::All],
+                    };
+                    is_single_segment_subplan(&f_plan, rows, &sub_masks)
+                })
+            })
+        }
+        Plan::List {
+            row_count,
+            offsets,
+            elements,
+            ..
+        } => {
+            let off_rows = RowSet::from_range(0..row_count.saturating_add(1));
+            let elem_rows = RowSet::from_range(0..elements.row_count());
+            let inner_masks = step_element_masks(masks);
+            is_single_segment_subplan(offsets, &off_rows, &[FieldMask::All])
+                && is_single_segment_subplan(elements, &elem_rows, &inner_masks)
+        }
+        Plan::Nested(_) | Plan::Lazy(_) => false,
+    }
+}
+
+fn execute_subplan_with_bufs<'a>(
     plan: &'a Plan,
     rows: &'a RowSet,
     masks: &'a [FieldMask],
     session: &'a VortexSession,
+    preloaded: &'a ReadBuffers,
     io: &'a mut IoCx<'_>,
 ) -> BoxFuture<'a, VortexResult<ArrayRef>> {
     Box::pin(async move {
@@ -672,15 +983,26 @@ fn execute_subplan_sans_io<'a>(
             Plan::Leaf(leaf) => {
                 let mut reqs = Vec::new();
                 leaf.reads(&clipped, &mut reqs);
-                let bufs = fetch_leaf_buffers(&reqs, io).await?;
+                let missing: Vec<IoRequest> = reqs
+                    .into_iter()
+                    .filter(|r| preloaded.get_request(r).is_none())
+                    .collect();
+                let owned_bufs;
+                let bufs: &ReadBuffers = if missing.is_empty() {
+                    preloaded
+                } else {
+                    let fetched = fetch_leaf_buffers(&missing, io).await?;
+                    owned_bufs = preloaded.clone().merged(fetched);
+                    &owned_bufs
+                };
                 let slots = CanonicalSlots::new();
                 let mut col_cache = ColumnCache::new();
                 let mut eval_cx = EvalCx::new(&slots, &mut col_cache);
-                let decoded = leaf.decode(&clipped, &bufs, &mut eval_cx)?;
+                let decoded = leaf.decode(&clipped, bufs, &mut eval_cx)?;
                 project_array_to_dtype(decoded, &projected_dt, session)
             }
             Plan::Indexed { data, .. } => {
-                execute_subplan_sans_io(data, &clipped, masks, session, io).await
+                execute_subplan_with_bufs(data, &clipped, masks, session, preloaded, io).await
             }
             Plan::Deleted { data, deletes } => {
                 let mut live = clipped;
@@ -700,20 +1022,22 @@ fn execute_subplan_sans_io<'a>(
                 if live.is_empty() {
                     return Canonical::try_empty(&projected_dt).map(IntoArray::into_array);
                 }
-                execute_subplan_sans_io(data, &live, masks, session, io).await
+                execute_subplan_with_bufs(data, &live, masks, session, preloaded, io).await
             }
             Plan::Lazy(lazy) => {
                 let expanded = lazy.expand(masks, io).await?;
-                execute_subplan_sans_io(&expanded, &clipped, masks, session, io).await
+                execute_subplan_with_bufs(&expanded, &clipped, masks, session, preloaded, io).await
             }
             Plan::Nested(nested) => nested.execute(&clipped, masks, io).await,
             Plan::Dict { codes, values, .. } => {
                 let all_masks = [FieldMask::All];
                 let codes_arr =
-                    execute_subplan_sans_io(codes, &clipped, &all_masks, session, io).await?;
+                    execute_subplan_with_bufs(codes, &clipped, &all_masks, session, preloaded, io)
+                        .await?;
                 let all_vals = RowSet::from_range(0..values.row_count());
                 let vals_arr =
-                    execute_subplan_sans_io(values, &all_vals, masks, session, io).await?;
+                    execute_subplan_with_bufs(values, &all_vals, masks, session, preloaded, io)
+                        .await?;
                 DictArray::try_new(codes_arr, vals_arr).map(IntoArray::into_array)
             }
             Plan::Concat { children, .. } => {
@@ -725,7 +1049,10 @@ fn execute_subplan_sans_io<'a>(
                     let sub_rows = shift_row_set(&clipped, cur, c_end);
                     if !sub_rows.is_empty() {
                         chunks.push(
-                            execute_subplan_sans_io(child, &sub_rows, masks, session, io).await?,
+                            execute_subplan_with_bufs(
+                                child, &sub_rows, masks, session, preloaded, io,
+                            )
+                            .await?,
                         );
                     }
                     cur = c_end;
@@ -740,7 +1067,10 @@ fn execute_subplan_sans_io<'a>(
                     if !sub_rows.is_empty() {
                         let child = seq.materialize(idx, None)?;
                         chunks.push(
-                            execute_subplan_sans_io(&child, &sub_rows, masks, session, io).await?,
+                            execute_subplan_with_bufs(
+                                &child, &sub_rows, masks, session, preloaded, io,
+                            )
+                            .await?,
                         );
                     }
                 }
@@ -776,8 +1106,10 @@ fn execute_subplan_sans_io<'a>(
                             stepped
                         }
                     };
-                    let col_arr =
-                        execute_subplan_sans_io(&f_plan, &clipped, &sub_masks, session, io).await?;
+                    let col_arr = execute_subplan_with_bufs(
+                        &f_plan, &clipped, &sub_masks, session, preloaded, io,
+                    )
+                    .await?;
                     names.push(fname);
                     cols.push(col_arr);
                 }
@@ -789,9 +1121,10 @@ fn execute_subplan_sans_io<'a>(
                     (Nullability::Nullable, None) => Validity::AllValid,
                     (Nullability::Nullable, Some(v_plan)) => {
                         let all_masks = [FieldMask::All];
-                        let v_arr =
-                            execute_subplan_sans_io(&v_plan, &clipped, &all_masks, session, io)
-                                .await?;
+                        let v_arr = execute_subplan_with_bufs(
+                            &v_plan, &clipped, &all_masks, session, preloaded, io,
+                        )
+                        .await?;
                         Validity::Array(v_arr)
                     }
                 };
@@ -816,12 +1149,15 @@ fn execute_subplan_sans_io<'a>(
                 }
                 let off_rows = RowSet::from_ranges(off_ranges);
                 let all_masks = [FieldMask::All];
-                let off_arr =
-                    execute_subplan_sans_io(offsets, &off_rows, &all_masks, session, io).await?;
+                let off_arr = execute_subplan_with_bufs(
+                    offsets, &off_rows, &all_masks, session, preloaded, io,
+                )
+                .await?;
                 let val_arr = match validity {
-                    Some(vp) => {
-                        Some(execute_subplan_sans_io(vp, &clipped, &all_masks, session, io).await?)
-                    }
+                    Some(vp) => Some(
+                        execute_subplan_with_bufs(vp, &clipped, &all_masks, session, preloaded, io)
+                            .await?,
+                    ),
                     None => None,
                 };
                 let mut ctx = session.create_execution_ctx();
@@ -861,8 +1197,15 @@ fn execute_subplan_sans_io<'a>(
                 let inner_elems = if inner_elem_rows.is_empty() {
                     Canonical::try_empty(inner_elem_dt.as_ref())?.into_array()
                 } else {
-                    execute_subplan_sans_io(elements, &inner_elem_rows, &inner_masks, session, io)
-                        .await?
+                    execute_subplan_with_bufs(
+                        elements,
+                        &inner_elem_rows,
+                        &inner_masks,
+                        session,
+                        preloaded,
+                        io,
+                    )
+                    .await?
                 };
                 let mut rebuilt_offsets = Vec::with_capacity(n_out + 1);
                 let mut cur_elem = 0_u64;
@@ -1163,6 +1506,136 @@ mod tests {
         assert_eq!(row_vals(4, &mut ctx)?, Vec::<(i32, i32)>::new());
 
         let _ = VortexPlanBuilder::new(session, ObjectId(0));
+        Ok(())
+    }
+
+    #[test]
+    fn listview_s3_batches_metadata_and_speculatively_prefetches_elements_in_one_wave()
+    -> VortexResult<()> {
+        let session = crate::tests::make_vortex_session();
+        let elems = PrimitiveArray::from_iter([10_i32, 20, 30, 40, 50, 60]).into_array();
+        let offsets = PrimitiveArray::from_iter([4_u32, 0, 0, 1, 0]).into_array();
+        let sizes = PrimitiveArray::from_iter([2_u32, 2, 0, 2, 0]).into_array();
+        let val = BoolArray::from_iter([true, true, false, true, true]).into_array();
+
+        // Build 4 flat segments placed > 2 MiB apart (no coalescing, NOT preloaded in shared_state)
+        // so every segment must flow through `IoScheduler` physical reads.
+        let mut preloaded = FxHashMap::default();
+        let mut raw_specs = Vec::new();
+        let elem_layout =
+            make_preloaded_flat_layout(&elems, 0, &session, &mut preloaded, &mut raw_specs)?;
+        let off_layout =
+            make_preloaded_flat_layout(&offsets, 1, &session, &mut preloaded, &mut raw_specs)?;
+        let sz_layout =
+            make_preloaded_flat_layout(&sizes, 2, &session, &mut preloaded, &mut raw_specs)?;
+        let val_layout =
+            make_preloaded_flat_layout(&val, 3, &session, &mut preloaded, &mut raw_specs)?;
+
+        let mut seg_specs = Vec::with_capacity(4);
+        let mut by_offset = FxHashMap::default();
+        for (i, spec) in raw_specs.into_iter().enumerate() {
+            let off = (i as u64) * 4 * 1024 * 1024;
+            let seg_id = SegmentId::from(u32::try_from(i).unwrap_or(0));
+            let bytes = preloaded
+                .remove(&seg_id)
+                .ok_or_else(|| vortex_err!("missing serialized segment {i}"))?;
+            seg_specs.push(SegmentSpec {
+                offset: off,
+                length: spec.length,
+                alignment: spec.alignment,
+            });
+            by_offset.insert(off, bytes);
+        }
+        let seg_specs: Arc<[SegmentSpec]> = Arc::from(seg_specs);
+
+        let list_dtype = DType::List(Arc::new(elems.dtype().clone()), Nullability::Nullable);
+        let lv_layout: LayoutRef = LayoutParts::new(
+            TestListViewLayout,
+            list_dtype.clone(),
+            5,
+            Vec::new(),
+            layout_children(vec![elem_layout, off_layout, sz_layout, val_layout]),
+            EmptyData,
+        )
+        .into_layout();
+
+        let drive_lv =
+            |mode: scandal::kernel::LateMaterializationMode| -> VortexResult<(usize, usize)> {
+                let sched = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
+                let obj = sched.register(scandal::io::ObjectSpec::object_storage(
+                    "s3://bucket/lv-test.vortex",
+                    None,
+                ));
+                let registry = VortexLowererRegistry::with_builtins();
+                let lower_cx = VortexLowerCx::new(
+                    &registry,
+                    Arc::new(UnreachableSegmentSource),
+                    Arc::clone(&seg_specs),
+                    &session,
+                    obj,
+                    Arc::new(AtomicU64::new(1)),
+                );
+                let plan = registry.lower(&lv_layout, &lower_cx)?;
+                let bp = Arc::new(Blueprint::project_all(&list_dtype, None));
+                let scan =
+                    Scan::open_with_scheduler(plan, bp, Arc::clone(&sched), OrderMode::RowOrdered)
+                        .with_session(session.clone())
+                        .with_options(
+                            scandal::ScanOptions::new().with_late_materialization_mode(mode),
+                        );
+                let mut worker = scan.worker();
+                let mut waves = 0usize;
+                let mut total_rows = 0usize;
+                let mut reqs = Vec::new();
+                loop {
+                    match worker.step()? {
+                        Progress::Batch(b) => total_rows += b.len(),
+                        Progress::Done => break,
+                        Progress::Yield => {}
+                        Progress::Blocked(_) => {
+                            reqs.clear();
+                            sched.take_reads(64, &mut reqs);
+                            if !reqs.is_empty() {
+                                waves += 1;
+                                for pr in reqs.drain(..) {
+                                    let start = match pr.read {
+                                        scandal::io::ByteRead::Range { offset, .. } => offset,
+                                        scandal::io::ByteRead::Suffix { .. } => 0,
+                                    };
+                                    let data = by_offset
+                                        .get(&start)
+                                        .cloned()
+                                        .ok_or_else(|| vortex_err!("missing segment at {start}"))?;
+                                    sched.complete(
+                                        pr.id,
+                                        Ok(scandal::io::ReadResult::new(data, None)),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok((total_rows, waves))
+            };
+
+        // 1. Adaptive S3: batches offsets + sizes + validity + elements into 1 single RTT wave!
+        let (rows_adap, waves_adap) = drive_lv(scandal::kernel::LateMaterializationMode::Adaptive)?;
+        assert_eq!(rows_adap, 5);
+        assert_eq!(
+            waves_adap, 1,
+            "Adaptive S3 ListView must fetch offsets+sizes+validity+elements in 1 RTT wave"
+        );
+
+        // 2. AlwaysLate S3: batches offsets+sizes+validity in Wave 1 and elements in Wave 2 (2 RTTs,
+        //    strictly respecting LateMaterializationMode::AlwaysLate while still eliminating the old
+        //    4-RTT serial offsets -> sizes -> validity -> elements chain!).
+        let (rows_late, waves_late) =
+            drive_lv(scandal::kernel::LateMaterializationMode::AlwaysLate)?;
+        assert_eq!(rows_late, 5);
+        assert_eq!(
+            waves_late, 2,
+            "AlwaysLate S3 ListView must batch metadata in Wave 1 and fetch elements in Wave 2"
+        );
         Ok(())
     }
 }

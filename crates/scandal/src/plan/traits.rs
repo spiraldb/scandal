@@ -493,6 +493,7 @@ pub struct IoCx<'a> {
     scheduler: &'a Arc<IoScheduler>,
     session: &'a mut IoSession,
     scope: Option<&'a IoScope>,
+    late_mat_gate: crate::kernel::LateMatCostGate,
 }
 
 impl<'a> IoCx<'a> {
@@ -507,7 +508,19 @@ impl<'a> IoCx<'a> {
             scheduler,
             session,
             scope,
+            late_mat_gate: crate::kernel::LateMatCostGate::new(),
         }
+    }
+
+    /// Configures the active [`crate::kernel::LateMatCostGate`] for nested node execution.
+    pub const fn set_late_mat_gate(&mut self, gate: crate::kernel::LateMatCostGate) {
+        self.late_mat_gate = gate;
+    }
+
+    /// Returns the active [`crate::kernel::LateMatCostGate`].
+    #[must_use]
+    pub const fn late_mat_gate(&self) -> crate::kernel::LateMatCostGate {
+        self.late_mat_gate
     }
 
     /// Returns the `IoScheduler`.
@@ -622,6 +635,19 @@ impl ReadBuffers {
         self,
     ) -> Vec<((ReadTarget, crate::io::MemoryPlacement), BufferHandle)> {
         self.entries
+    }
+
+    /// Merges two [`ReadBuffers`] sets into one, deduplicating by `(ReadTarget, MemoryPlacement)`
+    /// so `total_bytes()` never double-counts overlapping entries.
+    #[must_use]
+    pub fn merged(self, other: Self) -> Self {
+        let mut entries = self.entries;
+        for (key, buf) in other.entries {
+            if !entries.iter().any(|(k, _)| *k == key) {
+                entries.push((key, buf));
+            }
+        }
+        Self::from_placed_entries(entries)
     }
 
     /// Looks up a buffer by `ReadTarget` (matching regardless of `Host` vs `Device` placement when

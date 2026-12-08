@@ -1039,7 +1039,7 @@ impl Worker {
     /// Estimates the live pipelined morsel concurrency (`>= 1`) sharing the object's transfer
     /// bandwidth during this scan (`active_slots + deque_slots + local_run_remaining + frontier_unclaimed`),
     /// capped at `late_mat_gate.max_wave_amortization_ways`.
-    fn estimate_pipelined_wave_morsels(&self) -> u64 {
+    pub(super) fn estimate_pipelined_wave_morsels(&self) -> u64 {
         let cap = self.late_mat_gate.max_wave_amortization_ways.max(1);
         if cap <= 1 {
             return 1;
@@ -1113,10 +1113,11 @@ impl Worker {
             return Ok(false);
         }
 
-        // Guard against 2-phase `Plan::List` offset->element dependency or `Plan::Nested` tasks on
-        // the projected/remaining-filter columns.
+        // Guard against opaque `Plan::Nested` tasks on projected columns (which execute their own
+        // async I/O inside `NestedNode::execute`), while allowing `Plan::List` columns to fuse
+        // their Wave-1 offsets + speculative elements when `LateMatCostGate` approves total bytes.
         let decode_masks = masks_for_plan(&state.lease.plan, decode_cols);
-        if Self::contains_nested_or_list_plan_masked(&state.lease.plan, &decode_masks) {
+        if Self::contains_nested_plan_masked(&state.lease.plan, &decode_masks) {
             if !state.late_mat_recorded {
                 state.late_mat_recorded = true;
                 self.stats.late_mat_morsels += 1;
@@ -1182,6 +1183,21 @@ impl Worker {
                 &mut extra_filter_raw,
             )?;
         }
+        let mut observed_ppms: SmallVec<[Option<u64>; 8]> = SmallVec::new();
+        for &c_idx in order.get(step..).unwrap_or(&[]) {
+            if state
+                .satisfaction
+                .get(c_idx)
+                .is_some_and(ConjunctSatisfaction::is_all)
+            {
+                continue;
+            }
+            observed_ppms.push(self.ewma.selectivity_ppm(c_idx, 0));
+        }
+        let row_sel_ppm = self.late_mat_gate.combined_selectivity_ppm(&observed_ppms);
+        let headroom_bytes = self.scheduler.prefetch_headroom_bytes() as u64;
+        let pipelined_morsels = self.estimate_pipelined_wave_morsels();
+
         if !decode_cols.is_empty() {
             state.collect_reads_masked(
                 &self.blueprint,
@@ -1190,6 +1206,55 @@ impl Worker {
                 decode_cols,
                 &mut extra_payload_raw,
             )?;
+            let mut list_cands = Vec::new();
+            state.collect_speculative_list_candidates(
+                &self.blueprint,
+                &state.lease.plan,
+                active_rows,
+                decode_cols,
+                &mut list_cands,
+            )?;
+            // Pre-gate each `Plan::List` candidate using proportional element-span selectivity
+            // (`expected_live_rows = active_rows * row_sel_ppm / 1e6`) so large multi-segment
+            // element columns neither over-fuse nor block sibling scalar/offset reads from fusing.
+            let mut used_list_headroom = 0_u64;
+            for cand in list_cands {
+                let elem_bytes: u64 = cand
+                    .reqs
+                    .iter()
+                    .filter(|r| bufs.get_request(r).is_none())
+                    .map(|r| r.target.read.len() as u64)
+                    .fold(0_u64, u64::saturating_add);
+                if elem_bytes == 0 {
+                    continue;
+                }
+                let cand_obj = cand.reqs[0].target.object;
+                let cand_profile = self
+                    .scheduler
+                    .latency_profile(cand_obj)
+                    .unwrap_or_else(ObjectLatencyProfile::in_memory);
+                let expected_live = ((u128::from(cand.live_rows_len)
+                    .saturating_mul(u128::from(row_sel_ppm)))
+                    / 1_000_000) as u64;
+                let expected_live = expected_live.max(1).min(cand.list_row_count.max(1));
+                let rem_headroom = headroom_bytes.saturating_sub(used_list_headroom);
+                if self
+                    .late_mat_gate
+                    .evaluate_list_elements_prefetch(
+                        cand_profile,
+                        elem_bytes,
+                        expected_live,
+                        cand.list_row_count,
+                        cand.single_segment_elements,
+                        rem_headroom,
+                        pipelined_morsels,
+                    )
+                    .should_fuse()
+                {
+                    used_list_headroom = used_list_headroom.saturating_add(elem_bytes);
+                    extra_payload_raw.extend(cand.reqs);
+                }
+            }
         }
 
         let dedup_into = |cands: Vec<IoRequest>,
@@ -1257,20 +1322,6 @@ impl Worker {
             .latency_profile(obj_id)
             .unwrap_or_else(ObjectLatencyProfile::in_memory);
 
-        let mut observed_ppms: SmallVec<[Option<u64>; 8]> = SmallVec::new();
-        for &c_idx in order.get(step..).unwrap_or(&[]) {
-            if state
-                .satisfaction
-                .get(c_idx)
-                .is_some_and(ConjunctSatisfaction::is_all)
-            {
-                continue;
-            }
-            observed_ppms.push(self.ewma.selectivity_ppm(c_idx, 0));
-        }
-        let row_sel_ppm = self.late_mat_gate.combined_selectivity_ppm(&observed_ppms);
-        let headroom_bytes = self.scheduler.prefetch_headroom_bytes() as u64;
-        let pipelined_morsels = self.estimate_pipelined_wave_morsels();
         let eval_bytes = if payload_only_bytes > 0 {
             total_extra_bytes
         } else {

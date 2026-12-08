@@ -824,4 +824,206 @@ mod tests {
         assert_eq!(out.io.rtt_waves, 1);
         Ok(())
     }
+
+    #[test]
+    fn s3_50ms_nested_list_collapses_to_single_rtt_and_defers_large_selective_elements()
+    -> VortexResult<()> {
+        // Build a doubly-nested `List<List<i32>>` (`64` outer rows -> `128` inner lists -> `256` i32s)
+        // with every physical leaf backed by distinct non-coalescing byte offsets on `s3_50ms`.
+        let build_nested_plan = |obj: ObjectId, elem_bytes: u64, multi_chunk_elems: bool| {
+            let outer_offsets = PrimitiveArray::from_iter((0..=64_i32).map(|i| i * 2)).into_array();
+            let inner_offsets =
+                PrimitiveArray::from_iter((0..=128_i32).map(|i| i * 2)).into_array();
+            let elem_vals: Vec<i32> = (0..256).collect();
+            let tag_vals = PrimitiveArray::from_iter(0..64_i32).into_array();
+
+            let (off_outer, _, _) = SyntheticSegmentLeaf::new(outer_offsets, obj, 0..(16 * 1024));
+            let (off_inner, _, _) = SyntheticSegmentLeaf::new(
+                inner_offsets,
+                obj,
+                (2 * 1024 * 1024)..(2 * 1024 * 1024 + 16 * 1024),
+            );
+            let mut elem_decodes_list = Vec::new();
+            let elem_plan: Arc<Plan> = if multi_chunk_elems {
+                // 8 separate element chunks of `elem_bytes` each (for testing large multi-segment
+                // elements that must stay 2-RTT when selective).
+                let mut chunks = Vec::with_capacity(8);
+                for c in 0..8usize {
+                    let slice =
+                        PrimitiveArray::from_iter(elem_vals[c * 32..(c + 1) * 32].iter().copied())
+                            .into_array();
+                    let off = 8 * 1024 * 1024 + (c as u64) * 4 * 1024 * 1024;
+                    let (leaf, _, dec) =
+                        SyntheticSegmentLeaf::new(slice, obj, off..(off + elem_bytes));
+                    elem_decodes_list.push(dec);
+                    chunks.push(Arc::new(Plan::Leaf(leaf)));
+                }
+                Arc::new(Plan::Concat {
+                    row_count: 256,
+                    dtype: DType::Primitive(PType::I32, Nullability::NonNullable),
+                    children: chunks,
+                })
+            } else {
+                let (leaf, _, dec) = SyntheticSegmentLeaf::new(
+                    PrimitiveArray::from_iter(elem_vals).into_array(),
+                    obj,
+                    (4 * 1024 * 1024)..(4 * 1024 * 1024 + elem_bytes),
+                );
+                elem_decodes_list.push(dec);
+                Arc::new(Plan::Leaf(leaf))
+            };
+
+            let inner_list_dt = DType::List(
+                Arc::new(DType::Primitive(PType::I32, Nullability::NonNullable)),
+                Nullability::NonNullable,
+            );
+            let inner_list = Arc::new(Plan::List {
+                row_count: 128,
+                dtype: inner_list_dt.clone(),
+                offsets: Arc::new(Plan::Leaf(off_inner)),
+                elements: elem_plan,
+                validity: None,
+            });
+            let outer_list_dt = DType::List(Arc::new(inner_list_dt), Nullability::NonNullable);
+            let outer_list = Arc::new(Plan::List {
+                row_count: 64,
+                dtype: outer_list_dt,
+                offsets: Arc::new(Plan::Leaf(off_outer)),
+                elements: inner_list,
+                validity: None,
+            });
+            let (tag_leaf, _, _) = SyntheticSegmentLeaf::new(
+                tag_vals,
+                obj,
+                (64 * 1024 * 1024)..(64 * 1024 * 1024 + 16 * 1024),
+            );
+            let plan = Arc::new(Plan::Struct {
+                row_count: 64,
+                fields: TestFieldTable::new(
+                    &["tag", "nested"],
+                    vec![Arc::new(Plan::Leaf(tag_leaf)), outer_list],
+                ),
+            });
+            (plan, elem_decodes_list)
+        };
+
+        let drive_nested = |plan: Arc<Plan>,
+                            bp: Arc<Blueprint>,
+                            sched: Arc<IoScheduler>,
+                            opts: ScanOptions|
+         -> VortexResult<(usize, usize)> {
+            let scan =
+                Scan::open_with_scheduler(plan, bp, Arc::clone(&sched), OrderMode::RowOrdered)
+                    .with_options(opts);
+            let mut worker = scan.worker();
+            let mut waves = 0usize;
+            let mut rows = 0usize;
+            let mut reqs = Vec::new();
+            loop {
+                match worker.step()? {
+                    Progress::Batch(arr) => rows += arr.len(),
+                    Progress::Done => break,
+                    Progress::Yield => {}
+                    Progress::Blocked(_) => {
+                        reqs.clear();
+                        sched.take_reads(64, &mut reqs);
+                        if !reqs.is_empty() {
+                            waves += 1;
+                            for pr in reqs.drain(..) {
+                                let len = pr.read.len();
+                                let buf = ByteBuffer::full(0u8, len);
+                                sched.complete(
+                                    pr.id,
+                                    Ok(ReadResult::new(BufferHandle::new_host(buf), None)),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            Ok((rows, waves))
+        };
+
+        // Case 1: Unfiltered doubly-nested `List<List<i32>>` (64 KiB elements) on 50 ms S3:
+        // - `AlwaysLate`: 3 sequential RTT waves (`outer_offsets` -> `inner_offsets` -> `elements`).
+        // - Default `Adaptive`: collapses all 3 levels into **1 single RTT wave**!
+        let sched_late = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
+        let obj_late = sched_late.register(ObjectSpec::object_storage("s3://b/nested-late", None));
+        let (plan_late, _) = build_nested_plan(obj_late, 64 * 1024, false);
+        let bp_late = Arc::new(Blueprint::compile(
+            plan_late.dtype(),
+            None,
+            ColMask::from_indices(vec![FieldId(1)]),
+        )?);
+        let (rows_late, waves_late) = drive_nested(
+            plan_late,
+            bp_late,
+            sched_late,
+            ScanOptions::new().with_late_materialization_mode(LateMaterializationMode::AlwaysLate),
+        )?;
+        assert_eq!(rows_late, 64);
+        assert_eq!(
+            waves_late, 3,
+            "AlwaysLate must take 3 waves for List<List<i32>>"
+        );
+
+        let sched_adap = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
+        let obj_adap = sched_adap.register(ObjectSpec::object_storage("s3://b/nested-adap", None));
+        let (plan_adap, _) = build_nested_plan(obj_adap, 64 * 1024, false);
+        let bp_adap = Arc::new(Blueprint::compile(
+            plan_adap.dtype(),
+            None,
+            ColMask::from_indices(vec![FieldId(1)]),
+        )?);
+        let (rows_adap, waves_adap) =
+            drive_nested(plan_adap, bp_adap, sched_adap, ScanOptions::new())?;
+        assert_eq!(rows_adap, 64);
+        assert_eq!(
+            waves_adap, 1,
+            "Adaptive S3 must collapse doubly-nested List<List<i32>> from 3 RTTs to 1 RTT!"
+        );
+
+        // Case 2: Selective filter (`tag < 2`, ~3% selectivity) + small `List<List<i32>>` on S3:
+        // fuses `tag + outer_offsets + inner_offsets + elements` into **1 single RTT wave**!
+        let sched_flt = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
+        let obj_flt = sched_flt.register(ObjectSpec::object_storage("s3://b/nested-flt", None));
+        let (plan_flt, _) = build_nested_plan(obj_flt, 64 * 1024, false);
+        let pred_flt = lt(col("tag"), lit(2i32)).bind(plan_flt.dtype())?;
+        let bp_flt = Arc::new(Blueprint::compile(
+            plan_flt.dtype(),
+            Some(pred_flt),
+            ColMask::from_indices(vec![FieldId(1)]),
+        )?);
+        let (rows_flt, waves_flt) = drive_nested(plan_flt, bp_flt, sched_flt, ScanOptions::new())?;
+        assert_eq!(rows_flt, 2);
+        assert_eq!(
+            waves_flt, 1,
+            "Selective filter + small nested list on S3 must fuse filter + offsets + elements into 1 RTT"
+        );
+
+        // Case 3: Selective 0-match filter (`tag < 0`) + huge 16 MiB multi-chunk elements on S3:
+        // cost gate MUST defer elements and skip ALL element decodes/fetches (1 filter wave only)!
+        let sched_big = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
+        let obj_big = sched_big.register(ObjectSpec::object_storage("s3://b/nested-big", None));
+        let (plan_big, big_elem_decodes) = build_nested_plan(obj_big, 2 * 1024 * 1024, true);
+        let pred_big = lt(col("tag"), lit(0i32)).bind(plan_big.dtype())?;
+        let bp_big = Arc::new(Blueprint::compile(
+            plan_big.dtype(),
+            Some(pred_big),
+            ColMask::from_indices(vec![FieldId(1)]),
+        )?);
+        let (rows_big, waves_big) = drive_nested(plan_big, bp_big, sched_big, ScanOptions::new())?;
+        assert_eq!(rows_big, 0);
+        assert_eq!(waves_big, 1);
+        let total_big_decodes: usize = big_elem_decodes
+            .iter()
+            .map(|c| c.load(Ordering::Relaxed))
+            .sum();
+        assert_eq!(
+            total_big_decodes, 0,
+            "Large 16 MiB elements must NOT be speculatively fetched/decoded on 0-match selective filter"
+        );
+
+        Ok(())
+    }
 }
