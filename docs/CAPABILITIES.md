@@ -12,7 +12,7 @@ The scan core in [`crates/scandal`](../crates/scandal) is strictly **sans-IO**: 
 ### Bounded Memory Budgets & Host Pool Accounting
 Rather than unbounded prefetch queues that cause OOMs on wide scans or multi-tenant clusters, every in-flight I/O range and decoded segment is capped by an explicit byte budget (`SegmentBudget`, `crates/scandal/src/budget/`):
 - **Pioneer deadlock-freedom**: the oldest active frontier morsel is guaranteed forward progress even when the budget is saturated.
-- **Host memory-pool accounting**: DataFusion integrates via `DataFusionMemoryAccountant` into `FairSpillPool` (`crates/scandal-datafusion/src/runtime.rs`), and DuckDB integrates via `DuckDbAllocator` (`crates/vortex-duckdb/src/allocator.rs`), so scan memory cooperates with joins, sorts, and aggregates.
+- **Host memory-pool accounting**: DataFusion integrates via `DataFusionMemoryAccountant` into `FairSpillPool` (`crates/scandal-datafusion/src/runtime.rs`), and DuckDB integrates via `DuckDbAllocator` (`crates/scandal-duckdb/src/allocator.rs`), so scan memory cooperates with joins, sorts, and aggregates.
 
 ### Shared ScanRuntime, S3-FIFO Block Cache & Detach-on-Retain
 `ScanRuntime` (`crates/scandal/src/runtime.rs`) lets concurrent queries share a single `IoScheduler`, cross-query in-flight range deduplication, and an in-memory block cache (`S3FifoCache`, `crates/scandal/src/budget/s3_fifo.rs`):

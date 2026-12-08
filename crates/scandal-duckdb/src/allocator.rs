@@ -3,7 +3,7 @@
 
 //! [`BufferAllocator`] backed by DuckDB's C allocator (`duckdb_malloc` / `duckdb_free`).
 //!
-//! Plugged into `vortex-duckdb`'s [`VortexSession`](vortex::session::VortexSession) via
+//! Plugged into this crate's [`VortexSession`](vortex::session::VortexSession) via
 //! [`MemorySessionExt::with_allocator`](vortex::array::memory::MemorySessionExt::with_allocator)
 //! so Vortex I/O buffers and decoded arrays flow through DuckDB's allocator (and `ExecutionCtx`).
 

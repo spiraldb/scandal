@@ -1,6 +1,6 @@
 //! Minimal, panic-safe Rust bridge to DuckDB's C API table function registration.
 //!
-//! Reuses `vortex-duckdb`'s linked `libduckdb` and handle types (`ConnectionRef`, `DataChunk`,
+//! Reuses the crate's linked `libduckdb` and handle types (`ConnectionRef`, `DataChunk`,
 //! `DataChunkRef`, `LogicalType`, `LogicalTypeRef`, `Value`) without requiring the external
 //! `duckdb` crate.
 

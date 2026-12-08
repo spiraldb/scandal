@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 //! Drives a sans-IO V3 scan (`scandal`) for DuckDB on DuckDB's own `FileSystem` and
-//! async task pool, reusing upstream `vortex-duckdb`'s [`ArrayExporter`](crate::exporter::ArrayExporter),
+//! async task pool, reusing the crate's [`ArrayExporter`](crate::exporter::ArrayExporter),
 //! [`ConversionCache`](crate::exporter::ConversionCache), filter/aggregate pushdown, and
 //! multi-file locking.
 

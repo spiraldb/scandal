@@ -6,7 +6,7 @@
 //! Mirrors [`vortex_array::memory::MemorySessionExt`] and [`vortex_io::session::RuntimeSessionExt`]:
 //! callers configure a shared [`ScanRuntime`], [`SegmentBudget`], or [`SegmentPageCache`] (backed
 //! by the storage-agnostic S3-FIFO eviction algorithm from Yang et al., SOSP '23) once on
-//! [`VortexSession`], and host integrations (`vortex-datafusion`, `vortex-duckdb`,
+//! [`VortexSession`], and host integrations (`scandal-datafusion`, `scandal-duckdb`,
 //! `VortexV3DataSource`) inherit it automatically with zero extra per-table plumbing.
 //!
 //! By default (`VortexSession::default()`), no background cache is allocated; callers opt in
