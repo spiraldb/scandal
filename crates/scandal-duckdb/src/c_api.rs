@@ -174,6 +174,24 @@ impl BindInfo {
         }
     }
 
+    pub(crate) fn named_parameter_u64(&self, name: &str) -> VortexResult<Option<u64>> {
+        let c_name = to_cstring(name)?;
+        // SAFETY: `self.raw` is valid during bind; DuckDB returns NULL if omitted or an owned `duckdb_value`.
+        let raw_val = unsafe { duckdb_bind_get_named_parameter(self.raw, c_name.as_ptr()) };
+        if raw_val.is_null() {
+            return Ok(None);
+        }
+        // SAFETY: `raw_val` is non-null and owned by us.
+        let val = unsafe { Value::own(raw_val.cast()) };
+        match val.extract() {
+            ExtractedValue::Null => Ok(None),
+            ExtractedValue::UBigInt(v) => Ok(Some(v)),
+            ExtractedValue::BigInt(v) if v >= 0 => Ok(Some(v as u64)),
+            ExtractedValue::Integer(v) if v >= 0 => Ok(Some(v as u64)),
+            other => vortex_bail!("expected UBIGINT named parameter '{name}', got {other:?}"),
+        }
+    }
+
     /// Supplies DuckDB's optimizer with the row cardinality estimate.
     pub(crate) fn set_cardinality(&self, cardinality: u64, is_exact: bool) {
         // SAFETY: `self.raw` is valid during bind.
