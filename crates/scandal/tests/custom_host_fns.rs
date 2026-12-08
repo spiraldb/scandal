@@ -675,10 +675,7 @@ impl FieldTable for TwoColTable {
         &self.dtype
     }
 
-    fn fields(
-        &self,
-        masks: &[scandal::plan::FieldMask],
-    ) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+    fn fields(&self, masks: &[scandal::plan::FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         let mut out = Vec::new();
         for idx in FieldMaskOps::resolve_struct_indices(&self.dtype, masks) {
             match idx {
@@ -1320,10 +1317,8 @@ fn duckdb_total_order_max_zero_io_when_nan_free_and_automatic_fallback_when_nan_
         "DuckDbTotalOrderMax must return NaN (> 500.0) discovered in fallback Zone 1, got {final_val}"
     );
 
-    let mut st_neg_zero =
-        scandal::scan::ScanAggState::try_new(std::slice::from_ref(&req_max))?;
-    let mut st_pos_zero =
-        scandal::scan::ScanAggState::try_new(std::slice::from_ref(&req_max))?;
+    let mut st_neg_zero = scandal::scan::ScanAggState::try_new(std::slice::from_ref(&req_max))?;
+    let mut st_pos_zero = scandal::scan::ScanAggState::try_new(std::slice::from_ref(&req_max))?;
     st_neg_zero.fold_partial(0, &Scalar::primitive(-0.0_f64, Nullability::Nullable))?;
     st_pos_zero.fold_partial(0, &Scalar::primitive(0.0_f64, Nullability::Nullable))?;
     st_neg_zero.merge_from(&mut st_pos_zero)?;

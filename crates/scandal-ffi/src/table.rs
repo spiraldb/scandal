@@ -13,9 +13,10 @@ use arrow_schema::SchemaRef;
 use parquet::file::metadata::ParquetMetaDataReader;
 use scandal::host::HostIoDriver;
 use scandal::io::{
-    ByteRead, IoScheduler, MemoryPlacement, ObjectId, ObjectIdentity, PhysicalRead,
-    PhysicalReadId, Priority,
+    ByteRead, IoScheduler, MemoryPlacement, ObjectId, ObjectIdentity, PhysicalRead, PhysicalReadId,
+    Priority,
 };
+use scandal::runtime::ObjectLease;
 use scandal::{IoCx, Plan, ScanRuntime};
 use scandal_parquet::{ParquetPlanBuilder, ParquetSession};
 use scandal_vortex::{VortexPlanBuilder, open_footer_sans_io};
@@ -23,7 +24,9 @@ use vortex::VortexSessionDefault;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
-use crate::error::{FfiResult, ScandalError, ScandalStatus, cstr_to_str, ffi_guard};
+use crate::error::{
+    FfiResult, ScandalError, ScandalStatus, cstr_to_str, ffi_guard, ffi_void_guard,
+};
 use crate::runtime::ScandalRuntime;
 
 /// Opaque opened table handle (Vortex or Parquet) ready for splitting, scanning, or probing.
@@ -31,9 +34,9 @@ pub struct ScandalTable {
     pub(crate) plan: Arc<Plan>,
     pub(crate) schema: SchemaRef,
     pub(crate) io_driver: Arc<dyn HostIoDriver>,
-    pub(crate) _object_id: ObjectId,
+    pub(crate) _object_lease: ObjectLease,
     pub(crate) _file_size: u64,
-    pub(crate) _runtime: Arc<ScanRuntime>,
+    pub(crate) runtime: Arc<ScanRuntime>,
 }
 
 fn drive_future_sync<F, T>(
@@ -97,7 +100,8 @@ fn read_sync_range(
 }
 
 fn open_vortex_impl(rt: &ScandalRuntime, path: &str) -> FfiResult<ScandalTable> {
-    let (object_id, file_size) = rt.register_path(path)?;
+    let (object_lease, file_size) = rt.register_path(path)?;
+    let object_id = object_lease.id();
     let io_driver = rt.io_driver();
     let session = VortexSession::default();
     let scheduler = rt.inner.scheduler();
@@ -118,20 +122,26 @@ fn open_vortex_impl(rt: &ScandalRuntime, path: &str) -> FfiResult<ScandalTable> 
 
     let plan = VortexPlanBuilder::new(session, object_id)
         .build_footer(&footer)
-        .map_err(|e| (ScandalStatus::Format, format!("failed to build Vortex plan: {e}")))?;
+        .map_err(|e| {
+            (
+                ScandalStatus::Format,
+                format!("failed to build Vortex plan: {e}"),
+            )
+        })?;
 
     Ok(ScandalTable {
         plan,
         schema,
         io_driver,
-        _object_id: object_id,
+        _object_lease: object_lease,
         _file_size: file_size,
-        _runtime: Arc::clone(&rt.inner),
+        runtime: Arc::clone(&rt.inner),
     })
 }
 
 fn open_parquet_impl(rt: &ScandalRuntime, path: &str) -> FfiResult<ScandalTable> {
-    let (object_id, file_size) = rt.register_path(path)?;
+    let (object_lease, file_size) = rt.register_path(path)?;
+    let object_id = object_lease.id();
     if file_size < 8 {
         return Err((
             ScandalStatus::Format,
@@ -143,6 +153,15 @@ fn open_parquet_impl(rt: &ScandalRuntime, path: &str) -> FfiResult<ScandalTable>
     // Read 8-byte Parquet footer suffix: [4-byte metadata_len LE][4-byte "PAR1"].
     let tail = read_sync_range(io_driver.as_ref(), object_id, file_size - 8, file_size)?;
     let tail_bytes = tail.as_ref();
+    if tail_bytes.len() != 8 {
+        return Err((
+            ScandalStatus::Io,
+            format!(
+                "short read on Parquet trailer for '{path}': expected 8 bytes, got {}",
+                tail_bytes.len()
+            ),
+        ));
+    }
     if &tail_bytes[4..8] != b"PAR1" {
         return Err((
             ScandalStatus::Format,
@@ -163,28 +182,42 @@ fn open_parquet_impl(rt: &ScandalRuntime, path: &str) -> FfiResult<ScandalTable>
     }
     let meta_start = file_size - 8 - meta_len;
     let meta_buf = read_sync_range(io_driver.as_ref(), object_id, meta_start, file_size - 8)?;
-    let metadata = ParquetMetaDataReader::decode_metadata(meta_buf.as_ref())
-        .map_err(|e| (ScandalStatus::Format, format!("invalid Parquet metadata: {e}")))?;
+    let metadata = ParquetMetaDataReader::decode_metadata(meta_buf.as_ref()).map_err(|e| {
+        (
+            ScandalStatus::Format,
+            format!("invalid Parquet metadata: {e}"),
+        )
+    })?;
     let metadata = Arc::new(metadata);
 
     let session = ParquetSession::new();
     let plan = ParquetPlanBuilder::new(session, object_id)
         .build(metadata)
-        .map_err(|e| (ScandalStatus::Format, format!("failed to build Parquet plan: {e}")))?;
+        .map_err(|e| {
+            (
+                ScandalStatus::Format,
+                format!("failed to build Parquet plan: {e}"),
+            )
+        })?;
 
     let vx_session = VortexSession::default();
     let arrow_schema = vortex_arrow::ArrowSessionExt::arrow(&vx_session)
         .to_arrow_schema(plan.dtype())
-        .map_err(|e| (ScandalStatus::Format, format!("invalid Parquet schema: {e}")))?;
+        .map_err(|e| {
+            (
+                ScandalStatus::Format,
+                format!("invalid Parquet schema: {e}"),
+            )
+        })?;
     let schema = Arc::new(arrow_schema);
 
     Ok(ScandalTable {
         plan,
         schema,
         io_driver,
-        _object_id: object_id,
+        _object_lease: object_lease,
         _file_size: file_size,
-        _runtime: Arc::clone(&rt.inner),
+        runtime: Arc::clone(&rt.inner),
     })
 }
 
@@ -199,7 +232,10 @@ pub extern "C" fn scandal_open_vortex_file(
 ) -> ScandalStatus {
     ffi_guard(out_err, || {
         if runtime.is_null() {
-            return Err((ScandalStatus::InvalidArg, "runtime must not be null".to_owned()));
+            return Err((
+                ScandalStatus::InvalidArg,
+                "runtime must not be null".to_owned(),
+            ));
         }
         if out_table.is_null() {
             return Err((
@@ -229,7 +265,10 @@ pub extern "C" fn scandal_open_parquet_file(
 ) -> ScandalStatus {
     ffi_guard(out_err, || {
         if runtime.is_null() {
-            return Err((ScandalStatus::InvalidArg, "runtime must not be null".to_owned()));
+            return Err((
+                ScandalStatus::InvalidArg,
+                "runtime must not be null".to_owned(),
+            ));
         }
         if out_table.is_null() {
             return Err((
@@ -258,7 +297,10 @@ pub extern "C" fn scandal_table_schema(
 ) -> ScandalStatus {
     ffi_guard(out_err, || {
         if table.is_null() {
-            return Err((ScandalStatus::InvalidArg, "table must not be null".to_owned()));
+            return Err((
+                ScandalStatus::InvalidArg,
+                "table must not be null".to_owned(),
+            ));
         }
         if out_schema.is_null() {
             return Err((
@@ -284,8 +326,10 @@ pub extern "C" fn scandal_table_schema(
 #[unsafe(no_mangle)]
 #[allow(unsafe_code)]
 pub extern "C" fn scandal_table_free(table: *mut ScandalTable) {
-    if !table.is_null() {
-        // SAFETY: `table` was allocated with `Box::into_raw`.
-        unsafe { drop(Box::from_raw(table)) };
-    }
+    ffi_void_guard(|| {
+        if !table.is_null() {
+            // SAFETY: `table` was allocated with `Box::into_raw`.
+            unsafe { drop(Box::from_raw(table)) };
+        }
+    });
 }

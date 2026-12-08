@@ -22,6 +22,16 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use parking_lot::RwLock;
 use rustc_hash::{FxHashMap, FxHashSet};
+use scandal::compile::{Blueprint, EvidenceEvaluator};
+use scandal::io::{
+    ByteRead, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler, ObjectId, ReadTarget,
+};
+use scandal::kernel::RowSet;
+use scandal::plan::{
+    AggRequest, DeleteSource, DynamicExprUpdates, Emit, EvidenceSource, Field, FieldId, FieldMask,
+    FieldMaskOps, IoCx, LazyNode, Plan, PlanSequence, ScanQuery, ZoneMask,
+};
+use scandal::scan::PriorityOrder;
 use vortex_array::VortexSessionExecute as _;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
@@ -36,16 +46,6 @@ use vortex_file::{Footer, SegmentSpec, VortexFile};
 use vortex_layout::LayoutRef;
 use vortex_layout::segments::SegmentSource;
 use vortex_scan::selection::Selection;
-use scandal::compile::{Blueprint, EvidenceEvaluator};
-use scandal::io::{
-    ByteRead, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler, ObjectId, ReadTarget,
-};
-use scandal::kernel::RowSet;
-use scandal::plan::{
-    AggRequest, DeleteSource, DynamicExprUpdates, Emit, EvidenceSource, Field, FieldId, FieldMask,
-    FieldMaskOps, IoCx, LazyNode, Plan, PlanSequence, ScanQuery, ZoneMask,
-};
-use scandal::scan::PriorityOrder;
 use vortex_session::VortexSession;
 
 use crate::registry::{
@@ -613,7 +613,12 @@ impl VortexQueryPlan {
             files = scored.into_iter().map(|(_, f)| f).collect();
         }
 
-        let slot_rows = files.iter().map(|f| f.row_count()).max().unwrap_or(1).max(1);
+        let slot_rows = files
+            .iter()
+            .map(|f| f.row_count())
+            .max()
+            .unwrap_or(1)
+            .max(1);
         let n = files.len();
         let queue = Arc::new(OrderedFileQueue {
             files: Arc::from(files),
@@ -648,7 +653,10 @@ impl VortexQueryPlan {
         if root_layout.row_count() == 0 {
             return Ok(Vec::new());
         }
-        let cols = self.blueprint.masks.decode_cols(self.blueprint.is_aggregate());
+        let cols = self
+            .blueprint
+            .masks
+            .decode_cols(self.blueprint.is_aggregate());
         let masks = cols.to_field_masks(root_layout.dtype());
         if masks.is_empty() {
             return Ok(Vec::new());
@@ -688,8 +696,8 @@ fn collect_layout_segment_announces(
             if !seen.insert(raw_id) {
                 continue;
             }
-            let idx = usize::try_from(raw_id)
-                .map_err(|e| vortex_err!("SegmentId overflow: {e}"))?;
+            let idx =
+                usize::try_from(raw_id).map_err(|e| vortex_err!("SegmentId overflow: {e}"))?;
             let Some(spec) = segment_map.get(idx) else {
                 vortex_bail!(
                     "SegmentId({idx}) out of bounds for segment_map (len={})",
@@ -1619,6 +1627,10 @@ impl VortexQueryPlanCache {
 mod tests {
     use std::sync::Arc;
 
+    use scandal::compile::Blueprint;
+    use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
+    use scandal::plan::{ColMask, FieldId};
+    use scandal::scan::{OrderMode, Progress, Scan};
     use vortex_array::IntoArray;
     use vortex_array::aggregate_fn::session::AggregateFnSession;
     use vortex_array::arrays::{PrimitiveArray, StructArray};
@@ -1636,10 +1648,6 @@ mod tests {
     use vortex_io::runtime::single::block_on as vx_block_on;
     use vortex_io::session::{RuntimeSession, RuntimeSessionExt};
     use vortex_layout::session::LayoutSession;
-    use scandal::compile::Blueprint;
-    use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
-    use scandal::plan::{ColMask, FieldId};
-    use scandal::scan::{OrderMode, Progress, Scan};
     use vortex_session::VortexSession;
 
     use super::{VortexQueryPlan, VortexQueryPlanCache};
@@ -1671,7 +1679,8 @@ mod tests {
             let n: i64 = 262_144;
             let col_a = PrimitiveArray::from_iter(0..n).into_array();
             let col_b = PrimitiveArray::from_iter((0..n).map(|x| x * 7)).into_array();
-            let root = StructArray::from_fields(&[("col_a", col_a), ("col_b", col_b)])?.into_array();
+            let root =
+                StructArray::from_fields(&[("col_a", col_a), ("col_b", col_b)])?.into_array();
 
             let mut out = ByteBufferMut::empty();
             let strategy = WriteStrategyBuilder::from_session(&session)
@@ -1792,9 +1801,9 @@ mod tests {
     #[test]
     fn ordered_table_plan_claims_wave_zero_monotonically_and_prunes_mid_scan_at_zero_io()
     -> VortexResult<()> {
+        use scandal::io::{ByteRead, ReadResult};
         use std::sync::atomic::{AtomicI64, Ordering as AtomicOrdering};
         use vortex_array::buffer::BufferHandle;
-        use scandal::io::{ByteRead, ReadResult};
 
         vx_block_on(|handle| async {
             let session = test_session().with_handle(handle);
@@ -1861,9 +1870,10 @@ mod tests {
 
             let plan =
                 VortexQueryPlan::build_ordered_table_plan_with_priority(lazy_files, root_dt, None);
-            let scan = Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::Unordered)
-                .with_session(session.clone())
-                .with_expected_workers(4);
+            let scan =
+                Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::Unordered)
+                    .with_session(session.clone())
+                    .with_expected_workers(4);
 
             let mut workers: Vec<_> = (0..4).map(|_| scan.worker()).collect();
             let mut done = [false; 4];

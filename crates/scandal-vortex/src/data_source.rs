@@ -21,6 +21,11 @@ use async_trait::async_trait;
 use futures::stream::{self, SelectAll};
 use futures::{Stream, StreamExt as _};
 use parking_lot::Mutex;
+use scandal::budget::SegmentBudget;
+use scandal::host::{HostIoBatchStream, HostIoDriver, VortexReadAtDriver};
+use scandal::io::{IoLimits, IoScheduler};
+use scandal::scan::{DriveStep, OrderMode, Scan, Worker, WorkerExecutor};
+use scandal::sync::{WaitQueue, Waiter};
 use vortex_array::dtype::{DType, FieldPath};
 use vortex_array::stats::{Precision, StatsSet};
 use vortex_array::stream::{ArrayStream, SendableArrayStream};
@@ -34,11 +39,6 @@ use vortex_scan::{
     DataSource, DataSourceScan, DataSourceScanRef, Partition, PartitionRef, PartitionStream,
     ScanRequest,
 };
-use scandal::budget::SegmentBudget;
-use scandal::host::{HostIoBatchStream, HostIoDriver, VortexReadAtDriver};
-use scandal::io::{IoLimits, IoScheduler};
-use scandal::scan::{DriveStep, OrderMode, Scan, Worker, WorkerExecutor};
-use scandal::sync::{WaitQueue, Waiter};
 use vortex_session::VortexSession;
 use vortex_utils::parallelism::get_available_parallelism;
 
@@ -251,8 +251,7 @@ async fn run_background_io_pump(weak: Weak<SharedIoPollerInner>) {
             if inner.closed.load(Ordering::Acquire) {
                 return Poll::Ready(false);
             }
-            if driver_waiter.has_advanced()
-                || io_waiter.as_ref().is_some_and(Waiter::has_advanced)
+            if driver_waiter.has_advanced() || io_waiter.as_ref().is_some_and(Waiter::has_advanced)
             {
                 return Poll::Ready(true);
             }
@@ -560,7 +559,10 @@ impl Stream for ScanV3ArrayStream {
                     if progressed || waiter.has_advanced() {
                         continue;
                     }
-                    if this.io_poller.maybe_spawn_pump(this.scan.has_unclaimed_work()) {
+                    if this
+                        .io_poller
+                        .maybe_spawn_pump(this.scan.has_unclaimed_work())
+                    {
                         if waiter.has_advanced() || waiter.register(cx.waker().clone()) {
                             continue;
                         }
@@ -710,7 +712,6 @@ impl VortexV3DataSource {
         query_plan: Arc<VortexQueryPlan>,
         output_dtype: DType,
     ) -> VortexResult<DataSourceScanRef> {
-
         let total_files = self.files.len() as u64;
         let part_range = scan_request
             .partition_range

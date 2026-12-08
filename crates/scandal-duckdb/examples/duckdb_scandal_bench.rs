@@ -322,9 +322,7 @@ fn run_direct_scandal_vs_duckdb(
     vortex_temporal::initialize(&session);
     EvidenceEvaluator::register_rules(&session);
 
-    let file = Arc::new(
-        File::open(duckdb_file).map_err(|e| vortex_err!("open duckdb file: {e}"))?,
-    );
+    let file = Arc::new(File::open(duckdb_file).map_err(|e| vortex_err!("open duckdb file: {e}"))?);
     let file_len = file
         .metadata()
         .map_err(|e| vortex_err!("stat duckdb file: {e}"))?
@@ -416,8 +414,8 @@ fn run_direct_scandal_vs_duckdb(
         loop {
             match w.step()? {
                 Progress::Batch(arr) => {
-                    total += i64::try_from(arr.len())
-                        .map_err(|_| vortex_err!("batch len overflow"))?;
+                    total +=
+                        i64::try_from(arr.len()).map_err(|_| vortex_err!("batch len overflow"))?;
                 }
                 Progress::Yield | Progress::Blocked(_) => {
                     let _ = drv.drive_sync(&sched, 32);

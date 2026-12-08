@@ -14,9 +14,7 @@ use vortex_array::scalar_fn::builtin::operators::{
     BooleanOperator, CompareMode as ScalarCompareMode, CompareOperator, FloatOrder,
 };
 use vortex_expr::ScalarFnExprExt;
-use vortex_expr::bound::{
-    and as bound_and, compare_with_mode as bound_cmp_mode, or as bound_or,
-};
+use vortex_expr::bound::{and as bound_and, compare_with_mode as bound_cmp_mode, or as bound_or};
 use vortex_functions::between::{Between, BetweenOptions, StrictComparison};
 
 use crate::compile::dict_pushdown::DictPushdownCompiler;
@@ -384,9 +382,7 @@ impl Blueprint {
 
         if common.is_empty() {
             let (simplified, merged_any) = Self::simplify_or_intervals(branches);
-            if merged_any
-                && let Some(rebuilt) = simplified.into_iter().reduce(bound_or)
-            {
+            if merged_any && let Some(rebuilt) = simplified.into_iter().reduce(bound_or) {
                 out.push(rebuilt);
             } else {
                 out.push(expr.clone());

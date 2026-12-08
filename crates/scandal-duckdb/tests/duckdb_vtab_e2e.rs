@@ -223,7 +223,14 @@ fn duckdb_scandal_parquet_vortex_and_duckdb_parity_on_tpch_lineitem() -> VortexR
     let collect_rev = |sql: &str| -> VortexResult<Vec<(i32, String, String, i64)>> {
         collect_rows(conn.query(sql)?)?
             .iter()
-            .map(|r| Ok((as_i32(&r[0])?, as_string(&r[1])?, as_string(&r[2])?, as_i64(&r[3])?)))
+            .map(|r| {
+                Ok((
+                    as_i32(&r[0])?,
+                    as_string(&r[1])?,
+                    as_string(&r[2])?,
+                    as_i64(&r[3])?,
+                ))
+            })
             .collect()
     };
     let ref_rev = collect_rev(&rev_sql(&format!("read_parquet('{pq_path}')")))?;
@@ -243,8 +250,8 @@ fn duckdb_scandal_parquet_vortex_and_duckdb_parity_on_tpch_lineitem() -> VortexR
 }
 
 #[test]
-fn duckdb_scandal_duckdb_multi_row_group_codecs_filters_and_live_deletes_parity()
--> VortexResult<()> {
+fn duckdb_scandal_duckdb_multi_row_group_codecs_filters_and_live_deletes_parity() -> VortexResult<()>
+{
     let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
     let db_file = dir.path().join("vtab_parity.duckdb");
     let db_path = db_file.to_string_lossy().into_owned();
@@ -947,19 +954,39 @@ fn duckdb_scandal_multi_format_limit_join_and_aggregate_parity() -> VortexResult
         "CREATE TEMP TABLE native_parity AS SELECT * FROM read_parquet('{}')",
         pq_file.display()
     ))?;
-    conn.query("CREATE TEMP TABLE dim_cats AS SELECT 1 AS cat, 'one' AS label UNION ALL SELECT 3, 'three'")?;
+    conn.query(
+        "CREATE TEMP TABLE dim_cats AS SELECT 1 AS cat, 'one' AS label UNION ALL SELECT 3, 'three'",
+    )?;
 
     let sources = [
-        ("parquet", format!("scandal_parquet('{}')", pq_file.display())),
+        (
+            "parquet",
+            format!("scandal_parquet('{}')", pq_file.display()),
+        ),
         ("vortex", format!("scandal_vortex('{}')", vx_file.display())),
-        ("duckdb", format!("scandal_duckdb('{}', 'parity')", db_file.display())),
+        (
+            "duckdb",
+            format!("scandal_duckdb('{}', 'parity')", db_file.display()),
+        ),
     ];
 
     // 1. `row_limit := 25` pushdown across all 3 formats.
     let limit_sources = [
-        ("parquet", format!("scandal_parquet('{}', row_limit := 25)", pq_file.display())),
-        ("vortex", format!("scandal_vortex('{}', row_limit := 25)", vx_file.display())),
-        ("duckdb", format!("scandal_duckdb('{}', 'parity', row_limit := 25)", db_file.display())),
+        (
+            "parquet",
+            format!("scandal_parquet('{}', row_limit := 25)", pq_file.display()),
+        ),
+        (
+            "vortex",
+            format!("scandal_vortex('{}', row_limit := 25)", vx_file.display()),
+        ),
+        (
+            "duckdb",
+            format!(
+                "scandal_duckdb('{}', 'parity', row_limit := 25)",
+                db_file.display()
+            ),
+        ),
     ];
     for (fmt, src) in &limit_sources {
         let row = query_single_row(&conn, &format!("SELECT COUNT(*) FROM {src}"))?;
@@ -967,14 +994,17 @@ fn duckdb_scandal_multi_format_limit_join_and_aggregate_parity() -> VortexResult
     }
 
     // 2. ORDER BY + LIMIT parity.
-    let expected_topk = collect_rows(
-        conn.query("SELECT id, val FROM native_parity ORDER BY val DESC LIMIT 10")?,
-    )?;
+    let expected_topk =
+        collect_rows(conn.query("SELECT id, val FROM native_parity ORDER BY val DESC LIMIT 10")?)?;
     for (fmt, src) in &sources {
-        let actual = collect_rows(
-            conn.query(&format!("SELECT id, val FROM {src} ORDER BY val DESC LIMIT 10"))?,
-        )?;
-        assert_eq!(format!("{actual:?}"), format!("{expected_topk:?}"), "{fmt} ORDER BY + LIMIT mismatch");
+        let actual = collect_rows(conn.query(&format!(
+            "SELECT id, val FROM {src} ORDER BY val DESC LIMIT 10"
+        ))?)?;
+        assert_eq!(
+            format!("{actual:?}"),
+            format!("{expected_topk:?}"),
+            "{fmt} ORDER BY + LIMIT mismatch"
+        );
     }
 
     // 3. JOIN parity.
@@ -985,7 +1015,11 @@ fn duckdb_scandal_multi_format_limit_join_and_aggregate_parity() -> VortexResult
         let actual = collect_rows(conn.query(&format!(
             "SELECT d.label, COUNT(*), SUM(p.val) FROM {src} p JOIN dim_cats d ON p.cat = d.cat GROUP BY d.label ORDER BY d.label",
         ))?)?;
-        assert_eq!(format!("{actual:?}"), format!("{expected_join:?}"), "{fmt} JOIN + GROUP BY mismatch");
+        assert_eq!(
+            format!("{actual:?}"),
+            format!("{expected_join:?}"),
+            "{fmt} JOIN + GROUP BY mismatch"
+        );
     }
 
     // 4. Aggregates (COUNT, SUM, MIN, MAX) parity.
@@ -998,7 +1032,11 @@ fn duckdb_scandal_multi_format_limit_join_and_aggregate_parity() -> VortexResult
             &conn,
             &format!("SELECT COUNT(*), SUM(val), MIN(id), MAX(id) FROM {src} WHERE cat >= 2"),
         )?;
-        assert_eq!(format!("{actual:?}"), format!("{expected_agg:?}"), "{fmt} aggregate mismatch");
+        assert_eq!(
+            format!("{actual:?}"),
+            format!("{expected_agg:?}"),
+            "{fmt} aggregate mismatch"
+        );
     }
 
     Ok(())

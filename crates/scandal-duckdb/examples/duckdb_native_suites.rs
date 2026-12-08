@@ -47,16 +47,16 @@ fn load_tpch_queries(dir: &Path) -> VortexResult<Vec<(usize, String)>> {
     let mut out = Vec::with_capacity(22);
     for q in 1..=22 {
         let p = dir.join(format!("q{q}.sql"));
-        let sql = std::fs::read_to_string(&p)
-            .map_err(|e| vortex_err!("read {}: {e}", p.display()))?;
+        let sql =
+            std::fs::read_to_string(&p).map_err(|e| vortex_err!("read {}: {e}", p.display()))?;
         out.push((q, sql));
     }
     Ok(out)
 }
 
 fn load_clickbench_queries(path: &Path) -> VortexResult<Vec<(usize, String)>> {
-    let raw = std::fs::read_to_string(path)
-        .map_err(|e| vortex_err!("read {}: {e}", path.display()))?;
+    let raw =
+        std::fs::read_to_string(path).map_err(|e| vortex_err!("read {}: {e}", path.display()))?;
     let queries = raw
         .lines()
         .map(|l| l.split("--").next().unwrap_or(l))

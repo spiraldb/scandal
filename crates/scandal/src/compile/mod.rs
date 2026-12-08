@@ -6,7 +6,9 @@ pub mod evidence;
 pub mod mask;
 pub mod stats_expr;
 
-pub use blueprint::{AggFloatOrder, Blueprint, CompiledUnnest, SumEmpty, SumNanPolicy, SumOverflow};
+pub use blueprint::{
+    AggFloatOrder, Blueprint, CompiledUnnest, SumEmpty, SumNanPolicy, SumOverflow,
+};
 pub use dict_pushdown::{DictPushdownCompiler, DictPushdownEligibility, IneligibleReason};
 pub use evidence::EvidenceEvaluator;
 pub use mask::{QueryMasks, UnnestMaskSplit, apply_bound_rebound, rebind_bound_expr};
@@ -206,7 +208,9 @@ mod tests {
         let utf8_dt = DType::Utf8(Nullability::Nullable);
         let eq_aaa = eq(root(), lit("aaa")).bind(&utf8_dt).expect("bind eq");
         let lte_aaa = lt_eq(root(), lit("aaa")).bind(&utf8_dt).expect("bind lte");
-        let lte_aab = lt_eq(root(), lit("aab")).bind(&utf8_dt).expect("bind lte aab");
+        let lte_aab = lt_eq(root(), lit("aab"))
+            .bind(&utf8_dt)
+            .expect("bind lte aab");
         let gt_aab = vortex_expr::gt(root(), lit("aab"))
             .bind(&utf8_dt)
             .expect("bind gt aab");

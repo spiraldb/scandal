@@ -14,7 +14,9 @@ use vortex_array::arrays::{
 };
 use vortex_array::buffer::BufferHandle;
 use vortex_array::builders::builder_with_capacity_in;
-use vortex_array::dtype::{DType, DecimalDType, FieldNames, NativeDecimalType, Nullability, PType, i256};
+use vortex_array::dtype::{
+    DType, DecimalDType, FieldNames, NativeDecimalType, Nullability, PType, i256,
+};
 use vortex_array::match_each_decimal_value_type;
 use vortex_array::memory::BufferAllocatorRef;
 use vortex_array::validity::Validity;
@@ -1442,7 +1444,9 @@ where
         };
         let frozen = out.freeze();
         // SAFETY: `frozen` is a typed `Buffer<D>` at `dec_dtype.canonical_values_type()` and `validity` matches `out_len`.
-        return Ok(unsafe { DecimalArray::new_unchecked(frozen, dec_dtype, validity) }.into_array());
+        return Ok(
+            unsafe { DecimalArray::new_unchecked(frozen, dec_dtype, validity) }.into_array(),
+        );
     }
 
     let mut out = BufferMut::<D>::zeroed(out_len);

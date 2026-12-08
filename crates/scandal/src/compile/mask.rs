@@ -293,7 +293,11 @@ impl QueryMasks {
         let mut parent_all = false;
 
         if virt_all {
-            Self::merge_masks(&mut elem_project_masks, &mut elem_proj_all, &[FieldMask::All]);
+            Self::merge_masks(
+                &mut elem_project_masks,
+                &mut elem_proj_all,
+                &[FieldMask::All],
+            );
             if let Some(vdt) = virt_root_dt {
                 Self::collect_sibling_masks_excluding_list_path(
                     vdt,
@@ -349,8 +353,16 @@ impl QueryMasks {
 
         let mut elem_total_masks: Vec<FieldMask> = Vec::new();
         let mut elem_total_all = false;
-        Self::merge_masks(&mut elem_total_masks, &mut elem_total_all, &elem_filter_masks);
-        Self::merge_masks(&mut elem_total_masks, &mut elem_total_all, &elem_project_masks);
+        Self::merge_masks(
+            &mut elem_total_masks,
+            &mut elem_total_all,
+            &elem_filter_masks,
+        );
+        Self::merge_masks(
+            &mut elem_total_masks,
+            &mut elem_total_all,
+            &elem_project_masks,
+        );
 
         let elem_remaining_project_masks = if elem_filter_masks.iter().any(FieldMask::matches_all) {
             Vec::new()

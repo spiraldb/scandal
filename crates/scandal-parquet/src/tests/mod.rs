@@ -12,9 +12,7 @@ use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::basic::{ColumnOrder, Encoding};
 use parquet::data_type::{Int96, Int96Type};
-use parquet::file::metadata::{
-    PageIndexPolicy, ParquetMetaDataPushDecoder, ParquetMetaDataReader,
-};
+use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataPushDecoder, ParquetMetaDataReader};
 use parquet::file::page_index::offset_index::OffsetIndexMetaData;
 use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
 use parquet::file::statistics::Statistics;
@@ -254,8 +252,7 @@ fn statistics_converter_gotchas_and_ieee754_float_pruning_without_nan_count() ->
     );
 
     let session = ParquetSession::new();
-    let schema_map =
-        ParquetSchemaMap::try_new(&patched_meta, ArrowReaderOptions::new(), &session)?;
+    let schema_map = ParquetSchemaMap::try_new(&patched_meta, ArrowReaderOptions::new(), &session)?;
 
     let st0 = ParquetStatsExtractor::extract_row_group_stats(
         &patched_meta,
@@ -426,7 +423,8 @@ fn bloom_filter_1rtt_and_2rtt_arrow_sbbf_and_signed_zero_pruning() -> VortexResu
     let mut io_sess = scheduler.session(&scope);
     let bloom_store = Arc::new(ParquetBloomStore::new(obj_id, Arc::clone(&meta_2rtt)));
     let root_dt = schema_map.vortex_dtype().clone();
-    let zone_src = ParquetZoneSource::new(0, Arc::clone(&meta_2rtt), schema_map, session, bloom_store);
+    let zone_src =
+        ParquetZoneSource::new(0, Arc::clone(&meta_2rtt), schema_map, session, bloom_store);
 
     // `tiny == 25` sits INSIDE min..max `[10, 30]`, so min/max CANNOT prune it — ONLY 2-RTT `ArrowSbbf` prunes it!
     let eq_absent = bound::eq(bound::col("tiny", root_dt.clone()), bound::lit(25_i8));
@@ -506,9 +504,8 @@ fn r18_dict_gate_zero_codes_io_and_eager_special_encodings() -> VortexResult<()>
     let n = 128usize;
     let pure_dict =
         StringArray::from_iter_values((0..n).map(|i| if i % 2 == 0 { "A" } else { "B" }));
-    let mixed_dict = StringArray::from_iter_values(
-        (0..n).map(|i| format!("unique_long_string_entry_{i:032}")),
-    );
+    let mixed_dict =
+        StringArray::from_iter_values((0..n).map(|i| format!("unique_long_string_entry_{i:032}")));
     let delta_i32 = Int32Array::from_iter_values((0..128_i32).map(|i| i * 3 - 50));
     let bss_f64 = Float64Array::from_iter_values(
         (0..n).map(|i| f64::from(u32::try_from(i).unwrap_or(0)) * 1.25),

@@ -43,11 +43,11 @@ use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use roaring::RoaringTreemap;
 use scandal::compile::Blueprint;
+use scandal::host::{HostIoDriver, ObjectStoreDriver};
 use scandal::io::{ReadBatchBuilder, ReadBatchStep, ReadTarget};
 use scandal::merge::{CombineMode, Merge, MergeProgress};
 use scandal::plan::{col, gt_eq, lit};
 use scandal::semi_join::SemiJoinOrderMode;
-use scandal::host::{HostIoDriver, ObjectStoreDriver};
 use scandal::split::SplitProgress;
 use scandal::{
     ByteRead, CoalesceConfig, ColMask, DeleteSource, FieldId, IoCx, IoIntent, IoLimits, IoRequest,

@@ -367,9 +367,7 @@ impl ScandalExec {
     /// Declared physical output [`LexOrdering`] when rewritten by [`ZonemapSortEliminationRule`](crate::ZonemapSortEliminationRule).
     #[must_use]
     pub fn output_ordering(&self) -> Option<&LexOrdering> {
-        self.ordered_sort_spec
-            .as_ref()
-            .map(|s| &s.output_ordering)
+        self.ordered_sort_spec.as_ref().map(|s| &s.output_ordering)
     }
 
     /// Clones this `ScandalExec` configured for a single-partition ordered (`RowOrdered` or `Reverse`)
@@ -725,7 +723,8 @@ impl ScandalExec {
         let runtime_bloom_opt = self.runtime_bloom.clone();
         let vx_bloom_idx_opt = self.config.vortex_bloom_index.clone();
         let has_runtime_bloom = runtime_bloom_opt.is_some() || vx_bloom_idx_opt.is_some();
-        let one_zone = one_zone_per_morsel || is_topk_zone_order || is_ordered_scan || has_runtime_bloom;
+        let one_zone =
+            one_zone_per_morsel || is_topk_zone_order || is_ordered_scan || has_runtime_bloom;
 
         let base_table_dtype = self
             .vortex_session
@@ -1798,8 +1797,7 @@ impl ScandalExec {
         // When `RuntimeBloomFilterPushdown` is active, evaluate discrete-set / `IN`-list predicates
         // dynamically via `Worker` -> two-factor Bloom ROI gate -> `EvidenceSource::eval_index`
         // (preserving fast `always_false` empty-build short-circuiting).
-        let open_dyn = if (self.runtime_bloom.is_some()
-            || self.config.vortex_bloom_index.is_some())
+        let open_dyn = if (self.runtime_bloom.is_some() || self.config.vortex_bloom_index.is_some())
             && !raw_open_dyn.always_false
         {
             OpenTimeDynamicPruning {
@@ -1891,6 +1889,15 @@ impl ScandalExec {
             self.order_mode,
         )
         .with_session(self.vortex_session.clone());
+        if self
+            .ordered_sort_spec
+            .as_ref()
+            .is_some_and(|s| s.verify_intra_zone)
+        {
+            scan = scan.with_chunking(scandal::plan::Chunking::Aligned {
+                max_rows: usize::MAX,
+            });
+        }
         if let Some(lim) = self.limit {
             scan = scan.with_row_limit(u64::try_from(lim).unwrap_or(u64::MAX));
         }
@@ -2037,7 +2044,14 @@ impl ExecutionPlan for ScandalExec {
     }
 
     fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
-        if limit.is_some() && (self.has_inexact_pushed_filter || !self.dynamic_filters.is_empty()) {
+        if limit.is_some()
+            && (self.has_inexact_pushed_filter
+                || !self.dynamic_filters.is_empty()
+                || self
+                    .ordered_sort_spec
+                    .as_ref()
+                    .is_some_and(|s| s.verify_intra_zone))
+        {
             return None;
         }
         let mut copy = self.fresh_clone();

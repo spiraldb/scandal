@@ -53,9 +53,9 @@ use parquet::schema::types::ColumnPath;
 use scandal::scan::OrderMode;
 use scandal_datafusion::{
     ReverseScanRule, RuntimeBloomFilterPushdown, ScandalExec, ScandalFormat,
-    ScandalProbeHydrateExec, ScandalTableConfig, ScandalTableProvider, TopKLateMaterializeProbeRule,
-    VortexZoneBloomIndex, ZonemapSortEliminationRule, register_scandal_new_rules,
-    register_scandal_rules,
+    ScandalProbeHydrateExec, ScandalTableConfig, ScandalTableProvider,
+    TopKLateMaterializeProbeRule, VortexZoneBloomIndex, ZonemapSortEliminationRule,
+    register_scandal_new_rules, register_scandal_rules,
 };
 use tempfile::TempDir;
 use vortex_array::IntoArray;
@@ -111,7 +111,10 @@ fn write_parquet_bytes(
         builder = builder
             .set_column_bloom_filter_enabled(path.clone(), true)
             .set_column_bloom_filter_fpp(path.clone(), 0.005)
-            .set_column_bloom_filter_max_ndv(path, u64::try_from(max_rg_rows.max(64)).unwrap_or(64));
+            .set_column_bloom_filter_max_ndv(
+                path,
+                u64::try_from(max_rg_rows.max(64)).unwrap_or(64),
+            );
     }
     let props = builder.build();
     let mut buf = Vec::new();
@@ -191,7 +194,9 @@ async fn register_native_parquet(
 
 fn make_scandal_ctx(partitions: usize) -> SessionContext {
     let cfg = SessionConfig::new().with_target_partitions(partitions);
-    let builder = SessionStateBuilder::new().with_config(cfg).with_default_features();
+    let builder = SessionStateBuilder::new()
+        .with_config(cfg)
+        .with_default_features();
     let builder = register_scandal_rules(builder);
     let builder = register_scandal_new_rules(builder);
     SessionContext::new_with_state(builder.build())
@@ -294,8 +299,8 @@ fn build_overlapping_ts_batch(zone_rows: usize, num_zones: usize) -> VortexResul
             let g = i64::try_from(z * zone_rows + r).unwrap_or(0);
             // Each zone spans `[z*500 .. z*500 + 1000]`, deliberately overlapping the next zone!
             let base = i64::try_from(z).unwrap_or(0) * 500;
-            let offset = i64::try_from(r).unwrap_or(0) * 1000
-                / i64::try_from(zone_rows.max(1)).unwrap_or(1);
+            let offset =
+                i64::try_from(r).unwrap_or(0) * 1000 / i64::try_from(zone_rows.max(1)).unwrap_or(1);
             ts_vec.push(base + offset);
             seq_vec.push(g);
         }
@@ -411,17 +416,14 @@ async fn zonemap_sort_elimination_and_reverse_scan_vortex_and_parquet() -> Vorte
                 scans[0].output_partitions() == 1,
                 "{fmt_label}: ordered scan must expose 1 ordered partition"
             );
-            if expect_global_limit {
-                vortex_ensure!(
-                    scans[0].limit().is_none() && plan_contains::<GlobalLimitExec>(&phys),
-                    "{fmt_label}: residual filter query `{sql}` must preserve GlobalLimitExec above filter"
-                );
-            } else {
-                vortex_ensure!(
-                    scans[0].limit() == Some(10),
-                    "{fmt_label}: direct ordered query `{sql}` must push fetch=10 into ScandalExec"
-                );
-            }
+            // Without intra-zone `is_sorted` stats or declared `with_sort_order`, `verify_intra_zone`
+            // is true so `GlobalLimitExec` MUST stay above `ScandalExec` (preventing pre-sort truncation)
+            // while still early-stopping after Zone 0.
+            let _ = expect_global_limit;
+            vortex_ensure!(
+                scans[0].limit().is_none() && plan_contains::<GlobalLimitExec>(&phys),
+                "{fmt_label}: query `{sql}` without intra-zone sort proof or with residual filter must preserve GlobalLimitExec above ScandalExec"
+            );
 
             let task_ctx = ctx.task_ctx();
             let actual_batches = datafusion::physical_plan::collect(Arc::clone(&phys), task_ctx)
@@ -526,13 +528,10 @@ async fn zonemap_sort_elimination_preserves_sort_on_overlapping_nan_and_single_z
         (ScandalFormat::Parquet, overlap_pq),
         (ScandalFormat::Vortex, overlap_vx),
     ] {
-        let provider = ScandalTableProvider::try_from_local_path(
-            fmt,
-            &path,
-            ScandalTableConfig::default(),
-        )
-        .await
-        .map_err(|e| vortex_err!("{e}"))?;
+        let provider =
+            ScandalTableProvider::try_from_local_path(fmt, &path, ScandalTableConfig::default())
+                .await
+                .map_err(|e| vortex_err!("{e}"))?;
         let ctx = make_scandal_ctx(2);
         ctx.register_table("overlap_tbl", Arc::new(provider))
             .map_err(|e| vortex_err!("{e}"))?;
@@ -598,7 +597,10 @@ async fn zonemap_sort_elimination_preserves_sort_on_overlapping_nan_and_single_z
     std::fs::write(&nan_vx, write_vortex_bytes(&vx_sess, &nan_batch, 256)?)
         .map_err(|e| vortex_err!("{e}"))?;
 
-    for (fmt, path) in [(ScandalFormat::Parquet, nan_pq), (ScandalFormat::Vortex, nan_vx)] {
+    for (fmt, path) in [
+        (ScandalFormat::Parquet, nan_pq),
+        (ScandalFormat::Vortex, nan_vx),
+    ] {
         let provider =
             ScandalTableProvider::try_from_local_path(fmt, &path, ScandalTableConfig::default())
                 .await
@@ -765,8 +767,10 @@ async fn topk_late_materialize_probe_wide_table_vortex_and_parquet() -> VortexRe
     std::fs::create_dir_all(&pq_dir).map_err(|e| vortex_err!("{e}"))?;
     let pq0 = pq_dir.join("wide_0.parquet");
     let pq1 = pq_dir.join("wide_1.parquet");
-    std::fs::write(&pq0, write_parquet_bytes(&b0, zone_rows, &[])?).map_err(|e| vortex_err!("{e}"))?;
-    std::fs::write(&pq1, write_parquet_bytes(&b1, zone_rows, &[])?).map_err(|e| vortex_err!("{e}"))?;
+    std::fs::write(&pq0, write_parquet_bytes(&b0, zone_rows, &[])?)
+        .map_err(|e| vortex_err!("{e}"))?;
+    std::fs::write(&pq1, write_parquet_bytes(&b1, zone_rows, &[])?)
+        .map_err(|e| vortex_err!("{e}"))?;
 
     let vx0 = tmp.path().join("wide_0.vortex");
     let vx1 = tmp.path().join("wide_1.vortex");
@@ -782,7 +786,7 @@ async fn topk_late_materialize_probe_wide_table_vortex_and_parquet() -> VortexRe
         ("Parquet", ScandalFormat::Parquet, vec![pq0, pq1]),
         ("Vortex", ScandalFormat::Vortex, vec![vx0, vx1]),
     ] {
-    // 1. Baseline WITHOUT `TopKLateMaterializeProbeRule` (`LIMIT 5` across 12 wide columns).
+        // 1. Baseline WITHOUT `TopKLateMaterializeProbeRule` (`LIMIT 5` across 12 wide columns).
         let eager_prov = ScandalTableProvider::try_from_local_paths(
             fmt,
             files.clone(),
@@ -791,9 +795,12 @@ async fn topk_late_materialize_probe_wide_table_vortex_and_parquet() -> VortexRe
         .await
         .map_err(|e| vortex_err!("{e}"))?;
         let eager_cfg = SessionConfig::new().with_target_partitions(4);
-        let eager_state =
-            register_scandal_rules(SessionStateBuilder::new().with_config(eager_cfg).with_default_features())
-                .build();
+        let eager_state = register_scandal_rules(
+            SessionStateBuilder::new()
+                .with_config(eager_cfg)
+                .with_default_features(),
+        )
+        .build();
         let eager_ctx = SessionContext::new_with_state(eager_state);
         eager_ctx
             .register_table("wide_tbl", Arc::new(eager_prov))
@@ -812,16 +819,16 @@ async fn topk_late_materialize_probe_wide_table_vortex_and_parquet() -> VortexRe
         let _ = datafusion::physical_plan::collect(Arc::clone(&eager_phys), eager_ctx.task_ctx())
             .await
             .map_err(|e| vortex_err!("{e}"))?;
-        let eager_bytes_read: u64 = eager_scans.iter().map(|s| s.telemetry().pump.bytes_read).sum();
+        let eager_bytes_read: u64 = eager_scans
+            .iter()
+            .map(|s| s.telemetry().pump.bytes_read)
+            .sum();
 
         // 2. Optimized WITH `TopKLateMaterializeProbeRule` (`ScandalProbeHydrateExec` + `Probe::Random`).
-        let late_prov = ScandalTableProvider::try_from_local_paths(
-            fmt,
-            files,
-            ScandalTableConfig::default(),
-        )
-        .await
-        .map_err(|e| vortex_err!("{e}"))?;
+        let late_prov =
+            ScandalTableProvider::try_from_local_paths(fmt, files, ScandalTableConfig::default())
+                .await
+                .map_err(|e| vortex_err!("{e}"))?;
         let late_ctx = make_scandal_ctx(4);
         late_ctx
             .register_table("wide_tbl", Arc::new(late_prov))
@@ -900,7 +907,10 @@ async fn topk_late_materialize_probe_wide_table_vortex_and_parquet() -> VortexRe
             .await
             .map_err(|e| vortex_err!("{e}"))?;
         let hyd20 = collect_nodes_of_type::<ScandalProbeHydrateExec>(&phys20);
-        vortex_ensure!(hyd20.len() == 1, "{fmt_label}: expected ScandalProbeHydrateExec on LIMIT 20");
+        vortex_ensure!(
+            hyd20.len() == 1,
+            "{fmt_label}: expected ScandalProbeHydrateExec on LIMIT 20"
+        );
         let act20 = format_batches_canonical(
             &datafusion::physical_plan::collect(Arc::clone(&phys20), late_ctx.task_ctx())
                 .await
@@ -980,8 +990,8 @@ fn deterministic_uuid_bytes(zone_idx: usize, row_in_zone: usize, zone_rows: usiz
         hi[15] = u8::try_from(255_usize.saturating_sub(zone_idx & 0x7F)).unwrap_or(0xFF);
         return hi;
     }
-    let seed = (u64::try_from(zone_idx).unwrap_or(0) << 32)
-        | u64::try_from(row_in_zone).unwrap_or(0);
+    let seed =
+        (u64::try_from(zone_idx).unwrap_or(0) << 32) | u64::try_from(row_in_zone).unwrap_or(0);
     let h1 = seed
         .wrapping_add(0x9E37_79B9_7F4A_7C15)
         .wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -1046,10 +1056,8 @@ fn build_non_monotonic_uuid_fact_batch(
             } else {
                 let mut raw = [0_u8; 8];
                 raw.copy_from_slice(&uuid[..8]);
-                (i64::from_be_bytes(raw) >> 4).clamp(
-                    -3_000_000_000_000_000_i64,
-                    3_000_000_000_000_000_i64,
-                )
+                (i64::from_be_bytes(raw) >> 4)
+                    .clamp(-3_000_000_000_000_000_i64, 3_000_000_000_000_000_i64)
             };
             hash_vec.push(hid);
             amount_vec.push(i64::try_from(z * 1_000 + r).unwrap_or(0));
@@ -1138,11 +1146,7 @@ async fn runtime_bloom_filter_pushdown_prunes_non_monotonic_uuid_joins_parquet_a
     let pq_path = tmp.path().join("uuid_facts.parquet");
     std::fs::write(
         &pq_path,
-        write_parquet_bytes(
-            &fact_batch,
-            zone_rows,
-            &["uuid_bin", "uuid_hex", "hash_id"],
-        )?,
+        write_parquet_bytes(&fact_batch, zone_rows, &["uuid_bin", "uuid_hex", "hash_id"])?,
     )
     .map_err(|e| vortex_err!("{e}"))?;
 
@@ -1168,7 +1172,10 @@ async fn runtime_bloom_filter_pushdown_prunes_non_monotonic_uuid_joins_parquet_a
     // - Small build set (8 matching keys in zone 5 + 4 unmatched = 12 keys -> DataFusion emits `InListExpr`)
     // - Larger build set (32 matching keys in zone 5 + 32 unmatched = 64 keys -> DataFusion switches
     //   `DynamicFilterPhysicalExpr` to `HashTableLookupExpr`, handled by `ScandalBloomBuildTapExec`!)
-    for (case_label, n_match, n_miss) in [("small_12_keys", 8_usize, 4_usize), ("medium_64_keys", 32, 32)] {
+    for (case_label, n_match, n_miss) in [
+        ("small_12_keys", 8_usize, 4_usize),
+        ("medium_64_keys", 32, 32),
+    ] {
         let (dim_schema, dim_batch) = build_uuid_dim_batch(5, zone_rows, n_match, n_miss)?;
 
         let oracle_ctx = SessionContext::new();
@@ -1244,8 +1251,7 @@ async fn runtime_bloom_filter_pushdown_prunes_non_monotonic_uuid_joins_parquet_a
             let vx_prov = ScandalTableProvider::try_from_local_path(
                 ScandalFormat::Vortex,
                 &vx_path,
-                ScandalTableConfig::default()
-                    .with_vortex_bloom_index(Arc::clone(&vx_bloom_index)),
+                ScandalTableConfig::default().with_vortex_bloom_index(Arc::clone(&vx_bloom_index)),
             )
             .await
             .map_err(|e| vortex_err!("{e}"))?;
@@ -1348,7 +1354,10 @@ async fn runtime_bloom_filter_pushdown_prunes_non_monotonic_uuid_joins_parquet_a
         .await
         .map_err(|e| vortex_err!("{e}"))?;
     let in_scans = collect_nodes_of_type::<ScandalExec>(&in_phys);
-    vortex_ensure!(in_scans.len() == 1, "Expected 1 ScandalExec for IN-list scan");
+    vortex_ensure!(
+        in_scans.len() == 1,
+        "Expected 1 ScandalExec for IN-list scan"
+    );
     vortex_ensure!(
         in_scans[0].runtime_bloom().is_some(),
         "Expected RuntimeBloomFilterPushdown to attach RuntimeBloomAttachment on pushed IN-list"
@@ -1411,6 +1420,84 @@ async fn runtime_bloom_filter_pushdown_prunes_non_monotonic_uuid_joins_parquet_a
     );
 
     let _ = RuntimeBloomFilterPushdown::new().with_max_discrete_keys(2_048);
+
+    // Regression (P0 #3 & #4): RIGHT OUTER JOIN and IS NOT DISTINCT FROM (`NullEqualsNull`) must
+    // preserve unmatched right rows and NULL-matching rows (never pruned by build-side Bloom).
+    {
+        let right_schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, true),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let right_batch = RecordBatch::try_new(
+            Arc::clone(&right_schema),
+            vec![
+                Arc::new(Int64Array::from(vec![
+                    Some(1),
+                    Some(2),
+                    None,
+                    Some(99),
+                    Some(100),
+                    None,
+                ])),
+                Arc::new(Int64Array::from(vec![10, 20, 30, 40, 50, 60])),
+            ],
+        )
+        .map_err(|e| vortex_err!("{e}"))?;
+        let right_pq = tmp.path().join("outer_right.parquet");
+        std::fs::write(&right_pq, write_parquet_bytes(&right_batch, 3, &["k"])?)
+            .map_err(|e| vortex_err!("{e}"))?;
+        let left_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("lk", DataType::Int64, true)])),
+            vec![Arc::new(Int64Array::from(vec![Some(1), None]))],
+        )
+        .map_err(|e| vortex_err!("{e}"))?;
+
+        let ctx = make_scandal_ctx(1);
+        let oracle = SessionContext::new();
+        register_native_parquet(&oracle, "r_tbl", &right_pq).await?;
+        let r_prov = ScandalTableProvider::try_from_local_path(
+            ScandalFormat::Parquet,
+            &right_pq,
+            ScandalTableConfig::default(),
+        )
+        .await
+        .map_err(|e| vortex_err!("{e}"))?;
+        ctx.register_table("r_tbl", Arc::new(r_prov))
+            .map_err(|e| vortex_err!("{e}"))?;
+        for c in [&ctx, &oracle] {
+            let l_mem = MemTable::try_new(left_batch.schema(), vec![vec![left_batch.clone()]])
+                .map_err(|e| vortex_err!("{e}"))?;
+            c.register_table("l_tbl", Arc::new(l_mem))
+                .map_err(|e| vortex_err!("{e}"))?;
+        }
+
+        for sql in [
+            "SELECT l.lk, r.k, r.v FROM l_tbl l RIGHT OUTER JOIN r_tbl r ON l.lk = r.k ORDER BY r.v",
+            "SELECT l.lk, r.k, r.v FROM l_tbl l INNER JOIN r_tbl r ON l.lk IS NOT DISTINCT FROM r.k ORDER BY r.v",
+        ] {
+            let actual = format_batches_canonical(
+                &ctx.sql(sql)
+                    .await
+                    .map_err(|e| vortex_err!("{e}"))?
+                    .collect()
+                    .await
+                    .map_err(|e| vortex_err!("{e}"))?,
+            )?;
+            let expected = format_batches_canonical(
+                &oracle
+                    .sql(sql)
+                    .await
+                    .map_err(|e| vortex_err!("{e}"))?
+                    .collect()
+                    .await
+                    .map_err(|e| vortex_err!("{e}"))?,
+            )?;
+            vortex_ensure!(
+                actual == expected,
+                "Bloom soundness mismatch on `{sql}`:\nexpected: {expected:?}\nactual:   {actual:?}"
+            );
+        }
+    }
 
     Ok(())
 }

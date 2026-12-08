@@ -23,8 +23,8 @@ mod tests {
     use scandal::compile::Blueprint;
     use scandal::io::{IoLimits, IoRequest, IoScheduler};
     use scandal::plan::{
-        DeleteSource, Emit, EvalCx, FieldMask, IoCx, LazyNode, LeafNode, Plan, ReadBuffers,
-        RowSet, ScanQuery, bound,
+        DeleteSource, Emit, EvalCx, FieldMask, IoCx, LazyNode, LeafNode, Plan, ReadBuffers, RowSet,
+        ScanQuery, bound,
     };
     use scandal::scan::{OrderMode, Progress, Scan};
 
@@ -122,7 +122,10 @@ mod tests {
             Vec::new(),
             None,
         );
-        assert!(rt.block_on(eq_snap.expand(&[FieldMask::All], &mut io)).is_err());
+        assert!(
+            rt.block_on(eq_snap.expand(&[FieldMask::All], &mut io))
+                .is_err()
+        );
         Ok(())
     }
 
@@ -356,7 +359,10 @@ mod tests {
             }],
             None,
         );
-        assert!(rt.block_on(bad_oob_snap.expand_query(&query, &mut io)).is_err());
+        assert!(
+            rt.block_on(bad_oob_snap.expand_query(&query, &mut io))
+                .is_err()
+        );
 
         // Pre-compacted `data_plan` (`50 != entry.row_count 100`) beneath positional deletes must error!
         let bad_compacted_snap = IcebergSnapshotNode::new(

@@ -125,8 +125,7 @@ impl IoScheduler {
                 for fw in &entry.fetches {
                     entry.retainers.retain(|s| *s != fw.scope_id);
                 }
-                let retain_in_held =
-                    !entry.retainers.is_empty() || !entry.shared_scopes.is_empty();
+                let retain_in_held = !entry.retainers.is_empty() || !entry.shared_scopes.is_empty();
 
                 let member_result: SharedVortexResult<BufferHandle> = match &result {
                     Ok(read_ok) => Self::slice_member(

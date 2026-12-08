@@ -17,9 +17,7 @@ use parquet::DecodeResult;
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 use parquet::basic::Compression;
-use parquet::file::metadata::{
-    PageIndexPolicy, ParquetMetaDataPushDecoder, ParquetMetaDataReader,
-};
+use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataPushDecoder, ParquetMetaDataReader};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::variant::{VariantArrayBuilder, VariantBuilderExt};
 use vortex_array::VortexSessionExecute;
@@ -124,8 +122,8 @@ fn s4_shredded_pack_50_struct_leaves_shares_dremel_cache_and_s5_fsl_skip() -> Vo
 
     let session = ParquetSession::new();
     let schema_map = ParquetSchemaMap::try_new(&meta, ArrowReaderOptions::new(), &session)?;
-    let arrow_meta =
-        ArrowReaderMetadata::try_new(Arc::clone(&meta), ArrowReaderOptions::new()).map_err(pq_err)?;
+    let arrow_meta = ArrowReaderMetadata::try_new(Arc::clone(&meta), ArrowReaderOptions::new())
+        .map_err(pq_err)?;
 
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let obj_id = scheduler.register(ObjectSpec::new(
@@ -339,7 +337,10 @@ fn s1_variant_and_canonical_extension_types_uuid_json() -> VortexResult<()> {
     let first_st = batches[0]
         .as_opt::<VortexStruct>()
         .ok_or_else(|| vortex_err!("Expected StructArray"))?;
-    assert!(matches!(first_st.unmasked_field(0).dtype(), DType::Variant(_)));
+    assert!(matches!(
+        first_st.unmasked_field(0).dtype(),
+        DType::Variant(_)
+    ));
     assert!(matches!(
         first_st.unmasked_field(1).dtype(),
         DType::Extension(_)
@@ -719,8 +720,13 @@ fn nested_field_mask_prunes_parquet_struct_and_shredded_variant_leaves_with_zero
         Some(file_len),
     ));
     let bloom_store = Arc::new(ParquetBloomStore::new(dummy_obj, Arc::clone(&meta)));
-    let zone_src =
-        ParquetZoneSource::new(0, Arc::clone(&meta), schema_map, session.clone(), bloom_store);
+    let zone_src = ParquetZoneSource::new(
+        0,
+        Arc::clone(&meta),
+        schema_map,
+        session.clone(),
+        bloom_store,
+    );
     let zip_path = FieldPath::from_name("user").push("address").push("zip");
     let z0_stats = zone_src
         .zone_stats_for_path(0, &zip_path, None)
@@ -761,8 +767,8 @@ fn nested_field_mask_prunes_parquet_struct_and_shredded_variant_leaves_with_zero
                         read_ranges.push(offset..offset + u64::from(len));
                         let s = usize::try_from(offset).unwrap_or(0);
                         let e = s + usize::try_from(len).unwrap_or(0);
-                        let sliced = ByteBuffer::copy_from(&file_bytes[s..e])
-                            .aligned(rd.read.alignment());
+                        let sliced =
+                            ByteBuffer::copy_from(&file_bytes[s..e]).aligned(rd.read.alignment());
                         scheduler.complete(
                             rd.id,
                             Ok(ReadResult::new(

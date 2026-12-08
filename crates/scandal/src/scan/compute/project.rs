@@ -310,7 +310,9 @@ pub(crate) fn execute_projected_array(
         if ArrayRef::ptr_eq(&offsets, list.offsets()) && elements.len() == list.elements().len() {
             // SAFETY: `offsets` and `validity` come from a valid `ListArray`, and `elements.len()`
             // is preserved by element-wise projection.
-            return Ok(unsafe { ListArray::new_unchecked(elements, offsets, validity) }.into_array());
+            return Ok(
+                unsafe { ListArray::new_unchecked(elements, offsets, validity) }.into_array(),
+            );
         }
         return Ok(ListArray::try_new(elements, offsets, validity, ctx)?.into_array());
     }
@@ -391,7 +393,8 @@ fn try_resolve_dict_target(
                 let Field::Name(fname) = rem else {
                     return None;
                 };
-                sub_expr = BoundExpression::try_new(GetItem.bind(fname.clone()), [sub_expr]).ok()?;
+                sub_expr =
+                    BoundExpression::try_new(GetItem.bind(fname.clone()), [sub_expr]).ok()?;
             }
             let rewrapped = leaf_expr
                 .transform_down(|n| {

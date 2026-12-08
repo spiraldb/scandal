@@ -326,10 +326,7 @@ impl WindowedPlan {
                     }
                     PreloadedDeletes::Lazy => Arc::new(Plan::Deleted {
                         data: sliced_data,
-                        deletes: Arc::new(WindowedDeleteSource::new(
-                            Arc::clone(deletes),
-                            clamped,
-                        )),
+                        deletes: Arc::new(WindowedDeleteSource::new(Arc::clone(deletes), clamped)),
                     }),
                 }
             }
@@ -436,9 +433,9 @@ impl WindowedPlan {
     #[must_use]
     pub fn dtype(plan: &Plan) -> DType {
         match plan {
-            Plan::Concat { dtype, .. }
-            | Plan::Dict { dtype, .. }
-            | Plan::List { dtype, .. } => dtype.clone(),
+            Plan::Concat { dtype, .. } | Plan::Dict { dtype, .. } | Plan::List { dtype, .. } => {
+                dtype.clone()
+            }
             Plan::Sequence(seq) => seq.dtype().clone(),
             Plan::Struct { fields, .. } => fields.dtype().clone(),
             Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => Self::dtype(data),

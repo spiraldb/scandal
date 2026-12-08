@@ -39,7 +39,9 @@ use vortex_array::aggregate_fn::session::AggregateFnSession;
 use vortex_array::aggregate_fn::{AggregateFnRef, AggregateFnVTableExt, NumericalAggregateOpts};
 use vortex_array::arrays::listview::ListViewArrayExt;
 use vortex_array::arrays::struct_::StructArrayExt;
-use vortex_array::arrays::{ListArray, ListViewArray, PrimitiveArray, StructArray, VarBinViewArray};
+use vortex_array::arrays::{
+    ListArray, ListViewArray, PrimitiveArray, StructArray, VarBinViewArray,
+};
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::session::DTypeSession;
 use vortex_array::dtype::{DType, FieldMask, FieldNames, FieldPath, Nullability, PType};
@@ -114,12 +116,7 @@ struct CustomZoneSummaryData {
 
 impl Display for CustomZoneSummaryData {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "zone_len={}, nzones={}",
-            self.zone_len,
-            self.zones.len()
-        )
+        write!(f, "zone_len={}, nzones={}", self.zone_len, self.zones.len())
     }
 }
 
@@ -163,11 +160,7 @@ impl VTable for CustomZoneSummary {
     }
 }
 
-fn wrap_in_custom_zone_summary(
-    data_layout: LayoutRef,
-    zone_len: u64,
-    values: &[i64],
-) -> LayoutRef {
+fn wrap_in_custom_zone_summary(data_layout: LayoutRef, zone_len: u64, values: &[i64]) -> LayoutRef {
     let zones: Vec<ZoneSummary> = values
         .chunks(usize::try_from(zone_len).unwrap_or(ZONE_LEN))
         .map(|chunk| ZoneSummary {
@@ -233,8 +226,16 @@ fn eval_zone_proof(proof: &BoundExpression, col_dtype: &DType, zs: ZoneSummary, 
         col_dtype: col_dtype.clone(),
         zone_rows: rows,
         stats: vec![Some(ZoneStats {
-            min: Some(Scalar::from(zs.min).cast(col_dtype).unwrap_or_else(|_| Scalar::from(zs.min))),
-            max: Some(Scalar::from(zs.max).cast(col_dtype).unwrap_or_else(|_| Scalar::from(zs.max))),
+            min: Some(
+                Scalar::from(zs.min)
+                    .cast(col_dtype)
+                    .unwrap_or_else(|_| Scalar::from(zs.min)),
+            ),
+            max: Some(
+                Scalar::from(zs.max)
+                    .cast(col_dtype)
+                    .unwrap_or_else(|_| Scalar::from(zs.max)),
+            ),
             null_count: Some(0),
             nan_count: Some(0),
             is_exact: true,
@@ -319,11 +320,10 @@ impl VortexLayoutLowerer for CustomZoneSummaryLowerer {
 
         let is_pure_root_sum_agg = !query.has_opaque_filters
             && match &query.output {
-                Some(Emit::Aggregate(reqs)) if reqs.len() == 1 => reqs[0]
-                    .input
-                    .as_ref()
-                    .is_some_and(BoundExpression::is_root)
-                    && (reqs[0].func.is::<Sum>() || reqs[0].func.is::<SumV2>()),
+                Some(Emit::Aggregate(reqs)) if reqs.len() == 1 => {
+                    reqs[0].input.as_ref().is_some_and(BoundExpression::is_root)
+                        && (reqs[0].func.is::<Sum>() || reqs[0].func.is::<SumV2>())
+                }
                 _ => false,
             };
 
@@ -507,7 +507,12 @@ fn run_scan_collect(
     file_bytes: &ByteBuffer,
 ) -> VortexResult<(Vec<ArrayRef>, Option<Vec<Scalar>>, Vec<Range<u64>>)> {
     let is_agg = matches!(blueprint.emit, Emit::Aggregate(_));
-    let scan = Scan::open_with_scheduler(plan, blueprint, Arc::clone(&scheduler), OrderMode::RowOrdered);
+    let scan = Scan::open_with_scheduler(
+        plan,
+        blueprint,
+        Arc::clone(&scheduler),
+        OrderMode::RowOrdered,
+    );
     let mut worker = scan.worker();
     let mut batches = Vec::new();
     let mut read_ranges = Vec::new();
@@ -580,7 +585,8 @@ fn scan_query_narrows_into_nested_struct_prunes_and_folds_aggregates() -> Vortex
                     vec![
                         PrimitiveArray::from_iter(vals.clone()).into_array(),
                         PrimitiveArray::from_iter(weights).into_array(),
-                        VarBinViewArray::from_iter_str(pads.iter().map(String::as_str)).into_array(),
+                        VarBinViewArray::from_iter_str(pads.iter().map(String::as_str))
+                            .into_array(),
                     ],
                     n_rows,
                     Validity::NonNullable,
@@ -611,7 +617,10 @@ fn scan_query_narrows_into_nested_struct_prunes_and_folds_aggregates() -> Vortex
         ));
         let strategy = WriteStrategyBuilder::from_session(&session)
             .with_compressor(NoopCompressor)
-            .with_field_writer(FieldPath::from_name("region"), Arc::clone(&repartitioned_flat))
+            .with_field_writer(
+                FieldPath::from_name("region"),
+                Arc::clone(&repartitioned_flat),
+            )
             .with_field_writer(
                 FieldPath::from_name("payload").push("val"),
                 Arc::clone(&repartitioned_flat),
@@ -645,13 +654,25 @@ fn scan_query_narrows_into_nested_struct_prunes_and_folds_aggregates() -> Vortex
         let segment_map = Arc::clone(vxf.footer().segment_map());
 
         // Splice `CustomZoneSummary` around `payload.val` inside nested `StructLayout` `payload`!
-        let region_layout = orig_root.slot(1)?.ok_or_else(|| vortex_err!("missing region"))?;
-        let payload_layout = orig_root.slot(2)?.ok_or_else(|| vortex_err!("missing payload"))?;
-        let audit_layout = orig_root.slot(3)?.ok_or_else(|| vortex_err!("missing audit"))?;
+        let region_layout = orig_root
+            .slot(1)?
+            .ok_or_else(|| vortex_err!("missing region"))?;
+        let payload_layout = orig_root
+            .slot(2)?
+            .ok_or_else(|| vortex_err!("missing payload"))?;
+        let audit_layout = orig_root
+            .slot(3)?
+            .ok_or_else(|| vortex_err!("missing audit"))?;
 
-        let val_data_layout = payload_layout.slot(1)?.ok_or_else(|| vortex_err!("missing val"))?;
-        let weight_layout = payload_layout.slot(2)?.ok_or_else(|| vortex_err!("missing weight"))?;
-        let pad_layout = payload_layout.slot(3)?.ok_or_else(|| vortex_err!("missing pad"))?;
+        let val_data_layout = payload_layout
+            .slot(1)?
+            .ok_or_else(|| vortex_err!("missing val"))?;
+        let weight_layout = payload_layout
+            .slot(2)?
+            .ok_or_else(|| vortex_err!("missing weight"))?;
+        let pad_layout = payload_layout
+            .slot(3)?
+            .ok_or_else(|| vortex_err!("missing pad"))?;
 
         let mut forbidden_ranges = Vec::new();
         collect_layout_segment_ranges(&weight_layout, &segment_map, &mut forbidden_ranges)?;
@@ -701,16 +722,12 @@ fn scan_query_narrows_into_nested_struct_prunes_and_folds_aggregates() -> Vortex
         )
         .bind(&root_dtype)?;
         let proj_1a = pack(
-            [
-                ("r", col("region")),
-                ("v", get_item("val", col("payload"))),
-            ],
+            [("r", col("region")), ("v", get_item("val", col("payload")))],
             Nullability::NonNullable,
         )
         .bind(&root_dtype)?;
 
-        let qplan_1a =
-            VortexQueryPlan::compile_project(Some(filter_1a), proj_1a, &root_dtype);
+        let qplan_1a = VortexQueryPlan::compile_project(Some(filter_1a), proj_1a, &root_dtype);
         let plan_1a = qplan_1a.lower_layout_with_registry(
             &custom_root_layout,
             Arc::clone(&segment_map),
@@ -777,7 +794,10 @@ fn scan_query_narrows_into_nested_struct_prunes_and_folds_aggregates() -> Vortex
             .filter(|&(&v, r)| r == "us" && v >= 200)
             .map(|(&v, _)| v)
             .collect();
-        assert_eq!(got_1a, expected_1a, "exact 399/401 values must survive Project");
+        assert_eq!(
+            got_1a, expected_1a,
+            "exact 399/401 values must survive Project"
+        );
 
         // --------------------------------------------------------------------
         // Case 1B: Filtered Aggregate (`Emit::Aggregate([SUM(payload.val)])`)
@@ -986,7 +1006,9 @@ fn scan_query_narrows_into_list_elements_and_isolates_shared_state() -> VortexRe
             };
             weights.push(w);
         }
-        let tags: Vec<String> = (0..total_elems).map(|e| format!("elem_tag_{e:032}")).collect();
+        let tags: Vec<String> = (0..total_elems)
+            .map(|e| format!("elem_tag_{e:032}"))
+            .collect();
         let elem_struct = StructArray::try_new(
             FieldNames::from(["weight", "tag"]),
             vec![
@@ -1037,7 +1059,10 @@ fn scan_query_narrows_into_list_elements_and_isolates_shared_state() -> VortexRe
             Arc::new(ListLayoutStrategy::default().with_elements(elem_struct_strat));
         let strategy = WriteStrategyBuilder::from_session(&session)
             .with_compressor(NoopCompressor)
-            .with_field_writer(FieldPath::from_name("doc_id"), Arc::clone(&repartitioned_flat))
+            .with_field_writer(
+                FieldPath::from_name("doc_id"),
+                Arc::clone(&repartitioned_flat),
+            )
             .with_field_writer(FieldPath::from_name("items"), list_strat)
             .with_row_block_size(ZONE_LEN)
             .with_data_block_target_bytes(None)
@@ -1056,8 +1081,12 @@ fn scan_query_narrows_into_list_elements_and_isolates_shared_state() -> VortexRe
         let segment_map = Arc::clone(vxf.footer().segment_map());
 
         // Splice `CustomZoneSummary` around `items.elements.weight` inside `ListLayout`!
-        let doc_id_layout = orig_root.slot(1)?.ok_or_else(|| vortex_err!("missing doc_id"))?;
-        let orig_list_layout = orig_root.slot(2)?.ok_or_else(|| vortex_err!("missing items"))?;
+        let doc_id_layout = orig_root
+            .slot(1)?
+            .ok_or_else(|| vortex_err!("missing doc_id"))?;
+        let orig_list_layout = orig_root
+            .slot(2)?
+            .ok_or_else(|| vortex_err!("missing items"))?;
         let orig_elems_layout = orig_list_layout
             .slot(0)?
             .ok_or_else(|| vortex_err!("missing list elements"))?;
@@ -1078,7 +1107,11 @@ fn scan_query_narrows_into_list_elements_and_isolates_shared_state() -> VortexRe
         let mut weight_ranges = Vec::new();
         collect_layout_segment_ranges(&weight_data_layout, &segment_map, &mut weight_ranges)?;
         assert!(!tag_ranges.is_empty());
-        assert_eq!(weight_ranges.len(), 4, "expected 4 element chunks for weight");
+        assert_eq!(
+            weight_ranges.len(),
+            4,
+            "expected 4 element chunks for weight"
+        );
 
         let custom_weight_layout =
             wrap_in_custom_zone_summary(Arc::clone(&weight_data_layout), ZONE_LEN as u64, &weights);
@@ -1166,10 +1199,7 @@ fn scan_query_narrows_into_list_elements_and_isolates_shared_state() -> VortexRe
                 .scan_query
                 .as_ref()
                 .ok_or_else(|| vortex_err!("expected ScanQuery at items[].weight"))?;
-            assert_eq!(
-                sq.filters,
-                vec![gt_eq(root(), lit(500_i64)).bind(&i64_dt)?]
-            );
+            assert_eq!(sq.filters, vec![gt_eq(root(), lit(500_i64)).bind(&i64_dt)?]);
             assert_eq!(sq.output, None);
             assert_eq!(sq.field_masks, vec![FieldMask::All]);
         }
@@ -1180,7 +1210,11 @@ fn scan_query_narrows_into_list_elements_and_isolates_shared_state() -> VortexRe
             got_docs_2a.extend_from_slice(p.as_slice::<i64>());
         }
         let expected_docs_2a: Vec<i64> = (0..outer_rows)
-            .filter(|&r| weights[r * fanout..(r + 1) * fanout].iter().any(|&w| w >= 500))
+            .filter(|&r| {
+                weights[r * fanout..(r + 1) * fanout]
+                    .iter()
+                    .any(|&w| w >= 500)
+            })
             .map(|r| doc_ids[r])
             .collect();
         assert_eq!(got_docs_2a, expected_docs_2a);
@@ -1323,7 +1357,11 @@ fn scan_query_algebraic_narrowing_select_mask_and_group_by() -> VortexResult<()>
     );
     let b_dt = DType::struct_([("y", i64_dt.clone())], Nullability::NonNullable);
     let root_dt = DType::struct_(
-        [("a", a_dt.clone()), ("b", b_dt.clone()), ("c", i64_dt.clone())],
+        [
+            ("a", a_dt.clone()),
+            ("b", b_dt.clone()),
+            ("c", i64_dt.clone()),
+        ],
         Nullability::Nullable,
     );
 
@@ -1336,9 +1374,9 @@ fn scan_query_algebraic_narrowing_select_mask_and_group_by() -> VortexResult<()>
     let masked_select = mask(select_exclude(["c"], root()), is_not_null(root())).bind(&root_dt)?;
     let sq_proj = ScanQuery::new(
         vec![and(eq(lit(true), lit(true)), lit(true)).bind(&root_dt)?]
-        .into_iter()
-        .chain([f_single_a.clone(), f_single_b.clone(), f_cross])
-        .collect(),
+            .into_iter()
+            .chain([f_single_a.clone(), f_single_b.clone(), f_cross])
+            .collect(),
         Some(Emit::Project(masked_select)),
         vec![FieldMask::All],
     );
@@ -1361,8 +1399,7 @@ fn scan_query_algebraic_narrowing_select_mask_and_group_by() -> VortexResult<()>
     assert!(narrowed_c.filters.is_empty());
     assert!(narrowed_c.has_opaque_filters);
     assert_eq!(
-        narrowed_c.output,
-        None,
+        narrowed_c.output, None,
         "Select::Exclude([\"c\"]) must narrow field `c` to output = None!"
     );
 
@@ -1467,8 +1504,8 @@ fn scan_query_algebraic_narrowing_select_mask_and_group_by() -> VortexResult<()>
         Some(Emit::Project(BoundExpression::new_root(i64_dt.clone())))
     );
 
-    let sq_filtered_list_sum = sq_list_sum
-        .with_filters(vec![list_contains(root(), lit(10_i64)).bind(&list_i64_dt)?]);
+    let sq_filtered_list_sum =
+        sq_list_sum.with_filters(vec![list_contains(root(), lit(10_i64)).bind(&list_i64_dt)?]);
     let filtered_list_elem = sq_filtered_list_sum.narrow_list_elements_for_layout(&i64_dt, true);
     assert!(filtered_list_elem.has_opaque_filters);
     assert_eq!(
@@ -1532,7 +1569,8 @@ fn lazy_window_and_lazy_table_file_expand_query_late_pushdown() -> VortexResult<
 
         // 1. Lowering an 80-chunk file emits a zero-threshold `Plan::Sequence` (O(1) at open())!
         let proj = col("id").bind(&root_dtype)?;
-        let qplan = VortexQueryPlan::compile_project_with_session(None, proj, &root_dtype, &session);
+        let qplan =
+            VortexQueryPlan::compile_project_with_session(None, proj, &root_dtype, &session);
         let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
         let obj_id = scheduler.register(ObjectSpec::new(
             ObjectIdentity::unique("lazy-80-chunks"),
@@ -1551,7 +1589,11 @@ fn lazy_window_and_lazy_table_file_expand_query_late_pushdown() -> VortexResult<
         )?;
         match plan.as_ref() {
             Plan::Sequence(seq) => {
-                assert_eq!(seq.len(), n_chunks, "80-chunk StructLayout lowers to 80-item Plan::Sequence");
+                assert_eq!(
+                    seq.len(),
+                    n_chunks,
+                    "80-chunk StructLayout lowers to 80-item Plan::Sequence"
+                );
                 assert_eq!(seq.row_count(), total_rows as u64);
             }
             other => panic!("expected Plan::Sequence for multi-chunk StructLayout, got {other:?}"),
@@ -1596,7 +1638,9 @@ fn lazy_window_and_lazy_table_file_expand_query_late_pushdown() -> VortexResult<
         //    never unsoundly fold deleted rows!
         // Wrap `val` in `CustomZoneSummary` on an 80-chunk file where every chunk has exact mean
         // (`sum % 8 == 0` when rows alternate 99, 101 -> mean 100), then delete row 0 (value 99)!
-        let alt_vals: Vec<i64> = (0..total_rows).map(|i| if i % 2 == 0 { 99 } else { 101 }).collect();
+        let alt_vals: Vec<i64> = (0..total_rows)
+            .map(|i| if i % 2 == 0 { 99 } else { 101 })
+            .collect();
         let alt_arr = StructArray::try_new(
             FieldNames::from(["val"]),
             vec![PrimitiveArray::from_iter(alt_vals.clone()).into_array()],
@@ -1620,7 +1664,9 @@ fn lazy_window_and_lazy_table_file_expand_query_late_pushdown() -> VortexResult<
         let alt_bytes = alt_buf.freeze();
         let alt_vxf = session.open_options().open_buffer(alt_bytes.clone())?;
         let alt_root = alt_vxf.footer().layout();
-        let alt_val_layout = alt_root.slot(1)?.ok_or_else(|| vortex_err!("missing alt val"))?;
+        let alt_val_layout = alt_root
+            .slot(1)?
+            .ok_or_else(|| vortex_err!("missing alt val"))?;
         let custom_alt_root = StructLayout::new(
             total_rows as u64,
             alt_root.dtype().clone(),
@@ -1633,7 +1679,9 @@ fn lazy_window_and_lazy_table_file_expand_query_late_pushdown() -> VortexResult<
         .into_layout();
         let del_tel = Arc::new(CustomLowererTelemetry::default());
         let mut del_reg = VortexLowererRegistry::with_builtins();
-        del_reg.register(Arc::new(CustomZoneSummaryLowerer::new(Arc::clone(&del_tel))));
+        del_reg.register(Arc::new(CustomZoneSummaryLowerer::new(Arc::clone(
+            &del_tel,
+        ))));
         let del_obj = scheduler.register(ObjectSpec::new(
             ObjectIdentity::unique("deleted-seq-agg"),
             8,

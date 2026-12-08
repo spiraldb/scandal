@@ -20,8 +20,7 @@ use crate::io::types::{
 
 pub(super) type DemandKey = (ByteRead, MemoryPlacement);
 pub(super) type WantedRangeItem = (MemoryPlacement, u64, u32, Alignment);
-pub(super) type SessionDeliveries =
-    SmallVec<[(SessionId, Arc<SessionInbox>, Vec<Completion>); 2]>;
+pub(super) type SessionDeliveries = SmallVec<[(SessionId, Arc<SessionInbox>, Vec<Completion>); 2]>;
 pub(super) type BatchSlotCompletion = (BatchSlotId, SharedVortexResult<BufferHandle>);
 pub(super) type BatchDeliveries = SmallVec<[(usize, ReadBatch, Vec<BatchSlotCompletion>); 2]>;
 pub(super) type ImmediateHit = (
@@ -367,7 +366,11 @@ impl Demand {
     }
 
     /// Commits `members` to `EntryState::InFlight` and strips them from `wanted_ranges`.
-    pub(super) fn commit_coalesced_members(&mut self, members: &[DemandKey], phys_id: PhysicalReadId) {
+    pub(super) fn commit_coalesced_members(
+        &mut self,
+        members: &[DemandKey],
+        phys_id: PhysicalReadId,
+    ) {
         for &m in members {
             if let Some(m_entry) = self.entries.get_mut(&m) {
                 m_entry.state = EntryState::InFlight { _read_id: phys_id };

@@ -46,7 +46,6 @@ use vortex::file::VortexFile;
 use vortex::io::InstrumentedReadAt;
 use vortex::io::VortexReadAt;
 use vortex::metrics::Label;
-use vortex_datafusion::VortexSource;
 use vortex_datafusion::_scan_engine::CacheScope;
 use vortex_datafusion::_scan_engine::CachedVortexMetadata;
 use vortex_datafusion::_scan_engine::PARTITION_LABEL;
@@ -54,6 +53,7 @@ use vortex_datafusion::_scan_engine::PATH_LABEL;
 use vortex_datafusion::_scan_engine::StoreCaches;
 use vortex_datafusion::_scan_engine::VortexReaderFactory;
 use vortex_datafusion::_scan_engine::is_cached_metadata_valid;
+use vortex_datafusion::VortexSource;
 
 pub use crate::runtime::DataFusionMemoryAccountant;
 pub use aggregate::VortexAggregatePushdownRule;
@@ -168,9 +168,7 @@ pub(crate) async fn open_vortex_file_for_opt(
         .await
         .map_err(|e| exec_datafusion_err!("Failed to open Vortex file {e}"))?;
 
-    if !footer_cache_hit
-        && let Some(cache) = vx.file_metadata_cache()
-    {
+    if !footer_cache_hit && let Some(cache) = vx.file_metadata_cache() {
         let entry = CachedFileMetadataEntry::new(
             file.object_meta.clone(),
             Arc::new(CachedVortexMetadata::new(&vxf, cache_scope.clone())),
@@ -192,7 +190,10 @@ pub(crate) fn extract_v3_vortex_source(
         return Some((fsc, Cow::Borrowed(svx)));
     }
     if let Some(vx) = fsc.file_source().downcast_ref::<VortexSource>() {
-        return Some((fsc, Cow::Owned(ScandalVortexSource::from_vortex_source(vx.clone()))));
+        return Some((
+            fsc,
+            Cow::Owned(ScandalVortexSource::from_vortex_source(vx.clone())),
+        ));
     }
     None
 }

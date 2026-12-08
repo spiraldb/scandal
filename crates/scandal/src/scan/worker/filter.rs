@@ -364,11 +364,9 @@ impl Worker {
                         evidence: col_ev,
                     } = resolved_path.leaf_plan.as_ref()
                     && self.can_use_path_evidence(c_idx, resolved_path.any_ancestor_nullable)
-                    && state.evaluated_col_evidence.insert((
-                        c_idx,
-                        target_path.clone(),
-                        cur_gen,
-                    ))
+                    && state
+                        .evaluated_col_evidence
+                        .insert((c_idx, target_path.clone(), cur_gen))
                 {
                     let bounds = col_ev.zone_bounds();
                     if !bounds.is_empty() {
@@ -465,8 +463,7 @@ impl Worker {
                 if !is_partial
                     && filter_fields.len() == 1
                     && let Some((cand_path, _)) = &conjunct.single_path_expr
-                    && let Some(resolved_path) =
-                        resolve_path_in_plan(&state.lease.plan, cand_path)?
+                    && let Some(resolved_path) = resolve_path_in_plan(&state.lease.plan, cand_path)?
                     && let Some((codes_plan, values_plan, share_id)) =
                         peel_dict_plan(&resolved_path.leaf_plan)
                 {
@@ -476,17 +473,18 @@ impl Worker {
                         DictPathPushdownEligibility::Eligible(p) => {
                             DictPathPushdownEligibility::Eligible(p.clone())
                         }
-                        DictPathPushdownEligibility::Ineligible(IneligibleReason::NotNullStrict)
-                            if !effective_nullable =>
-                        {
+                        DictPathPushdownEligibility::Ineligible(
+                            IneligibleReason::NotNullStrict,
+                        ) if !effective_nullable => {
                             DictPushdownCompiler::check_path_with_nullability(&conjunct.eval, false)
                         }
-                        DictPathPushdownEligibility::Ineligible(IneligibleReason::NotNullStrict)
-                            if self
-                                .conjunct_dyn_updates
-                                .get(c_idx)
-                                .and_then(Option::as_ref)
-                                .is_some() =>
+                        DictPathPushdownEligibility::Ineligible(
+                            IneligibleReason::NotNullStrict,
+                        ) if self
+                            .conjunct_dyn_updates
+                            .get(c_idx)
+                            .and_then(Option::as_ref)
+                            .is_some() =>
                         {
                             DictPushdownCompiler::check_path_with_nullability(
                                 &Blueprint::snapshot_dynamic_expr(&conjunct.eval),
@@ -1133,8 +1131,10 @@ impl Worker {
             {
                 continue;
             }
-            let next_masks =
-                masks_for_plan(&state.lease.plan, &self.blueprint.conjuncts[next_c].filter_cols);
+            let next_masks = masks_for_plan(
+                &state.lease.plan,
+                &self.blueprint.conjuncts[next_c].filter_cols,
+            );
             if Self::contains_nested_or_list_plan_masked(&state.lease.plan, &next_masks) {
                 if !state.late_mat_recorded {
                     state.late_mat_recorded = true;
@@ -1151,9 +1151,19 @@ impl Worker {
         let mut extra_filter_raw = Vec::new();
         let mut extra_payload_raw = Vec::new();
         if let Some((codes_plan, ancestor_validities)) = dict_codes {
-            state.collect_reads(&self.blueprint, codes_plan, active_rows, &mut extra_payload_raw)?;
+            state.collect_reads(
+                &self.blueprint,
+                codes_plan,
+                active_rows,
+                &mut extra_payload_raw,
+            )?;
             for val_plan in ancestor_validities {
-                state.collect_reads(&self.blueprint, val_plan, active_rows, &mut extra_payload_raw)?;
+                state.collect_reads(
+                    &self.blueprint,
+                    val_plan,
+                    active_rows,
+                    &mut extra_payload_raw,
+                )?;
             }
         }
         for &next_c in order.get((step + 1)..).unwrap_or(&[]) {

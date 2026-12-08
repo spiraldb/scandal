@@ -96,7 +96,11 @@ impl PriorityOrder {
     /// Compares two optional extreme-value scalars so best candidates sort first; missing/null
     /// stats sort last.
     #[must_use]
-    pub(crate) fn compare_scalars(a: Option<&Scalar>, b: Option<&Scalar>, descending: bool) -> CmpOrdering {
+    pub(crate) fn compare_scalars(
+        a: Option<&Scalar>,
+        b: Option<&Scalar>,
+        descending: bool,
+    ) -> CmpOrdering {
         let a = a.filter(|s| !s.is_null());
         let b = b.filter(|s| !s.is_null());
         match (a, b) {
@@ -142,7 +146,12 @@ impl PriorityOrder {
         }
         let desc = self.descending;
         scored.sort_by(|a, b| Self::compare_scalars(a.0.as_ref(), b.0.as_ref(), desc));
-        Some(scored.into_iter().map(|(_, range, child)| (range, child)).collect())
+        Some(
+            scored
+                .into_iter()
+                .map(|(_, range, child)| (range, child))
+                .collect(),
+        )
     }
 }
 
@@ -211,10 +220,7 @@ impl ScanOptions {
 
     /// Sets the [`LateMaterializationMode`] (`Adaptive`, `AlwaysLate`, or `AlwaysFuseSingleRtt`).
     #[must_use]
-    pub const fn with_late_materialization_mode(
-        mut self,
-        mode: LateMaterializationMode,
-    ) -> Self {
+    pub const fn with_late_materialization_mode(mut self, mode: LateMaterializationMode) -> Self {
         self.late_mat_gate = self.late_mat_gate.with_mode(mode);
         self
     }
@@ -266,6 +272,17 @@ impl OutputControl {
     }
 
     #[inline]
+    pub(crate) fn is_reverse_rows(&self) -> bool {
+        matches!(
+            self,
+            Self::RowOrdered {
+                reverse_rows: true,
+                ..
+            }
+        )
+    }
+
+    #[inline]
     pub(crate) fn is_done(&self) -> bool {
         match self {
             Self::RowOrdered { buffer, .. } => buffer.is_done(),
@@ -312,13 +329,13 @@ impl OutputControl {
 }
 
 #[derive(Debug)]
-struct ReversedPlanSequence {
+pub(crate) struct ReversedPlanSequence {
     inner: Arc<dyn PlanSequence>,
     cum_ends: Box<[u64]>,
 }
 
 impl ReversedPlanSequence {
-    fn new(inner: Arc<dyn PlanSequence>) -> Self {
+    pub(crate) fn new(inner: Arc<dyn PlanSequence>) -> Self {
         let n = inner.len();
         let mut cum_ends = Vec::with_capacity(n);
         let mut acc = 0_u64;
@@ -351,55 +368,22 @@ impl PlanSequence for ReversedPlanSequence {
         let start = if idx == 0 {
             0
         } else {
-            self.cum_ends.get(idx - 1).copied().unwrap_or(self.row_count())
+            self.cum_ends
+                .get(idx - 1)
+                .copied()
+                .unwrap_or(self.row_count())
         };
         let end = self.cum_ends.get(idx).copied().unwrap_or(self.row_count());
         start..end
     }
 
-    fn materialize(
-        &self,
-        idx: usize,
-        query: Option<&ScanQuery>,
-    ) -> VortexResult<Arc<Plan>> {
+    fn materialize(&self, idx: usize, query: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
         let rev_idx = self
             .inner
             .len()
             .checked_sub(1 + idx)
             .ok_or_else(|| vortex_err!("ReversedPlanSequence index {idx} out of bounds"))?;
-        let child = self.inner.materialize(rev_idx, query)?;
-        Ok(reverse_plan_row_order(child))
-    }
-}
-
-fn reverse_plan_row_order(plan: Arc<Plan>) -> Arc<Plan> {
-    match plan.as_ref() {
-        Plan::Concat {
-            row_count,
-            dtype,
-            children,
-        } => {
-            let rev_children: Vec<Arc<Plan>> = children
-                .iter()
-                .rev()
-                .map(|c| reverse_plan_row_order(Arc::clone(c)))
-                .collect();
-            Arc::new(Plan::Concat {
-                row_count: *row_count,
-                dtype: dtype.clone(),
-                children: rev_children,
-            })
-        }
-        Plan::Sequence(seq) if seq.len() > 1 => {
-            Arc::new(Plan::Sequence(Arc::new(ReversedPlanSequence::new(Arc::clone(seq)))))
-        }
-        Plan::Indexed { data, evidence } if evidence.zone_bounds().len() <= 1 => {
-            Arc::new(Plan::Indexed {
-                data: reverse_plan_row_order(Arc::clone(data)),
-                evidence: Arc::clone(evidence),
-            })
-        }
-        _ => plan,
+        self.inner.materialize(rev_idx, query)
     }
 }
 
@@ -464,11 +448,7 @@ impl Scan {
         scheduler: Arc<IoScheduler>,
         order_mode: OrderMode,
     ) -> Self {
-        let plan = if order_mode == OrderMode::Reverse && !blueprint.is_reduction() {
-            reverse_plan_row_order(plan)
-        } else {
-            plan
-        };
+        let reverse_rows = order_mode == OrderMode::Reverse && !blueprint.is_reduction();
         let frontier = Arc::new(Frontier::new());
         let rows = plan.row_count();
         let has_lazy_work = match plan.as_ref() {
@@ -482,17 +462,27 @@ impl Scan {
             if let Plan::Sequence(seq) = plan.as_ref()
                 && seq.len() > 1
             {
+                let eff_seq: Arc<dyn PlanSequence> = if reverse_rows {
+                    Arc::new(ReversedPlanSequence::new(Arc::clone(seq)))
+                } else {
+                    Arc::clone(seq)
+                };
                 frontier.push_concat_run(Arc::new(ConcatRun::from_sequence(
                     0,
-                    Arc::clone(seq),
+                    eff_seq,
                     SeekGranularity::Row,
                 )));
             } else if let Plan::Concat { children, .. } = plan.as_ref()
                 && children.len() > 1
             {
+                let eff_children = if reverse_rows {
+                    children.iter().rev().cloned().collect()
+                } else {
+                    children.clone()
+                };
                 frontier.push_concat_run(Arc::new(ConcatRun::new(
                     0,
-                    children.clone(),
+                    eff_children,
                     SeekGranularity::Row,
                 )));
             } else {
@@ -575,10 +565,7 @@ impl Scan {
             self.requested_limit,
             is_reduction,
         );
-        if !is_reduction
-            && self.requested_limit == Some(0)
-            && self.plan.row_count() > 0
-        {
+        if !is_reduction && self.requested_limit == Some(0) && self.plan.row_count() > 0 {
             self.telemetry.mark_cancelled_early();
         }
     }
@@ -700,10 +687,7 @@ impl Scan {
 
     /// Configures the [`LateMaterializationMode`] (`Adaptive`, `AlwaysLate`, or `AlwaysFuseSingleRtt`).
     #[must_use]
-    pub const fn with_late_materialization_mode(
-        mut self,
-        mode: LateMaterializationMode,
-    ) -> Self {
+    pub const fn with_late_materialization_mode(mut self, mode: LateMaterializationMode) -> Self {
         self.late_mat_gate = self.late_mat_gate.with_mode(mode);
         self
     }
@@ -855,8 +839,7 @@ impl Scan {
     /// unclaimed `ConcatRun` chunks, or stealable worker slots.
     #[must_use]
     pub fn is_exhausted(&self) -> bool {
-        self.is_cancelled()
-            || (self.frontier.is_exhausted() && self.steal_pool.total_len() == 0)
+        self.is_cancelled() || (self.frontier.is_exhausted() && self.steal_pool.total_len() == 0)
     }
 
     /// Returns a live [`HostScanTelemetry`] snapshot aggregated across all workers.

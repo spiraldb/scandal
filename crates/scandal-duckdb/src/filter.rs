@@ -3,9 +3,7 @@
 use std::fmt::Display;
 use std::str::FromStr;
 
-use scandal::plan::{
-    BoundExpression, CompareOperator, FloatOrder, ScalarCompareMode, bound,
-};
+use scandal::plan::{BoundExpression, CompareOperator, FloatOrder, ScalarCompareMode, bound};
 use vortex_array::dtype::{DType, DecimalDType, Nullability, PType};
 use vortex_array::scalar::{DecimalValue, Scalar};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};

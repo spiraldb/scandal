@@ -51,8 +51,7 @@ impl Worker {
             else {
                 continue;
             };
-            let mut io_cx =
-                IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
+            let mut io_cx = IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
             match EvidenceEvaluator::eval_proof_now(
                 &proof,
                 source.as_ref(),
@@ -234,6 +233,12 @@ impl Worker {
                             po.order_concat_children(scout.row_range.start, children)
                         }) {
                         ConcatRun::from_ordered_children(ordered, SeekGranularity::Row)
+                    } else if self.output.is_reverse_rows() {
+                        ConcatRun::new(
+                            scout.row_range.start,
+                            children.iter().rev().cloned().collect(),
+                            SeekGranularity::Row,
+                        )
                     } else {
                         ConcatRun::new(
                             scout.row_range.start,
@@ -268,9 +273,17 @@ impl Worker {
                 if seq.is_empty() {
                     self.output.mark_pruned(scout.row_range);
                 } else if seq.len() > 1 {
+                    let eff_seq: Arc<dyn crate::plan::PlanSequence> =
+                        if self.output.is_reverse_rows() {
+                            Arc::new(crate::scan::driver::ReversedPlanSequence::new(Arc::clone(
+                                seq,
+                            )))
+                        } else {
+                            Arc::clone(seq)
+                        };
                     let run = ConcatRun::from_sequence(
                         scout.row_range.start,
-                        Arc::clone(seq),
+                        eff_seq,
                         SeekGranularity::Row,
                     );
                     self.adopt_concat_run(Arc::new(
@@ -537,7 +550,10 @@ impl Worker {
         bounds: &ZoneBounds,
         resolved: ResolvedEvidence,
     ) -> VortexResult<()> {
-        if self.has_any_dynamic_conjunct() && evidence.zone_stat_cost() == EvidenceCost::InMemory {
+        if !self.output.is_reverse_rows()
+            && self.has_any_dynamic_conjunct()
+            && evidence.zone_stat_cost() == EvidenceCost::InMemory
+        {
             retained_evidence.push(RetainedEvidence {
                 source: Arc::clone(&evidence),
                 base_row_offset: row_range.start,
@@ -792,10 +808,14 @@ impl Worker {
                 let waker = Waker::noop();
                 let mut cx = Context::from_waker(waker);
 
-                let min_req =
-                    AggRequest::expr(key_expr.clone(), Min.bind(NumericalAggregateOpts::default()));
-                let max_req =
-                    AggRequest::expr(key_expr.clone(), Max.bind(NumericalAggregateOpts::default()));
+                let min_req = AggRequest::expr(
+                    key_expr.clone(),
+                    Min.bind(NumericalAggregateOpts::default()),
+                );
+                let max_req = AggRequest::expr(
+                    key_expr.clone(),
+                    Max.bind(NumericalAggregateOpts::default()),
+                );
                 let cnt_req = AggRequest::expr(
                     key_expr.clone(),
                     Count.bind(NumericalAggregateOpts::default()),
@@ -873,9 +893,7 @@ impl Worker {
                             .iter()
                             .map(|opt| opt.as_ref().and_then(|v| v.get(z)).cloned().flatten())
                             .collect();
-                        if let Some(fin_aggs) =
-                            finalize_zone_agg_partials(&aggs, &zone_partials)?
-                        {
+                        if let Some(fin_aggs) = finalize_zone_agg_partials(&aggs, &zone_partials)? {
                             folded_this_zone = try_fold_constant_zone_group(
                                 zrows,
                                 key_min,
@@ -968,18 +986,58 @@ impl Worker {
             }
         }
 
-        // 5. Push sliced `Lease`s whenever rows were narrowed OR any conjunct is partially satisfied!
+        // 5. Reverse-scan multi-zone `Plan::Indexed`: emit zones back-to-front with exact
+        //    reversed `OrderBuffer` ranges while keeping `data` and `live_rs` in original coords.
+        if self.output.is_reverse_rows() && bounds.len() > 1 {
+            if matches!(data.as_ref(), Plan::Concat { .. } | Plan::Sequence(_)) {
+                self.push_sliced_leases(
+                    row_range,
+                    &data,
+                    live_rs,
+                    &satisfaction,
+                    &retained_evidence,
+                )?;
+                return Ok(());
+            }
+            if !plan_has_multi_child_split(&data) {
+                for z in 0..bounds.len() {
+                    if let Some(zr) = bounds.range(z) {
+                        let rev_start = row_range
+                            .start
+                            .saturating_add(total_rows.saturating_sub(zr.end));
+                        let rev_end = row_range
+                            .start
+                            .saturating_add(total_rows.saturating_sub(zr.start))
+                            .min(row_range.end);
+                        let rev_range = rev_start..rev_end;
+                        let z_live = live_rs.intersect(&RowSet::from_range(zr));
+                        if z_live.is_empty() {
+                            if rev_range.start < rev_range.end {
+                                self.output.mark_pruned(rev_range);
+                            }
+                        } else {
+                            self.frontier.push_lease_with_satisfaction(
+                                Lease::with_evidence(
+                                    rev_range,
+                                    z_live,
+                                    Arc::clone(&data),
+                                    retained_evidence.clone(),
+                                ),
+                                satisfaction.clone(),
+                            );
+                        }
+                    }
+                }
+                return Ok(());
+            }
+        }
+
+        // 6. Push sliced `Lease`s whenever rows were narrowed OR any conjunct is partially satisfied!
         let has_partial_sat = satisfaction
             .iter()
             .any(|s| matches!(s, ConjunctSatisfaction::Partial(_)));
         if live_rs.len() < total_rows || has_partial_sat {
-            self.push_sliced_leases(
-                row_range,
-                &data,
-                live_rs,
-                &satisfaction,
-                &retained_evidence,
-            )?;
+            self.push_sliced_leases(row_range, &data, live_rs, &satisfaction, &retained_evidence)?;
             return Ok(());
         }
 
@@ -1060,7 +1118,9 @@ impl Worker {
                             !any_ancestor_nullable || !dp.single_path_null_can_satisfy;
                         (
                             path_expr,
-                            allow_falsify.then(|| dp.single_path_falsify.clone()).flatten(),
+                            allow_falsify
+                                .then(|| dp.single_path_falsify.clone())
+                                .flatten(),
                             None,
                             ColMask::all(),
                             allow_falsify,
@@ -1074,8 +1134,12 @@ impl Worker {
                         let allow_satisfy = !any_ancestor_nullable;
                         (
                             path_expr.clone(),
-                            allow_falsify.then(|| conj.single_path_falsify.clone()).flatten(),
-                            allow_satisfy.then(|| conj.single_path_satisfy.clone()).flatten(),
+                            allow_falsify
+                                .then(|| conj.single_path_falsify.clone())
+                                .flatten(),
+                            allow_satisfy
+                                .then(|| conj.single_path_satisfy.clone())
+                                .flatten(),
                             ColMask::all(),
                             allow_falsify,
                         )
@@ -1153,13 +1217,7 @@ impl Worker {
 
             let downgrade_exact_index = only_conjunct.is_some_and(|(_, anc_null)| anc_null);
             if allow_index
-                && self.passes_eval_index_roi_gate(
-                    evidence,
-                    &eval_expr,
-                    data,
-                    live_rows,
-                    &roi_cols,
-                )
+                && self.passes_eval_index_roi_gate(evidence, &eval_expr, data, live_rows, &roi_cols)
             {
                 let mut io_cx =
                     IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
@@ -1217,9 +1275,7 @@ impl Worker {
                     .and_then(|dp| dp.single_path_snap_eval.as_ref())
                     .or_else(|| conj.single_path_expr.as_ref().map(|(_, pe)| pe))
             } else {
-                dyn_proof
-                    .map(|dp| &dp.snap_eval)
-                    .or(Some(&conj.eval))
+                dyn_proof.map(|dp| &dp.snap_eval).or(Some(&conj.eval))
             };
             let run_idx = !skip
                 && eval_for_roi.is_some_and(|pred| {
@@ -1535,8 +1591,7 @@ impl Worker {
                 .get(c_idx)
                 .and_then(Option::as_ref)
                 .map_or(&conj.eval, |dp| &dp.snap_eval);
-            if let Some(EvidenceCost::IoIndex { estimated_bytes }) =
-                evidence.index_cost(eval_expr)
+            if let Some(EvidenceCost::IoIndex { estimated_bytes }) = evidence.index_cost(eval_expr)
             {
                 total = total.saturating_add(estimated_bytes);
             }
@@ -1875,15 +1930,26 @@ impl Worker {
                 return Ok(());
             }
 
-            let mut sub_leases: Vec<(Range<u64>, Arc<Plan>, RowSet, SatisfactionVec)> =
-                Vec::new();
+            let reverse_rows = self.output.is_reverse_rows();
+            let total_seq_rows = seq.row_count();
+            let mut sub_leases: Vec<(Range<u64>, Arc<Plan>, RowSet, SatisfactionVec)> = Vec::new();
             for i in 0..seq.len() {
                 let cr = seq.child_row_range(i);
                 let offset = cr.start;
                 let end = cr.end;
                 let child_len = end.saturating_sub(offset);
-                let global_range = row_range.start.saturating_add(offset)
-                    ..row_range.start.saturating_add(end).min(row_range.end);
+                let global_range = if reverse_rows {
+                    row_range
+                        .start
+                        .saturating_add(total_seq_rows.saturating_sub(end))
+                        ..row_range
+                            .start
+                            .saturating_add(total_seq_rows.saturating_sub(offset))
+                            .min(row_range.end)
+                } else {
+                    row_range.start.saturating_add(offset)
+                        ..row_range.start.saturating_add(end).min(row_range.end)
+                };
                 let local_rows = live_rows.intersect(&RowSet::from_range(offset..end));
                 if local_rows.is_empty() {
                     if global_range.start < global_range.end {
@@ -1908,14 +1974,26 @@ impl Worker {
                     sub_leases.push((global_range, child, shifted, sub_sat));
                 }
             }
-            for (sub_range, sub_plan, sub_rows, sub_sat) in sub_leases.into_iter().rev() {
-                self.push_sliced_leases(
-                    sub_range,
-                    &sub_plan,
-                    sub_rows,
-                    &sub_sat,
-                    retained_evidence,
-                )?;
+            if reverse_rows {
+                for (sub_range, sub_plan, sub_rows, sub_sat) in sub_leases {
+                    self.push_sliced_leases(
+                        sub_range,
+                        &sub_plan,
+                        sub_rows,
+                        &sub_sat,
+                        retained_evidence,
+                    )?;
+                }
+            } else {
+                for (sub_range, sub_plan, sub_rows, sub_sat) in sub_leases.into_iter().rev() {
+                    self.push_sliced_leases(
+                        sub_range,
+                        &sub_plan,
+                        sub_rows,
+                        &sub_sat,
+                        retained_evidence,
+                    )?;
+                }
             }
             return Ok(());
         }
@@ -1974,14 +2052,26 @@ impl Worker {
                 return Ok(());
             }
 
+            let reverse_rows = self.output.is_reverse_rows();
+            let total_concat_rows = plan.row_count();
             let mut offset = 0_u64;
             let mut sub_leases: Vec<(Range<u64>, Arc<Plan>, RowSet, SatisfactionVec)> =
                 Vec::with_capacity(children.len());
             for child in children {
                 let child_len = child.row_count();
                 let end = offset.saturating_add(child_len);
-                let global_range = row_range.start.saturating_add(offset)
-                    ..row_range.start.saturating_add(end).min(row_range.end);
+                let global_range = if reverse_rows {
+                    row_range
+                        .start
+                        .saturating_add(total_concat_rows.saturating_sub(end))
+                        ..row_range
+                            .start
+                            .saturating_add(total_concat_rows.saturating_sub(offset))
+                            .min(row_range.end)
+                } else {
+                    row_range.start.saturating_add(offset)
+                        ..row_range.start.saturating_add(end).min(row_range.end)
+                };
                 let local_rows = live_rows.intersect(&RowSet::from_range(offset..end));
                 if local_rows.is_empty() {
                     if global_range.start < global_range.end {
@@ -1997,14 +2087,26 @@ impl Worker {
                 }
                 offset = end;
             }
-            for (sub_range, sub_plan, sub_rows, sub_sat) in sub_leases.into_iter().rev() {
-                self.push_sliced_leases(
-                    sub_range,
-                    &sub_plan,
-                    sub_rows,
-                    &sub_sat,
-                    retained_evidence,
-                )?;
+            if reverse_rows {
+                for (sub_range, sub_plan, sub_rows, sub_sat) in sub_leases {
+                    self.push_sliced_leases(
+                        sub_range,
+                        &sub_plan,
+                        sub_rows,
+                        &sub_sat,
+                        retained_evidence,
+                    )?;
+                }
+            } else {
+                for (sub_range, sub_plan, sub_rows, sub_sat) in sub_leases.into_iter().rev() {
+                    self.push_sliced_leases(
+                        sub_range,
+                        &sub_plan,
+                        sub_rows,
+                        &sub_sat,
+                        retained_evidence,
+                    )?;
+                }
             }
             return Ok(());
         }
@@ -2120,7 +2222,10 @@ impl Worker {
                 }
             }
         }
-        if self.has_any_dynamic_conjunct() && evidence.zone_stat_cost() == EvidenceCost::InMemory {
+        if !self.output.is_reverse_rows()
+            && self.has_any_dynamic_conjunct()
+            && evidence.zone_stat_cost() == EvidenceCost::InMemory
+        {
             state.lease.lease_evidence.push(RetainedEvidence {
                 source: Arc::clone(evidence),
                 base_row_offset: state.lease.row_range.start,
@@ -2129,5 +2234,15 @@ impl Worker {
         }
         state.lease.plan = Arc::clone(data);
         Ok(true)
+    }
+}
+
+fn plan_has_multi_child_split(plan: &Plan) -> bool {
+    match plan {
+        Plan::Concat { children, .. } => children.len() > 1,
+        Plan::Sequence(seq) => seq.len() > 1,
+        Plan::Lazy(_) => true,
+        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => plan_has_multi_child_split(data),
+        _ => false,
     }
 }

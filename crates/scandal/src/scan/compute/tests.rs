@@ -103,13 +103,8 @@ fn execute_projected_array_preserves_list_and_fixed_size_list_encodings() -> Vor
 
     // Also verify FixedSizeListArray wrapping a lazy Pack element expression stays FixedSizeList.
     let lazy_elems = elem_struct.apply(&pack([("a", col("a"))], Nullability::NonNullable))?;
-    let fsl = FixedSizeListArray::try_new(
-        lazy_elems,
-        2,
-        Validity::from_iter([true, false]),
-        2,
-    )?
-    .into_array();
+    let fsl = FixedSizeListArray::try_new(lazy_elems, 2, Validity::from_iter([true, false]), 2)?
+        .into_array();
     let executed_fsl = execute_projected_array(fsl, &mut ctx)?;
     assert!(!contains_scalar_fn(&executed_fsl));
     assert!(executed_fsl.is::<FixedSizeList>());

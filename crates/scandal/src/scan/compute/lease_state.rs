@@ -19,9 +19,7 @@ use crate::plan::{
 use crate::scan::frontier::{Lease, SatisfactionVec};
 use crate::sync::SpanGuard;
 
-use super::{
-    dtype_contains_list, masks_for_plan, slice_and_shift_rows, step_list_element_masks,
-};
+use super::{dtype_contains_list, masks_for_plan, slice_and_shift_rows, step_list_element_masks};
 
 /// Wave-1 resolved state for one [`Plan::List`] node within a lease: holds the exact
 /// element rows to fetch in Wave 2 alongside pre-rebased/compacted offsets and validity so Wave 2
@@ -296,13 +294,15 @@ impl LeaseState {
                     let cached_slot = if is_root {
                         Some(blueprint.slot_for_field_id(FieldId(idx)))
                     } else {
-                        child_path.as_ref().and_then(|cp| blueprint.slot_for_path(cp))
+                        child_path
+                            .as_ref()
+                            .and_then(|cp| blueprint.slot_for_path(cp))
                     };
                     if !(is_full_child
                         && cached_slot.is_some_and(|s| self.col_cache.get(s, rows).is_some()))
                     {
-                        let next_plan_path = plan_path
-                            .push(PlanStep::Field(u32::try_from(idx).unwrap_or(u32::MAX)));
+                        let next_plan_path =
+                            plan_path.push(PlanStep::Field(u32::try_from(idx).unwrap_or(u32::MAX)));
                         self.collect_reads_at_plan_path(
                             blueprint,
                             &child,
@@ -509,13 +509,7 @@ impl LeaseState {
             PlanPath::sub_root()
         };
         self.collect_uncached_nested_at_plan_path(
-            blueprint,
-            plan,
-            rows,
-            masks,
-            &plan_path,
-            is_root,
-            out,
+            blueprint, plan, rows, masks, &plan_path, is_root, out,
         )
     }
 
@@ -542,8 +536,8 @@ impl LeaseState {
                     let is_full_child = child_masks.iter().any(FieldMask::matches_all);
                     let slot = blueprint.slot_for_field_id(FieldId(idx));
                     if !(is_root && is_full_child && self.col_cache.get(slot, rows).is_some()) {
-                        let next_plan_path = plan_path
-                            .push(PlanStep::Field(u32::try_from(idx).unwrap_or(u32::MAX)));
+                        let next_plan_path =
+                            plan_path.push(PlanStep::Field(u32::try_from(idx).unwrap_or(u32::MAX)));
                         self.collect_uncached_nested_at_plan_path(
                             blueprint,
                             &child,
@@ -731,13 +725,7 @@ impl LeaseState {
             PlanPath::sub_root()
         };
         self.has_ready_unresolved_lists_at_plan_path(
-            blueprint,
-            plan,
-            rows,
-            masks,
-            &plan_path,
-            is_root,
-            bufs,
+            blueprint, plan, rows, masks, &plan_path, is_root, bufs,
         )
     }
 

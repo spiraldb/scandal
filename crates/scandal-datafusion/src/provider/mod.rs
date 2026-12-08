@@ -7,9 +7,7 @@ use arrow_schema::{Schema, SchemaRef};
 use async_trait::async_trait;
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::stats::Precision;
-use datafusion::common::{
-    ColumnStatistics, DataFusionError, Result as DFResult, Statistics,
-};
+use datafusion::common::{ColumnStatistics, DataFusionError, Result as DFResult, Statistics};
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
 use datafusion::physical_plan::ExecutionPlan;
 use futures::StreamExt;
@@ -25,9 +23,7 @@ use scandal::ScanRuntime;
 use scandal::budget::SegmentBudget;
 use scandal::compile::{EvidenceEvaluator, ZoneStats};
 use scandal::host::{IoPumpMode, SharedIoPump};
-use scandal::io::{
-    CoalesceConfig, IoLimits, IoScheduler, ObjectId,
-};
+use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectId};
 use scandal::plan::{FieldId, IoCx, SortOrder};
 use scandal_parquet::{ParquetMetadataLoader, ParquetSchemaMap};
 use scandal_vortex::VortexPlanBuilder;
@@ -47,8 +43,9 @@ mod builder;
 use builder::*;
 
 pub(crate) use builder::{
-    RegisteredMixedPartition, build_schema_statistics, drive_with_pump, predicate_touches_struct_col,
-    register_mixed_partitions, register_mixed_partitions_with_runtime, register_storage_objects,
+    RegisteredMixedPartition, build_schema_statistics, drive_with_pump,
+    predicate_touches_struct_col, register_mixed_partitions,
+    register_mixed_partitions_with_runtime, register_storage_objects,
     register_storage_objects_with_runtime, vortex_to_df_err,
 };
 
@@ -1367,4 +1364,3 @@ impl TableProvider for ScandalTableProvider {
 /// Registers every file/object in `storage` onto `scheduler`, returning the matching
 /// `Arc<dyn HostIoDriver>` and `(ObjectId, Option<u64>)` list.
 pub(crate) type RegisteredObjectSpec = (ObjectId, Option<u64>);
-

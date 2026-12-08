@@ -88,9 +88,11 @@ impl ScanV3Session {
     /// Returns the effective [`SegmentPageCache`] (explicit override, else `runtime.page_cache()`).
     #[must_use]
     pub fn page_cache(&self) -> Option<Arc<SegmentPageCache>> {
-        self.page_cache
-            .clone()
-            .or_else(|| self.runtime.as_ref().and_then(|rt| rt.page_cache().cloned()))
+        self.page_cache.clone().or_else(|| {
+            self.runtime
+                .as_ref()
+                .and_then(|rt| rt.page_cache().cloned())
+        })
     }
 
     /// Sets an explicit shared [`SegmentPageCache`] for this session.

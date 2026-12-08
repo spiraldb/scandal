@@ -107,8 +107,7 @@ impl RuntimeIoRouter {
             };
             if let Ok(fetch_len) = u32::try_from(fetch_end.saturating_sub(fetch_start)) {
                 let mut fetch_pr = pr;
-                fetch_pr.read =
-                    ByteRead::range_aligned(fetch_start, fetch_len, Alignment::new(1));
+                fetch_pr.read = ByteRead::range_aligned(fetch_start, fetch_len, Alignment::new(1));
                 let res = drv.execute_read_sync(fetch_pr)?;
                 return Some(res.and_then(|fetched_res| {
                     let eff_size = meta.known_size.or(fetched_res.object_len);
@@ -205,8 +204,7 @@ impl RuntimeIoRouter {
                                 }
                                 let blk_e = ((b + 1) * block_size).min(sz);
                                 let s = usize::try_from(blk_s - start).unwrap_or(0);
-                                let e =
-                                    usize::try_from(blk_e - start).unwrap_or(0).min(host.len());
+                                let e = usize::try_from(blk_e - start).unwrap_or(0).min(host.len());
                                 if s < e {
                                     let blk_buf = if host.len() > (e - s).saturating_mul(2) {
                                         ByteBuffer::copy_from(&host.as_slice()[s..e])
@@ -269,8 +267,7 @@ impl RuntimeIoRouter {
                     return drv.execute_read(pr).await;
                 };
                 let mut fetch_pr = pr.clone();
-                fetch_pr.read =
-                    ByteRead::range_aligned(fetch_start, fetch_len, Alignment::new(1));
+                fetch_pr.read = ByteRead::range_aligned(fetch_start, fetch_len, Alignment::new(1));
                 let fetched_res = drv.execute_read(fetch_pr).await?;
                 if effective_size.is_none()
                     && let Some(sz) = fetched_res.object_len

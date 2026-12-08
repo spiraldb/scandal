@@ -28,6 +28,18 @@ use datafusion::prelude::SessionConfig;
 use datafusion::prelude::SessionContext;
 use datafusion_physical_plan::ExecutionPlan;
 use datafusion_physical_plan::displayable;
+use scandal::host::VortexReadAtDriver;
+use scandal::io::IoLimits;
+use scandal::io::IoScheduler;
+use scandal::plan::Emit;
+use scandal::scan::DriveStep;
+use scandal::scan::InlineExecutor;
+use scandal::scan::OrderMode;
+use scandal::scan::Scan;
+use scandal_vortex::SelectionDeletes;
+use scandal_vortex::SharedIoPoller;
+use scandal_vortex::VortexQueryPlan;
+use scandal_vortex::VortexSharedState;
 use tempfile::TempDir;
 use vortex::VortexSessionDefault;
 use vortex::array::ExecutionCtx;
@@ -47,21 +59,9 @@ use vortex::io::runtime::tokio::TokioRuntime;
 use vortex::io::session::RuntimeSessionExt;
 use vortex::scalar::Scalar;
 use vortex::session::VortexSession;
-use scandal::host::VortexReadAtDriver;
-use scandal::io::IoLimits;
-use scandal::io::IoScheduler;
-use scandal::plan::Emit;
-use scandal::scan::DriveStep;
-use scandal::scan::InlineExecutor;
-use scandal::scan::OrderMode;
-use scandal::scan::Scan;
-use scandal_vortex::SelectionDeletes;
-use scandal_vortex::SharedIoPoller;
-use scandal_vortex::VortexQueryPlan;
-use scandal_vortex::VortexSharedState;
 
-use super::install_vortex_v3_scan_rule;
 use super::install_vortex_v3_optimizer_rules;
+use super::install_vortex_v3_scan_rule;
 use vortex_datafusion::VortexFormat;
 use vortex_datafusion::VortexTableOptions;
 
@@ -87,7 +87,13 @@ async fn write_multi_file_dataset(dir: &TempDir) -> TestResult<VortexSession> {
             .map(|i| if i % 4 == 0 { "hit" } else { "miss" }.to_owned())
             .collect();
         let urls: Vec<String> = (0..n)
-            .map(|i| format!("https://example.com/file-{file_idx}/row-{}/{}", base + i as i64, "x".repeat(32)))
+            .map(|i| {
+                format!(
+                    "https://example.com/file-{file_idx}/row-{}/{}",
+                    base + i as i64,
+                    "x".repeat(32)
+                )
+            })
             .collect();
         let titles: Vec<String> = (0..n)
             .map(|i| format!("Title #{}-{}", file_idx, base + i as i64))
@@ -100,18 +106,9 @@ async fn write_multi_file_dataset(dir: &TempDir) -> TestResult<VortexSession> {
                 "opt_val",
                 PrimitiveArray::from_option_iter(opt_vals).into_array(),
             ),
-            (
-                "tag",
-                VarBinViewArray::from_iter_str(tags).into_array(),
-            ),
-            (
-                "url",
-                VarBinViewArray::from_iter_str(urls).into_array(),
-            ),
-            (
-                "title",
-                VarBinViewArray::from_iter_str(titles).into_array(),
-            ),
+            ("tag", VarBinViewArray::from_iter_str(tags).into_array()),
+            ("url", VarBinViewArray::from_iter_str(urls).into_array()),
+            ("title", VarBinViewArray::from_iter_str(titles).into_array()),
         ])?
         .into_array();
         assert_eq!(array.len(), n);
@@ -177,10 +174,22 @@ async fn aggregate_pushdown_matches_baseline_across_queries() -> TestResult {
 
     let queries = [
         ("SELECT COUNT(*) FROM t", false), // DataFusion AggregateStatistics may fold directly
-        ("SELECT COUNT(*), COUNT(opt_val), MIN(id), MAX(id), SUM(val), AVG(val) FROM t", true),
-        ("SELECT COUNT(*), SUM(val), MIN(id), MAX(id) FROM t WHERE id > 1200 AND id < 3400", true),
-        ("SELECT SUM(val * 2 + 1), COUNT(*) FROM t WHERE tag = 'hit'", true),
-        ("SELECT COUNT(*), MIN(id), MAX(id), SUM(val), AVG(val) FROM t WHERE id < -100", true),
+        (
+            "SELECT COUNT(*), COUNT(opt_val), MIN(id), MAX(id), SUM(val), AVG(val) FROM t",
+            true,
+        ),
+        (
+            "SELECT COUNT(*), SUM(val), MIN(id), MAX(id) FROM t WHERE id > 1200 AND id < 3400",
+            true,
+        ),
+        (
+            "SELECT SUM(val * 2 + 1), COUNT(*) FROM t WHERE tag = 'hit'",
+            true,
+        ),
+        (
+            "SELECT COUNT(*), MIN(id), MAX(id), SUM(val), AVG(val) FROM t WHERE id < -100",
+            true,
+        ),
     ];
 
     for (sql, expect_pushdown) in queries {
@@ -288,17 +297,27 @@ async fn group_by_constant_zones_and_null_zones_match_baseline() -> TestResult {
                 };
                 regions.push(r);
                 opt_regions.push(if i % 4 == 0 { None } else { Some(r) });
-                scores.push(if i % 5 == 0 { None } else { Some((i % 23) as i64) });
+                scores.push(if i % 5 == 0 {
+                    None
+                } else {
+                    Some((i % 23) as i64)
+                });
             }
         }
         let arr = StructArray::try_from_iter([
             ("id", PrimitiveArray::from_iter(ids).into_array()),
-            ("region", VarBinViewArray::from_iter_str(regions).into_array()),
+            (
+                "region",
+                VarBinViewArray::from_iter_str(regions).into_array(),
+            ),
             (
                 "opt_region",
                 VarBinViewArray::from_iter_nullable_str(opt_regions).into_array(),
             ),
-            ("score", PrimitiveArray::from_option_iter(scores).into_array()),
+            (
+                "score",
+                PrimitiveArray::from_option_iter(scores).into_array(),
+            ),
         ])?
         .into_array();
         let mut f = tokio::fs::File::create(dir.path().join("zoned_0.vortex")).await?;
@@ -317,12 +336,18 @@ async fn group_by_constant_zones_and_null_zones_match_baseline() -> TestResult {
         let scores: Vec<Option<i64>> = vec![Some(11); n];
         let arr = StructArray::try_from_iter([
             ("id", PrimitiveArray::from_iter(ids).into_array()),
-            ("region", VarBinViewArray::from_iter_str(regions).into_array()),
+            (
+                "region",
+                VarBinViewArray::from_iter_str(regions).into_array(),
+            ),
             (
                 "opt_region",
                 VarBinViewArray::from_iter_nullable_str(opt_regions).into_array(),
             ),
-            ("score", PrimitiveArray::from_option_iter(scores).into_array()),
+            (
+                "score",
+                PrimitiveArray::from_option_iter(scores).into_array(),
+            ),
         ])?
         .into_array();
         let mut f = tokio::fs::File::create(dir.path().join("zoned_1.vortex")).await?;
@@ -1139,9 +1164,9 @@ async fn unnest_split_collapsing_and_schema_evolution_guards() -> TestResult {
     use datafusion_physical_plan::unnest::UnnestExec;
     use vortex_arrow::ArrowSessionExt;
 
+    use super::ScandalVortexSource;
     use super::VortexUnnestOptimizeRule;
     use super::unnest::collapse_full_file_splits;
-    use super::ScandalVortexSource;
 
     // 1. Unit checks for `collapse_full_file_splits` (#866 P1):
     let unsplit = PartitionedFile::new("a.vortex", 100);
@@ -1361,7 +1386,6 @@ async fn unnest_split_collapsing_and_schema_evolution_guards() -> TestResult {
 
     Ok(())
 }
-
 
 #[tokio::test]
 async fn concurrent_execution_of_same_plan_has_zero_hijacking() -> TestResult {

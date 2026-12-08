@@ -165,10 +165,8 @@ impl FieldTable for StaticStructTable {
                     && let DType::Struct(sf, _) = &self.dtype
                     && let Some(fname) = sf.field_name(idx)
                 {
-                    let sub_masks = FieldMaskOps::step(
-                        masks,
-                        &scandal::plan::Field::Name(fname.clone()),
-                    );
+                    let sub_masks =
+                        FieldMaskOps::step(masks, &scandal::plan::Field::Name(fname.clone()));
                     if !sub_masks.iter().any(FieldMask::matches_all) {
                         let sub_fields = fields.fields(&sub_masks)?;
                         let mut sub_names = Vec::with_capacity(sub_fields.len());

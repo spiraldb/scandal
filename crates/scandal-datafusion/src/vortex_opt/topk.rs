@@ -27,6 +27,7 @@ use datafusion_common::tree_node::Transformed;
 use datafusion_common::tree_node::TreeNode;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_datasource::PartitionedFile;
+use datafusion_datasource::file::FileSource as _;
 use datafusion_datasource::file_groups::FileGroup;
 use datafusion_datasource::file_scan_config::FileScanConfig;
 use datafusion_datasource::file_scan_config::FileScanConfigBuilder;
@@ -57,21 +58,20 @@ use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use futures::TryStreamExt;
 use futures::stream;
 use object_store::path::Path as ObjectPath;
+use scandal_vortex::VortexQueryPlan;
 use vortex::buffer::Buffer;
 use vortex::scan::selection::Selection;
 use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
 use vortex::utils::aliases::hash_map::HashMap;
 use vortex_arrow::ArrowSessionExt;
-use datafusion_datasource::file::FileSource as _;
-use scandal_vortex::VortexQueryPlan;
 
 use super::extract_v3_vortex_source;
 use super::open_vortex_file_for_opt;
 use super::resolve_store_and_caches;
-use vortex_datafusion::VortexAccessPlan;
 use vortex_datafusion::_scan_engine::calculate_physical_schema;
 use vortex_datafusion::_scan_engine::shared_segment_source;
 use vortex_datafusion::_scan_engine::to_record_batch;
+use vortex_datafusion::VortexAccessPlan;
 use vortex_datafusion::row_index;
 
 use super::file_id::file_id_expr;
@@ -426,7 +426,9 @@ fn build_late_materialized_topk(
     probe_source.scan_v3_priority_order = None;
     probe_source.file_id_map = None;
 
-    narrow_vx.inner_mut().set_projection(ProjectionExprs::new(narrow_exprs));
+    narrow_vx
+        .inner_mut()
+        .set_projection(ProjectionExprs::new(narrow_exprs));
     narrow_vx.file_id_map = Some(Arc::new(file_id_map));
 
     let new_fsc = FileScanConfigBuilder::from(fsc.clone())
@@ -504,14 +506,14 @@ fn rebuild_topk_above_ds(
     ordering: LexOrdering,
 ) -> DFResult<Arc<dyn ExecutionPlan>> {
     match shape {
-        TopKShape::MergeSort { merge, sort, .. }
-        | TopKShape::MergeProjSort { merge, sort, .. } => {
+        TopKShape::MergeSort { merge, sort, .. } | TopKShape::MergeProjSort { merge, sort, .. } => {
             let new_sort: Arc<dyn ExecutionPlan> = Arc::new(
                 SortExec::new(ordering.clone(), new_ds)
                     .with_fetch(sort.fetch())
                     .with_preserve_partitioning(sort.preserve_partitioning()),
             );
-            let new_merge = SortPreservingMergeExec::new(ordering, new_sort).with_fetch(merge.fetch());
+            let new_merge =
+                SortPreservingMergeExec::new(ordering, new_sort).with_fetch(merge.fetch());
             Ok(Arc::new(new_merge))
         }
         TopKShape::SortCoalesce { sort, .. } => {
@@ -683,9 +685,9 @@ impl ExecutionPlan for VortexLateMaterializeExec {
             ));
         }
         Ok(Arc::new(Self {
-            input: children.pop().ok_or_else(|| {
-                exec_datafusion_err!("VortexLateMaterializeExec missing child")
-            })?,
+            input: children
+                .pop()
+                .ok_or_else(|| exec_datafusion_err!("VortexLateMaterializeExec missing child"))?,
             schema: Arc::clone(&self.schema),
             properties: Arc::clone(&self.properties),
             probe_source: self.probe_source.clone(),
@@ -724,9 +726,10 @@ impl ExecutionPlan for VortexLateMaterializeExec {
             let narrow = if batches.is_empty() {
                 return Ok(None);
             } else if batches.len() == 1 {
-                batches.into_iter().next().unwrap_or_else(|| {
-                    RecordBatch::new_empty(Arc::clone(&narrow_schema))
-                })
+                batches
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| RecordBatch::new_empty(Arc::clone(&narrow_schema)))
             } else {
                 concat_batches(&narrow_schema, &batches)
                     .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?
@@ -804,14 +807,9 @@ impl ExecutionPlan for VortexLateMaterializeExec {
                 let file = files_by_id
                     .get(usize::try_from(file_id).unwrap_or(usize::MAX))
                     .ok_or_else(|| exec_datafusion_err!("Invalid file_id {file_id}"))?;
-                let (vxf, reader) = open_vortex_file_for_opt(
-                    &probe_source,
-                    &reader_factory,
-                    &cache_scope,
-                    file,
-                    0,
-                )
-                .await?;
+                let (vxf, reader) =
+                    open_vortex_file_for_opt(&probe_source, &reader_factory, &cache_scope, file, 0)
+                        .await?;
 
                 let file_physical_schema = Arc::new(
                     calculate_physical_schema(
@@ -821,11 +819,14 @@ impl ExecutionPlan for VortexLateMaterializeExec {
                     )
                     .map_err(|e| exec_datafusion_err!("Failed to compute physical schema: {e}"))?,
                 );
-                let processed = probe_source.inner().expression_converter().split_projection(
-                    probe_proj.clone(),
-                    &file_physical_schema,
-                    probe_ref_schema.as_ref(),
-                )?;
+                let processed = probe_source
+                    .inner()
+                    .expression_converter()
+                    .split_projection(
+                        probe_proj.clone(),
+                        &file_physical_schema,
+                        probe_ref_schema.as_ref(),
+                    )?;
                 let scan_projection = processed
                     .scan_projection
                     .bind(vxf.dtype())
@@ -837,7 +838,9 @@ impl ExecutionPlan for VortexLateMaterializeExec {
                     &processed.scan_reference_schema,
                     &probe_source.inner().session().arrow(),
                 )
-                .map_err(|e| exec_datafusion_err!("Failed to compute payload stream schema: {e}"))?;
+                .map_err(|e| {
+                    exec_datafusion_err!("Failed to compute payload stream schema: {e}")
+                })?;
                 let stream_target_field =
                     Field::new_struct("", stream_schema.fields().clone(), false);
                 let session = probe_source.inner().session().clone();
@@ -848,7 +851,8 @@ impl ExecutionPlan for VortexLateMaterializeExec {
                     vxf.dtype(),
                     &session,
                 ));
-                let shared_state = shared_scan_v3_state(&v3_caches.scan_v3_states, &file.object_meta);
+                let shared_state =
+                    shared_scan_v3_state(&v3_caches.scan_v3_states, &file.object_meta);
                 let file_io = shared_scan_v3_file_io(
                     &v3_caches.scan_v3_ios,
                     vxf.session(),

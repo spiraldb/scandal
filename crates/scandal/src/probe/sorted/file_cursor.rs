@@ -238,7 +238,8 @@ fn flatten_sorted_chunks<K>(
                 let start = *offset;
                 let end = start.saturating_add(rows);
                 *offset = end;
-                let preloaded_deleted = compute_chunk_preloaded_deletes(start, rows, inherited_deletes);
+                let preloaded_deleted =
+                    compute_chunk_preloaded_deletes(start, rows, inherited_deletes);
                 out.push(SortedChunkPlan {
                     row_range: start..end,
                     plan: Arc::clone(plan),

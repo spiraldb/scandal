@@ -77,7 +77,14 @@ ScandalStatus scandal_runtime_new(
     ScandalRuntime **out_runtime,
     ScandalError *out_err);
 
-/** Creates a new runtime using custom C I/O callbacks. */
+/**
+ * Creates a new runtime using custom C I/O callbacks.
+ *
+ * Ownership of `callbacks.ctx` transfers to the returned `ScandalRuntime` (and `drop_ctx_fn`
+ * will be invoked when `scandal_runtime_free` runs) if and only if this function returns
+ * `SCANDAL_OK`. On any error return, `drop_ctx_fn` is NOT invoked and the caller retains
+ * ownership of `callbacks.ctx`.
+ */
 ScandalStatus scandal_runtime_with_io_callbacks(
     uint64_t memory_budget_bytes,
     uint64_t max_in_flight_bytes,

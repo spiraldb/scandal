@@ -73,7 +73,10 @@ fn extract_zone_stats_decodes_bounded_min_and_bounded_max_struct() -> VortexResu
     assert!(!zones[0].is_exact);
 
     // Zone 1: BoundedMax has `unknown = true` -> max suppressed to `None`, min preserved.
-    assert_eq!(zones[1].min, Some(Scalar::utf8("mu", Nullability::Nullable)));
+    assert_eq!(
+        zones[1].min,
+        Some(Scalar::utf8("mu", Nullability::Nullable))
+    );
     assert_eq!(zones[1].max, None);
     assert_eq!(zones[1].null_count, Some(1));
     assert_eq!(zones[1].nan_count, Some(0));

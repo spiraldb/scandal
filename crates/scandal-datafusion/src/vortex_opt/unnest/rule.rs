@@ -57,6 +57,7 @@ use datafusion_physical_plan::projection::ProjectionExec;
 use datafusion_physical_plan::repartition::RepartitionExec;
 use datafusion_physical_plan::unnest::UnnestExec;
 use object_store::path::Path as ObjectPath;
+use scandal::plan::UnnestNullHandling;
 use vortex::dtype::Field as VxField;
 use vortex::dtype::FieldName;
 use vortex::dtype::FieldPath;
@@ -65,13 +66,11 @@ use vortex::expr::get_item;
 use vortex::expr::root;
 use vortex::expr::transform::replace;
 use vortex_arrow::ArrowSessionExt;
-use scandal::plan::UnnestNullHandling;
 use vortex_utils::aliases::hash_map::HashMap;
 use vortex_utils::aliases::hash_set::HashSet;
 
 use super::super::extract_v3_vortex_source;
 use datafusion_datasource::file::FileSource as _;
-use vortex_datafusion::VortexAccessPlan;
 use vortex_datafusion::_scan_engine::CachedVortexMetadata;
 use vortex_datafusion::_scan_engine::ObjectGeneration;
 use vortex_datafusion::_scan_engine::RowIndex;
@@ -79,6 +78,7 @@ use vortex_datafusion::_scan_engine::calculate_physical_schema;
 use vortex_datafusion::_scan_engine::is_cached_metadata_valid;
 use vortex_datafusion::_scan_engine::is_infallible;
 use vortex_datafusion::_scan_engine::raw_projection;
+use vortex_datafusion::VortexAccessPlan;
 use vortex_datafusion::convert::ProcessedProjection;
 
 use super::super::file_id::FileIdExpr;
@@ -743,7 +743,11 @@ fn extract_pre_unnest_context(
                 if DynamicFilterTracking::classify(c).contains_dynamic_filter() {
                     dynamic_parent_filters.push(Arc::clone(c));
                 } else {
-                    let Some(conv) = vx.inner().expression_converter().try_convert(c, file_schema)? else {
+                    let Some(conv) = vx
+                        .inner()
+                        .expression_converter()
+                        .try_convert(c, file_schema)?
+                    else {
                         return Ok(None);
                     };
                     parent_filter_exprs.push(conv);
@@ -765,7 +769,11 @@ fn extract_pre_unnest_context(
             if DynamicFilterTracking::classify(c).contains_dynamic_filter() {
                 return Ok(None);
             }
-            let Some(conv) = vx.inner().expression_converter().try_convert(c, file_schema)? else {
+            let Some(conv) = vx
+                .inner()
+                .expression_converter()
+                .try_convert(c, file_schema)?
+            else {
                 return Ok(None);
             };
             parent_filter_exprs.push(conv);
@@ -818,7 +826,11 @@ fn partition_outer_filter_conjuncts(
         let (uses_elem, uses_parent) = classify_virtual_expr_refs(c, list_root_idx, list_subpath);
 
         if !uses_elem {
-            if let Some(vx_parent) = vx.inner().expression_converter().try_convert(c, file_schema)? {
+            if let Some(vx_parent) = vx
+                .inner()
+                .expression_converter()
+                .try_convert(c, file_schema)?
+            {
                 if is_infallible(&vx_parent) {
                     parent_filter_exprs.push(vx_parent);
                     parent_pruning_parts.push(Arc::clone(c));
@@ -1356,5 +1368,4 @@ pub(crate) fn collapse_full_file_splits(groups: &[FileGroup]) -> Option<Vec<Part
         return None;
     }
     Some(distinct_files)
-
 }

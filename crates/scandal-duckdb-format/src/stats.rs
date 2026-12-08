@@ -369,9 +369,8 @@ mod tests {
         // 2. Segment containing `NaN` in `max_val` (DuckDB orders `NaN > +Inf`) -> bounds
         //    suppressed and `nan_count == None` so `NaN` rows are never dropped!
         let nan_seg = make_float_seg(false, true, 1.0, f64::NAN);
-        let nan_zs =
-            DuckDbStats::merge_row_group_zone_stats(&[nan_seg], &[], 1024, &f64_dt, false)
-                .ok_or_else(|| vortex_err!("NaN float zone stats"))?;
+        let nan_zs = DuckDbStats::merge_row_group_zone_stats(&[nan_seg], &[], 1024, &f64_dt, false)
+            .ok_or_else(|| vortex_err!("NaN float zone stats"))?;
         assert_eq!(nan_zs.min, None);
         assert_eq!(nan_zs.max, None);
         assert_eq!(nan_zs.nan_count, None);
@@ -390,7 +389,10 @@ mod tests {
     #[test]
     fn duckdb_row_group_evidence_reports_io_cost_for_deferred_metadata_blocks() {
         let col_dt = DType::Primitive(PType::I64, Nullability::NonNullable);
-        let struct_dt = DType::struct_([("a", col_dt.clone()), ("b", col_dt.clone())], Nullability::NonNullable);
+        let struct_dt = DType::struct_(
+            [("a", col_dt.clone()), ("b", col_dt.clone())],
+            Nullability::NonNullable,
+        );
         let cols = vec![
             DuckDbColumnDef {
                 name: "a".to_string(),

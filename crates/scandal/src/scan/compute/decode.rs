@@ -406,9 +406,12 @@ pub(crate) fn decode_plan_at_plan_path(
                 let pruned = FieldMaskOps::project_dtype(dtype, masks);
                 return Canonical::try_empty(&pruned).map(IntoArray::into_array);
             }
-            let resolved = state.get_resolved_list(plan_path, rows).cloned().ok_or_else(|| {
-                vortex_err!("Internal error: unresolved Plan::List in ComputeWork::execute")
-            })?;
+            let resolved = state
+                .get_resolved_list(plan_path, rows)
+                .cloned()
+                .ok_or_else(|| {
+                    vortex_err!("Internal error: unresolved Plan::List in ComputeWork::execute")
+                })?;
             let elem_masks = step_list_element_masks(masks);
             let elements_arr = if resolved.elem_rows.is_empty() {
                 let elem_dtype = dtype

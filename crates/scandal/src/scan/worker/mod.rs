@@ -795,11 +795,7 @@ impl Worker {
         }
     }
 
-    fn stage_emitted_chunks(
-        &mut self,
-        arr: ArrayRef,
-        take_opt: Option<u64>,
-    ) -> VortexResult<()> {
+    fn stage_emitted_chunks(&mut self, arr: ArrayRef, take_opt: Option<u64>) -> VortexResult<()> {
         let total = match take_opt {
             Some(take) => usize::try_from(take).unwrap_or(arr.len()).min(arr.len()),
             None => arr.len(),
@@ -1177,8 +1173,7 @@ impl Worker {
                         let total_headroom = self.scheduler.prefetch_headroom_bytes();
                         let active_workers = self.active_workers.load(Ordering::Relaxed).max(1);
                         let peer_floor = active_workers.max(self.expected_workers);
-                        let active_peers =
-                            peer_floor.max(self.scheduler.active_sessions()).max(1);
+                        let active_peers = peer_floor.max(self.scheduler.active_sessions()).max(1);
                         let fair_share = total_headroom / active_peers;
                         let coalesce_cap = self.current_coalesce_max_size();
                         let min_floor = if self.output.has_row_limit() {
@@ -1282,8 +1277,7 @@ impl Worker {
                         let total_headroom = self.scheduler.prefetch_headroom_bytes();
                         let active_workers = self.active_workers.load(Ordering::Relaxed).max(1);
                         let peer_floor = active_workers.max(self.expected_workers);
-                        let active_peers =
-                            peer_floor.max(self.scheduler.active_sessions()).max(1);
+                        let active_peers = peer_floor.max(self.scheduler.active_sessions()).max(1);
                         let fair_share = total_headroom / active_peers;
                         let grown = if self.runahead_bytes == 0 {
                             self.last_slot_est_bytes
@@ -1621,8 +1615,7 @@ impl Worker {
                                 let combined = if state.pending_unnest_subpages.is_empty() {
                                     arr
                                 } else {
-                                    let mut chunks =
-                                        mem::take(&mut state.pending_unnest_subpages);
+                                    let mut chunks = mem::take(&mut state.pending_unnest_subpages);
                                     chunks.push(arr);
                                     let dtype = chunks[0].dtype().clone();
                                     ChunkedArray::try_new(chunks, dtype)?.into_array()
@@ -1683,10 +1676,8 @@ impl Worker {
                                 Ok(self.ready_batches.pop_front())
                             } else {
                                 state.pending_unnest_subpages.push(arr);
-                                let limit_satisfied = ob
-                                    .row_limit()
-                                    .initial_limit()
-                                    .is_some_and(|init_lim| {
+                                let limit_satisfied =
+                                    ob.row_limit().initial_limit().is_some_and(|init_lim| {
                                         guard_range.start == ob.next_expected_row()
                                             && state
                                                 .pending_unnest_subpages
@@ -1796,59 +1787,56 @@ impl Worker {
                     }
                     Ok(None)
                 }
-                DecodedOutput::Project(arr) => {
-                    match self.output.clone() {
-                        OutputControl::RowOrdered {
-                            buffer: ob,
-                            reverse_rows,
-                        } => {
-                            let arr = if reverse_rows && arr.len() > 1 {
-                                let rev_idx =
-                                    PrimitiveArray::from_iter((0..arr.len() as u64).rev())
-                                        .into_array();
-                                arr.take(rev_idx)?
-                            } else {
-                                arr
-                            };
-                            let n = u64::try_from(arr.len()).unwrap_or(u64::MAX);
-                            let guard = span_guard.unwrap_or_else(|| ob.guard(row_range));
-                            guard.emit_batch(n, arr, 0);
-                            match ob.pop_next() {
-                                OrderedStep::Batch {
-                                    payload,
-                                    row_limit_take,
-                                    ..
-                                } => {
-                                    self.stage_emitted_chunks(payload, Some(row_limit_take))?;
-                                    Ok(self.ready_batches.pop_front())
-                                }
-                                OrderedStep::Blocked(_) => Ok(None),
-                                OrderedStep::Done => {
-                                    self.abort_early();
-                                    Ok(None)
-                                }
+                DecodedOutput::Project(arr) => match self.output.clone() {
+                    OutputControl::RowOrdered {
+                        buffer: ob,
+                        reverse_rows,
+                    } => {
+                        let arr = if reverse_rows && arr.len() > 1 {
+                            let rev_idx =
+                                PrimitiveArray::from_iter((0..arr.len() as u64).rev()).into_array();
+                            arr.take(rev_idx)?
+                        } else {
+                            arr
+                        };
+                        let n = u64::try_from(arr.len()).unwrap_or(u64::MAX);
+                        let guard = span_guard.unwrap_or_else(|| ob.guard(row_range));
+                        guard.emit_batch(n, arr, 0);
+                        match ob.pop_next() {
+                            OrderedStep::Batch {
+                                payload,
+                                row_limit_take,
+                                ..
+                            } => {
+                                self.stage_emitted_chunks(payload, Some(row_limit_take))?;
+                                Ok(self.ready_batches.pop_front())
                             }
-                        }
-                        OutputControl::Unordered {
-                            remaining: None, ..
-                        } => {
-                            if self.ready_batches.is_empty()
-                                && (!self.blueprint.is_unnest()
-                                    || arr.len() <= self.unnest_chunk_max_rows())
-                            {
-                                return Ok(Some(arr));
+                            OrderedStep::Blocked(_) => Ok(None),
+                            OrderedStep::Done => {
+                                self.abort_early();
+                                Ok(None)
                             }
-                            self.stage_emitted_chunks(arr, None)?;
-                            self.pop_ready_batch()
-                        }
-                        OutputControl::Unordered {
-                            remaining: Some(_), ..
-                        } => {
-                            self.stage_emitted_chunks(arr, None)?;
-                            self.pop_ready_batch()
                         }
                     }
-                }
+                    OutputControl::Unordered {
+                        remaining: None, ..
+                    } => {
+                        if self.ready_batches.is_empty()
+                            && (!self.blueprint.is_unnest()
+                                || arr.len() <= self.unnest_chunk_max_rows())
+                        {
+                            return Ok(Some(arr));
+                        }
+                        self.stage_emitted_chunks(arr, None)?;
+                        self.pop_ready_batch()
+                    }
+                    OutputControl::Unordered {
+                        remaining: Some(_), ..
+                    } => {
+                        self.stage_emitted_chunks(arr, None)?;
+                        self.pop_ready_batch()
+                    }
+                },
             },
         }
     }
@@ -2373,7 +2361,8 @@ impl Worker {
                 // 1 chunk at a time! Conversely, if the prior background wave just finished
                 // (`!initial_has_pending_io`), let this loop stage a full coalesced next wave up
                 // to `target_wave_bytes` before flushing ONCE.
-                if has_ready_emit && (initial_has_pending_io || (in_flight_bytes == 0 && pending_count == 0))
+                if has_ready_emit
+                    && (initial_has_pending_io || (in_flight_bytes == 0 && pending_count == 0))
                 {
                     break;
                 }
@@ -2457,8 +2446,8 @@ impl Worker {
                     // or tail files after the outer table run empties), cap per-wave lookahead
                     // claims using the run's original `initial_len` (preserved across `try_split`)
                     // rather than double-dividing an already-bisected sub-run's `rem`.
-                    let outer_has_files = self.local_runs.len() >= 2
-                        && self.local_runs[0].cursor.remaining() > 0;
+                    let outer_has_files =
+                        self.local_runs.len() >= 2 && self.local_runs[0].cursor.remaining() > 0;
                     if !outer_has_files {
                         let peers_u64 = peer_floor as u64;
                         let max_wave_claims = u64::from(top_run.initial_len)
@@ -2642,8 +2631,7 @@ impl Drop for Worker {
     fn drop(&mut self) {
         self.active_workers.fetch_sub(1, Ordering::AcqRel);
         self.flush_telemetry();
-        let preserve_work =
-            !self.cancelled.load(Ordering::Acquire) && !self.output.is_done();
+        let preserve_work = !self.cancelled.load(Ordering::Acquire) && !self.output.is_done();
         if preserve_work {
             let mut returned_any = false;
             for run in self.local_runs.drain(..) {

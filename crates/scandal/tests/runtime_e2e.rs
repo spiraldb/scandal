@@ -35,13 +35,6 @@ mod runtime_suite {
     use futures::future::{BoxFuture, try_join3};
     use parking_lot::RwLock;
     use rustc_hash::FxHashMap;
-    use vortex_array::arrays::struct_::StructArrayExt;
-    use vortex_array::arrays::{PrimitiveArray, StructArray};
-    use vortex_array::buffer::BufferHandle;
-    use vortex_array::dtype::{DType, Nullability, PType};
-    use vortex_array::{ArrayRef, ExecutionCtx, IntoArray, VortexSessionExecute};
-    use vortex_buffer::{Alignment, ByteBuffer};
-    use vortex_error::{SharedVortexResult, VortexResult, vortex_ensure, vortex_err};
     use scandal::budget::{BudgetAcquire, BudgetIntent, CacheKey, PioneerKey};
     use scandal::compile::Blueprint;
     use scandal::host::{HostIoDriver, IoPumpMode};
@@ -55,6 +48,13 @@ mod runtime_suite {
     };
     use scandal::scan::{OrderMode, Progress, Scan};
     use scandal::{HostMemoryAccountant, ScanRuntime, SegmentBudget};
+    use vortex_array::arrays::struct_::StructArrayExt;
+    use vortex_array::arrays::{PrimitiveArray, StructArray};
+    use vortex_array::buffer::BufferHandle;
+    use vortex_array::dtype::{DType, Nullability, PType};
+    use vortex_array::{ArrayRef, ExecutionCtx, IntoArray, VortexSessionExecute};
+    use vortex_buffer::{Alignment, ByteBuffer};
+    use vortex_error::{SharedVortexResult, VortexResult, vortex_ensure, vortex_err};
 
     /// Exact atomic [`HostMemoryAccountant`] verifying hard ceiling, peak usage, zero underflow, and `0 B` final state.
     #[derive(Debug)]
@@ -993,13 +993,13 @@ mod runtime_suite {
     #[test]
     fn selective_dynamic_expr_runs_before_multicol_static_conjunct() -> VortexResult<()> {
         use parking_lot::Mutex;
+        use scandal::plan::dynamic;
         use vortex_array::dtype::{FieldNames, StructFields};
         use vortex_array::scalar::Scalar;
         use vortex_array::scalar_fn::builtin::operators::CompareOperator;
         use vortex_array::validity::Validity;
         use vortex_buffer::Buffer;
         use vortex_expr::{and, col, gt_eq, lit, lt};
-        use scandal::plan::dynamic;
 
         #[derive(Debug)]
         struct CountingI64Leaf {
@@ -1478,9 +1478,9 @@ mod loom_suite {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use vortex_error::{VortexResult, vortex_err};
     use scandal::budget::{BudgetAcquire, BudgetIntent, PioneerKey};
     use scandal::{HostMemoryAccountant, SegmentBudget};
+    use vortex_error::{VortexResult, vortex_err};
 
     #[derive(Debug)]
     struct LoomAccountant {

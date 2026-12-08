@@ -53,9 +53,11 @@ pub(crate) fn resolve_ready_lists_at_plan_path(
     }
     match plan {
         Plan::Leaf(_) | Plan::Nested(_) | Plan::Lazy(_) => Ok(false),
-        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => resolve_ready_lists_at_plan_path(
-            state, runtime, data, rows, masks, plan_path, is_root, bufs, exec_ctx,
-        ),
+        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
+            resolve_ready_lists_at_plan_path(
+                state, runtime, data, rows, masks, plan_path, is_root, bufs, exec_ctx,
+            )
+        }
         Plan::Struct { fields, .. } => {
             let sf_opt = fields.dtype().as_struct_fields_opt();
             let mut resolved_any = false;

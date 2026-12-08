@@ -161,205 +161,211 @@ mod tests {
 
     #[test]
     fn vortex_file_s3_50ms_q6_adaptive_1rtt_vs_2rtt_and_nvme_parity() -> VortexResult<()> {
-    vx_block_on(|handle| async {
-        let session = make_vortex_session().with_handle(handle);
-        let num_rows: usize = 32_768;
+        vx_block_on(|handle| async {
+            let session = make_vortex_session().with_handle(handle);
+            let num_rows: usize = 32_768;
 
-        // Build a real multi-block Vortex file with TPC-H Q6 shape where ~25% of rows in every
-        // zone match (so zone stats cannot prune any zone, exercising data-segment materialization!):
-        // - `shipdate`, `discount`, `quantity` (3 filter columns)
-        // - `pad0`, `pad1` (unreferenced wide columns separating filter & payload segments)
-        // - `extendedprice` (projected payload column)
-        let mut shipdate = Vec::with_capacity(num_rows);
-        let mut discount = Vec::with_capacity(num_rows);
-        let mut quantity = Vec::with_capacity(num_rows);
-        let mut pad0 = Vec::with_capacity(num_rows);
-        let mut pad1 = Vec::with_capacity(num_rows);
-        let mut extendedprice = Vec::with_capacity(num_rows);
-        let mut expected_prices = Vec::new();
+            // Build a real multi-block Vortex file with TPC-H Q6 shape where ~25% of rows in every
+            // zone match (so zone stats cannot prune any zone, exercising data-segment materialization!):
+            // - `shipdate`, `discount`, `quantity` (3 filter columns)
+            // - `pad0`, `pad1` (unreferenced wide columns separating filter & payload segments)
+            // - `extendedprice` (projected payload column)
+            let mut shipdate = Vec::with_capacity(num_rows);
+            let mut discount = Vec::with_capacity(num_rows);
+            let mut quantity = Vec::with_capacity(num_rows);
+            let mut pad0 = Vec::with_capacity(num_rows);
+            let mut pad1 = Vec::with_capacity(num_rows);
+            let mut extendedprice = Vec::with_capacity(num_rows);
+            let mut expected_prices = Vec::new();
 
-        for i in 0..num_rows {
-            let is_match = (i % 4) == 0; // 25% selectivity across every zone
-            let i_i32 = i32::try_from(i).unwrap_or(0);
-            let i_i64 = i64::try_from(i).unwrap_or(0);
-            shipdate.push(if is_match { 9_000 + (i_i32 % 300) } else { 8_000 + (i_i32 % 500) });
-            discount.push(if is_match { 6 } else { 2 });
-            quantity.push(if is_match { 12 } else { 35 });
-            // Pseudo-random incompressible padding so column segments sit far apart in the file.
-            let noise = i_i64
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            pad0.push(noise);
-            pad1.push(noise ^ 0x5555_AAAA_5555_AAAA);
-            let price = i_i64 * 100 + 42;
-            extendedprice.push(price);
-            if is_match {
-                expected_prices.push(price);
+            for i in 0..num_rows {
+                let is_match = (i % 4) == 0; // 25% selectivity across every zone
+                let i_i32 = i32::try_from(i).unwrap_or(0);
+                let i_i64 = i64::try_from(i).unwrap_or(0);
+                shipdate.push(if is_match {
+                    9_000 + (i_i32 % 300)
+                } else {
+                    8_000 + (i_i32 % 500)
+                });
+                discount.push(if is_match { 6 } else { 2 });
+                quantity.push(if is_match { 12 } else { 35 });
+                // Pseudo-random incompressible padding so column segments sit far apart in the file.
+                let noise = i_i64
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                pad0.push(noise);
+                pad1.push(noise ^ 0x5555_AAAA_5555_AAAA);
+                let price = i_i64 * 100 + 42;
+                extendedprice.push(price);
+                if is_match {
+                    expected_prices.push(price);
+                }
             }
-        }
 
-        let struct_arr = StructArray::from_fields(&[
-            (
-                "shipdate",
-                PrimitiveArray::new(Buffer::from(shipdate), Validity::NonNullable).into_array(),
-            ),
-            (
-                "discount",
-                PrimitiveArray::new(Buffer::from(discount), Validity::NonNullable).into_array(),
-            ),
-            (
-                "quantity",
-                PrimitiveArray::new(Buffer::from(quantity), Validity::NonNullable).into_array(),
-            ),
-            (
-                "pad0",
-                PrimitiveArray::new(Buffer::from(pad0), Validity::NonNullable).into_array(),
-            ),
-            (
-                "pad1",
-                PrimitiveArray::new(Buffer::from(pad1), Validity::NonNullable).into_array(),
-            ),
-            (
-                "extendedprice",
-                PrimitiveArray::new(Buffer::from(extendedprice), Validity::NonNullable)
-                    .into_array(),
-            ),
-        ])?
-        .into_array();
+            let struct_arr = StructArray::from_fields(&[
+                (
+                    "shipdate",
+                    PrimitiveArray::new(Buffer::from(shipdate), Validity::NonNullable).into_array(),
+                ),
+                (
+                    "discount",
+                    PrimitiveArray::new(Buffer::from(discount), Validity::NonNullable).into_array(),
+                ),
+                (
+                    "quantity",
+                    PrimitiveArray::new(Buffer::from(quantity), Validity::NonNullable).into_array(),
+                ),
+                (
+                    "pad0",
+                    PrimitiveArray::new(Buffer::from(pad0), Validity::NonNullable).into_array(),
+                ),
+                (
+                    "pad1",
+                    PrimitiveArray::new(Buffer::from(pad1), Validity::NonNullable).into_array(),
+                ),
+                (
+                    "extendedprice",
+                    PrimitiveArray::new(Buffer::from(extendedprice), Validity::NonNullable)
+                        .into_array(),
+                ),
+            ])?
+            .into_array();
 
-        let strategy = WriteStrategyBuilder::from_session(&session)
-            .with_row_block_size(8_192)
-            .with_data_block_target_bytes(None)
-            .build();
-        let mut buf = ByteBufferMut::empty();
-        session
-            .write_options()
-            .disable_editions()
-            .with_strategy(strategy)
-            .write(&mut buf, struct_arr.to_array_stream())
-            .await?;
-        let file_bytes = buf.freeze();
-        let file_len = u64::try_from(file_bytes.len()).unwrap_or(u64::MAX);
-        let vxf = session.open_options().open_buffer(file_bytes.clone())?;
+            let strategy = WriteStrategyBuilder::from_session(&session)
+                .with_row_block_size(8_192)
+                .with_data_block_target_bytes(None)
+                .build();
+            let mut buf = ByteBufferMut::empty();
+            session
+                .write_options()
+                .disable_editions()
+                .with_strategy(strategy)
+                .write(&mut buf, struct_arr.to_array_stream())
+                .await?;
+            let file_bytes = buf.freeze();
+            let file_len = u64::try_from(file_bytes.len()).unwrap_or(u64::MAX);
+            let vxf = session.open_options().open_buffer(file_bytes.clone())?;
 
-        let pred = and(
-            and(gt_eq(col("shipdate"), lit(9_000_i32)), gt_eq(col("discount"), lit(5_i32))),
-            lt(col("quantity"), lit(24_i32)),
-        )
-        .bind(vxf.footer().layout().dtype())?;
-        let proj = ColMask::from_indices(vec![FieldId(5)]);
+            let pred = and(
+                and(
+                    gt_eq(col("shipdate"), lit(9_000_i32)),
+                    gt_eq(col("discount"), lit(5_i32)),
+                ),
+                lt(col("quantity"), lit(24_i32)),
+            )
+            .bind(vxf.footer().layout().dtype())?;
+            let proj = ColMask::from_indices(vec![FieldId(5)]);
 
-        // 1. Simulated 50 ms S3 under `AlwaysLate` (2+ RTT waves).
-        let s3_profile = ObjectLatencyProfile::object_store();
-        let sched_late = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
-        let obj_late = sched_late.register(ObjectSpec::object_storage(
-            "s3://vortex-bench/lineitem-late.vortex",
-            Some(file_len),
-        ));
-        let plan_late = VortexPlanBuilder::new(session.clone(), obj_late).build(
-            vxf.footer().layout(),
-            vxf.segment_source(),
-            Arc::clone(vxf.footer().segment_map()),
-        )?;
-        let bp_late = Arc::new(Blueprint::compile(
-            plan_late.dtype(),
-            Some(pred.clone()),
-            proj.clone(),
-        )?);
-        let (prices_late, stats_late, telem_late) = run_vortex_s3_scan(
-            &session,
-            plan_late,
-            bp_late,
-            sched_late,
-            &file_bytes,
-            ScanOptions::new().with_late_materialization_mode(LateMaterializationMode::AlwaysLate),
-            s3_profile,
-        )?;
+            // 1. Simulated 50 ms S3 under `AlwaysLate` (2+ RTT waves).
+            let s3_profile = ObjectLatencyProfile::object_store();
+            let sched_late = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
+            let obj_late = sched_late.register(ObjectSpec::object_storage(
+                "s3://vortex-bench/lineitem-late.vortex",
+                Some(file_len),
+            ));
+            let plan_late = VortexPlanBuilder::new(session.clone(), obj_late).build(
+                vxf.footer().layout(),
+                vxf.segment_source(),
+                Arc::clone(vxf.footer().segment_map()),
+            )?;
+            let bp_late = Arc::new(Blueprint::compile(
+                plan_late.dtype(),
+                Some(pred.clone()),
+                proj.clone(),
+            )?);
+            let (prices_late, stats_late, telem_late) = run_vortex_s3_scan(
+                &session,
+                plan_late,
+                bp_late,
+                sched_late,
+                &file_bytes,
+                ScanOptions::new()
+                    .with_late_materialization_mode(LateMaterializationMode::AlwaysLate),
+                s3_profile,
+            )?;
 
-        // 2. Simulated 50 ms S3 under default `Adaptive` cost gate -> collapses to 1 RTT wave!
-        let sched_adap = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
-        let obj_adap = sched_adap.register(ObjectSpec::object_storage(
-            "s3://vortex-bench/lineitem-adap.vortex",
-            Some(file_len),
-        ));
-        let plan_adap = VortexPlanBuilder::new(session.clone(), obj_adap).build(
-            vxf.footer().layout(),
-            vxf.segment_source(),
-            Arc::clone(vxf.footer().segment_map()),
-        )?;
-        let bp_adap = Arc::new(Blueprint::compile(
-            plan_adap.dtype(),
-            Some(pred.clone()),
-            proj.clone(),
-        )?);
-        let (prices_adap, stats_adap, telem_adap) = run_vortex_s3_scan(
-            &session,
-            plan_adap,
-            bp_adap,
-            sched_adap,
-            &file_bytes,
-            ScanOptions::new(),
-            s3_profile,
-        )?;
+            // 2. Simulated 50 ms S3 under default `Adaptive` cost gate -> collapses to 1 RTT wave!
+            let sched_adap = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
+            let obj_adap = sched_adap.register(ObjectSpec::object_storage(
+                "s3://vortex-bench/lineitem-adap.vortex",
+                Some(file_len),
+            ));
+            let plan_adap = VortexPlanBuilder::new(session.clone(), obj_adap).build(
+                vxf.footer().layout(),
+                vxf.segment_source(),
+                Arc::clone(vxf.footer().segment_map()),
+            )?;
+            let bp_adap = Arc::new(Blueprint::compile(
+                plan_adap.dtype(),
+                Some(pred.clone()),
+                proj.clone(),
+            )?);
+            let (prices_adap, stats_adap, telem_adap) = run_vortex_s3_scan(
+                &session,
+                plan_adap,
+                bp_adap,
+                sched_adap,
+                &file_bytes,
+                ScanOptions::new(),
+                s3_profile,
+            )?;
 
-        // 3. Local NVMe (`50 µs` RTT) under default `Adaptive` cost gate -> stays 100% late-mat!
-        let nvme_profile = ObjectLatencyProfile::nvme();
-        let sched_nvme = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
-        let obj_nvme = sched_nvme.register(ObjectSpec::nvme(
-            "/nvme/lineitem.vortex",
-            Some(file_len),
-        ));
-        let plan_nvme = VortexPlanBuilder::new(session.clone(), obj_nvme).build(
-            vxf.footer().layout(),
-            vxf.segment_source(),
-            Arc::clone(vxf.footer().segment_map()),
-        )?;
-        let bp_nvme = Arc::new(Blueprint::compile(plan_nvme.dtype(), Some(pred), proj)?);
-        let (prices_nvme, _stats_nvme, telem_nvme) = run_vortex_s3_scan(
-            &session,
-            plan_nvme,
-            bp_nvme,
-            sched_nvme,
-            &file_bytes,
-            ScanOptions::new(),
-            nvme_profile,
-        )?;
+            // 3. Local NVMe (`50 µs` RTT) under default `Adaptive` cost gate -> stays 100% late-mat!
+            let nvme_profile = ObjectLatencyProfile::nvme();
+            let sched_nvme = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
+            let obj_nvme =
+                sched_nvme.register(ObjectSpec::nvme("/nvme/lineitem.vortex", Some(file_len)));
+            let plan_nvme = VortexPlanBuilder::new(session.clone(), obj_nvme).build(
+                vxf.footer().layout(),
+                vxf.segment_source(),
+                Arc::clone(vxf.footer().segment_map()),
+            )?;
+            let bp_nvme = Arc::new(Blueprint::compile(plan_nvme.dtype(), Some(pred), proj)?);
+            let (prices_nvme, _stats_nvme, telem_nvme) = run_vortex_s3_scan(
+                &session,
+                plan_nvme,
+                bp_nvme,
+                sched_nvme,
+                &file_bytes,
+                ScanOptions::new(),
+                nvme_profile,
+            )?;
 
-        assert_eq!(prices_late, expected_prices);
-        assert_eq!(prices_adap, expected_prices);
-        assert_eq!(prices_nvme, expected_prices);
+            assert_eq!(prices_late, expected_prices);
+            assert_eq!(prices_adap, expected_prices);
+            assert_eq!(prices_nvme, expected_prices);
 
-        assert_eq!(telem_late.fused_single_rtt_morsels, 0);
-        assert!(telem_late.late_mat_morsels > 0);
+            assert_eq!(telem_late.fused_single_rtt_morsels, 0);
+            assert!(telem_late.late_mat_morsels > 0);
 
-        assert!(
-            telem_adap.fused_single_rtt_morsels > 0,
-            "S3 50 ms Vortex Q6 scan must fuse morsels into 1-RTT"
-        );
-        assert_eq!(telem_adap.late_mat_morsels, 0);
-        assert_eq!(
-            stats_adap.rtt_waves, 1,
-            "entire S3 Vortex Q6 scan must finish in 1 RTT wave (AlwaysLate took {} waves)",
-            stats_late.rtt_waves
-        );
-        assert!(
-            stats_adap.rtt_waves < stats_late.rtt_waves,
-            "adaptive S3 RTT waves ({}) must beat AlwaysLate ({})",
-            stats_adap.rtt_waves,
-            stats_late.rtt_waves
-        );
-        assert!(
-            stats_adap.simulated_wall_ns < stats_late.simulated_wall_ns,
-            "adaptive S3 simulated wall time ({} ms) must beat AlwaysLate ({} ms)",
-            stats_adap.simulated_wall_ns / 1_000_000,
-            stats_late.simulated_wall_ns / 1_000_000
-        );
+            assert!(
+                telem_adap.fused_single_rtt_morsels > 0,
+                "S3 50 ms Vortex Q6 scan must fuse morsels into 1-RTT"
+            );
+            assert_eq!(telem_adap.late_mat_morsels, 0);
+            assert_eq!(
+                stats_adap.rtt_waves, 1,
+                "entire S3 Vortex Q6 scan must finish in 1 RTT wave (AlwaysLate took {} waves)",
+                stats_late.rtt_waves
+            );
+            assert!(
+                stats_adap.rtt_waves < stats_late.rtt_waves,
+                "adaptive S3 RTT waves ({}) must beat AlwaysLate ({})",
+                stats_adap.rtt_waves,
+                stats_late.rtt_waves
+            );
+            assert!(
+                stats_adap.simulated_wall_ns < stats_late.simulated_wall_ns,
+                "adaptive S3 simulated wall time ({} ms) must beat AlwaysLate ({} ms)",
+                stats_adap.simulated_wall_ns / 1_000_000,
+                stats_late.simulated_wall_ns / 1_000_000
+            );
 
-        // NVMe stays strictly late-materialized (zero behavior change on local SSD).
-        assert_eq!(telem_nvme.fused_single_rtt_morsels, 0);
-        assert!(telem_nvme.late_mat_morsels > 0);
+            // NVMe stays strictly late-materialized (zero behavior change on local SSD).
+            assert_eq!(telem_nvme.fused_single_rtt_morsels, 0);
+            assert!(telem_nvme.late_mat_morsels > 0);
 
-        Ok(())
-    })
-}
+            Ok(())
+        })
+    }
 }

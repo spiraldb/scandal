@@ -33,7 +33,6 @@ use vortex_file::Footer;
 use vortex_layout::layouts::zoned::Zoned;
 use vortex_session::VortexSession;
 
-
 // Per-zone Vortex statistics extracted from a `ZonedLayout` auxiliary stats segment.
 
 use super::*;

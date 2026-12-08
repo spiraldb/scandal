@@ -85,7 +85,10 @@ impl UnnestSpec {
 
     /// Sets [`Self::element_filter`].
     #[must_use]
-    pub fn with_element_filter(mut self, element_filter: impl Into<Option<BoundExpression>>) -> Self {
+    pub fn with_element_filter(
+        mut self,
+        element_filter: impl Into<Option<BoundExpression>>,
+    ) -> Self {
         self.element_filter = element_filter.into();
         self
     }

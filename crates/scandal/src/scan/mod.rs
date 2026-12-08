@@ -972,10 +972,7 @@ mod tests {
         let mut batches = Vec::new();
 
         for _ in 0..32_u64 {
-            match w
-                .step()
-                .expect("step must succeed with projected dtype")
-            {
+            match w.step().expect("step must succeed with projected dtype") {
                 Progress::Batch(arr) => batches.push(arr),
                 Progress::Done => break,
                 Progress::Yield | Progress::Blocked(_) => {}

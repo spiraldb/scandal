@@ -17,7 +17,9 @@ use vortex_array::arrays::{
     BoolArray, ConstantArray, DictArray, Filter, PrimitiveArray, RunEnd, Slice, StructArray,
 };
 use vortex_array::builtins::ArrayBuiltins;
-use vortex_array::dtype::{DType, Field, FieldMask, FieldName, FieldNames, FieldPath, Nullability, PType};
+use vortex_array::dtype::{
+    DType, Field, FieldMask, FieldName, FieldNames, FieldPath, Nullability, PType,
+};
 use vortex_array::matcher::Matcher;
 use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
@@ -26,11 +28,12 @@ use vortex_buffer::{BitBuffer, BitBufferMut, BufferMut};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_mask::Mask;
 
-use crate::compile::{Blueprint, CompiledConjunct, CompiledUnnest, EvidenceEvaluator, apply_bound_rebound, rebind_bound_expr};
-use crate::io::IoRequest;
-use crate::plan::{
-    ColMask, FieldId, FieldMaskOps, IoCx, Plan, ReadBuffers, RowSet, UnnestSpec,
+use crate::compile::{
+    Blueprint, CompiledConjunct, CompiledUnnest, EvidenceEvaluator, apply_bound_rebound,
+    rebind_bound_expr,
 };
+use crate::io::IoRequest;
+use crate::plan::{ColMask, FieldId, FieldMaskOps, IoCx, Plan, ReadBuffers, RowSet, UnnestSpec};
 
 use super::compute::{
     DecodedOutput, LeaseRuntime, LeaseState, PlanPath, apply_bound_with_row_idx,
@@ -572,9 +575,9 @@ pub(crate) fn try_prune_elem_zones_sync(
             if nzones > 0 {
                 let mut zone_live: Vec<bool> = (0..nzones)
                     .map(|z| {
-                        bounds.range(z).is_some_and(|r| {
-                            !cur_rows.intersect(&RowSet::from_range(r)).is_empty()
-                        })
+                        bounds
+                            .range(z)
+                            .is_some_and(|r| !cur_rows.intersect(&RowSet::from_range(r)).is_empty())
                     })
                     .collect();
                 let mut pruned_any = false;
@@ -1295,9 +1298,7 @@ fn collect_parent_reads_with_orig_cache(
     if masks.is_empty() || surviving_parent_rows.is_empty() {
         return Ok(());
     }
-    if is_root
-        && let Plan::Struct { fields, .. } = plan
-    {
+    if is_root && let Plan::Struct { fields, .. } = plan {
         let sf_opt = fields.dtype().as_struct_fields_opt();
         for (idx, child) in fields.fields(masks)? {
             let child_masks = match sf_opt.and_then(|sf| sf.field_name(idx)) {
@@ -1348,14 +1349,7 @@ fn collect_parent_reads_with_orig_cache(
             out,
         );
     }
-    state.collect_reads_with_masks(
-        blueprint,
-        plan,
-        surviving_parent_rows,
-        masks,
-        is_root,
-        out,
-    )
+    state.collect_reads_with_masks(blueprint, plan, surviving_parent_rows, masks, is_root, out)
 }
 
 /// Executes Wave-U3 `Plan::List` unnest decode + `RunEndArray` parent assembly + `post_filter` + `projection`.
@@ -1652,12 +1646,10 @@ fn decode_parent_plan_with_orig_cache(
                 cols.push(arr);
             }
         }
-        let len = cols
-            .first()
-            .map_or_else(
-                || usize::try_from(surviving_parent_rows.len()).unwrap_or(0),
-                ArrayRef::len,
-            );
+        let len = cols.first().map_or_else(
+            || usize::try_from(surviving_parent_rows.len()).unwrap_or(0),
+            ArrayRef::len,
+        );
         let validity = if let Some(val_plan) = fields.validity()? {
             let val_plan_path = PlanPath::root_validity();
             let val_arr = decode_plan_at_plan_path(
@@ -1865,8 +1857,10 @@ fn finish_unnest_virtual_row(
         if let Some(keep_mask) = post_run_keep
             && !keep_mask.all_true()
         {
-            parent_ids_arr =
-                materialize_filter_preserving_encodings(parent_ids_arr.filter(keep_mask)?, exec_ctx)?;
+            parent_ids_arr = materialize_filter_preserving_encodings(
+                parent_ids_arr.filter(keep_mask)?,
+                exec_ctx,
+            )?;
         }
         let row_ids_arr = if parent_ids_arr.len() == 1 {
             let sc = parent_ids_arr.execute_scalar(0, exec_ctx)?;
@@ -1876,7 +1870,13 @@ fn finish_unnest_virtual_row(
         };
         let rebound = rebind_bound_expr(proj_expr, virtual_row.dtype())?;
         let applied = if runtime.blueprint.has_dict_projection_pushdown() {
-            eval_expr_with_dict_pushdown(&rebound, &virtual_row, Some(&row_ids_arr), runtime, exec_ctx)?
+            eval_expr_with_dict_pushdown(
+                &rebound,
+                &virtual_row,
+                Some(&row_ids_arr),
+                runtime,
+                exec_ctx,
+            )?
         } else {
             apply_bound_with_row_idx(&rebound, &virtual_row, &row_ids_arr)?
         };
@@ -2191,7 +2191,9 @@ pub(crate) fn execute_unnest_on_decoded_batch(
         runtime.blueprint.unnest_spec().cloned(),
         runtime.blueprint.compiled_unnest().cloned(),
     ) else {
-        vortex_bail!("Internal error: execute_unnest_on_decoded_batch called on non-Unnest Blueprint");
+        vortex_bail!(
+            "Internal error: execute_unnest_on_decoded_batch called on non-Unnest Blueprint"
+        );
     };
 
     let m = decoded.len();
@@ -2207,60 +2209,59 @@ pub(crate) fn execute_unnest_on_decoded_batch(
         list_arr.execute_until::<NonLazyListLike>(exec_ctx)?
     };
 
-    let (elements, spans, list_valid_mask) = if let Some(list) =
-        list_resolved.as_opt::<vortex_array::arrays::List>()
-    {
-        let elems = list.elements().clone();
-        let offs = list
-            .offsets()
-            .cast(DType::Primitive(PType::U64, Nullability::NonNullable))?
-            .execute::<PrimitiveArray>(exec_ctx)?;
-        let s = offs.as_slice::<u64>();
-        let mut spans = Vec::with_capacity(m);
-        for i in 0..m {
-            let a = usize::try_from(s[i]).unwrap_or(0);
-            let b = usize::try_from(s[i + 1]).unwrap_or(a);
-            spans.push(a..b);
-        }
-        let vm = list.validity()?.execute_mask(m, exec_ctx)?;
-        (elems, spans, vm)
-    } else if let Some(view) = list_resolved.as_opt::<vortex_array::arrays::ListView>() {
-        let elems = view.elements().clone();
-        let offs = view
-            .offsets()
-            .cast(DType::Primitive(PType::U64, Nullability::NonNullable))?
-            .execute::<PrimitiveArray>(exec_ctx)?;
-        let sizes = view
-            .sizes()
-            .cast(DType::Primitive(PType::U64, Nullability::NonNullable))?
-            .execute::<PrimitiveArray>(exec_ctx)?;
-        let o_slice = offs.as_slice::<u64>();
-        let z_slice = sizes.as_slice::<u64>();
-        let mut spans = Vec::with_capacity(m);
-        for i in 0..m {
-            let a = usize::try_from(o_slice[i]).unwrap_or(0);
-            let len = usize::try_from(z_slice[i]).unwrap_or(0);
-            spans.push(a..a.saturating_add(len));
-        }
-        let vm = view.validity()?.execute_mask(m, exec_ctx)?;
-        (elems, spans, vm)
-    } else if let Some(fsl) = list_resolved.as_opt::<vortex_array::arrays::FixedSizeList>() {
-        let elems = fsl.elements().clone();
-        let stride = fsl.list_size() as usize;
-        let mut spans = Vec::with_capacity(m);
-        for i in 0..m {
-            let a = i.saturating_mul(stride);
-            spans.push(a..a.saturating_add(stride));
-        }
-        let vm = fsl.validity()?.execute_mask(m, exec_ctx)?;
-        (elems, spans, vm)
-    } else {
-        vortex_bail!(
-            "Emit::Unnest expected List, ListView, or FixedSizeList at {}, got {}",
-            spec.list_path,
-            list_resolved.encoding_id()
-        );
-    };
+    let (elements, spans, list_valid_mask) =
+        if let Some(list) = list_resolved.as_opt::<vortex_array::arrays::List>() {
+            let elems = list.elements().clone();
+            let offs = list
+                .offsets()
+                .cast(DType::Primitive(PType::U64, Nullability::NonNullable))?
+                .execute::<PrimitiveArray>(exec_ctx)?;
+            let s = offs.as_slice::<u64>();
+            let mut spans = Vec::with_capacity(m);
+            for i in 0..m {
+                let a = usize::try_from(s[i]).unwrap_or(0);
+                let b = usize::try_from(s[i + 1]).unwrap_or(a);
+                spans.push(a..b);
+            }
+            let vm = list.validity()?.execute_mask(m, exec_ctx)?;
+            (elems, spans, vm)
+        } else if let Some(view) = list_resolved.as_opt::<vortex_array::arrays::ListView>() {
+            let elems = view.elements().clone();
+            let offs = view
+                .offsets()
+                .cast(DType::Primitive(PType::U64, Nullability::NonNullable))?
+                .execute::<PrimitiveArray>(exec_ctx)?;
+            let sizes = view
+                .sizes()
+                .cast(DType::Primitive(PType::U64, Nullability::NonNullable))?
+                .execute::<PrimitiveArray>(exec_ctx)?;
+            let o_slice = offs.as_slice::<u64>();
+            let z_slice = sizes.as_slice::<u64>();
+            let mut spans = Vec::with_capacity(m);
+            for i in 0..m {
+                let a = usize::try_from(o_slice[i]).unwrap_or(0);
+                let len = usize::try_from(z_slice[i]).unwrap_or(0);
+                spans.push(a..a.saturating_add(len));
+            }
+            let vm = view.validity()?.execute_mask(m, exec_ctx)?;
+            (elems, spans, vm)
+        } else if let Some(fsl) = list_resolved.as_opt::<vortex_array::arrays::FixedSizeList>() {
+            let elems = fsl.elements().clone();
+            let stride = fsl.list_size() as usize;
+            let mut spans = Vec::with_capacity(m);
+            for i in 0..m {
+                let a = i.saturating_mul(stride);
+                spans.push(a..a.saturating_add(stride));
+            }
+            let vm = fsl.validity()?.execute_mask(m, exec_ctx)?;
+            (elems, spans, vm)
+        } else {
+            vortex_bail!(
+                "Emit::Unnest expected List, ListView, or FixedSizeList at {}, got {}",
+                spec.list_path,
+                list_resolved.encoding_id()
+            );
+        };
 
     let elem_pass_mask: Option<Mask> = if !cu.elem_conjuncts.is_empty() && !elements.is_empty() {
         let mut combined: Option<BitBuffer> = None;
@@ -2298,8 +2299,8 @@ pub(crate) fn execute_unnest_on_decoded_batch(
     let mut has_any_synth_null = false;
 
     for (i, span) in spans.iter().enumerate() {
-        let is_valid = ancestor_valid_bits.as_ref().is_none_or(|b| b.value(i))
-            && list_valid_mask.value(i);
+        let is_valid =
+            ancestor_valid_bits.as_ref().is_none_or(|b| b.value(i)) && list_valid_mask.value(i);
         let mut k = 0_u64;
         if !is_valid {
             if spec.null_handling.preserves_nulls() && keep_synth_nulls {
@@ -2342,8 +2343,11 @@ pub(crate) fn execute_unnest_on_decoded_batch(
         .map_err(|_| vortex_err!("unnested row count {cum_rows} exceeds usize"))?;
     let ends_arr = build_ends_array(&ends_u64, cum_rows);
     let parent_keep_mask = Mask::from_buffer(parent_keep.freeze());
-    let surviving_parent_rows =
-        narrow_active_rows(parent_rows, &parent_keep_mask, parent_keep_mask.true_count());
+    let surviving_parent_rows = narrow_active_rows(
+        parent_rows,
+        &parent_keep_mask,
+        parent_keep_mask.true_count(),
+    );
 
     let elem_col_opt = if cu.masks.elem_project_masks.is_empty() {
         None

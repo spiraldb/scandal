@@ -25,9 +25,7 @@ use scandal::io::{
 };
 use scandal::kernel::RowSet;
 use scandal::morsel::{CanonicalSlots, ColumnCache};
-use scandal::plan::{
-    EvalCx, Field, FieldMask, FieldMaskOps, IoCx, NestedNode, Plan, ReadBuffers,
-};
+use scandal::plan::{EvalCx, Field, FieldMask, FieldMaskOps, IoCx, NestedNode, Plan, ReadBuffers};
 
 use super::registry::{VortexLayoutLowerer, VortexLowerCx};
 
@@ -111,21 +109,23 @@ fn lower_list_layout(layout: &LayoutRef, cx: &VortexLowerCx<'_>) -> VortexResult
     let elem_uses_zone_aggs = cx.uses_zone_aggregates() && allow_elem_agg_pushdown;
     // Do NOT unconditionally pin flat `ListLayout::elements` into `DecodedSegmentCache::pinned`:
     // multi-megabyte list element segments belong in the bounded evictable transient tier!
-    let elements = cx.shared_state().get_or_try_insert_list_elements_with_query(
-        &elements_layout,
-        cx.object_id(),
-        elem_scan_query.as_ref(),
-        || {
-            let elem_cx = child_cx
-                .with_row_window(None)
-                .with_exhaustive_morsel_split(false)
-                .with_skip_zone_evidence(cx.skip_zone_evidence_override())
-                .with_uses_zone_aggregates(elem_uses_zone_aggs)
-                .with_in_list_elements()
-                .with_scan_query(elem_scan_query.clone());
-            elem_cx.lower(&elements_layout)
-        },
-    )?;
+    let elements = cx
+        .shared_state()
+        .get_or_try_insert_list_elements_with_query(
+            &elements_layout,
+            cx.object_id(),
+            elem_scan_query.as_ref(),
+            || {
+                let elem_cx = child_cx
+                    .with_row_window(None)
+                    .with_exhaustive_morsel_split(false)
+                    .with_skip_zone_evidence(cx.skip_zone_evidence_override())
+                    .with_uses_zone_aggregates(elem_uses_zone_aggs)
+                    .with_in_list_elements()
+                    .with_scan_query(elem_scan_query.clone());
+                elem_cx.lower(&elements_layout)
+            },
+        )?;
     let validity = match validity_layout {
         Some(v_layout) => Some(child_cx.with_row_window(Some(window)).lower(&v_layout)?),
         None => None,
@@ -188,24 +188,26 @@ fn lower_listview_layout(layout: &LayoutRef, cx: &VortexLowerCx<'_>) -> VortexRe
 
     // `ListView` views may overlap, skip elements, or appear out-of-order, so element-level
     // aggregate pushdown is always disabled (`allow_elem_agg_pushdown = false`).
-    let elem_scan_query = cx.scan_query().map(|req| {
-        Arc::new(req.narrow_list_elements_for_layout(elements_layout.dtype(), false))
-    });
-    let elements = cx.shared_state().get_or_try_insert_list_elements_with_query(
-        &elements_layout,
-        cx.object_id(),
-        elem_scan_query.as_ref(),
-        || {
-            let elem_cx = child_cx
-                .with_row_window(None)
-                .with_exhaustive_morsel_split(false)
-                .with_skip_zone_evidence(cx.skip_zone_evidence_override())
-                .with_uses_zone_aggregates(false)
-                .with_in_list_elements()
-                .with_scan_query(elem_scan_query.clone());
-            elem_cx.lower(&elements_layout)
-        },
-    )?;
+    let elem_scan_query = cx
+        .scan_query()
+        .map(|req| Arc::new(req.narrow_list_elements_for_layout(elements_layout.dtype(), false)));
+    let elements = cx
+        .shared_state()
+        .get_or_try_insert_list_elements_with_query(
+            &elements_layout,
+            cx.object_id(),
+            elem_scan_query.as_ref(),
+            || {
+                let elem_cx = child_cx
+                    .with_row_window(None)
+                    .with_exhaustive_morsel_split(false)
+                    .with_skip_zone_evidence(cx.skip_zone_evidence_override())
+                    .with_uses_zone_aggregates(false)
+                    .with_in_list_elements()
+                    .with_scan_query(elem_scan_query.clone());
+                elem_cx.lower(&elements_layout)
+            },
+        )?;
 
     let node = VortexListViewNestedNode {
         row_count,
@@ -297,7 +299,8 @@ impl NestedNode for VortexListViewNestedNode {
             };
 
             let mut ctx = self.session.create_execution_ctx();
-            let offsets_u64 = decode_nonnegative_int_u64(&offsets_arr, "ListView offsets", &mut ctx)?;
+            let offsets_u64 =
+                decode_nonnegative_int_u64(&offsets_arr, "ListView offsets", &mut ctx)?;
             let sizes_u64 = decode_nonnegative_int_u64(&sizes_arr, "ListView sizes", &mut ctx)?;
             vortex_ensure!(
                 offsets_u64.len() == sizes_u64.len(),
@@ -615,9 +618,9 @@ fn project_array_to_dtype(
         let orig_idx = orig_sf.find(fname).ok_or_else(|| {
             vortex_err!("projected struct field '{fname}' missing from leaf StructArray")
         })?;
-        let child_target = target_sf.field_by_index(idx).ok_or_else(|| {
-            vortex_err!("projected struct field index {idx} out of bounds")
-        })?;
+        let child_target = target_sf
+            .field_by_index(idx)
+            .ok_or_else(|| vortex_err!("projected struct field index {idx} out of bounds"))?;
         let child_arr = st.unmasked_field(orig_idx).clone();
         projected_cols.push(project_array_to_dtype(child_arr, &child_target, session)?);
     }
@@ -687,7 +690,10 @@ fn execute_subplan_sans_io<'a>(
                 if let Some(del) = deletes.initial_mask() {
                     live = live.difference(del);
                 }
-                if !live.is_empty() && deletes.initial_mask().is_none() && deletes.initial_keep().is_none() {
+                if !live.is_empty()
+                    && deletes.initial_mask().is_none()
+                    && deletes.initial_keep().is_none()
+                {
                     let fetched = deletes.fetch_deleted(&live, io).await?;
                     live = live.difference(&fetched);
                 }
@@ -841,10 +847,7 @@ fn execute_subplan_sans_io<'a>(
                     for k in 0..run_len {
                         let lo = off_vals[off_cursor + k];
                         let hi = off_vals[off_cursor + k + 1];
-                        vortex_ensure!(
-                            hi >= lo,
-                            "List offsets non-monotonic: {lo} > {hi}"
-                        );
+                        vortex_ensure!(hi >= lo, "List offsets non-monotonic: {lo} > {hi}");
                         pairs.push((lo, hi));
                         if valid_mask.value(row_cursor) && lo < hi {
                             elem_ranges.push(lo..hi);
@@ -1023,10 +1026,9 @@ mod tests {
 
         // Elements: 8 structs `{ x: i32, y: i32 }`, with unreferenced gap at [3..5) and garbage
         // masked range on null row 2 (`offset = 3, size = 4`).
-        let elem_x =
-            PrimitiveArray::from_iter([10_i32, 20, 30, 999, 888, 50, 60, 70]).into_array();
-        let elem_y = PrimitiveArray::from_iter([100_i32, 200, 300, 9990, 8880, 500, 600, 700])
-            .into_array();
+        let elem_x = PrimitiveArray::from_iter([10_i32, 20, 30, 999, 888, 50, 60, 70]).into_array();
+        let elem_y =
+            PrimitiveArray::from_iter([100_i32, 200, 300, 9990, 8880, 500, 600, 700]).into_array();
         let elements = StructArray::from_fields(&[("x", elem_x), ("y", elem_y)])?.into_array();
 
         // 5 parent rows:
@@ -1106,7 +1108,10 @@ mod tests {
             let sub = lv.list_elements_at(row_idx, ctx)?;
             let st = sub.execute::<StructArray>(ctx)?;
             assert_eq!(st.struct_fields().nfields(), 1);
-            let p = st.unmasked_field(0).clone().execute::<PrimitiveArray>(ctx)?;
+            let p = st
+                .unmasked_field(0)
+                .clone()
+                .execute::<PrimitiveArray>(ctx)?;
             Ok(p.as_slice::<i32>().to_vec())
         };
         assert_eq!(extract_row_x(0, &mut ctx)?, vec![50, 60]);
@@ -1137,8 +1142,14 @@ mod tests {
         let row_vals = |idx: usize, ctx: &mut ExecutionCtx| -> VortexResult<Vec<(i32, i32)>> {
             let sub = full_lv.list_elements_at(idx, ctx)?;
             let st = sub.execute::<StructArray>(ctx)?;
-            let xs = st.unmasked_field(0).clone().execute::<PrimitiveArray>(ctx)?;
-            let ys = st.unmasked_field(1).clone().execute::<PrimitiveArray>(ctx)?;
+            let xs = st
+                .unmasked_field(0)
+                .clone()
+                .execute::<PrimitiveArray>(ctx)?;
+            let ys = st
+                .unmasked_field(1)
+                .clone()
+                .execute::<PrimitiveArray>(ctx)?;
             Ok(xs
                 .as_slice::<i32>()
                 .iter()

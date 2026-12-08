@@ -95,7 +95,8 @@ impl CompositeKeySpec {
         if cols.is_empty() {
             vortex_bail!("CompositeKeySpec requires at least one SortKeyColumn");
         }
-        let opts = RowEncodingOptions::new(cols.iter().copied().map(SortKeyColumn::to_row_sort_field));
+        let opts =
+            RowEncodingOptions::new(cols.iter().copied().map(SortKeyColumn::to_row_sort_field));
         Ok(Self {
             columns: cols,
             encoder: RowEncoder::with_options(opts),
@@ -426,6 +427,11 @@ impl ProbeKey for RowKey {
         let tbl = RowKeyTable::from_list_view(lv, &mut ctx).ok()?;
         Some(tbl.key_at(0))
     }
+
+    #[inline]
+    fn as_row_key_bytes(&self) -> Option<&[u8]> {
+        Some(self.as_bytes())
+    }
 }
 
 /// Contiguous zero-per-row-allocation table of `vortex-row`-encoded keys backed by a single
@@ -637,8 +643,9 @@ mod tests {
             None,
         ];
 
-        let tenant_arr = VarBinViewArray::from_iter(tenants.clone(), DType::Utf8(Nullability::Nullable))
-            .into_array();
+        let tenant_arr =
+            VarBinViewArray::from_iter(tenants.clone(), DType::Utf8(Nullability::Nullable))
+                .into_array();
         let ts_arr = PrimitiveArray::from_option_iter(timestamps.clone()).into_array();
         let seq_arr = PrimitiveArray::from_option_iter(seqs.clone()).into_array();
 
@@ -666,11 +673,14 @@ mod tests {
 
         // 2. Complex key types: `(price: Decimal(12, 2) DESC NULLS LAST, meta: Struct{tier: i32, tag: Utf8} ASC, vec: FixedSizeList<i32, 2> DESC)`
         let dec_dtype = DecimalDType::new(12, 2);
-        let dec_arr =
-            DecimalArray::from_option_iter([Some(-1500_i64), Some(0), Some(25_000), None], dec_dtype)
-                .into_array();
+        let dec_arr = DecimalArray::from_option_iter(
+            [Some(-1500_i64), Some(0), Some(25_000), None],
+            dec_dtype,
+        )
+        .into_array();
         let tier_arr = PrimitiveArray::from_iter([1_i32, 2, 2, 1]).into_array();
-        let tag_arr = VarBinViewArray::from_iter_str(["gold", "alpha", "beta", "gold"]).into_array();
+        let tag_arr =
+            VarBinViewArray::from_iter_str(["gold", "alpha", "beta", "gold"]).into_array();
         let meta_struct = StructArray::try_new(
             FieldNames::from(["tier", "tag"]),
             vec![tier_arr, tag_arr],

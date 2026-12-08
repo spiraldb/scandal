@@ -57,8 +57,8 @@ use scandal::plan::SortOrder;
 #[cfg(feature = "probe")]
 use scandal_datafusion::ScandalSortedProbeExec;
 use scandal_datafusion::{
-    DataFusionMemoryAccountant, IoPumpMode, ScandalAggExec, ScandalExec, ScandalFormat,
-    ScandalObjectEntry, ScanRuntimeBuilder, ScandalTableConfig, ScandalTableProvider,
+    DataFusionMemoryAccountant, IoPumpMode, ScanRuntimeBuilder, ScandalAggExec, ScandalExec,
+    ScandalFormat, ScandalObjectEntry, ScandalTableConfig, ScandalTableProvider,
     register_scandal_rules,
 };
 use tempfile::TempDir;
@@ -4501,7 +4501,6 @@ async fn duckdb_native_tpch_decimal_date_and_nullable_varchar_sql_parity() -> Vo
 
     Ok(())
 }
-
 
 #[tokio::test]
 async fn early_limit_drop_and_re_execution_returns_full_rows() -> VortexResult<()> {

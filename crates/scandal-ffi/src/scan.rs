@@ -21,6 +21,8 @@ use crate::table::ScandalTable;
 struct ScandalStreamReader {
     scanner: SyncPullScanner,
     schema: SchemaRef,
+    col_perm: Vec<usize>,
+    is_identity_perm: bool,
 }
 
 impl Iterator for ScandalStreamReader {
@@ -28,7 +30,13 @@ impl Iterator for ScandalStreamReader {
 
     fn next(&mut self) -> Option<Self::Item> {
         match self.scanner.next_batch() {
-            Ok(Some(batch)) => Some(Ok(batch)),
+            Ok(Some(batch)) => {
+                if self.is_identity_perm {
+                    Some(Ok(batch))
+                } else {
+                    Some(permute_record_batch(&batch, &self.schema, &self.col_perm))
+                }
+            }
             Ok(None) => None,
             Err(e) => Some(Err(ArrowError::ExternalError(Box::new(e)))),
         }
@@ -41,14 +49,51 @@ impl RecordBatchReader for ScandalStreamReader {
     }
 }
 
+pub(crate) fn permute_record_batch(
+    batch: &RecordBatch,
+    target_schema: &SchemaRef,
+    col_perm: &[usize],
+) -> Result<RecordBatch, ArrowError> {
+    let cols = col_perm
+        .iter()
+        .map(|&idx| {
+            batch.columns().get(idx).cloned().ok_or_else(|| {
+                ArrowError::InvalidArgumentError(format!("column index {idx} out of bounds"))
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    RecordBatch::try_new(Arc::clone(target_schema), cols)
+}
+
+pub(crate) struct ParsedProjection {
+    pub(crate) col_mask: Option<ColMask>,
+    pub(crate) canonical_schema: SchemaRef,
+    pub(crate) projected_schema: SchemaRef,
+    pub(crate) col_perm: Vec<usize>,
+    pub(crate) is_identity_perm: bool,
+}
+
 #[allow(unsafe_code)]
 pub(crate) unsafe fn parse_projection(
     table_schema: &Schema,
     projected_cols: *const *const c_char,
     num_cols: usize,
-) -> FfiResult<(Option<ColMask>, SchemaRef)> {
-    if num_cols == 0 || projected_cols.is_null() {
-        return Ok((None, Arc::new(table_schema.clone())));
+) -> FfiResult<ParsedProjection> {
+    if num_cols == 0 {
+        let full = Arc::new(table_schema.clone());
+        return Ok(ParsedProjection {
+            col_mask: None,
+            canonical_schema: Arc::clone(&full),
+            projected_schema: full,
+            col_perm: Vec::new(),
+            is_identity_perm: true,
+        });
+    }
+    if projected_cols.is_null() {
+        return Err((
+            ScandalStatus::InvalidArg,
+            "projected_cols must not be null when num_cols > 0".to_owned(),
+        ));
     }
     // SAFETY: Caller guarantees `projected_cols` points to `num_cols` C-string pointers.
     let col_ptrs = unsafe { std::slice::from_raw_parts(projected_cols, num_cols) };
@@ -64,15 +109,42 @@ pub(crate) unsafe fn parse_projection(
             )
         })?;
         let fid = FieldId(col_idx);
+        if field_ids.contains(&fid) {
+            return Err((
+                ScandalStatus::InvalidArg,
+                format!("duplicate projected column '{name}'"),
+            ));
+        }
         field_ids.push(fid);
         fields.push(field.clone());
     }
-    let mask = ColMask::from_indices(field_ids);
+    let mut sorted_ids = field_ids.clone();
+    sorted_ids.sort_unstable();
+    let canonical_fields: Vec<Field> = sorted_ids
+        .iter()
+        .map(|fid| table_schema.field(fid.0).clone())
+        .collect();
+    let col_perm: Vec<usize> = field_ids
+        .iter()
+        .map(|fid| sorted_ids.binary_search(fid).unwrap_or(0))
+        .collect();
+    let is_identity_perm = col_perm.iter().enumerate().all(|(i, &p)| i == p);
+    let mask = ColMask::from_indices(sorted_ids);
+    let canonical_schema = Arc::new(Schema::new_with_metadata(
+        canonical_fields,
+        table_schema.metadata().clone(),
+    ));
     let projected_schema = Arc::new(Schema::new_with_metadata(
         fields,
         table_schema.metadata().clone(),
     ));
-    Ok((Some(mask), projected_schema))
+    Ok(ParsedProjection {
+        col_mask: Some(mask),
+        canonical_schema,
+        projected_schema,
+        col_perm,
+        is_identity_perm,
+    })
 }
 
 fn open_scan_stream(
@@ -91,17 +163,20 @@ fn open_scan_stream(
         ));
     }
     // SAFETY: `projected_cols` and `num_cols` are validated inside `parse_projection`.
-    let (col_mask, projected_schema) =
-        unsafe { parse_projection(tbl.schema.as_ref(), projected_cols, num_cols)? };
+    let parsed = unsafe { parse_projection(tbl.schema.as_ref(), projected_cols, num_cols)? };
 
     let blueprint = Arc::new(
-        Blueprint::compile(plan.dtype(), None, col_mask.unwrap_or_else(ColMask::all))
-            .map_err(|e| {
-                (
-                    ScandalStatus::Internal,
-                    format!("failed to compile scan blueprint: {e}"),
-                )
-            })?,
+        Blueprint::compile(
+            plan.dtype(),
+            None,
+            parsed.col_mask.unwrap_or_else(ColMask::all),
+        )
+        .map_err(|e| {
+            (
+                ScandalStatus::Internal,
+                format!("failed to compile scan blueprint: {e}"),
+            )
+        })?,
     );
     let scheduler = Arc::clone(rt.inner.scheduler());
     let mut scan = Scan::open_with_scheduler(plan, blueprint, scheduler, OrderMode::Unordered);
@@ -111,10 +186,12 @@ fn open_scan_stream(
     }
     let scan = Arc::new(scan);
     let scanner =
-        SyncPullScanner::new(scan, 1, rt.io_driver()).with_schema(Arc::clone(&projected_schema));
+        SyncPullScanner::new(scan, 1, rt.io_driver()).with_schema(parsed.canonical_schema);
     let reader = ScandalStreamReader {
         scanner,
-        schema: projected_schema,
+        schema: parsed.projected_schema,
+        col_perm: parsed.col_perm,
+        is_identity_perm: parsed.is_identity_perm,
     };
     let ffi_stream = FFI_ArrowArrayStream::new(Box::new(reader));
     // SAFETY: `out_stream` was checked non-null and is valid for writes.
@@ -139,10 +216,16 @@ pub extern "C" fn scandal_scan_open(
 ) -> ScandalStatus {
     ffi_guard(out_err, || {
         if runtime.is_null() {
-            return Err((ScandalStatus::InvalidArg, "runtime must not be null".to_owned()));
+            return Err((
+                ScandalStatus::InvalidArg,
+                "runtime must not be null".to_owned(),
+            ));
         }
         if table.is_null() {
-            return Err((ScandalStatus::InvalidArg, "table must not be null".to_owned()));
+            return Err((
+                ScandalStatus::InvalidArg,
+                "table must not be null".to_owned(),
+            ));
         }
         // SAFETY: `runtime` and `table` are non-null and valid.
         let rt = unsafe { &*runtime };
@@ -176,13 +259,22 @@ pub extern "C" fn scandal_scan_open_split(
 ) -> ScandalStatus {
     ffi_guard(out_err, || {
         if runtime.is_null() {
-            return Err((ScandalStatus::InvalidArg, "runtime must not be null".to_owned()));
+            return Err((
+                ScandalStatus::InvalidArg,
+                "runtime must not be null".to_owned(),
+            ));
         }
         if table.is_null() {
-            return Err((ScandalStatus::InvalidArg, "table must not be null".to_owned()));
+            return Err((
+                ScandalStatus::InvalidArg,
+                "table must not be null".to_owned(),
+            ));
         }
         if splits.is_null() {
-            return Err((ScandalStatus::InvalidArg, "splits must not be null".to_owned()));
+            return Err((
+                ScandalStatus::InvalidArg,
+                "splits must not be null".to_owned(),
+            ));
         }
         // SAFETY: `runtime`, `table`, and `splits` are non-null and valid.
         let rt = unsafe { &*runtime };
@@ -193,7 +285,10 @@ pub extern "C" fn scandal_scan_open_split(
         let split = sp.splits.get(split_idx).ok_or_else(|| {
             (
                 ScandalStatus::InvalidArg,
-                format!("split_idx {split_idx} out of bounds (len {})", sp.splits.len()),
+                format!(
+                    "split_idx {split_idx} out of bounds (len {})",
+                    sp.splits.len()
+                ),
             )
         })?;
         open_scan_stream(

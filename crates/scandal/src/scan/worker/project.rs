@@ -2,13 +2,13 @@
 
 use std::mem;
 
+use vortex_array::IntoArray;
 use vortex_array::aggregate_fn::fns::count::Count;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::dtype::Nullability;
-use vortex_array::IntoArray;
 use vortex_error::{vortex_bail, vortex_err};
 use vortex_session::VortexSession;
 
@@ -186,10 +186,18 @@ impl Worker {
                             if let Plan::Sequence(seq) = expanded.as_ref()
                                 && seq.len() > 1
                             {
+                                let eff_seq: Arc<dyn crate::plan::PlanSequence> =
+                                    if self.output.is_reverse_rows() {
+                                        Arc::new(crate::scan::driver::ReversedPlanSequence::new(
+                                            Arc::clone(seq),
+                                        ))
+                                    } else {
+                                        Arc::clone(seq)
+                                    };
                                 let run = Arc::new(
                                     ConcatRun::from_sequence(
                                         effective_range.start,
-                                        Arc::clone(seq),
+                                        eff_seq,
                                         SeekGranularity::Row,
                                     )
                                     .with_satisfaction(satisfaction)
@@ -199,10 +207,15 @@ impl Worker {
                             } else if let Plan::Concat { children, .. } = expanded.as_ref()
                                 && children.len() > 1
                             {
+                                let eff_children = if self.output.is_reverse_rows() {
+                                    children.iter().rev().cloned().collect()
+                                } else {
+                                    children.clone()
+                                };
                                 let run = Arc::new(
                                     ConcatRun::new(
                                         effective_range.start,
-                                        children.clone(),
+                                        eff_children,
                                         SeekGranularity::Row,
                                     )
                                     .with_satisfaction(satisfaction)
@@ -506,8 +519,11 @@ impl Worker {
                 }
                 Plan::Lazy(lazy) => {
                     let has_row_restriction = state.lease.live_rows.len() < lazy.row_count();
-                    let query =
-                        self.lazy_scan_query(lazy.dtype(), &state.satisfaction, has_row_restriction);
+                    let query = self.lazy_scan_query(
+                        lazy.dtype(),
+                        &state.satisfaction,
+                        has_row_restriction,
+                    );
                     if query.is_empty() {
                         if let Some(guard) = state.span_guard.take() {
                             drop(guard);
@@ -842,7 +858,9 @@ impl Worker {
         else {
             return Ok(None);
         };
-        if codes.dtype().is_nullable() || values.row_count() == 0 || plan_contains_list_or_lazy(values)
+        if codes.dtype().is_nullable()
+            || values.row_count() == 0
+            || plan_contains_list_or_lazy(values)
         {
             return Ok(None);
         }
@@ -994,7 +1012,10 @@ impl Worker {
         Ok(())
     }
 
-    pub(super) fn finish_terminal_empty_unnest(&mut self, mut state: LeaseState) -> VortexResult<()> {
+    pub(super) fn finish_terminal_empty_unnest(
+        &mut self,
+        mut state: LeaseState,
+    ) -> VortexResult<()> {
         if !state.pending_unnest_subpages.is_empty() {
             let mut chunks = mem::take(&mut state.pending_unnest_subpages);
             let batch = if chunks.len() == 1 {
@@ -1163,8 +1184,7 @@ impl Worker {
                 return self.on_empty_unnest_page(state, target, rem_offsets, bufs, is_lookahead);
             };
             final_plan.remaining_offsets = rem_offsets;
-            return self
-                .start_unnest_project_phase(state, target, final_plan, bufs, is_lookahead);
+            return self.start_unnest_project_phase(state, target, final_plan, bufs, is_lookahead);
         }
 
         if cu.elem_conjuncts.is_empty() {
@@ -1174,8 +1194,7 @@ impl Worker {
                 return self.on_empty_unnest_page(state, target, rem_offsets, bufs, is_lookahead);
             };
             final_plan.remaining_offsets = rem_offsets;
-            return self
-                .start_unnest_project_phase(state, target, final_plan, bufs, is_lookahead);
+            return self.start_unnest_project_phase(state, target, final_plan, bufs, is_lookahead);
         }
 
         self.start_unnest_elem_filter_phase(
@@ -1444,7 +1463,8 @@ impl Worker {
                 &mut uncached_nested,
             )?;
         }
-        if !cu.masks.elem_remaining_project_masks.is_empty() && !final_plan.final_elem_rows.is_empty()
+        if !cu.masks.elem_remaining_project_masks.is_empty()
+            && !final_plan.final_elem_rows.is_empty()
         {
             state.collect_uncached_nested_nodes(
                 &self.blueprint,
@@ -1494,8 +1514,7 @@ impl Worker {
         carried_bufs: ReadBuffers,
         is_lookahead: bool,
     ) -> VortexResult<()> {
-        let mut deduped: Vec<(ReadTarget, MemoryPlacement, bool)> =
-            Vec::with_capacity(reqs.len());
+        let mut deduped: Vec<(ReadTarget, MemoryPlacement, bool)> = Vec::with_capacity(reqs.len());
         for r in reqs {
             let placement = r.placement();
             let retain = r.scope_retain();
@@ -1576,8 +1595,7 @@ impl Worker {
                         }
                     }
                 }
-                if sel_ppm.is_some_and(|ppm| ppm > 500_000)
-                {
+                if sel_ppm.is_some_and(|ppm| ppm > 500_000) {
                     let decode_cols = self
                         .blueprint
                         .masks
@@ -1867,17 +1885,29 @@ impl Worker {
         );
         let (min_vals, max_vals, cnt_vals) = {
             let mut io_cx = IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
-            let mn = match key_ev.eval_aggregate(&min_req, &zm, &mut io_cx).as_mut().poll(&mut cx) {
+            let mn = match key_ev
+                .eval_aggregate(&min_req, &zm, &mut io_cx)
+                .as_mut()
+                .poll(&mut cx)
+            {
                 Poll::Ready(Ok(v)) if v.len() == nzones => Some(v),
                 Poll::Ready(Err(e)) => return Err(e),
                 _ => None,
             };
-            let mx = match key_ev.eval_aggregate(&max_req, &zm, &mut io_cx).as_mut().poll(&mut cx) {
+            let mx = match key_ev
+                .eval_aggregate(&max_req, &zm, &mut io_cx)
+                .as_mut()
+                .poll(&mut cx)
+            {
                 Poll::Ready(Ok(v)) if v.len() == nzones => Some(v),
                 Poll::Ready(Err(e)) => return Err(e),
                 _ => None,
             };
-            let cn = match key_ev.eval_aggregate(&cnt_req, &zm, &mut io_cx).as_mut().poll(&mut cx) {
+            let cn = match key_ev
+                .eval_aggregate(&cnt_req, &zm, &mut io_cx)
+                .as_mut()
+                .poll(&mut cx)
+            {
                 Poll::Ready(Ok(v)) if v.len() == nzones => Some(v),
                 Poll::Ready(Err(e)) => return Err(e),
                 _ => None,
@@ -1885,8 +1915,7 @@ impl Worker {
             (mn, mx, cn)
         };
 
-        let mut per_agg_partials: Vec<Option<Vec<Option<Scalar>>>> =
-            Vec::with_capacity(aggs.len());
+        let mut per_agg_partials: Vec<Option<Vec<Option<Scalar>>>> = Vec::with_capacity(aggs.len());
         for req in &aggs {
             if req.is_row_count() {
                 let mut rc_vec = Vec::with_capacity(nzones);
@@ -2035,18 +2064,18 @@ fn snapshot_elem_conjuncts(
                 }
                 None => (None, None),
             };
-            let (single_path_expr, single_path_falsify, single_path_null_can_satisfy) =
-                match &conj.single_path_expr {
-                    Some((fp, path_expr)) => {
-                        let path_snap = Blueprint::snapshot_dynamic_expr(path_expr);
-                        let path_falsify = compile_falsify(&path_snap);
-                        let ctx =
-                            exec_ctx.get_or_insert_with(|| ExecutionCtx::new(session.clone()));
-                        let null_sat = Blueprint::leaf_expr_null_can_satisfy(&path_snap, ctx);
-                        (Some((fp.clone(), path_snap)), path_falsify, null_sat)
-                    }
-                    None => (None, None, true),
-                };
+            let (single_path_expr, single_path_falsify, single_path_null_can_satisfy) = match &conj
+                .single_path_expr
+            {
+                Some((fp, path_expr)) => {
+                    let path_snap = Blueprint::snapshot_dynamic_expr(path_expr);
+                    let path_falsify = compile_falsify(&path_snap);
+                    let ctx = exec_ctx.get_or_insert_with(|| ExecutionCtx::new(session.clone()));
+                    let null_sat = Blueprint::leaf_expr_null_can_satisfy(&path_snap, ctx);
+                    (Some((fp.clone(), path_snap)), path_falsify, null_sat)
+                }
+                None => (None, None, true),
+            };
             let mut updated = conj.clone();
             updated.eval = snap_eval;
             updated.falsify_proof = falsify_proof;

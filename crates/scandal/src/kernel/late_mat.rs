@@ -285,10 +285,7 @@ impl LateMatCostGate {
             joint_ppm = if clamped == 0 {
                 0
             } else {
-                joint_ppm
-                    .saturating_mul(clamped)
-                    .saturating_add(999_999)
-                    / 1_000_000
+                joint_ppm.saturating_mul(clamped).saturating_add(999_999) / 1_000_000
             };
         }
         u64::try_from(joint_ppm.min(1_000_000)).unwrap_or(1_000_000)
@@ -489,8 +486,7 @@ mod tests {
 
         // 1. Moderate selectivity (20% = 200,000 ppm) on 50 ms S3 with 2 MiB payload -> 1-RTT wins
         //    even across an 8-way pipelined morsel wave!
-        let d_mod =
-            gate.evaluate_pipelined(s3, 2 * 1024 * 1024, 8_192, 200_000, headroom, 8);
+        let d_mod = gate.evaluate_pipelined(s3, 2 * 1024 * 1024, 8_192, 200_000, headroom, 8);
         assert!(
             d_mod.should_fuse(),
             "20% selectivity on 50 ms S3 must fuse into 1-RTT even at 8-way wave concurrency: {d_mod:?}"
@@ -508,8 +504,7 @@ mod tests {
 
         // 3. Highly selective query (1.0% = 10,000 ppm AND 0.1% = 1,000 ppm) with large 2 MiB
         //    payload across an 8-way pipelined wave on 50 ms S3 -> stays 2-RTT from Morsel 0!
-        let d_sel_1pct =
-            gate.evaluate_pipelined(s3, 2 * 1024 * 1024, 8_192, 10_000, headroom, 8);
+        let d_sel_1pct = gate.evaluate_pipelined(s3, 2 * 1024 * 1024, 8_192, 10_000, headroom, 8);
         assert!(
             !d_sel_1pct.should_fuse(),
             "1% selective query with 2 MiB/morsel payload across 8-way S3 wave must stay 2-RTT: {d_sel_1pct:?}"
@@ -528,11 +523,15 @@ mod tests {
         for &ppm in &[0_u64, 1_000, 10_000, 200_000, 500_000, 999_000] {
             for &bytes in &[4_096_u64, 256 * 1024, 4 * 1024 * 1024] {
                 assert!(
-                    !gate.evaluate(nvme, bytes, 8_192, ppm, headroom).should_fuse(),
+                    !gate
+                        .evaluate(nvme, bytes, 8_192, ppm, headroom)
+                        .should_fuse(),
                     "NVMe must stay 2-RTT late-materialized (ppm={ppm}, bytes={bytes})"
                 );
                 assert!(
-                    !gate.evaluate(mem, bytes, 8_192, ppm, headroom).should_fuse(),
+                    !gate
+                        .evaluate(mem, bytes, 8_192, ppm, headroom)
+                        .should_fuse(),
                     "in-memory must stay 2-RTT late-materialized (ppm={ppm}, bytes={bytes})"
                 );
             }
@@ -604,7 +603,7 @@ mod tests {
     }
 
     #[test]
-fn explicit_timestamps_and_joint_selectivity_edge_cases() {
+    fn explicit_timestamps_and_joint_selectivity_edge_cases() {
         let fb = ObjectLatencyProfile::nvme();
         // 50 ms TTFB (100ms -> 150ms), then 10 MiB transferred over 100 ms (150ms -> 250ms) = 100 MiB/s.
         let obs = ObjectLatencyProfile::from_timestamps_ns(
@@ -628,9 +627,6 @@ fn explicit_timestamps_and_joint_selectivity_edge_cases() {
             gate.combined_selectivity_ppm(&[Some(500_000), Some(400_000)]),
             200_000
         );
-        assert_eq!(
-            gate.combined_selectivity_ppm(&[Some(500_000), Some(0)]),
-            0
-        );
+        assert_eq!(gate.combined_selectivity_ppm(&[Some(500_000), Some(0)]), 0);
     }
 }

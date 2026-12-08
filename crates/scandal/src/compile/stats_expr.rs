@@ -83,9 +83,7 @@ impl ZoneStats {
         max: Option<Scalar>,
         null_count: Option<u64>,
     ) -> Self {
-        let lower = min
-            .filter(|s| !s.is_null())
-            .map(LowerBound::InclusiveLower);
+        let lower = min.filter(|s| !s.is_null()).map(LowerBound::InclusiveLower);
         let upper = max
             .filter(|s| !s.is_null())
             .and_then(|s| Self::increment_truncated_upper_scalar(&s))

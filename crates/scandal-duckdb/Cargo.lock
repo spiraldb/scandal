@@ -3274,6 +3274,7 @@ dependencies = [
  "vortex-functions",
  "vortex-io",
  "vortex-mask",
+ "vortex-row",
  "vortex-session",
  "vortex-utils",
 ]
@@ -3379,6 +3380,7 @@ dependencies = [
  "vortex-io",
  "vortex-layout",
  "vortex-mask",
+ "vortex-row",
  "vortex-scan",
  "vortex-session",
  "vortex-utils",
@@ -4823,6 +4825,20 @@ source = "git+https://github.com/vortex-data/vortex?rev=f76cabae2ba99fb8d7291ffa
 dependencies = [
  "pco",
  "prost",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-mask",
+ "vortex-session",
+]
+
+[[package]]
+name = "vortex-row"
+version = "0.1.0"
+source = "git+https://github.com/vortex-data/vortex?rev=f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f#f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f"
+dependencies = [
+ "num-traits",
+ "smallvec",
  "vortex-array",
  "vortex-buffer",
  "vortex-error",

@@ -73,10 +73,8 @@ impl Blueprint {
                 .iter()
                 .map(Self::snapshot_dynamic_node)
                 .collect();
-            let child_dtypes: Vec<DType> = snapped_children
-                .iter()
-                .map(|c| c.dtype().clone())
-                .collect();
+            let child_dtypes: Vec<DType> =
+                snapped_children.iter().map(|c| c.dtype().clone()).collect();
             let names: FieldNames = (0..child_dtypes.len()).map(input_field_name).collect();
             let input_scope = DType::Struct(
                 StructFields::new(names, child_dtypes),

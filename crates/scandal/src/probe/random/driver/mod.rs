@@ -32,20 +32,17 @@ use crate::io::{
 use crate::kernel::SortOrder;
 use crate::morsel::{CanonicalSlots, ColumnCache};
 use crate::plan::{
-    AggRequest, ColMask, DeleteSource, EvidenceSource, FieldId, Plan, ReadBuffers, RowSet,
-    ZoneMask,
+    AggRequest, ColMask, DeleteSource, EvidenceSource, FieldId, Plan, ReadBuffers, RowSet, ZoneMask,
 };
 use crate::scan::worker::WORKER_SESSION;
 use crate::split::PinnedNodeFuture;
 use crate::sync::Waiter;
 
+use self::decode::{collect_tiered_reads, extract_plan_dtype, flatten_plan_chunks};
+use self::key_match::{expand_row_set_ordinals, prune_chunk_zones_for_keys, shift_row_set_left};
 use super::batch::{
     CompositeKey, PointProbeProgress, PointProbeState, PointProbeStats, ProbeBatch, ProbeWave,
     RowAddress,
-};
-use self::decode::{collect_tiered_reads, extract_plan_dtype, flatten_plan_chunks};
-use self::key_match::{
-    expand_row_set_ordinals, prune_chunk_zones_for_keys, shift_row_set_left,
 };
 
 const DEFAULT_DATA_CACHE_BYTES: usize = 32 * 1024 * 1024;
@@ -55,11 +52,8 @@ type CachedColBoundsMap = FxHashMap<FieldId, Vec<(Option<Scalar>, Option<Scalar>
 type CachedChunkReadList = Vec<(ReadTarget, CacheTier)>;
 type BufferedEntries = Vec<(ReadTarget, BufferHandle)>;
 type PollIoOutcome = Result<ReadBuffers, (ReadBatch, BufferedEntries, Waiter)>;
-type ZoneBoundsFuture = PinnedNodeFuture<
-    dyn EvidenceSource,
-    (AggRequest, ZoneMask),
-    VortexResult<Vec<Option<Scalar>>>,
->;
+type ZoneBoundsFuture =
+    PinnedNodeFuture<dyn EvidenceSource, (AggRequest, ZoneMask), VortexResult<Vec<Option<Scalar>>>>;
 
 #[derive(Clone, Debug)]
 pub(super) struct CachedProjStruct {

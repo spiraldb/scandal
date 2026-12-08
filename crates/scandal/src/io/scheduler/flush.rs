@@ -266,8 +266,7 @@ impl IoScheduler {
                                     s.placement == placement && s.offset <= offset && end <= s.end
                                 })
                             {
-                                let rel_start =
-                                    usize::try_from(offset - slab.offset).unwrap_or(0);
+                                let rel_start = usize::try_from(offset - slab.offset).unwrap_or(0);
                                 let rel_end = rel_start.saturating_add(len as usize);
                                 if rel_end <= slab.buffer.len() {
                                     let detach = DetachPolicy::should_detach(

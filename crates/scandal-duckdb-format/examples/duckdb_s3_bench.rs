@@ -14,6 +14,16 @@ use bytes::Bytes;
 use futures::future::BoxFuture;
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
+use scandal::compile::Blueprint;
+use scandal::host::{HostIoDriver, IoPumpMode, SharedIoPump};
+use scandal::io::{
+    ByteRead, IoLimits, IoScheduler, ObjectId, ObjectSpec, PhysicalRead, ReadResult,
+};
+use scandal::plan::{
+    AggRequest, AggregateFnVTableExt, ColMask, CompareOperator, FieldId, FieldPath, FloatOrder,
+    IoCx, NumericOperator, NumericalAggregateOpts, Plan, ScalarCompareMode, bound,
+};
+use scandal::scan::{OrderMode, Progress, Scan, ScanAggState};
 use scandal_duckdb_format::{
     DuckDbCatalog, DuckDbDatabase, DuckDbLazyTable, DuckDbOpenOptions, DuckDbSession,
 };
@@ -28,16 +38,6 @@ use vortex_array::dtype::DType;
 use vortex_array::scalar::{PValue, Scalar};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{SharedVortexResult, VortexResult, vortex_bail, vortex_ensure, vortex_err};
-use scandal::compile::Blueprint;
-use scandal::host::{HostIoDriver, IoPumpMode, SharedIoPump};
-use scandal::io::{
-    ByteRead, IoLimits, IoScheduler, ObjectId, ObjectSpec, PhysicalRead, ReadResult,
-};
-use scandal::plan::{
-    AggRequest, AggregateFnVTableExt, ColMask, CompareOperator, FieldId, FieldPath, FloatOrder,
-    IoCx, NumericOperator, NumericalAggregateOpts, Plan, ScalarCompareMode, bound,
-};
-use scandal::scan::{OrderMode, Progress, Scan, ScanAggState};
 use vortex_temporal::datetime::{Date, TimeUnit};
 
 const DUCKDB_BIN: &str = "/opt/homebrew/bin/duckdb";

@@ -33,6 +33,12 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use scandal::compile::Blueprint;
+use scandal::host::{HostIoDriver, MemoryObjectDriver};
+use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalRead};
+use scandal::plan::{ColMask, FieldId, IoCx, bound};
+use scandal::scan::{OrderMode, Progress, Scan};
+use scandal_vortex::VortexPlanBuilder;
 use vortex_array::aggregate_fn::session::AggregateFnSession;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{ChunkedArray, PrimitiveArray, StructArray};
@@ -56,14 +62,6 @@ use vortex_layout::layouts::chunked::Chunked;
 use vortex_layout::layouts::flat::Flat;
 use vortex_layout::layouts::zoned::Zoned;
 use vortex_layout::session::LayoutSession;
-use scandal::compile::Blueprint;
-use scandal::host::{HostIoDriver, MemoryObjectDriver};
-use scandal::io::{
-    ByteRead, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalRead,
-};
-use scandal::plan::{ColMask, FieldId, IoCx, bound};
-use scandal::scan::{OrderMode, Progress, Scan};
-use scandal_vortex::VortexPlanBuilder;
 use vortex_session::VortexSession;
 
 const ZONES: usize = 10;
@@ -408,13 +406,13 @@ fn ten_zone_vortex_partial_satisfaction_skips_9_interior_zones_and_coalesces_pro
 /// (`None` on strict sub-spans!) so `WHERE a IS NOT NULL` NEVER falsely treats `null_count == 50 == z_rows`!
 #[test]
 fn staggered_zone_partial_null_never_false_prunes_is_not_null() -> VortexResult<()> {
+    use scandal::plan::AggregateFnVTableExt;
     use std::num::NonZeroUsize;
     use vortex_array::aggregate_fn::fns::{max::Max, min::Min, null_count::NullCount};
     use vortex_layout::layouts::chunked::writer::ChunkedLayoutStrategy;
     use vortex_layout::layouts::collect::CollectStrategy;
     use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
     use vortex_layout::layouts::zoned::writer::{ZonedLayoutOptions, ZonedStrategy};
-    use scandal::plan::AggregateFnVTableExt;
 
     let session = make_vortex_session();
     let one = NonZeroUsize::new(1).expect("non-zero");
@@ -483,13 +481,8 @@ fn staggered_zone_partial_null_never_false_prunes_is_not_null() -> VortexResult<
     // `WHERE a IS NOT NULL AND b >= 0` touches BOTH columns `a` and `b` so `VortexZonePruner::prune_windows`
     // builds elementary spans `[0..50)` and `[50..100)` across staggered `ZonedLayout`s!
     let pred = scandal::plan::and(
-        scandal::plan::not(scandal::plan::is_null(scandal::plan::col(
-            "a",
-        ))),
-        scandal::plan::gt_eq(
-            scandal::plan::col("b"),
-            scandal::plan::lit(0_i64),
-        ),
+        scandal::plan::not(scandal::plan::is_null(scandal::plan::col("a"))),
+        scandal::plan::gt_eq(scandal::plan::col("b"), scandal::plan::lit(0_i64)),
     )
     .bind(&schema_dt)?;
     let bp = Arc::new(Blueprint::compile(

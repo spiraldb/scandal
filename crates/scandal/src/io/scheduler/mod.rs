@@ -241,17 +241,16 @@ impl IoScheduler {
         };
         shard.latency_rtt_ns.store(next_rtt, Ordering::Relaxed);
         if complete_ns > first_byte_ns && bytes_transferred > 0 {
-            let next_bw = if prev.bandwidth_bytes_per_sec == 0
-                || prev.bandwidth_bytes_per_sec == u64::MAX
-            {
-                sample.bandwidth_bytes_per_sec
-            } else {
-                (prev
-                    .bandwidth_bytes_per_sec
-                    .saturating_mul(3)
-                    .saturating_add(sample.bandwidth_bytes_per_sec))
-                    / 4
-            };
+            let next_bw =
+                if prev.bandwidth_bytes_per_sec == 0 || prev.bandwidth_bytes_per_sec == u64::MAX {
+                    sample.bandwidth_bytes_per_sec
+                } else {
+                    (prev
+                        .bandwidth_bytes_per_sec
+                        .saturating_mul(3)
+                        .saturating_add(sample.bandwidth_bytes_per_sec))
+                        / 4
+                };
             shard.latency_bw_bps.store(next_bw, Ordering::Relaxed);
         }
     }
@@ -403,7 +402,9 @@ impl IoScheduler {
                     .0
                     .load(Ordering::Relaxed)
                     .saturating_add(self.held_host_bytes.0.load(Ordering::Relaxed));
-                let ceiling = budget.capacity_bytes().saturating_sub(budget.capacity_bytes() / 4);
+                let ceiling = budget
+                    .capacity_bytes()
+                    .saturating_sub(budget.capacity_bytes() / 4);
                 let non_reclaimable = budget.total_bytes().saturating_sub(reclaimable);
                 let effective = ceiling.saturating_sub(non_reclaimable);
                 bdp_headroom.min(effective)

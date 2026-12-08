@@ -276,8 +276,14 @@ impl Merge<RowKey> {
             null_eq: leading.order.null_eq,
             nan_eq: leading.order.nan_eq,
         };
-        let mut merge =
-            Self::open_runs(runs, leading.field, proj_cols, zone_order, policy, scheduler);
+        let mut merge = Self::open_runs(
+            runs,
+            leading.field,
+            proj_cols,
+            zone_order,
+            policy,
+            scheduler,
+        );
         merge.composite_spec = Some(key_spec);
         merge
     }
@@ -606,7 +612,10 @@ impl<K: MergeKey> Merge<K> {
                             .unwrap_or(0);
                         let chunks = &col_slots[slot_idx];
                         let arr = if chunks.is_empty() {
-                            vortex_bail!("Composite Merge decoded empty key column {:?}", skc.field);
+                            vortex_bail!(
+                                "Composite Merge decoded empty key column {:?}",
+                                skc.field
+                            );
                         } else if chunks.len() == 1 {
                             chunks[0].clone()
                         } else {
@@ -707,11 +716,8 @@ impl<K: MergeKey> Merge<K> {
                         .map(|&idx| r.start.saturating_add(idx))
                         .collect(),
                     _ => {
-                        let surv_ords: Vec<u64> = win_rows
-                            .to_runs_vec()
-                            .into_iter()
-                            .flatten()
-                            .collect();
+                        let surv_ords: Vec<u64> =
+                            win_rows.to_runs_vec().into_iter().flatten().collect();
                         local_indices
                             .iter()
                             .filter_map(|&idx| {

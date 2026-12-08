@@ -61,9 +61,7 @@ fn extract_bounded_max_scalar(s: &Scalar) -> Option<Scalar> {
     if unknown {
         return None;
     }
-    let bound = st
-        .field(BOUNDED_MAX_BOUND)
-        .or_else(|| st.field_by_idx(0))?;
+    let bound = st.field(BOUNDED_MAX_BOUND).or_else(|| st.field_by_idx(0))?;
     (!bound.is_null() && !bound.dtype().is_struct()).then_some(bound)
 }
 
@@ -278,13 +276,14 @@ pub(super) fn build_prebuilt_from_struct(
         ));
     }
 
-    let is_all_false_bool = |col: Option<&ArrayRef>, ctx: &mut ExecutionCtx| -> VortexResult<bool> {
-        let Some(arr) = col else {
-            return Ok(true);
+    let is_all_false_bool =
+        |col: Option<&ArrayRef>, ctx: &mut ExecutionCtx| -> VortexResult<bool> {
+            let Some(arr) = col else {
+                return Ok(true);
+            };
+            let b = arr.clone().execute::<BoolArray>(ctx)?;
+            Ok(b.all_valid(ctx)? && b.into_bit_buffer().true_count() == 0)
         };
-        let b = arr.clone().execute::<BoolArray>(ctx)?;
-        Ok(b.all_valid(ctx)? && b.into_bit_buffer().true_count() == 0)
-    };
 
     let min_arr = if !col_dtype.is_float()
         && is_all_false_bool(st.unmasked_field_by_name_opt(MIN_IS_TRUNCATED), ctx)?

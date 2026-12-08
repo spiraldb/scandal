@@ -43,16 +43,9 @@ impl PartialEq for RowSet {
             (Self::Runs(a), Self::Runs(b)) => a == b,
             (Self::Indices(a), Self::Indices(b)) => a == b,
             (Self::Roaring(a), Self::Roaring(b)) => Arc::ptr_eq(a, b) || a == b,
-            (
-                Self::Bitmap {
-                    base: b1,
-                    mask: m1,
-                },
-                Self::Bitmap {
-                    base: b2,
-                    mask: m2,
-                },
-            ) => Self::bitmap_eq(*b1, m1, *b2, m2),
+            (Self::Bitmap { base: b1, mask: m1 }, Self::Bitmap { base: b2, mask: m2 }) => {
+                Self::bitmap_eq(*b1, m1, *b2, m2)
+            }
             _ => self.to_runs_vec() == other.to_runs_vec(),
         }
     }
@@ -1579,7 +1572,10 @@ mod tests {
         bits_diff[199] = true;
         let rs_diff = RowSet::from_mask(1_000, Mask::from_iter(bits_diff));
         assert_ne!(rs_a, rs_diff);
-        let rs_wrong_base = RowSet::from_mask(1_101, Mask::from_iter([true, false, false, false, false, true, false, true]));
+        let rs_wrong_base = RowSet::from_mask(
+            1_101,
+            Mask::from_iter([true, false, false, false, false, true, false, true]),
+        );
         assert_ne!(rs_a, rs_wrong_base);
 
         // 5. Roaring `ptr_eq` and value equality.

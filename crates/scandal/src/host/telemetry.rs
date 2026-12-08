@@ -75,9 +75,7 @@ impl SharedScanTelemetry {
             self.fused_single_rtt_morsels
                 .fetch_add(d_fused, Ordering::Relaxed);
         }
-        let d_late = cur
-            .late_mat_morsels
-            .saturating_sub(prev.late_mat_morsels);
+        let d_late = cur.late_mat_morsels.saturating_sub(prev.late_mat_morsels);
         if d_late > 0 {
             self.late_mat_morsels.fetch_add(d_late, Ordering::Relaxed);
         }

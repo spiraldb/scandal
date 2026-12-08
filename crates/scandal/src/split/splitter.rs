@@ -559,12 +559,9 @@ impl Splitter {
                             PreloadedDeletes::Included(keep) => {
                                 let excluded =
                                     RowSet::from_range(0..data.row_count()).difference(keep);
-                                if let Some(ready) = Self::apply_delete_mask(
-                                    seg,
-                                    Arc::clone(data),
-                                    &excluded,
-                                    stats,
-                                ) {
+                                if let Some(ready) =
+                                    Self::apply_delete_mask(seg, Arc::clone(data), &excluded, stats)
+                                {
                                     next.push(FrontierSlot::Unresolved(ready));
                                 }
                             }

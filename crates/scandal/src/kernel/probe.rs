@@ -395,6 +395,12 @@ pub trait ProbeKey: Clone + fmt::Debug + KeyEncode {
 
     /// Converts a zone-map boundary `Scalar` into `Self` (`None` if null or incompatible).
     fn from_scalar(s: &Scalar) -> Option<Self>;
+
+    /// Borrows raw `vortex-row` composite key bytes without allocation when `Self` is `RowKey`.
+    #[inline]
+    fn as_row_key_bytes(&self) -> Option<&[u8]> {
+        None
+    }
 }
 
 macro_rules! impl_int_probe_key {

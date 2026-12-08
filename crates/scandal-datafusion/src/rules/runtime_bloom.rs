@@ -13,7 +13,7 @@ use std::any::Any;
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll};
 
 use arrow_array::{
@@ -26,7 +26,7 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use bytes::Bytes;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::common::{DataFusionError, JoinType, Result as DFResult};
+use datafusion::common::{DataFusionError, JoinType, NullEquality, Result as DFResult};
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::Column;
@@ -55,9 +55,9 @@ use scandal::plan::{
     EvidenceSource, FieldId, FieldMaskOps, FloatOrder, IndexEvidence, IoCx, Plan, PlanSequence,
     RowSet, ScalarCompareMode, ZoneBounds, ZoneMask, dynamic_expression, get_item, lit, root,
 };
-use vortex::functions::expr::in_list_of_with_mode;
 use scandal_parquet::{ParquetMetadataLoader, ParquetRangeSlicer, ParquetSchemaMap};
 use vortex::functions::dynamic_expression::{DynamicExpressionSource, input_field_name};
+use vortex::functions::expr::in_list_of_with_mode;
 use vortex::functions::list_contains::{InList, ListContains, PreparedSet};
 use vortex::mask::Mask;
 use vortex_array::ArrayRef;
@@ -135,7 +135,11 @@ impl RuntimeBloomAttachment {
         self
     }
 
-    fn merged(&self, extra_cols: &[FieldId], extra_collector: Option<Arc<RuntimeDiscreteKeyCollector>>) -> Self {
+    fn merged(
+        &self,
+        extra_cols: &[FieldId],
+        extra_collector: Option<Arc<RuntimeDiscreteKeyCollector>>,
+    ) -> Self {
         let mut cols = self.monitored_cols.clone();
         for &c in extra_cols {
             if !cols.contains(&c) {
@@ -345,10 +349,16 @@ fn try_rewrite_hash_join_bloom(
     if max_keys == 0 {
         return Ok(None);
     }
-    // Probe rows may only be pruned when non-matching probe rows are discarded by the join.
+    // `IS NOT DISTINCT FROM` matches NULL keys; skipping NULLs in the build collector would
+    // falsely prune NULL probe zones/rows.
+    if hj.null_equality() == NullEquality::NullEqualsNull {
+        return Ok(None);
+    }
+    // Probe (`right`) rows may only be pruned when unmatched `right` rows are discarded by the
+    // join (`Right` / `Full` outer joins must preserve unmatched `right` rows with NULL left cols).
     if !matches!(
         hj.join_type(),
-        JoinType::Inner | JoinType::LeftSemi | JoinType::Right | JoinType::RightSemi
+        JoinType::Inner | JoinType::Left | JoinType::LeftSemi | JoinType::RightSemi
     ) {
         return Ok(None);
     }
@@ -639,9 +649,7 @@ impl DiscreteKey {
                 }
                 Scalar::from(f)
             }
-            (Self::Utf8(s), DType::Utf8(_)) => {
-                Scalar::utf8(s.as_ref(), non_null.nullability())
-            }
+            (Self::Utf8(s), DType::Utf8(_)) => Scalar::utf8(s.as_ref(), non_null.nullability()),
             (Self::Bytes(b), DType::Binary(_)) => {
                 if let DataType::FixedSizeBinary(w) = probe_field.data_type()
                     && usize::try_from(*w).ok() != Some(b.len())
@@ -661,7 +669,10 @@ impl DiscreteKey {
                         Scalar::fixed_size_binary(ByteBuffer::copy_from(b.as_ref()), *n)
                     }
                     DType::FixedSizeList(elem_dt, sz, n)
-                        if matches!(elem_dt.as_ref(), DType::Primitive(vortex_array::dtype::PType::U8, _)) =>
+                        if matches!(
+                            elem_dt.as_ref(),
+                            DType::Primitive(vortex_array::dtype::PType::U8, _)
+                        ) =>
                     {
                         if usize::try_from(*sz).ok() != Some(b.len()) {
                             return None;
@@ -681,10 +692,7 @@ impl DiscreteKey {
                 if usize::try_from(*sz).ok() != Some(b.len()) {
                     return None;
                 }
-                Scalar::fixed_size_binary(
-                    ByteBuffer::copy_from(b.as_ref()),
-                    non_null.nullability(),
-                )
+                Scalar::fixed_size_binary(ByteBuffer::copy_from(b.as_ref()), non_null.nullability())
             }
             _ => return None,
         };
@@ -702,6 +710,9 @@ struct CollectorAccumulator {
     aborted: bool,
     published_keys: Option<Arc<[DiscreteKey]>>,
     saw_empty_build: bool,
+    expected_partitions: usize,
+    started_partitions: usize,
+    finished_partitions: usize,
 }
 
 #[derive(Debug)]
@@ -709,9 +720,6 @@ struct RuntimeDiscreteKeyCollector {
     probe_col: FieldId,
     probe_field: Arc<Field>,
     max_keys: usize,
-    expected_partitions: usize,
-    finished_partitions: AtomicUsize,
-    started_partitions: AtomicUsize,
     generation: AtomicU64,
     acc: Mutex<CollectorAccumulator>,
 }
@@ -727,42 +735,48 @@ impl RuntimeDiscreteKeyCollector {
             probe_col,
             probe_field,
             max_keys,
-            expected_partitions: expected_partitions.max(1),
-            finished_partitions: AtomicUsize::new(0),
-            started_partitions: AtomicUsize::new(0),
             generation: AtomicU64::new(0),
             acc: Mutex::new(CollectorAccumulator {
                 seen: FxHashSet::default(),
                 aborted: false,
                 published_keys: None,
                 saw_empty_build: false,
+                expected_partitions: expected_partitions.max(1),
+                started_partitions: 0,
+                finished_partitions: 0,
             }),
         }
     }
 
-    fn reset_for_new_execution(&self) {
-        self.finished_partitions.store(0, Ordering::Release);
-        self.started_partitions.store(0, Ordering::Release);
-        self.generation.store(0, Ordering::Release);
+    fn set_expected_partitions(&self, expected_partitions: usize) {
         let mut guard = self.acc.lock();
+        guard.expected_partitions = expected_partitions.max(1);
+    }
+
+    fn reset_for_new_execution(&self) {
+        let mut guard = self.acc.lock();
+        guard.finished_partitions = 0;
+        guard.started_partitions = 0;
         guard.seen.clear();
         guard.aborted = false;
         guard.published_keys = None;
         guard.saw_empty_build = false;
+        self.generation.store(0, Ordering::Release);
     }
 
     fn on_partition_start(&self) {
-        let prev = self.started_partitions.fetch_add(1, Ordering::AcqRel);
-        if prev == self.expected_partitions {
-            // Re-execution of the plan: reset state cleanly before accumulating new build batches.
-            self.finished_partitions.store(0, Ordering::Release);
-            self.started_partitions.store(1, Ordering::Release);
-            self.generation.store(0, Ordering::Release);
-            let mut guard = self.acc.lock();
+        let mut guard = self.acc.lock();
+        if guard.started_partitions >= guard.expected_partitions {
+            // Re-execution of the plan: reset state cleanly under lock before accumulating batches.
+            guard.finished_partitions = 0;
+            guard.started_partitions = 1;
             guard.seen.clear();
             guard.aborted = false;
             guard.published_keys = None;
             guard.saw_empty_build = false;
+            self.generation.store(0, Ordering::Release);
+        } else {
+            guard.started_partitions += 1;
         }
     }
 
@@ -778,18 +792,16 @@ impl RuntimeDiscreteKeyCollector {
     }
 
     fn finish_partition(&self) {
-        let done = self.finished_partitions.fetch_add(1, Ordering::AcqRel) + 1;
-        if done == self.expected_partitions {
-            let mut guard = self.acc.lock();
-            if !guard.aborted {
-                if guard.seen.is_empty() {
-                    guard.saw_empty_build = true;
-                } else {
-                    let keys: Vec<DiscreteKey> = guard.seen.drain().collect();
-                    guard.published_keys = Some(Arc::from(keys));
-                }
-                self.generation.fetch_add(1, Ordering::Release);
+        let mut guard = self.acc.lock();
+        guard.finished_partitions += 1;
+        if guard.finished_partitions == guard.expected_partitions && !guard.aborted {
+            if guard.seen.is_empty() {
+                guard.saw_empty_build = true;
+            } else {
+                let keys: Vec<DiscreteKey> = guard.seen.drain().collect();
+                guard.published_keys = Some(Arc::from(keys));
             }
+            self.generation.fetch_add(1, Ordering::Release);
         }
     }
 
@@ -844,7 +856,9 @@ impl DynamicExpressionSource for RuntimeDiscreteKeySource {
         let Some(keys) = keys_opt else {
             return lit(true).bind(scope);
         };
-        let Some(actual_col_dt) = scope.as_struct_fields_opt().and_then(|sf| sf.field_by_index(0))
+        let Some(actual_col_dt) = scope
+            .as_struct_fields_opt()
+            .and_then(|sf| sf.field_by_index(0))
         else {
             return lit(true).bind(scope);
         };
@@ -1212,22 +1226,14 @@ impl ExecutionPlan for ScandalBloomBuildTapExec {
             ));
         }
         let child = children.remove(0);
-        let expected = child
-            .properties()
-            .partitioning
-            .partition_count()
-            .max(1);
-        let collector = if expected == self.collector.expected_partitions {
-            Arc::clone(&self.collector)
-        } else {
-            Arc::new(RuntimeDiscreteKeyCollector::new(
-                self.collector.probe_col,
-                Arc::clone(&self.collector.probe_field),
-                self.collector.max_keys,
-                expected,
-            ))
-        };
-        Ok(Arc::new(Self::new(child, self.key_col_idx, collector)))
+        let expected = child.properties().partitioning.partition_count().max(1);
+        // Preserve the shared collector Arc so probe-side ScandalExec stays linked after rewrites.
+        self.collector.set_expected_partitions(expected);
+        Ok(Arc::new(Self::new(
+            child,
+            self.key_col_idx,
+            Arc::clone(&self.collector),
+        )))
     }
 
     fn with_new_children(
@@ -1421,19 +1427,37 @@ pub(crate) fn wrap_parquet_plan_with_sbbf_index(
     cached_item: Option<&CachedFileMetadata>,
     attachment: &Arc<RuntimeBloomAttachment>,
 ) -> Arc<Plan> {
+    let plan_total_rows = plan.row_count();
+    // Guard against misaligned RowGroup indices when static pruning dropped leading RowGroups
+    // before wrapping (same invariant as `wrap_vortex_plan_with_bloom_index`).
+    if let Some(CachedFileMetadata::Parquet { metadata, .. }) = cached_item {
+        let file_total_rows: u64 = (0..metadata.num_row_groups())
+            .map(|rg| u64::try_from(metadata.row_group(rg).num_rows()).unwrap_or(0))
+            .sum();
+        if plan_total_rows != file_total_rows {
+            return plan;
+        }
+    }
     let meta_cache = Arc::new(LazyParquetMetaCache::from_cached(
         object_id,
         crate::provider::default_scandal_session(),
         cached_item,
     ));
     let mut base_row = 0_u64;
-    wrap_parquet_node(plan, &meta_cache, &attachment.counters, &mut base_row)
+    wrap_parquet_node(
+        plan,
+        &meta_cache,
+        &attachment.counters,
+        plan_total_rows,
+        &mut base_row,
+    )
 }
 
 fn wrap_parquet_node(
     plan: Arc<Plan>,
     meta_cache: &Arc<LazyParquetMetaCache>,
     counters: &Arc<AtomicBloomCounters>,
+    plan_total_rows: u64,
     base_row: &mut u64,
 ) -> Arc<Plan> {
     match plan.as_ref() {
@@ -1448,6 +1472,7 @@ fn wrap_parquet_node(
                     Arc::clone(child),
                     meta_cache,
                     counters,
+                    plan_total_rows,
                     base_row,
                 ));
             }
@@ -1459,8 +1484,13 @@ fn wrap_parquet_node(
         }
         Plan::Deleted { data, deletes } => {
             let mut sub_base = *base_row;
-            let wrapped_data =
-                wrap_parquet_node(Arc::clone(data), meta_cache, counters, &mut sub_base);
+            let wrapped_data = wrap_parquet_node(
+                Arc::clone(data),
+                meta_cache,
+                counters,
+                plan_total_rows,
+                &mut sub_base,
+            );
             *base_row = sub_base;
             Arc::new(Plan::Deleted {
                 data: wrapped_data,
@@ -1478,6 +1508,7 @@ fn wrap_parquet_node(
                     meta_cache: Arc::clone(meta_cache),
                     file_row_start,
                     win_rows,
+                    plan_total_rows,
                     counters: Arc::clone(counters),
                 }),
             })
@@ -1495,11 +1526,18 @@ struct ParquetSbbfEvidenceSource {
     meta_cache: Arc<LazyParquetMetaCache>,
     file_row_start: u64,
     win_rows: u64,
+    plan_total_rows: u64,
     counters: Arc<AtomicBloomCounters>,
 }
 
 impl ParquetSbbfEvidenceSource {
     fn resolve_row_group_idx(&self, metadata: &ParquetMetaData) -> Option<usize> {
+        let file_total_rows: u64 = (0..metadata.num_row_groups())
+            .map(|rg| u64::try_from(metadata.row_group(rg).num_rows()).unwrap_or(0))
+            .sum();
+        if self.plan_total_rows != file_total_rows {
+            return None;
+        }
         let mut cursor = 0_u64;
         for rg_idx in 0..metadata.num_row_groups() {
             let rg_rows = u64::try_from(metadata.row_group(rg_idx).num_rows()).unwrap_or(0);
@@ -1721,11 +1759,8 @@ impl VortexZoneBloomIndex {
                     None
                 } else {
                     Some(
-                        arrow_select::concat::concat_batches(
-                            &Arc::new(schema.clone()),
-                            batches,
-                        )
-                        .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?,
+                        arrow_select::concat::concat_batches(&Arc::new(schema.clone()), batches)
+                            .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?,
                     )
                 };
 
@@ -2083,7 +2118,8 @@ fn wrap_vortex_node(
         }
         Plan::Deleted { data, deletes } => {
             let mut sub_base = *base_row;
-            let wrapped = wrap_vortex_node(Arc::clone(data), file_idx, index, counters, &mut sub_base);
+            let wrapped =
+                wrap_vortex_node(Arc::clone(data), file_idx, index, counters, &mut sub_base);
             *base_row = sub_base;
             Arc::new(Plan::Deleted {
                 data: wrapped,

@@ -206,7 +206,12 @@ fn shared_dict_values_cached_across_morsels_and_invalidated_on_dynamic_update() 
             byte_len: 0,
             decodes: Arc::clone(&codes_decodes),
         })));
-        let dict = Arc::new(Plan::dict(codes, Arc::clone(&shared_values), true, ShareId(42)));
+        let dict = Arc::new(Plan::dict(
+            codes,
+            Arc::clone(&shared_values),
+            true,
+            ShareId(42),
+        ));
         let pay = Arc::new(Plan::Leaf(Arc::new(CountingLeaf {
             arr: PrimitiveArray::from_iter([m * 10, m * 10 + 1, m * 10 + 2, m * 10 + 3])
                 .into_array(),
@@ -670,10 +675,7 @@ fn idle_worker_blocks_on_frontier_waiter_until_lazy_scout_expands_or_cancels() -
             None,
         )),
     );
-    assert!(matches!(
-        w0.step()?,
-        Progress::Yield | Progress::Batch(_)
-    ));
+    assert!(matches!(w0.step()?, Progress::Yield | Progress::Batch(_)));
     assert!(
         frontier_waiter.has_advanced(),
         "expanding a lazy node must wake parked frontier waiters"
@@ -2116,7 +2118,8 @@ fn dict_projection_pushdown_skips_values_canonicalization_and_caches_eval_across
         ),
         Nullability::NonNullable,
     );
-    let nullable_codes = PrimitiveArray::from_option_iter([Some(1_u16), None, Some(2)]).into_array();
+    let nullable_codes =
+        PrimitiveArray::from_option_iter([Some(1_u16), None, Some(2)]).into_array();
     let nullable_plan = Arc::new(Plan::Struct {
         row_count: 3,
         fields: Arc::new(VecFieldTable {
@@ -2165,7 +2168,10 @@ fn dict_projection_pushdown_skips_values_canonicalization_and_caches_eval_across
     }
     assert_eq!(null_batches.len(), 1);
     let out_st = null_batches[0].clone().execute::<StructArray>(&mut ctx)?;
-    let len_mask = out_st.unmasked_field(0).validity()?.execute_mask(3, &mut ctx)?;
+    let len_mask = out_st
+        .unmasked_field(0)
+        .validity()?
+        .execute_mask(3, &mut ctx)?;
     assert_eq!(
         len_mask,
         vortex_mask::Mask::from_iter([true, false, true]),
@@ -2311,8 +2317,12 @@ fn dynamic_expression_arbitrary_shape_refreshes_zone_proofs_and_lazy_scan_query(
     )?;
 
     let bp = Arc::new(
-        Blueprint::compile(&st_dt, Some(dyn_pred), ColMask::from_indices(vec![FieldId(0)]))?
-            .with_skip_unselective_dynamic(false),
+        Blueprint::compile(
+            &st_dt,
+            Some(dyn_pred),
+            ColMask::from_indices(vec![FieldId(0)]),
+        )?
+        .with_skip_unselective_dynamic(false),
     );
 
     let recorded_filters: Arc<Mutex<Vec<Vec<BoundExpression>>>> = Arc::new(Mutex::new(Vec::new()));
@@ -2427,7 +2437,10 @@ fn dynamic_expression_arbitrary_shape_refreshes_zone_proofs_and_lazy_scan_query(
     loop {
         match worker.step()? {
             Progress::Batch(b) => {
-                panic!("Files 2 & 3 must be 100% pruned by lit(false), got {}", b.len())
+                panic!(
+                    "Files 2 & 3 must be 100% pruned by lit(false), got {}",
+                    b.len()
+                )
             }
             Progress::Yield | Progress::Blocked(_) => {}
             Progress::Done => break,
@@ -2447,7 +2460,13 @@ fn dynamic_expression_arbitrary_shape_refreshes_zone_proofs_and_lazy_scan_query(
     assert_eq!(recorded[1], vec![lit(true).bind(&st_dt)?]);
     assert_eq!(
         recorded[2],
-        vec![and(gt_eq(col("ts"), lit(200_i64)), lt_eq(col("ts"), lit(299_i64))).bind(&st_dt)?]
+        vec![
+            and(
+                gt_eq(col("ts"), lit(200_i64)),
+                lt_eq(col("ts"), lit(299_i64))
+            )
+            .bind(&st_dt)?
+        ]
     );
     assert_eq!(recorded[3], vec![lit(false).bind(&st_dt)?]);
     Ok(())
@@ -2669,8 +2688,12 @@ fn advisory_dynamic_bailout_periodic_reprobe_and_dyn_gen_recovery() -> VortexRes
         ColMask::from_indices(vec![FieldId(1)]),
     )?);
     assert!(!bp_exact.skip_unselective_dynamic());
-    let scan_exact =
-        Scan::open_with_scheduler(plan_exact, bp_exact, Arc::clone(&sched), OrderMode::RowOrdered);
+    let scan_exact = Scan::open_with_scheduler(
+        plan_exact,
+        bp_exact,
+        Arc::clone(&sched),
+        OrderMode::RowOrdered,
+    );
     assert_eq!(drain_scan_i64(&scan_exact, &sched)?.len(), 80);
     assert_eq!(k_decodes_exact.load(Ordering::Relaxed), 20);
 
@@ -2840,8 +2863,12 @@ fn advisory_dynamic_bailout_periodic_reprobe_and_dyn_gen_recovery() -> VortexRes
         Some(lazy_pred),
         ColMask::from_indices(vec![FieldId(1)]),
     )?);
-    let lazy_scan =
-        Scan::open_with_scheduler(dict_concat, lazy_bp, Arc::clone(&sched), OrderMode::Unordered);
+    let lazy_scan = Scan::open_with_scheduler(
+        dict_concat,
+        lazy_bp,
+        Arc::clone(&sched),
+        OrderMode::Unordered,
+    );
     let mut w0 = lazy_scan.worker();
     // w0 evaluates Morsel 0 at dyn_gen == 0 (`None -> AllTrue` cached in `dict_filter_cache` under gen=0):
     loop {
@@ -2878,7 +2905,14 @@ struct TrackingLeaf {
 }
 
 impl TrackingLeaf {
-    fn new(arr: ArrayRef) -> (Arc<Plan>, Arc<AtomicUsize>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    fn new(
+        arr: ArrayRef,
+    ) -> (
+        Arc<Plan>,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+    ) {
         let reads = Arc::new(AtomicUsize::new(0));
         let decodes = Arc::new(AtomicUsize::new(0));
         let rows_decoded = Arc::new(AtomicUsize::new(0));
@@ -3054,9 +3088,8 @@ fn unnest_plan_list_prunes_element_zones_late_materializes_subfields_and_emits_r
     // - Zone 1 (`[2..4)`): `[4, 6]` -> overlaps `>= 5` (row 2 fails, row 3 passes!)
     // - Zone 2 (`[4..6)`): `[7, 8]` -> overlaps `>= 5` (rows 4 and 5 pass!)
     // - Zone 3 (`[6..8)`): `[0, 1]` -> max 1 < 5 (pruned!)
-    let (disc_leaf, _, disc_decodes, disc_rows) = TrackingLeaf::new(
-        PrimitiveArray::from_iter([1_i32, 2, 4, 6, 7, 8, 0, 1]).into_array(),
-    );
+    let (disc_leaf, _, disc_decodes, disc_rows) =
+        TrackingLeaf::new(PrimitiveArray::from_iter([1_i32, 2, 4, 6, 7, 8, 0, 1]).into_array());
     let zones = vec![
         Some(ZoneStats {
             min: Some(Scalar::from(1_i32)),
@@ -3099,9 +3132,8 @@ fn unnest_plan_list_prunes_element_zones_late_materializes_subfields_and_emits_r
     let (price_leaf, _, price_decodes, price_rows) = TrackingLeaf::new(
         PrimitiveArray::from_iter([10_i64, 20, 25, 30, 40, 50, 60, 70]).into_array(),
     );
-    let (unused_leaf, unused_reads, unused_decodes, _) = TrackingLeaf::new(
-        PrimitiveArray::from_iter([9_i64; 8]).into_array(),
-    );
+    let (unused_leaf, unused_reads, unused_decodes, _) =
+        TrackingLeaf::new(PrimitiveArray::from_iter([9_i64; 8]).into_array());
 
     let elem_plan = Arc::new(Plan::Struct {
         row_count: 8,
@@ -3179,8 +3211,14 @@ fn unnest_plan_list_prunes_element_zones_late_materializes_subfields_and_emits_r
 
     let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
     let ok_vals = ok_col.clone().execute::<PrimitiveArray>(&mut ctx)?;
-    let disc_vals = st.unmasked_field(1).clone().execute::<PrimitiveArray>(&mut ctx)?;
-    let price_vals = st.unmasked_field(2).clone().execute::<PrimitiveArray>(&mut ctx)?;
+    let disc_vals = st
+        .unmasked_field(1)
+        .clone()
+        .execute::<PrimitiveArray>(&mut ctx)?;
+    let price_vals = st
+        .unmasked_field(2)
+        .clone()
+        .execute::<PrimitiveArray>(&mut ctx)?;
     assert_eq!(ok_vals.as_slice::<i64>(), &[200, 300, 300]);
     assert_eq!(disc_vals.as_slice::<i32>(), &[6, 7, 8]);
     assert_eq!(price_vals.as_slice::<i64>(), &[30, 40, 50]);
@@ -3278,9 +3316,19 @@ fn unnest_null_handling_modes_with_nonnullable_struct_subfields() -> VortexResul
             let a_col = st.unmasked_field(1).clone();
             let b_col = st.unmasked_field(2).clone();
             for r in 0..st.len() {
-                let id_v = id_col.execute_scalar(r, &mut ctx)?.as_primitive().typed_value::<i64>().unwrap();
-                let a_v = a_col.execute_scalar(r, &mut ctx)?.as_primitive().typed_value::<i32>();
-                let b_v = b_col.execute_scalar(r, &mut ctx)?.as_primitive().typed_value::<i64>();
+                let id_v = id_col
+                    .execute_scalar(r, &mut ctx)?
+                    .as_primitive()
+                    .typed_value::<i64>()
+                    .unwrap();
+                let a_v = a_col
+                    .execute_scalar(r, &mut ctx)?
+                    .as_primitive()
+                    .typed_value::<i32>();
+                let b_v = b_col
+                    .execute_scalar(r, &mut ctx)?
+                    .as_primitive()
+                    .typed_value::<i64>();
                 rows.push((id_v, a_v, b_v));
             }
         }
@@ -3383,10 +3431,13 @@ fn unnest_zero_column_count_star_reads_only_offsets_and_validity() -> VortexResu
     });
 
     let list_path = FieldPath::from_name("vals");
-    let vrow_dt = UnnestSpec::virtual_row_dtype(&root_dt, &list_path, UnnestNullHandling::PreserveNulls)?;
-    let empty_proj =
-        pack(Vec::<(&str, crate::plan::Expression)>::new(), Nullability::NonNullable)
-            .bind(&vrow_dt)?;
+    let vrow_dt =
+        UnnestSpec::virtual_row_dtype(&root_dt, &list_path, UnnestNullHandling::PreserveNulls)?;
+    let empty_proj = pack(
+        Vec::<(&str, crate::plan::Expression)>::new(),
+        Nullability::NonNullable,
+    )
+    .bind(&vrow_dt)?;
     let spec = UnnestSpec::new(list_path, empty_proj)
         .with_null_handling(UnnestNullHandling::PreserveNulls);
     let bp = Arc::new(Blueprint::compile_emit(None, Emit::unnest(spec)));
@@ -3490,15 +3541,24 @@ fn unnest_nested_list_path_and_nullable_ancestor_struct() -> VortexResult<()> {
         None,
         Emit::unnest(UnnestSpec::new(list_path.clone(), proj_drop)),
     ));
-    let (drop_batches, _) = collect_all_batches(&Scan::open(make_plan(), bp_drop, OrderMode::RowOrdered))?;
+    let (drop_batches, _) =
+        collect_all_batches(&Scan::open(make_plan(), bp_drop, OrderMode::RowOrdered))?;
     let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
     let drop_st = drop_batches[0].clone().execute::<StructArray>(&mut ctx)?;
     assert_eq!(
-        drop_st.unmasked_field(0).clone().execute::<PrimitiveArray>(&mut ctx)?.as_slice::<i64>(),
+        drop_st
+            .unmasked_field(0)
+            .clone()
+            .execute::<PrimitiveArray>(&mut ctx)?
+            .as_slice::<i64>(),
         &[0, 0, 2]
     );
     assert_eq!(
-        drop_st.unmasked_field(2).clone().execute::<PrimitiveArray>(&mut ctx)?.as_slice::<i32>(),
+        drop_st
+            .unmasked_field(2)
+            .clone()
+            .execute::<PrimitiveArray>(&mut ctx)?
+            .as_slice::<i32>(),
         &[100, 200, 400]
     );
 
@@ -3521,14 +3581,28 @@ fn unnest_nested_list_path_and_nullable_ancestor_struct() -> VortexResult<()> {
                 .with_null_handling(UnnestNullHandling::PreserveNulls),
         ),
     ));
-    let (pres_batches, _) = collect_all_batches(&Scan::open(make_plan(), bp_pres, OrderMode::RowOrdered))?;
+    let (pres_batches, _) =
+        collect_all_batches(&Scan::open(make_plan(), bp_pres, OrderMode::RowOrdered))?;
     let pres_st = pres_batches[0].clone().execute::<StructArray>(&mut ctx)?;
     assert_eq!(pres_st.len(), 4);
     let mut rows = Vec::new();
     for r in 0..4 {
-        let kv = pres_st.unmasked_field(0).execute_scalar(r, &mut ctx)?.as_primitive().typed_value::<i64>().unwrap();
-        let mv = pres_st.unmasked_field(1).execute_scalar(r, &mut ctx)?.as_primitive().typed_value::<i32>();
-        let iv = pres_st.unmasked_field(2).execute_scalar(r, &mut ctx)?.as_primitive().typed_value::<i32>();
+        let kv = pres_st
+            .unmasked_field(0)
+            .execute_scalar(r, &mut ctx)?
+            .as_primitive()
+            .typed_value::<i64>()
+            .unwrap();
+        let mv = pres_st
+            .unmasked_field(1)
+            .execute_scalar(r, &mut ctx)?
+            .as_primitive()
+            .typed_value::<i32>();
+        let iv = pres_st
+            .unmasked_field(2)
+            .execute_scalar(r, &mut ctx)?
+            .as_primitive()
+            .typed_value::<i32>();
         rows.push((kv, mv, iv));
     }
     assert_eq!(
@@ -3575,11 +3649,16 @@ fn unnest_leaf_fallback_supports_overlapping_out_of_order_listview_and_fixed_siz
     let (lv_plan, _, _, _) = TrackingLeaf::new(lv_batch);
 
     let elem_dt = DType::Primitive(PType::I32, Nullability::NonNullable);
-    let elem_filter = or(is_null(root()), gt_eq(root(), lit(20_i32))).bind(&elem_dt.as_nullable())?;
+    let elem_filter =
+        or(is_null(root()), gt_eq(root(), lit(20_i32))).bind(&elem_dt.as_nullable())?;
     let lv_path = FieldPath::from_name("lv");
     let vrow_dt =
         UnnestSpec::virtual_row_dtype(&lv_dt, &lv_path, UnnestNullHandling::PreserveNulls)?;
-    let proj = pack([("id", col("id")), ("v", col("lv"))], Nullability::NonNullable).bind(&vrow_dt)?;
+    let proj = pack(
+        [("id", col("id")), ("v", col("lv"))],
+        Nullability::NonNullable,
+    )
+    .bind(&vrow_dt)?;
     let spec = UnnestSpec::new(lv_path, proj)
         .with_null_handling(UnnestNullHandling::PreserveNulls)
         .with_element_filter(elem_filter);
@@ -3594,8 +3673,17 @@ fn unnest_leaf_fallback_supports_overlapping_out_of_order_listview_and_fixed_siz
     let exec_st = batches[0].clone().execute::<StructArray>(&mut ctx)?;
     let mut got = Vec::new();
     for r in 0..exec_st.len() {
-        let id_v = exec_st.unmasked_field(0).execute_scalar(r, &mut ctx)?.as_primitive().typed_value::<i64>().unwrap();
-        let v = exec_st.unmasked_field(1).execute_scalar(r, &mut ctx)?.as_primitive().typed_value::<i32>();
+        let id_v = exec_st
+            .unmasked_field(0)
+            .execute_scalar(r, &mut ctx)?
+            .as_primitive()
+            .typed_value::<i64>()
+            .unwrap();
+        let v = exec_st
+            .unmasked_field(1)
+            .execute_scalar(r, &mut ctx)?
+            .as_primitive()
+            .typed_value::<i32>();
         got.push((id_v, v));
     }
     assert_eq!(
@@ -3628,21 +3716,35 @@ fn unnest_leaf_fallback_supports_overlapping_out_of_order_listview_and_fixed_siz
     let (fsl_plan, _, _, _) = TrackingLeaf::new(fsl_batch);
     let fsl_path = FieldPath::from_name("fsl");
     let fsl_vrow = UnnestSpec::virtual_row_dtype(&fsl_dt, &fsl_path, UnnestNullHandling::Drop)?;
-    let fsl_proj =
-        pack([("id", col("id")), ("v", col("fsl"))], Nullability::NonNullable).bind(&fsl_vrow)?;
+    let fsl_proj = pack(
+        [("id", col("id")), ("v", col("fsl"))],
+        Nullability::NonNullable,
+    )
+    .bind(&fsl_vrow)?;
     let fsl_spec = UnnestSpec::new(fsl_path, fsl_proj)
         .with_element_filter(gt_eq(root(), lit(15_i32)).bind(&elem_dt)?);
     let fsl_bp = Arc::new(Blueprint::compile_emit(None, Emit::unnest(fsl_spec)));
-    let (fsl_batches, _) = collect_all_batches(&Scan::open(fsl_plan, fsl_bp, OrderMode::RowOrdered))?;
-    let fsl_st = fsl_batches[0].as_opt::<vortex_array::arrays::Struct>().unwrap();
+    let (fsl_batches, _) =
+        collect_all_batches(&Scan::open(fsl_plan, fsl_bp, OrderMode::RowOrdered))?;
+    let fsl_st = fsl_batches[0]
+        .as_opt::<vortex_array::arrays::Struct>()
+        .unwrap();
     assert!(fsl_st.unmasked_field(0).is::<RunEnd>());
     let fsl_exec = fsl_batches[0].clone().execute::<StructArray>(&mut ctx)?;
     assert_eq!(
-        fsl_exec.unmasked_field(0).clone().execute::<PrimitiveArray>(&mut ctx)?.as_slice::<i64>(),
+        fsl_exec
+            .unmasked_field(0)
+            .clone()
+            .execute::<PrimitiveArray>(&mut ctx)?
+            .as_slice::<i64>(),
         &[1, 2, 2]
     );
     assert_eq!(
-        fsl_exec.unmasked_field(1).clone().execute::<PrimitiveArray>(&mut ctx)?.as_slice::<i32>(),
+        fsl_exec
+            .unmasked_field(1)
+            .clone()
+            .execute::<PrimitiveArray>(&mut ctx)?
+            .as_slice::<i32>(),
         &[15, 25, 35]
     );
     Ok(())
@@ -3670,9 +3772,12 @@ fn unnest_post_filter_preserves_run_end_and_respects_row_limit_and_chunking() ->
     // Morsel 1 (rows 2..4): `[]`, `[]` (empty!)
     // Morsel 2 (rows 4..6): threshold=15 `vals=[10, 20, 30, 40, 50]`, threshold=5 `vals=[1, 6, 7, 8, 9, 10]`
     let make_morsel = |thresholds: &[i64], offsets: &[u32], elems: &[i64]| {
-        let (t_col, _, _, _) = TrackingLeaf::new(PrimitiveArray::from_iter(thresholds.iter().copied()).into_array());
-        let (o_col, _, _, _) = TrackingLeaf::new(PrimitiveArray::from_iter(offsets.iter().copied()).into_array());
-        let (e_col, _, _, _) = TrackingLeaf::new(PrimitiveArray::from_iter(elems.iter().copied()).into_array());
+        let (t_col, _, _, _) =
+            TrackingLeaf::new(PrimitiveArray::from_iter(thresholds.iter().copied()).into_array());
+        let (o_col, _, _, _) =
+            TrackingLeaf::new(PrimitiveArray::from_iter(offsets.iter().copied()).into_array());
+        let (e_col, _, _, _) =
+            TrackingLeaf::new(PrimitiveArray::from_iter(elems.iter().copied()).into_array());
         let lp = Arc::new(Plan::List {
             row_count: thresholds.len() as u64,
             dtype: list_dt.clone(),
@@ -3726,7 +3831,9 @@ fn unnest_post_filter_preserves_run_end_and_respects_row_limit_and_chunking() ->
         OrderMode::RowOrdered,
     ))?;
     assert_eq!(full_batches.len(), 1);
-    let st = full_batches[0].as_opt::<vortex_array::arrays::Struct>().unwrap();
+    let st = full_batches[0]
+        .as_opt::<vortex_array::arrays::Struct>()
+        .unwrap();
     assert!(
         st.unmasked_field(0).is::<RunEnd>(),
         "parent column must remain RunEndArray after post_filter, got {}",
@@ -3893,8 +4000,7 @@ fn unnest_regression_tests_for_nested_merge_run_end_elements_and_deleted_wrapper
         Nullability::NonNullable,
     );
 
-    let (pid_col, _, _, _) =
-        TrackingLeaf::new(PrimitiveArray::from_iter([1_i64, 2]).into_array());
+    let (pid_col, _, _, _) = TrackingLeaf::new(PrimitiveArray::from_iter([1_i64, 2]).into_array());
     let (x_col, _, x_decodes, _) =
         TrackingLeaf::new(PrimitiveArray::from_iter([10_i32, 20, 30]).into_array());
     let (y_col, _, y_decodes, y_rows) =
@@ -3981,11 +4087,19 @@ fn unnest_regression_tests_for_nested_merge_run_end_elements_and_deleted_wrapper
     assert_eq!(z_decodes.load(Ordering::Relaxed), 0);
     let out_st = batches[0].clone().execute::<StructArray>(&mut ctx)?;
     assert_eq!(
-        out_st.unmasked_field(1).clone().execute::<PrimitiveArray>(&mut ctx)?.as_slice::<i32>(),
+        out_st
+            .unmasked_field(1)
+            .clone()
+            .execute::<PrimitiveArray>(&mut ctx)?
+            .as_slice::<i32>(),
         &[20, 30]
     );
     assert_eq!(
-        out_st.unmasked_field(2).clone().execute::<PrimitiveArray>(&mut ctx)?.as_slice::<i64>(),
+        out_st
+            .unmasked_field(2)
+            .clone()
+            .execute::<PrimitiveArray>(&mut ctx)?
+            .as_slice::<i64>(),
         &[200, 300]
     );
 
@@ -4039,21 +4153,36 @@ fn unnest_regression_tests_for_nested_merge_run_end_elements_and_deleted_wrapper
     let re_path = FieldPath::from_name("vals");
     let re_vrow = UnnestSpec::virtual_row_dtype(&re_root_dt, &re_path, UnnestNullHandling::Drop)?;
     let re_post = eq(col("p"), lit(20_i64)).bind(&re_vrow)?;
-    let re_proj = pack([("p", col("p")), ("v", col("vals"))], Nullability::NonNullable).bind(&re_vrow)?;
+    let re_proj = pack(
+        [("p", col("p")), ("v", col("vals"))],
+        Nullability::NonNullable,
+    )
+    .bind(&re_vrow)?;
     let re_bp = Arc::new(Blueprint::compile_emit(
         None,
         Emit::unnest(UnnestSpec::new(re_path, re_proj).with_post_filter(re_post)),
     ));
-    let (re_batches, _) = collect_all_batches(&Scan::open(re_root_plan, re_bp, OrderMode::RowOrdered))?;
-    let re_raw_st = re_batches[0].as_opt::<vortex_array::arrays::Struct>().unwrap();
+    let (re_batches, _) =
+        collect_all_batches(&Scan::open(re_root_plan, re_bp, OrderMode::RowOrdered))?;
+    let re_raw_st = re_batches[0]
+        .as_opt::<vortex_array::arrays::Struct>()
+        .unwrap();
     assert!(re_raw_st.unmasked_field(0).is::<RunEnd>());
     let re_out_st = re_batches[0].clone().execute::<StructArray>(&mut ctx)?;
     assert_eq!(
-        re_out_st.unmasked_field(0).clone().execute::<PrimitiveArray>(&mut ctx)?.as_slice::<i64>(),
+        re_out_st
+            .unmasked_field(0)
+            .clone()
+            .execute::<PrimitiveArray>(&mut ctx)?
+            .as_slice::<i64>(),
         &[20, 20]
     );
     assert_eq!(
-        re_out_st.unmasked_field(1).clone().execute::<PrimitiveArray>(&mut ctx)?.as_slice::<i64>(),
+        re_out_st
+            .unmasked_field(1)
+            .clone()
+            .execute::<PrimitiveArray>(&mut ctx)?
+            .as_slice::<i64>(),
         &[100, 200]
     );
     Ok(())
@@ -4384,7 +4513,9 @@ fn nested_struct_dict_filter_and_negative_cost_projection_pushdown_with_nullable
     )
     .with_session(session);
     let (len_null_batches, _) = collect_all_batches(&scan_len_null)?;
-    let len_null_st = len_null_batches[0].clone().execute::<StructArray>(&mut ctx)?;
+    let len_null_st = len_null_batches[0]
+        .clone()
+        .execute::<StructArray>(&mut ctx)?;
     let len_col_out = len_null_st.unmasked_field(0).clone();
     let got_opt_lens: Vec<Option<i64>> = (0..len_col_out.len())
         .map(|i| {
@@ -4451,8 +4582,7 @@ fn nested_struct_indexed_zone_pruning_and_nullable_ancestor_soundness() -> Vorte
             ),
             Nullability::NonNullable,
         );
-        let (id_col, _, _, _) =
-            TrackingLeaf::new(PrimitiveArray::from_iter(0..8_i64).into_array());
+        let (id_col, _, _, _) = TrackingLeaf::new(PrimitiveArray::from_iter(0..8_i64).into_array());
         let (b_leaf, b_reads, b_decodes, b_rows) = TrackingLeaf::new(
             PrimitiveArray::from_iter([10_i64, 20, 50, 150, 200, 300, 5, 15]).into_array(),
         );
@@ -4465,7 +4595,8 @@ fn nested_struct_indexed_zone_pruning_and_nullable_ancestor_soundness() -> Vorte
                 zones: zones.clone(),
             }),
         });
-        let val_plan = a_validity.map(|bits| TrackingLeaf::new(BoolArray::from_iter(bits).into_array()).0);
+        let val_plan =
+            a_validity.map(|bits| TrackingLeaf::new(BoolArray::from_iter(bits).into_array()).0);
         let a_plan = Arc::new(Plan::Struct {
             row_count: 8,
             fields: Arc::new(NullableVecFieldTable {
@@ -4489,8 +4620,12 @@ fn nested_struct_indexed_zone_pruning_and_nullable_ancestor_soundness() -> Vorte
     let (dt_a, plan_a, _, b_decodes_a, b_rows_a) = build_indexed_plan(None);
     let pred_gt = gt(get_item("b", col("a")), lit(100_i64)).bind(&dt_a)?;
     let proj_id = pack([("id", col("id"))], Nullability::NonNullable).bind(&dt_a)?;
-    let bp_a = Arc::new(Blueprint::compile_emit(Some(pred_gt), Emit::Project(proj_id)));
-    let (batches_a, stats_a) = collect_all_batches(&Scan::open(plan_a, bp_a, OrderMode::RowOrdered))?;
+    let bp_a = Arc::new(Blueprint::compile_emit(
+        Some(pred_gt),
+        Emit::Project(proj_id),
+    ));
+    let (batches_a, stats_a) =
+        collect_all_batches(&Scan::open(plan_a, bp_a, OrderMode::RowOrdered))?;
     assert_eq!(stats_a.zones_pruned_static, 2);
     assert_eq!(b_decodes_a.load(Ordering::Relaxed), 1);
     assert_eq!(
@@ -4500,7 +4635,11 @@ fn nested_struct_indexed_zone_pruning_and_nullable_ancestor_soundness() -> Vorte
     );
     let out_a = batches_a[0].clone().execute::<StructArray>(&mut ctx)?;
     assert_eq!(
-        out_a.unmasked_field(0).clone().execute::<PrimitiveArray>(&mut ctx)?.as_slice::<i64>(),
+        out_a
+            .unmasked_field(0)
+            .clone()
+            .execute::<PrimitiveArray>(&mut ctx)?
+            .as_slice::<i64>(),
         &[3, 4, 5]
     );
 
@@ -4515,11 +4654,16 @@ fn nested_struct_indexed_zone_pruning_and_nullable_ancestor_soundness() -> Vorte
         Some(pred_gt_b),
         Emit::Project(proj_id_b),
     ));
-    let (batches_b, stats_b) = collect_all_batches(&Scan::open(plan_b, bp_b, OrderMode::RowOrdered))?;
+    let (batches_b, stats_b) =
+        collect_all_batches(&Scan::open(plan_b, bp_b, OrderMode::RowOrdered))?;
     assert_eq!(stats_b.zones_pruned_static, 2);
     let out_b = batches_b[0].clone().execute::<StructArray>(&mut ctx)?;
     assert_eq!(
-        out_b.unmasked_field(0).clone().execute::<PrimitiveArray>(&mut ctx)?.as_slice::<i64>(),
+        out_b
+            .unmasked_field(0)
+            .clone()
+            .execute::<PrimitiveArray>(&mut ctx)?
+            .as_slice::<i64>(),
         &[3, 4],
         "Satisfy proof must be suppressed when outer struct `a` is nullable (row 5 is NULL)!"
     );
@@ -4536,11 +4680,16 @@ fn nested_struct_indexed_zone_pruning_and_nullable_ancestor_soundness() -> Vorte
         Emit::Project(proj_id_c),
     ));
     assert!(bp_c.conjuncts[0].single_path_null_can_satisfy);
-    let (batches_c, stats_c) = collect_all_batches(&Scan::open(plan_c, bp_c, OrderMode::RowOrdered))?;
+    let (batches_c, stats_c) =
+        collect_all_batches(&Scan::open(plan_c, bp_c, OrderMode::RowOrdered))?;
     assert_eq!(stats_c.zones_pruned_static, 0);
     let out_c = batches_c[0].clone().execute::<StructArray>(&mut ctx)?;
     assert_eq!(
-        out_c.unmasked_field(0).clone().execute::<PrimitiveArray>(&mut ctx)?.as_slice::<i64>(),
+        out_c
+            .unmasked_field(0)
+            .clone()
+            .execute::<PrimitiveArray>(&mut ctx)?
+            .as_slice::<i64>(),
         &[1, 7],
         "Falsify proof must be suppressed on `a.b IS NULL` when `a` is nullable!"
     );
@@ -4624,7 +4773,10 @@ fn nested_struct_indexed_zone_pruning_and_nullable_ancestor_soundness() -> Vorte
         });
         let pred_eq = eq(get_item("b", col("a")), lit(42_i64)).bind(&root_dt)?;
         let proj_d = pack([("id", col("id"))], Nullability::NonNullable).bind(&root_dt)?;
-        let bp_d = Arc::new(Blueprint::compile_emit(Some(pred_eq), Emit::Project(proj_d)));
+        let bp_d = Arc::new(Blueprint::compile_emit(
+            Some(pred_eq),
+            Emit::Project(proj_d),
+        ));
         let (batches_d, _) =
             collect_all_batches(&Scan::open(root_plan, bp_d, OrderMode::RowOrdered))?;
         assert_eq!(
@@ -4726,7 +4878,8 @@ fn nested_struct_group_by_constant_zone_folding_and_distinct_dict_values() -> Vo
                 zones: val_zones.clone(),
             }),
         });
-        let val_plan = a_validity.map(|bits| TrackingLeaf::new(BoolArray::from_iter(bits).into_array()).0);
+        let val_plan =
+            a_validity.map(|bits| TrackingLeaf::new(BoolArray::from_iter(bits).into_array()).0);
         let a_plan = Arc::new(Plan::Struct {
             row_count: 4,
             fields: Arc::new(NullableVecFieldTable {
@@ -4772,15 +4925,27 @@ fn nested_struct_group_by_constant_zone_folding_and_distinct_dict_values() -> Vo
     );
     let gb_st = gb_batches[0].clone().execute::<StructArray>(&mut ctx)?;
     assert_eq!(
-        gb_st.unmasked_field(0).clone().execute::<PrimitiveArray>(&mut ctx)?.as_slice::<i64>(),
+        gb_st
+            .unmasked_field(0)
+            .clone()
+            .execute::<PrimitiveArray>(&mut ctx)?
+            .as_slice::<i64>(),
         &[10, 20]
     );
     assert_eq!(
-        gb_st.unmasked_field(1).clone().execute::<PrimitiveArray>(&mut ctx)?.as_slice::<u64>(),
+        gb_st
+            .unmasked_field(1)
+            .clone()
+            .execute::<PrimitiveArray>(&mut ctx)?
+            .as_slice::<u64>(),
         &[2, 2]
     );
     assert_eq!(
-        gb_st.unmasked_field(2).clone().execute::<PrimitiveArray>(&mut ctx)?.as_slice::<i64>(),
+        gb_st
+            .unmasked_field(2)
+            .clone()
+            .execute::<PrimitiveArray>(&mut ctx)?
+            .as_slice::<i64>(),
         &[10, 14]
     );
 
@@ -4803,7 +4968,10 @@ fn nested_struct_group_by_constant_zone_folding_and_distinct_dict_values() -> Vo
     for batch in gb_null_batches {
         let st = batch.execute::<StructArray>(&mut ctx)?;
         let kc = st.unmasked_field(0).clone();
-        let cc = st.unmasked_field(1).clone().execute::<PrimitiveArray>(&mut ctx)?;
+        let cc = st
+            .unmasked_field(1)
+            .clone()
+            .execute::<PrimitiveArray>(&mut ctx)?;
         for r in 0..st.len() {
             let kv = kc
                 .execute_scalar(r, &mut ctx)?
@@ -4838,7 +5006,8 @@ fn nested_struct_group_by_constant_zone_folding_and_distinct_dict_values() -> Vo
         let (vals, _, vals_decodes, _) =
             TrackingLeaf::new(VarBinViewArray::from_iter_str(["alpha", "beta"]).into_array());
         let dict_plan = Arc::new(Plan::dict(codes, vals, true, ShareId(303)));
-        let val_plan = a_validity.map(|bits| TrackingLeaf::new(BoolArray::from_iter(bits).into_array()).0);
+        let val_plan =
+            a_validity.map(|bits| TrackingLeaf::new(BoolArray::from_iter(bits).into_array()).0);
         let a_plan = Arc::new(Plan::Struct {
             row_count: 4,
             fields: Arc::new(NullableVecFieldTable {
@@ -4894,7 +5063,11 @@ fn nested_struct_group_by_constant_zone_folding_and_distinct_dict_values() -> Vo
         let kc = st.unmasked_field(0).clone();
         for r in 0..st.len() {
             let sc = kc.execute_scalar(r, &mut ctx)?;
-            distinct_strs.push(sc.as_utf8_opt().and_then(|u| u.value()).map(|v| v.to_string()));
+            distinct_strs.push(
+                sc.as_utf8_opt()
+                    .and_then(|u| u.value())
+                    .map(|v| v.to_string()),
+            );
         }
     }
     distinct_strs.sort();
@@ -4995,12 +5168,16 @@ fn wave1_with_emit_reduction_ignores_limit_and_restores_on_project() -> VortexRe
         None,
         Emit::Project(root().bind(&dt)?),
     ));
-    let scan_gb = Scan::open(Arc::clone(&plan), Arc::clone(&bp_proj), OrderMode::RowOrdered)
-        .with_row_limit(2)
-        .with_emit(Emit::GroupBy {
-            keys: vec![col("k").bind(&dt)?],
-            aggs: Vec::new(),
-        });
+    let scan_gb = Scan::open(
+        Arc::clone(&plan),
+        Arc::clone(&bp_proj),
+        OrderMode::RowOrdered,
+    )
+    .with_row_limit(2)
+    .with_emit(Emit::GroupBy {
+        keys: vec![col("k").bind(&dt)?],
+        aggs: Vec::new(),
+    });
     assert!(scan_gb.blueprint().is_reduction());
     let (gb_batches, _) = collect_all_batches(&scan_gb)?;
     let gb_rows: usize = gb_batches.iter().map(ArrayRef::len).sum();
@@ -5067,7 +5244,10 @@ fn wave1_filter_step_honors_root_field_table_validity_for_eq_and_is_null() -> Vo
     let mut eq_ys = Vec::new();
     for b in eq_batches {
         let st = b.execute::<StructArray>(&mut ctx)?;
-        let yc = st.unmasked_field(0).clone().execute::<PrimitiveArray>(&mut ctx)?;
+        let yc = st
+            .unmasked_field(0)
+            .clone()
+            .execute::<PrimitiveArray>(&mut ctx)?;
         eq_ys.extend_from_slice(yc.as_slice::<i64>());
     }
     assert_eq!(eq_ys, vec![100, 300]);
@@ -5203,7 +5383,10 @@ fn wave1_synthesizing_field_table_hits_structural_list_and_nested_caches() -> Vo
     let total_rows: usize = batches.iter().map(ArrayRef::len).sum();
     assert_eq!(total_rows, 3);
     let st = batches[0].clone().execute::<StructArray>(&mut ctx)?;
-    let nv = st.unmasked_field(1).clone().execute::<PrimitiveArray>(&mut ctx)?;
+    let nv = st
+        .unmasked_field(1)
+        .clone()
+        .execute::<PrimitiveArray>(&mut ctx)?;
     assert_eq!(nv.as_slice::<i64>(), &[100, 200, 300]);
     Ok(())
 }
@@ -5286,8 +5469,14 @@ fn wave1_unnest_paginates_high_fanout_and_preserves_parent_row_idx() -> VortexRe
                 b.len()
             );
             let st = b.clone().execute::<StructArray>(&mut ctx)?;
-            let rids = st.unmasked_field(0).clone().execute::<PrimitiveArray>(&mut ctx)?;
-            let vs = st.unmasked_field(1).clone().execute::<PrimitiveArray>(&mut ctx)?;
+            let rids = st
+                .unmasked_field(0)
+                .clone()
+                .execute::<PrimitiveArray>(&mut ctx)?;
+            let vs = st
+                .unmasked_field(1)
+                .clone()
+                .execute::<PrimitiveArray>(&mut ctx)?;
             for i in 0..st.len() {
                 pairs.push((rids.as_slice::<u64>()[i], vs.as_slice::<i64>()[i]));
             }
@@ -5333,8 +5522,8 @@ fn wave1_unnest_paginates_high_fanout_and_preserves_parent_row_idx() -> VortexRe
 }
 
 #[test]
-fn wave1_outer_plan_indexed_prunes_remaining_chunks_on_mid_scan_dynamic_advance()
--> VortexResult<()> {
+fn wave1_outer_plan_indexed_prunes_remaining_chunks_on_mid_scan_dynamic_advance() -> VortexResult<()>
+{
     let dt = DType::Struct(
         StructFields::new(
             FieldNames::from(["k"]),
@@ -5462,8 +5651,7 @@ fn wave1_scan_cancel_purges_slots_dict_cache_order_buffer_and_io_scope() -> Vort
         ),
         Nullability::NonNullable,
     );
-    let (codes, _, _, _) =
-        TrackingLeaf::new(PrimitiveArray::from_iter([0_u16, 1]).into_array());
+    let (codes, _, _, _) = TrackingLeaf::new(PrimitiveArray::from_iter([0_u16, 1]).into_array());
     let (vals, _, _, _) =
         TrackingLeaf::new(VarBinViewArray::from_iter_str(["keep", "drop"]).into_array());
     let dict = Arc::new(Plan::dict(codes, vals, true, ShareId(999)));

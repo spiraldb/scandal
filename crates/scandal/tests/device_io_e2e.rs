@@ -55,9 +55,7 @@ use scandal::io::{
     IoScheduler, MemoryPlacement, ObjectId, ObjectIdentity, ObjectSpec, PhysicalRead, Priority,
     ReadResult, ReadTarget,
 };
-use scandal::plan::{
-    ColMask, EvalCx, FieldId, FieldTable, LeafNode, Plan, ReadBuffers, RowSet,
-};
+use scandal::plan::{ColMask, EvalCx, FieldId, FieldTable, LeafNode, Plan, ReadBuffers, RowSet};
 use scandal::scan::{OrderMode, Progress, Scan};
 
 // ============================================================================
@@ -404,12 +402,8 @@ impl FieldTable for SingleColTable {
         &self.dtype
     }
 
-    fn fields(
-        &self,
-        masks: &[scandal::plan::FieldMask],
-    ) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
-        let indices =
-            scandal::plan::FieldMaskOps::resolve_struct_indices(&self.dtype, masks);
+    fn fields(&self, masks: &[scandal::plan::FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+        let indices = scandal::plan::FieldMaskOps::resolve_struct_indices(&self.dtype, masks);
         if indices.contains(&0) {
             Ok(vec![(0, Arc::clone(&self.col))])
         } else {
@@ -982,10 +976,10 @@ mod tests {
     #[cfg(feature = "vortex-io")]
     #[test]
     fn vortex_read_at_and_segment_source_drivers_preserve_device_buffers() -> VortexResult<()> {
+        use scandal::host::{SegmentSourceDriver, VortexReadAtDriver};
         use vortex_io::VortexReadAt;
         use vortex_io::segments::{SegmentId, SegmentSource};
         use vortex_io_mocks::{MockGpuVortexReadAt, MockHybridSegmentSource};
-        use scandal::host::{SegmentSourceDriver, VortexReadAtDriver};
 
         let host_copies = Arc::new(AtomicUsize::new(0));
 

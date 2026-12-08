@@ -516,9 +516,9 @@ impl EvidenceSource for VortexZoneSource {
         let nzones = bounds.len();
         Some(Box::pin(async move {
             let key = ExactBoundExpr(proof.clone());
-            if let Some(full) = self
-                .shared_state
-                .get_zone_proof_for_object(self.object_id, seg_id, &key)
+            if let Some(full) =
+                self.shared_state
+                    .get_zone_proof_for_object(self.object_id, seg_id, &key)
                 && base_z.saturating_add(nzones) <= full.len()
             {
                 return Ok(Some(full.slice(base_z..(base_z + nzones))));

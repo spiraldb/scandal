@@ -269,9 +269,7 @@ async fn run_workload_suite(
     };
 
     println!();
-    println!(
-        "=== {title} (`524,288` rows = `64` zones × `8,192` rows, `--iters {iters}`) ==="
-    );
+    println!("=== {title} (`524,288` rows = `64` zones × `8,192` rows, `--iters {iters}`) ===");
     println!(
         "{:<8} | {:<7} | {:<28} | {:>9} | {:>10} | {:>9} | {:>6} | {:>10} | {:>10} | {:>8}",
         "disjoint",
@@ -561,9 +559,8 @@ fn synthesize_composite_zone(
 
         let seq = run_i64 * 10_000_000 + zone_i64 * 100_000 + r_i64;
         let metric = ((ts % 100_000) as f64) * 0.01 + (run_i64 as f64) * 0.25;
-        let line = format!(
-            "svc=ingest-edge tenant={tenant} region=iad status=200 ts={ts} run={run_idx}"
-        );
+        let line =
+            format!("svc=ingest-edge tenant={tenant} region=iad status=200 ts={ts} run={run_idx}");
 
         tenants_vx.append_value(tenant.as_bytes());
         ts_vx.push(ts);
@@ -844,7 +841,11 @@ impl ExecutionPlan for SortedLwwDedupExec {
         let kind = self.kind;
 
         let stream = futures::stream::unfold(
-            (upstream, Option::<i64>::None, Option::<(Vec<u8>, i64)>::None),
+            (
+                upstream,
+                Option::<i64>::None,
+                Option::<(Vec<u8>, i64)>::None,
+            ),
             move |(mut up, mut prev_i64, mut prev_comp)| async move {
                 loop {
                     let next_item = up.next().await?;
@@ -1094,7 +1095,8 @@ async fn bench_datafusion_parquet(
             ParquetSink::new(sink_cfg, write_pq_opts)
                 .with_sorting_columns(Some(sorting_cols.clone())),
         );
-        let sink_exec: Arc<dyn ExecutionPlan> = Arc::new(DataSinkExec::new(merged_input, pq_sink, None));
+        let sink_exec: Arc<dyn ExecutionPlan> =
+            Arc::new(DataSinkExec::new(merged_input, pq_sink, None));
 
         let _ = collect(sink_exec, ctx.task_ctx()).await?;
 
@@ -1329,9 +1331,10 @@ fn compute_parquet_digest(path: &Path, kind: WorkloadKind) -> BenchResult<RowDig
                     if let Some(pk) = prev_key
                         && k < pk
                     {
-                        return Err(
-                            format!("Parquet compacted output violated key ASC: {k} < {pk}").into(),
-                        );
+                        return Err(format!(
+                            "Parquet compacted output violated key ASC: {k} < {pk}"
+                        )
+                        .into());
                     }
                     prev_key = Some(k);
                     let payload = arrow_str_bytes(p_col.as_ref(), i)?;

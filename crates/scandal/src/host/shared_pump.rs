@@ -283,8 +283,11 @@ impl SharedIoPump {
         num_partitions: usize,
     ) -> Vec<super::partition_stream::PartitionStream> {
         let count = num_partitions.max(1);
-        let (_, leases) =
-            super::lease::SharedScanLease::pre_leased(Arc::clone(&scan), count, Some(Arc::clone(self)));
+        let (_, leases) = super::lease::SharedScanLease::pre_leased(
+            Arc::clone(&scan),
+            count,
+            Some(Arc::clone(self)),
+        );
         leases
             .into_iter()
             .map(|sl| {
@@ -413,10 +416,7 @@ impl SharedIoPump {
             return;
         }
         thread::spawn(move || {
-            let res = match TokioBuilder::new_current_thread()
-                .enable_all()
-                .build()
-            {
+            let res = match TokioBuilder::new_current_thread().enable_all().build() {
                 Ok(rt) => rt.block_on(drv.execute_read(pr)),
                 Err(e) => Err(Arc::new(vortex_err!(
                     "Failed to build fallback runtime for async read: {e}"
@@ -605,10 +605,7 @@ fn spawn_dedicated_pump_thread(
     ThreadBuilder::new()
         .name("scandal-io-pump".to_owned())
         .spawn(move || {
-            let Ok(rt) = TokioBuilder::new_current_thread()
-                .enable_all()
-                .build()
-            else {
+            let Ok(rt) = TokioBuilder::new_current_thread().enable_all().build() else {
                 return;
             };
             rt.block_on(run_pump_loop(sched, driver, telem, stop, notify));

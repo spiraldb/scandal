@@ -3,12 +3,12 @@
 
 //! `TableSplitter` C ABI (`scandal_table_split`, `scandal_splits_len`, `scandal_splits_free`).
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
-use scandal::io::{IoLimits, IoScheduler};
 use scandal::{Split, SplitProgress, Splitter};
 
-use crate::error::{ScandalError, ScandalStatus, ffi_guard};
+use crate::error::{ScandalError, ScandalStatus, ffi_guard, ffi_void_guard};
 use crate::table::ScandalTable;
 
 /// Opaque collection of balanced table splits.
@@ -27,7 +27,10 @@ pub extern "C" fn scandal_table_split(
 ) -> ScandalStatus {
     ffi_guard(out_err, || {
         if table.is_null() {
-            return Err((ScandalStatus::InvalidArg, "table must not be null".to_owned()));
+            return Err((
+                ScandalStatus::InvalidArg,
+                "table must not be null".to_owned(),
+            ));
         }
         if out_splits.is_null() {
             return Err((
@@ -43,7 +46,7 @@ pub extern "C" fn scandal_table_split(
         }
         // SAFETY: `table` is non-null and valid.
         let tbl = unsafe { &*table };
-        let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+        let scheduler = Arc::clone(tbl.runtime.scheduler());
         let mut splitter =
             Splitter::new(Arc::clone(&tbl.plan), num_splits).with_scheduler(Arc::clone(&scheduler));
 
@@ -77,19 +80,24 @@ pub extern "C" fn scandal_table_split(
 #[unsafe(no_mangle)]
 #[allow(unsafe_code)]
 pub extern "C" fn scandal_splits_len(splits: *const ScandalSplits) -> usize {
-    if splits.is_null() {
-        return 0;
-    }
-    // SAFETY: `splits` is non-null and valid.
-    unsafe { (*splits).splits.len() }
+    catch_unwind(AssertUnwindSafe(|| {
+        if splits.is_null() {
+            return 0;
+        }
+        // SAFETY: `splits` is non-null and valid.
+        unsafe { (*splits).splits.len() }
+    }))
+    .unwrap_or(0)
 }
 
 /// Frees a `ScandalSplits` created by `scandal_table_split`.
 #[unsafe(no_mangle)]
 #[allow(unsafe_code)]
 pub extern "C" fn scandal_splits_free(splits: *mut ScandalSplits) {
-    if !splits.is_null() {
-        // SAFETY: `splits` was allocated with `Box::into_raw`.
-        unsafe { drop(Box::from_raw(splits)) };
-    }
+    ffi_void_guard(|| {
+        if !splits.is_null() {
+            // SAFETY: `splits` was allocated with `Box::into_raw`.
+            unsafe { drop(Box::from_raw(splits)) };
+        }
+    });
 }

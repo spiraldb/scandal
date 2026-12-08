@@ -35,10 +35,12 @@ pub fn natural_chunk_boundaries_with_masks(
     field_masks: Option<&[FieldMask]>,
     shared_state: &VortexSharedState,
 ) -> VortexResult<Arc<[u64]>> {
-    let windows =
-        shared_state.get_or_try_natural_windows_with_masks(layout, split_cols, field_masks, || {
-            compute_natural_chunk_windows(layout, split_cols, field_masks, shared_state)
-        })?;
+    let windows = shared_state.get_or_try_natural_windows_with_masks(
+        layout,
+        split_cols,
+        field_masks,
+        || compute_natural_chunk_windows(layout, split_cols, field_masks, shared_state),
+    )?;
     let mut bounds = Vec::with_capacity(windows.len() + 1);
     bounds.push(0);
     for w in windows.iter() {
@@ -320,8 +322,7 @@ fn subdivide_large_spans(boundaries: Vec<u64>, max_span: u64) -> Vec<u64> {
                     && span - up * (sub_count - 1) >= ZONE_ROWS
                 {
                     Some(up)
-                } else if down >= ZONE_ROWS
-                    && span - down.saturating_mul(sub_count - 1) <= max_span
+                } else if down >= ZONE_ROWS && span - down.saturating_mul(sub_count - 1) <= max_span
                 {
                     Some(down)
                 } else {

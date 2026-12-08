@@ -27,8 +27,13 @@ use super::make_vortex_session;
 fn make_synthetic_col_layout(col_dtype: &DType, chunk_lens: &[u64]) -> LayoutRef {
     let read_ctx = ReadContext::new(ArrayContext::empty().to_ids());
     if chunk_lens.len() == 1 {
-        return FlatLayout::new(chunk_lens[0], col_dtype.clone(), SegmentId::from(0u32), read_ctx)
-            .into_layout();
+        return FlatLayout::new(
+            chunk_lens[0],
+            col_dtype.clone(),
+            SegmentId::from(0u32),
+            read_ctx,
+        )
+        .into_layout();
     }
     let total: u64 = chunk_lens.iter().sum();
     let children: Vec<LayoutRef> = chunk_lens

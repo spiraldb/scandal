@@ -32,19 +32,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use futures::future::BoxFuture;
-use vortex_array::AnyColumnar;
-use vortex_array::arrays::bool::BoolArrayExt;
-use vortex_array::arrays::struct_::StructArrayExt;
-use vortex_array::arrays::{BoolArray, PrimitiveArray, StructArray};
-use vortex_array::buffer::BufferHandle;
-use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
-use vortex_array::kernel::SupportsFn;
-use vortex_array::require_input;
-use vortex_array::validity::Validity;
-use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
-use vortex_buffer::ByteBuffer;
-use vortex_error::{VortexResult, vortex_bail};
-use vortex_expr::ArrayExprExt;
 use scandal::compile::{Blueprint, EvidenceEvaluator};
 use scandal::io::{
     ByteRead, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler, ObjectId, ObjectIdentity,
@@ -58,6 +45,19 @@ use scandal::plan::{
     ScalarFnId, ScalarFnVTable, ZoneBounds, and, col, gt, lit, numeric, pack,
 };
 use scandal::scan::{OrderMode, Progress, Scan};
+use vortex_array::AnyColumnar;
+use vortex_array::arrays::bool::BoolArrayExt;
+use vortex_array::arrays::struct_::StructArrayExt;
+use vortex_array::arrays::{BoolArray, PrimitiveArray, StructArray};
+use vortex_array::buffer::BufferHandle;
+use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
+use vortex_array::kernel::SupportsFn;
+use vortex_array::require_input;
+use vortex_array::validity::Validity;
+use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
+use vortex_buffer::ByteBuffer;
+use vortex_error::{VortexResult, vortex_bail};
+use vortex_expr::ArrayExprExt;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
@@ -814,12 +814,8 @@ impl scandal::plan::DeleteSource for AsyncIoDeleteSource {
                 scandal::io::ReadBatchStep::Blocked(waiter) => {
                     if waiter.register(cx.waker().clone()) {
                         match batch.poll() {
-                            scandal::io::ReadBatchStep::Ready(res) => {
-                                std::task::Poll::Ready(res)
-                            }
-                            scandal::io::ReadBatchStep::Blocked(_) => {
-                                std::task::Poll::Pending
-                            }
+                            scandal::io::ReadBatchStep::Ready(res) => std::task::Poll::Ready(res),
+                            scandal::io::ReadBatchStep::Blocked(_) => std::task::Poll::Pending,
                         }
                     } else {
                         std::task::Poll::Pending
@@ -894,12 +890,8 @@ impl scandal::plan::NestedNode for AsyncStructNestedNode {
                 scandal::io::ReadBatchStep::Blocked(waiter) => {
                     if waiter.register(cx.waker().clone()) {
                         match batch.poll() {
-                            scandal::io::ReadBatchStep::Ready(res) => {
-                                std::task::Poll::Ready(res)
-                            }
-                            scandal::io::ReadBatchStep::Blocked(_) => {
-                                std::task::Poll::Pending
-                            }
+                            scandal::io::ReadBatchStep::Ready(res) => std::task::Poll::Ready(res),
+                            scandal::io::ReadBatchStep::Blocked(_) => std::task::Poll::Pending,
                         }
                     } else {
                         std::task::Poll::Pending
@@ -986,9 +978,7 @@ fn multi_child_concat_bare_leaf_and_nested_never_skip_filter_conjuncts() -> Vort
     // Wrapping in `Plan::Deleted` forces `expand_scout_step` to push a single `Lease` holding `Plan::Concat`!
     let wrapped_concat = Arc::new(Plan::Deleted {
         data: concat_plan,
-        deletes: Arc::new(scandal::split::ResolvedDeleteSource::new(
-            RowSet::empty(),
-        )),
+        deletes: Arc::new(scandal::split::ResolvedDeleteSource::new(RowSet::empty())),
     });
 
     let pred_concat = gt(col("x"), lit(15_i64)).bind(&struct_dt)?;
@@ -1265,10 +1255,10 @@ fn async_and_failing_delete_source_never_drop_deletes_or_errors() -> VortexResul
 
 #[test]
 fn is_constant_stat_array_preserves_three_valued_null_when_unknown() -> VortexResult<()> {
-    use vortex_array::aggregate_fn::fns::is_constant::IsConstant;
-    use vortex_array::scalar::Scalar;
     use scandal::compile::ZoneStats;
     use scandal::plan::{AggregateEmptyOptions, AggregateFnVTableExt};
+    use vortex_array::aggregate_fn::fns::is_constant::IsConstant;
+    use vortex_array::scalar::Scalar;
 
     let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
     let zones = vec![

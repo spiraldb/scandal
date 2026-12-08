@@ -36,11 +36,7 @@ pub struct ScandalIoCallbacks {
         ) -> i32,
     >,
     pub file_size_fn: Option<
-        unsafe extern "C" fn(
-            ctx: *mut c_void,
-            path: *const c_char,
-            out_size: *mut u64,
-        ) -> i32,
+        unsafe extern "C" fn(ctx: *mut c_void, path: *const c_char, out_size: *mut u64) -> i32,
     >,
     pub drop_ctx_fn: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
 }
@@ -103,18 +99,16 @@ impl CallbackIoDriver {
 
     #[allow(unsafe_code)]
     pub(crate) fn file_size(&self, id: ObjectId) -> FfiResult<u64> {
-        let c_path = self
-            .paths
-            .read()
-            .get(&id)
-            .cloned()
-            .ok_or_else(|| (ScandalStatus::NotFound, format!("unregistered object {id:?}")))?;
-        let file_size_fn = self.callbacks.file_size_fn.ok_or_else(|| {
+        let c_path = self.paths.read().get(&id).cloned().ok_or_else(|| {
             (
-                ScandalStatus::InvalidArg,
-                "file_size_fn is null".to_owned(),
+                ScandalStatus::NotFound,
+                format!("unregistered object {id:?}"),
             )
         })?;
+        let file_size_fn = self
+            .callbacks
+            .file_size_fn
+            .ok_or_else(|| (ScandalStatus::InvalidArg, "file_size_fn is null".to_owned()))?;
         let mut size: u64 = 0;
         // SAFETY: `c_path` is a valid NUL-terminated CString and `size` is a valid stack pointer.
         let rc = unsafe { file_size_fn(self.callbacks.ctx, c_path.as_ptr(), &raw mut size) };

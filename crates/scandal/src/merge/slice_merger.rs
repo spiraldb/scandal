@@ -341,7 +341,10 @@ impl SliceMerger {
     ) -> SliceMergeOutcome {
         let k = tables.len();
         let is_keep_all = policy == MergePolicy::KeepAll;
-        let lens: Vec<usize> = tables.iter().map(|t| t.map_or(0, RowKeyTable::len)).collect();
+        let lens: Vec<usize> = tables
+            .iter()
+            .map(|t| t.map_or(0, RowKeyTable::len))
+            .collect();
         let total_in_rows: usize = lens.iter().sum();
 
         let mut winning_counts = vec![0usize; k];

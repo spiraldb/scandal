@@ -76,9 +76,6 @@ use vortex_layout::{LayoutId, LayoutRef};
 use vortex_session::VortexSession;
 
 // Strictly public `scandal` imports (compiled as an external integration test crate):
-use vortex_array::aggregate_fn::fns::count::Count;
-use vortex_array::aggregate_fn::fns::max::Max;
-use vortex_array::aggregate_fn::fns::min::Min;
 use scandal::compile::{Blueprint, ZoneStats};
 use scandal::host::{HostIoDriver, MemoryObjectDriver, RecordBatchStream};
 use scandal::io::{IoLimits, IoRequest, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
@@ -93,6 +90,9 @@ use scandal_vortex::{
     FlatLowerer, VortexLayoutLowerer, VortexLowerCx, VortexLowererRegistry, VortexPlanBuilder,
     VortexSharedState,
 };
+use vortex_array::aggregate_fn::fns::count::Count;
+use vortex_array::aggregate_fn::fns::max::Max;
+use vortex_array::aggregate_fn::fns::min::Min;
 
 const TENANT_OFFSET: i64 = 10_000;
 
@@ -264,10 +264,7 @@ impl FieldTable for CustomLazyFieldTable {
         self.layout.dtype()
     }
 
-    fn fields(
-        &self,
-        masks: &[scandal::plan::FieldMask],
-    ) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+    fn fields(&self, masks: &[scandal::plan::FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         let Some(_sf) = self.layout.dtype().as_struct_fields_opt() else {
             vortex_bail!("expected struct dtype");
         };

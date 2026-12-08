@@ -420,9 +420,9 @@ pub(super) fn extract_plan_dtype(plan: &Plan) -> Option<&DType> {
     match plan {
         Plan::Leaf(leaf) => Some(leaf.dtype()),
         Plan::Struct { fields, .. } => Some(fields.dtype()),
-        Plan::Concat { dtype, .. }
-        | Plan::Dict { dtype, .. }
-        | Plan::List { dtype, .. } => Some(dtype),
+        Plan::Concat { dtype, .. } | Plan::Dict { dtype, .. } | Plan::List { dtype, .. } => {
+            Some(dtype)
+        }
         Plan::Sequence(seq) => Some(seq.dtype()),
         Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => extract_plan_dtype(data),
         Plan::Nested(n) => Some(n.dtype()),
@@ -549,13 +549,7 @@ pub(super) fn collect_tiered_reads(
                     if !local.is_empty() {
                         let shifted = shift_row_set_left(&local, cr.start);
                         let child = seq.materialize(i, None)?;
-                        collect_tiered_reads(
-                            &child,
-                            &shifted,
-                            cols,
-                            include_struct_validity,
-                            out,
-                        )?;
+                        collect_tiered_reads(&child, &shifted, cols, include_struct_validity, out)?;
                     }
                 }
             }

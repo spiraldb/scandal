@@ -1228,8 +1228,8 @@ fn run_worker_blocking(
     loop {
         let step_t0 = Instant::now();
         let step = w.step()?;
-        cpu_ns = cpu_ns
-            .saturating_add(u64::try_from(step_t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        cpu_ns =
+            cpu_ns.saturating_add(u64::try_from(step_t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
         match step {
             Progress::Batch(arr) => {
                 let arrow = arr.execute_arrow_with_options(None, &export_opts, &mut exec_ctx)?;

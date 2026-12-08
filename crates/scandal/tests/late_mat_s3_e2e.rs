@@ -134,15 +134,14 @@ impl LeafNode for SyntheticSegmentLeaf {
             return;
         }
         self.reads_requested.fetch_add(1, Ordering::Relaxed);
-        let byte_len = u32::try_from(
-            self.byte_range
-                .end
-                .saturating_sub(self.byte_range.start),
-        )
-        .unwrap_or(u32::MAX);
+        let byte_len = u32::try_from(self.byte_range.end.saturating_sub(self.byte_range.start))
+            .unwrap_or(u32::MAX);
         out.push(IoRequest::new(
             IoRequestId(0),
-            ReadTarget::new(self.obj_id, ByteRead::range(self.byte_range.start, byte_len)),
+            ReadTarget::new(
+                self.obj_id,
+                ByteRead::range(self.byte_range.start, byte_len),
+            ),
             IoIntent::Fetch(Priority::Demand),
         ));
     }
@@ -157,13 +156,12 @@ impl LeafNode for SyntheticSegmentLeaf {
             return self.arr.slice(0..0);
         }
         self.decodes_run.fetch_add(1, Ordering::Relaxed);
-        let byte_len = u32::try_from(
-            self.byte_range
-                .end
-                .saturating_sub(self.byte_range.start),
-        )
-        .unwrap_or(u32::MAX);
-        let target = ReadTarget::new(self.obj_id, ByteRead::range(self.byte_range.start, byte_len));
+        let byte_len = u32::try_from(self.byte_range.end.saturating_sub(self.byte_range.start))
+            .unwrap_or(u32::MAX);
+        let target = ReadTarget::new(
+            self.obj_id,
+            ByteRead::range(self.byte_range.start, byte_len),
+        );
         vortex_ensure!(
             bufs.get(&target).is_some(),
             "missing ReadBuffers entry for {target:?}"
@@ -230,8 +228,13 @@ fn drive_simulated_scan(
     driver: &mut SimulatedStorageDriver,
     payload_offset_threshold: u64,
 ) -> VortexResult<RunOutcome> {
-    let scan = Scan::open_with_scheduler(plan, blueprint, Arc::clone(&scheduler), OrderMode::RowOrdered)
-        .with_options(options);
+    let scan = Scan::open_with_scheduler(
+        plan,
+        blueprint,
+        Arc::clone(&scheduler),
+        OrderMode::RowOrdered,
+    )
+    .with_options(options);
     let mut worker = scan.worker();
     let mut exec_ctx: ExecutionCtx = EvidenceEvaluator::pruning_execution_ctx();
     let mut rows_out = Vec::new();
@@ -406,12 +409,19 @@ fn build_q6_columnar_plan(
 
 fn compile_q6_blueprint(plan: &Plan) -> VortexResult<Arc<Blueprint>> {
     let pred = and(
-        and(gt_eq(col("shipdate"), lit(100i32)), gt_eq(col("discount"), lit(5i32))),
+        and(
+            gt_eq(col("shipdate"), lit(100i32)),
+            gt_eq(col("discount"), lit(5i32)),
+        ),
         lt(col("quantity"), lit(24i32)),
     )
     .bind(plan.dtype())?;
     let proj = ColMask::from_indices(vec![FieldId(3)]);
-    Ok(Arc::new(Blueprint::compile(plan.dtype(), Some(pred), proj)?))
+    Ok(Arc::new(Blueprint::compile(
+        plan.dtype(),
+        Some(pred),
+        proj,
+    )?))
 }
 
 #[cfg(test)]
@@ -420,288 +430,372 @@ mod tests {
 
     #[test]
     fn s3_50ms_small_payload_q6_collapses_all_morsels_to_single_rtt() -> VortexResult<()> {
-    let num_morsels = 4;
-    let rows_per_morsel = 1_024;
-    // 2% selectivity (20 rows / 1024), small 128 KiB payload per morsel on 50 ms S3!
-    let matches = vec![20_usize; num_morsels];
-    let payload_bytes_per_morsel = 128 * 1024;
+        let num_morsels = 4;
+        let rows_per_morsel = 1_024;
+        // 2% selectivity (20 rows / 1024), small 128 KiB payload per morsel on 50 ms S3!
+        let matches = vec![20_usize; num_morsels];
+        let payload_bytes_per_morsel = 128 * 1024;
 
-    // 1. Baseline: `AlwaysLate` (2+ RTT waves per morsel wave because 3 filter conjuncts + payload
-    //    wait sequentially across 50 ms S3 round-trips).
-    let sched_late = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
-    let obj_late = sched_late.register(ObjectSpec::object_storage("s3://bucket/q6-late.vortex", None));
-    let (plan_late, payload_base, _) = build_q6_columnar_plan(
-        obj_late,
-        num_morsels,
-        rows_per_morsel,
-        &matches,
-        payload_bytes_per_morsel,
-    );
-    let bp_late = compile_q6_blueprint(&plan_late)?;
-    let mut drv_late = SimulatedStorageDriver::s3_50ms();
-    let out_late = drive_simulated_scan(
-        plan_late,
-        bp_late,
-        sched_late,
-        ScanOptions::new().with_late_materialization_mode(LateMaterializationMode::AlwaysLate),
-        &mut drv_late,
-        payload_base,
-    )?;
+        // 1. Baseline: `AlwaysLate` (2+ RTT waves per morsel wave because 3 filter conjuncts + payload
+        //    wait sequentially across 50 ms S3 round-trips).
+        let sched_late = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
+        let obj_late = sched_late.register(ObjectSpec::object_storage(
+            "s3://bucket/q6-late.vortex",
+            None,
+        ));
+        let (plan_late, payload_base, _) = build_q6_columnar_plan(
+            obj_late,
+            num_morsels,
+            rows_per_morsel,
+            &matches,
+            payload_bytes_per_morsel,
+        );
+        let bp_late = compile_q6_blueprint(&plan_late)?;
+        let mut drv_late = SimulatedStorageDriver::s3_50ms();
+        let out_late = drive_simulated_scan(
+            plan_late,
+            bp_late,
+            sched_late,
+            ScanOptions::new().with_late_materialization_mode(LateMaterializationMode::AlwaysLate),
+            &mut drv_late,
+            payload_base,
+        )?;
 
-    // 2. Default `Adaptive` gate on 50 ms S3: fuses all 3 filter conjuncts + small payload into
-    //    Wave 1 from Morsel 0!
-    let sched_adap = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
-    let obj_adap = sched_adap.register(ObjectSpec::object_storage("s3://bucket/q6-adap.vortex", None));
-    let (plan_adap, _, _) = build_q6_columnar_plan(
-        obj_adap,
-        num_morsels,
-        rows_per_morsel,
-        &matches,
-        payload_bytes_per_morsel,
-    );
-    let bp_adap = compile_q6_blueprint(&plan_adap)?;
-    let mut drv_adap = SimulatedStorageDriver::s3_50ms();
-    let out_adap = drive_simulated_scan(
-        plan_adap,
-        bp_adap,
-        sched_adap,
-        ScanOptions::new(),
-        &mut drv_adap,
-        payload_base,
-    )?;
+        // 2. Default `Adaptive` gate on 50 ms S3: fuses all 3 filter conjuncts + small payload into
+        //    Wave 1 from Morsel 0!
+        let sched_adap = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
+        let obj_adap = sched_adap.register(ObjectSpec::object_storage(
+            "s3://bucket/q6-adap.vortex",
+            None,
+        ));
+        let (plan_adap, _, _) = build_q6_columnar_plan(
+            obj_adap,
+            num_morsels,
+            rows_per_morsel,
+            &matches,
+            payload_bytes_per_morsel,
+        );
+        let bp_adap = compile_q6_blueprint(&plan_adap)?;
+        let mut drv_adap = SimulatedStorageDriver::s3_50ms();
+        let out_adap = drive_simulated_scan(
+            plan_adap,
+            bp_adap,
+            sched_adap,
+            ScanOptions::new(),
+            &mut drv_adap,
+            payload_base,
+        )?;
 
-    assert_eq!(out_adap.rows_out, out_late.rows_out);
-    assert_eq!(out_adap.rows_out.len(), num_morsels * 20);
-    assert_eq!(
-        out_adap.telemetry.fused_single_rtt_morsels,
-        u64::try_from(num_morsels).unwrap_or(0),
-        "all 4 morsels with small 128 KiB payload on 50 ms S3 must fuse from Morsel 0"
-    );
-    assert_eq!(out_adap.telemetry.late_mat_morsels, 0);
-    assert_eq!(out_late.telemetry.fused_single_rtt_morsels, 0);
-    assert_eq!(
-        out_late.telemetry.late_mat_morsels,
-        u64::try_from(num_morsels).unwrap_or(0)
-    );
+        assert_eq!(out_adap.rows_out, out_late.rows_out);
+        assert_eq!(out_adap.rows_out.len(), num_morsels * 20);
+        assert_eq!(
+            out_adap.telemetry.fused_single_rtt_morsels,
+            u64::try_from(num_morsels).unwrap_or(0),
+            "all 4 morsels with small 128 KiB payload on 50 ms S3 must fuse from Morsel 0"
+        );
+        assert_eq!(out_adap.telemetry.late_mat_morsels, 0);
+        assert_eq!(out_late.telemetry.fused_single_rtt_morsels, 0);
+        assert_eq!(
+            out_late.telemetry.late_mat_morsels,
+            u64::try_from(num_morsels).unwrap_or(0)
+        );
 
-    // Every morsel in `Adaptive` pipelined together in 1 single 50 ms RTT wave, whereas `AlwaysLate`
-    // paid sequential 50 ms RTTs for filter1 -> filter2 -> filter3 -> payload!
-    assert!(
-        out_adap.io.rtt_waves < out_late.io.rtt_waves,
-        "adaptive RTT waves ({}) must beat AlwaysLate ({})",
-        out_adap.io.rtt_waves,
-        out_late.io.rtt_waves
-    );
-    assert_eq!(
-        out_adap.io.rtt_waves, 1,
-        "entire 4-morsel S3 scan must collapse into 1 pipelined RTT wave"
-    );
-    assert!(
-        out_adap.io.physical_gets < out_late.io.physical_gets,
-        "fusing all 3 filter cols into Wave 1 lets IoScheduler coalesce them into fewer GETs ({} vs {})",
-        out_adap.io.physical_gets,
-        out_late.io.physical_gets
-    );
-    assert!(
-        out_adap.io.simulated_wall_ns * 2 <= out_late.io.simulated_wall_ns,
-        "simulated S3 wall time must drop >2x (adaptive={} ms vs late={} ms)",
-        out_adap.io.simulated_wall_ns / 1_000_000,
-        out_late.io.simulated_wall_ns / 1_000_000
-    );
-    Ok(())
-}
-
-#[test]
-fn s3_50ms_moderate_selectivity_large_payload_warms_ewma_and_fuses_to_1rtt() -> VortexResult<()> {
-    let num_morsels = 8;
-    let rows_per_morsel = 1_024;
-    // Moderate ~25% selectivity (`256 / 1024` rows) across 8 morsels, large 1.5 MiB payload per
-    // morsel on standard default `ObjectSpec::object_storage` (`50 ms` RTT, `100 MiB/s` bandwidth,
-    // `16 MiB` coalesce window) for TPC-H Q6 3-conjunct filter (`shipdate`, `discount`, `quantity`):
-    // - Wave 1 (cold EWMA probe wave) admits Morsels 0..1 in 2-RTT, evaluates the filter columns,
-    //   and warms `ConjunctEwmaTable`.
-    // - Wave 2 immediately expands to the full `16 MiB` S3 coalesce window, observes moderate
-    //   EWMA selectivity (`expected_saved_bytes ≈ 0`), and fuses all 6 remaining morsels (`Morsels 2..7`)
-    //   together into **1 single 1-RTT wave**, beating `AlwaysLate` on RTT waves and simulated
-    //   50 ms S3 wall time!
-    let matches = vec![680_usize; num_morsels];
-    let payload_bytes_per_morsel = 3 * 512 * 1024;
-    let limits = IoLimits::object_storage();
-
-    let sched_late = Arc::new(IoScheduler::new(limits, None));
-    let obj_late =
-        sched_late.register(ObjectSpec::object_storage("s3://bucket/mod-late.vortex", None));
-    let (plan_late, payload_base, _) = build_q6_columnar_plan(
-        obj_late,
-        num_morsels,
-        rows_per_morsel,
-        &matches,
-        payload_bytes_per_morsel,
-    );
-    let bp_late = compile_q6_blueprint(&plan_late)?;
-    let mut drv_late = SimulatedStorageDriver::s3_50ms();
-    let out_late = drive_simulated_scan(
-        plan_late,
-        bp_late,
-        sched_late,
-        ScanOptions::new().with_late_materialization_mode(LateMaterializationMode::AlwaysLate),
-        &mut drv_late,
-        payload_base,
-    )?;
-
-    let sched_adap = Arc::new(IoScheduler::new(limits, None));
-    let obj_adap =
-        sched_adap.register(ObjectSpec::object_storage("s3://bucket/mod-adap.vortex", None));
-    let (plan_adap, _, _) = build_q6_columnar_plan(
-        obj_adap,
-        num_morsels,
-        rows_per_morsel,
-        &matches,
-        payload_bytes_per_morsel,
-    );
-    let bp_adap = compile_q6_blueprint(&plan_adap)?;
-    let mut drv_adap = SimulatedStorageDriver::s3_50ms();
-    let out_adap = drive_simulated_scan(
-        plan_adap,
-        bp_adap,
-        sched_adap,
-        ScanOptions::new(),
-        &mut drv_adap,
-        payload_base,
-    )?;
-
-    assert_eq!(out_adap.rows_out, out_late.rows_out);
-    assert_eq!(out_adap.rows_out.len(), num_morsels * 680);
-    assert_eq!(
-        out_adap.telemetry.fused_single_rtt_morsels, 6,
-        "after Wave 1 (Morsels 0..1) warms EWMA, all 6 remaining morsels must fuse into 1-RTT"
-    );
-    assert!(
-        out_adap.io.rtt_waves < out_late.io.rtt_waves,
-        "adaptive RTT waves ({}) must beat AlwaysLate ({})",
-        out_adap.io.rtt_waves,
-        out_late.io.rtt_waves
-    );
-    assert!(
-        out_adap.io.simulated_wall_ns < out_late.io.simulated_wall_ns,
-        "simulated S3 wall time must beat AlwaysLate ({} ms vs {} ms)",
-        out_adap.io.simulated_wall_ns / 1_000_000,
-        out_late.io.simulated_wall_ns / 1_000_000
-    );
-    Ok(())
-}
-
-#[test]
-fn s3_50ms_highly_selective_large_payload_stays_2rtt_with_zero_pruned_payload_io() -> VortexResult<()>
-{
-    let num_morsels = 8;
-    let rows_per_morsel = 1_024;
-    // ~0.12% global selectivity: only Morsel 5 has 10 matching rows (~1%); Morsels 0..4 and 6..7
-    // have 0 matching rows! Large 3 MiB payload per morsel on 50 ms / 100 MiB/s S3 (`24 MiB` total
-    // payload): reading all 8 payloads wastes `21 MiB` (`210 ms` of S3 bandwidth!), whereas 2-RTT
-    // late materialization reads only `3 MiB` (`30 ms` bandwidth) and skips all 7 empty morsels!
-    let matches = vec![0, 0, 0, 0, 0, 10, 0, 0];
-    let payload_bytes_per_morsel = 3 * 1024 * 1024;
-
-    let sched_adap = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
-    let obj_adap =
-        sched_adap.register(ObjectSpec::object_storage("s3://bucket/sel-adap.vortex", None));
-    let (plan_adap, payload_base, payload_decodes) = build_q6_columnar_plan(
-        obj_adap,
-        num_morsels,
-        rows_per_morsel,
-        &matches,
-        payload_bytes_per_morsel,
-    );
-    let bp_adap = compile_q6_blueprint(&plan_adap)?;
-    let mut drv_adap = SimulatedStorageDriver::s3_50ms();
-    let out_adap = drive_simulated_scan(
-        plan_adap,
-        bp_adap,
-        sched_adap,
-        ScanOptions::new(),
-        &mut drv_adap,
-        payload_base,
-    )?;
-
-    assert_eq!(out_adap.rows_out.len(), 10);
-    assert_eq!(
-        out_adap.telemetry.fused_single_rtt_morsels, 0,
-        "selective 2 MiB/morsel query on 50 ms S3 must stay 2-RTT across all 8 morsels"
-    );
-    assert_eq!(
-        out_adap.telemetry.late_mat_morsels,
-        u64::try_from(num_morsels).unwrap_or(0)
-    );
-    // ZERO payload I/O on all 7 filtered-out morsels: only Morsel 5's 2 MiB payload is ever read!
-    assert_eq!(
-        out_adap.payload_bytes_fetched, payload_bytes_per_morsel,
-        "must fetch payload ONLY for the 1 matching morsel (0 payload I/O on the 7 empty morsels)"
-    );
-    for (m_idx, dec) in payload_decodes.iter().enumerate() {
-        let expected_decodes = usize::from(m_idx == 5);
-        assert_eq!(dec.load(Ordering::Relaxed), expected_decodes);
+        // Every morsel in `Adaptive` pipelined together in 1 single 50 ms RTT wave, whereas `AlwaysLate`
+        // paid sequential 50 ms RTTs for filter1 -> filter2 -> filter3 -> payload!
+        assert!(
+            out_adap.io.rtt_waves < out_late.io.rtt_waves,
+            "adaptive RTT waves ({}) must beat AlwaysLate ({})",
+            out_adap.io.rtt_waves,
+            out_late.io.rtt_waves
+        );
+        assert_eq!(
+            out_adap.io.rtt_waves, 1,
+            "entire 4-morsel S3 scan must collapse into 1 pipelined RTT wave"
+        );
+        assert!(
+            out_adap.io.physical_gets < out_late.io.physical_gets,
+            "fusing all 3 filter cols into Wave 1 lets IoScheduler coalesce them into fewer GETs ({} vs {})",
+            out_adap.io.physical_gets,
+            out_late.io.physical_gets
+        );
+        assert!(
+            out_adap.io.simulated_wall_ns * 2 <= out_late.io.simulated_wall_ns,
+            "simulated S3 wall time must drop >2x (adaptive={} ms vs late={} ms)",
+            out_adap.io.simulated_wall_ns / 1_000_000,
+            out_late.io.simulated_wall_ns / 1_000_000
+        );
+        Ok(())
     }
 
-    // Compare against `AlwaysFuseSingleRtt` to prove 2-RTT transfers 8x less payload data AND
-    // finishes in lower simulated wall time!
-    let sched_fuse = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
-    let obj_fuse =
-        sched_fuse.register(ObjectSpec::object_storage("s3://bucket/sel-fuse.vortex", None));
-    let (plan_fuse, _, _) = build_q6_columnar_plan(
-        obj_fuse,
-        num_morsels,
-        rows_per_morsel,
-        &matches,
-        payload_bytes_per_morsel,
-    );
-    let bp_fuse = compile_q6_blueprint(&plan_fuse)?;
-    let mut drv_fuse = SimulatedStorageDriver::s3_50ms();
-    let out_fuse = drive_simulated_scan(
-        plan_fuse,
-        bp_fuse,
-        sched_fuse,
-        ScanOptions::new()
-            .with_late_materialization_mode(LateMaterializationMode::AlwaysFuseSingleRtt),
-        &mut drv_fuse,
-        payload_base,
-    )?;
-    assert_eq!(out_fuse.rows_out, out_adap.rows_out);
-    assert_eq!(
-        out_fuse.payload_bytes_fetched,
-        payload_bytes_per_morsel * u64::try_from(num_morsels).unwrap_or(0)
-    );
-    assert!(
-        out_adap.io.simulated_wall_ns < out_fuse.io.simulated_wall_ns,
-        "2-RTT late-mat ({} ms) must beat AlwaysFuseSingleRtt ({} ms) on selective large-payload S3 query",
-        out_adap.io.simulated_wall_ns / 1_000_000,
-        out_fuse.io.simulated_wall_ns / 1_000_000
-    );
-    Ok(())
-}
+    #[test]
+    fn s3_50ms_moderate_selectivity_large_payload_warms_ewma_and_fuses_to_1rtt() -> VortexResult<()>
+    {
+        let num_morsels = 8;
+        let rows_per_morsel = 1_024;
+        // Moderate ~25% selectivity (`256 / 1024` rows) across 8 morsels, large 1.5 MiB payload per
+        // morsel on standard default `ObjectSpec::object_storage` (`50 ms` RTT, `100 MiB/s` bandwidth,
+        // `16 MiB` coalesce window) for TPC-H Q6 3-conjunct filter (`shipdate`, `discount`, `quantity`):
+        // - Wave 1 (cold EWMA probe wave) admits Morsels 0..1 in 2-RTT, evaluates the filter columns,
+        //   and warms `ConjunctEwmaTable`.
+        // - Wave 2 immediately expands to the full `16 MiB` S3 coalesce window, observes moderate
+        //   EWMA selectivity (`expected_saved_bytes ≈ 0`), and fuses all 6 remaining morsels (`Morsels 2..7`)
+        //   together into **1 single 1-RTT wave**, beating `AlwaysLate` on RTT waves and simulated
+        //   50 ms S3 wall time!
+        let matches = vec![680_usize; num_morsels];
+        let payload_bytes_per_morsel = 3 * 512 * 1024;
+        let limits = IoLimits::object_storage();
 
-#[test]
-fn local_nvme_and_default_in_memory_objects_stay_late_materialized_without_regression()
--> VortexResult<()> {
-    let num_morsels = 4;
-    let rows_per_morsel = 1_024;
-    // Even with small 64 KiB payload and high 50% selectivity on Morsels 0..2 (and 0% on Morsel 3),
-    // local NVMe (50 µs RTT) and default in-memory objects (0 ns RTT) MUST stay 100% late-materialized!
-    let matches = vec![512, 512, 512, 0];
-    let payload_bytes_per_morsel = 64 * 1024;
+        let sched_late = Arc::new(IoScheduler::new(limits, None));
+        let obj_late = sched_late.register(ObjectSpec::object_storage(
+            "s3://bucket/mod-late.vortex",
+            None,
+        ));
+        let (plan_late, payload_base, _) = build_q6_columnar_plan(
+            obj_late,
+            num_morsels,
+            rows_per_morsel,
+            &matches,
+            payload_bytes_per_morsel,
+        );
+        let bp_late = compile_q6_blueprint(&plan_late)?;
+        let mut drv_late = SimulatedStorageDriver::s3_50ms();
+        let out_late = drive_simulated_scan(
+            plan_late,
+            bp_late,
+            sched_late,
+            ScanOptions::new().with_late_materialization_mode(LateMaterializationMode::AlwaysLate),
+            &mut drv_late,
+            payload_base,
+        )?;
 
-    for is_nvme in [true, false] {
-        let sched = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
-        let obj = if is_nvme {
-            sched.register(ObjectSpec::nvme("/mnt/nvme/table.vortex", None))
-        } else {
-            sched.register(ObjectSpec::new(
-                ObjectIdentity::named("mem://table"),
-                64,
-                None,
-                None,
-            ))
-        };
+        let sched_adap = Arc::new(IoScheduler::new(limits, None));
+        let obj_adap = sched_adap.register(ObjectSpec::object_storage(
+            "s3://bucket/mod-adap.vortex",
+            None,
+        ));
+        let (plan_adap, _, _) = build_q6_columnar_plan(
+            obj_adap,
+            num_morsels,
+            rows_per_morsel,
+            &matches,
+            payload_bytes_per_morsel,
+        );
+        let bp_adap = compile_q6_blueprint(&plan_adap)?;
+        let mut drv_adap = SimulatedStorageDriver::s3_50ms();
+        let out_adap = drive_simulated_scan(
+            plan_adap,
+            bp_adap,
+            sched_adap,
+            ScanOptions::new(),
+            &mut drv_adap,
+            payload_base,
+        )?;
+
+        assert_eq!(out_adap.rows_out, out_late.rows_out);
+        assert_eq!(out_adap.rows_out.len(), num_morsels * 680);
+        assert_eq!(
+            out_adap.telemetry.fused_single_rtt_morsels, 6,
+            "after Wave 1 (Morsels 0..1) warms EWMA, all 6 remaining morsels must fuse into 1-RTT"
+        );
+        assert!(
+            out_adap.io.rtt_waves < out_late.io.rtt_waves,
+            "adaptive RTT waves ({}) must beat AlwaysLate ({})",
+            out_adap.io.rtt_waves,
+            out_late.io.rtt_waves
+        );
+        assert!(
+            out_adap.io.simulated_wall_ns < out_late.io.simulated_wall_ns,
+            "simulated S3 wall time must beat AlwaysLate ({} ms vs {} ms)",
+            out_adap.io.simulated_wall_ns / 1_000_000,
+            out_late.io.simulated_wall_ns / 1_000_000
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn s3_50ms_highly_selective_large_payload_stays_2rtt_with_zero_pruned_payload_io()
+    -> VortexResult<()> {
+        let num_morsels = 8;
+        let rows_per_morsel = 1_024;
+        // ~0.12% global selectivity: only Morsel 5 has 10 matching rows (~1%); Morsels 0..4 and 6..7
+        // have 0 matching rows! Large 3 MiB payload per morsel on 50 ms / 100 MiB/s S3 (`24 MiB` total
+        // payload): reading all 8 payloads wastes `21 MiB` (`210 ms` of S3 bandwidth!), whereas 2-RTT
+        // late materialization reads only `3 MiB` (`30 ms` bandwidth) and skips all 7 empty morsels!
+        let matches = vec![0, 0, 0, 0, 0, 10, 0, 0];
+        let payload_bytes_per_morsel = 3 * 1024 * 1024;
+
+        let sched_adap = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
+        let obj_adap = sched_adap.register(ObjectSpec::object_storage(
+            "s3://bucket/sel-adap.vortex",
+            None,
+        ));
+        let (plan_adap, payload_base, payload_decodes) = build_q6_columnar_plan(
+            obj_adap,
+            num_morsels,
+            rows_per_morsel,
+            &matches,
+            payload_bytes_per_morsel,
+        );
+        let bp_adap = compile_q6_blueprint(&plan_adap)?;
+        let mut drv_adap = SimulatedStorageDriver::s3_50ms();
+        let out_adap = drive_simulated_scan(
+            plan_adap,
+            bp_adap,
+            sched_adap,
+            ScanOptions::new(),
+            &mut drv_adap,
+            payload_base,
+        )?;
+
+        assert_eq!(out_adap.rows_out.len(), 10);
+        assert_eq!(
+            out_adap.telemetry.fused_single_rtt_morsels, 0,
+            "selective 2 MiB/morsel query on 50 ms S3 must stay 2-RTT across all 8 morsels"
+        );
+        assert_eq!(
+            out_adap.telemetry.late_mat_morsels,
+            u64::try_from(num_morsels).unwrap_or(0)
+        );
+        // ZERO payload I/O on all 7 filtered-out morsels: only Morsel 5's 2 MiB payload is ever read!
+        assert_eq!(
+            out_adap.payload_bytes_fetched, payload_bytes_per_morsel,
+            "must fetch payload ONLY for the 1 matching morsel (0 payload I/O on the 7 empty morsels)"
+        );
+        for (m_idx, dec) in payload_decodes.iter().enumerate() {
+            let expected_decodes = usize::from(m_idx == 5);
+            assert_eq!(dec.load(Ordering::Relaxed), expected_decodes);
+        }
+
+        // Compare against `AlwaysFuseSingleRtt` to prove 2-RTT transfers 8x less payload data AND
+        // finishes in lower simulated wall time!
+        let sched_fuse = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
+        let obj_fuse = sched_fuse.register(ObjectSpec::object_storage(
+            "s3://bucket/sel-fuse.vortex",
+            None,
+        ));
+        let (plan_fuse, _, _) = build_q6_columnar_plan(
+            obj_fuse,
+            num_morsels,
+            rows_per_morsel,
+            &matches,
+            payload_bytes_per_morsel,
+        );
+        let bp_fuse = compile_q6_blueprint(&plan_fuse)?;
+        let mut drv_fuse = SimulatedStorageDriver::s3_50ms();
+        let out_fuse = drive_simulated_scan(
+            plan_fuse,
+            bp_fuse,
+            sched_fuse,
+            ScanOptions::new()
+                .with_late_materialization_mode(LateMaterializationMode::AlwaysFuseSingleRtt),
+            &mut drv_fuse,
+            payload_base,
+        )?;
+        assert_eq!(out_fuse.rows_out, out_adap.rows_out);
+        assert_eq!(
+            out_fuse.payload_bytes_fetched,
+            payload_bytes_per_morsel * u64::try_from(num_morsels).unwrap_or(0)
+        );
+        assert!(
+            out_adap.io.simulated_wall_ns < out_fuse.io.simulated_wall_ns,
+            "2-RTT late-mat ({} ms) must beat AlwaysFuseSingleRtt ({} ms) on selective large-payload S3 query",
+            out_adap.io.simulated_wall_ns / 1_000_000,
+            out_fuse.io.simulated_wall_ns / 1_000_000
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn local_nvme_and_default_in_memory_objects_stay_late_materialized_without_regression()
+    -> VortexResult<()> {
+        let num_morsels = 4;
+        let rows_per_morsel = 1_024;
+        // Even with small 64 KiB payload and high 50% selectivity on Morsels 0..2 (and 0% on Morsel 3),
+        // local NVMe (50 µs RTT) and default in-memory objects (0 ns RTT) MUST stay 100% late-materialized!
+        let matches = vec![512, 512, 512, 0];
+        let payload_bytes_per_morsel = 64 * 1024;
+
+        for is_nvme in [true, false] {
+            let sched = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
+            let obj = if is_nvme {
+                sched.register(ObjectSpec::nvme("/mnt/nvme/table.vortex", None))
+            } else {
+                sched.register(ObjectSpec::new(
+                    ObjectIdentity::named("mem://table"),
+                    64,
+                    None,
+                    None,
+                ))
+            };
+            let (plan, payload_base, _) = build_q6_columnar_plan(
+                obj,
+                num_morsels,
+                rows_per_morsel,
+                &matches,
+                payload_bytes_per_morsel,
+            );
+            let bp = compile_q6_blueprint(&plan)?;
+            let mut drv = SimulatedStorageDriver::nvme_50us();
+            let out =
+                drive_simulated_scan(plan, bp, sched, ScanOptions::new(), &mut drv, payload_base)?;
+
+            assert_eq!(out.rows_out.len(), 3 * 512);
+            assert_eq!(
+                out.telemetry.fused_single_rtt_morsels, 0,
+                "low-RTT object (is_nvme={is_nvme}) must NEVER speculatively fuse payload into Wave 1"
+            );
+            assert_eq!(
+                out.telemetry.late_mat_morsels,
+                u64::try_from(num_morsels).unwrap_or(0)
+            );
+            // Morsel 3 had 0 matching rows -> zero payload bytes read for Morsel 3!
+            assert_eq!(out.payload_bytes_fetched, 3 * payload_bytes_per_morsel);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sans_io_explicit_timestamp_rtt_observation_adapts_live_scan_to_single_rtt()
+    -> VortexResult<()> {
+        let num_morsels = 4;
+        let rows_per_morsel = 1_024;
+        let matches = vec![200_usize; num_morsels];
+        let payload_bytes_per_morsel = 128 * 1024;
+
+        // Register with custom coalesce (< 256 KiB -> inferred NVMe 50 µs initially), then feed
+        // explicit sans-IO `now_ns` transfer samples reporting 60 ms TTFB and 80 MiB/s bandwidth!
+        let sched = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
+        let obj = sched.register(ObjectSpec::new(
+            ObjectIdentity::named("custom://high-rtt-endpoint"),
+            64,
+            Some(CoalesceConfig::new(64 * 1024, 4 * 1024 * 1024)),
+            None,
+        ));
+        assert_eq!(
+            sched.latency_profile(obj),
+            Some(ObjectLatencyProfile::nvme())
+        );
+
+        // Feed 4 explicit sans-IO timestamp observations (0 syscalls, 0 Instant::now()):
+        // dispatch=1_000_000_000 ns, first_byte=+60 ms, complete=+70 ms over 800 KiB (~80 MiB/s).
+        for i in 0..4_u64 {
+            let base = 1_000_000_000 + i * 100_000_000;
+            sched.observe_transfer_sample_ns(
+                obj,
+                base,
+                base + 60_000_000,
+                base + 70_000_000,
+                800 * 1024,
+            );
+        }
+        let learned = sched
+            .latency_profile(obj)
+            .unwrap_or_else(ObjectLatencyProfile::in_memory);
+        assert!(
+            learned.rtt_ns >= 40_000_000,
+            "EWMA RTT must converge toward 60 ms from explicit sans-IO timestamps: {learned:?}"
+        );
+
         let (plan, payload_base, _) = build_q6_columnar_plan(
             obj,
             num_morsels,
@@ -710,98 +804,24 @@ fn local_nvme_and_default_in_memory_objects_stay_late_materialized_without_regre
             payload_bytes_per_morsel,
         );
         let bp = compile_q6_blueprint(&plan)?;
-        let mut drv = SimulatedStorageDriver::nvme_50us();
+        let gate = LateMatCostGate::new();
+        let mut drv = SimulatedStorageDriver::s3_50ms();
         let out = drive_simulated_scan(
             plan,
             bp,
             sched,
-            ScanOptions::new(),
+            ScanOptions::new().with_late_mat_gate(gate),
             &mut drv,
             payload_base,
         )?;
 
-        assert_eq!(out.rows_out.len(), 3 * 512);
+        assert_eq!(out.rows_out.len(), num_morsels * 200);
         assert_eq!(
-            out.telemetry.fused_single_rtt_morsels, 0,
-            "low-RTT object (is_nvme={is_nvme}) must NEVER speculatively fuse payload into Wave 1"
+            out.telemetry.fused_single_rtt_morsels,
+            u64::try_from(num_morsels).unwrap_or(0),
+            "learned 60 ms RTT profile must trigger 1-RTT fusion across all morsels"
         );
-        assert_eq!(
-            out.telemetry.late_mat_morsels,
-            u64::try_from(num_morsels).unwrap_or(0)
-        );
-        // Morsel 3 had 0 matching rows -> zero payload bytes read for Morsel 3!
-        assert_eq!(out.payload_bytes_fetched, 3 * payload_bytes_per_morsel);
+        assert_eq!(out.io.rtt_waves, 1);
+        Ok(())
     }
-    Ok(())
-}
-
-#[test]
-fn sans_io_explicit_timestamp_rtt_observation_adapts_live_scan_to_single_rtt() -> VortexResult<()> {
-    let num_morsels = 4;
-    let rows_per_morsel = 1_024;
-    let matches = vec![200_usize; num_morsels];
-    let payload_bytes_per_morsel = 128 * 1024;
-
-    // Register with custom coalesce (< 256 KiB -> inferred NVMe 50 µs initially), then feed
-    // explicit sans-IO `now_ns` transfer samples reporting 60 ms TTFB and 80 MiB/s bandwidth!
-    let sched = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
-    let obj = sched.register(ObjectSpec::new(
-        ObjectIdentity::named("custom://high-rtt-endpoint"),
-        64,
-        Some(CoalesceConfig::new(64 * 1024, 4 * 1024 * 1024)),
-        None,
-    ));
-    assert_eq!(
-        sched.latency_profile(obj),
-        Some(ObjectLatencyProfile::nvme())
-    );
-
-    // Feed 4 explicit sans-IO timestamp observations (0 syscalls, 0 Instant::now()):
-    // dispatch=1_000_000_000 ns, first_byte=+60 ms, complete=+70 ms over 800 KiB (~80 MiB/s).
-    for i in 0..4_u64 {
-        let base = 1_000_000_000 + i * 100_000_000;
-        sched.observe_transfer_sample_ns(
-            obj,
-            base,
-            base + 60_000_000,
-            base + 70_000_000,
-            800 * 1024,
-        );
-    }
-    let learned = sched
-        .latency_profile(obj)
-        .unwrap_or_else(ObjectLatencyProfile::in_memory);
-    assert!(
-        learned.rtt_ns >= 40_000_000,
-        "EWMA RTT must converge toward 60 ms from explicit sans-IO timestamps: {learned:?}"
-    );
-
-    let (plan, payload_base, _) = build_q6_columnar_plan(
-        obj,
-        num_morsels,
-        rows_per_morsel,
-        &matches,
-        payload_bytes_per_morsel,
-    );
-    let bp = compile_q6_blueprint(&plan)?;
-    let gate = LateMatCostGate::new();
-    let mut drv = SimulatedStorageDriver::s3_50ms();
-    let out = drive_simulated_scan(
-        plan,
-        bp,
-        sched,
-        ScanOptions::new().with_late_mat_gate(gate),
-        &mut drv,
-        payload_base,
-    )?;
-
-    assert_eq!(out.rows_out.len(), num_morsels * 200);
-    assert_eq!(
-        out.telemetry.fused_single_rtt_morsels,
-        u64::try_from(num_morsels).unwrap_or(0),
-        "learned 60 ms RTT profile must trigger 1-RTT fusion across all morsels"
-    );
-    assert_eq!(out.io.rtt_waves, 1);
-    Ok(())
-}
 }

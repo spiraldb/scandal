@@ -416,7 +416,11 @@ impl VortexZonePruner {
                     &mut exec_ctx,
                 )
             {
-                for (z, f) in falsified.iter_mut().enumerate().take(nzones.min(mask.len())) {
+                for (z, f) in falsified
+                    .iter_mut()
+                    .enumerate()
+                    .take(nzones.min(mask.len()))
+                {
                     if mask.value(z) {
                         *f = true;
                     }

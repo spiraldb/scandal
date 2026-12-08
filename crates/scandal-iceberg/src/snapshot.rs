@@ -14,8 +14,8 @@ use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
 use scandal::compile::{EvidenceEvaluator, ZoneStats};
 use scandal::io::{IoLimits, IoScheduler};
 use scandal::plan::{
-    DeleteSource, EvidenceSource, FieldMask, FieldMaskOps, IoCx, LazyNode, Plan, RowSet,
-    ScanQuery, ZoneBounds,
+    DeleteSource, EvidenceSource, FieldMask, FieldMaskOps, IoCx, LazyNode, Plan, RowSet, ScanQuery,
+    ZoneBounds,
 };
 
 /// Iceberg manifest content kind.
@@ -124,11 +124,12 @@ impl EvidenceSource for DataFileKeyEvidence {
         };
         let is_key_col = match fp.parts() {
             [] if !self.root_dtype.is_struct() => true,
-            [Field::Name(name)] => self
-                .root_dtype
-                .as_struct_fields_opt()
-                .and_then(|sf| sf.find(name))
-                == Some(0),
+            [Field::Name(name)] => {
+                self.root_dtype
+                    .as_struct_fields_opt()
+                    .and_then(|sf| sf.find(name))
+                    == Some(0)
+            }
             _ => false,
         };
         if !is_key_col {
@@ -171,7 +172,11 @@ impl IcebergSnapshotNode {
         }
     }
 
-    fn is_pruned_by_query_filters(&self, entry: &DataFileEntry, filters: &[BoundExpression]) -> bool {
+    fn is_pruned_by_query_filters(
+        &self,
+        entry: &DataFileEntry,
+        filters: &[BoundExpression],
+    ) -> bool {
         if filters.is_empty() || (entry.min_key.is_none() && entry.max_key.is_none()) {
             return false;
         }

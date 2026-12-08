@@ -1085,7 +1085,8 @@ fn build_composite_struct_array(rows: &[CompositeLsmRow]) -> VortexResult<Struct
     .into_array();
     let ts_arr = PrimitiveArray::from_option_iter(rows.iter().map(|r| r.ts)).into_array();
     let seq_arr = PrimitiveArray::from_option_iter(rows.iter().map(|r| r.seq)).into_array();
-    let amt_arr = DecimalArray::from_iter(rows.iter().map(|r| r.amount_cents), dec_dtype).into_array();
+    let amt_arr =
+        DecimalArray::from_iter(rows.iter().map(|r| r.amount_cents), dec_dtype).into_array();
     let payload_arr = VarBinViewArray::from_iter(
         rows.iter().map(|r| r.payload.as_deref()),
         DType::Utf8(Nullability::Nullable),
@@ -1100,7 +1101,10 @@ fn build_composite_struct_array(rows: &[CompositeLsmRow]) -> VortexResult<Struct
     )
 }
 
-fn decode_composite_rows(arr: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Vec<CompositeLsmRow>> {
+fn decode_composite_rows(
+    arr: &ArrayRef,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Vec<CompositeLsmRow>> {
     use vortex_array::arrays::DecimalArray;
     use vortex_array::arrays::decimal::DecimalArrayExt;
 
@@ -1163,7 +1167,6 @@ fn decode_composite_rows(arr: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult
 
 #[test]
 fn composite_vortex_row_merge_policies_mixed_nulls_and_passthrough_soundness() -> VortexResult<()> {
-
     let session = make_vortex_session();
     let mut ctx = session.create_execution_ctx();
     let zone_rows = 64usize;
@@ -1356,9 +1359,7 @@ fn composite_vortex_row_merge_policies_mixed_nulls_and_passthrough_soundness() -
                 tagged.push((s_idx, row.clone()));
             }
         }
-        tagged.sort_by(|(sa, ra), (sb, rb)| {
-            cmp_composite_oracle(ra, rb).then_with(|| sa.cmp(sb))
-        });
+        tagged.sort_by(|(sa, ra), (sb, rb)| cmp_composite_oracle(ra, rb).then_with(|| sa.cmp(sb)));
 
         match policy {
             MergePolicy::KeepAll => tagged.into_iter().map(|(_, r)| r).collect(),
@@ -1426,7 +1427,10 @@ fn composite_vortex_row_merge_policies_mixed_nulls_and_passthrough_soundness() -
 
         let mem_driver = MemoryObjectDriver::new();
         for (i, (_, buf)) in files.iter().enumerate() {
-            mem_driver.insert(pt_sources[i].object_id, bytes::Bytes::copy_from_slice(buf.as_slice()));
+            mem_driver.insert(
+                pt_sources[i].object_id,
+                bytes::Bytes::copy_from_slice(buf.as_slice()),
+            );
         }
 
         let writer = VortexPassthroughWriter::try_with_zone_block_rows(
@@ -1585,10 +1589,7 @@ fn composite_low_cardinality_dict_layout_passthrough_writer_roundtrip() -> Vorte
             let out_p = out_path.clone();
             async move {
                 let writer = VortexPassthroughWriter::try_with_zone_block_rows(
-                    sess,
-                    pt_sources,
-                    dtype,
-                    zone_rows,
+                    sess, pt_sources, dtype, zone_rows,
                 )?;
                 let mut out_buf = ByteBufferMut::empty();
                 let res = writer

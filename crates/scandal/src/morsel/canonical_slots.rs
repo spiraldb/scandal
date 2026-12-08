@@ -491,9 +491,8 @@ mod tests {
             )
             .into_array();
 
-            let canon = slots.get_or_insert_with(colliding_id, &values, |v| {
-                VortexResult::Ok(v.clone())
-            })?;
+            let canon =
+                slots.get_or_insert_with(colliding_id, &values, |v| VortexResult::Ok(v.clone()))?;
             assert_eq!(
                 canon.len(),
                 expected_len,
@@ -571,8 +570,8 @@ mod tests {
 
         // 3. Subsequent retry with the exact same keys succeeds, and `clear()` purges all 3 tables.
         let _ = slots.get_or_insert_with(share_id, &values, |v| VortexResult::Ok(v.clone()))?;
-        let _ =
-            slots.get_or_decode_values(share_id, &dummy_plan, || VortexResult::Ok(values.clone()))?;
+        let _ = slots
+            .get_or_decode_values(share_id, &dummy_plan, || VortexResult::Ok(values.clone()))?;
         let _ = slots.eval_or_insert_with(&values, &expr, |v| VortexResult::Ok(v.clone()))?;
         assert!(!slots.is_empty());
         assert_eq!(slots.len(), 1);

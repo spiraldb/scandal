@@ -25,11 +25,11 @@ use parquet::arrow::ProjectionMask;
 #[allow(deprecated)]
 use parquet::arrow::async_reader::{ParquetObjectReader, ParquetRecordBatchStreamBuilder};
 use scandal::compile::Blueprint;
+use scandal::host::{HostIoDriver, ObjectStoreDriver};
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, CompareOperator, FloatOrder, NumericalAggregateOpts,
     ScalarCompareMode, and, col, compare_with_mode, gt_eq, like, lit,
 };
-use scandal::host::{HostIoDriver, ObjectStoreDriver};
 use scandal::{
     ByteRead, ColMask, FieldId, IoCx, IoLimits, IoScheduler, ObjectSpec, OrderMode, Progress,
     ReadResult, Scan,
@@ -881,8 +881,8 @@ fn run_nvme_worker_blocking(
     loop {
         let step_t0 = Instant::now();
         let step = w.step()?;
-        cpu_ns = cpu_ns
-            .saturating_add(u64::try_from(step_t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        cpu_ns =
+            cpu_ns.saturating_add(u64::try_from(step_t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
         match step {
             Progress::Batch(arr) => {
                 let arrow = arr.execute_arrow(Some(target_field), &mut exec_ctx)?;
@@ -1140,8 +1140,7 @@ async fn run_scandal_cloud_to_arrow(
     let mut total_io = 0_u64;
     for h in handles {
         let (rows_emitted, cpu_ns, wait_ns, arrow_rows) = h.await??;
-        total_rows =
-            total_rows.saturating_add(u64::try_from(arrow_rows).unwrap_or(rows_emitted));
+        total_rows = total_rows.saturating_add(u64::try_from(arrow_rows).unwrap_or(rows_emitted));
         total_cpu = total_cpu.saturating_add(cpu_ns);
         total_io = total_io.saturating_add(wait_ns);
     }

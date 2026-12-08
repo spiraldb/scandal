@@ -96,6 +96,10 @@ impl PartialOrd for DynamicValue {
         }
     }
 }
+use scandal::plan::{
+    Arity, ChildName, ExecutionArgs, FloatOrder, ScalarCompareMode, ScalarFnExprExt, ScalarFnId,
+    ScalarFnVTable,
+};
 use vortex::expr::dynamic_expression;
 use vortex::functions::between::find_between;
 use vortex::functions::dynamic_expression::{DynamicExpressionSource, input_field_name};
@@ -112,10 +116,6 @@ use vortex_datafusion::convert::{DefaultExpressionConverter, ExpressionConverter
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_expr::{
     Expression, and_collect, get_item, lit, root, transform::replace as replace_expr,
-};
-use scandal::plan::{
-    Arity, ChildName, ExecutionArgs, FloatOrder, ScalarCompareMode, ScalarFnExprExt, ScalarFnId,
-    ScalarFnVTable,
 };
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
@@ -390,7 +390,8 @@ fn try_unwrap_lossless_col<'a>(
     };
     let (id, field) = try_unwrap_lossless_col(inner, table_schema)?;
     let src_dt = field.data_type();
-    let lossless_str = is_lossless_string_view_cast(src_dt) && is_lossless_string_view_cast(target_dt);
+    let lossless_str =
+        is_lossless_string_view_cast(src_dt) && is_lossless_string_view_cast(target_dt);
     let lossless_bin = matches!(
         src_dt,
         DataType::Binary | DataType::LargeBinary | DataType::BinaryView
@@ -1094,12 +1095,7 @@ impl ScalarFnVTable for DataFusionOpaqueFilterFn {
         Ok(DType::Bool(Nullability::Nullable))
     }
 
-    fn supports(
-        &self,
-        _supports: SupportsFn<'_>,
-        options: &Self::Options,
-        args: &[DType],
-    ) -> bool {
+    fn supports(&self, _supports: SupportsFn<'_>, options: &Self::Options, args: &[DType]) -> bool {
         args.len() == options.input_proj_indices.len()
     }
 
@@ -1252,12 +1248,7 @@ impl DynamicExpressionSource for ScandalDynamicFilterSource {
                     _ => {}
                 }
             }
-            match translate_physical_expr(
-                conj,
-                &self.projection,
-                eff_table_schema,
-                &self.session,
-            ) {
+            match translate_physical_expr(conj, &self.projection, eff_table_schema, &self.session) {
                 TranslatedFilter::Exact(pred) | TranslatedFilter::Inexact(pred) => {
                     parts.push(pred.expr().clone());
                     continue;

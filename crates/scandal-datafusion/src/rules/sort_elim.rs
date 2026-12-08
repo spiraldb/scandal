@@ -347,8 +347,7 @@ fn try_eliminate_sort(
             forward_intra_proven,
             all_intra_asc,
             all_intra_desc,
-        )
-    {
+        ) {
         Some((OrderMode::RowOrdered, !forward_intra_proven))
     } else if allow_reverse
         && check_zone_sequence(
@@ -369,7 +368,14 @@ fn try_eliminate_sort(
         return Ok(None);
     };
 
+    // Guard single-batch intra-zone sort memory: if any unsorted zone exceeds 256K rows,
+    // keep DataFusion's spillable `SortExec` instead of sorting an unbounded batch in RAM.
+    if verify_intra_zone && zones.iter().any(|z| z.row_count > 262_144) {
+        return Ok(None);
+    }
+
     let can_push_limit_to_scan = eff_fetch.is_some()
+        && !verify_intra_zone
         && !has_residual_filter
         && !scandal.has_inexact_pushed_filter()
         && scandal.dynamic_filters().is_empty();
@@ -808,29 +814,27 @@ fn extract_vortex_file_zones(
         return None;
     };
 
-    let file_is_sorted = footer
-        .statistics()
-        .and_then(|fs| {
-            let sf = root.dtype().as_struct_fields_opt()?;
-            let fname = sf.field_name(col.0)?;
-            let fp = FieldPath::from_name(fname.clone());
-            let (agg_stats, _) = fs.get_by_path(&fp)?;
-            let fn_sorted = Stat::IsSorted
-                .aggregate_fn()
-                .and_then(|f| match agg_stats.get(&f) {
-                    VxPrecision::Exact(s) => s.as_bool_opt()?.value(),
-                    _ => None,
-                })
-                .unwrap_or(false);
-            let fn_strict = Stat::IsStrictSorted
-                .aggregate_fn()
-                .and_then(|f| match agg_stats.get(&f) {
-                    VxPrecision::Exact(s) => s.as_bool_opt()?.value(),
-                    _ => None,
-                })
-                .unwrap_or(false);
-            (fn_sorted || fn_strict).then_some(false)
-        });
+    let file_is_sorted = footer.statistics().and_then(|fs| {
+        let sf = root.dtype().as_struct_fields_opt()?;
+        let fname = sf.field_name(col.0)?;
+        let fp = FieldPath::from_name(fname.clone());
+        let (agg_stats, _) = fs.get_by_path(&fp)?;
+        let fn_sorted = Stat::IsSorted
+            .aggregate_fn()
+            .and_then(|f| match agg_stats.get(&f) {
+                VxPrecision::Exact(s) => s.as_bool_opt()?.value(),
+                _ => None,
+            })
+            .unwrap_or(false);
+        let fn_strict = Stat::IsStrictSorted
+            .aggregate_fn()
+            .and_then(|f| match agg_stats.get(&f) {
+                VxPrecision::Exact(s) => s.as_bool_opt()?.value(),
+                _ => None,
+            })
+            .unwrap_or(false);
+        (fn_sorted || fn_strict).then_some(false)
+    });
 
     if let Some(zoned) = field_layout.as_opt::<Zoned>() {
         let zl = zoned
@@ -847,7 +851,9 @@ fn extract_vortex_file_zones(
             return None;
         }
         let parts = match flat.array_tree() {
-            Some(tree) => SerializedArray::from_flatbuffer_and_segment(tree.clone(), handle).ok()?,
+            Some(tree) => {
+                SerializedArray::from_flatbuffer_and_segment(tree.clone(), handle).ok()?
+            }
             None => SerializedArray::try_from(handle).ok()?,
         };
         let arr = parts
@@ -905,8 +911,7 @@ fn extract_vortex_file_zones(
                     .and_then(|c| c.execute_scalar(z, &mut ctx).ok())
                     .and_then(|s| scalar_u64(&s))
             };
-            let zone_is_sorted_asc = bool_at(is_sorted_c.as_ref(), z, &mut ctx)
-                .unwrap_or(false)
+            let zone_is_sorted_asc = bool_at(is_sorted_c.as_ref(), z, &mut ctx).unwrap_or(false)
                 || bool_at(is_strict_c.as_ref(), z, &mut ctx).unwrap_or(false);
             let intra_dir = declared_dir_opt
                 .or(file_is_sorted)
@@ -1111,8 +1116,8 @@ pub(crate) fn ensure_batch_sorted(
             options: Some(se.options),
         });
     }
-    let indices =
-        lexsort_to_indices(&sort_cols, None).map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
+    let indices = lexsort_to_indices(&sort_cols, None)
+        .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
     let already_identity = indices.null_count() == 0
         && indices
             .values()

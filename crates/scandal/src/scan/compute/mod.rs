@@ -32,7 +32,9 @@ use crate::sync::{SpanGuard, Waiter};
 use super::frontier::{Lease, SatisfactionVec};
 use super::unnest::{UnnestFinalPlan, UnnestListTarget, UnnestOffsetsPlan};
 
-pub(crate) use self::decode::{decode_column_plan, decode_plan_at_plan_path, decode_plan_with_masks};
+pub(crate) use self::decode::{
+    decode_column_plan, decode_plan_at_plan_path, decode_plan_with_masks,
+};
 pub(crate) use self::filter::{
     apply_dict_codes_filter, apply_residual_filters_to_decoded, cache_remaining_filter_cols,
     eval_conjunct_mask, eval_dict_values_mask,

@@ -80,8 +80,6 @@ use vortex::layout::segments::SegmentSource;
 use vortex::metrics::Label;
 use vortex::scan::selection::Selection;
 use vortex::session::VortexSession;
-use vortex_datafusion::VortexAccessPlan;
-use vortex_datafusion::VortexTableOptions;
 use vortex_datafusion::_scan_engine::CacheScope;
 use vortex_datafusion::_scan_engine::CachedVortexMetadata;
 use vortex_datafusion::_scan_engine::FilePruner;
@@ -91,6 +89,8 @@ use vortex_datafusion::_scan_engine::PATH_LABEL;
 use vortex_datafusion::_scan_engine::RowIndex;
 use vortex_datafusion::_scan_engine::shared_segment_source;
 use vortex_datafusion::_scan_engine::to_record_batch;
+use vortex_datafusion::VortexAccessPlan;
+use vortex_datafusion::VortexTableOptions;
 use vortex_utils::aliases::hash_map::HashMap;
 use vortex_utils::aliases::hash_set::HashSet;
 use vortex_utils::parallelism::get_available_parallelism;
@@ -207,10 +207,7 @@ pub(crate) struct SharedV3FileScans {
 }
 
 impl SharedV3FileScans {
-    pub(super) fn attach(
-        slot: &Mutex<Vec<Weak<Self>>>,
-        args: SharedV3AttachArgs<'_>,
-    ) -> Arc<Self> {
+    pub(super) fn attach(slot: &Mutex<Vec<Weak<Self>>>, args: SharedV3AttachArgs<'_>) -> Arc<Self> {
         let fingerprint = execution_fingerprint(&args);
         let mut guard = slot.lock();
         guard.retain(|weak| weak.strong_count() > 0);
@@ -730,9 +727,7 @@ async fn init_single_file_table_scan(
         .await
         .map_err(|e| exec_datafusion_err!("Failed to open Vortex file {e}"))?;
 
-    if !footer_cache_hit
-        && let Some(cache) = &opener.file_metadata_cache
-    {
+    if !footer_cache_hit && let Some(cache) = &opener.file_metadata_cache {
         cache.put(
             file.path(),
             CachedFileMetadataEntry::new(
@@ -1007,8 +1002,7 @@ async fn init_multi_file_table_scan(
     }
     let io_poller = SharedIoPoller::for_scheduler(Arc::clone(&scheduler), io_driver);
     let native_limit = opener.limit.filter(|_| residual_filter.is_none());
-    let priority_order =
-        build_priority_order(opener.scan_v3_priority_order.as_ref(), &table_dtype);
+    let priority_order = build_priority_order(opener.scan_v3_priority_order.as_ref(), &table_dtype);
     let plan = if native_limit.is_none() && (any_watching_pruner || priority_order.is_some()) {
         VortexQueryPlan::build_ordered_table_plan_with_priority(
             lazy_files,

@@ -92,7 +92,9 @@ async fn main() -> BenchResult {
                 .ok()
                 .map(|root| format!("{root}/data/clickbench_partitioned"))
         })
-        .ok_or("missing ClickBench data dir: pass arg 1, CLICKBENCH_DATA_DIR, or VORTEX_BENCH_DIR")?;
+        .ok_or(
+            "missing ClickBench data dir: pass arg 1, CLICKBENCH_DATA_DIR, or VORTEX_BENCH_DIR",
+        )?;
     let sql_path = std::env::args()
         .nth(2)
         .or_else(|| std::env::var("CLICKBENCH_SQL_PATH").ok())
@@ -101,7 +103,9 @@ async fn main() -> BenchResult {
                 .ok()
                 .map(|root| format!("{root}/sql/clickbench_queries.sql"))
         })
-        .ok_or("missing ClickBench SQL path: pass arg 2, CLICKBENCH_SQL_PATH, or VORTEX_BENCH_DIR")?;
+        .ok_or(
+            "missing ClickBench SQL path: pass arg 2, CLICKBENCH_SQL_PATH, or VORTEX_BENCH_DIR",
+        )?;
     let iters: usize = std::env::args()
         .nth(3)
         .and_then(|s| s.parse().ok())
@@ -145,12 +149,9 @@ async fn main() -> BenchResult {
     let ctx_sc_pq = make_ctx(partitions);
     {
         let cfg = ScandalTableConfig::new().with_io_pump_mode(IoPumpMode::DedicatedThread);
-        let provider = ScandalTableProvider::try_from_local_paths(
-            ScandalFormat::Parquet,
-            pq_files,
-            cfg,
-        )
-        .await?;
+        let provider =
+            ScandalTableProvider::try_from_local_paths(ScandalFormat::Parquet, pq_files, cfg)
+                .await?;
         ctx_sc_pq.register_table("hits", Arc::new(provider))?;
     }
 
@@ -158,12 +159,9 @@ async fn main() -> BenchResult {
     let ctx_sc_vx = make_ctx(partitions);
     {
         let cfg = ScandalTableConfig::new().with_io_pump_mode(IoPumpMode::DedicatedThread);
-        let provider = ScandalTableProvider::try_from_local_paths(
-            ScandalFormat::Vortex,
-            vx_files,
-            cfg,
-        )
-        .await?;
+        let provider =
+            ScandalTableProvider::try_from_local_paths(ScandalFormat::Vortex, vx_files, cfg)
+                .await?;
         ctx_sc_vx.register_table("hits", Arc::new(provider))?;
     }
 

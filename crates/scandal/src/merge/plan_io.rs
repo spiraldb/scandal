@@ -521,7 +521,8 @@ impl MergePlanIo {
                 }
                 let out_len = usize::try_from(rows.len()).unwrap_or(0);
                 let validity = if fields.dtype().is_nullable() {
-                    let mut exec_ctx = ExecutionCtx::new(crate::scan::worker::WORKER_SESSION.clone());
+                    let mut exec_ctx =
+                        ExecutionCtx::new(crate::scan::worker::WORKER_SESSION.clone());
                     match Self::decode_struct_validity(
                         plan,
                         rows,
@@ -537,7 +538,9 @@ impl MergePlanIo {
                     Validity::NonNullable
                 };
                 let fnames: FieldNames = names.into_iter().collect();
-                out_chunks.push(StructArray::try_new(fnames, col_arrays, out_len, validity)?.into_array());
+                out_chunks.push(
+                    StructArray::try_new(fnames, col_arrays, out_len, validity)?.into_array(),
+                );
                 Ok(())
             }
             Plan::List {
@@ -735,7 +738,9 @@ impl MergePlanIo {
                             parts.push(b.into_array());
                         } else {
                             let n = usize::try_from(shifted.len()).unwrap_or(0);
-                            parts.push(BoolArray::from_iter(std::iter::repeat_n(true, n)).into_array());
+                            parts.push(
+                                BoolArray::from_iter(std::iter::repeat_n(true, n)).into_array(),
+                            );
                         }
                     }
                 }

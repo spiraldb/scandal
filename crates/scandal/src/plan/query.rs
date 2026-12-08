@@ -241,15 +241,14 @@ impl ScanQuery {
             }
         }
 
-        let unnest_element_filter =
-            self.unnest_element_filter
-                .as_ref()
-                .and_then(|(path, ef)| match path.parts().split_first() {
-                    Some((Field::Name(first), rest)) if *first == name => {
-                        Some((FieldPath::from(rest.to_vec()), ef.clone()))
-                    }
-                    _ => None,
-                });
+        let unnest_element_filter = self.unnest_element_filter.as_ref().and_then(|(path, ef)| {
+            match path.parts().split_first() {
+                Some((Field::Name(first), rest)) if *first == name => {
+                    Some((FieldPath::from(rest.to_vec()), ef.clone()))
+                }
+                _ => None,
+            }
+        });
 
         let output = self.output.as_ref().and_then(|emit| {
             narrow_emit_to_struct_field(emit, &name, field_dtype, has_opaque_filters)
@@ -536,12 +535,7 @@ fn narrow_emit_to_struct_field(
                         }
                     } else {
                         let mut tmp = Vec::new();
-                        collect_struct_field_projections(
-                            input,
-                            field_name,
-                            field_dtype,
-                            &mut tmp,
-                        );
+                        collect_struct_field_projections(input, field_name, field_dtype, &mut tmp);
                         if !tmp.is_empty() {
                             has_cross_col_agg = true;
                         }
@@ -602,8 +596,10 @@ fn narrow_emit_to_struct_field(
                 // element subfields + any sibling subfields inside `field_name`), while the root
                 // scan executes the actual `UNNEST` + `post_filter` + `projection`.
                 let split = crate::compile::QueryMasks::split_unnest_masks(spec);
-                let sub_masks =
-                    FieldMaskOps::step(&split.physical_root_masks, &Field::Name(field_name.clone()));
+                let sub_masks = FieldMaskOps::step(
+                    &split.physical_root_masks,
+                    &Field::Name(field_name.clone()),
+                );
                 if sub_masks.is_empty() {
                     Some(Emit::Project(BoundExpression::new_root(
                         field_dtype.clone(),
@@ -877,7 +873,9 @@ fn collect_list_element_projections(
         push_unique(out, BoundExpression::new_root(elem_dtype.clone()));
         return;
     }
-    if proj.as_opt::<ListLength>().is_some() && proj.children().len() == 1 && proj.child(0).is_root()
+    if proj.as_opt::<ListLength>().is_some()
+        && proj.children().len() == 1
+        && proj.child(0).is_root()
     {
         return;
     }
@@ -1064,10 +1062,7 @@ mod tests {
         // `post_filter` reads `nested.gate > 10` while `projection` only projects `nested.items.val`!
         let post_filter = gt(get_item("gate", col("nested")), lit(10_i64)).bind(&virtual_dt)?;
         let projection = pack(
-            [(
-                "out_val",
-                get_item("val", get_item("items", col("nested"))),
-            )],
+            [("out_val", get_item("val", get_item("items", col("nested"))))],
             Nullability::NonNullable,
         )
         .bind(&virtual_dt)?;

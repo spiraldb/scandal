@@ -12,6 +12,14 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
 use bytes::Bytes;
+use scandal::compile::Blueprint;
+use scandal::host::{HostIoDriver, LocalFileDriver, MemoryObjectDriver};
+use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
+use scandal::plan::{
+    AggRequest, AggregateFnVTableExt, ColMask, FieldId, FieldPath, IoCx, NumericalAggregateOpts,
+    Plan, bound,
+};
+use scandal::scan::{OrderMode, Progress, Scan};
 use scandal_duckdb_format::{
     DuckDbCatalog, DuckDbDatabase, DuckDbLazyTable, DuckDbOpenOptions, DuckDbSession,
     DuckDbStatValue, DuckDbStats,
@@ -29,14 +37,6 @@ use vortex_array::arrays::{
 };
 use vortex_array::validity::Validity;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
-use scandal::compile::Blueprint;
-use scandal::host::{HostIoDriver, LocalFileDriver, MemoryObjectDriver};
-use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
-use scandal::plan::{
-    AggRequest, AggregateFnVTableExt, ColMask, FieldId, FieldPath, IoCx, NumericalAggregateOpts,
-    Plan, bound,
-};
-use scandal::scan::{OrderMode, Progress, Scan};
 
 const DUCKDB_BIN: &str = "/opt/homebrew/bin/duckdb";
 
@@ -1978,12 +1978,12 @@ fn duckdb_v152_sorted_probe_include_and_exclude_skips_90pct_row_groups_exact_par
 
 #[test]
 fn duckdb_v152_random_probe_row_ids_and_keys_with_pinned_s3fifo_cache_parity() -> VortexResult<()> {
-    use scandal_duckdb_format::DuckDbRandomProbeExt;
     use scandal::budget::S3FifoCache;
     use scandal::kernel::{CoalesceConfig, SortOrder};
     use scandal::probe::random::{
         KeySchema, PointProbeProgress, ProbeWave, RandomProbe, RowAddress,
     };
+    use scandal_duckdb_format::DuckDbRandomProbeExt;
 
     let dir = tempfile::tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
     let db_path = dir.path().join("random_probe.duckdb");
@@ -2383,9 +2383,9 @@ fn duckdb_v152_three_way_merge_passthrough_keepall_lww_combine_and_vortex_mixed_
 -> VortexResult<()> {
     use std::collections::BTreeMap;
 
-    use scandal_duckdb_format::DuckDbMergeExt;
     use scandal::kernel::{MergePolicy, SortOrder};
     use scandal::merge::{CombineMode, Merge, MergeProgress, RunZoneSpanDecoder};
+    use scandal_duckdb_format::DuckDbMergeExt;
     use scandal_vortex::{VortexPlanBuilder, VortexSemiJoinZones};
 
     let dir = tempfile::tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;

@@ -3,7 +3,11 @@
 
 //! End-to-end C ABI tests for `scandal-ffi` over the Arrow C Data Interface.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::tests_outside_test_module)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::tests_outside_test_module
+)]
 
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr;
@@ -96,8 +100,6 @@ fn write_vortex_temp(batch: &RecordBatch) -> NamedTempFile {
     std::fs::write(file.path(), &buf).unwrap();
     file
 }
-
-
 
 #[test]
 fn test_scan_parquet_and_vortex_with_projection_and_limit() {
@@ -259,7 +261,15 @@ fn test_custom_io_callbacks_and_drop() {
 
     let mut ffi_stream = FFI_ArrowArrayStream::empty();
     assert_eq!(
-        scandal_scan_open(rt, tbl, ptr::null(), 0, -1, &raw mut ffi_stream, &raw mut err),
+        scandal_scan_open(
+            rt,
+            tbl,
+            ptr::null(),
+            0,
+            -1,
+            &raw mut ffi_stream,
+            &raw mut err
+        ),
         ScandalStatus::Ok
     );
 
@@ -361,7 +371,14 @@ fn test_probe_random_row_ids() {
     let proj = [c_id.as_ptr(), c_val.as_ptr()];
     let mut probe: *mut ScandalProbe = ptr::null_mut();
     assert_eq!(
-        scandal_probe_open(rt, tbl, proj.as_ptr(), proj.len(), &raw mut probe, &raw mut err),
+        scandal_probe_open(
+            rt,
+            tbl,
+            proj.as_ptr(),
+            proj.len(),
+            &raw mut probe,
+            &raw mut err
+        ),
         ScandalStatus::Ok
     );
 
@@ -439,5 +456,93 @@ fn test_error_handling_null_and_missing_file() {
     );
     assert!(obj_id > 0);
 
+    scandal_runtime_free(rt);
+}
+
+#[test]
+fn test_reordered_duplicate_and_null_projection_guard() {
+    let batch = make_test_batch(64);
+    let vx_file = write_vortex_temp(&batch);
+    let mut err = ScandalError {
+        code: ScandalStatus::Ok,
+        message: ptr::null_mut(),
+    };
+    let mut rt: *mut ScandalRuntime = ptr::null_mut();
+    assert_eq!(
+        scandal_runtime_new(64 * 1024 * 1024, 0, 0, &raw mut rt, &raw mut err),
+        ScandalStatus::Ok
+    );
+    let c_path = CString::new(vx_file.path().to_str().unwrap()).unwrap();
+    let mut tbl: *mut ScandalTable = ptr::null_mut();
+    assert_eq!(
+        scandal_open_vortex_file(rt, c_path.as_ptr(), &raw mut tbl, &raw mut err),
+        ScandalStatus::Ok
+    );
+
+    // 1. Reordered projection ["name", "id"] must emit schema & columns in caller order!
+    let c_name = CString::new("name").unwrap();
+    let c_id = CString::new("id").unwrap();
+    let reordered = [c_name.as_ptr(), c_id.as_ptr()];
+    let mut ffi_stream = FFI_ArrowArrayStream::empty();
+    assert_eq!(
+        scandal_scan_open(
+            rt,
+            tbl,
+            reordered.as_ptr(),
+            reordered.len(),
+            10,
+            &raw mut ffi_stream,
+            &raw mut err,
+        ),
+        ScandalStatus::Ok
+    );
+    let reader = RecordBatchStreamReader::try_new(ffi_stream).unwrap();
+    assert_eq!(reader.schema().field(0).name(), "name");
+    assert_eq!(reader.schema().field(1).name(), "id");
+    let mut total_rows = 0usize;
+    for rb in reader {
+        let rb = rb.unwrap();
+        assert_eq!(rb.schema().field(0).name(), "name");
+        assert_eq!(rb.schema().field(1).name(), "id");
+        let ids = rb.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
+        assert_eq!(ids.len(), rb.num_rows());
+        total_rows += rb.num_rows();
+    }
+    assert_eq!(total_rows, 10);
+
+    // 2. Duplicate projection ["id", "id"] -> InvalidArg.
+    let dup = [c_id.as_ptr(), c_id.as_ptr()];
+    let mut dup_stream = FFI_ArrowArrayStream::empty();
+    assert_eq!(
+        scandal_scan_open(
+            rt,
+            tbl,
+            dup.as_ptr(),
+            dup.len(),
+            -1,
+            &raw mut dup_stream,
+            &raw mut err,
+        ),
+        ScandalStatus::InvalidArg
+    );
+    scandal_error_free(&raw mut err);
+
+    // 3. NULL projected_cols with num_cols > 0 -> InvalidArg.
+    let mut null_stream = FFI_ArrowArrayStream::empty();
+    assert_eq!(
+        scandal_scan_open(
+            rt,
+            tbl,
+            ptr::null(),
+            2,
+            -1,
+            &raw mut null_stream,
+            &raw mut err,
+        ),
+        ScandalStatus::InvalidArg
+    );
+    scandal_error_free(&raw mut err);
+
+    scandal_table_free(tbl);
     scandal_runtime_free(rt);
 }

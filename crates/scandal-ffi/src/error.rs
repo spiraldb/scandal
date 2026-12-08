@@ -91,30 +91,46 @@ where
     }
 }
 
+pub(crate) fn ffi_void_guard<F>(f: F)
+where
+    F: FnOnce(),
+{
+    let _ = catch_unwind(AssertUnwindSafe(f));
+}
+
 #[allow(unsafe_code)]
 pub(crate) unsafe fn cstr_to_str<'a>(ptr: *const c_char, name: &str) -> FfiResult<&'a str> {
     if ptr.is_null() {
-        return Err((ScandalStatus::InvalidArg, format!("{name} must not be null")));
+        return Err((
+            ScandalStatus::InvalidArg,
+            format!("{name} must not be null"),
+        ));
     }
     // SAFETY: Caller guarantees `ptr` points to a valid NUL-terminated C string.
     let cstr = unsafe { CStr::from_ptr(ptr) };
-    cstr.to_str()
-        .map_err(|e| (ScandalStatus::InvalidArg, format!("{name} is not valid UTF-8: {e}")))
+    cstr.to_str().map_err(|e| {
+        (
+            ScandalStatus::InvalidArg,
+            format!("{name} is not valid UTF-8: {e}"),
+        )
+    })
 }
 
 /// Frees the error message inside `err` if non-null and resets it to `NULL`.
 #[unsafe(no_mangle)]
 #[allow(unsafe_code)]
 pub extern "C" fn scandal_error_free(err: *mut ScandalError) {
-    if err.is_null() {
-        return;
-    }
-    // SAFETY: `err` is non-null and points to a valid `ScandalError`.
-    unsafe {
-        if !(*err).message.is_null() {
-            drop(CString::from_raw((*err).message));
-            (*err).message = ptr::null_mut();
+    ffi_void_guard(|| {
+        if err.is_null() {
+            return;
         }
-        (*err).code = ScandalStatus::Ok;
-    }
+        // SAFETY: `err` is non-null and points to a valid `ScandalError`.
+        unsafe {
+            if !(*err).message.is_null() {
+                drop(CString::from_raw((*err).message));
+                (*err).message = ptr::null_mut();
+            }
+            (*err).code = ScandalStatus::Ok;
+        }
+    });
 }

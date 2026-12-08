@@ -992,7 +992,9 @@ async fn bench_dynamic_filter_case(
                 if publish_dynamic {
                     builder = builder.with_dynamic_zone_cols(vec![FieldId(0)]);
                 }
-                builder.open_pruned(file_len, &proj_mask, &[], &mut io_cx).await
+                builder
+                    .open_pruned(file_len, &proj_mask, &[], &mut io_cx)
+                    .await
             });
             drive_host_driver_future(fut.as_mut(), &scheduler, host_drv.as_ref()).await?
         };

@@ -20,7 +20,9 @@ use scandal::io::ObjectId;
 use scandal::plan::{Plan, PlanSequence};
 
 use crate::field_table::{SharedFieldScanQueries, VortexFieldTable};
-use crate::registry::{VortexLayoutLowerer, VortexLowerCx, VortexLowererRegistry, VortexSharedState};
+use crate::registry::{
+    VortexLayoutLowerer, VortexLowerCx, VortexLowererRegistry, VortexSharedState,
+};
 use crate::splits::{compute_natural_chunk_windows, compute_struct_morsel_windows};
 
 /// On-demand synchronous [`PlanSequence`] over the morsel windows of a multi-chunk `StructLayout`.
@@ -78,7 +80,11 @@ impl PlanSequence for VortexStructSequence {
         win.start.saturating_sub(self.base_row)..win.end.saturating_sub(self.base_row)
     }
 
-    fn materialize(&self, idx: usize, runtime_query: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+    fn materialize(
+        &self,
+        idx: usize,
+        runtime_query: Option<&ScanQuery>,
+    ) -> VortexResult<Arc<Plan>> {
         let Some(win) = self.windows.get(idx) else {
             vortex_bail!(
                 "VortexStructSequence index {idx} out of bounds (len={})",
@@ -92,45 +98,44 @@ impl PlanSequence for VortexStructSequence {
                 children: Vec::new(),
             }));
         }
-        let (scan_query, shared_queries) = match (runtime_query, self.fallback_scan_query.as_deref())
-        {
-            (None, _) => (
-                self.fallback_scan_query.clone(),
-                self.shared_field_queries.clone(),
-            ),
-            (Some(rq), Some(fb)) if rq == fb => (
-                self.fallback_scan_query.clone(),
-                self.shared_field_queries.clone(),
-            ),
-            (Some(rq), _) => {
-                let effective = if self
-                    .fallback_scan_query
-                    .as_deref()
-                    .is_some_and(|fb| fb.has_opaque_filters)
-                    && !rq.has_opaque_filters
-                {
-                    rq.clone().with_has_opaque_filters(true)
-                } else {
-                    rq.clone()
-                };
-                let mut guard = self.last_runtime_queries.lock();
-                if let Some((cached_q, cached_shared)) = guard.as_ref()
-                    && cached_q.as_ref() == &effective
-                {
-                    (Some(Arc::clone(cached_q)), Some(Arc::clone(cached_shared)))
-                } else {
-                    let q_arc = Arc::new(effective);
-                    let shared: SharedFieldScanQueries = Arc::new(RwLock::new(FxHashMap::default()));
-                    *guard = Some((Arc::clone(&q_arc), Arc::clone(&shared)));
-                    (Some(q_arc), Some(shared))
+        let (scan_query, shared_queries) =
+            match (runtime_query, self.fallback_scan_query.as_deref()) {
+                (None, _) => (
+                    self.fallback_scan_query.clone(),
+                    self.shared_field_queries.clone(),
+                ),
+                (Some(rq), Some(fb)) if rq == fb => (
+                    self.fallback_scan_query.clone(),
+                    self.shared_field_queries.clone(),
+                ),
+                (Some(rq), _) => {
+                    let effective = if self
+                        .fallback_scan_query
+                        .as_deref()
+                        .is_some_and(|fb| fb.has_opaque_filters)
+                        && !rq.has_opaque_filters
+                    {
+                        rq.clone().with_has_opaque_filters(true)
+                    } else {
+                        rq.clone()
+                    };
+                    let mut guard = self.last_runtime_queries.lock();
+                    if let Some((cached_q, cached_shared)) = guard.as_ref()
+                        && cached_q.as_ref() == &effective
+                    {
+                        (Some(Arc::clone(cached_q)), Some(Arc::clone(cached_shared)))
+                    } else {
+                        let q_arc = Arc::new(effective);
+                        let shared: SharedFieldScanQueries =
+                            Arc::new(RwLock::new(FxHashMap::default()));
+                        *guard = Some((Arc::clone(&q_arc), Arc::clone(&shared)));
+                        (Some(q_arc), Some(shared))
+                    }
                 }
-            }
-        };
+            };
         let win_rows = win.end.saturating_sub(win.start);
         let exhaustive = self.exhaustive_morsel_split
-            && scan_query
-                .as_deref()
-                .is_none_or(|q| !q.has_opaque_filters);
+            && scan_query.as_deref().is_none_or(|q| !q.has_opaque_filters);
         let table = VortexFieldTable::with_window(
             Arc::clone(&self.layout),
             self.registry.clone(),
@@ -206,25 +211,24 @@ impl VortexLayoutLowerer for StructLowerer {
         let exhaustive_morsel_split = covers_full_struct;
 
         let field_masks = cx.scan_query().map(|q| q.field_masks.as_slice());
-        let natural_arc: Option<Arc<[Range<u64>]>> = if cx.target_morsel_rows().is_none()
-            && cx.row_window().is_none()
-        {
-            Some(cx.shared_state().get_or_try_natural_windows_with_masks(
-                layout,
-                cx.split_cols(),
-                field_masks,
-                || {
-                    compute_natural_chunk_windows(
-                        layout,
-                        cx.split_cols(),
-                        field_masks,
-                        cx.shared_state(),
-                    )
-                },
-            )?)
-        } else {
-            None
-        };
+        let natural_arc: Option<Arc<[Range<u64>]>> =
+            if cx.target_morsel_rows().is_none() && cx.row_window().is_none() {
+                Some(cx.shared_state().get_or_try_natural_windows_with_masks(
+                    layout,
+                    cx.split_cols(),
+                    field_masks,
+                    || {
+                        compute_natural_chunk_windows(
+                            layout,
+                            cx.split_cols(),
+                            field_masks,
+                            cx.shared_state(),
+                        )
+                    },
+                )?)
+            } else {
+                None
+            };
 
         let (windows, active_rows): (Arc<[Range<u64>]>, u64) = if let Some(nat) = natural_arc {
             (nat, full_rows)
@@ -423,9 +427,8 @@ impl VortexLayoutLowerer for ChunkedLowerer {
                     && let Some(sq) = cx.scan_query()
                     && !sq.has_opaque_filters
                 {
-                    sub_cx = sub_cx.with_scan_query(Some(Arc::new(
-                        sq.clone().with_has_opaque_filters(true),
-                    )));
+                    sub_cx = sub_cx
+                        .with_scan_query(Some(Arc::new(sq.clone().with_has_opaque_filters(true))));
                 }
                 children.push(sub_cx.lower(child)?);
             }

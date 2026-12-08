@@ -26,8 +26,7 @@ use crate::io::{ByteRead, IoScheduler, ObjectId, PhysicalRead, PhysicalReadId, R
 
 /// Stream of `(PhysicalReadId, SharedVortexResult<ReadResult>)` completions yielded as each
 /// individual read in a [`HostIoDriver::execute_batch`] submission finishes.
-pub type HostIoBatchStream =
-    BoxStream<'static, (PhysicalReadId, SharedVortexResult<ReadResult>)>;
+pub type HostIoBatchStream = BoxStream<'static, (PhysicalReadId, SharedVortexResult<ReadResult>)>;
 
 /// Host I/O execution adapter bridging `scandal`'s sans-IO [`IoScheduler`] to async or blocking storage.
 pub trait HostIoDriver: Send + Sync + fmt::Debug + 'static {
@@ -365,12 +364,7 @@ fn read_exact_positional_aligned(
     offset: u64,
 ) -> SharedVortexResult<ByteBuffer> {
     unsafe extern "C" {
-        fn pread(
-            fd: c_int,
-            buf: *mut c_void,
-            count: usize,
-            offset: i64,
-        ) -> isize;
+        fn pread(fd: c_int, buf: *mut c_void, count: usize, offset: i64) -> isize;
     }
 
     if length == 0 {
@@ -675,8 +669,7 @@ mod tests {
     use vortex_buffer::Alignment;
 
     use crate::io::{
-        ByteRead, MemoryPlacement, ObjectId, ObjectIdentity, PhysicalRead, PhysicalReadId,
-        Priority,
+        ByteRead, MemoryPlacement, ObjectId, ObjectIdentity, PhysicalRead, PhysicalReadId, Priority,
     };
 
     use super::{HostIoDriver, LocalFileDriver};

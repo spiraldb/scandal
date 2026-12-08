@@ -7,27 +7,28 @@ use std::ffi::c_char;
 use std::path::Path;
 use std::sync::Arc;
 
-use scandal::host::{HostIoDriver, LocalFileDriver};
-use scandal::{IoLimits, ObjectId, ObjectIdentity, ObjectSpec, ScanRuntime};
+use scandal::host::HostIoDriver;
+use scandal::runtime::ObjectLease;
+use scandal::{IoLimits, ObjectIdentity, ObjectSpec, ScanRuntime};
 
-use crate::error::{FfiResult, ScandalError, ScandalStatus, cstr_to_str, ffi_guard};
+use crate::error::{
+    FfiResult, ScandalError, ScandalStatus, cstr_to_str, ffi_guard, ffi_void_guard,
+};
 use crate::io::{CallbackIoDriver, ScandalIoCallbacks};
 
 /// Opaque runtime handle owning `ScanRuntime` and the configured `HostIoDriver`.
 pub struct ScandalRuntime {
     pub(crate) inner: Arc<ScanRuntime>,
-    pub(crate) local_driver: Arc<LocalFileDriver>,
     pub(crate) callback_driver: Option<Arc<CallbackIoDriver>>,
     pub(crate) max_concurrent_ops: usize,
 }
 
 impl ScandalRuntime {
-    fn build(
+    fn validate_limits(
         memory_budget_bytes: u64,
         max_in_flight_bytes: u64,
         max_concurrent_ops: usize,
-        callback_driver: Option<Arc<CallbackIoDriver>>,
-    ) -> FfiResult<Self> {
+    ) -> FfiResult<(usize, IoLimits, usize)> {
         let budget = usize::try_from(memory_budget_bytes).map_err(|_| {
             (
                 ScandalStatus::InvalidArg,
@@ -48,29 +49,35 @@ impl ScandalRuntime {
         } else {
             max_concurrent_ops
         };
+        Ok((budget, limits, concurrency))
+    }
+
+    fn build(
+        memory_budget_bytes: u64,
+        max_in_flight_bytes: u64,
+        max_concurrent_ops: usize,
+        callback_driver: Option<Arc<CallbackIoDriver>>,
+    ) -> FfiResult<Self> {
+        let (budget, limits, concurrency) =
+            Self::validate_limits(memory_budget_bytes, max_in_flight_bytes, max_concurrent_ops)?;
         let inner = ScanRuntime::builder()
             .with_memory_budget_bytes(budget)
             .with_io_limits(limits)
             .build();
         Ok(Self {
             inner,
-            local_driver: Arc::new(LocalFileDriver::new()),
             callback_driver,
             max_concurrent_ops: concurrency,
         })
     }
 
     pub(crate) fn io_driver(&self) -> Arc<dyn HostIoDriver> {
-        if let Some(cb) = &self.callback_driver {
-            Arc::clone(cb) as Arc<dyn HostIoDriver>
-        } else {
-            Arc::clone(&self.local_driver) as Arc<dyn HostIoDriver>
-        }
+        Arc::clone(self.inner.io_router()) as Arc<dyn HostIoDriver>
     }
 
-    pub(crate) fn register_path(&self, path: &str) -> FfiResult<(ObjectId, u64)> {
+    pub(crate) fn register_path(&self, path: &str) -> FfiResult<(ObjectLease, u64)> {
         if let Some(cb) = &self.callback_driver {
-            let id = self.inner.register_custom_object(
+            let lease = self.inner.register_custom_object_leased(
                 ObjectSpec::new(
                     ObjectIdentity::named(path),
                     self.max_concurrent_ops,
@@ -79,13 +86,24 @@ impl ScandalRuntime {
                 ),
                 Arc::clone(cb) as Arc<dyn HostIoDriver>,
             );
+            let id = lease.id();
             cb.register_path(id, path)?;
             let size = cb.file_size(id)?;
-            Ok((id, size))
+            Ok((lease, size))
         } else {
-            let (id, size) = self
+            let size = std::fs::metadata(path)
+                .map_err(|e| {
+                    let status = if e.kind() == std::io::ErrorKind::NotFound {
+                        ScandalStatus::NotFound
+                    } else {
+                        ScandalStatus::Io
+                    };
+                    (status, format!("failed to stat '{path}': {e}"))
+                })?
+                .len();
+            let lease = self
                 .inner
-                .register_local_file(Path::new(path), self.max_concurrent_ops, None)
+                .register_local_file_leased(Path::new(path), self.max_concurrent_ops, None)
                 .map_err(|e| {
                     let status = if e.kind() == std::io::ErrorKind::NotFound {
                         ScandalStatus::NotFound
@@ -94,8 +112,7 @@ impl ScandalRuntime {
                     };
                     (status, format!("failed to register '{path}': {e}"))
                 })?;
-            let _ = self.local_driver.register_file(id, path);
-            Ok((id, size))
+            Ok((lease, size))
         }
     }
 }
@@ -147,13 +164,23 @@ pub extern "C" fn scandal_runtime_with_io_callbacks(
                 "out_runtime must not be null".to_owned(),
             ));
         }
-        let cb_driver = Arc::new(CallbackIoDriver::new(callbacks)?);
-        let rt = ScandalRuntime::build(
+        // Validate numeric limits BEFORE wrapping `callbacks` so `drop_ctx_fn` is never invoked
+        // on an error return (ownership only transfers to `ScandalRuntime` on `SCANDAL_OK`).
+        let (budget, limits, concurrency) = ScandalRuntime::validate_limits(
             memory_budget_bytes,
             max_in_flight_bytes,
             max_concurrent_ops,
-            Some(cb_driver),
         )?;
+        let cb_driver = Arc::new(CallbackIoDriver::new(callbacks)?);
+        let inner = ScanRuntime::builder()
+            .with_memory_budget_bytes(budget)
+            .with_io_limits(limits)
+            .build();
+        let rt = ScandalRuntime {
+            inner,
+            callback_driver: Some(cb_driver),
+            max_concurrent_ops: concurrency,
+        };
         // SAFETY: `out_runtime` was checked non-null.
         unsafe { *out_runtime = Box::into_raw(Box::new(rt)) };
         Ok(())
@@ -164,10 +191,12 @@ pub extern "C" fn scandal_runtime_with_io_callbacks(
 #[unsafe(no_mangle)]
 #[allow(unsafe_code)]
 pub extern "C" fn scandal_runtime_free(runtime: *mut ScandalRuntime) {
-    if !runtime.is_null() {
-        // SAFETY: `runtime` was allocated with `Box::into_raw`.
-        unsafe { drop(Box::from_raw(runtime)) };
-    }
+    ffi_void_guard(|| {
+        if !runtime.is_null() {
+            // SAFETY: `runtime` was allocated with `Box::into_raw`.
+            unsafe { drop(Box::from_raw(runtime)) };
+        }
+    });
 }
 
 /// Registers a local file path with the runtime's `LocalFileDriver` and returns its `ObjectId`.
@@ -181,7 +210,10 @@ pub extern "C" fn scandal_register_local_file(
 ) -> ScandalStatus {
     ffi_guard(out_err, || {
         if runtime.is_null() {
-            return Err((ScandalStatus::InvalidArg, "runtime must not be null".to_owned()));
+            return Err((
+                ScandalStatus::InvalidArg,
+                "runtime must not be null".to_owned(),
+            ));
         }
         if out_object_id.is_null() {
             return Err((

@@ -60,15 +60,6 @@ use datafusion_physical_plan::metrics::MetricCategory;
 use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use futures::stream;
 use parking_lot::Mutex;
-use tokio::sync::OnceCell as AsyncOnceCell;
-use vortex::array::ArrayRef;
-use vortex::array::ExecutionCtx;
-use vortex::dtype::DType;
-use vortex::dtype::FieldPath;
-use vortex::expr::Expression;
-use vortex::expr::and_collect;
-use vortex::session::VortexSession;
-use vortex_arrow::ExecuteArrowExt;
 use scandal::ScanV3SessionExt;
 use scandal::budget::SegmentBudget;
 use scandal::compile::Blueprint;
@@ -87,6 +78,15 @@ use scandal_vortex::SelectionDeletes;
 use scandal_vortex::SharedIoPoller;
 use scandal_vortex::VortexFileZoneSource;
 use scandal_vortex::VortexQueryPlan;
+use tokio::sync::OnceCell as AsyncOnceCell;
+use vortex::array::ArrayRef;
+use vortex::array::ExecutionCtx;
+use vortex::dtype::DType;
+use vortex::dtype::FieldPath;
+use vortex::expr::Expression;
+use vortex::expr::and_collect;
+use vortex::session::VortexSession;
+use vortex_arrow::ExecuteArrowExt;
 use vortex_utils::aliases::hash_set::HashSet;
 use vortex_utils::parallelism::get_available_parallelism;
 
@@ -417,8 +417,11 @@ impl ExecutionPlan for VortexUnnestExec {
         let file_schema = self.source.inner().table_schema().file_schema();
         let mut new_parent_exprs = self.parent_filter_exprs.clone();
         let mut new_dynamic = self.dynamic_parent_filters.clone();
-        let mut new_pruning_parts: Vec<PhysicalExprRef> =
-            self.parent_pruning_predicate.iter().map(Arc::clone).collect();
+        let mut new_pruning_parts: Vec<PhysicalExprRef> = self
+            .parent_pruning_predicate
+            .iter()
+            .map(Arc::clone)
+            .collect();
         let mut statuses = Vec::with_capacity(child_pushdown_result.parent_filters.len());
         let mut updated = false;
 

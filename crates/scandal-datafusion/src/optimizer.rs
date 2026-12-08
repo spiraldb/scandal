@@ -23,6 +23,8 @@ use std::any::Any;
 use std::sync::Arc;
 
 use arrow_schema::DataType;
+#[cfg(feature = "probe")]
+use datafusion::common::NullEquality;
 use datafusion::common::Result as DFResult;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode};
@@ -362,7 +364,10 @@ impl PhysicalOptimizerRule for SortedProbeJoinRule {
             let Some(hj) = downcast_plan::<HashJoinExec>(&node) else {
                 return Ok(Transformed::no(node));
             };
-            if hj.filter().is_some() || hj.on().len() != 1 {
+            if hj.filter().is_some()
+                || hj.on().len() != 1
+                || hj.null_equality() == NullEquality::NullEqualsNull
+            {
                 return Ok(Transformed::no(node));
             }
             let (left_on, right_on) = &hj.on()[0];
@@ -556,10 +561,12 @@ fn peel_to_scandal_exec_with_sort(
             return Some((Arc::new(scandal), pushed_sort));
         }
         if let Some(sort_exec) = downcast_plan::<SortExec>(&cur) {
-            if pushed_sort.is_some() {
+            // Never hoist `SortExec(fetch = Some(k))` above a Semi/Anti join:
+            // `TopK(T) SEMI JOIN K != TopK(T SEMI JOIN K)`.
+            if pushed_sort.is_some() || sort_exec.fetch().is_some() {
                 return None;
             }
-            pushed_sort = Some((sort_exec.expr().clone(), sort_exec.fetch()));
+            pushed_sort = Some((sort_exec.expr().clone(), None));
             cur = Arc::clone(sort_exec.input());
             continue;
         }

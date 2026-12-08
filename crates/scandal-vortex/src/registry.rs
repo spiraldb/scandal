@@ -27,8 +27,7 @@ use scandal::compile::{EvidenceEvaluator, ZoneStats};
 use scandal::io::ObjectId;
 use scandal::morsel::CanonicalSlots;
 use scandal::plan::{
-    DynamicExprUpdates, Emit, FieldId, FieldMask, FieldPath, PinnedArcKey, Plan, ScanQuery,
-    ShareId,
+    DynamicExprUpdates, Emit, FieldId, FieldMask, FieldPath, PinnedArcKey, Plan, ScanQuery, ShareId,
 };
 
 use super::leaf::FlatLowerer;
@@ -872,11 +871,7 @@ impl VortexSharedState {
     /// most once per distinct narrowed filter expression per file instead of once per morsel.
     #[must_use]
     #[allow(clippy::mutable_key_type)]
-    pub fn is_zone_prunable_filter(
-        &self,
-        expr: &BoundExpression,
-        session: &VortexSession,
-    ) -> bool {
+    pub fn is_zone_prunable_filter(&self, expr: &BoundExpression, session: &VortexSession) -> bool {
         if DynamicExprUpdates::new(expr).is_some() {
             return true;
         }
@@ -1140,10 +1135,7 @@ impl<'a> VortexLowerCx<'a> {
         if self.uses_zone_aggregates && !q.field_masks.is_empty() {
             return false;
         }
-        if matches!(
-            q.output,
-            Some(Emit::Aggregate(_) | Emit::GroupBy { .. })
-        ) {
+        if matches!(q.output, Some(Emit::Aggregate(_) | Emit::GroupBy { .. })) {
             return false;
         }
         !q.filters
@@ -1409,12 +1401,14 @@ mod tests {
             })
         };
 
-        let (s1, _) = state.get_or_try_insert_dict(DictCacheKey::Segment(ObjectId(1), 7), || {
-            Ok((ShareId(11), dummy()))
-        })?;
-        let (s2, _) = state.get_or_try_insert_dict(DictCacheKey::Segment(ObjectId(2), 7), || {
-            Ok((ShareId(22), dummy()))
-        })?;
+        let (s1, _) = state
+            .get_or_try_insert_dict(DictCacheKey::Segment(ObjectId(1), 7), || {
+                Ok((ShareId(11), dummy()))
+            })?;
+        let (s2, _) = state
+            .get_or_try_insert_dict(DictCacheKey::Segment(ObjectId(2), 7), || {
+                Ok((ShareId(22), dummy()))
+            })?;
         assert_eq!(s1, ShareId(11));
         assert_eq!(s2, ShareId(22));
 

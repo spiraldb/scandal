@@ -33,9 +33,7 @@ use vortex_file::register_default_encodings;
 use vortex_session::VortexSession;
 use vortex_temporal::initialize as initialize_temporal;
 
-use crate::http_driver::{
-    HttpRangeDriver, http_get_range_sync, http_head_len_sync, is_http_url,
-};
+use crate::http_driver::{HttpRangeDriver, http_get_range_sync, http_head_len_sync, is_http_url};
 
 const DUCKDB_HEADER_PREFIX_LEN: usize = 12_288;
 pub(crate) const MAX_DUCKDB_SCAN_THREADS: usize = 16;
@@ -124,11 +122,30 @@ struct DuckDbCacheKey {
     free_list: u64,
 }
 
+impl DuckDbCacheKey {
+    fn object_identity(&self) -> ObjectIdentity {
+        ObjectIdentity::named(format!(
+            "{}@len={}:iter={}:meta={}:free={}",
+            self.path, self.file_len, self.iteration, self.meta_block, self.free_list
+        ))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct FileStatKey {
     path: String,
     file_len: u64,
     modified: Option<SystemTime>,
+}
+
+impl FileStatKey {
+    fn object_identity(&self) -> ObjectIdentity {
+        let mod_ns = self
+            .modified
+            .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map_or(0u128, |d| d.as_nanos());
+        ObjectIdentity::named(format!("{}@len={}:mod={mod_ns}", self.path, self.file_len))
+    }
 }
 
 /// Backing storage handle for a cached plan.
@@ -148,6 +165,7 @@ pub(crate) enum SourceFormat {
 
 struct CachedDuckDbEntry {
     backing: SourceBacking,
+    identity: ObjectIdentity,
     object_id: ObjectId,
     database: Arc<DuckDbDatabase>,
     table_plans: RwLock<FxHashMap<String, Arc<Plan>>>,
@@ -155,6 +173,7 @@ struct CachedDuckDbEntry {
 
 struct CachedFlatFileEntry {
     backing: SourceBacking,
+    identity: ObjectIdentity,
     object_id: ObjectId,
     plan: Arc<Plan>,
 }
@@ -173,6 +192,7 @@ static SHARED_RUNTIME: LazyLock<Arc<ScanRuntime>> = LazyLock::new(|| {
         .with_accountant(Arc::clone(&SHARED_ACCOUNTANT) as Arc<dyn HostMemoryAccountant>)
         .with_block_cache(data_bytes, pinned_bytes)
         .with_io_limits(IoLimits::object_storage())
+        .with_pump_mode(scandal::host::IoPumpMode::DedicatedThread)
         .build()
 });
 
@@ -231,6 +251,7 @@ pub(crate) struct LoadedSourcePlan {
     pub(crate) format: SourceFormat,
     pub(crate) backing: SourceBacking,
     pub(crate) file_len: u64,
+    pub(crate) identity: ObjectIdentity,
     pub(crate) object_id: ObjectId,
     pub(crate) plan: Arc<Plan>,
 }
@@ -242,7 +263,11 @@ impl LoadedSourcePlan {
             let len = http_head_len_sync(path)?;
             let prefix_len = len.min(DUCKDB_HEADER_PREFIX_LEN as u64);
             let buf = http_get_range_sync(path, 0, prefix_len)?;
-            (SourceBacking::Http(path.to_owned()), len, buf.as_ref().to_vec())
+            (
+                SourceBacking::Http(path.to_owned()),
+                len,
+                buf.as_ref().to_vec(),
+            )
         } else {
             let probe_file = Arc::new(
                 File::open(path)
@@ -272,12 +297,14 @@ impl LoadedSourcePlan {
                 SourceBacking::Local(_) => CoalesceConfig::nvme(),
                 SourceBacking::Http(_) => CoalesceConfig::object_store(),
             };
-            let obj_id = scheduler.register(ObjectSpec::new(
-                ObjectIdentity::named(path),
+            let identity = key.object_identity();
+            let spec = ObjectSpec::new(
+                identity.clone(),
                 MAX_DUCKDB_SCAN_THREADS,
                 Some(coalesce),
                 Some(file_len),
-            ));
+            );
+            let obj_id = scheduler.register(spec.clone());
             let driver: Arc<dyn HostIoDriver> = match &backing {
                 SourceBacking::Local(f) => {
                     let d = LocalFileDriver::new();
@@ -290,17 +317,19 @@ impl LoadedSourcePlan {
                     Arc::new(d)
                 }
             };
+            shared_runtime().register_custom_object(spec, driver);
 
             let scope = scheduler.scope();
             let mut io_session = scheduler.session(&scope);
             let mut io_cx = IoCx::new(&scheduler, &mut io_session, Some(&scope));
             let db = Arc::new(drive_sans_io_sync(
                 &scheduler,
-                driver.as_ref(),
+                shared_runtime().io_router().as_ref(),
                 DuckDbDatabase::open(obj_id, &mut io_cx),
             )?);
             let created = Arc::new(CachedDuckDbEntry {
                 backing: backing.clone(),
+                identity,
                 object_id: obj_id,
                 database: db,
                 table_plans: RwLock::new(FxHashMap::default()),
@@ -314,6 +343,7 @@ impl LoadedSourcePlan {
                 format: SourceFormat::DuckDb,
                 backing: entry.backing.clone(),
                 file_len,
+                identity: entry.identity.clone(),
                 object_id: entry.object_id,
                 plan: Arc::clone(plan),
             });
@@ -328,6 +358,7 @@ impl LoadedSourcePlan {
             format: SourceFormat::DuckDb,
             backing: entry.backing.clone(),
             file_len,
+            identity: entry.identity.clone(),
             object_id: entry.object_id,
             plan,
         })
@@ -347,13 +378,15 @@ impl LoadedSourcePlan {
                     format: SourceFormat::Parquet,
                     backing: existing.backing.clone(),
                     file_len,
+                    identity: existing.identity.clone(),
                     object_id: existing.object_id,
                     plan: Arc::clone(&existing.plan),
                 });
             }
+            let identity = key.object_identity();
             let scheduler = shared_runtime().scheduler();
             let obj_id = scheduler.register(ObjectSpec::new(
-                ObjectIdentity::named(path),
+                identity.clone(),
                 MAX_DUCKDB_SCAN_THREADS,
                 Some(CoalesceConfig::object_store()),
                 Some(file_len),
@@ -365,7 +398,9 @@ impl LoadedSourcePlan {
             let mut reader =
                 ParquetMetaDataReader::new().with_page_index_policy(PageIndexPolicy::Optional);
             let meta = if reader.try_parse_sized(&tail_bytes, file_len).is_ok() {
-                reader.finish().map_err(|e| vortex_err!("parse parquet footer: {e}"))?
+                reader
+                    .finish()
+                    .map_err(|e| vortex_err!("parse parquet footer: {e}"))?
             } else {
                 // Fallback: fetch full footer using exact footer length from last 8 bytes
                 let footer_len = u64::from(u32::from_le_bytes(
@@ -379,13 +414,15 @@ impl LoadedSourcePlan {
                     ParquetMetaDataReader::new().with_page_index_policy(PageIndexPolicy::Optional);
                 r2.try_parse_sized(&full_bytes, file_len)
                     .map_err(|e| vortex_err!("parse parquet footer fallback: {e}"))?;
-                r2.finish().map_err(|e| vortex_err!("finish parquet footer: {e}"))?
+                r2.finish()
+                    .map_err(|e| vortex_err!("finish parquet footer: {e}"))?
             };
-            let plan = ParquetPlanBuilder::new(shared_session().clone(), obj_id)
-                .build(Arc::new(meta))?;
+            let plan =
+                ParquetPlanBuilder::new(shared_session().clone(), obj_id).build(Arc::new(meta))?;
             let backing = SourceBacking::Http(path.to_owned());
             let entry = Arc::new(CachedFlatFileEntry {
                 backing: backing.clone(),
+                identity: identity.clone(),
                 object_id: obj_id,
                 plan: Arc::clone(&plan),
             });
@@ -394,6 +431,7 @@ impl LoadedSourcePlan {
                 format: SourceFormat::Parquet,
                 backing,
                 file_len,
+                identity,
                 object_id: obj_id,
                 plan,
             });
@@ -417,14 +455,16 @@ impl LoadedSourcePlan {
                 format: SourceFormat::Parquet,
                 backing: existing.backing.clone(),
                 file_len,
+                identity: existing.identity.clone(),
                 object_id: existing.object_id,
                 plan: Arc::clone(&existing.plan),
             });
         }
 
+        let identity = key.object_identity();
         let scheduler = shared_runtime().scheduler();
         let obj_id = scheduler.register(ObjectSpec::new(
-            ObjectIdentity::named(path),
+            identity.clone(),
             MAX_DUCKDB_SCAN_THREADS,
             Some(CoalesceConfig::nvme()),
             Some(file_len),
@@ -439,6 +479,7 @@ impl LoadedSourcePlan {
         let backing = SourceBacking::Local(file);
         let entry = Arc::new(CachedFlatFileEntry {
             backing: backing.clone(),
+            identity: identity.clone(),
             object_id: obj_id,
             plan: Arc::clone(&plan),
         });
@@ -447,6 +488,7 @@ impl LoadedSourcePlan {
             format: SourceFormat::Parquet,
             backing,
             file_len,
+            identity,
             object_id: obj_id,
             plan,
         })
@@ -483,18 +525,20 @@ impl LoadedSourcePlan {
                 format: SourceFormat::Vortex,
                 backing: existing.backing.clone(),
                 file_len,
+                identity: existing.identity.clone(),
                 object_id: existing.object_id,
                 plan: Arc::clone(&existing.plan),
             });
         }
 
+        let identity = key.object_identity();
         let scheduler = Arc::clone(shared_runtime().scheduler());
         let coalesce = match &backing {
             SourceBacking::Local(_) => CoalesceConfig::nvme(),
             SourceBacking::Http(_) => CoalesceConfig::object_store(),
         };
         let spec = ObjectSpec::new(
-            ObjectIdentity::named(path),
+            identity.clone(),
             MAX_DUCKDB_SCAN_THREADS,
             Some(coalesce),
             Some(file_len),
@@ -512,7 +556,7 @@ impl LoadedSourcePlan {
                 Arc::new(d)
             }
         };
-        shared_runtime().register_custom_object(spec, Arc::clone(&driver));
+        shared_runtime().register_custom_object(spec, driver);
 
         let scope = scheduler.scope();
         let mut io_session = scheduler.session(&scope);
@@ -520,11 +564,12 @@ impl LoadedSourcePlan {
         let builder = VortexPlanBuilder::new(shared_session().clone(), obj_id);
         let (_footer, plan) = drive_sans_io_sync(
             &scheduler,
-            driver.as_ref(),
+            shared_runtime().io_router().as_ref(),
             builder.open_pruned_sans_io(Some(file_len), &[], &mut io_cx),
         )?;
         let entry = Arc::new(CachedFlatFileEntry {
             backing: backing.clone(),
+            identity: identity.clone(),
             object_id: obj_id,
             plan: Arc::clone(&plan),
         });
@@ -533,6 +578,7 @@ impl LoadedSourcePlan {
             format: SourceFormat::Vortex,
             backing,
             file_len,
+            identity,
             object_id: obj_id,
             plan,
         })

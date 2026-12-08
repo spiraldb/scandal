@@ -54,7 +54,9 @@ fn parse_http_url(url: &str) -> VortexResult<ParsedHttpUrl> {
     })
 }
 
-async fn read_http_response(stream: &mut TcpStream) -> VortexResult<(u16, Vec<(String, String)>, Vec<u8>)> {
+async fn read_http_response(
+    stream: &mut TcpStream,
+) -> VortexResult<(u16, Vec<(String, String)>, Vec<u8>)> {
     let mut raw = Vec::with_capacity(512);
     let mut tmp = [0u8; 4096];
     let header_end = loop {

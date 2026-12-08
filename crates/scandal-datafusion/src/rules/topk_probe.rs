@@ -60,9 +60,7 @@ use scandal::plan::{
 use scandal::probe::{PointProbeProgress, Probe, ProbeBatch, ProbeWave, RandomProbe, RowAddress};
 use scandal::scan::OrderMode;
 use scandal_parquet::ParquetPlanBuilder;
-use scandal_vortex::{
-    VortexLowerCx, VortexLowererRegistry, VortexPlanBuilder, VortexSharedState,
-};
+use scandal_vortex::{VortexLowerCx, VortexLowererRegistry, VortexPlanBuilder, VortexSharedState};
 use vortex_array::arrays::{ConstantArray, PrimitiveArray};
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, FieldName, FieldNames, Nullability, PType, StructFields};
@@ -202,8 +200,7 @@ impl HydrateMetrics {
         self.physical_gets.fetch_add(gets, Ordering::Relaxed);
         self.physical_bytes_read.fetch_add(bytes, Ordering::Relaxed);
         self.m_hydrated.add(rows);
-        self.m_gets
-            .add(usize::try_from(gets).unwrap_or(usize::MAX));
+        self.m_gets.add(usize::try_from(gets).unwrap_or(usize::MAX));
         self.m_bytes
             .add(usize::try_from(bytes).unwrap_or(usize::MAX));
     }
@@ -411,10 +408,8 @@ impl ExecutionPlan for ScandalProbeHydrateExec {
         let fut = async move {
             let narrow_schema = input_stream.schema();
             let batches: Vec<RecordBatch> = input_stream.try_collect().await?;
-            let non_empty: Vec<RecordBatch> = batches
-                .into_iter()
-                .filter(|b| b.num_rows() > 0)
-                .collect();
+            let non_empty: Vec<RecordBatch> =
+                batches.into_iter().filter(|b| b.num_rows() > 0).collect();
             if non_empty.is_empty() {
                 baseline.done();
                 return Ok(None);
@@ -482,8 +477,7 @@ impl ExecutionPlan for ScandalProbeHydrateExec {
                 deferred_pos_map.insert(tbl_col, slot);
             }
 
-            let mut out_cols: Vec<ArrowArrayRef> =
-                Vec::with_capacity(orig_table_projection.len());
+            let mut out_cols: Vec<ArrowArrayRef> = Vec::with_capacity(orig_table_projection.len());
             for (out_slot, &tbl_col) in orig_table_projection.iter().enumerate() {
                 let target_field = out_schema.field(out_slot);
                 let src_arr = if let Some(&k_slot) = kept_pos_map.get(&tbl_col) {
@@ -591,7 +585,12 @@ async fn hydrate_deferred_columns_via_random_probe(
                             let mut io_sess = sched.session(&scope);
                             let mut io_cx = IoCx::new(&sched, &mut io_sess, Some(&scope));
                             drive_with_pump(
-                                builder.open_pruned(file_len.unwrap_or(0), &ColMask::all(), &[], &mut io_cx),
+                                builder.open_pruned(
+                                    file_len.unwrap_or(0),
+                                    &ColMask::all(),
+                                    &[],
+                                    &mut io_cx,
+                                ),
                                 &pmp,
                             )
                             .await
@@ -608,9 +607,11 @@ async fn hydrate_deferred_columns_via_random_probe(
                         {
                             let registry = VortexLowererRegistry::with_builtins();
                             let shared_state = Arc::new(
-                                VortexSharedState::with_preloaded_segments((*zone_segments).clone())
-                                    .with_zone_stats_cache(Arc::clone(&decoded_zone_stats))
-                                    .with_defer_canonical(true),
+                                VortexSharedState::with_preloaded_segments(
+                                    (*zone_segments).clone(),
+                                )
+                                .with_zone_stats_cache(Arc::clone(&decoded_zone_stats))
+                                .with_defer_canonical(true),
                             );
                             let segments: Arc<dyn SegmentSource> =
                                 Arc::new(UnreachableVortexSegSource);
@@ -623,7 +624,9 @@ async fn hydrate_deferred_columns_via_random_probe(
                                 Arc::new(AtomicU64::new(1)),
                             )
                             .with_window_and_state(None, shared_state);
-                            registry.lower(footer.layout(), &cx).map_err(vortex_to_df_err)
+                            registry
+                                .lower(footer.layout(), &cx)
+                                .map_err(vortex_to_df_err)
                         } else {
                             let scope = sched.scope();
                             let mut io_sess = sched.session(&scope);
@@ -660,23 +663,25 @@ async fn hydrate_deferred_columns_via_random_probe(
         .map_err(vortex_to_df_err)?;
     probe.finish();
 
-    let probe_batch: ProbeBatch = poll_fn(|cx| loop {
-        match probe.step() {
-            Ok(PointProbeProgress::Batch(b)) => return Poll::Ready(Ok(b)),
-            Ok(PointProbeProgress::Yield) => continue,
-            Ok(PointProbeProgress::Blocked(waiter)) => {
-                pump.kick();
-                if waiter.register(cx.waker().clone()) {
-                    continue;
+    let probe_batch: ProbeBatch = poll_fn(|cx| {
+        loop {
+            match probe.step() {
+                Ok(PointProbeProgress::Batch(b)) => return Poll::Ready(Ok(b)),
+                Ok(PointProbeProgress::Yield) => continue,
+                Ok(PointProbeProgress::Blocked(waiter)) => {
+                    pump.kick();
+                    if waiter.register(cx.waker().clone()) {
+                        continue;
+                    }
+                    return Poll::Pending;
                 }
-                return Poll::Pending;
+                Ok(PointProbeProgress::Done | PointProbeProgress::NeedWave) => {
+                    return Poll::Ready(Err(DataFusionError::Internal(
+                        "Probe::Random finished without emitting ProbeBatch".to_string(),
+                    )));
+                }
+                Err(e) => return Poll::Ready(Err(vortex_to_df_err(e))),
             }
-            Ok(PointProbeProgress::Done | PointProbeProgress::NeedWave) => {
-                return Poll::Ready(Err(DataFusionError::Internal(
-                    "Probe::Random finished without emitting ProbeBatch".to_string(),
-                )));
-            }
-            Err(e) => return Poll::Ready(Err(vortex_to_df_err(e))),
         }
     })
     .await?;
@@ -1094,11 +1099,7 @@ pub(crate) fn wrap_file_plan_with_row_address(
     wrap_plan_at_offset(plan, file_id, 0)
 }
 
-fn wrap_plan_at_offset(
-    plan: Arc<Plan>,
-    file_id: u32,
-    base_row: u64,
-) -> VortexResult<Arc<Plan>> {
+fn wrap_plan_at_offset(plan: Arc<Plan>, file_id: u32, base_row: u64) -> VortexResult<Arc<Plan>> {
     match plan.as_ref() {
         Plan::Concat {
             row_count,

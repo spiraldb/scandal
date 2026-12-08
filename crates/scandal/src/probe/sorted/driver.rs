@@ -10,7 +10,9 @@ use std::sync::Arc;
 use rustc_hash::{FxHashMap, FxHashSet};
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::struct_::StructArrayExt;
-use vortex_array::arrays::{BoolArray, ChunkedArray, DictArray, PrimitiveArray, Struct, StructArray};
+use vortex_array::arrays::{
+    BoolArray, ChunkedArray, DictArray, PrimitiveArray, Struct, StructArray,
+};
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, FieldNames};
 use vortex_array::validity::Validity;
@@ -157,9 +159,7 @@ impl SortedProbe<RowKey> {
                 children: Vec::new(),
             })
         });
-        Self::open_composite_runs_inner(
-            root_plan, runs, key_spec, proj_cols, order_mode, scheduler,
-        )
+        Self::open_composite_runs_inner(root_plan, runs, key_spec, proj_cols, order_mode, scheduler)
     }
 
     fn open_composite_runs_inner(
@@ -882,8 +882,7 @@ impl<K: ProbeKey> SortedProbe<K> {
                         let chunk_rows = chunk_plan.row_count();
                         let excluded =
                             std::mem::take(&mut self.exclude_matched[file_idx][chunk_idx]);
-                        let mut surviving =
-                            RowSet::from_range(0..chunk_rows).difference(&excluded);
+                        let mut surviving = RowSet::from_range(0..chunk_rows).difference(&excluded);
                         if !preloaded_del.is_empty() {
                             surviving = surviving.difference(&preloaded_del);
                         }
@@ -892,13 +891,7 @@ impl<K: ProbeKey> SortedProbe<K> {
                         }
                         let (read_cols, _) = self.effective_payload_cols(&chunk_plan);
                         let mut reqs = Vec::new();
-                        collect_plan_reads(
-                            &chunk_plan,
-                            &surviving,
-                            &read_cols,
-                            true,
-                            &mut reqs,
-                        )?;
+                        collect_plan_reads(&chunk_plan, &surviving, &read_cols, true, &mut reqs)?;
                         for req in reqs {
                             if key_bufs.get(&req.target).is_none()
                                 && seen_targets.insert(req.target)
@@ -972,7 +965,8 @@ impl<K: ProbeKey> SortedProbe<K> {
                 let (eff_cols, added_key) = self.effective_payload_cols(&chunk_plan);
                 merge_cols = eff_cols;
                 strip_synthetic_key |= added_key;
-                let arr = self.decode_chunk_plan_with_cols(&chunk_plan, &m.matched, &bufs, &merge_cols)?;
+                let arr =
+                    self.decode_chunk_plan_with_cols(&chunk_plan, &m.matched, &bufs, &merge_cols)?;
                 let n = u64::try_from(arr.len()).unwrap_or(0);
                 if n > 0 {
                     self.rows_matched = self.rows_matched.saturating_add(n);
@@ -1035,7 +1029,9 @@ impl<K: ProbeKey> SortedProbe<K> {
                 return pos;
             }
         }
-        field_id.0.min(st.struct_fields().nfields().saturating_sub(1))
+        field_id
+            .0
+            .min(st.struct_fields().nfields().saturating_sub(1))
     }
 
     fn strip_synthetic_key_column(
@@ -1192,9 +1188,8 @@ impl<K: ProbeKey> SortedProbe<K> {
         if let Some(st) = canon.as_opt::<Struct>() {
             let root_dt = chunk_struct_dtype(plan);
             for skc in spec.columns() {
-                let pos = Self::resolve_field_pos_in_decoded_struct(
-                    skc.field, &key_mask, root_dt, &st,
-                );
+                let pos =
+                    Self::resolve_field_pos_in_decoded_struct(skc.field, &key_mask, root_dt, &st);
                 encode_cols.push(st.unmasked_field(pos).clone());
             }
         } else {
@@ -1210,9 +1205,8 @@ impl<K: ProbeKey> SortedProbe<K> {
             if cursor >= n {
                 break;
             }
-            let lo = ZoneGallop::partition_point_from(cursor, n, |idx| {
-                table.bytes_at(idx) < target_key
-            });
+            let lo =
+                ZoneGallop::partition_point_from(cursor, n, |idx| table.bytes_at(idx) < target_key);
             cursor = lo;
             if lo < n && table.bytes_at(lo) == target_key {
                 let hi = ZoneGallop::partition_point_from(lo, n, |idx| {
@@ -1371,7 +1365,8 @@ impl<K: ProbeKey> SortedProbe<K> {
                     .first()
                     .map_or_else(|| usize::try_from(rows.len()).unwrap_or(0), ArrayRef::len);
                 let validity = if let Some(val_plan) = fields.validity()? {
-                    let val_arr = self.decode_chunk_plan_with_cols(&val_plan, rows, bufs, &all_cols)?;
+                    let val_arr =
+                        self.decode_chunk_plan_with_cols(&val_plan, rows, bufs, &all_cols)?;
                     let mut exec_ctx =
                         ExecutionCtx::new(crate::scan::worker::WORKER_SESSION.clone());
                     let bool_arr = val_arr.execute::<BoolArray>(&mut exec_ctx)?;
@@ -1388,7 +1383,8 @@ impl<K: ProbeKey> SortedProbe<K> {
                 let all_cols = ColMask::all();
                 let codes_arr = self.decode_chunk_plan_with_cols(codes, rows, bufs, &all_cols)?;
                 let val_rows = RowSet::from_range(0..values.row_count());
-                let vals_arr = self.decode_chunk_plan_with_cols(values, &val_rows, bufs, cols_mask)?;
+                let vals_arr =
+                    self.decode_chunk_plan_with_cols(values, &val_rows, bufs, cols_mask)?;
                 Ok(DictArray::try_new(codes_arr, vals_arr)?.into_array())
             }
             Plan::Sequence(seq) => {
@@ -1413,12 +1409,11 @@ impl<K: ProbeKey> SortedProbe<K> {
                                 RowSet::from_sorted_disjoint_runs(runs)
                             };
                             let child = seq.materialize(i, None)?;
-                            chunks.push(self.decode_chunk_plan_with_cols(
-                                &child,
-                                &shifted,
-                                bufs,
-                                cols_mask,
-                            )?);
+                            chunks.push(
+                                self.decode_chunk_plan_with_cols(
+                                    &child, &shifted, bufs, cols_mask,
+                                )?,
+                            );
                         }
                     }
                 }
@@ -1457,12 +1452,9 @@ impl<K: ProbeKey> SortedProbe<K> {
                                 .collect();
                             RowSet::from_sorted_disjoint_runs(runs)
                         };
-                        chunks.push(self.decode_chunk_plan_with_cols(
-                            child,
-                            &shifted,
-                            bufs,
-                            cols_mask,
-                        )?);
+                        chunks.push(
+                            self.decode_chunk_plan_with_cols(child, &shifted, bufs, cols_mask)?,
+                        );
                     }
                     offset = end;
                 }
@@ -1602,24 +1594,14 @@ fn cmp_composite_prefix_encoded<K: ProbeKey>(
     probe_key: &K,
     order: SortOrder,
 ) -> std::cmp::Ordering {
-    let mut b_enc = Vec::new();
-    let mut p_enc = Vec::new();
-    bound.encode_le(&mut b_enc);
-    probe_key.encode_le(&mut p_enc);
-    if b_enc.len() >= 4 && p_enc.len() >= 4 {
-        let b_len = u32::from_le_bytes([b_enc[0], b_enc[1], b_enc[2], b_enc[3]]) as usize;
-        let p_len = u32::from_le_bytes([p_enc[0], p_enc[1], p_enc[2], p_enc[3]]) as usize;
-        if b_enc.len() == 4 + b_len
-            && p_enc.len() == 4 + p_len
-            && b_len <= p_len
-        {
-            let b_raw = &b_enc[4..];
-            let p_prefix = &p_enc[4..4 + b_len];
-            return match order.direction {
-                SortDirection::Ascending => b_raw.cmp(p_prefix),
-                SortDirection::Descending => p_prefix.cmp(b_raw),
-            };
-        }
+    if let (Some(b_raw), Some(p_raw)) = (bound.as_row_key_bytes(), probe_key.as_row_key_bytes())
+        && b_raw.len() <= p_raw.len()
+    {
+        let p_prefix = &p_raw[..b_raw.len()];
+        return match order.direction {
+            SortDirection::Ascending => b_raw.cmp(p_prefix),
+            SortDirection::Descending => p_prefix.cmp(b_raw),
+        };
     }
     bound.cmp_order(probe_key, order)
 }

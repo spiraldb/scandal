@@ -116,8 +116,8 @@ pub(crate) fn eval_conjunct_mask(
             Validity::NonNullable
         }
     });
-    let scope = StructArray::try_new(FieldNames::from(names), arrays, len, struct_validity)?
-        .into_array();
+    let scope =
+        StructArray::try_new(FieldNames::from(names), arrays, len, struct_validity)?.into_array();
     apply_bound_rebound(scope, &conjunct.eval)?
         .execute::<BoolArray>(exec_ctx)?
         .to_mask_fill_null_false(exec_ctx)
@@ -169,8 +169,12 @@ pub(crate) fn apply_dict_codes_filter(
         && let Some(Some(cur_gen)) = gens.get(c_idx)
         && *cur_gen != cached.dyn_gen
     {
-        let fresh_mask =
-            eval_dict_values_mask(&bp.conjuncts[c_idx], target_path, &cached.values_arr, exec_ctx)?;
+        let fresh_mask = eval_dict_values_mask(
+            &bp.conjuncts[c_idx],
+            target_path,
+            &cached.values_arr,
+            exec_ctx,
+        )?;
         BoolArray::new(fresh_mask.to_bit_buffer(), Validity::NonNullable).into_array()
     } else {
         cached.val_bools
@@ -199,7 +203,11 @@ pub(crate) fn apply_dict_codes_filter(
     let still_needed = in_decode
         || order[step + 1..].iter().any(|&next_c| {
             state.satisfaction.get(next_c).is_none_or(|s| !s.is_all())
-                && col_mask_contains_path(&bp.conjuncts[next_c].filter_cols, target_path, root_dtype)
+                && col_mask_contains_path(
+                    &bp.conjuncts[next_c].filter_cols,
+                    target_path,
+                    root_dtype,
+                )
         });
     let canon_col = bp.should_canonicalize_dict_path(target_path);
     let target_slot_opt = if target_path.parts().len() <= 1 {
@@ -219,15 +227,14 @@ pub(crate) fn apply_dict_codes_filter(
                 && !values_arr.is_canonical()
                 && !CanonicalSlots::should_sparse_take(filtered_codes.len(), values_arr.len())
             {
-                values_arr = runtime.canonical_slots.get_or_insert_with(
-                    share_id,
-                    &values_arr,
-                    |v| {
-                        v.clone()
-                            .execute::<Canonical>(exec_ctx)
-                            .map(IntoArray::into_array)
-                    },
-                )?;
+                values_arr =
+                    runtime
+                        .canonical_slots
+                        .get_or_insert_with(share_id, &values_arr, |v| {
+                            v.clone()
+                                .execute::<Canonical>(exec_ctx)
+                                .map(IntoArray::into_array)
+                        })?;
             }
             let filtered_dict = DictArray::try_new(filtered_codes, values_arr)?.into_array();
             state
@@ -241,15 +248,14 @@ pub(crate) fn apply_dict_codes_filter(
             && !values_arr.is_canonical()
             && !CanonicalSlots::should_sparse_take(codes_arr.len(), values_arr.len())
         {
-            values_arr = runtime.canonical_slots.get_or_insert_with(
-                share_id,
-                &values_arr,
-                |v| {
-                    v.clone()
-                        .execute::<Canonical>(exec_ctx)
-                        .map(IntoArray::into_array)
-                },
-            )?;
+            values_arr =
+                runtime
+                    .canonical_slots
+                    .get_or_insert_with(share_id, &values_arr, |v| {
+                        v.clone()
+                            .execute::<Canonical>(exec_ctx)
+                            .map(IntoArray::into_array)
+                    })?;
         }
         let full_dict = DictArray::try_new(codes_arr, values_arr)?.into_array();
         state

@@ -13,12 +13,14 @@ use arrow_select::concat::concat_batches;
 use scandal::host::HostIoDriver;
 use scandal::io::IoScheduler;
 use scandal::{ColMask, PointProbeProgress, Probe, ProbeWave};
+use vortex::VortexSessionDefault;
 use vortex_array::VortexSessionExecute;
 use vortex_arrow::ExecuteArrowExt;
+use vortex_session::VortexSession;
 
-use crate::error::{ScandalError, ScandalStatus, ffi_guard};
+use crate::error::{ScandalError, ScandalStatus, ffi_guard, ffi_void_guard};
 use crate::runtime::ScandalRuntime;
-use crate::scan::parse_projection;
+use crate::scan::{parse_projection, permute_record_batch};
 use crate::table::ScandalTable;
 
 /// Opaque random-probe handle for point lookups by global row ID.
@@ -26,7 +28,10 @@ pub struct ScandalProbe {
     probe: Probe,
     scheduler: Arc<IoScheduler>,
     io_driver: Arc<dyn HostIoDriver>,
+    session: VortexSession,
     schema: SchemaRef,
+    col_perm: Vec<usize>,
+    is_identity_perm: bool,
 }
 
 /// Opens a `Probe::Random` handle on `table` with optional column projection.
@@ -44,10 +49,16 @@ pub extern "C" fn scandal_probe_open(
 ) -> ScandalStatus {
     ffi_guard(out_err, || {
         if runtime.is_null() {
-            return Err((ScandalStatus::InvalidArg, "runtime must not be null".to_owned()));
+            return Err((
+                ScandalStatus::InvalidArg,
+                "runtime must not be null".to_owned(),
+            ));
         }
         if table.is_null() {
-            return Err((ScandalStatus::InvalidArg, "table must not be null".to_owned()));
+            return Err((
+                ScandalStatus::InvalidArg,
+                "table must not be null".to_owned(),
+            ));
         }
         if out_probe.is_null() {
             return Err((
@@ -60,9 +71,8 @@ pub extern "C" fn scandal_probe_open(
         // SAFETY: `table` is non-null and valid.
         let tbl = unsafe { &*table };
         // SAFETY: `projected_cols` and `num_cols` are validated inside `parse_projection`.
-        let (col_mask, projected_schema) =
-            unsafe { parse_projection(tbl.schema.as_ref(), projected_cols, num_cols)? };
-        let proj = col_mask.unwrap_or_else(ColMask::all);
+        let parsed = unsafe { parse_projection(tbl.schema.as_ref(), projected_cols, num_cols)? };
+        let proj = parsed.col_mask.unwrap_or_else(ColMask::all);
 
         let scheduler = Arc::clone(rt.inner.scheduler());
         let probe = Probe::open(Arc::clone(&tbl.plan), proj, Arc::clone(&scheduler));
@@ -70,7 +80,10 @@ pub extern "C" fn scandal_probe_open(
             probe,
             scheduler,
             io_driver: rt.io_driver(),
-            schema: projected_schema,
+            session: VortexSession::default(),
+            schema: parsed.projected_schema,
+            col_perm: parsed.col_perm,
+            is_identity_perm: parsed.is_identity_perm,
         };
         // SAFETY: `out_probe` was checked non-null.
         unsafe { *out_probe = Box::into_raw(Box::new(handle)) };
@@ -91,7 +104,10 @@ pub extern "C" fn scandal_probe_row_ids(
 ) -> ScandalStatus {
     ffi_guard(out_err, || {
         if probe.is_null() {
-            return Err((ScandalStatus::InvalidArg, "probe must not be null".to_owned()));
+            return Err((
+                ScandalStatus::InvalidArg,
+                "probe must not be null".to_owned(),
+            ));
         }
         if out_array.is_null() {
             return Err((
@@ -131,15 +147,14 @@ pub extern "C" fn scandal_probe_row_ids(
             })?;
 
             loop {
-                match p.probe.step().map_err(|e| {
-                    (ScandalStatus::Internal, format!("probe step failed: {e}"))
-                })? {
+                match p
+                    .probe
+                    .step()
+                    .map_err(|e| (ScandalStatus::Internal, format!("probe step failed: {e}")))?
+                {
                     PointProbeProgress::Batch(pb) => {
-                        let mut ctx = vortex_session::VortexSession::empty().create_execution_ctx();
-                        let arrow_arr = pb
-                            .batch
-                            .execute_arrow(None, &mut ctx)
-                            .map_err(|e| {
+                        let mut ctx = p.session.create_execution_ctx();
+                        let arrow_arr = pb.batch.execute_arrow(None, &mut ctx).map_err(|e| {
                             (
                                 ScandalStatus::Internal,
                                 format!("failed to convert probe batch to Arrow: {e}"),
@@ -173,16 +188,28 @@ pub extern "C" fn scandal_probe_row_ids(
 
         let combined = if batches.is_empty() {
             RecordBatch::new_empty(Arc::clone(&p.schema))
-        } else if batches.len() == 1 {
-            batches.remove(0)
         } else {
-            let schema = batches[0].schema();
-            concat_batches(&schema, &batches).map_err(|e| {
-                (
-                    ScandalStatus::Internal,
-                    format!("failed to concat probe batches: {e}"),
-                )
-            })?
+            let merged = if batches.len() == 1 {
+                batches.remove(0)
+            } else {
+                let schema = batches[0].schema();
+                concat_batches(&schema, &batches).map_err(|e| {
+                    (
+                        ScandalStatus::Internal,
+                        format!("failed to concat probe batches: {e}"),
+                    )
+                })?
+            };
+            if p.is_identity_perm {
+                merged
+            } else {
+                permute_record_batch(&merged, &p.schema, &p.col_perm).map_err(|e| {
+                    (
+                        ScandalStatus::Internal,
+                        format!("failed to permute probe batch columns: {e}"),
+                    )
+                })?
+            }
         };
 
         let struct_arr = StructArray::from(combined);
@@ -206,8 +233,10 @@ pub extern "C" fn scandal_probe_row_ids(
 #[unsafe(no_mangle)]
 #[allow(unsafe_code)]
 pub extern "C" fn scandal_probe_free(probe: *mut ScandalProbe) {
-    if !probe.is_null() {
-        // SAFETY: `probe` was allocated with `Box::into_raw`.
-        unsafe { drop(Box::from_raw(probe)) };
-    }
+    ffi_void_guard(|| {
+        if !probe.is_null() {
+            // SAFETY: `probe` was allocated with `Box::into_raw`.
+            unsafe { drop(Box::from_raw(probe)) };
+        }
+    });
 }

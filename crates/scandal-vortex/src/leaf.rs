@@ -72,9 +72,10 @@ impl VortexLayoutLowerer for FlatLowerer {
             .map(|w| w.start.min(full_row_count)..w.end.min(full_row_count))
             .unwrap_or(0..full_row_count);
         let row_count = row_window.end.saturating_sub(row_window.start);
-        let preloaded = segment_ids
-            .first()
-            .and_then(|seg_id| cx.shared_state().get_preloaded_for_object(cx.object_id(), **seg_id));
+        let preloaded = segment_ids.first().and_then(|seg_id| {
+            cx.shared_state()
+                .get_preloaded_for_object(cx.object_id(), **seg_id)
+        });
 
         let leaf = VortexFlatLeaf {
             layout: Arc::clone(layout),
@@ -282,8 +283,7 @@ impl LeafNode for VortexFlatLeaf {
         }
         let use_cache = self.should_cache_segment(Some(rows));
         let consumed_span = self.consumed_span(Some(rows));
-        let retain_raw =
-            self.cache_segment || (use_cache && consumed_span < self.full_row_count);
+        let retain_raw = self.cache_segment || (use_cache && consumed_span < self.full_row_count);
         for spec in &self.segment_specs {
             let target = ReadTarget::new(
                 self.object_id,

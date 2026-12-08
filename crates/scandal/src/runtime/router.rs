@@ -18,9 +18,7 @@ use vortex_buffer::ByteBuffer;
 use vortex_error::{SharedVortexResult, vortex_err};
 
 use crate::budget::S3FifoCache;
-use crate::host::{
-    HostIoDriver, LocalFileDriver, MemoryObjectDriver, ObjectStoreDriver,
-};
+use crate::host::{HostIoDriver, LocalFileDriver, MemoryObjectDriver, ObjectStoreDriver};
 use crate::io::{IoScheduler, MemoryPlacement, ObjectId, PhysicalRead, ReadResult};
 
 /// Block-aligned [`S3FifoCache`] keyed by `(ObjectId, block_idx)` storing detached [`ByteBuffer`] blocks.
@@ -194,11 +192,7 @@ impl RuntimeIoRouter {
     }
 
     /// Opens a local file on the shared `pread` [`LocalFileDriver`] and binds it to `id`.
-    pub fn register_local_file(
-        &self,
-        id: ObjectId,
-        path: impl AsRef<Path>,
-    ) -> io::Result<u64> {
+    pub fn register_local_file(&self, id: ObjectId, path: impl AsRef<Path>) -> io::Result<u64> {
         let len = self.local_driver.register_file(id, path)?;
         let drv: Arc<dyn HostIoDriver> = Arc::clone(&self.local_driver) as Arc<dyn HostIoDriver>;
         self.insert_route(

@@ -59,9 +59,7 @@ use vortex_session::VortexSession;
 use vortex_session::registry::ReadContext;
 
 use scandal::host::HostIoDriver;
-use scandal::io::{
-    ByteRead, IoScheduler, ObjectId, Priority, ReadBatchBuilder, ReadBatchStep,
-};
+use scandal::io::{ByteRead, IoScheduler, ObjectId, Priority, ReadBatchBuilder, ReadBatchStep};
 use scandal::merge::{Merge, MergeKey, MergeProgress, MergeStats};
 
 use crate::VortexMergeRun;
@@ -1386,7 +1384,9 @@ fn strip_shared_for_serialize(arr: ArrayRef, session: &VortexSession) -> VortexR
     }
     if contains_unserializable_node(&arr) {
         let mut ctx = session.create_execution_ctx();
-        return arr.execute::<Canonical>(&mut ctx).map(IntoArray::into_array);
+        return arr
+            .execute::<Canonical>(&mut ctx)
+            .map(IntoArray::into_array);
     }
     Ok(arr)
 }

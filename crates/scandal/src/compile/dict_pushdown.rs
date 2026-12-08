@@ -110,7 +110,9 @@ impl DictPushdownCompiler {
     /// a single-column non-struct root), returns `(FieldPath, target_rooted_expr)` with every
     /// occurrence of that `GetItem` chain replaced by `BoundExpression::new_root(target_dtype)`.
     #[must_use]
-    pub fn rewrite_single_field_path(expr: &BoundExpression) -> Option<(FieldPath, BoundExpression)> {
+    pub fn rewrite_single_field_path(
+        expr: &BoundExpression,
+    ) -> Option<(FieldPath, BoundExpression)> {
         let root_dt = Self::find_root_dtype(expr)?;
         match root_dt {
             DType::Struct(..) => {
@@ -156,10 +158,7 @@ impl DictPushdownCompiler {
         Some(chain)
     }
 
-    fn collect_maximal_root_chains(
-        node: &BoundExpression,
-        out: &mut Vec<Vec<FieldName>>,
-    ) -> bool {
+    fn collect_maximal_root_chains(node: &BoundExpression, out: &mut Vec<Vec<FieldName>>) -> bool {
         if let Some(chain) = Self::extract_get_item_chain(node) {
             if chain.is_empty() {
                 return false;

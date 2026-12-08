@@ -83,7 +83,8 @@ pub fn register_scandal_new_rules(mut builder: SessionStateBuilder) -> SessionSt
         Arc::new(ReverseScanRule::new()),
         Arc::new(TopKLateMaterializeProbeRule::new()),
     ];
-    base.rules.splice(pre_sort_pos..pre_sort_pos, pre_sort_rules);
+    base.rules
+        .splice(pre_sort_pos..pre_sort_pos, pre_sort_rules);
 
     let post_filter_pos = base
         .rules

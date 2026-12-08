@@ -38,12 +38,12 @@ use parquet::basic::Compression;
 use parquet::file::metadata::PageIndexPolicy;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal::compile::Blueprint;
+use scandal::host::{HostIoDriver, ObjectStoreDriver};
 use scandal::io::ReadBatchBuilder;
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, CompareOperator, FloatOrder, NumericalAggregateOpts,
     ScalarCompareMode, and, col, compare_with_mode, eq, gt_eq, lit, lt,
 };
-use scandal::host::{HostIoDriver, ObjectStoreDriver};
 use scandal::{
     ByteRead, CoalesceConfig, ColMask, FieldId, IoCx, IoIntent, IoLimits, IoRequest, IoScheduler,
     ObjectIdentity, ObjectSpec, OrderMode, Plan, Priority, Progress, ReadResult, RowSet, Scan,
@@ -1768,8 +1768,8 @@ fn run_pq_worker_blocking(
     loop {
         let step_t0 = Instant::now();
         let step = w.step()?;
-        cpu_ns = cpu_ns
-            .saturating_add(u64::try_from(step_t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        cpu_ns =
+            cpu_ns.saturating_add(u64::try_from(step_t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
         match step {
             Progress::Batch(arr) => {
                 let arrow = arr.execute_arrow_with_options(None, &export_opts, &mut exec_ctx)?;
@@ -2370,8 +2370,8 @@ fn run_vx_worker_blocking(
     loop {
         let step_t0 = Instant::now();
         let step = w.step()?;
-        cpu_ns = cpu_ns
-            .saturating_add(u64::try_from(step_t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        cpu_ns =
+            cpu_ns.saturating_add(u64::try_from(step_t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
         match step {
             Progress::Batch(arr) => {
                 let arrow = arr.execute_arrow(Some(target_field), &mut exec_ctx)?;
@@ -2840,7 +2840,9 @@ fn ensure_vector_1536_parquet(cache_dir: &Path) -> BenchResult<PathBuf> {
             let tag = i32::try_from((page_idx % 20) * 50 + (r % 50)).unwrap_or(i32::MAX);
             ids.push(r as i64);
             tags.push(tag);
-            let base = u32::try_from(r).unwrap_or(u32::MAX).wrapping_mul(2_654_435_761);
+            let base = u32::try_from(r)
+                .unwrap_or(u32::MAX)
+                .wrapping_mul(2_654_435_761);
             for d in 0..DIM_USIZE {
                 let bits = base.wrapping_add(
                     u32::try_from(d)

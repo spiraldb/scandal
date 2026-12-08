@@ -102,8 +102,7 @@ fn pioneer_priority_beats_prefetch_and_announce_coalesces_with_detach_on_retain(
 
     // Complete with a giant 14 MiB backing buffer (`slice_len * 4 < parent_len` -> 3,584x ratio!).
     let giant_buf = ByteBuffer::full(0x5A, phys[0].read.len());
-    let giant_addr_range =
-        giant_buf.as_ptr().addr()..(giant_buf.as_ptr().addr() + giant_buf.len());
+    let giant_addr_range = giant_buf.as_ptr().addr()..(giant_buf.as_ptr().addr() + giant_buf.len());
     sched.complete(
         phys[0].id,
         Ok(ReadResult::new(BufferHandle::new_host(giant_buf), None)),

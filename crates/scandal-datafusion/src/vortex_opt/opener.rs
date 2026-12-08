@@ -76,7 +76,6 @@ use vortex::scalar_fn::builtin::literal::Literal;
 use vortex::scalar_fn::builtin::operators::CompareOperator;
 use vortex::session::VortexSession;
 use vortex_arrow::ArrowSessionExt;
-use vortex_datafusion::VortexAccessPlan;
 use vortex_datafusion::_scan_engine::CacheScope;
 use vortex_datafusion::_scan_engine::CachedVortexMetadata;
 use vortex_datafusion::_scan_engine::FileCache;
@@ -95,6 +94,7 @@ use vortex_datafusion::_scan_engine::raw_projection;
 use vortex_datafusion::_scan_engine::shared_segment_source;
 use vortex_datafusion::_scan_engine::split_aligned_row_range;
 use vortex_datafusion::_scan_engine::to_record_batch;
+use vortex_datafusion::VortexAccessPlan;
 use vortex_datafusion::convert::ExpressionConverter;
 use vortex_datafusion::convert::ProcessedProjection;
 use vortex_utils::aliases::dash_map::DashMap;
@@ -300,8 +300,7 @@ pub(crate) fn prepare_file_scan_plan(
         .map(|filter| simplifier.simplify(expr_adapter.rewrite(filter)?))
         .transpose()
         .map_err(|e| exec_datafusion_err!("Failed to adapt filter in {}: {e}", file.path()))?;
-    let projection =
-        projection.try_map_exprs(|p| simplifier.simplify(expr_adapter.rewrite(p)?))?;
+    let projection = projection.try_map_exprs(|p| simplifier.simplify(expr_adapter.rewrite(p)?))?;
 
     let mut native_filters = Vec::new();
     let mut residual_filters = Vec::new();
@@ -316,10 +315,7 @@ pub(crate) fn prepare_file_scan_plan(
             let converted = expr_converter
                 .try_convert(expr, &this_file_schema)
                 .map_err(|e| {
-                    exec_datafusion_err!(
-                        "Failed to convert filter {expr} in {}: {e}",
-                        file.path()
-                    )
+                    exec_datafusion_err!("Failed to convert filter {expr} in {}: {e}", file.path())
                 })?;
             match converted {
                 Some(expr) => native_filters.push(expr),
@@ -362,7 +358,9 @@ pub(crate) fn prepare_file_scan_plan(
     let scan_projection = fold_filter_equalities(scan_projection, &exact_filters, file_dtype)
         .bind(file_dtype)
         .and_then(|projection| projection.optimize_recursive())
-        .map_err(|_e| exec_datafusion_err!("Couldn't get the dtype for the underlying Vortex scan"))?;
+        .map_err(|_e| {
+            exec_datafusion_err!("Couldn't get the dtype for the underlying Vortex scan")
+        })?;
     let scan_dtype = scan_projection.dtype().clone();
 
     let stream_schema = Arc::new(calculate_physical_schema(
@@ -371,8 +369,8 @@ pub(crate) fn prepare_file_scan_plan(
         &session.arrow(),
     )?);
 
-    let leftover_projection = leftover_projection
-        .try_map_exprs(|expr| reassign_expr_columns(expr, &stream_schema))?;
+    let leftover_projection =
+        leftover_projection.try_map_exprs(|expr| reassign_expr_columns(expr, &stream_schema))?;
     let residual_filter = residual_filter
         .map(|expr| reassign_expr_columns(expr, &stream_schema))
         .transpose()?;
@@ -548,11 +546,10 @@ impl FileOpener for ScandalVortexOpener {
             .as_ref()
             .and_then(|map| map.get(&file.object_meta.location).copied())
         {
-            let file_id_lit: PhysicalExprRef = Arc::new(
-                datafusion_physical_expr::expressions::Literal::new(ScalarValue::UInt32(Some(
-                    file_id,
-                ))),
-            );
+            let file_id_lit: PhysicalExprRef =
+                Arc::new(datafusion_physical_expr::expressions::Literal::new(
+                    ScalarValue::UInt32(Some(file_id)),
+                ));
             projection = projection.try_map_exprs(|expr| {
                 expr.transform(|node| {
                     if node.is::<FileIdExpr>() {
@@ -601,9 +598,7 @@ impl FileOpener for ScandalVortexOpener {
                 .await
                 .map_err(|e| exec_datafusion_err!("Failed to open Vortex file {e}"))?;
 
-            if !footer_cache_hit
-                && let Some(cache) = &file_metadata_cache
-            {
+            if !footer_cache_hit && let Some(cache) = &file_metadata_cache {
                 cache.put(
                     file.path(),
                     CachedFileMetadataEntry::new(
@@ -699,12 +694,8 @@ impl FileOpener for ScandalVortexOpener {
                 &file.object_meta,
                 vxf.scan_file().segments,
             );
-            let file_io = shared_scan_v3_file_io(
-                &scan_v3_ios,
-                vxf.session(),
-                &file.object_meta,
-                reader,
-            );
+            let file_io =
+                shared_scan_v3_file_io(&scan_v3_ios, vxf.session(), &file.object_meta, reader);
             let priority_order = scan_v3_priority_order.as_ref().and_then(|(col, desc)| {
                 let bound = get_item(col.as_str(), root()).bind(vxf.dtype()).ok()?;
                 Some(if *desc {

@@ -293,8 +293,7 @@ fn main() -> VortexResult<()> {
         ("/lineitem.vortex", &vx_li),
         ("/part.vortex", &vx_part),
     ] {
-        let data = std::fs::read(path)
-            .map_err(|e| vortex_err!("read {}: {e}", path.display()))?;
+        let data = std::fs::read(path).map_err(|e| vortex_err!("read {}: {e}", path.display()))?;
         files.insert(name.to_owned(), Bytes::from(data));
     }
 
@@ -416,7 +415,9 @@ fn main() -> VortexResult<()> {
     let _ = query_i64(&sc_conn, &queries[4].sc_vx)?;
 
     let iters = 3usize;
-    println!("\n=== DuckDB v2.0 5-Way Cloud S3 Benchmark (50 ms TTFB, 100 MiB/s, iters={iters}, cold data / warm catalog) ===");
+    println!(
+        "\n=== DuckDB v2.0 5-Way Cloud S3 Benchmark (50 ms TTFB, 100 MiB/s, iters={iters}, cold data / warm catalog) ==="
+    );
     println!(
         "{:<16} | {:>16} | {:>16} | {:>16} | {:>16} | {:>16}",
         "Query", "duckdb-db", "duckdb-pq", "scandal-db", "scandal-pq", "scandal-vx"
@@ -449,8 +450,12 @@ fn main() -> VortexResult<()> {
                 let c = db.connect()?;
                 c.query("PRAGMA threads=16;")?;
                 c.query("SET enable_http_metadata_cache=true;")?;
-                let _ = c.query(&format!("SELECT * FROM read_parquet('{url_pq_li}') LIMIT 0;"))?;
-                let _ = c.query(&format!("SELECT * FROM read_parquet('{url_pq_part}') LIMIT 0;"))?;
+                let _ = c.query(&format!(
+                    "SELECT * FROM read_parquet('{url_pq_li}') LIMIT 0;"
+                ))?;
+                let _ = c.query(&format!(
+                    "SELECT * FROM read_parquet('{url_pq_part}') LIMIT 0;"
+                ))?;
                 Ok((db, c))
             },
             |(_, c)| query_i64(c, &q.dk_pq),
@@ -499,7 +504,16 @@ fn main() -> VortexResult<()> {
     println!(
         "{:<16} | {:>7.1}ms ({:>3}G) | {:>7.1}ms ({:>3}G) | {:>7.1}ms ({:>3}G) | {:>7.1}ms ({:>3}G) | {:>7.1}ms ({:>3}G)",
         "TOTAL (med)",
-        t_dkdb, g_dkdb, t_dkpq, g_dkpq, t_scdb, g_scdb, t_scpq, g_scpq, t_scvx, g_scvx
+        t_dkdb,
+        g_dkdb,
+        t_dkpq,
+        g_dkpq,
+        t_scdb,
+        g_scdb,
+        t_scpq,
+        g_scpq,
+        t_scvx,
+        g_scvx
     );
     Ok(())
 }

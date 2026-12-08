@@ -189,10 +189,9 @@ fn e2e_scan_real_vortex_file_with_lazy_projection() -> VortexResult<()> {
     vx_block_on(|handle| async {
         let session = make_vortex_session().with_handle(handle);
         let a = PrimitiveArray::new(buffer![1i32, 2, 3, 4], Validity::NonNullable).into_array();
-        let b =
-            PrimitiveArray::new(buffer![10i64, 20, 30, 40], Validity::NonNullable).into_array();
-        let c = PrimitiveArray::new(buffer![100u32, 200, 300, 400], Validity::NonNullable)
-            .into_array();
+        let b = PrimitiveArray::new(buffer![10i64, 20, 30, 40], Validity::NonNullable).into_array();
+        let c =
+            PrimitiveArray::new(buffer![100u32, 200, 300, 400], Validity::NonNullable).into_array();
         let struct_arr = StructArray::from_fields(&[("a", a), ("b", b), ("c", c)])?.into_array();
 
         let mut out = ByteBufferMut::empty();
@@ -206,8 +205,10 @@ fn e2e_scan_real_vortex_file_with_lazy_projection() -> VortexResult<()> {
 
         let vxf = session.open_options().open_buffer(file_bytes.clone())?;
         let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
-        let obj_id =
-            scheduler.register(ObjectSpec::nvme("vx-proj-e2e", Some(file_bytes.len() as u64)));
+        let obj_id = scheduler.register(ObjectSpec::nvme(
+            "vx-proj-e2e",
+            Some(file_bytes.len() as u64),
+        ));
 
         let layout = Arc::clone(vxf.footer().layout());
         let segment_map = Arc::clone(vxf.footer().segment_map());
@@ -222,8 +223,8 @@ fn e2e_scan_real_vortex_file_with_lazy_projection() -> VortexResult<()> {
         let a2 = PrimitiveArray::new(buffer![1i32, 2, 3, 4], Validity::NonNullable).into_array();
         let b2 =
             PrimitiveArray::new(buffer![10i64, 20, 30, 40], Validity::NonNullable).into_array();
-        let c2 = PrimitiveArray::new(buffer![100u32, 200, 300, 400], Validity::NonNullable)
-            .into_array();
+        let c2 =
+            PrimitiveArray::new(buffer![100u32, 200, 300, 400], Validity::NonNullable).into_array();
         let struct_arr2 =
             StructArray::from_fields(&[("a", a2), ("b", b2), ("c", c2)])?.into_array();
         session
@@ -241,8 +242,11 @@ fn e2e_scan_real_vortex_file_with_lazy_projection() -> VortexResult<()> {
             Some(tbl_bytes.len() as u64),
         ));
 
-        let _flat_plan =
-            VortexPlanBuilder::new(session.clone(), obj_id).build(&layout, segments, segment_map)?;
+        let _flat_plan = VortexPlanBuilder::new(session.clone(), obj_id).build(
+            &layout,
+            segments,
+            segment_map,
+        )?;
 
         let tbl_plan = VortexPlanBuilder::new(session.clone(), tbl_obj).build(
             tbl_vxf.footer().layout(),
@@ -279,7 +283,11 @@ fn e2e_scan_vortex_dict_and_list_layouts() -> VortexResult<()> {
     #[derive(Clone, Debug)]
     struct DictProbeCompressor;
     impl CompressorPlugin for DictProbeCompressor {
-        fn compress_chunk(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        fn compress_chunk(
+            &self,
+            chunk: &ArrayRef,
+            ctx: &mut ExecutionCtx,
+        ) -> VortexResult<ArrayRef> {
             let encoded = dict_encode_by_frequency_with_constraints(
                 chunk,
                 &DictConstraints {
@@ -337,8 +345,10 @@ fn e2e_scan_vortex_dict_and_list_layouts() -> VortexResult<()> {
         let dict_vxf = session.open_options().open_buffer(dict_bytes.clone())?;
 
         let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
-        let dict_obj =
-            scheduler.register(ObjectSpec::nvme("vx-dict-e2e", Some(dict_bytes.len() as u64)));
+        let dict_obj = scheduler.register(ObjectSpec::nvme(
+            "vx-dict-e2e",
+            Some(dict_bytes.len() as u64),
+        ));
         let dict_plan = VortexPlanBuilder::new(session.clone(), dict_obj).build(
             dict_vxf.footer().layout(),
             dict_vxf.segment_source(),
@@ -391,8 +401,10 @@ fn e2e_scan_vortex_dict_and_list_layouts() -> VortexResult<()> {
         let list_bytes = list_buf.freeze();
         let list_vxf = session.open_options().open_buffer(list_bytes.clone())?;
 
-        let list_obj =
-            scheduler.register(ObjectSpec::nvme("vx-list-e2e", Some(list_bytes.len() as u64)));
+        let list_obj = scheduler.register(ObjectSpec::nvme(
+            "vx-list-e2e",
+            Some(list_bytes.len() as u64),
+        ));
         let list_plan = VortexPlanBuilder::new(session.clone(), list_obj).build(
             list_vxf.footer().layout(),
             list_vxf.segment_source(),
@@ -445,8 +457,7 @@ fn open_sans_io_preloads_tail_and_announces_coalesced_reads() -> VortexResult<()
         // and `Scan` executes in 0 additional physical reads!
         let scheduler = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
         let obj_id = scheduler.register(ObjectSpec::object_storage("s3://bucket/small.vx", None));
-        let builder =
-            VortexPlanBuilder::new(session.clone(), obj_id).with_target_morsel_rows(None);
+        let builder = VortexPlanBuilder::new(session.clone(), obj_id).with_target_morsel_rows(None);
 
         let open_scope = scheduler.scope();
         let mut open_sess = scheduler.session(&open_scope);
@@ -537,8 +548,7 @@ fn vortex_zero_io_aggregates_and_zoned_pruning() -> VortexResult<()> {
         // force tiny 4 KiB initial tail so data segments are NOT preloaded, proving 0 data GETs!
         let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
         let obj_id = scheduler.register(ObjectSpec::nvme("vx-agg", Some(file_bytes.len() as u64)));
-        let builder =
-            VortexPlanBuilder::new(session.clone(), obj_id).with_initial_read_size(4096);
+        let builder = VortexPlanBuilder::new(session.clone(), obj_id).with_initial_read_size(4096);
         let open_scope = scheduler.scope();
         let mut open_sess = scheduler.session(&open_scope);
         let plan = {
@@ -717,7 +727,8 @@ fn uniform_prebuilt_zone_pruner_tracks_per_column_satisfiable_cols() -> VortexRe
         // - `k >= 8192` falsifies zone 0 (`[0..8192)`) and SATISFIES zones 1 & 2 -> `FieldId(0)` IS satisfiable!
         // - `v < 50` neither falsifies nor satisfies any zone (`min=0, max=100`) -> `FieldId(1)` is NOT satisfiable!
         let root_dt = vxf.footer().layout().dtype().clone();
-        let pred = and(gt_eq(col("k"), lit(8_192_i32)), lt(col("v"), lit(50_i32))).bind(&root_dt)?;
+        let pred =
+            and(gt_eq(col("k"), lit(8_192_i32)), lt(col("v"), lit(50_i32))).bind(&root_dt)?;
         let bp = Blueprint::compile(&root_dt, Some(pred), ColMask::all())?;
 
         // Preload all segments into map so `prune_windows_with_satisfiable_cols` runs 0-I/O

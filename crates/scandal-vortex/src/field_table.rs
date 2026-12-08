@@ -155,10 +155,7 @@ impl VortexFieldTable {
     /// Attaches a shared per-field narrowed [`ScanQuery`] cache shared across all morsels of one
     /// `StructLayout`, so `ScanQuery::narrow_struct_field` runs at most once per projected field.
     #[must_use]
-    pub fn with_shared_field_queries(
-        mut self,
-        shared: Option<SharedFieldScanQueries>,
-    ) -> Self {
+    pub fn with_shared_field_queries(mut self, shared: Option<SharedFieldScanQueries>) -> Self {
         self.shared_field_queries = shared;
         self
     }
@@ -189,7 +186,10 @@ impl VortexFieldTable {
         };
         let wrapped = Some(Arc::new(narrowed));
         if let Some(cache) = &self.shared_field_queries {
-            cache.write().entry(field_idx).or_insert_with(|| wrapped.clone());
+            cache
+                .write()
+                .entry(field_idx)
+                .or_insert_with(|| wrapped.clone());
         }
         wrapped
     }
@@ -278,10 +278,7 @@ impl FieldTable for VortexFieldTable {
         self.validity_plan()
     }
 
-    fn fields(
-        &self,
-        masks: &[scandal::plan::FieldMask],
-    ) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+    fn fields(&self, masks: &[scandal::plan::FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         let num_fields = self.layout.nslots().saturating_sub(1);
         let indices =
             scandal::plan::FieldMaskOps::resolve_struct_indices(self.layout.dtype(), masks);

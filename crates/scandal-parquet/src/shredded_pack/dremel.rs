@@ -1832,8 +1832,8 @@ fn slice_present_direct(arr: &ArrayRef, range: Range<usize>) -> VortexResult<Arr
                 }
                 let lo = usize::try_from(base)
                     .map_err(|e| vortex_err!("VarBin offset overflow: {e}"))?;
-                let hi = usize::try_from(end)
-                    .map_err(|e| vortex_err!("VarBin offset overflow: {e}"))?;
+                let hi =
+                    usize::try_from(end).map_err(|e| vortex_err!("VarBin offset overflow: {e}"))?;
                 (
                     PrimitiveArray::new(out.freeze(), Validity::NonNullable).into_array(),
                     vb.bytes().slice(lo..hi),
@@ -1849,8 +1849,8 @@ fn slice_present_direct(arr: &ArrayRef, range: Range<usize>) -> VortexResult<Arr
                 }
                 let lo = usize::try_from(base)
                     .map_err(|e| vortex_err!("VarBin offset overflow: {e}"))?;
-                let hi = usize::try_from(end)
-                    .map_err(|e| vortex_err!("VarBin offset overflow: {e}"))?;
+                let hi =
+                    usize::try_from(end).map_err(|e| vortex_err!("VarBin offset overflow: {e}"))?;
                 (
                     PrimitiveArray::new(out.freeze(), Validity::NonNullable).into_array(),
                     vb.bytes().slice(lo..hi),

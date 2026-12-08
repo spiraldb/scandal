@@ -21,6 +21,15 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use scandal::compile::Blueprint;
+use scandal::host::{HostIoDriver, MemoryObjectDriver};
+use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalRead};
+use scandal::plan::{
+    AggRequest, AggregateArgs, AggregateEmptyOptions, AggregateFnId, AggregateFnRef,
+    AggregateFnVTable, AggregateFnVTableExt, FieldId, IoCx, NumericalAggregateOpts, bound,
+};
+use scandal::scan::{OrderMode, Progress, Scan};
+use scandal_vortex::VortexPlanBuilder;
 use vortex_array::aggregate_fn::fns::{
     count::Count, max::Max, min::Min, null_count::NullCount, sum_v2::SumV2,
 };
@@ -46,15 +55,6 @@ use vortex_layout::layouts::collect::CollectStrategy;
 use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
 use vortex_layout::layouts::zoned::writer::{ZonedLayoutOptions, ZonedStrategy};
 use vortex_layout::session::LayoutSession;
-use scandal::compile::Blueprint;
-use scandal::host::{HostIoDriver, MemoryObjectDriver};
-use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalRead};
-use scandal::plan::{
-    AggRequest, AggregateArgs, AggregateEmptyOptions, AggregateFnId, AggregateFnRef,
-    AggregateFnVTable, AggregateFnVTableExt, FieldId, IoCx, NumericalAggregateOpts, bound,
-};
-use scandal::scan::{OrderMode, Progress, Scan};
-use scandal_vortex::VortexPlanBuilder;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
@@ -264,10 +264,7 @@ fn vortex_zoned_layout_folds_custom_aggregate_fn_vtable_in_zero_data_io() -> Vor
         let strategy = WriteStrategyBuilder::from_session(&sess)
             .with_row_block_size(ZONE_ROWS)
             .with_data_block_target_bytes(None)
-            .with_field_writer(
-                scandal::plan::FieldPath::from_name("val"),
-                val_zoned_writer,
-            )
+            .with_field_writer(scandal::plan::FieldPath::from_name("val"), val_zoned_writer)
             .build();
         let mut out = ByteBufferMut::empty();
         sess.write_options()

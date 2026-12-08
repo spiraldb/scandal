@@ -103,8 +103,7 @@ pub use plan::traits::{
     SeekGranularity, ShareId, SlotId, StrictComparison, UpperBound, ZoneBounds, ZoneMask,
 };
 pub use plan::{
-    Chunking, ConstantEvidenceSource, PinnedArcKey, Plan, ScanQuery, UnnestNullHandling,
-    UnnestSpec,
+    Chunking, ConstantEvidenceSource, PinnedArcKey, Plan, ScanQuery, UnnestNullHandling, UnnestSpec,
 };
 #[cfg(feature = "probe")]
 pub use probe::{
@@ -234,8 +233,7 @@ impl std::str::FromStr for ScanEngineMode {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::parse_str(s).ok_or_else(|| {
-            format!("invalid scan mode '{s}'; expected one of: v1, v2, v3, v3+opt")
-        })
+        Self::parse_str(s)
+            .ok_or_else(|| format!("invalid scan mode '{s}'; expected one of: v1, v2, v3, v3+opt"))
     }
 }

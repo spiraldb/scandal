@@ -182,11 +182,7 @@ impl ComputeWork {
                 let sel_ppm = (surv_eval_count * 1_000_000)
                     .checked_div(eval_len)
                     .map_or(0, |v| u64::try_from(v).unwrap_or(1_000_000));
-                runtime.record_conjunct_ewma(
-                    c_idx,
-                    num_filter_cols.saturating_mul(1_000),
-                    sel_ppm,
-                );
+                runtime.record_conjunct_ewma(c_idx, num_filter_cols.saturating_mul(1_000), sel_ppm);
 
                 let survived = if !is_partial {
                     if surv_eval_count == 0 {
@@ -534,9 +530,8 @@ impl ComputeWork {
                 let Some(spec) = runtime.blueprint.unnest_spec().cloned() else {
                     vortex_bail!("Internal error: UnnestResolveOffsets on non-Unnest Blueprint");
                 };
-                let offsets_plan = resolve_unnest_offsets(
-                    &mut state, &runtime, &target, &spec, &bufs, exec_ctx,
-                )?;
+                let offsets_plan =
+                    resolve_unnest_offsets(&mut state, &runtime, &target, &spec, &bufs, exec_ctx)?;
                 if offsets_plan.raw_elem_rows.is_empty() && !offsets_plan.has_any_synth_null {
                     let row_range = state.lease.row_range.clone();
                     let span_guard = state.span_guard.take();
@@ -676,12 +671,7 @@ impl ComputeWork {
             } => {
                 let rem_offsets = final_plan.remaining_offsets.take();
                 let decoded = execute_unnest_decode(
-                    &mut state,
-                    &runtime,
-                    &target,
-                    final_plan,
-                    &bufs,
-                    exec_ctx,
+                    &mut state, &runtime, &target, final_plan, &bufs, exec_ctx,
                 )?;
                 if let Some(next_offsets) = rem_offsets {
                     let next_uncompleted_parent = next_offsets

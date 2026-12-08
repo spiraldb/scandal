@@ -18,7 +18,9 @@ use parking_lot::{Condvar, Mutex};
 use rustc_hash::FxHashSet;
 use scandal::compile::{Blueprint, EvidenceEvaluator};
 use scandal::host::LocalFileDriver;
-use scandal::io::{IoIntent, IoScheduler, IoScope, IoSession, ObjectId, ObjectIdentity, ObjectSpec};
+use scandal::io::{
+    IoIntent, IoScheduler, IoScope, IoSession, ObjectId, ObjectIdentity, ObjectSpec,
+};
 use scandal::kernel::CoalesceConfig;
 use scandal::plan::{
     ColMask, EvidenceCost, Field, FieldMask, FieldMaskOps, IoCx, IoRequest, Plan, RowSet,
@@ -64,10 +66,12 @@ pub fn register_scandal_functions(conn: &ConnectionRef) -> VortexResult<()> {
 
 /// Bind data shared immutably across DuckDB worker threads.
 pub struct ScandalBindData {
+    #[allow(dead_code)]
     path: String,
     format: SourceFormat,
     backing: SourceBacking,
     file_len: u64,
+    identity: ObjectIdentity,
     expected_object_id: ObjectId,
     plan: Arc<Plan>,
     filter_clauses: Vec<ParsedFilterClause>,
@@ -269,7 +273,10 @@ impl LocalScanState {
             }
 
             self.batches_exported += 1;
-            if self.batches_exported.is_multiple_of(CONVERSION_CACHE_RESET_INTERVAL) {
+            if self
+                .batches_exported
+                .is_multiple_of(CONVERSION_CACHE_RESET_INTERVAL)
+            {
                 self.cache = ConversionCache::default();
             }
 
@@ -435,13 +442,17 @@ fn finish_bind(
         Some(limit) => loaded.plan.row_count().min(limit),
         None => loaded.plan.row_count(),
     };
-    info.set_cardinality(cardinality, filter_clauses.is_empty() && row_limit.is_none());
+    info.set_cardinality(
+        cardinality,
+        filter_clauses.is_empty() && row_limit.is_none(),
+    );
 
     Ok(ScandalBindData {
         path,
         format: loaded.format,
         backing: loaded.backing,
         file_len: loaded.file_len,
+        identity: loaded.identity,
         expected_object_id: loaded.object_id,
         plan: loaded.plan,
         filter_clauses,
@@ -473,7 +484,7 @@ fn init_scan(info: &InitInfo, bind: &ScandalBindData) -> VortexResult<ScandalIni
         ),
     };
     let spec = ObjectSpec::new(
-        ObjectIdentity::named(bind.path.as_str()),
+        bind.identity.clone(),
         max_in_flight,
         Some(coalesce),
         Some(bind.file_len),
@@ -489,10 +500,7 @@ fn init_scan(info: &InitInfo, bind: &ScandalBindData) -> VortexResult<ScandalIni
             ColMask::from_indices(Vec::new()),
         )?)
     } else if col_indices.len() == nfields
-        && col_indices
-            .iter()
-            .enumerate()
-            .all(|(pos, &idx)| pos == idx)
+        && col_indices.iter().enumerate().all(|(pos, &idx)| pos == idx)
     {
         Arc::new(Blueprint::project_all(root_dtype, bound_filter))
     } else {
@@ -596,10 +604,10 @@ fn stage_http_plan_reads(
         SourceFormat::Vortex => {
             let _ = VortexPlanBuilder::announce_plan_reads(plan, cols, scheduler, session, scope);
             if unfiltered {
-                Ok(VortexPlanBuilder::prefetch_plan_reads(
-                    plan, cols, scheduler, session, scope,
+                Ok(
+                    VortexPlanBuilder::prefetch_plan_reads(plan, cols, scheduler, session, scope)
+                        .unwrap_or(0),
                 )
-                .unwrap_or(0))
             } else {
                 Ok(0)
             }
@@ -726,8 +734,7 @@ fn collect_surviving_plan_targets(
             Ok(())
         }
         Plan::Indexed { data, evidence } => {
-            if !blueprint.conjuncts.is_empty()
-                && evidence.evidence_cost() == EvidenceCost::InMemory
+            if !blueprint.conjuncts.is_empty() && evidence.evidence_cost() == EvidenceCost::InMemory
             {
                 let bounds = evidence.zone_bounds();
                 if !bounds.is_empty() {

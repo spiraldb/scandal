@@ -174,9 +174,9 @@ impl HostIoDriver for VortexReadAtDriver {
                 return Box::pin(stream::empty());
             };
             let id = pr.id;
-            return Box::pin(stream::once(async move {
-                (id, self.execute_read(pr).await)
-            }));
+            return Box::pin(stream::once(
+                async move { (id, self.execute_read(pr).await) },
+            ));
         }
 
         // Group `PhysicalRead`s by `ObjectId` so multi-range batches on the same file invoke

@@ -57,6 +57,20 @@ use datafusion_physical_plan::repartition::RepartitionExec;
 use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use futures::stream;
 use object_store::path::Path as ObjectPath;
+use scandal::compile::Blueprint;
+use scandal::plan::AggRequest;
+use scandal::plan::Emit;
+use scandal::plan::Plan;
+use scandal::scan::DriveStep;
+use scandal::scan::OrderMode;
+use scandal::scan::Scan;
+use scandal::scan::ScanAggState;
+use scandal::scan::Worker;
+use scandal::scan::WorkerExecutor;
+use scandal_vortex::SelectionDeletes;
+use scandal_vortex::SharedIoPoller;
+use scandal_vortex::VortexFileZoneSource;
+use scandal_vortex::VortexQueryPlan;
 use vortex::aggregate_fn::AggregateFnVTableExt;
 use vortex::aggregate_fn::NumericalAggregateOpts;
 use vortex::aggregate_fn::fns::count::Count;
@@ -77,33 +91,19 @@ use vortex::expr::and_collect;
 use vortex::scalar::Scalar;
 use vortex::session::VortexSession;
 use vortex_arrow::ExecuteArrowExt;
-use scandal::compile::Blueprint;
-use scandal::plan::AggRequest;
-use scandal::plan::Emit;
-use scandal::plan::Plan;
-use scandal::scan::DriveStep;
-use scandal::scan::OrderMode;
-use scandal::scan::Scan;
-use scandal::scan::ScanAggState;
-use scandal::scan::Worker;
-use scandal::scan::WorkerExecutor;
-use scandal_vortex::SelectionDeletes;
-use scandal_vortex::SharedIoPoller;
-use scandal_vortex::VortexFileZoneSource;
-use scandal_vortex::VortexQueryPlan;
 use vortex_utils::aliases::hash_map::HashMap;
 
 use super::extract_v3_vortex_source;
 use super::open_vortex_file_for_opt;
 use super::resolve_store_and_caches;
 use datafusion_datasource::file::FileSource as _;
-use vortex_datafusion::VortexAccessPlan;
 use vortex_datafusion::_scan_engine::CacheScope;
 use vortex_datafusion::_scan_engine::FilePruner;
 use vortex_datafusion::_scan_engine::StoreCaches;
 use vortex_datafusion::_scan_engine::VortexReaderFactory;
 use vortex_datafusion::_scan_engine::shared_segment_source;
 use vortex_datafusion::_scan_engine::split_aligned_row_range;
+use vortex_datafusion::VortexAccessPlan;
 
 use super::scan_v3::SharedV3FileIo;
 use super::source::ScandalVortexSource;
@@ -167,7 +167,9 @@ enum PushedAggSpec {
     },
 }
 
-fn try_rewrite_aggregate(node: &Arc<dyn ExecutionPlan>) -> DFResult<Option<Arc<dyn ExecutionPlan>>> {
+fn try_rewrite_aggregate(
+    node: &Arc<dyn ExecutionPlan>,
+) -> DFResult<Option<Arc<dyn ExecutionPlan>>> {
     let Some(agg) = node.downcast_ref::<AggregateExec>() else {
         return Ok(None);
     };
@@ -180,9 +182,9 @@ fn try_rewrite_aggregate(node: &Arc<dyn ExecutionPlan>) -> DFResult<Option<Arc<d
     let is_partial = match agg.mode() {
         AggregateMode::Partial => true,
         AggregateMode::Single | AggregateMode::SinglePartitioned => false,
-        AggregateMode::Final
-        | AggregateMode::FinalPartitioned
-        | AggregateMode::PartialReduce => return Ok(None),
+        AggregateMode::Final | AggregateMode::FinalPartitioned | AggregateMode::PartialReduce => {
+            return Ok(None);
+        }
     };
     if agg.filter_expr().iter().any(Option::is_some) || agg.fetch().is_some() {
         return Ok(None);
@@ -247,9 +249,7 @@ fn try_rewrite_aggregate(node: &Arc<dyn ExecutionPlan>) -> DFResult<Option<Arc<d
     })))
 }
 
-fn try_rewrite_grouped_aggregate(
-    agg: &AggregateExec,
-) -> DFResult<Option<Arc<dyn ExecutionPlan>>> {
+fn try_rewrite_grouped_aggregate(agg: &AggregateExec) -> DFResult<Option<Arc<dyn ExecutionPlan>>> {
     let wrap_in_final = match agg.mode() {
         AggregateMode::Partial => {
             if matches!(agg.properties().partitioning, Partitioning::Hash(..)) {
@@ -449,7 +449,11 @@ fn extract_scan_input_and_filters(agg: &AggregateExec) -> DFResult<Option<ScanIn
                 if DynamicFilterTracking::classify(c).contains_dynamic_filter() {
                     return Ok(None);
                 }
-                let Some(expr) = vx.inner().expression_converter().try_convert(c, file_schema)? else {
+                let Some(expr) = vx
+                    .inner()
+                    .expression_converter()
+                    .try_convert(c, file_schema)?
+                else {
                     return Ok(None);
                 };
                 converted.push(expr);
@@ -560,7 +564,9 @@ fn parse_one_agg_spec(
 ) -> DFResult<Option<PushedAggSpec>> {
     match fn_name {
         "count" => parse_count_spec(arg, fields, file_schema, proj_opt, vx),
-        "min" | "max" => parse_minmax_spec(fn_name == "min", arg, fields, file_schema, proj_opt, vx),
+        "min" | "max" => {
+            parse_minmax_spec(fn_name == "min", arg, fields, file_schema, proj_opt, vx)
+        }
         "sum" => parse_sum_spec(arg, fields, file_schema, proj_opt, vx),
         "avg" => parse_avg_spec(arg, fields, is_partial, file_schema, proj_opt, vx),
         _ => Ok(None),
@@ -801,10 +807,7 @@ fn unwrap_sum_widening_cast(
     Ok(expr)
 }
 
-fn unwrap_avg_widening_cast(
-    expr: PhysicalExprRef,
-    schema: &Schema,
-) -> DFResult<PhysicalExprRef> {
+fn unwrap_avg_widening_cast(expr: PhysicalExprRef, schema: &Schema) -> DFResult<PhysicalExprRef> {
     if let Some(cast) = expr.downcast_ref::<CastExpr>()
         && cast.cast_type() == &DataType::Float64
     {
@@ -1318,9 +1321,9 @@ fn scalar_to_u64(sc: &Scalar) -> DFResult<u64> {
     if sc.is_null() {
         return Ok(0);
     }
-    let p = sc
-        .as_primitive_opt()
-        .ok_or_else(|| exec_datafusion_err!("Expected primitive count scalar, got {}", sc.dtype()))?;
+    let p = sc.as_primitive_opt().ok_or_else(|| {
+        exec_datafusion_err!("Expected primitive count scalar, got {}", sc.dtype())
+    })?;
     p.as_::<u64>()
         .ok_or_else(|| exec_datafusion_err!("Cannot convert count scalar {sc} to u64"))
 }
@@ -1363,15 +1366,9 @@ fn vortex_scalar_to_arrow_array(sc: &Scalar, out_type: &DataType) -> DFResult<Ar
         DataType::Int32 => ScalarValue::Int32(sc.as_primitive_opt().and_then(|p| p.as_::<i32>())),
         DataType::Int64 => ScalarValue::Int64(sc.as_primitive_opt().and_then(|p| p.as_::<i64>())),
         DataType::UInt8 => ScalarValue::UInt8(sc.as_primitive_opt().and_then(|p| p.as_::<u8>())),
-        DataType::UInt16 => {
-            ScalarValue::UInt16(sc.as_primitive_opt().and_then(|p| p.as_::<u16>()))
-        }
-        DataType::UInt32 => {
-            ScalarValue::UInt32(sc.as_primitive_opt().and_then(|p| p.as_::<u32>()))
-        }
-        DataType::UInt64 => {
-            ScalarValue::UInt64(sc.as_primitive_opt().and_then(|p| p.as_::<u64>()))
-        }
+        DataType::UInt16 => ScalarValue::UInt16(sc.as_primitive_opt().and_then(|p| p.as_::<u16>())),
+        DataType::UInt32 => ScalarValue::UInt32(sc.as_primitive_opt().and_then(|p| p.as_::<u32>())),
+        DataType::UInt64 => ScalarValue::UInt64(sc.as_primitive_opt().and_then(|p| p.as_::<u64>())),
         DataType::Float32 => {
             ScalarValue::Float32(sc.as_primitive_opt().and_then(|p| p.as_::<f32>()))
         }
@@ -1492,9 +1489,7 @@ impl ExecutionPlan for VortexGroupByExec {
         children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
         if !children.is_empty() {
-            return Err(exec_datafusion_err!(
-                "VortexGroupByExec expects 0 children"
-            ));
+            return Err(exec_datafusion_err!("VortexGroupByExec expects 0 children"));
         }
         Ok(self)
     }

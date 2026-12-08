@@ -407,13 +407,8 @@ fn mid_scan_dynamic_filter_prunes_vortex_and_parquet_zones_with_zero_extra_leaf_
         });
         let vx_drv = Arc::new(MemoryObjectDriver::new());
         vx_drv.insert(vx_obj, vx_bytes.clone());
-        let vx_plan = open_vortex_plan_sync(
-            &session,
-            &vx_sched,
-            &vx_drv,
-            vx_obj,
-            vx_bytes.len() as u64,
-        )?;
+        let vx_plan =
+            open_vortex_plan_sync(&session, &vx_sched, &vx_drv, vx_obj, vx_bytes.len() as u64)?;
         let vx_open_gets = vx_drv.object_gets(vx_obj);
         let vx_dyn = TestDynamicExprSource::new();
         let vx_bp = Arc::new(

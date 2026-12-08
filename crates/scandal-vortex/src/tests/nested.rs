@@ -51,8 +51,9 @@ fn nested_field_mask_prunes_unreferenced_vortex_struct_leaves_with_zero_io() -> 
         let city =
             VarBinViewArray::from_iter_str((0..n).map(|i| format!("city_padding_block_{i:064}")))
                 .into_array();
-        let address = StructArray::from_fields(&[("zip", zip), ("street", street), ("city", city)])?
-            .into_array();
+        let address =
+            StructArray::from_fields(&[("zip", zip), ("street", street), ("city", city)])?
+                .into_array();
         let bio = VarBinViewArray::from_iter_str(
             (0..n).map(|i| format!("biography_heavy_column_{i:064}")),
         )
@@ -126,8 +127,11 @@ fn nested_field_mask_prunes_unreferenced_vortex_struct_leaves_with_zero_io() -> 
             forbidden_ranges.extend(r);
         }
 
-        let plan =
-            VortexPlanBuilder::new(session.clone(), obj_id).build(&layout, segments, segment_map)?;
+        let plan = VortexPlanBuilder::new(session.clone(), obj_id).build(
+            &layout,
+            segments,
+            segment_map,
+        )?;
 
         let masks = vec![FieldMask::Exact(zip_path.clone())];
         let bp = Arc::new(Blueprint::compile_masks(plan.dtype(), None, &masks)?);

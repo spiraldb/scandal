@@ -52,7 +52,6 @@ use scandal_vortex::natural_chunk_boundaries;
 use vortex::io::VortexReadAt;
 use vortex::layout::LayoutRef;
 use vortex::session::VortexSession;
-use vortex_datafusion::VortexSource;
 use vortex_datafusion::_scan_engine::CacheScope;
 use vortex_datafusion::_scan_engine::DefaultVortexReaderFactory;
 use vortex_datafusion::_scan_engine::FileCache;
@@ -61,6 +60,7 @@ use vortex_datafusion::_scan_engine::ObjectGeneration;
 use vortex_datafusion::_scan_engine::StoreCaches;
 use vortex_datafusion::_scan_engine::VortexReaderFactory;
 use vortex_datafusion::_scan_engine::shared_weak_entry;
+use vortex_datafusion::VortexSource;
 use vortex_utils::aliases::dash_map::DashMap;
 use vortex_utils::aliases::dash_map::Entry;
 use vortex_utils::aliases::hash_map::HashMap;
@@ -98,13 +98,11 @@ pub(crate) fn shared_scan_v3_state(
     scan_v3_states: &FileCache<Weak<VortexSharedState>>,
     meta: &ObjectMeta,
 ) -> Arc<VortexSharedState> {
-    shared_weak_entry(
-        scan_v3_states,
-        meta,
-        Weak::upgrade,
-        Arc::downgrade,
-        || Ok::<_, Infallible>(Arc::new(VortexSharedState::new().with_defer_canonical(true))),
-    )
+    shared_weak_entry(scan_v3_states, meta, Weak::upgrade, Arc::downgrade, || {
+        Ok::<_, Infallible>(Arc::new(
+            VortexSharedState::new().with_defer_canonical(true),
+        ))
+    })
     .unwrap_or_else(|e| match e {})
 }
 
@@ -116,20 +114,14 @@ pub(crate) fn shared_scan_v3_file_io(
     meta: &ObjectMeta,
     read_at: Arc<dyn VortexReadAt>,
 ) -> Arc<SharedV3FileIo> {
-    shared_weak_entry(
-        scan_v3_ios,
-        meta,
-        Weak::upgrade,
-        Arc::downgrade,
-        || {
-            Ok::<_, Infallible>(Arc::new(SharedV3FileIo::new(
-                session,
-                meta.location.as_ref(),
-                read_at,
-                meta.size,
-            )))
-        },
-    )
+    shared_weak_entry(scan_v3_ios, meta, Weak::upgrade, Arc::downgrade, || {
+        Ok::<_, Infallible>(Arc::new(SharedV3FileIo::new(
+            session,
+            meta.location.as_ref(),
+            read_at,
+            meta.size,
+        )))
+    })
     .unwrap_or_else(|e| match e {})
 }
 
@@ -271,9 +263,9 @@ impl ScandalVortexSource {
                     }
                     entry.get().clone()
                 }
-                Entry::Vacant(entry) => {
-                    entry.insert(V3StoreCaches::new(cache_scope.clone())).clone()
-                }
+                Entry::Vacant(entry) => entry
+                    .insert(V3StoreCaches::new(cache_scope.clone()))
+                    .clone(),
             }
         };
 
@@ -288,13 +280,10 @@ impl FileSource for ScandalVortexSource {
         base_config: &FileScanConfig,
         partition: usize,
     ) -> DFResult<Arc<dyn FileOpener>> {
-        let expr_adapter_factory = base_config
-            .expr_adapter_factory
-            .as_ref()
-            .map_or_else(
-                || Arc::new(DefaultPhysicalExprAdapterFactory) as _,
-                Arc::clone,
-            );
+        let expr_adapter_factory = base_config.expr_adapter_factory.as_ref().map_or_else(
+            || Arc::new(DefaultPhysicalExprAdapterFactory) as _,
+            Arc::clone,
+        );
         let (vortex_reader_factory, cache_scope, caches, v3_caches) =
             self.resolve_caches_for_store(&object_store, &base_config.object_store_url);
 
@@ -598,9 +587,7 @@ impl PhysicalOptimizerRule for VortexScanV3RewriteRule {
 
 /// Prepends [`VortexScanV3RewriteRule`] onto DataFusion's physical optimizer pipeline so all
 /// [`VortexSource`] scans execute via Scan v3 (`scandal` + `scandal-vortex`).
-pub fn install_vortex_v3_scan_rule(
-    rules: &mut Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>>,
-) {
+pub fn install_vortex_v3_scan_rule(rules: &mut Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>>) {
     if !rules.iter().any(|r| r.name() == "VortexScanV3Rewrite") {
         rules.insert(0, Arc::new(VortexScanV3RewriteRule));
     }

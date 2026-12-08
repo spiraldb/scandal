@@ -270,10 +270,7 @@ impl FieldTable for VecFieldTable {
         &self.dtype
     }
 
-    fn fields(
-        &self,
-        masks: &[scandal::plan::FieldMask],
-    ) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+    fn fields(&self, masks: &[scandal::plan::FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         let mut out = Vec::new();
         for idx in FieldMaskOps::resolve_struct_indices(&self.dtype, masks) {
             if idx < self.cols.len() {

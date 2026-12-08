@@ -3,6 +3,6 @@
 mod exec;
 mod rule;
 
+pub use rule::VortexUnnestOptimizeRule;
 #[cfg(test)]
 pub(crate) use rule::collapse_full_file_splits;
-pub use rule::VortexUnnestOptimizeRule;
