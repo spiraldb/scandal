@@ -781,20 +781,24 @@ impl<'a> ParsedProbeKeys<'a> {
                     1 => keys.data.iter().map(|&b| i64::from(b as i8)).collect(),
                     2 => keys
                         .data
-                        .chunks_exact(2)
-                        .map(|c| i64::from(i16::from_le_bytes([c[0], c[1]])))
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|c| i64::from(i16::from_le_bytes(*c)))
                         .collect(),
                     4 => keys
                         .data
-                        .chunks_exact(4)
-                        .map(|c| i64::from(i32::from_le_bytes([c[0], c[1], c[2], c[3]])))
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|c| i64::from(i32::from_le_bytes(*c)))
                         .collect(),
                     8 => keys
                         .data
-                        .chunks_exact(8)
-                        .map(|c| {
-                            i64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])
-                        })
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .map(|c| i64::from_le_bytes(*c))
                         .collect(),
                     _ => vortex_bail!("Unsupported signed integer KeySlice width {width}"),
                 };
@@ -812,20 +816,24 @@ impl<'a> ParsedProbeKeys<'a> {
                     1 => keys.data.iter().map(|&b| u64::from(b)).collect(),
                     2 => keys
                         .data
-                        .chunks_exact(2)
-                        .map(|c| u64::from(u16::from_le_bytes([c[0], c[1]])))
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|c| u64::from(u16::from_le_bytes(*c)))
                         .collect(),
                     4 => keys
                         .data
-                        .chunks_exact(4)
-                        .map(|c| u64::from(u32::from_le_bytes([c[0], c[1], c[2], c[3]])))
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|c| u64::from(u32::from_le_bytes(*c)))
                         .collect(),
                     8 => keys
                         .data
-                        .chunks_exact(8)
-                        .map(|c| {
-                            u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])
-                        })
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .map(|c| u64::from_le_bytes(*c))
                         .collect(),
                     _ => vortex_bail!("Unsupported unsigned integer KeySlice width {width}"),
                 };
@@ -842,15 +850,17 @@ impl<'a> ParsedProbeKeys<'a> {
                 let out: Vec<f64> = match width {
                     4 => keys
                         .data
-                        .chunks_exact(4)
-                        .map(|c| f64::from(f32::from_le_bytes([c[0], c[1], c[2], c[3]])))
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|c| f64::from(f32::from_le_bytes(*c)))
                         .collect(),
                     8 => keys
                         .data
-                        .chunks_exact(8)
-                        .map(|c| {
-                            f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])
-                        })
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .map(|c| f64::from_le_bytes(*c))
                         .collect(),
                     _ => vortex_bail!("Unsupported float KeySlice width {width}"),
                 };

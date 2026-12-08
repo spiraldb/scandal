@@ -309,8 +309,10 @@ impl PlainDecoder {
                     .ok_or_else(|| vortex_err!("FLOAT overflow"))?;
                 vortex_ensure!(values.len() >= need, "Truncated PLAIN FLOAT page");
                 values[..need]
-                    .chunks_exact(4)
-                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| f32::from_le_bytes(*c))
                     .collect()
             }
             Encoding::BYTE_STREAM_SPLIT => {
@@ -350,8 +352,10 @@ impl PlainDecoder {
                     .ok_or_else(|| vortex_err!("DOUBLE overflow"))?;
                 vortex_ensure!(values.len() >= need, "Truncated PLAIN DOUBLE page");
                 values[..need]
-                    .chunks_exact(8)
-                    .map(|c| f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|c| f64::from_le_bytes(*c))
                     .collect()
             }
             Encoding::BYTE_STREAM_SPLIT => {
@@ -998,7 +1002,9 @@ impl PlainDecoder {
         vortex_ensure!(values.len() >= need, "Truncated INT96 page");
 
         let nanos_vec: Vec<i64> = values[..need]
-            .chunks_exact(12)
+            .as_chunks::<12>()
+            .0
+            .iter()
             .map(Self::int96_bytes_to_nanos)
             .collect();
         let validity = page_valid.to_vortex_validity(dtype.is_nullable());
@@ -1012,7 +1018,7 @@ impl PlainDecoder {
     }
 
     #[inline]
-    pub(crate) fn int96_bytes_to_nanos(b: &[u8]) -> i64 {
+    pub(crate) fn int96_bytes_to_nanos(b: &[u8; 12]) -> i64 {
         let nanos_of_day = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
         let julian_day = u32::from_le_bytes([b[8], b[9], b[10], b[11]]);
         let days = i64::from(julian_day) - JULIAN_DAY_OF_EPOCH;
@@ -1211,8 +1217,10 @@ impl PlainDecoder {
                     .ok_or_else(|| vortex_err!("INT32 overflow"))?;
                 vortex_ensure!(values.len() >= need, "Truncated PLAIN INT32 page");
                 Ok(values[..need]
-                    .chunks_exact(4)
-                    .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| i32::from_le_bytes(*c))
                     .collect())
             }
             Encoding::DELTA_BINARY_PACKED => {
@@ -1238,8 +1246,10 @@ impl PlainDecoder {
                     .ok_or_else(|| vortex_err!("INT64 overflow"))?;
                 vortex_ensure!(values.len() >= need, "Truncated PLAIN INT64 page");
                 Ok(values[..need]
-                    .chunks_exact(8)
-                    .map(|c| i64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|c| i64::from_le_bytes(*c))
                     .collect())
             }
             Encoding::DELTA_BINARY_PACKED => {
