@@ -1,8 +1,17 @@
 # ScanDAL
 
-**Scanning Data Access Layer** — one sans-IO columnar scan engine for every query engine and every storage format.
+**Scanning Data Access Layer** — an experimental, sans-IO columnar scan engine for every query engine and every storage format.
 
-Built by [Spiral](https://spiraldb.com) alongside [Vortex](https://github.com/vortex-data/vortex), **ScanDAL** replaces the brittle `N × M` matrix of per-engine, per-format file readers with a single shared execution core — because **it is frankly scandalous that a shared, open-source columnar scan layer like this doesn't exist already**. Plug in once, and every query engine gets cloud-native range coalescing, dynamic runtime join-filter pruning, bounded memory budgets, late materialization, and multi-query caching across Vortex, Parquet, Iceberg, `.duckdb`, ORC, and custom layouts.
+> [!NOTE]
+> **Experimental Status & Upstream Goal:** ScanDAL is an **experimental scan engine** incubated by [Spiral](https://spiraldb.com) in a standalone workspace so we can iterate rapidly across multiple query engines and storage formats without churning upstream APIs. Our explicit goal is to **fold this scan engine upstream into [`vortex-data/vortex`](https://github.com/vortex-data/vortex)** once the core `Plan` IR, scheduling runtime, and host/format trait boundaries stabilize. APIs and crate boundaries will evolve along the way.
+
+**ScanDAL** replaces the brittle `N × M` matrix of per-engine, per-format file readers with a single shared execution core — because **it is frankly scandalous that a shared, open-source columnar scan layer like this doesn't exist already**. Plug in once, and every query engine gets cloud-native range coalescing, dynamic runtime join-filter pruning, bounded memory budgets, late materialization, and multi-query caching across Vortex, Parquet, Iceberg, `.duckdb`, ORC, and custom layouts.
+
+### Relationship to Vortex
+
+Most people first encounter [Vortex](https://github.com/vortex-data/vortex) as a next-generation columnar file format — and its composable encodings and extensible layouts are a big part of why Vortex files scan so fast. Beneath the `.vortex` file specification, however, Vortex is fundamentally an **extensible columnar array runtime and scan engine** that *also* defines an open file format.
+
+ScanDAL pushes that thesis to its natural conclusion: when the scan engine (`Plan` IR, sans-IO I/O coalescing, 3VL pruning, dynamic runtime filters, bounded memory budgets, and `Scan` / `Probe` / `Merge` execution) sits cleanly above the storage layout boundary, **Vortex can serve as a universal columnar data access layer** — preserving Vortex's native layout and compressed-execution advantages while bringing the same cloud-native scan machinery to Parquet, Iceberg, `.duckdb`, ORC, and beyond.
 
 ---
 
@@ -76,7 +85,7 @@ Every capability below links directly to its technical deep dive in [**`docs/CAP
 
 | Capability | Core (`scandal`) | Apache DataFusion (`scandal-datafusion`) | DuckDB (`vortex-duckdb` / `scandal-duckdb`) | Embedded / Custom Host |
 | :--- | :---: | :---: | :---: | :---: |
-| **Overall Readiness** | **🟢 Complete** | **🟢 Production-Ready** | **🟡 Core + Pushdowns** | **🟢 Complete** |
+| **Overall Readiness** | **🟢 Complete** | **🟢 Feature-Complete** | **🟡 Core + Pushdowns** | **🟢 Complete** |
 | ***[Execution, Scheduling & Memory](docs/CAPABILITIES.md#execution-scheduling--memory)*** | *Core* | *DataFusion 56* | *DuckDB v2.0* | *Custom Host* |
 | [Sans-IO driver loop & 1-Scan N-Worker work-stealing](docs/CAPABILITIES.md#sans-io-execution-core--work-stealing) | 🟢 | 🟢 | 🟢 | 🟢 |
 | [Bounded memory & host pool accounting (`FairSpillPool` / `DuckDbAllocator` / Pioneer)](docs/CAPABILITIES.md#bounded-memory-budgets--host-pool-accounting) | 🟢 | 🟢 (`FairSpillPool`) | 🟡 (`DuckDbAllocator`) | 🟢 (`HostMemoryAccountant`) |
@@ -129,6 +138,31 @@ Every capability below links directly to its technical deep dive in [**`docs/CAP
 | [**`Merge`** (zero-recompression `PassthroughZone`)](docs/CAPABILITIES.md#merge-zero-recompression-k-way-lsm-compaction) | 🟢 | 🟡 | ⚪ | 🟢 (incl. mixed VX+DDB) | 🔴 |
 | [Reverse-order encoding canonicalization](docs/CAPABILITIES.md#reverse-scan--zonemap-sort-elimination) | 🟢 | 🔴 | ⚪ | 🔴 | 🔴 |
 | [GPU-direct segment placement (`MemoryPlacement::Device`)](docs/CAPABILITIES.md#gpu-direct-placement--split-hostvram-budget) | 🟢 | 🟡 (raw page buffers) | ⚪ | 🔴 | 🔴 |
+
+---
+
+## Roadmap: Future Hosts & Formats
+
+The `N + M` architecture is designed to grow on both sides of the core without multiplying integration effort. Beyond DataFusion, DuckDB, and the five formats implemented today, we intend to support:
+
+### Target Host Engines
+
+| Host Engine | Integration Path & Key Wins |
+| :--- | :--- |
+| **Apache Spark** | DataSource V2 / FFI bridge (plus native accelerators such as Comet & Gluten): zero-footer-GET driver planning via `TableSplitter`, coalesced cloud S3 scans, and runtime join-filter pushdown across Vortex, Parquet, and Iceberg. |
+| **Trino** | C ABI / FFI connector: zero-eager-I/O split scheduling, bounded memory accounting into Trino's memory pools, dynamic filter pushdown, and shared S3-FIFO block caching across workers. |
+| **ClickHouse** | C++ `IInputFormat` / object-storage bridge: vectorized export (`ArrayRef` encoding preservation), `Plan::Dict` custom host-function pushdown, and range-coalesced remote reads. |
+| **Velox & PostgreSQL** | Native C++ / C FFI connectors bringing shared columnar scans, deletion vectors, and late materialization to Velox-based engines and Postgres analytical extensions / FDWs. |
+| **Polars & Python (Arrow C Data)** | Zero-copy Arrow streaming with S3-FIFO caching and `Probe::Random` point lookups for single-node dataframes, feature stores, and multimodal ML dataloaders. |
+
+### Target Storage & Table Formats
+
+| Format / Table Layer | Planned Scope |
+| :--- | :--- |
+| **Delta Lake & Apache Hudi** | Table-layer lowerers (alongside `scandal-iceberg`) mapping transaction logs, deletion vectors (`Plan::Deleted`), and field-ID schema evolution onto `scandal-parquet` and `scandal-vortex`. |
+| **Lance & Nimble** | Columnar & AI-native layout lowerers targeting `Probe::Random` vector hydration, wide-schema `O(K)` pruning, and deep nested / multimodal encodings. |
+| **CSV, JSON & Avro** | Byte-range split readers sharing the same `IoScheduler`, `SegmentBudget`, and `ScanRuntime` so mixed-format query engines account for every byte in one pool. |
+| **GPU-Direct Layouts (`MemoryPlacement::Device`)** | End-to-end host-to-VRAM placement and split budgets wired from `scandal-vortex` and `scandal-parquet` into GPU-accelerated host engines. |
 
 ---
 
