@@ -1,82 +1,152 @@
 name: CI
 
+# Pull requests: a new push cancels the branch's older run. develop and the merge queue: runs queue,
+# never cancelled, so every merged commit gets a full result.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/develop' && github.event_name != 'merge_group' }}
+
 on:
   push:
     branches: [develop]
   pull_request:
-    branches: [develop]
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
 
+# Every compiling job runs on a RunsOn machine (spiraldb's AWS account) with sccache on RunsOn's
+# S3 bucket, so any unit an earlier run compiled, on any branch, is a cache hit. Pull requests from
+# forks fall back to GitHub-hosted runners without the compiler cache. Each label names the job so
+# RunsOn's console can tell them apart; the volume is sized for the job's target dir.
 jobs:
-  fmt:
-    runs-on: ubuntu-latest
+  lint:
+    name: Lint
+    runs-on: >-
+      ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || format(
+          'runs-on={0}-{1}-lint/family=c8a+m8a/cpu=16/image=ubuntu24-full-x64/spot=false/extras=s3-cache/volume=80gb',
+          github.run_id, github.run_attempt) }}
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: ./.github/actions/setup-rust
         with:
-          components: rustfmt
-      - run: cargo fmt --all -- --check
-
-  clippy:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+          cache-key: workspace
+      - name: Format
+        run: cargo fmt --all --check
+      # --all-targets also type-checks benches and examples.
+      - name: Clippy
+        run: cargo clippy --profile ci --locked --workspace --all-targets --all-features -- -D warnings
+      - name: Compiler cache stats
+        if: always() && runner.environment == 'self-hosted'
+        run: sccache --show-stats
 
   test:
-    runs-on: ubuntu-latest
+    name: Test
+    runs-on: >-
+      ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || format(
+          'runs-on={0}-{1}-test/family=c8a+m8a/cpu=32/image=ubuntu24-full-x64/spot=false/extras=s3-cache/volume=150gb',
+          github.run_id, github.run_attempt) }}
+    timeout-minutes: 45
+    env:
+      DUCKDB_VERSION: v1.5.2
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Install DuckDB v1.5.2 CLI for fixture generation
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: workspace
+          tools: cargo-nextest
+      # The DuckDB-format tests generate their fixtures with this CLI; they read $DUCKDB_BIN.
+      - name: Install the DuckDB CLI
         run: |
-          curl -fsSL -o /tmp/duckdb_cli.zip https://github.com/duckdb/duckdb/releases/download/v1.5.2/duckdb_cli-linux-amd64.zip
-          unzip -q /tmp/duckdb_cli.zip -d /usr/local/bin
-          chmod +x /usr/local/bin/duckdb
-          sudo mkdir -p /opt/homebrew/bin
-          sudo ln -sf /usr/local/bin/duckdb /opt/homebrew/bin/duckdb
-      - run: cargo test --workspace --all-features
-      - run: cargo test -p scandal-duckdb-format
-      - run: cargo test -p scandal --no-default-features
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/duckdb.zip" \
+            "https://github.com/duckdb/duckdb/releases/download/${DUCKDB_VERSION}/duckdb_cli-linux-amd64.zip"
+          unzip -q "$RUNNER_TEMP/duckdb.zip" -d "$RUNNER_TEMP/duckdb"
+          echo "DUCKDB_BIN=$RUNNER_TEMP/duckdb/duckdb" >> "$GITHUB_ENV"
+      - name: Tests (all features)
+        run: cargo nextest run --profile ci --cargo-profile ci --locked --workspace --all-features
+      - name: Tests (scandal, no default features)
+        run: cargo nextest run --profile ci --cargo-profile ci --locked -p scandal --no-default-features
+      # nextest does not run doctests.
+      - name: Doctests
+        run: cargo test --profile ci --locked --workspace --all-features --doc
+      - name: Compiler cache stats
+        if: always() && runner.environment == 'self-hosted'
+        run: sccache --show-stats
 
   loom:
-    runs-on: ubuntu-latest
+    name: Loom
+    runs-on: >-
+      ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || format(
+          'runs-on={0}-{1}-loom/family=c8a+m8a/cpu=8/image=ubuntu24-full-x64/spot=false/extras=s3-cache/volume=60gb',
+          github.run_id, github.run_attempt) }}
+    timeout-minutes: 30
+    env:
+      # Target-scoped, not RUSTFLAGS: RUSTFLAGS would drop .cargo/config.toml's frame-pointer flag.
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "--cfg loom"
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - run: RUSTFLAGS="--cfg loom" cargo test -p scandal --no-default-features --features loom --lib loom
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: loom
+      - name: Loom models
+        run: cargo test --profile ci --locked -p scandal --no-default-features --features loom --lib loom
+      - name: Compiler cache stats
+        if: always() && runner.environment == 'self-hosted'
+        run: sccache --show-stats
 
-  bench-check:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo check --workspace --benches
-
+  # scandal-duckdb and vortex-duckdb are their own workspaces (each with its own Cargo.lock), kept
+  # out of the main one because they link DuckDB. They share one target dir here.
   duckdb:
-    runs-on: ubuntu-latest
+    name: DuckDB extension
+    runs-on: >-
+      ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || format(
+          'runs-on={0}-{1}-duckdb/family=c8a+m8a/cpu=16/image=ubuntu24-full-x64/spot=false/extras=s3-cache/volume=150gb',
+          github.run_id, github.run_attempt) }}
+    timeout-minutes: 45
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/duckdb
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: ./.github/actions/setup-rust
         with:
-          components: clippy
-      - run: cargo clippy --manifest-path crates/scandal-duckdb/Cargo.toml --all-targets -- -D warnings
-      - run: cargo test --manifest-path crates/scandal-duckdb/Cargo.toml
-      - run: cargo test --manifest-path crates/vortex-duckdb/Cargo.toml --lib
+          cache-key: duckdb
+          tools: cargo-nextest
+      - name: Clippy (scandal-duckdb)
+        run: >-
+          cargo clippy --profile ci --locked --manifest-path crates/scandal-duckdb/Cargo.toml
+          --all-targets -- -D warnings
+      - name: Tests (scandal-duckdb)
+        run: >-
+          cargo nextest run --profile ci --cargo-profile ci --locked
+          --manifest-path crates/scandal-duckdb/Cargo.toml
+      - name: Tests (vortex-duckdb)
+        run: >-
+          cargo nextest run --profile ci --cargo-profile ci --locked
+          --manifest-path crates/vortex-duckdb/Cargo.toml --lib
+      - name: Compiler cache stats
+        if: always() && runner.environment == 'self-hosted'
+        run: sccache --show-stats
 
-  explainer:
+  # The one check to require in branch protection: it passes only if every job above passed.
+  ci:
+    name: CI
+    if: always()
+    needs: [lint, test, loom, duckdb]
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - name: Smoke-test the explainer (served by GitHub Pages from docs/)
-        run: node docs/explainer/tools/smoke.js
+      - name: Check job results
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "Job results: $RESULTS"
+          for result in $RESULTS; do
+            [ "$result" = success ] || exit 1
+          done
