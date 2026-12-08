@@ -3,9 +3,9 @@
 //! Packs `(claimed_idx: u32, end_idx: u32)` into a single `AtomicU64` so sequential claims and
 //! cross-worker midpoint steals execute linearizably without double-claim or lost tail races.
 
-#[cfg(feature = "loom")]
+#[cfg(all(loom, feature = "loom"))]
 use loom::sync::atomic::{AtomicU64, Ordering};
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, feature = "loom")))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::plan::traits::SeekGranularity;
@@ -144,7 +144,7 @@ impl Cursor {
     }
 }
 
-#[cfg(all(test, not(feature = "loom")))]
+#[cfg(all(test, not(all(loom, feature = "loom"))))]
 mod tests {
     use std::collections::BTreeSet;
     use std::sync::Arc;
@@ -213,7 +213,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, feature = "loom"))]
+#[cfg(all(test, loom, feature = "loom"))]
 mod loom_tests {
     use loom::sync::Arc;
     use loom::thread;

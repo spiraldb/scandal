@@ -1,18 +1,18 @@
 //! Waiter-refcounted `FlightTable` with explicit `FlightState` handling initiator-abort cleanly.
 
-#[cfg(feature = "loom")]
+#[cfg(all(loom, feature = "loom"))]
 use loom::sync::Arc;
-#[cfg(feature = "loom")]
+#[cfg(all(loom, feature = "loom"))]
 use loom::sync::Mutex;
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, feature = "loom")))]
 use parking_lot::Mutex;
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, feature = "loom")))]
 use std::sync::Arc;
 
 use std::fmt;
 use std::hash::Hash;
-#[cfg(feature = "loom")]
+#[cfg(all(loom, feature = "loom"))]
 use std::sync::PoisonError;
 
 use hashbrown::HashMap;
@@ -200,22 +200,22 @@ where
         None
     }
 
-    #[cfg(feature = "loom")]
+    #[cfg(all(loom, feature = "loom"))]
     fn lock_map(map: &Mutex<TableMap<K, V>>) -> loom::sync::MutexGuard<'_, TableMap<K, V>> {
         map.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, feature = "loom")))]
     fn lock_map(map: &Mutex<TableMap<K, V>>) -> parking_lot::MutexGuard<'_, TableMap<K, V>> {
         map.lock()
     }
 
-    #[cfg(feature = "loom")]
+    #[cfg(all(loom, feature = "loom"))]
     fn lock_slot(state: &Mutex<FlightState<V>>) -> loom::sync::MutexGuard<'_, FlightState<V>> {
         state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, feature = "loom")))]
     fn lock_slot(state: &Mutex<FlightState<V>>) -> parking_lot::MutexGuard<'_, FlightState<V>> {
         state.lock()
     }
@@ -423,7 +423,7 @@ mod tests {
     use super::{FlightAcquire, FlightPoll, FlightTable};
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, feature = "loom")))]
     fn initiator_abort_promotes_follower_and_never_hangs() {
         let table: FlightTable<u64, u64> = FlightTable::new();
 
@@ -480,7 +480,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "loom")]
+    #[cfg(all(loom, feature = "loom"))]
     fn loom_flight_table_initiator_abort_linearizable() {
         loom::model(|| {
             let table: FlightTable<u32, u32> = FlightTable::new();

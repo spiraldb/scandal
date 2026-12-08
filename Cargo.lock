@@ -3482,6 +3482,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "scandal-ffi"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "arrow-schema",
+ "arrow-select",
+ "futures",
+ "parking_lot 0.12.5",
+ "parquet",
+ "rustc-hash",
+ "scandal",
+ "scandal-parquet",
+ "scandal-vortex",
+ "tempfile",
+ "tokio",
+ "vortex",
+ "vortex-array",
+ "vortex-arrow",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-file",
+ "vortex-io",
+ "vortex-layout",
+ "vortex-session",
+]
+
+[[package]]
 name = "scandal-iceberg"
 version = "0.1.0"
 dependencies = [

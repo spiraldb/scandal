@@ -18,6 +18,7 @@ pub struct ScandalRuntime {
     pub(crate) inner: Arc<ScanRuntime>,
     pub(crate) local_driver: Arc<LocalFileDriver>,
     pub(crate) callback_driver: Option<Arc<CallbackIoDriver>>,
+    pub(crate) max_concurrent_ops: usize,
 }
 
 impl ScandalRuntime {
@@ -42,7 +43,11 @@ impl ScandalRuntime {
                 )
             })?;
         }
-        let _ = max_concurrent_ops;
+        let concurrency = if max_concurrent_ops == 0 {
+            8
+        } else {
+            max_concurrent_ops
+        };
         let inner = ScanRuntime::builder()
             .with_memory_budget_bytes(budget)
             .with_io_limits(limits)
@@ -51,6 +56,7 @@ impl ScandalRuntime {
             inner,
             local_driver: Arc::new(LocalFileDriver::new()),
             callback_driver,
+            max_concurrent_ops: concurrency,
         })
     }
 
@@ -65,7 +71,12 @@ impl ScandalRuntime {
     pub(crate) fn register_path(&self, path: &str) -> FfiResult<(ObjectId, u64)> {
         if let Some(cb) = &self.callback_driver {
             let id = self.inner.register_custom_object(
-                ObjectSpec::new(ObjectIdentity::named(path), 0, None, None),
+                ObjectSpec::new(
+                    ObjectIdentity::named(path),
+                    self.max_concurrent_ops,
+                    None,
+                    None,
+                ),
                 Arc::clone(cb) as Arc<dyn HostIoDriver>,
             );
             cb.register_path(id, path)?;
@@ -74,7 +85,7 @@ impl ScandalRuntime {
         } else {
             let (id, size) = self
                 .inner
-                .register_local_file(Path::new(path), 0, None)
+                .register_local_file(Path::new(path), self.max_concurrent_ops, None)
                 .map_err(|e| {
                     let status = if e.kind() == std::io::ErrorKind::NotFound {
                         ScandalStatus::NotFound
@@ -184,7 +195,7 @@ pub extern "C" fn scandal_register_local_file(
         let path_str = unsafe { cstr_to_str(path, "path")? };
         let (id, _) = rt
             .inner
-            .register_local_file(Path::new(path_str), 0, None)
+            .register_local_file(Path::new(path_str), rt.max_concurrent_ops, None)
             .map_err(|e| {
                 let status = if e.kind() == std::io::ErrorKind::NotFound {
                     ScandalStatus::NotFound

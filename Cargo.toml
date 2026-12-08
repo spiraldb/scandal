@@ -119,6 +119,9 @@ lto = false
 inherits = "bench"
 debug-assertions = true
 
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
+
 [workspace.lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"

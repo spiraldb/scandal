@@ -506,7 +506,7 @@ impl Frontier {
     }
 }
 
-#[cfg(all(test, not(feature = "loom")))]
+#[cfg(all(test, not(all(loom, feature = "loom"))))]
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
@@ -649,7 +649,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, feature = "loom"))]
+#[cfg(all(test, loom, feature = "loom"))]
 mod loom_tests {
     use loom::sync::Arc;
     use loom::sync::Mutex;

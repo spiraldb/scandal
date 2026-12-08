@@ -11,7 +11,7 @@ use arrow_array::{Array, RecordBatch, StructArray};
 use arrow_schema::SchemaRef;
 use arrow_select::concat::concat_batches;
 use scandal::host::HostIoDriver;
-use scandal::io::{IoLimits, IoScheduler};
+use scandal::io::IoScheduler;
 use scandal::{ColMask, PointProbeProgress, Probe, ProbeWave};
 use vortex_array::VortexSessionExecute;
 use vortex_arrow::ExecuteArrowExt;
@@ -64,13 +64,7 @@ pub extern "C" fn scandal_probe_open(
             unsafe { parse_projection(tbl.schema.as_ref(), projected_cols, num_cols)? };
         let proj = col_mask.unwrap_or_else(ColMask::all);
 
-        let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
-        scheduler.register(scandal::io::ObjectSpec::new(
-            scandal::io::ObjectIdentity::unique("scandal-ffi-probe"),
-            0,
-            None,
-            Some(tbl._file_size),
-        ));
+        let scheduler = Arc::clone(rt.inner.scheduler());
         let probe = Probe::open(Arc::clone(&tbl.plan), proj, Arc::clone(&scheduler));
         let handle = ScandalProbe {
             probe,

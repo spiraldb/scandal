@@ -11,7 +11,6 @@ use arrow_array::{RecordBatch, RecordBatchReader};
 use arrow_schema::{ArrowError, Field, Schema, SchemaRef};
 use scandal::compile::Blueprint;
 use scandal::host::SyncPullScanner;
-use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::{ColMask, FieldId, OrderMode, Plan, Scan};
 
 use crate::error::{FfiResult, ScandalError, ScandalStatus, cstr_to_str, ffi_guard};
@@ -104,13 +103,7 @@ fn open_scan_stream(
                 )
             })?,
     );
-    let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
-    scheduler.register(ObjectSpec::new(
-        ObjectIdentity::unique("scandal-ffi-scan"),
-        0,
-        None,
-        Some(tbl._file_size),
-    ));
+    let scheduler = Arc::clone(rt.inner.scheduler());
     let mut scan = Scan::open_with_scheduler(plan, blueprint, scheduler, OrderMode::Unordered);
     if limit >= 0 {
         let lim = u64::try_from(limit).unwrap_or(u64::MAX);

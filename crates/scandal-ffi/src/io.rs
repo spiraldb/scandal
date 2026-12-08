@@ -163,15 +163,23 @@ impl CallbackIoDriver {
     }
 
     fn exec_sync_one(&self, pr: &PhysicalRead) -> SharedVortexResult<ReadResult> {
-        let len = pr.read.len();
-        let offset = match pr.read {
-            scandal::io::ByteRead::Range { offset, .. } => offset,
-            scandal::io::ByteRead::Suffix { .. } => {
-                return Err(vortex_err!("suffix read not supported in CallbackIoDriver").into());
+        match pr.read {
+            scandal::io::ByteRead::Range { offset, .. } => {
+                let len = pr.read.len();
+                let buffer = self.read_range_sync_raw(pr.object, offset, len)?;
+                Ok(ReadResult::new(buffer, None))
             }
-        };
-        let buffer = self.read_range_sync_raw(pr.object, offset, len)?;
-        Ok(ReadResult::new(buffer, None))
+            scandal::io::ByteRead::Suffix { len, .. } => {
+                let size = self
+                    .file_size(pr.object)
+                    .map_err(|(_, msg)| vortex_err!("{msg}"))?;
+                let want = u64::from(len).min(size);
+                let offset = size.saturating_sub(want);
+                let read_len = usize::try_from(want).unwrap_or(usize::MAX);
+                let buffer = self.read_range_sync_raw(pr.object, offset, read_len)?;
+                Ok(ReadResult::new(buffer, Some(size)))
+            }
+        }
     }
 }
 

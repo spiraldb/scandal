@@ -9,13 +9,12 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
 use arrow_array::ffi::FFI_ArrowSchema;
-use arrow_schema::{Schema, SchemaRef};
-use parquet::arrow::parquet_to_arrow_schema;
+use arrow_schema::SchemaRef;
 use parquet::file::metadata::ParquetMetaDataReader;
 use scandal::host::HostIoDriver;
 use scandal::io::{
-    ByteRead, IoLimits, IoScheduler, MemoryPlacement, ObjectId, ObjectIdentity, ObjectSpec,
-    PhysicalRead, PhysicalReadId, Priority,
+    ByteRead, IoScheduler, MemoryPlacement, ObjectId, ObjectIdentity, PhysicalRead,
+    PhysicalReadId, Priority,
 };
 use scandal::{IoCx, Plan, ScanRuntime};
 use scandal_parquet::{ParquetPlanBuilder, ParquetSession};
@@ -101,20 +100,14 @@ fn open_vortex_impl(rt: &ScandalRuntime, path: &str) -> FfiResult<ScandalTable> 
     let (object_id, file_size) = rt.register_path(path)?;
     let io_driver = rt.io_driver();
     let session = VortexSession::default();
-    let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
-    scheduler.register(ObjectSpec::new(
-        ObjectIdentity::named(path),
-        0,
-        None,
-        Some(file_size),
-    ));
+    let scheduler = rt.inner.scheduler();
     let scope = scheduler.scope();
     let mut io_session = scheduler.session(&scope);
 
     let footer = {
-        let mut io_cx = IoCx::new(&scheduler, &mut io_session, None);
+        let mut io_cx = IoCx::new(scheduler, &mut io_session, None);
         let fut = open_footer_sans_io(object_id, Some(file_size), None, &session, &mut io_cx);
-        let (footer, _) = drive_future_sync(&scheduler, io_driver.as_ref(), fut)?;
+        let (footer, _) = drive_future_sync(scheduler, io_driver.as_ref(), fut)?;
         footer
     };
 
@@ -174,17 +167,16 @@ fn open_parquet_impl(rt: &ScandalRuntime, path: &str) -> FfiResult<ScandalTable>
         .map_err(|e| (ScandalStatus::Format, format!("invalid Parquet metadata: {e}")))?;
     let metadata = Arc::new(metadata);
 
-    let arrow_schema: Schema = parquet_to_arrow_schema(
-        metadata.file_metadata().schema_descr(),
-        metadata.file_metadata().key_value_metadata(),
-    )
-    .map_err(|e| (ScandalStatus::Format, format!("invalid Parquet schema: {e}")))?;
-    let schema = Arc::new(arrow_schema);
-
     let session = ParquetSession::new();
     let plan = ParquetPlanBuilder::new(session, object_id)
         .build(metadata)
         .map_err(|e| (ScandalStatus::Format, format!("failed to build Parquet plan: {e}")))?;
+
+    let vx_session = VortexSession::default();
+    let arrow_schema = vortex_arrow::ArrowSessionExt::arrow(&vx_session)
+        .to_arrow_schema(plan.dtype())
+        .map_err(|e| (ScandalStatus::Format, format!("invalid Parquet schema: {e}")))?;
+    let schema = Arc::new(arrow_schema);
 
     Ok(ScandalTable {
         plan,

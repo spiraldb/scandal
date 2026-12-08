@@ -1,24 +1,24 @@
 //! Interval `OrderBuffer`, `ByteWeighted`, RAII `SpanGuard`, and contiguous `RowLimit` (`R2`, `R20`, `S0`).
 
-#[cfg(feature = "loom")]
+#[cfg(all(loom, feature = "loom"))]
 use loom::sync::Arc;
-#[cfg(feature = "loom")]
+#[cfg(all(loom, feature = "loom"))]
 use loom::sync::Mutex;
-#[cfg(feature = "loom")]
+#[cfg(all(loom, feature = "loom"))]
 use loom::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, feature = "loom")))]
 use parking_lot::Mutex;
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, feature = "loom")))]
 use std::sync::Arc;
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, feature = "loom")))]
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::mem::{self, size_of};
 use std::ops::Range;
-#[cfg(feature = "loom")]
+#[cfg(all(loom, feature = "loom"))]
 use std::sync::PoisonError;
 
 #[cfg(feature = "arrow")]
@@ -370,9 +370,7 @@ impl<T: ByteWeighted> OrderBuffer<T> {
     pub fn can_admit(&self, row_start: u64) -> bool {
         let ceiling = self.reorder_ceiling_bytes();
         let guard = Self::lock_state(&self.inner.state);
-        guard.exhausted
-            || row_start <= guard.next_expected_row
-            || guard.buffered_bytes < ceiling
+        guard.exhausted || row_start <= guard.next_expected_row || guard.buffered_bytes < ceiling
     }
 
     /// Checks whether a span starting at `row_start` can be admitted without exceeding
@@ -387,9 +385,7 @@ impl<T: ByteWeighted> OrderBuffer<T> {
         let waiter = self.inner.queue.waiter();
         let ceiling = self.reorder_ceiling_bytes();
         let guard = Self::lock_state(&self.inner.state);
-        if guard.exhausted
-            || row_start <= guard.next_expected_row
-            || guard.buffered_bytes < ceiling
+        if guard.exhausted || row_start <= guard.next_expected_row || guard.buffered_bytes < ceiling
         {
             Ok(())
         } else {
@@ -632,14 +628,14 @@ impl<T: ByteWeighted> OrderBuffer<T> {
         }
     }
 
-    #[cfg(feature = "loom")]
+    #[cfg(all(loom, feature = "loom"))]
     fn lock_state(
         state: &Mutex<OrderBufferState<T>>,
     ) -> loom::sync::MutexGuard<'_, OrderBufferState<T>> {
         state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, feature = "loom")))]
     fn lock_state(
         state: &Mutex<OrderBufferState<T>>,
     ) -> parking_lot::MutexGuard<'_, OrderBufferState<T>> {
@@ -784,7 +780,7 @@ impl<T: ByteWeighted> Drop for SpanGuard<T> {
     }
 }
 
-#[cfg(all(test, not(feature = "loom")))]
+#[cfg(all(test, not(all(loom, feature = "loom"))))]
 mod tests {
     use vortex_array::IntoArray;
     use vortex_array::arrays::PrimitiveArray;

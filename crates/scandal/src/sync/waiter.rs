@@ -1,23 +1,23 @@
 //! Epoch-checked waker registration (`Waiter`, `WaitRegistration`, and `WaitQueue`) with lock-free zero-waiter fast path.
 
-#[cfg(feature = "loom")]
+#[cfg(all(loom, feature = "loom"))]
 use loom::sync::Arc;
-#[cfg(feature = "loom")]
+#[cfg(all(loom, feature = "loom"))]
 use loom::sync::Mutex;
-#[cfg(feature = "loom")]
+#[cfg(all(loom, feature = "loom"))]
 use loom::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, feature = "loom")))]
 use parking_lot::Mutex;
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, feature = "loom")))]
 use std::sync::Arc;
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, feature = "loom")))]
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-#[cfg(feature = "loom")]
+#[cfg(all(loom, feature = "loom"))]
 use std::sync::PoisonError;
 use std::task::{Context, Poll, Waker};
 
@@ -246,12 +246,12 @@ impl WaitQueue {
 }
 
 impl WaitQueueInner {
-    #[cfg(feature = "loom")]
+    #[cfg(all(loom, feature = "loom"))]
     fn lock_wakers(&self) -> loom::sync::MutexGuard<'_, WakerSlab> {
         self.wakers.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, feature = "loom")))]
     fn lock_wakers(&self) -> parking_lot::MutexGuard<'_, WakerSlab> {
         self.wakers.lock()
     }
@@ -502,7 +502,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, feature = "loom")))]
     fn register_detects_pre_advanced_epoch_and_wakes_parked() {
         let queue = WaitQueue::new();
         let stale = queue.waiter();
@@ -519,7 +519,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, feature = "loom")))]
     fn wait_registration_drop_evicts_stale_wakers_immediately_and_prevents_aba() {
         let queue = WaitQueue::new();
         let waiter = queue.waiter();
@@ -573,7 +573,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "loom")]
+    #[cfg(all(loom, feature = "loom"))]
     fn loom_waiter_never_misses_concurrent_notify() {
         loom::model(|| {
             let queue = WaitQueue::new();
@@ -603,7 +603,7 @@ mod tests {
     /// 1. Zero lost wakeups (the read is always drained and delivered to `delivered == true`), AND
     /// 2. Zero self-waking spin storms (each poller executes at most 4 bounded loop iterations).
     #[test]
-    #[cfg(feature = "loom")]
+    #[cfg(all(loom, feature = "loom"))]
     fn loom_shared_io_poller_flat_combine_zero_lost_wakeups() {
         let mut builder = loom::model::Builder::new();
         builder.preemption_bound = Some(2);
@@ -654,7 +654,10 @@ mod tests {
                 let mut loops = 0usize;
                 loop {
                     loops += 1;
-                    assert!(loops <= 6, "spin storm detected in SharedIoPoller PollCoord model");
+                    assert!(
+                        loops <= 6,
+                        "spin storm detected in SharedIoPoller PollCoord model"
+                    );
                     let ep_before_poll = poller.wake_epoch.load(Ordering::Acquire);
                     let (completed, rem) = {
                         let mut guard = poller.inflight.lock().unwrap();

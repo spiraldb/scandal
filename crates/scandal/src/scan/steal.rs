@@ -447,7 +447,7 @@ impl StealPool {
     }
 }
 
-#[cfg(all(test, feature = "loom"))]
+#[cfg(all(test, loom, feature = "loom"))]
 mod loom_tests {
     use loom::sync::Arc;
     use loom::sync::Mutex;
