@@ -1,5 +1,8 @@
 //! DataFusion 56 integration for `scandal` over Vortex, Parquet, Iceberg, ORC, and DuckDB.
 //!
+//! - [`register_scandal_table_functions`]: `scandal_parquet(path)`, `scandal_vortex(path)` and
+//!   `scandal_duckdb(path, table)` SQL table functions ([`ScandalTableFunction`]) over a file,
+//!   directory or glob on any registered object store, scanned as one concatenated table.
 //! - [`ScandalTableProvider`]: DataFusion [`TableProvider`](datafusion::catalog::TableProvider)
 //!   supporting single-file, multi-file, and lazy 1,000+-small-file tables over local NVMe (`pread`
 //!   [`LocalFileDriver`](scandal::host::LocalFileDriver)) or any `object_store::ObjectStore`
@@ -32,6 +35,7 @@ pub mod probe_exec;
 pub mod provider;
 pub mod rules;
 pub mod runtime;
+pub mod table_function;
 pub mod unnest;
 
 pub use agg_exec::{ScandalAggExec, ScandalAggExpr, ScandalAggTelemetry};
@@ -68,4 +72,5 @@ pub use rules::{
 pub use runtime::DataFusionMemoryAccountant;
 pub use scandal::host::{HostScanTelemetry, IoPumpMetrics, IoPumpMode};
 pub use scandal::{HostMemoryAccountant, ScanRuntime, ScanRuntimeBuilder};
+pub use table_function::{ScandalTableFunction, register_scandal_table_functions};
 pub use unnest::{ScandalUnnestExec, ScandalUnnestRule};
