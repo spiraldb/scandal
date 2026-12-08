@@ -1,8 +1,8 @@
-// Figure helpers for The Vortex Scan Engine explainer. Global: window.Fig.
+// Figure helpers for The ScanDAL Explainer explainer. Global: window.Fig.
 // Classic script, no network, no colour literals: every colour is a CSS class from styles.css or a
 // token read with getComputedStyle (Fig.tokens). Light appearance only; figures redraw on resize.
 //
-// Pure helpers (no DOM at load or call): Fig.fmt, Fig.scale, Fig.rng, Fig.coalesce, Fig.q6Zones,
+// Pure helpers (no DOM at load or call): Fig.fmt, Fig.scale, Fig.rng, Fig.q6Zones,
 // Fig.label, Fig.series, Fig.seriesClass. Everything else needs a document.
 (function () {
   "use strict";
@@ -17,7 +17,7 @@
   var THIN = " ";
   function group(n) { return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, THIN); }
   Fig.fmt = {
-    // 2005 -> "2 005" (thin space)
+    // 21380 -> "21 380" (thin space)
     int: function (n) { if (n == null || isNaN(n)) return "n/a"; var r = Math.round(n); return (r < 0 ? "-" : "") + group(Math.abs(r)); },
     // fixed decimals with thin-space thousands
     num: function (n, d) { if (n == null || isNaN(n)) return "n/a"; var s = Math.abs(n).toFixed(d == null ? 0 : d).split("."); return (n < 0 ? "-" : "") + group(s[0]) + (s[1] ? "." + s[1] : ""); },
@@ -28,7 +28,7 @@
       while (Math.abs(n) >= 1024 && i < u.length - 1) { n /= 1024; i++; }
       return (i === 0 ? Fig.fmt.int(n) : Fig.fmt.num(n, n < 10 ? 2 : n < 100 ? 1 : 0)) + THIN + u[i];
     },
-    // milliseconds -> "302 µs" | "11.64 ms" | "6.73 s"
+    // milliseconds -> "302 µs" | "11.72 ms" | "7.45 s"
     ms: function (n) {
       if (n == null || isNaN(n)) return "n/a";
       if (n < 1) return Fig.fmt.num(n * 1000, 0) + THIN + "µs";
@@ -97,88 +97,12 @@
     return n ? "is-series-" + n : "is-keep";
   };
 
-  // ---------------------------------------------------------------- coalescing (port of kernel/coalesce.rs)
-  // ranges: [{start, end}] or [{offset, len}]; cfg: {gap, max} in bytes (CoalesceConfig distance, max_size).
-  // Seeds are taken in the order given (the scheduler takes demand reads in priority order); each
-  // seed grows left and right over the not-yet-issued wanted ranges, skipping oversized neighbours
-  // without stopping. Alignment is 1. Returns reads in issue order:
-  // [{start, end, members: [input indices, sorted], gapBytes}].
-  Fig.coalesce = function (ranges, cfg) {
-    var dist = cfg.gap, max = cfg.max;
-    var items = ranges.map(function (r, i) {
-      var s = r.start != null ? r.start : r.offset;
-      var e = r.end != null ? r.end : s + r.len;
-      return { offset: s, len: e - s, end: e, i: i };
-    });
-    var consumed = new Array(items.length).fill(false);
-    var out = [];
-    for (var si = 0; si < items.length; si++) {
-      if (consumed[si]) continue;
-      var w = items.filter(function (it) { return !consumed[it.i]; }).sort(function (a, b) { return a.offset - b.offset || a.i - b.i; });
-      var seedIdx = 0;
-      while (w[seedIdx].i !== si) seedIdx++;
-      var seed = w[seedIdx];
-      var members = [seedIdx], start = seed.offset, end = seed.end, skipped = [];
-      var L = seedIdx, R = seedIdx + 1;
-      for (;;) {
-        var prev = members.length;
-        if (skipped.length) {
-          var keep = [];
-          for (var k = 0; k < skipped.length; k++) {
-            var c = w[skipped[k]];
-            if (c.offset < sat(end, max)) continue;
-            var gap = c.end < start ? start - c.end : sat(c.offset, end);
-            if (gap <= dist) {
-              var ns = Math.min(start, c.offset), ne = Math.max(end, c.end);
-              if (ne - ns <= max) { start = ns; end = ne; members.push(skipped[k]); }
-              continue;
-            }
-            keep.push(skipped[k]);
-          }
-          skipped = keep;
-        }
-        while (L > 0) {
-          var li = L - 1, lc = w[li];
-          if (lc.offset < sat(end, max)) break;
-          L = li;
-          if (sat(start, lc.end) > dist) { if (lc.len <= max) skipped.push(li); continue; }
-          var ls = Math.min(start, lc.offset), le = Math.max(end, lc.end);
-          if (le - ls <= max) { start = ls; end = le; members.push(li); }
-        }
-        while (R < w.length) {
-          var rc = w[R];
-          if (sat(rc.offset, end) > dist) break;
-          R++;
-          var rs = Math.min(start, rc.offset), re = Math.max(end, rc.end);
-          if (re - rs <= max) { start = rs; end = re; members.push(R - 1); }
-        }
-        if (members.length === prev) break;
-      }
-      var idx = members.map(function (m) { return w[m].i; }).sort(function (a, b) { return a - b; });
-      idx.forEach(function (i) { consumed[i] = true; });
-      // union of member bytes
-      var spans = idx.map(function (i) { return [items[i].offset, items[i].end]; }).sort(function (a, b) { return a[0] - b[0]; });
-      var covered = 0, cs = -1, ce = -1;
-      spans.forEach(function (sp) { if (sp[0] > ce) { if (ce > cs) covered += ce - cs; cs = sp[0]; ce = sp[1]; } else ce = Math.max(ce, sp[1]); });
-      if (ce > cs) covered += ce - cs;
-      out.push({ start: start, end: end, members: idx, gapBytes: (end - start) - covered });
-    }
-    return out;
-  };
-  // The four presets in kernel/coalesce.rs (gap = distance, max = max_size).
-  Fig.coalesce.presets = {
-    in_memory: { gap: 0, max: 64 * 1024 },
-    point_probe: { gap: 32 * 1024, max: 2 * 1024 * 1024 },
-    nvme: { gap: 128 * 1024, max: 2 * 1024 * 1024 },
-    object_store: { gap: 1024 * 1024, max: 16 * 1024 * 1024 }
-  };
-
   // ---------------------------------------------------------------- Q6 zone verdicts (generator formula)
   // Reproduces crates/scandal-bench/src/tpch_gen.rs: order o has (o % 7) + 1 line items, order date
   // 8035 + floor(o * 2404 / num_orders) + o % 5, ship date = order date + 1..90.
   // A zone's l_shipdate range is taken as [min order date + 1, max order date + 90] (every zone of
   // 8,192 rows holds the full ship-offset range). verdict: "skip" (falsified), "contained" (every row
-  // passes the date conjuncts; NOT proved in by the live engine, see plan.html#future), "fringe" (kept, must evaluate).
+  // passes the date conjuncts; bounds containment can prove these in, derived from generator bounds, see plan.html#satisfy), "fringe" (kept, must evaluate).
   var q6Cache = {};
   Fig.q6Zones = function (opts) {
     opts = opts || {};

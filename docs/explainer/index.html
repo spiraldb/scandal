@@ -4,9 +4,15 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light">
-<title>A scan engine is a layer · The Vortex Scan Engine</title>
+<title>A scan engine is a layer · The ScanDAL Explainer</title>
 <link rel="icon" href="assets/favicon.svg">
 <link rel="stylesheet" href="styles.css">
+<style>
+#fig-same-parquet .fig-stage, #fig-mxn .fig-stage { background: var(--sp-surface); }
+#fig-mxn .line { stroke-width: 1; }
+#fig-mxn .line.is-claim { stroke-width: 1.5; }
+#layer-table td .st { margin: 0 0.25rem 0.125rem 0; }
+</style>
 </head>
 <body data-chapter="index">
 <a class="skip-link" href="#main">Skip to content</a>
@@ -15,88 +21,131 @@
   <div class="hero" data-dot-field-host>
     <div class="hero-field" aria-hidden="true"><canvas></canvas></div>
     <header class="chapter-head">
-      <p class="eyebrow">The Vortex Scan Engine</p>
+      <p class="eyebrow">The ScanDAL Explainer</p>
       <h1>A scan engine is a layer</h1>
-      <p class="lede">Query engines and storage formats meet at a deep boundary: statistics pruning, byte coalescing, runtime join filters, sorted probes, merges and deletes all depend on physical layout. <code>vortex-scan</code> owns that planning once across Vortex, Parquet and Iceberg.</p>
-    </header>
+      <p class="lede">The cost of a scan is decided before the first byte moves: which zones to skip, which byte ranges to fetch together, which column to decode first. The layer that sees the whole query decides it best, because it sees every column, every file and every runtime filter at once. Today that decision is split across M×N readers, one per format per engine. ScanDAL is one layer that owns it.</p>
+  </header>
   </div>
-
   <aside class="note">
-    <p><code>vortex-scan</code> is developed in the <code>scandal</code> workspace and is being upstreamed into Vortex. Code citations reference commit <code>a98c05b</code>; the <a href="#crate-map">crate map</a> shows each crate's upstream home.</p>
+    <p>ScanDAL is built in the <code>scandal</code> repository on Vortex arrays, and its logic is being folded into the Vortex crates. Code citations use today’s <code>scandal</code> paths; the <a href="glossary.html#crate-map">crate map</a> lists where each piece lands.</p>
   </aside>
-
   <nav class="toc" aria-label="On this page"></nav>
 
   <section class="prose">
-    <h2 id="one-query">One query: 45 coalesced GETs or 1</h2>
+    <h2 id="why">Why a layer: every format times every engine</h2>
+    <p>An engine that wants to skip data asks its reader to do the skipping. Each reader is written for one engine and one format, such as DataFusion’s Parquet reader, DuckDB’s Parquet reader or ClickHouse’s Vortex reader, and plans its own pruning, merging and decode order against that format’s metadata. Five formats and six engines would need thirty readers. Each would solve the same planning problem again, and the readers that exist mostly solve it for only a few operators.</p>
+    <p>ScanDAL does that planning once. A format lowers its metadata into a small shared plan of zones, statistics and byte ranges; an engine plugs in through one adapter. Planning written once then serves every pair. The rest of this page asks whether it pays, and <a href="why.html">chapter 1</a> makes the full case.</p>
   </section>
 
-  <figure class="fig" id="fig-q6-timeline" data-fig="0.1" data-h="200" data-h-sm="230">
-    <div class="fig-stage" role="group" aria-label="Requests per reader for TPC-H Q6 on one time axis"></div>
+  <figure class="fig" id="fig-mxn" data-fig="0.1" data-h="400" data-h-sm="560">
+    <div class="fig-stage" role="group" aria-label="Scanners needed for five formats and six engines, without and with a scan engine"></div>
     <div class="fig-readout" aria-live="polite"></div>
-    <figcaption><span class="fig-num">Figure 0.1</span>TPC-H Q6 on the same Parquet file issues <span class="num" data-num="q6.s3.gets_baseline">45</span> coalesced GETs through <span data-label="df-parquet">DataFusion's built-in Parquet scan</span> (<span class="num" data-num="q6.s3.baseline_ms">1,322.49</span> ms) and <span class="num" data-num="q6.s3.gets_scandal">1</span> GET through <span data-label="scandal-df-pq">vortex-scan (Parquet files) on DataFusion</span> (<span class="num" data-num="q6.s3.pq_ms">110.24</span> ms, <span class="num" data-num="q6.s3.speedup">12.0×</span> faster).</figcaption>
+    <figcaption><span class="fig-num">Figure 0.1</span>Each cell on the left repeats the planning for one pair of format and engine; on the right that planning lives in one core, and each format or engine adds one adapter. Hover a format or engine to see its row or column and its status.</figcaption>
   </figure>
 
   <section class="prose">
-    <p>TPC-H Q6 filters three columns and projects two across <span class="num" data-num="q6.rows">6,000,008</span> rows of <code>lineitem</code>. On simulated S3 (<span class="num" data-num="s3.ttfb_ms">50</span> ms first-byte latency, 1 MiB <code>object_store</code> range coalescing), <a class="term" data-term="scan-engine" href="why.html#mxn">vortex-scan</a> collapses <span class="num" data-num="q6.s3.gets_baseline">45</span> coalesced GETs into <span class="num" data-num="q6.s3.gets_scandal">1</span> <a class="term" data-term="get" href="why.html#anatomy">GET</a>.</p>
-    <p>Across all <span class="num" data-num="tpch.s3.wins">22/22</span> S3 TPC-H queries, <span data-label="scandal-df-vx" data-form="short">vortex-scan · Vortex</span> finishes in <span class="num" data-num="tpch.s3.scandal_vx.total_s">6.73</span> s (<span class="num" data-num="tpch.s3.scandal_vx.gets">211</span> vs <span class="num" data-num="tpch.s3.df_parquet.gets">2,005</span> GETs, <span class="num" data-num="tpch.s3.gets_ratio_vs_df_parquet">9.50×</span> fewer), beating <span data-label="df-parquet" data-form="short">DataFusion Parquet</span> by <span class="num" data-num="tpch.s3.total_ratio.vx_vs_df_parquet">5.54×</span> and <span data-label="vortex-datafusion" data-form="short">vortex-datafusion today</span> by <span class="num" data-num="tpch.s3.total_ratio.vx_vs_vortex_df">3.56×</span>. Local <a class="term" data-term="nvme" href="evidence.html#method">NVMe</a> geomeans reach <span class="num" data-num="tpch.nvme.v3_vx_geomean_ms">11.64</span> ms and <span class="num" data-num="tpch.nvme.v3_pq_geomean_ms">18.18</span> ms (<a href="evidence.html#tpch">Chapter 6</a>).</p>
+    <h2 id="same-file">Same Parquet file, same DataFusion: 3.34× on object storage, 1.13× on NVMe</h2>
+    <p>The cleanest test of the claim swaps one thing. Take DataFusion 56, the 22 TPC-H queries at scale factor 1, and the same Parquet files. Replace only the scan: DataFusion’s built-in Parquet reader in one run, ScanDAL in the other. Everything above the scan (the optimizer, the joins, the aggregation) is the same code.</p>
+    <p>On simulated object storage, ScanDAL finishes the 22 queries in <span class="num" data-num="tpch.sf1.s3.scandal_pq.total_s">11.15</span> s against <span class="num" data-num="tpch.sf1.s3.df_parquet.total_s">37.27</span> s, <span class="num" data-num="tpch.sf1.s3.ratio.total_pq_vs_df_parquet">3.34×</span> faster. On a local NVMe drive the same swap gives <span class="num" data-num="tpch.sf1.nvme.ratio.sum_pq_vs_df_parquet">1.13×</span>. That gap is the prediction the thesis makes: if the scan’s cost is decided by planning I/O, a better plan should pay in proportion to what I/O costs. A round trip to object storage costs about 50 ms; a read from a local drive costs microseconds. The gain should grow with I/O cost. A sweep over first-byte latency and bandwidth is the experiment that could prove it wrong; <a href="evidence.html">chapter 8</a> lists it with the other open experiments.</p>
+    <p>The same layer on Vortex files adds what Vortex arrays bring: dictionary-first filtering, probes on still-encoded values, and fewer bytes. Vortex files reach <span class="num" data-num="tpch.sf1.s3.ratio.total_vx_vs_df_parquet">5.54×</span> on object storage and <span class="num" data-num="tpch.sf1.nvme.ratio.sum_vx_vs_df_parquet">1.69×</span> on NVMe against the same Parquet baseline.</p>
   </section>
+
+  <figure class="fig" id="fig-same-parquet" data-fig="0.2" data-h="240" data-h-sm="300">
+    <div class="fig-controls" role="group" aria-label="TPC-H scale factor">
+      <div class="seg" role="radiogroup" aria-label="Scale factor">
+        <button type="button" role="radio" aria-checked="true" data-value="sf1">SF=1</button>
+        <button type="button" role="radio" aria-checked="false" data-value="sf10">SF=10</button>
+      </div>
+    </div>
+    <div class="fig-stage" role="group" aria-label="Speedup of ScanDAL over DataFusion's built-in Parquet scan, on simulated S3 and on local NVMe"></div>
+    <div class="fig-readout" aria-live="polite"></div>
+    <figcaption><span class="fig-num">Figure 0.2</span>On the same Parquet files, swapping only the scan buys <span class="num" data-num="tpch.sf1.s3.ratio.total_pq_vs_df_parquet">3.34×</span> where a request costs <span class="num" data-num="s3.ttfb_ms">50</span> ms and <span class="num" data-num="tpch.sf1.nvme.ratio.sum_pq_vs_df_parquet">1.13×</span> where it costs microseconds; the lighter Vortex bars add the format’s own gains. Speedup of the 22-query total over DataFusion’s built-in Parquet scan, TPC-H SF=1 by default; hover a bar for both totals.</figcaption>
+  </figure>
 
   <section class="prose">
-    <h2 id="operators">What moves into the scan engine</h2>
-    <p>Every operator that touches zone metadata, compressed encodings or byte layout belongs inside the scan engine rather than duplicated per format reader. See <a href="matrix.html">Chapter 7 · Capabilities</a> for the full host-engine and storage-format feature grids.</p>
+    <h2 id="q6">One query from the inside: 1,322 ms becomes 110</h2>
+    <p>TPC-H Q6 sums revenue over one year of discounted, small-quantity line items. It reads <span class="num" data-num="q6.columns_touched">4</span> of the <span class="num" data-num="lineitem.columns">15</span> columns of <code>lineitem</code>, six million rows. The date filter rules out all but <span class="num" data-num="q6.rg.kept">11</span> of the file’s <span class="num" data-num="q6.rg.total">49</span> row groups before any data is read. Every chapter follows this query.</p>
+    <p>On simulated object storage, DataFusion’s built-in reader fetches Q6’s data in <span class="num" data-num="q6.s3.df_parquet.gets">45</span> GETs and takes <span class="num" data-num="q6.s3.df_parquet.ms">1,322.5</span> ms. ScanDAL, inside the same DataFusion on the same file, issues <span class="num" data-num="q6.s3.scandal_pq.gets">1</span> GET and takes <span class="num" data-num="q6.s3.scandal_pq.ms">110.2</span> ms, <span class="num" data-num="q6.s3.speedup_pq">12.00×</span> faster. The difference is what each reader sees when it decides what to fetch. ScanDAL’s scheduler sees the wanted ranges of every column and row group before it reads, and plans its fetches from the whole picture. The request counts are less settled than the times. Run on this file’s offsets, today’s merge rule predicts <span class="num" data-num="q6.pq.rule_reads">11</span> ScanDAL reads, not one, and the benchmark table does not record which build produced the single GET. The baseline’s 45 is about one per wanted column chunk, more than the simulator’s own merging predicts. <a href="io.html#q6">Chapter 6</a> works through it.</p>
+    <p>Then the Vortex file, through the same core on the same storage, takes <span class="num" data-num="q6.s3.scandal_vx.gets">6</span> GETs and <span class="num" data-num="q6.s3.scandal_vx.ms">281.3</span> ms: <span class="num" data-num="q6.s3.pq_vs_vx_ratio">2.55×</span> slower than Parquet. On NVMe the order flips, and the Vortex file is the fastest of the three at <span class="num" data-num="q6.nvme.scandal_vx.ms">1.67</span> ms. Why the Vortex file needs six requests where Parquet needs one is an open question at the time of writing; the likely shape of the answer is a trade between bytes saved and round trips paid, whose exchange rate the medium sets. <a href="io.html">Chapter 6</a> takes it up.</p>
   </section>
 
+  <aside class="thread" data-stage="5">
+    <p class="eyebrow">Worked example · Q6 · the whole thread</p>
+    <div class="thread-body">
+      <p>Each chapter takes Q6 one stage further, from the request the engine sends to the batches it gets back. The table marks where the overview stands: at the result.</p>
+    </div>
+    <div class="thread-table"></div>
+  </aside>
+
+  <aside class="note" id="numbers">
+    <p class="eyebrow">How to read the numbers</p>
+    <p>Five conditions hold for every number in this explainer. They are stated here once and not repeated beside each claim; <a href="evidence.html#method">chapter 8</a> gives the full method.</p>
+    <ol>
+      <li><strong>Simulated object storage.</strong> “S3” is an object store simulated inside the benchmark process: <span class="num" data-num="method.ttfb_ms">50</span> ms to the first byte of every request and <span class="num" data-num="method.bandwidth_mib_s">100</span> MiB/s shared. A GET is one request on the wire. Baseline readers get <code>object_store</code>’s default range merging, which joins ranges less than <span class="num" data-num="method.coalesce_mib">1</span> MiB apart into one GET. ScanDAL’s scheduler issues one GET per coalesced read under its own rule, a <span class="num" data-num="method.scandal_df_gap_kib">256</span> KiB gap by default in the DataFusion adapter. “NVMe” means local files.</li>
+      <li><strong>Synthetic data.</strong> The TPC-H and ClickBench tables come from the repository’s generator. <code>lineitem</code> is clustered by ship date, so date filters prune by construction.</li>
+      <li><strong>Warm metadata.</strong> Footers and statistics are read before timing starts, for every engine. No count includes a footer read.</li>
+      <li><strong>One machine.</strong> Every run is on one Apple M5 Max.</li>
+      <li><strong>No variance.</strong> Results are medians of a few iterations; no spread is reported.</li>
+    </ol>
+    <p>Each number carries a tag: <span class="tag-m" title="measured">M</span> measured by a benchmark run, <span class="tag-d" title="derived">D</span> derived by arithmetic from measured or generator values, <span class="tag-i" title="illustrative">I</span> illustrative. Hover any number for its source, scale and storage.</p>
+  </aside>
+
+  <section class="prose">
+    <h2 id="layer">What moves below the engine</h2>
+    <p>Each row is an operator that sits directly on the scan. Today each engine builds it inside its own reader, once per format, or not at all. With ScanDAL it is written once, for every format that lowers into the shared plan. The last two columns say what runs in each host today: “default” means on in a shipped host path, “opt-in” means behind an optimizer rule or mode, and “not wired” means only the core’s own tests and benchmarks run it; <a href="matrix.html">chapter 9</a> has the full grid.</p>
+  </section>
   <div class="tbl-scroll tbl-wide">
-    <table class="tbl stack">
-      <thead>
-        <tr><th>Operator</th><th>Traditional reader</th><th>vortex-scan</th><th>Chapter</th></tr>
-      </thead>
+    <table class="tbl stack" id="layer-table">
+      <thead><tr><th>Operator</th><th>Built today</th><th>With ScanDAL</th><th>DataFusion</th><th>DuckDB</th></tr></thead>
       <tbody>
-        <tr><td data-th="Operator">Projection &amp; nested pruning</td><td data-th="Traditional reader">Whole-struct or per-column readers</td><td data-th="vortex-scan"><code>FieldMask</code> dense slots, 0-I/O leaf skip</td><td data-th="Chapter"><a href="plan.html#plan-ir">Chapter 2</a></td></tr>
-        <tr><td data-th="Operator">Zone &amp; Bloom pruning</td><td data-th="Traditional reader">Per-format ad hoc min/max</td><td data-th="vortex-scan"><code>EvidenceSource</code> falsify, satisfy, ROI gate</td><td data-th="Chapter"><a href="plan.html#pruning">Chapter 2</a></td></tr>
-        <tr><td data-th="Operator">Runtime join &amp; TopK filters</td><td data-th="Traditional reader">Post-scan filter or custom hook</td><td data-th="vortex-scan">Lock-free monotonic <code>DynamicFilter</code></td><td data-th="Chapter"><a href="plan.html#runtime">Chapter 2</a></td></tr>
-        <tr><td data-th="Operator">Zero-I/O aggregates</td><td data-th="Traditional reader">Full column decode above scan</td><td data-th="vortex-scan"><code>Emit::Aggregate</code> over exact zone stats</td><td data-th="Chapter"><a href="plan.html#aggregates">Chapter 2</a></td></tr>
-        <tr><td data-th="Operator">Late materialization</td><td data-th="Traditional reader">Fixed filter order, eager decode</td><td data-th="vortex-scan">EWMA conjunct order + <code>Plan::Dict</code></td><td data-th="Chapter"><a href="execution.html#late">Chapter 3</a></td></tr>
-        <tr><td data-th="Operator">I/O &amp; memory budget</td><td data-th="Traditional reader">Uncoalesced async stream reads</td><td data-th="vortex-scan">Sans-IO coalescer + split Host/VRAM budget</td><td data-th="Chapter"><a href="io.html#coalesce">Chapter 4</a></td></tr>
-        <tr><td data-th="Operator">Probes, merges &amp; deletes</td><td data-th="Traditional reader">Engine-side hash join or full sort</td><td data-th="vortex-scan"><code>Probe</code>, <code>SortedProbe</code>, <code>Merge</code>, <code>Deleted</code></td><td data-th="Chapter"><a href="patterns.html#overview">Chapter 5</a></td></tr>
+        <tr><td data-th="Operator">Projection and filter</td><td data-th="Built today">Each reader prunes with its own format’s statistics.</td><td data-th="With ScanDAL">Statistics prove zones out, and prove them in, for every conjunct on every format; filter columns first, projected columns only for passing rows.</td><td data-th="DataFusion">Default</td><td data-th="DuckDB">Default, with the filter passed as a string; opt-in in vortex-duckdb V3</td></tr>
+        <tr><td data-th="Operator">Runtime join filters</td><td data-th="Built today">DataFusion’s Parquet reader re-prunes with them; other readers may not.</td><td data-th="With ScanDAL">Zones are pruned at open and queued work is re-pruned each time a join publishes a tighter filter: in TPC-H Q5 runtime filters prune <span class="num" data-num="q5.s3.vx_zones">620</span> Vortex zones.</td><td data-th="DataFusion">Default</td><td data-th="DuckDB">Opt-in, V3</td></tr>
+        <tr><td data-th="Operator">Top-K</td><td data-th="Built today">DataFusion orders Parquet row groups by statistics; others vary.</td><td data-th="With ScanDAL">Zones are read in statistics order and a tightening cutoff prunes the rest.</td><td data-th="DataFusion">Opt-in rule</td><td data-th="DuckDB">Not built; in V3, DuckDB’s top-N filter prunes queued zones without ordering them</td></tr>
+        <tr><td data-th="Operator">Aggregates from statistics</td><td data-th="Built today">Answered from file metadata where an engine has a rule for that format.</td><td data-th="With ScanDAL"><code>COUNT</code>, <code>MIN</code>, <code>MAX</code> and <code>GROUP BY</code> over constant zones fold from zone statistics with no data I/O.</td><td data-th="DataFusion">Opt-in rule, ungrouped only; <code>GROUP BY</code> in tests only</td><td data-th="DuckDB">Opt-in, V3, ungrouped only</td></tr>
+        <tr><td data-th="Operator">Nested fields and unnest</td><td data-th="Built today">Whole struct or list columns are read and unpacked above the scan.</td><td data-th="With ScanDAL">Only the requested leaf fields are read; unnest runs inside the scan.</td><td data-th="DataFusion">Opt-in rule for nested fields; unnest in tests only</td><td data-th="DuckDB">Unnest opt-in, V3Opt</td></tr>
+        <tr><td data-th="Operator">Key probes</td><td data-th="Built today">A hash join over a scan pruned by the build side’s keys.</td><td data-th="With ScanDAL">Sorted keys gallop across zones and search encoded values; point lookups batch into waves behind a cache.</td><td data-th="DataFusion">Opt-in sorted-probe join (<code>probe</code> feature); point lookups not wired, core tests only</td><td data-th="DuckDB">Not wired</td></tr>
+        <tr><td data-th="Operator">Merges of sorted runs</td><td data-th="Built today">A sort-merge above a full scan of every run.</td><td data-th="With ScanDAL">A zone that sorts before every other run’s head is copied through without decoding.</td><td data-th="DataFusion">Not wired; core tests only</td><td data-th="DuckDB">Not wired; core tests only</td></tr>
+        <tr><td data-th="Operator">Deletes</td><td data-th="Built today">Each table format applies its own delete files inside each reader.</td><td data-th="With ScanDAL">A wrapper node in the plan; files ruled out by table metadata fetch no deletes.</td><td data-th="DataFusion">Opt-in: <code>.duckdb</code> and Iceberg deletes sit behind cargo features</td><td data-th="DuckDB">Default for <code>.duckdb</code> files in scandal-duckdb; Vortex selections opt-in in V3</td></tr>
+        <tr><td data-th="Operator">The I/O schedule</td><td data-th="Built today">Each reader fetches its own ranges.</td><td data-th="With ScanDAL">One scheduler per scan merges the wanted ranges of every column within each file and schedules every file; scans share one only through an opt-in runtime.</td><td data-th="DataFusion">Default</td><td data-th="DuckDB">Default, with its own HTTP driver; opt-in in V3</td></tr>
       </tbody>
     </table>
   </div>
-
   <section class="prose">
-    <h2 id="crate-map">Workspace and upstream map</h2>
-    <p>Each module in the workspace maps cleanly to an upstream Vortex crate, format adapter or host integration.</p>
+    <p>None of the opt-in rules is installed in the TPC-H and ClickBench sweeps above: those runs use only what is live by default in the DataFusion column.</p>
+
+    <h2 id="key">Words and marks used before they are defined</h2>
+    <dl class="key">
+      <dt>Zone</dt><dd>A run of rows with minimum, maximum and other statistics recorded for it: a Parquet row group or page, a block of <span class="num" data-num="q6.zone_rows">8,192</span> rows in the benchmark’s Vortex files.</dd>
+      <dt>Conjunct</dt><dd>One term of a filter joined by <code>AND</code>. Q6’s filter has five.</dd>
+      <dt>GET</dt><dd>One HTTP request to object storage, one round trip. It can carry several merged byte ranges.</dd>
+      <dt>Runtime filter</dt><dd>A filter a join or top-K publishes while the query runs; DataFusion calls it a dynamic filter.</dd>
+      <dt>NVMe</dt><dd>A local solid-state drive. Results marked NVMe read local files.</dd>
+      <dt>ScanDAL, <code>scandal</code>, vortex-datafusion, vortex-duckdb</dt><dd>ScanDAL is the scan engine described here; <code>scandal</code> is its repository and crate prefix. vortex-datafusion and vortex-duckdb are the Vortex readers for DataFusion and DuckDB, vendored in the repository; the first is a baseline, the second also carries an opt-in ScanDAL mode.</dd>
+      <dt><span class="tag-m" title="measured">M</span> <span class="tag-d" title="derived">D</span> <span class="tag-i" title="illustrative">I</span></dt><dd>Measured, derived or illustrative; see <a href="#numbers">How to read the numbers</a>.</dd>
+    </dl>
   </section>
 
-  <div class="tbl-scroll tbl-wide">
-    <table class="tbl stack">
-      <thead>
-        <tr><th>Citation label</th><th>Workspace path</th><th>Upstream target</th><th>Status</th></tr>
-      </thead>
-      <tbody>
-        <tr><td data-th="Citation label"><code>vortex-scan</code></td><td data-th="Workspace path"><code>crates/scandal/src/{plan,compile,scan,probe,merge,split}</code></td><td data-th="Upstream target"><code>vortex-scan</code></td><td data-th="Status">Being upstreamed</td></tr>
-        <tr><td data-th="Citation label"><code>vortex-io</code></td><td data-th="Workspace path"><code>crates/scandal/src/{io,budget}</code></td><td data-th="Upstream target"><code>vortex-io</code></td><td data-th="Status">Being upstreamed</td></tr>
-        <tr><td data-th="Citation label"><code>vortex-layout</code></td><td data-th="Workspace path"><code>crates/scandal-vortex</code></td><td data-th="Upstream target"><code>vortex-layout</code> / <code>vortex-file</code></td><td data-th="Status">Being upstreamed</td></tr>
-        <tr><td data-th="Citation label"><code>vortex-parquet (proposed)</code></td><td data-th="Workspace path"><code>crates/scandal-parquet</code></td><td data-th="Upstream target"><code>vortex-parquet</code></td><td data-th="Status">Proposed crate</td></tr>
-        <tr><td data-th="Citation label"><code>vortex-datafusion</code></td><td data-th="Workspace path"><code>crates/scandal-datafusion</code></td><td data-th="Upstream target"><code>vortex-datafusion</code></td><td data-th="Status">Being upstreamed</td></tr>
-        <tr><td data-th="Citation label"><code>vortex-duckdb</code></td><td data-th="Workspace path"><code>crates/scandal-duckdb</code></td><td data-th="Upstream target"><code>vortex-duckdb</code></td><td data-th="Status">Being upstreamed</td></tr>
-        <tr><td data-th="Citation label"><code>experimental</code></td><td data-th="Workspace path"><code>crates/scandal-{iceberg,orc}</code></td><td data-th="Upstream target">Format adapters</td><td data-th="Status">Experimental models</td></tr>
-      </tbody>
-    </table>
-  </div>
-
   <section class="prose">
+    <h2 id="paths">Four ways to read this</h2>
+    <p>Every chapter has three tiers. The main line is unmarked prose and assumes only that you have queried a Parquet file. Internals blocks map each idea onto DataFusion, DuckDB, Vortex or Rust internals. In-the-code blocks quote the source as of <code>develop</code> at <code>b73d573</code>.</p>
+    <ul class="paths">
+      <li><span class="who">You use Parquet.</span> Read the main line of <span class="route"><a href="why.html">1</a> → <a href="vortex.html">2</a> → <a href="interface.html">3</a> → <a href="plan.html">4</a> → <a href="execution.html">5</a> → <a href="io.html">6</a> → <a href="evidence.html">8</a></span>, skipping Internals blocks.</li>
+      <li><span class="who">You work on DataFusion or DuckDB.</span> Read the Internals blocks too, in <span class="route"><a href="why.html">1</a> → <a href="interface.html">3</a> → <a href="plan.html">4</a> → <a href="execution.html">5</a> → <a href="io.html">6</a> → <a href="evidence.html">8</a> → <a href="matrix.html">9</a></span>; chapter 9 says what each host runs.</li>
+      <li><span class="who">You maintain a file or table format.</span> Read <span class="route"><a href="vortex.html">2</a> → <a href="interface.html">3</a> → <a href="plan.html">4</a> → <a href="patterns.html">7</a> → <a href="matrix.html">9</a></span></li>
+      <li><span class="who">You are judging the claim.</span> Read <span class="route"><a href="#numbers">the numbers box</a> → <a href="evidence.html">8</a> → <a href="matrix.html">9</a></span>, then <a href="why.html">1</a> for the argument.</li>
+    </ul>
+
     <h2 id="chapters">Chapters</h2>
-    <p>Follow TPC-H Q6 end to end from storage layout through planning, morsel execution, sans-IO scheduling, access patterns and benchmark verification.</p>
     <ol id="chapter-list" class="chapter-list"></ol>
   </section>
 </main>
 <div id="sp-chapter-foot"></div>
-
+<noscript><nav class="noscript-nav" aria-label="Chapters">Chapters: <a href="why.html">1 Why</a> · <a href="vortex.html">2 Vortex</a> · <a href="interface.html">3 Interface</a> · <a href="plan.html">4 Planning</a> · <a href="execution.html">5 Execution</a> · <a href="io.html">6 I/O</a> · <a href="patterns.html">7 Patterns</a> · <a href="evidence.html">8 Evidence</a> · <a href="matrix.html">9 Capabilities</a> · <a href="glossary.html">Glossary</a></nav></noscript>
 <script src="data.js"></script>
 <script src="glossary.js"></script>
 <script src="glossary/why.js"></script>
+<script src="glossary/vortex.js"></script>
+<script src="glossary/interface.js"></script>
 <script src="glossary/plan.js"></script>
 <script src="glossary/execution.js"></script>
 <script src="glossary/io.js"></script>

@@ -1,4 +1,4 @@
-/* The Vortex Scan Engine explainer: one stylesheet, Spiral tokens, light appearance only.
+/* The ScanDAL Explainer explainer: one stylesheet, Spiral tokens, light appearance only.
  * Tokens are copied from spiraldb lang/typescript/react/src/styles/tokens.css (light block).
  * Owner decisions (2026-12-04): light only; figures use the full ordered chart series.
  * Only this file may hold colour literals. Chapter CSS and all JS use var(--sp-*) or Fig.tokens(). */
@@ -131,7 +131,7 @@ h1 { font-size: 3rem; line-height: 1.1; }
 h2 { font-size: 2rem; margin-top: 5rem; }
 h3 { font-size: 1.375rem; margin-top: 2.75rem; }
 h4 { font-size: 1.125rem; margin-top: 2rem; }
-h2[id], h3[id] { scroll-margin-top: calc(var(--topbar-h) + 1rem); }
+main [id] { scroll-margin-top: calc(var(--topbar-h) + 1rem); }
 p { margin: 1.25rem 0 0; text-wrap: pretty; }
 ul, ol { margin: 1.25rem 0 0; padding-left: 1.25rem; }
 li + li { margin-top: 0.5rem; }
@@ -437,11 +437,12 @@ rect.is-skip { stroke: var(--sp-edge); stroke-width: 0.75; }
 
 /* ---------- Index page ---------- */
 .hero { position: relative; padding-top: 0; }
-.hero-field { position: absolute; top: 0; bottom: 0; left: 50%; width: 100vw; transform: translateX(-50%); z-index: 0; overflow: hidden; pointer-events: none;
-  -webkit-mask-image: linear-gradient(to bottom, black 55%, transparent); mask-image: linear-gradient(to bottom, black 55%, transparent); }
+/* The dot field is a band of its own above the heading; it never sits behind text. */
+.hero-field { position: relative; height: 12rem; width: 100vw; margin-left: calc(50% - 50vw); overflow: hidden; pointer-events: none;
+  -webkit-mask-image: linear-gradient(to bottom, black 45%, transparent); mask-image: linear-gradient(to bottom, black 45%, transparent); }
 .hero-field canvas { display: block; width: 100%; height: 100%; }
-.hero > :not(.hero-field) { position: relative; z-index: 1; }
-.hero .chapter-head { padding-top: 5rem; }
+.hero .chapter-head { padding-top: 1.5rem; }
+@media (max-width: 600px) { .hero-field { height: 7rem; } .hero .chapter-head { padding-top: 1rem; } }
 
 .chapter-list { list-style: none; padding: 0; margin: 1.5rem 0 0; border-top: 1px solid var(--sp-edge); }
 .chapter-list li { margin: 0; border-bottom: 1px solid var(--sp-line); }
@@ -461,7 +462,7 @@ rect.is-skip { stroke: var(--sp-edge); stroke-width: 0.75; }
 /* ---------- Glossary page ---------- */
 .glossary-list { margin: 1.5rem 0 0; }
 .glossary-list dt { font-family: var(--sp-font-display); font-weight: 500; color: var(--sp-ink); margin-top: 1.25rem; scroll-margin-top: calc(var(--topbar-h) + 1rem); }
-.glossary-list dt:target { background: var(--sp-accent-soft); }
+.glossary-list dt:target, .glossary-list dt.is-target { background: var(--sp-accent-soft); }
 .glossary-list dd { margin: 0.25rem 0 0; font-size: 1rem; }
 .glossary-list .g-meta { display: block; margin-top: 0.25rem; font-family: var(--sp-font-mono); font-size: 0.75rem; color: var(--sp-ink-muted); }
 .glossary-list .g-pending { color: var(--sp-ink-faint); }
@@ -488,3 +489,20 @@ dl.key dt { font-weight: 500; color: var(--sp-ink); }
 dl.key dd { margin: 0; }
 dl.key dt, dl.key dd { padding-bottom: 0.5rem; border-bottom: 1px solid var(--sp-line); }
 @media (max-width: 600px) { dl.key { grid-template-columns: 1fr; gap: 0.125rem; } dl.key dt { border-bottom: 0; padding-bottom: 0; } }
+
+/* Status badges: one vocabulary for every page (chapters, tables, matrix).
+   Live = on by default in a shipped host path; Opt-in = behind a rule, flag or host choice;
+   Test-only = only tests and benchmarks run it; Design = not built.
+   Quiet by design: muted mono label with a small square marker (the eyebrow idiom), no filled box. */
+.st { display: inline-flex; align-items: center; gap: 0.375em; font-family: var(--sp-font-mono); font-size: 0.75rem;
+  line-height: 1.2; font-weight: 400; letter-spacing: 0.02em; color: var(--sp-ink-muted); white-space: nowrap;
+  vertical-align: 0.1em; text-transform: none; }
+.st::before { content: ""; flex: none; width: 0.4375rem; height: 0.4375rem; border-radius: 1px; box-sizing: border-box; }
+.st-live::before   { background: var(--sp-ink); }
+.st-opt            { color: var(--sp-accent-ink); }
+.st-opt::before    { background: var(--sp-accent); }
+.st-test::before   { border: 1px solid var(--sp-ink-muted); }
+.st-design         { color: var(--sp-ink-faint); }
+.st-design::before { border: 1px dashed var(--sp-ink-faint); }
+h2 .st, h3 .st { margin-left: 0.625rem; font-size: 0.75rem; }
+.tbl .st { margin-right: 0.35rem; }

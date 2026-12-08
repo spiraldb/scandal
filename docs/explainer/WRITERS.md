@@ -1,6 +1,6 @@
 # Writing a chapter
 
-The shared infrastructure for "The Vortex Scan Engine". Copy `_template.html`, keep its head, script
+The shared infrastructure for "The ScanDAL Explainer". Copy `_template.html`, keep its head, script
 list and footer exactly, and put all figure code in `figs/<chapter>.js`. `index.html` is the
 working reference.
 
@@ -25,10 +25,10 @@ working reference.
 | `<chapter>.html`, `figs/<chapter>.js`, `glossary/<chapter>.js` | that chapter | `figs/<chapter>.js` must exist, or the page logs a load error. |
 | `tools/smoke.js` | WP0 | Headless checks; see Acceptance. |
 
-`body[data-chapter]` must be one of `index why plan execution io patterns evidence`.
+`body[data-chapter]` must be one of `index why vortex interface plan execution io patterns evidence glossary`.
 The chapter title and promise for the top bar, select, index list and prev/next all come from
 `SCANDAL_SHELL.CHAPTERS` in `shell.js`. Your `<h1>` and `<title>` must match it.
-`<title>` is `"<h1> · The Vortex Scan Engine"`.
+`<title>` is `"<h1> · The ScanDAL Explainer"`.
 
 The old `evidence.html`, `execution.html` and `io.html` sit where WP3 and WP4 write. Port the labs from
 the old labs from git history (`git show a814d0b:docs/explainer/plans.js`, etc.) first, then overwrite the HTML.
@@ -105,12 +105,13 @@ Global: `window.SCANDAL_EXPLAINER_DATA`. Figures receive it as `ctx.data`.
 - **`suites`** holds the cleaned standalone-reader, ClickBench 10M and driver cases from the old data.js.
 
 Facts every writer needs:
-- **The Q6 endpoint** (1 GET, 110.24 ms, 12.0×) is recorded for the **Parquet file**. Teach the mechanism on the Vortex file and say "measured on the Parquet file through the same core".
-- **The Q6 df-parquet wall time** (1,322.49 ms, 45 coalesced GETs) is measured directly with `object_store::coalesce_ranges` (`1 MiB` gap coalescing).
+- **The Q6 endpoint** (1 GET, 111.68 ms, 11.77×) is recorded for the **Parquet file**. Teach the mechanism on the Vortex file and say "measured on the Parquet file through the same core".
+- **The Q6 df-parquet wall time** (1,314 ms) is derived (D), not measured.
+- **The 405 GETs** are not decomposed anywhere in the repo.
 - **Q6 zone counts:** 140 kept, 593 skipped, 82 satisfied, 58 fringe of 733; Parquet keeps 11 of 49 row groups.
   - These are D values. They match an exact per-row replay of the generator's hash, so they are exact for the bench file.
   - They are not counted by the engine.
-- **No Q21 NVMe loss exists.** The old 50.61 vs 43.23 ms was the pre-statistics-fix number (50.6 → 18.46 ms).
+- **Q21 on NVMe.** At b73d573 Q21 is among the eight NVMe queries where ScanDAL on Parquet is slower than DataFusion Parquet (docs/BENCHMARKS.md); do not cite the older 50.6 → 18.46 ms statistics fix as a current win.
 - **`tpch.s3.geomean.*`.** README's 5.65× / 3.46× are "best-format" geomeans, stored as `best_vs_df_parquet` and `best_vs_vortex_df`. Vortex-only is `tpch.s3.geomean.vx_vs_vortex_df` = 2.99×.
 
 ## Fig API (`fig.js`, global `Fig`)
@@ -141,7 +142,7 @@ var st = Fig.stepper(ctx.root, {steps: 5, initial: "last", onStep: function (i) 
                                                    // Play/Step/Reset ([data-step] buttons, created if absent)
 Fig.readout(ctx.readout, [{label: "Zones read", value: 140, claim: true}, {label: "Bytes", value: Fig.fmt.bytes(n)}, {note: "Schematic"}]);
 Fig.legend(ctx.root, [{label: Fig.label("df-parquet"), cls: Fig.seriesClass("df-parquet")}, {label: "not built", pattern: "dots"}]);
-Fig.fmt.int(2005) /* "2 005" */; Fig.fmt.bytes(1572864) /* "1.50 MiB" */; Fig.fmt.ms(0.302) /* "302 µs" */;
+Fig.fmt.int(21380) /* "21 380" */; Fig.fmt.bytes(1572864) /* "1.50 MiB" */; Fig.fmt.ms(0.302) /* "302 µs" */;
 Fig.fmt.ratio(11.77) /* "11.8×" */; Fig.fmt.pct(0.191) /* "19.1%" (takes a fraction) */; Fig.fmt.num(1.5, 2);
 var fill = Fig.pattern(el, "hatch" | "dots", {cls: "is-series-2"});   // "url(#…)", token-coloured
 var x = Fig.scale.linear([0, 733], [0, el.w]);     // x(v), x.invert(px), x.ticks(n)
@@ -157,11 +158,9 @@ var zones = Fig.q6Zones({granularity: "zone" | "rg", shipLo: 8766, shipHi: 9131}
 var strip = Fig.zoneStrip(ctx.stage, {zones: zones, state: function (i) { return zones[i].verdict; },
   onHover: function (i) { /* i or null */ }});    // or Fig.zoneStrip(svgGroup, {x, y, w, h, ...})
 strip.update(stateFn); strip.focus(i);             // states: skip keep claim satisfy fringe or any is-* class
-Fig.getTimeline(ctx.stage, {lanes: [{label, gets: 45, ms: 1322.49}, {label, gets: 1, ms: 110.24, claim: true}],
+Fig.getTimeline(ctx.stage, {lanes: [{label, gets: 405, ms: 1314}, {label, gets: 1, ms: 111.68, claim: true}],
   axisLabel: "wall time", onSelect: function (lane) {}});
-var reads = Fig.coalesce([{start, end}, …], Fig.coalesce.presets.object_store);
-// -> [{start, end, members: [input idx], gapBytes}]; presets: in_memory, point_probe, nvme, object_store
-Fig.byteStrip(ctx.stage, {total, ranges: [{start, end}], merged: reads, onHover: function (readIdx) {}});
+Fig.byteStrip(ctx.stage, {total, ranges: [{start, end}], merged: [{start, end}], onHover: function (readIdx) {}});
 ```
 
 The figure contract:
@@ -170,6 +169,8 @@ The figure contract:
 - **Illustrative data.** An invented input puts `data-illustrative` on the `<figure>`, and the caption ends with "Schematic; not a measurement." Fig warns otherwise.
 - **Caption.** Write `<span class="fig-num">Figure N.M</span>` followed by one sentence saying what to notice.
 - **Rendering.** Use SVG everywhere. Canvas is only for the DotField and, if needed, 733+ cells.
+- **No animated dots behind text.** The DotField is decoration in its own band (index `.hero-field`) with nothing layered over or under it. Never use it, or any moving texture, as the background of headings, prose, captions, figures or the top bar.
+- **Status marks live only in the capabilities grids.** The `.st` marks (Live, Opt-in, Test-only, Design) appear in `matrix.html` and nowhere else. In a chapter, say it in the sentence: "opt-in", "only tests run it", "not built yet". No marks in headings, and table status columns use plain words.
 - **Motion.** 160 ms on opacity, fill and stroke only. Play jumps to the end under reduced motion.
 
 ## Acceptance (run from `docs/explainer/`)
@@ -178,7 +179,7 @@ The figure contract:
 P=plan   # your chapter
 node --check figs/$P.js glossary/$P.js
 node tools/smoke.js $P.html            # data-num keys and fallbacks, data-label, data-term, in-code crates,
-                                       # illustrative captions, Q6 derived values, coalesce port
+                                       # illustrative captions, Q6 derived values
 # colour literals (ignores numeric entities like &#215;; inspect any href="#..." hit by eye)
 grep -nE '(^|[^&])#[0-9a-fA-F]{3,8}\b' $P.html figs/$P.js | grep -v 'href="#'
 grep -nE 'rgba?\(|hsla?\(|oklch\(' $P.html figs/$P.js

@@ -1,5 +1,5 @@
-// execution.html figures: F3.1 fig-morsel-sim, F3.2 fig-lease-phases, F3.3 fig-nested-read.
-// Each figure's model follows the live code at a98c05b;
+// execution.html figures: F5.1 fig-morsel-sim, F5.2 fig-lease-phases, F5.3 fig-nested-read.
+// Each figure's model follows the live code at b73d573 (see the comments on each simulator);
 // rendering uses Fig helpers and styles.css classes only.
 (function () {
   "use strict";
@@ -9,19 +9,22 @@
   var CELL_CLASS = { fetched: "is-muted", used: "is-pair", focus: "is-claim" };
   function cell(el, g, x, y, w, h, text, state) {
     var r = el("rect", { x: x, y: y, width: Math.max(1, w), height: h, rx: 2, "data-cell": state === "absent" ? "absent" : CELL_CLASS[state] ? null : "", "class": CELL_CLASS[state] || null }, g);
-    if (text != null && w >= 14) el("text", { x: x + w / 2, y: y + h / 2 + 4, "text-anchor": "middle", "class": "mono ink", "data-on": state === "focus" ? "claim" : null, text: String(text) }, g);
+    if (text != null && w >= 14) el("text", { x: x + w / 2, y: y + h / 2 + 4, "text-anchor": "middle", "class": "mono ink", style: String(text).length * 6.6 > w ? "font-size:9px" : null, "data-on": state === "focus" ? "claim" : null, text: String(text) }, g);
     return r;
   }
 
   // ======================================================================= F5.1
-  // Port of the live claiming rules (crates/scandal/src/scan/frontier.rs, worker.rs step_inner):
-  //  1. a worker pops the shared deque first (Leases at the front, LIFO; Scouts at the back, FIFO);
-  //  2. otherwise it claims the next child index from its own run (Cursor::claim_next) and expands it;
-  //     the resulting Lease goes to the FRONT of the shared deque, where any worker may pop it;
-  //  3. otherwise it calls steal_run: the first run with work left is taken whole if unowned, else
-  //     bisected in one CAS (victim keeps [claimed, mid), thief gets [mid, end)), else shared.
-  // One root Scout (a multi-child Concat) becomes one run. Durations are schematic ticks.
-  var N_CHILD = 24, N_WORK = 4, SLOW = 3, PER = N_CHILD / N_WORK;
+  // Port of the live claiming order (crates/scandal/src/scan/worker/mod.rs poll_inner and
+  // admit_pipeline_slots, scan/steal.rs, scan/frontier.rs steal_run) at b73d573. An idle worker:
+  //  1. runs the oldest lease in its own lookahead deque;
+  //  2. else steals a READY lease (bytes arrived) from a peer's deque, round-robin from its right;
+  //     a lease still waiting for bytes is never stolen;
+  //  3. else pops the shared frontier (the root scout, which becomes one run);
+  //  4. else claims from its own run: the lease to run now plus LOOK more, into its deque;
+  //  5. else steal_run: an unowned run whole, else bisect the run with the most children left
+  //     (owner keeps [claimed, mid), thief gets [mid, end)), else share a run with one child left.
+  // A claimed lease's bytes arrive IO ticks after the claim. Durations are schematic ticks.
+  var N_CHILD = 24, N_WORK = 4, SLOW = 3, PER = N_CHILD / N_WORK, LOOK = 1, IO = 2;
   function moved(child, w) { return child < PER && w !== 0; }  // worker 0's static share, run elsewhere
   function childCosts() {
     var rnd = Fig.rng(20261204), out = [];
@@ -34,51 +37,58 @@
   }
   function simFrontier(costs) {
     var segs = [], kids = costs.map(function () { return { claimT: null, doneT: null, stolen: false, w: null }; });
-    var deque = [{ type: "scout" }], runs = [], splits = 0;
-    var ws = [];
-    for (var w = 0; w < N_WORK; w++) ws.push({ id: w, until: 0, pending: null, run: null });
+    var frontier = [{ type: "scout" }], runs = [], splits = 0, ramSteals = 0, ws = [];
+    for (var w = 0; w < N_WORK; w++) ws.push({ id: w, until: 0, pending: null, run: null, dq: [] });
     function slow(w) { return w === 0 ? SLOW : 1; }
-    function steal() {
-      for (var i = 0; i < runs.length; i++) {
-        var r = runs[i], rem = r.end - r.claimed;
-        if (rem <= 0) continue;
-        if (!r.owned) { r.owned = true; return { run: r, split: false }; }
-        if (rem >= 2) {
-          var mid = r.claimed + Math.floor(rem / 2);
-          var nr = { claimed: mid, end: r.end, owned: true, split: true };
-          r.end = mid; runs.push(nr); splits++;
-          return { run: nr, split: true };
-        }
-        return { run: r, split: false };
+    function stealRun() {
+      runs = runs.filter(function (r) { return r.end - r.claimed > 0; });
+      for (var i = 0; i < runs.length; i++) if (!runs[i].owned) { runs[i].owned = true; return { run: runs[i], split: false }; }
+      var best = null;
+      runs.forEach(function (r) { var rem = r.end - r.claimed; if (rem >= 2 && (!best || rem > best.end - best.claimed)) best = r; });
+      if (best) {
+        var mid = best.claimed + Math.floor((best.end - best.claimed) / 2);
+        var nr = { claimed: mid, end: best.end, owned: true, split: true };
+        best.end = mid; runs.push(nr); splits++;
+        return { run: nr, split: true };
+      }
+      return runs.length ? { run: runs[0], split: false } : null;
+    }
+    function stealReady(k, t) {
+      for (var o = 1; o < N_WORK; o++) {
+        var v = ws[(k + o) % N_WORK];
+        for (var j = 0; j < v.dq.length; j++) if (v.dq[j].readyT <= t) return v.dq.splice(j, 1)[0];
       }
       return null;
     }
-    function busy() { return ws.some(function (x) { return x.pending; }); }
+    function runLease(k, t, item, d, stolen) {
+      var c = kids[item.child], dur = costs[item.child] * d, t0 = Math.max(t, item.readyT);
+      segs.push({ w: k, t0: t, t1: t0 + dur, kind: "lease", child: item.child, stolen: stolen });
+      c.doneT = t0 + dur; c.w = k;
+      return t0 + dur - t;
+    }
     for (var t = 0; t < 2000; t++) {
       for (var k = 0; k < N_WORK; k++) {
         var wk = ws[k];
         if (wk.until > t) continue;
         if (wk.pending) { wk.pending(); wk.pending = null; }
-        var d = slow(k);
-        if (deque.length) {
-          var item = deque.shift();
-          if (item.type === "scout") {
-            segs.push({ w: k, t0: t, t1: t + d, kind: "expand" });
-            wk.pending = function () { runs.push({ claimed: 0, end: N_CHILD, owned: false, split: false }); };
-          } else {
-            var c = kids[item.child], dur = costs[item.child] * d;
-            segs.push({ w: k, t0: t, t1: t + dur, kind: "lease", child: item.child, stolen: c.stolen });
-            c.doneT = t + dur; c.w = k;
-            d = dur;
-          }
+        var d = slow(k), item;
+        if (wk.dq.length) d = runLease(k, t, wk.dq.shift(), d, false);
+        else if ((item = stealReady(k, t))) { ramSteals++; d = runLease(k, t, item, d, true); }
+        else if (frontier.length) {
+          frontier.shift();
+          segs.push({ w: k, t0: t, t1: t + d, kind: "expand" });
+          wk.pending = function () { runs.push({ claimed: 0, end: N_CHILD, owned: false, split: false }); };
         } else if (wk.run && wk.run.claimed < wk.run.end) {
-          var idx = wk.run.claimed++;
-          kids[idx].claimT = t; kids[idx].stolen = wk.run.split;
-          segs.push({ w: k, t0: t, t1: t + d, kind: "claim", child: idx });
-          wk.pending = (function (i) { return function () { deque.unshift({ type: "lease", child: i }); }; })(idx);
+          var n = Math.min(1 + LOOK, wk.run.end - wk.run.claimed);
+          for (var q = 0; q < n; q++) {
+            var idx = wk.run.claimed++;
+            kids[idx].claimT = t;
+            wk.dq.push({ child: idx, readyT: t + d + IO });
+          }
+          segs.push({ w: k, t0: t, t1: t + d, kind: "claim" });
         } else {
           wk.run = null;
-          var s = steal();
+          var s = stealRun();
           if (!s) continue;
           wk.run = s.run;
           segs.push({ w: k, t0: t, t1: t + d, kind: s.split ? "split" : "take" });
@@ -86,10 +96,10 @@
         wk.until = t + d;
       }
       var done = kids.every(function (c) { return c.doneT != null; });
-      if (done && !busy() && !deque.length) break;
+      if (done && ws.every(function (x) { return !x.pending && x.until <= t + 1; }) && !frontier.length) break;
     }
     var wall = segs.reduce(function (m, s) { return Math.max(m, s.t1); }, 0);
-    return { segs: segs, kids: kids, wall: wall, splits: splits };
+    return { segs: segs, kids: kids, wall: wall, splits: splits, ramSteals: ramSteals };
   }
   // Static partitions: contiguous, equal child counts per worker fixed at plan time.
   function simStatic(costs) {
@@ -185,7 +195,8 @@
       var items = [
         { label: m === "frontier" ? "Shared frontier" : "Static partitions", value: R.wall + " steps", claim: m === "frontier" },
         { label: m === "frontier" ? "Static partitions" : "Shared frontier", value: other.wall + " steps" },
-        { label: "One-CAS splits", value: R.splits }
+        { label: "One-CAS splits", value: R.splits },
+        { label: "In-memory steals", value: R.ramSteals || 0 }
       ];
       if (w != null) {
         var n = R.segs.filter(function (s) { return s.w === w && s.kind === "lease"; }).length;
@@ -197,18 +208,17 @@
   });
 
   // ======================================================================= F5.2
-  // One Lease of Q6 through the live phases (worker.rs advance_filter_step, advance_dynamic_filter_step,
-  // decode_lease). Row counts are the derived Q6 values from data.js, summed over the kept zones.
+  // One Lease of Q6 through the live phases (scan/worker/filter.rs, scan/worker/project.rs). Runtime
+  // filters are conjuncts like any other; Q6 has none. Row counts are the derived Q6 values from data.js, summed over the kept zones.
   Fig.mount("fig-lease-phases", function (ctx) {
     var C = ctx.data.canon;
     var kept = C["q6.rows_kept"].v, afterDate = C["q6.rows_date"].v;
     var afterDisc = Math.round(afterDate * 3 / 11), out = C["q6.rows_out"].v;
     var STEPS = [
-      { phase: "Start", what: "Lease over the kept zones", read: "no read yet; unproved conjuncts queued", rows: kept, decoded: 0 },
+      { phase: "Start", what: "Lease over the kept zones", read: "no read yet", rows: kept, decoded: 0 },
       { phase: "Filter", what: "l_shipdate ≥ 8766 and < 9131", read: "I/O round 1: l_shipdate for " + Fig.fmt.int(kept) + " rows", rows: afterDate, decoded: kept },
       { phase: "Filter", what: "l_discount between 0.05 and 0.07", read: "I/O round 2: l_discount for survivors only", rows: afterDisc, decoded: afterDate },
       { phase: "Filter", what: "l_quantity < 24", read: "I/O round 3: l_quantity for survivors only", rows: out, decoded: afterDisc },
-      { phase: "DynamicFilter", what: "no runtime filter: Q6 has no join", read: "skipped", rows: out, decoded: 0 },
       { phase: "Project", what: "l_extendedprice, l_discount", read: "I/O round 4: both columns, survivors only", rows: out, decoded: 2 * out }
     ];
     var baseline = 4 * kept;
@@ -260,9 +270,9 @@
 
   // ======================================================================= F5.3
   // List<List<Int64>>, four parent rows, a filter keeps {0, 2}.
-  // Vortex: the live path is VortexListLeaf (scandal-vortex list_pack.rs): reads() requests offsets for
-  //   the bounding row range plus every element chunk in one round; decode() slices elements by the
-  //   first and last offset, rebases, builds the list over the bounding range and applies the row mask.
+  // Vortex: vortex.list lowers to the built-in Plan::List (crates/scandal/src/plan/mod.rs:172-179,
+  //   scan/compute/lease_state.rs ResolvedListOffsets): wave 1 reads offsets + validity for the live
+  //   rows; wave 2 reads only the element range they select. A nested list repeats one level down.
   // Parquet: ShreddedPack (scandal-parquet shredded_pack): the OffsetIndex maps parent rows to pages,
   //   only those pages are read, rep/def levels are walked once, then values are gathered bottom-up.
   Fig.mount("fig-nested-read", function (ctx) {
@@ -277,14 +287,14 @@
       ],
       // per step: {fetched: {row: [idx]}, used: {...}, focus: {...}}
       steps: [
-        { fetched: { 0: [0, 1, 2, 3], 1: [0, 1, 2], 2: [0, 1, 2, 3, 4, 5], 3: [0, 1, 2, 3, 4, 5, 6] }, focus: { 0: [0, 1, 2, 3], 1: [0, 1, 2], 2: [0, 1, 2, 3, 4, 5], 3: [0, 1, 2, 3, 4, 5, 6] },
-          note: "Rows {0, 2} have bounding range [0, 3). One I/O round fetches outer offsets 0–3, validity 0–2 and every element chunk: the requests are fixed before any offset is decoded." },
-        { focus: { 0: [0, 1, 2, 3] }, used: {},
-          note: "Decode outer offsets 0–3: the first and last entries, 0 and 4, give the inner-list range [0, 4)." },
-        { focus: { 2: [0, 1, 2, 3, 4] }, used: { 0: [0, 1, 2, 3] },
-          note: "The inner list is a leaf of the same kind: it decodes its offsets 0–4, and 0 and 6 give the value range [0, 6)." },
-        { focus: { 3: [0, 1, 2, 3, 4, 5], 1: [0, 1, 2] }, used: { 0: [0, 1, 2, 3], 2: [0, 1, 2, 3, 4] }, out: true,
-          note: "Decode values 0–5, rebase the offsets, build the list over rows 0–2, then apply the row mask, which drops row 1. Value 70 was fetched and never decoded." }
+        { fetched: { 0: [0, 1, 2, 3], 1: [0, 1, 2], 2: [0, 1, 2, 3, 4], 3: [0, 1, 2, 3, 4, 5] }, focus: { 0: [0, 1, 2, 3], 1: [0, 1, 2] }, rounds: 1,
+          note: "Wave 1: rows {0, 2} have bounding range [0, 3). Read outer offsets 0–3 and validity 0–2 only; no element is requested yet." },
+        { focus: { 2: [0, 1, 2, 3, 4] }, used: { 0: [0, 1, 2, 3], 1: [0, 1, 2] }, rounds: 2,
+          note: "Outer offsets 0 and 4 give the inner-list range [0, 4). The inner list is a Plan::List too: wave 2 reads its offsets 0–4 only." },
+        { focus: { 3: [0, 1, 2, 3, 4, 5] }, used: { 0: [0, 1, 2, 3], 1: [0, 1, 2], 2: [0, 1, 2, 3, 4] }, rounds: 3,
+          note: "Inner offsets 0 and 6 give the value range [0, 6). Wave 3 reads values 0–5 in one batch. Value 70 is never requested." },
+        { focus: {}, used: { 0: [0, 1, 2, 3], 1: [0, 1, 2], 2: [0, 1, 2, 3, 4], 3: [0, 1, 2, 3, 4, 5] }, out: true, rounds: 3,
+          note: "Rebase the offsets, build the list over rows 0–2 and apply the row mask, which drops row 1." }
       ]
     };
     var P = {
@@ -323,7 +333,12 @@
       var labW = narrow ? 0 : 112, maxCells = 9;
       var cwid = Math.min(56, (W - labW - 4) / maxCells), ch = 24;
       var rowGap = narrow ? 46 : 38;
+      // Vortex reads in waves: an entry counts as fetched once a wave up to this step focused it.
       var fetched = M.steps[0].fetched, absent = M.steps[0].absent || {};
+      if (M === V) {
+        fetched = {};
+        for (var si = 0; si <= cur; si++) Object.keys(M.steps[si].focus || {}).forEach(function (r) { fetched[r] = (fetched[r] || []).concat(M.steps[si].focus[r]); });
+      }
       var st = M.steps[cur];
       var y = 6;
       // parent rows
@@ -352,7 +367,7 @@
       Object.keys(fetched).forEach(function (k) { fetchedN += fetched[k].length; });
       Fig.readout(ctx.readout, [
         { label: "Step", value: (cur + 1) + " of 4", claim: true },
-        { label: "I/O rounds", value: 1 },
+        { label: "I/O rounds", value: M === V ? st.rounds : 1 },
         { label: "Entries fetched", value: fetchedN },
         { note: st.note }
       ]);

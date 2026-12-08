@@ -1,334 +1,212 @@
-// io.html figures: F4.1 fig-pull-loop, F4.2 fig-coalesce, F4.3 fig-budget, F4.4 fig-pump.
+// io.html figures: F6.1 fig-coalesce, F6.2 fig-pump.
 (function () {
   "use strict";
-  var MiB = 1024 * 1024;
-
-  function fit(t, maxW) {
-    if (!t.getComputedTextLength || maxW <= 0) return t;
-    var s = t.textContent;
-    if (t.getComputedTextLength() <= maxW) return t;
-    while (s.length > 1 && t.getComputedTextLength() > maxW) { s = s.slice(0, -1); t.textContent = s + "…"; }
-    return t;
-  }
-
-  // ---------------------------------------------------------------- F4.1 fig-pull-loop
-  var MSGS = [
-    { from: 0, to: 1, label: "step(now_ns)", sym: "Worker::step", what: "Host polls step(now_ns) synchronously; core never calls Instant::now() or touches OS I/O." },
-    { from: 1, to: 2, label: "stage reads", sym: "IoSession::submit", what: "Worker submits needed (ObjectId, Range, MemoryPlacement) requests to IoScheduler." },
-    { from: 1, to: 0, label: "Blocked(waiter)", sym: "Progress::Blocked", claim: true, what: "Worker returns immediately with a lock-free Waiter token instead of awaiting." },
-    { from: 0, to: 2, label: "drive_async + register waker", sym: "SharedIoPump · Waiter::register", what: "Host dispatches coalesced PhysicalReads and attaches the task Waker." },
-    { from: 2, to: 2, label: "reads complete", sym: "PhysicalRead -> ReadResult", what: "Storage backend completes pread or S3 range GET; IoScheduler slices buffers and releases flight bytes." },
-    { from: 2, to: 0, label: "wake", sym: "Waker::wake", claim: true, what: "Completed DemandEntry wakes the host stream with zero busy-polling." },
-    { from: 0, to: 1, label: "step(now_ns)", sym: "Worker::step", what: "Worker resumes at its saved LeasePhase with buffers ready in ReadBatch." },
-    { from: 1, to: 0, label: "Batch(array)", sym: "Progress::Batch", what: "Worker emits a Vortex ArrayRef converted at the edge to Arrow or DuckDB vectors." }
-  ];
-  Fig.mount("fig-pull-loop", function (ctx) {
-    var LANES = ["Host stream (engine polls)", "Sans-IO Worker", "IoScheduler + pump"];
-    var SHORT = ["Host stream", "Worker", "I/O pump"];
-    function show(m) {
-      if (!m) {
-        Fig.readout(ctx.readout, [
-          { label: "Core invariant", value: "step() never blocks", claim: true },
-          { note: "Blocked(Waiter) out and Waker::wake back replace async futures inside the execution core." }
-        ]);
-        return;
-      }
-      Fig.readout(ctx.readout, [
-        { label: "Message", value: m.label, claim: !!m.claim },
-        { label: "Symbol", value: m.sym },
-        { note: m.what }
-      ]);
-    }
-    ctx.root.addEventListener("fig:select", function (ev) { show(ev.detail ? ev.detail._d : null); });
-    return function draw() {
-      var el = Fig.svg(ctx.stage), W = el.w, H = el.h;
-      var narrow = W < 520, names = narrow ? SHORT : LANES;
-      var xs = [W * (narrow ? 0.13 : 0.14), W * 0.5, W * (narrow ? 0.87 : 0.86)];
-      var top = 30, bot = H - 10, step = (bot - top - 8) / MSGS.length;
-      xs.forEach(function (x, i) {
-        el("text", { x: x, y: 16, "text-anchor": "middle", "class": "strong", text: names[i] });
-        el("line", { x1: x, x2: x, y1: top - 6, y2: bot, "class": "rule dashed" });
-      });
-      var groups = MSGS.map(function (m, i) {
-        var y = top + 8 + step * (i + 0.6);
-        var g = el("g", { "aria-label": "Step " + (i + 1) + ": " + m.label, role: "img" });
-        el("rect", { x: 0, y: y - step * 0.6, width: W, height: step, fill: "transparent", "pointer-events": "all" }, g);
-        var cls = "line " + (m.claim ? "is-claim" : "is-keep"), sw = m.claim ? 2 : 1.25;
-        var x1 = xs[m.from], x2 = xs[m.to];
-        if (m.from === m.to) {
-          el("path", { d: "M" + x1 + "," + (y - 6) + "h-22v12h18", "class": cls, "stroke-width": sw }, g);
-          el("path", { d: "M" + (x1 - 4) + "," + (y + 2) + "l5,4l-5,4z", "class": m.claim ? "is-claim" : "is-keep" }, g);
-          el("text", { x: x1 - 28, y: y + 4, "text-anchor": "end", "class": "ink", text: m.label }, g);
-        } else {
-          var dir = x2 > x1 ? 1 : -1;
-          el("line", { x1: x1, x2: x2 - dir * 6, y1: y, y2: y, "class": cls, "stroke-width": sw }, g);
-          el("path", { d: "M" + (x2 - dir * 7) + "," + (y - 4) + "L" + x2 + "," + y + "L" + (x2 - dir * 7) + "," + (y + 4) + "z", "class": m.claim ? "is-claim" : "is-keep" }, g);
-          fit(el("text", { x: (x1 + x2) / 2, y: y - 5, "text-anchor": "middle", "class": m.claim ? "strong" : "ink", text: m.label }, g), Math.abs(x2 - x1) - 10);
-        }
-        el("text", { x: 4, y: y + 4, "class": "mono", text: String(i + 1) }, g);
-        g._d = m;
-        return g;
-      });
-      Fig.selectable(ctx.root, groups);
-      show(null);
-    };
-  });
+  var KiB = 1024, MiB = 1024 * KiB;
 
   // ---------------------------------------------------------------- live coalescing rule
-  // Port of Demand::form_coalesced_range (crates/scandal/src/io/scheduler.rs). `wanted` is the
-  // object's wanted list sorted by (offset, len); it includes the seed and any Announce-only ranges.
-  // One pass right from the seed: stop at the first range starting more than `gap` past the current
-  // end; skip, without stopping, a range that would make the read longer than `max`. Then one pass
-  // left: stop at the first range ending more than `gap` before the current start; skip oversized
-  // ones the same way. Neither pass revisits the other side. A seed of at least `max` is read alone.
-  // Alignment is taken as 1 byte. Absorbed members leave `wanted`.
-  // Returns {start, end, members: [ids]}.
-  function formCoalescedRange(wanted, seed, cfg) {
-    var start = seed.off, end = seed.off + seed.len, members = [seed.id];
-    if (cfg && seed.len < cfg.max) {
+  // Port of DemandIndex::plan_coalesced_range (crates/scandal/src/io/scheduler/demand.rs:212) at
+  // b73d573, alignment taken as 1 byte. `wanted` is the object's wanted list sorted by offset; it
+  // includes the seed and any announced ranges. Right pass from the seed, then left pass:
+  //  - stop at the first candidate whose gap from the current edge exceeds cfg.gap (distance);
+  //  - skip, without stopping, a candidate that would make the read longer than cfg.max;
+  //  - bridge a gap <= cfg.ucond (unconditional_gap) always; a wider gap only if the merged span is
+  //    at most twice the union of member bytes (within_member_waste_budget, demand.rs:366);
+  //  - a guard-rejected candidate is remembered (skipped_right / skipped_left) and joins the read if
+  //    a later candidate on that side is accepted.
+  // A seed of at least cfg.max is read alone. Absorbed members leave `wanted`.
+  function useful(list) {
+    var iv = list.map(function (m) { return [m.off, m.off + m.len]; }).sort(function (a, b) { return a[0] - b[0]; });
+    var u = 0, cs = iv[0][0], ce = iv[0][1];
+    for (var k = 1; k < iv.length; k++) { if (iv[k][0] <= ce) ce = Math.max(ce, iv[k][1]); else { u += ce - cs; cs = iv[k][0]; ce = iv[k][1]; } }
+    return u + ce - cs;
+  }
+  function formRead(wanted, seed, cfg) {
+    var start = seed.off, end = seed.off + seed.len, members = [seed];
+    if (seed.len < cfg.max) {
       var pos = 0;
-      while (pos < wanted.length && (wanted[pos].off < seed.off || (wanted[pos].off === seed.off && wanted[pos].len < 0))) pos++;
+      while (pos < wanted.length && wanted[pos].off < seed.off) pos++;
+      var skR = [], skL = [];
       for (var i = pos; i < wanted.length; i++) {
-        var c = wanted[i];
-        if (c.id === seed.id) continue;
-        if (c.off > end + cfg.gap) break;
+        var c = wanted[i]; if (c === seed) continue;
+        var gap = Math.max(0, c.off - end);
+        if (gap > cfg.gap) break;
         var ce = Math.max(end, c.off + c.len);
-        if (ce - start <= cfg.max) { end = ce; members.push(c.id); }
+        skR.forEach(function (s) { ce = Math.max(ce, s.off + s.len); });
+        if (ce - start <= cfg.max) {
+          if (gap <= cfg.ucond || ce - start <= 2 * useful(members.concat(skR, [c]))) { members = members.concat(skR, [c]); skR = []; end = ce; }
+          else skR.push(c);
+        }
       }
       for (var j = pos - 1; j >= 0; j--) {
-        var l = wanted[j], right = l.off + l.len;
-        if (right + cfg.gap < start) break;
-        var ns = Math.min(start, l.off), ne = Math.max(end, right);
-        if (ne - ns <= cfg.max) { start = ns; end = ne; members.push(l.id); }
+        var l = wanted[j], g = Math.max(0, start - (l.off + l.len));
+        if (members.indexOf(l) >= 0) continue;
+        if (g > cfg.gap) break;
+        var rs = Math.min(start, l.off), re = Math.max(end, l.off + l.len);
+        skL.forEach(function (s) { rs = Math.min(rs, s.off); re = Math.max(re, s.off + s.len); });
+        if (re - rs <= cfg.max) {
+          if (g <= cfg.ucond || re - rs <= 2 * useful(members.concat(skL, [l]))) { members = members.concat(skL, [l]); skL = []; start = rs; end = re; }
+          else skL.push(l);
+        }
       }
     }
-    for (var k = wanted.length - 1; k >= 0; k--) if (members.indexOf(wanted[k].id) >= 0) wanted.splice(k, 1);
+    members.forEach(function (m) { var k = wanted.indexOf(m); if (k >= 0) wanted.splice(k, 1); });
     return { start: start, end: end, members: members };
   }
-  // The scheduler's view of one object across lease I/O rounds. rounds: [[ids demanded]];
-  // announced: ids registered Announce-only before the scan. Demand seeds are taken FIFO; a range
-  // already read (and retained by the announce scope) is a hit with no I/O.
-  function schedule(ranges, rounds, announced, cfg) {
-    var byId = {}; ranges.forEach(function (r) { byId[r.id] = r; });
-    var wanted = [], done = {}, reads = [], hits = 0, held_hits = [];
-    function want(id) { if (!wanted.some(function (w) { return w.id === id; })) { wanted.push(byId[id]); wanted.sort(function (a, b) { return a.off - b.off || a.len - b.len; }); } }
-    announced.forEach(want);
-    var held = {}; announced.forEach(function (id) { held[id] = true; });
-    rounds.forEach(function (ids, ri) {
-      var seeds = [], now = {};
-      // A range read earlier is a hit only while a scope retains it (the announce scope holds its
-      // ranges until the scan ends); otherwise its entry left the scheduler and the bytes are read again.
-      ids.forEach(function (id) { if (done[id] && held[id]) { hits++; held_hits.push({ id: id, round: ri }); } else { want(id); seeds.push(id); } });
-      seeds.forEach(function (id) {
-        if (now[id]) return;                        // absorbed by an earlier seed this round: stale
-        var rd = formCoalescedRange(wanted, byId[id], cfg);
-        rd.members.forEach(function (m) { done[m] = true; now[m] = true; });
+  // The scheduler's view of one object across a lease's I/O rounds. rounds: [[column names]];
+  // with `announce`, every range is registered up front and absorbed ranges are held until the
+  // scan ends, so a later round's fetch of a held range is a hit with no I/O. Gap slabs are not
+  // modelled: no range in these layouts is re-read from inside a gap.
+  function schedule(ranges, rounds, announce, cfg) {
+    var wanted = [], held = [], reads = [], hits = [];
+    function want(r) { if (wanted.indexOf(r) < 0) { wanted.push(r); wanted.sort(function (a, b) { return a.off - b.off; }); } }
+    if (announce) ranges.forEach(want);
+    rounds.forEach(function (cols, ri) {
+      var seeds = ranges.filter(function (r) { return cols.indexOf(r.col) >= 0; });
+      seeds.forEach(function (r) { if (held.indexOf(r) >= 0) hits.push({ r: r, round: ri }); else want(r); });
+      seeds.forEach(function (r) {
+        if (held.indexOf(r) >= 0 || wanted.indexOf(r) < 0) return;
+        var rd = formRead(wanted, r, cfg);
         rd.round = ri;
+        if (announce) rd.members.forEach(function (m) { held.push(m); });
         reads.push(rd);
       });
     });
-    return { reads: reads, hits: hits, heldHits: held_hits };
+    return { reads: reads, hits: hits };
   }
-  // Discriminating check (logged once): the live rule must not absorb [20.5, 21) here, a fixpoint
-  // coalescer would.
   (function selfTest() {
-    var w = [{ id: "L", off: 5, len: 15 }, { id: "S", off: 10, len: 1 }, { id: "R", off: 20.5, len: 0.5 }];
-    var rd = formCoalescedRange(w, w[1], { gap: 1, max: 100 });
-    if (rd.members.sort().join() !== "L,S" || rd.start !== 5 || rd.end !== 20) console.warn("[fig-coalesce] coalesce port self-test failed", rd);
+    // The guard: a 50 B gap over a 10 B unconditional gap is bridged only if span <= 2 x useful.
+    var mk = function () { return [{ off: 0, len: 100 }, { off: 150, len: 50 }, { off: 400, len: 10 }]; };
+    var g = { gap: 1000, max: 1e6, ucond: 10 };
+    var w = mk(), a = formRead(w, w[0], g);
+    var w2 = mk(), b = formRead(w2, w2[0], { gap: 1000, max: 1e6, ucond: 1000 });
+    if (a.end !== 200 || a.members.length !== 2 || b.end !== 410 || b.members.length !== 3)
+      console.warn("[fig-coalesce] coalesce port self-test failed", a, b);
   })();
 
   // ======================================================================= F6.1
-  // One lineitem region on one object: fifteen column chunks in file order (the benchmark schema: lineitem without l_comment) (sizes illustrative).
-  var COLS = [
-    ["l_orderkey", 1.6], ["l_partkey", 2.0], ["l_suppkey", 1.5], ["l_linenumber", 0.2],
-    ["l_quantity", 0.6], ["l_extendedprice", 2.6], ["l_discount", 0.3], ["l_tax", 0.3],
-    ["l_returnflag", 0.05], ["l_linestatus", 0.05], ["l_shipdate", 0.8], ["l_commitdate", 0.8],
-    ["l_receiptdate", 0.8], ["l_shipinstruct", 0.4], ["l_shipmode", 0.3]
+  // Byte offsets of the four Q6 column chunks in row groups 12-14 of the benchmark's Parquet
+  // lineitem file (target/bench-data/tpch_sf1_v3/parquet/lineitem.parquet, read with DuckDB's
+  // parquet_metadata). Row groups 12-22 survive Q6's date filter; three are drawn.
+  var Q6PQ = [
+    [12, "l_quantity", 19353297, 86320], [12, "l_extendedprice", 19439617, 374996], [12, "l_discount", 19814613, 41104], [12, "l_shipdate", 19876550, 93013],
+    [13, "l_quantity", 20907382, 85938], [13, "l_extendedprice", 20993320, 375576], [13, "l_discount", 21368896, 41136], [13, "l_shipdate", 21431087, 93411],
+    [14, "l_quantity", 22466675, 85600], [14, "l_extendedprice", 22552275, 375095], [14, "l_discount", 22927370, 41085], [14, "l_shipdate", 22989489, 93276]
   ];
   var SHORT = { l_quantity: "qty", l_extendedprice: "price", l_discount: "disc", l_shipdate: "ship" };
-  var ROUNDS = [["l_shipdate"], ["l_discount"], ["l_quantity"], ["l_extendedprice", "l_discount"]];
-  var ROUND_LABEL = ["filter: l_shipdate", "filter: l_discount", "filter: l_quantity", "project"];
-  var PRESETS = {
-    object_store: { gap: 1 * MiB, max: 16 * MiB, name: "object store", live: true },
-    nvme: { gap: 128 * 1024, max: 2 * MiB, name: "NVMe", live: true },
-    point_probe: { gap: 32 * 1024, max: 2 * MiB, name: "point probe", live: false },
-    in_memory: { gap: 0, max: 64 * 1024, name: "in memory", live: false }
+  var LAYOUTS = {
+    q6: { cols: ["l_shipdate", "l_discount", "l_quantity", "l_extendedprice"],
+      rounds: [["l_shipdate"], ["l_discount"], ["l_quantity"], ["l_extendedprice", "l_discount"]],
+      labels: ["filter: l_shipdate", "filter: l_discount", "filter: l_quantity", "project"] },
+    two: { cols: ["l_shipdate", "l_quantity"],
+      rounds: [["l_shipdate"], ["l_quantity"]],
+      labels: ["filter: l_shipdate", "project: l_quantity"] }
   };
+  var PRESETS = {
+    df: { gap: 256 * KiB, max: 16 * MiB, ucond: 64 * KiB, name: "DataFusion default" },
+    os: { gap: 1 * MiB, max: 16 * MiB, ucond: 128 * KiB, name: "object store preset" },
+    old: { gap: 1 * MiB, max: 16 * MiB, ucond: 1 * MiB, name: "1 MiB, no guard" },
+    nvme: { gap: 128 * KiB, max: 2 * MiB, ucond: 128 * KiB, name: "NVMe" }
+  };
+  var BW = 100 * MiB;   // simulated S3 bandwidth, bytes per second
 
   Fig.mount("fig-coalesce", function (ctx) {
-    var ranges = [], off = 0;
-    COLS.forEach(function (c) { var len = Math.round(c[1] * MiB); ranges.push({ id: c[0], off: off, len: len }); off += len; });
-    var total = off;
-    var wantedIds = Object.keys(SHORT);
     var segs = ctx.root.querySelectorAll(".seg");
     var preset = Fig.seg(segs[0], function () { draw(); });
-    var ann = Fig.seg(segs[1], function () { draw(); });
+    var layout = Fig.seg(segs[1], function () { draw(); });
+    var ann = Fig.seg(segs[2], function () { draw(); });
+    var slider = ctx.root.querySelector('input[type="range"]'), ttfbOut = ctx.root.querySelector('[data-role="ttfb"]');
+    if (slider) slider.addEventListener("input", function () { if (ttfbOut) ttfbOut.textContent = slider.value; readout(null); });
     var state = null;
     Fig.legend(ctx.root, [
-      { label: "physical read", cls: "is-claim" },
+      { label: "physical read (one GET)", cls: "is-claim" },
       { label: "served from held bytes, no request", cls: "is-pair" },
       { label: "wanted column chunk", cls: "is-keep" },
-      { label: "gap bytes read and discarded", pattern: "hatch" },
-      { label: "not wanted", cls: "is-track" }
+      { label: "gap bytes read and discarded", pattern: "hatch" }
     ]);
     ctx.root.addEventListener("fig:select", function (ev) { readout(ev.detail ? ev.detail._read : null); });
 
     function draw() {
-      if (!preset.value || !ann.value) return;
-      var cfg = PRESETS[preset.value() || "object_store"], announce = ann.value() !== "off";
-      var res = schedule(ranges, ROUNDS, announce ? wantedIds : [], cfg);
-      state = { cfg: cfg, res: res, announce: announce };
+      if (!preset.value || !layout.value || !ann.value) return;
+      var cfg = PRESETS[preset.value() || "df"], L = LAYOUTS[layout.value() || "q6"], announce = ann.value() !== "off";
+      var ranges = Q6PQ.filter(function (q) { return L.cols.indexOf(q[1]) >= 0; }).map(function (q) { return { rg: q[0], col: q[1], off: q[2], len: q[3] }; });
+      var lo = Q6PQ[0][2] - 40 * KiB, hi = Q6PQ[Q6PQ.length - 1][2] + Q6PQ[Q6PQ.length - 1][3] + 40 * KiB;
+      var res = schedule(ranges, L.rounds, announce, cfg);
+      state = { cfg: cfg, res: res, ranges: ranges, L: L };
       var el = Fig.svg(ctx.stage), W = el.w, H = el.h;
-      var narrow = W < 560;
-      var padL = narrow ? 4 : 132, padR = 8;
-      var x = Fig.scale.linear([0, total], [padL, W - padR]);
-      var rowH = 24, top = 6, stripY = top + 4 * rowH + 10, stripH = 32;
+      var narrow = W < 560, nR = L.rounds.length;
+      var padL = narrow ? 28 : 132, padR = 8;
+      var x = Fig.scale.linear([lo, hi], [padL, W - padR]);
+      var rowH = 22, top = 4, stripY = top + 4 * rowH + 10, stripH = 30;
       var hatch = Fig.pattern(el, "hatch");
-      // round rows
-      for (var r = 0; r < 4; r++) {
+      for (var r = 0; r < nR; r++) {
         var y = top + r * rowH;
         el("line", { x1: padL, x2: W - padR, y1: y + rowH - 4, y2: y + rowH - 4, "class": "rule dashed" });
-        el("text", { x: narrow ? padL : 0, y: y + 14, text: (narrow ? "" : "round " + (r + 1) + " · ") + (narrow ? "round " + (r + 1) : ROUND_LABEL[r]) });
+        el("text", { x: 0, y: y + 13, text: narrow ? "R" + (r + 1) : "round " + (r + 1) + " · " + L.labels[r] });
       }
-      // strip
-      ranges.forEach(function (rg) {
-        var w = SHORT[rg.id] !== undefined;
-        el("rect", { x: x(rg.off), y: stripY, width: Math.max(0.5, x(rg.off + rg.len) - x(rg.off) - 1), height: stripH, "class": w ? "is-keep" : null, "data-cell": w ? null : "" });
-      });
-      // gap hatch + brackets
+      el("rect", { x: x(lo), y: stripY, width: x(hi) - x(lo), height: stripH, "data-cell": "" });
+      ranges.forEach(function (rg) { el("rect", { x: x(rg.off), y: stripY, width: Math.max(1, x(rg.off + rg.len) - x(rg.off) - 0.5), height: stripH, "class": "is-keep" }); });
       var brackets = [];
       res.reads.forEach(function (rd, i) {
         var g = el("g", { "aria-label": "read " + (i + 1) + ": " + Fig.fmt.bytes(rd.end - rd.start) });
         var x0 = x(rd.start), x1 = Math.max(x0 + 2, x(rd.end));
-        ranges.forEach(function (rg) {
-          if (SHORT[rg.id] !== undefined) return;
-          var s = Math.max(rd.start, rg.off), e = Math.min(rd.end, rg.off + rg.len);
-          if (e > s) el("rect", { x: x(s), y: stripY, width: Math.max(1, x(e) - x(s)), height: stripH, fill: hatch }, g);
-        });
-        var by = top + rd.round * rowH + 4;
-        el("rect", { x: x0, y: by, width: x1 - x0, height: rowH - 10, rx: 2, "class": "is-claim" }, g);
-        el("line", { x1: x0, x2: x0, y1: by + rowH - 10, y2: stripY, "class": "line is-claim" }, g);
-        el("line", { x1: x1, x2: x1, y1: by + rowH - 10, y2: stripY, "class": "line is-claim" }, g);
+        // hatch the unwanted bytes inside the read
+        var iv = rd.members.map(function (m) { return [m.off, m.off + m.len]; }).sort(function (a, b) { return a[0] - b[0]; });
+        var cur = rd.start;
+        iv.forEach(function (p) { if (p[0] > cur) el("rect", { x: x(cur), y: stripY, width: Math.max(1, x(p[0]) - x(cur)), height: stripH, fill: hatch }, g); cur = Math.max(cur, p[1]); });
+        var by = top + rd.round * rowH + 3;
+        el("rect", { x: x0, y: by, width: x1 - x0, height: rowH - 9, rx: 2, "class": "is-claim" }, g);
+        el("line", { x1: x0, x2: x0, y1: by + rowH - 9, y2: stripY, "class": "line is-claim" }, g);
+        el("line", { x1: x1, x2: x1, y1: by + rowH - 9, y2: stripY, "class": "line is-claim" }, g);
         g._read = rd;
         brackets.push(g);
       });
-      // held hits: a later round's range served from bytes the announce scope retained
-      res.heldHits.forEach(function (h) {
-        var rg = ranges.filter(function (q) { return q.id === h.id; })[0];
-        el("rect", { x: x(rg.off), y: top + h.round * rowH + 4, width: Math.max(2, x(rg.off + rg.len) - x(rg.off)), height: rowH - 10, rx: 2, "class": "is-pair" });
+      res.hits.forEach(function (h) {
+        el("rect", { x: x(h.r.off), y: top + h.round * rowH + 3, width: Math.max(2, x(h.r.off + h.r.len) - x(h.r.off)), height: rowH - 9, rx: 2, "class": "is-pair" });
       });
-      // labels of wanted chunks, staggered so neighbours do not collide
-      var li = 0;
-      ranges.forEach(function (rg) {
-        if (SHORT[rg.id] === undefined) return;
-        el("text", { x: (x(rg.off) + x(rg.off + rg.len)) / 2, y: stripY + stripH + 14 + (li++ % 2) * 13, "text-anchor": "middle", "class": "mono ink", text: SHORT[rg.id] });
+      if (!narrow) el("text", { x: 0, y: stripY + stripH / 2 + 4, text: "file bytes" });
+      [12, 13, 14].forEach(function (rg) {
+        var q = Q6PQ.filter(function (z) { return z[0] === rg; }), s = q[0][2], e = q[3][2] + q[3][3];
+        el("text", { x: (x(s) + x(e)) / 2, y: stripY + stripH + 14, "text-anchor": "middle", "class": "mono ink", text: narrow ? "rg " + rg : "row group " + rg });
       });
-      el("text", { x: narrow ? padL : 0, y: stripY + stripH / 2 + 4, text: narrow ? "" : "file bytes" });
-      var ax = el("g", { "class": "axis" }), ay = H - 18;
+      var ay = H - 16, ax = el("g", { "class": "axis" });
       el("line", { x1: padL, x2: W - padR, y1: ay, y2: ay }, ax);
-      [0, 5, 10, 15].forEach(function (m) { if (m * MiB <= total) el("text", { x: x(m * MiB), y: ay + 14, "text-anchor": m ? "middle" : "start", "class": "mono", text: m + " MiB" }, ax); });
+      el("text", { x: padL, y: ay + 13, "class": "mono", text: Fig.fmt.bytes(lo).replace(/\s/, " ") + " into the file" }, ax);
+      el("text", { x: W - padR, y: ay + 13, "text-anchor": "end", "class": "mono", text: Fig.fmt.bytes(hi - lo) + " shown" }, ax);
       Fig.selectable(ctx.root, brackets);
       readout(null);
     }
+    function ttfb() { return slider ? Number(slider.value) : 50; }
     function readout(rd) {
       if (!state) return;
-      var res = state.res, bytes = 0, gap = 0;
-      res.reads.forEach(function (r) {
-        bytes += r.end - r.start;
-        var cov = r.members.reduce(function (s, id) { var c = ranges.filter(function (q) { return q.id === id; })[0]; return s + c.len; }, 0);
-        gap += (r.end - r.start) - cov;
-      });
+      var res = state.res, cfg = state.cfg;
       if (rd) {
+        var u = useful(rd.members);
         Fig.readout(ctx.readout, [
           { label: "Read", value: Fig.fmt.bytes(rd.end - rd.start), claim: true },
+          { label: "Wanted bytes", value: Fig.fmt.bytes(u) },
           { label: "Round", value: rd.round + 1 },
-          { note: "members: " + rd.members.join(", ") }
+          { note: rd.members.length + " chunks: " + rd.members.map(function (m) { return SHORT[m.col] + " " + m.rg; }).join(", ") }
         ]);
         return;
       }
-      var roundsWithIo = {}; res.reads.forEach(function (r) { roundsWithIo[r.round] = Math.max(roundsWithIo[r.round] || 0, r.end - r.start); });
-      var ms = 0; Object.keys(roundsWithIo).forEach(function (k) { ms += 50 + roundsWithIo[k] / MiB * 10; });
+      var bytes = 0, gap = 0, perRound = {};
+      res.reads.forEach(function (r) { var b = r.end - r.start; bytes += b; gap += b - useful(r.members); perRound[r.round] = (perRound[r.round] || 0) + b; });
+      // Reads of one round run concurrently: a round costs one first byte plus its bytes at 100 MiB/s.
+      var ms = 0; Object.keys(perRound).forEach(function (k) { ms += ttfb() + perRound[k] / BW * 1000; });
+      var breakEven = ttfb() / 1000 * BW;
       Fig.readout(ctx.readout, [
         { label: "Requests", value: res.reads.length, claim: true },
-        { label: "Served from held bytes", value: res.hits },
+        { label: "Served from held bytes", value: res.hits.length },
         { label: "Bytes read", value: Fig.fmt.bytes(bytes) },
         { label: "Gap bytes", value: Fig.fmt.bytes(gap) },
-        { label: "On simulated S3", value: state.cfg === PRESETS.object_store ? "≈ " + Fig.fmt.ms(ms) : "n/a" },
-        { note: state.cfg.live ? "" : "This preset is not used by any live scan." }
+        { label: "Rounds × first byte + transfer", value: "≈ " + Fig.fmt.ms(ms) },
+        { note: "At " + ttfb() + " ms a gap below " + Fig.fmt.bytes(breakEven) + " is cheaper to read than a new request; " + cfg.name + " bridges up to " + Fig.fmt.bytes(cfg.gap) + (cfg.ucond < cfg.gap ? ", and gaps over " + Fig.fmt.bytes(cfg.ucond) + " only if the read stays within 2× its wanted bytes." : ", unconditionally.") }
       ]);
     }
     return draw;
   });
 
   // ======================================================================= F6.2
-  // The live byte gate in take_reads: a non-Pioneer seed is admitted when nothing is in flight or when
-  // in_flight_bytes + seed_len <= limit; the in-flight counter then grows by the coalesced length.
-  Fig.mount("fig-budget", function (ctx) {
-    var LIMIT = 64, SEED = 2, READ = 14;   // MiB, illustrative seed and coalesced sizes
-    var reads = [], inflight = 0, i = 0;
-    while (i < 8) {
-      var ok = inflight === 0 || inflight + SEED <= LIMIT;
-      reads.push({ i: i, before: inflight, ok: ok });
-      if (!ok) break;
-      inflight += READ; i++;
-    }
-    ctx.root.addEventListener("fig:select", function (ev) { readout(ev.detail ? ev.detail._r : null); });
-    Fig.legend(ctx.root, [
-      { label: "seed: the bytes the gate checks", cls: "is-claim" },
-      { label: "added by coalescing, not checked", cls: "is-pair" },
-      { label: "seed sent back to the queue", cls: "is-track" }
-    ]);
-    function draw() {
-      var el = Fig.svg(ctx.stage), W = el.w, H = el.h;
-      var padL = 8, padR = 12, x = Fig.scale.linear([0, 84], [padL, W - padR]);
-      var laneY = 58, laneH = 40, narrow = W < 480;
-      el("text", { x: padL, y: 18, "class": "ink", text: "bytes in flight on one scheduler" });
-      var groups = [];
-      reads.forEach(function (r) {
-        var g = el("g", { "aria-label": "read " + (r.i + 1) + (r.ok ? " admitted" : " requeued") });
-        var x0 = x(r.before);
-        if (r.ok) {
-          el("rect", { x: x0 + 1, y: laneY, width: x(r.before + SEED) - x0 - 1, height: laneH, rx: 2, "class": "is-claim" }, g);
-          el("rect", { x: x(r.before + SEED), y: laneY, width: x(r.before + READ) - x(r.before + SEED) - 1, height: laneH, rx: 2, "class": "is-pair" }, g);
-          el("text", { x: (x0 + x(r.before + READ)) / 2, y: laneY + laneH + 16, "text-anchor": "middle", "class": "mono", text: (narrow ? "" : "read ") + (r.i + 1) }, g);
-        } else {
-          el("rect", { x: x0 + 1, y: laneY, width: x(r.before + SEED) - x0 - 1, height: laneH, rx: 2, "class": "is-track dashed stroke-ink" }, g);
-          el("text", { x: narrow ? W - padR : x0 + 4, y: laneY + laneH + (narrow ? 32 : 16), "text-anchor": narrow ? "end" : "start", "class": "mono", text: narrow ? "seed 6 requeued" : "requeued" }, g);
-        }
-        g._r = r;
-        groups.push(g);
-      });
-      var lx = x(LIMIT);
-      el("line", { x1: lx, x2: lx, y1: laneY - 14, y2: laneY + laneH + 4, "class": "line is-claim", "stroke-width": 2 });
-      el("text", { x: lx, y: laneY - 18, "text-anchor": "middle", "class": "mono ink", text: "limit " + LIMIT + " MiB" });
-      var ax = el("g", { "class": "axis" }), ay = H - 22;
-      el("line", { x1: padL, x2: W - padR, y1: ay, y2: ay }, ax);
-      [0, 16, 32, 48, 64, 80].forEach(function (m) { el("text", { x: x(m), y: ay + 15, "text-anchor": m ? "middle" : "start", "class": "mono", text: m + (m === 80 ? " MiB" : "") }, ax); });
-      Fig.selectable(ctx.root, groups);
-      readout(null);
-    }
-    function readout(r) {
-      if (!r) {
-        Fig.readout(ctx.readout, [
-          { label: "Limit", value: LIMIT + " MiB" },
-          { label: "Peak in flight", value: inflight + " MiB", claim: true },
-          { label: "Overshoot bound", value: "one read" }
-        ]);
-        return;
-      }
-      Fig.readout(ctx.readout, r.ok ? [
-        { label: "Read " + (r.i + 1), value: "admitted", claim: true },
-        { label: "Checked", value: r.before + " + " + SEED + " MiB" },
-        { label: "Added", value: READ + " MiB" }
-      ] : [
-        { label: "Seed", value: "requeued", claim: true },
-        { label: "Checked", value: r.before + " + " + SEED + " MiB > " + LIMIT }
-      ]);
-    }
-    return draw;
-  });
-
-  // ======================================================================= F6.3
   Fig.mount("fig-pump", function (ctx) {
     var C = ctx.data.canon;
     var bars = [
@@ -374,8 +252,8 @@
       el("rect", { x: pw + 16, y: 0, width: pw, height: ph, fill: "transparent" }, gB);
       panel(el, gA, 0, 0, pw, ph, false);
       panel(el, gB, pw + 16, 0, pw, ph, true);
-      gA._panel = "Shared runtime: the pump loop is one more task on the Tokio pool that runs joins and aggregates; a completion waits for a free worker thread.";
-      gB._panel = "Dedicated thread: the pump runs its own current-thread runtime on its own OS thread, so completions are handled while the pool is saturated.";
+      gA._panel = "Shared runtime (default): the pump loop is one more task on the Tokio pool that runs joins and aggregates; a completion waits for a free worker thread. For local reads, the polling thread performs them inline.";
+      gB._panel = "Dedicated (opt-in): the pump runs current-thread runtimes on its own OS threads, four for local reads and one otherwise, so completions are handled while the pool is saturated.";
       sel.push(gA, gB);
       // measured ratios
       var rx0 = narrow ? 0 : lw + 24, ry0 = narrow ? ph + 14 : 0, rw = W - rx0 - 12, rh = narrow ? H - ph - 14 : H;
