@@ -68,7 +68,11 @@ impl DuckDbFileSystem {
         Some(handle)
     }
 
-    fn insert_local_shared(&self, location: &str, shared: SharedLocalFsFile) -> Arc<SharedLocalFsFile> {
+    fn insert_local_shared(
+        &self,
+        location: &str,
+        shared: SharedLocalFsFile,
+    ) -> Arc<SharedLocalFsFile> {
         let (handle, duplicate, evicted) = {
             let mut local = self.local_shared.lock();
             if let Some(at) = local.iter().rposition(|(path, _)| &**path == location) {

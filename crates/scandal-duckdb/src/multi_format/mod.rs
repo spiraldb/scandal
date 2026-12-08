@@ -1,8 +1,8 @@
-//! Direct Vortex-to-DuckDB table function integration (`scandal_parquet`, `scandal_vortex`,
-//! `scandal_duckdb`) powered by `scandal` and `vortex-duckdb`.
+//! Multi-format ScanDAL table functions (`scandal_parquet`, `scandal_vortex`, `scandal_duckdb`),
+//! registered on a connection by [`register_scandal_functions`].
 //!
 //! Exports Vortex `StructArray` batches directly into DuckDB `DataChunkRef` via
-//! `vortex_duckdb`'s `ArrayExporter` (preserving dictionary, constant, run-end, sequence,
+//! the crate's [`ArrayExporter`](crate::exporter::ArrayExporter) (preserving dictionary, constant, run-end, sequence,
 //! and zero-copy string-view encodings) with zero Arrow intermediates and zero per-chunk
 //! global locks.
 
@@ -14,6 +14,8 @@ mod http_driver;
 use std::sync::Arc;
 use std::task::{Wake, Waker};
 
+use crate::duckdb::duckdb_vector_size;
+use crate::exporter::{ArrayExporter, ConversionCache};
 use parking_lot::{Condvar, Mutex};
 use rustc_hash::FxHashSet;
 use scandal::compile::{Blueprint, EvidenceEvaluator};
@@ -31,26 +33,21 @@ use vortex_array::arrays::chunked::ChunkedArrayExt as _;
 use vortex_array::arrays::{Chunked, StructArray};
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::{ArrayRef, ExecutionCtx};
-use vortex_duckdb::_benchmarking::{ArrayExporter, ConversionCache};
-use vortex_duckdb::duckdb::duckdb_vector_size;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_expr::{get_item, pack, root};
 
-pub use vortex_duckdb::duckdb::{
-    Connection, ConnectionRef, DataChunk, DataChunkRef, Database, DatabaseRef, ExtractedValue,
-    LogicalType, QueryResult,
-};
+use crate::duckdb::{ConnectionRef, DataChunkRef, LogicalType};
 
-use crate::c_api::{BindInfo, InitInfo, TableFunction, register_table_function};
-pub use crate::cache::{
+use self::c_api::{BindInfo, InitInfo, TableFunction, register_table_function};
+pub use self::cache::{
     DuckDbMemoryAccountant, clear_runtime_caches, runtime_block_cache_stats, shared_accountant,
     shared_runtime,
 };
-use crate::cache::{
+use self::cache::{
     LoadedSourcePlan, MAX_DUCKDB_SCAN_THREADS, SourceBacking, SourceFormat, shared_session,
 };
-use crate::filter::ParsedFilterClause;
-use crate::http_driver::HttpRangeDriver;
+use self::filter::ParsedFilterClause;
+use self::http_driver::HttpRangeDriver;
 
 const CONVERSION_CACHE_RESET_INTERVAL: usize = 256;
 const HTTP_MAX_IN_FLIGHT_PER_OBJECT: usize = 64;
@@ -432,8 +429,8 @@ fn finish_bind(
         info.add_result_column(name.as_ref(), &logical)?;
     }
 
-    let filter_clauses = match info.named_parameter_string("filter")? {
-        Some(ref s) if !s.trim().is_empty() => ParsedFilterClause::parse_all(s, root_dtype)?,
+    let filter_clauses = match info.named_parameter_string("filter")?.as_deref() {
+        Some(s) if !s.trim().is_empty() => ParsedFilterClause::parse_all(s, root_dtype)?,
         _ => Vec::new(),
     };
     let row_limit = info.named_parameter_u64("row_limit")?;
@@ -602,7 +599,12 @@ fn stage_http_plan_reads(
     let unfiltered = blueprint.conjuncts.is_empty();
     match format {
         SourceFormat::Vortex => {
-            let _ = VortexPlanBuilder::announce_plan_reads(plan, cols, scheduler, session, scope);
+            // Announcing is advisory: a failure only forgoes read-ahead.
+            if let Err(err) =
+                VortexPlanBuilder::announce_plan_reads(plan, cols, scheduler, session, scope)
+            {
+                tracing::debug!(%err, "announce_plan_reads failed");
+            }
             if unfiltered {
                 Ok(
                     VortexPlanBuilder::prefetch_plan_reads(plan, cols, scheduler, session, scope)

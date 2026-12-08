@@ -1231,11 +1231,8 @@ pub(crate) fn pushdown_unnest_filter(
     };
     let list_path = FieldPath::from_name(list_col.as_str());
     let elem_dtype = UnnestSpec::elem_dtype(&bind_data.dtype, &list_path)?;
-    let virtual_dtype = UnnestSpec::virtual_row_dtype(
-        &bind_data.dtype,
-        &list_path,
-        UnnestNullHandling::Drop,
-    )?;
+    let virtual_dtype =
+        UnnestSpec::virtual_row_dtype(&bind_data.dtype, &list_path, UnnestNullHandling::Drop)?;
     let Ok(bound_virt) = vx_expr.bind(&virtual_dtype) else {
         debug!(%vx_expr, "leaving unnest filter to DuckDB");
         return Ok(false);
@@ -1248,11 +1245,9 @@ pub(crate) fn pushdown_unnest_filter(
             Some(Field::Name(name)) => {
                 // Reject columns that already carry a prior `projection_expression_pushdown`
                 // transform so we never bind the filter against raw unprojected storage data.
-                if bind_data
-                    .columns
-                    .iter()
-                    .any(|col_meta| col_meta.name == name.as_ref() && col_meta.projection_expr.is_some())
-                {
+                if bind_data.columns.iter().any(|col_meta| {
+                    col_meta.name == name.as_ref() && col_meta.projection_expr.is_some()
+                }) {
                     return Ok(false);
                 }
                 if name.as_ref() == list_col.as_str() {

@@ -8,7 +8,7 @@ use std::any::Any;
 use std::ffi::{CString, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use vortex_duckdb::duckdb::{
+use crate::duckdb::{
     ConnectionRef, DataChunk, DataChunkRef, ExtractedValue, LogicalType, LogicalTypeRef, Value,
 };
 use vortex_error::{VortexResult, vortex_bail, vortex_err};

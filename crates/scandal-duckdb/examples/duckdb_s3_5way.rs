@@ -6,6 +6,13 @@
 //! 4. `scandal-pq`: DuckDB + Scandal `scandal_parquet('http://.../lineitem.parquet', ...)`
 //! 5. `scandal-vx`: DuckDB + Scandal `scandal_vortex('http://.../lineitem.vortex', ...)`
 
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cognitive_complexity,
+    clippy::many_single_char_names,
+    reason = "benchmark harness with an in-process HTTP range server"
+)]
+
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -124,7 +131,7 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<ServerState>) {
         }
         let Some(data) = state.files.get(path) else {
             let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-            let _ = stream.write_all(resp.as_bytes()).await;
+            drop(stream.write_all(resp.as_bytes()).await);
             return;
         };
         let total = data.len() as u64;
@@ -154,7 +161,7 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<ServerState>) {
                         let e_incl: u64 = if e_str.is_empty() {
                             total.saturating_sub(1)
                         } else {
-                            e_str.parse().unwrap_or(total.saturating_sub(1))
+                            e_str.parse().unwrap_or_else(|_| total.saturating_sub(1))
                         };
                         (s.min(total), (e_incl + 1).min(total), true)
                     }
@@ -325,7 +332,7 @@ fn main() -> VortexResult<()> {
                 let Ok((stream, _)) = listener.accept().await else {
                     break;
                 };
-                let _ = stream.set_nodelay(true);
+                drop(stream.set_nodelay(true));
                 let s = Arc::clone(&st);
                 tokio::spawn(async move { handle_conn(stream, s).await });
             }
@@ -450,12 +457,12 @@ fn main() -> VortexResult<()> {
                 let c = db.connect()?;
                 c.query("PRAGMA threads=16;")?;
                 c.query("SET enable_http_metadata_cache=true;")?;
-                let _ = c.query(&format!(
+                drop(c.query(&format!(
                     "SELECT * FROM read_parquet('{url_pq_li}') LIMIT 0;"
-                ))?;
-                let _ = c.query(&format!(
+                ))?);
+                drop(c.query(&format!(
                     "SELECT * FROM read_parquet('{url_pq_part}') LIMIT 0;"
-                ))?;
+                ))?);
                 Ok((db, c))
             },
             |(_, c)| query_i64(c, &q.dk_pq),

@@ -948,7 +948,7 @@ mod tests {
         let lazy_node = Arc::new(
             VortexLazyTableFile::new(
                 registered.id(),
-                dtype.clone(),
+                dtype,
                 SESSION.clone(),
                 Arc::clone(&query_plan),
             )

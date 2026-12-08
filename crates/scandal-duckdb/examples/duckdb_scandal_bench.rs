@@ -5,6 +5,8 @@
 //! 4. `scandal-pq`: DuckDB scanning `.parquet` via `scandal_parquet('.../lineitem.parquet')`
 //! 5. `scandal-vx`: DuckDB scanning `.vortex` via `scandal_vortex('.../lineitem.vortex')`
 
+#![allow(clippy::use_debug, reason = "benchmark harness prints debug output")]
+
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
@@ -119,7 +121,7 @@ fn main() -> VortexResult<()> {
 
     let mut hdr = [0u8; 64];
     if let Ok(mut f) = File::open(&duckdb_file) {
-        let _ = f.read(&mut hdr);
+        drop(f.read(&mut hdr));
         let file_len = std::fs::metadata(&duckdb_file)
             .map_err(|e| vortex_err!("stat duckdb file: {e}"))?
             .len();

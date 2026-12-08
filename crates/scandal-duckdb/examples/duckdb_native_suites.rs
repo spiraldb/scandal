@@ -109,9 +109,9 @@ fn run_tpch(bench_root: &Path, iters: usize) -> VortexResult<()> {
     }
 
     // 3. DuckDB + Scandal (Vortex)
-    vortex_duckdb::set_scan_mode(vortex_duckdb::ScanEngineMode::V3Opt);
+    scandal_duckdb::set_scan_mode(scandal_duckdb::ScanEngineMode::V3Opt);
     let db_vx = Database::open_in_memory()?;
-    vortex_duckdb::initialize(&db_vx)?;
+    scandal_duckdb::initialize(&db_vx)?;
     let conn_vx = db_vx.connect()?;
     for t in tables {
         let p = vx_dir.join(format!("{t}_0001.vortex"));
@@ -208,9 +208,9 @@ fn run_clickbench(bench_root: &Path, iters: usize) -> VortexResult<()> {
         pq_dir.display()
     ))?;
 
-    vortex_duckdb::set_scan_mode(vortex_duckdb::ScanEngineMode::V3Opt);
+    scandal_duckdb::set_scan_mode(scandal_duckdb::ScanEngineMode::V3Opt);
     let db_vx = Database::open_in_memory()?;
-    vortex_duckdb::initialize(&db_vx)?;
+    scandal_duckdb::initialize(&db_vx)?;
     let conn_vx = db_vx.connect()?;
     conn_vx.query(&format!(
         "CREATE VIEW hits AS SELECT * FROM read_vortex('{}/hits_*.vortex');",

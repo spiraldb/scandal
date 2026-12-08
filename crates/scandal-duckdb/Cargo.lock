@@ -38,6 +38,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "alloc-no-stdlib"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2fb6cfd47bf496ff64095c20eaba0c201404ee38714d4142fcfa1dc334fcc7a"
+
+[[package]]
+name = "alloc-stdlib"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b5c1865780388bfa186411ab5f247819487fc4864c6e9c3106611fa347586e1"
+dependencies = [
+ "alloc-no-stdlib",
+]
+
+[[package]]
 name = "allocator-api2"
 version = "0.2.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -248,6 +263,20 @@ dependencies = [
  "half",
  "num-integer",
  "num-traits",
+]
+
+[[package]]
+name = "arrow-ipc"
+version = "60.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d6fe9198046b67abf4e3e3ef70de2d705099975bdc2a7d9f0661675a978a083"
+dependencies = [
+ "arrow-array",
+ "arrow-buffer",
+ "arrow-data",
+ "arrow-schema",
+ "arrow-select",
+ "flatbuffers",
 ]
 
 [[package]]
@@ -639,6 +668,27 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "brotli"
+version = "9.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8aa80dae1bf2461007e6b64308edc7c59b1aca84e5b0fc59dc0a22606d897a86"
+dependencies = [
+ "alloc-no-stdlib",
+ "alloc-stdlib",
+ "brotli-decompressor",
+]
+
+[[package]]
+name = "brotli-decompressor"
+version = "6.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "968e28b51837a735d00f25c8d10cca6ab376cec4813a65bb8eab1bbce97502c2"
+dependencies = [
+ "alloc-no-stdlib",
+ "alloc-stdlib",
 ]
 
 [[package]]
@@ -2550,6 +2600,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
+name = "lz4_flex"
+version = "0.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f56455fff36934a9500d69062aec1c77037179b6f0669e4d5d6b72b84722d6a3"
+dependencies = [
+ "twox-hash",
+]
+
+[[package]]
 name = "lzma-rust2"
 version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2957,6 +3016,39 @@ dependencies = [
  "redox_syscall",
  "smallvec",
  "windows-link 0.2.1",
+]
+
+[[package]]
+name = "parquet"
+version = "60.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6701f0dd63f5ee23a0f1f2865ff76825c301759d6ab649e3e5686cc32d066957"
+dependencies = [
+ "ahash",
+ "arrow-array",
+ "arrow-buffer",
+ "arrow-data",
+ "arrow-ipc",
+ "arrow-schema",
+ "arrow-select",
+ "base64 0.23.1",
+ "brotli",
+ "bytes",
+ "chrono",
+ "flate2",
+ "half",
+ "hashbrown 0.17.2",
+ "lz4_flex",
+ "num-bigint",
+ "num-integer",
+ "num-traits",
+ "parquet-variant",
+ "parquet-variant-compute",
+ "seq-macro",
+ "simdutf8",
+ "snap",
+ "twox-hash",
+ "zstd",
 ]
 
 [[package]]
@@ -3801,6 +3893,8 @@ name = "scandal"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
+ "arrow-array",
+ "arrow-schema",
  "bytes",
  "futures",
  "hashbrown 0.17.2",
@@ -3812,14 +3906,124 @@ dependencies = [
  "smallvec",
  "tokio",
  "vortex-array",
+ "vortex-arrow",
  "vortex-buffer",
  "vortex-error",
  "vortex-expr",
  "vortex-functions",
  "vortex-io",
  "vortex-mask",
+ "vortex-row",
  "vortex-session",
  "vortex-utils",
+]
+
+[[package]]
+name = "scandal-duckdb"
+version = "0.1.0"
+dependencies = [
+ "allocator-api2",
+ "anyhow",
+ "arrow-array",
+ "arrow-schema",
+ "async-fs",
+ "async-lock",
+ "bindgen",
+ "bitvec",
+ "bytes",
+ "cbindgen",
+ "cc",
+ "codspeed-divan-compat",
+ "custom-labels",
+ "futures",
+ "geo-types",
+ "itertools 0.14.0",
+ "mimalloc",
+ "num-traits",
+ "object_store",
+ "parking_lot",
+ "parquet",
+ "paste",
+ "prost",
+ "reqwest",
+ "rstest",
+ "rustc-hash",
+ "scandal",
+ "scandal-duckdb",
+ "scandal-duckdb-format",
+ "scandal-parquet",
+ "scandal-vortex",
+ "static_assertions",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "vortex",
+ "vortex-array",
+ "vortex-arrow",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-expr",
+ "vortex-file",
+ "vortex-io",
+ "vortex-sequence",
+ "vortex-session",
+ "vortex-spatial",
+ "vortex-temporal",
+ "vortex-utils",
+ "wkb",
+ "zip",
+]
+
+[[package]]
+name = "scandal-duckdb-format"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "futures",
+ "parking_lot",
+ "rustc-hash",
+ "scandal",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-expr",
+ "vortex-functions",
+ "vortex-mask",
+ "vortex-session",
+ "vortex-temporal",
+]
+
+[[package]]
+name = "scandal-parquet"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "arrow-buffer",
+ "arrow-cast",
+ "arrow-data",
+ "arrow-ord",
+ "arrow-row",
+ "arrow-schema",
+ "arrow-select",
+ "bytes",
+ "futures",
+ "object_store",
+ "parking_lot",
+ "parquet",
+ "rustc-hash",
+ "scandal",
+ "vortex-array",
+ "vortex-arrow",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-expr",
+ "vortex-functions",
+ "vortex-parquet-variant",
+ "vortex-session",
+ "vortex-temporal",
+ "vortex-uuid",
 ]
 
 [[package]]
@@ -3842,6 +4046,7 @@ dependencies = [
  "vortex-io",
  "vortex-layout",
  "vortex-mask",
+ "vortex-row",
  "vortex-scan",
  "vortex-session",
  "vortex-utils",
@@ -4090,6 +4295,12 @@ dependencies = [
  "blocking",
  "futures-lite",
 ]
+
+[[package]]
+name = "snap"
+version = "1.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "199905e6153d6405f9728fe44daace35f8f837bbf830bb6e85fbd5828709a886"
 
 [[package]]
 name = "socket2"
@@ -5000,48 +5211,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "vortex-duckdb"
-version = "0.1.0"
-dependencies = [
- "allocator-api2",
- "anyhow",
- "async-fs",
- "async-lock",
- "bindgen",
- "bitvec",
- "cbindgen",
- "cc",
- "codspeed-divan-compat",
- "custom-labels",
- "futures",
- "geo-types",
- "itertools 0.14.0",
- "mimalloc",
- "num-traits",
- "object_store",
- "parking_lot",
- "paste",
- "prost",
- "reqwest",
- "rstest",
- "scandal",
- "scandal-vortex",
- "static_assertions",
- "tempfile",
- "tracing",
- "tracing-subscriber",
- "url",
- "vortex",
- "vortex-array",
- "vortex-duckdb",
- "vortex-sequence",
- "vortex-spatial",
- "vortex-utils",
- "wkb",
- "zip",
-]
-
-[[package]]
 name = "vortex-edition"
 version = "0.1.0"
 source = "git+https://github.com/vortex-data/vortex?rev=f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f#f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f"
@@ -5397,6 +5566,20 @@ source = "git+https://github.com/vortex-data/vortex?rev=f76cabae2ba99fb8d7291ffa
 dependencies = [
  "pco",
  "prost",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-mask",
+ "vortex-session",
+]
+
+[[package]]
+name = "vortex-row"
+version = "0.1.0"
+source = "git+https://github.com/vortex-data/vortex?rev=f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f#f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f"
+dependencies = [
+ "num-traits",
+ "smallvec",
  "vortex-array",
  "vortex-buffer",
  "vortex-error",

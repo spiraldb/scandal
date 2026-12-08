@@ -11,7 +11,7 @@ members = [
     "crates/scandal-bench",
     "crates/scandal-ffi",
 ]
-exclude = ["crates/scandal-duckdb", "crates/vortex-duckdb"]
+exclude = ["crates/scandal-duckdb"]
 
 [workspace.package]
 edition = "2024"

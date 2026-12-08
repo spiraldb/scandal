@@ -1,6 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+//! DuckDB extension powered by the ScanDAL scan engine.
+//!
+//! Two families of table functions share one DuckDB bridge (bindings, C++ glue, exporter,
+//! allocator, and `DuckDbVfs`):
+//!
+//! - `read_vortex` / `vortex_scan` (+ `COPY ... (FORMAT vortex)`): the Vortex extension with
+//!   C++ filter, aggregate, and unnest pushdown. [`ScanEngineMode`] selects its scan executor;
+//!   `v1`/`v2` keep the stock Vortex scans as baselines next to ScanDAL (`v3`, `v3+opt`).
+//! - `scandal_vortex` / `scandal_parquet` / `scandal_duckdb` ([`register_scandal_functions`]):
+//!   one ScanDAL code path across Vortex, Parquet, and `.duckdb` storage.
+
 #![expect(clippy::missing_safety_doc)]
 
 use std::ffi::c_char;
@@ -21,16 +32,26 @@ use vortex::io::runtime::current::CurrentThreadRuntime;
 use vortex::io::session::RuntimeSessionExt;
 use vortex::session::VortexSession;
 
-use crate::duckdb::Database;
-use crate::duckdb::DatabaseRef;
+pub use crate::duckdb::Connection;
+pub use crate::duckdb::ConnectionRef;
+pub use crate::duckdb::DataChunk;
+pub use crate::duckdb::DataChunkRef;
+pub use crate::duckdb::Database;
+pub use crate::duckdb::DatabaseRef;
+pub use crate::duckdb::ExtractedValue;
+pub use crate::duckdb::LogicalType;
+pub use crate::duckdb::QueryResult;
 
-mod column_statistics;
 mod allocator;
+mod column_statistics;
 mod convert;
 pub mod duckdb;
 mod exporter;
 mod ffi;
 mod file_reader;
+/// ScanDAL multi-format table functions; their `extern "C"` blocks import DuckDB symbols.
+/// cbindgen:ignore
+mod multi_format;
 mod native_io;
 mod projection;
 mod scan_v2;
@@ -80,6 +101,15 @@ static SCAN_MODE: LazyLock<AtomicU8> =
     LazyLock::new(|| AtomicU8::new(ScanEngineMode::from_env() as u8));
 
 pub use allocator::DuckDbAllocator;
+pub use multi_format::DuckDbMemoryAccountant;
+pub use multi_format::LocalScanState;
+pub use multi_format::ScandalBindData;
+pub use multi_format::ScandalInitData;
+pub use multi_format::clear_runtime_caches;
+pub use multi_format::register_scandal_functions;
+pub use multi_format::runtime_block_cache_stats;
+pub use multi_format::shared_accountant;
+pub use multi_format::shared_runtime;
 pub use scandal::ScanEngineMode;
 
 /// Sets the active Vortex scan engine mode (`v1`, `v2`, `v3`, or `v3+opt`) for subsequent scans.

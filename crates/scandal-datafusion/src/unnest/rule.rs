@@ -917,7 +917,10 @@ fn try_rewrite_unnest_chain(
         // Read raw columns for both the projection and the residual filter: append the residual
         // as a trailing projection so its columns are scanned, then drop its leftover entry.
         let mut exprs = final_proj_exprs.clone();
-        exprs.push(ProjectionExpr::new(Arc::clone(res), RESIDUAL_ALIAS.to_owned()));
+        exprs.push(ProjectionExpr::new(
+            Arc::clone(res),
+            RESIDUAL_ALIAS.to_owned(),
+        ));
         let mut processed =
             converter.no_pushdown_projection(ProjectionExprs::new(exprs), &virtual_table_schema)?;
         let mut leftover: Vec<ProjectionExpr> = processed.leftover_projection.as_ref().to_vec();

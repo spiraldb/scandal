@@ -1,3 +1,5 @@
+#![allow(clippy::tests_outside_test_module)]
+
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -793,7 +795,7 @@ fn duckdb_scandal_http_warm_cache_zero_extra_gets() -> VortexResult<()> {
         while !server_stop.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
-                    let _ = stream.set_nonblocking(false);
+                    drop(stream.set_nonblocking(false));
                     let mut buf = [0u8; 4096];
                     let Ok(read_len) = stream.read(&mut buf) else {
                         continue;
@@ -842,9 +844,9 @@ fn duckdb_scandal_http_warm_cache_zero_extra_gets() -> VortexResult<()> {
                             slice.len()
                         )
                     };
-                    let _ = stream.write_all(header.as_bytes());
+                    drop(stream.write_all(header.as_bytes()));
                     if !is_head {
-                        let _ = stream.write_all(slice);
+                        drop(stream.write_all(slice));
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -882,7 +884,7 @@ fn duckdb_scandal_http_warm_cache_zero_extra_gets() -> VortexResult<()> {
     scandal_duckdb::clear_runtime_caches();
 
     stop.store(true, Ordering::Relaxed);
-    let _ = handle.join();
+    drop(handle.join());
     Ok(())
 }
 

@@ -895,11 +895,7 @@ fn test_vortex_scan_v3_opt_unnest_matches_v1_and_v3() -> Result<()> {
         &mut ctx,
     )?;
     let temp_file = RUNTIME.block_on(write_vortex_file(
-        [
-            ("id", ids.into_array()),
-            ("items", items.into_array()),
-        ]
-        .into_iter(),
+        [("id", ids.into_array()), ("items", items.into_array())].into_iter(),
     ));
     let path_str = temp_file.path().to_string_lossy().to_string();
 
@@ -961,7 +957,8 @@ fn test_vortex_scan_v3_opt_unnest_matches_v1_and_v3() -> Result<()> {
     assert_eq!(v3_opt_rows, expected);
 
     // COUNT(*) over UNNEST must count unnested elements (5), never parent file rows (4).
-    let count_sql = format!("SELECT count(*)::BIGINT FROM (SELECT UNNEST(items) FROM '{path_str}')");
+    let count_sql =
+        format!("SELECT count(*)::BIGINT FROM (SELECT UNNEST(items) FROM '{path_str}')");
     let run_count = |mode: crate::ScanEngineMode| -> Result<i64> {
         crate::set_scan_mode(mode);
         let conn = database_connection();
@@ -1003,12 +1000,27 @@ fn test_vortex_scan_v3_opt_unnest_matches_v1_and_v3() -> Result<()> {
         }
         Ok(vals)
     };
-    assert_eq!(run_one_row(crate::ScanEngineMode::V1, None)?, vec![10, 20, 30, 40, 50]);
-    assert_eq!(run_one_row(crate::ScanEngineMode::V3Opt, None)?, vec![10, 20, 30, 40, 50]);
-    assert_eq!(run_one_row(crate::ScanEngineMode::V1, Some(3))?, vec![10, 20, 30]);
-    assert_eq!(run_one_row(crate::ScanEngineMode::V3Opt, Some(3))?, vec![10, 20, 30]);
+    assert_eq!(
+        run_one_row(crate::ScanEngineMode::V1, None)?,
+        vec![10, 20, 30, 40, 50]
+    );
+    assert_eq!(
+        run_one_row(crate::ScanEngineMode::V3Opt, None)?,
+        vec![10, 20, 30, 40, 50]
+    );
+    assert_eq!(
+        run_one_row(crate::ScanEngineMode::V1, Some(3))?,
+        vec![10, 20, 30]
+    );
+    assert_eq!(
+        run_one_row(crate::ScanEngineMode::V3Opt, Some(3))?,
+        vec![10, 20, 30]
+    );
     assert_eq!(run_one_row(crate::ScanEngineMode::V1, Some(1))?, vec![10]);
-    assert_eq!(run_one_row(crate::ScanEngineMode::V3Opt, Some(1))?, vec![10]);
+    assert_eq!(
+        run_one_row(crate::ScanEngineMode::V3Opt, Some(1))?,
+        vec![10]
+    );
     Ok(())
 }
 
@@ -1022,7 +1034,13 @@ fn test_vortex_scan_v3_opt_unnest_struct_subfields_and_filters() -> Result<()> {
     let prices = PrimitiveArray::from_iter([3i64, 2, 5, 4, 9]);
     let discounts = PrimitiveArray::from_iter([6i64, 6, 5, 7, 6]);
     let comments = VarBinArray::from_iter(
-        [Some("ok-a"), Some("ok-b"), Some("no-c"), Some("ok-d"), Some("ok-e")],
+        [
+            Some("ok-a"),
+            Some("ok-b"),
+            Some("no-c"),
+            Some("ok-d"),
+            Some("ok-e"),
+        ],
         DType::Utf8(Nullability::Nullable),
     );
     let elem_struct = StructArray::try_from_iter([
@@ -1091,9 +1109,18 @@ fn test_vortex_scan_v3_opt_unnest_struct_subfields_and_filters() -> Result<()> {
          ORDER BY id, rev"
     );
     let expected_subfields = vec![(100, 30), (100, 60), (300, 9), (300, 40), (300, 80)];
-    assert_eq!(run_pairs(crate::ScanEngineMode::V1, &subfield_sql)?, expected_subfields);
-    assert_eq!(run_pairs(crate::ScanEngineMode::V3, &subfield_sql)?, expected_subfields);
-    assert_eq!(run_pairs(crate::ScanEngineMode::V3Opt, &subfield_sql)?, expected_subfields);
+    assert_eq!(
+        run_pairs(crate::ScanEngineMode::V1, &subfield_sql)?,
+        expected_subfields
+    );
+    assert_eq!(
+        run_pairs(crate::ScanEngineMode::V3, &subfield_sql)?,
+        expected_subfields
+    );
+    assert_eq!(
+        run_pairs(crate::ScanEngineMode::V3Opt, &subfield_sql)?,
+        expected_subfields
+    );
     let explain_subfields = explain_in_mode(crate::ScanEngineMode::V3Opt, &subfield_sql)?;
     assert!(
         !explain_subfields.contains("╭─ Unnest") && explain_subfields.contains("Unnest: items"),
@@ -1108,9 +1135,18 @@ fn test_vortex_scan_v3_opt_unnest_struct_subfields_and_filters() -> Result<()> {
          ORDER BY disc_qty"
     );
     let expected_elem = vec![6, 40, 60, 140];
-    assert_eq!(run_col(crate::ScanEngineMode::V1, &elem_filter_sql)?, expected_elem);
-    assert_eq!(run_col(crate::ScanEngineMode::V3, &elem_filter_sql)?, expected_elem);
-    assert_eq!(run_col(crate::ScanEngineMode::V3Opt, &elem_filter_sql)?, expected_elem);
+    assert_eq!(
+        run_col(crate::ScanEngineMode::V1, &elem_filter_sql)?,
+        expected_elem
+    );
+    assert_eq!(
+        run_col(crate::ScanEngineMode::V3, &elem_filter_sql)?,
+        expected_elem
+    );
+    assert_eq!(
+        run_col(crate::ScanEngineMode::V3Opt, &elem_filter_sql)?,
+        expected_elem
+    );
     let explain_elem = explain_in_mode(crate::ScanEngineMode::V3Opt, &elem_filter_sql)?;
     assert!(
         !explain_elem.contains("╭─ Unnest")
@@ -1127,9 +1163,18 @@ fn test_vortex_scan_v3_opt_unnest_struct_subfields_and_filters() -> Result<()> {
          ORDER BY id, u.qty"
     );
     let expected_post = vec![(100, 10), (100, 30), (300, 20)];
-    assert_eq!(run_pairs(crate::ScanEngineMode::V1, &post_filter_sql)?, expected_post);
-    assert_eq!(run_pairs(crate::ScanEngineMode::V3, &post_filter_sql)?, expected_post);
-    assert_eq!(run_pairs(crate::ScanEngineMode::V3Opt, &post_filter_sql)?, expected_post);
+    assert_eq!(
+        run_pairs(crate::ScanEngineMode::V1, &post_filter_sql)?,
+        expected_post
+    );
+    assert_eq!(
+        run_pairs(crate::ScanEngineMode::V3, &post_filter_sql)?,
+        expected_post
+    );
+    assert_eq!(
+        run_pairs(crate::ScanEngineMode::V3Opt, &post_filter_sql)?,
+        expected_post
+    );
     let explain_post = explain_in_mode(crate::ScanEngineMode::V3Opt, &post_filter_sql)?;
     assert!(
         !explain_post.contains("╭─ Unnest") && explain_post.contains("Unnest Post Filters"),
@@ -1140,9 +1185,18 @@ fn test_vortex_scan_v3_opt_unnest_struct_subfields_and_filters() -> Result<()> {
     let struct_count_sql = format!(
         "SELECT count(*)::BIGINT FROM '{path_str}', UNNEST(items) AS t(u) WHERE ship_year <= 1996"
     );
-    assert_eq!(run_col(crate::ScanEngineMode::V1, &struct_count_sql)?, vec![5]);
-    assert_eq!(run_col(crate::ScanEngineMode::V3, &struct_count_sql)?, vec![5]);
-    assert_eq!(run_col(crate::ScanEngineMode::V3Opt, &struct_count_sql)?, vec![5]);
+    assert_eq!(
+        run_col(crate::ScanEngineMode::V1, &struct_count_sql)?,
+        vec![5]
+    );
+    assert_eq!(
+        run_col(crate::ScanEngineMode::V3, &struct_count_sql)?,
+        vec![5]
+    );
+    assert_eq!(
+        run_col(crate::ScanEngineMode::V3Opt, &struct_count_sql)?,
+        vec![5]
+    );
 
     Ok(())
 }

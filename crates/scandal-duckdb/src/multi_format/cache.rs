@@ -11,6 +11,7 @@ use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll, Waker};
 use std::time::SystemTime;
 
+use crate::DuckDbAllocator;
 use bytes::Bytes;
 use parking_lot::RwLock;
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader};
@@ -27,13 +28,12 @@ use scandal_parquet::ParquetPlanBuilder;
 use scandal_vortex::VortexPlanBuilder;
 use vortex::VortexSessionDefault;
 use vortex::array::memory::MemorySessionExt;
-use vortex_duckdb::DuckDbAllocator;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_file::register_default_encodings;
 use vortex_session::VortexSession;
 use vortex_temporal::initialize as initialize_temporal;
 
-use crate::http_driver::{HttpRangeDriver, http_get_range_sync, http_head_len_sync, is_http_url};
+use super::http_driver::{HttpRangeDriver, http_get_range_sync, http_head_len_sync, is_http_url};
 
 const DUCKDB_HEADER_PREFIX_LEN: usize = 12_288;
 pub(crate) const MAX_DUCKDB_SCAN_THREADS: usize = 16;
@@ -328,7 +328,7 @@ impl LoadedSourcePlan {
                 DuckDbDatabase::open(obj_id, &mut io_cx),
             )?);
             let created = Arc::new(CachedDuckDbEntry {
-                backing: backing.clone(),
+                backing,
                 identity,
                 object_id: obj_id,
                 database: db,

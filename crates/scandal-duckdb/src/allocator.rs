@@ -42,7 +42,8 @@ unsafe impl Allocator for DuckDbAllocator {
         let size = layout.size();
         if size == 0 {
             // SAFETY: `layout.align()` is always a non-zero power of two.
-            let ptr = unsafe { NonNull::new_unchecked(std::ptr::without_provenance_mut(layout.align())) };
+            let ptr =
+                unsafe { NonNull::new_unchecked(std::ptr::without_provenance_mut(layout.align())) };
             return Ok(NonNull::slice_from_raw_parts(ptr, 0));
         }
 

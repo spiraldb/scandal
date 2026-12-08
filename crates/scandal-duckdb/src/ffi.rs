@@ -371,10 +371,7 @@ pub unsafe extern "C-unwind" fn duckdb_reader_has_projection_expression(
 ) -> bool {
     let bind = unsafe { bind.cast::<BindState>().as_ref() }.vortex_expect("null pointer");
     bind.columns[index].projection_expr.is_some()
-        || bind
-            .unnest
-            .as_ref()
-            .is_some_and(|u| u.storage_idx == index)
+        || bind.unnest.as_ref().is_some_and(|u| u.storage_idx == index)
 }
 
 #[unsafe(no_mangle)]

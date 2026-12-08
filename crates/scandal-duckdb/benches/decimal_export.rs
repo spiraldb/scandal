@@ -14,6 +14,10 @@ use std::sync::LazyLock;
 use divan::Bencher;
 use divan::counter::ItemsCount;
 use mimalloc::MiMalloc;
+use scandal_duckdb::_benchmarking::ArrayExporter;
+use scandal_duckdb::_benchmarking::ConversionCache;
+use scandal_duckdb::duckdb::DataChunk;
+use scandal_duckdb::duckdb::LogicalType;
 use vortex::VortexSessionDefault;
 use vortex::array::ArrayRef;
 use vortex::array::IntoArray;
@@ -34,10 +38,6 @@ use vortex::encodings::decimal_byte_parts::DecimalByteParts;
 use vortex::error::VortexExpect;
 use vortex::session::VortexSession;
 use vortex_array::test_harness::mark_optimized;
-use vortex_duckdb::_benchmarking::ArrayExporter;
-use vortex_duckdb::_benchmarking::ConversionCache;
-use vortex_duckdb::duckdb::DataChunk;
-use vortex_duckdb::duckdb::LogicalType;
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;

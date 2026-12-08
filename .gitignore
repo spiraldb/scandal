@@ -2,5 +2,5 @@ target/
 .DS_Store
 .idea/
 .claude/
-crates/vortex-duckdb/duckdb
+crates/scandal-duckdb/duckdb
 .wrangler/
