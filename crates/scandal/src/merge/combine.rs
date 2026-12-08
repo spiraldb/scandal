@@ -4,12 +4,21 @@ use std::sync::Arc;
 
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::chunked::ChunkedArrayExt;
+use vortex_array::arrays::decimal::DecimalArrayExt;
+use vortex_array::arrays::fixed_size_list::FixedSizeListArraySlotsExt;
+use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::varbinview::BinaryView;
-use vortex_array::arrays::{BoolArray, Chunked, PrimitiveArray, StructArray, VarBinViewArray};
+use vortex_array::arrays::{
+    BoolArray, Chunked, ChunkedArray, DecimalArray, FixedSizeListArray, NullArray, PrimitiveArray,
+    StructArray, VarBinViewArray,
+};
 use vortex_array::buffer::BufferHandle;
-use vortex_array::dtype::{DType, FieldNames, Nullability, PType};
+use vortex_array::builders::builder_with_capacity_in;
+use vortex_array::dtype::{DType, DecimalDType, FieldNames, NativeDecimalType, Nullability, PType, i256};
+use vortex_array::match_each_decimal_value_type;
+use vortex_array::memory::BufferAllocatorRef;
 use vortex_array::validity::Validity;
-use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
+use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_buffer::{Alignment, BitBuffer, BitBufferMut, BufferMut};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_mask::Mask;
@@ -150,7 +159,7 @@ impl MergeBatchAssembler {
     pub(crate) fn assemble_from_chunks(
         field_names: Option<&FieldNames>,
         col_dtypes: &[DType],
-        key_pos_in_proj: Option<usize>,
+        key_positions_in_proj: &[usize],
         stream_col_chunks: &[Vec<Vec<ArrayRef>>],
         stream_struct_valid: &[Option<BoolArray>],
         struct_nullable: bool,
@@ -163,7 +172,7 @@ impl MergeBatchAssembler {
         let mut built_cols = Vec::with_capacity(num_cols);
 
         for (col_i, dtype) in col_dtypes.iter().enumerate() {
-            let is_key_col = key_pos_in_proj == Some(col_i);
+            let is_key_col = key_positions_in_proj.contains(&col_i);
             let mode = if is_key_col {
                 CombineMode::LatestNonNull
             } else {
@@ -399,7 +408,29 @@ fn assemble_column(
         DType::Utf8(_) | DType::Binary(_) => {
             assemble_varbin(dtype, per_stream_chunks, plan, out_len, ctx)
         }
-        other => vortex_bail!("Unsupported Merge column DType {other}"),
+        DType::Null => Ok(NullArray::new(out_len).into_array()),
+        DType::Decimal(dec_dtype, nullability) => assemble_decimal(
+            *dec_dtype,
+            matches!(nullability, Nullability::Nullable),
+            per_stream_chunks,
+            plan,
+            out_len,
+            mode,
+            ctx,
+        ),
+        DType::Struct(sf, nullability) => assemble_nested_struct(
+            sf,
+            matches!(nullability, Nullability::Nullable),
+            per_stream_chunks,
+            plan,
+            out_len,
+            mode,
+            ctx,
+        ),
+        DType::FixedSizeList(..) => {
+            assemble_fixed_size_list(dtype, per_stream_chunks, plan, out_len, mode, ctx)
+        }
+        other => assemble_generic_via_builder(other, per_stream_chunks, plan, out_len, ctx),
     }
 }
 
@@ -1193,4 +1224,610 @@ fn assemble_varbin(
         VarBinViewArray::new_handle(views_handle, buffers_arc, dtype.clone(), validity)
             .into_array(),
     )
+}
+
+fn assemble_decimal(
+    dec_dtype: DecimalDType,
+    nullable: bool,
+    per_stream_chunks: &[&[ArrayRef]],
+    plan: &MergeRecipePlan,
+    out_len: usize,
+    mode: CombineMode,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    let values_type = dec_dtype.canonical_values_type();
+    match_each_decimal_value_type!(values_type, |D| {
+        assemble_decimal_typed::<D>(
+            dec_dtype,
+            nullable,
+            per_stream_chunks,
+            plan,
+            out_len,
+            mode,
+            ctx,
+            <D as DecimalAddOp>::add_val,
+        )
+    })
+}
+
+trait DecimalAddOp: NativeDecimalType + Copy + Default {
+    fn add_val(a: Self, b: Self) -> Self;
+}
+
+impl DecimalAddOp for i8 {
+    #[inline]
+    fn add_val(a: Self, b: Self) -> Self {
+        a.saturating_add(b)
+    }
+}
+
+impl DecimalAddOp for i16 {
+    #[inline]
+    fn add_val(a: Self, b: Self) -> Self {
+        a.saturating_add(b)
+    }
+}
+
+impl DecimalAddOp for i32 {
+    #[inline]
+    fn add_val(a: Self, b: Self) -> Self {
+        a.saturating_add(b)
+    }
+}
+
+impl DecimalAddOp for i64 {
+    #[inline]
+    fn add_val(a: Self, b: Self) -> Self {
+        a.saturating_add(b)
+    }
+}
+
+impl DecimalAddOp for i128 {
+    #[inline]
+    fn add_val(a: Self, b: Self) -> Self {
+        a.saturating_add(b)
+    }
+}
+
+impl DecimalAddOp for i256 {
+    #[inline]
+    fn add_val(a: Self, b: Self) -> Self {
+        a.wrapping_add(b)
+    }
+}
+
+fn flatten_decimal_chunks<D: NativeDecimalType + Copy>(
+    chunks: &[ArrayRef],
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<(vortex_buffer::Buffer<D>, Mask)> {
+    if chunks.len() == 1 && chunks[0].as_opt::<Chunked>().is_none() {
+        let arr = &chunks[0];
+        let mask = arr.validity()?.execute_mask(arr.len(), ctx)?;
+        let dec = arr.clone().execute::<DecimalArray>(ctx)?;
+        return Ok((dec.buffer::<D>(), mask));
+    }
+
+    let total_len: usize = chunks.iter().map(ArrayRef::len).sum();
+    let mut buf = BufferMut::<D>::with_capacity(total_len);
+    let mut all_true = true;
+    let mut chunk_masks: Vec<Mask> = Vec::with_capacity(chunks.len());
+
+    let mut append_leaf = |leaf: &ArrayRef| -> VortexResult<()> {
+        let m = leaf.validity()?.execute_mask(leaf.len(), ctx)?;
+        if !m.all_true() {
+            all_true = false;
+        }
+        chunk_masks.push(m);
+        let d = leaf.clone().execute::<DecimalArray>(ctx)?;
+        buf.extend_from_slice(d.buffer::<D>().as_slice());
+        Ok(())
+    };
+
+    for raw_ch in chunks {
+        if let Some(chunked) = raw_ch.as_opt::<Chunked>() {
+            for sub in chunked.iter_chunks() {
+                append_leaf(sub)?;
+            }
+        } else {
+            append_leaf(raw_ch)?;
+        }
+    }
+
+    let mask = if all_true {
+        Mask::new_true(total_len)
+    } else {
+        let mut bits = BitBufferMut::with_capacity(total_len);
+        for m in chunk_masks {
+            if m.all_true() {
+                bits.append_n(true, m.len());
+            } else if m.all_false() {
+                bits.append_n(false, m.len());
+            } else {
+                for i in 0..m.len() {
+                    bits.append(m.value(i));
+                }
+            }
+        }
+        Mask::from_buffer(bits.freeze())
+    };
+    Ok((buf.freeze(), mask))
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::too_many_arguments)]
+fn assemble_decimal_typed<D>(
+    dec_dtype: DecimalDType,
+    nullable: bool,
+    per_stream_chunks: &[&[ArrayRef]],
+    plan: &MergeRecipePlan,
+    out_len: usize,
+    mode: CombineMode,
+    ctx: &mut ExecutionCtx,
+    add_fn: fn(D, D) -> D,
+) -> VortexResult<ArrayRef>
+where
+    D: NativeDecimalType + Copy + Default,
+{
+    let num_streams = per_stream_chunks.len();
+    let mut executed: Vec<Option<(vortex_buffer::Buffer<D>, Mask)>> =
+        Vec::with_capacity(num_streams);
+    let mut all_valid = true;
+
+    for &chunks in per_stream_chunks {
+        if !chunks.is_empty() {
+            let (buf, mask) = flatten_decimal_chunks::<D>(chunks, ctx)?;
+            if !mask.all_true() {
+                all_valid = false;
+            }
+            executed.push(Some((buf, mask)));
+        } else {
+            executed.push(None);
+        }
+    }
+
+    let slices: Vec<&[D]> = executed
+        .iter()
+        .map(|opt| opt.as_ref().map_or(&[][..], |(b, _)| b.as_slice()))
+        .collect();
+
+    if all_valid {
+        let mut out = BufferMut::<D>::with_capacity(out_len);
+        let mut cursors = vec![0usize; num_streams];
+        if plan.is_pure_spans() {
+            for &sop in &plan.span_ops {
+                let s = (sop >> 24) as usize;
+                let len = (sop & 0x00FF_FFFF) as usize;
+                let start = cursors[s];
+                cursors[s] = start + len;
+                out.extend_from_slice(&slices[s][start..start + len]);
+            }
+        } else {
+            for &op in &plan.ops {
+                if (op & COMBINED_TAG) == 0 {
+                    let s = ((op >> 32) & 0x7FFF_FFFF) as usize;
+                    let len = (op & 0xFFFF_FFFF) as usize;
+                    let start = cursors[s];
+                    cursors[s] = start + len;
+                    out.extend_from_slice(&slices[s][start..start + len]);
+                } else {
+                    let entries = plan.combined_slice(op);
+                    match mode {
+                        CombineMode::SumNumeric => {
+                            let (s0, p0) = entries[0];
+                            cursors[s0 as usize] = (p0 as usize) + 1;
+                            let mut acc = slices[s0 as usize][p0 as usize];
+                            for &(s_u32, p_u32) in &entries[1..] {
+                                let s = s_u32 as usize;
+                                let p = p_u32 as usize;
+                                cursors[s] = p + 1;
+                                acc = add_fn(acc, slices[s][p]);
+                            }
+                            out.push(acc);
+                        }
+                        CombineMode::LatestNonNull => {
+                            for &(s_u32, p_u32) in entries {
+                                cursors[s_u32 as usize] = (p_u32 as usize) + 1;
+                            }
+                            if let Some(&(s_u32, p_u32)) = entries.last() {
+                                out.push(slices[s_u32 as usize][p_u32 as usize]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let validity = if nullable {
+            Validity::AllValid
+        } else {
+            Validity::NonNullable
+        };
+        let frozen = out.freeze();
+        // SAFETY: `frozen` is a typed `Buffer<D>` at `dec_dtype.canonical_values_type()` and `validity` matches `out_len`.
+        return Ok(unsafe { DecimalArray::new_unchecked(frozen, dec_dtype, validity) }.into_array());
+    }
+
+    let mut out = BufferMut::<D>::zeroed(out_len);
+    let dst = out.as_mut_slice();
+    let mut cursors = vec![0usize; num_streams];
+    let mut write_pos = 0usize;
+    let mut bits = BitBufferMut::with_capacity(if nullable { out_len } else { 0 });
+    let mut any_null = false;
+
+    let read_slot = |s: usize, p: usize| -> Option<D> {
+        let (_, mask) = executed.get(s)?.as_ref()?;
+        if mask.value(p) {
+            Some(slices[s][p])
+        } else {
+            None
+        }
+    };
+
+    if plan.is_pure_spans() {
+        for &sop in &plan.span_ops {
+            let s = (sop >> 24) as usize;
+            let len = (sop & 0x00FF_FFFF) as usize;
+            let start = cursors[s];
+            cursors[s] = start + len;
+            if let Some((_, mask)) = executed.get(s).and_then(Option::as_ref) {
+                let s_slice = slices[s];
+                if mask.all_true() {
+                    dst[write_pos..write_pos + len].copy_from_slice(&s_slice[start..start + len]);
+                    if nullable {
+                        bits.append_n(true, len);
+                    }
+                } else {
+                    for rel in 0..len {
+                        let p = start + rel;
+                        if mask.value(p) {
+                            dst[write_pos + rel] = s_slice[p];
+                            if nullable {
+                                bits.append(true);
+                            }
+                        } else {
+                            any_null = true;
+                            if nullable {
+                                bits.append(false);
+                            }
+                        }
+                    }
+                }
+            } else {
+                any_null = true;
+                if nullable {
+                    bits.append_n(false, len);
+                }
+            }
+            write_pos += len;
+        }
+    } else {
+        for &op in &plan.ops {
+            if (op & COMBINED_TAG) == 0 {
+                let s = ((op >> 32) & 0x7FFF_FFFF) as usize;
+                let len = (op & 0xFFFF_FFFF) as usize;
+                let start = cursors[s];
+                cursors[s] = start + len;
+                if let Some((_, mask)) = executed.get(s).and_then(Option::as_ref) {
+                    let s_slice = slices[s];
+                    if mask.all_true() {
+                        dst[write_pos..write_pos + len]
+                            .copy_from_slice(&s_slice[start..start + len]);
+                        if nullable {
+                            bits.append_n(true, len);
+                        }
+                    } else {
+                        for rel in 0..len {
+                            let p = start + rel;
+                            if mask.value(p) {
+                                dst[write_pos + rel] = s_slice[p];
+                                if nullable {
+                                    bits.append(true);
+                                }
+                            } else {
+                                any_null = true;
+                                if nullable {
+                                    bits.append(false);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    any_null = true;
+                    if nullable {
+                        bits.append_n(false, len);
+                    }
+                }
+                write_pos += len;
+            } else {
+                let entries = plan.combined_slice(op);
+                for &(s_u32, p_u32) in entries {
+                    cursors[s_u32 as usize] = (p_u32 as usize) + 1;
+                }
+                let val_opt = match mode {
+                    CombineMode::SumNumeric => {
+                        let mut acc: Option<D> = None;
+                        for &(s_u32, p_u32) in entries {
+                            if let Some(v) = read_slot(s_u32 as usize, p_u32 as usize) {
+                                acc = Some(match acc {
+                                    Some(cur) => add_fn(cur, v),
+                                    None => v,
+                                });
+                            }
+                        }
+                        acc
+                    }
+                    CombineMode::LatestNonNull => {
+                        let mut chosen: Option<D> = None;
+                        for &(s_u32, p_u32) in entries.iter().rev() {
+                            if let Some(v) = read_slot(s_u32 as usize, p_u32 as usize) {
+                                chosen = Some(v);
+                                break;
+                            }
+                        }
+                        chosen
+                    }
+                };
+                match val_opt {
+                    Some(v) => {
+                        dst[write_pos] = v;
+                        if nullable {
+                            bits.append(true);
+                        }
+                    }
+                    None => {
+                        any_null = true;
+                        if nullable {
+                            bits.append(false);
+                        }
+                    }
+                }
+                write_pos += 1;
+            }
+        }
+    }
+
+    let validity = if !nullable {
+        Validity::NonNullable
+    } else if !any_null {
+        Validity::AllValid
+    } else {
+        Validity::from(bits.freeze())
+    };
+    let frozen = out.freeze();
+    // SAFETY: `frozen` has `out_len` elements of canonical width `D`, matching `validity`.
+    Ok(unsafe { DecimalArray::new_unchecked(frozen, dec_dtype, validity) }.into_array())
+}
+
+fn flatten_single_canonical(
+    dtype: &DType,
+    chunks: &[ArrayRef],
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Option<ArrayRef>> {
+    if chunks.is_empty() {
+        return Ok(None);
+    }
+    if chunks.len() == 1 {
+        return Ok(Some(chunks[0].clone()));
+    }
+    Ok(Some(
+        ChunkedArray::try_new(chunks.to_vec(), dtype.clone())?
+            .into_array()
+            .execute::<Canonical>(ctx)?
+            .into_array(),
+    ))
+}
+
+fn assemble_nested_struct(
+    sf: &vortex_array::dtype::StructFields,
+    nullable: bool,
+    per_stream_chunks: &[&[ArrayRef]],
+    plan: &MergeRecipePlan,
+    out_len: usize,
+    mode: CombineMode,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    if !plan.is_pure_spans() {
+        let dt = DType::Struct(
+            sf.clone(),
+            if nullable {
+                Nullability::Nullable
+            } else {
+                Nullability::NonNullable
+            },
+        );
+        return assemble_generic_via_builder(&dt, per_stream_chunks, plan, out_len, ctx);
+    }
+    let num_streams = per_stream_chunks.len();
+    let nfields = sf.nfields();
+    let mut stream_structs: Vec<Option<StructArray>> = Vec::with_capacity(num_streams);
+    let mut stream_valid: Vec<Option<BoolArray>> = Vec::with_capacity(num_streams);
+    let dt = DType::Struct(
+        sf.clone(),
+        if nullable {
+            Nullability::Nullable
+        } else {
+            Nullability::NonNullable
+        },
+    );
+
+    for &chunks in per_stream_chunks {
+        if let Some(arr) = flatten_single_canonical(&dt, chunks, ctx)? {
+            let st = arr.execute::<StructArray>(ctx)?;
+            if nullable {
+                let m = st.as_ref().validity()?.execute_mask(st.len(), ctx)?;
+                if m.all_true() {
+                    stream_valid.push(None);
+                } else {
+                    stream_valid.push(Some(BoolArray::new(
+                        m.to_bit_buffer(),
+                        Validity::NonNullable,
+                    )));
+                }
+            } else {
+                stream_valid.push(None);
+            }
+            stream_structs.push(Some(st));
+        } else {
+            stream_structs.push(None);
+            stream_valid.push(None);
+        }
+    }
+
+    let mut built_fields = Vec::with_capacity(nfields);
+    for f_idx in 0..nfields {
+        let f_dt = sf
+            .field_by_index(f_idx)
+            .ok_or_else(|| vortex_err!("Struct field {f_idx} out of bounds"))?;
+        let per_stream_field: Vec<Vec<ArrayRef>> = stream_structs
+            .iter()
+            .map(|opt| match opt {
+                Some(st) => vec![st.unmasked_field(f_idx).clone()],
+                None => Vec::new(),
+            })
+            .collect();
+        let refs: Vec<&[ArrayRef]> = per_stream_field.iter().map(Vec::as_slice).collect();
+        built_fields.push(assemble_column(&f_dt, &refs, plan, out_len, mode, ctx)?);
+    }
+
+    let validity = assemble_struct_validity(&stream_valid, nullable, plan, out_len);
+    Ok(StructArray::try_new(sf.names().clone(), built_fields, out_len, validity)?.into_array())
+}
+
+fn assemble_fixed_size_list(
+    dtype: &DType,
+    per_stream_chunks: &[&[ArrayRef]],
+    plan: &MergeRecipePlan,
+    out_len: usize,
+    mode: CombineMode,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    let DType::FixedSizeList(elem_dt, list_size, nullability) = dtype else {
+        return Err(vortex_err!("expected FixedSizeList DType"));
+    };
+    let list_size = *list_size;
+    let nullable = matches!(nullability, Nullability::Nullable);
+    if !plan.is_pure_spans() {
+        return assemble_generic_via_builder(dtype, per_stream_chunks, plan, out_len, ctx);
+    }
+    let num_streams = per_stream_chunks.len();
+    let mut stream_elems: Vec<Vec<ArrayRef>> = Vec::with_capacity(num_streams);
+    let mut stream_valid: Vec<Option<BoolArray>> = Vec::with_capacity(num_streams);
+
+    for &chunks in per_stream_chunks {
+        if let Some(arr) = flatten_single_canonical(dtype, chunks, ctx)? {
+            let fsl = arr.execute::<FixedSizeListArray>(ctx)?;
+            if nullable {
+                let m = fsl.as_ref().validity()?.execute_mask(fsl.len(), ctx)?;
+                if m.all_true() {
+                    stream_valid.push(None);
+                } else {
+                    stream_valid.push(Some(BoolArray::new(
+                        m.to_bit_buffer(),
+                        Validity::NonNullable,
+                    )));
+                }
+            } else {
+                stream_valid.push(None);
+            }
+            stream_elems.push(vec![fsl.elements().clone()]);
+        } else {
+            stream_elems.push(Vec::new());
+            stream_valid.push(None);
+        }
+    }
+
+    let validity = assemble_struct_validity(&stream_valid, nullable, plan, out_len);
+    if list_size == 0 {
+        let empty_elems = Canonical::try_empty(elem_dt)?.into_array();
+        return Ok(FixedSizeListArray::try_new(empty_elems, 0, validity, out_len)?.into_array());
+    }
+
+    let mut elem_plan = MergeRecipePlan::with_capacity(plan.span_ops.len());
+    for &sop in &plan.span_ops {
+        let s = (sop >> 24) as usize;
+        let len = sop & 0x00FF_FFFF;
+        let scaled = len
+            .checked_mul(list_size)
+            .ok_or_else(|| vortex_err!("FixedSizeList element span overflow"))?;
+        elem_plan.push_span(s, scaled);
+    }
+    let refs: Vec<&[ArrayRef]> = stream_elems.iter().map(Vec::as_slice).collect();
+    let out_elems = assemble_column(
+        elem_dt,
+        &refs,
+        &elem_plan,
+        out_len * (list_size as usize),
+        mode,
+        ctx,
+    )?;
+    Ok(FixedSizeListArray::try_new(out_elems, list_size, validity, out_len)?.into_array())
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn assemble_generic_via_builder(
+    dtype: &DType,
+    per_stream_chunks: &[&[ArrayRef]],
+    plan: &MergeRecipePlan,
+    out_len: usize,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    let num_streams = per_stream_chunks.len();
+    let mut stream_arrays: Vec<Option<ArrayRef>> = Vec::with_capacity(num_streams);
+    for &chunks in per_stream_chunks {
+        stream_arrays.push(flatten_single_canonical(dtype, chunks, ctx)?);
+    }
+    let mut builder = builder_with_capacity_in(dtype, out_len, BufferAllocatorRef::static_ref());
+    let mut cursors = vec![0usize; num_streams];
+
+    if plan.is_pure_spans() {
+        for &sop in &plan.span_ops {
+            let s = (sop >> 24) as usize;
+            let len = (sop & 0x00FF_FFFF) as usize;
+            let start = cursors[s];
+            cursors[s] = start + len;
+            if let Some(arr) = stream_arrays.get(s).and_then(Option::as_ref) {
+                for p in start..(start + len) {
+                    let sc = arr.execute_scalar(p, ctx)?;
+                    builder.append_scalar(&sc)?;
+                }
+            } else {
+                builder.append_nulls(len);
+            }
+        }
+    } else {
+        for &op in &plan.ops {
+            if (op & COMBINED_TAG) == 0 {
+                let s = ((op >> 32) & 0x7FFF_FFFF) as usize;
+                let len = (op & 0xFFFF_FFFF) as usize;
+                let start = cursors[s];
+                cursors[s] = start + len;
+                if let Some(arr) = stream_arrays.get(s).and_then(Option::as_ref) {
+                    for p in start..(start + len) {
+                        let sc = arr.execute_scalar(p, ctx)?;
+                        builder.append_scalar(&sc)?;
+                    }
+                } else {
+                    builder.append_nulls(len);
+                }
+            } else {
+                let entries = plan.combined_slice(op);
+                for &(s_u32, p_u32) in entries {
+                    cursors[s_u32 as usize] = (p_u32 as usize) + 1;
+                }
+                let mut chosen = None;
+                for &(s_u32, p_u32) in entries.iter().rev() {
+                    if let Some(arr) = stream_arrays.get(s_u32 as usize).and_then(Option::as_ref) {
+                        let sc = arr.execute_scalar(p_u32 as usize, ctx)?;
+                        if !sc.is_null() {
+                            chosen = Some(sc);
+                            break;
+                        }
+                    }
+                }
+                match chosen {
+                    Some(sc) => builder.append_scalar(&sc)?,
+                    None => builder.append_null(),
+                }
+            }
+        }
+    }
+    Ok(builder.finish())
 }

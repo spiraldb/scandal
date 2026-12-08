@@ -32,6 +32,7 @@ vortex-io = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba9
 vortex-layout = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
 vortex-mask = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
 vortex-parquet-variant = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
+vortex-row = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
 vortex-scan = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
 vortex-session = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
 vortex-temporal = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }

@@ -87,6 +87,10 @@ name = "lsm_compaction_bench"
 harness = false
 
 [[bench]]
+name = "lsm_df_parquet_bench"
+harness = false
+
+[[bench]]
 name = "evidence_roi_bench"
 harness = false
 

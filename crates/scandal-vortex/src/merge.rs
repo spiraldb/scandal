@@ -11,7 +11,7 @@ use vortex_file::Footer;
 use vortex_session::VortexSession;
 
 use scandal::io::{IoScheduler, ObjectId, ReadTarget};
-use scandal::kernel::{MergePolicy, SortOrder, ZoneKeySpan};
+use scandal::kernel::{CompositeKeySpec, MergePolicy, RowKey, SortOrder, ZoneKeySpan};
 use scandal::merge::{Merge, MergeKey, RunZoneSpanDecoder};
 use scandal::plan::{ColMask, FieldId, Plan};
 
@@ -95,6 +95,114 @@ impl<K: MergeKey> VortexMergeExt<K> for Merge<K> {
                     let decoder: RunZoneSpanDecoder<K> = Box::new(move |handle, ord| {
                         let mut spans_opt =
                             VortexSemiJoinZones::decode_spec::<K>(&spec, handle, ord)?;
+                        if force_has_nulls && let Some(ref mut spans) = spans_opt {
+                            for (_, sp) in spans {
+                                if let ZoneKeySpan::Bounded { has_nulls, .. } = sp {
+                                    *has_nulls = true;
+                                }
+                            }
+                        }
+                        let mut g = acc_ref.lock();
+                        if g.slots[part_idx].is_none() {
+                            g.remaining = g.remaining.saturating_sub(1);
+                        }
+                        g.slots[part_idx] = Some(spans_opt);
+                        if g.remaining == 0 {
+                            let mut combined = Vec::new();
+                            for slot in &mut g.slots {
+                                let Some(Some(mut part_vec)) = slot.take() else {
+                                    return Ok(None);
+                                };
+                                combined.append(&mut part_vec);
+                            }
+                            Ok(Some(combined))
+                        } else {
+                            Ok(None)
+                        }
+                    });
+                    fetches.push((run_idx, target, decoder));
+                }
+            }
+        }
+        Ok(merge.with_pending_zone_fetches(fetches))
+    }
+}
+
+/// Extension trait opening a sans-IO $K$-way [`Merge<RowKey>`] over sorted Vortex file runs ordered
+/// by a multi-column (or complex-type) [`CompositeKeySpec`] powered by `vortex-row`!
+pub trait VortexCompositeMergeExt: Sized {
+    /// Opens a sans-IO $K$-way `Merge<RowKey>` over sorted Vortex files (`0..K`, oldest -> newest)
+    /// ordered by `key_spec`, coalescing all $K$ leading-column `ZonedLayout` statistics-table reads
+    /// into a single `Priority::Pioneer` wave for sound zero-decode `PassthroughZone` emission!
+    fn open_vortex_composite_runs(
+        vortex_runs: Vec<VortexMergeRun>,
+        key_spec: CompositeKeySpec,
+        proj_cols: ColMask,
+        policy: MergePolicy,
+        scheduler: Arc<IoScheduler>,
+    ) -> VortexResult<Self>;
+}
+
+impl VortexCompositeMergeExt for Merge<RowKey> {
+    fn open_vortex_composite_runs(
+        vortex_runs: Vec<VortexMergeRun>,
+        key_spec: CompositeKeySpec,
+        proj_cols: ColMask,
+        policy: MergePolicy,
+        scheduler: Arc<IoScheduler>,
+    ) -> VortexResult<Self> {
+        type PlainRun = (Arc<Plan>, Option<Vec<(Range<u64>, ZoneKeySpan<RowKey>)>>);
+        let leading_col = key_spec.leading().field;
+        let plain_runs: Vec<PlainRun> = vortex_runs
+            .iter()
+            .map(|vr| (Arc::clone(&vr.plan), None))
+            .collect();
+        let merge =
+            Merge::open_composite_runs(plain_runs, key_spec.clone(), proj_cols, policy, scheduler);
+
+        let mut fetches: Vec<(usize, ReadTarget, RunZoneSpanDecoder<RowKey>)> = Vec::new();
+        for (run_idx, vr) in vortex_runs.into_iter().enumerate() {
+            let mut parts = prepare_vortex_merge_zone_specs(
+                &vr.footer,
+                leading_col,
+                vr.object_id,
+                &vr.session,
+            )?;
+            if parts.is_empty() {
+                continue;
+            }
+            if parts.len() == 1
+                && let Some((spec, force_has_nulls)) = parts.pop()
+            {
+                let target = spec.target;
+                let ks = key_spec.clone();
+                let decoder: RunZoneSpanDecoder<RowKey> = Box::new(move |handle, _ord| {
+                    let mut spans_opt =
+                        VortexSemiJoinZones::decode_composite_leading_spec(&spec, handle, &ks)?;
+                    if force_has_nulls && let Some(ref mut spans) = spans_opt {
+                        for (_, sp) in spans {
+                            if let ZoneKeySpan::Bounded { has_nulls, .. } = sp {
+                                *has_nulls = true;
+                            }
+                        }
+                    }
+                    Ok(spans_opt)
+                });
+                fetches.push((run_idx, target, decoder));
+            } else {
+                let total_parts = parts.len();
+                let acc: Arc<parking_lot::Mutex<MultiSpecAcc<RowKey>>> =
+                    Arc::new(parking_lot::Mutex::new(MultiSpecAcc {
+                        slots: (0..total_parts).map(|_| None).collect(),
+                        remaining: total_parts,
+                    }));
+                for (part_idx, (spec, force_has_nulls)) in parts.into_iter().enumerate() {
+                    let target = spec.target;
+                    let acc_ref = Arc::clone(&acc);
+                    let ks = key_spec.clone();
+                    let decoder: RunZoneSpanDecoder<RowKey> = Box::new(move |handle, _ord| {
+                        let mut spans_opt =
+                            VortexSemiJoinZones::decode_composite_leading_spec(&spec, handle, &ks)?;
                         if force_has_nulls && let Some(ref mut spans) = spans_opt {
                             for (_, sp) in spans {
                                 if let ZoneKeySpan::Bounded { has_nulls, .. } = sp {

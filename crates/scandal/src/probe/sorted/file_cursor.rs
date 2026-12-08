@@ -146,6 +146,20 @@ impl<K: ProbeKey> SortedFileState<K> {
     /// Probes `wave` against zone bounds via persistent `ZoneGallop`, returning `(chunk_idx, key_indices)`
     /// pairs in ascending `chunk_idx` order. Never resets `ZoneGallop` across key batches!
     pub fn probe_wave(&mut self, wave: &[KeyRun<K>], order: SortOrder) -> Vec<(usize, Vec<usize>)> {
+        self.probe_wave_with_cmp(wave, order, |a, b| a.cmp_order(b, order))
+    }
+
+    /// Probes `wave` against zone bounds using a custom comparator `cmp(zone_bound, probe_key)`
+    /// (supporting leading-prefix composite `RowKey` zone bounds!).
+    pub fn probe_wave_with_cmp<F>(
+        &mut self,
+        wave: &[KeyRun<K>],
+        order: SortOrder,
+        mut cmp: F,
+    ) -> Vec<(usize, Vec<usize>)>
+    where
+        F: FnMut(&K, &K) -> std::cmp::Ordering,
+    {
         if self.chunks.is_empty() || wave.is_empty() {
             return Vec::new();
         }
@@ -165,7 +179,7 @@ impl<K: ProbeKey> SortedFileState<K> {
         for (k_idx, run) in wave.iter().enumerate() {
             let z_range = self
                 .gallop
-                .probe_key(spans, &run.key, nulls_first, |a, b| a.cmp_order(b, order));
+                .probe_key(spans, &run.key, nulls_first, |a, b| cmp(a, b));
             for z_idx in z_range {
                 self.probed_zone_flags[z_idx] = true;
                 if let Some((last_z, keys_vec)) = per_chunk.last_mut()

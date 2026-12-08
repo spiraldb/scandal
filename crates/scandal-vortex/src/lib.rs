@@ -107,7 +107,7 @@ pub use leaf::{FlatLowerer, VortexFlatLeaf};
 pub use list_pack::{ListLowerer, ListViewLowerer};
 pub use lowerer::{ChunkedLowerer, IndexedLowerer, StructLowerer};
 #[cfg(feature = "merge")]
-pub use merge::{VortexMergeExt, VortexMergeRun};
+pub use merge::{VortexCompositeMergeExt, VortexMergeExt, VortexMergeRun};
 #[cfg(feature = "merge")]
 pub use passthrough_writer::{
     PassthroughRunSource, PassthroughWriteResult, PassthroughWriteStats, VortexPassthroughWriter,
@@ -124,7 +124,8 @@ pub use registry::{
 pub use scandal::{ScanQuery, ScanQuery as VortexScanQuery};
 #[cfg(feature = "probe")]
 pub use sorted_probe::{
-    VortexSemiJoinZones, VortexSortedProbeExt, VortexZoneMetaFetch, VortexZoneMetaSpec,
+    VortexCompositeSortedProbeExt, VortexSemiJoinZones, VortexSortedProbeExt, VortexZoneMetaFetch,
+    VortexZoneMetaSpec,
 };
 pub use splits::{natural_chunk_boundaries, natural_chunk_boundaries_with_masks};
 pub use stats::{
