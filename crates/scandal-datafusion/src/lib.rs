@@ -8,17 +8,22 @@
 //!   sharing a single `Arc<Scan>` + `Arc<SharedIoPump>` + `SegmentBudget` across all `P` DataFusion
 //!   output partitions, absorbing static filters, `LIMIT` (`fetch`), TopK zone ordering, and runtime
 //!   `HashJoinExec` / `SortExec` `DynamicFilterPhysicalExpr` pushdown.
-//! - [`optimizer`] (`register_scandal_rules`): [`AggregatePushdownRule`] ([`ScandalAggExec`]),
+//! - [`optimizer`] ([`ScandalOptimizerRules::default()`] / [`SessionStateBuilderExt::with_scandal_optimizer_rules`] /
+//!   [`register_scandal_rules`]): [`ScandalUnnestRule`] ([`ScandalUnnestExec`]),
+//!   [`AggregatePushdownRule`] ([`ScandalAggExec`] & [`ScandalGroupByExec`]),
 //!   [`NestedFieldProjectionRule`], [`TopKZoneOrderRule`], and (`#[cfg(feature = "probe")]`)
 //!   `SortedProbeJoinRule` (`ScandalSortedProbeExec`).
 
 pub mod agg_exec;
+pub mod agg_pushdown;
 #[cfg(feature = "duckdb")]
 pub mod duckdb;
 pub mod exec;
 pub mod expr;
+pub mod group_by_exec;
 #[cfg(feature = "iceberg")]
 pub mod iceberg;
+pub mod nested_proj;
 pub mod optimizer;
 #[cfg(feature = "orc")]
 pub mod orc;
@@ -26,6 +31,7 @@ pub mod orc;
 pub mod probe_exec;
 pub mod provider;
 pub mod runtime;
+pub mod unnest;
 pub mod vortex_opt;
 
 pub use agg_exec::{ScandalAggExec, ScandalAggExpr, ScandalAggTelemetry};
@@ -36,12 +42,14 @@ pub use expr::{
     PushedPredicate, TranslatedFilter, contains_dynamic_filter, extract_dynamic_field_ids,
     remap_physical_expr_to_table, translate_logical_expr, translate_physical_expr,
 };
+pub use group_by_exec::ScandalGroupByExec;
 #[cfg(feature = "iceberg")]
 pub use iceberg::{IcebergDataFormat, IcebergPartitionEntry, IcebergPuffinLocation};
 #[cfg(feature = "probe")]
 pub use optimizer::SortedProbeJoinRule;
 pub use optimizer::{
-    AggregatePushdownRule, NestedFieldProjectionRule, TopKZoneOrderRule, register_scandal_rules,
+    AggregatePushdownRule, NestedFieldProjectionRule, ScandalOptimizerRules,
+    SessionStateBuilderExt, TopKZoneOrderRule, register_scandal_rules, scandal_optimizer_rules,
 };
 #[cfg(feature = "orc")]
 pub use orc::encode_orc_stripe_bytes;
@@ -54,6 +62,7 @@ pub use provider::{
 pub use runtime::DataFusionMemoryAccountant;
 pub use scandal::host::{HostScanTelemetry, IoPumpMetrics, IoPumpMode};
 pub use scandal::{HostMemoryAccountant, ScanRuntime, ScanRuntimeBuilder};
+pub use unnest::{ScandalUnnestExec, ScandalUnnestRule};
 pub use vortex_opt::{
     DEFAULT_LATE_MATERIALIZE_MAX_ROWS, ScandalVortexSource, VortexAggregatePushdownRule,
     VortexScanV3RewriteRule, VortexTopKOptimizeRule, VortexUnnestOptimizeRule,

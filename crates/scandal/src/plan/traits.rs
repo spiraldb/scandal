@@ -5,7 +5,6 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use vortex_array::ArrayRef;
 use vortex_array::aggregate_fn::fns::count::Count;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
@@ -18,6 +17,7 @@ pub use vortex_array::aggregate_fn::{
     AggregateFnRef, AggregateFnSatisfaction, AggregateFnVTable, AggregateFnVTableExt,
     DynAccumulator, EmptyOptions as AggregateEmptyOptions, NumericalAggregateOpts,
 };
+use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
 pub use vortex_array::dtype::{Field, FieldMask, FieldName, FieldPath, FieldPathSet};
@@ -32,7 +32,8 @@ pub use vortex_array::scalar_fn::{
     Arity, ChildName, EmptyOptions as ScalarEmptyOptions, ExecutionArgs, ScalarFnExecutionResult,
     ScalarFnId, ScalarFnVTable, ScalarFnVTableExt,
 };
-use vortex_error::{VortexResult, vortex_bail};
+use vortex_array::{ArrayRef, Columnar, ExecutionCtx, IntoArray};
+use vortex_error::{VortexResult, vortex_bail, vortex_err};
 pub use vortex_expr::{
     ArrayExprExt, Expression, Lambda, ScalarFnExprExt, and, and_collect, bound, cast, checked_add,
     col, compare, compare_with_mode, eq, get_item, gt, gt_eq, is_not_null, lit, lt, lt_eq, mask,
@@ -47,13 +48,15 @@ pub use vortex_functions::expr::{
     between, case_when, dynamic, dynamic_expression, ilike, in_list, in_list_of, is_nan, is_null,
     like, list_contains, list_transform, not_ilike, not_like, select, select_exclude,
 };
+use vortex_session::VortexSession;
+use vortex_session::registry::CachedId;
 
+pub use super::unnest::{UnnestNullHandling, UnnestSpec};
 pub use crate::io::IoRequest;
 use crate::io::{IoScheduler, IoScope, IoSession, ReadTarget};
 pub use crate::kernel::{RowSet, SortOrder};
 use crate::morsel::{CanonicalSlots, ColumnCache};
 use crate::plan::Plan;
-pub use super::unnest::{UnnestNullHandling, UnnestSpec};
 
 /// Identifier for shared dictionary values across morsels.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -1083,6 +1086,10 @@ impl AggRequest {
             return satisfy_extremum_from_zone_stats(st, zone_rows, dt, opts.skip_nans, true);
         }
 
+        if let Some(opts) = self.func.as_opt::<TotalOrderFloatExtremum>() {
+            return satisfy_total_order_float_from_zone_stats(st, zone_rows, dt, opts.is_max);
+        }
+
         let is_sum_v2 = self.func.is::<SumV2>();
         if let Some(opts) = self
             .func
@@ -1195,6 +1202,50 @@ fn satisfy_extremum_from_zone_stats(
     } else {
         st.min.as_ref()?
     };
+    if dt.is_float() && is_float_zero_scalar(bound) {
+        return None;
+    }
+    let nullable_bound = bound.clone().into_nullable();
+    if nullable_bound.dtype() == &nullable_dt {
+        Some(nullable_bound)
+    } else {
+        nullable_bound.cast(&nullable_dt).ok()
+    }
+}
+
+fn is_float_zero_scalar(s: &Scalar) -> bool {
+    let Some(prim) = s.as_primitive_opt() else {
+        return false;
+    };
+    match prim.pvalue() {
+        Some(PValue::F16(v)) => v.to_f32() == 0.0,
+        Some(PValue::F32(v)) => v == 0.0,
+        Some(PValue::F64(v)) => v == 0.0,
+        _ => false,
+    }
+}
+
+fn satisfy_total_order_float_from_zone_stats(
+    st: &crate::compile::ZoneStats,
+    zone_rows: u64,
+    dt: &DType,
+    is_max: bool,
+) -> Option<Scalar> {
+    let nullable_dt = dt.as_nullable();
+    if st.null_count == Some(zone_rows) {
+        return Some(Scalar::null(nullable_dt));
+    }
+    if !st.is_exact || st.nan_count != Some(0) {
+        return None;
+    }
+    let bound = if is_max {
+        st.max.as_ref()?
+    } else {
+        st.min.as_ref()?
+    };
+    if is_float_zero_scalar(bound) {
+        return None;
+    }
     let nullable_bound = bound.clone().into_nullable();
     if nullable_bound.dtype() == &nullable_dt {
         Some(nullable_bound)
@@ -1656,4 +1707,284 @@ pub trait DeleteSource: Send + Sync + fmt::Debug + 'static {
         surviving: &RowSet,
         io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<RowSet>>;
+}
+
+/// Options for [`TotalOrderFloatExtremum`] (`f32::total_cmp` / `f64::total_cmp` `MIN` and `MAX`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TotalOrderFloatOpts {
+    /// `true` for IEEE-754 `totalOrder` `MAX` (`NaN` greatest), `false` for `MIN` (`-Inf` smallest).
+    pub is_max: bool,
+    /// `true` when input/output type is `Float32`, `false` for `Float64`.
+    pub is_f32: bool,
+}
+
+impl fmt::Display for TotalOrderFloatOpts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}_{}",
+            if self.is_max { "max" } else { "min" },
+            if self.is_f32 { "f32" } else { "f64" }
+        )
+    }
+}
+
+/// Partial state for [`TotalOrderFloatExtremum`].
+#[derive(Copy, Clone, Debug)]
+pub enum TotalOrderFloatPartial {
+    /// No non-null values observed yet.
+    Empty,
+    /// Best `f32` value observed so far under `f32::total_cmp`.
+    F32(f32),
+    /// Best `f64` value observed so far under `f64::total_cmp`.
+    F64(f64),
+}
+
+/// Host `AggregateFnVTable` implementing Arrow / DataFusion / DuckDB IEEE-754 `totalOrder`
+/// `MIN` and `MAX` (`-Inf < finite < -0.0 < +0.0 < +Inf < +NaN`).
+#[derive(Clone, Debug)]
+pub struct TotalOrderFloatExtremum;
+
+impl TotalOrderFloatExtremum {
+    fn update_f32(slot: &mut TotalOrderFloatPartial, v: f32, is_max: bool) {
+        match slot {
+            TotalOrderFloatPartial::Empty => *slot = TotalOrderFloatPartial::F32(v),
+            TotalOrderFloatPartial::F32(cur) => {
+                if (is_max && v.total_cmp(cur).is_gt()) || (!is_max && v.total_cmp(cur).is_lt()) {
+                    *cur = v;
+                }
+            }
+            TotalOrderFloatPartial::F64(cur) => {
+                let vf = f64::from(v);
+                if (is_max && vf.total_cmp(cur).is_gt()) || (!is_max && vf.total_cmp(cur).is_lt()) {
+                    *cur = vf;
+                }
+            }
+        }
+    }
+
+    fn update_f64(slot: &mut TotalOrderFloatPartial, v: f64, is_max: bool) {
+        match slot {
+            TotalOrderFloatPartial::Empty => *slot = TotalOrderFloatPartial::F64(v),
+            TotalOrderFloatPartial::F64(cur) => {
+                if (is_max && v.total_cmp(cur).is_gt()) || (!is_max && v.total_cmp(cur).is_lt()) {
+                    *cur = v;
+                }
+            }
+            TotalOrderFloatPartial::F32(cur) => {
+                let cur64 = f64::from(*cur);
+                let next = if (is_max && v.total_cmp(&cur64).is_gt())
+                    || (!is_max && v.total_cmp(&cur64).is_lt())
+                {
+                    v
+                } else {
+                    cur64
+                };
+                *slot = TotalOrderFloatPartial::F64(next);
+            }
+        }
+    }
+}
+
+impl AggregateFnVTable for TotalOrderFloatExtremum {
+    type Options = TotalOrderFloatOpts;
+    type Partial = TotalOrderFloatPartial;
+
+    fn id(&self) -> AggregateFnId {
+        static ID: CachedId = CachedId::new("scandal.total_order_float_extremum");
+        *ID
+    }
+
+    fn serialize(&self, options: &Self::Options) -> VortexResult<Option<Vec<u8>>> {
+        Ok(Some(vec![
+            u8::from(options.is_max),
+            u8::from(options.is_f32),
+        ]))
+    }
+
+    fn deserialize(
+        &self,
+        metadata: &[u8],
+        _session: &VortexSession,
+    ) -> VortexResult<Self::Options> {
+        if metadata.len() != 2 {
+            vortex_bail!(
+                "invalid TotalOrderFloatOpts metadata length {}",
+                metadata.len()
+            );
+        }
+        Ok(TotalOrderFloatOpts {
+            is_max: metadata[0] != 0,
+            is_f32: metadata[1] != 0,
+        })
+    }
+
+    fn return_dtype(&self, options: &Self::Options, input_dtype: &DType) -> Option<DType> {
+        match input_dtype {
+            DType::Primitive(PType::F32, _) if options.is_f32 => {
+                Some(DType::Primitive(PType::F32, Nullability::Nullable))
+            }
+            DType::Primitive(PType::F32 | PType::F64, _) => Some(DType::Primitive(
+                if options.is_f32 {
+                    PType::F32
+                } else {
+                    PType::F64
+                },
+                Nullability::Nullable,
+            )),
+            _ => None,
+        }
+    }
+
+    fn partial_dtype(&self, options: &Self::Options, input_dtype: &DType) -> Option<DType> {
+        self.return_dtype(options, input_dtype)
+    }
+
+    fn empty_partial(
+        &self,
+        _args: AggregateArgs<'_, Self::Options>,
+    ) -> VortexResult<Self::Partial> {
+        Ok(TotalOrderFloatPartial::Empty)
+    }
+
+    fn partial_from_scalar(
+        &self,
+        args: AggregateArgs<'_, Self::Options>,
+        scalar: &Scalar,
+    ) -> VortexResult<Self::Partial> {
+        if scalar.is_null() {
+            return Ok(TotalOrderFloatPartial::Empty);
+        }
+        let prim = scalar
+            .as_primitive_opt()
+            .ok_or_else(|| vortex_err!("expected float scalar, got {}", scalar.dtype()))?;
+        match prim.pvalue() {
+            Some(PValue::F32(v)) => Ok(if args.options.is_f32 {
+                TotalOrderFloatPartial::F32(v)
+            } else {
+                TotalOrderFloatPartial::F64(f64::from(v))
+            }),
+            #[expect(clippy::cast_possible_truncation)]
+            Some(PValue::F64(v)) => Ok(if args.options.is_f32 {
+                TotalOrderFloatPartial::F32(v as f32)
+            } else {
+                TotalOrderFloatPartial::F64(v)
+            }),
+            other => vortex_bail!("expected f32/f64 pvalue, got {other:?}"),
+        }
+    }
+
+    fn merge_partials(
+        &self,
+        args: AggregateArgs<'_, Self::Options>,
+        mut first: Self::Partial,
+        second: Self::Partial,
+    ) -> VortexResult<Self::Partial> {
+        match second {
+            TotalOrderFloatPartial::Empty => {}
+            TotalOrderFloatPartial::F32(v) => Self::update_f32(&mut first, v, args.options.is_max),
+            TotalOrderFloatPartial::F64(v) => Self::update_f64(&mut first, v, args.options.is_max),
+        }
+        Ok(first)
+    }
+
+    #[expect(clippy::cast_possible_truncation)]
+    fn to_scalar(
+        &self,
+        args: AggregateArgs<'_, Self::Options>,
+        partial: &Self::Partial,
+    ) -> VortexResult<Scalar> {
+        let ptype = if args.options.is_f32 {
+            PType::F32
+        } else {
+            PType::F64
+        };
+        match *partial {
+            TotalOrderFloatPartial::Empty => {
+                Ok(Scalar::null(DType::Primitive(ptype, Nullability::Nullable)))
+            }
+            TotalOrderFloatPartial::F32(v) => Ok(if args.options.is_f32 {
+                Scalar::primitive(v, Nullability::Nullable)
+            } else {
+                Scalar::primitive(f64::from(v), Nullability::Nullable)
+            }),
+            TotalOrderFloatPartial::F64(v) => Ok(if args.options.is_f32 {
+                Scalar::primitive(v as f32, Nullability::Nullable)
+            } else {
+                Scalar::primitive(v, Nullability::Nullable)
+            }),
+        }
+    }
+
+    fn is_saturated(
+        &self,
+        _args: AggregateArgs<'_, Self::Options>,
+        _partial: &Self::Partial,
+    ) -> bool {
+        false
+    }
+
+    fn accumulate(
+        &self,
+        args: AggregateArgs<'_, Self::Options>,
+        partial: &mut Self::Partial,
+        batch: &Columnar,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<()> {
+        let col_arr = match batch {
+            Columnar::Canonical(c) => c.clone().into_array(),
+            Columnar::Constant(c) => c.clone().into_array(),
+        };
+        let len = col_arr.len();
+        if len == 0 {
+            return Ok(());
+        }
+        let valid_mask = col_arr.validity()?.execute_mask(len, ctx)?;
+        let all_valid = valid_mask.all_true();
+        let prim = col_arr.execute::<PrimitiveArray>(ctx)?;
+        let is_max = args.options.is_max;
+        match prim.ptype() {
+            PType::F32 => {
+                for (idx, &v) in prim.as_slice::<f32>().iter().enumerate() {
+                    if all_valid || valid_mask.value(idx) {
+                        if args.options.is_f32 {
+                            Self::update_f32(partial, v, is_max);
+                        } else {
+                            Self::update_f64(partial, f64::from(v), is_max);
+                        }
+                    }
+                }
+            }
+            #[expect(clippy::cast_possible_truncation)]
+            PType::F64 => {
+                for (idx, &v) in prim.as_slice::<f64>().iter().enumerate() {
+                    if all_valid || valid_mask.value(idx) {
+                        if args.options.is_f32 {
+                            Self::update_f32(partial, v as f32, is_max);
+                        } else {
+                            Self::update_f64(partial, v, is_max);
+                        }
+                    }
+                }
+            }
+            other => vortex_bail!("unexpected ptype {other} for TotalOrderFloatExtremum"),
+        }
+        Ok(())
+    }
+
+    fn finalize(
+        &self,
+        _args: AggregateArgs<'_, Self::Options>,
+        states: ArrayRef,
+    ) -> VortexResult<ArrayRef> {
+        Ok(states)
+    }
+
+    fn finalize_scalar(
+        &self,
+        args: AggregateArgs<'_, Self::Options>,
+        partial: &Self::Partial,
+    ) -> VortexResult<Scalar> {
+        self.to_scalar(args, partial)
+    }
 }
