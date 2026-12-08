@@ -17,7 +17,6 @@ pub use combinators::{
 };
 pub use indexed::IndexedSplit;
 pub use query::ScanQuery;
-pub use unnest::{UnnestNullHandling, UnnestSpec};
 pub use traits::{
     Accumulator, AccumulatorRef, AggRequest, AggregateArgs, AggregateDTypes, AggregateEmptyOptions,
     AggregateFn, AggregateFnId, AggregateFnRef, AggregateFnSatisfaction, AggregateFnVTable,
@@ -30,12 +29,14 @@ pub use traits::{
     NestedNode, NumericOperator, NumericalAggregateOpts, PlanSequence, PreloadedDeletes,
     ReadBuffers, RowSet, ScalarCompareMode, ScalarEmptyOptions, ScalarFnExecutionResult,
     ScalarFnExprExt, ScalarFnId, ScalarFnVTable, ScalarFnVTableExt, SeekGranularity, ShareId,
-    SlotId, SortOrder, StrictComparison, UpperBound, ZoneBounds, ZoneMask, and, and_collect, between, bound, case_when, cast, checked_add, col, compare,
-    compare_with_mode, dynamic, dynamic_expression, eq, get_item, gt, gt_eq, ilike, in_list,
-    in_list_of, is_nan, is_not_null, is_null, like, list_contains, list_transform, lit, lt, lt_eq,
-    mask, not, not_eq, not_ilike, not_like, numeric, or, or_collect, pack, root, select,
-    select_exclude, var,
+    SlotId, SortOrder, StrictComparison, TotalOrderFloatExtremum, TotalOrderFloatOpts,
+    TotalOrderFloatPartial, UpperBound, ZoneBounds, ZoneMask, and, and_collect, between, bound,
+    case_when, cast, checked_add, col, compare, compare_with_mode, dynamic, dynamic_expression, eq,
+    get_item, gt, gt_eq, ilike, in_list, in_list_of, is_nan, is_not_null, is_null, like,
+    list_contains, list_transform, lit, lt, lt_eq, mask, not, not_eq, not_ilike, not_like, numeric,
+    or, or_collect, pack, root, select, select_exclude, var,
 };
+pub use unnest::{UnnestNullHandling, UnnestSpec};
 
 /// ABA-safe identity map/set key pinning an [`Arc<T>`] for the key's entire lifetime.
 ///
@@ -224,9 +225,9 @@ impl Plan {
     #[must_use]
     pub fn dtype(&self) -> &DType {
         match self {
-            Self::Concat { dtype, .. }
-            | Self::Dict { dtype, .. }
-            | Self::List { dtype, .. } => dtype,
+            Self::Concat { dtype, .. } | Self::Dict { dtype, .. } | Self::List { dtype, .. } => {
+                dtype
+            }
             Self::Sequence(seq) => seq.dtype(),
             Self::Struct { fields, .. } => fields.dtype(),
             Self::Indexed { data, .. } | Self::Deleted { data, .. } => data.dtype(),

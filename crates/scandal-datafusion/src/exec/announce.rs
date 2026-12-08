@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::task::Poll;
 
+use crate::expr::DynamicValue;
 use arrow_schema::SortOptions;
 use datafusion::common::{DataFusionError, Result as DFResult};
 use futures::future::BoxFuture;
@@ -13,21 +14,20 @@ use parking_lot::RwLock;
 use rustc_hash::{FxHashMap, FxHashSet};
 use scandal::compile::{Blueprint, CompiledConjunct, ZoneStats};
 use scandal::host::SharedIoPump;
-use crate::expr::DynamicValue;
 use scandal::io::{
-    ByteRead, IoIntent, IoRequest, IoScheduler, IoScope, ObjectId, Priority, ReadBatchBuilder, ReadBatchStep, ReadTarget,
+    ByteRead, IoIntent, IoRequest, IoScheduler, IoScope, ObjectId, Priority, ReadBatchBuilder,
+    ReadBatchStep, ReadTarget,
 };
 use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, ColMask,
     EvidenceSource, Field, FieldId, FieldMask, FieldMaskOps, IoCx, LeafNode,
-    NumericalAggregateOpts, Plan, ReadBuffers, RowSet, SeekGranularity, ZoneBounds, ZoneMask,
+    NumericalAggregateOpts, Plan, ReadBuffers, RowSet, ScanQuery, SeekGranularity, ZoneBounds,
+    ZoneMask,
 };
-use scandal_parquet::{
-    ParquetLazyFileNode, ParquetMetadataLoader, ParquetPlanBuilder,
-};
+use scandal_parquet::{ParquetLazyFileNode, ParquetMetadataLoader, ParquetPlanBuilder};
 use scandal_vortex::{
-    DEFAULT_VORTEX_MORSEL_ROWS, VortexLazyTableFile, VortexLowerCx,
-    VortexLowererRegistry, VortexPlanBuilder, VortexSharedState, VortexZonePruner,
+    DEFAULT_VORTEX_MORSEL_ROWS, VortexLazyTableFile, VortexLowerCx, VortexLowererRegistry,
+    VortexPlanBuilder, VortexSharedState, VortexZonePruner,
 };
 use vortex_array::ArrayRef;
 use vortex_array::VortexSessionExecute;
@@ -50,8 +50,7 @@ use vortex_layout::segments::{SegmentFuture, SegmentId, SegmentSource};
 use vortex_session::VortexSession;
 
 use crate::provider::{
-    CachedVortexZoneBounds, ScandalFormat, VortexZoneStatEntry,
-    drive_with_pump, vortex_to_df_err,
+    CachedVortexZoneBounds, ScandalFormat, VortexZoneStatEntry, drive_with_pump, vortex_to_df_err,
 };
 
 // Combined `scandal` worker telemetry and `SharedIoPump` I/O wake-lag diagnostics for a [`ScandalExec`].
@@ -360,6 +359,7 @@ pub(super) async fn wrap_vortex_dynamic_zones(
     open_conjuncts: &[CompiledConjunct],
     has_open_dyn: bool,
     dyn_cols: &[FieldId],
+    scan_query: Option<Arc<ScanQuery>>,
     target_morsel_rows: Option<u64>,
     prefer_natural_chunks: bool,
     one_zone_per_morsel: bool,
@@ -594,12 +594,19 @@ pub(super) async fn wrap_vortex_dynamic_zones(
             } else {
                 false
             };
+            let min_widened = lo.as_ref().map(ZoneStats::widen_min_zero);
+            let max_widened = hi.as_ref().map(ZoneStats::widen_max_zero);
+            let float_zero_widened = is_float_col && (min_widened != lo || max_widened != hi);
             let zone_stats = ZoneStats {
-                min: lo.as_ref().map(ZoneStats::widen_min_zero),
-                max: hi.as_ref().map(ZoneStats::widen_max_zero),
+                min: min_widened,
+                max: max_widened,
                 null_count,
                 nan_count: (!has_nan).then_some(0),
-                is_exact: !min_trunc && !max_trunc && lo.is_some() && hi.is_some(),
+                is_exact: !min_trunc
+                    && !max_trunc
+                    && !float_zero_widened
+                    && lo.is_some()
+                    && hi.is_some(),
             };
             bounds_vec.push(VortexZoneStatEntry {
                 min: lo,
@@ -644,6 +651,7 @@ pub(super) async fn wrap_vortex_dynamic_zones(
         next_share_id,
     )
     .with_target_morsel_rows(target_morsel_rows)
+    .with_scan_query(scan_query)
     .with_window_and_state(None, shared_state);
 
     let base_zl = finest_zone_len.unwrap_or(8_192).max(1);
@@ -848,6 +856,8 @@ pub(super) async fn expand_single_lazy_file(
     blueprint: &Arc<Blueprint>,
     open_cols: &ColMask,
     zone_cols: &[FieldId],
+    extra_dict_cols: &[FieldId],
+    scan_query: Option<Arc<ScanQuery>>,
     cfg_morsel: Option<u64>,
     one_zone: bool,
     is_cloud_coalesced: bool,
@@ -859,7 +869,12 @@ pub(super) async fn expand_single_lazy_file(
     match format {
         ScandalFormat::Parquet => {
             let len = file_len.unwrap_or(0);
-            if zone_cols.is_empty() && !one_zone && cfg_morsel.is_none() && !is_cloud_coalesced {
+            if zone_cols.is_empty()
+                && extra_dict_cols.is_empty()
+                && !one_zone
+                && cfg_morsel.is_none()
+                && !is_cloud_coalesced
+            {
                 let loader = ParquetMetadataLoader::new(object_id, len);
                 let lazy_node = Plan::Lazy(Arc::new(ParquetLazyFileNode::new(
                     loader,
@@ -877,7 +892,10 @@ pub(super) async fn expand_single_lazy_file(
                     .map_err(vortex_to_df_err)
             } else {
                 let mut builder = ParquetPlanBuilder::new(session.clone(), object_id)
-                    .with_dict_pushdown_cols(eligible_dict_pushdown_cols(&blueprint.conjuncts));
+                    .with_dict_pushdown_cols(eligible_dict_pushdown_cols_with_extra(
+                        &blueprint.conjuncts,
+                        extra_dict_cols,
+                    ));
                 if one_zone {
                     builder = builder.with_target_morsel_rows(Some(1));
                 } else if let Some(rows) = cfg_morsel {
@@ -899,7 +917,11 @@ pub(super) async fn expand_single_lazy_file(
                 None if is_cloud_coalesced => None,
                 None => Some(DEFAULT_VORTEX_MORSEL_ROWS),
             };
-            if zone_cols.is_empty() && blueprint.conjuncts.is_empty() && !one_zone {
+            if zone_cols.is_empty()
+                && scan_query.is_none()
+                && blueprint.conjuncts.is_empty()
+                && !one_zone
+            {
                 let qp = Arc::new(
                     scandal_vortex::VortexQueryPlan::compile_project_with_session(
                         None,
@@ -925,7 +947,8 @@ pub(super) async fn expand_single_lazy_file(
                     .map_err(vortex_to_df_err)
             } else {
                 let builder = VortexPlanBuilder::new(session.clone(), object_id)
-                    .with_target_morsel_rows(target_rows);
+                    .with_target_morsel_rows(target_rows)
+                    .with_scan_query(scan_query.clone());
                 let (footer, static_plan) = drive_with_pump(
                     builder.open_pruned_sans_io(file_len, &blueprint.conjuncts, &mut io_cx),
                     pump,
@@ -947,6 +970,7 @@ pub(super) async fn expand_single_lazy_file(
                         &blueprint.conjuncts,
                         false,
                         zone_cols,
+                        scan_query,
                         target_rows,
                         cfg_morsel.is_none(),
                         one_zone,
@@ -963,6 +987,67 @@ pub(super) async fn expand_single_lazy_file(
             "Unsupported lazy file format: {other:?}"
         ))),
     }
+}
+
+#[derive(Clone, Debug)]
+enum TopKZoneBound {
+    Known(DynamicValue),
+    Float(f64),
+    AllNull,
+}
+
+fn cmp_topk_zone_bound(
+    a: &TopKZoneBound,
+    b: &TopKZoneBound,
+    opts: SortOptions,
+) -> std::cmp::Ordering {
+    match (a, b) {
+        (TopKZoneBound::AllNull, TopKZoneBound::AllNull) => std::cmp::Ordering::Equal,
+        // Under NULLS LAST (`!opts.nulls_first`), proven all-NULL zones belong strictly after
+        // every zone containing non-null candidates!
+        (TopKZoneBound::AllNull, _) => {
+            if opts.nulls_first {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Greater
+            }
+        }
+        (_, TopKZoneBound::AllNull) => {
+            if opts.nulls_first {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Less
+            }
+        }
+        (TopKZoneBound::Float(fa), TopKZoneBound::Float(fb)) => {
+            let cmp = fa.total_cmp(fb);
+            if opts.descending { cmp.reverse() } else { cmp }
+        }
+        (TopKZoneBound::Known(va), TopKZoneBound::Known(vb)) => {
+            let cmp = va
+                .partial_cmp_value(vb)
+                .unwrap_or(std::cmp::Ordering::Equal);
+            if opts.descending { cmp.reverse() } else { cmp }
+        }
+        _ => std::cmp::Ordering::Equal,
+    }
+}
+
+fn topk_bound_from_scalar(sc: &Scalar) -> Option<TopKZoneBound> {
+    if sc.is_null() {
+        return Some(TopKZoneBound::AllNull);
+    }
+    let storage = sc
+        .as_extension_opt()
+        .map(|e| e.to_storage_scalar())
+        .unwrap_or_else(|| sc.clone());
+    if storage.dtype().is_float()
+        && let Some(p) = storage.as_primitive_opt()
+        && let Some(v) = p.as_::<f64>()
+    {
+        return Some(TopKZoneBound::Float(v));
+    }
+    DynamicValue::from_scalar(&storage).map(TopKZoneBound::Known)
 }
 
 pub(super) async fn reorder_plan_zones_for_topk(
@@ -993,10 +1078,10 @@ pub(super) async fn reorder_plan_zones_for_topk(
     let mut sess = scheduler.session(&scope);
     let mut io_cx = IoCx::new(scheduler, &mut sess, Some(&scope));
 
-    let mut keyed: Vec<(Option<DynamicValue>, bool, usize, Arc<Plan>)> =
+    let mut keyed: Vec<(Option<TopKZoneBound>, bool, usize, Arc<Plan>)> =
         Vec::with_capacity(units.len());
     for (orig_idx, unit) in units.into_iter().enumerate() {
-        let mut extreme: Option<DynamicValue> = None;
+        let mut extreme: Option<TopKZoneBound> = None;
         let mut may_have_null = false;
         if let Plan::Indexed { data, evidence } = unit.as_ref() {
             let nzones = evidence.zone_bounds().len();
@@ -1015,26 +1100,31 @@ pub(super) async fn reorder_plan_zones_for_topk(
                         drive_with_pump(evidence.eval_aggregate(&req, &mask, &mut io_cx), pump)
                             .await
                 {
-                    for sc in partials.into_iter().flatten() {
-                        let dv_opt = if let Some(ext) = sc.as_extension_opt() {
-                            DynamicValue::from_scalar(&ext.to_storage_scalar())
-                        } else {
-                            DynamicValue::from_scalar(&sc)
+                    let mut all_zones_known = partials.len() == nzones;
+                    for part_opt in partials {
+                        let Some(sc) = part_opt else {
+                            all_zones_known = false;
+                            break;
                         };
-                        if let Some(dv) = dv_opt {
-                            extreme = Some(match extreme {
-                                None => dv,
-                                Some(cur) => {
-                                    let better = if opts.descending {
-                                        dv.partial_cmp_value(&cur)
-                                            == Some(std::cmp::Ordering::Greater)
-                                    } else {
-                                        dv.partial_cmp_value(&cur) == Some(std::cmp::Ordering::Less)
-                                    };
-                                    if better { dv } else { cur }
+                        let Some(cand) = topk_bound_from_scalar(&sc) else {
+                            all_zones_known = false;
+                            break;
+                        };
+                        extreme = Some(match extreme {
+                            None => cand,
+                            Some(cur) => {
+                                if cmp_topk_zone_bound(&cand, &cur, opts)
+                                    == std::cmp::Ordering::Less
+                                {
+                                    cand
+                                } else {
+                                    cur
                                 }
-                            });
-                        }
+                            }
+                        });
+                    }
+                    if !all_zones_known {
+                        extreme = None;
                     }
                 }
                 if opts.nulls_first {
@@ -1084,13 +1174,7 @@ pub(super) async fn reorder_plan_zones_for_topk(
             (None, Some(_)) => std::cmp::Ordering::Less,
             (Some(_), None) => std::cmp::Ordering::Greater,
             (None, None) => a.2.cmp(&b.2),
-            (Some(va), Some(vb)) => {
-                let cmp = va
-                    .partial_cmp_value(vb)
-                    .unwrap_or(std::cmp::Ordering::Equal);
-                let dir_cmp = if opts.descending { cmp.reverse() } else { cmp };
-                dir_cmp.then_with(|| a.2.cmp(&b.2))
-            }
+            (Some(va), Some(vb)) => cmp_topk_zone_bound(va, vb, opts).then_with(|| a.2.cmp(&b.2)),
         }
     });
 
@@ -1185,12 +1269,15 @@ pub(super) fn union_vortex_zone_bounds(
     } else {
         None
     };
+    let min_widened = min_out.as_ref().map(ZoneStats::widen_min_zero);
+    let max_widened = max_out.as_ref().map(ZoneStats::widen_max_zero);
+    let float_zero_widened = min_widened != min_out || max_widened != max_out;
     let zone_stats = ZoneStats {
-        min: min_out.as_ref().map(ZoneStats::widen_min_zero),
-        max: max_out.as_ref().map(ZoneStats::widen_max_zero),
+        min: min_widened,
+        max: max_widened,
         null_count: total_nc,
         nan_count: (!any_nan).then_some(0),
-        is_exact: all_exact && min_out.is_some() && max_out.is_some(),
+        is_exact: all_exact && !float_zero_widened && min_out.is_some() && max_out.is_some(),
     };
     Some(VortexZoneStatEntry {
         min: min_out,

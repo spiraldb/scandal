@@ -1,15 +1,15 @@
-//! DataFusion 56 [`ExecutionPlan`] (`ScandalAggExec`) executing ungrouped `COUNT(*)`, `COUNT(col)`,
-//! `MIN(col)`, `MAX(col)`, and `SUM(col)` via open Vortex v3 `AggRequest` + `AccumulatorRef`
-//! (`ScanAggState` + `Emit::Aggregate`), folding satisfied zones in 0 leaf I/O and scanning only
-//! uncertain/fallback zones.
+//! DataFusion 56 [`ExecutionPlan`] (`ScandalAggExec`) executing ungrouped `COUNT(*)`, `COUNT(expr)`,
+//! `MIN(expr)`, `MAX(expr)`, `SUM(expr)`, and `AVG(expr)` via open Vortex v3 `AggRequest` +
+//! `AccumulatorRef` (`ScanAggState` + `Emit::Aggregate`), folding satisfied zones in 0 leaf I/O
+//! and scanning only uncertain/fallback zones.
 
 use std::cmp::Ordering as CmpOrdering;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use arrow_array::{ArrayRef as ArrowArrayRef, RecordBatch};
-use arrow_schema::{DataType, SchemaRef};
+use arrow_array::{ArrayRef as ArrowArrayRef, Int64Array, RecordBatch, UInt64Array};
+use arrow_schema::{DataType, SchemaRef, TimeUnit};
 use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{DataFusionError, Result as DFResult, ScalarValue, Statistics};
@@ -27,10 +27,10 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use scandal::compile::{Blueprint, EvidenceEvaluator};
 use scandal::host::SharedIoPump;
-use crate::expr::DynamicValue;
 use scandal::io::IoScheduler;
 use scandal::plan::{
-    AggRequest, AggregateFnVTableExt, FieldId, IoCx, NumericalAggregateOpts, Plan, ZoneMask,
+    AggRequest, AggregateFnRef, AggregateFnVTableExt, FieldId, IoCx, NumericalAggregateOpts, Plan,
+    TotalOrderFloatExtremum, TotalOrderFloatOpts, ZoneMask,
 };
 use scandal::scan::{OrderMode, Scan, ScanAggState};
 use scandal::split::WindowedPlan;
@@ -41,12 +41,13 @@ use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::{PValue, Scalar};
 use vortex_arrow::ArrowSessionExt;
 use vortex_error::VortexError;
+use vortex_expr::Expression;
 
 use crate::exec::ScandalExec;
-use crate::expr::PushedPredicate;
+use crate::expr::{DynamicValue, PushedPredicate};
 use crate::provider::{drive_with_pump, vortex_to_df_err};
 
-/// Supported pushdown aggregate descriptor lowered onto [`ScandalAggExec`].
+/// Supported pushdown aggregate descriptor lowered onto [`ScandalAggExec`] and [`ScandalGroupByExec`](crate::ScandalGroupByExec).
 #[derive(Clone, Debug)]
 pub enum ScandalAggExpr {
     /// `COUNT(*)` / `COUNT(1)`.
@@ -56,10 +57,26 @@ pub enum ScandalAggExpr {
         /// Unprojected table column index.
         col: FieldId,
     },
+    /// `COUNT(expr)` over an arbitrary non-distinct scalar expression.
+    CountExpr {
+        /// Open Vortex scalar expression in `table_schema` coordinates.
+        expr: Expression,
+        /// Referenced top-level table columns.
+        cols: Arc<[FieldId]>,
+    },
     /// `MIN(col)` with target Arrow output type.
     Min {
         /// Unprojected table column index.
         col: FieldId,
+        /// Output Arrow data type.
+        data_type: DataType,
+    },
+    /// `MIN(expr)` over an arbitrary scalar expression.
+    MinExpr {
+        /// Open Vortex scalar expression in `table_schema` coordinates.
+        expr: Expression,
+        /// Referenced top-level table columns.
+        cols: Arc<[FieldId]>,
         /// Output Arrow data type.
         data_type: DataType,
     },
@@ -70,6 +87,15 @@ pub enum ScandalAggExpr {
         /// Output Arrow data type.
         data_type: DataType,
     },
+    /// `MAX(expr)` over an arbitrary scalar expression.
+    MaxExpr {
+        /// Open Vortex scalar expression in `table_schema` coordinates.
+        expr: Expression,
+        /// Referenced top-level table columns.
+        cols: Arc<[FieldId]>,
+        /// Output Arrow data type.
+        data_type: DataType,
+    },
     /// `SUM(col)` with target Arrow output type (`Int64`, `UInt64`, or `Float64`).
     Sum {
         /// Unprojected table column index.
@@ -77,50 +103,249 @@ pub enum ScandalAggExpr {
         /// Output Arrow data type.
         data_type: DataType,
     },
+    /// `SUM(expr)` over an arbitrary scalar expression.
+    SumExpr {
+        /// Open Vortex scalar expression in `table_schema` coordinates.
+        expr: Expression,
+        /// Referenced top-level table columns.
+        cols: Arc<[FieldId]>,
+        /// Output Arrow data type.
+        data_type: DataType,
+    },
+    /// `AVG(expr)` in `AggregateMode::Partial` (`[count: UInt64, sum: Float64]`).
+    AvgPartial {
+        /// Open Vortex scalar expression in `table_schema` coordinates.
+        expr: Expression,
+        /// Direct top-level column if `expr` is a bare column (enabling 0-I/O zone folding).
+        col: Option<FieldId>,
+        /// Referenced top-level table columns.
+        cols: Arc<[FieldId]>,
+        /// Whether the input expression is provably non-nullable (`COUNT(*)` fast path).
+        non_null: bool,
+    },
+    /// `AVG(expr)` in `AggregateMode::Single` (`Float64`).
+    AvgSingle {
+        /// Open Vortex scalar expression in `table_schema` coordinates.
+        expr: Expression,
+        /// Direct top-level column if `expr` is a bare column (enabling 0-I/O zone folding).
+        col: Option<FieldId>,
+        /// Referenced top-level table columns.
+        cols: Arc<[FieldId]>,
+        /// Whether the input expression is provably non-nullable (`COUNT(*)` fast path).
+        non_null: bool,
+    },
 }
 
 impl ScandalAggExpr {
-    /// Referenced table column, if any.
+    /// Referenced direct single table column, if any.
     #[must_use]
     pub const fn column(&self) -> Option<FieldId> {
         match self {
-            Self::CountStar => None,
+            Self::CountStar
+            | Self::CountExpr { .. }
+            | Self::MinExpr { .. }
+            | Self::MaxExpr { .. }
+            | Self::SumExpr { .. } => None,
             Self::CountCol { col }
             | Self::Min { col, .. }
             | Self::Max { col, .. }
             | Self::Sum { col, .. } => Some(*col),
+            Self::AvgPartial { col, .. } | Self::AvgSingle { col, .. } => *col,
         }
     }
 
-    /// Lowers this descriptor into an open Vortex v3 [`AggRequest`] over `root_dtype`.
-    pub fn to_agg_request(&self, root_dtype: &DType) -> DFResult<AggRequest> {
+    /// Appends all referenced top-level table columns into `out`.
+    pub fn collect_referenced_cols(&self, out: &mut Vec<FieldId>) {
         match self {
-            Self::CountStar => Ok(AggRequest::row_count()),
-            Self::CountCol { col } => AggRequest::top_field(
-                root_dtype,
-                *col,
-                VxCount.bind(NumericalAggregateOpts { skip_nans: false }),
-            )
-            .map_err(vortex_to_df_err),
-            Self::Min { col, .. } => AggRequest::top_field(
-                root_dtype,
-                *col,
-                Min.bind(NumericalAggregateOpts { skip_nans: true }),
-            )
-            .map_err(vortex_to_df_err),
-            Self::Max { col, .. } => AggRequest::top_field(
-                root_dtype,
-                *col,
-                Max.bind(NumericalAggregateOpts { skip_nans: true }),
-            )
-            .map_err(vortex_to_df_err),
-            Self::Sum { col, .. } => AggRequest::top_field(
-                root_dtype,
-                *col,
-                SumV2.bind(NumericalAggregateOpts { skip_nans: false }),
-            )
-            .map_err(vortex_to_df_err),
+            Self::CountStar => {}
+            Self::CountCol { col }
+            | Self::Min { col, .. }
+            | Self::Max { col, .. }
+            | Self::Sum { col, .. } => out.push(*col),
+            Self::CountExpr { cols, .. }
+            | Self::MinExpr { cols, .. }
+            | Self::MaxExpr { cols, .. }
+            | Self::SumExpr { cols, .. }
+            | Self::AvgPartial { cols, .. }
+            | Self::AvgSingle { cols, .. } => out.extend_from_slice(cols),
         }
+    }
+
+    /// Converts an `AvgPartial` descriptor into `AvgSingle` when collapsing `Final -> Partial`.
+    #[must_use]
+    pub fn into_single_mode(self) -> Self {
+        match self {
+            Self::AvgPartial {
+                expr,
+                col,
+                cols,
+                non_null,
+            } => Self::AvgSingle {
+                expr,
+                col,
+                cols,
+                non_null,
+            },
+            other => other,
+        }
+    }
+
+    /// Appends one or two open Vortex v3 [`AggRequest`]s (`AVG` expands to `[COUNT, SUM]`) onto `out`.
+    pub fn push_agg_requests(&self, root_dtype: &DType, out: &mut Vec<AggRequest>) -> DFResult<()> {
+        match self {
+            Self::CountStar => out.push(AggRequest::row_count()),
+            Self::CountCol { col } => {
+                out.push(
+                    AggRequest::top_field(
+                        root_dtype,
+                        *col,
+                        VxCount.bind(NumericalAggregateOpts { skip_nans: false }),
+                    )
+                    .map_err(vortex_to_df_err)?,
+                );
+            }
+            Self::CountExpr { expr, .. } => {
+                let bound = expr
+                    .bind(root_dtype)
+                    .and_then(|b| b.optimize_recursive())
+                    .map_err(vortex_to_df_err)?;
+                out.push(AggRequest::expr(
+                    bound,
+                    VxCount.bind(NumericalAggregateOpts { skip_nans: false }),
+                ));
+            }
+            Self::Min { col, data_type } => {
+                out.push(
+                    AggRequest::top_field(root_dtype, *col, bind_extremum_fn(data_type, false))
+                        .map_err(vortex_to_df_err)?,
+                );
+            }
+            Self::MinExpr {
+                expr, data_type, ..
+            } => {
+                let bound = expr
+                    .bind(root_dtype)
+                    .and_then(|b| b.optimize_recursive())
+                    .map_err(vortex_to_df_err)?;
+                out.push(AggRequest::expr(bound, bind_extremum_fn(data_type, false)));
+            }
+            Self::Max { col, data_type } => {
+                out.push(
+                    AggRequest::top_field(root_dtype, *col, bind_extremum_fn(data_type, true))
+                        .map_err(vortex_to_df_err)?,
+                );
+            }
+            Self::MaxExpr {
+                expr, data_type, ..
+            } => {
+                let bound = expr
+                    .bind(root_dtype)
+                    .and_then(|b| b.optimize_recursive())
+                    .map_err(vortex_to_df_err)?;
+                out.push(AggRequest::expr(bound, bind_extremum_fn(data_type, true)));
+            }
+            Self::Sum { col, .. } => {
+                out.push(
+                    AggRequest::top_field(
+                        root_dtype,
+                        *col,
+                        SumV2.bind(NumericalAggregateOpts { skip_nans: false }),
+                    )
+                    .map_err(vortex_to_df_err)?,
+                );
+            }
+            Self::SumExpr { expr, .. } => {
+                let bound = expr
+                    .bind(root_dtype)
+                    .and_then(|b| b.optimize_recursive())
+                    .map_err(vortex_to_df_err)?;
+                out.push(AggRequest::expr(
+                    bound,
+                    SumV2.bind(NumericalAggregateOpts { skip_nans: false }),
+                ));
+            }
+            Self::AvgPartial {
+                expr,
+                col,
+                non_null,
+                ..
+            }
+            | Self::AvgSingle {
+                expr,
+                col,
+                non_null,
+                ..
+            } => {
+                if let Some(c) = col {
+                    if *non_null {
+                        out.push(AggRequest::row_count());
+                    } else {
+                        out.push(
+                            AggRequest::top_field(
+                                root_dtype,
+                                *c,
+                                VxCount.bind(NumericalAggregateOpts { skip_nans: false }),
+                            )
+                            .map_err(vortex_to_df_err)?,
+                        );
+                    }
+                    out.push(
+                        AggRequest::top_field(
+                            root_dtype,
+                            *c,
+                            SumV2.bind(NumericalAggregateOpts { skip_nans: false }),
+                        )
+                        .map_err(vortex_to_df_err)?,
+                    );
+                } else {
+                    let bound = expr
+                        .bind(root_dtype)
+                        .and_then(|b| b.optimize_recursive())
+                        .map_err(vortex_to_df_err)?;
+                    if *non_null {
+                        out.push(AggRequest::row_count());
+                    } else {
+                        out.push(AggRequest::expr(
+                            bound.clone(),
+                            VxCount.bind(NumericalAggregateOpts { skip_nans: false }),
+                        ));
+                    }
+                    out.push(AggRequest::expr(
+                        bound,
+                        SumV2.bind(NumericalAggregateOpts { skip_nans: false }),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Lowers a single-slot aggregate descriptor into an open Vortex v3 [`AggRequest`] over `root_dtype`.
+    pub fn to_agg_request(&self, root_dtype: &DType) -> DFResult<AggRequest> {
+        let mut reqs = Vec::with_capacity(2);
+        self.push_agg_requests(root_dtype, &mut reqs)?;
+        if reqs.len() != 1 {
+            return Err(DataFusionError::Plan(
+                "Multi-request aggregate (AVG) requires push_agg_requests".to_string(),
+            ));
+        }
+        reqs.pop()
+            .ok_or_else(|| DataFusionError::Internal("Expected 1 AggRequest".to_string()))
+    }
+}
+
+fn bind_extremum_fn(data_type: &DataType, is_max: bool) -> AggregateFnRef {
+    match data_type {
+        DataType::Float32 => TotalOrderFloatExtremum.bind(TotalOrderFloatOpts {
+            is_max,
+            is_f32: true,
+        }),
+        DataType::Float64 => TotalOrderFloatExtremum.bind(TotalOrderFloatOpts {
+            is_max,
+            is_f32: false,
+        }),
+        _ if is_max => Max.bind(NumericalAggregateOpts { skip_nans: false }),
+        _ => Min.bind(NumericalAggregateOpts { skip_nans: false }),
     }
 }
 
@@ -208,10 +433,10 @@ impl DTypeAggGroup {
         aggs: &[ScandalAggExpr],
         pushed_preds: &[PushedPredicate],
     ) -> DFResult<Self> {
-        let requests: Vec<AggRequest> = aggs
-            .iter()
-            .map(|a| a.to_agg_request(&dtype))
-            .collect::<DFResult<_>>()?;
+        let mut requests: Vec<AggRequest> = Vec::with_capacity(aggs.len() * 2);
+        for a in aggs {
+            a.push_agg_requests(&dtype, &mut requests)?;
+        }
         let combined_filter =
             PushedPredicate::bind_conjunction(pushed_preds, &dtype).map_err(vortex_to_df_err)?;
         let mut falsify_proofs = Vec::with_capacity(pushed_preds.len());
@@ -318,9 +543,7 @@ impl ScandalAggExec {
             zone_cols.extend_from_slice(pred.referenced_cols());
         }
         for agg in &self.aggs {
-            if let Some(col) = agg.column() {
-                zone_cols.push(col);
-            }
+            agg.collect_referenced_cols(&mut zone_cols);
         }
         zone_cols.sort_unstable();
         zone_cols.dedup();
@@ -445,8 +668,9 @@ impl ScandalAggExec {
                 };
                 let has_any_satisfied = live_mask.live.iter().any(|&b| b);
 
-                let mut per_agg_partials: Vec<Option<Vec<Option<Scalar>>>> =
-                    Vec::with_capacity(self.aggs.len());
+                let num_reqs = groups[g_idx].requests.len();
+                let mut per_req_partials: Vec<Option<Vec<Option<Scalar>>>> =
+                    Vec::with_capacity(num_reqs);
                 if has_any_satisfied {
                     for req in &groups[g_idx].requests {
                         let partials = drive_with_pump(
@@ -456,10 +680,10 @@ impl ScandalAggExec {
                         .await
                         .ok()
                         .filter(|v| v.len() == nzones);
-                        per_agg_partials.push(partials);
+                        per_req_partials.push(partials);
                     }
                 } else {
-                    per_agg_partials.resize_with(self.aggs.len(), || None);
+                    per_req_partials.resize_with(num_reqs, || None);
                 }
 
                 for z in 0..nzones {
@@ -477,7 +701,7 @@ impl ScandalAggExec {
                     if ScanAggState::can_pushdown(all_satisfied[z]) {
                         let mut missing_slots = Vec::new();
                         for (idx, partials_slot) in
-                            per_agg_partials.iter().enumerate().take(self.aggs.len())
+                            per_req_partials.iter().enumerate().take(num_reqs)
                         {
                             let partial_opt = partials_slot
                                 .as_ref()
@@ -589,18 +813,24 @@ impl DisplayAs for ScandalAggExec {
                     let cname = tbl.fields().get(col.0).map_or("?", |fl| fl.name().as_str());
                     write!(f, "COUNT({cname})")?;
                 }
+                ScandalAggExpr::CountExpr { expr, .. } => write!(f, "COUNT({expr})")?,
                 ScandalAggExpr::Min { col, .. } => {
                     let cname = tbl.fields().get(col.0).map_or("?", |fl| fl.name().as_str());
                     write!(f, "MIN({cname})")?;
                 }
+                ScandalAggExpr::MinExpr { expr, .. } => write!(f, "MIN({expr})")?,
                 ScandalAggExpr::Max { col, .. } => {
                     let cname = tbl.fields().get(col.0).map_or("?", |fl| fl.name().as_str());
                     write!(f, "MAX({cname})")?;
                 }
+                ScandalAggExpr::MaxExpr { expr, .. } => write!(f, "MAX({expr})")?,
                 ScandalAggExpr::Sum { col, .. } => {
                     let cname = tbl.fields().get(col.0).map_or("?", |fl| fl.name().as_str());
                     write!(f, "SUM({cname})")?;
                 }
+                ScandalAggExpr::SumExpr { expr, .. } => write!(f, "SUM({expr})")?,
+                ScandalAggExpr::AvgPartial { expr, .. }
+                | ScandalAggExpr::AvgSingle { expr, .. } => write!(f, "AVG({expr})")?,
             }
         }
         write!(f, "]")?;
@@ -790,24 +1020,74 @@ fn flatten_concat_units(plan: &Arc<Plan>, out: &mut Vec<Arc<Plan>>) {
     }
 }
 
-fn scalar_to_dyn_val(s: &Scalar) -> Option<DynamicValue> {
-    if s.is_null() {
-        return None;
-    }
-    if let Some(ext) = s.as_extension_opt() {
-        return DynamicValue::from_scalar(&ext.to_storage_scalar());
-    }
-    DynamicValue::from_scalar(s)
+#[derive(Clone, Debug)]
+enum ExactBound {
+    Bool(bool),
+    Float32(f32),
+    Float64(f64),
+    Dyn(DynamicValue),
 }
 
-fn update_exact_bound(slot: &mut Option<DynamicValue>, candidate: DynamicValue, is_max: bool) {
+impl ExactBound {
+    fn from_scalar(s: &Scalar) -> Option<Self> {
+        if s.is_null() {
+            return None;
+        }
+        let storage = s
+            .as_extension_opt()
+            .map(|e| e.to_storage_scalar())
+            .unwrap_or_else(|| s.clone());
+        if let Some(b) = storage.as_bool_opt() {
+            return b.value().map(Self::Bool);
+        }
+        if let Some(p) = storage.as_primitive_opt() {
+            match p.pvalue()? {
+                PValue::F32(v) => return Some(Self::Float32(v)),
+                PValue::F64(v) => return Some(Self::Float64(v)),
+                _ => {}
+            }
+        }
+        DynamicValue::from_scalar(&storage).map(Self::Dyn)
+    }
+
+    fn cmp_total(&self, other: &Self) -> Option<CmpOrdering> {
+        match (self, other) {
+            (Self::Bool(a), Self::Bool(b)) => Some(a.cmp(b)),
+            // IEEE-754 totalOrder matching Arrow & DataFusion Min/Max (`-0.0 < +0.0`, `+Inf < NaN`).
+            (Self::Float32(a), Self::Float32(b)) => Some(a.total_cmp(b)),
+            (Self::Float64(a), Self::Float64(b)) => Some(a.total_cmp(b)),
+            (Self::Float32(a), Self::Float64(b)) => Some(f64::from(*a).total_cmp(b)),
+            (Self::Float64(a), Self::Float32(b)) => Some(a.total_cmp(&f64::from(*b))),
+            (Self::Dyn(a), Self::Dyn(b)) => a.partial_cmp_value(b),
+            _ => None,
+        }
+    }
+
+    fn to_df_scalar(&self, target_dt: &DataType) -> DFResult<ScalarValue> {
+        match self {
+            Self::Bool(b) => Ok(ScalarValue::Boolean(Some(*b))),
+            Self::Float32(v) => Ok(match target_dt {
+                DataType::Float64 => ScalarValue::Float64(Some(f64::from(*v))),
+                _ => ScalarValue::Float32(Some(*v)),
+            }),
+            #[expect(clippy::cast_possible_truncation)]
+            Self::Float64(v) => Ok(match target_dt {
+                DataType::Float32 => ScalarValue::Float32(Some(*v as f32)),
+                _ => ScalarValue::Float64(Some(*v)),
+            }),
+            Self::Dyn(dv) => dyn_val_to_df_scalar(dv, target_dt),
+        }
+    }
+}
+
+fn update_exact_bound(slot: &mut Option<ExactBound>, candidate: ExactBound, is_max: bool) {
     match slot {
         None => *slot = Some(candidate),
         Some(cur) => {
             let replace = if is_max {
-                candidate.partial_cmp_value(cur) == Some(CmpOrdering::Greater)
+                candidate.cmp_total(cur) == Some(CmpOrdering::Greater)
             } else {
-                candidate.partial_cmp_value(cur) == Some(CmpOrdering::Less)
+                candidate.cmp_total(cur) == Some(CmpOrdering::Less)
             };
             if replace {
                 *slot = Some(candidate);
@@ -816,13 +1096,17 @@ fn update_exact_bound(slot: &mut Option<DynamicValue>, candidate: DynamicValue, 
     }
 }
 
-fn dyn_val_to_f64(dv: &DynamicValue) -> Option<f64> {
-    match dv {
-        DynamicValue::I64(v) => Some(*v as f64),
-        DynamicValue::U64(v) => Some(*v as f64),
-        DynamicValue::F64(v) => Some(*v),
-        _ => None,
+fn sum_counts_at(slot_idx: usize, group_outputs: &[Vec<Scalar>]) -> u64 {
+    let mut total = 0_u64;
+    for grp in group_outputs {
+        if let Some(sc) = grp.get(slot_idx)
+            && !sc.is_null()
+            && let Some(n) = sc.as_primitive_opt().and_then(|p| p.as_::<u64>())
+        {
+            total = total.saturating_add(n);
+        }
     }
+    total
 }
 
 fn finalize_agg_batch(
@@ -830,52 +1114,99 @@ fn finalize_agg_batch(
     group_outputs: &[Vec<Scalar>],
     output_schema: &SchemaRef,
 ) -> DFResult<RecordBatch> {
-    let mut columns: Vec<ArrowArrayRef> = Vec::with_capacity(aggs.len());
-    for (idx, agg) in aggs.iter().enumerate() {
-        let target_dt = output_schema
-            .fields()
-            .get(idx)
-            .map_or(&DataType::Int64, |f| f.data_type());
-        let sv = match agg {
-            ScandalAggExpr::CountStar | ScandalAggExpr::CountCol { .. } => {
-                let mut total = 0_u64;
-                for grp in group_outputs {
-                    if let Some(sc) = grp.get(idx)
-                        && let Some(n) = sc.as_primitive_opt().and_then(|p| p.as_::<u64>())
-                    {
-                        total = total.saturating_add(n);
-                    }
-                }
-                ScalarValue::Int64(Some(i64::try_from(total).unwrap_or(i64::MAX)))
+    let mut columns: Vec<ArrowArrayRef> = Vec::with_capacity(output_schema.fields().len());
+    let mut req_cursor = 0usize;
+    let mut out_cursor = 0usize;
+
+    for agg in aggs {
+        match agg {
+            ScandalAggExpr::CountStar
+            | ScandalAggExpr::CountCol { .. }
+            | ScandalAggExpr::CountExpr { .. } => {
+                let total = sum_counts_at(req_cursor, group_outputs);
+                req_cursor += 1;
+                out_cursor += 1;
+                let count_i64 = i64::try_from(total).unwrap_or(i64::MAX);
+                columns.push(Arc::new(Int64Array::from(vec![count_i64])));
             }
-            ScandalAggExpr::Min { .. } | ScandalAggExpr::Max { .. } => {
-                let is_max = matches!(agg, ScandalAggExpr::Max { .. });
-                let mut bound: Option<DynamicValue> = None;
+            ScandalAggExpr::Min { .. }
+            | ScandalAggExpr::MinExpr { .. }
+            | ScandalAggExpr::Max { .. }
+            | ScandalAggExpr::MaxExpr { .. } => {
+                let target_dt = output_schema
+                    .fields()
+                    .get(out_cursor)
+                    .map_or(&DataType::Int64, |f| f.data_type());
+                let is_max = matches!(
+                    agg,
+                    ScandalAggExpr::Max { .. } | ScandalAggExpr::MaxExpr { .. }
+                );
+                let mut bound: Option<ExactBound> = None;
                 for grp in group_outputs {
-                    if let Some(sc) = grp.get(idx)
-                        && let Some(dv) = scalar_to_dyn_val(sc)
+                    if let Some(sc) = grp.get(req_cursor)
+                        && let Some(eb) = ExactBound::from_scalar(sc)
                     {
-                        update_exact_bound(&mut bound, dv, is_max);
+                        update_exact_bound(&mut bound, eb, is_max);
                     }
                 }
-                match bound {
-                    Some(dv) => dyn_val_to_df_scalar(&dv, target_dt)?,
+                req_cursor += 1;
+                out_cursor += 1;
+                let sv = match bound {
+                    Some(eb) => eb.to_df_scalar(target_dt)?,
                     None => ScalarValue::try_from(target_dt)?,
-                }
+                };
+                columns.push(cast_scalar_to_col(sv, target_dt)?);
             }
-            ScandalAggExpr::Sum { .. } => finalize_sum_column(idx, group_outputs, target_dt)?,
-        };
-        let arr = sv.to_array_of_size(1)?;
-        let casted = if arr.data_type() == target_dt {
-            arr
-        } else {
-            arrow_cast::cast(arr.as_ref(), target_dt).map_err(DataFusionError::from)?
-        };
-        columns.push(casted);
+            ScandalAggExpr::Sum { .. } | ScandalAggExpr::SumExpr { .. } => {
+                let target_dt = output_schema
+                    .fields()
+                    .get(out_cursor)
+                    .map_or(&DataType::Int64, |f| f.data_type());
+                let sv = finalize_sum_column(req_cursor, group_outputs, target_dt)?;
+                req_cursor += 1;
+                out_cursor += 1;
+                columns.push(cast_scalar_to_col(sv, target_dt)?);
+            }
+            ScandalAggExpr::AvgPartial { .. } => {
+                let total_cnt = sum_counts_at(req_cursor, group_outputs);
+                let sum_sv =
+                    finalize_sum_column(req_cursor + 1, group_outputs, &DataType::Float64)?;
+                req_cursor += 2;
+                out_cursor += 2;
+                columns.push(Arc::new(UInt64Array::from(vec![total_cnt])));
+                columns.push(sum_sv.to_array_of_size(1)?);
+            }
+            ScandalAggExpr::AvgSingle { .. } => {
+                let total_cnt = sum_counts_at(req_cursor, group_outputs);
+                let sum_sv =
+                    finalize_sum_column(req_cursor + 1, group_outputs, &DataType::Float64)?;
+                req_cursor += 2;
+                out_cursor += 1;
+                let avg_opt = if total_cnt == 0 {
+                    None
+                } else if let ScalarValue::Float64(Some(s)) = sum_sv {
+                    #[expect(clippy::cast_precision_loss)]
+                    Some(s / (total_cnt as f64))
+                } else {
+                    None
+                };
+                columns.push(ScalarValue::Float64(avg_opt).to_array_of_size(1)?);
+            }
+        }
     }
     RecordBatch::try_new(Arc::clone(output_schema), columns).map_err(DataFusionError::from)
 }
 
+fn cast_scalar_to_col(sv: ScalarValue, target_dt: &DataType) -> DFResult<ArrowArrayRef> {
+    let arr = sv.to_array_of_size(1)?;
+    if arr.data_type() == target_dt {
+        Ok(arr)
+    } else {
+        arrow_cast::cast(arr.as_ref(), target_dt).map_err(DataFusionError::from)
+    }
+}
+
+#[expect(clippy::cast_precision_loss)]
 fn finalize_sum_column(
     idx: usize,
     group_outputs: &[Vec<Scalar>],
@@ -976,6 +1307,16 @@ fn finalize_sum_column(
     }
 }
 
+fn dyn_val_to_f64(dv: &DynamicValue) -> Option<f64> {
+    #[expect(clippy::cast_precision_loss)]
+    match dv {
+        DynamicValue::I64(v) => Some(*v as f64),
+        DynamicValue::U64(v) => Some(*v as f64),
+        DynamicValue::F64(v) => Some(*v),
+        _ => None,
+    }
+}
+
 #[expect(clippy::cast_possible_truncation)]
 fn dyn_val_to_df_scalar(dv: &DynamicValue, target_dt: &DataType) -> DFResult<ScalarValue> {
     let as_i64 = |dv: &DynamicValue| -> Option<i64> {
@@ -1001,6 +1342,15 @@ fn dyn_val_to_df_scalar(dv: &DynamicValue, target_dt: &DataType) -> DFResult<Sca
         DataType::Date32 => ScalarValue::Date32(as_i64(dv).and_then(|v| i32::try_from(v).ok())),
         DataType::Int64 => ScalarValue::Int64(as_i64(dv)),
         DataType::Date64 => ScalarValue::Date64(as_i64(dv)),
+        DataType::Timestamp(unit, tz) => {
+            let v = as_i64(dv);
+            match unit {
+                TimeUnit::Second => ScalarValue::TimestampSecond(v, tz.clone()),
+                TimeUnit::Millisecond => ScalarValue::TimestampMillisecond(v, tz.clone()),
+                TimeUnit::Microsecond => ScalarValue::TimestampMicrosecond(v, tz.clone()),
+                TimeUnit::Nanosecond => ScalarValue::TimestampNanosecond(v, tz.clone()),
+            }
+        }
         DataType::UInt8 => ScalarValue::UInt8(as_u64(dv).and_then(|v| u8::try_from(v).ok())),
         DataType::UInt16 => ScalarValue::UInt16(as_u64(dv).and_then(|v| u16::try_from(v).ok())),
         DataType::UInt32 => ScalarValue::UInt32(as_u64(dv).and_then(|v| u32::try_from(v).ok())),
@@ -1011,8 +1361,24 @@ fn dyn_val_to_df_scalar(dv: &DynamicValue, target_dt: &DataType) -> DFResult<Sca
             DynamicValue::Utf8(s) => ScalarValue::Utf8(Some(s.to_string())),
             _ => ScalarValue::try_from(target_dt)?,
         },
+        DataType::LargeUtf8 => match dv {
+            DynamicValue::Utf8(s) => ScalarValue::LargeUtf8(Some(s.to_string())),
+            _ => ScalarValue::try_from(target_dt)?,
+        },
         DataType::Utf8View => match dv {
             DynamicValue::Utf8(s) => ScalarValue::Utf8View(Some(s.to_string())),
+            _ => ScalarValue::try_from(target_dt)?,
+        },
+        DataType::Binary => match dv {
+            DynamicValue::Bytes(b) => ScalarValue::Binary(Some(b.to_vec())),
+            _ => ScalarValue::try_from(target_dt)?,
+        },
+        DataType::LargeBinary => match dv {
+            DynamicValue::Bytes(b) => ScalarValue::LargeBinary(Some(b.to_vec())),
+            _ => ScalarValue::try_from(target_dt)?,
+        },
+        DataType::BinaryView => match dv {
+            DynamicValue::Bytes(b) => ScalarValue::BinaryView(Some(b.to_vec())),
             _ => ScalarValue::try_from(target_dt)?,
         },
         _ => ScalarValue::try_from(target_dt)?,

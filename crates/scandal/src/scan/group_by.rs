@@ -35,7 +35,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_mask::Mask;
 
 use crate::compile::apply_bound_rebound;
-use crate::plan::AggRequest;
+use crate::plan::{AggRequest, TotalOrderFloatExtremum};
 
 /// Supported fast-path aggregate kinds for compressed `Dict` / primitive group-by accumulation.
 #[derive(Clone, Debug)]
@@ -51,6 +51,8 @@ enum FastAggKind {
     MaxI64,
     MaxU64,
     MaxF64 { skip_nans: bool },
+    TotalMinF64,
+    TotalMaxF64,
 }
 
 impl FastAggKind {
@@ -107,12 +109,24 @@ impl FastAggKind {
                 _ => None,
             };
         }
+        if let Some(opts) = req.func.as_opt::<TotalOrderFloatExtremum>() {
+            return match input_dtype {
+                DType::Primitive(PType::F32 | PType::F64, _) => Some(if opts.is_max {
+                    Self::TotalMaxF64
+                } else {
+                    Self::TotalMinF64
+                }),
+                _ => None,
+            };
+        }
         None
     }
 
     fn output_dtype(&self, req: &AggRequest, input_dtype: &DType) -> DType {
         match self {
-            Self::RowCount | Self::CountExpr => DType::Primitive(PType::U64, Nullability::NonNullable),
+            Self::RowCount | Self::CountExpr => {
+                DType::Primitive(PType::U64, Nullability::NonNullable)
+            }
             Self::SumI64 => DType::Primitive(PType::I64, Nullability::Nullable),
             Self::SumU64 => DType::Primitive(PType::U64, Nullability::Nullable),
             Self::SumF64 { .. } => DType::Primitive(PType::F64, Nullability::Nullable),
@@ -121,7 +135,9 @@ impl FastAggKind {
             | Self::MinU64
             | Self::MaxU64
             | Self::MinF64 { .. }
-            | Self::MaxF64 { .. } => req
+            | Self::MaxF64 { .. }
+            | Self::TotalMinF64
+            | Self::TotalMaxF64 => req
                 .func
                 .return_dtype(input_dtype)
                 .unwrap_or_else(|| input_dtype.as_nullable()),
@@ -256,7 +272,10 @@ pub fn eval_group_by_chunk(
     eval_rowwise_partial_fallback(batch, &key_arrays, aggs, ctx)
 }
 
-fn build_empty_group_batch(keys: &[BoundExpression], aggs: &[AggRequest]) -> VortexResult<ArrayRef> {
+fn build_empty_group_batch(
+    keys: &[BoundExpression],
+    aggs: &[AggRequest],
+) -> VortexResult<ArrayRef> {
     let names = group_by_field_names(keys.len(), aggs.len());
     let mut cols = Vec::with_capacity(keys.len() + aggs.len());
     for k in keys {
@@ -403,12 +422,14 @@ fn try_eval_dict_key_group_by(
         let key_col = materialize_dict_hit_keys(&values, &hit_codes, saw_null, dict.dtype())?;
         let out_len = key_col.len();
         return Ok(Some(
-            StructArray::try_new(names, vec![key_col], out_len, Validity::NonNullable)?.into_array(),
+            StructArray::try_new(names, vec![key_col], out_len, Validity::NonNullable)?
+                .into_array(),
         ));
     }
 
     // Case 2: GROUP BY dict_col + fast aggregates (`COUNT(*)`, `COUNT`, `SUM`, `MIN`, `MAX`).
-    let mut agg_inputs: Vec<(FastAggKind, Option<ArrayRef>, DType)> = Vec::with_capacity(aggs.len());
+    let mut agg_inputs: Vec<(FastAggKind, Option<ArrayRef>, DType)> =
+        Vec::with_capacity(aggs.len());
     for req in aggs {
         let input_arr = match &req.input {
             None => None,
@@ -468,7 +489,16 @@ fn try_eval_dict_key_group_by(
     cols.push(key_col);
 
     for (kind, input_arr, out_dt) in agg_inputs {
-        let col = accumulate_slots(&kind, input_arr, &row_slots, &group_counts, &active_slots, num_slots, &out_dt, ctx)?;
+        let col = accumulate_slots(
+            &kind,
+            input_arr,
+            &row_slots,
+            &group_counts,
+            &active_slots,
+            num_slots,
+            &out_dt,
+            ctx,
+        )?;
         cols.push(col);
     }
 
@@ -500,7 +530,8 @@ fn try_eval_primitive_key_group_by(
         return Ok(None);
     }
 
-    let mut agg_inputs: Vec<(FastAggKind, Option<ArrayRef>, DType)> = Vec::with_capacity(aggs.len());
+    let mut agg_inputs: Vec<(FastAggKind, Option<ArrayRef>, DType)> =
+        Vec::with_capacity(aggs.len());
     for req in aggs {
         let input_arr = match &req.input {
             None => None,
@@ -650,7 +681,8 @@ fn accumulate_slots(
             Ok(PrimitiveArray::from_iter(vals).into_array())
         }
         FastAggKind::CountExpr => {
-            let arr = input_arr.ok_or_else(|| vortex_error::vortex_err!("CountExpr requires input_arr"))?;
+            let arr = input_arr
+                .ok_or_else(|| vortex_error::vortex_err!("CountExpr requires input_arr"))?;
             let vmask = array_validity_mask(arr.validity()?, arr.len(), ctx)?;
             if vmask.all_true() {
                 let vals: Vec<u64> = active_slots.iter().map(|&s| group_counts[s]).collect();
@@ -889,7 +921,11 @@ fn accumulate_slots(
                 .execute::<PrimitiveArray>(ctx)?;
             let vmask = array_validity_mask(prim.validity()?, prim.len(), ctx)?;
             let all_valid = vmask.all_true();
-            let init = if is_min { f64::INFINITY } else { f64::NEG_INFINITY };
+            let init = if is_min {
+                f64::INFINITY
+            } else {
+                f64::NEG_INFINITY
+            };
             let mut ext = vec![init; num_slots];
             let mut has_val = vec![false; num_slots];
             macro_rules! accum_ext_f64 {
@@ -926,6 +962,49 @@ fn accumulate_slots(
                 other => vortex_bail!("Unexpected ptype {other} for MinMaxF64"),
             }
             let _ = out_len;
+            let vals: Vec<Option<f64>> = active_slots
+                .iter()
+                .map(|&s| has_val[s].then_some(ext[s]))
+                .collect();
+            let arr = PrimitiveArray::from_option_iter(vals).into_array();
+            if arr.dtype() == out_dt {
+                Ok(arr)
+            } else {
+                arr.cast(out_dt.clone())
+            }
+        }
+        FastAggKind::TotalMinF64 | FastAggKind::TotalMaxF64 => {
+            let is_min = matches!(kind, FastAggKind::TotalMinF64);
+            let prim = input_arr
+                .ok_or_else(|| vortex_error::vortex_err!("TotalMinMaxF64 requires input_arr"))?
+                .execute::<PrimitiveArray>(ctx)?;
+            let vmask = array_validity_mask(prim.validity()?, prim.len(), ctx)?;
+            let all_valid = vmask.all_true();
+            let mut ext = vec![0.0_f64; num_slots];
+            let mut has_val = vec![false; num_slots];
+            macro_rules! accum_total_f64 {
+                ($T:ty) => {{
+                    let slice = prim.as_slice::<$T>();
+                    for (row, (&v, &slot)) in slice.iter().zip(row_slots.iter()).enumerate() {
+                        if all_valid || vmask.value(row) {
+                            let s = slot as usize;
+                            let x = f64::from(v);
+                            if !has_val[s]
+                                || (is_min && x.total_cmp(&ext[s]).is_lt())
+                                || (!is_min && x.total_cmp(&ext[s]).is_gt())
+                            {
+                                ext[s] = x;
+                                has_val[s] = true;
+                            }
+                        }
+                    }
+                }};
+            }
+            match prim.ptype() {
+                PType::F32 => accum_total_f64!(f32),
+                PType::F64 => accum_total_f64!(f64),
+                other => vortex_bail!("Unexpected ptype {other} for TotalMinMaxF64"),
+            }
             let vals: Vec<Option<f64>> = active_slots
                 .iter()
                 .map(|&s| has_val[s].then_some(ext[s]))
@@ -1042,7 +1121,9 @@ mod tests {
 
     use futures::FutureExt;
     use futures::future::BoxFuture;
-    use vortex_array::aggregate_fn::{AggregateFnRef, AggregateFnVTableExt, NumericalAggregateOpts};
+    use vortex_array::aggregate_fn::{
+        AggregateFnRef, AggregateFnVTableExt, NumericalAggregateOpts,
+    };
     use vortex_array::arrays::{DictArray, VarBinViewArray};
     use vortex_expr::{get_item, root};
     use vortex_session::VortexSession;
@@ -1216,7 +1297,8 @@ mod tests {
         let v_expr = get_item("v", root()).bind(&dt)?;
 
         // 1. DISTINCT (aggs = []) -> ["alpha", "gamma", NULL] (3 rows, skips unused "beta")
-        let distinct_out = eval_group_by_chunk(&batch, std::slice::from_ref(&k_expr), &[], &mut ctx)?;
+        let distinct_out =
+            eval_group_by_chunk(&batch, std::slice::from_ref(&k_expr), &[], &mut ctx)?;
         assert_eq!(distinct_out.len(), 3);
 
         // 2. GROUP BY k: COUNT(*), SUM(v)
@@ -1227,8 +1309,14 @@ mod tests {
         let gb_out = eval_group_by_chunk(&batch, &[k_expr], &aggs, &mut ctx)?;
         assert_eq!(gb_out.len(), 3);
         let st = gb_out.execute::<StructArray>(&mut ctx)?;
-        let counts = st.unmasked_field(1).clone().execute::<PrimitiveArray>(&mut ctx)?;
-        let sums = st.unmasked_field(2).clone().execute::<PrimitiveArray>(&mut ctx)?;
+        let counts = st
+            .unmasked_field(1)
+            .clone()
+            .execute::<PrimitiveArray>(&mut ctx)?;
+        let sums = st
+            .unmasked_field(2)
+            .clone()
+            .execute::<PrimitiveArray>(&mut ctx)?;
         // Hit order: code 0 ("alpha"): count=2, sum=40; code 2 ("gamma"): count=2, sum=60; NULL: count=1, sum=5.
         assert_eq!(counts.as_slice::<u64>(), &[2, 2, 1]);
         assert_eq!(sums.as_slice::<i64>(), &[40, 60, 5]);
@@ -1346,7 +1434,10 @@ mod tests {
             Scalar::utf8("const_a", Nullability::Nullable)
         );
         assert!(k_col.execute_scalar(1, &mut ctx)?.is_null());
-        let cnt_col = st.unmasked_field(1).clone().execute::<PrimitiveArray>(&mut ctx)?;
+        let cnt_col = st
+            .unmasked_field(1)
+            .clone()
+            .execute::<PrimitiveArray>(&mut ctx)?;
         assert_eq!(cnt_col.as_slice::<u64>(), &[100, 100]);
         let sum_col = st.unmasked_field(2).clone();
         assert_eq!(
@@ -1482,7 +1573,8 @@ mod tests {
             )];
             let err = eval_group_by_chunk(&batch, &[k_expr], &aggs, &mut ctx).unwrap_err();
             assert!(
-                err.to_string().contains("Arithmetic overflow in SUM aggregate"),
+                err.to_string()
+                    .contains("Arithmetic overflow in SUM aggregate"),
                 "unexpected error: {err}"
             );
         }
@@ -1507,7 +1599,8 @@ mod tests {
             )];
             let err = eval_group_by_chunk(&batch, &[k_expr], &aggs, &mut ctx).unwrap_err();
             assert!(
-                err.to_string().contains("Arithmetic overflow in SUM aggregate"),
+                err.to_string()
+                    .contains("Arithmetic overflow in SUM aggregate"),
                 "unexpected error: {err}"
             );
         }
@@ -1602,7 +1695,10 @@ mod tests {
         let mut non_null_sum = 0i64;
         let mut null_key_rows = 0u64;
         let k_col = st.unmasked_field(0).clone();
-        let cnt_col = st.unmasked_field(1).clone().execute::<PrimitiveArray>(&mut ctx)?;
+        let cnt_col = st
+            .unmasked_field(1)
+            .clone()
+            .execute::<PrimitiveArray>(&mut ctx)?;
         let sum_col = st.unmasked_field(2).clone();
         for i in 0..st.len() {
             let k_sc = k_col.execute_scalar(i, &mut ctx)?;
@@ -1653,11 +1749,14 @@ mod tests {
                     SumV2.bind(NumericalAggregateOpts { skip_nans: false }),
                 ),
             ];
-            let out_nan = eval_group_by_chunk(&batch, std::slice::from_ref(&k_expr), &aggs_nan, &mut ctx)?
-                .execute::<StructArray>(&mut ctx)?;
+            let out_nan =
+                eval_group_by_chunk(&batch, std::slice::from_ref(&k_expr), &aggs_nan, &mut ctx)?
+                    .execute::<StructArray>(&mut ctx)?;
             assert_eq!(out_nan.len(), 1);
             for col_idx in [1usize, 2, 3] {
-                let sc = out_nan.unmasked_field(col_idx).execute_scalar(0, &mut ctx)?;
+                let sc = out_nan
+                    .unmasked_field(col_idx)
+                    .execute_scalar(0, &mut ctx)?;
                 assert!(
                     sc.as_primitive().typed_value::<f64>().unwrap().is_nan(),
                     "expected NaN at col {col_idx} for order {vals:?}, got {sc}"
@@ -1683,7 +1782,9 @@ mod tests {
                 .execute::<StructArray>(&mut ctx)?;
             assert_eq!(out_skip.len(), 1);
             for col_idx in [1usize, 2, 3] {
-                let sc = out_skip.unmasked_field(col_idx).execute_scalar(0, &mut ctx)?;
+                let sc = out_skip
+                    .unmasked_field(col_idx)
+                    .execute_scalar(0, &mut ctx)?;
                 assert_eq!(sc.as_primitive().typed_value::<f64>(), Some(1.0));
             }
         }

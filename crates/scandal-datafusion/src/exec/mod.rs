@@ -12,16 +12,13 @@ use datafusion::common::{DataFusionError, Result as DFResult, Statistics};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::execution_plan::{
-    ChildrenPropertiesMode, ReplaceChildrenOptions,
-    apply_expression_roots,
+    ChildrenPropertiesMode, ReplaceChildrenOptions, apply_expression_roots,
 };
 use datafusion::physical_plan::filter_pushdown::{
     ChildPushdownResult, FilterDescription, FilterPushdownPhase, FilterPushdownPropagation,
     PushedDown,
 };
-use datafusion::physical_plan::metrics::{
-    BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet,
-};
+use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::statistics::StatisticsArgs;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
@@ -33,21 +30,12 @@ use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use scandal::ScanRuntime;
 use scandal::compile::Blueprint;
-use scandal::host::{
-    PartitionStream, SharedIoPump,
-};
-use scandal::io::{
-    IoIntent, IoLimits, IoScheduler, ObjectIdentity,
-    ObjectSpec,
-};
-use scandal::plan::{
-    ColMask, FieldId, FieldMask, FieldPath, IoCx, Plan,
-};
+use scandal::host::{PartitionStream, SharedIoPump};
+use scandal::io::{IoIntent, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
+use scandal::plan::{ColMask, FieldId, FieldMask, FieldPath, IoCx, Plan, ScanQuery};
 use scandal::scan::{OrderMode, Scan};
 use scandal_parquet::ParquetPlanBuilder;
-use scandal_vortex::{
-    DEFAULT_VORTEX_MORSEL_ROWS, VortexPlanBuilder,
-};
+use scandal_vortex::{DEFAULT_VORTEX_MORSEL_ROWS, VortexPlanBuilder};
 use tokio::sync::OnceCell;
 use vortex_array::dtype::DType;
 use vortex_arrow::ArrowSessionExt;
@@ -59,10 +47,9 @@ use crate::expr::{
     remap_physical_expr_to_table, translate_physical_expr,
 };
 use crate::provider::{
-    CachedFileMetadata, RegisteredMixedPartition, ScandalFormat,
-    ScandalStorage, ScandalTableConfig, build_schema_statistics,
-    drive_with_pump, predicate_touches_struct_col, register_mixed_partitions,
-    register_mixed_partitions_with_runtime, register_storage_objects,
+    CachedFileMetadata, RegisteredMixedPartition, ScandalFormat, ScandalStorage,
+    ScandalTableConfig, build_schema_statistics, drive_with_pump, predicate_touches_struct_col,
+    register_mixed_partitions, register_mixed_partitions_with_runtime, register_storage_objects,
     register_storage_objects_with_runtime, vortex_to_df_err,
 };
 
@@ -72,14 +59,16 @@ mod announce;
 mod shared;
 mod stream;
 
-pub use shared::ScandalExecTelemetry;
+use announce::*;
 pub(crate) use announce::{UnreachableVortexSegSource, infer_plan_dtype};
-pub(crate) use stream::can_construct_placeholder_field;
+pub use shared::ScandalExecTelemetry;
+pub(crate) use shared::{ExecStreamTicket, GlobalScanCounters, SharedScanState, StreamSlotTracker};
 #[cfg(any(test, feature = "probe"))]
 pub(crate) use stream::reconcile_batch;
-use announce::*;
-use shared::*;
 use stream::*;
+pub(crate) use stream::{
+    build_plan_properties, can_construct_placeholder_field, reconcile_column_array,
+};
 
 #[derive(Debug)]
 pub struct ScandalExec {
@@ -405,6 +394,36 @@ impl ScandalExec {
         &self.dynamic_filters
     }
 
+    /// Exact non-null integer `[min, max]` file bounds per table column, if cached.
+    #[must_use]
+    pub(crate) const fn file_int_bounds(&self) -> &Arc<FxHashMap<FieldId, (i64, i64)>> {
+        &self.file_int_bounds
+    }
+
+    /// Clones this `ScandalExec` over the full `table_schema` (`0..N`) with `pushed_predicates`
+    /// and `dynamic_filters` (in `table_schema` coordinates), used by [`ScandalUnnestExec`](crate::ScandalUnnestExec).
+    #[must_use]
+    pub(crate) fn clone_with_table_filters(
+        &self,
+        pushed_predicates: Vec<PushedPredicate>,
+        dynamic_filters: Vec<Arc<dyn PhysicalExpr>>,
+    ) -> Self {
+        let n = self.table_schema.fields().len();
+        let identity: Vec<usize> = (0..n).collect();
+        let col_perm: Arc<[usize]> = Arc::from(identity.as_slice());
+        let mut next = self.fresh_clone();
+        next.projected_schema = Arc::clone(&self.table_schema);
+        next.projection = identity;
+        next.col_perm = col_perm;
+        next.is_identity_perm = true;
+        next.pushed_predicates = pushed_predicates;
+        next.dynamic_filters = dynamic_filters;
+        next.limit = None;
+        next.zone_sort_order = None;
+        next.nested_field_masks = None;
+        next
+    }
+
     fn fresh_clone(&self) -> Self {
         let metrics = ExecutionPlanMetricsSet::new();
         let global_counters = Arc::new(GlobalScanCounters::new(&metrics));
@@ -456,8 +475,10 @@ impl ScandalExec {
         let (root_plan, blueprint, open_cols, scheduler, pump, is_cloud_coalesced, _) = self
             .open_plan_with_zone_cols_and_dyn_pruning(
                 extra_zone_cols,
+                &[],
                 one_zone_per_morsel,
                 &OpenTimeDynamicPruning::default(),
+                None,
             )
             .await?;
         Ok((
@@ -470,11 +491,49 @@ impl ScandalExec {
         ))
     }
 
+    /// Lowers all backing files/partitions into a root [`Plan`] + [`Blueprint`] + [`IoScheduler`] +
+    /// [`SharedIoPump`] using a custom `compile_bp` closure (e.g. `Emit::GroupBy` or `Emit::Unnest`),
+    /// forwarding `ScanQuery` into Vortex layout lowerers and `extra_dict_cols` into Parquet dict
+    /// pushdown.
+    pub(crate) async fn open_plan_for_custom_blueprint<F>(
+        &self,
+        extra_zone_cols: &[FieldId],
+        extra_dict_cols: &[FieldId],
+        one_zone_per_morsel: bool,
+        open_dyn: &OpenTimeDynamicPruning,
+        compile_bp: F,
+    ) -> DFResult<(
+        Arc<Plan>,
+        Arc<Blueprint>,
+        ColMask,
+        Arc<IoScheduler>,
+        Arc<SharedIoPump>,
+        bool,
+        u64,
+    )>
+    where
+        F: Fn(&DType, &[PushedPredicate]) -> DFResult<Arc<Blueprint>> + Send + Sync,
+    {
+        self.open_plan_with_zone_cols_and_dyn_pruning(
+            extra_zone_cols,
+            extra_dict_cols,
+            one_zone_per_morsel,
+            open_dyn,
+            Some(&compile_bp),
+        )
+        .await
+    }
+
+    #[expect(clippy::type_complexity)]
     async fn open_plan_with_zone_cols_and_dyn_pruning(
         &self,
         extra_zone_cols: &[FieldId],
+        extra_dict_cols: &[FieldId],
         one_zone_per_morsel: bool,
         open_dyn: &OpenTimeDynamicPruning,
+        custom_compile_bp: Option<
+            &(dyn Fn(&DType, &[PushedPredicate]) -> DFResult<Arc<Blueprint>> + Send + Sync),
+        >,
     ) -> DFResult<(
         Arc<Plan>,
         Arc<Blueprint>,
@@ -514,30 +573,38 @@ impl ScandalExec {
                 all_preds.push(pred);
             }
         }
-        let initial_filter =
-            PushedPredicate::bind_conjunction(&all_preds, &schema_fallback_dtype)
-                .map_err(vortex_to_df_err)?;
         let proj_ids: Vec<FieldId> = self.projection.iter().copied().map(FieldId).collect();
         let proj_mask = ColMask::from_indices(proj_ids);
-        let mut blueprint = if let Some(ref masks) = self.nested_field_masks {
-            Arc::new(
-                Blueprint::compile_masks(&schema_fallback_dtype, initial_filter, masks)
-                    .map_err(vortex_to_df_err)?,
-            )
+        let mut blueprint = if let Some(compile_fn) = custom_compile_bp {
+            compile_fn(&schema_fallback_dtype, &all_preds)?
         } else {
+            let initial_filter =
+                PushedPredicate::bind_conjunction(&all_preds, &schema_fallback_dtype)
+                    .map_err(vortex_to_df_err)?;
+            if let Some(ref masks) = self.nested_field_masks {
+                Arc::new(
+                    Blueprint::compile_masks(&schema_fallback_dtype, initial_filter, masks)
+                        .map_err(vortex_to_df_err)?,
+                )
+            } else {
+                Arc::new(
+                    Blueprint::compile(&schema_fallback_dtype, initial_filter, proj_mask.clone())
+                        .map_err(vortex_to_df_err)?,
+                )
+            }
+        };
+
+        let static_bp = if let Some(compile_fn) = custom_compile_bp {
+            compile_fn(&schema_fallback_dtype, &self.pushed_predicates)?
+        } else {
+            let static_filter =
+                PushedPredicate::bind_conjunction(&self.pushed_predicates, &schema_fallback_dtype)
+                    .map_err(vortex_to_df_err)?;
             Arc::new(
-                Blueprint::compile(&schema_fallback_dtype, initial_filter, proj_mask.clone())
+                Blueprint::compile(&schema_fallback_dtype, static_filter, proj_mask.clone())
                     .map_err(vortex_to_df_err)?,
             )
         };
-
-        let static_filter =
-            PushedPredicate::bind_conjunction(&self.pushed_predicates, &schema_fallback_dtype)
-                .map_err(vortex_to_df_err)?;
-        let static_bp = Arc::new(
-            Blueprint::compile(&schema_fallback_dtype, static_filter, proj_mask.clone())
-                .map_err(vortex_to_df_err)?,
-        );
         let open_pruning_bp: Arc<Blueprint> = if open_dyn.predicates.is_empty() {
             Arc::clone(&static_bp)
         } else {
@@ -547,21 +614,32 @@ impl ScandalExec {
                     merged_preds.push(p.clone());
                 }
             }
-            let rebound_res =
-                PushedPredicate::bind_conjunction(&merged_preds, &schema_fallback_dtype).and_then(
-                    |f| {
-                        if let Some(ref masks) = self.nested_field_masks {
-                            Blueprint::compile_masks(&schema_fallback_dtype, f, masks)
-                        } else {
-                            Blueprint::compile(&schema_fallback_dtype, f, proj_mask.clone())
-                        }
-                    },
-                );
-            match rebound_res {
-                Ok(compiled) => Arc::new(compiled),
-                Err(_) => Arc::clone(&blueprint),
+            if let Some(compile_fn) = custom_compile_bp {
+                compile_fn(&schema_fallback_dtype, &merged_preds)
+                    .unwrap_or_else(|_| Arc::clone(&blueprint))
+            } else {
+                let rebound_res =
+                    PushedPredicate::bind_conjunction(&merged_preds, &schema_fallback_dtype)
+                        .and_then(|f| {
+                            if let Some(ref masks) = self.nested_field_masks {
+                                Blueprint::compile_masks(&schema_fallback_dtype, f, masks)
+                            } else {
+                                Blueprint::compile(&schema_fallback_dtype, f, proj_mask.clone())
+                            }
+                        });
+                match rebound_res {
+                    Ok(compiled) => Arc::new(compiled),
+                    Err(_) => Arc::clone(&blueprint),
+                }
             }
         };
+        let vortex_scan_query = (custom_compile_bp.is_some() || self.nested_field_masks.is_some())
+            .then(|| {
+                Arc::new(ScanQuery::from_blueprint(
+                    &blueprint,
+                    &schema_fallback_dtype,
+                ))
+            });
         let has_open_dyn_preds = !open_dyn.predicates.is_empty();
         let dyn_pruned_counter = Arc::new(AtomicU64::new(0));
 
@@ -645,6 +723,8 @@ impl ScandalExec {
                 &blueprint,
                 &open_cols,
                 &zone_cols,
+                extra_dict_cols,
+                vortex_scan_query.clone(),
                 one_zone,
                 is_cloud_coalesced,
                 &schema_fallback_dtype,
@@ -667,7 +747,10 @@ impl ScandalExec {
                         );
                         (pump, reg_parts)
                     };
-                    let filter_mask = eligible_dict_pushdown_cols(&blueprint.conjuncts);
+                    let filter_mask = eligible_dict_pushdown_cols_with_extra(
+                        &blueprint.conjuncts,
+                        extra_dict_cols,
+                    );
                     let open_futs = reg_parts.into_iter().map(|reg| {
                         let sched = Arc::clone(&scheduler);
                         let pmp = Arc::clone(&pump);
@@ -675,6 +758,7 @@ impl ScandalExec {
                         let bp = Arc::clone(&blueprint);
                         let cols_for_open = open_cols.clone();
                         let f_mask = filter_mask.clone();
+                        let sq = vortex_scan_query.clone();
                         let cfg_morsel = self.config.target_morsel_rows;
                         #[cfg(feature = "iceberg")]
                         let fb_dtype = schema_fallback_dtype.clone();
@@ -710,7 +794,8 @@ impl ScandalExec {
                                 }
                                 RegisteredMixedPartition::Vortex { object_id, size } => {
                                     let builder = VortexPlanBuilder::new(sess, object_id)
-                                        .with_target_morsel_rows(target_rows);
+                                        .with_target_morsel_rows(target_rows)
+                                        .with_scan_query(sq);
                                     let (_, plan) = drive_with_pump(
                                         builder.open_pruned_sans_io(
                                             size,
@@ -835,6 +920,8 @@ impl ScandalExec {
                                 let dyn_counter = Arc::clone(&dyn_pruned_counter);
                                 let cols_for_open = open_cols.clone();
                                 let dyn_cols = zone_cols.clone();
+                                let dict_extra = extra_dict_cols.to_vec();
+                                let sq = vortex_scan_query.clone();
                                 let cfg_morsel = self.config.target_morsel_rows;
                                 let fmt = self.format;
                                 #[cfg(feature = "duckdb")]
@@ -854,7 +941,10 @@ impl ScandalExec {
                                             let mut builder =
                                                 ParquetPlanBuilder::new(sess.clone(), obj_id)
                                                     .with_dict_pushdown_cols(
-                                                        eligible_dict_pushdown_cols(&bp.conjuncts),
+                                                        eligible_dict_pushdown_cols_with_extra(
+                                                            &bp.conjuncts,
+                                                            &dict_extra,
+                                                        ),
                                                     )
                                                     .with_dynamic_zone_cols(dyn_cols);
                                             let multi_rg_cached = matches!(
@@ -963,6 +1053,7 @@ impl ScandalExec {
                                                         &open_bp.conjuncts,
                                                         has_open_dyn_preds,
                                                         &dyn_cols,
+                                                        sq,
                                                         target_rows,
                                                         cfg_morsel.is_none(),
                                                         is_topk_zone_order,
@@ -980,7 +1071,8 @@ impl ScandalExec {
                                             } else {
                                                 let builder =
                                                     VortexPlanBuilder::new(sess.clone(), obj_id)
-                                                        .with_target_morsel_rows(target_rows);
+                                                        .with_target_morsel_rows(target_rows)
+                                                        .with_scan_query(sq.clone());
                                                 let (footer, static_plan) = drive_with_pump(
                                                     builder.open_pruned_sans_io(
                                                         file_len,
@@ -1027,6 +1119,7 @@ impl ScandalExec {
                                                         &open_bp.conjuncts,
                                                         false,
                                                         &dyn_cols,
+                                                        sq,
                                                         target_rows,
                                                         cfg_morsel.is_none(),
                                                         is_topk_zone_order,
@@ -1159,19 +1252,23 @@ impl ScandalExec {
         if let Ok(actual_dtype) = infer_plan_dtype(&root_plan)
             && actual_dtype != schema_fallback_dtype
         {
-            let rebound_filter = PushedPredicate::bind_conjunction(&all_preds, &actual_dtype)
-                .map_err(vortex_to_df_err)?;
-            blueprint = if let Some(ref masks) = self.nested_field_masks {
-                Arc::new(
-                    Blueprint::compile_masks(&actual_dtype, rebound_filter, masks)
-                        .map_err(vortex_to_df_err)?,
-                )
+            if let Some(compile_fn) = custom_compile_bp {
+                blueprint = compile_fn(&actual_dtype, &all_preds)?;
             } else {
-                Arc::new(
-                    Blueprint::compile(&actual_dtype, rebound_filter, proj_mask)
-                        .map_err(vortex_to_df_err)?,
-                )
-            };
+                let rebound_filter = PushedPredicate::bind_conjunction(&all_preds, &actual_dtype)
+                    .map_err(vortex_to_df_err)?;
+                blueprint = if let Some(ref masks) = self.nested_field_masks {
+                    Arc::new(
+                        Blueprint::compile_masks(&actual_dtype, rebound_filter, masks)
+                            .map_err(vortex_to_df_err)?,
+                    )
+                } else {
+                    Arc::new(
+                        Blueprint::compile(&actual_dtype, rebound_filter, proj_mask)
+                            .map_err(vortex_to_df_err)?,
+                    )
+                };
+            }
         }
 
         if let Some((sort_col, sort_opts)) = self.zone_sort_order {
@@ -1199,6 +1296,8 @@ impl ScandalExec {
         blueprint: &Arc<Blueprint>,
         open_cols: &ColMask,
         zone_cols: &[FieldId],
+        extra_dict_cols: &[FieldId],
+        scan_query: Option<Arc<ScanQuery>>,
         one_zone: bool,
         is_cloud_coalesced: bool,
         schema_fallback_dtype: &DType,
@@ -1244,6 +1343,8 @@ impl ScandalExec {
                         let bp = Arc::clone(blueprint);
                         let cols = open_cols.clone();
                         let z_cols = zone_cols.to_vec();
+                        let d_cols = extra_dict_cols.to_vec();
+                        let sq = scan_query.clone();
                         let fmt = self.format;
                         let fb_dt = schema_fallback_dtype.clone();
                         let cfg_morsel = self.config.target_morsel_rows;
@@ -1289,6 +1390,8 @@ impl ScandalExec {
                                 &bp,
                                 &cols,
                                 &z_cols,
+                                &d_cols,
+                                sq,
                                 cfg_morsel,
                                 one_zone,
                                 is_cloud_coalesced,
@@ -1338,6 +1441,8 @@ impl ScandalExec {
                         let bp = Arc::clone(blueprint);
                         let cols = open_cols.clone();
                         let z_cols = zone_cols.to_vec();
+                        let d_cols = extra_dict_cols.to_vec();
+                        let sq = scan_query.clone();
                         let fmt = self.format;
                         let fb_dt = schema_fallback_dtype.clone();
                         let cfg_morsel = self.config.target_morsel_rows;
@@ -1352,6 +1457,8 @@ impl ScandalExec {
                                 &bp,
                                 &cols,
                                 &z_cols,
+                                &d_cols,
+                                sq,
                                 cfg_morsel,
                                 one_zone,
                                 is_cloud_coalesced,
@@ -1397,7 +1504,7 @@ impl ScandalExec {
             is_cloud_coalesced,
             open_dyn_pruned_zones,
         ) = self
-            .open_plan_with_zone_cols_and_dyn_pruning(&dyn_field_ids, false, &open_dyn)
+            .open_plan_with_zone_cols_and_dyn_pruning(&dyn_field_ids, &[], false, &open_dyn, None)
             .await?;
 
         let nvme_parquet_announce =
@@ -1853,4 +1960,3 @@ impl ExecutionPlan for ScandalExec {
         )))
     }
 }
-

@@ -5,18 +5,12 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use datafusion::physical_plan::metrics::{
-    Count, ExecutionPlanMetricsSet, Gauge, MetricBuilder,
-};
+use datafusion::physical_plan::metrics::{Count, ExecutionPlanMetricsSet, Gauge, MetricBuilder};
 use parking_lot::Mutex;
-use scandal::host::{
-    HostScanTelemetry, IoPumpMetrics, SharedIoPump,
-};
+use scandal::host::{HostScanTelemetry, IoPumpMetrics, SharedIoPump};
 use scandal::io::IoScope;
 use scandal::scan::Scan;
 use tokio::sync::OnceCell;
-
-
 
 #[derive(Clone, Debug, Default)]
 pub struct ScandalExecTelemetry {
@@ -27,7 +21,7 @@ pub struct ScandalExecTelemetry {
 }
 
 #[derive(Debug)]
-pub(super) struct GlobalScanCounters {
+pub(crate) struct GlobalScanCounters {
     pub(super) zones_pruned_static: Count,
     pub(super) prev_zones_pruned_static: AtomicU64,
     pub(super) zones_pruned_dynamic: Count,
@@ -44,7 +38,7 @@ pub(super) struct GlobalScanCounters {
 }
 
 impl GlobalScanCounters {
-    pub(super) fn new(metrics: &ExecutionPlanMetricsSet) -> Self {
+    pub(crate) fn new(metrics: &ExecutionPlanMetricsSet) -> Self {
         Self {
             zones_pruned_static: MetricBuilder::new(metrics).global_counter("zones_pruned_static"),
             prev_zones_pruned_static: AtomicU64::new(0),
@@ -63,7 +57,7 @@ impl GlobalScanCounters {
         }
     }
 
-    pub(super) fn sync_from(&self, scan_t: &HostScanTelemetry, pump_m: &IoPumpMetrics) {
+    pub(crate) fn sync_from(&self, scan_t: &HostScanTelemetry, pump_m: &IoPumpMetrics) {
         add_monotonic_delta(
             &self.zones_pruned_static,
             &self.prev_zones_pruned_static,
@@ -79,7 +73,8 @@ impl GlobalScanCounters {
             &self.prev_rows_emitted,
             scan_t.rows_emitted,
         );
-        self.cancelled_early.set(usize::from(scan_t.cancelled_early));
+        self.cancelled_early
+            .set(usize::from(scan_t.cancelled_early));
         add_monotonic_delta(
             &self.physical_gets,
             &self.prev_physical_gets,
@@ -107,22 +102,22 @@ pub(super) fn add_monotonic_delta(counter: &Count, prev_slot: &AtomicU64, latest
 }
 
 #[derive(Debug, Default)]
-pub(super) struct StreamSlotTracker {
-    pub(super) created_streams: AtomicUsize,
-    pub(super) live_streams: AtomicUsize,
+pub(crate) struct StreamSlotTracker {
+    pub(crate) created_streams: AtomicUsize,
+    pub(crate) live_streams: AtomicUsize,
 }
 
-pub(super) struct ExecStreamTicket {
-    pub(super) slots: Arc<StreamSlotTracker>,
-    pub(super) shared_state_slot: Arc<Mutex<Arc<OnceCell<SharedScanState>>>>,
-    pub(super) shared_state: Arc<OnceCell<SharedScanState>>,
-    pub(super) last_telemetry: Arc<Mutex<Option<ScandalExecTelemetry>>>,
-    pub(super) expected_streams: usize,
-    pub(super) released: bool,
+pub(crate) struct ExecStreamTicket {
+    pub(crate) slots: Arc<StreamSlotTracker>,
+    pub(crate) shared_state_slot: Arc<Mutex<Arc<OnceCell<SharedScanState>>>>,
+    pub(crate) shared_state: Arc<OnceCell<SharedScanState>>,
+    pub(crate) last_telemetry: Arc<Mutex<Option<ScandalExecTelemetry>>>,
+    pub(crate) expected_streams: usize,
+    pub(crate) released: bool,
 }
 
 impl ExecStreamTicket {
-    pub(super) fn acquire(
+    pub(crate) fn acquire(
         slots: Arc<StreamSlotTracker>,
         shared_state_slot: Arc<Mutex<Arc<OnceCell<SharedScanState>>>>,
         shared_state: Arc<OnceCell<SharedScanState>>,
@@ -143,7 +138,7 @@ impl ExecStreamTicket {
         }
     }
 
-    pub(super) fn release(&mut self, dropped_early: bool) {
+    pub(crate) fn release(&mut self, dropped_early: bool) {
         if self.released {
             return;
         }
@@ -180,22 +175,19 @@ impl Drop for ExecStreamTicket {
     }
 }
 
-pub(super) struct SharedScanState {
-    pub(super) scan: Mutex<Option<Arc<Scan>>>,
-    pub(super) final_telemetry: Mutex<Option<HostScanTelemetry>>,
-    pub(super) pump: Arc<SharedIoPump>,
-    pub(super) announce_scope: Mutex<Option<IoScope>>,
+pub(crate) struct SharedScanState {
+    pub(crate) scan: Mutex<Option<Arc<Scan>>>,
+    pub(crate) final_telemetry: Mutex<Option<HostScanTelemetry>>,
+    pub(crate) pump: Arc<SharedIoPump>,
+    pub(crate) announce_scope: Mutex<Option<IoScope>>,
 }
 
 impl SharedScanState {
-    pub(super) fn is_cancelled(&self) -> bool {
-        self.scan
-            .lock()
-            .as_ref()
-            .is_none_or(|s| s.is_cancelled())
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.scan.lock().as_ref().is_none_or(|s| s.is_cancelled())
     }
 
-    pub(super) fn telemetry(&self) -> HostScanTelemetry {
+    pub(crate) fn telemetry(&self) -> HostScanTelemetry {
         if let Some(scan) = self.scan.lock().as_ref() {
             return scan.telemetry();
         }
@@ -205,8 +197,6 @@ impl SharedScanState {
 
 impl fmt::Debug for SharedScanState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SharedScanState")
-            .finish_non_exhaustive()
+        f.debug_struct("SharedScanState").finish_non_exhaustive()
     }
 }
-

@@ -15,27 +15,22 @@ use arrow_schema::{DataType, Field as ArrowField, SchemaRef};
 use datafusion::common::{DataFusionError, Result as DFResult};
 use datafusion::execution::RecordBatchStream;
 use datafusion::physical_expr::{EquivalenceProperties, Partitioning};
-use datafusion::physical_plan::execution_plan::{
-    Boundedness, EmissionType,
-};
-use datafusion::physical_plan::metrics::BaselineMetrics;
 use datafusion::physical_plan::PlanProperties;
+use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::metrics::BaselineMetrics;
 use futures::Stream;
 use parking_lot::RwLock;
 use rustc_hash::{FxHashMap, FxHashSet};
 use scandal::compile::{CompiledConjunct, DictPushdownEligibility};
 use scandal::host::PartitionStream;
 use scandal::io::ObjectId;
-use scandal::plan::{
-    ColMask, FieldId, IoCx, Plan,
-};
+use scandal::plan::{ColMask, FieldId, IoCx, Plan, ScanQuery};
 use scandal_parquet::{
-    ParquetBloomStore, ParquetPlanBuilder,
-    ParquetSchemaMap, ParquetStatsExtractor,
+    ParquetBloomStore, ParquetPlanBuilder, ParquetSchemaMap, ParquetStatsExtractor,
 };
 use scandal_vortex::{
-    VortexFileZoneSource, VortexLowerCx,
-    VortexLowererRegistry, VortexPlanBuilder, VortexSharedState, VortexZonePruner,
+    VortexFileZoneSource, VortexLowerCx, VortexLowererRegistry, VortexPlanBuilder,
+    VortexSharedState, VortexZonePruner,
 };
 use vortex_array::buffer::BufferHandle;
 use vortex_error::VortexResult;
@@ -43,9 +38,7 @@ use vortex_file::Footer;
 use vortex_layout::segments::SegmentSource;
 use vortex_session::VortexSession;
 
-use crate::provider::{
-    CachedVortexZoneBounds, vortex_to_df_err,
-};
+use crate::provider::{CachedVortexZoneBounds, vortex_to_df_err};
 
 // Combined `scandal` worker telemetry and `SharedIoPump` I/O wake-lag diagnostics for a [`ScandalExec`].
 
@@ -286,6 +279,7 @@ pub(super) async fn build_vortex_from_cached(
     open_conjuncts: &[CompiledConjunct],
     has_open_dyn: bool,
     dyn_cols: &[FieldId],
+    scan_query: Option<Arc<ScanQuery>>,
     target_morsel_rows: Option<u64>,
     prefer_natural_chunks: bool,
     one_zone_per_morsel: bool,
@@ -303,6 +297,7 @@ pub(super) async fn build_vortex_from_cached(
             open_conjuncts,
             has_open_dyn,
             dyn_cols,
+            scan_query,
             target_morsel_rows,
             prefer_natural_chunks,
             one_zone_per_morsel,
@@ -403,6 +398,7 @@ pub(super) async fn build_vortex_from_cached(
         next_share_id,
     )
     .with_target_morsel_rows(target_morsel_rows)
+    .with_scan_query(scan_query)
     .with_window_and_state(None, shared_state);
 
     if surviving_windows.len() == 1 && surviving_windows[0] == (0..full_rows) {
@@ -524,7 +520,7 @@ pub(crate) fn reconcile_batch(
     RecordBatch::try_new(Arc::clone(projected_schema), cols).map_err(DataFusionError::from)
 }
 
-pub(super) fn reconcile_column_array(
+pub(crate) fn reconcile_column_array(
     col: &ArrowArrayRef,
     target_field: &ArrowField,
 ) -> DFResult<ArrowArrayRef> {
@@ -622,7 +618,10 @@ pub(crate) fn can_construct_non_null_placeholder(dt: &DataType) -> bool {
     }
 }
 
-pub(super) fn try_placeholder_pruned_field_array(field: &ArrowField, len: usize) -> DFResult<ArrowArrayRef> {
+pub(super) fn try_placeholder_pruned_field_array(
+    field: &ArrowField,
+    len: usize,
+) -> DFResult<ArrowArrayRef> {
     if field.is_nullable() {
         return Ok(new_null_array(field.data_type(), len));
     }
@@ -909,7 +908,7 @@ pub(super) fn try_dummy_non_null_array(dt: &DataType, len: usize) -> Option<Arro
     }
 }
 
-pub(super) fn build_plan_properties(schema: &SchemaRef, partitions: usize) -> PlanProperties {
+pub(crate) fn build_plan_properties(schema: &SchemaRef, partitions: usize) -> PlanProperties {
     PlanProperties::new(
         EquivalenceProperties::new(Arc::clone(schema)),
         Partitioning::UnknownPartitioning(partitions.max(1)),
@@ -918,14 +917,21 @@ pub(super) fn build_plan_properties(schema: &SchemaRef, partitions: usize) -> Pl
     )
 }
 
-pub(super) fn eligible_dict_pushdown_cols(conjuncts: &[CompiledConjunct]) -> ColMask {
-    let cols: Vec<FieldId> = conjuncts
+pub(super) fn eligible_dict_pushdown_cols_with_extra(
+    conjuncts: &[CompiledConjunct],
+    extra_cols: &[FieldId],
+) -> ColMask {
+    let mut cols: Vec<FieldId> = conjuncts
         .iter()
         .filter_map(|c| match c.dict_pushdown() {
             DictPushdownEligibility::Eligible(col) => Some(col),
             DictPushdownEligibility::Ineligible(_) => None,
         })
         .collect();
+    for &c in extra_cols {
+        if !cols.contains(&c) {
+            cols.push(c);
+        }
+    }
     ColMask::from_indices(cols)
 }
-
