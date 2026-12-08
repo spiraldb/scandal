@@ -18,14 +18,18 @@
 
 use std::any::Any;
 use std::fmt;
+use std::future::Future;
 use std::mem;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
+use std::pin::pin;
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::task::Context;
+use std::task::Poll;
 use std::task::Wake;
 use std::task::Waker;
 use std::thread;
@@ -49,6 +53,7 @@ use vortex::array::memory::MemorySessionExt;
 use vortex::buffer::Alignment;
 use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
+use vortex::error::vortex_bail;
 use vortex::error::vortex_err;
 use vortex_utils::aliases::hash_map::HashMap;
 
@@ -449,6 +454,26 @@ impl DuckDbIo {
                 origin,
             })
             .collect()
+    }
+
+    /// Drives a sans-IO future to completion on this thread, performing its reads inline.
+    ///
+    /// For metadata reads at bind time, where DuckDB offers no task to block on.
+    pub(crate) fn block_on<T>(
+        &self,
+        fut: impl Future<Output = VortexResult<T>>,
+    ) -> VortexResult<T> {
+        let mut fut = pin!(fut);
+        let mut cx = Context::from_waker(Waker::noop());
+        loop {
+            if let Poll::Ready(result) = fut.as_mut().poll(&mut cx) {
+                return result;
+            }
+            if !self.perform_next() {
+                vortex_bail!("a metadata read is pending with no read to perform");
+            }
+            while self.perform_next() {}
+        }
     }
 
     /// Performs the next formable read, if any. Returns whether there was one.

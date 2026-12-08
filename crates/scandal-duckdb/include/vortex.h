@@ -182,9 +182,14 @@ bool duckdb_copy_function_get_written_column_statistics(const void *global_data,
                                                         duckdb_vx_error *error_out);
 
 extern
-duckdb_vx_data duckdb_table_scan_bind(const char *const *paths,
+duckdb_vx_data duckdb_table_scan_bind(const void *format,
+                                      duckdb_client_context client_context,
+                                      const char *const *paths,
                                       const size_t *path_lens,
                                       size_t path_count,
+                                      const char *const *args,
+                                      const size_t *arg_lens,
+                                      size_t arg_count,
                                       duckdb_bind_result result,
                                       duckdb_vx_error *error);
 

@@ -89,12 +89,8 @@ fn unknown_length_resolves_in_the_footer_read() -> VortexResult<()> {
     let (known_plan, known_reads) = expand(&known, &known_sched, &file)?;
 
     let (sched, id) = scheduler_with(None);
-    let unknown = ParquetLazyFileNode::with_unknown_len(
-        id,
-        dtype,
-        Arc::from([]),
-        ParquetSession::new(),
-    );
+    let unknown =
+        ParquetLazyFileNode::with_unknown_len(id, dtype, Arc::from([]), ParquetSession::new());
     assert_eq!(
         unknown.row_count(),
         0,

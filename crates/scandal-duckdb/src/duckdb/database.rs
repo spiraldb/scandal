@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use std::ffi::CString;
+use std::ffi::c_void;
 use std::path::Path;
 use std::ptr;
 
@@ -13,6 +14,7 @@ use crate::cpp;
 use crate::duckdb::connection::Connection;
 use crate::duckdb_try;
 use crate::lifetime_wrapper;
+use crate::table_scan::TABLE_SCAN_FUNCTIONS;
 
 lifetime_wrapper!(
     /// A DuckDB database instance.
@@ -131,6 +133,26 @@ impl DatabaseRef {
             unsafe { cpp::duckdb_vx_register_table_functions(self.as_ptr()) },
             "Failed to register table functions"
         );
+        for (name, format) in TABLE_SCAN_FUNCTIONS {
+            let c_name = CString::new(name)
+                .map_err(|_| vortex_err!("Invalid table function name: {name}"))?;
+            let extension = CString::new(format.extension())
+                .map_err(|_| vortex_err!("Invalid extension for {name}"))?;
+            // C++ hands this thin pointer, to a static wide pointer, back to bind.
+            let format_ptr: *const c_void = ptr::from_ref(format).cast();
+            duckdb_try!(
+                unsafe {
+                    cpp::duckdb_vx_register_table_scan(
+                        self.as_ptr(),
+                        c_name.as_ptr(),
+                        extension.as_ptr(),
+                        format_ptr.cast(),
+                        format.arguments().len() as cpp::idx_t,
+                    )
+                },
+                "Failed to register {name}"
+            );
+        }
         Ok(())
     }
 

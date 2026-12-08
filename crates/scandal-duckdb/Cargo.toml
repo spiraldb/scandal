@@ -59,11 +59,8 @@ vortex = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb
     "object_store",
     "object_store_registry",
 ] }
-arrow-array = "60.2"
-arrow-schema = "60.2"
 bytes = "1.11.1"
 parquet = { version = "60.2", default-features = false, features = ["arrow", "snap", "brotli", "flate2-zlib-rs", "lz4", "zstd", "base64", "simdutf8"] }
-rustc-hash = "2.1.1"
 tokio = { version = "1.52", default-features = false, features = ["sync", "rt", "rt-multi-thread", "net", "io-util", "time"] }
 vortex-array = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
 vortex-arrow = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
@@ -84,10 +81,13 @@ static-extensions = []
 
 [dev-dependencies]
 anyhow = "1.0.100"
+arrow-array = "60.2"
+arrow-schema = "60.2"
 divan = { package = "codspeed-divan-compat", version = "6.0.0" }
 geo-types = "0.7.19"
 mimalloc = "0.1.42"
 rstest = "0.26.1"
+rustc-hash = "2.1.1"
 tempfile = "3"
 vortex-array = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false, features = ["_test-harness"] }
 scandal-duckdb = { path = ".", features = ["static-extensions"] }

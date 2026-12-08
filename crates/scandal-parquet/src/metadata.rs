@@ -1127,22 +1127,35 @@ impl LazyNode for ParquetLazyFileNode {
             let (meta, schema_map, surviving_rgs) = loader
                 .load_pruned(&cols, &self.conjuncts, &self.session, &mut sub_io)
                 .await?;
-            let plan = ParquetPlanBuilder::new(self.session.clone(), loader.object_id)
+            // A listed file's schema was taken from another file: hold it to that schema.
+            if self.loader.is_none() {
+                vortex_ensure!(
+                    matches_table_schema(schema_map.vortex_dtype(), &self.dtype),
+                    "Parquet file schema {} does not match the table schema {}",
+                    schema_map.vortex_dtype(),
+                    self.dtype
+                );
+            }
+            ParquetPlanBuilder::new(self.session.clone(), loader.object_id)
                 .with_file_len(loader.file_len)
                 .with_surviving_row_groups(surviving_rgs)
                 .with_conjuncts(self.conjuncts.to_vec())
                 .build_pruned_with_schema_map(meta, schema_map, &mut sub_io)
-                .await?;
-            // A listed file's schema was taken from another file: hold it to that schema.
-            if self.loader.is_none() {
-                vortex_ensure!(
-                    plan.dtype() == &self.dtype,
-                    "Parquet file schema {} does not match the table schema {}",
-                    plan.dtype(),
-                    self.dtype
-                );
-            }
-            Ok(plan)
+                .await
         })
     }
+}
+
+/// Whether a file's pruned schema fits the table's: the same columns by name, and the same type
+/// for every column the file decodes. A pruned schema types the columns it skips as `Null`.
+fn matches_table_schema(file: &DType, table: &DType) -> bool {
+    let (Some(file), Some(table)) = (file.as_struct_fields_opt(), table.as_struct_fields_opt())
+    else {
+        return file == table;
+    };
+    file.names() == table.names()
+        && file
+            .fields()
+            .zip(table.fields())
+            .all(|(file, table)| matches!(file, DType::Null) || file == table)
 }

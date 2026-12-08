@@ -15,14 +15,18 @@ the upstream fixes that would let it become a plain dependency again. Upstream f
 | Function | Formats | Notes |
 | :--- | :--- | :--- |
 | `read_vortex`, `vortex_scan`, `COPY ... (FORMAT vortex)` | Vortex | C++ filter, aggregate, and unnest pushdown; DuckDB `FileSystem` I/O through `DuckDbVfs` |
-| `scandal_vortex(path)`, `scandal_parquet(path)`, `scandal_duckdb(path, table)` | Vortex, Parquet, `.duckdb` | One generic ScanDAL table function; register them with `register_scandal_functions`. Named parameters `filter := '...'` and `row_limit := n` |
+| `scandal_vortex(path)` (alias `vortex_table_scan`), `scandal_parquet(path)`, `scandal_duckdb(path, table)` | Vortex, Parquet, `.duckdb` | One ScanDAL scan across every file a path, glob or list names; DuckDB `FileSystem` I/O; native filter, projection and complex-filter pushdown |
 
-The `scandal_*` functions are one `ScandalScan<O>` parameterized by a `TableOpener`. An opener
-turns a path, plus any extra positional arguments, into a ScanDAL `Plan` and says where its bytes
-live (a local file or an `http://` URL). Binding, projection and filter pushdown, worker threads
-and export into DuckDB vectors are shared. To add a format, write an opener next to the existing
-ones in `src/scandal_scan/opener/` (they share crate-internal helpers for file backing, caching
-and sans-IO metadata reads) and register it with `register_scandal_scan`.
+`initialize` registers every function. The `scandal_*` functions share one C++ table function
+(`cpp/table_scan.cpp`) that carries a Rust `TableFormat`. DuckDB globs the files. Bind reads the
+first file's metadata for the schema. Each query then scans one `Plan::Concat` holding a lazy plan
+per file, so files open on DuckDB's async pool as workers reach them, and workers steal chunks
+across files. Use `WHERE` and `LIMIT` to filter and limit: DuckDB pushes them down. `http://` and
+`s3://` paths go through DuckDB's `FileSystem`, so they need `httpfs`.
+
+To add a format, implement `TableFormat` and `BoundTable` beside the existing formats in
+`src/table_scan/`, then add the function to `TABLE_SCAN_FUNCTIONS`. Formats cache metadata only.
+Each query has its own I/O scheduler, so a format builds its file plans per query.
 
 `VORTEX_SCAN=v1|v2|v3|v3+opt` (or `set_scan_mode`) chooses the executor behind `read_vortex`.
 `v1` and `v2` are the stock Vortex scans, kept as benchmark baselines. `v3` and `v3+opt` run

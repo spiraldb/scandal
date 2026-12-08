@@ -9,8 +9,10 @@
 //! - `read_vortex` / `vortex_scan` (+ `COPY ... (FORMAT vortex)`): the Vortex extension with
 //!   C++ filter, aggregate, and unnest pushdown. [`ScanEngineMode`] selects its scan executor;
 //!   `v1`/`v2` keep the stock Vortex scans as baselines next to ScanDAL (`v3`, `v3+opt`).
-//! - `scandal_vortex` / `scandal_parquet` / `scandal_duckdb` ([`register_scandal_functions`]):
-//!   one ScanDAL code path across Vortex, Parquet, and `.duckdb` storage.
+//! - `scandal_vortex` / `scandal_parquet` / `scandal_duckdb(path, table)` (and `vortex_table_scan`,
+//!   an alias of `scandal_vortex`): one ScanDAL `Plan::Concat` of lazily opened files per scan,
+//!   across Vortex, Parquet and `.duckdb` storage, read through DuckDB's `FileSystem` with native
+//!   filter and projection pushdown. [`initialize`] registers every function.
 
 #![expect(clippy::missing_safety_doc)]
 
@@ -53,9 +55,6 @@ mod native_io;
 mod projection;
 mod scan_v2;
 mod scan_v3;
-/// ScanDAL table functions; their `extern "C"` blocks import DuckDB symbols.
-/// cbindgen:ignore
-mod scandal_scan;
 mod table_function;
 mod table_scan;
 
@@ -102,12 +101,6 @@ static SCAN_MODE: LazyLock<AtomicU8> =
 
 pub use allocator::DuckDbAllocator;
 pub use scandal::ScanEngineMode;
-pub use scandal_scan::{
-    DuckDbMemoryAccountant, DuckDbTableOpener, LocalScanState, OpenedTable, ParquetOpener,
-    ScandalBindData, ScandalInitData, ScandalScan, TableBacking, TableOpener, VortexOpener,
-    clear_runtime_caches, register_scandal_functions, register_scandal_scan,
-    runtime_block_cache_stats, shared_accountant, shared_runtime,
-};
 
 /// Sets the active Vortex scan engine mode (`v1`, `v2`, `v3`, or `v3+opt`) for subsequent scans.
 pub fn set_scan_mode(mode: ScanEngineMode) {

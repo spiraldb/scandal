@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
-use scandal_duckdb::{ConnectionRef, Database, ExtractedValue, register_scandal_functions};
+use scandal_duckdb::{ConnectionRef, Database, ExtractedValue};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
@@ -373,41 +373,41 @@ fn main() -> VortexResult<()> {
             name: "Q1 (7-col agg)",
             dk_db: q1_wrap("s3db.lineitem", "WHERE l_shipdate <= 10471"),
             dk_pq: q1_wrap(&format!("read_parquet('{url_pq_li}')"), "WHERE l_shipdate <= 10471"),
-            sc_db: q1_wrap(&format!("scandal_duckdb('{url_db}', 'lineitem', filter := 'l_shipdate <= 10471')"), ""),
-            sc_pq: q1_wrap(&format!("scandal_parquet('{url_pq_li}', filter := 'l_shipdate <= 10471')"), ""),
-            sc_vx: q1_wrap(&format!("scandal_vortex('{url_vx_li}', filter := 'l_shipdate <= 10471')"), ""),
+            sc_db: q1_wrap(&format!("(SELECT * FROM scandal_duckdb('{url_db}', 'lineitem') WHERE l_shipdate <= 10471)"), ""),
+            sc_pq: q1_wrap(&format!("(SELECT * FROM scandal_parquet('{url_pq_li}') WHERE l_shipdate <= 10471)"), ""),
+            sc_vx: q1_wrap(&format!("(SELECT * FROM scandal_vortex('{url_vx_li}') WHERE l_shipdate <= 10471)"), ""),
         },
         Q {
             name: "Q6 (1.9% filter)",
             dk_db: format!("SELECT CAST(SUM(l_extendedprice * l_discount) AS BIGINT) FROM s3db.lineitem WHERE {q6_filter}"),
             dk_pq: format!("SELECT CAST(SUM(l_extendedprice * l_discount) AS BIGINT) FROM read_parquet('{url_pq_li}') WHERE {q6_filter}"),
-            sc_db: format!("SELECT CAST(SUM(l_extendedprice * l_discount) AS BIGINT) FROM scandal_duckdb('{url_db}', 'lineitem', filter := '{q6_filter}')"),
-            sc_pq: format!("SELECT CAST(SUM(l_extendedprice * l_discount) AS BIGINT) FROM scandal_parquet('{url_pq_li}', filter := '{q6_filter}')"),
-            sc_vx: format!("SELECT CAST(SUM(l_extendedprice * l_discount) AS BIGINT) FROM scandal_vortex('{url_vx_li}', filter := '{q6_filter}')"),
+            sc_db: format!("SELECT CAST(SUM(l_extendedprice * l_discount) AS BIGINT) FROM (SELECT * FROM scandal_duckdb('{url_db}', 'lineitem') WHERE {q6_filter})"),
+            sc_pq: format!("SELECT CAST(SUM(l_extendedprice * l_discount) AS BIGINT) FROM (SELECT * FROM scandal_parquet('{url_pq_li}') WHERE {q6_filter})"),
+            sc_vx: format!("SELECT CAST(SUM(l_extendedprice * l_discount) AS BIGINT) FROM (SELECT * FROM scandal_vortex('{url_vx_li}') WHERE {q6_filter})"),
         },
         Q {
             name: "Range (orderkey)",
             dk_db: "SELECT COUNT(*) FROM s3db.lineitem WHERE l_orderkey BETWEEN 100000 AND 120000".into(),
             dk_pq: format!("SELECT COUNT(*) FROM read_parquet('{url_pq_li}') WHERE l_orderkey BETWEEN 100000 AND 120000"),
-            sc_db: format!("SELECT COUNT(*) FROM scandal_duckdb('{url_db}', 'lineitem', filter := 'l_orderkey >= 100000 AND l_orderkey <= 120000')"),
-            sc_pq: format!("SELECT COUNT(*) FROM scandal_parquet('{url_pq_li}', filter := 'l_orderkey >= 100000 AND l_orderkey <= 120000')"),
-            sc_vx: format!("SELECT COUNT(*) FROM scandal_vortex('{url_vx_li}', filter := 'l_orderkey >= 100000 AND l_orderkey <= 120000')"),
+            sc_db: format!("SELECT COUNT(*) FROM (SELECT * FROM scandal_duckdb('{url_db}', 'lineitem') WHERE l_orderkey >= 100000 AND l_orderkey <= 120000)"),
+            sc_pq: format!("SELECT COUNT(*) FROM (SELECT * FROM scandal_parquet('{url_pq_li}') WHERE l_orderkey >= 100000 AND l_orderkey <= 120000)"),
+            sc_vx: format!("SELECT COUNT(*) FROM (SELECT * FROM scandal_vortex('{url_vx_li}') WHERE l_orderkey >= 100000 AND l_orderkey <= 120000)"),
         },
         Q {
             name: "Wide 2-col proj",
             dk_db: "SELECT CAST(SUM(l_orderkey + l_partkey) AS BIGINT) FROM s3db.lineitem WHERE l_orderkey BETWEEN 100000 AND 120000".into(),
             dk_pq: format!("SELECT CAST(SUM(l_orderkey + l_partkey) AS BIGINT) FROM read_parquet('{url_pq_li}') WHERE l_orderkey BETWEEN 100000 AND 120000"),
-            sc_db: format!("SELECT CAST(SUM(l_orderkey + l_partkey) AS BIGINT) FROM scandal_duckdb('{url_db}', 'lineitem', filter := 'l_orderkey >= 100000 AND l_orderkey <= 120000')"),
-            sc_pq: format!("SELECT CAST(SUM(l_orderkey + l_partkey) AS BIGINT) FROM scandal_parquet('{url_pq_li}', filter := 'l_orderkey >= 100000 AND l_orderkey <= 120000')"),
-            sc_vx: format!("SELECT CAST(SUM(l_orderkey + l_partkey) AS BIGINT) FROM scandal_vortex('{url_vx_li}', filter := 'l_orderkey >= 100000 AND l_orderkey <= 120000')"),
+            sc_db: format!("SELECT CAST(SUM(l_orderkey + l_partkey) AS BIGINT) FROM (SELECT * FROM scandal_duckdb('{url_db}', 'lineitem') WHERE l_orderkey >= 100000 AND l_orderkey <= 120000)"),
+            sc_pq: format!("SELECT CAST(SUM(l_orderkey + l_partkey) AS BIGINT) FROM (SELECT * FROM scandal_parquet('{url_pq_li}') WHERE l_orderkey >= 100000 AND l_orderkey <= 120000)"),
+            sc_vx: format!("SELECT CAST(SUM(l_orderkey + l_partkey) AS BIGINT) FROM (SELECT * FROM scandal_vortex('{url_vx_li}') WHERE l_orderkey >= 100000 AND l_orderkey <= 120000)"),
         },
         Q {
             name: "Q14 (li ⋈ part)",
             dk_db: "SELECT COUNT(*) FROM s3db.lineitem l JOIN s3db.part p ON l.l_partkey = p.p_partkey WHERE l.l_shipdate >= 9009 AND l.l_shipdate < 9039".into(),
             dk_pq: format!("SELECT COUNT(*) FROM read_parquet('{url_pq_li}') l JOIN read_parquet('{url_pq_part}') p ON l.l_partkey = p.p_partkey WHERE l.l_shipdate >= 9009 AND l.l_shipdate < 9039"),
-            sc_db: format!("SELECT COUNT(*) FROM scandal_duckdb('{url_db}', 'lineitem', filter := 'l_shipdate >= 9009 AND l_shipdate < 9039') l JOIN scandal_duckdb('{url_db}', 'part') p ON l.l_partkey = p.p_partkey"),
-            sc_pq: format!("SELECT COUNT(*) FROM scandal_parquet('{url_pq_li}', filter := 'l_shipdate >= 9009 AND l_shipdate < 9039') l JOIN scandal_parquet('{url_pq_part}') p ON l.l_partkey = p.p_partkey"),
-            sc_vx: format!("SELECT COUNT(*) FROM scandal_vortex('{url_vx_li}', filter := 'l_shipdate >= 9009 AND l_shipdate < 9039') l JOIN scandal_vortex('{url_vx_part}') p ON l.l_partkey = p.p_partkey"),
+            sc_db: format!("SELECT COUNT(*) FROM (SELECT * FROM scandal_duckdb('{url_db}', 'lineitem') WHERE l_shipdate >= 9009 AND l_shipdate < 9039) l JOIN scandal_duckdb('{url_db}', 'part') p ON l.l_partkey = p.p_partkey"),
+            sc_pq: format!("SELECT COUNT(*) FROM (SELECT * FROM scandal_parquet('{url_pq_li}') WHERE l_shipdate >= 9009 AND l_shipdate < 9039) l JOIN scandal_parquet('{url_pq_part}') p ON l.l_partkey = p.p_partkey"),
+            sc_vx: format!("SELECT COUNT(*) FROM (SELECT * FROM scandal_vortex('{url_vx_li}') WHERE l_shipdate >= 9009 AND l_shipdate < 9039) l JOIN scandal_vortex('{url_vx_part}') p ON l.l_partkey = p.p_partkey"),
         },
     ];
 
@@ -415,7 +415,7 @@ fn main() -> VortexResult<()> {
     let sc_db_inst = Database::open_in_memory()?;
     let sc_conn = sc_db_inst.connect()?;
     sc_conn.query("PRAGMA threads=16;")?;
-    register_scandal_functions(&sc_conn)?;
+    scandal_duckdb::initialize(&sc_db_inst)?;
     state.reset_metrics(false);
     let _ = query_i64(&sc_conn, &queries[4].sc_db)?;
     let _ = query_i64(&sc_conn, &queries[4].sc_pq)?;

@@ -10,6 +10,7 @@ use std::ptr;
 
 use num_traits::AsPrimitive;
 use vortex::error::VortexExpect;
+use vortex::error::VortexResult;
 use vortex::error::vortex_err;
 use vortex::file::Footer;
 
@@ -75,7 +76,9 @@ use crate::table_function::pushdown_unnest_filter;
 use crate::table_function::serialize;
 use crate::table_function::set_unnest_projected_subfields;
 use crate::table_function::to_string;
+use crate::table_scan::FormatRef;
 use crate::table_scan::TableBindState;
+use crate::table_scan::TableFormat;
 use crate::table_scan::TableGlobalState;
 use crate::table_scan::TableLocalState;
 use crate::table_scan::table_scan_bind;
@@ -668,27 +671,50 @@ pub unsafe extern "C-unwind" fn duckdb_copy_function_get_written_column_statisti
     })
 }
 
+/// Reads `count` UTF-8 strings given as parallel pointer and length arrays.
+///
+/// # Safety
+/// `ptrs` and `lens` must each hold `count` entries, each a valid string of that length.
+unsafe fn utf8_strings(
+    ptrs: *const *const c_char,
+    lens: *const usize,
+    count: usize,
+) -> VortexResult<Vec<String>> {
+    (0..count)
+        .map(|idx| {
+            let ptr = unsafe { *ptrs.add(idx) };
+            let len = unsafe { *lens.add(idx) };
+            let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) };
+            str::from_utf8(bytes)
+                .map(str::to_owned)
+                .map_err(|_| vortex_err!("invalid utf-8 table scan argument"))
+        })
+        .collect()
+}
+
+/// Binds a table scan of `format`, a [`FormatRef`] that `duckdb_vx_register_table_scan` was
+/// given, over `paths`, with the function's extra `VARCHAR` arguments in `args`.
 #[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C-unwind" fn duckdb_table_scan_bind(
+    format: *const c_void,
+    client_context: cpp::duckdb_client_context,
     paths: *const *const c_char,
     path_lens: *const usize,
     path_count: usize,
+    args: *const *const c_char,
+    arg_lens: *const usize,
+    arg_count: usize,
     result: cpp::duckdb_bind_result,
     error: *mut cpp::duckdb_vx_error,
 ) -> cpp::duckdb_vx_data {
+    // SAFETY: registration passed a `FormatRef`, which is `'static`.
+    let format: FormatRef = unsafe { &*format.cast::<&'static dyn TableFormat>() };
     let result = unsafe { BindResult::borrow_mut(result) };
     try_or_null(error, || {
-        let mut owned = Vec::with_capacity(path_count);
-        for idx in 0..path_count {
-            let ptr = unsafe { *paths.add(idx) };
-            let len = unsafe { *path_lens.add(idx) };
-            let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) };
-            let path = str::from_utf8(bytes)
-                .map_err(|_| vortex_err!("invalid utf-8 file path"))?
-                .to_owned();
-            owned.push(path);
-        }
-        let bind = table_scan_bind(owned, result)?;
+        let paths = unsafe { utf8_strings(paths, path_lens, path_count) }?;
+        let args = unsafe { utf8_strings(args, arg_lens, arg_count) }?;
+        let bind = table_scan_bind(format, client_context, paths, args, result)?;
         Ok(Data::from(Box::new(bind)).as_ptr())
     })
 }

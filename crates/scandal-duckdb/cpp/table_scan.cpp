@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-// `vortex_table_scan`: a table function whose single Scan v3 covers every file cooperatively,
-// rather than DuckDB's multi-file reader handing Vortex one file at a time. See src/table_scan.rs.
+// Table-scan functions (`vortex_table_scan`, `scandal_vortex`, `scandal_parquet`, `scandal_duckdb`):
+// one Scan v3 covers every file cooperatively, rather than DuckDB's multi-file reader handing over
+// one file at a time. Each function carries an opaque Rust format. See src/table_scan/.
 
 #include "data.hpp"
 #include "error.hpp"
@@ -17,10 +18,22 @@
 #include "duckdb/common/multi_file/multi_file_reader.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/logging/logger.hpp"
+#include "duckdb/main/capi/capi_internal.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 
 namespace {
+
+/// The Rust format a table-scan function reads, with the SQL name and file extension it globs.
+struct TableScanInfo final : TableFunctionInfo {
+    TableScanInfo(string name_p, string extension_p, const void *format_p)
+        : name(std::move(name_p)), extension(std::move(extension_p)), format(format_p) {
+    }
+
+    string name;
+    string extension;
+    const void *format;
+};
 
 struct TableScanBindData final : TableFunctionData {
     explicit TableScanBindData(unique_ptr<CData> ffi_table_p) : ffi_table(std::move(ffi_table_p)) {
@@ -63,11 +76,12 @@ unique_ptr<FunctionData> TableScanBind(ClientContext &context,
                                        TableFunctionBindInput &input,
                                        vector<LogicalType> &return_types,
                                        vector<Identifier> &names) {
-    auto multi_file_reader = MultiFileReader::CreateDefault("vortex_table_scan");
+    const TableScanInfo &info = input.info->Cast<TableScanInfo>();
+    auto multi_file_reader = MultiFileReader::CreateDefault(info.name);
     auto file_list =
         multi_file_reader->CreateFileList(context,
                                           input.inputs[0],
-                                          FileGlobInput(FileGlobOptions::DISALLOW_EMPTY, "vortex"));
+                                          FileGlobInput(FileGlobOptions::DISALLOW_EMPTY, info.extension));
     const vector<OpenFileInfo> files = file_list->GetAllFiles();
     vector<const char *> paths;
     vector<size_t> path_lens;
@@ -78,11 +92,31 @@ unique_ptr<FunctionData> TableScanBind(ClientContext &context,
         path_lens.push_back(file.path.size());
     }
 
+    vector<string> arg_values;
+    vector<const char *> args;
+    vector<size_t> arg_lens;
+    arg_values.reserve(input.inputs.size() - 1);
+    for (idx_t idx = 1; idx < input.inputs.size(); idx++) {
+        if (input.inputs[idx].IsNull()) {
+            throw BinderException("%s: argument %llu must not be NULL", info.name, idx + 1);
+        }
+        arg_values.push_back(StringValue::Get(input.inputs[idx]));
+    }
+    for (const string &arg : arg_values) {
+        args.push_back(arg.data());
+        arg_lens.push_back(arg.size());
+    }
+
     VortexBindResult result = {return_types, names};
     duckdb_vx_error error = nullptr;
-    const duckdb_vx_data ffi_table = duckdb_table_scan_bind(paths.data(),
+    const duckdb_vx_data ffi_table = duckdb_table_scan_bind(info.format,
+                                                            reinterpret_cast<duckdb_client_context>(&context),
+                                                            paths.data(),
                                                             path_lens.data(),
                                                             paths.size(),
+                                                            args.data(),
+                                                            arg_lens.data(),
+                                                            args.size(),
                                                             reinterpret_cast<duckdb_bind_result>(&result),
                                                             &error);
     if (error) {
@@ -224,7 +258,7 @@ InsertionOrderPreservingMap<string> TableScanToString(TableFunctionToStringInput
     InsertionOrderPreservingMap<string> result;
     duckdb_table_function_to_string(GetFfiBind(input.bind_data.get()),
                                     reinterpret_cast<duckdb_vx_string_map>(&result));
-    result["Function"] = "Vortex Table Scan";
+    result["Function"] = input.table_function.function_info->Cast<TableScanInfo>().name;
     return result;
 }
 
@@ -234,13 +268,18 @@ virtual_column_map_t TableScanVirtualColumns(ClientContext &, optional_ptr<Funct
     return result;
 }
 
-} // namespace
-
-duckdb_state register_table_scan_function(DatabaseInstance &db, LogicalType parameter) {
-    TableFunction fn(Identifier("vortex_table_scan"),
-                     {std::move(parameter)},
-                     TableScanFunction,
-                     TableScanBind);
+duckdb_state register_table_scan(DatabaseInstance &db,
+                                 const string &name,
+                                 const string &extension,
+                                 const void *format,
+                                 idx_t extra_args,
+                                 LogicalType path_type) {
+    vector<LogicalType> arguments {std::move(path_type)};
+    for (idx_t idx = 0; idx < extra_args; idx++) {
+        arguments.emplace_back(LogicalType::VARCHAR);
+    }
+    TableFunction fn(Identifier(name), std::move(arguments), TableScanFunction, TableScanBind);
+    fn.function_info = make_shared_ptr<TableScanInfo>(name, extension, format);
     fn.init_global = TableScanInitGlobal;
     fn.init_local = TableScanInitLocal;
     fn.projection_pushdown = true;
@@ -263,8 +302,26 @@ duckdb_state register_table_scan_function(DatabaseInstance &db, LogicalType para
         system_catalog.CreateFunction(data, tf_info);
     } catch (const std::exception &e) {
         ErrorData data(e);
-        DUCKDB_LOG_ERROR(db, "Failed to create the vortex_table_scan function:\t" + data.Message());
+        DUCKDB_LOG_ERROR(db, "Failed to create the " + name + " function:\t" + data.Message());
         return DuckDBError;
+    }
+    return DuckDBSuccess;
+}
+
+} // namespace
+
+extern "C" duckdb_state duckdb_vx_register_table_scan(duckdb_database ffi_db,
+                                                      const char *name,
+                                                      const char *extension,
+                                                      const void *format,
+                                                      idx_t extra_args) {
+    D_ASSERT(ffi_db && name && extension && format);
+    const DatabaseWrapper &wrapper = *reinterpret_cast<DatabaseWrapper *>(ffi_db);
+    DatabaseInstance &db = *wrapper.database->instance;
+    for (LogicalType type : {LogicalType(LogicalType::VARCHAR), LogicalType::LIST(LogicalType::VARCHAR)}) {
+        if (register_table_scan(db, name, extension, format, extra_args, type) == DuckDBError) {
+            return DuckDBError;
+        }
     }
     return DuckDBSuccess;
 }

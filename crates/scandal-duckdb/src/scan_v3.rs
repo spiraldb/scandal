@@ -14,6 +14,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use scandal::budget::SegmentBudget;
+use scandal::compile::Blueprint;
 use scandal::io::IoLimits;
 use scandal::io::ObjectSpec;
 use scandal::plan::Plan;
@@ -23,20 +24,15 @@ use scandal::scan::ScanAggState;
 use scandal::scan::Worker;
 use scandal_vortex::SelectionDeletes;
 use scandal_vortex::VortexFileZoneSource;
-use scandal_vortex::VortexLazyTableFile;
 use scandal_vortex::VortexQueryPlan;
 use scandal_vortex::VortexSharedState;
 use scandal_vortex::selection_to_deletes;
 use vortex::array::ArrayRef;
 use vortex::dtype::DType;
 use vortex::error::VortexResult;
-use vortex::file::Footer;
 use vortex::file::VortexFile;
-use vortex::file::multi::MultiFileSession;
 use vortex::layout::segments::SegmentSource;
 use vortex::scan::selection::Selection;
-use vortex::session::SessionExt as _;
-use vortex_utils::aliases::dash_map::DashMap;
 
 use crate::SESSION;
 use crate::native_io::DuckDbIo;
@@ -422,7 +418,7 @@ impl V3FileScan {
 }
 
 /// One multi-file table scan backed by a single `scandal` [`Scan`] over `Plan::Concat` of
-/// lazy [`VortexLazyTableFile`] nodes, reading footers and segments through DuckDB's [`DuckDbIo`].
+/// lazy per-file nodes, reading metadata and data through DuckDB's [`DuckDbIo`].
 pub(crate) struct V3TableScan {
     scan: Arc<Scan>,
     io: DuckDbIo,
@@ -440,66 +436,30 @@ impl Drop for V3TableScan {
 }
 
 impl V3TableScan {
-    /// Opens a single cross-file Scan v3 over `paths` sharing `dtype`, `query_plan`, and `io`.
+    /// Opens one cross-file Scan v3 over `files`, each an unopened plan of one table file whose
+    /// object `registered_objects` keeps registered on `io`, sharing `blueprint`.
     ///
-    /// No uncached file is opened here; workers claim lazy file nodes and read their footers on
-    /// demand through `io` (DuckDB's `FileSystem` + async tasks).
-    #[expect(clippy::too_many_arguments)]
+    /// Opens no file here: workers claim the lazy file nodes and read their metadata on demand
+    /// through `io` (DuckDB's `FileSystem` + async tasks).
     pub(crate) fn open(
-        paths: &[Arc<str>],
+        files: Vec<Arc<Plan>>,
+        registered_objects: Vec<RegisteredObject>,
         dtype: DType,
         io: DuckDbIo,
-        query_plan: Arc<VortexQueryPlan>,
-        row_range: Option<Range<u64>>,
-        selection: &Selection,
-        footer_cache: &Arc<DashMap<Arc<str>, Footer>>,
+        blueprint: Arc<Blueprint>,
         expected_workers: usize,
     ) -> Self {
-        let multi_file = SESSION.get_opt::<MultiFileSession>();
-        let mut lazy_files = Vec::with_capacity(paths.len());
-        let mut registered_objects = Vec::with_capacity(paths.len());
-        for path in paths {
-            let spec = if is_remote_path(path) {
-                ObjectSpec::object_storage(path.as_ref(), None)
-            } else {
-                ObjectSpec::nvme(path.as_ref(), None)
-            };
-            let registered = io.register_object(spec);
-            let object_id = registered.id();
-            registered_objects.push(registered);
-            let cached_footer = footer_cache
-                .get(path)
-                .map(|entry| entry.value().clone())
-                .or_else(|| {
-                    multi_file
-                        .as_ref()
-                        .and_then(|mf| mf.get_footer(path.as_ref()))
-                });
-            let mut lazy = VortexLazyTableFile::new(
-                object_id,
-                dtype.clone(),
-                SESSION.clone(),
-                Arc::clone(&query_plan),
-            )
-            .with_row_filter(row_range.clone(), selection.clone());
-            if let Some(footer) = cached_footer {
-                lazy = lazy.with_cached_footer(footer);
-            } else {
-                let cache = Arc::clone(footer_cache);
-                let key = Arc::clone(path);
-                lazy = lazy.with_on_footer(Arc::new(move |footer| {
-                    cache.insert(Arc::clone(&key), footer.clone());
-                }));
-            }
-            lazy_files.push(Arc::new(lazy));
-        }
-
-        let initial_units = lazy_files.len().max(1);
-        let plan = VortexQueryPlan::build_table_plan(lazy_files, dtype);
+        let initial_units = files.len().max(1);
+        let row_count = files.iter().map(|file| file.row_count()).sum();
+        let plan = Arc::new(Plan::Concat {
+            children: files,
+            row_count,
+            dtype,
+        });
         let scan = Arc::new(
             Scan::open_with_scheduler(
                 plan,
-                Arc::clone(query_plan.blueprint()),
+                blueprint,
                 Arc::clone(io.scheduler()),
                 OrderMode::Unordered,
             )
@@ -606,7 +566,6 @@ mod tests {
     use vortex::file::WriteOptionsSessionExt as _;
     use vortex::io::runtime::BlockingRuntime as _;
     use vortex::scan::selection::Selection;
-    use vortex_utils::aliases::dash_map::DashMap;
 
     use super::V3FileScan;
     use super::V3TableScan;
@@ -620,6 +579,7 @@ mod tests {
     use crate::native_io::IoWait;
     use crate::native_io::ObjectReader;
     use crate::native_io::Polled;
+    use crate::native_io::RegisteredObject;
     use crate::native_io::Waiting;
     use crate::native_io::read_with;
     use crate::table_function::optimize_and_bind;
@@ -809,17 +769,24 @@ mod tests {
         let query_plan = Arc::new(VortexQueryPlan::compile_project_with_session(
             None, projection, &dtype, &SESSION,
         ));
-        let footer_cache = Arc::new(DashMap::default());
-        let table_scan = V3TableScan::open(
-            &paths,
-            dtype,
-            test_duckdb_io(4),
-            query_plan,
-            None,
-            &Selection::All,
-            &footer_cache,
-            4,
-        );
+        let io = test_duckdb_io(4);
+        let registered: Vec<RegisteredObject> = paths
+            .iter()
+            .map(|path| io.register_object(ObjectSpec::nvme(path.as_ref(), None)))
+            .collect();
+        let files = registered
+            .iter()
+            .map(|object| {
+                Arc::new(Plan::Lazy(Arc::new(VortexLazyTableFile::new(
+                    object.id(),
+                    dtype.clone(),
+                    SESSION.clone(),
+                    Arc::clone(&query_plan),
+                ))))
+            })
+            .collect();
+        let blueprint = Arc::clone(query_plan.blueprint());
+        let table_scan = V3TableScan::open(files, registered, dtype, io, blueprint, 4);
 
         let mut worker = table_scan.worker();
         let mut prev_progress = table_scan.progress();

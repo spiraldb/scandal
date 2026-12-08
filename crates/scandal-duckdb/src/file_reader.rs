@@ -3,7 +3,6 @@
 
 use std::sync::Arc;
 use std::sync::OnceLock;
-use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
 use futures::FutureExt;
@@ -51,7 +50,6 @@ use crate::native_io::IoWait;
 use crate::native_io::Polled;
 use crate::native_io::Waiting;
 use crate::projection::Filter;
-use crate::projection::extract_schema_from_dtype;
 use crate::scan_v2::FileScan;
 use crate::scan_v3::V3FileScan;
 use crate::scan_v3::is_remote_path;
@@ -206,25 +204,12 @@ pub fn reader_open(file_path: &str) -> VortexResult<OpenFileReader> {
 /// support schema evolution, so if any file schema doesn't match first schema,
 /// we break.
 pub fn reader_bind(file: &OpenFileReader, result: &mut BindResultRef) -> VortexResult<BindState> {
-    let dtype = file.reader().dtype().clone();
-    let columns = extract_schema_from_dtype(&dtype)?;
-
-    for column in &columns {
-        result.add_result_column(&column.name, &column.logical_type);
-    }
-
-    Ok(BindState {
-        dtype,
-        first_file_row_count: file.reader().row_count(),
-        filters: vec![],
-        columns,
-        has_non_optional_filter: AtomicBool::new(false),
-        aggregates: vec![],
-        no_footer_caches: false,
-        is_remote: is_remote_path(&file.scan_state().path),
-        scan_mode: crate::scan_mode(),
-        unnest: None,
-    })
+    BindState::from_dtype(
+        file.reader().dtype().clone(),
+        file.reader().row_count(),
+        is_remote_path(&file.scan_state().path),
+        result,
+    )
 }
 
 /// Called once per file by one thread under file-local lock. Determines

@@ -1,37 +1,50 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! `vortex_table_scan`: one sans-IO Scan v3 (`scandal`) over a set of files, scanning the
-//! whole table cooperatively through DuckDB's `FileSystem` and async task pool.
+//! Table-scan functions: one sans-IO Scan v3 (`scandal`) over a set of files, scanning the whole
+//! table cooperatively through DuckDB's `FileSystem` and async task pool.
 //!
-//! `read_vortex` uses DuckDB's multi-file reader (one file scan at a time). Here all files form
-//! a single `Plan::Concat` of lazy [`VortexLazyTableFile`](scandal_vortex::VortexLazyTableFile)
-//! nodes inside one `Scan`: binding reads only the first file's footer, and every DuckDB thread
-//! runs one `Worker` across the whole scan, lazily opening footers on DuckDB's async pool and
-//! stealing chunks across files.
+//! `read_vortex` uses DuckDB's multi-file reader (one file scan at a time). Here all files form a
+//! single `Plan::Concat` of lazy per-file nodes inside one `Scan`: binding reads only the first
+//! file's metadata, and every DuckDB thread runs one `Worker` across the whole scan, opening files
+//! on DuckDB's async pool and stealing chunks across files. A [`TableFormat`] supplies the
+//! format-specific part; [`TABLE_SCAN_FUNCTIONS`] lists the functions and their formats.
+
+mod duckdb;
+mod format;
+mod parquet;
+mod vortex;
 
 use std::sync::Arc;
 
-use vortex::array::VortexSessionExecute as _;
-use vortex::error::VortexExpect;
-use vortex::error::VortexResult;
-use vortex::error::vortex_err;
-use vortex::file::Footer;
-use vortex_utils::aliases::dash_map::DashMap;
+use ::vortex::array::VortexSessionExecute as _;
+use ::vortex::error::VortexExpect;
+use ::vortex::error::VortexResult;
+use ::vortex::error::vortex_err;
+use scandal::io::IoScheduler;
+use scandal::plan::Plan;
 
+use self::format::BoundTable;
+pub(crate) use self::format::FormatRef;
+pub(crate) use self::format::TABLE_SCAN_FUNCTIONS;
+pub(crate) use self::format::TableFormat;
+use self::format::TableQuery;
+use self::format::file_spec;
 use crate::SESSION;
+use crate::cpp;
 use crate::duckdb::BindResultRef;
 use crate::duckdb::DataChunkRef;
 use crate::duckdb::TableInitInput;
 use crate::exporter::ArrayExporter;
 use crate::exporter::ConversionCache;
 use crate::file_reader::ReaderScan;
-use crate::file_reader::reader_bind;
-use crate::file_reader::reader_open;
+use crate::native_io::DuckDbFileSystem;
+use crate::native_io::DuckDbIo;
 use crate::native_io::Polled;
 use crate::native_io::Waiting;
 use crate::scan_v3::V3TableScan;
 use crate::scan_v3::V3TableWorker;
+use crate::scan_v3::default_io_limits;
 use crate::scan_v3::is_remote_path;
 use crate::table_function::BindState;
 use crate::table_function::GlobalState;
@@ -44,14 +57,14 @@ const ROWS_PER_THREAD: u64 = 122_880;
 /// Maximum conversions a long-lived cross-file worker keeps cached between batches.
 const MAX_CACHED_CONVERSIONS: usize = 256;
 
-/// The bind state of `vortex_table_scan`: shared pushdowns/columns plus the file list.
+/// The bind state of a table scan: shared pushdowns/columns, the file list and the bound format.
 #[derive(Clone)]
 pub(crate) struct TableBindState {
     pub bind: BindState,
     /// The table's files as DuckDB names them, in table order.
     paths: Vec<Arc<str>>,
-    /// Footers discovered by previous or concurrent executions of this bound table.
-    footer_cache: Arc<DashMap<Arc<str>, Footer>>,
+    /// The table's schema and per-file plans, with whatever metadata the format caches.
+    table: Arc<dyn BoundTable>,
 }
 
 impl TableBindState {
@@ -61,26 +74,40 @@ impl TableBindState {
     }
 }
 
-/// Binds a table scan over `paths`, reading only the first file's footer to establish the schema.
+/// Binds a table scan of `format` over `paths`, reading only the first file's metadata, through
+/// the binding query's `FileSystem`.
 pub(crate) fn table_scan_bind(
+    format: FormatRef,
+    client_context: cpp::duckdb_client_context,
     paths: Vec<String>,
+    args: Vec<String>,
     result: &mut BindResultRef,
 ) -> VortexResult<TableBindState> {
     let first_path = paths
         .first()
-        .ok_or_else(|| vortex_err!("vortex_table_scan has no files to scan"))?
-        .clone();
-    let first = reader_open(&first_path)?;
-    let mut bind = reader_bind(&first, result)?;
-    bind.is_remote |= paths.iter().any(|p| is_remote_path(p));
+        .ok_or_else(|| vortex_err!("a table scan needs at least one file"))?;
+    let is_remote = paths.iter().any(|path| is_remote_path(path));
+    // SAFETY: bind reads every byte it needs before returning, while DuckDB holds the context.
+    let reader = unsafe { DuckDbFileSystem::new(client_context) };
+    let io = DuckDbIo::new(
+        Arc::new(IoScheduler::new(default_io_limits(is_remote), None)),
+        Arc::new(reader),
+    );
+    let table = format.bind(first_path, args, &io)?;
+    let bind = BindState::from_dtype(
+        table.dtype().clone(),
+        table.first_file_row_count(),
+        is_remote,
+        result,
+    )?;
     Ok(TableBindState {
         bind,
         paths: paths.into_iter().map(Arc::from).collect(),
-        footer_cache: Arc::new(DashMap::default()),
+        table,
     })
 }
 
-/// The global state of a `vortex_table_scan`: one shared Scan v3 across every file.
+/// The global state of a table scan: one shared Scan v3 across every file.
 pub(crate) struct TableGlobalState {
     global: GlobalState,
     scan: V3TableScan,
@@ -99,8 +126,8 @@ impl TableGlobalState {
     }
 }
 
-/// Initializes one table-wide Scan v3 using DuckDB's `FileSystem` and compiled `VortexQueryPlan`.
-/// Opens no uncached files eagerly.
+/// Initializes one table-wide Scan v3 over a lazy plan per file, on DuckDB's `FileSystem`.
+/// Opens no file eagerly.
 pub(crate) fn table_scan_init_global(
     table: &TableBindState,
     init_input: &TableInitInput,
@@ -111,12 +138,23 @@ pub(crate) fn table_scan_init_global(
         .as_ref()
         .vortex_expect("table scan missing native_io")
         .clone();
-    let query_plan = Arc::clone(
-        global
-            .v3_query_plan
-            .as_ref()
-            .vortex_expect("table scan missing v3_query_plan"),
-    );
+    let query_plan = global
+        .v3_query_plan
+        .as_ref()
+        .vortex_expect("table scan missing v3_query_plan");
+    let query = TableQuery {
+        plan: query_plan,
+        row_range: global.filter.row_range.clone(),
+        selection: &global.filter.row_selection,
+    };
+    let mut registered = Vec::with_capacity(table.paths.len());
+    let mut files: Vec<Arc<Plan>> = Vec::with_capacity(table.paths.len());
+    for path in &table.paths {
+        let object = io.register_object(file_spec(path));
+        files.push(table.table.lazy_file(path, object.id(), &query)?);
+        registered.push(object);
+    }
+
     let rows = table
         .bind
         .first_file_row_count
@@ -129,14 +167,13 @@ pub(crate) fn table_scan_init_global(
         .unwrap_or(usize::MAX)
         .min(global.max_threads)
         .max(1);
+    let blueprint = Arc::clone(query_plan.blueprint());
     let scan = V3TableScan::open(
-        &table.paths,
+        files,
+        registered,
         table.bind.dtype.clone(),
         io,
-        query_plan,
-        global.filter.row_range.clone(),
-        &global.filter.row_selection,
-        &table.footer_cache,
+        blueprint,
         expected_workers,
     );
     Ok(TableGlobalState {
@@ -146,7 +183,7 @@ pub(crate) fn table_scan_init_global(
     })
 }
 
-/// Per-thread state for `vortex_table_scan`: one Scan v3 [`V3TableWorker`] kept across files.
+/// Per-thread state for a table scan: one Scan v3 [`V3TableWorker`] kept across files.
 pub(crate) struct TableLocalState {
     worker: V3TableWorker,
     exporter: Option<ArrayExporter>,

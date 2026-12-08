@@ -102,6 +102,14 @@ typedef struct {
 } duckdb_vx_written_column_statistics;
 
 duckdb_state duckdb_vx_register_table_functions(duckdb_database ffi_db);
+// Registers a table-scan function `name` over files globbed by `extension`, taking a path (or
+// list of paths) and `extra_args` more VARCHAR arguments. `format` is an opaque Rust pointer that
+// must outlive the database; bind hands it back to `duckdb_table_scan_bind`.
+duckdb_state duckdb_vx_register_table_scan(duckdb_database ffi_db,
+                                           const char *name,
+                                           const char *extension,
+                                           const void *format,
+                                           idx_t extra_args);
 duckdb_state duckdb_vx_register_version_function(duckdb_database ffi_db, const char *version);
 
 typedef struct duckdb_vx_agg_input_ *duckdb_vx_agg_input;

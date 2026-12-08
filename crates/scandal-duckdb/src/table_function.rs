@@ -72,6 +72,7 @@ use crate::convert::try_from_table_filter;
 use crate::cpp::DUCKDB_TYPE;
 use crate::duckdb::AggregateExpression;
 use crate::duckdb::AggregatePushdownInputRef;
+use crate::duckdb::BindResultRef;
 use crate::duckdb::DataChunkRef;
 use crate::duckdb::DuckdbStringMapRef;
 use crate::duckdb::ExpressionRef;
@@ -89,6 +90,7 @@ use crate::projection::DuckdbField;
 use crate::projection::Filter;
 use crate::projection::Projection;
 use crate::projection::ProjectionInput;
+use crate::projection::extract_schema_from_dtype;
 use crate::projection::is_optional_table_filter;
 use crate::scan_v3::V3WorkerHandle;
 use crate::scan_v3::default_io_limits;
@@ -156,6 +158,31 @@ impl BindState {
             scan_mode: crate::scan_mode(),
             unnest: None,
         }
+    }
+
+    /// Binds a scan of a table with schema `dtype`, adding its columns to `result`.
+    pub fn from_dtype(
+        dtype: DType,
+        first_file_row_count: u64,
+        is_remote: bool,
+        result: &mut BindResultRef,
+    ) -> VortexResult<Self> {
+        let columns = extract_schema_from_dtype(&dtype)?;
+        for column in &columns {
+            result.add_result_column(&column.name, &column.logical_type);
+        }
+        Ok(Self {
+            dtype,
+            first_file_row_count,
+            filters: vec![],
+            columns,
+            has_non_optional_filter: AtomicBool::new(false),
+            aggregates: vec![],
+            no_footer_caches: false,
+            is_remote,
+            scan_mode: crate::scan_mode(),
+            unnest: None,
+        })
     }
 }
 
