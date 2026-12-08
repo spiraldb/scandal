@@ -1,0 +1,40 @@
+[package]
+name = "scandal-ffi"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+scandal = { workspace = true, features = ["arrow", "probe"] }
+scandal-vortex = { workspace = true }
+scandal-parquet = { workspace = true }
+arrow-array = { workspace = true, features = ["ffi"] }
+arrow-schema = { workspace = true, features = ["ffi"] }
+arrow-select = { workspace = true }
+futures = { workspace = true }
+parquet = { workspace = true }
+parking_lot = { workspace = true }
+rustc-hash = { workspace = true }
+vortex = { workspace = true }
+vortex-array = { workspace = true }
+vortex-arrow = { workspace = true }
+vortex-buffer = { workspace = true }
+vortex-error = { workspace = true }
+vortex-layout = { workspace = true }
+vortex-session = { workspace = true }
+
+[dev-dependencies]
+parquet = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt", "fs"] }
+vortex = { workspace = true }
+vortex-file = { workspace = true }
+vortex-io = { workspace = true }
+vortex-session = { workspace = true }
