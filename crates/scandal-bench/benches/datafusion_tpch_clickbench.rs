@@ -83,6 +83,8 @@ struct CliArgs {
     store_mode: StoreFilter,
     baseline_only: bool,
     vx_only: bool,
+    df_pushdown_filters: bool,
+    parquet_rg_rows: usize,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -104,6 +106,8 @@ impl CliArgs {
         let mut store_mode = StoreFilter::All;
         let mut baseline_only = false;
         let mut vx_only = false;
+        let mut df_pushdown_filters = false;
+        let mut parquet_rg_rows = 122_880usize;
 
         let push_queries = |dst: &mut Option<Vec<String>>, csv: &str| {
             let list = dst.get_or_insert_with(Vec::new);
@@ -160,6 +164,14 @@ impl CliArgs {
                     vx_only = true;
                     i += 1;
                 }
+                "--df-pushdown-filters" if i + 1 < raw.len() => {
+                    df_pushdown_filters = raw[i + 1].parse()?;
+                    i += 2;
+                }
+                "--parquet-rg-rows" if i + 1 < raw.len() => {
+                    parquet_rg_rows = raw[i + 1].parse::<usize>()?.max(1);
+                    i += 2;
+                }
                 _ => {
                     i += 1;
                 }
@@ -177,6 +189,8 @@ impl CliArgs {
             store_mode,
             baseline_only,
             vx_only,
+            df_pushdown_filters,
+            parquet_rg_rows,
         })
     }
 
@@ -1039,7 +1053,13 @@ fn main() -> BenchResult {
         args.sf, args.cb_rows
     );
     let t_gen = Instant::now();
-    let datasets = SqlDatasetGen::ensure_all(&abs_cache_dir, args.sf, args.cb_rows, &vx_session)?;
+    let datasets = SqlDatasetGen::ensure_all_with_rg(
+        &abs_cache_dir,
+        args.sf,
+        args.cb_rows,
+        args.parquet_rg_rows,
+        &vx_session,
+    )?;
     println!(
         "Dataset manifest ready in {:.2}s under {}",
         t_gen.elapsed().as_secs_f64(),
@@ -1196,6 +1216,7 @@ async fn run_suite(
                 abs_cache_dir,
                 vx_session,
                 args.partitions,
+                args.df_pushdown_filters,
             )
             .await?,
         );
@@ -1442,13 +1463,14 @@ async fn build_engine_context(
     abs_cache_dir: &Path,
     vx_session: &VortexSession,
     partitions: usize,
+    df_pushdown_filters: bool,
 ) -> BenchResult<EngineContext> {
     let mut cfg = SessionConfig::new()
         .with_target_partitions(partitions)
         .with_collect_statistics(true);
     cfg.options_mut().execution.parquet.enable_page_index = true;
     cfg.options_mut().execution.parquet.pruning = true;
-    cfg.options_mut().execution.parquet.pushdown_filters = true;
+    cfg.options_mut().execution.parquet.pushdown_filters = df_pushdown_filters;
     cfg.options_mut().execution.parquet.reorder_filters = true;
     cfg.options_mut().execution.parquet.schema_force_view_types = true;
 
