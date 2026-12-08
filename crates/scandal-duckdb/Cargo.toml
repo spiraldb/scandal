@@ -35,3 +35,13 @@ vortex-temporal = { git = "https://github.com/vortex-data/vortex", rev = "f76cab
 
 [dev-dependencies]
 tempfile = "3"
+
+# CI builds: line tables for workspace backtraces, no dependency debuginfo, debug assertions on.
+# Shrinks the target dir several-fold: full-debuginfo builds filled the runners' disks.
+[profile.ci]
+inherits = "dev"
+debug = "line-tables-only"
+incremental = false
+
+[profile.ci.package."*"]
+debug = false

@@ -120,6 +120,16 @@ lto = false
 inherits = "bench"
 debug-assertions = true
 
+# CI builds: line tables for workspace backtraces, no dependency debuginfo, debug assertions on.
+# Shrinks the target dir several-fold: full-debuginfo builds filled the runners' disks.
+[profile.ci]
+inherits = "dev"
+debug = "line-tables-only"
+incremental = false
+
+[profile.ci.package."*"]
+debug = false
+
 [workspace.lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
 
