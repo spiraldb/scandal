@@ -1506,6 +1506,10 @@ pub trait LeafNode: Send + Sync + fmt::Debug + 'static {
     ) -> Option<VortexResult<RowSet>> {
         None
     }
+    /// Optional physical storage identity for KV caching (`None` disables KV cache on this leaf).
+    fn cache_identity(&self) -> Option<crate::cache::PlanCacheIdentity> {
+        None
+    }
 }
 
 pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
@@ -1531,6 +1535,11 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         self.expand(&query.field_masks, io)
+    }
+
+    /// Optional physical storage identity for KV caching (`None` disables KV cache on this lazy node).
+    fn cache_identity(&self) -> Option<crate::cache::PlanCacheIdentity> {
+        None
     }
 }
 
@@ -1679,6 +1688,10 @@ pub trait FieldTable: Send + Sync + fmt::Debug + 'static {
     fn validity(&self) -> VortexResult<Option<Arc<Plan>>> {
         Ok(None)
     }
+    /// Optional physical storage identity for KV caching (`None` disables KV cache on this struct).
+    fn cache_identity(&self) -> Option<crate::cache::PlanCacheIdentity> {
+        None
+    }
 }
 
 pub trait NestedNode: Send + Sync + fmt::Debug + 'static {
@@ -1733,6 +1746,13 @@ pub trait DeleteSource: Send + Sync + fmt::Debug + 'static {
         surviving: &RowSet,
         io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<RowSet>>;
+    /// Optional 32-byte digest identifying this deletion vector / selection for KV cache keys.
+    ///
+    /// Returning `None` (the default) fails closed on `Plan::Deleted::cache_identity()`, preventing
+    /// un-fingerprinted delete masks from ever matching cached results.
+    fn cache_digest(&self) -> Option<[u8; 32]> {
+        None
+    }
 }
 
 /// Options for [`TotalOrderFloatExtremum`] (`f32::total_cmp` / `f64::total_cmp` `MIN` and `MAX`).

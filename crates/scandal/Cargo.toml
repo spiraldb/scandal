@@ -18,6 +18,7 @@ vortex-io = ["dep:vortex-io"]
 arc-swap = { workspace = true }
 arrow-array = { workspace = true, optional = true }
 arrow-schema = { workspace = true, optional = true }
+blake3 = { workspace = true }
 bytes = { workspace = true }
 futures = { workspace = true, features = ["alloc"] }
 hashbrown = { workspace = true }
