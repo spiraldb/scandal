@@ -160,4 +160,84 @@ mod tests {
         assert!(mask.value(0) && mask.value(1));
         Ok(())
     }
+
+    #[test]
+    fn orc_row_index_rejects_nan_bounds_and_sets_non_float_zero_nan_count() -> VortexResult<()> {
+        let zs = OrcRowIndexZoneSource::new(
+            30_000,
+            10_000,
+            vec![
+                ZoneStats {
+                    min: Some(1.0_f64.into()),
+                    max: Some(f64::NAN.into()),
+                    null_count: Some(0),
+                    nan_count: None,
+                    is_exact: true,
+                },
+                ZoneStats {
+                    min: Some(f32::NAN.into()),
+                    max: Some(10.0_f32.into()),
+                    null_count: Some(0),
+                    nan_count: None,
+                    is_exact: true,
+                },
+                ZoneStats {
+                    min: Some(42_i64.into()),
+                    max: Some(42_i64.into()),
+                    null_count: Some(0),
+                    nan_count: None,
+                    is_exact: true,
+                },
+            ],
+        );
+
+        let st0 = zs
+            .stats(0)
+            .ok_or_else(|| vortex_err!("missing zone 0 stats"))?;
+        assert_eq!(st0.min, None);
+        assert_eq!(st0.max, None);
+        assert!(!st0.is_exact);
+
+        let st1 = zs
+            .stats(1)
+            .ok_or_else(|| vortex_err!("missing zone 1 stats"))?;
+        assert_eq!(st1.min, None);
+        assert_eq!(st1.max, None);
+        assert!(!st1.is_exact);
+
+        let st2 = zs
+            .stats(2)
+            .ok_or_else(|| vortex_err!("missing zone 2 stats"))?;
+        assert_eq!(st2.nan_count, Some(0));
+        assert!(st2.is_exact_constant());
+
+        // Ensure a zone with NaN bounds is NEVER falsely pruned by `col < 10.0`.
+        let f64_dt = DType::Primitive(PType::F64, Nullability::Nullable);
+        let pred = bound::compare_with_mode(
+            CompareOperator::Lt,
+            ScalarCompareMode::new(FloatOrder::Ieee754),
+            bound::root(f64_dt),
+            bound::lit(0.5_f64),
+        );
+        let falsify = EvidenceEvaluator::compile_falsify(&pred)
+            .ok_or_else(|| vortex_err!("missing falsify proof"))?;
+        let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
+        let scope = sched.scope();
+        let mut io_sess = sched.session(&scope);
+        let mut io_cx = IoCx::new(&sched, &mut io_sess, Some(&scope));
+        let mut exec_ctx = EvidenceEvaluator::pruning_execution_ctx();
+        let mask = EvidenceEvaluator::eval_proof_now(
+            &falsify,
+            &zs,
+            &zs.zone_bounds(),
+            &mut io_cx,
+            &mut exec_ctx,
+        )
+        .ok_or_else(|| vortex_err!("expected ready proof"))??;
+        assert!(
+            !mask.value(0),
+            "zone with suppressed NaN bound must not be falsely pruned"
+        );
+        Ok(())
+    }
 }

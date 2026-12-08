@@ -385,7 +385,8 @@ impl CustomTenantStructLowerer {
         };
         let Some(zl) = key_layout
             .as_opt::<Zoned>()
-            .map(|z| u64::try_from(z.zone_len()).unwrap_or(0))
+            .and_then(|z| z.zone_maps().first())
+            .and_then(|zm| u64::try_from(zm.zone_len()).ok())
             .filter(|&zl| zl > 0)
         else {
             return Ok(None);

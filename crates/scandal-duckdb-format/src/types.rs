@@ -485,11 +485,12 @@ impl DuckDbStats {
         };
 
         if !any_valid {
+            // An all-null RowGroup contains 0 NaNs even on float columns!
             return Some(ZoneStats {
                 min: None,
                 max: None,
                 null_count,
-                nan_count: (!vortex_dtype.is_float()).then_some(0),
+                nan_count: Some(0),
                 is_exact: !has_deletes,
             });
         }
@@ -512,7 +513,7 @@ impl DuckDbStats {
                     min: None,
                     max: None,
                     null_count,
-                    nan_count: None,
+                    nan_count: (!vortex_dtype.is_float()).then_some(0),
                     is_exact: false,
                 });
             };
@@ -521,11 +522,15 @@ impl DuckDbStats {
                     min: None,
                     max: None,
                     null_count,
-                    nan_count: None,
+                    nan_count: (!vortex_dtype.is_float()).then_some(0),
                     is_exact: false,
                 });
             };
 
+            // In DuckDB `NumericStats`, `NaN` orders above `+Inf`, so any segment containing at
+            // least one `NaN` has `NaN` in `max_val` (or `min_val` if all-NaN), which
+            // `to_vortex_scalar` rejects by returning `None`. Suppressing `min`/`max` and leaving
+            // `nan_count = None` keeps `FloatOrder::Ieee754` and `FloatOrder::Canonical` pruning sound!
             let seg_lo_opt = if !seg.min_is_exact
                 && let DuckDbStatValue::Bytes(prefix) = lo_raw
             {
@@ -538,7 +543,7 @@ impl DuckDbStats {
                     min: None,
                     max: None,
                     null_count,
-                    nan_count: None,
+                    nan_count: (!vortex_dtype.is_float()).then_some(0),
                     is_exact: false,
                 });
             };
@@ -577,6 +582,16 @@ impl DuckDbStats {
                             }
                         });
                     }
+                    None if vortex_dtype.is_float() => {
+                        // `hi_raw` was `NaN`: suppress both `min` and `max` and leave `nan_count: None`.
+                        return Some(ZoneStats {
+                            min: None,
+                            max: None,
+                            null_count,
+                            nan_count: None,
+                            is_exact: false,
+                        });
+                    }
                     None => {
                         max_unbounded = true;
                         max_sc = None;
@@ -586,16 +601,23 @@ impl DuckDbStats {
             }
         }
 
-        // DuckDB `NumericStats` tracks `NaN` in `max` or omits `nan_count`; keep `nan_count: None`
-        // for floats so Scandal uses its sound `Ieee754FloatFalsifyRule` (`R6`) without false `satisfy`!
-        let nan_count = (!vortex_dtype.is_float()).then_some(0);
+        // Every valid segment had present, non-`NaN` `min_val` and `max_val`. Because DuckDB orders
+        // `NaN > +Inf` in `NumericStats`, zero valid segments contained `NaN` -> `nan_count = Some(0)`!
+        let nan_count = Some(0);
+        let widened_min = min_sc.as_ref().map(ZoneStats::widen_min_zero);
+        let widened_max = (!max_unbounded)
+            .then_some(max_sc.as_ref())
+            .flatten()
+            .map(ZoneStats::widen_max_zero);
+        if vortex_dtype.is_float()
+            && (widened_min != min_sc || (!max_unbounded && widened_max != max_sc))
+        {
+            exact = false;
+        }
 
         Some(ZoneStats {
-            min: min_sc.map(|s| ZoneStats::widen_min_zero(&s)),
-            max: (!max_unbounded)
-                .then_some(max_sc)
-                .flatten()
-                .map(|s| ZoneStats::widen_max_zero(&s)),
+            min: widened_min,
+            max: widened_max,
             null_count,
             nan_count,
             is_exact: exact,

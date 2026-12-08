@@ -1,5 +1,8 @@
 //! Direct Vortex `DType`-typed parser and binder for `filter := '...'` table function predicates.
 
+use std::fmt::Display;
+use std::str::FromStr;
+
 use scandal::plan::{
     BoundExpression, CompareOperator, FloatOrder, ScalarCompareMode, bound,
 };
@@ -162,20 +165,20 @@ fn parse_primitive_literal(val_str: &str, ptype: PType) -> VortexResult<(Scalar,
         ),
         PType::F32 => (
             Scalar::from(parse_num::<f32>(val_str, "f32")?),
-            FloatOrder::Ieee754,
+            FloatOrder::Canonical,
         ),
         PType::F64 => (
             Scalar::from(parse_num::<f64>(val_str, "f64")?),
-            FloatOrder::Ieee754,
+            FloatOrder::Canonical,
         ),
         other => vortex_bail!("unsupported primitive filter type {other:?}"),
     };
     Ok(pair)
 }
 
-fn parse_num<T: std::str::FromStr>(s: &str, label: &str) -> VortexResult<T>
+fn parse_num<T: FromStr>(s: &str, label: &str) -> VortexResult<T>
 where
-    T::Err: std::fmt::Display,
+    T::Err: Display,
 {
     s.parse::<T>()
         .map_err(|e| vortex_err!("invalid {label} filter literal '{s}': {e}"))

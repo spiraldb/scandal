@@ -4,7 +4,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use crate::kernel::{KeyRun, NullsOrder, ProbeKey, SortOrder, ZoneGallop, ZoneKeySpan};
-use crate::plan::Plan;
+use crate::plan::{DeleteSource, Plan, PreloadedDeletes, RowSet};
 
 /// Persistent cursor tracking the current zone index and global `seek_hint` across `SortedProbe` steps.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -24,12 +24,14 @@ impl FileCursor {
     }
 }
 
-/// One addressable sorted chunk/zone within a `Plan`, paired with optional `[min..=max]` bounds.
+/// One addressable sorted chunk/zone within a `Plan`, paired with optional `[min..=max]` bounds
+/// and any preloaded `Plan::Deleted` mask restricted to local `0..(row_range.end - row_range.start)`.
 #[derive(Clone, Debug)]
 pub struct SortedChunkPlan<K> {
     pub row_range: Range<u64>,
     pub plan: Arc<Plan>,
     pub span: Option<ZoneKeySpan<K>>,
+    pub preloaded_deleted: RowSet,
 }
 
 /// Persistent per-run state combining `ZoneGallop`, `FileCursor`, and chunk plans (`R9`).
@@ -53,7 +55,8 @@ impl<K: ProbeKey> SortedFileState<K> {
     ) -> Self {
         let mut chunks = Vec::new();
         let mut offset = 0u64;
-        flatten_sorted_chunks(plan, &mut offset, &mut chunks);
+        let mut inherited_deletes = Vec::new();
+        flatten_sorted_chunks(plan, &mut offset, &mut inherited_deletes, &mut chunks);
         let total_rows = offset;
 
         if let Some(spans) = zone_spans {
@@ -187,21 +190,32 @@ impl<K: ProbeKey> SortedFileState<K> {
     }
 }
 
-fn flatten_sorted_chunks<K>(plan: &Arc<Plan>, offset: &mut u64, out: &mut Vec<SortedChunkPlan<K>>) {
+fn flatten_sorted_chunks<K>(
+    plan: &Arc<Plan>,
+    offset: &mut u64,
+    inherited_deletes: &mut Vec<(Arc<dyn DeleteSource>, u64)>,
+    out: &mut Vec<SortedChunkPlan<K>>,
+) {
     match plan.as_ref() {
-        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
-            flatten_sorted_chunks(data, offset, out);
+        Plan::Indexed { data, .. } => {
+            flatten_sorted_chunks(data, offset, inherited_deletes, out);
+        }
+        Plan::Deleted { data, deletes } => {
+            let src_base = *offset;
+            inherited_deletes.push((Arc::clone(deletes), src_base));
+            flatten_sorted_chunks(data, offset, inherited_deletes, out);
+            inherited_deletes.pop();
         }
         Plan::Sequence(seq) => {
             for i in 0..seq.len() {
                 if let Ok(child) = seq.materialize(i, None) {
-                    flatten_sorted_chunks(&child, offset, out);
+                    flatten_sorted_chunks(&child, offset, inherited_deletes, out);
                 }
             }
         }
         Plan::Concat { children, .. } => {
             for child in children {
-                flatten_sorted_chunks(child, offset, out);
+                flatten_sorted_chunks(child, offset, inherited_deletes, out);
             }
         }
         _ => {
@@ -210,14 +224,61 @@ fn flatten_sorted_chunks<K>(plan: &Arc<Plan>, offset: &mut u64, out: &mut Vec<So
                 let start = *offset;
                 let end = start.saturating_add(rows);
                 *offset = end;
+                let preloaded_deleted = compute_chunk_preloaded_deletes(start, rows, inherited_deletes);
                 out.push(SortedChunkPlan {
                     row_range: start..end,
                     plan: Arc::clone(plan),
                     span: None,
+                    preloaded_deleted,
                 });
             }
         }
     }
+}
+
+fn compute_chunk_preloaded_deletes(
+    chunk_start: u64,
+    chunk_rows: u64,
+    inherited_deletes: &[(Arc<dyn DeleteSource>, u64)],
+) -> RowSet {
+    if inherited_deletes.is_empty() || chunk_rows == 0 {
+        return RowSet::empty();
+    }
+    let full_local = RowSet::from_range(0..chunk_rows);
+    let mut surviving = full_local.clone();
+    for (del_src, src_base) in inherited_deletes {
+        let delta = chunk_start.saturating_sub(*src_base);
+        let win = RowSet::from_range(delta..delta.saturating_add(chunk_rows));
+        match del_src.preloaded() {
+            PreloadedDeletes::Excluded(mask) => {
+                let clipped = mask.intersect(&win);
+                let local_del = shift_left(&clipped, delta);
+                surviving = surviving.difference(&local_del);
+            }
+            PreloadedDeletes::Included(keep) => {
+                let clipped = keep.intersect(&win);
+                let local_keep = shift_left(&clipped, delta);
+                surviving = surviving.intersect(&local_keep);
+            }
+            PreloadedDeletes::Lazy => {}
+        }
+        if surviving.is_empty() {
+            break;
+        }
+    }
+    full_local.difference(&surviving)
+}
+
+fn shift_left(rows: &RowSet, delta: u64) -> RowSet {
+    if delta == 0 || rows.is_empty() {
+        return rows.clone();
+    }
+    let runs: Vec<Range<u64>> = rows
+        .to_runs_vec()
+        .into_iter()
+        .map(|r| (r.start - delta)..(r.end - delta))
+        .collect();
+    RowSet::from_sorted_disjoint_runs(runs)
 }
 
 fn attach_spans_to_chunks<K: ProbeKey>(

@@ -438,14 +438,15 @@ impl CastLeaf {
                 values,
                 all_values_referenced,
                 share_id,
+                ..
             } => {
                 let cast_values = Self::wrap_plan(values, target_dtype)?;
-                Ok(Arc::new(Plan::Dict {
-                    codes: Arc::clone(codes),
-                    values: cast_values,
-                    all_values_referenced: *all_values_referenced,
-                    share_id: *share_id,
-                }))
+                Ok(Arc::new(Plan::dict(
+                    Arc::clone(codes),
+                    cast_values,
+                    *all_values_referenced,
+                    *share_id,
+                )))
             }
             Plan::Indexed { data, evidence } => Ok(Arc::new(Plan::Indexed {
                 data: Self::wrap_plan(data, target_dtype)?,

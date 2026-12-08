@@ -9,15 +9,11 @@ impl Worker {
         values_plan: &Arc<Plan>,
         c_idx: usize,
     ) -> Option<CachedDictFilter> {
-        let (values_ptr, owner) = DictValuesOwner::from_values_plan(values_plan);
+        let values_key = DictValuesKey::from_values_plan(values_plan);
         let cur_gen = self.conjunct_dyn_gen(c_idx);
         let guard = self.dict_filter_cache.read();
-        let entry = guard.get(&(share_id, values_ptr, c_idx))?;
-        if entry.dyn_gen == cur_gen && entry.owner.is_alive() && entry.owner.ptr_eq(&owner) {
-            Some(entry.cached.clone())
-        } else {
-            None
-        }
+        let entry = guard.get(&(share_id, values_key, c_idx))?;
+        (entry.dyn_gen == cur_gen).then(|| entry.cached.clone())
     }
 
     pub(super) fn insert_dict_filter_cache(
@@ -28,25 +24,16 @@ impl Worker {
         dyn_gen: u64,
         cached: CachedDictFilter,
     ) {
-        let (values_ptr, owner) = DictValuesOwner::from_values_plan(values_plan);
-        let key = (share_id, values_ptr, c_idx);
+        let values_key = DictValuesKey::from_values_plan(values_plan);
+        let key = (share_id, values_key, c_idx);
         let mut guard = self.dict_filter_cache.write();
-        if !guard.contains_key(&key) {
-            guard.retain(|_, v| v.owner.is_alive());
-            if guard.len() >= MAX_DICT_FILTER_CACHE_ENTRIES
-                && let Some(&evict_key) = guard.keys().next()
-            {
-                guard.remove(&evict_key);
-            }
+        if !guard.contains_key(&key)
+            && guard.len() >= MAX_DICT_FILTER_CACHE_ENTRIES
+            && let Some(evict_key) = guard.keys().next().cloned()
+        {
+            guard.remove(&evict_key);
         }
-        guard.insert(
-            key,
-            CachedDictFilterEntry {
-                owner,
-                dyn_gen,
-                cached,
-            },
-        );
+        guard.insert(key, CachedDictFilterEntry { dyn_gen, cached });
     }
 
     #[inline]
@@ -102,8 +89,14 @@ impl Worker {
             );
         };
         let bp = Arc::clone(&self.blueprint);
-        let mut io_candidates: Vec<(usize, bool, Arc<dyn EvidenceSource>, Arc<Plan>, ZoneBounds)> =
-            Vec::new();
+        let mut io_candidates: Vec<(
+            usize,
+            bool,
+            BoundExpression,
+            Arc<dyn EvidenceSource>,
+            Arc<Plan>,
+            ZoneBounds,
+        )> = Vec::new();
 
         // Pass 1: evaluate all in-memory zone maps synchronously (0 I/O, 0 task allocs).
         for &c_idx in &order {
@@ -133,7 +126,7 @@ impl Worker {
                     return Ok(());
                 }
             }
-            let Some((target_path, _)) = &conjunct.single_path_expr else {
+            let Some((target_path, path_expr)) = &conjunct.single_path_expr else {
                 continue;
             };
             let Some(resolved_path) = resolve_path_in_plan(&plan, target_path)? else {
@@ -150,12 +143,16 @@ impl Worker {
                 continue;
             }
             let bounds = col_ev.zone_bounds();
-            let ev_ptr = Arc::as_ptr(col_ev) as *const () as usize;
-            if bounds.is_empty() || !state.evaluated_col_evidence.insert((c_idx, ev_ptr)) {
+            let cur_gen = self.conjunct_dyn_gen(c_idx);
+            if bounds.is_empty()
+                || !state
+                    .evaluated_col_evidence
+                    .insert((c_idx, target_path.clone(), cur_gen))
+            {
                 continue;
             }
             let col_span = 0..col_data.row_count();
-            if col_ev.evidence_cost() == EvidenceCost::InMemory
+            if col_ev.zone_stat_cost() == EvidenceCost::InMemory
                 && let Some(sync_res) = self.try_eval_evidence_sync(
                     col_ev.as_ref(),
                     col_data,
@@ -178,9 +175,10 @@ impl Worker {
                 }
                 continue;
             }
-            if col_ev.evidence_cost() == EvidenceCost::InMemory
+            if col_ev.zone_stat_cost() == EvidenceCost::InMemory
                 || self.passes_eval_index_roi_gate_with_fallback(
                     col_ev.as_ref(),
+                    path_expr,
                     col_data,
                     Some(&plan),
                     &active_rows,
@@ -190,6 +188,7 @@ impl Worker {
                 io_candidates.push((
                     c_idx,
                     resolved_path.any_ancestor_nullable,
+                    path_expr.clone(),
                     Arc::clone(col_ev),
                     Arc::clone(col_data),
                     bounds,
@@ -201,8 +200,13 @@ impl Worker {
         if !io_candidates.is_empty() {
             let mut est_bytes = 0usize;
             let mut tasks = Vec::with_capacity(io_candidates.len());
-            for (c_idx, any_ancestor_nullable, col_ev, col_data, bounds) in io_candidates {
-                if let EvidenceCost::IoIndex { estimated_bytes } = col_ev.evidence_cost() {
+            for (c_idx, any_ancestor_nullable, path_expr, col_ev, col_data, bounds) in io_candidates
+            {
+                if let EvidenceCost::IoIndex { estimated_bytes } = col_ev.zone_stat_cost() {
+                    est_bytes = est_bytes.saturating_add(estimated_bytes);
+                } else if let Some(EvidenceCost::IoIndex { estimated_bytes }) =
+                    col_ev.index_cost(&path_expr)
+                {
                     est_bytes = est_bytes.saturating_add(estimated_bytes);
                 }
                 let col_span = 0..col_data.row_count();
@@ -287,62 +291,72 @@ impl Worker {
             }
 
             let is_struct_root = matches!(state.lease.plan.as_ref(), Plan::Struct { .. });
-            let filter_fields_opt: Option<Vec<(FieldId, Arc<Plan>, Vec<FieldMask>)>> =
-                match state.lease.plan.as_ref() {
-                    Plan::Struct { fields, .. } => {
-                        let f_masks = conjunct.filter_cols.to_field_masks(fields.dtype());
-                        let sf_opt = fields.dtype().as_struct_fields_opt();
-                        let resolved: Vec<(FieldId, Arc<Plan>, Vec<FieldMask>)> = fields
-                            .fields(&f_masks)?
-                            .into_iter()
-                            .map(|(idx, p)| {
-                                let child_masks = match sf_opt.and_then(|sf| sf.field_name(idx)) {
-                                    Some(name) => {
-                                        FieldMaskOps::step(&f_masks, &Field::Name(name.clone()))
-                                    }
-                                    None => vec![FieldMask::All],
-                                };
-                                (FieldId(idx), p, child_masks)
-                            })
-                            .collect();
-                        if resolved
+            let (filter_fields_opt, root_validity_plan): (
+                Option<Vec<(FieldId, Arc<Plan>, Vec<FieldMask>)>>,
+                Option<Arc<Plan>>,
+            ) = match state.lease.plan.as_ref() {
+                Plan::Struct { fields, .. } => {
+                    let val_plan = fields.validity()?;
+                    let f_masks = conjunct.filter_cols.to_field_masks(fields.dtype());
+                    let sf_opt = fields.dtype().as_struct_fields_opt();
+                    let resolved: Vec<(FieldId, Arc<Plan>, Vec<FieldMask>)> = fields
+                        .fields(&f_masks)?
+                        .into_iter()
+                        .map(|(idx, p)| {
+                            let child_masks = match sf_opt.and_then(|sf| sf.field_name(idx)) {
+                                Some(name) => {
+                                    FieldMaskOps::step(&f_masks, &Field::Name(name.clone()))
+                                }
+                                None => vec![FieldMask::All],
+                            };
+                            (FieldId(idx), p, child_masks)
+                        })
+                        .collect();
+                    let val_has_nested = val_plan
+                        .as_deref()
+                        .is_some_and(|vp| Self::contains_nested_plan_masked(vp, &[FieldMask::All]));
+                    if val_has_nested
+                        || resolved
                             .iter()
                             .any(|(_, p, m)| Self::contains_nested_plan_masked(p, m))
-                        {
-                            None
-                        } else {
-                            Some(resolved)
-                        }
+                    {
+                        (None, None)
+                    } else {
+                        (Some(resolved), val_plan)
                     }
-                    Plan::Leaf(_) => {
-                        if conjunct.filter_cols.is_empty() {
-                            Some(Vec::new())
-                        } else {
-                            Some(vec![(
-                                FieldId(0),
-                                Arc::clone(&state.lease.plan),
-                                vec![FieldMask::All],
-                            )])
-                        }
-                    }
-                    _ if peel_dict_plan(&state.lease.plan).is_some() => {
-                        if conjunct.filter_cols.is_empty() {
-                            Some(Vec::new())
-                        } else {
-                            Some(vec![(
-                                FieldId(0),
-                                Arc::clone(&state.lease.plan),
-                                vec![FieldMask::All],
-                            )])
-                        }
-                    }
-                    _ => None,
-                };
+                }
+                Plan::Leaf(_) => {
+                    let cols = if conjunct.filter_cols.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![(
+                            FieldId(0),
+                            Arc::clone(&state.lease.plan),
+                            vec![FieldMask::All],
+                        )]
+                    };
+                    (Some(cols), None)
+                }
+                _ if peel_dict_plan(&state.lease.plan).is_some() => {
+                    let cols = if conjunct.filter_cols.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![(
+                            FieldId(0),
+                            Arc::clone(&state.lease.plan),
+                            vec![FieldMask::All],
+                        )]
+                    };
+                    (Some(cols), None)
+                }
+                _ => (None, None),
+            };
 
             if let Some(filter_fields) = filter_fields_opt {
                 // 1. Per-column / nested-path `Plan::Indexed` inspection.
+                let cur_gen = self.conjunct_dyn_gen(c_idx);
                 if filter_fields.len() == 1
-                    && let Some((target_path, _)) = &conjunct.single_path_expr
+                    && let Some((target_path, path_expr)) = &conjunct.single_path_expr
                     && let Some(resolved_path) =
                         resolve_path_in_plan(&state.lease.plan, target_path)?
                     && let Plan::Indexed {
@@ -350,14 +364,16 @@ impl Worker {
                         evidence: col_ev,
                     } = resolved_path.leaf_plan.as_ref()
                     && self.can_use_path_evidence(c_idx, resolved_path.any_ancestor_nullable)
-                    && state
-                        .evaluated_col_evidence
-                        .insert((c_idx, Arc::as_ptr(col_ev) as *const () as usize))
+                    && state.evaluated_col_evidence.insert((
+                        c_idx,
+                        target_path.clone(),
+                        cur_gen,
+                    ))
                 {
                     let bounds = col_ev.zone_bounds();
                     if !bounds.is_empty() {
                         let col_span = 0..col_data.row_count();
-                        if col_ev.evidence_cost() == EvidenceCost::InMemory
+                        if col_ev.zone_stat_cost() == EvidenceCost::InMemory
                             && let Some(sync_res) = self.try_eval_evidence_sync(
                                 col_ev.as_ref(),
                                 col_data,
@@ -386,17 +402,23 @@ impl Worker {
                                 step += 1;
                                 continue;
                             }
-                        } else if col_ev.evidence_cost() == EvidenceCost::InMemory
+                        } else if col_ev.zone_stat_cost() == EvidenceCost::InMemory
                             || self.passes_eval_index_roi_gate_with_fallback(
                                 col_ev.as_ref(),
+                                path_expr,
                                 col_data,
                                 Some(&state.lease.plan),
                                 &active_rows,
                                 &ColMask::all(),
                             )
                         {
-                            let est_bytes = match col_ev.evidence_cost() {
-                                EvidenceCost::InMemory => 0,
+                            let est_bytes = match col_ev.zone_stat_cost() {
+                                EvidenceCost::InMemory => match col_ev.index_cost(path_expr) {
+                                    Some(EvidenceCost::IoIndex { estimated_bytes }) => {
+                                        estimated_bytes
+                                    }
+                                    _ => 0,
+                                },
                                 EvidenceCost::IoIndex { estimated_bytes } => estimated_bytes,
                             };
                             let task = self.spawn_evidence_task(
@@ -587,15 +609,29 @@ impl Worker {
                     if state.col_cache.get(slot, target_rows).is_none()
                         && (!is_partial || state.col_cache.get(slot, &active_rows).is_none())
                     {
-                        state.collect_reads_with_masks(
+                        let field_plan_path = PlanPath::root_field(id.0);
+                        state.collect_reads_at_plan_path(
                             &self.blueprint,
                             child,
                             target_rows,
                             child_masks,
-                            false,
+                            &field_plan_path,
+                            None,
                             &mut reqs,
                         )?;
                     }
+                }
+                if let Some(vp) = &root_validity_plan {
+                    let val_plan_path = PlanPath::root_validity();
+                    state.collect_reads_at_plan_path(
+                        &self.blueprint,
+                        vp,
+                        &eval_rows,
+                        &[FieldMask::All],
+                        &val_plan_path,
+                        None,
+                        &mut reqs,
+                    )?;
                 }
 
                 let missing: Vec<_> = reqs
@@ -625,11 +661,12 @@ impl Worker {
                     let slot = bp.slot_for_field_id(*id);
                     if state.col_cache.get(slot, target_rows).is_none()
                         && (!is_partial || state.col_cache.get(slot, &active_rows).is_none())
-                        && state.has_ready_unresolved_lists(
+                        && state.has_ready_unresolved_lists_at_plan_path(
                             &self.blueprint,
                             child,
                             target_rows,
                             child_masks,
+                            &PlanPath::root_field(id.0),
                             false,
                             bufs,
                         )?
@@ -637,6 +674,20 @@ impl Worker {
                         has_ready_list = true;
                         break;
                     }
+                }
+                if !has_ready_list
+                    && let Some(vp) = &root_validity_plan
+                    && state.has_ready_unresolved_lists_at_plan_path(
+                        &self.blueprint,
+                        vp,
+                        &eval_rows,
+                        &[FieldMask::All],
+                        &PlanPath::root_validity(),
+                        false,
+                        bufs,
+                    )?
+                {
+                    has_ready_list = true;
                 }
                 if has_ready_list {
                     let est_bytes = bufs.total_bytes();
@@ -651,6 +702,7 @@ impl Worker {
                             active_rows,
                             eval_rows,
                             is_partial,
+                            root_validity_plan,
                             filter_fields,
                             col_needs_full,
                         },
@@ -674,6 +726,7 @@ impl Worker {
                         is_partial,
                         is_struct_root,
                         root_dtype,
+                        root_validity_plan,
                         filter_fields,
                         col_needs_full,
                     },
@@ -880,7 +933,7 @@ impl Worker {
                 validity,
                 ..
             } => {
-                let elem_masks = crate::scan::compute::step_list_element_masks(masks);
+                let elem_masks = step_list_element_masks(masks);
                 Self::contains_nested_plan_masked(offsets, &[FieldMask::All])
                     || Self::contains_nested_plan_masked(elements, &elem_masks)
                     || validity

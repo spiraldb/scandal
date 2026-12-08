@@ -31,7 +31,7 @@ use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ArrayView, ExecutionCtx, IntoArray, match_each_integer_ptype};
-use vortex_error::{VortexResult, vortex_bail};
+use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_mask::Mask;
 
 use crate::compile::apply_bound_rebound;
@@ -164,7 +164,7 @@ pub fn build_zone_folded_group_batch(
     }
 
     let mut cols = Vec::with_capacity(1 + aggs.len());
-    let key_chunks: Vec<ArrayRef> = rows
+    let mut key_chunks: Vec<ArrayRef> = rows
         .iter()
         .map(|(k, _)| {
             let sc = if k.dtype() == key_dtype {
@@ -176,7 +176,9 @@ pub fn build_zone_folded_group_batch(
         })
         .collect::<VortexResult<_>>()?;
     let key_col = if key_chunks.len() == 1 {
-        key_chunks.into_iter().next().unwrap()
+        key_chunks
+            .pop()
+            .ok_or_else(|| vortex_err!("expected single key chunk"))?
     } else {
         ChunkedArray::try_new(key_chunks, key_dtype.clone())?.into_array()
     };
@@ -186,7 +188,7 @@ pub fn build_zone_folded_group_batch(
         let dt = req
             .return_dtype()
             .unwrap_or_else(|| DType::Primitive(PType::U64, Nullability::NonNullable));
-        let chunks: Vec<ArrayRef> = rows
+        let mut chunks: Vec<ArrayRef> = rows
             .iter()
             .map(|(_, a_vals)| {
                 let sc = &a_vals[a_idx];
@@ -199,7 +201,9 @@ pub fn build_zone_folded_group_batch(
             })
             .collect::<VortexResult<_>>()?;
         let col = if chunks.len() == 1 {
-            chunks.into_iter().next().unwrap()
+            chunks
+                .pop()
+                .ok_or_else(|| vortex_err!("expected single aggregate chunk"))?
         } else {
             ChunkedArray::try_new(chunks, dt)?.into_array()
         };
@@ -646,7 +650,7 @@ fn accumulate_slots(
             Ok(PrimitiveArray::from_iter(vals).into_array())
         }
         FastAggKind::CountExpr => {
-            let arr = input_arr.expect("CountExpr requires input_arr");
+            let arr = input_arr.ok_or_else(|| vortex_error::vortex_err!("CountExpr requires input_arr"))?;
             let vmask = array_validity_mask(arr.validity()?, arr.len(), ctx)?;
             if vmask.all_true() {
                 let vals: Vec<u64> = active_slots.iter().map(|&s| group_counts[s]).collect();
@@ -662,7 +666,9 @@ fn accumulate_slots(
             Ok(PrimitiveArray::from_iter(vals).into_array())
         }
         FastAggKind::SumI64 => {
-            let prim = input_arr.unwrap().execute::<PrimitiveArray>(ctx)?;
+            let prim = input_arr
+                .ok_or_else(|| vortex_error::vortex_err!("SumI64 requires input_arr"))?
+                .execute::<PrimitiveArray>(ctx)?;
             let vmask = array_validity_mask(prim.validity()?, prim.len(), ctx)?;
             let all_valid = vmask.all_true();
             let mut sums = vec![0i64; num_slots];
@@ -707,7 +713,9 @@ fn accumulate_slots(
             Ok(PrimitiveArray::from_option_iter(vals).into_array())
         }
         FastAggKind::SumU64 => {
-            let prim = input_arr.unwrap().execute::<PrimitiveArray>(ctx)?;
+            let prim = input_arr
+                .ok_or_else(|| vortex_error::vortex_err!("SumU64 requires input_arr"))?
+                .execute::<PrimitiveArray>(ctx)?;
             let vmask = array_validity_mask(prim.validity()?, prim.len(), ctx)?;
             let all_valid = vmask.all_true();
             let mut sums = vec![0u64; num_slots];
@@ -753,7 +761,9 @@ fn accumulate_slots(
         }
         FastAggKind::SumF64 { skip_nans } => {
             let skip_nans = *skip_nans;
-            let prim = input_arr.unwrap().execute::<PrimitiveArray>(ctx)?;
+            let prim = input_arr
+                .ok_or_else(|| vortex_error::vortex_err!("SumF64 requires input_arr"))?
+                .execute::<PrimitiveArray>(ctx)?;
             let vmask = array_validity_mask(prim.validity()?, prim.len(), ctx)?;
             let all_valid = vmask.all_true();
             let mut sums = vec![0.0f64; num_slots];
@@ -787,7 +797,9 @@ fn accumulate_slots(
         }
         FastAggKind::MinI64 | FastAggKind::MaxI64 => {
             let is_min = matches!(kind, FastAggKind::MinI64);
-            let prim = input_arr.unwrap().execute::<PrimitiveArray>(ctx)?;
+            let prim = input_arr
+                .ok_or_else(|| vortex_error::vortex_err!("MinMaxI64 requires input_arr"))?
+                .execute::<PrimitiveArray>(ctx)?;
             let vmask = array_validity_mask(prim.validity()?, prim.len(), ctx)?;
             let all_valid = vmask.all_true();
             let init = if is_min { i64::MAX } else { i64::MIN };
@@ -828,7 +840,9 @@ fn accumulate_slots(
         }
         FastAggKind::MinU64 | FastAggKind::MaxU64 => {
             let is_min = matches!(kind, FastAggKind::MinU64);
-            let prim = input_arr.unwrap().execute::<PrimitiveArray>(ctx)?;
+            let prim = input_arr
+                .ok_or_else(|| vortex_error::vortex_err!("MinMaxU64 requires input_arr"))?
+                .execute::<PrimitiveArray>(ctx)?;
             let vmask = array_validity_mask(prim.validity()?, prim.len(), ctx)?;
             let all_valid = vmask.all_true();
             let init = if is_min { u64::MAX } else { u64::MIN };
@@ -870,7 +884,9 @@ fn accumulate_slots(
         FastAggKind::MinF64 { skip_nans } | FastAggKind::MaxF64 { skip_nans } => {
             let is_min = matches!(kind, FastAggKind::MinF64 { .. });
             let skip_nans = *skip_nans;
-            let prim = input_arr.unwrap().execute::<PrimitiveArray>(ctx)?;
+            let prim = input_arr
+                .ok_or_else(|| vortex_error::vortex_err!("MinMaxF64 requires input_arr"))?
+                .execute::<PrimitiveArray>(ctx)?;
             let vmask = array_validity_mask(prim.validity()?, prim.len(), ctx)?;
             let all_valid = vmask.all_true();
             let init = if is_min { f64::INFINITY } else { f64::NEG_INFINITY };
@@ -1348,15 +1364,15 @@ mod tests {
         let vals_dt = vals_arr.dtype().clone();
         let struct_dt = DType::struct_([("region", vals_dt)], Nullability::NonNullable);
 
-        let dict_plan = Arc::new(Plan::Dict {
-            codes: Arc::new(Plan::Leaf(Arc::new(PanicLeaf {
+        let dict_plan = Arc::new(Plan::dict(
+            Arc::new(Plan::Leaf(Arc::new(PanicLeaf {
                 rows: 1_000,
                 dtype: codes_dt,
             }))),
-            values: Arc::new(Plan::Leaf(Arc::new(InMemLeaf { arr: vals_arr }))),
-            share_id: ShareId(1),
-            all_values_referenced: true,
-        });
+            Arc::new(Plan::Leaf(Arc::new(InMemLeaf { arr: vals_arr }))),
+            true,
+            ShareId(1),
+        ));
         let dummy_v = Arc::new(Plan::Leaf(Arc::new(PanicLeaf {
             rows: 1_000,
             dtype: DType::Primitive(PType::I32, Nullability::NonNullable),

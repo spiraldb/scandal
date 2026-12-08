@@ -6,7 +6,6 @@
 //! 4. `scandal-pq`: DuckDB + Scandal `scandal_parquet('http://.../lineitem.parquet', ...)`
 //! 5. `scandal-vx`: DuckDB + Scandal `scandal_vortex('http://.../lineitem.vortex', ...)`
 
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -14,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use parking_lot::Mutex;
+use rustc_hash::FxHashMap;
 use scandal_duckdb::{ConnectionRef, Database, ExtractedValue, register_scandal_functions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -60,7 +60,7 @@ impl TokenBucket {
 }
 
 struct ServerState {
-    files: HashMap<String, Bytes>,
+    files: FxHashMap<String, Bytes>,
     throttled: AtomicBool,
     gets: AtomicU64,
     bytes: AtomicU64,
@@ -285,7 +285,7 @@ fn main() -> VortexResult<()> {
     let vx_part = root.join("target/bench-data/tpch_sf1/vortex/part.vortex");
     let duckdb_file = root.join("target/bench-data/tpch_sf1/tpch_sf1.duckdb");
 
-    let mut files = HashMap::new();
+    let mut files = FxHashMap::default();
     for (name, path) in [
         ("/tpch_sf1.duckdb", &duckdb_file),
         ("/lineitem.parquet", &pq_li),

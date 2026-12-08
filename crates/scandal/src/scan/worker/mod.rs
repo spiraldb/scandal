@@ -16,20 +16,28 @@ mod project;
 
 use super::unnest;
 
+use std::collections::VecDeque;
+use std::fmt;
+use std::mem;
 use std::ops::Range;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll, Wake, Waker};
 
+use parking_lot::RwLock;
 use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
+use vortex_array::arrays::chunked::ChunkedArrayExt;
+use vortex_array::arrays::{Chunked, ChunkedArray};
 use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::literal::Literal;
-use vortex_array::{ArrayRef, ExecutionCtx};
+use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::VortexResult;
 use vortex_expr::bound::lit as bound_lit;
 use vortex_mask::Mask;
+use vortex_session::VortexSession;
 
 use crate::compile::dict_pushdown::DictPathPushdownEligibility;
 use crate::compile::{
@@ -45,21 +53,26 @@ use crate::morsel::{CanonicalSlots, ConjunctEwmaTable};
 use crate::plan::{
     AggRequest, Chunking, ColMask, ConjunctSatisfaction, DeleteSource, DynamicExprUpdates,
     EvidenceCost, EvidenceSource, Field, FieldId, FieldMask, FieldMaskOps, FieldPath,
-    IndexEvidence, IoCx, LazyNode, NestedNode, Plan, ReadBuffers, RowSet, SeekGranularity, ShareId,
-    ZoneBounds, ZoneMask,
+    IndexEvidence, IoCx, LazyNode, NestedNode, PinnedArcKey, Plan, PreloadedDeletes, ReadBuffers,
+    RowSet, ScanQuery, SeekGranularity, ShareId, ZoneBounds, ZoneMask,
 };
+use crate::scan::ScanAggState;
 use crate::split::{PinnedNodeFuture, WindowedPlan};
 use crate::sync::{OrderBuffer, OrderedStep, RowLimit, WaitQueue, Waiter};
 
 pub(crate) use super::compute::SharedDictFilterCache;
 use super::compute::{
     CachedDictFilter, CachedDictFilterEntry, ComputeKind, ComputeOutcome, ComputeResult,
-    ComputeWork, DecodedOutput, DictValuesOwner, DriveStep, LeaseRuntime, LeaseState,
-    MAX_DICT_FILTER_CACHE_ENTRIES, Step, WorkerExecutor, col_mask_contains_path, masks_for_plan,
-    peel_dict_plan, plan_dtype, resolve_path_in_plan, shift_rows_left,
+    ComputeWork, DecodedOutput, DictValuesKey, DriveStep, LeaseRuntime, LeaseState,
+    MAX_DICT_FILTER_CACHE_ENTRIES, NestedCacheKey, PendingNestedNode, PlanPath, Step,
+    WorkerExecutor, col_mask_contains_path, masks_for_plan, peel_dict_plan, plan_dtype,
+    resolve_path_in_plan, shift_rows_left, step_list_element_masks,
 };
 use super::driver::{OutputControl, PriorityOrder, Progress};
-use super::frontier::{ConcatRun, Frontier, FrontierWork, Lease, SatisfactionVec, Scout};
+use super::frontier::{
+    ConcatRun, Frontier, FrontierWork, Lease, LeaseEvidenceVec, RetainedEvidence, SatisfactionVec,
+    Scout,
+};
 use super::steal::{StealPool, StealableSlot, WorkerDeque};
 
 const OBJECT_STORE_MIN_LEAF_BYTES_FOR_IO_INDEX: u64 = 1_048_576;
@@ -131,7 +144,7 @@ struct EvidenceTaskArgs {
     bounds: ZoneBounds,
     row_range: Range<u64>,
     conjuncts: Vec<EvidenceConjunctSpec>,
-    session: vortex_session::VortexSession,
+    session: VortexSession,
 }
 
 #[derive(Debug)]
@@ -148,6 +161,7 @@ enum PendingEvidence {
         data: Arc<Plan>,
         evidence: Arc<dyn EvidenceSource>,
         satisfaction: SatisfactionVec,
+        retained_evidence: LeaseEvidenceVec,
         bounds: ZoneBounds,
         task:
             PinnedNodeFuture<dyn EvidenceSource, EvidenceTaskArgs, VortexResult<ResolvedEvidence>>,
@@ -176,7 +190,7 @@ enum PendingEvidence {
 pub(super) struct UnnestElemZonesTaskArgs {
     pub(super) elem_rows: RowSet,
     pub(super) elem_conjuncts: Vec<CompiledConjunct>,
-    pub(super) session: vortex_session::VortexSession,
+    pub(super) session: VortexSession,
 }
 
 #[derive(Debug)]
@@ -198,13 +212,15 @@ enum PendingNode {
         row_range: Range<u64>,
         data: Arc<Plan>,
         satisfaction: SatisfactionVec,
+        retained_evidence: LeaseEvidenceVec,
         live_rows: RowSet,
         task: PinnedNodeFuture<dyn DeleteSource, RowSet, VortexResult<RowSet>>,
     },
     ScoutLazy {
         row_range: Range<u64>,
         satisfaction: SatisfactionVec,
-        task: PinnedNodeFuture<dyn LazyNode, Arc<crate::plan::ScanQuery>, VortexResult<Arc<Plan>>>,
+        retained_evidence: LeaseEvidenceVec,
+        task: PinnedNodeFuture<dyn LazyNode, Arc<ScanQuery>, VortexResult<Arc<Plan>>>,
     },
     LeaseDelete {
         state: LeaseState,
@@ -213,13 +229,13 @@ enum PendingNode {
     },
     LeaseLazy {
         state: LeaseState,
-        task: PinnedNodeFuture<dyn LazyNode, Arc<crate::plan::ScanQuery>, VortexResult<Arc<Plan>>>,
+        task: PinnedNodeFuture<dyn LazyNode, Arc<ScanQuery>, VortexResult<Arc<Plan>>>,
     },
     LeaseNested {
         state: LeaseState,
         carried_bufs: ReadBuffers,
-        remaining: Vec<(usize, RowSet, Vec<FieldMask>, Arc<dyn NestedNode>)>,
-        current_key: (usize, RowSet, Vec<FieldMask>),
+        remaining: Vec<PendingNestedNode>,
+        current_key: NestedCacheKey,
         task: PinnedNodeFuture<dyn NestedNode, (RowSet, Vec<FieldMask>), VortexResult<ArrayRef>>,
         continuation: LeaseNestedContinuation,
     },
@@ -227,6 +243,7 @@ enum PendingNode {
         state: LeaseState,
         target: super::unnest::UnnestListTarget,
         offsets_plan: super::unnest::UnnestOffsetsPlan,
+        rem_offsets: Option<Box<super::unnest::UnnestOffsetsPlan>>,
         carried_bufs: ReadBuffers,
         task: PinnedNodeFuture<Plan, UnnestElemZonesTaskArgs, VortexResult<(RowSet, u64)>>,
     },
@@ -271,6 +288,7 @@ enum LeasePhase {
     UnnestElemFilter {
         target: super::unnest::UnnestListTarget,
         offsets_plan: super::unnest::UnnestOffsetsPlan,
+        rem_offsets: Option<Box<super::unnest::UnnestOffsetsPlan>>,
         elem_rows: RowSet,
     },
     UnnestProject {
@@ -357,8 +375,8 @@ impl PipelineSlot {
     }
 }
 
-pub(crate) static WORKER_SESSION: std::sync::LazyLock<vortex_session::VortexSession> =
-    std::sync::LazyLock::new(|| EvidenceEvaluator::default_session().clone());
+pub(crate) static WORKER_SESSION: LazyLock<VortexSession> =
+    LazyLock::new(|| EvidenceEvaluator::default_session().clone());
 
 /// Multi-slot sans-IO scan worker with deterministic RAII `Drop`.
 pub struct Worker {
@@ -382,6 +400,9 @@ pub struct Worker {
     runahead_capped: bool,
     wave_in_flight: bool,
     last_slot_est_bytes: usize,
+    /// Set during `admit_pipeline_slots` when a non-Pioneer work unit was deferred by
+    /// `OrderBuffer::try_admit` (`reorder_ceiling_bytes`).
+    order_buffer_backpressured: bool,
     canonical_slots: Arc<CanonicalSlots>,
     ewma: Arc<ConjunctEwmaTable>,
     output: OutputControl,
@@ -394,25 +415,27 @@ pub struct Worker {
     dict_filter_cache: SharedDictFilterCache,
     conjunct_dyn_updates: Arc<[Option<DynamicExprUpdates>]>,
     conjunct_dyn_proofs: Vec<Option<CachedDynamicProofs>>,
+    cached_dynamic_zone_falsify:
+        Option<(PinnedArcKey<dyn EvidenceSource>, SmallVec<[u64; 4]>, Mask)>,
     wake_queue: WaitQueue,
     wake_bridge: Arc<WorkerWakeBridge>,
     /// LIFO stack of claimed `ConcatRun`s: top is the deepest active run (e.g. current file's
     /// chunks for DFS low-memory execution); bottom is the outer run (e.g. multi-file `Lazy`
     /// table list, enabling 1-ahead footer overlap without losing DFS locality).
     local_runs: Vec<Arc<ConcatRun>>,
-    ready_batches: std::collections::VecDeque<ArrayRef>,
+    ready_batches: VecDeque<ArrayRef>,
     stats: WorkerStats,
-    agg_state: crate::scan::ScanAggState,
-    session: vortex_session::VortexSession,
+    agg_state: ScanAggState,
+    session: VortexSession,
     exec_ctx: ExecutionCtx,
     priority_order: Option<PriorityOrder>,
     row_idx_offset: u64,
     chunking: Chunking,
-    cached_lazy_query: Option<(DType, Vec<Option<u64>>, Arc<crate::plan::ScanQuery>)>,
+    cached_lazy_query: Option<(DType, Vec<Option<u64>>, Arc<ScanQuery>)>,
 }
 
-impl std::fmt::Debug for Worker {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for Worker {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Worker")
             .field("slots", &self.slots.len())
             .field("stats", &self.stats)
@@ -458,7 +481,7 @@ impl Worker {
             1,
             Arc::new(SharedScanTelemetry::new()),
             Arc::new(AtomicBool::new(false)),
-            Arc::new(parking_lot::RwLock::new(FxHashMap::default())),
+            Arc::new(RwLock::new(FxHashMap::default())),
             None,
             0,
             super::Scan::DEFAULT_CHUNKING,
@@ -473,7 +496,7 @@ impl Worker {
         blueprint: Arc<Blueprint>,
         scheduler: &Arc<IoScheduler>,
         io_scope: Arc<IoScope>,
-        session: vortex_session::VortexSession,
+        session: VortexSession,
         canonical_slots: Arc<CanonicalSlots>,
         ewma: Arc<ConjunctEwmaTable>,
         output: OutputControl,
@@ -511,6 +534,7 @@ impl Worker {
             runahead_capped: false,
             wave_in_flight: false,
             last_slot_est_bytes: 0,
+            order_buffer_backpressured: false,
             canonical_slots,
             ewma,
             output,
@@ -523,12 +547,13 @@ impl Worker {
             dict_filter_cache,
             conjunct_dyn_updates,
             conjunct_dyn_proofs,
+            cached_dynamic_zone_falsify: None,
             wake_queue,
             wake_bridge,
             local_runs: Vec::with_capacity(2),
-            ready_batches: std::collections::VecDeque::new(),
+            ready_batches: VecDeque::new(),
             stats: WorkerStats::default(),
-            agg_state: crate::scan::ScanAggState::new(blueprint.aggregates()),
+            agg_state: ScanAggState::new(blueprint.aggregates()),
             exec_ctx: ExecutionCtx::new(session.clone()),
             session,
             priority_order,
@@ -561,7 +586,7 @@ impl Worker {
         if !self.has_any_dynamic_conjunct() {
             return;
         }
-        let compile_falsify = |expr: &BoundExpression, session: &vortex_session::VortexSession| {
+        let compile_falsify = |expr: &BoundExpression, session: &VortexSession| {
             if let Some(sc) = expr.as_opt::<Literal>()
                 && let Some(b) = sc.as_bool_opt()
             {
@@ -730,6 +755,18 @@ impl Worker {
             return Ok(());
         }
         if self.blueprint.is_unnest() {
+            if let Some(chunked) = arr.as_opt::<Chunked>() {
+                let mut rem = total;
+                for sub_chunk in chunked.chunks() {
+                    if rem == 0 {
+                        break;
+                    }
+                    let take = rem.min(sub_chunk.len());
+                    self.stage_emitted_chunks(sub_chunk.clone(), Some(take as u64))?;
+                    rem -= take;
+                }
+                return Ok(());
+            }
             let max_rows = self.unnest_chunk_max_rows();
             if total > max_rows {
                 let mut start = 0usize;
@@ -852,6 +889,7 @@ impl Worker {
         self.io_dirty = false;
         self.wave_in_flight = false;
         self.runahead_capped = false;
+        self.order_buffer_backpressured = false;
     }
 
     #[inline]
@@ -1192,6 +1230,7 @@ impl Worker {
                         self.runahead_bytes = grown;
                         self.runahead_initialized = true;
                         self.runahead_capped = false;
+        self.order_buffer_backpressured = false;
                     }
                     return Ok(Step::Blocked(waiter));
                 }
@@ -1212,7 +1251,22 @@ impl Worker {
                         }
                         continue;
                     }
-                    OrderedStep::Blocked(waiter) => return Ok(Step::Blocked(waiter)),
+                    OrderedStep::Blocked(waiter) => {
+                        if self.order_buffer_backpressured && !self.frontier.is_exhausted() {
+                            let bridge_waker = Waker::from(Arc::clone(&self.wake_bridge));
+                            if waiter.register(bridge_waker.clone())
+                                || self
+                                    .frontier
+                                    .waiter_at(frontier_epoch)
+                                    .register(bridge_waker)
+                                || wake_waiter.has_advanced()
+                            {
+                                continue;
+                            }
+                            return Ok(Step::Blocked(wake_waiter));
+                        }
+                        return Ok(Step::Blocked(waiter));
+                    }
                     OrderedStep::Done => return Ok(Step::Done),
                 }
             }
@@ -1333,12 +1387,14 @@ impl Worker {
                 target,
                 offsets_plan,
                 elem_rows,
+                rem_offsets,
                 bufs,
             } => {
                 self.start_unnest_elem_filter_phase(
                     state,
                     target,
                     offsets_plan,
+                    rem_offsets,
                     elem_rows,
                     &bufs,
                     false,
@@ -1359,6 +1415,286 @@ impl Worker {
                     self.flush_io_if_dirty();
                 }
                 Ok(None)
+            }
+            ComputeOutcome::UnnestPageContinue {
+                state,
+                target,
+                next_offsets,
+            } => {
+                self.after_unnest_offsets_resolved(
+                    state,
+                    target,
+                    next_offsets,
+                    &ReadBuffers::empty(),
+                    false,
+                )?;
+                if !self.has_ready_unlock() {
+                    self.flush_io_if_dirty();
+                }
+                Ok(None)
+            }
+            ComputeOutcome::UnnestPageDecoded {
+                mut state,
+                target,
+                next_offsets,
+                next_uncompleted_parent,
+                output,
+            } => {
+                if self.cancelled.load(Ordering::Acquire) || self.output.is_done() {
+                    self.finish_terminal_empty_unnest(state)?;
+                    return Ok(None);
+                }
+                match output {
+                    DecodedOutput::Empty => {
+                        if !state.pending_unnest_subpages.is_empty()
+                            && let OutputControl::RowOrdered(_) = &self.output
+                            && let Some(next_p) = next_uncompleted_parent
+                        {
+                            let sub_end = state.lease.row_range.start.saturating_add(next_p);
+                            if let Some(guard) = &mut state.span_guard
+                                && sub_end > guard.range().start
+                                && sub_end < guard.range().end
+                            {
+                                let mut chunks = mem::take(&mut state.pending_unnest_subpages);
+                                let combined = if chunks.len() == 1 {
+                                    chunks.remove(0)
+                                } else {
+                                    let dtype = chunks[0].dtype().clone();
+                                    ChunkedArray::try_new(chunks, dtype)?.into_array()
+                                };
+                                let n = u64::try_from(combined.len()).unwrap_or(u64::MAX);
+                                guard.advance(sub_end, n, combined);
+                            }
+                        }
+                        self.after_unnest_offsets_resolved(
+                            state,
+                            target,
+                            next_offsets,
+                            &ReadBuffers::empty(),
+                            false,
+                        )?;
+                        if !self.has_ready_unlock() {
+                            self.flush_io_if_dirty();
+                        }
+                        if let OutputControl::RowOrdered(ob) = self.output.clone() {
+                            match ob.pop_next() {
+                                OrderedStep::Batch {
+                                    payload,
+                                    row_limit_take,
+                                    ..
+                                } => {
+                                    self.stage_emitted_chunks(payload, Some(row_limit_take))?;
+                                    return Ok(self.ready_batches.pop_front());
+                                }
+                                OrderedStep::Blocked(_) => return Ok(None),
+                                OrderedStep::Done => {
+                                    self.abort_early();
+                                    return Ok(None);
+                                }
+                            }
+                        }
+                        Ok(None)
+                    }
+                    DecodedOutput::Project(arr) => match self.output.clone() {
+                        OutputControl::Unordered {
+                            remaining: None, ..
+                        } => {
+                            self.after_unnest_offsets_resolved(
+                                state,
+                                target,
+                                next_offsets,
+                                &ReadBuffers::empty(),
+                                false,
+                            )?;
+                            if !self.has_ready_unlock() {
+                                self.flush_io_if_dirty();
+                            }
+                            if self.ready_batches.is_empty()
+                                && arr.len() <= self.unnest_chunk_max_rows()
+                            {
+                                return Ok(Some(arr));
+                            }
+                            self.stage_emitted_chunks(arr, None)?;
+                            self.pop_ready_batch()
+                        }
+                        OutputControl::Unordered {
+                            remaining: Some(_), ..
+                        } => {
+                            self.stage_emitted_chunks(arr, None)?;
+                            let out = self.pop_ready_batch()?;
+                            if self.output.is_done() {
+                                drop(state);
+                            } else {
+                                self.after_unnest_offsets_resolved(
+                                    state,
+                                    target,
+                                    next_offsets,
+                                    &ReadBuffers::empty(),
+                                    false,
+                                )?;
+                                if !self.has_ready_unlock() {
+                                    self.flush_io_if_dirty();
+                                }
+                            }
+                            Ok(out)
+                        }
+                        OutputControl::RowOrdered(ob) => {
+                            let lease_range = state.lease.row_range.clone();
+                            let sub_end_opt = next_uncompleted_parent
+                                .map(|p| lease_range.start.saturating_add(p));
+                            let guard_range = state
+                                .span_guard
+                                .get_or_insert_with(|| ob.guard(lease_range))
+                                .range();
+
+                            if let Some(sub_end) = sub_end_opt
+                                && sub_end > guard_range.start
+                                && sub_end < guard_range.end
+                            {
+                                let combined = if state.pending_unnest_subpages.is_empty() {
+                                    arr
+                                } else {
+                                    let mut chunks =
+                                        mem::take(&mut state.pending_unnest_subpages);
+                                    chunks.push(arr);
+                                    let dtype = chunks[0].dtype().clone();
+                                    ChunkedArray::try_new(chunks, dtype)?.into_array()
+                                };
+                                let n = u64::try_from(combined.len()).unwrap_or(u64::MAX);
+                                if let Some(guard) = &mut state.span_guard {
+                                    guard.advance(sub_end, n, combined);
+                                }
+                                if ob.is_done() {
+                                    drop(state);
+                                } else {
+                                    self.after_unnest_offsets_resolved(
+                                        state,
+                                        target,
+                                        next_offsets,
+                                        &ReadBuffers::empty(),
+                                        false,
+                                    )?;
+                                    if !self.has_ready_unlock() {
+                                        self.flush_io_if_dirty();
+                                    }
+                                }
+                                match ob.pop_next() {
+                                    OrderedStep::Batch {
+                                        payload,
+                                        row_limit_take,
+                                        ..
+                                    } => {
+                                        self.stage_emitted_chunks(payload, Some(row_limit_take))?;
+                                        Ok(self.ready_batches.pop_front())
+                                    }
+                                    OrderedStep::Blocked(_) => Ok(None),
+                                    OrderedStep::Done => {
+                                        self.abort_early();
+                                        Ok(None)
+                                    }
+                                }
+                            } else if !self.output.has_row_limit()
+                                && state.pending_unnest_subpages.is_empty()
+                                && guard_range.start == ob.next_expected_row()
+                            {
+                                self.after_unnest_offsets_resolved(
+                                    state,
+                                    target,
+                                    next_offsets,
+                                    &ReadBuffers::empty(),
+                                    false,
+                                )?;
+                                if !self.has_ready_unlock() {
+                                    self.flush_io_if_dirty();
+                                }
+                                if self.ready_batches.is_empty()
+                                    && arr.len() <= self.unnest_chunk_max_rows()
+                                {
+                                    return Ok(Some(arr));
+                                }
+                                self.stage_emitted_chunks(arr, None)?;
+                                Ok(self.ready_batches.pop_front())
+                            } else {
+                                state.pending_unnest_subpages.push(arr);
+                                let limit_satisfied = ob
+                                    .row_limit()
+                                    .initial_limit()
+                                    .is_some_and(|init_lim| {
+                                        guard_range.start == ob.next_expected_row()
+                                            && state
+                                                .pending_unnest_subpages
+                                                .iter()
+                                                .map(|c| c.len() as u64)
+                                                .sum::<u64>()
+                                                >= init_lim
+                                    });
+                                if limit_satisfied {
+                                    self.finish_terminal_empty_unnest(state)?;
+                                    match ob.pop_next() {
+                                        OrderedStep::Batch {
+                                            payload,
+                                            row_limit_take,
+                                            ..
+                                        } => {
+                                            self.stage_emitted_chunks(
+                                                payload,
+                                                Some(row_limit_take),
+                                            )?;
+                                            Ok(self.ready_batches.pop_front())
+                                        }
+                                        OrderedStep::Blocked(_) => Ok(None),
+                                        OrderedStep::Done => {
+                                            self.abort_early();
+                                            Ok(None)
+                                        }
+                                    }
+                                } else {
+                                    self.after_unnest_offsets_resolved(
+                                        state,
+                                        target,
+                                        next_offsets,
+                                        &ReadBuffers::empty(),
+                                        false,
+                                    )?;
+                                    if !self.has_ready_unlock() {
+                                        self.flush_io_if_dirty();
+                                    }
+                                    Ok(None)
+                                }
+                            }
+                        }
+                    },
+                    DecodedOutput::AggregateRows(count) => {
+                        self.agg_state.fold_row_count(count)?;
+                        self.after_unnest_offsets_resolved(
+                            state,
+                            target,
+                            next_offsets,
+                            &ReadBuffers::empty(),
+                            false,
+                        )?;
+                        if !self.has_ready_unlock() {
+                            self.flush_io_if_dirty();
+                        }
+                        Ok(None)
+                    }
+                    DecodedOutput::AggregateBatch(agg_arr) => {
+                        let reqs = self.blueprint.aggregates().to_vec();
+                        self.agg_state
+                            .fold_batch(&agg_arr, &reqs, &mut self.exec_ctx)?;
+                        self.after_unnest_offsets_resolved(
+                            state,
+                            target,
+                            next_offsets,
+                            &ReadBuffers::empty(),
+                            false,
+                        )?;
+                        if !self.has_ready_unlock() {
+                            self.flush_io_if_dirty();
+                        }
+                        Ok(None)
+                    }
+                }
             }
             ComputeOutcome::Decoded {
                 row_range,
@@ -1701,9 +2037,22 @@ impl Worker {
 
     fn rerun_invalidated_dynamic_filter(
         &mut self,
-        state: LeaseState,
+        mut state: LeaseState,
         bufs: &ReadBuffers,
     ) -> VortexResult<()> {
+        let global_range = state.lease.row_range.clone();
+        if !self.prune_live_rows_with_retained_evidence(
+            &global_range,
+            &mut state.lease.live_rows,
+            &mut state.lease.lease_evidence,
+        )? {
+            if let Some(guard) = state.span_guard.take() {
+                drop(guard);
+            } else {
+                self.output.mark_pruned(state.lease.row_range);
+            }
+            return Ok(());
+        }
         let order = self
             .ewma
             .ordered_conjuncts(self.blueprint.conjuncts.len(), 0);
@@ -1792,6 +2141,7 @@ impl Worker {
             LeasePhase::UnnestElemFilter {
                 target,
                 offsets_plan,
+                rem_offsets,
                 elem_rows,
             } => {
                 let mut state = state;
@@ -1802,6 +2152,7 @@ impl Worker {
                     state,
                     target,
                     offsets_plan,
+                    rem_offsets,
                     elem_rows,
                     &bufs,
                     false,
@@ -1844,6 +2195,7 @@ impl Worker {
         let mut zero_io_lookahead_admits = 0usize;
         let mut wave_lookahead_claims = 0u64;
         self.runahead_capped = false;
+        self.order_buffer_backpressured = false;
         let initial_has_pending_io = self.slots.iter().any(PipelineSlot::is_pending)
             || self.deque.summary().pending_count > 0;
         let mut launched_bg_wave = false;
@@ -1951,12 +2303,16 @@ impl Worker {
                         let (claimed, end) = parent.cursor.snapshot();
                         let rem = end.saturating_sub(claimed);
                         let next_i = usize::try_from(claimed).unwrap_or(usize::MAX);
-                        let past_limit = parent
-                            .row_range(next_i)
-                            .is_some_and(|r| self.is_past_limit_cutoff(r.start));
+                        let blocked = parent.row_range(next_i).is_some_and(|r| {
+                            self.is_past_limit_cutoff(r.start)
+                                || self
+                                    .output
+                                    .order_buffer()
+                                    .is_some_and(|ob| ob.try_admit(r.start).is_err())
+                        });
                         if rem > 0
                             && parent.is_lazy_child(next_i)
-                            && !past_limit
+                            && !blocked
                             && (peer_floor == 1 || rem >= 2)
                             && self.claim_from_run(&parent, true)?
                         {
@@ -2015,7 +2371,11 @@ impl Worker {
                 }
                 let next_i = usize::try_from(claimed).unwrap_or(usize::MAX);
                 if let Some(range) = top_run.row_range(next_i)
-                    && self.is_past_limit_cutoff(range.start)
+                    && (self.is_past_limit_cutoff(range.start)
+                        || self
+                            .output
+                            .order_buffer()
+                            .is_some_and(|ob| ob.try_admit(range.start).is_err()))
                 {
                     break;
                 }
@@ -2046,30 +2406,61 @@ impl Worker {
             }
 
             // Demand admission (`self.slots.is_empty()`):
-            // 1. Pop pruned `Lease` or `Scout` from `Frontier` first (DFS priority).
-            if let Some((work, satisfaction)) = self.frontier.pop_with_satisfaction() {
-                admitted_any = true;
-                match work {
-                    FrontierWork::Lease(lease) => {
-                        self.start_lease(LeaseState::new(lease, satisfaction), false)?;
+            // 1. Pop pruned `Lease` or `Scout` from `Frontier` first (DFS priority), gating
+            //    non-Pioneer spans behind `OrderBuffer::reorder_ceiling_bytes`.
+            if let Some(front_rs) = self.frontier.peek_front_row_start() {
+                if self
+                    .output
+                    .order_buffer()
+                    .is_some_and(|ob| ob.try_admit(front_rs).is_err())
+                {
+                    self.order_buffer_backpressured = true;
+                } else if let Some((work, satisfaction, retained_evidence)) =
+                    self.frontier.pop_with_context()
+                {
+                    admitted_any = true;
+                    match work {
+                        FrontierWork::Lease(mut lease) => {
+                            if lease.lease_evidence.is_empty() && !retained_evidence.is_empty() {
+                                lease.lease_evidence = retained_evidence;
+                            }
+                            self.start_lease(LeaseState::new(lease, satisfaction), false)?;
+                        }
+                        FrontierWork::Scout(scout) => {
+                            self.expand_scout(scout, satisfaction, retained_evidence, false)?;
+                        }
                     }
-                    FrontierWork::Scout(scout) => {
-                        self.expand_scout(scout, satisfaction, false)?;
-                    }
+                    continue;
                 }
+            }
+
+            // 2. Claim next chunk from the top of `self.local_runs` if admitted by `OrderBuffer`.
+            if let Some(top_run) = self.local_runs.last().cloned() {
+                let (claimed, end) = top_run.cursor.snapshot();
+                let next_i = usize::try_from(claimed).unwrap_or(usize::MAX);
+                let blocked_by_ob = claimed < end
+                    && top_run.row_range(next_i).is_some_and(|r| {
+                        self.output
+                            .order_buffer()
+                            .is_some_and(|ob| ob.try_admit(r.start).is_err())
+                    });
+                if blocked_by_ob {
+                    self.order_buffer_backpressured = true;
+                    break;
+                }
+                if self.claim_from_run(&top_run, false)? {
+                    admitted_any = true;
+                    continue;
+                }
+                // `top_run` was concurrently drained by a peer; pop it and fall through to steal!
+                self.local_runs.pop();
                 continue;
             }
 
-            // 2. Claim next chunk from the top of `self.local_runs`.
-            if let Some(top_run) = self.local_runs.last().cloned()
-                && self.claim_from_run(&top_run, false)?
+            // 3. Steal or adopt a `ConcatRun` from `Frontier` unless already backpressured on `OrderBuffer`.
+            if !self.order_buffer_backpressured
+                && let Some((run, stolen)) = self.frontier.steal_run()
             {
-                admitted_any = true;
-                continue;
-            }
-
-            // 3. Steal or adopt a `ConcatRun` from `Frontier`.
-            if let Some((run, stolen)) = self.frontier.steal_run() {
                 if stolen {
                     self.stats.steals += 1;
                 }
@@ -2089,6 +2480,7 @@ impl Worker {
 
     fn claim_from_run(&mut self, run: &Arc<ConcatRun>, is_lookahead: bool) -> VortexResult<bool> {
         let run_sat = run.satisfaction.clone();
+        let run_ev = run.retained_evidence.clone();
         self.frontier.begin_scout();
         if let Some(idx) = run.cursor.claim_next() {
             let i = usize::try_from(idx).unwrap_or(usize::MAX);
@@ -2111,7 +2503,7 @@ impl Worker {
             };
             if let Some((row_range, plan)) = materialized {
                 let scout = Scout { row_range, plan };
-                self.expand_scout(scout, run_sat, is_lookahead)?;
+                self.expand_scout(scout, run_sat, run_ev, is_lookahead)?;
                 return Ok(true);
             }
         }

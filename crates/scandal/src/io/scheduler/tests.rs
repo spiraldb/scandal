@@ -1,0 +1,399 @@
+//! Unit tests for [`IoScheduler`].
+
+use std::mem;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{RawWaker, RawWakerVTable, Waker};
+
+use vortex_array::buffer::BufferHandle;
+use vortex_buffer::{Alignment, ByteBuffer};
+
+use crate::budget::{BudgetAcquire, BudgetIntent, PioneerKey, SegmentBudget};
+use crate::io::object::{ObjectIdentity, ObjectSpec};
+use crate::io::read_batch::{ReadBatchBuilder, ReadBatchStep};
+use crate::io::types::{
+    ByteRead, CoalesceConfig, DeviceId, IoIntent, IoLimits, MemoryPlacement, Priority, ReadResult,
+    ReadTarget,
+};
+
+use super::IoScheduler;
+
+struct CountWaker;
+
+impl CountWaker {
+    fn build(c: &Arc<AtomicUsize>) -> Waker {
+        let raw = Arc::into_raw(Arc::clone(c)).cast::<()>();
+        unsafe { Waker::from_raw(RawWaker::new(raw, &Self::VTABLE)) }
+    }
+
+    const VTABLE: RawWakerVTable = RawWakerVTable::new(
+        |p| {
+            let a = unsafe { Arc::from_raw(p.cast::<AtomicUsize>()) };
+            let c = Arc::clone(&a);
+            mem::forget(a);
+            RawWaker::new(Arc::into_raw(c).cast::<()>(), &Self::VTABLE)
+        },
+        |p| {
+            let a = unsafe { Arc::from_raw(p.cast::<AtomicUsize>()) };
+            a.fetch_add(1, Ordering::SeqCst);
+        },
+        |p| {
+            let a = unsafe { Arc::from_raw(p.cast::<AtomicUsize>()) };
+            a.fetch_add(1, Ordering::SeqCst);
+            mem::forget(a);
+        },
+        |p| {
+            let _ = unsafe { Arc::from_raw(p.cast::<AtomicUsize>()) };
+        },
+    );
+}
+
+#[test]
+fn pioneer_priority_beats_prefetch_and_announce_coalesces_with_detach_on_retain() {
+    let budget = SegmentBudget::new(64 * 1024 * 1024);
+    let sched = Arc::new(IoScheduler::new(
+        IoLimits::new(64 * 1024 * 1024, 16),
+        Some(budget.clone()),
+    ));
+
+    let obj_a = sched.register(ObjectSpec::new(
+        ObjectIdentity::named("s3://bucket/part-a.vortex"),
+        1, // Concurrency = 1 on obj_a so seed priority strictly determines which read goes first!
+        Some(CoalesceConfig::new(2 * 1024 * 1024, 16 * 1024 * 1024)),
+        Some(64 * 1024 * 1024),
+    ));
+
+    let scope = sched.scope();
+    let mut session = sched.session(&scope);
+
+    // 1. Submit low-priority Prefetch first at offset 32 MiB, then sibling Announce at 4 KiB,
+    //    then Pioneer Fetch at 0..4 KiB + distant Fetch at 16 MiB - 4 KiB (coalescing 16 MiB span!).
+    let _ = session.submit(
+        ReadTarget::new(obj_a, ByteRead::range(32 * 1024 * 1024, 4096)),
+        IoIntent::Prefetch,
+    );
+    let announced_target = ReadTarget::new(
+        obj_a,
+        ByteRead::range_aligned(4096, 4096, Alignment::new(64)),
+    );
+    let _ = session.submit(announced_target, IoIntent::Announce);
+    let fetch_pioneer = session.submit(
+        ReadTarget::new(obj_a, ByteRead::range(0, 4096)),
+        IoIntent::Fetch(Priority::Pioneer),
+    );
+    // Bridge intermediate ranges within 2 MiB gap up to 16 MiB so coalesced read is 16 MiB!
+    for step_mb in 1..8u64 {
+        let _ = session.submit(
+            ReadTarget::new(
+                obj_a,
+                ByteRead::range(step_mb * 2 * 1024 * 1024 - 4096, 4096),
+            ),
+            IoIntent::Announce,
+        );
+    }
+
+    sched.flush(&mut session, Some(&scope));
+
+    let mut phys = Vec::new();
+    assert_eq!(sched.take_reads(1, &mut phys), 1);
+    // Pioneer MUST win over earlier FIFO Prefetch!
+    assert_eq!(phys[0].priority, Priority::Pioneer);
+    assert_eq!(phys[0].read.len(), 14 * 1024 * 1024);
+
+    // Complete with a giant 14 MiB backing buffer (`slice_len * 4 < parent_len` -> 3,584x ratio!).
+    let giant_buf = ByteBuffer::full(0x5A, phys[0].read.len());
+    let giant_addr_range =
+        giant_buf.as_ptr().addr()..(giant_buf.as_ptr().addr() + giant_buf.len());
+    sched.complete(
+        phys[0].id,
+        Ok(ReadResult::new(BufferHandle::new_host(giant_buf), None)),
+    );
+
+    let mut completions = Vec::new();
+    assert_eq!(session.poll_completions(&mut completions), 1);
+    assert_eq!(completions[0].request_id, fetch_pioneer);
+    drop(completions); // Drop active Fetch slice so giant_buf has 0 active Fetch refs!
+
+    // Now Fetch the previously `Announce`d 4 KiB slice -> MUST hit `EntryState::Held` in 0 I/O
+    // AND its pointer MUST be detached outside `giant_addr_range` (`S9`!).
+    let hit_req = session.submit(announced_target, IoIntent::Fetch(Priority::Demand));
+    sched.flush(&mut session, Some(&scope));
+
+    let mut hit_out = Vec::new();
+    assert_eq!(session.poll_completions(&mut hit_out), 1);
+    assert_eq!(hit_out[0].request_id, hit_req);
+    let held_slice = hit_out[0]
+        .result
+        .as_ref()
+        .unwrap_or_else(|_| unreachable!())
+        .as_host();
+    assert_eq!(held_slice.len(), 4096);
+    assert!(held_slice.is_aligned(Alignment::new(64)));
+    assert!(
+        !giant_addr_range.contains(&held_slice.as_ptr().addr()),
+        "EntryState::Held pinned coalesced 14 MiB backing instead of detaching!"
+    );
+
+    // Dropping `IoScope` cleans up remaining `Held` slices -> cached_bytes returns to 0!
+    drop(scope);
+    assert_eq!(budget.cached_bytes(), 0);
+}
+
+#[test]
+fn s2_read_batch_5000_columns_wakes_exactly_once() {
+    // S2 / R12 Gate: 5,000-column wide `ReadBatch` wakes parked waker O(1) (exactly 1 wake total).
+    const COLS: u64 = 5_000;
+
+    let sched = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+    let obj = sched.register(ObjectSpec::new(
+        ObjectIdentity::named("s3://bucket/wide_5000.vortex"),
+        5_000,
+        None, // Keep all 5,000 reads distinct to stress 5,000 independent completions!
+        Some(COLS * 4096),
+    ));
+
+    let scope = sched.scope();
+    let mut session = sched.session(&scope);
+
+    let mut builder = ReadBatchBuilder::with_capacity(COLS as usize);
+    for c in 0..COLS {
+        let _ = builder.add_fetch(ReadTarget::new(obj, ByteRead::range(c * 4096, 64)));
+    }
+
+    let batch = session.submit_batch(builder, Priority::Demand);
+    sched.flush(&mut session, Some(&scope));
+
+    let wakes = Arc::new(AtomicUsize::new(0));
+    match batch.poll() {
+        ReadBatchStep::Blocked(waiter) => {
+            assert!(!waiter.register(CountWaker::build(&wakes)));
+        }
+        ReadBatchStep::Ready(_) => unreachable!("expected Blocked"),
+    }
+
+    let mut phys = Vec::with_capacity(COLS as usize);
+    assert_eq!(sched.take_reads(COLS as usize, &mut phys), COLS as usize);
+
+    for (i, p) in phys.into_iter().enumerate() {
+        let payload = ByteBuffer::full((i & 0xFF) as u8, 64);
+        sched.complete(
+            p.id,
+            Ok(ReadResult::new(BufferHandle::new_host(payload), None)),
+        );
+        if (i as u64) + 1 < COLS {
+            assert_eq!(
+                wakes.load(Ordering::SeqCst),
+                0,
+                "premature wake on column {i}"
+            );
+        }
+    }
+
+    // Exactly 1 wake across all 5,000 column completions!
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    match batch.poll() {
+        ReadBatchStep::Ready(Ok(buffers)) => {
+            assert_eq!(buffers.len(), COLS as usize);
+            assert_eq!(buffers[4_999].as_host().as_slice()[0], (4_999 & 0xFF) as u8);
+        }
+        other => unreachable!("expected Ready(Ok), got {other:?}"),
+    }
+}
+
+#[test]
+fn object_store_overlapping_skipped_right_never_truncates_physical_read() {
+    let sched = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+    let obj = sched.register(ObjectSpec::new(
+        ObjectIdentity::named("s3://bucket/overlap_skipped.parquet"),
+        4,
+        Some(CoalesceConfig::object_store()),
+        Some(4 * 1024 * 1024),
+    ));
+
+    let scope = sched.scope();
+    let mut session = sched.session(&scope);
+
+    // Case 1: `seed = 0..100_000`, `cand1 = 300_000..380_000` (skipped: 380k > 2 * 180k),
+    // `cand2 = 310_000..350_000` (fully contained inside `cand1`, so total useful stays 180k
+    // and required end is 380k -> must NOT falsely admit with truncated 0..350k read!).
+    let r_seed = session.submit(
+        ReadTarget::new(obj, ByteRead::range(0, 100_000)),
+        IoIntent::Fetch(Priority::Pioneer),
+    );
+    let r_c1 = session.submit(
+        ReadTarget::new(obj, ByteRead::range(300_000, 80_000)),
+        IoIntent::Fetch(Priority::Demand),
+    );
+    let r_c2 = session.submit(
+        ReadTarget::new(obj, ByteRead::range(310_000, 40_000)),
+        IoIntent::Fetch(Priority::Demand),
+    );
+    sched.flush(&mut session, Some(&scope));
+
+    let mut phys = Vec::new();
+    assert_eq!(sched.take_reads(4, &mut phys), 2);
+    assert_eq!(phys[0].read, ByteRead::range(0, 100_000));
+    // Second physical read merges overlapping `cand1` (300k..380k) and `cand2` (310k..350k) into 300k..380k!
+    assert_eq!(phys[1].read, ByteRead::range(300_000, 80_000));
+
+    for p in phys.drain(..) {
+        let buf = ByteBuffer::full(0xAB, p.read.len());
+        sched.complete(p.id, Ok(ReadResult::new(BufferHandle::new_host(buf), None)));
+    }
+    let mut done = Vec::new();
+    assert_eq!(session.poll_completions(&mut done), 3);
+    assert!(done.iter().all(|c| c.result.is_ok()));
+    let _ = (r_seed, r_c1, r_c2);
+
+    // Case 2: When a subsequent dense neighbor (`cand3 = 380_000..500_000`) DOES bring total
+    // useful to 300k (`span = 500k <= 600k`), `cand1` (300k..380k) and `cand2` (310k..350k)
+    // and `cand3` are all drained AND physical read spans full `0..500_000`!
+    let _ = session.submit(
+        ReadTarget::new(obj, ByteRead::range(0, 100_000)),
+        IoIntent::Fetch(Priority::Pioneer),
+    );
+    let _ = session.submit(
+        ReadTarget::new(obj, ByteRead::range(300_000, 80_000)),
+        IoIntent::Fetch(Priority::Demand),
+    );
+    let _ = session.submit(
+        ReadTarget::new(obj, ByteRead::range(310_000, 40_000)),
+        IoIntent::Fetch(Priority::Demand),
+    );
+    let _ = session.submit(
+        ReadTarget::new(obj, ByteRead::range(380_000, 120_000)),
+        IoIntent::Fetch(Priority::Demand),
+    );
+    sched.flush(&mut session, Some(&scope));
+
+    assert_eq!(sched.take_reads(4, &mut phys), 1);
+    assert_eq!(phys[0].read, ByteRead::range(0, 500_000));
+    let buf = ByteBuffer::full(0xCD, 500_000);
+    sched.complete(
+        phys[0].id,
+        Ok(ReadResult::new(BufferHandle::new_host(buf), None)),
+    );
+    done.clear();
+    assert_eq!(session.poll_completions(&mut done), 4);
+    assert!(done.iter().all(|c| c.result.is_ok()));
+}
+
+#[test]
+fn shared_scope_retains_multi_morsel_segment_across_sibling_sessions_in_zero_extra_reads() {
+    let budget = SegmentBudget::new(4 * 1024 * 1024);
+    let sched = Arc::new(IoScheduler::new(IoLimits::nvme(), Some(budget.clone())));
+    let obj = sched.register(ObjectSpec::nvme("shared-seg.vortex", Some(1 << 20)));
+    let scope = sched.scope();
+    let mut s1 = sched.session(&scope);
+    let mut s2 = sched.session(&scope);
+    let mut s3 = sched.session(&scope);
+
+    let target = ReadTarget::new(obj, ByteRead::range(4096, 65_536));
+    let mut b1 = ReadBatchBuilder::with_capacity(1);
+    b1.add_fetch_retained(target, true);
+    let batch1 = b1.submit_into(&mut s1, Priority::Demand);
+    sched.flush(&mut s1, Some(&scope));
+
+    let mut phys = Vec::new();
+    assert_eq!(sched.take_reads(4, &mut phys), 1);
+    sched.complete(
+        phys[0].id,
+        Ok(ReadResult::new(
+            BufferHandle::new_host(ByteBuffer::full(0x7A, 65_536)),
+            None,
+        )),
+    );
+    assert!(batch1.is_ready());
+    assert_eq!(budget.cached_bytes(), 65_536);
+
+    // Sibling workers sharing `scope` hit `EntryState::Held` synchronously with 0 physical reads!
+    let mut b2 = ReadBatchBuilder::with_capacity(1);
+    b2.add_fetch_retained(target, true);
+    let batch2 = b2.submit_into(&mut s2, Priority::Demand);
+    sched.flush(&mut s2, Some(&scope));
+    assert!(batch2.is_ready());
+    phys.clear();
+    assert_eq!(sched.take_reads(4, &mut phys), 0);
+
+    let mut b3 = ReadBatchBuilder::with_capacity(1);
+    b3.add_fetch_retained(target, true);
+    let batch3 = b3.submit_into(&mut s3, Priority::Demand);
+    sched.flush(&mut s3, Some(&scope));
+    assert!(batch3.is_ready());
+    assert_eq!(sched.take_reads(4, &mut phys), 0);
+
+    // Dropping `scope` deterministically releases the shared cached segment.
+    drop(scope);
+    assert_eq!(budget.cached_bytes(), 0);
+}
+
+#[test]
+fn device_coalescing_falls_back_to_uncoalesced_seed_under_tight_vram_without_overshoot() {
+    let dev = DeviceId(0);
+    let budget = SegmentBudget::new(4 * 1024 * 1024).with_device_limit(dev, 16 * 1024);
+    let sched = Arc::new(IoScheduler::new(IoLimits::nvme(), Some(budget.clone())));
+    let obj = sched.register(ObjectSpec::new(
+        ObjectIdentity::named("gpu://dev0/tensor.vortex"),
+        8,
+        Some(CoalesceConfig::new(64 * 1024, 64 * 1024)),
+        Some(64 * 1024),
+    ));
+
+    let scope = sched.scope();
+    let mut session = sched.session(&scope);
+
+    // Hold 8 KiB of the 16 KiB Device(0) VRAM pool in use so only 8 KiB headroom remains.
+    let held_permit = match budget.try_acquire_for(
+        8 * 1024,
+        MemoryPlacement::Device(dev),
+        BudgetIntent::Demand(PioneerKey::new(0, 0, 0)),
+    ) {
+        BudgetAcquire::Granted(p) => p,
+        other => unreachable!("expected Granted, got {other:?}"),
+    };
+
+    // Submit two adjacent 8 KiB Device reads (coalesced 16 KiB would exceed remaining 8 KiB VRAM!).
+    let r0 = session.submit_placed(
+        ReadTarget::new(obj, ByteRead::range(0, 8 * 1024)),
+        IoIntent::Fetch(Priority::Pioneer),
+        MemoryPlacement::Device(dev),
+    );
+    let r1 = session.submit_placed(
+        ReadTarget::new(obj, ByteRead::range(8 * 1024, 8 * 1024)),
+        IoIntent::Fetch(Priority::Demand),
+        MemoryPlacement::Device(dev),
+    );
+    sched.flush(&mut session, Some(&scope));
+
+    let mut phys = Vec::new();
+    assert_eq!(sched.take_reads(4, &mut phys), 1);
+    assert_eq!(phys[0].read, ByteRead::range(0, 8 * 1024));
+    assert_eq!(budget.device_in_use_bytes(dev), 16 * 1024);
+
+    // Completing the first 8 KiB read frees 8 KiB VRAM so the second 8 KiB read dispatches cleanly!
+    sched.complete(
+        phys[0].id,
+        Ok(ReadResult::new(
+            BufferHandle::new_host(ByteBuffer::full(0x11, 8 * 1024)),
+            None,
+        )),
+    );
+    phys.clear();
+    assert_eq!(sched.take_reads(4, &mut phys), 1);
+    assert_eq!(phys[0].read, ByteRead::range(8 * 1024, 8 * 1024));
+    assert_eq!(budget.device_in_use_bytes(dev), 16 * 1024);
+
+    sched.complete(
+        phys[0].id,
+        Ok(ReadResult::new(
+            BufferHandle::new_host(ByteBuffer::full(0x22, 8 * 1024)),
+            None,
+        )),
+    );
+    drop(held_permit);
+    assert_eq!(budget.device_in_use_bytes(dev), 0);
+
+    let mut done = Vec::new();
+    assert_eq!(session.poll_completions(&mut done), 2);
+    let _ = (r0, r1);
+}

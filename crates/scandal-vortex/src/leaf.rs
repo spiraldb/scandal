@@ -9,6 +9,7 @@ use std::sync::Arc;
 use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_array::arrays::runend::{RunEndArrayExt, RunEndArraySlotsExt};
 use vortex_array::arrays::{Dict, DictArray, PrimitiveArray, RunEnd, VarBinViewArray};
+use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, PType};
 use vortex_array::scalar::PValue;
 use vortex_array::serde::SerializedArray;
@@ -54,8 +55,8 @@ impl VortexLayoutLowerer for FlatLowerer {
         let segment_map = cx.segment_map();
         let mut segment_specs = Vec::with_capacity(segment_ids.len());
         for seg_id in &segment_ids {
-            let idx = usize::try_from(**seg_id)
-                .map_err(|e| vortex_error::vortex_err!("SegmentId overflow: {e}"))?;
+            let idx =
+                usize::try_from(**seg_id).map_err(|e| vortex_err!("SegmentId overflow: {e}"))?;
             let Some(spec) = segment_map.get(idx) else {
                 vortex_bail!(
                     "SegmentId({idx}) out of bounds for segment_map (len={})",
@@ -73,7 +74,7 @@ impl VortexLayoutLowerer for FlatLowerer {
         let row_count = row_window.end.saturating_sub(row_window.start);
         let preloaded = segment_ids
             .first()
-            .and_then(|seg_id| cx.shared_state().get_preloaded(**seg_id));
+            .and_then(|seg_id| cx.shared_state().get_preloaded_for_object(cx.object_id(), **seg_id));
 
         let leaf = VortexFlatLeaf {
             layout: Arc::clone(layout),
@@ -109,7 +110,7 @@ pub struct VortexFlatLeaf {
     row_count: u64,
     segment_ids: Vec<SegmentId>,
     segment_specs: Vec<SegmentSpec>,
-    preloaded: Option<vortex_array::buffer::BufferHandle>,
+    preloaded: Option<BufferHandle>,
     array_ctx: ReadContext,
     array_tree: Option<ByteBuffer>,
     cache_segment: bool,
@@ -179,7 +180,9 @@ impl VortexFlatLeaf {
             vortex_bail!("VortexFlatLeaf has no segments");
         };
         let use_cache = self.should_cache_segment(rows);
-        if use_cache && let Some(cached) = self.decoded_cache.get(*seg_id) {
+        if use_cache
+            && let Some(cached) = self.decoded_cache.get_for_object(self.object_id, *seg_id)
+        {
             return Ok(cached);
         }
 
@@ -192,13 +195,13 @@ impl VortexFlatLeaf {
         );
         let buf = match &self.preloaded {
             Some(pre) => pre,
-            None => bufs.get(&target).ok_or_else(|| {
-                vortex_error::vortex_err!("missing segment buffer in ReadBuffers")
-            })?,
+            None => bufs
+                .get(&target)
+                .ok_or_else(|| vortex_err!("missing segment buffer in ReadBuffers"))?,
         };
 
         let full_rows = usize::try_from(self.full_row_count)
-            .map_err(|e| vortex_error::vortex_err!("FlatLayout row count overflow: {e}"))?;
+            .map_err(|e| vortex_err!("FlatLayout row count overflow: {e}"))?;
 
         let decode_fn = || -> VortexResult<ArrayRef> {
             let parts = match &self.array_tree {
@@ -235,8 +238,12 @@ impl VortexFlatLeaf {
         };
 
         if use_cache {
-            self.decoded_cache
-                .get_or_try_insert_opts(*seg_id, self.cache_segment, decode_fn)
+            self.decoded_cache.get_or_try_insert_for_object_opts(
+                self.object_id,
+                *seg_id,
+                self.cache_segment,
+                decode_fn,
+            )
         } else {
             decode_fn()
         }
@@ -261,11 +268,15 @@ impl LeafNode for VortexFlatLeaf {
             return;
         }
         // Only suppress `IoRequest`s in `reads()` when the segment is permanently pinned
-        // (`self.cache_segment == true`), keeping `reads()` strictly monotonic across concurrent
-        // workers even when FIFO-bounded transient entries in `DecodedSegmentCache` are evicted.
+        // (`self.cache_segment == true` and admitted into `DecodedSegmentCache::pinned`),
+        // keeping `reads()` strictly monotonic across concurrent workers even when FIFO-bounded
+        // transient entries in `DecodedSegmentCache` are evicted.
         if self.cache_segment
             && let Some(&seg_id) = self.segment_ids.first()
-            && self.decoded_cache.get_pinned(*seg_id).is_some()
+            && self
+                .decoded_cache
+                .get_pinned_for_object(self.object_id, *seg_id)
+                .is_some()
         {
             return;
         }

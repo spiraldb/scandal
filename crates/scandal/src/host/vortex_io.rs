@@ -68,6 +68,14 @@ impl VortexReadAtDriver {
         self.readers.write().insert(id, (reader, known_len));
     }
 
+    /// Unregisters `id`, dropping its `Arc<dyn VortexReadAt>` outside the lock.
+    pub fn unregister(&self, id: ObjectId) -> bool {
+        let removed = self.readers.write().remove(&id);
+        let was_present = removed.is_some();
+        drop(removed);
+        was_present
+    }
+
     /// Registers `reader` on `scheduler` (translating `reader.coalesce_config()` & `reader.concurrency()`
     /// into an [`ObjectSpec`]) and binds the resulting `ObjectId` in this driver.
     pub fn register_on(
@@ -285,6 +293,10 @@ impl HostIoDriver for VortexReadAtDriver {
     fn drive_sync(&self, _scheduler: &IoScheduler, _max_batch: usize) -> usize {
         0
     }
+
+    fn unregister_object(&self, id: ObjectId) {
+        let _ = self.unregister(id);
+    }
 }
 
 type RangeIdLookup = FxHashMap<(u64, usize, usize), SmallVec<[(PhysicalReadId, Option<u64>); 2]>>;
@@ -384,6 +396,14 @@ impl SegmentSourceDriver {
             .insert(object_id, (source, segment_id));
     }
 
+    /// Unregisters `object_id`, dropping its `Arc<dyn SegmentSource>` outside the lock.
+    pub fn unregister(&self, object_id: ObjectId) -> bool {
+        let removed = self.segments.write().remove(&object_id);
+        let was_present = removed.is_some();
+        drop(removed);
+        was_present
+    }
+
     /// Registers one `ObjectId` (`coalesce: None`) on `scheduler` for `(source, segment_id)` with
     /// optional `byte_len` and returns its `ObjectId`.
     pub fn register_segment(
@@ -476,6 +496,10 @@ impl HostIoDriver for SegmentSourceDriver {
     fn drive_sync(&self, _scheduler: &IoScheduler, _max_batch: usize) -> usize {
         0
     }
+
+    fn unregister_object(&self, id: ObjectId) {
+        let _ = self.unregister(id);
+    }
 }
 
 #[cfg(test)]
@@ -486,7 +510,7 @@ mod tests {
     use vortex_error::VortexResult;
 
     use super::*;
-    use crate::io::{IoLimits, Priority};
+    use crate::io::{IoLimits, Priority, ReadBatchBuilder, ReadBatchStep, ReadTarget};
 
     struct CountingReadAt {
         payload: ByteBuffer,
@@ -557,11 +581,11 @@ mod tests {
 
         let scope = scheduler.scope();
         let mut session = scheduler.session(&scope);
-        let mut builder = crate::io::ReadBatchBuilder::with_capacity(4);
-        let s0 = builder.add_fetch(crate::io::ReadTarget::new(obj, ByteRead::range(0, 16)));
-        let s1 = builder.add_fetch(crate::io::ReadTarget::new(obj, ByteRead::range(64, 24)));
-        let s2 = builder.add_fetch(crate::io::ReadTarget::new(obj, ByteRead::range(128, 32)));
-        let s3 = builder.add_fetch(crate::io::ReadTarget::new(obj, ByteRead::suffix(20)));
+        let mut builder = ReadBatchBuilder::with_capacity(4);
+        let s0 = builder.add_fetch(ReadTarget::new(obj, ByteRead::range(0, 16)));
+        let s1 = builder.add_fetch(ReadTarget::new(obj, ByteRead::range(64, 24)));
+        let s2 = builder.add_fetch(ReadTarget::new(obj, ByteRead::range(128, 32)));
+        let s3 = builder.add_fetch(ReadTarget::new(obj, ByteRead::suffix(20)));
         let batch = builder.submit_into(&mut session, Priority::Demand);
         scheduler.flush(&mut session, Some(&scope));
 
@@ -576,8 +600,8 @@ mod tests {
         for (id, res) in completions {
             scheduler.complete(id, res);
         }
-        let crate::io::ReadBatchStep::Ready(Ok(bufs)) = batch.poll() else {
-            panic!("expected ReadBatch to be Ready(Ok(..))");
+        let ReadBatchStep::Ready(Ok(bufs)) = batch.poll() else {
+            unreachable!("expected ReadBatch to be Ready(Ok(..))");
         };
         assert_eq!(bufs[s0.0 as usize].as_host().as_ref(), &bytes[0..16]);
         assert_eq!(bufs[s1.0 as usize].as_host().as_ref(), &bytes[64..88]);
@@ -606,10 +630,10 @@ mod tests {
 
         let scope = scheduler.scope();
         let mut session = scheduler.session(&scope);
-        let mut builder = crate::io::ReadBatchBuilder::with_capacity(3);
-        builder.add_fetch(crate::io::ReadTarget::new(obj, ByteRead::range(0, 16)));
-        builder.add_fetch(crate::io::ReadTarget::new(obj, ByteRead::range(64, 16)));
-        builder.add_fetch(crate::io::ReadTarget::new(obj, ByteRead::range(128, 16)));
+        let mut builder = ReadBatchBuilder::with_capacity(3);
+        builder.add_fetch(ReadTarget::new(obj, ByteRead::range(0, 16)));
+        builder.add_fetch(ReadTarget::new(obj, ByteRead::range(64, 16)));
+        builder.add_fetch(ReadTarget::new(obj, ByteRead::range(128, 16)));
         let batch = builder.submit_into(&mut session, Priority::Demand);
         scheduler.flush(&mut session, Some(&scope));
 
@@ -624,9 +648,6 @@ mod tests {
         for (id, res) in completions {
             scheduler.complete(id, res);
         }
-        assert!(matches!(
-            batch.poll(),
-            crate::io::ReadBatchStep::Ready(Err(_))
-        ));
+        assert!(matches!(batch.poll(), ReadBatchStep::Ready(Err(_))));
     }
 }

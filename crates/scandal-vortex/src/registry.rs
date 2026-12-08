@@ -9,20 +9,26 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
 use vortex_array::ArrayRef;
+use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::arrays::StructArray;
+use vortex_array::buffer::BufferHandle;
+use vortex_array::dtype::DType;
 use vortex_array::expr::{BoundExpression, ExactBoundExpr};
 use vortex_error::{VortexResult, vortex_bail};
 use vortex_file::SegmentSpec;
 use vortex_layout::layouts::chunked::ChunkedLayout;
 use vortex_layout::segments::SegmentSource;
-use vortex_layout::{LayoutId, LayoutRef};
+use vortex_layout::{DynLayout, LayoutId, LayoutRef};
 use vortex_mask::Mask;
+use vortex_scan::plan::Zoned as ScanZonedPlan;
 use vortex_session::VortexSession;
 
 use scandal::compile::{EvidenceEvaluator, ZoneStats};
 use scandal::io::ObjectId;
+use scandal::morsel::CanonicalSlots;
 use scandal::plan::{
-    DynamicExprUpdates, Emit, FieldId, FieldMask, FieldPath, Plan, ScanQuery, ShareId,
+    DynamicExprUpdates, Emit, FieldId, FieldMask, FieldPath, PinnedArcKey, Plan, ScanQuery,
+    ShareId,
 };
 
 use super::leaf::FlatLowerer;
@@ -37,26 +43,47 @@ const DECODED_CACHE_SHARDS: usize = 32;
 /// unbounded accumulation over multi-gigabyte scans.
 pub const DEFAULT_TRANSIENT_DECODED_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
+/// Default hard byte ceiling for `DecodedSegmentCache::pinned` (`16 MiB`).
+///
+/// Dictionary `values` and retained small segments enter the monotonic `pinned` tier up to this
+/// budget; any overflow falls back to the FIFO-bounded `transient` tier so `pinned` can never grow
+/// unbounded while `get_pinned` remains strictly monotonic for `LeafNode::reads`!
+pub const DEFAULT_PINNED_DECODED_BUDGET_BYTES: usize = 16 * 1024 * 1024;
+
+type DecodedSegmentKey = (ObjectId, u32);
+
+/// ABA-safe, [`ObjectId`]-scoped dictionary `values` cache key for [`DictLowerer`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum DictCacheKey {
+    /// Dictionary `values` backed by `(object_id, segment_id)`.
+    Segment(ObjectId, u32),
+    /// Segment-less dictionary `values` backed by `(object_id, pinned_layout)`.
+    Layout(ObjectId, PinnedArcKey<dyn DynLayout>),
+}
+
 #[derive(Debug, Default)]
 struct DecodedCacheShard {
-    pinned: FxHashMap<u32, ArrayRef>,
-    transient: FxHashMap<u32, (ArrayRef, usize)>,
-    fifo: VecDeque<u32>,
+    pinned: FxHashMap<DecodedSegmentKey, (ArrayRef, usize)>,
+    transient: FxHashMap<DecodedSegmentKey, (ArrayRef, usize)>,
+    fifo: VecDeque<DecodedSegmentKey>,
 }
 
 /// Sharded scan-scoped singleflight cache of decoded Vortex `FlatLayout` segment arrays,
-/// keyed by `SegmentId` (`u32`).
+/// keyed by `(ObjectId, SegmentId)`.
 ///
 /// 32 independent `parking_lot::Mutex` shards eliminate cross-segment lock contention across 16+
 /// worker threads while guaranteeing that two workers hitting the same shared segment (e.g.,
-/// dictionary `values` or a coarse chunk spanning adjacent morsels) decode it once.
-/// Scan-wide retained segments (`pin == true`, such as dictionary `values`) remain pinned for the
-/// scan lifetime, while sub-chunk transient data segments (`pin == false`) are governed by a
-/// scan-wide byte budget (`transient_budget_bytes`) via FIFO eviction so active multi-worker nested
-/// subfields (`18 workers × 12 list subfields = 216` segments) never thrash on a fixed entry count.
+/// dictionary `values` or a coarse chunk spanning adjacent morsels) decode it once, and safely
+/// supporting multi-file scans sharing a single [`DecodedSegmentCache`].
+///
+/// Scan-wide retained segments (`pin == true`, such as dictionary `values`) enter the monotonic
+/// `pinned` tier up to `pinned_budget_bytes` ([`DEFAULT_PINNED_DECODED_BUDGET_BYTES`]) and fall
+/// back to the bounded `transient` tier when full so neither tier can ever grow unbounded.
 #[derive(Debug)]
 pub struct DecodedSegmentCache {
     shards: [Mutex<DecodedCacheShard>; DECODED_CACHE_SHARDS],
+    pinned_bytes: AtomicUsize,
+    pinned_budget_bytes: usize,
     transient_bytes: AtomicUsize,
     transient_budget_bytes: usize,
 }
@@ -68,21 +95,55 @@ impl Default for DecodedSegmentCache {
 }
 
 impl DecodedSegmentCache {
-    /// Creates an empty 32-shard `DecodedSegmentCache` with [`DEFAULT_TRANSIENT_DECODED_BUDGET_BYTES`].
+    /// Creates an empty 32-shard `DecodedSegmentCache` with [`DEFAULT_TRANSIENT_DECODED_BUDGET_BYTES`]
+    /// and [`DEFAULT_PINNED_DECODED_BUDGET_BYTES`].
     #[must_use]
     pub fn new() -> Self {
-        Self::with_transient_budget_bytes(DEFAULT_TRANSIENT_DECODED_BUDGET_BYTES)
+        Self::with_budgets(
+            DEFAULT_TRANSIENT_DECODED_BUDGET_BYTES,
+            DEFAULT_PINNED_DECODED_BUDGET_BYTES,
+        )
     }
 
     /// Creates an empty 32-shard `DecodedSegmentCache` bounded to `transient_budget_bytes` for
-    /// non-pinned (`pin == false`) decoded segment arrays.
+    /// non-pinned (`pin == false`) decoded segment arrays and [`DEFAULT_PINNED_DECODED_BUDGET_BYTES`]
+    /// for pinned segments.
     #[must_use]
     pub fn with_transient_budget_bytes(transient_budget_bytes: usize) -> Self {
+        Self::with_budgets(transient_budget_bytes, DEFAULT_PINNED_DECODED_BUDGET_BYTES)
+    }
+
+    /// Creates an empty 32-shard `DecodedSegmentCache` with explicit `transient_budget_bytes` and
+    /// `pinned_budget_bytes` ceilings.
+    #[must_use]
+    pub fn with_budgets(transient_budget_bytes: usize, pinned_budget_bytes: usize) -> Self {
         Self {
             shards: std::array::from_fn(|_| Mutex::new(DecodedCacheShard::default())),
+            pinned_bytes: AtomicUsize::new(0),
+            pinned_budget_bytes,
             transient_bytes: AtomicUsize::new(0),
             transient_budget_bytes,
         }
+    }
+
+    /// Returns the configured byte ceiling for pinned (`pin == true`) decoded segment arrays.
+    #[inline]
+    #[must_use]
+    pub const fn pinned_budget_bytes(&self) -> usize {
+        self.pinned_budget_bytes
+    }
+
+    /// Returns the total bytes currently held in pinned (`pin == true`) cache entries.
+    #[inline]
+    #[must_use]
+    pub fn pinned_bytes(&self) -> usize {
+        self.pinned_bytes.load(Ordering::Acquire)
+    }
+
+    /// Returns the current number of pinned (`pin == true`) entries across all 32 shards.
+    #[must_use]
+    pub fn pinned_len(&self) -> usize {
+        self.shards.iter().map(|s| s.lock().pinned.len()).sum()
     }
 
     /// Returns the configured byte budget for transient (`pin == false`) decoded segment arrays.
@@ -106,45 +167,86 @@ impl DecodedSegmentCache {
     }
 
     #[inline]
-    const fn shard_idx(segment_id: u32) -> usize {
-        ((segment_id.wrapping_mul(0x9E37_79B9)) >> 27) as usize
+    const fn shard_idx(key: DecodedSegmentKey) -> usize {
+        let mixed = key
+            .0
+            .0
+            .wrapping_mul(0x85EB_CA6B)
+            .wrapping_add(key.1.wrapping_mul(0x9E37_79B9));
+        (mixed >> 27) as usize
     }
 
-    /// Looks up a previously decoded segment array by `segment_id`.
+    fn try_reserve_pinned(&self, entry_bytes: usize) -> bool {
+        if entry_bytes > self.pinned_budget_bytes {
+            return false;
+        }
+        let mut cur = self.pinned_bytes.load(Ordering::Acquire);
+        loop {
+            let Some(next) = cur.checked_add(entry_bytes) else {
+                return false;
+            };
+            if next > self.pinned_budget_bytes {
+                return false;
+            }
+            match self.pinned_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Looks up a previously decoded segment array by `segment_id` (`ObjectId(0)`).
     #[must_use]
     pub fn get(&self, segment_id: u32) -> Option<ArrayRef> {
-        let guard = self.shards[Self::shard_idx(segment_id)].lock();
+        self.get_for_object(ObjectId(0), segment_id)
+    }
+
+    /// Looks up a previously decoded segment array by `(object_id, segment_id)`.
+    #[must_use]
+    pub fn get_for_object(&self, object_id: ObjectId, segment_id: u32) -> Option<ArrayRef> {
+        let key = (object_id, segment_id);
+        let guard = self.shards[Self::shard_idx(key)].lock();
         guard
             .pinned
-            .get(&segment_id)
-            .cloned()
-            .or_else(|| guard.transient.get(&segment_id).map(|(arr, _)| arr.clone()))
+            .get(&key)
+            .map(|(arr, _)| arr.clone())
+            .or_else(|| guard.transient.get(&key).map(|(arr, _)| arr.clone()))
     }
 
-    /// Looks up a pinned (non-evictable) decoded segment array by `segment_id`.
-    ///
-    /// Safe to query from [`scandal::plan::LeafNode::reads`] to suppress `IoRequest`s
-    /// monotonically, because pinned entries are never evicted during a scan.
+    /// Looks up a pinned (non-evictable) decoded segment array by `segment_id` (`ObjectId(0)`).
     #[must_use]
     pub fn get_pinned(&self, segment_id: u32) -> Option<ArrayRef> {
-        self.shards[Self::shard_idx(segment_id)]
-            .lock()
-            .pinned
-            .get(&segment_id)
-            .cloned()
+        self.get_pinned_for_object(ObjectId(0), segment_id)
     }
 
-    /// Inserts or returns the cached transient decoded segment array for `segment_id` (singleflight per shard).
+    /// Looks up a pinned (non-evictable) decoded segment array by `(object_id, segment_id)`.
+    ///
+    /// Safe to query from [`scandal::plan::LeafNode::reads`] to suppress `IoRequest`s
+    /// monotonically, because admitted `pinned` entries are never evicted during a scan.
+    #[must_use]
+    pub fn get_pinned_for_object(&self, object_id: ObjectId, segment_id: u32) -> Option<ArrayRef> {
+        let key = (object_id, segment_id);
+        self.shards[Self::shard_idx(key)]
+            .lock()
+            .pinned
+            .get(&key)
+            .map(|(arr, _)| arr.clone())
+    }
+
+    /// Inserts or returns the cached transient decoded segment array for `segment_id` (`ObjectId(0)`).
     pub fn get_or_try_insert_with<F>(&self, segment_id: u32, decode: F) -> VortexResult<ArrayRef>
     where
         F: FnOnce() -> VortexResult<ArrayRef>,
     {
-        self.get_or_try_insert_opts(segment_id, false, decode)
+        self.get_or_try_insert_for_object_opts(ObjectId(0), segment_id, false, decode)
     }
 
-    /// Inserts or returns the cached decoded segment array for `segment_id`, pinning scan-wide
-    /// segments (`pin == true`) and bounding transient sub-chunk segments (`pin == false`) via
-    /// byte-budgeted FIFO eviction.
+    /// Inserts or returns the cached decoded segment array for `segment_id` (`ObjectId(0)`).
     pub fn get_or_try_insert_opts<F>(
         &self,
         segment_id: u32,
@@ -154,31 +256,55 @@ impl DecodedSegmentCache {
     where
         F: FnOnce() -> VortexResult<ArrayRef>,
     {
-        let shard_idx = Self::shard_idx(segment_id);
+        self.get_or_try_insert_for_object_opts(ObjectId(0), segment_id, pin, decode)
+    }
+
+    /// Inserts or returns the cached decoded segment array for `(object_id, segment_id)`.
+    ///
+    /// When `pin == true`, admits the entry into the non-evictable `pinned` tier if within
+    /// `pinned_budget_bytes`; otherwise falls back to the FIFO-bounded `transient` tier so
+    /// `pinned_bytes` never exceeds `pinned_budget_bytes`.
+    pub fn get_or_try_insert_for_object_opts<F>(
+        &self,
+        object_id: ObjectId,
+        segment_id: u32,
+        pin: bool,
+        decode: F,
+    ) -> VortexResult<ArrayRef>
+    where
+        F: FnOnce() -> VortexResult<ArrayRef>,
+    {
+        let key = (object_id, segment_id);
+        let shard_idx = Self::shard_idx(key);
         let mut guard = self.shards[shard_idx].lock();
-        if let Some(existing) = guard.pinned.get(&segment_id) {
+        if let Some((existing, _)) = guard.pinned.get(&key) {
             return Ok(existing.clone());
         }
-        if let Some((existing, _)) = guard.transient.get(&segment_id) {
+        if let Some((existing, existing_bytes)) = guard.transient.get(&key) {
             let cloned = existing.clone();
-            if pin && let Some((moved, moved_bytes)) = guard.transient.remove(&segment_id) {
-                guard.fifo.retain(|&id| id != segment_id);
-                self.transient_bytes
-                    .fetch_sub(moved_bytes, Ordering::AcqRel);
-                guard.pinned.insert(segment_id, moved);
+            let bytes = *existing_bytes;
+            if pin && self.try_reserve_pinned(bytes) {
+                if let Some((moved, moved_bytes)) = guard.transient.remove(&key) {
+                    guard.fifo.retain(|&k| k != key);
+                    self.transient_bytes
+                        .fetch_sub(moved_bytes, Ordering::AcqRel);
+                    guard.pinned.insert(key, (moved, moved_bytes));
+                } else {
+                    self.pinned_bytes.fetch_sub(bytes, Ordering::AcqRel);
+                }
             }
             return Ok(cloned);
         }
 
         let decoded = decode()?;
-        if pin {
-            guard.pinned.insert(segment_id, decoded.clone());
-            return Ok(decoded);
-        }
-
         let entry_bytes = usize::try_from(decoded.nbytes())
             .unwrap_or(usize::MAX)
             .max(1);
+        if pin && self.try_reserve_pinned(entry_bytes) {
+            guard.pinned.insert(key, (decoded.clone(), entry_bytes));
+            return Ok(decoded);
+        }
+
         if entry_bytes > self.transient_budget_bytes {
             drop(guard);
             return Ok(decoded);
@@ -196,10 +322,8 @@ impl DecodedSegmentCache {
                 evicted_local.push(old_arr);
             }
         }
-        guard
-            .transient
-            .insert(segment_id, (decoded.clone(), entry_bytes));
-        guard.fifo.push_back(segment_id);
+        guard.transient.insert(key, (decoded.clone(), entry_bytes));
+        guard.fifo.push_back(key);
         drop(guard);
         drop(evicted_local);
 
@@ -238,7 +362,7 @@ impl DecodedSegmentCache {
 /// file-open zone pruning and per-morsel `bind_zone_stat` clone/slice `ArrayRef`s in $O(1)$.
 #[derive(Clone, Debug, Default)]
 pub struct PrebuiltZoneStatColumns {
-    pub col_dtype: Option<vortex_array::dtype::DType>,
+    pub col_dtype: Option<DType>,
     pub min_arr: Option<ArrayRef>,
     pub max_arr: Option<ArrayRef>,
     pub null_count_arr: Option<ArrayRef>,
@@ -250,17 +374,17 @@ type CachedSlotEntry = (LayoutRef, Option<LayoutRef>);
 type CachedChunkOffsetsEntry = (LayoutRef, Arc<[u64]>);
 type CachedNaturalWindowsEntry = (LayoutRef, Arc<[Range<u64>]>);
 type CachedListElementsEntry = (LayoutRef, Option<Arc<ScanQuery>>, Arc<Plan>);
-type CachedZonedAggFnsEntry = (LayoutRef, Arc<[vortex_array::aggregate_fn::AggregateFnRef]>);
+type CachedZonedAggFnsEntry = (LayoutRef, Arc<[AggregateFnRef]>);
 
 /// Concurrent cache of decoded `ZonedLayout` statistics tables and extracted [`ZoneStats`]
-/// keyed by `u32` `SegmentId`.
+/// keyed by `(ObjectId, SegmentId)`.
 ///
 /// Eliminates redundant FlatBuffer deserialization + `ZoneStats` extraction across morsels of a
 /// partitioned scan (e.g. `3,750` morsels $\times 3$ columns = `11,250` redundant decodes on
-/// `SF=10` `lineitem`) and across repeated queries on a cached Vortex file.
+/// `SF=10` `lineitem`) and across multi-file scans sharing a single [`VortexSharedState`].
 #[derive(Debug, Default)]
 pub struct DecodedZoneStatsCache {
-    entries: RwLock<FxHashMap<u32, CachedZoneStatsEntry>>,
+    entries: RwLock<FxHashMap<(ObjectId, u32), CachedZoneStatsEntry>>,
 }
 
 impl DecodedZoneStatsCache {
@@ -270,33 +394,60 @@ impl DecodedZoneStatsCache {
         Self::default()
     }
 
-    /// Returns `true` if `segment_id` is already cached.
+    /// Returns `true` if `segment_id` (`ObjectId(0)`) is already cached.
     #[must_use]
     pub fn contains(&self, segment_id: u32) -> bool {
-        self.entries.read().contains_key(&segment_id)
+        self.contains_for_object(ObjectId(0), segment_id)
     }
 
-    /// Looks up a cached `(StructArray, Arc<[ZoneStats]>)` by `segment_id`.
+    /// Returns `true` if `(object_id, segment_id)` is already cached.
+    #[must_use]
+    pub fn contains_for_object(&self, object_id: ObjectId, segment_id: u32) -> bool {
+        self.entries.read().contains_key(&(object_id, segment_id))
+    }
+
+    /// Looks up a cached `(StructArray, Arc<[ZoneStats]>)` by `segment_id` (`ObjectId(0)`).
     #[must_use]
     pub fn get(&self, segment_id: u32) -> Option<(StructArray, Arc<[ZoneStats]>)> {
+        self.get_for_object(ObjectId(0), segment_id)
+    }
+
+    /// Looks up a cached `(StructArray, Arc<[ZoneStats]>)` by `(object_id, segment_id)`.
+    #[must_use]
+    pub fn get_for_object(
+        &self,
+        object_id: ObjectId,
+        segment_id: u32,
+    ) -> Option<(StructArray, Arc<[ZoneStats]>)> {
         self.entries
             .read()
-            .get(&segment_id)
+            .get(&(object_id, segment_id))
             .map(|(st, zs, _)| (st.clone(), Arc::clone(zs)))
     }
 
-    /// Looks up the full cached `(StructArray, Arc<[ZoneStats]>, Arc<PrebuiltZoneStatColumns>)` entry.
+    /// Looks up the full cached `(StructArray, Arc<[ZoneStats]>, Arc<PrebuiltZoneStatColumns>)` entry (`ObjectId(0)`).
     #[must_use]
     pub fn get_full(
         &self,
         segment_id: u32,
     ) -> Option<(StructArray, Arc<[ZoneStats]>, Arc<PrebuiltZoneStatColumns>)> {
-        self.entries.read().get(&segment_id).cloned()
+        self.get_full_for_object(ObjectId(0), segment_id)
     }
 
-    /// Inserts a decoded `(StructArray, Arc<[ZoneStats]>)` under `segment_id`.
+    /// Looks up the full cached `(StructArray, Arc<[ZoneStats]>, Arc<PrebuiltZoneStatColumns>)` entry for `(object_id, segment_id)`.
+    #[must_use]
+    pub fn get_full_for_object(
+        &self,
+        object_id: ObjectId,
+        segment_id: u32,
+    ) -> Option<(StructArray, Arc<[ZoneStats]>, Arc<PrebuiltZoneStatColumns>)> {
+        self.entries.read().get(&(object_id, segment_id)).cloned()
+    }
+
+    /// Inserts a decoded `(StructArray, Arc<[ZoneStats]>)` under `segment_id` (`ObjectId(0)`).
     pub fn insert(&self, segment_id: u32, table: StructArray, stats: Arc<[ZoneStats]>) {
-        self.insert_with_prebuilt(
+        self.insert_with_prebuilt_for_object(
+            ObjectId(0),
             segment_id,
             table,
             stats,
@@ -304,7 +455,7 @@ impl DecodedZoneStatsCache {
         );
     }
 
-    /// Inserts a decoded `(StructArray, Arc<[ZoneStats]>, Arc<PrebuiltZoneStatColumns>)` under `segment_id`.
+    /// Inserts a decoded `(StructArray, Arc<[ZoneStats]>, Arc<PrebuiltZoneStatColumns>)` under `segment_id` (`ObjectId(0)`).
     pub fn insert_with_prebuilt(
         &self,
         segment_id: u32,
@@ -312,19 +463,31 @@ impl DecodedZoneStatsCache {
         stats: Arc<[ZoneStats]>,
         prebuilt: Arc<PrebuiltZoneStatColumns>,
     ) {
+        self.insert_with_prebuilt_for_object(ObjectId(0), segment_id, table, stats, prebuilt);
+    }
+
+    /// Inserts a decoded `(StructArray, Arc<[ZoneStats]>, Arc<PrebuiltZoneStatColumns>)` under `(object_id, segment_id)`.
+    pub fn insert_with_prebuilt_for_object(
+        &self,
+        object_id: ObjectId,
+        segment_id: u32,
+        table: StructArray,
+        stats: Arc<[ZoneStats]>,
+        prebuilt: Arc<PrebuiltZoneStatColumns>,
+    ) {
         self.entries
             .write()
-            .entry(segment_id)
+            .entry((object_id, segment_id))
             .or_insert((table, stats, prebuilt));
     }
 
-    /// Returns the number of distinct `SegmentId`s decoded into this cache.
+    /// Returns the number of distinct `(ObjectId, SegmentId)` entries decoded into this cache.
     #[must_use]
     pub fn len(&self) -> usize {
         self.entries.read().len()
     }
 
-    /// Returns `true` when zero `SegmentId`s are cached.
+    /// Returns `true` when zero entries are cached.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.read().is_empty()
@@ -352,20 +515,21 @@ fn encode_field_masks_key(field_masks: Option<&[FieldMask]>) -> NaturalWindowsMa
 /// cached decoded `ZonedLayout` statistics.
 #[derive(Debug)]
 pub struct VortexSharedState {
-    dict_values: RwLock<FxHashMap<usize, (ShareId, Arc<Plan>)>>,
+    dict_values: RwLock<FxHashMap<DictCacheKey, (ShareId, Arc<Plan>)>>,
     list_elements: RwLock<FxHashMap<(usize, ObjectId), Vec<CachedListElementsEntry>>>,
     slot_cache: RwLock<FxHashMap<(usize, usize), CachedSlotEntry>>,
     chunk_offsets: RwLock<FxHashMap<usize, CachedChunkOffsetsEntry>>,
     natural_windows: RwLock<FxHashMap<NaturalWindowsKey, CachedNaturalWindowsEntry>>,
     zoned_agg_fns: RwLock<FxHashMap<usize, CachedZonedAggFnsEntry>>,
     #[allow(clippy::mutable_key_type)]
-    zone_proof_cache: RwLock<FxHashMap<(u32, ExactBoundExpr), Mask>>,
+    zone_proof_cache: RwLock<FxHashMap<(ObjectId, u32, ExactBoundExpr), Mask>>,
     #[allow(clippy::mutable_key_type)]
     zone_prunable_filters: RwLock<FxHashMap<ExactBoundExpr, bool>>,
     decoded_segments: Arc<DecodedSegmentCache>,
     decoded_zone_stats: Arc<DecodedZoneStatsCache>,
-    canonical_slots: Arc<scandal::morsel::CanonicalSlots>,
-    preloaded_segments: FxHashMap<u32, vortex_array::buffer::BufferHandle>,
+    canonical_slots: Arc<CanonicalSlots>,
+    preloaded_segments: FxHashMap<u32, BufferHandle>,
+    preloaded_by_object: RwLock<FxHashMap<(ObjectId, u32), BufferHandle>>,
     max_morsel_rows: Option<u64>,
     skip_zone_evidence: bool,
     defer_canonical: bool,
@@ -386,9 +550,7 @@ impl VortexSharedState {
 
     /// Creates a `VortexSharedState` pre-populated with raw segment buffers covered by the initial footer read.
     #[must_use]
-    pub fn with_preloaded_segments(
-        preloaded_segments: FxHashMap<u32, vortex_array::buffer::BufferHandle>,
-    ) -> Self {
+    pub fn with_preloaded_segments(preloaded_segments: FxHashMap<u32, BufferHandle>) -> Self {
         Self {
             dict_values: RwLock::new(FxHashMap::default()),
             list_elements: RwLock::new(FxHashMap::default()),
@@ -400,11 +562,28 @@ impl VortexSharedState {
             zone_prunable_filters: RwLock::new(FxHashMap::default()),
             decoded_segments: Arc::new(DecodedSegmentCache::new()),
             decoded_zone_stats: Arc::new(DecodedZoneStatsCache::new()),
-            canonical_slots: Arc::new(scandal::morsel::CanonicalSlots::new()),
+            canonical_slots: Arc::new(CanonicalSlots::new()),
             preloaded_segments,
+            preloaded_by_object: RwLock::new(FxHashMap::default()),
             max_morsel_rows: None,
             skip_zone_evidence: false,
             defer_canonical: false,
+        }
+    }
+
+    /// Registers per-file `preloaded` tail segments under `object_id` so multiple files can safely
+    /// share a single [`Arc<VortexSharedState>`] without segment-ID collisions.
+    pub fn insert_preloaded_for_object(
+        &self,
+        object_id: ObjectId,
+        preloaded: FxHashMap<u32, BufferHandle>,
+    ) {
+        if preloaded.is_empty() {
+            return;
+        }
+        let mut guard = self.preloaded_by_object.write();
+        for (seg_id, handle) in preloaded {
+            guard.insert((object_id, seg_id), handle);
         }
     }
 
@@ -627,10 +806,7 @@ impl VortexSharedState {
     /// Memoizes a `ZonedLayout`'s aggregate function list across morsels so `ZonedLowerer` never
     /// allocates `layout.new_plan()` per morsel.
     #[must_use]
-    pub fn get_or_init_zoned_agg_fns(
-        &self,
-        layout: &LayoutRef,
-    ) -> Arc<[vortex_array::aggregate_fn::AggregateFnRef]> {
+    pub fn get_or_init_zoned_agg_fns(&self, layout: &LayoutRef) -> Arc<[AggregateFnRef]> {
         let key = Arc::as_ptr(layout) as *const () as usize;
         if let Some((_, cached)) = self.zoned_agg_fns.read().get(&key) {
             return Arc::clone(cached);
@@ -639,7 +815,7 @@ impl VortexSharedState {
             .new_plan()
             .ok()
             .and_then(|p| {
-                p.as_opt::<vortex_scan::plan::Zoned>()
+                p.as_opt::<ScanZonedPlan>()
                     .map(|z| Arc::clone(z.aggregate_fns()))
             })
             .unwrap_or_default();
@@ -650,20 +826,44 @@ impl VortexSharedState {
         Arc::clone(stored)
     }
 
-    /// Looks up a previously evaluated file-wide static zone proof mask by `(stats_seg_id, proof)`.
+    /// Looks up a previously evaluated file-wide static zone proof mask by `(stats_seg_id, proof)` (`ObjectId(0)`).
     #[must_use]
     #[allow(clippy::mutable_key_type)]
     pub fn get_zone_proof(&self, stats_seg_id: u32, proof: &ExactBoundExpr) -> Option<Mask> {
-        let key = (stats_seg_id, proof.clone());
+        self.get_zone_proof_for_object(ObjectId(0), stats_seg_id, proof)
+    }
+
+    /// Looks up a previously evaluated file-wide static zone proof mask by `(object_id, stats_seg_id, proof)`.
+    #[must_use]
+    #[allow(clippy::mutable_key_type)]
+    pub fn get_zone_proof_for_object(
+        &self,
+        object_id: ObjectId,
+        stats_seg_id: u32,
+        proof: &ExactBoundExpr,
+    ) -> Option<Mask> {
+        let key = (object_id, stats_seg_id, proof.clone());
         self.zone_proof_cache.read().get(&key).cloned()
     }
 
-    /// Stores a file-wide static zone proof mask keyed by `(stats_seg_id, proof)`.
+    /// Stores a file-wide static zone proof mask keyed by `(stats_seg_id, proof)` (`ObjectId(0)`).
     #[allow(clippy::mutable_key_type)]
     pub fn insert_zone_proof(&self, stats_seg_id: u32, proof: ExactBoundExpr, mask: Mask) {
+        self.insert_zone_proof_for_object(ObjectId(0), stats_seg_id, proof, mask);
+    }
+
+    /// Stores a file-wide static zone proof mask keyed by `(object_id, stats_seg_id, proof)`.
+    #[allow(clippy::mutable_key_type)]
+    pub fn insert_zone_proof_for_object(
+        &self,
+        object_id: ObjectId,
+        stats_seg_id: u32,
+        proof: ExactBoundExpr,
+        mask: Mask,
+    ) {
         self.zone_proof_cache
             .write()
-            .entry((stats_seg_id, proof))
+            .entry((object_id, stats_seg_id, proof))
             .or_insert(mask);
     }
 
@@ -693,10 +893,25 @@ impl VortexSharedState {
         prunable
     }
 
-    /// Looks up a preloaded raw segment buffer by `segment_id`.
+    /// Looks up a preloaded raw segment buffer by `segment_id` (falling back to single-file `preloaded_segments`).
     #[must_use]
-    pub fn get_preloaded(&self, segment_id: u32) -> Option<vortex_array::buffer::BufferHandle> {
+    pub fn get_preloaded(&self, segment_id: u32) -> Option<BufferHandle> {
         self.preloaded_segments.get(&segment_id).cloned()
+    }
+
+    /// Looks up a preloaded raw segment buffer by `(object_id, segment_id)`, checking per-object
+    /// registrations first and falling back to single-file `preloaded_segments`.
+    #[must_use]
+    pub fn get_preloaded_for_object(
+        &self,
+        object_id: ObjectId,
+        segment_id: u32,
+    ) -> Option<BufferHandle> {
+        self.preloaded_by_object
+            .read()
+            .get(&(object_id, segment_id))
+            .cloned()
+            .or_else(|| self.preloaded_segments.get(&segment_id).cloned())
     }
 
     /// Returns the shared [`DecodedSegmentCache`].
@@ -713,25 +928,25 @@ impl VortexSharedState {
 
     /// Returns the file-shared singleflight [`CanonicalSlots`] cache for dictionary values.
     #[must_use]
-    pub fn canonical_slots(&self) -> &Arc<scandal::morsel::CanonicalSlots> {
+    pub fn canonical_slots(&self) -> &Arc<CanonicalSlots> {
         &self.canonical_slots
     }
 
-    /// Looks up or initializes the `(ShareId, values_plan)` for a `DictLayout` pointer key.
+    /// Looks up or initializes the `(ShareId, values_plan)` for an ABA-safe, [`ObjectId`]-scoped [`DictCacheKey`].
     pub fn get_or_try_insert_dict<F>(
         &self,
-        layout_ptr: usize,
+        key: DictCacheKey,
         init: F,
     ) -> VortexResult<(ShareId, Arc<Plan>)>
     where
         F: FnOnce() -> VortexResult<(ShareId, Arc<Plan>)>,
     {
-        if let Some(existing) = self.dict_values.read().get(&layout_ptr).cloned() {
+        if let Some(existing) = self.dict_values.read().get(&key).cloned() {
             return Ok(existing);
         }
         let built = init()?;
         let mut guard = self.dict_values.write();
-        let entry = guard.entry(layout_ptr).or_insert_with(|| built.clone());
+        let entry = guard.entry(key).or_insert_with(|| built.clone());
         Ok(entry.clone())
     }
 }
@@ -1122,5 +1337,98 @@ impl VortexLowererRegistry {
             vortex_bail!("no VortexLayoutLowerer registered for layout id `{id}`");
         };
         lowerer.lower(layout, cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use vortex_array::ArrayContext;
+    use vortex_array::IntoArray;
+    use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::dtype::{DType, Nullability, PType};
+    use vortex_error::VortexResult;
+    use vortex_layout::LayoutRef;
+    use vortex_layout::layouts::flat::FlatLayout;
+    use vortex_layout::segments::SegmentId;
+    use vortex_session::registry::ReadContext;
+
+    use scandal::io::ObjectId;
+    use scandal::plan::{PinnedArcKey, Plan, ShareId};
+
+    use super::{DecodedSegmentCache, DictCacheKey, VortexSharedState};
+
+    #[test]
+    fn decoded_segment_cache_caps_pinned_budget_and_falls_back_to_transient() -> VortexResult<()> {
+        // Each 128-element i64 PrimitiveArray weighs 1,024 bytes.
+        // Pinned budget = 2,500 bytes (fits at most 2 pinned entries = 2,048 bytes).
+        // Transient budget = 2,500 bytes (fits at most 2 transient overflow entries = 2,048 bytes).
+        let cache = DecodedSegmentCache::with_budgets(2_500, 2_500);
+        for seg in 0..5_u32 {
+            let base = i64::from(seg) * 1_000;
+            let _ = cache.get_or_try_insert_for_object_opts(ObjectId(1), seg, true, || {
+                Ok(PrimitiveArray::from_iter(base..(base + 128)).into_array())
+            })?;
+        }
+
+        assert!(
+            cache.pinned_bytes() <= cache.pinned_budget_bytes(),
+            "pinned_bytes {} exceeded pinned_budget_bytes {}",
+            cache.pinned_bytes(),
+            cache.pinned_budget_bytes()
+        );
+        assert_eq!(cache.pinned_len(), 2);
+        assert!(cache.get_pinned_for_object(ObjectId(1), 0).is_some());
+        assert!(cache.get_pinned_for_object(ObjectId(1), 1).is_some());
+        // Overflow `pin = true` insertions fell back to `transient` (so `get_pinned` is `None` and
+        // `transient_bytes` stays within `transient_budget_bytes`).
+        assert!(cache.get_pinned_for_object(ObjectId(1), 2).is_none());
+        assert!(
+            cache.transient_bytes() <= cache.transient_budget_bytes(),
+            "transient_bytes {} exceeded transient_budget_bytes {}",
+            cache.transient_bytes(),
+            cache.transient_budget_bytes()
+        );
+        assert!(cache.transient_len() <= 2);
+
+        // ObjectId isolation: segment 0 on ObjectId(2) must NOT collide with ObjectId(1).
+        assert!(cache.get_for_object(ObjectId(2), 0).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn dict_cache_key_isolates_object_ids_and_pins_layout_arc() -> VortexResult<()> {
+        let state = VortexSharedState::new();
+        let dt = DType::Primitive(PType::I32, Nullability::NonNullable);
+        let dummy = || {
+            Arc::new(Plan::Concat {
+                row_count: 0,
+                dtype: dt.clone(),
+                children: Vec::new(),
+            })
+        };
+
+        let (s1, _) = state.get_or_try_insert_dict(DictCacheKey::Segment(ObjectId(1), 7), || {
+            Ok((ShareId(11), dummy()))
+        })?;
+        let (s2, _) = state.get_or_try_insert_dict(DictCacheKey::Segment(ObjectId(2), 7), || {
+            Ok((ShareId(22), dummy()))
+        })?;
+        assert_eq!(s1, ShareId(11));
+        assert_eq!(s2, ShareId(22));
+
+        let read_ctx = ReadContext::new(ArrayContext::empty().to_ids());
+        let layout: LayoutRef =
+            FlatLayout::new(4, dt.clone(), SegmentId::from(0_u32), read_ctx).into_layout();
+        let weak = Arc::downgrade(&layout);
+        let key = DictCacheKey::Layout(ObjectId(3), PinnedArcKey::new(layout));
+        let (s3, _) = state.get_or_try_insert_dict(key, || Ok((ShareId(33), dummy())))?;
+        assert_eq!(s3, ShareId(33));
+        assert!(
+            weak.upgrade().is_some(),
+            "DictCacheKey::Layout must keep LayoutRef pinned inside VortexSharedState"
+        );
+        Ok(())
     }
 }

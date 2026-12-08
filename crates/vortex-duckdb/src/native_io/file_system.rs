@@ -26,18 +26,19 @@ const MAX_IDLE_FILES: usize = 256;
 /// Reads objects through the file system of one query's client context, which outlives every
 /// read of the query.
 ///
-/// - **Local files** (`!is_remote_path(location)`): opened once with
-///   `FILE_FLAGS_READ | FILE_FLAGS_PARALLEL_ACCESS` and shared across concurrent reader threads via
-///   [`SharedLocalFsFile`] (`pread` / `OVERLAPPED` positional reads), bounded to [`MAX_IDLE_FILES`]
-///   LRU entries so 100-file ClickBench scans open each file once instead of thrashing `open`/`close`.
-/// - **Remote URLs** (`s3://`, `http://`, `gs://`, etc.): checked out exclusively per read from
-///   `idle` (up to [`MAX_IDLE_FILES`] LRU entries) so stateful HTTP/object-store handles are never
-///   shared concurrently across threads.
+/// - **Parallel-safe local handles**: when DuckDB's C++ `duckdb_vx_fs_is_local_parallel_safe`
+///   proves the opened `FileHandle` is a concrete uncompressed on-disk `LocalFileSystem` handle
+///   opened with `FILE_FLAGS_PARALLEL_ACCESS`, it is wrapped in [`SharedLocalFsFile`] (`pread` /
+///   `OVERLAPPED` positional reads) and shared across concurrent reader threads (bounded to
+///   [`MAX_IDLE_FILES`] LRU entries) so multi-file scans open each file once.
+/// - **All other handles** (remote URLs, custom virtual filesystems, compressed streams, pipes):
+///   checked out exclusively per read from `idle` (up to [`MAX_IDLE_FILES`] LRU entries) so
+///   stateful handles are never shared concurrently across threads.
 pub(crate) struct DuckDbFileSystem {
     client_context: ClientContextPtr,
-    /// Shared stateless positional-read handles for local files, least recently used first.
+    /// Shared stateless positional-read handles proven parallel-safe by C++, LRU first.
     local_shared: Mutex<VecDeque<(Arc<str>, Arc<SharedLocalFsFile>)>>,
-    /// Idle exclusive handles for remote URLs, least recently used first.
+    /// Idle exclusive handles for non-parallel-safe filesystems, LRU first.
     idle: Mutex<VecDeque<(Arc<str>, FsFile)>>,
 }
 
@@ -55,21 +56,19 @@ impl DuckDbFileSystem {
         }
     }
 
-    fn get_or_open_local(&self, location: &str) -> VortexResult<Arc<SharedLocalFsFile>> {
+    fn lookup_local_shared(&self, location: &str) -> Option<Arc<SharedLocalFsFile>> {
+        let mut local = self.local_shared.lock();
+        let at = local.iter().rposition(|(path, _)| &**path == location)?;
+        let handle = Arc::clone(&local[at].1);
+        if at + 1 < local.len()
+            && let Some(entry) = local.remove(at)
         {
-            let mut local = self.local_shared.lock();
-            if let Some(at) = local.iter().rposition(|(path, _)| &**path == location) {
-                let handle = Arc::clone(&local[at].1);
-                if at + 1 < local.len()
-                    && let Some(entry) = local.remove(at)
-                {
-                    local.push_back(entry);
-                }
-                return Ok(handle);
-            }
+            local.push_back(entry);
         }
+        Some(handle)
+    }
 
-        let opened = FsFile::open(self.client_context.0, location)?;
+    fn insert_local_shared(&self, location: &str, shared: SharedLocalFsFile) -> Arc<SharedLocalFsFile> {
         let (handle, duplicate, evicted) = {
             let mut local = self.local_shared.lock();
             if let Some(at) = local.iter().rposition(|(path, _)| &**path == location) {
@@ -79,9 +78,9 @@ impl DuckDbFileSystem {
                 {
                     local.push_back(entry);
                 }
-                (winner, Some(opened), None)
+                (winner, Some(shared), None)
             } else {
-                let shared = Arc::new(SharedLocalFsFile(opened));
+                let shared = Arc::new(shared);
                 local.push_back((Arc::from(location), Arc::clone(&shared)));
                 let evicted = (local.len() > MAX_IDLE_FILES).then(|| local.pop_front());
                 (shared, None, evicted)
@@ -89,7 +88,7 @@ impl DuckDbFileSystem {
         };
         drop(duplicate);
         drop(evicted);
-        Ok(handle)
+        handle
     }
 
     fn evict_local_on_err(&self, location: &str, broken: &Arc<SharedLocalFsFile>) {
@@ -103,20 +102,15 @@ impl DuckDbFileSystem {
         drop(removed);
     }
 
-    fn take_remote(&self, location: &str) -> VortexResult<FsFile> {
-        let idle = {
-            let mut idle = self.idle.lock();
-            idle.iter()
-                .rposition(|(path, _)| &**path == location)
-                .and_then(|at| idle.remove(at))
-        };
-        match idle {
-            Some((_, file)) => Ok(file),
-            None => FsFile::open(self.client_context.0, location),
-        }
+    fn take_idle_exclusive(&self, location: &str) -> Option<FsFile> {
+        let mut idle = self.idle.lock();
+        idle.iter()
+            .rposition(|(path, _)| &**path == location)
+            .and_then(|at| idle.remove(at))
+            .map(|(_, file)| file)
     }
 
-    fn give_back_remote(&self, location: &str, file: FsFile) {
+    fn give_back_exclusive(&self, location: &str, file: FsFile) {
         let closed = {
             let mut idle = self.idle.lock();
             idle.push_back((Arc::from(location), file));
@@ -125,33 +119,59 @@ impl DuckDbFileSystem {
         // Closing a file can take I/O, so it happens outside the lock.
         drop(closed);
     }
-}
 
-impl ObjectReader for DuckDbFileSystem {
-    fn read(&self, location: &str, read: ByteRead) -> VortexResult<ReadResult> {
-        if !crate::scan_v3::is_remote_path(location) {
-            let shared = self.get_or_open_local(location)?;
-            let result = read_with(
-                read,
-                || shared.0.size(),
-                |buffer, offset| shared.0.read(buffer, offset),
-            );
-            if result.is_err() {
-                self.evict_local_on_err(location, &shared);
-            }
-            return result;
+    fn read_shared(
+        &self,
+        location: &str,
+        shared: &Arc<SharedLocalFsFile>,
+        read: ByteRead,
+    ) -> VortexResult<ReadResult> {
+        let result = read_with(
+            read,
+            || shared.0.size(),
+            |buffer, offset| shared.0.read(buffer, offset),
+        );
+        if result.is_err() {
+            self.evict_local_on_err(location, shared);
         }
+        result
+    }
 
-        let file = self.take_remote(location)?;
+    fn read_exclusive(
+        &self,
+        location: &str,
+        file: FsFile,
+        read: ByteRead,
+    ) -> VortexResult<ReadResult> {
         let result = read_with(
             read,
             || file.size(),
             |buffer, offset| file.read(buffer, offset),
         );
         if result.is_ok() {
-            self.give_back_remote(location, file);
+            self.give_back_exclusive(location, file);
         }
         result
+    }
+}
+
+impl ObjectReader for DuckDbFileSystem {
+    fn read(&self, location: &str, read: ByteRead) -> VortexResult<ReadResult> {
+        if let Some(shared) = self.lookup_local_shared(location) {
+            return self.read_shared(location, &shared, read);
+        }
+        if let Some(file) = self.take_idle_exclusive(location) {
+            return self.read_exclusive(location, file, read);
+        }
+
+        let opened = FsFile::open(self.client_context.0, location)?;
+        match SharedLocalFsFile::try_from_fs_file(opened) {
+            Ok(shared) => {
+                let shared = self.insert_local_shared(location, shared);
+                self.read_shared(location, &shared, read)
+            }
+            Err(exclusive) => self.read_exclusive(location, exclusive, read),
+        }
     }
 }
 
@@ -163,15 +183,27 @@ unsafe impl Send for ClientContextPtr {}
 // SAFETY: see `Send`.
 unsafe impl Sync for ClientContextPtr {}
 
-/// A local-filesystem `FsFile` opened with `FILE_FLAGS_READ | FILE_FLAGS_PARALLEL_ACCESS` whose
+/// A `LocalFileSystem` `FsFile` proven by C++ (`duckdb_vx_fs_is_local_parallel_safe`) to be a
+/// concrete, uncompressed, on-disk handle opened with `FILE_FLAGS_PARALLEL_ACCESS`, whose
 /// positional `Read(buffer, nr_bytes, location)` (`pread` / `OVERLAPPED`) and `GetFileSize()` are
 /// stateless and safe to invoke concurrently across threads.
 struct SharedLocalFsFile(FsFile);
 
-// SAFETY: Constructed exclusively for local filesystem paths (`!is_remote_path(location)`), where
-// DuckDB's `LocalFileSystem` opens with `FILE_FLAGS_READ | FILE_FLAGS_PARALLEL_ACCESS` and services
-// positional `FileHandle::Read(buf, len, offset)` via stateless OS `pread` / `OVERLAPPED` `ReadFile`
-// without mutating file-cursor or per-handle state.
+impl SharedLocalFsFile {
+    fn try_from_fs_file(file: FsFile) -> Result<Self, FsFile> {
+        if file.is_local_parallel_safe() {
+            Ok(Self(file))
+        } else {
+            Err(file)
+        }
+    }
+}
+
+// SAFETY: Only constructed via `SharedLocalFsFile::try_from_fs_file`, which requires C++
+// `duckdb_vx_fs_is_local_parallel_safe` to prove the concrete `FileHandle` is backed by DuckDB's
+// `LocalFileSystem` (uncompressed, on-disk, opened with `FILE_FLAGS_PARALLEL_ACCESS`), where
+// positional `FileHandle::Read(buf, len, offset)` uses stateless OS `pread` / `OVERLAPPED`
+// `ReadFile` without mutating file-cursor or per-handle state.
 unsafe impl Sync for SharedLocalFsFile {}
 
 /// A file open through DuckDB's file system. Closed on drop.
@@ -200,6 +232,11 @@ impl FsFile {
             .peak_open_files
             .fetch_max(open, Ordering::Relaxed);
         Ok(Self(file))
+    }
+
+    fn is_local_parallel_safe(&self) -> bool {
+        // SAFETY: `self.0` is a live `VortexFsFile` opened by `duckdb_vx_fs_open`.
+        unsafe { cpp::duckdb_vx_fs_is_local_parallel_safe(self.0) }
     }
 
     fn size(&self) -> VortexResult<u64> {

@@ -858,12 +858,12 @@ fn duckdb_checked_div_rejected_from_dict_pushdown_and_safe_on_unreferenced_zero(
     let (codes_plan, _, _) = IoBackedArrayLeaf::new(obj_codes, 0, safe_codes_arr);
     let (payload_plan, _, _) = IoBackedArrayLeaf::new(obj_payload, 0, payload_arr);
 
-    let dict_plan = Arc::new(Plan::Dict {
-        codes: codes_plan,
-        values: Arc::clone(&vals_plan),
-        all_values_referenced: false,
-        share_id: ShareId(1),
-    });
+    let dict_plan = Arc::new(Plan::dict(
+        codes_plan,
+        Arc::clone(&vals_plan),
+        false,
+        ShareId(1),
+    ));
     let root_plan = Arc::new(Plan::Struct {
         row_count: 4,
         fields: Arc::new(TwoColTable {
@@ -908,12 +908,7 @@ fn duckdb_checked_div_rejected_from_dict_pushdown_and_safe_on_unreferenced_zero(
         row_count: 4,
         fields: Arc::new(TwoColTable {
             dtype: struct_dtype,
-            c0: Arc::new(Plan::Dict {
-                codes: zero_codes_plan,
-                values: vals_plan2,
-                all_values_referenced: false,
-                share_id: ShareId(2),
-            }),
+            c0: Arc::new(Plan::dict(zero_codes_plan, vals_plan2, false, ShareId(2))),
             c1: payload_plan2,
         }),
     });
@@ -997,12 +992,7 @@ fn clickhouse_ascii_lower_eq_pushes_to_dict_values_and_executes_in_emit_project(
         row_count: u64::try_from(num_rows).unwrap_or(0),
         fields: Arc::new(TwoColTable {
             dtype: struct_dtype.clone(),
-            c0: Arc::new(Plan::Dict {
-                codes: codes_plan,
-                values: vals_plan,
-                all_values_referenced: false,
-                share_id: ShareId(10),
-            }),
+            c0: Arc::new(Plan::dict(codes_plan, vals_plan, false, ShareId(10))),
             c1: payload_plan,
         }),
     });
@@ -1066,12 +1056,7 @@ fn clickhouse_ascii_lower_eq_pushes_to_dict_values_and_executes_in_emit_project(
         row_count: u64::try_from(num_rows).unwrap_or(0),
         fields: Arc::new(TwoColTable {
             dtype: struct_dtype,
-            c0: Arc::new(Plan::Dict {
-                codes: codes_plan2,
-                values: vals_plan2,
-                all_values_referenced: false,
-                share_id: ShareId(20),
-            }),
+            c0: Arc::new(Plan::dict(codes_plan2, vals_plan2, false, ShareId(20))),
             c1: payload_plan2,
         }),
     });

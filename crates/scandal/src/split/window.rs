@@ -16,7 +16,7 @@ use crate::io::{IoRequest, ObjectId};
 use crate::kernel::RowSet;
 use crate::plan::{
     DeleteSource, EvalCx, FieldMask, FieldMaskOps, FieldTable, IoCx, KeySlice, LeafNode, Plan,
-    ReadBuffers, SeekGranularity, SortOrder,
+    PreloadedDeletes, ReadBuffers, SeekGranularity, SortOrder,
 };
 
 /// Pre-resolved 0-I/O [`DeleteSource`] attached to `Split::plan` after coordinator delete resolution.
@@ -51,6 +51,87 @@ impl DeleteSource for ResolvedDeleteSource {
     ) -> BoxFuture<'_, VortexResult<RowSet>> {
         let out = surviving.intersect(&self.deleted);
         Box::pin(async move { Ok(out) })
+    }
+}
+
+/// Pre-resolved 0-I/O surviving-row [`DeleteSource`] (`PreloadedDeletes::Included`).
+#[derive(Clone, Debug)]
+pub struct ResolvedKeepDeleteSource {
+    keep: RowSet,
+}
+
+impl ResolvedKeepDeleteSource {
+    /// Wraps a resolved surviving-row `keep` `RowSet` so consumers evaluate `PreloadedDeletes::Included` in 0 I/O.
+    #[must_use]
+    pub const fn new(keep: RowSet) -> Self {
+        Self { keep }
+    }
+}
+
+impl DeleteSource for ResolvedKeepDeleteSource {
+    fn initial_keep(&self) -> Option<&RowSet> {
+        Some(&self.keep)
+    }
+
+    fn preloaded(&self) -> PreloadedDeletes<'_> {
+        PreloadedDeletes::Included(&self.keep)
+    }
+
+    fn fetch_deleted(
+        &self,
+        surviving: &RowSet,
+        _io: &mut IoCx<'_>,
+    ) -> BoxFuture<'_, VortexResult<RowSet>> {
+        let out = surviving.difference(&self.keep);
+        Box::pin(async move { Ok(out) })
+    }
+}
+
+/// [`DeleteSource`] restricted to a contiguous sub-window `[window.start .. window.end)` of `inner`,
+/// shifting row coordinates between local `0..win_len` and parent `window.start..window.end` on
+/// lazy `fetch_deleted` so lazy `Plan::Deleted` nodes are never stripped by [`WindowedPlan::slice`].
+#[derive(Debug)]
+pub struct WindowedDeleteSource {
+    inner: Arc<dyn DeleteSource>,
+    window: Range<u64>,
+}
+
+impl WindowedDeleteSource {
+    /// Creates a new `WindowedDeleteSource` projecting `window` from `inner`.
+    #[must_use]
+    pub const fn new(inner: Arc<dyn DeleteSource>, window: Range<u64>) -> Self {
+        Self { inner, window }
+    }
+}
+
+impl DeleteSource for WindowedDeleteSource {
+    fn fetch_deleted(
+        &self,
+        surviving: &RowSet,
+        io: &mut IoCx<'_>,
+    ) -> BoxFuture<'_, VortexResult<RowSet>> {
+        let win_len = self.window.end.saturating_sub(self.window.start);
+        let bounded = surviving.intersect(&RowSet::from_range(0..win_len));
+        if bounded.is_empty() {
+            return Box::pin(async { Ok(RowSet::empty()) });
+        }
+        let base = self.window.start;
+        let shifted = if base == 0 {
+            bounded
+        } else {
+            let runs: Vec<Range<u64>> = bounded
+                .to_runs_vec()
+                .into_iter()
+                .map(|r| (r.start + base)..(r.end + base))
+                .collect();
+            RowSet::from_ranges(runs)
+        };
+        let window = self.window.clone();
+        let fut = self.inner.fetch_deleted(&shifted, io);
+        Box::pin(async move {
+            let del_in_parent = fut.await?;
+            Ok(WindowedPlan::slice_row_set(&del_in_parent, &window))
+        })
     }
 }
 
@@ -211,27 +292,45 @@ impl WindowedPlan {
                 values,
                 share_id,
                 ..
-            } => Arc::new(Plan::Dict {
-                codes: Self::slice(codes, clamped),
-                values: Arc::clone(values),
-                all_values_referenced: false,
-                share_id: *share_id,
-            }),
+            } => Arc::new(Plan::dict(
+                Self::slice(codes, clamped),
+                Arc::clone(values),
+                false,
+                *share_id,
+            )),
             Plan::Indexed { data, .. } => Self::slice(data, clamped),
             Plan::Deleted { data, deletes } => {
                 let sliced_data = Self::slice(data, clamped.clone());
-                if let Some(mask) = deletes.initial_mask() {
-                    let local_del = Self::slice_row_set(mask, &clamped);
-                    if local_del.is_empty() {
-                        sliced_data
-                    } else {
-                        Arc::new(Plan::Deleted {
-                            data: sliced_data,
-                            deletes: Arc::new(ResolvedDeleteSource::new(local_del)),
-                        })
+                match deletes.preloaded() {
+                    PreloadedDeletes::Excluded(mask) => {
+                        let local_del = Self::slice_row_set(mask, &clamped);
+                        if local_del.is_empty() {
+                            sliced_data
+                        } else {
+                            Arc::new(Plan::Deleted {
+                                data: sliced_data,
+                                deletes: Arc::new(ResolvedDeleteSource::new(local_del)),
+                            })
+                        }
                     }
-                } else {
-                    sliced_data
+                    PreloadedDeletes::Included(keep) => {
+                        let local_keep = Self::slice_row_set(keep, &clamped);
+                        if local_keep.len() == win_len {
+                            sliced_data
+                        } else {
+                            Arc::new(Plan::Deleted {
+                                data: sliced_data,
+                                deletes: Arc::new(ResolvedKeepDeleteSource::new(local_keep)),
+                            })
+                        }
+                    }
+                    PreloadedDeletes::Lazy => Arc::new(Plan::Deleted {
+                        data: sliced_data,
+                        deletes: Arc::new(WindowedDeleteSource::new(
+                            Arc::clone(deletes),
+                            clamped,
+                        )),
+                    }),
                 }
             }
             Plan::Sequence(seq) => {
@@ -337,18 +436,12 @@ impl WindowedPlan {
     #[must_use]
     pub fn dtype(plan: &Plan) -> DType {
         match plan {
-            Plan::Concat { dtype, .. } | Plan::List { dtype, .. } => dtype.clone(),
+            Plan::Concat { dtype, .. }
+            | Plan::Dict { dtype, .. }
+            | Plan::List { dtype, .. } => dtype.clone(),
             Plan::Sequence(seq) => seq.dtype().clone(),
             Plan::Struct { fields, .. } => fields.dtype().clone(),
             Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => Self::dtype(data),
-            Plan::Dict { codes, values, .. } => {
-                let v_dt = Self::dtype(values);
-                if Self::dtype(codes).is_nullable() {
-                    v_dt.as_nullable()
-                } else {
-                    v_dt
-                }
-            }
             Plan::Nested(node) => node.dtype().clone(),
             Plan::Lazy(node) => node.dtype().clone(),
             Plan::Leaf(node) => node.dtype().clone(),
@@ -510,20 +603,26 @@ impl WindowedPlan {
 mod tests {
     use std::sync::Arc;
 
+    use futures::future::BoxFuture;
+    use vortex_array::ExecutionCtx;
+    use vortex_array::arrays::{ConstantArray, PrimitiveArray};
     use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
     use vortex_array::scalar::Scalar;
     use vortex_array::{ArrayRef, IntoArray};
     use vortex_error::VortexResult;
 
+    use crate::compile::{Blueprint, EvidenceEvaluator};
     use crate::io::{
         ByteRead, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler, ObjectId,
         ObjectIdentity, ObjectSpec, Priority, ReadTarget,
     };
     use crate::kernel::RowSet;
     use crate::plan::{
-        ConstantEvidenceSource, ConstantLeaf, EvalCx, FieldMask, FieldMaskOps, FieldTable,
-        LeafNode, Plan, ReadBuffers, SeekGranularity, ShareId,
+        ConstantEvidenceSource, ConstantLeaf, DeleteSource, EvalCx, FieldMask, FieldMaskOps,
+        FieldTable, IoCx, LeafNode, Plan, PreloadedDeletes, ReadBuffers, RowIdLeaf,
+        SeekGranularity, ShareId,
     };
+    use crate::scan::{OrderMode, Progress, Scan};
 
     use super::{ResolvedDeleteSource, WindowedPlan};
 
@@ -563,7 +662,7 @@ mod tests {
             _bufs: &ReadBuffers,
             _cx: &mut EvalCx<'_>,
         ) -> VortexResult<ArrayRef> {
-            Ok(vortex_array::arrays::ConstantArray::new(
+            Ok(ConstantArray::new(
                 Scalar::primitive(0_i64, Nullability::NonNullable),
                 usize::try_from(rows.len()).unwrap_or(0),
             )
@@ -616,12 +715,7 @@ mod tests {
             Scalar::utf8("AIR", Nullability::NonNullable),
             4,
         ))));
-        let dict_plan = Arc::new(Plan::Dict {
-            codes: codes_leaf,
-            values: cached_vals,
-            all_values_referenced: true,
-            share_id: ShareId(1),
-        });
+        let dict_plan = Arc::new(Plan::dict(codes_leaf, cached_vals, true, ShareId(1)));
         let indexed_plan = Arc::new(Plan::Indexed {
             data: dict_plan,
             evidence: Arc::new(ConstantEvidenceSource::new(1024, [])),
@@ -681,5 +775,89 @@ mod tests {
             ],
         });
         assert_eq!(WindowedPlan::discover_single_object(&multi), None);
+    }
+
+    #[derive(Debug)]
+    struct KeepOnlyDeleteSource {
+        keep: RowSet,
+    }
+
+    impl DeleteSource for KeepOnlyDeleteSource {
+        fn preloaded(&self) -> PreloadedDeletes<'_> {
+            PreloadedDeletes::Included(&self.keep)
+        }
+
+        fn fetch_deleted(
+            &self,
+            _surviving: &RowSet,
+            _io: &mut IoCx<'_>,
+        ) -> BoxFuture<'_, VortexResult<RowSet>> {
+            panic!("PreloadedDeletes::Included must not call fetch_deleted");
+        }
+    }
+
+    #[derive(Debug)]
+    struct LazyOddDeleteSource;
+
+    impl DeleteSource for LazyOddDeleteSource {
+        fn fetch_deleted(
+            &self,
+            surviving: &RowSet,
+            _io: &mut IoCx<'_>,
+        ) -> BoxFuture<'_, VortexResult<RowSet>> {
+            let odds: Vec<u64> = surviving
+                .to_runs_vec()
+                .into_iter()
+                .flatten()
+                .filter(|r| r % 2 == 1)
+                .collect();
+            Box::pin(async move { Ok(RowSet::from_indices(odds)) })
+        }
+    }
+
+    fn drain_scan_u64(plan: Arc<Plan>) -> Vec<u64> {
+        let u64_dt = DType::Primitive(PType::U64, Nullability::NonNullable);
+        let bp = Arc::new(Blueprint::project_all(&u64_dt, None));
+        let scan = Scan::open(plan, bp, OrderMode::RowOrdered);
+        let mut worker = scan.worker();
+        let mut ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
+        let mut out = Vec::new();
+        loop {
+            match worker.step().expect("step") {
+                Progress::Batch(arr) => {
+                    let prim = arr.execute::<PrimitiveArray>(&mut ctx).expect("prim");
+                    out.extend_from_slice(prim.as_slice::<u64>());
+                }
+                Progress::Yield => {}
+                Progress::Done => break,
+                Progress::Blocked(_) => panic!("unexpected block on 0-I/O test plan"),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn p0_4_windowed_plan_slice_preserves_preloaded_included_and_lazy_deletes() {
+        let base_leaf = Arc::new(Plan::Leaf(Arc::new(RowIdLeaf::new(0, 10))));
+
+        // 1. `PreloadedDeletes::Included` (`keep = {1, 4, 6, 8}`) sliced to `[3..9)`
+        //    must retain ONLY `{4, 6, 8}` (never silently strip `Plan::Deleted`!).
+        let included_plan = Arc::new(Plan::Deleted {
+            data: Arc::clone(&base_leaf),
+            deletes: Arc::new(KeepOnlyDeleteSource {
+                keep: RowSet::from_indices(vec![1, 4, 6, 8]),
+            }),
+        });
+        let sliced_included = WindowedPlan::slice(&included_plan, 3..9);
+        assert_eq!(drain_scan_u64(sliced_included), vec![4, 6, 8]);
+
+        // 2. `PreloadedDeletes::Lazy` (deletes odd parent rows `{1, 3, 5, 7, 9}`) sliced to `[3..8)`
+        //    must shift local `0..5` -> parent `3..8`, delete `{3, 5, 7}`, and emit `{4, 6}`!
+        let lazy_plan = Arc::new(Plan::Deleted {
+            data: base_leaf,
+            deletes: Arc::new(LazyOddDeleteSource),
+        });
+        let sliced_lazy = WindowedPlan::slice(&lazy_plan, 3..8);
+        assert_eq!(drain_scan_u64(sliced_lazy), vec![4, 6]);
     }
 }

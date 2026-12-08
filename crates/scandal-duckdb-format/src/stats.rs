@@ -1,10 +1,11 @@
 //! Sans-IO DuckDB RowGroup `EvidenceSource` (`BaseStatistics` zone pruning & 0-I/O aggregate folding).
 
+use std::fmt;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use parking_lot::RwLock;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use vortex_array::ArrayRef;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::dtype::DType;
@@ -15,11 +16,12 @@ use vortex_error::{VortexResult, vortex_err};
 use scandal::compile::ZoneStats;
 use scandal::io::{IoScheduler, ObjectId};
 use scandal::plan::{
-    AggRequest, EvidenceSource, FieldId, FieldMaskOps, IoCx, ZoneBounds, ZoneMask,
+    AggRequest, EvidenceCost, EvidenceSource, FieldId, FieldMaskOps, IoCx, ZoneBounds, ZoneMask,
 };
 
 use crate::catalog::{DuckDbColumnSegments, DuckDbStatsVecExt, DuckDbTableMeta};
 use crate::deser::{MetaReadError, MetadataBlockStore};
+use crate::header::DEFAULT_BLOCK_ALLOC_SIZE;
 use crate::plan::{
     PendingMetaBatch, complete_meta_blocks_batch, fetch_and_insert_meta_blocks,
     submit_meta_blocks_sync,
@@ -38,8 +40,8 @@ pub struct DuckDbRowGroupEvidence {
     col_cache: RwLock<FxHashMap<FieldId, Option<ZoneStats>>>,
 }
 
-impl std::fmt::Debug for DuckDbRowGroupEvidence {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for DuckDbRowGroupEvidence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DuckDbRowGroupEvidence")
             .field("table", &self.table.table_name)
             .field("row_group_idx", &self.row_group_idx)
@@ -182,6 +184,42 @@ impl EvidenceSource for DuckDbRowGroupEvidence {
         self.bounds.clone()
     }
 
+    fn evidence_cost(&self) -> EvidenceCost {
+        if self.object_id.is_none() {
+            return EvidenceCost::InMemory;
+        }
+        let Some(rg) = self.table.row_groups.get(self.row_group_idx) else {
+            return EvidenceCost::InMemory;
+        };
+        let col_cache = self.col_cache.read();
+        let mut missing_blocks = FxHashSet::default();
+        for (col_idx, ptr) in rg.column_pointers.iter().enumerate() {
+            if col_cache.contains_key(&FieldId(col_idx))
+                || self
+                    .table
+                    .has_cached_column_segments(self.row_group_idx, col_idx)
+            {
+                continue;
+            }
+            let bid = ptr.block_id();
+            if bid >= 0 && !self.meta_store.contains(bid) {
+                missing_blocks.insert(bid);
+            }
+        }
+        if missing_blocks.is_empty() {
+            EvidenceCost::InMemory
+        } else {
+            let block_bytes = self
+                .meta_store
+                .header()
+                .map_or(DEFAULT_BLOCK_ALLOC_SIZE, |h| h.active_db.block_alloc_size);
+            let block_usize = usize::try_from(block_bytes).unwrap_or(usize::MAX);
+            EvidenceCost::IoIndex {
+                estimated_bytes: missing_blocks.len().saturating_mul(block_usize),
+            }
+        }
+    }
+
     fn bind_zone_stat(
         &self,
         input: &BoundExpression,
@@ -277,5 +315,128 @@ impl EvidenceSource for DuckDbRowGroupEvidence {
                 })
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use bytes::Bytes;
+    use vortex_array::dtype::{DType, Nullability, PType};
+    use vortex_error::{VortexResult, vortex_err};
+
+    use scandal::io::ObjectId;
+    use scandal::plan::{EvidenceCost, EvidenceSource};
+
+    use crate::catalog::{DuckDbColumnDef, DuckDbRowGroupMeta, DuckDbTableMeta};
+    use crate::deser::{MetaBlockPointer, MetadataBlockStore};
+    use crate::header::DEFAULT_BLOCK_ALLOC_SIZE;
+    use crate::types::{DuckDbStatValue, DuckDbStats, DuckDbType};
+
+    use super::DuckDbRowGroupEvidence;
+
+    fn make_float_seg(has_null: bool, has_no_null: bool, min: f64, max: f64) -> DuckDbStats {
+        DuckDbStats {
+            has_null,
+            has_no_null,
+            distinct_count: 0,
+            min_val: Some(DuckDbStatValue::F64(min)),
+            max_val: Some(DuckDbStatValue::F64(max)),
+            min_is_exact: true,
+            max_is_exact: true,
+            max_string_length: None,
+        }
+    }
+
+    #[test]
+    fn duckdb_float_zone_stats_derives_zero_nan_count_and_suppresses_nan_bounds() -> VortexResult<()>
+    {
+        let f64_dt = DType::Primitive(PType::F64, Nullability::Nullable);
+
+        // 1. Finite float segments -> `nan_count == Some(0)` and `is_exact_constant()` works!
+        let const_seg = make_float_seg(false, true, 12.5, 12.5);
+        let const_zs =
+            DuckDbStats::merge_row_group_zone_stats(&[const_seg], &[], 1024, &f64_dt, false)
+                .ok_or_else(|| vortex_err!("constant float zone stats"))?;
+        assert_eq!(const_zs.nan_count, Some(0));
+        assert_eq!(const_zs.null_count, Some(0));
+        assert!(
+            const_zs.is_exact_constant(),
+            "non-NaN constant float RowGroup must satisfy is_exact_constant()"
+        );
+
+        // 2. Segment containing `NaN` in `max_val` (DuckDB orders `NaN > +Inf`) -> bounds
+        //    suppressed and `nan_count == None` so `NaN` rows are never dropped!
+        let nan_seg = make_float_seg(false, true, 1.0, f64::NAN);
+        let nan_zs =
+            DuckDbStats::merge_row_group_zone_stats(&[nan_seg], &[], 1024, &f64_dt, false)
+                .ok_or_else(|| vortex_err!("NaN float zone stats"))?;
+        assert_eq!(nan_zs.min, None);
+        assert_eq!(nan_zs.max, None);
+        assert_eq!(nan_zs.nan_count, None);
+        assert!(!nan_zs.is_exact);
+
+        // 3. `+0.0` min widened to `-0.0` marks `is_exact = false` while keeping `nan_count = Some(0)`.
+        let zero_seg = make_float_seg(false, true, 0.0, 0.0);
+        let zero_zs =
+            DuckDbStats::merge_row_group_zone_stats(&[zero_seg], &[], 1024, &f64_dt, false)
+                .ok_or_else(|| vortex_err!("zero float zone stats"))?;
+        assert_eq!(zero_zs.nan_count, Some(0));
+        assert!(!zero_zs.is_exact);
+        Ok(())
+    }
+
+    #[test]
+    fn duckdb_row_group_evidence_reports_io_cost_for_deferred_metadata_blocks() {
+        let col_dt = DType::Primitive(PType::I64, Nullability::NonNullable);
+        let struct_dt = DType::struct_([("a", col_dt.clone()), ("b", col_dt.clone())], Nullability::NonNullable);
+        let cols = vec![
+            DuckDbColumnDef {
+                name: "a".to_string(),
+                duckdb_type: DuckDbType::BigInt,
+                nullable: false,
+                vortex_dtype: col_dt.clone(),
+            },
+            DuckDbColumnDef {
+                name: "b".to_string(),
+                duckdb_type: DuckDbType::BigInt,
+                nullable: false,
+                vortex_dtype: col_dt,
+            },
+        ];
+        // Both columns point into unloaded metadata block 7 (`256 KiB`), deduplicating to 1 block read.
+        let rg = DuckDbRowGroupMeta {
+            row_start: 0,
+            tuple_count: 2048,
+            column_pointers: vec![MetaBlockPointer::new(7, 0), MetaBlockPointer::new(7, 128)],
+            delete_pointers: Vec::new(),
+            deleted_rows: None,
+        };
+        let table = Arc::new(DuckDbTableMeta::from_parts(
+            "main".to_string(),
+            "t".to_string(),
+            2048,
+            2048,
+            MetaBlockPointer::default(),
+            cols,
+            struct_dt,
+            vec![rg],
+        ));
+        let store = Arc::new(MetadataBlockStore::new(4088));
+
+        // With `object_id` attached and block 7 absent from `store`, cost is `IoIndex { 262_144 }`.
+        let ev = DuckDbRowGroupEvidence::new(Arc::clone(&table), Arc::clone(&store), 0)
+            .with_object_id(ObjectId(1));
+        assert_eq!(
+            ev.evidence_cost(),
+            EvidenceCost::IoIndex {
+                estimated_bytes: usize::try_from(DEFAULT_BLOCK_ALLOC_SIZE).unwrap_or(0),
+            }
+        );
+
+        // Once block 7 is loaded into `MetadataBlockStore`, cost drops to `EvidenceCost::InMemory`.
+        store.insert(7, Bytes::from_static(&[0_u8; 16]));
+        assert_eq!(ev.evidence_cost(), EvidenceCost::InMemory);
     }
 }

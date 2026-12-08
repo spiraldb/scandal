@@ -18,8 +18,7 @@ use std::ops::Range;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Weak;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::Context;
 use std::task::Poll;
 
@@ -187,6 +186,7 @@ pub(crate) struct SharedV3TableScan {
     file_set: HashSet<ObjectPath>,
     files: TableScanFiles,
     init: AsyncOnceCell<InitializedTableScan>,
+    active_streams: Arc<AtomicUsize>,
 }
 
 impl SharedV3TableScan {
@@ -214,17 +214,27 @@ impl SharedV3FileScans {
         let fingerprint = execution_fingerprint(&args);
         let mut guard = slot.lock();
         guard.retain(|weak| weak.strong_count() > 0);
-        for weak in guard.iter() {
-            if let Some(existing) = weak.upgrade()
+        let mut found = None;
+        guard.retain(|weak| {
+            let Some(existing) = weak.upgrade() else {
+                return false;
+            };
+            if found.is_none()
                 && existing.execution_fingerprint == fingerprint
                 && existing.cache_scope.matches(args.cache_scope)
             {
                 let mut seen = existing.seen_partitions.lock();
                 if seen.insert(args.partition) {
+                    let full = seen.len() >= existing.num_partitions;
                     drop(seen);
-                    return existing;
+                    found = Some(existing);
+                    return !full;
                 }
             }
+            true
+        });
+        if let Some(existing) = found {
+            return existing;
         }
 
         let table_scan = try_build_table_scan(&args);
@@ -244,7 +254,9 @@ impl SharedV3FileScans {
             table_scan,
             seen_partitions: Mutex::new(seen),
         });
-        guard.push(Arc::downgrade(&fresh));
+        if num_partitions > 1 {
+            guard.push(Arc::downgrade(&fresh));
+        }
         fresh
     }
 
@@ -478,6 +490,7 @@ fn try_build_table_scan(args: &SharedV3AttachArgs<'_>) -> Option<Arc<SharedV3Tab
         file_set,
         files,
         init: AsyncOnceCell::new(),
+        active_streams: Arc::new(AtomicUsize::new(0)),
     }))
 }
 
@@ -538,16 +551,34 @@ pub(crate) async fn open_shared_v3_table_worker(
             map_batch,
         )
     } else {
+        struct ActiveStreamGuard {
+            scan: Arc<Scan>,
+            active_streams: Arc<AtomicUsize>,
+        }
+        impl Drop for ActiveStreamGuard {
+            fn drop(&mut self) {
+                if self.active_streams.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    self.scan.cancel();
+                }
+            }
+        }
+        table_scan.active_streams.fetch_add(1, Ordering::AcqRel);
+        let guard = ActiveStreamGuard {
+            scan: Arc::clone(&active.scan),
+            active_streams: Arc::clone(&table_scan.active_streams),
+        };
         let worker = active.scan.worker();
-        let cancel_on_drop = num_partitions == 1;
         ScanV3ArrayStream::new(
             Arc::clone(&active.scan),
             worker,
             Arc::clone(&active.io_poller),
             active.scan_dtype.clone(),
-            cancel_on_drop,
+            false,
         )
-        .map(move |chunk| chunk.and_then(&map_batch))
+        .map(move |chunk| {
+            let _keep_guard = &guard;
+            chunk.and_then(&map_batch)
+        })
         .boxed()
     };
 

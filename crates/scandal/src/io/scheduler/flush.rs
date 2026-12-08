@@ -1,0 +1,362 @@
+//! Swap-buffer `IoSession` flush, `EntryState::Held` & `gap_slabs` zero-I/O hits, and seed promotion.
+
+use std::mem;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use smallvec::SmallVec;
+use vortex_error::vortex_err;
+
+use crate::budget::DetachPolicy;
+use crate::io::object::ObjectId;
+use crate::io::scope::IoScope;
+use crate::io::session::{CompletionSink, IoSession};
+use crate::io::types::{ByteRead, IoIntent, MemoryPlacement};
+
+use super::IoScheduler;
+use super::demand::{Demand, DemandEntry, DemandKey, EntryState, FetchWaiter, ImmediateHit};
+
+impl IoScheduler {
+    /// Flushes staged submits and releases from `session` into per-object shards using swap-buffers.
+    ///
+    /// Hits against `EntryState::Held` resolve synchronously into `session` (`0` extra physical I/O!).
+    /// Groups consecutive submits targeting the same `ObjectId` into a single `shard.demand.lock()`
+    /// acquisition so 5,000-column `ReadBatch` flushes take 1 lock instead of 5,000!
+    pub fn flush(&self, session: &mut IoSession, scope: Option<&IoScope>) {
+        if session.submits.is_empty() && session.releases.is_empty() {
+            return;
+        }
+
+        mem::swap(&mut session.submits, &mut session.flushing);
+        mem::swap(&mut session.releases, &mut session.releasing);
+
+        let scope_id = session.scope_id();
+        let session_id = session.id();
+        let mut newly_formable = false;
+
+        // 1. Process staged releases grouped by consecutive `ObjectId`.
+        if !session.releasing.is_empty() {
+            let reg = self.registry.read();
+            let mut r_idx = 0;
+            while r_idx < session.releasing.len() {
+                let obj = session.releasing[r_idx].0.object;
+                let run_start = r_idx;
+                while r_idx < session.releasing.len() && session.releasing[r_idx].0.object == obj {
+                    r_idx += 1;
+                }
+                if let Some(shard) = reg.by_id.get(&obj) {
+                    let mut demand = shard.demand.lock();
+                    let mut released_held_bytes = 0usize;
+                    let mut any_removed_held = false;
+                    for &(target, placement) in &session.releasing[run_start..r_idx] {
+                        let norm = demand.normalize_read(target.read);
+                        let (removed_held, freed_host) =
+                            Self::release_scope_on_entry(&mut demand, (norm, placement), scope_id);
+                        any_removed_held |= removed_held;
+                        released_held_bytes = released_held_bytes.saturating_add(freed_host);
+                    }
+                    drop(demand);
+                    if released_held_bytes > 0 {
+                        self.held_host_bytes
+                            .0
+                            .fetch_sub(released_held_bytes, Ordering::Relaxed);
+                    }
+                    if any_removed_held && self.formable_len.0.load(Ordering::Acquire) > 0 {
+                        newly_formable = true;
+                    }
+                }
+            }
+            session.releasing.clear();
+        }
+
+        // 2. Process staged submits grouped by consecutive `ObjectId` (1 shard lock per object run!).
+        if !session.flushing.is_empty() {
+            let fetch_cnt = session
+                .flushing
+                .iter()
+                .filter(|(r, _)| r.intent.delivers_completion())
+                .count();
+            if fetch_cnt > 0 {
+                session
+                    .flushed_fetches
+                    .fetch_add(fetch_cnt, Ordering::Release);
+            }
+            let reg = self.registry.read();
+            let mut immediate_hits: SmallVec<[ImmediateHit; 4]> = SmallVec::new();
+            let mut touched_this_flush: SmallVec<[ObjectId; 4]> = SmallVec::new();
+            let mut idx = 0;
+
+            while idx < session.flushing.len() {
+                let obj_id = session.flushing[idx].0.target.object;
+                let run_start = idx;
+                while idx < session.flushing.len()
+                    && session.flushing[idx].0.target.object == obj_id
+                {
+                    idx += 1;
+                }
+                let run_end = idx;
+
+                let Some(shard) = reg.by_id.get(&obj_id) else {
+                    for (req, batch_opt) in session.flushing[run_start..run_end].iter_mut() {
+                        if req.intent.delivers_completion() {
+                            immediate_hits.push((
+                                req.request_id,
+                                batch_opt.take(),
+                                Err(Arc::new(vortex_err!("Unregistered ObjectId {:?}", obj_id))),
+                            ));
+                        }
+                    }
+                    continue;
+                };
+
+                if let Some(sc) = scope
+                    && !touched_this_flush.contains(&obj_id)
+                {
+                    touched_this_flush.push(obj_id);
+                    sc.record_touched(obj_id);
+                }
+
+                let mut shard_has_seeds = false;
+                {
+                    let mut demand = shard.demand.lock();
+                    let run_len = run_end - run_start;
+                    let has_coalesce = shard.spec.coalesce.is_some();
+                    demand.entries.reserve(run_len);
+                    if has_coalesce {
+                        demand.wanted_ranges.reserve(run_len);
+                    }
+
+                    for (req_ref, batch_opt) in session.flushing[run_start..run_end].iter_mut() {
+                        let req = *req_ref;
+                        let placement = req.placement();
+                        if matches!(req.intent, IoIntent::Prefetch)
+                            && let Some(budget) = &self.budget
+                            && !budget.allows_prefetch_for(req.target.read.len(), placement)
+                        {
+                            continue;
+                        }
+
+                        let norm_read = demand.normalize_read(req.target.read);
+                        let req_align = norm_read.alignment();
+                        let d_key: DemandKey = (norm_read, placement);
+
+                        let Demand {
+                            in_flight_count,
+                            entries,
+                            wanted_ranges,
+                            wanted_sorted,
+                            seeds,
+                            gap_slabs,
+                            ..
+                        } = &mut *demand;
+
+                        if let Some(entry) = entries.get_mut(&d_key) {
+                            if req_align > entry.alignment {
+                                entry.alignment = req_align;
+                                if has_coalesce
+                                    && let ByteRead::Range { offset, len, .. } = norm_read
+                                    && matches!(entry.state, EntryState::Wanted { .. })
+                                {
+                                    *wanted_sorted = false;
+                                    wanted_ranges.push((placement, offset, len, entry.alignment));
+                                }
+                            }
+
+                            if req.scope_retain() && !entry.shared_scopes.contains(&scope_id) {
+                                entry.shared_scopes.push(scope_id);
+                            }
+
+                            match &mut entry.state {
+                                EntryState::Held { buffer, .. } => {
+                                    if req.intent.delivers_completion() {
+                                        let buf_clone = buffer.clone();
+                                        let should_evict_held = entry.shared_scopes.is_empty()
+                                            && (entry.retainers.is_empty()
+                                                || (entry.retainers.len() == 1
+                                                    && entry.retainers[0] == scope_id));
+                                        if should_evict_held {
+                                            if placement == MemoryPlacement::Host {
+                                                self.held_host_bytes
+                                                    .0
+                                                    .fetch_sub(buf_clone.len(), Ordering::Relaxed);
+                                            }
+                                            let _ = entries.remove(&d_key);
+                                        } else {
+                                            entry.retainers.retain(|s| *s != scope_id);
+                                        }
+                                        immediate_hits.push((
+                                            req.request_id,
+                                            batch_opt.take(),
+                                            Ok(buf_clone),
+                                        ));
+                                    } else if !entry.retainers.contains(&scope_id) {
+                                        entry.retainers.push(scope_id);
+                                    }
+                                }
+                                EntryState::InFlight { .. } => {
+                                    if req.intent.delivers_completion() {
+                                        let sink = match batch_opt.take() {
+                                            Some((batch, slot)) => {
+                                                CompletionSink::Batch { batch, slot }
+                                            }
+                                            None => {
+                                                CompletionSink::Inbox(Arc::clone(&session.inbox))
+                                            }
+                                        };
+                                        entry.fetches.push(FetchWaiter {
+                                            session_id,
+                                            scope_id,
+                                            request_id: req.request_id,
+                                            sink,
+                                        });
+                                    } else if !entry.retainers.contains(&scope_id) {
+                                        entry.retainers.push(scope_id);
+                                    }
+                                }
+                                EntryState::Wanted { seed_key } => {
+                                    if req.intent.delivers_completion() {
+                                        let sink = match batch_opt.take() {
+                                            Some((batch, slot)) => {
+                                                CompletionSink::Batch { batch, slot }
+                                            }
+                                            None => {
+                                                CompletionSink::Inbox(Arc::clone(&session.inbox))
+                                            }
+                                        };
+                                        entry.fetches.push(FetchWaiter {
+                                            session_id,
+                                            scope_id,
+                                            request_id: req.request_id,
+                                            sink,
+                                        });
+                                    } else if !entry.retainers.contains(&scope_id) {
+                                        entry.retainers.push(scope_id);
+                                    }
+
+                                    if let Some(new_prio) = req.intent.seed_priority() {
+                                        let should_upgrade = match *seed_key {
+                                            None => true,
+                                            Some((old_prio, _)) => new_prio < old_prio,
+                                        };
+                                        if should_upgrade {
+                                            let seq = self
+                                                .next_seed_seq
+                                                .0
+                                                .fetch_add(1, Ordering::Relaxed);
+                                            let key = (new_prio, seq);
+                                            seeds[new_prio as usize].push_back((seq, d_key));
+                                            *seed_key = Some(key);
+                                            shard_has_seeds =
+                                                *in_flight_count < shard.spec.concurrency;
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            // Fast path: check recently completed coalesced gap slabs before
+                            // issuing a second physical read over bytes already read in Wave 1!
+                            if req.intent.delivers_completion()
+                                && let ByteRead::Range {
+                                    offset,
+                                    len,
+                                    alignment,
+                                } = norm_read
+                                && let Some(end) = offset.checked_add(u64::from(len))
+                                && let Some(slab) = gap_slabs.iter().rev().find(|s| {
+                                    s.placement == placement && s.offset <= offset && end <= s.end
+                                })
+                            {
+                                let rel_start =
+                                    usize::try_from(offset - slab.offset).unwrap_or(0);
+                                let rel_end = rel_start.saturating_add(len as usize);
+                                if rel_end <= slab.buffer.len() {
+                                    let detach = DetachPolicy::should_detach(
+                                        len as usize,
+                                        slab.buffer.len(),
+                                    );
+                                    let sliced = DetachPolicy::slice_handle(
+                                        &slab.buffer,
+                                        rel_start..rel_end,
+                                        alignment,
+                                        detach,
+                                    );
+                                    immediate_hits.push((
+                                        req.request_id,
+                                        batch_opt.take(),
+                                        Ok(sliced),
+                                    ));
+                                    continue;
+                                }
+                            }
+
+                            let seed_key = req.intent.seed_priority().map(|prio| {
+                                let seq = self.next_seed_seq.0.fetch_add(1, Ordering::Relaxed);
+                                let key = (prio, seq);
+                                seeds[prio as usize].push_back((seq, d_key));
+                                shard_has_seeds = *in_flight_count < shard.spec.concurrency;
+                                key
+                            });
+
+                            let mut fetches = SmallVec::new();
+                            let mut retainers = SmallVec::new();
+                            let mut shared_scopes = SmallVec::new();
+                            if req.scope_retain() {
+                                shared_scopes.push(scope_id);
+                            }
+                            if req.intent.delivers_completion() {
+                                let sink = match batch_opt.take() {
+                                    Some((batch, slot)) => CompletionSink::Batch { batch, slot },
+                                    None => CompletionSink::Inbox(Arc::clone(&session.inbox)),
+                                };
+                                fetches.push(FetchWaiter {
+                                    session_id,
+                                    scope_id,
+                                    request_id: req.request_id,
+                                    sink,
+                                });
+                            } else {
+                                retainers.push(scope_id);
+                            }
+
+                            if has_coalesce && let ByteRead::Range { offset, len, .. } = norm_read {
+                                if let Some(&(last_plc, last_off, last_len, _)) =
+                                    wanted_ranges.last()
+                                    && (placement, offset, len) < (last_plc, last_off, last_len)
+                                {
+                                    *wanted_sorted = false;
+                                }
+                                wanted_ranges.push((placement, offset, len, req_align));
+                            }
+
+                            entries.insert(
+                                d_key,
+                                DemandEntry {
+                                    alignment: req_align,
+                                    state: EntryState::Wanted { seed_key },
+                                    fetches,
+                                    retainers,
+                                    shared_scopes,
+                                },
+                            );
+                        }
+                    }
+                }
+
+                if shard_has_seeds {
+                    self.enqueue_formable(shard);
+                    newly_formable = true;
+                }
+            }
+
+            session.flushing.clear();
+
+            for (req_id, batch_slot, res) in immediate_hits {
+                session.deliver_immediate(req_id, batch_slot, res);
+            }
+        }
+
+        if newly_formable {
+            let _ = self.driver_queue.notify_all();
+        }
+    }
+}

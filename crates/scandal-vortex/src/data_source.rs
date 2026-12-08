@@ -43,6 +43,7 @@ use vortex_session::VortexSession;
 use vortex_utils::parallelism::get_available_parallelism;
 
 use crate::query_plan::{VortexLazyTableFile, VortexQueryPlan};
+use crate::registry::DecodedSegmentCache;
 
 #[derive(Debug)]
 struct PollerWakeBridge(WaitQueue);
@@ -749,6 +750,7 @@ impl VortexV3DataSource {
             let limits = self.session.scan_io_limits().unwrap_or_default();
             let scheduler = Arc::new(IoScheduler::new(limits, Some(budget)));
             let io_driver = Arc::new(VortexReadAtDriver::new());
+            let shared_decoded_cache = Arc::new(DecodedSegmentCache::new());
             let mut lazy_files = Vec::with_capacity(selected_files.len());
             for (_, entry) in &selected_files {
                 let object_id = io_driver.register_on(
@@ -763,6 +765,7 @@ impl VortexV3DataSource {
                     self.session.clone(),
                     Arc::clone(&query_plan),
                 )
+                .with_decoded_cache(Arc::clone(&shared_decoded_cache))
                 .with_known_file_size(entry.byte_size)
                 .with_row_filter(
                     scan_request.row_range.clone(),

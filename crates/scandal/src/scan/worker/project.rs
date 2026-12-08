@@ -1,13 +1,23 @@
 //! Lease dispatch, project/decode phase, async node polling, and struct-level aggregate folding.
 
+use std::mem;
+
 use vortex_array::aggregate_fn::fns::count::Count;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
+use vortex_array::arrays::ChunkedArray;
 use vortex_array::dtype::Nullability;
+use vortex_array::IntoArray;
+use vortex_error::{vortex_bail, vortex_err};
+use vortex_session::VortexSession;
 
 use super::*;
+use crate::plan::{Emit, ScanQuery};
 use crate::scan::compute::dtype_contains_list;
+use crate::scan::group_by::{
+    build_zone_folded_group_batch, finalize_zone_agg_partials, try_fold_constant_zone_group,
+};
 
 impl Worker {
     pub(super) fn spawn_delete_task(
@@ -23,8 +33,8 @@ impl Worker {
     pub(super) fn spawn_lazy_task(
         &self,
         lazy: Arc<dyn LazyNode>,
-        query: Arc<crate::plan::ScanQuery>,
-    ) -> PinnedNodeFuture<dyn LazyNode, Arc<crate::plan::ScanQuery>, VortexResult<Arc<Plan>>> {
+        query: Arc<ScanQuery>,
+    ) -> PinnedNodeFuture<dyn LazyNode, Arc<ScanQuery>, VortexResult<Arc<Plan>>> {
         PinnedNodeFuture::new(lazy, query, &self.scheduler, |node, q, io_cx| {
             node.expand_query(q, io_cx)
         })
@@ -93,7 +103,7 @@ impl Worker {
                             && !waiter.has_advanced()
                         {
                             self.frontier.finish_scout();
-                            vortex_error::vortex_bail!(
+                            vortex_bail!(
                                 "DeleteSource::fetch_deleted returned Poll::Pending with zero I/O submitted or in flight"
                             );
                         }
@@ -110,11 +120,12 @@ impl Worker {
                             row_range,
                             data,
                             satisfaction,
+                            retained_evidence,
                             live_rows,
                             ..
                         } = pending
                         else {
-                            vortex_error::vortex_bail!("PendingNode variant mismatch");
+                            vortex_bail!("PendingNode variant mismatch");
                         };
                         let surviving = live_rows.difference(&deleted);
                         if surviving.is_empty() {
@@ -123,11 +134,7 @@ impl Worker {
                             return Ok(true);
                         }
                         self.frontier.push_lease_with_satisfaction(
-                            Lease {
-                                row_range,
-                                live_rows: surviving,
-                                plan: data,
-                            },
+                            Lease::with_evidence(row_range, surviving, data, retained_evidence),
                             satisfaction,
                         );
                         self.frontier.finish_scout();
@@ -145,7 +152,7 @@ impl Worker {
                             && !waiter.has_advanced()
                         {
                             self.frontier.finish_scout();
-                            vortex_error::vortex_bail!(
+                            vortex_bail!(
                                 "LazyNode::expand returned Poll::Pending with zero I/O submitted or in flight"
                             );
                         }
@@ -161,10 +168,11 @@ impl Worker {
                         let PendingNode::ScoutLazy {
                             row_range,
                             satisfaction,
+                            retained_evidence,
                             ..
                         } = pending
                         else {
-                            vortex_error::vortex_bail!("PendingNode variant mismatch");
+                            vortex_bail!("PendingNode variant mismatch");
                         };
                         let expanded_rows = expanded.row_count();
                         if expanded_rows == 0 {
@@ -184,7 +192,8 @@ impl Worker {
                                         Arc::clone(seq),
                                         SeekGranularity::Row,
                                     )
-                                    .with_satisfaction(satisfaction),
+                                    .with_satisfaction(satisfaction)
+                                    .with_retained_evidence(retained_evidence),
                                 );
                                 self.adopt_concat_run(run);
                             } else if let Plan::Concat { children, .. } = expanded.as_ref()
@@ -196,16 +205,18 @@ impl Worker {
                                         children.clone(),
                                         SeekGranularity::Row,
                                     )
-                                    .with_satisfaction(satisfaction),
+                                    .with_satisfaction(satisfaction)
+                                    .with_retained_evidence(retained_evidence),
                                 );
                                 self.adopt_concat_run(run);
                             } else {
-                                self.frontier.push_scout_with_satisfaction(
+                                self.frontier.push_scout_with_context(
                                     Scout {
                                         row_range: effective_range,
                                         plan: expanded,
                                     },
                                     satisfaction,
+                                    retained_evidence,
                                 );
                             }
                         }
@@ -223,7 +234,7 @@ impl Worker {
                             && !self.scheduler.has_pending_io()
                             && !waiter.has_advanced()
                         {
-                            vortex_error::vortex_bail!(
+                            vortex_bail!(
                                 "DeleteSource::fetch_deleted returned Poll::Pending with zero I/O submitted or in flight"
                             );
                         }
@@ -237,7 +248,7 @@ impl Worker {
                             mut state, data, ..
                         } = pending
                         else {
-                            vortex_error::vortex_bail!("PendingNode variant mismatch");
+                            vortex_bail!("PendingNode variant mismatch");
                         };
                         state.lease.live_rows = state.lease.live_rows.difference(&deleted);
                         if state.lease.live_rows.is_empty() {
@@ -263,7 +274,7 @@ impl Worker {
                             && !self.scheduler.has_pending_io()
                             && !waiter.has_advanced()
                         {
-                            vortex_error::vortex_bail!(
+                            vortex_bail!(
                                 "LazyNode::expand returned Poll::Pending with zero I/O submitted or in flight"
                             );
                         }
@@ -274,7 +285,7 @@ impl Worker {
                     Poll::Ready(Err(e)) => return Err(e),
                     Poll::Ready(Ok(expanded)) => {
                         let PendingNode::LeaseLazy { mut state, .. } = pending else {
-                            vortex_error::vortex_bail!("PendingNode variant mismatch");
+                            vortex_bail!("PendingNode variant mismatch");
                         };
                         state.lease.plan = expanded;
                         self.start_lease(state, false)?;
@@ -291,7 +302,7 @@ impl Worker {
                             && !self.scheduler.has_pending_io()
                             && !waiter.has_advanced()
                         {
-                            vortex_error::vortex_bail!(
+                            vortex_bail!(
                                 "NestedNode::execute returned Poll::Pending with zero I/O submitted or in flight"
                             );
                         }
@@ -310,13 +321,13 @@ impl Worker {
                             ..
                         } = pending
                         else {
-                            vortex_error::vortex_bail!("PendingNode variant mismatch");
+                            vortex_bail!("PendingNode variant mismatch");
                         };
                         state.nested_cache.push((current_key, arr));
-                        if let Some((next_ptr, next_rows, next_masks, next_node)) = remaining.pop()
+                        if let Some((next_path, next_rows, next_masks, next_node)) = remaining.pop()
                         {
                             let next_task = self.spawn_nested_task(
-                                next_node,
+                                Arc::clone(next_node.arc()),
                                 next_rows.clone(),
                                 next_masks.clone(),
                             );
@@ -324,7 +335,7 @@ impl Worker {
                                 state,
                                 carried_bufs,
                                 remaining,
-                                current_key: (next_ptr, next_rows, next_masks),
+                                current_key: (next_path, next_rows, next_masks),
                                 task: next_task,
                                 continuation,
                             };
@@ -377,7 +388,7 @@ impl Worker {
                             && !self.scheduler.has_pending_io()
                             && !waiter.has_advanced()
                         {
-                            vortex_error::vortex_bail!(
+                            vortex_bail!(
                                 "EvidenceSource::bind_zone_stat returned Poll::Pending with zero I/O submitted or in flight"
                             );
                         }
@@ -391,11 +402,12 @@ impl Worker {
                             state,
                             target,
                             offsets_plan,
+                            rem_offsets,
                             carried_bufs,
                             ..
                         } = pending
                         else {
-                            vortex_error::vortex_bail!("PendingNode variant mismatch");
+                            vortex_bail!("PendingNode variant mismatch");
                         };
                         if pruned_zones > 0 {
                             self.stats.zones_pruned_static += pruned_zones;
@@ -405,6 +417,7 @@ impl Worker {
                             state,
                             target,
                             offsets_plan,
+                            rem_offsets,
                             pruned_rows,
                             &carried_bufs,
                             false,
@@ -431,13 +444,35 @@ impl Worker {
             }
             return Ok(());
         }
+        let global_range = state.lease.row_range.clone();
+        if !self.prune_live_rows_with_retained_evidence(
+            &global_range,
+            &mut state.lease.live_rows,
+            &mut state.lease.lease_evidence,
+        )? {
+            if let Some(guard) = state.span_guard.take() {
+                drop(guard);
+            } else {
+                self.output.mark_pruned(state.lease.row_range);
+            }
+            return Ok(());
+        }
 
         loop {
             let cur_plan = Arc::clone(&state.lease.plan);
             match cur_plan.as_ref() {
                 Plan::Deleted { data, deletes } => {
-                    if let Some(init) = deletes.initial_mask() {
-                        state.lease.live_rows = state.lease.live_rows.difference(init);
+                    let preloaded = match deletes.preloaded() {
+                        PreloadedDeletes::Included(keep) => {
+                            Some(state.lease.live_rows.intersect(keep))
+                        }
+                        PreloadedDeletes::Excluded(init) => {
+                            Some(state.lease.live_rows.difference(init))
+                        }
+                        PreloadedDeletes::Lazy => None,
+                    };
+                    if let Some(surviving) = preloaded {
+                        state.lease.live_rows = surviving;
                         if state.lease.live_rows.is_empty() {
                             if let Some(guard) = state.span_guard.take() {
                                 drop(guard);
@@ -518,6 +553,7 @@ impl Worker {
                         &cur_plan,
                         state.lease.live_rows,
                         &state.satisfaction,
+                        &state.lease.lease_evidence,
                     )?;
                     return Ok(());
                 }
@@ -540,6 +576,7 @@ impl Worker {
                         &cur_plan,
                         state.lease.live_rows,
                         &state.satisfaction,
+                        &state.lease.lease_evidence,
                     )?;
                     return Ok(());
                 }
@@ -747,14 +784,18 @@ impl Worker {
             true,
             &mut uncached_nested,
         )?;
-        if let Some((first_ptr, first_rows, first_masks, first_node)) = uncached_nested.pop() {
-            let task = self.spawn_nested_task(first_node, first_rows.clone(), first_masks.clone());
+        if let Some((first_path, first_rows, first_masks, first_node)) = uncached_nested.pop() {
+            let task = self.spawn_nested_task(
+                Arc::clone(first_node.arc()),
+                first_rows.clone(),
+                first_masks.clone(),
+            );
             let est_bytes = bufs.total_bytes();
             let pending = PendingNode::LeaseNested {
                 state,
                 carried_bufs: bufs.clone(),
                 remaining: uncached_nested,
-                current_key: (first_ptr, first_rows, first_masks),
+                current_key: (first_path, first_rows, first_masks),
                 task,
                 continuation: LeaseNestedContinuation::DecodeLease,
             };
@@ -770,7 +811,7 @@ impl Worker {
         &self,
         state: &LeaseState,
     ) -> VortexResult<Option<(Arc<Plan>, DType)>> {
-        let crate::plan::Emit::GroupBy { keys, aggs } = &self.blueprint.emit else {
+        let Emit::GroupBy { keys, aggs } = &self.blueprint.emit else {
             return Ok(None);
         };
         if keys.len() != 1 || !aggs.is_empty() {
@@ -855,14 +896,18 @@ impl Worker {
             false,
             &mut uncached_nested,
         )?;
-        if let Some((first_ptr, first_rows, first_masks, first_node)) = uncached_nested.pop() {
-            let task = self.spawn_nested_task(first_node, first_rows.clone(), first_masks.clone());
+        if let Some((first_path, first_rows, first_masks, first_node)) = uncached_nested.pop() {
+            let task = self.spawn_nested_task(
+                Arc::clone(first_node.arc()),
+                first_rows.clone(),
+                first_masks.clone(),
+            );
             let est_bytes = bufs.total_bytes();
             let pending = PendingNode::LeaseNested {
                 state,
                 carried_bufs: bufs.clone(),
                 remaining: uncached_nested,
-                current_key: (first_ptr, first_rows, first_masks),
+                current_key: (first_path, first_rows, first_masks),
                 task,
                 continuation: LeaseNestedContinuation::DistinctDictValues {
                     values_plan,
@@ -949,25 +994,84 @@ impl Worker {
         Ok(())
     }
 
+    pub(super) fn finish_terminal_empty_unnest(&mut self, mut state: LeaseState) -> VortexResult<()> {
+        if !state.pending_unnest_subpages.is_empty() {
+            let mut chunks = mem::take(&mut state.pending_unnest_subpages);
+            let batch = if chunks.len() == 1 {
+                chunks.remove(0)
+            } else {
+                let dtype = chunks[0].dtype().clone();
+                ChunkedArray::try_new(chunks, dtype)?.into_array()
+            };
+            let span_guard = state.span_guard.take();
+            return self.stage_folded_batch(state.lease.row_range, span_guard, batch);
+        }
+        if let Some(guard) = state.span_guard.take() {
+            drop(guard);
+        } else {
+            self.output.mark_pruned(state.lease.row_range);
+        }
+        Ok(())
+    }
+
+    fn on_empty_unnest_page(
+        &mut self,
+        mut state: LeaseState,
+        target: super::unnest::UnnestListTarget,
+        rem_offsets: Option<Box<super::unnest::UnnestOffsetsPlan>>,
+        bufs: &ReadBuffers,
+        is_lookahead: bool,
+    ) -> VortexResult<()> {
+        if let Some(next_offsets) = rem_offsets {
+            state.nested_cache.clear();
+            return self.after_unnest_offsets_resolved(
+                state,
+                target,
+                *next_offsets,
+                bufs,
+                is_lookahead,
+            );
+        }
+        self.finish_terminal_empty_unnest(state)
+    }
+
     pub(super) fn after_unnest_offsets_resolved(
         &mut self,
         state: LeaseState,
         target: super::unnest::UnnestListTarget,
-        offsets_plan: super::unnest::UnnestOffsetsPlan,
+        mut offsets_plan: super::unnest::UnnestOffsetsPlan,
         bufs: &ReadBuffers,
         is_lookahead: bool,
     ) -> VortexResult<()> {
+        if self.cancelled.load(Ordering::Acquire) || self.output.is_done() {
+            return self.finish_terminal_empty_unnest(state);
+        }
         let Some(cu) = self.blueprint.compiled_unnest().cloned() else {
-            vortex_error::vortex_bail!("Internal error: unnest phase on non-Unnest Blueprint");
+            vortex_bail!("Internal error: unnest phase on non-Unnest Blueprint");
         };
-        if !offsets_plan.raw_elem_rows.is_empty() && !cu.elem_conjuncts.is_empty() {
+        let has_elem_or_post_filter = !cu.elem_conjuncts.is_empty()
+            || self
+                .blueprint
+                .unnest_spec()
+                .is_some_and(|s| s.post_filter.is_some());
+        let page_raw_rows = if has_elem_or_post_filter {
+            self.chunking.max_rows().saturating_mul(4)
+        } else {
+            self.chunking.max_rows()
+        };
+        let Some(page_offsets) = offsets_plan.take_next_page(page_raw_rows) else {
+            return self.finish_terminal_empty_unnest(state);
+        };
+        let rem_offsets = (!offsets_plan.is_exhausted()).then(|| Box::new(offsets_plan));
+
+        if !page_offsets.raw_elem_rows.is_empty() && !cu.elem_conjuncts.is_empty() {
             let elem_conjuncts = snapshot_elem_conjuncts(&cu.elem_conjuncts, &self.session);
             let sync_res = {
                 let mut io_cx =
                     IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
                 super::unnest::try_prune_elem_zones_sync(
                     &target.elements,
-                    &offsets_plan.raw_elem_rows,
+                    &page_offsets.raw_elem_rows,
                     &elem_conjuncts,
                     &mut io_cx,
                     &mut self.exec_ctx,
@@ -982,7 +1086,8 @@ impl Worker {
                     return self.after_unnest_elem_zones_pruned(
                         state,
                         target,
-                        offsets_plan,
+                        page_offsets,
+                        rem_offsets,
                         surv_rows,
                         bufs,
                         is_lookahead,
@@ -992,14 +1097,15 @@ impl Worker {
                 None => {
                     let task = self.spawn_unnest_elem_zones_task(
                         Arc::clone(&target.elements),
-                        offsets_plan.raw_elem_rows.clone(),
+                        page_offsets.raw_elem_rows.clone(),
                         elem_conjuncts,
                     );
                     let est_bytes = bufs.total_bytes();
                     let pending = PendingNode::UnnestElemZones {
                         state,
                         target,
-                        offsets_plan,
+                        offsets_plan: page_offsets,
+                        rem_offsets,
                         carried_bufs: bufs.clone(),
                         task,
                     };
@@ -1008,83 +1114,66 @@ impl Worker {
                 }
             }
         }
-        let raw_rows = offsets_plan.raw_elem_rows.clone();
+        let raw_rows = page_offsets.raw_elem_rows.clone();
         self.after_unnest_elem_zones_pruned(
             state,
             target,
-            offsets_plan,
+            page_offsets,
+            rem_offsets,
             raw_rows,
             bufs,
             is_lookahead,
         )
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub(super) fn after_unnest_elem_zones_pruned(
         &mut self,
-        mut state: LeaseState,
+        state: LeaseState,
         target: super::unnest::UnnestListTarget,
         offsets_plan: super::unnest::UnnestOffsetsPlan,
+        rem_offsets: Option<Box<super::unnest::UnnestOffsetsPlan>>,
         elem_rows: RowSet,
         bufs: &ReadBuffers,
         is_lookahead: bool,
     ) -> VortexResult<()> {
         let Some(cu) = self.blueprint.compiled_unnest().cloned() else {
-            vortex_error::vortex_bail!("Internal error: unnest phase on non-Unnest Blueprint");
+            vortex_bail!("Internal error: unnest phase on non-Unnest Blueprint");
         };
         if elem_rows.is_empty() {
             if !offsets_plan.has_any_synth_null {
-                if let Some(guard) = state.span_guard.take() {
-                    drop(guard);
-                } else {
-                    self.output.mark_pruned(state.lease.row_range);
-                }
-                return Ok(());
+                return self.on_empty_unnest_page(state, target, rem_offsets, bufs, is_lookahead);
             }
             let raw_elem_dtype = target
                 .list_dtype
                 .as_list_element_opt()
                 .map(|d| d.as_ref().clone())
-                .ok_or_else(|| {
-                    vortex_error::vortex_err!("expected List DType on UnnestListTarget")
-                })?;
+                .ok_or_else(|| vortex_err!("expected List DType on UnnestListTarget"))?;
             let keep_synth_nulls = super::unnest::synth_null_passes_elem_filter(
                 &raw_elem_dtype,
                 &cu.elem_conjuncts,
                 &mut self.exec_ctx,
             )?;
             if !keep_synth_nulls {
-                if let Some(guard) = state.span_guard.take() {
-                    drop(guard);
-                } else {
-                    self.output.mark_pruned(state.lease.row_range);
-                }
-                return Ok(());
+                return self.on_empty_unnest_page(state, target, rem_offsets, bufs, is_lookahead);
             }
-            let Some(final_plan) =
+            let Some(mut final_plan) =
                 super::unnest::build_unnest_final_plan(&offsets_plan, RowSet::empty(), None, true)?
             else {
-                if let Some(guard) = state.span_guard.take() {
-                    drop(guard);
-                } else {
-                    self.output.mark_pruned(state.lease.row_range);
-                }
-                return Ok(());
+                return self.on_empty_unnest_page(state, target, rem_offsets, bufs, is_lookahead);
             };
+            final_plan.remaining_offsets = rem_offsets;
             return self
                 .start_unnest_project_phase(state, target, final_plan, bufs, is_lookahead);
         }
 
         if cu.elem_conjuncts.is_empty() {
-            let Some(final_plan) =
+            let Some(mut final_plan) =
                 super::unnest::build_unnest_final_plan(&offsets_plan, elem_rows, None, true)?
             else {
-                if let Some(guard) = state.span_guard.take() {
-                    drop(guard);
-                } else {
-                    self.output.mark_pruned(state.lease.row_range);
-                }
-                return Ok(());
+                return self.on_empty_unnest_page(state, target, rem_offsets, bufs, is_lookahead);
             };
+            final_plan.remaining_offsets = rem_offsets;
             return self
                 .start_unnest_project_phase(state, target, final_plan, bufs, is_lookahead);
         }
@@ -1093,23 +1182,26 @@ impl Worker {
             state,
             target,
             offsets_plan,
+            rem_offsets,
             elem_rows,
             bufs,
             is_lookahead,
         )
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub(super) fn start_unnest_elem_filter_phase(
         &mut self,
         state: LeaseState,
         target: super::unnest::UnnestListTarget,
         offsets_plan: super::unnest::UnnestOffsetsPlan,
+        rem_offsets: Option<Box<super::unnest::UnnestOffsetsPlan>>,
         elem_rows: RowSet,
         bufs: &ReadBuffers,
         is_lookahead: bool,
     ) -> VortexResult<()> {
         let Some(cu) = self.blueprint.compiled_unnest().cloned() else {
-            vortex_error::vortex_bail!("Internal error: unnest phase on non-Unnest Blueprint");
+            vortex_bail!("Internal error: unnest phase on non-Unnest Blueprint");
         };
         if state.has_ready_unresolved_lists(
             &self.blueprint,
@@ -1129,6 +1221,7 @@ impl Worker {
                     target,
                     offsets_plan,
                     elem_rows,
+                    rem_offsets,
                 },
             );
             self.push_ready_compute(work, est_bytes);
@@ -1154,6 +1247,7 @@ impl Worker {
                 LeasePhase::UnnestElemFilter {
                     target,
                     offsets_plan,
+                    rem_offsets,
                     elem_rows,
                 },
                 missing,
@@ -1165,23 +1259,26 @@ impl Worker {
             state,
             target,
             offsets_plan,
+            rem_offsets,
             elem_rows,
             bufs,
             is_lookahead,
         )
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub(super) fn finish_unnest_elem_filter_io(
         &mut self,
         state: LeaseState,
         target: super::unnest::UnnestListTarget,
         offsets_plan: super::unnest::UnnestOffsetsPlan,
+        rem_offsets: Option<Box<super::unnest::UnnestOffsetsPlan>>,
         elem_rows: RowSet,
         bufs: &ReadBuffers,
         is_lookahead: bool,
     ) -> VortexResult<()> {
         let Some(cu) = self.blueprint.compiled_unnest().cloned() else {
-            vortex_error::vortex_bail!("Internal error: unnest phase on non-Unnest Blueprint");
+            vortex_bail!("Internal error: unnest phase on non-Unnest Blueprint");
         };
         if state.has_ready_unresolved_lists(
             &self.blueprint,
@@ -1201,6 +1298,7 @@ impl Worker {
                     target,
                     offsets_plan,
                     elem_rows,
+                    rem_offsets,
                 },
             );
             self.push_ready_compute(work, est_bytes);
@@ -1226,6 +1324,7 @@ impl Worker {
                 LeasePhase::UnnestElemFilter {
                     target,
                     offsets_plan,
+                    rem_offsets,
                     elem_rows,
                 },
                 missing,
@@ -1244,6 +1343,7 @@ impl Worker {
                 target,
                 offsets_plan,
                 elem_rows,
+                rem_offsets,
             },
         );
         self.push_ready_compute(work, est_bytes);
@@ -1271,7 +1371,7 @@ impl Worker {
         is_lookahead: bool,
     ) -> VortexResult<()> {
         let Some(cu) = self.blueprint.compiled_unnest().cloned() else {
-            vortex_error::vortex_bail!("Internal error: unnest phase on non-Unnest Blueprint");
+            vortex_bail!("Internal error: unnest phase on non-Unnest Blueprint");
         };
 
         let parent_has_lists = !cu.masks.parent_masks.is_empty()
@@ -1355,14 +1455,18 @@ impl Worker {
                 &mut uncached_nested,
             )?;
         }
-        if let Some((first_ptr, first_rows, first_masks, first_node)) = uncached_nested.pop() {
-            let task = self.spawn_nested_task(first_node, first_rows.clone(), first_masks.clone());
+        if let Some((first_path, first_rows, first_masks, first_node)) = uncached_nested.pop() {
+            let task = self.spawn_nested_task(
+                Arc::clone(first_node.arc()),
+                first_rows.clone(),
+                first_masks.clone(),
+            );
             let est_bytes = bufs.total_bytes();
             let pending = PendingNode::LeaseNested {
                 state,
                 carried_bufs: bufs.clone(),
                 remaining: uncached_nested,
-                current_key: (first_ptr, first_rows, first_masks),
+                current_key: (first_path, first_rows, first_masks),
                 task,
                 continuation: LeaseNestedContinuation::UnnestDecode { target, final_plan },
             };
@@ -1592,7 +1696,7 @@ impl Worker {
             let Plan::Indexed { data, evidence } = resolved.leaf_plan.as_ref() else {
                 return Ok(false);
             };
-            if !matches!(evidence.evidence_cost(), EvidenceCost::InMemory) {
+            if !matches!(evidence.zone_stat_cost(), EvidenceCost::InMemory) {
                 return Ok(false);
             }
             let bounds = evidence.zone_bounds();
@@ -1665,7 +1769,7 @@ impl Worker {
         if state.lease.live_rows.is_empty() || fields.validity()?.is_some() {
             return Ok(false);
         }
-        let crate::plan::Emit::GroupBy { keys, aggs } = self.blueprint.emit.clone() else {
+        let Emit::GroupBy { keys, aggs } = self.blueprint.emit.clone() else {
             return Ok(false);
         };
         if keys.len() != 1 || keys[0].dtype().is_float() {
@@ -1691,7 +1795,7 @@ impl Worker {
         else {
             return Ok(false);
         };
-        if !matches!(key_ev.evidence_cost(), EvidenceCost::InMemory) {
+        if !matches!(key_ev.zone_stat_cost(), EvidenceCost::InMemory) {
             return Ok(false);
         }
         let bounds = key_ev.zone_bounds();
@@ -1797,7 +1901,7 @@ impl Worker {
             let Plan::Indexed { data, evidence } = resolved.leaf_plan.as_ref() else {
                 return Ok(false);
             };
-            if !matches!(evidence.evidence_cost(), EvidenceCost::InMemory)
+            if !matches!(evidence.zone_stat_cost(), EvidenceCost::InMemory)
                 || evidence.zone_bounds() != bounds
             {
                 return Ok(false);
@@ -1846,10 +1950,8 @@ impl Worker {
                 .map(|opt| opt.as_ref().and_then(|v| v.get(z)).cloned().flatten())
                 .collect();
             let mut folded_this_zone = None;
-            if let Some(fin_aggs) =
-                crate::scan::group_by::finalize_zone_agg_partials(&aggs, &zone_partials)?
-            {
-                folded_this_zone = crate::scan::group_by::try_fold_constant_zone_group(
+            if let Some(fin_aggs) = finalize_zone_agg_partials(&aggs, &zone_partials)? {
+                folded_this_zone = try_fold_constant_zone_group(
                     zrows,
                     key_min,
                     key_max,
@@ -1871,11 +1973,7 @@ impl Worker {
             return Ok(false);
         }
 
-        let batch = crate::scan::group_by::build_zone_folded_group_batch(
-            key_expr.dtype(),
-            &aggs,
-            &folded_rows,
-        )?;
+        let batch = build_zone_folded_group_batch(key_expr.dtype(), &aggs, &folded_rows)?;
         if fallback_rows.is_empty() {
             let span_guard = state.span_guard.take();
             self.stage_folded_batch(state.lease.row_range.clone(), span_guard, batch)?;
@@ -1889,7 +1987,7 @@ impl Worker {
 
 fn snapshot_elem_conjuncts(
     elem_conjuncts: &[CompiledConjunct],
-    session: &vortex_session::VortexSession,
+    session: &VortexSession,
 ) -> Vec<CompiledConjunct> {
     let mut exec_ctx: Option<ExecutionCtx> = None;
     elem_conjuncts

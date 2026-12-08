@@ -6,7 +6,7 @@ use std::sync::Arc;
 use vortex_array::dtype::DType;
 
 use crate::kernel::{LoserTree, MergeOutput, MergePolicy, NullsOrder, SortOrder, ZoneKeySpan};
-use crate::plan::Plan;
+use crate::plan::{Plan, RowSet};
 
 use super::key::MergeKey;
 
@@ -16,6 +16,7 @@ pub(crate) struct RunState<K> {
     pub(crate) plan: Arc<Plan>,
     pub(crate) zones: Vec<(Range<u64>, Option<ZoneKeySpan<K>>)>,
     pub(crate) zone_cursor: usize,
+    pub(crate) preloaded_deleted: RowSet,
 }
 
 /// Zone-level passthrough check and transitive overlapping-cluster builder across `RunState<K>`s.
@@ -66,8 +67,16 @@ impl ZoneClusterPlanner {
             return None;
         }
         let z_idx = runs[win_s].zone_cursor;
-        runs[win_s].zone_cursor += 1;
         let z_range = runs[win_s].zones[z_idx].0.clone();
+        if !runs[win_s].preloaded_deleted.is_empty()
+            && !runs[win_s]
+                .preloaded_deleted
+                .intersect(&RowSet::from_range(z_range.clone()))
+                .is_empty()
+        {
+            return None;
+        }
+        runs[win_s].zone_cursor += 1;
         Some((win_s, Arc::clone(&runs[win_s].plan), z_range))
     }
 

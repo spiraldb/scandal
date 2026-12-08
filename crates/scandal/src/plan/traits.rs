@@ -796,6 +796,78 @@ pub struct ZoneMask {
     pub live: Vec<bool>,
 }
 
+/// Directional lower-bound statistic for a zone (`min <= all non-null, non-NaN values`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LowerBound {
+    /// Exact minimum non-null, non-NaN value present in the zone.
+    Exact(Scalar),
+    /// Conservative inclusive lower bound (`bound <= min`), e.g. from prefix-truncated UTF-8/Binary stats.
+    InclusiveLower(Scalar),
+}
+
+impl LowerBound {
+    /// Returns the underlying [`Scalar`] bound.
+    #[inline]
+    #[must_use]
+    pub const fn scalar(&self) -> &Scalar {
+        match self {
+            Self::Exact(s) | Self::InclusiveLower(s) => s,
+        }
+    }
+
+    /// Consumes `self` and returns the underlying [`Scalar`].
+    #[inline]
+    #[must_use]
+    pub fn into_scalar(self) -> Scalar {
+        match self {
+            Self::Exact(s) | Self::InclusiveLower(s) => s,
+        }
+    }
+
+    /// Returns `true` iff this lower bound is exact.
+    #[inline]
+    #[must_use]
+    pub const fn is_exact(&self) -> bool {
+        matches!(self, Self::Exact(_))
+    }
+}
+
+/// Directional upper-bound statistic for a zone (`all non-null, non-NaN values <= max`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpperBound {
+    /// Exact maximum non-null, non-NaN value present in the zone.
+    Exact(Scalar),
+    /// Conservative inclusive upper bound (`max <= bound`), e.g. from incremented truncated UTF-8/Binary stats.
+    InclusiveUpper(Scalar),
+}
+
+impl UpperBound {
+    /// Returns the underlying [`Scalar`] bound.
+    #[inline]
+    #[must_use]
+    pub const fn scalar(&self) -> &Scalar {
+        match self {
+            Self::Exact(s) | Self::InclusiveUpper(s) => s,
+        }
+    }
+
+    /// Consumes `self` and returns the underlying [`Scalar`].
+    #[inline]
+    #[must_use]
+    pub fn into_scalar(self) -> Scalar {
+        match self {
+            Self::Exact(s) | Self::InclusiveUpper(s) => s,
+        }
+    }
+
+    /// Returns `true` iff this upper bound is exact.
+    #[inline]
+    #[must_use]
+    pub const fn is_exact(&self) -> bool {
+        matches!(self, Self::Exact(_))
+    }
+}
+
 /// Cost classification of an [`EvidenceSource`] for the two-factor Tier-1 `eval_index` ROI gate.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum EvidenceCost {
@@ -1186,8 +1258,8 @@ fn multiply_constant_sum_scalar(val: &Scalar, count: u64, return_dtype: &DType) 
     }
 }
 
-/// Output mode of a [`crate::scan::Scan`]: row projection, ungrouped scalar aggregation, or
-/// streaming partial grouped aggregation (`GROUP BY` / `DISTINCT`).
+/// Output mode of a [`crate::scan::Scan`]: row projection, ungrouped scalar aggregation,
+/// streaming partial grouped aggregation (`GROUP BY` / `DISTINCT`), or fused `UNNEST`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Emit {
     /// Emit batches transformed by an open Vortex [`BoundExpression`] (`root()`, `select(...)`, `pack(...)`, or custom `ScalarFnVTable`).
@@ -1211,6 +1283,15 @@ pub enum Emit {
 }
 
 impl Emit {
+    /// Returns `true` iff this emit mode reduces input rows across groups or the whole scan
+    /// ([`Self::Aggregate`] or [`Self::GroupBy`]), where per-row `LIMIT` and `RowOrdered` reordering
+    /// do not apply.
+    #[inline]
+    #[must_use]
+    pub const fn is_reduction(&self) -> bool {
+        matches!(self, Self::Aggregate(_) | Self::GroupBy { .. })
+    }
+
     /// Projects the entire `root_dtype` unchanged (`BoundExpression::new_root(root_dtype.clone())`).
     #[must_use]
     pub fn project_all(root_dtype: &DType) -> Self {
@@ -1483,6 +1564,24 @@ pub trait EvidenceSource: Send + Sync + fmt::Debug + 'static {
         EvidenceCost::InMemory
     }
 
+    /// Cost model for zone-level statistics (`bind_zone_stat` / `eval_aggregate`).
+    ///
+    /// Defaults to delegating to [`Self::evidence_cost`] for backwards compatibility; sources that
+    /// keep zone statistics in memory while backing secondary indexes with physical I/O (or vice
+    /// versa) can override [`Self::zone_stat_cost`] and [`Self::index_cost`] independently.
+    fn zone_stat_cost(&self) -> EvidenceCost {
+        self.evidence_cost()
+    }
+
+    /// Per-predicate cost model for secondary-index lookup ([`Self::eval_index`]).
+    ///
+    /// Returning `None` indicates that no secondary index is applicable to `predicate` (skipping
+    /// `eval_index` cleanly); returning `Some(cost)` feeds the two-factor I/O ROI gate.
+    /// Defaults to `Some(self.evidence_cost())` for backwards compatibility.
+    fn index_cost(&self, _predicate: &BoundExpression) -> Option<EvidenceCost> {
+        Some(self.evidence_cost())
+    }
+
     /// Optional secondary-index lookup (`Bloom`, `Roaring` bitmap, `Tantivy` inverted index, etc.)
     /// gated by `Worker`'s two-factor ROI check (`idx_bytes / est_leaf_bytes <= 0.20` and `>= 1 MiB` on S3).
     fn eval_index(
@@ -1516,6 +1615,18 @@ pub trait NestedNode: Send + Sync + fmt::Debug + 'static {
     ) -> BoxFuture<'_, VortexResult<ArrayRef>>;
 }
 
+/// Pre-loaded 0-I/O delete representation exposed synchronously by a [`DeleteSource`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PreloadedDeletes<'a> {
+    /// Delete mask requires asynchronous I/O via [`DeleteSource::fetch_deleted`].
+    Lazy,
+    /// Pre-loaded set of **deleted** (excluded) row ordinals.
+    Excluded(&'a RowSet),
+    /// Pre-loaded set of **surviving** (included) row ordinals (e.g. sparse `IncludeByIndex`),
+    /// avoiding $O(N)$ complement bitmaps across multi-million-row plans.
+    Included(&'a RowSet),
+}
+
 pub trait DeleteSource: Send + Sync + fmt::Debug + 'static {
     /// Pre-loaded deleted-row mask if already in memory (0 I/O), else lazy post-pruning fetch.
     fn initial_mask(&self) -> Option<&RowSet> {
@@ -1525,6 +1636,20 @@ pub trait DeleteSource: Send + Sync + fmt::Debug + 'static {
     /// $O(N)$ negated delete bitmap across multi-million-row files.
     fn initial_keep(&self) -> Option<&RowSet> {
         None
+    }
+    /// Unified 0-I/O preloaded delete view (`Included`, `Excluded`, or `Lazy`).
+    ///
+    /// Defaults to delegating to [`Self::initial_keep`] first and then [`Self::initial_mask`] so
+    /// existing [`DeleteSource`] implementations automatically work across `Scan`, `Splitter`,
+    /// `WindowedPlan`, `Probe`, `SortedProbe`, and `Merge`.
+    fn preloaded(&self) -> PreloadedDeletes<'_> {
+        if let Some(keep) = self.initial_keep() {
+            PreloadedDeletes::Included(keep)
+        } else if let Some(mask) = self.initial_mask() {
+            PreloadedDeletes::Excluded(mask)
+        } else {
+            PreloadedDeletes::Lazy
+        }
     }
     fn fetch_deleted(
         &self,

@@ -1,22 +1,226 @@
 //! Scout expansion, zone/column evidence evaluation, and secondary-index ROI gating.
 
+use smallvec::SmallVec;
 use vortex_array::aggregate_fn::fns::count::Count;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
+use vortex_error::vortex_bail;
 
 use super::*;
+use crate::scan::group_by::{
+    build_zone_folded_group_batch, finalize_zone_agg_partials, try_fold_constant_zone_group,
+};
 
 impl Worker {
+    #[inline]
+    pub(super) fn current_dyn_gens(&self) -> SmallVec<[u64; 4]> {
+        (0..self.blueprint.conjuncts.len())
+            .map(|c_idx| self.conjunct_dyn_gen(c_idx))
+            .collect()
+    }
+
+    pub(super) fn eval_retained_dynamic_falsify(
+        &mut self,
+        source: &Arc<dyn EvidenceSource>,
+        cur_gens: &SmallVec<[u64; 4]>,
+    ) -> VortexResult<Option<Mask>> {
+        let key = PinnedArcKey::new(Arc::clone(source));
+        if let Some((cached_key, cached_gens, cached_mask)) = &self.cached_dynamic_zone_falsify
+            && cached_key == &key
+            && cached_gens == cur_gens
+        {
+            return Ok(Some(cached_mask.clone()));
+        }
+
+        let bounds = source.zone_bounds();
+        let nzones = bounds.len();
+        if nzones == 0 {
+            return Ok(None);
+        }
+
+        self.refresh_all_dynamic_proofs();
+        let mut combined: Option<Mask> = None;
+        let num_conjuncts = self.blueprint.conjuncts.len();
+        for c_idx in 0..num_conjuncts {
+            let Some(proof) = self
+                .conjunct_dyn_proofs
+                .get(c_idx)
+                .and_then(Option::as_ref)
+                .and_then(|dp| dp.falsify_proof.clone())
+            else {
+                continue;
+            };
+            let mut io_cx =
+                IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
+            match EvidenceEvaluator::eval_proof_now(
+                &proof,
+                source.as_ref(),
+                &bounds,
+                &mut io_cx,
+                &mut self.exec_ctx,
+            ) {
+                Some(Ok(mask)) => {
+                    combined = Some(match combined {
+                        None => mask,
+                        Some(prev) => {
+                            Mask::from_buffer(&prev.to_bit_buffer() | &mask.to_bit_buffer())
+                        }
+                    });
+                }
+                Some(Err(e)) => return Err(e),
+                None => {}
+            }
+        }
+
+        let mask = combined.unwrap_or_else(|| Mask::new_false(nzones));
+        self.cached_dynamic_zone_falsify = Some((key, cur_gens.clone(), mask.clone()));
+        Ok(Some(mask))
+    }
+
+    /// Checks whether all overlapping zones of `scout_range` are falsified by `retained_evidence`
+    /// after a mid-scan dynamic filter advance. Returns `Ok(true)` if the entire `Scout` span is
+    /// pruned (crediting `zones_pruned_dynamic` once per falsified zone starting in `scout_range`).
+    /// If any zone survives, leaves `evaluated_dyn_gens` untouched so `start_lease` narrows
+    /// `Lease::live_rows` to the exact surviving zones.
+    fn is_scout_pruned_by_retained_evidence(
+        &mut self,
+        scout_range: &Range<u64>,
+        retained_evidence: &LeaseEvidenceVec,
+    ) -> VortexResult<bool> {
+        if !self.has_any_dynamic_conjunct()
+            || retained_evidence.is_empty()
+            || scout_range.start >= scout_range.end
+        {
+            return Ok(false);
+        }
+        let cur_gens = self.current_dyn_gens();
+        let span_len = scout_range.end - scout_range.start;
+
+        for ret in retained_evidence {
+            if ret.evaluated_dyn_gens == cur_gens {
+                continue;
+            }
+            let Some(falsified) = self.eval_retained_dynamic_falsify(&ret.source, &cur_gens)?
+            else {
+                continue;
+            };
+            if falsified.true_count() == 0 {
+                continue;
+            }
+            let bounds = ret.source.zone_bounds();
+            let nzones = bounds.len().min(falsified.len());
+            let rel_off = scout_range.start.saturating_sub(ret.base_row_offset);
+            let rel_end = rel_off.saturating_add(span_len);
+
+            let mut remaining = RowSet::from_range(0..span_len);
+            let mut pruned_zones = 0u64;
+            for z in 0..nzones {
+                let Some(zr) = bounds.range(z) else {
+                    continue;
+                };
+                if zr.end <= rel_off || zr.start >= rel_end || !falsified.value(z) {
+                    continue;
+                }
+                let lz_start = zr.start.saturating_sub(rel_off);
+                let lz_end = zr.end.min(rel_end).saturating_sub(rel_off);
+                if lz_start < lz_end {
+                    remaining = remaining.difference(&RowSet::from_range(lz_start..lz_end));
+                    if zr.start >= rel_off {
+                        pruned_zones += 1;
+                    }
+                }
+            }
+            if remaining.is_empty() {
+                if pruned_zones > 0 {
+                    self.stats.zones_pruned_dynamic += pruned_zones;
+                    self.flush_telemetry();
+                }
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Re-evaluates any retained outer [`EvidenceSource`]s whose dynamic filter versions have
+    /// advanced, subtracting falsified zones from `live_rows` and crediting `zones_pruned_dynamic`.
+    /// Returns `Ok(false)` when `live_rows` becomes empty.
+    pub(super) fn prune_live_rows_with_retained_evidence(
+        &mut self,
+        global_range: &Range<u64>,
+        live_rows: &mut RowSet,
+        lease_evidence: &mut LeaseEvidenceVec,
+    ) -> VortexResult<bool> {
+        if !self.has_any_dynamic_conjunct() || lease_evidence.is_empty() || live_rows.is_empty() {
+            return Ok(!live_rows.is_empty());
+        }
+        let cur_gens = self.current_dyn_gens();
+        let lease_len = global_range.end.saturating_sub(global_range.start);
+        let prev_pruned = self.stats.zones_pruned_dynamic;
+
+        for ret in lease_evidence.iter_mut() {
+            if ret.evaluated_dyn_gens == cur_gens {
+                continue;
+            }
+            ret.evaluated_dyn_gens = cur_gens.clone();
+            let Some(falsified) = self.eval_retained_dynamic_falsify(&ret.source, &cur_gens)?
+            else {
+                continue;
+            };
+            if falsified.true_count() == 0 {
+                continue;
+            }
+            let bounds = ret.source.zone_bounds();
+            let nzones = bounds.len().min(falsified.len());
+            let rel_off = global_range.start.saturating_sub(ret.base_row_offset);
+            let rel_end = rel_off.saturating_add(lease_len);
+
+            for z in 0..nzones {
+                let Some(zr) = bounds.range(z) else {
+                    continue;
+                };
+                if zr.end <= rel_off || zr.start >= rel_end || !falsified.value(z) {
+                    continue;
+                }
+                let lz_start = zr.start.saturating_sub(rel_off);
+                let lz_end = zr.end.min(rel_end).saturating_sub(rel_off);
+                if lz_start < lz_end {
+                    let z_rs = RowSet::from_range(lz_start..lz_end);
+                    if !live_rows.intersect(&z_rs).is_empty() {
+                        *live_rows = live_rows.difference(&z_rs);
+                        if zr.start >= rel_off {
+                            self.stats.zones_pruned_dynamic += 1;
+                        }
+                        if live_rows.is_empty() {
+                            self.flush_telemetry();
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+        }
+
+        if self.stats.zones_pruned_dynamic > prev_pruned {
+            self.flush_telemetry();
+        }
+        Ok(!live_rows.is_empty())
+    }
+
     pub(super) fn expand_scout(
         &mut self,
         scout: Scout,
         mut satisfaction: SatisfactionVec,
+        retained_evidence: LeaseEvidenceVec,
         is_lookahead: bool,
     ) -> VortexResult<()> {
         self.ensure_satisfaction_len(&mut satisfaction);
         if self.is_past_limit_cutoff(scout.row_range.start) {
             self.telemetry.mark_cancelled_early();
+            self.output.mark_pruned(scout.row_range);
+            self.frontier.finish_scout();
+            return Ok(());
+        }
+        if self.is_scout_pruned_by_retained_evidence(&scout.row_range, &retained_evidence)? {
             self.output.mark_pruned(scout.row_range);
             self.frontier.finish_scout();
             return Ok(());
@@ -37,18 +241,22 @@ impl Worker {
                             SeekGranularity::Row,
                         )
                     };
-                    self.adopt_concat_run(Arc::new(run.with_satisfaction(satisfaction)));
+                    self.adopt_concat_run(Arc::new(
+                        run.with_satisfaction(satisfaction)
+                            .with_retained_evidence(retained_evidence),
+                    ));
                 } else {
                     let mut offset = scout.row_range.start;
                     for child in children {
                         let len = child.row_count();
                         let end = offset.saturating_add(len);
-                        self.frontier.push_scout_with_satisfaction(
+                        self.frontier.push_scout_with_context(
                             Scout {
                                 row_range: offset..end,
                                 plan: Arc::clone(child),
                             },
                             satisfaction.clone(),
+                            retained_evidence.clone(),
                         );
                         offset = end;
                     }
@@ -65,7 +273,10 @@ impl Worker {
                         Arc::clone(seq),
                         SeekGranularity::Row,
                     );
-                    self.adopt_concat_run(Arc::new(run.with_satisfaction(satisfaction)));
+                    self.adopt_concat_run(Arc::new(
+                        run.with_satisfaction(satisfaction)
+                            .with_retained_evidence(retained_evidence),
+                    ));
                 } else {
                     let runtime_query = if !satisfaction.iter().all(ConjunctSatisfaction::is_none)
                         || self.has_any_dynamic_conjunct()
@@ -84,12 +295,13 @@ impl Worker {
                     let r = seq.child_row_range(0);
                     let start = scout.row_range.start.saturating_add(r.start);
                     let end = scout.row_range.start.saturating_add(r.end);
-                    self.frontier.push_scout_with_satisfaction(
+                    self.frontier.push_scout_with_context(
                         Scout {
                             row_range: start..end,
                             plan: child,
                         },
                         satisfaction,
+                        retained_evidence,
                     );
                 }
                 self.frontier.finish_scout();
@@ -105,12 +317,13 @@ impl Worker {
                         self.frontier.finish_scout();
                         return Ok(());
                     }
-                    self.frontier.push_scout_with_satisfaction(
+                    self.frontier.push_scout_with_context(
                         Scout {
                             row_range: scout.row_range,
                             plan: Arc::clone(data),
                         },
                         satisfaction,
+                        retained_evidence,
                     );
                     self.frontier.finish_scout();
                     return Ok(());
@@ -134,6 +347,7 @@ impl Worker {
                         Arc::clone(data),
                         Arc::clone(evidence),
                         satisfaction,
+                        retained_evidence,
                         &bounds,
                         empty_res,
                     );
@@ -141,7 +355,7 @@ impl Worker {
                     return out;
                 }
 
-                if evidence.evidence_cost() == EvidenceCost::InMemory
+                if evidence.zone_stat_cost() == EvidenceCost::InMemory
                     && let Some(sync_res) = self.try_eval_evidence_sync(
                         evidence.as_ref(),
                         data,
@@ -164,6 +378,7 @@ impl Worker {
                         Arc::clone(data),
                         Arc::clone(evidence),
                         satisfaction,
+                        retained_evidence,
                         &bounds,
                         resolved,
                     );
@@ -171,8 +386,8 @@ impl Worker {
                     return res;
                 }
 
-                let est_bytes = match evidence.evidence_cost() {
-                    EvidenceCost::InMemory => 0,
+                let est_bytes = match evidence.zone_stat_cost() {
+                    EvidenceCost::InMemory => self.estimate_scout_index_bytes(evidence.as_ref()),
                     EvidenceCost::IoIndex { estimated_bytes } => estimated_bytes,
                 };
                 let task = self.spawn_evidence_task(
@@ -189,6 +404,7 @@ impl Worker {
                     data: Arc::clone(data),
                     evidence: Arc::clone(evidence),
                     satisfaction,
+                    retained_evidence,
                     bounds,
                     task,
                 };
@@ -198,10 +414,10 @@ impl Worker {
             Plan::Deleted { data, deletes } => {
                 let len = scout.row_range.end.saturating_sub(scout.row_range.start);
                 let live = RowSet::from_range(0..len);
-                let preloaded = if let Some(keep) = deletes.initial_keep() {
-                    Some(keep.intersect(&live))
-                } else {
-                    deletes.initial_mask().map(|init| live.difference(init))
+                let preloaded = match deletes.preloaded() {
+                    PreloadedDeletes::Included(keep) => Some(keep.intersect(&live)),
+                    PreloadedDeletes::Excluded(init) => Some(live.difference(init)),
+                    PreloadedDeletes::Lazy => None,
                 };
                 if let Some(surviving) = preloaded {
                     if surviving.is_empty() {
@@ -211,16 +427,23 @@ impl Worker {
                     }
                     self.frontier.finish_scout();
                     if matches!(data.as_ref(), Plan::Concat { .. } | Plan::Sequence(_)) {
-                        self.push_sliced_leases(scout.row_range, data, surviving, &satisfaction)?;
+                        self.push_sliced_leases(
+                            scout.row_range,
+                            data,
+                            surviving,
+                            &satisfaction,
+                            &retained_evidence,
+                        )?;
                         return Ok(());
                     }
                     return self.start_lease(
                         LeaseState::new(
-                            Lease {
-                                row_range: scout.row_range,
-                                live_rows: surviving,
-                                plan: Arc::clone(data),
-                            },
+                            Lease::with_evidence(
+                                scout.row_range,
+                                surviving,
+                                Arc::clone(data),
+                                retained_evidence,
+                            ),
                             satisfaction,
                         ),
                         is_lookahead,
@@ -231,6 +454,7 @@ impl Worker {
                     row_range: scout.row_range,
                     data: Arc::clone(data),
                     satisfaction,
+                    retained_evidence,
                     live_rows: live,
                     task,
                 };
@@ -273,6 +497,7 @@ impl Worker {
                 let pending = PendingNode::ScoutLazy {
                     row_range: scout.row_range,
                     satisfaction,
+                    retained_evidence,
                     task,
                 };
                 let _ = self.poll_pending_node_slot(pending, 0)?;
@@ -287,11 +512,12 @@ impl Worker {
                 self.frontier.finish_scout();
                 self.start_lease(
                     LeaseState::new(
-                        Lease {
-                            row_range: scout.row_range,
-                            live_rows: RowSet::from_range(0..len),
-                            plan: scout.plan,
-                        },
+                        Lease::with_evidence(
+                            scout.row_range,
+                            RowSet::from_range(0..len),
+                            scout.plan,
+                            retained_evidence,
+                        ),
                         satisfaction,
                     ),
                     is_lookahead,
@@ -300,15 +526,24 @@ impl Worker {
         }
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub(super) fn finish_scout_indexed(
         &mut self,
         row_range: Range<u64>,
         data: Arc<Plan>,
         evidence: Arc<dyn EvidenceSource>,
         mut satisfaction: SatisfactionVec,
+        mut retained_evidence: LeaseEvidenceVec,
         bounds: &ZoneBounds,
         resolved: ResolvedEvidence,
     ) -> VortexResult<()> {
+        if self.has_any_dynamic_conjunct() && evidence.zone_stat_cost() == EvidenceCost::InMemory {
+            retained_evidence.push(RetainedEvidence {
+                source: Arc::clone(&evidence),
+                base_row_offset: row_range.start,
+                evaluated_dyn_gens: self.current_dyn_gens(),
+            });
+        }
         let nzones = bounds.len();
         let total_rows = data.row_count();
         let mut zone_live = vec![true; nzones];
@@ -483,7 +718,13 @@ impl Worker {
                     self.output.mark_pruned(row_range);
                     return Ok(());
                 }
-                self.push_sliced_leases(row_range, &data, fallback_rows, &satisfaction)?;
+                self.push_sliced_leases(
+                    row_range,
+                    &data,
+                    fallback_rows,
+                    &satisfaction,
+                    &retained_evidence,
+                )?;
                 return Ok(());
             }
         }
@@ -611,11 +852,10 @@ impl Worker {
                             .iter()
                             .map(|opt| opt.as_ref().and_then(|v| v.get(z)).cloned().flatten())
                             .collect();
-                        if let Some(fin_aggs) = crate::scan::group_by::finalize_zone_agg_partials(
-                            &aggs,
-                            &zone_partials,
-                        )? {
-                            folded_this_zone = crate::scan::group_by::try_fold_constant_zone_group(
+                        if let Some(fin_aggs) =
+                            finalize_zone_agg_partials(&aggs, &zone_partials)?
+                        {
+                            folded_this_zone = try_fold_constant_zone_group(
                                 zrows,
                                 key_min,
                                 key_max,
@@ -635,17 +875,20 @@ impl Worker {
                 if !folded_rows.is_empty()
                     && (self.output.order_buffer().is_none() || fallback_rows.is_empty())
                 {
-                    let batch = crate::scan::group_by::build_zone_folded_group_batch(
-                        key_expr.dtype(),
-                        &aggs,
-                        &folded_rows,
-                    )?;
+                    let batch =
+                        build_zone_folded_group_batch(key_expr.dtype(), &aggs, &folded_rows)?;
                     if fallback_rows.is_empty() {
                         self.stage_folded_batch(row_range, None, batch)?;
                         return Ok(());
                     }
                     self.push_ready_batch(batch);
-                    self.push_sliced_leases(row_range, &data, fallback_rows, &satisfaction)?;
+                    self.push_sliced_leases(
+                        row_range,
+                        &data,
+                        fallback_rows,
+                        &satisfaction,
+                        &retained_evidence,
+                    )?;
                     return Ok(());
                 }
             }
@@ -694,6 +937,7 @@ impl Worker {
                                     &data,
                                     z_live,
                                     &satisfaction,
+                                    &retained_evidence,
                                 )?;
                             }
                         }
@@ -708,16 +952,23 @@ impl Worker {
             .iter()
             .any(|s| matches!(s, ConjunctSatisfaction::Partial(_)));
         if live_rs.len() < total_rows || has_partial_sat {
-            self.push_sliced_leases(row_range, &data, live_rs, &satisfaction)?;
+            self.push_sliced_leases(
+                row_range,
+                &data,
+                live_rs,
+                &satisfaction,
+                &retained_evidence,
+            )?;
             return Ok(());
         }
 
-        self.frontier.push_scout_with_satisfaction(
+        self.frontier.push_scout_with_context(
             Scout {
                 row_range,
                 plan: data,
             },
             satisfaction,
+            retained_evidence,
         );
         Ok(())
     }
@@ -881,7 +1132,13 @@ impl Worker {
 
             let downgrade_exact_index = only_conjunct.is_some_and(|(_, anc_null)| anc_null);
             if allow_index
-                && self.passes_eval_index_roi_gate(evidence, data, live_rows, &roi_cols)
+                && self.passes_eval_index_roi_gate(
+                    evidence,
+                    &eval_expr,
+                    data,
+                    live_rows,
+                    &roi_cols,
+                )
             {
                 let mut io_cx =
                     IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
@@ -933,9 +1190,26 @@ impl Worker {
             } else {
                 conj.filter_cols.clone()
             };
-            let run_idx = !skip
-                && self.passes_eval_index_roi_gate(evidence.as_ref(), data, live_rows, &roi_cols);
             let dyn_proof = self.conjunct_dyn_proofs.get(c_idx).and_then(Option::as_ref);
+            let eval_for_roi = if only_conjunct.is_some() {
+                dyn_proof
+                    .and_then(|dp| dp.single_path_snap_eval.as_ref())
+                    .or_else(|| conj.single_path_expr.as_ref().map(|(_, pe)| pe))
+            } else {
+                dyn_proof
+                    .map(|dp| &dp.snap_eval)
+                    .or(Some(&conj.eval))
+            };
+            let run_idx = !skip
+                && eval_for_roi.is_some_and(|pred| {
+                    self.passes_eval_index_roi_gate(
+                        evidence.as_ref(),
+                        pred,
+                        data,
+                        live_rows,
+                        &roi_cols,
+                    )
+                });
             let is_dynamic = dyn_proof.is_some();
             let skipped_spec = || EvidenceConjunctSpec {
                 eval_expr: conj.eval.clone(),
@@ -1176,6 +1450,7 @@ impl Worker {
                             data,
                             evidence,
                             satisfaction,
+                            retained_evidence,
                             bounds,
                             ..
                         } => {
@@ -1184,6 +1459,7 @@ impl Worker {
                                 data,
                                 evidence,
                                 satisfaction,
+                                retained_evidence,
                                 &bounds,
                                 resolved,
                             );
@@ -1221,7 +1497,7 @@ impl Worker {
                             Ok(true)
                         }
                         PendingEvidence::PreFilterWave { .. } => {
-                            vortex_error::vortex_bail!("PendingEvidence variant mismatch")
+                            vortex_bail!("PendingEvidence variant mismatch")
                         }
                     },
                 }
@@ -1229,25 +1505,49 @@ impl Worker {
         }
     }
 
+    pub(super) fn estimate_scout_index_bytes(&self, evidence: &dyn EvidenceSource) -> usize {
+        let mut total = 0usize;
+        for conj in &self.blueprint.conjuncts {
+            if let Some(EvidenceCost::IoIndex { estimated_bytes }) =
+                evidence.index_cost(&conj.eval)
+            {
+                total = total.saturating_add(estimated_bytes);
+            }
+        }
+        total
+    }
+
     pub(super) fn passes_eval_index_roi_gate(
         &self,
         evidence: &dyn EvidenceSource,
+        predicate: &BoundExpression,
         data: &Plan,
         live_rows: &RowSet,
         filter_cols: &ColMask,
     ) -> bool {
-        self.passes_eval_index_roi_gate_with_fallback(evidence, data, None, live_rows, filter_cols)
+        self.passes_eval_index_roi_gate_with_fallback(
+            evidence,
+            predicate,
+            data,
+            None,
+            live_rows,
+            filter_cols,
+        )
     }
 
     pub(super) fn passes_eval_index_roi_gate_with_fallback(
         &self,
         evidence: &dyn EvidenceSource,
+        predicate: &BoundExpression,
         data: &Plan,
         fallback_plan: Option<&Plan>,
         live_rows: &RowSet,
         filter_cols: &ColMask,
     ) -> bool {
-        match evidence.evidence_cost() {
+        let Some(cost) = evidence.index_cost(predicate) else {
+            return false;
+        };
+        match cost {
             EvidenceCost::InMemory => true,
             EvidenceCost::IoIndex { estimated_bytes } => {
                 let est_leaf_bytes = self.estimate_leaf_bytes(data, live_rows, filter_cols);
@@ -1275,15 +1575,15 @@ impl Worker {
     ) -> u64 {
         let mut reqs = Vec::new();
         let empty_state = LeaseState::new(
-            Lease {
-                row_range: 0..0,
-                live_rows: RowSet::empty(),
-                plan: Arc::new(Plan::Concat {
+            Lease::new(
+                0..0,
+                RowSet::empty(),
+                Arc::new(Plan::Concat {
                     row_count: 0,
                     dtype: DType::Null,
                     children: Vec::new(),
                 }),
-            },
+            ),
             SatisfactionVec::new(),
         );
         if empty_state
@@ -1441,6 +1741,7 @@ impl Worker {
         plan: &Arc<Plan>,
         live_rows: RowSet,
         satisfaction: &[ConjunctSatisfaction],
+        retained_evidence: &LeaseEvidenceVec,
     ) -> VortexResult<()> {
         if let Plan::Sequence(seq) = plan.as_ref() {
             if let RowSet::Indices(idxs) = &live_rows
@@ -1488,7 +1789,13 @@ impl Worker {
                     pos = group_end;
                 }
                 for (sub_range, sub_plan, sub_rows, sub_sat) in sub_leases.into_iter().rev() {
-                    self.push_sliced_leases(sub_range, &sub_plan, sub_rows, &sub_sat)?;
+                    self.push_sliced_leases(
+                        sub_range,
+                        &sub_plan,
+                        sub_rows,
+                        &sub_sat,
+                        retained_evidence,
+                    )?;
                 }
                 return Ok(());
             }
@@ -1527,7 +1834,13 @@ impl Worker {
                 }
             }
             for (sub_range, sub_plan, sub_rows, sub_sat) in sub_leases.into_iter().rev() {
-                self.push_sliced_leases(sub_range, &sub_plan, sub_rows, &sub_sat)?;
+                self.push_sliced_leases(
+                    sub_range,
+                    &sub_plan,
+                    sub_rows,
+                    &sub_sat,
+                    retained_evidence,
+                )?;
             }
             return Ok(());
         }
@@ -1575,7 +1888,13 @@ impl Worker {
                     pos = group_end;
                 }
                 for (sub_range, sub_plan, sub_rows, sub_sat) in sub_leases.into_iter().rev() {
-                    self.push_sliced_leases(sub_range, &sub_plan, sub_rows, &sub_sat)?;
+                    self.push_sliced_leases(
+                        sub_range,
+                        &sub_plan,
+                        sub_rows,
+                        &sub_sat,
+                        retained_evidence,
+                    )?;
                 }
                 return Ok(());
             }
@@ -1604,16 +1923,23 @@ impl Worker {
                 offset = end;
             }
             for (sub_range, sub_plan, sub_rows, sub_sat) in sub_leases.into_iter().rev() {
-                self.push_sliced_leases(sub_range, &sub_plan, sub_rows, &sub_sat)?;
+                self.push_sliced_leases(
+                    sub_range,
+                    &sub_plan,
+                    sub_rows,
+                    &sub_sat,
+                    retained_evidence,
+                )?;
             }
             return Ok(());
         }
         self.frontier.push_lease_with_satisfaction(
-            Lease {
+            Lease::with_evidence(
                 row_range,
                 live_rows,
-                plan: Arc::clone(plan),
-            },
+                Arc::clone(plan),
+                retained_evidence.clone(),
+            ),
             satisfaction.iter().cloned().collect(),
         );
         Ok(())
@@ -1718,6 +2044,13 @@ impl Worker {
                     }
                 }
             }
+        }
+        if self.has_any_dynamic_conjunct() && evidence.zone_stat_cost() == EvidenceCost::InMemory {
+            state.lease.lease_evidence.push(RetainedEvidence {
+                source: Arc::clone(evidence),
+                base_row_offset: state.lease.row_range.start,
+                evaluated_dyn_gens: self.current_dyn_gens(),
+            });
         }
         state.lease.plan = Arc::clone(data);
         Ok(true)

@@ -2,6 +2,7 @@
 //! `SendableRecordBatchStream` shape) over any heterogeneous `scandal::Scan`.
 
 use std::fmt;
+use std::mem;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -13,12 +14,13 @@ use futures::Stream;
 use futures::future::BoxFuture;
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_arrow::{ArrowExportOptions, CompactBuffers, ExecuteArrowExt};
-use vortex_error::VortexResult;
+use vortex_error::{VortexResult, vortex_err};
 
 use crate::scan::{DriveStep, InlineExecutor, Scan, Worker};
-use crate::sync::Waiter;
+use crate::sync::{WaitRegistration, Waiter};
 
 use super::io_driver::HostIoDriver;
+use super::lease::StreamLease;
 use super::telemetry::HostScanTelemetry;
 
 /// Converts a decoded Vortex `ArrayRef` batch into an Arrow 60 `RecordBatch` (zero-copy buffer views).
@@ -39,7 +41,7 @@ pub(crate) fn array_to_record_batch(
         );
         let schema = Arc::new(Schema::new(vec![field]));
         RecordBatch::try_new(schema, vec![arrow_arr])
-            .map_err(|e| vortex_error::vortex_err!("Arrow RecordBatch construction failed: {e}"))
+            .map_err(|e| vortex_err!("Arrow RecordBatch construction failed: {e}"))
     }
 }
 
@@ -50,7 +52,10 @@ enum WorkerSlot {
 
 enum IoPumpState {
     Idle,
-    WaitingForDemand(Waiter),
+    WaitingForDemand {
+        waiter: Waiter,
+        registration: Option<WaitRegistration>,
+    },
     InFlight(BoxFuture<'static, usize>),
 }
 
@@ -71,8 +76,10 @@ enum IoPumpState {
 /// immediately in `Poll::Ready` never park in-flight I/O and are unaffected.)
 pub struct RecordBatchStream {
     scan: Arc<Scan>,
+    stream_lease: Option<StreamLease>,
     workers: Vec<WorkerSlot>,
     pending_waiters: Vec<Waiter>,
+    pending_registrations: Vec<WaitRegistration>,
     io_pump: IoPumpState,
     rr_cursor: usize,
     io_driver: Arc<dyn HostIoDriver>,
@@ -106,8 +113,10 @@ impl RecordBatchStream {
         let exec_ctx = ExecutionCtx::new(scan.session().clone());
         Self {
             scan,
+            stream_lease: None,
             workers,
             pending_waiters: Vec::with_capacity(n),
+            pending_registrations: Vec::with_capacity(n),
             io_pump: IoPumpState::Idle,
             rr_cursor: 0,
             io_driver,
@@ -115,6 +124,13 @@ impl RecordBatchStream {
             exec_ctx,
             cached_schema: None,
         }
+    }
+
+    /// Attaches an RAII [`StreamLease`] coordinating multi-stream scan & pump cancellation.
+    #[must_use]
+    pub fn with_stream_lease(mut self, lease: StreamLease) -> Self {
+        self.stream_lease = Some(lease);
+        self
     }
 
     /// Returns the shared `Scan`.
@@ -148,21 +164,28 @@ impl Stream for RecordBatchStream {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = &mut *self;
+        this.pending_registrations.clear();
         if this.workers.is_empty() {
             return Poll::Ready(None);
         }
 
         loop {
+            this.pending_registrations.clear();
             // 1. Poll any in-flight async I/O batch first.
-            if let IoPumpState::InFlight(mut fut) =
-                std::mem::replace(&mut this.io_pump, IoPumpState::Idle)
-            {
-                match fut.as_mut().poll(cx) {
+            match mem::replace(&mut this.io_pump, IoPumpState::Idle) {
+                IoPumpState::InFlight(mut fut) => match fut.as_mut().poll(cx) {
                     Poll::Ready(_) => {}
                     Poll::Pending => {
                         this.io_pump = IoPumpState::InFlight(fut);
                     }
+                },
+                IoPumpState::WaitingForDemand { waiter, .. } => {
+                    this.io_pump = IoPumpState::WaitingForDemand {
+                        waiter,
+                        registration: None,
+                    };
                 }
+                IoPumpState::Idle => {}
             }
 
             // 2. Step workers round-robin to advance scouts, leases, and ordered batches.
@@ -201,6 +224,10 @@ impl Stream for RecordBatchStream {
                         this.io_pump = IoPumpState::Idle;
                         this.workers.clear();
                         this.pending_waiters.clear();
+                        this.pending_registrations.clear();
+                        if let Some(sl) = &mut this.stream_lease {
+                            sl.release();
+                        }
                         return Poll::Ready(Some(Err(e)));
                     }
                 }
@@ -214,6 +241,11 @@ impl Stream for RecordBatchStream {
                 this.io_pump = IoPumpState::Idle;
                 this.workers.clear();
                 this.pending_waiters.clear();
+                this.pending_registrations.clear();
+                if let Some(sl) = &mut this.stream_lease {
+                    sl.mark_completed_cleanly();
+                    sl.release();
+                }
                 return Poll::Ready(None);
             }
 
@@ -227,7 +259,7 @@ impl Stream for RecordBatchStream {
             //    formable-demand epoch may have advanced since the last empty drain.
             let should_drive = match &this.io_pump {
                 IoPumpState::Idle => true,
-                IoPumpState::WaitingForDemand(w) => w.has_advanced(),
+                IoPumpState::WaitingForDemand { waiter, .. } => waiter.has_advanced(),
                 IoPumpState::InFlight(_) => false,
             };
             if should_drive {
@@ -242,7 +274,10 @@ impl Stream for RecordBatchStream {
                             this.io_pump = IoPumpState::Idle;
                             continue;
                         }
-                        this.io_pump = IoPumpState::WaitingForDemand(pre_drive_waiter);
+                        this.io_pump = IoPumpState::WaitingForDemand {
+                            waiter: pre_drive_waiter,
+                            registration: None,
+                        };
                     }
                     Poll::Pending => {
                         this.io_pump = IoPumpState::InFlight(fut);
@@ -254,21 +289,32 @@ impl Stream for RecordBatchStream {
                 continue;
             }
 
-            // 4. Register waker on all blocked `Waiter`s (plus `WaitingForDemand` if parked);
-            //    retry immediately if any epoch advanced.
+            // 4. Register scoped waker guards on all blocked `Waiter`s (plus `WaitingForDemand` if
+            //    parked); retry immediately if any epoch advanced.
             let mut any_advanced = false;
             for w in &this.pending_waiters {
-                if w.register(cx.waker().clone()) {
-                    any_advanced = true;
+                match w.register_scoped(cx.waker().clone()) {
+                    None => any_advanced = true,
+                    Some(reg) => this.pending_registrations.push(reg),
                 }
             }
-            if let IoPumpState::WaitingForDemand(dw) = &this.io_pump
-                && dw.register(cx.waker().clone())
+            if let IoPumpState::WaitingForDemand {
+                waiter,
+                registration,
+            } = &mut this.io_pump
             {
-                this.io_pump = IoPumpState::Idle;
-                any_advanced = true;
+                match waiter.register_scoped(cx.waker().clone()) {
+                    None => {
+                        this.io_pump = IoPumpState::Idle;
+                        any_advanced = true;
+                    }
+                    Some(reg) => {
+                        *registration = Some(reg);
+                    }
+                }
             }
             if any_advanced {
+                this.pending_registrations.clear();
                 continue;
             }
             return Poll::Pending;
@@ -278,10 +324,21 @@ impl Stream for RecordBatchStream {
 
 impl Drop for RecordBatchStream {
     fn drop(&mut self) {
-        if !self.workers.is_empty() {
+        self.clear_parked();
+        let had_active_workers = !self.workers.is_empty();
+        self.workers.clear();
+        if let Some(sl) = &mut self.stream_lease {
+            sl.release();
+        } else if had_active_workers {
             self.scan.cancel();
         }
+    }
+}
+
+impl RecordBatchStream {
+    fn clear_parked(&mut self) {
+        self.pending_registrations.clear();
+        self.pending_waiters.clear();
         self.io_pump = IoPumpState::Idle;
-        self.workers.clear();
     }
 }

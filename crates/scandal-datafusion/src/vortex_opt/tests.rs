@@ -1361,3 +1361,34 @@ async fn unnest_split_collapsing_and_schema_evolution_guards() -> TestResult {
 
     Ok(())
 }
+
+
+#[tokio::test]
+async fn concurrent_execution_of_same_plan_has_zero_hijacking() -> TestResult {
+    let dir = TempDir::new()?;
+    let session = write_nested_unnest_dataset(&dir).await?;
+    let ctx = make_ctx(&dir, &session, true, true).await?;
+    let df = ctx
+        .sql("SELECT orderkey, unnest(nums) AS n FROM t ORDER BY orderkey, n")
+        .await?;
+    let plan = df.create_physical_plan().await?;
+    let task_a = ctx.task_ctx();
+    let task_b = ctx.task_ctx();
+    let (res_a, res_b) = tokio::join!(
+        datafusion::physical_plan::collect(Arc::clone(&plan), task_a),
+        datafusion::physical_plan::collect(Arc::clone(&plan), task_b),
+    );
+    let batches_a = res_a?;
+    let batches_b = res_b?;
+    let rows_a: usize = batches_a
+        .iter()
+        .map(datafusion::arrow::array::RecordBatch::num_rows)
+        .sum();
+    let rows_b: usize = batches_b
+        .iter()
+        .map(datafusion::arrow::array::RecordBatch::num_rows)
+        .sum();
+    assert!(rows_a > 0);
+    assert_eq!(rows_a, rows_b);
+    Ok(())
+}

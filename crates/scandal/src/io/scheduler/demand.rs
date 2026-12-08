@@ -1,0 +1,440 @@
+//! Per-object `Demand` state machine, priority seed rings, and bidirectional range coalescing.
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+use hashbrown::HashMap;
+use rustc_hash::FxBuildHasher;
+use smallvec::SmallVec;
+use vortex_array::buffer::BufferHandle;
+use vortex_buffer::Alignment;
+use vortex_error::SharedVortexResult;
+
+use crate::budget::CachedPermit;
+use crate::io::read_batch::{BatchSlotId, ReadBatch};
+use crate::io::scope::ScopeId;
+use crate::io::session::{CompletionSink, SessionId, SessionInbox};
+use crate::io::types::{
+    ByteRead, CoalesceConfig, Completion, IoRequestId, MemoryPlacement, PhysicalReadId, Priority,
+};
+
+pub(super) type DemandKey = (ByteRead, MemoryPlacement);
+pub(super) type WantedRangeItem = (MemoryPlacement, u64, u32, Alignment);
+pub(super) type SessionDeliveries =
+    SmallVec<[(SessionId, Arc<SessionInbox>, Vec<Completion>); 2]>;
+pub(super) type BatchSlotCompletion = (BatchSlotId, SharedVortexResult<BufferHandle>);
+pub(super) type BatchDeliveries = SmallVec<[(usize, ReadBatch, Vec<BatchSlotCompletion>); 2]>;
+pub(super) type ImmediateHit = (
+    IoRequestId,
+    Option<(ReadBatch, BatchSlotId)>,
+    SharedVortexResult<BufferHandle>,
+);
+
+/// Explicit lifecycle state of a logical [`ByteRead`] entry inside an `ObjectShard` (`AGENTS.md` #3).
+pub(super) enum EntryState {
+    /// Queued in `Demand`, optionally seeded in `Demand::seeds` at `(Priority, seq)`.
+    Wanted { seed_key: Option<(Priority, u64)> },
+    /// Merged into an active `PhysicalRead` currently dispatched to the external I/O driver.
+    InFlight { _read_id: PhysicalReadId },
+    /// Previously fetched via coalescing (`Announce`/`Prefetch`); detached slice retained until consumed or scope-dropped (`R4`, `S9`).
+    Held {
+        buffer: BufferHandle,
+        _permit: Option<CachedPermit>,
+    },
+}
+
+pub(super) struct FetchWaiter {
+    pub(super) session_id: SessionId,
+    pub(super) scope_id: ScopeId,
+    pub(super) request_id: IoRequestId,
+    pub(super) sink: CompletionSink,
+}
+
+pub(super) struct DemandEntry {
+    pub(super) alignment: Alignment,
+    pub(super) state: EntryState,
+    /// Active `Fetch` subscribers awaiting completion delivery.
+    pub(super) fetches: SmallVec<[FetchWaiter; 2]>,
+    /// One-shot retaining scopes (`Announce` or `Prefetch`) keeping coalesced hits in `EntryState::Held`
+    /// until the first `Fetch` from that scope consumes them.
+    pub(super) retainers: SmallVec<[ScopeId; 2]>,
+    /// Multi-consumer retaining scopes (`IoRequest::scope_retain`) keeping shared segments (e.g.
+    /// multi-morsel column chunks, `Dict::values`, straddled `List` elements, zone stats) in
+    /// `EntryState::Held` across sibling workers sharing one `IoScope` until budget-evicted or dropped.
+    pub(super) shared_scopes: SmallVec<[ScopeId; 2]>,
+}
+
+pub(super) struct InFlightGroup {
+    pub(super) physical_read: ByteRead,
+    pub(super) placement: MemoryPlacement,
+    pub(super) byte_len: usize,
+    pub(super) budget_reserved: bool,
+    pub(super) members: Vec<DemandKey>,
+}
+
+pub(super) struct CoalescedSlab {
+    pub(super) placement: MemoryPlacement,
+    pub(super) offset: u64,
+    pub(super) end: u64,
+    pub(super) buffer: BufferHandle,
+    pub(super) scopes: SmallVec<[ScopeId; 2]>,
+    pub(super) sessions: SmallVec<[SessionId; 2]>,
+    pub(super) _permit: Option<CachedPermit>,
+}
+
+pub(super) struct Demand {
+    pub(super) object_len: Option<u64>,
+    pub(super) in_flight_count: usize,
+    pub(super) next_read_seq: u32,
+    pub(super) entries: HashMap<DemandKey, DemandEntry, FxBuildHasher>,
+    /// Ordered positional ranges `(placement, offset, len, align)` currently in `EntryState::Wanted`
+    /// for $O(\log M)$ placement-isolated neighbor coalescing!
+    pub(super) wanted_ranges: Vec<WantedRangeItem>,
+    pub(super) wanted_sorted: bool,
+    /// Priority-ordered seed queues `[Pioneer, Demand, Prefetch]` using ring buffers (0 BTreeMap allocs!).
+    pub(super) seeds: [VecDeque<(u64, DemandKey)>; 3],
+    pub(super) in_flight: HashMap<u32, InFlightGroup, FxBuildHasher>,
+    /// Budget-accounted, scope-bound cache of recently completed coalesced reads that bridged
+    /// inter-member gaps. Eliminates Wave-2 re-reads of gap bytes (e.g. `Dict` codes or sibling
+    /// projected columns sitting between Wave-1 filter chunks) without issuing extra I/O or
+    /// violating `AllFalse` zero-read invariants. Evicted first under budget pressure and dropped
+    /// automatically when retaining scopes drop.
+    pub(super) gap_slabs: VecDeque<CoalescedSlab>,
+}
+
+impl Demand {
+    pub(super) fn new(object_len: Option<u64>) -> Self {
+        Self {
+            object_len,
+            in_flight_count: 0,
+            next_read_seq: 1,
+            entries: HashMap::with_hasher(FxBuildHasher),
+            wanted_ranges: Vec::new(),
+            wanted_sorted: true,
+            seeds: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
+            in_flight: HashMap::with_hasher(FxBuildHasher),
+            gap_slabs: VecDeque::new(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn has_seeds(&self) -> bool {
+        !self.seeds[0].is_empty() || !self.seeds[1].is_empty() || !self.seeds[2].is_empty()
+    }
+
+    #[inline]
+    pub(super) fn peek_seed(&mut self) -> Option<(Priority, u64, DemandKey)> {
+        while let Some(&(seq, k)) = self.seeds[0].front() {
+            if let Some(e) = self.entries.get(&k)
+                && matches!(
+                    e.state,
+                    EntryState::Wanted {
+                        seed_key: Some((Priority::Pioneer, s))
+                    } if s == seq
+                )
+            {
+                return Some((Priority::Pioneer, seq, k));
+            }
+            let _ = self.seeds[0].pop_front();
+        }
+        while let Some(&(seq, k)) = self.seeds[1].front() {
+            if let Some(e) = self.entries.get(&k)
+                && matches!(
+                    e.state,
+                    EntryState::Wanted {
+                        seed_key: Some((Priority::Demand, s))
+                    } if s == seq
+                )
+            {
+                return Some((Priority::Demand, seq, k));
+            }
+            let _ = self.seeds[1].pop_front();
+        }
+        while let Some(&(seq, k)) = self.seeds[2].front() {
+            if let Some(e) = self.entries.get(&k)
+                && matches!(
+                    e.state,
+                    EntryState::Wanted {
+                        seed_key: Some((Priority::Prefetch, s))
+                    } if s == seq
+                )
+            {
+                return Some((Priority::Prefetch, seq, k));
+            }
+            let _ = self.seeds[2].pop_front();
+        }
+        None
+    }
+
+    #[inline]
+    pub(super) fn pop_seed_front(&mut self, prio: Priority) {
+        let _ = self.seeds[prio as usize].pop_front();
+    }
+
+    pub(super) fn ensure_wanted_sorted(&mut self) {
+        if !self.wanted_sorted {
+            self.wanted_ranges
+                .sort_unstable_by_key(|&(plc, off, len, _)| (plc, off, len));
+            self.wanted_ranges.dedup_by(|a, b| {
+                if a.0 == b.0 && a.1 == b.1 && a.2 == b.2 {
+                    if a.3 > b.3 {
+                        b.3 = a.3;
+                    }
+                    true
+                } else {
+                    false
+                }
+            });
+            self.wanted_sorted = true;
+        }
+    }
+
+    pub(super) fn normalize_read(&self, read: ByteRead) -> ByteRead {
+        match (read, self.object_len) {
+            (ByteRead::Suffix { len }, Some(total_len)) => {
+                let actual = u64::from(len).min(total_len);
+                let offset = total_len - actual;
+                ByteRead::Range {
+                    offset,
+                    len: u32::try_from(actual).unwrap_or(u32::MAX),
+                    alignment: Alignment::new(8),
+                }
+            }
+            (other, _) => other,
+        }
+    }
+
+    /// Bidirectional aligned range coalescing planner around `seed` within [`MemoryPlacement`]
+    /// (`DESIGN.md` §4.1, `PR #12594`).
+    ///
+    /// Strictly non-mutating on `entries` and `wanted_ranges`: callers MUST invoke
+    /// [`Self::commit_coalesced_members`] only after budget reservation succeeds!
+    pub(super) fn plan_coalesced_range(
+        &mut self,
+        seed_placement: MemoryPlacement,
+        seed_offset: u64,
+        seed_len: u32,
+        seed_align: Alignment,
+        cfg: Option<CoalesceConfig>,
+    ) -> (ByteRead, Vec<DemandKey>) {
+        self.ensure_wanted_sorted();
+
+        let mut start = seed_offset;
+        let mut end = seed_offset.saturating_add(u64::from(seed_len));
+        let mut max_align = seed_align;
+        let mut members = Vec::with_capacity(8);
+        members.push((
+            ByteRead::range_aligned(seed_offset, seed_len, seed_align),
+            seed_placement,
+        ));
+
+        let Some(config) = cfg else {
+            return (ByteRead::range_aligned(start, seed_len, max_align), members);
+        };
+
+        if u64::from(seed_len) < config.max_size {
+            let plc_lo = self
+                .wanted_ranges
+                .partition_point(|&(plc, _, _, _)| plc < seed_placement);
+            let plc_hi = self
+                .wanted_ranges
+                .partition_point(|&(plc, _, _, _)| plc <= seed_placement);
+            let plc_slice = &self.wanted_ranges[plc_lo..plc_hi];
+            let seed_pos =
+                plc_slice.partition_point(|&(_, off, len, _)| (off, len) < (seed_offset, 0));
+
+            let mut skipped_right: Vec<(u64, u32, Alignment)> = Vec::new();
+            let mut skipped_left: Vec<(u64, u32, Alignment)> = Vec::new();
+
+            // Grow right across offsets >= seed_offset within `seed_placement`.
+            for &(_, off, len, align) in &plc_slice[seed_pos..] {
+                if off == seed_offset && len == seed_len {
+                    continue;
+                }
+                let gap = off.saturating_sub(end);
+                if gap > config.distance {
+                    break;
+                }
+                let mut cand_align = max_align.max(align);
+                let cand_right = off.saturating_add(u64::from(len));
+                let mut cand_end = end.max(cand_right);
+                for &(so, sl, sa) in &skipped_right {
+                    cand_end = cand_end.max(so.saturating_add(u64::from(sl)));
+                    cand_align = cand_align.max(sa);
+                }
+                let align_mask = (cand_align.exponent() as u64).min(62);
+                let step = 1u64 << align_mask;
+                let aligned_start = start & !(step - 1);
+                let span = cand_end.saturating_sub(aligned_start);
+                if span <= config.max_size && span <= u64::from(u32::MAX) {
+                    let allows = gap <= config.unconditional_gap
+                        || Self::within_member_waste_budget(
+                            &members,
+                            &skipped_right,
+                            (off, cand_right),
+                            span,
+                        );
+                    if allows {
+                        for (so, sl, sa) in skipped_right.drain(..) {
+                            members.push((ByteRead::range_aligned(so, sl, sa), seed_placement));
+                        }
+                        start = aligned_start;
+                        end = cand_end;
+                        max_align = cand_align;
+                        members.push((ByteRead::range_aligned(off, len, align), seed_placement));
+                    } else {
+                        skipped_right.push((off, len, align));
+                    }
+                }
+            }
+
+            // Grow left across offsets < seed_offset in reverse order within `seed_placement`.
+            for &(_, off, len, align) in plc_slice[..seed_pos].iter().rev() {
+                let cand_right = off.saturating_add(u64::from(len));
+                let gap = start.saturating_sub(cand_right);
+                if gap > config.distance {
+                    break;
+                }
+                let mut cand_align = max_align.max(align);
+                let mut raw_start = start.min(off);
+                let mut cand_end = end.max(cand_right);
+                for &(so, sl, sa) in &skipped_left {
+                    raw_start = raw_start.min(so);
+                    cand_end = cand_end.max(so.saturating_add(u64::from(sl)));
+                    cand_align = cand_align.max(sa);
+                }
+                let step = 1u64 << (cand_align.exponent() as u64).min(62);
+                let aligned_start = raw_start & !(step - 1);
+                let span = cand_end.saturating_sub(aligned_start);
+                if span <= config.max_size && span <= u64::from(u32::MAX) {
+                    let allows = gap <= config.unconditional_gap
+                        || Self::within_member_waste_budget(
+                            &members,
+                            &skipped_left,
+                            (off, cand_right),
+                            span,
+                        );
+                    if allows {
+                        for (so, sl, sa) in skipped_left.drain(..) {
+                            members.push((ByteRead::range_aligned(so, sl, sa), seed_placement));
+                        }
+                        start = aligned_start;
+                        end = cand_end;
+                        max_align = cand_align;
+                        members.push((ByteRead::range_aligned(off, len, align), seed_placement));
+                    } else {
+                        skipped_left.push((off, len, align));
+                    }
+                }
+            }
+        }
+
+        let phys_len = u32::try_from(end - start).unwrap_or(u32::MAX);
+        (ByteRead::range_aligned(start, phys_len, max_align), members)
+    }
+
+    fn within_member_waste_budget(
+        members: &[DemandKey],
+        skipped: &[(u64, u32, Alignment)],
+        cand: (u64, u64),
+        span: u64,
+    ) -> bool {
+        let mut intervals = Vec::with_capacity(members.len() + skipped.len() + 1);
+        for &(read, _) in members {
+            if let ByteRead::Range { offset, len, .. } = read {
+                intervals.push((offset, offset.saturating_add(u64::from(len))));
+            }
+        }
+        for &(so, sl, _) in skipped {
+            intervals.push((so, so.saturating_add(u64::from(sl))));
+        }
+        intervals.push(cand);
+        intervals.sort_unstable_by_key(|&(s, _)| s);
+
+        let mut useful = 0u64;
+        let (mut cur_s, mut cur_e) = intervals[0];
+        for &(s, e) in &intervals[1..] {
+            if s <= cur_e {
+                cur_e = cur_e.max(e);
+            } else {
+                useful = useful.saturating_add(cur_e.saturating_sub(cur_s));
+                cur_s = s;
+                cur_e = e;
+            }
+        }
+        useful = useful.saturating_add(cur_e.saturating_sub(cur_s));
+        span <= useful.saturating_mul(2)
+    }
+
+    /// Commits `members` to `EntryState::InFlight` and strips them from `wanted_ranges`.
+    pub(super) fn commit_coalesced_members(&mut self, members: &[DemandKey], phys_id: PhysicalReadId) {
+        for &m in members {
+            if let Some(m_entry) = self.entries.get_mut(&m) {
+                m_entry.state = EntryState::InFlight { _read_id: phys_id };
+            }
+        }
+        if !self.wanted_ranges.is_empty() {
+            if members.len() * 8 >= self.wanted_ranges.len() {
+                let entries_ref = &self.entries;
+                self.wanted_ranges.retain(|&(plc, off, len, _)| {
+                    entries_ref
+                        .get(&(ByteRead::range(off, len), plc))
+                        .is_some_and(|e| matches!(e.state, EntryState::Wanted { .. }))
+                });
+            } else {
+                self.ensure_wanted_sorted();
+                for &(m_read, m_plc) in members {
+                    if let ByteRead::Range { offset, len, .. } = m_read
+                        && let Ok(pos) = self
+                            .wanted_ranges
+                            .binary_search_by_key(&(m_plc, offset, len), |&(p, o, l, _)| (p, o, l))
+                    {
+                        self.wanted_ranges.remove(pos);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Evicts retained `gap_slabs` (first) and `EntryState::Held` Host slices up to `target_bytes`.
+    /// Returns `(total_freed_bytes, freed_gap_slab_bytes)`.
+    pub(super) fn evict_held_host_bytes(&mut self, target_bytes: usize) -> (usize, usize) {
+        if target_bytes == 0 {
+            return (0, 0);
+        }
+        let mut freed_slabs = 0usize;
+        while freed_slabs < target_bytes {
+            let Some(slab) = self.gap_slabs.pop_front() else {
+                break;
+            };
+            freed_slabs = freed_slabs.saturating_add(slab.buffer.len());
+            drop(slab);
+        }
+        let mut freed = freed_slabs;
+        if freed >= target_bytes {
+            return (freed, freed_slabs);
+        }
+        let mut held_keys: SmallVec<[DemandKey; 8]> = SmallVec::new();
+        let mut planned_reclaim = freed;
+        for (&key, entry) in &self.entries {
+            if key.1 == MemoryPlacement::Host
+                && let EntryState::Held { buffer, .. } = &entry.state
+            {
+                held_keys.push(key);
+                planned_reclaim = planned_reclaim.saturating_add(buffer.len());
+                if planned_reclaim >= target_bytes {
+                    break;
+                }
+            }
+        }
+        for key in held_keys {
+            if let Some(removed) = self.entries.remove(&key)
+                && let EntryState::Held { buffer, _permit } = removed.state
+            {
+                freed = freed.saturating_add(buffer.len());
+                drop(_permit);
+            }
+        }
+        (freed, freed_slabs)
+    }
+}

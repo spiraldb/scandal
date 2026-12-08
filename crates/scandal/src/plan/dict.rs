@@ -51,22 +51,17 @@ impl DictPushdown {
                     dtype: projected_dtype,
                     fields: projected_plans,
                 });
-                Ok(Plan::Dict {
+                Ok(Plan::dict(
                     codes,
-                    values: Arc::new(Plan::Struct {
+                    Arc::new(Plan::Struct {
                         row_count: *row_count,
                         fields: projected_table,
                     }),
                     all_values_referenced,
                     share_id,
-                })
+                ))
             }
-            _ => Ok(Plan::Dict {
-                codes,
-                values,
-                all_values_referenced,
-                share_id,
-            }),
+            _ => Ok(Plan::dict(codes, values, all_values_referenced, share_id)),
         }
     }
 

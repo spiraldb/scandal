@@ -10,6 +10,7 @@
 //! table-scan bridges.
 
 use std::cmp::Ordering as CmpOrdering;
+use std::collections::VecDeque;
 use std::fmt;
 use std::ops::Not as _;
 use std::ops::Range;
@@ -29,6 +30,7 @@ use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
 use vortex_array::expr::{BoundExpression, ExactBoundExpr};
 use vortex_array::scalar::Scalar;
+use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_file::{Footer, SegmentSpec, VortexFile};
 use vortex_layout::LayoutRef;
@@ -46,7 +48,9 @@ use scandal::plan::{
 use scandal::scan::PriorityOrder;
 use vortex_session::VortexSession;
 
-use crate::registry::{VortexLowerCx, VortexLowererRegistry, VortexSharedState};
+use crate::registry::{
+    DecodedSegmentCache, VortexLowerCx, VortexLowererRegistry, VortexSharedState,
+};
 use crate::stats::VortexFileZoneSource;
 use crate::{UnreachableSegmentSource, open_footer_sans_io};
 
@@ -806,6 +810,7 @@ fn collect_layout_segment_announces(
         return Ok(());
     }
     if id == crate::layout_ids::list() || id == crate::layout_ids::listview() {
+        let is_listview = id == crate::layout_ids::listview();
         if let Some(offsets) = layout.slot(1)? {
             collect_layout_segment_announces(
                 &offsets,
@@ -817,8 +822,20 @@ fn collect_layout_segment_announces(
                 out,
             )?;
         }
+        if is_listview && let Some(sizes) = layout.slot(2)? {
+            collect_layout_segment_announces(
+                &sizes,
+                &[FieldMask::All],
+                segment_map,
+                object_id,
+                retain,
+                seen,
+                out,
+            )?;
+        }
+        let val_slot = if is_listview { 3 } else { 2 };
         if layout.dtype().is_nullable()
-            && let Some(val_layout) = layout.slot(2)?
+            && let Some(val_layout) = layout.slot(val_slot)?
         {
             collect_layout_segment_announces(
                 &val_layout,
@@ -1045,6 +1062,8 @@ pub struct VortexLazyTableFile {
     pruner: Option<FilePruneHook>,
     row_range: Option<Range<u64>>,
     selection: Selection,
+    shared_state: Option<Arc<VortexSharedState>>,
+    decoded_cache: Option<Arc<DecodedSegmentCache>>,
 }
 
 impl fmt::Debug for VortexLazyTableFile {
@@ -1080,7 +1099,24 @@ impl VortexLazyTableFile {
             pruner: None,
             row_range: None,
             selection: Selection::All,
+            shared_state: None,
+            decoded_cache: None,
         }
+    }
+
+    /// Shares a single [`Arc<VortexSharedState>`] across multiple files in a table scan instead of
+    /// allocating a dedicated `64 MiB` [`DecodedSegmentCache`] per file.
+    #[must_use]
+    pub fn with_shared_state(mut self, shared_state: Arc<VortexSharedState>) -> Self {
+        self.shared_state = Some(shared_state);
+        self
+    }
+
+    /// Shares a single bounded [`Arc<DecodedSegmentCache>`] across multiple files in a table scan.
+    #[must_use]
+    pub fn with_decoded_cache(mut self, decoded_cache: Arc<DecodedSegmentCache>) -> Self {
+        self.decoded_cache = Some(decoded_cache);
+        self
     }
 
     /// Attaches a known byte length so the footer suffix read becomes an exact range read.
@@ -1229,8 +1265,7 @@ impl VortexLazyTableFile {
             for c in conjuncts {
                 let falsify_opt = if DynamicExprUpdates::new(&c.eval).is_some() {
                     let snapped = Blueprint::snapshot_dynamic_expr(&c.eval);
-                    if let Some(sc) =
-                        snapped.as_opt::<vortex_array::scalar_fn::builtin::literal::Literal>()
+                    if let Some(sc) = snapped.as_opt::<Literal>()
                         && let Some(b) = sc.as_bool_opt()
                     {
                         match b.value() {
@@ -1290,9 +1325,17 @@ impl VortexLazyTableFile {
             }
         }
 
-        let shared_state = Arc::new(
-            VortexSharedState::with_preloaded_segments(preloaded).with_defer_canonical(true),
-        );
+        let shared_state = if let Some(shared) = &self.shared_state {
+            shared.insert_preloaded_for_object(self.object_id, preloaded);
+            Arc::clone(shared)
+        } else {
+            let mut st =
+                VortexSharedState::with_preloaded_segments(preloaded).with_defer_canonical(true);
+            if let Some(cache) = &self.decoded_cache {
+                st = st.with_decoded_segment_cache(Arc::clone(cache));
+            }
+            Arc::new(st)
+        };
         let segments: Arc<dyn SegmentSource> = Arc::new(UnreachableSegmentSource);
         let mut plan = self.query_plan.lower_layout_with_registry_and_query(
             footer.layout(),
@@ -1414,23 +1457,69 @@ impl VortexLazyTableFile {
     }
 }
 
+/// Default maximum number of compiled [`VortexQueryPlan`] entries retained in a
+/// [`VortexQueryPlanCache`] (`256`, bounded FIFO eviction).
+pub const DEFAULT_QUERY_PLAN_CACHE_CAPACITY: usize = 256;
+
 type QueryPlanCacheKey = (ExactBoundExpr, Option<ExactBoundExpr>, DType, bool);
 
-/// Thread-safe per-query cache of [`VortexQueryPlan`]s keyed by `(projection, filter, file_dtype)`.
+#[derive(Debug, Default)]
+struct QueryPlanCacheInner {
+    entries: FxHashMap<QueryPlanCacheKey, Arc<VortexQueryPlan>>,
+    fifo: VecDeque<QueryPlanCacheKey>,
+}
+
+/// Thread-safe bounded cache of [`VortexQueryPlan`]s keyed by `(projection, filter, file_dtype)`.
 ///
 /// In homogeneous multi-file scans every file shares the exact same entry (1 hit after the first
-/// file); under schema evolution, files with a distinct adapted schema or expression automatically
-/// compile their own entry.
-#[derive(Debug, Default)]
+/// file); under schema evolution or ad-hoc parameter churn, entries are capped at `capacity`
+/// ([`DEFAULT_QUERY_PLAN_CACHE_CAPACITY`] by default) via FIFO eviction so long-lived sessions
+/// never grow unbounded.
+#[derive(Debug)]
 pub struct VortexQueryPlanCache {
-    entries: RwLock<FxHashMap<QueryPlanCacheKey, Arc<VortexQueryPlan>>>,
+    inner: RwLock<QueryPlanCacheInner>,
+    capacity: usize,
+}
+
+impl Default for VortexQueryPlanCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl VortexQueryPlanCache {
-    /// Creates an empty [`VortexQueryPlanCache`].
+    /// Creates an empty [`VortexQueryPlanCache`] bounded to [`DEFAULT_QUERY_PLAN_CACHE_CAPACITY`].
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self::with_capacity(DEFAULT_QUERY_PLAN_CACHE_CAPACITY)
+    }
+
+    /// Creates an empty [`VortexQueryPlanCache`] with an explicit FIFO `capacity`.
+    #[must_use]
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            inner: RwLock::new(QueryPlanCacheInner::default()),
+            capacity,
+        }
+    }
+
+    /// Returns the configured maximum number of cached query plans.
+    #[inline]
+    #[must_use]
+    pub const fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Returns the number of currently cached query plans.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.inner.read().entries.len()
+    }
+
+    /// Returns `true` when zero query plans are cached.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.inner.read().entries.is_empty()
     }
 
     /// Looks up or compiles a projection [`VortexQueryPlan`] for `(filter, projection, root_dtype)`.
@@ -1485,15 +1574,21 @@ impl VortexQueryPlanCache {
             root_dtype.clone(),
             skip_unselective_dynamic,
         );
-        if let Some(cached) = self.entries.read().get(&key) {
+        if self.capacity > 0
+            && let Some(cached) = self.inner.read().entries.get(&key)
+        {
             return Arc::clone(cached);
         }
-        let mut guard = self.entries.write();
-        if let Some(cached) = guard.get(&key) {
+        let mut guard = self.inner.write();
+        if self.capacity > 0
+            && let Some(cached) = guard.entries.get(&key)
+        {
             return Arc::clone(cached);
         }
         let mut plan = match session {
-            Some(s) => VortexQueryPlan::compile_project_with_session(filter, projection, root_dtype, s),
+            Some(s) => {
+                VortexQueryPlan::compile_project_with_session(filter, projection, root_dtype, s)
+            }
             None => VortexQueryPlan::compile_project(filter, projection, root_dtype),
         };
         if skip_unselective_dynamic {
@@ -1505,7 +1600,17 @@ impl VortexQueryPlanCache {
             );
         }
         let compiled = Arc::new(plan);
-        guard.insert(key, Arc::clone(&compiled));
+        if self.capacity == 0 {
+            return compiled;
+        }
+        while guard.entries.len() >= self.capacity {
+            let Some(oldest) = guard.fifo.pop_front() else {
+                break;
+            };
+            guard.entries.remove(&oldest);
+        }
+        guard.fifo.push_back(key.clone());
+        guard.entries.insert(key, Arc::clone(&compiled));
         compiled
     }
 }
@@ -1518,6 +1623,7 @@ mod tests {
     use vortex_array::aggregate_fn::session::AggregateFnSession;
     use vortex_array::arrays::{PrimitiveArray, StructArray};
     use vortex_array::dtype::session::DTypeSession;
+    use vortex_array::dtype::{DType, Nullability, PType};
     use vortex_array::memory::MemorySession;
     use vortex_array::optimizer::kernels::KernelSession;
     use vortex_array::scalar_fn::session::ScalarFnSession;
@@ -1525,6 +1631,7 @@ mod tests {
     use vortex_buffer::ByteBufferMut;
     use vortex_error::VortexResult;
     use vortex_expr::stats::StatsSession;
+    use vortex_expr::{col, eq, lit, root};
     use vortex_file::{OpenOptionsSessionExt, WriteOptionsSessionExt, WriteStrategyBuilder};
     use vortex_io::runtime::single::block_on as vx_block_on;
     use vortex_io::session::{RuntimeSession, RuntimeSessionExt};
@@ -1535,7 +1642,7 @@ mod tests {
     use scandal::scan::{OrderMode, Progress, Scan};
     use vortex_session::VortexSession;
 
-    use super::VortexQueryPlan;
+    use super::{VortexQueryPlan, VortexQueryPlanCache};
     use crate::{ObjectStoreIoPump, VortexSharedState};
 
     fn test_session() -> VortexSession {
@@ -1835,5 +1942,43 @@ mod tests {
             );
             Ok(())
         })
+    }
+
+    #[test]
+    fn query_plan_cache_enforces_bounded_fifo_eviction() -> VortexResult<()> {
+        let dt = DType::struct_(
+            [("k", DType::Primitive(PType::I64, Nullability::NonNullable))],
+            Nullability::NonNullable,
+        );
+        let proj = root().bind(&dt)?;
+        let cache = VortexQueryPlanCache::with_capacity(2);
+        assert_eq!(cache.capacity(), 2);
+
+        let f0 = eq(col("k"), lit(0_i64)).bind(&dt)?;
+        let f1 = eq(col("k"), lit(1_i64)).bind(&dt)?;
+        let f2 = eq(col("k"), lit(2_i64)).bind(&dt)?;
+
+        let p0_first = cache.get_or_compile_project(Some(f0.clone()), proj.clone(), &dt);
+        let p0_hit = cache.get_or_compile_project(Some(f0.clone()), proj.clone(), &dt);
+        assert!(Arc::ptr_eq(&p0_first, &p0_hit));
+        assert_eq!(cache.len(), 1);
+
+        let p1 = cache.get_or_compile_project(Some(f1.clone()), proj.clone(), &dt);
+        assert_eq!(cache.len(), 2);
+
+        // Inserting `f2` must evict `f0` (FIFO) while retaining `f1`.
+        let _p2 = cache.get_or_compile_project(Some(f2), proj.clone(), &dt);
+        assert_eq!(cache.len(), 2);
+
+        let p1_hit = cache.get_or_compile_project(Some(f1), proj.clone(), &dt);
+        assert!(Arc::ptr_eq(&p1, &p1_hit));
+
+        let p0_recompiled = cache.get_or_compile_project(Some(f0), proj, &dt);
+        assert!(
+            !Arc::ptr_eq(&p0_first, &p0_recompiled),
+            "oldest FIFO entry f0 should have been evicted when capacity=2 was exceeded"
+        );
+        assert_eq!(cache.len(), 2);
+        Ok(())
     }
 }

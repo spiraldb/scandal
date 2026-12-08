@@ -12,14 +12,14 @@ use vortex_array::aggregate_fn::fns::nan_count::NanCount;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::arrays::{BoolArray, PrimitiveArray};
 use vortex_array::builders::builder_with_capacity_in;
-use vortex_array::dtype::DType;
+use vortex_array::dtype::{DType, Nullability};
 use vortex_array::expr::BoundExpression;
-use vortex_array::scalar::{PValue, Scalar};
+use vortex_array::scalar::{PValue, Scalar, StringLike};
 use vortex_array::{ArrayRef, IntoArray};
-use vortex_buffer::BufferAllocatorRef;
+use vortex_buffer::{BufferAllocatorRef, ByteBuffer};
 use vortex_error::VortexResult;
 
-use crate::plan::{ColMask, FieldId, FieldPath, ZoneBounds};
+use crate::plan::{ColMask, FieldId, FieldPath, LowerBound, UpperBound, ZoneBounds};
 
 use super::dict_pushdown::{DictPathPushdownEligibility, DictPushdownEligibility};
 
@@ -37,6 +37,114 @@ pub struct ZoneStats {
 }
 
 impl ZoneStats {
+    /// Constructs [`ZoneStats`] from explicit directional [`LowerBound`] and [`UpperBound`]s.
+    ///
+    /// - Sets `is_exact = true` only when **both** bounds are present and [`LowerBound::Exact`] /
+    ///   [`UpperBound::Exact`].
+    /// - Automatically initializes `nan_count = Some(0)` when any bound carries a non-float
+    ///   `DType` and `nan_count` is omitted.
+    #[must_use]
+    pub fn from_directional_bounds(
+        lower: Option<LowerBound>,
+        upper: Option<UpperBound>,
+        null_count: Option<u64>,
+        nan_count: Option<u64>,
+    ) -> Self {
+        let is_exact = matches!(
+            (&lower, &upper),
+            (Some(LowerBound::Exact(_)), Some(UpperBound::Exact(_)))
+        );
+        let non_float_bound = lower
+            .as_ref()
+            .map(LowerBound::scalar)
+            .or_else(|| upper.as_ref().map(UpperBound::scalar))
+            .is_some_and(|s| !s.dtype().is_float());
+        let resolved_nan_count = nan_count.or_else(|| non_float_bound.then_some(0));
+        Self {
+            min: lower.map(LowerBound::into_scalar),
+            max: upper.map(UpperBound::into_scalar),
+            null_count,
+            nan_count: resolved_nan_count,
+            is_exact,
+        }
+    }
+
+    /// Pit-of-success constructor for writers that prefix-truncated UTF-8 (or Binary) `min` and
+    /// `max` bounds **without** incrementing `max` into a valid upper bound.
+    ///
+    /// - Keeps `min` as [`LowerBound::InclusiveLower`] (since `prefix(s) <= s`).
+    /// - Increments `max` lexicographically into [`UpperBound::InclusiveUpper`] (`s < succ(prefix(s))`),
+    ///   or discards `max` (`None`) on `\u{10FFFF}` / `0xFF` overflow so no upper-bound rule can
+    ///   ever mis-prune or mis-satisfy.
+    /// - Marks `is_exact = false` and sets `nan_count = Some(0)` for non-float dtypes.
+    #[must_use]
+    pub fn from_truncated_utf8(
+        min: Option<Scalar>,
+        max: Option<Scalar>,
+        null_count: Option<u64>,
+    ) -> Self {
+        let lower = min
+            .filter(|s| !s.is_null())
+            .map(LowerBound::InclusiveLower);
+        let upper = max
+            .filter(|s| !s.is_null())
+            .and_then(|s| Self::increment_truncated_upper_scalar(&s))
+            .map(UpperBound::InclusiveUpper);
+        let mut out = Self::from_directional_bounds(lower, upper, null_count, Some(0));
+        out.is_exact = false;
+        out
+    }
+
+    fn increment_truncated_upper_scalar(s: &Scalar) -> Option<Scalar> {
+        let nullability: Nullability = s.dtype().nullability();
+        if let Some(utf8) = s.as_utf8_opt() {
+            let val = utf8.value()?;
+            let succ = val.as_str().to_owned().increment().ok()?;
+            return Some(Scalar::utf8(succ, nullability));
+        }
+        if let Some(bin) = s.as_binary_opt() {
+            let bytes = bin.value()?;
+            let mut buf = bytes.as_slice().to_vec();
+            for b in buf.iter_mut().rev() {
+                let (next, overflow) = b.overflowing_add(1);
+                *b = next;
+                if !overflow {
+                    return Some(Scalar::binary(ByteBuffer::from(buf), nullability));
+                }
+            }
+            return None;
+        }
+        None
+    }
+
+    /// Returns the directional [`LowerBound`] view of `self.min`.
+    #[must_use]
+    pub fn lower_bound(&self) -> Option<LowerBound> {
+        self.min.clone().map(|s| {
+            if self.is_exact {
+                LowerBound::Exact(s)
+            } else {
+                LowerBound::InclusiveLower(s)
+            }
+        })
+    }
+
+    /// Returns the directional [`UpperBound`] view of `self.max` (`None` when `!self.is_exact && self.min == self.max`,
+    /// which indicates an unincremented truncated prefix that is NOT a valid upper bound).
+    #[must_use]
+    pub fn upper_bound(&self) -> Option<UpperBound> {
+        if !self.is_exact && self.min.is_some() && self.min == self.max {
+            return None;
+        }
+        self.max.clone().map(|s| {
+            if self.is_exact {
+                UpperBound::Exact(s)
+            } else {
+                UpperBound::InclusiveUpper(s)
+            }
+        })
+    }
+
     /// Strict 4-part `ExactConstant` check:
     /// 1. `is_exact` (non-truncated, non-deprecated)
     /// 2. `min == max` (both `Some`)
@@ -176,18 +284,12 @@ impl ZoneStats {
             let mut builder =
                 builder_with_capacity_in(&target_dt, nzones, BufferAllocatorRef::static_ref());
             for opt in zones {
-                // When `!is_exact && min == max` (a writer that truncated without incrementing `max`),
-                // `max` is NOT a valid upper bound and would falsely prove `min == max` for `!=`/`==`!
-                let suppressed_unincremented = opt
-                    .as_ref()
-                    .is_some_and(|st| !st.is_exact && st.min.is_some() && st.min == st.max);
-                match opt
-                    .as_ref()
-                    .filter(|_| !suppressed_unincremented)
-                    .and_then(|st| st.max.as_ref())
-                {
-                    Some(sc) if !sc.is_null() && !Self::is_nan_scalar(sc) => {
-                        let widened = Self::widen_max_zero(sc).into_nullable();
+                // `upper_bound()` suppresses unincremented truncated bounds (`!is_exact && min == max`),
+                // where `max` is NOT a valid upper bound and would unsafely trigger `falsify` or `satisfy`
+                // on `<=`, `<`, `==`, or `!=`!
+                match opt.as_ref().and_then(Self::upper_bound) {
+                    Some(ub) if !ub.scalar().is_null() && !Self::is_nan_scalar(ub.scalar()) => {
+                        let widened = Self::widen_max_zero(ub.scalar()).into_nullable();
                         let aligned = if widened.dtype() == &target_dt {
                             widened
                         } else {

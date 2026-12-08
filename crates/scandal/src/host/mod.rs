@@ -10,6 +10,7 @@
 //!   early-cancellation flag.
 
 pub mod io_driver;
+pub mod lease;
 #[cfg(feature = "arrow")]
 pub mod partition_stream;
 pub mod shared_pump;
@@ -24,6 +25,7 @@ pub mod vortex_io;
 pub use io_driver::{
     HostIoBatchStream, HostIoDriver, LocalFileDriver, MemoryObjectDriver, ObjectStoreDriver,
 };
+pub use lease::{SharedScanLease, StreamLease};
 #[cfg(feature = "arrow")]
 pub use partition_stream::PartitionStream;
 pub use shared_pump::{IoPumpMetrics, IoPumpMode, SharedIoPump};

@@ -5,7 +5,7 @@ use vortex_array::ArrayRef;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
-use vortex_array::scalar::Scalar;
+use vortex_array::scalar::{PValue, Scalar};
 use vortex_error::VortexResult;
 
 use scandal::compile::ZoneStats;
@@ -13,6 +13,15 @@ use scandal::plan::{AggRequest, EvidenceSource, FieldMaskOps, IoCx, ZoneBounds, 
 
 /// ORC `RowIndex` stride (default 10,000 rows).
 pub const ORC_ROW_INDEX_STRIDE: u64 = 10_000;
+
+fn is_float_scalar(s: &Scalar) -> bool {
+    s.as_primitive_opt().is_some_and(|prim| {
+        matches!(
+            prim.pvalue(),
+            Some(PValue::F16(_) | PValue::F32(_) | PValue::F64(_))
+        )
+    })
+}
 
 /// `EvidenceSource` over ORC 10K-row `RowIndex` entries.
 #[derive(Debug)]
@@ -29,8 +38,35 @@ impl OrcRowIndexZoneSource {
         let sanitized = zone_stats
             .into_iter()
             .map(|mut st| {
-                st.min = st.min.map(|s| ZoneStats::widen_min_zero(&s));
-                st.max = st.max.map(|s| ZoneStats::widen_max_zero(&s));
+                let has_nan_or_null_bound = st
+                    .min
+                    .as_ref()
+                    .is_some_and(|s| s.is_null() || ZoneStats::is_nan_scalar(s))
+                    || st
+                        .max
+                        .as_ref()
+                        .is_some_and(|s| s.is_null() || ZoneStats::is_nan_scalar(s));
+                if has_nan_or_null_bound {
+                    st.min = None;
+                    st.max = None;
+                    st.is_exact = false;
+                } else {
+                    let widened_min = st.min.as_ref().map(ZoneStats::widen_min_zero);
+                    let widened_max = st.max.as_ref().map(ZoneStats::widen_max_zero);
+                    let is_flt = st.min.as_ref().is_some_and(is_float_scalar)
+                        || st.max.as_ref().is_some_and(is_float_scalar);
+                    if is_flt && (widened_min != st.min || widened_max != st.max) {
+                        st.is_exact = false;
+                    }
+                    if !is_flt
+                        && st.nan_count.is_none()
+                        && (widened_min.is_some() || widened_max.is_some())
+                    {
+                        st.nan_count = Some(0);
+                    }
+                    st.min = widened_min;
+                    st.max = widened_max;
+                }
                 st
             })
             .collect();

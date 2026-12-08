@@ -4,6 +4,7 @@
 #pragma once
 #include "duckdb.h"
 #include "vortex_duckdb.h"
+#include <stdbool.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -25,6 +26,11 @@ duckdb_vx_fs_read(duckdb_vx_fs_file file, void *buffer, idx_t len, idx_t offset,
 
 // The file's length in bytes.
 duckdb_state duckdb_vx_fs_size(duckdb_vx_fs_file file, idx_t *size_out, duckdb_vx_error *error_out);
+
+// Returns true iff `file` is backed by DuckDB's concrete stateless `LocalFileSystem` on-disk
+// uncompressed handle opened with `FILE_FLAGS_PARALLEL_ACCESS` (safe for concurrent positional
+// reads across threads).
+bool duckdb_vx_fs_is_local_parallel_safe(duckdb_vx_fs_file file);
 
 void duckdb_vx_fs_close(duckdb_vx_fs_file file);
 

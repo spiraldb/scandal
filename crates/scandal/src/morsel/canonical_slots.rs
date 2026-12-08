@@ -8,6 +8,7 @@
 //! multi-hundred-file scans.
 
 use std::collections::VecDeque;
+use std::mem;
 use std::sync::Arc;
 
 use parking_lot::{Mutex, RwLock};
@@ -78,6 +79,89 @@ struct CanonicalSlotsInner {
     eval_fifo: VecDeque<DictEvalSlotKey>,
 }
 
+enum PendingSlot {
+    Canonical {
+        key: CanonicalSlotKey,
+        cell: Arc<SlotCell>,
+    },
+    Raw {
+        key: RawValuesKey,
+        cell: Arc<RawSlotCell>,
+    },
+    Eval {
+        key: DictEvalSlotKey,
+        cell: Arc<SlotCell>,
+    },
+}
+
+struct UninitSlotGuard<'a> {
+    slots: &'a CanonicalSlots,
+    pending: Option<PendingSlot>,
+}
+
+impl UninitSlotGuard<'_> {
+    fn disarm(&mut self) {
+        self.pending = None;
+    }
+}
+
+impl Drop for UninitSlotGuard<'_> {
+    fn drop(&mut self) {
+        let Some(pending) = self.pending.take() else {
+            return;
+        };
+        match pending {
+            PendingSlot::Canonical { key, cell } => {
+                let removed = {
+                    let mut guard = self.slots.inner.write();
+                    if guard.map.get(&key).is_some_and(|c| Arc::ptr_eq(c, &cell)) {
+                        guard.fifo.retain(|k| *k != key);
+                        guard.map.remove(&key)
+                    } else {
+                        None
+                    }
+                };
+                drop(removed);
+                drop(cell);
+            }
+            PendingSlot::Raw { key, cell } => {
+                let removed = {
+                    let mut guard = self.slots.inner.write();
+                    if guard
+                        .raw_map
+                        .get(&key)
+                        .is_some_and(|c| Arc::ptr_eq(c, &cell))
+                    {
+                        guard.raw_fifo.retain(|k| *k != key);
+                        guard.raw_map.remove(&key)
+                    } else {
+                        None
+                    }
+                };
+                drop(removed);
+                drop(cell);
+            }
+            PendingSlot::Eval { key, cell } => {
+                let removed = {
+                    let mut guard = self.slots.inner.write();
+                    if guard
+                        .eval_map
+                        .get(&key)
+                        .is_some_and(|c| Arc::ptr_eq(c, &cell))
+                    {
+                        guard.eval_fifo.retain(|k| *k != key);
+                        guard.eval_map.remove(&key)
+                    } else {
+                        None
+                    }
+                };
+                drop(removed);
+                drop(cell);
+            }
+        }
+    }
+}
+
 /// Scan-scoped singleflight cache of canonicalized and pushdown-evaluated `Plan::Dict` `values` arrays.
 #[derive(Debug, Default)]
 pub struct CanonicalSlots {
@@ -97,17 +181,23 @@ impl CanonicalSlots {
         self.inner.read().map.len()
     }
 
+    /// Returns the number of currently cached raw decoded dictionary `values` entries.
+    #[must_use]
+    pub fn raw_len(&self) -> usize {
+        self.inner.read().raw_map.len()
+    }
+
     /// Returns the number of currently cached pushdown-evaluated dictionary `values` entries.
     #[must_use]
     pub fn eval_len(&self) -> usize {
         self.inner.read().eval_map.len()
     }
 
-    /// Returns `true` when zero dictionary entries are cached.
+    /// Returns `true` when zero dictionary entries are cached across all tables.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         let guard = self.inner.read();
-        guard.map.is_empty() && guard.eval_map.is_empty()
+        guard.raw_map.is_empty() && guard.map.is_empty() && guard.eval_map.is_empty()
     }
 
     /// Looks up a previously canonicalized `values` array by `(share_id, values.addr())`.
@@ -180,12 +270,21 @@ impl CanonicalSlots {
                 inserted
             }
         };
+        let mut cleanup = UninitSlotGuard {
+            slots: self,
+            pending: None,
+        };
         let mut slot = cell.value.lock();
         if let Some(existing) = slot.as_ref() {
             return Ok(existing.clone());
         }
+        cleanup.pending = Some(PendingSlot::Canonical {
+            key,
+            cell: Arc::clone(&cell),
+        });
         let canonical = canonicalize(values)?;
         *slot = Some(canonical.clone());
+        cleanup.disarm();
         Ok(canonical)
     }
 
@@ -244,12 +343,21 @@ impl CanonicalSlots {
                 inserted
             }
         };
+        let mut cleanup = UninitSlotGuard {
+            slots: self,
+            pending: None,
+        };
         let mut slot = cell.value.lock();
         if let Some(existing) = slot.as_ref() {
             return Ok(existing.clone());
         }
+        cleanup.pending = Some(PendingSlot::Raw {
+            key,
+            cell: Arc::clone(&cell),
+        });
         let decoded = decode()?;
         *slot = Some(decoded.clone());
+        cleanup.disarm();
         Ok(decoded)
     }
 
@@ -299,7 +407,7 @@ impl CanonicalSlots {
                         {
                             evicted.push(replaced);
                         } else {
-                            guard.eval_fifo.push_back(key);
+                            guard.eval_fifo.push_back(key.clone());
                         }
                         fresh
                     }
@@ -308,12 +416,21 @@ impl CanonicalSlots {
                 inserted
             }
         };
+        let mut cleanup = UninitSlotGuard {
+            slots: self,
+            pending: None,
+        };
         let mut slot = cell.value.lock();
         if let Some(existing) = slot.as_ref() {
             return Ok(existing.clone());
         }
+        cleanup.pending = Some(PendingSlot::Eval {
+            key,
+            cell: Arc::clone(&cell),
+        });
         let evaluated = evaluate(values)?;
         *slot = Some(evaluated.clone());
+        cleanup.disarm();
         Ok(evaluated)
     }
 
@@ -336,25 +453,29 @@ impl CanonicalSlots {
         }
     }
 
-    /// Clears all cached entries (e.g., on scan completion).
+    /// Non-blockingly clears all cached entries (e.g., on scan completion or `Scan::cancel`),
+    /// dropping all pinned `ArrayRef`s and `Arc<Plan>`s outside the internal `RwLock`.
     pub fn clear(&self) {
-        let mut guard = self.inner.write();
-        guard.raw_map.clear();
-        guard.raw_fifo.clear();
-        guard.map.clear();
-        guard.fifo.clear();
-        guard.eval_map.clear();
-        guard.eval_fifo.clear();
+        let old = {
+            let mut guard = self.inner.write();
+            mem::take(&mut *guard)
+        };
+        drop(old);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::Arc;
+
     use vortex_array::IntoArray;
     use vortex_array::arrays::VarBinViewArray;
-    use vortex_error::VortexResult;
+    use vortex_array::dtype::DType;
+    use vortex_error::{VortexResult, vortex_err};
+    use vortex_expr::{eq, lit, root};
 
-    use crate::plan::ShareId;
+    use crate::plan::{Plan, ShareId};
 
     use super::{CanonicalSlots, MAX_CANONICAL_SLOTS};
 
@@ -388,6 +509,81 @@ mod tests {
             drop(canon);
             drop(values);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn error_and_panic_evict_uninitialized_slots_and_clear_empties_all_maps() -> VortexResult<()> {
+        let slots = CanonicalSlots::new();
+        let share_id = ShareId(42);
+        let values = VarBinViewArray::from_iter_str(["alpha", "beta", "gamma"]).into_array();
+        let dummy_plan = Arc::new(Plan::Concat {
+            row_count: 0,
+            dtype: DType::Null,
+            children: Vec::new(),
+        });
+        let expr = eq(root(), lit("beta")).bind(values.dtype())?;
+
+        // 1. Err during compute must remove the uninitialized cell from all 3 maps.
+        assert!(
+            slots
+                .get_or_insert_with(share_id, &values, |_| Err(vortex_err!("canon failed")))
+                .is_err()
+        );
+        assert!(
+            slots
+                .get_or_decode_values(share_id, &dummy_plan, || Err(vortex_err!("decode failed")))
+                .is_err()
+        );
+        assert!(
+            slots
+                .eval_or_insert_with(&values, &expr, |_| Err(vortex_err!("eval failed")))
+                .is_err()
+        );
+        assert!(slots.is_empty());
+        assert_eq!(slots.len(), 0);
+        assert_eq!(slots.raw_len(), 0);
+        assert_eq!(slots.eval_len(), 0);
+
+        // 2. Panic unwind during compute must also remove uninitialized cells cleanly without deadlocking.
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                let _: VortexResult<_> =
+                    slots.get_or_insert_with(share_id, &values, |_| panic!("boom canon"));
+            }))
+            .is_err()
+        );
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                let _: VortexResult<_> =
+                    slots.get_or_decode_values(share_id, &dummy_plan, || panic!("boom raw"));
+            }))
+            .is_err()
+        );
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                let _: VortexResult<_> =
+                    slots.eval_or_insert_with(&values, &expr, |_| panic!("boom eval"));
+            }))
+            .is_err()
+        );
+        assert!(slots.is_empty());
+
+        // 3. Subsequent retry with the exact same keys succeeds, and `clear()` purges all 3 tables.
+        let _ = slots.get_or_insert_with(share_id, &values, |v| VortexResult::Ok(v.clone()))?;
+        let _ =
+            slots.get_or_decode_values(share_id, &dummy_plan, || VortexResult::Ok(values.clone()))?;
+        let _ = slots.eval_or_insert_with(&values, &expr, |v| VortexResult::Ok(v.clone()))?;
+        assert!(!slots.is_empty());
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots.raw_len(), 1);
+        assert_eq!(slots.eval_len(), 1);
+
+        slots.clear();
+        assert!(slots.is_empty());
+        assert_eq!(slots.len(), 0);
+        assert_eq!(slots.raw_len(), 0);
+        assert_eq!(slots.eval_len(), 0);
         Ok(())
     }
 }

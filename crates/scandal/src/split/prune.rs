@@ -332,12 +332,12 @@ impl IndexedPruneDriver {
     }
 
     fn maybe_start_index(&mut self, c_idx: usize, scheduler: &Arc<IoScheduler>) -> bool {
-        if self.evidence.evidence_cost() != EvidenceCost::InMemory {
-            return false;
-        }
         let Some(conj) = self.blueprint.conjuncts.get(c_idx) else {
             return false;
         };
+        if self.evidence.index_cost(&conj.eval) != Some(EvidenceCost::InMemory) {
+            return false;
+        }
         let ev = Arc::clone(&self.evidence);
         let arg = (conj.eval.clone(), 0..self.total_rows);
         let task = PinnedNodeFuture::new(ev, arg, scheduler, |src, (ce, rr), io_cx| {

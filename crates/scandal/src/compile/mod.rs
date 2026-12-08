@@ -199,6 +199,109 @@ mod tests {
     }
 
     #[test]
+    fn p0_9_directional_bounds_and_truncated_utf8_never_unsafely_satisfy() {
+        use crate::plan::{LowerBound, UpperBound};
+        use vortex_expr::lt_eq;
+
+        let utf8_dt = DType::Utf8(Nullability::Nullable);
+        let eq_aaa = eq(root(), lit("aaa")).bind(&utf8_dt).expect("bind eq");
+        let lte_aaa = lt_eq(root(), lit("aaa")).bind(&utf8_dt).expect("bind lte");
+        let lte_aab = lt_eq(root(), lit("aab")).bind(&utf8_dt).expect("bind lte aab");
+        let gt_aab = vortex_expr::gt(root(), lit("aab"))
+            .bind(&utf8_dt)
+            .expect("bind gt aab");
+
+        let sat_eq = EvidenceEvaluator::compile_satisfy(&eq_aaa);
+        let sat_lte = EvidenceEvaluator::compile_satisfy(&lte_aaa);
+        let sat_lte_aab = EvidenceEvaluator::compile_satisfy(&lte_aab);
+        let falsify_gt_aab = EvidenceEvaluator::compile_falsify(&gt_aab);
+
+        // 1. Raw unincremented truncated bounds (`min == max == "aaa", is_exact: false`)
+        //    must NEVER satisfy `col == "aaa"` or `col <= "aaa"`!
+        let raw_unincremented = ZoneStats {
+            min: Some(Scalar::from("aaa")),
+            max: Some(Scalar::from("aaa")),
+            null_count: Some(0),
+            nan_count: Some(0),
+            is_exact: false,
+        };
+        assert_eq!(raw_unincremented.upper_bound(), None);
+        assert!(!eval_proof_single(
+            sat_eq.as_ref(),
+            utf8_dt.clone(),
+            raw_unincremented.clone()
+        ));
+        assert!(!eval_proof_single(
+            sat_lte.as_ref(),
+            utf8_dt.clone(),
+            raw_unincremented
+        ));
+
+        // 2. `ZoneStats::from_truncated_utf8("aaa", "aaa")` increments `max -> "aab"` (`InclusiveUpper`),
+        //    sets `nan_count = Some(0)` and `is_exact = false`:
+        //    - `col == "aaa"` and `col <= "aaa"` are NOT satisfied (zone could hold `"aaa_z"`),
+        //    - `col <= "aab"` IS soundly satisfied (since every string `< "aab"` is `<= "aab"`),
+        //    - `col > "aab"` IS soundly falsified!
+        let trunc = ZoneStats::from_truncated_utf8(
+            Some(Scalar::from("aaa")),
+            Some(Scalar::from("aaa")),
+            Some(0),
+        );
+        assert!(!trunc.is_exact);
+        assert_eq!(trunc.nan_count, Some(0));
+        assert_eq!(
+            trunc.lower_bound(),
+            Some(LowerBound::InclusiveLower(Scalar::from("aaa")))
+        );
+        assert_eq!(
+            trunc.upper_bound(),
+            Some(UpperBound::InclusiveUpper(Scalar::from("aab")))
+        );
+        assert!(!eval_proof_single(
+            sat_eq.as_ref(),
+            utf8_dt.clone(),
+            trunc.clone()
+        ));
+        assert!(!eval_proof_single(
+            sat_lte.as_ref(),
+            utf8_dt.clone(),
+            trunc.clone()
+        ));
+        assert!(eval_proof_single(
+            sat_lte_aab.as_ref(),
+            utf8_dt.clone(),
+            trunc.clone()
+        ));
+        assert!(eval_proof_single(
+            falsify_gt_aab.as_ref(),
+            utf8_dt.clone(),
+            trunc
+        ));
+
+        // 3. Overflowing `\u{10FFFF}` truncated max discards `max` (`None`) cleanly.
+        let overflow_max = "\u{10FFFF}\u{10FFFF}";
+        let trunc_overflow = ZoneStats::from_truncated_utf8(
+            Some(Scalar::from("aaa")),
+            Some(Scalar::from(overflow_max)),
+            Some(0),
+        );
+        assert_eq!(trunc_overflow.max, None);
+        assert_eq!(trunc_overflow.upper_bound(), None);
+
+        // 4. Exact directional bounds (`LowerBound::Exact`, `UpperBound::Exact`) set `is_exact = true`
+        //    and DO satisfy `col == "aaa"`!
+        let exact_dir = ZoneStats::from_directional_bounds(
+            Some(LowerBound::Exact(Scalar::from("aaa"))),
+            Some(UpperBound::Exact(Scalar::from("aaa"))),
+            Some(0),
+            None,
+        );
+        assert!(exact_dir.is_exact);
+        assert_eq!(exact_dir.nan_count, Some(0));
+        assert!(eval_proof_single(sat_eq.as_ref(), utf8_dt, exact_dir));
+    }
+
+    #[test]
     fn dict_pushdown_rejects_literal_inside_or_and_not() {
         let dt = DType::Primitive(PType::I64, Nullability::Nullable);
         let or_lit = or(lit(true), eq(root(), lit(5_i64)))

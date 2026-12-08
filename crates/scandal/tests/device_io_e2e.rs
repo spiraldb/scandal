@@ -812,14 +812,14 @@ mod tests {
             "Host read proceeds unaffected by full GPU 0 budget"
         );
         assert_eq!(budget.device_in_use_bytes(DeviceId(0)), 8_192);
-        assert_eq!(budget.in_use_bytes(), 0);
+        assert_eq!(budget.in_use_bytes(), 16_384);
         assert!(
             !budget.allows_prefetch_for(1_024, MemoryPlacement::Device(DeviceId(0))),
             "GPU 0 at 100% must suppress Device(0) prefetch"
         );
         assert!(
             budget.allows_prefetch_for(1_024, MemoryPlacement::Host),
-            "Host at 0% must still allow Host prefetch"
+            "Host at 25% (< 75%) must still allow Host prefetch"
         );
 
         // Complete Wave 1 -> frees GPU 0 reservation so the 3rd Device(0) read can now dispatch!
@@ -848,6 +848,8 @@ mod tests {
 
         let mut done = Vec::new();
         assert_eq!(session.poll_completions(&mut done), 4);
+        drop(done);
+        assert_eq!(budget.in_use_bytes(), 0);
 
         // Verify forward-progress invariant on an oversized single `Demand` Device(0) segment
         // (`12,288 B > 8,192 B` cap when `device_in_use_bytes == 0`) AND strict decline of oversized `Prefetch`!

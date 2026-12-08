@@ -13,6 +13,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use futures::future::BoxFuture;
     use roaring::RoaringTreemap;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::dtype::{DType, Nullability, PType};
@@ -22,7 +23,8 @@ mod tests {
     use scandal::compile::Blueprint;
     use scandal::io::{IoLimits, IoRequest, IoScheduler};
     use scandal::plan::{
-        DeleteSource, EvalCx, FieldMask, IoCx, LazyNode, LeafNode, Plan, ReadBuffers, RowSet,
+        DeleteSource, Emit, EvalCx, FieldMask, IoCx, LazyNode, LeafNode, Plan, ReadBuffers,
+        RowSet, ScanQuery, bound,
     };
     use scandal::scan::{OrderMode, Progress, Scan};
 
@@ -189,6 +191,196 @@ mod tests {
             }
         }
         assert_eq!(got, vec![0, 2, 4]);
+        Ok(())
+    }
+
+    #[test]
+    fn iceberg_snapshot_expand_query_prunes_forwards_and_validates_delete_ordinals()
+    -> VortexResult<()> {
+        #[derive(Debug)]
+        struct RecordingLazyFile {
+            rows: u64,
+            dtype: DType,
+            saw_filters: Arc<AtomicUsize>,
+            saw_opaque: Arc<AtomicUsize>,
+        }
+
+        impl LazyNode for RecordingLazyFile {
+            fn row_count(&self) -> u64 {
+                self.rows
+            }
+
+            fn dtype(&self) -> &DType {
+                &self.dtype
+            }
+
+            fn expand(
+                &self,
+                _masks: &[FieldMask],
+                _io: &mut IoCx<'_>,
+            ) -> BoxFuture<'_, VortexResult<Arc<Plan>>> {
+                let rows = self.rows;
+                let dtype = self.dtype.clone();
+                Box::pin(async move {
+                    Ok(Arc::new(Plan::Concat {
+                        row_count: rows,
+                        dtype,
+                        children: Vec::new(),
+                    }))
+                })
+            }
+
+            fn expand_query<'a>(
+                &'a self,
+                query: &'a ScanQuery,
+                _io: &'a mut IoCx<'_>,
+            ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
+                self.saw_filters
+                    .store(query.filters.len(), Ordering::Relaxed);
+                if query.has_opaque_filters {
+                    self.saw_opaque.fetch_add(1, Ordering::Relaxed);
+                }
+                let rows = self.rows;
+                let dtype = self.dtype.clone();
+                Box::pin(async move {
+                    Ok(Arc::new(Plan::Concat {
+                        row_count: rows,
+                        dtype,
+                        children: Vec::new(),
+                    }))
+                })
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .map_err(|e| vortex_err!("tokio rt: {e}"))?;
+        let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
+        let scope = sched.scope();
+        let mut session = sched.session(&scope);
+        let mut io = IoCx::new(&sched, &mut session, Some(&scope));
+
+        let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
+        let filter = bound::gt(bound::root(dtype.clone()), bound::lit(50_i64));
+        let query = ScanQuery::new(
+            vec![filter],
+            Some(Emit::project_all(&dtype)),
+            vec![FieldMask::All],
+        );
+
+        let pruned_del_calls = Arc::new(AtomicUsize::new(0));
+        let f0_filters = Arc::new(AtomicUsize::new(99));
+        let f1_filters = Arc::new(AtomicUsize::new(0));
+        let f1_opaque = Arc::new(AtomicUsize::new(0));
+        let f2_filters = Arc::new(AtomicUsize::new(99));
+        let f2_opaque = Arc::new(AtomicUsize::new(0));
+
+        let snap = IcebergSnapshotNode::new(
+            dtype.clone(),
+            vec![ManifestContent::Data, ManifestContent::Deletes],
+            vec![
+                // File 0: min=0..max=50 -> falsified by live `root > 50` in `expand_query` (0 delete I/O!).
+                DataFileEntry {
+                    row_count: 100,
+                    min_key: Some(0),
+                    max_key: Some(50),
+                    data_plan: Arc::new(Plan::Lazy(Arc::new(RecordingLazyFile {
+                        rows: 100,
+                        dtype: dtype.clone(),
+                        saw_filters: Arc::clone(&f0_filters),
+                        saw_opaque: Arc::new(AtomicUsize::new(0)),
+                    }))),
+                    delete_source: Some(Arc::new(PosDeleteSource::lazy_sorted(
+                        vec![1],
+                        Arc::clone(&pruned_del_calls),
+                    ))),
+                },
+                // File 1: min=51..max=100, no deletes -> receives full live `ScanQuery` filters!
+                DataFileEntry {
+                    row_count: 100,
+                    min_key: Some(51),
+                    max_key: Some(100),
+                    data_plan: Arc::new(Plan::Lazy(Arc::new(RecordingLazyFile {
+                        rows: 100,
+                        dtype: dtype.clone(),
+                        saw_filters: Arc::clone(&f1_filters),
+                        saw_opaque: Arc::clone(&f1_opaque),
+                    }))),
+                    delete_source: None,
+                },
+                // File 2: min=101..max=150, with positional deletes -> receives projection-only
+                // `has_opaque_filters = true` so child lazy node never pre-compacts row ordinals!
+                DataFileEntry {
+                    row_count: 100,
+                    min_key: Some(101),
+                    max_key: Some(150),
+                    data_plan: Arc::new(Plan::Lazy(Arc::new(RecordingLazyFile {
+                        rows: 100,
+                        dtype: dtype.clone(),
+                        saw_filters: Arc::clone(&f2_filters),
+                        saw_opaque: Arc::clone(&f2_opaque),
+                    }))),
+                    delete_source: Some(Arc::new(PosDeleteSource::preloaded(
+                        RowSet::from_indices(vec![5, 99]),
+                    ))),
+                },
+            ],
+            None,
+        );
+
+        let expanded = rt.block_on(snap.expand_query(&query, &mut io))?;
+        assert_eq!(expanded.row_count(), 200);
+        assert_eq!(pruned_del_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(f0_filters.load(Ordering::Relaxed), 99); // never expanded!
+        assert_eq!(f1_filters.load(Ordering::Relaxed), 1);
+        assert_eq!(f1_opaque.load(Ordering::Relaxed), 0);
+        assert_eq!(f2_filters.load(Ordering::Relaxed), 0);
+        assert_eq!(f2_opaque.load(Ordering::Relaxed), 1);
+
+        // Out-of-bounds preloaded positional delete ordinal (`100 >= row_count 100`) must error!
+        let bad_oob_snap = IcebergSnapshotNode::new(
+            dtype.clone(),
+            vec![ManifestContent::Data, ManifestContent::Deletes],
+            vec![DataFileEntry {
+                row_count: 100,
+                min_key: None,
+                max_key: None,
+                data_plan: Arc::new(Plan::Concat {
+                    row_count: 100,
+                    dtype: dtype.clone(),
+                    children: Vec::new(),
+                }),
+                delete_source: Some(Arc::new(PosDeleteSource::preloaded(RowSet::from_indices(
+                    vec![100],
+                )))),
+            }],
+            None,
+        );
+        assert!(rt.block_on(bad_oob_snap.expand_query(&query, &mut io)).is_err());
+
+        // Pre-compacted `data_plan` (`50 != entry.row_count 100`) beneath positional deletes must error!
+        let bad_compacted_snap = IcebergSnapshotNode::new(
+            dtype.clone(),
+            vec![ManifestContent::Data, ManifestContent::Deletes],
+            vec![DataFileEntry {
+                row_count: 100,
+                min_key: None,
+                max_key: None,
+                data_plan: Arc::new(Plan::Concat {
+                    row_count: 50,
+                    dtype,
+                    children: Vec::new(),
+                }),
+                delete_source: Some(Arc::new(PosDeleteSource::preloaded(RowSet::from_indices(
+                    vec![1],
+                )))),
+            }],
+            None,
+        );
+        assert!(
+            rt.block_on(bad_compacted_snap.expand_query(&query, &mut io))
+                .is_err()
+        );
         Ok(())
     }
 }

@@ -13,19 +13,16 @@
     clippy::cast_possible_truncation,
     clippy::clone_on_ref_ptr,
     clippy::cognitive_complexity,
-    clippy::expect_used,
     clippy::if_then_some_else_none,
     clippy::inline_always,
     clippy::manual_assert,
     clippy::manual_is_variant_and,
     clippy::many_single_char_names,
     clippy::or_fun_call,
-    clippy::panic,
     clippy::redundant_clone,
     clippy::ref_option,
     clippy::same_name_method,
     clippy::unwrap_in_result,
-    clippy::unwrap_used,
     clippy::use_debug,
     let_underscore_drop,
     unused_qualifications
@@ -33,12 +30,15 @@
 #![cfg_attr(
     test,
     allow(
+        clippy::expect_used,
         clippy::manual_is_multiple_of,
         clippy::mem_forget,
         clippy::new_ret_no_self,
+        clippy::panic,
         clippy::tests_outside_test_module,
         clippy::type_complexity,
         clippy::unnecessary_fallible_conversions,
+        clippy::unwrap_used,
         clippy::useless_conversion
     )
 )]
@@ -95,11 +95,14 @@ pub use plan::traits::{
     ConjunctSatisfaction, DeleteSource, DynAccumulator, DynamicExprUpdates, DynamicExpression,
     DynamicExpressionOptions, DynamicExpressionSource, Emit, EvalCx, EvidenceCost, EvidenceSource,
     Expression, Field, FieldId, FieldMask, FieldMaskOps, FieldName, FieldPath, FieldPathSet,
-    FieldTable, IndexEvidence, IoCx, KeySlice, Lambda, LazyNode, LeafNode, NestedNode,
-    NumericalAggregateOpts, PlanSequence, ReadBuffers, ScalarFnExprExt, SeekGranularity, ShareId,
-    SlotId, StrictComparison, ZoneBounds, ZoneMask,
+    FieldTable, IndexEvidence, IoCx, KeySlice, Lambda, LazyNode, LeafNode, LowerBound, NestedNode,
+    NumericalAggregateOpts, PlanSequence, PreloadedDeletes, ReadBuffers, ScalarFnExprExt,
+    SeekGranularity, ShareId, SlotId, StrictComparison, UpperBound, ZoneBounds, ZoneMask,
 };
-pub use plan::{Chunking, ConstantEvidenceSource, Plan, ScanQuery, UnnestNullHandling, UnnestSpec};
+pub use plan::{
+    Chunking, ConstantEvidenceSource, PinnedArcKey, Plan, ScanQuery, UnnestNullHandling,
+    UnnestSpec,
+};
 #[cfg(feature = "probe")]
 pub use probe::{
     CompositeKey, FileCursor, KeySchema, KeyStream, MatchMode, NodeId, PointProbeProgress,

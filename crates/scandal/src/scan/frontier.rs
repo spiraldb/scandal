@@ -8,14 +8,29 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use parking_lot::Mutex;
 use smallvec::SmallVec;
 
+use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
 
 use crate::kernel::Cursor;
-use crate::plan::{ConjunctSatisfaction, Plan, PlanSequence, RowSet, ScanQuery, SeekGranularity};
+use crate::plan::{
+    ConjunctSatisfaction, EvidenceSource, Plan, PlanSequence, RowSet, ScanQuery, SeekGranularity,
+};
 use crate::sync::{WaitQueue, Waiter};
 
 /// Inline-allocated per-conjunct satisfaction vector (`0` heap allocs for `<= 8` conjuncts on `None`/`All`).
 pub type SatisfactionVec = SmallVec<[ConjunctSatisfaction; 8]>;
+
+/// Retained outer [`EvidenceSource`] anchored at its global `base_row_offset` so descendant
+/// [`Scout`]s, [`ConcatRun`]s, and [`Lease`]s can re-evaluate dynamic conjunct zone proofs
+/// whenever dynamic filter versions advance mid-scan (`P1-11`).
+#[derive(Clone, Debug)]
+pub(crate) struct RetainedEvidence {
+    pub(crate) source: Arc<dyn EvidenceSource>,
+    pub(crate) base_row_offset: u64,
+    pub(crate) evaluated_dyn_gens: SmallVec<[u64; 4]>,
+}
+
+pub(crate) type LeaseEvidenceVec = SmallVec<[RetainedEvidence; 1]>;
 
 /// A metadata-scout unit at the back of the `Frontier`.
 #[derive(Clone, Debug)]
@@ -30,6 +45,37 @@ pub struct Lease {
     pub row_range: Range<u64>,
     pub live_rows: RowSet,
     pub plan: Arc<Plan>,
+    pub(crate) lease_evidence: LeaseEvidenceVec,
+}
+
+impl Lease {
+    /// Creates a new [`Lease`] with no retained outer evidence.
+    #[inline]
+    #[must_use]
+    pub fn new(row_range: Range<u64>, live_rows: RowSet, plan: Arc<Plan>) -> Self {
+        Self {
+            row_range,
+            live_rows,
+            plan,
+            lease_evidence: LeaseEvidenceVec::new(),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn with_evidence(
+        row_range: Range<u64>,
+        live_rows: RowSet,
+        plan: Arc<Plan>,
+        lease_evidence: LeaseEvidenceVec,
+    ) -> Self {
+        Self {
+            row_range,
+            live_rows,
+            plan,
+            lease_evidence,
+        }
+    }
 }
 
 /// Work item popped from `Frontier`.
@@ -62,6 +108,7 @@ pub struct ConcatRun {
     source: RunSource,
     pub owned: AtomicBool,
     pub(crate) satisfaction: SatisfactionVec,
+    pub(crate) retained_evidence: LeaseEvidenceVec,
 }
 
 impl ConcatRun {
@@ -94,6 +141,7 @@ impl ConcatRun {
             },
             owned: AtomicBool::new(false),
             satisfaction: SatisfactionVec::new(),
+            retained_evidence: LeaseEvidenceVec::new(),
         }
     }
 
@@ -116,6 +164,7 @@ impl ConcatRun {
             },
             owned: AtomicBool::new(false),
             satisfaction: SatisfactionVec::new(),
+            retained_evidence: LeaseEvidenceVec::new(),
         }
     }
 
@@ -147,12 +196,19 @@ impl ConcatRun {
             },
             owned: AtomicBool::new(false),
             satisfaction: SatisfactionVec::new(),
+            retained_evidence: LeaseEvidenceVec::new(),
         }
     }
 
     #[must_use]
     pub(crate) fn with_satisfaction(mut self, satisfaction: SatisfactionVec) -> Self {
         self.satisfaction = satisfaction;
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn with_retained_evidence(mut self, retained_evidence: LeaseEvidenceVec) -> Self {
+        self.retained_evidence = retained_evidence;
         self
     }
 
@@ -184,7 +240,7 @@ impl ConcatRun {
 
     /// Returns the `DType` if this run is backed by a [`PlanSequence`].
     #[must_use]
-    pub fn sequence_dtype(&self) -> Option<&vortex_array::dtype::DType> {
+    pub fn sequence_dtype(&self) -> Option<&DType> {
         match &self.source {
             RunSource::Eager { .. } => None,
             RunSource::Sequence { sequence, .. } => Some(sequence.dtype()),
@@ -223,7 +279,7 @@ impl ConcatRun {
 
 #[derive(Debug, Default)]
 struct FrontierState {
-    queue: VecDeque<(FrontierWork, SatisfactionVec)>,
+    queue: VecDeque<(FrontierWork, SatisfactionVec, LeaseEvidenceVec)>,
     runs: Vec<Arc<ConcatRun>>,
     active_scouts: usize,
 }
@@ -269,10 +325,11 @@ impl Frontier {
     }
 
     pub(crate) fn push_lease_with_satisfaction(&self, lease: Lease, satisfaction: SatisfactionVec) {
-        self.state
-            .lock()
-            .queue
-            .push_front((FrontierWork::Lease(lease), satisfaction));
+        self.state.lock().queue.push_front((
+            FrontierWork::Lease(lease),
+            satisfaction,
+            LeaseEvidenceVec::new(),
+        ));
         let _ = self.waiters.notify_all();
     }
 
@@ -282,10 +339,20 @@ impl Frontier {
     }
 
     pub(crate) fn push_scout_with_satisfaction(&self, scout: Scout, satisfaction: SatisfactionVec) {
-        self.state
-            .lock()
-            .queue
-            .push_back((FrontierWork::Scout(scout), satisfaction));
+        self.push_scout_with_context(scout, satisfaction, LeaseEvidenceVec::new());
+    }
+
+    pub(crate) fn push_scout_with_context(
+        &self,
+        scout: Scout,
+        satisfaction: SatisfactionVec,
+        retained_evidence: LeaseEvidenceVec,
+    ) {
+        self.state.lock().queue.push_back((
+            FrontierWork::Scout(scout),
+            satisfaction,
+            retained_evidence,
+        ));
         let _ = self.waiters.notify_all();
     }
 
@@ -293,6 +360,16 @@ impl Frontier {
     pub fn push_concat_run(&self, run: Arc<ConcatRun>) {
         self.state.lock().runs.push(run);
         let _ = self.waiters.notify_all();
+    }
+
+    /// Returns the starting row of the front item in `queue`, if any, without popping it.
+    #[must_use]
+    pub(crate) fn peek_front_row_start(&self) -> Option<u64> {
+        let state = self.state.lock();
+        state.queue.front().map(|(work, _, _)| match work {
+            FrontierWork::Lease(l) => l.row_range.start,
+            FrontierWork::Scout(s) => s.row_range.start,
+        })
     }
 
     /// Pops the next unit of work (`Lease`s first, then `Scout`s).
@@ -304,12 +381,19 @@ impl Frontier {
 
     #[must_use]
     pub(crate) fn pop_with_satisfaction(&self) -> Option<(FrontierWork, SatisfactionVec)> {
+        self.pop_with_context().map(|(work, sat, _)| (work, sat))
+    }
+
+    #[must_use]
+    pub(crate) fn pop_with_context(
+        &self,
+    ) -> Option<(FrontierWork, SatisfactionVec, LeaseEvidenceVec)> {
         let mut state = self.state.lock();
-        let (work, satisfaction) = state.queue.pop_front()?;
+        let (work, satisfaction, retained_evidence) = state.queue.pop_front()?;
         if matches!(work, FrontierWork::Scout(_)) {
             state.active_scouts += 1;
         }
-        Some((work, satisfaction))
+        Some((work, satisfaction, retained_evidence))
     }
 
     /// Claims an unowned `ConcatRun` first, or bisect-steals the owned `ConcatRun` with the
@@ -363,6 +447,7 @@ impl Frontier {
                     source: run.source.clone(),
                     owned: AtomicBool::new(true),
                     satisfaction: run.satisfaction.clone(),
+                    retained_evidence: run.retained_evidence.clone(),
                 });
                 runs.push(Arc::clone(&stolen_run));
                 return Some((stolen_run, true));

@@ -342,4 +342,84 @@ mod tests {
         assert_eq!(empty_probe.stats().key_io_requests, 0);
         Ok(())
     }
+
+    #[test]
+    fn multi_run_key_ordered_probe_merges_and_strips_unprojected_key_column() -> VortexResult<()> {
+        let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+        let driver = MemoryObjectDriver::new();
+        let obj = scheduler.register(ObjectSpec::new(
+            ObjectIdentity::named("mem://multi-run-key-ordered"),
+            64,
+            None,
+            Some(4096),
+        ));
+        driver.insert(obj, Bytes::from(vec![0u8; 4096]));
+
+        let key_dt = DType::Primitive(PType::I64, Nullability::NonNullable);
+        let val_dt = DType::Primitive(PType::I64, Nullability::NonNullable);
+        let struct_dt = DType::Struct(
+            StructFields::new(
+                FieldNames::from(["k", "payload"]),
+                vec![key_dt.clone(), val_dt.clone()],
+            ),
+            Nullability::NonNullable,
+        );
+
+        // Run 0 has keys [10, 30, 50] with payloads [100, 300, 500].
+        // Run 1 has keys [5, 20, 40] with payloads [50, 200, 400].
+        let make_run = |keys: Vec<i64>, payloads: Vec<i64>, base_off: u64| {
+            let rows = keys.len() as u64;
+            let k_leaf = Arc::new(SortedLeaf::with_io(key_dt.clone(), keys, obj, base_off));
+            let v_leaf = Arc::new(SortedLeaf::with_io(
+                val_dt.clone(),
+                payloads,
+                obj,
+                base_off + 256,
+            ));
+            Arc::new(Plan::Struct {
+                row_count: rows,
+                fields: Arc::new(TwoColTable {
+                    dtype: struct_dt.clone(),
+                    key: Arc::new(Plan::Leaf(k_leaf)),
+                    payload: Arc::new(Plan::Leaf(v_leaf)),
+                }),
+            })
+        };
+
+        let run0 = make_run(vec![10, 30, 50], vec![100, 300, 500], 0);
+        let run1 = make_run(vec![5, 20, 40], vec![50, 200, 400], 512);
+
+        // Project ONLY `FieldId(1)` (`payload`), omitting `key_col` (`FieldId(0)`), while
+        // requesting `SortedProbeOrderMode::KeyOrdered` across 2 overlapping sorted runs (`P0-8`).
+        let mut probe = SortedProbe::<i64>::open_runs(
+            vec![(run0, None), (run1, None)],
+            FieldId(0),
+            ColMask::from_indices(vec![FieldId(1)]),
+            SortOrder::ascending_sql(),
+            SortedProbeOrderMode::KeyOrdered,
+            Arc::clone(&scheduler),
+        );
+        probe.push_keys(&[5, 10, 20, 30, 40, 50])?;
+        probe.finish_keys();
+
+        let batches = drive_probe(&mut probe, &scheduler, &driver)?;
+        let mut ctx = ExecutionCtx::new(crate::scan::worker::WORKER_SESSION.clone());
+        let mut payloads = Vec::new();
+        for batch in batches {
+            let st = batch
+                .as_opt::<vortex_array::arrays::Struct>()
+                .expect("projected StructArray");
+            // Synthetic key column MUST be stripped before emission (`names == ["payload"]`)!
+            assert_eq!(st.names(), &FieldNames::from(["payload"]));
+            let col = st
+                .unmasked_field(0)
+                .clone()
+                .execute::<PrimitiveArray>(&mut ctx)?;
+            payloads.extend_from_slice(col.as_slice::<i64>());
+        }
+        // Merged in strict ascending key order (`5, 10, 20, 30, 40, 50`) -> `[50, 100, 200, 300, 400, 500]`,
+        // NOT sorted on `payload` or interleaved run-by-run (`[100, 300, 500, 50, 200, 400]`).
+        assert_eq!(payloads, vec![50, 100, 200, 300, 400, 500]);
+        Ok(())
+    }
 }

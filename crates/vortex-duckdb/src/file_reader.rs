@@ -222,6 +222,7 @@ pub fn reader_bind(file: &OpenFileReader, result: &mut BindResultRef) -> VortexR
         aggregates: vec![],
         no_footer_caches: false,
         is_remote: is_remote_path(&file.scan_state().path),
+        scan_mode: crate::scan_mode(),
         unnest: None,
     })
 }

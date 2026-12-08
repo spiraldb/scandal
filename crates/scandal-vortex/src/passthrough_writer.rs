@@ -184,7 +184,11 @@ impl ColumnZoneBuilder {
             return Ok(Some(Vec::new()));
         }
         if let Some(zoned) = source_field_layout.as_opt::<Zoned>() {
-            let src_zone_len = u64::try_from(zoned.zone_len()).unwrap_or(0);
+            let src_zone_len = zoned
+                .zone_maps()
+                .first()
+                .and_then(|zm| u64::try_from(zm.zone_len()).ok())
+                .unwrap_or(0);
             if src_zone_len == 0 || !row_range.start.is_multiple_of(src_zone_len) {
                 return Ok(None);
             }

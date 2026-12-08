@@ -4,7 +4,7 @@
 use std::fmt;
 use std::sync::Arc;
 use std::task::{Wake, Waker};
-use std::thread::{Thread, ThreadId};
+use std::thread::{self, Thread, ThreadId};
 use std::time::Duration;
 
 use arrow_array::RecordBatch;
@@ -173,11 +173,11 @@ impl SyncPullScanner {
 
             // Lazily initialize and cache the calling thread's `Waker` (updating only if migrated
             // across threads), registering on blocked `Waiter`s with zero spin or per-batch allocs.
-            let cur_tid = std::thread::current().id();
+            let cur_tid = thread::current().id();
             let unpark_waker = match &self.cached_waker {
                 Some((tid, w)) if *tid == cur_tid => w,
                 _ => {
-                    let w = Waker::from(Arc::new(ThreadParkWaker(std::thread::current())));
+                    let w = Waker::from(Arc::new(ThreadParkWaker(thread::current())));
                     &self.cached_waker.insert((cur_tid, w)).1
                 }
             };
@@ -189,7 +189,7 @@ impl SyncPullScanner {
                 }
             }
             if !advanced && !self.pending_waiters.is_empty() {
-                std::thread::park_timeout(Duration::from_millis(1));
+                thread::park_timeout(Duration::from_millis(1));
             }
         }
     }

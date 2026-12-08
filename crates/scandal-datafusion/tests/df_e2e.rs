@@ -4501,3 +4501,49 @@ async fn duckdb_native_tpch_decimal_date_and_nullable_varchar_sql_parity() -> Vo
 
     Ok(())
 }
+
+
+#[tokio::test]
+async fn early_limit_drop_and_re_execution_returns_full_rows() -> VortexResult<()> {
+    let tmp = TempDir::new().map_err(|e| vortex_err!("{e}"))?;
+    let vx_session = make_vortex_writer_session();
+    let batch = build_fact_batch(1, 2_000)?;
+    let vx_bytes = write_vortex_bytes(&vx_session, &batch, 500)?;
+    let path = tmp.path().join("reexec.vortex");
+    std::fs::write(&path, &vx_bytes).map_err(|e| vortex_err!("{e}"))?;
+
+    let ctx = SessionContext::new();
+    let cfg = ScandalTableConfig::new();
+    let provider = Arc::new(
+        ScandalTableProvider::try_from_local_path(ScandalFormat::Vortex, &path, cfg)
+            .await
+            .map_err(|e| vortex_err!("{e}"))?,
+    );
+    ctx.register_table("reexec", provider)
+        .map_err(|e| vortex_err!("{e}"))?;
+
+    let plan = ctx
+        .sql("SELECT id, amount FROM reexec")
+        .await
+        .map_err(|e| vortex_err!("{e}"))?
+        .create_physical_plan()
+        .await
+        .map_err(|e| vortex_err!("{e}"))?;
+
+    // 1. Start execution and drop the stream early after 1 batch.
+    {
+        use futures::StreamExt;
+        let mut stream = plan
+            .execute(0, ctx.task_ctx())
+            .map_err(|e| vortex_err!("{e}"))?;
+        let _first = stream.next().await;
+    }
+
+    // 2. Re-execute the exact same plan to completion and verify all 2,000 rows are returned.
+    let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+        .await
+        .map_err(|e| vortex_err!("{e}"))?;
+    let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(total_rows, 2_000);
+    Ok(())
+}

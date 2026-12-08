@@ -18,7 +18,9 @@ use vortex_arrow::{ArrowExportOptions, CompactBuffers};
 use vortex_error::VortexResult;
 
 use crate::scan::{DriveStep, Scan, Worker, WorkerExecutor};
+use crate::sync::WaitRegistration;
 
+use super::lease::StreamLease;
 use super::shared_pump::{IoPumpMetrics, PartitionLease, SharedIoPump};
 use super::stream::array_to_record_batch;
 use super::telemetry::HostScanTelemetry;
@@ -34,6 +36,8 @@ pub struct PartitionStream {
     scan: Arc<Scan>,
     pump: Arc<SharedIoPump>,
     lease: PartitionLease,
+    stream_lease: Option<StreamLease>,
+    parked_registration: Option<WaitRegistration>,
     state: PartitionState,
     export_opts: ArrowExportOptions,
     exec_ctx: ExecutionCtx,
@@ -60,11 +64,21 @@ impl PartitionStream {
             scan,
             pump,
             lease,
+            stream_lease: None,
+            parked_registration: None,
             state: PartitionState::Active(Box::new(worker)),
             export_opts,
             exec_ctx,
             cached_schema: None,
         }
+    }
+
+    /// Attaches a per-scan RAII [`StreamLease`] so dropping all sibling partition streams early
+    /// immediately cancels this [`Scan`] even when sharing a multi-scan [`SharedIoPump`].
+    #[must_use]
+    pub fn with_stream_lease(mut self, lease: StreamLease) -> Self {
+        self.stream_lease = Some(lease);
+        self
     }
 
     /// Pre-populates the partition stream's Arrow `SchemaRef` (matching DataFusion `RecordBatchStream::schema()`).
@@ -119,6 +133,7 @@ impl Stream for PartitionStream {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = &mut *self;
+        this.parked_registration = None;
         if matches!(this.state, PartitionState::Finished) {
             return Poll::Ready(None);
         }
@@ -144,21 +159,31 @@ impl Stream for PartitionStream {
                 }
                 Ok(DriveStep::Blocked(waiter)) => {
                     this.pump.kick();
-                    if waiter.register(cx.waker().clone()) {
-                        continue;
+                    match waiter.register_scoped(cx.waker().clone()) {
+                        None => continue,
+                        Some(reg) => {
+                            this.parked_registration = Some(reg);
+                            return Poll::Pending;
+                        }
                     }
-                    return Poll::Pending;
                 }
                 Ok(DriveStep::Done) => {
                     this.state = PartitionState::Finished;
                     this.lease.mark_completed_cleanly();
                     this.lease.release();
+                    if let Some(sl) = &mut this.stream_lease {
+                        sl.mark_completed_cleanly();
+                        sl.release();
+                    }
                     return Poll::Ready(None);
                 }
                 Err(e) => {
                     this.state = PartitionState::Finished;
                     this.scan.cancel();
                     this.lease.release();
+                    if let Some(sl) = &mut this.stream_lease {
+                        sl.release();
+                    }
                     return Poll::Ready(Some(Err(e)));
                 }
             }
@@ -168,9 +193,13 @@ impl Stream for PartitionStream {
 
 impl Drop for PartitionStream {
     fn drop(&mut self) {
-        // Drop our `Worker` FIRST so its held `SpanGuard` / `PendingIo` / `SegmentPermit`s release
-        // immediately before releasing the `PartitionLease`.
+        // Drop any parked waker registration and our `Worker` FIRST so held `SpanGuard` /
+        // `PendingIo` / `SegmentPermit`s release before releasing the stream and pump leases.
+        self.parked_registration = None;
         self.state = PartitionState::Finished;
         self.lease.release();
+        if let Some(sl) = &mut self.stream_lease {
+            sl.release();
+        }
     }
 }

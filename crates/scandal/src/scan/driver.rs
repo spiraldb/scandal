@@ -5,6 +5,8 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+use parking_lot::RwLock;
+use rustc_hash::FxHashMap;
 use vortex_array::ArrayRef;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::fns::max::Max;
@@ -241,6 +243,7 @@ pub struct Scan {
     expected_workers: usize,
     output: OutputControl,
     order_mode: OrderMode,
+    requested_limit: Option<u64>,
     priority_order: Option<PriorityOrder>,
     row_idx_offset: u64,
     chunking: Chunking,
@@ -301,14 +304,7 @@ impl Scan {
                 });
             }
         }
-        let output = if order_mode == OrderMode::RowOrdered && !blueprint.is_aggregate() {
-            OutputControl::RowOrdered(Arc::new(OrderBuffer::new(rows, None)))
-        } else {
-            OutputControl::Unordered {
-                limit: None,
-                remaining: None,
-            }
-        };
+        let output = Self::build_output_control(rows, order_mode, None, blueprint.is_reduction());
         let io_scope = Arc::new(scheduler.scope());
         Self {
             plan,
@@ -319,7 +315,7 @@ impl Scan {
             io_scope,
             session: super::worker::WORKER_SESSION.clone(),
             canonical_slots: Arc::new(CanonicalSlots::new()),
-            dict_filter_cache: Arc::new(parking_lot::RwLock::new(rustc_hash::FxHashMap::default())),
+            dict_filter_cache: Arc::new(RwLock::new(FxHashMap::default())),
             ewma: Arc::new(ConjunctEwmaTable::new()),
             dynamic_filter: Arc::new(DynamicFilter::new()),
             telemetry: Arc::new(SharedScanTelemetry::new()),
@@ -328,9 +324,54 @@ impl Scan {
             expected_workers: 1,
             output,
             order_mode,
+            requested_limit: None,
             priority_order: None,
             row_idx_offset: 0,
             chunking: Self::DEFAULT_CHUNKING,
+        }
+    }
+
+    fn build_output_control(
+        total_rows: u64,
+        order_mode: OrderMode,
+        requested_limit: Option<u64>,
+        is_reduction: bool,
+    ) -> OutputControl {
+        if is_reduction {
+            return OutputControl::Unordered {
+                limit: None,
+                remaining: None,
+            };
+        }
+        if order_mode == OrderMode::RowOrdered {
+            OutputControl::RowOrdered(Arc::new(OrderBuffer::new(total_rows, requested_limit)))
+        } else {
+            match requested_limit {
+                Some(limit) => OutputControl::Unordered {
+                    limit: Some(Arc::new(RowLimit::bounded(limit))),
+                    remaining: Some(Arc::new(AtomicU64::new(limit))),
+                },
+                None => OutputControl::Unordered {
+                    limit: None,
+                    remaining: None,
+                },
+            }
+        }
+    }
+
+    fn rebuild_output_control(&mut self) {
+        let is_reduction = self.blueprint.is_reduction();
+        self.output = Self::build_output_control(
+            self.plan.row_count(),
+            self.order_mode,
+            self.requested_limit,
+            is_reduction,
+        );
+        if !is_reduction
+            && self.requested_limit == Some(0)
+            && self.plan.row_count() > 0
+        {
+            self.telemetry.mark_cancelled_early();
         }
     }
 
@@ -358,22 +399,14 @@ impl Scan {
     }
 
     /// Configures a contiguous `RowLimit` for this `Scan`.
+    ///
+    /// Ignored when the active [`Emit`] is a reduction ([`Emit::Aggregate`] or [`Emit::GroupBy`]),
+    /// and automatically preserved & applied if [`Self::with_emit`] subsequently switches back to
+    /// [`Emit::Project`] or [`Emit::Unnest`].
     #[must_use]
     pub fn with_row_limit(mut self, limit: u64) -> Self {
-        if self.order_mode == OrderMode::RowOrdered && !self.blueprint.is_aggregate() {
-            self.output = OutputControl::RowOrdered(Arc::new(OrderBuffer::new(
-                self.plan.row_count(),
-                Some(limit),
-            )));
-        } else {
-            self.output = OutputControl::Unordered {
-                limit: Some(Arc::new(RowLimit::bounded(limit))),
-                remaining: Some(Arc::new(AtomicU64::new(limit))),
-            };
-        }
-        if limit == 0 && self.plan.row_count() > 0 {
-            self.telemetry.mark_cancelled_early();
-        }
+        self.requested_limit = Some(limit);
+        self.rebuild_output_control();
         self
     }
 
@@ -384,17 +417,13 @@ impl Scan {
         self
     }
 
-    /// Configures the mutually exclusive output mode (`Emit::Project` vs `Emit::Aggregate`) on this `Scan`.
+    /// Configures the mutually exclusive output mode (`Emit::Project`, `Emit::Aggregate`,
+    /// `Emit::GroupBy`, or `Emit::Unnest`) on this `Scan`, rebuilding `OutputControl` so reduction
+    /// emits disable `RowOrdered` / `row_limit` while row-emitting modes restore both.
     #[must_use]
     pub fn with_emit(mut self, emit: Emit) -> Self {
-        let is_agg = matches!(emit, Emit::Aggregate(_));
         self.blueprint = Arc::new(self.blueprint.with_emit(emit));
-        if is_agg {
-            self.output = OutputControl::Unordered {
-                limit: None,
-                remaining: None,
-            };
-        }
+        self.rebuild_output_control();
         self
     }
 
@@ -499,10 +528,18 @@ impl Scan {
         }
     }
 
-    /// Signals early cancellation across all workers of this `Scan`.
+    /// Signals early cancellation across all workers of this `Scan` and immediately purges
+    /// retained `IoScope` buffers, buffered `OrderBuffer` batches, `CanonicalSlots`, and
+    /// `dict_filter_cache` entries (`P0-3`).
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
         self.telemetry.mark_cancelled_early();
+        self.io_scope.clear();
+        if let Some(ob) = self.output.order_buffer() {
+            ob.cancel();
+        }
+        self.canonical_slots.clear();
+        self.dict_filter_cache.write().clear();
         self.frontier.notify_waiters();
         self.steal_pool.notify_all();
     }

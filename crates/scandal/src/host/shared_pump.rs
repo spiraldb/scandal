@@ -9,20 +9,24 @@
 
 use std::fmt;
 use std::future::{Future, poll_fn};
+use std::mem;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::task::Poll;
+use std::thread::{self, Builder as ThreadBuilder, JoinHandle};
 use std::time::Instant;
 
 use futures::stream::{FuturesUnordered, Stream};
 use parking_lot::Mutex;
+use tokio::runtime::{Builder as TokioBuilder, Handle as TokioHandle};
 use tokio::sync::Notify;
+use tokio::task::AbortHandle;
+use vortex_error::{VortexResult, vortex_err};
 
 use crate::io::{IoScheduler, PhysicalRead};
 use crate::scan::{Progress, Scan, ScanAggState};
 use crate::sync::Waiter;
-use vortex_error::VortexResult;
 
 use super::io_driver::HostIoDriver;
 
@@ -168,19 +172,19 @@ enum ActiveBgWorker {
     SharedTask {
         stop: Arc<AtomicBool>,
         notify: Arc<Notify>,
-        abort: tokio::task::AbortHandle,
+        abort: AbortHandle,
     },
     DedicatedThreads {
         stop: Arc<AtomicBool>,
         notify: Arc<Notify>,
-        joins: Vec<std::thread::JoinHandle<()>>,
+        joins: Vec<JoinHandle<()>>,
     },
 }
 
 #[derive(Default)]
 struct BgState {
     active: Option<ActiveBgWorker>,
-    retired_threads: Vec<std::thread::JoinHandle<()>>,
+    retired_threads: Vec<JoinHandle<()>>,
     permanently_closed: bool,
 }
 
@@ -260,6 +264,34 @@ impl SharedIoPump {
     #[must_use]
     pub fn active_partitions(&self) -> usize {
         self.active_partitions.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` when a background task or dedicated OS pump thread is currently running.
+    #[must_use]
+    pub fn is_background_active(&self) -> bool {
+        self.has_active_bg.load(Ordering::Acquire)
+    }
+
+    /// Spawns `num_partitions` sibling [`super::PartitionStream`]s bound to a single
+    /// [`super::SharedScanLease`] so dropping all partition streams early immediately cancels
+    /// `scan` and stops this background pump once no active partitions remain.
+    #[cfg(feature = "arrow")]
+    #[must_use]
+    pub fn partition_streams(
+        self: &Arc<Self>,
+        scan: Arc<Scan>,
+        num_partitions: usize,
+    ) -> Vec<super::partition_stream::PartitionStream> {
+        let count = num_partitions.max(1);
+        let (_, leases) =
+            super::lease::SharedScanLease::pre_leased(Arc::clone(&scan), count, Some(Arc::clone(self)));
+        leases
+            .into_iter()
+            .map(|sl| {
+                super::partition_stream::PartitionStream::new(Arc::clone(&scan), Arc::clone(self))
+                    .with_stream_lease(sl)
+            })
+            .collect()
     }
 
     /// Acquires an RAII [`PartitionLease`] for one sibling partition stream.
@@ -371,7 +403,7 @@ impl SharedIoPump {
         let drv = Arc::clone(&self.io_driver);
         let sched = Arc::clone(&self.scheduler);
         let telem = Arc::clone(&self.telemetry);
-        if let Ok(rt_handle) = tokio::runtime::Handle::try_current() {
+        if let Ok(rt_handle) = TokioHandle::try_current() {
             rt_handle.spawn(async move {
                 let res = drv.execute_read(pr).await;
                 let nbytes = res.as_ref().map_or(0, |r| r.bytes.len());
@@ -380,13 +412,13 @@ impl SharedIoPump {
             });
             return;
         }
-        std::thread::spawn(move || {
-            let res = match tokio::runtime::Builder::new_current_thread()
+        thread::spawn(move || {
+            let res = match TokioBuilder::new_current_thread()
                 .enable_all()
                 .build()
             {
                 Ok(rt) => rt.block_on(drv.execute_read(pr)),
-                Err(e) => Err(Arc::new(vortex_error::vortex_err!(
+                Err(e) => Err(Arc::new(vortex_err!(
                     "Failed to build fallback runtime for async read: {e}"
                 ))),
             };
@@ -424,7 +456,7 @@ impl SharedIoPump {
 
         match self.mode {
             IoPumpMode::SharedRuntime => {
-                if let Ok(rt_handle) = tokio::runtime::Handle::try_current() {
+                if let Ok(rt_handle) = TokioHandle::try_current() {
                     let join = rt_handle.spawn(run_pump_loop(
                         sched,
                         driver,
@@ -484,7 +516,7 @@ impl SharedIoPump {
 
     /// Stops the current background pump generation **without blocking** (safe inside `Stream::poll_next`),
     /// allowing future staggered partitions (`execute(p)`) to restart a fresh generation cleanly!
-    pub(crate) fn stop_background_nonblocking(&self) {
+    pub fn stop_background_nonblocking(&self) {
         let mut guard = self.bg.lock();
         self.has_active_bg.store(false, Ordering::Release);
         if let Some(worker) = guard.active.take() {
@@ -522,7 +554,7 @@ impl SharedIoPump {
             let mut guard = self.bg.lock();
             guard.permanently_closed = true;
             self.has_active_bg.store(false, Ordering::Release);
-            let mut joins = std::mem::take(&mut guard.retired_threads);
+            let mut joins = mem::take(&mut guard.retired_threads);
             if let Some(worker) = guard.active.take() {
                 match worker {
                     ActiveBgWorker::SharedTask {
@@ -548,7 +580,7 @@ impl SharedIoPump {
             joins
         };
 
-        let cur_tid = std::thread::current().id();
+        let cur_tid = thread::current().id();
         for join in threads_to_join {
             if join.thread().id() != cur_tid {
                 let _ = join.join();
@@ -569,11 +601,11 @@ fn spawn_dedicated_pump_thread(
     telem: Arc<SharedPumpTelemetry>,
     stop: Arc<AtomicBool>,
     notify: Arc<Notify>,
-) -> Option<std::thread::JoinHandle<()>> {
-    std::thread::Builder::new()
+) -> Option<JoinHandle<()>> {
+    ThreadBuilder::new()
         .name("scandal-io-pump".to_owned())
         .spawn(move || {
-            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            let Ok(rt) = TokioBuilder::new_current_thread()
                 .enable_all()
                 .build()
             else {

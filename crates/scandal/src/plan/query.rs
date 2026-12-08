@@ -51,6 +51,27 @@ pub struct ScanQuery {
     /// `ListView` layout restricts which rows of this subtree participate in the parent query
     /// without being represented in `self.filters`.
     pub has_opaque_filters: bool,
+    /// Pure-element zone-pruning predicate carried down `UnnestSpec::list_path` after
+    /// `narrow_struct_field` lowers `Emit::Unnest` to `Emit::Project` (`P0-6`), so
+    /// [`Self::narrow_list_elements_for_layout`] still attaches element zone evidence on
+    /// `ListLayout::elements`.
+    unnest_element_filter: Option<(FieldPath, BoundExpression)>,
+}
+
+fn extract_unnest_element_filter(
+    output: &Option<Emit>,
+    snapshot_dynamic: bool,
+) -> Option<(FieldPath, BoundExpression)> {
+    let Some(Emit::Unnest(spec)) = output else {
+        return None;
+    };
+    let ef = spec.element_filter.as_ref()?;
+    let expr = if snapshot_dynamic {
+        Blueprint::snapshot_dynamic_expr(ef)
+    } else {
+        ef.clone()
+    };
+    Some((spec.list_path.clone(), expr))
 }
 
 impl ScanQuery {
@@ -61,11 +82,13 @@ impl ScanQuery {
         output: Option<Emit>,
         field_masks: Vec<FieldMask>,
     ) -> Self {
+        let unnest_element_filter = extract_unnest_element_filter(&output, false);
         Self {
             filters,
             output,
             field_masks,
             has_opaque_filters: false,
+            unnest_element_filter,
         }
     }
 
@@ -77,6 +100,7 @@ impl ScanQuery {
             output: None,
             field_masks,
             has_opaque_filters: false,
+            unnest_element_filter: None,
         }
     }
 
@@ -91,12 +115,14 @@ impl ScanQuery {
             .map(|c| Blueprint::snapshot_dynamic_expr(&c.eval))
             .collect();
         let output = Some(blueprint.emit.clone());
+        let unnest_element_filter = extract_unnest_element_filter(&output, true);
         let field_masks = blueprint.masks.total_cols.to_field_masks(root_dtype);
         Self {
             filters,
             output,
             field_masks,
             has_opaque_filters: false,
+            unnest_element_filter,
         }
     }
 
@@ -110,6 +136,7 @@ impl ScanQuery {
     /// Replaces `self.output`.
     #[must_use]
     pub fn with_output(mut self, output: Option<Emit>) -> Self {
+        self.unnest_element_filter = extract_unnest_element_filter(&output, false);
         self.output = output;
         self
     }
@@ -214,6 +241,16 @@ impl ScanQuery {
             }
         }
 
+        let unnest_element_filter =
+            self.unnest_element_filter
+                .as_ref()
+                .and_then(|(path, ef)| match path.parts().split_first() {
+                    Some((Field::Name(first), rest)) if *first == name => {
+                        Some((FieldPath::from(rest.to_vec()), ef.clone()))
+                    }
+                    _ => None,
+                });
+
         let output = self.output.as_ref().and_then(|emit| {
             narrow_emit_to_struct_field(emit, &name, field_dtype, has_opaque_filters)
         });
@@ -223,6 +260,7 @@ impl ScanQuery {
             output,
             field_masks,
             has_opaque_filters,
+            unnest_element_filter,
         }
     }
 
@@ -272,7 +310,18 @@ impl ScanQuery {
         if had_any_parent_filter {
             has_opaque_filters = true;
         }
-        if let Some(Emit::Unnest(spec)) = &self.output
+        if let Some((path, ef)) = &self.unnest_element_filter
+            && path.is_root()
+        {
+            has_opaque_filters = true;
+            let mut ef_conjuncts = Vec::new();
+            split_and_conjuncts(ef, &mut ef_conjuncts);
+            for c in ef_conjuncts {
+                if c.dtype().is_boolean() {
+                    push_unique(&mut filters, c.clone());
+                }
+            }
+        } else if let Some(Emit::Unnest(spec)) = &self.output
             && spec.list_path.is_root()
         {
             has_opaque_filters = true;
@@ -300,6 +349,7 @@ impl ScanQuery {
             output,
             field_masks,
             has_opaque_filters,
+            unnest_element_filter: None,
         }
     }
 }
@@ -526,30 +576,41 @@ fn narrow_emit_to_struct_field(
         Emit::Unnest(spec) => match spec.list_path.parts().split_first() {
             Some((Field::Name(first), rest)) if first == field_name => {
                 let stepped_path = FieldPath::from(rest.to_vec());
-                let Ok(virtual_dt) =
+                if let Ok(virtual_dt) =
                     UnnestSpec::virtual_row_dtype(field_dtype, &stepped_path, spec.null_handling)
-                else {
-                    return None;
-                };
-                let mut exprs = Vec::new();
-                if let Some(pf) = &spec.post_filter {
-                    collect_struct_field_projections(pf, field_name, &virtual_dt, &mut exprs);
+                {
+                    let mut exprs = Vec::new();
+                    if let Some(pf) = &spec.post_filter {
+                        collect_struct_field_projections(pf, field_name, &virtual_dt, &mut exprs);
+                    }
+                    collect_struct_field_projections(
+                        &spec.projection,
+                        field_name,
+                        &virtual_dt,
+                        &mut exprs,
+                    );
+                    if exprs.is_empty() {
+                        return Some(Emit::Project(BoundExpression::new_root(
+                            field_dtype.clone(),
+                        )));
+                    }
                 }
-                collect_struct_field_projections(
-                    &spec.projection,
-                    field_name,
-                    &virtual_dt,
-                    &mut exprs,
-                );
-                let narrowed_proj = pack_expressions(exprs)
-                    .unwrap_or_else(|| BoundExpression::new_root(virtual_dt));
-                Some(Emit::unnest(UnnestSpec {
-                    list_path: stepped_path,
-                    null_handling: spec.null_handling,
-                    element_filter: spec.element_filter.clone(),
-                    post_filter: None,
-                    projection: narrowed_proj,
-                }))
+                // Soundness (`P0-6`): stepping into the struct child along `list_path` must NEVER
+                // forward a mutilated `Emit::Unnest` that drops `post_filter` or binds virtual-row
+                // projections against un-unnested `field_dtype`! Mirror `Emit::GroupBy` by lowering
+                // to a child `Emit::Project` covering the narrowed I/O field masks (`stepped_path`
+                // element subfields + any sibling subfields inside `field_name`), while the root
+                // scan executes the actual `UNNEST` + `post_filter` + `projection`.
+                let split = crate::compile::QueryMasks::split_unnest_masks(spec);
+                let sub_masks =
+                    FieldMaskOps::step(&split.physical_root_masks, &Field::Name(field_name.clone()));
+                if sub_masks.is_empty() {
+                    Some(Emit::Project(BoundExpression::new_root(
+                        field_dtype.clone(),
+                    )))
+                } else {
+                    Emit::project_masks(field_dtype, &sub_masks).ok()
+                }
             }
             _ => {
                 let mut exprs = Vec::new();
@@ -915,4 +976,167 @@ fn unbind_lambda_body(expr: &BoundExpression, params: &[FieldName]) -> VortexRes
         );
     }
     Expression::try_new(scalar_fn.clone(), children)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
+    use vortex_error::VortexResult;
+
+    use super::ScanQuery;
+    use crate::plan::{
+        AggRequest, Emit, FieldMask, FieldPath, LeafNode, Plan, ShareId, UnnestNullHandling,
+        UnnestSpec, col, get_item, gt, lit, pack,
+    };
+
+    #[derive(Debug)]
+    struct StubLeaf(DType);
+
+    impl LeafNode for StubLeaf {
+        fn row_count(&self) -> u64 {
+            4
+        }
+
+        fn dtype(&self) -> &DType {
+            &self.0
+        }
+
+        fn reads(&self, _rows: &crate::plan::RowSet, _out: &mut Vec<crate::io::IoRequest>) {}
+
+        fn decode(
+            &self,
+            _rows: &crate::plan::RowSet,
+            _bufs: &crate::plan::ReadBuffers,
+            _cx: &mut crate::plan::EvalCx<'_>,
+        ) -> VortexResult<vortex_array::ArrayRef> {
+            vortex_error::vortex_bail!("stub")
+        }
+    }
+
+    #[test]
+    fn narrow_struct_field_lowers_emit_unnest_to_project_preserving_post_filter_fields()
+    -> VortexResult<()> {
+        let elem_dt = DType::Struct(
+            StructFields::new(
+                FieldNames::from(["val", "flag"]),
+                vec![
+                    DType::Primitive(PType::I64, Nullability::NonNullable),
+                    DType::Primitive(PType::I64, Nullability::NonNullable),
+                ],
+            ),
+            Nullability::NonNullable,
+        );
+        let list_dt = DType::List(Arc::new(elem_dt.clone()), Nullability::NonNullable);
+        let nested_dt = DType::Struct(
+            StructFields::new(
+                FieldNames::from(["items", "gate", "unused"]),
+                vec![
+                    list_dt.clone(),
+                    DType::Primitive(PType::I64, Nullability::NonNullable),
+                    DType::Primitive(PType::I64, Nullability::NonNullable),
+                ],
+            ),
+            Nullability::NonNullable,
+        );
+        let root_dt = DType::Struct(
+            StructFields::new(FieldNames::from(["nested"]), vec![nested_dt.clone()]),
+            Nullability::NonNullable,
+        );
+        let unnested_nested_dt = DType::Struct(
+            StructFields::new(
+                FieldNames::from(["items", "gate", "unused"]),
+                vec![
+                    elem_dt.clone(),
+                    DType::Primitive(PType::I64, Nullability::NonNullable),
+                    DType::Primitive(PType::I64, Nullability::NonNullable),
+                ],
+            ),
+            Nullability::NonNullable,
+        );
+        let virtual_dt = DType::Struct(
+            StructFields::new(FieldNames::from(["nested"]), vec![unnested_nested_dt]),
+            Nullability::NonNullable,
+        );
+
+        let elem_filter = gt(col("flag"), lit(0_i64)).bind(&elem_dt)?;
+        // `post_filter` reads `nested.gate > 10` while `projection` only projects `nested.items.val`!
+        let post_filter = gt(get_item("gate", col("nested")), lit(10_i64)).bind(&virtual_dt)?;
+        let projection = pack(
+            [(
+                "out_val",
+                get_item("val", get_item("items", col("nested"))),
+            )],
+            Nullability::NonNullable,
+        )
+        .bind(&virtual_dt)?;
+
+        let spec = UnnestSpec::new(
+            FieldPath::from_iter([
+                vortex_array::dtype::Field::from("nested"),
+                vortex_array::dtype::Field::from("items"),
+            ]),
+            projection,
+        )
+        .with_element_filter(elem_filter.clone())
+        .with_post_filter(post_filter)
+        .with_null_handling(UnnestNullHandling::Drop);
+        let _ = root_dt;
+        let query = ScanQuery::new(Vec::new(), Some(Emit::unnest(spec)), vec![FieldMask::All]);
+        assert!(!query.output.as_ref().expect("emit").is_reduction());
+
+        let narrowed = query.narrow_struct_field("nested", &nested_dt);
+        // Must lower to `Emit::Project` (NOT mutilated `Emit::Unnest` dropping `post_filter`)
+        // AND retain both `items` (from projection) and `gate` (from `post_filter`) while pruning `unused`!
+        let Some(Emit::Project(child_proj)) = narrowed.output.as_ref() else {
+            panic!(
+                "expected Some(Emit::Project) on child struct, got {:?}",
+                narrowed.output
+            );
+        };
+        let proj_sf = child_proj
+            .dtype()
+            .as_struct_fields_opt()
+            .expect("projected struct dtype");
+        assert!(proj_sf.find("items").is_some(), "must retain items list");
+        assert!(
+            proj_sf.find("gate").is_some(),
+            "must retain post_filter sibling field `gate`"
+        );
+        assert!(
+            proj_sf.find("unused").is_none(),
+            "must prune unreferenced field `unused`"
+        );
+
+        // Stepping further into `items` -> `narrow_list_elements_for_layout` MUST still deliver
+        // `element_filter` into `elem_query.filters` for element zone pruning!
+        let elem_query = narrowed
+            .narrow_struct_field("items", &list_dt)
+            .narrow_list_elements_for_layout(&elem_dt, true);
+        assert_eq!(elem_query.filters, vec![elem_filter]);
+        assert!(elem_query.has_opaque_filters);
+        Ok(())
+    }
+
+    #[test]
+    fn emit_is_reduction_and_plan_dict_unions_codes_nullability() {
+        let agg = Emit::Aggregate(vec![AggRequest::row_count()]);
+        assert!(agg.is_reduction());
+        let gb = Emit::GroupBy {
+            keys: Vec::new(),
+            aggs: vec![AggRequest::row_count()],
+        };
+        assert!(gb.is_reduction());
+
+        let codes = Arc::new(Plan::Leaf(Arc::new(StubLeaf(DType::Primitive(
+            PType::U16,
+            Nullability::Nullable,
+        )))));
+        let values = Arc::new(Plan::Leaf(Arc::new(StubLeaf(DType::Utf8(
+            Nullability::NonNullable,
+        )))));
+        let dict = Plan::dict(codes, values, false, ShareId(7));
+        assert_eq!(dict.dtype(), &DType::Utf8(Nullability::Nullable));
+    }
 }

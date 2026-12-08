@@ -4481,7 +4481,9 @@ version = "0.1.0"
 dependencies = [
  "prost",
  "vortex-array",
+ "vortex-buffer",
  "vortex-error",
+ "vortex-expr",
  "vortex-session",
  "vortex-utils",
 ]

@@ -15,7 +15,9 @@ use vortex_error::VortexResult;
 use crate::compile::Blueprint;
 use crate::io::{IoLimits, IoScheduler};
 use crate::kernel::RowSet;
-use crate::plan::{AggRequest, ColMask, DeleteSource, LazyNode, Plan, SeekGranularity};
+use crate::plan::{
+    AggRequest, ColMask, DeleteSource, LazyNode, Plan, PreloadedDeletes, SeekGranularity,
+};
 use crate::sync::{WaitQueue, Waiter};
 
 use super::descriptor::{PrefetchedMetaStore, SplitDescriptor};
@@ -546,18 +548,33 @@ impl Splitter {
                     }
                     Plan::Deleted { data, deletes } => {
                         changed = true;
-                        if let Some(init_mask) = deletes.initial_mask() {
-                            if let Some(ready) =
-                                Self::apply_delete_mask(seg, Arc::clone(data), init_mask, stats)
-                            {
-                                next.push(FrontierSlot::Unresolved(ready));
+                        match deletes.preloaded() {
+                            PreloadedDeletes::Excluded(init_mask) => {
+                                if let Some(ready) =
+                                    Self::apply_delete_mask(seg, Arc::clone(data), init_mask, stats)
+                                {
+                                    next.push(FrontierSlot::Unresolved(ready));
+                                }
                             }
-                        } else {
-                            // Push `DeleteSource` inward past `Lazy`/`Zoned`/`Concat` so data
-                            // min/max pruning runs BEFORE any delete-file I/O (`DESIGN.md` §0.8 / `R7`)!
-                            seg.plan = Arc::clone(data);
-                            seg.pending_deletes = Some(Arc::clone(deletes));
-                            next.push(FrontierSlot::Unresolved(seg));
+                            PreloadedDeletes::Included(keep) => {
+                                let excluded =
+                                    RowSet::from_range(0..data.row_count()).difference(keep);
+                                if let Some(ready) = Self::apply_delete_mask(
+                                    seg,
+                                    Arc::clone(data),
+                                    &excluded,
+                                    stats,
+                                ) {
+                                    next.push(FrontierSlot::Unresolved(ready));
+                                }
+                            }
+                            PreloadedDeletes::Lazy => {
+                                // Push `DeleteSource` inward past `Lazy`/`Zoned`/`Concat` so data
+                                // min/max pruning runs BEFORE any delete-file I/O (`DESIGN.md` §0.8 / `R7`)!
+                                seg.plan = Arc::clone(data);
+                                seg.pending_deletes = Some(Arc::clone(deletes));
+                                next.push(FrontierSlot::Unresolved(seg));
+                            }
                         }
                     }
                     Plan::Indexed { data, evidence } => {

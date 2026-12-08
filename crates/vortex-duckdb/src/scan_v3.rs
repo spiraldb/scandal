@@ -41,13 +41,22 @@ use vortex_utils::aliases::dash_map::DashMap;
 use crate::SESSION;
 use crate::native_io::DuckDbIo;
 use crate::native_io::Polled;
+use crate::native_io::RegisteredObject;
 use crate::native_io::Waiting;
+use crate::native_io::WorkerWaitState;
 
 /// A joined V3 worker handle that releases its one-shot pending-claimer token on first step or
 /// drop so extra DuckDB threads stop joining as soon as all frontier units are covered.
 pub struct V3WorkerHandle {
     worker: Worker,
+    wait_state: WorkerWaitState,
     pending_claim: Option<Arc<AtomicUsize>>,
+}
+
+/// A per-thread worker handle for [`V3TableScan`] with reusable waker state.
+pub(crate) struct V3TableWorker {
+    worker: Worker,
+    wait_state: WorkerWaitState,
 }
 
 impl V3WorkerHandle {
@@ -116,6 +125,22 @@ fn plan_unit_hint(plan: &Plan) -> usize {
     }
 }
 
+/// Returns `true` when `plan` contains a root or wrapped `Plan::Lazy` node whose final work-unit
+/// count is only discovered after expansion.
+fn contains_lazy(plan: &Plan) -> bool {
+    match plan {
+        Plan::Lazy(_) => true,
+        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => contains_lazy(data),
+        Plan::Concat { children, .. } => children.iter().any(|child| contains_lazy(child)),
+        Plan::Sequence(_)
+        | Plan::Struct { .. }
+        | Plan::List { .. }
+        | Plan::Dict { .. }
+        | Plan::Nested(_)
+        | Plan::Leaf(_) => false,
+    }
+}
+
 /// Returns `true` when `Scan::open_with_scheduler` places `plan` directly into a `ConcatRun`
 /// without an initial root `Scout`.
 fn starts_expanded_on_frontier(plan: &Plan) -> bool {
@@ -131,13 +156,22 @@ fn starts_expanded_on_frontier(plan: &Plan) -> bool {
 pub(crate) struct V3FileScan {
     scan: Arc<Scan>,
     io: DuckDbIo,
+    _registered_object: Option<RegisteredObject>,
     total_rows: u64,
     rows_emitted: AtomicU64,
     initial_unit_hint: usize,
+    max_workers: usize,
+    has_lazy: bool,
     joined_workers: AtomicUsize,
     pending_claimers: Arc<AtomicUsize>,
     scout_expanded: AtomicBool,
     exhausted: AtomicBool,
+}
+
+impl Drop for V3FileScan {
+    fn drop(&mut self) {
+        self.scan.cancel();
+    }
 }
 
 impl V3FileScan {
@@ -180,9 +214,12 @@ impl V3FileScan {
             return Ok(Self {
                 scan,
                 io,
+                _registered_object: None,
                 total_rows: 0,
                 rows_emitted: AtomicU64::new(0),
                 initial_unit_hint: 0,
+                max_workers: 1,
+                has_lazy: false,
                 joined_workers: AtomicUsize::new(0),
                 pending_claimers: Arc::new(AtomicUsize::new(0)),
                 scout_expanded: AtomicBool::new(true),
@@ -195,7 +232,8 @@ impl V3FileScan {
         } else {
             ObjectSpec::nvme(path, None)
         };
-        let object_id = io.scheduler().register(spec);
+        let registered_object = io.register_object(spec);
+        let object_id = registered_object.id();
 
         let shared_state = Arc::new(VortexSharedState::new().with_defer_canonical(true));
         let canonical_slots = Arc::clone(shared_state.canonical_slots());
@@ -226,13 +264,20 @@ impl V3FileScan {
             });
         }
 
+        let has_lazy = contains_lazy(&plan);
+        let max_workers = max_threads.max(1);
         let initial_unit_hint = if total_rows == 0 {
             0
         } else {
             plan_unit_hint(&plan).max(1)
         };
-        let expected_workers = initial_unit_hint.min(max_threads.max(1)).max(1);
-        let scout_expanded = starts_expanded_on_frontier(&plan) || initial_unit_hint <= 1;
+        let expected_workers = if has_lazy {
+            max_workers
+        } else {
+            initial_unit_hint.min(max_workers).max(1)
+        };
+        let scout_expanded =
+            !has_lazy && (starts_expanded_on_frontier(&plan) || initial_unit_hint <= 1);
 
         let scan = Arc::new(
             Scan::open_with_scheduler(
@@ -249,9 +294,12 @@ impl V3FileScan {
         Ok(Self {
             scan,
             io,
+            _registered_object: Some(registered_object),
             total_rows,
             rows_emitted: AtomicU64::new(0),
             initial_unit_hint,
+            max_workers,
+            has_lazy,
             joined_workers: AtomicUsize::new(0),
             pending_claimers: Arc::new(AtomicUsize::new(0)),
             scout_expanded: AtomicBool::new(scout_expanded),
@@ -265,9 +313,10 @@ impl V3FileScan {
     /// `Plan::Deleted`, `Scan::unclaimed_work()` starts at `1` (the unexpanded root scout) and
     /// drops to `0` while Thread 0 reads zone maps. Peer DuckDB threads up to `initial_unit_hint`
     /// are allowed to join while `!scan.is_exhausted()` so `reader_try_initialize_scan` never
-    /// prematurely retires the file; single-morsel files (`initial_unit_hint == 1`) remain capped
-    /// at 1 worker, and once the root scout expands, extra threads stop joining as soon as
-    /// `pending_claimers` covers `unclaimed_work()`.
+    /// prematurely retires the file; single-morsel non-lazy files (`initial_unit_hint == 1`)
+    /// remain capped at 1 worker, while `Plan::Lazy` plans lift their cap to `max_workers` as soon
+    /// as expansion exposes more than 1 unclaimed work unit. Once expanded, extra threads stop
+    /// joining as soon as `pending_claimers` covers `unclaimed_work()`.
     pub(crate) fn try_join_worker(&self) -> Option<V3WorkerHandle> {
         if self.exhausted.load(Ordering::Acquire) {
             return None;
@@ -280,12 +329,19 @@ impl V3FileScan {
             self.scout_expanded.store(true, Ordering::Release);
         }
 
+        let expanded = self.scout_expanded.load(Ordering::Acquire);
+        let worker_cap = if self.has_lazy && expanded {
+            self.max_workers.max(self.initial_unit_hint)
+        } else {
+            self.initial_unit_hint
+        };
+
         let mut joined = self.joined_workers.load(Ordering::Acquire);
         loop {
-            if joined >= self.initial_unit_hint {
+            if joined >= worker_cap {
                 return None;
             }
-            if self.scout_expanded.load(Ordering::Acquire) {
+            if expanded {
                 let pending = self.pending_claimers.load(Ordering::Acquire);
                 let unclaimed = self.scan.unclaimed_work();
                 if unclaimed <= pending {
@@ -307,7 +363,7 @@ impl V3FileScan {
         }
 
         self.pending_claimers.fetch_add(1, Ordering::AcqRel);
-        if self.scout_expanded.load(Ordering::Acquire) {
+        if expanded {
             let pending = self.pending_claimers.load(Ordering::Acquire);
             let unclaimed = self.scan.unclaimed_work();
             if unclaimed < pending {
@@ -322,6 +378,7 @@ impl V3FileScan {
 
         Some(V3WorkerHandle {
             worker: self.scan.worker(),
+            wait_state: WorkerWaitState::default(),
             pending_claim: Some(Arc::clone(&self.pending_claimers)),
         })
     }
@@ -345,7 +402,9 @@ impl V3FileScan {
         handle: &mut V3WorkerHandle,
         waiting: Waiting<'_>,
     ) -> Polled<VortexResult<ArrayRef>> {
-        let polled = self.io.step_worker(&mut handle.worker, waiting);
+        let polled = self
+            .io
+            .step_worker(&mut handle.worker, &mut handle.wait_state, waiting);
         handle.mark_claimed();
         match &polled {
             Polled::Ready(Some(Ok(array))) => {
@@ -367,10 +426,17 @@ impl V3FileScan {
 pub(crate) struct V3TableScan {
     scan: Arc<Scan>,
     io: DuckDbIo,
+    _registered_objects: Vec<RegisteredObject>,
     initial_units: usize,
     peak_units: AtomicUsize,
     completed_batches: AtomicUsize,
     max_progress_bps: AtomicUsize,
+}
+
+impl Drop for V3TableScan {
+    fn drop(&mut self) {
+        self.scan.cancel();
+    }
 }
 
 impl V3TableScan {
@@ -391,13 +457,16 @@ impl V3TableScan {
     ) -> Self {
         let multi_file = SESSION.get_opt::<MultiFileSession>();
         let mut lazy_files = Vec::with_capacity(paths.len());
+        let mut registered_objects = Vec::with_capacity(paths.len());
         for path in paths {
             let spec = if is_remote_path(path) {
                 ObjectSpec::object_storage(path.as_ref(), None)
             } else {
                 ObjectSpec::nvme(path.as_ref(), None)
             };
-            let object_id = io.scheduler().register(spec);
+            let registered = io.register_object(spec);
+            let object_id = registered.id();
+            registered_objects.push(registered);
             let cached_footer = footer_cache
                 .get(path)
                 .map(|entry| entry.value().clone())
@@ -440,6 +509,7 @@ impl V3TableScan {
         Self {
             scan,
             io,
+            _registered_objects: registered_objects,
             initial_units,
             peak_units: AtomicUsize::new(initial_units),
             completed_batches: AtomicUsize::new(0),
@@ -447,19 +517,24 @@ impl V3TableScan {
         }
     }
 
-    /// Creates a new work-stealing [`Worker`] attached to this table-wide scan.
-    pub(crate) fn worker(&self) -> Worker {
-        self.scan.worker()
+    /// Creates a new work-stealing [`V3TableWorker`] attached to this table-wide scan.
+    pub(crate) fn worker(&self) -> V3TableWorker {
+        V3TableWorker {
+            worker: self.scan.worker(),
+            wait_state: WorkerWaitState::default(),
+        }
     }
 
     /// Steps `worker` synchronously until it yields the next Vortex [`ArrayRef`] batch, finishes,
     /// errors, or blocks on DuckDB async I/O tasks / task parking.
     pub(crate) fn next_array(
         &self,
-        worker: &mut Worker,
+        worker: &mut V3TableWorker,
         waiting: Waiting<'_>,
     ) -> Polled<VortexResult<ArrayRef>> {
-        let polled = self.io.step_worker(worker, waiting);
+        let polled = self
+            .io
+            .step_worker(&mut worker.worker, &mut worker.wait_state, waiting);
         if matches!(polled, Polled::Ready(Some(Ok(_)))) {
             self.completed_batches.fetch_add(1, Ordering::Relaxed);
         }
@@ -494,24 +569,33 @@ impl V3TableScan {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::fs::File;
     use std::io::Read as _;
     use std::io::Seek as _;
     use std::io::SeekFrom;
     use std::sync::Arc;
     use std::sync::Barrier;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::AtomicUsize;
     use std::thread;
 
+    use scandal::io::ByteRead;
+    use scandal::io::IoLimits;
+    use scandal::io::IoScheduler;
+    use scandal::io::ObjectSpec;
+    use scandal::io::ReadResult;
+    use scandal::plan::Plan;
+    use scandal::scan::OrderMode;
+    use scandal::scan::Scan;
+    use scandal_vortex::VortexLazyTableFile;
+    use scandal_vortex::VortexQueryPlan;
     use tempfile::NamedTempFile;
     use vortex::array::IntoArray as _;
     use vortex::array::arrays::PrimitiveArray;
     use vortex::array::arrays::StructArray;
     use vortex::error::VortexResult;
-    use scandal::io::ByteRead;
-    use scandal::io::IoLimits;
-    use scandal::io::IoScheduler;
-    use scandal::io::ReadResult;
-    use scandal_vortex::VortexQueryPlan;
     use vortex::expr::col;
     use vortex::expr::lit;
     use vortex::expr::lt;
@@ -526,6 +610,7 @@ mod tests {
 
     use super::V3FileScan;
     use super::V3TableScan;
+    use super::contains_lazy;
     use super::default_io_limits;
     use super::default_segment_budget;
     use super::is_remote_path;
@@ -545,7 +630,7 @@ mod tests {
         fn read(&self, location: &str, read: ByteRead) -> VortexResult<ReadResult> {
             read_with(
                 read,
-                || Ok(std::fs::metadata(location)?.len()),
+                || Ok(fs::metadata(location)?.len()),
                 |buf, offset| {
                     let mut file = File::open(location)?;
                     file.seek(SeekFrom::Start(offset))?;
@@ -818,6 +903,108 @@ mod tests {
         assert_eq!(
             default_segment_budget(16).capacity_bytes(),
             512 * 1024 * 1024
+        );
+    }
+
+    #[test]
+    fn test_v3_file_scan_unregisters_object_on_drop_and_lifts_lazy_worker_cap() {
+        let (tmp, file) = write_test_file(700_000);
+        let path = tmp.path().to_string_lossy().into_owned();
+        let dtype = file.dtype().clone();
+        let projection = optimize_and_bind(root(), &dtype).unwrap();
+        let query_plan = Arc::new(VortexQueryPlan::compile_project_with_session(
+            None, projection, &dtype, &SESSION,
+        ));
+
+        // 1. Dropping `V3FileScan` must unregister its `ObjectId` from the shared `IoScheduler`.
+        let io = test_duckdb_io(4);
+        let scan_file = file.scan_file();
+        let v3_scan = V3FileScan::try_new(
+            &file,
+            &path,
+            Arc::clone(&scan_file.segments),
+            io.clone(),
+            &query_plan,
+            None,
+            &Selection::All,
+            4,
+        )
+        .unwrap();
+        let obj_id = v3_scan
+            ._registered_object
+            .as_ref()
+            .expect("registered object")
+            .id();
+        drop(v3_scan);
+        assert!(
+            !io.scheduler().unregister(obj_id),
+            "V3FileScan::drop should have already unregistered its ObjectId"
+        );
+
+        // 2. A `Plan::Lazy` file starts at `initial_unit_hint == 1` before expansion, then lifts
+        //    the worker cap to `max_workers` once expansion reveals multiple chunks.
+        let lazy_io = test_duckdb_io(4);
+        let registered = lazy_io.register_object(ObjectSpec::nvme(path.as_str(), None));
+        let lazy_node = Arc::new(
+            VortexLazyTableFile::new(
+                registered.id(),
+                dtype.clone(),
+                SESSION.clone(),
+                Arc::clone(&query_plan),
+            )
+            .with_cached_footer(file.footer().clone()),
+        );
+        let lazy_plan = Arc::new(Plan::Lazy(lazy_node));
+        assert!(contains_lazy(&lazy_plan));
+        let scan = Arc::new(
+            Scan::open_with_scheduler(
+                lazy_plan,
+                Arc::clone(query_plan.blueprint()),
+                Arc::clone(lazy_io.scheduler()),
+                OrderMode::Unordered,
+            )
+            .with_session(SESSION.clone())
+            .with_expected_workers(4),
+        );
+        let lazy_v3 = V3FileScan {
+            scan,
+            io: lazy_io,
+            _registered_object: Some(registered),
+            total_rows: 700_000,
+            rows_emitted: AtomicU64::new(0),
+            initial_unit_hint: 1,
+            max_workers: 4,
+            has_lazy: true,
+            joined_workers: AtomicUsize::new(0),
+            pending_claimers: Arc::new(AtomicUsize::new(0)),
+            scout_expanded: AtomicBool::new(false),
+            exhausted: AtomicBool::new(false),
+        };
+
+        let mut w0 = lazy_v3
+            .try_join_worker()
+            .expect("first worker joins unexpanded lazy plan");
+        assert!(
+            lazy_v3.try_join_worker().is_none(),
+            "peer threads stay gated at 1 until Plan::Lazy expands"
+        );
+
+        // Step w0 once to expand `Plan::Lazy` into a multi-chunk `Plan::Sequence`.
+        match lazy_v3.next_array(&mut w0, Waiting::Block) {
+            Polled::Blocked(IoWait::Reads(mut tasks)) => {
+                for task in &mut tasks {
+                    task.execute();
+                }
+            }
+            Polled::Ready(Some(Ok(_))) | Polled::Ready(None) => {}
+            Polled::Ready(Some(Err(err))) => panic!("unexpected error: {err}"),
+            Polled::Blocked(IoWait::Parked) => unreachable!("Waiting::Block never parks"),
+        }
+
+        let w1 = lazy_v3.try_join_worker();
+        assert!(
+            w1.is_some(),
+            "worker cap must lift after Plan::Lazy expands to > 1 work units"
         );
     }
 }

@@ -83,12 +83,7 @@ fn plan_deleted(data: Arc<Plan>, deletes: Arc<dyn DeleteSource>) -> Arc<Plan> {
 }
 
 fn plan_dict(codes: Arc<Plan>, values: Arc<Plan>, share_id: u64) -> Arc<Plan> {
-    Arc::new(Plan::Dict {
-        codes,
-        values,
-        all_values_referenced: false,
-        share_id: ShareId(share_id),
-    })
+    Arc::new(Plan::dict(codes, values, false, ShareId(share_id)))
 }
 
 fn plan_concat(children: Vec<Arc<Plan>>, dtype: DType) -> Arc<Plan> {

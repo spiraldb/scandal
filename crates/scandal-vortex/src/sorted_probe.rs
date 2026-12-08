@@ -302,7 +302,11 @@ fn collect_zoned_specs_recursive(
         return Ok(true);
     }
     if let Some(zoned) = layout.as_opt::<Zoned>() {
-        let zone_len = u64::try_from(zoned.zone_len()).unwrap_or(0);
+        let zone_len = zoned
+            .zone_maps()
+            .first()
+            .and_then(|zm| u64::try_from(zm.zone_len()).ok())
+            .unwrap_or(0);
         if zone_len == 0 {
             return Ok(false);
         }

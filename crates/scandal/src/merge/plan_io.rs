@@ -12,7 +12,9 @@ use vortex_error::{VortexResult, vortex_bail};
 
 use crate::kernel::ZoneKeySpan;
 use crate::morsel::{CanonicalSlots, ColumnCache};
-use crate::plan::{ColMask, EvalCx, FieldId, IoRequest, Plan, ReadBuffers, RowSet};
+use crate::plan::{
+    ColMask, EvalCx, FieldId, IoRequest, Plan, PreloadedDeletes, ReadBuffers, RowSet,
+};
 
 /// `Plan` inspection, `IoRequest` collection, and direct leaf-chunk decoding for `Merge`.
 pub(crate) struct MergePlanIo;
@@ -22,10 +24,9 @@ impl MergePlanIo {
         match plan {
             Plan::Leaf(leaf) => Some(leaf.dtype()),
             Plan::Struct { fields, .. } => Some(fields.dtype()),
-            Plan::Concat { dtype, .. } => Some(dtype),
+            Plan::Concat { dtype, .. } | Plan::Dict { dtype, .. } => Some(dtype),
             Plan::Sequence(seq) => Some(seq.dtype()),
             Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => Self::plan_dtype(data),
-            Plan::Dict { values, .. } => Self::plan_dtype(values),
             _ => None,
         }
     }
@@ -46,6 +47,65 @@ impl MergePlanIo {
                     .collect();
                 RowSet::from_sorted_disjoint_runs(runs)
             }
+        }
+    }
+
+    pub(crate) fn extract_preloaded_deletes(plan: &Plan) -> RowSet {
+        let total = plan.row_count();
+        if total == 0 {
+            return RowSet::empty();
+        }
+        let full = RowSet::from_range(0..total);
+        let surv = Self::surviving_preloaded_rows(plan, 0..total);
+        full.difference(&surv)
+    }
+
+    fn surviving_preloaded_rows(plan: &Plan, domain: Range<u64>) -> RowSet {
+        match plan {
+            Plan::Indexed { data, .. } => Self::surviving_preloaded_rows(data, domain),
+            Plan::Deleted { data, deletes } => {
+                let inner = Self::surviving_preloaded_rows(data, domain);
+                match deletes.preloaded() {
+                    PreloadedDeletes::Excluded(mask) => inner.difference(mask),
+                    PreloadedDeletes::Included(keep) => inner.intersect(keep),
+                    PreloadedDeletes::Lazy => inner,
+                }
+            }
+            Plan::Sequence(seq) => {
+                let mut out = Vec::new();
+                for i in 0..seq.len() {
+                    let cr = seq.child_row_range(i);
+                    let len = cr.end.saturating_sub(cr.start);
+                    if len == 0 {
+                        continue;
+                    }
+                    if let Ok(child) = seq.materialize(i, None) {
+                        let c_surv = Self::surviving_preloaded_rows(&child, 0..len);
+                        for r in c_surv.to_runs_vec() {
+                            out.push((r.start + cr.start)..(r.end + cr.start));
+                        }
+                    } else {
+                        out.push(cr);
+                    }
+                }
+                RowSet::from_ranges(out)
+            }
+            Plan::Concat { children, .. } => {
+                let mut out = Vec::new();
+                let mut off = 0u64;
+                for child in children {
+                    let len = child.row_count();
+                    if len > 0 {
+                        let c_surv = Self::surviving_preloaded_rows(child, 0..len);
+                        for r in c_surv.to_runs_vec() {
+                            out.push((r.start + off)..(r.end + off));
+                        }
+                        off = off.saturating_add(len);
+                    }
+                }
+                RowSet::from_ranges(out)
+            }
+            _ => RowSet::from_range(domain),
         }
     }
 

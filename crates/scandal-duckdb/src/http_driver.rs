@@ -2,6 +2,8 @@
 //! `.vortex` files over `http://` URLs with `CoalesceConfig::object_store()`.
 
 use std::fmt;
+use std::process::abort;
+use std::str;
 use std::sync::{Arc, LazyLock};
 
 use futures::future::BoxFuture;
@@ -12,18 +14,19 @@ use scandal::host::HostIoDriver;
 use scandal::io::{ByteRead, IoScheduler, ObjectId, PhysicalRead, ReadResult};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::ByteBuffer;
 use vortex_error::{SharedVortexResult, VortexResult, vortex_bail, vortex_err};
 
-static HTTP_RT: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
-    tokio::runtime::Builder::new_multi_thread()
+static HTTP_RT: LazyLock<Runtime> = LazyLock::new(|| {
+    RuntimeBuilder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
         .build()
         .unwrap_or_else(|e| {
             eprintln!("http runtime init: {e}");
-            std::process::abort()
+            abort()
         })
 });
 
@@ -67,7 +70,7 @@ async fn read_http_response(stream: &mut TcpStream) -> VortexResult<(u16, Vec<(S
             break pos;
         }
     };
-    let header_str = std::str::from_utf8(&raw[..header_end])
+    let header_str = str::from_utf8(&raw[..header_end])
         .map_err(|e| vortex_err!("invalid UTF-8 in HTTP header: {e}"))?;
     let mut lines = header_str.split("\r\n");
     let status_line = lines

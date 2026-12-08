@@ -1,0 +1,67 @@
+//! `DictLowerer` lowering Vortex `DictLayout` (`vortex.dict`) into `scandal::Plan::Dict`.
+
+use std::sync::Arc;
+
+use vortex_error::{VortexResult, vortex_bail};
+use vortex_layout::layouts::dict::Dict;
+use vortex_layout::{LayoutId, LayoutRef};
+
+use scandal::PinnedArcKey;
+use scandal::plan::Plan;
+
+use crate::registry::{DictCacheKey, VortexLayoutLowerer, VortexLowerCx};
+
+/// `VortexLayoutLowerer` for Vortex `DictLayout` (`vortex.dict`).
+///
+/// Wires `Plan::Dict` with a shared `ShareId` across morsels so `values` (`slot(0)`) are
+/// lowered and cached once while `codes` (`slot(1)`) are sliced to the active morsel window.
+#[derive(Debug, Default)]
+pub struct DictLowerer;
+
+impl VortexLayoutLowerer for DictLowerer {
+    fn id(&self) -> LayoutId {
+        crate::layout_ids::dict()
+    }
+
+    fn lower(&self, layout: &LayoutRef, cx: &VortexLowerCx<'_>) -> VortexResult<Arc<Plan>> {
+        let Some(values_layout) = layout.slot(0)? else {
+            vortex_bail!("DictLayout missing values child slot 0");
+        };
+        let Some(codes_layout) = layout.slot(1)? else {
+            vortex_bail!("DictLayout missing codes child slot 1");
+        };
+
+        let dict_key = values_layout.segment_ids().first().map_or_else(
+            || DictCacheKey::Layout(cx.object_id(), PinnedArcKey::new(Arc::clone(layout))),
+            |seg_id| DictCacheKey::Segment(cx.object_id(), **seg_id),
+        );
+        let (share_id, values) = cx.shared_state().get_or_try_insert_dict(dict_key, || {
+            // `values` live in dictionary domain `0..D` (NOT parent row_window!).
+            // Retain decoded `values` segment in `DecodedSegmentCache` across all morsels!
+            let vals = cx
+                .with_row_window(None)
+                .with_scan_query(None)
+                .with_retained_segments()
+                .lower(&values_layout)?;
+            Ok((cx.alloc_share_id(), vals))
+        })?;
+
+        let codes = cx
+            .with_row_window(cx.row_window())
+            .with_scan_query(None)
+            .lower(&codes_layout)?;
+        let is_full_window = cx
+            .row_window()
+            .is_none_or(|w| w.start == 0 && w.end >= layout.row_count());
+        let all_values_referenced = is_full_window
+            && layout
+                .as_opt::<Dict>()
+                .is_some_and(|d| d.has_all_values_referenced());
+        Ok(Arc::new(Plan::dict(
+            codes,
+            values,
+            all_values_referenced,
+            share_id,
+        )))
+    }
+}

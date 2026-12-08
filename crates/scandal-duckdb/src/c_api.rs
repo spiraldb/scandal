@@ -4,6 +4,7 @@
 //! `DataChunkRef`, `LogicalType`, `LogicalTypeRef`, `Value`) without requiring the external
 //! `duckdb` crate.
 
+use std::any::Any;
 use std::ffi::{CString, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -385,7 +386,7 @@ fn set_func_error(raw: DuckDbFunctionInfo, msg: &str) {
     unsafe { duckdb_function_set_error(raw, c_msg.as_ptr()) };
 }
 
-fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+fn panic_message(payload: Box<dyn Any + Send>) -> String {
     if let Some(s) = payload.downcast_ref::<&str>() {
         format!("panic in scandal-duckdb table function: {s}")
     } else if let Some(s) = payload.downcast_ref::<String>() {

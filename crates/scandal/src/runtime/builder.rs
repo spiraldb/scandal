@@ -1,0 +1,310 @@
+//! [`ScanRuntimeBuilder`] for configuring a process-wide [`ScanRuntime`].
+
+use std::fmt;
+use std::sync::Arc;
+
+use parking_lot::Mutex;
+use rustc_hash::FxHashMap;
+use vortex_array::buffer::BufferHandle;
+use vortex_array::dtype::DType;
+
+use crate::budget::{HostMemoryAccountant, S3FifoCache, SegmentBudget};
+use crate::compile::Blueprint;
+use crate::host::{HostIoDriver, IoPumpMode, SharedIoPump};
+use crate::io::{IoLimits, IoScheduler, ReadTarget};
+use crate::plan::Plan;
+use crate::scan::{OrderMode, Scan};
+
+use super::router::RuntimeIoRouter;
+use super::{
+    DEFAULT_RUNTIME_BLOCK_CACHE_BLOCK_BYTES, DEFAULT_RUNTIME_BUDGET_BYTES,
+    DEFAULT_RUNTIME_PAGE_CACHE_DATA_BYTES, DEFAULT_RUNTIME_PAGE_CACHE_PINNED_BYTES, ScanRuntime,
+};
+
+#[derive(Clone, Debug)]
+struct BlockCacheConfig {
+    data_cap_bytes: usize,
+    pinned_cap_bytes: usize,
+    block_size_bytes: usize,
+}
+
+/// Builder for a process-wide [`ScanRuntime`].
+pub struct ScanRuntimeBuilder {
+    memory_budget_bytes: usize,
+    custom_budget: Option<SegmentBudget>,
+    accountant: Option<Arc<dyn HostMemoryAccountant>>,
+    io_limits: IoLimits,
+    pump_mode: IoPumpMode,
+    page_cache: Option<Arc<S3FifoCache<ReadTarget, BufferHandle>>>,
+    block_cache_cfg: Option<BlockCacheConfig>,
+}
+
+impl Default for ScanRuntimeBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for ScanRuntimeBuilder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScanRuntimeBuilder")
+            .field("memory_budget_bytes", &self.memory_budget_bytes)
+            .field("has_custom_budget", &self.custom_budget.is_some())
+            .field("has_accountant", &self.accountant.is_some())
+            .field("io_limits", &self.io_limits)
+            .field("pump_mode", &self.pump_mode)
+            .field("has_page_cache", &self.page_cache.is_some())
+            .field("block_cache_cfg", &self.block_cache_cfg)
+            .finish()
+    }
+}
+
+impl ScanRuntimeBuilder {
+    /// Creates a new builder with default `256 MiB` segment budget, `IoLimits::default()`,
+    /// `IoPumpMode::SharedRuntime`, and a `16 MiB + 4 MiB` `S3FifoCache`.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            memory_budget_bytes: DEFAULT_RUNTIME_BUDGET_BYTES,
+            custom_budget: None,
+            accountant: None,
+            io_limits: IoLimits::default(),
+            pump_mode: IoPumpMode::SharedRuntime,
+            page_cache: Some(Arc::new(S3FifoCache::new(
+                DEFAULT_RUNTIME_PAGE_CACHE_DATA_BYTES,
+                DEFAULT_RUNTIME_PAGE_CACHE_PINNED_BYTES,
+            ))),
+            block_cache_cfg: None,
+        }
+    }
+
+    /// Sets the Host RAM byte ceiling for the shared [`SegmentBudget`].
+    #[must_use]
+    pub const fn with_memory_budget_bytes(mut self, bytes: usize) -> Self {
+        self.memory_budget_bytes = bytes;
+        self
+    }
+
+    /// Supplies a pre-configured [`SegmentBudget`] (e.g. with per-GPU `DeviceId` limits).
+    #[must_use]
+    pub fn with_segment_budget(mut self, budget: SegmentBudget) -> Self {
+        self.memory_budget_bytes = budget.capacity_bytes();
+        self.custom_budget = Some(budget);
+        self
+    }
+
+    /// Attaches an external [`HostMemoryAccountant`] (e.g. `DataFusionMemoryAccountant`).
+    #[must_use]
+    pub fn with_accountant(mut self, accountant: Arc<dyn HostMemoryAccountant>) -> Self {
+        self.accountant = Some(accountant);
+        self
+    }
+
+    /// Configures global `IoScheduler` concurrency and in-flight byte limits.
+    #[must_use]
+    pub const fn with_io_limits(mut self, limits: IoLimits) -> Self {
+        self.io_limits = limits;
+        self
+    }
+
+    /// Configures the [`IoPumpMode`] (`SharedRuntime` vs `DedicatedThread`).
+    #[must_use]
+    pub const fn with_pump_mode(mut self, mode: IoPumpMode) -> Self {
+        self.pump_mode = mode;
+        self
+    }
+
+    /// Configures the shared [`S3FifoCache`] capacities (`data_cap_bytes` + `pinned_cap_bytes`).
+    #[must_use]
+    pub fn with_page_cache_bytes(mut self, data_cap_bytes: usize, pinned_cap_bytes: usize) -> Self {
+        self.page_cache = Some(Arc::new(S3FifoCache::new(data_cap_bytes, pinned_cap_bytes)));
+        self
+    }
+
+    /// Supplies a custom shared [`S3FifoCache`] instance.
+    #[must_use]
+    pub fn with_page_cache(mut self, cache: Arc<S3FifoCache<ReadTarget, BufferHandle>>) -> Self {
+        self.page_cache = Some(cache);
+        self
+    }
+
+    /// Disables the shared [`S3FifoCache`] on this runtime.
+    #[must_use]
+    pub fn without_page_cache(mut self) -> Self {
+        self.page_cache = None;
+        self
+    }
+
+    /// Enables native block-aligned [`S3FifoCache`] inside [`RuntimeIoRouter`] for `ObjectStore`
+    /// and custom async drivers (`capacity_bytes` data tier, `block_size_bytes` alignment, e.g. `256 KiB`),
+    /// accounted directly under the runtime's [`HostMemoryAccountant`].
+    #[must_use]
+    pub const fn with_block_cache(
+        mut self,
+        capacity_bytes: usize,
+        block_size_bytes: usize,
+    ) -> Self {
+        if capacity_bytes == 0 {
+            self.block_cache_cfg = None;
+        } else {
+            let pinned = match &self.block_cache_cfg {
+                Some(existing) => existing.pinned_cap_bytes,
+                None => 0,
+            };
+            self.block_cache_cfg = Some(BlockCacheConfig {
+                data_cap_bytes: capacity_bytes,
+                pinned_cap_bytes: pinned,
+                block_size_bytes: if block_size_bytes == 0 {
+                    DEFAULT_RUNTIME_BLOCK_CACHE_BLOCK_BYTES
+                } else {
+                    block_size_bytes
+                },
+            });
+        }
+        self
+    }
+
+    /// Sets an optional dedicated `CacheTier::Pinned` reserve (`pinned_capacity_bytes`) for footer
+    /// and small-dimension blocks in [`RuntimeIoRouter`]'s native block cache.
+    #[must_use]
+    pub const fn with_block_cache_pinned_bytes(mut self, pinned_capacity_bytes: usize) -> Self {
+        if let Some(ref mut cfg) = self.block_cache_cfg {
+            cfg.pinned_cap_bytes = pinned_capacity_bytes;
+        } else if pinned_capacity_bytes > 0 {
+            self.block_cache_cfg = Some(BlockCacheConfig {
+                data_cap_bytes: 0,
+                pinned_cap_bytes: pinned_capacity_bytes,
+                block_size_bytes: DEFAULT_RUNTIME_BLOCK_CACHE_BLOCK_BYTES,
+            });
+        }
+        self
+    }
+
+    /// Configures both data and pinned capacities alongside `block_size_bytes` for [`RuntimeIoRouter`]'s
+    /// native block-aligned [`S3FifoCache`].
+    #[must_use]
+    pub const fn with_block_cache_tiered(
+        mut self,
+        data_capacity_bytes: usize,
+        pinned_capacity_bytes: usize,
+        block_size_bytes: usize,
+    ) -> Self {
+        if data_capacity_bytes == 0 && pinned_capacity_bytes == 0 {
+            self.block_cache_cfg = None;
+        } else {
+            self.block_cache_cfg = Some(BlockCacheConfig {
+                data_cap_bytes: data_capacity_bytes,
+                pinned_cap_bytes: pinned_capacity_bytes,
+                block_size_bytes: if block_size_bytes == 0 {
+                    DEFAULT_RUNTIME_BLOCK_CACHE_BLOCK_BYTES
+                } else {
+                    block_size_bytes
+                },
+            });
+        }
+        self
+    }
+
+    /// Disables the native block-aligned [`S3FifoCache`] on [`RuntimeIoRouter`].
+    #[must_use]
+    pub const fn without_block_cache(mut self) -> Self {
+        self.block_cache_cfg = None;
+        self
+    }
+
+    /// Builds the shareable `Arc<ScanRuntime>`.
+    #[must_use]
+    pub fn build(self) -> Arc<ScanRuntime> {
+        let mut budget = self
+            .custom_budget
+            .unwrap_or_else(|| SegmentBudget::new(self.memory_budget_bytes))
+            .with_host_io_reservation(true);
+        if let Some(acc) = self.accountant {
+            budget = budget.with_accountant(acc);
+        }
+        let attached_accountant = budget.accountant().cloned();
+
+        let page_cache = self.page_cache.map(|pc| match &attached_accountant {
+            Some(acc) => match Arc::try_unwrap(pc) {
+                Ok(owned) => Arc::new(owned.with_accountant(Arc::clone(acc))),
+                Err(shared) => shared,
+            },
+            None => pc,
+        });
+
+        let block_cache_pair = self.block_cache_cfg.map(|cfg| {
+            let mut cache = S3FifoCache::new_for_block_size(
+                cfg.data_cap_bytes,
+                cfg.pinned_cap_bytes,
+                cfg.block_size_bytes,
+            );
+            if let Some(acc) = &attached_accountant {
+                cache = cache.with_accountant(Arc::clone(acc));
+            }
+            (Arc::new(cache), cfg.block_size_bytes)
+        });
+
+        if attached_accountant.is_some() {
+            let bc_weak = block_cache_pair.as_ref().map(|(c, _)| Arc::downgrade(c));
+            let pc_weak = page_cache.as_ref().map(Arc::downgrade);
+            if bc_weak.is_some() || pc_weak.is_some() {
+                budget.set_aux_evictor(Arc::new(move |target_bytes| {
+                    let mut freed = 0usize;
+                    if let Some(w) = &bc_weak
+                        && let Some(bc) = w.upgrade()
+                    {
+                        freed = freed.saturating_add(bc.evict_bytes(target_bytes));
+                    }
+                    if freed < target_bytes
+                        && let Some(w) = &pc_weak
+                        && let Some(pc) = w.upgrade()
+                    {
+                        freed = freed.saturating_add(pc.evict_bytes(target_bytes - freed));
+                    }
+                    freed
+                }));
+            }
+        }
+
+        let budget_arc = Arc::new(budget.clone());
+        let scheduler = Arc::new(IoScheduler::new(self.io_limits, Some(budget)));
+        let io_router = Arc::new(RuntimeIoRouter::with_block_cache(block_cache_pair.clone()));
+        let pump = SharedIoPump::new(
+            Arc::clone(&scheduler),
+            Arc::clone(&io_router) as Arc<dyn HostIoDriver>,
+            self.pump_mode,
+        );
+
+        let empty_plan = Arc::new(Plan::Concat {
+            row_count: 0,
+            dtype: DType::Null,
+            children: Vec::new(),
+        });
+        let empty_bp = Arc::new(Blueprint::project_all(&DType::Null, None));
+        let sentinel_scan = Arc::new(Scan::open_with_scheduler(
+            empty_plan,
+            empty_bp,
+            Arc::clone(&scheduler),
+            OrderMode::Unordered,
+        ));
+
+        let (block_cache, block_size_bytes) = match block_cache_pair {
+            Some((c, b)) => (Some(c), Some(b)),
+            None => (None, None),
+        };
+
+        Arc::new(ScanRuntime {
+            budget: budget_arc,
+            scheduler,
+            page_cache,
+            block_cache,
+            block_size_bytes,
+            io_router,
+            pump,
+            sentinel_scan,
+            lease_counts: Arc::new(Mutex::new(FxHashMap::default())),
+            pump_mode: self.pump_mode,
+            io_limits: self.io_limits,
+        })
+    }
+}

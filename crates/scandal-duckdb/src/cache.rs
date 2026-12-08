@@ -2,25 +2,35 @@
 
 use std::fs::File;
 use std::future::Future;
+#[cfg(not(unix))]
+use std::io::{Read, Seek, SeekFrom};
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
 use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll, Waker};
 use std::time::SystemTime;
 
+use bytes::Bytes;
 use parking_lot::RwLock;
+use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader};
 use rustc_hash::FxHashMap;
 use scandal::compile::EvidenceEvaluator;
 use scandal::host::{HostIoDriver, LocalFileDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::kernel::CoalesceConfig;
 use scandal::plan::{IoCx, Plan};
-use crate::http_driver::{
-    HttpRangeDriver, http_get_range_sync, http_head_len_sync, is_http_url,
-};
 use scandal_duckdb_format::{DuckDbDatabase, DuckDbFileHeader};
 use scandal_parquet::ParquetPlanBuilder;
 use scandal_vortex::VortexPlanBuilder;
+use vortex::VortexSessionDefault;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
+use vortex_file::register_default_encodings;
 use vortex_session::VortexSession;
+use vortex_temporal::initialize as initialize_temporal;
+
+use crate::http_driver::{
+    HttpRangeDriver, http_get_range_sync, http_head_len_sync, is_http_url,
+};
 
 const DUCKDB_HEADER_PREFIX_LEN: usize = 12_288;
 pub(crate) const MAX_DUCKDB_SCAN_THREADS: usize = 16;
@@ -48,6 +58,14 @@ pub(crate) enum SourceBacking {
     Http(String),
 }
 
+/// Logical storage format of a cached plan.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SourceFormat {
+    Parquet,
+    Vortex,
+    DuckDb,
+}
+
 struct CachedDuckDbEntry {
     backing: SourceBacking,
     object_id: ObjectId,
@@ -62,10 +80,9 @@ struct CachedFlatFileEntry {
 }
 
 static SHARED_SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
-    use vortex::VortexSessionDefault;
     let session = VortexSession::default();
-    vortex_file::register_default_encodings(&session);
-    vortex_temporal::initialize(&session);
+    register_default_encodings(&session);
+    initialize_temporal(&session);
     EvidenceEvaluator::register_rules(&session);
     session
 });
@@ -88,6 +105,7 @@ pub(crate) fn shared_session() -> &'static VortexSession {
 
 /// Cached, ready-to-scan file handle and lowered `scandal::Plan`.
 pub(crate) struct LoadedSourcePlan {
+    pub(crate) format: SourceFormat,
     pub(crate) backing: SourceBacking,
     pub(crate) file_len: u64,
     pub(crate) object_id: ObjectId,
@@ -170,6 +188,7 @@ impl LoadedSourcePlan {
 
         if let Some(plan) = entry.table_plans.read().get(table_name) {
             return Ok(Self {
+                format: SourceFormat::DuckDb,
                 backing: entry.backing.clone(),
                 file_len,
                 object_id: entry.object_id,
@@ -183,6 +202,7 @@ impl LoadedSourcePlan {
             .write()
             .insert(table_name.to_owned(), Arc::clone(&plan));
         Ok(Self {
+            format: SourceFormat::DuckDb,
             backing: entry.backing.clone(),
             file_len,
             object_id: entry.object_id,
@@ -201,6 +221,7 @@ impl LoadedSourcePlan {
             };
             if let Some(existing) = PARQUET_CACHE.read().get(&key) {
                 return Ok(Self {
+                    format: SourceFormat::Parquet,
                     backing: existing.backing.clone(),
                     file_len,
                     object_id: existing.object_id,
@@ -217,9 +238,9 @@ impl LoadedSourcePlan {
             let tail_len = file_len.min(512 * 1024);
             let tail_start = file_len - tail_len;
             let tail_buf = http_get_range_sync(path, tail_start, file_len)?;
-            let tail_bytes = bytes::Bytes::copy_from_slice(tail_buf.as_ref());
-            let mut reader = parquet::file::metadata::ParquetMetaDataReader::new()
-                .with_page_index_policy(parquet::file::metadata::PageIndexPolicy::Optional);
+            let tail_bytes = Bytes::copy_from_slice(tail_buf.as_ref());
+            let mut reader =
+                ParquetMetaDataReader::new().with_page_index_policy(PageIndexPolicy::Optional);
             let meta = if reader.try_parse_sized(&tail_bytes, file_len).is_ok() {
                 reader.finish().map_err(|e| vortex_err!("parse parquet footer: {e}"))?
             } else {
@@ -230,9 +251,9 @@ impl LoadedSourcePlan {
                         .map_err(|_| vortex_err!("short parquet tail"))?,
                 ));
                 let full_tail = http_get_range_sync(path, file_len - footer_len - 8, file_len)?;
-                let full_bytes = bytes::Bytes::copy_from_slice(full_tail.as_ref());
-                let mut r2 = parquet::file::metadata::ParquetMetaDataReader::new()
-                    .with_page_index_policy(parquet::file::metadata::PageIndexPolicy::Optional);
+                let full_bytes = Bytes::copy_from_slice(full_tail.as_ref());
+                let mut r2 =
+                    ParquetMetaDataReader::new().with_page_index_policy(PageIndexPolicy::Optional);
                 r2.try_parse_sized(&full_bytes, file_len)
                     .map_err(|e| vortex_err!("parse parquet footer fallback: {e}"))?;
                 r2.finish().map_err(|e| vortex_err!("finish parquet footer: {e}"))?
@@ -247,6 +268,7 @@ impl LoadedSourcePlan {
             });
             PARQUET_CACHE.write().insert(key, entry);
             return Ok(Self {
+                format: SourceFormat::Parquet,
                 backing,
                 file_len,
                 object_id: obj_id,
@@ -269,6 +291,7 @@ impl LoadedSourcePlan {
         };
         if let Some(existing) = PARQUET_CACHE.read().get(&key) {
             return Ok(Self {
+                format: SourceFormat::Parquet,
                 backing: existing.backing.clone(),
                 file_len,
                 object_id: existing.object_id,
@@ -284,8 +307,8 @@ impl LoadedSourcePlan {
             Some(file_len),
         ));
         let meta = Arc::new(
-            parquet::file::metadata::ParquetMetaDataReader::new()
-                .with_page_index_policy(parquet::file::metadata::PageIndexPolicy::Optional)
+            ParquetMetaDataReader::new()
+                .with_page_index_policy(PageIndexPolicy::Optional)
                 .parse_and_finish(file.as_ref())
                 .map_err(|e| vortex_err!("failed to parse Parquet metadata for '{path}': {e}"))?,
         );
@@ -298,6 +321,7 @@ impl LoadedSourcePlan {
         });
         PARQUET_CACHE.write().insert(key, entry);
         Ok(Self {
+            format: SourceFormat::Parquet,
             backing,
             file_len,
             object_id: obj_id,
@@ -333,6 +357,7 @@ impl LoadedSourcePlan {
         };
         if let Some(existing) = VORTEX_CACHE.read().get(&key) {
             return Ok(Self {
+                format: SourceFormat::Vortex,
                 backing: existing.backing.clone(),
                 file_len,
                 object_id: existing.object_id,
@@ -380,6 +405,7 @@ impl LoadedSourcePlan {
         });
         VORTEX_CACHE.write().insert(key, entry);
         Ok(Self {
+            format: SourceFormat::Vortex,
             backing,
             file_len,
             object_id: obj_id,
@@ -412,13 +438,11 @@ fn read_prefix_at_zero(file: &File, file_len: u64) -> VortexResult<Vec<u8>> {
     let mut buf = vec![0u8; to_read];
     #[cfg(unix)]
     {
-        use std::os::unix::fs::FileExt;
         file.read_exact_at(&mut buf, 0)
             .map_err(|e| vortex_err!("failed to read DuckDB header prefix: {e}"))?;
     }
     #[cfg(not(unix))]
     {
-        use std::io::{Read, Seek, SeekFrom};
         let mut clone = file
             .try_clone()
             .map_err(|e| vortex_err!("failed to clone file handle: {e}"))?;

@@ -35,6 +35,8 @@ use parking_lot::Condvar;
 use parking_lot::Mutex;
 use scandal::io::ByteRead;
 use scandal::io::IoScheduler;
+use scandal::io::ObjectId;
+use scandal::io::ObjectSpec;
 use scandal::io::PhysicalRead;
 use scandal::io::ReadResult;
 use scandal::scan::DriveStep;
@@ -43,10 +45,12 @@ use scandal::scan::Worker;
 use vortex::array::ArrayRef;
 use vortex::array::ExecutionCtx;
 use vortex::array::buffer::BufferHandle;
+use vortex::array::memory::MemorySessionExt;
 use vortex::buffer::Alignment;
 use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
 use vortex::error::vortex_err;
+use vortex_utils::aliases::hash_map::HashMap;
 
 pub(crate) use self::file_system::DuckDbFileSystem;
 use crate::cpp;
@@ -85,7 +89,6 @@ pub(crate) fn read_with(
         }
     };
     let len = usize::try_from(len)?;
-    use vortex::array::memory::MemorySessionExt;
     let mut buffer = crate::SESSION
         .allocator()
         .with_capacity_aligned::<u8>(len, alignment);
@@ -158,6 +161,12 @@ enum ParkState {
 }
 
 impl ParkWaker {
+    /// Resets the waker before a fresh `waiter.register` attempt on the owning worker task.
+    fn reset(&self) {
+        let mut state = self.0.lock();
+        *state = ParkState::Polling;
+    }
+
     /// Hands the waker `task`'s rescheduler, unless the waker already fired. Returns whether the
     /// scan may park.
     fn park(&self, task: &dyn ParkableTask) -> bool {
@@ -210,6 +219,10 @@ struct Latch {
 }
 
 impl Latch {
+    fn reset(&self) {
+        *self.is_set.lock() = false;
+    }
+
     fn is_set(&self) -> bool {
         *self.is_set.lock()
     }
@@ -219,6 +232,36 @@ impl Latch {
         while !*is_set {
             self.woken.wait(&mut is_set);
         }
+    }
+}
+
+/// Reusable per-worker waker state so DuckDB threads do not heap-allocate a fresh `Arc<ParkWaker>`
+/// or `Arc<Latch>` on every blocked poll.
+#[derive(Default)]
+pub(crate) struct WorkerWaitState {
+    park_waker: Option<(Arc<ParkWaker>, Waker)>,
+    latch: Option<(Arc<Latch>, Waker)>,
+}
+
+impl WorkerWaitState {
+    fn park_waker(&mut self) -> (&Arc<ParkWaker>, &Waker) {
+        let (waker_inner, waker) = self.park_waker.get_or_insert_with(|| {
+            let inner = Arc::new(ParkWaker::default());
+            let waker = Waker::from(Arc::clone(&inner));
+            (inner, waker)
+        });
+        waker_inner.reset();
+        (waker_inner, waker)
+    }
+
+    fn latch(&mut self) -> (&Arc<Latch>, &Waker) {
+        let (latch_inner, waker) = self.latch.get_or_insert_with(|| {
+            let inner = Arc::new(Latch::default());
+            let waker = Waker::from(Arc::clone(&inner));
+            (inner, waker)
+        });
+        latch_inner.reset();
+        (latch_inner, waker)
     }
 }
 
@@ -240,6 +283,45 @@ pub(crate) struct DuckDbIo(Arc<Inner>);
 struct Inner {
     scheduler: Arc<IoScheduler>,
     reader: Arc<dyn ObjectReader>,
+    registered_refs: Mutex<HashMap<ObjectId, usize>>,
+}
+
+/// RAII lease on an [`ObjectId`] registered with [`DuckDbIo`]'s [`IoScheduler`].
+///
+/// Tracks concurrent references per `ObjectId` (so duplicate paths in one multi-file scan never
+/// prematurely unregister an active sibling) and calls `scheduler.unregister(object_id)` when the
+/// final lease drops.
+pub(crate) struct RegisteredObject {
+    io: DuckDbIo,
+    object_id: ObjectId,
+}
+
+impl RegisteredObject {
+    pub(crate) fn id(&self) -> ObjectId {
+        self.object_id
+    }
+}
+
+impl Drop for RegisteredObject {
+    fn drop(&mut self) {
+        let should_unregister = {
+            let mut refs = self.io.0.registered_refs.lock();
+            if let Some(count) = refs.get_mut(&self.object_id) {
+                *count -= 1;
+                if *count == 0 {
+                    refs.remove(&self.object_id);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if should_unregister {
+            self.io.0.scheduler.unregister(self.object_id);
+        }
+    }
 }
 
 /// What one step of a worker produced.
@@ -261,12 +343,29 @@ pub(crate) enum IoWait {
 impl DuckDbIo {
     /// Performs `scheduler`'s reads through `reader`.
     pub(crate) fn new(scheduler: Arc<IoScheduler>, reader: Arc<dyn ObjectReader>) -> Self {
-        Self(Arc::new(Inner { scheduler, reader }))
+        Self(Arc::new(Inner {
+            scheduler,
+            reader,
+            registered_refs: Mutex::default(),
+        }))
     }
 
     /// The scheduler whose reads this performs.
     pub(crate) fn scheduler(&self) -> &Arc<IoScheduler> {
         &self.0.scheduler
+    }
+
+    /// Registers `spec` with the query's [`IoScheduler`], returning an RAII [`RegisteredObject`]
+    /// that unregisters the object once all scans referencing it have dropped.
+    pub(crate) fn register_object(&self, spec: ObjectSpec) -> RegisteredObject {
+        let object_id = self.0.scheduler.register(spec);
+        let mut refs = self.0.registered_refs.lock();
+        *refs.entry(object_id).or_insert(0) += 1;
+        drop(refs);
+        RegisteredObject {
+            io: self.clone(),
+            object_id,
+        }
     }
 
     /// Steps a sans-IO V3 [`Worker`] until it produces an [`ArrayRef`], finishes, errors, or
@@ -275,6 +374,7 @@ impl DuckDbIo {
     pub(crate) fn step_worker(
         &self,
         worker: &mut Worker,
+        wait_state: &mut WorkerWaitState,
         waiting: Waiting<'_>,
     ) -> Polled<VortexResult<ArrayRef>> {
         let mut exec_ctx = ExecutionCtx::new(crate::SESSION.clone());
@@ -289,21 +389,21 @@ impl DuckDbIo {
                     }
                     match waiting {
                         Waiting::Park(task) => {
-                            let waker = Arc::new(ParkWaker::default());
-                            if waiter.register(Waker::from(Arc::clone(&waker))) {
+                            let (park_waker, waker) = wait_state.park_waker();
+                            if waiter.register(waker.clone()) {
                                 continue;
                             }
                             if let Some(reads) = self.blocked_on_reads() {
                                 return reads;
                             }
-                            if waker.park(task) {
+                            if park_waker.park(task) {
                                 NATIVE_IO_STATS.parked.fetch_add(1, Ordering::Relaxed);
                                 return Polled::Blocked(IoWait::Parked);
                             }
                         }
                         Waiting::Block => {
-                            let latch = Arc::new(Latch::default());
-                            if waiter.register(Waker::from(Arc::clone(&latch))) {
+                            let (latch, waker) = wait_state.latch();
+                            if waiter.register(waker.clone()) {
                                 continue;
                             }
                             if let Some(reads) = self.blocked_on_reads() {
@@ -484,3 +584,59 @@ impl Drop for OwnedInterrupt {
 }
 
 mod file_system;
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    use super::ParkableTask;
+    use super::Rescheduler;
+    use super::WorkerWaitState;
+
+    struct CountingTask(Arc<AtomicUsize>);
+
+    impl ParkableTask for CountingTask {
+        fn rescheduler(&self) -> Rescheduler {
+            let count = Arc::clone(&self.0);
+            Box::new(move || {
+                count.fetch_add(1, Ordering::AcqRel);
+            })
+        }
+    }
+
+    #[test]
+    fn worker_wait_state_reuses_park_waker_across_cycles() {
+        let mut wait_state = WorkerWaitState::default();
+        let reschedules = Arc::new(AtomicUsize::new(0));
+        let task = CountingTask(Arc::clone(&reschedules));
+
+        let first_ptr = {
+            let (park_waker, waker) = wait_state.park_waker();
+            assert!(park_waker.park(&task));
+            waker.wake_by_ref();
+            waker.wake_by_ref();
+            Arc::as_ptr(park_waker)
+        };
+        assert_eq!(reschedules.load(Ordering::Acquire), 1);
+
+        let second_ptr = {
+            let (park_waker, waker) = wait_state.park_waker();
+            waker.wake_by_ref();
+            assert!(!park_waker.park(&task));
+            Arc::as_ptr(park_waker)
+        };
+        assert_eq!(first_ptr, second_ptr);
+        assert_eq!(reschedules.load(Ordering::Acquire), 1);
+
+        let third_ptr = {
+            let (park_waker, waker) = wait_state.park_waker();
+            assert!(park_waker.park(&task));
+            waker.wake_by_ref();
+            Arc::as_ptr(park_waker)
+        };
+        assert_eq!(first_ptr, third_ptr);
+        assert_eq!(reschedules.load(Ordering::Acquire), 2);
+    }
+}

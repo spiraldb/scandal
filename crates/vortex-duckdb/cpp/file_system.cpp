@@ -80,6 +80,16 @@ extern "C" duckdb_state duckdb_vx_fs_size(duckdb_vx_fs_file file, idx_t *size_ou
     return TryWrap(error_out, [&] { *size_out = reinterpret_cast<VortexFsFile *>(file)->handle->GetFileSize(); });
 }
 
+extern "C" bool duckdb_vx_fs_is_local_parallel_safe(duckdb_vx_fs_file file) {
+    if (!file) {
+        return false;
+    }
+    auto &handle = *reinterpret_cast<VortexFsFile *>(file)->handle;
+    return handle.file_system.IsLocalFileSystem() && handle.file_system.GetName() == "LocalFileSystem" &&
+           handle.OnDiskFile() && handle.GetFileCompressionType().IsUncompressed() &&
+           handle.GetFlags().RequireParallelAccess();
+}
+
 extern "C" void duckdb_vx_fs_close(duckdb_vx_fs_file file) {
     delete reinterpret_cast<VortexFsFile *>(file);
 }

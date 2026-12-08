@@ -1,5 +1,6 @@
 //! Relaxed segment-only `SegmentBudget` with Global Pioneer overshoot & 75% Prefetch gate (`R3`, `R4`, `S0`, `S9`).
 
+use std::cmp::Ordering as CmpOrdering;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
@@ -60,13 +61,13 @@ impl PioneerKey {
 }
 
 impl Ord for PioneerKey {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
         self.sort_tuple().cmp(&other.sort_tuple())
     }
 }
 
 impl PartialOrd for PioneerKey {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
         Some(self.cmp(other))
     }
 }
@@ -194,7 +195,7 @@ impl SegmentBudget {
                 accounted_raw_bytes: PaddedAtomicUsize::new(0),
                 accountant: None,
                 aux_evictor: RwLock::new(None),
-                reserve_host_io: false,
+                reserve_host_io: capacity_bytes < usize::MAX,
                 device_pools: RwLock::new(FxHashMap::default()),
                 pioneers: Mutex::new(PioneerRegistry {
                     active: BTreeMap::new(),
@@ -527,7 +528,6 @@ impl SegmentBudget {
         if let Some(err) = last_acc_err
             && self.in_use_bytes() == 0
             && self.cached_bytes() == 0
-            && bytes > self.inner.capacity_bytes
         {
             return Err(err);
         }
@@ -562,8 +562,51 @@ impl SegmentBudget {
         }
     }
 
+    /// Checked variant of [`Self::force_reserve_for`] that evicts cached and auxiliary buffers on
+    /// [`HostMemoryAccountant`] pressure and surfaces hard `try_grow` errors instead of silently
+    /// creating unaccounted Host reservations.
+    pub fn try_force_reserve_for(
+        &self,
+        bytes: usize,
+        placement: MemoryPlacement,
+    ) -> VortexResult<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        match placement {
+            MemoryPlacement::Host => {
+                let accounted = if let Some(acc) = &self.inner.accountant {
+                    if acc.try_grow(bytes).is_err() {
+                        let _ = self.clear_cache();
+                        let _ = self.evict_aux_cache(bytes);
+                        acc.try_grow(bytes)?;
+                    }
+                    true
+                } else {
+                    false
+                };
+                self.inner.in_use_bytes.0.fetch_add(bytes, Ordering::AcqRel);
+                if accounted {
+                    self.inner
+                        .accounted_raw_bytes
+                        .0
+                        .fetch_add(bytes, Ordering::AcqRel);
+                }
+                Ok(())
+            }
+            MemoryPlacement::Device(dev) => {
+                if let Some(pool) = self.inner.device_pools.read().get(&dev).cloned() {
+                    pool.in_use_bytes.0.fetch_add(bytes, Ordering::AcqRel);
+                }
+                Ok(())
+            }
+        }
+    }
+
     /// Unconditionally adds `bytes` to `in_use_bytes` on `placement` (e.g., Global Pioneer overshoot
     /// in `IoScheduler` before dispatch, paired with [`Self::release_for`]).
+    ///
+    /// Evicts cached and auxiliary buffers first if an attached [`HostMemoryAccountant`] pushes back.
     pub(crate) fn force_reserve_for(&self, bytes: usize, placement: MemoryPlacement) {
         if bytes == 0 {
             return;
@@ -571,7 +614,15 @@ impl SegmentBudget {
         match placement {
             MemoryPlacement::Host => {
                 let accounted = match &self.inner.accountant {
-                    Some(acc) => acc.try_grow(bytes).is_ok(),
+                    Some(acc) => {
+                        if acc.try_grow(bytes).is_ok() {
+                            true
+                        } else {
+                            let _ = self.clear_cache();
+                            let _ = self.evict_aux_cache(bytes);
+                            acc.try_grow(bytes).is_ok()
+                        }
+                    }
                     None => false,
                 };
                 self.inner.in_use_bytes.0.fetch_add(bytes, Ordering::AcqRel);
@@ -881,6 +932,48 @@ impl SegmentBudget {
         Ok(BudgetAcquire::Blocked(waiter))
     }
 
+    /// Checked variant of [`Self::force_acquire`] that evicts cached and auxiliary buffers on
+    /// [`HostMemoryAccountant`] pressure and propagates hard `try_grow` rejections instead of
+    /// silently creating unaccounted permits.
+    pub fn try_force_acquire(&self, bytes: usize) -> VortexResult<SegmentPermit> {
+        self.try_force_acquire_for(bytes, MemoryPlacement::Host)
+    }
+
+    /// Checked variant of [`Self::force_acquire_for`] on `placement`.
+    pub fn try_force_acquire_for(
+        &self,
+        bytes: usize,
+        placement: MemoryPlacement,
+    ) -> VortexResult<SegmentPermit> {
+        let mut accounted = false;
+        if bytes > 0 {
+            match placement {
+                MemoryPlacement::Host => {
+                    if let Some(acc) = &self.inner.accountant {
+                        if acc.try_grow(bytes).is_err() {
+                            let _ = self.clear_cache();
+                            let _ = self.evict_aux_cache(bytes);
+                            acc.try_grow(bytes)?;
+                        }
+                        accounted = true;
+                    }
+                    self.inner.in_use_bytes.0.fetch_add(bytes, Ordering::AcqRel);
+                }
+                MemoryPlacement::Device(dev) => {
+                    if let Some(pool) = self.inner.device_pools.read().get(&dev).cloned() {
+                        pool.in_use_bytes.0.fetch_add(bytes, Ordering::AcqRel);
+                    }
+                }
+            }
+        }
+        Ok(SegmentPermit {
+            inner: Arc::clone(&self.inner),
+            bytes,
+            placement,
+            accounted,
+        })
+    }
+
     /// Unconditionally reserves `bytes` as Host `in_use_bytes` (e.g., when accounting already-dispatched
     /// Pioneer or `OrderBuffer` segments).
     #[must_use]
@@ -888,7 +981,8 @@ impl SegmentBudget {
         self.force_acquire_for(bytes, MemoryPlacement::Host)
     }
 
-    /// Unconditionally reserves `bytes` as `in_use_bytes` on `placement`.
+    /// Unconditionally reserves `bytes` as `in_use_bytes` on `placement` (evicting cached and
+    /// auxiliary buffers first if an attached [`HostMemoryAccountant`] pushes back).
     #[must_use]
     pub fn force_acquire_for(&self, bytes: usize, placement: MemoryPlacement) -> SegmentPermit {
         let mut accounted = false;
@@ -896,7 +990,13 @@ impl SegmentBudget {
             match placement {
                 MemoryPlacement::Host => {
                     if let Some(acc) = &self.inner.accountant {
-                        accounted = acc.try_grow(bytes).is_ok();
+                        accounted = if acc.try_grow(bytes).is_ok() {
+                            true
+                        } else {
+                            let _ = self.clear_cache();
+                            let _ = self.evict_aux_cache(bytes);
+                            acc.try_grow(bytes).is_ok()
+                        };
                     }
                     self.inner.in_use_bytes.0.fetch_add(bytes, Ordering::AcqRel);
                 }
@@ -1389,9 +1489,12 @@ impl Drop for CachedPermit {
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::thread;
     use vortex_array::buffer::BufferHandle;
     use vortex_buffer::{Alignment, ByteBuffer};
+    use vortex_error::{VortexResult, vortex_err};
 
+    use crate::budget::HostMemoryAccountant;
     use crate::sync::{OrderBuffer, OrderedStep};
 
     use super::super::segment_cache::{CacheKey, DetachPolicy};
@@ -1491,7 +1594,7 @@ mod tests {
         let order_buf: OrderBuffer<u64> = OrderBuffer::new(TOTAL_MORSELS * ROWS_PER_MORSEL, None);
         let next_morsel = Arc::new(AtomicUsize::new(0));
 
-        std::thread::scope(|s| {
+        thread::scope(|s| {
             for worker_id in 0..WORKERS {
                 let b = budget.clone();
                 let ob = order_buf.clone();
@@ -1526,7 +1629,7 @@ mod tests {
                                 BudgetAcquire::Granted(p) => break p,
                                 BudgetAcquire::Blocked(waiter) => {
                                     if !waiter.has_advanced() {
-                                        std::thread::yield_now();
+                                        thread::yield_now();
                                     }
                                 }
                                 BudgetAcquire::Declined => unreachable!(),
@@ -1540,7 +1643,7 @@ mod tests {
                                 BudgetAcquire::Granted(p) => break p,
                                 BudgetAcquire::Blocked(waiter) => {
                                     if !waiter.has_advanced() {
-                                        std::thread::yield_now();
+                                        thread::yield_now();
                                     }
                                 }
                                 BudgetAcquire::Declined => unreachable!(),
@@ -1583,7 +1686,7 @@ mod tests {
                         assert_eq!(emitted_rows, ROWS_PER_MORSEL);
                         actual.push(payload);
                     }
-                    OrderedStep::Blocked(_) => std::thread::yield_now(),
+                    OrderedStep::Blocked(_) => thread::yield_now(),
                     OrderedStep::Done => break,
                 }
             }
@@ -1593,5 +1696,87 @@ mod tests {
 
         assert_eq!(budget.in_use_bytes(), 0);
         assert!(budget.cached_bytes() <= budget.capacity_bytes());
+    }
+
+    #[test]
+    fn bounded_budget_defaults_host_io_reservation_and_surfaces_accountant_rejection() {
+        #[derive(Debug)]
+        struct CappedAccountant {
+            cap: usize,
+            used: AtomicUsize,
+        }
+
+        impl HostMemoryAccountant for CappedAccountant {
+            fn try_grow(&self, bytes: usize) -> VortexResult<()> {
+                let mut cur = self.used.load(Ordering::Acquire);
+                loop {
+                    if cur.saturating_add(bytes) > self.cap {
+                        return Err(vortex_err!(
+                            "CappedAccountant limit {} exceeded by {}",
+                            self.cap,
+                            bytes
+                        ));
+                    }
+                    match self.used.compare_exchange_weak(
+                        cur,
+                        cur + bytes,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => return Ok(()),
+                        Err(actual) => cur = actual,
+                    }
+                }
+            }
+
+            fn shrink(&self, bytes: usize) {
+                let mut cur = self.used.load(Ordering::Acquire);
+                loop {
+                    let next = cur.saturating_sub(bytes);
+                    match self.used.compare_exchange_weak(
+                        cur,
+                        next,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => break,
+                        Err(actual) => cur = actual,
+                    }
+                }
+            }
+        }
+
+        // P0-2: Bounded SegmentBudget defaults `reserves_host_io() == true`; `usize::MAX` stays false.
+        assert!(SegmentBudget::new(4 * 1024 * 1024).reserves_host_io());
+        assert!(!SegmentBudget::new(usize::MAX).reserves_host_io());
+
+        let acc = Arc::new(CappedAccountant {
+            cap: 256 * 1024,
+            used: AtomicUsize::new(0),
+        });
+        let budget = SegmentBudget::new(1024 * 1024).with_accountant(Arc::clone(&acc) as _);
+
+        // Populate 128 KiB in SegmentCache; a 192 KiB `try_force_acquire` evicts cache and succeeds!
+        budget.cache_put(
+            CacheKey::segment(1, 0, 128 * 1024),
+            BufferHandle::new_host(ByteBuffer::zeroed(128 * 1024)),
+            128 * 1024,
+        );
+        assert_eq!(budget.cached_bytes(), 128 * 1024);
+
+        let permit = budget
+            .try_force_acquire(192 * 1024)
+            .expect("evicting cache must allow 192 KiB inside 256 KiB accountant");
+        assert_eq!(budget.cached_bytes(), 0);
+        assert_eq!(acc.used.load(Ordering::Acquire), 192 * 1024);
+        drop(permit);
+        assert_eq!(budget.in_use_bytes(), 0);
+        assert_eq!(acc.used.load(Ordering::Acquire), 0);
+
+        // Requesting 512 KiB (<= 1 MiB budget, > 256 KiB accountant) with 0 active/cached bytes MUST surface Err!
+        assert!(budget.try_reserve_host_checked(512 * 1024, false).is_err());
+        assert!(budget.try_force_acquire(512 * 1024).is_err());
+        assert_eq!(budget.in_use_bytes(), 0);
+        assert_eq!(acc.used.load(Ordering::Acquire), 0);
     }
 }

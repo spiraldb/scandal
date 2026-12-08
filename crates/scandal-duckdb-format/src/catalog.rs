@@ -86,12 +86,47 @@ pub struct DuckDbTableMeta {
 }
 
 impl DuckDbTableMeta {
+    /// Constructs a [`DuckDbTableMeta`] directly from parsed fields (with an empty segment cache).
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_parts(
+        schema_name: String,
+        table_name: String,
+        total_rows: u64,
+        next_row_id: u64,
+        table_pointer: MetaBlockPointer,
+        columns: Vec<DuckDbColumnDef>,
+        struct_dtype: DType,
+        row_groups: Vec<DuckDbRowGroupMeta>,
+    ) -> Self {
+        Self {
+            schema_name,
+            table_name,
+            total_rows,
+            next_row_id,
+            table_pointer,
+            columns,
+            struct_dtype,
+            row_groups,
+            segment_cache: Arc::new(RwLock::new(FxHashMap::default())),
+        }
+    }
+
     /// Clones the file header carried in `store` (`Err` if absent).
     pub fn header_copy(&self, store: &MetadataBlockStore) -> VortexResult<DuckDbFileHeader> {
         store
             .header()
             .cloned()
             .ok_or_else(|| vortex_err!("MetadataBlockStore missing DuckDbFileHeader"))
+    }
+
+    /// Returns `true` if `(row_group_idx, col_idx)` is already parsed and cached in memory.
+    #[inline]
+    #[must_use]
+    pub fn has_cached_column_segments(&self, row_group_idx: usize, col_idx: usize) -> bool {
+        self.segment_cache
+            .read()
+            .contains_key(&(row_group_idx, col_idx))
     }
 
     /// Parses (or returns cached) `PersistentColumnData` for `(row_group_idx, col_idx)` from `store` ($O(1)$ per projected column!).

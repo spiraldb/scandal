@@ -12,7 +12,6 @@
 
 use std::sync::Arc;
 
-use scandal::scan::Worker;
 use vortex::array::VortexSessionExecute as _;
 use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
@@ -32,6 +31,7 @@ use crate::file_reader::reader_open;
 use crate::native_io::Polled;
 use crate::native_io::Waiting;
 use crate::scan_v3::V3TableScan;
+use crate::scan_v3::V3TableWorker;
 use crate::scan_v3::is_remote_path;
 use crate::table_function::BindState;
 use crate::table_function::GlobalState;
@@ -146,9 +146,9 @@ pub(crate) fn table_scan_init_global(
     })
 }
 
-/// Per-thread state for `vortex_table_scan`: one Scan v3 [`Worker`] kept across files.
+/// Per-thread state for `vortex_table_scan`: one Scan v3 [`V3TableWorker`] kept across files.
 pub(crate) struct TableLocalState {
-    worker: Worker,
+    worker: V3TableWorker,
     exporter: Option<ArrayExporter>,
     cache: ConversionCache,
 }

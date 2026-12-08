@@ -16,6 +16,8 @@ use itertools::Itertools;
 use num_traits::AsPrimitive;
 use parking_lot::Mutex;
 use prost::Message;
+use scandal::ScanEngineMode;
+use scandal::ScanV3SessionExt;
 use scandal::io::IoScheduler;
 use scandal::plan::AggRequest;
 use scandal::plan::Emit;
@@ -133,6 +135,8 @@ pub(crate) struct BindState {
     pub no_footer_caches: bool,
     // Whether the bound scan targets remote object storage / HTTP URLs.
     pub is_remote: bool,
+    // Scan engine mode snapshotted at bind time (prevents mid-query global mode races).
+    pub scan_mode: ScanEngineMode,
     // Non-None iff `TryPushdownUnnest` (`v3+opt`) rewrote a `LOGICAL_UNNEST` into this scan.
     pub unnest: Option<UnnestPushdown>,
 }
@@ -149,6 +153,7 @@ impl BindState {
             aggregates: vec![],
             no_footer_caches: true,
             is_remote: false,
+            scan_mode: crate::scan_mode(),
             unnest: None,
         }
     }
@@ -167,6 +172,7 @@ impl Clone for BindState {
             aggregates: self.aggregates.clone(),
             no_footer_caches: self.no_footer_caches,
             is_remote: self.is_remote,
+            scan_mode: self.scan_mode,
             unnest: self.unnest.clone(),
         }
     }
@@ -216,6 +222,8 @@ struct SerializedBindState {
     has_unnest_projected_subfields: bool,
     #[prost(string, repeated, tag = "12")]
     unnest_projected_subfields: Vec<String>,
+    #[prost(uint32, optional, tag = "13")]
+    scan_mode: Option<u32>,
 }
 
 impl<'a> TableInitInput<'a> {
@@ -391,7 +399,8 @@ pub fn finish_reading(global: &GlobalState, local: &mut LocalState) {
 }
 
 pub fn init_global(init_input: &TableInitInput) -> VortexResult<GlobalState> {
-    init_global_with_scan_v3(init_input, crate::scan_v3())
+    let scan_v3 = init_input.bind_data().scan_mode.uses_v3();
+    init_global_with_scan_v3(init_input, scan_v3)
 }
 
 fn build_unnest_elem_projection_expr(
@@ -515,9 +524,8 @@ pub(crate) fn init_global_with_scan_v3(
         optimize_and_bind(projection, &bind_data.dtype)?
     };
     let max_threads = init_input.max_threads();
-    let scan_v2 = !scan_v3 && crate::scan_v2();
+    let scan_v2 = !scan_v3 && bind_data.scan_mode.uses_v2();
     let native_io = scan_v3.then(|| {
-        use scandal::ScanV3SessionExt;
         // SAFETY: the client context outlives the query's global state, and DuckDB runs or
         // destroys every async task of the query before it ends.
         let reader = unsafe { DuckDbFileSystem::new(init_input.client_context()) };
@@ -1043,6 +1051,7 @@ pub fn to_string(bind_data: &BindState, map: &mut DuckdbStringMapRef) {
 pub fn serialize(bind_data: &BindState) -> VortexResult<Vec<u8>> {
     let mut state = SerializedBindState {
         has_non_optional_filter: bind_data.has_non_optional_filter.load(Ordering::Relaxed),
+        scan_mode: Some(u32::from(bind_data.scan_mode as u8)),
         ..Default::default()
     };
     for expr in &bind_data.filters {
@@ -1098,6 +1107,9 @@ pub fn deserialize(
     bind_data
         .has_non_optional_filter
         .store(state.has_non_optional_filter, Ordering::Relaxed);
+    if let Some(raw_mode) = state.scan_mode {
+        bind_data.scan_mode = ScanEngineMode::from_u8(u8::try_from(raw_mode).unwrap_or(0));
+    }
     bind_data.filters = state
         .filters
         .iter()
@@ -1298,20 +1310,33 @@ pub(crate) fn set_unnest_projected_subfields(bind_data: &mut BindState, subfield
 
 #[cfg(test)]
 mod tests {
+    use scandal::ScanEngineMode;
+    use vortex::error::VortexResult;
     use vortex::expr::col;
     use vortex::expr::gt;
     use vortex::expr::lit;
 
     use super::BindState;
+    use super::deserialize;
+    use super::serialize;
 
     #[test]
-    fn test_bind_state_clone_preserves_filters_and_cache_flag() {
+    fn test_bind_state_clone_preserves_filters_and_cache_flag() -> VortexResult<()> {
         let mut state = BindState::empty();
         state.filters = vec![gt(col("a"), lit(10i32))];
         state.no_footer_caches = true;
+        state.scan_mode = ScanEngineMode::V3Opt;
 
         let cloned = state.clone();
         assert_eq!(cloned.filters, state.filters);
         assert!(cloned.no_footer_caches);
+        assert_eq!(cloned.scan_mode, ScanEngineMode::V3Opt);
+
+        let bytes = serialize(&state)?;
+        let mut decoded = BindState::empty();
+        decoded.scan_mode = ScanEngineMode::V1;
+        deserialize(&mut decoded, &bytes, &[])?;
+        assert_eq!(decoded.scan_mode, ScanEngineMode::V3Opt);
+        Ok(())
     }
 }

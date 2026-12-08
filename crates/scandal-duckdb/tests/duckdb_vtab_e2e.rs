@@ -1,8 +1,10 @@
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arrow_array::{
-    BooleanArray, Date32Array, Int64Array, LargeStringArray, RecordBatch, StringArray,
+    BooleanArray, Date32Array, Float32Array, Float64Array, Int64Array, LargeStringArray,
+    RecordBatch, StringArray,
 };
 use arrow_schema::{DataType, Field, Schema};
 use parquet::arrow::ArrowWriter;
@@ -435,7 +437,7 @@ fn duckdb_scandal_nulls_bool_date32_utf8_large_utf8_parity() -> VortexResult<()>
     .map_err(|e| vortex_err!("record batch: {e}"))?;
 
     {
-        let f = std::fs::File::create(&pq_file).map_err(|e| vortex_err!("create pq: {e}"))?;
+        let f = File::create(&pq_file).map_err(|e| vortex_err!("create pq: {e}"))?;
         let mut w = ArrowWriter::try_new(f, Arc::clone(&schema), None)
             .map_err(|e| vortex_err!("writer: {e}"))?;
         w.write(&batch).map_err(|e| vortex_err!("write: {e}"))?;
@@ -524,6 +526,145 @@ fn duckdb_scandal_nulls_bool_date32_utf8_large_utf8_parity() -> VortexResult<()>
     assert_eq!(pq_rows, ref_rows);
     for (vx, rf) in vx_rows.iter().zip(ref_rows.iter()) {
         assert_eq!((&vx.0, &vx.1, vx.3, vx.4), (&rf.0, &rf.1, rf.3, rf.4));
+    }
+    Ok(())
+}
+
+#[test]
+fn duckdb_scandal_float_nan_canonical_filter_parity() -> VortexResult<()> {
+    let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
+    let pq_file = dir.path().join("floats.parquet");
+    let vx_file = dir.path().join("floats.vortex");
+    let db_file = dir.path().join("floats.duckdb");
+
+    let ids: Vec<i64> = (0..10).collect();
+    let f32_vals: Vec<Option<f32>> = vec![
+        Some(f32::NEG_INFINITY),
+        Some(-1.0),
+        Some(-0.0),
+        Some(0.0),
+        Some(5.0),
+        Some(10.0),
+        Some(25.0),
+        Some(f32::INFINITY),
+        Some(f32::NAN),
+        None,
+    ];
+    let f64_vals: Vec<Option<f64>> = vec![
+        Some(f64::NEG_INFINITY),
+        Some(-1.0),
+        Some(-0.0),
+        Some(0.0),
+        Some(5.0),
+        Some(10.0),
+        Some(25.0),
+        Some(f64::INFINITY),
+        Some(f64::NAN),
+        None,
+    ];
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("x32", DataType::Float32, true),
+        Field::new("x64", DataType::Float64, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(ids.clone())),
+            Arc::new(Float32Array::from(f32_vals.clone())),
+            Arc::new(Float64Array::from(f64_vals.clone())),
+        ],
+    )
+    .map_err(|e| vortex_err!("record batch: {e}"))?;
+    {
+        let f = File::create(&pq_file).map_err(|e| vortex_err!("create pq: {e}"))?;
+        let mut w = ArrowWriter::try_new(f, Arc::clone(&schema), None)
+            .map_err(|e| vortex_err!("writer: {e}"))?;
+        w.write(&batch).map_err(|e| vortex_err!("write: {e}"))?;
+        w.close().map_err(|e| vortex_err!("close: {e}"))?;
+    }
+    {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| vortex_err!("rt: {e}"))?;
+        let _g = rt.enter();
+        let sess = VortexSession::default().with_tokio();
+        vortex_file::register_default_encodings(&sess);
+        let vx_arr: ArrayRef = StructArray::new(
+            FieldNames::from(["id", "x32", "x64"]),
+            vec![
+                PrimitiveArray::from_iter(ids).into_array(),
+                PrimitiveArray::from_option_iter(f32_vals).into_array(),
+                PrimitiveArray::from_option_iter(f64_vals).into_array(),
+            ],
+            10,
+            Validity::NonNullable,
+        )
+        .into_array();
+        rt.block_on(async {
+            let mut f = tokio::fs::File::create(&vx_file)
+                .await
+                .map_err(|e| vortex_err!("create vx: {e}"))?;
+            sess.write_options()
+                .write(&mut f, vx_arr.to_array_stream())
+                .await?;
+            VortexResult::Ok(())
+        })?;
+    }
+
+    let db = Database::open(&db_file)?;
+    let conn = db.connect()?;
+    register_scandal_functions(&conn)?;
+    conn.query(&format!(
+        "CREATE TABLE floats AS SELECT * FROM read_parquet('{}'); CHECKPOINT;",
+        pq_file.display()
+    ))?;
+
+    let collect_ids = |sql: &str| -> VortexResult<Vec<i64>> {
+        collect_rows(conn.query(sql)?)?
+            .iter()
+            .map(|r| as_i64(&r[0]))
+            .collect()
+    };
+
+    // DuckDB SQL float semantics (`FloatOrder::Canonical`): NaN == NaN and NaN > +Inf > 10.0,
+    // so `WHERE col > 10.0` MUST include both +Inf (id=7) and NaN (id=8).
+    for (sql_pred, push_pred) in [
+        ("x64 > 10.0", "x64 > 10.0"),
+        ("x64 >= 10.0", "x64 >= 10.0"),
+        ("x64 < 10.0", "x64 < 10.0"),
+        ("x64 != 10.0", "x64 != 10.0"),
+        ("x64 = 0.0", "x64 = 0.0"),
+        ("x64 = 'NaN'::DOUBLE", "x64 = NaN"),
+        ("x32 > 10.0", "x32 > 10.0"),
+        ("x32 = 'NaN'::FLOAT", "x32 = NaN"),
+    ] {
+        let expected = collect_ids(&format!(
+            "SELECT id FROM floats WHERE {sql_pred} ORDER BY id"
+        ))?;
+        let pq_ids = collect_ids(&format!(
+            "SELECT id FROM scandal_parquet('{}', filter := '{push_pred}') ORDER BY id",
+            pq_file.display()
+        ))?;
+        let vx_ids = collect_ids(&format!(
+            "SELECT id FROM scandal_vortex('{}', filter := '{push_pred}') ORDER BY id",
+            vx_file.display()
+        ))?;
+        let db_ids = collect_ids(&format!(
+            "SELECT id FROM scandal_duckdb('{}', 'floats', filter := '{push_pred}') ORDER BY id",
+            db_file.display()
+        ))?;
+        assert_eq!(pq_ids, expected, "parquet mismatch on `{push_pred}`");
+        assert_eq!(vx_ids, expected, "vortex mismatch on `{push_pred}`");
+        assert_eq!(db_ids, expected, "duckdb mismatch on `{push_pred}`");
+        if push_pred.ends_with("> 10.0") {
+            assert!(
+                expected.contains(&8),
+                "DuckDB canonical order must include NaN (id=8) for `{sql_pred}`"
+            );
+        }
     }
     Ok(())
 }

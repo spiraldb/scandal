@@ -1037,12 +1037,12 @@ impl ParquetRowGroupFieldTable {
                         page_locations,
                         field_dtype.is_nullable(),
                     );
-                    return Ok(Arc::new(Plan::Dict {
-                        codes: Arc::new(Plan::Leaf(Arc::new(codes_leaf))),
-                        values: cached.values_plan,
-                        all_values_referenced: false,
-                        share_id: cached.share_id,
-                    }));
+                    return Ok(Arc::new(Plan::dict(
+                        Arc::new(Plan::Leaf(Arc::new(codes_leaf))),
+                        cached.values_plan,
+                        false,
+                        cached.share_id,
+                    )));
                 }
 
                 let chunk = ParquetColumnChunk::new(
