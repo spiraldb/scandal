@@ -15,7 +15,13 @@ the upstream fixes that would let it become a plain dependency again. Upstream f
 | Function | Formats | Notes |
 | :--- | :--- | :--- |
 | `read_vortex`, `vortex_scan`, `COPY ... (FORMAT vortex)` | Vortex | C++ filter, aggregate, and unnest pushdown; DuckDB `FileSystem` I/O through `DuckDbVfs` |
-| `scandal_vortex`, `scandal_parquet`, `scandal_duckdb` | Vortex, Parquet, `.duckdb` | One ScanDAL code path across all three formats; register them with `register_scandal_functions` |
+| `scandal_vortex(path)`, `scandal_parquet(path)`, `scandal_duckdb(path, table)` | Vortex, Parquet, `.duckdb` | One generic ScanDAL table function; register them with `register_scandal_functions`. Named parameters `filter := '...'` and `row_limit := n` |
+
+The `scandal_*` functions are one `ScandalScan<O>` parameterized by a `TableOpener`. An opener
+turns a path, plus any extra positional arguments, into a ScanDAL `Plan` and says where its bytes
+live (a local file or an `http://` URL). Binding, projection and filter pushdown, worker threads
+and export into DuckDB vectors are shared. To add a format, implement `TableOpener` and call
+`register_scandal_scan::<MyOpener>(conn, "scandal_myformat")`.
 
 `VORTEX_SCAN=v1|v2|v3|v3+opt` (or `set_scan_mode`) chooses the executor behind `read_vortex`.
 `v1` and `v2` are the stock Vortex scans, kept as benchmark baselines. `v3` and `v3+opt` run
