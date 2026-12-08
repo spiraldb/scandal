@@ -1641,9 +1641,8 @@ impl Worker {
                 }
                 let is_object_store = WindowedPlan::discover_single_object(data)
                     .or_else(|| fallback_plan.and_then(WindowedPlan::discover_single_object))
-                    .and_then(|oid| self.scheduler.registration(oid))
-                    .and_then(|spec| spec.coalesce)
-                    .is_some_and(|cfg| cfg.distance >= 256 * 1024);
+                    .and_then(|oid| self.scheduler.latency_profile(oid))
+                    .is_some_and(|p| p.is_high_latency());
                 !is_object_store || est_leaf_bytes >= OBJECT_STORE_MIN_LEAF_BYTES_FOR_IO_INDEX
             }
         }

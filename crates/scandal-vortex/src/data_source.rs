@@ -21,6 +21,7 @@ use async_trait::async_trait;
 use futures::stream::{self, SelectAll};
 use futures::{Stream, StreamExt as _};
 use parking_lot::Mutex;
+use scandal::ObjectLatencyProfile;
 use scandal::budget::SegmentBudget;
 use scandal::host::{HostIoBatchStream, HostIoDriver, VortexReadAtDriver};
 use scandal::io::{IoLimits, IoScheduler};
@@ -607,6 +608,19 @@ pub struct VortexV3FileEntry {
     pub byte_size: Option<u64>,
     /// Pre-parsed [`Footer`], if already opened (avoids a footer read during scan).
     pub cached_footer: Option<Footer>,
+    /// Storage tier of this file. `None` infers it from `read_at` via
+    /// [`VortexReadAtDriver::latency_profile_for`]; set it when the reader cannot say, e.g. an
+    /// `ObjectStoreReadAt` over `LocalFileSystem` (reports the object-storage preset).
+    pub latency_profile: Option<ObjectLatencyProfile>,
+}
+
+impl VortexV3FileEntry {
+    /// The explicit [`Self::latency_profile`], else the one inferred from [`Self::read_at`].
+    #[must_use]
+    pub fn resolved_latency_profile(&self) -> ObjectLatencyProfile {
+        self.latency_profile
+            .unwrap_or_else(|| VortexReadAtDriver::latency_profile_for(self.read_at.as_ref()))
+    }
 }
 
 impl fmt::Debug for VortexV3FileEntry {
@@ -658,6 +672,7 @@ impl VortexV3DataSource {
                 read_at,
                 byte_size,
                 cached_footer: Some(file.footer().clone()),
+                latency_profile: None,
             }],
         }
     }
@@ -754,11 +769,12 @@ impl VortexV3DataSource {
             let shared_decoded_cache = Arc::new(DecodedSegmentCache::new());
             let mut lazy_files = Vec::with_capacity(selected_files.len());
             for (_, entry) in &selected_files {
-                let object_id = io_driver.register_on(
+                let object_id = io_driver.register_with_profile(
                     &scheduler,
                     entry.location.as_ref(),
                     Arc::clone(&entry.read_at),
                     entry.byte_size,
+                    entry.resolved_latency_profile(),
                 );
                 let mut lazy = VortexLazyTableFile::new(
                     object_id,
@@ -1002,11 +1018,12 @@ impl Partition for VortexV3OrderedFilePartition {
         let budget = SegmentBudget::new(64 * 1024 * 1024);
         let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), Some(budget)));
         let io_driver = Arc::new(VortexReadAtDriver::new());
-        let object_id = io_driver.register_on(
+        let object_id = io_driver.register_with_profile(
             &scheduler,
             self.entry.location.as_ref(),
             Arc::clone(&self.entry.read_at),
             self.entry.byte_size,
+            self.entry.resolved_latency_profile(),
         );
         let mut lazy = VortexLazyTableFile::new(
             object_id,

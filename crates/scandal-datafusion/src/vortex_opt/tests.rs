@@ -1416,3 +1416,66 @@ async fn concurrent_execution_of_same_plan_has_zero_hijacking() -> TestResult {
     assert_eq!(rows_a, rows_b);
     Ok(())
 }
+
+/// A local Vortex file scanned through DataFusion is read by `ObjectStoreReadAt` over
+/// `LocalFileSystem`, which reports the same object-storage coalesce preset as S3. The store URL
+/// must decide the latency profile, or local files arm the 1-RTT fusion gate as if remote.
+#[tokio::test]
+async fn store_url_not_reader_preset_sets_scan_v3_latency_profile() -> TestResult<()> {
+    use arrow_schema::DataType;
+    use arrow_schema::Field;
+    use arrow_schema::Schema;
+    use datafusion_datasource::PartitionedFile;
+    use datafusion_datasource::TableSchema;
+    use datafusion_execution::object_store::ObjectStoreUrl;
+    use object_store::ObjectStore;
+    use object_store::local::LocalFileSystem;
+    use scandal::ObjectLatencyProfile;
+
+    use super::source::ScandalVortexSource;
+    use super::source::shared_scan_v3_file_io;
+
+    let session = VortexSession::default().with_handle(TokioRuntime::current());
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let source = ScandalVortexSource::new(TableSchema::from(schema), session.clone());
+    let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
+    let file = PartitionedFile::new("data/part0.vortex".to_owned(), 4096);
+
+    let cases = [
+        (
+            ObjectStoreUrl::local_filesystem(),
+            ObjectLatencyProfile::nvme(),
+        ),
+        (
+            ObjectStoreUrl::parse("s3://bucket")?,
+            ObjectLatencyProfile::object_store(),
+        ),
+        (
+            ObjectStoreUrl::parse("memory://")?,
+            ObjectLatencyProfile::in_memory(),
+        ),
+    ];
+    for (url, expected) in cases {
+        let (factory, _, _, v3_caches) = source.resolve_caches_for_store(&store, &url);
+        let reader = factory.create_reader(&file, &session)?;
+        let preset = vortex::io::CoalesceConfig::object_storage();
+        assert_eq!(
+            reader.coalesce_config().map(|c| (c.distance, c.max_size)),
+            Some((preset.distance, preset.max_size)),
+            "the reader alone cannot tell local from remote",
+        );
+        let io = shared_scan_v3_file_io(
+            &v3_caches.scan_v3_ios,
+            &session,
+            &file.object_meta,
+            reader,
+            v3_caches.latency_profile,
+        );
+        assert_eq!(
+            io.scheduler.latency_profile(io.object_id),
+            Some(expected),
+            "{url:?}"
+        );
+    }
+    Ok(())
+}

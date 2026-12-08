@@ -50,6 +50,7 @@ use futures::TryStreamExt;
 use futures::stream;
 use futures::stream::BoxStream;
 use object_store::path::Path as ObjectPath;
+use scandal::ObjectLatencyProfile;
 use scandal::scan::PriorityOrder;
 use scandal_vortex::VortexQueryPlanCache;
 use scandal_vortex::VortexSharedState;
@@ -128,6 +129,8 @@ pub(crate) struct ScandalVortexOpener {
     pub(crate) segment_sources: Arc<FileCache<Weak<dyn SegmentSource>>>,
     pub(crate) scan_v3_states: Arc<FileCache<Weak<VortexSharedState>>>,
     pub(crate) scan_v3_ios: Arc<FileCache<Weak<SharedV3FileIo>>>,
+    /// Storage tier of this scan's object store (see `source::latency_profile_for_store`).
+    pub(crate) latency_profile: ObjectLatencyProfile,
     pub(crate) scan_v3_plans: Arc<VortexQueryPlanCache>,
     pub(crate) scan_v3_shared_scans: Option<Arc<SharedV3FileScans>>,
     pub(crate) claimed_table_worker: Arc<AtomicBool>,
@@ -499,6 +502,7 @@ impl FileOpener for ScandalVortexOpener {
         let segment_sources = Arc::clone(&self.segment_sources);
         let scan_v3_states = Arc::clone(&self.scan_v3_states);
         let scan_v3_ios = Arc::clone(&self.scan_v3_ios);
+        let latency_profile = self.latency_profile;
         let scan_v3_plans = Arc::clone(&self.scan_v3_plans);
         let scan_v3_shared_scans = self.scan_v3_shared_scans.as_ref().map(Arc::clone);
         let scan_v3_priority_order = self.scan_v3_priority_order.clone();
@@ -694,8 +698,13 @@ impl FileOpener for ScandalVortexOpener {
                 &file.object_meta,
                 vxf.scan_file().segments,
             );
-            let file_io =
-                shared_scan_v3_file_io(&scan_v3_ios, vxf.session(), &file.object_meta, reader);
+            let file_io = shared_scan_v3_file_io(
+                &scan_v3_ios,
+                vxf.session(),
+                &file.object_meta,
+                reader,
+                latency_profile,
+            );
             let priority_order = scan_v3_priority_order.as_ref().and_then(|(col, desc)| {
                 let bound = get_item(col.as_str(), root()).bind(vxf.dtype()).ok()?;
                 Some(if *desc {
