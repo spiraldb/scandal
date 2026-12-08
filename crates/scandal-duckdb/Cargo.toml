@@ -22,16 +22,16 @@ object_store = { version = "0.14.2", default-features = false }
 parking_lot = "0.12.5"
 rustc-hash = "2.1.1"
 tokio = { version = "1.52", default-features = false, features = ["sync", "rt", "rt-multi-thread", "net", "io-util", "time"] }
-vortex = { path = "../../../vortex-wt/scan-engine-api/vortex", default-features = false, features = ["files", "zstd"] }
-vortex-array = { path = "../../../vortex-wt/scan-engine-api/vortex-array", default-features = false }
-vortex-arrow = { path = "../../../vortex-wt/scan-engine-api/vortex-arrow", default-features = false }
-vortex-buffer = { path = "../../../vortex-wt/scan-engine-api/vortex-buffer", default-features = false, features = ["arrow"] }
-vortex-error = { path = "../../../vortex-wt/scan-engine-api/vortex-error", default-features = false }
-vortex-expr = { path = "../../../vortex-wt/scan-engine-api/vortex-expr", default-features = false }
-vortex-file = { path = "../../../vortex-wt/scan-engine-api/vortex-file", default-features = false }
-vortex-io = { path = "../../../vortex-wt/scan-engine-api/vortex-io", default-features = false, features = ["tokio"] }
-vortex-session = { path = "../../../vortex-wt/scan-engine-api/vortex-session", default-features = false }
-vortex-temporal = { path = "../../../vortex-wt/scan-engine-api/vortex-extensions/vortex-temporal", default-features = false }
+vortex = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false, features = ["files", "zstd"] }
+vortex-array = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
+vortex-arrow = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
+vortex-buffer = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false, features = ["arrow"] }
+vortex-error = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
+vortex-expr = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
+vortex-file = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
+vortex-io = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false, features = ["tokio"] }
+vortex-session = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
+vortex-temporal = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"

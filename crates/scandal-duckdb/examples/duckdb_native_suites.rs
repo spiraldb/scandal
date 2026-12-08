@@ -4,11 +4,21 @@
 //! 2. Native DuckDB (`read_parquet`)
 //! 3. DuckDB + Scandal (`read_vortex` with Scandal sans-IO engine)
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use scandal_duckdb::{ConnectionRef, Database};
 use vortex_error::{VortexResult, vortex_err};
+
+fn bench_root() -> VortexResult<PathBuf> {
+    std::env::var("VORTEX_BENCH_DIR")
+        .map(PathBuf::from)
+        .map_err(|_| {
+            vortex_err!(
+                "VORTEX_BENCH_DIR must be set (e.g., VORTEX_BENCH_DIR=/path/to/vortex/vortex-bench)"
+            )
+        })
+}
 
 fn run_query(conn: &ConnectionRef, sql: &str) -> VortexResult<u64> {
     let result = conn.query(sql)?;
@@ -63,11 +73,11 @@ fn load_clickbench_queries(path: &Path) -> VortexResult<Vec<(usize, String)>> {
     Ok(queries)
 }
 
-fn run_tpch(iters: usize) -> VortexResult<()> {
-    let pq_dir = Path::new("/Users/ngates/git/vortex/vortex-bench/data/tpch/1.0/parquet");
-    let vx_dir = Path::new("/Users/ngates/git/vortex/vortex-bench/data/tpch/1.0/vortex-file-compressed");
-    let sql_dir = Path::new("/Users/ngates/git/vortex/vortex-bench/sql/tpch");
-    let queries = load_tpch_queries(sql_dir)?;
+fn run_tpch(bench_root: &Path, iters: usize) -> VortexResult<()> {
+    let pq_dir = bench_root.join("data/tpch/1.0/parquet");
+    let vx_dir = bench_root.join("data/tpch/1.0/vortex-file-compressed");
+    let sql_dir = bench_root.join("sql/tpch");
+    let queries = load_tpch_queries(&sql_dir)?;
     let tables = [
         "customer", "lineitem", "nation", "orders", "part", "partsupp", "region", "supplier",
     ];
@@ -167,11 +177,11 @@ fn run_tpch(iters: usize) -> VortexResult<()> {
     Ok(())
 }
 
-fn run_clickbench(iters: usize) -> VortexResult<()> {
-    let pq_dir = Path::new("/Users/ngates/git/vortex/vortex-bench/data/clickbench_partitioned/parquet");
-    let vx_dir = Path::new("/Users/ngates/git/vortex/vortex-bench/data/clickbench_partitioned/vortex-file-compressed");
-    let sql_path = Path::new("/Users/ngates/git/vortex/vortex-bench/sql/clickbench_queries.sql");
-    let queries = load_clickbench_queries(sql_path)?;
+fn run_clickbench(bench_root: &Path, iters: usize) -> VortexResult<()> {
+    let pq_dir = bench_root.join("data/clickbench_partitioned/parquet");
+    let vx_dir = bench_root.join("data/clickbench_partitioned/vortex-file-compressed");
+    let sql_path = bench_root.join("sql/clickbench_queries.sql");
+    let queries = load_clickbench_queries(&sql_path)?;
 
     let db_path = Path::new("/tmp/clickbench_native_v2.duckdb");
     let need_load = !db_path.exists();
@@ -269,11 +279,12 @@ fn main() -> VortexResult<()> {
         .nth(2)
         .and_then(|s| s.parse().ok())
         .unwrap_or(3);
+    let root = bench_root()?;
     if suite == "all" || suite == "tpch" {
-        run_tpch(iters)?;
+        run_tpch(&root, iters)?;
     }
     if suite == "all" || suite == "clickbench" {
-        run_clickbench(iters)?;
+        run_clickbench(&root, iters)?;
     }
     Ok(())
 }

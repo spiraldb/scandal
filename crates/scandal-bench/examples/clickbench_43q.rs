@@ -86,10 +86,22 @@ async fn run_one(ctx: &SessionContext, sql: &str, iters: usize) -> BenchResult<(
 async fn main() -> BenchResult {
     let data_root = std::env::args()
         .nth(1)
-        .unwrap_or_else(|| "/Users/ngates/git/vortex/vortex-bench/data/clickbench_partitioned".into());
+        .or_else(|| std::env::var("CLICKBENCH_DATA_DIR").ok())
+        .or_else(|| {
+            std::env::var("VORTEX_BENCH_DIR")
+                .ok()
+                .map(|root| format!("{root}/data/clickbench_partitioned"))
+        })
+        .ok_or("missing ClickBench data dir: pass arg 1, CLICKBENCH_DATA_DIR, or VORTEX_BENCH_DIR")?;
     let sql_path = std::env::args()
         .nth(2)
-        .unwrap_or_else(|| "/Users/ngates/git/vortex/vortex-bench/sql/clickbench_queries.sql".into());
+        .or_else(|| std::env::var("CLICKBENCH_SQL_PATH").ok())
+        .or_else(|| {
+            std::env::var("VORTEX_BENCH_DIR")
+                .ok()
+                .map(|root| format!("{root}/sql/clickbench_queries.sql"))
+        })
+        .ok_or("missing ClickBench SQL path: pass arg 2, CLICKBENCH_SQL_PATH, or VORTEX_BENCH_DIR")?;
     let iters: usize = std::env::args()
         .nth(3)
         .and_then(|s| s.parse().ok())

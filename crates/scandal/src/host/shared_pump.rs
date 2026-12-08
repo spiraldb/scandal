@@ -22,9 +22,9 @@ use parking_lot::Mutex;
 use tokio::runtime::{Builder as TokioBuilder, Handle as TokioHandle};
 use tokio::sync::Notify;
 use tokio::task::AbortHandle;
-use vortex_error::{VortexResult, vortex_err};
+use vortex_error::{SharedVortexResult, VortexResult, vortex_err};
 
-use crate::io::{IoScheduler, PhysicalRead};
+use crate::io::{IoScheduler, PhysicalRead, PhysicalReadId, ReadResult};
 use crate::scan::{Progress, Scan, ScanAggState};
 use crate::sync::Waiter;
 
@@ -616,6 +616,42 @@ fn spawn_dedicated_pump_thread(
         .ok()
 }
 
+/// RAII guard ensuring every popped [`PhysicalRead`] is completed back into [`IoScheduler`] even
+/// if the pump loop exits early (`stop` flag) or its Tokio task is aborted (`AbortHandle::abort`).
+struct InFlightReadGuard {
+    sched: Arc<IoScheduler>,
+    id: PhysicalReadId,
+    completed: bool,
+}
+
+impl InFlightReadGuard {
+    fn new(sched: Arc<IoScheduler>, id: PhysicalReadId) -> Self {
+        Self {
+            sched,
+            id,
+            completed: false,
+        }
+    }
+
+    fn complete(mut self, res: SharedVortexResult<ReadResult>) {
+        self.completed = true;
+        self.sched.complete(self.id, res);
+    }
+}
+
+impl Drop for InFlightReadGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.sched.complete(
+                self.id,
+                Err(Arc::new(vortex_err!(
+                    "I/O pump stopped while read was in flight"
+                ))),
+            );
+        }
+    }
+}
+
 async fn run_pump_loop(
     sched: Arc<IoScheduler>,
     driver: Arc<dyn HostIoDriver>,
@@ -656,9 +692,10 @@ async fn run_pump_loop(
                     sched.complete(id, res);
                 } else {
                     let drv = Arc::clone(&driver);
+                    let guard = InFlightReadGuard::new(Arc::clone(&sched), id);
                     in_flight.push(async move {
                         let res = drv.execute_read(pr).await;
-                        (id, res)
+                        (guard, res)
                     });
                 }
             }
@@ -678,11 +715,11 @@ async fn run_pump_loop(
             }
             let mut drained_any = false;
             while !in_flight.is_empty()
-                && let Poll::Ready(Some((id, res))) = Pin::new(&mut in_flight).poll_next(cx)
+                && let Poll::Ready(Some((guard, res))) = Pin::new(&mut in_flight).poll_next(cx)
             {
                 let nbytes = res.as_ref().map_or(0, |r| r.bytes.len());
                 telem.on_complete_one(nbytes);
-                sched.complete(id, res);
+                guard.complete(res);
                 drained_any = true;
             }
             if drained_any {

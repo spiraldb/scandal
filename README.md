@@ -153,6 +153,7 @@ Everything in [`crates/scandal`](crates/scandal) compiles into a single concrete
 | **Formats** | [`crates/scandal-duckdb-format`](crates/scandal-duckdb-format) | Pure-Rust `.duckdb` storage reader (`Scan`, `Probe`, `Merge`, deletes, 1-RTT cloud open) |
 | **Formats** | [`crates/scandal-orc`](crates/scandal-orc) | Experimental ORC stripe & Bloom-filter lowerer |
 | **Hosts** | [`crates/scandal-datafusion`](crates/scandal-datafusion) | DataFusion 56 `TableProvider`, `ScandalExec`, `ScanRuntime`, and physical optimizer rules (`NestedFieldProjection`, `TopKZoneOrder`, `AggregatePushdown`, `SortedProbeJoin`, `Unnest`) |
+| **Hosts** | [`crates/vortex-datafusion`](crates/vortex-datafusion) | Vendored DataFusion expression/statistics/pruning bridge for Vortex |
 | **Hosts** | [`crates/scandal-duckdb`](crates/scandal-duckdb) | Multi-format DuckDB v2.0 extension (`scandal_vortex`, `scandal_parquet`, `scandal_duckdb`) via native C++ `ArrayExporter` *(standalone crate)* |
 | **Hosts** | [`crates/vortex-duckdb`](crates/vortex-duckdb) | Vendored DuckDB C++ bridge (`ArrayExporter`, `DuckDbAllocator`, `DuckDbVfs`, aggregate & unnest pushdowns) *(standalone crate)* |
 | **Benchmarks** | [`crates/scandal-bench`](crates/scandal-bench) | Full TPC-H, ClickBench, Cloud S3, multi-query runtime, `Probe`, `Merge`, and memory-budget benchmark suite |
