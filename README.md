@@ -2,6 +2,9 @@
 
 **Scanning Data Access Layer** — an experimental, sans-IO columnar scan engine for every query engine and every storage format.
 
+> [!TIP]
+> **New here? Start with [The ScanDAL Explainer](docs/explainer/index.html)**, a visual walkthrough of how ScanDAL plans and runs a scan, following one TPC-H query from the engine's request to the batches it returns. Clone the repo and open `docs/explainer/index.html` in a browser; once the repository is public it is served by GitHub Pages at `https://spiraldb.github.io/scandal/`.
+
 > [!NOTE]
 > **Experimental Status & Upstream Goal:** ScanDAL is an **experimental scan engine** incubated by [Spiral](https://spiraldb.com) in a standalone workspace so we can iterate rapidly across multiple query engines and storage formats without churning upstream APIs. Our explicit goal is to **fold this scan engine upstream into [`vortex-data/vortex`](https://github.com/vortex-data/vortex)** once the core `Plan` IR, scheduling runtime, and host/format trait boundaries stabilize. APIs and crate boundaries will evolve along the way.
 
