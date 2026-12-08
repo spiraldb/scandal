@@ -75,8 +75,9 @@ pub use io::{
 };
 pub use kernel::{
     CoalesceCandidate, CoalesceConfig, CoalescedRead, Coalescer, CompressedProbe, ConjunctEvidence,
-    Cursor, DynamicFilter, Evidence, FilterSnapshot, KeyEncode, KeyRun, KeyRunEncoder, LoserTree,
-    MergeOutput, MergePolicy, NullsOrder, ProbeKey, RowSet, SortDirection, SortOrder, ZoneGallop,
+    Cursor, DynamicFilter, Evidence, FilterSnapshot, KeyEncode, KeyRun, KeyRunEncoder,
+    LateMatCostGate, LateMatDecision, LateMaterializationMode, LoserTree, MergeOutput, MergePolicy,
+    NullsOrder, ObjectLatencyProfile, ProbeKey, RowSet, SortDirection, SortOrder, ZoneGallop,
     ZoneKeySpan,
 };
 #[cfg(feature = "merge")]
@@ -114,7 +115,8 @@ pub use probe::{
 pub use runtime::{RuntimeIoGuard, RuntimeIoRouter, ScanRuntime, ScanRuntimeBuilder};
 pub use scan::{
     ComputeResult, ComputeWork, DriveStep, Frontier, FrontierWork, InlineExecutor, Lease,
-    OrderMode, PriorityOrder, Progress, Scan, Scout, Step, Worker, WorkerExecutor, WorkerStats,
+    OrderMode, PriorityOrder, Progress, Scan, ScanOptions, Scout, Step, Worker, WorkerExecutor,
+    WorkerStats,
 };
 pub use session::{ScanV3Session, ScanV3SessionExt, SegmentPageCache};
 pub use split::{Split, SplitProgress, SplitState, Splitter};

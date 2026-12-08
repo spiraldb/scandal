@@ -538,11 +538,23 @@ impl Worker {
                             &val_rows,
                             &mut val_reqs,
                         )?;
-                        let missing_vals: Vec<_> = val_reqs
+                        let mut missing_vals: Vec<_> = val_reqs
                             .into_iter()
                             .filter(|r| bufs.get_request(r).is_none())
                             .collect();
                         if !missing_vals.is_empty() {
+                            let fused = self.maybe_fuse_late_mat_reads(
+                                &mut state,
+                                &order,
+                                step,
+                                &active_rows,
+                                bufs,
+                                Some((&codes_plan, &ancestor_validities)),
+                                &mut missing_vals,
+                            )?;
+                            if fused {
+                                self.flush_telemetry();
+                            }
                             return self.submit_io(
                                 state,
                                 LeasePhase::DictValues {
@@ -634,11 +646,23 @@ impl Worker {
                     )?;
                 }
 
-                let missing: Vec<_> = reqs
+                let mut missing: Vec<_> = reqs
                     .into_iter()
                     .filter(|r| bufs.get_request(r).is_none())
                     .collect();
                 if !missing.is_empty() {
+                    let fused = self.maybe_fuse_late_mat_reads(
+                        &mut state,
+                        &order,
+                        step,
+                        &active_rows,
+                        bufs,
+                        None,
+                        &mut missing,
+                    )?;
+                    if fused {
+                        self.flush_telemetry();
+                    }
                     return self.submit_io(
                         state,
                         LeasePhase::Filter {
@@ -868,11 +892,23 @@ impl Worker {
         for val_plan in &ancestor_validities {
             state.collect_reads(&self.blueprint, val_plan, &active_rows, &mut codes_reqs)?;
         }
-        let missing_codes: Vec<_> = codes_reqs
+        let mut missing_codes: Vec<_> = codes_reqs
             .into_iter()
             .filter(|r| bufs.get_request(r).is_none())
             .collect();
         if !missing_codes.is_empty() {
+            let fused = self.maybe_fuse_late_mat_reads(
+                &mut state,
+                &order,
+                step,
+                &active_rows,
+                bufs,
+                None,
+                &mut missing_codes,
+            )?;
+            if fused {
+                self.flush_telemetry();
+            }
             return self.submit_io(
                 state,
                 LeasePhase::DictCodes {
@@ -963,6 +999,315 @@ impl Worker {
                         .is_some_and(|v| Self::contains_nested_plan_masked(&v, &[FieldMask::All]))
             }
             Plan::Lazy(_) => false,
+        }
+    }
+
+    pub(super) fn contains_nested_or_list_plan_masked(plan: &Plan, masks: &[FieldMask]) -> bool {
+        if masks.is_empty() {
+            return false;
+        }
+        match plan {
+            Plan::Nested(_) | Plan::List { .. } => true,
+            Plan::Leaf(_) | Plan::Sequence(_) | Plan::Lazy(_) => false,
+            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
+                Self::contains_nested_or_list_plan_masked(data, masks)
+            }
+            Plan::Dict { codes, values, .. } => {
+                Self::contains_nested_or_list_plan_masked(codes, &[FieldMask::All])
+                    || Self::contains_nested_or_list_plan_masked(values, masks)
+            }
+            Plan::Concat { children, .. } => children
+                .iter()
+                .any(|c| Self::contains_nested_or_list_plan_masked(c, masks)),
+            Plan::Struct { fields, .. } => {
+                let sf_opt = fields.dtype().as_struct_fields_opt();
+                let child_has = fields.fields(masks).is_ok_and(|cols| {
+                    cols.into_iter().any(|(idx, p)| {
+                        let sub = match sf_opt.and_then(|sf| sf.field_name(idx)) {
+                            Some(name) => FieldMaskOps::step(masks, &Field::Name(name.clone())),
+                            None => vec![FieldMask::All],
+                        };
+                        Self::contains_nested_or_list_plan_masked(&p, &sub)
+                    })
+                });
+                child_has
+                    || fields.validity().ok().flatten().is_some_and(|v| {
+                        Self::contains_nested_or_list_plan_masked(&v, &[FieldMask::All])
+                    })
+            }
+        }
+    }
+
+    /// Estimates the live pipelined morsel concurrency (`>= 1`) sharing the object's transfer
+    /// bandwidth during this scan (`active_slots + deque_slots + local_run_remaining + frontier_unclaimed`),
+    /// capped at `late_mat_gate.max_wave_amortization_ways`.
+    fn estimate_pipelined_wave_morsels(&self) -> u64 {
+        let cap = self.late_mat_gate.max_wave_amortization_ways.max(1);
+        if cap <= 1 {
+            return 1;
+        }
+        let dq = self.deque.summary();
+        let in_flight_slots = self
+            .slots
+            .len()
+            .saturating_add(dq.pending_count)
+            .saturating_add(dq.ready_count);
+        let mut total = (in_flight_slots as u64).saturating_add(1);
+        if total >= cap {
+            return cap;
+        }
+        for run in &self.local_runs {
+            total = total.saturating_add(u64::from(run.cursor.remaining()));
+            if total >= cap {
+                return cap;
+            }
+        }
+        let unclaimed = u64::try_from(self.frontier.unclaimed_work()).unwrap_or(u64::MAX);
+        total.saturating_add(unclaimed).min(cap)
+    }
+
+    /// Evaluates [`LateMatCostGate`] when entering a filter I/O step on `state`, fusing remaining
+    /// filter conjuncts and projected payload column reads into `filter_reqs` (`1-RTT` single
+    /// `IoIntent::Fetch` wave) when `expected_saved_bytes / bandwidth < rtt_penalty`, or keeping
+    /// `2-RTT` late materialization otherwise.
+    #[expect(clippy::too_many_arguments)]
+    fn maybe_fuse_late_mat_reads(
+        &mut self,
+        state: &mut LeaseState,
+        order: &[usize],
+        step: usize,
+        active_rows: &RowSet,
+        bufs: &ReadBuffers,
+        dict_codes: Option<(&Arc<Plan>, &[Arc<Plan>])>,
+        filter_reqs: &mut Vec<IoRequest>,
+    ) -> VortexResult<bool> {
+        if self.blueprint.is_unnest() || filter_reqs.is_empty() || state.late_mat_recorded {
+            return Ok(false);
+        }
+        let first_obj_id = filter_reqs[0].target.object;
+        let profile = self
+            .scheduler
+            .latency_profile(first_obj_id)
+            .unwrap_or_else(ObjectLatencyProfile::in_memory);
+        match self.late_mat_gate.mode {
+            crate::kernel::LateMaterializationMode::AlwaysLate => {
+                state.late_mat_recorded = true;
+                self.stats.late_mat_morsels += 1;
+                return Ok(false);
+            }
+            crate::kernel::LateMaterializationMode::Adaptive
+                if profile.rtt_ns < self.late_mat_gate.min_rtt_ns_for_fusion =>
+            {
+                state.late_mat_recorded = true;
+                self.stats.late_mat_morsels += 1;
+                return Ok(false);
+            }
+            _ => {}
+        }
+        let decode_cols = self
+            .blueprint
+            .masks
+            .decode_cols(self.blueprint.is_aggregate());
+
+        // Skip fusion when all projected/aggregated outputs can fold without payload leaf reads
+        // (e.g. `COUNT(*)` with empty `decode_cols`).
+        if decode_cols.is_empty() && dict_codes.is_none() && step + 1 >= order.len() {
+            return Ok(false);
+        }
+
+        // Guard against 2-phase `Plan::List` offset->element dependency or `Plan::Nested` tasks on
+        // the projected/remaining-filter columns.
+        let decode_masks = masks_for_plan(&state.lease.plan, decode_cols);
+        if Self::contains_nested_or_list_plan_masked(&state.lease.plan, &decode_masks) {
+            if !state.late_mat_recorded {
+                state.late_mat_recorded = true;
+                self.stats.late_mat_morsels += 1;
+            }
+            return Ok(false);
+        }
+        for &next_c in order.get((step + 1)..).unwrap_or(&[]) {
+            if state
+                .satisfaction
+                .get(next_c)
+                .is_some_and(ConjunctSatisfaction::is_all)
+            {
+                continue;
+            }
+            let next_masks =
+                masks_for_plan(&state.lease.plan, &self.blueprint.conjuncts[next_c].filter_cols);
+            if Self::contains_nested_or_list_plan_masked(&state.lease.plan, &next_masks) {
+                if !state.late_mat_recorded {
+                    state.late_mat_recorded = true;
+                    self.stats.late_mat_morsels += 1;
+                }
+                return Ok(false);
+            }
+        }
+
+        // On high-RTT storage (`profile.rtt_ns >= min_rtt_ns_for_fusion`), even when the cost gate
+        // defers the large payload column to Wave 2 (`DeferTwoRtt`), fusing the remaining small
+        // filter conjunct columns (`extra_filter_dedup`) into Wave 1 avoids sequential 50 ms RTT
+        // hops across multi-conjunct filters (`f0 -> f1 -> f2`) at negligible byte cost!
+        let mut extra_filter_raw = Vec::new();
+        let mut extra_payload_raw = Vec::new();
+        if let Some((codes_plan, ancestor_validities)) = dict_codes {
+            state.collect_reads(&self.blueprint, codes_plan, active_rows, &mut extra_payload_raw)?;
+            for val_plan in ancestor_validities {
+                state.collect_reads(&self.blueprint, val_plan, active_rows, &mut extra_payload_raw)?;
+            }
+        }
+        for &next_c in order.get((step + 1)..).unwrap_or(&[]) {
+            if state
+                .satisfaction
+                .get(next_c)
+                .is_some_and(ConjunctSatisfaction::is_all)
+            {
+                continue;
+            }
+            state.collect_reads_masked(
+                &self.blueprint,
+                &state.lease.plan,
+                active_rows,
+                &self.blueprint.conjuncts[next_c].filter_cols,
+                &mut extra_filter_raw,
+            )?;
+        }
+        if !decode_cols.is_empty() {
+            state.collect_reads_masked(
+                &self.blueprint,
+                &state.lease.plan,
+                active_rows,
+                decode_cols,
+                &mut extra_payload_raw,
+            )?;
+        }
+
+        let dedup_into = |cands: Vec<IoRequest>,
+                          base: &mut Vec<IoRequest>,
+                          other: &mut Vec<IoRequest>,
+                          dest: &mut Vec<IoRequest>| {
+            for cand in cands {
+                if bufs.get_request(&cand).is_some() {
+                    continue;
+                }
+                let cand_placement = cand.placement();
+                if let Some(existing) = base
+                    .iter_mut()
+                    .chain(other.iter_mut())
+                    .chain(dest.iter_mut())
+                    .find(|r| r.target == cand.target && r.placement() == cand_placement)
+                {
+                    if cand.alignment() > existing.alignment() {
+                        *existing = existing.with_alignment(cand.alignment());
+                    }
+                    if cand.scope_retain() && !existing.scope_retain() {
+                        *existing = existing.with_scope_retain(true);
+                    }
+                    continue;
+                }
+                dest.push(cand);
+            }
+        };
+
+        let mut extra_filter_dedup: Vec<IoRequest> = Vec::new();
+        let mut empty_other: Vec<IoRequest> = Vec::new();
+        dedup_into(
+            extra_filter_raw,
+            filter_reqs,
+            &mut empty_other,
+            &mut extra_filter_dedup,
+        );
+        let mut extra_payload_dedup: Vec<IoRequest> = Vec::new();
+        dedup_into(
+            extra_payload_raw,
+            filter_reqs,
+            &mut extra_filter_dedup,
+            &mut extra_payload_dedup,
+        );
+
+        if extra_filter_dedup.is_empty() && extra_payload_dedup.is_empty() {
+            return Ok(false);
+        }
+
+        let filter_extra_bytes: u64 = extra_filter_dedup
+            .iter()
+            .map(|r| r.target.read.len() as u64)
+            .fold(0_u64, u64::saturating_add);
+        let payload_only_bytes: u64 = extra_payload_dedup
+            .iter()
+            .map(|r| r.target.read.len() as u64)
+            .fold(0_u64, u64::saturating_add);
+        let total_extra_bytes = filter_extra_bytes.saturating_add(payload_only_bytes);
+        let obj_id = extra_payload_dedup
+            .first()
+            .or_else(|| extra_filter_dedup.first())
+            .map_or(filter_reqs[0].target.object, |r| r.target.object);
+        let profile = self
+            .scheduler
+            .latency_profile(obj_id)
+            .unwrap_or_else(ObjectLatencyProfile::in_memory);
+
+        let mut observed_ppms: SmallVec<[Option<u64>; 8]> = SmallVec::new();
+        for &c_idx in order.get(step..).unwrap_or(&[]) {
+            if state
+                .satisfaction
+                .get(c_idx)
+                .is_some_and(ConjunctSatisfaction::is_all)
+            {
+                continue;
+            }
+            observed_ppms.push(self.ewma.selectivity_ppm(c_idx, 0));
+        }
+        let row_sel_ppm = self.late_mat_gate.combined_selectivity_ppm(&observed_ppms);
+        let headroom_bytes = self.scheduler.prefetch_headroom_bytes() as u64;
+        let pipelined_morsels = self.estimate_pipelined_wave_morsels();
+        let eval_bytes = if payload_only_bytes > 0 {
+            total_extra_bytes
+        } else {
+            filter_extra_bytes
+        };
+        let decision = self.late_mat_gate.evaluate_pipelined(
+            profile,
+            eval_bytes,
+            active_rows.len(),
+            row_sel_ppm,
+            headroom_bytes,
+            pipelined_morsels,
+        );
+
+        if decision.should_fuse() {
+            filter_reqs.extend(extra_filter_dedup);
+            filter_reqs.extend(extra_payload_dedup);
+            state.late_mat_recorded = true;
+            self.stats.fused_single_rtt_morsels += 1;
+            Ok(true)
+        } else {
+            // Payload stays in Wave 2 (`2-RTT` late materialization), but if `extra_filter_dedup`
+            // alone passes the 1-RTT cost gate on high-RTT storage (e.g. `32 KiB` of sibling filter
+            // conjuncts on 50 ms S3), coalesce all filter conjuncts into Wave 1 so multi-conjunct
+            // 2-RTT late materialization takes strictly 2 RTTs (`filter wave` -> `payload wave`)
+            // instead of `K + 1` sequential RTTs!
+            if !extra_filter_dedup.is_empty()
+                && self.late_mat_gate.mode == crate::kernel::LateMaterializationMode::Adaptive
+                && self
+                    .late_mat_gate
+                    .evaluate_pipelined(
+                        profile,
+                        filter_extra_bytes,
+                        active_rows.len(),
+                        row_sel_ppm,
+                        headroom_bytes,
+                        pipelined_morsels,
+                    )
+                    .should_fuse()
+            {
+                filter_reqs.extend(extra_filter_dedup);
+            }
+            if step == 0 {
+                state.late_mat_recorded = true;
+                self.stats.late_mat_morsels += 1;
+            }
+            Ok(false)
         }
     }
 }

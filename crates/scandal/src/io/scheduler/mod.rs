@@ -24,6 +24,7 @@ use crate::io::object::{ObjectId, ObjectIdentity, ObjectSpec};
 use crate::io::scope::{IoScope, ScopeId};
 use crate::io::session::{IoSession, SessionId};
 use crate::io::types::{IoLimits, MemoryPlacement};
+use crate::kernel::ObjectLatencyProfile;
 use crate::sync::{WaitQueue, Waiter};
 
 use self::demand::{BatchDeliveries, Demand, EntryState, SessionDeliveries};
@@ -31,6 +32,8 @@ use self::demand::{BatchDeliveries, Demand, EntryState, SessionDeliveries};
 struct ObjectShard {
     id: ObjectId,
     spec: ObjectSpec,
+    latency_rtt_ns: AtomicU64,
+    latency_bw_bps: AtomicU64,
     queued_in_formable: AtomicBool,
     demand: Mutex<Demand>,
 }
@@ -136,12 +139,31 @@ impl IoScheduler {
     }
 
     /// Registers an [`ObjectSpec`] (deduplicating by `ObjectIdentity`) and returns its [`ObjectId`].
-    pub fn register(&self, spec: ObjectSpec) -> ObjectId {
+    pub fn register(&self, mut spec: ObjectSpec) -> ObjectId {
+        let explicit_profile = spec.identity.decode_latency_hint();
+        let profile = spec.latency_profile();
+        spec.identity = spec.identity.without_latency_hint();
         if let Some(&existing) = self.registry.read().by_identity.get(&spec.identity) {
+            if let Some(p) = explicit_profile
+                && let Some(shard) = self.registry.read().by_id.get(&existing)
+            {
+                shard.latency_rtt_ns.store(p.rtt_ns, Ordering::Relaxed);
+                shard
+                    .latency_bw_bps
+                    .store(p.bandwidth_bytes_per_sec, Ordering::Relaxed);
+            }
             return existing;
         }
         let mut reg = self.registry.write();
         if let Some(&existing) = reg.by_identity.get(&spec.identity) {
+            if let Some(p) = explicit_profile
+                && let Some(shard) = reg.by_id.get(&existing)
+            {
+                shard.latency_rtt_ns.store(p.rtt_ns, Ordering::Relaxed);
+                shard
+                    .latency_bw_bps
+                    .store(p.bandwidth_bytes_per_sec, Ordering::Relaxed);
+            }
             return existing;
         }
         let id = ObjectId(reg.next_id);
@@ -150,6 +172,8 @@ impl IoScheduler {
             id,
             demand: Mutex::new(Demand::new(spec.len)),
             spec: spec.clone(),
+            latency_rtt_ns: AtomicU64::new(profile.rtt_ns),
+            latency_bw_bps: AtomicU64::new(profile.bandwidth_bytes_per_sec),
             queued_in_formable: AtomicBool::new(false),
         });
         reg.by_identity.insert(spec.identity, id);
@@ -160,7 +184,76 @@ impl IoScheduler {
     /// Looks up the `ObjectSpec` for a registered `ObjectId`.
     #[must_use]
     pub fn registration(&self, id: ObjectId) -> Option<ObjectSpec> {
-        self.registry.read().by_id.get(&id).map(|s| s.spec.clone())
+        let reg = self.registry.read();
+        let shard = reg.by_id.get(&id)?;
+        let mut spec = shard.spec.clone();
+        let rtt = shard.latency_rtt_ns.load(Ordering::Relaxed);
+        let bw = shard.latency_bw_bps.load(Ordering::Relaxed);
+        let current = ObjectLatencyProfile::new(rtt, bw);
+        if current != ObjectLatencyProfile::infer_from_coalesce(spec.coalesce) {
+            spec = spec.with_latency_profile(current);
+        }
+        Some(spec)
+    }
+
+    /// Looks up the live sans-IO [`ObjectLatencyProfile`] (`rtt_ns`, `bandwidth_bytes_per_sec`)
+    /// for `id` in $O(1)$ without cloning `ObjectSpec`.
+    #[must_use]
+    pub fn latency_profile(&self, id: ObjectId) -> Option<ObjectLatencyProfile> {
+        let reg = self.registry.read();
+        let shard = reg.by_id.get(&id)?;
+        Some(ObjectLatencyProfile::new(
+            shard.latency_rtt_ns.load(Ordering::Relaxed),
+            shard.latency_bw_bps.load(Ordering::Relaxed),
+        ))
+    }
+
+    /// Updates the sans-IO [`ObjectLatencyProfile`] for `id` using explicit `now_ns: u64`
+    /// host timestamps (`dispatch_ns` -> `first_byte_ns` -> `complete_ns` over `bytes_transferred`),
+    /// smoothing into the shard's EWMA `(3/4 prev + 1/4 sample)` with zero syscalls inside core.
+    pub fn observe_transfer_sample_ns(
+        &self,
+        id: ObjectId,
+        dispatch_ns: u64,
+        first_byte_ns: u64,
+        complete_ns: u64,
+        bytes_transferred: u64,
+    ) {
+        let reg = self.registry.read();
+        let Some(shard) = reg.by_id.get(&id) else {
+            return;
+        };
+        let prev = ObjectLatencyProfile::new(
+            shard.latency_rtt_ns.load(Ordering::Relaxed),
+            shard.latency_bw_bps.load(Ordering::Relaxed),
+        );
+        let sample = ObjectLatencyProfile::from_timestamps_ns(
+            dispatch_ns,
+            first_byte_ns,
+            complete_ns,
+            bytes_transferred,
+            prev,
+        );
+        let next_rtt = if prev.rtt_ns == 0 {
+            sample.rtt_ns
+        } else {
+            (prev.rtt_ns.saturating_mul(3).saturating_add(sample.rtt_ns)) / 4
+        };
+        shard.latency_rtt_ns.store(next_rtt, Ordering::Relaxed);
+        if complete_ns > first_byte_ns && bytes_transferred > 0 {
+            let next_bw = if prev.bandwidth_bytes_per_sec == 0
+                || prev.bandwidth_bytes_per_sec == u64::MAX
+            {
+                sample.bandwidth_bytes_per_sec
+            } else {
+                (prev
+                    .bandwidth_bytes_per_sec
+                    .saturating_mul(3)
+                    .saturating_add(sample.bandwidth_bytes_per_sec))
+                    / 4
+            };
+            shard.latency_bw_bps.store(next_bw, Ordering::Relaxed);
+        }
     }
 
     /// Unregisters an `ObjectId` from the scheduler, releasing any retained `Held` buffers,

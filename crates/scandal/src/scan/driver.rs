@@ -18,7 +18,7 @@ use crate::compile::Blueprint;
 use crate::host::HostScanTelemetry;
 use crate::host::telemetry::SharedScanTelemetry;
 use crate::io::{IoIntent, IoLimits, IoRequest, IoScheduler, IoScope};
-use crate::kernel::DynamicFilter;
+use crate::kernel::{DynamicFilter, LateMatCostGate, LateMaterializationMode};
 use crate::morsel::{CanonicalSlots, ConjunctEwmaTable};
 use crate::plan::{
     AggRequest, BoundExpression, Chunking, Emit, NumericalAggregateOpts, Plan, SeekGranularity,
@@ -142,6 +142,80 @@ impl PriorityOrder {
     }
 }
 
+/// Declarative sans-IO execution options for [`Scan`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ScanOptions {
+    /// Emitted batch chunking contract (`Aligned { max_rows: 65_536 }` default).
+    pub chunking: Chunking,
+    /// Expected number of concurrent [`Worker`]s joining this scan (`1` default).
+    pub expected_workers: usize,
+    /// Global row-index base offset added to `vortex.row_idx` projections (`0` default).
+    pub row_idx_offset: u64,
+    /// Sans-IO adaptive 1-RTT vs. 2-RTT late-materialization cost gate.
+    pub late_mat_gate: LateMatCostGate,
+}
+
+impl Default for ScanOptions {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ScanOptions {
+    /// Constructs default [`ScanOptions`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            chunking: Scan::DEFAULT_CHUNKING,
+            expected_workers: 1,
+            row_idx_offset: 0,
+            late_mat_gate: LateMatCostGate::new(),
+        }
+    }
+
+    /// Overrides the emitted batch [`Chunking`] contract.
+    #[must_use]
+    pub const fn with_chunking(mut self, chunking: Chunking) -> Self {
+        self.chunking = chunking;
+        self
+    }
+
+    /// Hints the expected number of concurrent workers joining the scan.
+    #[must_use]
+    pub const fn with_expected_workers(mut self, expected_workers: usize) -> Self {
+        self.expected_workers = if expected_workers == 0 {
+            1
+        } else {
+            expected_workers
+        };
+        self
+    }
+
+    /// Sets the global row-index base offset added to `vortex.row_idx` projections.
+    #[must_use]
+    pub const fn with_row_idx_offset(mut self, offset: u64) -> Self {
+        self.row_idx_offset = offset;
+        self
+    }
+
+    /// Configures the [`LateMatCostGate`] governing 1-RTT fusion vs. 2-RTT late materialization.
+    #[must_use]
+    pub const fn with_late_mat_gate(mut self, gate: LateMatCostGate) -> Self {
+        self.late_mat_gate = gate;
+        self
+    }
+
+    /// Sets the [`LateMaterializationMode`] (`Adaptive`, `AlwaysLate`, or `AlwaysFuseSingleRtt`).
+    #[must_use]
+    pub const fn with_late_materialization_mode(
+        mut self,
+        mode: LateMaterializationMode,
+    ) -> Self {
+        self.late_mat_gate = self.late_mat_gate.with_mode(mode);
+        self
+    }
+}
+
 /// Output ordering contract for `Scan`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum OrderMode {
@@ -247,6 +321,7 @@ pub struct Scan {
     priority_order: Option<PriorityOrder>,
     row_idx_offset: u64,
     chunking: Chunking,
+    late_mat_gate: LateMatCostGate,
 }
 
 impl Scan {
@@ -328,6 +403,7 @@ impl Scan {
             priority_order: None,
             row_idx_offset: 0,
             chunking: Self::DEFAULT_CHUNKING,
+            late_mat_gate: LateMatCostGate::new(),
         }
     }
 
@@ -450,6 +526,50 @@ impl Scan {
         self
     }
 
+    /// Applies a declarative [`ScanOptions`] bundle to this [`Scan`].
+    #[must_use]
+    pub fn with_options(mut self, options: ScanOptions) -> Self {
+        self.chunking = options.chunking;
+        self.expected_workers = options.expected_workers.max(1);
+        self.row_idx_offset = options.row_idx_offset;
+        self.late_mat_gate = options.late_mat_gate;
+        self
+    }
+
+    /// Returns the active [`ScanOptions`] configured on this [`Scan`].
+    #[must_use]
+    pub const fn options(&self) -> ScanOptions {
+        ScanOptions {
+            chunking: self.chunking,
+            expected_workers: self.expected_workers,
+            row_idx_offset: self.row_idx_offset,
+            late_mat_gate: self.late_mat_gate,
+        }
+    }
+
+    /// Configures the sans-IO [`LateMatCostGate`] governing 1-RTT fusion vs. 2-RTT late materialization.
+    #[must_use]
+    pub const fn with_late_mat_gate(mut self, gate: LateMatCostGate) -> Self {
+        self.late_mat_gate = gate;
+        self
+    }
+
+    /// Configures the [`LateMaterializationMode`] (`Adaptive`, `AlwaysLate`, or `AlwaysFuseSingleRtt`).
+    #[must_use]
+    pub const fn with_late_materialization_mode(
+        mut self,
+        mode: LateMaterializationMode,
+    ) -> Self {
+        self.late_mat_gate = self.late_mat_gate.with_mode(mode);
+        self
+    }
+
+    /// Returns the configured [`LateMatCostGate`].
+    #[must_use]
+    pub const fn late_mat_gate(&self) -> LateMatCostGate {
+        self.late_mat_gate
+    }
+
     /// Configures output batch [`Chunking`] (used to bound fan-out batch sizes under [`Emit::Unnest`]).
     #[must_use]
     pub const fn with_chunking(mut self, chunking: Chunking) -> Self {
@@ -469,6 +589,20 @@ impl Scan {
     pub fn with_expected_workers(mut self, expected_workers: usize) -> Self {
         self.expected_workers = expected_workers.max(1);
         self
+    }
+
+    /// Shares an existing [`ConjunctEwmaTable`] across scans (e.g. across partitioned file scans
+    /// or repeated query executions).
+    #[must_use]
+    pub fn with_ewma(mut self, ewma: Arc<ConjunctEwmaTable>) -> Self {
+        self.ewma = ewma;
+        self
+    }
+
+    /// Returns the scan's shared [`ConjunctEwmaTable`].
+    #[must_use]
+    pub fn ewma(&self) -> &Arc<ConjunctEwmaTable> {
+        &self.ewma
     }
 
     /// Returns the [`VortexSession`] configured on this `Scan`.
@@ -504,6 +638,7 @@ impl Scan {
             self.priority_order.clone(),
             self.row_idx_offset,
             self.chunking,
+            self.late_mat_gate,
         )
     }
 

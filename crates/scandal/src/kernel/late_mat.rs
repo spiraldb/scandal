@@ -1,0 +1,636 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+//! Pure sans-IO adaptive 1-RTT vs. 2-RTT late-materialization cost-model gate.
+//!
+//! Compares the expected bandwidth time saved by waiting for filter evaluation before reading
+//! payload columns (`expected_saved_bytes / bandwidth`) against the round-trip latency penalty of
+//! issuing a second dependent I/O wave (`rtt_ns`).
+//!
+//! Zero syscalls, zero `Instant::now()`: operates purely on explicit [`ObjectLatencyProfile`]
+//! hints (or explicit `now_ns: u64` completion samples), payload byte sizes, and per-scan
+//! [`crate::morsel::ConjunctEwmaTable`] selectivity observations.
+
+use crate::kernel::CoalesceConfig;
+
+/// Storage latency & per-stream throughput profile for sans-IO cost modeling (`ObjectSpec`).
+///
+/// Purely declarative (`0` syscalls, `0` wall-clock queries): callers either select a hardware
+/// preset ([`Self::in_memory`], [`Self::nvme`], [`Self::object_store`]) or attach custom
+/// `(rtt_ns, bandwidth_bytes_per_sec)` hints.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ObjectLatencyProfile {
+    /// Expected first-byte round-trip latency (`TTFB`) of a dependent I/O wave in nanoseconds.
+    pub rtt_ns: u64,
+    /// Expected per-stream transfer bandwidth in bytes per second.
+    pub bandwidth_bytes_per_sec: u64,
+}
+
+impl ObjectLatencyProfile {
+    /// Default cloud object-store (`S3` / `GCS` / `ADLS`) TTFB (`50 ms`).
+    pub const DEFAULT_OBJECT_STORE_RTT_NS: u64 = 50_000_000;
+    /// Default cloud object-store per-stream bandwidth (`100 MiB/s`).
+    pub const DEFAULT_OBJECT_STORE_BW_BPS: u64 = 100 * 1024 * 1024;
+
+    /// Default local NVMe SSD `pread` latency (`50 µs`).
+    pub const DEFAULT_NVME_RTT_NS: u64 = 50_000;
+    /// Default local NVMe SSD per-stream bandwidth (`3 GiB/s`).
+    pub const DEFAULT_NVME_BW_BPS: u64 = 3 * 1024 * 1024 * 1024;
+
+    /// Constructs an explicit `(rtt_ns, bandwidth_bytes_per_sec)` profile.
+    #[must_use]
+    pub const fn new(rtt_ns: u64, bandwidth_bytes_per_sec: u64) -> Self {
+        Self {
+            rtt_ns,
+            bandwidth_bytes_per_sec,
+        }
+    }
+
+    /// Zero-latency in-memory / `mmap` profile (`rtt_ns = 0`, always favors 2-phase late materialization).
+    #[must_use]
+    pub const fn in_memory() -> Self {
+        Self::new(0, u64::MAX)
+    }
+
+    /// Preset for local NVMe SSD (`50 µs` RTT, `3 GiB/s` bandwidth).
+    #[must_use]
+    pub const fn nvme() -> Self {
+        Self::new(Self::DEFAULT_NVME_RTT_NS, Self::DEFAULT_NVME_BW_BPS)
+    }
+
+    /// Preset for high-TTFB cloud object storage (`50 ms` RTT, `100 MiB/s` bandwidth).
+    #[must_use]
+    pub const fn object_store() -> Self {
+        Self::new(
+            Self::DEFAULT_OBJECT_STORE_RTT_NS,
+            Self::DEFAULT_OBJECT_STORE_BW_BPS,
+        )
+    }
+
+    /// Infers a conservative [`ObjectLatencyProfile`] from an optional [`CoalesceConfig`] when no
+    /// explicit latency profile was attached to an [`crate::io::ObjectSpec`]:
+    /// - `distance >= 256 KiB` (cloud object store presets) -> [`Self::object_store()`] (`50 ms`, `100 MiB/s`)
+    /// - `0 < distance < 256 KiB` (NVMe / point-probe presets) -> [`Self::nvme()`] (`50 µs`, `3 GiB/s`)
+    /// - `None` or `distance == 0` (in-memory / custom test mocks) -> [`Self::in_memory()`] (`0 ns`)
+    #[must_use]
+    pub const fn infer_from_coalesce(coalesce: Option<CoalesceConfig>) -> Self {
+        match coalesce {
+            Some(cfg) if cfg.distance >= 256 * 1024 => Self::object_store(),
+            Some(cfg) if cfg.distance > 0 => Self::nvme(),
+            _ => Self::in_memory(),
+        }
+    }
+
+    /// Derives an observed [`ObjectLatencyProfile`] from explicit sans-IO `now_ns: u64` timestamps
+    /// (`dispatch_ns` -> `first_byte_ns` -> `complete_ns` over `bytes_transferred`), falling back
+    /// to `fallback` when timestamps are degenerate.
+    #[must_use]
+    pub const fn from_timestamps_ns(
+        dispatch_ns: u64,
+        first_byte_ns: u64,
+        complete_ns: u64,
+        bytes_transferred: u64,
+        fallback: Self,
+    ) -> Self {
+        let rtt_ns = first_byte_ns.saturating_sub(dispatch_ns);
+        let xfer_ns = complete_ns.saturating_sub(first_byte_ns);
+        let bw = if xfer_ns > 0 && bytes_transferred > 0 {
+            let scaled = (bytes_transferred as u128).saturating_mul(1_000_000_000);
+            let bps = scaled / (xfer_ns as u128);
+            if bps > (u64::MAX as u128) {
+                u64::MAX
+            } else {
+                bps as u64
+            }
+        } else {
+            fallback.bandwidth_bytes_per_sec
+        };
+        Self {
+            rtt_ns,
+            bandwidth_bytes_per_sec: bw,
+        }
+    }
+
+    /// Break-even byte threshold (`rtt_ns * bandwidth_bytes_per_sec / 1e9`): reading fewer extra
+    /// bytes than this in Wave 1 is strictly faster than waiting a second round-trip!
+    #[inline]
+    #[must_use]
+    pub const fn breakeven_bytes(self) -> u64 {
+        if self.rtt_ns == 0 || self.bandwidth_bytes_per_sec == 0 {
+            return 0;
+        }
+        let prod = (self.rtt_ns as u128).saturating_mul(self.bandwidth_bytes_per_sec as u128);
+        let bytes = prod / 1_000_000_000;
+        if bytes > (u64::MAX as u128) {
+            u64::MAX
+        } else {
+            bytes as u64
+        }
+    }
+}
+
+/// Policy mode for scheduling filter vs. projected payload reads across morsels.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LateMaterializationMode {
+    /// Sans-IO cost-model gate: fuses filter + payload reads into a single 1-RTT `IoIntent::Fetch`
+    /// wave when `expected_saved_bytes / bandwidth < rtt_penalty`, and stays in 2-RTT late
+    /// materialization when selective filters + large payloads (or low-RTT NVMe) make 2-RTT win.
+    #[default]
+    Adaptive,
+    /// Always use 2-phase late materialization (wait for filter evaluation before fetching payload
+    /// columns, guaranteeing zero payload I/O on filtered-out morsels).
+    AlwaysLate,
+    /// Always fuse filter and payload column reads into a single 1-RTT wave when supported.
+    AlwaysFuseSingleRtt,
+}
+
+/// Decision emitted by [`LateMatCostGate::evaluate`] for a single morsel.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum LateMatDecision {
+    /// Fuse filter + payload reads into a single 1-RTT `IoIntent::Fetch` wave, then evaluate
+    /// filters before decoding payload columns.
+    FuseSingleRtt {
+        expected_saved_bytes: u64,
+        expected_saved_ns: u64,
+        rtt_penalty_ns: u64,
+    },
+    /// Stay in 2-phase late materialization (fetch & evaluate filter columns first; skip payload
+    /// I/O entirely on 0-match morsels and narrow row ranges on selective matches).
+    DeferTwoRtt {
+        expected_saved_bytes: u64,
+        expected_saved_ns: u64,
+        rtt_penalty_ns: u64,
+    },
+}
+
+impl LateMatDecision {
+    /// Returns `true` iff this decision fuses filter + payload reads into 1 RTT.
+    #[inline]
+    #[must_use]
+    pub const fn should_fuse(self) -> bool {
+        matches!(self, Self::FuseSingleRtt { .. })
+    }
+}
+
+/// Configurable sans-IO cost-model gate governing 1-RTT fusion vs. 2-RTT late materialization.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct LateMatCostGate {
+    /// Scheduling policy (`Adaptive` by default).
+    pub mode: LateMaterializationMode,
+    /// Minimum object `rtt_ns` required before `Adaptive` considers 1-RTT fusion (`1 ms` default,
+    /// ensuring local NVMe `50 µs` and in-memory `0 ns` objects have **zero** behavior change).
+    pub min_rtt_ns_for_fusion: u64,
+    /// Conservative prior row selectivity (`0..=1_000_000` ppm) assumed on cold morsels before
+    /// per-scan EWMA has observed any filter evaluations (`10,000` ppm = `1.0%` selectivity
+    /// default: small payloads fuse immediately from Morsel 0 on high-RTT S3, while multi-MiB
+    /// payloads on selective scans stay 2-RTT from Morsel 0 with zero wasted payload I/O!).
+    pub cold_prior_selectivity_ppm: u64,
+    /// Maximum pipelined morsel degree (`1..=64`) across which a single dependent wave's `rtt_ns`
+    /// is amortized when multiple morsels share link bandwidth (`8` default).
+    pub max_wave_amortization_ways: u64,
+    /// Hard per-morsel payload byte cap above which `Adaptive` will not speculatively fuse into
+    /// Wave 1 (`8 MiB` default, protecting `SegmentBudget` from wide multi-column blowup).
+    pub max_fused_payload_bytes: u64,
+}
+
+impl Default for LateMatCostGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LateMatCostGate {
+    /// Default minimum object RTT (`1 ms` = `1_000_000 ns`) required for adaptive 1-RTT fusion.
+    pub const DEFAULT_MIN_RTT_NS_FOR_FUSION: u64 = 1_000_000;
+    /// Default cold prior selectivity (`1.0%` = `10,000` ppm) before EWMA warms up.
+    pub const DEFAULT_COLD_PRIOR_SELECTIVITY_PPM: u64 = 10_000;
+    /// Default cap (`8` morsels) on pipelined wave RTT amortization.
+    pub const DEFAULT_MAX_WAVE_AMORTIZATION_WAYS: u64 = 8;
+    /// Default per-morsel payload byte cap (`8 MiB`) for adaptive 1-RTT fusion.
+    pub const DEFAULT_MAX_FUSED_PAYLOAD_BYTES: u64 = 8 * 1024 * 1024;
+
+    /// Constructs the default [`LateMatCostGate`] (`Adaptive`, `1 ms` min RTT, `1.0%` cold prior,
+    /// `8`-way max wave amortization, `8 MiB` max fused payload per morsel).
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            mode: LateMaterializationMode::Adaptive,
+            min_rtt_ns_for_fusion: Self::DEFAULT_MIN_RTT_NS_FOR_FUSION,
+            cold_prior_selectivity_ppm: Self::DEFAULT_COLD_PRIOR_SELECTIVITY_PPM,
+            max_wave_amortization_ways: Self::DEFAULT_MAX_WAVE_AMORTIZATION_WAYS,
+            max_fused_payload_bytes: Self::DEFAULT_MAX_FUSED_PAYLOAD_BYTES,
+        }
+    }
+
+    /// Constructs a gate with an explicit [`LateMaterializationMode`].
+    #[must_use]
+    pub const fn with_mode(mut self, mode: LateMaterializationMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// Overrides [`Self::min_rtt_ns_for_fusion`].
+    #[must_use]
+    pub const fn with_min_rtt_ns_for_fusion(mut self, min_rtt_ns: u64) -> Self {
+        self.min_rtt_ns_for_fusion = min_rtt_ns;
+        self
+    }
+
+    /// Overrides [`Self::cold_prior_selectivity_ppm`] (clamped to `0..=1_000_000`).
+    #[must_use]
+    pub const fn with_cold_prior_selectivity_ppm(mut self, ppm: u64) -> Self {
+        self.cold_prior_selectivity_ppm = if ppm > 1_000_000 { 1_000_000 } else { ppm };
+        self
+    }
+
+    /// Overrides [`Self::max_wave_amortization_ways`] (clamped to `>= 1`).
+    #[must_use]
+    pub const fn with_max_wave_amortization_ways(mut self, ways: u64) -> Self {
+        self.max_wave_amortization_ways = if ways == 0 { 1 } else { ways };
+        self
+    }
+
+    /// Overrides [`Self::max_fused_payload_bytes`].
+    #[must_use]
+    pub const fn with_max_fused_payload_bytes(mut self, max_bytes: u64) -> Self {
+        self.max_fused_payload_bytes = max_bytes;
+        self
+    }
+
+    /// Combines independent per-conjunct EWMA pass-rates (`0..=1_000_000` ppm) into a joint
+    /// morsel row-selectivity estimate in parts-per-million (`\prod_i sel_i`):
+    /// - When NO conjunct has been observed yet (`[None, ...]`, cold Morsel 0), returns
+    ///   `cold_prior_selectivity_ppm` directly (e.g. `1.0%` joint selectivity, NOT `0.01^3`!).
+    /// - Once at least one conjunct has been observed, multiplies observed pass-rates together and
+    ///   substitutes a conservative `50.0%` (`500,000` ppm) neutral prior for any not-yet-evaluated
+    ///   conjunct so a single `100%` conjunct doesn't prematurely pretend a 3-conjunct filter is
+    ///   `100%` selective while also avoiding `0.01^k` geometric collapse!
+    #[must_use]
+    pub fn combined_selectivity_ppm(&self, observed_conjunct_ppms: &[Option<u64>]) -> u64 {
+        if observed_conjunct_ppms.is_empty() {
+            return 1_000_000;
+        }
+        let prior = self.cold_prior_selectivity_ppm.min(1_000_000);
+        if observed_conjunct_ppms.iter().all(Option::is_none) {
+            return prior;
+        }
+        let unobserved_conjunct_prior = prior.max(500_000);
+        let mut joint_ppm: u128 = 1_000_000;
+        for &opt in observed_conjunct_ppms {
+            let ppm = opt.unwrap_or(unobserved_conjunct_prior);
+            let clamped = u128::from(ppm.min(1_000_000));
+            // Round up slightly (`+ 999_999`) before dividing so small non-zero selectivities
+            // (e.g. `1 ppm * 500_000 ppm`) don't spuriously underflow to `0` unless a conjunct
+            // actually observed `0` surviving rows!
+            joint_ppm = if clamped == 0 {
+                0
+            } else {
+                joint_ppm
+                    .saturating_mul(clamped)
+                    .saturating_add(999_999)
+                    / 1_000_000
+            };
+        }
+        u64::try_from(joint_ppm.min(1_000_000)).unwrap_or(1_000_000)
+    }
+
+    /// Estimates the morsel-level payload skip probability in `[0..=1_000_000]` ppm from row
+    /// selectivity `row_selectivity_ppm` and `morsel_rows`, accounting for segment/page granularity:
+    ///
+    /// - In columnar formats (Vortex `FlatLayout` segments, Parquet column chunks), if *any* row in
+    ///   a `morsel_rows` block passes the filter, the payload segment for that morsel must still be
+    ///   fetched (`P(0 surviving rows) = (1 - s)^N`).
+    /// - Even with sub-morsel page skipping (e.g. `~512–1024` rows per sub-range / page cluster),
+    ///   once `s * page_rows >= 1`, virtually every page has at least 1 hit and 2-RTT saves ~0 bytes!
+    /// - We model effective skip probability cleanly with integer binomial decay over a
+    ///   conservative effective block of `eff_rows = morsel_rows.clamp(1, 64)`:
+    ///   - At `s = 0%`: `skip = 100%` (`expected_saved_bytes = payload_bytes`).
+    ///   - At `s = 0.5%` (`5,000 ppm`, `eff_rows = 64`): `(0.995)^64 ≈ 72.5%` skip -> large payloads
+    ///     save most of their bytes and stay 2-RTT!
+    ///   - At `s = 1.0%` (`10,000 ppm`, `eff_rows = 64`): `(0.99)^64 ≈ 52.6%` skip -> large payloads
+    ///     stay 2-RTT while tiny payloads (`< breakeven`) fuse into 1-RTT!
+    ///   - At `s = 15%` (`150,000 ppm`, `eff_rows = 64`): `(0.85)^64 ≈ 0.003%` skip -> moderate
+    ///     selectivity knows the morsel payload will almost certainly be read anyway, collapsing
+    ///     to **1-RTT** on high-RTT S3!
+    #[must_use]
+    pub const fn expected_morsel_skip_ppm(row_selectivity_ppm: u64, morsel_rows: u64) -> u64 {
+        let s = if row_selectivity_ppm > 1_000_000 {
+            1_000_000
+        } else {
+            row_selectivity_ppm
+        };
+        if s == 0 {
+            return 1_000_000;
+        }
+        if s >= 1_000_000 {
+            return 0;
+        }
+        let eff_rows = if morsel_rows == 0 {
+            1
+        } else if morsel_rows > 64 {
+            64
+        } else {
+            morsel_rows
+        };
+        // Fast exponentiation by squaring in fixed-point `[0..=1_000_000]` ppm (`base = 1 - s`).
+        let mut base: u128 = 1_000_000 - (s as u128);
+        let mut acc: u128 = 1_000_000;
+        let mut exp = eff_rows;
+        while exp > 0 {
+            if (exp & 1) == 1 {
+                acc = (acc * base) / 1_000_000;
+            }
+            exp >>= 1;
+            if exp > 0 {
+                base = (base * base) / 1_000_000;
+            }
+        }
+        acc as u64
+    }
+
+    /// Evaluates the sans-IO cost gate for a single morsel (`pipelined_morsels = 1`).
+    #[inline]
+    #[must_use]
+    pub const fn evaluate(
+        &self,
+        profile: ObjectLatencyProfile,
+        payload_bytes: u64,
+        morsel_rows: u64,
+        row_selectivity_ppm: u64,
+        available_headroom_bytes: u64,
+    ) -> LateMatDecision {
+        self.evaluate_pipelined(
+            profile,
+            payload_bytes,
+            morsel_rows,
+            row_selectivity_ppm,
+            available_headroom_bytes,
+            1,
+        )
+    }
+
+    /// Evaluates the sans-IO cost gate for a morsel inside a pipelined wave of
+    /// `pipelined_morsels` concurrent morsels sharing the object's transfer bandwidth.
+    ///
+    /// When `W = pipelined_morsels.clamp(1, max_wave_amortization_ways)` morsels pipeline
+    /// together, a dependent Wave-2 round-trip (`profile.rtt_ns`) is amortized across the `W`
+    /// morsels (`effective_rtt_ns = rtt_ns / W`), whereas `expected_saved_bytes` is paid on every
+    /// morsel:
+    /// - Small payloads (`<= ~512 KiB` on `50 ms / 100 MiB/s` S3) fuse into **1-RTT** immediately
+    ///   even on `8`-way multi-morsel waves and cold Morsel 0 (`1.0%` prior)!
+    /// - Moderate selectivity (`>= 15–20%`) collapses `expected_saved_bytes -> ~0`, fusing even
+    ///   multi-MiB payloads into **1-RTT** across multi-morsel waves!
+    /// - Highly selective queries (`<= 1%`) with large payloads (`>= 1.5 MiB` per morsel) keep
+    ///   `expected_saved_ns >= effective_rtt_ns` across multi-morsel waves, staying **2-RTT** with
+    ///   zero wasted payload I/O on filtered-out morsels!
+    #[must_use]
+    pub const fn evaluate_pipelined(
+        &self,
+        profile: ObjectLatencyProfile,
+        payload_bytes: u64,
+        morsel_rows: u64,
+        row_selectivity_ppm: u64,
+        available_headroom_bytes: u64,
+        pipelined_morsels: u64,
+    ) -> LateMatDecision {
+        let skip_ppm = Self::expected_morsel_skip_ppm(row_selectivity_ppm, morsel_rows);
+        let expected_saved_bytes =
+            ((payload_bytes as u128) * (skip_ppm as u128) / 1_000_000) as u64;
+        let expected_saved_ns = if profile.bandwidth_bytes_per_sec == 0 {
+            u64::MAX
+        } else {
+            let ns = (expected_saved_bytes as u128).saturating_mul(1_000_000_000)
+                / (profile.bandwidth_bytes_per_sec as u128);
+            if ns > (u64::MAX as u128) {
+                u64::MAX
+            } else {
+                ns as u64
+            }
+        };
+        let max_ways = if self.max_wave_amortization_ways == 0 {
+            1
+        } else {
+            self.max_wave_amortization_ways
+        };
+        let ways = if pipelined_morsels <= 1 {
+            1
+        } else if pipelined_morsels > max_ways {
+            max_ways
+        } else {
+            pipelined_morsels
+        };
+        let rtt_penalty_ns = profile.rtt_ns / ways;
+
+        match self.mode {
+            LateMaterializationMode::AlwaysLate => LateMatDecision::DeferTwoRtt {
+                expected_saved_bytes,
+                expected_saved_ns,
+                rtt_penalty_ns,
+            },
+            LateMaterializationMode::AlwaysFuseSingleRtt => {
+                if payload_bytes == 0 || payload_bytes > available_headroom_bytes {
+                    LateMatDecision::DeferTwoRtt {
+                        expected_saved_bytes,
+                        expected_saved_ns,
+                        rtt_penalty_ns,
+                    }
+                } else {
+                    LateMatDecision::FuseSingleRtt {
+                        expected_saved_bytes,
+                        expected_saved_ns,
+                        rtt_penalty_ns,
+                    }
+                }
+            }
+            LateMaterializationMode::Adaptive => {
+                if payload_bytes == 0
+                    || profile.rtt_ns < self.min_rtt_ns_for_fusion
+                    || payload_bytes > self.max_fused_payload_bytes
+                    || payload_bytes > available_headroom_bytes
+                {
+                    return LateMatDecision::DeferTwoRtt {
+                        expected_saved_bytes,
+                        expected_saved_ns,
+                        rtt_penalty_ns,
+                    };
+                }
+
+                // Core sans-IO cost comparison:
+                // Fuse into 1-RTT whenever `expected_saved_bytes / bandwidth < rtt_penalty`!
+                if expected_saved_ns < rtt_penalty_ns {
+                    LateMatDecision::FuseSingleRtt {
+                        expected_saved_bytes,
+                        expected_saved_ns,
+                        rtt_penalty_ns,
+                    }
+                } else {
+                    LateMatDecision::DeferTwoRtt {
+                        expected_saved_bytes,
+                        expected_saved_ns,
+                        rtt_penalty_ns,
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn s3_50ms_fuses_moderate_selectivity_and_small_payload_but_defers_selective_large_payload() {
+        let gate = LateMatCostGate::new();
+        let s3 = ObjectLatencyProfile::object_store(); // 50 ms RTT, 100 MiB/s -> 5 MiB breakeven
+        let nvme = ObjectLatencyProfile::nvme(); // 50 µs RTT, 3 GiB/s
+        let mem = ObjectLatencyProfile::in_memory(); // 0 ns RTT
+        let headroom = 64 * 1024 * 1024;
+
+        // 1. Moderate selectivity (20% = 200,000 ppm) on 50 ms S3 with 2 MiB payload -> 1-RTT wins
+        //    even across an 8-way pipelined morsel wave!
+        let d_mod =
+            gate.evaluate_pipelined(s3, 2 * 1024 * 1024, 8_192, 200_000, headroom, 8);
+        assert!(
+            d_mod.should_fuse(),
+            "20% selectivity on 50 ms S3 must fuse into 1-RTT even at 8-way wave concurrency: {d_mod:?}"
+        );
+
+        // 2. Small payload (256 KiB) on 50 ms S3 on cold Morsel 0 (`None` EWMA -> 1.0% prior)
+        //    even across an 8-way pipelined morsel wave -> 1-RTT wins immediately from Morsel 0!
+        let cold_ppm = gate.combined_selectivity_ppm(&[None, None]);
+        assert_eq!(cold_ppm, 10_000);
+        let d_small = gate.evaluate_pipelined(s3, 256 * 1024, 8_192, cold_ppm, headroom, 8);
+        assert!(
+            d_small.should_fuse(),
+            "256 KiB payload on 50 ms S3 must fuse from cold Morsel 0: {d_small:?}"
+        );
+
+        // 3. Highly selective query (1.0% = 10,000 ppm AND 0.1% = 1,000 ppm) with large 2 MiB
+        //    payload across an 8-way pipelined wave on 50 ms S3 -> stays 2-RTT from Morsel 0!
+        let d_sel_1pct =
+            gate.evaluate_pipelined(s3, 2 * 1024 * 1024, 8_192, 10_000, headroom, 8);
+        assert!(
+            !d_sel_1pct.should_fuse(),
+            "1% selective query with 2 MiB/morsel payload across 8-way S3 wave must stay 2-RTT: {d_sel_1pct:?}"
+        );
+        let d_sel_large = gate.evaluate(s3, 6 * 1024 * 1024, 8_192, 1_000, headroom);
+        assert!(
+            !d_sel_large.should_fuse(),
+            "0.1% selective query with 6 MiB payload on 50 ms S3 must stay 2-RTT: {d_sel_large:?}"
+        );
+
+        // 4. Zero-match EWMA (`0 ppm`) with 6 MiB payload on 50 ms S3 -> 2-RTT wins (0 payload I/O)!
+        let d_zero = gate.evaluate(s3, 6 * 1024 * 1024, 8_192, 0, headroom);
+        assert!(!d_zero.should_fuse());
+
+        // 5. Local NVMe (50 µs) and in-memory (0 ns) stay 2-RTT across selectivities & payload sizes!
+        for &ppm in &[0_u64, 1_000, 10_000, 200_000, 500_000, 999_000] {
+            for &bytes in &[4_096_u64, 256 * 1024, 4 * 1024 * 1024] {
+                assert!(
+                    !gate.evaluate(nvme, bytes, 8_192, ppm, headroom).should_fuse(),
+                    "NVMe must stay 2-RTT late-materialized (ppm={ppm}, bytes={bytes})"
+                );
+                assert!(
+                    !gate.evaluate(mem, bytes, 8_192, ppm, headroom).should_fuse(),
+                    "in-memory must stay 2-RTT late-materialized (ppm={ppm}, bytes={bytes})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn differential_cost_oracle_monotonicity_across_skewed_selectivities() {
+        let gate = LateMatCostGate::new().with_max_fused_payload_bytes(64 * 1024 * 1024);
+        let profile = ObjectLatencyProfile::new(50_000_000, 100 * 1024 * 1024);
+        let headroom = 128 * 1024 * 1024;
+        // Skewed selectivities required by AGENTS.md #5: 0%, 0.1%, 50%, 99.9%, 100%.
+        let selectivities = [0_u64, 1_000, 10_000, 150_000, 500_000, 999_000, 1_000_000];
+        let payloads = [
+            4 * 1024_u64,
+            64 * 1024,
+            512 * 1024,
+            2 * 1024 * 1024,
+            5 * 1024 * 1024,
+            10 * 1024 * 1024,
+            32 * 1024 * 1024,
+        ];
+
+        for &bytes in &payloads {
+            let mut prev_saved = u64::MAX;
+            let mut fused_seen = false;
+            for &ppm in &selectivities {
+                let decision = gate.evaluate(profile, bytes, 8_192, ppm, headroom);
+                let (saved_bytes, saved_ns, rtt_ns) = match decision {
+                    LateMatDecision::FuseSingleRtt {
+                        expected_saved_bytes,
+                        expected_saved_ns,
+                        rtt_penalty_ns,
+                    }
+                    | LateMatDecision::DeferTwoRtt {
+                        expected_saved_bytes,
+                        expected_saved_ns,
+                        rtt_penalty_ns,
+                    } => (expected_saved_bytes, expected_saved_ns, rtt_penalty_ns),
+                };
+
+                // Brute-force f64 oracle check for `(1 - s)^64 * bytes / bw < rtt`.
+                let s_f64 = (ppm as f64) / 1_000_000.0;
+                let oracle_skip = (1.0 - s_f64).powi(64);
+                let oracle_saved_bytes = (bytes as f64) * oracle_skip;
+                let diff = (saved_bytes as f64 - oracle_saved_bytes).abs();
+                assert!(
+                    diff <= (bytes as f64) * 1e-4 + 2.0,
+                    "fixed-point saved_bytes={saved_bytes} diverged from oracle={oracle_saved_bytes:.1} at ppm={ppm}, bytes={bytes}"
+                );
+                assert_eq!(decision.should_fuse(), saved_ns < rtt_ns);
+
+                // Monotonicity: higher selectivity (more surviving rows) saves <= bytes in 2-RTT,
+                // so once 1-RTT fusion wins at selectivity `s`, it must continue winning for all `s' >= s`!
+                assert!(
+                    saved_bytes <= prev_saved,
+                    "expected_saved_bytes must decrease monotonically with selectivity"
+                );
+                if fused_seen {
+                    assert!(
+                        decision.should_fuse(),
+                        "fusion decision must be monotone in selectivity (bytes={bytes}, ppm={ppm})"
+                    );
+                }
+                fused_seen |= decision.should_fuse();
+                prev_saved = saved_bytes;
+            }
+        }
+    }
+
+    #[test]
+fn explicit_timestamps_and_joint_selectivity_edge_cases() {
+        let fb = ObjectLatencyProfile::nvme();
+        // 50 ms TTFB (100ms -> 150ms), then 10 MiB transferred over 100 ms (150ms -> 250ms) = 100 MiB/s.
+        let obs = ObjectLatencyProfile::from_timestamps_ns(
+            100_000_000,
+            150_000_000,
+            250_000_000,
+            10 * 1024 * 1024,
+            fb,
+        );
+        assert_eq!(obs.rtt_ns, 50_000_000);
+        assert_eq!(obs.bandwidth_bytes_per_sec, 100 * 1024 * 1024);
+        assert_eq!(obs.breakeven_bytes(), 5 * 1024 * 1024);
+
+        let gate = LateMatCostGate::new().with_cold_prior_selectivity_ppm(120_000);
+        assert_eq!(gate.combined_selectivity_ppm(&[None, None]), 120_000);
+        assert_eq!(
+            gate.combined_selectivity_ppm(&[Some(500_000), None]),
+            250_000
+        );
+        assert_eq!(
+            gate.combined_selectivity_ppm(&[Some(500_000), Some(400_000)]),
+            200_000
+        );
+        assert_eq!(
+            gate.combined_selectivity_ppm(&[Some(500_000), Some(0)]),
+            0
+        );
+    }
+}

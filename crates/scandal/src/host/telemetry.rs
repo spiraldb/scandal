@@ -12,6 +12,12 @@ pub struct HostScanTelemetry {
     pub zones_pruned_dynamic: u64,
     /// Total post-filter / post-`LIMIT` rows emitted across all workers.
     pub rows_emitted: u64,
+    /// Morsels whose filter and projected payload reads were fused into a single 1-RTT
+    /// `IoIntent::Fetch` wave by the adaptive late-materialization cost gate.
+    pub fused_single_rtt_morsels: u64,
+    /// Morsels that executed 2-phase late materialization (deferring projected payload I/O until
+    /// after filter columns were fetched and evaluated).
+    pub late_mat_morsels: u64,
     /// `true` iff the scan terminated early (`RowLimit` reached or stream/scanner dropped before exhaustion).
     pub cancelled_early: bool,
 }
@@ -26,6 +32,8 @@ pub(crate) struct SharedScanTelemetry {
     zones_pruned_static: AtomicU64,
     zones_pruned_dynamic: AtomicU64,
     rows_emitted: AtomicU64,
+    fused_single_rtt_morsels: AtomicU64,
+    late_mat_morsels: AtomicU64,
     cancelled_early: AtomicBool,
 }
 
@@ -36,6 +44,8 @@ impl SharedScanTelemetry {
             zones_pruned_static: AtomicU64::new(0),
             zones_pruned_dynamic: AtomicU64::new(0),
             rows_emitted: AtomicU64::new(0),
+            fused_single_rtt_morsels: AtomicU64::new(0),
+            late_mat_morsels: AtomicU64::new(0),
             cancelled_early: AtomicBool::new(false),
         }
     }
@@ -58,6 +68,19 @@ impl SharedScanTelemetry {
         if d_rows > 0 {
             self.rows_emitted.fetch_add(d_rows, Ordering::Relaxed);
         }
+        let d_fused = cur
+            .fused_single_rtt_morsels
+            .saturating_sub(prev.fused_single_rtt_morsels);
+        if d_fused > 0 {
+            self.fused_single_rtt_morsels
+                .fetch_add(d_fused, Ordering::Relaxed);
+        }
+        let d_late = cur
+            .late_mat_morsels
+            .saturating_sub(prev.late_mat_morsels);
+        if d_late > 0 {
+            self.late_mat_morsels.fetch_add(d_late, Ordering::Relaxed);
+        }
     }
 
     #[inline]
@@ -79,6 +102,8 @@ impl SharedScanTelemetry {
             zones_pruned_static: self.zones_pruned_static.load(Ordering::Acquire),
             zones_pruned_dynamic: self.zones_pruned_dynamic.load(Ordering::Acquire),
             rows_emitted: self.rows_emitted.load(Ordering::Acquire),
+            fused_single_rtt_morsels: self.fused_single_rtt_morsels.load(Ordering::Acquire),
+            late_mat_morsels: self.late_mat_morsels.load(Ordering::Acquire),
             cancelled_early: self.cancelled_early.load(Ordering::Acquire),
         }
     }

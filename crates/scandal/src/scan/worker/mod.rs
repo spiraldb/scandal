@@ -49,6 +49,7 @@ use crate::io::{
     ByteRead, IoIntent, IoRequest, IoScheduler, IoScope, IoSession, MemoryPlacement, Priority,
     ReadBatch, ReadBatchBuilder, ReadBatchStep, ReadTarget,
 };
+use crate::kernel::{LateMatCostGate, ObjectLatencyProfile};
 use crate::morsel::{CanonicalSlots, ConjunctEwmaTable};
 use crate::plan::{
     AggRequest, Chunking, ColMask, ConjunctSatisfaction, DeleteSource, DynamicExprUpdates,
@@ -93,6 +94,8 @@ pub struct WorkerStats {
     pub rows_emitted: u64,
     pub zones_pruned_static: u64,
     pub zones_pruned_dynamic: u64,
+    pub fused_single_rtt_morsels: u64,
+    pub late_mat_morsels: u64,
 }
 
 #[derive(Debug)]
@@ -390,6 +393,7 @@ pub struct Worker {
     io_scope: Arc<IoScope>,
     io_dirty: bool,
     last_coalesce_max_size: Option<usize>,
+    last_object_rtt_ns: u64,
     /// Closed-loop AIMD target byte window for each coalesced lookahead I/O wave.
     ///
     /// Bounded strictly by the live `SegmentBudget` fair share (`total_headroom / active_peers`):
@@ -431,6 +435,7 @@ pub struct Worker {
     priority_order: Option<PriorityOrder>,
     row_idx_offset: u64,
     chunking: Chunking,
+    late_mat_gate: LateMatCostGate,
     cached_lazy_query: Option<(DType, Vec<Option<u64>>, Arc<ScanQuery>)>,
 }
 
@@ -485,6 +490,7 @@ impl Worker {
             None,
             0,
             super::Scan::DEFAULT_CHUNKING,
+            LateMatCostGate::new(),
         )
     }
 
@@ -508,6 +514,7 @@ impl Worker {
         priority_order: Option<PriorityOrder>,
         row_idx_offset: u64,
         chunking: Chunking,
+        late_mat_gate: LateMatCostGate,
     ) -> Self {
         let worker_idx = active_workers.fetch_add(1, Ordering::AcqRel);
         let deque = steal_pool.register();
@@ -529,6 +536,7 @@ impl Worker {
             io_scope,
             io_dirty: false,
             last_coalesce_max_size: None,
+            last_object_rtt_ns: 0,
             runahead_bytes: 0,
             runahead_initialized: false,
             runahead_capped: false,
@@ -559,6 +567,7 @@ impl Worker {
             priority_order,
             row_idx_offset,
             chunking,
+            late_mat_gate,
             cached_lazy_query: None,
         }
     }
@@ -718,6 +727,8 @@ impl Worker {
             zones_pruned_static: self.stats.zones_pruned_static,
             zones_pruned_dynamic: self.stats.zones_pruned_dynamic,
             rows_emitted: self.stats.rows_emitted,
+            fused_single_rtt_morsels: self.stats.fused_single_rtt_morsels,
+            late_mat_morsels: self.stats.late_mat_morsels,
             cancelled_early: false,
         };
         self.telemetry.record_delta(&self.flushed_telemetry, &cur);
@@ -1212,8 +1223,10 @@ impl Worker {
                 if let Some(waiter) = self.build_blocked_waiter(wake_waiter, steal_waiter) {
                     // Closed-loop AIMD stall feedback: we hit an I/O stall while our wave was
                     // capped by `runahead_bytes` (not memory budget), so double `runahead_bytes`
-                    // up to our live `SegmentBudget` fair share.
-                    if self.runahead_capped {
+                    // up to our live `SegmentBudget` fair share (except while `runahead_initialized`
+                    // is still `false` during a cold EWMA probe wave, which expands to full
+                    // `fair_share.min(coalesce_cap)` once EWMA warms!).
+                    if self.runahead_capped && self.runahead_initialized {
                         let total_headroom = self.scheduler.prefetch_headroom_bytes();
                         let active_workers = self.active_workers.load(Ordering::Relaxed).max(1);
                         let peer_floor = active_workers.max(self.expected_workers);
@@ -1228,9 +1241,11 @@ impl Worker {
                             self.runahead_bytes.saturating_mul(2).min(fair_share)
                         };
                         self.runahead_bytes = grown;
-                        self.runahead_initialized = true;
                         self.runahead_capped = false;
-        self.order_buffer_backpressured = false;
+                        self.order_buffer_backpressured = false;
+                    } else if self.runahead_capped {
+                        self.runahead_capped = false;
+                        self.order_buffer_backpressured = false;
                     }
                     return Ok(Step::Blocked(waiter));
                 }
@@ -2227,12 +2242,34 @@ impl Worker {
                 }
 
                 if !self.runahead_initialized {
-                    self.runahead_bytes = if self.output.has_row_limit() {
-                        0
+                    let ewma_cold = (0..self.blueprint.conjuncts.len())
+                        .all(|c_idx| self.ewma.selectivity_ppm(c_idx, 0).is_none());
+                    let cold_high_rtt_probe = ewma_cold
+                        && self.last_object_rtt_ns >= self.late_mat_gate.min_rtt_ns_for_fusion
+                        && self.stats.late_mat_morsels > 0
+                        && self.stats.fused_single_rtt_morsels == 0
+                        && self.late_mat_gate.mode
+                            == crate::kernel::LateMaterializationMode::Adaptive
+                        && !self.blueprint.conjuncts.is_empty();
+                    if cold_high_rtt_probe {
+                        // Cold EWMA probe wave on high-RTT adaptive late materialization: cap
+                        // Wave 1 at 2 morsels (`last_slot_est_bytes * 2`) without marking
+                        // `runahead_initialized = true` yet so Wave 1 warms EWMA, and as soon as
+                        // EWMA records its first filter selectivity (`!ewma_cold`), Wave 2
+                        // immediately expands to the full `fair_share.min(coalesce_cap)` window!
+                        self.runahead_bytes = self
+                            .last_slot_est_bytes
+                            .max(MIN_RUNAHEAD_FLOOR_BYTES)
+                            .saturating_mul(2)
+                            .min(fair_share.min(coalesce_cap));
                     } else {
-                        fair_share.min(coalesce_cap)
-                    };
-                    self.runahead_initialized = true;
+                        self.runahead_bytes = if self.output.has_row_limit() {
+                            0
+                        } else {
+                            fair_share.min(coalesce_cap)
+                        };
+                        self.runahead_initialized = true;
+                    }
                 }
                 let target_wave_bytes = self.runahead_bytes.min(fair_share);
 

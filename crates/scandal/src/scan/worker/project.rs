@@ -1494,14 +1494,30 @@ impl Worker {
         carried_bufs: ReadBuffers,
         is_lookahead: bool,
     ) -> VortexResult<()> {
-        let mut req_bytes = 0usize;
-        let mut targets = Vec::with_capacity(reqs.len());
-        let mut builder = ReadBatchBuilder::with_capacity(reqs.len());
+        let mut deduped: Vec<(ReadTarget, MemoryPlacement, bool)> =
+            Vec::with_capacity(reqs.len());
         for r in reqs {
-            req_bytes = req_bytes.saturating_add(r.target.read.len());
             let placement = r.placement();
-            targets.push((r.target, placement));
-            builder.add_fetch_placed_opts(r.target, placement, r.scope_retain());
+            let retain = r.scope_retain();
+            if let Some(existing) = deduped
+                .iter_mut()
+                .find(|(t, p, _)| *t == r.target && *p == placement)
+            {
+                if r.alignment() > existing.0.read.alignment() {
+                    existing.0 = existing.0.with_alignment(r.alignment());
+                }
+                existing.2 |= retain;
+            } else {
+                deduped.push((r.target, placement, retain));
+            }
+        }
+        let mut req_bytes = 0usize;
+        let mut targets = Vec::with_capacity(deduped.len());
+        let mut builder = ReadBatchBuilder::with_capacity(deduped.len());
+        for (target, placement, retain) in deduped {
+            req_bytes = req_bytes.saturating_add(target.read.len());
+            targets.push((target, placement));
+            builder.add_fetch_placed_opts(target, placement, retain);
         }
         if let Some((first_target, _)) = targets.first()
             && let Some(spec) = self.scheduler.registration(first_target.object)
@@ -1510,6 +1526,7 @@ impl Worker {
                 spec.coalesce
                     .map_or(0, |cfg| usize::try_from(cfg.max_size).unwrap_or(usize::MAX)),
             );
+            self.last_object_rtt_ns = spec.latency_profile().rtt_ns;
         }
 
         // Stage coalescing-only `IoIntent::Announce` hints during filter/dict-values reads so

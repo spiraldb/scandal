@@ -12,6 +12,7 @@ pub mod cursor;
 pub mod evidence;
 pub mod gallop;
 pub mod key_runs;
+pub mod late_mat;
 pub mod loser_tree;
 pub mod probe;
 pub mod row_set;
@@ -21,6 +22,9 @@ pub use cursor::Cursor;
 pub use evidence::{ConjunctEvidence, DynamicFilter, Evidence, FilterSnapshot};
 pub use gallop::{ZoneGallop, ZoneKeySpan};
 pub use key_runs::{KeyRun, KeyRunEncoder};
+pub use late_mat::{
+    LateMatCostGate, LateMatDecision, LateMaterializationMode, ObjectLatencyProfile,
+};
 pub use loser_tree::{LoserTree, MergeOutput, MergePolicy};
 pub use probe::{
     AlpExponents, AlpF64Chunk, CompressedProbe, ForI64Chunk, FsstChunk, FsstSymbolTable, KeyEncode,
