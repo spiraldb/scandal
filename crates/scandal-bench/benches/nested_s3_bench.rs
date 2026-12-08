@@ -201,11 +201,11 @@ fn build_large_payload_list_batch(num_rows: usize) -> BenchResult<RecordBatch> {
         // elements to Wave 2 (reading only ~1 MiB instead of 16 MiB).
         tags.push(i32::try_from(r)?);
         for _ in 0..4usize {
-            for chunk in buf.chunks_exact_mut(8) {
+            for chunk in buf.as_chunks_mut::<8>().0 {
                 state ^= state << 13;
                 state ^= state >> 7;
                 state ^= state << 17;
-                chunk.copy_from_slice(&state.to_le_bytes());
+                *chunk = state.to_le_bytes();
             }
             list_b.values().append_value(buf);
         }

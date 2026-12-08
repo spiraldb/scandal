@@ -112,6 +112,8 @@ jobs:
     timeout-minutes: 45
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target/duckdb
+      # nextest reads .config/nextest.toml from the workspace root, which here is each crate's dir.
+      NEXTEST_CONFIG: ${{ github.workspace }}/.config/nextest.toml
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/setup-rust
@@ -124,11 +126,11 @@ jobs:
           --all-targets -- -D warnings
       - name: Tests (scandal-duckdb)
         run: >-
-          cargo nextest run --profile ci --cargo-profile ci --locked
+          cargo nextest run --config-file "$NEXTEST_CONFIG" --profile ci --cargo-profile ci --locked
           --manifest-path crates/scandal-duckdb/Cargo.toml
       - name: Tests (vortex-duckdb)
         run: >-
-          cargo nextest run --profile ci --cargo-profile ci --locked
+          cargo nextest run --config-file "$NEXTEST_CONFIG" --profile ci --cargo-profile ci --locked
           --manifest-path crates/vortex-duckdb/Cargo.toml --lib
       - name: Compiler cache stats
         if: always() && runner.environment == 'self-hosted'
