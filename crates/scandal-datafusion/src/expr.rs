@@ -739,6 +739,14 @@ pub fn remap_physical_expr_to_table(
     valid.then_some(transformed.data)
 }
 
+/// Whether evaluating `expr` can never fail, so the scan may evaluate it on rows the host would
+/// skip (e.g. element filters hoisted ahead of an `UNNEST`, or advisory dynamic filters).
+pub(crate) fn is_infallible(expr: &Expression) -> bool {
+    expr.as_scalar()
+        .is_none_or(|scalar_fn| scalar_fn.signature().is_infallible())
+        && expr.children().iter().all(is_infallible)
+}
+
 /// Returns `true` iff `expr` contains a DataFusion runtime `DynamicFilterPhysicalExpr`.
 #[must_use]
 pub fn contains_dynamic_filter(expr: &Arc<dyn PhysicalExpr>) -> bool {

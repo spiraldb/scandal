@@ -392,7 +392,7 @@ impl BitPackingDecoder {
             let g_row_start = g * METADATA_GROUP_SIZE;
             let g_len = (seg_count - g_row_start).min(METADATA_GROUP_SIZE);
             let g_range = (g_row_start as u64)..((g_row_start + g_len) as u64);
-            let sub = local_rows.intersect(&RowSet::from_range(g_range.clone()));
+            let sub = local_rows.intersect(&RowSet::from_range(g_range));
             if sub.is_empty() {
                 continue;
             }

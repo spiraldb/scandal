@@ -41,7 +41,6 @@ use scandal::plan::{Emit, FieldId, FieldPath, UnnestNullHandling, UnnestSpec};
 use scandal::scan::{OrderMode, Scan};
 use tokio::sync::OnceCell;
 use vortex_array::dtype::DType;
-use vortex_datafusion::_scan_engine::is_infallible;
 use vortex_datafusion::convert::{DefaultExpressionConverter, ExpressionConverter};
 use vortex_expr::{Expression, and_collect};
 
@@ -49,7 +48,9 @@ use super::rule::PostUnnestTransform;
 use crate::exec::{
     GlobalScanCounters, ScandalExec, ScandalExecTelemetry, SharedScanState, reconcile_column_array,
 };
-use crate::expr::{PushedPredicate, extract_dynamic_field_ids, extract_open_time_dynamic_pruning};
+use crate::expr::{
+    PushedPredicate, extract_dynamic_field_ids, extract_open_time_dynamic_pruning, is_infallible,
+};
 use crate::provider::vortex_to_df_err;
 
 struct UnnestExecutionRun {

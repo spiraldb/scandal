@@ -33,7 +33,6 @@ pub mod provider;
 pub mod rules;
 pub mod runtime;
 pub mod unnest;
-pub mod vortex_opt;
 
 pub use agg_exec::{ScandalAggExec, ScandalAggExpr, ScandalAggTelemetry};
 #[cfg(feature = "duckdb")]
@@ -70,8 +69,3 @@ pub use runtime::DataFusionMemoryAccountant;
 pub use scandal::host::{HostScanTelemetry, IoPumpMetrics, IoPumpMode};
 pub use scandal::{HostMemoryAccountant, ScanRuntime, ScanRuntimeBuilder};
 pub use unnest::{ScandalUnnestExec, ScandalUnnestRule};
-pub use vortex_opt::{
-    DEFAULT_LATE_MATERIALIZE_MAX_ROWS, ScandalVortexSource, VortexAggregatePushdownRule,
-    VortexScanV3RewriteRule, VortexTopKOptimizeRule, VortexUnnestOptimizeRule,
-    install_vortex_v3_optimizer_rules, install_vortex_v3_scan_rule,
-};

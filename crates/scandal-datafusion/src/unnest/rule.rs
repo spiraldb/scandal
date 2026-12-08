@@ -26,7 +26,6 @@ use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datafusion_functions::core::getfield::GetFieldFunc;
 use datafusion_physical_expr_common::physical_expr::is_volatile;
 use scandal::plan::{Field as VxField, FieldId, FieldName, FieldPath, UnnestNullHandling};
-use vortex_datafusion::_scan_engine::{is_infallible, raw_projection};
 use vortex_datafusion::convert::{
     DefaultExpressionConverter, ExpressionConverter, ProcessedProjection,
 };
@@ -34,7 +33,7 @@ use vortex_expr::{Expression, get_item, root, transform::replace};
 
 use super::exec::ScandalUnnestExec;
 use crate::exec::ScandalExec;
-use crate::expr::{PushedPredicate, remap_physical_expr_to_table};
+use crate::expr::{PushedPredicate, is_infallible, remap_physical_expr_to_table};
 
 /// Physical optimizer rule pushing DataFusion [`UnnestExec`] (+ surrounding subfield projections
 /// and element/mixed filters) onto [`ScandalUnnestExec`] (`Emit::Unnest`) across Vortex, Parquet,
@@ -256,6 +255,9 @@ fn substitute_columns(
         .data;
     Ok(ok.then_some(rewritten))
 }
+
+/// Alias of the residual filter appended to a raw (no-pushdown) scan projection.
+const RESIDUAL_ALIAS: &str = "__scandal_unnest_residual";
 
 const fn is_supported_arrow_list_type(dt: &DataType) -> bool {
     matches!(
@@ -912,7 +914,16 @@ fn try_rewrite_unnest_chain(
         scan_reference_schema,
         leftover_projection,
     } = if let Some(res) = &residual_pred {
-        raw_projection(&virtual_table_schema, proj_set, Some(res))?
+        // Read raw columns for both the projection and the residual filter: append the residual
+        // as a trailing projection so its columns are scanned, then drop its leftover entry.
+        let mut exprs = final_proj_exprs.clone();
+        exprs.push(ProjectionExpr::new(Arc::clone(res), RESIDUAL_ALIAS.to_owned()));
+        let mut processed =
+            converter.no_pushdown_projection(ProjectionExprs::new(exprs), &virtual_table_schema)?;
+        let mut leftover: Vec<ProjectionExpr> = processed.leftover_projection.as_ref().to_vec();
+        leftover.pop();
+        processed.leftover_projection = ProjectionExprs::new(leftover);
+        processed
     } else {
         converter.split_projection(proj_set, &virtual_table_schema, &target_output_schema)?
     };
