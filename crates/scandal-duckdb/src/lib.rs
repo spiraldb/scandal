@@ -49,13 +49,13 @@ pub mod duckdb;
 mod exporter;
 mod ffi;
 mod file_reader;
-/// ScanDAL multi-format table functions; their `extern "C"` blocks import DuckDB symbols.
-/// cbindgen:ignore
-mod multi_format;
 mod native_io;
 mod projection;
 mod scan_v2;
 mod scan_v3;
+/// ScanDAL table functions; their `extern "C"` blocks import DuckDB symbols.
+/// cbindgen:ignore
+mod scandal_scan;
 mod table_function;
 mod table_scan;
 
@@ -101,16 +101,13 @@ static SCAN_MODE: LazyLock<AtomicU8> =
     LazyLock::new(|| AtomicU8::new(ScanEngineMode::from_env() as u8));
 
 pub use allocator::DuckDbAllocator;
-pub use multi_format::DuckDbMemoryAccountant;
-pub use multi_format::LocalScanState;
-pub use multi_format::ScandalBindData;
-pub use multi_format::ScandalInitData;
-pub use multi_format::clear_runtime_caches;
-pub use multi_format::register_scandal_functions;
-pub use multi_format::runtime_block_cache_stats;
-pub use multi_format::shared_accountant;
-pub use multi_format::shared_runtime;
 pub use scandal::ScanEngineMode;
+pub use scandal_scan::{
+    DuckDbMemoryAccountant, DuckDbTableOpener, LocalScanState, OpenedTable, ParquetOpener,
+    ScandalBindData, ScandalInitData, ScandalScan, TableBacking, TableOpener, VortexOpener,
+    clear_runtime_caches, register_scandal_functions, register_scandal_scan,
+    runtime_block_cache_stats, shared_accountant, shared_runtime,
+};
 
 /// Sets the active Vortex scan engine mode (`v1`, `v2`, `v3`, or `v3+opt`) for subsequent scans.
 pub fn set_scan_mode(mode: ScanEngineMode) {
