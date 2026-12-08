@@ -16,12 +16,9 @@ use std::task::{Wake, Waker};
 
 use parking_lot::{Condvar, Mutex};
 use rustc_hash::FxHashSet;
-use scandal::budget::SegmentBudget;
 use scandal::compile::{Blueprint, EvidenceEvaluator};
-use scandal::host::{HostIoDriver, IoPumpMode, LocalFileDriver, SharedIoPump};
-use scandal::io::{
-    IoIntent, IoLimits, IoScheduler, IoScope, IoSession, ObjectId, ObjectIdentity, ObjectSpec,
-};
+use scandal::host::LocalFileDriver;
+use scandal::io::{IoIntent, IoScheduler, IoScope, IoSession, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::kernel::CoalesceConfig;
 use scandal::plan::{
     ColMask, EvidenceCost, Field, FieldMask, FieldMaskOps, IoCx, IoRequest, Plan, RowSet,
@@ -30,7 +27,7 @@ use scandal::scan::{OrderMode, Progress, Scan, Worker};
 use scandal_vortex::VortexPlanBuilder;
 use vortex_array::arrays::chunked::ChunkedArrayExt as _;
 use vortex_array::arrays::{Chunked, StructArray};
-use vortex_array::dtype::{DType, Nullability};
+use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_duckdb::_benchmarking::{ArrayExporter, ConversionCache};
 use vortex_duckdb::duckdb::duckdb_vector_size;
@@ -43,6 +40,10 @@ pub use vortex_duckdb::duckdb::{
 };
 
 use crate::c_api::{BindInfo, InitInfo, TableFunction, register_table_function};
+pub use crate::cache::{
+    DuckDbMemoryAccountant, clear_runtime_caches, runtime_block_cache_stats, shared_accountant,
+    shared_runtime,
+};
 use crate::cache::{
     LoadedSourcePlan, MAX_DUCKDB_SCAN_THREADS, SourceBacking, SourceFormat, shared_session,
 };
@@ -50,7 +51,6 @@ use crate::filter::ParsedFilterClause;
 use crate::http_driver::HttpRangeDriver;
 
 const CONVERSION_CACHE_RESET_INTERVAL: usize = 256;
-const DEFAULT_SEGMENT_BUDGET_BYTES: usize = 256 * 1024 * 1024;
 const HTTP_MAX_IN_FLIGHT_PER_OBJECT: usize = 64;
 const ROWS_PER_DUCKDB_THREAD: u64 = 122_880;
 
@@ -71,14 +71,12 @@ pub struct ScandalBindData {
     expected_object_id: ObjectId,
     plan: Arc<Plan>,
     filter_clauses: Vec<ParsedFilterClause>,
+    row_limit: Option<u64>,
 }
 
 enum ScanIoMode {
-    Local(Arc<LocalFileDriver>),
-    Http {
-        pump: Arc<SharedIoPump>,
-        announce_scope: Option<IoScope>,
-    },
+    Local,
+    Http { announce_scope: Option<IoScope> },
 }
 
 /// Global init data shared immutably across DuckDB worker threads.
@@ -91,13 +89,8 @@ pub struct ScandalInitData {
 impl Drop for ScandalInitData {
     fn drop(&mut self) {
         self.scan.cancel();
-        if let ScanIoMode::Http {
-            pump,
-            announce_scope,
-        } = &mut self.io
-        {
+        if let ScanIoMode::Http { announce_scope } = &mut self.io {
             drop(announce_scope.take());
-            pump.shutdown();
         }
     }
 }
@@ -193,37 +186,19 @@ impl LocalScanState {
                     }
                     return Ok(Some(arr));
                 }
-                Progress::Yield => match &init.io {
-                    ScanIoMode::Local(driver) => {
-                        let _ = driver.drive_sync(init.scan.scheduler(), 32);
-                    }
-                    ScanIoMode::Http { pump, .. } => {
+                Progress::Yield => {
+                    shared_runtime().pump().kick();
+                }
+                Progress::Blocked(waiter) => {
+                    let pump = shared_runtime().pump();
+                    pump.kick();
+                    let (latch, waker) = self.latch();
+                    latch.reset();
+                    if !waiter.register(waker.clone()) {
                         pump.kick();
+                        latch.wait();
                     }
-                },
-                Progress::Blocked(waiter) => match &init.io {
-                    ScanIoMode::Local(driver) => {
-                        let driven = driver.drive_sync(init.scan.scheduler(), 32);
-                        if driven == 0 {
-                            let (latch, waker) = self.latch();
-                            latch.reset();
-                            if !waiter.register(waker.clone())
-                                && driver.drive_sync(init.scan.scheduler(), 32) == 0
-                            {
-                                latch.wait();
-                            }
-                        }
-                    }
-                    ScanIoMode::Http { pump, .. } => {
-                        pump.kick();
-                        let (latch, waker) = self.latch();
-                        latch.reset();
-                        if !waiter.register(waker.clone()) {
-                            pump.kick();
-                            latch.wait();
-                        }
-                    }
-                },
+                }
                 Progress::Done => {
                     self.done = true;
                     return Ok(None);
@@ -305,6 +280,10 @@ impl LocalScanState {
     }
 }
 
+fn ubigint_logical_type() -> VortexResult<LogicalType> {
+    LogicalType::try_from(&DType::Primitive(PType::U64, Nullability::NonNullable))
+}
+
 fn varchar_logical_type() -> VortexResult<LogicalType> {
     LogicalType::try_from(&DType::Utf8(Nullability::NonNullable))
 }
@@ -323,7 +302,10 @@ impl TableFunction for ScandalParquetFn {
     }
 
     fn named_parameters() -> VortexResult<Vec<(&'static str, LogicalType)>> {
-        Ok(vec![("filter", varchar_logical_type()?)])
+        Ok(vec![
+            ("filter", varchar_logical_type()?),
+            ("row_limit", ubigint_logical_type()?),
+        ])
     }
 
     fn bind(info: &BindInfo) -> VortexResult<Self::BindData> {
@@ -359,7 +341,10 @@ impl TableFunction for ScandalVortexFn {
     }
 
     fn named_parameters() -> VortexResult<Vec<(&'static str, LogicalType)>> {
-        Ok(vec![("filter", varchar_logical_type()?)])
+        Ok(vec![
+            ("filter", varchar_logical_type()?),
+            ("row_limit", ubigint_logical_type()?),
+        ])
     }
 
     fn bind(info: &BindInfo) -> VortexResult<Self::BindData> {
@@ -395,7 +380,10 @@ impl TableFunction for ScandalDuckDbFn {
     }
 
     fn named_parameters() -> VortexResult<Vec<(&'static str, LogicalType)>> {
-        Ok(vec![("filter", varchar_logical_type()?)])
+        Ok(vec![
+            ("filter", varchar_logical_type()?),
+            ("row_limit", ubigint_logical_type()?),
+        ])
     }
 
     fn bind(info: &BindInfo) -> VortexResult<Self::BindData> {
@@ -441,8 +429,13 @@ fn finish_bind(
         Some(ref s) if !s.trim().is_empty() => ParsedFilterClause::parse_all(s, root_dtype)?,
         _ => Vec::new(),
     };
+    let row_limit = info.named_parameter_u64("row_limit")?;
 
-    info.set_cardinality(loaded.plan.row_count(), filter_clauses.is_empty());
+    let cardinality = match row_limit {
+        Some(limit) => loaded.plan.row_count().min(limit),
+        None => loaded.plan.row_count(),
+    };
+    info.set_cardinality(cardinality, filter_clauses.is_empty() && row_limit.is_none());
 
     Ok(ScandalBindData {
         path,
@@ -452,6 +445,7 @@ fn finish_bind(
         expected_object_id: loaded.object_id,
         plan: loaded.plan,
         filter_clauses,
+        row_limit,
     })
 }
 
@@ -470,33 +464,21 @@ fn init_scan(info: &InitInfo, bind: &ScandalBindData) -> VortexResult<ScandalIni
         .collect();
     let count_only = col_indices.is_empty();
 
-    let budget = Some(SegmentBudget::new(DEFAULT_SEGMENT_BUDGET_BYTES));
-    let (io_limits, coalesce, max_in_flight) = match &bind.backing {
-        SourceBacking::Local(_) => (
-            IoLimits::unlimited(),
-            CoalesceConfig::nvme(),
-            MAX_DUCKDB_SCAN_THREADS,
-        ),
+    let runtime = shared_runtime();
+    let (coalesce, max_in_flight) = match &bind.backing {
+        SourceBacking::Local(_) => (CoalesceConfig::nvme(), MAX_DUCKDB_SCAN_THREADS),
         SourceBacking::Http(_) => (
-            IoLimits::object_storage(),
             CoalesceConfig::object_store(),
             HTTP_MAX_IN_FLIGHT_PER_OBJECT,
         ),
     };
-    let scheduler = Arc::new(IoScheduler::new(io_limits, budget));
-    let obj_id = scheduler.register(ObjectSpec::new(
+    let spec = ObjectSpec::new(
         ObjectIdentity::named(bind.path.as_str()),
         max_in_flight,
         Some(coalesce),
         Some(bind.file_len),
-    ));
-    if obj_id != bind.expected_object_id {
-        vortex_bail!(
-            "ObjectId mismatch on cached Plan: expected {:?}, got {:?}",
-            bind.expected_object_id,
-            obj_id
-        );
-    }
+    );
+    let obj_id = bind.expected_object_id;
 
     let bound_filter = ParsedFilterClause::bind_all(&bind.filter_clauses, root_dtype)?;
 
@@ -531,32 +513,42 @@ fn init_scan(info: &InitInfo, bind: &ScandalBindData) -> VortexResult<ScandalIni
         SourceBacking::Local(f) => {
             let driver = LocalFileDriver::new();
             driver.insert(obj_id, Arc::clone(f), bind.file_len);
-            ScanIoMode::Local(Arc::new(driver))
+            let registered_id = runtime.register_custom_object(spec, Arc::new(driver));
+            if registered_id != obj_id {
+                vortex_bail!(
+                    "ObjectId mismatch on cached Plan: expected {:?}, got {:?}",
+                    obj_id,
+                    registered_id
+                );
+            }
+            ScanIoMode::Local
         }
         SourceBacking::Http(url) => {
             let driver = HttpRangeDriver::new();
             driver.insert(obj_id, url.clone(), bind.file_len);
-            let driver: Arc<dyn HostIoDriver> = Arc::new(driver);
-            let pump = SharedIoPump::new(
-                Arc::clone(&scheduler),
-                driver,
-                IoPumpMode::DedicatedThread,
-            );
+            let registered_id = runtime.register_custom_object(spec, Arc::new(driver));
+            if registered_id != obj_id {
+                vortex_bail!(
+                    "ObjectId mismatch on cached Plan: expected {:?}, got {:?}",
+                    obj_id,
+                    registered_id
+                );
+            }
+            let scheduler = runtime.scheduler();
             let scope = scheduler.scope();
             let mut announce_session = scheduler.session(&scope);
             let staged_prefetch = stage_http_plan_reads(
                 bind.format,
                 &bind.plan,
                 &blueprint,
-                &scheduler,
+                scheduler,
                 &mut announce_session,
                 &scope,
             )?;
             if staged_prefetch > 0 {
-                pump.kick();
+                runtime.pump().kick();
             }
             ScanIoMode::Http {
-                pump,
                 announce_scope: Some(scope),
             }
         }
@@ -566,16 +558,14 @@ fn init_scan(info: &InitInfo, bind: &ScandalBindData) -> VortexResult<ScandalIni
         .clamp(1, MAX_DUCKDB_SCAN_THREADS as u64);
     let expected_workers = usize::try_from(desired_threads).unwrap_or(1);
 
-    let scan = Arc::new(
-        Scan::open_with_scheduler(
-            Arc::clone(&bind.plan),
-            blueprint,
-            scheduler,
-            OrderMode::Unordered,
-        )
+    let mut scan = runtime
+        .open_scan(Arc::clone(&bind.plan), blueprint, OrderMode::Unordered)
         .with_session(shared_session().clone())
-        .with_expected_workers(expected_workers),
-    );
+        .with_expected_workers(expected_workers);
+    if let Some(limit) = bind.row_limit {
+        scan = scan.with_row_limit(limit);
+    }
+    let scan = Arc::new(scan);
 
     info.set_max_threads(desired_threads);
 

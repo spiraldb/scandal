@@ -65,7 +65,7 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
 
     let mut session = VortexSession::default().with_handle(RUNTIME.handle());
     if std::env::var("VORTEX_DUCKDB_ALLOCATOR").as_deref() != Ok("0") {
-        session = session.with_allocator(allocator::DuckDbAllocator::buffer_allocator());
+        session = session.with_allocator(DuckDbAllocator::buffer_allocator());
     }
     session
         .enable_edition(CORE_2026_08_3)
@@ -79,6 +79,7 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
 static SCAN_MODE: LazyLock<AtomicU8> =
     LazyLock::new(|| AtomicU8::new(ScanEngineMode::from_env() as u8));
 
+pub use allocator::DuckDbAllocator;
 pub use scandal::ScanEngineMode;
 
 /// Sets the active Vortex scan engine mode (`v1`, `v2`, `v3`, or `v3+opt`) for subsequent scans.
