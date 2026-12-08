@@ -3,7 +3,7 @@
 **Scanning Data Access Layer** — an experimental, sans-IO columnar scan engine for every query engine and every storage format.
 
 > [!TIP]
-> **New here? Start with [The ScanDAL Explainer](docs/explainer/index.html)**, a visual walkthrough of how ScanDAL plans and runs a scan, following one TPC-H query from the engine's request to the batches it returns. Clone the repo and open `docs/explainer/index.html` in a browser; once the repository is public it is served by GitHub Pages at `https://spiraldb.github.io/scandal/`.
+> **New here? Start with [The ScanDAL Explainer](https://spiraldb.github.io/scandal/explainer/)**, a visual walkthrough of how ScanDAL plans and runs a scan, following one TPC-H query from the engine's request to the batches it returns.
 
 > [!NOTE]
 > **Experimental Status & Upstream Goal:** ScanDAL is an **experimental scan engine** incubated by [Spiral](https://spiraldb.com) in a standalone workspace so we can iterate rapidly across multiple query engines and storage formats without churning upstream APIs. Our explicit goal is to **fold this scan engine upstream into [`vortex-data/vortex`](https://github.com/vortex-data/vortex)** once the core `Plan` IR, scheduling runtime, and host/format trait boundaries stabilize. APIs and crate boundaries will evolve along the way.
@@ -236,7 +236,7 @@ cargo bench -p scandal-bench --bench parquet_vs_native
 - [**`docs/BENCHMARKS.md`**](docs/BENCHMARKS.md) — Full per-query TPC-H, ClickBench, DuckDB, standalone Parquet, multi-query runtime, `Probe`, and `Merge` benchmark tables and reproduction commands.
 - [**`docs/DESIGN.md`**](docs/DESIGN.md) — Architecture specification of the sans-IO `Plan` IR, scheduling, I/O coalescing, and memory budgeting.
 - [**`docs/BLOG_SCAN_ENGINE_MXN.md`**](docs/BLOG_SCAN_ENGINE_MXN.md) — Deep dive on collapsing the `N × M` scan problem into `N + M`.
-- [**`docs/explainer/`**](docs/explainer/index.html) — *The ScanDAL Explainer*, a multi-page visual tutorial with a TPC-H Q6 walkthrough. GitHub Pages serves it from `docs/`; open `docs/explainer/index.html` locally.
+- [**The ScanDAL Explainer**](https://spiraldb.github.io/scandal/explainer/) — a multi-page visual tutorial with a TPC-H Q6 walkthrough. Source in [`docs/explainer/`](docs/explainer/), served by GitHub Pages from `docs/` on `develop`.
 
 ---
 
