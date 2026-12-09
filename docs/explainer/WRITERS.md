@@ -41,15 +41,12 @@ Do not invent new classes. Chapter `<style>` blocks may only scope existing clas
 - **Page:** `page`, `chapter-head`, `eyebrow` (add `live` for a blue marker), `lede`, `chapter-reqs`, `toc`, `prose`, `skip-link`.
 - **Figure:** `fig`, `fig-controls`, `fig-stage`, `fig-readout`, `fig-legend` (made by `Fig.legend`), `fig-num`, `seg`, `range`, `btn`, `btn primary` (at most one per view), `btn ghost`.
 - **Blocks:**
-  - `thread`, `thread side`, `thread-body` and `thread-table`. The table is rendered from `data.js`, and `data-stage` on the aside marks the current row.
-  - `internals`: put `data-for` (any of `datafusion duckdb vortex rust`) and the `id` on the section, with no id on its `h3`.
-  - `in-code`: the header holds `.crate`, `.path`, `.sym` and `.loc`.
-  - `note`, `note prior`, and `limits` (with `h2#limits`).
+  - `thread` and `thread-body`: one short Q6 aside per chapter. `thread-table` (the six-stage table rendered from `data.js`) appears only at `evidence.html#q6-end`.
+  - `note`. (`internals`, `in-code`, `note prior` and per-chapter `limits` are retired; see Editorial policy.)
 - **Inline:**
   - `term`: `<a class="term" data-term="slug" href="glossary.html#g-slug">`, on first use per page only.
   - `num`: `<span class="num" data-num="key">fallback</span>`.
   - `<span data-label="df-parquet" data-form="short">`.
-  - `tag-m`, `tag-d`, `tag-i`.
 - **Tables:**
   - `tbl`. Add `n` on numeric cells.
   - `tbl stack`: below 600px it stacks, and each `td` needs a `data-th` label.
@@ -77,9 +74,9 @@ The reader knows OLAP: Parquet, DuckDB, DataFusion, zone maps, pushdown, object-
 
 - **Numbers.** Every number goes through `data-num`. The fallback text must equal the key's `text`, ignoring spaces, commas and a trailing `x`/`×`. A missing key, a null value or a mismatch logs `console.warn`. Hovering a number shows its scale, storage, baseline and machine. If you need a number that is not in `data.js`, write `<span class="num" data-num="proposed.key">literal</span>` and list it in your hand-back.
 - **Raw benchmark ids** (`scandal-df-vx`, `scandal-df-pq`, `vortex-datafusion` as a baseline, `df-parquet`) appear only as `data-label` or `Fig.label()` arguments. Short labels need the long form in the caption or legend.
-- **Code citations.** Every `aside.in-code` needs a `.crate` whose text is a `crateMap` label: `vortex-scan`, `vortex-io`, `vortex-scan (host)`, `vortex-layout`, `vortex-parquet (proposed)`, `experimental`, `vortex-datafusion`, `vortex-duckdb` or `upstream gap`. The shell checks the label against the path prefix. For example, `crates/scandal/src/io/` must be `vortex-io` and `crates/scandal/src/host/` must be `vortex-scan (host)`. The inline form is `vortex-scan · crates/scandal/src/scan/worker.rs:331`.
+- **Code citations.** Retired in chapters (Editorial policy). The shell still checks any `aside.in-code` it finds against `crateMap`.
 - **Headings.** h2/h3 need hand-set ids. The shell turns them into self-links and builds the TOC from them. Do not use h4 in prose.
-- **Q6 thread.** Use `<aside class="thread" data-stage="N">` with an empty `div.thread-table`. Stage texts and M/D/I tags live in `data.js` `thread.q6.stages`.
+- **Q6 thread.** Use `<aside class="thread" data-stage="N">`; only `evidence.html#q6-end` adds an empty `div.thread-table`. Stage texts and M/D/I tags live in `data.js` `thread.q6.stages`.
 
 ## Glossary
 

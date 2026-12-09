@@ -528,7 +528,7 @@
           { id: "scandal-datafusion", crate: "scandal-datafusion", status: "live", note: "ScandalTableProvider / ScandalExec, multi-format; rules opt-in." }
         ] },
       { id: "duckdb", name: "DuckDB", status: "live", series: 2, crate: "scandal-duckdb",
-        note: "One integration. scandal_vortex, scandal_parquet and scandal_duckdb run on DuckDB's native table scan, read through DuckDB's FileSystem (remote paths need httpfs) and take its filter, projection and complex-filter pushdown; each query is one plan over lazily opened files, with no cache shared across queries. read_vortex selects the V1/V2/V3/V3+opt scan engine.",
+        note: "One integration. scandal_vortex, scandal_parquet and scandal_duckdb run on DuckDB's native table scan, read through DuckDB's FileSystem (remote paths need httpfs) and take its filter, projection and complex-filter pushdown; each query is one plan over lazily opened files; only Vortex footers are reused across queries. read_vortex selects the V1/V2/V3/V3+opt scan engine.",
         adapters: [
           { id: "scandal-duckdb", crate: "scandal-duckdb", status: "live", note: "Native table scan over every format; per-query scheduler, no cross-query cache." }
         ] },

@@ -1,6 +1,6 @@
 // Layout-stability probe for the explainer figures (runs in a browser, not node).
 // From any explainer page, in the devtools console or a browser-automation JS tool:
-//   await (await import("./tools/hover-probe.js")).probe(["plan", "io"], { widths: [1280, 375] })
+//   await (await import("./tools/hover-probe.js")).probe(["plan", "io"], { widths: [1280, 768, 375] })
 // For each page and width it loads the page in a hidden same-origin iframe, then for every figure
 // and every control state (each .seg button, each .btn) hovers every hover target and records the
 // height of the figure and of each of its children. A figure passes when no hover changes any
@@ -53,6 +53,17 @@ async function probePage(page, width) {
       if (c) { c.click(); await sleep(50); }
       await hoverAll(fig, W, track);
     }
+    // Sliders: min, middle and max of each range input.
+    for (const r of fig.querySelectorAll('.fig-controls input[type="range"]')) {
+      const lo = Number(r.min || 0), hi = Number(r.max || 100);
+      for (const v of [lo, (lo + hi) / 2, hi]) {
+        r.value = String(v);
+        r.dispatchEvent(new W.Event("input", { bubbles: true }));
+        r.dispatchEvent(new W.Event("change", { bubbles: true }));
+        await sleep(50);
+        await hoverAll(fig, W, track);
+      }
+    }
     const bad = Object.entries(delta).filter(([, v]) => v > 0.5).map(([k, v]) => `${k}+${Math.round(v)}`);
     out.push({ page, width, fig: fig.id, ok: !bad.length && !overflow, grows: bad.join(" "), readoutOverflow: Math.round(overflow) });
   }
@@ -60,7 +71,7 @@ async function probePage(page, width) {
   return out;
 }
 
-export async function probe(pages, { widths = [1280, 375] } = {}) {
+export async function probe(pages, { widths = [1280, 768, 375] } = {}) {
   const all = [];
   for (const p of pages) for (const w of widths) all.push(...(await probePage(p, w)));
   return all;
