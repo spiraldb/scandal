@@ -258,7 +258,7 @@ fn s3_parquet_16_level_nullable_structs_with_required_leaf_and_fast_1level_list(
         cur_field = Field::new(format!("s_{depth}"), DataType::Struct(fields), is_nullable);
     }
 
-    // 2. Also include a 2-bit dictionary-encoded `List<Int32>` column exercising `fast_list.rs`!
+    // 2. Also include a 2-bit dictionary-encoded `List<Int32>` column!
     let item_f = Arc::new(Field::new("item", DataType::Int32, false));
     let list_elems = Arc::new(Int32Array::from_iter_values(
         (0..(rows * 64)).map(|i| i32::try_from(i % 3).unwrap_or(0)),
@@ -743,5 +743,57 @@ fn differential_map_and_fixed_size_binary_flat_and_nested_vs_oracle() -> VortexR
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn shared_list_shell_preserves_all_invalid_validity_on_sibling_hit() -> VortexResult<()> {
+    use vortex_array::arrays::{ListArray, PrimitiveArray};
+    use vortex_array::validity::Validity;
+    use vortex_buffer::Buffer;
+
+    let mut ctx = vortex_array::ExecutionCtx::new(vortex_session::VortexSession::empty());
+    let elements =
+        PrimitiveArray::new(Buffer::from(Vec::<i32>::new()), Validity::NonNullable).into_array();
+    let offsets =
+        PrimitiveArray::new(Buffer::from(vec![0i32; 5]), Validity::NonNullable).into_array();
+    let leaf0 = ListArray::try_new(
+        elements.clone(),
+        offsets.clone(),
+        Validity::AllInvalid,
+        &mut ctx,
+    )?
+    .into_array();
+    let leaf1 = ListArray::try_new(elements, offsets, Validity::AllInvalid, &mut ctx)?.into_array();
+
+    let mut col_cache = scandal::morsel::ColumnCache::default();
+    let rows = scandal::plan::RowSet::from_range(0..4);
+    let stats = super::DremelCacheStats::default();
+
+    let out0 = super::apply_shared_list_shell(
+        leaf0,
+        super::ShellCacheCtx {
+            col_cache: &mut col_cache,
+            rows: &rows,
+            offsets_tag: 1,
+            validity_tag: 2,
+            stats: &stats,
+        },
+    )?;
+    let out1 = super::apply_shared_list_shell(
+        leaf1,
+        super::ShellCacheCtx {
+            col_cache: &mut col_cache,
+            rows: &rows,
+            offsets_tag: 1,
+            validity_tag: 2,
+            stats: &stats,
+        },
+    )?;
+
+    assert_eq!(stats.misses(), 1);
+    assert_eq!(stats.hits(), 1);
+    assert_eq!(out0.valid_count(&mut ctx)?, 0);
+    assert_eq!(out1.valid_count(&mut ctx)?, 0);
     Ok(())
 }

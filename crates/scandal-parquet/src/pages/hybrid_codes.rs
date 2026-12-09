@@ -1,4 +1,4 @@
-//! Pure-Rust Parquet Hybrid RLE / BitPack block decoder (with aarch64 NEON 12-bit & 14-bit fast paths)
+//! Pure-Rust Parquet Hybrid RLE / BitPack block decoder (with aarch64 NEON & fast word unpackers)
 //! and flat definition-level validity splitter (including single-present-run 0-alloc fast path).
 
 use std::mem::MaybeUninit;
@@ -7,7 +7,7 @@ use bytes::Bytes;
 use parquet::basic::Encoding;
 use parquet::column::page::Page;
 use vortex_array::validity::Validity;
-use vortex_buffer::{BitBuffer, BitBufferMut, Buffer, BufferMut};
+use vortex_buffer::{BitBuffer, Buffer, BufferMut};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
 /// Decoded validity representation of a flat Parquet data page (`max_rep_level == 0`).
@@ -285,6 +285,17 @@ impl HybridRleDecoder {
     /// Decodes `count` dictionary indices of `bit_width` (`0..=32`) from a Parquet Hybrid RLE stream
     /// directly into an aligned Vortex `Buffer<u32>`.
     pub fn decode_u32(input: &[u8], bit_width: u8, count: usize) -> VortexResult<Buffer<u32>> {
+        Self::decode_u32_checked(input, bit_width, count, None)
+    }
+
+    /// Decodes `count` dictionary indices of `bit_width` (`0..=32`) directly into an aligned Vortex
+    /// `Buffer<u32>`, validating `code < dict_len` during unpacking with zero extra memory passes!
+    pub fn decode_u32_checked(
+        input: &[u8],
+        bit_width: u8,
+        count: usize,
+        dict_len: Option<usize>,
+    ) -> VortexResult<Buffer<u32>> {
         vortex_ensure!(
             bit_width <= 32,
             "Invalid Parquet dictionary bit_width {bit_width} (must be <= 32)"
@@ -294,15 +305,28 @@ impl HybridRleDecoder {
         }
         let mut out = BufferMut::<u32>::with_capacity(count);
         if bit_width == 0 {
+            if let Some(dlen) = dict_len {
+                vortex_ensure!(dlen > 0, "Empty Parquet dictionary with non-null code 0");
+            }
             out.push_n(0u32, count);
             return Ok(out.freeze());
         }
 
         let width = usize::from(bit_width);
         let dst = &mut out.spare_capacity_mut()[..count];
-        Self::decode_u32_into(input, width, dst)?;
-        // SAFETY: `decode_u32_into` returns `Ok(())` only after initializing every slot in `dst` (`0..count`).
+        let or_mask = Self::decode_u32_into(input, width, dst)?;
+        // SAFETY: `decode_u32_into` returns `Ok` only after initializing every slot in `dst` (`0..count`).
         unsafe { out.set_len(count) };
+        if let Some(dlen) = dict_len
+            && (usize::try_from(or_mask).unwrap_or(usize::MAX)) >= dlen
+        {
+            for &c in out.as_slice() {
+                vortex_ensure!(
+                    (usize::try_from(c).unwrap_or(usize::MAX)) < dlen,
+                    "Parquet dictionary code {c} exceeds dictionary length {dlen}"
+                );
+            }
+        }
         Ok(out.freeze())
     }
 
@@ -332,170 +356,19 @@ impl HybridRleDecoder {
         let base_len = out.len();
         out.reserve(count);
         let dst = &mut out.spare_capacity_mut()[..count];
-        Self::decode_u32_into(input, usize::from(bit_width), dst)?;
+        let or_mask = Self::decode_u32_into(input, usize::from(bit_width), dst)?;
         // SAFETY: `decode_u32_into` initialized all `count` slots in `dst`.
         unsafe { out.set_len(base_len + count) };
-        if let Some(dlen) = dict_len {
-            let mut max_c = 0u32;
+        if let Some(dlen) = dict_len
+            && (usize::try_from(or_mask).unwrap_or(usize::MAX)) >= dlen
+        {
             for &c in &out.as_slice()[base_len..(base_len + count)] {
-                max_c |= c;
-            }
-            if (usize::try_from(max_c).unwrap_or(usize::MAX)) >= dlen {
-                for &c in &out.as_slice()[base_len..(base_len + count)] {
-                    vortex_ensure!(
-                        (usize::try_from(c).unwrap_or(usize::MAX)) < dlen,
-                        "Parquet dictionary index {c} out of bounds (dict_len = {dlen})"
-                    );
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Decodes `count` dictionary indices of `bit_width` (`0..=32`) and gathers `dict[code]`
-    /// directly into `out` in a single pass with zero heap intermediate `u32` allocation!
-    pub fn decode_gather_append<T: Copy>(
-        mut input: &[u8],
-        bit_width: u8,
-        count: usize,
-        dict: &[T],
-        out: &mut BufferMut<T>,
-    ) -> VortexResult<()> {
-        vortex_ensure!(
-            bit_width <= 32,
-            "Invalid Parquet dictionary bit_width {bit_width} (must be <= 32)"
-        );
-        if count == 0 {
-            return Ok(());
-        }
-        vortex_ensure!(
-            !dict.is_empty(),
-            "Parquet dictionary is empty while decoding {count} non-null values"
-        );
-        if bit_width == 0 {
-            out.push_n(dict[0], count);
-            return Ok(());
-        }
-
-        let base_len = out.len();
-        out.reserve(count);
-        let mut output = &mut out.spare_capacity_mut()[..count];
-        let width = usize::from(bit_width);
-        let dict_len = dict.len();
-
-        while !output.is_empty() {
-            let header = Self::read_uleb_u32(&mut input)
-                .ok_or_else(|| vortex_err!("Truncated Hybrid RLE run header"))?;
-            let run = usize::try_from(header >> 1)
-                .map_err(|_| vortex_err!("Hybrid RLE run count overflow"))?;
-            vortex_ensure!(run > 0, "Zero-length Hybrid RLE run");
-
-            if (header & 1) == 0 {
-                let val_bytes = width.div_ceil(8);
-                let raw = input
-                    .get(..val_bytes)
-                    .ok_or_else(|| vortex_err!("Truncated Hybrid RLE repeated value"))?;
-                let code = match val_bytes {
-                    0 => 0,
-                    1 => u32::from(raw[0]),
-                    2 => u32::from(u16::from_le_bytes([raw[0], raw[1]])),
-                    3 => u32::from(raw[0]) | (u32::from(raw[1]) << 8) | (u32::from(raw[2]) << 16),
-                    4 => u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
-                    _ => vortex_bail!("Invalid Hybrid RLE byte width {val_bytes}"),
-                };
-                let idx = usize::try_from(code).unwrap_or(usize::MAX);
-                let &mapped = dict.get(idx).ok_or_else(|| {
-                    vortex_err!("Parquet dictionary index {code} out of bounds (len={dict_len})")
-                })?;
-                input = &input[val_bytes..];
-                let n = run.min(output.len());
-                let (head, rest) = output.split_at_mut(n);
-                head.fill(MaybeUninit::new(mapped));
-                output = rest;
-            } else {
-                let run_values = run
-                    .checked_mul(8)
-                    .ok_or_else(|| vortex_err!("Hybrid RLE bitpack value count overflow"))?;
-                let take = run_values.min(output.len());
-                let nominal_bytes = run
-                    .checked_mul(width)
-                    .ok_or_else(|| vortex_err!("Hybrid RLE bitpack byte length overflow"))?;
-                let required_bytes = (take * width).div_ceil(8);
                 vortex_ensure!(
-                    input.len() >= required_bytes,
-                    "Truncated Hybrid RLE bitpack payload: need {required_bytes} bytes, have {}",
-                    input.len()
+                    (usize::try_from(c).unwrap_or(usize::MAX)) < dlen,
+                    "Parquet dictionary index {c} out of bounds (dict_len = {dlen})"
                 );
-                let consume = nominal_bytes.min(input.len());
-                let mut packed = &input[..consume];
-                input = &input[consume..];
-
-                let (head, rest) = output.split_at_mut(take);
-                let (blocks, tail) = head.as_chunks_mut::<32>();
-                let block_bytes = width * 4;
-                let mut codes_buf = [MaybeUninit::<u32>::uninit(); 32];
-
-                for block in blocks {
-                    if packed.len() >= block_bytes {
-                        Self::unpack_block(packed, &mut codes_buf, width);
-                        packed = &packed[block_bytes..];
-                    } else {
-                        let mut padded = [0u8; 128];
-                        padded[..packed.len()].copy_from_slice(packed);
-                        Self::unpack_block(&padded, &mut codes_buf, width);
-                        packed = &[];
-                    }
-                    let mut max_code = 0u32;
-                    // SAFETY: `unpack_block` initializes all 32 entries of `codes_buf`.
-                    let codes: &[u32; 32] = unsafe { &*codes_buf.as_ptr().cast::<[u32; 32]>() };
-                    for &c in codes {
-                        max_code |= c;
-                    }
-                    if (usize::try_from(max_code).unwrap_or(usize::MAX)) < dict_len {
-                        for i in 0..32 {
-                            // SAFETY: `codes[i] <= max_code < dict_len`.
-                            let v = unsafe {
-                                *dict.get_unchecked(usize::try_from(codes[i]).unwrap_or(0))
-                            };
-                            block[i].write(v);
-                        }
-                    } else {
-                        for i in 0..32 {
-                            let idx = usize::try_from(codes[i]).unwrap_or(usize::MAX);
-                            let &v = dict.get(idx).ok_or_else(|| {
-                                vortex_err!(
-                                    "Parquet dictionary index {} out of bounds (len={dict_len})",
-                                    codes[i]
-                                )
-                            })?;
-                            block[i].write(v);
-                        }
-                    }
-                }
-                if !tail.is_empty() {
-                    let tail_bytes = (tail.len() * width).div_ceil(8);
-                    let copy_len = tail_bytes.min(packed.len());
-                    let mut padded = [0u8; 128];
-                    padded[..copy_len].copy_from_slice(&packed[..copy_len]);
-                    Self::unpack_block(&padded, &mut codes_buf, width);
-                    // SAFETY: `unpack_block` initializes all 32 entries of `codes_buf`.
-                    let codes: &[u32; 32] = unsafe { &*codes_buf.as_ptr().cast::<[u32; 32]>() };
-                    for (dst_slot, &c) in tail.iter_mut().zip(codes.iter()) {
-                        let idx = usize::try_from(c).unwrap_or(usize::MAX);
-                        let &v = dict.get(idx).ok_or_else(|| {
-                            vortex_err!(
-                                "Parquet dictionary index {c} out of bounds (len={dict_len})"
-                            )
-                        })?;
-                        dst_slot.write(v);
-                    }
-                }
-                output = rest;
             }
         }
-
-        // SAFETY: every slot in `0..count` was initialized above before exiting the loop.
-        unsafe { out.set_len(base_len + count) };
         Ok(())
     }
 
@@ -562,38 +435,12 @@ impl HybridRleDecoder {
         Ok((valid, present))
     }
 
-    /// Decodes `count` booleans from a Parquet `Encoding::RLE` boolean data stream (4B length prefix
-    /// + 1-bit Hybrid RLE stream) directly into a Vortex [`BitBuffer`].
-    pub fn decode_rle_bool_data(input: &[u8], count: usize) -> VortexResult<BitBuffer> {
-        if count == 0 {
-            return Ok(BitBuffer::empty());
-        }
-        let Some(len_bytes) = input.first_chunk::<4>() else {
-            vortex_bail!("Truncated Parquet RLE boolean length prefix");
-        };
-        let byte_len = usize::try_from(u32::from_le_bytes(*len_bytes))
-            .map_err(|e| vortex_err!("RLE boolean byte_len overflow: {e}"))?;
-        let end = 4usize
-            .checked_add(byte_len)
-            .ok_or_else(|| vortex_err!("RLE boolean end overflow"))?;
-        vortex_ensure!(
-            end <= input.len(),
-            "RLE boolean stream ({end}) exceeds page buffer ({})",
-            input.len()
-        );
-        let (bools, _) = Self::decode_bool_levels(&input[4..end], count)?;
-        let mut bits = BitBufferMut::with_capacity(count);
-        for b in bools {
-            bits.append(b);
-        }
-        Ok(bits.freeze())
-    }
-
     fn decode_u32_into(
         mut input: &[u8],
         width: usize,
         mut output: &mut [MaybeUninit<u32>],
-    ) -> VortexResult<()> {
+    ) -> VortexResult<u32> {
+        let mut or_mask = 0u32;
         while !output.is_empty() {
             let header = Self::read_uleb_u32(&mut input)
                 .ok_or_else(|| vortex_err!("Truncated Hybrid RLE run header"))?;
@@ -616,6 +463,9 @@ impl HybridRleDecoder {
                 };
                 input = &input[val_bytes..];
                 let n = run.min(output.len());
+                if n > 0 {
+                    or_mask |= value;
+                }
                 let (head, rest) = output.split_at_mut(n);
                 head.fill(MaybeUninit::new(value));
                 output = rest;
@@ -642,13 +492,13 @@ impl HybridRleDecoder {
                 let block_bytes = width * 4;
                 for block in blocks {
                     if packed.len() >= block_bytes {
-                        Self::unpack_block(packed, block, width);
+                        or_mask |= Self::unpack_block(packed, block, width);
                         packed = &packed[block_bytes..];
                     } else {
                         // Writer omitted unused trailing padding on final 32-code block.
                         let mut padded = [0u8; 128];
                         padded[..packed.len()].copy_from_slice(packed);
-                        Self::unpack_block(&padded, block, width);
+                        or_mask |= Self::unpack_block(&padded, block, width);
                         packed = &[];
                     }
                 }
@@ -658,13 +508,18 @@ impl HybridRleDecoder {
                     let mut padded = [0u8; 128];
                     padded[..copy_len].copy_from_slice(&packed[..copy_len]);
                     let mut decoded = [MaybeUninit::uninit(); 32];
-                    Self::unpack_block(&padded, &mut decoded, width);
+                    let _ = Self::unpack_block(&padded, &mut decoded, width);
+                    // SAFETY: `unpack_block` initialized all 32 entries of `decoded`.
+                    let codes: &[u32; 32] = unsafe { &*decoded.as_ptr().cast::<[u32; 32]>() };
+                    for &c in &codes[..tail.len()] {
+                        or_mask |= c;
+                    }
                     tail.copy_from_slice(&decoded[..tail.len()]);
                 }
                 output = rest;
             }
         }
-        Ok(())
+        Ok(or_mask)
     }
 
     #[inline]
@@ -689,55 +544,284 @@ impl HybridRleDecoder {
         None
     }
 
-    fn unpack_block(input: &[u8], output: &mut [MaybeUninit<u32>; 32], width: usize) {
+    fn unpack_block(input: &[u8], output: &mut [MaybeUninit<u32>; 32], width: usize) -> u32 {
         macro_rules! dispatch {
             ($($w:literal),*) => {
                 match width {
                     $($w => Self::unpack_const::<$w>(input, output),)*
-                    _ => output.fill(MaybeUninit::new(0)),
+                    _ => {
+                        output.fill(MaybeUninit::new(0));
+                        0
+                    }
                 }
             };
         }
         dispatch!(
             0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
             24, 25, 26, 27, 28, 29, 30, 31, 32
-        );
+        )
     }
 
-    fn unpack_const<const WIDTH: usize>(input: &[u8], output: &mut [MaybeUninit<u32>; 32]) {
-        #[cfg(all(
-            target_arch = "aarch64",
-            target_endian = "little",
-            target_feature = "neon"
-        ))]
-        if WIDTH == 12 && input.len() >= 48 {
-            // SAFETY: compiled only for little-endian aarch64 NEON and `input.len() >= 48` is checked.
-            unsafe { neon::unpack_12(input, output) };
-            return;
-        }
-        #[cfg(all(
-            target_arch = "aarch64",
-            target_endian = "little",
-            target_feature = "neon"
-        ))]
-        if WIDTH == 14 && input.len() >= 56 {
-            // SAFETY: compiled only for little-endian aarch64 NEON and `input.len() >= 56` is checked.
-            unsafe { neon::unpack_14(input, output) };
-            return;
-        }
+    fn unpack_const<const WIDTH: usize>(input: &[u8], output: &mut [MaybeUninit<u32>; 32]) -> u32 {
         if WIDTH == 0 {
             output.fill(MaybeUninit::new(0));
-            return;
+            return 0;
         }
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon"
+        ))]
+        {
+            if WIDTH == 8 && input.len() >= 32 {
+                // SAFETY: compiled only for little-endian aarch64 NEON and `input.len() >= 32` is checked.
+                return unsafe { neon::unpack_8(input, output) };
+            }
+            if WIDTH == 12 && input.len() >= 48 {
+                // SAFETY: compiled only for little-endian aarch64 NEON and `input.len() >= 48` is checked.
+                return unsafe { neon::unpack_12(input, output) };
+            }
+            if WIDTH == 14 && input.len() >= 56 {
+                // SAFETY: compiled only for little-endian aarch64 NEON and `input.len() >= 56` is checked.
+                return unsafe { neon::unpack_14(input, output) };
+            }
+            if WIDTH == 16 && input.len() >= 64 {
+                // SAFETY: compiled only for little-endian aarch64 NEON and `input.len() >= 64` is checked.
+                return unsafe { neon::unpack_16(input, output) };
+            }
+            if (7..=24).contains(&WIDTH) && input.len() >= WIDTH * 4 {
+                // SAFETY: compiled only for little-endian aarch64 NEON and `input.len() >= WIDTH * 4` is checked.
+                return unsafe { neon::unpack_7_to_24::<WIDTH>(input, output) };
+            }
+        }
+
+        // Fast single-load register shift unpackers for the hottest TPC-H dictionary bit-widths!
+        if WIDTH == 1 && input.len() >= 4 {
+            let w = u32::from_le_bytes([input[0], input[1], input[2], input[3]]);
+            let mut acc = 0u32;
+            for (i, slot) in output.iter_mut().enumerate() {
+                let v = (w >> i) & 1;
+                acc |= v;
+                slot.write(v);
+            }
+            return acc;
+        }
+        if WIDTH == 2 && input.len() >= 8 {
+            let w = u64::from_le_bytes([
+                input[0], input[1], input[2], input[3], input[4], input[5], input[6], input[7],
+            ]);
+            let mut acc = 0u32;
+            for (i, slot) in output.iter_mut().enumerate() {
+                let v = u32::try_from((w >> (i * 2)) & 0x3).unwrap_or(0);
+                acc |= v;
+                slot.write(v);
+            }
+            return acc;
+        }
+        if WIDTH == 3 && input.len() >= 12 {
+            let lo = u64::from_le_bytes([
+                input[0], input[1], input[2], input[3], input[4], input[5], input[6], input[7],
+            ]);
+            let hi = u32::from_le_bytes([input[8], input[9], input[10], input[11]]);
+            let w = u128::from(lo) | (u128::from(hi) << 64);
+            let mut acc = 0u32;
+            for (i, slot) in output.iter_mut().enumerate() {
+                let v = u32::try_from((w >> (i * 3)) & 0x7).unwrap_or(0);
+                acc |= v;
+                slot.write(v);
+            }
+            return acc;
+        }
+        if WIDTH == 4 && input.len() >= 16 {
+            let w0 = u64::from_le_bytes([
+                input[0], input[1], input[2], input[3], input[4], input[5], input[6], input[7],
+            ]);
+            let w1 = u64::from_le_bytes([
+                input[8], input[9], input[10], input[11], input[12], input[13], input[14],
+                input[15],
+            ]);
+            let mut acc = 0u32;
+            for (i, slot) in output[..16].iter_mut().enumerate() {
+                let v = u32::try_from((w0 >> (i * 4)) & 0xf).unwrap_or(0);
+                acc |= v;
+                slot.write(v);
+            }
+            for (i, slot) in output[16..].iter_mut().enumerate() {
+                let v = u32::try_from((w1 >> (i * 4)) & 0xf).unwrap_or(0);
+                acc |= v;
+                slot.write(v);
+            }
+            return acc;
+        }
+        if WIDTH == 5 && input.len() >= 20 {
+            let mut acc = 0u32;
+            for g in 0..4 {
+                let base = g * 5;
+                let w = u64::from(u32::from_le_bytes([
+                    input[base],
+                    input[base + 1],
+                    input[base + 2],
+                    input[base + 3],
+                ])) | (u64::from(input[base + 4]) << 32);
+                let out_base = g * 8;
+                for j in 0..8 {
+                    let v = u32::try_from((w >> (j * 5)) & 0x1f).unwrap_or(0);
+                    acc |= v;
+                    output[out_base + j].write(v);
+                }
+            }
+            return acc;
+        }
+        if WIDTH == 6 && input.len() >= 24 {
+            let mut acc = 0u32;
+            for g in 0..4 {
+                let base = g * 6;
+                let w = u64::from(u32::from_le_bytes([
+                    input[base],
+                    input[base + 1],
+                    input[base + 2],
+                    input[base + 3],
+                ])) | (u64::from(u16::from_le_bytes([input[base + 4], input[base + 5]]))
+                    << 32);
+                let out_base = g * 8;
+                for j in 0..8 {
+                    let v = u32::try_from((w >> (j * 6)) & 0x3f).unwrap_or(0);
+                    acc |= v;
+                    output[out_base + j].write(v);
+                }
+            }
+            return acc;
+        }
+        if WIDTH == 7 && input.len() >= 28 {
+            let mut acc = 0u32;
+            for g in 0..4 {
+                let base = g * 7;
+                let lo = u64::from(u32::from_le_bytes([
+                    input[base],
+                    input[base + 1],
+                    input[base + 2],
+                    input[base + 3],
+                ]));
+                let hi = (u64::from(input[base + 4]) << 32)
+                    | (u64::from(input[base + 5]) << 40)
+                    | (u64::from(input[base + 6]) << 48);
+                let w = lo | hi;
+                let out_base = g * 8;
+                for j in 0..8 {
+                    let v = u32::try_from((w >> (j * 7)) & 0x7f).unwrap_or(0);
+                    acc |= v;
+                    output[out_base + j].write(v);
+                }
+            }
+            return acc;
+        }
+        if WIDTH == 8 && input.len() >= 32 {
+            let mut acc = 0u32;
+            for (i, slot) in output.iter_mut().enumerate() {
+                let v = u32::from(input[i]);
+                acc |= v;
+                slot.write(v);
+            }
+            return acc;
+        }
+        if WIDTH == 15 && input.len() >= 60 {
+            let mut acc = 0u32;
+            for g in 0..4 {
+                let base = g * 15;
+                let lo = u64::from_le_bytes([
+                    input[base],
+                    input[base + 1],
+                    input[base + 2],
+                    input[base + 3],
+                    input[base + 4],
+                    input[base + 5],
+                    input[base + 6],
+                    input[base + 7],
+                ]);
+                let hi = u64::from(u32::from_le_bytes([
+                    input[base + 8],
+                    input[base + 9],
+                    input[base + 10],
+                    input[base + 11],
+                ])) | (u64::from(input[base + 12]) << 32)
+                    | (u64::from(input[base + 13]) << 40)
+                    | (u64::from(input[base + 14]) << 48);
+                let w = u128::from(lo) | (u128::from(hi) << 64);
+                let out_base = g * 8;
+                for j in 0..8 {
+                    let v = u32::try_from((w >> (j * 15)) & 0x7fff).unwrap_or(0);
+                    acc |= v;
+                    output[out_base + j].write(v);
+                }
+            }
+            return acc;
+        }
+        if WIDTH == 16 && input.len() >= 64 {
+            let mut acc = 0u32;
+            for (i, slot) in output.iter_mut().enumerate() {
+                let v = u32::from(u16::from_le_bytes([input[i * 2], input[i * 2 + 1]]));
+                acc |= v;
+                slot.write(v);
+            }
+            return acc;
+        }
+        if WIDTH == 17 && input.len() >= 68 {
+            let mut acc = 0u32;
+            for g in 0..8 {
+                let bit_base = g * 68;
+                let byte_off = bit_base / 8;
+                let bit_shift = bit_base % 8;
+                let lo = u64::from_le_bytes([
+                    input[byte_off],
+                    input[byte_off + 1],
+                    input[byte_off + 2],
+                    input[byte_off + 3],
+                    input[byte_off + 4],
+                    input[byte_off + 5],
+                    input[byte_off + 6],
+                    input[byte_off + 7],
+                ]);
+                let hi = if g < 7 {
+                    u16::from_le_bytes([input[byte_off + 8], input[byte_off + 9]])
+                } else {
+                    u16::from(input[byte_off + 8])
+                };
+                let w = (u128::from(lo) | (u128::from(hi) << 64)) >> bit_shift;
+                let out_base = g * 4;
+                for j in 0..4 {
+                    let v = u32::try_from((w >> (j * 17)) & 0x1_ffff).unwrap_or(0);
+                    acc |= v;
+                    output[out_base + j].write(v);
+                }
+            }
+            return acc;
+        }
+        if WIDTH == 24 && input.len() >= 96 {
+            let mut acc = 0u32;
+            for (i, slot) in output.iter_mut().enumerate() {
+                let b = i * 3;
+                let v = u32::from(input[b])
+                    | (u32::from(input[b + 1]) << 8)
+                    | (u32::from(input[b + 2]) << 16);
+                acc |= v;
+                slot.write(v);
+            }
+            return acc;
+        }
+
+        let mut acc = 0u32;
         macro_rules! slots {
             ($($idx:literal),*) => { $(
-                output[$idx].write(Self::unpack_one::<WIDTH, $idx>(input));
+                let v = Self::unpack_one::<WIDTH, $idx>(input);
+                acc |= v;
+                output[$idx].write(v);
             )* };
         }
         slots!(
             0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
             24, 25, 26, 27, 28, 29, 30, 31
         );
+        acc
     }
 
     #[inline(always)]
@@ -772,20 +856,74 @@ impl HybridRleDecoder {
 ))]
 mod neon {
     use std::arch::aarch64::{
-        vaddq_u8, vandq_u16, vandq_u32, vdupq_n_u8, vdupq_n_u16, vdupq_n_u32, vget_low_u16,
-        vld1q_s16, vld1q_s32, vld1q_u8, vmovl_high_u16, vmovl_u16, vqtbl1q_u8,
-        vreinterpretq_u16_u8, vreinterpretq_u32_u8, vshlq_u16, vshlq_u32, vst1q_u32,
+        vaddq_u8, vandq_u16, vandq_u32, vdupq_n_u8, vdupq_n_u16, vdupq_n_u32, vget_low_u8,
+        vget_low_u16, vld1q_s16, vld1q_s32, vld1q_u8, vld1q_u16, vmaxvq_u8, vmaxvq_u16, vmaxvq_u32,
+        vmovl_high_u8, vmovl_high_u16, vmovl_u8, vmovl_u16, vorrq_u8, vorrq_u16, vorrq_u32,
+        vqtbl1q_u8, vreinterpretq_u16_u8, vreinterpretq_u32_u8, vshlq_u16, vshlq_u32, vst1q_u32,
     };
     use std::mem::MaybeUninit;
 
     #[target_feature(enable = "neon")]
-    pub(super) unsafe fn unpack_12(input: &[u8], output: &mut [MaybeUninit<u32>; 32]) {
+    pub(super) unsafe fn unpack_8(input: &[u8], output: &mut [MaybeUninit<u32>; 32]) -> u32 {
+        // SAFETY: `input.len() >= 32` and `output` has 32 writable `u32` slots.
+        unsafe {
+            let b0 = vld1q_u8(input.as_ptr());
+            let b1 = vld1q_u8(input.as_ptr().add(16));
+            let or_b = vorrq_u8(b0, b1);
+
+            let lo0 = vmovl_u8(vget_low_u8(b0));
+            let hi0 = vmovl_high_u8(b0);
+            let lo1 = vmovl_u8(vget_low_u8(b1));
+            let hi1 = vmovl_high_u8(b1);
+
+            let out_ptr = output.as_mut_ptr().cast::<u32>();
+            vst1q_u32(out_ptr, vmovl_u16(vget_low_u16(lo0)));
+            vst1q_u32(out_ptr.add(4), vmovl_high_u16(lo0));
+            vst1q_u32(out_ptr.add(8), vmovl_u16(vget_low_u16(hi0)));
+            vst1q_u32(out_ptr.add(12), vmovl_high_u16(hi0));
+            vst1q_u32(out_ptr.add(16), vmovl_u16(vget_low_u16(lo1)));
+            vst1q_u32(out_ptr.add(20), vmovl_high_u16(lo1));
+            vst1q_u32(out_ptr.add(24), vmovl_u16(vget_low_u16(hi1)));
+            vst1q_u32(out_ptr.add(28), vmovl_high_u16(hi1));
+
+            u32::from(vmaxvq_u8(or_b))
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn unpack_16(input: &[u8], output: &mut [MaybeUninit<u32>; 32]) -> u32 {
+        // SAFETY: `input.len() >= 64` and `output` has 32 writable `u32` slots.
+        unsafe {
+            let in_ptr = input.as_ptr().cast::<u16>();
+            let w0 = vld1q_u16(in_ptr);
+            let w1 = vld1q_u16(in_ptr.add(8));
+            let w2 = vld1q_u16(in_ptr.add(16));
+            let w3 = vld1q_u16(in_ptr.add(24));
+            let or_w = vorrq_u16(vorrq_u16(w0, w1), vorrq_u16(w2, w3));
+
+            let out_ptr = output.as_mut_ptr().cast::<u32>();
+            vst1q_u32(out_ptr, vmovl_u16(vget_low_u16(w0)));
+            vst1q_u32(out_ptr.add(4), vmovl_high_u16(w0));
+            vst1q_u32(out_ptr.add(8), vmovl_u16(vget_low_u16(w1)));
+            vst1q_u32(out_ptr.add(12), vmovl_high_u16(w1));
+            vst1q_u32(out_ptr.add(16), vmovl_u16(vget_low_u16(w2)));
+            vst1q_u32(out_ptr.add(20), vmovl_high_u16(w2));
+            vst1q_u32(out_ptr.add(24), vmovl_u16(vget_low_u16(w3)));
+            vst1q_u32(out_ptr.add(28), vmovl_high_u16(w3));
+
+            u32::from(vmaxvq_u16(or_w))
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn unpack_12(input: &[u8], output: &mut [MaybeUninit<u32>; 32]) -> u32 {
         let gather = [0u8, 1, 1, 2, 3, 4, 4, 5, 6, 7, 7, 8, 9, 10, 10, 11];
         let shifts = [0i16, -4, 0, -4, 0, -4, 0, -4];
         // SAFETY: fixed 16-byte stack arrays; unaligned NEON loads.
         let (gather_v, shifts_v) =
             unsafe { (vld1q_u8(gather.as_ptr()), vld1q_s16(shifts.as_ptr())) };
         let mask = vdupq_n_u16(0x0fff);
+        let mut or_acc = vdupq_n_u16(0);
 
         macro_rules! block12 {
             ($in_off:literal, $out_off:literal, $g:expr) => {{
@@ -795,6 +933,7 @@ mod neon {
                     let bytes = vld1q_u8(input.as_ptr().add($in_off));
                     let windows = vreinterpretq_u16_u8(vqtbl1q_u8(bytes, $g));
                     let codes = vandq_u16(vshlq_u16(windows, shifts_v), mask);
+                    or_acc = vorrq_u16(or_acc, codes);
                     vst1q_u32(
                         output.as_mut_ptr().cast::<u32>().add($out_off),
                         vmovl_u16(vget_low_u16(codes)),
@@ -811,10 +950,11 @@ mod neon {
         block12!(12, 8, gather_v);
         block12!(24, 16, gather_v);
         block12!(32, 24, vaddq_u8(gather_v, vdupq_n_u8(4)));
+        u32::from(vmaxvq_u16(or_acc))
     }
 
     #[target_feature(enable = "neon")]
-    pub(super) unsafe fn unpack_14(input: &[u8], output: &mut [MaybeUninit<u32>; 32]) {
+    pub(super) unsafe fn unpack_14(input: &[u8], output: &mut [MaybeUninit<u32>; 32]) -> u32 {
         let gather = [0u8, 1, 0, 0, 1, 2, 3, 0, 3, 4, 5, 0, 5, 6, 0, 0];
         let shifts = [0i32, -6, -4, -2];
         // SAFETY: fixed 16-byte stack arrays; unaligned NEON loads.
@@ -822,6 +962,7 @@ mod neon {
             unsafe { (vld1q_u8(gather.as_ptr()), vld1q_s32(shifts.as_ptr())) };
         let mask = vdupq_n_u32(0x3fff);
         let next_v = vaddq_u8(gather_v, vdupq_n_u8(7));
+        let mut or_acc = vdupq_n_u32(0);
 
         macro_rules! block14 {
             ($in_off:literal, $out_off:literal, $first:expr, $second:expr) => {{
@@ -831,14 +972,11 @@ mod neon {
                     let bytes = vld1q_u8(input.as_ptr().add($in_off));
                     let f = vreinterpretq_u32_u8(vqtbl1q_u8(bytes, $first));
                     let s = vreinterpretq_u32_u8(vqtbl1q_u8(bytes, $second));
-                    vst1q_u32(
-                        output.as_mut_ptr().cast::<u32>().add($out_off),
-                        vandq_u32(vshlq_u32(f, shifts_v), mask),
-                    );
-                    vst1q_u32(
-                        output.as_mut_ptr().cast::<u32>().add($out_off + 4),
-                        vandq_u32(vshlq_u32(s, shifts_v), mask),
-                    );
+                    let c0 = vandq_u32(vshlq_u32(f, shifts_v), mask);
+                    let c1 = vandq_u32(vshlq_u32(s, shifts_v), mask);
+                    or_acc = vorrq_u32(or_acc, vorrq_u32(c0, c1));
+                    vst1q_u32(output.as_mut_ptr().cast::<u32>().add($out_off), c0);
+                    vst1q_u32(output.as_mut_ptr().cast::<u32>().add($out_off + 4), c1);
                 }
             }};
         }
@@ -852,5 +990,132 @@ mod neon {
             vaddq_u8(gather_v, vdupq_n_u8(2)),
             vaddq_u8(next_v, vdupq_n_u8(2))
         );
+        vmaxvq_u32(or_acc)
+    }
+
+    const fn make_window_offsets<const WIDTH: usize>() -> [usize; 8] {
+        let total = WIDTH * 4;
+        let max_off = total.saturating_sub(16);
+        let mut offs = [0usize; 8];
+        let mut g = 0;
+        while g < 8 {
+            let start = (g * 4 * WIDTH) / 8;
+            offs[g] = if start > max_off { max_off } else { start };
+            g += 1;
+        }
+        offs
+    }
+
+    const fn make_window_shuffles<const WIDTH: usize>() -> [[u8; 16]; 8] {
+        let offs = make_window_offsets::<WIDTH>();
+        let total = WIDTH * 4;
+        let mut shufs = [[0xffu8; 16]; 8];
+        if WIDTH < 7 || WIDTH > 24 {
+            return shufs;
+        }
+        let mut g = 0;
+        while g < 8 {
+            let win_off = offs[g];
+            let mut lane = 0;
+            while lane < 4 {
+                let idx = g * 4 + lane;
+                let byte_start = (idx * WIDTH) / 8;
+                let mut b = 0;
+                while b < 4 {
+                    let abs_b = byte_start + b;
+                    if abs_b < total {
+                        // `abs_b - win_off` is guaranteed in `0..16` for all `WIDTH in 7..=24`
+                        // because `4 * 24 = 96` bits spans at most 13 bytes (`<= 16`).
+                        #[expect(clippy::cast_possible_truncation)]
+                        {
+                            shufs[g][lane * 4 + b] = (abs_b - win_off) as u8;
+                        }
+                    }
+                    b += 1;
+                }
+                lane += 1;
+            }
+            g += 1;
+        }
+        shufs
+    }
+
+    const fn make_window_shifts<const WIDTH: usize>() -> [[i32; 4]; 8] {
+        let mut shifts = [[0i32; 4]; 8];
+        if WIDTH == 0 {
+            return shifts;
+        }
+        let mut g = 0;
+        while g < 8 {
+            let mut lane = 0;
+            while lane < 4 {
+                let idx = g * 4 + lane;
+                #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                {
+                    shifts[g][lane] = -(((idx * WIDTH) % 8) as i32);
+                }
+                lane += 1;
+            }
+            g += 1;
+        }
+        shifts
+    }
+
+    const fn make_width_mask<const WIDTH: usize>() -> u32 {
+        if WIDTH == 0 {
+            0
+        } else if WIDTH >= 32 {
+            u32::MAX
+        } else {
+            (1u32 << WIDTH) - 1
+        }
+    }
+
+    /// General 4-lane NEON `vqtbl1q_u8` + `vshlq_u32` + `vandq_u32` unpacker for `WIDTH in 7..=24`
+    /// (covering `bw = 15` `l_orderkey` and `bw = 17` `l_partkey`/`o_custkey`/`l_extendedprice`!).
+    ///
+    /// Every code of `WIDTH <= 25` bits starting at bit offset `0..=7` within a 4-byte LE window
+    /// fits completely within 32 bits (`7 + 24 = 31 <= 32`), and every 4-code group (`<= 96` bits)
+    /// fits completely inside a single 16-byte `vld1q_u8` load clamped to `WIDTH * 4 - 16`!
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn unpack_7_to_24<const WIDTH: usize>(
+        input: &[u8],
+        output: &mut [MaybeUninit<u32>; 32],
+    ) -> u32 {
+        let offs = const { make_window_offsets::<WIDTH>() };
+        let shufs = const { make_window_shuffles::<WIDTH>() };
+        let shifts = const { make_window_shifts::<WIDTH>() };
+        let mask_scalar: u32 = const { make_width_mask::<WIDTH>() };
+
+        let mask = vdupq_n_u32(mask_scalar);
+        let mut or_acc = vdupq_n_u32(0);
+        let in_ptr = input.as_ptr();
+        let out_ptr = output.as_mut_ptr().cast::<u32>();
+
+        macro_rules! step4 {
+            ($g:literal) => {{
+                // SAFETY: `offs[$g] <= WIDTH * 4 - 16` and `input.len() >= WIDTH * 4`;
+                // `shufs[$g]` and `shifts[$g]` are 16-byte const arrays; `output` has 32 `u32` slots.
+                unsafe {
+                    let raw = vld1q_u8(in_ptr.add(offs[$g]));
+                    let tbl = vld1q_u8(shufs[$g].as_ptr());
+                    let sh = vld1q_s32(shifts[$g].as_ptr());
+                    let words = vreinterpretq_u32_u8(vqtbl1q_u8(raw, tbl));
+                    let codes = vandq_u32(vshlq_u32(words, sh), mask);
+                    or_acc = vorrq_u32(or_acc, codes);
+                    vst1q_u32(out_ptr.add($g * 4), codes);
+                }
+            }};
+        }
+
+        step4!(0);
+        step4!(1);
+        step4!(2);
+        step4!(3);
+        step4!(4);
+        step4!(5);
+        step4!(6);
+        step4!(7);
+        vmaxvq_u32(or_acc)
     }
 }

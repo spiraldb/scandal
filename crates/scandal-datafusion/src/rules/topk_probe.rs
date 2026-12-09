@@ -901,7 +901,8 @@ fn try_rewrite_topk_probe(
         scandal.clone_with_projection_and_row_address(kept_table_cols.clone(), true)?;
 
     // Attach best-first Top-K zone ordering onto Phase 1's narrow scan whenever the leading sort
-    // key is a simple column of a min/max-orderable type!
+    // key is a simple column of a min/max-orderable type AND cached zone bounds show non-trivial
+    // inter-zone separation (preserving multi-partition parallel Phase-1 scan on unsorted data!).
     let primary_sort = sort_exec.expr().first();
     if narrow_scandal.zone_sort_order().is_none()
         && let Some(lead_col_expr) =
@@ -909,6 +910,11 @@ fn try_rewrite_topk_probe(
         && let Some(&lead_tbl_idx) = orig_proj.get(lead_col_expr.index())
         && let Some(lead_field) = scandal.table_schema().fields().get(lead_tbl_idx)
         && supports_zone_order_type(lead_field.data_type())
+        && crate::rules::sort_elim::has_beneficial_topk_zone_separation(
+            &narrow_scandal,
+            FieldId(lead_tbl_idx),
+            primary_sort.options,
+        )
     {
         narrow_scandal = narrow_scandal.clone_with_zone_sort_and_partitions(
             FieldId(lead_tbl_idx),

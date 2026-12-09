@@ -53,39 +53,103 @@ pub struct VortexPlanBuilder {
 }
 
 impl VortexPlanBuilder {
-    /// Returns the natural `ChunkedLayout` row windows of `root` when the file already contains
-    /// `>= 16` natural chunks and no high-fanout nested lists (`max_fanout == 1`), so morsel
-    /// partitioning aligns 1-to-1 with `FlatLayout` segments without intra-segment sub-splitting.
+    /// Preserves natural `ChunkedLayout` row windows whenever `root` contains `>= 32` natural
+    /// chunks or `>= 2` natural chunks on a small table (`full_rows <= 131,072`) with no
+    /// high-fanout nested lists (`max_fanout == 1`), so morsel partitioning aligns 1-to-1 with
+    /// `FlatLayout` segments without starving 16-partition scans on medium tables.
     pub fn natural_chunk_windows(root: &LayoutRef) -> VortexResult<Option<Vec<Range<u64>>>> {
+        Self::natural_chunk_windows_for_cols(root, None)
+    }
+
+    /// Preserves natural `ChunkedLayout` row windows like [`Self::natural_chunk_windows`],
+    /// inspecting only the active columns selected by `cols` (rather than unconditionally unioning
+    /// columns `0..8`, which would mix unprojected variable-width string chunk boundaries into
+    /// fixed-width projections).
+    pub fn natural_chunk_windows_for_cols(
+        root: &LayoutRef,
+        cols: Option<&ColMask>,
+    ) -> VortexResult<Option<Vec<Range<u64>>>> {
+        const MAX_NATURAL_CHUNK_ROWS: u64 = 131_072;
+
         let full_rows = root.row_count();
         if full_rows == 0 || !root.dtype().is_struct() {
             return Ok(None);
         }
         let num_fields = root.nslots().saturating_sub(1);
-        let sample_fields = num_fields.min(8);
         let mut max_fanout = 1_u64;
         let mut has_list_col = false;
         let mut chunk_ends: Vec<u64> = Vec::new();
-        for idx in 0..sample_fields {
-            if let Some(field_layout) = root.slot(idx + 1)? {
-                inspect_field_splits(
-                    &field_layout,
-                    full_rows,
-                    &[FieldMask::All],
-                    &mut max_fanout,
-                    &mut has_list_col,
-                    &mut chunk_ends,
-                )?;
+
+        match cols.filter(|c| !c.is_all() && !c.is_empty()) {
+            Some(mask) => {
+                if let Some(indices) = mask.indices() {
+                    for &fid in indices.iter().take(16) {
+                        if fid.0 < num_fields
+                            && let Some(field_layout) = root.slot(fid.0 + 1)?
+                        {
+                            inspect_field_splits(
+                                &field_layout,
+                                full_rows,
+                                &[FieldMask::All],
+                                &mut max_fanout,
+                                &mut has_list_col,
+                                &mut chunk_ends,
+                            )?;
+                        }
+                    }
+                } else {
+                    let field_masks = mask.to_field_masks(root.dtype());
+                    let top_indices =
+                        FieldMaskOps::resolve_struct_indices(root.dtype(), &field_masks);
+                    let sf_opt = match root.dtype() {
+                        DType::Struct(sf, _) => Some(sf),
+                        _ => None,
+                    };
+                    for idx in top_indices.into_iter().take(16) {
+                        if idx < num_fields
+                            && let Some(field_layout) = root.slot(idx + 1)?
+                        {
+                            let sub_masks = sf_opt
+                                .and_then(|sf| sf.field_name(idx))
+                                .map(|name| {
+                                    FieldMaskOps::step(&field_masks, &Field::Name(name.clone()))
+                                })
+                                .filter(|m| !m.is_empty())
+                                .unwrap_or_else(|| vec![FieldMask::All]);
+                            inspect_field_splits(
+                                &field_layout,
+                                full_rows,
+                                &sub_masks,
+                                &mut max_fanout,
+                                &mut has_list_col,
+                                &mut chunk_ends,
+                            )?;
+                        }
+                    }
+                }
+            }
+            None => {
+                let sample_fields = num_fields.min(8);
+                for idx in 0..sample_fields {
+                    if let Some(field_layout) = root.slot(idx + 1)? {
+                        inspect_field_splits(
+                            &field_layout,
+                            full_rows,
+                            &[FieldMask::All],
+                            &mut max_fanout,
+                            &mut has_list_col,
+                            &mut chunk_ends,
+                        )?;
+                    }
+                }
             }
         }
+
         if max_fanout != 1 || chunk_ends.is_empty() {
             return Ok(None);
         }
         chunk_ends.sort_unstable();
         chunk_ends.dedup();
-        if chunk_ends.len() < 16 {
-            return Ok(None);
-        }
         let mut windows = Vec::with_capacity(chunk_ends.len() + 1);
         let mut cur = 0_u64;
         for &end in &chunk_ends {
@@ -97,7 +161,7 @@ impl VortexPlanBuilder {
         if cur < full_rows {
             windows.push(cur..full_rows);
         }
-        if windows.len() >= 16 {
+        if windows.len() >= 32 || (windows.len() >= 2 && full_rows <= MAX_NATURAL_CHUNK_ROWS) {
             Ok(Some(windows))
         } else {
             Ok(None)

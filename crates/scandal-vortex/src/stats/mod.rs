@@ -6,13 +6,26 @@ mod source;
 #[cfg(test)]
 mod tests;
 
+use std::future::poll_fn;
 use std::sync::Arc;
+use std::task::Poll;
 
-use vortex_error::{VortexResult, vortex_bail};
+use rustc_hash::FxHashMap;
+use vortex_array::VortexSessionExecute;
+use vortex_array::arrays::StructArray;
+use vortex_array::buffer::BufferHandle;
+use vortex_array::serde::SerializedArray;
+use vortex_error::{VortexResult, vortex_bail, vortex_err};
+use vortex_file::SegmentSpec;
+use vortex_layout::layouts::flat::FlatLayout;
 use vortex_layout::layouts::zoned::Zoned;
 use vortex_layout::{LayoutId, LayoutRef};
+use vortex_session::VortexSession;
 
-use scandal::plan::Plan;
+use scandal::io::{
+    ByteRead, ObjectId, Priority, ReadBatch, ReadBatchBuilder, ReadBatchStep, ReadTarget,
+};
+use scandal::plan::{IoCx, Plan};
 
 use crate::registry::{VortexLayoutLowerer, VortexLowerCx};
 
@@ -37,25 +50,25 @@ impl VortexLayoutLowerer for ZonedLowerer {
             return Ok(data);
         }
 
-        let zone_len = layout
-            .as_opt::<Zoned>()
-            .and_then(|z| z.zone_maps().first())
-            .map(|zm| u64::try_from(zm.zone_len()).unwrap_or(8192))
-            .unwrap_or(8192)
-            .max(1);
+        let Some(zoned) = layout.as_opt::<Zoned>() else {
+            vortex_bail!(
+                "expected vortex.zoned layout, got `{}`",
+                layout.encoding_id()
+            );
+        };
+        let Some(zone_map_spec) = zoned.zone_maps().first() else {
+            return Ok(data);
+        };
+        let Ok(zone_len) = u64::try_from(zone_map_spec.zone_len()) else {
+            return Ok(data);
+        };
+        if zone_len == 0 {
+            return Ok(data);
+        }
+        let aggregate_fns = Arc::clone(zone_map_spec.aggregate_fns());
         let row_count = data.row_count();
         let stats_layout = cx.shared_state().get_or_try_slot(layout, 1)?;
-        let aggregate_fns = cx.shared_state().get_or_init_zoned_agg_fns(layout);
-        let zone_base_idx = match cx.row_window() {
-            None => Some(0usize),
-            Some(win)
-                if win.start % zone_len == 0
-                    && (win.end == layout.row_count() || win.end % zone_len == 0) =>
-            {
-                usize::try_from(win.start / zone_len).ok()
-            }
-            Some(_) => None,
-        };
+        let zone_base_idx = compute_zone_base_idx(cx.row_window(), zone_len, layout.row_count());
 
         let evidence = Arc::new(VortexZoneSource::new(
             zone_len,
@@ -65,7 +78,6 @@ impl VortexLayoutLowerer for ZonedLowerer {
             aggregate_fns,
             zone_base_idx,
             stats_layout,
-            Arc::clone(cx.segments()),
             Arc::clone(cx.segment_map()),
             cx.object_id(),
             Arc::clone(cx.shared_state()),
@@ -86,9 +98,105 @@ impl VortexLayoutLowerer for LegacyStatsLowerer {
     }
 
     fn lower(&self, layout: &LayoutRef, cx: &VortexLowerCx<'_>) -> VortexResult<Arc<Plan>> {
-        let Some(data_layout) = layout.slot(0)? else {
+        let Some(data_layout) = cx.shared_state().get_or_try_slot(layout, 0)? else {
             vortex_bail!("LegacyStatsLayout missing data child slot 0");
         };
         cx.lower(&data_layout)
     }
+}
+
+fn compute_zone_base_idx(
+    row_window: Option<std::ops::Range<u64>>,
+    zone_len: u64,
+    full_rows: u64,
+) -> Option<usize> {
+    match row_window {
+        None => Some(0usize),
+        Some(win)
+            if win.start % zone_len == 0 && (win.end == full_rows || win.end % zone_len == 0) =>
+        {
+            usize::try_from(win.start / zone_len).ok()
+        }
+        Some(_) => None,
+    }
+}
+
+pub(super) fn decode_flat_stats_handle(
+    sl: &LayoutRef,
+    flat: &FlatLayout,
+    handle: BufferHandle,
+    session: &VortexSession,
+) -> VortexResult<StructArray> {
+    let nzones = usize::try_from(sl.row_count()).unwrap_or(0);
+    let parts = match flat.array_tree() {
+        Some(tree) => SerializedArray::from_flatbuffer_and_segment(tree.clone(), handle)?,
+        None => SerializedArray::try_from(handle)?,
+    };
+    let arr = parts.decode(sl.dtype(), nzones, flat.array_ctx(), session)?;
+    let mut exec_ctx = session.create_execution_ctx();
+    arr.execute::<StructArray>(&mut exec_ctx)
+}
+
+pub(super) fn stage_zone_read_batch(
+    io: &mut IoCx<'_>,
+    target: ReadTarget,
+    retain: bool,
+) -> ReadBatch {
+    let mut b = ReadBatchBuilder::with_capacity(1);
+    if retain {
+        b.add_fetch_retained(target, true);
+    } else {
+        b.add_fetch(target);
+    }
+    let batch = b.submit_into(io.session_mut(), Priority::Pioneer);
+    io.flush();
+    batch
+}
+
+pub(super) async fn await_zone_read_batch(batch: ReadBatch) -> VortexResult<BufferHandle> {
+    poll_fn(|cx| {
+        loop {
+            match batch.poll() {
+                ReadBatchStep::Ready(Ok(mut bufs)) => {
+                    return match bufs.pop() {
+                        Some(h) => Poll::Ready(Ok(h)),
+                        None => Poll::Ready(Err(vortex_err!("empty zone ReadBatch"))),
+                    };
+                }
+                ReadBatchStep::Ready(Err(err)) => return Poll::Ready(Err(vortex_err!("{err}"))),
+                ReadBatchStep::Blocked(waiter) => {
+                    if waiter.register(cx.waker().clone()) {
+                        continue;
+                    }
+                    return Poll::Pending;
+                }
+            }
+        }
+    })
+    .await
+}
+
+pub(super) async fn resolve_preloaded_or_fetch_segment(
+    raw_id: u32,
+    preloaded: &FxHashMap<u32, BufferHandle>,
+    segment_map: &[SegmentSpec],
+    object_id: ObjectId,
+    io: &mut IoCx<'_>,
+) -> VortexResult<Option<BufferHandle>> {
+    if let Some(pre) = preloaded.get(&raw_id) {
+        return Ok(Some(pre.clone()));
+    }
+    let Some(spec) = usize::try_from(raw_id)
+        .ok()
+        .and_then(|idx| segment_map.get(idx))
+    else {
+        return Ok(None);
+    };
+    let target = ReadTarget::new(
+        object_id,
+        ByteRead::range_aligned(spec.offset, spec.length, spec.alignment),
+    );
+    await_zone_read_batch(stage_zone_read_batch(io, target, false))
+        .await
+        .map(Some)
 }

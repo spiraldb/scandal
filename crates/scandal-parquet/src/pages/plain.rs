@@ -10,23 +10,27 @@ use std::sync::Arc;
 use bytes::Bytes;
 use parquet::basic::{Encoding, Type as PhysicalType};
 use parquet::column::page::Page;
+use parquet::data_type::{
+    BoolType, ByteArray, ByteArrayType, DoubleType, FixedLenByteArray, FixedLenByteArrayType,
+    FloatType, Int32Type, Int64Type, Int96,
+};
+use parquet::encodings::decoding::{
+    ByteStreamSplitDecoder, Decoder, DeltaBitPackDecoder, DeltaByteArrayDecoder,
+    DeltaLengthByteArrayDecoder, RleValueDecoder, VariableWidthByteStreamSplitDecoder,
+};
 use parquet::schema::types::ColumnDescPtr;
 use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::arrays::{
     BoolArray, DecimalArray, ExtensionArray, FixedSizeListArray, PrimitiveArray, VarBinArray,
     VarBinViewArray,
 };
-use vortex_array::builders::{ArrayBuilder, VarBinViewBuilder};
 use vortex_array::dtype::{DType, DecimalDType, DecimalType, Nullability, PType, i256};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, IntoArray};
 use vortex_buffer::{Alignment, BitBuffer, BitBufferMut, Buffer, BufferMut, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
-use super::hybrid_codes::{DefLevelSplitter, HybridRleDecoder, PageValidity};
-
-const JULIAN_DAY_OF_EPOCH: i64 = 2_440_588;
-const NANOS_PER_DAY: i64 = 86_400_000_000_000;
+use super::hybrid_codes::{DefLevelSplitter, PageValidity};
 
 /// Stateless direct Parquet-to-Vortex value page decoder.
 #[derive(Debug, Default)]
@@ -137,7 +141,24 @@ impl PlainDecoder {
                 // Zero-copy: Parquet PLAIN BOOLEAN is LSB-packed, identical to Vortex `BitBuffer`!
                 BitBuffer::new(ByteBuffer::from(values.slice(..byte_len)), present)
             }
-            Encoding::RLE => HybridRleDecoder::decode_rle_bool_data(values, present)?,
+            Encoding::RLE => {
+                if present == 0 {
+                    BitBuffer::empty()
+                } else {
+                    let mut dec = RleValueDecoder::<BoolType>::new();
+                    dec.set_data(values.clone(), present)
+                        .map_err(|e| vortex_err!("RleValueDecoder::set_data failed: {e}"))?;
+                    let mut bools = vec![false; present];
+                    let read = dec
+                        .get(&mut bools)
+                        .map_err(|e| vortex_err!("RleValueDecoder::get failed: {e}"))?;
+                    vortex_ensure!(
+                        read == present,
+                        "Truncated RLE BOOLEAN page: decoded {read} of {present}"
+                    );
+                    BitBuffer::from(bools.as_slice())
+                }
+            }
             other => vortex_bail!("Unsupported BOOLEAN page encoding {other:?}"),
         };
 
@@ -316,7 +337,18 @@ impl PlainDecoder {
                     .collect()
             }
             Encoding::BYTE_STREAM_SPLIT => {
-                Self::decode_byte_stream_split_4(values, present, f32::from_le_bytes)?
+                let mut dec = ByteStreamSplitDecoder::<FloatType>::new();
+                dec.set_data(values.clone(), present)
+                    .map_err(|e| vortex_err!("ByteStreamSplitDecoder(FLOAT)::set_data: {e}"))?;
+                let mut out = vec![0.0f32; present];
+                let read = dec
+                    .get(&mut out)
+                    .map_err(|e| vortex_err!("ByteStreamSplitDecoder(FLOAT)::get: {e}"))?;
+                vortex_ensure!(
+                    read == present,
+                    "Truncated BYTE_STREAM_SPLIT FLOAT page: decoded {read} of {present}"
+                );
+                out
             }
             other => vortex_bail!("Unsupported FLOAT encoding {other:?}"),
         };
@@ -359,7 +391,18 @@ impl PlainDecoder {
                     .collect()
             }
             Encoding::BYTE_STREAM_SPLIT => {
-                Self::decode_byte_stream_split_8(values, present, f64::from_le_bytes)?
+                let mut dec = ByteStreamSplitDecoder::<DoubleType>::new();
+                dec.set_data(values.clone(), present)
+                    .map_err(|e| vortex_err!("ByteStreamSplitDecoder(DOUBLE)::set_data: {e}"))?;
+                let mut out = vec![0.0f64; present];
+                let read = dec
+                    .get(&mut out)
+                    .map_err(|e| vortex_err!("ByteStreamSplitDecoder(DOUBLE)::get: {e}"))?;
+                vortex_ensure!(
+                    read == present,
+                    "Truncated BYTE_STREAM_SPLIT DOUBLE page: decoded {read} of {present}"
+                );
+                out
             }
             other => vortex_bail!("Unsupported DOUBLE encoding {other:?}"),
         };
@@ -399,63 +442,69 @@ impl PlainDecoder {
                 .into_array())
             }
             Encoding::DELTA_LENGTH_BYTE_ARRAY => {
-                let mut cursor = values.as_ref();
-                let lengths = Self::decode_delta_binary_packed_i32(&mut cursor, present)?;
-                let payload_offset = values.len() - cursor.len();
-                let payload_bytes = values.slice(payload_offset..);
+                let mut dec = DeltaLengthByteArrayDecoder::<ByteArrayType>::new();
+                dec.set_data(values.clone(), present)
+                    .map_err(|e| vortex_err!("DeltaLengthByteArrayDecoder::set_data: {e}"))?;
+                let mut items = vec![ByteArray::default(); present];
+                let read = dec
+                    .get(&mut items)
+                    .map_err(|e| vortex_err!("DeltaLengthByteArrayDecoder::get: {e}"))?;
                 vortex_ensure!(
-                    u32::try_from(payload_bytes.len()).is_ok(),
+                    read == present,
+                    "Truncated DELTA_LENGTH_BYTE_ARRAY page: decoded {read} of {present}"
+                );
+                vortex_ensure!(
+                    u32::try_from(values.len()).is_ok(),
                     "DELTA_LENGTH_BYTE_ARRAY payload exceeds 4GiB BinaryView limit"
                 );
                 let check_utf8 = dtype.is_utf8();
-                let payload_ref = payload_bytes.as_ref();
+                let base_ptr = values.as_ptr() as usize;
                 let mut views = BufferMut::<BinaryView>::with_capacity(page_valid.logical_len());
-                let mut p_off = 0usize;
-                let mut len_iter = lengths.into_iter();
-                let emit_present = |len_i32: i32, p_off: &mut usize| -> VortexResult<BinaryView> {
-                    let len = usize::try_from(len_i32)
-                        .map_err(|_| vortex_err!("Negative DELTA_LENGTH_BYTE_ARRAY length"))?;
-                    let start = *p_off;
-                    let end = start
-                        .checked_add(len)
-                        .ok_or_else(|| vortex_err!("DELTA_LENGTH_BYTE_ARRAY end overflow"))?;
-                    vortex_ensure!(
-                        end <= payload_ref.len(),
-                        "Truncated DELTA_LENGTH_BYTE_ARRAY payload"
-                    );
-                    if check_utf8 && !Self::is_valid_utf8_slice(&payload_ref[start..end]) {
+                let mut item_iter = items.into_iter();
+                let emit_present = |item: ByteArray| -> VortexResult<BinaryView> {
+                    let slice = item.data();
+                    if check_utf8 && !Self::is_valid_utf8_slice(slice) {
                         vortex_bail!("Invalid UTF-8 in DELTA_LENGTH_BYTE_ARRAY page");
                     }
-                    #[expect(clippy::cast_possible_truncation)]
-                    let v = Self::make_binary_view_inline(payload_ref, start, len, len as u32, 0);
-                    *p_off = end;
-                    Ok(v)
+                    let ptr = slice.as_ptr() as usize;
+                    let len = slice.len();
+                    vortex_ensure!(
+                        ptr >= base_ptr && (ptr - base_ptr).saturating_add(len) <= values.len(),
+                        "DELTA_LENGTH_BYTE_ARRAY slice outside page buffer"
+                    );
+                    let start = ptr - base_ptr;
+                    let raw_len = u32::try_from(len)
+                        .map_err(|_| vortex_err!("DELTA_LENGTH_BYTE_ARRAY item > 4GiB"))?;
+                    Ok(Self::make_binary_view_inline(
+                        values, start, len, raw_len, 0,
+                    ))
                 };
                 match page_valid {
                     PageValidity::NonNullable(_) | PageValidity::AllValid(_) => {
-                        for l in len_iter {
-                            views.push(emit_present(l, &mut p_off)?);
+                        for item in item_iter {
+                            views.push(emit_present(item)?);
                         }
                     }
                     PageValidity::Nullable { valid, .. } => {
                         for &is_v in valid {
                             if is_v {
-                                let l = len_iter.next().ok_or_else(|| {
-                                    vortex_err!("Validity exceeds DELTA_LENGTH_BYTE_ARRAY lengths")
+                                let item = item_iter.next().ok_or_else(|| {
+                                    vortex_err!("Validity exceeds DELTA_LENGTH_BYTE_ARRAY items")
                                 })?;
-                                views.push(emit_present(l, &mut p_off)?);
+                                views.push(emit_present(item)?);
                             } else {
                                 views.push(BinaryView::empty_view());
                             }
                         }
                     }
                 }
-                let backing: Arc<[ByteBuffer]> = if payload_bytes.is_empty() {
+                let backing: Arc<[ByteBuffer]> = if values.is_empty() {
                     Arc::from([] as [ByteBuffer; 0])
                 } else {
-                    Arc::from([ByteBuffer::from(payload_bytes)])
+                    Arc::from([ByteBuffer::from(values.clone())])
                 };
-                // SAFETY: all slices and UTF-8 invariants validated above.
+                // SAFETY: `DeltaLengthByteArrayDecoder` slices directly from `values` (`base_ptr`),
+                // and all slices and UTF-8 invariants were validated above.
                 Ok(unsafe {
                     VarBinViewArray::new_unchecked(views.freeze(), backing, dtype.clone(), validity)
                 }
@@ -466,13 +515,11 @@ impl PlainDecoder {
         }
     }
 
-    /// Constructs a `BinaryView` completely inline without calling `#[inline(never)] BinaryView::make_view`:
-    /// - `size > 12`: `BinaryView::new_ref` (`u128` pack -> 1 wide 16B store).
+    /// Constructs a `BinaryView` inline:
     /// - `size == 0`: `BinaryView::empty_view()`.
-    /// - `1 <= size <= 12`: 12-byte load + bitmask when `start + 12 <= buf.len()`, falling back to
-    ///   `BinaryView::make_view` only at the final `< 12` bytes of a page buffer.
+    /// - `size > 12`: `BinaryView::new_ref`.
+    /// - `1 <= size <= 12`: `BinaryView::make_view`.
     #[inline(always)]
-    #[expect(clippy::cast_possible_truncation)]
     pub(crate) fn make_binary_view_inline(
         buf: &[u8],
         start: usize,
@@ -480,75 +527,24 @@ impl PlainDecoder {
         raw_len: u32,
         buf_index: u32,
     ) -> BinaryView {
+        let start_u32 = u32::try_from(start).unwrap_or(u32::MAX);
         if size > BinaryView::MAX_INLINED_SIZE {
             BinaryView::new_ref(
                 raw_len,
                 [buf[start], buf[start + 1], buf[start + 2], buf[start + 3]],
                 buf_index,
-                start as u32,
+                start_u32,
             )
         } else if size == 0 {
             BinaryView::empty_view()
-        } else if cfg!(target_endian = "little") && start.wrapping_add(12) <= buf.len() {
-            let lo8 = u64::from_le_bytes([
-                buf[start],
-                buf[start + 1],
-                buf[start + 2],
-                buf[start + 3],
-                buf[start + 4],
-                buf[start + 5],
-                buf[start + 6],
-                buf[start + 7],
-            ]);
-            let hi4 = u32::from_le_bytes([
-                buf[start + 8],
-                buf[start + 9],
-                buf[start + 10],
-                buf[start + 11],
-            ]);
-            let payload96 = u128::from(lo8) | (u128::from(hi4) << 64);
-            let keep_bits = (size as u32) * 8;
-            let masked = if keep_bits == 96 {
-                payload96
-            } else {
-                payload96 & ((1u128 << keep_bits) - 1)
-            };
-            BinaryView::from(u128::from(raw_len) | (masked << 32))
         } else {
-            BinaryView::make_view(&buf[start..start + size], buf_index, start as u32)
+            BinaryView::make_view(&buf[start..start + size], buf_index, start_u32)
         }
     }
 
-    /// Fast inline ASCII word check for short individual slices, delegating to `simdutf8` via
-    /// `parquet::utf8::check_valid_utf8` when high bits or longer buffers are encountered.
+    /// Validates UTF-8 via `simdutf8` (`parquet::utf8::check_valid_utf8`).
     #[inline(always)]
     pub(crate) fn is_valid_utf8_slice(slice: &[u8]) -> bool {
-        if slice.len() <= 64 {
-            let mut acc = 0u64;
-            let mut i = 0usize;
-            while i + 8 <= slice.len() {
-                let w = u64::from_ne_bytes([
-                    slice[i],
-                    slice[i + 1],
-                    slice[i + 2],
-                    slice[i + 3],
-                    slice[i + 4],
-                    slice[i + 5],
-                    slice[i + 6],
-                    slice[i + 7],
-                ]);
-                acc |= w;
-                i += 8;
-            }
-            let mut rem = 0u8;
-            while i < slice.len() {
-                rem |= slice[i];
-                i += 1;
-            }
-            if (acc & 0x8080_8080_8080_8080) == 0 && (rem & 0x80) == 0 {
-                return true;
-            }
-        }
         parquet::utf8::check_valid_utf8(slice).is_ok()
     }
 
@@ -721,61 +717,90 @@ impl PlainDecoder {
         Ok(views.freeze())
     }
 
-    #[allow(deprecated)]
     fn decode_delta_byte_array(
-        values: &[u8],
+        values: &Bytes,
         page_valid: &PageValidity,
         dtype: &DType,
     ) -> VortexResult<ArrayRef> {
         let present = page_valid.present_count();
-        let mut cursor = values;
-        let prefix_lens = Self::decode_delta_binary_packed_i32(&mut cursor, present)?;
-        let suffix_lens = Self::decode_delta_binary_packed_i32(&mut cursor, present)?;
-
-        let mut builder = VarBinViewBuilder::with_capacity(dtype.clone(), page_valid.logical_len());
-        let mut prev: Vec<u8> = Vec::new();
-        let mut current: Vec<u8> = Vec::new();
-        let mut p_idx = 0usize;
-
-        let mut decode_next = |b: &mut VarBinViewBuilder| -> VortexResult<()> {
-            let p_len = usize::try_from(prefix_lens[p_idx])
-                .map_err(|_| vortex_err!("Negative DELTA_BYTE_ARRAY prefix length"))?;
-            let s_len = usize::try_from(suffix_lens[p_idx])
-                .map_err(|_| vortex_err!("Negative DELTA_BYTE_ARRAY suffix length"))?;
+        let mut items = vec![ByteArray::default(); present];
+        if present > 0 {
+            let mut dec = DeltaByteArrayDecoder::<ByteArrayType>::new();
+            dec.set_data(values.clone(), present)
+                .map_err(|e| vortex_err!("DeltaByteArrayDecoder::set_data: {e}"))?;
+            let read = dec
+                .get(&mut items)
+                .map_err(|e| vortex_err!("DeltaByteArrayDecoder::get: {e}"))?;
             vortex_ensure!(
-                p_len <= prev.len() && s_len <= cursor.len(),
-                "Invalid DELTA_BYTE_ARRAY prefix/suffix bounds"
+                read == present,
+                "Truncated DELTA_BYTE_ARRAY page: decoded {read} of {present}"
             );
-            current.clear();
-            current.extend_from_slice(&prev[..p_len]);
-            current.extend_from_slice(&cursor[..s_len]);
-            cursor = &cursor[s_len..];
-            if dtype.is_utf8() && std::str::from_utf8(&current).is_err() {
+        }
+
+        let total_long_bytes: usize = items
+            .iter()
+            .map(|it| it.data().len())
+            .filter(|&l| l > BinaryView::MAX_INLINED_SIZE)
+            .sum();
+        let mut payload = Vec::<u8>::with_capacity(total_long_bytes);
+        let mut views = BufferMut::<BinaryView>::with_capacity(page_valid.logical_len());
+        let mut item_iter = items.into_iter();
+        let emit_present = |item: ByteArray,
+                            views: &mut BufferMut<BinaryView>,
+                            payload: &mut Vec<u8>|
+         -> VortexResult<()> {
+            let slice = item.data();
+            if dtype.is_utf8() && !Self::is_valid_utf8_slice(slice) {
                 vortex_bail!("Invalid UTF-8 in DELTA_BYTE_ARRAY page");
             }
-            b.append_value(&current);
-            std::mem::swap(&mut prev, &mut current);
-            p_idx += 1;
+            if slice.len() > BinaryView::MAX_INLINED_SIZE {
+                let offset = u32::try_from(payload.len())
+                    .map_err(|e| vortex_err!("DELTA_BYTE_ARRAY payload > 4GiB: {e}"))?;
+                let raw_len = u32::try_from(slice.len())
+                    .map_err(|e| vortex_err!("DELTA_BYTE_ARRAY item > 4GiB: {e}"))?;
+                payload.extend_from_slice(slice);
+                views.push(BinaryView::new_ref(
+                    raw_len,
+                    [slice[0], slice[1], slice[2], slice[3]],
+                    0,
+                    offset,
+                ));
+            } else {
+                views.push(BinaryView::make_view(slice, 0, 0));
+            }
             Ok(())
         };
 
         match page_valid {
-            PageValidity::NonNullable(n) | PageValidity::AllValid(n) => {
-                for _ in 0..*n {
-                    decode_next(&mut builder)?;
+            PageValidity::NonNullable(_) | PageValidity::AllValid(_) => {
+                for item in item_iter {
+                    emit_present(item, &mut views, &mut payload)?;
                 }
             }
             PageValidity::Nullable { valid, .. } => {
                 for &is_v in valid {
                     if is_v {
-                        decode_next(&mut builder)?;
+                        let item = item_iter.next().ok_or_else(|| {
+                            vortex_err!("Validity exceeds DELTA_BYTE_ARRAY items")
+                        })?;
+                        emit_present(item, &mut views, &mut payload)?;
                     } else {
-                        builder.append_null();
+                        views.push(BinaryView::empty_view());
                     }
                 }
             }
         }
-        Ok(builder.finish())
+        let validity = page_valid.to_vortex_validity(dtype.is_nullable());
+        let backing: Arc<[ByteBuffer]> = if payload.is_empty() {
+            Arc::from([] as [ByteBuffer; 0])
+        } else {
+            Arc::from([ByteBuffer::from(payload)])
+        };
+        // SAFETY: `views` and `backing` were constructed in lockstep and UTF-8 was verified above.
+        Ok(unsafe {
+            VarBinViewArray::new_unchecked(views.freeze(), backing, dtype.clone(), validity)
+        }
+        .into_array())
     }
 
     pub(crate) fn decode_fixed_len_raw_bytes(
@@ -787,6 +812,9 @@ impl PlainDecoder {
         let need = present
             .checked_mul(width)
             .ok_or_else(|| vortex_err!("FIXED_LEN_BYTE_ARRAY byte_len overflow"))?;
+        if present == 0 || need == 0 {
+            return Ok(Bytes::new());
+        }
         match encoding {
             Encoding::PLAIN => {
                 vortex_ensure!(
@@ -797,41 +825,48 @@ impl PlainDecoder {
                 Ok(values.slice(..need))
             }
             Encoding::BYTE_STREAM_SPLIT => {
+                let width_i32 = i32::try_from(width)
+                    .map_err(|e| vortex_err!("FIXED_LEN_BYTE_ARRAY width overflow: {e}"))?;
+                let mut dec =
+                    VariableWidthByteStreamSplitDecoder::<FixedLenByteArrayType>::new(width_i32);
+                dec.set_data(values.slice(..need.min(values.len())), present)
+                    .map_err(|e| {
+                        vortex_err!("VariableWidthByteStreamSplitDecoder::set_data: {e}")
+                    })?;
                 vortex_ensure!(
                     values.len() >= need,
                     "Truncated BYTE_STREAM_SPLIT FIXED_LEN_BYTE_ARRAY page: need {need}, have {}",
                     values.len()
                 );
-                let mut out = vec![0u8; need];
-                for i in 0..present {
-                    for b in 0..width {
-                        out[i * width + b] = values[b * present + i];
-                    }
+                let mut items = vec![FixedLenByteArray::default(); present];
+                let read = dec
+                    .get(&mut items)
+                    .map_err(|e| vortex_err!("VariableWidthByteStreamSplitDecoder::get: {e}"))?;
+                vortex_ensure!(read == present, "Truncated BYTE_STREAM_SPLIT FLBA page");
+                let mut out = Vec::with_capacity(need);
+                for item in &items {
+                    out.extend_from_slice(item.data());
                 }
                 Ok(Bytes::from(out))
             }
             Encoding::DELTA_BYTE_ARRAY => {
-                let mut cursor = values.as_ref();
-                let prefix_lens = Self::decode_delta_binary_packed_i32(&mut cursor, present)?;
-                let suffix_lens = Self::decode_delta_binary_packed_i32(&mut cursor, present)?;
+                let mut dec = DeltaByteArrayDecoder::<FixedLenByteArrayType>::new();
+                dec.set_data(values.clone(), present)
+                    .map_err(|e| vortex_err!("DeltaByteArrayDecoder(FLBA)::set_data: {e}"))?;
+                let mut items = vec![FixedLenByteArray::default(); present];
+                let read = dec
+                    .get(&mut items)
+                    .map_err(|e| vortex_err!("DeltaByteArrayDecoder(FLBA)::get: {e}"))?;
+                vortex_ensure!(read == present, "Truncated DELTA_BYTE_ARRAY FLBA page");
                 let mut out = Vec::with_capacity(need);
-                let mut prev: Vec<u8> = Vec::with_capacity(width);
-                let mut current: Vec<u8> = Vec::with_capacity(width);
-                for i in 0..present {
-                    let p_len = usize::try_from(prefix_lens[i])
-                        .map_err(|_| vortex_err!("Negative DELTA_BYTE_ARRAY prefix length"))?;
-                    let s_len = usize::try_from(suffix_lens[i])
-                        .map_err(|_| vortex_err!("Negative DELTA_BYTE_ARRAY suffix length"))?;
+                for item in &items {
+                    let s = item.data();
                     vortex_ensure!(
-                        p_len <= prev.len() && s_len <= cursor.len() && p_len + s_len == width,
-                        "Invalid DELTA_BYTE_ARRAY FIXED_LEN_BYTE_ARRAY bounds (prefix={p_len}, suffix={s_len}, width={width})"
+                        s.len() == width,
+                        "Invalid DELTA_BYTE_ARRAY FIXED_LEN_BYTE_ARRAY length {} != {width}",
+                        s.len()
                     );
-                    current.clear();
-                    current.extend_from_slice(&prev[..p_len]);
-                    current.extend_from_slice(&cursor[..s_len]);
-                    cursor = &cursor[s_len..];
-                    out.extend_from_slice(&current);
-                    std::mem::swap(&mut prev, &mut current);
+                    out.extend_from_slice(s);
                 }
                 Ok(Bytes::from(out))
             }
@@ -1019,11 +1054,13 @@ impl PlainDecoder {
 
     #[inline]
     pub(crate) fn int96_bytes_to_nanos(b: &[u8; 12]) -> i64 {
-        let nanos_of_day = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
-        let julian_day = u32::from_le_bytes([b[8], b[9], b[10], b[11]]);
-        let days = i64::from(julian_day) - JULIAN_DAY_OF_EPOCH;
-        days.wrapping_mul(NANOS_PER_DAY)
-            .wrapping_add(i64::from_ne_bytes(nanos_of_day.to_ne_bytes()))
+        let mut val = Int96::new();
+        val.set_data(
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+            u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+            u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+        );
+        val.to_nanos()
     }
 
     fn decode_int32_decimal(
@@ -1207,9 +1244,12 @@ impl PlainDecoder {
 
     pub(crate) fn decode_present_i32_vec(
         encoding: Encoding,
-        values: &[u8],
+        values: &Bytes,
         present: usize,
     ) -> VortexResult<Vec<i32>> {
+        if present == 0 {
+            return Ok(Vec::new());
+        }
         match encoding {
             Encoding::PLAIN => {
                 let need = present
@@ -1224,11 +1264,32 @@ impl PlainDecoder {
                     .collect())
             }
             Encoding::DELTA_BINARY_PACKED => {
-                let mut cur = values;
-                Self::decode_delta_binary_packed_i32(&mut cur, present)
+                let mut dec = DeltaBitPackDecoder::<Int32Type>::new();
+                dec.set_data(values.clone(), present)
+                    .map_err(|e| vortex_err!("DeltaBitPackDecoder(INT32)::set_data: {e}"))?;
+                let mut out = vec![0i32; present];
+                let read = dec
+                    .get(&mut out)
+                    .map_err(|e| vortex_err!("DeltaBitPackDecoder(INT32)::get: {e}"))?;
+                vortex_ensure!(
+                    read == present,
+                    "Truncated DELTA_BINARY_PACKED INT32 page: decoded {read} of {present}"
+                );
+                Ok(out)
             }
             Encoding::BYTE_STREAM_SPLIT => {
-                Self::decode_byte_stream_split_4(values, present, i32::from_le_bytes)
+                let mut dec = ByteStreamSplitDecoder::<Int32Type>::new();
+                dec.set_data(values.clone(), present)
+                    .map_err(|e| vortex_err!("ByteStreamSplitDecoder(INT32)::set_data: {e}"))?;
+                let mut out = vec![0i32; present];
+                let read = dec
+                    .get(&mut out)
+                    .map_err(|e| vortex_err!("ByteStreamSplitDecoder(INT32)::get: {e}"))?;
+                vortex_ensure!(
+                    read == present,
+                    "Truncated BYTE_STREAM_SPLIT INT32 page: decoded {read} of {present}"
+                );
+                Ok(out)
             }
             other => vortex_bail!("Unsupported INT32 encoding {other:?}"),
         }
@@ -1236,9 +1297,12 @@ impl PlainDecoder {
 
     pub(crate) fn decode_present_i64_vec(
         encoding: Encoding,
-        values: &[u8],
+        values: &Bytes,
         present: usize,
     ) -> VortexResult<Vec<i64>> {
+        if present == 0 {
+            return Ok(Vec::new());
+        }
         match encoding {
             Encoding::PLAIN => {
                 let need = present
@@ -1253,244 +1317,35 @@ impl PlainDecoder {
                     .collect())
             }
             Encoding::DELTA_BINARY_PACKED => {
-                let mut cur = values;
-                Self::decode_delta_binary_packed_i64(&mut cur, present)
+                let mut dec = DeltaBitPackDecoder::<Int64Type>::new();
+                dec.set_data(values.clone(), present)
+                    .map_err(|e| vortex_err!("DeltaBitPackDecoder(INT64)::set_data: {e}"))?;
+                let mut out = vec![0i64; present];
+                let read = dec
+                    .get(&mut out)
+                    .map_err(|e| vortex_err!("DeltaBitPackDecoder(INT64)::get: {e}"))?;
+                vortex_ensure!(
+                    read == present,
+                    "Truncated DELTA_BINARY_PACKED INT64 page: decoded {read} of {present}"
+                );
+                Ok(out)
             }
             Encoding::BYTE_STREAM_SPLIT => {
-                Self::decode_byte_stream_split_8(values, present, i64::from_le_bytes)
+                let mut dec = ByteStreamSplitDecoder::<Int64Type>::new();
+                dec.set_data(values.clone(), present)
+                    .map_err(|e| vortex_err!("ByteStreamSplitDecoder(INT64)::set_data: {e}"))?;
+                let mut out = vec![0i64; present];
+                let read = dec
+                    .get(&mut out)
+                    .map_err(|e| vortex_err!("ByteStreamSplitDecoder(INT64)::get: {e}"))?;
+                vortex_ensure!(
+                    read == present,
+                    "Truncated BYTE_STREAM_SPLIT INT64 page: decoded {read} of {present}"
+                );
+                Ok(out)
             }
             other => vortex_bail!("Unsupported INT64 encoding {other:?}"),
         }
-    }
-
-    fn decode_byte_stream_split_4<T>(
-        values: &[u8],
-        present: usize,
-        from_le: fn([u8; 4]) -> T,
-    ) -> VortexResult<Vec<T>> {
-        let need = present
-            .checked_mul(4)
-            .ok_or_else(|| vortex_err!("BYTE_STREAM_SPLIT 4B overflow"))?;
-        vortex_ensure!(
-            values.len() >= need,
-            "Truncated 4B BYTE_STREAM_SPLIT page: need {need}, have {}",
-            values.len()
-        );
-        let s0 = &values[..present];
-        let s1 = &values[present..present * 2];
-        let s2 = &values[present * 2..present * 3];
-        let s3 = &values[present * 3..present * 4];
-        let mut out = Vec::with_capacity(present);
-        for i in 0..present {
-            out.push(from_le([s0[i], s1[i], s2[i], s3[i]]));
-        }
-        Ok(out)
-    }
-
-    fn decode_byte_stream_split_8<T>(
-        values: &[u8],
-        present: usize,
-        from_le: fn([u8; 8]) -> T,
-    ) -> VortexResult<Vec<T>> {
-        let need = present
-            .checked_mul(8)
-            .ok_or_else(|| vortex_err!("BYTE_STREAM_SPLIT 8B overflow"))?;
-        vortex_ensure!(
-            values.len() >= need,
-            "Truncated 8B BYTE_STREAM_SPLIT page: need {need}, have {}",
-            values.len()
-        );
-        let s0 = &values[..present];
-        let s1 = &values[present..present * 2];
-        let s2 = &values[present * 2..present * 3];
-        let s3 = &values[present * 3..present * 4];
-        let s4 = &values[present * 4..present * 5];
-        let s5 = &values[present * 5..present * 6];
-        let s6 = &values[present * 6..present * 7];
-        let s7 = &values[present * 7..present * 8];
-        let mut out = Vec::with_capacity(present);
-        for i in 0..present {
-            out.push(from_le([
-                s0[i], s1[i], s2[i], s3[i], s4[i], s5[i], s6[i], s7[i],
-            ]));
-        }
-        Ok(out)
-    }
-
-    /// Pure-Rust Parquet `DELTA_BINARY_PACKED` (`INT32`) stream decoder, advancing `cursor` past the
-    /// exact consumed miniblocks (required when followed by `DELTA_LENGTH_BYTE_ARRAY` suffix bytes!).
-    pub fn decode_delta_binary_packed_i32(
-        cursor: &mut &[u8],
-        wanted: usize,
-    ) -> VortexResult<Vec<i32>> {
-        let vals64 = Self::decode_delta_binary_packed_core(cursor, wanted, 32)?;
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "Parquet INT32 DELTA_BINARY_PACKED uses wrapping 32-bit modular arithmetic"
-        )]
-        Ok(vals64.into_iter().map(|v| v as i32).collect())
-    }
-
-    /// Pure-Rust Parquet `DELTA_BINARY_PACKED` (`INT64`) stream decoder.
-    pub fn decode_delta_binary_packed_i64(
-        cursor: &mut &[u8],
-        wanted: usize,
-    ) -> VortexResult<Vec<i64>> {
-        Self::decode_delta_binary_packed_core(cursor, wanted, 64)
-    }
-
-    fn decode_delta_binary_packed_core(
-        cursor: &mut &[u8],
-        wanted: usize,
-        max_bit_width: u8,
-    ) -> VortexResult<Vec<i64>> {
-        let block_size = usize::try_from(
-            Self::read_uleb_u64(cursor)
-                .ok_or_else(|| vortex_err!("Truncated DELTA_BINARY_PACKED block_size"))?,
-        )
-        .map_err(|_| vortex_err!("DELTA_BINARY_PACKED block_size overflow"))?;
-        let miniblocks = usize::try_from(
-            Self::read_uleb_u64(cursor)
-                .ok_or_else(|| vortex_err!("Truncated DELTA_BINARY_PACKED miniblocks"))?,
-        )
-        .map_err(|_| vortex_err!("DELTA_BINARY_PACKED miniblocks overflow"))?;
-        let total_values = usize::try_from(
-            Self::read_uleb_u64(cursor)
-                .ok_or_else(|| vortex_err!("Truncated DELTA_BINARY_PACKED total_values"))?,
-        )
-        .map_err(|_| vortex_err!("DELTA_BINARY_PACKED total_values overflow"))?;
-        let first_val = Self::read_zigzag_i64(cursor)
-            .ok_or_else(|| vortex_err!("Truncated DELTA_BINARY_PACKED first_value"))?;
-
-        vortex_ensure!(
-            block_size > 0
-                && block_size.is_multiple_of(128)
-                && miniblocks > 0
-                && block_size.is_multiple_of(miniblocks)
-                && (block_size / miniblocks).is_multiple_of(32),
-            "Invalid DELTA_BINARY_PACKED block geometry ({block_size}, {miniblocks})"
-        );
-        vortex_ensure!(
-            wanted <= total_values || total_values == 0,
-            "Requested {wanted} values from DELTA_BINARY_PACKED stream with {total_values} values"
-        );
-        if wanted == 0 || total_values == 0 {
-            return Ok(Vec::new());
-        }
-
-        let vals_per_mini = block_size / miniblocks;
-        let mut out = Vec::with_capacity(wanted);
-        let mut current = first_val;
-        out.push(current);
-
-        // Consume all `total_values` from `cursor` so `DELTA_LENGTH_BYTE_ARRAY` / `DELTA_BYTE_ARRAY`
-        // leave `cursor` positioned at the exact start of the trailing byte payload!
-        let mut decoded_in_stream = 1usize;
-        while decoded_in_stream < total_values {
-            let min_delta = Self::read_zigzag_i64(cursor)
-                .ok_or_else(|| vortex_err!("Truncated DELTA_BINARY_PACKED min_delta"))?;
-            let bit_widths = cursor
-                .get(..miniblocks)
-                .ok_or_else(|| vortex_err!("Truncated DELTA_BINARY_PACKED bit_widths"))?;
-            *cursor = &cursor[miniblocks..];
-
-            for &bw in bit_widths {
-                if decoded_in_stream >= total_values {
-                    // Per Parquet spec: unneeded trailing miniblocks in the final block still have
-                    // their bit_widths in the header, or 0 bytes if unallocated; only read miniblocks
-                    // while `decoded_in_stream < total_values`!
-                    break;
-                }
-                vortex_ensure!(
-                    bw <= max_bit_width,
-                    "DELTA_BINARY_PACKED bit_width {bw} > {max_bit_width}"
-                );
-                let bw_usize = usize::from(bw);
-                let mb_bytes = (vals_per_mini * bw_usize) / 8;
-                let mb_data = cursor
-                    .get(..mb_bytes)
-                    .ok_or_else(|| vortex_err!("Truncated DELTA_BINARY_PACKED miniblock"))?;
-                *cursor = &cursor[mb_bytes..];
-
-                let count_this_mb = vals_per_mini.min(total_values - decoded_in_stream);
-                for j in 0..count_this_mb {
-                    let delta_u = Self::unpack_lsb_u64(mb_data, bw_usize, j);
-                    let delta_i = i64::from_ne_bytes(delta_u.to_ne_bytes());
-                    if max_bit_width == 32 {
-                        #[expect(
-                            clippy::cast_possible_truncation,
-                            reason = "INT32 DELTA_BINARY_PACKED wraps at 32 bits per Parquet spec"
-                        )]
-                        {
-                            let cur32 = (current as i32)
-                                .wrapping_add(min_delta as i32)
-                                .wrapping_add(delta_i as i32);
-                            current = i64::from(cur32);
-                        }
-                    } else {
-                        current = current.wrapping_add(min_delta).wrapping_add(delta_i);
-                    }
-                    if out.len() < wanted {
-                        out.push(current);
-                    }
-                }
-                decoded_in_stream += count_this_mb;
-            }
-        }
-        Ok(out)
-    }
-
-    #[inline]
-    fn unpack_lsb_u64(data: &[u8], bw: usize, idx: usize) -> u64 {
-        if bw == 0 {
-            return 0;
-        }
-        let bit_pos = idx * bw;
-        let byte_pos = bit_pos / 8;
-        let bit_off = bit_pos % 8;
-        let mut lo_bytes = [0u8; 8];
-        let avail_lo = data.len().saturating_sub(byte_pos).min(8);
-        lo_bytes[..avail_lo].copy_from_slice(&data[byte_pos..byte_pos + avail_lo]);
-        let lo = u64::from_le_bytes(lo_bytes);
-        let mut val = lo >> bit_off;
-        if bit_off + bw > 64 && byte_pos + 8 < data.len() {
-            let hi = u64::from(data[byte_pos + 8]);
-            val |= hi << (64 - bit_off);
-        }
-        if bw == 64 {
-            val
-        } else {
-            val & (u64::MAX >> (64 - bw))
-        }
-    }
-
-    #[inline]
-    fn read_uleb_u64(cursor: &mut &[u8]) -> Option<u64> {
-        let mut val = 0u64;
-        let mut shift = 0u32;
-        loop {
-            let (&b, rest) = cursor.split_first()?;
-            *cursor = rest;
-            if shift == 63 && b > 1 {
-                return None;
-            }
-            val |= u64::from(b & 0x7f) << shift;
-            if (b & 0x80) == 0 {
-                return Some(val);
-            }
-            shift += 7;
-            if shift > 63 {
-                return None;
-            }
-        }
-    }
-
-    #[inline]
-    fn read_zigzag_i64(cursor: &mut &[u8]) -> Option<i64> {
-        let u = Self::read_uleb_u64(cursor)?;
-        let shifted = i64::from_ne_bytes((u >> 1).to_ne_bytes());
-        let mask = -i64::from_ne_bytes((u & 1).to_ne_bytes());
-        Some(shifted ^ mask)
     }
 
     pub(crate) fn scatter_slice<T: Copy + Default>(
@@ -1583,90 +1438,35 @@ impl PlainDecoder {
         );
         let (chunks, _) = values[..byte_len].as_chunks::<4>();
 
-        #[cfg(all(
-            target_arch = "aarch64",
-            target_endian = "little",
-            target_feature = "neon"
-        ))]
-        if ptype == PType::I16 {
-            // SAFETY: compiled only for little-endian aarch64 NEON.
-            let (buf, ok) = unsafe { neon_narrow::decode_i16(chunks) };
-            vortex_ensure!(ok, "PLAIN INT32 value exceeds logical I16 range");
-            return Ok(PrimitiveArray::new(buf, validity).into_array());
-        }
-
         macro_rules! narrow_loop {
-            ($ty:ty) => {{
-                let mut lost = 0i32;
+            ($ty:ty, $conv:expr) => {{
                 let mut out = BufferMut::<$ty>::with_capacity(chunks.len());
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "bitwise round-trip XOR check rejects any out-of-range truncation"
-                )]
-                for (b, slot) in chunks
-                    .iter()
-                    .zip(&mut out.spare_capacity_mut()[..chunks.len()])
-                {
+                for b in chunks {
                     let v = i32::from_le_bytes(*b);
-                    let n = v as $ty;
-                    lost |= v ^ i32::from(n);
-                    slot.write(n);
+                    out.push($conv(v)?);
                 }
-                vortex_ensure!(lost == 0, "PLAIN INT32 value exceeds logical {ptype} range");
-                // SAFETY: all `chunks.len()` slots were initialized above.
-                unsafe { out.set_len(chunks.len()) };
                 Ok(PrimitiveArray::new(out.freeze(), validity).into_array())
             }};
         }
 
         match ptype {
-            PType::I8 => narrow_loop!(i8),
-            PType::I16 => narrow_loop!(i16),
-            PType::U8 => narrow_loop!(u8),
-            PType::U16 => narrow_loop!(u16),
+            PType::I8 => narrow_loop!(i8, |v: i32| {
+                i8::try_from(v)
+                    .map_err(|_| vortex_err!("PLAIN INT32 value exceeds logical I8 range"))
+            }),
+            PType::I16 => narrow_loop!(i16, |v: i32| {
+                i16::try_from(v)
+                    .map_err(|_| vortex_err!("PLAIN INT32 value exceeds logical I16 range"))
+            }),
+            PType::U8 => narrow_loop!(u8, |v: i32| {
+                u8::try_from(u32::from_ne_bytes(v.to_ne_bytes()))
+                    .map_err(|_| vortex_err!("PLAIN INT32 value exceeds logical U8 range"))
+            }),
+            PType::U16 => narrow_loop!(u16, |v: i32| {
+                u16::try_from(u32::from_ne_bytes(v.to_ne_bytes()))
+                    .map_err(|_| vortex_err!("PLAIN INT32 value exceeds logical U16 range"))
+            }),
             other => vortex_bail!("Unreachable narrow PType {other}"),
         }
-    }
-}
-
-#[cfg(all(
-    target_arch = "aarch64",
-    target_endian = "little",
-    target_feature = "neon"
-))]
-mod neon_narrow {
-    use std::arch::aarch64::{
-        vdupq_n_u16, veorq_u16, vld2q_u16, vmaxvq_u16, vorrq_u16, vreinterpretq_s16_u16,
-        vreinterpretq_u16_s16, vshrq_n_s16, vst1q_s16,
-    };
-    use vortex_buffer::{Buffer, BufferMut};
-
-    #[target_feature(enable = "neon")]
-    pub(super) unsafe fn decode_i16(values: &[[u8; 4]]) -> (Buffer<i16>, bool) {
-        let mut out = BufferMut::<i16>::with_capacity(values.len());
-        let dst = &mut out.spare_capacity_mut()[..values.len()];
-        let (blocks, tail) = values.as_chunks::<8>();
-        let mut high = vdupq_n_u16(0);
-
-        for (block, slots) in blocks.iter().zip(dst.as_chunks_mut::<8>().0) {
-            // SAFETY: `block` has 32 bytes (`8 * [u8; 4]`) and `slots` has 8 writable `i16`s.
-            unsafe {
-                let halves = vld2q_u16(block.as_ptr().cast());
-                let low = vreinterpretq_s16_u16(halves.0);
-                let sign = vreinterpretq_u16_s16(vshrq_n_s16::<15>(low));
-                high = vorrq_u16(high, veorq_u16(halves.1, sign));
-                vst1q_s16(slots.as_mut_ptr().cast(), low);
-            }
-        }
-
-        let mut invalid = i32::from(vmaxvq_u16(high));
-        for (bytes, slot) in tail.iter().zip(&mut dst[blocks.len() * 8..]) {
-            let low = i16::from_le_bytes([bytes[0], bytes[1]]);
-            invalid |= i32::from_le_bytes(*bytes) ^ i32::from(low);
-            slot.write(low);
-        }
-        // SAFETY: every slot in `0..values.len()` was initialized above.
-        unsafe { out.set_len(values.len()) };
-        (out.freeze(), invalid == 0)
     }
 }

@@ -12,7 +12,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use arrow_array::RecordBatch;
-use arrow_schema::SchemaRef;
+use arrow_schema::{Field as ArrowField, SchemaRef};
 use futures::Stream;
 use vortex_array::ExecutionCtx;
 use vortex_arrow::{ArrowExportOptions, CompactBuffers};
@@ -23,7 +23,7 @@ use crate::sync::WaitRegistration;
 
 use super::lease::StreamLease;
 use super::shared_pump::{IoPumpMetrics, PartitionLease, SharedIoPump};
-use super::stream::array_to_record_batch;
+use super::stream::{array_to_record_batch_with_target, build_target_struct_field};
 use super::telemetry::HostScanTelemetry;
 
 /// Default [`PartitionStream::with_yield_interval`]: the longest a poll keeps running batches
@@ -47,6 +47,7 @@ pub struct PartitionStream {
     export_opts: ArrowExportOptions,
     exec_ctx: ExecutionCtx,
     cached_schema: Option<SchemaRef>,
+    target_struct_field: Option<Arc<ArrowField>>,
     /// Yield to the executor (wake ourselves, return `Pending`) on the next poll before doing
     /// more work. See [`PartitionStream::poll_next`] for why.
     yield_next: bool,
@@ -81,6 +82,7 @@ impl PartitionStream {
             export_opts,
             exec_ctx,
             cached_schema: None,
+            target_struct_field: None,
             yield_next: true,
             last_yield: None,
             yield_interval: DEFAULT_YIELD_INTERVAL,
@@ -107,6 +109,7 @@ impl PartitionStream {
     /// Pre-populates the partition stream's Arrow `SchemaRef` (matching DataFusion `RecordBatchStream::schema()`).
     #[must_use]
     pub fn with_schema(mut self, schema: SchemaRef) -> Self {
+        self.target_struct_field = build_target_struct_field(schema.as_ref());
         self.cached_schema = Some(schema);
         self
     }
@@ -188,7 +191,13 @@ impl Stream for PartitionStream {
                     if arr.is_empty() {
                         continue;
                     }
-                    let res = array_to_record_batch(arr, &this.export_opts, &mut this.exec_ctx);
+                    let res = array_to_record_batch_with_target(
+                        arr,
+                        this.target_struct_field.as_deref(),
+                        this.cached_schema.as_ref(),
+                        &this.export_opts,
+                        &mut this.exec_ctx,
+                    );
                     if let Ok(rb) = &res
                         && this.cached_schema.is_none()
                     {

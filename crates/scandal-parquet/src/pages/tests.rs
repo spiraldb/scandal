@@ -7,8 +7,8 @@ use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 use arrow_array::{
-    Array, ArrayRef as ArrowArrayRef, BooleanArray, Decimal128Array, Float64Array, Int16Array,
-    Int32Array, Int64Array, RecordBatch, StringArray,
+    Array, ArrayRef as ArrowArrayRef, BooleanArray, Date32Array, Decimal128Array, Float64Array,
+    Int16Array, Int32Array, Int64Array, RecordBatch, StringArray,
 };
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
@@ -21,8 +21,10 @@ use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersi
 use parquet::schema::types::{ColumnDescriptor, ColumnPath, Type as SchemaType};
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::chunked::ChunkedArrayExt;
+use vortex_array::arrays::extension::ExtensionArrayExt;
 use vortex_array::arrays::{
-    BoolArray, Chunked, DecimalArray, Dict, PrimitiveArray, VarBinView, VarBinViewArray,
+    BoolArray, Chunked, Decimal, DecimalArray, Dict, Extension, Primitive, PrimitiveArray,
+    VarBinView, VarBinViewArray,
 };
 use vortex_array::dtype::{DType, DecimalDType, Nullability, PType};
 use vortex_arrow::{ArrowSessionExt, ExecuteArrowExt};
@@ -31,7 +33,7 @@ use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use crate::ParquetSession;
 use scandal::plan::RowSet;
 
-use super::{DecodedDictValues, ParquetDictDecoder, ParquetPageDecoder};
+use super::{DecodedDictValues, HybridRleDecoder, ParquetDictDecoder, ParquetPageDecoder};
 
 fn write_test_parquet(
     batch: &RecordBatch,
@@ -650,5 +652,349 @@ fn straddling_morsels_hit_page_cache_and_fuse_varbinview_flat() -> VortexResult<
         actual.as_ref() == batch.column(1).as_ref(),
         "Straddling morsel VarBinView fusion + page cache mismatch against ground truth"
     );
+    Ok(())
+}
+
+#[test]
+fn eager_dict_and_plain_fuse_extension_date32_decimal_and_utf8_on_partial_runs() -> VortexResult<()>
+{
+    let n = 1_200usize;
+    let date_col: Date32Array = (0..n)
+        .map(|i| {
+            let v = 8_000 + i32::try_from(i % 200).unwrap_or(0);
+            (i % 17 != 0).then_some(v)
+        })
+        .collect();
+    let date_req_col: Date32Array = (0..n)
+        .map(|i| 9_000 + i32::try_from(i % 45).unwrap_or(0))
+        .collect::<Vec<_>>()
+        .into();
+    let dec64_col = Decimal128Array::from_iter((0..n).map(|i| {
+        let sign = if i % 5 == 0 { -1_i128 } else { 1_i128 };
+        let val = sign * (i128::try_from((i % 37) * 12_345).unwrap_or(0));
+        (i % 19 != 0).then_some(val)
+    }))
+    .with_precision_and_scale(15, 2)
+    .map_err(|e| vortex_err!("{e}"))?;
+    let dec128_col = Decimal128Array::from_iter_values((0..n).map(|i| {
+        let sign = if i % 3 == 0 { -1_i128 } else { 1_i128 };
+        sign * (10_000_000_000_000_000_000_i128 + i128::try_from(i % 13).unwrap_or(0))
+    }))
+    .with_precision_and_scale(30, 4)
+    .map_err(|e| vortex_err!("{e}"))?;
+    let dec32_col = Decimal128Array::from_iter_values(
+        (0..n).map(|i| i128::try_from((i % 9) * 125).unwrap_or(0) - 500),
+    )
+    .with_precision_and_scale(7, 2)
+    .map_err(|e| vortex_err!("{e}"))?;
+    let str_col: StringArray = (0..n)
+        .map(|i| {
+            (i % 11 != 0).then_some(match i % 5 {
+                0 => "MAIL",
+                1 => "SHIP",
+                2 => "LONG_TRANSPORT_MODE_AIR_EXPRESS",
+                3 => "RAIL",
+                _ => "TRUCK",
+            })
+        })
+        .collect();
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("d_null", DataType::Date32, true),
+        Field::new("d_req", DataType::Date32, false),
+        Field::new("dec15", DataType::Decimal128(15, 2), true),
+        Field::new("dec30", DataType::Decimal128(30, 4), false),
+        Field::new("dec7", DataType::Decimal128(7, 2), false),
+        Field::new("mode", DataType::Utf8, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(date_col),
+            Arc::new(date_req_col),
+            Arc::new(dec64_col),
+            Arc::new(dec128_col),
+            Arc::new(dec32_col),
+            Arc::new(str_col),
+        ],
+    )
+    .map_err(|e| vortex_err!("{e}"))?;
+
+    let session = ParquetSession::new();
+    let dtypes: Vec<DType> = schema
+        .fields()
+        .iter()
+        .map(|f| crate::metadata::arrow_field_to_vortex_dtype(f, &session))
+        .collect::<VortexResult<_>>()?;
+
+    let sel_01pct = RowSet::from_indices(vec![7, 513]);
+    let sel_scattered = RowSet::from_indices(
+        (0..n as u64)
+            .filter(|i| i % 3 == 1 || i % 17 == 0)
+            .collect::<Vec<_>>(),
+    );
+    let sel_99pct = RowSet::from_range(0..n as u64).difference(&RowSet::from_indices(vec![0, 555]));
+    let sel_100pct = RowSet::from_range(0..n as u64);
+
+    for (dict_on, ver) in [
+        (true, WriterVersion::PARQUET_2_0),
+        (false, WriterVersion::PARQUET_1_0),
+        (false, WriterVersion::PARQUET_2_0),
+    ] {
+        let pq_bytes = write_test_parquet(
+            &batch,
+            Compression::ZSTD(Default::default()),
+            ver,
+            dict_on,
+            None,
+        )?;
+        let file_len = pq_bytes.len() as u64;
+        let meta = ParquetMetaDataReader::new()
+            .with_page_index_policy(PageIndexPolicy::Required)
+            .parse_and_finish(&pq_bytes)
+            .map_err(|e| vortex_err!("{e}"))?;
+        let rg = meta.row_group(0);
+        let rg_rows = n as u64;
+
+        // Verify contiguous page coalescing on full-RowGroup `plan_ranges`: MUST emit 1 contiguous range!
+        for col_idx in 0..dtypes.len() {
+            let locs = meta
+                .page_index()
+                .and_then(|pi| pi.offset_index(0, col_idx))
+                .map(|oi| oi.page_locations().as_slice());
+            vortex_ensure!(
+                locs.is_some_and(|l| l.len() >= 4),
+                "Expected >= 4 pages on col {col_idx}"
+            );
+            let full_ranges = ParquetPageDecoder::plan_ranges(
+                rg.column(col_idx),
+                locs,
+                file_len,
+                rg_rows,
+                &(0..rg_rows),
+                &sel_100pct,
+                true,
+            )?;
+            vortex_ensure!(
+                full_ranges.len() == 1,
+                "Expected contiguous pages + dict to coalesce into 1 Range<u64>, got {:?}",
+                full_ranges
+            );
+        }
+
+        for sel in [&sel_01pct, &sel_scattered, &sel_99pct, &sel_100pct] {
+            let arrow_sel = row_set_to_arrow_selection(sel, n);
+            let expected_rbs: Vec<RecordBatch> =
+                ParquetRecordBatchReaderBuilder::try_new(pq_bytes.clone())
+                    .map_err(|e| vortex_err!("{e}"))?
+                    .with_row_selection(arrow_sel)
+                    .with_batch_size(n)
+                    .build()
+                    .map_err(|e| vortex_err!("{e}"))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| vortex_err!("{e}"))?;
+            let expected_rb = &expected_rbs[0];
+
+            for (col_idx, dt) in dtypes.iter().enumerate() {
+                let col_meta = rg.column(col_idx);
+                let descr = rg.schema_descr().column(col_idx);
+                let locs = meta
+                    .page_index()
+                    .and_then(|pi| pi.offset_index(0, col_idx))
+                    .map(|oi| oi.page_locations().as_slice());
+                let planned = ParquetPageDecoder::plan_ranges(
+                    col_meta,
+                    locs,
+                    file_len,
+                    rg_rows,
+                    &(0..rg_rows),
+                    sel,
+                    true,
+                )?;
+                let slices: Vec<_> = planned
+                    .iter()
+                    .map(|r| {
+                        let lo = usize::try_from(r.start).unwrap_or(0);
+                        let hi = usize::try_from(r.end).unwrap_or(0);
+                        (r.clone(), pq_bytes.slice(lo..hi))
+                    })
+                    .collect();
+                let shared_dict: OnceLock<Arc<DecodedDictValues>> = OnceLock::new();
+                let got = ParquetPageDecoder::decode_column_with_options(
+                    col_meta,
+                    &descr,
+                    dt,
+                    file_len,
+                    rg_rows,
+                    locs,
+                    &(0..rg_rows),
+                    sel,
+                    &slices,
+                    Some(&shared_dict),
+                    true,
+                )?;
+
+                // Verify flat single-array fusion (ZERO ChunkedArray / DictArray!) whenever
+                // `dict_on == true` (covering nullable + non-nullable!) or V1 non-nullable PLAIN
+                // (note V2 non-dict integers default to DELTA_BINARY_PACKED in parquet-rs).
+                if dict_on
+                    || (ver == WriterVersion::PARQUET_1_0 && !schema.field(col_idx).is_nullable())
+                {
+                    vortex_ensure!(
+                        !got.is::<Chunked>() && !got.is::<Dict>(),
+                        "Expected single flat array (not Chunked/Dict) for col {col_idx} (dict={dict_on}, sel_len={}), got {}",
+                        sel.len(),
+                        got.encoding_id()
+                    );
+                    match col_idx {
+                        0 | 1 => vortex_ensure!(
+                            got.is::<Extension>()
+                                && got
+                                    .as_opt::<Extension>()
+                                    .is_some_and(|e| e.storage_array().is::<Primitive>()),
+                            "Expected flat ExtensionArray(PrimitiveArray) on Date32 col {col_idx}"
+                        ),
+                        2..=4 => vortex_ensure!(
+                            got.is::<Decimal>(),
+                            "Expected flat DecimalArray on Decimal col {col_idx}"
+                        ),
+                        5 => vortex_ensure!(
+                            got.is::<VarBinView>(),
+                            "Expected flat VarBinViewArray on Utf8 col {col_idx}"
+                        ),
+                        _ => {}
+                    }
+                }
+
+                let mut ctx = session.create_execution_ctx();
+                let expected_vx = session.arrow().from_arrow_array(
+                    Arc::clone(expected_rb.column(col_idx)),
+                    schema.field(col_idx),
+                )?;
+                vortex_ensure!(got.len() == expected_vx.len(), "Length mismatch");
+                for r_i in 0..got.len() {
+                    let va = got.execute_scalar(r_i, &mut ctx)?;
+                    let vb = expected_vx.execute_scalar(r_i, &mut ctx)?;
+                    vortex_ensure!(
+                        va == vb,
+                        "Mismatch on col {col_idx} (dict={dict_on}) row {r_i}: {va:?} != {vb:?}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn differential_all_bit_widths_unpack_and_bounds_check() -> VortexResult<()> {
+    // Differential test for `HybridRleDecoder::decode_u32_checked` and `decode_u32_append`
+    // across ALL bit-widths 0..=32 (specifically covering 1..=24 including 7, 15, 17).
+    fn pack_lsb_stream(codes: &[u32], bw: usize) -> Vec<u8> {
+        let groups = codes.len().div_ceil(8);
+        let mut out = Vec::new();
+        // ULEB128 header `(groups << 1) | 1`
+        let mut hdr = u32::try_from((groups << 1) | 1).unwrap_or(1);
+        loop {
+            let mut b = u8::try_from(hdr & 0x7f).unwrap_or(0);
+            hdr >>= 7;
+            if hdr != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if hdr == 0 {
+                break;
+            }
+        }
+        if bw == 0 {
+            return out;
+        }
+        let total_bits = groups * 8 * bw;
+        let payload_len = total_bits.div_ceil(8);
+        let base = out.len();
+        out.resize(base + payload_len, 0u8);
+        let payload = &mut out[base..];
+        for (idx, &code) in codes.iter().enumerate() {
+            let start_bit = idx * bw;
+            for bit in 0..bw {
+                if ((code >> bit) & 1) != 0 {
+                    let pos = start_bit + bit;
+                    payload[pos / 8] |= 1u8 << (pos % 8);
+                }
+            }
+        }
+        out
+    }
+
+    let count = 139usize; // 4 full 32-code blocks + 11-element tail
+    for bw in 0u8..=32 {
+        let domain_mask: u64 = if bw == 0 {
+            0
+        } else if bw == 32 {
+            u64::from(u32::MAX)
+        } else {
+            (1u64 << bw) - 1
+        };
+        // First test full bit-range values (including high bits near `(1 << bw) - 1`!) via `decode_u32_checked`.
+        let full_range_expected: Vec<u32> = (0..count)
+            .map(|i| {
+                if bw == 0 {
+                    0
+                } else {
+                    let raw = (u64::try_from(i).unwrap_or(0))
+                        .wrapping_mul(0x9E37_79B9)
+                        .wrapping_add(
+                            domain_mask.saturating_sub(u64::try_from(i % 7).unwrap_or(0)),
+                        )
+                        & domain_mask;
+                    u32::try_from(raw).unwrap_or(0)
+                }
+            })
+            .collect();
+        let full_range_stream = pack_lsb_stream(&full_range_expected, usize::from(bw));
+        let full_decoded =
+            HybridRleDecoder::decode_u32_checked(&full_range_stream, bw, count, None)?;
+        vortex_ensure!(
+            full_decoded.as_slice() == full_range_expected.as_slice(),
+            "Full-range unpack mismatch at bit_width={bw}"
+        );
+
+        // Next test dictionary bounds-check & gather paths over a materialized dictionary (`<= 140_000` entries so bw=15 & bw=17 use full range!).
+        let max_val: usize = if bw == 0 {
+            1
+        } else if bw < 18 {
+            1usize << bw
+        } else {
+            140_000
+        };
+        let expected: Vec<u32> = (0..count)
+            .map(|i| u32::try_from((i * 7_919 + 11) % max_val).unwrap_or(0))
+            .collect();
+        let stream = pack_lsb_stream(&expected, usize::from(bw));
+
+        let decoded = HybridRleDecoder::decode_u32_checked(&stream, bw, count, Some(max_val))?;
+        vortex_ensure!(
+            decoded.as_slice() == expected.as_slice(),
+            "Unpack mismatch at bit_width={bw}"
+        );
+
+        // Out-of-bounds dict_len check must reject when `dict_len <= actual_max`.
+        if let Some(&actual_max) = expected.iter().max()
+            && actual_max > 0
+        {
+            vortex_ensure!(
+                HybridRleDecoder::decode_u32_checked(&stream, bw, count, Some(actual_max as usize))
+                    .is_err(),
+                "Expected out-of-bounds error for bw={bw}, actual_max={actual_max}"
+            );
+        }
+
+        let mut appended = vortex_buffer::BufferMut::<u32>::with_capacity(count);
+        HybridRleDecoder::decode_u32_append(&stream, bw, count, Some(max_val), &mut appended)?;
+        vortex_ensure!(
+            appended.as_slice() == expected.as_slice(),
+            "decode_u32_append mismatch at bit_width={bw}"
+        );
+    }
     Ok(())
 }

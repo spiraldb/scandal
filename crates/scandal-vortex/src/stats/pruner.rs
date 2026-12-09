@@ -1,10 +1,8 @@
 //! Sans-IO file-level and per-zone `ZonedLayout` statistics pruner (`VortexZonePruner`).
 
-use std::future::poll_fn;
 use std::iter;
 use std::ops::Range;
 use std::sync::Arc;
-use std::task::Poll;
 
 use futures::future::BoxFuture;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -13,9 +11,8 @@ use vortex_array::arrays::StructArray;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
-use vortex_array::serde::SerializedArray;
 use vortex_array::{ArrayRef, VortexSessionExecute};
-use vortex_error::{VortexResult, vortex_err};
+use vortex_error::VortexResult;
 use vortex_file::{Footer, SegmentSpec};
 use vortex_layout::LayoutRef;
 use vortex_layout::layouts::chunked::Chunked;
@@ -24,17 +21,23 @@ use vortex_layout::layouts::zoned::Zoned;
 use vortex_session::VortexSession;
 
 use scandal::compile::{CompiledConjunct, EvidenceEvaluator, ZoneStats};
-use scandal::io::{ByteRead, ObjectId, Priority, ReadBatchBuilder, ReadBatchStep, ReadTarget};
+use scandal::io::ObjectId;
 use scandal::plan::{EvidenceSource, FieldId, FieldMaskOps, IoCx, ZoneBounds};
 
 use crate::registry::{DecodedZoneStatsCache, PrebuiltZoneStatColumns};
 
 use super::extract::{
-    build_prebuilt_stat_columns, extract_zone_stats_from_struct, lookup_prebuilt_stat,
+    align_stat_dtype, build_prebuilt_from_struct, build_prebuilt_stat_columns,
+    extract_zone_stats_from_struct, lookup_prebuilt_stat, resolve_zone_stat_column,
 };
 use super::source::VortexFileZoneSource;
+use super::{decode_flat_stats_handle, resolve_preloaded_or_fetch_segment};
 
-type UniformPrebuiltEntry = (Arc<[ZoneStats]>, Arc<PrebuiltZoneStatColumns>);
+type UniformPrebuiltEntry = (
+    StructArray,
+    Arc<[AggregateFnRef]>,
+    Arc<PrebuiltZoneStatColumns>,
+);
 type UniformPrebuiltResult = Option<(u64, usize, FxHashMap<FieldId, UniformPrebuiltEntry>)>;
 
 #[derive(Debug)]
@@ -62,11 +65,15 @@ impl EvidenceSource for VortexUniformZoneEvidence {
         let Some(col_id) = FieldMaskOps::top_field_id(input) else {
             return Box::pin(async { Ok(None) });
         };
-        let Some((z_stats, prebuilt)) = self.cols.get(&col_id) else {
+        let Some((st, agg_fns, prebuilt)) = self.cols.get(&col_id) else {
             return Box::pin(async { Ok(None) });
         };
         if let Ok(Some(arr)) = lookup_prebuilt_stat(prebuilt, agg, stat_dtype, None) {
             return Box::pin(async move { Ok(Some(arr)) });
+        }
+        if let Ok(Some((col_arr, _))) = resolve_zone_stat_column(st, agg_fns, agg) {
+            let aligned = align_stat_dtype(col_arr, stat_dtype).map(Some);
+            return Box::pin(async move { aligned });
         }
         let Some(col_dt) = self
             .root_dtype
@@ -75,9 +82,18 @@ impl EvidenceSource for VortexUniformZoneEvidence {
         else {
             return Box::pin(async { Ok(None) });
         };
-        let opt_zones: Vec<Option<ZoneStats>> = z_stats.iter().cloned().map(Some).collect();
-        let res = ZoneStats::bind_stat_array(&opt_zones, &self.bounds, &col_dt, agg, stat_dtype);
-        Box::pin(async move { res })
+        let st_clone = st.clone();
+        let agg_fns_clone = Arc::clone(agg_fns);
+        let bounds = self.bounds.clone();
+        let agg_clone = agg.clone();
+        let stat_dt = stat_dtype.clone();
+        Box::pin(async move {
+            let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
+            let extracted =
+                extract_zone_stats_from_struct(&st_clone, &col_dt, &agg_fns_clone, &mut ctx)?;
+            let opt_zones: Vec<Option<ZoneStats>> = extracted.into_iter().map(Some).collect();
+            ZoneStats::bind_stat_array(&opt_zones, &bounds, &col_dt, &agg_clone, &stat_dt)
+        })
     }
 }
 
@@ -266,54 +282,15 @@ impl VortexZonePruner {
                 root_dtype: root_layout.dtype().clone(),
                 cols: uniform_cols,
             };
-            let mut falsified = vec![false; nzones];
-            for c in conjuncts {
-                if let Some(proof) = &c.falsify_proof
-                    && let Some(Ok(mask)) = EvidenceEvaluator::eval_proof_now(
-                        proof,
-                        &uniform_ev,
-                        &uniform_ev.bounds,
-                        io,
-                        &mut exec_ctx,
-                    )
-                {
-                    for (z, f_slot) in falsified
-                        .iter_mut()
-                        .enumerate()
-                        .take(nzones.min(mask.len()))
-                    {
-                        if mask.value(z) {
-                            *f_slot = true;
-                        }
-                    }
-                }
-            }
-            let mut satisfiable_cols: FxHashSet<FieldId> = FxHashSet::default();
-            if falsified.iter().any(|&f| !f) {
-                for c in conjuncts {
-                    if let Some(proof) = &c.satisfy_proof
-                        && let Some(Ok(mask)) = EvidenceEvaluator::eval_proof_now(
-                            proof,
-                            &uniform_ev,
-                            &uniform_ev.bounds,
-                            io,
-                            &mut exec_ctx,
-                        )
-                        && (0..nzones.min(mask.len())).any(|z| !falsified[z] && mask.value(z))
-                    {
-                        match c.filter_cols.indices() {
-                            Some(ids) => {
-                                satisfiable_cols.extend(ids.iter().copied());
-                            }
-                            None => {
-                                for i in 0..num_fields {
-                                    satisfiable_cols.insert(FieldId(i));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            let (falsified, satisfiable_cols) = evaluate_evidence_conjuncts(
+                conjuncts,
+                &uniform_ev,
+                &uniform_ev.bounds,
+                nzones,
+                num_fields,
+                io,
+                &mut exec_ctx,
+            );
             let mut surviving: Vec<Range<u64>> = Vec::new();
             for (z, &is_false) in falsified.iter().enumerate() {
                 if is_false {
@@ -324,13 +301,7 @@ impl VortexZonePruner {
                     break;
                 }
                 let end = start.saturating_add(zone_len).min(full_rows);
-                if let Some(last) = surviving.last_mut()
-                    && last.end == start
-                {
-                    last.end = end;
-                } else {
-                    surviving.push(start..end);
-                }
+                push_coalesced_range(&mut surviving, start..end);
             }
             return Ok((surviving, satisfiable_cols));
         }
@@ -405,71 +376,77 @@ impl VortexZonePruner {
             root_dtype: root_layout.dtype().clone(),
             col_zones,
         };
-        let mut falsified = vec![false; nzones];
-        for c in conjuncts {
-            if let Some(proof) = &c.falsify_proof
-                && let Some(Ok(mask)) = EvidenceEvaluator::eval_proof_now(
-                    proof,
-                    &elem_evidence,
-                    &elem_evidence.bounds,
-                    io,
-                    &mut exec_ctx,
-                )
-            {
-                for (z, f) in falsified
-                    .iter_mut()
-                    .enumerate()
-                    .take(nzones.min(mask.len()))
-                {
-                    if mask.value(z) {
-                        *f = true;
-                    }
-                }
-            }
-        }
-
-        let mut satisfiable_cols: FxHashSet<FieldId> = FxHashSet::default();
-        if falsified.iter().any(|&f| !f) {
-            for c in conjuncts {
-                if let Some(proof) = &c.satisfy_proof
-                    && let Some(Ok(mask)) = EvidenceEvaluator::eval_proof_now(
-                        proof,
-                        &elem_evidence,
-                        &elem_evidence.bounds,
-                        io,
-                        &mut exec_ctx,
-                    )
-                    && (0..nzones.min(mask.len())).any(|z| !falsified[z] && mask.value(z))
-                {
-                    match c.filter_cols.indices() {
-                        Some(ids) => {
-                            satisfiable_cols.extend(ids.iter().copied());
-                        }
-                        None => {
-                            for i in 0..num_fields {
-                                satisfiable_cols.insert(FieldId(i));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
+        let (falsified, satisfiable_cols) = evaluate_evidence_conjuncts(
+            conjuncts,
+            &elem_evidence,
+            &elem_evidence.bounds,
+            nzones,
+            num_fields,
+            io,
+            &mut exec_ctx,
+        );
         let mut surviving: Vec<Range<u64>> = Vec::new();
         for (z, span) in spans.into_iter().enumerate() {
-            if falsified[z] {
-                continue;
-            }
-            if let Some(last) = surviving.last_mut()
-                && last.end == span.start
-            {
-                last.end = span.end;
-            } else {
-                surviving.push(span);
+            if !falsified[z] {
+                push_coalesced_range(&mut surviving, span);
             }
         }
 
         Ok((surviving, satisfiable_cols))
+    }
+}
+
+fn evaluate_evidence_conjuncts(
+    conjuncts: &[CompiledConjunct],
+    evidence: &dyn EvidenceSource,
+    bounds: &ZoneBounds,
+    nzones: usize,
+    num_fields: usize,
+    io: &mut IoCx<'_>,
+    exec_ctx: &mut vortex_array::ExecutionCtx,
+) -> (Vec<bool>, FxHashSet<FieldId>) {
+    let mut falsified = vec![false; nzones];
+    for c in conjuncts {
+        if let Some(proof) = &c.falsify_proof
+            && let Some(Ok(mask)) =
+                EvidenceEvaluator::eval_proof_now(proof, evidence, bounds, io, exec_ctx)
+        {
+            for (z, f_slot) in falsified
+                .iter_mut()
+                .enumerate()
+                .take(nzones.min(mask.len()))
+            {
+                if mask.value(z) {
+                    *f_slot = true;
+                }
+            }
+        }
+    }
+    let mut satisfiable_cols: FxHashSet<FieldId> = FxHashSet::default();
+    if falsified.iter().any(|&f| !f) {
+        for c in conjuncts {
+            if let Some(proof) = &c.satisfy_proof
+                && let Some(Ok(mask)) =
+                    EvidenceEvaluator::eval_proof_now(proof, evidence, bounds, io, exec_ctx)
+                && (0..nzones.min(mask.len())).any(|z| !falsified[z] && mask.value(z))
+            {
+                match c.filter_cols.indices() {
+                    Some(ids) => satisfiable_cols.extend(ids.iter().copied()),
+                    None => satisfiable_cols.extend((0..num_fields).map(FieldId)),
+                }
+            }
+        }
+    }
+    (falsified, satisfiable_cols)
+}
+
+fn push_coalesced_range(surviving: &mut Vec<Range<u64>>, range: Range<u64>) {
+    if let Some(last) = surviving.last_mut()
+        && last.end == range.start
+    {
+        last.end = range.end;
+    } else {
+        surviving.push(range);
     }
 }
 
@@ -489,11 +466,10 @@ async fn collect_field_zone_windows(
         return Ok(Some(Vec::new()));
     }
     if let Some(zoned) = layout.as_opt::<Zoned>() {
-        let zone_len = zoned
-            .zone_maps()
-            .first()
-            .and_then(|zm| u64::try_from(zm.zone_len()).ok())
-            .unwrap_or(0);
+        let Some(zone_map_spec) = zoned.zone_maps().first() else {
+            return Ok(None);
+        };
+        let zone_len = u64::try_from(zone_map_spec.zone_len()).unwrap_or(0);
         if zone_len == 0 {
             return Ok(None);
         }
@@ -503,6 +479,9 @@ async fn collect_field_zone_windows(
         let Some(stats_vec) = decode_zone_stats_layout(
             &zones_layout,
             layout.dtype(),
+            zone_map_spec.aggregate_fns(),
+            zone_len,
+            row_count,
             segment_map,
             preloaded,
             zone_cache,
@@ -566,6 +545,9 @@ async fn collect_field_zone_windows(
 async fn decode_zone_stats_layout(
     zones_layout: &LayoutRef,
     col_dtype: &DType,
+    aggregate_fns: &[AggregateFnRef],
+    zone_len: u64,
+    row_count: u64,
     segment_map: &[SegmentSpec],
     preloaded: &FxHashMap<u32, BufferHandle>,
     zone_cache: Option<&DecodedZoneStatsCache>,
@@ -580,43 +562,39 @@ async fn decode_zone_stats_layout(
         };
         let raw_id = *seg_id;
         if let Some(cache) = zone_cache
-            && let Some((_, cached_stats)) = cache.get_for_object(object_id, raw_id)
+            && let Some((cached_st, cached_stats)) = cache.get_for_object(object_id, raw_id)
         {
-            return Ok(Some(cached_stats.as_ref().to_vec()));
+            if !cached_stats.is_empty() {
+                return Ok(Some(cached_stats.as_ref().to_vec()));
+            }
+            let mut exec_ctx = session.create_execution_ctx();
+            return extract_zone_stats_from_struct(
+                &cached_st,
+                col_dtype,
+                aggregate_fns,
+                &mut exec_ctx,
+            )
+            .map(Some);
         }
-        let handle = if let Some(pre) = preloaded.get(&raw_id) {
-            pre.clone()
-        } else {
-            let idx = usize::try_from(raw_id).unwrap_or(usize::MAX);
-            let Some(spec) = segment_map.get(idx) else {
-                return Ok(None);
-            };
-            let target = ReadTarget::new(
-                object_id,
-                ByteRead::range_aligned(spec.offset, spec.length, spec.alignment),
-            );
-            fetch_zone_segment(io, target).await?
+        let Some(handle) =
+            resolve_preloaded_or_fetch_segment(raw_id, preloaded, segment_map, object_id, io)
+                .await?
+        else {
+            return Ok(None);
         };
 
         let nzones = usize::try_from(zones_layout.row_count()).unwrap_or(0);
         if nzones == 0 {
             return Ok(Some(Vec::new()));
         }
-        let parts = match flat.array_tree() {
-            Some(tree) => SerializedArray::from_flatbuffer_and_segment(tree.clone(), handle)?,
-            None => SerializedArray::try_from(handle)?,
-        };
-        let arr = parts.decode(zones_layout.dtype(), nzones, flat.array_ctx(), session)?;
+        let st = decode_flat_stats_handle(zones_layout, flat, handle, session)?;
         let mut exec_ctx = session.create_execution_ctx();
-        let st = arr.execute::<StructArray>(&mut exec_ctx)?;
-        let extracted = extract_zone_stats_from_struct(&st, col_dtype, &mut exec_ctx)?;
+        let extracted =
+            extract_zone_stats_from_struct(&st, col_dtype, aggregate_fns, &mut exec_ctx)?;
         if let Some(cache) = zone_cache {
             let arc_stats: Arc<[ZoneStats]> = Arc::from(extracted.as_slice());
             let prebuilt = Arc::new(build_prebuilt_stat_columns(
-                &arc_stats,
-                col_dtype,
-                8_192,
-                8_192_u64.saturating_mul(arc_stats.len() as u64),
+                &arc_stats, col_dtype, zone_len, row_count,
             ));
             cache.insert_with_prebuilt_for_object(object_id, raw_id, st, arc_stats, prebuilt);
         }
@@ -630,6 +608,9 @@ async fn decode_zone_stats_layout(
                 let Some(mut sub) = Box::pin(decode_zone_stats_layout(
                     &child,
                     col_dtype,
+                    aggregate_fns,
+                    zone_len,
+                    row_count,
                     segment_map,
                     preloaded,
                     zone_cache,
@@ -648,31 +629,6 @@ async fn decode_zone_stats_layout(
     }
 
     Ok(None)
-}
-
-async fn fetch_zone_segment(io: &mut IoCx<'_>, target: ReadTarget) -> VortexResult<BufferHandle> {
-    let mut b = ReadBatchBuilder::with_capacity(1);
-    b.add_fetch(target);
-    let batch = io.session_mut().submit_batch(b, Priority::Pioneer);
-    let scheduler = Arc::clone(io.scheduler());
-    scheduler.flush(io.session_mut(), None);
-    poll_fn(|cx| match batch.poll() {
-        ReadBatchStep::Ready(Ok(mut bufs)) => {
-            if let Some(h) = bufs.pop() {
-                Poll::Ready(Ok(h))
-            } else {
-                Poll::Ready(Err(vortex_err!("empty zone ReadBatch")))
-            }
-        }
-        ReadBatchStep::Ready(Err(err)) => Poll::Ready(Err(vortex_err!("{err}"))),
-        ReadBatchStep::Blocked(waiter) => {
-            if waiter.register(cx.waker().clone()) {
-                cx.waker().wake_by_ref();
-            }
-            Poll::Pending
-        }
-    })
-    .await
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -701,14 +657,14 @@ async fn try_collect_uniform_prebuilt_cols(
         let Some(zoned) = field_layout.as_opt::<Zoned>() else {
             return Ok(None);
         };
-        let zl = zoned
-            .zone_maps()
-            .first()
-            .and_then(|zm| u64::try_from(zm.zone_len()).ok())
-            .unwrap_or(0);
+        let Some(zone_map_spec) = zoned.zone_maps().first() else {
+            return Ok(None);
+        };
+        let zl = u64::try_from(zone_map_spec.zone_len()).unwrap_or(0);
         if zl == 0 {
             return Ok(None);
         }
+        let agg_fns = Arc::clone(zone_map_spec.aggregate_fns());
         let Some(zones_layout) = field_layout.slot(1)? else {
             return Ok(None);
         };
@@ -727,55 +683,55 @@ async fn try_collect_uniform_prebuilt_cols(
         }
 
         let entry = if let Some(cache) = zone_cache
-            && let Some((_, z_arc, prebuilt)) = cache.get_full_for_object(object_id, raw_id)
+            && let Some((st, _, prebuilt)) = cache.get_full_for_object(object_id, raw_id)
             && prebuilt.col_dtype.as_ref() == Some(field_layout.dtype())
         {
-            (z_arc, prebuilt)
+            (st, agg_fns, prebuilt)
         } else {
-            let handle = if let Some(pre) = preloaded.get(&raw_id) {
-                pre.clone()
-            } else {
-                let idx = usize::try_from(raw_id).unwrap_or(usize::MAX);
-                let Some(spec) = segment_map.get(idx) else {
-                    return Ok(None);
-                };
-                let target = ReadTarget::new(
-                    object_id,
-                    ByteRead::range_aligned(spec.offset, spec.length, spec.alignment),
-                );
-                fetch_zone_segment(io, target).await?
+            let Some(handle) =
+                resolve_preloaded_or_fetch_segment(raw_id, preloaded, segment_map, object_id, io)
+                    .await?
+            else {
+                return Ok(None);
             };
-            let parts = match flat.array_tree() {
-                Some(tree) => SerializedArray::from_flatbuffer_and_segment(tree.clone(), handle)?,
-                None => SerializedArray::try_from(handle)?,
-            };
-            let arr = parts.decode(
-                zones_layout.dtype(),
-                layout_nzones,
-                flat.array_ctx(),
-                session,
-            )?;
+            let st = decode_flat_stats_handle(&zones_layout, flat, handle, session)?;
             let mut exec_ctx = session.create_execution_ctx();
-            let st = arr.execute::<StructArray>(&mut exec_ctx)?;
-            let extracted =
-                extract_zone_stats_from_struct(&st, field_layout.dtype(), &mut exec_ctx)?;
-            let z_arc: Arc<[ZoneStats]> = Arc::from(extracted.as_slice());
-            let prebuilt = Arc::new(build_prebuilt_stat_columns(
-                &z_arc,
-                field_layout.dtype(),
-                zl,
-                full_rows,
-            ));
+            let (z_arc, prebuilt) = if !field_layout.dtype().is_float() {
+                let prebuilt = Arc::new(build_prebuilt_from_struct(
+                    &st,
+                    field_layout.dtype(),
+                    &agg_fns,
+                    zl,
+                    full_rows,
+                    &mut exec_ctx,
+                )?);
+                (Arc::from([]), prebuilt)
+            } else {
+                let extracted = extract_zone_stats_from_struct(
+                    &st,
+                    field_layout.dtype(),
+                    &agg_fns,
+                    &mut exec_ctx,
+                )?;
+                let z_arc: Arc<[ZoneStats]> = Arc::from(extracted.as_slice());
+                let prebuilt = Arc::new(build_prebuilt_stat_columns(
+                    &z_arc,
+                    field_layout.dtype(),
+                    zl,
+                    full_rows,
+                ));
+                (z_arc, prebuilt)
+            };
             if let Some(cache) = zone_cache {
                 cache.insert_with_prebuilt_for_object(
                     object_id,
                     raw_id,
-                    st,
-                    Arc::clone(&z_arc),
+                    st.clone(),
+                    z_arc,
                     Arc::clone(&prebuilt),
                 );
             }
-            (z_arc, prebuilt)
+            (st, agg_fns, prebuilt)
         };
 
         if let Some(prev_zl) = common_zl

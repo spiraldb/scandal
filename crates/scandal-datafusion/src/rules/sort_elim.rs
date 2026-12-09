@@ -155,16 +155,16 @@ enum ChainStep {
 }
 
 #[derive(Clone, Debug)]
-struct ZoneBoundSummary {
-    row_count: u64,
-    min: Option<DynamicValue>,
-    max: Option<DynamicValue>,
-    null_count: u64,
-    is_exact: bool,
-    has_nan: bool,
+pub(crate) struct ZoneBoundSummary {
+    pub(crate) row_count: u64,
+    pub(crate) min: Option<DynamicValue>,
+    pub(crate) max: Option<DynamicValue>,
+    pub(crate) null_count: u64,
+    pub(crate) is_exact: bool,
+    pub(crate) has_nan: bool,
     /// Whether physical rows inside this zone are proven sorted ascending (`Some(false)`) or
     /// descending (`Some(true)`).
-    intra_sorted_desc: Option<bool>,
+    pub(crate) intra_sorted_desc: Option<bool>,
 }
 
 fn downcast_plan<T: 'static>(plan: &Arc<dyn ExecutionPlan>) -> Option<&T> {
@@ -640,7 +640,7 @@ fn check_zone_sequence(
     true
 }
 
-fn extract_all_table_zones(
+pub(crate) fn extract_all_table_zones(
     cached_files: &[CachedFileMetadata],
     col: FieldId,
     is_nullable: bool,
@@ -1086,6 +1086,186 @@ fn scalar_u64(s: &Scalar) -> Option<u64> {
         PValue::I64(v) => u64::try_from(v).ok(),
         _ => None,
     }
+}
+
+/// Returns `true` when best-first Top-K zone reordering (`zone_sort_order`) can prune enough
+/// non-overlapping tail zones to justify collapsing (or ordering) a [`ScandalExec`].
+///
+/// When file metadata is not cached (e.g. `ScandalFormat::Mixed`), returns `true`. When cached
+/// zone statistics exist, checks whether sorting zones best-first yields non-trivial Top-K
+/// dynamic-filter pruning:
+/// - Under `NULLS FIRST`, if at least one zone may contain NULLs while >= 25% of zones are
+///   strictly non-null, or
+/// - Among zones with known `[min, max]`, once ordered by best candidate bound (`min` ASC or
+///   `max` DESC), if the worst bound (`max` for ASC, `min` for DESC) of the best zone (or 2nd-best
+///   zone) strictly dominates the best candidate bound of at least 25% (and >= 1) of zones!
+#[must_use]
+pub(crate) fn has_beneficial_topk_zone_separation(
+    scandal: &ScandalExec,
+    col: FieldId,
+    options: SortOptions,
+) -> bool {
+    let Some(cached_files) = scandal.cached_metadata() else {
+        return true;
+    };
+    if cached_files.is_empty() || cached_files.len() != scandal.storage().num_files() {
+        return true;
+    }
+    let Some(field) = scandal.table_schema().fields().get(col.0) else {
+        return false;
+    };
+    let Some(zones) = extract_topk_reorderable_zones(
+        cached_files,
+        col,
+        field.is_nullable(),
+        field.data_type().is_floating(),
+        scandal.vortex_session(),
+    ) else {
+        return true;
+    };
+    if zones.len() <= 1 {
+        // Single-zone table has 0 tail zones to prune; keep multi-partition scan parallelism!
+        return false;
+    }
+
+    if options.nulls_first {
+        let null_bearing = zones.iter().filter(|z| z.null_count > 0).count();
+        let non_null = zones.len().saturating_sub(null_bearing);
+        if null_bearing > 0 && non_null * 4 >= zones.len() {
+            return true;
+        }
+    } else {
+        let all_null = zones
+            .iter()
+            .filter(|z| z.row_count > 0 && z.null_count == z.row_count)
+            .count();
+        if all_null < zones.len() && all_null * 4 >= zones.len() {
+            return true;
+        }
+    }
+
+    let mut value_zones: Vec<(&DynamicValue, &DynamicValue)> = zones
+        .iter()
+        .filter_map(|z| match (&z.min, &z.max) {
+            (Some(lo), Some(hi)) => Some((lo, hi)),
+            _ => None,
+        })
+        .collect();
+    if value_zones.len() <= 1 {
+        return false;
+    }
+
+    if options.descending {
+        value_zones.sort_by(|a, b| b.1.partial_cmp_value(a.1).unwrap_or(Ordering::Equal));
+        let pivot_min = match value_zones.get(1) {
+            Some(second)
+                if second.0.partial_cmp_value(value_zones[0].0) == Some(Ordering::Greater) =>
+            {
+                second.0
+            }
+            _ => value_zones[0].0,
+        };
+        let prunable = value_zones
+            .iter()
+            .filter(|(_, hi)| hi.partial_cmp_value(pivot_min) == Some(Ordering::Less))
+            .count();
+        prunable > 0 && prunable * 4 >= value_zones.len()
+    } else {
+        value_zones.sort_by(|a, b| a.0.partial_cmp_value(b.0).unwrap_or(Ordering::Equal));
+        let pivot_max = match value_zones.get(1) {
+            Some(second)
+                if second.1.partial_cmp_value(value_zones[0].1) == Some(Ordering::Less) =>
+            {
+                second.1
+            }
+            _ => value_zones[0].1,
+        };
+        let prunable = value_zones
+            .iter()
+            .filter(|(lo, _)| lo.partial_cmp_value(pivot_max) == Some(Ordering::Greater))
+            .count();
+        prunable > 0 && prunable * 4 >= value_zones.len()
+    }
+}
+
+/// Extracts zone bounds at the exact granularity reordered by `reorder_plan_zones_for_topk`:
+/// - For Parquet files with `> 1` RowGroups, `ScandalExec` reorders RowGroups (1 unit per RG);
+///   for single-RowGroup Parquet files, `ScandalExec` splits at page granularity.
+/// - For Vortex files, `ScandalExec` splits/reorders at Vortex zone-map granularity.
+fn extract_topk_reorderable_zones(
+    cached_files: &[CachedFileMetadata],
+    col: FieldId,
+    is_nullable: bool,
+    is_float: bool,
+    session: &VortexSession,
+) -> Option<Vec<ZoneBoundSummary>> {
+    let mut all_zones = Vec::new();
+    for item in cached_files {
+        match item {
+            CachedFileMetadata::Parquet {
+                metadata,
+                schema_map,
+            } => {
+                let num_rgs = metadata.num_row_groups();
+                if num_rgs == 0 {
+                    continue;
+                }
+                if num_rgs > 1 {
+                    let rg_stats = ParquetStatsExtractor::extract_row_group_stats(
+                        metadata, schema_map, col, session,
+                    )
+                    .ok()??;
+                    if rg_stats.len() != num_rgs {
+                        return None;
+                    }
+                    for (rg_idx, st) in rg_stats.iter().enumerate() {
+                        let rows =
+                            u64::try_from(metadata.row_group(rg_idx).num_rows()).unwrap_or(0);
+                        if rows == 0 {
+                            continue;
+                        }
+                        all_zones.push(zone_stats_to_summary(
+                            st,
+                            rows,
+                            is_nullable,
+                            is_float,
+                            None,
+                        )?);
+                    }
+                } else {
+                    let (file_zones, _) = extract_parquet_file_zones(
+                        metadata,
+                        schema_map,
+                        col,
+                        is_nullable,
+                        is_float,
+                        None,
+                        session,
+                    )?;
+                    all_zones.extend(file_zones);
+                }
+            }
+            CachedFileMetadata::Vortex {
+                footer,
+                zone_segments,
+                ..
+            } => {
+                let file_zones = extract_vortex_file_zones(
+                    footer,
+                    zone_segments,
+                    col,
+                    is_nullable,
+                    is_float,
+                    None,
+                    session,
+                )?;
+                all_zones.extend(file_zones);
+            }
+            #[cfg(feature = "duckdb")]
+            CachedFileMetadata::DuckDb { .. } => return None,
+        }
+    }
+    Some(all_zones)
 }
 
 /// Verifies (in an allocation-free SIMD pass on single-column keys) that `batch` is already

@@ -58,44 +58,18 @@ impl DecodedDictValues {
         self.len() == 0
     }
 
-    /// Borrows the canonical non-UTF8 dictionary `ArrayRef` when in `Self::Ready` state.
+    /// Returns `true` iff [`Self::resolve_values_for_codes`] requires the list of referenced
+    /// `present_codes` (`DeferredUtf8` whose entries have not yet all passed UTF-8 validation).
     #[inline]
     #[must_use]
-    pub const fn ready_array(&self) -> Option<&ArrayRef> {
+    pub fn needs_present_codes_for_validation(&self) -> bool {
         match self {
-            Self::Ready { array, .. } => Some(array),
-            Self::DeferredUtf8 { .. } => None,
-        }
-    }
-
-    /// Returns `(views, backing)` when all dictionary entries are valid UTF-8 (validating once and
-    /// caching `all_utf8_validated`), or `None` if an unreferenced entry contains invalid UTF-8 so
-    /// the caller can fall back to per-code validation.
-    #[must_use]
-    pub fn try_all_valid_utf8_views(&self) -> Option<(&[BinaryView], &Arc<[ByteBuffer]>)> {
-        match self {
-            Self::Ready { .. } => None,
+            Self::Ready { .. } => false,
             Self::DeferredUtf8 {
-                raw_bytes,
-                backing,
                 views,
                 all_utf8_validated,
                 ..
-            } => {
-                let dict_len = views.len();
-                if dict_len == 0 {
-                    return Some((views.as_slice(), backing));
-                }
-                if all_utf8_validated.load(Ordering::Acquire) {
-                    return Some((views.as_slice(), backing));
-                }
-                if PlainDecoder::validate_plain_utf8(raw_bytes, dict_len).is_ok() {
-                    all_utf8_validated.store(true, Ordering::Release);
-                    Some((views.as_slice(), backing))
-                } else {
-                    None
-                }
-            }
+            } => !views.is_empty() && !all_utf8_validated.load(Ordering::Acquire),
         }
     }
 
@@ -354,18 +328,7 @@ impl ParquetDictDecoder {
             let (&bit_width, code_stream) = encoded_codes.split_first().ok_or_else(|| {
                 vortex_err!("Empty Parquet dictionary code stream (missing bit_width)")
             })?;
-            let decoded = HybridRleDecoder::decode_u32(code_stream, bit_width, present)?;
-            let dict_len = dict.len();
-            vortex_ensure!(
-                decoded
-                    .as_slice()
-                    .iter()
-                    .copied()
-                    .max()
-                    .is_none_or(|max_c| (max_c as usize) < dict_len),
-                "Parquet dictionary code exceeds dictionary length {dict_len}"
-            );
-            decoded
+            HybridRleDecoder::decode_u32_checked(code_stream, bit_width, present, Some(dict.len()))?
         };
 
         let values = dict.resolve_values_for_codes(present_codes.as_slice())?;
@@ -404,19 +367,7 @@ impl ParquetDictDecoder {
             let (&bit_width, code_stream) = encoded_codes
                 .split_first()
                 .ok_or_else(|| vortex_err!("Empty Parquet dictionary code stream"))?;
-            let decoded = HybridRleDecoder::decode_u32(code_stream, bit_width, present)?;
-            if let Some(d_len) = dict_len {
-                vortex_ensure!(
-                    decoded
-                        .as_slice()
-                        .iter()
-                        .copied()
-                        .max()
-                        .is_none_or(|max_c| (max_c as usize) < d_len),
-                    "Parquet dictionary code exceeds dictionary length {d_len}"
-                );
-            }
-            decoded
+            HybridRleDecoder::decode_u32_checked(code_stream, bit_width, present, dict_len)?
         };
         let validity = page_valid.to_vortex_validity(nullable_codes);
         let codes_buf = PlainDecoder::scatter_slice(present_codes.as_slice(), &page_valid);

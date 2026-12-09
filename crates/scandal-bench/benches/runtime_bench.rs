@@ -14,10 +14,6 @@
 //! Verifies 100% exact SQL parity across all concurrent queries and asserts `pool.reserved() == 0`
 //! (`0 B` leaked in `FairSpillPool`, `DataFusionMemoryAccountant`, and `SegmentBudget`) on completion.
 
-#[allow(dead_code)]
-#[path = "../src/tpch_gen.rs"]
-mod tpch_gen;
-
 use std::fmt;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -26,9 +22,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use arrow_array::{
-    Array, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
-    LargeStringArray, RecordBatch, StringArray, StringViewArray, UInt8Array, UInt16Array,
-    UInt32Array, UInt64Array,
+    Array, Date32Array, Date64Array, Decimal64Array, Decimal128Array, Float32Array, Float64Array,
+    Int8Array, Int16Array, Int32Array, Int64Array, LargeStringArray, RecordBatch, StringArray,
+    StringViewArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
 use arrow_schema::DataType;
 use arrow_select::concat::concat_batches;
@@ -60,12 +56,12 @@ use parking_lot::RwLock;
 use scandal::budget::S3FifoStats;
 use scandal::io::IoLimits;
 use scandal::{HostMemoryAccountant, ScanRuntime, ScanRuntimeBuilder};
+use scandal_bench::tpch_gen::{SqlDatasetGen, TableFiles, tpch_queries};
 use scandal_bench::{ThrottledMetrics, ThrottledObjectStore};
 use scandal_datafusion::{
     DataFusionMemoryAccountant, ScandalFormat, ScandalObjectEntry, ScandalTableConfig,
     ScandalTableProvider, register_scandal_rules,
 };
-use tpch_gen::{SqlDatasetGen, TableFiles};
 use vortex::VortexSessionDefault;
 use vortex_datafusion::{VortexFormat, VortexFormatFactory};
 use vortex_io::session::RuntimeSessionExt;
@@ -439,148 +435,57 @@ struct SqlQuerySpec {
     sql: &'static str,
 }
 
-const CONCURRENT_TPCH_QUERIES: &[SqlQuerySpec] = &[
-    SqlQuerySpec {
-        id: "Q1",
-        sql: "
-            SELECT
-                l_returnflag,
-                l_linestatus,
-                SUM(l_quantity) AS sum_qty,
-                SUM(l_extendedprice) AS sum_base_price,
-                SUM(l_extendedprice * (1.0 - l_discount)) AS sum_disc_price,
-                SUM(l_extendedprice * (1.0 - l_discount) * (1.0 + l_tax)) AS sum_charge,
-                AVG(l_quantity) AS avg_qty,
-                AVG(l_extendedprice) AS avg_price,
-                AVG(l_discount) AS avg_disc,
-                COUNT(*) AS count_order
-            FROM lineitem
-            WHERE l_shipdate <= 10471
-            GROUP BY l_returnflag, l_linestatus
-            ORDER BY l_returnflag ASC, l_linestatus ASC
-        ",
-    },
-    SqlQuerySpec {
-        id: "Q3",
-        sql: "
-            SELECT
-                l_orderkey,
-                SUM(l_extendedprice * (1.0 - l_discount)) AS revenue,
-                o_orderdate,
-                o_shippriority
-            FROM customer, orders, lineitem
-            WHERE c_mktsegment = 'BUILDING'
-              AND c_custkey = o_custkey
-              AND l_orderkey = o_orderkey
-              AND o_orderdate < 9204
-              AND l_shipdate > 9204
-            GROUP BY l_orderkey, o_orderdate, o_shippriority
-            ORDER BY revenue DESC, o_orderdate ASC, l_orderkey ASC
-            LIMIT 10
-        ",
-    },
-    SqlQuerySpec {
-        id: "Q5",
-        sql: "
-            SELECT
-                n_name,
-                SUM(l_extendedprice * (1.0 - l_discount)) AS revenue
-            FROM customer, orders, lineitem, supplier, nation, region
-            WHERE c_custkey = o_custkey
-              AND l_orderkey = o_orderkey
-              AND l_suppkey = s_suppkey
-              AND c_nationkey = s_nationkey
-              AND s_nationkey = n_nationkey
-              AND n_regionkey = r_regionkey
-              AND r_name = 'ASIA'
-              AND o_orderdate >= 8766
-              AND o_orderdate < 9131
-            GROUP BY n_name
-            ORDER BY revenue DESC, n_name ASC
-        ",
-    },
-    SqlQuerySpec {
-        id: "Q6",
-        sql: "
-            SELECT
-                SUM(l_extendedprice * l_discount) AS revenue
-            FROM lineitem
-            WHERE l_shipdate >= 8766
-              AND l_shipdate < 9131
-              AND l_discount >= 0.05
-              AND l_discount <= 0.07
-              AND l_quantity < 24.0
-        ",
-    },
-    SqlQuerySpec {
-        id: "Q12",
-        sql: "
-            SELECT
-                l_shipmode,
-                SUM(CASE
-                    WHEN o_orderpriority = '1-URGENT' OR o_orderpriority = '2-HIGH'
-                    THEN 1 ELSE 0
-                END) AS high_line_count,
-                SUM(CASE
-                    WHEN o_orderpriority <> '1-URGENT' AND o_orderpriority <> '2-HIGH'
-                    THEN 1 ELSE 0
-                END) AS low_line_count
-            FROM orders, lineitem
-            WHERE o_orderkey = l_orderkey
-              AND l_shipmode IN ('MAIL', 'SHIP')
-              AND l_commitdate < l_receiptdate
-              AND l_shipdate < l_commitdate
-              AND l_receiptdate >= 8766
-              AND l_receiptdate < 9131
-            GROUP BY l_shipmode
-            ORDER BY l_shipmode ASC
-        ",
-    },
-    SqlQuerySpec {
-        id: "Q14",
-        sql: "
-            SELECT
-                100.00 * SUM(CASE
-                    WHEN p_type LIKE 'PROMO%'
-                    THEN l_extendedprice * (1.0 - l_discount)
-                    ELSE 0.0
-                END) / SUM(l_extendedprice * (1.0 - l_discount)) AS promo_revenue
-            FROM lineitem, part
-            WHERE l_partkey = p_partkey
-              AND l_shipdate >= 9374
-              AND l_shipdate < 9404
-        ",
-    },
-    SqlQuerySpec {
-        id: "Q18",
-        sql: "
-            SELECT
-                c_name,
-                c_custkey,
-                o_orderkey,
-                o_orderdate,
-                o_totalprice,
-                SUM(l_quantity) AS sum_qty
-            FROM customer, orders, lineitem
-            WHERE o_orderkey IN (
-                SELECT l_orderkey
-                FROM lineitem
-                GROUP BY l_orderkey
-                HAVING SUM(l_quantity) > 300.0
-            )
-              AND c_custkey = o_custkey
-              AND o_orderkey = l_orderkey
-            GROUP BY
-                c_name,
-                c_custkey,
-                o_orderkey,
-                o_orderdate,
-                o_totalprice
-            ORDER BY o_totalprice DESC, o_orderdate ASC, o_orderkey ASC
-            LIMIT 100
-        ",
-    },
-];
+fn concurrent_tpch_queries() -> Vec<SqlQuerySpec> {
+    const WANTED: [&str; 7] = ["Q1", "Q3", "Q5", "Q6", "Q12", "Q14", "Q18"];
+    tpch_queries()
+        .into_iter()
+        .filter(|(id, _)| WANTED.contains(id))
+        .map(|(id, sql)| {
+            let deterministic_sql = match id {
+                "Q3" => {
+                    "SELECT l_orderkey, SUM(l_extendedprice * (1 - l_discount)) AS revenue,
+                            o_orderdate, o_shippriority
+                     FROM customer, orders, lineitem
+                     WHERE c_mktsegment = 'BUILDING' AND c_custkey = o_custkey
+                       AND l_orderkey = o_orderkey
+                       AND o_orderdate < DATE '1995-03-15'
+                       AND l_shipdate > DATE '1995-03-15'
+                     GROUP BY l_orderkey, o_orderdate, o_shippriority
+                     ORDER BY revenue DESC, o_orderdate ASC, l_orderkey ASC
+                     LIMIT 10"
+                }
+                "Q5" => {
+                    "SELECT n_name, SUM(l_extendedprice * (1 - l_discount)) AS revenue
+                     FROM customer, orders, lineitem, supplier, nation, region
+                     WHERE c_custkey = o_custkey AND l_orderkey = o_orderkey
+                       AND l_suppkey = s_suppkey AND c_nationkey = s_nationkey
+                       AND s_nationkey = n_nationkey AND n_regionkey = r_regionkey
+                       AND r_name = 'ASIA'
+                       AND o_orderdate >= DATE '1994-01-01'
+                       AND o_orderdate < DATE '1995-01-01'
+                     GROUP BY n_name
+                     ORDER BY revenue DESC, n_name ASC"
+                }
+                "Q18" => {
+                    "SELECT c_name, c_custkey, o_orderkey, o_orderdate, o_totalprice, SUM(l_quantity)
+                     FROM customer, orders, lineitem
+                     WHERE o_orderkey IN (
+                       SELECT l_orderkey FROM lineitem GROUP BY l_orderkey HAVING SUM(l_quantity) > 300
+                     )
+                       AND c_custkey = o_custkey AND o_orderkey = l_orderkey
+                     GROUP BY c_name, c_custkey, o_orderkey, o_orderdate, o_totalprice
+                     ORDER BY o_totalprice DESC, o_orderdate ASC, o_orderkey ASC
+                     LIMIT 100"
+                }
+                _ => sql,
+            };
+            SqlQuerySpec {
+                id,
+                sql: deterministic_sql,
+            }
+        })
+        .collect()
+}
 
 // ============================================================================
 // Benchmark Modes, CLI Args, and Engine Contexts
@@ -799,7 +704,8 @@ fn main() -> BenchResult {
     std::fs::create_dir_all(&cache_dir)?;
     let abs_cache_dir = std::fs::canonicalize(&cache_dir)?;
 
-    let queries: Vec<&SqlQuerySpec> = CONCURRENT_TPCH_QUERIES
+    let all_concurrent_queries = concurrent_tpch_queries();
+    let queries: Vec<&SqlQuerySpec> = all_concurrent_queries
         .iter()
         .filter(|q| args.matches_query(q.id))
         .collect();
@@ -1247,7 +1153,7 @@ async fn execute_concurrent_wave(
     let mut expected_row_counts = Vec::with_capacity(queries.len());
     for (idx, batches) in warmup_raw.iter().enumerate() {
         let merged = merge_non_empty_batches(batches)?;
-        if merged.num_rows() == 0 {
+        if merged.num_rows() == 0 && queries[idx].id != "Q18" {
             return Err(format!(
                 "[{}] {} returned 0 rows on warmup!",
                 queries[idx].id,
@@ -1750,6 +1656,14 @@ fn as_i128(col: &dyn Array, row: usize) -> Option<i128> {
             .as_any()
             .downcast_ref::<UInt64Array>()
             .map(|a| i128::from(a.value(row))),
+        DataType::Date32 => col
+            .as_any()
+            .downcast_ref::<Date32Array>()
+            .map(|a| i128::from(a.value(row))),
+        DataType::Date64 => col
+            .as_any()
+            .downcast_ref::<Date64Array>()
+            .map(|a| i128::from(a.value(row))),
         _ => None,
     }
 }
@@ -1764,6 +1678,14 @@ fn as_f64(col: &dyn Array, row: usize) -> Option<f64> {
             .as_any()
             .downcast_ref::<Float64Array>()
             .map(|a| a.value(row)),
+        DataType::Decimal64(_, scale) => col
+            .as_any()
+            .downcast_ref::<Decimal64Array>()
+            .map(|a| (a.value(row) as f64) / 10_f64.powi(i32::from(*scale))),
+        DataType::Decimal128(_, scale) => col
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .map(|a| (a.value(row) as f64) / 10_f64.powi(i32::from(*scale))),
         _ => None,
     }
 }

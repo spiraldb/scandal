@@ -1,4 +1,5 @@
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::fns::bounded_max::{
@@ -15,8 +16,14 @@ use vortex_array::scalar::Scalar;
 use vortex_array::stats::Precision;
 use vortex_array::validity::Validity;
 use vortex_array::{IntoArray, VortexSessionExecute};
+use vortex_buffer::buffer;
 use vortex_error::VortexResult;
+use vortex_expr::stats::rewrite::BoundExpressionPruneExt;
+use vortex_expr::{gt, lit, root};
 use vortex_layout::layouts::file_stats::{AggregateStat, AggregateStats};
+use vortex_layout::layouts::zoned::zone_map::ZoneMap;
+
+use scandal::compile::EvidenceEvaluator;
 
 use super::extract::{extract_zone_stats_from_struct, zone_stats_from_aggregate_stats};
 
@@ -56,7 +63,8 @@ fn extract_zone_stats_decodes_bounded_min_and_bounded_max_struct() -> VortexResu
     ])?;
 
     let col_dt = DType::Utf8(Nullability::Nullable);
-    let zones = extract_zone_stats_from_struct(&st, &col_dt, &mut ctx)?;
+    let agg_fns = [bmin_fn, bmax_fn, nc_fn];
+    let zones = extract_zone_stats_from_struct(&st, &col_dt, &agg_fns, &mut ctx)?;
     assert_eq!(zones.len(), 3);
 
     // Zone 0: valid BoundedMin ("alpha") and BoundedMax ("delta", unknown = false), inexact.
@@ -119,4 +127,45 @@ fn zone_stats_from_aggregate_stats_sets_zero_nan_count_for_non_floats() {
         zs.is_exact_constant(),
         "non-float constant file stats must satisfy is_exact_constant()"
     );
+}
+
+#[test]
+fn upstream_zone_map_prunes_bounded_max_and_short_trailing_zone() -> VortexResult<()> {
+    let session = crate::tests::make_vortex_session();
+    EvidenceEvaluator::ensure_rules_registered(&session);
+    let col_dt = DType::Primitive(PType::I64, Nullability::Nullable);
+    let min_fn = Min.bind(NumericalAggregateOpts::default());
+    let max_fn = Max.bind(NumericalAggregateOpts::default());
+    let nc_fn = NullCount.bind(EmptyOptions);
+
+    let st = StructArray::from_fields(&[
+        (
+            min_fn.to_string().as_str(),
+            PrimitiveArray::from_option_iter([Some(1_i64), Some(50), None]).into_array(),
+        ),
+        (
+            max_fn.to_string().as_str(),
+            PrimitiveArray::from_option_iter([Some(10_i64), Some(90), None]).into_array(),
+        ),
+        (
+            nc_fn.to_string().as_str(),
+            PrimitiveArray::new(buffer![0_u64, 0, 2], Validity::AllValid).into_array(),
+        ),
+    ])?;
+
+    let zm = ZoneMap::try_new(
+        col_dt.clone(),
+        st,
+        Arc::from([min_fn, max_fn, nc_fn]),
+        4,
+        10,
+    )?;
+    let pred = gt(root(), lit(25_i64)).bind(&col_dt)?;
+    let falsify = pred.falsify(&session)?.expect("falsifier for root > 25");
+    let mask = zm.prune(&falsify, &session)?;
+    // Zone 0 (`max = 10 <= 25`) and Zone 2 (`2` rows, `null_count = 2` -> `max = null` / `all_null`)
+    // falsify cleanly via `ZoneMap::prune` (`row_count` short-trailing-zone aware!).
+    assert!(mask.value(0));
+    assert!(!mask.value(1));
+    Ok(())
 }

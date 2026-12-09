@@ -3332,11 +3332,13 @@ dependencies = [
 name = "scandal"
 version = "0.1.0"
 dependencies = [
+ "alp",
  "arc-swap",
  "arrow-array",
  "arrow-schema",
  "blake3",
  "bytes",
+ "fsst-rs",
  "futures",
  "hashbrown 0.17.2",
  "loom",
@@ -3387,6 +3389,8 @@ dependencies = [
  "scandal-vortex",
  "tempfile",
  "tokio",
+ "tpchgen",
+ "tpchgen-arrow",
  "vortex",
  "vortex-array",
  "vortex-arrow",
@@ -3567,6 +3571,7 @@ dependencies = [
  "vortex-error",
  "vortex-expr",
  "vortex-functions",
+ "vortex-mask",
  "vortex-parquet-variant",
  "vortex-session",
  "vortex-temporal",
@@ -4010,6 +4015,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
 dependencies = [
  "winnow",
+]
+
+[[package]]
+name = "tpchgen"
+version = "4.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc60dc766636c350180e7df4f430673b6ebd95ad4bc2ce298315e6f9eac73bcc"
+
+[[package]]
+name = "tpchgen-arrow"
+version = "4.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "04ff3310b8912141795ea51adbabb4f790ec5a389157acfc494b6f50aff1d402"
+dependencies = [
+ "arrow",
+ "tpchgen",
 ]
 
 [[package]]

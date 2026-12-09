@@ -5,6 +5,7 @@
 //! buffers and arrays (`PrimitiveArray`, `VarBinViewArray`, `DictArray`, `BoolArray`, `DecimalArray`,
 //! `ExtensionArray`) with zero Arrow intermediate allocations.
 
+pub mod array_reader;
 pub mod buffer_pool;
 pub mod decompress;
 pub mod dict;
@@ -118,6 +119,13 @@ impl ParquetPageDecoder {
         dict_bytes: Bytes,
         value_dtype: &DType,
     ) -> VortexResult<ArrayRef> {
+        if let Some(page) =
+            decompress::FastPageDecompressor::try_decode_page(&dict_bytes, col_meta)?
+            && page.is_dictionary_page()
+        {
+            let decoded = ParquetDictDecoder::decode_dictionary_page(&page, descr, value_dtype)?;
+            return decoded.into_eager_array();
+        }
         let reader = Arc::new(SparseChunkReader::from_contiguous(
             dict_range.end,
             dict_range.start,
@@ -153,6 +161,22 @@ impl ParquetPageDecoder {
         slices: &[(Range<u64>, Bytes)],
         shared_dict: Option<&OnceLock<Arc<DecodedDictValues>>>,
     ) -> VortexResult<ArrayRef> {
+        if let Some(arr) = array_reader::try_decode_flat_column_via_array_reader(
+            col_meta,
+            descr,
+            dtype,
+            file_len,
+            rg_rows,
+            locations,
+            window_range,
+            rows,
+            slices,
+            false,
+            None,
+            None,
+        )? {
+            return Ok(arr);
+        }
         SkippedPageDecoder::decode_column_with_options(
             col_meta,
             descr,
@@ -184,6 +208,22 @@ impl ParquetPageDecoder {
         shared_dict: Option<&OnceLock<Arc<DecodedDictValues>>>,
         eager_dict: bool,
     ) -> VortexResult<ArrayRef> {
+        if let Some(arr) = array_reader::try_decode_flat_column_via_array_reader(
+            col_meta,
+            descr,
+            dtype,
+            file_len,
+            rg_rows,
+            locations,
+            window_range,
+            rows,
+            slices,
+            eager_dict,
+            None,
+            None,
+        )? {
+            return Ok(arr);
+        }
         SkippedPageDecoder::decode_column_with_options(
             col_meta,
             descr,

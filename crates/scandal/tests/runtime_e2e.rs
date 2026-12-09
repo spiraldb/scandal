@@ -918,7 +918,7 @@ mod runtime_suite {
     fn sync_inline_pump_drains_backpressured_waves_and_handles_async_transition() -> VortexResult<()>
     {
         // Regression test for #588 (2):
-        // 100% synchronous `MemoryObjectDriver` on `ScanRuntime` (`SharedRuntime` mode) under a tight
+        // 100% synchronous `MemoryObjectDriver` on `ScanRuntime` under a tight
         // 32 KiB `StrictHostAccountant` over 128 KiB data (`8 × 16 KiB` morsels), followed by dynamic
         // registration of an async `YieldingAsyncDriver` object on the SAME runtime!
         block_on_rt(async {

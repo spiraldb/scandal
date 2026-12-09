@@ -1132,13 +1132,33 @@ impl Worker {
                 return Ok(false);
             }
             crate::kernel::LateMaterializationMode::Adaptive
-                if profile.rtt_ns < self.late_mat_gate.min_rtt_ns_for_fusion =>
+                if !self.late_mat_gate.can_consider_adaptive_fusion(profile) =>
             {
                 state.late_mat_recorded = true;
                 self.stats.late_mat_morsels += 1;
                 return Ok(false);
             }
             _ => {}
+        }
+        let mut observed_ppms: SmallVec<[Option<u64>; 8]> = SmallVec::new();
+        for &c_idx in order.get(step..).unwrap_or(&[]) {
+            if state
+                .satisfaction
+                .get(c_idx)
+                .is_some_and(ConjunctSatisfaction::is_all)
+            {
+                continue;
+            }
+            observed_ppms.push(self.ewma.selectivity_ppm(c_idx, 0));
+        }
+        let row_sel_ppm = self.late_mat_gate.combined_selectivity_ppm(&observed_ppms);
+        if self.late_mat_gate.mode == crate::kernel::LateMaterializationMode::Adaptive
+            && profile.rtt_ns < self.late_mat_gate.min_rtt_ns_for_fusion
+            && row_sel_ppm < crate::kernel::LateMatCostGate::HIGH_SELECTIVITY_NVME_FUSION_PPM
+        {
+            state.late_mat_recorded = true;
+            self.stats.late_mat_morsels += 1;
+            return Ok(false);
         }
         let decode_cols = self
             .blueprint
@@ -1221,18 +1241,6 @@ impl Worker {
                 &mut extra_filter_raw,
             )?;
         }
-        let mut observed_ppms: SmallVec<[Option<u64>; 8]> = SmallVec::new();
-        for &c_idx in order.get(step..).unwrap_or(&[]) {
-            if state
-                .satisfaction
-                .get(c_idx)
-                .is_some_and(ConjunctSatisfaction::is_all)
-            {
-                continue;
-            }
-            observed_ppms.push(self.ewma.selectivity_ppm(c_idx, 0));
-        }
-        let row_sel_ppm = self.late_mat_gate.combined_selectivity_ppm(&observed_ppms);
         let headroom_bytes = self.scheduler.prefetch_headroom_bytes() as u64;
         let pipelined_morsels = self.estimate_pipelined_wave_morsels();
 

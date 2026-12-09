@@ -18,7 +18,7 @@ use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersi
 use parquet::file::statistics::Statistics;
 use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::parser::parse_message_type;
-use parquet::schema::types::SchemaDescriptor;
+use parquet::schema::types::{ColumnPath, SchemaDescriptor};
 use rustc_hash::FxHashSet;
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::scalar::PValue;
@@ -27,12 +27,13 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use scandal::compile::Blueprint;
 use scandal::io::{ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::plan::{
-    ColMask, CompareOperator, FieldId, FieldMask, FloatOrder, IoCx, Plan, RowSet,
+    ColMask, CompareOperator, EvidenceSource, FieldId, FieldMask, FloatOrder, IoCx, Plan, RowSet,
     ScalarCompareMode, SeekGranularity, bound,
 };
 use scandal::scan::{OrderMode, Progress, Scan};
 
 use crate::metadata::pq_err;
+use crate::pages::decompress::PageRangePlanner;
 use crate::{
     ParquetBloomStore, ParquetIoPump, ParquetLazyFileNode, ParquetMetadataLoader,
     ParquetPlanBuilder, ParquetSchemaMap, ParquetSession, ParquetStatsExtractor, ParquetZoneSource,
@@ -689,6 +690,207 @@ fn eager_int96_timestamp_decode() -> VortexResult<()> {
         }
     }
     assert_eq!(total, 2);
+    Ok(())
+}
+
+#[test]
+fn scoped_elementary_zones_proof_cache_and_page_range_coalescing() -> VortexResult<()> {
+    let arrow_schema = Arc::new(Schema::new(vec![
+        Field::new("key", DataType::Int32, false),
+        Field::new("metric", DataType::Int32, false),
+        Field::new("comment", DataType::Utf8, false),
+    ]));
+    let n = 200usize;
+    let keys: Vec<i32> = (0..n).map(|i| i32::try_from(i).unwrap_or(0)).collect();
+    let metrics: Vec<i32> = (0..n)
+        .map(|i| i32::try_from(1_000 + i * 3).unwrap_or(0))
+        .collect();
+    let comments: Vec<String> = (0..n)
+        .map(|i| format!("long_unreferenced_comment_payload_{i:04}_padding_xxxx"))
+        .collect();
+    let batch = RecordBatch::try_new(
+        Arc::clone(&arrow_schema),
+        vec![
+            Arc::new(Int32Array::from(keys)),
+            Arc::new(Int32Array::from(metrics)),
+            Arc::new(StringArray::from(comments)),
+        ],
+    )
+    .map_err(|e| vortex_err!("{e}"))?;
+
+    // Small byte page limit on `comment` splits `comment` into many pages while `key`/`metric` stay 2 pages.
+    let props = WriterProperties::builder()
+        .set_dictionary_enabled(false)
+        .set_write_batch_size(50)
+        .set_column_data_page_size_limit(ColumnPath::from("comment"), 128)
+        .set_data_page_row_count_limit(100)
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .build();
+    let mut buf = Vec::new();
+    let mut writer = ArrowWriter::try_new(&mut buf, arrow_schema, Some(props)).map_err(pq_err)?;
+    writer.write(&batch).map_err(pq_err)?;
+    writer.close().map_err(pq_err)?;
+    let file_bytes = Bytes::from(buf);
+
+    let meta = Arc::new(
+        ParquetMetaDataReader::new()
+            .with_page_index_policy(PageIndexPolicy::Required)
+            .parse_and_finish(&file_bytes)
+            .map_err(pq_err)?,
+    );
+    let session = ParquetSession::new();
+    let schema_map = ParquetSchemaMap::try_new(&meta, ArrowReaderOptions::new(), &session)?;
+    let obj_id = ObjectIdentity::unique("pq-scoped-zones");
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+    let reg_id = scheduler.register(ObjectSpec::new(
+        obj_id,
+        4,
+        None,
+        Some(u64::try_from(file_bytes.len()).unwrap_or(0)),
+    ));
+    let bloom_store = Arc::new(ParquetBloomStore::new(reg_id, Arc::clone(&meta)));
+
+    // 1. Unscoped zone source unions `comment`'s many pages; scoped to `key` keeps only `key`'s pages!
+    let unscoped = ParquetZoneSource::new(
+        0,
+        Arc::clone(&meta),
+        schema_map.clone(),
+        session.clone(),
+        Arc::clone(&bloom_store),
+    );
+    let unscoped_zones = unscoped.zone_bounds().len();
+    assert!(
+        unscoped_zones >= 6,
+        "Expected comment pages to fragment unscoped bounds, got {unscoped_zones}"
+    );
+
+    // Filter `key >= 100` prunes page 0 (`0..100`) and keeps page 1 (`100..200`).
+    let pred = bound::gt_eq(
+        bound::get_item("key", bound::root(schema_map.vortex_dtype().clone())),
+        bound::lit(100i32),
+    );
+    let bp = Blueprint::compile(schema_map.vortex_dtype(), Some(pred), ColMask::all())?;
+    let relevant =
+        ParquetZoneSource::collect_relevant_leaves(&schema_map, &meta, &bp.conjuncts, &[]);
+    assert_eq!(relevant.as_ref(), &[0]);
+
+    let scoped = ParquetZoneSource::new(
+        0,
+        Arc::clone(&meta),
+        schema_map.clone(),
+        session.clone(),
+        Arc::clone(&bloom_store),
+    )
+    .with_relevant_leaves(Some(Arc::clone(&relevant)));
+    let scoped_bounds = scoped.zone_bounds();
+    assert_eq!(scoped_bounds.len(), 2);
+
+    // Multi-page `stats_for_subrange` merge: even if `relevant_leaves` is empty (`1` whole-RG zone),
+    // `zone_stats` on 2-page `metric` merges min (`1000`) and max (`1000 + 199*3 = 1597`) across pages!
+    let single_zone = ParquetZoneSource::new(
+        0,
+        Arc::clone(&meta),
+        schema_map.clone(),
+        session.clone(),
+        Arc::clone(&bloom_store),
+    )
+    .with_relevant_leaves(Some(Arc::from([] as [usize; 0])));
+    assert_eq!(single_zone.zone_bounds().len(), 1);
+    let merged_metric = single_zone
+        .zone_stats(0, FieldId(1))
+        .ok_or_else(|| vortex_err!("Expected merged multi-page stats for metric"))?;
+    assert_eq!(
+        merged_metric
+            .min
+            .as_ref()
+            .and_then(|s| s.as_primitive_opt())
+            .and_then(|p| p.pvalue()),
+        Some(PValue::I32(1_000))
+    );
+    assert_eq!(
+        merged_metric
+            .max
+            .as_ref()
+            .and_then(|s| s.as_primitive_opt())
+            .and_then(|p| p.pvalue()),
+        Some(PValue::I32(1_597))
+    );
+    assert_eq!(merged_metric.null_count, Some(0));
+    assert!(merged_metric.is_exact);
+
+    // 2. `prune_pages_sync` populates static proof cache and windowed morsel hits `try_cached_proof` in O(1)!
+    let live = scoped.prune_pages_sync(&bp.conjuncts)?;
+    assert_eq!(live, RowSet::from_range(100..200));
+    let falsify_proof = bp.conjuncts[0]
+        .falsify_proof
+        .as_ref()
+        .ok_or_else(|| vortex_err!("Expected falsify_proof"))?;
+    assert!(
+        scoped
+            .try_cached_proof(falsify_proof, &scoped_bounds)
+            .is_some()
+    );
+
+    let surv_win = 100..200;
+    let windowed = ParquetZoneSource::new_for_windows_with_cache(
+        0,
+        std::slice::from_ref(&surv_win),
+        Arc::clone(&meta),
+        schema_map.clone(),
+        session.clone(),
+        Arc::clone(&bloom_store),
+        scoped.shared_cache(),
+    )
+    .with_relevant_leaves(Some(Arc::clone(&relevant)));
+    let win_bounds = windowed.zone_bounds();
+    assert_eq!(win_bounds.len(), 1);
+    let win_cached = windowed
+        .try_cached_proof(falsify_proof, &win_bounds)
+        .ok_or_else(|| vortex_err!("Expected windowed try_cached_proof hit"))?;
+    assert!(!win_cached.value(0));
+
+    // 3. Explicit unfiltered `with_conjuncts(vec![])` avoids Cartesian cut expansion, and
+    //    `with_skip_runtime_zone_index(true)` lowers directly to `Plan::Struct`.
+    let unfiltered_plan = ParquetPlanBuilder::new(session.clone(), reg_id)
+        .with_target_morsel_rows(None)
+        .with_conjuncts(Vec::new())
+        .build_with_schema_map(Arc::clone(&meta), schema_map.clone())?;
+    let Plan::Indexed { ref evidence, .. } = *unfiltered_plan else {
+        vortex_bail!("Expected Plan::Indexed by default");
+    };
+    assert_eq!(evidence.zone_bounds().len(), 1);
+
+    let unindexed_plan = ParquetPlanBuilder::new(session, reg_id)
+        .with_target_morsel_rows(None)
+        .with_skip_runtime_zone_index(true)
+        .build_with_schema_map(Arc::clone(&meta), schema_map)?;
+    assert!(matches!(*unindexed_plan, Plan::Struct { .. }));
+
+    // 4. `PageRangePlanner::plan_ranges` coalesces all contiguous `comment` pages into 1 byte range!
+    let pi = meta
+        .page_index()
+        .ok_or_else(|| vortex_err!("Expected page_index"))?;
+    let comment_oi = pi
+        .offset_index(0, 2)
+        .ok_or_else(|| vortex_err!("Expected comment offset_index"))?;
+    assert!(comment_oi.page_locations().len() >= 6);
+    let comment_chunk = meta.row_group(0).column(2);
+    let coalesced = PageRangePlanner::plan_ranges(
+        comment_chunk,
+        Some(comment_oi.page_locations()),
+        u64::try_from(file_bytes.len()).unwrap_or(u64::MAX),
+        200,
+        &(0..200),
+        &RowSet::from_range(0..200),
+        true,
+    )?;
+    assert_eq!(
+        coalesced.len(),
+        1,
+        "Expected contiguous pages of comment column to coalesce into 1 ReadTarget range, got {:?}",
+        coalesced
+    );
+
     Ok(())
 }
 

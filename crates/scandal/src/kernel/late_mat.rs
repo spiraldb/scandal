@@ -188,8 +188,10 @@ impl LateMatDecision {
 pub struct LateMatCostGate {
     /// Scheduling policy (`Adaptive` by default).
     pub mode: LateMaterializationMode,
-    /// Minimum object `rtt_ns` required before `Adaptive` considers 1-RTT fusion (`1 ms` default,
-    /// ensuring local NVMe `50 µs` and in-memory `0 ns` objects have **zero** behavior change).
+    /// Minimum object `rtt_ns` required before `Adaptive` considers latency-driven 1-RTT fusion
+    /// (`1 ms` default). Below this RTT (excluding zero-RTT in-memory profiles), `Adaptive` stays
+    /// in 2-phase late materialization unless observed row selectivity reaches
+    /// [`Self::HIGH_SELECTIVITY_NVME_FUSION_PPM`].
     pub min_rtt_ns_for_fusion: u64,
     /// Conservative prior row selectivity (`0..=1_000_000` ppm) assumed on cold morsels before
     /// per-scan EWMA has observed any filter evaluations (`10,000` ppm = `1.0%` selectivity
@@ -213,6 +215,10 @@ impl Default for LateMatCostGate {
 impl LateMatCostGate {
     /// Default minimum object RTT (`1 ms` = `1_000_000 ns`) required for adaptive 1-RTT fusion.
     pub const DEFAULT_MIN_RTT_NS_FOR_FUSION: u64 = 1_000_000;
+    /// High-selectivity threshold (`85.0%` = `850,000` ppm) at or above which `Adaptive` fuses
+    /// filter + payload reads into Wave 1 even on sub-millisecond local NVMe (`0 < rtt_ns < min_rtt_ns_for_fusion`),
+    /// avoiding 0%-byte-saving Wave-2 round-trips and cross-column coalescing splits on >=85% scans.
+    pub const HIGH_SELECTIVITY_NVME_FUSION_PPM: u64 = 850_000;
     /// Default cold prior selectivity (`1.0%` = `10,000` ppm) before EWMA warms up.
     pub const DEFAULT_COLD_PRIOR_SELECTIVITY_PPM: u64 = 10_000;
     /// Default cap (`8` morsels) on pipelined wave RTT amortization.
@@ -356,6 +362,14 @@ impl LateMatCostGate {
         acc as u64
     }
 
+    /// Returns `true` when `Adaptive` mode can never fuse on `profile` regardless of selectivity
+    /// (`rtt_ns == 0` in-memory profiles when `min_rtt_ns_for_fusion > 0`).
+    #[inline]
+    #[must_use]
+    pub const fn can_consider_adaptive_fusion(&self, profile: ObjectLatencyProfile) -> bool {
+        profile.rtt_ns >= self.min_rtt_ns_for_fusion || profile.rtt_ns > 0
+    }
+
     /// Evaluates the sans-IO cost gate for a single morsel (`pipelined_morsels = 1`).
     #[inline]
     #[must_use]
@@ -452,10 +466,25 @@ impl LateMatCostGate {
             }
             LateMaterializationMode::Adaptive => {
                 if payload_bytes == 0
-                    || profile.rtt_ns < self.min_rtt_ns_for_fusion
                     || payload_bytes > self.max_fused_payload_bytes
                     || payload_bytes > available_headroom_bytes
                 {
+                    return LateMatDecision::DeferTwoRtt {
+                        expected_saved_bytes,
+                        expected_saved_ns,
+                        rtt_penalty_ns,
+                    };
+                }
+                if profile.rtt_ns < self.min_rtt_ns_for_fusion {
+                    if profile.rtt_ns > 0
+                        && row_selectivity_ppm >= Self::HIGH_SELECTIVITY_NVME_FUSION_PPM
+                    {
+                        return LateMatDecision::FuseSingleRtt {
+                            expected_saved_bytes,
+                            expected_saved_ns,
+                            rtt_penalty_ns,
+                        };
+                    }
                     return LateMatDecision::DeferTwoRtt {
                         expected_saved_bytes,
                         expected_saved_ns,
@@ -638,15 +667,30 @@ mod tests {
         let d_zero = gate.evaluate(s3, 6 * 1024 * 1024, 8_192, 0, headroom);
         assert!(!d_zero.should_fuse());
 
-        // 5. Local NVMe (50 µs) and in-memory (0 ns) stay 2-RTT across selectivities & payload sizes!
-        for &ppm in &[0_u64, 1_000, 10_000, 200_000, 500_000, 999_000] {
+        // 5. Local NVMe (50 µs) stays 2-RTT on low/moderate selectivities (< 85%) and fuses into
+        //    1-RTT at high selectivity (>= 85%, e.g. Q1 98.6% / Q13 98.9% where 2-phase saves 0 segments),
+        //    while zero-RTT in-memory (0 ns) always stays 2-RTT!
+        for &ppm in &[0_u64, 1_000, 10_000, 200_000, 500_000, 849_999] {
             for &bytes in &[4_096_u64, 256 * 1024, 4 * 1024 * 1024] {
                 assert!(
                     !gate
                         .evaluate(nvme, bytes, 8_192, ppm, headroom)
                         .should_fuse(),
-                    "NVMe must stay 2-RTT late-materialized (ppm={ppm}, bytes={bytes})"
+                    "NVMe must stay 2-RTT below 85% selectivity (ppm={ppm}, bytes={bytes})"
                 );
+            }
+        }
+        for &ppm in &[850_000_u64, 986_000, 999_000, 1_000_000] {
+            for &bytes in &[4_096_u64, 256 * 1024, 4 * 1024 * 1024] {
+                assert!(
+                    gate.evaluate(nvme, bytes, 8_192, ppm, headroom)
+                        .should_fuse(),
+                    "NVMe must fuse into 1-RTT at >= 85% selectivity (ppm={ppm}, bytes={bytes})"
+                );
+            }
+        }
+        for &ppm in &[0_u64, 1_000, 10_000, 200_000, 500_000, 850_000, 999_000] {
+            for &bytes in &[4_096_u64, 256 * 1024, 4 * 1024 * 1024] {
                 assert!(
                     !gate
                         .evaluate(mem, bytes, 8_192, ppm, headroom)

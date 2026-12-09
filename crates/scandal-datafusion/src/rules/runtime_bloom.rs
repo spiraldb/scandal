@@ -262,8 +262,45 @@ fn downcast_plan<T: 'static>(plan: &Arc<dyn ExecutionPlan>) -> Option<&T> {
 
 fn supports_bloom_format(scandal: &ScandalExec) -> bool {
     match scandal.format() {
-        ScandalFormat::Parquet => true,
+        ScandalFormat::Parquet => scandal.cached_metadata().is_some(),
         ScandalFormat::Vortex => scandal.config().vortex_bloom_index.is_some(),
+        _ => false,
+    }
+}
+
+fn has_bloom_index_for_col(scandal: &ScandalExec, col: FieldId) -> bool {
+    match scandal.format() {
+        ScandalFormat::Parquet => {
+            let Some(cached_files) = scandal.cached_metadata() else {
+                return false;
+            };
+            cached_files.iter().any(|item| {
+                let CachedFileMetadata::Parquet {
+                    metadata,
+                    schema_map,
+                } = item
+                else {
+                    return false;
+                };
+                let Some(leaf_r) = schema_map.leaf_range(col) else {
+                    return false;
+                };
+                if leaf_r.len() != 1 {
+                    return false;
+                }
+                let leaf_idx = leaf_r.start;
+                (0..metadata.num_row_groups()).any(|rg_idx| {
+                    metadata
+                        .column_chunk(rg_idx, leaf_idx)
+                        .is_ok_and(|col_meta| col_meta.bloom_filter_offset().is_some())
+                })
+            })
+        }
+        ScandalFormat::Vortex => scandal
+            .config()
+            .vortex_bloom_index
+            .as_ref()
+            .is_some_and(|idx| idx.files.iter().any(|f| f.columns.contains_key(&col))),
         _ => false,
     }
 }
@@ -325,6 +362,7 @@ fn try_attach_standalone_bloom(scandal: &ScandalExec) -> Option<Arc<dyn Executio
             .fields()
             .get(c.0)
             .is_some_and(|f| is_bloom_eligible_arrow_type(f.data_type()))
+            && has_bloom_index_for_col(scandal, *c)
     });
     if cols.is_empty() {
         return None;
@@ -464,8 +502,12 @@ fn resolve_probe_scandal_column(
             return None;
         }
         let &tbl_idx = scandal.projection().get(output_col_idx)?;
+        let table_col = FieldId(tbl_idx);
+        if !has_bloom_index_for_col(scandal, table_col) {
+            return None;
+        }
         return Some(ProbeColumnTarget {
-            table_col: FieldId(tbl_idx),
+            table_col,
             table_schema: Arc::clone(scandal.table_schema()),
         });
     }
@@ -507,7 +549,8 @@ fn attach_collector_to_probe_plan(
         let Some(&tbl_idx) = scandal.projection().get(output_col_idx) else {
             return Ok(None);
         };
-        if FieldId(tbl_idx) != collector.probe_col {
+        let table_col = FieldId(tbl_idx);
+        if table_col != collector.probe_col || !has_bloom_index_for_col(scandal, table_col) {
             return Ok(None);
         }
         let attachment = match scandal.runtime_bloom() {

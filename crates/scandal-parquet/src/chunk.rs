@@ -33,7 +33,8 @@ use vortex_session::VortexSession;
 
 use scandal::cache::PlanCacheIdentity;
 use scandal::io::{
-    IoIntent, IoRequest, IoRequestId, ObjectId, ObjectIdentity, Priority, ReadBatchBuilder,
+    ByteRead, IoIntent, IoRequest, IoRequestId, ObjectId, ObjectIdentity, Priority,
+    ReadBatchBuilder, ReadTarget,
 };
 use scandal::kernel::{CompressedProbe, NullsOrder, SortOrder, SortedNullSpan, ZoneGallop};
 use scandal::plan::{
@@ -111,24 +112,147 @@ pub fn is_all_dictionary_encoded(col_meta: &ColumnChunkMetaData) -> bool {
     false
 }
 
-/// Slices fetched `ReadBuffers` into `(Range<u64>, Bytes)` pairs for `ParquetPageDecoder` and `ShreddedPack`.
+/// Slices fetched `ReadBuffers` into `(Range<u64>, Bytes)` pairs for `ParquetPageDecoder` and `ShreddedPack`
+/// in **$O(P)$** (zero $O(P^2)$ `slice_exact` inner rescans!), supporting both exact 1:1 `ReadTarget`
+/// hits and sub-range hits inside a wider coalesced `ReadBuffers` entry (e.g. Wave-1 late-mat fusion).
 pub(crate) fn slice_range_pairs_from_read_buffers(
     object_id: ObjectId,
     needed_ranges: &[Range<u64>],
     bufs: &ReadBuffers,
 ) -> VortexResult<Vec<(Range<u64>, Bytes)>> {
-    let targets = ParquetRangeSlicer::build_targets(object_id, needed_ranges)?;
-    let mut entries = Vec::with_capacity(targets.len());
-    for target in targets {
-        let handle = bufs
-            .get(&target)
-            .ok_or_else(|| vortex_err!("Missing ReadBuffer for Parquet ReadTarget {target:?}"))?;
-        entries.push((target, handle.clone()));
+    const MAX_SINGLE_READ_BYTES: u64 = 1 << 30;
+    if needed_ranges.is_empty() {
+        return Ok(Vec::new());
     }
+
     let mut out = Vec::with_capacity(needed_ranges.len());
+    let mut cached_enclosing: Option<Vec<(u64, u64, Bytes)>> = None;
+
     for r in needed_ranges {
-        let bytes = ParquetRangeSlicer::slice_exact(r, &entries)?;
-        out.push((r.clone(), bytes));
+        vortex_ensure!(
+            r.start <= r.end,
+            "Invalid inverted Parquet byte range {r:?}"
+        );
+        let len = r.end - r.start;
+        if len == 0 {
+            out.push((r.clone(), Bytes::new()));
+            continue;
+        }
+        let needed_len =
+            usize::try_from(len).map_err(|e| vortex_err!("Range too large for usize: {e}"))?;
+
+        // Fast path 1: 1:1 `ReadTarget` lookup (`len <= 1 GiB`).
+        if len <= MAX_SINGLE_READ_BYTES
+            && let Ok(len_u32) = u32::try_from(len)
+        {
+            let target = ReadTarget::new(object_id, ByteRead::range(r.start, len_u32));
+            if let Some(handle) = bufs.get(&target) {
+                let host = handle
+                    .as_host_opt()
+                    .ok_or_else(|| vortex_err!("Expected host BufferHandle for Parquet decode"))?;
+                vortex_ensure!(
+                    host.len() >= needed_len,
+                    "Fetched buffer shorter ({}) than required {needed_len} bytes for {r:?}",
+                    host.len()
+                );
+                let bytes = if host.len() == needed_len {
+                    host.clone().into_bytes()
+                } else {
+                    host.slice(0..needed_len).into_bytes()
+                };
+                out.push((r.clone(), bytes));
+                continue;
+            }
+        }
+
+        // Fast path 2: multi-GB chunk split at `MAX_SINGLE_READ_BYTES` with exact sub-targets.
+        if len > MAX_SINGLE_READ_BYTES {
+            let sub_targets =
+                ParquetRangeSlicer::build_targets(object_id, std::slice::from_ref(r))?;
+            if sub_targets.iter().all(|t| bufs.get(t).is_some()) {
+                let mut assembled = Vec::with_capacity(needed_len);
+                for t in &sub_targets {
+                    let handle = bufs
+                        .get(t)
+                        .ok_or_else(|| vortex_err!("Missing sub-target {t:?}"))?;
+                    let host = handle.as_host_opt().ok_or_else(|| {
+                        vortex_err!("Expected host BufferHandle for Parquet decode")
+                    })?;
+                    let sub_len = t.read.len();
+                    vortex_ensure!(
+                        host.len() >= sub_len,
+                        "Fetched sub-buffer shorter ({}) than {sub_len}",
+                        host.len()
+                    );
+                    assembled.extend_from_slice(&host.as_slice()[..sub_len]);
+                }
+                out.push((r.clone(), Bytes::from(assembled)));
+                continue;
+            }
+        }
+
+        // Fallback ($O(\log B)$ binary search over sorted enclosing buffers built at most once per call):
+        // handles narrowed `RowSet` sub-ranges satisfied from a previously fetched wider contiguous buffer!
+        let enclosing = match &cached_enclosing {
+            Some(v) => v,
+            None => {
+                let mut spans = Vec::with_capacity(bufs.len());
+                for (target, handle) in bufs.clone().into_entries() {
+                    if target.object == object_id
+                        && let ByteRead::Range { offset, len, .. } = target.read
+                        && let Some(host) = handle.as_host_opt()
+                    {
+                        let actual_end =
+                            offset.saturating_add((u64::from(len)).min(host.len() as u64));
+                        if offset < actual_end {
+                            spans.push((offset, actual_end, host.clone().into_bytes()));
+                        }
+                    }
+                }
+                spans.sort_unstable_by_key(|&(s, e, _)| (s, std::cmp::Reverse(e)));
+                cached_enclosing.insert(spans)
+            }
+        };
+
+        // Binary-search the last span with `span_start <= r.start`.
+        let pos = enclosing.partition_point(|&(s, _, _)| s <= r.start);
+        let mut found_single: Option<Bytes> = None;
+        for &(s, e, ref b) in enclosing[..pos].iter().rev() {
+            if e >= r.end {
+                let rel_start = usize::try_from(r.start - s)
+                    .map_err(|err| vortex_err!("Slice offset overflow: {err}"))?;
+                found_single = Some(b.slice(rel_start..(rel_start + needed_len)));
+                break;
+            }
+        }
+        if let Some(bytes) = found_single {
+            out.push((r.clone(), bytes));
+            continue;
+        }
+
+        // Multi-span stitch across contiguous buffers covering `[r.start .. r.end)`.
+        let mut assembled = Vec::with_capacity(needed_len);
+        let mut cursor = r.start;
+        while cursor < r.end {
+            let c_pos = enclosing.partition_point(|&(s, _, _)| s <= cursor);
+            let Some(&(s, e, ref b)) = enclosing[..c_pos]
+                .iter()
+                .rev()
+                .find(|&&(_, e, _)| e > cursor)
+            else {
+                vortex_bail!(
+                    "Missing ReadBuffer covering Parquet range {r:?} at offset {cursor} for {object_id:?}"
+                );
+            };
+            let rel_start = usize::try_from(cursor - s)
+                .map_err(|err| vortex_err!("Slice offset overflow: {err}"))?;
+            let take_end = e.min(r.end);
+            let take_len = usize::try_from(take_end - cursor)
+                .map_err(|err| vortex_err!("Take len overflow: {err}"))?;
+            assembled.extend_from_slice(&b[rel_start..(rel_start + take_len)]);
+            cursor = take_end;
+        }
+        out.push((r.clone(), Bytes::from(assembled)));
     }
     Ok(out)
 }
@@ -145,6 +269,7 @@ pub struct ParquetColumnChunk {
     page_locations: Option<Arc<[PageLocation]>>,
     dtype: DType,
     shared_dict: Arc<OnceLock<Arc<DecodedDictValues>>>,
+    shared_dict_page: Arc<OnceLock<Page>>,
     fast_dict_ok: Arc<AtomicBool>,
     eager_dict: bool,
 }
@@ -177,6 +302,7 @@ impl ParquetColumnChunk {
             page_locations,
             dtype,
             shared_dict,
+            shared_dict_page: Arc::new(OnceLock::new()),
             fast_dict_ok: Arc::new(AtomicBool::new(false)),
             eager_dict: false,
         }
@@ -187,6 +313,14 @@ impl ParquetColumnChunk {
     #[must_use]
     pub(crate) fn with_fast_dict_flag(mut self, fast_dict_ok: Arc<AtomicBool>) -> Self {
         self.fast_dict_ok = fast_dict_ok;
+        self
+    }
+
+    /// Attaches a RowGroup-shared raw decompressed dictionary `Page` slot so `ArrayReader` reuses
+    /// the decompressed dictionary across intra-RowGroup page windows with zero redundant GETs.
+    #[must_use]
+    pub(crate) fn with_shared_dict_page(mut self, shared_dict_page: Arc<OnceLock<Page>>) -> Self {
+        self.shared_dict_page = shared_dict_page;
         self
     }
 
@@ -203,8 +337,9 @@ impl ParquetColumnChunk {
         if rows.is_empty() || self.window_range.is_empty() {
             return Ok(Vec::new());
         }
-        let include_dictionary =
-            !(self.shared_dict.get().is_some() && self.fast_dict_ok.load(Ordering::Acquire));
+        let has_cached_dict =
+            self.shared_dict.get().is_some() || self.shared_dict_page.get().is_some();
+        let include_dictionary = !(has_cached_dict && self.fast_dict_ok.load(Ordering::Acquire));
         ParquetPageDecoder::plan_ranges(
             &self.col_meta,
             self.page_locations.as_deref(),
@@ -268,6 +403,22 @@ impl LeafNode for ParquetColumnChunk {
     ) -> VortexResult<ArrayRef> {
         let needed = self.planned_ranges(rows)?;
         let slices = slice_range_pairs_from_read_buffers(self.object_id, &needed, bufs)?;
+        if let Some(arr) = crate::pages::array_reader::try_decode_flat_column_via_array_reader(
+            &self.col_meta,
+            &self.col_descr,
+            &self.dtype,
+            self.file_len,
+            self.rg_rows,
+            self.page_locations.as_deref(),
+            &self.window_range,
+            rows,
+            &slices,
+            self.eager_dict,
+            Some(Arc::clone(&self.shared_dict_page)),
+            Some(Arc::clone(&self.fast_dict_ok)),
+        )? {
+            return Ok(arr);
+        }
         ParquetPageDecoder::decode_column_with_options(
             &self.col_meta,
             &self.col_descr,
@@ -473,6 +624,19 @@ impl ParquetColumnChunk {
             return Ok(Arc::clone(d));
         }
 
+        if self.shared_dict.get().is_none()
+            && let Some(cached_page) = self.shared_dict_page.get()
+        {
+            let decoded = Arc::new(ParquetDictDecoder::decode_dictionary_page(
+                cached_page,
+                &self.col_descr,
+                &self.dtype,
+            )?);
+            let _ = self.shared_dict.set(Arc::clone(&decoded));
+            *local_dict = Some(Arc::clone(&decoded));
+            return Ok(decoded);
+        }
+
         let dict_i64 = self.col_meta.dictionary_page_offset().ok_or_else(|| {
             vortex_err!("Dictionary-encoded Parquet data page missing dictionary_page_offset")
         })?;
@@ -502,6 +666,7 @@ impl ParquetColumnChunk {
             &self.dtype,
         )?);
         let _ = self.shared_dict.set(Arc::clone(&decoded));
+        let _ = self.shared_dict_page.set(dict_page);
         if used_fast {
             self.fast_dict_ok.store(true, Ordering::Release);
         }
@@ -810,6 +975,7 @@ struct CachedRootDict {
 pub struct SharedRowGroupDictCache {
     dict_plans: RwLock<FxHashMap<usize, Option<CachedRootDict>>>,
     fallback_dicts: RwLock<FxHashMap<usize, Arc<OnceLock<Arc<DecodedDictValues>>>>>,
+    dict_pages: RwLock<FxHashMap<usize, Arc<OnceLock<Page>>>>,
     fast_dict_flags: RwLock<FxHashMap<usize, Arc<AtomicBool>>>,
 }
 
@@ -831,6 +997,18 @@ impl SharedRowGroupDictCache {
         Arc::clone(
             guard
                 .entry(leaf_or_root_idx)
+                .or_insert_with(|| Arc::new(OnceLock::new())),
+        )
+    }
+
+    pub(crate) fn dict_page_slot(&self, leaf_idx: usize) -> Arc<OnceLock<Page>> {
+        if let Some(existing) = self.dict_pages.read().get(&leaf_idx) {
+            return Arc::clone(existing);
+        }
+        let mut guard = self.dict_pages.write();
+        Arc::clone(
+            guard
+                .entry(leaf_idx)
                 .or_insert_with(|| Arc::new(OnceLock::new())),
         )
     }
@@ -942,7 +1120,7 @@ impl ParquetRowGroupFieldTable {
         self
     }
 
-    /// Attaches a shared RowGroup [`ParquetZoneSource`] and per-column dynamic zone columns so
+    /// Attaches a shared RowGroup [`crate::stats::ParquetZoneSource`] and per-column dynamic zone columns so
     /// mid-scan dynamic filters prune single-column leaves in 0 I/O even after lookahead scouting.
     #[must_use]
     pub fn with_dynamic_zone_source(
@@ -1068,8 +1246,9 @@ impl ParquetRowGroupFieldTable {
                     field_dtype,
                     self.shared_dicts.fallback_slot(leaf_idx),
                 )
+                .with_shared_dict_page(self.shared_dicts.dict_page_slot(leaf_idx))
                 .with_fast_dict_flag(self.shared_dicts.fast_dict_flag(leaf_idx))
-                .with_eager_dict(!allow_plan_dict);
+                .with_eager_dict(true);
                 return Ok(Arc::new(Plan::Leaf(Arc::new(chunk))));
             }
         }
