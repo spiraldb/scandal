@@ -1051,8 +1051,8 @@ struct OpaquePhysicalFilterOpts {
     expr: Arc<dyn PhysicalExpr>,
     /// Compact precomputed schema containing ONLY the `0..k` referenced columns (marked nullable).
     eval_schema: SchemaRef,
-    /// Original identity pointer + projected indices used for `PartialEq`/`Hash` deduping.
-    orig_expr_id: usize,
+    /// Original `PhysicalExpr` retained alive for ABA-safe `Arc::ptr_eq` / `Hash` identity.
+    orig_expr: Arc<dyn PhysicalExpr>,
     input_proj_indices: Arc<[usize]>,
 }
 
@@ -1073,7 +1073,7 @@ impl fmt::Display for OpaquePhysicalFilterOpts {
 
 impl PartialEq for OpaquePhysicalFilterOpts {
     fn eq(&self, other: &Self) -> bool {
-        self.orig_expr_id == other.orig_expr_id
+        Arc::ptr_eq(&self.orig_expr, &other.orig_expr)
             && self.input_proj_indices == other.input_proj_indices
     }
 }
@@ -1082,7 +1082,7 @@ impl Eq for OpaquePhysicalFilterOpts {}
 
 impl Hash for OpaquePhysicalFilterOpts {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.orig_expr_id.hash(state);
+        (Arc::as_ptr(&self.orig_expr) as *const () as usize).hash(state);
         self.input_proj_indices.hash(state);
     }
 }
@@ -1092,7 +1092,6 @@ fn build_opaque_filter_opts(
     eval_schema: &SchemaRef,
     input_proj_indices: &Arc<[usize]>,
 ) -> Option<OpaquePhysicalFilterOpts> {
-    let orig_expr_id = Arc::as_ptr(conj) as *const () as usize;
     let mut valid = true;
     let remapped = Arc::clone(conj)
         .transform_down(|node| {
@@ -1112,7 +1111,7 @@ fn build_opaque_filter_opts(
     valid.then(|| OpaquePhysicalFilterOpts {
         expr: remapped.data,
         eval_schema: Arc::clone(eval_schema),
-        orig_expr_id,
+        orig_expr: Arc::clone(conj),
         input_proj_indices: Arc::clone(input_proj_indices),
     })
 }

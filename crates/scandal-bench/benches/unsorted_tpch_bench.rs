@@ -44,10 +44,10 @@ use vortex::VortexSessionDefault;
 use vortex_array::dtype::Nullability;
 use vortex_array::stream::ArrayStreamAdapter;
 use vortex_arrow::ArrowSessionExt;
+use vortex_datafusion::{VortexFormat, VortexFormatFactory};
 use vortex_file::{WriteOptionsSessionExt, WriteStrategyBuilder};
 use vortex_io::session::RuntimeSessionExt;
 use vortex_session::VortexSession;
-use vortex_datafusion::{VortexFormat, VortexFormatFactory};
 
 type BenchResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -677,8 +677,13 @@ fn main() -> BenchResult {
         .enable_all()
         .build()?;
     let vx_session = VortexSession::default().with_tokio();
-    let dir = PathBuf::from(format!("target/bench-data/unsorted_tpchgen_sf1_rg{rg_rows}"));
-    eprintln!("Ensuring unsorted tpchgen-arrow SF=1 dataset at {}...", dir.display());
+    let dir = PathBuf::from(format!(
+        "target/bench-data/unsorted_tpchgen_sf1_rg{rg_rows}"
+    ));
+    eprintln!(
+        "Ensuring unsorted tpchgen-arrow SF=1 dataset at {}...",
+        dir.display()
+    );
     ensure_unsorted_tpch_sf1(&rt, &vx_session, &dir, 1.0, rg_rows)?;
 
     rt.block_on(async {

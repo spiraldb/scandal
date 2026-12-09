@@ -567,7 +567,10 @@ impl HybridRleDecoder {
                         dict,
                         dst,
                     )?;
-                    debug_assert_eq!(written, sel_len);
+                    vortex_ensure!(
+                        written == sel_len,
+                        "Truncated Hybrid RLE dictionary stream: gathered {written} of {sel_len} values"
+                    );
                 } else {
                     let written = Self::gather_present_runs_from_stream(
                         &mut input,
@@ -576,7 +579,10 @@ impl HybridRleDecoder {
                         dict,
                         dst,
                     )?;
-                    debug_assert_eq!(written, sel_len);
+                    vortex_ensure!(
+                        written == sel_len,
+                        "Truncated Hybrid RLE dictionary stream: gathered {written} of {sel_len} values"
+                    );
                 }
                 // SAFETY: all `sel_len` slots in `dst` were initialized above.
                 unsafe { out.set_len(base_len + sel_len) };
@@ -644,7 +650,10 @@ impl HybridRleDecoder {
                             dict,
                             dst,
                         )?;
-                        debug_assert_eq!(written, sel_len);
+                        vortex_ensure!(
+                            written == sel_len,
+                            "Truncated Hybrid RLE dictionary stream: gathered {written} of {sel_len} values"
+                        );
                     } else {
                         let written = Self::gather_present_runs_from_stream(
                             &mut input,
@@ -653,7 +662,10 @@ impl HybridRleDecoder {
                             dict,
                             dst,
                         )?;
-                        debug_assert_eq!(written, sel_len);
+                        vortex_ensure!(
+                            written == sel_len,
+                            "Truncated Hybrid RLE dictionary stream: gathered {written} of {sel_len} values"
+                        );
                     }
                     // SAFETY: all `sel_len` slots were initialized.
                     unsafe { out.set_len(base_len + sel_len) };
@@ -695,7 +707,10 @@ impl HybridRleDecoder {
                         dict,
                         &mut gathered_present,
                     )?;
-                    debug_assert_eq!(written, sel_present);
+                    vortex_ensure!(
+                        written == sel_present,
+                        "Truncated Hybrid RLE dictionary stream: gathered {written} of {sel_present} present values"
+                    );
                 } else {
                     let written = Self::gather_present_runs_from_stream(
                         &mut input,
@@ -704,7 +719,10 @@ impl HybridRleDecoder {
                         dict,
                         &mut gathered_present,
                     )?;
-                    debug_assert_eq!(written, sel_present);
+                    vortex_ensure!(
+                        written == sel_present,
+                        "Truncated Hybrid RLE dictionary stream: gathered {written} of {sel_present} present values"
+                    );
                 }
 
                 let base_len = out.len();
@@ -766,9 +784,7 @@ impl HybridRleDecoder {
                 for &c in &codes[r.clone()] {
                     let idx = usize::try_from(c).unwrap_or(usize::MAX);
                     let &v = dict.get(idx).ok_or_else(|| {
-                        vortex_err!(
-                            "Parquet dictionary index {c} out of bounds (len={dict_len})"
-                        )
+                        vortex_err!("Parquet dictionary index {c} out of bounds (len={dict_len})")
                     })?;
                     output[out_pos].write(v);
                     out_pos += 1;
@@ -1410,8 +1426,9 @@ impl HybridRleDecoder {
             let mut acc = 0u32;
             for (i, slot) in output.iter_mut().enumerate() {
                 let b = i * 3;
-                let v =
-                    u32::from(input[b]) | (u32::from(input[b + 1]) << 8) | (u32::from(input[b + 2]) << 16);
+                let v = u32::from(input[b])
+                    | (u32::from(input[b + 1]) << 8)
+                    | (u32::from(input[b + 2]) << 16);
                 acc |= v;
                 slot.write(v);
             }

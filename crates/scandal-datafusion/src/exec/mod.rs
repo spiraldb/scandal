@@ -1183,7 +1183,9 @@ impl ScandalExec {
                                             let skip_runtime_zones = dyn_cols.is_empty()
                                                 && rb_for_file.is_none()
                                                 && !is_topk_zone_order
-                                                && !one_zone;
+                                                && !one_zone
+                                                && !with_row_addr
+                                                && !bp.is_aggregate();
                                             let mut builder =
                                                 ParquetPlanBuilder::new(sess.clone(), obj_id)
                                                     .with_dict_pushdown_cols(

@@ -944,14 +944,17 @@ fn differential_all_bit_widths_unpack_and_bounds_check() -> VortexResult<()> {
                 } else {
                     let raw = (u64::try_from(i).unwrap_or(0))
                         .wrapping_mul(0x9E37_79B9)
-                        .wrapping_add(domain_mask.saturating_sub(u64::try_from(i % 7).unwrap_or(0)))
+                        .wrapping_add(
+                            domain_mask.saturating_sub(u64::try_from(i % 7).unwrap_or(0)),
+                        )
                         & domain_mask;
                     u32::try_from(raw).unwrap_or(0)
                 }
             })
             .collect();
         let full_range_stream = pack_lsb_stream(&full_range_expected, usize::from(bw));
-        let full_decoded = HybridRleDecoder::decode_u32_checked(&full_range_stream, bw, count, None)?;
+        let full_decoded =
+            HybridRleDecoder::decode_u32_checked(&full_range_stream, bw, count, None)?;
         vortex_ensure!(
             full_decoded.as_slice() == full_range_expected.as_slice(),
             "Full-range unpack mismatch at bit_width={bw}"

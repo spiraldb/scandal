@@ -222,9 +222,6 @@ pub(crate) fn slice_range_pairs_from_read_buffers(
                 found_single = Some(b.slice(rel_start..(rel_start + needed_len)));
                 break;
             }
-            if e <= s {
-                continue;
-            }
         }
         if let Some(bytes) = found_single {
             out.push((r.clone(), bytes));

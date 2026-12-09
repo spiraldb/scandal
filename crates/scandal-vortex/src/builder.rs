@@ -52,10 +52,10 @@ pub struct VortexPlanBuilder {
 }
 
 impl VortexPlanBuilder {
-    /// Preserves natural `ChunkedLayout` row windows whenever `root` contains `>= 2` natural
-    /// chunks with `<= 131,072` rows per chunk and no high-fanout nested lists (`max_fanout == 1`),
-    /// so morsel partitioning aligns 1-to-1 with `FlatLayout` segments without intra-segment
-    /// sub-splitting or `DecodedSegmentCache` retention churn.
+    /// Preserves natural `ChunkedLayout` row windows whenever `root` contains `>= 32` natural
+    /// chunks or `>= 2` natural chunks on a small table (`full_rows <= 131,072`) with no
+    /// high-fanout nested lists (`max_fanout == 1`), so morsel partitioning aligns 1-to-1 with
+    /// `FlatLayout` segments without starving 16-partition scans on medium tables.
     pub fn natural_chunk_windows(root: &LayoutRef) -> VortexResult<Option<Vec<Range<u64>>>> {
         Self::natural_chunk_windows_for_cols(root, None)
     }

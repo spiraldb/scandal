@@ -397,9 +397,9 @@ pub(crate) fn compute_struct_morsel_windows(
     }
 
     // Prefer natural chunk boundaries when available: preserve exact chunk boundaries whenever
-    // the file already has >= 16 natural chunks OR >= 2 natural chunks with max chunk size <=
-    // 131,072 rows (and no high-fanout lists), so chunk-local `FlatLayout` segments decode once
-    // in L2 with zero `DecodedSegmentCache` mutex contention or raw buffer retention!
+    // the file already has `>= 32` natural chunks OR `>= 2` natural chunks on a small table
+    // (`full_rows <= 131,072`) with `max_fanout == 1`, avoiding both `DecodedSegmentCache` churn
+    // on large tables and 16-partition tail-straggler starvation on medium tables.
     if !chunk_ends.is_empty() {
         const MAX_NATURAL_CHUNK_ROWS: u64 = 131_072;
         chunk_ends.sort_unstable();

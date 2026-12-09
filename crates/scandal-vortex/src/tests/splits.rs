@@ -334,8 +334,7 @@ fn sub_2m_tables_preserve_natural_chunks_and_narrow_active_columns() -> VortexRe
     let obj_id = scheduler.register(ObjectSpec::nvme("vx-sub2m-test", None));
     let builder = VortexPlanBuilder::new(session, obj_id)
         .with_target_morsel_rows(Some(DEFAULT_VORTEX_MORSEL_ROWS));
-    let lowered_small =
-        builder.build(&small, Arc::new(UnreachableSegmentSource), Arc::from([]))?;
+    let lowered_small = builder.build(&small, Arc::new(UnreachableSegmentSource), Arc::from([]))?;
     match lowered_small.as_ref() {
         Plan::Sequence(seq) => {
             assert_eq!(seq.len(), 2);
@@ -361,7 +360,10 @@ fn sub_2m_tables_preserve_natural_chunks_and_narrow_active_columns() -> VortexRe
     let narrowed =
         VortexPlanBuilder::natural_chunk_windows_for_cols(&mixed, Some(&projected_only))?;
     assert_eq!(narrowed.as_ref().map(Vec::len), Some(32));
-    assert_eq!(narrowed.as_deref().and_then(|w| w.first()), Some(&(0..65_536)));
+    assert_eq!(
+        narrowed.as_deref().and_then(|w| w.first()),
+        Some(&(0..65_536))
+    );
 
     // 3. Medium table with < 32 chunks (`orders`-like 23 x 65,536 = 1.5M rows) returns `None` so
     //    16-partition scans sub-split to avoid 2-wave tail-straggler starvation.
