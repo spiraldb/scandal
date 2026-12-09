@@ -17,6 +17,7 @@
 //! - `--query <Q1..Q22,CB-Q0,CB-Q1,CB-Q20,CB-Q23,CB-Q29>`
 //! - `--store <nvme|s3|all>` (default `all`)
 //! - `--baseline-only` (runs `df-parquet` + `vortex-datafusion` only)
+//! - `--engine <label,...>` (keeps only these engine labels, e.g. `scandal-df-vx(shared)`; for profiling)
 
 #[path = "../src/tpch_gen.rs"]
 mod tpch_gen;
@@ -83,6 +84,7 @@ struct CliArgs {
     store_mode: StoreFilter,
     baseline_only: bool,
     vx_only: bool,
+    engine_filter: Option<Vec<String>>,
     df_pushdown_filters: bool,
     parquet_rg_rows: usize,
 }
@@ -106,6 +108,7 @@ impl CliArgs {
         let mut store_mode = StoreFilter::All;
         let mut baseline_only = false;
         let mut vx_only = false;
+        let mut engine_filter: Option<Vec<String>> = None;
         let mut df_pushdown_filters = false;
         let mut parquet_rg_rows = 122_880usize;
 
@@ -164,6 +167,10 @@ impl CliArgs {
                     vx_only = true;
                     i += 1;
                 }
+                "--engine" if i + 1 < raw.len() => {
+                    push_queries(&mut engine_filter, &raw[i + 1]);
+                    i += 2;
+                }
                 "--df-pushdown-filters" if i + 1 < raw.len() => {
                     df_pushdown_filters = raw[i + 1].parse()?;
                     i += 2;
@@ -189,6 +196,7 @@ impl CliArgs {
             store_mode,
             baseline_only,
             vx_only,
+            engine_filter,
             df_pushdown_filters,
             parquet_rg_rows,
         })
@@ -1090,6 +1098,13 @@ fn main() -> BenchResult {
             EngineVariant::ScandalVortex(IoPumpMode::SharedRuntime),
             EngineVariant::ScandalVortex(IoPumpMode::DedicatedThread),
         ]
+    };
+    let variants: Vec<EngineVariant> = match &args.engine_filter {
+        Some(keep) => variants
+            .into_iter()
+            .filter(|v| keep.iter().any(|k| k.eq_ignore_ascii_case(v.label())))
+            .collect(),
+        None => variants,
     };
 
     let backends: Vec<StorageBackend> = match args.store_mode {
