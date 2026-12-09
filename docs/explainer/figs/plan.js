@@ -121,8 +121,9 @@
         if (stt === "pruned") el("line", { x1: a.x, x2: a.x + a.width, y1: y + bh / 2, y2: y + bh / 2, "class": "rule dashed" });
       });
       el("line", { x1: left, x2: W - right, y1: bot + 6, y2: bot + 6, "class": "rule" });
-      el("text", { x: left, y: H - 4, text: "low keys" });
-      el("text", { x: W - right, y: H - 4, "text-anchor": "end", text: "join key, high keys" });
+      el("text", { x: left, y: H - 4, text: "low" });
+      el("text", { x: (left + W - right) / 2, y: H - 4, "text-anchor": "middle", text: "join key" });
+      el("text", { x: W - right, y: H - 4, "text-anchor": "end", text: "high" });
       var c = counts();
       Fig.readout(ctx.readout, [
         { label: "Generation", value: String(s.gen) },

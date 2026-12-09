@@ -21,8 +21,8 @@
   var Q6 = {
     above: [{ sql: "SUM(l_extendedprice * l_discount)", to: "stays in the engine", name: "sum" }],
     below: [
-      { sql: "FROM lineitem", to: "scan", name: "table" },
-      { sql: "l_extendedprice, l_discount", to: "projection", name: "columns" },
+      { sql: "FROM lineitem", to: "the table", name: "table" },
+      { sql: "l_extendedprice, l_discount", to: "2 columns back", name: "columns" },
       { sql: "l_shipdate >= … AND l_shipdate < …", to: "2 conjuncts", name: "date range" },
       { sql: "l_discount BETWEEN 0.05 AND 0.07", to: "2 conjuncts", name: "discount range" },
       { sql: "l_quantity < 24", to: "1 conjunct", name: "quantity" }
@@ -36,7 +36,8 @@
     function show(d) {
       if (!d) {
         Fig.readout(ctx.readout, [
-          { label: "Pushed", value: "2 columns, 5 conjuncts", claim: true },
+          { label: "Pushed", value: "5 conjuncts", claim: true },
+          { label: "Returned", value: "2 of 4 columns" },
           { label: "Kept", value: "the sum" }
         ]);
         return;

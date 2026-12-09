@@ -22,41 +22,35 @@
     <header class="chapter-head">
       <p class="eyebrow">The ScanDAL Explainer</p>
       <h1>A scan engine is a layer</h1>
-      <p class="lede">A scan’s cost is decided before the first byte moves: which zones to skip, which byte ranges to fetch together, which column to decode first. ScanDAL makes those decisions once, for every file format and every query engine.</p>
+      <p class="lede">A scan’s cost is decided by planning, not decoding: which zones to skip, which byte ranges to fetch together, which column to decode first. ScanDAL makes those decisions once, for every file format and every query engine.</p>
   </header>
   </div>
   <section class="prose">
     <h2 id="why">Why: every format times every engine</h2>
     <p>Each engine reads each format through its own reader, and each reader plans its own pruning, merging and decode order. Five formats and six engines need thirty readers, each solving the same problem again.</p>
-    <p>ScanDAL plans once. A format describes its metadata to it as a small tree of zones, statistics and byte ranges; an engine plugs in through one adapter.</p>
+    <p>ScanDAL plans once. Each format describes its metadata to it as a small tree of zones, statistics and byte ranges; each engine plugs in through one adapter.</p>
   </section>
 
   <figure class="fig" id="fig-mxn" data-fig="0.1" data-h="400" data-h-sm="560">
     <div class="fig-stage" role="group" aria-label="Scanners needed for five formats and six engines, without and with a scan engine"></div>
     <div class="fig-readout" aria-live="polite"></div>
-    <figcaption><span class="fig-num">Figure 0.1</span>One reader per format and engine, or one core and one adapter each.</figcaption>
+    <figcaption><span class="fig-num">Figure 0.1</span>One reader per format and engine pair, or one core that each format describes itself to and each engine plugs into.</figcaption>
   </figure>
 
   <section class="prose">
     <h2 id="same-file">Same files, same DataFusion, only the scan swapped</h2>
-    <p>Run the 22 TPC-H queries in DataFusion on the same Parquet files, once with its built-in reader and once with ScanDAL. ScanDAL is <span class="num" data-num="tpch.sf1.s3.ratio.total_pq_vs_df_parquet">4.09×</span> faster on simulated object storage and <span class="num" data-num="tpch.sf1.nvme.ratio.sum_pq_vs_df_parquet">1.13×</span> faster on a local NVMe drive. The gain grows with what I/O costs, because the scan’s cost is decided by how it plans its reads.</p>
+    <p>Run the 22 TPC-H queries in DataFusion on the same Parquet files, once with its built-in reader and once with ScanDAL. ScanDAL is <span class="num" data-num="tpch.sf1.s3.ratio.total_pq_vs_df_parquet">4.09×</span> faster on simulated object storage. An older run on a local NVMe drive, with different settings, measured <span class="num" data-num="tpch.sf1.nvme.ratio.sum_pq_vs_df_parquet">1.13×</span>. The second, thinner bar is the same table written as Vortex, the columnar format of <a href="vortex.html">chapter 2</a>.</p>
   </section>
 
   <figure class="fig" id="fig-same-parquet" data-fig="0.2" data-h="240" data-h-sm="300">
-    <div class="fig-controls" role="group" aria-label="TPC-H scale factor">
-      <div class="seg" role="radiogroup" aria-label="Scale factor">
-        <button type="button" role="radio" aria-checked="true" data-value="sf1">SF=1</button>
-        <button type="button" role="radio" aria-checked="false" data-value="sf10">SF=10</button>
-      </div>
-    </div>
     <div class="fig-stage" role="group" aria-label="Speedup of ScanDAL over DataFusion's built-in Parquet scan, on simulated S3 and on local NVMe"></div>
     <div class="fig-readout" aria-live="polite"></div>
-    <figcaption><span class="fig-num">Figure 0.2</span>Speedup of the TPC-H total over DataFusion’s own Parquet scan on the same files.</figcaption>
+    <figcaption><span class="fig-num">Figure 0.2</span>Speedup of the SF=1 TPC-H total over DataFusion’s own Parquet scan on the same files; the NVMe pair is an older run with different settings.</figcaption>
   </figure>
 
   <section class="prose">
     <h2 id="chapters">Chapters</h2>
-    <p>Start with <a href="why.html">chapter 1</a>. Every chapter follows one query, TPC-H Q6, from the engine’s request to the batches it gets back.</p>
+    <p>Start with <a href="why.html">chapter 1</a>. Chapters 1 to 6 follow one query, TPC-H Q6, from the engine’s request to the bytes it reads; <a href="evidence.html#q6-end">chapter 8</a> reports its result.</p>
     <ol id="chapter-list" class="chapter-list"></ol>
   </section>
 </main>

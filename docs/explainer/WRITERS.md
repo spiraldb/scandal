@@ -92,7 +92,7 @@ SCANDAL_GLOSSARY.define("plan", {
 
 - **`def`** is at most 40 words of plain text. Longer definitions log a warning.
 - **`where`** is the section that defines the term.
-- **`code`** is the Rust name. It feeds "Types in the code" on the glossary page.
+- **`code`** is the Rust name, kept for contributors; the glossary page does not show it.
 - **Ownership.** Defining a slug owned by another chapter, or an unknown slug, logs a warning. New slugs go through WP0.
 - **Slugs added by owner direction:**
   - `operator-pushdown` belongs to why.

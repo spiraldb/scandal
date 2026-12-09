@@ -36,10 +36,10 @@
   </div>
 
   <section class="prose">
-    <p>Which engines reach each pattern today is in the <a href="matrix.html">capabilities appendix</a>.</p>
+    <p>Which engines reach each pattern today is in the appendix, <a href="matrix.html">What runs where today</a>.</p>
 
     <h2 id="sorted-probe">Sorted probe: cost is cursor distance</h2>
-    <p>A sorted key stream never needs to look backwards. The sorted probe takes sorted keys and returns the rows whose key is in the stream, a <a class="term" data-term="semi-join" href="glossary.html#g-semi-join">semi-join</a>, or every other row, an <a class="term" data-term="anti-join" href="glossary.html#g-anti-join">anti-join</a>. It searches the zone bounds with a <a class="term" data-term="gallop" href="glossary.html#g-gallop">gallop</a> from a cursor that only moves forward: it steps one, two, four zones ahead until a zone could hold the key, then bisects the last step. A key near the previous one costs almost nothing, and a key that falls between two zones opens nothing.</p>
+    <p>A sorted key stream never needs to look backwards. The <a class="term" data-term="sorted-probe" href="glossary.html#g-sorted-probe">sorted probe</a> takes sorted keys and returns the rows whose key is in the stream, a <a class="term" data-term="semi-join" href="glossary.html#g-semi-join">semi-join</a>, or every other row, an <a class="term" data-term="anti-join" href="glossary.html#g-anti-join">anti-join</a>. It searches the zone bounds with a <a class="term" data-term="gallop" href="glossary.html#g-gallop">gallop</a> from a cursor that only moves forward: it steps one, two, four zones ahead until a zone could hold the key, then bisects the last step. A key near the previous one costs almost nothing, and a key that falls between two zones opens nothing.</p>
   </section>
 
   <figure class="fig" id="fig-gallop" data-fig="7.1" data-h="170" data-h-sm="190" data-illustrative>
@@ -63,14 +63,14 @@
 
   <figure class="fig" id="fig-merge-overlap" data-fig="7.2" data-h="230" data-h-sm="250" data-illustrative>
     <div class="fig-controls" role="group" aria-label="Merge controls">
-      <div class="seg" role="radiogroup" aria-label="Epochs where the runs overlap">
-        <button type="button" role="radio" aria-checked="false" data-value="0">0 of 8</button>
-        <button type="button" role="radio" aria-checked="false" data-value="2">2 of 8</button>
-        <button type="button" role="radio" aria-checked="true" data-value="4">4 of 8</button>
-        <button type="button" role="radio" aria-checked="false" data-value="8">8 of 8</button>
+      <div class="seg" role="radiogroup" aria-label="Share of the key range where the runs overlap">
+        <button type="button" role="radio" aria-checked="false" data-value="0">0%</button>
+        <button type="button" role="radio" aria-checked="false" data-value="2">25%</button>
+        <button type="button" role="radio" aria-checked="true" data-value="4">50%</button>
+        <button type="button" role="radio" aria-checked="false" data-value="8">100%</button>
       </div>
     </div>
-    <div class="fig-stage" role="group" aria-label="Three sorted runs over eight key epochs, and the merged output"></div>
+    <div class="fig-stage" role="group" aria-label="Three sorted runs over one key range, and the merged output"></div>
     <div class="fig-readout" aria-live="polite"></div>
     <figcaption><span class="fig-num">Figure 7.2</span>A zone whose key range overlaps no other run is copied without decoding.</figcaption>
   </figure>
@@ -79,8 +79,8 @@
     <p>On a test built to mix disjoint runs with one overlapping cluster, <span class="num" data-num="merge.passthrough">6 of 10</span> zones pass through, and the merge makes <span class="num" data-num="merge.gets">12</span> GETs where a naive merge of the same runs makes <span class="num" data-num="merge.gets_baseline">33</span>. Runs that overlap everywhere gain nothing.</p>
 
     <h2 id="deletes">Deletes are a wrapper node</h2>
-    <p>A delete is rows removed from the live set before anything is read. In the plan it is a <a class="term" data-term="wrapper-node" href="glossary.html#g-wrapper-node">wrapper node</a> over the data, and the scan subtracts its row set from each range of live rows; a range with no live rows issues no reads, and a range half deleted decodes half its rows. The row set can be a <a class="term" data-term="positional-delete" href="glossary.html#g-positional-delete">positional delete</a> list or a <a class="term" data-term="deletion-vector" href="glossary.html#g-deletion-vector">deletion vector</a>, and subtracting it from a contiguous range costs time in the number of runs, not rows.</p>
-    <p>Order decides cost. For an Iceberg table, a data file is pruned by its manifest key bounds first, then by its own statistics, and only the files that survive have their deletion vectors fetched. In a ten-file table with nine files pruned by manifest bounds, the pruned files cost <span class="num" data-num="deletes.pruned_gets">0</span> delete reads.</p>
+    <p>A delete is rows removed from the live set before anything is read. In the plan it is a <a class="term" data-term="wrapper-node" href="glossary.html#g-wrapper-node">wrapper node</a> over the data, and the scan subtracts its row set from each range of live rows; a range with no live rows issues no reads, and a range half deleted decodes half its rows. The row set can be a <a class="term" data-term="positional-delete" href="glossary.html#g-positional-delete">positional delete</a> list or a <a class="term" data-term="deletion-vector" href="glossary.html#g-deletion-vector">deletion vector</a>, and subtracting it from a contiguous range costs time in the number of deleted stretches, not rows.</p>
+    <p>Order decides cost. For an Iceberg table, a data file is pruned first by the column bounds supplied with the table’s file list, then by its own statistics, and only the files that survive have their deletion vectors fetched.</p>
   </section>
 </main>
 <div id="sp-chapter-foot"></div>

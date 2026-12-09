@@ -15,15 +15,16 @@
   }
 
   // ================================================================== F1.1 a plain Parquet read
-  // A schematic file: 6 row groups x 8 column chunks, footer at the end. Column 0 carries the
+  // A schematic file: 7 row groups x 8 column chunks, footer at the end (Q6's file has 7; the second
+  // and third survive the date filter, q6.rg.kept). Column 0 carries the
   // date filter; columns 0, 3 and 5 are projected. Column chunks have different byte sizes and
   // different page counts, so page boundaries do not line up across columns.
   Fig.mount("fig-parquet-read", function (ctx) {
-    var RG = 6, COLS = 8, MiB = 1048576;
+    var RG = 7, COLS = 8, MiB = 1048576;
     var colSize = [1.0, 0.55, 1.35, 0.8, 1.2, 0.7, 1.6, 0.9];      // relative chunk widths
     var colPages = [4, 3, 5, 4, 3, 4, 5, 3];                         // pages per chunk
     var PROJ = [0, 3, 5];
-    var KEEP_RG = { 2: [0.35, 1.0], 3: [0.0, 0.5] };                 // row fraction kept by page stats
+    var KEEP_RG = { 1: [0.35, 1.0], 2: [0.0, 0.5] };                 // row fraction kept by page stats
     var FOOTER_BYTES = 0.18 * MiB;
     var BASE = 0.5 * MiB;                                            // bytes per unit width
 
@@ -142,7 +143,7 @@
           Fig.readout(ctx.readout, [
             { label: "Requests", value: reqIndex, claim: true },
             { label: "Fetched", value: Fig.fmt.pct(bytes / TOTAL, 1) + " of file" },
-            { label: "Row groups", value: step >= 2 ? "2 of 6" : "0 of 6" }
+            { label: "Row groups", value: (step >= 2 ? Object.keys(KEEP_RG).length : 0) + " of " + RG }
           ]);
           return;
         }
@@ -171,9 +172,9 @@
       { a: 6, b: 11, inflight: true }, { a: 12, b: 17, after: [16, 17] },
       { a: 22, b: 27, inflight: true }, { a: 28, b: 33, after: [32, 33] }
     ];
-    // Each step lists the decisions it touches (decode order is not drawn). Re-plan shows the four the
+    // Each step lists the decisions it touches, as the six of the text. Re-plan shows the four the
     // filter changed, so the default state carries the claim.
-    var DECISIONS = ["skip", "fetch", "hold", "share", "react"];
+    var DECISIONS = ["skip", "fetch", "decode", "hold", "share", "react"];
     var STEPS = [
       { t: "Open", touches: ["skip"] },
       { t: "Plan reads", touches: ["fetch"] },

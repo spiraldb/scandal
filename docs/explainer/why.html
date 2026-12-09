@@ -37,17 +37,17 @@
         <tr><td data-th="Operator">Filter, before decoding</td>
           <td data-th="DataFusion">Row groups, Bloom filters, pages; filter columns first (off by default)</td>
           <td data-th="DuckDB">Row groups, Bloom filters; filter columns first, adaptively ordered</td>
-          <td data-th="ClickHouse">Index marks; filter columns first</td>
+          <td data-th="ClickHouse">Sparse index; filter columns first</td>
           <td data-th="Velox">Row groups; filters reordered by cost</td></tr>
         <tr><td data-th="Operator">Limit and top-K</td>
           <td data-th="DataFusion">Limit skips row groups; top-K filter re-prunes</td>
           <td data-th="DuckDB">Top-N filter skips row groups</td>
-          <td data-th="ClickHouse">Reads in key order; top-K skips granules</td>
+          <td data-th="ClickHouse">Reads in key order; top-K skips blocks</td>
           <td data-th="Velox">Not in the readers</td></tr>
         <tr><td data-th="Operator">Aggregates from metadata</td>
           <td data-th="DataFusion"><code>COUNT</code>, <code>MIN</code>, <code>MAX</code> replace the scan</td>
           <td data-th="DuckDB"><code>COUNT(*)</code>, <code>MIN</code>, <code>MAX</code> replace the scan</td>
-          <td data-th="ClickHouse"><code>COUNT</code>, <code>MIN</code>, <code>MAX</code> from part metadata</td>
+          <td data-th="ClickHouse"><code>COUNT</code>, <code>MIN</code>, <code>MAX</code> from metadata</td>
           <td data-th="Velox"><code>SUM</code>, <code>MIN</code>, <code>MAX</code> while decoding</td></tr>
         <tr><td data-th="Operator">Runtime join filters</td>
           <td data-th="DataFusion">Key bounds and lookups re-checked by the scan</td>
@@ -63,7 +63,7 @@
     </table>
   </div>
   <section class="prose">
-    <p>Every entry is written against one format. The engine defines its hooks once, but the planning behind them (which zones a statistic rules out, which ranges to merge, which column to decode first) is written again for each format; ClickHouse has one planner for its own parts, one for Parquet and one for Vortex. That is the real boundary between an engine and a table: the operators on the scan run fast only when fused with the format’s zones, encodings and byte layout.</p>
+    <p>Every entry is written against one format. The engine defines its hooks once, but the planning behind them (which zones a statistic rules out, which ranges to merge, which column to decode first) is written again for each format. That is the real boundary between an engine and a table: the operators on the scan run fast only when fused with the format’s zones, encodings and byte layout.</p>
 
     <h2 id="pushdown">Predicate pushdown is three different things</h2>
     <p>A Parquet file ends with a <a class="term" data-term="footer" href="glossary.html#g-footer">footer</a> holding the schema, the byte range of every <a class="term" data-term="column-chunk" href="glossary.html#g-column-chunk">column chunk</a> and per-chunk <a class="term" data-term="statistics" href="glossary.html#g-statistics">statistics</a>: minimum, maximum, null count. Chunks are grouped into <a class="term" data-term="row-group" href="glossary.html#g-row-group">row groups</a>, horizontal slices of the table. On object storage every read is a <a class="term" data-term="get" href="glossary.html#g-get">GET</a>, and each GET pays about <span class="num" data-num="s3.ttfb_ms">50</span> ms before the first byte arrives, its <a class="term" data-term="ttfb" href="glossary.html#g-ttfb">time to first byte</a>. A reader cannot plan anything until the footer arrives, and each later step needs metadata the step before fetched (Figure 1.1).</p>
@@ -79,7 +79,7 @@
         <button type="button" role="radio" aria-checked="true" data-value="3">4 Pages</button>
       </div>
     </div>
-    <div class="fig-stage" role="img" aria-label="A Parquet file drawn as six row groups of eight column chunks with the footer at the end; fetched ranges are dark, unfetched ranges are light"></div>
+    <div class="fig-stage" role="img" aria-label="A Parquet file drawn as seven row groups of eight column chunks with the footer at the end; fetched ranges are dark, unfetched ranges are light"></div>
     <div class="fig-readout" aria-live="polite"></div>
     <figcaption><span class="fig-num">Figure 1.1</span>Each step needs metadata the previous step fetched.</figcaption>
   </figure>
@@ -87,20 +87,20 @@
   <aside class="thread" data-stage="0">
     <p class="eyebrow">Worked example · Q6</p>
     <div class="thread-body">
-      <p>Every chapter follows one query. TPC-H Q6 sums the revenue from one year of discounted, small-quantity line items:</p>
+      <p>Chapters 1 to 6 follow one query. TPC-H Q6 sums the revenue from one year of discounted, small-quantity line items:</p>
       <pre><code>SELECT SUM(l_extendedprice * l_discount) AS revenue
 FROM lineitem
 WHERE l_shipdate &gt;= 8766 AND l_shipdate &lt; 9131      -- 1994, as day numbers
   AND l_discount &gt;= 0.05 AND l_discount &lt;= 0.07
   AND l_quantity &lt; 24.0</code></pre>
-      <p>The table has <span class="num" data-num="q6.rows">6,000,008</span> rows at scale factor 1, stored once as Parquet and once as Vortex. Q6 reads <span class="num" data-num="q6.columns_touched">4</span> of its <span class="num" data-num="lineitem.columns">15</span> columns. The engine keeps the sum and the multiplication; the scan gets the four columns and the five comparisons, and returns only the rows that pass.</p>
+      <p>The table has <span class="num" data-num="q6.rows">6,000,008</span> rows at scale factor 1, stored once as Parquet and once as Vortex, the columnar format of chapter 2. Q6 reads <span class="num" data-num="q6.columns_touched">4</span> of the table’s <span class="num" data-num="lineitem.columns">15</span> columns (the benchmark generator leaves out <code>l_comment</code>). The engine keeps the sum and the multiplication; the scan reads the four columns, applies the five comparisons, and returns two of the columns for the rows that pass.</p>
     </div>
   </aside>
 
   <section class="prose">
     <h2 id="zones">A zone is any run of rows with statistics</h2>
-    <p>Row groups and pages are Parquet’s names for one idea: a contiguous run of rows for which the file stores statistics. ORC has stripes, ClickHouse has granules, and <a href="vortex.html">Vortex</a>, the columnar format of chapter 2, keeps statistics for every <span class="num" data-num="q6.zone_rows">8,192</span> rows. From here on, a <a class="term" data-term="zone" href="glossary.html#g-zone">zone</a> is any run of rows with statistics, whatever the format calls it.</p>
-    <p>Zone size is the resolution of skipping. Q6’s one-year date filter falls in about a sixth of the file. At row-group resolution <span class="num" data-num="q6.rg.kept">2</span> of <span class="num" data-num="q6.rg.total">7</span> Parquet row groups survive; at zone resolution, <span class="num" data-num="q6.zones.kept">140</span> of <span class="num" data-num="q6.zones.total">733</span> zones survive.</p>
+    <p>Row groups and pages are Parquet’s names for one idea: a contiguous run of rows for which the file stores statistics. ORC has stripes, ClickHouse has granules, and <a href="vortex.html">Vortex</a> keeps statistics for every <span class="num" data-num="q6.zone_rows">8,192</span> rows. From here on, a <a class="term" data-term="zone" href="glossary.html#g-zone">zone</a> is any run of rows with statistics, whatever the format calls it.</p>
+    <p>Zone size is the resolution of skipping. Q6’s one-year date filter falls in about a sixth of the file. With Parquet’s <span class="num" data-num="q6.rg_rows">1,000,000</span>-row row groups, <span class="num" data-num="q6.rg.kept">2</span> of <span class="num" data-num="q6.rg.total">7</span> zones survive; with Vortex’s <span class="num" data-num="q6.zone_rows">8,192</span>-row zones, <span class="num" data-num="q6.zones.kept">140</span> of <span class="num" data-num="q6.zones.total">733</span>.</p>
 
     <h2 id="six-problems">Each scanner makes six coupled decisions</h2>
     <p>Each decision is tractable alone. They are hard because each one changes the inputs of the others while the scan runs.</p>
@@ -118,7 +118,7 @@ WHERE l_shipdate &gt;= 8766 AND l_shipdate &lt; 9131      -- 1994, as day number
     <p>A join or top-K publishes a filter after the scan has started. A scanner that consults it drops zones it has not read yet. Bytes already read stay read.</p>
 
     <h2 id="coupling">One runtime filter changes four decisions at once</h2>
-    <p>Take a join whose build side finishes after the probe side’s scan has started. Statistics have kept some zones, merged reads are planned across them, and some reads are in flight. Then the join publishes the range of keys it saw. Each worker, when it next takes work, re-checks the queued zones against this <a class="term" data-term="runtime-filter" href="glossary.html#g-runtime-filter">runtime filter</a> and drops those it rules out. Their byte ranges are never requested, so planned reads shrink or split, fewer bytes are held, and fewer zones remain to share. Reads already in flight complete.</p>
+    <p>Take a join whose build side finishes after the probe side’s scan has started. Statistics have kept some zones, merged reads are planned across them, and some reads are in flight. Then the join publishes the range of keys it saw. Each scanning thread, when it next takes work, re-checks the queued zones against this <a class="term" data-term="runtime-filter" href="glossary.html#g-runtime-filter">runtime filter</a> and drops those it rules out. Their byte ranges are never requested, so planned reads shrink or split, fewer bytes are held, and fewer zones remain to share. Reads already in flight complete.</p>
     <p>One event changed what to skip, what to fetch together, how much to hold and how threads share the file. A scanner built as separate parts (a pruner, a prefetcher, a thread pool) cannot follow it, because no part sees the filter and the planned reads together.</p>
   </section>
 
@@ -139,7 +139,7 @@ WHERE l_shipdate &gt;= 8766 AND l_shipdate &lt; 9131      -- 1994, as day number
       <tbody>
         <tr><td data-th="Scan engine owns">Projection and filter: skipping zones, filter columns first, projected columns only for passing rows</td><td data-th="Query engine keeps">SQL, planning and cardinality estimates, using statistics the scan engine exposes</td></tr>
         <tr><td data-th="Scan engine owns">Limit, top-K and aggregates answerable from statistics</td><td data-th="Query engine keeps">Aggregation above the scan, such as <code>SUM(a * b)</code> or <code>GROUP BY</code> over arbitrary rows</td></tr>
-        <tr><td data-th="Scan engine owns">Applying runtime join filters, and key probes for semi-joins, anti-joins and point lookups</td><td data-th="Query engine keeps">Joins themselves: building hash tables and producing the filters</td></tr>
+        <tr><td data-th="Scan engine owns">Applying runtime join filters, and key probes for semi-joins and anti-joins</td><td data-th="Query engine keeps">Joins themselves: building hash tables and producing the filters</td></tr>
         <tr><td data-th="Scan engine owns">Merges of sorted runs and deletes</td><td data-th="Query engine keeps">Its own vector format and operators</td></tr>
         <tr><td data-th="Scan engine owns">The I/O schedule: what to fetch together and how much to hold</td><td data-th="Query engine keeps">Parallelism policy above the scan</td></tr>
       </tbody>
@@ -149,7 +149,7 @@ WHERE l_shipdate &gt;= 8766 AND l_shipdate &lt; 9131      -- 1994, as day number
     <p>Statistics cross the line in both directions: the query engine’s join planner needs row counts and column ranges, and the scan engine reads them cheaply. <a href="interface.html">Chapter 3</a> gives the full request.</p>
 
     <h2 id="mxn">One scan engine instead of a reader per pair</h2>
-    <p>ScanDAL is that scan engine. Whatever the file format, it decodes into Vortex’s in-memory arrays, so filters and probes can run on data that is still compressed (<a href="vortex.html">chapter 2</a>). A format describes its metadata to it as a small tree of zones, statistics and byte ranges (<a href="interface.html">chapter 3</a>); an engine plugs in through an adapter. Proving zones out and in, applying runtime filters and scheduling reads then live once, in the core, instead of in each of the thirty readers of <a href="index.html#fig-mxn">Figure 0.1</a>. Three formats describe themselves to it today:</p>
+    <p>ScanDAL is that scan engine. Whatever the file format, it decodes into Vortex’s in-memory arrays, so filters and probes can run on data that is still compressed (<a href="vortex.html">chapter 2</a>). A format describes its metadata to it as a small tree of zones, statistics and byte ranges (<a href="interface.html">chapter 3</a>); an engine plugs in through an adapter. Proving zones out and in, applying runtime filters and scheduling reads then live once, in the core, instead of in each of the thirty readers of <a href="index.html#fig-mxn">Figure 0.1</a>. Three formats describe themselves to it today; Iceberg tables and an ORC-like test container are in the <a href="matrix.html">appendix</a>.</p>
   </section>
   <div class="tbl-scroll">
     <table class="tbl stack">
@@ -157,10 +157,13 @@ WHERE l_shipdate &gt;= 8766 AND l_shipdate &lt; 9131      -- 1994, as day number
       <tbody>
         <tr><td data-th="Format">Vortex</td><td data-th="Gives">Zone statistics, dictionaries, deletes and nested lists</td></tr>
         <tr><td data-th="Format">Parquet</td><td data-th="Gives">Row-group and page statistics, Bloom filters, dictionary pages, nested columns</td></tr>
-        <tr><td data-th="Format"><code>.duckdb</code></td><td data-th="Gives">Row-group statistics and delete vectors</td></tr>
+        <tr><td data-th="Format"><code>.duckdb</code></td><td data-th="Gives">Row-group statistics and deletion vectors</td></tr>
       </tbody>
     </table>
   </div>
+  <section class="prose">
+    <p><a href="vortex.html">Chapter 2</a> explains the one choice all of this rests on: decoding every format into Vortex arrays.</p>
+  </section>
 </main>
 <div id="sp-chapter-foot"></div>
 <noscript><nav class="noscript-nav" aria-label="Chapters">Chapters: <a href="index.html">Overview</a> · <a href="why.html">1 Why</a> · <a href="vortex.html">2 Vortex</a> · <a href="interface.html">3 Interface</a> · <a href="plan.html">4 Planning</a> · <a href="execution.html">5 Execution</a> · <a href="io.html">6 I/O</a> · <a href="patterns.html">7 Patterns</a> · <a href="evidence.html">8 Evidence</a> · <a href="matrix.html">Appendix: what runs where</a> · <a href="glossary.html">Glossary</a></nav></noscript>

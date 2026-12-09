@@ -218,14 +218,14 @@
         if (e.kind === "pass") hatchRect(rect, el, "is-claim");
       });
       Fig.readout(ctx.readout, [
-        { label: "Overlap", value: k + " of " + EP + " epochs" },
+        { label: "Overlap", value: Math.round(100 * k / EP) + "%" },
         { label: "Copied", value: nPass + " of " + (nPass + nDec) + " zones", claim: true },
         { label: "Decoded", value: nDec + " zones" }
       ]);
     }
     Fig.legend(ctx.root, [
       { label: "copied without decoding", pattern: "hatch", cls: "is-claim" },
-      { label: "decoded in a cluster", cls: "is-keep" }
+      { label: "decoded and merged", cls: "is-keep" }
     ]);
     return draw;
   });

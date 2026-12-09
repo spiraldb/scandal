@@ -2,7 +2,7 @@
 // Classic script, no network. Needs data.js and glossary.js (+ glossary/*.js) loaded first.
 //
 // On DOMContentLoaded it: renders the top bar (brand + chapter links, a native <select> below 900px),
-// renders glossary.html and the index chapter list, resolves data-num and data-label, adds Internals
+// renders glossary.html (terms by group, each with the chapter that defines it) and the index chapter list, resolves data-num and data-label, adds Internals
 // eyebrows, renders Q6 thread tables, checks in-code crate labels, wraps h2/h3 in self-links,
 // builds the TOC, wires term popovers and renders the prev/next footer.
 // Light appearance only (owner decision 2026-12-04): no appearance switch, no sp:appearance event.
@@ -228,23 +228,16 @@
 
   // ---------- Glossary page ----------
   function groupTitle(id) { var g = (GL().groups || []).filter(function (x) { return x.id === id; })[0]; return g ? g.title : id; }
+  // "Chapter N" for an entry whose `where` is a numbered chapter; "" otherwise (no label is shown).
   function whereLink(entry) {
     var href = entry.where || "";
     var file = href.split("#")[0];
     var c = CHAPTERS.filter(function (x) { return x.href === file; })[0];
-    if (!c) return "";
-    return '<a href="' + esc(href) + '">' + esc(chapterName(c) + " · " + c.short) + "</a>";
+    if (!c || !c.n) return "";
+    return '<a href="' + esc(href) + '">Chapter ' + c.n + "</a>";
   }
   function renderGlossaryPage() {
     if (current() !== "glossary") return;
-    var map = document.getElementById("crate-map-table");
-    if (map) {
-      var rows = (D().crateMap || []).map(function (r) {
-        return '<tr><td data-th="Today"><code>' + esc(r.today) + '</code></td><td data-th="Upstream home">' + esc(r.upstream) +
-          '</td><td data-th="Label"><code>' + esc(r.label) + '</code></td><td data-th="Status">' + esc(r.status) + "</td></tr>";
-      }).join("");
-      map.innerHTML = '<table class="tbl stack"><thead><tr><th>Today (scandal repository)</th><th>Upstream home</th><th>Label in code citations</th><th>Status</th></tr></thead><tbody>' + rows + "</tbody></table>";
-    }
     var host = document.getElementById("glossary-terms");
     if (!host) return;
     var G = GL();
@@ -257,19 +250,11 @@
       inGroup.forEach(function (s) {
         var e = G[s];
         dl.appendChild(h("dt", { id: "g-" + s }, esc(e.term)));
-        var meta = [whereLink(e) ? "Defined in " + whereLink(e) : "", e.code ? "In the code: <code>" + esc(e.code) + "</code>" : ""].filter(Boolean).join(" · ");
+        var meta = whereLink(e) ? "Defined in " + whereLink(e) : "";
         dl.appendChild(h("dd", {}, (e.def ? esc(e.def) : '<span class="g-pending">Definition pending.</span>') + (meta ? '<span class="g-meta">' + meta + "</span>" : "")));
       });
       host.appendChild(dl);
     });
-    var typed = slugs.filter(function (s) { return G[s].code; }).sort(function (a, b) { return G[a].code.localeCompare(G[b].code); });
-    if (typed.length) {
-      host.appendChild(h("h2", { id: "g-types" }, "Types in the code"));
-      host.appendChild(h("p", {}, "Each Rust name used in the explainer, and the plain term the main line uses for it."));
-      var rows2 = typed.map(function (s) { return '<tr><td data-th="In the code"><code>' + esc(G[s].code) + '</code></td><td data-th="Term"><a href="#g-' + s + '">' + esc(G[s].term) + "</a></td></tr>"; }).join("");
-      var wrap = h("div", { "class": "tbl-scroll" }, '<table class="tbl stack"><thead><tr><th>In the code</th><th>Term</th></tr></thead><tbody>' + rows2 + "</tbody></table>");
-      host.appendChild(wrap);
-    }
   }
 
   // ---------- Headings, TOC ----------
@@ -334,7 +319,7 @@
       var c = chapter(e.chapter);
       var def = e.def || (c ? "Defined in " + chapterName(c) + "." : "");
       pop.innerHTML = '<span class="pop-term">' + esc(e.term) + "</span>" + esc(def) +
-        (c && e.def ? '<span class="pop-where">' + esc(chapterName(c) + " · " + c.short) + "</span>" : "");
+        (c && e.def ? '<span class="pop-where">' + esc(chapterName(c)) + "</span>" : "");
       pop.style.left = "0px"; pop.style.top = "0px";
       pop.setAttribute("data-open", "");
       var r = a.getBoundingClientRect();

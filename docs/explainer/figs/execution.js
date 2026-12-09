@@ -192,18 +192,21 @@
   });
 
   // ======================================================================= F5.2
-  // One lease of Q6, filter by filter. Row counts are the derived Q6 values from data.js, summed over
-  // the kept zones; "decodes" is the values each step decodes (the projection decodes two columns).
+  // Q6 on the Vortex file, filter by filter. Row counts are the derived Q6 values from data.js, summed
+  // over the kept zones; "decodes" is the values each step decodes. The date conjuncts are proved in on
+  // the zones inside the year (chapter 4), so l_shipdate is decoded on the straddling zones only.
+  // l_discount was decoded by its filter, so the projection decodes l_extendedprice alone.
   Fig.mount("fig-lease-phases", function (ctx) {
     var C = ctx.data.canon;
     var kept = C["q6.rows_kept"].v, afterDate = C["q6.rows_date"].v;
     var afterDisc = Math.round(afterDate * 3 / 11), out = C["q6.rows_out"].v;
+    var fringeRows = C["q6.zones.fringe"].v * C["q6.zone_rows"].v;
     var STEPS = [
       { phase: "Start", what: "kept zones", rows: kept, decoded: 0 },
-      { phase: "Filter", what: "l_shipdate in 1994", rows: afterDate, decoded: kept },
+      { phase: "Filter", what: "l_shipdate in 1994", rows: afterDate, decoded: fringeRows, note: "straddling zones" },
       { phase: "Filter", what: "l_discount 0.05–0.07", rows: afterDisc, decoded: afterDate },
       { phase: "Filter", what: "l_quantity < 24", rows: out, decoded: afterDisc },
-      { phase: "Project", what: "price, discount", rows: out, decoded: 2 * out }
+      { phase: "Project", what: "price", rows: out, decoded: out }
     ];
     var baseline = 4 * kept;
     var cur = STEPS.length - 1;
@@ -227,7 +230,7 @@
         el("rect", { x: 0, y: y, width: W, height: rowH, fill: "transparent" }, g);
         var cls = i === cur ? "is-claim" : i < cur ? "is-pair" : "is-muted";
         el("text", { x: 0, y: y + 14, "class": i === cur ? "strong" : "ink", text: s.phase + " · " + s.what }, g);
-        el("text", { x: 0, y: y + 28, text: s.decoded ? "decodes " + Fig.fmt.int(s.decoded) : "nothing decoded" }, g);
+        el("text", { x: 0, y: y + 28, text: s.decoded ? "decodes " + Fig.fmt.int(s.decoded) + (s.note ? " · " + s.note : "") : "nothing decoded" }, g);
         var barY = narrow ? y + 34 : y + 8, barH = narrow ? Math.max(6, rowH - 40) : rowH - 18;
         el("rect", { x: bx0, y: barY, width: bx1 - bx0, height: barH, "data-cell": "" }, g);
         el("rect", { x: bx0, y: barY, width: Math.max(1, x(s.rows) - bx0), height: barH, rx: 2, "class": cls }, g);

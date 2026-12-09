@@ -15,7 +15,7 @@
 
   // ---------------------------------------------------------------- formatting
   var THIN = " ";
-  function group(n) { return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, THIN); }
+  function group(n) { return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ","); }
   Fig.fmt = {
     // 21380 -> "21 380" (thin space)
     int: function (n) { if (n == null || isNaN(n)) return "n/a"; var r = Math.round(n); return (r < 0 ? "-" : "") + group(Math.abs(r)); },

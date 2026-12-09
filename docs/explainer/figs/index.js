@@ -118,32 +118,22 @@
   function initHero() { document.querySelectorAll(".hero-field").forEach(dotField); }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", initHero); else initHero();
 
-  // ---- F0.2 fig-same-parquet: speedup of the 22-query total over DataFusion's built-in Parquet scan,
-  // same files and same DataFusion, on simulated S3 and on local NVMe. One axis (speedup), because the
-  // S3 totals are seconds and the NVMe totals are milliseconds. The Parquet pair is the claim.
+  // ---- F0.2 fig-same-parquet: speedup of the SF=1 22-query total over DataFusion's built-in Parquet
+  // scan, same files and same DataFusion, on simulated S3 (the headline sweep) and on local NVMe (an
+  // older run with different settings, labelled as such). One axis (speedup), because the S3 totals are
+  // seconds and the NVMe totals are milliseconds. The Parquet pair is the claim.
   Fig.mount("fig-same-parquet", function (ctx) {
     var C = ctx.data.canon;
     function v(k) { var e = C[k]; if (!e) { console.warn("[fig-same-parquet] missing canon key " + k); return null; } return e; }
-    var SCALES = {
-      sf1: { name: "SF=1", media: [
-        { id: "s3", name: "Simulated S3", unit: "s", base: "tpch.sf1.s3.df_parquet.total_s", gets: "tpch.sf1.s3.df_parquet.gets", bars: [
-          { id: "scandal-df-pq", ratio: "tpch.sf1.s3.ratio.total_pq_vs_df_parquet", total: "tpch.sf1.s3.scandal_pq.total_s", gets: "tpch.sf1.s3.scandal_pq.gets" },
-          { id: "scandal-df-vx", ratio: "tpch.sf1.s3.ratio.total_vx_vs_df_parquet", total: "tpch.sf1.s3.scandal_vx.total_s", gets: "tpch.sf1.s3.scandal_vx.gets" }] },
-        { id: "nvme", name: "Local NVMe", unit: "ms", base: "tpch.sf1.nvme.df_parquet.total_ms", bars: [
-          { id: "scandal-df-pq", ratio: "tpch.sf1.nvme.ratio.sum_pq_vs_df_parquet", total: "tpch.sf1.nvme.scandal_pq.total_ms" },
-          { id: "scandal-df-vx", ratio: "tpch.sf1.nvme.ratio.sum_vx_vs_df_parquet", total: "tpch.sf1.nvme.scandal_vx.total_ms" }] }] },
-      sf10: { name: "SF=10", media: [
-        { id: "s3", name: "Simulated S3", unit: "s", base: "tpch.sf10.s3.df_parquet.total_s", gets: "tpch.sf10.s3.df_parquet.gets", bars: [
-          { id: "scandal-df-pq", ratio: "tpch.sf10.s3.ratio.sum_pq", total: "tpch.sf10.s3.scandal_pq.total_s", gets: "tpch.sf10.s3.scandal_pq.gets" },
-          { id: "scandal-df-vx", ratio: "tpch.sf10.s3.ratio.sum_vx", total: "tpch.sf10.s3.scandal_vx.total_s", gets: "tpch.sf10.s3.scandal_vx.gets" }] },
-        { id: "nvme", name: "Local NVMe", unit: "ms", base: "tpch.sf10.nvme.df_parquet.total_ms", bars: [
-          { id: "scandal-df-pq", ratio: "tpch.sf10.nvme.ratio.sum_pq", total: "tpch.sf10.nvme.scandal_pq.total_ms" },
-          { id: "scandal-df-vx", ratio: "tpch.sf10.nvme.ratio.sum_vx", total: "tpch.sf10.nvme.scandal_vx.total_ms" }] }] }
-    };
-    var scale = "sf1", onSel = function () {};
+    var S = { media: [
+      { id: "s3", name: "Simulated S3", unit: "s", base: "tpch.sf1.s3.df_parquet.total_s", bars: [
+        { id: "scandal-df-pq", ratio: "tpch.sf1.s3.ratio.total_pq_vs_df_parquet", total: "tpch.sf1.s3.scandal_pq.total_s" },
+        { id: "scandal-df-vx", ratio: "tpch.sf1.s3.ratio.total_vx_vs_df_parquet", total: "tpch.sf1.s3.scandal_vx.total_s" }] },
+      { id: "nvme", name: "NVMe, older run", unit: "ms", base: "tpch.sf1.nvme.df_parquet.total_ms", bars: [
+        { id: "scandal-df-pq", ratio: "tpch.sf1.nvme.ratio.sum_pq_vs_df_parquet", total: "tpch.sf1.nvme.scandal_pq.total_ms" },
+        { id: "scandal-df-vx", ratio: "tpch.sf1.nvme.ratio.sum_vx_vs_df_parquet", total: "tpch.sf1.nvme.scandal_vx.total_ms" }] }] };
+    var onSel = function () {};
     ctx.root.addEventListener("fig:select", function (ev) { onSel(ev.detail); });
-    var seg = Fig.seg(ctx.controls, function (val) { scale = val; draw(); });
-    scale = seg.value() || "sf1";
     Fig.legend(ctx.root, [
       { label: Fig.label("scandal-df-pq"), cls: Fig.seriesClass("scandal-df-pq") },
       { label: Fig.label("scandal-df-vx"), cls: Fig.seriesClass("scandal-df-vx") },
@@ -151,9 +141,9 @@
     ]);
 
     function draw() {
-      var S = SCALES[scale], el = Fig.svg(ctx.stage), W = el.w, H = el.h;
+      var el = Fig.svg(ctx.stage), W = el.w, H = el.h;
       var narrow = W < 520;
-      var labW = narrow ? 0 : 112, top = narrow ? 18 : 8, axisH = 22, right = 64;
+      var labW = narrow ? 0 : 124, top = narrow ? 18 : 8, axisH = 22, right = 64;
       var plotW = W - labW - right;
       var groupGap = narrow ? 22 : 18;
       var groupH = (H - top - axisH - groupGap) / 2;
@@ -202,7 +192,7 @@
         var s3 = v(S.media[0].bars[0].ratio), nv = v(S.media[1].bars[0].ratio);
         Fig.readout(ctx.readout, [
           { label: "Same Parquet files, simulated S3", value: s3.text, claim: true },
-          { label: "Same Parquet files, local NVMe", value: nv.text }
+          { label: "NVMe, older run", value: nv.text }
         ]);
       }
       readout();
@@ -259,7 +249,7 @@
         targets.push(g);
       });
       F.forEach(function (f, i) {
-        var g = el("g", { "data-key": "f:" + f.id, "aria-label": f.name + ": " + E.length + " readers without a scan engine, one adapter with; " + stateOf(f) });
+        var g = el("g", { "data-key": "f:" + f.id, "aria-label": f.name + ": " + E.length + " readers without a scan engine, one description with; " + stateOf(f) });
         Fig.el("rect", { x: L.x, y: gy + chh * i, width: labW - 4, height: chh, "class": "is-track", "fill-opacity": 0 }, g);
         Fig.el("text", { x: L.x, y: gy + chh * i + chh / 2 + 4, "class": "ink", text: f.name }, g);
         targets.push(g);
@@ -287,7 +277,7 @@
           var key = (side === "f" ? "f:" : "h:") + it.id;
           var ln = el("line", { x1: side === "f" ? x + colW : x, y1: y + bh / 2, x2: side === "f" ? core.x : core.x + core.w, y2: core.y + core.h / 2,
             "class": "line " + (built(it) ? "is-keep" : "is-muted dashed"), "data-sel": "", "data-key": key });
-          var g = el("g", { "data-key": key, "aria-label": it.name + " adapter: " + stateOf(it) });
+          var g = el("g", { "data-key": key, "aria-label": it.name + (side === "f" ? " description: " : " adapter: ") + stateOf(it) });
           var f = fillFor(el, it);
           Fig.el("rect", { x: x, y: y, width: colW, height: bh, "class": f.cls || "is-track", fill: f.fill }, g);
           var label = it.name.length > 10 && colW < 110 ? it.name.split(" ")[0] : it.name;
@@ -320,14 +310,15 @@
         var n = kind === "f:" ? E.length : F.length;
         Fig.readout(ctx.readout, [
           { label: "Without", value: n + " readers" },
-          { label: "With", value: "1 adapter", claim: true },
+          { label: "With", value: kind === "f:" ? "1 description" : "1 adapter", claim: true },
           { label: it.name, value: stateOf(it) }
         ]);
       };
       function readout() {
         Fig.readout(ctx.readout, [
           { label: "Without", value: F.length * E.length + " readers" },
-          { label: "With", value: "1 core + " + (F.length + E.length) + " adapters", claim: true }
+          { label: "With", value: "1 core", claim: true },
+          { label: "Around it", value: F.length + " formats, " + E.length + " engines" }
         ]);
       }
       readout();

@@ -555,10 +555,10 @@
         // Stage `what` texts are neutral placeholders; chapter writers refine them. Stages follow chapter order.
         stages: [
           { n: 0, title: "Request", chapters: ["why", "interface"],
-            what: "What the host asks the scan for: the columns it needs, the filters it can push down, and what stays with the host.",
+            what: "What the engine asks the scan for: the columns it needs, the filters it can push down, and what stays with the engine.",
             numbers: [{ tag: "D", key: "q6.columns_touched", text: "4 of 15 columns touched" }] },
           { n: 1, title: "File and plan", chapters: ["vortex", "interface"],
-            what: "How the file is opened and described to the engine, and the plan the format describes it with.",
+            what: "How the format describes the file as a plan.",
             numbers: [{ tag: "D", key: "q6.rows", text: "6,000,008 rows" }, { tag: "D", key: "q6.rg.total", text: "Parquet: 7 row groups of up to 1,000,000" }, { tag: "D", key: "q6.zones.total", text: "Vortex: 733 zones of 8,192 rows" }] },
           { n: 2, title: "Pruning", chapters: ["plan"],
             what: "Which parts of the file the filters rule out from statistics before any column data is read.",
@@ -567,7 +567,7 @@
             what: "In what order the surviving columns are decoded and how each filter narrows the rows that reach the next column.",
             numbers: [{ tag: "D", key: "q6.date_pct", text: "15.2% pass the date filter" }, { tag: "D", key: "q6.disc_pct", text: "27.3% pass discount" }, { tag: "D", key: "q6.qty_pct", text: "about 46% pass quantity" }, { tag: "D", key: "q6.rows_out_pct", text: "about 1.9% of rows out" }] },
           { n: 4, title: "I/O schedule", chapters: ["io"],
-            what: "Which byte ranges are announced and demanded, how the scheduler merges them, and how many requests reach storage.",
+            what: "Which byte ranges are announced and fetched, how the scheduler merges them, and how many requests reach storage.",
             numbers: [{ tag: "M", key: "q6.s3.scandal_vx.gets", text: "6 GETs on the Vortex file" }, { tag: "M", key: "q6.s3.scandal_pq.gets", text: "8 GETs on the Parquet file" }, { tag: "M", key: "q6.s3.df_parquet.gets", text: "4 GETs for DataFusion Parquet" }] },
           { n: 5, title: "Result", chapters: ["index", "evidence"],
             what: "What the host receives and how the end-to-end time compares with the baseline and with the other file format.",

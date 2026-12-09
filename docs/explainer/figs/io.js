@@ -108,7 +108,7 @@
     var bridge = Fig.seg(segs[1], function () { draw(); });
     var state = null;
     Fig.legend(ctx.root, [
-      { label: "request (one GET)", cls: "is-claim" },
+      { label: "predicted request", cls: "is-claim" },
       { label: "served from held bytes", cls: "is-pair" },
       { label: "wanted column", cls: "is-keep" },
       { label: "gap read and discarded", pattern: "hatch" }
@@ -175,10 +175,10 @@
       var res = state.res, gap = 0, rounds = {};
       res.reads.forEach(function (r) { gap += r.end - r.start - useful(r.members); rounds[r.round] = 1; });
       Fig.readout(ctx.readout, [
-        { label: "Requests", value: res.reads.length, claim: true },
+        { label: "Predicted GETs", value: res.reads.length, claim: true },
         { label: "Round trips", value: Object.keys(rounds).length },
         { label: "From memory", value: res.hits.length },
-        { label: "Gap bytes", value: Fig.fmt.bytes(gap) }
+        { label: "Gap, total", value: Fig.fmt.bytes(gap) }
       ]);
     }
     return draw;

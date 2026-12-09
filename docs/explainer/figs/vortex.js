@@ -9,6 +9,8 @@
     if (extra) Object.keys(extra).forEach(function (k) { a[k] = extra[k]; });
     return el("text", a);
   }
+  // Thousands with commas, as the prose writes them (Fig.fmt.int uses thin spaces).
+  function commas(n) { return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ","); }
   function activateKey(root, key) {
     if (!key) return;
     root.querySelectorAll('[data-key="' + key + '"]').forEach(function (n) { n.setAttribute("data-active", ""); });
@@ -179,9 +181,9 @@
       function readout() {
         var dict = strat === "dict";
         Fig.readout(ctx.readout, [
-          { label: "Comparisons", value: dict ? VALUES.length : ROWS, claim: dict },
-          { label: "Codes read", value: codesRead ? ROWS : 0, claim: dict && !codesRead },
-          { label: "Doubles built", value: dict ? 0 : ROWS, claim: dict }
+          { label: "Comparisons", value: commas(dict ? VALUES.length : ROWS), claim: dict },
+          { label: "Codes read", value: commas(codesRead ? ROWS : 0), claim: dict && !codesRead },
+          { label: "Doubles built", value: commas(dict ? 0 : ROWS), claim: dict }
         ]);
       }
       readout();
