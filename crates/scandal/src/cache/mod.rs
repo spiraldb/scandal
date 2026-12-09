@@ -33,7 +33,9 @@ pub use policy::{
     AlwaysStorePolicy, CacheLookupCtx, CachePolicy, CacheStoreCandidate, CostBenefitPolicy,
     ReadOnlyPolicy, SecondHitPolicy,
 };
-pub use writer::{CacheWriteDriver, CacheWriteJob, CacheWritePayload, CacheWriteSink};
+pub use writer::{
+    CacheWriteDriver, CacheWriteJob, CacheWritePayload, CacheWriteSink, CacheWriterGuard,
+};
 
 /// Domain-separated namespace prefix for [`CacheKey`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]

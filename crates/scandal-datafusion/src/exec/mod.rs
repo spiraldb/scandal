@@ -162,7 +162,11 @@ impl ScandalExec {
         let metrics = ExecutionPlanMetricsSet::new();
         let global_counters = Arc::new(GlobalScanCounters::new(&metrics));
 
-        let kv_cache = config.kv_cache.as_ref().map(Arc::clone);
+        let kv_cache = config
+            .kv_cache
+            .as_ref()
+            .or_else(|| config.runtime.as_ref().and_then(|rt| rt.kv_cache()))
+            .map(Arc::clone);
 
         Ok(Self {
             format,
@@ -1928,9 +1932,10 @@ impl ScandalExec {
             None
         };
 
-        let scan_options = ScanOptions::new();
-        // TODO(coordinator): wire into ScanOptions::with_kv_cache once Stage 2A merges:
-        // let scan_options = self.kv_cache.as_ref().map_or(scan_options, |kv| scan_options.with_kv_cache(Arc::clone(kv)));
+        let mut scan_options = ScanOptions::new();
+        if let Some(kv) = self.kv_cache.as_ref() {
+            scan_options = scan_options.with_kv_cache(Arc::clone(kv));
+        }
         let mut scan = Scan::open_with_scheduler(
             root_plan,
             blueprint,

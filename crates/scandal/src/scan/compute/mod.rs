@@ -41,7 +41,8 @@ pub(crate) use self::filter::{
 };
 pub(crate) use self::lease_state::{
     CachedDictFilter, CachedDictFilterEntry, DictValuesKey, LeaseState, NestedCacheKey,
-    PendingNestedNode, PlanPath, PlanStep, ResolvedListOffsets, SharedDictFilterCache,
+    PendingNestedNode, PendingResultCacheMeta, PlanPath, PlanStep, ResolvedListOffsets,
+    SharedDictFilterCache,
 };
 pub(crate) use self::lists::{resolve_ready_lists, resolve_ready_lists_at_plan_path};
 pub(crate) use self::project::{
@@ -248,6 +249,7 @@ pub(crate) enum ComputeKind {
         root_validity_plan: Option<Arc<Plan>>,
         filter_fields: Vec<(FieldId, Arc<Plan>, Vec<FieldMask>)>,
         col_needs_full: Vec<bool>,
+        kv_store_meta: Option<PendingResultCacheMeta>,
     },
     DictValues {
         order: Vec<usize>,
@@ -271,6 +273,7 @@ pub(crate) enum ComputeKind {
         codes_plan: Arc<Plan>,
         share_id: ShareId,
         cached: CachedDictFilter,
+        kv_store_meta: Option<PendingResultCacheMeta>,
     },
     ResolveFilterLists {
         order: Vec<usize>,
@@ -323,13 +326,19 @@ pub(crate) enum DecodedOutput {
 }
 
 pub(crate) enum ComputeOutcome {
-    Pruned,
+    Pruned {
+        row_range: Range<u64>,
+        span_guard: Option<SpanGuard<ArrayRef>>,
+        kv_empty_filter: Option<PendingResultCacheMeta>,
+        result_cache: Option<PendingResultCacheMeta>,
+    },
     FilterStep {
         state: LeaseState,
         order: Vec<usize>,
         next_step: usize,
         active_rows: RowSet,
         bufs: ReadBuffers,
+        kv_filter_bitmap: Option<(PendingResultCacheMeta, RowSet)>,
     },
     DictValues {
         state: LeaseState,
@@ -386,5 +395,6 @@ pub(crate) enum ComputeOutcome {
         row_range: Range<u64>,
         span_guard: Option<SpanGuard<ArrayRef>>,
         output: DecodedOutput,
+        result_cache: Option<PendingResultCacheMeta>,
     },
 }

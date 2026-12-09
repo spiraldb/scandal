@@ -194,9 +194,10 @@ impl ScandalGroupByExec {
             )
             .await?;
 
-        let scan_options = ScanOptions::new().with_expected_workers(self.output_partitions);
-        // TODO(coordinator): wire `self.source.kv_cache()` into `ScanOptions::with_kv_cache` once Stage 2A merges:
-        // let scan_options = self.source.kv_cache().map_or(scan_options, |kv| scan_options.with_kv_cache(Arc::clone(kv)));
+        let mut scan_options = ScanOptions::new().with_expected_workers(self.output_partitions);
+        if let Some(kv) = self.source.kv_cache() {
+            scan_options = scan_options.with_kv_cache(Arc::clone(kv));
+        }
         let scan = Arc::new(
             Scan::open_with_scheduler(root_plan, blueprint, scheduler, OrderMode::Unordered)
                 .with_options(scan_options)

@@ -7,7 +7,7 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::future::BoxFuture;
 use vortex_buffer::ByteBuffer;
@@ -16,7 +16,9 @@ use vortex_error::vortex_err;
 use crate::sync::flight::{FlightAcquire, FlightLeader, FlightPoll, FlightTable};
 
 use super::policy::{CacheLookupCtx, CachePolicy, CacheStoreCandidate, CostBenefitPolicy};
-use super::writer::{CacheWriteDriver, CacheWriteJob, CacheWritePayload, CacheWriteSink};
+use super::writer::{
+    CacheWriteDriver, CacheWriteJob, CacheWritePayload, CacheWriteSink, CacheWriterGuard,
+};
 use super::{CacheKey, KvCache, KvCacheStats, KvCacheStatsSnapshot, StoreDecision};
 
 const DEFAULT_WRITE_QUEUE_JOBS: usize = 1_024;
@@ -255,6 +257,35 @@ impl ScanKvCache {
         handle.spawn(async move {
             CacheWriteDriver::run(sink, backend, stats, max_concurrency).await;
         })
+    }
+
+    /// Host runtime helper: spawns a scoped background [`CacheWriteDriver`] returning an RAII
+    /// [`CacheWriterGuard`] that stops this writer task on drop without closing [`CacheWriteSink`]
+    /// (safe when multiple [`crate::runtime::ScanRuntime`] instances share one `Arc<ScanKvCache>`).
+    pub fn spawn_scoped_background_writer(
+        &self,
+        handle: &tokio::runtime::Handle,
+    ) -> CacheWriterGuard {
+        self.spawn_scoped_background_writer_with_concurrency(handle, DEFAULT_WRITER_CONCURRENCY)
+    }
+
+    /// Spawns a scoped background [`CacheWriteDriver`] with an explicit `max_concurrency`.
+    pub fn spawn_scoped_background_writer_with_concurrency(
+        &self,
+        handle: &tokio::runtime::Handle,
+        max_concurrency: usize,
+    ) -> CacheWriterGuard {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
+        let sink = Arc::clone(&self.write_sink);
+        let sink_guard = Arc::clone(&self.write_sink);
+        let backend = Arc::clone(&self.backend);
+        let stats = Arc::clone(&self.stats);
+        let task = handle.spawn(async move {
+            CacheWriteDriver::run_until(sink, backend, stats, max_concurrency, Some(stop_clone))
+                .await;
+        });
+        CacheWriterGuard::new(stop, sink_guard, task)
     }
 
     /// Deterministically drains and flushes all currently queued writes in [`CacheWriteSink`].

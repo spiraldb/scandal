@@ -987,7 +987,7 @@ async fn run_aggregate_scan(
     scheduler: &Arc<IoScheduler>,
     pump: &Arc<SharedIoPump>,
     session: &vortex_session::VortexSession,
-    _kv_cache: Option<&Arc<scandal::ScanKvCache>>,
+    kv_cache: Option<&Arc<scandal::ScanKvCache>>,
 ) -> DFResult<Option<ScanAggState>> {
     let total_rows: u64 = plans.iter().map(|p| p.row_count()).sum();
     if total_rows == 0 || requests.is_empty() {
@@ -1003,9 +1003,10 @@ async fn run_aggregate_scan(
         })
     };
     let bp = Arc::new(Blueprint::compile_aggregates(filter, requests));
-    let scan_options = ScanOptions::new();
-    // TODO(coordinator): wire `_kv_cache` into `ScanOptions::with_kv_cache` once Stage 2A merges:
-    // let scan_options = _kv_cache.map_or(scan_options, |kv| scan_options.with_kv_cache(Arc::clone(kv)));
+    let mut scan_options = ScanOptions::new();
+    if let Some(kv) = kv_cache {
+        scan_options = scan_options.with_kv_cache(Arc::clone(kv));
+    }
     let scan = Arc::new(
         Scan::open_with_scheduler(root, bp, Arc::clone(scheduler), OrderMode::Unordered)
             .with_options(scan_options)

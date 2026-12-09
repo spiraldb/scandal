@@ -11,15 +11,17 @@ use futures::future::BoxFuture;
 use futures::stream::{FuturesUnordered, StreamExt};
 use object_store::ObjectStore;
 use object_store::path::Path as ObjectPath;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
 use tokio::runtime::Handle as TokioHandle;
 use vortex_buffer::ByteBuffer;
 use vortex_error::{SharedVortexResult, vortex_err};
 
 use crate::budget::S3FifoCache;
+use crate::cache::{CacheWriterGuard, ScanKvCache};
 use crate::host::{HostIoDriver, LocalFileDriver, MemoryObjectDriver, ObjectStoreDriver};
 use crate::io::{IoScheduler, MemoryPlacement, ObjectId, PhysicalRead, ReadResult};
+use crate::kernel::ObjectLatencyProfile;
 
 /// Block-aligned [`S3FifoCache`] keyed by `(ObjectId, block_idx)` storing detached [`ByteBuffer`] blocks.
 pub type RuntimeBlockCache = S3FifoCache<(ObjectId, u64), ByteBuffer>;
@@ -28,6 +30,7 @@ type RegisteredRoute = (Arc<dyn HostIoDriver>, bool);
 type RouteTable = FxHashMap<ObjectId, RegisteredRoute>;
 type StoreDriverTable = FxHashMap<usize, Weak<ObjectStoreDriver>>;
 type BlockCacheSlot = (Arc<RuntimeBlockCache>, u64);
+type KvCacheSlot = (Arc<ScanKvCache>, u64);
 
 #[derive(Copy, Clone, Debug)]
 pub(super) struct RegisteredObjectMeta {
@@ -48,6 +51,9 @@ pub struct RuntimeIoRouter {
     routes: RwLock<RouteTable>,
     object_meta: RwLock<FxHashMap<ObjectId, RegisteredObjectMeta>>,
     pub(super) block_cache: Option<BlockCacheSlot>,
+    pub(super) kv_cache: Option<KvCacheSlot>,
+    scheduler: Weak<IoScheduler>,
+    writer_guard: Option<Arc<Mutex<Option<CacheWriterGuard>>>>,
     async_route_count: AtomicUsize,
 }
 
@@ -62,6 +68,7 @@ impl fmt::Debug for RuntimeIoRouter {
         f.debug_struct("RuntimeIoRouter")
             .field("registered_objects", &self.routes.read().len())
             .field("has_block_cache", &self.block_cache.is_some())
+            .field("has_kv_cache", &self.kv_cache.is_some())
             .field("is_synchronous", &self.is_synchronous())
             .finish()
     }
@@ -77,12 +84,28 @@ impl RuntimeIoRouter {
     /// Creates a `RuntimeIoRouter` with an optional `(block_cache, block_size_bytes)`.
     #[must_use]
     pub fn with_block_cache(block_cache: Option<(Arc<RuntimeBlockCache>, usize)>) -> Self {
-        let normalized = block_cache.and_then(|(cache, blk)| {
+        Self::with_caches(block_cache, None, Weak::new(), None)
+    }
+
+    pub(super) fn with_caches(
+        block_cache: Option<(Arc<RuntimeBlockCache>, usize)>,
+        kv_cache: Option<(Arc<ScanKvCache>, usize)>,
+        scheduler: Weak<IoScheduler>,
+        writer_guard: Option<Arc<Mutex<Option<CacheWriterGuard>>>>,
+    ) -> Self {
+        let normalized_bc = block_cache.and_then(|(cache, blk)| {
             if cache.is_disabled() {
                 None
             } else {
                 Some((cache, u64::try_from(blk.max(1)).unwrap_or(256 * 1024)))
             }
+        });
+        let normalized_kv = kv_cache.map(|(kv, blk)| {
+            let eff_blk = normalized_bc.as_ref().map_or_else(
+                || u64::try_from(blk.max(1)).unwrap_or(256 * 1024),
+                |(_, b)| *b,
+            );
+            (kv, eff_blk)
         });
         Self {
             local_driver: Arc::new(LocalFileDriver::new()),
@@ -90,8 +113,48 @@ impl RuntimeIoRouter {
             store_drivers: RwLock::new(FxHashMap::default()),
             routes: RwLock::new(FxHashMap::default()),
             object_meta: RwLock::new(FxHashMap::default()),
-            block_cache: normalized,
+            block_cache: normalized_bc,
+            kv_cache: normalized_kv,
+            scheduler,
+            writer_guard,
             async_route_count: AtomicUsize::new(0),
+        }
+    }
+
+    pub(super) fn ensure_kv_writer_started(&self) {
+        let Some((kv, _)) = &self.kv_cache else {
+            return;
+        };
+        let Some(guard_slot) = &self.writer_guard else {
+            return;
+        };
+        if guard_slot.lock().is_some() {
+            return;
+        }
+        if let Ok(handle) = TokioHandle::try_current() {
+            let mut lock = guard_slot.lock();
+            if lock.is_none() {
+                *lock = Some(kv.spawn_scoped_background_writer(&handle));
+            }
+        }
+    }
+
+    pub(super) fn resolve_object_rtt_ns(&self, pr: &PhysicalRead, drv_is_sync: bool) -> u64 {
+        if let Some(p) = pr.identity.decode_latency_hint()
+            && p.rtt_ns > 0
+        {
+            return p.rtt_ns;
+        }
+        if let Some(sched) = self.scheduler.upgrade()
+            && let Some(p) = sched.latency_profile(pr.object)
+            && p.rtt_ns > 0
+        {
+            return p.rtt_ns;
+        }
+        if drv_is_sync {
+            0
+        } else {
+            ObjectLatencyProfile::DEFAULT_OBJECT_STORE_RTT_NS
         }
     }
 
@@ -311,11 +374,15 @@ impl HostIoDriver for RuntimeIoRouter {
         };
         let drv_is_sync = drv.is_synchronous();
         if pr.placement == MemoryPlacement::Host
-            && let Some((cache, block_size)) = &self.block_cache
             && let Some(meta) = self.lookup_meta(obj)
             && meta.cacheable
         {
-            return self.execute_cached_sync(&drv, drv_is_sync, cache, *block_size, meta, pr);
+            if let Some((cache, block_size)) = &self.block_cache {
+                return self.execute_cached_sync(&drv, drv_is_sync, cache, *block_size, meta, pr);
+            }
+            if self.kv_cache.is_some() && !drv_is_sync {
+                return None;
+            }
         }
         if drv_is_sync {
             drv.execute_read_sync(pr)
@@ -328,6 +395,7 @@ impl HostIoDriver for RuntimeIoRouter {
         &'a self,
         pr: PhysicalRead,
     ) -> BoxFuture<'a, SharedVortexResult<ReadResult>> {
+        self.ensure_kv_writer_started();
         let obj = pr.object;
         let Some(drv) = self.lookup_driver(obj) else {
             return Box::pin(async move {
@@ -338,11 +406,18 @@ impl HostIoDriver for RuntimeIoRouter {
             });
         };
         if pr.placement == MemoryPlacement::Host
-            && let Some((cache, block_size)) = &self.block_cache
+            && (self.block_cache.is_some() || self.kv_cache.is_some())
             && let Some(meta) = self.lookup_meta(obj)
             && meta.cacheable
         {
-            return self.execute_cached_async(drv, Arc::clone(cache), *block_size, meta, pr);
+            let l1_cache = self.block_cache.as_ref().map(|(c, _)| Arc::clone(c));
+            let block_size = self
+                .block_cache
+                .as_ref()
+                .map(|(_, b)| *b)
+                .or_else(|| self.kv_cache.as_ref().map(|(_, b)| *b))
+                .unwrap_or(256 * 1024);
+            return self.execute_cached_async(drv, l1_cache, block_size, meta, pr);
         }
         Box::pin(async move { drv.execute_read(pr).await })
     }

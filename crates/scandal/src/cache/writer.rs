@@ -263,6 +263,60 @@ impl CacheWriteSink {
     pub(crate) fn waiter(&self) -> crate::sync::Waiter {
         self.wake.waiter()
     }
+
+    #[inline]
+    pub(crate) fn notify_waiters(&self) {
+        let _ = self.wake.notify_all();
+    }
+}
+
+/// RAII guard for a scoped background [`CacheWriteDriver`] task (e.g. owned by a [`crate::runtime::ScanRuntime`]).
+///
+/// Dropping this guard signals the spawned driver loop to drain any currently queued writes and
+/// exit cleanly **without** calling [`CacheWriteSink::close`], so other runtimes or future scans
+/// sharing the same [`super::ScanKvCache`] remain able to enqueue writes!
+pub struct CacheWriterGuard {
+    stop: Arc<AtomicBool>,
+    sink: Arc<CacheWriteSink>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl fmt::Debug for CacheWriterGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CacheWriterGuard")
+            .field("stopped", &self.stop.load(Ordering::Acquire))
+            .finish()
+    }
+}
+
+impl CacheWriterGuard {
+    pub(crate) fn new(
+        stop: Arc<AtomicBool>,
+        sink: Arc<CacheWriteSink>,
+        task: tokio::task::JoinHandle<()>,
+    ) -> Self {
+        Self {
+            stop,
+            sink,
+            task: Some(task),
+        }
+    }
+
+    /// Signals the background writer to drain pending writes and exit, awaiting completion.
+    pub async fn shutdown(mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.sink.notify_waiters();
+        if let Some(handle) = self.task.take() {
+            let _ = handle.await;
+        }
+    }
+}
+
+impl Drop for CacheWriterGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.sink.notify_waiters();
+    }
 }
 
 /// Background driver that pops [`CacheWriteJob`]s from a [`CacheWriteSink`], encodes payloads off
@@ -279,8 +333,26 @@ impl CacheWriteDriver {
         stats: Arc<KvCacheStats>,
         max_concurrency: usize,
     ) {
+        Self::run_until(sink, backend, stats, max_concurrency, None).await;
+    }
+
+    /// Continuously drains `sink`, exiting cleanly after draining pending jobs when either
+    /// `sink.is_closed()` or `stop` becomes `true` (leaving `sink` open for shared handles).
+    pub async fn run_until(
+        sink: Arc<CacheWriteSink>,
+        backend: Arc<dyn KvCache>,
+        stats: Arc<KvCacheStats>,
+        max_concurrency: usize,
+        stop: Option<Arc<AtomicBool>>,
+    ) {
         let limit = max_concurrency.max(1);
         let mut inflight = FuturesUnordered::new();
+        let is_stopping = || {
+            sink.is_closed()
+                || stop
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::Acquire))
+        };
 
         loop {
             while inflight.len() < limit {
@@ -301,15 +373,15 @@ impl CacheWriteDriver {
                     inflight.push(Self::execute_owned(job, b, st));
                     continue;
                 }
-                if sink.is_closed() {
+                if is_stopping() {
                     break;
                 }
                 waiter.wait().await;
-            } else if inflight.len() >= limit || sink.is_closed() {
+            } else if inflight.len() >= limit || is_stopping() {
                 let _ = inflight.next().await;
             } else {
                 let waiter = sink.waiter();
-                if sink.pending_jobs() > 0 {
+                if sink.pending_jobs() > 0 || is_stopping() {
                     continue;
                 }
                 tokio::select! {

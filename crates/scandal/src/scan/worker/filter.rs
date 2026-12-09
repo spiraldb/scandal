@@ -459,6 +459,19 @@ impl Worker {
 
                 let is_partial = eval_rows.len() < active_rows.len();
 
+                // 1b. Tier-1 (`PredicateBitmap`) KV cache probe before submitting filter I/O.
+                if self.try_start_filter_bitmap_kv_lookup(
+                    &mut state,
+                    &order,
+                    step,
+                    c_idx,
+                    &active_rows,
+                    bufs,
+                    is_lookahead,
+                )? {
+                    return Ok(());
+                }
+
                 // 2. `Plan::Dict` value pushdown with cross-morsel cache (supports arbitrary `FieldPath`).
                 if !is_partial
                     && filter_fields.len() == 1
@@ -644,6 +657,10 @@ impl Worker {
                     )?;
                 }
 
+                let filter_req_bytes: u64 = reqs
+                    .iter()
+                    .map(|r| u64::try_from(r.target.read.len()).unwrap_or(u64::MAX))
+                    .fold(0_u64, u64::saturating_add);
                 let mut missing: Vec<_> = reqs
                     .into_iter()
                     .filter(|r| bufs.get_request(r).is_none())
@@ -734,6 +751,13 @@ impl Worker {
                 }
 
                 // Hand pure-CPU filter decode + evaluation back to the host as `ComputeWork`!
+                let kv_store_meta = self.build_filter_bitmap_store_meta(
+                    &state,
+                    c_idx,
+                    &eval_rows,
+                    is_partial,
+                    filter_req_bytes,
+                );
                 let est_bytes = bufs.total_bytes();
                 let work = ComputeWork::new(
                     true,
@@ -751,6 +775,7 @@ impl Worker {
                         root_validity_plan,
                         filter_fields,
                         col_needs_full,
+                        kv_store_meta,
                     },
                 );
                 self.push_ready_compute(work, est_bytes);
@@ -890,6 +915,17 @@ impl Worker {
         for val_plan in &ancestor_validities {
             state.collect_reads(&self.blueprint, val_plan, &active_rows, &mut codes_reqs)?;
         }
+        let codes_req_bytes: u64 = codes_reqs
+            .iter()
+            .map(|r| u64::try_from(r.target.read.len()).unwrap_or(u64::MAX))
+            .fold(0_u64, u64::saturating_add);
+        let kv_store_meta = self.build_filter_bitmap_store_meta(
+            &state,
+            c_idx,
+            &active_rows,
+            false,
+            codes_req_bytes,
+        );
         let mut missing_codes: Vec<_> = codes_reqs
             .into_iter()
             .filter(|r| bufs.get_request(r).is_none())
@@ -919,6 +955,7 @@ impl Worker {
                     codes_plan,
                     share_id,
                     cached,
+                    kv_store_meta,
                 },
                 missing_codes,
                 bufs.clone(),
@@ -941,6 +978,7 @@ impl Worker {
                 codes_plan,
                 share_id,
                 cached,
+                kv_store_meta,
             },
         );
         self.push_ready_compute(work, est_bytes);
