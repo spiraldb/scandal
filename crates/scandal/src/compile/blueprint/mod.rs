@@ -458,6 +458,59 @@ impl Blueprint {
         mask.true_count() > 0
     }
 
+    /// Returns the root [`DType`] discovered across filter conjuncts or `emit`, if determinable.
+    #[must_use]
+    pub fn root_dtype(&self) -> Option<&DType> {
+        for c in &self.conjuncts {
+            if let Some(dt) = Self::find_expr_root_dtype(&c.eval) {
+                return Some(dt);
+            }
+        }
+        match &self.emit {
+            Emit::Project(proj) => Self::find_expr_root_dtype(proj),
+            Emit::Aggregate(reqs) => reqs
+                .iter()
+                .find_map(|r| r.input.as_ref().and_then(Self::find_expr_root_dtype)),
+            Emit::GroupBy { keys, aggs } => keys
+                .iter()
+                .find_map(Self::find_expr_root_dtype)
+                .or_else(|| {
+                    aggs.iter()
+                        .find_map(|r| r.input.as_ref().and_then(Self::find_expr_root_dtype))
+                }),
+            Emit::Unnest(spec) => None.or_else(|| {
+                spec.post_filter
+                    .as_ref()
+                    .and_then(Self::find_expr_root_dtype)
+            }),
+        }
+    }
+
+    /// Computes the output [`DType`] emitted by batches of this `Blueprint` for non-aggregate
+    /// modes (`Project`, `GroupBy`, `Unnest`), or `None` for [`Emit::Aggregate`].
+    #[must_use]
+    pub fn expected_output_dtype(&self) -> Option<DType> {
+        match &self.emit {
+            Emit::Project(proj) => Some(proj.dtype().clone()),
+            Emit::Unnest(spec) => Some(spec.projection.dtype().clone()),
+            Emit::GroupBy { keys, aggs } => {
+                let names = crate::scan::group_by::group_by_field_names(keys.len(), aggs.len());
+                let mut fields = Vec::with_capacity(keys.len() + aggs.len());
+                for k in keys {
+                    fields.push(k.dtype().clone());
+                }
+                for req in aggs {
+                    fields.push(req.return_dtype()?);
+                }
+                Some(DType::Struct(
+                    vortex_array::dtype::StructFields::new(names, fields),
+                    vortex_array::dtype::Nullability::NonNullable,
+                ))
+            }
+            Emit::Aggregate(_) => None,
+        }
+    }
+
     pub(super) fn find_expr_root_dtype(expr: &BoundExpression) -> Option<&DType> {
         if expr.is_root() {
             return Some(expr.dtype());

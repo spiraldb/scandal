@@ -26,10 +26,11 @@ use vortex_arrow::ArrowSessionExt;
 use vortex_error::{VortexError, VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
 
+use scandal::cache::PlanCacheIdentity;
 use scandal::compile::CompiledConjunct;
 use scandal::io::{
-    ByteRead, IoScheduler, IoScope, IoSession, ObjectId, Priority, ReadBatchBuilder, ReadBatchStep,
-    ReadTarget,
+    ByteRead, IoScheduler, IoScope, IoSession, ObjectId, ObjectIdentity, Priority,
+    ReadBatchBuilder, ReadBatchStep, ReadTarget,
 };
 use scandal::plan::{ColMask, FieldId, IoCx, LazyNode, Plan};
 
@@ -1034,6 +1035,7 @@ pub struct ParquetLazyFileNode {
     object_id: ObjectId,
     /// `None` until the object's length is known; resolved on expansion.
     loader: Option<ParquetMetadataLoader>,
+    object_identity: Option<ObjectIdentity>,
     row_count: u64,
     dtype: DType,
     conjuncts: Arc<[CompiledConjunct]>,
@@ -1053,6 +1055,7 @@ impl ParquetLazyFileNode {
         Self {
             object_id: loader.object_id,
             loader: Some(loader),
+            object_identity: None,
             row_count,
             dtype,
             conjuncts,
@@ -1073,11 +1076,26 @@ impl ParquetLazyFileNode {
         Self {
             object_id,
             loader: None,
+            object_identity: None,
             row_count: 0,
             dtype,
             conjuncts,
             session,
         }
+    }
+
+    /// Attaches a physical storage [`ObjectIdentity`] for KV caching across lazy file opens.
+    #[must_use]
+    pub fn with_object_identity(mut self, identity: ObjectIdentity) -> Self {
+        self.object_identity = Some(identity);
+        self
+    }
+
+    /// Attaches an optional physical storage [`ObjectIdentity`] for KV caching.
+    #[must_use]
+    pub fn with_object_identity_opt(mut self, identity: Option<ObjectIdentity>) -> Self {
+        self.object_identity = identity;
+        self
     }
 }
 
@@ -1088,6 +1106,17 @@ impl LazyNode for ParquetLazyFileNode {
 
     fn dtype(&self) -> &DType {
         &self.dtype
+    }
+
+    fn cache_identity(&self) -> Option<PlanCacheIdentity> {
+        let object = self.object_identity.clone()?;
+        // `ParquetLazyFileNode` may be constructed before footer open with a placeholder
+        // `row_count` (e.g. `1`), so tag the whole-file lazy boundary explicitly (`0..0` +
+        // `"lazy_whole_file"`) so it never collides with row-group window `0..1` and remains
+        // stable across lazy opens.
+        Some(
+            PlanCacheIdentity::new("parquet", object, 0..0).with_extra(b"lazy_whole_file".to_vec()),
+        )
     }
 
     fn expand(
@@ -1136,7 +1165,13 @@ impl LazyNode for ParquetLazyFileNode {
                     self.dtype
                 );
             }
+            let resolved_identity = self.object_identity.clone().or_else(|| {
+                scheduler
+                    .registration(loader.object_id)
+                    .map(|spec| spec.identity)
+            });
             ParquetPlanBuilder::new(self.session.clone(), loader.object_id)
+                .with_object_identity_opt(resolved_identity)
                 .with_file_len(loader.file_len)
                 .with_surviving_row_groups(surviving_rgs)
                 .with_conjuncts(self.conjuncts.to_vec())

@@ -22,6 +22,7 @@ use rustc_hash::FxHashMap;
 use vortex_array::buffer::BufferHandle;
 
 use crate::budget::{S3FifoCache, S3FifoStats, SegmentBudget};
+use crate::cache::{CacheWriterGuard, ScanKvCache};
 use crate::compile::Blueprint;
 use crate::host::shared_pump::PartitionLease;
 use crate::host::{HostIoDriver, SharedIoPump};
@@ -180,6 +181,8 @@ pub struct ScanRuntime {
     page_cache: Option<Arc<S3FifoCache<ReadTarget, BufferHandle>>>,
     block_cache: Option<Arc<RuntimeBlockCache>>,
     block_size_bytes: Option<usize>,
+    kv_cache: Option<Arc<ScanKvCache>>,
+    kv_writer_guard: Arc<Mutex<Option<CacheWriterGuard>>>,
     io_router: Arc<RuntimeIoRouter>,
     pump: Arc<SharedIoPump>,
     sentinel_scan: Arc<Scan>,
@@ -189,6 +192,7 @@ pub struct ScanRuntime {
 
 impl Drop for ScanRuntime {
     fn drop(&mut self) {
+        let _ = self.kv_writer_guard.lock().take();
         let _ = self.clear_caches();
     }
 }
@@ -201,6 +205,7 @@ impl fmt::Debug for ScanRuntime {
             .field("has_page_cache", &self.page_cache.is_some())
             .field("has_block_cache", &self.block_cache.is_some())
             .field("block_size_bytes", &self.block_size_bytes)
+            .field("has_kv_cache", &self.kv_cache.is_some())
             .field("io_limits", &self.io_limits)
             .finish()
     }
@@ -279,6 +284,13 @@ impl ScanRuntime {
         self.block_cache.as_ref().map(|bc| bc.stats())
     }
 
+    /// Optional shared [`ScanKvCache`] serving Tier-0 (`Block` in [`RuntimeIoRouter`]), Tier-1
+    /// (`PredicateBitmap`), and Tier-2 (`ScanResult` / `AggregatePartial`) lookups.
+    #[must_use]
+    pub const fn kv_cache(&self) -> Option<&Arc<ScanKvCache>> {
+        self.kv_cache.as_ref()
+    }
+
     /// Multi-object [`RuntimeIoRouter`] dispatching physical reads across registered storage backends.
     #[must_use]
     pub const fn io_router(&self) -> &Arc<RuntimeIoRouter> {
@@ -301,12 +313,14 @@ impl ScanRuntime {
     /// metadata/footer discovery even when sibling scan streams finish concurrently.
     #[must_use]
     pub fn acquire_io_guard(&self) -> RuntimeIoGuard {
+        self.io_router.ensure_kv_writer_started();
         let mut lease = self.pump.acquire_lease(Arc::clone(&self.sentinel_scan));
         lease.mark_completed_cleanly();
         RuntimeIoGuard { _lease: lease }
     }
 
-    /// Opens a [`Scan`] wired directly onto this runtime's shared [`IoScheduler`] and [`SegmentBudget`].
+    /// Opens a [`Scan`] wired directly onto this runtime's shared [`IoScheduler`], [`SegmentBudget`],
+    /// and optional [`ScanKvCache`].
     #[must_use]
     pub fn open_scan(
         &self,
@@ -314,10 +328,17 @@ impl ScanRuntime {
         blueprint: Arc<Blueprint>,
         order_mode: OrderMode,
     ) -> Scan {
-        Scan::open_with_scheduler(plan, blueprint, Arc::clone(&self.scheduler), order_mode)
+        self.io_router.ensure_kv_writer_started();
+        let mut scan =
+            Scan::open_with_scheduler(plan, blueprint, Arc::clone(&self.scheduler), order_mode);
+        if let Some(kv) = &self.kv_cache {
+            scan = scan.with_kv_cache(Arc::clone(kv));
+        }
+        scan
     }
 
-    /// Registers a local file onto the shared [`IoScheduler`] and `pread` [`RuntimeIoRouter`].
+    /// Registers a local file onto the shared [`IoScheduler`] and `pread` [`RuntimeIoRouter`],
+    /// pinning `mtime + len` into [`ObjectIdentity::version`] when reported by the OS.
     pub fn register_local_file(
         &self,
         path: impl AsRef<Path>,
@@ -328,12 +349,22 @@ impl ScanRuntime {
         let meta = fs::metadata(path_ref)?;
         let len = meta.len();
         let loc = format!("file://{}", path_ref.to_string_lossy());
-        let obj_id = self.scheduler.register(ObjectSpec::new(
-            ObjectIdentity::named(loc),
-            concurrency,
-            coalesce,
-            Some(len),
-        ));
+        let identity = match meta.modified() {
+            Ok(mtime) => {
+                let token = match mtime.duration_since(std::time::UNIX_EPOCH) {
+                    Ok(d) => format!("mtime:{}:{}:len:{len}", d.as_secs(), d.subsec_nanos()),
+                    Err(pre) => {
+                        let d = pre.duration();
+                        format!("mtime:-{}:{}:len:{len}", d.as_secs(), d.subsec_nanos())
+                    }
+                };
+                ObjectIdentity::versioned(loc, token)
+            }
+            Err(_) => ObjectIdentity::named(loc),
+        };
+        let obj_id =
+            self.scheduler
+                .register(ObjectSpec::new(identity, concurrency, coalesce, Some(len)));
         let _ = self.io_router.register_local_file(obj_id, path_ref)?;
         Ok((obj_id, len))
     }
@@ -360,6 +391,22 @@ impl ScanRuntime {
             coalesce,
             size,
         ));
+        self.io_router
+            .register_object_store_path_with_size(obj_id, store, path, size);
+        obj_id
+    }
+
+    /// Registers an `ObjectStore` path with an explicit caller-supplied [`ObjectSpec`] (e.g.
+    /// carrying a versioned `ObjectIdentity` ETag / generation token for cross-runtime Tier-0
+    /// [`ScanKvCache`] block reuse!).
+    pub fn register_object_store_with_spec(
+        &self,
+        spec: ObjectSpec,
+        store: Arc<dyn ObjectStore>,
+        path: ObjectPath,
+    ) -> ObjectId {
+        let size = spec.len;
+        let obj_id = self.scheduler.register(spec);
         self.io_router
             .register_object_store_path_with_size(obj_id, store, path, size);
         obj_id
@@ -431,6 +478,18 @@ impl ScanRuntime {
         coalesce: Option<CoalesceConfig>,
     ) -> ObjectLease {
         let id = self.register_object_store_path(store, path, size, concurrency, coalesce);
+        self.lease_object(id, size)
+    }
+
+    /// Registers an `ObjectStore` path with an explicit [`ObjectSpec`] and returns an RAII [`ObjectLease`].
+    pub fn register_object_store_with_spec_leased(
+        &self,
+        spec: ObjectSpec,
+        store: Arc<dyn ObjectStore>,
+        path: ObjectPath,
+    ) -> ObjectLease {
+        let size = spec.len;
+        let id = self.register_object_store_with_spec(spec, store, path);
         self.lease_object(id, size)
     }
 

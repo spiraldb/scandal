@@ -28,12 +28,12 @@ use futures::{StreamExt, TryStreamExt};
 use object_store::ObjectStoreExt;
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
-use scandal::ScanRuntime;
 use scandal::compile::Blueprint;
 use scandal::host::{PartitionStream, SharedIoPump};
-use scandal::io::{IoIntent, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
+use scandal::io::{IoIntent, IoLimits, IoScheduler, ObjectSpec};
 use scandal::plan::{ColMask, FieldId, FieldMask, FieldPath, IoCx, Plan, ScanQuery};
 use scandal::scan::{OrderMode, Scan};
+use scandal::{ScanKvCache, ScanOptions, ScanRuntime};
 use scandal_parquet::ParquetPlanBuilder;
 use scandal_vortex::{DEFAULT_VORTEX_MORSEL_ROWS, VortexPlanBuilder};
 use tokio::sync::OnceCell;
@@ -48,8 +48,9 @@ use crate::expr::{
 };
 use crate::provider::{
     CachedFileMetadata, RegisteredMixedPartition, ScandalFormat, ScandalStorage,
-    ScandalTableConfig, build_schema_statistics, drive_with_pump, predicate_touches_struct_col,
-    register_mixed_partitions, register_mixed_partitions_with_runtime, register_storage_objects,
+    ScandalTableConfig, build_schema_statistics, drive_with_pump, object_identity_from_meta,
+    predicate_touches_struct_col, register_mixed_partitions,
+    register_mixed_partitions_with_runtime, register_storage_objects,
     register_storage_objects_with_runtime, vortex_to_df_err,
 };
 
@@ -103,6 +104,7 @@ pub struct ScandalExec {
     nested_field_masks: Option<Arc<[FieldMask]>>,
     file_int_bounds: Arc<FxHashMap<FieldId, (i64, i64)>>,
     cached_files: Option<Arc<[CachedFileMetadata]>>,
+    kv_cache: Option<Arc<ScanKvCache>>,
     config: ScandalTableConfig,
     vortex_session: VortexSession,
     cache: Arc<PlanProperties>,
@@ -174,6 +176,12 @@ impl ScandalExec {
         let metrics = ExecutionPlanMetricsSet::new();
         let global_counters = Arc::new(GlobalScanCounters::new(&metrics));
 
+        let kv_cache = config
+            .kv_cache
+            .as_ref()
+            .or_else(|| config.runtime.as_ref().and_then(|rt| rt.kv_cache()))
+            .map(Arc::clone);
+
         Ok(Self {
             format,
             storage,
@@ -199,6 +207,7 @@ impl ScandalExec {
             nested_field_masks: None,
             file_int_bounds: Arc::new(FxHashMap::default()),
             cached_files: None,
+            kv_cache,
             config,
             vortex_session,
             cache,
@@ -250,6 +259,20 @@ impl ScandalExec {
     #[must_use]
     pub const fn runtime(&self) -> Option<&Arc<ScanRuntime>> {
         self.config.runtime()
+    }
+
+    /// Attaches a pluggable [`ScanKvCache`] forwarded directly to core `scandal`.
+    #[must_use]
+    pub fn with_kv_cache(mut self, kv_cache: Arc<ScanKvCache>) -> Self {
+        self.kv_cache = Some(Arc::clone(&kv_cache));
+        self.config = self.config.with_kv_cache(kv_cache);
+        self
+    }
+
+    /// Returns the attached [`ScanKvCache`], if configured.
+    #[must_use]
+    pub const fn kv_cache(&self) -> Option<&Arc<ScanKvCache>> {
+        self.kv_cache.as_ref()
     }
 
     /// Configures best-first TopK zone ordering `(sort_col, sort_options)` (`TopKZoneOrderRule`).
@@ -640,6 +663,7 @@ impl ScandalExec {
             nested_field_masks: self.nested_field_masks.as_ref().map(Arc::clone),
             file_int_bounds: Arc::clone(&self.file_int_bounds),
             cached_files: self.cached_files.as_ref().map(Arc::clone),
+            kv_cache: self.kv_cache.as_ref().map(Arc::clone),
             config: self.config.clone(),
             vortex_session: self.vortex_session.clone(),
             cache: Arc::clone(&self.cache),
@@ -1008,8 +1032,13 @@ impl ScandalExec {
                                 Some(cfg_morsel.unwrap_or(DEFAULT_VORTEX_MORSEL_ROWS))
                             };
                             match reg {
-                                RegisteredMixedPartition::Parquet { object_id, size } => {
+                                RegisteredMixedPartition::Parquet {
+                                    object_id,
+                                    size,
+                                    object_identity,
+                                } => {
                                     let builder = ParquetPlanBuilder::new(sess, object_id)
+                                        .with_object_identity(object_identity)
                                         .with_dict_pushdown_cols(f_mask)
                                         .with_target_morsel_rows(if one_zone {
                                             Some(1)
@@ -1028,8 +1057,13 @@ impl ScandalExec {
                                     .await
                                     .map_err(vortex_to_df_err)
                                 }
-                                RegisteredMixedPartition::Vortex { object_id, size } => {
+                                RegisteredMixedPartition::Vortex {
+                                    object_id,
+                                    size,
+                                    object_identity,
+                                } => {
                                     let builder = VortexPlanBuilder::new(sess, object_id)
+                                        .with_object_identity(object_identity)
                                         .with_target_morsel_rows(target_rows)
                                         .with_scan_query(sq);
                                     let (_, plan) = drive_with_pump(
@@ -1049,12 +1083,14 @@ impl ScandalExec {
                                     entry,
                                     data_object_id,
                                     data_size,
+                                    data_identity,
                                     dv_object_id,
                                 } => drive_with_pump(
                                     crate::iceberg::open_iceberg_partition(
                                         &entry,
                                         data_object_id,
                                         data_size,
+                                        data_identity,
                                         dv_object_id,
                                         &cols_for_open,
                                         f_mask,
@@ -1142,10 +1178,11 @@ impl ScandalExec {
                         obj_specs
                             .iter()
                             .enumerate()
-                            .map(|(file_idx, &(obj_id, file_len))| {
+                            .map(|(file_idx, &(obj_id, file_len, ref obj_ident))| {
                                 let sched = Arc::clone(&scheduler);
                                 let pmp = Arc::clone(&pump);
                                 let sess = self.vortex_session.clone();
+                                let obj_ident = obj_ident.clone();
                                 let bp = Arc::clone(&blueprint);
                                 let st_bp = Arc::clone(&static_bp);
                                 let open_bp = Arc::clone(&open_pruning_bp);
@@ -1180,6 +1217,7 @@ impl ScandalExec {
                                                 && !bp.is_aggregate();
                                             let mut builder =
                                                 ParquetPlanBuilder::new(sess.clone(), obj_id)
+                                                    .with_object_identity(obj_ident)
                                                     .with_dict_pushdown_cols(
                                                         eligible_dict_pushdown_cols_with_extra(
                                                             &bp.conjuncts,
@@ -1364,6 +1402,7 @@ impl ScandalExec {
                                                         Some(&decoded_zone_bounds),
                                                         Some(&decoded_zone_stats),
                                                         obj_id,
+                                                        obj_ident,
                                                         &sess,
                                                         st_conj,
                                                         op_conj,
@@ -1387,6 +1426,7 @@ impl ScandalExec {
                                             } else {
                                                 let builder =
                                                     VortexPlanBuilder::new(sess.clone(), obj_id)
+                                                        .with_object_identity(obj_ident.clone())
                                                         .with_target_morsel_rows(target_rows)
                                                         .with_scan_query(sq.clone());
                                                 let init_conj: &[scandal::compile::CompiledConjunct] =
@@ -1441,6 +1481,7 @@ impl ScandalExec {
                                                             None,
                                                             None,
                                                             obj_id,
+                                                            obj_ident,
                                                             &sess,
                                                             wrap_conj,
                                                             wrap_conj,
@@ -1703,28 +1744,47 @@ impl ScandalExec {
                         let fb_dt = schema_fallback_dtype.clone();
                         let cfg_morsel = self.config.target_morsel_rows;
                         futs.push(async move {
-                            let resolved_len = match entry.size {
-                                Some(sz) => Some(sz),
-                                None if fmt == ScandalFormat::Parquet => {
+                            let (resolved_len, obj_ident) = match (entry.size, &entry.version) {
+                                (Some(sz), Some(_)) => (Some(sz), entry.object_identity()),
+                                (Some(sz), None) => (Some(sz), entry.object_identity()),
+                                (None, _) if fmt == ScandalFormat::Parquet => {
                                     let meta = st
                                         .head(&entry.path)
                                         .await
                                         .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                                    Some(meta.size)
+                                    let id = if entry.version.is_some() {
+                                        entry.object_identity()
+                                    } else {
+                                        object_identity_from_meta(&meta)
+                                    };
+                                    (Some(meta.size), id)
                                 }
-                                None => None,
+                                (None, _) => (None, entry.object_identity()),
                             };
                             let obj_id = if let Some(rt) = rt_inner {
-                                rt.register_object_store_path(
-                                    st,
-                                    entry.path,
-                                    resolved_len,
-                                    128,
-                                    coalesce,
-                                )
+                                if obj_ident.version.is_some() {
+                                    rt.register_object_store_with_spec(
+                                        ObjectSpec::new(
+                                            obj_ident.clone(),
+                                            128,
+                                            coalesce,
+                                            resolved_len,
+                                        ),
+                                        st,
+                                        entry.path,
+                                    )
+                                } else {
+                                    rt.register_object_store_path(
+                                        st,
+                                        entry.path,
+                                        resolved_len,
+                                        128,
+                                        coalesce,
+                                    )
+                                }
                             } else {
                                 let id = sched.register(ObjectSpec::new(
-                                    ObjectIdentity::named(entry.path.as_ref()),
+                                    obj_ident.clone(),
                                     128,
                                     coalesce,
                                     resolved_len,
@@ -1737,6 +1797,7 @@ impl ScandalExec {
                             let plan = expand_single_lazy_file(
                                 fmt,
                                 obj_id,
+                                obj_ident,
                                 resolved_len,
                                 &sched,
                                 &pmp,
@@ -1784,7 +1845,7 @@ impl ScandalExec {
                     while next_idx < total && futs.len() < max_conc {
                         let idx = next_idx;
                         next_idx += 1;
-                        let (obj_id, file_len) = obj_specs[idx];
+                        let (obj_id, file_len, obj_ident) = obj_specs[idx].clone();
                         let sched = Arc::clone(scheduler);
                         let pmp = Arc::clone(&pump);
                         let sess = self.vortex_session.clone();
@@ -1800,6 +1861,7 @@ impl ScandalExec {
                             let plan = expand_single_lazy_file(
                                 fmt,
                                 obj_id,
+                                obj_ident,
                                 file_len,
                                 &sched,
                                 &pmp,
@@ -1937,12 +1999,17 @@ impl ScandalExec {
         } else {
             self.output_partitions.max(1)
         };
+        let mut scan_options = ScanOptions::new();
+        if let Some(kv) = self.kv_cache.as_ref() {
+            scan_options = scan_options.with_kv_cache(Arc::clone(kv));
+        }
         let mut scan = Scan::open_with_scheduler(
             root_plan,
             blueprint,
             Arc::clone(&scheduler),
             self.order_mode,
         )
+        .with_options(scan_options)
         .with_session(self.vortex_session.clone())
         .with_expected_workers(expected_workers);
         if self
@@ -2317,6 +2384,7 @@ impl ExecutionPlan for ScandalExec {
             nested_field_masks: self.nested_field_masks.as_ref().map(Arc::clone),
             file_int_bounds: Arc::clone(&self.file_int_bounds),
             cached_files: self.cached_files.as_ref().map(Arc::clone),
+            kv_cache: self.kv_cache.as_ref().map(Arc::clone),
             config: self.config.clone(),
             vortex_session: self.vortex_session.clone(),
             cache: Arc::clone(&self.cache),

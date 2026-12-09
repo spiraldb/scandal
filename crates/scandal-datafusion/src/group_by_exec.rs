@@ -25,7 +25,7 @@ use parking_lot::Mutex;
 use scandal::compile::Blueprint;
 use scandal::host::PartitionStream;
 use scandal::plan::{Emit, FieldId};
-use scandal::scan::{OrderMode, Scan};
+use scandal::scan::{OrderMode, Scan, ScanOptions};
 use tokio::sync::OnceCell;
 use vortex_array::dtype::DType;
 use vortex_expr::Expression;
@@ -194,10 +194,14 @@ impl ScandalGroupByExec {
             )
             .await?;
 
+        let mut scan_options = ScanOptions::new().with_expected_workers(self.output_partitions);
+        if let Some(kv) = self.source.kv_cache() {
+            scan_options = scan_options.with_kv_cache(Arc::clone(kv));
+        }
         let scan = Arc::new(
             Scan::open_with_scheduler(root_plan, blueprint, scheduler, OrderMode::Unordered)
-                .with_session(self.source.vortex_session().clone())
-                .with_expected_workers(self.output_partitions),
+                .with_options(scan_options)
+                .with_session(self.source.vortex_session().clone()),
         );
 
         Ok(SharedScanState {

@@ -11,8 +11,9 @@ use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
 
+use scandal::cache::PlanCacheIdentity;
 use scandal::compile::{EvidenceEvaluator, ZoneStats};
-use scandal::io::{IoLimits, IoScheduler};
+use scandal::io::{IoLimits, IoScheduler, ObjectIdentity};
 use scandal::plan::{
     DeleteSource, EvidenceSource, FieldMask, FieldMaskOps, IoCx, LazyNode, Plan, RowSet, ScanQuery,
     ZoneBounds,
@@ -94,6 +95,93 @@ impl DeleteSource for ValidatedDeleteSource {
             Self::validate_row_set(&deleted, data_row_count, "fetch_deleted")?;
             Ok(deleted)
         })
+    }
+
+    fn cache_digest(&self) -> Option<[u8; 32]> {
+        self.inner.cache_digest()
+    }
+}
+
+/// Composite [`DeleteSource`] combining multiple Iceberg positional delete / Puffin DV sources
+/// attached to the same data file (`cache_digest()` folds all inner digests deterministically and
+/// fails closed with `None` if `sources` is empty or any inner source returns `None`).
+#[derive(Debug)]
+pub struct ChainedDeleteSource {
+    sources: Vec<Arc<dyn DeleteSource>>,
+    preloaded_union: Option<RowSet>,
+}
+
+impl ChainedDeleteSource {
+    /// Combines `sources` into a single [`ChainedDeleteSource`].
+    #[must_use]
+    pub fn new(sources: Vec<Arc<dyn DeleteSource>>) -> Self {
+        let preloaded_union = if !sources.is_empty()
+            && sources
+                .iter()
+                .all(|s| s.initial_mask().is_some() && s.initial_keep().is_none())
+        {
+            let mut acc = RowSet::empty();
+            for s in &sources {
+                if let Some(m) = s.initial_mask() {
+                    acc = acc.union(m);
+                }
+            }
+            Some(acc)
+        } else {
+            None
+        };
+        Self {
+            sources,
+            preloaded_union,
+        }
+    }
+}
+
+impl DeleteSource for ChainedDeleteSource {
+    fn initial_mask(&self) -> Option<&RowSet> {
+        self.preloaded_union.as_ref()
+    }
+
+    fn fetch_deleted(
+        &self,
+        surviving: &RowSet,
+        io: &mut IoCx<'_>,
+    ) -> BoxFuture<'_, VortexResult<RowSet>> {
+        if let Some(pre) = &self.preloaded_union {
+            let out = surviving.intersect(pre);
+            return Box::pin(async move { Ok(out) });
+        }
+        let surv = surviving.clone();
+        let scheduler = Arc::clone(io.scheduler());
+        Box::pin(async move {
+            let mut combined = RowSet::empty();
+            for src in &self.sources {
+                let scope = scheduler.scope();
+                let mut sess = scheduler.session(&scope);
+                let mut sub_io = IoCx::new(&scheduler, &mut sess, Some(&scope));
+                let del = src.fetch_deleted(&surv, &mut sub_io).await?;
+                combined = combined.union(&del);
+            }
+            Ok(combined)
+        })
+    }
+
+    fn cache_digest(&self) -> Option<[u8; 32]> {
+        let mut iter = self.sources.iter();
+        let first = iter.next()?.cache_digest()?;
+        if self.sources.len() == 1 {
+            return Some(first);
+        }
+        let mut acc = PlanCacheIdentity::new(
+            "iceberg.chained_deletes",
+            ObjectIdentity::versioned("iceberg://chained_deletes", "v1"),
+            0..u64::try_from(self.sources.len()).unwrap_or(u64::MAX),
+        )
+        .with_delete_digest(first);
+        for src in iter {
+            acc = acc.with_delete_digest(src.cache_digest()?);
+        }
+        Some(acc.fingerprint_bytes())
     }
 }
 

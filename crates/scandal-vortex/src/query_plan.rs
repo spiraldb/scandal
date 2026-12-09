@@ -22,9 +22,11 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use parking_lot::RwLock;
 use rustc_hash::{FxHashMap, FxHashSet};
+use scandal::cache::{CanonicalFingerprint, PlanCacheIdentity};
 use scandal::compile::{Blueprint, EvidenceEvaluator};
 use scandal::io::{
-    ByteRead, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler, ObjectId, ReadTarget,
+    ByteRead, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler, ObjectId, ObjectIdentity,
+    ReadTarget,
 };
 use scandal::kernel::RowSet;
 use scandal::plan::{
@@ -108,6 +110,13 @@ impl DeleteSource for SelectionDeleteSource {
             Self::Keep(keep) => surviving.difference(keep),
         };
         Box::pin(async move { Ok(deleted) })
+    }
+
+    fn cache_digest(&self) -> Option<[u8; 32]> {
+        Some(match self {
+            Self::Deleted(deleted) => CanonicalFingerprint::delete_rowset_digest(deleted, false),
+            Self::Keep(keep) => CanonicalFingerprint::delete_rowset_digest(keep, true),
+        })
     }
 }
 
@@ -345,6 +354,38 @@ impl VortexQueryPlan {
         shared_state: Arc<VortexSharedState>,
         runtime_query: Option<Arc<ScanQuery>>,
     ) -> VortexResult<Arc<Plan>> {
+        self.lower_layout_with_registry_query_and_identity(
+            layout,
+            segment_map,
+            registry,
+            session,
+            segment_source,
+            object_id,
+            None,
+            row_range,
+            selection,
+            shared_state,
+            runtime_query,
+        )
+    }
+
+    /// Lowers a [`LayoutRef`] with an explicit [`VortexLowererRegistry`], optional runtime
+    /// [`ScanQuery`] override, and optional physical [`ObjectIdentity`] for KV caching.
+    #[expect(clippy::too_many_arguments)]
+    pub fn lower_layout_with_registry_query_and_identity(
+        &self,
+        layout: &LayoutRef,
+        segment_map: Arc<[SegmentSpec]>,
+        registry: &VortexLowererRegistry,
+        session: &VortexSession,
+        segment_source: Arc<dyn SegmentSource>,
+        object_id: ObjectId,
+        object_identity: Option<ObjectIdentity>,
+        row_range: Option<Range<u64>>,
+        selection: SelectionDeletes,
+        shared_state: Arc<VortexSharedState>,
+        runtime_query: Option<Arc<ScanQuery>>,
+    ) -> VortexResult<Arc<Plan>> {
         if matches!(selection, SelectionDeletes::Empty)
             || runtime_query.as_deref().is_some_and(ScanQuery::is_empty)
         {
@@ -379,6 +420,7 @@ impl VortexQueryPlan {
                 global_next_share_id(),
             ))
             .with_scan_query(Some(final_query))
+            .with_object_identity(object_identity)
             .with_window_and_state(window, shared_state);
 
         let mut plan = registry.lower(layout, &lower_cx)?;
@@ -507,6 +549,35 @@ impl VortexQueryPlan {
     }
 
     /// Lowers a single [`VortexFile`] (or a `row_range` window of it) with an arbitrary
+    /// [`SelectionDeletes`] summary and optional physical [`ObjectIdentity`] for KV caching.
+    #[expect(clippy::too_many_arguments)]
+    pub fn lower_file_with_selection_and_identity(
+        &self,
+        file: &VortexFile,
+        session: &VortexSession,
+        segment_source: Arc<dyn SegmentSource>,
+        object_id: ObjectId,
+        object_identity: Option<ObjectIdentity>,
+        row_range: Option<Range<u64>>,
+        selection: SelectionDeletes,
+        shared_state: Arc<VortexSharedState>,
+    ) -> VortexResult<Arc<Plan>> {
+        self.lower_layout_with_registry_query_and_identity(
+            file.footer().layout(),
+            Arc::clone(file.footer().segment_map()),
+            builtin_lowerer_registry(),
+            session,
+            segment_source,
+            object_id,
+            object_identity,
+            row_range,
+            selection,
+            shared_state,
+            None,
+        )
+    }
+
+    /// Lowers a single [`VortexFile`] (or a `row_range` window of it) with an arbitrary
     /// [`SelectionDeletes`] summary.
     #[expect(clippy::too_many_arguments)]
     pub fn lower_file_with_selection(
@@ -519,11 +590,12 @@ impl VortexQueryPlan {
         selection: SelectionDeletes,
         shared_state: Arc<VortexSharedState>,
     ) -> VortexResult<Arc<Plan>> {
-        self.lower_footer_with_selection(
-            file.footer(),
+        self.lower_file_with_selection_and_identity(
+            file,
             session,
             segment_source,
             object_id,
+            None,
             row_range,
             selection,
             shared_state,
@@ -625,9 +697,10 @@ impl VortexQueryPlan {
             next_idx: AtomicUsize::new(0),
         });
         let children: Vec<Arc<Plan>> = (0..n)
-            .map(|_| {
+            .map(|slot_idx| {
                 let node: Arc<dyn LazyNode> = Arc::new(OrderedTableFileSlot {
                     queue: Arc::clone(&queue),
+                    slot_idx,
                     slot_rows,
                     dtype: dtype.clone(),
                 });
@@ -992,6 +1065,7 @@ struct OrderedFileQueue {
 
 struct OrderedTableFileSlot {
     queue: Arc<OrderedFileQueue>,
+    slot_idx: usize,
     slot_rows: u64,
     dtype: DType,
 }
@@ -999,6 +1073,7 @@ struct OrderedTableFileSlot {
 impl fmt::Debug for OrderedTableFileSlot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OrderedTableFileSlot")
+            .field("slot_idx", &self.slot_idx)
             .field("slot_rows", &self.slot_rows)
             .finish_non_exhaustive()
     }
@@ -1011,6 +1086,14 @@ impl LazyNode for OrderedTableFileSlot {
 
     fn dtype(&self) -> &DType {
         &self.dtype
+    }
+
+    fn cache_identity(&self) -> Option<PlanCacheIdentity> {
+        // `OrderedTableFileSlot` claims the next file dynamically via `queue.next_idx.fetch_add(1)`
+        // inside `expand()`/`expand_query()`. Returning a peeked identity here would allow a KV hit
+        // to bypass `fetch_add(1)` (duplicating files[0] and dropping files[last]) or race across
+        // workers. Per-morsel `VortexFieldTable` identities still enable Tier-1/Tier-2 caching.
+        None
     }
 
     fn expand(
@@ -1060,6 +1143,7 @@ impl LazyNode for OrderedTableFileSlot {
 /// in the scan can steal.
 pub struct VortexLazyTableFile {
     object_id: ObjectId,
+    object_identity: Option<ObjectIdentity>,
     known_file_size: Option<u64>,
     known_row_count: Option<u64>,
     dtype: DType,
@@ -1097,6 +1181,7 @@ impl VortexLazyTableFile {
     ) -> Self {
         Self {
             object_id,
+            object_identity: None,
             known_file_size: None,
             known_row_count: None,
             dtype,
@@ -1117,6 +1202,20 @@ impl VortexLazyTableFile {
     #[must_use]
     pub fn with_shared_state(mut self, shared_state: Arc<VortexSharedState>) -> Self {
         self.shared_state = Some(shared_state);
+        self
+    }
+
+    /// Attaches a physical storage [`ObjectIdentity`] for KV caching across lazy file opens.
+    #[must_use]
+    pub fn with_object_identity(mut self, identity: ObjectIdentity) -> Self {
+        self.object_identity = Some(identity);
+        self
+    }
+
+    /// Attaches an optional physical storage [`ObjectIdentity`] for KV caching.
+    #[must_use]
+    pub fn with_object_identity_opt(mut self, identity: Option<ObjectIdentity>) -> Self {
+        self.object_identity = identity;
         self
     }
 
@@ -1345,18 +1444,21 @@ impl VortexLazyTableFile {
             Arc::new(st)
         };
         let segments: Arc<dyn SegmentSource> = Arc::new(UnreachableSegmentSource);
-        let mut plan = self.query_plan.lower_layout_with_registry_and_query(
-            footer.layout(),
-            Arc::clone(footer.segment_map()),
-            builtin_lowerer_registry(),
-            &self.session,
-            segments,
-            self.object_id,
-            Some(active_range),
-            selection,
-            shared_state,
-            runtime_query,
-        )?;
+        let mut plan = self
+            .query_plan
+            .lower_layout_with_registry_query_and_identity(
+                footer.layout(),
+                Arc::clone(footer.segment_map()),
+                builtin_lowerer_registry(),
+                &self.session,
+                segments,
+                self.object_id,
+                self.object_identity.clone(),
+                Some(active_range),
+                selection,
+                shared_state,
+                runtime_query,
+            )?;
         if let Some(pruner) = &self.pruner {
             plan = wrap_plan_with_pruner(plan, pruner);
         }
@@ -1390,6 +1492,35 @@ impl LazyNode for VortexLazyTableFile {
             return None;
         }
         self.summarize_cached_stats(req)
+    }
+
+    fn cache_identity(&self) -> Option<PlanCacheIdentity> {
+        if self.pruner.is_some() {
+            return None;
+        }
+        let object = self.object_identity.clone()?;
+        let file_rows = self
+            .cached_footer
+            .as_ref()
+            .map(Footer::row_count)
+            .or(self.known_row_count)?;
+        let active = self.row_range.as_ref().map_or(0..file_rows, |r| {
+            r.start.min(file_rows)..r.end.min(file_rows)
+        });
+        let mut id = PlanCacheIdentity::new("vortex", object, active.clone());
+        match selection_to_deletes(&self.selection, &active) {
+            SelectionDeletes::KeepAll => {}
+            SelectionDeletes::Empty => return None,
+            SelectionDeletes::Deleted(deleted) => {
+                id = id.with_delete_digest(CanonicalFingerprint::delete_rowset_digest(
+                    &deleted, false,
+                ));
+            }
+            SelectionDeletes::Keep(keep) => {
+                id = id.with_delete_digest(CanonicalFingerprint::delete_rowset_digest(&keep, true));
+            }
+        }
+        Some(id)
     }
 
     fn expand(
@@ -1628,8 +1759,11 @@ mod tests {
     use std::sync::Arc;
 
     use scandal::compile::Blueprint;
-    use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
-    use scandal::plan::{ColMask, FieldId};
+    use scandal::io::{
+        CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec,
+    };
+    use scandal::kernel::RowSet;
+    use scandal::plan::{ColMask, DeleteSource, FieldId, LazyNode, Plan};
     use scandal::scan::{OrderMode, Progress, Scan};
     use vortex_array::IntoArray;
     use vortex_array::aggregate_fn::session::AggregateFnSession;
@@ -1640,7 +1774,7 @@ mod tests {
     use vortex_array::optimizer::kernels::KernelSession;
     use vortex_array::scalar_fn::session::ScalarFnSession;
     use vortex_array::session::ArraySession;
-    use vortex_buffer::ByteBufferMut;
+    use vortex_buffer::{Buffer, ByteBufferMut};
     use vortex_error::VortexResult;
     use vortex_expr::stats::StatsSession;
     use vortex_expr::{col, eq, lit, root};
@@ -1648,10 +1782,14 @@ mod tests {
     use vortex_io::runtime::single::block_on as vx_block_on;
     use vortex_io::session::{RuntimeSession, RuntimeSessionExt};
     use vortex_layout::session::LayoutSession;
+    use vortex_scan::selection::Selection;
+    use vortex_scan::strict_sorted_buffer::StrictSortedBuffer;
     use vortex_session::VortexSession;
 
-    use super::{VortexQueryPlan, VortexQueryPlanCache};
-    use crate::{ObjectStoreIoPump, VortexSharedState};
+    use super::{
+        SelectionDeleteSource, VortexLazyTableFile, VortexQueryPlan, VortexQueryPlanCache,
+    };
+    use crate::{ObjectStoreIoPump, VortexPlanBuilder, VortexSharedState};
 
     fn test_session() -> VortexSession {
         let session = VortexSession::empty()
@@ -1990,5 +2128,163 @@ mod tests {
         );
         assert_eq!(cache.len(), 2);
         Ok(())
+    }
+
+    #[test]
+    fn vortex_cache_identity_and_selection_delete_digest_invariants() -> VortexResult<()> {
+        vx_block_on(|handle| async {
+            let session = test_session().with_handle(handle);
+            let total_rows = 24_576_i64;
+            let k = PrimitiveArray::from_iter(0..total_rows).into_array();
+            let v = PrimitiveArray::from_iter((0..total_rows).map(|x| x * 2)).into_array();
+            let root_arr = StructArray::from_fields(&[("k", k), ("v", v)])?.into_array();
+            let mut out = ByteBufferMut::empty();
+            let strategy = WriteStrategyBuilder::from_session(&session)
+                .with_row_block_size(8_192)
+                .with_data_block_target_bytes(None)
+                .build();
+            session
+                .write_options()
+                .disable_editions()
+                .with_strategy(strategy)
+                .write(&mut out, root_arr.to_array_stream())
+                .await?;
+            let bytes = out.freeze();
+
+            let open_one = |ident: Option<ObjectIdentity>| -> VortexResult<Arc<Plan>> {
+                let vxf = session.open_options().open_buffer(bytes.clone())?;
+                let mut builder = VortexPlanBuilder::new(session.clone(), ObjectId(1))
+                    .with_target_morsel_rows(Some(8_192));
+                if let Some(id) = ident {
+                    builder = builder.with_object_identity(id);
+                }
+                builder.build_footer(vxf.footer())
+            };
+
+            // 1. Omitted identity -> fail-closed (`None`).
+            let unident_plan = open_one(None)?;
+            let Plan::Sequence(unident_seq) = unident_plan.as_ref() else {
+                vortex_error::vortex_bail!("expected Plan::Sequence, got {unident_plan:?}");
+            };
+            assert!(unident_seq.materialize(0, None)?.cache_identity().is_none());
+
+            // 2. Two independent opens of the same versioned file produce identical fingerprints,
+            //    distinct windows produce distinct fingerprints, and distinct versions produce
+            //    distinct fingerprints.
+            let id_v1_a = ObjectIdentity::versioned("s3://bucket/data.vortex", "etag-v1");
+            let id_v1_b = ObjectIdentity::versioned("s3://bucket/data.vortex", "etag-v1");
+            let id_v2 = ObjectIdentity::versioned("s3://bucket/data.vortex", "etag-v2");
+
+            let plan_a = open_one(Some(id_v1_a.clone()))?;
+            let plan_b = open_one(Some(id_v1_b))?;
+            let plan_v2 = open_one(Some(id_v2))?;
+
+            let (Plan::Sequence(seq_a), Plan::Sequence(seq_b), Plan::Sequence(seq_v2)) =
+                (plan_a.as_ref(), plan_b.as_ref(), plan_v2.as_ref())
+            else {
+                vortex_error::vortex_bail!("expected multi-window Plan::Sequence");
+            };
+            assert!(seq_a.len() >= 3);
+
+            let win0_a = seq_a
+                .materialize(0, None)?
+                .cache_identity()
+                .ok_or_else(|| vortex_error::vortex_err!("missing win0 cache_identity"))?;
+            let win1_a = seq_a
+                .materialize(1, None)?
+                .cache_identity()
+                .ok_or_else(|| vortex_error::vortex_err!("missing win1 cache_identity"))?;
+            let win0_b = seq_b
+                .materialize(0, None)?
+                .cache_identity()
+                .ok_or_else(|| vortex_error::vortex_err!("missing win0_b cache_identity"))?;
+            let win0_v2 = seq_v2
+                .materialize(0, None)?
+                .cache_identity()
+                .ok_or_else(|| vortex_error::vortex_err!("missing win0_v2 cache_identity"))?;
+
+            assert_eq!(win0_a.format_tag, "vortex");
+            assert!(win0_a.has_version_token());
+            assert_eq!(win0_a.row_range, 0..8_192);
+            assert_eq!(win1_a.row_range, 8_192..16_384);
+            assert_eq!(win0_a.fingerprint_bytes(), win0_b.fingerprint_bytes());
+            assert_ne!(win0_a.fingerprint_bytes(), win1_a.fingerprint_bytes());
+            assert_ne!(win0_a.fingerprint_bytes(), win0_v2.fingerprint_bytes());
+
+            // 3. `SelectionDeleteSource::cache_digest()` changes when deleted/kept rows change,
+            //    and `VortexLazyTableFile` / `OrderedTableFileSlot` expose `cache_identity()`.
+            let del_1 = SelectionDeleteSource::Deleted(RowSet::from_indices(vec![1, 5]));
+            let del_2 = SelectionDeleteSource::Deleted(RowSet::from_indices(vec![1, 6]));
+            let keep_1 = SelectionDeleteSource::Keep(RowSet::from_indices(vec![1, 5]));
+            assert_ne!(del_1.cache_digest(), del_2.cache_digest());
+            assert_ne!(del_1.cache_digest(), keep_1.cache_digest());
+            assert!(del_1.cache_digest().is_some());
+
+            let vxf = session.open_options().open_buffer(bytes.clone())?;
+            let root_dt = vxf.dtype().clone();
+            let qp = Arc::new(VortexQueryPlan::compile_project(
+                None,
+                root().bind(&root_dt)?,
+                &root_dt,
+            ));
+            let lazy_a = Arc::new(
+                VortexLazyTableFile::new(
+                    ObjectId(1),
+                    root_dt.clone(),
+                    session.clone(),
+                    Arc::clone(&qp),
+                )
+                .with_object_identity(id_v1_a)
+                .with_cached_footer(vxf.footer().clone())
+                .with_row_filter(
+                    None,
+                    Selection::IncludeByIndex(StrictSortedBuffer::try_new(Buffer::from_iter([
+                        2_u64, 10,
+                    ]))?),
+                ),
+            );
+            let lazy_b = Arc::new(
+                VortexLazyTableFile::new(
+                    ObjectId(2),
+                    root_dt.clone(),
+                    session.clone(),
+                    Arc::clone(&qp),
+                )
+                .with_object_identity(ObjectIdentity::versioned(
+                    "s3://bucket/data.vortex",
+                    "etag-v1",
+                ))
+                .with_cached_footer(vxf.footer().clone())
+                .with_row_filter(
+                    None,
+                    Selection::IncludeByIndex(StrictSortedBuffer::try_new(Buffer::from_iter([
+                        2_u64, 11,
+                    ]))?),
+                ),
+            );
+            let id_lazy_a = lazy_a
+                .cache_identity()
+                .ok_or_else(|| vortex_error::vortex_err!("missing lazy_a cache_identity"))?;
+            let id_lazy_b = lazy_b
+                .cache_identity()
+                .ok_or_else(|| vortex_error::vortex_err!("missing lazy_b cache_identity"))?;
+            assert_ne!(id_lazy_a.fingerprint_bytes(), id_lazy_b.fingerprint_bytes());
+
+            let ordered_plan = VortexQueryPlan::build_ordered_table_plan_with_priority(
+                vec![Arc::clone(&lazy_a), Arc::clone(&lazy_b)],
+                root_dt,
+                None,
+            );
+            let Plan::Concat { children, .. } = ordered_plan.as_ref() else {
+                vortex_error::vortex_bail!("expected Plan::Concat for ordered table plan");
+            };
+            // Ordered slots claim files dynamically via `next_idx.fetch_add(1)` on expand, so
+            // they must fail closed (`None`) at the slot boundary to avoid duplicate/cross-file
+            // cache hits; lowered per-morsel `VortexFieldTable`s still carry exact identities.
+            assert!(children[0].cache_identity().is_none());
+            assert!(children[1].cache_identity().is_none());
+
+            Ok(())
+        })
     }
 }

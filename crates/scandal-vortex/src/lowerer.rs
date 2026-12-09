@@ -16,7 +16,7 @@ use vortex_layout::{LayoutId, LayoutRef};
 use vortex_session::VortexSession;
 
 use scandal::ScanQuery;
-use scandal::io::ObjectId;
+use scandal::io::{ObjectId, ObjectIdentity};
 use scandal::plan::{Plan, PlanSequence};
 
 use crate::field_table::{SharedFieldScanQueries, VortexFieldTable};
@@ -45,6 +45,7 @@ struct VortexStructSequence {
     exhaustive_morsel_split: bool,
     fallback_scan_query: Option<Arc<ScanQuery>>,
     shared_field_queries: Option<SharedFieldScanQueries>,
+    object_identity: Option<ObjectIdentity>,
     /// 1-entry cache so consecutive windows sharing the same late-narrowed runtime `ScanQuery`
     /// (e.g. after a file-level zone map satisfied a filter conjunct) share one memoized table.
     last_runtime_queries: Mutex<Option<(Arc<ScanQuery>, SharedFieldScanQueries)>>,
@@ -150,7 +151,8 @@ impl PlanSequence for VortexStructSequence {
         .with_zone_evidence(self.skip_zone_evidence, self.uses_zone_aggregates)
         .with_exhaustive_morsel_split(exhaustive)
         .with_scan_query(scan_query)
-        .with_shared_field_queries(shared_queries);
+        .with_shared_field_queries(shared_queries)
+        .with_object_identity(self.object_identity.clone());
         Ok(Arc::new(Plan::Struct {
             row_count: win_rows,
             fields: Arc::new(table),
@@ -198,7 +200,8 @@ impl VortexLayoutLowerer for StructLowerer {
             .with_zone_evidence(skip_zone, uses_zone_aggs)
             .with_in_list_elements(cx.in_list_elements())
             .with_exhaustive_morsel_split(cx.is_exhaustive_morsel_split())
-            .with_scan_query(cx.scan_query_arc().cloned());
+            .with_scan_query(cx.scan_query_arc().cloned())
+            .with_object_identity(cx.object_identity().cloned());
             return Ok(Arc::new(Plan::Struct {
                 row_count: win_rows,
                 fields: Arc::new(table),
@@ -300,7 +303,8 @@ impl VortexLayoutLowerer for StructLowerer {
             )
             .with_zone_evidence(skip_zone, uses_zone_aggs)
             .with_exhaustive_morsel_split(exhaustive_morsel_split)
-            .with_scan_query(cx.scan_query_arc().cloned());
+            .with_scan_query(cx.scan_query_arc().cloned())
+            .with_object_identity(cx.object_identity().cloned());
             return Ok(Arc::new(Plan::Struct {
                 row_count: win_rows,
                 fields: Arc::new(table),
@@ -327,6 +331,7 @@ impl VortexLayoutLowerer for StructLowerer {
             exhaustive_morsel_split,
             fallback_scan_query: cx.scan_query_arc().cloned(),
             shared_field_queries,
+            object_identity: cx.object_identity().cloned(),
             last_runtime_queries: Mutex::new(None),
             windows,
             base_row,
@@ -382,6 +387,9 @@ impl VortexLayoutLowerer for ChunkedLowerer {
                             Some((lo - chunk_start)..(hi - chunk_start))
                         };
                         let mut sub_cx = cx.with_row_window(sub_win.clone());
+                        if chunk_start > 0 || chunk_end < full_rows {
+                            sub_cx = sub_cx.with_object_identity(None);
+                        }
                         if sub_win.is_some()
                             && !cx.is_exhaustive_morsel_split()
                             && let Some(sq) = cx.scan_query()
@@ -422,6 +430,9 @@ impl VortexLayoutLowerer for ChunkedLowerer {
                     Some((lo - chunk_start)..(hi - chunk_start))
                 };
                 let mut sub_cx = cx.with_row_window(sub_win.clone());
+                if chunk_start > 0 || chunk_end < full_rows {
+                    sub_cx = sub_cx.with_object_identity(None);
+                }
                 if sub_win.is_some()
                     && !cx.is_exhaustive_morsel_split()
                     && let Some(sq) = cx.scan_query()

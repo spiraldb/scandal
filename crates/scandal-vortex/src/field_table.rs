@@ -14,7 +14,8 @@ use vortex_layout::LayoutRef;
 use vortex_layout::segments::SegmentSource;
 use vortex_session::VortexSession;
 
-use scandal::io::ObjectId;
+use scandal::cache::PlanCacheIdentity;
+use scandal::io::{ObjectId, ObjectIdentity};
 use scandal::plan::{FieldTable, Plan, ScanQuery};
 
 use super::registry::{VortexLowerCx, VortexLowererRegistry, VortexSharedState};
@@ -43,6 +44,7 @@ pub struct VortexFieldTable {
     uses_zone_aggregates: bool,
     scan_query: Option<Arc<ScanQuery>>,
     shared_field_queries: Option<SharedFieldScanQueries>,
+    object_identity: Option<ObjectIdentity>,
     shared_state: Arc<VortexSharedState>,
     cached_fields: RwLock<FxHashMap<usize, Arc<Plan>>>,
     cached_validity: RwLock<Option<Option<Arc<Plan>>>>,
@@ -112,6 +114,7 @@ impl VortexFieldTable {
             uses_zone_aggregates: false,
             scan_query: None,
             shared_field_queries: None,
+            object_identity: None,
             shared_state,
             cached_fields: RwLock::new(FxHashMap::default()),
             cached_validity: RwLock::new(None),
@@ -157,6 +160,13 @@ impl VortexFieldTable {
     #[must_use]
     pub fn with_shared_field_queries(mut self, shared: Option<SharedFieldScanQueries>) -> Self {
         self.shared_field_queries = shared;
+        self
+    }
+
+    /// Attaches an optional physical storage [`ObjectIdentity`] for KV cache identity resolution.
+    #[must_use]
+    pub fn with_object_identity(mut self, object_identity: Option<ObjectIdentity>) -> Self {
+        self.object_identity = object_identity;
         self
     }
 
@@ -226,7 +236,8 @@ impl VortexFieldTable {
         .with_exhaustive_morsel_split(self.is_exhaustive_morsel_split)
         .with_skip_zone_evidence(self.skip_zone_evidence)
         .with_uses_zone_aggregates(self.uses_zone_aggregates)
-        .with_scan_query(child_subtree);
+        .with_scan_query(child_subtree)
+        .with_object_identity(None);
         if self.in_list_elements {
             cx = cx.with_in_list_elements();
         }
@@ -256,7 +267,8 @@ impl VortexFieldTable {
             .with_window_and_state(self.row_window.clone(), Arc::clone(&self.shared_state))
             .with_partitioned_struct()
             .with_exhaustive_morsel_split(self.is_exhaustive_morsel_split)
-            .with_skip_zone_evidence(true);
+            .with_skip_zone_evidence(true)
+            .with_object_identity(None);
             if self.in_list_elements {
                 cx = cx.with_in_list_elements();
             }
@@ -290,5 +302,15 @@ impl FieldTable for VortexFieldTable {
             }
         }
         Ok(out)
+    }
+
+    fn cache_identity(&self) -> Option<PlanCacheIdentity> {
+        if self.in_list_elements {
+            return None;
+        }
+        let object = self.object_identity.clone()?;
+        let full_rows = self.layout.row_count();
+        let row_range = self.row_window.clone().unwrap_or(0..full_rows);
+        Some(PlanCacheIdentity::new("vortex", object, row_range))
     }
 }

@@ -9,6 +9,7 @@ use vortex_array::validity::Validity;
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
+use crate::cache::CacheKey;
 use crate::compile::Blueprint;
 use crate::io::IoRequest;
 use crate::morsel::ColumnCache;
@@ -145,6 +146,17 @@ pub(crate) type PendingNestedNode = (
     PinnedArcKey<dyn NestedNode>,
 );
 
+/// Metadata retained on a [`LeaseState`] after a Tier-2 (`ScanResult` / `AggregatePartial`)
+/// lookup miss so terminal lease decode can enqueue an out-of-band cache write without blocking.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct PendingResultCacheMeta {
+    pub(crate) key: CacheKey,
+    pub(crate) has_version_token: bool,
+    pub(crate) object_rtt_ns: u64,
+    pub(crate) rows_scanned: u64,
+    pub(crate) storage_bytes_read: u64,
+}
+
 /// Self-contained per-lease state so a [`crate::scan::Worker`] can advance multiple leases
 /// concurrently and move an individual lease cleanly into a `Send` [`super::ComputeWork`].
 #[derive(Debug)]
@@ -161,6 +173,12 @@ pub(crate) struct LeaseState {
     /// Tracks whether this lease has already been credited in `fused_single_rtt_morsels` or
     /// `late_mat_morsels` once it reached row-level filter I/O scheduling.
     pub(crate) late_mat_recorded: bool,
+    /// Optional Tier-2 result cache write metadata established at `start_lease` on a cache miss.
+    pub(crate) pending_result_cache: Option<PendingResultCacheMeta>,
+    /// Static conjunct ordinals already probed against Tier-1 (`PredicateBitmap`) on this lease.
+    pub(crate) kv_probed_conjuncts: SmallVec<[usize; 4]>,
+    /// Cumulative physical/logical storage read bytes submitted on this lease.
+    pub(crate) storage_bytes_read: u64,
 }
 
 impl LeaseState {
@@ -177,6 +195,17 @@ impl LeaseState {
             evaluated_col_evidence: FxHashSet::default(),
             pending_unnest_subpages: Vec::new(),
             late_mat_recorded: false,
+            pending_result_cache: None,
+            kv_probed_conjuncts: SmallVec::new(),
+            storage_bytes_read: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn record_storage_bytes_read(&mut self, add_bytes: u64) {
+        self.storage_bytes_read = self.storage_bytes_read.saturating_add(add_bytes);
+        if let Some(meta) = &mut self.pending_result_cache {
+            meta.storage_bytes_read = meta.storage_bytes_read.saturating_add(add_bytes);
         }
     }
 

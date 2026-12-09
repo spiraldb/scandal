@@ -425,6 +425,8 @@ impl Worker {
                 Ok(())
             }
             Plan::Deleted { data, deletes } => {
+                let delete_digest = deletes.cache_digest();
+                let is_opaque_del = delete_digest.is_none();
                 let len = scout.row_range.end.saturating_sub(scout.row_range.start);
                 let live = RowSet::from_range(0..len);
                 let preloaded = match deletes.preloaded() {
@@ -440,12 +442,13 @@ impl Worker {
                     }
                     self.frontier.finish_scout();
                     if matches!(data.as_ref(), Plan::Concat { .. } | Plan::Sequence(_)) {
-                        self.push_sliced_leases(
+                        self.push_sliced_leases_with_deletes(
                             scout.row_range,
                             data,
                             surviving,
                             &satisfaction,
                             &retained_evidence,
+                            is_opaque_del,
                         )?;
                         return Ok(());
                     }
@@ -456,7 +459,8 @@ impl Worker {
                                 surviving,
                                 Arc::clone(data),
                                 retained_evidence,
-                            ),
+                            )
+                            .with_opaque_deletes(is_opaque_del),
                             satisfaction,
                         ),
                         is_lookahead,
@@ -469,6 +473,7 @@ impl Worker {
                     satisfaction,
                     retained_evidence,
                     live_rows: live,
+                    delete_digest,
                     task,
                 };
                 let _ = self.poll_pending_node_slot(pending, 0)?;
@@ -500,17 +505,28 @@ impl Worker {
                         return Ok(());
                     }
                 }
+                if self.try_start_scout_lazy_kv_lookup(
+                    &scout.row_range,
+                    lazy,
+                    &satisfaction,
+                    &retained_evidence,
+                )? {
+                    return Ok(());
+                }
                 let query = self.lazy_scan_query(lazy.dtype(), &satisfaction, false);
                 if query.is_empty() {
                     self.output.mark_pruned(scout.row_range);
                     self.frontier.finish_scout();
                     return Ok(());
                 }
+                let lazy_cache_meta =
+                    self.build_scout_lazy_fallback_cache_meta(lazy, &satisfaction);
                 let task = self.spawn_lazy_task(Arc::clone(lazy), query);
                 let pending = PendingNode::ScoutLazy {
                     row_range: scout.row_range,
                     satisfaction,
                     retained_evidence,
+                    lazy_cache_meta,
                     task,
                 };
                 let _ = self.poll_pending_node_slot(pending, 0)?;
@@ -1872,6 +1888,25 @@ impl Worker {
         satisfaction: &[ConjunctSatisfaction],
         retained_evidence: &LeaseEvidenceVec,
     ) -> VortexResult<()> {
+        self.push_sliced_leases_with_deletes(
+            row_range,
+            plan,
+            live_rows,
+            satisfaction,
+            retained_evidence,
+            false,
+        )
+    }
+
+    pub(super) fn push_sliced_leases_with_deletes(
+        &mut self,
+        row_range: Range<u64>,
+        plan: &Arc<Plan>,
+        live_rows: RowSet,
+        satisfaction: &[ConjunctSatisfaction],
+        retained_evidence: &LeaseEvidenceVec,
+        has_opaque_deletes: bool,
+    ) -> VortexResult<()> {
         if let Plan::Sequence(seq) = plan.as_ref() {
             if let RowSet::Indices(idxs) = &live_rows
                 && seq.len() > 16
@@ -1918,12 +1953,13 @@ impl Worker {
                     pos = group_end;
                 }
                 for (sub_range, sub_plan, sub_rows, sub_sat) in sub_leases.into_iter().rev() {
-                    self.push_sliced_leases(
+                    self.push_sliced_leases_with_deletes(
                         sub_range,
                         &sub_plan,
                         sub_rows,
                         &sub_sat,
                         retained_evidence,
+                        has_opaque_deletes,
                     )?;
                 }
                 return Ok(());
@@ -2040,12 +2076,13 @@ impl Worker {
                     pos = group_end;
                 }
                 for (sub_range, sub_plan, sub_rows, sub_sat) in sub_leases.into_iter().rev() {
-                    self.push_sliced_leases(
+                    self.push_sliced_leases_with_deletes(
                         sub_range,
                         &sub_plan,
                         sub_rows,
                         &sub_sat,
                         retained_evidence,
+                        has_opaque_deletes,
                     )?;
                 }
                 return Ok(());
@@ -2088,22 +2125,24 @@ impl Worker {
             }
             if reverse_rows {
                 for (sub_range, sub_plan, sub_rows, sub_sat) in sub_leases {
-                    self.push_sliced_leases(
+                    self.push_sliced_leases_with_deletes(
                         sub_range,
                         &sub_plan,
                         sub_rows,
                         &sub_sat,
                         retained_evidence,
+                        has_opaque_deletes,
                     )?;
                 }
             } else {
                 for (sub_range, sub_plan, sub_rows, sub_sat) in sub_leases.into_iter().rev() {
-                    self.push_sliced_leases(
+                    self.push_sliced_leases_with_deletes(
                         sub_range,
                         &sub_plan,
                         sub_rows,
                         &sub_sat,
                         retained_evidence,
+                        has_opaque_deletes,
                     )?;
                 }
             }
@@ -2115,7 +2154,8 @@ impl Worker {
                 live_rows,
                 Arc::clone(plan),
                 retained_evidence.clone(),
-            ),
+            )
+            .with_opaque_deletes(has_opaque_deletes),
             satisfaction.iter().cloned().collect(),
         );
         Ok(())

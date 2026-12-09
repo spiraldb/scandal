@@ -88,7 +88,8 @@ fn lower_list_layout(layout: &LayoutRef, cx: &VortexLowerCx<'_>) -> VortexResult
         .with_partitioned_struct()
         .with_skip_zone_evidence(true)
         .with_uses_zone_aggregates(false)
-        .with_scan_query(None);
+        .with_scan_query(None)
+        .with_object_identity(None);
     let offsets = child_cx
         .with_row_window(Some(offsets_window))
         .lower(&offsets_layout)?;
@@ -173,7 +174,8 @@ fn lower_listview_layout(layout: &LayoutRef, cx: &VortexLowerCx<'_>) -> VortexRe
         .with_partitioned_struct()
         .with_skip_zone_evidence(true)
         .with_uses_zone_aggregates(false)
-        .with_scan_query(None);
+        .with_scan_query(None)
+        .with_object_identity(None);
 
     let offsets = child_cx
         .with_row_window(Some(window.clone()))

@@ -31,8 +31,10 @@ use vortex_buffer::{Alignment, Buffer, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
 
+use scandal::cache::PlanCacheIdentity;
 use scandal::io::{
-    ByteRead, IoIntent, IoRequest, IoRequestId, ObjectId, Priority, ReadBatchBuilder, ReadTarget,
+    ByteRead, IoIntent, IoRequest, IoRequestId, ObjectId, ObjectIdentity, Priority,
+    ReadBatchBuilder, ReadTarget,
 };
 use scandal::kernel::{CompressedProbe, NullsOrder, SortOrder, SortedNullSpan, ZoneGallop};
 use scandal::plan::{
@@ -1029,6 +1031,7 @@ impl SharedRowGroupDictCache {
 /// Unprojected columns are **never** allocated or lowered (`S2` 10,000-column guarantee!).
 pub struct ParquetRowGroupFieldTable {
     object_id: ObjectId,
+    object_identity: Option<ObjectIdentity>,
     file_len: u64,
     row_group_idx: usize,
     rg_rows: u64,
@@ -1075,6 +1078,7 @@ impl ParquetRowGroupFieldTable {
     ) -> Self {
         Self {
             object_id,
+            object_identity: None,
             file_len,
             row_group_idx,
             rg_rows,
@@ -1098,6 +1102,13 @@ impl ParquetRowGroupFieldTable {
     #[must_use]
     pub const fn with_sorted_key_col(mut self, key_col: Option<FieldId>) -> Self {
         self.sorted_key_col = key_col;
+        self
+    }
+
+    /// Attaches an optional physical storage [`ObjectIdentity`] for KV cache identity resolution.
+    #[must_use]
+    pub fn with_object_identity(mut self, identity: Option<ObjectIdentity>) -> Self {
+        self.object_identity = identity;
         self
     }
 
@@ -1442,6 +1453,14 @@ impl FieldTable for ParquetRowGroupFieldTable {
             out.push((idx, plan));
         }
         Ok(out)
+    }
+
+    fn cache_identity(&self) -> Option<PlanCacheIdentity> {
+        let object = self.object_identity.clone()?;
+        Some(
+            PlanCacheIdentity::new("parquet", object, self.window_range.clone())
+                .with_extra(self.row_group_idx.to_le_bytes().to_vec()),
+        )
     }
 }
 

@@ -240,6 +240,40 @@ impl ScanAggState {
         merge_single_slot(dst, src)
     }
 
+    /// Expected partial scalar [`DType`]s aligned 1-to-1 with `requests` (for decoding cached
+    /// [`crate::cache::CacheNamespace::AggregatePartial`] entries), returning `None` if any
+    /// aggregate function lacks a partial state `DType`.
+    #[must_use]
+    pub fn expected_partial_dtypes(requests: &[AggRequest]) -> Option<Vec<DType>> {
+        let mut out = Vec::with_capacity(requests.len());
+        for req in requests {
+            if req.is_row_count() {
+                out.push(DType::Primitive(
+                    vortex_array::dtype::PType::U64,
+                    vortex_array::dtype::Nullability::NonNullable,
+                ));
+            } else {
+                let input_dt = req.input_dtype();
+                out.push(req.func.state_dtype(&input_dt)?);
+            }
+        }
+        Some(out)
+    }
+
+    /// Exports the current partial scalar vector (`Vec<Option<Scalar>>`) across all slots without
+    /// consuming or resetting `self`.
+    pub fn export_partials(&self) -> VortexResult<Vec<Option<Scalar>>> {
+        let mut out = Vec::with_capacity(self.slots.len());
+        for slot in &self.slots {
+            match slot {
+                ScanAggSlot::CountStar(n) => out.push(Some(Scalar::from(*n))),
+                ScanAggSlot::Accumulator { acc, .. } => out.push(Some(acc.partial_scalar()?)),
+                ScanAggSlot::Invalid(msg) => vortex_bail!("{msg}"),
+            }
+        }
+        Ok(out)
+    }
+
     /// Finalizes all accumulators into output `Scalar`s, surfacing checked integer/decimal `SUM`
     /// overflow as `Err` rather than silent `NULL`.
     pub fn finish(&mut self) -> VortexResult<Vec<Scalar>> {

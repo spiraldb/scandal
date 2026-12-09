@@ -44,6 +44,7 @@
 )]
 
 pub mod budget;
+pub mod cache;
 pub mod compile;
 pub mod host;
 pub mod io;
@@ -67,6 +68,14 @@ pub mod sync;
 pub use budget::{
     CacheTier, HostMemoryAccountant, PinnedKind, S3FifoCache, S3FifoStats, SegmentBudget,
     SegmentCache,
+};
+pub use cache::{
+    AlwaysStorePolicy, CacheKey, CacheLookupCtx, CacheNamespace, CachePolicy, CacheStoreCandidate,
+    CacheWriteDriver, CacheWriteJob, CacheWritePayload, CacheWriteSink, CacheWriterGuard,
+    CanonicalFingerprint, CostBenefitPolicy, KvCache, KvCacheStats, KvCacheStatsSnapshot,
+    MemoryKvCache, NullKvCache, PlanCacheIdentity, ReadOnlyPolicy, ScanKvCache, SecondHitPolicy,
+    StoreDecision, decode_aggregate_partials, decode_array, decode_row_set,
+    encode_aggregate_partials, encode_array, encode_row_set,
 };
 pub use io::{
     ByteRead, Completion, DeviceId, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler,

@@ -12,8 +12,10 @@ mod tests;
 
 mod evidence;
 mod filter;
+mod kv_cache;
 mod project;
 
+use self::kv_cache::{ActiveKvLookup, KvLookupContinuation};
 use super::unnest;
 
 use std::collections::VecDeque;
@@ -39,6 +41,7 @@ use vortex_expr::bound::lit as bound_lit;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
+use crate::cache::ScanKvCache;
 use crate::compile::dict_pushdown::DictPathPushdownEligibility;
 use crate::compile::{
     Blueprint, CompiledConjunct, DictPushdownCompiler, EvidenceEvaluator, IneligibleReason,
@@ -217,17 +220,20 @@ enum PendingNode {
         satisfaction: SatisfactionVec,
         retained_evidence: LeaseEvidenceVec,
         live_rows: RowSet,
+        delete_digest: Option<[u8; 32]>,
         task: PinnedNodeFuture<dyn DeleteSource, RowSet, VortexResult<RowSet>>,
     },
     ScoutLazy {
         row_range: Range<u64>,
         satisfaction: SatisfactionVec,
         retained_evidence: LeaseEvidenceVec,
+        lazy_cache_meta: Option<super::compute::PendingResultCacheMeta>,
         task: PinnedNodeFuture<dyn LazyNode, Arc<ScanQuery>, VortexResult<Arc<Plan>>>,
     },
     LeaseDelete {
         state: LeaseState,
         data: Arc<Plan>,
+        delete_digest: Option<[u8; 32]>,
         task: PinnedNodeFuture<dyn DeleteSource, RowSet, VortexResult<RowSet>>,
     },
     LeaseLazy {
@@ -280,6 +286,7 @@ enum LeasePhase {
         codes_plan: Arc<Plan>,
         share_id: ShareId,
         cached: CachedDictFilter,
+        kv_store_meta: Option<super::compute::PendingResultCacheMeta>,
     },
     DistinctDictValues {
         values_plan: Arc<Plan>,
@@ -325,6 +332,10 @@ enum PipelineSlot {
         pending: PendingNode,
         est_bytes: usize,
     },
+    PendingKv {
+        pending: ActiveKvLookup,
+        est_bytes: usize,
+    },
     ReadyCompute {
         work: ComputeWork,
         est_bytes: usize,
@@ -338,6 +349,7 @@ impl PipelineSlot {
             Self::PendingIo { est_bytes, .. }
             | Self::PendingEvidence { est_bytes, .. }
             | Self::PendingNode { est_bytes, .. }
+            | Self::PendingKv { est_bytes, .. }
             | Self::ReadyCompute { est_bytes, .. } => *est_bytes,
         }
     }
@@ -360,6 +372,12 @@ impl PipelineSlot {
                 pending: PendingNode::ScoutLazy { .. },
                 ..
             }
+        ) || matches!(
+            self,
+            Self::PendingKv {
+                pending,
+                ..
+            } if pending.is_scout_lazy()
         )
     }
 
@@ -374,6 +392,12 @@ impl PipelineSlot {
                 pending: PendingNode::ScoutLazy { .. } | PendingNode::ScoutDelete { .. },
                 ..
             }
+        ) || matches!(
+            self,
+            Self::PendingKv {
+                pending,
+                ..
+            } if pending.is_scout_lazy()
         )
     }
 }
@@ -436,6 +460,7 @@ pub struct Worker {
     row_idx_offset: u64,
     chunking: Chunking,
     late_mat_gate: LateMatCostGate,
+    kv_cache: Option<Arc<ScanKvCache>>,
     cached_lazy_query: Option<(DType, Vec<Option<u64>>, Arc<ScanQuery>)>,
 }
 
@@ -500,6 +525,7 @@ impl Worker {
             0,
             super::Scan::DEFAULT_CHUNKING,
             LateMatCostGate::new(),
+            None,
         )
     }
 
@@ -525,6 +551,7 @@ impl Worker {
         row_idx_offset: u64,
         chunking: Chunking,
         late_mat_gate: LateMatCostGate,
+        kv_cache: Option<Arc<ScanKvCache>>,
     ) -> Self {
         let worker_idx = active_workers.fetch_add(1, Ordering::AcqRel);
         let deque = steal_pool.register();
@@ -610,6 +637,7 @@ impl Worker {
             row_idx_offset,
             chunking,
             late_mat_gate,
+            kv_cache,
             cached_lazy_query: None,
         }
     }
@@ -980,7 +1008,7 @@ impl Worker {
             }
             OutputControl::Unordered { .. } => {
                 drop(span_guard);
-                self.ready_batches.push_back(arr);
+                self.stage_emitted_chunks(arr, None)?;
             }
         }
         Ok(())
@@ -1365,14 +1393,36 @@ impl Worker {
 
     fn complete_inner(&mut self, result: ComputeResult) -> VortexResult<Option<ArrayRef>> {
         match *result.outcome {
-            ComputeOutcome::Pruned => Ok(None),
+            ComputeOutcome::Pruned {
+                row_range,
+                span_guard,
+                kv_empty_filter,
+                result_cache,
+            } => {
+                if let Some(meta) = kv_empty_filter {
+                    self.maybe_enqueue_filter_bitmap_write(meta, RowSet::empty());
+                }
+                if let Some(rc) = result_cache {
+                    self.maybe_enqueue_empty_result_cache(rc);
+                }
+                if let Some(guard) = span_guard {
+                    drop(guard);
+                } else {
+                    self.output.mark_pruned(row_range);
+                }
+                Ok(None)
+            }
             ComputeOutcome::FilterStep {
                 state,
                 order,
                 next_step,
                 active_rows,
                 bufs,
+                kv_filter_bitmap,
             } => {
+                if let Some((meta, matched_rows)) = kv_filter_bitmap {
+                    self.maybe_enqueue_filter_bitmap_write(meta, matched_rows);
+                }
                 self.advance_filter_step(state, order, next_step, active_rows, &bufs, false)?;
                 if !self.has_ready_unlock() {
                     self.flush_io_if_dirty();
@@ -1758,8 +1808,12 @@ impl Worker {
                 row_range,
                 span_guard,
                 output,
+                result_cache,
             } => match output {
                 DecodedOutput::Empty => {
+                    if let Some(rc) = result_cache {
+                        self.maybe_enqueue_empty_result_cache(rc);
+                    }
                     if let Some(guard) = span_guard {
                         drop(guard);
                     } else {
@@ -1768,7 +1822,17 @@ impl Worker {
                     Ok(None)
                 }
                 DecodedOutput::AggregateRows(count) => {
-                    self.agg_state.fold_row_count(count)?;
+                    if let Some(rc) = result_cache {
+                        let reqs = self.blueprint.aggregates();
+                        let mut lease_agg = ScanAggState::try_new(reqs)?;
+                        lease_agg.fold_row_count(count)?;
+                        if let Ok(partials) = lease_agg.export_partials() {
+                            self.maybe_enqueue_agg_partials_cache(rc, partials, count);
+                        }
+                        self.agg_state.merge_from(&mut lease_agg)?;
+                    } else {
+                        self.agg_state.fold_row_count(count)?;
+                    }
                     if let Some(guard) = span_guard {
                         drop(guard);
                     } else {
@@ -1778,8 +1842,18 @@ impl Worker {
                 }
                 DecodedOutput::AggregateBatch(agg_arr) => {
                     let reqs = self.blueprint.aggregates().to_vec();
-                    self.agg_state
-                        .fold_batch(&agg_arr, &reqs, &mut self.exec_ctx)?;
+                    if let Some(rc) = result_cache {
+                        let mut lease_agg = ScanAggState::try_new(&reqs)?;
+                        lease_agg.fold_batch(&agg_arr, &reqs, &mut self.exec_ctx)?;
+                        let rows_out = u64::try_from(agg_arr.len()).unwrap_or(u64::MAX);
+                        if let Ok(partials) = lease_agg.export_partials() {
+                            self.maybe_enqueue_agg_partials_cache(rc, partials, rows_out);
+                        }
+                        self.agg_state.merge_from(&mut lease_agg)?;
+                    } else {
+                        self.agg_state
+                            .fold_batch(&agg_arr, &reqs, &mut self.exec_ctx)?;
+                    }
                     if let Some(guard) = span_guard {
                         drop(guard);
                     } else {
@@ -1787,56 +1861,62 @@ impl Worker {
                     }
                     Ok(None)
                 }
-                DecodedOutput::Project(arr) => match self.output.clone() {
-                    OutputControl::RowOrdered {
-                        buffer: ob,
-                        reverse_rows,
-                    } => {
-                        let arr = if reverse_rows && arr.len() > 1 {
-                            let rev_idx =
-                                PrimitiveArray::from_iter((0..arr.len() as u64).rev()).into_array();
-                            arr.take(rev_idx)?
-                        } else {
-                            arr
-                        };
-                        let n = u64::try_from(arr.len()).unwrap_or(u64::MAX);
-                        let guard = span_guard.unwrap_or_else(|| ob.guard(row_range));
-                        guard.emit_batch(n, arr, 0);
-                        match ob.pop_next() {
-                            OrderedStep::Batch {
-                                payload,
-                                row_limit_take,
-                                ..
-                            } => {
-                                self.stage_emitted_chunks(payload, Some(row_limit_take))?;
-                                Ok(self.ready_batches.pop_front())
-                            }
-                            OrderedStep::Blocked(_) => Ok(None),
-                            OrderedStep::Done => {
-                                self.abort_early();
-                                Ok(None)
+                DecodedOutput::Project(arr) => {
+                    if let Some(rc) = result_cache {
+                        self.maybe_enqueue_array_result_cache(rc, &arr);
+                    }
+                    match self.output.clone() {
+                        OutputControl::RowOrdered {
+                            buffer: ob,
+                            reverse_rows,
+                        } => {
+                            let arr = if reverse_rows && arr.len() > 1 {
+                                let rev_idx =
+                                    PrimitiveArray::from_iter((0..arr.len() as u64).rev())
+                                        .into_array();
+                                arr.take(rev_idx)?
+                            } else {
+                                arr
+                            };
+                            let n = u64::try_from(arr.len()).unwrap_or(u64::MAX);
+                            let guard = span_guard.unwrap_or_else(|| ob.guard(row_range));
+                            guard.emit_batch(n, arr, 0);
+                            match ob.pop_next() {
+                                OrderedStep::Batch {
+                                    payload,
+                                    row_limit_take,
+                                    ..
+                                } => {
+                                    self.stage_emitted_chunks(payload, Some(row_limit_take))?;
+                                    Ok(self.ready_batches.pop_front())
+                                }
+                                OrderedStep::Blocked(_) => Ok(None),
+                                OrderedStep::Done => {
+                                    self.abort_early();
+                                    Ok(None)
+                                }
                             }
                         }
-                    }
-                    OutputControl::Unordered {
-                        remaining: None, ..
-                    } => {
-                        if self.ready_batches.is_empty()
-                            && (!self.blueprint.is_unnest()
-                                || arr.len() <= self.unnest_chunk_max_rows())
-                        {
-                            return Ok(Some(arr));
+                        OutputControl::Unordered {
+                            remaining: None, ..
+                        } => {
+                            if self.ready_batches.is_empty()
+                                && (!self.blueprint.is_unnest()
+                                    || arr.len() <= self.unnest_chunk_max_rows())
+                            {
+                                return Ok(Some(arr));
+                            }
+                            self.stage_emitted_chunks(arr, None)?;
+                            self.pop_ready_batch()
                         }
-                        self.stage_emitted_chunks(arr, None)?;
-                        self.pop_ready_batch()
+                        OutputControl::Unordered {
+                            remaining: Some(_), ..
+                        } => {
+                            self.stage_emitted_chunks(arr, None)?;
+                            self.pop_ready_batch()
+                        }
                     }
-                    OutputControl::Unordered {
-                        remaining: Some(_), ..
-                    } => {
-                        self.stage_emitted_chunks(arr, None)?;
-                        self.pop_ready_batch()
-                    }
-                },
+                }
             },
         }
     }
@@ -2067,6 +2147,15 @@ impl Worker {
                         }
                     }
                 }
+                PipelineSlot::PendingKv { pending, est_bytes } => {
+                    match self.poll_pending_kv_slot(pending, est_bytes) {
+                        Ok(did_progress) => progressed |= did_progress,
+                        Err(e) => {
+                            self.slots.extend(iter);
+                            return Err(e);
+                        }
+                    }
+                }
             }
         }
 
@@ -2171,6 +2260,7 @@ impl Worker {
                 codes_plan,
                 share_id,
                 cached,
+                kv_store_meta,
             } => {
                 let est_bytes = bufs.total_bytes();
                 let work = ComputeWork::new(
@@ -2188,6 +2278,7 @@ impl Worker {
                         codes_plan,
                         share_id,
                         cached,
+                        kv_store_meta,
                     },
                 );
                 self.push_ready_compute(work, est_bytes);
@@ -2711,6 +2802,17 @@ impl Drop for Worker {
                             returned_any = true;
                         }
                     }
+                    PipelineSlot::PendingKv { pending, .. } => match pending.into_continuation() {
+                        KvLookupContinuation::LeaseResult { state, .. }
+                        | KvLookupContinuation::LeaseFilterBitmap { state, .. } => {
+                            if state.span_guard.is_none() {
+                                self.frontier
+                                    .push_lease_with_satisfaction(state.lease, state.satisfaction);
+                                returned_any = true;
+                            }
+                        }
+                        KvLookupContinuation::ScoutLazyResult { .. } => {}
+                    },
                     PipelineSlot::PendingEvidence { .. } | PipelineSlot::PendingNode { .. } => {}
                 }
             }

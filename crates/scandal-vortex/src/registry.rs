@@ -1035,6 +1035,7 @@ pub struct VortexLowerCx<'a> {
     uses_zone_aggregates: bool,
     split_cols: Option<Arc<[FieldId]>>,
     scan_query: Option<Arc<ScanQuery>>,
+    object_identity: Option<scandal::io::ObjectIdentity>,
     shared_state: Arc<VortexSharedState>,
 }
 
@@ -1076,8 +1077,26 @@ impl<'a> VortexLowerCx<'a> {
             uses_zone_aggregates: false,
             split_cols: None,
             scan_query: None,
+            object_identity: None,
             shared_state: Arc::new(VortexSharedState::new()),
         }
+    }
+
+    /// Attaches an optional physical storage [`scandal::io::ObjectIdentity`] propagated to lowered
+    /// top-level [`crate::VortexFieldTable`] and [`crate::VortexFlatLeaf`] plan slices for KV caching.
+    #[must_use]
+    pub fn with_object_identity(
+        mut self,
+        object_identity: Option<scandal::io::ObjectIdentity>,
+    ) -> Self {
+        self.object_identity = object_identity;
+        self
+    }
+
+    /// Returns the optional physical storage [`scandal::io::ObjectIdentity`], if configured.
+    #[must_use]
+    pub const fn object_identity(&self) -> Option<&scandal::io::ObjectIdentity> {
+        self.object_identity.as_ref()
     }
 
     /// Attaches an optional narrowed [`ScanQuery`] (`filters`, `output: Option<Emit>`, and
@@ -1246,6 +1265,7 @@ impl<'a> VortexLowerCx<'a> {
             uses_zone_aggregates: self.uses_zone_aggregates,
             split_cols: self.split_cols.clone(),
             scan_query: self.scan_query.clone(),
+            object_identity: self.object_identity.clone(),
             shared_state: Arc::clone(&self.shared_state),
         }
     }

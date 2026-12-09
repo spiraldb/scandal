@@ -126,6 +126,7 @@ impl Worker {
                             satisfaction,
                             retained_evidence,
                             live_rows,
+                            delete_digest,
                             ..
                         } = pending
                         else {
@@ -138,7 +139,8 @@ impl Worker {
                             return Ok(true);
                         }
                         self.frontier.push_lease_with_satisfaction(
-                            Lease::with_evidence(row_range, surviving, data, retained_evidence),
+                            Lease::with_evidence(row_range, surviving, data, retained_evidence)
+                                .with_opaque_deletes(delete_digest.is_none()),
                             satisfaction,
                         );
                         self.frontier.finish_scout();
@@ -173,6 +175,7 @@ impl Worker {
                             row_range,
                             satisfaction,
                             retained_evidence,
+                            lazy_cache_meta,
                             ..
                         } = pending
                         else {
@@ -180,6 +183,9 @@ impl Worker {
                         };
                         let expanded_rows = expanded.row_count();
                         if expanded_rows == 0 {
+                            if let Some(rc) = lazy_cache_meta {
+                                self.maybe_enqueue_empty_result_cache(rc);
+                            }
                             self.output.mark_pruned(row_range);
                         } else {
                             let effective_range = if self.output.order_buffer().is_none() {
@@ -226,6 +232,30 @@ impl Worker {
                                     .with_retained_evidence(retained_evidence),
                                 );
                                 self.adopt_concat_run(run);
+                            } else if let Some(rc) = lazy_cache_meta
+                                && expanded.cache_identity().is_none()
+                                && matches!(
+                                    expanded.as_ref(),
+                                    Plan::Struct { .. }
+                                        | Plan::Leaf(_)
+                                        | Plan::Dict { .. }
+                                        | Plan::List { .. }
+                                        | Plan::Nested(_)
+                                )
+                            {
+                                let mut state = LeaseState::new(
+                                    Lease::with_evidence(
+                                        effective_range,
+                                        RowSet::from_range(0..expanded_rows),
+                                        expanded,
+                                        retained_evidence,
+                                    ),
+                                    satisfaction,
+                                );
+                                state.pending_result_cache = Some(rc);
+                                self.frontier.finish_scout();
+                                self.start_lease(state, false)?;
+                                return Ok(true);
                             } else {
                                 self.frontier.push_scout_with_context(
                                     Scout {
@@ -262,11 +292,15 @@ impl Worker {
                     Poll::Ready(Err(e)) => return Err(e),
                     Poll::Ready(Ok(deleted)) => {
                         let PendingNode::LeaseDelete {
-                            mut state, data, ..
+                            mut state,
+                            data,
+                            delete_digest,
+                            ..
                         } = pending
                         else {
                             vortex_bail!("PendingNode variant mismatch");
                         };
+                        state.lease.has_opaque_deletes |= delete_digest.is_none();
                         state.lease.live_rows = state.lease.live_rows.difference(&deleted);
                         if state.lease.live_rows.is_empty() {
                             if let Some(guard) = state.span_guard.take() {
@@ -479,6 +513,8 @@ impl Worker {
             let cur_plan = Arc::clone(&state.lease.plan);
             match cur_plan.as_ref() {
                 Plan::Deleted { data, deletes } => {
+                    let delete_digest = deletes.cache_digest();
+                    state.lease.has_opaque_deletes |= delete_digest.is_none();
                     let preloaded = match deletes.preloaded() {
                         PreloadedDeletes::Included(keep) => {
                             Some(state.lease.live_rows.intersect(keep))
@@ -505,6 +541,7 @@ impl Worker {
                         let pending = PendingNode::LeaseDelete {
                             state,
                             data: Arc::clone(data),
+                            delete_digest,
                             task,
                         };
                         let _ = self.poll_pending_node_slot(pending, 0)?;
@@ -568,12 +605,13 @@ impl Worker {
                         continue;
                     }
                     let _ = state.span_guard.take();
-                    self.push_sliced_leases(
+                    self.push_sliced_leases_with_deletes(
                         state.lease.row_range,
                         &cur_plan,
                         state.lease.live_rows,
                         &state.satisfaction,
                         &state.lease.lease_evidence,
+                        state.lease.has_opaque_deletes,
                     )?;
                     return Ok(());
                 }
@@ -591,12 +629,13 @@ impl Worker {
                         continue;
                     }
                     let _ = state.span_guard.take();
-                    self.push_sliced_leases(
+                    self.push_sliced_leases_with_deletes(
                         state.lease.row_range,
                         &cur_plan,
                         state.lease.live_rows,
                         &state.satisfaction,
                         &state.lease.lease_evidence,
+                        state.lease.has_opaque_deletes,
                     )?;
                     return Ok(());
                 }
@@ -610,6 +649,20 @@ impl Worker {
             state.span_guard = Some(ob.guard(state.lease.row_range.clone()));
         }
 
+        if state.pending_result_cache.is_none()
+            && self.try_start_lease_kv_lookup(&mut state, is_lookahead)?
+        {
+            return Ok(());
+        }
+
+        self.continue_lease_after_kv_miss(state, is_lookahead)
+    }
+
+    pub(super) fn continue_lease_after_kv_miss(
+        &mut self,
+        mut state: LeaseState,
+        is_lookahead: bool,
+    ) -> VortexResult<()> {
         if !self.output.has_row_limit() && !self.blueprint.uses_zone_aggregates() {
             for (c_idx, conj) in self.blueprint.conjuncts.iter().enumerate() {
                 if conj.is_advisory_dynamic()
@@ -737,7 +790,7 @@ impl Worker {
         }
         if !residual
             && self.blueprint.is_aggregate()
-            && self.try_fold_struct_indexed_aggregates(&state.lease)?
+            && self.try_fold_struct_indexed_aggregates(&mut state)?
         {
             let _ = state.span_guard.take();
             return Ok(());
@@ -1592,7 +1645,7 @@ impl Worker {
 
     pub(super) fn submit_io(
         &mut self,
-        state: LeaseState,
+        mut state: LeaseState,
         phase: LeasePhase,
         reqs: Vec<IoRequest>,
         carried_bufs: ReadBuffers,
@@ -1622,6 +1675,7 @@ impl Worker {
             targets.push((target, placement));
             builder.add_fetch_placed_opts(target, placement, retain);
         }
+        state.record_storage_bytes_read(u64::try_from(req_bytes).unwrap_or(u64::MAX));
         if let Some((first_target, _)) = targets.first()
             && let Some(spec) = self.scheduler.registration(first_target.object)
         {
@@ -1775,8 +1829,9 @@ impl Worker {
 
     pub(super) fn try_fold_struct_indexed_aggregates(
         &mut self,
-        lease: &Lease,
+        state: &mut LeaseState,
     ) -> VortexResult<bool> {
+        let lease = &state.lease;
         if !matches!(lease.plan.as_ref(), Plan::Struct { .. }) {
             return Ok(false);
         }
@@ -1870,9 +1925,22 @@ impl Worker {
             staged_partials.push(zone_scalars);
         }
 
-        for (idx, zone_scalars) in staged_partials.into_iter().enumerate() {
-            for sc in &zone_scalars {
-                self.agg_state.fold_partial(idx, sc)?;
+        if let Some(rc) = state.pending_result_cache.take() {
+            let mut lease_agg = ScanAggState::try_new(&reqs)?;
+            for (idx, zone_scalars) in staged_partials.into_iter().enumerate() {
+                for sc in &zone_scalars {
+                    lease_agg.fold_partial(idx, sc)?;
+                }
+            }
+            if let Ok(partials) = lease_agg.export_partials() {
+                self.maybe_enqueue_agg_partials_cache(rc, partials, state.lease.live_rows.len());
+            }
+            self.agg_state.merge_from(&mut lease_agg)?;
+        } else {
+            for (idx, zone_scalars) in staged_partials.into_iter().enumerate() {
+                for sc in &zone_scalars {
+                    self.agg_state.fold_partial(idx, sc)?;
+                }
             }
         }
         Ok(true)
@@ -2105,10 +2173,14 @@ impl Worker {
 
         let batch = build_zone_folded_group_batch(key_expr.dtype(), &aggs, &folded_rows)?;
         if fallback_rows.is_empty() {
+            if let Some(rc) = state.pending_result_cache.take() {
+                self.maybe_enqueue_array_result_cache(rc, &batch);
+            }
             let span_guard = state.span_guard.take();
             self.stage_folded_batch(state.lease.row_range.clone(), span_guard, batch)?;
             return Ok(true);
         }
+        state.pending_result_cache = None;
         self.push_ready_batch(batch);
         state.lease.live_rows = fallback_rows;
         Ok(false)

@@ -382,7 +382,7 @@ impl ScandalSortedProbeExec {
 
         let mut all_probes: Vec<SortedProbe<K>> = Vec::with_capacity(target_parts);
 
-        for (file_idx, &(obj_id, file_len)) in obj_specs.iter().enumerate() {
+        for (file_idx, &(obj_id, file_len, ref obj_ident)) in obj_specs.iter().enumerate() {
             let cached_item = self
                 .probe_source
                 .cached_metadata()
@@ -407,6 +407,7 @@ impl ScandalSortedProbeExec {
                                 continue;
                             }
                             let probe = ParquetPlanBuilder::new(session.clone(), obj_id)
+                                .with_object_identity(obj_ident.clone())
                                 .with_file_len(len)
                                 .with_sorted_key_col(self.probe_key_col)
                                 .with_surviving_row_groups((rg_lo..rg_hi).collect())
@@ -425,6 +426,7 @@ impl ScandalSortedProbeExec {
                         }
                     } else {
                         let builder = ParquetPlanBuilder::new(session.clone(), obj_id)
+                            .with_object_identity(obj_ident.clone())
                             .with_file_len(len)
                             .with_sorted_key_col(self.probe_key_col);
                         let io_scope = scheduler.scope();
@@ -468,6 +470,7 @@ impl ScandalSortedProbeExec {
                                 .map(|s| s.zone_len)
                             });
                             let plan = VortexPlanBuilder::new(session.clone(), obj_id)
+                                .with_object_identity(obj_ident.clone())
                                 .with_target_morsel_rows(zone_target)
                                 .build(
                                     footer.layout(),
@@ -481,6 +484,7 @@ impl ScandalSortedProbeExec {
                             let mut io_sess = scheduler.session(&io_scope);
                             let mut io_cx = IoCx::new(&scheduler, &mut io_sess, Some(&io_scope));
                             let builder = VortexPlanBuilder::new(session.clone(), obj_id)
+                                .with_object_identity(obj_ident.clone())
                                 .with_target_morsel_rows(src_cfg.target_morsel_rows);
                             let (footer, default_plan) =
                                 drive_with_pump(builder.open_sans_io(file_len, &mut io_cx), &pump)
@@ -494,6 +498,7 @@ impl ScandalSortedProbeExec {
                                     session,
                                 ) {
                                 VortexPlanBuilder::new(session.clone(), obj_id)
+                                    .with_object_identity(obj_ident.clone())
                                     .with_target_morsel_rows(Some(spec.zone_len))
                                     .build(
                                         footer.layout(),

@@ -32,7 +32,7 @@ use scandal::plan::{
     AggRequest, AggregateFnRef, AggregateFnVTableExt, FieldId, IoCx, NumericalAggregateOpts, Plan,
     TotalOrderFloatExtremum, TotalOrderFloatOpts, ZoneMask,
 };
-use scandal::scan::{OrderMode, Scan, ScanAggState};
+use scandal::scan::{OrderMode, Scan, ScanAggState, ScanOptions};
 use scandal::split::WindowedPlan;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::fns::{count::Count as VxCount, max::Max, min::Min, sum_v2::SumV2};
@@ -747,6 +747,7 @@ impl ScandalAggExec {
                     &scheduler,
                     &pump,
                     self.source.vortex_session(),
+                    self.source.kv_cache(),
                 )
                 .await?
                 {
@@ -769,6 +770,7 @@ impl ScandalAggExec {
                     &scheduler,
                     &pump,
                     self.source.vortex_session(),
+                    self.source.kv_cache(),
                 )
                 .await?
             {
@@ -976,6 +978,7 @@ fn map_agg_vortex_err(err: VortexError) -> DataFusionError {
     }
 }
 
+#[expect(clippy::too_many_arguments)]
 async fn run_aggregate_scan(
     plans: Vec<Arc<Plan>>,
     dtype: &DType,
@@ -984,6 +987,7 @@ async fn run_aggregate_scan(
     scheduler: &Arc<IoScheduler>,
     pump: &Arc<SharedIoPump>,
     session: &vortex_session::VortexSession,
+    kv_cache: Option<&Arc<scandal::ScanKvCache>>,
 ) -> DFResult<Option<ScanAggState>> {
     let total_rows: u64 = plans.iter().map(|p| p.row_count()).sum();
     if total_rows == 0 || requests.is_empty() {
@@ -999,8 +1003,13 @@ async fn run_aggregate_scan(
         })
     };
     let bp = Arc::new(Blueprint::compile_aggregates(filter, requests));
+    let mut scan_options = ScanOptions::new();
+    if let Some(kv) = kv_cache {
+        scan_options = scan_options.with_kv_cache(Arc::clone(kv));
+    }
     let scan = Arc::new(
         Scan::open_with_scheduler(root, bp, Arc::clone(scheduler), OrderMode::Unordered)
+            .with_options(scan_options)
             .with_session(session.clone()),
     );
     pump.drive_aggregate(scan)

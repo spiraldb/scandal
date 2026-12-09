@@ -15,8 +15,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use scandal::compile::{Blueprint, CompiledConjunct, ZoneStats};
 use scandal::host::SharedIoPump;
 use scandal::io::{
-    ByteRead, IoIntent, IoRequest, IoScheduler, IoScope, ObjectId, Priority, ReadBatchBuilder,
-    ReadBatchStep, ReadTarget,
+    ByteRead, IoIntent, IoRequest, IoScheduler, IoScope, ObjectId, ObjectIdentity, Priority,
+    ReadBatchBuilder, ReadBatchStep, ReadTarget,
 };
 use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, ColMask,
@@ -370,6 +370,7 @@ pub(super) async fn wrap_vortex_dynamic_zones(
     decoded_cache: Option<&Arc<RwLock<CachedVortexZoneBounds>>>,
     decoded_zone_stats: Option<&Arc<scandal_vortex::DecodedZoneStatsCache>>,
     object_id: ObjectId,
+    object_identity: ObjectIdentity,
     session: &VortexSession,
     static_conjuncts: &[CompiledConjunct],
     open_conjuncts: &[CompiledConjunct],
@@ -670,6 +671,7 @@ pub(super) async fn wrap_vortex_dynamic_zones(
         object_id,
         next_share_id,
     )
+    .with_object_identity(Some(object_identity))
     .with_target_morsel_rows(target_morsel_rows)
     .with_scan_query(scan_query)
     .with_window_and_state(None, shared_state);
@@ -869,6 +871,7 @@ pub(super) fn scalar_to_u64_opt(s: &Scalar) -> Option<u64> {
 pub(super) async fn expand_single_lazy_file(
     format: ScandalFormat,
     object_id: ObjectId,
+    object_identity: ObjectIdentity,
     file_len: Option<u64>,
     scheduler: &Arc<IoScheduler>,
     pump: &Arc<SharedIoPump>,
@@ -896,13 +899,16 @@ pub(super) async fn expand_single_lazy_file(
                 && !is_cloud_coalesced
             {
                 let loader = ParquetMetadataLoader::new(object_id, len);
-                let lazy_node = Plan::Lazy(Arc::new(ParquetLazyFileNode::new(
-                    loader,
-                    1,
-                    fallback_dtype.clone(),
-                    Arc::from(blueprint.conjuncts.as_slice()),
-                    session.clone(),
-                )));
+                let lazy_node = Plan::Lazy(Arc::new(
+                    ParquetLazyFileNode::new(
+                        loader,
+                        1,
+                        fallback_dtype.clone(),
+                        Arc::from(blueprint.conjuncts.as_slice()),
+                        session.clone(),
+                    )
+                    .with_object_identity(object_identity),
+                ));
                 let Plan::Lazy(ref node) = lazy_node else {
                     return Err(DataFusionError::Internal("expected Plan::Lazy".to_string()));
                 };
@@ -912,6 +918,7 @@ pub(super) async fn expand_single_lazy_file(
                     .map_err(vortex_to_df_err)
             } else {
                 let mut builder = ParquetPlanBuilder::new(session.clone(), object_id)
+                    .with_object_identity(object_identity)
                     .with_dict_pushdown_cols(eligible_dict_pushdown_cols_with_extra(
                         &blueprint.conjuncts,
                         extra_dict_cols,
@@ -952,12 +959,15 @@ pub(super) async fn expand_single_lazy_file(
                         session,
                     ),
                 );
-                let lazy_node = Plan::Lazy(Arc::new(VortexLazyTableFile::new(
-                    object_id,
-                    fallback_dtype.clone(),
-                    session.clone(),
-                    qp,
-                )));
+                let lazy_node = Plan::Lazy(Arc::new(
+                    VortexLazyTableFile::new(
+                        object_id,
+                        fallback_dtype.clone(),
+                        session.clone(),
+                        qp,
+                    )
+                    .with_object_identity(object_identity),
+                ));
                 let Plan::Lazy(ref node) = lazy_node else {
                     return Err(DataFusionError::Internal("expected Plan::Lazy".to_string()));
                 };
@@ -967,6 +977,7 @@ pub(super) async fn expand_single_lazy_file(
                     .map_err(vortex_to_df_err)
             } else {
                 let builder = VortexPlanBuilder::new(session.clone(), object_id)
+                    .with_object_identity(object_identity.clone())
                     .with_target_morsel_rows(target_rows)
                     .with_scan_query(scan_query.clone());
                 let (footer, static_plan) = drive_with_pump(
@@ -985,6 +996,7 @@ pub(super) async fn expand_single_lazy_file(
                         None,
                         None,
                         object_id,
+                        object_identity,
                         session,
                         &blueprint.conjuncts,
                         &blueprint.conjuncts,
