@@ -89,14 +89,14 @@ Every capability below links directly to its technical deep dive in [**`docs/CAP
 | ***[Execution, Scheduling & Memory](docs/CAPABILITIES.md#execution-scheduling--memory)*** | *Core* | *DataFusion 56* | *DuckDB v2.0* | *Custom Host* |
 | [Sans-IO driver loop & 1-Scan N-Worker work-stealing](docs/CAPABILITIES.md#sans-io-execution-core--work-stealing) | 🟢 | 🟢 | 🟢 | 🟢 |
 | [Bounded memory & host pool accounting (`FairSpillPool` / `DuckDbAllocator` / Pioneer)](docs/CAPABILITIES.md#bounded-memory-budgets--host-pool-accounting) | 🟢 | 🟡 (`FairSpillPool` via opt-in `DataFusionMemoryAccountant` runtime) | 🟡 (`DuckDbAllocator`; `DuckDbMemoryAccountant` counts but is uncapped) | 🟢 (`HostMemoryAccountant`) |
-| [Shared `ScanRuntime`, S3-FIFO block cache & detach-on-retain](docs/CAPABILITIES.md#shared-scanruntime-s3-fifo-block-cache--detach-on-retain) | 🟢 | 🟡 (opt-in `ScandalTableConfig::with_runtime`) | 🟢 (process-wide runtime, `S3FifoCache`) | 🟢 |
+| [Shared `ScanRuntime`, S3-FIFO block cache & detach-on-retain](docs/CAPABILITIES.md#shared-scanruntime-s3-fifo-block-cache--detach-on-retain) | 🟢 | 🟡 (opt-in `ScandalTableConfig::with_runtime`) | 🔴 (per-query scheduler; only Vortex footers reused) | 🟢 |
 | [Bidirectional coalescing, waste guard & dedicated I/O pump / AIMD](docs/CAPABILITIES.md#bidirectional-range-coalescing-waste-guard--aimd-concurrency) | 🟢 | 🟢 (`SharedIoPump`) | 🟡 (`DuckDbVfs` / HTTP) | 🟢 |
 | [Host VFS / object-store bridge (`ObjectStore` / `DuckDbVfs`)](docs/CAPABILITIES.md#host-vfs--object-store-interop) | 🟢 (`HostIoDriver`) | 🟢 (`ObjectStore` + NVMe) | 🟢 (`DuckDbVfs` + HTTP) | 🟢 |
 | [GPU-direct placement & split Host/VRAM budget](docs/CAPABILITIES.md#gpu-direct-placement--split-hostvram-budget) | 🟢 (`MemoryPlacement`) | 🔴 | 🔴 | 🟢 |
 | ***[Filter Pushdown, Pruning & Runtime Dynamic Filters](docs/CAPABILITIES.md#filter-pushdown-pruning--runtime-dynamic-filters)*** | *Core* | *DataFusion 56* | *DuckDB v2.0* | *Custom Host* |
 | [Late materialization & adaptive EWMA conjunct ordering](docs/CAPABILITIES.md#late-materialization--adaptive-ewma-conjunct-ordering) | 🟢 | 🟢 | 🟢 | 🟢 |
 | [3VL zone pruning & partial satisfaction (`ConjunctSatisfaction::All`)](docs/CAPABILITIES.md#3vl-zone-pruning--partial-satisfaction) | 🟢 | 🟢 | 🟢 | 🟢 |
-| [`OR` common-conjunct factoring & pushable envelope extraction](docs/CAPABILITIES.md#or-common-conjunct-factoring--pushable-envelope-extraction) | 🟢 | 🟢 | 🟢 | 🟢 |
+| [`OR` common-conjunct factoring](docs/CAPABILITIES.md#or-common-conjunct-factoring) | 🟢 | 🟢 | 🟢 | 🟢 |
 | [Fused native `DynamicExpression` runtime join/Top-K pruning](docs/CAPABILITIES.md#fused-native-dynamic-runtime-filters) | 🟢 | 🟢 | 🟡 (Vortex table scan) | 🟢 |
 | [Dictionary-values pushdown & cross-chunk `ShareId` reuse](docs/CAPABILITIES.md#dictionary-values-filter-pushdown--cross-chunk-sharing) | 🟢 | 🟢 | 🟢 | 🟢 |
 | [Cost-gated secondary index / Bloom ROI gate](docs/CAPABILITIES.md#secondary-index--bloom-filter-cost-gated-roi-gate) | 🟢 | 🟡 (Parquet SBBF pruning; index path via test-only `RuntimeBloomFilterPushdown`) | 🟡 (Parquet SBBF pruning) | 🟢 |
@@ -132,7 +132,7 @@ Every capability below links directly to its technical deep dive in [**`docs/CAP
 | [Zero-I/O metadata aggregate folding](docs/CAPABILITIES.md#zero-io-metadata--compressed-aggregate-pushdown) | 🟢 | 🟢 | 🟢 | 🟢 | 🟡 |
 | [Best-first `PriorityOrder` extreme-stat scheduling](docs/CAPABILITIES.md#best-first-topk-file--zone-scheduling) | 🟢 | 🟢 | 🟢 (delegates) | 🟢 | 🟡 |
 | [Row-level positional deletes & Roaring deletion vectors (`Plan::Deleted`)](docs/CAPABILITIES.md#positional-deletes--roaring-deletion-vectors) | 🟢 | 🟢 | 🟢 (pos deletes + Puffin DV) | 🟢 (delete vectors) | ⚪ |
-| [Schema evolution & default column synthesis (`RemapFieldTable`)](docs/CAPABILITIES.md#schema-evolution-default-columns--distributed-splits) | 🟢 | 🟢 | 🟢 (field-ID evolution) | 🟡 | 🔴 |
+| [Schema evolution & default column synthesis (`RemapFieldTable`)](docs/CAPABILITIES.md#schema-evolution-default-columns--distributed-splits) | 🔴 (core type, tests only) | 🔴 | 🔴 | 🔴 | 🔴 |
 | [**`Probe::Random`** (row-granular seek & sparse `IncludeByIndex`)](docs/CAPABILITIES.md#proberandom-point-lookups-vector-hydration--proberouter) | 🟢 | 🟢 | 🟡 | 🟢 | 🔴 |
 | [**`Probe::Sorted`** (compressed-domain galloping semi/anti-join)](docs/CAPABILITIES.md#probesorted-compressed-domain-semi-join--anti-join) | 🟢 | 🟢 | 🟡 | 🟢 | 🔴 |
 | [**`Merge`** (zero-recompression `PassthroughZone`)](docs/CAPABILITIES.md#merge-zero-recompression-k-way-lsm-compaction) | 🟢 | 🟡 | ⚪ | 🟢 (incl. mixed VX+DDB) | 🔴 |
