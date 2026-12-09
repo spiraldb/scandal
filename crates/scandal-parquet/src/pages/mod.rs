@@ -118,6 +118,12 @@ impl ParquetPageDecoder {
         dict_bytes: Bytes,
         value_dtype: &DType,
     ) -> VortexResult<ArrayRef> {
+        if let Some(page) = decompress::FastPageDecompressor::try_decode_page(&dict_bytes, col_meta)?
+            && page.is_dictionary_page()
+        {
+            let decoded = ParquetDictDecoder::decode_dictionary_page(&page, descr, value_dtype)?;
+            return decoded.into_eager_array();
+        }
         let reader = Arc::new(SparseChunkReader::from_contiguous(
             dict_range.end,
             dict_range.start,

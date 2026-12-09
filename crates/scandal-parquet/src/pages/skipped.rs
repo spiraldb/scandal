@@ -424,102 +424,154 @@ impl PendingPrimitive {
     }
 
     #[cfg(target_endian = "little")]
-    fn append_le_slice<T: Copy>(
+    fn append_le_runs<T: Copy>(
         dst: &mut BufferMut<T>,
         raw: &[u8],
-        count: usize,
+        local_runs: &[Range<usize>],
+        sel_len: usize,
+        max_end: usize,
     ) -> VortexResult<()> {
-        let byte_len = count
-            .checked_mul(std::mem::size_of::<T>())
+        let elem_sz = std::mem::size_of::<T>();
+        let max_byte = max_end
+            .checked_mul(elem_sz)
             .ok_or_else(|| vortex_err!("PLAIN primitive byte_len overflow"))?;
         vortex_ensure!(
-            raw.len() >= byte_len,
-            "Truncated PLAIN primitive page: need {byte_len} bytes, have {}",
+            raw.len() >= max_byte,
+            "Truncated PLAIN primitive page: need {max_byte} bytes, have {}",
             raw.len()
         );
         let base_len = dst.len();
-        dst.reserve(count);
-        // SAFETY: `T` is a plain primitive integer/float on little-endian hardware, `dst` has
-        // at least `count` spare slots, and `raw` has at least `byte_len` valid bytes.
+        dst.reserve(sel_len);
+        // SAFETY: `dst` has at least `sel_len` spare slots; `raw` has at least `max_byte` bytes,
+        // and for every `r` in `local_runs`, `r.end <= max_end` and `sum(r.len()) == sel_len`.
         unsafe {
-            std::ptr::copy_nonoverlapping(
-                raw.as_ptr(),
-                dst.spare_capacity_mut().as_mut_ptr().cast::<u8>(),
-                byte_len,
-            );
-            dst.set_len(base_len + count);
+            let mut out_ptr = dst.spare_capacity_mut().as_mut_ptr().cast::<T>();
+            let raw_ptr = raw.as_ptr();
+            for r in local_runs {
+                let n = r.len();
+                if n == 0 {
+                    continue;
+                }
+                std::ptr::copy_nonoverlapping(
+                    raw_ptr.add(r.start * elem_sz),
+                    out_ptr.cast::<u8>(),
+                    n * elem_sz,
+                );
+                out_ptr = out_ptr.add(n);
+            }
+            dst.set_len(base_len + sel_len);
         }
         Ok(())
     }
 
-    fn append_widened_le_i32_to_i64(
+    fn append_widened_le_i32_to_i64_runs(
         dst: &mut BufferMut<i64>,
         raw: &[u8],
-        count: usize,
+        local_runs: &[Range<usize>],
+        sel_len: usize,
+        max_end: usize,
     ) -> VortexResult<()> {
-        let byte_len = count
+        let max_byte = max_end
             .checked_mul(4)
             .ok_or_else(|| vortex_err!("PLAIN INT32 decimal byte_len overflow"))?;
-        vortex_ensure!(raw.len() >= byte_len, "Truncated PLAIN INT32 decimal page");
-        let (chunks, _) = raw[..byte_len].as_chunks::<4>();
-        dst.reserve(count);
-        for c in chunks {
-            dst.push(i64::from(i32::from_le_bytes(*c)));
+        vortex_ensure!(raw.len() >= max_byte, "Truncated PLAIN INT32 decimal page");
+        let base_len = dst.len();
+        dst.reserve(sel_len);
+        let spare = &mut dst.spare_capacity_mut()[..sel_len];
+        let mut pos = 0usize;
+        for r in local_runs {
+            let (chunks, _) = raw[(r.start * 4)..(r.end * 4)].as_chunks::<4>();
+            for c in chunks {
+                spare[pos].write(i64::from(i32::from_le_bytes(*c)));
+                pos += 1;
+            }
         }
+        // SAFETY: all `sel_len` slots in `spare` were initialized above.
+        unsafe { dst.set_len(base_len + sel_len) };
         Ok(())
     }
 
-    fn append_widened_le_i32_to_i128(
+    fn append_widened_le_i32_to_i128_runs(
         dst: &mut BufferMut<i128>,
         raw: &[u8],
-        count: usize,
+        local_runs: &[Range<usize>],
+        sel_len: usize,
+        max_end: usize,
     ) -> VortexResult<()> {
-        let byte_len = count
+        let max_byte = max_end
             .checked_mul(4)
             .ok_or_else(|| vortex_err!("PLAIN INT32 decimal byte_len overflow"))?;
-        vortex_ensure!(raw.len() >= byte_len, "Truncated PLAIN INT32 decimal page");
-        let (chunks, _) = raw[..byte_len].as_chunks::<4>();
-        dst.reserve(count);
-        for c in chunks {
-            dst.push(i128::from(i32::from_le_bytes(*c)));
+        vortex_ensure!(raw.len() >= max_byte, "Truncated PLAIN INT32 decimal page");
+        let base_len = dst.len();
+        dst.reserve(sel_len);
+        let spare = &mut dst.spare_capacity_mut()[..sel_len];
+        let mut pos = 0usize;
+        for r in local_runs {
+            let (chunks, _) = raw[(r.start * 4)..(r.end * 4)].as_chunks::<4>();
+            for c in chunks {
+                spare[pos].write(i128::from(i32::from_le_bytes(*c)));
+                pos += 1;
+            }
         }
+        // SAFETY: all `sel_len` slots in `spare` were initialized above.
+        unsafe { dst.set_len(base_len + sel_len) };
         Ok(())
     }
 
-    fn append_widened_le_i64_to_i128(
+    fn append_widened_le_i64_to_i128_runs(
         dst: &mut BufferMut<i128>,
         raw: &[u8],
-        count: usize,
+        local_runs: &[Range<usize>],
+        sel_len: usize,
+        max_end: usize,
     ) -> VortexResult<()> {
-        let byte_len = count
+        let max_byte = max_end
             .checked_mul(8)
             .ok_or_else(|| vortex_err!("PLAIN INT64 decimal byte_len overflow"))?;
-        vortex_ensure!(raw.len() >= byte_len, "Truncated PLAIN INT64 decimal page");
-        let (chunks, _) = raw[..byte_len].as_chunks::<8>();
-        dst.reserve(count);
-        for c in chunks {
-            dst.push(i128::from(i64::from_le_bytes(*c)));
+        vortex_ensure!(raw.len() >= max_byte, "Truncated PLAIN INT64 decimal page");
+        let base_len = dst.len();
+        dst.reserve(sel_len);
+        let spare = &mut dst.spare_capacity_mut()[..sel_len];
+        let mut pos = 0usize;
+        for r in local_runs {
+            let (chunks, _) = raw[(r.start * 8)..(r.end * 8)].as_chunks::<8>();
+            for c in chunks {
+                spare[pos].write(i128::from(i64::from_le_bytes(*c)));
+                pos += 1;
+            }
         }
+        // SAFETY: all `sel_len` slots in `spare` were initialized above.
+        unsafe { dst.set_len(base_len + sel_len) };
         Ok(())
     }
 
-    fn append_narrowed_le_i64_to_i32(
+    fn append_narrowed_le_i64_to_i32_runs(
         dst: &mut BufferMut<i32>,
         raw: &[u8],
-        count: usize,
+        local_runs: &[Range<usize>],
+        sel_len: usize,
+        max_end: usize,
     ) -> VortexResult<()> {
-        let byte_len = count
+        let max_byte = max_end
             .checked_mul(8)
             .ok_or_else(|| vortex_err!("PLAIN INT64 decimal byte_len overflow"))?;
-        vortex_ensure!(raw.len() >= byte_len, "Truncated PLAIN INT64 decimal page");
-        let (chunks, _) = raw[..byte_len].as_chunks::<8>();
-        dst.reserve(count);
-        for c in chunks {
-            let v = i64::from_le_bytes(*c);
-            let n = i32::try_from(v)
-                .map_err(|_| vortex_err!("Decimal INT64 value {v} overflows canonical i32"))?;
-            dst.push(n);
+        vortex_ensure!(raw.len() >= max_byte, "Truncated PLAIN INT64 decimal page");
+        let base_len = dst.len();
+        dst.reserve(sel_len);
+        let spare = &mut dst.spare_capacity_mut()[..sel_len];
+        let mut pos = 0usize;
+        for r in local_runs {
+            let (chunks, _) = raw[(r.start * 8)..(r.end * 8)].as_chunks::<8>();
+            for c in chunks {
+                let v = i64::from_le_bytes(*c);
+                let n = i32::try_from(v)
+                    .map_err(|_| vortex_err!("Decimal INT64 value {v} overflows canonical i32"))?;
+                spare[pos].write(n);
+                pos += 1;
+            }
         }
+        // SAFETY: all `sel_len` slots in `spare` were initialized above.
+        unsafe { dst.set_len(base_len + sel_len) };
         Ok(())
     }
 
@@ -548,126 +600,124 @@ impl PendingPrimitive {
                 return Ok(false);
             }
         }
-        let mut added = 0usize;
+
+        let mut sel_len = 0usize;
+        let mut max_end = 0usize;
         for r in local_runs {
             let n = r.len();
-            if n == 0 {
-                continue;
+            if n > 0 {
+                sel_len += n;
+                if r.end > max_end {
+                    max_end = r.end;
+                }
             }
-            #[cfg(target_endian = "little")]
-            match (&mut self.buf, self.phys) {
-                (PrimBufAcc::I32(b) | PrimBufAcc::DecI32 { buf: b, .. }, PhysicalType::INT32) => {
-                    let s = r
-                        .start
-                        .checked_mul(4)
-                        .ok_or_else(|| vortex_err!("offset overflow"))?;
-                    Self::append_le_slice(b, raw.get(s..).unwrap_or(&[]), n)?;
-                }
-                (PrimBufAcc::U32(b), PhysicalType::INT32) => {
-                    let s = r
-                        .start
-                        .checked_mul(4)
-                        .ok_or_else(|| vortex_err!("offset overflow"))?;
-                    Self::append_le_slice(b, raw.get(s..).unwrap_or(&[]), n)?;
-                }
-                (PrimBufAcc::I64(b) | PrimBufAcc::DecI64 { buf: b, .. }, PhysicalType::INT64) => {
-                    let s = r
-                        .start
-                        .checked_mul(8)
-                        .ok_or_else(|| vortex_err!("offset overflow"))?;
-                    Self::append_le_slice(b, raw.get(s..).unwrap_or(&[]), n)?;
-                }
-                (PrimBufAcc::U64(b), PhysicalType::INT64) => {
-                    let s = r
-                        .start
-                        .checked_mul(8)
-                        .ok_or_else(|| vortex_err!("offset overflow"))?;
-                    Self::append_le_slice(b, raw.get(s..).unwrap_or(&[]), n)?;
-                }
-                (PrimBufAcc::F32(b), PhysicalType::FLOAT) => {
-                    let s = r
-                        .start
-                        .checked_mul(4)
-                        .ok_or_else(|| vortex_err!("offset overflow"))?;
-                    Self::append_le_slice(b, raw.get(s..).unwrap_or(&[]), n)?;
-                }
-                (PrimBufAcc::F64(b), PhysicalType::DOUBLE) => {
-                    let s = r
-                        .start
-                        .checked_mul(8)
-                        .ok_or_else(|| vortex_err!("offset overflow"))?;
-                    Self::append_le_slice(b, raw.get(s..).unwrap_or(&[]), n)?;
-                }
-                (PrimBufAcc::DecI32 { buf, .. }, PhysicalType::INT64) => {
-                    let s = r
-                        .start
-                        .checked_mul(8)
-                        .ok_or_else(|| vortex_err!("offset overflow"))?;
-                    Self::append_narrowed_le_i64_to_i32(buf, raw.get(s..).unwrap_or(&[]), n)?;
-                }
-                (PrimBufAcc::DecI32 { buf, .. }, PhysicalType::FIXED_LEN_BYTE_ARRAY) => {
-                    let s = r
-                        .start
-                        .checked_mul(fixed_w)
-                        .ok_or_else(|| vortex_err!("offset overflow"))?;
-                    PlainDecoder::append_be_bytes_to_i32_all_present(
-                        raw.get(s..).unwrap_or(&[]),
-                        fixed_w,
-                        n,
-                        buf,
-                    )?;
-                }
-                (PrimBufAcc::DecI64 { buf, .. }, PhysicalType::INT32) => {
-                    let s = r
-                        .start
-                        .checked_mul(4)
-                        .ok_or_else(|| vortex_err!("offset overflow"))?;
-                    Self::append_widened_le_i32_to_i64(buf, raw.get(s..).unwrap_or(&[]), n)?;
-                }
-                (PrimBufAcc::DecI64 { buf, .. }, PhysicalType::FIXED_LEN_BYTE_ARRAY) => {
-                    let s = r
-                        .start
-                        .checked_mul(fixed_w)
-                        .ok_or_else(|| vortex_err!("offset overflow"))?;
-                    PlainDecoder::append_be_bytes_to_i64_all_present(
-                        raw.get(s..).unwrap_or(&[]),
-                        fixed_w,
-                        n,
-                        buf,
-                    )?;
-                }
-                (PrimBufAcc::DecI128 { buf, .. }, PhysicalType::INT32) => {
-                    let s = r
-                        .start
-                        .checked_mul(4)
-                        .ok_or_else(|| vortex_err!("offset overflow"))?;
-                    Self::append_widened_le_i32_to_i128(buf, raw.get(s..).unwrap_or(&[]), n)?;
-                }
-                (PrimBufAcc::DecI128 { buf, .. }, PhysicalType::INT64) => {
-                    let s = r
-                        .start
-                        .checked_mul(8)
-                        .ok_or_else(|| vortex_err!("offset overflow"))?;
-                    Self::append_widened_le_i64_to_i128(buf, raw.get(s..).unwrap_or(&[]), n)?;
-                }
-                (PrimBufAcc::DecI128 { buf, .. }, PhysicalType::FIXED_LEN_BYTE_ARRAY) => {
-                    let s = r
-                        .start
-                        .checked_mul(fixed_w)
-                        .ok_or_else(|| vortex_err!("offset overflow"))?;
-                    PlainDecoder::append_be_bytes_to_i128_all_present(
-                        raw.get(s..).unwrap_or(&[]),
-                        fixed_w,
-                        n,
-                        buf,
-                    )?;
-                }
-                _ => return Ok(false),
-            }
-            added += n;
         }
-        self.append_all_valid_n(added);
-        self.logical_len += added;
+        if sel_len == 0 {
+            return Ok(true);
+        }
+
+        #[cfg(target_endian = "little")]
+        match (&mut self.buf, self.phys) {
+            (PrimBufAcc::I32(b) | PrimBufAcc::DecI32 { buf: b, .. }, PhysicalType::INT32) => {
+                Self::append_le_runs(b, raw, local_runs, sel_len, max_end)?;
+            }
+            (PrimBufAcc::U32(b), PhysicalType::INT32) => {
+                Self::append_le_runs(b, raw, local_runs, sel_len, max_end)?;
+            }
+            (PrimBufAcc::I64(b) | PrimBufAcc::DecI64 { buf: b, .. }, PhysicalType::INT64) => {
+                Self::append_le_runs(b, raw, local_runs, sel_len, max_end)?;
+            }
+            (PrimBufAcc::U64(b), PhysicalType::INT64) => {
+                Self::append_le_runs(b, raw, local_runs, sel_len, max_end)?;
+            }
+            (PrimBufAcc::F32(b), PhysicalType::FLOAT) => {
+                Self::append_le_runs(b, raw, local_runs, sel_len, max_end)?;
+            }
+            (PrimBufAcc::F64(b), PhysicalType::DOUBLE) => {
+                Self::append_le_runs(b, raw, local_runs, sel_len, max_end)?;
+            }
+            (PrimBufAcc::DecI32 { buf, .. }, PhysicalType::INT64) => {
+                Self::append_narrowed_le_i64_to_i32_runs(buf, raw, local_runs, sel_len, max_end)?;
+            }
+            (PrimBufAcc::DecI32 { buf, .. }, PhysicalType::FIXED_LEN_BYTE_ARRAY) => {
+                let max_byte = max_end
+                    .checked_mul(fixed_w)
+                    .ok_or_else(|| vortex_err!("Decimal FIXED_LEN_BYTE_ARRAY byte_len overflow"))?;
+                vortex_ensure!(
+                    raw.len() >= max_byte,
+                    "Truncated Decimal FIXED_LEN_BYTE_ARRAY({fixed_w}) page: need {max_byte}, have {}",
+                    raw.len()
+                );
+                buf.reserve(sel_len);
+                for r in local_runs {
+                    let n = r.len();
+                    if n > 0 {
+                        PlainDecoder::append_be_bytes_to_i32_all_present(
+                            &raw[(r.start * fixed_w)..],
+                            fixed_w,
+                            n,
+                            buf,
+                        )?;
+                    }
+                }
+            }
+            (PrimBufAcc::DecI64 { buf, .. }, PhysicalType::INT32) => {
+                Self::append_widened_le_i32_to_i64_runs(buf, raw, local_runs, sel_len, max_end)?;
+            }
+            (PrimBufAcc::DecI64 { buf, .. }, PhysicalType::FIXED_LEN_BYTE_ARRAY) => {
+                let max_byte = max_end
+                    .checked_mul(fixed_w)
+                    .ok_or_else(|| vortex_err!("Decimal FIXED_LEN_BYTE_ARRAY byte_len overflow"))?;
+                vortex_ensure!(
+                    raw.len() >= max_byte,
+                    "Truncated Decimal FIXED_LEN_BYTE_ARRAY({fixed_w}) page: need {max_byte}, have {}",
+                    raw.len()
+                );
+                buf.reserve(sel_len);
+                for r in local_runs {
+                    let n = r.len();
+                    if n > 0 {
+                        PlainDecoder::append_be_bytes_to_i64_all_present(
+                            &raw[(r.start * fixed_w)..],
+                            fixed_w,
+                            n,
+                            buf,
+                        )?;
+                    }
+                }
+            }
+            (PrimBufAcc::DecI128 { buf, .. }, PhysicalType::INT32) => {
+                Self::append_widened_le_i32_to_i128_runs(buf, raw, local_runs, sel_len, max_end)?;
+            }
+            (PrimBufAcc::DecI128 { buf, .. }, PhysicalType::INT64) => {
+                Self::append_widened_le_i64_to_i128_runs(buf, raw, local_runs, sel_len, max_end)?;
+            }
+            (PrimBufAcc::DecI128 { buf, .. }, PhysicalType::FIXED_LEN_BYTE_ARRAY) => {
+                let max_byte = max_end
+                    .checked_mul(fixed_w)
+                    .ok_or_else(|| vortex_err!("Decimal FIXED_LEN_BYTE_ARRAY byte_len overflow"))?;
+                vortex_ensure!(
+                    raw.len() >= max_byte,
+                    "Truncated Decimal FIXED_LEN_BYTE_ARRAY({fixed_w}) page: need {max_byte}, have {}",
+                    raw.len()
+                );
+                buf.reserve(sel_len);
+                for r in local_runs {
+                    let n = r.len();
+                    if n > 0 {
+                        PlainDecoder::append_be_bytes_to_i128_all_present(
+                            &raw[(r.start * fixed_w)..],
+                            fixed_w,
+                            n,
+                            buf,
+                        )?;
+                    }
+                }
+            }
+            _ => return Ok(false),
+        }
+        self.append_all_valid_n(sel_len);
+        self.logical_len += sel_len;
         Ok(true)
     }
 

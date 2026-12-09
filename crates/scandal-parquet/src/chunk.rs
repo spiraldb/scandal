@@ -1185,7 +1185,7 @@ impl ParquetRowGroupFieldTable {
                     self.shared_dicts.fallback_slot(leaf_idx),
                 )
                 .with_fast_dict_flag(self.shared_dicts.fast_dict_flag(leaf_idx))
-                .with_eager_dict(!allow_plan_dict);
+                .with_eager_dict(true);
                 return Ok(Arc::new(Plan::Leaf(Arc::new(chunk))));
             }
         }

@@ -1180,6 +1180,10 @@ impl ScandalExec {
                                     match fmt {
                                         ScandalFormat::Parquet => {
                                             let len = file_len.unwrap_or(0);
+                                            let skip_runtime_zones = dyn_cols.is_empty()
+                                                && rb_for_file.is_none()
+                                                && !is_topk_zone_order
+                                                && !one_zone;
                                             let mut builder =
                                                 ParquetPlanBuilder::new(sess.clone(), obj_id)
                                                     .with_dict_pushdown_cols(
@@ -1188,7 +1192,10 @@ impl ScandalExec {
                                                             &dict_extra,
                                                         ),
                                                     )
-                                                    .with_dynamic_zone_cols(dyn_cols);
+                                                    .with_dynamic_zone_cols(dyn_cols)
+                                                    .with_skip_runtime_zone_index(
+                                                        skip_runtime_zones,
+                                                    );
                                             let multi_rg_cached = matches!(
                                                 cached_item,
                                                 Some(CachedFileMetadata::Parquet {
@@ -1877,9 +1884,7 @@ impl ScandalExec {
             .open_plan_with_zone_cols_and_dyn_pruning(&dyn_field_ids, &[], false, &open_dyn, None)
             .await?;
 
-        let nvme_parquet_announce =
-            self.format == ScandalFormat::Parquet && !open_dyn.has_unresolved;
-        let should_announce = (is_cloud_coalesced || nvme_parquet_announce)
+        let should_announce = is_cloud_coalesced
             && self.limit.is_none()
             && self.zone_sort_order.is_none()
             && self.runtime_bloom.is_none()
