@@ -4203,6 +4203,7 @@ dependencies = [
  "vortex-layout",
  "vortex-mask",
  "vortex-metrics",
+ "vortex-parquet-variant",
  "vortex-pco",
  "vortex-scan",
  "vortex-sequence",
@@ -4404,6 +4405,7 @@ dependencies = [
 [[package]]
 name = "vortex-datafusion"
 version = "0.1.0"
+source = "git+https://github.com/vortex-data/vortex?rev=f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f#f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -4672,6 +4674,7 @@ dependencies = [
  "vortex-metrics",
  "vortex-session",
  "vortex-utils",
+ "wasm-bindgen-futures",
 ]
 
 [[package]]
@@ -4738,6 +4741,7 @@ dependencies = [
  "tokio",
  "tracing",
  "twox-hash",
+ "uuid",
  "vortex-array",
  "vortex-arrow",
  "vortex-btrblocks",

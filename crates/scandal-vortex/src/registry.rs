@@ -60,11 +60,16 @@ pub enum DictCacheKey {
     Layout(ObjectId, PinnedArcKey<dyn DynLayout>),
 }
 
+/// Per-key decode cell: the first worker to miss holds it while decoding outside the shard lock;
+/// concurrent workers wanting the same segment block on this cell only, never on the shard.
+type DecodeCell = Arc<Mutex<Option<ArrayRef>>>;
+
 #[derive(Debug, Default)]
 struct DecodedCacheShard {
     pinned: FxHashMap<DecodedSegmentKey, (ArrayRef, usize)>,
     transient: FxHashMap<DecodedSegmentKey, (ArrayRef, usize)>,
     fifo: VecDeque<DecodedSegmentKey>,
+    in_flight: FxHashMap<DecodedSegmentKey, DecodeCell>,
 }
 
 /// Sharded scan-scoped singleflight cache of decoded Vortex `FlatLayout` segment arrays,
@@ -275,61 +280,127 @@ impl DecodedSegmentCache {
     {
         let key = (object_id, segment_id);
         let shard_idx = Self::shard_idx(key);
-        let mut guard = self.shards[shard_idx].lock();
-        if let Some((existing, _)) = guard.pinned.get(&key) {
-            return Ok(existing.clone());
-        }
-        if let Some((existing, existing_bytes)) = guard.transient.get(&key) {
-            let cloned = existing.clone();
-            let bytes = *existing_bytes;
-            if pin && self.try_reserve_pinned(bytes) {
-                if let Some((moved, moved_bytes)) = guard.transient.remove(&key) {
-                    guard.fifo.retain(|&k| k != key);
-                    self.transient_bytes
-                        .fetch_sub(moved_bytes, Ordering::AcqRel);
-                    guard.pinned.insert(key, (moved, moved_bytes));
-                } else {
-                    self.pinned_bytes.fetch_sub(bytes, Ordering::AcqRel);
-                }
-            }
-            return Ok(cloned);
-        }
 
-        let decoded = decode()?;
+        // Phase 1 (shard lock, O(1)): serve a hit, or join/start the per-key decode flight.
+        let cell = {
+            let mut guard = self.shards[shard_idx].lock();
+            if let Some(hit) = self.lookup_locked(&mut guard, key, pin) {
+                return Ok(hit);
+            }
+            Arc::clone(guard.in_flight.entry(key).or_default())
+        };
+
+        // Phase 2 (per-key cell only): decode — possibly a full `Canonical` decompression — while
+        // other segments hashing to this shard proceed unblocked. A follower that waited on the
+        // cell reuses the leader's result; if the leader failed, the follower decodes itself.
+        let mut slot = cell.lock();
+        if let Some(done) = slot.as_ref() {
+            return Ok(done.clone());
+        }
+        let decoded = match decode() {
+            Ok(decoded) => decoded,
+            Err(err) => {
+                self.finish_flight(shard_idx, key, &cell);
+                return Err(err);
+            }
+        };
+        *slot = Some(decoded.clone());
+
+        // Phase 3 (shard lock): admit into a tier and retire the flight before followers resume.
+        let evicted = self.admit_locked(shard_idx, key, &cell, &decoded, pin);
+        drop(slot);
+        drop(evicted);
+        if self.transient_bytes.load(Ordering::Acquire) > self.transient_budget_bytes {
+            self.evict_overflow_across_shards(shard_idx);
+        }
+        Ok(decoded)
+    }
+
+    /// Returns a cached entry for `key` (promoting a transient hit into `pinned` when `pin`).
+    fn lookup_locked(
+        &self,
+        guard: &mut DecodedCacheShard,
+        key: DecodedSegmentKey,
+        pin: bool,
+    ) -> Option<ArrayRef> {
+        if let Some((existing, _)) = guard.pinned.get(&key) {
+            return Some(existing.clone());
+        }
+        let (existing, bytes) = guard.transient.get(&key)?;
+        let cloned = existing.clone();
+        let bytes = *bytes;
+        if pin && self.try_reserve_pinned(bytes) {
+            if let Some((moved, moved_bytes)) = guard.transient.remove(&key) {
+                guard.fifo.retain(|&k| k != key);
+                self.transient_bytes
+                    .fetch_sub(moved_bytes, Ordering::AcqRel);
+                guard.pinned.insert(key, (moved, moved_bytes));
+            } else {
+                self.pinned_bytes.fetch_sub(bytes, Ordering::AcqRel);
+            }
+        }
+        Some(cloned)
+    }
+
+    /// Removes `cell` from the shard's in-flight map if it is still the registered flight for `key`.
+    fn finish_flight(&self, shard_idx: usize, key: DecodedSegmentKey, cell: &DecodeCell) {
+        let mut guard = self.shards[shard_idx].lock();
+        if guard
+            .in_flight
+            .get(&key)
+            .is_some_and(|c| Arc::ptr_eq(c, cell))
+        {
+            guard.in_flight.remove(&key);
+        }
+    }
+
+    /// Inserts a freshly decoded segment into the pinned or transient tier and retires its flight,
+    /// returning FIFO-evicted arrays so the caller drops them outside the shard lock.
+    fn admit_locked(
+        &self,
+        shard_idx: usize,
+        key: DecodedSegmentKey,
+        cell: &DecodeCell,
+        decoded: &ArrayRef,
+        pin: bool,
+    ) -> Vec<ArrayRef> {
         let entry_bytes = usize::try_from(decoded.nbytes())
             .unwrap_or(usize::MAX)
             .max(1);
+        let mut guard = self.shards[shard_idx].lock();
+        if guard
+            .in_flight
+            .get(&key)
+            .is_some_and(|c| Arc::ptr_eq(c, cell))
+        {
+            guard.in_flight.remove(&key);
+        }
+        if guard.pinned.contains_key(&key) || guard.transient.contains_key(&key) {
+            return Vec::new();
+        }
         if pin && self.try_reserve_pinned(entry_bytes) {
             guard.pinned.insert(key, (decoded.clone(), entry_bytes));
-            return Ok(decoded);
+            return Vec::new();
         }
-
         if entry_bytes > self.transient_budget_bytes {
-            drop(guard);
-            return Ok(decoded);
+            return Vec::new();
         }
 
         self.transient_bytes
             .fetch_add(entry_bytes, Ordering::AcqRel);
-        let mut evicted_local: Vec<ArrayRef> = Vec::new();
+        let mut evicted: Vec<ArrayRef> = Vec::new();
         while self.transient_bytes.load(Ordering::Acquire) > self.transient_budget_bytes {
             let Some(oldest) = guard.fifo.pop_front() else {
                 break;
             };
             if let Some((old_arr, old_bytes)) = guard.transient.remove(&oldest) {
                 self.transient_bytes.fetch_sub(old_bytes, Ordering::AcqRel);
-                evicted_local.push(old_arr);
+                evicted.push(old_arr);
             }
         }
         guard.transient.insert(key, (decoded.clone(), entry_bytes));
         guard.fifo.push_back(key);
-        drop(guard);
-        drop(evicted_local);
-
-        if self.transient_bytes.load(Ordering::Acquire) > self.transient_budget_bytes {
-            self.evict_overflow_across_shards(shard_idx);
-        }
-        Ok(decoded)
+        evicted
     }
 
     fn evict_overflow_across_shards(&self, start_shard: usize) {

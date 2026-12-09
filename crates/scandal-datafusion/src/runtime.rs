@@ -6,7 +6,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use parking_lot::Mutex;
-use scandal::host::IoPumpMode;
 use scandal::{HostMemoryAccountant, IoLimits, ScanRuntime, ScanRuntimeBuilder};
 use vortex_error::{VortexResult, vortex_err};
 
@@ -48,21 +47,18 @@ impl DataFusionMemoryAccountant {
         })
     }
 
-    /// Builds a shareable [`ScanRuntime`] backed by `pool` (`budget_bytes` ceiling, `io_limits`,
-    /// and `pump_mode`).
+    /// Builds a shareable [`ScanRuntime`] backed by `pool` (`budget_bytes` ceiling and `io_limits`).
     #[must_use]
     pub fn build_runtime(
         pool: &Arc<dyn MemoryPool>,
         budget_bytes: usize,
         io_limits: IoLimits,
-        pump_mode: IoPumpMode,
     ) -> Arc<ScanRuntime> {
         let accountant = Self::new(pool, "ScanRuntime");
         ScanRuntimeBuilder::new()
             .with_memory_budget_bytes(budget_bytes)
             .with_accountant(accountant)
             .with_io_limits(io_limits)
-            .with_pump_mode(pump_mode)
             .build()
     }
 
@@ -122,7 +118,6 @@ mod tests {
     use object_store::path::Path as ObjectPath;
     use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
     use parquet::arrow::ArrowWriter;
-    use scandal::host::IoPumpMode;
     use scandal::io::{CoalesceConfig, IoLimits};
 
     use super::DataFusionMemoryAccountant;
@@ -154,7 +149,6 @@ mod tests {
             &pool,
             8 * 1024 * 1024,
             IoLimits::object_storage(),
-            IoPumpMode::SharedRuntime,
         );
 
         let cfg = ScandalTableConfig::new().with_runtime(Arc::clone(&rt));

@@ -101,8 +101,8 @@ jobs:
         if: always() && runner.environment == 'self-hosted'
         run: sccache --show-stats
 
-  # scandal-duckdb and vortex-duckdb are their own workspaces (each with its own Cargo.lock), kept
-  # out of the main one because they link DuckDB. They share one target dir here.
+  # scandal-duckdb is its own workspace (with its own Cargo.lock), kept out of the main one
+  # because it links DuckDB.
   duckdb:
     name: DuckDB extension
     runs-on: >-
@@ -128,10 +128,6 @@ jobs:
         run: >-
           cargo nextest run --config-file "$NEXTEST_CONFIG" --profile ci --cargo-profile ci --locked
           --manifest-path crates/scandal-duckdb/Cargo.toml
-      - name: Tests (vortex-duckdb)
-        run: >-
-          cargo nextest run --config-file "$NEXTEST_CONFIG" --profile ci --cargo-profile ci --locked
-          --manifest-path crates/vortex-duckdb/Cargo.toml --lib
       - name: Compiler cache stats
         if: always() && runner.environment == 'self-hosted'
         run: sccache --show-stats

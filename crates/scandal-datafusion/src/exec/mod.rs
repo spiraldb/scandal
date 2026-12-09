@@ -935,7 +935,7 @@ impl ScandalExec {
             } else {
                 let (io_driver, _) = register_storage_objects(&self.storage, &scheduler, coalesce)
                     .map_err(vortex_to_df_err)?;
-                SharedIoPump::new(Arc::clone(&scheduler), io_driver, self.config.io_pump_mode)
+                SharedIoPump::new(Arc::clone(&scheduler), io_driver)
             };
             let empty_plan = Arc::new(Plan::Leaf(Arc::new(EmptyVortexLeaf {
                 dtype: schema_fallback_dtype,
@@ -980,11 +980,7 @@ impl ScandalExec {
                     } else {
                         let (io_driver, reg_parts) =
                             register_mixed_partitions(store, partitions, &scheduler, coalesce);
-                        let pump = SharedIoPump::new(
-                            Arc::clone(&scheduler),
-                            io_driver,
-                            self.config.io_pump_mode,
-                        );
+                        let pump = SharedIoPump::new(Arc::clone(&scheduler), io_driver);
                         (pump, reg_parts)
                     };
                     let filter_mask = eligible_dict_pushdown_cols_with_extra(
@@ -1137,11 +1133,7 @@ impl ScandalExec {
                         let (io_driver, obj_specs) =
                             register_storage_objects(&self.storage, &scheduler, coalesce)
                                 .map_err(vortex_to_df_err)?;
-                        let pump = SharedIoPump::new(
-                            Arc::clone(&scheduler),
-                            io_driver,
-                            self.config.io_pump_mode,
-                        );
+                        let pump = SharedIoPump::new(Arc::clone(&scheduler), io_driver);
                         (pump, obj_specs)
                     };
                     let is_cloud_storage = !self.storage.is_local();
@@ -1682,11 +1674,7 @@ impl ScandalExec {
                     ));
                     let io_driver: Arc<dyn scandal::host::HostIoDriver> =
                         Arc::clone(&driver) as Arc<dyn scandal::host::HostIoDriver>;
-                    let pump = SharedIoPump::new(
-                        Arc::clone(scheduler),
-                        io_driver,
-                        self.config.io_pump_mode,
-                    );
+                    let pump = SharedIoPump::new(Arc::clone(scheduler), io_driver);
                     (pump, Some(driver))
                 };
 
@@ -1784,11 +1772,7 @@ impl ScandalExec {
                     let (io_driver, obj_specs) =
                         register_storage_objects(&self.storage, scheduler, coalesce)
                             .map_err(vortex_to_df_err)?;
-                    let pump = SharedIoPump::new(
-                        Arc::clone(scheduler),
-                        io_driver,
-                        self.config.io_pump_mode,
-                    );
+                    let pump = SharedIoPump::new(Arc::clone(scheduler), io_driver);
                     (pump, obj_specs)
                 };
                 let total = obj_specs.len().min(files.len());

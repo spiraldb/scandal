@@ -1,6 +1,6 @@
 //! Host Query Engine Embedding Kit ($M \times N \to M + N$):
-//! - [`SharedIoPump`] & [`IoPumpMode`]: Multi-partition `IoScheduler` pump (`SharedRuntime` vs
-//!   CPU-starvation-immune `DedicatedThread`) with RAII partition leases and [`IoPumpMetrics`] wake-lag diagnostics.
+//! - [`SharedIoPump`]: Multi-partition `IoScheduler` pump on the host's Tokio runtime with RAII
+//!   partition leases and [`IoPumpMetrics`] wake-lag diagnostics.
 //! - `PartitionStream` (`#[cfg(feature = "arrow")]`): Zero-alloc-per-poll per-partition
 //!   `futures::Stream<Item = VortexResult<RecordBatch>>` for DataFusion `ExecutionPlan::execute(partition)`.
 //! - `RecordBatchStream` (`#[cfg(feature = "arrow")]`): Single-stream multi-worker async `RecordBatch` stream.
@@ -28,7 +28,7 @@ pub use io_driver::{
 pub use lease::{SharedScanLease, StreamLease};
 #[cfg(feature = "arrow")]
 pub use partition_stream::PartitionStream;
-pub use shared_pump::{IoPumpMetrics, IoPumpMode, SharedIoPump};
+pub use shared_pump::{IoPumpMetrics, SharedIoPump};
 #[cfg(feature = "arrow")]
 pub use stream::RecordBatchStream;
 #[cfg(feature = "arrow")]

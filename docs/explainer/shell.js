@@ -2,7 +2,7 @@
 // Classic script, no network. Needs data.js and glossary.js (+ glossary/*.js) loaded first.
 //
 // On DOMContentLoaded it: renders the top bar (brand + chapter links, a native <select> below 900px),
-// renders glossary.html and the index chapter list, resolves data-num and data-label, adds Internals
+// renders glossary.html (terms by group, each with the chapter that defines it) and the index chapter list, resolves data-num and data-label, adds Internals
 // eyebrows, renders Q6 thread tables, checks in-code crate labels, wraps h2/h3 in self-links,
 // builds the TOC, wires term popovers and renders the prev/next footer.
 // Light appearance only (owner decision 2026-12-04): no appearance switch, no sp:appearance event.
@@ -11,27 +11,27 @@
 
   var CHAPTERS = [
     { id: "index", n: 0, href: "index.html", short: "Overview", title: "A scan engine is a layer",
-      promise: "What a scan engine is, the one query this explainer follows, and where to start for your background." },
+      promise: "What a scan engine is and whether it pays." },
     { id: "why", n: 1, href: "why.html", short: "Why", title: "The boundary between engine and table is deep",
-      promise: "Why the operators that sit on a scan belong below the engine, and why every engine builds its own scanner for every format today." },
+      promise: "Why the operators on top of a scan belong in one layer below every engine." },
     { id: "vortex", n: 2, href: "vortex.html", short: "Vortex", title: "Vortex keeps data compressed until the engine needs a vector",
-      promise: "What Vortex is, and the properties that make it a scan engine's working format rather than one more file format." },
+      promise: "Why the scan computes on compressed arrays, and what Parquet keeps and loses." },
     { id: "interface", n: 3, href: "interface.html", short: "Interface", title: "The engine sends a request down and a format sends a plan up",
-      promise: "The operators an engine pushes down, the plan a format lowers into, and what comes back, in enough detail to embed or extend." },
+      promise: "What the engine asks for, how a format describes itself, and who does the I/O." },
     { id: "plan", n: 4, href: "plan.html", short: "Planning", title: "Statistics prove zones out, and sometimes in",
-      promise: "How statistics and runtime filters prove each conjunct false or true on zones and rows, and what each proof lets the scan skip: reads, filter work, or the whole aggregate." },
-    { id: "execution", n: 5, href: "execution.html", short: "Execution", title: "Workers claim morsels, filter first, and decode last",
-      promise: "How surviving row ranges become batches: morsels sized by the medium, a window of reads kept in flight, stealing without a coordinator, and filter columns read before projected ones." },
+      promise: "How statistics prove zones out, and in, and what each proof saves." },
+    { id: "execution", n: 5, href: "execution.html", short: "Execution", title: "Workers share the work, filter first, and decode last",
+      promise: "How surviving rows become batches: shared work, filter first, decode last." },
     { id: "io", n: 6, href: "io.html", short: "I/O", title: "The core never reads; it schedules",
-      promise: "How thousands of small wanted byte ranges become a handful of requests under a memory bound, and why the engine's runtime performs them." },
+      promise: "How thousands of wanted byte ranges become a handful of requests." },
     { id: "patterns", n: 7, href: "patterns.html", short: "Patterns", title: "Probes, merges and deletes run on the same core",
-      promise: "Point lookups, sorted probes, merges, deletes and splits, each as the request it takes, what it reuses, and what is new." },
+      promise: "Semi-join probes, merges and deletes on the same plan." },
     { id: "evidence", n: 8, href: "evidence.html", short: "Evidence", title: "What was measured, how, and what was not",
-      promise: "Every number in the explainer with its method, so a reader can judge it or reproduce it." },
-    { id: "matrix", n: 9, href: "matrix.html", short: "Capabilities", title: "Host engines and format capabilities",
-      promise: "Side-by-side grids of what each host engine and storage format supports today, opt-in, or planned." },
+      promise: "Where the time goes, the results and losses, and what was simulated." },
+    { id: "matrix", n: null, href: "matrix.html", short: "Appendix", title: "What runs where today",
+      promise: "Which mechanisms run by default, opt-in, only in tests, or not yet, per engine and format." },
     { id: "glossary", n: null, href: "glossary.html", short: "Glossary", title: "Terms",
-      promise: "Every term, where it is defined, and where each piece of code lives today and where it is going." }
+      promise: "Every term and where it is defined." }
   ];
 
   var BRAND = "ScanDAL";
@@ -177,7 +177,7 @@
 
   function stageNumbers(st) {
     return (st.numbers || []).map(function (n) {
-      return '<span class="tag-' + n.tag.toLowerCase() + '" title="' + { M: "measured", D: "derived", I: "illustrative" }[n.tag] + '">' + n.tag + "</span>" + esc(n.text);
+      return '<span title="' + { M: "measured", D: "derived", I: "illustrative" }[n.tag] + '">' + esc(n.text) + "</span>";
     }).join("; ");
   }
   function renderThreadTables() {
@@ -228,23 +228,16 @@
 
   // ---------- Glossary page ----------
   function groupTitle(id) { var g = (GL().groups || []).filter(function (x) { return x.id === id; })[0]; return g ? g.title : id; }
+  // "Chapter N" for an entry whose `where` is a numbered chapter; "" otherwise (no label is shown).
   function whereLink(entry) {
     var href = entry.where || "";
     var file = href.split("#")[0];
     var c = CHAPTERS.filter(function (x) { return x.href === file; })[0];
-    if (!c) return "";
-    return '<a href="' + esc(href) + '">' + esc(chapterName(c) + " · " + c.short) + "</a>";
+    if (!c || !c.n) return "";
+    return '<a href="' + esc(href) + '">Chapter ' + c.n + "</a>";
   }
   function renderGlossaryPage() {
     if (current() !== "glossary") return;
-    var map = document.getElementById("crate-map-table");
-    if (map) {
-      var rows = (D().crateMap || []).map(function (r) {
-        return '<tr><td data-th="Today"><code>' + esc(r.today) + '</code></td><td data-th="Upstream home">' + esc(r.upstream) +
-          '</td><td data-th="Label"><code>' + esc(r.label) + '</code></td><td data-th="Status">' + esc(r.status) + "</td></tr>";
-      }).join("");
-      map.innerHTML = '<table class="tbl stack"><thead><tr><th>Today (scandal repository)</th><th>Upstream home</th><th>Label in code citations</th><th>Status</th></tr></thead><tbody>' + rows + "</tbody></table>";
-    }
     var host = document.getElementById("glossary-terms");
     if (!host) return;
     var G = GL();
@@ -257,19 +250,11 @@
       inGroup.forEach(function (s) {
         var e = G[s];
         dl.appendChild(h("dt", { id: "g-" + s }, esc(e.term)));
-        var meta = [whereLink(e) ? "Defined in " + whereLink(e) : "", e.code ? "In the code: <code>" + esc(e.code) + "</code>" : ""].filter(Boolean).join(" · ");
+        var meta = whereLink(e) ? "Defined in " + whereLink(e) : "";
         dl.appendChild(h("dd", {}, (e.def ? esc(e.def) : '<span class="g-pending">Definition pending.</span>') + (meta ? '<span class="g-meta">' + meta + "</span>" : "")));
       });
       host.appendChild(dl);
     });
-    var typed = slugs.filter(function (s) { return G[s].code; }).sort(function (a, b) { return G[a].code.localeCompare(G[b].code); });
-    if (typed.length) {
-      host.appendChild(h("h2", { id: "g-types" }, "Types in the code"));
-      host.appendChild(h("p", {}, "Each Rust name used in the explainer, and the plain term the main line uses for it."));
-      var rows2 = typed.map(function (s) { return '<tr><td data-th="In the code"><code>' + esc(G[s].code) + '</code></td><td data-th="Term"><a href="#g-' + s + '">' + esc(G[s].term) + "</a></td></tr>"; }).join("");
-      var wrap = h("div", { "class": "tbl-scroll" }, '<table class="tbl stack"><thead><tr><th>In the code</th><th>Term</th></tr></thead><tbody>' + rows2 + "</tbody></table>");
-      host.appendChild(wrap);
-    }
   }
 
   // ---------- Headings, TOC ----------
@@ -334,7 +319,7 @@
       var c = chapter(e.chapter);
       var def = e.def || (c ? "Defined in " + chapterName(c) + "." : "");
       pop.innerHTML = '<span class="pop-term">' + esc(e.term) + "</span>" + esc(def) +
-        (c && e.def ? '<span class="pop-where">' + esc(chapterName(c) + " · " + c.short) + "</span>" : "");
+        (c && e.def ? '<span class="pop-where">' + esc(chapterName(c)) + "</span>" : "");
       pop.style.left = "0px"; pop.style.top = "0px";
       pop.setAttribute("data-open", "");
       var r = a.getBoundingClientRect();

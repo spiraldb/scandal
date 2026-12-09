@@ -621,6 +621,8 @@ pub struct ParquetMetadataLoader {
     object_id: ObjectId,
     file_len: u64,
     tail_prefetch_bytes: u64,
+    /// Footer tail bytes already read while resolving the object's length.
+    prefetched_tail: Option<(Range<u64>, Bytes)>,
 }
 
 impl ParquetMetadataLoader {
@@ -643,7 +645,63 @@ impl ParquetMetadataLoader {
             object_id,
             file_len,
             tail_prefetch_bytes: tail,
+            prefetched_tail: None,
         }
+    }
+
+    /// A loader for an object whose length may not be known yet.
+    ///
+    /// When the scheduler doesn't know the length, one suffix read of
+    /// [`Self::DEFAULT_TAIL_PREFETCH`] bytes resolves it, and those bytes become the footer tail,
+    /// so the footer still costs a single round trip.
+    pub async fn resolve(object_id: ObjectId, io: &mut IoCx<'_>) -> VortexResult<Self> {
+        if let Some(len) = io.scheduler().object_len(object_id) {
+            return Ok(Self::new(object_id, len));
+        }
+        let tail_len = u32::try_from(Self::DEFAULT_TAIL_PREFETCH).unwrap_or(u32::MAX);
+        let mut builder = ReadBatchBuilder::with_capacity(1);
+        let _ = builder.add_fetch(ReadTarget::new(object_id, ByteRead::suffix(tail_len)));
+        let batch = io.session_mut().submit_batch(builder, Priority::Pioneer);
+        let scheduler = Arc::clone(io.scheduler());
+        scheduler.flush(io.session_mut(), None);
+        let mut handles = std::future::poll_fn(|cx| {
+            loop {
+                match batch.poll() {
+                    ReadBatchStep::Ready(res) => return std::task::Poll::Ready(res),
+                    ReadBatchStep::Blocked(waiter) => {
+                        if !waiter.register(cx.waker().clone()) {
+                            return std::task::Poll::Pending;
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .map_err(|e| vortex_err!("{e}"))?;
+        let file_len = scheduler
+            .object_len(object_id)
+            .ok_or_else(|| vortex_err!("Parquet suffix read did not resolve the object length"))?;
+        let tail = handles
+            .pop()
+            .and_then(|handle| handle.as_host_opt().cloned())
+            .ok_or_else(|| vortex_err!("expected a host buffer for the Parquet footer tail"))?;
+        let tail = tail.into_bytes();
+        let start = file_len.saturating_sub(tail.len() as u64);
+        let mut loader = Self::new(object_id, file_len);
+        loader.prefetched_tail = Some((start..file_len, tail));
+        Ok(loader)
+    }
+
+    /// The object this loader reads.
+    #[must_use]
+    pub const fn object_id(&self) -> ObjectId {
+        self.object_id
+    }
+
+    /// The object's length in bytes.
+    #[must_use]
+    pub const fn file_len(&self) -> u64 {
+        self.file_len
     }
 
     /// Configures the speculative footer tail prefetch window (`0` disables speculative tail read).
@@ -668,7 +726,12 @@ impl ParquetMetadataLoader {
             .with_page_index_policy(PageIndexPolicy::Skip);
 
         let mut cached_tail = None;
-        if self.tail_prefetch_bytes > 0 && self.file_len >= 8 {
+        if let Some((tail_range, bytes)) = &self.prefetched_tail {
+            cached_tail = Some((tail_range.clone(), bytes.clone()));
+            decoder
+                .push_range(tail_range.clone(), bytes.clone())
+                .map_err(pq_err)?;
+        } else if self.tail_prefetch_bytes > 0 && self.file_len >= 8 {
             let tail_len = self.tail_prefetch_bytes.min(self.file_len);
             let tail_range = (self.file_len - tail_len)..self.file_len;
             let scheduler = Arc::clone(io.scheduler());
@@ -968,7 +1031,9 @@ impl ParquetMetadataLoader {
 /// until `Scout` / `Splitter` expansion.
 #[derive(Debug)]
 pub struct ParquetLazyFileNode {
-    loader: ParquetMetadataLoader,
+    object_id: ObjectId,
+    /// `None` until the object's length is known; resolved on expansion.
+    loader: Option<ParquetMetadataLoader>,
     row_count: u64,
     dtype: DType,
     conjuncts: Arc<[CompiledConjunct]>,
@@ -986,8 +1051,29 @@ impl ParquetLazyFileNode {
         session: VortexSession,
     ) -> Self {
         Self {
-            loader,
+            object_id: loader.object_id,
+            loader: Some(loader),
             row_count,
+            dtype,
+            conjuncts,
+            session,
+        }
+    }
+
+    /// A lazy file whose length and row count are not known yet, as for a file in a listing. The
+    /// length is resolved on expansion with the footer's first read; until then the node reports
+    /// zero rows. `dtype` must be the file's schema.
+    #[must_use]
+    pub fn with_unknown_len(
+        object_id: ObjectId,
+        dtype: DType,
+        conjuncts: Arc<[CompiledConjunct]>,
+        session: VortexSession,
+    ) -> Self {
+        Self {
+            object_id,
+            loader: None,
+            row_count: 0,
             dtype,
             conjuncts,
             session,
@@ -1034,16 +1120,42 @@ impl LazyNode for ParquetLazyFileNode {
             let sub_scope = scheduler.scope();
             let mut sub_sess = scheduler.session(&sub_scope);
             let mut sub_io = IoCx::new(&scheduler, &mut sub_sess, Some(&sub_scope));
-            let (meta, schema_map, surviving_rgs) = self
-                .loader
+            let loader = match &self.loader {
+                Some(loader) => loader.clone(),
+                None => ParquetMetadataLoader::resolve(self.object_id, &mut sub_io).await?,
+            };
+            let (meta, schema_map, surviving_rgs) = loader
                 .load_pruned(&cols, &self.conjuncts, &self.session, &mut sub_io)
                 .await?;
-            ParquetPlanBuilder::new(self.session.clone(), self.loader.object_id)
-                .with_file_len(self.loader.file_len)
+            // A listed file's schema was taken from another file: hold it to that schema.
+            if self.loader.is_none() {
+                vortex_ensure!(
+                    matches_table_schema(schema_map.vortex_dtype(), &self.dtype),
+                    "Parquet file schema {} does not match the table schema {}",
+                    schema_map.vortex_dtype(),
+                    self.dtype
+                );
+            }
+            ParquetPlanBuilder::new(self.session.clone(), loader.object_id)
+                .with_file_len(loader.file_len)
                 .with_surviving_row_groups(surviving_rgs)
                 .with_conjuncts(self.conjuncts.to_vec())
                 .build_pruned_with_schema_map(meta, schema_map, &mut sub_io)
                 .await
         })
     }
+}
+
+/// Whether a file's pruned schema fits the table's: the same columns by name, and the same type
+/// for every column the file decodes. A pruned schema types the columns it skips as `Null`.
+fn matches_table_schema(file: &DType, table: &DType) -> bool {
+    let (Some(file), Some(table)) = (file.as_struct_fields_opt(), table.as_struct_fields_opt())
+    else {
+        return file == table;
+    };
+    file.names() == table.names()
+        && file
+            .fields()
+            .zip(table.fields())
+            .all(|(file, table)| matches!(file, DType::Null) || file == table)
 }

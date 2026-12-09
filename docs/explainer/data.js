@@ -371,8 +371,6 @@
     "micro.readbatch_allocs_after": c("9", "allocations", { scale: "ReadBatch", storage: MEM, src: NOTES + " :: `1,677 → 9` allocations" }),
     "micro.readbatch_before_ms": c("2.21", "ms", { scale: "ReadBatch", storage: MEM, src: NOTES + " :: **`2.21 ms → 302 µs`" }),
     "micro.readbatch_after_us": c("302", "µs", { scale: "ReadBatch", storage: MEM, src: NOTES + " :: `2.21 ms → 302 µs`" }),
-    "pump.dedicated_ratio": c("1.08–1.23", "x", { scale: "DataFusion, CPU-saturated queries", storage: NVME, baseline: "shared runtime", src: NOTES + " :: beats `SharedRuntime` by **`1.08×–1.23×`**", note: "Wave-log run." }),
-    "pump.oversub_ratio": c("1.34–3.20", "x", { scale: "DataFusion, external CPU oversubscription", storage: NVME, baseline: "shared runtime", src: CAP + " :: (`1.34×–3.20×` faster under CPU saturation)" }),
     "fault.requests": c("580", "HTTP requests", { scale: "loopback fault test", machine: "", tag: "M", src: BENCH + " :: across 580 requests" }),
     "fault.retries_ratio": c("10.7–16", "x", { scale: "4 reader queries, TCP resets every 7th request", storage: "loopback HTTP with reset injection", baseline: "parquet-rs", src: BENCH + " :: **10.7×–16×** fewer total retries" }),
     "fault.resets": c("82", "resets", { scale: "580 HTTP requests", storage: "loopback HTTP with reset injection", src: BENCH + " :: **82 / 82** resets recovered cleanly" }),
@@ -502,10 +500,10 @@
         paths: ["crates/scandal-parquet/"] },
       { label: "experimental", today: "crates/scandal-iceberg, crates/scandal-orc, crates/scandal-duckdb-format", upstream: "experimental lowerings outside the core", status: "experimental",
         paths: ["crates/scandal-iceberg/", "crates/scandal-orc/", "crates/scandal-duckdb-format/"] },
-      { label: "vortex-datafusion", today: "crates/scandal-datafusion (plus the vendored crates/vortex-datafusion)", upstream: "vortex-datafusion", status: "being upstreamed",
-        paths: ["crates/scandal-datafusion/", "crates/vortex-datafusion/"] },
-      { label: "vortex-duckdb", today: "crates/scandal-duckdb (plus the vendored crates/vortex-duckdb)", upstream: "vortex-duckdb", status: "being upstreamed",
-        paths: ["crates/scandal-duckdb/", "crates/vortex-duckdb/"] },
+      { label: "vortex-datafusion", today: "crates/scandal-datafusion", upstream: "vortex-datafusion", status: "being upstreamed",
+        paths: ["crates/scandal-datafusion/"] },
+      { label: "vortex-duckdb", today: "crates/scandal-duckdb", upstream: "vortex-duckdb", status: "being upstreamed",
+        paths: ["crates/scandal-duckdb/"] },
       { label: "scandal-ffi", today: "crates/scandal-ffi (C ABI over the Arrow C Data and Stream interfaces; include/scandal.h)", upstream: "none yet: tests are its only consumer", status: "experimental",
         paths: ["crates/scandal-ffi/"] },
       { label: "upstream gap", today: "docs/UPSTREAM_VORTEX.md (function properties, float pruning without nan_count, buffer detach, wide-footer O(N))", upstream: "vortex-expr / vortex-buffer / vortex-file", status: "proposed upstream",
@@ -525,14 +523,12 @@
       { id: "datafusion", name: "DataFusion", status: "live", series: 1, crate: "scandal-datafusion",
         note: "Live. ScandalTableProvider and ScandalExec read every format and produced every headline DataFusion number. Optimizer rules (aggregate and single-key group-by pushdown, unnest, nested field projection, top-K zone order, and sorted-probe join with the probe feature) are opt-in through register_scandal_rules; no headline sweep installs them, the rule benchmarks and the 7-query runtime do. Sort elimination, reverse scan, top-K late materialization and runtime Bloom pushdown are installed only by tests (register_scandal_new_rules). A second path rewrites upstream vortex-datafusion scans into ScanDAL scans and is installed only by tests.",
         adapters: [
-          { id: "scandal-datafusion", crate: "scandal-datafusion", status: "live", note: "ScandalTableProvider / ScandalExec, multi-format; rules opt-in." },
-          { id: "vortex-datafusion-v3", crate: "scandal-datafusion (vortex_opt)", status: "test-only", note: "scandal-datafusion's vortex_opt module rewrites the vendored vortex-datafusion VortexSource into a ScanDAL source; only tests install it." }
+          { id: "scandal-datafusion", crate: "scandal-datafusion", status: "live", note: "ScandalTableProvider / ScandalExec, multi-format; rules opt-in." }
         ] },
-      { id: "duckdb", name: "DuckDB", status: "live", series: 2, crate: "scandal-duckdb, vortex-duckdb",
-        note: "Two adapters. scandal-duckdb is a library that registers table functions scandal_parquet, scandal_vortex and scandal_duckdb on a connection, with projection pushdown and a string filter parameter, its own HTTP range driver, and encoding-preserving export. It has no dynamic filters, aggregates or unnest. vortex-duckdb is the vendored upstream extension with the ScanDAL V3 path, which is opt-in (default scan mode is V1); V3 adds filter, dynamic-filter and ungrouped aggregate pushdown, and unnest needs V3Opt. The 5-way suites use scandal-duckdb; the full SQL suites use vortex-duckdb at V3Opt.",
+      { id: "duckdb", name: "DuckDB", status: "live", series: 2, crate: "scandal-duckdb",
+        note: "One integration. scandal_vortex, scandal_parquet and scandal_duckdb run on DuckDB's native table scan, read through DuckDB's FileSystem (remote paths need httpfs) and take its filter, projection and complex-filter pushdown; each query is one plan over lazily opened files; only Vortex footers are reused across queries. read_vortex selects the V1/V2/V3/V3+opt scan engine.",
         adapters: [
-          { id: "scandal-duckdb", crate: "scandal-duckdb", status: "live", note: "String filters and row_limit, own HTTP driver, one process-wide ScanRuntime (256 MiB budget, 64 MiB block cache, one pump)." },
-          { id: "vortex-duckdb", crate: "vortex-duckdb", status: "opt-in", note: "V3 path through VORTEX_SCAN=v3 or set_scan_mode; V1 is the default." }
+          { id: "scandal-duckdb", crate: "scandal-duckdb", status: "live", note: "Native table scan over every format; per-query scheduler, no cross-query cache." }
         ] },
       { id: "clickhouse", name: "ClickHouse", status: "not-built", series: 3 },
       { id: "spark-trino", name: "Spark / Trino", status: "not-built", series: 4 },
@@ -557,10 +553,10 @@
         // Stage `what` texts are neutral placeholders; chapter writers refine them. Stages follow chapter order.
         stages: [
           { n: 0, title: "Request", chapters: ["why", "interface"],
-            what: "What the host asks the scan for: the columns it needs, the filters it can push down, and what stays with the host.",
+            what: "What the engine asks the scan for: the columns it needs, the filters it can push down, and what stays with the engine.",
             numbers: [{ tag: "D", key: "q6.columns_touched", text: "4 of 15 columns touched" }] },
           { n: 1, title: "File and plan", chapters: ["vortex", "interface"],
-            what: "How the file is opened and described to the engine, and what the format's lowerer produces for it.",
+            what: "How the format describes the file as a plan.",
             numbers: [{ tag: "D", key: "q6.rows", text: "6,000,008 rows" }, { tag: "D", key: "q6.rg.total", text: "Parquet: 7 row groups of up to 1,000,000" }, { tag: "D", key: "q6.zones.total", text: "Vortex: 733 zones of 8,192 rows" }] },
           { n: 2, title: "Pruning", chapters: ["plan"],
             what: "Which parts of the file the filters rule out from statistics before any column data is read.",
@@ -569,7 +565,7 @@
             what: "In what order the surviving columns are decoded and how each filter narrows the rows that reach the next column.",
             numbers: [{ tag: "D", key: "q6.date_pct", text: "15.2% pass the date filter" }, { tag: "D", key: "q6.disc_pct", text: "27.3% pass discount" }, { tag: "D", key: "q6.qty_pct", text: "about 46% pass quantity" }, { tag: "D", key: "q6.rows_out_pct", text: "about 1.9% of rows out" }] },
           { n: 4, title: "I/O schedule", chapters: ["io"],
-            what: "Which byte ranges are announced and demanded, how the scheduler merges them, and how many requests reach storage.",
+            what: "Which byte ranges are announced and fetched, how the scheduler merges them, and how many requests reach storage.",
             numbers: [{ tag: "M", key: "q6.s3.scandal_vx.gets", text: "6 GETs on the Vortex file" }, { tag: "M", key: "q6.s3.scandal_pq.gets", text: "8 GETs on the Parquet file" }, { tag: "M", key: "q6.s3.df_parquet.gets", text: "4 GETs for DataFusion Parquet" }] },
           { n: 5, title: "Result", chapters: ["index", "evidence"],
             what: "What the host receives and how the end-to-end time compares with the baseline and with the other file format.",

@@ -49,7 +49,7 @@ use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use scandal::budget::SegmentBudget;
 use scandal::compile::Blueprint;
-use scandal::host::{IoPumpMode, LocalFileDriver, PartitionStream, SharedIoPump};
+use scandal::host::{LocalFileDriver, PartitionStream, SharedIoPump};
 use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::plan::{ColMask, FieldId, IoCx, Plan, and_collect, col, gt_eq, lit, lt, lt_eq};
 use scandal::scan::{OrderMode, Scan};
@@ -708,84 +708,28 @@ impl CliArgs {
 enum EngineSpec {
     DfParquet,
     VortexDf,
-    ScandalParquet { budget_mib: usize, mode: IoPumpMode },
-    ScandalVortex { budget_mib: usize, mode: IoPumpMode },
+    ScandalParquet { budget_mib: usize },
+    ScandalVortex { budget_mib: usize },
 }
 
 impl EngineSpec {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 6] = [
         Self::DfParquet,
         Self::VortexDf,
-        Self::ScandalParquet {
-            budget_mib: 64,
-            mode: IoPumpMode::SharedRuntime,
-        },
-        Self::ScandalParquet {
-            budget_mib: 64,
-            mode: IoPumpMode::DedicatedThread,
-        },
-        Self::ScandalParquet {
-            budget_mib: 128,
-            mode: IoPumpMode::SharedRuntime,
-        },
-        Self::ScandalParquet {
-            budget_mib: 128,
-            mode: IoPumpMode::DedicatedThread,
-        },
-        Self::ScandalVortex {
-            budget_mib: 64,
-            mode: IoPumpMode::SharedRuntime,
-        },
-        Self::ScandalVortex {
-            budget_mib: 64,
-            mode: IoPumpMode::DedicatedThread,
-        },
-        Self::ScandalVortex {
-            budget_mib: 128,
-            mode: IoPumpMode::SharedRuntime,
-        },
-        Self::ScandalVortex {
-            budget_mib: 128,
-            mode: IoPumpMode::DedicatedThread,
-        },
+        Self::ScandalParquet { budget_mib: 64 },
+        Self::ScandalParquet { budget_mib: 128 },
+        Self::ScandalVortex { budget_mib: 64 },
+        Self::ScandalVortex { budget_mib: 128 },
     ];
 
     const fn label(self) -> &'static str {
         match self {
             Self::DfParquet => "df-parquet",
             Self::VortexDf => "vortex-datafusion",
-            Self::ScandalParquet {
-                budget_mib: 64,
-                mode: IoPumpMode::SharedRuntime,
-            } => "scandal-pq(64M,sh)",
-            Self::ScandalParquet {
-                budget_mib: 64,
-                mode: IoPumpMode::DedicatedThread,
-            } => "scandal-pq(64M,de)",
-            Self::ScandalParquet {
-                budget_mib: 128,
-                mode: IoPumpMode::SharedRuntime,
-            } => "scandal-pq(128M,sh)",
-            Self::ScandalParquet {
-                budget_mib: 128,
-                mode: IoPumpMode::DedicatedThread,
-            } => "scandal-pq(128M,de)",
-            Self::ScandalVortex {
-                budget_mib: 64,
-                mode: IoPumpMode::SharedRuntime,
-            } => "scandal-vx(64M,sh)",
-            Self::ScandalVortex {
-                budget_mib: 64,
-                mode: IoPumpMode::DedicatedThread,
-            } => "scandal-vx(64M,de)",
-            Self::ScandalVortex {
-                budget_mib: 128,
-                mode: IoPumpMode::SharedRuntime,
-            } => "scandal-vx(128M,sh)",
-            Self::ScandalVortex {
-                budget_mib: 128,
-                mode: IoPumpMode::DedicatedThread,
-            } => "scandal-vx(128M,de)",
+            Self::ScandalParquet { budget_mib: 64 } => "scandal-pq(64M)",
+            Self::ScandalParquet { budget_mib: 128 } => "scandal-pq(128M)",
+            Self::ScandalVortex { budget_mib: 64 } => "scandal-vx(64M)",
+            Self::ScandalVortex { budget_mib: 128 } => "scandal-vx(128M)",
             Self::ScandalParquet { .. } => "scandal-pq(custom)",
             Self::ScandalVortex { .. } => "scandal-vx(custom)",
         }
@@ -1020,8 +964,7 @@ async fn run_direct_segment_budget_suite(
                     obj_ids.push((oid, flen));
                 }
 
-                let pump =
-                    SharedIoPump::new(Arc::clone(&scheduler), driver, IoPumpMode::DedicatedThread);
+                let pump = SharedIoPump::new(Arc::clone(&scheduler), driver);
 
                 // `LineItemArrow` schema:
                 // `l_quantity`(4): Decimal128(15, 2), `l_extendedprice`(5): Decimal128(15, 2),
@@ -1209,10 +1152,7 @@ where
             }
             let prev_gets = pump.metrics().physical_gets;
             pump.kick();
-            if pump.mode() == IoPumpMode::SharedRuntime
-                && pump.io_driver().is_synchronous()
-                && pump.metrics().physical_gets > prev_gets
-            {
+            if pump.io_driver().is_synchronous() && pump.metrics().physical_gets > prev_gets {
                 continue;
             }
             return std::task::Poll::Pending;
@@ -1315,10 +1255,9 @@ async fn build_sql_engine(
                     .await?;
                 ctx.register_table(t.name, Arc::new(ListingTable::try_new(lcfg)?))?;
             }
-            EngineSpec::ScandalParquet { budget_mib, mode } => {
+            EngineSpec::ScandalParquet { budget_mib } => {
                 let budget_bytes = budget_mib * MIB_USIZE;
                 let sc_cfg = ScandalTableConfig::new()
-                    .with_io_pump_mode(mode)
                     .with_segment_budget_bytes(budget_bytes)
                     .with_io_limits(IoLimits {
                         in_flight_bytes: budget_bytes / 2,
@@ -1334,10 +1273,9 @@ async fn build_sql_engine(
                 .await?;
                 ctx.register_table(t.name, Arc::new(provider))?;
             }
-            EngineSpec::ScandalVortex { budget_mib, mode } => {
+            EngineSpec::ScandalVortex { budget_mib } => {
                 let budget_bytes = budget_mib * MIB_USIZE;
                 let sc_cfg = ScandalTableConfig::new()
-                    .with_io_pump_mode(mode)
                     .with_segment_budget_bytes(budget_bytes)
                     .with_io_limits(IoLimits {
                         in_flight_bytes: budget_bytes / 2,
@@ -1936,14 +1874,8 @@ fn main() -> BenchResult {
                     for &spec in &[
                         EngineSpec::DfParquet,
                         EngineSpec::VortexDf,
-                        EngineSpec::ScandalParquet {
-                            budget_mib: 64,
-                            mode: IoPumpMode::DedicatedThread,
-                        },
-                        EngineSpec::ScandalVortex {
-                            budget_mib: 64,
-                            mode: IoPumpMode::DedicatedThread,
-                        },
+                        EngineSpec::ScandalParquet { budget_mib: 64 },
+                        EngineSpec::ScandalVortex { budget_mib: 64 },
                     ] {
                         let eng = build_sql_engine(
                             spec,

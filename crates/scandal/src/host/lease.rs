@@ -288,7 +288,9 @@ mod tests {
 
     use crate::budget::SegmentBudget;
     use crate::compile::Blueprint;
-    use crate::host::{IoPumpMode, MemoryObjectDriver, SharedIoPump};
+    use object_store::memory::InMemory;
+
+    use crate::host::{ObjectStoreDriver, SharedIoPump};
     use crate::io::{
         ByteRead, IoIntent, IoLimits, IoScheduler, ObjectSpec, ReadResult, ReadTarget,
     };
@@ -302,8 +304,10 @@ mod tests {
         let budget = SegmentBudget::new(4 * 1024 * 1024);
         let sched = Arc::new(IoScheduler::new(IoLimits::nvme(), Some(budget.clone())));
         let obj = sched.register(ObjectSpec::nvme("lease_test.vortex", Some(64 * 1024)));
-        let driver = Arc::new(MemoryObjectDriver::new());
-        let pump = SharedIoPump::new(Arc::clone(&sched), driver, IoPumpMode::DedicatedThread);
+        // An async driver outside any Tokio runtime, so `kick` starts the fallback pump thread
+        // and the test can watch the lease stop it.
+        let driver = Arc::new(ObjectStoreDriver::new(Arc::new(InMemory::new()), None));
+        let pump = SharedIoPump::new(Arc::clone(&sched), driver);
 
         let announce_scope = Arc::new(sched.scope());
         let mut sess = sched.session(&announce_scope);

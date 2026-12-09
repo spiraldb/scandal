@@ -30,7 +30,7 @@ use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::metadata::PageIndexPolicy;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal::compile::Blueprint;
-use scandal::host::{IoPumpMode, ObjectStoreDriver, PartitionStream, SharedIoPump};
+use scandal::host::{ObjectStoreDriver, PartitionStream, SharedIoPump};
 use scandal::kernel::LateMaterializationMode;
 use scandal::plan::{col, lit, lt};
 use scandal::{
@@ -246,7 +246,6 @@ async fn bench_scandal_vortex(
     let warmup_pump = SharedIoPump::new(
         Arc::clone(&warmup_sched),
         Arc::clone(&warmup_drv) as Arc<dyn scandal::host::HostIoDriver>,
-        IoPumpMode::SharedRuntime,
     );
     let footer = {
         let scope = warmup_sched.scope();
@@ -291,7 +290,6 @@ async fn bench_scandal_vortex(
         let pump = SharedIoPump::new(
             Arc::clone(&sched),
             Arc::clone(&drv) as Arc<dyn scandal::host::HostIoDriver>,
-            IoPumpMode::SharedRuntime,
         );
 
         let t0 = Instant::now();
@@ -370,7 +368,6 @@ async fn bench_scandal_parquet(
         let pump = SharedIoPump::new(
             Arc::clone(&sched),
             Arc::clone(&drv) as Arc<dyn scandal::host::HostIoDriver>,
-            IoPumpMode::SharedRuntime,
         );
 
         let t0 = Instant::now();

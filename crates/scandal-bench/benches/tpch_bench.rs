@@ -20,7 +20,6 @@ use datafusion::datasource::listing::{
 use datafusion::datasource::provider::DefaultTableFactory;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::prelude::{SessionConfig, SessionContext};
-use scandal::host::IoPumpMode;
 use scandal_bench::tpch_gen::{SqlDatasetGen, TableFiles, tpch_queries};
 use scandal_datafusion::{
     ScandalFormat, ScandalTableConfig, ScandalTableProvider, register_scandal_new_rules,
@@ -147,7 +146,7 @@ async fn make_scandal_ctx(
             other => return Err(format!("unsupported format in tpch_bench: {other:?}").into()),
         };
         let files = collect_data_files(path, ext)?;
-        let tcfg = ScandalTableConfig::new().with_io_pump_mode(IoPumpMode::SharedRuntime);
+        let tcfg = ScandalTableConfig::new();
         let prov = ScandalTableProvider::try_from_local_paths(fmt, files, tcfg).await?;
         ctx.register_table(tbl.name, Arc::new(prov))?;
     }

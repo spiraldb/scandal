@@ -48,7 +48,6 @@ use object_store::{
     ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult,
 };
 use parking_lot::RwLock;
-use scandal::host::IoPumpMode;
 use scandal_bench::tpch_gen::{SqlDatasetGen, TableFiles, tpch_queries};
 use scandal_bench::{ThrottledMetrics, ThrottledObjectStore};
 use scandal_datafusion::{
@@ -784,7 +783,7 @@ async fn build_context(
                 } else {
                     (ScandalFormat::Vortex, "vortex", &t.vortex_path)
                 };
-                let sc_cfg = ScandalTableConfig::new().with_io_pump_mode(IoPumpMode::SharedRuntime);
+                let sc_cfg = ScandalTableConfig::new();
                 let shards = collect_data_files(path, ext)?;
                 let prov = match backend {
                     StorageBackend::Nvme => {
@@ -817,7 +816,7 @@ async fn build_context(
                 ctx.register_table(t.name, Arc::new(prov))?;
             }
             EngineKind::ScandalDuckDb => {
-                let sc_cfg = ScandalTableConfig::new().with_io_pump_mode(IoPumpMode::SharedRuntime);
+                let sc_cfg = ScandalTableConfig::new();
                 let prov = match backend {
                     StorageBackend::Nvme => {
                         ScandalTableProvider::try_from_duckdb_path(&abs_duck, t.name, sc_cfg)

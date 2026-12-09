@@ -43,7 +43,20 @@ Running log of upstream Vortex API gaps, performance traps, and resolved frictio
 
 ---
 
+## Open `vortex-datafusion` Gaps
+
+`scandal-datafusion` depends on upstream `vortex-datafusion` at the pinned Vortex rev for its public `convert` module. The vendored fork, which existed only to reach `#[doc(hidden)] _scan_engine` internals, was removed on 2026-12-08.
+
+### 9. Make `is_infallible` Public (`vortex-datafusion/src/convert/exprs/mod.rs`)
+- **Problem**: `is_infallible(&Expression)`, which `ExpressionConverter::try_convert_dynamic` uses, is `pub(crate)`.
+- **Impact**: `crates/scandal-datafusion/src/expr.rs` keeps its own copy so the unnest rule can hoist element filters only when they cannot fail.
+- **Proposed Upstream Fix**: Make it `pub` (or a method on `Expression`) next to `ExpressionConverter`.
+
+---
+
 ## Open `vortex-duckdb` Gaps (Wave 15A)
+
+`crates/scandal-duckdb` holds the vendored copy of `vortex-duckdb` (merged on 2026-12-08). The gaps below keep it from being a plain dependency; paths cite upstream files.
 
 ### 6. In-Source Codegen in `vortex-duckdb/build.rs` (`build.rs:584-585, 644`)
 - **Problem**: `bindgen_c2rust` writes `CARGO_MANIFEST_DIR/src/cpp.rs` (loaded via `#[path = "./cpp.rs"] mod cpp;` in `src/lib.rs:39`, untracked in git) and `cbindgen_rust2c` writes `CARGO_MANIFEST_DIR/include/vortex.h` instead of writing into `OUT_DIR`.

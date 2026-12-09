@@ -1,764 +1,196 @@
-//! Direct Vortex-to-DuckDB table function integration (`scandal_parquet`, `scandal_vortex`,
-//! `scandal_duckdb`) powered by `scandal` and `vortex-duckdb`.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+//! DuckDB extension powered by the ScanDAL scan engine.
 //!
-//! Exports Vortex `StructArray` batches directly into DuckDB `DataChunkRef` via
-//! `vortex_duckdb`'s `ArrayExporter` (preserving dictionary, constant, run-end, sequence,
-//! and zero-copy string-view encodings) with zero Arrow intermediates and zero per-chunk
-//! global locks.
+//! Two families of table functions share one DuckDB bridge (bindings, C++ glue, exporter,
+//! allocator, and `DuckDbVfs`):
+//!
+//! - `read_vortex` / `vortex_scan` (+ `COPY ... (FORMAT vortex)`): the Vortex extension with
+//!   C++ filter, aggregate, and unnest pushdown. [`ScanEngineMode`] selects its scan executor;
+//!   `v1`/`v2` keep the stock Vortex scans as baselines next to ScanDAL (`v3`, `v3+opt`).
+//! - `scandal_vortex` / `scandal_parquet` / `scandal_duckdb(path, table)` (and `vortex_table_scan`,
+//!   an alias of `scandal_vortex`): one ScanDAL `Plan::Concat` of lazily opened files per scan,
+//!   across Vortex, Parquet and `.duckdb` storage, read through DuckDB's `FileSystem` with native
+//!   filter and projection pushdown. [`initialize`] registers every function.
 
-mod c_api;
-mod cache;
-mod filter;
-mod http_driver;
+#![expect(clippy::missing_safety_doc)]
 
-use std::sync::Arc;
-use std::task::{Wake, Waker};
+use std::ffi::c_char;
+use std::ffi::c_void;
+use std::sync::LazyLock;
+use std::sync::OnceLock;
+use std::sync::atomic::AtomicU8;
+use std::sync::atomic::Ordering;
 
-use parking_lot::{Condvar, Mutex};
-use rustc_hash::FxHashSet;
-use scandal::compile::{Blueprint, EvidenceEvaluator};
-use scandal::host::LocalFileDriver;
-use scandal::io::{
-    IoIntent, IoScheduler, IoScope, IoSession, ObjectId, ObjectIdentity, ObjectSpec,
-};
-use scandal::kernel::CoalesceConfig;
-use scandal::plan::{
-    ColMask, EvidenceCost, Field, FieldMask, FieldMaskOps, IoCx, IoRequest, Plan, RowSet,
-};
-use scandal::scan::{OrderMode, Progress, Scan, Worker};
-use scandal_vortex::VortexPlanBuilder;
-use vortex_array::arrays::chunked::ChunkedArrayExt as _;
-use vortex_array::arrays::{Chunked, StructArray};
-use vortex_array::dtype::{DType, Nullability, PType};
-use vortex_array::{ArrayRef, ExecutionCtx};
-use vortex_duckdb::_benchmarking::{ArrayExporter, ConversionCache};
-use vortex_duckdb::duckdb::duckdb_vector_size;
-use vortex_error::{VortexResult, vortex_bail, vortex_err};
-use vortex_expr::{get_item, pack, root};
+use vortex::VortexSessionDefault;
+use vortex::cloud::Registry;
+use vortex::editions::CORE_2026_08_3;
+use vortex::editions::EditionSessionExt;
+use vortex::error::VortexExpect;
+use vortex::error::VortexResult;
+use vortex::io::runtime::BlockingRuntime;
+use vortex::io::runtime::current::CurrentThreadRuntime;
+use vortex::io::session::RuntimeSessionExt;
+use vortex::session::VortexSession;
 
-pub use vortex_duckdb::duckdb::{
-    Connection, ConnectionRef, DataChunk, DataChunkRef, Database, DatabaseRef, ExtractedValue,
-    LogicalType, QueryResult,
-};
+pub use crate::duckdb::Connection;
+pub use crate::duckdb::ConnectionRef;
+pub use crate::duckdb::DataChunk;
+pub use crate::duckdb::DataChunkRef;
+pub use crate::duckdb::Database;
+pub use crate::duckdb::DatabaseRef;
+pub use crate::duckdb::ExtractedValue;
+pub use crate::duckdb::LogicalType;
+pub use crate::duckdb::QueryResult;
 
-use crate::c_api::{BindInfo, InitInfo, TableFunction, register_table_function};
-pub use crate::cache::{
-    DuckDbMemoryAccountant, clear_runtime_caches, runtime_block_cache_stats, shared_accountant,
-    shared_runtime,
-};
-use crate::cache::{
-    LoadedSourcePlan, MAX_DUCKDB_SCAN_THREADS, SourceBacking, SourceFormat, shared_session,
-};
-use crate::filter::ParsedFilterClause;
-use crate::http_driver::HttpRangeDriver;
+mod allocator;
+mod column_statistics;
+mod convert;
+pub mod duckdb;
+mod exporter;
+mod ffi;
+mod file_reader;
+mod native_io;
+mod projection;
+mod scan_v2;
+mod scan_v3;
+mod table_function;
+mod table_scan;
 
-const CONVERSION_CACHE_RESET_INTERVAL: usize = 256;
-const HTTP_MAX_IN_FLIGHT_PER_OBJECT: usize = 64;
-const ROWS_PER_DUCKDB_THREAD: u64 = 122_880;
+#[rustfmt::skip]
+#[allow(rustdoc::all)]
+#[path = "./cpp.rs"]
+/// This module provides the FFI interface to our C++ code exposing additional functionality
+/// for DuckDB, such as custom data types and functions.
+/// cbindgen:ignore
+mod cpp;
+mod copy;
+#[cfg(test)]
+mod e2e_test;
 
-/// Registers `scandal_parquet`, `scandal_vortex`, and `scandal_duckdb` table functions on `conn`.
-pub fn register_scandal_functions(conn: &ConnectionRef) -> VortexResult<()> {
-    register_table_function::<ScandalParquetFn>(conn, "scandal_parquet")?;
-    register_table_function::<ScandalVortexFn>(conn, "scandal_vortex")?;
-    register_table_function::<ScandalDuckDbFn>(conn, "scandal_duckdb")?;
-    Ok(())
+/// The exporter internals that the benchmarks in `benches/` build on. This is not a stable API.
+#[doc(hidden)]
+pub mod _benchmarking {
+    pub use crate::exporter::ArrayExporter;
+    pub use crate::exporter::ConversionCache;
 }
 
-/// Bind data shared immutably across DuckDB worker threads.
-pub struct ScandalBindData {
-    #[allow(dead_code)]
-    path: String,
-    format: SourceFormat,
-    backing: SourceBacking,
-    file_len: u64,
-    identity: ObjectIdentity,
-    expected_object_id: ObjectId,
-    plan: Arc<Plan>,
-    filter_clauses: Vec<ParsedFilterClause>,
-    row_limit: Option<u64>,
-}
+// A global runtime for Vortex operations within DuckDB.
+static RUNTIME: LazyLock<CurrentThreadRuntime> = LazyLock::new(CurrentThreadRuntime::new);
+/// Process-wide registry, so repeated scans against the same bucket share one client.
+static REGISTRY: LazyLock<Registry> = LazyLock::new(Registry::new);
+static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+    use vortex::array::memory::MemorySessionExt;
 
-enum ScanIoMode {
-    Local,
-    Http { announce_scope: Option<IoScope> },
-}
-
-/// Global init data shared immutably across DuckDB worker threads.
-pub struct ScandalInitData {
-    scan: Arc<Scan>,
-    io: ScanIoMode,
-    count_only: bool,
-}
-
-impl Drop for ScandalInitData {
-    fn drop(&mut self) {
-        self.scan.cancel();
-        if let ScanIoMode::Http { announce_scope } = &mut self.io {
-            drop(announce_scope.take());
-        }
+    let mut session = VortexSession::default().with_handle(RUNTIME.handle());
+    if std::env::var("VORTEX_DUCKDB_ALLOCATOR").as_deref() != Ok("0") {
+        session = session.with_allocator(DuckDbAllocator::buffer_allocator());
     }
+    session
+        .enable_edition(CORE_2026_08_3)
+        .vortex_expect("DuckDB-supported draft core edition is registered");
+    vortex_spatial::initialize(&session);
+    session
+});
+
+/// Active Vortex scan engine mode. Configured via `VORTEX_SCAN=v1|v2|v3|v3+opt` (with
+/// backwards-compatible fallback to `VORTEX_SCAN_V3=1` / `VORTEX_SCAN_V2=1`).
+static SCAN_MODE: LazyLock<AtomicU8> =
+    LazyLock::new(|| AtomicU8::new(ScanEngineMode::from_env() as u8));
+
+pub use allocator::DuckDbAllocator;
+pub use scandal::ScanEngineMode;
+
+/// Sets the active Vortex scan engine mode (`v1`, `v2`, `v3`, or `v3+opt`) for subsequent scans.
+pub fn set_scan_mode(mode: ScanEngineMode) {
+    SCAN_MODE.store(mode as u8, Ordering::Relaxed);
 }
 
-#[derive(Default)]
-struct BlockLatch {
-    ready: Mutex<bool>,
-    condvar: Condvar,
+/// Returns the active Vortex scan engine mode for scans initialized now.
+pub fn scan_mode() -> ScanEngineMode {
+    ScanEngineMode::from_u8(SCAN_MODE.load(Ordering::Relaxed))
 }
 
-impl BlockLatch {
-    fn reset(&self) {
-        *self.ready.lock() = false;
-    }
-
-    fn wait(&self) {
-        let mut ready = self.ready.lock();
-        while !*ready {
-            self.condvar.wait(&mut ready);
-        }
-    }
-}
-
-impl Wake for BlockLatch {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        *self.ready.lock() = true;
-        self.condvar.notify_all();
+/// Selects the planner-driven V2 scan executor for scans initialized from now on.
+pub fn set_scan_v2(enabled: bool) {
+    if enabled {
+        set_scan_mode(ScanEngineMode::V2);
+    } else if scan_mode().uses_v2() {
+        set_scan_mode(ScanEngineMode::V1);
     }
 }
 
-/// Thread-local scan state owned exclusively by one DuckDB worker thread (zero locks).
-pub struct LocalScanState {
-    worker: Option<Worker>,
-    latch: Option<(Arc<BlockLatch>, Waker)>,
-    exporter: Option<ArrayExporter>,
-    pending: Vec<ArrayRef>,
-    cache: ConversionCache,
-    batches_exported: usize,
-    pending_count_rows: usize,
-    done: bool,
+/// Whether scans initialized now use the planner-driven V2 scan executor.
+pub fn scan_v2() -> bool {
+    scan_mode().uses_v2()
 }
 
-impl LocalScanState {
-    fn new() -> Self {
-        Self {
-            worker: None,
-            latch: None,
-            exporter: None,
-            pending: Vec::new(),
-            cache: ConversionCache::default(),
-            batches_exported: 0,
-            pending_count_rows: 0,
-            done: false,
-        }
-    }
-
-    fn latch(&mut self) -> &(Arc<BlockLatch>, Waker) {
-        self.latch.get_or_insert_with(|| {
-            let latch = Arc::new(BlockLatch::default());
-            let waker = Waker::from(Arc::clone(&latch));
-            (latch, waker)
-        })
-    }
-
-    fn next_batch(&mut self, init: &ScandalInitData) -> VortexResult<Option<ArrayRef>> {
-        if let Some(arr) = self.pending.pop() {
-            return Ok(Some(arr));
-        }
-        if self.done {
-            return Ok(None);
-        }
-        let _ = self.worker.get_or_insert_with(|| init.scan.worker());
-        loop {
-            let step = {
-                let worker = self
-                    .worker
-                    .as_mut()
-                    .ok_or_else(|| vortex_err!("missing local scan worker"))?;
-                worker.step()?
-            };
-            match step {
-                Progress::Batch(arr) => {
-                    if let Some(chunked) = arr.as_opt::<Chunked>() {
-                        self.pending.extend(chunked.chunks().into_iter().rev());
-                        if let Some(first) = self.pending.pop() {
-                            return Ok(Some(first));
-                        }
-                        continue;
-                    }
-                    return Ok(Some(arr));
-                }
-                Progress::Yield => {
-                    shared_runtime().pump().kick();
-                }
-                Progress::Blocked(waiter) => {
-                    let pump = shared_runtime().pump();
-                    pump.kick();
-                    let (latch, waker) = self.latch();
-                    latch.reset();
-                    if !waiter.register(waker.clone()) {
-                        pump.kick();
-                        latch.wait();
-                    }
-                }
-                Progress::Done => {
-                    self.done = true;
-                    return Ok(None);
-                }
-            }
-        }
-    }
-
-    fn poll_count_only(
-        &mut self,
-        init: &ScandalInitData,
-        output: &mut DataChunkRef,
-    ) -> VortexResult<()> {
-        let vec_size = duckdb_vector_size();
-        loop {
-            if self.pending_count_rows > 0 {
-                let take = self.pending_count_rows.min(vec_size);
-                self.pending_count_rows -= take;
-                output.reset();
-                output.set_len(take);
-                return Ok(());
-            }
-            match self.next_batch(init)? {
-                Some(arr) => {
-                    let n = arr.len();
-                    if n == 0 {
-                        continue;
-                    }
-                    let take = n.min(vec_size);
-                    self.pending_count_rows = n - take;
-                    output.reset();
-                    output.set_len(take);
-                    return Ok(());
-                }
-                None => {
-                    output.reset();
-                    output.set_len(0);
-                    return Ok(());
-                }
-            }
-        }
-    }
-
-    fn poll_chunk(
-        &mut self,
-        init: &ScandalInitData,
-        output: &mut DataChunkRef,
-    ) -> VortexResult<()> {
-        if init.count_only {
-            return self.poll_count_only(init, output);
-        }
-
-        loop {
-            if let Some(exporter) = self.exporter.as_mut() {
-                if exporter.export(output, None)? {
-                    return Ok(());
-                }
-                self.exporter = None;
-            }
-
-            let Some(arr) = self.next_batch(init)? else {
-                output.reset();
-                output.set_len(0);
-                return Ok(());
-            };
-            if arr.is_empty() {
-                continue;
-            }
-
-            self.batches_exported += 1;
-            if self
-                .batches_exported
-                .is_multiple_of(CONVERSION_CACHE_RESET_INTERVAL)
-            {
-                self.cache = ConversionCache::default();
-            }
-
-            let mut ctx = ExecutionCtx::new(shared_session().clone());
-            let struct_arr = arr.execute::<StructArray>(&mut ctx)?;
-            self.exporter = Some(ArrayExporter::try_new(&struct_arr, &self.cache, ctx)?);
-        }
+/// Selects the sans-IO V3 scan executor for scans initialized from now on. Takes precedence over V2.
+pub fn set_scan_v3(enabled: bool) {
+    if enabled {
+        set_scan_mode(ScanEngineMode::V3);
+    } else if scan_mode().uses_v3() {
+        set_scan_mode(ScanEngineMode::V1);
     }
 }
 
-fn ubigint_logical_type() -> VortexResult<LogicalType> {
-    LogicalType::try_from(&DType::Primitive(PType::U64, Nullability::NonNullable))
+/// Whether scans initialized now use the sans-IO V3 scan executor (`v3` or `v3+opt`).
+pub fn scan_v3() -> bool {
+    scan_mode().uses_v3()
 }
 
-fn varchar_logical_type() -> VortexResult<LogicalType> {
-    LogicalType::try_from(&DType::Utf8(Nullability::NonNullable))
+/// Whether scans initialized now enable the experimental V3 optimizer rules (`v3+opt`).
+pub fn scan_v3_opt() -> bool {
+    scan_mode().uses_v3_opt()
 }
 
-struct ScandalParquetFn;
-struct ScandalVortexFn;
-struct ScandalDuckDbFn;
-
-impl TableFunction for ScandalParquetFn {
-    type BindData = ScandalBindData;
-    type InitData = ScandalInitData;
-    type LocalInitData = LocalScanState;
-
-    fn parameters() -> VortexResult<Vec<LogicalType>> {
-        Ok(vec![varchar_logical_type()?])
-    }
-
-    fn named_parameters() -> VortexResult<Vec<(&'static str, LogicalType)>> {
-        Ok(vec![
-            ("filter", varchar_logical_type()?),
-            ("row_limit", ubigint_logical_type()?),
-        ])
-    }
-
-    fn bind(info: &BindInfo) -> VortexResult<Self::BindData> {
-        let path = info.parameter_string(0)?;
-        let loaded = LoadedSourcePlan::open_parquet_file(&path)?;
-        finish_bind(info, path, loaded)
-    }
-
-    fn init(info: &InitInfo, bind: &Self::BindData) -> VortexResult<Self::InitData> {
-        init_scan(info, bind)
-    }
-
-    fn local_init(_info: &InitInfo, _bind: &Self::BindData) -> VortexResult<Self::LocalInitData> {
-        Ok(LocalScanState::new())
-    }
-
-    fn func(
-        init: &Self::InitData,
-        local: &mut Self::LocalInitData,
-        output: &mut DataChunkRef,
-    ) -> VortexResult<()> {
-        local.poll_chunk(init, output)
-    }
+#[unsafe(no_mangle)]
+pub extern "C" fn duckdb_vx_scan_v3_opt() -> bool {
+    scan_v3_opt()
 }
 
-impl TableFunction for ScandalVortexFn {
-    type BindData = ScandalBindData;
-    type InitData = ScandalInitData;
-    type LocalInitData = LocalScanState;
-
-    fn parameters() -> VortexResult<Vec<LogicalType>> {
-        Ok(vec![varchar_logical_type()?])
-    }
-
-    fn named_parameters() -> VortexResult<Vec<(&'static str, LogicalType)>> {
-        Ok(vec![
-            ("filter", varchar_logical_type()?),
-            ("row_limit", ubigint_logical_type()?),
-        ])
-    }
-
-    fn bind(info: &BindInfo) -> VortexResult<Self::BindData> {
-        let path = info.parameter_string(0)?;
-        let loaded = LoadedSourcePlan::open_vortex_file(&path)?;
-        finish_bind(info, path, loaded)
-    }
-
-    fn init(info: &InitInfo, bind: &Self::BindData) -> VortexResult<Self::InitData> {
-        init_scan(info, bind)
-    }
-
-    fn local_init(_info: &InitInfo, _bind: &Self::BindData) -> VortexResult<Self::LocalInitData> {
-        Ok(LocalScanState::new())
-    }
-
-    fn func(
-        init: &Self::InitData,
-        local: &mut Self::LocalInitData,
-        output: &mut DataChunkRef,
-    ) -> VortexResult<()> {
-        local.poll_chunk(init, output)
-    }
+// Duckdb's logger requires a *Context as first argument which
+// would be hard to integrate with tracing::. We use logging for
+// debugging only anyway, so that's good enough.
+fn init_tracing() {
+    static ONCE: OnceLock<()> = OnceLock::new();
+    ONCE.get_or_init(|| {
+        drop(
+            tracing_subscriber::fmt()
+                .with_writer(std::io::stdout)
+                .try_init(),
+        );
+    });
 }
 
-impl TableFunction for ScandalDuckDbFn {
-    type BindData = ScandalBindData;
-    type InitData = ScandalInitData;
-    type LocalInitData = LocalScanState;
-
-    fn parameters() -> VortexResult<Vec<LogicalType>> {
-        Ok(vec![varchar_logical_type()?, varchar_logical_type()?])
-    }
-
-    fn named_parameters() -> VortexResult<Vec<(&'static str, LogicalType)>> {
-        Ok(vec![
-            ("filter", varchar_logical_type()?),
-            ("row_limit", ubigint_logical_type()?),
-        ])
-    }
-
-    fn bind(info: &BindInfo) -> VortexResult<Self::BindData> {
-        let path = info.parameter_string(0)?;
-        let table_name = info.parameter_string(1)?;
-        let loaded = LoadedSourcePlan::open_duckdb_table(&path, &table_name)?;
-        finish_bind(info, path, loaded)
-    }
-
-    fn init(info: &InitInfo, bind: &Self::BindData) -> VortexResult<Self::InitData> {
-        init_scan(info, bind)
-    }
-
-    fn local_init(_info: &InitInfo, _bind: &Self::BindData) -> VortexResult<Self::LocalInitData> {
-        Ok(LocalScanState::new())
-    }
-
-    fn func(
-        init: &Self::InitData,
-        local: &mut Self::LocalInitData,
-        output: &mut DataChunkRef,
-    ) -> VortexResult<()> {
-        local.poll_chunk(init, output)
-    }
+/// Initialize the Vortex extension by registering the extension functions.
+/// Note: This also registers extension options. If you want to register options
+/// separately (e.g., before creating connections), call `register_extension_options` first.
+pub fn initialize(db: &DatabaseRef) -> VortexResult<()> {
+    db.register_table_functions()?;
+    db.register_version_function(env!("VORTEX_VERSION"))?;
+    db.register_optimizer_extension()?;
+    db.register_copy_function()
 }
 
-fn finish_bind(
-    info: &BindInfo,
-    path: String,
-    loaded: LoadedSourcePlan,
-) -> VortexResult<ScandalBindData> {
-    let root_dtype = loaded.plan.dtype();
-    let DType::Struct(struct_fields, _) = root_dtype else {
-        vortex_bail!("expected Struct root DType for table plan, got {root_dtype:?}");
-    };
+/// Initialize the DuckDB extension from a raw DuckDB database pointer.
+pub unsafe fn initialize_extension_from_raw(db: *mut c_void) {
+    init_tracing();
+    let database = unsafe { Database::borrow(db.cast()) };
 
-    for (name, field_dtype) in struct_fields.names().iter().zip(struct_fields.fields()) {
-        let logical = LogicalType::try_from(&field_dtype)?;
-        info.add_result_column(name.as_ref(), &logical)?;
-    }
-
-    let filter_clauses = match info.named_parameter_string("filter")? {
-        Some(ref s) if !s.trim().is_empty() => ParsedFilterClause::parse_all(s, root_dtype)?,
-        _ => Vec::new(),
-    };
-    let row_limit = info.named_parameter_u64("row_limit")?;
-
-    let cardinality = match row_limit {
-        Some(limit) => loaded.plan.row_count().min(limit),
-        None => loaded.plan.row_count(),
-    };
-    info.set_cardinality(
-        cardinality,
-        filter_clauses.is_empty() && row_limit.is_none(),
-    );
-
-    Ok(ScandalBindData {
-        path,
-        format: loaded.format,
-        backing: loaded.backing,
-        file_len: loaded.file_len,
-        identity: loaded.identity,
-        expected_object_id: loaded.object_id,
-        plan: loaded.plan,
-        filter_clauses,
-        row_limit,
-    })
+    database
+        .register_vortex_scan_replacement()
+        .vortex_expect("failed to register vortex scan replacement");
+    initialize(database).vortex_expect("Failed to initialize Vortex extension");
 }
 
-fn init_scan(info: &InitInfo, bind: &ScandalBindData) -> VortexResult<ScandalInitData> {
-    let root_dtype = bind.plan.dtype();
-    let DType::Struct(struct_fields, _) = root_dtype else {
-        vortex_bail!("expected Struct root DType for table plan, got {root_dtype:?}");
-    };
-    let nfields = struct_fields.nfields();
-
-    // Filter out DuckDB virtual columns such as COLUMN_IDENTIFIER_ROW_ID (u64::MAX).
-    let col_indices: Vec<usize> = info
-        .column_indices()
-        .into_iter()
-        .filter_map(|i| usize::try_from(i).ok().filter(|&idx| idx < nfields))
-        .collect();
-    let count_only = col_indices.is_empty();
-
-    let runtime = shared_runtime();
-    let (coalesce, max_in_flight) = match &bind.backing {
-        SourceBacking::Local(_) => (CoalesceConfig::nvme(), MAX_DUCKDB_SCAN_THREADS),
-        SourceBacking::Http(_) => (
-            CoalesceConfig::object_store(),
-            HTTP_MAX_IN_FLIGHT_PER_OBJECT,
-        ),
-    };
-    let spec = ObjectSpec::new(
-        bind.identity.clone(),
-        max_in_flight,
-        Some(coalesce),
-        Some(bind.file_len),
-    );
-    let obj_id = bind.expected_object_id;
-
-    let bound_filter = ParsedFilterClause::bind_all(&bind.filter_clauses, root_dtype)?;
-
-    let blueprint = if count_only {
-        Arc::new(Blueprint::compile(
-            root_dtype,
-            bound_filter,
-            ColMask::from_indices(Vec::new()),
-        )?)
-    } else if col_indices.len() == nfields
-        && col_indices.iter().enumerate().all(|(pos, &idx)| pos == idx)
-    {
-        Arc::new(Blueprint::project_all(root_dtype, bound_filter))
-    } else {
-        // Emit fields in the exact column order DuckDB expects so `ArrayExporter` writes
-        // chunk columns `0..col_indices.len()` directly with zero remapping.
-        let mut pack_fields = Vec::with_capacity(col_indices.len());
-        for (pos, &field_idx) in col_indices.iter().enumerate() {
-            let field_name = struct_fields
-                .field_name(field_idx)
-                .ok_or_else(|| vortex_err!("column index {field_idx} out of bounds"))?;
-            pack_fields.push((format!("c_{pos}"), get_item(field_name.clone(), root())));
-        }
-        let proj_expr = pack(pack_fields, Nullability::NonNullable).bind(root_dtype)?;
-        Arc::new(Blueprint::compile_project(bound_filter, proj_expr))
-    };
-
-    let io = match &bind.backing {
-        SourceBacking::Local(f) => {
-            let driver = LocalFileDriver::new();
-            driver.insert(obj_id, Arc::clone(f), bind.file_len);
-            let registered_id = runtime.register_custom_object(spec, Arc::new(driver));
-            if registered_id != obj_id {
-                vortex_bail!(
-                    "ObjectId mismatch on cached Plan: expected {:?}, got {:?}",
-                    obj_id,
-                    registered_id
-                );
-            }
-            ScanIoMode::Local
-        }
-        SourceBacking::Http(url) => {
-            let driver = HttpRangeDriver::new();
-            driver.insert(obj_id, url.clone(), bind.file_len);
-            let registered_id = runtime.register_custom_object(spec, Arc::new(driver));
-            if registered_id != obj_id {
-                vortex_bail!(
-                    "ObjectId mismatch on cached Plan: expected {:?}, got {:?}",
-                    obj_id,
-                    registered_id
-                );
-            }
-            let scheduler = runtime.scheduler();
-            let scope = scheduler.scope();
-            let mut announce_session = scheduler.session(&scope);
-            let staged_prefetch = stage_http_plan_reads(
-                bind.format,
-                &bind.plan,
-                &blueprint,
-                scheduler,
-                &mut announce_session,
-                &scope,
-            )?;
-            if staged_prefetch > 0 {
-                runtime.pump().kick();
-            }
-            ScanIoMode::Http {
-                announce_scope: Some(scope),
-            }
-        }
-    };
-
-    let desired_threads = (bind.plan.row_count().div_ceil(ROWS_PER_DUCKDB_THREAD))
-        .clamp(1, MAX_DUCKDB_SCAN_THREADS as u64);
-    let expected_workers = usize::try_from(desired_threads).unwrap_or(1);
-
-    let mut scan = runtime
-        .open_scan(Arc::clone(&bind.plan), blueprint, OrderMode::Unordered)
-        .with_session(shared_session().clone())
-        .with_expected_workers(expected_workers);
-    if let Some(limit) = bind.row_limit {
-        scan = scan.with_row_limit(limit);
-    }
-    let scan = Arc::new(scan);
-
-    info.set_max_threads(desired_threads);
-
-    Ok(ScandalInitData {
-        scan,
-        io,
-        count_only,
-    })
+/// Returns the version of the DuckDB library the extension is built against.
+pub fn duckdb_library_version() -> *const c_char {
+    unsafe { cpp::duckdb_library_version() }
 }
 
-/// Announces surviving-zone reads (and prefetches unfiltered scans) on `scheduler` for remote
-/// HTTP/S3 scans so late-materialized filter + payload columns coalesce into single-RTT waves.
-/// Returns the number of `IoIntent::Prefetch` reads staged (non-zero when `pump.kick()` should run).
-fn stage_http_plan_reads(
-    format: SourceFormat,
-    plan: &Plan,
-    blueprint: &Blueprint,
-    scheduler: &Arc<IoScheduler>,
-    session: &mut IoSession,
-    scope: &IoScope,
-) -> VortexResult<usize> {
-    let cols = &blueprint.masks.total_cols;
-    if cols.is_empty() {
-        return Ok(0);
-    }
-    let unfiltered = blueprint.conjuncts.is_empty();
-    match format {
-        SourceFormat::Vortex => {
-            let _ = VortexPlanBuilder::announce_plan_reads(plan, cols, scheduler, session, scope);
-            if unfiltered {
-                Ok(
-                    VortexPlanBuilder::prefetch_plan_reads(plan, cols, scheduler, session, scope)
-                        .unwrap_or(0),
-                )
-            } else {
-                Ok(0)
-            }
-        }
-        SourceFormat::Parquet | SourceFormat::DuckDb => {
-            let masks = cols.to_field_masks(plan.dtype());
-            let mut reqs = Vec::new();
-            let mut eval_session = scheduler.session(scope);
-            let mut io_cx = IoCx::new(scheduler, &mut eval_session, Some(scope));
-            let mut eval_ctx = EvidenceEvaluator::pruning_execution_ctx();
-            collect_surviving_plan_targets(
-                plan,
-                &masks,
-                blueprint,
-                &mut io_cx,
-                &mut eval_ctx,
-                &mut reqs,
-            )?;
-            if reqs.is_empty() {
-                return Ok(0);
-            }
-            let intent = if unfiltered {
-                IoIntent::Prefetch
-            } else {
-                IoIntent::Announce
-            };
-            let mut seen = FxHashSet::default();
-            let mut staged = 0usize;
-            for req in reqs {
-                if seen.insert(req.target) {
-                    let _ = session.submit(req.target, intent);
-                    staged += 1;
-                }
-            }
-            scheduler.flush(session, Some(scope));
-            Ok(if unfiltered { staged } else { 0 })
-        }
-    }
-}
-
-fn collect_surviving_plan_targets(
-    plan: &Plan,
-    masks: &[FieldMask],
-    blueprint: &Blueprint,
-    io_cx: &mut IoCx<'_>,
-    eval_ctx: &mut ExecutionCtx,
-    out: &mut Vec<IoRequest>,
-) -> VortexResult<()> {
-    match plan {
-        Plan::Leaf(leaf) => {
-            let n = leaf.row_count();
-            if n > 0 {
-                leaf.reads(&RowSet::from_range(0..n), out);
-            }
-            Ok(())
-        }
-        Plan::List {
-            offsets, elements, ..
-        } => {
-            collect_surviving_plan_targets(
-                offsets,
-                &[FieldMask::All],
-                blueprint,
-                io_cx,
-                eval_ctx,
-                out,
-            )?;
-            collect_surviving_plan_targets(
-                elements,
-                &[FieldMask::All],
-                blueprint,
-                io_cx,
-                eval_ctx,
-                out,
-            )
-        }
-        Plan::Dict { codes, values, .. } => {
-            collect_surviving_plan_targets(
-                values,
-                &[FieldMask::All],
-                blueprint,
-                io_cx,
-                eval_ctx,
-                out,
-            )?;
-            collect_surviving_plan_targets(
-                codes,
-                &[FieldMask::All],
-                blueprint,
-                io_cx,
-                eval_ctx,
-                out,
-            )
-        }
-        Plan::Struct { fields, .. } => {
-            if fields.dtype().is_nullable()
-                && let Some(val_plan) = fields.validity()?
-            {
-                collect_surviving_plan_targets(
-                    &val_plan,
-                    &[FieldMask::All],
-                    blueprint,
-                    io_cx,
-                    eval_ctx,
-                    out,
-                )?;
-            }
-            let sf_opt = fields.dtype().as_struct_fields_opt();
-            for (idx, child) in fields.fields(masks)? {
-                let sub_masks = sf_opt.and_then(|sf| sf.field_name(idx)).map_or_else(
-                    || vec![FieldMask::All],
-                    |fname| FieldMaskOps::step(masks, &Field::Name(fname.clone())),
-                );
-                collect_surviving_plan_targets(
-                    &child, &sub_masks, blueprint, io_cx, eval_ctx, out,
-                )?;
-            }
-            Ok(())
-        }
-        Plan::Concat { children, .. } => {
-            for child in children {
-                collect_surviving_plan_targets(child, masks, blueprint, io_cx, eval_ctx, out)?;
-            }
-            Ok(())
-        }
-        Plan::Indexed { data, evidence } => {
-            if !blueprint.conjuncts.is_empty() && evidence.evidence_cost() == EvidenceCost::InMemory
-            {
-                let bounds = evidence.zone_bounds();
-                if !bounds.is_empty() {
-                    for conj in &blueprint.conjuncts {
-                        if let Some(proof) = conj.falsify_proof.as_ref()
-                            && let Some(Ok(falsified)) = EvidenceEvaluator::eval_proof_now(
-                                proof,
-                                evidence.as_ref(),
-                                &bounds,
-                                io_cx,
-                                eval_ctx,
-                            )
-                            && falsified.all_true()
-                        {
-                            return Ok(());
-                        }
-                    }
-                }
-            }
-            collect_surviving_plan_targets(data, masks, blueprint, io_cx, eval_ctx, out)
-        }
-        Plan::Deleted { data, .. } => {
-            collect_surviving_plan_targets(data, masks, blueprint, io_cx, eval_ctx, out)
-        }
-        Plan::Sequence(_) | Plan::Nested(_) | Plan::Lazy(_) => Ok(()),
-    }
+/// Returns the version of the Vortex DuckDB extension.
+pub fn extension_version() -> *const c_char {
+    concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr().cast()
 }

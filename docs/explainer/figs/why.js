@@ -15,15 +15,16 @@
   }
 
   // ================================================================== F1.1 a plain Parquet read
-  // A schematic file: 6 row groups x 8 column chunks, footer at the end. Column 0 carries the
+  // A schematic file: 7 row groups x 8 column chunks, footer at the end (Q6's file has 7; the second
+  // and third survive the date filter, q6.rg.kept). Column 0 carries the
   // date filter; columns 0, 3 and 5 are projected. Column chunks have different byte sizes and
   // different page counts, so page boundaries do not line up across columns.
   Fig.mount("fig-parquet-read", function (ctx) {
-    var RG = 6, COLS = 8, MiB = 1048576;
+    var RG = 7, COLS = 8, MiB = 1048576;
     var colSize = [1.0, 0.55, 1.35, 0.8, 1.2, 0.7, 1.6, 0.9];      // relative chunk widths
     var colPages = [4, 3, 5, 4, 3, 4, 5, 3];                         // pages per chunk
     var PROJ = [0, 3, 5];
-    var KEEP_RG = { 2: [0.35, 1.0], 3: [0.0, 0.5] };                 // row fraction kept by page stats
+    var KEEP_RG = { 1: [0.35, 1.0], 2: [0.0, 0.5] };                 // row fraction kept by page stats
     var FOOTER_BYTES = 0.18 * MiB;
     var BASE = 0.5 * MiB;                                            // bytes per unit width
 
@@ -45,11 +46,11 @@
     }
     // Requests issued up to and including step s; each {start, end, step, label}.
     function requests(s) {
-      var out = [{ start: footer.start, end: footer.end, step: 0, label: "footer (suffix read)" }];
+      var out = [{ start: footer.start, end: footer.end, step: 0, label: "footer" }];
       if (s < 2) return out;
       chunks.forEach(function (ch) {
         if (!(ch.g in KEEP_RG) || PROJ.indexOf(ch.c) < 0) return;
-        if (s === 2) { out.push({ start: ch.start, end: ch.end, step: 2, label: "row group " + ch.g + ", column " + ch.c + ", whole chunk" }); return; }
+        if (s === 2) { out.push({ start: ch.start, end: ch.end, step: 2, label: "RG " + ch.g + " · c" + ch.c }); return; }
         var keep = KEEP_RG[ch.g], run = null;
         pagesOf(ch).forEach(function (pg) {
           var hit = pg.r1 > keep[0] && pg.r0 < keep[1];
@@ -58,7 +59,7 @@
           else run = null;
         });
         out.forEach(function (r) {
-          if (r.p0 !== undefined) r.label = "row group " + r.g + ", column " + r.c + ", page" + (r.p1 > r.p0 ? "s " + r.p0 + "–" + r.p1 : " " + r.p0) + " of " + colPages[r.c];
+          if (r.p0 !== undefined) r.label = "RG " + r.g + " · c" + r.c + " · page" + (r.p1 > r.p0 ? "s " + r.p0 + "–" + r.p1 : " " + r.p0);
         });
       });
       return out;
@@ -141,9 +142,8 @@
         if (k === null || k === undefined || isNaN(k)) {
           Fig.readout(ctx.readout, [
             { label: "Requests", value: reqIndex, claim: true },
-            { label: "Bytes fetched", value: Fig.fmt.bytes(bytes) + " of " + Fig.fmt.bytes(TOTAL) },
-            { label: "Row groups read", value: step >= 2 ? "2 of 6" : "0 of 6" },
-            { note: ["Footer: schema, offsets, statistics", "Statistics rule out 4 row groups", "Whole chunks of 3 projected columns", "Page index narrows each chunk to matching rows"][step] }
+            { label: "Fetched", value: Fig.fmt.pct(bytes / TOTAL, 1) + " of file" },
+            { label: "Row groups", value: (step >= 2 ? Object.keys(KEEP_RG).length : 0) + " of " + RG }
           ]);
           return;
         }
@@ -151,7 +151,7 @@
         Fig.readout(ctx.readout, [
           { label: "Request", value: k + 1 },
           { label: "Size", value: Fig.fmt.bytes(r.end - r.start), claim: true },
-          { note: r.label + "; bytes " + Fig.fmt.int(r.start) + "–" + Fig.fmt.int(r.end) }
+          { label: "Covers", value: r.label }
         ]);
       }
     }
@@ -160,7 +160,7 @@
 
   // ================================================================== F1.2 one runtime filter, five steps
   // Schematic: 40 zones. Statistics keep two runs at open; the scheduler plans four merged reads; two
-  // workers lease the head of each run; a join's runtime filter then rules out zones 10-15 and 28-31.
+  // workers claim the head of each run; a join's runtime filter then rules out zones 10-15 and 28-31.
   // Queued zones it rules out are dropped and never requested, so the planned reads over them shrink;
   // the two reads already in flight complete unchanged (bytes already read are not recalled).
   Fig.mount("fig-runtime-chain", function (ctx) {
@@ -172,20 +172,23 @@
       { a: 6, b: 11, inflight: true }, { a: 12, b: 17, after: [16, 17] },
       { a: 22, b: 27, inflight: true }, { a: 28, b: 33, after: [32, 33] }
     ];
+    // Each step lists the decisions it touches, as the six of the text. Re-plan shows the four the
+    // filter changed, so the default state carries the claim.
+    var DECISIONS = ["skip", "fetch", "decode", "hold", "share", "react"];
     var STEPS = [
-      { t: "Open", touches: "What to skip", note: "Statistics keep 24 of 40 zones in two runs; the rest are skipped." },
-      { t: "Plan reads", touches: "What to fetch together", note: "The scheduler merges each run’s wanted ranges into reads of six zones." },
-      { t: "Lease", touches: "How threads share · How much to hold", note: "Two workers take the head of each run; their two reads are in flight and hold memory." },
-      { t: "Filter arrives", touches: "How to react mid-query → What to skip", note: "A join publishes its key range: 10 queued zones can no longer match and are dropped." },
-      { t: "Re-plan", touches: "What to fetch together · How much to hold · How threads share", note: "Dropped zones are never requested: two planned reads shrink to two zones each. The reads in flight finish unchanged." }
+      { t: "Open", touches: ["skip"] },
+      { t: "Plan reads", touches: ["fetch"] },
+      { t: "Claim", touches: ["share", "hold"] },
+      { t: "Filter arrives", touches: ["react", "skip"] },
+      { t: "Re-plan", touches: ["skip", "fetch", "hold", "share"] }
     ];
     var step = STEPS.length - 1, onSel = function () {};
     ctx.root.addEventListener("fig:select", function (ev) { onSel(ev.detail); });
     Fig.legend(ctx.root, [
-      { label: "skipped by statistics", cls: "is-track" },
-      { label: "kept, queued; read planned", cls: "is-muted" },
-      { label: "leased by a worker; read issued", cls: "is-keep" },
-      { label: "dropped by the runtime filter (outline: dropped from a planned read)", cls: "is-claim" }
+      { label: "skipped at open", cls: "is-track" },
+      { label: "queued or planned", cls: "is-muted" },
+      { label: "claimed, in flight", cls: "is-keep" },
+      { label: "dropped by filter", cls: "is-claim" }
     ]);
 
     function zoneState(i, s) {
@@ -195,7 +198,7 @@
       return "queued";
     }
     var CLS = { skip: "is-track", queued: "is-muted", leased: "is-keep", dropped: "is-claim" };
-    var LABEL = { skip: "skipped by statistics at open", queued: "kept and queued", leased: "leased by a worker", dropped: "dropped by the runtime filter before it was read" };
+    var LABEL = { skip: "skipped at open", queued: "queued", leased: "claimed", dropped: "dropped by filter" };
     function readSpan(r, s) { return s >= 4 && r.after ? r.after : [r.a, r.b]; }
     function readState(r, s) { if (s < 1) return null; if (r.inflight && s >= 2) return s >= 4 ? "done" : "inflight"; return "planned"; }
 
@@ -207,13 +210,14 @@
       var el = Fig.svg(ctx.stage), W = el.w, H = el.h;
       var narrow = W < 520;
       var labW = narrow ? 0 : 58, x0 = labW, gw = W - labW - 4, zw = gw / N;
-      var zy = narrow ? 34 : 26, zh = 34, ry = zy + zh + 18, rh = 12, ty = H - 46;
+      var zy = narrow ? 44 : 26, zh = 34, ry = zy + zh + 18, rh = 12, ty = ry + rh + 34, cy = ty + 40, ch = 20;
       if (!narrow) {
         el("text", { x: 0, y: zy + zh / 2 + 4, "class": "mono", text: "zones" });
         el("text", { x: 0, y: ry + rh - 1, "class": "mono", text: "reads" });
         el("text", { x: 0, y: ty + 4, "class": "mono", text: "time" });
+        el("text", { x: 0, y: cy + ch / 2 + 4, "class": "mono", text: "decides" });
       } else {
-        el("text", { x: 0, y: zy - 16, "class": "mono", text: "zones, with reads below" });
+        el("text", { x: 0, y: zy - 24, "class": "mono", text: "zones, with reads below" });
       }
       var targets = [];
       for (var i = 0; i < N; i++) {
@@ -244,6 +248,13 @@
         var anchor = k === 0 ? "start" : k === STEPS.length - 1 ? "end" : "middle";
         el("text", { x: tx(k), y: ty + 22, "text-anchor": anchor, "class": cur ? "strong" : "mono", text: (k + 1) + (narrow ? "" : " " + S.t) });
       });
+      // the decisions this step touches, as chips
+      var cgap = 6, cw = Math.min(84, (gw - cgap * (DECISIONS.length - 1)) / DECISIONS.length);
+      DECISIONS.forEach(function (d, k) {
+        var on = STEPS[step].touches.indexOf(d) >= 0, cx = x0 + k * (cw + cgap);
+        el("rect", { x: cx, y: cy, width: cw, height: ch, rx: 3, "class": on ? "is-claim" : "is-track" });
+        el("text", { x: cx + cw / 2, y: cy + ch / 2 + 4, "text-anchor": "middle", "class": on ? "strong" : "mono", style: on ? "fill: var(--sp-on-accent)" : null, text: d });
+      });
       ctx.root.removeAttribute("data-has-active");
       Fig.selectable(ctx.root, targets);
       onSel = function (node) {
@@ -253,8 +264,7 @@
           Fig.readout(ctx.readout, [{ label: "Zone", value: String(i) }, { label: "State at step " + (step + 1), value: LABEL[zoneState(i, step)], claim: zoneState(i, step) === "dropped" }]);
         } else {
           var r = READS[Number(node.getAttribute("data-r"))], sp = readSpan(r, step);
-          Fig.readout(ctx.readout, [{ label: "Read", value: "zones " + sp[0] + "–" + sp[1] }, { label: "State", value: { inflight: "in flight", done: "complete", planned: "planned" }[readState(r, step)] },
-            { note: r.inflight ? "Issued before the filter arrived; it completes with all six zones." : step >= 4 ? "Planned over six zones; four were dropped, so it now covers two." : "Planned, not yet issued." }]);
+          Fig.readout(ctx.readout, [{ label: "Read", value: "zones " + sp[0] + "–" + sp[1] }, { label: "State", value: { inflight: "in flight", done: "complete", planned: "planned" }[readState(r, step)] }]);
         }
       };
       function readout() {
@@ -264,8 +274,7 @@
         Fig.readout(ctx.readout, [
           { label: "Step " + (step + 1), value: STEPS[step].t, claim: step === 3 },
           { label: "Zones in reads", value: step >= 1 ? planned : 0 },
-          { label: "Dropped by filter", value: dropped, claim: dropped > 0 },
-          { note: STEPS[step].note + " Decision: " + STEPS[step].touches + "." }
+          { label: "Dropped by filter", value: dropped, claim: dropped > 0 }
         ]);
       }
       readout();
