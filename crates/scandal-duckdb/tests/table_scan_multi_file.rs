@@ -1,0 +1,327 @@
+//! `scandal_vortex`, `scandal_parquet` and `scandal_duckdb` over several files: each scan is one
+//! `Plan::Concat` of lazily opened files, so these compare every format against the same rows
+//! in a native DuckDB table, through globs and path lists, with filters and projections.
+
+#![allow(clippy::tests_outside_test_module)]
+
+use std::io::{BufRead, BufReader, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use scandal_duckdb::{ConnectionRef, Database, ExtractedValue};
+use tempfile::tempdir;
+use vortex_error::{VortexResult, vortex_err};
+
+/// Rows per file; three files differ in every column so a dropped or repeated file shows.
+const ROWS_PER_FILE: i64 = 70_000;
+const FILES: i64 = 3;
+
+fn file_rows(file: i64) -> String {
+    let start = file * ROWS_PER_FILE;
+    format!(
+        "SELECT i::BIGINT AS id, (i % 7)::INTEGER AS cat, (i * 0.5)::DOUBLE AS val, \
+         CASE WHEN i % 11 = 0 THEN NULL ELSE 'f{file}-' || (i % 101)::VARCHAR END AS s \
+         FROM range({start}, {start} + {ROWS_PER_FILE}) t(i)"
+    )
+}
+
+fn rows(conn: &ConnectionRef, sql: &str) -> VortexResult<Vec<Vec<ExtractedValue>>> {
+    let mut out = Vec::new();
+    for chunk in conn.query(sql)? {
+        let len = chunk.len();
+        for row in 0..len {
+            out.push(
+                (0..chunk.column_count())
+                    .map(|col| {
+                        chunk
+                            .get_vector(col)
+                            .get_value(row, len)
+                            .map_or(ExtractedValue::Null, |v| v.extract())
+                    })
+                    .collect(),
+            );
+        }
+    }
+    Ok(out)
+}
+
+/// Writes the three files of each format under `dir` and the reference table `native`.
+fn write_files(conn: &ConnectionRef, dir: &Path) -> VortexResult<()> {
+    let all: Vec<String> = (0..FILES).map(file_rows).collect();
+    conn.query(&format!(
+        "CREATE TABLE native AS {}",
+        all.join(" UNION ALL ")
+    ))?;
+    for (file, select) in all.iter().enumerate() {
+        let base = dir.join(format!("part-{file}"));
+        let base = base.display();
+        conn.query(&format!(
+            "COPY ({select}) TO '{base}.parquet' (FORMAT parquet, ROW_GROUP_SIZE 20000)"
+        ))?;
+        conn.query(&format!(
+            "COPY ({select}) TO '{base}.vortex' (FORMAT vortex)"
+        ))?;
+        conn.query(&format!("ATTACH '{base}.duckdb' AS part{file}"))?;
+        conn.query(&format!("CREATE TABLE part{file}.t AS {select}"))?;
+        conn.query(&format!("DETACH part{file}"))?;
+    }
+    Ok(())
+}
+
+fn assert_same(conn: &ConnectionRef, source: &str, query: &str) -> VortexResult<()> {
+    let expected = rows(conn, &query.replace("{t}", "native"))?;
+    let actual = rows(conn, &query.replace("{t}", source))?;
+    assert!(!expected.is_empty(), "empty reference for `{query}`");
+    assert_eq!(
+        format!("{actual:?}"),
+        format!("{expected:?}"),
+        "{source} differs on `{query}`"
+    );
+    Ok(())
+}
+
+#[test]
+fn table_scans_match_native_across_files() -> VortexResult<()> {
+    let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
+    let db = Database::open_in_memory()?;
+    let conn = db.connect()?;
+    conn.query("PRAGMA threads=4;")?;
+    scandal_duckdb::initialize(&db)?;
+    write_files(&conn, dir.path())?;
+
+    let d = dir.path().display();
+    let list = |ext: &str| {
+        let paths: Vec<String> = (0..FILES)
+            .map(|f| format!("'{d}/part-{f}.{ext}'"))
+            .collect();
+        format!("[{}]", paths.join(", "))
+    };
+    let sources = [
+        format!("scandal_vortex('{d}/*.vortex')"),
+        format!("vortex_table_scan({})", list("vortex")),
+        format!("scandal_parquet('{d}/*.parquet')"),
+        format!("scandal_parquet({})", list("parquet")),
+        format!("scandal_duckdb('{d}/*.duckdb', 't')"),
+        format!("scandal_duckdb({}, 't')", list("duckdb")),
+    ];
+    let queries = [
+        "SELECT COUNT(*) FROM {t}",
+        "SELECT COUNT(*), SUM(val), MIN(id), MAX(id), COUNT(s) FROM {t} WHERE cat = 3 AND id % 5 <> 0",
+        "SELECT cat, COUNT(*), SUM(id) FROM {t} WHERE s LIKE 'f2-%' OR id < 100 GROUP BY cat ORDER BY cat",
+        "SELECT s, id FROM {t} WHERE id BETWEEN 69990 AND 70010 ORDER BY id",
+        "SELECT COUNT(*) FROM (SELECT * FROM {t} LIMIT 1234)",
+    ];
+    for source in &sources {
+        for query in queries {
+            assert_same(&conn, source, query)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn table_scans_reject_a_later_file_with_another_schema() -> VortexResult<()> {
+    let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
+    let db = Database::open_in_memory()?;
+    let conn = db.connect()?;
+    scandal_duckdb::initialize(&db)?;
+    let d = dir.path().display();
+    let other = "SELECT 1::INTEGER AS other";
+    for (name, select) in [("a", file_rows(0)), ("b", other.to_owned())] {
+        conn.query(&format!(
+            "COPY ({select}) TO '{d}/{name}.parquet' (FORMAT parquet)"
+        ))?;
+        conn.query(&format!(
+            "COPY ({select}) TO '{d}/{name}.vortex' (FORMAT vortex)"
+        ))?;
+        conn.query(&format!("ATTACH '{d}/{name}.duckdb' AS db_{name}"))?;
+        conn.query(&format!("CREATE TABLE db_{name}.t AS {select}"))?;
+        conn.query(&format!("DETACH db_{name}"))?;
+    }
+
+    // Bind reads only the first file, so the second file's schema surfaces when it is opened.
+    for source in [
+        format!("scandal_parquet('{d}/*.parquet')"),
+        format!("scandal_vortex('{d}/*.vortex')"),
+        format!("scandal_duckdb('{d}/*.duckdb', 't')"),
+    ] {
+        for query in ["SELECT COUNT(*) FROM {t}", "SELECT SUM(id) FROM {t}"] {
+            let sql = query.replace("{t}", &source);
+            let err = conn
+                .query(&sql)
+                .map(|result| result.into_iter().for_each(drop))
+                .err()
+                .ok_or_else(|| vortex_err!("`{sql}` must fail on the mismatched file"))?;
+            assert!(err.to_string().contains("match"), "`{sql}`: {err}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn explain_names_the_table_scan() -> VortexResult<()> {
+    let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
+    let db = Database::open_in_memory()?;
+    let conn = db.connect()?;
+    scandal_duckdb::initialize(&db)?;
+    write_files(&conn, dir.path())?;
+    let d = dir.path().display();
+    for explain in ["EXPLAIN", "EXPLAIN ANALYZE"] {
+        let plan = format!(
+            "{:?}",
+            rows(
+                &conn,
+                &format!(
+                    "{explain} SELECT SUM(val) FROM scandal_parquet('{d}/*.parquet') WHERE cat = 3"
+                ),
+            )?
+        );
+        assert!(
+            plan.contains("scandal_parquet"),
+            "{explain} lacks the function: {plan}"
+        );
+    }
+    Ok(())
+}
+
+/// Serves `dir` over HTTP/1.1 with `HEAD` and single-range `GET`, until the guard drops.
+struct FileServer {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl FileServer {
+    fn start(dir: PathBuf) -> VortexResult<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| vortex_err!("{e}"))?;
+        let addr = listener.local_addr().map_err(|e| vortex_err!("{e}"))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| vortex_err!("{e}"))?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_stop = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            while !server_stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let dir = dir.clone();
+                        std::thread::spawn(move || drop(serve(stream, &dir)));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Ok(Self {
+            addr,
+            stop,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for FileServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            drop(thread.join());
+        }
+    }
+}
+
+fn serve(mut stream: TcpStream, dir: &Path) -> std::io::Result<()> {
+    stream.set_nonblocking(false)?;
+    let mut reader = BufReader::new(stream.try_clone()?);
+    loop {
+        let mut request = String::new();
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line)? == 0 {
+                return Ok(());
+            }
+            if line == "\r\n" {
+                break;
+            }
+            request.push_str(&line);
+        }
+        let mut parts = request.split_whitespace();
+        let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or("/"));
+        let Ok(body) = std::fs::read(dir.join(path.trim_start_matches('/'))) else {
+            stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")?;
+            continue;
+        };
+        let len = body.len();
+        let range = request.lines().find_map(|line| {
+            let (start, end) = line
+                .to_ascii_lowercase()
+                .strip_prefix("range: bytes=")?
+                .trim()
+                .split_once('-')
+                .map(|(s, e)| (s.to_owned(), e.to_owned()))?;
+            let start: usize = start.parse().ok()?;
+            let end = end.parse::<usize>().map_or(len - 1, |end| end.min(len - 1));
+            Some(start..=end)
+        });
+        let head = method == "HEAD";
+        match range {
+            Some(range) if !head => {
+                let slice = &body[range.clone()];
+                write!(
+                    stream,
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{len}\r\nAccept-Ranges: bytes\r\n\r\n",
+                    slice.len(),
+                    range.start(),
+                    range.end()
+                )?;
+                stream.write_all(slice)?;
+            }
+            _ => {
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nAccept-Ranges: bytes\r\n\r\n"
+                )?;
+                if !head {
+                    stream.write_all(&body)?;
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn table_scans_over_http_match_native() -> VortexResult<()> {
+    let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
+    let db = Database::open_in_memory()?;
+    let conn = db.connect()?;
+    scandal_duckdb::initialize(&db)?;
+    if let Err(e) = conn.query("LOAD httpfs") {
+        eprintln!("skipping HTTP table scans: httpfs is not installed ({e})");
+        return Ok(());
+    }
+    write_files(&conn, dir.path())?;
+    let server = FileServer::start(dir.path().to_path_buf())?;
+    let urls = |ext: &str| {
+        let urls: Vec<String> = (0..FILES)
+            .map(|f| format!("'http://{}/part-{f}.{ext}'", server.addr))
+            .collect();
+        format!("[{}]", urls.join(", "))
+    };
+    for source in [
+        format!("scandal_parquet({})", urls("parquet")),
+        format!("scandal_vortex({})", urls("vortex")),
+    ] {
+        for query in [
+            "SELECT COUNT(*) FROM {t}",
+            "SELECT cat, COUNT(*), SUM(val), COUNT(s) FROM {t} WHERE id % 3 = 0 GROUP BY cat ORDER BY cat",
+        ] {
+            assert_same(&conn, &source, query)?;
+        }
+    }
+    Ok(())
+}

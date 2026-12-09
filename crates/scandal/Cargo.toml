@@ -29,7 +29,7 @@ parking_lot = { workspace = true }
 roaring = { workspace = true }
 rustc-hash = { workspace = true }
 smallvec = { workspace = true }
-tokio = { workspace = true, features = ["rt", "sync"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync"] }
 vortex-array = { workspace = true }
 vortex-arrow = { workspace = true, optional = true }
 vortex-buffer = { workspace = true }

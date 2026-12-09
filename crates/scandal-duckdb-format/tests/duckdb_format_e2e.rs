@@ -38,17 +38,28 @@ use vortex_array::arrays::{
 use vortex_array::validity::Validity;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
-const DUCKDB_BIN: &str = "/opt/homebrew/bin/duckdb";
+/// The DuckDB CLI: `$DUCKDB_BIN`, else Homebrew's, else `duckdb` on `PATH`.
+fn duckdb_bin() -> String {
+    std::env::var("DUCKDB_BIN").unwrap_or_else(|_| {
+        let brew = "/opt/homebrew/bin/duckdb";
+        if Path::new(brew).exists() {
+            brew.to_string()
+        } else {
+            "duckdb".to_string()
+        }
+    })
+}
 
 fn run_duckdb_sql(db_path: Option<&Path>, sql: &str) -> VortexResult<String> {
-    let mut cmd = Command::new(DUCKDB_BIN);
+    let duckdb_bin = duckdb_bin();
+    let mut cmd = Command::new(&duckdb_bin);
     if let Some(p) = db_path {
         cmd.arg(p);
     }
     cmd.args(["-csv", "-noheader", "-c", sql]);
     let out = cmd
         .output()
-        .map_err(|e| vortex_err!("Failed to spawn {DUCKDB_BIN}: {e}"))?;
+        .map_err(|e| vortex_err!("Failed to spawn {duckdb_bin}: {e}"))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         vortex_bail!("DuckDB CLI failed ({}): {stderr}", out.status);

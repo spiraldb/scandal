@@ -41,15 +41,12 @@ Do not invent new classes. Chapter `<style>` blocks may only scope existing clas
 - **Page:** `page`, `chapter-head`, `eyebrow` (add `live` for a blue marker), `lede`, `chapter-reqs`, `toc`, `prose`, `skip-link`.
 - **Figure:** `fig`, `fig-controls`, `fig-stage`, `fig-readout`, `fig-legend` (made by `Fig.legend`), `fig-num`, `seg`, `range`, `btn`, `btn primary` (at most one per view), `btn ghost`.
 - **Blocks:**
-  - `thread`, `thread side`, `thread-body` and `thread-table`. The table is rendered from `data.js`, and `data-stage` on the aside marks the current row.
-  - `internals`: put `data-for` (any of `datafusion duckdb vortex rust`) and the `id` on the section, with no id on its `h3`.
-  - `in-code`: the header holds `.crate`, `.path`, `.sym` and `.loc`.
-  - `note`, `note prior`, and `limits` (with `h2#limits`).
+  - `thread` and `thread-body`: one short Q6 aside per chapter. `thread-table` (the six-stage table rendered from `data.js`) appears only at `evidence.html#q6-end`.
+  - `note`. (`internals`, `in-code`, `note prior` and per-chapter `limits` are retired; see Editorial policy.)
 - **Inline:**
   - `term`: `<a class="term" data-term="slug" href="glossary.html#g-slug">`, on first use per page only.
   - `num`: `<span class="num" data-num="key">fallback</span>`.
   - `<span data-label="df-parquet" data-form="short">`.
-  - `tag-m`, `tag-d`, `tag-i`.
 - **Tables:**
   - `tbl`. Add `n` on numeric cells.
   - `tbl stack`: below 600px it stacks, and each `td` needs a `data-th` label.
@@ -61,13 +58,25 @@ Do not invent new classes. Chapter `<style>` blocks may only scope existing clas
   - **Other:** `dashed` sets the stroke dash. `axis`, `grid` and `rule` style axes and gridlines. `mono`, `ink` and `strong` style text.
   - **Selection:** an element with `[data-sel]` takes part in the selection model.
 
+## Editorial policy (owner decision, 2026-12)
+
+The reader knows OLAP: Parquet, DuckDB, DataFusion, zone maps, pushdown, object-store latency. They do not know this codebase and do not want to. Every paragraph must move them from the top of the page to the bottom.
+
+- **No code citations.** Do not use `aside.in-code`, Rust type names, crate names or file paths in chapter prose or figures. The code is for contributors; `DESIGN.md` serves them.
+- **No `section.internals`.** "If you know DataFusion/DuckDB/Vortex/Rust" asides are secondary context. If one sentence of it is essential to the story, put that sentence in the prose.
+- **No other engines' source.** Compare with DataFusion or DuckDB by behaviour ("prunes row groups, but filters every row it reads"), never by their type or function names.
+- **No visible M/D/I tags** in prose. Provenance lives in the `data-num` hover.
+- **The Q6 thread** is at most one aside per chapter, a few sentences.
+- **No per-chapter `#limits`.** What is not built or was simulated lives in one list, `evidence.html#limits`; what runs where lives in the appendix (`matrix.html`).
+- **Benchmark-run footnotes** (which run, which commit, which sweep) belong in `evidence.html#method`, nowhere else.
+
 ## Prose rules the shell enforces
 
 - **Numbers.** Every number goes through `data-num`. The fallback text must equal the key's `text`, ignoring spaces, commas and a trailing `x`/`×`. A missing key, a null value or a mismatch logs `console.warn`. Hovering a number shows its scale, storage, baseline and machine. If you need a number that is not in `data.js`, write `<span class="num" data-num="proposed.key">literal</span>` and list it in your hand-back.
 - **Raw benchmark ids** (`scandal-df-vx`, `scandal-df-pq`, `vortex-datafusion` as a baseline, `df-parquet`) appear only as `data-label` or `Fig.label()` arguments. Short labels need the long form in the caption or legend.
-- **Code citations.** Every `aside.in-code` needs a `.crate` whose text is a `crateMap` label: `vortex-scan`, `vortex-io`, `vortex-scan (host)`, `vortex-layout`, `vortex-parquet (proposed)`, `experimental`, `vortex-datafusion`, `vortex-duckdb` or `upstream gap`. The shell checks the label against the path prefix. For example, `crates/scandal/src/io/` must be `vortex-io` and `crates/scandal/src/host/` must be `vortex-scan (host)`. The inline form is `vortex-scan · crates/scandal/src/scan/worker.rs:331`.
+- **Code citations.** Retired in chapters (Editorial policy). The shell still checks any `aside.in-code` it finds against `crateMap`.
 - **Headings.** h2/h3 need hand-set ids. The shell turns them into self-links and builds the TOC from them. Do not use h4 in prose.
-- **Q6 thread.** Use `<aside class="thread" data-stage="N">` with an empty `div.thread-table`. Stage texts and M/D/I tags live in `data.js` `thread.q6.stages`.
+- **Q6 thread.** Use `<aside class="thread" data-stage="N">`; only `evidence.html#q6-end` adds an empty `div.thread-table`. Stage texts and M/D/I tags live in `data.js` `thread.q6.stages`.
 
 ## Glossary
 
@@ -83,7 +92,7 @@ SCANDAL_GLOSSARY.define("plan", {
 
 - **`def`** is at most 40 words of plain text. Longer definitions log a warning.
 - **`where`** is the section that defines the term.
-- **`code`** is the Rust name. It feeds "Types in the code" on the glossary page.
+- **`code`** is the Rust name, kept for contributors; the glossary page does not show it.
 - **Ownership.** Defining a slug owned by another chapter, or an unknown slug, logs a warning. New slugs go through WP0.
 - **Slugs added by owner direction:**
   - `operator-pushdown` belongs to why.
@@ -140,7 +149,7 @@ Fig.selectable(ctx.root, ".lane", {onSelect: function (node) { /* update readout
 var seg = Fig.seg(ctx.controls, function (value, button) {});   // seg.value(), seg.set(v, silent)
 var st = Fig.stepper(ctx.root, {steps: 5, initial: "last", onStep: function (i) {}});
                                                    // Play/Step/Reset ([data-step] buttons, created if absent)
-Fig.readout(ctx.readout, [{label: "Zones read", value: 140, claim: true}, {label: "Bytes", value: Fig.fmt.bytes(n)}, {note: "Schematic"}]);
+Fig.readout(ctx.readout, [{label: "Zones read", value: 140, claim: true}, {label: "Bytes", value: Fig.fmt.bytes(n)}]);
 Fig.legend(ctx.root, [{label: Fig.label("df-parquet"), cls: Fig.seriesClass("df-parquet")}, {label: "not built", pattern: "dots"}]);
 Fig.fmt.int(21380) /* "21 380" */; Fig.fmt.bytes(1572864) /* "1.50 MiB" */; Fig.fmt.ms(0.302) /* "302 µs" */;
 Fig.fmt.ratio(11.77) /* "11.8×" */; Fig.fmt.pct(0.191) /* "19.1%" (takes a fraction) */; Fig.fmt.num(1.5, 2);
@@ -165,8 +174,10 @@ Fig.byteStrip(ctx.stage, {total, ranges: [{start, end}], merged: [{start, end}],
 
 The figure contract:
 - **Default state.** The default state is the claim. A stepper defaults to its last step.
-- **Fixed layout.** Stage height is fixed. Counters go in `.fig-readout`, which has a fixed height. Interaction never relayouts the page.
-- **Illustrative data.** An invented input puts `data-illustrative` on the `<figure>`, and the caption ends with "Schematic; not a measurement." Fig warns otherwise.
+- **Fixed layout.** Stage height is fixed. Counters go in `.fig-readout`, a fixed two-line box (`height: 3.5rem; overflow: hidden`). Readouts hold short label/value pairs, never sentences, and every state must fit at 375px wide: hover never changes the size of anything. `tools/hover-probe.js` checks this (see Acceptance).
+- **The diagram carries the point.** Text inside the SVG is labels only: a few words each, no sentences, no type names. If the figure cannot be understood without a paragraph of in-graphic text, redraw it or cut it. A text tree or a table drawn in SVG is not a diagram.
+- **No hover instructions** in captions ("Hover a bar to…") unless the interaction is not obvious.
+- **Illustrative data.** An invented input puts `data-illustrative` on the `<figure>`; Fig adds a "Schematic" badge after the figure number. Do not repeat it in the caption.
 - **Caption.** Write `<span class="fig-num">Figure N.M</span>` followed by one sentence saying what to notice.
 - **Rendering.** Use SVG everywhere. Canvas is only for the DotField and, if needed, 733+ cells.
 - **No animated dots behind text.** The DotField is decoration in its own band (index `.hero-field`) with nothing layered over or under it. Never use it, or any moving texture, as the background of headings, prose, captions, figures or the top bar.
@@ -192,6 +203,8 @@ grep -ni scandal $P.html | grep -vE 'class="path"|<script src=|SCANDAL_|data-num
 grep -nE 'scandal-df-(vx|pq)|df-parquet' $P.html figs/$P.js | grep -vE 'data-label="|Fig\.(label|series|seriesClass)\('
 # release claims
 grep -niE 'released|in a release|available in vortex|ships in|shipped' $P.html
+# in a browser on the served explainer (any page), every figure at both widths must report ok:
+#   (await import("./tools/hover-probe.js")).probe(["plan"])
 ```
 
 In a browser (open `$P.html` from `file://`):

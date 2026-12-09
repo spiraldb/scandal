@@ -15,7 +15,7 @@
 
   // ---------------------------------------------------------------- formatting
   var THIN = " ";
-  function group(n) { return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, THIN); }
+  function group(n) { return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ","); }
   Fig.fmt = {
     // 21380 -> "21 380" (thin space)
     int: function (n) { if (n == null || isNaN(n)) return "n/a"; var r = Math.round(n); return (r < 0 ? "-" : "") + group(Math.abs(r)); },
@@ -376,8 +376,13 @@
     var cap = root.querySelector("figcaption");
     if (!cap) { console.warn("[fig] #" + root.id + " has no figcaption"); return; }
     if (!cap.querySelector(".fig-num")) console.warn("[fig] #" + root.id + " caption lacks .fig-num");
-    if (root.hasAttribute("data-illustrative") && !/Schematic; not a measurement\.\s*$/.test(cap.textContent))
-      console.warn("[fig] #" + root.id + " is data-illustrative; its caption must end \"Schematic; not a measurement.\"");
+    // Invented inputs get a "Schematic" badge after the figure number, instead of a caption sentence.
+    if (root.hasAttribute("data-illustrative") && !cap.querySelector(".fig-badge")) {
+      var b = document.createElement("span"); b.className = "fig-badge"; b.textContent = "Schematic";
+      b.title = "Illustrative input; not a measurement";
+      var num = cap.querySelector(".fig-num");
+      if (num) num.after(b); else cap.prepend(b);
+    }
   }
   Fig.mount = function (id, init) {
     function run() {
