@@ -99,7 +99,6 @@
   }
   if (typeof Fig === "undefined" || typeof document === "undefined") return;
 
-  function int(n) { return Fig.fmt.int(n); }
   // A class sets `fill` in CSS and would beat the attribute, so a hatched rect drops its class.
   function hatchRect(rect, el, cls) { rect.setAttribute("class", ""); rect.setAttribute("fill", Fig.pattern(el, "hatch", { cls: cls })); return rect; }
 
@@ -116,10 +115,12 @@
       spread: [2450, 7450, 12450, 17450, 22450, 27450, 32450, 37450, 42450, 46450]
     };
     var KEY_MAX = ZN * 1000;
-    var segs = ctx.controls.querySelectorAll(".seg");
-    var mode = Fig.seg(segs[0], function () { draw(); });
-    var layout = Fig.seg(segs[1], function () { stepper.go(KEY_SETS[layout.value()].length); });
+    var layout = Fig.seg(ctx.controls, function () { stepper.go(KEY_SETS[layout.value()].length); });
     var stepper = Fig.stepper(ctx.root, { steps: KEY_SETS.burst.length + 1, initial: "last", onStep: function () { draw(); } });
+    Fig.legend(ctx.root, [
+      { label: "zone opened", cls: "is-claim" },
+      { label: "zone skipped", cls: "is-skip" }
+    ]);
 
     function draw() {
       if (!stepper || !layout) return;
@@ -128,16 +129,15 @@
       var el = Fig.svg(ctx.stage), W = el.w, padL = 10, padR = 10;
       var x = Fig.scale.linear([0, KEY_MAX], [padL, W - padR]);
       var cell = (W - padL - padR) / ZN;
-      var stripY = 84, stripH = 28, outY = 152, outH = 20;
-      var opened = rp.opened, nOpen = Object.keys(opened).length;
-      var incl = mode.value() === "include";
+      var stripY = 84, stripH = 28;
+      var opened = rp.opened;
 
-      el("text", { x: padL, y: 14, "class": "mono", style: "font-size:10px", text: "key stream (sorted), consumed keys filled" });
+      el("text", { x: padL, y: 14, "class": "mono", style: "font-size:10px", text: "sorted keys" });
       keys.forEach(function (k, j) {
         var done = j < i, now = j === i - 1;
         el("rect", { x: x(k) - 1.5, y: now ? 20 : 26, width: 3, height: now ? 24 : 18, "class": now ? "is-claim" : done ? "is-keep" : "is-skip" });
       });
-      el("text", { x: padL, y: 62, "class": "mono", style: "font-size:10px", text: i ? "zone bounds read for key " + int(rp.last.key) + ": " + rp.last.probes.length : "no key consumed yet" });
+      el("text", { x: padL, y: 62, "class": "mono", style: "font-size:10px", text: "bounds checked" });
       rp.last.probes.forEach(function (p) {
         el("circle", { cx: padL + (p + 0.5) * cell, cy: 74, r: Math.max(2, Math.min(4, cell / 3)), "class": "stroke is-series-1", "stroke-width": 1.5, fill: "none" });
       });
@@ -147,25 +147,15 @@
       if (i) {
         var cx = padL + rp.cursor * cell;
         el("path", { d: "M" + (cx + cell / 2) + "," + (stripY + stripH + 3) + " l-4,7 l8,0 z", "class": "is-keep" });
-        var curLabel = "cursor: zone " + rp.cursor, curX = cx + cell / 2 + 7;
-        el("text", curX + 92 > W ? { x: cx - 3, y: stripY + stripH + 11, "text-anchor": "end", "class": "mono", style: "font-size:10px", text: curLabel } : { x: curX, y: stripY + stripH + 11, "class": "mono", style: "font-size:10px", text: curLabel });
+        var curX = cx + cell / 2 + 7;
+        el("text", curX + 50 > W ? { x: cx - 3, y: stripY + stripH + 11, "text-anchor": "end", "class": "mono", style: "font-size:10px", text: "cursor" } : { x: curX, y: stripY + stripH + 11, "class": "mono", style: "font-size:10px", text: "cursor" });
       }
-      el("text", { x: padL, y: outY - 8, "class": "mono", style: "font-size:10px", text: incl ? "output rows: matches only" : "output rows: everything except the matches" });
-      for (var oz = 0; oz < ZN; oz++) {
-        var hit = !!opened[oz], cls = incl ? (hit ? "is-claim" : "is-skip") : "is-keep";
-        var r = el("rect", { x: padL + oz * cell, y: outY, width: Math.max(1, cell - 1.5), height: outH, "class": cls });
-        if (!incl && hit) hatchRect(r, el, "is-keep");
-      }
-      el("text", { x: padL, y: 205, "class": "mono", style: "font-size:10px", text: "zone 0" });
-      el("text", { x: W - padR, y: 205, "text-anchor": "end", "class": "mono", style: "font-size:10px", text: "zone " + (ZN - 1) });
+      el("text", { x: padL, y: 160, "class": "mono", style: "font-size:10px", text: "zone 0" });
+      el("text", { x: W - padR, y: 160, "text-anchor": "end", "class": "mono", style: "font-size:10px", text: "zone " + (ZN - 1) });
 
-      var measured = ctx.data.canon["sorted_probe.sf1.zones_skipped"];
-      var fullBisect = Math.ceil(Math.log2(ZN)) * 2;
       Fig.readout(ctx.readout, [
-        { label: "Zones opened", value: nOpen + " of " + ZN, claim: true },
-        { label: "Cursor moved by this key", value: i ? (rp.cursor - prev.cursor) + " zones" : "none yet" },
-        { label: "Bound checks, all keys", value: rp.checks + " over " + i + " keys" },
-        { note: "A binary search over all " + ZN + " zones would make about " + fullBisect + " checks for every key; the gallop's checks follow the distance the cursor moves. Key 17,950 in the burst set falls in the gap between two zones and opens none. Measured on the SF=1 file: " + (measured ? measured.text : "") + " zones skipped." }
+        { label: "Zones opened", value: Object.keys(opened).length + " of " + ZN, claim: true },
+        { label: "Last key moved cursor", value: i ? (rp.cursor - prev.cursor) + " zones" : "0 zones" }
       ]);
     }
     return draw;
@@ -202,14 +192,15 @@
         if (e.kind === "pass") done[e.run + ":" + e.zone] = "pass";
         else e.members.forEach(function (mm) { done[mm.run + ":" + mm.zone] = "cluster"; });
       });
-      el("text", { x: 8, y: 12, "class": "mono", style: "font-size:10px", text: "key axis, eight epochs" });
+      el("text", { x: 8, y: 12, "class": "mono", style: "font-size:10px", text: "key range" });
       for (var ep = 1; ep < EP; ep++) el("line", { x1: x(ep * EW) - 2, x2: x(ep * EW) - 2, y1: top - 4, y2: top + 3 * (laneH + laneGap) + 22 + laneH, "class": "stroke-ink", "stroke-width": 0.5, opacity: 0.25 });
       m.runs.forEach(function (r, s) {
         var y = top + s * (laneH + laneGap);
         el("text", { x: 8, y: y + laneH / 2 + 4, "class": "ink", style: W < 560 ? "font-size:10px" : "", text: W < 560 ? "Run " + s : runName[s] });
         r.forEach(function (zr, zi) {
           var st = done[s + ":" + zi];
-          el("rect", { x: x(zr[0]), y: y, width: Math.max(2, x(zr[1] + 1) - x(zr[0]) - 1), height: laneH, "class": st === "pass" ? "is-claim" : "is-keep" });
+          var zrect = el("rect", { x: x(zr[0]), y: y, width: Math.max(2, x(zr[1] + 1) - x(zr[0]) - 1), height: laneH, "class": "is-keep" });
+          if (st === "pass") hatchRect(zrect, el, "is-claim");
         });
       });
       var outY = top + 3 * (laneH + laneGap) + 22;
@@ -224,18 +215,17 @@
           a = lo; b = hi;
         }
         var rect = el("rect", { x: x(a), y: outY, width: Math.max(2, x(b + 1) - x(a) - 1), height: laneH, "class": e.kind === "pass" ? "is-claim" : "is-keep" });
-        if (e.kind === "pass") hatchRect(rect, el, "is-series-1");
+        if (e.kind === "pass") hatchRect(rect, el, "is-claim");
       });
       Fig.readout(ctx.readout, [
-        { label: "Epochs where the runs overlap", value: k + " of " + EP, claim: true },
-        { label: "Zones copied without decoding", value: nPass + " of " + (nPass + nDec) },
-        { label: "Zones decoded", value: nDec },
-        { note: k === 0 ? "No run overlaps another, so every zone is copied and the merge reads no keys." : "Each overlapping epoch costs three zones of decoding and the copied zones cost nothing, so the work follows k and not the size of the runs." }
+        { label: "Overlap", value: k + " of " + EP + " epochs" },
+        { label: "Copied", value: nPass + " of " + (nPass + nDec) + " zones", claim: true },
+        { label: "Decoded", value: nDec + " zones" }
       ]);
     }
     Fig.legend(ctx.root, [
-      { label: "Zone copied without decoding", pattern: "hatch", cls: "is-series-1" },
-      { label: "Zone decoded in a cluster", cls: "is-keep" }
+      { label: "copied without decoding", pattern: "hatch", cls: "is-claim" },
+      { label: "decoded in a cluster", cls: "is-keep" }
     ]);
     return draw;
   });

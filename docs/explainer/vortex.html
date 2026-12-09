@@ -20,124 +20,37 @@
   <header class="chapter-head">
     <p class="eyebrow">Chapter 2</p>
     <h1>Vortex keeps data compressed until the engine needs a vector</h1>
-    <p class="lede">A <a class="term" data-term="scan-engine" href="glossary.html#g-scan-engine">scan engine</a> needs three things from the format it computes in: arrays that stay compressed in memory, a layout model that any file format’s metadata can be lowered into, and statistics whose meaning is known exactly. Vortex has all three. This chapter shows each one, then the payoff that only compressed arrays allow: a filter that runs on a dictionary’s values instead of its rows.</p>
-    <dl class="chapter-reqs">
-      <dt>You need</dt><dd><a class="term" data-term="zone" href="glossary.html#g-zone">zone</a>, <a class="term" data-term="statistics" href="glossary.html#g-statistics">statistics</a>, <a class="term" data-term="predicate-pushdown" href="glossary.html#g-predicate-pushdown">predicate pushdown</a>, <a class="term" data-term="batch" href="glossary.html#g-batch">batch</a></dd>
-      <dt>You get</dt><dd>array, encoding, canonical form, dictionary, run-end, frame of reference, bit-packing, ALP, FSST, layout, segment, zone map, lowerer, compressed-domain evaluation</dd>
-    </dl>
+    <p class="lede">ScanDAL reads every format, Parquet included, into Vortex’s in-memory arrays, because a filter can only run on an encoding that is still there when it runs.</p>
   </header>
   <nav class="toc" aria-label="On this page"></nav>
 
   <section class="prose">
-    <h2 id="what">A scan engine needs three things from a format</h2>
-    <p>Take one filter from TPC-H Q6: <code>l_discount BETWEEN 0.05 AND 0.07</code>. The column holds <span class="num" data-num="q6.rows">6,000,008</span> doubles drawn from only <span class="num" data-num="q6.disc_distinct">11</span> distinct values. Suppose it is stored as a dictionary, as any compressor would choose for eleven values. A reader that decodes first builds six million doubles and compares each one. A reader that can still see the dictionary in memory compares eleven values, and learns the answer for every row at once.</p>
-    <p>That second reader needs three things. (1) An in-memory column that can stay encoded, so the dictionary is still there when the filter runs. (2) A description of the file that says where the dictionary’s values and codes live, separately, so they can be fetched separately. (3) Statistics whose meaning is precise, so a zone the engine skips is provably empty and an aggregate it answers from metadata is provably right. Vortex calls these arrays, layouts and statistics. The rest of this chapter takes them in turn.</p>
+    <h2 id="what">A filter can run on eleven values instead of six million rows</h2>
+    <p>Take one filter from TPC-H Q6: <code>l_discount BETWEEN 0.05 AND 0.07</code>. The column holds <span class="num" data-num="q6.rows">6,000,008</span> doubles drawn from only <span class="num" data-num="q6.disc_distinct">11</span> distinct values, Suppose it is stored as a dictionary, as a compressor would choose. A reader that decodes first builds six million doubles and compares each one. A reader that still sees the dictionary in memory compares eleven values and learns the answer for every row at once. The second reader needs an in-memory column that stays encoded, and a file layout that stores the dictionary’s values apart from its codes.</p>
 
     <h2 id="arrays">An array is an encoding tree</h2>
-    <p>A Vortex <a class="term" data-term="array" href="glossary.html#g-array">array</a> is a column of values in memory: a logical type, a length, and an <a class="term" data-term="encoding" href="glossary.html#g-encoding">encoding</a> that says how the values are represented. Encodings nest. A <a class="term" data-term="dictionary" href="glossary.html#g-dictionary">dictionary</a> array has two children, the distinct values and one code per row, and the codes are themselves an array, often <a class="term" data-term="bit-packing" href="glossary.html#g-bit-packing">bit-packed</a> into the fewest bits that hold the largest code. A column is therefore a tree, and each node answers some questions about every row below it without decoding its children. A dictionary knows its distinct values, a constant array knows its one value, and a run-end array knows where each run starts.</p>
-    <p>Every type also has a <a class="term" data-term="canonical" href="glossary.html#g-canonical">canonical form</a>, the fully decoded representation: a buffer of fixed-width values for numbers and dates, a bitmap for booleans, string views for text, and children for structs and lists. Canonical arrays share Apache Arrow’s memory layout. That is what lets a host hand a decoded column to an Arrow engine without a copy (<a href="interface.html#vectors">chapter 3</a>).</p>
+    <p>A Vortex <a class="term" data-term="array" href="glossary.html#g-array">array</a> is a column in memory: a logical type, a length, and an <a class="term" data-term="encoding" href="glossary.html#g-encoding">encoding</a>. Encodings nest. A <a class="term" data-term="dictionary" href="glossary.html#g-dictionary">dictionary</a> array has two children, the distinct values and one code per row, and the codes are themselves an array, usually <a class="term" data-term="bit-packing" href="glossary.html#g-bit-packing">bit-packed</a>. Others include <a class="term" data-term="run-end" href="glossary.html#g-run-end">run-end</a>, <a class="term" data-term="for" href="glossary.html#g-for">frame of reference</a>, <a class="term" data-term="alp" href="glossary.html#g-alp">ALP</a> for decimal-like doubles and <a class="term" data-term="fsst" href="glossary.html#g-fsst">FSST</a> for strings. Each node answers some questions about every row below it without decoding its children.</p>
+    <p>Every type also has a <a class="term" data-term="canonical" href="glossary.html#g-canonical">canonical form</a>, the fully decoded representation, and canonical arrays share Apache Arrow’s memory layout. A host hands a decoded column to an Arrow engine without a copy.</p>
   </section>
 
-  <figure class="fig" id="fig-encoding-tree" data-fig="2.1" data-h="330" data-h-sm="420" data-illustrative>
-    <div class="fig-controls" role="group" aria-label="Encoding tree controls">
-      <div class="seg" role="radiogroup" aria-label="Column">
-        <button type="button" role="radio" aria-checked="true" data-value="disc">l_discount</button>
-        <button type="button" role="radio" aria-checked="false" data-value="price">l_extendedprice</button>
-        <button type="button" role="radio" aria-checked="false" data-value="mode">l_shipmode</button>
-      </div>
-    </div>
-    <div class="fig-stage" role="group" aria-label="One column as a Vortex encoding tree beside the same column as a flat Arrow buffer"></div>
+  <figure class="fig" id="fig-encoding-tree" data-fig="2.1" data-h="260" data-h-sm="380" data-illustrative>
+    <div class="fig-stage" role="group" aria-label="l_discount as a Vortex dictionary tree beside the same column as a flat Arrow buffer"></div>
     <div class="fig-readout" aria-live="polite"></div>
-    <figcaption><span class="fig-num">Figure 2.1</span>The compressed tree is a fraction of the flat buffer’s size, and its top node already answers questions about every row; hover a node to see what a predicate learns there without decoding below it. The encodings are plausible choices for these generated columns, and the sizes are arithmetic over <span class="num" data-num="q6.rows">6,000,008</span> rows. Schematic; not a measurement.</figcaption>
+    <figcaption><span class="fig-num">Figure 2.1</span>The dictionary tree holds <span class="num" data-num="q6.disc_distinct">11</span> values and a small code per row, a fraction of the flat buffer of doubles. Schematic; not a measurement.</figcaption>
   </figure>
 
   <section class="prose">
-    <h2 id="extensible">Encodings are an open set, so the engine plans over layouts</h2>
-    <p>Vortex ships many encodings, and a writer picks one per block of each column. Six recur in this explainer.</p>
-    <div class="tbl-scroll">
-    <table class="tbl stack">
-      <thead><tr><th>Encoding</th><th>Stores</th><th>Answers without decoding</th></tr></thead>
-      <tbody>
-        <tr><td data-th="Encoding">Dictionary</td><td data-th="Stores">each distinct value once, plus a small code per row</td><td data-th="Answers">a predicate on the values decides every row</td></tr>
-        <tr><td data-th="Encoding"><a class="term" data-term="run-end" href="glossary.html#g-run-end">Run-end</a></td><td data-th="Stores">each run of equal values once, with the row where it ends</td><td data-th="Answers">a predicate per run; a search over run ends</td></tr>
-        <tr><td data-th="Encoding"><a class="term" data-term="for" href="glossary.html#g-for">Frame of reference</a></td><td data-th="Stores">integers minus a block reference, so they are small</td><td data-th="Answers">the block’s range, from the reference and the bit width</td></tr>
-        <tr><td data-th="Encoding">Bit-packing</td><td data-th="Stores">each integer in exactly as many bits as the largest needs</td><td data-th="Answers">nothing alone; it is the bottom of most trees</td></tr>
-        <tr><td data-th="Encoding"><a class="term" data-term="alp" href="glossary.html#g-alp">ALP</a></td><td data-th="Stores">decimal-looking doubles as integers under a shared power of ten</td><td data-th="Answers">comparisons, in the integer domain</td></tr>
-        <tr><td data-th="Encoding"><a class="term" data-term="fsst" href="glossary.html#g-fsst">FSST</a></td><td data-th="Stores">strings with frequent substrings replaced by one-byte codes</td><td data-th="Answers">single strings, each decoded alone</td></tr>
-      </tbody>
-    </table>
-    </div>
-    <p>The set is open. Encodings and layouts are registries keyed by an identifier string, and a new one registers itself in a session; a file written with it is readable by any reader that holds the registration. This forces a rule on the scan engine. It must plan over layouts and never over encodings, because the encoding set grows without it. Planning needs only what a layout exposes: its row count, its children, its zones and statistics, and the byte ranges it would read. The encodings stay inside the arrays a leaf decodes, where Vortex’s own compute functions handle them.</p>
-    <p>The piece that does the translation is a <a class="term" data-term="lowerer" href="glossary.html#g-lowerer">lowerer</a>: one per layout type, turning that layout into nodes of ScanDAL’s plan (<a href="interface.html#plan">chapter 3</a>). The Vortex integration registers nine, for flat, struct, chunked, dictionary, list, list view, zoned, legacy statistics and indexed layouts. A layout with no registered lowerer is an error rather than a silent fallback, and a new layout plugs in by registering its own.</p>
-  </section>
+    <h2 id="layouts">The engine plans over layouts, never encodings</h2>
+    <p>The encoding set is open: a new encoding registers itself, and any reader that holds the registration can read files written with it. So the scan engine plans over <a class="term" data-term="layout" href="glossary.html#g-layout">layouts</a>, which say how a column’s arrays are split into row blocks and stored, and leaves encodings to the arrays a leaf decodes. Each flat layout’s bytes are one <a class="term" data-term="segment" href="glossary.html#g-segment">segment</a>, a contiguous byte range the engine fetches. A dictionary layout stores values and codes as separate segments. A <a class="term" data-term="zone-map" href="glossary.html#g-zone-map">zone map</a> is its own small segment, so the statistics for every zone of a column are fetched without its data. A <a class="term" data-term="lowerer" href="glossary.html#g-lowerer">lowerer</a> per layout type turns the file’s footer into plan nodes without reading data (<a href="interface.html#plan">chapter 3</a>), and <a href="plan.html">chapter 4</a> uses the zone statistics to prove zones out and in.</p>
 
-  <aside class="in-code">
-    <header><span class="crate">vortex-layout</span><code class="path">crates/scandal-vortex/src/registry.rs</code><code class="sym">VortexLowererRegistry::with_builtins</code><span class="loc">L1307</span></header>
-    <pre><code>pub fn with_builtins() -&gt; Self {
-    let mut reg = Self::new();
-    reg.register(Arc::new(FlatLowerer))
-        .register(Arc::new(StructLowerer))
-        .register(Arc::new(ChunkedLowerer))
-        .register(Arc::new(DictLowerer))
-        .register(Arc::new(ListLowerer))
-        .register(Arc::new(ListViewLowerer))
-        .register(Arc::new(ZonedLowerer))
-        .register(Arc::new(LegacyStatsLowerer))
-        .register(Arc::new(IndexedLowerer));
-    reg
-}</code></pre>
-  </aside>
-
-  <section class="internals" data-for="vortex rust" id="int-lowerers">
-    <h3>How a layout becomes plan nodes</h3>
-    <p>A lowerer implements <code>VortexLayoutLowerer</code> (<code class="path">crates/scandal-vortex/src/registry.rs:1280</code>): <code>id()</code> returns the Vortex <code>LayoutId</code> it handles, and <code>lower(&amp;LayoutRef, &amp;VortexLowerCx) -&gt; VortexResult&lt;Arc&lt;Plan&gt;&gt;</code> returns a subtree of <code>enum Plan</code>. <code>register</code> inserts or replaces by <code>LayoutId</code>, so an application can override a built-in. The mapping is direct.</p>
+    <h2 id="dict">Dictionary values are filtered before codes</h2>
+    <p><a class="term" data-term="compressed-domain" href="glossary.html#g-compressed-domain">Compressed-domain evaluation</a> answers a question from an encoded array without decoding it. The plan can see exactly one encoding, the dictionary, because its values and codes are separate segments; for a Vortex dictionary layout, or a Parquet column chunk whose pages are all dictionary-encoded, the plan keeps them apart. The worker reads the values first and evaluates the filter on them alone. Three outcomes follow.</p>
     <ul>
-      <li>A flat layout becomes <code>Plan::Leaf(VortexFlatLeaf)</code>, which reads and decodes one segment.</li>
-      <li>A struct layout becomes <code>Plan::Struct</code> over a <code>VortexFieldTable</code>. A top-level struct with many row blocks becomes a <code>Plan::Sequence</code> of struct windows instead (<code class="path">crates/scandal-vortex/src/lowerer.rs:312</code>), so opening it costs the same for ten windows as for ten thousand.</li>
-      <li>A dictionary layout becomes <code>Plan::Dict</code> with separate values and codes plans and a <code>ShareId</code>, which lets every window share one decoded copy of the values.</li>
-      <li>A zoned layout wraps its child in <code>Plan::Indexed</code> with a <code>VortexZoneSource</code> over the zone map (<code class="path">crates/scandal-vortex/src/stats/mod.rs:75</code>).</li>
-      <li>A list layout becomes the built-in two-phase <code>Plan::List</code>; a list-view layout becomes <code>Plan::Nested(VortexListViewNestedNode)</code> (<code class="path">crates/scandal-vortex/src/list_pack.rs:134</code>, <code>:219</code>).</li>
+      <li><strong>No value matches.</strong> No row can match. The range ends and the codes are never fetched.</li>
+      <li><strong>Every value matches.</strong> Every row matches. The filter is proved for the range, and if nothing later needs the column, the codes are never fetched either.</li>
+      <li><strong>Some match.</strong> The codes are fetched and turned into a row mask by lookup. No doubles are built.</li>
     </ul>
-    <p>Lowering reads no data. It needs only the deserialized footer.</p>
-  </section>
-
-  <section class="prose">
-    <h2 id="layouts">A layout places arrays in segments and statistics beside them</h2>
-    <p>A <a class="term" data-term="layout" href="glossary.html#g-layout">layout</a> describes how a column’s arrays are split up and stored. Layouts form a tree too. A struct layout has one child per field; a chunked layout is a sequence of row blocks; a flat layout is one serialized array; a dictionary layout stores the distinct values once and the codes per block; a list layout stores offsets apart from elements. Each flat layout’s bytes live in a <a class="term" data-term="segment" href="glossary.html#g-segment">segment</a>, a contiguous byte range in the file. Segments are what the engine fetches, and their placement is what its I/O schedule works with.</p>
-    <p>A zoned layout wraps a child with a table of statistics, one row per block of rows: the <a class="term" data-term="zone-map" href="glossary.html#g-zone-map">zone map</a>. In the benchmark’s Vortex file a block is <span class="num" data-num="vortex.zone_rows">8,192</span> rows, so <code>lineitem</code> has <span class="num" data-num="q6.zones.total">733</span> zones. The zone map is its own small segment, so a reader can fetch the statistics for every zone of a column without fetching any of its data. The file footer holds the layout tree and the segment locations. When the file size is known, the reader fetches about the last <span class="num" data-num="vortex.footer_tail_kib">64</span> KiB in one read, which holds the footer of most files; an object of unknown size gets a <span class="num" data-num="vortex.initial_read_mib">1</span> MiB suffix read instead when it is registered for object-store coalescing (a distance of 512 KiB or more).</p>
-    <p>Because every column’s layout is separate, a query pays only for the columns it names. Projecting five of a thousand columns from one Vortex file takes <span class="num" data-num="wide_1k.s3.gets">1</span> GET on simulated S3, in <span class="num" data-num="wide_1k.s3.ms">54.35</span> ms.</p>
-
-    <h2 id="stats">Statistics are bounds with a direction, and some are exact</h2>
-    <p>Vortex defines a fixed set of statistics: minimum, maximum, sum, null count, NaN count, whether the values are constant, sorted or strictly sorted, and uncompressed size. Arrays carry them in memory, zoned layouts persist them per zone, and the footer persists them per file. Every value is tagged with its precision: <code>Exact</code>, or <code>Inexact</code>, meaning a bound. An inexact minimum is a lower bound and an inexact maximum an upper bound, never a guess in an unknown direction.</p>
-    <p>The engine uses statistics in two ways, and they need different things.</p>
-    <ul>
-      <li><strong>Deciding which zones to read needs only sound bounds.</strong> If a zone’s upper bound on <code>l_shipdate</code> lies below the filter’s lower limit, no row can match, so the zone is proved out. If its lower bound lies at or above the limit, every row matches, so the zone is proved in and the conjunct is never evaluated on it. Both proofs stay correct when the bounds are loose. They only fire less often.</li>
-      <li><strong>Answering an aggregate needs the exact value.</strong> A lower bound on the minimum is not the minimum. ScanDAL folds a zone’s <code>MIN</code> or <code>MAX</code> from statistics only when they are exact, and a <code>SUM</code> only when the zone is an exact constant (constant × rows) or all null.</li>
-    </ul>
-    <p>Bound direction is the property formats get wrong. Parquet writers truncate long string statistics to a prefix. A truncated minimum is still a lower bound, because a prefix sorts before the string. A truncated maximum is not an upper bound, because <code>"abc"</code> sorts before <code>"abcd"</code>. ScanDAL marks truncated Parquet bounds inexact and uses the maximum only as an upper bound, trusting the writer to have stored a truncated maximum that still bounds the column, as the Parquet format asks and parquet-rs does. That keeps a Parquet string zone prunable in both directions, but an inexact maximum can never answer <code>MAX</code>. <a href="plan.html">Chapter 4</a> builds the proofs and shows where each one runs.</p>
-  </section>
-
-  <aside class="in-code">
-    <header><span class="crate">vortex-scan</span><code class="path">crates/scandal/src/plan/traits.rs</code><code class="sym">satisfy_extremum_from_zone_stats</code><span class="loc">L1190, annotated</span></header>
-    <pre><code>// pruning accepts bounds; answering MIN or MAX from a zone does not
-if !st.is_exact {
-    return None;          // fall back to decoding the zone
-}
-let bound = if is_max { st.max.as_ref()? } else { st.min.as_ref()? };</code></pre>
-  </aside>
-
-  <section class="prose">
-    <h2 id="compute">Predicates run on compressed data</h2>
-    <p><a class="term" data-term="compressed-domain" href="glossary.html#g-compressed-domain">Compressed-domain evaluation</a> means answering a question from an encoded array without first producing its canonical form. ScanDAL does it where the plan can see the encoding, and the plan can see exactly one: the dictionary, which gets its own node because its values and codes are separate segments.</p>
-
-    <h3 id="dict">Dictionary values are filtered before codes</h3>
-    <p>When a column is stored with a dictionary layout in a Vortex file, or every data page of a Parquet column chunk is dictionary-encoded, the column’s plan node keeps values and codes apart. A filter conjunct on that column qualifies when it reads one column, returns null for a null input and cannot fail. The worker reads the values first, evaluates the conjunct on them alone, and gets one bit per distinct value. Three outcomes follow.</p>
-    <ul>
-      <li><strong>No value matches.</strong> No row in the range can match. The range ends there and the codes are never fetched.</li>
-      <li><strong>Every value matches.</strong> Every row matches. The conjunct is marked satisfied for the range, and if no later step needs the column and its codes have no nulls, the codes are never fetched either.</li>
-      <li><strong>Some match.</strong> The codes are fetched and turned into a row mask by lookup. The column’s values are never materialised for the filter.</li>
-    </ul>
-    <p>For Q6’s discount filter, <span class="num" data-num="q6.disc_values">3 of 11</span> values match, so the codes are read and about <span class="num" data-num="q6.disc_pct">27.3%</span> of rows pass. The verdict on the values is cached for the whole scan, keyed by the dictionary’s identity and the conjunct, so a dictionary shared by every window of a file is evaluated once per scan, not once per window.</p>
+    <p>For Q6’s discount filter, <span class="num" data-num="q6.disc_values">3 of 11</span> values match, so the codes are read and about <span class="num" data-num="q6.disc_pct">27.3%</span> of rows pass.</p>
   </section>
 
   <figure class="fig" id="fig-compressed-filter" data-fig="2.2" data-h="300" data-h-sm="380" data-illustrative>
@@ -154,84 +67,20 @@ let bound = if is_max { st.max.as_ref()? } else { st.min.as_ref()? };</code></pr
     </div>
     <div class="fig-stage" role="group" aria-label="Eleven dictionary values above a strip of codes, with the rows each step touches"></div>
     <div class="fig-readout" aria-live="polite"></div>
-    <figcaption><span class="fig-num">Figure 2.2</span>Dictionary first evaluates eleven values instead of six million and builds no doubles; when no value matches, or every value does, the codes are not read at all. The eleven discount values are the generator’s, and the code strip is a sample. Schematic; not a measurement.</figcaption>
+    <figcaption><span class="fig-num">Figure 2.2</span>Filtering the dictionary compares <span class="num" data-num="q6.disc_distinct">11</span> values, not <span class="num" data-num="q6.rows">6,000,008</span>. Schematic; not a measurement.</figcaption>
   </figure>
 
-  <aside class="in-code">
-    <header><span class="crate">vortex-scan</span><code class="path">crates/scandal/src/scan/worker/filter.rs</code><code class="sym">Worker::apply_cached_dict_values_step</code><span class="loc">L823–L867</span></header>
-    <pre><code>if cached.val_mask.true_count() == 0 {
-    // no dictionary value matches: end the range before any codes I/O
-    return Ok(());
-}
-// …
-if cached.val_mask.all_true()
-    &amp;&amp; !WindowedPlan::dtype(&amp;codes_plan).is_nullable()
-    &amp;&amp; ancestor_validities.is_empty()
-    &amp;&amp; !still_needed
-{
-    // every value matches: the conjunct is proved for the range, codes unread
-    *slot = ConjunctSatisfaction::All;   // (inside `if let Some(slot)`)
-    return self.advance_filter_step(state, order, step + 1, active_rows, bufs, is_lookahead);
-}
-let mut codes_reqs = Vec::new();
-state.collect_reads(&amp;self.blueprint, &amp;codes_plan, &amp;active_rows, &amp;mut codes_reqs)?;</code></pre>
-  </aside>
-
-  <section class="prose">
-    <h3 id="probe">Sorted lookups search inside some encodings</h3>
-    <p>A <a class="term" data-term="semi-join" href="glossary.html#g-semi-join">semi-join</a> against a file sorted on its key (<a href="patterns.html">chapter 7</a>) searches for keys inside the encoded column where the encoding allows it. ALP doubles are searched in their integer domain when the block has no exceptions; FSST strings decode only the rows a binary search visits; run-end and dictionary arrays have their own search. Frame-of-reference and bit-packed integers are decoded first. DataFusion reaches this path only when built with the <code>probe</code> feature and given an optimizer rule.</p>
-  </section>
-
   <aside class="thread" data-stage="1">
-    <p class="eyebrow">Worked example · Q6 · stage 1, the file</p>
+    <p class="eyebrow">Worked example · Q6 · the file</p>
     <div class="thread-body">
-      <p>Q6 runs on the benchmark’s Parquet file: <span class="num" data-num="q6.rg.total">7</span> row groups of up to <span class="num" data-num="q6.rg_rows">1,000,000</span> rows, written by parquet-rs with ZSTD pages of at most <span class="num" data-num="parquet.page_rows">8,192</span> rows, page-level statistics, and dictionary encoding on by default. The same table is also written as a Vortex file of <span class="num" data-num="q6.zones.total">733</span> zones, the contrast this explainer returns to. Only the <span class="num" data-num="q6.columns_touched">4</span> columns Q6 names matter:</p>
-      <div class="tbl-scroll">
-        <table class="tbl">
-          <thead><tr><th>Column</th><th>Generated as</th><th>Likely Parquet encoding</th><th>Role in Q6</th></tr></thead>
-          <tbody>
-            <tr><td><code>l_shipdate</code></td><td>day number, <code>o_orderdate + 1..90</code>, rising through the file</td><td>plain or dictionary pages</td><td>filter; its statistics prune</td></tr>
-            <tr><td><code>l_discount</code></td><td><span class="num" data-num="q6.disc_distinct">11</span> values, 0.00 to 0.10</td><td>dictionary</td><td>filter and projected</td></tr>
-            <tr><td><code>l_quantity</code></td><td><span class="num" data-num="q6.qty_distinct">50</span> whole numbers stored as doubles</td><td>dictionary</td><td>filter</td></tr>
-            <tr><td><code>l_extendedprice</code></td><td>whole-dollar prices from 900 to 94,950, stored as doubles</td><td>plain or dictionary pages</td><td>projected only</td></tr>
-          </tbody>
-        </table>
-      </div>
-      <p>The encodings follow from the writer settings and the value counts <span class="tag-d" title="derived">D</span>; they were not read from the file. A column whose dictionary fits on every page becomes a dictionary node, so Q6’s discount filter takes the dictionary-first path on the Parquet file as it would on a Vortex dictionary layout.</p>
+      <p>Q6 runs on a Parquet file of <span class="num" data-num="q6.rg.total">7</span> row groups, and on the same table written as a Vortex file of <span class="num" data-num="q6.zones.total">733</span> zones. It names <span class="num" data-num="q6.columns_touched">4</span> columns: <code>l_shipdate</code>, whose values rise through the file so its statistics prune; <code>l_discount</code>, with <span class="num" data-num="q6.disc_distinct">11</span> values, likely stored as a dictionary and filtered on the dictionary path; <code>l_quantity</code>, a filter over <span class="num" data-num="q6.qty_distinct">50</span> whole numbers; and <code>l_extendedprice</code>, projected only.</p>
     </div>
-    <div class="thread-table"></div>
   </aside>
 
   <section class="prose">
     <h2 id="parquet">Parquet keeps the planning gains and loses the compressed domain</h2>
-    <p>Parquet lowers into the same plan as Vortex (<a href="interface.html#plan">chapter 3</a>). Its row groups and pages become zones, its footer statistics and page index become zone statistics, its Bloom filters become another way to prove a zone out, and its fully dictionary-encoded chunks become dictionary nodes. Pruning in both directions, the I/O schedule, filter-first decoding, runtime filters and dictionary-first filtering all run on Parquet as on Vortex. The Parquet crate decodes pages straight into Vortex arrays, numbers into fixed-width buffers and text into string views, with no Arrow arrays on the way.</p>
-    <p>What Parquet gives up is the compressed domain below the page. A Parquet page is a block of general-purpose compressed bytes, ZSTD in the benchmark files, that must be decompressed whole. Apart from dictionaries its encodings do not survive into memory, so ALP comparisons, FSST lookups and run-end searches have nothing to work on.</p>
-    <p>The split shows in the numbers. Through DataFusion on simulated S3, all 22 TPC-H queries on the same Parquet file run <span class="num" data-num="tpch.sf1.s3.ratio.total_pq_vs_df_parquet">4.09×</span> faster through ScanDAL than through <span data-label="df-parquet"></span>: that is the planning, applied to a format the engine did not design. On the Vortex file the same core runs <span class="num" data-num="tpch.sf1.s3.ratio.total_vx_vs_df_parquet">4.63×</span> faster, yet it moves about as many bytes: <span class="num" data-num="tpch.sf1.s3.scandal_vx.mib">356</span> MiB against <span class="num" data-num="tpch.sf1.s3.scandal_pq.mib">343</span> MiB for the Parquet file. On this sweep the format changes time more than bytes, and most of the gain over DataFusion is already there on the Parquet file. Without any engine, the Parquet path beats the <span data-label="parquet-rs"></span> in <span class="num" data-num="parquet.standalone.wins">14/14</span> cases, <span class="num" data-num="parquet.standalone.nvme_range">12.1–42.4×</span> faster on NVMe, so part of the Parquet gain is the decoder and not the plan; no run has separated the two (<a href="evidence.html">chapter 8</a>).</p>
-  </section>
-
-  <aside class="in-code">
-    <header><span class="crate">vortex-parquet (proposed)</span><code class="path">crates/scandal-parquet/src/chunk.rs</code><code class="sym">all-dictionary column chunk → Plan::Dict</code><span class="loc">L1040</span></header>
-    <pre><code>return Ok(Arc::new(Plan::dict(
-    Arc::new(Plan::Leaf(Arc::new(codes_leaf))),
-    cached.values_plan,      // the dictionary page, shared across windows
-    false,
-    cached.share_id,
-)));</code></pre>
-  </aside>
-
-  <aside class="note prior">
-    <p class="eyebrow">Prior art</p>
-    <p>BtrBlocks chooses lightweight encodings per block by sampling; FastLanes bit-packs in an order that vectorises on any CPU; ALP and FSST are the floating-point and string schemes named above. Apache Arrow fixed the canonical in-memory layout, and Dremel the repetition and definition levels Parquet uses for nesting. Evaluating predicates on dictionary codes goes back to column stores such as C-Store and MonetDB.</p>
-  </aside>
-
-  <section class="limits">
-    <h2 id="limits">What is not built</h2>
-    <ul>
-      <li>The plan sees only one encoding, the dictionary. Run-end, ALP and FSST arrays are used inside a leaf’s decode and by the sorted probe, not by the planner, so an aggregate a run-end layout could answer from its runs is still decoded.</li>
-      <li>Sorted probes decode frame-of-reference and bit-packed integers before searching them.</li>
-      <li>The Parquet decoder has not been run against a conformance suite such as <code>parquet-testing</code>. INT96 timestamps, encrypted files and field-id schema evolution are untested.</li>
-      <li>Float pruning without a NaN count, and other Vortex gaps ScanDAL works around, are listed in <code>docs/UPSTREAM_VORTEX.md</code>.</li>
-    </ul>
+    <p>Parquet lowers into the same plan as Vortex. Its row groups and pages become zones, its footer statistics and page index become zone statistics, its Bloom filters become another way to prove a zone out, and its fully dictionary-encoded chunks become dictionary nodes. Pruning, the I/O schedule, filter-first decoding and dictionary-first filtering all run on Parquet unchanged, and its pages decode straight into Vortex arrays.</p>
+    <p>What Parquet gives up is the compressed domain below the page. A Parquet page is a block of general-purpose compressed bytes, ZSTD in the benchmark files, that must be decompressed whole. Apart from dictionaries its encodings do not survive into memory, so ALP comparisons, FSST lookups and run-end searches have nothing to work on. The split shows in the totals: most of the gain over DataFusion is already there on the Parquet file, and the Vortex file adds a little more while moving about the same bytes (<a href="evidence.html#tpch">chapter 8</a>).</p>
   </section>
 </main>
 <div id="sp-chapter-foot"></div>

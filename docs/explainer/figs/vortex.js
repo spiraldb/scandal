@@ -1,5 +1,4 @@
 // vortex.html figures: F2.1 fig-encoding-tree, F2.2 fig-compressed-filter.
-// (The old F2.3 vector hand-off moved to interface.html as a table.)
 (function () {
   "use strict";
 
@@ -16,88 +15,45 @@
   }
 
   // ================================================================== F2.1 an encoding tree
-  // One column as a Vortex array tree beside the same column as a flat Arrow buffer. Encodings are
-  // plausible choices for the generated columns, not read from the benchmark file; byte counts are
+  // l_discount as a Vortex dictionary tree beside the same column as a flat Arrow buffer. The encoding
+  // is a plausible choice for the generated column, not read from the benchmark file; byte counts are
   // arithmetic over ROWS.
   Fig.mount("fig-encoding-tree", function (ctx) {
-    var SHIP_MODE_BYTES = (7 + 3 + 4 + 4 + 5 + 4 + 3) / 7;  // REG AIR, AIR, RAIL, SHIP, TRUCK, MAIL, FOB
-    var COLS = {
-      disc: {
-        arrow: { label: "Arrow Float64", bytes: 8 * ROWS },
-        tree: { id: "dict", name: "Dict", sub: "6,000,008 rows",
-          learn: "The column holds 11 distinct values. A predicate on the column is a predicate on 11 values; when none match, every row is ruled out.",
-          kids: [
-            { id: "values", name: "values", sub: "f64 × 11", bytes: 11 * 8,
-              learn: "Evaluate 0.05 ≤ d ≤ 0.07 on these 11 doubles: 3 match. This is the only place the comparison runs." },
-            { id: "codes", name: "codes", sub: "BitPacked, 4 bits", bytes: ROWS / 2,
-              learn: "Row i holds values[code i]. Read only when some value matched; the 3 matching codes become a row mask by lookup." }
-          ] }
-      },
-      price: {
-        arrow: { label: "Arrow Float64", bytes: 8 * ROWS },
-        tree: { id: "alp", name: "ALP", sub: "exponent 0",
-          learn: "The generator's prices are whole dollars, so every double is exactly an integer and there are no patches. Vortex ships compare and between kernels for ALP that run on those integers.",
-          kids: [
-            { id: "for", name: "FoR", sub: "reference = minimum",
-              learn: "Stores each value minus the column minimum. The reference and the bit width bound every value under it; Vortex has a compare kernel here too.",
-              kids: [
-                { id: "bp", name: "BitPacked", sub: "17 bits", bytes: ROWS * 17 / 8,
-                  learn: "After subtracting 900, values up to 94,050 fit in 17 bits, packed in blocks of 1,024 values. This leaf holds all the bytes." }
-              ] }
-          ] }
-      },
-      mode: {
-        arrow: { label: "Arrow Utf8", bytes: 4 * (ROWS + 1) + ROWS * SHIP_MODE_BYTES },
-        tree: { id: "sdict", name: "Dict", sub: "6,000,008 rows",
-          learn: "The column holds 7 distinct strings. An equality or IN predicate compares 7 strings, never 6 million.",
-          kids: [
-            { id: "svalues", name: "values", sub: "VarBinView × 7", bytes: 7 * 16,
-              learn: "Each ship mode is at most 7 bytes, so it is stored inside its 16-byte view: no separate string buffer." },
-            { id: "scodes", name: "codes", sub: "BitPacked, 3 bits", bytes: ROWS * 3 / 8,
-              learn: "Seven values need 3 bits per row. A matched value set becomes a row mask by lookup on these codes." }
-          ] }
-      }
-    };
-    var MAX_ARROW = Math.max(COLS.disc.arrow.bytes, COLS.price.arrow.bytes, COLS.mode.arrow.bytes);
+    var ARROW = { label: "Arrow Float64", bytes: 8 * ROWS };
+    var TREE = { id: "dict", name: "Dict", sub: "6,000,008 rows",
+      learn: "11 distinct values; a predicate on the values decides every row.",
+      kids: [
+        { id: "values", name: "values", sub: "11 doubles", bytes: 11 * 8,
+          learn: "The only place the comparison runs." },
+        { id: "codes", name: "codes", sub: "4 bits per row", bytes: ROWS / 2,
+          learn: "Read only when some value matched." }
+      ] };
     function treeBytes(n) { return (n.bytes || 0) + (n.kids || []).reduce(function (a, k) { return a + treeBytes(k); }, 0); }
     function flatten(n, depth, out) { n.depth = depth; out.push(n); (n.kids || []).forEach(function (k) { flatten(k, depth + 1, out); }); return out; }
 
-    var col = "disc", onSel = function () {};
+    var onSel = function () {};
     ctx.root.addEventListener("fig:select", function (ev) { onSel(ev.detail); });
-    var seg = Fig.seg(ctx.controls, function (v) { col = v; draw(); });
-    col = seg.value() || col;
     Fig.legend(ctx.root, [
       { label: "Vortex array tree", cls: "is-claim" },
       { label: "flat Arrow buffer", cls: "is-muted" }
     ]);
 
     function draw() {
-      var el = Fig.svg(ctx.stage), W = el.w, H = el.h, C = COLS[col];
+      var el = Fig.svg(ctx.stage), W = el.w, H = el.h;
       var stacked = W < 560;
-      var T = stacked ? { x: 0, y: 0, w: W, h: H * 0.62 } : { x: 0, y: 0, w: W * 0.6, h: H };
-      var B = stacked ? { x: 0, y: H * 0.66, w: W, h: H * 0.34 } : { x: W * 0.64, y: 0, w: W * 0.36, h: H };
-      var nodes = flatten(C.tree, 0, []);
-      var depthN = nodes.reduce(function (a, n) { return Math.max(a, n.depth); }, 0) + 1;
-      var maxRow = 1;
-      nodes.forEach(function (n) { maxRow = Math.max(maxRow, nodes.filter(function (m) { return m.depth === n.depth; }).length); });
-      var bw = Math.min(150, T.w / maxRow - 12), bh = 40, vgap = (T.h - 16 - depthN * bh) / Math.max(1, depthN - 1);
-      vgap = Math.min(vgap, 64);
-      var top = T.y + Math.max(8, (T.h - depthN * bh - (depthN - 1) * vgap) / 2);
-
-      // lay out: each depth row spreads its nodes evenly
-      var byDepth = {};
-      nodes.forEach(function (n) { (byDepth[n.depth] = byDepth[n.depth] || []).push(n); });
-      Object.keys(byDepth).forEach(function (d) {
-        var row = byDepth[d];
-        row.forEach(function (n, i) {
-          n.x = T.x + T.w * (2 * i + 1) / (2 * row.length) - bw / 2;
-          n.y = top + Number(d) * (bh + vgap);
-        });
+      var T = stacked ? { x: 0, y: 0, w: W, h: H * 0.6 } : { x: 0, y: 0, w: W * 0.56, h: H };
+      var B = stacked ? { x: 0, y: H * 0.64, w: W, h: H * 0.36 } : { x: W * 0.62, y: 0, w: W * 0.38, h: H };
+      var nodes = flatten(TREE, 0, []);
+      var bw = Math.min(150, T.w / 2 - 12), bh = 40, vgap = Math.min(64, T.h - 16 - 2 * bh);
+      var top = T.y + Math.max(8, (T.h - 2 * bh - vgap) / 2);
+      nodes.forEach(function (n) {
+        var row = nodes.filter(function (m) { return m.depth === n.depth; }), i = row.indexOf(n);
+        n.x = T.x + T.w * (2 * i + 1) / (2 * row.length) - bw / 2;
+        n.y = top + n.depth * (bh + vgap);
       });
-      var links = [];
       nodes.forEach(function (n) {
         (n.kids || []).forEach(function (k) {
-          links.push(el("line", { x1: n.x + bw / 2, y1: n.y + bh, x2: k.x + bw / 2, y2: k.y, "class": "line is-keep", "data-sel": "", "data-key": k.id }));
+          el("line", { x1: n.x + bw / 2, y1: n.y + bh, x2: k.x + bw / 2, y2: k.y, "class": "line is-keep", "data-sel": "", "data-key": k.id });
         });
       });
       var targets = nodes.map(function (n) {
@@ -111,13 +67,13 @@
       });
 
       // size bars: the flat Arrow buffer against the whole tree, on one byte scale
-      var vx = treeBytes(C.tree), barH = Math.min(22, B.h / 5);
-      var scale = (B.w - 4) / MAX_ARROW;
+      var vx = treeBytes(TREE), barH = Math.min(22, B.h / 5);
+      var scale = (B.w - 4) / ARROW.bytes;
       var y0 = B.y + (stacked ? 4 : B.h / 2 - 2 * barH - 12);
-      text(el, B.x, y0 + 10, C.arrow.label + " · " + Fig.fmt.bytes(C.arrow.bytes), "mono ink");
-      el("rect", { x: B.x, y: y0 + 16, width: Math.max(1, C.arrow.bytes * scale), height: barH, "class": "is-muted" });
+      text(el, B.x, y0 + 10, "Arrow · " + Fig.fmt.bytes(ARROW.bytes), "mono ink");
+      el("rect", { x: B.x, y: y0 + 16, width: Math.max(1, ARROW.bytes * scale), height: barH, "class": "is-muted" });
       var y1 = y0 + 16 + barH + 18;
-      text(el, B.x, y1 + 10, "Vortex tree · " + Fig.fmt.bytes(vx), "mono ink");
+      text(el, B.x, y1 + 10, "Vortex · " + Fig.fmt.bytes(vx), "mono ink");
       el("rect", { x: B.x, y: y1 + 16, width: Math.max(2, vx * scale), height: barH, "class": "is-claim" });
 
       ctx.root.removeAttribute("data-has-active");
@@ -128,15 +84,14 @@
         activateKey(ctx.root, id);
         Fig.readout(ctx.readout, [
           { label: n.name, value: n.sub },
-          { label: "Bytes in subtree", value: Fig.fmt.bytes(treeBytes(n)) },
-          { note: n.learn }
+          { label: "Bytes", value: Fig.fmt.bytes(treeBytes(n)) }
         ]);
       };
       function readout() {
         Fig.readout(ctx.readout, [
-          { label: C.arrow.label, value: Fig.fmt.bytes(C.arrow.bytes) },
+          { label: "Arrow", value: Fig.fmt.bytes(ARROW.bytes) },
           { label: "Vortex tree", value: Fig.fmt.bytes(vx), claim: true },
-          { label: "Ratio", value: Fig.fmt.ratio(C.arrow.bytes / vx) }
+          { label: "Ratio", value: Fig.fmt.ratio(ARROW.bytes / vx) }
         ]);
       }
       readout();
@@ -207,10 +162,6 @@
         var cls = strat !== "decode" ? "is-track" : matches(VALUES[c]) ? "is-claim" : "is-keep";
         el("rect", { x: x0 + r * cw + 0.5, y: dy, width: Math.max(0.5, cw - 1), height: ch, "class": cls, "data-sel": "", "data-key": "v" + c });
       });
-      var note = strat === "decode" ? "every code is decoded to a double, then compared"
-        : allMatch ? "every value matches: the conjunct is proved for the range and the codes are not read (unless the column is projected or nullable)"
-        : anyMatch ? "the 3 matching codes become a row mask; no doubles are built"
-        : "no value matches: the range ends and the codes are never read";
 
       ctx.root.removeAttribute("data-has-active");
       Fig.selectable(ctx.root, valueEls);
@@ -220,7 +171,7 @@
         activateKey(ctx.root, key);
         var n = codes.filter(function (c) { return c === k; }).length;
         Fig.readout(ctx.readout, [
-          { label: "Value", value: VALUES[k].toFixed(2) + ", code " + k },
+          { label: "Value", value: VALUES[k].toFixed(2) },
           { label: "Sample rows", value: n + " of " + SAMPLE },
           { label: "Predicate", value: matches(VALUES[k]) ? "matches" : "no match", claim: matches(VALUES[k]) }
         ]);
@@ -230,8 +181,7 @@
         Fig.readout(ctx.readout, [
           { label: "Comparisons", value: dict ? VALUES.length : ROWS, claim: dict },
           { label: "Codes read", value: codesRead ? ROWS : 0, claim: dict && !codesRead },
-          { label: "Doubles built", value: dict ? 0 : ROWS, claim: dict },
-          { note: note }
+          { label: "Doubles built", value: dict ? 0 : ROWS, claim: dict }
         ]);
       }
       readout();
