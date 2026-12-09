@@ -11,13 +11,12 @@ use parquet::arrow::{ProjectionMask, arrow_reader::RowSelection, arrow_reader::R
 use parquet::schema::types::SchemaDescriptor;
 use vortex_array::arrays::{
     ExtensionArray, FixedSizeListArray, ListArray, NullArray, PrimitiveArray, StructArray,
-    VarBinArray,
 };
 use vortex_array::dtype::{DType, FieldName, FieldNames, Nullability, StructFields};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, IntoArray};
 use vortex_arrow::{ArrowSessionExt, IntoVortexArray, level_validity};
-use vortex_buffer::{Buffer, BufferMut, ByteBuffer};
+use vortex_buffer::{Buffer, BufferMut};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_parquet_variant::ParquetVariant;
 use vortex_session::VortexSession;
@@ -643,45 +642,7 @@ fn import_fixed_size_binary_as_varbin(
         .as_any()
         .downcast_ref::<arrow_array::FixedSizeBinaryArray>()
         .ok_or_else(|| vortex_err!("Expected FixedSizeBinaryArray, got {:?}", array.data_type()))?;
-    let width = usize::try_from(fsb.value_length())
-        .map_err(|e| vortex_err!("Invalid FixedSizeBinary length: {e}"))?;
-    let len = fsb.len();
-    let raw_bytes = ByteBuffer::from_arrow_buffer(
-        fsb.values().slice_with_length(0, len.saturating_mul(width)),
-        vortex_buffer::Alignment::of::<u8>(),
-    );
-    let validity = level_validity(fsb.nulls(), nullable)?;
-    let bin_dt = DType::Binary(nullability_from_bool(nullable));
-
-    let total_bytes = len.saturating_mul(width);
-    let offsets_arr = if let Ok(w_i32) = i32::try_from(width)
-        && i32::try_from(total_bytes).is_ok()
-    {
-        let mut offs = BufferMut::<i32>::with_capacity(len + 1);
-        let mut cur = 0i32;
-        offs.push(0);
-        for _ in 0..len {
-            cur += w_i32;
-            offs.push(cur);
-        }
-        PrimitiveArray::new(offs.freeze(), Validity::NonNullable).into_array()
-    } else {
-        let w_i64 =
-            i64::try_from(width).map_err(|e| vortex_err!("FixedSizeBinary width overflow: {e}"))?;
-        let mut offs = BufferMut::<i64>::with_capacity(len + 1);
-        let mut cur = 0i64;
-        offs.push(0);
-        for _ in 0..len {
-            cur += w_i64;
-            offs.push(cur);
-        }
-        PrimitiveArray::new(offs.freeze(), Validity::NonNullable).into_array()
-    };
-    // SAFETY: `offsets_arr` steps monotonically by `width` from `0` to `len * width == raw_bytes.len()`.
-    Ok(
-        unsafe { VarBinArray::new_unchecked(offsets_arr, raw_bytes, bin_dt, validity) }
-            .into_array(),
-    )
+    crate::pages::array_reader::fixed_size_binary_to_varbin(fsb, nullable)
 }
 
 fn import_variant_struct(
@@ -751,14 +712,6 @@ fn import_variant_struct(
     }
 
     Ok(ParquetVariant::try_new(validity, metadata, value_arr, typed_value_arr)?.into_array())
-}
-
-const fn nullability_from_bool(nullable: bool) -> Nullability {
-    if nullable {
-        Nullability::Nullable
-    } else {
-        Nullability::NonNullable
-    }
 }
 
 /// Constructs an empty (0-row) Vortex `ArrayRef` of `dtype` matching `arrow_field`'s physical encodings.

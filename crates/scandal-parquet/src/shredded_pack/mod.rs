@@ -29,8 +29,11 @@ use parquet::file::metadata::ParquetMetaData;
 use vortex_array::arrays::list::{ListArrayExt, ListArraySlotsExt};
 use vortex_array::arrays::listview::{ListViewArrayExt, ListViewArraySlotsExt};
 use vortex_array::arrays::struct_::StructArrayExt;
-use vortex_array::arrays::{List, ListArray, ListView, ListViewArray, Struct, StructArray};
-use vortex_array::dtype::{DType, FieldNames};
+use vortex_array::arrays::{
+    ConstantArray, List, ListArray, ListView, ListViewArray, Struct, StructArray,
+};
+use vortex_array::dtype::{DType, FieldNames, Nullability};
+use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, IntoArray};
 use vortex_error::{VortexError, VortexResult, vortex_bail, vortex_ensure, vortex_err};
@@ -496,7 +499,15 @@ fn apply_shared_list_shell(
             .get_shared(cache_ctx.validity_tag, cache_ctx.rows)
             .cloned()
         {
-            Validity::Array(val_arr)
+            if val_arr
+                .as_constant()
+                .and_then(|s| s.as_bool_opt().and_then(|b| b.value()))
+                == Some(false)
+            {
+                Validity::AllInvalid
+            } else {
+                Validity::Array(val_arr)
+            }
         } else {
             Validity::AllValid
         };
@@ -514,10 +525,27 @@ fn apply_shared_list_shell(
         cache_ctx.rows.clone(),
         list_arr.offsets().clone(),
     );
-    if let Validity::Array(val_arr) = list_arr.list_validity() {
-        cache_ctx
-            .col_cache
-            .insert_shared(cache_ctx.validity_tag, cache_ctx.rows.clone(), val_arr);
+    match list_arr.list_validity() {
+        Validity::Array(val_arr) => {
+            cache_ctx.col_cache.insert_shared(
+                cache_ctx.validity_tag,
+                cache_ctx.rows.clone(),
+                val_arr,
+            );
+        }
+        Validity::AllInvalid => {
+            let sentinel = ConstantArray::new(
+                Scalar::bool(false, Nullability::NonNullable),
+                list_arr.len(),
+            )
+            .into_array();
+            cache_ctx.col_cache.insert_shared(
+                cache_ctx.validity_tag,
+                cache_ctx.rows.clone(),
+                sentinel,
+            );
+        }
+        Validity::NonNullable | Validity::AllValid => {}
     }
     Ok(imported)
 }

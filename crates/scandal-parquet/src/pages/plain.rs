@@ -466,8 +466,13 @@ impl PlainDecoder {
                     if check_utf8 && !Self::is_valid_utf8_slice(slice) {
                         vortex_bail!("Invalid UTF-8 in DELTA_LENGTH_BYTE_ARRAY page");
                     }
-                    let start = (slice.as_ptr() as usize).saturating_sub(base_ptr);
+                    let ptr = slice.as_ptr() as usize;
                     let len = slice.len();
+                    vortex_ensure!(
+                        ptr >= base_ptr && (ptr - base_ptr).saturating_add(len) <= values.len(),
+                        "DELTA_LENGTH_BYTE_ARRAY slice outside page buffer"
+                    );
+                    let start = ptr - base_ptr;
                     let raw_len = u32::try_from(len)
                         .map_err(|_| vortex_err!("DELTA_LENGTH_BYTE_ARRAY item > 4GiB"))?;
                     Ok(Self::make_binary_view_inline(

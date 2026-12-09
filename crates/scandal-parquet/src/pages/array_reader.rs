@@ -29,9 +29,10 @@ use parquet::file::metadata::{
     ColumnChunkMetaData, FileMetaData, ParquetMetaData, RowGroupMetaData,
 };
 use parquet::file::page_index::offset_index::PageLocation;
+use parquet::file::serialized_reader::SerializedPageReader;
 use parquet::schema::types::{ColumnDescPtr, SchemaDescriptor, Type as SchemaType};
-use vortex_array::arrays::{DecimalArray, ExtensionArray, PrimitiveArray, VarBinArray};
-use vortex_array::dtype::{DType, DecimalType, Nullability, PType, i256};
+use vortex_array::arrays::{ExtensionArray, PrimitiveArray, VarBinArray};
+use vortex_array::dtype::{DType, DecimalType, Nullability, PType};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, IntoArray};
 use vortex_arrow::convert::from_arrow_dyn;
@@ -47,7 +48,9 @@ use super::decompress::{
 
 /// Single-column `PageReader` backed by [`SparseChunkReader`], [`FastPageDecompressor`]
 /// (`ThreadCodecPool` + `PageBufferPool`), and [`DecompressedPageCache`].
-enum PooledColumnPageReader {
+///
+/// Shared by both flat [`SingleColumnRowGroup`] and nested `shredded_pack::SparseRowGroup`.
+pub(crate) enum PooledColumnPageReader {
     Indexed {
         reader: Arc<SparseChunkReader>,
         col_meta: Box<ColumnChunkMetaData>,
@@ -59,17 +62,20 @@ enum PooledColumnPageReader {
         dict_deferred: bool,
         shared_dict_page: Option<Arc<OnceLock<Page>>>,
         fast_dict_ok: Option<Arc<AtomicBool>>,
+        start_page_idx: usize,
         next_page_idx: usize,
         last_needed_row: u64,
+        is_flat: bool,
+        cache_all_pages: bool,
     },
     Sequential {
-        stream: PageStream,
+        reader: SerializedPageReader<SparseChunkReader>,
     },
 }
 
 impl PooledColumnPageReader {
     #[expect(clippy::too_many_arguments)]
-    fn try_new(
+    pub(crate) fn try_new(
         reader: Arc<SparseChunkReader>,
         col_meta: &ColumnChunkMetaData,
         file_len: u64,
@@ -79,6 +85,8 @@ impl PooledColumnPageReader {
         last_needed_row: u64,
         shared_dict_page: Option<Arc<OnceLock<Page>>>,
         fast_dict_ok: Option<Arc<AtomicBool>>,
+        is_flat: bool,
+        cache_all_pages: bool,
     ) -> ParquetResult<Self> {
         if let Some(locs) = sound_locs {
             let first_data_off = u64::try_from(locs[0].offset)
@@ -88,7 +96,13 @@ impl PooledColumnPageReader {
                 .filter(|&d| d >= 0)
                 .and_then(|d| u64::try_from(d).ok())
                 .filter(|&d| d < first_data_off)
-                .map(|d| d..first_data_off);
+                .map(|d| d..first_data_off)
+                .or_else(|| {
+                    let chunk_start = PageRangePlanner::validate_chunk_bounds(col_meta, file_len)
+                        .ok()?
+                        .start;
+                    (chunk_start < first_data_off).then_some(chunk_start..first_data_off)
+                });
             let has_cached_dict = shared_dict_page.as_ref().is_some_and(|c| c.get().is_some());
             let dict_pending = dict_range.is_some() || has_cached_dict;
             Ok(Self::Indexed {
@@ -102,13 +116,17 @@ impl PooledColumnPageReader {
                 dict_deferred: false,
                 shared_dict_page,
                 fast_dict_ok,
+                start_page_idx,
                 next_page_idx: start_page_idx,
                 last_needed_row,
+                is_flat,
+                cache_all_pages,
             })
         } else {
-            let stream = PageStream::try_new(reader, col_meta, rg_rows, None)
-                .map_err(|e| ParquetError::General(e.to_string()))?;
-            Ok(Self::Sequential { stream })
+            let total_rows = usize::try_from(rg_rows)
+                .map_err(|e| ParquetError::General(format!("RowGroup row count overflow: {e}")))?;
+            let seq = SerializedPageReader::new(reader, col_meta, total_rows, None)?;
+            Ok(Self::Sequential { reader: seq })
         }
     }
 
@@ -235,13 +253,15 @@ impl PageReader for PooledColumnPageReader {
                 dict_pending,
                 shared_dict_page,
                 fast_dict_ok,
+                start_page_idx,
                 next_page_idx,
                 last_needed_row,
+                cache_all_pages,
                 ..
             } => {
                 if *dict_pending {
                     *dict_pending = false;
-                    let page = Self::resolve_dict_page(
+                    match Self::resolve_dict_page(
                         reader,
                         col_meta,
                         *rg_rows,
@@ -249,8 +269,23 @@ impl PageReader for PooledColumnPageReader {
                         dict_range.as_ref(),
                         shared_dict_page.as_ref(),
                         fast_dict_ok.as_ref(),
-                    )?;
-                    return Ok(Some(page));
+                    ) {
+                        Ok(page) => return Ok(Some(page)),
+                        Err(_) if col_meta.dictionary_page_offset().is_none() => {
+                            let total_rows = usize::try_from(*rg_rows).map_err(|e| {
+                                ParquetError::General(format!("RowGroup row count overflow: {e}"))
+                            })?;
+                            let seq = SerializedPageReader::new(
+                                Arc::clone(reader),
+                                col_meta,
+                                total_rows,
+                                None,
+                            )?;
+                            *self = Self::Sequential { reader: seq };
+                            return self.get_next_page();
+                        }
+                        Err(err) => return Err(err),
+                    }
                 }
                 if *next_page_idx >= locations.len() {
                     return Ok(None);
@@ -266,20 +301,19 @@ impl PageReader for PooledColumnPageReader {
                     .and_then(|n| u64::try_from(n.first_row_index).ok())
                     .unwrap_or(*rg_rows);
                 *next_page_idx += 1;
-                let is_boundary_page = idx == 0 || page_end >= *last_needed_row;
+                let should_cache =
+                    *cache_all_pages || idx == *start_page_idx || page_end >= *last_needed_row;
                 let page = Self::decode_indexed_data_page(
                     reader,
                     col_meta,
                     *file_len,
                     *rg_rows,
                     loc,
-                    is_boundary_page,
+                    should_cache,
                 )?;
                 Ok(Some(page))
             }
-            Self::Sequential { stream } => stream
-                .next_page()
-                .map_err(|e| ParquetError::General(e.to_string())),
+            Self::Sequential { reader } => reader.get_next_page(),
         }
     }
 
@@ -290,6 +324,7 @@ impl PageReader for PooledColumnPageReader {
                 locations,
                 dict_pending,
                 next_page_idx,
+                is_flat,
                 ..
             } => {
                 if *dict_pending {
@@ -310,32 +345,11 @@ impl PageReader for PooledColumnPageReader {
                 let n = end.saturating_sub(start);
                 Ok(Some(PageMetadata {
                     num_rows: Some(n),
-                    num_levels: Some(n),
+                    num_levels: (*is_flat).then_some(n),
                     is_dict: false,
                 }))
             }
-            Self::Sequential { stream } => {
-                let Some(peek) = stream
-                    .peek_next()
-                    .map_err(|e| ParquetError::General(e.to_string()))?
-                else {
-                    return Ok(None);
-                };
-                if peek.is_dictionary {
-                    Ok(Some(PageMetadata {
-                        num_rows: None,
-                        num_levels: None,
-                        is_dict: true,
-                    }))
-                } else {
-                    let n = usize::try_from(peek.num_rows).unwrap_or(0);
-                    Ok(Some(PageMetadata {
-                        num_rows: Some(n),
-                        num_levels: Some(n),
-                        is_dict: false,
-                    }))
-                }
-            }
+            Self::Sequential { reader } => reader.peek_next_page(),
         }
     }
 
@@ -358,14 +372,19 @@ impl PageReader for PooledColumnPageReader {
                 }
                 Ok(())
             }
-            Self::Sequential { stream } => stream
-                .skip_next()
-                .map_err(|e| ParquetError::General(e.to_string())),
+            Self::Sequential { reader } => reader.skip_next_page(),
         }
     }
 
     fn supports_deferred_dictionary(&self) -> bool {
-        true
+        match self {
+            Self::Indexed {
+                dict_pending,
+                dict_deferred,
+                ..
+            } => *dict_pending || *dict_deferred,
+            Self::Sequential { reader } => reader.supports_deferred_dictionary(),
+        }
     }
 
     fn take_deferred_dictionary(&mut self) -> ParquetResult<Option<Page>> {
@@ -396,15 +415,20 @@ impl PageReader for PooledColumnPageReader {
                 )?;
                 Ok(Some(page))
             }
-            Self::Sequential { stream } => stream
-                .take_deferred_dictionary()
-                .map_err(|e| ParquetError::General(e.to_string())),
+            Self::Sequential { reader } => reader.take_deferred_dictionary(),
+        }
+    }
+
+    fn at_record_boundary(&mut self) -> ParquetResult<bool> {
+        match self {
+            Self::Indexed { .. } => Ok(true),
+            Self::Sequential { reader } => reader.at_record_boundary(),
         }
     }
 }
 
-struct SingleChunkPageIterator {
-    reader: Option<Box<dyn PageReader>>,
+pub(crate) struct SingleChunkPageIterator {
+    pub(crate) reader: Option<Box<dyn PageReader>>,
 }
 
 impl Iterator for SingleChunkPageIterator {
@@ -495,6 +519,8 @@ impl RowGroups for SingleColumnRowGroup<'_> {
             self.last_needed_row,
             self.shared_dict_page.clone(),
             self.fast_dict_ok.clone(),
+            true,
+            false,
         )?;
         Ok(Box::new(SingleChunkPageIterator {
             reader: Some(Box::new(page_reader)),
@@ -583,8 +609,10 @@ fn target_arrow_type_for_flat_column(
                 PType::U64 => Some(ArrowDataType::UInt64),
                 PType::F32 => Some(ArrowDataType::Float32),
                 PType::F64 => Some(ArrowDataType::Float64),
-                PType::I8 | PType::I16 | PType::U8 | PType::U16 => Some(ArrowDataType::Int32),
-                PType::F16 => None,
+                PType::I8 | PType::I16 | PType::U8 | PType::U16 if phys == PhysicalType::INT32 => {
+                    Some(ArrowDataType::Int32)
+                }
+                PType::I8 | PType::I16 | PType::U8 | PType::U16 | PType::F16 => None,
             }
         }
         DType::Decimal(dec_dt, _) => {
@@ -663,51 +691,6 @@ fn convert_arrow_to_vortex(
     }
 
     match dtype {
-        DType::Decimal(dec_dt, _) => {
-            match (dec_dt.canonical_values_type(), arrow_arr.data_type()) {
-                (DecimalType::I32, ArrowDataType::Decimal32(_, _)) => {
-                    let d = arrow_arr.as_primitive::<arrow_array::types::Decimal32Type>();
-                    let validity = vortex_arrow::convert::nulls(d.nulls(), nullable)?;
-                    let buf = Buffer::<i32>::from_arrow_scalar_buffer(d.values().clone());
-                    // SAFETY: `d` was decoded from a Parquet column of precision `dec_dt.precision()` at canonical `i32` width.
-                    return Ok(
-                        unsafe { DecimalArray::new_unchecked(buf, *dec_dt, validity) }.into_array(),
-                    );
-                }
-                (DecimalType::I64, ArrowDataType::Decimal64(_, _)) => {
-                    let d = arrow_arr.as_primitive::<arrow_array::types::Decimal64Type>();
-                    let validity = vortex_arrow::convert::nulls(d.nulls(), nullable)?;
-                    let buf = Buffer::<i64>::from_arrow_scalar_buffer(d.values().clone());
-                    // SAFETY: `d` was decoded from a Parquet column of precision `dec_dt.precision()` at canonical `i64` width.
-                    return Ok(
-                        unsafe { DecimalArray::new_unchecked(buf, *dec_dt, validity) }.into_array(),
-                    );
-                }
-                (DecimalType::I128, ArrowDataType::Decimal128(_, _)) => {
-                    let d = arrow_arr.as_primitive::<arrow_array::types::Decimal128Type>();
-                    let validity = vortex_arrow::convert::nulls(d.nulls(), nullable)?;
-                    let buf = Buffer::<i128>::from_arrow_scalar_buffer(d.values().clone());
-                    // SAFETY: `d` was decoded from a Parquet column of precision `dec_dt.precision()` at canonical `i128` width.
-                    return Ok(
-                        unsafe { DecimalArray::new_unchecked(buf, *dec_dt, validity) }.into_array(),
-                    );
-                }
-                (DecimalType::I256, ArrowDataType::Decimal256(_, _)) => {
-                    let d = arrow_arr.as_primitive::<arrow_array::types::Decimal256Type>();
-                    let validity = vortex_arrow::convert::nulls(d.nulls(), nullable)?;
-                    let raw_buf =
-                        Buffer::<arrow_buffer::i256>::from_arrow_scalar_buffer(d.values().clone());
-                    // SAFETY: `arrow_buffer::i256` and `vortex_array::dtype::i256` have identical layout and bit representation.
-                    let buf = unsafe {
-                        std::mem::transmute::<Buffer<arrow_buffer::i256>, Buffer<i256>>(raw_buf)
-                    };
-                    return Ok(
-                        unsafe { DecimalArray::new_unchecked(buf, *dec_dt, validity) }.into_array(),
-                    );
-                }
-                _ => {}
-            }
-        }
         DType::Primitive(ptype @ (PType::I8 | PType::I16 | PType::U8 | PType::U16), _)
             if arrow_arr.data_type() == &ArrowDataType::Int32 =>
         {
@@ -797,7 +780,7 @@ fn narrow_arrow_i32_checked(
     }
 }
 
-fn fixed_size_binary_to_varbin(
+pub(crate) fn fixed_size_binary_to_varbin(
     fsb: &arrow_array::FixedSizeBinaryArray,
     nullable: bool,
 ) -> VortexResult<ArrayRef> {
@@ -834,8 +817,11 @@ fn fixed_size_binary_to_varbin(
         }
         PrimitiveArray::new(offsets.freeze(), Validity::NonNullable).into_array()
     };
-    let bytes = ByteBuffer::from_arrow_buffer(fsb.values().clone(), Alignment::of::<u8>());
-    // SAFETY: `fsb.values()` has `len * width` bytes (Arrow FixedSizeBinary pads null slots to `width`),
+    let bytes = ByteBuffer::from_arrow_buffer(
+        fsb.values().slice_with_length(0, total_bytes),
+        Alignment::of::<u8>(),
+    );
+    // SAFETY: `bytes` has `len * width` bytes (Arrow FixedSizeBinary pads null slots to `width`),
     // `offsets_arr` has `len + 1` monotonically non-decreasing offsets `0, w, ..., len*w`,
     // and `validity` matches `bin_dt` nullability.
     Ok(unsafe { VarBinArray::new_unchecked(offsets_arr, bytes, bin_dt, validity) }.into_array())

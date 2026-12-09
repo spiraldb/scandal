@@ -84,6 +84,10 @@ impl AlpExponents {
     /// Encodes a slice of `f64`s into `(encoded, patch_indices, patch_values)` using [`alp::encode`].
     #[must_use]
     pub fn encode_f64_slice(self, values: &[f64]) -> (Vec<i64>, Vec<u64>, Vec<f64>) {
+        if usize::from(self.e) >= f64::F10.len() || usize::from(self.f) >= f64::IF10.len() {
+            let patch_indices = (0..values.len() as u64).collect();
+            return (vec![0; values.len()], patch_indices, values.to_vec());
+        }
         let (_, encoded, patch_indices, patch_values, _) =
             alp::encode::<f64>(values, Some(self.to_alp()));
         (encoded, patch_indices, patch_values)
@@ -998,22 +1002,46 @@ impl CompressedProbe {
             // Sparse scalar decode seam: zero full-chunk allocation!
             let mut scratch: Vec<u8> = Vec::with_capacity(128);
             let mut cursor = valid_range.start;
+            let mut decode_err: Option<vortex_error::VortexError> = None;
 
             for &key in keys {
                 if cursor >= valid_range.end {
                     break;
                 }
                 let lo = ZoneGallop::partition_point_from(cursor, valid_range.end, |idx| {
-                    let s = Self::decode_fsst_single(chunk, idx, &mut scratch);
-                    order.cmp_ord(&s, &key) == Ordering::Less
+                    if decode_err.is_some() {
+                        return false;
+                    }
+                    match Self::decode_fsst_single(chunk, idx, &mut scratch) {
+                        Ok(s) => order.cmp_ord(&s, &key) == Ordering::Less,
+                        Err(e) => {
+                            decode_err = Some(e);
+                            false
+                        }
+                    }
                 });
+                if let Some(e) = decode_err {
+                    return Err(e);
+                }
                 cursor = lo;
                 if lo < valid_range.end {
-                    let eq_lo = Self::decode_fsst_single(chunk, lo, &mut scratch) == key;
+                    let eq_lo = Self::decode_fsst_single(chunk, lo, &mut scratch)? == key;
                     if eq_lo {
                         let hi = ZoneGallop::partition_point_from(lo, valid_range.end, |idx| {
-                            Self::decode_fsst_single(chunk, idx, &mut scratch) == key
+                            if decode_err.is_some() {
+                                return false;
+                            }
+                            match Self::decode_fsst_single(chunk, idx, &mut scratch) {
+                                Ok(s) => s == key,
+                                Err(e) => {
+                                    decode_err = Some(e);
+                                    false
+                                }
+                            }
                         });
+                        if let Some(e) = decode_err {
+                            return Err(e);
+                        }
                         runs.push(lo as u64..hi as u64);
                         cursor = hi;
                     }
@@ -1172,25 +1200,38 @@ impl CompressedProbe {
         chunk: &FsstChunk<'_>,
         row: usize,
         scratch: &'b mut Vec<u8>,
-    ) -> &'b [u8] {
+    ) -> VortexResult<&'b [u8]> {
         let u_len = chunk.uncompressed_lengths[row] as usize;
         if u_len == 0 {
             scratch.clear();
-            return scratch.as_slice();
+            return Ok(scratch.as_slice());
         }
         let c_start = chunk.offsets[row] as usize;
         let c_end = chunk.offsets[row + 1] as usize;
+        vortex_ensure!(
+            c_start <= c_end && c_end <= chunk.compressed_bytes.len(),
+            "FSST row {row} offsets {c_start}..{c_end} out of bounds for {} bytes",
+            chunk.compressed_bytes.len()
+        );
         let src = &chunk.compressed_bytes[c_start..c_end];
+        vortex_ensure!(
+            src.len().div_ceil(2) <= u_len && u_len <= src.len().saturating_mul(8),
+            "FSST row {row} uncompressed length {u_len} impossible for {} code bytes",
+            src.len()
+        );
         scratch.clear();
         scratch.reserve(u_len + FSST_DECODE_SLACK);
         let written = chunk
             .table
             .decompressor()
             .decompress_into(src, scratch.spare_capacity_mut());
-        debug_assert_eq!(written, u_len);
+        vortex_ensure!(
+            written == u_len,
+            "FSST row {row} decompressed {written} bytes, expected {u_len}"
+        );
         // SAFETY: `decompress_into` initialized the first `written` bytes of `scratch`.
         unsafe { scratch.set_len(written) };
-        scratch.as_slice()
+        Ok(scratch.as_slice())
     }
 }
 
