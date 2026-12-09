@@ -31,6 +31,8 @@ use crate::sync::Waiter;
 use super::io_driver::HostIoDriver;
 
 const MAX_PUMP_DRAIN_BATCH: usize = 64;
+const INLINE_SYNC_TAKE_BATCH: usize = 16;
+const INLINE_SYNC_KICK_BUDGET: usize = 16;
 
 /// Execution mode for [`SharedIoPump`] across multi-partition host scans.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -347,12 +349,15 @@ impl SharedIoPump {
         .await
     }
 
-    /// Notifies the pump that new formable demand is queued in `IoScheduler` (or drives inline
-    /// when `HostIoDriver::is_synchronous()` in `SharedRuntime` mode!).
+    /// Notifies the pump that new formable demand is queued in `IoScheduler` (or drives a bounded
+    /// batch inline when `HostIoDriver::is_synchronous()` in `SharedRuntime` mode, overflowing any
+    /// remaining reads to the background pump so no single worker thread is hijacked across peers).
     pub fn kick(self: &Arc<Self>) {
         if self.mode == IoPumpMode::SharedRuntime && self.io_driver.is_synchronous() {
-            let _ = self.drive_inline_sync(usize::MAX);
-            return;
+            let _ = self.drive_inline_sync(INLINE_SYNC_KICK_BUDGET);
+            if !self.scheduler.has_formable_io() {
+                return;
+            }
         }
 
         self.telemetry.mark_kick();
@@ -365,12 +370,17 @@ impl SharedIoPump {
     }
 
     fn drive_inline_sync(self: &Arc<Self>, max_reads: usize) -> usize {
-        let mut reads: Vec<PhysicalRead> = Vec::with_capacity(1);
+        if max_reads == 0 {
+            return 0;
+        }
+        let mut reads: Vec<PhysicalRead> =
+            Vec::with_capacity(max_reads.min(INLINE_SYNC_TAKE_BATCH));
         let mut woke_once = false;
         let mut executed = 0_usize;
         while executed < max_reads {
             reads.clear();
-            self.scheduler.take_reads(1, &mut reads);
+            let batch_limit = (max_reads - executed).min(INLINE_SYNC_TAKE_BATCH);
+            self.scheduler.take_reads(batch_limit, &mut reads);
             if reads.is_empty() {
                 break;
             }
@@ -671,7 +681,11 @@ async fn run_pump_loop(
         // `driver_waiter`, so `driver_waiter.register(...)` below is guaranteed to return `true`!
         let driver_waiter: Waiter = sched.driver_waiter();
         let sync_driver = driver.is_synchronous();
-        let batch_cap = if sync_driver { 2 } else { MAX_PUMP_DRAIN_BATCH };
+        let batch_cap = if sync_driver {
+            INLINE_SYNC_TAKE_BATCH
+        } else {
+            MAX_PUMP_DRAIN_BATCH
+        };
 
         loop {
             telem.consume_wake_lag();
@@ -776,5 +790,82 @@ impl PartitionLease {
 impl Drop for PartitionLease {
     fn drop(&mut self) {
         self.release();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::poll_fn;
+    use std::sync::Arc;
+    use std::task::Poll;
+
+    use bytes::Bytes;
+    use tokio::runtime::Builder as TokioBuilder;
+    use vortex_error::{VortexResult, vortex_err};
+
+    use super::INLINE_SYNC_KICK_BUDGET;
+    use crate::host::{IoPumpMode, MemoryObjectDriver, SharedIoPump};
+    use crate::io::{
+        ByteRead, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, Priority, ReadBatchBuilder,
+        ReadBatchStep, ReadTarget,
+    };
+
+    #[test]
+    fn kick_sync_shared_runtime_caps_inline_drain_and_completes_overflow_reads() -> VortexResult<()>
+    {
+        let rt = TokioBuilder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(|e| vortex_err!("tokio runtime: {e}"))?;
+
+        let sched = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+        let obj = sched.register(ObjectSpec::new(
+            ObjectIdentity::named("mem://overflow_pump_test.bin"),
+            128,
+            None,
+            Some(256 * 1024),
+        ));
+        let driver = Arc::new(MemoryObjectDriver::new());
+        driver.insert(obj, Bytes::from(vec![0x5A_u8; 256 * 1024]));
+        let pump = SharedIoPump::new(Arc::clone(&sched), driver, IoPumpMode::SharedRuntime);
+
+        rt.block_on(async {
+            let scope = sched.scope();
+            let mut sess = sched.session(&scope);
+            let total_reads = INLINE_SYNC_KICK_BUDGET * 4;
+            let mut builder = ReadBatchBuilder::with_capacity(total_reads);
+            for i in 0..total_reads {
+                let off = u64::try_from(i * 4096).unwrap_or(0);
+                builder.add_fetch(ReadTarget::new(obj, ByteRead::range(off, 64)));
+            }
+            let batch = sess.submit_batch(builder, Priority::Demand);
+            sched.flush(&mut sess, Some(&scope));
+
+            // Single `kick()` drains `INLINE_SYNC_KICK_BUDGET` inline and hands remaining reads
+            // to the background pump without losing wakeups even if the caller never kicks again!
+            pump.kick();
+            let handles = poll_fn(|cx| match batch.poll() {
+                ReadBatchStep::Ready(res) => Poll::Ready(res),
+                ReadBatchStep::Blocked(waiter) => {
+                    if waiter.register(cx.waker().clone()) {
+                        cx.waker().wake_by_ref();
+                    }
+                    Poll::Pending
+                }
+            })
+            .await?;
+
+            assert_eq!(handles.len(), total_reads);
+            for h in &handles {
+                assert_eq!(h.as_host().as_slice(), &[0x5A_u8; 64]);
+            }
+            assert_eq!(
+                pump.metrics().physical_gets,
+                u64::try_from(total_reads).unwrap_or(0)
+            );
+            pump.stop_background_nonblocking();
+            Ok::<(), vortex_error::VortexError>(())
+        })
     }
 }

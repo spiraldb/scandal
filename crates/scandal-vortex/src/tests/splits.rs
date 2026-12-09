@@ -13,12 +13,13 @@ use vortex_layout::{LayoutRef, layout_children};
 use vortex_session::registry::ReadContext;
 
 use scandal::io::{IoLimits, IoScheduler, ObjectSpec};
-use scandal::plan::{Field, FieldId, FieldMask, Lambda, Plan, list_transform};
+use scandal::plan::{ColMask, Field, FieldId, FieldMask, Lambda, Plan, list_transform};
 
 use crate::query_plan::global_next_share_id;
 use crate::{
-    DEFAULT_MAX_MORSEL_ROWS, DEFAULT_MIN_MORSEL_ROWS, UnreachableSegmentSource, VortexLowerCx,
-    VortexLowererRegistry, VortexQueryPlan, VortexSharedState, natural_chunk_boundaries,
+    DEFAULT_MAX_MORSEL_ROWS, DEFAULT_MIN_MORSEL_ROWS, DEFAULT_VORTEX_MORSEL_ROWS,
+    UnreachableSegmentSource, VortexLowerCx, VortexLowererRegistry, VortexPlanBuilder,
+    VortexQueryPlan, VortexSharedState, natural_chunk_boundaries,
     natural_chunk_boundaries_with_masks,
 };
 
@@ -313,6 +314,71 @@ fn nested_list_splits_ignore_unreferenced_element_fields_and_chunked_list_uses_r
     .into_layout();
     let chunked_bounds = natural_chunk_boundaries(&chunked_root, None, &VortexSharedState::new())?;
     assert_eq!(chunked_bounds.as_ref(), &[0, 131_072, 262_144]);
+
+    Ok(())
+}
+
+#[test]
+fn sub_2m_tables_preserve_natural_chunks_and_narrow_active_columns() -> VortexResult<()> {
+    // 1. `customer`-sized layout (150,000 rows = 131,072 + 18,928 -> 2 natural chunks <= 131,072):
+    //    must preserve exact 2 natural chunks even when `target_morsel_rows = Some(16_384)`!
+    let customer = make_synthetic_struct_layout(&[&[131_072, 18_928], &[131_072, 18_928]]);
+    let nat_customer = VortexPlanBuilder::natural_chunk_windows(&customer)?;
+    assert_eq!(
+        nat_customer.as_deref(),
+        Some(&[0..131_072, 131_072..150_000][..])
+    );
+
+    let session = make_vortex_session();
+    let scheduler = IoScheduler::new(IoLimits::unlimited(), None);
+    let obj_id = scheduler.register(ObjectSpec::nvme("vx-sub2m-test", None));
+    let builder = VortexPlanBuilder::new(session, obj_id)
+        .with_target_morsel_rows(Some(DEFAULT_VORTEX_MORSEL_ROWS));
+    let lowered_customer =
+        builder.build(&customer, Arc::new(UnreachableSegmentSource), Arc::from([]))?;
+    match lowered_customer.as_ref() {
+        Plan::Sequence(seq) => {
+            assert_eq!(seq.len(), 2);
+            assert_eq!(seq.child_row_range(0), 0..131_072);
+            assert_eq!(seq.child_row_range(1), 131_072..150_000);
+        }
+        other => vortex_bail!("expected 2-chunk Plan::Sequence for customer, got {other:?}"),
+    }
+
+    // 2. Column-selective `natural_chunk_windows_for_cols`: unprojected `c2` (e.g. `o_comment`
+    //    split every 24,576 rows) must not fragment fixed-width `c0, c1` (65,536-row chunks)!
+    let mixed = make_synthetic_struct_layout(&[
+        &[65_536, 65_536, 65_536, 65_536],
+        &[65_536, 65_536, 65_536, 65_536],
+        &[
+            24_576, 24_576, 24_576, 24_576, 24_576, 24_576, 24_576, 24_576, 24_576, 24_576, 16_384,
+        ],
+    ]);
+    let all_cols = VortexPlanBuilder::natural_chunk_windows(&mixed)?;
+    assert!(
+        all_cols.as_ref().is_some_and(|w| w.len() > 4),
+        "sampling all columns unions jagged c2 boundaries"
+    );
+
+    let projected_only = ColMask::from_indices(vec![FieldId(0), FieldId(1)]);
+    let narrowed =
+        VortexPlanBuilder::natural_chunk_windows_for_cols(&mixed, Some(&projected_only))?;
+    assert_eq!(
+        narrowed.as_deref(),
+        Some(
+            &[
+                0..65_536,
+                65_536..131_072,
+                131_072..196_608,
+                196_608..262_144
+            ][..]
+        )
+    );
+
+    // 3. Oversized 2-chunk file (2 x 500,000 rows > 131,072 with < 16 chunks) still sub-splits
+    //    so multi-worker parallelism isn't starved on giant monolithic segments.
+    let giant_two_chunk = make_synthetic_struct_layout(&[&[500_000, 500_000]]);
+    assert!(VortexPlanBuilder::natural_chunk_windows(&giant_two_chunk)?.is_none());
 
     Ok(())
 }

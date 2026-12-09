@@ -14,9 +14,10 @@ use super::canonical_slots::CanonicalSlots;
 use super::col_cache::ColumnCache;
 use super::state::MorselState;
 
-/// Pass-rate threshold (`95.0%` = `950,000` ppm) at or above which an advisory dynamic conjunct
-/// is treated as unselective.
-pub const UNSELECTIVE_DYNAMIC_PPM: u64 = 950_000;
+/// Pass-rate threshold (`40.0%` = `400,000` ppm) at or above which an advisory dynamic conjunct
+/// is treated as unselective (since upstream operators already re-apply advisory dynamic filters,
+/// evaluating them inside the scan only pays off when low selectivity skips substantial payload work).
+pub const UNSELECTIVE_DYNAMIC_PPM: u64 = 400_000;
 
 /// Consecutive unselective morsel evaluations at the current `dyn_gen` required before entering
 /// exponential skip backoff.
@@ -360,5 +361,31 @@ impl MorselRunner {
             }
             MorselState::Sink { .. } | MorselState::Done => MorselState::Done,
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn advisory_dynamic_skips_moderate_pass_rates_while_evaluating_selective_filters() {
+        let ewma = ConjunctEwmaTable::new();
+
+        // 50% pass rate (>= 40% UNSELECTIVE_DYNAMIC_PPM) enters exponential skip backoff after warmup.
+        for _ in 0..UNSELECTIVE_DYNAMIC_WARMUP {
+            assert!(!ewma.should_skip_advisory_dynamic(0, 1));
+            ewma.record(0, 0, 1_000, 500_000);
+            ewma.record_dynamic_selectivity(0, 1, 500_000);
+        }
+        assert!(ewma.should_skip_advisory_dynamic(0, 1));
+
+        // 5% pass rate (< 40% UNSELECTIVE_DYNAMIC_PPM, e.g. Q17/Q18) never enters skip backoff.
+        for _ in 0..(UNSELECTIVE_DYNAMIC_WARMUP * 3) {
+            assert!(!ewma.should_skip_advisory_dynamic(1, 1));
+            ewma.record(1, 0, 1_000, 50_000);
+            ewma.record_dynamic_selectivity(1, 1, 50_000);
+        }
+        assert!(!ewma.should_skip_advisory_dynamic(1, 1));
     }
 }

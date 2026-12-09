@@ -396,26 +396,35 @@ pub(crate) fn compute_struct_morsel_windows(
         return Ok(iter::once(0..full_rows).collect());
     }
 
-    // Prefer natural chunk boundaries when available and fine-grained enough; when the file
-    // already has >= 16 natural chunks (and no high-fanout lists), preserve exact chunk boundaries
-    // without intra-chunk sub-splitting so chunk-local `FlatLayout` segments decode zero-cache in L2!
+    // Prefer natural chunk boundaries when available: preserve exact chunk boundaries whenever
+    // the file already has >= 16 natural chunks OR >= 2 natural chunks with max chunk size <=
+    // 131,072 rows (and no high-fanout lists), so chunk-local `FlatLayout` segments decode once
+    // in L2 with zero `DecodedSegmentCache` mutex contention or raw buffer retention!
     if !chunk_ends.is_empty() {
+        const MAX_NATURAL_CHUNK_ROWS: u64 = 131_072;
         chunk_ends.sort_unstable();
         chunk_ends.dedup();
-        if chunk_ends.len() >= 16 && max_fanout == 1 {
-            let mut windows = Vec::with_capacity(chunk_ends.len() + 1);
+        if max_fanout == 1 {
+            let mut natural_windows = Vec::with_capacity(chunk_ends.len() + 1);
             let mut cur = 0u64;
             for &end in &chunk_ends {
                 if end > cur && end <= full_rows {
-                    windows.push(cur..end);
+                    natural_windows.push(cur..end);
                     cur = end;
                 }
             }
             if cur < full_rows {
-                windows.push(cur..full_rows);
+                natural_windows.push(cur..full_rows);
             }
-            if windows.len() > 1 {
-                return Ok(windows);
+            let max_chunk_rows = natural_windows
+                .iter()
+                .map(|w| w.end.saturating_sub(w.start))
+                .max()
+                .unwrap_or(0);
+            if natural_windows.len() >= 16
+                || (natural_windows.len() >= 2 && max_chunk_rows <= MAX_NATURAL_CHUNK_ROWS)
+            {
+                return Ok(natural_windows);
             }
         }
         let mut windows = Vec::new();
