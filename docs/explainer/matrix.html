@@ -46,13 +46,13 @@
     </div>
     <ul>
       <li><strong>DataFusion</strong>: a table provider and scan node; its optimizer rewrites are opt-in.</li>
-      <li><strong>DuckDB</strong>: scan functions on DuckDB's native table-scan path, reading through DuckDB's own filesystem and taking its filter and projection pushdown. Each query gets its own plan and scheduler, and nothing is cached across queries.</li>
+      <li><strong>DuckDB</strong>: scan functions on DuckDB's native table-scan path, reading through DuckDB's own filesystem and taking its filter and projection pushdown. Each query gets its own plan and scheduler; only Vortex file footers are reused across queries.</li>
     </ul>
   </section>
 
   <section class="prose">
     <h2 id="host-grid">Host engines</h2>
-    <p>Mechanisms in the core take the status of the host's scan path; the rewrites each need a rule installed in the engine.</p>
+    <p>Mechanisms in the core take the status of the host's scan path; the rewrites are opt-in: rules registered in DataFusion, a scan-mode setting on DuckDB’s <code>read_vortex</code>.</p>
   </section>
 
   <div class="tbl-scroll tbl-wide">
@@ -63,16 +63,16 @@
         <tr><td data-th="Mechanism"><a href="interface.html">The host runs the scan on its own threads</a></td><td data-th="DataFusion"><span class="st st-live">Live</span></td><td data-th="DuckDB"><span class="st st-live">Live</span></td></tr>
         <tr><td data-th="Mechanism"><a href="execution.html">One scan shared by many workers</a></td><td data-th="DataFusion"><span class="st st-live">Live</span></td><td data-th="DuckDB"><span class="st st-live">Live</span></td></tr>
         <tr><td data-th="Mechanism"><a href="io.html">Object-storage reads through one scheduler</a></td><td data-th="DataFusion"><span class="st st-live">Live</span></td><td data-th="DuckDB"><span class="st st-live">Live</span></td></tr>
-        <tr><td data-th="Mechanism"><a href="io.html">Memory budget composed with the host's</a></td><td data-th="DataFusion"><span class="st st-opt">Opt-in</span></td><td data-th="DuckDB"><span class="st st-opt">Opt-in</span></td></tr>
+        <tr><td data-th="Mechanism"><a href="io.html">Memory budget composed with the host's</a></td><td data-th="DataFusion"><span class="st st-opt">Opt-in</span></td><td data-th="DuckDB"><span class="na">—</span></td></tr>
         <tr><td data-th="Mechanism"><a href="io.html">Prefetch</a></td><td data-th="DataFusion"><span class="st st-live">Live</span></td><td data-th="DuckDB"><span class="na">—</span></td></tr>
-        <tr><td data-th="Mechanism"><a href="execution.html">Ordering and LIMIT</a></td><td data-th="DataFusion"><span class="st st-live">Live</span></td><td data-th="DuckDB"><span class="st st-live">Live</span></td></tr>
+        <tr><td data-th="Mechanism"><a href="execution.html">Ordering and LIMIT</a></td><td data-th="DataFusion"><span class="st st-live">Live</span></td><td data-th="DuckDB"><span class="na">—</span></td></tr>
         <tr><td data-th="Mechanism"><a href="io.html">GPU placement</a></td><td data-th="DataFusion"><span class="st st-design">Not built</span></td><td data-th="DuckDB"><span class="st st-design">Not built</span></td></tr>
         <tr class="cat-row"><td colspan="3">Filters and pruning</td></tr>
         <tr><td data-th="Mechanism"><a href="plan.html">Pushed projection and filters, zones proved out or in</a></td><td data-th="DataFusion"><span class="st st-live">Live</span></td><td data-th="DuckDB"><span class="st st-live">Live</span></td></tr>
         <tr><td data-th="Mechanism"><a href="execution.html">Filter columns first, learned filter order</a></td><td data-th="DataFusion"><span class="st st-live">Live</span></td><td data-th="DuckDB"><span class="st st-live">Live</span></td></tr>
         <tr><td data-th="Mechanism"><a href="vortex.html">Filter on dictionary values</a></td><td data-th="DataFusion"><span class="st st-live">Live</span></td><td data-th="DuckDB"><span class="st st-live">Live</span></td></tr>
         <tr><td data-th="Mechanism"><a href="plan.html">OR factoring, range merge</a></td><td data-th="DataFusion"><span class="st st-live">Live</span></td><td data-th="DuckDB"><span class="st st-live">Live</span></td></tr>
-        <tr><td data-th="Mechanism"><a href="plan.html">Runtime filters from joins and top-K</a></td><td data-th="DataFusion"><span class="st st-live">Live</span></td><td data-th="DuckDB"><span class="st st-opt">Opt-in</span></td></tr>
+        <tr><td data-th="Mechanism"><a href="plan.html">Runtime filters from joins and top-K</a></td><td data-th="DataFusion"><span class="st st-live">Live</span></td><td data-th="DuckDB"><span class="st st-live">Live</span></td></tr>
         <tr><td data-th="Mechanism"><a href="plan.html">Exact scan statistics and row counts</a></td><td data-th="DataFusion"><span class="st st-live">Live</span></td><td data-th="DuckDB"><span class="st st-live">Live</span></td></tr>
         <tr><td data-th="Mechanism"><a href="plan.html">OR-branch envelope extraction</a></td><td data-th="DataFusion"><span class="st st-design">Not built</span></td><td data-th="DuckDB"><span class="st st-design">Not built</span></td></tr>
         <tr class="cat-row"><td colspan="3">Projection and nesting</td></tr>
@@ -105,7 +105,7 @@
         <tr><td data-th="Capability"><a href="interface.html">Lazy struct pruning</a></td><td data-th="Vortex"><span class="st st-live">Live</span></td><td data-th="Parquet"><span class="st st-live">Live</span></td><td data-th="Iceberg"><span class="st st-opt">Opt-in</span></td><td data-th="ORC"><span class="st st-test">Test-only</span></td><td data-th=".duckdb"><span class="st st-live">Live</span></td></tr>
         <tr><td data-th="Capability"><a href="vortex.html">Shared dictionaries</a></td><td data-th="Vortex"><span class="st st-live">Live</span></td><td data-th="Parquet"><span class="st st-live">Live</span></td><td data-th="Iceberg"><span class="st st-opt">Opt-in</span></td><td data-th="ORC"><span class="st st-design">Not built</span></td><td data-th=".duckdb"><span class="na">—</span></td></tr>
         <tr><td data-th="Capability"><a href="execution.html">Nested lists and repeated fields</a></td><td data-th="Vortex"><span class="st st-live">Live</span></td><td data-th="Parquet"><span class="st st-live">Live</span></td><td data-th="Iceberg"><span class="st st-opt">Opt-in</span></td><td data-th="ORC"><span class="na">—</span></td><td data-th=".duckdb"><span class="na">—</span></td></tr>
-        <tr><td data-th="Capability"><a href="vortex.html">Lazy open</a></td><td data-th="Vortex"><span class="st st-opt">Opt-in</span></td><td data-th="Parquet"><span class="st st-opt">Opt-in</span></td><td data-th="Iceberg"><span class="st st-opt">Opt-in</span></td><td data-th="ORC"><span class="st st-test">Test-only</span></td><td data-th=".duckdb"><span class="st st-test">Test-only</span></td></tr>
+        <tr><td data-th="Capability"><a href="vortex.html">Lazy open</a></td><td data-th="Vortex"><span class="st st-live">Live</span></td><td data-th="Parquet"><span class="st st-live">Live</span></td><td data-th="Iceberg"><span class="st st-opt">Opt-in</span></td><td data-th="ORC"><span class="st st-test">Test-only</span></td><td data-th=".duckdb"><span class="st st-live">Live</span></td></tr>
         <tr><td data-th="Capability"><a href="patterns.html">Deletes</a></td><td data-th="Vortex"><span class="st st-opt">Opt-in</span></td><td data-th="Parquet"><span class="st st-opt">Opt-in</span></td><td data-th="Iceberg"><span class="st st-opt">Opt-in</span></td><td data-th="ORC"><span class="na">—</span></td><td data-th=".duckdb"><span class="st st-live">Live</span></td></tr>
         <tr><td data-th="Capability">Schema evolution</td><td data-th="Vortex"><span class="st st-design">Not built</span></td><td data-th="Parquet"><span class="st st-design">Not built</span></td><td data-th="Iceberg"><span class="st st-design">Not built</span></td><td data-th="ORC"><span class="st st-design">Not built</span></td><td data-th=".duckdb"><span class="st st-design">Not built</span></td></tr>
         <tr class="cat-row"><td colspan="6">I/O and caching</td></tr>
