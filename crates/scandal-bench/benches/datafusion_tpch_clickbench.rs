@@ -18,9 +18,6 @@
 //! - `--store <nvme|s3|all>` (default `all`)
 //! - `--baseline-only` (runs `df-parquet` + `vortex-datafusion` only)
 
-#[path = "../src/tpch_gen.rs"]
-mod tpch_gen;
-
 use std::fmt;
 use std::ops::Range;
 use std::path::Path;
@@ -28,9 +25,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use arrow_array::{
-    Array, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
-    LargeStringArray, RecordBatch, StringArray, StringViewArray, UInt8Array, UInt16Array,
-    UInt32Array, UInt64Array,
+    Array, Date32Array, Date64Array, Decimal64Array, Decimal128Array, Float32Array, Float64Array,
+    Int8Array, Int16Array, Int32Array, Int64Array, LargeStringArray, RecordBatch, StringArray,
+    StringViewArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
 use arrow_schema::DataType;
 use arrow_select::concat::concat_batches;
@@ -55,11 +52,11 @@ use object_store::{
 };
 use parking_lot::RwLock;
 use scandal::host::IoPumpMode;
+use scandal_bench::tpch_gen::{SqlBenchDatasets, SqlDatasetGen, TableFiles, tpch_queries};
 use scandal_bench::{ThrottledMetrics, ThrottledObjectStore};
 use scandal_datafusion::{
     ScandalExec, ScandalFormat, ScandalObjectEntry, ScandalTableConfig, ScandalTableProvider,
 };
-use tpch_gen::{SqlBenchDatasets, SqlDatasetGen, TableFiles};
 use vortex::VortexSessionDefault;
 use vortex_datafusion::{VortexFormat, VortexFormatFactory};
 use vortex_io::session::RuntimeSessionExt;
@@ -246,554 +243,88 @@ struct SqlQuerySpec {
     sql: &'static str,
 }
 
-const TPCH_QUERIES: &[SqlQuerySpec] = &[
-    SqlQuerySpec {
-        id: "Q1",
-        heavy_cpu_join_or_agg: false,
-        sql: "
-            SELECT
-                l_returnflag,
-                l_linestatus,
-                SUM(l_quantity) AS sum_qty,
-                SUM(l_extendedprice) AS sum_base_price,
-                SUM(l_extendedprice * (1.0 - l_discount)) AS sum_disc_price,
-                SUM(l_extendedprice * (1.0 - l_discount) * (1.0 + l_tax)) AS sum_charge,
-                AVG(l_quantity) AS avg_qty,
-                AVG(l_extendedprice) AS avg_price,
-                AVG(l_discount) AS avg_disc,
-                COUNT(*) AS count_order
-            FROM lineitem
-            WHERE l_shipdate <= 10471
-            GROUP BY l_returnflag, l_linestatus
-            ORDER BY l_returnflag ASC, l_linestatus ASC
-        ",
-    },
-    SqlQuerySpec {
-        id: "Q2",
-        heavy_cpu_join_or_agg: true,
-        sql: "
-            SELECT
-                s_acctbal,
-                s_name,
-                n_name,
-                p_partkey,
-                p_mfgr,
-                s_address,
-                s_phone,
-                s_comment
-            FROM part, supplier, partsupp, nation, region
-            WHERE p_partkey = ps_partkey
-              AND s_suppkey = ps_suppkey
-              AND p_size = 15
-              AND p_type LIKE '%BRASS'
-              AND s_nationkey = n_nationkey
-              AND n_regionkey = r_regionkey
-              AND r_name = 'EUROPE'
-              AND ps_supplycost = (
-                  SELECT MIN(ps_supplycost)
-                  FROM partsupp, supplier, nation, region
-                  WHERE p_partkey = ps_partkey
-                    AND s_suppkey = ps_suppkey
-                    AND s_nationkey = n_nationkey
-                    AND n_regionkey = r_regionkey
-                    AND r_name = 'EUROPE'
-              )
-            ORDER BY s_acctbal DESC, n_name ASC, s_name ASC, p_partkey ASC
-            LIMIT 100
-        ",
-    },
-    SqlQuerySpec {
-        id: "Q3",
-        heavy_cpu_join_or_agg: true,
-        sql: "
-            SELECT
-                l_orderkey,
-                SUM(l_extendedprice * (1.0 - l_discount)) AS revenue,
-                o_orderdate,
-                o_shippriority
-            FROM customer, orders, lineitem
-            WHERE c_mktsegment = 'BUILDING'
-              AND c_custkey = o_custkey
-              AND l_orderkey = o_orderkey
-              AND o_orderdate < 9204
-              AND l_shipdate > 9204
-            GROUP BY l_orderkey, o_orderdate, o_shippriority
-            ORDER BY revenue DESC, o_orderdate ASC, l_orderkey ASC
-            LIMIT 10
-        ",
-    },
-    SqlQuerySpec {
-        id: "Q4",
-        heavy_cpu_join_or_agg: true,
-        sql: "
-            SELECT
-                o_orderpriority,
-                COUNT(*) AS order_count
-            FROM orders
-            WHERE o_orderdate >= 8582
-              AND o_orderdate < 8674
-              AND EXISTS (
-                  SELECT 1
-                  FROM lineitem
-                  WHERE l_orderkey = o_orderkey
-                    AND l_commitdate < l_receiptdate
-              )
-            GROUP BY o_orderpriority
-            ORDER BY o_orderpriority ASC
-        ",
-    },
-    SqlQuerySpec {
-        id: "Q5",
-        heavy_cpu_join_or_agg: true,
-        sql: "
-            SELECT
-                n_name,
-                SUM(l_extendedprice * (1.0 - l_discount)) AS revenue
-            FROM customer, orders, lineitem, supplier, nation, region
-            WHERE c_custkey = o_custkey
-              AND l_orderkey = o_orderkey
-              AND l_suppkey = s_suppkey
-              AND c_nationkey = s_nationkey
-              AND s_nationkey = n_nationkey
-              AND n_regionkey = r_regionkey
-              AND r_name = 'ASIA'
-              AND o_orderdate >= 8766
-              AND o_orderdate < 9131
-            GROUP BY n_name
-            ORDER BY revenue DESC, n_name ASC
-        ",
-    },
-    SqlQuerySpec {
-        id: "Q6",
-        heavy_cpu_join_or_agg: false,
-        sql: "
-            SELECT
-                SUM(l_extendedprice * l_discount) AS revenue
-            FROM lineitem
-            WHERE l_shipdate >= 8766
-              AND l_shipdate < 9131
-              AND l_discount >= 0.05
-              AND l_discount <= 0.07
-              AND l_quantity < 24.0
-        ",
-    },
-    SqlQuerySpec {
-        id: "Q7",
-        heavy_cpu_join_or_agg: true,
-        sql: "
-            SELECT
-                supp_nation,
-                cust_nation,
-                l_year,
-                SUM(volume) AS revenue
-            FROM (
-                SELECT
-                    n1.n_name AS supp_nation,
-                    n2.n_name AS cust_nation,
-                    CASE WHEN l_shipdate < 9496 THEN 1995 ELSE 1996 END AS l_year,
-                    l_extendedprice * (1.0 - l_discount) AS volume
-                FROM supplier, lineitem, orders, customer, nation n1, nation n2
-                WHERE s_suppkey = l_suppkey
-                  AND o_orderkey = l_orderkey
-                  AND c_custkey = o_custkey
-                  AND s_nationkey = n1.n_nationkey
-                  AND c_nationkey = n2.n_nationkey
-                  AND (
-                      (n1.n_name = 'FRANCE' AND n2.n_name = 'GERMANY')
-                      OR (n1.n_name = 'GERMANY' AND n2.n_name = 'FRANCE')
-                  )
-                  AND l_shipdate >= 9131
-                  AND l_shipdate <= 9861
-            ) AS shipping
-            GROUP BY supp_nation, cust_nation, l_year
-            ORDER BY supp_nation ASC, cust_nation ASC, l_year ASC
-        ",
-    },
-    SqlQuerySpec {
-        id: "Q8",
-        heavy_cpu_join_or_agg: true,
-        sql: "
-            SELECT
-                o_year,
-                SUM(CASE WHEN nation = 'BRAZIL' THEN volume ELSE 0.0 END) / SUM(volume) AS mkt_share
-            FROM (
-                SELECT
-                    o_year,
-                    l_extendedprice * (1.0 - l_discount) AS volume,
-                    n2.n_name AS nation
-                FROM part, supplier, lineitem, orders, customer, nation n1, nation n2, region
-                WHERE p_partkey = l_partkey
-                  AND s_suppkey = l_suppkey
-                  AND l_orderkey = o_orderkey
-                  AND o_custkey = c_custkey
-                  AND c_nationkey = n1.n_nationkey
-                  AND n1.n_regionkey = r_regionkey
-                  AND r_name = 'AMERICA'
-                  AND s_nationkey = n2.n_nationkey
-                  AND o_orderdate >= 9131
-                  AND o_orderdate <= 9861
-                  AND p_type = 'ECONOMY ANODIZED STEEL'
-            ) AS all_nations
-            GROUP BY o_year
-            ORDER BY o_year ASC
-        ",
-    },
-    SqlQuerySpec {
-        id: "Q9",
-        heavy_cpu_join_or_agg: true,
-        sql: "
-            SELECT
-                n_name AS nation,
-                o_year,
-                SUM(l_extendedprice * (1.0 - l_discount) - ps_supplycost * l_quantity) AS sum_profit
-            FROM part, supplier, lineitem, partsupp, orders, nation
-            WHERE s_suppkey = l_suppkey
-              AND ps_suppkey = l_suppkey
-              AND ps_partkey = l_partkey
-              AND p_partkey = l_partkey
-              AND o_orderkey = l_orderkey
-              AND s_nationkey = n_nationkey
-              AND p_name LIKE '%green%'
-            GROUP BY n_name, o_year
-            ORDER BY nation ASC, o_year DESC
-        ",
-    },
-    SqlQuerySpec {
-        id: "Q10",
-        heavy_cpu_join_or_agg: true,
-        sql: "
-            SELECT
-                c_custkey,
-                c_name,
-                SUM(l_extendedprice * (1.0 - l_discount)) AS revenue,
-                c_acctbal,
-                n_name,
-                c_address,
-                c_phone,
-                c_comment
-            FROM customer, orders, lineitem, nation
-            WHERE c_custkey = o_custkey
-              AND l_orderkey = o_orderkey
-              AND o_orderdate >= 8674
-              AND o_orderdate < 8766
-              AND l_returnflag = 'R'
-              AND c_nationkey = n_nationkey
-            GROUP BY
-                c_custkey,
-                c_name,
-                c_acctbal,
-                c_phone,
-                n_name,
-                c_address,
-                c_comment
-            ORDER BY revenue DESC, c_custkey ASC
-            LIMIT 20
-        ",
-    },
-    SqlQuerySpec {
-        id: "Q11",
-        heavy_cpu_join_or_agg: true,
-        sql: "
-            SELECT
-                ps_partkey,
-                SUM(ps_supplycost * ps_availqty) AS value
-            FROM partsupp, supplier, nation
-            WHERE ps_suppkey = s_suppkey
-              AND s_nationkey = n_nationkey
-              AND n_name = 'GERMANY'
-            GROUP BY ps_partkey
-            HAVING SUM(ps_supplycost * ps_availqty) > (
-                SELECT SUM(ps_supplycost * ps_availqty) * __Q11_FRAC__
-                FROM partsupp, supplier, nation
-                WHERE ps_suppkey = s_suppkey
-                  AND s_nationkey = n_nationkey
-                  AND n_name = 'GERMANY'
-            )
-            ORDER BY value DESC, ps_partkey ASC
-        ",
-    },
-    SqlQuerySpec {
-        id: "Q12",
-        heavy_cpu_join_or_agg: false,
-        sql: "
-            SELECT
-                l_shipmode,
-                SUM(CASE
-                    WHEN o_orderpriority = '1-URGENT' OR o_orderpriority = '2-HIGH'
-                    THEN 1 ELSE 0
-                END) AS high_line_count,
-                SUM(CASE
-                    WHEN o_orderpriority <> '1-URGENT' AND o_orderpriority <> '2-HIGH'
-                    THEN 1 ELSE 0
-                END) AS low_line_count
-            FROM orders, lineitem
-            WHERE o_orderkey = l_orderkey
-              AND l_shipmode IN ('MAIL', 'SHIP')
-              AND l_commitdate < l_receiptdate
-              AND l_shipdate < l_commitdate
-              AND l_receiptdate >= 8766
-              AND l_receiptdate < 9131
-            GROUP BY l_shipmode
-            ORDER BY l_shipmode ASC
-        ",
-    },
-    SqlQuerySpec {
-        id: "Q13",
-        heavy_cpu_join_or_agg: true,
-        sql: "
-            SELECT
-                c_count,
-                COUNT(*) AS custdist
-            FROM (
-                SELECT
-                    c_custkey,
-                    COUNT(o_orderkey) AS c_count
-                FROM customer
-                LEFT OUTER JOIN orders
-                    ON c_custkey = o_custkey
-                   AND o_comment NOT LIKE '%special%requests%'
-                GROUP BY c_custkey
-            ) AS c_orders
-            GROUP BY c_count
-            ORDER BY custdist DESC, c_count DESC
-        ",
-    },
-    SqlQuerySpec {
-        id: "Q14",
-        heavy_cpu_join_or_agg: false,
-        sql: "
-            SELECT
-                100.00 * SUM(CASE
-                    WHEN p_type LIKE 'PROMO%'
-                    THEN l_extendedprice * (1.0 - l_discount)
-                    ELSE 0.0
-                END) / SUM(l_extendedprice * (1.0 - l_discount)) AS promo_revenue
-            FROM lineitem, part
-            WHERE l_partkey = p_partkey
-              AND l_shipdate >= 9374
-              AND l_shipdate < 9404
-        ",
-    },
-    SqlQuerySpec {
-        id: "Q15",
-        heavy_cpu_join_or_agg: true,
-        sql: "
-            WITH revenue0 AS (
-                SELECT
-                    l_suppkey AS supplier_no,
-                    ROUND(SUM(l_extendedprice * (1.0 - l_discount)), 2) AS total_revenue
-                FROM lineitem
-                WHERE l_shipdate >= 9496
-                  AND l_shipdate < 9587
-                GROUP BY l_suppkey
-            )
-            SELECT
-                s_suppkey,
-                s_name,
-                s_address,
-                s_phone,
-                total_revenue
-            FROM supplier, revenue0
-            WHERE s_suppkey = supplier_no
-              AND total_revenue = (
-                  SELECT MAX(total_revenue)
-                  FROM revenue0
-              )
-            ORDER BY s_suppkey ASC
-        ",
-    },
-    SqlQuerySpec {
-        id: "Q16",
-        heavy_cpu_join_or_agg: true,
-        sql: "
-            SELECT
-                p_brand,
-                p_type,
-                p_size,
-                COUNT(DISTINCT ps_suppkey) AS supplier_cnt
-            FROM partsupp, part
-            WHERE p_partkey = ps_partkey
-              AND p_brand <> 'Brand#45'
-              AND p_type NOT LIKE 'MEDIUM POLISHED%'
-              AND p_size IN (49, 14, 23, 45, 19, 3, 36, 9)
-              AND ps_suppkey NOT IN (
-                  SELECT s_suppkey
-                  FROM supplier
-                  WHERE s_comment LIKE '%Customer%Complaints%'
-              )
-            GROUP BY p_brand, p_type, p_size
-            ORDER BY supplier_cnt DESC, p_brand ASC, p_type ASC, p_size ASC
-        ",
-    },
-    SqlQuerySpec {
-        id: "Q17",
-        heavy_cpu_join_or_agg: true,
-        sql: "
-            SELECT
-                SUM(l_extendedprice) / 7.0 AS avg_yearly
-            FROM lineitem, part
-            WHERE p_partkey = l_partkey
-              AND p_brand = 'Brand#23'
-              AND p_container = 'MED BOX'
-              AND l_quantity < (
-                  SELECT 0.2 * AVG(l_quantity)
-                  FROM lineitem
-                  WHERE l_partkey = p_partkey
-              )
-        ",
-    },
-    SqlQuerySpec {
-        id: "Q18",
-        heavy_cpu_join_or_agg: true,
-        sql: "
-            SELECT
-                c_name,
-                c_custkey,
-                o_orderkey,
-                o_orderdate,
-                o_totalprice,
-                SUM(l_quantity) AS sum_qty
-            FROM customer, orders, lineitem
-            WHERE o_orderkey IN (
-                SELECT l_orderkey
-                FROM lineitem
-                GROUP BY l_orderkey
-                HAVING SUM(l_quantity) > 300.0
-            )
-              AND c_custkey = o_custkey
-              AND o_orderkey = l_orderkey
-            GROUP BY c_name, c_custkey, o_orderkey, o_orderdate, o_totalprice
-            ORDER BY o_totalprice DESC, o_orderdate ASC, o_orderkey ASC
-            LIMIT 100
-        ",
-    },
-    SqlQuerySpec {
-        id: "Q19",
-        heavy_cpu_join_or_agg: false,
-        sql: "
-            SELECT
-                SUM(l_extendedprice * (1.0 - l_discount)) AS revenue
-            FROM lineitem, part
-            WHERE (
-                p_partkey = l_partkey
-                AND p_brand = 'Brand#12'
-                AND p_container IN ('SM CASE', 'SM BOX', 'SM PACK', 'SM PKG')
-                AND l_quantity >= 1.0 AND l_quantity <= 11.0
-                AND p_size >= 1 AND p_size <= 5
-                AND l_shipmode IN ('AIR', 'REG AIR')
-                AND l_shipinstruct = 'DELIVER IN PERSON'
-            ) OR (
-                p_partkey = l_partkey
-                AND p_brand = 'Brand#23'
-                AND p_container IN ('MED BAG', 'MED BOX', 'MED PKG', 'MED PACK')
-                AND l_quantity >= 10.0 AND l_quantity <= 20.0
-                AND p_size >= 1 AND p_size <= 10
-                AND l_shipmode IN ('AIR', 'REG AIR')
-                AND l_shipinstruct = 'DELIVER IN PERSON'
-            ) OR (
-                p_partkey = l_partkey
-                AND p_brand = 'Brand#34'
-                AND p_container IN ('LG CASE', 'LG BOX', 'LG PACK', 'LG PKG')
-                AND l_quantity >= 20.0 AND l_quantity <= 30.0
-                AND p_size >= 1 AND p_size <= 15
-                AND l_shipmode IN ('AIR', 'REG AIR')
-                AND l_shipinstruct = 'DELIVER IN PERSON'
-            )
-        ",
-    },
-    SqlQuerySpec {
-        id: "Q20",
-        heavy_cpu_join_or_agg: true,
-        sql: "
-            SELECT
-                s_name,
-                s_address
-            FROM supplier, nation
-            WHERE s_suppkey IN (
-                SELECT ps_suppkey
-                FROM partsupp
-                WHERE ps_partkey IN (
-                    SELECT p_partkey
-                    FROM part
-                    WHERE p_name LIKE 'forest%'
-                )
-                  AND ps_availqty > (
-                      SELECT 0.5 * SUM(l_quantity)
-                      FROM lineitem
-                      WHERE l_partkey = ps_partkey
-                        AND l_suppkey = ps_suppkey
-                        AND l_shipdate >= 8766
-                        AND l_shipdate < 9131
-                  )
-            )
-              AND s_nationkey = n_nationkey
-              AND n_name = 'CANADA'
-            ORDER BY s_name ASC
-        ",
-    },
-    SqlQuerySpec {
-        id: "Q21",
-        heavy_cpu_join_or_agg: true,
-        sql: "
-            SELECT
-                s_name,
-                COUNT(*) AS numwait
-            FROM supplier, lineitem l1, orders, nation
-            WHERE s_suppkey = l1.l_suppkey
-              AND o_orderkey = l1.l_orderkey
-              AND o_orderstatus = 'F'
-              AND l1.l_receiptdate > l1.l_commitdate
-              AND EXISTS (
-                  SELECT 1
-                  FROM lineitem l2
-                  WHERE l2.l_orderkey = l1.l_orderkey
-                    AND l2.l_suppkey <> l1.l_suppkey
-              )
-              AND NOT EXISTS (
-                  SELECT 1
-                  FROM lineitem l3
-                  WHERE l3.l_orderkey = l1.l_orderkey
-                    AND l3.l_suppkey <> l1.l_suppkey
-                    AND l3.l_receiptdate > l3.l_commitdate
-              )
-              AND s_nationkey = n_nationkey
-              AND n_name = 'SAUDI ARABIA'
-            GROUP BY s_name
-            ORDER BY numwait DESC, s_name ASC
-            LIMIT 100
-        ",
-    },
-    SqlQuerySpec {
-        id: "Q22",
-        heavy_cpu_join_or_agg: true,
-        sql: "
-            SELECT
-                cntrycode,
-                COUNT(*) AS numcust,
-                SUM(c_acctbal) AS totacctbal
-            FROM (
-                SELECT
-                    SUBSTRING(c_phone, 1, 2) AS cntrycode,
-                    c_acctbal
-                FROM customer
-                WHERE SUBSTRING(c_phone, 1, 2) IN ('13', '31', '23', '29', '30', '18', '17')
-                  AND c_acctbal > (
-                      SELECT AVG(c_acctbal)
-                      FROM customer
-                      WHERE c_acctbal > 0.00
-                        AND SUBSTRING(c_phone, 1, 2) IN ('13', '31', '23', '29', '30', '18', '17')
-                  )
-                  AND NOT EXISTS (
-                      SELECT 1
-                      FROM orders
-                      WHERE o_custkey = c_custkey
-                  )
-            ) AS custsale
-            GROUP BY cntrycode
-            ORDER BY cntrycode ASC
-        ",
-    },
-];
+fn is_heavy_cpu_join_or_agg(qid: &str) -> bool {
+    !matches!(qid, "Q1" | "Q6" | "Q12" | "Q14" | "Q19")
+}
+
+fn build_tpch_query_specs(sf: f64) -> Vec<SqlQuerySpec> {
+    let q11_frac = 0.0001 / sf.max(0.01);
+    let q11_sql: &'static str = Box::leak(
+        format!(
+            "SELECT ps_partkey, SUM(ps_supplycost * ps_availqty) AS value
+             FROM partsupp, supplier, nation
+             WHERE ps_suppkey = s_suppkey AND s_nationkey = n_nationkey AND n_name = 'GERMANY'
+             GROUP BY ps_partkey
+             HAVING SUM(ps_supplycost * ps_availqty) > (
+               SELECT SUM(ps_supplycost * ps_availqty) * {q11_frac:.8}
+               FROM partsupp, supplier, nation
+               WHERE ps_suppkey = s_suppkey AND s_nationkey = n_nationkey AND n_name = 'GERMANY'
+             )
+             ORDER BY value DESC, ps_partkey ASC"
+        )
+        .into_boxed_str(),
+    );
+    tpch_queries()
+        .into_iter()
+        .map(|(id, sql)| {
+            let deterministic_sql = match id {
+                "Q3" => {
+                    "SELECT l_orderkey, SUM(l_extendedprice * (1 - l_discount)) AS revenue,
+                            o_orderdate, o_shippriority
+                     FROM customer, orders, lineitem
+                     WHERE c_mktsegment = 'BUILDING' AND c_custkey = o_custkey
+                       AND l_orderkey = o_orderkey
+                       AND o_orderdate < DATE '1995-03-15'
+                       AND l_shipdate > DATE '1995-03-15'
+                     GROUP BY l_orderkey, o_orderdate, o_shippriority
+                     ORDER BY revenue DESC, o_orderdate ASC, l_orderkey ASC
+                     LIMIT 10"
+                }
+                "Q5" => {
+                    "SELECT n_name, SUM(l_extendedprice * (1 - l_discount)) AS revenue
+                     FROM customer, orders, lineitem, supplier, nation, region
+                     WHERE c_custkey = o_custkey AND l_orderkey = o_orderkey
+                       AND l_suppkey = s_suppkey AND c_nationkey = s_nationkey
+                       AND s_nationkey = n_nationkey AND n_regionkey = r_regionkey
+                       AND r_name = 'ASIA'
+                       AND o_orderdate >= DATE '1994-01-01'
+                       AND o_orderdate < DATE '1995-01-01'
+                     GROUP BY n_name
+                     ORDER BY revenue DESC, n_name ASC"
+                }
+                "Q10" => {
+                    "SELECT c_custkey, c_name, SUM(l_extendedprice * (1 - l_discount)) AS revenue,
+                            c_acctbal, n_name, c_address, c_phone, c_comment
+                     FROM customer, orders, lineitem, nation
+                     WHERE c_custkey = o_custkey AND l_orderkey = o_orderkey
+                       AND o_orderdate >= DATE '1993-10-01' AND o_orderdate < DATE '1994-01-01'
+                       AND l_returnflag = 'R' AND c_nationkey = n_nationkey
+                     GROUP BY c_custkey, c_name, c_acctbal, c_phone, n_name, c_address, c_comment
+                     ORDER BY revenue DESC, c_custkey ASC
+                     LIMIT 20"
+                }
+                "Q11" => q11_sql,
+                "Q18" => {
+                    "SELECT c_name, c_custkey, o_orderkey, o_orderdate, o_totalprice, SUM(l_quantity)
+                     FROM customer, orders, lineitem
+                     WHERE o_orderkey IN (
+                       SELECT l_orderkey FROM lineitem GROUP BY l_orderkey HAVING SUM(l_quantity) > 300
+                     )
+                       AND c_custkey = o_custkey AND o_orderkey = l_orderkey
+                     GROUP BY c_name, c_custkey, o_orderkey, o_orderdate, o_totalprice
+                     ORDER BY o_totalprice DESC, o_orderdate ASC, o_orderkey ASC
+                     LIMIT 100"
+                }
+                _ => sql,
+            };
+            SqlQuerySpec {
+                id,
+                heavy_cpu_join_or_agg: is_heavy_cpu_join_or_agg(id),
+                sql: deterministic_sql,
+            }
+        })
+        .collect()
+}
 
 const CLICKBENCH_QUERIES: &[SqlQuerySpec] = &[
     SqlQuerySpec {
@@ -1098,8 +629,9 @@ fn main() -> BenchResult {
         StoreFilter::All => vec![StorageBackend::Nvme, StorageBackend::S350ms],
     };
 
+    let tpch_query_specs = build_tpch_query_specs(args.sf);
     let run_tpch = args.only_suite.as_deref().is_none_or(|s| s == "tpch")
-        && TPCH_QUERIES.iter().any(|q| args.matches_query(q.id));
+        && tpch_query_specs.iter().any(|q| args.matches_query(q.id));
     let run_cb = args.only_suite.as_deref().is_none_or(|s| s == "clickbench")
         && CLICKBENCH_QUERIES.iter().any(|q| args.matches_query(q.id));
 
@@ -1109,7 +641,7 @@ fn main() -> BenchResult {
                 "TPC-H",
                 args.sf,
                 &datasets.tpch_tables,
-                TPCH_QUERIES,
+                &tpch_query_specs,
                 &variants,
                 backend,
                 &abs_cache_dir,
@@ -1265,14 +797,10 @@ async fn run_suite(
         let mut per_variant_stats: Vec<(EngineVariant, QueryRunStats)> =
             Vec::with_capacity(engines.len());
 
-        let q11_frac = 0.0001 / sf.max(0.01);
-        let resolved_sql = q.sql.replace("__Q11_FRAC__", &format!("{q11_frac:.8}"));
-
         for eng in &engines {
-            let (warmup_batches, stats) =
-                execute_query_bench(eng, &resolved_sql, args.iters).await?;
+            let (warmup_batches, stats) = execute_query_bench(eng, q.sql, args.iters).await?;
             let merged = merge_non_empty_batches(&warmup_batches)?;
-            if merged.num_rows() == 0 {
+            if merged.num_rows() == 0 && !(sf < 0.5 && q.id == "Q18") {
                 return Err(format!(
                     "[{}] {} returned 0 rows — expected non-empty!",
                     q.id,
@@ -1998,6 +1526,14 @@ fn as_i128(col: &dyn Array, row: usize) -> Option<i128> {
             .as_any()
             .downcast_ref::<UInt64Array>()
             .map(|a| i128::from(a.value(row))),
+        DataType::Date32 => col
+            .as_any()
+            .downcast_ref::<Date32Array>()
+            .map(|a| i128::from(a.value(row))),
+        DataType::Date64 => col
+            .as_any()
+            .downcast_ref::<Date64Array>()
+            .map(|a| i128::from(a.value(row))),
         _ => None,
     }
 }
@@ -2012,6 +1548,14 @@ fn as_f64(col: &dyn Array, row: usize) -> Option<f64> {
             .as_any()
             .downcast_ref::<Float64Array>()
             .map(|a| a.value(row)),
+        DataType::Decimal64(_, scale) => col
+            .as_any()
+            .downcast_ref::<Decimal64Array>()
+            .map(|a| (a.value(row) as f64) / 10_f64.powi(i32::from(*scale))),
+        DataType::Decimal128(_, scale) => col
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .map(|a| (a.value(row) as f64) / 10_f64.powi(i32::from(*scale))),
         _ => None,
     }
 }

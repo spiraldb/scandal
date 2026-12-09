@@ -19,10 +19,6 @@
 //!
 //! CLI flags: `--nvme-iters N` (default `3`), `--s3-iters N` (default `1`), `--only nvme|s3`.
 
-#[path = "../src/tpch_gen.rs"]
-#[allow(dead_code)]
-mod tpch_gen;
-
 use std::any::Any;
 use std::fmt;
 use std::fs::File;
@@ -58,6 +54,7 @@ use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal::plan::SortOrder;
+use scandal_bench::tpch_gen::SqlDatasetGen;
 use scandal_bench::{ThrottledMetrics, ThrottledObjectStore};
 use scandal_datafusion::{
     IoPumpMode, ScandalAggExec, ScandalExec, ScandalFormat, ScandalObjectEntry,
@@ -139,7 +136,7 @@ const QUERIES: [BenchQuery; 5] = [
         rule_name: "AggregatePushdownRule",
         expected_rule: ExpectedRuleKind::AggPushdown,
         sql: "SELECT COUNT(*), COUNT(l_shipdate), MIN(l_orderkey), MAX(l_orderkey), \
-                     MIN(l_quantity), MAX(l_extendedprice) \
+                     MIN(l_linenumber), MAX(l_shipdate) \
               FROM lineitem WHERE l_orderkey >= 1000000",
         ordered: true,
     },
@@ -147,7 +144,7 @@ const QUERIES: [BenchQuery; 5] = [
         id: "Q2_TopKZone",
         rule_name: "TopKZoneOrderRule",
         expected_rule: ExpectedRuleKind::TopKZoneOrder,
-        sql: "SELECT l_orderkey, l_linenumber, ROUND(l_extendedprice, 2) \
+        sql: "SELECT l_orderkey, l_linenumber, l_extendedprice \
               FROM lineitem ORDER BY l_orderkey DESC, l_linenumber ASC LIMIT 20",
         ordered: true,
     },
@@ -155,7 +152,7 @@ const QUERIES: [BenchQuery; 5] = [
         id: "Q3_SortedSemi",
         rule_name: "SortedProbeJoinRule(Semi)",
         expected_rule: ExpectedRuleKind::SortedProbeJoin,
-        sql: "SELECT l_orderkey, l_linenumber, ROUND(l_extendedprice, 2) \
+        sql: "SELECT l_orderkey, l_linenumber, l_extendedprice \
               FROM lineitem \
               WHERE l_orderkey IN (SELECT p_orderkey FROM probe_keys_32) \
               ORDER BY l_orderkey, l_linenumber",
@@ -165,7 +162,7 @@ const QUERIES: [BenchQuery; 5] = [
         id: "Q4_SortedAnti",
         rule_name: "SortedProbeJoinRule(Anti)",
         expected_rule: ExpectedRuleKind::SortedProbeJoin,
-        sql: "SELECT COUNT(*), ROUND(SUM(l_extendedprice), 2) \
+        sql: "SELECT COUNT(*), SUM(l_extendedprice) \
               FROM lineitem \
               WHERE l_orderkey NOT IN (SELECT p_orderkey FROM probe_keys_32)",
         ordered: true,
@@ -669,6 +666,10 @@ fn verify_expected_rule_in_plan(
                     && sc.nested_field_masks().is_some()
                 {
                     matched = true;
+                } else if let Some(agg) = any_node.downcast_ref::<ScandalAggExec>()
+                    && agg.source().nested_field_masks().is_some()
+                {
+                    matched = true;
                 }
             }
         }
@@ -817,12 +818,11 @@ fn main() -> BenchResult {
     let abs_cache_dir = std::fs::canonicalize(&workspace_cache)?;
 
     let vx_session = default_scandal_session().with_tokio();
-    let datasets = tpch_gen::SqlDatasetGen::ensure_all(&abs_cache_dir, 1.0, 10_000, &vx_session)?;
-    let lineitem = datasets
-        .tpch_tables
+    let tpch_tables = SqlDatasetGen::ensure_tpch_only(&abs_cache_dir, 1.0, &vx_session)?;
+    let lineitem = tpch_tables
         .iter()
         .find(|t| t.name == "lineitem")
-        .ok_or("missing lineitem in SqlDatasetGen::ensure_all")?;
+        .ok_or("missing lineitem in SqlDatasetGen::ensure_tpch_only")?;
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(8)

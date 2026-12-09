@@ -5,6 +5,7 @@ pub mod http_proxy;
 pub mod runner;
 pub mod sim_s3;
 pub mod throttled_store;
+pub mod tpch_gen;
 
 pub use r#gen::{DatasetGen, DatasetKind, DatasetPaths};
 pub use http_proxy::{
