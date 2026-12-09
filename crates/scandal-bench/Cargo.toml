@@ -33,6 +33,8 @@ rustc-hash = { workspace = true }
 parquet = { workspace = true, features = ["async", "object_store", "variant_experimental", "arrow_canonical_extension_types"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["time", "fs", "rt-multi-thread", "net", "io-util", "macros", "signal"] }
+tpchgen = "4.0.0"
+tpchgen-arrow = "4.0.0"
 vortex = { workspace = true, features = ["files", "zstd"] }
 vortex-array = { workspace = true }
 vortex-arrow = { workspace = true }
@@ -104,6 +106,10 @@ harness = false
 
 [[bench]]
 name = "nested_s3_bench"
+harness = false
+
+[[bench]]
+name = "unsorted_tpch_bench"
 harness = false
 
 [[bin]]
