@@ -160,12 +160,7 @@ impl VortexPlanBuilder {
         if cur < full_rows {
             windows.push(cur..full_rows);
         }
-        let max_win_rows = windows
-            .iter()
-            .map(|w| w.end.saturating_sub(w.start))
-            .max()
-            .unwrap_or(0);
-        if windows.len() >= 16 || (windows.len() >= 2 && max_win_rows <= MAX_NATURAL_CHUNK_ROWS) {
+        if windows.len() >= 32 || (windows.len() >= 2 && full_rows <= MAX_NATURAL_CHUNK_ROWS) {
             Ok(Some(windows))
         } else {
             Ok(None)

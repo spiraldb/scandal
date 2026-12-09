@@ -1322,8 +1322,10 @@ impl ScandalExec {
                                         }
                                         ScandalFormat::Vortex => {
                                             let default_nvme_morsel =
-                                                if self.total_rows >= 100_000 {
+                                                if self.total_rows >= 2_000_000 {
                                                     65_536
+                                                } else if self.total_rows >= 500_000 {
+                                                    32_768
                                                 } else {
                                                     DEFAULT_VORTEX_MORSEL_ROWS
                                                 };

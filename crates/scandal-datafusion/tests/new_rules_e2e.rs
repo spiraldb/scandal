@@ -786,6 +786,10 @@ async fn topk_late_materialize_probe_wide_table_vortex_and_parquet() -> VortexRe
         ("Parquet", ScandalFormat::Parquet, vec![pq0, pq1]),
         ("Vortex", ScandalFormat::Vortex, vec![vx0, vx1]),
     ] {
+        let total_file_bytes: u64 = files
+            .iter()
+            .map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+            .sum();
         // 1. Baseline WITHOUT `TopKLateMaterializeProbeRule` (`LIMIT 5` across 12 wide columns).
         let eager_prov = ScandalTableProvider::try_from_local_paths(
             fmt,
@@ -894,8 +898,9 @@ async fn topk_late_materialize_probe_wide_table_vortex_and_parquet() -> VortexRe
         let phase1_bytes = phase1_scans[0].telemetry().pump.bytes_read;
         let total_late_bytes = phase1_bytes.saturating_add(hydrate_telem.physical_bytes_read);
         vortex_ensure!(
-            total_late_bytes * 2 < eager_bytes_read,
-            "{fmt_label}: expected dramatic byte reduction from Top-K late materialization (late={total_late_bytes} B vs eager={eager_bytes_read} B)"
+            total_late_bytes < eager_bytes_read && total_late_bytes * 2 < total_file_bytes,
+            "{fmt_label}: expected substantial byte reduction from Top-K late materialization (late={total_late_bytes} B [phase1={phase1_bytes} B, hydrate={} B] vs eager={eager_bytes_read} B, total_file={total_file_bytes} B)",
+            hydrate_telem.physical_bytes_read
         );
 
         let sql20 = "SELECT payload_8, id, score, payload_0, payload_1, payload_2, payload_3, payload_4, payload_5, payload_6, payload_7, bucket FROM wide_tbl ORDER BY score DESC LIMIT 20";

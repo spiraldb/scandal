@@ -416,13 +416,8 @@ pub(crate) fn compute_struct_morsel_windows(
             if cur < full_rows {
                 natural_windows.push(cur..full_rows);
             }
-            let max_chunk_rows = natural_windows
-                .iter()
-                .map(|w| w.end.saturating_sub(w.start))
-                .max()
-                .unwrap_or(0);
-            if natural_windows.len() >= 16
-                || (natural_windows.len() >= 2 && max_chunk_rows <= MAX_NATURAL_CHUNK_ROWS)
+            if natural_windows.len() >= 32
+                || (natural_windows.len() >= 2 && full_rows <= MAX_NATURAL_CHUNK_ROWS)
             {
                 return Ok(natural_windows);
             }
