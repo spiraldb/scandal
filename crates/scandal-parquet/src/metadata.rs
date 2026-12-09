@@ -1023,7 +1023,13 @@ impl LazyNode for ParquetLazyFileNode {
 
     fn cache_identity(&self) -> Option<PlanCacheIdentity> {
         let object = self.object_identity.clone()?;
-        Some(PlanCacheIdentity::new("parquet", object, 0..self.row_count))
+        // `ParquetLazyFileNode` may be constructed before footer open with a placeholder
+        // `row_count` (e.g. `1`), so tag the whole-file lazy boundary explicitly (`0..0` +
+        // `"lazy_whole_file"`) so it never collides with row-group window `0..1` and remains
+        // stable across lazy opens.
+        Some(
+            PlanCacheIdentity::new("parquet", object, 0..0).with_extra(b"lazy_whole_file".to_vec()),
+        )
     }
 
     fn expand(

@@ -294,15 +294,17 @@ impl Worker {
         if state.lease.live_rows.len() < plan_rows {
             let live_digest =
                 CanonicalFingerprint::delete_rowset_digest(&state.lease.live_rows, true);
-            if plan_id.extra.is_empty() {
-                plan_id = plan_id.with_extra(live_digest.to_vec());
-            } else {
-                let mut combined = Vec::with_capacity(plan_id.extra.len() + 33);
-                combined.extend_from_slice(&plan_id.extra);
-                combined.push(b':');
-                combined.extend_from_slice(&live_digest);
-                plan_id = plan_id.with_extra(combined);
-            }
+            let combined_digest = match plan_id.delete_digest {
+                None => live_digest,
+                Some(existing) => {
+                    let mut h = blake3::Hasher::new();
+                    h.update(b"scandal.live_subset.v1");
+                    h.update(&existing);
+                    h.update(&live_digest);
+                    *h.finalize().as_bytes()
+                }
+            };
+            plan_id = plan_id.with_delete_digest(combined_digest);
         }
 
         let Some(unsatisfied) = self.collect_unsatisfied_static_conjuncts(&state.satisfaction)
@@ -502,11 +504,11 @@ impl Worker {
         mut pending: ActiveKvLookup,
         est_bytes: usize,
     ) -> VortexResult<bool> {
-        let waiter = self.wake_queue.waiter();
         let waker = Waker::from(Arc::clone(&self.wake_bridge));
         let mut cx = Context::from_waker(&waker);
 
         loop {
+            let waiter = self.wake_queue.waiter();
             match pending.fut.as_mut().poll(&mut cx) {
                 Poll::Pending => {
                     if waiter.has_advanced() {

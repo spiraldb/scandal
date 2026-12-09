@@ -1008,7 +1008,7 @@ impl Worker {
             }
             OutputControl::Unordered { .. } => {
                 drop(span_guard);
-                self.ready_batches.push_back(arr);
+                self.stage_emitted_chunks(arr, None)?;
             }
         }
         Ok(())

@@ -387,6 +387,9 @@ fn hash_scalar_fn(h: &mut Hasher, scalar_fn: &ScalarFnRef) -> bool {
     }
     let fn_id = scalar_fn.id();
     let id_str = fn_id.as_ref();
+    if id_str == "vortex.row_idx" {
+        return false;
+    }
     hash_str(h, id_str);
 
     // Exact typed literal hashing: avoids protobuf `Int64Value` conflation of i8/i16/i32/i64 and

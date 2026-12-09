@@ -104,13 +104,12 @@ fn read_u64_le(cursor: &mut &[u8]) -> VortexResult<u64> {
 /// - Tag `1`: `SingleRange(start, end)`
 /// - Tag `2`: `Runs(count, [(start, end); count])` when `<= 64` disjoint runs
 /// - Tag `3`: `RoaringTreemap` portable binary serialization for sparse or fragmented sets
-#[must_use]
-pub fn encode_row_set(rows: &RowSet) -> ByteBuffer {
+pub fn encode_row_set(rows: &RowSet) -> VortexResult<ByteBuffer> {
     if rows.is_empty() {
         let mut buf = ByteBufferMut::with_capacity(7);
         write_header(&mut buf, KIND_ROW_SET);
         buf.push(ROW_SET_TAG_EMPTY);
-        return buf.freeze();
+        return Ok(buf.freeze());
     }
 
     if let RowSet::Range(r) = rows {
@@ -119,7 +118,7 @@ pub fn encode_row_set(rows: &RowSet) -> ByteBuffer {
         buf.push(ROW_SET_TAG_SINGLE_RANGE);
         buf.extend_from_slice(&r.start.to_le_bytes());
         buf.extend_from_slice(&r.end.to_le_bytes());
-        return buf.freeze();
+        return Ok(buf.freeze());
     }
 
     let runs = rows.to_runs_vec();
@@ -127,7 +126,7 @@ pub fn encode_row_set(rows: &RowSet) -> ByteBuffer {
         let mut buf = ByteBufferMut::with_capacity(7);
         write_header(&mut buf, KIND_ROW_SET);
         buf.push(ROW_SET_TAG_EMPTY);
-        return buf.freeze();
+        return Ok(buf.freeze());
     }
     if runs.len() == 1 {
         let r = &runs[0];
@@ -136,7 +135,7 @@ pub fn encode_row_set(rows: &RowSet) -> ByteBuffer {
         buf.push(ROW_SET_TAG_SINGLE_RANGE);
         buf.extend_from_slice(&r.start.to_le_bytes());
         buf.extend_from_slice(&r.end.to_le_bytes());
-        return buf.freeze();
+        return Ok(buf.freeze());
     }
     if runs.len() <= MAX_INLINE_RUNS
         && let Ok(count_u32) = u32::try_from(runs.len())
@@ -149,7 +148,7 @@ pub fn encode_row_set(rows: &RowSet) -> ByteBuffer {
             buf.extend_from_slice(&r.start.to_le_bytes());
             buf.extend_from_slice(&r.end.to_le_bytes());
         }
-        return buf.freeze();
+        return Ok(buf.freeze());
     }
 
     let mut treemap = RoaringTreemap::new();
@@ -165,15 +164,13 @@ pub fn encode_row_set(rows: &RowSet) -> ByteBuffer {
     let len_pos = vec.len();
     vec.extend_from_slice(&0u64.to_le_bytes());
     let payload_start = vec.len();
-    if treemap.serialize_into(&mut vec).is_err() {
-        let mut empty = ByteBufferMut::with_capacity(7);
-        write_header(&mut empty, KIND_ROW_SET);
-        empty.push(ROW_SET_TAG_EMPTY);
-        return empty.freeze();
-    }
-    let payload_len = u64::try_from(vec.len() - payload_start).unwrap_or(0);
+    treemap
+        .serialize_into(&mut vec)
+        .map_err(|e| vortex_err!("SCKV RoaringTreemap serialize failed: {e}"))?;
+    let payload_len = u64::try_from(vec.len() - payload_start)
+        .map_err(|e| vortex_err!("SCKV RoaringTreemap payload length overflow: {e}"))?;
     vec[len_pos..len_pos + 8].copy_from_slice(&payload_len.to_le_bytes());
-    ByteBuffer::from(vec)
+    Ok(ByteBuffer::from(vec))
 }
 
 /// Decodes a [`RowSet`] from a [`encode_row_set`] payload.
@@ -331,6 +328,12 @@ fn read_serialized_array_body(
     if num_ids > 65_535 {
         vortex_bail!("SCKV array num_ids {num_ids} exceeds u16::MAX");
     }
+    if num_ids.saturating_mul(2) > cursor.len() {
+        vortex_bail!(
+            "SCKV array num_ids {num_ids} exceeds remaining buffer length {}",
+            cursor.len()
+        );
+    }
 
     let registry = session.arrays();
     let mut ids = Vec::with_capacity(num_ids);
@@ -367,7 +370,14 @@ fn read_serialized_array_body(
     let payload_buf = buf.slice(payload_start..payload_end);
     let read_ctx = ReadContext::new(ids);
     let parts = SerializedArray::try_from(payload_buf)?;
-    parts.decode(expected_dtype, len, &read_ctx, session)
+    let arr = parts.decode(expected_dtype, len, &read_ctx, session)?;
+    vortex_ensure!(
+        arr.dtype() == expected_dtype && arr.len() == len,
+        "SCKV decoded array mismatch: expected dtype={expected_dtype} len={len}, got dtype={} len={}",
+        arr.dtype(),
+        arr.len()
+    );
+    Ok(arr)
 }
 
 /// Serializes an [`ArrayRef`] into a self-contained version-tagged [`ByteBuffer`] carrying its

@@ -1089,11 +1089,11 @@ impl LazyNode for OrderedTableFileSlot {
     }
 
     fn cache_identity(&self) -> Option<PlanCacheIdentity> {
-        let claimed = self.queue.next_idx.load(Ordering::Acquire);
-        if claimed != self.slot_idx {
-            return None;
-        }
-        self.queue.files.get(self.slot_idx)?.cache_identity()
+        // `OrderedTableFileSlot` claims the next file dynamically via `queue.next_idx.fetch_add(1)`
+        // inside `expand()`/`expand_query()`. Returning a peeked identity here would allow a KV hit
+        // to bypass `fetch_add(1)` (duplicating files[0] and dropping files[last]) or race across
+        // workers. Per-morsel `VortexFieldTable` identities still enable Tier-1/Tier-2 caching.
+        None
     }
 
     fn expand(
@@ -2278,8 +2278,10 @@ mod tests {
             let Plan::Concat { children, .. } = ordered_plan.as_ref() else {
                 vortex_error::vortex_bail!("expected Plan::Concat for ordered table plan");
             };
-            // Slot 0 points to `lazy_a` before any expansion claim; slot 1 returns `None` until slot 0 is claimed.
-            assert_eq!(children[0].cache_identity(), Some(id_lazy_a));
+            // Ordered slots claim files dynamically via `next_idx.fetch_add(1)` on expand, so
+            // they must fail closed (`None`) at the slot boundary to avoid duplicate/cross-file
+            // cache hits; lowered per-morsel `VortexFieldTable`s still carry exact identities.
+            assert!(children[0].cache_identity().is_none());
             assert!(children[1].cache_identity().is_none());
 
             Ok(())

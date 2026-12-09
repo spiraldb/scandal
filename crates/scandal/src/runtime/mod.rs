@@ -345,7 +345,8 @@ impl ScanRuntime {
         scan
     }
 
-    /// Registers a local file onto the shared [`IoScheduler`] and `pread` [`RuntimeIoRouter`].
+    /// Registers a local file onto the shared [`IoScheduler`] and `pread` [`RuntimeIoRouter`],
+    /// pinning `mtime + len` into [`ObjectIdentity::version`] when reported by the OS.
     pub fn register_local_file(
         &self,
         path: impl AsRef<Path>,
@@ -356,12 +357,22 @@ impl ScanRuntime {
         let meta = fs::metadata(path_ref)?;
         let len = meta.len();
         let loc = format!("file://{}", path_ref.to_string_lossy());
-        let obj_id = self.scheduler.register(ObjectSpec::new(
-            ObjectIdentity::named(loc),
-            concurrency,
-            coalesce,
-            Some(len),
-        ));
+        let identity = match meta.modified() {
+            Ok(mtime) => {
+                let token = match mtime.duration_since(std::time::UNIX_EPOCH) {
+                    Ok(d) => format!("mtime:{}:{}:len:{len}", d.as_secs(), d.subsec_nanos()),
+                    Err(pre) => {
+                        let d = pre.duration();
+                        format!("mtime:-{}:{}:len:{len}", d.as_secs(), d.subsec_nanos())
+                    }
+                };
+                ObjectIdentity::versioned(loc, token)
+            }
+            Err(_) => ObjectIdentity::named(loc),
+        };
+        let obj_id =
+            self.scheduler
+                .register(ObjectSpec::new(identity, concurrency, coalesce, Some(len)));
         let _ = self.io_router.register_local_file(obj_id, path_ref)?;
         Ok((obj_id, len))
     }

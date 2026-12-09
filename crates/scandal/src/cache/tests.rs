@@ -250,7 +250,7 @@ fn codec_roundtrips_row_set_arrays_aggregate_partials_and_rejects_corruption() -
         RowSet::from_roaring(checkerboard),
     ];
     for rs in &row_sets {
-        let encoded = encode_row_set(rs);
+        let encoded = encode_row_set(rs)?;
         let decoded = decode_row_set(encoded.as_slice())?;
         assert_eq!(&decoded, rs);
     }

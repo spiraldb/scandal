@@ -110,13 +110,21 @@ pub(crate) fn register_storage_objects_with_runtime(
             let mut specs = Vec::with_capacity(objects.len());
             for entry in objects.iter() {
                 let identity = entry.object_identity();
-                let obj_id = runtime.register_object_store_path(
-                    Arc::clone(store),
-                    entry.path.clone(),
-                    entry.size,
-                    128,
-                    coalesce,
-                );
+                let obj_id = if identity.version.is_some() {
+                    runtime.register_object_store_with_spec(
+                        ObjectSpec::new(identity.clone(), 128, coalesce, entry.size),
+                        Arc::clone(store),
+                        entry.path.clone(),
+                    )
+                } else {
+                    runtime.register_object_store_path(
+                        Arc::clone(store),
+                        entry.path.clone(),
+                        entry.size,
+                        128,
+                        coalesce,
+                    )
+                };
                 specs.push((obj_id, entry.size, identity));
             }
             Ok(specs)
@@ -289,13 +297,21 @@ pub(crate) fn register_mixed_partitions_with_runtime(
         match part {
             ScandalPartition::Vortex(entry) => {
                 let identity = entry.object_identity();
-                let obj_id = runtime.register_object_store_path(
-                    Arc::clone(store),
-                    entry.path.clone(),
-                    entry.size,
-                    128,
-                    coalesce,
-                );
+                let obj_id = if identity.version.is_some() {
+                    runtime.register_object_store_with_spec(
+                        ObjectSpec::new(identity.clone(), 128, coalesce, entry.size),
+                        Arc::clone(store),
+                        entry.path.clone(),
+                    )
+                } else {
+                    runtime.register_object_store_path(
+                        Arc::clone(store),
+                        entry.path.clone(),
+                        entry.size,
+                        128,
+                        coalesce,
+                    )
+                };
                 out.push(RegisteredMixedPartition::Vortex {
                     object_id: obj_id,
                     size: entry.size,
@@ -304,13 +320,21 @@ pub(crate) fn register_mixed_partitions_with_runtime(
             }
             ScandalPartition::Parquet(entry) => {
                 let identity = entry.object_identity();
-                let obj_id = runtime.register_object_store_path(
-                    Arc::clone(store),
-                    entry.path.clone(),
-                    entry.size,
-                    128,
-                    coalesce,
-                );
+                let obj_id = if identity.version.is_some() {
+                    runtime.register_object_store_with_spec(
+                        ObjectSpec::new(identity.clone(), 128, coalesce, entry.size),
+                        Arc::clone(store),
+                        entry.path.clone(),
+                    )
+                } else {
+                    runtime.register_object_store_path(
+                        Arc::clone(store),
+                        entry.path.clone(),
+                        entry.size,
+                        128,
+                        coalesce,
+                    )
+                };
                 out.push(RegisteredMixedPartition::Parquet {
                     object_id: obj_id,
                     size: entry.size,
@@ -320,13 +344,21 @@ pub(crate) fn register_mixed_partitions_with_runtime(
             #[cfg(feature = "iceberg")]
             ScandalPartition::Iceberg(ice) => {
                 let data_identity = ice.data_file.object_identity();
-                let data_obj_id = runtime.register_object_store_path(
-                    Arc::clone(store),
-                    ice.data_file.path.clone(),
-                    ice.data_file.size,
-                    128,
-                    coalesce,
-                );
+                let data_obj_id = if data_identity.version.is_some() {
+                    runtime.register_object_store_with_spec(
+                        ObjectSpec::new(data_identity.clone(), 128, coalesce, ice.data_file.size),
+                        Arc::clone(store),
+                        ice.data_file.path.clone(),
+                    )
+                } else {
+                    runtime.register_object_store_path(
+                        Arc::clone(store),
+                        ice.data_file.path.clone(),
+                        ice.data_file.size,
+                        128,
+                        coalesce,
+                    )
+                };
                 let dv_object_id = ice.puffin_dv.as_ref().map(|dv| {
                     runtime.register_object_store_path(
                         Arc::clone(store),

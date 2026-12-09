@@ -287,15 +287,11 @@ impl RuntimeIoRouter {
                         let b = b_first + (slot_idx as u64);
                         let bkey = CanonicalFingerprint::block_key(&pr.identity, b, block_size_u32);
                         if let Some(hit_buf) = kv.get_single_flight(bkey).await
-                            && is_valid_kv_block_hit(
-                                &hit_buf,
-                                b,
-                                block_size,
-                                meta.known_size,
-                                &req_range,
-                            )
+                            && is_valid_kv_block_hit(&hit_buf, b, block_size, meta.known_size)
                         {
-                            if let Some(l1) = &cache {
+                            if let Some(l1) = &cache
+                                && should_cache_block(&hit_buf, b, block_size, meta.known_size)
+                            {
                                 let tier = if meta.known_size.is_some_and(|sz| sz <= block_size)
                                     || tail_block == Some(b)
                                 {
@@ -483,23 +479,8 @@ fn is_valid_kv_block_hit(
     b: u64,
     block_size: u64,
     known_size: Option<u64>,
-    req_range: &Range<u64>,
 ) -> bool {
-    if should_cache_block(blk_buf, b, block_size, known_size) {
-        return true;
-    }
-    if known_size.is_none() && !blk_buf.is_empty() {
-        let actual = u64::try_from(blk_buf.len()).unwrap_or(0);
-        if actual <= block_size {
-            let blk_start = b * block_size;
-            let needed = req_range
-                .end
-                .min((b + 1) * block_size)
-                .saturating_sub(blk_start);
-            return actual >= needed && needed > 0;
-        }
-    }
-    false
+    should_cache_block(blk_buf, b, block_size, known_size)
 }
 
 fn maybe_enqueue_kv_block(

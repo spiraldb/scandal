@@ -95,7 +95,7 @@ impl CacheWritePayload {
     pub fn encode(self) -> VortexResult<ByteBuffer> {
         match self {
             Self::Raw(buf) => Ok(buf),
-            Self::RowSet(rs) => Ok(encode_row_set(&rs)),
+            Self::RowSet(rs) => encode_row_set(&rs),
             Self::Array { array, session } => encode_array(&array, &session),
             Self::AggregatePartials { partials, session } => {
                 encode_aggregate_partials(&partials, &session)

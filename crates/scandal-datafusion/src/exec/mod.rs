@@ -103,7 +103,6 @@ pub struct ScandalExec {
     nested_field_masks: Option<Arc<[FieldMask]>>,
     file_int_bounds: Arc<FxHashMap<FieldId, (i64, i64)>>,
     cached_files: Option<Arc<[CachedFileMetadata]>>,
-    #[allow(dead_code)]
     kv_cache: Option<Arc<ScanKvCache>>,
     config: ScandalTableConfig,
     vortex_session: VortexSession,
@@ -1708,13 +1707,26 @@ impl ScandalExec {
                                 (None, _) => (None, entry.object_identity()),
                             };
                             let obj_id = if let Some(rt) = rt_inner {
-                                rt.register_object_store_path(
-                                    st,
-                                    entry.path,
-                                    resolved_len,
-                                    128,
-                                    coalesce,
-                                )
+                                if obj_ident.version.is_some() {
+                                    rt.register_object_store_with_spec(
+                                        ObjectSpec::new(
+                                            obj_ident.clone(),
+                                            128,
+                                            coalesce,
+                                            resolved_len,
+                                        ),
+                                        st,
+                                        entry.path,
+                                    )
+                                } else {
+                                    rt.register_object_store_path(
+                                        st,
+                                        entry.path,
+                                        resolved_len,
+                                        128,
+                                        coalesce,
+                                    )
+                                }
                             } else {
                                 let id = sched.register(ObjectSpec::new(
                                     obj_ident.clone(),
