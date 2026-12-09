@@ -258,7 +258,7 @@ fn s3_parquet_16_level_nullable_structs_with_required_leaf_and_fast_1level_list(
         cur_field = Field::new(format!("s_{depth}"), DataType::Struct(fields), is_nullable);
     }
 
-    // 2. Also include a 2-bit dictionary-encoded `List<Int32>` column exercising `fast_list.rs`!
+    // 2. Also include a 2-bit dictionary-encoded `List<Int32>` column!
     let item_f = Arc::new(Field::new("item", DataType::Int32, false));
     let list_elems = Arc::new(Int32Array::from_iter_values(
         (0..(rows * 64)).map(|i| i32::try_from(i % 3).unwrap_or(0)),
