@@ -70,7 +70,7 @@ The reader knows OLAP: Parquet, DuckDB, DataFusion, zone maps, pushdown, object-
 - **No other engines' source.** Compare with DataFusion or DuckDB by behaviour ("prunes row groups, but filters every row it reads"), never by their type or function names.
 - **No visible M/D/I tags** in prose. Provenance lives in the `data-num` hover.
 - **The Q6 thread** is at most one aside per chapter, a few sentences.
-- **`#limits`** is at most five one-line bullets.
+- **No per-chapter `#limits`.** What is not built or was simulated lives in one list, `evidence.html#limits`; what runs where lives in the appendix (`matrix.html`).
 - **Benchmark-run footnotes** (which run, which commit, which sweep) belong in `evidence.html#method`, nowhere else.
 
 ## Prose rules the shell enforces
@@ -152,7 +152,7 @@ Fig.selectable(ctx.root, ".lane", {onSelect: function (node) { /* update readout
 var seg = Fig.seg(ctx.controls, function (value, button) {});   // seg.value(), seg.set(v, silent)
 var st = Fig.stepper(ctx.root, {steps: 5, initial: "last", onStep: function (i) {}});
                                                    // Play/Step/Reset ([data-step] buttons, created if absent)
-Fig.readout(ctx.readout, [{label: "Zones read", value: 140, claim: true}, {label: "Bytes", value: Fig.fmt.bytes(n)}, {note: "Schematic"}]);
+Fig.readout(ctx.readout, [{label: "Zones read", value: 140, claim: true}, {label: "Bytes", value: Fig.fmt.bytes(n)}]);
 Fig.legend(ctx.root, [{label: Fig.label("df-parquet"), cls: Fig.seriesClass("df-parquet")}, {label: "not built", pattern: "dots"}]);
 Fig.fmt.int(21380) /* "21 380" */; Fig.fmt.bytes(1572864) /* "1.50 MiB" */; Fig.fmt.ms(0.302) /* "302 µs" */;
 Fig.fmt.ratio(11.77) /* "11.8×" */; Fig.fmt.pct(0.191) /* "19.1%" (takes a fraction) */; Fig.fmt.num(1.5, 2);
@@ -180,7 +180,7 @@ The figure contract:
 - **Fixed layout.** Stage height is fixed. Counters go in `.fig-readout`, a fixed two-line box (`height: 3.5rem; overflow: hidden`). Readouts hold short label/value pairs, never sentences, and every state must fit at 375px wide: hover never changes the size of anything. `tools/hover-probe.js` checks this (see Acceptance).
 - **The diagram carries the point.** Text inside the SVG is labels only: a few words each, no sentences, no type names. If the figure cannot be understood without a paragraph of in-graphic text, redraw it or cut it. A text tree or a table drawn in SVG is not a diagram.
 - **No hover instructions** in captions ("Hover a bar to…") unless the interaction is not obvious.
-- **Illustrative data.** An invented input puts `data-illustrative` on the `<figure>`, and the caption ends with "Schematic; not a measurement." Fig warns otherwise.
+- **Illustrative data.** An invented input puts `data-illustrative` on the `<figure>`; Fig adds a "Schematic" badge after the figure number. Do not repeat it in the caption.
 - **Caption.** Write `<span class="fig-num">Figure N.M</span>` followed by one sentence saying what to notice.
 - **Rendering.** Use SVG everywhere. Canvas is only for the DotField and, if needed, 733+ cells.
 - **No animated dots behind text.** The DotField is decoration in its own band (index `.hero-field`) with nothing layered over or under it. Never use it, or any moving texture, as the background of headings, prose, captions, figures or the top bar.

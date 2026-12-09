@@ -36,7 +36,7 @@
   <figure class="fig" id="fig-encoding-tree" data-fig="2.1" data-h="260" data-h-sm="380" data-illustrative>
     <div class="fig-stage" role="group" aria-label="l_discount as a Vortex dictionary tree beside the same column as a flat Arrow buffer"></div>
     <div class="fig-readout" aria-live="polite"></div>
-    <figcaption><span class="fig-num">Figure 2.1</span>The dictionary tree holds <span class="num" data-num="q6.disc_distinct">11</span> values and a small code per row, a fraction of the flat buffer of doubles. Schematic; not a measurement.</figcaption>
+    <figcaption><span class="fig-num">Figure 2.1</span>The dictionary tree holds <span class="num" data-num="q6.disc_distinct">11</span> values and a small code per row, a fraction of the flat buffer of doubles.</figcaption>
   </figure>
 
   <section class="prose">
@@ -67,7 +67,7 @@
     </div>
     <div class="fig-stage" role="group" aria-label="Eleven dictionary values above a strip of codes, with the rows each step touches"></div>
     <div class="fig-readout" aria-live="polite"></div>
-    <figcaption><span class="fig-num">Figure 2.2</span>Filtering the dictionary compares <span class="num" data-num="q6.disc_distinct">11</span> values, not <span class="num" data-num="q6.rows">6,000,008</span>. Schematic; not a measurement.</figcaption>
+    <figcaption><span class="fig-num">Figure 2.2</span>Filtering the dictionary compares <span class="num" data-num="q6.disc_distinct">11</span> values, not <span class="num" data-num="q6.rows">6,000,008</span>.</figcaption>
   </figure>
 
   <aside class="thread" data-stage="1">
@@ -79,7 +79,7 @@
 
   <section class="prose">
     <h2 id="parquet">Parquet keeps the planning gains and loses the compressed domain</h2>
-    <p>Parquet lowers into the same plan as Vortex. Its row groups and pages become zones, its footer statistics and page index become zone statistics, its Bloom filters become another way to prove a zone out, and its fully dictionary-encoded chunks become dictionary nodes. Pruning, the I/O schedule, filter-first decoding and dictionary-first filtering all run on Parquet unchanged, and its pages decode straight into Vortex arrays.</p>
+    <p>A Parquet file is described by the same kind of plan as a Vortex file. Its row groups and pages become zones, its footer statistics and page index become zone statistics, its Bloom filters become another way to prove a zone out, and its fully dictionary-encoded chunks become dictionary nodes. Pruning, the I/O schedule, filter-first decoding and dictionary-first filtering all run on Parquet unchanged, and its pages decode straight into Vortex arrays.</p>
     <p>What Parquet gives up is the compressed domain below the page. A Parquet page is a block of general-purpose compressed bytes, ZSTD in the benchmark files, that must be decompressed whole. Apart from dictionaries its encodings do not survive into memory, so ALP comparisons, FSST lookups and run-end searches have nothing to work on. The split shows in the totals: most of the gain over DataFusion is already there on the Parquet file, and the Vortex file adds a little more while moving about the same bytes (<a href="evidence.html#tpch">chapter 8</a>).</p>
   </section>
 </main>

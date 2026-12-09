@@ -95,7 +95,7 @@
     <div class="fig-controls" role="group" aria-label="Filter generations"></div>
     <div class="fig-stage"></div>
     <div class="fig-readout" aria-live="polite"></div>
-    <figcaption><span class="fig-num">Figure 4.2</span>Queued zones are re-tested against each published key range; zones already read stay read. Schematic; not a measurement.</figcaption>
+    <figcaption><span class="fig-num">Figure 4.2</span>Queued zones are re-tested against each published key range; zones already read stay read.</figcaption>
   </figure>
 
   <section class="prose">
@@ -103,7 +103,7 @@
     <p><a class="term" data-term="top-k" href="glossary.html#g-top-k">Top-K</a>, <code>ORDER BY x LIMIT k</code>, is a runtime filter: the sort publishes its <a class="term" data-term="cutoff" href="glossary.html#g-cutoff">cutoff</a>, the k-th best value it holds, and zones that cannot beat it are dropped unread. How much that saves depends on the order zones are read in. In file order the cutoff tightens only as fast as good rows happen to arrive. Read best first, by each zone’s maximum for a descending sort or its minimum for an ascending one, the cutoff is nearly final after the first batch and the rest of the file falls to the runtime filter: on a top-20 over 6M lineitem rows, <span class="num" data-num="topk.zones_pruned_pct">95%+</span> of zones are pruned before any read.</p>
 
     <h2 id="agg-ladder">A filtered aggregate is answered where the filter is proved in</h2>
-    <p>A zone on which every conjunct is proved in contributes all of its rows to the aggregate, so its summary is the zone’s share of the answer: its row count for <code>COUNT(*)</code>, its non-null count for <code>COUNT(col)</code>, its bounds for <code>MIN</code> and <code>MAX</code>. Such an answer is a <a class="term" data-term="zero-io-aggregate" href="glossary.html#g-zero-io-aggregate">zero-I/O aggregate</a>, the first rung of <a class="term" data-term="aggregate-pushdown" href="glossary.html#g-aggregate-pushdown">aggregate pushdown</a>. Without satisfy, statistics answer an aggregate only when there is no filter at all, which DataFusion already does for <code>COUNT(*)</code>. With satisfy, the filtered case splits three ways: zones out contribute nothing, zones in contribute their summaries, and only straddling zones are read. A <code>SUM</code> needs the rows unless the zone holds one constant value.</p>
+    <p>A zone on which every conjunct is proved in contributes all of its rows to the aggregate, so its summary is the zone’s share of the answer: its row count for <code>COUNT(*)</code>, its non-null count for <code>COUNT(col)</code>, its minimum and maximum for <code>MIN</code> and <code>MAX</code>, but only when those statistics are exact: pruning can use loose bounds, such as Parquet’s truncated strings, and an answer cannot. Such an answer is a <a class="term" data-term="zero-io-aggregate" href="glossary.html#g-zero-io-aggregate">zero-I/O aggregate</a>, the first rung of <a class="term" data-term="aggregate-pushdown" href="glossary.html#g-aggregate-pushdown">aggregate pushdown</a>. Without satisfy, statistics answer an aggregate only when there is no filter at all, which DataFusion already does for <code>COUNT(*)</code>. With satisfy, the filtered case splits three ways: zones out contribute nothing, zones in contribute their summaries, and only straddling zones are read. A <code>SUM</code> needs the rows unless the zone holds one constant value.</p>
     <p>The consequence is a scaling law. On a column sorted by the filter key, at most one zone straddles a range bound, so a filtered aggregate costs one zone’s read whatever the filter’s selectivity. On a column whose values are scattered across zones, nothing is proved and every zone is read (Figure 4.3). With <code>lineitem</code> sorted by <code>l_orderkey</code>, counts, minima and maxima under <code>l_orderkey &gt;= 1000000</code> read <span class="num" data-num="rules.agg.s3_mib_ratio">66×</span> fewer megabytes from simulated S3 than the same scan without the fold.</p>
   </section>
 
@@ -117,7 +117,7 @@
     </div>
     <div class="fig-stage"></div>
     <div class="fig-readout" aria-live="polite"></div>
-    <figcaption><span class="fig-num">Figure 4.3</span>With a sorted key at most one zone is scanned; with a scattered key, all of them. Schematic; not a measurement.</figcaption>
+    <figcaption><span class="fig-num">Figure 4.3</span>With a sorted key at most one zone is scanned; with a scattered key, all of them.</figcaption>
   </figure>
 </main>
 <div id="sp-chapter-foot"></div>

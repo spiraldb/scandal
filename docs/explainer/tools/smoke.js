@@ -95,7 +95,7 @@ for (const p of pages) {
   }
   for (const m of html.matchAll(/<figure[^>]*id="([^"]+)"[^>]*>/g)) {
     const fig = html.slice(m.index, html.indexOf("</figure>", m.index));
-    if (/data-illustrative/.test(m[0]) && !/Schematic; not a measurement\.\s*<\/figcaption>/.test(fig)) fail(`${p}: #${m[1]} is illustrative but caption does not end "Schematic; not a measurement."`);
+    if (/Schematic; not a measurement/.test(fig)) fail(`${p}: #${m[1]} caption repeats "Schematic; not a measurement."; data-illustrative adds a badge`);
   }
   ok(`${p}: ${n} data-num checked`);
 }

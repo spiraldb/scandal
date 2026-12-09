@@ -166,7 +166,7 @@
       <li><strong>Synthetic, date-clustered data.</strong> Date filters prune by construction; tables not ordered by the filter column were not measured.</li>
       <li><strong>GET counts compare merge rules</strong> (1 MiB against 256 KiB) as well as engines.</li>
       <li><strong>One machine, no variance.</strong> ScanDAL on the unchanged Vortex file took <span class="num" data-num="tpch.sf1.s3.scandal_vx.total_s">4.69</span> s in one sweep and <span class="num" data-num="tpch.sf1.s3rg122k.scandal_vx.total_s">7.75</span> s in another, with no build recorded.</li>
-      <li><strong>No ablation.</strong> No gain is attributed to pruning, the scheduler or the Vortex arrays alone; the floor and the time above it are derived from totals.</li>
+      <li><strong>No ablation.</strong> No gain is attributed to pruning, the scheduler or the Vortex arrays alone, and nothing isolates the read-ahead window or work sharing between workers; the floor and the time above it are derived from totals.</li>
       <li><strong>Q6 zone counts</strong> are derived from the generator, not counted by the engine.</li>
       <li><strong>Q6's eight GETs</strong> on the Parquet file, where the coalescing rule predicts two, are unexplained (<a href="io.html#q6">chapter 6</a>).</li>
       <li><strong>DuckDB numbers predate its current integration</strong>; they were measured on the two it replaced.</li>
@@ -180,7 +180,7 @@
   </section>
 </main>
 <div id="sp-chapter-foot"></div>
-<noscript><nav class="noscript-nav" aria-label="Chapters">Chapters: <a href="index.html">Overview</a> · <a href="why.html">1 Why</a> · <a href="vortex.html">2 Vortex</a> · <a href="interface.html">3 Interface</a> · <a href="plan.html">4 Planning</a> · <a href="execution.html">5 Execution</a> · <a href="io.html">6 I/O</a> · <a href="patterns.html">7 Patterns</a> · <a href="evidence.html">8 Evidence</a> · <a href="matrix.html">9 Capabilities</a> · <a href="glossary.html">Glossary</a></nav></noscript>
+<noscript><nav class="noscript-nav" aria-label="Chapters">Chapters: <a href="index.html">Overview</a> · <a href="why.html">1 Why</a> · <a href="vortex.html">2 Vortex</a> · <a href="interface.html">3 Interface</a> · <a href="plan.html">4 Planning</a> · <a href="execution.html">5 Execution</a> · <a href="io.html">6 I/O</a> · <a href="patterns.html">7 Patterns</a> · <a href="evidence.html">8 Evidence</a> · <a href="matrix.html">Appendix: what runs where</a> · <a href="glossary.html">Glossary</a></nav></noscript>
 <script src="data.js"></script>
 <script src="glossary.js"></script>
 <script src="glossary/why.js"></script>

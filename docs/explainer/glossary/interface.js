@@ -1,8 +1,6 @@
 // Glossary entries owned by interface.html. Only the interface chapter edits this file.
 // Each def: at most 40 words, plain text. "where" is the chapter section that defines the term.
 SCANDAL_GLOSSARY.define("interface", {
-  "blueprint": { def: "The compiled request: the filter split into conjuncts, the column masks and the emit clause. Built once per query and shared by every worker.",
-    where: "interface.html#request", code: "Blueprint" },
   "conjunct": { def: "One term of a filter's top-level AND. Each carries an evaluator over decoded rows and two tests over zone statistics, so it can be pruned, proved, ordered and skipped on its own. A runtime filter is a conjunct that changes.",
     where: "interface.html#request", code: "CompiledConjunct" },
   "emit": { def: "The part of a request that says what comes back for the surviving rows: the rows themselves, aggregates, one row per group, or one row per list element.",
@@ -21,24 +19,14 @@ SCANDAL_GLOSSARY.define("interface", {
     where: "interface.html#traits", code: "EvidenceSource" },
   "zone-source": { def: "Former name of the evidence source, the behaviour behind an Indexed plan node.",
     where: "interface.html#traits", code: "EvidenceSource" },
-  "plan-sequence": { def: "What a format supplies behind a Sequence node: children already described in memory and built when a worker claims them, so a struct of many row windows costs nothing at open.",
-    where: "interface.html#plan", code: "PlanSequence" },
-  "field-table": { def: "What a format supplies behind a Struct node. It returns child plans only for the columns a query names, so a wide table costs in proportion to the columns read.",
-    where: "interface.html#plan", code: "FieldTable" },
   "wrapper-node": { def: "A plan node that adds information to a child without changing where its rows live: Indexed attaches zone statistics, Deleted attaches a set of removed rows.",
     where: "interface.html#plan", code: "Plan::Indexed, Plan::Deleted" },
-  "driver": { def: "The part of a request that names the access pattern: a filtered scan, a sorted-key probe, point lookups or a merge of sorted runs. Each runs over the same plan and I/O layer.",
-    where: "interface.html#request", code: "Scan, SortedProbe, Probe, Merge" },
   "compute-work": { def: "A unit of pure CPU work a worker hands to its host: decode a range, evaluate a conjunct, filter a dictionary. It holds its own buffers and does no I/O, so the host can run it on any thread.",
     where: "interface.html#pull", code: "Step::Compute(ComputeWork)" },
-  "progress": { def: "What a worker answers when the host asks for its next step: a batch, CPU work to run, blocked, or done.",
-    where: "interface.html#pull", code: "Step, DriveStep, Progress" },
   "blocked": { def: "The answer a worker gives when everything left is waiting for bytes or memory. The host registers a wake-up and does other work; the worker never sleeps, spawns or blocks a thread.",
     where: "interface.html#pull", code: "Step::Blocked" },
   "sans-io": { def: "A core that never performs I/O itself. It emits read requests and consumes completed buffers; the host executes the reads on whatever runtime the engine uses.",
     where: "interface.html#pull", code: "" },
   "host-adapter": { def: "The code that binds ScanDAL to one query engine: it translates the engine's expressions into a request, opens files into plans, drives workers and hands arrays to the engine in its own vector format.",
     where: "interface.html#embed", code: "" },
-  "order-mode": { def: "The ordering contract a scan is opened with: unordered, emitting batches as workers finish them, or in row order, forward or reverse.",
-    where: "interface.html#request", code: "OrderMode" }
 });

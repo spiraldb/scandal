@@ -11,27 +11,27 @@
 
   var CHAPTERS = [
     { id: "index", n: 0, href: "index.html", short: "Overview", title: "A scan engine is a layer",
-      promise: "What a scan engine is, the one query this explainer follows, and where to start for your background." },
+      promise: "What a scan engine is and whether it pays." },
     { id: "why", n: 1, href: "why.html", short: "Why", title: "The boundary between engine and table is deep",
-      promise: "Why the operators that sit on a scan belong below the engine, and why every engine builds its own scanner for every format today." },
+      promise: "Why the operators on top of a scan belong in one layer below every engine." },
     { id: "vortex", n: 2, href: "vortex.html", short: "Vortex", title: "Vortex keeps data compressed until the engine needs a vector",
-      promise: "What Vortex is, and the properties that make it a scan engine's working format rather than one more file format." },
+      promise: "Why the scan computes on compressed arrays, and what Parquet keeps and loses." },
     { id: "interface", n: 3, href: "interface.html", short: "Interface", title: "The engine sends a request down and a format sends a plan up",
-      promise: "The operators an engine pushes down, the plan a format lowers into, and what comes back, in enough detail to embed or extend." },
+      promise: "What the engine asks for, how a format describes itself, and who does the I/O." },
     { id: "plan", n: 4, href: "plan.html", short: "Planning", title: "Statistics prove zones out, and sometimes in",
-      promise: "How statistics and runtime filters prove each conjunct false or true on zones and rows, and what each proof lets the scan skip: reads, filter work, or the whole aggregate." },
-    { id: "execution", n: 5, href: "execution.html", short: "Execution", title: "Workers claim morsels, filter first, and decode last",
-      promise: "How surviving row ranges become batches: morsels sized by the medium, a window of reads kept in flight, stealing without a coordinator, and filter columns read before projected ones." },
+      promise: "How statistics prove zones out, and in, and what each proof saves." },
+    { id: "execution", n: 5, href: "execution.html", short: "Execution", title: "Workers share the work, filter first, and decode last",
+      promise: "How surviving rows become batches: shared work, filter first, decode last." },
     { id: "io", n: 6, href: "io.html", short: "I/O", title: "The core never reads; it schedules",
-      promise: "How thousands of small wanted byte ranges become a handful of requests under a memory bound, and why the engine's runtime performs them." },
+      promise: "How thousands of wanted byte ranges become a handful of requests." },
     { id: "patterns", n: 7, href: "patterns.html", short: "Patterns", title: "Probes, merges and deletes run on the same core",
-      promise: "Point lookups, sorted probes, merges, deletes and splits, each as the request it takes, what it reuses, and what is new." },
+      promise: "Semi-join probes, merges and deletes on the same plan." },
     { id: "evidence", n: 8, href: "evidence.html", short: "Evidence", title: "What was measured, how, and what was not",
-      promise: "Every number in the explainer with its method, so a reader can judge it or reproduce it." },
-    { id: "matrix", n: 9, href: "matrix.html", short: "Capabilities", title: "Host engines and format capabilities",
-      promise: "Side-by-side grids of what each host engine and storage format supports today, opt-in, or planned." },
+      promise: "Where the time goes, the results and losses, and what was simulated." },
+    { id: "matrix", n: null, href: "matrix.html", short: "Appendix", title: "What runs where today",
+      promise: "Which mechanisms run by default, opt-in, only in tests, or not yet, per engine and format." },
     { id: "glossary", n: null, href: "glossary.html", short: "Glossary", title: "Terms",
-      promise: "Every term, where it is defined, and where each piece of code lives today and where it is going." }
+      promise: "Every term and where it is defined." }
   ];
 
   var BRAND = "ScanDAL";
@@ -177,7 +177,7 @@
 
   function stageNumbers(st) {
     return (st.numbers || []).map(function (n) {
-      return '<span class="tag-' + n.tag.toLowerCase() + '" title="' + { M: "measured", D: "derived", I: "illustrative" }[n.tag] + '">' + n.tag + "</span>" + esc(n.text);
+      return '<span title="' + { M: "measured", D: "derived", I: "illustrative" }[n.tag] + '">' + esc(n.text) + "</span>";
     }).join("; ");
   }
   function renderThreadTables() {
