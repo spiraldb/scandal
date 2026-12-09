@@ -52,6 +52,7 @@ impl ComputeWork {
                 root_validity_plan,
                 filter_fields,
                 col_needs_full,
+                kv_store_meta,
             } => {
                 let bp = Arc::clone(&runtime.blueprint);
                 let c_idx = order[step];
@@ -71,10 +72,17 @@ impl ComputeWork {
                         .is_some_and(|b| b.value() != Some(true))
                     {
                         runtime.record_conjunct_ewma(c_idx, 100, 0);
+                        let row_range = state.lease.row_range.clone();
+                        let span_guard = state.span_guard.take();
                         drop(bufs);
                         drop(state);
                         return Ok(ComputeResult {
-                            outcome: Box::new(ComputeOutcome::Pruned),
+                            outcome: Box::new(ComputeOutcome::Pruned {
+                                row_range,
+                                span_guard,
+                                kv_empty_filter: None,
+                                result_cache: None,
+                            }),
                         });
                     }
                 }
@@ -280,17 +288,27 @@ impl ComputeWork {
                     {
                         state.note_satisfied_dyn_gen(c_idx, *dg);
                     }
+                    let kv_filter_bitmap = kv_store_meta.map(|meta| (meta, active_rows.clone()));
                     ComputeOutcome::FilterStep {
                         state,
                         order,
                         next_step: step + 1,
                         active_rows,
                         bufs,
+                        kv_filter_bitmap,
                     }
                 } else {
+                    let row_range = state.lease.row_range.clone();
+                    let span_guard = state.span_guard.take();
+                    let result_cache = state.pending_result_cache.take();
                     drop(bufs);
                     drop(state);
-                    ComputeOutcome::Pruned
+                    ComputeOutcome::Pruned {
+                        row_range,
+                        span_guard,
+                        kv_empty_filter: kv_store_meta,
+                        result_cache,
+                    }
                 }
             }
             ComputeKind::DictValues {
@@ -368,6 +386,7 @@ impl ComputeWork {
                 codes_plan,
                 share_id,
                 cached,
+                kv_store_meta,
             } => {
                 let bp = Arc::clone(&runtime.blueprint);
                 let c_idx = order[step];
@@ -399,17 +418,27 @@ impl ComputeWork {
                     {
                         state.note_satisfied_dyn_gen(c_idx, *dg);
                     }
+                    let kv_filter_bitmap = kv_store_meta.map(|meta| (meta, active_rows.clone()));
                     ComputeOutcome::FilterStep {
                         state,
                         order,
                         next_step: step + 1,
                         active_rows,
                         bufs,
+                        kv_filter_bitmap,
                     }
                 } else {
+                    let row_range = state.lease.row_range.clone();
+                    let span_guard = state.span_guard.take();
+                    let result_cache = state.pending_result_cache.take();
                     drop(bufs);
                     drop(state);
-                    ComputeOutcome::Pruned
+                    ComputeOutcome::Pruned {
+                        row_range,
+                        span_guard,
+                        kv_empty_filter: kv_store_meta,
+                        result_cache,
+                    }
                 }
             }
             ComputeKind::ResolveFilterLists {
@@ -463,6 +492,7 @@ impl ComputeWork {
                     next_step: step,
                     active_rows,
                     bufs,
+                    kv_filter_bitmap: None,
                 }
             }
             ComputeKind::ResolveProjectLists { masks } => {
@@ -504,18 +534,21 @@ impl ComputeWork {
                 };
                 let row_range = state.lease.row_range.clone();
                 let span_guard = state.span_guard.take();
+                let result_cache = state.pending_result_cache.take();
                 drop(bufs);
                 drop(state);
                 ComputeOutcome::Decoded {
                     row_range,
                     span_guard,
                     output: decoded,
+                    result_cache,
                 }
             }
             ComputeKind::DecodeLease => {
                 let decoded = execute_decode_lease(&mut state, &runtime, &bufs, exec_ctx)?;
                 let row_range = state.lease.row_range.clone();
                 let span_guard = state.span_guard.take();
+                let result_cache = state.pending_result_cache.take();
                 // Drop `bufs` and per-lease caches immediately so `SegmentBudget` permits return
                 // right when CPU decode completes!
                 drop(bufs);
@@ -524,6 +557,7 @@ impl ComputeWork {
                     row_range,
                     span_guard,
                     output: decoded,
+                    result_cache,
                 }
             }
             ComputeKind::UnnestResolveOffsets { target } => {
@@ -535,12 +569,14 @@ impl ComputeWork {
                 if offsets_plan.raw_elem_rows.is_empty() && !offsets_plan.has_any_synth_null {
                     let row_range = state.lease.row_range.clone();
                     let span_guard = state.span_guard.take();
+                    let result_cache = state.pending_result_cache.take();
                     drop(bufs);
                     drop(state);
                     ComputeOutcome::Decoded {
                         row_range,
                         span_guard,
                         output: DecodedOutput::Empty,
+                        result_cache,
                     }
                 } else {
                     ComputeOutcome::UnnestOffsetsResolved {
@@ -617,12 +653,14 @@ impl ComputeWork {
                     let output = flush_terminal_unnest_output(&mut state, DecodedOutput::Empty)?;
                     let row_range = state.lease.row_range.clone();
                     let span_guard = state.span_guard.take();
+                    let result_cache = state.pending_result_cache.take();
                     drop(bufs);
                     drop(state);
                     ComputeOutcome::Decoded {
                         row_range,
                         span_guard,
                         output,
+                        result_cache,
                     }
                 }
             }
@@ -674,6 +712,7 @@ impl ComputeWork {
                     &mut state, &runtime, &target, final_plan, &bufs, exec_ctx,
                 )?;
                 if let Some(next_offsets) = rem_offsets {
+                    state.pending_result_cache = None;
                     let next_uncompleted_parent = next_offsets
                         .parent_ordinals
                         .get(next_offsets.next_entry_idx)
@@ -691,12 +730,14 @@ impl ComputeWork {
                     let output = flush_terminal_unnest_output(&mut state, decoded)?;
                     let row_range = state.lease.row_range.clone();
                     let span_guard = state.span_guard.take();
+                    let result_cache = state.pending_result_cache.take();
                     drop(bufs);
                     drop(state);
                     ComputeOutcome::Decoded {
                         row_range,
                         span_guard,
                         output,
+                        result_cache,
                     }
                 }
             }

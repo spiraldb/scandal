@@ -19,6 +19,7 @@ use parquet::file::statistics::Statistics;
 use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::parser::parse_message_type;
 use parquet::schema::types::SchemaDescriptor;
+use rustc_hash::FxHashSet;
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::scalar::PValue;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
@@ -33,8 +34,9 @@ use scandal::scan::{OrderMode, Progress, Scan};
 
 use crate::metadata::pq_err;
 use crate::{
-    ParquetBloomStore, ParquetIoPump, ParquetMetadataLoader, ParquetPlanBuilder, ParquetSchemaMap,
-    ParquetSession, ParquetStatsExtractor, ParquetZoneSource, is_all_dictionary_encoded,
+    ParquetBloomStore, ParquetIoPump, ParquetLazyFileNode, ParquetMetadataLoader,
+    ParquetPlanBuilder, ParquetSchemaMap, ParquetSession, ParquetStatsExtractor, ParquetZoneSource,
+    is_all_dictionary_encoded,
 };
 
 /// Drives an async sans-IO future to completion against an in-memory `Bytes` buffer via `ParquetIoPump`.
@@ -687,5 +689,155 @@ fn eager_int96_timestamp_decode() -> VortexResult<()> {
         }
     }
     assert_eq!(total, 2);
+    Ok(())
+}
+
+#[test]
+fn parquet_cache_identity_distinct_across_row_groups_windows_and_versions() -> VortexResult<()> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int32, false),
+        Field::new("v", DataType::Int32, false),
+    ]));
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(600))
+        .set_data_page_row_count_limit(200)
+        .set_write_batch_size(200)
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .build();
+    let mut out = Vec::new();
+    let mut writer =
+        ArrowWriter::try_new(&mut out, Arc::clone(&schema), Some(props)).map_err(pq_err)?;
+    for base in [0_i32, 10_000] {
+        let k = Int32Array::from_iter_values(base..base + 600);
+        let v = Int32Array::from_iter_values((base..base + 600).map(|x| x * 2));
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(k), Arc::new(v)])
+            .map_err(|e| vortex_err!("{e}"))?;
+        writer.write(&batch).map_err(pq_err)?;
+    }
+    writer.close().map_err(pq_err)?;
+    let file_bytes = Bytes::from(out);
+    let file_len = u64::try_from(file_bytes.len()).unwrap_or(0);
+
+    let meta = Arc::new(
+        ParquetMetaDataReader::new()
+            .with_page_index_policy(PageIndexPolicy::Required)
+            .parse_and_finish(&file_bytes)
+            .map_err(pq_err)?,
+    );
+
+    // 1. Omitted `object_identity` -> fail-closed (`None`).
+    let unident_plan = ParquetPlanBuilder::with_default_session(scandal::io::ObjectId(1))
+        .with_file_len(file_len)
+        .with_target_morsel_rows(Some(200))
+        .build(Arc::clone(&meta))?;
+    let Plan::Concat {
+        children: unident_children,
+        ..
+    } = unident_plan.as_ref()
+    else {
+        vortex_bail!("expected Plan::Concat, got {unident_plan:?}");
+    };
+    for child in unident_children {
+        assert!(
+            child.cache_identity().is_none(),
+            "omitted object_identity must return None"
+        );
+    }
+
+    // 2. With versioned `object_identity`: distinct fingerprints across RowGroups, intra-RG windows,
+    //    and file versions; identical across two independent opens of the same versioned file.
+    let id_v1 = ObjectIdentity::versioned("s3://bucket/part-0.parquet", "etag-1");
+    let id_v2 = ObjectIdentity::versioned("s3://bucket/part-0.parquet", "etag-2");
+
+    let plan_v1_a = ParquetPlanBuilder::with_default_session(scandal::io::ObjectId(1))
+        .with_file_len(file_len)
+        .with_target_morsel_rows(Some(200))
+        .with_object_identity(id_v1.clone())
+        .build(Arc::clone(&meta))?;
+    let plan_v1_b = ParquetPlanBuilder::with_default_session(scandal::io::ObjectId(2))
+        .with_file_len(file_len)
+        .with_target_morsel_rows(Some(200))
+        .with_object_identity(ObjectIdentity::versioned(
+            "s3://bucket/part-0.parquet",
+            "etag-1",
+        ))
+        .build(Arc::clone(&meta))?;
+    let plan_v2 = ParquetPlanBuilder::with_default_session(scandal::io::ObjectId(3))
+        .with_file_len(file_len)
+        .with_target_morsel_rows(Some(200))
+        .with_object_identity(id_v2.clone())
+        .build(Arc::clone(&meta))?;
+
+    let (
+        Plan::Concat {
+            children: c_v1_a, ..
+        },
+        Plan::Concat {
+            children: c_v1_b, ..
+        },
+        Plan::Concat { children: c_v2, .. },
+    ) = (plan_v1_a.as_ref(), plan_v1_b.as_ref(), plan_v2.as_ref())
+    else {
+        vortex_bail!("expected multi-window Plan::Concat");
+    };
+    // 2 RowGroups, each split into multiple page-aligned windows (>= 4 children total).
+    assert!(
+        c_v1_a.len() >= 4,
+        "expected >= 4 RowGroup/window slices across 2 RowGroups, got {}",
+        c_v1_a.len()
+    );
+
+    let mut seen_fps = FxHashSet::default();
+    for idx in 0..c_v1_a.len() {
+        let id_a = c_v1_a[idx]
+            .cache_identity()
+            .ok_or_else(|| vortex_err!("missing cache_identity at child {idx}"))?;
+        let id_b = c_v1_b[idx]
+            .cache_identity()
+            .ok_or_else(|| vortex_err!("missing cache_identity_b at child {idx}"))?;
+        let id_2 = c_v2[idx]
+            .cache_identity()
+            .ok_or_else(|| vortex_err!("missing cache_identity_v2 at child {idx}"))?;
+        assert_eq!(id_a.format_tag, "parquet");
+        assert!(id_a.has_version_token());
+        assert_eq!(id_a.fingerprint_bytes(), id_b.fingerprint_bytes());
+        assert_ne!(id_a.fingerprint_bytes(), id_2.fingerprint_bytes());
+        assert!(
+            seen_fps.insert(id_a.fingerprint_bytes()),
+            "distinct RowGroup/window slices must NEVER collide (duplicate at child {idx})"
+        );
+    }
+
+    // 3. `ParquetLazyFileNode::cache_identity()` returns `None` without identity and `Some` with identity.
+    let loader = ParquetMetadataLoader::new(scandal::io::ObjectId(1), file_len);
+    let root_dt = plan_v1_a.dtype().clone();
+    let lazy_unident = ParquetLazyFileNode::new(
+        loader.clone(),
+        200,
+        root_dt.clone(),
+        Arc::from([]),
+        ParquetSession::new(),
+    );
+    assert!(scandal::plan::LazyNode::cache_identity(&lazy_unident).is_none());
+
+    let lazy_v1 = ParquetLazyFileNode::new(
+        loader.clone(),
+        200,
+        root_dt.clone(),
+        Arc::from([]),
+        ParquetSession::new(),
+    )
+    .with_object_identity(id_v1);
+    let lazy_v2 =
+        ParquetLazyFileNode::new(loader, 200, root_dt, Arc::from([]), ParquetSession::new())
+            .with_object_identity(id_v2);
+    let lazy_fp1 = scandal::plan::LazyNode::cache_identity(&lazy_v1)
+        .ok_or_else(|| vortex_err!("expected lazy_v1 cache_identity"))?
+        .fingerprint_bytes();
+    let lazy_fp2 = scandal::plan::LazyNode::cache_identity(&lazy_v2)
+        .ok_or_else(|| vortex_err!("expected lazy_v2 cache_identity"))?
+        .fingerprint_bytes();
+    assert_ne!(lazy_fp1, lazy_fp2);
+
     Ok(())
 }

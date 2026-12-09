@@ -117,7 +117,7 @@ impl ScandalTableFunction {
         let mut entries: Vec<ScandalObjectEntry> = url
             .list_all_files(session, store.as_ref(), &extension)
             .await?
-            .map_ok(|meta| ScandalObjectEntry::with_size(meta.location, meta.size))
+            .map_ok(ScandalObjectEntry::from)
             .try_collect()
             .await?;
         if entries.is_empty() {

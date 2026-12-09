@@ -236,4 +236,31 @@ impl Plan {
             Self::Leaf(node) => node.dtype(),
         }
     }
+
+    /// Resolves the optional physical [`crate::cache::PlanCacheIdentity`] of this plan tree.
+    ///
+    /// - `Lazy`, `Struct`, `Leaf` delegate directly to their node's `cache_identity()`.
+    /// - `Indexed` delegates to `data.cache_identity()` (index evidence never alters logical rows).
+    /// - `Deleted` fails closed unless **both** `data.cache_identity()` and `deletes.cache_digest()`
+    ///   return `Some`, folding the delete digest into [`crate::cache::PlanCacheIdentity::with_delete_digest`].
+    /// - Multi-file `Concat`, `Sequence`, `Dict`, `List`, and `Nested` return `None`.
+    #[must_use]
+    pub fn cache_identity(&self) -> Option<crate::cache::PlanCacheIdentity> {
+        match self {
+            Self::Lazy(node) => node.cache_identity(),
+            Self::Struct { fields, .. } => fields.cache_identity(),
+            Self::Leaf(node) => node.cache_identity(),
+            Self::Indexed { data, .. } => data.cache_identity(),
+            Self::Deleted { data, deletes } => {
+                let base = data.cache_identity()?;
+                let del_digest = deletes.cache_digest()?;
+                Some(base.with_delete_digest(del_digest))
+            }
+            Self::Concat { .. }
+            | Self::Sequence(_)
+            | Self::Dict { .. }
+            | Self::List { .. }
+            | Self::Nested(_) => None,
+        }
+    }
 }

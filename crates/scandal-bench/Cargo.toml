@@ -106,6 +106,10 @@ harness = false
 name = "nested_s3_bench"
 harness = false
 
+[[bench]]
+name = "kv_cache_bench"
+harness = false
+
 [[bin]]
 name = "r2_proxy"
 path = "src/bin/r2_proxy.rs"

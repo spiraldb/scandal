@@ -165,12 +165,21 @@ mod tests {
         let out = ctx.sql("SELECT SUM(id) FROM t").await?.collect().await?;
         assert_eq!(out.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
 
-        let oid =
-            rt.register_object_store_path(Arc::clone(&store), obj_path, Some(file_len), 64, None);
+        let meta = store.head(&obj_path).await?;
+        let ident = crate::provider::object_identity_from_meta(&meta);
+        let oid = rt.register_object_store_with_spec(
+            scandal::ObjectSpec::new(ident, 64, None, Some(file_len)),
+            Arc::clone(&store),
+            obj_path,
+        );
         let spec = rt
             .scheduler()
             .registration(oid)
             .ok_or("missing registered ObjectSpec on ScanRuntime")?;
+        assert!(
+            spec.identity.version.is_some(),
+            "ScanRuntime-backed cloud tables must register a versioned ObjectIdentity!"
+        );
         assert_eq!(
             spec.coalesce,
             Some(

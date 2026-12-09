@@ -24,7 +24,10 @@ use vortex_layout::{LayoutId, LayoutRef};
 use vortex_session::VortexSession;
 use vortex_session::registry::ReadContext;
 
-use scandal::io::{ByteRead, IoIntent, IoRequestId, ObjectId, Priority, ReadTarget};
+use scandal::cache::PlanCacheIdentity;
+use scandal::io::{
+    ByteRead, IoIntent, IoRequestId, ObjectId, ObjectIdentity, Priority, ReadTarget,
+};
 use scandal::kernel::{
     AlpExponents, AlpF64Chunk, CompressedProbe, FsstChunk, FsstSymbolTable, SortedNullSpan,
     ZoneGallop,
@@ -77,6 +80,12 @@ impl VortexLayoutLowerer for FlatLowerer {
                 .get_preloaded_for_object(cx.object_id(), **seg_id)
         });
 
+        let object_identity = if cx.is_partitioned_struct() || cx.in_list_elements() {
+            None
+        } else {
+            cx.object_identity().cloned()
+        };
+
         let leaf = VortexFlatLeaf {
             layout: Arc::clone(layout),
             dtype: layout.dtype().clone(),
@@ -93,6 +102,7 @@ impl VortexLayoutLowerer for FlatLowerer {
             defer_canonical: cx.shared_state().defer_canonical(),
             decoded_cache: Arc::clone(cx.shared_state().decoded_segments()),
             object_id: cx.object_id(),
+            object_identity,
             session: cx.session().clone(),
         };
         Ok(Arc::new(Plan::Leaf(Arc::new(leaf))))
@@ -119,6 +129,7 @@ pub struct VortexFlatLeaf {
     defer_canonical: bool,
     decoded_cache: Arc<DecodedSegmentCache>,
     object_id: ObjectId,
+    object_identity: Option<ObjectIdentity>,
     session: VortexSession,
 }
 
@@ -393,6 +404,15 @@ impl LeafNode for VortexFlatLeaf {
             return Some(Ok(RowSet::empty()));
         }
         Some(self.probe_sorted_inner(keys, *order, bufs))
+    }
+
+    fn cache_identity(&self) -> Option<PlanCacheIdentity> {
+        let object = self.object_identity.clone()?;
+        Some(PlanCacheIdentity::new(
+            "vortex",
+            object,
+            self.row_window.clone(),
+        ))
     }
 }
 

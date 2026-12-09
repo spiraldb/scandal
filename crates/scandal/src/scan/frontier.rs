@@ -46,6 +46,7 @@ pub struct Lease {
     pub live_rows: RowSet,
     pub plan: Arc<Plan>,
     pub(crate) lease_evidence: LeaseEvidenceVec,
+    pub(crate) has_opaque_deletes: bool,
 }
 
 impl Lease {
@@ -58,6 +59,7 @@ impl Lease {
             live_rows,
             plan,
             lease_evidence: LeaseEvidenceVec::new(),
+            has_opaque_deletes: false,
         }
     }
 
@@ -74,7 +76,15 @@ impl Lease {
             live_rows,
             plan,
             lease_evidence,
+            has_opaque_deletes: false,
         }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn with_opaque_deletes(mut self, has_opaque_deletes: bool) -> Self {
+        self.has_opaque_deletes |= has_opaque_deletes;
+        self
     }
 }
 

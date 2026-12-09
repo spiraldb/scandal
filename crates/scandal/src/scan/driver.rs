@@ -17,6 +17,7 @@ use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_err};
 use vortex_session::VortexSession;
 
+use crate::cache::ScanKvCache;
 use crate::compile::Blueprint;
 use crate::host::HostScanTelemetry;
 use crate::host::telemetry::SharedScanTelemetry;
@@ -156,7 +157,7 @@ impl PriorityOrder {
 }
 
 /// Declarative sans-IO execution options for [`Scan`].
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct ScanOptions {
     /// Emitted batch chunking contract (`Aligned { max_rows: 65_536 }` default).
     pub chunking: Chunking,
@@ -166,7 +167,25 @@ pub struct ScanOptions {
     pub row_idx_offset: u64,
     /// Sans-IO adaptive 1-RTT vs. 2-RTT late-materialization cost gate.
     pub late_mat_gate: LateMatCostGate,
+    /// Optional shared sans-IO KV cache (`None` default, zero overhead when disabled).
+    pub kv_cache: Option<Arc<ScanKvCache>>,
 }
+
+impl PartialEq for ScanOptions {
+    fn eq(&self, other: &Self) -> bool {
+        self.chunking == other.chunking
+            && self.expected_workers == other.expected_workers
+            && self.row_idx_offset == other.row_idx_offset
+            && self.late_mat_gate == other.late_mat_gate
+            && match (&self.kv_cache, &other.kv_cache) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
+    }
+}
+
+impl Eq for ScanOptions {}
 
 impl Default for ScanOptions {
     fn default() -> Self {
@@ -183,6 +202,7 @@ impl ScanOptions {
             expected_workers: 1,
             row_idx_offset: 0,
             late_mat_gate: LateMatCostGate::new(),
+            kv_cache: None,
         }
     }
 
@@ -222,6 +242,14 @@ impl ScanOptions {
     #[must_use]
     pub const fn with_late_materialization_mode(mut self, mode: LateMaterializationMode) -> Self {
         self.late_mat_gate = self.late_mat_gate.with_mode(mode);
+        self
+    }
+
+    /// Attaches a shared [`ScanKvCache`] for Tier-1 (`PredicateBitmap`) and Tier-2
+    /// (`ScanResult` / `AggregatePartial`) caching.
+    #[must_use]
+    pub fn with_kv_cache(mut self, kv_cache: Arc<ScanKvCache>) -> Self {
+        self.kv_cache = Some(kv_cache);
         self
     }
 }
@@ -412,6 +440,7 @@ pub struct Scan {
     row_idx_offset: u64,
     chunking: Chunking,
     late_mat_gate: LateMatCostGate,
+    kv_cache: Option<Arc<ScanKvCache>>,
 }
 
 impl fmt::Debug for Scan {
@@ -523,6 +552,7 @@ impl Scan {
             row_idx_offset: 0,
             chunking: Self::DEFAULT_CHUNKING,
             late_mat_gate: LateMatCostGate::new(),
+            kv_cache: None,
         }
     }
 
@@ -664,18 +694,33 @@ impl Scan {
         self.expected_workers = options.expected_workers.max(1);
         self.row_idx_offset = options.row_idx_offset;
         self.late_mat_gate = options.late_mat_gate;
+        self.kv_cache = options.kv_cache;
         self
     }
 
     /// Returns the active [`ScanOptions`] configured on this [`Scan`].
     #[must_use]
-    pub const fn options(&self) -> ScanOptions {
+    pub fn options(&self) -> ScanOptions {
         ScanOptions {
             chunking: self.chunking,
             expected_workers: self.expected_workers,
             row_idx_offset: self.row_idx_offset,
             late_mat_gate: self.late_mat_gate,
+            kv_cache: self.kv_cache.clone(),
         }
+    }
+
+    /// Attaches a shared [`ScanKvCache`] to this [`Scan`].
+    #[must_use]
+    pub fn with_kv_cache(mut self, kv_cache: Arc<ScanKvCache>) -> Self {
+        self.kv_cache = Some(kv_cache);
+        self
+    }
+
+    /// Returns the optional [`ScanKvCache`] attached to this [`Scan`].
+    #[must_use]
+    pub const fn kv_cache(&self) -> Option<&Arc<ScanKvCache>> {
+        self.kv_cache.as_ref()
     }
 
     /// Configures the sans-IO [`LateMatCostGate`] governing 1-RTT fusion vs. 2-RTT late materialization.
@@ -768,6 +813,7 @@ impl Scan {
             self.row_idx_offset,
             self.chunking,
             self.late_mat_gate,
+            self.kv_cache.clone(),
         )
     }
 

@@ -75,6 +75,7 @@ arc-swap = "1.9"
 loom = "0.7.3"
 
 # Data Structures & Hashing
+blake3 = "1.8.8"
 roaring = "0.11.4"
 memchr = "2.8"
 flatbuffers = "25.2.10"

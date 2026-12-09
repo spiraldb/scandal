@@ -47,9 +47,9 @@ pub(crate) fn register_storage_objects(
             let driver = LocalFileDriver::new();
             let mut specs = Vec::with_capacity(files.len());
             for (path, len) in files.iter() {
-                let loc = path.to_string_lossy();
+                let identity = local_file_object_identity(path);
                 let obj_id = scheduler.register(ObjectSpec::new(
-                    ObjectIdentity::named(loc.as_ref()),
+                    identity.clone(),
                     128,
                     coalesce,
                     Some(*len),
@@ -57,7 +57,7 @@ pub(crate) fn register_storage_objects(
                 driver
                     .register_file(obj_id, path)
                     .map_err(VortexError::from)?;
-                specs.push((obj_id, Some(*len)));
+                specs.push((obj_id, Some(*len), identity));
             }
             let io_driver: Arc<dyn HostIoDriver> = Arc::new(driver);
             Ok((io_driver, specs))
@@ -67,14 +67,15 @@ pub(crate) fn register_storage_objects(
             let driver = ObjectStoreDriver::new(Arc::clone(store), rt_handle);
             let mut specs = Vec::with_capacity(objects.len());
             for entry in objects.iter() {
+                let identity = entry.object_identity();
                 let obj_id = scheduler.register(ObjectSpec::new(
-                    ObjectIdentity::named(entry.path.as_ref()),
+                    identity.clone(),
                     128,
                     coalesce,
                     entry.size,
                 ));
                 driver.register_path(obj_id, entry.path.clone());
-                specs.push((obj_id, entry.size));
+                specs.push((obj_id, entry.size, identity));
             }
             let io_driver: Arc<dyn HostIoDriver> = Arc::new(driver);
             Ok((io_driver, specs))
@@ -97,24 +98,34 @@ pub(crate) fn register_storage_objects_with_runtime(
         ScandalStorage::LocalFiles { files } => {
             let mut specs = Vec::with_capacity(files.len());
             for (path, len) in files.iter() {
+                let identity = local_file_object_identity(path);
                 let (obj_id, _) = runtime
                     .register_local_file(path, 128, coalesce)
                     .map_err(VortexError::from)?;
-                specs.push((obj_id, Some(*len)));
+                specs.push((obj_id, Some(*len), identity));
             }
             Ok(specs)
         }
         ScandalStorage::ObjectStore { store, objects } => {
             let mut specs = Vec::with_capacity(objects.len());
             for entry in objects.iter() {
-                let obj_id = runtime.register_object_store_path(
-                    Arc::clone(store),
-                    entry.path.clone(),
-                    entry.size,
-                    128,
-                    coalesce,
-                );
-                specs.push((obj_id, entry.size));
+                let identity = entry.object_identity();
+                let obj_id = if identity.version.is_some() {
+                    runtime.register_object_store_with_spec(
+                        ObjectSpec::new(identity.clone(), 128, coalesce, entry.size),
+                        Arc::clone(store),
+                        entry.path.clone(),
+                    )
+                } else {
+                    runtime.register_object_store_path(
+                        Arc::clone(store),
+                        entry.path.clone(),
+                        entry.size,
+                        128,
+                        coalesce,
+                    )
+                };
+                specs.push((obj_id, entry.size, identity));
             }
             Ok(specs)
         }
@@ -127,16 +138,19 @@ pub(crate) enum RegisteredMixedPartition {
     Vortex {
         object_id: ObjectId,
         size: Option<u64>,
+        object_identity: ObjectIdentity,
     },
     Parquet {
         object_id: ObjectId,
         size: Option<u64>,
+        object_identity: ObjectIdentity,
     },
     #[cfg(feature = "iceberg")]
     Iceberg {
         entry: crate::iceberg::IcebergPartitionEntry,
         data_object_id: ObjectId,
         data_size: Option<u64>,
+        data_identity: ObjectIdentity,
         dv_object_id: Option<ObjectId>,
     },
     #[cfg(feature = "orc")]
@@ -179,8 +193,9 @@ pub(crate) fn register_mixed_partitions(
     for part in partitions {
         match part {
             ScandalPartition::Vortex(entry) => {
+                let identity = entry.object_identity();
                 let obj_id = scheduler.register(ObjectSpec::new(
-                    ObjectIdentity::named(entry.path.as_ref()),
+                    identity.clone(),
                     128,
                     coalesce,
                     entry.size,
@@ -189,11 +204,13 @@ pub(crate) fn register_mixed_partitions(
                 out.push(RegisteredMixedPartition::Vortex {
                     object_id: obj_id,
                     size: entry.size,
+                    object_identity: identity,
                 });
             }
             ScandalPartition::Parquet(entry) => {
+                let identity = entry.object_identity();
                 let obj_id = scheduler.register(ObjectSpec::new(
-                    ObjectIdentity::named(entry.path.as_ref()),
+                    identity.clone(),
                     128,
                     coalesce,
                     entry.size,
@@ -202,12 +219,14 @@ pub(crate) fn register_mixed_partitions(
                 out.push(RegisteredMixedPartition::Parquet {
                     object_id: obj_id,
                     size: entry.size,
+                    object_identity: identity,
                 });
             }
             #[cfg(feature = "iceberg")]
             ScandalPartition::Iceberg(ice) => {
+                let data_identity = ice.data_file.object_identity();
                 let data_obj_id = scheduler.register(ObjectSpec::new(
-                    ObjectIdentity::named(ice.data_file.path.as_ref()),
+                    data_identity.clone(),
                     128,
                     coalesce,
                     ice.data_file.size,
@@ -227,6 +246,7 @@ pub(crate) fn register_mixed_partitions(
                     entry: ice.clone(),
                     data_object_id: data_obj_id,
                     data_size: ice.data_file.size,
+                    data_identity,
                     dv_object_id,
                 });
             }
@@ -276,40 +296,69 @@ pub(crate) fn register_mixed_partitions_with_runtime(
     for part in partitions {
         match part {
             ScandalPartition::Vortex(entry) => {
-                let obj_id = runtime.register_object_store_path(
-                    Arc::clone(store),
-                    entry.path.clone(),
-                    entry.size,
-                    128,
-                    coalesce,
-                );
+                let identity = entry.object_identity();
+                let obj_id = if identity.version.is_some() {
+                    runtime.register_object_store_with_spec(
+                        ObjectSpec::new(identity.clone(), 128, coalesce, entry.size),
+                        Arc::clone(store),
+                        entry.path.clone(),
+                    )
+                } else {
+                    runtime.register_object_store_path(
+                        Arc::clone(store),
+                        entry.path.clone(),
+                        entry.size,
+                        128,
+                        coalesce,
+                    )
+                };
                 out.push(RegisteredMixedPartition::Vortex {
                     object_id: obj_id,
                     size: entry.size,
+                    object_identity: identity,
                 });
             }
             ScandalPartition::Parquet(entry) => {
-                let obj_id = runtime.register_object_store_path(
-                    Arc::clone(store),
-                    entry.path.clone(),
-                    entry.size,
-                    128,
-                    coalesce,
-                );
+                let identity = entry.object_identity();
+                let obj_id = if identity.version.is_some() {
+                    runtime.register_object_store_with_spec(
+                        ObjectSpec::new(identity.clone(), 128, coalesce, entry.size),
+                        Arc::clone(store),
+                        entry.path.clone(),
+                    )
+                } else {
+                    runtime.register_object_store_path(
+                        Arc::clone(store),
+                        entry.path.clone(),
+                        entry.size,
+                        128,
+                        coalesce,
+                    )
+                };
                 out.push(RegisteredMixedPartition::Parquet {
                     object_id: obj_id,
                     size: entry.size,
+                    object_identity: identity,
                 });
             }
             #[cfg(feature = "iceberg")]
             ScandalPartition::Iceberg(ice) => {
-                let data_obj_id = runtime.register_object_store_path(
-                    Arc::clone(store),
-                    ice.data_file.path.clone(),
-                    ice.data_file.size,
-                    128,
-                    coalesce,
-                );
+                let data_identity = ice.data_file.object_identity();
+                let data_obj_id = if data_identity.version.is_some() {
+                    runtime.register_object_store_with_spec(
+                        ObjectSpec::new(data_identity.clone(), 128, coalesce, ice.data_file.size),
+                        Arc::clone(store),
+                        ice.data_file.path.clone(),
+                    )
+                } else {
+                    runtime.register_object_store_path(
+                        Arc::clone(store),
+                        ice.data_file.path.clone(),
+                        ice.data_file.size,
+                        128,
+                        coalesce,
+                    )
+                };
                 let dv_object_id = ice.puffin_dv.as_ref().map(|dv| {
                     runtime.register_object_store_path(
                         Arc::clone(store),
@@ -323,6 +372,7 @@ pub(crate) fn register_mixed_partitions_with_runtime(
                     entry: ice.clone(),
                     data_object_id: data_obj_id,
                     data_size: ice.data_file.size,
+                    data_identity,
                     dv_object_id,
                 });
             }
@@ -364,14 +414,22 @@ pub(super) async fn resolve_entry_size(
     store: &Arc<dyn ObjectStore>,
     entry: ScandalObjectEntry,
 ) -> DFResult<ScandalObjectEntry> {
-    if entry.size.is_some() {
+    if entry.size.is_some() && entry.version.is_some() {
         return Ok(entry);
     }
     let meta = store
         .head(&entry.path)
         .await
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    Ok(ScandalObjectEntry::with_size(entry.path, meta.size))
+    let mut resolved = ScandalObjectEntry::from_object_meta(&meta);
+    resolved.path = entry.path;
+    if let Some(sz) = entry.size {
+        resolved.size = Some(sz);
+    }
+    if let Some(ver) = entry.version {
+        resolved.version = Some(ver);
+    }
+    Ok(resolved)
 }
 
 pub(super) async fn resolve_partition_sizes(
@@ -410,7 +468,9 @@ pub(super) async fn inspect_registered_partition(
 ) -> DFResult<(Option<SchemaRef>, u64, Option<ScandalPartition>, bool)> {
     let _ = cache_metadata;
     match reg {
-        RegisteredMixedPartition::Parquet { object_id, size } => {
+        RegisteredMixedPartition::Parquet {
+            object_id, size, ..
+        } => {
             let loader = ParquetMetadataLoader::new(*object_id, size.unwrap_or(0));
             let meta = drive_with_pump(loader.load_footer(io_cx), pump)
                 .await
@@ -427,8 +487,13 @@ pub(super) async fn inspect_registered_partition(
             };
             Ok((schema_opt, rows, None, false))
         }
-        RegisteredMixedPartition::Vortex { object_id, size } => {
-            let builder = VortexPlanBuilder::new(session.clone(), *object_id);
+        RegisteredMixedPartition::Vortex {
+            object_id,
+            size,
+            object_identity,
+        } => {
+            let builder = VortexPlanBuilder::new(session.clone(), *object_id)
+                .with_object_identity(object_identity.clone());
             let (footer, _) = drive_with_pump(builder.open_sans_io(*size, io_cx), pump)
                 .await
                 .map_err(vortex_to_df_err)?;
@@ -449,6 +514,7 @@ pub(super) async fn inspect_registered_partition(
             entry,
             data_object_id,
             data_size,
+            data_identity,
             ..
         } => {
             let ice_has_deletes = entry.puffin_dv.is_some();
@@ -472,7 +538,8 @@ pub(super) async fn inspect_registered_partition(
                     ))
                 }
                 crate::iceberg::IcebergDataFormat::Vortex => {
-                    let builder = VortexPlanBuilder::new(session.clone(), *data_object_id);
+                    let builder = VortexPlanBuilder::new(session.clone(), *data_object_id)
+                        .with_object_identity(data_identity.clone());
                     let (footer, _) =
                         drive_with_pump(builder.open_sans_io(*data_size, io_cx), pump)
                             .await

@@ -20,8 +20,8 @@ use scandal::ScanQuery;
 use scandal::budget::DetachPolicy;
 use scandal::compile::{Blueprint, CompiledConjunct};
 use scandal::io::{
-    ByteRead, IoIntent, IoRequest, IoScheduler, IoScope, IoSession, ObjectId, Priority,
-    ReadBatchBuilder, ReadBatchStep, ReadTarget,
+    ByteRead, IoIntent, IoRequest, IoScheduler, IoScope, IoSession, ObjectId, ObjectIdentity,
+    Priority, ReadBatchBuilder, ReadBatchStep, ReadTarget,
 };
 use scandal::kernel::RowSet;
 use scandal::plan::{
@@ -47,6 +47,7 @@ pub struct VortexPlanBuilder {
     target_morsel_rows: Option<u64>,
     initial_read_size: Option<u32>,
     scan_query: Option<Arc<ScanQuery>>,
+    object_identity: Option<ObjectIdentity>,
     shared_state: Option<Arc<VortexSharedState>>,
     decoded_cache: Option<Arc<DecodedSegmentCache>>,
 }
@@ -113,9 +114,25 @@ impl VortexPlanBuilder {
             target_morsel_rows: Some(DEFAULT_VORTEX_MORSEL_ROWS),
             initial_read_size: None,
             scan_query: None,
+            object_identity: None,
             shared_state: None,
             decoded_cache: None,
         }
+    }
+
+    /// Attaches a physical storage [`ObjectIdentity`] propagated into lowered [`crate::VortexFieldTable`]
+    /// and [`crate::VortexFlatLeaf`] nodes for KV caching.
+    #[must_use]
+    pub fn with_object_identity(mut self, identity: ObjectIdentity) -> Self {
+        self.object_identity = Some(identity);
+        self
+    }
+
+    /// Attaches an optional physical storage [`ObjectIdentity`] for KV caching.
+    #[must_use]
+    pub fn with_object_identity_opt(mut self, identity: Option<ObjectIdentity>) -> Self {
+        self.object_identity = identity;
+        self
     }
 
     /// Shares an existing [`Arc<VortexSharedState>`] across multiple files or partitions instead
@@ -194,7 +211,8 @@ impl VortexPlanBuilder {
             next_share_id,
         )
         .with_target_morsel_rows(self.target_morsel_rows)
-        .with_scan_query(self.scan_query.clone());
+        .with_scan_query(self.scan_query.clone())
+        .with_object_identity(self.object_identity.clone());
         if let Some(shared) = &self.shared_state {
             cx = cx.with_window_and_state(None, Arc::clone(shared));
         } else if let Some(cache) = &self.decoded_cache {
@@ -353,6 +371,11 @@ impl VortexPlanBuilder {
         };
         let segments: Arc<dyn SegmentSource> = Arc::new(UnreachableSegmentSource);
         let next_share_id = global_next_share_id();
+        let resolved_identity = self.object_identity.clone().or_else(|| {
+            io.scheduler()
+                .registration(self.object_id)
+                .map(|spec| spec.identity)
+        });
         let base_cx = VortexLowerCx::new(
             &self.registry,
             segments,
@@ -363,6 +386,7 @@ impl VortexPlanBuilder {
         )
         .with_target_morsel_rows(self.target_morsel_rows)
         .with_scan_query(self.scan_query.clone())
+        .with_object_identity(resolved_identity)
         .with_window_and_state(None, shared_state);
 
         if surviving_windows.len() == 1 && surviving_windows[0] == (0..full_rows) {

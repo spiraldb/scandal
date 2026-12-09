@@ -208,6 +208,35 @@ impl IoScheduler {
         ))
     }
 
+    /// Looks up the live sans-IO [`ObjectLatencyProfile`] by [`ObjectIdentity`] (ignoring any
+    /// attached latency hint suffix on `identity`).
+    #[must_use]
+    pub fn latency_profile_by_identity(
+        &self,
+        identity: &ObjectIdentity,
+    ) -> Option<ObjectLatencyProfile> {
+        let clean = identity.without_latency_hint();
+        let reg = self.registry.read();
+        let &id = reg.by_identity.get(&clean)?;
+        let shard = reg.by_id.get(&id)?;
+        Some(ObjectLatencyProfile::new(
+            shard.latency_rtt_ns.load(Ordering::Relaxed),
+            shard.latency_bw_bps.load(Ordering::Relaxed),
+        ))
+    }
+
+    /// Returns a conservative storage round-trip latency hint (`ns`) across registered objects
+    /// (maximum `rtt_ns` observed or configured on any registered object, or `0` if none).
+    #[must_use]
+    pub fn object_rtt_ns_hint(&self) -> u64 {
+        let reg = self.registry.read();
+        reg.by_id
+            .values()
+            .map(|shard| shard.latency_rtt_ns.load(Ordering::Relaxed))
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Updates the sans-IO [`ObjectLatencyProfile`] for `id` using explicit `now_ns: u64`
     /// host timestamps (`dispatch_ns` -> `first_byte_ns` -> `complete_ns` over `bytes_transferred`),
     /// smoothing into the shard's EWMA `(3/4 prev + 1/4 sample)` with zero syscalls inside core.

@@ -33,7 +33,9 @@ use vortex_temporal::initialize as init_temporal;
 use vortex_uuid::initialize as init_uuid;
 
 use scandal::compile::CompiledConjunct;
-use scandal::io::{ByteRead, IoRequest, IoScheduler, ObjectId, PhysicalRead, ReadResult};
+use scandal::io::{
+    ByteRead, IoRequest, IoScheduler, ObjectId, ObjectIdentity, PhysicalRead, ReadResult,
+};
 #[cfg(feature = "probe")]
 use scandal::kernel::{ProbeKey, SortOrder};
 use scandal::plan::{
@@ -139,6 +141,7 @@ impl ParquetSession {
 pub struct ParquetPlanBuilder {
     session: VortexSession,
     object_id: ObjectId,
+    object_identity: Option<ObjectIdentity>,
     file_len: Option<u64>,
     surviving_row_groups: Option<Vec<usize>>,
     conjuncts: Vec<CompiledConjunct>,
@@ -163,6 +166,7 @@ impl ParquetPlanBuilder {
         Self {
             session,
             object_id,
+            object_identity: None,
             file_len: None,
             surviving_row_groups: None,
             conjuncts: Vec::new(),
@@ -181,6 +185,21 @@ impl ParquetPlanBuilder {
     #[must_use]
     pub fn with_default_session(object_id: ObjectId) -> Self {
         Self::new(ParquetSession::new(), object_id)
+    }
+
+    /// Attaches a physical storage [`ObjectIdentity`] propagated into lowered
+    /// [`ParquetRowGroupFieldTable`] nodes for KV caching.
+    #[must_use]
+    pub fn with_object_identity(mut self, identity: ObjectIdentity) -> Self {
+        self.object_identity = Some(identity);
+        self
+    }
+
+    /// Attaches an optional physical storage [`ObjectIdentity`] for KV caching.
+    #[must_use]
+    pub fn with_object_identity_opt(mut self, identity: Option<ObjectIdentity>) -> Self {
+        self.object_identity = identity;
+        self
     }
 
     /// Sets the validated byte length of the backing Parquet object (`<= file_len` chunk check).
@@ -372,10 +391,16 @@ impl ParquetPlanBuilder {
         if let Some(tail) = self.tail_prefetch_bytes {
             loader = loader.with_tail_prefetch(tail);
         }
+        let resolved_identity = self.object_identity.clone().or_else(|| {
+            io.scheduler()
+                .registration(self.object_id)
+                .map(|spec| spec.identity)
+        });
         let (meta, schema_map, surviving_rgs) = loader
             .load_pruned_with_options(cols, conjuncts, !self.skip_offset_index, &self.session, io)
             .await?;
         self.with_file_len(file_len)
+            .with_object_identity_opt(resolved_identity)
             .with_surviving_row_groups(surviving_rgs)
             .with_conjuncts(conjuncts.to_vec())
             .build_pruned_with_schema_map(meta, schema_map, io)
@@ -530,6 +555,7 @@ impl ParquetPlanBuilder {
                     Arc::clone(&next_share_id),
                     Arc::clone(&shared_dicts),
                 )
+                .with_object_identity(self.object_identity.clone())
                 .with_sorted_key_col(self.sorted_key_col)
                 .with_dict_pushdown_cols(self.dict_pushdown_cols.clone())
                 .with_dynamic_zone_source(

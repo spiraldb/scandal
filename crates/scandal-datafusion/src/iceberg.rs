@@ -11,8 +11,8 @@ use object_store::path::Path as ObjectPath;
 use rustc_hash::FxHashMap;
 use scandal::compile::{CompiledConjunct, EvidenceEvaluator, ZoneStats};
 use scandal::io::{
-    ByteRead, IoLimits, IoScheduler, ObjectId, Priority, ReadBatchBuilder, ReadBatchStep,
-    ReadTarget,
+    ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, Priority, ReadBatchBuilder,
+    ReadBatchStep, ReadTarget,
 };
 use scandal::plan::{
     AggRequest, ColMask, EvidenceSource, FieldId, FieldMaskOps, IoCx, LeafNode, Plan, RowSet,
@@ -269,6 +269,7 @@ pub(crate) async fn open_iceberg_partition<'a>(
     entry: &'a IcebergPartitionEntry,
     data_obj_id: ObjectId,
     data_file_len: Option<u64>,
+    data_identity: ObjectIdentity,
     dv_obj_id: Option<ObjectId>,
     open_cols: &'a ColMask,
     filter_cols: ColMask,
@@ -294,6 +295,7 @@ pub(crate) async fn open_iceberg_partition<'a>(
         return match entry.data_format {
             IcebergDataFormat::Parquet => {
                 ParquetPlanBuilder::new(session.clone(), data_obj_id)
+                    .with_object_identity(data_identity)
                     .with_dict_pushdown_cols(filter_cols)
                     .with_target_morsel_rows(target_morsel_rows)
                     .open_pruned(data_file_len.unwrap_or(0), open_cols, conjuncts, io)
@@ -301,6 +303,7 @@ pub(crate) async fn open_iceberg_partition<'a>(
             }
             IcebergDataFormat::Vortex => {
                 let (_, plan) = VortexPlanBuilder::new(session.clone(), data_obj_id)
+                    .with_object_identity(data_identity)
                     .with_target_morsel_rows(target_morsel_rows)
                     .open_pruned_sans_io(data_file_len, conjuncts, io)
                     .await?;
@@ -356,6 +359,7 @@ pub(crate) async fn open_iceberg_partition<'a>(
             for &rg_idx in &surviving_rgs {
                 let rg_base = rg_file_offsets.get(rg_idx).copied().unwrap_or(0);
                 let rg_plan = ParquetPlanBuilder::new(session.clone(), data_obj_id)
+                    .with_object_identity(data_identity.clone())
                     .with_file_len(file_len)
                     .with_dict_pushdown_cols(filter_cols.clone())
                     .with_target_morsel_rows(target_morsel_rows)
@@ -385,6 +389,7 @@ pub(crate) async fn open_iceberg_partition<'a>(
         }
         IcebergDataFormat::Vortex => {
             let builder = VortexPlanBuilder::new(session.clone(), data_obj_id)
+                .with_object_identity(data_identity)
                 .with_target_morsel_rows(target_morsel_rows);
             let (footer, unpruned_plan) = builder.open_sans_io(data_file_len, io).await?;
             if !conjuncts.is_empty() {

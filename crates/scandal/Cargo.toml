@@ -18,6 +18,7 @@ vortex-io = ["dep:vortex-io"]
 arc-swap = { workspace = true }
 arrow-array = { workspace = true, optional = true }
 arrow-schema = { workspace = true, optional = true }
+blake3 = { workspace = true }
 bytes = { workspace = true }
 futures = { workspace = true, features = ["alloc"] }
 hashbrown = { workspace = true }
@@ -28,7 +29,7 @@ parking_lot = { workspace = true }
 roaring = { workspace = true }
 rustc-hash = { workspace = true }
 smallvec = { workspace = true }
-tokio = { workspace = true, features = ["rt", "sync"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync"] }
 vortex-array = { workspace = true }
 vortex-arrow = { workspace = true, optional = true }
 vortex-buffer = { workspace = true }
