@@ -142,6 +142,7 @@ pub struct ParquetPlanBuilder {
     file_len: Option<u64>,
     surviving_row_groups: Option<Vec<usize>>,
     conjuncts: Vec<CompiledConjunct>,
+    has_explicit_conjuncts: bool,
     target_morsel_rows: Option<u64>,
     custom_morsel_rows: bool,
     skip_offset_index: bool,
@@ -150,6 +151,7 @@ pub struct ParquetPlanBuilder {
     page_granular_key_zones: bool,
     dict_pushdown_cols: Option<ColMask>,
     dynamic_zone_cols: Vec<FieldId>,
+    skip_runtime_zone_index: bool,
 }
 
 impl ParquetPlanBuilder {
@@ -166,6 +168,7 @@ impl ParquetPlanBuilder {
             file_len: None,
             surviving_row_groups: None,
             conjuncts: Vec::new(),
+            has_explicit_conjuncts: false,
             target_morsel_rows: Some(Self::DEFAULT_MORSEL_ROWS),
             custom_morsel_rows: false,
             skip_offset_index: false,
@@ -174,6 +177,7 @@ impl ParquetPlanBuilder {
             page_granular_key_zones: false,
             dict_pushdown_cols: None,
             dynamic_zone_cols: Vec::new(),
+            skip_runtime_zone_index: false,
         }
     }
 
@@ -201,6 +205,7 @@ impl ParquetPlanBuilder {
     #[must_use]
     pub fn with_conjuncts(mut self, conjuncts: Vec<CompiledConjunct>) -> Self {
         self.conjuncts = conjuncts;
+        self.has_explicit_conjuncts = true;
         self
     }
 
@@ -226,6 +231,39 @@ impl ParquetPlanBuilder {
     pub fn with_dynamic_zone_cols(mut self, cols: Vec<FieldId>) -> Self {
         self.dynamic_zone_cols = cols;
         self
+    }
+
+    /// Skips wrapping lowered RowGroup/morsel `Plan::Struct`s in an outer `Plan::Indexed` when static
+    /// page pruning has already been applied at open time and no runtime zone evidence is needed.
+    #[must_use]
+    pub const fn with_skip_runtime_zone_index(mut self, skip: bool) -> Self {
+        self.skip_runtime_zone_index = skip;
+        self
+    }
+
+    fn compute_relevant_zone_leaves(
+        &self,
+        metadata: &ParquetMetaData,
+        schema_map: &ParquetSchemaMap,
+    ) -> Option<Arc<[usize]>> {
+        if !self.has_explicit_conjuncts
+            && self.conjuncts.is_empty()
+            && self.dynamic_zone_cols.is_empty()
+        {
+            return None;
+        }
+        let mut extra = self.dynamic_zone_cols.clone();
+        if let Some(k) = self.sorted_key_col
+            && !extra.contains(&k)
+        {
+            extra.push(k);
+        }
+        Some(ParquetZoneSource::collect_relevant_leaves(
+            schema_map,
+            metadata,
+            &self.conjuncts,
+            &extra,
+        ))
     }
 
     /// Skips fetching `OffsetIndex` during `open_pruned` (used by pure 0-I/O footer-only aggregate
@@ -384,11 +422,12 @@ impl ParquetPlanBuilder {
 
     /// Lowers `metadata` + `schema_map` after evaluating async Bloom + `ColumnIndex` page pruning via `IoCx`.
     pub async fn build_pruned_with_schema_map(
-        self,
+        mut self,
         metadata: Arc<ParquetMetaData>,
         schema_map: ParquetSchemaMap,
         io: &mut IoCx<'_>,
     ) -> VortexResult<Arc<Plan>> {
+        self.has_explicit_conjuncts = true;
         if self.conjuncts.is_empty() {
             return self.build_with_schema_map(metadata, schema_map);
         }
@@ -400,6 +439,7 @@ impl ParquetPlanBuilder {
             Some(ref rgs) => rgs.clone(),
             None => (0..metadata.num_row_groups()).collect(),
         };
+        let relevant_leaves = self.compute_relevant_zone_leaves(&metadata, &schema_map);
         let mut live_per_rg = Vec::with_capacity(rg_indices.len());
         for &rg_idx in &rg_indices {
             if rg_idx >= metadata.num_row_groups() {
@@ -411,13 +451,20 @@ impl ParquetPlanBuilder {
                 schema_map.clone(),
                 self.session.clone(),
                 Arc::clone(&bloom_store),
-            );
+            )
+            .with_relevant_leaves(relevant_leaves.clone());
             let live = zones.prune(&self.conjuncts, io).await?;
             if !live.is_empty() {
                 live_per_rg.push((rg_idx, Some(live), Some(zones.shared_cache())));
             }
         }
-        self.build_from_live_rgs(metadata, schema_map, bloom_store, live_per_rg)
+        self.build_from_live_rgs(
+            metadata,
+            schema_map,
+            bloom_store,
+            live_per_rg,
+            relevant_leaves,
+        )
     }
 
     /// Lowers an already-decoded `Arc<ParquetMetaData>` into `scandal::Plan`.
@@ -441,6 +488,7 @@ impl ParquetPlanBuilder {
             Some(ref rgs) => rgs.clone(),
             None => (0..metadata.num_row_groups()).collect(),
         };
+        let relevant_leaves = self.compute_relevant_zone_leaves(&metadata, &schema_map);
         let mut live_per_rg = Vec::with_capacity(rg_indices.len());
         for rg_idx in rg_indices {
             if rg_idx >= metadata.num_row_groups() {
@@ -455,14 +503,21 @@ impl ParquetPlanBuilder {
                     schema_map.clone(),
                     self.session.clone(),
                     Arc::clone(&bloom_store),
-                );
+                )
+                .with_relevant_leaves(relevant_leaves.clone());
                 let live = zones.prune_pages_sync(&self.conjuncts)?;
                 if !live.is_empty() {
                     live_per_rg.push((rg_idx, Some(live), Some(zones.shared_cache())));
                 }
             }
         }
-        self.build_from_live_rgs(metadata, schema_map, bloom_store, live_per_rg)
+        self.build_from_live_rgs(
+            metadata,
+            schema_map,
+            bloom_store,
+            live_per_rg,
+            relevant_leaves,
+        )
     }
 
     fn build_from_live_rgs(
@@ -471,6 +526,7 @@ impl ParquetPlanBuilder {
         schema_map: ParquetSchemaMap,
         bloom_store: Arc<ParquetBloomStore>,
         live_per_rg: Vec<(usize, Option<RowSet>, Option<RowGroupZoneCache>)>,
+        relevant_leaves: Option<Arc<[usize]>>,
     ) -> VortexResult<Arc<Plan>> {
         let arrow_meta = schema_map.arrow_metadata().clone();
         let effective_file_len = self.file_len.unwrap_or(u64::MAX);
@@ -507,15 +563,18 @@ impl ParquetPlanBuilder {
                 }
                 total_rows = total_rows.saturating_add(win_len);
 
-                let zones = Arc::new(ParquetZoneSource::new_for_windows_with_cache(
-                    rg_idx,
-                    slice::from_ref(&win),
-                    Arc::clone(&metadata),
-                    schema_map.clone(),
-                    self.session.clone(),
-                    Arc::clone(&bloom_store),
-                    rg_zone_cache.clone(),
-                ));
+                let zones = Arc::new(
+                    ParquetZoneSource::new_for_windows_with_cache(
+                        rg_idx,
+                        slice::from_ref(&win),
+                        Arc::clone(&metadata),
+                        schema_map.clone(),
+                        self.session.clone(),
+                        Arc::clone(&bloom_store),
+                        rg_zone_cache.clone(),
+                    )
+                    .with_relevant_leaves(relevant_leaves.clone()),
+                );
 
                 let table = ParquetRowGroupFieldTable::new(
                     self.object_id,
@@ -542,10 +601,14 @@ impl ParquetPlanBuilder {
                     fields: Arc::new(table),
                 });
 
-                rg_plans.push(Arc::new(Plan::Indexed {
-                    data: data_plan,
-                    evidence: zones,
-                }));
+                if self.skip_runtime_zone_index && self.dynamic_zone_cols.is_empty() {
+                    rg_plans.push(data_plan);
+                } else {
+                    rg_plans.push(Arc::new(Plan::Indexed {
+                        data: data_plan,
+                        evidence: zones,
+                    }));
+                }
             }
         }
 

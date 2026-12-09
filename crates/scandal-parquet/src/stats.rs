@@ -26,18 +26,20 @@ use parquet::schema::types::ColumnDescriptor;
 use rustc_hash::FxHashMap;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::dtype::DType;
-use vortex_array::expr::BoundExpression;
+use vortex_array::expr::{BoundExpression, ExactBoundExpr};
 use vortex_array::scalar::{PValue, Scalar};
-use vortex_array::{ArrayRef, VortexSessionExecute};
+use vortex_array::{ArrayRef, ExecutionCtx, VortexSessionExecute};
 use vortex_arrow::ArrowSessionExt;
 use vortex_error::{VortexResult, vortex_err};
+use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
 use scandal::compile::{CompiledConjunct, EvidenceEvaluator, ZoneStats};
 use scandal::io::{IoLimits, IoScheduler};
 use scandal::kernel::{ProbeKey, SortOrder, ZoneKeySpan};
 use scandal::plan::{
-    AggRequest, EvidenceSource, FieldId, FieldMaskOps, IoCx, RowSet, ZoneBounds, ZoneMask,
+    AggRequest, ColMask, DynamicExprUpdates, EvidenceSource, FieldId, FieldMaskOps, IoCx, RowSet,
+    ZoneBounds, ZoneMask,
 };
 
 use super::bloom::ParquetBloomStore;
@@ -721,14 +723,100 @@ enum ColumnZoneData {
     Unavailable,
 }
 
+type StaticProofKey = (ExactBoundExpr, Option<Arc<[usize]>>, usize);
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RowGroupZoneCache {
     raw_bounds: Arc<OnceLock<ZoneBounds>>,
+    scoped_raw_bounds: Arc<RwLock<FxHashMap<Arc<[usize]>, ZoneBounds>>>,
     col_cache: Arc<RwLock<FxHashMap<FieldId, ColumnZoneData>>>,
     leaf_cache: Arc<RwLock<FxHashMap<usize, ColumnZoneData>>>,
+    static_proof_cache: Arc<RwLock<FxHashMap<StaticProofKey, Mask>>>,
 }
 
-type ResolvedWindowBounds = (ZoneBounds, Option<Arc<[Range<u64>]>>);
+#[derive(Clone, Debug)]
+struct WindowZoneMapping {
+    orig_range: Range<u64>,
+    raw_zone_idx: usize,
+}
+
+#[derive(Clone, Debug)]
+struct ResolvedWindowBounds {
+    bounds: ZoneBounds,
+    raw_len: usize,
+    window_map: Option<Arc<[WindowZoneMapping]>>,
+    all_full_raw_zones: bool,
+}
+
+impl ResolvedWindowBounds {
+    fn from_raw_and_windows(raw_bounds: ZoneBounds, windows: Option<&[Range<u64>]>) -> Self {
+        let raw_len = raw_bounds.len();
+        let Some(wins) = windows else {
+            return Self {
+                bounds: raw_bounds,
+                raw_len,
+                window_map: None,
+                all_full_raw_zones: true,
+            };
+        };
+        let mut compacted_ranges = Vec::new();
+        let mut mappings = Vec::new();
+        let mut all_full_raw_zones = true;
+        let mut compacted_cursor = 0_u64;
+
+        for win in wins {
+            if win.start >= win.end {
+                continue;
+            }
+            for z_idx in 0..raw_len {
+                let Some(raw_sub) = raw_bounds.range(z_idx) else {
+                    continue;
+                };
+                if raw_sub.end <= win.start {
+                    continue;
+                }
+                if raw_sub.start >= win.end {
+                    break;
+                }
+                let ov_start = raw_sub.start.max(win.start);
+                let ov_end = raw_sub.end.min(win.end);
+                if ov_start < ov_end {
+                    let seg_len = ov_end - ov_start;
+                    let is_full_raw_zone = ov_start == raw_sub.start && ov_end == raw_sub.end;
+                    all_full_raw_zones &= is_full_raw_zone;
+                    compacted_ranges.push(compacted_cursor..(compacted_cursor + seg_len));
+                    mappings.push(WindowZoneMapping {
+                        orig_range: ov_start..ov_end,
+                        raw_zone_idx: z_idx,
+                    });
+                    compacted_cursor = compacted_cursor.saturating_add(seg_len);
+                }
+            }
+        }
+
+        let bounds = if compacted_ranges.is_empty() {
+            ZoneBounds::Fixed {
+                zone_len: 0,
+                row_count: 0,
+            }
+        } else {
+            ZoneBounds::Ragged(Arc::from(compacted_ranges))
+        };
+        Self {
+            bounds,
+            raw_len,
+            window_map: Some(Arc::from(mappings)),
+            all_full_raw_zones,
+        }
+    }
+
+    fn orig_subrange(&self, z_idx: usize) -> Option<Range<u64>> {
+        match &self.window_map {
+            Some(m) => m.get(z_idx).map(|entry| entry.orig_range.clone()),
+            None => self.bounds.range(z_idx),
+        }
+    }
+}
 
 /// Per-RowGroup `EvidenceSource` combining ragged Parquet `ColumnIndex` page stats, RowGroup fallback
 /// stats, and Split-Block Bloom Filters (`ParquetBloomStore`).
@@ -740,6 +828,7 @@ pub struct ParquetZoneSource {
     session: VortexSession,
     bloom_store: Arc<ParquetBloomStore>,
     windows: Option<Arc<[Range<u64>]>>,
+    relevant_leaves: Option<Arc<[usize]>>,
     shared_cache: RowGroupZoneCache,
     resolved_bounds: OnceLock<ResolvedWindowBounds>,
 }
@@ -792,6 +881,7 @@ impl ParquetZoneSource {
             session,
             bloom_store,
             windows: None,
+            relevant_leaves: None,
             shared_cache,
             resolved_bounds: OnceLock::new(),
         }
@@ -848,9 +938,46 @@ impl ParquetZoneSource {
             session,
             bloom_store,
             windows: Some(Arc::from(windows)),
+            relevant_leaves: None,
             shared_cache,
             resolved_bounds: OnceLock::new(),
         }
+    }
+
+    /// Restricts ragged `OffsetIndex` elementary cut-point computation to `leaves` (sorted,
+    /// deduplicated physical Parquet leaf indices), avoiding $10\text{--}20\times$ Cartesian zone
+    /// explosion from unreferenced wide variable-length columns (e.g. 35-page `l_comment`)!
+    #[must_use]
+    pub fn with_relevant_leaves(mut self, leaves: Option<Arc<[usize]>>) -> Self {
+        self.relevant_leaves = leaves;
+        self
+    }
+
+    /// Computes the sorted, deduplicated physical Parquet leaf columns referenced by `conjuncts`
+    /// plus `extra_cols` (e.g. `dynamic_zone_cols` or `sorted_key_col`).
+    #[must_use]
+    pub fn collect_relevant_leaves(
+        schema_map: &ParquetSchemaMap,
+        metadata: &ParquetMetaData,
+        conjuncts: &[CompiledConjunct],
+        extra_cols: &[FieldId],
+    ) -> Arc<[usize]> {
+        let parquet_schema = metadata.file_metadata().schema_descr();
+        let num_cols = parquet_schema.num_columns();
+        let mut leaves = Vec::new();
+        for c in conjuncts {
+            if c.filter_cols.is_all() {
+                return Arc::from((0..num_cols).collect::<Vec<_>>());
+            }
+            leaves.extend(schema_map.expand_leaf_columns(&c.filter_cols, parquet_schema));
+        }
+        if !extra_cols.is_empty() {
+            let extra_mask = ColMask::from_indices(extra_cols.to_vec());
+            leaves.extend(schema_map.expand_leaf_columns(&extra_mask, parquet_schema));
+        }
+        leaves.sort_unstable();
+        leaves.dedup();
+        Arc::from(leaves)
     }
 
     pub(crate) fn shared_cache(&self) -> RowGroupZoneCache {
@@ -859,70 +986,74 @@ impl ParquetZoneSource {
 
     fn resolved(&self) -> &ResolvedWindowBounds {
         self.resolved_bounds.get_or_init(|| {
-            let raw_bounds = self.shared_cache.raw_bounds.get_or_init(|| {
-                Self::compute_elementary_bounds(&self.metadata, self.row_group_idx, self.rg_rows)
-            });
-            let Some(ref wins) = self.windows else {
-                return (raw_bounds.clone(), None);
+            let raw_bounds = match &self.relevant_leaves {
+                None => self
+                    .shared_cache
+                    .raw_bounds
+                    .get_or_init(|| {
+                        Self::compute_elementary_bounds(
+                            &self.metadata,
+                            self.row_group_idx,
+                            self.rg_rows,
+                            None,
+                        )
+                    })
+                    .clone(),
+                Some(leaves) => {
+                    if let Some(existing) = self.shared_cache.scoped_raw_bounds.read().get(leaves) {
+                        existing.clone()
+                    } else {
+                        let computed = Self::compute_elementary_bounds(
+                            &self.metadata,
+                            self.row_group_idx,
+                            self.rg_rows,
+                            Some(leaves.as_ref()),
+                        );
+                        let mut guard = self.shared_cache.scoped_raw_bounds.write();
+                        guard
+                            .entry(Arc::clone(leaves))
+                            .or_insert_with(|| computed.clone())
+                            .clone()
+                    }
+                }
             };
-            let mut compacted_ranges = Vec::new();
-            let mut orig_ranges = Vec::new();
-            let mut compacted_cursor = 0_u64;
-
-            for win in wins.iter() {
-                if win.start >= win.end {
-                    continue;
-                }
-                for z_idx in 0..raw_bounds.len() {
-                    let Some(raw_sub) = raw_bounds.range(z_idx) else {
-                        continue;
-                    };
-                    if raw_sub.end <= win.start {
-                        continue;
-                    }
-                    if raw_sub.start >= win.end {
-                        break;
-                    }
-                    let ov_start = raw_sub.start.max(win.start);
-                    let ov_end = raw_sub.end.min(win.end);
-                    if ov_start < ov_end {
-                        let seg_len = ov_end - ov_start;
-                        compacted_ranges.push(compacted_cursor..(compacted_cursor + seg_len));
-                        orig_ranges.push(ov_start..ov_end);
-                        compacted_cursor = compacted_cursor.saturating_add(seg_len);
-                    }
-                }
-            }
-
-            let bounds = if compacted_ranges.is_empty() {
-                ZoneBounds::Fixed {
-                    zone_len: 0,
-                    row_count: 0,
-                }
-            } else {
-                ZoneBounds::Ragged(Arc::from(compacted_ranges))
-            };
-            (bounds, Some(Arc::from(orig_ranges)))
+            ResolvedWindowBounds::from_raw_and_windows(raw_bounds, self.windows.as_deref())
         })
     }
 
     #[inline]
     fn bounds_ref(&self) -> &ZoneBounds {
-        &self.resolved().0
+        &self.resolved().bounds
     }
 
     fn orig_subrange(&self, z_idx: usize) -> Option<Range<u64>> {
-        let (bounds, orig) = self.resolved();
-        match orig {
-            Some(o) => o.get(z_idx).cloned(),
-            None => bounds.range(z_idx),
+        self.resolved().orig_subrange(z_idx)
+    }
+
+    fn project_raw_proof_mask(&self, raw_mask: &Mask, res: &ResolvedWindowBounds) -> Option<Mask> {
+        let Some(ref mappings) = res.window_map else {
+            return (raw_mask.len() == res.bounds.len()).then(|| raw_mask.clone());
+        };
+        if !res.all_full_raw_zones {
+            return None;
         }
+        let n = mappings.len();
+        if raw_mask.all_false() {
+            return Some(Mask::new_false(n));
+        }
+        if raw_mask.all_true() {
+            return Some(Mask::new_true(n));
+        }
+        Some(Mask::from_iter(mappings.iter().map(|m| {
+            m.raw_zone_idx < raw_mask.len() && raw_mask.value(m.raw_zone_idx)
+        })))
     }
 
     fn compute_elementary_bounds(
         metadata: &ParquetMetaData,
         row_group_idx: usize,
         rg_rows: u64,
+        only_leaves: Option<&[usize]>,
     ) -> ZoneBounds {
         if rg_rows == 0 {
             return ZoneBounds::Fixed {
@@ -938,9 +1069,9 @@ impl ParquetZoneSource {
         };
         let num_cols = metadata.file_metadata().schema_descr().num_columns();
         let mut cuts = Vec::new();
-        for leaf_idx in 0..num_cols {
-            if page_index.column_index(row_group_idx, leaf_idx).is_none() {
-                continue;
+        let mut push_leaf_cuts = |leaf_idx: usize| {
+            if leaf_idx >= num_cols || page_index.column_index(row_group_idx, leaf_idx).is_none() {
+                return;
             }
             if let Some(off_idx) = page_index.offset_index(row_group_idx, leaf_idx)
                 && let Some(ranges) =
@@ -949,6 +1080,18 @@ impl ParquetZoneSource {
                 for r in ranges.iter() {
                     cuts.push(r.start);
                     cuts.push(r.end);
+                }
+            }
+        };
+        match only_leaves {
+            Some(leaves) => {
+                for &leaf_idx in leaves {
+                    push_leaf_cuts(leaf_idx);
+                }
+            }
+            None => {
+                for leaf_idx in 0..num_cols {
+                    push_leaf_cuts(leaf_idx);
                 }
             }
         }
@@ -1154,16 +1297,133 @@ impl ParquetZoneSource {
             ColumnZoneData::Unavailable => None,
             ColumnZoneData::RowGroup(st) => Some(Self::project_to_subrange(st, sub_len, rg_rows)),
             ColumnZoneData::Pages { ranges, stats } => {
-                // Binary search for the unique page containing `sub.start`.
-                let idx = ranges.partition_point(|r| r.end <= sub.start);
-                let page_range = ranges.get(idx)?;
-                if sub.start < page_range.start || sub.end > page_range.end {
+                if sub_len == 0 {
                     return None;
                 }
-                let page_len = page_range.end.saturating_sub(page_range.start);
-                Some(Self::project_to_subrange(&stats[idx], sub_len, page_len))
+                // Binary search for the first page overlapping `sub.start`.
+                let idx = ranges.partition_point(|r| r.end <= sub.start);
+                let page_range = ranges.get(idx)?;
+                if sub.start < page_range.start {
+                    return None;
+                }
+                if sub.end <= page_range.end {
+                    let page_len = page_range.end.saturating_sub(page_range.start);
+                    return Some(Self::project_to_subrange(&stats[idx], sub_len, page_len));
+                }
+                Self::merge_multi_page_subrange(ranges, stats, idx, sub)
             }
         }
+    }
+
+    fn merge_multi_page_subrange(
+        ranges: &[Range<u64>],
+        stats: &[ZoneStats],
+        start_idx: usize,
+        sub: &Range<u64>,
+    ) -> Option<ZoneStats> {
+        let mut cursor = sub.start;
+        let mut p = start_idx;
+        let mut min_acc: Option<Scalar> = None;
+        let mut max_acc: Option<Scalar> = None;
+        let mut has_non_null_slice = false;
+        let mut min_valid = true;
+        let mut max_valid = true;
+        let mut null_sum: Option<u64> = Some(0);
+        let mut nan_sum: Option<u64> = Some(0);
+        let mut all_exact = true;
+
+        while cursor < sub.end {
+            let r = ranges.get(p)?;
+            if r.start > cursor || r.end <= cursor {
+                return None;
+            }
+            let ov_end = r.end.min(sub.end);
+            let ov_len = ov_end.saturating_sub(cursor);
+            let page_len = r.end.saturating_sub(r.start);
+            let proj = Self::project_to_subrange(stats.get(p)?, ov_len, page_len);
+
+            null_sum = match (null_sum, proj.null_count) {
+                (Some(a), Some(b)) => a.checked_add(b),
+                _ => None,
+            };
+            nan_sum = match (nan_sum, proj.nan_count) {
+                (Some(a), Some(b)) => a.checked_add(b),
+                _ => None,
+            };
+
+            let slice_all_null = proj.null_count == Some(ov_len);
+            if !slice_all_null {
+                has_non_null_slice = true;
+                all_exact &= proj.is_exact;
+                match proj.lower_bound() {
+                    Some(lb) => {
+                        let s = lb.into_scalar();
+                        min_acc = match min_acc {
+                            None => Some(s),
+                            Some(cur) => match s.partial_cmp(&cur) {
+                                Some(std::cmp::Ordering::Less) => Some(s),
+                                Some(_) => Some(cur),
+                                None => {
+                                    min_valid = false;
+                                    None
+                                }
+                            },
+                        };
+                    }
+                    None => {
+                        min_valid = false;
+                        min_acc = None;
+                    }
+                }
+                match proj.upper_bound() {
+                    Some(ub) => {
+                        let s = ub.into_scalar();
+                        max_acc = match max_acc {
+                            None => Some(s),
+                            Some(cur) => match s.partial_cmp(&cur) {
+                                Some(std::cmp::Ordering::Greater) => Some(s),
+                                Some(_) => Some(cur),
+                                None => {
+                                    max_valid = false;
+                                    None
+                                }
+                            },
+                        };
+                    }
+                    None => {
+                        max_valid = false;
+                        max_acc = None;
+                    }
+                }
+            }
+
+            cursor = ov_end;
+            p += 1;
+        }
+
+        let final_min = if min_valid && has_non_null_slice {
+            min_acc
+        } else {
+            None
+        };
+        let final_max = if max_valid && has_non_null_slice {
+            max_acc
+        } else {
+            None
+        };
+        let final_exact = if has_non_null_slice {
+            all_exact && final_min.is_some() && final_max.is_some()
+        } else {
+            null_sum == Some(sub.end.saturating_sub(sub.start))
+        };
+
+        Some(ZoneStats {
+            min: final_min,
+            max: final_max,
+            null_count: null_sum,
+            nan_count: nan_sum,
+            is_exact: final_exact,
+        })
     }
 
     fn project_to_subrange(parent: &ZoneStats, sub_len: u64, parent_len: u64) -> ZoneStats {
@@ -1377,6 +1637,68 @@ impl EvidenceSource for ParquetZoneSource {
         self.bounds_ref().clone()
     }
 
+    fn try_cached_proof(&self, proof: &BoundExpression, bounds: &ZoneBounds) -> Option<Mask> {
+        if DynamicExprUpdates::new(proof).is_some() {
+            return None;
+        }
+        let res = self.resolved();
+        if bounds.len() != res.bounds.len() || !res.all_full_raw_zones {
+            return None;
+        }
+        let key = (
+            ExactBoundExpr(proof.clone()),
+            self.relevant_leaves.clone(),
+            res.raw_len,
+        );
+        let guard = self.shared_cache.static_proof_cache.read();
+        let raw_mask = guard.get(&key)?;
+        self.project_raw_proof_mask(raw_mask, res)
+    }
+
+    fn eval_proof_cached<'a>(
+        &'a self,
+        proof: &'a BoundExpression,
+        bounds: &'a ZoneBounds,
+        io: &'a mut IoCx<'_>,
+        ctx: &'a mut ExecutionCtx,
+    ) -> Option<BoxFuture<'a, VortexResult<Option<Mask>>>> {
+        if DynamicExprUpdates::new(proof).is_some() {
+            return None;
+        }
+        let res = self.resolved();
+        if bounds.len() != res.bounds.len() {
+            return None;
+        }
+        if let Some(cached) = self.try_cached_proof(proof, bounds) {
+            return Some(Box::pin(async move { Ok(Some(cached)) }));
+        }
+        if self.windows.is_some() {
+            return None;
+        }
+        Some(Box::pin(async move {
+            let key = (
+                ExactBoundExpr(proof.clone()),
+                self.relevant_leaves.clone(),
+                res.raw_len,
+            );
+            if let Some(cached) = self
+                .shared_cache
+                .static_proof_cache
+                .read()
+                .get(&key)
+                .cloned()
+            {
+                return Ok(Some(cached));
+            }
+            let mask = EvidenceEvaluator::eval_proof_uncached(proof, self, bounds, io, ctx).await?;
+            self.shared_cache
+                .static_proof_cache
+                .write()
+                .insert(key, mask.clone());
+            Ok(Some(mask))
+        }))
+    }
+
     fn bind_zone_stat(
         &self,
         input: &BoundExpression,
@@ -1494,23 +1816,65 @@ impl EvidenceSource for ParquetZoneSource {
 /// Per-column `EvidenceSource` view into a shared [`ParquetZoneSource`] for dynamic mid-scan
 /// single-column zone pruning inside `Plan::Struct` (matching Vortex per-column `ZonedLayout`s
 /// even when worker lookahead scouts past the outer RowGroup `Plan::Indexed`).
-#[derive(Debug)]
+///
+/// Computes its `ZoneBounds` strictly from `col`'s own page boundaries (not a 16-column Cartesian
+/// union) so dynamic mid-scan probes evaluate `<= P_col` zones instead of `~100`!
 pub struct ParquetColumnZoneSource {
     parent: Arc<ParquetZoneSource>,
     col: FieldId,
+    resolved_bounds: OnceLock<ResolvedWindowBounds>,
+}
+
+impl std::fmt::Debug for ParquetColumnZoneSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ParquetColumnZoneSource")
+            .field("col", &self.col)
+            .field("num_zones", &self.bounds_ref().len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl ParquetColumnZoneSource {
     /// Creates a single-column `EvidenceSource` sharing `parent`'s cached RowGroup/Page stats.
     #[must_use]
     pub const fn new(parent: Arc<ParquetZoneSource>, col: FieldId) -> Self {
-        Self { parent, col }
+        Self {
+            parent,
+            col,
+            resolved_bounds: OnceLock::new(),
+        }
+    }
+
+    fn resolved(&self) -> &ResolvedWindowBounds {
+        self.resolved_bounds.get_or_init(|| {
+            let leaves: Vec<usize> = self
+                .parent
+                .schema_map
+                .leaf_range(self.col)
+                .map_or_else(Vec::new, Iterator::collect);
+            let raw_bounds = ParquetZoneSource::compute_elementary_bounds(
+                &self.parent.metadata,
+                self.parent.row_group_idx,
+                self.parent.rg_rows,
+                Some(&leaves),
+            );
+            ResolvedWindowBounds::from_raw_and_windows(raw_bounds, self.parent.windows.as_deref())
+        })
+    }
+
+    #[inline]
+    fn bounds_ref(&self) -> &ZoneBounds {
+        &self.resolved().bounds
+    }
+
+    fn orig_subrange(&self, z_idx: usize) -> Option<Range<u64>> {
+        self.resolved().orig_subrange(z_idx)
     }
 }
 
 impl EvidenceSource for ParquetColumnZoneSource {
     fn zone_bounds(&self) -> ZoneBounds {
-        self.parent.zone_bounds()
+        self.bounds_ref().clone()
     }
 
     fn bind_zone_stat(
@@ -1527,7 +1891,7 @@ impl EvidenceSource for ParquetColumnZoneSource {
         if matches!(data, ColumnZoneData::Unavailable) {
             return Box::pin(async { Ok(None) });
         }
-        let bounds = self.parent.bounds_ref();
+        let bounds = self.bounds_ref();
         let nzones = bounds.len();
         let mut zones = Vec::with_capacity(nzones);
         for z_idx in 0..nzones {
@@ -1535,7 +1899,7 @@ impl EvidenceSource for ParquetColumnZoneSource {
                 zones.push(None);
                 continue;
             };
-            let orig_sub = self.parent.orig_subrange(z_idx).unwrap_or(compacted_sub);
+            let orig_sub = self.orig_subrange(z_idx).unwrap_or(compacted_sub);
             zones.push(ParquetZoneSource::stats_for_subrange(
                 &data,
                 &orig_sub,

@@ -1072,19 +1072,365 @@ impl PlainDecoder {
             "Decimal FIXED_LEN_BYTE_ARRAY width {width} out of 1..=32 range"
         );
         let validity = page_valid.to_vortex_validity(nullable);
-        if dec_dt.canonical_values_type() == DecimalType::I256 {
-            let vals: Vec<i256> = raw_bytes
-                .chunks_exact(width)
-                .map(Self::be_twos_complement_to_i256)
-                .collect();
-            let buf = Self::scatter_slice(&vals, page_valid);
-            // SAFETY: `buf` has canonical `i256` type and matching `validity` length.
-            return Ok(unsafe { DecimalArray::new_unchecked(buf, dec_dt, validity) }.into_array());
+        match dec_dt.canonical_values_type() {
+            DecimalType::I32 if width <= 4 => {
+                let mut out = BufferMut::<i32>::with_capacity(page_valid.logical_len());
+                Self::append_be_bytes_to_i32_scattered(raw_bytes, width, page_valid, &mut out)?;
+                // SAFETY: `out` has canonical `i32` type and matching `validity` length.
+                return Ok(
+                    unsafe { DecimalArray::new_unchecked(out.freeze(), dec_dt, validity) }
+                        .into_array(),
+                );
+            }
+            DecimalType::I64 if width <= 8 => {
+                let mut out = BufferMut::<i64>::with_capacity(page_valid.logical_len());
+                Self::append_be_bytes_to_i64_scattered(raw_bytes, width, page_valid, &mut out)?;
+                // SAFETY: `out` has canonical `i64` type and matching `validity` length.
+                return Ok(
+                    unsafe { DecimalArray::new_unchecked(out.freeze(), dec_dt, validity) }
+                        .into_array(),
+                );
+            }
+            DecimalType::I128 if width <= 16 => {
+                let mut out = BufferMut::<i128>::with_capacity(page_valid.logical_len());
+                Self::append_be_bytes_to_i128_scattered(raw_bytes, width, page_valid, &mut out)?;
+                // SAFETY: `out` has canonical `i128` type and matching `validity` length.
+                return Ok(
+                    unsafe { DecimalArray::new_unchecked(out.freeze(), dec_dt, validity) }
+                        .into_array(),
+                );
+            }
+            DecimalType::I256 => {
+                let vals: Vec<i256> = raw_bytes
+                    .chunks_exact(width)
+                    .map(Self::be_twos_complement_to_i256)
+                    .collect();
+                let buf = Self::scatter_slice(&vals, page_valid);
+                // SAFETY: `buf` has canonical `i256` type and matching `validity` length.
+                return Ok(
+                    unsafe { DecimalArray::new_unchecked(buf, dec_dt, validity) }.into_array(),
+                );
+            }
+            _ => {}
         }
         let iter = raw_bytes
             .chunks_exact(width)
             .map(Self::be_twos_complement_to_i128);
         Self::build_decimal_from_i128_iter(iter, page_valid, dec_dt, validity)
+    }
+
+    /// Direct `width <= 4` big-endian two's-complement -> `i32` without widening to `i128`!
+    #[inline(always)]
+    pub(crate) fn be_twos_complement_to_i32_const<const W: usize>(b: &[u8; W]) -> i32 {
+        match W {
+            1 => i32::from(b[0].cast_signed()),
+            2 => i32::from(i16::from_be_bytes([b[0], b[1]])),
+            3 => {
+                let v = (u32::from(b[0]) << 24) | (u32::from(b[1]) << 16) | (u32::from(b[2]) << 8);
+                v.cast_signed() >> 8
+            }
+            4 => i32::from_be_bytes([b[0], b[1], b[2], b[3]]),
+            _ => 0,
+        }
+    }
+
+    /// Direct `width <= 8` big-endian two's-complement -> `i64` (e.g. TPC-H `Decimal(15, 2)`
+    /// `FIXED_LEN_BYTE_ARRAY(7)`) using 1 shift-sign-extend without widening to `i128`!
+    #[inline(always)]
+    pub(crate) fn be_twos_complement_to_i64_const<const W: usize>(b: &[u8; W]) -> i64 {
+        match W {
+            1 => i64::from(b[0].cast_signed()),
+            2 => i64::from(i16::from_be_bytes([b[0], b[1]])),
+            3 => {
+                let v = (u32::from(b[0]) << 24) | (u32::from(b[1]) << 16) | (u32::from(b[2]) << 8);
+                i64::from(v.cast_signed() >> 8)
+            }
+            4 => i64::from(i32::from_be_bytes([b[0], b[1], b[2], b[3]])),
+            5 => {
+                let hi = u64::from(u32::from_be_bytes([b[0], b[1], b[2], b[3]])) << 32;
+                let lo = u64::from(b[4]) << 24;
+                (hi | lo).cast_signed() >> 24
+            }
+            6 => {
+                let hi = u64::from(u32::from_be_bytes([b[0], b[1], b[2], b[3]])) << 32;
+                let lo = u64::from(u16::from_be_bytes([b[4], b[5]])) << 16;
+                (hi | lo).cast_signed() >> 16
+            }
+            7 => {
+                let hi = u64::from(u32::from_be_bytes([b[0], b[1], b[2], b[3]])) << 32;
+                let lo = (u64::from(b[4]) << 24) | (u64::from(b[5]) << 16) | (u64::from(b[6]) << 8);
+                (hi | lo).cast_signed() >> 8
+            }
+            8 => i64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+            _ => 0,
+        }
+    }
+
+    /// Appends `count` all-present big-endian two's-complement decimals (`width in 1..=4`) into `out`.
+    pub(crate) fn append_be_bytes_to_i32_all_present(
+        raw: &[u8],
+        width: usize,
+        count: usize,
+        out: &mut BufferMut<i32>,
+    ) -> VortexResult<()> {
+        let need = count
+            .checked_mul(width)
+            .ok_or_else(|| vortex_err!("Decimal FIXED_LEN_BYTE_ARRAY byte_len overflow"))?;
+        vortex_ensure!(
+            raw.len() >= need,
+            "Truncated Decimal FIXED_LEN_BYTE_ARRAY({width}) page: need {need}, have {}",
+            raw.len()
+        );
+        let base_len = out.len();
+        out.reserve(count);
+        let dst = &mut out.spare_capacity_mut()[..count];
+        macro_rules! loop_w {
+            ($w:literal) => {{
+                let (chunks, _) = raw[..need].as_chunks::<$w>();
+                for (slot, chunk) in dst.iter_mut().zip(chunks.iter()) {
+                    slot.write(Self::be_twos_complement_to_i32_const::<$w>(chunk));
+                }
+            }};
+        }
+        match width {
+            1 => loop_w!(1),
+            2 => loop_w!(2),
+            3 => loop_w!(3),
+            4 => loop_w!(4),
+            _ => vortex_bail!("Invalid DecimalType::I32 FIXED_LEN_BYTE_ARRAY width {width}"),
+        }
+        // SAFETY: all `count` slots in `dst` were initialized above.
+        unsafe { out.set_len(base_len + count) };
+        Ok(())
+    }
+
+    /// Appends `count` all-present big-endian two's-complement decimals (`width in 1..=8`) into `out`.
+    pub(crate) fn append_be_bytes_to_i64_all_present(
+        raw: &[u8],
+        width: usize,
+        count: usize,
+        out: &mut BufferMut<i64>,
+    ) -> VortexResult<()> {
+        let need = count
+            .checked_mul(width)
+            .ok_or_else(|| vortex_err!("Decimal FIXED_LEN_BYTE_ARRAY byte_len overflow"))?;
+        vortex_ensure!(
+            raw.len() >= need,
+            "Truncated Decimal FIXED_LEN_BYTE_ARRAY({width}) page: need {need}, have {}",
+            raw.len()
+        );
+        let base_len = out.len();
+        out.reserve(count);
+        let dst = &mut out.spare_capacity_mut()[..count];
+        macro_rules! loop_w {
+            ($w:literal) => {{
+                let (chunks, _) = raw[..need].as_chunks::<$w>();
+                for (slot, chunk) in dst.iter_mut().zip(chunks.iter()) {
+                    slot.write(Self::be_twos_complement_to_i64_const::<$w>(chunk));
+                }
+            }};
+        }
+        match width {
+            1 => loop_w!(1),
+            2 => loop_w!(2),
+            3 => loop_w!(3),
+            4 => loop_w!(4),
+            5 => loop_w!(5),
+            6 => loop_w!(6),
+            7 => loop_w!(7),
+            8 => loop_w!(8),
+            _ => vortex_bail!("Invalid DecimalType::I64 FIXED_LEN_BYTE_ARRAY width {width}"),
+        }
+        // SAFETY: all `count` slots in `dst` were initialized above.
+        unsafe { out.set_len(base_len + count) };
+        Ok(())
+    }
+
+    /// Appends `count` all-present big-endian two's-complement decimals (`width in 1..=16`) into `out`.
+    pub(crate) fn append_be_bytes_to_i128_all_present(
+        raw: &[u8],
+        width: usize,
+        count: usize,
+        out: &mut BufferMut<i128>,
+    ) -> VortexResult<()> {
+        let need = count
+            .checked_mul(width)
+            .ok_or_else(|| vortex_err!("Decimal FIXED_LEN_BYTE_ARRAY byte_len overflow"))?;
+        vortex_ensure!(
+            raw.len() >= need,
+            "Truncated Decimal FIXED_LEN_BYTE_ARRAY({width}) page: need {need}, have {}",
+            raw.len()
+        );
+        let base_len = out.len();
+        out.reserve(count);
+        let dst = &mut out.spare_capacity_mut()[..count];
+        if width <= 8 {
+            macro_rules! loop_w8 {
+                ($w:literal) => {{
+                    let (chunks, _) = raw[..need].as_chunks::<$w>();
+                    for (slot, chunk) in dst.iter_mut().zip(chunks.iter()) {
+                        slot.write(i128::from(Self::be_twos_complement_to_i64_const::<$w>(
+                            chunk,
+                        )));
+                    }
+                }};
+            }
+            match width {
+                1 => loop_w8!(1),
+                2 => loop_w8!(2),
+                3 => loop_w8!(3),
+                4 => loop_w8!(4),
+                5 => loop_w8!(5),
+                6 => loop_w8!(6),
+                7 => loop_w8!(7),
+                8 => loop_w8!(8),
+                _ => vortex_bail!("Invalid Decimal FIXED_LEN_BYTE_ARRAY width {width}"),
+            }
+        } else if width == 16 {
+            let (chunks, _) = raw[..need].as_chunks::<16>();
+            for (slot, chunk) in dst.iter_mut().zip(chunks.iter()) {
+                slot.write(i128::from_be_bytes(*chunk));
+            }
+        } else {
+            for (slot, chunk) in dst.iter_mut().zip(raw[..need].chunks_exact(width)) {
+                slot.write(Self::be_twos_complement_to_i128(chunk));
+            }
+        }
+        // SAFETY: all `count` slots in `dst` were initialized above.
+        unsafe { out.set_len(base_len + count) };
+        Ok(())
+    }
+
+    fn append_be_bytes_to_i32_scattered(
+        raw_bytes: &[u8],
+        width: usize,
+        page_valid: &PageValidity,
+        out: &mut BufferMut<i32>,
+    ) -> VortexResult<()> {
+        match page_valid {
+            PageValidity::NonNullable(n) | PageValidity::AllValid(n) => {
+                Self::append_be_bytes_to_i32_all_present(raw_bytes, width, *n, out)
+            }
+            PageValidity::Nullable {
+                valid,
+                present_count,
+            } => {
+                if *present_count == valid.len() {
+                    return Self::append_be_bytes_to_i32_all_present(
+                        raw_bytes,
+                        width,
+                        valid.len(),
+                        out,
+                    );
+                }
+                let mut present = BufferMut::<i32>::with_capacity(*present_count);
+                Self::append_be_bytes_to_i32_all_present(
+                    raw_bytes,
+                    width,
+                    *present_count,
+                    &mut present,
+                )?;
+                let p_slice = present.as_slice();
+                let mut p_idx = 0usize;
+                for &is_v in valid {
+                    if is_v {
+                        out.push(p_slice[p_idx]);
+                        p_idx += 1;
+                    } else {
+                        out.push(0);
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn append_be_bytes_to_i64_scattered(
+        raw_bytes: &[u8],
+        width: usize,
+        page_valid: &PageValidity,
+        out: &mut BufferMut<i64>,
+    ) -> VortexResult<()> {
+        match page_valid {
+            PageValidity::NonNullable(n) | PageValidity::AllValid(n) => {
+                Self::append_be_bytes_to_i64_all_present(raw_bytes, width, *n, out)
+            }
+            PageValidity::Nullable {
+                valid,
+                present_count,
+            } => {
+                if *present_count == valid.len() {
+                    return Self::append_be_bytes_to_i64_all_present(
+                        raw_bytes,
+                        width,
+                        valid.len(),
+                        out,
+                    );
+                }
+                let mut present = BufferMut::<i64>::with_capacity(*present_count);
+                Self::append_be_bytes_to_i64_all_present(
+                    raw_bytes,
+                    width,
+                    *present_count,
+                    &mut present,
+                )?;
+                let p_slice = present.as_slice();
+                let mut p_idx = 0usize;
+                for &is_v in valid {
+                    if is_v {
+                        out.push(p_slice[p_idx]);
+                        p_idx += 1;
+                    } else {
+                        out.push(0);
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn append_be_bytes_to_i128_scattered(
+        raw_bytes: &[u8],
+        width: usize,
+        page_valid: &PageValidity,
+        out: &mut BufferMut<i128>,
+    ) -> VortexResult<()> {
+        match page_valid {
+            PageValidity::NonNullable(n) | PageValidity::AllValid(n) => {
+                Self::append_be_bytes_to_i128_all_present(raw_bytes, width, *n, out)
+            }
+            PageValidity::Nullable {
+                valid,
+                present_count,
+            } => {
+                if *present_count == valid.len() {
+                    return Self::append_be_bytes_to_i128_all_present(
+                        raw_bytes,
+                        width,
+                        valid.len(),
+                        out,
+                    );
+                }
+                let mut present = BufferMut::<i128>::with_capacity(*present_count);
+                Self::append_be_bytes_to_i128_all_present(
+                    raw_bytes,
+                    width,
+                    *present_count,
+                    &mut present,
+                )?;
+                let p_slice = present.as_slice();
+                let mut p_idx = 0usize;
+                for &is_v in valid {
+                    if is_v {
+                        out.push(p_slice[p_idx]);
+                        p_idx += 1;
+                    } else {
+                        out.push(0);
+                    }
+                }
+                Ok(())
+            }
+        }
     }
 
     #[inline]

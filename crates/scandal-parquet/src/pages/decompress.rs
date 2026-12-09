@@ -182,6 +182,7 @@ impl PageRangePlanner {
             raw_ranges.push(chunk_range.start..first_data_off);
         }
 
+        let mut added_data_page = false;
         let mut run_cursor = 0usize;
         for (p_idx, loc) in locs.iter().enumerate() {
             let p_row_start = u64::try_from(loc.first_row_index).unwrap_or(0);
@@ -200,17 +201,24 @@ impl PageRangePlanner {
                 let b_start = u64::try_from(loc.offset).unwrap_or(0);
                 let b_len = u64::try_from(loc.compressed_page_size).unwrap_or(0);
                 let b_end = b_start.saturating_add(b_len);
-                // Keep canonical per-page `Range<u64>` keys so narrowed `RowSet` subsets always
-                // hit existing `ReadBuffers` entries; `IoScheduler` coalesces adjacent pages physically!
-                raw_ranges.push(b_start..b_end);
+                if b_start < b_end {
+                    added_data_page = true;
+                    // Coalesce adjacent contiguous page byte ranges (`prev.end == b_start`) into
+                    // a single `Range<u64>` so scanning a 35-page column issues 1 `ReadTarget`
+                    // instead of 35!
+                    if let Some(last) = raw_ranges.last_mut()
+                        && last.end == b_start
+                    {
+                        last.end = b_end;
+                    } else {
+                        raw_ranges.push(b_start..b_end);
+                    }
+                }
             }
         }
 
         // If no data pages overlapped, drop any speculative dictionary range too!
-        if include_dictionary
-            && raw_ranges.len() == 1
-            && raw_ranges[0] == (chunk_range.start..first_data_off)
-        {
+        if !added_data_page {
             raw_ranges.clear();
         }
         Ok(raw_ranges)

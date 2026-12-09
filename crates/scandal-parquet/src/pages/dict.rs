@@ -10,7 +10,7 @@ use parquet::basic::{Encoding, Type as PhysicalType};
 use parquet::column::page::Page;
 use parquet::schema::types::ColumnDescPtr;
 use vortex_array::arrays::varbinview::BinaryView;
-use vortex_array::arrays::{DictArray, PrimitiveArray, VarBinViewArray};
+use vortex_array::arrays::{DictArray, PrimitiveArray, VarBinView, VarBinViewArray};
 use vortex_array::dtype::{DType, Nullability};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, IntoArray};
@@ -65,6 +65,67 @@ impl DecodedDictValues {
         match self {
             Self::Ready { array, .. } => Some(array),
             Self::DeferredUtf8 { .. } => None,
+        }
+    }
+
+    /// Returns `true` iff [`Self::resolve_values_for_codes`] requires the list of referenced
+    /// `present_codes` (`DeferredUtf8` whose entries have not yet all passed UTF-8 validation).
+    #[inline]
+    #[must_use]
+    pub fn needs_present_codes_for_validation(&self) -> bool {
+        match self {
+            Self::Ready { .. } => false,
+            Self::DeferredUtf8 {
+                views,
+                all_utf8_validated,
+                ..
+            } => !views.is_empty() && !all_utf8_validated.load(Ordering::Acquire),
+        }
+    }
+
+    /// Returns `(views, optional_backing_buffer_0)` when all dictionary entries are valid
+    /// `BinaryView`s (covering both validated `DeferredUtf8` and `Ready` `DType::Binary`
+    /// `VarBinViewArray`s with `<= 1` host backing buffer).
+    #[must_use]
+    pub fn try_all_valid_views(&self) -> Option<(Buffer<BinaryView>, Option<ByteBuffer>)> {
+        match self {
+            Self::Ready { array, logical_len } => {
+                let vbv = array.as_opt::<VarBinView>()?;
+                let bufs = vbv.data_buffers();
+                if bufs.len() > 1 {
+                    return None;
+                }
+                let backing_0 = match bufs.first() {
+                    Some(h) => Some(h.as_host_opt()?.clone()),
+                    None => None,
+                };
+                let views = vbv.views();
+                if *logical_len > views.len() {
+                    return None;
+                }
+                Some((Buffer::copy_from(&views[..*logical_len]), backing_0))
+            }
+            Self::DeferredUtf8 {
+                raw_bytes,
+                backing,
+                views,
+                all_utf8_validated,
+                ..
+            } => {
+                let dict_len = views.len();
+                if dict_len == 0 {
+                    return Some((views.clone(), backing.first().cloned()));
+                }
+                if all_utf8_validated.load(Ordering::Acquire) {
+                    return Some((views.clone(), backing.first().cloned()));
+                }
+                if PlainDecoder::validate_plain_utf8(raw_bytes, dict_len).is_ok() {
+                    all_utf8_validated.store(true, Ordering::Release);
+                    Some((views.clone(), backing.first().cloned()))
+                } else {
+                    None
+                }
+            }
         }
     }
 
@@ -354,18 +415,7 @@ impl ParquetDictDecoder {
             let (&bit_width, code_stream) = encoded_codes.split_first().ok_or_else(|| {
                 vortex_err!("Empty Parquet dictionary code stream (missing bit_width)")
             })?;
-            let decoded = HybridRleDecoder::decode_u32(code_stream, bit_width, present)?;
-            let dict_len = dict.len();
-            vortex_ensure!(
-                decoded
-                    .as_slice()
-                    .iter()
-                    .copied()
-                    .max()
-                    .is_none_or(|max_c| (max_c as usize) < dict_len),
-                "Parquet dictionary code exceeds dictionary length {dict_len}"
-            );
-            decoded
+            HybridRleDecoder::decode_u32_checked(code_stream, bit_width, present, Some(dict.len()))?
         };
 
         let values = dict.resolve_values_for_codes(present_codes.as_slice())?;
@@ -404,19 +454,7 @@ impl ParquetDictDecoder {
             let (&bit_width, code_stream) = encoded_codes
                 .split_first()
                 .ok_or_else(|| vortex_err!("Empty Parquet dictionary code stream"))?;
-            let decoded = HybridRleDecoder::decode_u32(code_stream, bit_width, present)?;
-            if let Some(d_len) = dict_len {
-                vortex_ensure!(
-                    decoded
-                        .as_slice()
-                        .iter()
-                        .copied()
-                        .max()
-                        .is_none_or(|max_c| (max_c as usize) < d_len),
-                    "Parquet dictionary code exceeds dictionary length {d_len}"
-                );
-            }
-            decoded
+            HybridRleDecoder::decode_u32_checked(code_stream, bit_width, present, dict_len)?
         };
         let validity = page_valid.to_vortex_validity(nullable_codes);
         let codes_buf = PlainDecoder::scatter_slice(present_codes.as_slice(), &page_valid);

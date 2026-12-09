@@ -21,18 +21,21 @@ use parquet::file::page_index::offset_index::PageLocation;
 use parquet::schema::types::ColumnDescPtr;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::chunked::ChunkedArrayExt;
+use vortex_array::arrays::decimal::DecimalArrayExt;
 use vortex_array::arrays::dict::DictArraySlotsExt;
+use vortex_array::arrays::extension::ExtensionArrayExt;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::arrays::slice::SliceArraySlotsExt;
 use vortex_array::arrays::varbin::{VarBinArrayExt, VarBinArraySlotsExt};
 use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::arrays::{
-    BoolArray, Chunked, ChunkedArray, Dict, DictArray, ExtensionArray, Primitive, PrimitiveArray,
-    Slice, VarBin, VarBinViewArray,
+    BoolArray, Chunked, ChunkedArray, Decimal, DecimalArray, Dict, DictArray, Extension,
+    ExtensionArray, Primitive, PrimitiveArray, Slice, VarBin, VarBinViewArray,
 };
 #[allow(deprecated)]
 use vortex_array::builders::builder_with_capacity;
-use vortex_array::dtype::{DType, Nullability, PType};
+use vortex_array::dtype::extension::ExtDTypeRef;
+use vortex_array::dtype::{DType, DecimalDType, DecimalType, Nullability, PType};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, IntoArray};
 use vortex_buffer::{BitBuffer, BitBufferMut, Buffer, BufferMut, ByteBuffer};
@@ -84,29 +87,25 @@ impl PendingVarBinView {
         out_chunks: &mut Vec<ArrayRef>,
     ) -> VortexResult<bool> {
         if !page_valid.is_all_present() {
-            return Ok(false);
+            let len = page_valid.logical_len();
+            let full_run = 0..len;
+            return self.try_append_dict_selected_runs(
+                encoded_codes,
+                page_valid,
+                std::slice::from_ref(&full_run),
+                dict,
+                out_chunks,
+            );
         }
         let present = page_valid.present_count();
         if present == 0 {
             return Ok(true);
         }
 
-        let (dict_views, dict_backing): (&[BinaryView], Option<&ByteBuffer>) =
-            if let Some((views, backing)) = dict.try_all_valid_utf8_views() {
-                (views, backing.first())
-            } else {
-                return Ok(false);
-            };
-
-        if !self.dict_backing_registered {
-            if !self.buffers.is_empty() {
-                self.flush_into(out_chunks);
-            }
-            if let Some(b0) = dict_backing {
-                self.buffers.push(b0.clone());
-            }
-            self.dict_backing_registered = true;
-        }
+        let Some((dict_views, backing_0)) = dict.try_all_valid_views() else {
+            return Ok(false);
+        };
+        self.ensure_dict_backing(backing_0, out_chunks);
 
         let (&bit_width, code_stream) = encoded_codes
             .split_first()
@@ -115,12 +114,70 @@ impl PendingVarBinView {
             code_stream,
             bit_width,
             present,
-            dict_views,
+            dict_views.as_slice(),
             &mut self.views,
         )?;
         self.append_validity(page_valid);
         self.logical_len += present;
         Ok(true)
+    }
+
+    fn try_append_dict_selected_runs(
+        &mut self,
+        encoded_codes: &Bytes,
+        page_valid: &PageValidity,
+        local_runs: &[Range<usize>],
+        dict: &DecodedDictValues,
+        out_chunks: &mut Vec<ArrayRef>,
+    ) -> VortexResult<bool> {
+        let sel_len: usize = local_runs.iter().map(Range::len).sum();
+        if sel_len == 0 {
+            return Ok(true);
+        }
+        let Some((dict_views, backing_0)) = dict.try_all_valid_views() else {
+            return Ok(false);
+        };
+        self.ensure_dict_backing(backing_0, out_chunks);
+
+        let code_stream_and_bw = if page_valid.present_count() == 0 {
+            (0u8, &[][..])
+        } else {
+            let (&bw, cs) = encoded_codes
+                .split_first()
+                .ok_or_else(|| vortex_err!("Empty Parquet dictionary code stream"))?;
+            (bw, cs)
+        };
+        HybridRleDecoder::decode_gather_runs_append(
+            code_stream_and_bw.1,
+            code_stream_and_bw.0,
+            page_valid,
+            local_runs,
+            dict_views.as_slice(),
+            &mut self.views,
+            if self.dtype.is_nullable() {
+                Some((&mut self.null_bits, self.logical_len))
+            } else {
+                None
+            },
+        )?;
+        self.logical_len += sel_len;
+        Ok(true)
+    }
+
+    fn ensure_dict_backing(
+        &mut self,
+        dict_backing: Option<ByteBuffer>,
+        out_chunks: &mut Vec<ArrayRef>,
+    ) {
+        if !self.dict_backing_registered {
+            if !self.buffers.is_empty() {
+                self.flush_into(out_chunks);
+            }
+            if let Some(b0) = dict_backing {
+                self.buffers.push(b0);
+            }
+            self.dict_backing_registered = true;
+        }
     }
 
     fn append_full_page(&mut self, values: &Bytes, page_valid: &PageValidity) -> VortexResult<()> {
@@ -246,46 +303,108 @@ enum PrimBufAcc {
     U64(BufferMut<u64>),
     F32(BufferMut<f32>),
     F64(BufferMut<f64>),
+    DecI32 {
+        buf: BufferMut<i32>,
+        dec_dt: DecimalDType,
+    },
+    DecI64 {
+        buf: BufferMut<i64>,
+        dec_dt: DecimalDType,
+    },
+    DecI128 {
+        buf: BufferMut<i128>,
+        dec_dt: DecimalDType,
+    },
 }
 
-/// Accumulator fusing multi-page all-present `PLAIN` and eager `RLE_DICTIONARY` primitive pages
-/// (`I32`, `U32`, `I64`, `U64`, `F32`, `F64`) directly into a **single flat `PrimitiveArray`**
-/// (`0` per-page alignment copies and `0` `ChunkedArray` concatenation!).
+/// Accumulator fusing multi-page `PLAIN` and eager `RLE_DICTIONARY` primitive, temporal `Extension`
+/// (`Date32`, `Time32`/`64`, `Timestamp`), and `Decimal` (`I32`, `I64`, `I128`) pages directly into
+/// a **single flat `PrimitiveArray` / `ExtensionArray` / `DecimalArray`** per RowGroup/morsel!
 struct PendingPrimitive {
+    phys: PhysicalType,
+    fixed_type_len: i32,
     nullable: bool,
+    ext: Option<ExtDTypeRef>,
     buf: PrimBufAcc,
+    null_bits: Option<BitBufferMut>,
     logical_len: usize,
 }
 
 impl PendingPrimitive {
-    fn try_new(phys: PhysicalType, dtype: &DType, capacity_hint: usize) -> Option<Self> {
-        let DType::Primitive(ptype, nullability) = dtype else {
-            return None;
+    fn try_new(
+        phys: PhysicalType,
+        fixed_type_len: i32,
+        dtype: &DType,
+        capacity_hint: usize,
+    ) -> Option<Self> {
+        let (ext, inner_dtype) = match dtype {
+            DType::Extension(e) if phys != PhysicalType::INT96 => {
+                (Some(e.clone()), e.storage_dtype())
+            }
+            other => (None, other),
         };
-        let buf = match (phys, ptype) {
-            (PhysicalType::INT32, PType::I32) => {
-                PrimBufAcc::I32(BufferMut::with_capacity(capacity_hint))
+        let (nullable, buf) = match inner_dtype {
+            DType::Primitive(ptype, nullability) => {
+                let b = match (phys, ptype) {
+                    (PhysicalType::INT32, PType::I32) => {
+                        PrimBufAcc::I32(BufferMut::with_capacity(capacity_hint))
+                    }
+                    (PhysicalType::INT32, PType::U32) => {
+                        PrimBufAcc::U32(BufferMut::with_capacity(capacity_hint))
+                    }
+                    (PhysicalType::INT64, PType::I64) => {
+                        PrimBufAcc::I64(BufferMut::with_capacity(capacity_hint))
+                    }
+                    (PhysicalType::INT64, PType::U64) => {
+                        PrimBufAcc::U64(BufferMut::with_capacity(capacity_hint))
+                    }
+                    (PhysicalType::FLOAT, PType::F32) => {
+                        PrimBufAcc::F32(BufferMut::with_capacity(capacity_hint))
+                    }
+                    (PhysicalType::DOUBLE, PType::F64) => {
+                        PrimBufAcc::F64(BufferMut::with_capacity(capacity_hint))
+                    }
+                    _ => return None,
+                };
+                (*nullability == Nullability::Nullable, b)
             }
-            (PhysicalType::INT32, PType::U32) => {
-                PrimBufAcc::U32(BufferMut::with_capacity(capacity_hint))
-            }
-            (PhysicalType::INT64, PType::I64) => {
-                PrimBufAcc::I64(BufferMut::with_capacity(capacity_hint))
-            }
-            (PhysicalType::INT64, PType::U64) => {
-                PrimBufAcc::U64(BufferMut::with_capacity(capacity_hint))
-            }
-            (PhysicalType::FLOAT, PType::F32) => {
-                PrimBufAcc::F32(BufferMut::with_capacity(capacity_hint))
-            }
-            (PhysicalType::DOUBLE, PType::F64) => {
-                PrimBufAcc::F64(BufferMut::with_capacity(capacity_hint))
+            DType::Decimal(dec_dt, nullability) => {
+                let valid_phys = match phys {
+                    PhysicalType::INT32 | PhysicalType::INT64 => true,
+                    PhysicalType::FIXED_LEN_BYTE_ARRAY => {
+                        usize::try_from(fixed_type_len).is_ok_and(|w| (1..=16).contains(&w))
+                    }
+                    _ => false,
+                };
+                if !valid_phys {
+                    return None;
+                }
+                let b = match dec_dt.canonical_values_type() {
+                    DecimalType::I32 => PrimBufAcc::DecI32 {
+                        buf: BufferMut::with_capacity(capacity_hint),
+                        dec_dt: *dec_dt,
+                    },
+                    DecimalType::I64 => PrimBufAcc::DecI64 {
+                        buf: BufferMut::with_capacity(capacity_hint),
+                        dec_dt: *dec_dt,
+                    },
+                    DecimalType::I128 => PrimBufAcc::DecI128 {
+                        buf: BufferMut::with_capacity(capacity_hint),
+                        dec_dt: *dec_dt,
+                    },
+                    _ => return None,
+                };
+                (*nullability == Nullability::Nullable, b)
             }
             _ => return None,
         };
         Some(Self {
-            nullable: *nullability == Nullability::Nullable,
+            phys,
+            fixed_type_len,
+            nullable,
+            ext,
             buf,
+            null_bits: None,
             logical_len: 0,
         })
     }
@@ -293,6 +412,15 @@ impl PendingPrimitive {
     #[inline]
     fn is_empty(&self) -> bool {
         self.logical_len == 0
+    }
+
+    fn append_all_valid_n(&mut self, count: usize) {
+        if self.nullable
+            && count > 0
+            && let Some(bits) = &mut self.null_bits
+        {
+            bits.append_n(true, count);
+        }
     }
 
     #[cfg(target_endian = "little")]
@@ -324,6 +452,77 @@ impl PendingPrimitive {
         Ok(())
     }
 
+    fn append_widened_le_i32_to_i64(
+        dst: &mut BufferMut<i64>,
+        raw: &[u8],
+        count: usize,
+    ) -> VortexResult<()> {
+        let byte_len = count
+            .checked_mul(4)
+            .ok_or_else(|| vortex_err!("PLAIN INT32 decimal byte_len overflow"))?;
+        vortex_ensure!(raw.len() >= byte_len, "Truncated PLAIN INT32 decimal page");
+        let (chunks, _) = raw[..byte_len].as_chunks::<4>();
+        dst.reserve(count);
+        for c in chunks {
+            dst.push(i64::from(i32::from_le_bytes(*c)));
+        }
+        Ok(())
+    }
+
+    fn append_widened_le_i32_to_i128(
+        dst: &mut BufferMut<i128>,
+        raw: &[u8],
+        count: usize,
+    ) -> VortexResult<()> {
+        let byte_len = count
+            .checked_mul(4)
+            .ok_or_else(|| vortex_err!("PLAIN INT32 decimal byte_len overflow"))?;
+        vortex_ensure!(raw.len() >= byte_len, "Truncated PLAIN INT32 decimal page");
+        let (chunks, _) = raw[..byte_len].as_chunks::<4>();
+        dst.reserve(count);
+        for c in chunks {
+            dst.push(i128::from(i32::from_le_bytes(*c)));
+        }
+        Ok(())
+    }
+
+    fn append_widened_le_i64_to_i128(
+        dst: &mut BufferMut<i128>,
+        raw: &[u8],
+        count: usize,
+    ) -> VortexResult<()> {
+        let byte_len = count
+            .checked_mul(8)
+            .ok_or_else(|| vortex_err!("PLAIN INT64 decimal byte_len overflow"))?;
+        vortex_ensure!(raw.len() >= byte_len, "Truncated PLAIN INT64 decimal page");
+        let (chunks, _) = raw[..byte_len].as_chunks::<8>();
+        dst.reserve(count);
+        for c in chunks {
+            dst.push(i128::from(i64::from_le_bytes(*c)));
+        }
+        Ok(())
+    }
+
+    fn append_narrowed_le_i64_to_i32(
+        dst: &mut BufferMut<i32>,
+        raw: &[u8],
+        count: usize,
+    ) -> VortexResult<()> {
+        let byte_len = count
+            .checked_mul(8)
+            .ok_or_else(|| vortex_err!("PLAIN INT64 decimal byte_len overflow"))?;
+        vortex_ensure!(raw.len() >= byte_len, "Truncated PLAIN INT64 decimal page");
+        let (chunks, _) = raw[..byte_len].as_chunks::<8>();
+        dst.reserve(count);
+        for c in chunks {
+            let v = i64::from_le_bytes(*c);
+            let n = i32::try_from(v)
+                .map_err(|_| vortex_err!("Decimal INT64 value {v} overflows canonical i32"))?;
+            dst.push(n);
+        }
+        Ok(())
+    }
+
     fn try_append_plain_runs(
         &mut self,
         values: &Bytes,
@@ -334,6 +533,21 @@ impl PendingPrimitive {
             return Ok(false);
         }
         let raw = values.as_ref();
+        let fixed_w = usize::try_from(self.fixed_type_len).unwrap_or(0);
+        if matches!(
+            self.buf,
+            PrimBufAcc::DecI32 { .. } | PrimBufAcc::DecI64 { .. }
+        ) && self.phys == PhysicalType::FIXED_LEN_BYTE_ARRAY
+        {
+            let max_w = if matches!(self.buf, PrimBufAcc::DecI32 { .. }) {
+                4
+            } else {
+                8
+            };
+            if fixed_w == 0 || fixed_w > max_w {
+                return Ok(false);
+            }
+        }
         let mut added = 0usize;
         for r in local_runs {
             let n = r.len();
@@ -341,54 +555,128 @@ impl PendingPrimitive {
                 continue;
             }
             #[cfg(target_endian = "little")]
-            match &mut self.buf {
-                PrimBufAcc::I32(b) => {
+            match (&mut self.buf, self.phys) {
+                (PrimBufAcc::I32(b) | PrimBufAcc::DecI32 { buf: b, .. }, PhysicalType::INT32) => {
                     let s = r
                         .start
                         .checked_mul(4)
                         .ok_or_else(|| vortex_err!("offset overflow"))?;
                     Self::append_le_slice(b, raw.get(s..).unwrap_or(&[]), n)?;
                 }
-                PrimBufAcc::U32(b) => {
+                (PrimBufAcc::U32(b), PhysicalType::INT32) => {
                     let s = r
                         .start
                         .checked_mul(4)
                         .ok_or_else(|| vortex_err!("offset overflow"))?;
                     Self::append_le_slice(b, raw.get(s..).unwrap_or(&[]), n)?;
                 }
-                PrimBufAcc::I64(b) => {
+                (PrimBufAcc::I64(b) | PrimBufAcc::DecI64 { buf: b, .. }, PhysicalType::INT64) => {
                     let s = r
                         .start
                         .checked_mul(8)
                         .ok_or_else(|| vortex_err!("offset overflow"))?;
                     Self::append_le_slice(b, raw.get(s..).unwrap_or(&[]), n)?;
                 }
-                PrimBufAcc::U64(b) => {
+                (PrimBufAcc::U64(b), PhysicalType::INT64) => {
                     let s = r
                         .start
                         .checked_mul(8)
                         .ok_or_else(|| vortex_err!("offset overflow"))?;
                     Self::append_le_slice(b, raw.get(s..).unwrap_or(&[]), n)?;
                 }
-                PrimBufAcc::F32(b) => {
+                (PrimBufAcc::F32(b), PhysicalType::FLOAT) => {
                     let s = r
                         .start
                         .checked_mul(4)
                         .ok_or_else(|| vortex_err!("offset overflow"))?;
                     Self::append_le_slice(b, raw.get(s..).unwrap_or(&[]), n)?;
                 }
-                PrimBufAcc::F64(b) => {
+                (PrimBufAcc::F64(b), PhysicalType::DOUBLE) => {
                     let s = r
                         .start
                         .checked_mul(8)
                         .ok_or_else(|| vortex_err!("offset overflow"))?;
                     Self::append_le_slice(b, raw.get(s..).unwrap_or(&[]), n)?;
                 }
+                (PrimBufAcc::DecI32 { buf, .. }, PhysicalType::INT64) => {
+                    let s = r
+                        .start
+                        .checked_mul(8)
+                        .ok_or_else(|| vortex_err!("offset overflow"))?;
+                    Self::append_narrowed_le_i64_to_i32(buf, raw.get(s..).unwrap_or(&[]), n)?;
+                }
+                (PrimBufAcc::DecI32 { buf, .. }, PhysicalType::FIXED_LEN_BYTE_ARRAY) => {
+                    let s = r
+                        .start
+                        .checked_mul(fixed_w)
+                        .ok_or_else(|| vortex_err!("offset overflow"))?;
+                    PlainDecoder::append_be_bytes_to_i32_all_present(
+                        raw.get(s..).unwrap_or(&[]),
+                        fixed_w,
+                        n,
+                        buf,
+                    )?;
+                }
+                (PrimBufAcc::DecI64 { buf, .. }, PhysicalType::INT32) => {
+                    let s = r
+                        .start
+                        .checked_mul(4)
+                        .ok_or_else(|| vortex_err!("offset overflow"))?;
+                    Self::append_widened_le_i32_to_i64(buf, raw.get(s..).unwrap_or(&[]), n)?;
+                }
+                (PrimBufAcc::DecI64 { buf, .. }, PhysicalType::FIXED_LEN_BYTE_ARRAY) => {
+                    let s = r
+                        .start
+                        .checked_mul(fixed_w)
+                        .ok_or_else(|| vortex_err!("offset overflow"))?;
+                    PlainDecoder::append_be_bytes_to_i64_all_present(
+                        raw.get(s..).unwrap_or(&[]),
+                        fixed_w,
+                        n,
+                        buf,
+                    )?;
+                }
+                (PrimBufAcc::DecI128 { buf, .. }, PhysicalType::INT32) => {
+                    let s = r
+                        .start
+                        .checked_mul(4)
+                        .ok_or_else(|| vortex_err!("offset overflow"))?;
+                    Self::append_widened_le_i32_to_i128(buf, raw.get(s..).unwrap_or(&[]), n)?;
+                }
+                (PrimBufAcc::DecI128 { buf, .. }, PhysicalType::INT64) => {
+                    let s = r
+                        .start
+                        .checked_mul(8)
+                        .ok_or_else(|| vortex_err!("offset overflow"))?;
+                    Self::append_widened_le_i64_to_i128(buf, raw.get(s..).unwrap_or(&[]), n)?;
+                }
+                (PrimBufAcc::DecI128 { buf, .. }, PhysicalType::FIXED_LEN_BYTE_ARRAY) => {
+                    let s = r
+                        .start
+                        .checked_mul(fixed_w)
+                        .ok_or_else(|| vortex_err!("offset overflow"))?;
+                    PlainDecoder::append_be_bytes_to_i128_all_present(
+                        raw.get(s..).unwrap_or(&[]),
+                        fixed_w,
+                        n,
+                        buf,
+                    )?;
+                }
+                _ => return Ok(false),
             }
             added += n;
         }
+        self.append_all_valid_n(added);
         self.logical_len += added;
         Ok(true)
+    }
+
+    fn unwrap_ready_storage(ready: &ArrayRef) -> ArrayRef {
+        if let Some(ext_arr) = ready.as_opt::<Extension>() {
+            ext_arr.storage_array().clone()
+        } else {
+            ready.clone()
+        }
     }
 
     fn try_append_dict_full_page(
@@ -398,81 +686,254 @@ impl PendingPrimitive {
         dict: &DecodedDictValues,
     ) -> VortexResult<bool> {
         if !page_valid.is_all_present() {
-            return Ok(false);
+            let len = page_valid.logical_len();
+            let full_run = 0..len;
+            return self.try_append_dict_selected_runs(
+                encoded_codes,
+                page_valid,
+                std::slice::from_ref(&full_run),
+                dict,
+            );
         }
         let present = page_valid.present_count();
         if present == 0 {
             return Ok(true);
         }
-        let Some(ready) = dict.ready_array() else {
+        let Some(ready_raw) = dict.ready_array() else {
             return Ok(false);
         };
-        let Some(prim) = ready.as_opt::<Primitive>() else {
-            return Ok(false);
-        };
+        let ready = Self::unwrap_ready_storage(ready_raw);
         let (&bit_width, code_stream) = encoded_codes
             .split_first()
             .ok_or_else(|| vortex_err!("Empty Parquet dictionary code stream"))?;
         let dlen = dict.len();
         match &mut self.buf {
-            PrimBufAcc::I32(b) => HybridRleDecoder::decode_gather_append(
-                code_stream,
-                bit_width,
-                present,
-                &prim.as_slice::<i32>()[..dlen],
-                b,
-            )?,
-            PrimBufAcc::U32(b) => HybridRleDecoder::decode_gather_append(
-                code_stream,
-                bit_width,
-                present,
-                &prim.as_slice::<u32>()[..dlen],
-                b,
-            )?,
-            PrimBufAcc::I64(b) => HybridRleDecoder::decode_gather_append(
-                code_stream,
-                bit_width,
-                present,
-                &prim.as_slice::<i64>()[..dlen],
-                b,
-            )?,
-            PrimBufAcc::U64(b) => HybridRleDecoder::decode_gather_append(
-                code_stream,
-                bit_width,
-                present,
-                &prim.as_slice::<u64>()[..dlen],
-                b,
-            )?,
-            PrimBufAcc::F32(b) => HybridRleDecoder::decode_gather_append(
-                code_stream,
-                bit_width,
-                present,
-                &prim.as_slice::<f32>()[..dlen],
-                b,
-            )?,
-            PrimBufAcc::F64(b) => HybridRleDecoder::decode_gather_append(
-                code_stream,
-                bit_width,
-                present,
-                &prim.as_slice::<f64>()[..dlen],
-                b,
-            )?,
+            PrimBufAcc::I32(b) => {
+                let Some(prim) = ready.as_opt::<Primitive>() else {
+                    return Ok(false);
+                };
+                HybridRleDecoder::decode_gather_append(
+                    code_stream,
+                    bit_width,
+                    present,
+                    &prim.as_slice::<i32>()[..dlen],
+                    b,
+                )?;
+            }
+            PrimBufAcc::U32(b) => {
+                let Some(prim) = ready.as_opt::<Primitive>() else {
+                    return Ok(false);
+                };
+                HybridRleDecoder::decode_gather_append(
+                    code_stream,
+                    bit_width,
+                    present,
+                    &prim.as_slice::<u32>()[..dlen],
+                    b,
+                )?;
+            }
+            PrimBufAcc::I64(b) => {
+                let Some(prim) = ready.as_opt::<Primitive>() else {
+                    return Ok(false);
+                };
+                HybridRleDecoder::decode_gather_append(
+                    code_stream,
+                    bit_width,
+                    present,
+                    &prim.as_slice::<i64>()[..dlen],
+                    b,
+                )?;
+            }
+            PrimBufAcc::U64(b) => {
+                let Some(prim) = ready.as_opt::<Primitive>() else {
+                    return Ok(false);
+                };
+                HybridRleDecoder::decode_gather_append(
+                    code_stream,
+                    bit_width,
+                    present,
+                    &prim.as_slice::<u64>()[..dlen],
+                    b,
+                )?;
+            }
+            PrimBufAcc::F32(b) => {
+                let Some(prim) = ready.as_opt::<Primitive>() else {
+                    return Ok(false);
+                };
+                HybridRleDecoder::decode_gather_append(
+                    code_stream,
+                    bit_width,
+                    present,
+                    &prim.as_slice::<f32>()[..dlen],
+                    b,
+                )?;
+            }
+            PrimBufAcc::F64(b) => {
+                let Some(prim) = ready.as_opt::<Primitive>() else {
+                    return Ok(false);
+                };
+                HybridRleDecoder::decode_gather_append(
+                    code_stream,
+                    bit_width,
+                    present,
+                    &prim.as_slice::<f64>()[..dlen],
+                    b,
+                )?;
+            }
+            PrimBufAcc::DecI32 { buf, .. } => {
+                let Some(dec) = ready.as_opt::<Decimal>() else {
+                    return Ok(false);
+                };
+                if dec.values_type() != DecimalType::I32 {
+                    return Ok(false);
+                }
+                let dict_buf = dec.buffer::<i32>();
+                HybridRleDecoder::decode_gather_append(
+                    code_stream,
+                    bit_width,
+                    present,
+                    &dict_buf.as_slice()[..dlen],
+                    buf,
+                )?;
+            }
+            PrimBufAcc::DecI64 { buf, .. } => {
+                let Some(dec) = ready.as_opt::<Decimal>() else {
+                    return Ok(false);
+                };
+                if dec.values_type() != DecimalType::I64 {
+                    return Ok(false);
+                }
+                let dict_buf = dec.buffer::<i64>();
+                HybridRleDecoder::decode_gather_append(
+                    code_stream,
+                    bit_width,
+                    present,
+                    &dict_buf.as_slice()[..dlen],
+                    buf,
+                )?;
+            }
+            PrimBufAcc::DecI128 { buf, .. } => {
+                let Some(dec) = ready.as_opt::<Decimal>() else {
+                    return Ok(false);
+                };
+                if dec.values_type() != DecimalType::I128 {
+                    return Ok(false);
+                }
+                let dict_buf = dec.buffer::<i128>();
+                HybridRleDecoder::decode_gather_append(
+                    code_stream,
+                    bit_width,
+                    present,
+                    &dict_buf.as_slice()[..dlen],
+                    buf,
+                )?;
+            }
         }
+        self.append_all_valid_n(present);
         self.logical_len += present;
         Ok(true)
     }
 
-    fn flush_into(&mut self, out_chunks: &mut Vec<ArrayRef>) {
-        if self.logical_len == 0 {
-            return;
+    fn try_append_dict_selected_runs(
+        &mut self,
+        encoded_codes: &Bytes,
+        page_valid: &PageValidity,
+        local_runs: &[Range<usize>],
+        dict: &DecodedDictValues,
+    ) -> VortexResult<bool> {
+        let sel_len: usize = local_runs.iter().map(Range::len).sum();
+        if sel_len == 0 {
+            return Ok(true);
         }
-        let validity = if self.nullable {
-            Validity::AllValid
+        let Some(ready_raw) = dict.ready_array() else {
+            return Ok(false);
+        };
+        let ready = Self::unwrap_ready_storage(ready_raw);
+        let (bit_width, code_stream) = if page_valid.present_count() == 0 {
+            (0u8, &[][..])
         } else {
+            let (&bw, cs) = encoded_codes
+                .split_first()
+                .ok_or_else(|| vortex_err!("Empty Parquet dictionary code stream"))?;
+            (bw, cs)
+        };
+        let dlen = dict.len();
+        let prior_len = self.logical_len;
+        let nullable = self.nullable;
+        let null_bits = &mut self.null_bits;
+        macro_rules! gather_prim {
+            ($ty:ty, $dst:expr) => {{
+                let Some(prim) = ready.as_opt::<Primitive>() else {
+                    return Ok(false);
+                };
+                HybridRleDecoder::decode_gather_runs_append(
+                    code_stream,
+                    bit_width,
+                    page_valid,
+                    local_runs,
+                    &prim.as_slice::<$ty>()[..dlen],
+                    $dst,
+                    if nullable {
+                        Some((null_bits, prior_len))
+                    } else {
+                        None
+                    },
+                )?;
+            }};
+        }
+        macro_rules! gather_dec {
+            ($ty:ty, $dec_ty:expr, $dst:expr) => {{
+                let Some(dec) = ready.as_opt::<Decimal>() else {
+                    return Ok(false);
+                };
+                if dec.values_type() != $dec_ty {
+                    return Ok(false);
+                }
+                let dict_buf = dec.buffer::<$ty>();
+                HybridRleDecoder::decode_gather_runs_append(
+                    code_stream,
+                    bit_width,
+                    page_valid,
+                    local_runs,
+                    &dict_buf.as_slice()[..dlen],
+                    $dst,
+                    if nullable {
+                        Some((null_bits, prior_len))
+                    } else {
+                        None
+                    },
+                )?;
+            }};
+        }
+
+        match &mut self.buf {
+            PrimBufAcc::I32(b) => gather_prim!(i32, b),
+            PrimBufAcc::U32(b) => gather_prim!(u32, b),
+            PrimBufAcc::I64(b) => gather_prim!(i64, b),
+            PrimBufAcc::U64(b) => gather_prim!(u64, b),
+            PrimBufAcc::F32(b) => gather_prim!(f32, b),
+            PrimBufAcc::F64(b) => gather_prim!(f64, b),
+            PrimBufAcc::DecI32 { buf, .. } => gather_dec!(i32, DecimalType::I32, buf),
+            PrimBufAcc::DecI64 { buf, .. } => gather_dec!(i64, DecimalType::I64, buf),
+            PrimBufAcc::DecI128 { buf, .. } => gather_dec!(i128, DecimalType::I128, buf),
+        }
+        self.logical_len += sel_len;
+        Ok(true)
+    }
+
+    fn flush_into(&mut self, out_chunks: &mut Vec<ArrayRef>) -> VortexResult<()> {
+        if self.logical_len == 0 {
+            return Ok(());
+        }
+        let validity = if !self.nullable {
             Validity::NonNullable
+        } else if let Some(bits) = self.null_bits.take() {
+            Validity::from(bits.freeze())
+        } else {
+            Validity::AllValid
         };
         self.logical_len = 0;
-        let arr = match &mut self.buf {
+        let base_arr = match &mut self.buf {
             PrimBufAcc::I32(b) => PrimitiveArray::new(
                 std::mem::replace(b, BufferMut::with_capacity(0)).freeze(),
                 validity,
@@ -503,8 +964,28 @@ impl PendingPrimitive {
                 validity,
             )
             .into_array(),
+            PrimBufAcc::DecI32 { buf, dec_dt } => {
+                let frozen = std::mem::replace(buf, BufferMut::with_capacity(0)).freeze();
+                // SAFETY: `frozen` holds canonical `i32` decimal values matching `*dec_dt` and `validity`.
+                unsafe { DecimalArray::new_unchecked(frozen, *dec_dt, validity) }.into_array()
+            }
+            PrimBufAcc::DecI64 { buf, dec_dt } => {
+                let frozen = std::mem::replace(buf, BufferMut::with_capacity(0)).freeze();
+                // SAFETY: `frozen` holds canonical `i64` decimal values matching `*dec_dt` and `validity`.
+                unsafe { DecimalArray::new_unchecked(frozen, *dec_dt, validity) }.into_array()
+            }
+            PrimBufAcc::DecI128 { buf, dec_dt } => {
+                let frozen = std::mem::replace(buf, BufferMut::with_capacity(0)).freeze();
+                // SAFETY: `frozen` holds canonical `i128` decimal values matching `*dec_dt` and `validity`.
+                unsafe { DecimalArray::new_unchecked(frozen, *dec_dt, validity) }.into_array()
+            }
         };
-        out_chunks.push(arr);
+        let final_arr = match &self.ext {
+            Some(ext) => ExtensionArray::try_new(ext.clone(), base_arr)?.into_array(),
+            None => base_arr,
+        };
+        out_chunks.push(final_arr);
+        Ok(())
     }
 }
 
@@ -598,8 +1079,12 @@ impl SkippedPageDecoder {
         } else {
             None
         };
-        let mut pending_prim =
-            PendingPrimitive::try_new(descr.physical_type(), dtype, total_selected_rows);
+        let mut pending_prim = PendingPrimitive::try_new(
+            descr.physical_type(),
+            descr.type_length(),
+            dtype,
+            total_selected_rows,
+        );
         let mut out_chunks: Vec<ArrayRef> = Vec::new();
 
         if let Some(locs) = sound_locs {
@@ -707,7 +1192,7 @@ impl SkippedPageDecoder {
         if let Some(prim) = &mut pending_prim
             && !prim.is_empty()
         {
-            prim.flush_into(&mut out_chunks);
+            prim.flush_into(&mut out_chunks)?;
         }
 
         if descr.physical_type() == PhysicalType::FIXED_LEN_BYTE_ARRAY
@@ -1031,6 +1516,7 @@ impl SkippedPageDecoder {
                         &item.local_runs,
                         dict_len,
                         nullable_codes,
+                        false,
                     )?;
                     out_chunks.push(PrimitiveArray::new(sel_codes, sel_validity).into_array());
                 }
@@ -1111,6 +1597,7 @@ impl SkippedPageDecoder {
                         &local_runs,
                         dict_len,
                         nullable_codes,
+                        false,
                     )?;
                     out_chunks.push(PrimitiveArray::new(sel_codes, sel_validity).into_array());
                 }
@@ -1343,21 +1830,34 @@ impl SkippedPageDecoder {
             None
         };
 
-        if eager_dict
-            && is_full_page
-            && let Some(d) = dict_ref
-        {
+        if eager_dict && let Some(d) = dict_ref {
             if let Some(prim) = pending_prim.as_mut() {
                 let (encoded_codes, page_valid) =
                     DefLevelSplitter::split_flat_page(page, descr.max_def_level())?;
-                if prim.try_append_dict_full_page(&encoded_codes, &page_valid, d)? {
+                let appended = if is_full_page {
+                    prim.try_append_dict_full_page(&encoded_codes, &page_valid, d)?
+                } else {
+                    prim.try_append_dict_selected_runs(&encoded_codes, &page_valid, local_runs, d)?
+                };
+                if appended {
                     return Ok(());
                 }
             }
             if let Some(vbv) = pending_vbv.as_mut() {
                 let (encoded_codes, page_valid) =
                     DefLevelSplitter::split_flat_page(page, descr.max_def_level())?;
-                if vbv.try_append_dict_full_page(&encoded_codes, &page_valid, d, out_chunks)? {
+                let appended = if is_full_page {
+                    vbv.try_append_dict_full_page(&encoded_codes, &page_valid, d, out_chunks)?
+                } else {
+                    vbv.try_append_dict_selected_runs(
+                        &encoded_codes,
+                        &page_valid,
+                        local_runs,
+                        d,
+                        out_chunks,
+                    )?
+                };
+                if appended {
                     return Ok(());
                 }
             }
@@ -1371,7 +1871,7 @@ impl SkippedPageDecoder {
         if let Some(prim) = pending_prim.as_mut()
             && !prim.is_empty()
         {
-            prim.flush_into(out_chunks);
+            prim.flush_into(out_chunks)?;
         }
 
         let chunk = if is_full_page {
@@ -1395,12 +1895,14 @@ impl SkippedPageDecoder {
         dict_opt: Option<&DecodedDictValues>,
     ) -> VortexResult<ArrayRef> {
         if let Some(dict) = dict_opt {
+            let collect_present_sel = dict.needs_present_codes_for_validation();
             let (sel_codes, sel_validity, present_sel_codes) = Self::decode_selected_dict_codes(
                 page,
                 descr,
                 local_runs,
                 Some(dict.len()),
                 dtype.is_nullable(),
+                collect_present_sel,
             )?;
             let values = dict.resolve_values_for_codes(&present_sel_codes)?;
             let codes_arr = PrimitiveArray::new(sel_codes, sel_validity).into_array();
@@ -1425,6 +1927,7 @@ impl SkippedPageDecoder {
         local_runs: &[Range<usize>],
         dict_len: Option<usize>,
         nullable_codes: bool,
+        collect_present_sel: bool,
     ) -> VortexResult<(Buffer<u32>, Validity, Vec<u32>)> {
         let (encoded_codes, page_valid) =
             DefLevelSplitter::split_flat_page(page, descr.max_def_level())?;
@@ -1459,11 +1962,20 @@ impl SkippedPageDecoder {
             } else {
                 Validity::NonNullable
             };
-            return Ok((all_present_codes.slice(r), validity, sub.to_vec()));
+            let present_sel = if collect_present_sel {
+                sub.to_vec()
+            } else {
+                Vec::new()
+            };
+            return Ok((all_present_codes.slice(r), validity, present_sel));
         }
 
         let mut out_codes = BufferMut::<u32>::with_capacity(sel_len);
-        let mut present_sel: Vec<u32> = Vec::with_capacity(sel_len);
+        let mut present_sel: Vec<u32> = if collect_present_sel {
+            Vec::with_capacity(sel_len)
+        } else {
+            Vec::new()
+        };
 
         let validity = match &page_valid {
             PageValidity::NonNullable(_) | PageValidity::AllValid(_) => {
@@ -1473,7 +1985,9 @@ impl SkippedPageDecoder {
                             vortex_ensure!((c as usize) < d_len, "Dictionary code {c} >= {d_len}");
                         }
                         out_codes.push(c);
-                        present_sel.push(c);
+                        if collect_present_sel {
+                            present_sel.push(c);
+                        }
                     }
                 }
                 if nullable_codes {
@@ -1503,7 +2017,9 @@ impl SkippedPageDecoder {
                                 );
                             }
                             out_codes.push(c);
-                            present_sel.push(c);
+                            if collect_present_sel {
+                                present_sel.push(c);
+                            }
                             p_idx += 1;
                         } else {
                             any_null = true;

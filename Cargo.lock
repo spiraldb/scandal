@@ -3568,6 +3568,7 @@ dependencies = [
  "vortex-error",
  "vortex-expr",
  "vortex-functions",
+ "vortex-mask",
  "vortex-parquet-variant",
  "vortex-session",
  "vortex-temporal",
