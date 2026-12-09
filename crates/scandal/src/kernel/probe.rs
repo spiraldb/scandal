@@ -11,6 +11,8 @@ use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
 
+use alp::{ALPFloat, Exponents};
+use fsst::{Decompressor, ESCAPE_CODE as FSST_ESCAPE_CODE, Symbol};
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::arrays::varbinview::build_views::{MAX_BUFFER_LEN, build_views};
@@ -24,6 +26,11 @@ use vortex_mask::Mask;
 use crate::kernel::gallop::ZoneGallop;
 use crate::kernel::row_set::RowSet;
 
+/// Extra tail headroom keeping [`fsst::Decompressor::decompress_into`] on its wide 8-byte store loop.
+const FSST_DECODE_SLACK: usize = 7;
+/// Number of usable 1-byte symbol slots in an FSST symbol table (`0..255`; `0xFF` is [`FSST_ESCAPE_CODE`]).
+const FSST_SYMBOL_TABLE_LEN: usize = 255;
+
 /// ALP power-of-ten exponent pair `(e, f)` where `encoded = round(v * 10^e * 10^-f)`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct AlpExponents {
@@ -32,161 +39,99 @@ pub struct AlpExponents {
 }
 
 impl AlpExponents {
-    ///Exact powers of 10 in `f64` for `0..=23` (matching classic ALP's `F10` / `IF10` tables).
-    const F10: [f64; 24] = [
-        1.0,
-        10.0,
-        100.0,
-        1_000.0,
-        10_000.0,
-        100_000.0,
-        1_000_000.0,
-        10_000_000.0,
-        100_000_000.0,
-        1_000_000_000.0,
-        10_000_000_000.0,
-        100_000_000_000.0,
-        1_000_000_000_000.0,
-        10_000_000_000_000.0,
-        100_000_000_000_000.0,
-        1_000_000_000_000_000.0,
-        10_000_000_000_000_000.0,
-        100_000_000_000_000_000.0,
-        1_000_000_000_000_000_000.0,
-        10_000_000_000_000_000_000.0,
-        100_000_000_000_000_000_000.0,
-        1_000_000_000_000_000_000_000.0,
-        10_000_000_000_000_000_000_000.0,
-        100_000_000_000_000_000_000_000.0,
-    ];
-
-    const IF10: [f64; 24] = [
-        1.0, 1e-1, 1e-2, 1e-3, 1e-4, 1e-5, 1e-6, 1e-7, 1e-8, 1e-9, 1e-10, 1e-11, 1e-12, 1e-13,
-        1e-14, 1e-15, 1e-16, 1e-17, 1e-18, 1e-19, 1e-20, 1e-21, 1e-22, 1e-23,
-    ];
-
-    const SWEET_F64: f64 = (1u64 << 52) as f64 + (1u64 << 51) as f64;
-
     /// Creates a new `AlpExponents { e, f }`.
     #[must_use]
     pub const fn new(e: u8, f: u8) -> Self {
         Self { e, f }
     }
 
-    /// Decodes a single `i64` back to `f64` using classic ALP `n * 10^f * 10^-e`.
+    #[inline]
+    const fn to_alp(self) -> Exponents {
+        Exponents {
+            e: self.e,
+            f: self.f,
+        }
+    }
+
+    /// Decodes a single `i64` back to `f64` using [`alp::decode_single`].
     #[must_use]
     #[inline]
     pub fn decode_f64(self, encoded: i64) -> f64 {
-        let f_pow = Self::F10.get(self.f as usize).copied().unwrap_or(f64::NAN);
-        let e_pow = Self::IF10.get(self.e as usize).copied().unwrap_or(f64::NAN);
-        (encoded as f64) * f_pow * e_pow
+        if usize::from(self.e) >= f64::IF10.len() || usize::from(self.f) >= f64::F10.len() {
+            return f64::NAN;
+        }
+        alp::decode_single::<f64>(encoded, self.to_alp())
     }
 
-    /// Attempts to losslessly ALP-encode `value` (returns `None` when `value` is `-0.0`, `NaN`,
-    /// out of `i64` range, or fails bit-exact roundtrip — matching `alp::encode_single`).
+    /// Attempts to losslessly ALP-encode `value` via [`alp::encode_single`] (returning `None`
+    /// when `value` is `-0.0`, `NaN`, out of `i64` range, or fails bit-exact roundtrip).
     #[must_use]
     #[inline]
     pub fn encode_f64_lossless(self, value: f64) -> Option<i64> {
-        if !value.is_finite() {
+        if !value.is_finite()
+            || usize::from(self.e) >= f64::F10.len()
+            || usize::from(self.f) >= f64::IF10.len()
+        {
             return None;
         }
-        let e_pow = *Self::F10.get(self.e as usize)?;
-        let f_pow = *Self::IF10.get(self.f as usize)?;
-        let scaled = value * e_pow * f_pow;
+        let scaled = value * f64::F10[self.e as usize] * f64::IF10[self.f as usize];
         if !(i64::MIN as f64..(i64::MAX as f64)).contains(&scaled) {
             return None;
         }
-        let rounded = (scaled + Self::SWEET_F64) - Self::SWEET_F64;
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "scaled was bounds-checked to fit in i64"
-        )]
-        let candidate = rounded as i64;
-        (self.decode_f64(candidate).to_bits() == value.to_bits()).then_some(candidate)
+        alp::encode_single::<f64>(value, self.to_alp())
     }
 
-    /// Encodes a slice of `f64`s into `(encoded, patch_indices, patch_values)` using classic ALP
-    /// dummy-fill semantics (copying the first valid integer of the chunk into patched slots).
+    /// Encodes a slice of `f64`s into `(encoded, patch_indices, patch_values)` using [`alp::encode`].
     #[must_use]
     pub fn encode_f64_slice(self, values: &[f64]) -> (Vec<i64>, Vec<u64>, Vec<f64>) {
-        let mut encoded = Vec::with_capacity(values.len());
-        let mut patch_indices = Vec::new();
-        let mut patch_values = Vec::new();
-        let fill = values
-            .iter()
-            .find_map(|&v| self.encode_f64_lossless(v))
-            .unwrap_or(0);
-
-        for (idx, &v) in values.iter().enumerate() {
-            if let Some(enc) = self.encode_f64_lossless(v) {
-                encoded.push(enc);
-            } else {
-                encoded.push(fill);
-                patch_indices.push(idx as u64);
-                patch_values.push(v);
-            }
-        }
+        let (_, encoded, patch_indices, patch_values, _) =
+            alp::encode::<f64>(values, Some(self.to_alp()));
         (encoded, patch_indices, patch_values)
     }
 }
 
-/// 256-entry FSST symbol table (`8`-byte little-endian symbols + `1..=8` byte lengths, with
-/// `0xFF` escape code followed by literal byte, matching the VLDB'20 FSST specification).
+/// 255-entry FSST symbol table backed by [`fsst::Decompressor`].
 #[derive(Copy, Clone, Debug)]
 pub struct FsstSymbolTable<'a> {
     /// Up to 255 8-byte little-endian symbols indexed by `code: u8`.
     pub symbols: &'a [u64],
     /// Byte length (`1..=8`) of each symbol in `symbols`.
     pub symbol_lengths: &'a [u8],
+    padded_symbols: [Symbol; FSST_SYMBOL_TABLE_LEN],
+    padded_lengths: [u8; FSST_SYMBOL_TABLE_LEN],
 }
 
 impl<'a> FsstSymbolTable<'a> {
-    /// Escape byte indicating the next byte in `compressed` is a verbatim literal byte.
-    pub const ESCAPE_CODE: u8 = 0xFF;
+    /// Escape byte (`0xFF`) indicating the next byte in `compressed` is a verbatim literal byte.
+    pub const ESCAPE_CODE: u8 = FSST_ESCAPE_CODE;
 
-    /// Creates a borrowed `FsstSymbolTable`.
+    /// Creates a `FsstSymbolTable` padded once to [`FSST_SYMBOL_TABLE_LEN`] entries for
+    /// zero-allocation [`fsst::Decompressor`] execution.
     #[must_use]
-    pub const fn new(symbols: &'a [u64], symbol_lengths: &'a [u8]) -> Self {
+    pub fn new(symbols: &'a [u64], symbol_lengths: &'a [u8]) -> Self {
+        let n = symbols
+            .len()
+            .min(symbol_lengths.len())
+            .min(FSST_SYMBOL_TABLE_LEN);
+        let mut padded_symbols = [Symbol::ZERO; FSST_SYMBOL_TABLE_LEN];
+        let mut padded_lengths = [0u8; FSST_SYMBOL_TABLE_LEN];
+        for i in 0..n {
+            padded_symbols[i] = Symbol::from_slice(&symbols[i].to_le_bytes());
+            padded_lengths[i] = symbol_lengths[i];
+        }
         Self {
             symbols,
             symbol_lengths,
+            padded_symbols,
+            padded_lengths,
         }
     }
 
-    /// Decompresses a single FSST-compressed byte slice `src` into `dst` (`dst` must have at least
-    /// `expected_len` bytes capacity; fast 8-byte word writes are used while `pos + 8 <= dst.len()`),
-    /// returning the exact number of decompressed bytes written.
+    /// Borrows the underlying [`fsst::Decompressor`] over the 255-entry padded symbol table.
+    #[must_use]
     #[inline]
-    pub fn decompress_row(&self, src: &[u8], dst: &mut [u8]) -> usize {
-        let mut in_pos = 0usize;
-        let mut out_pos = 0usize;
-        let n = src.len();
-        let cap = dst.len();
-
-        while in_pos < n {
-            let code = src[in_pos];
-            in_pos += 1;
-            if code == Self::ESCAPE_CODE {
-                if in_pos < n && out_pos < cap {
-                    dst[out_pos] = src[in_pos];
-                    in_pos += 1;
-                    out_pos += 1;
-                }
-            } else {
-                let c_idx = code as usize;
-                let sym = self.symbols.get(c_idx).copied().unwrap_or(0);
-                let sym_len = self.symbol_lengths.get(c_idx).copied().unwrap_or(0) as usize;
-                if out_pos + 8 <= cap {
-                    dst[out_pos..out_pos + 8].copy_from_slice(&sym.to_le_bytes());
-                } else if out_pos < cap {
-                    let bytes = sym.to_le_bytes();
-                    let avail = (cap - out_pos).min(sym_len).min(8);
-                    dst[out_pos..out_pos + avail].copy_from_slice(&bytes[..avail]);
-                }
-                out_pos += sym_len;
-            }
-        }
-        out_pos
+    pub fn decompressor(&self) -> Decompressor<'_> {
+        Decompressor::new(&self.padded_symbols, &self.padded_lengths)
     }
 }
 
@@ -288,85 +233,19 @@ pub trait KeyEncode {
     fn encode_le(&self, out: &mut Vec<u8>);
 }
 
-impl KeyEncode for i8 {
-    fn encode_le(&self, out: &mut Vec<u8>) {
-        out.push(*self as u8);
-    }
+macro_rules! impl_le_key_encode {
+    ($($t:ty),+ $(,)?) => {
+        $(
+            impl KeyEncode for $t {
+                fn encode_le(&self, out: &mut Vec<u8>) {
+                    out.extend_from_slice(&self.to_le_bytes());
+                }
+            }
+        )+
+    };
 }
 
-impl KeyEncode for i16 {
-    fn encode_le(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.to_le_bytes());
-    }
-}
-
-impl KeyEncode for i32 {
-    fn encode_le(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.to_le_bytes());
-    }
-}
-
-impl KeyEncode for i64 {
-    fn encode_le(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.to_le_bytes());
-    }
-}
-
-impl KeyEncode for u8 {
-    fn encode_le(&self, out: &mut Vec<u8>) {
-        out.push(*self);
-    }
-}
-
-impl KeyEncode for u16 {
-    fn encode_le(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.to_le_bytes());
-    }
-}
-
-impl KeyEncode for u32 {
-    fn encode_le(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.to_le_bytes());
-    }
-}
-
-impl KeyEncode for u64 {
-    fn encode_le(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.to_le_bytes());
-    }
-}
-
-impl KeyEncode for f32 {
-    fn encode_le(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.to_le_bytes());
-    }
-}
-
-impl KeyEncode for f64 {
-    fn encode_le(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.to_le_bytes());
-    }
-}
-
-impl KeyEncode for str {
-    fn encode_le(&self, out: &mut Vec<u8>) {
-        let len = u32::try_from(self.len()).unwrap_or(u32::MAX);
-        out.extend_from_slice(&len.to_le_bytes());
-        out.extend_from_slice(self.as_bytes());
-    }
-}
-
-impl KeyEncode for &str {
-    fn encode_le(&self, out: &mut Vec<u8>) {
-        (*self).encode_le(out);
-    }
-}
-
-impl KeyEncode for String {
-    fn encode_le(&self, out: &mut Vec<u8>) {
-        self.as_str().encode_le(out);
-    }
-}
+impl_le_key_encode!(i8, i16, i32, i64, u8, u16, u32, u64, f32, f64);
 
 impl KeyEncode for [u8] {
     fn encode_le(&self, out: &mut Vec<u8>) {
@@ -385,6 +264,24 @@ impl KeyEncode for &[u8] {
 impl KeyEncode for Vec<u8> {
     fn encode_le(&self, out: &mut Vec<u8>) {
         self.as_slice().encode_le(out);
+    }
+}
+
+impl KeyEncode for str {
+    fn encode_le(&self, out: &mut Vec<u8>) {
+        self.as_bytes().encode_le(out);
+    }
+}
+
+impl KeyEncode for &str {
+    fn encode_le(&self, out: &mut Vec<u8>) {
+        (*self).encode_le(out);
+    }
+}
+
+impl KeyEncode for String {
+    fn encode_le(&self, out: &mut Vec<u8>) {
+        self.as_str().encode_le(out);
     }
 }
 
@@ -1125,22 +1022,57 @@ impl CompressedProbe {
             return Ok((RowSet::from_ranges(runs), None));
         }
 
-        // Dense L1 decode seam: bulk decode into `VarBinViewArray` and compare 16B `BinaryView`s!
-        let total_uncompressed: usize =
-            chunk.uncompressed_lengths.iter().map(|&l| l as usize).sum();
-        // Reserve +8 bytes slack so 8-byte FSST word stores never check bounds on the tail.
-        let mut out_buf = ByteBufferMut::zeroed(total_uncompressed + 8);
-        let out_slice = out_buf.as_mut_slice();
+        // Dense L1 decode seam: bulk decode into `VarBinViewArray` via a single
+        // `fsst::Decompressor::decompress_into` call (matching `vortex-fsst` `FsstDecodePlan`)
+        // and compare 16B `BinaryView`s!
+        let total_uncompressed = chunk
+            .uncompressed_lengths
+            .iter()
+            .try_fold(0usize, |acc, &l| acc.checked_add(l as usize))
+            .ok_or_else(|| vortex_error::vortex_err!("FSST uncompressed lengths overflow"))?;
+        let mut out_buf = ByteBufferMut::with_capacity(total_uncompressed + FSST_DECODE_SLACK);
+        let decompressor = chunk.table.decompressor();
         let mut write_pos = 0usize;
-        for row in 0..row_count {
-            let c_start = chunk.offsets[row] as usize;
-            let c_end = chunk.offsets[row + 1] as usize;
-            let u_len = chunk.uncompressed_lengths[row] as usize;
-            if u_len > 0 {
-                let written = chunk.table.decompress_row(
-                    &chunk.compressed_bytes[c_start..c_end],
-                    &mut out_slice[write_pos..write_pos + u_len + 8],
+        let first_offset = chunk.offsets[0] as usize;
+        let last_offset = chunk.offsets[row_count] as usize;
+        let contiguous_valid = first_offset <= last_offset
+            && last_offset <= chunk.compressed_bytes.len()
+            && chunk.nulls.null_count == 0
+            && (last_offset - first_offset).div_ceil(2) <= total_uncompressed
+            && total_uncompressed <= (last_offset - first_offset).saturating_mul(8);
+
+        if contiguous_valid {
+            let codes_slice = &chunk.compressed_bytes[first_offset..last_offset];
+            let written = decompressor.decompress_into(codes_slice, out_buf.spare_capacity_mut());
+            vortex_ensure!(
+                written == total_uncompressed,
+                "FSST bulk decompressed {written} bytes, expected {total_uncompressed}"
+            );
+            write_pos = written;
+        } else {
+            for row in 0..row_count {
+                let u_len = chunk.uncompressed_lengths[row] as usize;
+                if u_len == 0 {
+                    continue;
+                }
+                let c_start = chunk.offsets[row] as usize;
+                let c_end = chunk.offsets[row + 1] as usize;
+                vortex_ensure!(
+                    c_start <= c_end && c_end <= chunk.compressed_bytes.len(),
+                    "FSST row {row} offsets {c_start}..{c_end} out of bounds for {} bytes",
+                    chunk.compressed_bytes.len()
                 );
+                let src = &chunk.compressed_bytes[c_start..c_end];
+                vortex_ensure!(
+                    src.len().div_ceil(2) <= u_len && u_len <= src.len().saturating_mul(8),
+                    "FSST row {row} uncompressed length {u_len} impossible for {} code bytes",
+                    src.len()
+                );
+                // SAFETY: `write_pos + u_len + FSST_DECODE_SLACK <= out_buf.capacity()`, and we slice
+                // only into the uninitialized tail starting at `write_pos`.
+                let dst_spare = &mut out_buf.spare_capacity_mut()
+                    [write_pos..write_pos + u_len + FSST_DECODE_SLACK];
+                let written = decompressor.decompress_into(src, dst_spare);
                 vortex_ensure!(
                     written == u_len,
                     "FSST row {row} decompressed {written} bytes, expected {u_len}"
@@ -1148,7 +1080,8 @@ impl CompressedProbe {
                 write_pos += written;
             }
         }
-        out_buf.truncate(write_pos);
+        // SAFETY: `decompress_into` initialized the first `write_pos` bytes.
+        unsafe { out_buf.set_len(write_pos) };
         let frozen: ByteBuffer = out_buf.freeze();
         let (buffers, views) = build_views(0, MAX_BUFFER_LEN, frozen, chunk.uncompressed_lengths);
 
@@ -1247,13 +1180,16 @@ impl CompressedProbe {
         }
         let c_start = chunk.offsets[row] as usize;
         let c_end = chunk.offsets[row + 1] as usize;
-        scratch.resize(u_len + 8, 0);
-        let written = chunk.table.decompress_row(
-            &chunk.compressed_bytes[c_start..c_end],
-            scratch.as_mut_slice(),
-        );
+        let src = &chunk.compressed_bytes[c_start..c_end];
+        scratch.clear();
+        scratch.reserve(u_len + FSST_DECODE_SLACK);
+        let written = chunk
+            .table
+            .decompressor()
+            .decompress_into(src, scratch.spare_capacity_mut());
         debug_assert_eq!(written, u_len);
-        scratch.truncate(written);
+        // SAFETY: `decompress_into` initialized the first `written` bytes of `scratch`.
+        unsafe { scratch.set_len(written) };
         scratch.as_slice()
     }
 }

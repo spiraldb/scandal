@@ -81,6 +81,8 @@ loom = "0.7.3"
 once_cell = "1.21.4"
 
 # Data Structures & Hashing
+alp = "0.0.6"
+fsst-rs = "0.7.0"
 itertools = "0.14.0"
 roaring = "0.11.4"
 memchr = "2.8"

@@ -15,10 +15,12 @@ probe = ["dep:vortex-row"]
 vortex-io = ["dep:vortex-io"]
 
 [dependencies]
+alp = { workspace = true }
 arc-swap = { workspace = true }
 arrow-array = { workspace = true, optional = true }
 arrow-schema = { workspace = true, optional = true }
 bytes = { workspace = true }
+fsst-rs = { workspace = true }
 futures = { workspace = true, features = ["alloc"] }
 hashbrown = { workspace = true }
 loom = { workspace = true, optional = true }

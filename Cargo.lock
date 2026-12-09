@@ -3332,10 +3332,12 @@ dependencies = [
 name = "scandal"
 version = "0.1.0"
 dependencies = [
+ "alp",
  "arc-swap",
  "arrow-array",
  "arrow-schema",
  "bytes",
+ "fsst-rs",
  "futures",
  "hashbrown 0.17.2",
  "loom",

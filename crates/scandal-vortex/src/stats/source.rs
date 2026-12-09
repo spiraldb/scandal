@@ -1,9 +1,7 @@
 //! `VortexZoneSource` and `VortexFileZoneSource` [`EvidenceSource`] implementations.
 
 use std::fmt;
-use std::future::poll_fn;
 use std::sync::{Arc, OnceLock};
-use std::task::Poll;
 
 use futures::future::BoxFuture;
 use vortex_array::aggregate_fn::fns::sum::Sum;
@@ -11,27 +9,22 @@ use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
 use vortex_array::aggregate_fn::{AggregateFnRef, AggregateFnSatisfaction};
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{ConstantArray, StructArray};
-use vortex_array::buffer::BufferHandle;
-use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, FieldPath};
 use vortex_array::expr::{BoundExpression, ExactBoundExpr};
 use vortex_array::scalar::Scalar;
-use vortex_array::serde::SerializedArray;
 use vortex_array::stats::Precision;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray, VortexSessionExecute};
 use vortex_error::{VortexResult, vortex_err};
 use vortex_file::{FileStatistics, SegmentSpec};
 use vortex_layout::LayoutRef;
 use vortex_layout::layouts::file_stats::AggregateStats;
-use vortex_layout::layouts::flat::{Flat, FlatLayout};
-use vortex_layout::segments::SegmentSource;
+use vortex_layout::layouts::flat::Flat;
+use vortex_layout::layouts::zoned::zone_map::ZoneMap;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
 use scandal::compile::{EvidenceEvaluator, ZoneStats};
-use scandal::io::{
-    ByteRead, ObjectId, Priority, ReadBatch, ReadBatchBuilder, ReadBatchStep, ReadTarget,
-};
+use scandal::io::{ByteRead, ObjectId, ReadBatch, ReadTarget};
 use scandal::plan::{
     AggRequest, DynamicExprUpdates, EvidenceCost, EvidenceSource, FieldMaskOps, IoCx, ZoneBounds,
     ZoneMask,
@@ -40,9 +33,10 @@ use scandal::plan::{
 use crate::registry::VortexSharedState;
 
 use super::extract::{
-    build_prebuilt_from_struct, canon_opt, extract_zone_stats_from_struct, lookup_prebuilt_stat,
-    zone_stats_from_aggregate_stats,
+    align_stat_dtype, build_prebuilt_from_struct, canon_opt, extract_zone_stats_from_struct,
+    lookup_prebuilt_stat, resolve_zone_stat_column, zone_stats_from_aggregate_stats,
 };
+use super::{await_zone_read_batch, decode_flat_stats_handle, stage_zone_read_batch};
 
 /// Column-level [`EvidenceSource`] backed by a Vortex `ZonedLayout` stats table.
 pub struct VortexZoneSource {
@@ -53,7 +47,6 @@ pub struct VortexZoneSource {
     aggregate_fns: Arc<[AggregateFnRef]>,
     zone_base_idx: Option<usize>,
     stats_layout: Option<LayoutRef>,
-    segments: Arc<dyn SegmentSource>,
     segment_map: Arc<[SegmentSpec]>,
     object_id: ObjectId,
     shared_state: Arc<VortexSharedState>,
@@ -82,7 +75,6 @@ impl VortexZoneSource {
         aggregate_fns: Arc<[AggregateFnRef]>,
         zone_base_idx: Option<usize>,
         stats_layout: Option<LayoutRef>,
-        segments: Arc<dyn SegmentSource>,
         segment_map: Arc<[SegmentSpec]>,
         object_id: ObjectId,
         shared_state: Arc<VortexSharedState>,
@@ -96,7 +88,6 @@ impl VortexZoneSource {
             aggregate_fns,
             zone_base_idx,
             stats_layout,
-            segments,
             segment_map,
             object_id,
             shared_state,
@@ -104,36 +95,6 @@ impl VortexZoneSource {
             cached_stats_table: OnceLock::new(),
             cached_zone_stats: OnceLock::new(),
         }
-    }
-
-    /// Returns the number of zones in this `VortexZoneSource`.
-    #[must_use]
-    pub fn num_zones(&self) -> usize {
-        self.zone_bounds().len()
-    }
-
-    /// Returns the optional auxiliary statistics `LayoutRef`.
-    #[must_use]
-    pub fn stats_layout(&self) -> Option<&LayoutRef> {
-        self.stats_layout.as_ref()
-    }
-
-    /// Returns the backing `SegmentSource`.
-    #[must_use]
-    pub fn segments(&self) -> &Arc<dyn SegmentSource> {
-        &self.segments
-    }
-
-    /// Returns the `VortexSession`.
-    #[must_use]
-    pub fn session(&self) -> &VortexSession {
-        &self.session
-    }
-
-    /// Returns the `AggregateFnRef`s stored in this `ZonedLayout` stats table.
-    #[must_use]
-    pub fn aggregate_fns(&self) -> &[AggregateFnRef] {
-        &self.aggregate_fns
     }
 
     fn stats_segment_id(&self) -> Option<u32> {
@@ -151,7 +112,6 @@ impl VortexZoneSource {
             aggregate_fns: Arc::clone(&self.aggregate_fns),
             zone_base_idx: Some(0),
             stats_layout: self.stats_layout.clone(),
-            segments: Arc::clone(&self.segments),
             segment_map: Arc::clone(&self.segment_map),
             object_id: self.object_id,
             shared_state: Arc::clone(&self.shared_state),
@@ -159,6 +119,28 @@ impl VortexZoneSource {
             cached_stats_table: OnceLock::new(),
             cached_zone_stats: OnceLock::new(),
         }
+    }
+
+    fn cache_decoded_stats_table(&self, raw_id: u32, decoded: &StructArray) -> VortexResult<()> {
+        let mut ctx = self.session.create_execution_ctx();
+        let prebuilt = Arc::new(build_prebuilt_from_struct(
+            decoded,
+            &self.col_dtype,
+            &self.aggregate_fns,
+            self.zone_len,
+            self.full_row_count,
+            &mut ctx,
+        )?);
+        self.shared_state
+            .decoded_zone_stats()
+            .insert_with_prebuilt_for_object(
+                self.object_id,
+                raw_id,
+                decoded.clone(),
+                Arc::from([]),
+                prebuilt,
+            );
+        Ok(())
     }
 
     fn try_decode_preloaded_stats(&self) -> VortexResult<Option<StructArray>> {
@@ -172,8 +154,7 @@ impl VortexZoneSource {
         let Some(flat) = sl.as_opt::<Flat>() else {
             return Ok(None);
         };
-        let seg_ids = sl.segment_ids();
-        let Some(&seg_id) = seg_ids.first() else {
+        let Some(&seg_id) = sl.segment_ids().first() else {
             let _ = self.cached_stats_table.set(None);
             return Ok(None);
         };
@@ -196,40 +177,31 @@ impl VortexZoneSource {
             return Ok(None);
         };
         let decoded = decode_flat_stats_handle(sl, flat, handle, &self.session)?;
-        let mut ctx = self.session.create_execution_ctx();
-        let prebuilt = Arc::new(build_prebuilt_from_struct(
-            &decoded,
-            &self.col_dtype,
-            &mut ctx,
-        )?);
-        self.shared_state
-            .decoded_zone_stats()
-            .insert_with_prebuilt_for_object(
-                self.object_id,
-                raw_id,
-                decoded.clone(),
-                Arc::from([]),
-                prebuilt,
-            );
+        self.cache_decoded_stats_table(raw_id, &decoded)?;
         let _ = self.cached_stats_table.set(Some(decoded.clone()));
         Ok(Some(decoded))
     }
 
     fn stage_stats_table_fetch(&self, io: &mut IoCx<'_>) -> Option<ReadBatch> {
-        let sl = self.stats_layout.as_ref()?;
-        let _ = sl.as_opt::<Flat>()?;
-        let &seg_id = sl.segment_ids().first()?;
-        let idx = usize::try_from(*seg_id).unwrap_or(usize::MAX);
-        let spec = self.segment_map.get(idx)?;
+        let seg_id = self.stats_segment_id()?;
+        let spec = usize::try_from(seg_id)
+            .ok()
+            .and_then(|idx| self.segment_map.get(idx))?;
         let target = ReadTarget::new(
             self.object_id,
             ByteRead::range_aligned(spec.offset, spec.length, spec.alignment),
         );
-        let mut b = ReadBatchBuilder::with_capacity(1);
-        b.add_fetch_retained(target, true);
-        let batch = b.submit_into(io.session_mut(), Priority::Pioneer);
-        io.flush();
-        Some(batch)
+        Some(stage_zone_read_batch(io, target, true))
+    }
+
+    fn prepare_stats_table(
+        &self,
+        io: &mut IoCx<'_>,
+    ) -> VortexResult<(Option<StructArray>, Option<ReadBatch>)> {
+        match self.try_decode_preloaded_stats()? {
+            Some(st) => Ok((Some(st), None)),
+            None => Ok((None, self.stage_stats_table_fetch(io))),
+        }
     }
 
     async fn resolve_stats_table(
@@ -252,28 +224,7 @@ impl VortexZoneSource {
         let Some(flat) = sl.as_opt::<Flat>() else {
             return Ok(None);
         };
-        let handle = poll_fn(|cx| {
-            loop {
-                match batch.poll() {
-                    ReadBatchStep::Ready(Ok(mut bufs)) => {
-                        if let Some(h) = bufs.pop() {
-                            return Poll::Ready(Ok(h));
-                        }
-                        return Poll::Ready(Err(vortex_err!("empty zone ReadBatch")));
-                    }
-                    ReadBatchStep::Ready(Err(err)) => {
-                        return Poll::Ready(Err(vortex_err!("{err}")));
-                    }
-                    ReadBatchStep::Blocked(waiter) => {
-                        if waiter.register(cx.waker().clone()) {
-                            continue;
-                        }
-                        return Poll::Pending;
-                    }
-                }
-            }
-        })
-        .await?;
+        let handle = await_zone_read_batch(batch).await?;
         if let Some(&seg_id) = sl.segment_ids().first()
             && let Some((existing, z_stats)) = self
                 .shared_state
@@ -288,21 +239,7 @@ impl VortexZoneSource {
         }
         let decoded = decode_flat_stats_handle(sl, flat, handle, &self.session)?;
         if let Some(&seg_id) = sl.segment_ids().first() {
-            let mut ctx = self.session.create_execution_ctx();
-            let prebuilt = Arc::new(build_prebuilt_from_struct(
-                &decoded,
-                &self.col_dtype,
-                &mut ctx,
-            )?);
-            self.shared_state
-                .decoded_zone_stats()
-                .insert_with_prebuilt_for_object(
-                    self.object_id,
-                    *seg_id,
-                    decoded.clone(),
-                    Arc::from([]),
-                    prebuilt,
-                );
+            self.cache_decoded_stats_table(*seg_id, &decoded)?;
         }
         let _ = self.cached_stats_table.set(Some(decoded.clone()));
         Ok(Some(decoded))
@@ -316,6 +253,7 @@ impl VortexZoneSource {
         let extracted: Arc<[ZoneStats]> = Arc::from(extract_zone_stats_from_struct(
             st,
             &self.col_dtype,
+            &self.aggregate_fns,
             &mut ctx,
         )?);
         let _ = self.cached_zone_stats.set(extracted);
@@ -324,22 +262,6 @@ impl VortexZoneSource {
             .map(AsRef::as_ref)
             .ok_or_else(|| vortex_err!("OnceLock cached_zone_stats unset"))
     }
-}
-
-fn decode_flat_stats_handle(
-    sl: &LayoutRef,
-    flat: &FlatLayout,
-    handle: BufferHandle,
-    session: &VortexSession,
-) -> VortexResult<StructArray> {
-    let nzones = usize::try_from(sl.row_count()).unwrap_or(0);
-    let parts = match flat.array_tree() {
-        Some(tree) => SerializedArray::from_flatbuffer_and_segment(tree.clone(), handle)?,
-        None => SerializedArray::try_from(handle)?,
-    };
-    let arr = parts.decode(sl.dtype(), nzones, flat.array_ctx(), session)?;
-    let mut exec_ctx = session.create_execution_ctx();
-    arr.execute::<StructArray>(&mut exec_ctx)
 }
 
 impl EvidenceSource for VortexZoneSource {
@@ -395,41 +317,37 @@ impl EvidenceSource for VortexZoneSource {
             return Box::pin(async { Ok(None) });
         };
 
+        if let Some(seg_id) = self.stats_segment_id()
+            && let Some((st, _, prebuilt)) = self
+                .shared_state
+                .decoded_zone_stats()
+                .get_full_for_object(self.object_id, seg_id)
+            && base_z.saturating_add(nzones) <= st.len()
+        {
+            match lookup_prebuilt_stat(&prebuilt, agg, stat_dtype, Some(base_z..(base_z + nzones)))
+            {
+                Ok(Some(arr)) => return Box::pin(async move { Ok(Some(arr)) }),
+                Err(e) => return Box::pin(async move { Err(e) }),
+                Ok(None) => {}
+            }
+        }
+
         let agg = agg.clone();
         let stat_dtype = stat_dtype.clone();
-        let (pre_decoded, staged_batch) = match self.try_decode_preloaded_stats() {
-            Ok(Some(st)) => (Some(st), None),
-            Ok(None) => (None, self.stage_stats_table_fetch(io)),
+        let (pre_decoded, staged_batch) = match self.prepare_stats_table(io) {
+            Ok(pair) => pair,
             Err(e) => return Box::pin(async move { Err(e) }),
         };
 
         Box::pin(async move {
-            if let Some(sl) = &self.stats_layout
-                && let Some(&seg_id) = sl.segment_ids().first()
-                && let Some((st, _, prebuilt)) = self
-                    .shared_state
-                    .decoded_zone_stats()
-                    .get_full_for_object(self.object_id, *seg_id)
-                && base_z.saturating_add(nzones) <= st.len()
-                && let Some(arr) = lookup_prebuilt_stat(
-                    &prebuilt,
-                    &agg,
-                    &stat_dtype,
-                    Some(base_z..(base_z + nzones)),
-                )?
-            {
-                return Ok(Some(arr));
-            }
-
             let Some(st) = self.resolve_stats_table(pre_decoded, staged_batch).await? else {
                 return Ok(None);
             };
-            if let Some(sl) = &self.stats_layout
-                && let Some(&seg_id) = sl.segment_ids().first()
+            if let Some(seg_id) = self.stats_segment_id()
                 && let Some((cached_st, _, prebuilt)) = self
                     .shared_state
                     .decoded_zone_stats()
-                    .get_full_for_object(self.object_id, *seg_id)
+                    .get_full_for_object(self.object_id, seg_id)
                 && base_z.saturating_add(nzones) <= cached_st.len()
                 && let Some(arr) = lookup_prebuilt_stat(
                     &prebuilt,
@@ -458,29 +376,12 @@ impl EvidenceSource for VortexZoneSource {
                 }
             }
 
-            // Custom `AggregateFnVTable` fallback: match stored `ZonedLayout` columns directly.
-            let matched_col = self
-                .aggregate_fns
-                .iter()
-                .find(|stored| stored.can_satisfy(&agg) == AggregateFnSatisfaction::Exact)
-                .and_then(|stored| st.unmasked_field_by_name_opt(stored.to_string()))
-                .or_else(|| {
-                    self.aggregate_fns
-                        .is_empty()
-                        .then(|| st.unmasked_field_by_name_opt(agg.to_string()))
-                        .flatten()
-                });
-            if let Some(col_arr) = matched_col
+            // Custom / approximate `AggregateFnVTable` fallback: match stored `ZonedLayout` columns directly.
+            if let Some((col_arr, _)) = resolve_zone_stat_column(&st, &self.aggregate_fns, &agg)?
                 && base_z.saturating_add(nzones) <= col_arr.len()
             {
                 let sliced = col_arr.slice(base_z..(base_z + nzones))?;
-                let target_dt = stat_dtype.as_nullable();
-                let aligned = if sliced.dtype() == &target_dt {
-                    sliced
-                } else {
-                    sliced.cast(target_dt)?
-                };
-                return Ok(Some(aligned));
+                return align_stat_dtype(sliced, &stat_dtype).map(Some);
             }
             Ok(None)
         })
@@ -523,22 +424,41 @@ impl EvidenceSource for VortexZoneSource {
             {
                 return Ok(Some(full.slice(base_z..(base_z + nzones))));
             }
-            let full_view = self.full_file_view();
-            let full_bounds = full_view.zone_bounds();
-            let full_mask =
-                EvidenceEvaluator::eval_proof_uncached(proof, &full_view, &full_bounds, io, ctx)
-                    .await?;
+            // Fast column-rooted proof evaluation via upstream `vortex_layout::layouts::zoned::zone_map::ZoneMap`
+            // on non-float columns (avoiding per-zone `ZoneStats` unpacking while preserving Scandal's
+            // IEEE-754 `±0.0` float widening on float columns).
+            let mut zm_mask = None;
+            if !self.col_dtype.is_float() {
+                let (pre, staged) = self.prepare_stats_table(io)?;
+                if let Some(st) = self.resolve_stats_table(pre, staged).await?
+                    && let Ok(zm) = ZoneMap::try_new(
+                        self.col_dtype.clone(),
+                        st,
+                        Arc::clone(&self.aggregate_fns),
+                        self.zone_len,
+                        self.full_row_count,
+                    )
+                {
+                    zm_mask = Some(zm.prune(proof, &self.session)?);
+                }
+            }
+            let full_mask = match zm_mask {
+                Some(mask) => mask,
+                None => {
+                    let full_view = self.full_file_view();
+                    let full_bounds = full_view.zone_bounds();
+                    EvidenceEvaluator::eval_proof_uncached(proof, &full_view, &full_bounds, io, ctx)
+                        .await?
+                }
+            };
             self.shared_state.insert_zone_proof_for_object(
                 self.object_id,
                 seg_id,
                 key,
                 full_mask.clone(),
             );
-            if base_z.saturating_add(nzones) <= full_mask.len() {
-                Ok(Some(full_mask.slice(base_z..(base_z + nzones))))
-            } else {
-                Ok(None)
-            }
+            Ok((base_z.saturating_add(nzones) <= full_mask.len())
+                .then(|| full_mask.slice(base_z..(base_z + nzones))))
         }))
     }
 
@@ -557,9 +477,8 @@ impl EvidenceSource for VortexZoneSource {
                 .pure_field_path()
                 .is_some_and(|fp| fp.parts().len() <= 1);
         let (pre_decoded, staged_batch) = if needs_table {
-            match self.try_decode_preloaded_stats() {
-                Ok(Some(st)) => (Some(st), None),
-                Ok(None) => (None, self.stage_stats_table_fetch(io)),
+            match self.prepare_stats_table(io) {
+                Ok(pair) => pair,
                 Err(e) => return Box::pin(async move { Err(e) }),
             }
         } else {
@@ -597,21 +516,14 @@ impl EvidenceSource for VortexZoneSource {
 
             let mut ctx = self.session.create_execution_ctx();
 
-            // 1. Direct `can_satisfy` match against stored `ZonedLayout` `AggregateFnRef`s
+            // 1. Direct `can_satisfy == Exact` match against stored `ZonedLayout` `AggregateFnRef`s
             //    (covers built-ins + arbitrary custom `AggregateFnVTable`s!).
-            let matched_col = self
-                .aggregate_fns
-                .iter()
-                .find(|stored| stored.can_satisfy(&req.func) == AggregateFnSatisfaction::Exact)
-                .and_then(|stored| st.unmasked_field_by_name_opt(stored.to_string()))
-                .or_else(|| {
-                    self.aggregate_fns
-                        .is_empty()
-                        .then(|| st.unmasked_field_by_name_opt(req.func.to_string()))
-                        .flatten()
-                });
+            let matched_col = match resolve_zone_stat_column(&st, &self.aggregate_fns, &req.func)? {
+                Some((arr, true)) => Some(arr),
+                _ => None,
+            };
 
-            if let Some(field_arr) = canon_opt(matched_col, &mut ctx)? {
+            if let Some(field_arr) = canon_opt(matched_col.as_ref(), &mut ctx)? {
                 let mut out = Vec::with_capacity(n);
                 for (z, &is_live) in live.iter().enumerate() {
                     if !is_live || base_z + z >= field_arr.len() {
@@ -808,23 +720,20 @@ impl EvidenceSource for VortexFileZoneSource {
             Ok(None) => {}
         }
 
-        for stat in agg_stats.iter() {
-            if stat.aggregate_fn().can_satisfy(agg) == AggregateFnSatisfaction::Exact
-                && let Precision::Exact(val) = stat.value()
-                && !val.is_null()
-            {
-                let target_dt = stat_dtype.as_nullable();
-                let nullable = val.clone().into_nullable();
-                let aligned = if nullable.dtype() == &target_dt {
-                    Ok(nullable)
-                } else {
-                    nullable.cast(&target_dt)
-                };
-                return Box::pin(async move {
-                    let sc = aligned?;
-                    Ok(Some(ConstantArray::new(sc, 1).into_array()))
-                });
-            }
+        if let Precision::Exact(val) = agg_stats.get(agg)
+            && !val.is_null()
+        {
+            let target_dt = stat_dtype.as_nullable();
+            let nullable = val.into_nullable();
+            let aligned = if nullable.dtype() == &target_dt {
+                Ok(nullable)
+            } else {
+                nullable.cast(&target_dt)
+            };
+            return Box::pin(async move {
+                let sc = aligned?;
+                Ok(Some(ConstantArray::new(sc, 1).into_array()))
+            });
         }
         Box::pin(async { Ok(None) })
     }
