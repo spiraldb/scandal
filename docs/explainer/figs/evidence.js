@@ -114,7 +114,7 @@
         Fig.readout(ctx.readout, [
           { label: "Rank correlation", value: rho ? rho.text : "", claim: true },
           { label: "Queries plotted", value: pts.length + " of " + total },
-          { note: "Left of the dashed line the ScanDAL Parquet path sends more GETs than DataFusion Parquet does, as Q4 does, and is still faster. Hover or focus a dot for its values." }
+          { note: "Left of the dashed line the ScanDAL Parquet path sends more GETs than DataFusion Parquet does, as Q4 and Q6 do, and is still faster. Hover or focus a dot for its values." }
         ]);
         return;
       }

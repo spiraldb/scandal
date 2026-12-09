@@ -46,11 +46,15 @@ impl Worker {
         rows: RowSet,
         masks: Vec<FieldMask>,
     ) -> PinnedNodeFuture<dyn NestedNode, (RowSet, Vec<FieldMask>), VortexResult<ArrayRef>> {
+        let gate = self.late_mat_gate;
         PinnedNodeFuture::new(
             nested,
             (rows, masks),
             &self.scheduler,
-            |node, (r, m), io_cx| node.execute(r, m, io_cx),
+            move |node, (r, m), io_cx| {
+                io_cx.set_late_mat_gate(gate);
+                node.execute(r, m, io_cx)
+            },
         )
     }
 
@@ -633,6 +637,84 @@ impl Worker {
         self.start_project_phase(state, &ReadBuffers::empty(), is_lookahead)
     }
 
+    fn maybe_append_speculative_list_reads(
+        &self,
+        state: &LeaseState,
+        needed_cols: &ColMask,
+        bufs: &ReadBuffers,
+        missing: &mut Vec<IoRequest>,
+    ) -> VortexResult<()> {
+        if self.blueprint.is_unnest()
+            || self.late_mat_gate.mode == crate::kernel::LateMaterializationMode::AlwaysLate
+        {
+            return Ok(());
+        }
+        let mut candidates = Vec::new();
+        state.collect_speculative_list_candidates(
+            &self.blueprint,
+            &state.lease.plan,
+            &state.lease.live_rows,
+            needed_cols,
+            &mut candidates,
+        )?;
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let headroom_bytes = self.scheduler.prefetch_headroom_bytes() as u64;
+        let pipelined_morsels = self.estimate_pipelined_wave_morsels();
+        let mut used_headroom = 0_u64;
+        for cand in candidates {
+            let mut deduped: Vec<IoRequest> = Vec::new();
+            for req in cand.reqs {
+                if bufs.get_request(&req).is_some() {
+                    continue;
+                }
+                let placement = req.placement();
+                if let Some(existing) = missing
+                    .iter_mut()
+                    .chain(deduped.iter_mut())
+                    .find(|r| r.target == req.target && r.placement() == placement)
+                {
+                    if req.alignment() > existing.alignment() {
+                        *existing = existing.with_alignment(req.alignment());
+                    }
+                    if req.scope_retain() && !existing.scope_retain() {
+                        *existing = existing.with_scope_retain(true);
+                    }
+                    continue;
+                }
+                deduped.push(req);
+            }
+            if deduped.is_empty() {
+                continue;
+            }
+            let elem_bytes: u64 = deduped
+                .iter()
+                .map(|r| r.target.read.len() as u64)
+                .fold(0_u64, u64::saturating_add);
+            let obj_id = deduped[0].target.object;
+            let profile = self
+                .scheduler
+                .latency_profile(obj_id)
+                .unwrap_or_else(crate::kernel::ObjectLatencyProfile::in_memory);
+            let rem_headroom = headroom_bytes.saturating_sub(used_headroom);
+            let decision = self.late_mat_gate.evaluate_list_elements_prefetch(
+                profile,
+                elem_bytes,
+                cand.live_rows_len,
+                cand.list_row_count,
+                cand.single_segment_elements,
+                rem_headroom,
+                pipelined_morsels,
+            );
+            if decision.should_fuse() {
+                used_headroom = used_headroom.saturating_add(elem_bytes);
+                missing.extend(deduped);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn start_project_phase(
         &mut self,
         mut state: LeaseState,
@@ -715,11 +797,12 @@ impl Worker {
             &needed_cols,
             &mut reqs,
         )?;
-        let missing: Vec<_> = reqs
+        let mut missing: Vec<_> = reqs
             .into_iter()
             .filter(|r| bufs.get_request(r).is_none())
             .collect();
         if !missing.is_empty() {
+            self.maybe_append_speculative_list_reads(&state, &needed_cols, bufs, &mut missing)?;
             return self.submit_io(
                 state,
                 LeasePhase::Project,
@@ -776,11 +859,12 @@ impl Worker {
                 &needed_cols,
                 &mut reqs,
             )?;
-            let missing: Vec<_> = reqs
+            let mut missing: Vec<_> = reqs
                 .into_iter()
                 .filter(|r| bufs.get_request(r).is_none())
                 .collect();
             if !missing.is_empty() {
+                self.maybe_append_speculative_list_reads(&state, &needed_cols, bufs, &mut missing)?;
                 return self.submit_io(
                     state,
                     LeasePhase::Project,

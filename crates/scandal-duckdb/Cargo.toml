@@ -174,3 +174,13 @@ unimplemented = "deny"
 unwrap_in_result = "deny"
 unwrap_used = "deny"
 use_debug = "deny"
+
+# CI builds: line tables for workspace backtraces, no dependency debuginfo, debug assertions on.
+# Shrinks the target dir several-fold: full-debuginfo builds filled the runners' disks.
+[profile.ci]
+inherits = "dev"
+debug = "line-tables-only"
+incremental = false
+
+[profile.ci.package."*"]
+debug = false

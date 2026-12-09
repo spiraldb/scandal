@@ -261,9 +261,10 @@ impl IndexedPruneDriver {
             match &mut phase {
                 PrunePhase::EvalFalsify { c_idx, task } => match task.poll(cx) {
                     Poll::Ready(Ok(falsified_mask)) => {
-                        for z in 0..nzones.min(falsified_mask.len()) {
+                        let n = nzones.min(falsified_mask.len());
+                        for (z, live) in self.live.iter_mut().enumerate().take(n) {
                             if falsified_mask.value(z) {
-                                self.live[z] = false;
+                                *live = false;
                             }
                         }
                         if self.live.iter().all(|&b| !b) {

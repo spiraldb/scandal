@@ -67,6 +67,17 @@ impl ObjectLatencyProfile {
         )
     }
 
+    /// Round-trip latency at or above which storage counts as remote/high-latency (`1 ms`): far
+    /// above local NVMe (`50 µs`), far below any cloud object store.
+    pub const HIGH_LATENCY_RTT_NS: u64 = 1_000_000;
+
+    /// Whether this profile describes remote, high-latency storage (cloud object store) rather
+    /// than local disk or memory.
+    #[must_use]
+    pub const fn is_high_latency(&self) -> bool {
+        self.rtt_ns >= Self::HIGH_LATENCY_RTT_NS
+    }
+
     /// Infers a conservative [`ObjectLatencyProfile`] from an optional [`CoalesceConfig`] when no
     /// explicit latency profile was attached to an [`crate::io::ObjectSpec`]:
     /// - `distance >= 256 KiB` (cloud object store presets) -> [`Self::object_store()`] (`50 ms`, `100 MiB/s`)
@@ -470,6 +481,114 @@ impl LateMatCostGate {
             }
         }
     }
+
+    /// Evaluates whether unresolved `Plan::List` / `ListView` `elements` reads (`elem_bytes`)
+    /// should be speculatively prefetched alongside Wave-1 `offsets` (+ `validity`/`sizes`) to
+    /// collapse `offsets -> elements` from 2 RTTs (or $d + 1$ RTTs for nested lists) down to 1 RTT.
+    ///
+    /// - When `single_segment_elements == true` or `live_rows_len >= list_row_count`, waiting for
+    ///   `offsets` saves `0` bytes (`skip_ppm = 0`), so high-RTT scans fuse immediately into 1 RTT
+    ///   (subject to `max_fused_payload_bytes` and `available_headroom_bytes`).
+    /// - When `live_rows_len < list_row_count` across multi-segment `elements`, the expected bytes
+    ///   saved by waiting for `offsets` is proportional to `1 - live_rows_len / list_row_count`.
+    ///   If `expected_saved_bytes / bandwidth < rtt_penalty`, speculative Wave-1 prefetch wins;
+    ///   otherwise 2-RTT `offsets -> elements` saves bandwidth on large dead element payloads.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub const fn evaluate_list_elements_prefetch(
+        &self,
+        profile: ObjectLatencyProfile,
+        elem_bytes: u64,
+        live_rows_len: u64,
+        list_row_count: u64,
+        single_segment_elements: bool,
+        available_headroom_bytes: u64,
+        pipelined_morsels: u64,
+    ) -> LateMatDecision {
+        let skip_ppm: u64 =
+            if single_segment_elements || list_row_count == 0 || live_rows_len >= list_row_count {
+                0
+            } else {
+                let keep_ppm = ((live_rows_len as u128).saturating_mul(1_000_000)
+                    / (list_row_count as u128)) as u64;
+                1_000_000_u64.saturating_sub(keep_ppm)
+            };
+        let expected_saved_bytes =
+            ((elem_bytes as u128).saturating_mul(skip_ppm as u128) / 1_000_000) as u64;
+        let expected_saved_ns = if profile.bandwidth_bytes_per_sec == 0 {
+            u64::MAX
+        } else {
+            let ns = (expected_saved_bytes as u128).saturating_mul(1_000_000_000)
+                / (profile.bandwidth_bytes_per_sec as u128);
+            if ns > (u64::MAX as u128) {
+                u64::MAX
+            } else {
+                ns as u64
+            }
+        };
+        let max_ways = if self.max_wave_amortization_ways == 0 {
+            1
+        } else {
+            self.max_wave_amortization_ways
+        };
+        let ways = if pipelined_morsels <= 1 {
+            1
+        } else if pipelined_morsels > max_ways {
+            max_ways
+        } else {
+            pipelined_morsels
+        };
+        let rtt_penalty_ns = profile.rtt_ns / ways;
+
+        match self.mode {
+            LateMaterializationMode::AlwaysLate => LateMatDecision::DeferTwoRtt {
+                expected_saved_bytes,
+                expected_saved_ns,
+                rtt_penalty_ns,
+            },
+            LateMaterializationMode::AlwaysFuseSingleRtt => {
+                if elem_bytes == 0 || live_rows_len == 0 || elem_bytes > available_headroom_bytes {
+                    LateMatDecision::DeferTwoRtt {
+                        expected_saved_bytes,
+                        expected_saved_ns,
+                        rtt_penalty_ns,
+                    }
+                } else {
+                    LateMatDecision::FuseSingleRtt {
+                        expected_saved_bytes,
+                        expected_saved_ns,
+                        rtt_penalty_ns,
+                    }
+                }
+            }
+            LateMaterializationMode::Adaptive => {
+                if elem_bytes == 0
+                    || live_rows_len == 0
+                    || profile.rtt_ns < self.min_rtt_ns_for_fusion
+                    || elem_bytes > self.max_fused_payload_bytes
+                    || elem_bytes > available_headroom_bytes
+                {
+                    LateMatDecision::DeferTwoRtt {
+                        expected_saved_bytes,
+                        expected_saved_ns,
+                        rtt_penalty_ns,
+                    }
+                } else if expected_saved_ns < rtt_penalty_ns {
+                    LateMatDecision::FuseSingleRtt {
+                        expected_saved_bytes,
+                        expected_saved_ns,
+                        rtt_penalty_ns,
+                    }
+                } else {
+                    LateMatDecision::DeferTwoRtt {
+                        expected_saved_bytes,
+                        expected_saved_ns,
+                        rtt_penalty_ns,
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -628,5 +747,106 @@ mod tests {
             200_000
         );
         assert_eq!(gate.combined_selectivity_ppm(&[Some(500_000), Some(0)]), 0);
+    }
+
+    #[test]
+    fn list_elements_prefetch_cost_gate_selectivities_and_boundaries() {
+        let gate = LateMatCostGate::new();
+        let s3 = ObjectLatencyProfile::object_store();
+        let nvme = ObjectLatencyProfile::nvme();
+        let mem = ObjectLatencyProfile::in_memory();
+        let headroom = 64 * 1024 * 1024;
+
+        // 1. NVMe & in-memory stay 2-phase (zero regression on local / S4 tests).
+        assert!(
+            !gate
+                .evaluate_list_elements_prefetch(nvme, 256 * 1024, 1_000, 1_000, true, headroom, 1)
+                .should_fuse()
+        );
+        assert!(
+            !gate
+                .evaluate_list_elements_prefetch(mem, 256 * 1024, 1_000, 1_000, true, headroom, 1)
+                .should_fuse()
+        );
+
+        // 2. S3 unfiltered (100% live) or single-segment elements: 0 wasted bytes -> FuseSingleRtt!
+        assert!(
+            gate.evaluate_list_elements_prefetch(
+                s3,
+                4 * 1024 * 1024,
+                10_000,
+                10_000,
+                false,
+                headroom,
+                1
+            )
+            .should_fuse()
+        );
+        assert!(
+            gate.evaluate_list_elements_prefetch(
+                s3,
+                4 * 1024 * 1024,
+                10,
+                10_000,
+                true,
+                headroom,
+                1
+            )
+            .should_fuse()
+        );
+
+        // 3. S3 selective (1% live) across multi-segment elements:
+        //    - Small 400 KiB elements (< 5 MiB breakeven): FuseSingleRtt!
+        //    - Large 7 MiB multi-segment elements (~6.93 MiB wasted > 5 MiB): DeferTwoRtt!
+        //    - Giant 16 MiB elements (> 8 MiB max_fused_payload_bytes): DeferTwoRtt even at 100%!
+        assert!(
+            gate.evaluate_list_elements_prefetch(s3, 400 * 1024, 100, 10_000, false, headroom, 1)
+                .should_fuse()
+        );
+        assert!(
+            !gate
+                .evaluate_list_elements_prefetch(
+                    s3,
+                    7 * 1024 * 1024,
+                    100,
+                    10_000,
+                    false,
+                    headroom,
+                    1
+                )
+                .should_fuse()
+        );
+        assert!(
+            !gate
+                .evaluate_list_elements_prefetch(
+                    s3,
+                    16 * 1024 * 1024,
+                    10_000,
+                    10_000,
+                    false,
+                    headroom,
+                    1
+                )
+                .should_fuse()
+        );
+
+        // 4. Explicit policy overrides + empty/headroom guards.
+        assert!(
+            !LateMatCostGate::new()
+                .with_mode(LateMaterializationMode::AlwaysLate)
+                .evaluate_list_elements_prefetch(s3, 64 * 1024, 1_000, 1_000, true, headroom, 1)
+                .should_fuse()
+        );
+        assert!(
+            LateMatCostGate::new()
+                .with_mode(LateMaterializationMode::AlwaysFuseSingleRtt)
+                .evaluate_list_elements_prefetch(nvme, 64 * 1024, 10, 1_000, false, headroom, 1)
+                .should_fuse()
+        );
+        assert!(
+            !gate
+                .evaluate_list_elements_prefetch(s3, 512 * 1024, 1_000, 1_000, true, 128 * 1024, 1)
+                .should_fuse()
+        );
     }
 }

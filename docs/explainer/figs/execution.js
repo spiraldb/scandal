@@ -208,7 +208,9 @@
   });
 
   // ======================================================================= F5.2
-  // One Lease of Q6 through the live phases (scan/worker/filter.rs, scan/worker/project.rs). Runtime
+  // One Lease of Q6 through the live phases (scan/worker/filter.rs, scan/worker/project.rs). The I/O
+  // rounds are those of local storage: on object storage LateMatCostGate (kernel/late_mat.rs, wired in
+  // filter.rs maybe_fuse_late_mat_reads) may fetch rounds 2-4 with round 1; decode order is unchanged. Runtime
   // filters are conjuncts like any other; Q6 has none. Row counts are the derived Q6 values from data.js, summed over the kept zones.
   Fig.mount("fig-lease-phases", function (ctx) {
     var C = ctx.data.canon;
@@ -262,7 +264,7 @@
         { label: "Rows alive", value: Fig.fmt.int(STEPS[i].rows), claim: true },
         { label: "Values decoded", value: Fig.fmt.int(dec) },
         { label: "Decode everything", value: Fig.fmt.int(baseline) },
-        { label: "I/O rounds", value: rounds }
+        { label: "I/O rounds, local storage", value: rounds }
       ]);
     }
     return draw;

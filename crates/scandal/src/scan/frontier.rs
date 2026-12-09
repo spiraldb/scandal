@@ -372,6 +372,31 @@ impl Frontier {
         })
     }
 
+    /// Atomically checks `predicate(row_start, is_lazy_scout)` on the front item of `queue`
+    /// under a single mutex acquisition and pops it if `predicate` returns `true`.
+    /// Increments `active_scouts` when returning a `Scout`.
+    #[must_use]
+    pub(crate) fn pop_front_if(
+        &self,
+        predicate: impl FnOnce(u64, bool) -> bool,
+    ) -> Option<(FrontierWork, SatisfactionVec, LeaseEvidenceVec)> {
+        let mut state = self.state.lock();
+        let (row_start, is_lazy_scout) = match state.queue.front()? {
+            (FrontierWork::Lease(l), _, _) => (l.row_range.start, false),
+            (FrontierWork::Scout(s), _, _) => {
+                (s.row_range.start, matches!(s.plan.as_ref(), Plan::Lazy(_)))
+            }
+        };
+        if !predicate(row_start, is_lazy_scout) {
+            return None;
+        }
+        let (work, satisfaction, retained_evidence) = state.queue.pop_front()?;
+        if matches!(work, FrontierWork::Scout(_)) {
+            state.active_scouts += 1;
+        }
+        Some((work, satisfaction, retained_evidence))
+    }
+
     /// Pops the next unit of work (`Lease`s first, then `Scout`s).
     /// Increments `active_scouts` when returning a `Scout`.
     #[must_use]

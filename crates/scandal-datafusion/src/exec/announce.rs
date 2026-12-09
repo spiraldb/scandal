@@ -165,10 +165,26 @@ pub(super) fn collect_generic_plan_targets_masks(
         }
         Plan::Sequence(_) => Ok(()),
         Plan::List {
-            offsets, elements, ..
+            offsets,
+            elements,
+            validity,
+            ..
         } => {
             collect_generic_plan_targets_masks(offsets, &[FieldMask::All], out)?;
-            collect_generic_plan_targets_masks(elements, &[FieldMask::All], out)
+            if let Some(val) = validity {
+                collect_generic_plan_targets_masks(val, &[FieldMask::All], out)?;
+            }
+            let elem_masks = if masks.is_empty() || masks.iter().any(FieldMask::matches_all) {
+                vec![FieldMask::All]
+            } else {
+                let stepped = FieldMaskOps::step(masks, &Field::ElementType);
+                if stepped.is_empty() {
+                    vec![FieldMask::All]
+                } else {
+                    stepped
+                }
+            };
+            collect_generic_plan_targets_masks(elements, &elem_masks, out)
         }
         Plan::Dict { codes, values, .. } => {
             collect_generic_plan_targets_masks(values, &[FieldMask::All], out)?;

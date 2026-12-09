@@ -1,0 +1,64 @@
+name: Setup Rust
+description: >-
+  The rust-toolchain.toml toolchain, mold as the linker, Cargo's downloads from actions/cache and,
+  on RunsOn, sccache on RunsOn's S3 cache bucket. Run it right after checkout, before anything
+  compiles.
+
+inputs:
+  cache-key:
+    description: >-
+      Scope for the Cargo download and toolchain cache. Jobs that fetch different dependency sets
+      keep their own, so one job's subset never stands in for another's.
+    required: true
+  tools:
+    description: Extra tools for taiki-e/install-action, comma-separated (e.g. cargo-nextest).
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    # Exports SCCACHE_BUCKET, SCCACHE_REGION and the key prefix, and points actions/cache at the
+    # same S3 bucket. Nothing may start the sccache server before this: a running server keeps its
+    # startup configuration. Fork pull requests run on GitHub-hosted runners and skip it.
+    - name: Configure RunsOn caches
+      if: runner.environment == 'self-hosted'
+      uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670 # v2.7.1
+      with:
+        sccache: s3
+
+    - name: Restore Cargo's downloads and the toolchain
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: |
+          ~/.cargo/registry/index/
+          ~/.cargo/registry/cache/
+          ~/.cargo/git/db/
+          ~/.rustup/toolchains/
+          ~/.rustup/update-hashes/
+        key: rust-${{ inputs.cache-key }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', '**/Cargo.lock') }}
+        restore-keys: rust-${{ inputs.cache-key }}-${{ runner.os }}-${{ runner.arch }}-
+
+    # With no argument, rustup installs rust-toolchain.toml's channel and components.
+    - name: Install the toolchain
+      shell: bash
+      run: |
+        rustup toolchain install
+        rustc --version
+        cargo --version
+
+    # Makes mold the system linker, so no -fuse-ld flag needs to reach RUSTFLAGS.
+    - uses: rui314/setup-mold@339e96b4ff1f3bd865856ba4cbbe8818a7acb038 # v1
+
+    - name: Install tools
+      uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+      with:
+        tool: sccache@0.19.0${{ inputs.tools != '' && format(',{0}', inputs.tools) || '' }}
+
+    # cc-rs picks sccache up from RUSTC_WRAPPER too, so build scripts' C++ is cached as well.
+    - name: Start the compiler cache
+      if: runner.environment == 'self-hosted'
+      shell: bash
+      run: |
+        sccache --start-server
+        sccache --zero-stats
+        echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"

@@ -383,10 +383,9 @@ fn try_unwrap_lossless_col<'a>(
     }
     let (inner, target_dt) = if let Some(c) = any.downcast_ref::<CastExpr>() {
         (c.expr(), c.cast_type())
-    } else if let Some(c) = any.downcast_ref::<TryCastExpr>() {
-        (c.expr(), c.cast_type())
     } else {
-        return None;
+        let c = any.downcast_ref::<TryCastExpr>()?;
+        (c.expr(), c.cast_type())
     };
     let (id, field) = try_unwrap_lossless_col(inner, table_schema)?;
     let src_dt = field.data_type();
@@ -505,10 +504,9 @@ fn try_translate_decimal_cast_comparison(
     let bin = expr_any(remapped).downcast_ref::<PhysicalBinaryExpr>()?;
     let (cast_side, op, lit_val) = if let Some(sv) = extract_physical_lit(bin.right()) {
         (bin.left(), *bin.op(), sv)
-    } else if let Some(sv) = extract_physical_lit(bin.left()) {
-        (bin.right(), flip_operator(*bin.op())?, sv)
     } else {
-        return None;
+        let sv = extract_physical_lit(bin.left())?;
+        (bin.right(), flip_operator(*bin.op())?, sv)
     };
 
     if !matches!(
@@ -520,10 +518,9 @@ fn try_translate_decimal_cast_comparison(
 
     let (inner_expr, cast_dt) = if let Some(c) = expr_any(cast_side).downcast_ref::<CastExpr>() {
         (c.expr(), c.cast_type())
-    } else if let Some(c) = expr_any(cast_side).downcast_ref::<TryCastExpr>() {
-        (c.expr(), c.cast_type())
     } else {
-        return None;
+        let c = expr_any(cast_side).downcast_ref::<TryCastExpr>()?;
+        (c.expr(), c.cast_type())
     };
 
     let phys_col = expr_any(inner_expr).downcast_ref::<PhysicalColumn>()?;

@@ -60,7 +60,7 @@
 
   <section class="internals" data-for="rust" id="int-probe-state">
     <h3>The probe state machines</h3>
-    <p>The public driver reports <code>PointProbeState::NeedWave</code>, <code>ExecutingWave</code> or <code>Done</code>, and <code>RandomProbe</code> is an alias for <code>Probe</code>. Inside a wave the executor moves through <code>Idle</code>, <code>ResolvingDeletes</code>, <code>ResolvingZoneBounds</code>, <code>FetchingRowIdPayloads</code>, <code>FetchingKeyColumns</code> and <code>FetchingKeyPayloads</code>, and every state that waits returns <code>Blocked</code> and does not read. The cache defaults are in <code class="path">crates/scandal/src/probe/random/driver/mod.rs:51-52</code>. Entries are pinned by kind (<code>Footer</code>, <code>ZoneMap</code>, <code>Bloom</code>, <code>DictValues</code>), and the probe driver pins dictionary values only. The main tier evicts clock-style with a two-bit counter.</p>
+    <p>The public driver reports <code>PointProbeState::NeedWave</code>, <code>ExecutingWave</code> or <code>Done</code>, and <code>RandomProbe</code> is an alias for <code>Probe</code>. Inside a wave the executor moves through <code>Idle</code>, <code>ResolvingDeletes</code>, <code>ResolvingZoneBounds</code>, <code>FetchingRowIdPayloads</code>, <code>FetchingKeyColumns</code> and <code>FetchingKeyPayloads</code>, and every state that waits returns <code>Blocked</code> and does not read. The cache defaults are in <code class="path">crates/scandal/src/probe/random/driver/mod.rs:48-49</code>. Entries are pinned by kind (<code>Footer</code>, <code>ZoneMap</code>, <code>Bloom</code>, <code>DictValues</code>), and the probe driver pins dictionary values only. The main tier evicts clock-style with a two-bit counter.</p>
   </section>
 
   <section class="prose">
@@ -69,7 +69,7 @@
   </section>
 
   <aside class="in-code">
-    <header><span class="crate">vortex-scan</span><code class="path">crates/scandal/src/kernel/gallop.rs</code><code class="sym">ZoneGallop::partition_point_from</code><span class="loc">L58-70 @ b73d573</span></header>
+    <header><span class="crate">vortex-scan</span><code class="path">crates/scandal/src/kernel/gallop.rs</code><code class="sym">ZoneGallop::partition_point_from</code><span class="loc">L58-70 @ f5a1577</span></header>
     <pre><code>        if start &gt;= len || !pred(start) {
             return start.min(len);
         }
@@ -111,8 +111,8 @@
   <section class="internals" data-for="datafusion" id="int-probe-join">
     <h3>When a hash join becomes a probe</h3>
     <p><code>SortedProbeJoinRule</code> is a <code>PhysicalOptimizerRule</code> that <code>register_scandal_rules</code> adds when the <code>probe</code> feature is on. It matches a <code>HashJoinExec</code> of type <code>LeftSemi</code>, <code>LeftAnti</code>, <code>RightSemi</code> or <code>RightAnti</code> with exactly one equi-key and no join filter, and replaces it with <code>ScandalSortedProbeExec</code>. The join type picks the sides: for <code>LeftSemi</code> and <code>LeftAnti</code> the left input is the file and the right input becomes the key stream, and for <code>RightSemi</code> and <code>RightAnti</code> it is the other way round.</p>
-    <p>The rewrite is declined unless the file side is a <code>ScandalExec</code> over Vortex or Parquet declared sorted with the join key as its first sort column, with no pushed predicates and no limit, not a lazy file set, no deletes (<code>has_deletes</code>, <code class="path">crates/scandal-datafusion/src/optimizer.rs:362</code>) and a supported key type. A null-aware join on a nullable key is also declined. The operator collects every partition of the key side, sorts and deduplicates the keys, then splits each file into row-group or zone ranges, enough to cover the output partitions, and builds one <code>SortedProbe</code> per split. The probes are spread over the output partitions, which run in parallel.</p>
-    <p>The driver moves through <code>LoadingZones</code>, <code>NeedKeys</code>, <code>Probing</code> and <code>Done</code>. <code>NeedKeys</code> carries a row ordinal, the start of the chunk at the cursor, and not a key. The chunks come from <code>flatten_sorted_chunks</code> (<code class="path">crates/scandal/src/probe/sorted/file_cursor.rs:203-264</code>), which handles deletes in two ways that matter. It reads only deletes whose source preloaded them, and a lazy source is skipped without an error (<code>PreloadedDeletes::Lazy => {}</code>). And a <code>Sequence</code> child whose <code>materialize</code> fails is skipped silently, which drops that child's rows from the answer. Neither is reachable through the DataFusion rule, which declines deletes and builds its files itself.</p>
+    <p>The rewrite is declined unless the file side is a <code>ScandalExec</code> over Vortex or Parquet declared sorted with the join key as its first sort column, with no pushed predicates and no limit, not a lazy file set, no deletes (<code>has_deletes</code>, <code class="path">crates/scandal-datafusion/src/optimizer.rs:406</code>) and a supported key type. A null-aware join on a nullable key is also declined, as is a null-equal join (<code>IS NOT DISTINCT FROM</code>). The operator collects every partition of the key side, sorts and deduplicates the keys, then splits each file into row-group or zone ranges, enough to cover the output partitions, and builds one <code>SortedProbe</code> per split. The probes are spread over the output partitions, which run in parallel.</p>
+    <p>The driver moves through <code>LoadingZones</code>, <code>NeedKeys</code>, <code>Probing</code> and <code>Done</code>. <code>NeedKeys</code> carries a row ordinal, the start of the chunk at the cursor, and not a key. The chunks come from <code>flatten_sorted_chunks</code> (<code class="path">crates/scandal/src/probe/sorted/file_cursor.rs:217-279</code>), which handles deletes in two ways that matter. It reads only deletes whose source preloaded them, and a lazy source is skipped without an error (<code>PreloadedDeletes::Lazy => {}</code>). And a <code>Sequence</code> child whose <code>materialize</code> fails is skipped silently, which drops that child's rows from the answer. Neither is reachable through the DataFusion rule, which declines deletes and builds its files itself.</p>
   </section>
 
   <section class="prose">
@@ -122,7 +122,7 @@
   </section>
 
   <aside class="in-code">
-    <header><span class="crate">vortex-scan</span><code class="path">crates/scandal/src/kernel/loser_tree.rs</code><code class="sym">LoserTree::check_passthrough_zone</code><span class="loc">L160-169 @ b73d573</span></header>
+    <header><span class="crate">vortex-scan</span><code class="path">crates/scandal/src/kernel/loser_tree.rs</code><code class="sym">LoserTree::check_passthrough_zone</code><span class="loc">L160-169 @ f5a1577</span></header>
     <pre><code>pub fn check_passthrough_zone&lt;F&gt;(&amp;self, zone_max_key: &amp;K, mut cmp: F) -&gt; Option&lt;usize&gt;
 where
     F: FnMut(&amp;K, &amp;K) -&gt; Ordering,
@@ -163,7 +163,7 @@ where
   </section>
 
   <aside class="in-code">
-    <header><span class="crate">vortex-scan</span><code class="path">crates/scandal/src/scan/worker/project.rs</code><code class="sym">Worker::poll_pending_node_slot</code><span class="loc">L96-107 @ b73d573</span></header>
+    <header><span class="crate">vortex-scan</span><code class="path">crates/scandal/src/scan/worker/project.rs</code><code class="sym">Worker::poll_pending_node_slot</code><span class="loc">L96-107 @ f5a1577</span></header>
     <pre><code>                    Poll::Pending =&gt; {
                         if waiter.has_advanced() {
                             progressed = true;
@@ -193,7 +193,7 @@ where
     <h2 id="limits">Limits specific to the drivers</h2>
     <p>Cross-cutting limits are in the <a href="evidence.html#limits">caveat register</a>.</p>
     <ul>
-      <li>Only <code>SortedProbe</code> is reachable from an engine, and only through an opt-in rule that declines tables with deletes. <code>Probe</code>, <code>Merge</code> and the <code>Splitter</code> have no host, and their numbers come from fixtures.</li>
+      <li>Only <code>SortedProbe</code> is reachable from an engine, and only through an opt-in rule that declines tables with deletes. <code>Probe</code> also backs a test-only DataFusion top-K rule, and <code>Probe</code> and the <code>Splitter</code> are exposed through the <code>scandal-ffi</code> C ABI, whose only caller is its own test. <code>Merge</code> has no host. Their numbers come from fixtures.</li>
       <li><code>SortedProbe</code> and <code>Merge</code> ignore delete sources that need I/O, and <code>SortedProbe</code> drops a <code>Sequence</code> child that fails to materialize without an error.</li>
       <li>Waves run one at a time and are never merged. The segment cache pins dictionary values only, and on flat layouts a lookup fetches the whole projected segment.</li>
       <li>A merge zone passes through only if it is null-free and bounded, and the zone-level gain vanishes when runs overlap everywhere.</li>

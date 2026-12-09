@@ -130,7 +130,8 @@ fn match_unnest_chain(node: &Arc<dyn ExecutionPlan>) -> Option<MatchedUnnestChai
         } else if downcast_plan::<UnnestExec>(&next).is_some() {
             mid_proj = Some(cur);
             cur = next;
-        } else if let Some(next_proj) = downcast_plan::<ProjectionExec>(&next) {
+        } else {
+            let next_proj = downcast_plan::<ProjectionExec>(&next)?;
             let after_next = peel_pass_through(next_proj.input());
             if downcast_plan::<UnnestExec>(&after_next).is_some() {
                 outer_proj = Some(cur);
@@ -139,8 +140,6 @@ fn match_unnest_chain(node: &Arc<dyn ExecutionPlan>) -> Option<MatchedUnnestChai
             } else {
                 return None;
             }
-        } else {
-            return None;
         }
     }
 

@@ -4,3 +4,6 @@ target/
 .claude/
 crates/scandal-duckdb/duckdb
 .wrangler/
+
+# Local tool history
+.history
