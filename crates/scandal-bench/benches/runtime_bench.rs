@@ -58,7 +58,6 @@ use object_store::{
 };
 use parking_lot::RwLock;
 use scandal::budget::S3FifoStats;
-use scandal::host::IoPumpMode;
 use scandal::io::IoLimits;
 use scandal::{HostMemoryAccountant, ScanRuntime, ScanRuntimeBuilder};
 use scandal_bench::{ThrottledMetrics, ThrottledObjectStore};
@@ -1032,11 +1031,6 @@ async fn build_mode_engine(
     let pool_tracker = PeakTrackingMemoryPool::new(pool_cap_bytes);
     let pool: Arc<dyn MemoryPool> = Arc::clone(&pool_tracker) as Arc<dyn MemoryPool>;
 
-    let pump_mode = match backend {
-        StorageBackend::Nvme => IoPumpMode::SharedRuntime,
-        StorageBackend::S350ms => IoPumpMode::DedicatedThread,
-    };
-
     let (runtime, accountant) = if mode.uses_scandal_runtime() {
         let acc = DataFusionMemoryAccountant::new(&pool, "ScandalSharedRuntime");
         let io_limits = match backend {
@@ -1047,7 +1041,6 @@ async fn build_mode_engine(
             .with_memory_budget_bytes(runtime_budget_bytes)
             .with_accountant(Arc::clone(&acc) as Arc<dyn HostMemoryAccountant>)
             .with_io_limits(io_limits)
-            .with_pump_mode(pump_mode)
             .without_page_cache();
         if mode.uses_warm_s3fifo() {
             builder = builder
@@ -1160,7 +1153,7 @@ async fn build_mode_engine(
                 } else {
                     (ScandalFormat::Vortex, "vortex", &t.vortex_path)
                 };
-                let mut tcfg = ScandalTableConfig::new().with_io_pump_mode(pump_mode);
+                let mut tcfg = ScandalTableConfig::new();
                 if let Some(ref rt) = runtime {
                     tcfg = tcfg.with_runtime(Arc::clone(rt));
                 }

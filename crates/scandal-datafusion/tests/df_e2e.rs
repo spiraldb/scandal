@@ -5,8 +5,7 @@
 //!    and **Parquet**, asserting exact row/value parity against DataFusion's built-in `ParquetExec`!
 //! 2. Multi-partition `INNER JOIN` (`HashJoinExec` `DynamicFilterPhysicalExpr` pushdown) over both
 //!    **Vortex** and **Parquet**, proving `zones_pruned_dynamic > 0`, `ExecutionPlan::metrics()`
-//!    telemetry population, and exact SQL parity across both `IoPumpMode::SharedRuntime` and
-//!    `IoPumpMode::DedicatedThread`!
+//!    telemetry population, and exact SQL parity.
 //! 3. Multi-file tables + `ObjectStoreDriver` (`InMemory`) + `LIMIT` early-stop + `SegmentBudget`
 //!    enforcement + explicit `Utf8` schema override reconciliation + `ExecutionPlan::reset_state`!
 #![allow(clippy::tests_outside_test_module, clippy::cast_possible_truncation)]
@@ -57,9 +56,8 @@ use scandal::plan::SortOrder;
 #[cfg(feature = "probe")]
 use scandal_datafusion::ScandalSortedProbeExec;
 use scandal_datafusion::{
-    DataFusionMemoryAccountant, IoPumpMode, ScanRuntimeBuilder, ScandalAggExec, ScandalExec,
-    ScandalFormat, ScandalObjectEntry, ScandalTableConfig, ScandalTableProvider,
-    register_scandal_rules,
+    DataFusionMemoryAccountant, ScanRuntimeBuilder, ScandalAggExec, ScandalExec, ScandalFormat,
+    ScandalObjectEntry, ScandalTableConfig, ScandalTableProvider, register_scandal_rules,
 };
 use tempfile::TempDir;
 use vortex_array::IntoArray;
@@ -360,7 +358,7 @@ fn collect_scandal_execs(plan: &Arc<dyn ExecutionPlan>) -> Vec<Arc<ScandalExec>>
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn sql_parity_vortex_and_parquet_across_pump_modes() -> VortexResult<()> {
+async fn sql_parity_vortex_and_parquet() -> VortexResult<()> {
     let tmp = TempDir::new().map_err(|e| vortex_err!("{e}"))?;
     let vx_session = make_vortex_writer_session();
 
@@ -424,36 +422,32 @@ async fn sql_parity_vortex_and_parquet_across_pump_modes() -> VortexResult<()> {
         (ScandalFormat::Parquet, &pq_path),
         (ScandalFormat::Vortex, &vx_path),
     ] {
-        for pump_mode in [IoPumpMode::SharedRuntime, IoPumpMode::DedicatedThread] {
-            let cfg = ScandalTableConfig::new()
-                .with_io_pump_mode(pump_mode)
-                .with_segment_budget_bytes(16 * 1024 * 1024);
-            let provider = ScandalTableProvider::try_from_local_path(format, path, cfg)
-                .await
-                .map_err(|e| vortex_err!("{e}"))?;
+        let cfg = ScandalTableConfig::new().with_segment_budget_bytes(16 * 1024 * 1024);
+        let provider = ScandalTableProvider::try_from_local_path(format, path, cfg)
+            .await
+            .map_err(|e| vortex_err!("{e}"))?;
 
-            let ctx = SessionContext::new_with_config(df_cfg.clone());
-            ctx.register_table("fact", Arc::new(provider))
-                .map_err(|e| vortex_err!("{e}"))?;
+        let ctx = SessionContext::new_with_config(df_cfg.clone());
+        ctx.register_table("fact", Arc::new(provider))
+            .map_err(|e| vortex_err!("{e}"))?;
 
-            for &(sql, ordered) in queries {
-                assert_sql_parity(&oracle_ctx, &ctx, sql, ordered).await?;
-            }
-
-            // Unordered `LIMIT 25` early-termination row count check
-            let lim_batches = ctx
-                .sql("SELECT id, pname FROM fact LIMIT 25")
-                .await
-                .map_err(|e| vortex_err!("{e}"))?
-                .collect()
-                .await
-                .map_err(|e| vortex_err!("{e}"))?;
-            let lim_rows: usize = lim_batches.iter().map(RecordBatch::num_rows).sum();
-            vortex_ensure!(
-                lim_rows == 25,
-                "Expected 25 rows from LIMIT 25 on {format:?}/{pump_mode:?}, got {lim_rows}"
-            );
+        for &(sql, ordered) in queries {
+            assert_sql_parity(&oracle_ctx, &ctx, sql, ordered).await?;
         }
+
+        // Unordered `LIMIT 25` early-termination row count check
+        let lim_batches = ctx
+            .sql("SELECT id, pname FROM fact LIMIT 25")
+            .await
+            .map_err(|e| vortex_err!("{e}"))?
+            .collect()
+            .await
+            .map_err(|e| vortex_err!("{e}"))?;
+        let lim_rows: usize = lim_batches.iter().map(RecordBatch::num_rows).sum();
+        vortex_ensure!(
+            lim_rows == 25,
+            "Expected 25 rows from LIMIT 25 on {format:?}, got {lim_rows}"
+        );
     }
 
     Ok(())
@@ -505,105 +499,101 @@ async fn hash_join_dynamic_filter_prunes_zones_on_vortex_and_parquet() -> Vortex
         (ScandalFormat::Parquet, &fact_pq_path, &dim_pq_path),
         (ScandalFormat::Vortex, &fact_vx_path, &dim_vx_path),
     ] {
-        for pump_mode in [IoPumpMode::SharedRuntime, IoPumpMode::DedicatedThread] {
-            // Use `target_partitions = 1` first to verify deterministic single-worker `zones_pruned_dynamic >= 2`
-            // (where build completes before probe claims zones 0..2), AND `target_partitions = 4` for parallel parity!
-            for partitions in [1_usize, 4_usize] {
-                let run_cfg = SessionConfig::new().with_target_partitions(partitions);
-                let ctx = SessionContext::new_with_config(run_cfg);
+        // Use `target_partitions = 1` first to verify deterministic single-worker `zones_pruned_dynamic >= 2`
+        // (where build completes before probe claims zones 0..2), AND `target_partitions = 4` for parallel parity!
+        for partitions in [1_usize, 4_usize] {
+            let run_cfg = SessionConfig::new().with_target_partitions(partitions);
+            let ctx = SessionContext::new_with_config(run_cfg);
 
-                let t_cfg = ScandalTableConfig::new()
-                    .with_io_pump_mode(pump_mode)
-                    .with_target_morsel_rows(8_192);
-                let fact_prov =
-                    ScandalTableProvider::try_from_local_path(format, f_path, t_cfg.clone())
-                        .await
-                        .map_err(|e| vortex_err!("{e}"))?;
-                let dim_prov = ScandalTableProvider::try_from_local_path(format, d_path, t_cfg)
+            let t_cfg = ScandalTableConfig::new().with_target_morsel_rows(8_192);
+            let fact_prov =
+                ScandalTableProvider::try_from_local_path(format, f_path, t_cfg.clone())
                     .await
                     .map_err(|e| vortex_err!("{e}"))?;
+            let dim_prov = ScandalTableProvider::try_from_local_path(format, d_path, t_cfg)
+                .await
+                .map_err(|e| vortex_err!("{e}"))?;
 
-                ctx.register_table("fact", Arc::new(fact_prov))
-                    .map_err(|e| vortex_err!("{e}"))?;
-                ctx.register_table("dim", Arc::new(dim_prov))
-                    .map_err(|e| vortex_err!("{e}"))?;
+            ctx.register_table("fact", Arc::new(fact_prov))
+                .map_err(|e| vortex_err!("{e}"))?;
+            ctx.register_table("dim", Arc::new(dim_prov))
+                .map_err(|e| vortex_err!("{e}"))?;
 
-                assert_sql_parity(&oracle_ctx, &ctx, join_sql, true).await?;
-                assert_sql_parity(&oracle_ctx, &ctx, empty_join_sql, true).await?;
+            assert_sql_parity(&oracle_ctx, &ctx, join_sql, true).await?;
+            assert_sql_parity(&oracle_ctx, &ctx, empty_join_sql, true).await?;
 
-                // Execute physical plan directly to inspect `ScandalExec` telemetry & DataFusion metrics!
-                let df = ctx.sql(join_sql).await.map_err(|e| vortex_err!("{e}"))?;
-                let phys_plan = df
-                    .create_physical_plan()
-                    .await
-                    .map_err(|e| vortex_err!("{e}"))?;
-                let out_batches = collect(Arc::clone(&phys_plan), ctx.task_ctx())
-                    .await
-                    .map_err(|e| vortex_err!("{e}"))?;
-                let total_rows: usize = out_batches.iter().map(RecordBatch::num_rows).sum();
-                vortex_ensure!(
-                    total_rows == 32,
-                    "Expected 32 joined rows, got {total_rows}"
-                );
+            // Execute physical plan directly to inspect `ScandalExec` telemetry & DataFusion metrics!
+            let df = ctx.sql(join_sql).await.map_err(|e| vortex_err!("{e}"))?;
+            let phys_plan = df
+                .create_physical_plan()
+                .await
+                .map_err(|e| vortex_err!("{e}"))?;
+            let out_batches = collect(Arc::clone(&phys_plan), ctx.task_ctx())
+                .await
+                .map_err(|e| vortex_err!("{e}"))?;
+            let total_rows: usize = out_batches.iter().map(RecordBatch::num_rows).sum();
+            vortex_ensure!(
+                total_rows == 32,
+                "Expected 32 joined rows, got {total_rows}"
+            );
 
-                // Locate the probe-side `fact` ScandalExec (`total_rows == 32_768`) in `phys_plan`.
-                let mut probe_dyn_pruned = None;
-                let mut probe_has_dyn_expr = false;
-                let mut probe_metrics_ok = false;
-                let _ = phys_plan.apply(|node| {
-                    if let Some(exec) =
-                        (node.as_ref() as &dyn std::any::Any).downcast_ref::<ScandalExec>()
-                        && !exec.dynamic_filters().is_empty()
-                    {
-                        probe_has_dyn_expr = true;
-                        let telem = exec.telemetry();
-                        probe_dyn_pruned = Some(telem.scan.zones_pruned_dynamic);
-                        if let Some(mset) = exec.metrics() {
-                            let s = mset.to_string();
-                            probe_metrics_ok = s.contains("zones_pruned_dynamic")
-                                && s.contains("zones_pruned_static")
-                                && s.contains("rows_emitted")
-                                && s.contains("physical_gets")
-                                && s.contains("bytes_read");
-                        }
+            // Locate the probe-side `fact` ScandalExec (`total_rows == 32_768`) in `phys_plan`.
+            let mut probe_dyn_pruned = None;
+            let mut probe_has_dyn_expr = false;
+            let mut probe_metrics_ok = false;
+            let _ = phys_plan.apply(|node| {
+                if let Some(exec) =
+                    (node.as_ref() as &dyn std::any::Any).downcast_ref::<ScandalExec>()
+                    && !exec.dynamic_filters().is_empty()
+                {
+                    probe_has_dyn_expr = true;
+                    let telem = exec.telemetry();
+                    probe_dyn_pruned = Some(telem.scan.zones_pruned_dynamic);
+                    if let Some(mset) = exec.metrics() {
+                        let s = mset.to_string();
+                        probe_metrics_ok = s.contains("zones_pruned_dynamic")
+                            && s.contains("zones_pruned_static")
+                            && s.contains("rows_emitted")
+                            && s.contains("physical_gets")
+                            && s.contains("bytes_read");
                     }
-                    Ok(TreeNodeRecursion::Continue)
-                });
-
-                vortex_ensure!(
-                    probe_has_dyn_expr,
-                    "Expected HashJoinExec to push DynamicFilterPhysicalExpr into probe ScandalExec ({format:?})"
-                );
-                vortex_ensure!(
-                    probe_metrics_ok,
-                    "Expected ScandalExec::metrics() to expose scandal counters ({format:?})"
-                );
-                if partitions == 1 {
-                    let pruned = probe_dyn_pruned.unwrap_or(0);
-                    vortex_ensure!(
-                        pruned >= 3,
-                        "Expected >= 3/4 zones dynamically pruned on {format:?}/{pump_mode:?}, got {pruned}"
-                    );
                 }
+                Ok(TreeNodeRecursion::Continue)
+            });
 
-                // Verify `ExecutionPlan::reset_state` allows clean re-execution of the same plan!
-                let reset_plan = phys_plan
-                    .transform_up(|n| {
-                        Ok(datafusion::common::tree_node::Transformed::yes(
-                            n.reset_state()?,
-                        ))
-                    })
-                    .map_err(|e| vortex_err!("{e}"))?
-                    .data;
-                let replay_batches = collect(reset_plan, ctx.task_ctx())
-                    .await
-                    .map_err(|e| vortex_err!("{e}"))?;
-                let replay_rows: usize = replay_batches.iter().map(RecordBatch::num_rows).sum();
+            vortex_ensure!(
+                probe_has_dyn_expr,
+                "Expected HashJoinExec to push DynamicFilterPhysicalExpr into probe ScandalExec ({format:?})"
+            );
+            vortex_ensure!(
+                probe_metrics_ok,
+                "Expected ScandalExec::metrics() to expose scandal counters ({format:?})"
+            );
+            if partitions == 1 {
+                let pruned = probe_dyn_pruned.unwrap_or(0);
                 vortex_ensure!(
-                    replay_rows == 32,
-                    "Expected 32 rows after reset_state replay"
+                    pruned >= 3,
+                    "Expected >= 3/4 zones dynamically pruned on {format:?}, got {pruned}"
                 );
             }
+
+            // Verify `ExecutionPlan::reset_state` allows clean re-execution of the same plan!
+            let reset_plan = phys_plan
+                .transform_up(|n| {
+                    Ok(datafusion::common::tree_node::Transformed::yes(
+                        n.reset_state()?,
+                    ))
+                })
+                .map_err(|e| vortex_err!("{e}"))?
+                .data;
+            let replay_batches = collect(reset_plan, ctx.task_ctx())
+                .await
+                .map_err(|e| vortex_err!("{e}"))?;
+            let replay_rows: usize = replay_batches.iter().map(RecordBatch::num_rows).sum();
+            vortex_ensure!(
+                replay_rows == 32,
+                "Expected 32 rows after reset_state replay"
+            );
         }
     }
 
@@ -647,8 +637,7 @@ async fn multi_file_object_store_and_explicit_utf8_schema_reconciliation() -> Vo
         for cache_meta in [true, false] {
             let cfg = ScandalTableConfig::new()
                 .with_arrow_schema(Arc::clone(&explicit_utf8_schema))
-                .with_cache_metadata(cache_meta)
-                .with_io_pump_mode(IoPumpMode::SharedRuntime);
+                .with_cache_metadata(cache_meta);
             let provider = ScandalTableProvider::try_from_object_store_prefix(
                 format,
                 Arc::clone(&store),
@@ -3062,7 +3051,6 @@ async fn shared_scandal_runtime_fair_spill_pool_tracks_live_bytes_and_returns_to
             Arc::clone(&accountant) as Arc<dyn scandal_datafusion::HostMemoryAccountant>
         )
         .with_io_limits(scandal::io::IoLimits::new(RUNTIME_BUDGET, 8))
-        .with_pump_mode(IoPumpMode::SharedRuntime)
         .build();
 
     let rt_env = RuntimeEnvBuilder::new()

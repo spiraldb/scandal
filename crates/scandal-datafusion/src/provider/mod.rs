@@ -22,7 +22,7 @@ use rustc_hash::FxHashMap;
 use scandal::ScanRuntime;
 use scandal::budget::SegmentBudget;
 use scandal::compile::{EvidenceEvaluator, ZoneStats};
-use scandal::host::{IoPumpMode, SharedIoPump};
+use scandal::host::SharedIoPump;
 use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectId};
 use scandal::plan::{FieldId, IoCx, SortOrder};
 use scandal_parquet::{ParquetMetadataLoader, ParquetSchemaMap};
@@ -287,8 +287,6 @@ impl ScandalStorage {
 /// Execution, memory-budget, and I/O coalescing configuration for [`ScandalTableProvider`].
 #[derive(Clone, Debug)]
 pub struct ScandalTableConfig {
-    /// Shared I/O pump mode (`SharedRuntime` vs CPU-starvation-immune `DedicatedThread`).
-    pub io_pump_mode: IoPumpMode,
     /// Optional per-scan `SegmentBudget` byte cap (`None` runs unbounded).
     pub segment_budget_bytes: Option<usize>,
     /// Optional explicit coalescing window (`None` selects `CoalesceConfig::nvme()` on local NVMe
@@ -325,7 +323,6 @@ pub struct ScandalTableConfig {
 impl Default for ScandalTableConfig {
     fn default() -> Self {
         Self {
-            io_pump_mode: IoPumpMode::SharedRuntime,
             segment_budget_bytes: None,
             coalesce: None,
             io_limits: IoLimits::default(),
@@ -349,13 +346,6 @@ impl ScandalTableConfig {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Sets [`IoPumpMode`] (`SharedRuntime` vs `DedicatedThread`).
-    #[must_use]
-    pub const fn with_io_pump_mode(mut self, mode: IoPumpMode) -> Self {
-        self.io_pump_mode = mode;
-        self
     }
 
     /// Sets a per-scan `SegmentBudget` byte cap.
@@ -422,11 +412,10 @@ impl ScandalTableConfig {
         self
     }
 
-    /// Attaches a shared [`ScanRuntime`] (inheriting its `IoPumpMode`, `IoLimits`, `SegmentBudget`,
+    /// Attaches a shared [`ScanRuntime`] (inheriting its `IoLimits`, `SegmentBudget`,
     /// `IoScheduler`, and `S3FifoCache`).
     #[must_use]
     pub fn with_runtime(mut self, runtime: Arc<ScanRuntime>) -> Self {
-        self.io_pump_mode = runtime.pump_mode();
         self.io_limits = runtime.io_limits();
         self.runtime = Some(runtime);
         self
@@ -852,7 +841,7 @@ impl ScandalTableProvider {
             let scheduler = Arc::new(IoScheduler::new(config.io_limits, config.build_budget()));
             let (io_driver, reg_parts) =
                 register_mixed_partitions(&store, &resolved_parts, &scheduler, coalesce);
-            let pump = SharedIoPump::new(Arc::clone(&scheduler), io_driver, config.io_pump_mode);
+            let pump = SharedIoPump::new(Arc::clone(&scheduler), io_driver);
             (scheduler, pump, reg_parts, None)
         };
 
@@ -1003,7 +992,7 @@ impl ScandalTableProvider {
             let scheduler = Arc::new(IoScheduler::new(config.io_limits, config.build_budget()));
             let (io_driver, obj_specs) = register_storage_objects(&storage, &scheduler, coalesce)
                 .map_err(vortex_to_df_err)?;
-            let pump = SharedIoPump::new(Arc::clone(&scheduler), io_driver, config.io_pump_mode);
+            let pump = SharedIoPump::new(Arc::clone(&scheduler), io_driver);
             (scheduler, pump, obj_specs, None)
         };
         let cache_meta = config.cache_metadata;

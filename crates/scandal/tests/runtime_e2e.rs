@@ -37,7 +37,7 @@ mod runtime_suite {
     use rustc_hash::FxHashMap;
     use scandal::budget::{BudgetAcquire, BudgetIntent, CacheKey, PioneerKey};
     use scandal::compile::Blueprint;
-    use scandal::host::{HostIoDriver, IoPumpMode};
+    use scandal::host::HostIoDriver;
     use scandal::io::{
         ByteRead, CoalesceConfig, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler,
         ObjectId, ObjectIdentity, ObjectSpec, PhysicalRead, Priority, ReadResult, ReadTarget,
@@ -461,7 +461,6 @@ mod runtime_suite {
                 .with_memory_budget_bytes(CAP_BYTES)
                 .with_accountant(Arc::clone(&accountant) as Arc<dyn HostMemoryAccountant>)
                 .with_io_limits(IoLimits::new(CAP_BYTES * 2, 12))
-                .with_pump_mode(IoPumpMode::SharedRuntime)
                 .build();
 
             let async_driver = YieldingAsyncDriver::new(3);
@@ -545,7 +544,6 @@ mod runtime_suite {
                 .with_memory_budget_bytes(CAP_BYTES)
                 .with_accountant(Arc::clone(&accountant) as Arc<dyn HostMemoryAccountant>)
                 .with_io_limits(IoLimits::new(CAP_BYTES, 8))
-                .with_pump_mode(IoPumpMode::DedicatedThread)
                 .build();
 
             let async_driver = YieldingAsyncDriver::new(2);
@@ -605,7 +603,7 @@ mod runtime_suite {
                 scan.cancel();
             }
 
-            // Drain any in-flight reads still completing on the dedicated pump thread (`<= 100ms`).
+            // Drain any in-flight reads still completing on the background pump (`<= 100ms`).
             for _ in 0..100 {
                 if accountant.reserved_bytes() == 0 && !runtime.scheduler().has_pending_io() {
                     break;
@@ -933,7 +931,6 @@ mod runtime_suite {
                 .with_memory_budget_bytes(CAP_BYTES)
                 .with_accountant(Arc::clone(&accountant) as Arc<dyn HostMemoryAccountant>)
                 .with_io_limits(IoLimits::new(CAP_BYTES, 4))
-                .with_pump_mode(IoPumpMode::SharedRuntime)
                 .build();
 
             let total_rows = MORSELS * (ROWS_PER_MORSEL as usize);
@@ -1185,7 +1182,6 @@ mod runtime_suite {
                 .with_memory_budget_bytes(2 * 1024 * 1024)
                 .with_accountant(Arc::clone(&accountant) as Arc<dyn HostMemoryAccountant>)
                 .with_io_limits(IoLimits::new(1024 * 1024, 8))
-                .with_pump_mode(IoPumpMode::SharedRuntime)
                 .without_page_cache()
                 .with_block_cache_tiered(DATA_CAP, PINNED_CAP, BLOCK_BYTES)
                 .build();
@@ -1381,7 +1377,6 @@ mod runtime_suite {
                 .with_memory_budget_bytes(TIGHT_CAP)
                 .with_accountant(Arc::clone(&tight_acc) as Arc<dyn HostMemoryAccountant>)
                 .with_io_limits(IoLimits::new(BLOCK_BYTES, 1))
-                .with_pump_mode(IoPumpMode::SharedRuntime)
                 .without_page_cache()
                 .with_block_cache(512 * 1024, BLOCK_BYTES)
                 .build();
@@ -1424,7 +1419,6 @@ mod runtime_suite {
                 .with_memory_budget_bytes(SHARED_CAP)
                 .with_accountant(Arc::clone(&shared_acc) as Arc<dyn HostMemoryAccountant>)
                 .with_io_limits(IoLimits::new(64 * 1024, 2))
-                .with_pump_mode(IoPumpMode::SharedRuntime)
                 .without_page_cache()
                 .with_block_cache(192 * 1024, BLOCK_BYTES)
                 .build();

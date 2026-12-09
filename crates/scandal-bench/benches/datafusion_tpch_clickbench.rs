@@ -1,12 +1,12 @@
 //! Wave 6 Track C — Real DataFusion 56 SQL TPC-H (`SF=0.1` / `SF=1.0`) & ClickBench (`hits`)
-//! 4-Way Head-to-Head Benchmark & Host CPU-Contention (`SharedRuntime` vs `DedicatedThread`) Study.
+//! 4-Way Head-to-Head Benchmark.
 //!
 //! Compares on identical Parquet (Zstd-3 + PageIndex) and Vortex (`8,192`-row blocks) files:
 //! 1. `df-parquet`: DataFusion 56 native `ParquetExec` (`enable_page_index`, `pruning`,
 //!    `pushdown_filters`, `reorder_filters`, `schema_force_view_types`).
 //! 2. `vortex-datafusion`: Upstream `vortex-datafusion` (`abf3b3aaf`, `predicate_pushdown = true`).
-//! 3. `scandal-df-parquet`: `crates/scandal-datafusion` over Parquet (`SharedRuntime` & `DedicatedThread`).
-//! 4. `scandal-df-vortex`: `crates/scandal-datafusion` over Vortex (`SharedRuntime` & `DedicatedThread`).
+//! 3. `scandal-df-parquet`: `crates/scandal-datafusion` over Parquet.
+//! 4. `scandal-df-vortex`: `crates/scandal-datafusion` over Vortex.
 //!
 //! CLI flags:
 //! - `--sf <0.1|1.0>` (default `1.0`)
@@ -17,7 +17,7 @@
 //! - `--query <Q1..Q22,CB-Q0,CB-Q1,CB-Q20,CB-Q23,CB-Q29>`
 //! - `--store <nvme|s3|all>` (default `all`)
 //! - `--baseline-only` (runs `df-parquet` + `vortex-datafusion` only)
-//! - `--engine <label,...>` (keeps only these engine labels, e.g. `scandal-df-vx(shared)`; for profiling)
+//! - `--engine <label,...>` (keeps only these engine labels, e.g. `scandal-df-vx`; for profiling)
 
 #[path = "../src/tpch_gen.rs"]
 mod tpch_gen;
@@ -55,7 +55,6 @@ use object_store::{
     ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult,
 };
 use parking_lot::RwLock;
-use scandal::host::IoPumpMode;
 use scandal_bench::{ThrottledMetrics, ThrottledObjectStore};
 use scandal_datafusion::{
     ScandalExec, ScandalFormat, ScandalObjectEntry, ScandalTableConfig, ScandalTableProvider,
@@ -229,10 +228,8 @@ impl StorageBackend {
 enum EngineVariant {
     DfParquet,
     VortexDf,
-    #[allow(dead_code)]
-    ScandalParquet(IoPumpMode),
-    #[allow(dead_code)]
-    ScandalVortex(IoPumpMode),
+    ScandalParquet,
+    ScandalVortex,
 }
 
 impl EngineVariant {
@@ -240,24 +237,20 @@ impl EngineVariant {
         match self {
             Self::DfParquet => "df-parquet",
             Self::VortexDf => "vortex-datafusion",
-            Self::ScandalParquet(IoPumpMode::SharedRuntime) => "scandal-df-pq(shared)",
-            Self::ScandalParquet(IoPumpMode::DedicatedThread) => "scandal-df-pq(dedic)",
-            Self::ScandalVortex(IoPumpMode::SharedRuntime) => "scandal-df-vx(shared)",
-            Self::ScandalVortex(IoPumpMode::DedicatedThread) => "scandal-df-vx(dedic)",
+            Self::ScandalParquet => "scandal-df-pq",
+            Self::ScandalVortex => "scandal-df-vx",
         }
     }
 }
 
 struct SqlQuerySpec {
     id: &'static str,
-    heavy_cpu_join_or_agg: bool,
     sql: &'static str,
 }
 
 const TPCH_QUERIES: &[SqlQuerySpec] = &[
     SqlQuerySpec {
         id: "Q1",
-        heavy_cpu_join_or_agg: false,
         sql: "
             SELECT
                 l_returnflag,
@@ -278,7 +271,6 @@ const TPCH_QUERIES: &[SqlQuerySpec] = &[
     },
     SqlQuerySpec {
         id: "Q2",
-        heavy_cpu_join_or_agg: true,
         sql: "
             SELECT
                 s_acctbal,
@@ -312,7 +304,6 @@ const TPCH_QUERIES: &[SqlQuerySpec] = &[
     },
     SqlQuerySpec {
         id: "Q3",
-        heavy_cpu_join_or_agg: true,
         sql: "
             SELECT
                 l_orderkey,
@@ -332,7 +323,6 @@ const TPCH_QUERIES: &[SqlQuerySpec] = &[
     },
     SqlQuerySpec {
         id: "Q4",
-        heavy_cpu_join_or_agg: true,
         sql: "
             SELECT
                 o_orderpriority,
@@ -352,7 +342,6 @@ const TPCH_QUERIES: &[SqlQuerySpec] = &[
     },
     SqlQuerySpec {
         id: "Q5",
-        heavy_cpu_join_or_agg: true,
         sql: "
             SELECT
                 n_name,
@@ -373,7 +362,6 @@ const TPCH_QUERIES: &[SqlQuerySpec] = &[
     },
     SqlQuerySpec {
         id: "Q6",
-        heavy_cpu_join_or_agg: false,
         sql: "
             SELECT
                 SUM(l_extendedprice * l_discount) AS revenue
@@ -387,7 +375,6 @@ const TPCH_QUERIES: &[SqlQuerySpec] = &[
     },
     SqlQuerySpec {
         id: "Q7",
-        heavy_cpu_join_or_agg: true,
         sql: "
             SELECT
                 supp_nation,
@@ -419,7 +406,6 @@ const TPCH_QUERIES: &[SqlQuerySpec] = &[
     },
     SqlQuerySpec {
         id: "Q8",
-        heavy_cpu_join_or_agg: true,
         sql: "
             SELECT
                 o_year,
@@ -448,7 +434,6 @@ const TPCH_QUERIES: &[SqlQuerySpec] = &[
     },
     SqlQuerySpec {
         id: "Q9",
-        heavy_cpu_join_or_agg: true,
         sql: "
             SELECT
                 n_name AS nation,
@@ -468,7 +453,6 @@ const TPCH_QUERIES: &[SqlQuerySpec] = &[
     },
     SqlQuerySpec {
         id: "Q10",
-        heavy_cpu_join_or_agg: true,
         sql: "
             SELECT
                 c_custkey,
@@ -500,7 +484,6 @@ const TPCH_QUERIES: &[SqlQuerySpec] = &[
     },
     SqlQuerySpec {
         id: "Q11",
-        heavy_cpu_join_or_agg: true,
         sql: "
             SELECT
                 ps_partkey,
@@ -522,7 +505,6 @@ const TPCH_QUERIES: &[SqlQuerySpec] = &[
     },
     SqlQuerySpec {
         id: "Q12",
-        heavy_cpu_join_or_agg: false,
         sql: "
             SELECT
                 l_shipmode,
@@ -547,7 +529,6 @@ const TPCH_QUERIES: &[SqlQuerySpec] = &[
     },
     SqlQuerySpec {
         id: "Q13",
-        heavy_cpu_join_or_agg: true,
         sql: "
             SELECT
                 c_count,
@@ -568,7 +549,6 @@ const TPCH_QUERIES: &[SqlQuerySpec] = &[
     },
     SqlQuerySpec {
         id: "Q14",
-        heavy_cpu_join_or_agg: false,
         sql: "
             SELECT
                 100.00 * SUM(CASE
@@ -584,7 +564,6 @@ const TPCH_QUERIES: &[SqlQuerySpec] = &[
     },
     SqlQuerySpec {
         id: "Q15",
-        heavy_cpu_join_or_agg: true,
         sql: "
             WITH revenue0 AS (
                 SELECT
@@ -612,7 +591,6 @@ const TPCH_QUERIES: &[SqlQuerySpec] = &[
     },
     SqlQuerySpec {
         id: "Q16",
-        heavy_cpu_join_or_agg: true,
         sql: "
             SELECT
                 p_brand,
@@ -635,7 +613,6 @@ const TPCH_QUERIES: &[SqlQuerySpec] = &[
     },
     SqlQuerySpec {
         id: "Q17",
-        heavy_cpu_join_or_agg: true,
         sql: "
             SELECT
                 SUM(l_extendedprice) / 7.0 AS avg_yearly
@@ -652,7 +629,6 @@ const TPCH_QUERIES: &[SqlQuerySpec] = &[
     },
     SqlQuerySpec {
         id: "Q18",
-        heavy_cpu_join_or_agg: true,
         sql: "
             SELECT
                 c_name,
@@ -677,7 +653,6 @@ const TPCH_QUERIES: &[SqlQuerySpec] = &[
     },
     SqlQuerySpec {
         id: "Q19",
-        heavy_cpu_join_or_agg: false,
         sql: "
             SELECT
                 SUM(l_extendedprice * (1.0 - l_discount)) AS revenue
@@ -711,7 +686,6 @@ const TPCH_QUERIES: &[SqlQuerySpec] = &[
     },
     SqlQuerySpec {
         id: "Q20",
-        heavy_cpu_join_or_agg: true,
         sql: "
             SELECT
                 s_name,
@@ -741,7 +715,6 @@ const TPCH_QUERIES: &[SqlQuerySpec] = &[
     },
     SqlQuerySpec {
         id: "Q21",
-        heavy_cpu_join_or_agg: true,
         sql: "
             SELECT
                 s_name,
@@ -773,7 +746,6 @@ const TPCH_QUERIES: &[SqlQuerySpec] = &[
     },
     SqlQuerySpec {
         id: "Q22",
-        heavy_cpu_join_or_agg: true,
         sql: "
             SELECT
                 cntrycode,
@@ -806,22 +778,18 @@ const TPCH_QUERIES: &[SqlQuerySpec] = &[
 const CLICKBENCH_QUERIES: &[SqlQuerySpec] = &[
     SqlQuerySpec {
         id: "CB-Q0",
-        heavy_cpu_join_or_agg: false,
         sql: "SELECT COUNT(*) AS c FROM hits",
     },
     SqlQuerySpec {
         id: "CB-Q1",
-        heavy_cpu_join_or_agg: false,
         sql: "SELECT COUNT(*) AS c FROM hits WHERE adv_engine_id <> 0",
     },
     SqlQuerySpec {
         id: "CB-Q20",
-        heavy_cpu_join_or_agg: false,
         sql: "SELECT COUNT(*) AS c FROM hits WHERE url LIKE '%google%'",
     },
     SqlQuerySpec {
         id: "CB-Q23",
-        heavy_cpu_join_or_agg: true,
         sql: "
             SELECT
                 search_phrase,
@@ -837,7 +805,6 @@ const CLICKBENCH_QUERIES: &[SqlQuerySpec] = &[
     },
     SqlQuerySpec {
         id: "CB-Q29",
-        heavy_cpu_join_or_agg: true,
         sql: "
             SELECT
                 user_id,
@@ -1086,17 +1053,14 @@ fn main() -> BenchResult {
         vec![
             EngineVariant::DfParquet,
             EngineVariant::VortexDf,
-            EngineVariant::ScandalVortex(IoPumpMode::SharedRuntime),
-            EngineVariant::ScandalVortex(IoPumpMode::DedicatedThread),
+            EngineVariant::ScandalVortex,
         ]
     } else {
         vec![
             EngineVariant::DfParquet,
             EngineVariant::VortexDf,
-            EngineVariant::ScandalParquet(IoPumpMode::SharedRuntime),
-            EngineVariant::ScandalParquet(IoPumpMode::DedicatedThread),
-            EngineVariant::ScandalVortex(IoPumpMode::SharedRuntime),
-            EngineVariant::ScandalVortex(IoPumpMode::DedicatedThread),
+            EngineVariant::ScandalParquet,
+            EngineVariant::ScandalVortex,
         ]
     };
     let variants: Vec<EngineVariant> = match &args.engine_filter {
@@ -1269,16 +1233,12 @@ async fn run_suite(
         println!("{}", "-".repeat(116));
     }
 
-    let mut contention_rows: Vec<ContentionRow> = Vec::new();
-
     for q in queries {
         if !args.matches_query(q.id) {
             continue;
         }
 
         let mut baseline_batch: Option<RecordBatch> = None;
-        let mut per_variant_stats: Vec<(EngineVariant, QueryRunStats)> =
-            Vec::with_capacity(engines.len());
 
         let q11_frac = 0.0001 / sf.max(0.01);
         let resolved_sql = q.sql.replace("__Q11_FRAC__", &format!("{q11_frac:.8}"));
@@ -1303,100 +1263,10 @@ async fn run_suite(
             }
 
             print_query_row(q.id, eng.variant, backend, &stats);
-            per_variant_stats.push((eng.variant, stats));
-        }
-
-        if q.heavy_cpu_join_or_agg {
-            record_contention_pair(
-                q.id,
-                "scandal-df-pq",
-                EngineVariant::ScandalParquet(IoPumpMode::SharedRuntime),
-                EngineVariant::ScandalParquet(IoPumpMode::DedicatedThread),
-                &per_variant_stats,
-                &mut contention_rows,
-            );
-            record_contention_pair(
-                q.id,
-                "scandal-df-vx",
-                EngineVariant::ScandalVortex(IoPumpMode::SharedRuntime),
-                EngineVariant::ScandalVortex(IoPumpMode::DedicatedThread),
-                &per_variant_stats,
-                &mut contention_rows,
-            );
-        }
-    }
-
-    if !contention_rows.is_empty() {
-        println!(
-            "\n--- {suite_name} ({}) Host CPU-Contention Summary: SharedRuntime vs DedicatedThread ---",
-            backend.label()
-        );
-        println!(
-            "{:<7} | {:<15} | {:>11} | {:>15} | {:>11} | {:>15} | {:>10}",
-            "query",
-            "format_engine",
-            "shared_ms",
-            "sh_wake_us(m/x)",
-            "dedic_ms",
-            "de_wake_us(m/x)",
-            "speedup"
-        );
-        println!("{}", "-".repeat(98));
-        for r in contention_rows {
-            let speedup = if r.dedic_ms > 0.0 {
-                r.shared_ms / r.dedic_ms
-            } else {
-                1.0
-            };
-            println!(
-                "{:<7} | {:<15} | {:>11.2} | {:>15} | {:>11.2} | {:>15} | {:>9.2}x",
-                r.qid,
-                r.family,
-                r.shared_ms,
-                format!("{}/{}", r.sh_mean_us, r.sh_max_us),
-                r.dedic_ms,
-                format!("{}/{}", r.de_mean_us, r.de_max_us),
-                speedup
-            );
         }
     }
 
     Ok(())
-}
-
-struct ContentionRow {
-    qid: &'static str,
-    family: &'static str,
-    shared_ms: f64,
-    sh_mean_us: u64,
-    sh_max_us: u64,
-    dedic_ms: f64,
-    de_mean_us: u64,
-    de_max_us: u64,
-}
-
-fn record_contention_pair(
-    qid: &'static str,
-    family: &'static str,
-    shared_v: EngineVariant,
-    dedic_v: EngineVariant,
-    stats: &[(EngineVariant, QueryRunStats)],
-    out: &mut Vec<ContentionRow>,
-) {
-    let sh = stats.iter().find(|(v, _)| *v == shared_v);
-    let de = stats.iter().find(|(v, _)| *v == dedic_v);
-    if let (Some((_, s)), Some((_, d))) = (sh, de) {
-        out.push(ContentionRow {
-            qid,
-            family,
-            shared_ms: s.median_ms,
-            sh_mean_us: s.scandal_metrics.mean_wake_lag_us,
-            sh_max_us: s.scandal_metrics.max_wake_lag_us,
-            dedic_ms: d.median_ms,
-            de_mean_us: d.scandal_metrics.mean_wake_lag_us,
-            de_max_us: d.scandal_metrics.max_wake_lag_us,
-        });
-    }
 }
 
 fn print_query_row(
@@ -1521,10 +1391,10 @@ async fn build_engine_context(
 
     for t in tables {
         let (sample_path, sample_ext) = match variant {
-            EngineVariant::DfParquet | EngineVariant::ScandalParquet(_) => {
+            EngineVariant::DfParquet | EngineVariant::ScandalParquet => {
                 (&t.parquet_path, "parquet")
             }
-            EngineVariant::VortexDf | EngineVariant::ScandalVortex(_) => (&t.vortex_path, "vortex"),
+            EngineVariant::VortexDf | EngineVariant::ScandalVortex => (&t.vortex_path, "vortex"),
         };
         if backend == StorageBackend::S350ms {
             for (fpath, flen) in collect_data_files(sample_path, sample_ext)? {
@@ -1564,11 +1434,10 @@ async fn build_engine_context(
                 let provider = Arc::new(ListingTable::try_new(lcfg)?);
                 ctx.register_table(t.name, provider)?;
             }
-            EngineVariant::ScandalParquet(mode) | EngineVariant::ScandalVortex(mode) => {
+            EngineVariant::ScandalParquet | EngineVariant::ScandalVortex => {
                 register_scandal_table(
                     &ctx,
                     variant,
-                    mode,
                     backend,
                     t,
                     abs_cache_dir,
@@ -1592,7 +1461,6 @@ async fn build_engine_context(
 async fn register_scandal_table(
     ctx: &SessionContext,
     variant: EngineVariant,
-    mode: IoPumpMode,
     backend: StorageBackend,
     t: &TableFiles,
     abs_cache_dir: &Path,
@@ -1600,13 +1468,13 @@ async fn register_scandal_table(
     _vx_session: &VortexSession,
 ) -> BenchResult {
     let (format, ext, file_path) = match variant {
-        EngineVariant::ScandalParquet(_) => (ScandalFormat::Parquet, "parquet", &t.parquet_path),
-        EngineVariant::ScandalVortex(_) => (ScandalFormat::Vortex, "vortex", &t.vortex_path),
+        EngineVariant::ScandalParquet => (ScandalFormat::Parquet, "parquet", &t.parquet_path),
+        EngineVariant::ScandalVortex => (ScandalFormat::Vortex, "vortex", &t.vortex_path),
         EngineVariant::DfParquet | EngineVariant::VortexDf => {
             return Err("unexpected non-scandal variant in register_scandal_table".into());
         }
     };
-    let cfg = ScandalTableConfig::new().with_io_pump_mode(mode);
+    let cfg = ScandalTableConfig::new();
     let shards = collect_data_files(file_path, ext)?;
 
     let provider = match backend {

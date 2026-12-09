@@ -1,4 +1,4 @@
-//! Multi-partition [`SharedIoPump`] (`IoPumpMode::{SharedRuntime, DedicatedThread}`) and
+//! Multi-partition [`SharedIoPump`] (driven on the host's Tokio runtime) and
 //! [`IoPumpMetrics`] CPU-contention diagnostics for host query engines (e.g. DataFusion `ExecutionPlan`).
 //!
 //! Solves the multi-partition `IoScheduler` ownership contract: all $P$ sibling `PartitionStream`s
@@ -36,18 +36,6 @@ const MAX_PUMP_DRAIN_BATCH: usize = 64;
 /// `PhysicalRead`s dequeued per `IoScheduler::take_reads` call on the inline path, amortising
 /// the per-object scheduler lock across several reads instead of one acquisition per read.
 const INLINE_SYNC_TAKE_BATCH: usize = 4;
-
-/// Execution mode for [`SharedIoPump`] across multi-partition host scans.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub enum IoPumpMode {
-    /// Spawns the `IoScheduler` pump onto the caller's Tokio runtime (`tokio::spawn`), sharing
-    /// worker threads with host operators (HashJoin, Repartition shuffle, HashAggregate, Sort).
-    #[default]
-    SharedRuntime,
-    /// Runs the `IoScheduler` pump on a dedicated OS thread (`scandal-io-pump`) driving its own
-    /// lightweight `current_thread` Tokio runtime, completely isolated from host CPU starvation.
-    DedicatedThread,
-}
 
 /// Snapshot of [`SharedIoPump`] execution and host CPU-contention wake-lag telemetry.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -184,10 +172,12 @@ enum ActiveBgWorker {
         notify: Arc<Notify>,
         abort: AbortHandle,
     },
-    DedicatedThreads {
+    /// Used only when [`SharedIoPump::kick`] runs outside any Tokio runtime: the pump loop runs
+    /// on its own OS thread with a `current_thread` runtime.
+    FallbackThread {
         stop: Arc<AtomicBool>,
         notify: Arc<Notify>,
-        joins: Vec<JoinHandle<()>>,
+        join: JoinHandle<()>,
     },
 }
 
@@ -202,7 +192,6 @@ struct BgState {
 pub struct SharedIoPump {
     scheduler: Arc<IoScheduler>,
     io_driver: Arc<dyn HostIoDriver>,
-    mode: IoPumpMode,
     telemetry: Arc<SharedPumpTelemetry>,
     /// `Notify` of the current background generation, read lock-free on every [`Self::kick`].
     active_notify: ArcSwap<Notify>,
@@ -214,7 +203,6 @@ pub struct SharedIoPump {
 impl fmt::Debug for SharedIoPump {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SharedIoPump")
-            .field("mode", &self.mode)
             .field(
                 "active_partitions",
                 &self.active_partitions.load(Ordering::Relaxed),
@@ -225,32 +213,21 @@ impl fmt::Debug for SharedIoPump {
 }
 
 impl SharedIoPump {
-    /// Creates a `SharedIoPump` over `scheduler` and `io_driver` in `mode`.
+    /// Creates a `SharedIoPump` over `scheduler` and `io_driver`.
     ///
-    /// Note: Any background task or dedicated OS thread is started lazily on [`Self::kick`], so
+    /// Note: Any background task (or fallback OS thread) is started lazily on [`Self::kick`], so
     /// constructing an `ExecutionPlan` before `execute(partition)` never requires an active Tokio runtime!
     #[must_use]
-    pub fn new(
-        scheduler: Arc<IoScheduler>,
-        io_driver: Arc<dyn HostIoDriver>,
-        mode: IoPumpMode,
-    ) -> Arc<Self> {
+    pub fn new(scheduler: Arc<IoScheduler>, io_driver: Arc<dyn HostIoDriver>) -> Arc<Self> {
         Arc::new(Self {
             scheduler,
             io_driver,
-            mode,
             telemetry: Arc::new(SharedPumpTelemetry::new()),
             active_notify: ArcSwap::from_pointee(Notify::new()),
             has_active_bg: AtomicBool::new(false),
             active_partitions: AtomicUsize::new(0),
             bg: Mutex::new(BgState::default()),
         })
-    }
-
-    /// Returns the configured [`IoPumpMode`].
-    #[must_use]
-    pub const fn mode(&self) -> IoPumpMode {
-        self.mode
     }
 
     /// Returns the shared [`IoScheduler`].
@@ -277,7 +254,7 @@ impl SharedIoPump {
         self.active_partitions.load(Ordering::Acquire)
     }
 
-    /// Returns `true` when a background task or dedicated OS pump thread is currently running.
+    /// Returns `true` when a background pump task (or fallback OS thread) is currently running.
     #[must_use]
     pub fn is_background_active(&self) -> bool {
         self.has_active_bg.load(Ordering::Acquire)
@@ -359,9 +336,9 @@ impl SharedIoPump {
     }
 
     /// Notifies the pump that new formable demand is queued in `IoScheduler` (or drives inline
-    /// when `HostIoDriver::is_synchronous()` in `SharedRuntime` mode!).
+    /// when `HostIoDriver::is_synchronous()`).
     pub fn kick(self: &Arc<Self>) {
-        if self.mode == IoPumpMode::SharedRuntime && self.io_driver.is_synchronous() {
+        if self.io_driver.is_synchronous() {
             self.drive_inline_sync();
             return;
         }
@@ -370,20 +347,10 @@ impl SharedIoPump {
         // Fast path: a generation is running, so wake it through a lock-free `ArcSwap` load with
         // no `Arc` refcount traffic. Only a cold or restarted pump takes the `bg` mutex.
         if self.has_active_bg.load(Ordering::Acquire) {
-            self.wake(&self.active_notify.load());
+            self.active_notify.load().notify_one();
             return;
         }
-        let notify = self.ensure_background_started();
-        self.wake(&notify);
-    }
-
-    #[inline]
-    fn wake(&self, notify: &Notify) {
-        if self.io_driver.is_synchronous() {
-            notify.notify_waiters();
-        } else {
-            notify.notify_one();
-        }
+        self.ensure_background_started().notify_one();
     }
 
     /// Drains formable reads inline on the calling thread until the queue is empty, dequeuing
@@ -462,7 +429,7 @@ impl SharedIoPump {
         if let Some(existing) = &guard.active {
             let n = match existing {
                 ActiveBgWorker::SharedTask { notify, .. }
-                | ActiveBgWorker::DedicatedThreads { notify, .. } => Arc::clone(notify),
+                | ActiveBgWorker::FallbackThread { notify, .. } => Arc::clone(notify),
             };
             return n;
         }
@@ -477,62 +444,31 @@ impl SharedIoPump {
         let notify = Arc::new(Notify::new());
         self.active_notify.store(Arc::clone(&notify));
 
-        match self.mode {
-            IoPumpMode::SharedRuntime => {
-                if let Ok(rt_handle) = TokioHandle::try_current() {
-                    let join = rt_handle.spawn(run_pump_loop(
-                        sched,
-                        driver,
-                        telem,
-                        Arc::clone(&stop),
-                        Arc::clone(&notify),
-                    ));
-                    guard.active = Some(ActiveBgWorker::SharedTask {
-                        stop,
-                        notify: Arc::clone(&notify),
-                        abort: join.abort_handle(),
-                    });
-                    self.has_active_bg.store(true, Ordering::Release);
-                    return notify;
-                }
-                if let Some(th) = spawn_dedicated_pump_thread(
-                    sched,
-                    driver,
-                    telem,
-                    Arc::clone(&stop),
-                    Arc::clone(&notify),
-                ) {
-                    guard.active = Some(ActiveBgWorker::DedicatedThreads {
-                        stop,
-                        notify: Arc::clone(&notify),
-                        joins: vec![th],
-                    });
-                    self.has_active_bg.store(true, Ordering::Release);
-                }
-            }
-            IoPumpMode::DedicatedThread => {
-                let nthreads = if driver.is_synchronous() { 4 } else { 1 };
-                let mut joins = Vec::with_capacity(nthreads);
-                for _ in 0..nthreads {
-                    if let Some(th) = spawn_dedicated_pump_thread(
-                        Arc::clone(&sched),
-                        Arc::clone(&driver),
-                        Arc::clone(&telem),
-                        Arc::clone(&stop),
-                        Arc::clone(&notify),
-                    ) {
-                        joins.push(th);
-                    }
-                }
-                if !joins.is_empty() {
-                    guard.active = Some(ActiveBgWorker::DedicatedThreads {
-                        stop,
-                        notify: Arc::clone(&notify),
-                        joins,
-                    });
-                    self.has_active_bg.store(true, Ordering::Release);
-                }
-            }
+        if let Ok(rt_handle) = TokioHandle::try_current() {
+            let join = rt_handle.spawn(run_pump_loop(
+                sched,
+                driver,
+                telem,
+                Arc::clone(&stop),
+                Arc::clone(&notify),
+            ));
+            guard.active = Some(ActiveBgWorker::SharedTask {
+                stop,
+                notify: Arc::clone(&notify),
+                abort: join.abort_handle(),
+            });
+            self.has_active_bg.store(true, Ordering::Release);
+            return notify;
+        }
+        if let Some(join) =
+            spawn_fallback_pump_thread(sched, driver, telem, Arc::clone(&stop), Arc::clone(&notify))
+        {
+            guard.active = Some(ActiveBgWorker::FallbackThread {
+                stop,
+                notify: Arc::clone(&notify),
+                join,
+            });
+            self.has_active_bg.store(true, Ordering::Release);
         }
         notify
     }
@@ -553,17 +489,11 @@ impl SharedIoPump {
                     notify.notify_waiters();
                     abort.abort();
                 }
-                ActiveBgWorker::DedicatedThreads {
-                    stop,
-                    notify,
-                    joins,
-                } => {
+                ActiveBgWorker::FallbackThread { stop, notify, join } => {
                     stop.store(true, Ordering::Release);
                     notify.notify_waiters();
-                    for join in joins {
-                        if !join.is_finished() {
-                            guard.retired_threads.push(join);
-                        }
+                    if !join.is_finished() {
+                        guard.retired_threads.push(join);
                     }
                 }
             }
@@ -571,7 +501,7 @@ impl SharedIoPump {
         guard.retired_threads.retain(|j| !j.is_finished());
     }
 
-    /// Permanently shuts down the pump and joins any dedicated OS thread(s).
+    /// Permanently shuts down the pump and joins any fallback OS thread(s).
     pub fn shutdown(&self) {
         let threads_to_join = {
             let mut guard = self.bg.lock();
@@ -589,14 +519,10 @@ impl SharedIoPump {
                         notify.notify_waiters();
                         abort.abort();
                     }
-                    ActiveBgWorker::DedicatedThreads {
-                        stop,
-                        notify,
-                        joins: active_joins,
-                    } => {
+                    ActiveBgWorker::FallbackThread { stop, notify, join } => {
                         stop.store(true, Ordering::Release);
                         notify.notify_waiters();
-                        joins.extend(active_joins);
+                        joins.push(join);
                     }
                 }
             }
@@ -618,7 +544,7 @@ impl Drop for SharedIoPump {
     }
 }
 
-fn spawn_dedicated_pump_thread(
+fn spawn_fallback_pump_thread(
     sched: Arc<IoScheduler>,
     driver: Arc<dyn HostIoDriver>,
     telem: Arc<SharedPumpTelemetry>,

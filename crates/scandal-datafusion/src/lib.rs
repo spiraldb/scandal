@@ -71,7 +71,7 @@ pub use rules::{
     scandal_new_rules,
 };
 pub use runtime::DataFusionMemoryAccountant;
-pub use scandal::host::{HostScanTelemetry, IoPumpMetrics, IoPumpMode};
+pub use scandal::host::{HostScanTelemetry, IoPumpMetrics};
 pub use scandal::{HostMemoryAccountant, ScanRuntime, ScanRuntimeBuilder};
 pub use table_function::{ScandalTableFunction, register_scandal_table_functions};
 pub use unnest::{ScandalUnnestExec, ScandalUnnestRule};
