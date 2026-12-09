@@ -17,6 +17,7 @@ use std::task::Poll;
 use std::thread::{self, Builder as ThreadBuilder, JoinHandle};
 use std::time::Instant;
 
+use arc_swap::ArcSwap;
 use futures::stream::{FuturesUnordered, Stream};
 use parking_lot::Mutex;
 use tokio::runtime::{Builder as TokioBuilder, Handle as TokioHandle};
@@ -31,6 +32,10 @@ use crate::sync::Waiter;
 use super::io_driver::HostIoDriver;
 
 const MAX_PUMP_DRAIN_BATCH: usize = 64;
+
+/// `PhysicalRead`s dequeued per `IoScheduler::take_reads` call on the inline path, amortising
+/// the per-object scheduler lock across several reads instead of one acquisition per read.
+const INLINE_SYNC_TAKE_BATCH: usize = 4;
 
 /// Execution mode for [`SharedIoPump`] across multi-partition host scans.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -116,6 +121,11 @@ impl SharedPumpTelemetry {
 
     #[inline]
     fn mark_kick(&self) {
+        // Every partition kicks after every compute step: skip the clock read and the RMW on this
+        // shared cache line while a wake is already pending (the common case under load).
+        if self.pending_wake_ns.load(Ordering::Relaxed) != 0 {
+            return;
+        }
         let now = self.now_ns();
         let _ = self
             .pending_wake_ns
@@ -194,7 +204,8 @@ pub struct SharedIoPump {
     io_driver: Arc<dyn HostIoDriver>,
     mode: IoPumpMode,
     telemetry: Arc<SharedPumpTelemetry>,
-    active_notify: Mutex<Arc<Notify>>,
+    /// `Notify` of the current background generation, read lock-free on every [`Self::kick`].
+    active_notify: ArcSwap<Notify>,
     has_active_bg: AtomicBool,
     active_partitions: AtomicUsize,
     bg: Mutex<BgState>,
@@ -229,7 +240,7 @@ impl SharedIoPump {
             io_driver,
             mode,
             telemetry: Arc::new(SharedPumpTelemetry::new()),
-            active_notify: Mutex::new(Arc::new(Notify::new())),
+            active_notify: ArcSwap::from_pointee(Notify::new()),
             has_active_bg: AtomicBool::new(false),
             active_partitions: AtomicUsize::new(0),
             bg: Mutex::new(BgState::default()),
@@ -351,12 +362,23 @@ impl SharedIoPump {
     /// when `HostIoDriver::is_synchronous()` in `SharedRuntime` mode!).
     pub fn kick(self: &Arc<Self>) {
         if self.mode == IoPumpMode::SharedRuntime && self.io_driver.is_synchronous() {
-            let _ = self.drive_inline_sync(usize::MAX);
+            self.drive_inline_sync();
             return;
         }
 
         self.telemetry.mark_kick();
+        // Fast path: a generation is running, so wake it through a lock-free `ArcSwap` load with
+        // no `Arc` refcount traffic. Only a cold or restarted pump takes the `bg` mutex.
+        if self.has_active_bg.load(Ordering::Acquire) {
+            self.wake(&self.active_notify.load());
+            return;
+        }
         let notify = self.ensure_background_started();
+        self.wake(&notify);
+    }
+
+    #[inline]
+    fn wake(&self, notify: &Notify) {
         if self.io_driver.is_synchronous() {
             notify.notify_waiters();
         } else {
@@ -364,13 +386,16 @@ impl SharedIoPump {
         }
     }
 
-    fn drive_inline_sync(self: &Arc<Self>, max_reads: usize) -> usize {
-        let mut reads: Vec<PhysicalRead> = Vec::with_capacity(1);
+    /// Drains formable reads inline on the calling thread until the queue is empty, dequeuing
+    /// [`INLINE_SYNC_TAKE_BATCH`] reads per `take_reads` so the per-object scheduler lock is taken
+    /// once per batch rather than once per read.
+    fn drive_inline_sync(self: &Arc<Self>) {
+        let mut reads: Vec<PhysicalRead> = Vec::with_capacity(INLINE_SYNC_TAKE_BATCH);
         let mut woke_once = false;
-        let mut executed = 0_usize;
-        while executed < max_reads {
+        loop {
             reads.clear();
-            self.scheduler.take_reads(1, &mut reads);
+            self.scheduler
+                .take_reads(INLINE_SYNC_TAKE_BATCH, &mut reads);
             if reads.is_empty() {
                 break;
             }
@@ -381,7 +406,6 @@ impl SharedIoPump {
             self.telemetry.on_dispatch_batch(reads.len());
             let mut saw_async = false;
             for pr in reads.drain(..) {
-                executed += 1;
                 let id = pr.id;
                 if let Some(res) = self.io_driver.execute_read_sync(pr.clone()) {
                     let nbytes = res.as_ref().map_or(0, |r| r.bytes.len());
@@ -398,7 +422,6 @@ impl SharedIoPump {
                 break;
             }
         }
-        executed
     }
 
     fn dispatch_async_fallback(self: &Arc<Self>, pr: PhysicalRead) {
@@ -430,11 +453,11 @@ impl SharedIoPump {
 
     fn ensure_background_started(self: &Arc<Self>) -> Arc<Notify> {
         if self.has_active_bg.load(Ordering::Acquire) {
-            return Arc::clone(&self.active_notify.lock());
+            return self.active_notify.load_full();
         }
         let mut guard = self.bg.lock();
         if guard.permanently_closed {
-            return Arc::clone(&self.active_notify.lock());
+            return self.active_notify.load_full();
         }
         if let Some(existing) = &guard.active {
             let n = match existing {
@@ -452,7 +475,7 @@ impl SharedIoPump {
         let telem = Arc::clone(&self.telemetry);
         let stop = Arc::new(AtomicBool::new(false));
         let notify = Arc::new(Notify::new());
-        *self.active_notify.lock() = Arc::clone(&notify);
+        self.active_notify.store(Arc::clone(&notify));
 
         match self.mode {
             IoPumpMode::SharedRuntime => {
