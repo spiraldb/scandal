@@ -61,6 +61,18 @@ Do not invent new classes. Chapter `<style>` blocks may only scope existing clas
   - **Other:** `dashed` sets the stroke dash. `axis`, `grid` and `rule` style axes and gridlines. `mono`, `ink` and `strong` style text.
   - **Selection:** an element with `[data-sel]` takes part in the selection model.
 
+## Editorial policy (owner decision, 2026-12)
+
+The reader knows OLAP: Parquet, DuckDB, DataFusion, zone maps, pushdown, object-store latency. They do not know this codebase and do not want to. Every paragraph must move them from the top of the page to the bottom.
+
+- **No code citations.** Do not use `aside.in-code`, Rust type names, crate names or file paths in chapter prose or figures. The code is for contributors; `DESIGN.md` serves them.
+- **No `section.internals`.** "If you know DataFusion/DuckDB/Vortex/Rust" asides are secondary context. If one sentence of it is essential to the story, put that sentence in the prose.
+- **No other engines' source.** Compare with DataFusion or DuckDB by behaviour ("prunes row groups, but filters every row it reads"), never by their type or function names.
+- **No visible M/D/I tags** in prose. Provenance lives in the `data-num` hover.
+- **The Q6 thread** is at most one aside per chapter, a few sentences.
+- **`#limits`** is at most five one-line bullets.
+- **Benchmark-run footnotes** (which run, which commit, which sweep) belong in `evidence.html#method`, nowhere else.
+
 ## Prose rules the shell enforces
 
 - **Numbers.** Every number goes through `data-num`. The fallback text must equal the key's `text`, ignoring spaces, commas and a trailing `x`/`×`. A missing key, a null value or a mismatch logs `console.warn`. Hovering a number shows its scale, storage, baseline and machine. If you need a number that is not in `data.js`, write `<span class="num" data-num="proposed.key">literal</span>` and list it in your hand-back.
@@ -165,7 +177,9 @@ Fig.byteStrip(ctx.stage, {total, ranges: [{start, end}], merged: [{start, end}],
 
 The figure contract:
 - **Default state.** The default state is the claim. A stepper defaults to its last step.
-- **Fixed layout.** Stage height is fixed. Counters go in `.fig-readout`, which has a fixed height. Interaction never relayouts the page.
+- **Fixed layout.** Stage height is fixed. Counters go in `.fig-readout`, a fixed two-line box (`height: 3.5rem; overflow: hidden`). Readouts hold short label/value pairs, never sentences, and every state must fit at 375px wide: hover never changes the size of anything. `tools/hover-probe.js` checks this (see Acceptance).
+- **The diagram carries the point.** Text inside the SVG is labels only: a few words each, no sentences, no type names. If the figure cannot be understood without a paragraph of in-graphic text, redraw it or cut it. A text tree or a table drawn in SVG is not a diagram.
+- **No hover instructions** in captions ("Hover a bar to…") unless the interaction is not obvious.
 - **Illustrative data.** An invented input puts `data-illustrative` on the `<figure>`, and the caption ends with "Schematic; not a measurement." Fig warns otherwise.
 - **Caption.** Write `<span class="fig-num">Figure N.M</span>` followed by one sentence saying what to notice.
 - **Rendering.** Use SVG everywhere. Canvas is only for the DotField and, if needed, 733+ cells.
@@ -192,6 +206,8 @@ grep -ni scandal $P.html | grep -vE 'class="path"|<script src=|SCANDAL_|data-num
 grep -nE 'scandal-df-(vx|pq)|df-parquet' $P.html figs/$P.js | grep -vE 'data-label="|Fig\.(label|series|seriesClass)\('
 # release claims
 grep -niE 'released|in a release|available in vortex|ships in|shipped' $P.html
+# in a browser on the served explainer (any page), every figure at both widths must report ok:
+#   (await import("./tools/hover-probe.js")).probe(["plan"])
 ```
 
 In a browser (open `$P.html` from `file://`):
