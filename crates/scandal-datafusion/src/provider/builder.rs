@@ -15,7 +15,7 @@ use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::file::statistics::Statistics as ParquetColStats;
 use rustc_hash::FxHashMap;
 use scandal::ScanRuntime;
-use scandal::host::{HostIoDriver, IoPumpMode, LocalFileDriver, ObjectStoreDriver, SharedIoPump};
+use scandal::host::{HostIoDriver, LocalFileDriver, ObjectStoreDriver, SharedIoPump};
 use scandal::io::{
     ByteRead, CoalesceConfig, IoScheduler, IoScope, IoSession, ObjectId, ObjectIdentity,
     ObjectSpec, Priority, ReadBatchBuilder, ReadBatchStep, ReadTarget,
@@ -604,7 +604,7 @@ pub(super) async fn inspect_registered_partition(
 }
 
 /// Drives a sans-IO `IoCx` open future via `pump`, running `pread` inline with zero async yield
-/// when `pump` uses `LocalFileDriver` in `SharedRuntime` mode!
+/// when `pump` uses a synchronous driver such as `LocalFileDriver`.
 pub(crate) async fn drive_with_pump<F, T>(fut: F, pump: &Arc<SharedIoPump>) -> T
 where
     F: Future<Output = T>,
@@ -617,10 +617,7 @@ where
             }
             let prev_gets = pump.metrics().physical_gets;
             pump.kick();
-            if pump.mode() == IoPumpMode::SharedRuntime
-                && pump.io_driver().is_synchronous()
-                && pump.metrics().physical_gets > prev_gets
-            {
+            if pump.io_driver().is_synchronous() && pump.metrics().physical_gets > prev_gets {
                 continue;
             }
             return Poll::Pending;

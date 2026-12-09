@@ -12,7 +12,7 @@ use vortex_array::dtype::DType;
 use crate::budget::{HostMemoryAccountant, S3FifoCache, SegmentBudget};
 use crate::cache::{CacheWriterGuard, ScanKvCache};
 use crate::compile::Blueprint;
-use crate::host::{HostIoDriver, IoPumpMode, SharedIoPump};
+use crate::host::{HostIoDriver, SharedIoPump};
 use crate::io::{IoLimits, IoScheduler, ReadTarget};
 use crate::plan::Plan;
 use crate::scan::{OrderMode, Scan};
@@ -36,7 +36,6 @@ pub struct ScanRuntimeBuilder {
     custom_budget: Option<SegmentBudget>,
     accountant: Option<Arc<dyn HostMemoryAccountant>>,
     io_limits: IoLimits,
-    pump_mode: IoPumpMode,
     page_cache: Option<Arc<S3FifoCache<ReadTarget, BufferHandle>>>,
     block_cache_cfg: Option<BlockCacheConfig>,
     kv_cache: Option<Arc<ScanKvCache>>,
@@ -56,7 +55,6 @@ impl fmt::Debug for ScanRuntimeBuilder {
             .field("has_custom_budget", &self.custom_budget.is_some())
             .field("has_accountant", &self.accountant.is_some())
             .field("io_limits", &self.io_limits)
-            .field("pump_mode", &self.pump_mode)
             .field("has_page_cache", &self.page_cache.is_some())
             .field("block_cache_cfg", &self.block_cache_cfg)
             .field("has_kv_cache", &self.kv_cache.is_some())
@@ -66,7 +64,7 @@ impl fmt::Debug for ScanRuntimeBuilder {
 
 impl ScanRuntimeBuilder {
     /// Creates a new builder with default `256 MiB` segment budget, `IoLimits::default()`,
-    /// `IoPumpMode::SharedRuntime`, and a `16 MiB + 4 MiB` `S3FifoCache`.
+    /// and a `16 MiB + 4 MiB` `S3FifoCache`.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -74,7 +72,6 @@ impl ScanRuntimeBuilder {
             custom_budget: None,
             accountant: None,
             io_limits: IoLimits::default(),
-            pump_mode: IoPumpMode::SharedRuntime,
             page_cache: Some(Arc::new(S3FifoCache::new(
                 DEFAULT_RUNTIME_PAGE_CACHE_DATA_BYTES,
                 DEFAULT_RUNTIME_PAGE_CACHE_PINNED_BYTES,
@@ -111,13 +108,6 @@ impl ScanRuntimeBuilder {
     #[must_use]
     pub const fn with_io_limits(mut self, limits: IoLimits) -> Self {
         self.io_limits = limits;
-        self
-    }
-
-    /// Configures the [`IoPumpMode`] (`SharedRuntime` vs `DedicatedThread`).
-    #[must_use]
-    pub const fn with_pump_mode(mut self, mode: IoPumpMode) -> Self {
-        self.pump_mode = mode;
         self
     }
 
@@ -317,7 +307,6 @@ impl ScanRuntimeBuilder {
         let pump = SharedIoPump::new(
             Arc::clone(&scheduler),
             Arc::clone(&io_router) as Arc<dyn HostIoDriver>,
-            self.pump_mode,
         );
 
         let empty_plan = Arc::new(Plan::Concat {
@@ -350,7 +339,6 @@ impl ScanRuntimeBuilder {
             pump,
             sentinel_scan,
             lease_counts: Arc::new(Mutex::new(FxHashMap::default())),
-            pump_mode: self.pump_mode,
             io_limits: self.io_limits,
         })
     }

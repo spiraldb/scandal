@@ -37,7 +37,7 @@ mod runtime_suite {
     use rustc_hash::FxHashMap;
     use scandal::budget::{BudgetAcquire, BudgetIntent, CacheKey, PioneerKey};
     use scandal::compile::Blueprint;
-    use scandal::host::{HostIoDriver, IoPumpMode};
+    use scandal::host::HostIoDriver;
     use scandal::io::{
         ByteRead, CoalesceConfig, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler,
         ObjectId, ObjectIdentity, ObjectSpec, PhysicalRead, Priority, ReadResult, ReadTarget,
@@ -461,7 +461,6 @@ mod runtime_suite {
                 .with_memory_budget_bytes(CAP_BYTES)
                 .with_accountant(Arc::clone(&accountant) as Arc<dyn HostMemoryAccountant>)
                 .with_io_limits(IoLimits::new(CAP_BYTES * 2, 12))
-                .with_pump_mode(IoPumpMode::SharedRuntime)
                 .build();
 
             let async_driver = YieldingAsyncDriver::new(3);
@@ -545,7 +544,6 @@ mod runtime_suite {
                 .with_memory_budget_bytes(CAP_BYTES)
                 .with_accountant(Arc::clone(&accountant) as Arc<dyn HostMemoryAccountant>)
                 .with_io_limits(IoLimits::new(CAP_BYTES, 8))
-                .with_pump_mode(IoPumpMode::DedicatedThread)
                 .build();
 
             let async_driver = YieldingAsyncDriver::new(2);
@@ -605,7 +603,7 @@ mod runtime_suite {
                 scan.cancel();
             }
 
-            // Drain any in-flight reads still completing on the dedicated pump thread (`<= 100ms`).
+            // Drain any in-flight reads still completing on the background pump (`<= 100ms`).
             for _ in 0..100 {
                 if accountant.reserved_bytes() == 0 && !runtime.scheduler().has_pending_io() {
                     break;
@@ -933,7 +931,6 @@ mod runtime_suite {
                 .with_memory_budget_bytes(CAP_BYTES)
                 .with_accountant(Arc::clone(&accountant) as Arc<dyn HostMemoryAccountant>)
                 .with_io_limits(IoLimits::new(CAP_BYTES, 4))
-                .with_pump_mode(IoPumpMode::SharedRuntime)
                 .build();
 
             let total_rows = MORSELS * (ROWS_PER_MORSEL as usize);
@@ -1185,7 +1182,6 @@ mod runtime_suite {
                 .with_memory_budget_bytes(2 * 1024 * 1024)
                 .with_accountant(Arc::clone(&accountant) as Arc<dyn HostMemoryAccountant>)
                 .with_io_limits(IoLimits::new(1024 * 1024, 8))
-                .with_pump_mode(IoPumpMode::SharedRuntime)
                 .without_page_cache()
                 .with_block_cache_tiered(DATA_CAP, PINNED_CAP, BLOCK_BYTES)
                 .build();
@@ -1381,7 +1377,6 @@ mod runtime_suite {
                 .with_memory_budget_bytes(TIGHT_CAP)
                 .with_accountant(Arc::clone(&tight_acc) as Arc<dyn HostMemoryAccountant>)
                 .with_io_limits(IoLimits::new(BLOCK_BYTES, 1))
-                .with_pump_mode(IoPumpMode::SharedRuntime)
                 .without_page_cache()
                 .with_block_cache(512 * 1024, BLOCK_BYTES)
                 .build();
@@ -1424,7 +1419,6 @@ mod runtime_suite {
                 .with_memory_budget_bytes(SHARED_CAP)
                 .with_accountant(Arc::clone(&shared_acc) as Arc<dyn HostMemoryAccountant>)
                 .with_io_limits(IoLimits::new(64 * 1024, 2))
-                .with_pump_mode(IoPumpMode::SharedRuntime)
                 .without_page_cache()
                 .with_block_cache(192 * 1024, BLOCK_BYTES)
                 .build();
@@ -1470,6 +1464,80 @@ mod runtime_suite {
             assert_eq!(shared_acc.underflows(), 0);
             Ok(())
         })
+    }
+    /// A synchronous driver lets a partition read and compute without ever returning `Pending`.
+    /// `PartitionStream` must still yield to the executor (wake itself, return `Pending`) on its
+    /// first poll and, with a zero yield interval, after every batch, or a sibling task parked in
+    /// the same Tokio thread's unstealable LIFO slot would not start until this partition had
+    /// scanned everything.
+    #[cfg(feature = "arrow")]
+    #[test]
+    fn partition_stream_yields_before_first_batch_and_after_every_batch() -> VortexResult<()> {
+        use std::pin::Pin;
+        use std::task::{Context, Wake, Waker};
+
+        use futures::Stream;
+
+        struct CountingWaker(AtomicUsize);
+        impl Wake for CountingWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        const MORSELS: usize = 8;
+        const ROWS_PER_MORSEL: u64 = 1_024;
+        let runtime = ScanRuntime::new(4 * 1024 * 1024);
+        let total_rows = MORSELS * (ROWS_PER_MORSEL as usize);
+        let payload = encode_i64_payload(7, total_rows);
+        let obj = runtime.register_memory_object(
+            ObjectSpec::new(
+                ObjectIdentity::named("mem://partition_stream_yield.bin"),
+                8,
+                None,
+                Some(payload.len() as u64),
+            ),
+            payload,
+        );
+        let (plan, bp) = SingleI64Table::build_morsel_plan(obj, MORSELS, ROWS_PER_MORSEL);
+        let scan = Arc::new(runtime.open_scan(plan, bp, OrderMode::Unordered));
+        let mut stream = runtime
+            .pump()
+            .partition_streams(scan, 1)
+            .pop()
+            .ok_or_else(|| vortex_err!("expected one partition stream"))?
+            .with_yield_interval(std::time::Duration::ZERO);
+
+        let wakes = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&wakes));
+        let mut cx = Context::from_waker(&waker);
+        let (mut rows, mut batches) = (0_usize, 0_usize);
+        loop {
+            // Every unit of work is preceded by exactly one self-woken yield.
+            let before = wakes.0.load(Ordering::SeqCst);
+            vortex_ensure!(
+                Pin::new(&mut stream).poll_next(&mut cx).is_pending(),
+                "expected a yield before batch {batches}"
+            );
+            vortex_ensure!(
+                wakes.0.load(Ordering::SeqCst) == before + 1,
+                "a yield must wake its own task exactly once"
+            );
+            match Pin::new(&mut stream).poll_next(&mut cx) {
+                Poll::Ready(Some(batch)) => {
+                    rows += batch?.num_rows();
+                    batches += 1;
+                }
+                Poll::Ready(None) => break,
+                Poll::Pending => vortex_ensure!(false, "synchronous scan blocked after a yield"),
+            }
+        }
+        vortex_ensure!(rows == total_rows, "expected {total_rows} rows, got {rows}");
+        vortex_ensure!(batches > 1, "expected several batches, got {batches}");
+        Ok(())
     }
 }
 

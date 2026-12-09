@@ -546,11 +546,7 @@ async fn hydrate_deferred_columns_via_random_probe(
     let (io_driver, obj_specs) =
         register_storage_objects(probe_source.storage(), &scheduler, Some(coalesce))
             .map_err(vortex_to_df_err)?;
-    let pump = SharedIoPump::new(
-        Arc::clone(&scheduler),
-        io_driver,
-        probe_source.config().io_pump_mode,
-    );
+    let pump = SharedIoPump::new(Arc::clone(&scheduler), io_driver);
 
     let fmt = probe_source.format();
     let sess = probe_source.vortex_session().clone();

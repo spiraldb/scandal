@@ -31,7 +31,7 @@ use scandal::cache::{
     SecondHitPolicy,
 };
 use scandal::compile::Blueprint;
-use scandal::host::{IoPumpMode, ObjectStoreDriver, PartitionStream, SharedIoPump};
+use scandal::host::{ObjectStoreDriver, PartitionStream, SharedIoPump};
 use scandal::plan::{AggRequest, BoundExpression, Emit, NumericalAggregateOpts, col, lit, lt};
 use scandal::{
     CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, OrderMode, Scan,
@@ -243,7 +243,6 @@ async fn run_scan_once(
     let pump = SharedIoPump::new(
         Arc::clone(&sched),
         Arc::clone(&drv) as Arc<dyn scandal::host::HostIoDriver>,
-        IoPumpMode::SharedRuntime,
     );
 
     let mut scan = Scan::open_with_scheduler(
