@@ -118,42 +118,32 @@
   function initHero() { document.querySelectorAll(".hero-field").forEach(dotField); }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", initHero); else initHero();
 
-  // ---- F0.2 fig-same-parquet: speedup of the 22-query total over DataFusion's built-in Parquet scan,
-  // same files and same DataFusion, on simulated S3 and on local NVMe. One axis (speedup), because the
-  // S3 totals are seconds and the NVMe totals are milliseconds. The Parquet pair is the claim.
+  // ---- F0.2 fig-same-parquet: speedup of the SF=1 22-query total over DataFusion's built-in Parquet
+  // scan, same files and same DataFusion, on simulated S3 (the headline sweep) and on local NVMe (an
+  // older run with different settings, labelled as such). One axis (speedup), because the S3 totals are
+  // seconds and the NVMe totals are milliseconds. The Parquet pair is the claim.
   Fig.mount("fig-same-parquet", function (ctx) {
     var C = ctx.data.canon;
     function v(k) { var e = C[k]; if (!e) { console.warn("[fig-same-parquet] missing canon key " + k); return null; } return e; }
-    var SCALES = {
-      sf1: { name: "SF=1", media: [
-        { id: "s3", name: "Simulated S3", unit: "s", base: "tpch.sf1.s3.df_parquet.total_s", gets: "tpch.sf1.s3.df_parquet.gets", bars: [
-          { id: "scandal-df-pq", ratio: "tpch.sf1.s3.ratio.total_pq_vs_df_parquet", total: "tpch.sf1.s3.scandal_pq.total_s", gets: "tpch.sf1.s3.scandal_pq.gets" },
-          { id: "scandal-df-vx", ratio: "tpch.sf1.s3.ratio.total_vx_vs_df_parquet", total: "tpch.sf1.s3.scandal_vx.total_s", gets: "tpch.sf1.s3.scandal_vx.gets" }] },
-        { id: "nvme", name: "Local NVMe", unit: "ms", base: "tpch.sf1.nvme.df_parquet.total_ms", bars: [
-          { id: "scandal-df-pq", ratio: "tpch.sf1.nvme.ratio.sum_pq_vs_df_parquet", total: "tpch.sf1.nvme.scandal_pq.total_ms" },
-          { id: "scandal-df-vx", ratio: "tpch.sf1.nvme.ratio.sum_vx_vs_df_parquet", total: "tpch.sf1.nvme.scandal_vx.total_ms" }] }] },
-      sf10: { name: "SF=10", media: [
-        { id: "s3", name: "Simulated S3", unit: "s", base: "tpch.sf10.s3.df_parquet.total_s", gets: "tpch.sf10.s3.df_parquet.gets", bars: [
-          { id: "scandal-df-pq", ratio: "tpch.sf10.s3.ratio.sum_pq", total: "tpch.sf10.s3.scandal_pq.total_s", gets: "tpch.sf10.s3.scandal_pq.gets" },
-          { id: "scandal-df-vx", ratio: "tpch.sf10.s3.ratio.sum_vx", total: "tpch.sf10.s3.scandal_vx.total_s", gets: "tpch.sf10.s3.scandal_vx.gets" }] },
-        { id: "nvme", name: "Local NVMe", unit: "ms", base: "tpch.sf10.nvme.df_parquet.total_ms", bars: [
-          { id: "scandal-df-pq", ratio: "tpch.sf10.nvme.ratio.sum_pq", total: "tpch.sf10.nvme.scandal_pq.total_ms" },
-          { id: "scandal-df-vx", ratio: "tpch.sf10.nvme.ratio.sum_vx", total: "tpch.sf10.nvme.scandal_vx.total_ms" }] }] }
-    };
-    var scale = "sf1", onSel = function () {};
+    var S = { media: [
+      { id: "s3", name: "Simulated S3", unit: "s", base: "tpch.sf1.s3.df_parquet.total_s", bars: [
+        { id: "scandal-df-pq", ratio: "tpch.sf1.s3.ratio.total_pq_vs_df_parquet", total: "tpch.sf1.s3.scandal_pq.total_s" },
+        { id: "scandal-df-vx", ratio: "tpch.sf1.s3.ratio.total_vx_vs_df_parquet", total: "tpch.sf1.s3.scandal_vx.total_s" }] },
+      { id: "nvme", name: "NVMe, older run", unit: "ms", base: "tpch.sf1.nvme.df_parquet.total_ms", bars: [
+        { id: "scandal-df-pq", ratio: "tpch.sf1.nvme.ratio.sum_pq_vs_df_parquet", total: "tpch.sf1.nvme.scandal_pq.total_ms" },
+        { id: "scandal-df-vx", ratio: "tpch.sf1.nvme.ratio.sum_vx_vs_df_parquet", total: "tpch.sf1.nvme.scandal_vx.total_ms" }] }] };
+    var onSel = function () {};
     ctx.root.addEventListener("fig:select", function (ev) { onSel(ev.detail); });
-    var seg = Fig.seg(ctx.controls, function (val) { scale = val; draw(); });
-    scale = seg.value() || "sf1";
     Fig.legend(ctx.root, [
-      { label: Fig.label("scandal-df-pq") + " (the same files as the baseline)", cls: Fig.seriesClass("scandal-df-pq") },
+      { label: Fig.label("scandal-df-pq"), cls: Fig.seriesClass("scandal-df-pq") },
       { label: Fig.label("scandal-df-vx"), cls: Fig.seriesClass("scandal-df-vx") },
       { label: Fig.label("df-parquet") + " = 1× (dashed line)", cls: "is-keep" }
     ]);
 
     function draw() {
-      var S = SCALES[scale], el = Fig.svg(ctx.stage), W = el.w, H = el.h;
+      var el = Fig.svg(ctx.stage), W = el.w, H = el.h;
       var narrow = W < 520;
-      var labW = narrow ? 0 : 112, top = narrow ? 18 : 8, axisH = 22, right = 64;
+      var labW = narrow ? 0 : 124, top = narrow ? 18 : 8, axisH = 22, right = 64;
       var plotW = W - labW - right;
       var groupGap = narrow ? 22 : 18;
       var groupH = (H - top - axisH - groupGap) / 2;
@@ -192,21 +182,17 @@
         if (!node) { readout(); return; }
         var m = S.media[Number(node.getAttribute("data-m"))], b = m.bars[Number(node.getAttribute("data-b"))];
         var base = v(m.base), tot = v(b.total), r = v(b.ratio);
-        var items = [
-          { label: Fig.label("df-parquet", { short: true }), value: base.text + " " + m.unit },
-          { label: Fig.label(b.id, { short: true }), value: tot.text + " " + m.unit, claim: true },
+        Fig.readout(ctx.readout, [
+          { label: "Baseline", value: base.text + " " + m.unit },
+          { label: "ScanDAL", value: tot.text + " " + m.unit, claim: true },
           { label: "Speedup", value: r.text, claim: true }
-        ];
-        if (b.gets) items.push({ note: "GETs: " + v(m.gets).text + " against " + v(b.gets).text + ". TPC-H " + S.name + ", 22 queries, DataFusion 56." });
-        else items.push({ note: "TPC-H " + S.name + ", 22 queries, DataFusion 56, local files." });
-        Fig.readout(ctx.readout, items);
+        ]);
       };
       function readout() {
         var s3 = v(S.media[0].bars[0].ratio), nv = v(S.media[1].bars[0].ratio);
         Fig.readout(ctx.readout, [
           { label: "Same Parquet files, simulated S3", value: s3.text, claim: true },
-          { label: "Same Parquet files, local NVMe", value: nv.text },
-          { note: "TPC-H " + S.name + ", sum of 22 queries; only the scan differs." }
+          { label: "NVMe, older run", value: nv.text }
         ]);
       }
       readout();
@@ -231,18 +217,12 @@
   Fig.mount("fig-mxn", function (ctx) {
     var D = ctx.data, F = D.formats || [], E = D.hosts || [];
     var OPS = ["projection and filter", "limit and top-K", "aggregates from statistics", "runtime join filters", "key probes", "merges", "deletes"];
-    var STATUS = { live: "live", "opt-in": "opt-in", "test-only": "test-only", model: "partial: a table layer over host-built entries", synthetic: "test-only: a synthetic container", "not-built": "not built" };
-
-    function fillFor(el, status) {
-      if (status === "live") return { cls: "is-keep" };
-      if (status === "not-built") return { fill: Fig.pattern(el, "hatch") };
-      return { fill: Fig.pattern(el, "dots") };
-    }
+    // Two states only: an adapter is built (live) or not. Partial and synthetic adapters count as not built.
+    function built(it) { return it.status === "live"; }
+    function stateOf(it) { return built(it) ? "built" : "not built"; }
+    function fillFor(el, it) { return built(it) ? { cls: "is-keep" } : { fill: Fig.pattern(el, "hatch") }; }
     Fig.legend(ctx.root, [
-      { label: "an integration per format and engine", cls: "is-muted" },
-      { label: "ScanDAL core", cls: "is-claim" },
-      { label: "adapter, live", cls: "is-keep" },
-      { label: "adapter, partial or test-only", pattern: "dots" },
+      { label: "built", cls: "is-keep" },
       { label: "not built", pattern: "hatch" }
     ]);
 
@@ -262,14 +242,14 @@
       var gx = L.x + labW, gy = L.y + headH, gw = L.w - labW - 44, gh = L.h - headH - 26;
       var cw = gw / E.length, chh = gh / F.length;
       E.forEach(function (h, j) {
-        var g = el("g", { "data-key": "h:" + h.id, "aria-label": h.name + ": " + F.length + " integrations without a scan engine; one adapter with, " + STATUS[h.status] });
+        var g = el("g", { "data-key": "h:" + h.id, "aria-label": h.name + ": " + F.length + " readers without a scan engine, one adapter with; " + stateOf(h) });
         var tx = gx + cw * j + cw / 2, ty = gy - 6;
         Fig.el("rect", { x: gx + cw * j, y: gy - headH + 22, width: cw, height: headH - 22, "class": "is-track", "fill-opacity": 0 }, g);
         Fig.el("text", { x: tx, y: ty, "class": "ink", transform: "rotate(" + (stacked ? -60 : -35) + " " + tx + " " + ty + ")", text: stacked && h.name.length > 10 ? h.name.split(" ")[0] : h.name }, g);
         targets.push(g);
       });
       F.forEach(function (f, i) {
-        var g = el("g", { "data-key": "f:" + f.id, "aria-label": f.name + ": " + E.length + " integrations without a scan engine; one adapter with, " + STATUS[f.status] });
+        var g = el("g", { "data-key": "f:" + f.id, "aria-label": f.name + ": " + E.length + " readers without a scan engine, one description with; " + stateOf(f) });
         Fig.el("rect", { x: L.x, y: gy + chh * i, width: labW - 4, height: chh, "class": "is-track", "fill-opacity": 0 }, g);
         Fig.el("text", { x: L.x, y: gy + chh * i + chh / 2 + 4, "class": "ink", text: f.name }, g);
         targets.push(g);
@@ -283,7 +263,7 @@
             Fig.el("rect", { x: x + pad + 4 + k * tw, y: y + chh * 0.3, width: Math.max(1, tw - 1.5), height: chh * 0.4, "class": "is-keep" }, cell);
         });
       });
-      text(el, stacked ? L.x : gx, gy + gh + 18, F.length + " × " + E.length + " = " + F.length * E.length + " integration cells" + (stacked ? "" : ", each planning its own operators"), "mono");
+      text(el, stacked ? L.x : gx, gy + gh + 18, F.length * E.length + " readers", "mono");
 
       // ---- right: M + N around one core
       text(el, R.x, R.y + 13, "With a scan engine", "strong");
@@ -296,13 +276,13 @@
           var y = top + step * i + (step - bh) / 2;
           var key = (side === "f" ? "f:" : "h:") + it.id;
           var ln = el("line", { x1: side === "f" ? x + colW : x, y1: y + bh / 2, x2: side === "f" ? core.x : core.x + core.w, y2: core.y + core.h / 2,
-            "class": "line " + (it.status === "live" ? "is-keep" : "is-muted") + (it.status === "not-built" ? " dashed" : ""), "data-sel": "", "data-key": key });
-          var g = el("g", { "data-key": key, "aria-label": it.name + " adapter: " + STATUS[it.status] + (it.note ? ". " + it.note : "") });
-          var f = fillFor(el, it.status);
+            "class": "line " + (built(it) ? "is-keep" : "is-muted dashed"), "data-sel": "", "data-key": key });
+          var g = el("g", { "data-key": key, "aria-label": it.name + (side === "f" ? " description: " : " adapter: ") + stateOf(it) });
+          var f = fillFor(el, it);
           Fig.el("rect", { x: x, y: y, width: colW, height: bh, "class": f.cls || "is-track", fill: f.fill }, g);
           var label = it.name.length > 10 && colW < 110 ? it.name.split(" ")[0] : it.name;
           var t = Fig.el("text", { x: x + colW / 2, y: y + bh / 2 + 4, "text-anchor": "middle", "class": "ink", text: label }, g);
-          if (it.status === "live") { t.setAttribute("class", "strong"); t.setAttribute("style", "fill: var(--sp-surface)"); }
+          if (built(it)) { t.setAttribute("class", "strong"); t.setAttribute("style", "fill: var(--sp-surface)"); }
           targets.push(g);
           return ln;
         });
@@ -329,16 +309,16 @@
         var it = (kind === "f:" ? F : E).filter(function (x) { return x.id === id; })[0];
         var n = kind === "f:" ? E.length : F.length;
         Fig.readout(ctx.readout, [
-          { label: "Without", value: n + " integrations" },
-          { label: "With", value: "1 adapter", claim: true },
-          { note: it.name + ", " + STATUS[it.status] + (it.note ? ". " + it.note : "") + " Without a scan engine, each of its " + n + " integrations plans its own operators against this format or engine." }
+          { label: "Without", value: n + " readers" },
+          { label: "With", value: kind === "f:" ? "1 description" : "1 adapter", claim: true },
+          { label: it.name, value: stateOf(it) }
         ]);
       };
       function readout() {
         Fig.readout(ctx.readout, [
-          { label: "Without", value: F.length * E.length + " integration cells" },
-          { label: "With", value: "1 core + " + (F.length + E.length) + " adapters", claim: true },
-          { note: "What repeats in every cell is the format-internal planning: what to skip, what to fetch together, what to decode first. DataFusion and DuckDB have live adapters; Vortex, Parquet and .duckdb files lower into the core." }
+          { label: "Without", value: F.length * E.length + " readers" },
+          { label: "With", value: "1 core", claim: true },
+          { label: "Around it", value: F.length + " formats, " + E.length + " engines" }
         ]);
       }
       readout();

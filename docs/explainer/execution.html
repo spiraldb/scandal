@@ -4,15 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light">
-<title>Workers claim morsels, filter first, and decode last · The ScanDAL Explainer</title>
+<title>Workers share the work, filter first, and decode last · The ScanDAL Explainer</title>
 <link rel="icon" href="assets/favicon.svg">
 <link rel="stylesheet" href="styles.css">
 <style>
 /* Chapter figure CSS: scoped under #fig-<slug>, --sp-* tokens and styles.css classes only, no colour literals. */
-#fig-morsel-sim rect[data-cell], #fig-lease-phases rect[data-cell], #fig-nested-read rect[data-cell] { fill: var(--sp-surface-raised); stroke: var(--sp-edge); stroke-width: 1; }
-#fig-nested-read rect[data-cell="absent"] { fill: none; stroke: var(--sp-ink-faint); stroke-dasharray: 3 3; }
-#fig-nested-read text[data-on="claim"] { fill: var(--sp-surface-raised); }
-#fig-nested-read .fig-readout { min-height: 4.5rem; }
+#fig-morsel-sim rect[data-cell], #fig-lease-phases rect[data-cell] { fill: var(--sp-surface-raised); stroke: var(--sp-edge); stroke-width: 1; }
 #fig-lease-phases .fig-legend, #fig-morsel-sim .fig-legend { min-height: 1.5rem; }
 </style>
 </head>
@@ -22,261 +19,58 @@
 <main id="main" class="page">
   <header class="chapter-head">
     <p class="eyebrow">Chapter 5</p>
-    <h1>Workers claim morsels, filter first, and decode last</h1>
-    <p class="lede">After planning, the scan is a tree of surviving row ranges. This chapter follows that tree through the workers: how they divide it without a coordinator, how each keeps enough reads in flight to hide the storage’s latency, why the CPU work is handed back to the host, and how one lease reads its filter columns before its projected ones.</p>
-    <dl class="chapter-reqs">
-      <dt>You need</dt><dd><a class="term" data-term="scout" href="glossary.html#g-scout">scout</a>, <a class="term" data-term="lease" href="glossary.html#g-lease">lease</a>, <a class="term" data-term="conjunct" href="glossary.html#g-conjunct">conjunct</a>, <a class="term" data-term="satisfy" href="glossary.html#g-satisfy">satisfy</a>, <a class="term" data-term="blocked" href="glossary.html#g-blocked">blocked</a>, <a class="term" data-term="sans-io" href="glossary.html#g-sans-io">sans-IO</a></dd>
-      <dt>You get</dt><dd>morsel, worker, pipeline slot, run-ahead window, compute unit, frontier, work stealing, cursor, lease phase, late materialization, selection mask, conjunct ordering, column cache, dictionary pushdown, order buffer, flight, offsets, repetition and definition levels</dd>
-    </dl>
+    <h1>Workers share the work, filter first, and decode last</h1>
+    <p class="lede">After planning, the scan is a tree of surviving row ranges. This chapter follows that tree through the workers: how they divide it without a coordinator, how each keeps enough reads in flight to hide the storage’s latency, and how each range is decoded filter columns first.</p>
   </header>
   <nav class="toc" aria-label="On this page"></nav>
 
   <section class="prose">
-    <p>Three habits make a scan slow after planning has done its job. Split a file into sixteen static partitions and the slowest one sets the query’s wall time while fifteen cores wait. Decode every projected column before filtering, and Q6 decodes four columns for each of its <span class="num" data-num="q6.rows_kept">1,146,880</span> surviving rows, though only about <span class="num" data-num="q6.rows_out_pct">1.9%</span> of the file’s rows reach the sum. Read one piece of work, wait for it, decode it, then ask for the next, and a 50 ms first byte is paid in series, once per round. ScanDAL answers each with one rule. Work is a plan subtree that any idle worker can take. A lease decodes one conjunct’s columns at a time, for the rows still alive, and on slow storage fetches the later ones early. And a worker keeps as many bytes in flight as the storage needs to stay busy, while the CPU work goes to whatever threads the host owns.</p>
+    <p>Three habits make a scan slow after planning has done its job. Split a file into sixteen static partitions, and the slowest one sets the query’s wall time while fifteen cores wait. Decode every projected column before filtering, and Q6 decodes four columns for each of its <span class="num" data-num="q6.rows_kept">1,146,880</span> surviving rows, though only about <span class="num" data-num="q6.rows_out_pct">1.9%</span> of the file’s rows reach the sum. Read one piece of work, wait for it, decode it, then ask for the next, and a <span class="num" data-num="method.ttfb_ms">50</span> ms first byte is paid once per round, in series. ScanDAL answers each with one rule. Any idle worker can take any work. A filter column is decoded before the columns it might spare. And a worker keeps as many bytes in flight as the storage needs to stay busy.</p>
 
-    <h2 id="morsels">A morsel is a plan subtree, sized by the medium</h2>
-    <p>A <a class="term" data-term="morsel" href="glossary.html#g-morsel">morsel</a> here is not a fixed count of rows handed out by a dispatcher. It is one child of a <code>Concat</code> node in the <a class="term" data-term="plan" href="glossary.html#g-plan">plan</a>, and the format’s lowerer decides where children start and end. The right size depends on what a request costs. On object storage, where a request costs as much as reading 5 MiB, a lease should be large so its reads merge. On a local drive, where it costs microseconds, leases should be small so decoding spreads over every core.</p>
-    <p>The DataFusion adapter follows that rule, with one exception. On object storage it sets no morsel target, so the lowerers do not cut for size: each surviving run stays whole. Q6 on the Parquet file is therefore two leases, one per kept row group. On local files it sets a target. The Vortex lowerer then cuts surviving windows into children of 65,536 rows when the table holds at least two million rows, and <span class="num" data-num="vortex.morsel_rows">16,384</span> otherwise, once more than 65,536 rows survive pruning. The Parquet lowerer cuts the surviving runs of each row group at page boundaries into windows of about 20,000 rows, unless sixteen or more row groups survive. The exception is a Vortex file written in sixteen or more chunks with no list column that fans out: under the default configuration the lowerer cuts its surviving rows at those chunk boundaries instead of at a row target, on object storage and local files alike (<code class="path">crates/scandal-datafusion/src/exec/stream.rs:426</code>).</p>
-    <p>A <a class="term" data-term="worker" href="glossary.html#g-worker">worker</a> is the state one thread drives: a cursor into the shared work, a handle on the scan’s I/O scope, a few leases in progress and a statistics counter; each lease keeps its own column cache. Each DataFusion partition, and each scandal-duckdb thread, holds one worker over the same scan. Workers never message each other. They share the frontier, the runs inside it, and each other’s queues of work whose bytes have already arrived.</p>
-  </section>
+    <h2 id="morsels">A unit of work is a piece of the plan, sized by the medium</h2>
+    <p>Other engines hand out <a class="term" data-term="morsel" href="glossary.html#g-morsel">morsels</a>, fixed counts of rows. Here the unit of work is a piece of the <a class="term" data-term="plan" href="glossary.html#g-plan">plan</a>, and the format decides where pieces start and end. When a worker claims a piece, the rows still alive in it become a <a class="term" data-term="lease" href="glossary.html#g-lease">lease</a>: a row range that one worker will decode. The right size depends on what a request costs. On object storage a request costs as much as reading megabytes (<a href="io.html#coalesce">chapter 6</a>), so leases are large and their reads merge. On a local drive a request costs microseconds, so leases are small and decoding spreads over every core.</p>
+    <p>A <a class="term" data-term="worker" href="glossary.html#g-worker">worker</a> is the state one thread drives: the leases it has in progress and the reads it has issued for them. Each partition of the engine holds one worker over the same scan. Workers never message each other; they share one <a class="term" data-term="frontier" href="glossary.html#g-frontier">queue of work</a>.</p>
 
-  <section class="internals" data-for="datafusion duckdb" id="int-parallelism">
-    <h3>One scan, many partitions</h3>
-    <p>DataFusion asks a <code>TableProvider</code> for an <code>ExecutionPlan</code> with N output partitions and polls each partition’s stream on its Tokio pool. Its built-in Parquet scan assigns files and row-group ranges to partitions when the plan is built. DuckDB instead runs a pipeline per thread and lets each thread pull the next chunk from a table function’s global state. ScanDAL maps onto both the same way. The DataFusion execution plan builds one shared scan per execution (one <code>Scan</code>, one I/O scheduler, one pump), and every partition stream drives its own worker over it, so partition 3 can decode a lease that partition 7’s worker claimed. scandal-duckdb keeps one scan in its global state and one <code>Worker</code> in each thread’s local state. A thread’s worker returns Vortex arrays that go straight to vortex-duckdb’s exporter, with no Arrow step. The extension asks DuckDB for one thread per 122,880 rows, between 1 and 16. Neither host assigns rows to partitions up front, so a partition that DataFusion polls rarely does not strand work.</p>
-    <div class="tbl-scroll">
-    <table class="tbl stack">
-      <thead><tr><th>Host, storage</th><th>Morsel target</th><th>Effect on a 6M-row <code>lineitem</code></th></tr></thead>
-      <tbody>
-        <tr><td data-th="Host, storage">DataFusion, object storage</td><td data-th="Morsel target">none</td><td data-th="Effect on a 6M-row lineitem">one lease per surviving run; Q6 Parquet: two row groups; a Vortex file of 16 or more chunks is cut at its chunk boundaries</td></tr>
-        <tr><td data-th="Host, storage">DataFusion, local Vortex</td><td data-th="Morsel target">65,536 rows (≥ 2M rows), else 16,384</td><td data-th="Effect on a 6M-row lineitem">cut only when more than 65,536 rows survive; a file of 16 or more chunks is cut at its chunk boundaries instead</td></tr>
-        <tr><td data-th="Host, storage">DataFusion, local Parquet</td><td data-th="Morsel target">about 20,000 rows, cut at page boundaries</td><td data-th="Effect on a 6M-row lineitem">no cut when 16 or more row groups survive</td></tr>
-      </tbody>
-    </table>
-    </div>
-  </section>
-
-  <section class="prose">
     <h2 id="worker">A worker keeps a window of reads in flight, sized to the pipe</h2>
-    <p>A lease with three conjuncts and a projection needs up to four I/O rounds; on slow storage a cost gate folds them into one or two (<a href="#late">below</a>). Run one lease at a time and each round’s first-byte latency is paid while the CPU sits idle, then the CPU decodes while the network sits idle. The fix is the one TCP uses. To keep a pipe busy you must have <em>bandwidth × delay</em> bytes outstanding, the <a class="term" data-term="bdp" href="glossary.html#g-bdp">bandwidth-delay product</a>. At <span class="num" data-num="method.bandwidth_mib_s">100</span> MiB/s and <span class="num" data-num="method.ttfb_ms">50</span> ms that is <span class="num" data-num="method.bdp_mib">5</span> MiB. Keep less and the pipe idles; keep more and memory fills with bytes nobody is decoding yet.</p>
-    <p>A ScanDAL worker therefore runs several <a class="term" data-term="pipeline-slot" href="glossary.html#g-pipeline-slot">pipeline slots</a>. One slot is the demand lease, the one whose rows are needed next. Behind it the worker claims further leases into a lookahead wave and issues their reads, until the bytes pending reach a target. It also opens the next file’s footer one file ahead, so a table of many small files never waits on a footer between files. The target is the worker’s <a class="term" data-term="run-ahead" href="glossary.html#g-run-ahead">run-ahead window</a>, capped by a fair share of what the scheduler may hold: its prefetch headroom divided by the number of active workers.</p>
-    <p>The window adapts within bounds set by the medium. It starts at the smaller of the fair share and the medium’s maximum coalesced read, or at zero when the query has a row <code>LIMIT</code>, since reading ahead past a limit is waste. On storage the worker takes to be slow, before any conjunct’s selectivity is known, the first wave may be held to about two leases, so the cost gate of <a href="#late">late materialization</a> can learn which rows survive; the window takes its starting size on the next wave. When the worker stalls on I/O and the window, not memory, was what stopped the wave, the window doubles, up to the fair share, but only once it has its starting size. When a wave finishes while two or more leases are still waiting for CPU, the I/O is ahead of decoding, and the window shrinks to three quarters, but without a <code>LIMIT</code> never below its starting size (<code class="path">crates/scandal/src/scan/worker/mod.rs:1179</code>). The bandwidth-delay product is the motivation for this design, not a measured result: no benchmark records where the window settles. The code calls this AIMD after TCP’s congestion control, but both steps are multiplicative: it doubles and cuts by a quarter.</p>
-  </section>
+    <p>A lease with three filters and a projection needs up to four rounds of reads. Run one lease at a time, and each round’s first-byte wait is paid while the CPU sits idle, then the CPU decodes while the network sits idle. The fix is the one TCP uses. To keep a pipe busy, keep <em>bandwidth × delay</em> bytes outstanding, the <a class="term" data-term="bdp" href="glossary.html#g-bdp">bandwidth-delay product</a>. Keep less and the pipe idles; keep more and memory fills with bytes nobody is decoding yet.</p>
+    <p>So a worker runs several leases at once. One is the lease whose rows are needed next. Behind it, the worker claims further leases and issues their reads until the bytes pending reach its <a class="term" data-term="run-ahead" href="glossary.html#g-run-ahead">run-ahead window</a>. The window is capped by a fair share of the scan’s memory and starts at zero under a row <code>LIMIT</code>. It grows when the worker stalls on I/O and shrinks when decoding falls behind. The worker does not decode on threads of its own: it hands each CPU step to the host, and starts the next reads before the current decode (<a href="interface.html#pull">chapter 3</a>).</p>
 
-  <aside class="in-code">
-    <header><span class="crate">vortex-scan</span><code class="path">crates/scandal/src/scan/worker/mod.rs</code><code class="sym">Worker::poll_inner (stall)</code><span class="loc">L1271-1296 @ f5a1577</span></header>
-    <pre><code>// Closed-loop AIMD stall feedback: we hit an I/O stall while our wave was
-// capped by `runahead_bytes` (not memory budget), so double `runahead_bytes`
-// up to our live `SegmentBudget` fair share (except while `runahead_initialized`
-// is still `false` during a cold EWMA probe wave, which expands to full
-// `fair_share.min(coalesce_cap)` once EWMA warms!).
-if self.runahead_capped &amp;&amp; self.runahead_initialized {
-    let fair_share = total_headroom / active_peers;
-    let grown = if self.runahead_bytes == 0 {
-        self.last_slot_est_bytes.max(MIN_RUNAHEAD_FLOOR_BYTES).min(fair_share)
-    } else {
-        self.runahead_bytes.saturating_mul(2).min(fair_share)
-    };
-    self.runahead_bytes = grown;
-} else if self.runahead_capped {
-    self.runahead_capped = false;
-}
-return Ok(Step::Blocked(waiter));   // peer count and flag resets condensed</code></pre>
-  </aside>
-
-  <section class="prose">
-    <h3 id="compute-split">The worker hands its CPU work to the host, and starts the next reads first</h3>
-    <p>A scan core that runs its own threads cannot live inside an engine that owns its threads. DataFusion runs everything on a Tokio pool; DuckDB runs one pipeline per thread and wants tasks back when they would block; a GPU host wants decoding on its device. ScanDAL’s worker owns no threads at all. Its <code>poll</code> method returns one of four answers: a finished batch, a <a class="term" data-term="compute-unit" href="glossary.html#g-compute-unit">compute unit</a>, <code>Blocked</code> with a waiter, or <code>Done</code>. A compute unit is a decode, filter or projection step whose bytes are already in memory: no I/O, no locks, safe to send to another thread. The host runs it wherever it likes and passes the result to <code>complete</code>. Reads go the other way, to the scheduler (<a href="io.html#sans-io">chapter 6</a>).</p>
-    <p>The order matters. Before it runs any compute unit, <code>drive</code>, the convenience loop over <code>poll</code>, calls the host’s <code>kick_io</code> if the scheduler has reads ready to form, and it calls it again before returning a batch. The next wave’s requests are on the wire before the CPU starts decoding the current one, so the 50 ms of the next round overlaps the decode of this one. This split makes the core embeddable in any thread model: the same worker runs under Tokio, DuckDB’s scheduler or a plain loop. Only the DataFusion partition stream drives the worker this way (<code class="path">crates/scandal/src/host/partition_stream.rs:147</code>), and it runs compute units inline. scandal-duckdb calls <code>step</code>, which runs each compute unit inline on the pipeline thread; when <code>step</code> yields or blocks, the host kicks its process-wide pump (<code class="path">crates/scandal-duckdb/src/lib.rs:180</code>).</p>
-  </section>
-
-  <aside class="in-code">
-    <header><span class="crate">vortex-scan</span><code class="path">crates/scandal/src/scan/worker/mod.rs</code><code class="sym">Worker::drive</code><span class="loc">L1073-1102 @ f5a1577</span></header>
-    <pre><code>loop {
-    match self.poll()? {
-        Step::Batch(arr) =&gt; {
-            if self.scheduler.has_formable_io() {
-                exec.kick_io();
-            }
-            return Ok(DriveStep::Batch(arr));
-        }
-        Step::Compute(work) =&gt; {
-            if self.scheduler.has_formable_io() {
-                exec.kick_io();                 // next reads leave before decode starts
-            }
-            let res = exec.execute_compute(work, exec_ctx)?;
-            if let Some(arr) = self.complete(res)? {
-                if self.scheduler.has_formable_io() {
-                    exec.kick_io();
-                }
-                return Ok(DriveStep::Batch(arr));
-            }
-        }
-        Step::Blocked(waiter) =&gt; return Ok(DriveStep::Blocked(waiter)),
-        Step::Done            =&gt; return Ok(DriveStep::Done),
-    }
-}</code></pre>
-  </aside>
-
-  <section class="prose">
-    <h2 id="frontier">Idle workers steal, and they steal what is already in memory first</h2>
-    <p>The <a class="term" data-term="frontier" href="glossary.html#g-frontier">frontier</a> is one mutex-protected double-ended queue. Opening a scan pushes the plan root: as a single scout, or, when the root is a <code>Concat</code> or <code>Sequence</code> with several children, as one run over those children (<code class="path">crates/scandal/src/scan/driver.rs:462</code>). Leases go to the front and scouts to the back, so the newest pruned subtree runs next, which favours time to the first batch and lets a <code>LIMIT</code> stop early. Each entry carries its conjunct satisfaction, one value per conjunct: <code>None</code>, <code>All</code>, or <code>Partial</code> with the rows already proven (<code class="path">crates/scandal/src/scan/frontier.rs:282</code>), so rows a predicate was proven on by statistics above a node are not evaluated for it below.</p>
-    <p>Expanding a scout costs one worker step and reads no column data. A <code>Concat</code> with many children does not become one queue entry per child: it becomes a single <em>run</em>, the child list plus an atomic cursor over child indices. A file with ten thousand chunks is one entry, not ten thousand. The worker that claims a child index expands it itself and keeps the lease in its own slots or lookahead queue. A <code>Lazy</code> child, a file whose footer is not yet read, is opened by the worker that claims it, with the file’s unsatisfied filters pushed into the open.</p>
-    <p>An idle worker looks for work in a fixed order, cheapest first.</p>
-    <ol>
-      <li><strong>Steal from a peer’s queue, in memory only.</strong> Each worker’s lookahead queue is visible to the others. An idle worker scans its peers round-robin and, from the first peer holding any <em>ready</em> item, takes that peer’s best: work that unblocks I/O first, then a batch ready to emit, then a lease whose reads have completed. It never takes a lease still waiting for bytes, so a thief never waits on a peer’s I/O, and stolen bytes are decoded and released instead of sitting behind a slow owner.</li>
-      <li><strong>Pop the frontier.</strong> A waiting lease or an unexpanded scout.</li>
-      <li><strong>Claim from its own run.</strong> Advance the cursor by one child.</li>
-      <li><strong>Steal a run.</strong> Drop exhausted runs. Prefer runs over whole files to runs inside a file. Take any run nobody owns, whole. Otherwise split the run with the most children left: the owner keeps the lower half, the thief gets the upper half.</li>
-    </ol>
-    <p>That is the whole of <a class="term" data-term="work-stealing" href="glossary.html#g-work-stealing">work stealing</a> here. The two levels do different jobs. Run splitting moves <em>future</em> work, cheaply, before any bytes are read. In-memory stealing moves <em>present</em> work, the leases a slow worker read ahead but has not reached, so its lookahead never strands bytes.</p>
-
-    <h3 id="cursor">One atomic word claims and splits a run</h3>
-    <p>A <a class="term" data-term="cursor" href="glossary.html#g-cursor">cursor</a> is one atomic word recording which children of a run are still unclaimed. A worker claims a child by advancing it, with no lock. A split shrinks the word and creates a new cursor over the upper half in a single compare-and-swap; if fewer than two children remain, the split fails and both workers claim from the same cursor. Splits never cut inside a leaf, only between Concat children.</p>
+    <h2 id="frontier">Idle workers share one queue and take ready work first</h2>
+    <p>All workers draw from one shared queue. An idle worker first takes a lease that a peer claimed ahead but has not reached, and only one whose bytes have already arrived, so it never waits on another worker’s reads. Failing that, it splits the largest stretch of unclaimed work in two and takes the upper half. The two moves do different jobs. A split moves <em>future</em> work cheaply, before any bytes are read. Taking a ready lease moves <em>present</em> work, so a slow worker’s run-ahead never strands bytes. That is the whole of <a class="term" data-term="work-stealing" href="glossary.html#g-work-stealing">work stealing</a> here.</p>
   </section>
 
   <figure class="fig" id="fig-morsel-sim" data-fig="5.1" data-h="330" data-h-sm="420" data-illustrative>
-    <div class="fig-controls" role="group" aria-label="Morsel simulator controls">
+    <div class="fig-controls" role="group" aria-label="Scheduling controls">
       <div class="seg" role="radiogroup" aria-label="Scheduling">
-        <button type="button" role="radio" aria-checked="true" data-value="frontier">Shared frontier</button>
+        <button type="button" role="radio" aria-checked="true" data-value="frontier">Shared queue</button>
         <button type="button" role="radio" aria-checked="false" data-value="static">Static partitions</button>
       </div>
     </div>
     <div class="fig-stage" role="group" aria-label="Four worker lanes over time; worker 0 runs three times slower"></div>
     <div class="fig-readout" aria-live="polite"></div>
-    <figcaption><span class="fig-num">Figure 5.1</span>With the shared frontier, the fast workers split the biggest run left and steal the leases worker 0 read ahead but has not reached, so the scan ends in about 60% of the static-partition time, and most of worker 0’s static share runs elsewhere. Twenty-four children with skewed lease costs, four workers, worker 0 three times slower, each worker reading one lease ahead; the claim, split and steal order is the engine’s. Schematic; not a measurement.</figcaption>
+    <figcaption><span class="fig-num">Figure 5.1</span>Idle workers take over a slow worker’s share, so the scan ends well before static partitions would.</figcaption>
   </figure>
-
-  <section class="internals" data-for="rust" id="int-cursor">
-    <h3>The cursor, the run list and the steal pool</h3>
-    <p><code>Cursor</code> is one <code>AtomicU64</code>, 64-byte aligned to keep it on its own cache line, packing <code>claimed:u32 | end:u32</code>. <code>claim_next</code> loads the word, returns <code>None</code> when <code>claimed == end</code>, and otherwise compare-and-swaps <code>claimed + 1</code>. <code>try_split</code> computes <code>mid = claimed + rem / 2</code> and in one <code>compare_exchange_weak</code> shrinks the word to <code>[claimed, mid)</code>, returning a fresh cursor over <code>[mid, end)</code>; a racing claim retries with the new value. It also refuses a cursor marked row-group granular, as a Parquet file without an offset index would need, but every run the scan creates today is marked row-granular, so that refusal does not fire on the live path (<code class="path">crates/scandal/src/kernel/cursor.rs:109</code>). <code>Frontier::steal_run</code> first drops exhausted runs with <code>retain</code>, so the list no longer grows for the life of the scan. It then tries two tiers, lazy-file parent runs before intra-file runs, and in each takes the first unowned run whole or bisects the run with the most children remaining. Choosing the largest victim halves the biggest remaining tail, which bounds how long the last worker runs alone.</p>
-    <p>The in-memory level is <code>StealPool</code> over per-worker <code>WorkerDeque</code>s. The owner’s demand slot stays thread-local; only lookahead slots enter the deque, behind an uncontended per-worker lock. <code>try_steal</code> returns in one atomic load when no deque holds anything, scans peers with <code>try_lock</code> so it never stalls on a busy owner, and falls back to one blocking pass only when work is known to be waiting. A lease pushed while its reads are pending registers the pool’s waker on its read batch, so idle workers wake when its bytes land. Loom models cover the cursor and the waiter.</p>
-  </section>
-
-  <aside class="in-code">
-    <header><span class="crate">vortex-scan</span><code class="path">crates/scandal/src/scan/frontier.rs</code><code class="sym">Frontier::steal_run</code><span class="loc">L405-466 @ f5a1577</span></header>
-    <pre><code>state.runs.retain(|r| r.cursor.remaining() &gt; 0);
-// lazy-file runs first, then runs inside a file
-Self::try_steal_tier(&amp;mut state.runs, true)
-    .or_else(|| Self::try_steal_tier(&amp;mut state.runs, false))
-
-// in try_steal_tier: an unowned run is taken whole …
-if run.cursor.remaining() &gt; 0 &amp;&amp; !run.owned.swap(true, Ordering::AcqRel) {
-    return Some((Arc::clone(run), false));
-}
-// … otherwise bisect the run with the most children left
-let best_idx = runs.iter().enumerate()
-    .filter_map(|(idx, r)| { let rem = r.cursor.remaining(); (rem &gt;= 2).then_some((rem, idx)) })
-    .max_by_key(|&amp;(rem, _)| rem).map(|(_, idx)| idx);</code></pre>
-  </aside>
-
-  <section class="prose">
-    <h2 id="phases">A lease moves through phases, and every read hands control back</h2>
-    <p>A lease names a plan subtree and the rows still alive in it. Starting a lease peels its wrappers: <code>Deleted</code> applies the deletes, <code>Indexed</code> re-runs pruning on the rows the lease covers, <code>Lazy</code> opens the file, and a single-child <code>Sequence</code> or <code>Concat</code> is unwrapped; a multi-child one is re-sliced into one lease per child. What remains is a struct, a leaf or a dictionary, which is filtered column by column, or something else, such as a list, which goes straight to projection with the unproven conjuncts applied as a residual filter after decode. No conjunct is ever skipped.</p>
-    <p>A filtered lease moves through a fixed set of <a class="term" data-term="lease-phase" href="glossary.html#g-lease-phase">lease phases</a>. <em>Filter</em> evaluates each conjunct not already proven. <em>DictValues</em> and <em>DictCodes</em> replace Filter for a conjunct on a dictionary column, and <em>DistinctDictValues</em> answers a <code>DISTINCT</code> from the values alone. Three <em>Unnest</em> phases handle a list being flattened inside the scan. <em>Project</em> decodes the output columns and emits the batch. Before the first conjunct, a pre-filter wave reads per-column zone statistics inside the lease, so rows the statistics prove are settled before any value is read (<a href="plan.html#satisfy">chapter 4</a>).</p>
-    <p>Each phase that needs bytes collects its read requests, hands them to the scheduler as one batch, and parks with the batch as its resume point. The phases are not threads or tasks; they are the places a lease can stop. A plug-in that returns a future, such as a delete source, an evidence source or a lazy file node, is held across polls with a real waker, and errors propagate. A plug-in that reports <code>Pending</code> with no read in flight is an error, not a hang.</p>
-  </section>
-
-  <aside class="in-code">
-    <header><span class="crate">vortex-scan</span><code class="path">crates/scandal/src/scan/worker/mod.rs</code><code class="sym">enum LeasePhase</code><span class="loc">L256 @ f5a1577</span></header>
-    <pre><code>enum LeasePhase {
-    Filter { order: Vec&lt;usize&gt;, step: usize, active_rows: RowSet },
-    DictValues { order, step, active_rows, target_path, codes_plan, values_plan, share_id, /* … */ },
-    DictCodes { /* … */ },
-    DistinctDictValues { /* … */ },
-    UnnestOffsets { /* … */ },
-    UnnestElemFilter { /* … */ },
-    UnnestProject { /* … */ },
-    Project,
-}</code></pre>
-  </aside>
 
   <section class="prose">
     <h2 id="late">Filter columns are read first, projected columns only for survivors</h2>
-    <p>This ordering is <a class="term" data-term="late-materialization" href="glossary.html#g-late-materialization">late materialization</a>, and ScanDAL applies it per conjunct, not per lease. For each unproven conjunct in turn, the worker reads that conjunct’s columns, only for the rows still alive and not already proven by statistics. It decodes them, evaluates the conjunct to a <a class="term" data-term="selection-mask" href="glossary.html#g-selection-mask">selection mask</a>, and narrows the lease’s <a class="term" data-term="row-set" href="glossary.html#g-row-set">row set</a>. An empty mask ends the lease on the spot: no later column is touched. When the conjuncts are done, Project reads the output columns for the final rows only.</p>
-    <p>The price is a round per conjunct. Two things make it cheap where it matters. First, the worker overlaps its rounds with other leases’ rounds through its pipeline slots, so the latency is paid once per wave, not once per round. Second, the later rounds’ bytes are often already on the way. The host usually announces every range the plan touches before the scan starts, so a filter round’s read can carry the later columns in its merged span. The worker also announces for itself while it filters: the dictionary codes once its running estimate shows any rows pass the dictionary filter, and the sibling projected columns once the estimate shows more than half the rows passing. <a href="io.html#intents">Chapter 6</a> shows what the scheduler does with an announcement.</p>
-    <p>On slow storage a cost gate changes the price. The worker does not time its reads: it infers a round-trip cost from the object’s coalescing distance, and a distance of 256 KiB or more counts as object storage. When a round trip costs at least 1 ms, the worker weighs moving later reads into the first conjunct’s read. From the conjuncts’ running selectivities it estimates the chance that the filter leaves no row of the lease alive, and so how many bytes waiting would save. If those bytes cost less to transfer than a share of one round trip, they join the first read. It weighs the other conjuncts’ columns and the payload together, and failing that the conjunct columns alone, so a lease with K conjuncts pays one round, or two, instead of K + 1. Only the reads move: conjuncts are still decoded and evaluated in the same order, each for the rows still alive. Lists and nested columns keep the round-per-conjunct path. Among the hosts, the gate can fire in DataFusion on object storage, in scandal-duckdb over HTTP and in vortex-duckdb’s V3 mode on remote files, and never on local files.</p>
+    <p>Reading filter columns before projected ones is <a class="term" data-term="late-materialization" href="glossary.html#g-late-materialization">late materialization</a>, and ScanDAL applies it one <a class="term" data-term="conjunct" href="glossary.html#g-conjunct">conjunct</a> at a time. For each conjunct that statistics have not already proven, the worker reads that conjunct’s columns for the rows still alive and not already proven. It decodes them, evaluates the conjunct to a <a class="term" data-term="selection-mask" href="glossary.html#g-selection-mask">selection mask</a>, and narrows the lease’s <a class="term" data-term="row-set" href="glossary.html#g-row-set">row set</a>. An empty mask ends the lease on the spot: no later column is touched. When the conjuncts are done, the projection reads the output columns for the final rows only.</p>
+    <p>The price is a round of reads per conjunct. On a local drive a round is cheap, and the run-ahead window overlaps one lease’s rounds with another’s. On slow storage, later columns ride along with the first read whenever their bytes cost less than a round trip, so a lease pays one or two rounds instead of one per conjunct; only the reads move, and the decode order is unchanged. When every range a lease will need is known up front, the first read can carry them all (<a href="io.html#intents">chapter 6</a>).</p>
+    <p id="conjunct-order">The order of conjuncts is <a class="term" data-term="conjunct-ordering" href="glossary.html#g-conjunct-ordering">learned</a>: workers share a running score of how many rows each conjunct eliminates, and each lease runs the strongest first. A conjunct on a dictionary column is tested on the dictionary’s values before any code is read (<a href="vortex.html#dict">chapter 2</a>).</p>
   </section>
 
-  <figure class="fig" id="fig-lease-phases" data-fig="5.2" data-h="300" data-h-sm="430">
-    <div class="fig-controls" role="group" aria-label="Lease phase stepper"></div>
-    <div class="fig-stage" role="group" aria-label="Q6 rows alive after each lease phase"></div>
+  <figure class="fig" id="fig-lease-phases" data-fig="5.2" data-h="300" data-h-sm="360">
+    <div class="fig-controls" role="group" aria-label="Lease step controls"></div>
+    <div class="fig-stage" role="group" aria-label="Q6 rows alive after each filter"></div>
     <div class="fig-readout" aria-live="polite"></div>
-    <figcaption><span class="fig-num">Figure 5.2</span>Each conjunct reads only the rows earlier conjuncts left alive, so Q6 decodes about half the values a decode-everything reader would, and its projection reads two columns for about <span class="num" data-num="q6.rows_out">114,000</span> rows. Rows are the derived Q6 counts summed over the kept rows; the conjunct order shown is one the engine can learn, not a fixed order. The I/O rounds are those of local storage; on object storage the cost gate can fetch rounds 2 to 4 with round 1, and the decoding is the same.</figcaption>
+    <figcaption><span class="fig-num">Figure 5.2</span>Each filter decodes only the rows earlier filters left alive, so Q6 decodes well under half the values a decode-everything reader would, and projects only about <span class="num" data-num="q6.rows_out">114,000</span> rows.</figcaption>
   </figure>
-
-  <section class="prose">
-    <h3 id="conjunct-order">Conjuncts run in order of the rows they eliminate</h3>
-    <p>The order of conjuncts inside a lease is <a class="term" data-term="conjunct-ordering" href="glossary.html#g-conjunct-ordering">learned</a>. A table shared by all workers keeps, per conjunct, an exponentially weighted average of a score that falls as the conjunct’s elimination rate rises; each new sample counts for a quarter. A lease sorts the conjuncts by score when it starts. A conjunct never evaluated is scored as if it eliminated half its rows, so a new conjunct is tried early but does not jump ahead of one proven strong. The score divides a cost by the elimination rate, and the cost is a proxy: the main filter path records 1,000 per filter column a conjunct reads, and shortcut paths record fixed values. No time is measured.</p>
-
-    <h3 id="col-cache">A column used twice in a lease is decoded once</h3>
-    <p>The <a class="term" data-term="column-cache" href="glossary.html#g-column-cache">column cache</a> holds decoded columns keyed by field and exact row set. When a conjunct narrows the rows, the columns it decoded are filtered to the new rows and kept if a later conjunct or the projection needs them. Q6’s two date bounds sit on one column and share one decode of <code>l_shipdate</code>. <code>l_discount</code> is both a filter and a projected column; it reaches the projection from the cache when the discount conjunct is the last to narrow the rows, and is decoded again for the final rows otherwise.</p>
-
-    <h3 id="dict-pushdown">A dictionary predicate is evaluated on the values first</h3>
-    <p>When a conjunct’s only column lowers to a <a class="term" data-term="dictionary" href="glossary.html#g-dictionary">dictionary</a>, <a class="term" data-term="dict-pushdown" href="glossary.html#g-dict-pushdown">dictionary pushdown</a> reads and evaluates the predicate on the dictionary’s values, usually a few kilobytes. If no value matches, the lease ends without reading a single code. Otherwise the worker reads the codes for the live rows and turns them into a row mask through the per-value match bits. The verdict on the values is cached scan-wide, up to 64 dictionaries, so a dictionary shared by many leases is evaluated once per scan, not once per lease. The shortcut is skipped when statistics have already proven the conjunct for part of the lease, because the values verdict would then answer for rows that need no answer. <a href="vortex.html#dict">Chapter 2</a> shows why the dictionary survives to this point in Vortex files.</p>
-  </section>
 
   <aside class="thread" data-stage="3">
-    <p class="eyebrow">Worked example · Q6 · stage 3, decode</p>
+    <p class="eyebrow">Worked example · Q6 · decode</p>
     <div class="thread-body">
-      <p>On simulated S3 the Parquet file’s <span class="num" data-num="q6.rg.kept">2</span> kept row groups become two leases, one per row group, shared by sixteen DataFusion partitions. Where the statistics prove a row inside 1994, they are settled without decoding; on the Vortex zone grid, <span class="num" data-num="q6.zones.contained">82</span> of the <span class="num" data-num="q6.zones.kept">140</span> kept zones lie wholly inside the year, which shows how much the rule can prove (derived; the run did not count it). The rest is evaluated row by row. Summed over the kept rows, the date filter leaves about <span class="num" data-num="q6.date_pct">15.2%</span> of the file, discount keeps <span class="num" data-num="q6.disc_values">3 of 11</span> values, and quantity keeps about <span class="num" data-num="q6.qty_pct">46%</span> of what remains: roughly <span class="num" data-num="q6.rows_out">114,000</span> rows reach the projection. Only for those rows does Project decode <code>l_extendedprice</code>. Counts are derived from the generator.</p>
+      <p>On the Vortex file, Q6 starts from <span class="num" data-num="q6.rows_kept">1,146,880</span> rows in <span class="num" data-num="q6.zones.kept">140</span> zones. The date conjuncts run only on the <span class="num" data-num="q6.zones.fringe">58</span> straddling zones, since the rest are proved in. The date filter leaves about <span class="num" data-num="q6.date_pct">15.2%</span> of the file, discount keeps <span class="num" data-num="q6.disc_values">3 of 11</span> values, and quantity about <span class="num" data-num="q6.qty_pct">46%</span> of the rest. Roughly <span class="num" data-num="q6.rows_out">114,000</span> rows reach the projection, and only for those is <code>l_extendedprice</code> decoded.</p>
     </div>
-    <div class="thread-table"></div>
   </aside>
-
-  <aside class="in-code">
-    <header><span class="crate">vortex-scan</span><code class="path">crates/scandal/src/scan/compute/execute.rs</code><code class="sym">ComputeWork::execute_with (FilterStep)</code><span class="loc">L181-185 @ f5a1577</span></header>
-    <pre><code>// selectivity in parts per million; cost is a proxy, 1,000 per filter column read
-let num_filter_cols = u64::try_from(eval_cols.len().max(1)).unwrap_or(1);
-let sel_ppm = (surv_eval_count * 1_000_000)
-    .checked_div(eval_len)
-    .map_or(0, |v| u64::try_from(v).unwrap_or(1_000_000));
-runtime.record_conjunct_ewma(c_idx, num_filter_cols.saturating_mul(1_000), sel_ppm);</code></pre>
-  </aside>
-
-  <section class="prose">
-    <h2 id="order">Row order costs memory, so it is bounded and opt-in</h2>
-    <p>A scan opens in one of four <a class="term" data-term="order-mode" href="glossary.html#g-order-mode">order modes</a>. In <code>Unordered</code> mode a worker emits each batch as soon as its projection finishes; DataFusion and scandal-duckdb both open scans this way by default. <code>WorkerOrdered</code> is accepted and treated as unordered. <code>RowOrdered</code>, used by the Vortex data source’s ordered mode (<code class="path">crates/scandal-vortex/src/data_source.rs:1025</code>) and by the vendored upstream DataFusion opener when the plan needs output ordering (<code class="path">crates/scandal-datafusion/src/vortex_opt/scan_v3.rs:1235</code>), adds an <a class="term" data-term="order-buffer" href="glossary.html#g-order-buffer">order buffer</a>: finished row ranges keyed by first row. Every lease holds a guard on its range, and a lease that produces nothing commits an empty range, so a pruned lease never leaves a gap that stalls the head. After committing, a worker pops whatever batch is next in row order, which may be another worker’s. <code>Reverse</code> uses the same buffer, counting rows from the end: it walks a run’s children back to front and reverses each batch, so it emits the last row first without decoding backwards (<code class="path">crates/scandal/src/scan/driver.rs:239</code>). Only DataFusion’s test-only sort-elimination rules open a scan in <code>RowOrdered</code> or <code>Reverse</code> mode, when zone bounds prove the file is already sorted.</p>
-    <p>A slow lease at the head lets every later batch pile up behind it, so the buffer is bounded: 128 MiB of batches by default. Past the ceiling, new lookahead work is refused admission, except the pioneer, the lease that starts at or before the next row the buffer is waiting for. The pioneer is always admitted, so the bound can never deadlock the head. A <code>LIMIT</code> drops work past a cutoff row, but neither mode cancels a read already in flight. Top-K ordering lives in the core as a priority order over leases (<a href="plan.html#topk">chapter 4</a>).</p>
-
-    <h2 id="dedup">Two workers that want the same bytes share one read</h2>
-    <p>Two leases often need the same bytes: a dictionary’s values, or a segment that straddles two children. The worker does not check. Deduplication lives in the I/O scheduler, which keeps one entry per byte range per object while that range is wanted or in flight. A second request for the same range joins the entry’s subscriber list, and one completion delivers the buffer to all of them. This shared pending read is a <a class="term" data-term="flight" href="glossary.html#g-flight">flight</a>.</p>
-    <p>A flight is short-lived, but two things let a worker that asks later still skip the read. All workers of a scan share one I/O scope, and a Vortex leaf that uses only part of a segment marks its request to be retained, so the sibling lease that needs the rest finds the bytes held. And the scheduler keeps the last merged reads that bridged gaps, so a later request that falls inside one is served from memory. <a href="io.html#intents">Chapter 6</a> covers both.</p>
-
-    <h2 id="nested">Lists are offsets in Vortex and levels in Parquet</h2>
-    <p>A nested column must answer the same question as a flat one, which rows in the parent’s numbering, so pruning, deletes and late materialization compose above it unchanged. Vortex stores a list as a child array of <a class="term" data-term="offsets" href="glossary.html#g-offsets">offsets</a>, one more than the row count, plus an elements child and optional validity. Parquet flattens every leaf and stores <a class="term" data-term="rep-def-levels" href="glossary.html#g-rep-def-levels">repetition and definition levels</a> beside each value: a repetition level says at which depth a new list starts, a definition level says how deep the value is defined, which tells a null row from an empty list from a present value.</p>
-    <p>A Vortex list lowers to a built-in <code>Plan::List</code> read in two waves. The first reads the offsets and validity for the live rows. Their first and last entries give the exact element range, and the second wave reads only those elements, all of them in one batch. A list of lists repeats the step one level down. A Parquet list stays a leaf: it uses the offset index, which records each page’s first parent row, to request only the pages that hold live rows, walks the levels once into an offsets-and-validity shell, and gathers present values for the live rows.</p>
-  </section>
-
-  <figure class="fig" id="fig-nested-read" data-fig="5.3" data-h="290" data-h-sm="330" data-illustrative>
-    <div class="fig-controls" role="group" aria-label="Nested read controls">
-      <div class="seg" role="radiogroup" aria-label="Format">
-        <button type="button" role="radio" aria-checked="true" data-value="vortex">Vortex offsets</button>
-        <button type="button" role="radio" aria-checked="false" data-value="parquet">Parquet levels</button>
-      </div>
-    </div>
-    <div class="fig-stage" role="group" aria-label="A List of List of Int64 column, rows 0 and 2 kept"></div>
-    <div class="fig-readout" aria-live="polite"></div>
-    <figcaption><span class="fig-num">Figure 5.3</span>Vortex reads offsets first and then only the values they select, one round per level; Parquet skips whole pages by parent row in one round and then walks levels. Four rows of <code>List&lt;List&lt;Int64&gt;&gt;</code>, a filter keeps rows 0 and 2. Schematic; not a measurement.</figcaption>
-  </figure>
-
-  <section class="prose">
-    <h2 id="war-story">A per-morsel session cost 74% of scan CPU</h2>
-    <p>Profiling a ClickBench-shaped scan on local NVMe across sixteen threads found <span class="num" data-num="session.cpu_pct">74%</span> of scan CPU in one call: building an empty Vortex session, with its registries of encodings and functions, for every morsel. The fix builds the session once per process and keeps one execution context per worker. Together with a second fix, slicing dictionary codes before decoding so that compressed strings are decompressed only for surviving rows, the scan went from <span class="num" data-num="session.before_ms">15.48</span> ms to <span class="num" data-num="session.after_ms">1.37</span> ms. The notes do not split that gain between the two fixes, and the CPU share comes from a separate profile. Anything allocated per unit of work is multiplied by the number of units.</p>
-    <p>Inside DataFusion at scale factor 1 on NVMe, the 22 TPC-H queries take <span class="num" data-num="tpch.sf1.nvme.scandal_pq.total_ms">339.63</span> ms on the Parquet files against <span class="num" data-num="tpch.sf1.nvme.df_parquet.total_ms">382.80</span> ms for DataFusion’s built-in scan, and <span class="num" data-num="tpch.sf1.nvme.scandal_vx.total_ms">226.54</span> ms on the Vortex files. No benchmark attributes that margin to individual mechanisms.</p>
-  </section>
-
-  <aside class="note prior"><p class="eyebrow">Prior art</p><p>Leis, Boncz, Kemper and Neumann’s morsel-driven parallelism (SIGMOD 2014) dispatches fixed-size row morsels to pinned threads with NUMA-aware placement; here the unit is a plan subtree and dispatch is a shared queue, a splittable cursor and per-worker deques, with no pinning. Blumofe and Leiserson’s work stealing (1999) takes from the opposite end of a victim’s deque; the in-memory steal here filters by readiness instead. The run-ahead window borrows TCP’s idea that a sender should keep a bandwidth-delay product in flight (Jacobson, 1988). Melnik et al.’s Dremel (VLDB 2010) introduced the repetition and definition levels Parquet stores.</p></aside>
-
-  <section class="limits">
-    <h2 id="limits">What is not built</h2>
-    <ul>
-      <li>Both live hosts run compute units inline on the thread that polls. No shipped adapter sends decoding to a separate CPU or GPU pool.</li>
-      <li>Conjunct ordering measures no time: its cost is a proxy of 1,000 per filter column read, and every lease records the same shape.</li>
-      <li>The late-materialization cost gate does not measure latency either. It infers a round-trip cost from each object’s coalescing distance, and no host overrides its adaptive default.</li>
-      <li><code>WorkerOrdered</code> is unordered, and neither <code>LIMIT</code> path cancels reads already in flight.</li>
-      <li>No benchmark isolates the run-ahead window or in-memory stealing; their effect is inside the headline numbers only.</li>
-    </ul>
-  </section>
 </main>
 <div id="sp-chapter-foot"></div>
 <noscript><nav class="noscript-nav" aria-label="Chapters">Chapters: <a href="index.html">Overview</a> · <a href="why.html">1 Why</a> · <a href="vortex.html">2 Vortex</a> · <a href="interface.html">3 Interface</a> · <a href="plan.html">4 Planning</a> · <a href="execution.html">5 Execution</a> · <a href="io.html">6 I/O</a> · <a href="patterns.html">7 Patterns</a> · <a href="evidence.html">8 Evidence</a> · <a href="glossary.html">Glossary</a></nav></noscript>

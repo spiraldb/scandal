@@ -12,13 +12,13 @@ The scan core in [`crates/scandal`](../crates/scandal) is strictly **sans-IO**: 
 ### Bounded Memory Budgets & Host Pool Accounting
 Rather than unbounded prefetch queues that cause OOMs on wide scans or multi-tenant clusters, every in-flight I/O range and decoded segment is capped by an explicit byte budget (`SegmentBudget`, `crates/scandal/src/budget/`):
 - **Pioneer deadlock-freedom**: the oldest active frontier morsel is guaranteed forward progress even when the budget is saturated.
-- **Host memory-pool accounting**: DataFusion can reserve scan memory in its `MemoryPool` (e.g. `FairSpillPool`) through `DataFusionMemoryAccountant` (`crates/scandal-datafusion/src/runtime.rs`); this is opt-in, via `DataFusionMemoryAccountant::build_runtime` and `ScandalTableConfig::with_runtime`. On DuckDB, `DuckDbAllocator` (`crates/scandal-duckdb/src/allocator.rs`) routes Vortex buffer allocations through DuckDB's buffer allocator. The scan's `SegmentBudget` is its own (per thread, with a floor) and is not tied to DuckDB's `memory_limit`.
+- **Host memory-pool accounting**: DataFusion can reserve scan memory in its `MemoryPool` (e.g. `FairSpillPool`) through `DataFusionMemoryAccountant` (`crates/scandal-datafusion/src/runtime.rs`); this is opt-in, via `DataFusionMemoryAccountant::build_runtime` and `ScandalTableConfig::with_runtime`. On DuckDB, `DuckDbAllocator` (`crates/scandal-duckdb/src/allocator.rs`) routes Vortex buffer allocations through DuckDB's C allocator (`duckdb_malloc`), not its buffer manager. The scan's `SegmentBudget` is its own, per query (`32 MiB` per DuckDB thread, at least `128 MiB`; `crates/scandal-duckdb/src/scan_v3.rs`), and is not tied to DuckDB's `memory_limit`.
 
 ### Shared ScanRuntime, S3-FIFO Block Cache & Detach-on-Retain
 `ScanRuntime` (`crates/scandal/src/runtime/mod.rs`) lets concurrent queries share a single `IoScheduler`, cross-query in-flight range deduplication, and an in-memory block cache (`S3FifoCache`, `crates/scandal/src/budget/s3_fifo.rs`):
 - **S3-FIFO eviction** *(Yang et al., SOSP ’23 — 3 static FIFO queues: Small, Main, and Ghost — **not** AWS S3-specific)*: storage-agnostic and scan-resistant, so bulk sequential table scans do not evict hot footer, index, or point-lookup blocks.
 - **Pinned tier**: small metadata/footer/index blocks stay pinned in a dedicated sub-budget.
-- **Hosts**: `scandal-duckdb` runs every scan on one process-wide runtime (`crates/scandal-duckdb/src/cache.rs`: `256 MiB` budget, block cache sized by `SCANDAL_DUCKDB_CACHE_BYTES`, default `64 MiB`, dedicated-thread I/O pump). DataFusion uses a shared runtime only when the host passes one (`ScandalTableConfig::with_runtime`).
+- **Hosts**: DataFusion uses a shared runtime only when the host passes one (`ScandalTableConfig::with_runtime`). `scandal-duckdb` does not use `ScanRuntime`: each query gets its own `IoScheduler` and budget, and nothing but Vortex footers (the session's multi-file footer cache, `crates/scandal-duckdb/src/table_scan/vortex.rs`) is reused across queries.
 - **Detach-on-Retain**: when a small slice is cached out of a larger 16 MiB coalesced read buffer, ScanDAL detaches it into a right-sized allocation (`Buffer::detach()`) instead of keeping the entire 16 MiB parent buffer alive.
 
 ### Bidirectional Range Coalescing, Waste Guard & AIMD Concurrency
@@ -48,10 +48,9 @@ Before reading leaf data, ScanDAL evaluates predicates against zone/row-group st
 - **Falsify**: drops zones provably containing zero matching rows before I/O.
 - **Partial satisfaction (`ConjunctSatisfaction::All`)**: proves when an interior zone is *wholly* inside a predicate range (e.g., 82 interior `l_shipdate` zones in TPC-H Q6) so that conjunct is eliminated for that zone — skipping both leaf I/O and CPU filter evaluation (`1.27×` NVMe speedup on interior-heavy scans).
 
-### OR Common-Conjunct Factoring & Pushable Envelope Extraction
+### OR Common-Conjunct Factoring
 The compiler (`crates/scandal/src/compile/`) normalizes complex boolean predicates before pruning:
 - **Common-conjunct factoring**: rewrites `(A AND B) OR (A AND C)` into `A AND (B OR C)` and collapses range intersections into tight `BETWEEN` bounds.
-- **Pushable envelope extraction**: when a disjunction contains non-pushable host UDFs alongside pushable comparisons, extracts a sound conservative pruning envelope so zone maps and row-group stats still prune safely.
 
 ### Fused Native Dynamic Runtime Filters
 `DynamicExpression` lets a host engine tighten scan bounds **mid-flight** as hash-join build sides complete or Top-K heaps fill (`crates/scandal/src/plan/`):
@@ -119,7 +118,7 @@ For `ORDER BY col [ASC|DESC] LIMIT K`, the opt-in `TopKZoneOrderRule` (`crates/s
 </picture>
 
 ### Zero-IO Metadata & Compressed Aggregate Pushdown
-`AggregatePushdownRule` (DataFusion, opt-in via `register_scandal_rules`; `crates/scandal-datafusion/src/agg_pushdown.rs`) and `aggregate_fn_pushdown` (DuckDB `read_vortex` in `scandal-duckdb`) push `COUNT(*)`, `COUNT(col)`, `MIN`, `MAX`, `SUM`, and `AVG`, over columns or expressions, directly into the scan:
+`AggregatePushdownRule` (DataFusion, opt-in via `register_scandal_rules`; `crates/scandal-datafusion/src/agg_pushdown.rs`) and `aggregate_fn_pushdown` (DuckDB `read_vortex` in `scandal-duckdb`, only when `VORTEX_SCAN` selects `v3` or `v3+opt`; the `scandal_*` table functions have no aggregate pushdown) push `COUNT(*)`, `COUNT(col)`, `MIN`, `MAX`, `SUM`, and `AVG`, over columns or expressions, directly into the scan:
 - Fully satisfied zones fold directly from exact metadata (`0` data GETs, `0.56 ms` ClickBench `Q0` on 10M-row S3).
 - Partial zones aggregate over compressed buffers without full materialization (`4.5×` NVMe Parquet / `3.3×` NVMe Vortex, `66×` less S3 MiB).
 
@@ -133,13 +132,13 @@ For `ORDER BY col [ASC|DESC] LIMIT K`, the opt-in `TopKZoneOrderRule` (`crates/s
 Constant zones fold to a single group in `0` I/O; dictionary-encoded columns compute `DISTINCT` from dictionary values alone (**0-codes distinct**) and build code-indexed partial group aggregates without decoding strings. In DataFusion the opt-in `AggregatePushdownRule` rewrites single-key `GROUP BY` and `SELECT DISTINCT` onto `ScandalGroupByExec` (`crates/scandal-datafusion/src/group_by_exec.rs`, `Emit::GroupBy`) for any format; it declines grouping sets, `DISTINCT`/ordered aggregates, `FILTER` clauses, deletes, dynamic filters and inexact pushed filters.
 
 ### UNNEST Pushdown
-`Emit::Unnest` pushes list/array unnesting directly into scan workers — wired in DataFusion via the opt-in `ScandalUnnestRule` → `ScandalUnnestExec` (`crates/scandal-datafusion/src/unnest/`, any format) and in DuckDB via `unnest_pushdown.cpp` (`crates/scandal-duckdb/cpp/unnest_pushdown.cpp`). See Panel B of the diagram under [Arbitrary-Depth FieldMask, Dremel Levels & Shredded Variant Pruning](#arbitrary-depth-fieldmask-dremel-levels--shredded-variant-pruning).
+`Emit::Unnest` pushes list/array unnesting directly into scan workers — wired in DataFusion via the opt-in `ScandalUnnestRule` → `ScandalUnnestExec` (`crates/scandal-datafusion/src/unnest/`, any format) and in DuckDB via `unnest_pushdown.cpp` (`crates/scandal-duckdb/cpp/unnest_pushdown.cpp`) on `read_vortex` with `VORTEX_SCAN=v3+opt` only. See Panel B of the diagram under [Arbitrary-Depth FieldMask, Dremel Levels & Shredded Variant Pruning](#arbitrary-depth-fieldmask-dremel-levels--shredded-variant-pruning).
 
 ### Reverse Scan & Zonemap Sort Elimination
 The core's `OrderMode::Reverse` (`crates/scandal/src/scan/driver.rs`) emits rows last-to-first: children are visited in reverse and each batch is reversed with a `take`, while decoding stays forward. There is no reverse-order encoding canonicalization. In DataFusion, the experimental `ZonemapSortEliminationRule` / `ReverseScanRule` (`crates/scandal-datafusion/src/rules/sort_elim.rs`) remove a sort over a Vortex or Parquet scan when zone statistics prove the zones are monotonic and non-overlapping, switching the scan to `RowOrdered` or `Reverse`. Without proof of order inside each zone they sort each zone batch, and decline when a zone exceeds `262,144` rows. They are installed only by `register_scandal_new_rules`, which only tests call, and are not benchmarked.
 
 ### Exact Scan Statistics & Cardinality Reporting
-Formats expose exact row counts, column byte sizes, and min/max/null statistics back to the host planner (`JoinSelection` in DataFusion, cardinality estimation in DuckDB). In TPC-H, accurate scan stats prevent inverted hash-join build sides (cutting `Q21` from `50.6 ms` to `18.5 ms` by avoiding a `492 MB` `CollectLeft` build). The `scandal-duckdb` table functions also take a `row_limit := N` named parameter, which stops the scan after `N` rows and caps the reported cardinality.
+Formats expose exact row counts, column byte sizes, and min/max/null statistics back to the host planner (`JoinSelection` in DataFusion; in DuckDB the scan reports an exact row count only for one unfiltered file and an estimate otherwise, `crates/scandal-duckdb/src/table_function.rs`). In TPC-H, accurate scan stats prevent inverted hash-join build sides (cutting `Q21` from `50.6 ms` to `18.5 ms` by avoiding a `492 MB` `CollectLeft` build). The `scandal-duckdb` table functions also take a `row_limit := N` named parameter, which stops the scan after `N` rows and caps the reported cardinality.
 
 ### Positional Deletes & Roaring Deletion Vectors
 `Plan::Deleted` wraps any child plan with a lazy `DeleteSource` (`crates/scandal-iceberg/`, `crates/scandal-duckdb-format/`):
@@ -148,7 +147,7 @@ Formats expose exact row counts, column byte sizes, and min/max/null statistics 
 - Vectorized bitset masking adds `+0.03 ms` (`1.02×`) overhead at 1% deletes and skips fully deleted blocks cleanly (`0.37 ms` at 99% deletes on 6M rows).
 
 ### Schema Evolution, Default Columns & Distributed Splits
-- **`RemapFieldTable`**: maps physical columns by field ID (Iceberg schema evolution), handles column renames/reordering, and synthesizes constant null/default values for newly added columns with zero I/O.
+- **`RemapFieldTable`** (`crates/scandal/src/plan/combinators.rs`): maps physical columns by field ID, handles renames and reordering, and synthesizes constant null/default values for newly added columns with zero I/O. Only core tests exercise it today; no format or host wires it in yet.
 - **`Splitter`** (`crates/scandal/src/split/`, `Scan::splitter`): deterministically partitions skewed multi-format tables into balanced remote work splits with **`0` remote footer GETs**. Its one host today is the C ABI (`scandal_table_split` in `scandal-ffi`), whose splits are scanned with `scandal_scan_open_split`.
 
 ---
