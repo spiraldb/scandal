@@ -9,6 +9,7 @@ use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
@@ -24,6 +25,10 @@ use super::lease::StreamLease;
 use super::shared_pump::{IoPumpMetrics, PartitionLease, SharedIoPump};
 use super::stream::array_to_record_batch;
 use super::telemetry::HostScanTelemetry;
+
+/// Default [`PartitionStream::with_yield_interval`]: the longest a poll keeps running batches
+/// before yielding to the executor.
+const DEFAULT_YIELD_INTERVAL: Duration = Duration::from_millis(1);
 
 #[derive(Debug)]
 enum PartitionState {
@@ -42,6 +47,12 @@ pub struct PartitionStream {
     export_opts: ArrowExportOptions,
     exec_ctx: ExecutionCtx,
     cached_schema: Option<SchemaRef>,
+    /// Yield to the executor (wake ourselves, return `Pending`) on the next poll before doing
+    /// more work. See [`PartitionStream::poll_next`] for why.
+    yield_next: bool,
+    /// When this stream last yielded; `None` until the first yield.
+    last_yield: Option<Instant>,
+    yield_interval: Duration,
 }
 
 impl fmt::Debug for PartitionStream {
@@ -70,7 +81,19 @@ impl PartitionStream {
             export_opts,
             exec_ctx,
             cached_schema: None,
+            yield_next: true,
+            last_yield: None,
+            yield_interval: DEFAULT_YIELD_INTERVAL,
         }
+    }
+
+    /// Sets how long this stream may keep producing batches before yielding to the executor
+    /// (default 1 ms). It always yields once on its first poll. `Duration::ZERO` yields after
+    /// every batch.
+    #[must_use]
+    pub const fn with_yield_interval(mut self, interval: Duration) -> Self {
+        self.yield_interval = interval;
+        self
     }
 
     /// Attaches a per-scan RAII [`StreamLease`] so dropping all sibling partition streams early
@@ -131,11 +154,27 @@ impl WorkerExecutor for PumpExecutor<'_> {
 impl Stream for PartitionStream {
     type Item = VortexResult<RecordBatch>;
 
+    /// Drives this partition's worker to its next batch.
+    ///
+    /// With a synchronous driver the worker reads inline and is almost never `Pending`, and a
+    /// host operator such as a partial aggregate polls its input until it is exhausted, so a
+    /// partition could run its whole share of the scan in one poll. On Tokio that starves any
+    /// task parked in the same thread's LIFO slot, which other threads cannot steal: sibling
+    /// partitions woken by a shared initializer then start only after the scan is over, and the
+    /// running partitions do all the work. The stream therefore yields once on its first poll, and
+    /// after a batch whenever the yield interval has passed since its last yield, so no poll runs
+    /// much longer than the interval plus one batch.
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = &mut *self;
         this.parked_registration = None;
         if matches!(this.state, PartitionState::Finished) {
             return Poll::Ready(None);
+        }
+        if this.yield_next {
+            this.yield_next = false;
+            this.last_yield = Some(Instant::now());
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
         }
 
         loop {
@@ -155,6 +194,10 @@ impl Stream for PartitionStream {
                     {
                         this.cached_schema = Some(rb.schema());
                     }
+                    this.yield_next = res.is_ok()
+                        && this
+                            .last_yield
+                            .is_none_or(|t| t.elapsed() >= this.yield_interval);
                     return Poll::Ready(Some(res));
                 }
                 Ok(DriveStep::Blocked(waiter)) => {

@@ -54,8 +54,8 @@ use vortex_session::VortexSession;
 use scandal::budget::SegmentBudget;
 use scandal::compile::Blueprint;
 use scandal::host::{
-    HostIoDriver, IoPumpMode, LocalFileDriver, MemoryObjectDriver, ObjectStoreDriver,
-    PartitionStream, RecordBatchStream, SharedIoPump, SyncPullScanner,
+    HostIoDriver, LocalFileDriver, MemoryObjectDriver, ObjectStoreDriver, PartitionStream,
+    RecordBatchStream, SharedIoPump, SyncPullScanner,
 };
 use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::plan::{
@@ -1035,7 +1035,7 @@ fn dynamic_filter_constant_zone_and_single_leaf() -> VortexResult<()> {
 }
 
 #[test]
-fn multi_partition_shared_io_pump_modes_and_sibling_early_drop_isolation() -> VortexResult<()> {
+fn multi_partition_shared_io_pump_and_sibling_early_drop_isolation() -> VortexResult<()> {
     const ZONES: usize = 32;
     const ZONE_ROWS: usize = 256;
     const TOTAL_ROWS: usize = ZONES * ZONE_ROWS; // 8,192 rows across 32 zones
@@ -1063,109 +1063,110 @@ fn multi_partition_shared_io_pump_modes_and_sibling_early_drop_isolation() -> Vo
         .build()
         .map_err(|e| vortex_error::vortex_err!("{e}"))?;
 
-    for mode in [IoPumpMode::SharedRuntime, IoPumpMode::DedicatedThread] {
-        rt.block_on(async {
-            let store = Arc::new(InMemory::new());
-            let vx_path = ObjectPath::from("multi_vx.vortex");
-            store
-                .put(&vx_path, vx_bytes.clone().into())
-                .await
-                .map_err(|e| vortex_error::vortex_err!("{e}"))?;
+    rt.block_on(async {
+        let store = Arc::new(InMemory::new());
+        let vx_path = ObjectPath::from("multi_vx.vortex");
+        store
+            .put(&vx_path, vx_bytes.clone().into())
+            .await
+            .map_err(|e| vortex_error::vortex_err!("{e}"))?;
 
-            let budget = SegmentBudget::new(8 * 1024 * 1024);
-            let sched = Arc::new(IoScheduler::new(
-                IoLimits::new(8 * 1024 * 1024, 32),
-                Some(budget.clone()),
-            ));
-            let vx_obj = sched.register(ObjectSpec::new(
-                ObjectIdentity::named(vx_path.as_ref()),
-                16,
-                Some(CoalesceConfig::new(4 * 1024, 512 * 1024)),
-                Some(vx_bytes.len() as u64),
-            ));
+        let budget = SegmentBudget::new(8 * 1024 * 1024);
+        let sched = Arc::new(IoScheduler::new(
+            IoLimits::new(8 * 1024 * 1024, 32),
+            Some(budget.clone()),
+        ));
+        let vx_obj = sched.register(ObjectSpec::new(
+            ObjectIdentity::named(vx_path.as_ref()),
+            16,
+            Some(CoalesceConfig::new(4 * 1024, 512 * 1024)),
+            Some(vx_bytes.len() as u64),
+        ));
 
-            let obj_driver = Arc::new(ObjectStoreDriver::new(store, None));
-            obj_driver.register_path(vx_obj, vx_path.clone());
+        let obj_driver = Arc::new(ObjectStoreDriver::new(store, None));
+        obj_driver.register_path(vx_obj, vx_path.clone());
 
-            let zoned_vx = build_vortex_zoned_plan(&session, vx_obj, &vx_footer)?;
-            let dyn_src = TestDynamicExprSource::new();
-            dyn_src.publish_bounds(0_i64, 4_095_i64);
+        let zoned_vx = build_vortex_zoned_plan(&session, vx_obj, &vx_footer)?;
+        let dyn_src = TestDynamicExprSource::new();
+        dyn_src.publish_bounds(0_i64, 4_095_i64);
 
-            let bp = Arc::new(
-                Blueprint::compile(
-                    vx_footer.layout().dtype(),
-                    Some(dyn_src.bound_expr([col("id").bind(vx_footer.layout().dtype())?])?),
-                    ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
-                )?
-                .with_skip_unselective_dynamic(false),
-            );
-            let scan = Arc::new(Scan::open_with_scheduler(
-                zoned_vx,
-                bp,
-                Arc::clone(&sched),
-                OrderMode::Unordered,
-            ));
-            let pump = SharedIoPump::new(Arc::clone(&sched), obj_driver as _, mode);
+        let bp = Arc::new(
+            Blueprint::compile(
+                vx_footer.layout().dtype(),
+                Some(dyn_src.bound_expr([col("id").bind(vx_footer.layout().dtype())?])?),
+                ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
+            )?
+            .with_skip_unselective_dynamic(false),
+        );
+        let scan = Arc::new(Scan::open_with_scheduler(
+            zoned_vx,
+            bp,
+            Arc::clone(&sched),
+            OrderMode::Unordered,
+        ));
+        let pump = SharedIoPump::new(Arc::clone(&sched), obj_driver as _);
 
-            // Spawn 8 concurrent `PartitionStream`s sharing ONE `Scan` + ONE `SharedIoPump`!
-            // Partition 0 drops after 1 batch to prove sibling early-drop isolation!
-            let mut handles = Vec::with_capacity(8);
-            for p_idx in 0..8usize {
-                let mut stream = PartitionStream::new(Arc::clone(&scan), Arc::clone(&pump));
-                handles.push(tokio::spawn(async move {
-                    let mut batches = Vec::new();
-                    while let Some(res) = stream.next().await {
-                        let rb = res?;
-                        batches.push(rb);
-                        if p_idx == 0 {
-                            // Early drop Partition 0 mid-flight while Partitions 1..7 keep scanning!
-                            drop(stream);
-                            return Ok::<Vec<RecordBatch>, vortex_error::VortexError>(batches);
-                        }
+        // Spawn 8 concurrent `PartitionStream`s sharing ONE `Scan` + ONE `SharedIoPump`!
+        // Partition 0 drops after 1 batch to prove sibling early-drop isolation!
+        let mut handles = Vec::with_capacity(8);
+        for p_idx in 0..8usize {
+            let mut stream = PartitionStream::new(Arc::clone(&scan), Arc::clone(&pump));
+            handles.push(tokio::spawn(async move {
+                let mut batches = Vec::new();
+                while let Some(res) = stream.next().await {
+                    let rb = res?;
+                    batches.push(rb);
+                    if p_idx == 0 {
+                        // Early drop Partition 0 mid-flight while Partitions 1..7 keep scanning!
+                        drop(stream);
+                        return Ok::<Vec<RecordBatch>, vortex_error::VortexError>(batches);
                     }
-                    Ok(batches)
-                }));
-            }
+                }
+                Ok(batches)
+            }));
+        }
 
-            let mut all_batches = Vec::new();
-            for h in handles {
-                let part_batches = h
-                    .await
-                    .map_err(|e| vortex_error::vortex_err!("partition join error: {e}"))??;
-                all_batches.extend(part_batches);
-            }
+        let mut all_batches = Vec::new();
+        for h in handles {
+            let part_batches = h
+                .await
+                .map_err(|e| vortex_error::vortex_err!("partition join error: {e}"))??;
+            all_batches.extend(part_batches);
+        }
 
-            // All 8 PartitionStreams have now dropped -> active_partitions == 0 and 0 B leaked budget!
-            vortex_ensure!(
-                pump.active_partitions() == 0,
-                "Expected 0 active_partitions after join ({mode:?}), got {}",
-                pump.active_partitions()
-            );
-            vortex_ensure!(
-                budget.in_use_bytes() == 0,
-                "Leaked SegmentBudget bytes ({mode:?}): {}",
-                budget.in_use_bytes()
-            );
+        // All 8 PartitionStreams have now dropped -> active_partitions == 0 and 0 B leaked budget!
+        vortex_ensure!(
+            pump.active_partitions() == 0,
+            "Expected 0 active_partitions after join, got {}",
+            pump.active_partitions()
+        );
+        vortex_ensure!(
+            budget.in_use_bytes() == 0,
+            "Leaked SegmentBudget bytes: {}",
+            budget.in_use_bytes()
+        );
 
-            let mut rows = collect_id_tag_rows(&all_batches);
-            rows.sort_by_key(|(id, _)| *id);
-            vortex_ensure!(
-                rows.len() == 4_096,
-                "Expected all 4,096 surviving rows across remaining 7 partitions ({mode:?}), got {}",
-                rows.len()
-            );
-            for (expected_id, (actual_id, _)) in (0..4_096_i64).zip(rows.iter()) {
-                assert_eq!(*actual_id, expected_id);
-            }
+        let mut rows = collect_id_tag_rows(&all_batches);
+        rows.sort_by_key(|(id, _)| *id);
+        vortex_ensure!(
+            rows.len() == 4_096,
+            "Expected all 4,096 surviving rows across remaining 7 partitions, got {}",
+            rows.len()
+        );
+        for (expected_id, (actual_id, _)) in (0..4_096_i64).zip(rows.iter()) {
+            assert_eq!(*actual_id, expected_id);
+        }
 
-            let pm = pump.metrics();
-            vortex_ensure!(
-                pm.physical_gets > 0 && pm.bytes_read > 0 && pm.max_in_flight_reads >= 1 && pm.pump_wakes >= 1,
-                "Expected populated IoPumpMetrics ({mode:?}), got {pm:?}"
-            );
-            Ok::<(), vortex_error::VortexError>(())
-        })?;
-    }
+        let pm = pump.metrics();
+        vortex_ensure!(
+            pm.physical_gets > 0
+                && pm.bytes_read > 0
+                && pm.max_in_flight_reads >= 1
+                && pm.pump_wakes >= 1,
+            "Expected populated IoPumpMetrics, got {pm:?}"
+        );
+        Ok::<(), vortex_error::VortexError>(())
+    })?;
 
     // Verify `LocalFileDriver` + `SharedIoPump` across 4 concurrent `PartitionStream`s (`0 B` leaked):
     rt.block_on(async {
@@ -1197,11 +1198,7 @@ fn multi_partition_shared_io_pump_modes_and_sibling_early_drop_isolation() -> Vo
             Arc::clone(&sched),
             OrderMode::Unordered,
         ));
-        let pump = SharedIoPump::new(
-            Arc::clone(&sched),
-            Arc::clone(&local_drv) as _,
-            IoPumpMode::SharedRuntime,
-        );
+        let pump = SharedIoPump::new(Arc::clone(&sched), Arc::clone(&local_drv) as _);
 
         let mut tasks = Vec::new();
         for _ in 0..4 {
@@ -1225,73 +1222,71 @@ fn multi_partition_shared_io_pump_modes_and_sibling_early_drop_isolation() -> Vo
     })?;
 
     // Verify staggered sequential `PartitionStream` execution (`execute(0)` finishes & drops
-    // (`active_partitions: 1 -> 0`) BEFORE `execute(1)` is even created!) in BOTH pump modes:
-    for mode in [IoPumpMode::SharedRuntime, IoPumpMode::DedicatedThread] {
-        rt.block_on(async {
-            let store = Arc::new(InMemory::new());
-            let vx_path = ObjectPath::from("staggered_vx.vortex");
-            store
-                .put(&vx_path, vx_bytes.clone().into())
-                .await
-                .map_err(|e| vortex_error::vortex_err!("{e}"))?;
+    // (`active_partitions: 1 -> 0`) BEFORE `execute(1)` is even created!):
+    rt.block_on(async {
+        let store = Arc::new(InMemory::new());
+        let vx_path = ObjectPath::from("staggered_vx.vortex");
+        store
+            .put(&vx_path, vx_bytes.clone().into())
+            .await
+            .map_err(|e| vortex_error::vortex_err!("{e}"))?;
 
-            let budget = SegmentBudget::new(8 * 1024 * 1024);
-            let sched = Arc::new(IoScheduler::new(IoLimits::default(), Some(budget.clone())));
-            let vx_obj = sched.register(ObjectSpec::new(
-                ObjectIdentity::named(vx_path.as_ref()),
-                16,
-                None,
-                Some(vx_bytes.len() as u64),
-            ));
-            let obj_driver = Arc::new(ObjectStoreDriver::new(store, None));
-            obj_driver.register_path(vx_obj, vx_path);
+        let budget = SegmentBudget::new(8 * 1024 * 1024);
+        let sched = Arc::new(IoScheduler::new(IoLimits::default(), Some(budget.clone())));
+        let vx_obj = sched.register(ObjectSpec::new(
+            ObjectIdentity::named(vx_path.as_ref()),
+            16,
+            None,
+            Some(vx_bytes.len() as u64),
+        ));
+        let obj_driver = Arc::new(ObjectStoreDriver::new(store, None));
+        obj_driver.register_path(vx_obj, vx_path);
 
-            let vx_plan1 = build_vortex_zoned_plan(&session, vx_obj, &vx_footer)?;
-            let vx_plan2 = build_vortex_zoned_plan(&session, vx_obj, &vx_footer)?;
-            let bp = Arc::new(Blueprint::compile(
-                vx_footer.layout().dtype(),
-                None,
-                ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
-            )?);
+        let vx_plan1 = build_vortex_zoned_plan(&session, vx_obj, &vx_footer)?;
+        let vx_plan2 = build_vortex_zoned_plan(&session, vx_obj, &vx_footer)?;
+        let bp = Arc::new(Blueprint::compile(
+            vx_footer.layout().dtype(),
+            None,
+            ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
+        )?);
 
-            // Share ONE `SharedIoPump` across two completely staggered scans (`active_partitions`
-            // drops `1 -> 0` after `p0` finishes, then `p1` starts fresh `0 -> 1 -> 0`!):
-            let pump = SharedIoPump::new(Arc::clone(&sched), obj_driver as _, mode);
+        // Share ONE `SharedIoPump` across two completely staggered scans (`active_partitions`
+        // drops `1 -> 0` after `p0` finishes, then `p1` starts fresh `0 -> 1 -> 0`!):
+        let pump = SharedIoPump::new(Arc::clone(&sched), obj_driver as _);
 
-            let scan0 = Arc::new(Scan::open_with_scheduler(
-                vx_plan1,
-                Arc::clone(&bp),
-                Arc::clone(&sched),
-                OrderMode::RowOrdered,
-            ));
-            let mut p0 = PartitionStream::new(scan0, Arc::clone(&pump));
-            let mut rows0 = 0usize;
-            while let Some(rb) = p0.next().await {
-                rows0 += rb?.num_rows();
-            }
-            drop(p0);
-            assert_eq!(rows0, TOTAL_ROWS);
-            assert_eq!(pump.active_partitions(), 0);
+        let scan0 = Arc::new(Scan::open_with_scheduler(
+            vx_plan1,
+            Arc::clone(&bp),
+            Arc::clone(&sched),
+            OrderMode::RowOrdered,
+        ));
+        let mut p0 = PartitionStream::new(scan0, Arc::clone(&pump));
+        let mut rows0 = 0usize;
+        while let Some(rb) = p0.next().await {
+            rows0 += rb?.num_rows();
+        }
+        drop(p0);
+        assert_eq!(rows0, TOTAL_ROWS);
+        assert_eq!(pump.active_partitions(), 0);
 
-            // Now create & drain `p1` AFTER `p0` finished and dropped (`active_partitions` was 0!):
-            let scan1 = Arc::new(Scan::open_with_scheduler(
-                vx_plan2,
-                bp,
-                Arc::clone(&sched),
-                OrderMode::RowOrdered,
-            ));
-            let mut p1 = PartitionStream::new(scan1, Arc::clone(&pump));
-            let mut rows1 = 0usize;
-            while let Some(rb) = p1.next().await {
-                rows1 += rb?.num_rows();
-            }
-            drop(p1);
-            assert_eq!(rows1, TOTAL_ROWS);
-            assert_eq!(pump.active_partitions(), 0);
-            assert_eq!(budget.in_use_bytes(), 0);
-            Ok::<(), vortex_error::VortexError>(())
-        })?;
-    }
+        // Now create & drain `p1` AFTER `p0` finished and dropped (`active_partitions` was 0!):
+        let scan1 = Arc::new(Scan::open_with_scheduler(
+            vx_plan2,
+            bp,
+            Arc::clone(&sched),
+            OrderMode::RowOrdered,
+        ));
+        let mut p1 = PartitionStream::new(scan1, Arc::clone(&pump));
+        let mut rows1 = 0usize;
+        while let Some(rb) = p1.next().await {
+            rows1 += rb?.num_rows();
+        }
+        drop(p1);
+        assert_eq!(rows1, TOTAL_ROWS);
+        assert_eq!(pump.active_partitions(), 0);
+        assert_eq!(budget.in_use_bytes(), 0);
+        Ok::<(), vortex_error::VortexError>(())
+    })?;
 
     Ok(())
 }

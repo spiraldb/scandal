@@ -361,7 +361,7 @@ impl ScandalSortedProbeExec {
         let coalesce = src_cfg.effective_coalesce(storage);
         let (io_driver, obj_specs) =
             register_storage_objects(storage, &scheduler, coalesce).map_err(vortex_to_df_err)?;
-        let pump = SharedIoPump::new(Arc::clone(&scheduler), io_driver, src_cfg.io_pump_mode);
+        let pump = SharedIoPump::new(Arc::clone(&scheduler), io_driver);
 
         // When final projection is empty (e.g. `SELECT COUNT(*) FROM sorted_fact WHERE k IN (...)`),
         // project `probe_key_col` inside `SortedProbe` so batch row counts are preserved, and

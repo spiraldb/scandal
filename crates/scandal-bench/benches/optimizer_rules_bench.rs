@@ -60,9 +60,8 @@ use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal::plan::SortOrder;
 use scandal_bench::{ThrottledMetrics, ThrottledObjectStore};
 use scandal_datafusion::{
-    IoPumpMode, ScandalAggExec, ScandalExec, ScandalFormat, ScandalObjectEntry,
-    ScandalSortedProbeExec, ScandalTableConfig, ScandalTableProvider, default_scandal_session,
-    register_scandal_rules,
+    ScandalAggExec, ScandalExec, ScandalFormat, ScandalObjectEntry, ScandalSortedProbeExec,
+    ScandalTableConfig, ScandalTableProvider, default_scandal_session, register_scandal_rules,
 };
 use vortex_array::IntoArray;
 use vortex_array::arrays::ChunkedArray;
@@ -580,19 +579,12 @@ async fn build_engine_ctx(
                     nested.vortex_path.as_path(),
                 ),
             };
-            let pump_mode = match tier {
-                StorageTier::Nvme => IoPumpMode::DedicatedThread,
-                StorageTier::S350ms => IoPumpMode::SharedRuntime,
-            };
             // Declare physical ascending sort order on `l_orderkey` identically for `(default)` AND `(+rules)`
             // so the ONLY difference is whether `register_scandal_rules` is registered on `SessionState`!
             let li_cfg = ScandalTableConfig::new()
-                .with_io_pump_mode(pump_mode)
                 .with_vortex_session(vx_session.clone())
                 .with_sort_order("l_orderkey", SortOrder::ascending_sql());
-            let ne_cfg = ScandalTableConfig::new()
-                .with_io_pump_mode(pump_mode)
-                .with_vortex_session(vx_session.clone());
+            let ne_cfg = ScandalTableConfig::new().with_vortex_session(vx_session.clone());
 
             match tier {
                 StorageTier::Nvme => {

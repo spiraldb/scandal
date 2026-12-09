@@ -15,7 +15,7 @@ use futures::future::BoxFuture;
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use scandal::compile::Blueprint;
-use scandal::host::{HostIoDriver, IoPumpMode, SharedIoPump};
+use scandal::host::{HostIoDriver, SharedIoPump};
 use scandal::io::{
     ByteRead, IoLimits, IoScheduler, ObjectId, ObjectSpec, PhysicalRead, ReadResult,
 };
@@ -287,7 +287,7 @@ fn new_s3_harness(
     let driver = Arc::new(SimS3Driver::new(S3_TTFB, S3_BYTES_PER_SEC));
     driver.insert(oid, raw_bytes.clone());
     let io_drv: Arc<dyn HostIoDriver> = Arc::clone(&driver) as Arc<dyn HostIoDriver>;
-    let pump = SharedIoPump::new(Arc::clone(&scheduler), io_drv, IoPumpMode::SharedRuntime);
+    let pump = SharedIoPump::new(Arc::clone(&scheduler), io_drv);
     (oid, scheduler, driver, pump)
 }
 

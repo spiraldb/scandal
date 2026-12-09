@@ -25,7 +25,7 @@ Rather than unbounded prefetch queues that cause OOMs on wide scans or multi-ten
 `IoScheduler` (`crates/scandal/src/io/`) batches and coalesces byte-range reads before handing them to the host storage driver:
 - **Storage-aware presets** (`CoalesceConfig`): separate gap/max-size profiles for NVMe, object storage (`1 MiB` gap / `16 MiB` max), in-memory, and point probes.
 - **Narrow-projection waste guard**: refuses to bridge large gaps between sparse columns when doing so would waste excessive bandwidth (cutting TPC-H SF=10 Q18 Parquet S3 transfer by `5.93×`).
-- **Dedicated I/O pump & AIMD concurrency**: `SharedIoPump` supports a `DedicatedThread` mode immune to host CPU oversubscription (`1.34×–3.20×` faster under CPU saturation) and recovers cleanly from mid-stream TCP resets (`82/82` injected resets recovered, `10.7×–16×` fewer retries than `parquet-rs`).
+- **Shared I/O pump & AIMD concurrency**: `SharedIoPump` runs on the host's Tokio runtime (local reads run inline on the polling thread) and recovers cleanly from mid-stream TCP resets (`82/82` injected resets recovered, `10.7×–16×` fewer retries than `parquet-rs`).
 
 ### Host VFS & Object-Store Interop
 Because I/O execution sits behind the `HostIoDriver` trait (`crates/scandal/src/host/io_driver.rs`), each host brings its own storage stack, credentials, and VFS:

@@ -24,7 +24,7 @@ use vortex_array::buffer::BufferHandle;
 use crate::budget::{S3FifoCache, S3FifoStats, SegmentBudget};
 use crate::compile::Blueprint;
 use crate::host::shared_pump::PartitionLease;
-use crate::host::{HostIoDriver, IoPumpMode, SharedIoPump};
+use crate::host::{HostIoDriver, SharedIoPump};
 use crate::io::{
     CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, ReadTarget,
 };
@@ -184,7 +184,6 @@ pub struct ScanRuntime {
     pump: Arc<SharedIoPump>,
     sentinel_scan: Arc<Scan>,
     lease_counts: Arc<Mutex<FxHashMap<ObjectId, usize>>>,
-    pump_mode: IoPumpMode,
     io_limits: IoLimits,
 }
 
@@ -202,7 +201,6 @@ impl fmt::Debug for ScanRuntime {
             .field("has_page_cache", &self.page_cache.is_some())
             .field("has_block_cache", &self.block_cache.is_some())
             .field("block_size_bytes", &self.block_size_bytes)
-            .field("pump_mode", &self.pump_mode)
             .field("io_limits", &self.io_limits)
             .finish()
     }
@@ -218,7 +216,7 @@ impl ScanRuntime {
     }
 
     /// Returns a [`ScanRuntimeBuilder`] for configuring memory budget, accountant, I/O limits,
-    /// `S3FifoCache`, and `IoPumpMode`.
+    /// and `S3FifoCache`.
     #[must_use]
     pub fn builder() -> ScanRuntimeBuilder {
         ScanRuntimeBuilder::new()
@@ -291,12 +289,6 @@ impl ScanRuntime {
     #[must_use]
     pub const fn pump(&self) -> &Arc<SharedIoPump> {
         &self.pump
-    }
-
-    /// Configured [`IoPumpMode`].
-    #[must_use]
-    pub const fn pump_mode(&self) -> IoPumpMode {
-        self.pump_mode
     }
 
     /// Configured [`IoLimits`].

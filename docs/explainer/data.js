@@ -371,8 +371,6 @@
     "micro.readbatch_allocs_after": c("9", "allocations", { scale: "ReadBatch", storage: MEM, src: NOTES + " :: `1,677 → 9` allocations" }),
     "micro.readbatch_before_ms": c("2.21", "ms", { scale: "ReadBatch", storage: MEM, src: NOTES + " :: **`2.21 ms → 302 µs`" }),
     "micro.readbatch_after_us": c("302", "µs", { scale: "ReadBatch", storage: MEM, src: NOTES + " :: `2.21 ms → 302 µs`" }),
-    "pump.dedicated_ratio": c("1.08–1.23", "x", { scale: "DataFusion, CPU-saturated queries", storage: NVME, baseline: "shared runtime", src: NOTES + " :: beats `SharedRuntime` by **`1.08×–1.23×`**", note: "Wave-log run." }),
-    "pump.oversub_ratio": c("1.34–3.20", "x", { scale: "DataFusion, external CPU oversubscription", storage: NVME, baseline: "shared runtime", src: CAP + " :: (`1.34×–3.20×` faster under CPU saturation)" }),
     "fault.requests": c("580", "HTTP requests", { scale: "loopback fault test", machine: "", tag: "M", src: BENCH + " :: across 580 requests" }),
     "fault.retries_ratio": c("10.7–16", "x", { scale: "4 reader queries, TCP resets every 7th request", storage: "loopback HTTP with reset injection", baseline: "parquet-rs", src: BENCH + " :: **10.7×–16×** fewer total retries" }),
     "fault.resets": c("82", "resets", { scale: "580 HTTP requests", storage: "loopback HTTP with reset injection", src: BENCH + " :: **82 / 82** resets recovered cleanly" }),

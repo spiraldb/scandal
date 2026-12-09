@@ -12,7 +12,6 @@ use datafusion::datasource::listing::{
 use datafusion::execution::SessionStateBuilder;
 use datafusion::physical_plan::collect;
 use datafusion::prelude::{SessionConfig, SessionContext};
-use scandal::host::IoPumpMode;
 use scandal_datafusion::{ScandalFormat, ScandalTableConfig, ScandalTableProvider};
 
 type BenchResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -148,7 +147,7 @@ async fn main() -> BenchResult {
     // 2. DataFusion + Scandal (Parquet)
     let ctx_sc_pq = make_ctx(partitions);
     {
-        let cfg = ScandalTableConfig::new().with_io_pump_mode(IoPumpMode::DedicatedThread);
+        let cfg = ScandalTableConfig::new();
         let provider =
             ScandalTableProvider::try_from_local_paths(ScandalFormat::Parquet, pq_files, cfg)
                 .await?;
@@ -158,7 +157,7 @@ async fn main() -> BenchResult {
     // 3. DataFusion + Scandal (Vortex)
     let ctx_sc_vx = make_ctx(partitions);
     {
-        let cfg = ScandalTableConfig::new().with_io_pump_mode(IoPumpMode::DedicatedThread);
+        let cfg = ScandalTableConfig::new();
         let provider =
             ScandalTableProvider::try_from_local_paths(ScandalFormat::Vortex, vx_files, cfg)
                 .await?;
