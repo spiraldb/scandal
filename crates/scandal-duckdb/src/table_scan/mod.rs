@@ -1,0 +1,235 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+//! Table-scan functions: one sans-IO Scan v3 (`scandal`) over a set of files, scanning the whole
+//! table cooperatively through DuckDB's `FileSystem` and async task pool.
+//!
+//! `read_vortex` uses DuckDB's multi-file reader (one file scan at a time). Here all files form a
+//! single `Plan::Concat` of lazy per-file nodes inside one `Scan`: binding reads only the first
+//! file's metadata, and every DuckDB thread runs one `Worker` across the whole scan, opening files
+//! on DuckDB's async pool and stealing chunks across files. A [`TableFormat`] supplies the
+//! format-specific part; [`TABLE_SCAN_FUNCTIONS`] lists the functions and their formats.
+
+mod duckdb;
+mod format;
+mod parquet;
+mod vortex;
+
+use std::sync::Arc;
+
+use ::vortex::array::VortexSessionExecute as _;
+use ::vortex::error::VortexExpect;
+use ::vortex::error::VortexResult;
+use ::vortex::error::vortex_err;
+use scandal::io::IoScheduler;
+use scandal::plan::Plan;
+
+use self::format::BoundTable;
+pub(crate) use self::format::FormatRef;
+pub(crate) use self::format::TABLE_SCAN_FUNCTIONS;
+pub(crate) use self::format::TableFormat;
+use self::format::TableQuery;
+use self::format::file_spec;
+use crate::SESSION;
+use crate::cpp;
+use crate::duckdb::BindResultRef;
+use crate::duckdb::DataChunkRef;
+use crate::duckdb::TableInitInput;
+use crate::exporter::ArrayExporter;
+use crate::exporter::ConversionCache;
+use crate::file_reader::ReaderScan;
+use crate::native_io::DuckDbFileSystem;
+use crate::native_io::DuckDbIo;
+use crate::native_io::Polled;
+use crate::native_io::Waiting;
+use crate::scan_v3::V3TableScan;
+use crate::scan_v3::V3TableWorker;
+use crate::scan_v3::default_io_limits;
+use crate::scan_v3::is_remote_path;
+use crate::table_function::BindState;
+use crate::table_function::GlobalState;
+use crate::table_function::convert_result;
+use crate::table_function::init_global_with_scan_v3;
+
+/// Rows DuckDB gives one thread, for the thread count of a scan of lazily-opened files.
+const ROWS_PER_THREAD: u64 = 122_880;
+
+/// Maximum conversions a long-lived cross-file worker keeps cached between batches.
+const MAX_CACHED_CONVERSIONS: usize = 256;
+
+/// The bind state of a table scan: shared pushdowns/columns, the file list and the bound format.
+#[derive(Clone)]
+pub(crate) struct TableBindState {
+    pub bind: BindState,
+    /// The table's files as DuckDB names them, in table order.
+    paths: Vec<Arc<str>>,
+    /// The table's schema and per-file plans, with whatever metadata the format caches.
+    table: Arc<dyn BoundTable>,
+}
+
+impl TableBindState {
+    /// Number of files in the table.
+    pub(crate) fn file_count(&self) -> u64 {
+        self.paths.len() as u64
+    }
+}
+
+/// Binds a table scan of `format` over `paths`, reading only the first file's metadata, through
+/// the binding query's `FileSystem`.
+pub(crate) fn table_scan_bind(
+    format: FormatRef,
+    client_context: cpp::duckdb_client_context,
+    paths: Vec<String>,
+    args: Vec<String>,
+    result: &mut BindResultRef,
+) -> VortexResult<TableBindState> {
+    let first_path = paths
+        .first()
+        .ok_or_else(|| vortex_err!("a table scan needs at least one file"))?;
+    let is_remote = paths.iter().any(|path| is_remote_path(path));
+    // SAFETY: bind reads every byte it needs before returning, while DuckDB holds the context.
+    let reader = unsafe { DuckDbFileSystem::new(client_context) };
+    let io = DuckDbIo::new(
+        Arc::new(IoScheduler::new(default_io_limits(is_remote), None)),
+        Arc::new(reader),
+    );
+    let table = format.bind(first_path, args, &io)?;
+    let bind = BindState::from_dtype(
+        table.dtype().clone(),
+        table.first_file_row_count(),
+        is_remote,
+        result,
+    )?;
+    Ok(TableBindState {
+        bind,
+        paths: paths.into_iter().map(Arc::from).collect(),
+        table,
+    })
+}
+
+/// The global state of a table scan: one shared Scan v3 across every file.
+pub(crate) struct TableGlobalState {
+    global: GlobalState,
+    scan: V3TableScan,
+    max_threads: u64,
+}
+
+impl TableGlobalState {
+    /// Maximum concurrent DuckDB threads for this table scan.
+    pub(crate) fn max_threads(&self) -> u64 {
+        self.max_threads
+    }
+
+    /// Approximate progress percentage (`0.0..=100.0`).
+    pub(crate) fn progress(&self) -> f64 {
+        self.scan.progress()
+    }
+}
+
+/// Initializes one table-wide Scan v3 over a lazy plan per file, on DuckDB's `FileSystem`.
+/// Opens no file eagerly.
+pub(crate) fn table_scan_init_global(
+    table: &TableBindState,
+    init_input: &TableInitInput,
+) -> VortexResult<TableGlobalState> {
+    let global = init_global_with_scan_v3(init_input, true)?;
+    let io = global
+        .native_io
+        .as_ref()
+        .vortex_expect("table scan missing native_io")
+        .clone();
+    let query_plan = global
+        .v3_query_plan
+        .as_ref()
+        .vortex_expect("table scan missing v3_query_plan");
+    let query = TableQuery {
+        plan: query_plan,
+        row_range: global.filter.row_range.clone(),
+        selection: &global.filter.row_selection,
+    };
+    let mut registered = Vec::with_capacity(table.paths.len());
+    let mut files: Vec<Arc<Plan>> = Vec::with_capacity(table.paths.len());
+    for path in &table.paths {
+        let object = io.register_object(file_spec(path));
+        files.push(table.table.lazy_file(path, object.id(), &query)?);
+        registered.push(object);
+    }
+
+    let rows = table
+        .bind
+        .first_file_row_count
+        .saturating_mul(table.file_count());
+    let max_threads = rows
+        .div_ceil(ROWS_PER_THREAD)
+        .max(table.file_count())
+        .max(1);
+    let expected_workers = usize::try_from(max_threads)
+        .unwrap_or(usize::MAX)
+        .min(global.max_threads)
+        .max(1);
+    let blueprint = Arc::clone(query_plan.blueprint());
+    let scan = V3TableScan::open(
+        files,
+        registered,
+        table.bind.dtype.clone(),
+        io,
+        blueprint,
+        expected_workers,
+    );
+    Ok(TableGlobalState {
+        global,
+        scan,
+        max_threads,
+    })
+}
+
+/// Per-thread state for a table scan: one Scan v3 [`V3TableWorker`] kept across files.
+pub(crate) struct TableLocalState {
+    worker: V3TableWorker,
+    exporter: Option<ArrayExporter>,
+    cache: ConversionCache,
+}
+
+/// Creates a per-thread worker attached to the table-wide scan. Performs no I/O.
+pub(crate) fn table_scan_init_local(global: &TableGlobalState) -> TableLocalState {
+    TableLocalState {
+        worker: global.scan.worker(),
+        exporter: None,
+        cache: ConversionCache::default(),
+    }
+}
+
+/// Produces the next DuckDB `DataChunk` for this thread's worker, or blocks on DuckDB async I/O.
+pub(crate) fn table_scan_scan(
+    global: &TableGlobalState,
+    local: &mut TableLocalState,
+    chunk: &mut DataChunkRef,
+    waiting: Waiting<'_>,
+) -> VortexResult<ReaderScan> {
+    if local.exporter.is_none() {
+        if local.cache.len() > MAX_CACHED_CONVERSIONS {
+            local.cache.clear();
+        }
+        let array = match global.scan.next_array(&mut local.worker, waiting) {
+            Polled::Ready(None) => return Ok(ReaderScan::Finished),
+            Polled::Ready(Some(res)) => {
+                let array = res?;
+                if array.is_empty() {
+                    return Ok(ReaderScan::HaveMoreOutput);
+                }
+                array
+            }
+            Polled::Blocked(wait) => return Ok(ReaderScan::Blocked(wait)),
+        };
+        let mut ctx = SESSION.create_execution_ctx();
+        let array = convert_result(array, &mut ctx)?;
+        local.exporter = Some(ArrayExporter::try_new(&array, &local.cache, ctx)?);
+    }
+
+    let exporter = local.exporter.as_mut().vortex_expect("no exporter");
+    let has_more_data = exporter.export(chunk, global.global.file_row_number_column_pos)?;
+    if !has_more_data {
+        local.exporter = None;
+    }
+    Ok(ReaderScan::HaveMoreOutput)
+}

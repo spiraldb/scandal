@@ -83,7 +83,7 @@ Every capability below links directly to its technical deep dive in [**`docs/CAP
 
 ### Host Engine Matrix
 
-| Capability | Core (`scandal`) | Apache DataFusion (`scandal-datafusion`) | DuckDB (`vortex-duckdb` / `scandal-duckdb`) | Embedded / Custom Host |
+| Capability | Core (`scandal`) | Apache DataFusion (`scandal-datafusion`) | DuckDB (`scandal-duckdb`) | Embedded / Custom Host |
 | :--- | :---: | :---: | :---: | :---: |
 | **Overall Readiness** | **🟢 Complete** | **🟢 Scan path complete** (rewrites opt-in) | **🟡 Core + Pushdowns** | **🟢 Complete** |
 | ***[Execution, Scheduling & Memory](docs/CAPABILITIES.md#execution-scheduling--memory)*** | *Core* | *DataFusion 56* | *DuckDB v2.0* | *Custom Host* |
@@ -186,11 +186,9 @@ Everything in [`crates/scandal`](crates/scandal) compiles into a single concrete
 | **Formats** | [`crates/scandal-iceberg`](crates/scandal-iceberg) | Iceberg table layer (manifest pruning, positional deletes, Puffin Roaring deletion vectors) |
 | **Formats** | [`crates/scandal-duckdb-format`](crates/scandal-duckdb-format) | Pure-Rust `.duckdb` storage reader (`Scan`, `Probe`, `Merge`, deletes, 1-RTT cloud open) |
 | **Formats** | [`crates/scandal-orc`](crates/scandal-orc) | Experimental ORC stripe lowerer (stripe statistics; no Bloom filters yet) |
-| **Hosts** | [`crates/scandal-datafusion`](crates/scandal-datafusion) | DataFusion 56 `TableProvider`, `ScandalExec`, `ScanRuntime`, and opt-in physical optimizer rules. `register_scandal_rules` installs `ScandalOptimizerRules` (`ScandalUnnest`, `TopKZoneOrder`, `NestedFieldProjection`, `AggregatePushdown` incl. single-key `GROUP BY`/`DISTINCT` via `ScandalGroupByExec`; `SortedProbeJoin` with the `probe` feature). Experimental `register_scandal_new_rules` (`ZonemapSortElimination`/`ReverseScan`, `TopKLateMaterializeProbe`, `RuntimeBloomFilterPushdown`) is exercised by tests only. A plain `ScandalTableProvider` installs no rules |
+| **Hosts** | [`crates/scandal-datafusion`](crates/scandal-datafusion) | DataFusion 56 `TableProvider`, `scandal_parquet` / `scandal_vortex` / `scandal_duckdb` (`duckdb` feature) SQL table functions (a file, directory or local glob scanned as one table), `ScandalExec`, `ScanRuntime`, and opt-in physical optimizer rules. `register_scandal_rules` installs `ScandalOptimizerRules` (`ScandalUnnest`, `TopKZoneOrder`, `NestedFieldProjection`, `AggregatePushdown` incl. single-key `GROUP BY`/`DISTINCT` via `ScandalGroupByExec`; `SortedProbeJoin` with the `probe` feature). Experimental `register_scandal_new_rules` (`ZonemapSortElimination`/`ReverseScan`, `TopKLateMaterializeProbe`, `RuntimeBloomFilterPushdown`) is exercised by tests only. A plain `ScandalTableProvider` installs no rules |
 | **Hosts** | [`crates/scandal-ffi`](crates/scandal-ffi) | Thin C ABI (`cdylib`/`staticlib`, [`include/scandal.h`](crates/scandal-ffi/include/scandal.h)) exporting `Scan`, `Probe::Random`, `Splitter`, and custom C I/O callbacks over the Arrow C Data Interface (`FFI_ArrowArrayStream`) |
-| **Hosts** | [`crates/vortex-datafusion`](crates/vortex-datafusion) | Vendored DataFusion expression/statistics/pruning bridge for Vortex |
-| **Hosts** | [`crates/scandal-duckdb`](crates/scandal-duckdb) | Multi-format DuckDB v2.0 table functions (`scandal_vortex`, `scandal_parquet`, `scandal_duckdb`, with `filter :=` and `row_limit :=`) registered by the library call `register_scandal_functions`, over one process-wide `ScanRuntime` and block cache; exports via native C++ `ArrayExporter` *(standalone crate; not a loadable extension)* |
-| **Hosts** | [`crates/vortex-duckdb`](crates/vortex-duckdb) | Vendored DuckDB C++ bridge (`ArrayExporter`, `DuckDbAllocator`, `DuckDbVfs`, aggregate & unnest pushdowns) *(standalone crate)* |
+| **Hosts** | [`crates/scandal-duckdb`](crates/scandal-duckdb) | DuckDB v2.0 extension: the C++ bridge (`ArrayExporter`, `DuckDbAllocator`, `DuckDbVfs`, filter/aggregate/unnest pushdown) behind `read_vortex`, plus one ScanDAL table scan over a `Plan::Concat` of lazily opened files, parameterized by a `TableFormat`, behind `scandal_vortex` / `scandal_parquet` / `scandal_duckdb` *(standalone crate: it builds and links DuckDB)* |
 | **Benchmarks** | [`crates/scandal-bench`](crates/scandal-bench) | Full TPC-H, ClickBench, Cloud S3, multi-query runtime, `Probe`, `Merge`, and memory-budget benchmark suite |
 
 ---
@@ -203,8 +201,7 @@ Everything in [`crates/scandal`](crates/scandal) compiles into a single concrete
 # Core, all 5 format lowerers, DataFusion integration, and benchmark E2E tests
 cargo test --workspace
 
-# DuckDB integration & native C++ bridge tests (standalone crates)
-cargo test --manifest-path crates/vortex-duckdb/Cargo.toml
+# DuckDB extension & native C++ bridge tests (standalone crate)
 cargo test --manifest-path crates/scandal-duckdb/Cargo.toml
 ```
 
