@@ -1465,6 +1465,80 @@ mod runtime_suite {
             Ok(())
         })
     }
+    /// A synchronous driver lets a partition read and compute without ever returning `Pending`.
+    /// `PartitionStream` must still yield to the executor (wake itself, return `Pending`) on its
+    /// first poll and, with a zero yield interval, after every batch, or a sibling task parked in
+    /// the same Tokio thread's unstealable LIFO slot would not start until this partition had
+    /// scanned everything.
+    #[cfg(feature = "arrow")]
+    #[test]
+    fn partition_stream_yields_before_first_batch_and_after_every_batch() -> VortexResult<()> {
+        use std::pin::Pin;
+        use std::task::{Context, Wake, Waker};
+
+        use futures::Stream;
+
+        struct CountingWaker(AtomicUsize);
+        impl Wake for CountingWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        const MORSELS: usize = 8;
+        const ROWS_PER_MORSEL: u64 = 1_024;
+        let runtime = ScanRuntime::new(4 * 1024 * 1024);
+        let total_rows = MORSELS * (ROWS_PER_MORSEL as usize);
+        let payload = encode_i64_payload(7, total_rows);
+        let obj = runtime.register_memory_object(
+            ObjectSpec::new(
+                ObjectIdentity::named("mem://partition_stream_yield.bin"),
+                8,
+                None,
+                Some(payload.len() as u64),
+            ),
+            payload,
+        );
+        let (plan, bp) = SingleI64Table::build_morsel_plan(obj, MORSELS, ROWS_PER_MORSEL);
+        let scan = Arc::new(runtime.open_scan(plan, bp, OrderMode::Unordered));
+        let mut stream = runtime
+            .pump()
+            .partition_streams(scan, 1)
+            .pop()
+            .ok_or_else(|| vortex_err!("expected one partition stream"))?
+            .with_yield_interval(std::time::Duration::ZERO);
+
+        let wakes = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&wakes));
+        let mut cx = Context::from_waker(&waker);
+        let (mut rows, mut batches) = (0_usize, 0_usize);
+        loop {
+            // Every unit of work is preceded by exactly one self-woken yield.
+            let before = wakes.0.load(Ordering::SeqCst);
+            vortex_ensure!(
+                Pin::new(&mut stream).poll_next(&mut cx).is_pending(),
+                "expected a yield before batch {batches}"
+            );
+            vortex_ensure!(
+                wakes.0.load(Ordering::SeqCst) == before + 1,
+                "a yield must wake its own task exactly once"
+            );
+            match Pin::new(&mut stream).poll_next(&mut cx) {
+                Poll::Ready(Some(batch)) => {
+                    rows += batch?.num_rows();
+                    batches += 1;
+                }
+                Poll::Ready(None) => break,
+                Poll::Pending => vortex_ensure!(false, "synchronous scan blocked after a yield"),
+            }
+        }
+        vortex_ensure!(rows == total_rows, "expected {total_rows} rows, got {rows}");
+        vortex_ensure!(batches > 1, "expected several batches, got {batches}");
+        Ok(())
+    }
 }
 
 #[cfg(feature = "loom")]
