@@ -18,6 +18,9 @@
 //! - `--store <nvme|s3|all>` (default `all`)
 //! - `--baseline-only` (runs `df-parquet` + `vortex-datafusion` only)
 //! - `--engine <label,...>` (keeps only these engine labels, e.g. `scandal-df-vx`; for profiling)
+//!
+//! Set `SCANDAL_BENCH_PHASES=1` to print each timed iteration's plan and execute time, and the
+//! last iteration's rows per partition and physical plan with operator metrics.
 
 #[path = "../src/tpch_gen.rs"]
 mod tpch_gen;
@@ -1543,6 +1546,40 @@ fn table_url_string(
     }
 }
 
+/// Prints each operator's `output_rows` per partition, to show how evenly work was spread.
+fn print_partition_rows(plan: &dyn ExecutionPlan, depth: usize) {
+    if let Some(metrics) = plan.metrics() {
+        let mut per_part: Vec<usize> = Vec::new();
+        for m in metrics.iter() {
+            if let (datafusion::physical_plan::metrics::MetricValue::OutputRows(c), Some(p)) =
+                (m.value(), m.partition())
+            {
+                if per_part.len() <= p {
+                    per_part.resize(p + 1, 0);
+                }
+                per_part[p] += c.value();
+            }
+        }
+        if per_part.len() > 1 {
+            let total: usize = per_part.iter().sum();
+            let max = per_part.iter().copied().max().unwrap_or(0);
+            let mean = total as f64 / per_part.len() as f64;
+            eprintln!(
+                "rows {:indent$}{}: parts={} max/mean={:.2} {:?}",
+                "",
+                plan.name(),
+                per_part.len(),
+                if mean > 0.0 { max as f64 / mean } else { 0.0 },
+                per_part,
+                indent = depth * 2
+            );
+        }
+    }
+    for child in plan.children() {
+        print_partition_rows(child.as_ref(), depth + 1);
+    }
+}
+
 async fn execute_query_bench(
     eng: &EngineContext,
     sql: &str,
@@ -1557,6 +1594,7 @@ async fn execute_query_bench(
     let warmup_batches = warmup_df.collect().await?;
     let out_rows: usize = warmup_batches.iter().map(RecordBatch::num_rows).sum();
 
+    let phases = std::env::var_os("SCANDAL_BENCH_PHASES").is_some();
     let mut samples_ms = Vec::with_capacity(iters);
     let mut last_s3 = ThrottledMetrics::default();
     let mut last_scandal = ScandalPlanMetrics::default();
@@ -1570,9 +1608,27 @@ async fn execute_query_bench(
         let t0 = Instant::now();
         let df = eng.ctx.sql(sql).await?;
         let plan = df.create_physical_plan().await?;
+        let plan_ms = t0.elapsed().as_secs_f64() * 1_000.0;
         let task_ctx = eng.ctx.task_ctx();
         let batches = collect(Arc::clone(&plan), task_ctx).await?;
         let wall_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+        if phases {
+            eprintln!(
+                "phase {} plan_ms={plan_ms:.2} exec_ms={:.2}",
+                eng.variant.label(),
+                wall_ms - plan_ms
+            );
+            if samples_ms.len() + 1 == iters {
+                print_partition_rows(plan.as_ref(), 0);
+                eprintln!(
+                    "{}",
+                    datafusion::physical_plan::display::DisplayableExecutionPlan::with_metrics(
+                        plan.as_ref()
+                    )
+                    .indent(true)
+                );
+            }
+        }
 
         let run_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
         if run_rows != out_rows {
