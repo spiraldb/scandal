@@ -43,8 +43,8 @@ use vortex_session::VortexSession;
 
 use crate::expr::{
     OpenTimeDynamicPruning, PushedPredicate, TranslatedFilter, contains_dynamic_filter,
-    convert_dynamic_filter_to_vortex, extract_dynamic_field_ids, extract_open_time_dynamic_pruning,
-    remap_physical_expr_to_table, translate_physical_expr,
+    convert_dynamic_filter_to_vortex, extract_dynamic_field_ids,
+    extract_open_time_dynamic_pruning_opts, remap_physical_expr_to_table, translate_physical_expr,
 };
 use crate::provider::{
     CachedFileMetadata, RegisteredMixedPartition, ScandalFormat, ScandalStorage,
@@ -83,6 +83,7 @@ pub struct ScandalExec {
     storage: ScandalStorage,
     table_schema: SchemaRef,
     projected_schema: SchemaRef,
+    sorted_projected_schema: SchemaRef,
     projection: Vec<usize>,
     col_perm: Arc<[usize]>,
     is_identity_perm: bool,
@@ -154,6 +155,20 @@ impl ScandalExec {
             proj_fields,
             table_schema.metadata().clone(),
         ));
+        let sorted_projected_schema = if is_identity_perm {
+            Arc::clone(&projected_schema)
+        } else {
+            let mut sorted_fields = Vec::with_capacity(sorted_unique.len());
+            for &idx in &sorted_unique {
+                if let Some(field) = table_schema.fields().get(idx) {
+                    sorted_fields.push(Arc::clone(field));
+                }
+            }
+            Arc::new(Schema::new_with_metadata(
+                sorted_fields,
+                table_schema.metadata().clone(),
+            ))
+        };
         let partitions = output_partitions.max(1);
         let cache = Arc::new(build_plan_properties(&projected_schema, partitions));
         let metrics = ExecutionPlanMetricsSet::new();
@@ -164,6 +179,7 @@ impl ScandalExec {
             storage,
             table_schema,
             projected_schema,
+            sorted_projected_schema,
             projection,
             col_perm,
             is_identity_perm,
@@ -454,10 +470,37 @@ impl ScandalExec {
             proj_fields,
             self.table_schema.metadata().clone(),
         ));
+        let sorted_projected_schema = if is_identity_perm {
+            Arc::clone(&projected_schema)
+        } else {
+            let mut sorted_fields = Vec::with_capacity(sorted_unique.len() + extra);
+            for &idx in &sorted_unique {
+                if let Some(field) = self.table_schema.fields().get(idx) {
+                    sorted_fields.push(Arc::clone(field));
+                }
+            }
+            if with_row_address {
+                sorted_fields.push(Arc::new(ArrowField::new(
+                    crate::rules::topk_probe::ROW_ADDR_FILE_ID_COL,
+                    DataType::UInt32,
+                    false,
+                )));
+                sorted_fields.push(Arc::new(ArrowField::new(
+                    crate::rules::topk_probe::ROW_ADDR_ROW_IDX_COL,
+                    DataType::UInt64,
+                    false,
+                )));
+            }
+            Arc::new(Schema::new_with_metadata(
+                sorted_fields,
+                self.table_schema.metadata().clone(),
+            ))
+        };
 
         let mut next = self.fresh_clone();
         next.projection = projection;
         next.projected_schema = projected_schema;
+        next.sorted_projected_schema = sorted_projected_schema;
         next.col_perm = Arc::from(perm_vec);
         next.is_identity_perm = is_identity_perm;
         next.with_row_address = with_row_address;
@@ -557,6 +600,7 @@ impl ScandalExec {
         let col_perm: Arc<[usize]> = Arc::from(identity.as_slice());
         let mut next = self.fresh_clone();
         next.projected_schema = Arc::clone(&self.table_schema);
+        next.sorted_projected_schema = Arc::clone(&self.table_schema);
         next.projection = identity;
         next.col_perm = col_perm;
         next.is_identity_perm = true;
@@ -576,6 +620,7 @@ impl ScandalExec {
             storage: self.storage.clone(),
             table_schema: Arc::clone(&self.table_schema),
             projected_schema: Arc::clone(&self.projected_schema),
+            sorted_projected_schema: Arc::clone(&self.sorted_projected_schema),
             projection: self.projection.clone(),
             col_perm: Arc::clone(&self.col_perm),
             is_identity_perm: self.is_identity_perm,
@@ -770,12 +815,14 @@ impl ScandalExec {
             if let Some(ref masks) = self.nested_field_masks {
                 Arc::new(
                     Blueprint::compile_masks(&schema_fallback_dtype, initial_filter, masks)
-                        .map_err(vortex_to_df_err)?,
+                        .map_err(vortex_to_df_err)?
+                        .with_skip_unselective_dynamic(true),
                 )
             } else {
                 Arc::new(
                     Blueprint::compile(&schema_fallback_dtype, initial_filter, proj_mask.clone())
-                        .map_err(vortex_to_df_err)?,
+                        .map_err(vortex_to_df_err)?
+                        .with_skip_unselective_dynamic(true),
                 )
             }
         };
@@ -848,7 +895,14 @@ impl ScandalExec {
             }
         }
 
-        let coalesce = self.config.effective_coalesce(&self.storage);
+        let coalesce = if self.with_row_address
+            && self.config.coalesce.is_none()
+            && matches!(self.storage, ScandalStorage::LocalFiles { .. })
+        {
+            Some(scandal::io::CoalesceConfig::point_probe())
+        } else {
+            self.config.effective_coalesce(&self.storage)
+        };
         let is_cloud_coalesced = coalesce.is_some_and(|c| c.distance >= 256 * 1024);
         let rt_opt = self.config.runtime.clone();
         let _rt_guard = rt_opt.as_ref().map(|rt| rt.acquire_io_guard());
@@ -1261,7 +1315,7 @@ impl ScandalExec {
                                         }
                                         ScandalFormat::Vortex => {
                                             let default_nvme_morsel =
-                                                if self.total_rows >= 2_000_000 {
+                                                if self.total_rows >= 100_000 {
                                                     65_536
                                                 } else {
                                                     DEFAULT_VORTEX_MORSEL_ROWS
@@ -1559,12 +1613,14 @@ impl ScandalExec {
                 blueprint = if let Some(ref masks) = self.nested_field_masks {
                     Arc::new(
                         Blueprint::compile_masks(&actual_dtype, rebound_filter, masks)
-                            .map_err(vortex_to_df_err)?,
+                            .map_err(vortex_to_df_err)?
+                            .with_skip_unselective_dynamic(true),
                     )
                 } else {
                     Arc::new(
                         Blueprint::compile(&actual_dtype, rebound_filter, proj_mask)
-                            .map_err(vortex_to_df_err)?,
+                            .map_err(vortex_to_df_err)?
+                            .with_skip_unselective_dynamic(true),
                     )
                 };
             }
@@ -1787,21 +1843,22 @@ impl ScandalExec {
             &self.projection,
             self.table_schema.as_ref(),
         );
-        let raw_open_dyn = extract_open_time_dynamic_pruning(
+        let has_runtime_bloom =
+            self.runtime_bloom.is_some() || self.config.vortex_bloom_index.is_some();
+        let raw_open_dyn = extract_open_time_dynamic_pruning_opts(
             &self.dynamic_filters,
             &self.projection,
             self.table_schema.as_ref(),
             &self.file_int_bounds,
             &self.vortex_session,
+            !has_runtime_bloom,
         );
-        // When `RuntimeBloomFilterPushdown` is active, evaluate discrete-set / `IN`-list predicates
-        // dynamically via `Worker` -> two-factor Bloom ROI gate -> `EvidenceSource::eval_index`
-        // (preserving fast `always_false` empty-build short-circuiting).
-        let open_dyn = if (self.runtime_bloom.is_some() || self.config.vortex_bloom_index.is_some())
-            && !raw_open_dyn.always_false
-        {
+        // When `RuntimeBloomFilterPushdown` is active, preserve static / `[min, max]` open-time
+        // range bounds from `raw_open_dyn` while deferring discrete-set / `IN`-list conjuncts to
+        // runtime `Worker` -> two-factor Bloom ROI gate -> `EvidenceSource::eval_index`.
+        let open_dyn = if has_runtime_bloom && !raw_open_dyn.always_false {
             OpenTimeDynamicPruning {
-                predicates: Vec::new(),
+                predicates: raw_open_dyn.predicates,
                 always_false: false,
                 has_unresolved: true,
             }
@@ -1882,13 +1939,19 @@ impl ScandalExec {
             None
         };
 
+        let expected_workers = if self.zone_sort_order.is_some() {
+            1
+        } else {
+            self.output_partitions.max(1)
+        };
         let mut scan = Scan::open_with_scheduler(
             root_plan,
             blueprint,
             Arc::clone(&scheduler),
             self.order_mode,
         )
-        .with_session(self.vortex_session.clone());
+        .with_session(self.vortex_session.clone())
+        .with_expected_workers(expected_workers);
         if self
             .ordered_sort_spec
             .as_ref()
@@ -2241,6 +2304,7 @@ impl ExecutionPlan for ScandalExec {
             storage: self.storage.clone(),
             table_schema: Arc::clone(&self.table_schema),
             projected_schema: Arc::clone(&self.projected_schema),
+            sorted_projected_schema: Arc::clone(&self.sorted_projected_schema),
             projection: self.projection.clone(),
             col_perm: Arc::clone(&self.col_perm),
             is_identity_perm: self.is_identity_perm,
@@ -2282,10 +2346,9 @@ impl ExecutionPlan for ScandalExec {
             let inner = maybe_scan.map(|scan| {
                 let mut ps = PartitionStream::new(scan, Arc::clone(&state.pump));
                 if exec_clone.nested_field_masks.is_none()
-                    && exec_clone.is_identity_perm
-                    && !exec_clone.projected_schema.fields().is_empty()
+                    && !exec_clone.sorted_projected_schema.fields().is_empty()
                 {
-                    ps = ps.with_schema(Arc::clone(&exec_clone.projected_schema));
+                    ps = ps.with_schema(Arc::clone(&exec_clone.sorted_projected_schema));
                 }
                 ps
             });

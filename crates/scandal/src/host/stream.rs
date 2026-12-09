@@ -23,17 +23,52 @@ use super::io_driver::HostIoDriver;
 use super::lease::StreamLease;
 use super::telemetry::HostScanTelemetry;
 
+/// Precomputes a target Arrow struct [`Field`] matching `schema`'s fields when non-empty.
+#[must_use]
+pub(crate) fn build_target_struct_field(schema: &Schema) -> Option<Arc<Field>> {
+    (!schema.fields().is_empty())
+        .then(|| Arc::new(Field::new_struct("", schema.fields().clone(), false)))
+}
+
 /// Converts a decoded Vortex `ArrayRef` batch into an Arrow 60 `RecordBatch` (zero-copy buffer views).
 pub(crate) fn array_to_record_batch(
     arr: ArrayRef,
     export_opts: &ArrowExportOptions,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<RecordBatch> {
-    let is_struct = arr.dtype().is_struct();
-    let arrow_arr = arr.execute_arrow_with_options(None, export_opts, exec_ctx)?;
-    if is_struct {
-        Ok(RecordBatch::from(arrow_arr.as_struct().clone()))
+    array_to_record_batch_with_target(arr, None, None, export_opts, exec_ctx)
+}
+
+/// Converts a decoded Vortex `ArrayRef` batch into an Arrow 60 `RecordBatch` with an optional
+/// target Arrow struct `Field` and `SchemaRef` (avoiding downstream decimal/nullability casts).
+pub(crate) fn array_to_record_batch_with_target(
+    arr: ArrayRef,
+    target_struct_field: Option<&Field>,
+    target_schema: Option<&SchemaRef>,
+    export_opts: &ArrowExportOptions,
+    exec_ctx: &mut ExecutionCtx,
+) -> VortexResult<RecordBatch> {
+    if let Some(sf) = arr.dtype().as_struct_fields_opt() {
+        let matched_target = target_struct_field.filter(|tf| match tf.data_type() {
+            arrow_schema::DataType::Struct(fields) => fields.len() == sf.nfields(),
+            _ => false,
+        });
+        let arrow_arr = arr.execute_arrow_with_options(matched_target, export_opts, exec_ctx)?;
+        let st = arrow_arr.as_struct();
+        if matched_target.is_some()
+            && let Some(schema) = target_schema
+        {
+            let (_, columns, _) = st.clone().into_parts();
+            return RecordBatch::try_new_with_options(
+                Arc::clone(schema),
+                columns,
+                &arrow_array::RecordBatchOptions::new().with_row_count(Some(arrow_arr.len())),
+            )
+            .map_err(|e| vortex_err!("Arrow RecordBatch construction failed: {e}"));
+        }
+        Ok(RecordBatch::from(st.clone()))
     } else {
+        let arrow_arr = arr.execute_arrow_with_options(None, export_opts, exec_ctx)?;
         let field = Field::new(
             "value",
             arrow_arr.data_type().clone(),
@@ -86,6 +121,7 @@ pub struct RecordBatchStream {
     export_opts: ArrowExportOptions,
     exec_ctx: ExecutionCtx,
     cached_schema: Option<SchemaRef>,
+    target_struct_field: Option<Arc<Field>>,
 }
 
 impl fmt::Debug for RecordBatchStream {
@@ -123,6 +159,7 @@ impl RecordBatchStream {
             export_opts,
             exec_ctx,
             cached_schema: None,
+            target_struct_field: None,
         }
     }
 
@@ -148,6 +185,7 @@ impl RecordBatchStream {
     /// Pre-populates the stream's Arrow `SchemaRef` (matching DataFusion's pre-execution schema contract).
     #[must_use]
     pub fn with_schema(mut self, schema: SchemaRef) -> Self {
+        self.target_struct_field = build_target_struct_field(schema.as_ref());
         self.cached_schema = Some(schema);
         self
     }
@@ -205,7 +243,13 @@ impl Stream for RecordBatchStream {
                             saw_yield = true;
                             continue;
                         }
-                        let res = array_to_record_batch(arr, &this.export_opts, &mut this.exec_ctx);
+                        let res = array_to_record_batch_with_target(
+                            arr,
+                            this.target_struct_field.as_deref(),
+                            this.cached_schema.as_ref(),
+                            &this.export_opts,
+                            &mut this.exec_ctx,
+                        );
                         if let Ok(rb) = &res
                             && this.cached_schema.is_none()
                         {

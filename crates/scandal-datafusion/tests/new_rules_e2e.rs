@@ -1501,3 +1501,158 @@ async fn runtime_bloom_filter_pushdown_prunes_non_monotonic_uuid_joins_parquet_a
 
     Ok(())
 }
+
+#[tokio::test]
+async fn unsorted_parquet_without_sbbf_skips_runtime_bloom_and_topk_preserves_parallel_partitions()
+-> VortexResult<()> {
+    use arrow_array::Decimal128Array;
+
+    let tmp = TempDir::new().map_err(|e| vortex_err!("{e}"))?;
+    let vx_sess = make_vortex_writer_session();
+
+    // 4 zones × 2,048 rows = 8,192 rows (~1.4 MiB across pseudo-random payload so local table gets >= 2 partitions).
+    // Every zone overlaps `[0..10_000]` on `k`, and Parquet is written WITHOUT any SBBF (`bloom_cols = &[]`).
+    let num_rows = 8_192_usize;
+    let mut keys = Vec::with_capacity(num_rows);
+    let mut prices = Vec::with_capacity(num_rows);
+    let mut payloads = Vec::with_capacity(num_rows);
+    for i in 0..num_rows {
+        let k = match i % 4 {
+            0 => 0_i64,
+            3 => 10_000_i64,
+            _ => i64::try_from((i * 97) % 9_999 + 1).unwrap_or(1),
+        };
+        keys.push(k);
+        prices.push(i128::from(k) * 100 + 25);
+        payloads.push(format!(
+            "payload_row_{i:04}_{:032x}_{:032x}_{:032x}_{:032x}_{:032x}",
+            u128::from(u64::try_from(i).unwrap_or(0))
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15_F39C_C060_5CED_C835),
+            u128::from(u64::try_from(i + 1).unwrap_or(1))
+                .wrapping_mul(0xBF58_476D_1CE4_E5B9_94D0_49BB_1331_11EB),
+            u128::from(u64::try_from(i + 2).unwrap_or(2))
+                .wrapping_mul(0xD6E8_FEB8_6659_FD93_A076_1D64_78BD_642F),
+            u128::from(u64::try_from(i + 3).unwrap_or(3))
+                .wrapping_mul(0xE703_7ED1_A0B4_28DB_8EBC_6AF0_9C88_C6E3),
+            u128::from(u64::try_from(i + 4).unwrap_or(4))
+                .wrapping_mul(0x5899_65CC_7537_4CC3_1D8E_4E27_C47D_124F),
+        ));
+    }
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("price", DataType::Decimal128(15, 2), false),
+        Field::new("payload", DataType::Utf8, false),
+    ]));
+    let dec_arr = Decimal128Array::from(prices)
+        .with_precision_and_scale(15, 2)
+        .map_err(|e| vortex_err!("{e}"))?;
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(keys)),
+            Arc::new(dec_arr),
+            Arc::new(StringArray::from(payloads)),
+        ],
+    )
+    .map_err(|e| vortex_err!("{e}"))?;
+
+    let pq_no_sbbf = tmp.path().join("no_sbbf.parquet");
+    let vx_unsorted = tmp.path().join("unsorted.vortex");
+    std::fs::write(&pq_no_sbbf, write_parquet_bytes(&batch, 2_048, &[])?)
+        .map_err(|e| vortex_err!("{e}"))?;
+    std::fs::write(&vx_unsorted, write_vortex_bytes(&vx_sess, &batch, 2_048)?)
+        .map_err(|e| vortex_err!("{e}"))?;
+
+    let dim_schema = Arc::new(Schema::new(vec![Field::new("dk", DataType::Int64, false)]));
+    let dim_batch = RecordBatch::try_new(
+        Arc::clone(&dim_schema),
+        vec![Arc::new(Int64Array::from(vec![98_i64, 195, 292]))],
+    )
+    .map_err(|e| vortex_err!("{e}"))?;
+
+    let ctx = make_scandal_ctx(4);
+    ctx.register_table(
+        "pq_fact",
+        Arc::new(
+            ScandalTableProvider::try_from_local_path(
+                ScandalFormat::Parquet,
+                &pq_no_sbbf,
+                ScandalTableConfig::default(),
+            )
+            .await
+            .map_err(|e| vortex_err!("{e}"))?,
+        ),
+    )
+    .map_err(|e| vortex_err!("{e}"))?;
+    ctx.register_table(
+        "vx_fact",
+        Arc::new(
+            ScandalTableProvider::try_from_local_path(
+                ScandalFormat::Vortex,
+                &vx_unsorted,
+                ScandalTableConfig::default(),
+            )
+            .await
+            .map_err(|e| vortex_err!("{e}"))?,
+        ),
+    )
+    .map_err(|e| vortex_err!("{e}"))?;
+    ctx.register_table(
+        "dim",
+        Arc::new(
+            MemTable::try_new(dim_schema, vec![vec![dim_batch]]).map_err(|e| vortex_err!("{e}"))?,
+        ),
+    )
+    .map_err(|e| vortex_err!("{e}"))?;
+
+    // 1. Parquet without SBBFs must NOT attach `RuntimeBloomAttachment` on either HashJoin or IN-list!
+    for sql in [
+        "SELECT f.price, f.k FROM dim d INNER JOIN pq_fact f ON d.dk = f.k",
+        "SELECT price, k FROM pq_fact WHERE k IN (98, 195, 292)",
+    ] {
+        let phys = ctx
+            .sql(sql)
+            .await
+            .map_err(|e| vortex_err!("{e}"))?
+            .create_physical_plan()
+            .await
+            .map_err(|e| vortex_err!("{e}"))?;
+        let scans = collect_nodes_of_type::<ScandalExec>(&phys);
+        vortex_ensure!(scans.len() == 1, "Expected 1 ScandalExec");
+        vortex_ensure!(
+            scans[0].runtime_bloom().is_none(),
+            "Parquet without SBBFs MUST NOT attach RuntimeBloomAttachment on `{sql}`"
+        );
+    }
+
+    // 2. Top-K (`ORDER BY k DESC LIMIT 5`) on unsorted overlapping zones must NOT collapse
+    //    `output_partitions` down to 1 via `zone_sort_order`, and out-of-order `Decimal128(15, 2)`
+    //    projection on Vortex must return exact schema & values!
+    for tbl in ["vx_fact", "pq_fact"] {
+        let topk_sql = format!("SELECT price, k FROM {tbl} ORDER BY k DESC LIMIT 5");
+        let phys = ctx
+            .sql(&topk_sql)
+            .await
+            .map_err(|e| vortex_err!("{e}"))?
+            .create_physical_plan()
+            .await
+            .map_err(|e| vortex_err!("{e}"))?;
+        let scans = collect_nodes_of_type::<ScandalExec>(&phys);
+        vortex_ensure!(scans.len() == 1, "Expected 1 ScandalExec on {tbl}");
+        vortex_ensure!(
+            scans[0].zone_sort_order().is_none() && scans[0].output_partitions() > 1,
+            "{tbl}: unsorted overlapping zones must keep parallel partitions (zone_sort_order={:?}, partitions={})",
+            scans[0].zone_sort_order(),
+            scans[0].output_partitions()
+        );
+        let out = datafusion::physical_plan::collect(phys, ctx.task_ctx())
+            .await
+            .map_err(|e| vortex_err!("{e}"))?;
+        vortex_ensure!(
+            !out.is_empty() && out[0].column(0).data_type() == &DataType::Decimal128(15, 2),
+            "{tbl}: expected Decimal128(15, 2) output column"
+        );
+    }
+
+    Ok(())
+}

@@ -632,8 +632,13 @@ fn try_attach_zone_sort_single_partition(
         if !supports_minmax_or_count_col(field.data_type()) {
             return Ok(None);
         }
-        let updated =
-            scandal.clone_with_zone_sort_and_partitions(FieldId(table_col_idx), options, 1);
+        let target_col = FieldId(table_col_idx);
+        if !crate::rules::sort_elim::has_beneficial_topk_zone_separation(
+            scandal, target_col, options,
+        ) {
+            return Ok(None);
+        }
+        let updated = scandal.clone_with_zone_sort_and_partitions(target_col, options, 1);
         return Ok(Some(Arc::new(updated)));
     }
 

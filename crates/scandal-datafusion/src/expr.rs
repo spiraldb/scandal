@@ -6,7 +6,7 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use arrow_array::{Array as ArrowArray, BooleanArray, RecordBatch, new_null_array};
+use arrow_array::{Array as ArrowArray, BooleanArray, RecordBatch};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{DFSchema, ScalarValue};
@@ -111,7 +111,7 @@ use vortex_array::kernel::SupportsFn;
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray, VortexSessionExecute};
 use vortex_arrow::{ArrowSessionExt, ExecuteArrowExt};
-use vortex_buffer::BitBufferMut;
+use vortex_buffer::BitBuffer;
 use vortex_datafusion::convert::{DefaultExpressionConverter, ExpressionConverter};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_expr::{
@@ -795,6 +795,28 @@ pub(crate) fn extract_open_time_dynamic_pruning(
     file_int_bounds: &FxHashMap<FieldId, (i64, i64)>,
     session: &VortexSession,
 ) -> OpenTimeDynamicPruning {
+    extract_open_time_dynamic_pruning_opts(
+        dynamic_exprs,
+        projection,
+        table_schema,
+        file_int_bounds,
+        session,
+        true,
+    )
+}
+
+/// Like [`extract_open_time_dynamic_pruning`], with `include_discrete_sets` controlling whether
+/// `IN`-list (`PhysicalInListExpr`) conjuncts are included in open-time pruning or deferred to
+/// `Worker` (`EvidenceSource::eval_index` + two-factor Bloom I/O ROI gate).
+#[must_use]
+pub(crate) fn extract_open_time_dynamic_pruning_opts(
+    dynamic_exprs: &[Arc<dyn PhysicalExpr>],
+    projection: &[usize],
+    table_schema: &Schema,
+    file_int_bounds: &FxHashMap<FieldId, (i64, i64)>,
+    session: &VortexSession,
+    include_discrete_sets: bool,
+) -> OpenTimeDynamicPruning {
     let mut out = OpenTimeDynamicPruning::default();
     for expr in dynamic_exprs {
         if snapshot_generation(expr) == 0 {
@@ -813,6 +835,10 @@ pub(crate) fn extract_open_time_dynamic_pruning(
         }
         for conj in split_physical_conjunction(&snapshot) {
             if contains_dynamic_filter(conj) {
+                out.has_unresolved = true;
+                continue;
+            }
+            if !include_discrete_sets && expr_any(conj).is::<PhysicalInListExpr>() {
                 out.has_unresolved = true;
                 continue;
             }
@@ -1021,9 +1047,12 @@ fn extract_topk_lex_prefix_bound(
 
 #[derive(Clone)]
 struct OpaquePhysicalFilterOpts {
+    /// Remapped `PhysicalExpr` whose `Column` indices point directly into `0..eval_schema.fields().len()`.
     expr: Arc<dyn PhysicalExpr>,
-    projected_schema: SchemaRef,
-    /// Projected column index for each input child passed to this scalar function.
+    /// Compact precomputed schema containing ONLY the `0..k` referenced columns (marked nullable).
+    eval_schema: SchemaRef,
+    /// Original identity pointer + projected indices used for `PartialEq`/`Hash` deduping.
+    orig_expr_id: usize,
     input_proj_indices: Arc<[usize]>,
 }
 
@@ -1044,7 +1073,8 @@ impl fmt::Display for OpaquePhysicalFilterOpts {
 
 impl PartialEq for OpaquePhysicalFilterOpts {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.expr, &other.expr) && self.input_proj_indices == other.input_proj_indices
+        self.orig_expr_id == other.orig_expr_id
+            && self.input_proj_indices == other.input_proj_indices
     }
 }
 
@@ -1052,9 +1082,39 @@ impl Eq for OpaquePhysicalFilterOpts {}
 
 impl Hash for OpaquePhysicalFilterOpts {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        (Arc::as_ptr(&self.expr) as *const () as usize).hash(state);
+        self.orig_expr_id.hash(state);
         self.input_proj_indices.hash(state);
     }
+}
+
+fn build_opaque_filter_opts(
+    conj: &Arc<dyn PhysicalExpr>,
+    eval_schema: &SchemaRef,
+    input_proj_indices: &Arc<[usize]>,
+) -> Option<OpaquePhysicalFilterOpts> {
+    let orig_expr_id = Arc::as_ptr(conj) as *const () as usize;
+    let mut valid = true;
+    let remapped = Arc::clone(conj)
+        .transform_down(|node| {
+            if let Some(col) = expr_any(&node).downcast_ref::<PhysicalColumn>() {
+                let Some(compact_idx) = input_proj_indices.iter().position(|&p| p == col.index())
+                else {
+                    valid = false;
+                    return Ok(Transformed::no(node));
+                };
+                let new_col: Arc<dyn PhysicalExpr> =
+                    Arc::new(PhysicalColumn::new(col.name(), compact_idx));
+                return Ok(Transformed::yes(new_col));
+            }
+            Ok(Transformed::no(node))
+        })
+        .ok()?;
+    valid.then(|| OpaquePhysicalFilterOpts {
+        expr: remapped.data,
+        eval_schema: Arc::clone(eval_schema),
+        orig_expr_id,
+        input_proj_indices: Arc::clone(input_proj_indices),
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -1081,7 +1141,7 @@ impl ScalarFnVTable for DataFusionOpaqueFilterFn {
     }
 
     fn arity(&self, options: &Self::Options) -> Arity {
-        Arity::Exact(options.input_proj_indices.len())
+        Arity::Exact(options.eval_schema.fields().len())
     }
 
     fn child_name(&self, _options: &Self::Options, child_idx: usize) -> ChildName {
@@ -1093,7 +1153,7 @@ impl ScalarFnVTable for DataFusionOpaqueFilterFn {
     }
 
     fn supports(&self, _supports: SupportsFn<'_>, options: &Self::Options, args: &[DType]) -> bool {
-        args.len() == options.input_proj_indices.len()
+        args.len() == options.eval_schema.fields().len()
     }
 
     fn execute(
@@ -1103,28 +1163,14 @@ impl ScalarFnVTable for DataFusionOpaqueFilterFn {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         let len = args.row_count();
-        let nullable_fields: Vec<Arc<Field>> = options
-            .projected_schema
-            .fields()
-            .iter()
-            .map(|f| Arc::new(f.as_ref().clone().with_nullable(true)))
-            .collect();
-        let eval_schema = Arc::new(Schema::new(nullable_fields));
-        let mut columns: Vec<arrow_array::ArrayRef> = eval_schema
-            .fields()
-            .iter()
-            .map(|f| new_null_array(f.data_type(), len))
-            .collect();
-        for (arg_idx, &proj_idx) in options.input_proj_indices.iter().enumerate() {
+        let fields = options.eval_schema.fields();
+        let mut columns: Vec<arrow_array::ArrayRef> = Vec::with_capacity(fields.len());
+        for (arg_idx, target_field) in fields.iter().enumerate() {
             let vx_arr = args.get(arg_idx)?;
-            let target_field = eval_schema.field(proj_idx);
-            let arrow_arr = vx_arr.execute_arrow(Some(target_field), ctx)?;
-            if let Some(slot) = columns.get_mut(proj_idx) {
-                *slot = arrow_arr;
-            }
+            columns.push(vx_arr.execute_arrow(Some(target_field.as_ref()), ctx)?);
         }
         let batch = RecordBatch::try_new_with_options(
-            eval_schema,
+            Arc::clone(&options.eval_schema),
             columns,
             &arrow_array::RecordBatchOptions::new().with_row_count(Some(len)),
         )
@@ -1143,25 +1189,12 @@ impl ScalarFnVTable for DataFusionOpaqueFilterFn {
             .as_any()
             .downcast_ref::<BooleanArray>()
             .ok_or_else(|| vortex_err!("opaque filter returned non-boolean array"))?;
-        let mut vals = BitBufferMut::with_capacity(len);
-        let mut valids = BitBufferMut::with_capacity(len);
-        let mut any_null = false;
-        for i in 0..len {
-            if b.is_null(i) {
-                any_null = true;
-                vals.append(false);
-                valids.append(false);
-            } else {
-                vals.append(b.value(i));
-                valids.append(true);
-            }
-        }
-        let validity = if any_null {
-            Validity::from(valids.freeze())
-        } else {
-            Validity::AllValid
+        let vals = BitBuffer::from(b.values().clone());
+        let validity = match b.nulls() {
+            Some(nb) if nb.null_count() > 0 => Validity::from(BitBuffer::from(nb.inner().clone())),
+            _ => Validity::AllValid,
         };
-        Ok(BoolArray::new(vals.freeze(), validity).into_array())
+        Ok(BoolArray::new(vals, validity).into_array())
     }
 }
 
@@ -1169,7 +1202,8 @@ struct ScandalDynamicFilterSource {
     expression: Arc<dyn PhysicalExpr>,
     projection: Arc<[usize]>,
     table_schema: SchemaRef,
-    projected_schema: SchemaRef,
+    /// Precomputed compact schema of ONLY the `cols.len()` referenced columns (nullable).
+    opaque_eval_schema: SchemaRef,
     /// Table [`FieldId`]s passed as inputs (`input_0`, `input_1`, ...).
     cols: Arc<[FieldId]>,
     /// Projected schema index corresponding to each entry in `cols`.
@@ -1280,13 +1314,14 @@ impl DynamicExpressionSource for ScandalDynamicFilterSource {
             }
 
             // Opaque runtime filter conjunct (e.g. DataFusion `HashTableLookupExpr`): evaluate
-            // directly against the input columns inside the scan filter loop!
-            if !self.input_proj_indices.is_empty() {
-                let opts = OpaquePhysicalFilterOpts {
-                    expr: Arc::clone(conj),
-                    projected_schema: Arc::clone(&self.projected_schema),
-                    input_proj_indices: Arc::clone(&self.input_proj_indices),
-                };
+            // directly against the remapped `0..k` input columns inside the scan filter loop!
+            if !self.input_proj_indices.is_empty()
+                && let Some(opts) = build_opaque_filter_opts(
+                    conj,
+                    &self.opaque_eval_schema,
+                    &self.input_proj_indices,
+                )
+            {
                 let fn_children: Vec<Expression> = self
                     .cols
                     .iter()
@@ -1331,10 +1366,14 @@ pub(crate) fn convert_dynamic_filter_to_vortex(
         return None;
     }
     let mut input_proj_indices = Vec::with_capacity(cols.len());
+    let mut compact_fields = Vec::with_capacity(cols.len());
     for c in &cols {
         let proj_idx = projection.iter().position(|&p| p == c.0)?;
+        let orig_field = projected_schema.fields().get(proj_idx)?;
+        compact_fields.push(Arc::new(orig_field.as_ref().clone().with_nullable(true)));
         input_proj_indices.push(proj_idx);
     }
+    let opaque_eval_schema = Arc::new(Schema::new(compact_fields));
     let inputs: Vec<Expression> = cols
         .iter()
         .map(|c| get_item(table_schema.field(c.0).name().as_str(), root()))
@@ -1343,7 +1382,7 @@ pub(crate) fn convert_dynamic_filter_to_vortex(
         expression: Arc::clone(dyn_expr),
         projection: Arc::from(projection),
         table_schema: Arc::clone(table_schema),
-        projected_schema: Arc::clone(projected_schema),
+        opaque_eval_schema,
         cols: Arc::from(cols.as_slice()),
         input_proj_indices: Arc::from(input_proj_indices.as_slice()),
         session: session.clone(),
