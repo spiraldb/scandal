@@ -16,7 +16,6 @@ checksum = "3019c0b8d883a8a17df3129e417ef463c087807d245e8881a31d583dee1c0519"
 dependencies = [
  "cfg-if",
  "const-random",
- "getrandom 0.3.4",
  "getrandom 0.4.3",
  "once_cell",
  "version_check",
@@ -3860,7 +3859,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -4079,7 +4078,7 @@ version = "2.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 dependencies = [
- "rand 0.9.5",
+ "rand 0.10.4",
 ]
 
 [[package]]
@@ -4183,6 +4182,7 @@ dependencies = [
  "vortex-layout",
  "vortex-mask",
  "vortex-metrics",
+ "vortex-parquet-variant",
  "vortex-pco",
  "vortex-scan",
  "vortex-sequence",
@@ -4384,6 +4384,7 @@ dependencies = [
 [[package]]
 name = "vortex-datafusion"
 version = "0.1.0"
+source = "git+https://github.com/vortex-data/vortex?rev=f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f#f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -4652,6 +4653,7 @@ dependencies = [
  "vortex-metrics",
  "vortex-session",
  "vortex-utils",
+ "wasm-bindgen-futures",
 ]
 
 [[package]]
@@ -4718,6 +4720,7 @@ dependencies = [
  "tokio",
  "tracing",
  "twox-hash",
+ "uuid",
  "vortex-array",
  "vortex-arrow",
  "vortex-btrblocks",

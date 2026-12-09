@@ -42,7 +42,7 @@ object_store.workspace = true
 parking_lot.workspace = true
 parquet.workspace = true
 rustc-hash.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 tracing = { workspace = true, features = ["std", "attributes"] }
 vortex = { workspace = true, features = ["files", "object_store", "tokio", "zstd"] }
 vortex-array.workspace = true

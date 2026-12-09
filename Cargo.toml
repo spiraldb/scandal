@@ -11,7 +11,7 @@ members = [
     "crates/scandal-bench",
     "crates/scandal-ffi",
 ]
-exclude = ["crates/scandal-duckdb", "crates/vortex-duckdb", "crates/vortex-datafusion"]
+exclude = ["crates/scandal-duckdb"]
 
 [workspace.package]
 edition = "2024"
@@ -24,7 +24,7 @@ vortex = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb
 vortex-array = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
 vortex-arrow = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
 vortex-buffer = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
-vortex-datafusion = { path = "crates/vortex-datafusion", default-features = false }
+vortex-datafusion = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
 vortex-error = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
 vortex-expr = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
 vortex-file = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
@@ -51,37 +51,30 @@ arrow-schema = "60.2"
 arrow-select = "60.2"
 parquet = { version = "60.2", default-features = false, features = ["arrow", "snap", "brotli", "flate2-zlib-rs", "lz4", "zstd", "base64", "simdutf8"] }
 datafusion = { version = "56.0.0", default-features = false, features = ["parquet", "nested_expressions", "unicode_expressions", "regex_expressions", "datetime_expressions", "compression", "crypto_expressions"] }
-datafusion-catalog = "56.0.0"
 datafusion-common = "56.0.0"
-datafusion-common-runtime = "56.0.0"
 datafusion-datasource = { version = "56.0.0", default-features = false }
 datafusion-execution = "56.0.0"
 datafusion-expr = "56.0.0"
 datafusion-functions = "56.0.0"
-datafusion-functions-nested = "56.0.0"
 datafusion-physical-expr = "56.0.0"
 datafusion-physical-expr-adapter = "56.0.0"
 datafusion-physical-expr-common = "56.0.0"
 datafusion-physical-optimizer = "56.0.0"
 datafusion-physical-plan = "56.0.0"
-datafusion-pruning = "56.0.0"
 
 # Storage & Async
 async-trait = "0.1.89"
 object_store = { version = "0.14.2", default-features = false }
 futures = { version = "0.3.31", default-features = false, features = ["alloc"] }
 tokio = { version = "1.52", default-features = false, features = ["sync", "rt"] }
-tokio-stream = "0.1.17"
 bytes = "1.11.1"
 
 # Sync & Concurrency
 parking_lot = "0.12.5"
 arc-swap = "1.9"
 loom = "0.7.3"
-once_cell = "1.21.4"
 
 # Data Structures & Hashing
-itertools = "0.14.0"
 roaring = "0.11.4"
 memchr = "2.8"
 flatbuffers = "25.2.10"

@@ -1,3 +1,5 @@
+#![allow(clippy::tests_outside_test_module)]
+
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -8,9 +10,7 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field, Schema};
 use parquet::arrow::ArrowWriter;
-use scandal_duckdb::{
-    ConnectionRef, Database, ExtractedValue, QueryResult, register_scandal_functions,
-};
+use scandal_duckdb::{ConnectionRef, Database, ExtractedValue, QueryResult};
 use tempfile::tempdir;
 use vortex::VortexSessionDefault;
 use vortex_array::arrays::{BoolArray, PrimitiveArray, StructArray, VarBinArray};
@@ -147,7 +147,7 @@ fn duckdb_scandal_parquet_vortex_and_duckdb_parity_on_tpch_lineitem() -> VortexR
     let db = Database::open_in_memory()?;
     let conn = db.connect()?;
     conn.query("PRAGMA threads=8;")?;
-    register_scandal_functions(&conn)?;
+    scandal_duckdb::initialize(&db)?;
 
     // 1. Unfiltered SELECT COUNT(*) (tests COLUMN_IDENTIFIER_ROW_ID filtering)
     let ref_total = query_i64(
@@ -202,8 +202,8 @@ fn duckdb_scandal_parquet_vortex_and_duckdb_parity_on_tpch_lineitem() -> VortexR
     if has_db {
         let (db_cnt, db_sum) = query_cnt_sum(&format!(
             "SELECT COUNT(*), CAST(SUM(l_extendedprice * l_discount) AS BIGINT) \
-             FROM scandal_duckdb('{db_path}', 'lineitem', \
-             filter := 'l_shipdate >= 8766 AND l_shipdate < 9131 AND l_discount >= 0.05 AND l_discount <= 0.07 AND l_quantity < 24')"
+             FROM scandal_duckdb('{db_path}', 'lineitem') \
+             WHERE l_shipdate >= 8766 AND l_shipdate < 9131 AND l_discount >= 0.05 AND l_discount <= 0.07 AND l_quantity < 24"
         ))?;
         assert_eq!(db_cnt, ref_cnt);
         assert_eq!(db_sum, ref_sum);
@@ -242,7 +242,7 @@ fn duckdb_scandal_parquet_vortex_and_duckdb_parity_on_tpch_lineitem() -> VortexR
 
     if has_db {
         let db_rev = collect_rev(&rev_sql(&format!(
-            "scandal_duckdb('{db_path}', 'lineitem', filter := 'l_orderkey <= 5000')"
+            "scandal_duckdb('{db_path}', 'lineitem')"
         )))?;
         assert_eq!(db_rev, ref_rev);
     }
@@ -259,7 +259,7 @@ fn duckdb_scandal_duckdb_multi_row_group_codecs_filters_and_live_deletes_parity(
     let db = Database::open(&db_file)?;
     let conn = db.connect()?;
     conn.query("PRAGMA threads=4;")?;
-    register_scandal_functions(&conn)?;
+    scandal_duckdb::initialize(&db)?;
 
     // 260,000 rows -> 3 DuckDB RowGroups (122,880 + 122,880 + 14,240), exercising:
     // BitPacking, ALP floats, DECIMAL(12,2), DATE, BOOLEAN, short inline VARCHAR,
@@ -376,8 +376,8 @@ fn duckdb_scandal_duckdb_multi_row_group_codecs_filters_and_live_deletes_parity(
          ORDER BY id",
     )?;
     let act_filtered = collect_filtered(&format!(
-        "SELECT id, tier, note FROM scandal_duckdb('{db_path}', 'orders_audit',
-             filter := 'id >= 250000 AND code = ''GAMMA'' AND tier <= 5')
+        "SELECT id, tier, note FROM scandal_duckdb('{db_path}', 'orders_audit')
+         WHERE id >= 250000 AND code = 'GAMMA' AND tier <= 5
          ORDER BY id"
     ))?;
     assert!(!exp_filtered.is_empty());
@@ -493,7 +493,7 @@ fn duckdb_scandal_nulls_bool_date32_utf8_large_utf8_parity() -> VortexResult<()>
 
     let db = Database::open_in_memory()?;
     let conn = db.connect()?;
-    register_scandal_functions(&conn)?;
+    scandal_duckdb::initialize(&db)?;
 
     type MixedRow = (
         Option<String>,
@@ -623,7 +623,7 @@ fn duckdb_scandal_float_nan_canonical_filter_parity() -> VortexResult<()> {
 
     let db = Database::open(&db_file)?;
     let conn = db.connect()?;
-    register_scandal_functions(&conn)?;
+    scandal_duckdb::initialize(&db)?;
     conn.query(&format!(
         "CREATE TABLE floats AS SELECT * FROM read_parquet('{}'); CHECKPOINT;",
         pq_file.display()
@@ -638,251 +638,41 @@ fn duckdb_scandal_float_nan_canonical_filter_parity() -> VortexResult<()> {
 
     // DuckDB SQL float semantics (`FloatOrder::Canonical`): NaN == NaN and NaN > +Inf > 10.0,
     // so `WHERE col > 10.0` MUST include both +Inf (id=7) and NaN (id=8).
-    for (sql_pred, push_pred) in [
-        ("x64 > 10.0", "x64 > 10.0"),
-        ("x64 >= 10.0", "x64 >= 10.0"),
-        ("x64 < 10.0", "x64 < 10.0"),
-        ("x64 != 10.0", "x64 != 10.0"),
-        ("x64 = 0.0", "x64 = 0.0"),
-        ("x64 = 'NaN'::DOUBLE", "x64 = NaN"),
-        ("x32 > 10.0", "x32 > 10.0"),
-        ("x32 = 'NaN'::FLOAT", "x32 = NaN"),
+    for sql_pred in [
+        "x64 > 10.0",
+        "x64 >= 10.0",
+        "x64 < 10.0",
+        "x64 != 10.0",
+        "x64 = 0.0",
+        "x64 = 'NaN'::DOUBLE",
+        "x32 > 10.0",
+        "x32 = 'NaN'::FLOAT",
     ] {
         let expected = collect_ids(&format!(
             "SELECT id FROM floats WHERE {sql_pred} ORDER BY id"
         ))?;
         let pq_ids = collect_ids(&format!(
-            "SELECT id FROM scandal_parquet('{}', filter := '{push_pred}') ORDER BY id",
+            "SELECT id FROM scandal_parquet('{}') WHERE {sql_pred} ORDER BY id",
             pq_file.display()
         ))?;
         let vx_ids = collect_ids(&format!(
-            "SELECT id FROM scandal_vortex('{}', filter := '{push_pred}') ORDER BY id",
+            "SELECT id FROM scandal_vortex('{}') WHERE {sql_pred} ORDER BY id",
             vx_file.display()
         ))?;
         let db_ids = collect_ids(&format!(
-            "SELECT id FROM scandal_duckdb('{}', 'floats', filter := '{push_pred}') ORDER BY id",
+            "SELECT id FROM scandal_duckdb('{}', 'floats') WHERE {sql_pred} ORDER BY id",
             db_file.display()
         ))?;
-        assert_eq!(pq_ids, expected, "parquet mismatch on `{push_pred}`");
-        assert_eq!(vx_ids, expected, "vortex mismatch on `{push_pred}`");
-        assert_eq!(db_ids, expected, "duckdb mismatch on `{push_pred}`");
-        if push_pred.ends_with("> 10.0") {
+        assert_eq!(pq_ids, expected, "parquet mismatch on `{sql_pred}`");
+        assert_eq!(vx_ids, expected, "vortex mismatch on `{sql_pred}`");
+        assert_eq!(db_ids, expected, "duckdb mismatch on `{sql_pred}`");
+        if sql_pred.ends_with("> 10.0") {
             assert!(
                 expected.contains(&8),
                 "DuckDB canonical order must include NaN (id=8) for `{sql_pred}`"
             );
         }
     }
-    Ok(())
-}
-
-#[test]
-fn duckdb_scandal_shared_runtime_warm_cache_and_zero_memory_leak() -> VortexResult<()> {
-    let dir = tempdir().map_err(|e| vortex_err!("{e}"))?;
-    let pq_file = dir.path().join("cache_test.parquet");
-
-    let n = 4096usize;
-    let ids: Vec<i64> = (0..n as i64).collect();
-    let vals: Vec<i64> = (0..n as i64).map(|i| i * 3).collect();
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int64, false),
-        Field::new("val", DataType::Int64, false),
-    ]));
-    let batch = RecordBatch::try_new(
-        Arc::clone(&schema),
-        vec![
-            Arc::new(Int64Array::from(ids)),
-            Arc::new(Int64Array::from(vals)),
-        ],
-    )
-    .map_err(|e| vortex_err!("{e}"))?;
-    let file = File::create(&pq_file).map_err(|e| vortex_err!("{e}"))?;
-    let mut writer = ArrowWriter::try_new(file, schema, None).map_err(|e| vortex_err!("{e}"))?;
-    writer.write(&batch).map_err(|e| vortex_err!("{e}"))?;
-    writer.close().map_err(|e| vortex_err!("{e}"))?;
-
-    let db = Database::open_in_memory()?;
-    let conn = db.connect()?;
-    register_scandal_functions(&conn)?;
-
-    // Early drop / cancel: LIMIT 1 should release all in-flight scan reservations;
-    // only S3FifoCache-resident blocks remain until `clear_runtime_caches()`.
-    {
-        let res = conn.query(&format!(
-            "SELECT id, val FROM scandal_parquet('{}') LIMIT 1",
-            pq_file.display()
-        ))?;
-        let rows = collect_rows(res)?;
-        assert_eq!(rows.len(), 1);
-    }
-    let evicted = scandal_duckdb::clear_runtime_caches();
-    assert!(
-        evicted > 0 || scandal_duckdb::shared_accountant().reserved_bytes() == 0,
-        "early LIMIT 1 drop + cache clear must release cached/in-flight reservations"
-    );
-
-    // Cold full scan followed by warm full scan.
-    let cold_row = query_single_row(
-        &conn,
-        &format!(
-            "SELECT COUNT(*), SUM(val) FROM scandal_parquet('{}')",
-            pq_file.display()
-        ),
-    )?;
-    assert_eq!(as_i64(&cold_row[0])?, n as i64);
-
-    let hits_before = scandal_duckdb::runtime_block_cache_stats()
-        .map(|s| s.hits)
-        .unwrap_or(0);
-    let warm_row = query_single_row(
-        &conn,
-        &format!(
-            "SELECT COUNT(*), SUM(val) FROM scandal_parquet('{}')",
-            pq_file.display()
-        ),
-    )?;
-    assert_eq!(as_i64(&warm_row[0])?, n as i64);
-    assert_eq!(as_i64(&warm_row[1])?, as_i64(&cold_row[1])?);
-    let hits_after = scandal_duckdb::runtime_block_cache_stats()
-        .map(|s| s.hits)
-        .unwrap_or(0);
-    assert!(
-        hits_after > hits_before,
-        "warm scan must hit shared S3FifoCache (before={hits_before}, after={hits_after})"
-    );
-    let evicted_after = scandal_duckdb::clear_runtime_caches();
-    assert!(
-        evicted_after > 0 || scandal_duckdb::shared_accountant().reserved_bytes() == 0,
-        "warm scan + cache clear must release cached/in-flight reservations"
-    );
-    Ok(())
-}
-
-#[test]
-fn duckdb_scandal_http_warm_cache_zero_extra_gets() -> VortexResult<()> {
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
-    let dir = tempdir().map_err(|e| vortex_err!("{e}"))?;
-    let pq_file = dir.path().join("http_cache.parquet");
-    let n = 4096usize;
-    let ids: Vec<i64> = (0..n as i64).collect();
-    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
-    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Int64Array::from(ids))])
-        .map_err(|e| vortex_err!("{e}"))?;
-    let file = File::create(&pq_file).map_err(|e| vortex_err!("{e}"))?;
-    let mut writer = ArrowWriter::try_new(file, schema, None).map_err(|e| vortex_err!("{e}"))?;
-    writer.write(&batch).map_err(|e| vortex_err!("{e}"))?;
-    writer.close().map_err(|e| vortex_err!("{e}"))?;
-
-    let payload = Arc::new(std::fs::read(&pq_file).map_err(|e| vortex_err!("{e}"))?);
-    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| vortex_err!("{e}"))?;
-    let addr = listener.local_addr().map_err(|e| vortex_err!("{e}"))?;
-    listener
-        .set_nonblocking(true)
-        .map_err(|e| vortex_err!("{e}"))?;
-
-    let get_count = Arc::new(AtomicUsize::new(0));
-    let stop = Arc::new(AtomicBool::new(false));
-    let server_payload = Arc::clone(&payload);
-    let server_gets = Arc::clone(&get_count);
-    let server_stop = Arc::clone(&stop);
-
-    let handle = std::thread::spawn(move || {
-        while !server_stop.load(Ordering::Relaxed) {
-            match listener.accept() {
-                Ok((mut stream, _)) => {
-                    let _ = stream.set_nonblocking(false);
-                    let mut buf = [0u8; 4096];
-                    let Ok(read_len) = stream.read(&mut buf) else {
-                        continue;
-                    };
-                    let req = String::from_utf8_lossy(&buf[..read_len]);
-                    let first_line = req.lines().next().unwrap_or("");
-                    let is_head = first_line.starts_with("HEAD ");
-                    if !is_head {
-                        server_gets.fetch_add(1, Ordering::Relaxed);
-                    }
-                    let mut range_start = 0usize;
-                    let mut range_end = server_payload.len().saturating_sub(1);
-                    let mut is_range = false;
-                    for line in req.lines() {
-                        let lower = line.to_ascii_lowercase();
-                        if let Some(rest) = lower.strip_prefix("range: bytes=")
-                            && let Some((s, e)) = rest.trim().split_once('-')
-                            && let (Ok(start), Ok(end)) = (s.parse::<usize>(), e.parse::<usize>())
-                        {
-                            range_start = start.min(server_payload.len());
-                            range_end = end.min(server_payload.len().saturating_sub(1));
-                            is_range = true;
-                        }
-                    }
-                    let slice = if is_head || range_start > range_end {
-                        &[][..]
-                    } else {
-                        &server_payload[range_start..=range_end]
-                    };
-                    let header = if is_head {
-                        format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
-                            server_payload.len()
-                        )
-                    } else if is_range {
-                        format!(
-                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
-                            slice.len(),
-                            range_start,
-                            range_end,
-                            server_payload.len()
-                        )
-                    } else {
-                        format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            slice.len()
-                        )
-                    };
-                    let _ = stream.write_all(header.as_bytes());
-                    if !is_head {
-                        let _ = stream.write_all(slice);
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(std::time::Duration::from_millis(2));
-                }
-                Err(_) => break,
-            }
-        }
-    });
-
-    let url = format!("http://{addr}/http_cache.parquet");
-    let db = Database::open_in_memory()?;
-    let conn = db.connect()?;
-    register_scandal_functions(&conn)?;
-
-    let cold = query_single_row(
-        &conn,
-        &format!("SELECT COUNT(*), SUM(id) FROM scandal_parquet('{url}')"),
-    )?;
-    assert_eq!(as_i64(&cold[0])?, n as i64);
-    let cold_gets = get_count.swap(0, Ordering::Relaxed);
-    assert!(cold_gets > 0, "cold HTTP scan must issue GET requests");
-
-    let warm = query_single_row(
-        &conn,
-        &format!("SELECT COUNT(*), SUM(id) FROM scandal_parquet('{url}')"),
-    )?;
-    assert_eq!(as_i64(&warm[0])?, n as i64);
-    assert_eq!(as_i64(&warm[1])?, as_i64(&cold[1])?);
-    let warm_gets = get_count.load(Ordering::Relaxed);
-    assert!(
-        warm_gets < cold_gets,
-        "warm HTTP scan must hit S3FifoCache with fewer GETs than cold (cold={cold_gets}, warm={warm_gets})"
-    );
-    scandal_duckdb::clear_runtime_caches();
-
-    stop.store(true, Ordering::Relaxed);
-    let _ = handle.join();
     Ok(())
 }
 
@@ -949,7 +739,7 @@ fn duckdb_scandal_multi_format_limit_join_and_aggregate_parity() -> VortexResult
 
     let db = Database::open_in_memory()?;
     let conn = db.connect()?;
-    register_scandal_functions(&conn)?;
+    scandal_duckdb::initialize(&db)?;
     conn.query(&format!(
         "CREATE TEMP TABLE native_parity AS SELECT * FROM read_parquet('{}')",
         pq_file.display()
@@ -970,27 +760,13 @@ fn duckdb_scandal_multi_format_limit_join_and_aggregate_parity() -> VortexResult
         ),
     ];
 
-    // 1. `row_limit := 25` pushdown across all 3 formats.
-    let limit_sources = [
-        (
-            "parquet",
-            format!("scandal_parquet('{}', row_limit := 25)", pq_file.display()),
-        ),
-        (
-            "vortex",
-            format!("scandal_vortex('{}', row_limit := 25)", vx_file.display()),
-        ),
-        (
-            "duckdb",
-            format!(
-                "scandal_duckdb('{}', 'parity', row_limit := 25)",
-                db_file.display()
-            ),
-        ),
-    ];
-    for (fmt, src) in &limit_sources {
-        let row = query_single_row(&conn, &format!("SELECT COUNT(*) FROM {src}"))?;
-        assert_eq!(as_i64(&row[0])?, 25, "{fmt} limit := 25 row count mismatch");
+    // 1. LIMIT across all 3 formats.
+    for (fmt, src) in &sources {
+        let row = query_single_row(
+            &conn,
+            &format!("SELECT COUNT(*) FROM (SELECT * FROM {src} LIMIT 25)"),
+        )?;
+        assert_eq!(as_i64(&row[0])?, 25, "{fmt} LIMIT 25 row count mismatch");
     }
 
     // 2. ORDER BY + LIMIT parity.

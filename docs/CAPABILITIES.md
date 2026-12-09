@@ -12,7 +12,7 @@ The scan core in [`crates/scandal`](../crates/scandal) is strictly **sans-IO**: 
 ### Bounded Memory Budgets & Host Pool Accounting
 Rather than unbounded prefetch queues that cause OOMs on wide scans or multi-tenant clusters, every in-flight I/O range and decoded segment is capped by an explicit byte budget (`SegmentBudget`, `crates/scandal/src/budget/`):
 - **Pioneer deadlock-freedom**: the oldest active frontier morsel is guaranteed forward progress even when the budget is saturated.
-- **Host memory-pool accounting**: DataFusion can reserve scan memory in its `MemoryPool` (e.g. `FairSpillPool`) through `DataFusionMemoryAccountant` (`crates/scandal-datafusion/src/runtime.rs`); this is opt-in, via `DataFusionMemoryAccountant::build_runtime` and `ScandalTableConfig::with_runtime`. On DuckDB, `DuckDbAllocator` (`crates/vortex-duckdb/src/allocator.rs`) routes Vortex buffer allocations through DuckDB's buffer allocator. `scandal-duckdb`'s `DuckDbMemoryAccountant` counts `SegmentBudget` reservations but is uncapped (`usize::MAX`) and not tied to DuckDB's `memory_limit`; the scan is bounded by the shared runtime's own `256 MiB` budget.
+- **Host memory-pool accounting**: DataFusion can reserve scan memory in its `MemoryPool` (e.g. `FairSpillPool`) through `DataFusionMemoryAccountant` (`crates/scandal-datafusion/src/runtime.rs`); this is opt-in, via `DataFusionMemoryAccountant::build_runtime` and `ScandalTableConfig::with_runtime`. On DuckDB, `DuckDbAllocator` (`crates/scandal-duckdb/src/allocator.rs`) routes Vortex buffer allocations through DuckDB's buffer allocator. The scan's `SegmentBudget` is its own (per thread, with a floor) and is not tied to DuckDB's `memory_limit`.
 
 ### Shared ScanRuntime, S3-FIFO Block Cache & Detach-on-Retain
 `ScanRuntime` (`crates/scandal/src/runtime/mod.rs`) lets concurrent queries share a single `IoScheduler`, cross-query in-flight range deduplication, and an in-memory block cache (`S3FifoCache`, `crates/scandal/src/budget/s3_fifo.rs`):
@@ -30,7 +30,7 @@ Rather than unbounded prefetch queues that cause OOMs on wide scans or multi-ten
 ### Host VFS & Object-Store Interop
 Because I/O execution sits behind the `HostIoDriver` trait (`crates/scandal/src/host/io_driver.rs`), each host brings its own storage stack, credentials, and VFS:
 - **DataFusion**: bridges `object_store::ObjectStore` (`ObjectStoreDriver`) and local files (`LocalFileDriver`).
-- **DuckDB**: `DuckDbVfs` (`crates/vortex-duckdb/src/native_io.rs`) routes Vortex reads through DuckDB's native `FileSystem` / `httpfs` / S3 credential manager, and `scandal-duckdb` also includes an HTTP/1.1 Range driver (`HttpRangeDriver`).
+- **DuckDB**: `DuckDbVfs` and `DuckDbIo` (`crates/scandal-duckdb/src/native_io.rs`) route every `read_vortex` and `scandal_*` read through DuckDB's native `FileSystem` / `httpfs` / S3 credential manager.
 - **C ABI**: `scandal-ffi` (`crates/scandal-ffi/include/scandal.h`) lets a non-Rust host supply reads through `ScandalIoCallbacks` (`read_range_fn`, `file_size_fn`, `drop_ctx_fn`) passed to `scandal_runtime_with_io_callbacks`, or register local files with `scandal_register_local_file`.
 
 ### GPU-Direct Placement & Split Host/VRAM Budget
@@ -56,7 +56,7 @@ The compiler (`crates/scandal/src/compile/`) normalizes complex boolean predicat
 ### Fused Native Dynamic Runtime Filters
 `DynamicExpression` lets a host engine tighten scan bounds **mid-flight** as hash-join build sides complete or Top-K heaps fill (`crates/scandal/src/plan/`):
 - **DataFusion**: bridges `DynamicFilterPhysicalExpr` directly into `Scan`.
-- **DuckDB**: bridges DuckDB’s `DynamicTableFilterSet` in `vortex-duckdb`.
+- **DuckDB**: bridges DuckDB’s `DynamicTableFilterSet` in `scandal-duckdb`.
 - Prunes `4,194` Vortex zones and `664` Parquet row groups mid-flight across TPC-H SF=1 on S3 (`16.5×` faster / `70×` fewer bytes on a 0.1% selective join).
 
 <picture>
@@ -96,7 +96,7 @@ Fetching cold Bloom filters or secondary indexes on cloud storage can *hurt* lat
 
 ### Zero-Copy Encoding-Preserving Export & Virtual row_idx
 - **DataFusion**: exports Vortex batches to Arrow `RecordBatch` zero-copy with `+0.7%–+4.6%` stream overhead.
-- **DuckDB**: exports Vortex `StructArray` batches directly into DuckDB `DataChunk`s via C++ `ArrayExporter` (`crates/vortex-duckdb/src/exporter/`), preserving `Dictionary`, `Constant`, `RunEnd`, `Sequence`, and zero-copy `StringView` encodings with **zero Arrow detour**.
+- **DuckDB**: exports Vortex `StructArray` batches directly into DuckDB `DataChunk`s via C++ `ArrayExporter` (`crates/scandal-duckdb/src/exporter/`), preserving `Dictionary`, `Constant`, `RunEnd`, `Sequence`, and zero-copy `StringView` encodings with **zero Arrow detour**.
 - **Virtual `row_idx`**: emits file-relative row IDs on demand without decoding unused payload columns, powering late-materialized Top-K and point probes.
 
 ### Zero-Eager-IO Lazy Open & O(K) Struct Pruning
@@ -110,7 +110,7 @@ Fetching cold Bloom filters or secondary indexes on cloud storage can *hurt* lat
 ## Optimizer Rewrites, Deletes, Schema Evolution & Splits
 
 ### Best-First TopK File & Zone Scheduling
-For `ORDER BY col [ASC|DESC] LIMIT K`, the opt-in `TopKZoneOrderRule` (`crates/scandal-datafusion/src/optimizer.rs`) orders files and zones of a `ScandalExec` by extreme min/max stats (the test-only `vortex_opt/topk.rs` path uses the core's `PriorityOrder`), visits the most promising zones first, tightens the dynamic Top-K threshold immediately, and cancels remaining zones (`95%+` zones pruned; up to `12.6×` faster NVMe / `6.3×` S3).
+For `ORDER BY col [ASC|DESC] LIMIT K`, the opt-in `TopKZoneOrderRule` (`crates/scandal-datafusion/src/optimizer.rs`) orders files and zones of a `ScandalExec` by extreme min/max stats, visits the most promising zones first, tightens the dynamic Top-K threshold immediately, and cancels remaining zones (`95%+` zones pruned; up to `12.6×` faster NVMe / `6.3×` S3).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/opt-topk-zone-order-dark.svg">
@@ -119,7 +119,7 @@ For `ORDER BY col [ASC|DESC] LIMIT K`, the opt-in `TopKZoneOrderRule` (`crates/s
 </picture>
 
 ### Zero-IO Metadata & Compressed Aggregate Pushdown
-`AggregatePushdownRule` (DataFusion, opt-in via `register_scandal_rules`; `crates/scandal-datafusion/src/agg_pushdown.rs`) and `aggregate_fn_pushdown` (DuckDB `vortex-duckdb`) push `COUNT(*)`, `COUNT(col)`, `MIN`, `MAX`, `SUM`, and `AVG`, over columns or expressions, directly into the scan:
+`AggregatePushdownRule` (DataFusion, opt-in via `register_scandal_rules`; `crates/scandal-datafusion/src/agg_pushdown.rs`) and `aggregate_fn_pushdown` (DuckDB `read_vortex` in `scandal-duckdb`) push `COUNT(*)`, `COUNT(col)`, `MIN`, `MAX`, `SUM`, and `AVG`, over columns or expressions, directly into the scan:
 - Fully satisfied zones fold directly from exact metadata (`0` data GETs, `0.56 ms` ClickBench `Q0` on 10M-row S3).
 - Partial zones aggregate over compressed buffers without full materialization (`4.5×` NVMe Parquet / `3.3×` NVMe Vortex, `66×` less S3 MiB).
 
@@ -133,7 +133,7 @@ For `ORDER BY col [ASC|DESC] LIMIT K`, the opt-in `TopKZoneOrderRule` (`crates/s
 Constant zones fold to a single group in `0` I/O; dictionary-encoded columns compute `DISTINCT` from dictionary values alone (**0-codes distinct**) and build code-indexed partial group aggregates without decoding strings. In DataFusion the opt-in `AggregatePushdownRule` rewrites single-key `GROUP BY` and `SELECT DISTINCT` onto `ScandalGroupByExec` (`crates/scandal-datafusion/src/group_by_exec.rs`, `Emit::GroupBy`) for any format; it declines grouping sets, `DISTINCT`/ordered aggregates, `FILTER` clauses, deletes, dynamic filters and inexact pushed filters.
 
 ### UNNEST Pushdown
-`Emit::Unnest` pushes list/array unnesting directly into scan workers — wired in DataFusion via the opt-in `ScandalUnnestRule` → `ScandalUnnestExec` (`crates/scandal-datafusion/src/unnest/`, any format) and in DuckDB via `unnest_pushdown.cpp` (`crates/vortex-duckdb/cpp/unnest_pushdown.cpp`). See Panel B of the diagram under [Arbitrary-Depth FieldMask, Dremel Levels & Shredded Variant Pruning](#arbitrary-depth-fieldmask-dremel-levels--shredded-variant-pruning).
+`Emit::Unnest` pushes list/array unnesting directly into scan workers — wired in DataFusion via the opt-in `ScandalUnnestRule` → `ScandalUnnestExec` (`crates/scandal-datafusion/src/unnest/`, any format) and in DuckDB via `unnest_pushdown.cpp` (`crates/scandal-duckdb/cpp/unnest_pushdown.cpp`). See Panel B of the diagram under [Arbitrary-Depth FieldMask, Dremel Levels & Shredded Variant Pruning](#arbitrary-depth-fieldmask-dremel-levels--shredded-variant-pruning).
 
 ### Reverse Scan & Zonemap Sort Elimination
 The core's `OrderMode::Reverse` (`crates/scandal/src/scan/driver.rs`) emits rows last-to-first: children are visited in reverse and each batch is reversed with a `take`, while decoding stays forward. There is no reverse-order encoding canonicalization. In DataFusion, the experimental `ZonemapSortEliminationRule` / `ReverseScanRule` (`crates/scandal-datafusion/src/rules/sort_elim.rs`) remove a sort over a Vortex or Parquet scan when zone statistics prove the zones are monotonic and non-overlapping, switching the scan to `RowOrdered` or `Reverse`. Without proof of order inside each zone they sort each zone batch, and decline when a zone exceeds `262,144` rows. They are installed only by `register_scandal_new_rules`, which only tests call, and are not benchmarked.
