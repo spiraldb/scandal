@@ -23,7 +23,7 @@ use parking_lot::RwLock;
 use rustc_hash::{FxHashMap, FxHashSet};
 use scandal::compile::{CompiledConjunct, DictPushdownEligibility};
 use scandal::host::PartitionStream;
-use scandal::io::ObjectId;
+use scandal::io::{ObjectId, ObjectIdentity};
 use scandal::plan::{ColMask, FieldId, IoCx, Plan, ScanQuery};
 use scandal_parquet::{
     ParquetBloomStore, ParquetPlanBuilder, ParquetSchemaMap, ParquetStatsExtractor,
@@ -278,6 +278,7 @@ pub(super) async fn build_vortex_from_cached(
     decoded_cache: Option<&Arc<RwLock<CachedVortexZoneBounds>>>,
     decoded_zone_stats: Option<&Arc<scandal_vortex::DecodedZoneStatsCache>>,
     object_id: ObjectId,
+    object_identity: ObjectIdentity,
     session: &VortexSession,
     static_conjuncts: &[CompiledConjunct],
     open_conjuncts: &[CompiledConjunct],
@@ -296,6 +297,7 @@ pub(super) async fn build_vortex_from_cached(
             decoded_cache,
             decoded_zone_stats,
             object_id,
+            object_identity,
             session,
             static_conjuncts,
             open_conjuncts,
@@ -401,6 +403,7 @@ pub(super) async fn build_vortex_from_cached(
         object_id,
         next_share_id,
     )
+    .with_object_identity(Some(object_identity))
     .with_target_morsel_rows(target_morsel_rows)
     .with_scan_query(scan_query)
     .with_window_and_state(None, shared_state);

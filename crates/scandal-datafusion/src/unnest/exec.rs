@@ -38,7 +38,7 @@ use rustc_hash::FxHashSet;
 use scandal::compile::Blueprint;
 use scandal::host::PartitionStream;
 use scandal::plan::{Emit, FieldId, FieldPath, UnnestNullHandling, UnnestSpec};
-use scandal::scan::{OrderMode, Scan};
+use scandal::scan::{OrderMode, Scan, ScanOptions};
 use tokio::sync::OnceCell;
 use vortex_array::dtype::DType;
 use vortex_datafusion::_scan_engine::is_infallible;
@@ -295,9 +295,12 @@ impl ScandalUnnestExec {
             })
             .await?;
 
+        let scan_options = ScanOptions::new().with_expected_workers(self.out_partitions);
+        // TODO(coordinator): wire `self.source.kv_cache()` into `ScanOptions::with_kv_cache` once Stage 2A merges:
+        // let scan_options = self.source.kv_cache().map_or(scan_options, |kv| scan_options.with_kv_cache(Arc::clone(kv)));
         let scan = Scan::open_with_scheduler(root_plan, blueprint, scheduler, OrderMode::Unordered)
-            .with_session(self.source.vortex_session().clone())
-            .with_expected_workers(self.out_partitions);
+            .with_options(scan_options)
+            .with_session(self.source.vortex_session().clone());
         if open_dyn_pruned > 0 {
             scan.record_dynamic_zones_pruned(open_dyn_pruned);
         }

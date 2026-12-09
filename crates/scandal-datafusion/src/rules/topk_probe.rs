@@ -556,95 +556,101 @@ async fn hydrate_deferred_columns_via_random_probe(
     let sess = probe_source.vortex_session().clone();
     let cached_files = probe_source.cached_metadata().cloned();
 
-    let open_futs = obj_specs
-        .into_iter()
-        .enumerate()
-        .map(|(file_idx, (obj_id, file_len))| {
-            let sched = Arc::clone(&scheduler);
-            let pmp = Arc::clone(&pump);
-            let s = sess.clone();
-            let cached_item = cached_files
-                .as_ref()
-                .and_then(|arr| arr.get(file_idx).cloned());
-            async move {
-                match fmt {
-                    ScandalFormat::Parquet => {
-                        let builder = ParquetPlanBuilder::new(s.clone(), obj_id)
-                            .with_file_len(file_len.unwrap_or(0))
-                            .with_target_morsel_rows(Some(1));
-                        if let Some(CachedFileMetadata::Parquet {
-                            metadata,
-                            schema_map,
-                        }) = cached_item
-                        {
-                            builder
-                                .build_with_schema_map(metadata, schema_map)
-                                .map_err(vortex_to_df_err)
-                        } else {
-                            let scope = sched.scope();
-                            let mut io_sess = sched.session(&scope);
-                            let mut io_cx = IoCx::new(&sched, &mut io_sess, Some(&scope));
-                            drive_with_pump(
-                                builder.open_pruned(
-                                    file_len.unwrap_or(0),
-                                    &ColMask::all(),
-                                    &[],
-                                    &mut io_cx,
-                                ),
-                                &pmp,
-                            )
-                            .await
-                            .map_err(vortex_to_df_err)
-                        }
-                    }
-                    ScandalFormat::Vortex => {
-                        if let Some(CachedFileMetadata::Vortex {
-                            footer,
-                            zone_segments,
-                            decoded_zone_stats,
-                            ..
-                        }) = cached_item
-                        {
-                            let registry = VortexLowererRegistry::with_builtins();
-                            let shared_state = Arc::new(
-                                VortexSharedState::with_preloaded_segments(
-                                    (*zone_segments).clone(),
+    let open_futs =
+        obj_specs
+            .into_iter()
+            .enumerate()
+            .map(|(file_idx, (obj_id, file_len, obj_ident))| {
+                let sched = Arc::clone(&scheduler);
+                let pmp = Arc::clone(&pump);
+                let s = sess.clone();
+                let cached_item = cached_files
+                    .as_ref()
+                    .and_then(|arr| arr.get(file_idx).cloned());
+                async move {
+                    match fmt {
+                        ScandalFormat::Parquet => {
+                            let builder = ParquetPlanBuilder::new(s.clone(), obj_id)
+                                .with_object_identity(obj_ident)
+                                .with_file_len(file_len.unwrap_or(0))
+                                .with_target_morsel_rows(Some(1));
+                            if let Some(CachedFileMetadata::Parquet {
+                                metadata,
+                                schema_map,
+                            }) = cached_item
+                            {
+                                builder
+                                    .build_with_schema_map(metadata, schema_map)
+                                    .map_err(vortex_to_df_err)
+                            } else {
+                                let scope = sched.scope();
+                                let mut io_sess = sched.session(&scope);
+                                let mut io_cx = IoCx::new(&sched, &mut io_sess, Some(&scope));
+                                drive_with_pump(
+                                    builder.open_pruned(
+                                        file_len.unwrap_or(0),
+                                        &ColMask::all(),
+                                        &[],
+                                        &mut io_cx,
+                                    ),
+                                    &pmp,
                                 )
-                                .with_zone_stats_cache(Arc::clone(&decoded_zone_stats))
-                                .with_defer_canonical(true),
-                            );
-                            let segments: Arc<dyn SegmentSource> =
-                                Arc::new(UnreachableVortexSegSource);
-                            let cx = VortexLowerCx::new(
-                                &registry,
-                                segments,
-                                Arc::clone(footer.segment_map()),
-                                &s,
-                                obj_id,
-                                Arc::new(AtomicU64::new(1)),
-                            )
-                            .with_window_and_state(None, shared_state);
-                            registry
-                                .lower(footer.layout(), &cx)
+                                .await
                                 .map_err(vortex_to_df_err)
-                        } else {
-                            let scope = sched.scope();
-                            let mut io_sess = sched.session(&scope);
-                            let mut io_cx = IoCx::new(&sched, &mut io_sess, Some(&scope));
-                            let builder = VortexPlanBuilder::new(s.clone(), obj_id);
-                            let (_, plan) =
-                                drive_with_pump(builder.open_sans_io(file_len, &mut io_cx), &pmp)
-                                    .await
-                                    .map_err(vortex_to_df_err)?;
-                            Ok(plan)
+                            }
                         }
+                        ScandalFormat::Vortex => {
+                            if let Some(CachedFileMetadata::Vortex {
+                                footer,
+                                zone_segments,
+                                decoded_zone_stats,
+                                ..
+                            }) = cached_item
+                            {
+                                let registry = VortexLowererRegistry::with_builtins();
+                                let shared_state = Arc::new(
+                                    VortexSharedState::with_preloaded_segments(
+                                        (*zone_segments).clone(),
+                                    )
+                                    .with_zone_stats_cache(Arc::clone(&decoded_zone_stats))
+                                    .with_defer_canonical(true),
+                                );
+                                let segments: Arc<dyn SegmentSource> =
+                                    Arc::new(UnreachableVortexSegSource);
+                                let cx = VortexLowerCx::new(
+                                    &registry,
+                                    segments,
+                                    Arc::clone(footer.segment_map()),
+                                    &s,
+                                    obj_id,
+                                    Arc::new(AtomicU64::new(1)),
+                                )
+                                .with_object_identity(Some(obj_ident))
+                                .with_window_and_state(None, shared_state);
+                                registry
+                                    .lower(footer.layout(), &cx)
+                                    .map_err(vortex_to_df_err)
+                            } else {
+                                let scope = sched.scope();
+                                let mut io_sess = sched.session(&scope);
+                                let mut io_cx = IoCx::new(&sched, &mut io_sess, Some(&scope));
+                                let builder = VortexPlanBuilder::new(s.clone(), obj_id)
+                                    .with_object_identity(obj_ident);
+                                let (_, plan) = drive_with_pump(
+                                    builder.open_sans_io(file_len, &mut io_cx),
+                                    &pmp,
+                                )
+                                .await
+                                .map_err(vortex_to_df_err)?;
+                                Ok(plan)
+                            }
+                        }
+                        other => Err(DataFusionError::Internal(format!(
+                            "Unsupported ScandalFormat {other:?} in ScandalProbeHydrateExec"
+                        ))),
                     }
-                    other => Err(DataFusionError::Internal(format!(
-                        "Unsupported ScandalFormat {other:?} in ScandalProbeHydrateExec"
-                    ))),
                 }
-            }
-        });
+            });
     let file_plans = try_join_all(open_futs).await?;
 
     let pre_open_metrics = pump.metrics();

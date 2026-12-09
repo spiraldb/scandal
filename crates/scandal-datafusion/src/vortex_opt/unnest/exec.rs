@@ -92,6 +92,7 @@ use vortex_utils::parallelism::get_available_parallelism;
 
 use super::super::open_vortex_file_for_opt;
 use super::super::resolve_store_and_caches;
+use crate::provider::object_identity_from_meta;
 use datafusion_datasource::file::FileSource as _;
 use vortex_datafusion::_scan_engine::CacheScope;
 use vortex_datafusion::_scan_engine::FilePruner;
@@ -716,11 +717,12 @@ async fn init_shared_unnest_scan(
                 vxf.scan_file().segments,
             );
             let mut plan = query_plan
-                .lower_file_with_selection(
+                .lower_file_with_selection_and_identity(
                     &vxf,
                     vxf.session(),
                     segment_source,
                     object_id,
+                    Some(object_identity_from_meta(&file.object_meta)),
                     None,
                     SelectionDeletes::KeepAll,
                     shared_state,
@@ -1082,11 +1084,12 @@ async fn open_per_file_worker(
     let is_full_file = row_range.is_none();
 
     let mut plan = query_plan
-        .lower_file_with_selection(
+        .lower_file_with_selection_and_identity(
             &vxf,
             vxf.session(),
             segment_source,
             file_io.object_id,
+            Some(object_identity_from_meta(&file.object_meta)),
             row_range,
             SelectionDeletes::KeepAll,
             shared_state,

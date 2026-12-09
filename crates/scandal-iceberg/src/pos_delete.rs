@@ -9,7 +9,75 @@ use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, IntoArray};
 use vortex_error::VortexResult;
 
+use scandal::cache::{CanonicalFingerprint, PlanCacheIdentity};
+use scandal::io::ObjectIdentity;
 use scandal::plan::{DeleteSource, IoCx, RowSet};
+
+/// Physical storage identity of an Iceberg v2 positional-delete file or v3 Puffin Deletion Vector blob.
+///
+/// Requires a non-empty version token on [`Self::object`] (`has_version_token()`) to participate in
+/// KV caching; unversioned delete files fail closed (`cache_digest() == None`) so mutable paths can
+/// never serve stale delete masks.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct DeleteFileIdentity {
+    /// Storage object identity (`location` + version/ETag/size token).
+    pub object: ObjectIdentity,
+    /// Optional Puffin DV blob `(offset, length)` slice within `object` (`None` for whole-file v2
+    /// positional delete files).
+    pub blob_range: Option<(u64, u32)>,
+}
+
+impl DeleteFileIdentity {
+    /// Creates a [`DeleteFileIdentity`] for a whole-object v2 positional-delete file.
+    #[must_use]
+    pub const fn whole_file(object: ObjectIdentity) -> Self {
+        Self {
+            object,
+            blob_range: None,
+        }
+    }
+
+    /// Creates a [`DeleteFileIdentity`] for an Iceberg v3 Puffin DV blob at `[offset..offset + length)`.
+    #[must_use]
+    pub const fn puffin_blob(object: ObjectIdentity, offset: u64, length: u32) -> Self {
+        Self {
+            object,
+            blob_range: Some((offset, length)),
+        }
+    }
+
+    /// Computes a deterministic 32-byte digest for this delete file/blob, returning `None`
+    /// (fail-closed) if `object` lacks a non-empty version token.
+    #[must_use]
+    pub fn digest(&self) -> Option<[u8; 32]> {
+        let mut extra = Vec::with_capacity(13);
+        let row_range = match self.blob_range {
+            None => {
+                extra.push(0u8);
+                0..0
+            }
+            Some((offset, length)) => {
+                extra.push(1u8);
+                extra.extend_from_slice(&offset.to_le_bytes());
+                extra.extend_from_slice(&length.to_le_bytes());
+                offset..offset.saturating_add(u64::from(length))
+            }
+        };
+        let plan_id = PlanCacheIdentity::new("iceberg.delete", self.object.clone(), row_range)
+            .with_extra(extra);
+        if !plan_id.has_version_token() {
+            return None;
+        }
+        Some(plan_id.fingerprint_bytes())
+    }
+}
+
+#[derive(Clone, Debug)]
+enum DeleteCacheOrigin {
+    PreloadedRowSet,
+    Files(Arc<[DeleteFileIdentity]>),
+    Unidentifiable,
+}
 
 /// Iceberg positional `DeleteSource` supporting both pre-loaded `initial_mask` (0 I/O)
 /// and lazy post-pruning `fetch_deleted` over sorted v2 positional delete lists.
@@ -18,20 +86,24 @@ pub struct PosDeleteSource {
     initial: Option<RowSet>,
     sorted_positions: Vec<u64>,
     fetch_calls: Arc<AtomicUsize>,
+    cache_origin: DeleteCacheOrigin,
 }
 
 impl PosDeleteSource {
-    /// Creates a pre-loaded `PosDeleteSource` (e.g., from a Puffin DV) with 0 I/O.
+    /// Creates a pre-loaded `PosDeleteSource` (e.g., from an in-memory `RowSet` or Puffin DV) with 0 I/O.
     #[must_use]
     pub fn preloaded(mask: RowSet) -> Self {
         Self {
             initial: Some(mask),
             sorted_positions: Vec::new(),
             fetch_calls: Arc::new(AtomicUsize::new(0)),
+            cache_origin: DeleteCacheOrigin::PreloadedRowSet,
         }
     }
 
-    /// Creates a lazy `PosDeleteSource` backed by sorted v2 positional delete ordinals.
+    /// Creates a lazy `PosDeleteSource` backed by sorted v2 positional delete ordinals without
+    /// attached file version metadata (fails closed with `cache_digest() == None` unless
+    /// [`Self::with_delete_files`] or [`Self::with_unidentifiable`] is configured).
     #[must_use]
     pub fn lazy_sorted(mut sorted_positions: Vec<u64>, fetch_calls: Arc<AtomicUsize>) -> Self {
         sorted_positions.sort_unstable();
@@ -40,7 +112,33 @@ impl PosDeleteSource {
             initial: None,
             sorted_positions,
             fetch_calls,
+            cache_origin: DeleteCacheOrigin::Unidentifiable,
         }
+    }
+
+    /// Attaches one or more physical [`DeleteFileIdentity`] descriptors (e.g. v2 positional delete
+    /// files or a v3 Puffin DV blob). If `files` is empty or any entry lacks a version token,
+    /// [`DeleteSource::cache_digest`] fails closed (`None`).
+    #[must_use]
+    pub fn with_delete_files(
+        mut self,
+        files: impl IntoIterator<Item = DeleteFileIdentity>,
+    ) -> Self {
+        let collected: Vec<DeleteFileIdentity> = files.into_iter().collect();
+        self.cache_origin = if collected.is_empty() {
+            DeleteCacheOrigin::Unidentifiable
+        } else {
+            DeleteCacheOrigin::Files(Arc::from(collected))
+        };
+        self
+    }
+
+    /// Explicitly marks this delete source as unidentifiable so [`DeleteSource::cache_digest`]
+    /// fails closed (`None`).
+    #[must_use]
+    pub fn with_unidentifiable(mut self) -> Self {
+        self.cache_origin = DeleteCacheOrigin::Unidentifiable;
+        self
     }
 
     /// Returns how many times `fetch_deleted` was invoked.
@@ -73,6 +171,35 @@ impl DeleteSource for PosDeleteSource {
         }
         let out = RowSet::from_indices(deleted);
         Box::pin(async move { Ok(out) })
+    }
+
+    fn cache_digest(&self) -> Option<[u8; 32]> {
+        match &self.cache_origin {
+            DeleteCacheOrigin::Unidentifiable => None,
+            DeleteCacheOrigin::PreloadedRowSet => {
+                let mask = self.initial.as_ref()?;
+                Some(CanonicalFingerprint::delete_rowset_digest(mask, false))
+            }
+            DeleteCacheOrigin::Files(files) => {
+                let mut iter = files.iter();
+                let first = iter.next()?.digest()?;
+                let mut acc = PlanCacheIdentity::new(
+                    "iceberg.pos_deletes",
+                    ObjectIdentity::versioned("iceberg://pos_deletes", "v1"),
+                    0..u64::try_from(files.len()).unwrap_or(u64::MAX),
+                )
+                .with_delete_digest(first);
+                for f in iter {
+                    acc = acc.with_delete_digest(f.digest()?);
+                }
+                if let Some(mask) = &self.initial {
+                    acc = acc.with_delete_digest(CanonicalFingerprint::delete_rowset_digest(
+                        mask, false,
+                    ));
+                }
+                Some(acc.fingerprint_bytes())
+            }
+        }
     }
 }
 

@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::Context;
 use std::task::Poll;
 
+use crate::provider::object_identity_from_meta;
 use arrow_array::RecordBatch;
 use arrow_schema::Field;
 use arrow_schema::SchemaRef;
@@ -52,7 +53,7 @@ use scandal::ScanV3SessionExt;
 use scandal::budget::SegmentBudget;
 use scandal::host::VortexReadAtDriver;
 use scandal::io::IoScheduler;
-use scandal::io::ObjectId;
+use scandal::io::{ObjectId, ObjectIdentity};
 use scandal::plan::Plan;
 use scandal::scan::OrderMode;
 use scandal::scan::PriorityOrder;
@@ -805,13 +806,14 @@ async fn init_single_file_table_scan(
 
     let canonical_slots = Arc::clone(shared_state.canonical_slots());
     let plan = query_plan
-        .lower_file(
+        .lower_file_with_selection_and_identity(
             &vxf,
             vxf.session(),
             segment_source,
             object_id,
+            Some(object_identity_from_meta(&file.object_meta)),
             None,
-            None,
+            SelectionDeletes::KeepAll,
             shared_state,
         )
         .map_err(|e| exec_datafusion_err!("Failed to lower Vortex Scan v3 plan: {e}"))?;
@@ -1002,6 +1004,7 @@ async fn init_multi_file_table_scan(
             opener.session.clone(),
             Arc::clone(&query_plan),
         )
+        .with_object_identity(object_identity_from_meta(&pfile.object_meta))
         .with_known_file_size(Some(pfile.object_meta.size))
         .with_cached_footer(footer);
         if let Some(pruner) = watching_pruner {
@@ -1147,6 +1150,7 @@ where
 pub(crate) struct ScanV3Request<F> {
     pub(crate) vxf: VortexFile,
     pub(crate) file_io: Arc<SharedV3FileIo>,
+    pub(crate) object_identity: Option<ObjectIdentity>,
     pub(crate) segment_source: Arc<dyn SegmentSource>,
     pub(crate) shared_state: Arc<VortexSharedState>,
     pub(crate) query_plan: Arc<VortexQueryPlan>,
@@ -1214,11 +1218,12 @@ where
     let query_plan = req.query_plan;
 
     let canonical_slots = Arc::clone(req.shared_state.canonical_slots());
-    let plan = query_plan.lower_file_with_selection(
+    let plan = query_plan.lower_file_with_selection_and_identity(
         &req.vxf,
         req.vxf.session(),
         req.segment_source,
         object_id,
+        req.object_identity,
         req.row_range,
         selection_deletes,
         req.shared_state,

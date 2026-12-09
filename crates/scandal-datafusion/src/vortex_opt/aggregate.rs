@@ -8,6 +8,7 @@ use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
 
+use crate::provider::object_identity_from_meta;
 use arrow_array::ArrayRef as ArrowArrayRef;
 use arrow_array::Int64Array;
 use arrow_array::RecordBatch;
@@ -1095,11 +1096,12 @@ async fn execute_partition_aggregates(
 
         let is_full_file = row_range.is_none();
         let mut plan = query_plan
-            .lower_file_with_selection(
+            .lower_file_with_selection_and_identity(
                 &vxf,
                 vxf.session(),
                 segment_source,
                 file_io.object_id,
+                Some(object_identity_from_meta(&file.object_meta)),
                 row_range,
                 SelectionDeletes::KeepAll,
                 shared_state,
@@ -1743,11 +1745,12 @@ async fn next_group_by_batch(
 
         let is_full_file = row_range.is_none();
         let mut plan = query_plan
-            .lower_file_with_selection(
+            .lower_file_with_selection_and_identity(
                 &vxf,
                 vxf.session(),
                 segment_source,
                 file_io.object_id,
+                Some(object_identity_from_meta(&file.object_meta)),
                 row_range,
                 SelectionDeletes::KeepAll,
                 shared_state,

@@ -26,10 +26,11 @@ use vortex_arrow::ArrowSessionExt;
 use vortex_error::{VortexError, VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
 
+use scandal::cache::PlanCacheIdentity;
 use scandal::compile::CompiledConjunct;
 use scandal::io::{
-    ByteRead, IoScheduler, IoScope, IoSession, ObjectId, Priority, ReadBatchBuilder, ReadBatchStep,
-    ReadTarget,
+    ByteRead, IoScheduler, IoScope, IoSession, ObjectId, ObjectIdentity, Priority,
+    ReadBatchBuilder, ReadBatchStep, ReadTarget,
 };
 use scandal::plan::{ColMask, FieldId, IoCx, LazyNode, Plan};
 
@@ -969,6 +970,7 @@ impl ParquetMetadataLoader {
 #[derive(Debug)]
 pub struct ParquetLazyFileNode {
     loader: ParquetMetadataLoader,
+    object_identity: Option<ObjectIdentity>,
     row_count: u64,
     dtype: DType,
     conjuncts: Arc<[CompiledConjunct]>,
@@ -987,11 +989,26 @@ impl ParquetLazyFileNode {
     ) -> Self {
         Self {
             loader,
+            object_identity: None,
             row_count,
             dtype,
             conjuncts,
             session,
         }
+    }
+
+    /// Attaches a physical storage [`ObjectIdentity`] for KV caching across lazy file opens.
+    #[must_use]
+    pub fn with_object_identity(mut self, identity: ObjectIdentity) -> Self {
+        self.object_identity = Some(identity);
+        self
+    }
+
+    /// Attaches an optional physical storage [`ObjectIdentity`] for KV caching.
+    #[must_use]
+    pub fn with_object_identity_opt(mut self, identity: Option<ObjectIdentity>) -> Self {
+        self.object_identity = identity;
+        self
     }
 }
 
@@ -1002,6 +1019,11 @@ impl LazyNode for ParquetLazyFileNode {
 
     fn dtype(&self) -> &DType {
         &self.dtype
+    }
+
+    fn cache_identity(&self) -> Option<PlanCacheIdentity> {
+        let object = self.object_identity.clone()?;
+        Some(PlanCacheIdentity::new("parquet", object, 0..self.row_count))
     }
 
     fn expand(
@@ -1038,7 +1060,13 @@ impl LazyNode for ParquetLazyFileNode {
                 .loader
                 .load_pruned(&cols, &self.conjuncts, &self.session, &mut sub_io)
                 .await?;
+            let resolved_identity = self.object_identity.clone().or_else(|| {
+                scheduler
+                    .registration(self.loader.object_id)
+                    .map(|spec| spec.identity)
+            });
             ParquetPlanBuilder::new(self.session.clone(), self.loader.object_id)
+                .with_object_identity_opt(resolved_identity)
                 .with_file_len(self.loader.file_len)
                 .with_surviving_row_groups(surviving_rgs)
                 .with_conjuncts(self.conjuncts.to_vec())

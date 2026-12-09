@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::UNIX_EPOCH;
 
 use arrow_schema::{Schema, SchemaRef};
 use async_trait::async_trait;
@@ -12,19 +13,19 @@ use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
 use datafusion::physical_plan::ExecutionPlan;
 use futures::StreamExt;
 use futures::future::try_join_all;
+use object_store::ObjectMeta;
 use object_store::ObjectStore;
-use object_store::ObjectStoreExt;
 use object_store::path::Path as ObjectPath;
 use parking_lot::RwLock;
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::file::metadata::ParquetMetaData;
 use rustc_hash::FxHashMap;
-use scandal::ScanRuntime;
 use scandal::budget::SegmentBudget;
 use scandal::compile::{EvidenceEvaluator, ZoneStats};
 use scandal::host::{IoPumpMode, SharedIoPump};
-use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectId};
+use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity};
 use scandal::plan::{FieldId, IoCx, SortOrder};
+use scandal::{ScanKvCache, ScanRuntime};
 use scandal_parquet::{ParquetMetadataLoader, ParquetSchemaMap};
 use scandal_vortex::VortexPlanBuilder;
 use vortex::VortexSessionDefault;
@@ -154,7 +155,66 @@ impl ScandalFormat {
     }
 }
 
-/// Object-store entry `(path, optional known byte size)` registered with [`ScandalTableProvider`].
+/// Constructs a versioned [`ObjectIdentity`] from an `object_store` [`ObjectMeta`].
+///
+/// Prefers `e_tag` and/or `version` when present, falling back to `last_modified` + `size` so
+/// immutable/versioned objects carry a deterministic version token for `ScanKvCache`.
+#[must_use]
+pub(crate) fn object_identity_from_meta(meta: &ObjectMeta) -> ObjectIdentity {
+    let etag = meta.e_tag.as_deref().filter(|s| !s.is_empty());
+    let ver = meta.version.as_deref().filter(|s| !s.is_empty());
+    let token = match (etag, ver) {
+        (Some(e), Some(v)) => format!("etag:{e}:ver:{v}:sz:{}", meta.size),
+        (Some(e), None) => format!("etag:{e}:sz:{}", meta.size),
+        (None, Some(v)) => format!("ver:{v}:sz:{}", meta.size),
+        (None, None) => format!(
+            "lm:{}:{}:sz:{}",
+            meta.last_modified.timestamp(),
+            meta.last_modified.timestamp_subsec_nanos(),
+            meta.size
+        ),
+    };
+    ObjectIdentity::versioned(meta.location.as_ref(), token)
+}
+
+/// Constructs a versioned [`ObjectIdentity`] from a local filesystem [`std::fs::Metadata`].
+///
+/// Falls back to an unversioned [`ObjectIdentity::named`] (fail-closed under `CostBenefitPolicy`)
+/// if the platform filesystem does not report `modified()` timestamps.
+#[must_use]
+pub(crate) fn object_identity_from_local_metadata(
+    path: &Path,
+    meta: &std::fs::Metadata,
+) -> ObjectIdentity {
+    let loc = path.to_string_lossy();
+    let len = meta.len();
+    match meta.modified() {
+        Ok(mtime) => {
+            let token = match mtime.duration_since(UNIX_EPOCH) {
+                Ok(d) => format!("mtime:{}:{}:len:{len}", d.as_secs(), d.subsec_nanos()),
+                Err(pre) => {
+                    let d = pre.duration();
+                    format!("mtime:-{}:{}:len:{len}", d.as_secs(), d.subsec_nanos())
+                }
+            };
+            ObjectIdentity::versioned(loc.as_ref(), token)
+        }
+        Err(_) => ObjectIdentity::named(loc.as_ref()),
+    }
+}
+
+/// Inspects `std::fs::metadata(path)` to build a versioned [`ObjectIdentity`] for a local file,
+/// falling back to [`ObjectIdentity::named`] if metadata lookup fails.
+#[must_use]
+pub(crate) fn local_file_object_identity(path: &Path) -> ObjectIdentity {
+    match std::fs::metadata(path) {
+        Ok(meta) => object_identity_from_local_metadata(path, &meta),
+        Err(_) => ObjectIdentity::named(path.to_string_lossy().as_ref()),
+    }
+}
+
+/// Object-store entry `(path, optional known byte size, optional version token)` registered with
+/// [`ScandalTableProvider`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScandalObjectEntry {
     /// Object path inside the backing `ObjectStore`.
@@ -162,6 +222,9 @@ pub struct ScandalObjectEntry {
     /// Optional known object byte size (avoids a `HEAD` round-trip on Parquet open and turns
     /// Vortex `Suffix` tail reads into exact `Range` reads).
     pub size: Option<u64>,
+    /// Optional generation / version token (e.g. `e_tag` or `last_modified + size` from
+    /// [`ObjectMeta`]) enabling fail-closed [`ScanKvCache`] reuse.
+    pub version: Option<Arc<str>>,
 }
 
 impl ScandalObjectEntry {
@@ -171,6 +234,7 @@ impl ScandalObjectEntry {
         Self {
             path: path.into(),
             size: None,
+            version: None,
         }
     }
 
@@ -180,7 +244,48 @@ impl ScandalObjectEntry {
         Self {
             path: path.into(),
             size: Some(size),
+            version: None,
         }
+    }
+
+    /// Attaches an explicit object version token (e.g. `ETag` or generation ID) for KV caching.
+    #[must_use]
+    pub fn with_version(mut self, version: impl Into<Arc<str>>) -> Self {
+        self.version = Some(version.into());
+        self
+    }
+
+    /// Constructs a [`ScandalObjectEntry`] capturing both `size` and version token from [`ObjectMeta`].
+    #[must_use]
+    pub fn from_object_meta(meta: &ObjectMeta) -> Self {
+        let id = object_identity_from_meta(meta);
+        Self {
+            path: meta.location.clone(),
+            size: Some(meta.size),
+            version: id.version,
+        }
+    }
+
+    /// Converts this entry into a core [`ObjectIdentity`] (versioned when `self.version` is
+    /// populated, or unversioned fail-closed [`ObjectIdentity::named`] otherwise).
+    #[must_use]
+    pub fn object_identity(&self) -> ObjectIdentity {
+        match self.version.as_ref().filter(|v| !v.is_empty()) {
+            Some(ver) => ObjectIdentity::versioned(self.path.as_ref(), Arc::clone(ver)),
+            None => ObjectIdentity::named(self.path.as_ref()),
+        }
+    }
+}
+
+impl From<ObjectMeta> for ScandalObjectEntry {
+    fn from(meta: ObjectMeta) -> Self {
+        Self::from_object_meta(&meta)
+    }
+}
+
+impl From<&ObjectMeta> for ScandalObjectEntry {
+    fn from(meta: &ObjectMeta) -> Self {
+        Self::from_object_meta(meta)
     }
 }
 
@@ -320,6 +425,8 @@ pub struct ScandalTableConfig {
     pub has_deletes: bool,
     /// Optional per-zone Split-Block Bloom Filter secondary index for Vortex tables (`RuntimeBloomFilterPushdown`).
     pub vortex_bloom_index: Option<Arc<crate::rules::VortexZoneBloomIndex>>,
+    /// Optional pluggable scan result KV cache forwarded directly to core `scandal`.
+    pub kv_cache: Option<Arc<ScanKvCache>>,
 }
 
 impl Default for ScandalTableConfig {
@@ -340,6 +447,7 @@ impl Default for ScandalTableConfig {
             duckdb_table: None,
             has_deletes: false,
             vortex_bloom_index: None,
+            kv_cache: None,
         }
     }
 }
@@ -447,6 +555,19 @@ impl ScandalTableConfig {
     ) -> Self {
         self.vortex_bloom_index = Some(index);
         self
+    }
+
+    /// Attaches a pluggable [`ScanKvCache`] forwarded directly to core `scandal` scan execution.
+    #[must_use]
+    pub fn with_kv_cache(mut self, kv_cache: Arc<ScanKvCache>) -> Self {
+        self.kv_cache = Some(kv_cache);
+        self
+    }
+
+    /// Returns the attached [`ScanKvCache`], if configured.
+    #[must_use]
+    pub const fn kv_cache(&self) -> Option<&Arc<ScanKvCache>> {
+        self.kv_cache.as_ref()
     }
 
     /// Effective `CoalesceConfig` for `storage`.
@@ -699,18 +820,7 @@ impl ScandalTableProvider {
 
         let resolved_futs = raw_entries.into_iter().map(|entry| {
             let st = Arc::clone(&store);
-            async move {
-                match entry.size {
-                    Some(_) => Ok::<ScandalObjectEntry, DataFusionError>(entry),
-                    None => {
-                        let meta = st
-                            .head(&entry.path)
-                            .await
-                            .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                        Ok(ScandalObjectEntry::with_size(entry.path, meta.size))
-                    }
-                }
-            }
+            async move { resolve_entry_size(&st, entry).await }
         });
         let entries = try_join_all(resolved_futs).await?;
         let total_bytes: u64 = entries.iter().filter_map(|e| e.size).sum();
@@ -735,7 +845,7 @@ impl ScandalTableProvider {
         while let Some(item) = list_stream.next().await {
             let meta = item.map_err(|e| DataFusionError::External(Box::new(e)))?;
             if meta.location.as_ref().ends_with(&ext) {
-                entries.push(ScandalObjectEntry::with_size(meta.location, meta.size));
+                entries.push(ScandalObjectEntry::from_object_meta(&meta));
             }
         }
         entries.sort_by(|a, b| a.path.as_ref().cmp(b.path.as_ref()));
@@ -1009,163 +1119,172 @@ impl ScandalTableProvider {
         let cache_meta = config.cache_metadata;
         let _ = is_cloud;
 
-        let inspect_futs = obj_specs
-            .iter()
-            .enumerate()
-            .map(|(idx, &(obj_id, file_len))| {
-                let sched = Arc::clone(&scheduler);
-                let pmp = Arc::clone(&pump);
-                let sess = session.clone();
-                #[cfg(feature = "duckdb")]
-                let duck_tbl = duckdb_table_opt.clone();
-                async move {
-                    let io_scope = sched.scope();
-                    let mut io_session = sched.session(&io_scope);
-                    let mut io_cx = IoCx::new(&sched, &mut io_session, Some(&io_scope));
-                    match format {
-                        ScandalFormat::Parquet => {
-                            let len = file_len.unwrap_or(0);
-                            let loader = ParquetMetadataLoader::new(obj_id, len);
-                            let base_meta = drive_with_pump(loader.load_footer(&mut io_cx), &pmp)
-                                .await
-                                .map_err(vortex_to_df_err)?;
-                            let rows = (0..base_meta.num_row_groups())
-                                .map(|rg| {
-                                    u64::try_from(base_meta.row_group(rg).num_rows()).unwrap_or(0)
-                                })
-                                .sum::<u64>();
+        let inspect_futs =
+            obj_specs
+                .iter()
+                .enumerate()
+                .map(|(idx, &(obj_id, file_len, ref obj_ident))| {
+                    let sched = Arc::clone(&scheduler);
+                    let pmp = Arc::clone(&pump);
+                    let sess = session.clone();
+                    let obj_ident = obj_ident.clone();
+                    #[cfg(feature = "duckdb")]
+                    let duck_tbl = duckdb_table_opt.clone();
+                    async move {
+                        let io_scope = sched.scope();
+                        let mut io_session = sched.session(&io_scope);
+                        let mut io_cx = IoCx::new(&sched, &mut io_session, Some(&io_scope));
+                        match format {
+                            ScandalFormat::Parquet => {
+                                let len = file_len.unwrap_or(0);
+                                let loader = ParquetMetadataLoader::new(obj_id, len);
+                                let base_meta =
+                                    drive_with_pump(loader.load_footer(&mut io_cx), &pmp)
+                                        .await
+                                        .map_err(vortex_to_df_err)?;
+                                let rows = (0..base_meta.num_row_groups())
+                                    .map(|rg| {
+                                        u64::try_from(base_meta.row_group(rg).num_rows())
+                                            .unwrap_or(0)
+                                    })
+                                    .sum::<u64>();
 
-                            let final_meta = if cache_meta && base_meta.num_row_groups() > 0 {
-                                let all_rgs: Vec<usize> = (0..base_meta.num_row_groups()).collect();
-                                let num_leaves =
-                                    base_meta.file_metadata().schema_descr().num_columns();
-                                let all_leaves: Vec<usize> = (0..num_leaves).collect();
-                                drive_with_pump(
-                                    loader.load_page_indexes(
-                                        base_meta,
-                                        &all_rgs,
-                                        &all_leaves,
-                                        &all_leaves,
-                                        &mut io_cx,
-                                    ),
+                                let final_meta = if cache_meta && base_meta.num_row_groups() > 0 {
+                                    let all_rgs: Vec<usize> =
+                                        (0..base_meta.num_row_groups()).collect();
+                                    let num_leaves =
+                                        base_meta.file_metadata().schema_descr().num_columns();
+                                    let all_leaves: Vec<usize> = (0..num_leaves).collect();
+                                    drive_with_pump(
+                                        loader.load_page_indexes(
+                                            base_meta,
+                                            &all_rgs,
+                                            &all_leaves,
+                                            &all_leaves,
+                                            &mut io_cx,
+                                        ),
+                                        &pmp,
+                                    )
+                                    .await
+                                    .map_err(vortex_to_df_err)?
+                                } else {
+                                    base_meta
+                                };
+
+                                let mut sm = ParquetSchemaMap::try_new(
+                                    &final_meta,
+                                    ArrowReaderOptions::new(),
+                                    &sess,
+                                )
+                                .map_err(vortex_to_df_err)?;
+                                let _ = sm.refresh_metadata(&final_meta);
+                                let schema_opt =
+                                    (idx == 0).then(|| normalize_exposed_schema(sm.arrow_schema()));
+                                let cached = cache_meta.then_some(CachedFileMetadata::Parquet {
+                                    metadata: final_meta,
+                                    schema_map: sm,
+                                });
+                                Ok::<
+                                    (Option<SchemaRef>, u64, Option<CachedFileMetadata>),
+                                    DataFusionError,
+                                >((schema_opt, rows, cached))
+                            }
+                            ScandalFormat::Vortex => {
+                                let builder = VortexPlanBuilder::new(sess.clone(), obj_id)
+                                    .with_object_identity(obj_ident);
+                                let (footer, _) = drive_with_pump(
+                                    builder.open_sans_io(file_len, &mut io_cx),
                                     &pmp,
                                 )
                                 .await
-                                .map_err(vortex_to_df_err)?
-                            } else {
-                                base_meta
-                            };
-
-                            let mut sm = ParquetSchemaMap::try_new(
-                                &final_meta,
-                                ArrowReaderOptions::new(),
-                                &sess,
-                            )
-                            .map_err(vortex_to_df_err)?;
-                            let _ = sm.refresh_metadata(&final_meta);
-                            let schema_opt =
-                                (idx == 0).then(|| normalize_exposed_schema(sm.arrow_schema()));
-                            let cached = cache_meta.then_some(CachedFileMetadata::Parquet {
-                                metadata: final_meta,
-                                schema_map: sm,
-                            });
-                            Ok::<
-                                (Option<SchemaRef>, u64, Option<CachedFileMetadata>),
-                                DataFusionError,
-                            >((schema_opt, rows, cached))
-                        }
-                        ScandalFormat::Vortex => {
-                            let builder = VortexPlanBuilder::new(sess.clone(), obj_id);
-                            let (footer, _) =
-                                drive_with_pump(builder.open_sans_io(file_len, &mut io_cx), &pmp)
+                                .map_err(vortex_to_df_err)?;
+                                let rows = footer.layout().row_count();
+                                let schema_opt = if idx == 0 {
+                                    let arrow_schema = sess
+                                        .arrow()
+                                        .to_arrow_schema(footer.layout().dtype())
+                                        .map_err(vortex_to_df_err)?;
+                                    Some(normalize_exposed_schema(&Arc::new(arrow_schema)))
+                                } else {
+                                    None
+                                };
+                                let cached = if cache_meta {
+                                    let zone_segs = drive_with_pump(
+                                        prefetch_vortex_zone_segments(
+                                            &footer,
+                                            obj_id,
+                                            &sched,
+                                            &mut io_session,
+                                            &io_scope,
+                                        ),
+                                        &pmp,
+                                    )
                                     .await
                                     .map_err(vortex_to_df_err)?;
-                            let rows = footer.layout().row_count();
-                            let schema_opt = if idx == 0 {
-                                let arrow_schema = sess
-                                    .arrow()
-                                    .to_arrow_schema(footer.layout().dtype())
-                                    .map_err(vortex_to_df_err)?;
-                                Some(normalize_exposed_schema(&Arc::new(arrow_schema)))
-                            } else {
-                                None
-                            };
-                            let cached = if cache_meta {
-                                let zone_segs = drive_with_pump(
-                                    prefetch_vortex_zone_segments(
-                                        &footer,
-                                        obj_id,
-                                        &sched,
-                                        &mut io_session,
-                                        &io_scope,
+                                    Some(CachedFileMetadata::Vortex {
+                                        footer,
+                                        zone_segments: Arc::new(zone_segs),
+                                        decoded_zone_bounds: Arc::new(RwLock::new(
+                                            FxHashMap::default(),
+                                        )),
+                                        decoded_zone_stats: Arc::new(
+                                            scandal_vortex::DecodedZoneStatsCache::new(),
+                                        ),
+                                    })
+                                } else {
+                                    None
+                                };
+                                Ok((schema_opt, rows, cached))
+                            }
+                            #[cfg(feature = "orc")]
+                            ScandalFormat::Orc => {
+                                let (raw_schema, rows) = drive_with_pump(
+                                    crate::orc::inspect_orc_stripe(obj_id, file_len, &mut io_cx),
+                                    &pmp,
+                                )
+                                .await
+                                .map_err(vortex_to_df_err)?;
+                                let schema_opt =
+                                    (idx == 0).then(|| normalize_exposed_schema(&raw_schema));
+                                Ok((schema_opt, rows, None))
+                            }
+                            #[cfg(feature = "duckdb")]
+                            ScandalFormat::DuckDb => {
+                                let tbl_name = duck_tbl.as_deref().ok_or_else(|| {
+                                    DataFusionError::Plan(
+                                        "ScandalFormat::DuckDb requires config.duckdb_table"
+                                            .to_string(),
+                                    )
+                                })?;
+                                let inspected = drive_with_pump(
+                                    crate::duckdb::DuckDbFormatBridge::inspect_table(
+                                        obj_id, file_len, tbl_name, is_cloud, &sess, &mut io_cx,
                                     ),
                                     &pmp,
                                 )
                                 .await
                                 .map_err(vortex_to_df_err)?;
-                                Some(CachedFileMetadata::Vortex {
-                                    footer,
-                                    zone_segments: Arc::new(zone_segs),
-                                    decoded_zone_bounds: Arc::new(
-                                        RwLock::new(FxHashMap::default()),
-                                    ),
-                                    decoded_zone_stats: Arc::new(
-                                        scandal_vortex::DecodedZoneStatsCache::new(),
-                                    ),
-                                })
-                            } else {
-                                None
-                            };
-                            Ok((schema_opt, rows, cached))
+                                let schema_opt =
+                                    (idx == 0).then(|| normalize_exposed_schema(&inspected.schema));
+                                let cached = Some(CachedFileMetadata::DuckDb {
+                                    table: inspected.table,
+                                    meta_store: inspected.meta_store,
+                                    has_deletes: inspected.has_deletes,
+                                });
+                                Ok((schema_opt, inspected.live_rows, cached))
+                            }
+                            #[cfg(feature = "iceberg")]
+                            ScandalFormat::Iceberg => Err(DataFusionError::Plan(
+                                "Use ScandalTableProvider::try_from_iceberg_partitions for Iceberg"
+                                    .to_string(),
+                            )),
+                            ScandalFormat::Mixed => Err(DataFusionError::Plan(
+                                "Use ScandalTableProvider::try_from_mixed for Mixed tables"
+                                    .to_string(),
+                            )),
                         }
-                        #[cfg(feature = "orc")]
-                        ScandalFormat::Orc => {
-                            let (raw_schema, rows) = drive_with_pump(
-                                crate::orc::inspect_orc_stripe(obj_id, file_len, &mut io_cx),
-                                &pmp,
-                            )
-                            .await
-                            .map_err(vortex_to_df_err)?;
-                            let schema_opt =
-                                (idx == 0).then(|| normalize_exposed_schema(&raw_schema));
-                            Ok((schema_opt, rows, None))
-                        }
-                        #[cfg(feature = "duckdb")]
-                        ScandalFormat::DuckDb => {
-                            let tbl_name = duck_tbl.as_deref().ok_or_else(|| {
-                                DataFusionError::Plan(
-                                    "ScandalFormat::DuckDb requires config.duckdb_table"
-                                        .to_string(),
-                                )
-                            })?;
-                            let inspected = drive_with_pump(
-                                crate::duckdb::DuckDbFormatBridge::inspect_table(
-                                    obj_id, file_len, tbl_name, is_cloud, &sess, &mut io_cx,
-                                ),
-                                &pmp,
-                            )
-                            .await
-                            .map_err(vortex_to_df_err)?;
-                            let schema_opt =
-                                (idx == 0).then(|| normalize_exposed_schema(&inspected.schema));
-                            let cached = Some(CachedFileMetadata::DuckDb {
-                                table: inspected.table,
-                                meta_store: inspected.meta_store,
-                                has_deletes: inspected.has_deletes,
-                            });
-                            Ok((schema_opt, inspected.live_rows, cached))
-                        }
-                        #[cfg(feature = "iceberg")]
-                        ScandalFormat::Iceberg => Err(DataFusionError::Plan(
-                            "Use ScandalTableProvider::try_from_iceberg_partitions for Iceberg"
-                                .to_string(),
-                        )),
-                        ScandalFormat::Mixed => Err(DataFusionError::Plan(
-                            "Use ScandalTableProvider::try_from_mixed for Mixed tables".to_string(),
-                        )),
                     }
-                }
-            });
+                });
 
         let inspected = try_join_all(inspect_futs).await?;
         let mut resolved_schema: Option<SchemaRef> = None;
@@ -1362,5 +1481,176 @@ impl TableProvider for ScandalTableProvider {
 }
 
 /// Registers every file/object in `storage` onto `scheduler`, returning the matching
-/// `Arc<dyn HostIoDriver>` and `(ObjectId, Option<u64>)` list.
-pub(crate) type RegisteredObjectSpec = (ObjectId, Option<u64>);
+/// `Arc<dyn HostIoDriver>` and `(ObjectId, Option<u64>, ObjectIdentity)` list.
+pub(crate) type RegisteredObjectSpec = (ObjectId, Option<u64>, ObjectIdentity);
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write as _;
+    use std::sync::Arc;
+
+    use arrow_array::{Int64Array, RecordBatch};
+    use arrow_schema::{DataType, Field, Schema};
+    use bytes::Bytes;
+    use datafusion::catalog::TableProvider as _;
+    use datafusion::common::arrow::temporal_conversions::timestamp_ns_to_datetime;
+    use datafusion::prelude::SessionContext;
+    use object_store::memory::InMemory;
+    use object_store::path::Path as ObjectPath;
+    use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt, PutPayload};
+    use parquet::arrow::ArrowWriter;
+    use scandal::cache::{MemoryKvCache, PlanCacheIdentity, ScanKvCache};
+    use scandal::plan::Plan;
+    use tempfile::NamedTempFile;
+
+    use super::{
+        ScandalFormat, ScandalObjectEntry, ScandalTableConfig, ScandalTableProvider,
+        local_file_object_identity, object_identity_from_local_metadata, object_identity_from_meta,
+    };
+    use crate::exec::ScandalExec;
+
+    fn collect_cache_identities(plan: &Arc<Plan>, out: &mut Vec<PlanCacheIdentity>) {
+        if let Some(id) = plan.cache_identity() {
+            out.push(id);
+            return;
+        }
+        if let Plan::Concat { children, .. } = plan.as_ref() {
+            for child in children {
+                collect_cache_identities(child, out);
+            }
+        }
+    }
+
+    #[test]
+    fn object_identity_from_meta_and_local_metadata_carry_version_tokens()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let location = ObjectPath::from("warehouse/part-0001.parquet");
+        let t1 = timestamp_ns_to_datetime(1_700_000_000_123_456_789)
+            .ok_or("invalid timestamp")?
+            .and_utc();
+        let t2 = timestamp_ns_to_datetime(1_700_000_001_123_456_789)
+            .ok_or("invalid timestamp")?
+            .and_utc();
+
+        let meta_etag_a = ObjectMeta {
+            location: location.clone(),
+            last_modified: t1,
+            size: 4096,
+            e_tag: Some("\"etag-v1\"".to_string()),
+            version: None,
+        };
+        let meta_etag_b = ObjectMeta {
+            e_tag: Some("\"etag-v2\"".to_string()),
+            ..meta_etag_a.clone()
+        };
+        let id_a = object_identity_from_meta(&meta_etag_a);
+        let id_b = object_identity_from_meta(&meta_etag_b);
+        assert!(id_a.version.as_ref().is_some_and(|v| !v.is_empty()));
+        assert_ne!(id_a, id_b);
+
+        let meta_lm_a = ObjectMeta {
+            location: location.clone(),
+            last_modified: t1,
+            size: 4096,
+            e_tag: None,
+            version: None,
+        };
+        let meta_lm_b = ObjectMeta {
+            last_modified: t2,
+            ..meta_lm_a.clone()
+        };
+        let meta_lm_size = ObjectMeta {
+            size: 8192,
+            ..meta_lm_a.clone()
+        };
+        let id_lm_a = object_identity_from_meta(&meta_lm_a);
+        let id_lm_b = object_identity_from_meta(&meta_lm_b);
+        let id_lm_size = object_identity_from_meta(&meta_lm_size);
+        assert!(id_lm_a.version.as_ref().is_some_and(|v| !v.is_empty()));
+        assert_ne!(id_lm_a, id_lm_b);
+        assert_ne!(id_lm_a, id_lm_size);
+
+        let unversioned_entry = ScandalObjectEntry::with_size(location, 4096);
+        assert!(
+            unversioned_entry.object_identity().version.is_none(),
+            "entries without ObjectMeta or explicit version must fail closed (version: None)"
+        );
+
+        let mut tmp = NamedTempFile::new()?;
+        tmp.write_all(b"initial-bytes")?;
+        tmp.flush()?;
+        let fs_meta_1 = std::fs::metadata(tmp.path())?;
+        let local_id_1 = object_identity_from_local_metadata(tmp.path(), &fs_meta_1);
+        assert!(local_id_1.version.as_ref().is_some_and(|v| !v.is_empty()));
+        assert_eq!(local_id_1, local_file_object_identity(tmp.path()));
+
+        tmp.write_all(b"-appended-bytes")?;
+        tmp.flush()?;
+        let fs_meta_2 = std::fs::metadata(tmp.path())?;
+        let local_id_2 = object_identity_from_local_metadata(tmp.path(), &fs_meta_2);
+        assert_ne!(local_id_1, local_id_2);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn table_provider_forwards_kv_cache_and_versioned_object_identity_to_exec()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![1_i64, 2, 3, 4]))],
+        )?;
+        let mut pq_bytes = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut pq_bytes, Arc::clone(&schema), None)?;
+        writer.write(&batch)?;
+        writer.close()?;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let obj_path = ObjectPath::from("kv_forward.parquet");
+        let file_len = u64::try_from(pq_bytes.len())?;
+        store
+            .put(&obj_path, PutPayload::from_bytes(Bytes::from(pq_bytes)))
+            .await?;
+
+        let kv = Arc::new(ScanKvCache::new(Arc::new(MemoryKvCache::new(
+            4 * 1024 * 1024,
+        ))));
+        let cfg = ScandalTableConfig::new().with_kv_cache(Arc::clone(&kv));
+
+        // Passing `with_size` without an explicit version still resolves version metadata via HEAD.
+        let provider = ScandalTableProvider::try_from_object_store(
+            ScandalFormat::Parquet,
+            Arc::clone(&store),
+            [ScandalObjectEntry::with_size(obj_path, file_len)],
+            cfg,
+        )
+        .await?;
+
+        let ctx = SessionContext::new();
+        let plan_exec = provider.scan(&ctx.state(), None, &[], None).await?;
+        let scandal_exec = (plan_exec.as_ref() as &dyn std::any::Any)
+            .downcast_ref::<ScandalExec>()
+            .ok_or("expected ScandalExec")?;
+        let attached_kv = scandal_exec
+            .kv_cache()
+            .ok_or("expected attached kv_cache")?;
+        assert!(Arc::ptr_eq(attached_kv, &kv));
+
+        let (lowered_plan, _, _, _, _, _) =
+            scandal_exec.open_plan_with_zone_cols(&[], false).await?;
+        let mut ids = Vec::new();
+        collect_cache_identities(&lowered_plan, &mut ids);
+        assert!(
+            !ids.is_empty(),
+            "lowered Parquet plan from ScandalExec must carry PlanCacheIdentity"
+        );
+        for id in &ids {
+            assert_eq!(id.format_tag, "parquet");
+            assert!(
+                id.has_version_token(),
+                "ObjectMeta-backed plan identity must carry a non-empty version token"
+            );
+        }
+        Ok(())
+    }
+}

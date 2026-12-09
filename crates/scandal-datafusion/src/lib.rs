@@ -68,7 +68,7 @@ pub use rules::{
 };
 pub use runtime::DataFusionMemoryAccountant;
 pub use scandal::host::{HostScanTelemetry, IoPumpMetrics, IoPumpMode};
-pub use scandal::{HostMemoryAccountant, ScanRuntime, ScanRuntimeBuilder};
+pub use scandal::{HostMemoryAccountant, ScanKvCache, ScanRuntime, ScanRuntimeBuilder};
 pub use unnest::{ScandalUnnestExec, ScandalUnnestRule};
 pub use vortex_opt::{
     DEFAULT_LATE_MATERIALIZE_MAX_ROWS, ScandalVortexSource, VortexAggregatePushdownRule,

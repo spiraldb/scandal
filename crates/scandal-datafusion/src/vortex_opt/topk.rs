@@ -8,6 +8,7 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::sync::Arc;
 
+use crate::provider::object_identity_from_meta;
 use arrow_array::ArrayRef as ArrowArrayRef;
 use arrow_array::RecordBatch;
 use arrow_array::UInt32Array;
@@ -869,6 +870,7 @@ impl ExecutionPlan for VortexLateMaterializeExec {
                 let stream = open_v3_stream(ScanV3Request {
                     vxf,
                     file_io,
+                    object_identity: Some(object_identity_from_meta(&file.object_meta)),
                     segment_source,
                     shared_state,
                     query_plan,

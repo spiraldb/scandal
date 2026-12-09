@@ -10,6 +10,7 @@ use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
+use crate::provider::object_identity_from_meta;
 use arrow_array::RecordBatch;
 use arrow_array::RecordBatchOptions;
 use arrow_schema::DataType;
@@ -717,6 +718,7 @@ impl FileOpener for ScandalVortexOpener {
             let stream = open_v3_stream(ScanV3Request {
                 vxf,
                 file_io,
+                object_identity: Some(object_identity_from_meta(&file.object_meta)),
                 segment_source,
                 shared_state,
                 query_plan,
