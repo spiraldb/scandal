@@ -228,6 +228,19 @@ Seven concurrent TPC-H SF=1 queries (`Q1, Q3, Q5, Q6, Q12, Q14, Q18`) sharing on
 | **ScanDAL (Vortex) · Cold shared runtime** | `787.4 ms` | **10.3×** | `-36.5%` GETs vs isolated | `0 B` pool leak |
 | **ScanDAL (Vortex) · Warm `S3FifoCache`** | **`88.4 ms`** | **91.6×** | **`0` GETs (`100%` hit)** | `0 B` pool leak |
 
+### Pluggable `KvCache` Tiers & Out-of-Band Writes (`kv_cache_bench`)
+
+Simulated Cloud S3 (`50 ms` TTFB, `100 MiB/s`, `100K` rows, 3 iterations) across real Vortex and Parquet files using ScanDAL's pluggable `KvCache`, `CachePolicy` (`AlwaysStorePolicy`, `CostBenefitPolicy`, `SecondHitPolicy`), and non-blocking out-of-band `CacheWriteSink`:
+
+| Workload | Format | Cold (No KV) | Cold (`100 ms` Slow Writer) | Warm KV Hit | Speedup / I/O Impact |
+| :--- | :--- | ---: | ---: | ---: | :--- |
+| **Tier-2 split result** (`WHERE tag < 2000`) | Vortex | `52.50 ms` (`1` GET) | **`53.82 ms`** (`0 ms` write stall) | **`0.03 ms`** (`0` GETs) | **1,750×** faster · `0` S3 GETs |
+| **Tier-2 split result** (`WHERE tag < 2000`) | Parquet | `53.87 ms` (`1` GET) | **`52.79 ms`** (`0 ms` write stall) | **`0.07 ms`** (`0` GETs) | **770×** faster · `0` S3 GETs |
+| **Tier-2 aggregate** (`COUNT`, `SUM`) | Vortex | `53.24 ms` (`1` GET) | — | **`0.03 ms`** (`0` GETs) | **1,775×** faster · `0` S3 GETs |
+| **Tier-2 aggregate** (`COUNT`, `SUM`) | Parquet | `53.84 ms` (`1` GET) | — | **`0.07 ms`** (`0` GETs) | **769×** faster · `0` S3 GETs |
+| **Tier-1 cross-query conjunct** (`col_b` after `col_a`) | Parquet | `53.99 ms` (`0.182 MiB`) | — | **`53.59 ms`** (`0.036 MiB`) | **5.1×** fewer S3 bytes (skips filter col) |
+| **`SecondHitPolicy`** (Run 1 → Run 2 → Run 3) | Vortex / Parquet | `53.75 ms` / `52.90 ms` (`0` writes) | `53.52 ms` / `53.83 ms` (admitted) | **`0.06 ms` / `0.19 ms`** (`0` GETs) | Zero cache pollution on 1-shot queries |
+
 ### Tight Memory Budgets (`sf10_memory_bench`)
 
 - **TPC-H SF=10 Q6 filter (Parquet, NVMe, `64 MiB` `SegmentBudget`)**: **`1.10B rows/s`** (`15.0 GiB/s` logical) at `135 MiB` total process RSS.
@@ -279,6 +292,9 @@ cargo bench -p scandal-bench --bench optimizer_rules_bench
 
 # 7-query simultaneous ScanRuntime + native S3FifoCache
 cargo bench -p scandal-bench --bench runtime_bench
+
+# Pluggable KvCache (Tier 1/2, out-of-band 100ms slow writer, SecondHitPolicy) over Cloud S3
+cargo bench -p scandal-bench --bench kv_cache_bench -- --iters 3
 
 # Standalone Parquet vs parquet-rs
 cargo bench -p scandal-bench --bench parquet_vs_native

@@ -4546,3 +4546,106 @@ async fn early_limit_drop_and_re_execution_returns_full_rows() -> VortexResult<(
     assert_eq!(total_rows, 2_000);
     Ok(())
 }
+
+#[tokio::test]
+async fn kv_cache_forwards_to_core_scan_tier1_and_tier2_on_vortex_and_parquet() -> VortexResult<()>
+{
+    use scandal::{AlwaysStorePolicy, MemoryKvCache, ScanKvCache};
+
+    let tmp = TempDir::new().map_err(|e| vortex_err!("{e}"))?;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("tag", DataType::Int32, false),
+        Field::new("col_a", DataType::Int64, false),
+        Field::new("col_b", DataType::Int64, false),
+    ]));
+    let n = 1_000i32;
+    let tag_vals: Vec<i32> = (0..n).collect();
+    let col_a_vals: Vec<i64> = (0..n).map(|i| i64::from(i) * 10).collect();
+    let col_b_vals: Vec<i64> = (0..n).map(|i| i64::from(i) * 100 + 7).collect();
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(tag_vals)),
+            Arc::new(Int64Array::from(col_a_vals)),
+            Arc::new(Int64Array::from(col_b_vals)),
+        ],
+    )
+    .map_err(|e| vortex_err!("{e}"))?;
+
+    let vx_session = make_vortex_writer_session();
+    let vx_bytes = write_vortex_bytes(&vx_session, &batch, 250)?;
+    let vx_path = tmp.path().join("kv_test.vortex");
+    std::fs::write(&vx_path, &vx_bytes).map_err(|e| vortex_err!("{e}"))?;
+
+    let pq_bytes = {
+        let mut buf = Vec::new();
+        let props = WriterProperties::builder()
+            .set_compression(Compression::ZSTD(Default::default()))
+            .set_statistics_enabled(EnabledStatistics::Page)
+            .set_max_row_group_row_count(Some(250))
+            .build();
+        let mut writer = ArrowWriter::try_new(&mut buf, Arc::clone(&schema), Some(props))
+            .map_err(|e| vortex_err!("{e}"))?;
+        writer.write(&batch).map_err(|e| vortex_err!("{e}"))?;
+        writer.close().map_err(|e| vortex_err!("{e}"))?;
+        buf
+    };
+    let pq_path = tmp.path().join("kv_test.parquet");
+    std::fs::write(&pq_path, &pq_bytes).map_err(|e| vortex_err!("{e}"))?;
+
+    let oracle_ctx = SessionContext::new();
+    let mem_tbl = MemTable::try_new(Arc::clone(&schema), vec![vec![batch]])
+        .map_err(|e| vortex_err!("{e}"))?;
+    oracle_ctx
+        .register_table("tbl", Arc::new(mem_tbl))
+        .map_err(|e| vortex_err!("{e}"))?;
+
+    for (fmt_name, fmt, path) in [
+        ("vortex", ScandalFormat::Vortex, &vx_path),
+        ("parquet", ScandalFormat::Parquet, &pq_path),
+    ] {
+        let kv = Arc::new(
+            ScanKvCache::new(Arc::new(MemoryKvCache::new(64 * 1024 * 1024)))
+                .with_policy(Arc::new(AlwaysStorePolicy::new())),
+        );
+        let cfg = ScandalTableConfig::new().with_kv_cache(Arc::clone(&kv));
+        let provider = Arc::new(
+            ScandalTableProvider::try_from_local_path(fmt, path, cfg)
+                .await
+                .map_err(|e| vortex_err!("{e}"))?,
+        );
+        let ctx = SessionContext::new();
+        ctx.register_table("tbl", provider)
+            .map_err(|e| vortex_err!("{e}"))?;
+
+        // 1. Cold Query 1: populates Tier-1 predicate bitmap and Tier-2 split result.
+        let q1 = "SELECT col_a FROM tbl WHERE tag < 100";
+        assert_sql_parity(&oracle_ctx, &ctx, q1, false).await?;
+        kv.drain_writes_for_test().await;
+
+        let stats_after_cold = kv.stats();
+        assert!(
+            stats_after_cold.writes_completed > 0,
+            "{fmt_name}: expected KV writes after cold Query 1, got {stats_after_cold:?}"
+        );
+
+        // 2. Warm Query 1: Tier-2 split result hit.
+        assert_sql_parity(&oracle_ctx, &ctx, q1, false).await?;
+        let stats_after_q1_warm = kv.stats();
+        assert!(
+            stats_after_q1_warm.hits > stats_after_cold.hits,
+            "{fmt_name}: expected Tier-2 KV hit on warm Query 1, got {stats_after_q1_warm:?}"
+        );
+
+        // 3. Query 2 (different projection, same predicate): Tier-1 predicate bitmap hit.
+        let q2 = "SELECT col_b FROM tbl WHERE tag < 100";
+        assert_sql_parity(&oracle_ctx, &ctx, q2, false).await?;
+        let stats_after_q2 = kv.stats();
+        assert!(
+            stats_after_q2.hits > stats_after_q1_warm.hits,
+            "{fmt_name}: expected Tier-1 KV hit on Query 2, got {stats_after_q2:?}"
+        );
+    }
+
+    Ok(())
+}
