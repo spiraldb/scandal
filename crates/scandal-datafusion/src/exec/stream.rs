@@ -24,7 +24,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use scandal::compile::{CompiledConjunct, DictPushdownEligibility};
 use scandal::host::PartitionStream;
 use scandal::io::ObjectId;
-use scandal::plan::{ColMask, FieldId, IoCx, Plan, ScanQuery};
+use scandal::plan::{ColMask, FieldId, FieldMaskOps, IoCx, Plan, ScanQuery};
 use scandal_parquet::{
     ParquetBloomStore, ParquetPlanBuilder, ParquetSchemaMap, ParquetStatsExtractor,
 };
@@ -393,6 +393,10 @@ pub(super) async fn build_vortex_from_cached(
     );
     let segments: Arc<dyn SegmentSource> = Arc::new(UnreachableVortexSegSource);
     let next_share_id = Arc::new(AtomicU64::new(1));
+    let active_cols = scan_query.as_ref().map(|q| {
+        let ids = FieldMaskOps::resolve_struct_indices(root.dtype(), &q.field_masks);
+        ColMask::from_indices(ids.into_iter().map(FieldId).collect())
+    });
     let base_cx = VortexLowerCx::new(
         &registry,
         segments,
@@ -424,7 +428,7 @@ pub(super) async fn build_vortex_from_cached(
     }
 
     let nat_chunks = if prefer_natural_chunks && !one_zone_per_morsel {
-        VortexPlanBuilder::natural_chunk_windows(root)?
+        VortexPlanBuilder::natural_chunk_windows_for_cols(root, active_cols.as_ref())?
     } else {
         None
     };
