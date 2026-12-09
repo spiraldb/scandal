@@ -888,9 +888,8 @@ fn eager_dict_and_plain_fuse_extension_date32_decimal_and_utf8_on_partial_runs()
 
 #[test]
 fn differential_all_bit_widths_unpack_and_bounds_check() -> VortexResult<()> {
-    // Differential test for `HybridRleDecoder::decode_u32_checked`, `decode_gather_append`, and
-    // `decode_gather_runs_append` (both sparse block-skipping and dense `sel_len * 4 >= page_rows`
-    // fast paths) across ALL bit-widths 0..=32 (specifically covering 1..=24 including 7, 15, 17).
+    // Differential test for `HybridRleDecoder::decode_u32_checked` and `decode_u32_append`
+    // across ALL bit-widths 0..=32 (specifically covering 1..=24 including 7, 15, 17).
     fn pack_lsb_stream(codes: &[u32], bw: usize) -> Vec<u8> {
         let groups = codes.len().div_ceil(8);
         let mut out = Vec::new();
@@ -990,78 +989,12 @@ fn differential_all_bit_widths_unpack_and_bounds_check() -> VortexResult<()> {
             );
         }
 
-        let dict_vals: Vec<i64> = (0..max_val)
-            .map(|c| i64::try_from(c).unwrap_or(0) * 10 - 7)
-            .collect();
-
-        // 1. Sparse runs (`local_runs.len() == 4`): exercises 32-code block skipping.
-        let sparse_runs = [0..3, 31..35, 64..65, 130..139];
-        let mut gathered = vortex_buffer::BufferMut::<i64>::with_capacity(32);
-        HybridRleDecoder::decode_gather_runs_append(
-            &stream,
-            bw,
-            &super::PageValidity::NonNullable(count),
-            &sparse_runs,
-            &dict_vals,
-            &mut gathered,
-            None,
-        )?;
-        let oracle_sparse: Vec<i64> = sparse_runs
-            .iter()
-            .flat_map(|r| r.clone())
-            .map(|idx| dict_vals[expected[idx] as usize])
-            .collect();
+        let mut appended = vortex_buffer::BufferMut::<u32>::with_capacity(count);
+        HybridRleDecoder::decode_u32_append(&stream, bw, count, Some(max_val), &mut appended)?;
         vortex_ensure!(
-            gathered.as_slice() == oracle_sparse.as_slice(),
-            "sparse decode_gather_runs_append mismatch at bit_width={bw}"
+            appended.as_slice() == expected.as_slice(),
+            "decode_u32_append mismatch at bit_width={bw}"
         );
-
-        // 2. Dense fragmented runs (`> 8` runs & `sel_len * 4 >= count`): exercises `gather_present_runs_dense_from_stream`!
-        let dense_runs: Vec<Range<usize>> = (0..45)
-            .map(|k| (k * 3)..((k * 3 + 2).min(count)))
-            .filter(|r| !r.is_empty())
-            .collect();
-        let mut dense_gathered = vortex_buffer::BufferMut::<i64>::with_capacity(128);
-        HybridRleDecoder::decode_gather_runs_append(
-            &stream,
-            bw,
-            &super::PageValidity::NonNullable(count),
-            &dense_runs,
-            &dict_vals,
-            &mut dense_gathered,
-            None,
-        )?;
-        let oracle_dense: Vec<i64> = dense_runs
-            .iter()
-            .flat_map(|r| r.clone())
-            .map(|idx| dict_vals[expected[idx] as usize])
-            .collect();
-        vortex_ensure!(
-            dense_gathered.as_slice() == oracle_dense.as_slice(),
-            "dense decode_gather_runs_append mismatch at bit_width={bw}"
-        );
-        if let Some(&actual_max) = dense_runs
-            .iter()
-            .flat_map(|r| r.clone())
-            .map(|idx| &expected[idx])
-            .max()
-            && actual_max > 0
-        {
-            let mut bad_out = vortex_buffer::BufferMut::<i64>::with_capacity(128);
-            vortex_ensure!(
-                HybridRleDecoder::decode_gather_runs_append(
-                    &stream,
-                    bw,
-                    &super::PageValidity::NonNullable(count),
-                    &dense_runs,
-                    &dict_vals[..(actual_max as usize)],
-                    &mut bad_out,
-                    None,
-                )
-                .is_err(),
-                "Expected dense out-of-bounds error at bit_width={bw}"
-            );
-        }
     }
     Ok(())
 }

@@ -10,7 +10,7 @@ use parquet::basic::{Encoding, Type as PhysicalType};
 use parquet::column::page::Page;
 use parquet::schema::types::ColumnDescPtr;
 use vortex_array::arrays::varbinview::BinaryView;
-use vortex_array::arrays::{DictArray, PrimitiveArray, VarBinView, VarBinViewArray};
+use vortex_array::arrays::{DictArray, PrimitiveArray, VarBinViewArray};
 use vortex_array::dtype::{DType, Nullability};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, IntoArray};
@@ -58,16 +58,6 @@ impl DecodedDictValues {
         self.len() == 0
     }
 
-    /// Borrows the canonical non-UTF8 dictionary `ArrayRef` when in `Self::Ready` state.
-    #[inline]
-    #[must_use]
-    pub const fn ready_array(&self) -> Option<&ArrayRef> {
-        match self {
-            Self::Ready { array, .. } => Some(array),
-            Self::DeferredUtf8 { .. } => None,
-        }
-    }
-
     /// Returns `true` iff [`Self::resolve_values_for_codes`] requires the list of referenced
     /// `present_codes` (`DeferredUtf8` whose entries have not yet all passed UTF-8 validation).
     #[inline]
@@ -80,83 +70,6 @@ impl DecodedDictValues {
                 all_utf8_validated,
                 ..
             } => !views.is_empty() && !all_utf8_validated.load(Ordering::Acquire),
-        }
-    }
-
-    /// Returns `(views, optional_backing_buffer_0)` when all dictionary entries are valid
-    /// `BinaryView`s (covering both validated `DeferredUtf8` and `Ready` `DType::Binary`
-    /// `VarBinViewArray`s with `<= 1` host backing buffer).
-    #[must_use]
-    pub fn try_all_valid_views(&self) -> Option<(Buffer<BinaryView>, Option<ByteBuffer>)> {
-        match self {
-            Self::Ready { array, logical_len } => {
-                let vbv = array.as_opt::<VarBinView>()?;
-                let bufs = vbv.data_buffers();
-                if bufs.len() > 1 {
-                    return None;
-                }
-                let backing_0 = match bufs.first() {
-                    Some(h) => Some(h.as_host_opt()?.clone()),
-                    None => None,
-                };
-                let views = vbv.views();
-                if *logical_len > views.len() {
-                    return None;
-                }
-                Some((Buffer::copy_from(&views[..*logical_len]), backing_0))
-            }
-            Self::DeferredUtf8 {
-                raw_bytes,
-                backing,
-                views,
-                all_utf8_validated,
-                ..
-            } => {
-                let dict_len = views.len();
-                if dict_len == 0 {
-                    return Some((views.clone(), backing.first().cloned()));
-                }
-                if all_utf8_validated.load(Ordering::Acquire) {
-                    return Some((views.clone(), backing.first().cloned()));
-                }
-                if PlainDecoder::validate_plain_utf8(raw_bytes, dict_len).is_ok() {
-                    all_utf8_validated.store(true, Ordering::Release);
-                    Some((views.clone(), backing.first().cloned()))
-                } else {
-                    None
-                }
-            }
-        }
-    }
-
-    /// Returns `(views, backing)` when all dictionary entries are valid UTF-8 (validating once and
-    /// caching `all_utf8_validated`), or `None` if an unreferenced entry contains invalid UTF-8 so
-    /// the caller can fall back to per-code validation.
-    #[must_use]
-    pub fn try_all_valid_utf8_views(&self) -> Option<(&[BinaryView], &Arc<[ByteBuffer]>)> {
-        match self {
-            Self::Ready { .. } => None,
-            Self::DeferredUtf8 {
-                raw_bytes,
-                backing,
-                views,
-                all_utf8_validated,
-                ..
-            } => {
-                let dict_len = views.len();
-                if dict_len == 0 {
-                    return Some((views.as_slice(), backing));
-                }
-                if all_utf8_validated.load(Ordering::Acquire) {
-                    return Some((views.as_slice(), backing));
-                }
-                if PlainDecoder::validate_plain_utf8(raw_bytes, dict_len).is_ok() {
-                    all_utf8_validated.store(true, Ordering::Release);
-                    Some((views.as_slice(), backing))
-                } else {
-                    None
-                }
-            }
         }
     }
 

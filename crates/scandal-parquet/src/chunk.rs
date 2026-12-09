@@ -267,6 +267,7 @@ pub struct ParquetColumnChunk {
     page_locations: Option<Arc<[PageLocation]>>,
     dtype: DType,
     shared_dict: Arc<OnceLock<Arc<DecodedDictValues>>>,
+    shared_dict_page: Arc<OnceLock<Page>>,
     fast_dict_ok: Arc<AtomicBool>,
     eager_dict: bool,
 }
@@ -299,6 +300,7 @@ impl ParquetColumnChunk {
             page_locations,
             dtype,
             shared_dict,
+            shared_dict_page: Arc::new(OnceLock::new()),
             fast_dict_ok: Arc::new(AtomicBool::new(false)),
             eager_dict: false,
         }
@@ -309,6 +311,14 @@ impl ParquetColumnChunk {
     #[must_use]
     pub(crate) fn with_fast_dict_flag(mut self, fast_dict_ok: Arc<AtomicBool>) -> Self {
         self.fast_dict_ok = fast_dict_ok;
+        self
+    }
+
+    /// Attaches a RowGroup-shared raw decompressed dictionary `Page` slot so `ArrayReader` reuses
+    /// the decompressed dictionary across intra-RowGroup page windows with zero redundant GETs.
+    #[must_use]
+    pub(crate) fn with_shared_dict_page(mut self, shared_dict_page: Arc<OnceLock<Page>>) -> Self {
+        self.shared_dict_page = shared_dict_page;
         self
     }
 
@@ -325,8 +335,9 @@ impl ParquetColumnChunk {
         if rows.is_empty() || self.window_range.is_empty() {
             return Ok(Vec::new());
         }
-        let include_dictionary =
-            !(self.shared_dict.get().is_some() && self.fast_dict_ok.load(Ordering::Acquire));
+        let has_cached_dict =
+            self.shared_dict.get().is_some() || self.shared_dict_page.get().is_some();
+        let include_dictionary = !(has_cached_dict && self.fast_dict_ok.load(Ordering::Acquire));
         ParquetPageDecoder::plan_ranges(
             &self.col_meta,
             self.page_locations.as_deref(),
@@ -390,6 +401,22 @@ impl LeafNode for ParquetColumnChunk {
     ) -> VortexResult<ArrayRef> {
         let needed = self.planned_ranges(rows)?;
         let slices = slice_range_pairs_from_read_buffers(self.object_id, &needed, bufs)?;
+        if let Some(arr) = crate::pages::array_reader::try_decode_flat_column_via_array_reader(
+            &self.col_meta,
+            &self.col_descr,
+            &self.dtype,
+            self.file_len,
+            self.rg_rows,
+            self.page_locations.as_deref(),
+            &self.window_range,
+            rows,
+            &slices,
+            self.eager_dict,
+            Some(Arc::clone(&self.shared_dict_page)),
+            Some(Arc::clone(&self.fast_dict_ok)),
+        )? {
+            return Ok(arr);
+        }
         ParquetPageDecoder::decode_column_with_options(
             &self.col_meta,
             &self.col_descr,
@@ -595,6 +622,19 @@ impl ParquetColumnChunk {
             return Ok(Arc::clone(d));
         }
 
+        if self.shared_dict.get().is_none()
+            && let Some(cached_page) = self.shared_dict_page.get()
+        {
+            let decoded = Arc::new(ParquetDictDecoder::decode_dictionary_page(
+                cached_page,
+                &self.col_descr,
+                &self.dtype,
+            )?);
+            let _ = self.shared_dict.set(Arc::clone(&decoded));
+            *local_dict = Some(Arc::clone(&decoded));
+            return Ok(decoded);
+        }
+
         let dict_i64 = self.col_meta.dictionary_page_offset().ok_or_else(|| {
             vortex_err!("Dictionary-encoded Parquet data page missing dictionary_page_offset")
         })?;
@@ -624,6 +664,7 @@ impl ParquetColumnChunk {
             &self.dtype,
         )?);
         let _ = self.shared_dict.set(Arc::clone(&decoded));
+        let _ = self.shared_dict_page.set(dict_page);
         if used_fast {
             self.fast_dict_ok.store(true, Ordering::Release);
         }
@@ -932,6 +973,7 @@ struct CachedRootDict {
 pub struct SharedRowGroupDictCache {
     dict_plans: RwLock<FxHashMap<usize, Option<CachedRootDict>>>,
     fallback_dicts: RwLock<FxHashMap<usize, Arc<OnceLock<Arc<DecodedDictValues>>>>>,
+    dict_pages: RwLock<FxHashMap<usize, Arc<OnceLock<Page>>>>,
     fast_dict_flags: RwLock<FxHashMap<usize, Arc<AtomicBool>>>,
 }
 
@@ -953,6 +995,18 @@ impl SharedRowGroupDictCache {
         Arc::clone(
             guard
                 .entry(leaf_or_root_idx)
+                .or_insert_with(|| Arc::new(OnceLock::new())),
+        )
+    }
+
+    pub(crate) fn dict_page_slot(&self, leaf_idx: usize) -> Arc<OnceLock<Page>> {
+        if let Some(existing) = self.dict_pages.read().get(&leaf_idx) {
+            return Arc::clone(existing);
+        }
+        let mut guard = self.dict_pages.write();
+        Arc::clone(
+            guard
+                .entry(leaf_idx)
                 .or_insert_with(|| Arc::new(OnceLock::new())),
         )
     }
@@ -1055,7 +1109,7 @@ impl ParquetRowGroupFieldTable {
         self
     }
 
-    /// Attaches a shared RowGroup [`ParquetZoneSource`] and per-column dynamic zone columns so
+    /// Attaches a shared RowGroup [`crate::stats::ParquetZoneSource`] and per-column dynamic zone columns so
     /// mid-scan dynamic filters prune single-column leaves in 0 I/O even after lookahead scouting.
     #[must_use]
     pub fn with_dynamic_zone_source(
@@ -1181,6 +1235,7 @@ impl ParquetRowGroupFieldTable {
                     field_dtype,
                     self.shared_dicts.fallback_slot(leaf_idx),
                 )
+                .with_shared_dict_page(self.shared_dicts.dict_page_slot(leaf_idx))
                 .with_fast_dict_flag(self.shared_dicts.fast_dict_flag(leaf_idx))
                 .with_eager_dict(true);
                 return Ok(Arc::new(Plan::Leaf(Arc::new(chunk))));
