@@ -132,11 +132,89 @@ pub(crate) struct CachedDictFilterEntry {
     pub(crate) cached: CachedDictFilter,
 }
 
-/// Scan-shared cache of dictionary-values filter evaluations (`(ShareId, DictValuesKey, c_idx)` ->
-/// `(values_arr, val_mask, val_bools)`), avoiding duplicate `Like(OnPair)` / `Like(FSST)` work
+pub(crate) const DICT_FILTER_CACHE_SHARDS: usize = 64;
+pub(crate) const MAX_DICT_FILTER_CACHE_ENTRIES_PER_SHARD: usize = 64;
+pub(crate) const MAX_DICT_FILTER_CACHE_TOTAL_ENTRIES: usize =
+    DICT_FILTER_CACHE_SHARDS * MAX_DICT_FILTER_CACHE_ENTRIES_PER_SHARD;
+
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct DictFilterShard {
+    map: RwLock<FxHashMap<(ShareId, DictValuesKey, usize), CachedDictFilterEntry>>,
+}
+
+/// 64-way cache-line-padded sharded cache of dictionary-values filter evaluations
+/// (`(ShareId, DictValuesKey, c_idx)` -> `(values_arr, val_mask, val_bools)`), avoiding
+/// duplicate `Like(OnPair)` / `Like(FSST)` work and cross-core `.write()` eviction thrashing
 /// across concurrent worker threads scanning the same file.
-pub(crate) type SharedDictFilterCache =
-    Arc<RwLock<FxHashMap<(ShareId, DictValuesKey, usize), CachedDictFilterEntry>>>;
+#[derive(Debug)]
+pub(crate) struct ShardedDictFilterCache {
+    shards: Box<[DictFilterShard; DICT_FILTER_CACHE_SHARDS]>,
+}
+
+impl Default for ShardedDictFilterCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ShardedDictFilterCache {
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self {
+            shards: Box::new(std::array::from_fn(|_| DictFilterShard::default())),
+        }
+    }
+
+    #[inline]
+    fn shard_for(key: &(ShareId, DictValuesKey, usize)) -> usize {
+        use std::hash::{Hash, Hasher};
+        let mut h = rustc_hash::FxHasher::default();
+        key.hash(&mut h);
+        (h.finish() as usize) & (DICT_FILTER_CACHE_SHARDS - 1)
+    }
+
+    pub(crate) fn get(
+        &self,
+        key: &(ShareId, DictValuesKey, usize),
+        cur_gen: u64,
+    ) -> Option<CachedDictFilter> {
+        let shard = &self.shards[Self::shard_for(key)];
+        let guard = shard.map.read();
+        let entry = guard.get(key)?;
+        (entry.dyn_gen == cur_gen).then(|| entry.cached.clone())
+    }
+
+    pub(crate) fn insert(
+        &self,
+        key: (ShareId, DictValuesKey, usize),
+        dyn_gen: u64,
+        cached: CachedDictFilter,
+    ) {
+        let shard = &self.shards[Self::shard_for(&key)];
+        let mut guard = shard.map.write();
+        if !guard.contains_key(&key)
+            && guard.len() >= MAX_DICT_FILTER_CACHE_ENTRIES_PER_SHARD
+            && let Some(evict_key) = guard.keys().next().cloned()
+        {
+            guard.remove(&evict_key);
+        }
+        guard.insert(key, CachedDictFilterEntry { dyn_gen, cached });
+    }
+
+    pub(crate) fn clear(&self) {
+        for shard in self.shards.iter() {
+            shard.map.write().clear();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.shards.iter().map(|s| s.map.read().len()).sum()
+    }
+}
+
+pub(crate) type SharedDictFilterCache = Arc<ShardedDictFilterCache>;
 
 pub(crate) type NestedCacheKey = (PlanPath, RowSet, Vec<FieldMask>);
 pub(crate) type PendingNestedNode = (

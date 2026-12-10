@@ -66,10 +66,9 @@ use crate::sync::{OrderBuffer, OrderedStep, RowLimit, WaitQueue, Waiter};
 
 pub(crate) use super::compute::SharedDictFilterCache;
 use super::compute::{
-    CachedDictFilter, CachedDictFilterEntry, ComputeKind, ComputeOutcome, ComputeResult,
-    ComputeWork, DecodedOutput, DictValuesKey, DriveStep, LeaseRuntime, LeaseState,
-    MAX_DICT_FILTER_CACHE_ENTRIES, NestedCacheKey, PendingNestedNode, PlanPath, Step,
-    WorkerExecutor, col_mask_contains_path, masks_for_plan, peel_dict_plan, plan_dtype,
+    CachedDictFilter, ComputeKind, ComputeOutcome, ComputeResult, ComputeWork, DecodedOutput,
+    DictValuesKey, DriveStep, LeaseRuntime, LeaseState, NestedCacheKey, PendingNestedNode, PlanPath,
+    Step, WorkerExecutor, col_mask_contains_path, masks_for_plan, peel_dict_plan, plan_dtype,
     resolve_path_in_plan, shift_rows_left, step_list_element_masks,
 };
 use super::driver::{OutputControl, PriorityOrder, Progress};
@@ -519,7 +518,7 @@ impl Worker {
             1,
             Arc::new(SharedScanTelemetry::new()),
             Arc::new(AtomicBool::new(false)),
-            Arc::new(RwLock::new(FxHashMap::default())),
+            Arc::new(super::compute::ShardedDictFilterCache::new()),
             conjunct_dyn_updates,
             None,
             0,
