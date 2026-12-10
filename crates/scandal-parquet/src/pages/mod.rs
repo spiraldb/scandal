@@ -17,7 +17,9 @@ pub mod skipped;
 mod tests;
 
 pub use buffer_pool::{PageBuffer, PageBufferPool};
-pub use decompress::{PagePeek, PageRangePlanner, PageStream, SparseChunkReader};
+pub use decompress::{
+    PagePeek, PageRangePlanner, PageStream, SparseChunkReader, trim_thread_local_page_caches,
+};
 pub use dict::{DecodedDictValues, ParquetDictDecoder};
 pub use hybrid_codes::{DefLevelSplitter, HybridRleDecoder, PageValidity};
 pub use plain::PlainDecoder;

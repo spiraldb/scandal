@@ -13,7 +13,7 @@ use rustc_hash::FxHashMap;
 use scandal::host::HostIoDriver;
 use scandal::io::{IoScheduler, ObjectId, PhysicalRead, ReadResult};
 use vortex_array::buffer::BufferHandle;
-use vortex_buffer::ByteBuffer;
+use vortex_buffer::{Alignment, ByteBufferMut};
 use vortex_error::{SharedVortexResult, vortex_err};
 
 use crate::error::{FfiResult, ScandalStatus};
@@ -139,21 +139,36 @@ impl CallbackIoDriver {
             .read_range_fn
             .ok_or_else(|| vortex_err!("read_range_fn is null"))?;
 
-        let mut buf = vec![0u8; len];
-        // SAFETY: `c_path` is valid, `buf` has `len` writable bytes.
-        let rc = unsafe {
-            read_range_fn(
-                self.callbacks.ctx,
-                c_path.as_ptr(),
-                offset,
-                len,
-                buf.as_mut_ptr(),
-            )
-        };
+        if len == 0 {
+            let mut empty = [0u8; 0];
+            // SAFETY: `c_path` is valid, `len` is 0 so `empty.as_mut_ptr()` is not dereferenced.
+            let rc = unsafe {
+                read_range_fn(
+                    self.callbacks.ctx,
+                    c_path.as_ptr(),
+                    offset,
+                    0,
+                    empty.as_mut_ptr(),
+                )
+            };
+            if rc != 0 {
+                return Err(vortex_err!("host read_range_fn failed with code {rc}").into());
+            }
+            return Ok(BufferHandle::new_host(
+                ByteBufferMut::with_capacity_aligned(0, Alignment::new(64)).freeze(),
+            ));
+        }
+
+        let mut buf = ByteBufferMut::with_capacity_aligned(len, Alignment::new(64));
+        let dst = buf.spare_capacity_mut().as_mut_ptr().cast::<u8>();
+        // SAFETY: `c_path` is valid, and `dst` points to `len` writable bytes of 64B-aligned capacity.
+        let rc = unsafe { read_range_fn(self.callbacks.ctx, c_path.as_ptr(), offset, len, dst) };
         if rc != 0 {
             return Err(vortex_err!("host read_range_fn failed with code {rc}").into());
         }
-        Ok(BufferHandle::new_host(ByteBuffer::from(buf)))
+        // SAFETY: `read_range_fn` returned 0, indicating it initialized all `len` bytes in `dst`.
+        unsafe { buf.set_len(len) };
+        Ok(BufferHandle::new_host(buf.freeze()))
     }
 
     fn exec_sync_one(&self, pr: &PhysicalRead) -> SharedVortexResult<ReadResult> {

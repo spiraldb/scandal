@@ -984,11 +984,17 @@ impl FastPageDecompressor {
 }
 
 const PAGE_CACHE_SLOTS: usize = 2;
-const MAX_CACHED_PAGE_BYTES: usize = 8 << 20;
+const MAX_TLS_PAGE_BYTES: usize = 512 * 1024;
+
+#[inline]
+fn fast_compressed_hash(raw: &[u8]) -> blake3::Hash {
+    blake3::hash(raw)
+}
 
 #[derive(Clone)]
 struct CachedPage {
-    compressed: Bytes,
+    compressed_len: usize,
+    compressed_hash: blake3::Hash,
     file_len: u64,
     page_offset: u64,
     compression: Compression,
@@ -1018,10 +1024,10 @@ thread_local! {
 /// adjacent morsel windows (`OffsetIndex` cuts on another column's page boundaries) are
 /// decompressed ONCE instead of 2–6× across consecutive morsels!
 ///
-/// Keyed by `(file_len, page_offset, compression, physical_type)` AND verified bit-for-bit against
-/// `compressed: Bytes` (`ptr_eq` fast path in 1 instruction when `SegmentCache` shares buffers, or
-/// SIMD slice equality in ~150 ns when separate `pread` buffers are used), eliminating any risk of
-/// stale cross-file or address-reuse aliasing.
+/// Keyed by `(file_len, page_offset, compression, physical_type, compressed_len)` and verified
+/// with a 256-bit `blake3::Hash` digest of the compressed bytes, avoiding both multi-MiB `memcmp`
+/// and pinning raw compressed `Bytes` buffers in TLS. Total cached decompressed bytes per thread
+/// are capped at `MAX_TLS_PAGE_BYTES` (512 KiB).
 pub(crate) struct DecompressedPageCache;
 
 impl DecompressedPageCache {
@@ -1041,16 +1047,19 @@ impl DecompressedPageCache {
                 let Ok(cache) = cell.try_borrow() else {
                     return None;
                 };
+                let mut computed_hash: Option<blake3::Hash> = None;
                 for entry in cache.entries.iter().flatten() {
                     if entry.page_offset == page_offset
                         && entry.file_len == file_len
                         && entry.compression == compression
                         && entry.physical_type == physical_type
-                        && entry.compressed.len() == raw_compressed.len()
-                        && (std::ptr::eq(entry.compressed.as_ptr(), raw_compressed.as_ptr())
-                            || entry.compressed.as_ref() == raw_compressed.as_ref())
+                        && entry.compressed_len == raw_compressed.len()
                     {
-                        return Some(entry.page.clone());
+                        let hash = *computed_hash
+                            .get_or_insert_with(|| fast_compressed_hash(raw_compressed.as_ref()));
+                        if entry.compressed_hash == hash {
+                            return Some(entry.page.clone());
+                        }
                     }
                 }
                 None
@@ -1068,19 +1077,27 @@ impl DecompressedPageCache {
         raw_compressed: Bytes,
         page: &Page,
     ) {
-        if matches!(compression, Compression::UNCOMPRESSED)
-            || page.buffer().len() > MAX_CACHED_PAGE_BYTES
-        {
+        let page_bytes = page.buffer().len();
+        if matches!(compression, Compression::UNCOMPRESSED) || page_bytes > MAX_TLS_PAGE_BYTES {
             return;
         }
+        let compressed_len = raw_compressed.len();
+        let compressed_hash = fast_compressed_hash(raw_compressed.as_ref());
         let _ = DECOMPRESSED_PAGE_CACHE.try_with(|cell| {
             let Ok(mut cache) = cell.try_borrow_mut() else {
                 return;
             };
             let slot = cache.next_slot % PAGE_CACHE_SLOTS;
+            let other_slot = (slot + 1) % PAGE_CACHE_SLOTS;
+            if let Some(other) = &cache.entries[other_slot]
+                && other.page.buffer().len() + page_bytes > MAX_TLS_PAGE_BYTES
+            {
+                cache.entries[other_slot] = None;
+            }
             cache.next_slot = cache.next_slot.wrapping_add(1);
             cache.entries[slot] = Some(CachedPage {
-                compressed: raw_compressed,
+                compressed_len,
+                compressed_hash,
                 file_len,
                 page_offset,
                 compression,
@@ -1089,4 +1106,16 @@ impl DecompressedPageCache {
             });
         });
     }
+}
+
+/// Clears all thread-local Parquet page caches (`DECOMPRESSED_PAGE_CACHE` and `PageBufferPool`)
+/// on the calling thread so long-lived hosts can explicitly reclaim 100% of TLS memory.
+pub fn trim_thread_local_page_caches() {
+    let _ = DECOMPRESSED_PAGE_CACHE.try_with(|cell| {
+        if let Ok(mut cache) = cell.try_borrow_mut() {
+            cache.entries = [const { None }; PAGE_CACHE_SLOTS];
+            cache.next_slot = 0;
+        }
+    });
+    PageBufferPool::trim_thread_local();
 }

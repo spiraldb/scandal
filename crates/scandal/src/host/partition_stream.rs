@@ -28,7 +28,10 @@ use super::telemetry::HostScanTelemetry;
 
 /// Default [`PartitionStream::with_yield_interval`]: the longest a poll keeps running batches
 /// before yielding to the executor.
-const DEFAULT_YIELD_INTERVAL: Duration = Duration::from_millis(1);
+const DEFAULT_YIELD_INTERVAL: Duration = Duration::from_millis(4);
+/// Number of consecutive ready batches produced before checking [`Instant::now`] against
+/// `yield_interval`, amortizing `clock_gettime` syscalls on hot scans.
+const YIELD_CHECK_BATCH_STRIDE: u8 = 8;
 
 #[derive(Debug)]
 enum PartitionState {
@@ -51,9 +54,10 @@ pub struct PartitionStream {
     /// Yield to the executor (wake ourselves, return `Pending`) on the next poll before doing
     /// more work. See [`PartitionStream::poll_next`] for why.
     yield_next: bool,
-    /// When this stream last yielded; `None` until the first yield.
+    /// When this stream last yielded; `None` until the first stride check or yield.
     last_yield: Option<Instant>,
     yield_interval: Duration,
+    batches_since_yield_check: u8,
 }
 
 impl fmt::Debug for PartitionStream {
@@ -83,9 +87,10 @@ impl PartitionStream {
             exec_ctx,
             cached_schema: None,
             target_struct_field: None,
-            yield_next: true,
+            yield_next: false,
             last_yield: None,
             yield_interval: DEFAULT_YIELD_INTERVAL,
+            batches_since_yield_check: 0,
         }
     }
 
@@ -95,6 +100,7 @@ impl PartitionStream {
     #[must_use]
     pub const fn with_yield_interval(mut self, interval: Duration) -> Self {
         self.yield_interval = interval;
+        self.yield_next = interval.is_zero();
         self
     }
 
@@ -175,6 +181,7 @@ impl Stream for PartitionStream {
         }
         if this.yield_next {
             this.yield_next = false;
+            this.batches_since_yield_check = 0;
             this.last_yield = Some(Instant::now());
             cx.waker().wake_by_ref();
             return Poll::Pending;
@@ -203,14 +210,30 @@ impl Stream for PartitionStream {
                     {
                         this.cached_schema = Some(rb.schema());
                     }
-                    this.yield_next = res.is_ok()
-                        && this
-                            .last_yield
-                            .is_none_or(|t| t.elapsed() >= this.yield_interval);
+                    if res.is_ok() {
+                        if this.yield_interval.is_zero() {
+                            this.yield_next = true;
+                        } else {
+                            this.batches_since_yield_check += 1;
+                            if this.batches_since_yield_check >= YIELD_CHECK_BATCH_STRIDE {
+                                this.batches_since_yield_check = 0;
+                                let now = Instant::now();
+                                match this.last_yield {
+                                    Some(t) if now.duration_since(t) >= this.yield_interval => {
+                                        this.yield_next = true;
+                                    }
+                                    None => {
+                                        this.last_yield = Some(now);
+                                    }
+                                    Some(_) => {}
+                                }
+                            }
+                        }
+                    }
                     return Poll::Ready(Some(res));
                 }
                 Ok(DriveStep::Blocked(waiter)) => {
-                    this.pump.kick();
+                    this.pump.kick_for_session(worker.session_id());
                     match waiter.register_scoped(cx.waker().clone()) {
                         None => continue,
                         Some(reg) => {
