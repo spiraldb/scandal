@@ -110,6 +110,7 @@ pub struct ScandalExec {
     cache: Arc<PlanProperties>,
     shared_state: Arc<Mutex<Arc<OnceCell<SharedScanState>>>>,
     init_exec: Arc<std::sync::OnceLock<Arc<Self>>>,
+    cached_static_blueprint: Arc<std::sync::OnceLock<Arc<Blueprint>>>,
     last_telemetry: Arc<Mutex<Option<ScandalExecTelemetry>>>,
     stream_slots: Arc<StreamSlotTracker>,
     metrics: ExecutionPlanMetricsSet,
@@ -214,6 +215,7 @@ impl ScandalExec {
             cache,
             shared_state: Arc::new(Mutex::new(Arc::new(OnceCell::new()))),
             init_exec: Arc::new(std::sync::OnceLock::new()),
+            cached_static_blueprint: Arc::new(std::sync::OnceLock::new()),
             last_telemetry: Arc::new(Mutex::new(None)),
             stream_slots: Arc::new(StreamSlotTracker::default()),
             metrics,
@@ -671,6 +673,7 @@ impl ScandalExec {
             cache: Arc::clone(&self.cache),
             shared_state: Arc::new(Mutex::new(Arc::new(OnceCell::new()))),
             init_exec: Arc::new(std::sync::OnceLock::new()),
+            cached_static_blueprint: Arc::new(std::sync::OnceLock::new()),
             last_telemetry: Arc::new(Mutex::new(None)),
             stream_slots: Arc::new(StreamSlotTracker::default()),
             metrics,
@@ -854,12 +857,30 @@ impl ScandalExec {
             }
         };
 
-        let static_bp = if all_preds.len() == self.pushed_predicates.len()
-            && self.nested_field_masks.is_none()
-        {
-            Arc::clone(&blueprint)
-        } else if let Some(compile_fn) = custom_compile_bp {
-            compile_fn(&schema_fallback_dtype, &self.pushed_predicates)?
+        let static_bp = if let Some(compile_fn) = custom_compile_bp {
+            if all_preds.len() == self.pushed_predicates.len() && self.nested_field_masks.is_none()
+            {
+                Arc::clone(&blueprint)
+            } else {
+                compile_fn(&schema_fallback_dtype, &self.pushed_predicates)?
+            }
+        } else if self.nested_field_masks.is_none() {
+            if let Some(cached) = self.cached_static_blueprint.get() {
+                Arc::clone(cached)
+            } else {
+                let static_filter = PushedPredicate::bind_conjunction(
+                    &self.pushed_predicates,
+                    &schema_fallback_dtype,
+                )
+                .map_err(vortex_to_df_err)?;
+                let compiled = Arc::new(
+                    Blueprint::compile(&schema_fallback_dtype, static_filter, proj_mask.clone())
+                        .map_err(vortex_to_df_err)?
+                        .with_skip_unselective_dynamic(true),
+                );
+                let _ = self.cached_static_blueprint.set(Arc::clone(&compiled));
+                compiled
+            }
         } else {
             let static_filter =
                 PushedPredicate::bind_conjunction(&self.pushed_predicates, &schema_fallback_dtype)
@@ -897,13 +918,10 @@ impl ScandalExec {
                 }
             }
         };
-        let vortex_scan_query = (custom_compile_bp.is_some() || self.nested_field_masks.is_some())
-            .then(|| {
-                Arc::new(ScanQuery::from_blueprint(
-                    &blueprint,
-                    &schema_fallback_dtype,
-                ))
-            });
+        let vortex_scan_query = Some(Arc::new(ScanQuery::from_blueprint(
+            &blueprint,
+            &schema_fallback_dtype,
+        )));
         let has_open_dyn_preds = !open_dyn.predicates.is_empty();
         let dyn_pruned_counter = Arc::new(AtomicU64::new(0));
 
@@ -1363,25 +1381,7 @@ impl ScandalExec {
                                             }
                                         }
                                         ScandalFormat::Vortex => {
-                                            let default_nvme_morsel =
-                                                if self.total_rows >= 2_000_000 {
-                                                    65_536
-                                                } else if self.total_rows >= 500_000 {
-                                                    32_768
-                                                } else {
-                                                    DEFAULT_VORTEX_MORSEL_ROWS
-                                                };
-                                            let target_rows = match cfg_morsel {
-                                                Some(rows) => Some(rows),
-                                                None if is_cloud_coalesced
-                                                    || (one_zone_per_morsel
-                                                        && !is_topk_zone_order
-                                                        && !is_ordered_scan) =>
-                                                {
-                                                    None
-                                                }
-                                                None => Some(default_nvme_morsel),
-                                            };
+                                            let target_rows = cfg_morsel;
                                             let want_one_zone_vx = is_topk_zone_order
                                                 || is_ordered_scan
                                                 || rb_for_file.is_some()

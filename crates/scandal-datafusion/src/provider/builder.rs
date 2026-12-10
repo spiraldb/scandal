@@ -46,18 +46,16 @@ pub(crate) fn register_storage_objects(
         ScandalStorage::LocalFiles { files } => {
             let driver = LocalFileDriver::new();
             let mut specs = Vec::with_capacity(files.len());
-            for (path, len) in files.iter() {
-                let identity = local_file_object_identity(path);
+            for entry in files.iter() {
+                let identity = local_file_object_identity(&entry.path);
                 let obj_id = scheduler.register(ObjectSpec::new(
                     identity.clone(),
                     128,
                     coalesce,
-                    Some(*len),
+                    Some(entry.len),
                 ));
-                driver
-                    .register_file(obj_id, path)
-                    .map_err(VortexError::from)?;
-                specs.push((obj_id, Some(*len), identity));
+                driver.insert(obj_id, Arc::clone(&entry.file), entry.len);
+                specs.push((obj_id, Some(entry.len), identity));
             }
             let io_driver: Arc<dyn HostIoDriver> = Arc::new(driver);
             Ok((io_driver, specs))
@@ -97,12 +95,12 @@ pub(crate) fn register_storage_objects_with_runtime(
     match storage {
         ScandalStorage::LocalFiles { files } => {
             let mut specs = Vec::with_capacity(files.len());
-            for (path, len) in files.iter() {
-                let identity = local_file_object_identity(path);
+            for entry in files.iter() {
+                let identity = local_file_object_identity(&entry.path);
                 let (obj_id, _) = runtime
-                    .register_local_file(path, 128, coalesce)
+                    .register_local_file(&entry.path, 128, coalesce)
                     .map_err(VortexError::from)?;
-                specs.push((obj_id, Some(*len), identity));
+                specs.push((obj_id, Some(entry.len), identity));
             }
             Ok(specs)
         }
