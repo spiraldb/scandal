@@ -380,6 +380,8 @@ pub(super) async fn wrap_vortex_dynamic_zones(
     target_morsel_rows: Option<u64>,
     prefer_natural_chunks: bool,
     one_zone_per_morsel: bool,
+    allowed_ranges: Option<&[Range<u64>]>,
+    deleted_rows: Option<&scandal::kernel::RowSet>,
     io: &mut IoCx<'_>,
 ) -> VortexResult<(Arc<Plan>, u64)> {
     let root = footer.layout();
@@ -405,7 +407,7 @@ pub(super) async fn wrap_vortex_dynamic_zones(
     };
 
     #[expect(clippy::single_range_in_vec_init)]
-    let (surviving_windows, mut satisfiable_cols) = if open_conjuncts.is_empty() {
+    let (mut surviving_windows, mut satisfiable_cols) = if open_conjuncts.is_empty() {
         (vec![0..full_rows], FxHashSet::default())
     } else {
         VortexZonePruner::prune_windows_with_satisfiable_cols(
@@ -419,6 +421,10 @@ pub(super) async fn wrap_vortex_dynamic_zones(
         )
         .await?
     };
+
+    if let Some(allowed) = allowed_ranges {
+        surviving_windows = super::stream::intersect_sorted_windows(&surviving_windows, allowed);
+    }
 
     if has_open_dyn {
         let mut static_filter_cols = FxHashSet::default();
@@ -745,7 +751,8 @@ pub(super) async fn wrap_vortex_dynamic_zones(
         }
         total_surv_rows = total_surv_rows.saturating_add(win_rows);
 
-        let child_data = base_cx.with_row_window(Some(win)).lower(root)?;
+        let child_data = base_cx.with_row_window(Some(win.clone())).lower(root)?;
+        let child_data = super::stream::attach_window_deletes(child_data, win, deleted_rows);
         if decoded_cols.is_empty() {
             children.push(child_data);
         } else if let Some(ref shared_map) = shared_uniform_cols
@@ -1016,6 +1023,8 @@ pub(super) async fn expand_single_lazy_file(
                         target_rows,
                         cfg_morsel.is_none(),
                         one_zone,
+                        None,
+                        None,
                         &mut io_cx,
                     ),
                     pump,

@@ -2,6 +2,7 @@
 //! `Arc<SharedIoPump>` across all `P` DataFusion output partitions.
 
 use std::fmt;
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -31,6 +32,7 @@ use rustc_hash::FxHashMap;
 use scandal::compile::Blueprint;
 use scandal::host::{PartitionStream, SharedIoPump};
 use scandal::io::{IoIntent, IoLimits, IoScheduler, ObjectSpec};
+use scandal::kernel::RowSet;
 use scandal::plan::{ColMask, FieldId, FieldMask, FieldPath, IoCx, Plan, ScanQuery};
 use scandal::scan::{OrderMode, Scan};
 use scandal::{ScanKvCache, ScanOptions, ScanRuntime};
@@ -104,6 +106,8 @@ pub struct ScandalExec {
     nested_field_masks: Option<Arc<[FieldMask]>>,
     file_int_bounds: Arc<FxHashMap<FieldId, (i64, i64)>>,
     cached_files: Option<Arc<[CachedFileMetadata]>>,
+    file_row_ranges: Option<Arc<[Option<Vec<Range<u64>>>]>>,
+    file_deleted_rows: Option<Arc<[Option<RowSet>]>>,
     kv_cache: Option<Arc<ScanKvCache>>,
     config: ScandalTableConfig,
     vortex_session: VortexSession,
@@ -209,6 +213,8 @@ impl ScandalExec {
             nested_field_masks: None,
             file_int_bounds: Arc::new(FxHashMap::default()),
             cached_files: None,
+            file_row_ranges: None,
+            file_deleted_rows: None,
             kv_cache,
             config,
             vortex_session,
@@ -243,6 +249,36 @@ impl ScandalExec {
     pub fn with_cached_metadata(mut self, cached_files: Option<Arc<[CachedFileMetadata]>>) -> Self {
         self.cached_files = cached_files;
         self
+    }
+
+    /// Attaches per-file sorted disjoint surviving row ranges (e.g. from external n-gram/secondary
+    /// index block pruning). Each file's surviving zone windows are intersected with its ranges.
+    #[must_use]
+    pub fn with_file_row_ranges(
+        mut self,
+        file_row_ranges: Option<Arc<[Option<Vec<Range<u64>>>]>>,
+    ) -> Self {
+        self.file_row_ranges = file_row_ranges;
+        self
+    }
+
+    /// Attaches per-file deleted row positions in file-local coordinates (e.g. external deletion
+    /// vectors), applied as window-local `Plan::Deleted` nodes.
+    #[must_use]
+    pub fn with_file_deleted_rows(
+        mut self,
+        file_deleted_rows: Option<Arc<[Option<RowSet>]>>,
+    ) -> Self {
+        self.file_deleted_rows = file_deleted_rows;
+        self
+    }
+
+    /// Returns `true` iff any file carries an external surviving row-range restriction.
+    #[must_use]
+    pub fn has_file_row_ranges(&self) -> bool {
+        self.file_row_ranges
+            .as_ref()
+            .is_some_and(|ranges| ranges.iter().any(Option::is_some))
     }
 
     /// Marks this scan as backed by unopened lazy small files (`Plan::Lazy` footer expansion).
@@ -593,7 +629,12 @@ impl ScandalExec {
     /// Returns `true` iff any backing file or partition carries row-level delete vectors.
     #[must_use]
     pub fn has_deletes(&self) -> bool {
-        self.storage.has_deletes() || self.config.has_deletes
+        self.storage.has_deletes()
+            || self.config.has_deletes
+            || self
+                .file_deleted_rows
+                .as_ref()
+                .is_some_and(|d| d.iter().any(Option::is_some))
     }
 
     /// Static predicates pushed down into this scan.
@@ -667,6 +708,8 @@ impl ScandalExec {
             nested_field_masks: self.nested_field_masks.as_ref().map(Arc::clone),
             file_int_bounds: Arc::clone(&self.file_int_bounds),
             cached_files: self.cached_files.as_ref().map(Arc::clone),
+            file_row_ranges: self.file_row_ranges.as_ref().map(Arc::clone),
+            file_deleted_rows: self.file_deleted_rows.as_ref().map(Arc::clone),
             kv_cache: self.kv_cache.as_ref().map(Arc::clone),
             config: self.config.clone(),
             vortex_session: self.vortex_session.clone(),
@@ -1249,6 +1292,16 @@ impl ScandalExec {
                                     .cached_files
                                     .as_ref()
                                     .and_then(|arr| arr.get(file_idx).cloned());
+                                let allowed_ranges_item = self
+                                    .file_row_ranges
+                                    .as_ref()
+                                    .and_then(|arr| arr.get(file_idx).cloned())
+                                    .flatten();
+                                let deleted_rows_item = self
+                                    .file_deleted_rows
+                                    .as_ref()
+                                    .and_then(|arr| arr.get(file_idx).cloned())
+                                    .flatten();
                                 async move {
                                     let io_scope = sched.scope();
                                     let mut io_session = sched.session(&io_scope);
@@ -1445,6 +1498,8 @@ impl ScandalExec {
                                                         cfg_morsel.is_none() && !want_one_zone_vx,
                                                         want_one_zone_vx,
                                                         self.output_partitions,
+                                                        allowed_ranges_item.as_deref(),
+                                                        deleted_rows_item.as_ref(),
                                                         &mut io_cx,
                                                     ),
                                                     &pmp,
@@ -1497,10 +1552,43 @@ impl ScandalExec {
                                                     }
                                                 }
 
-                                                if (dyn_cols.is_empty() && !want_one_zone_vx)
+                                                if (dyn_cols.is_empty()
+                                                    && !want_one_zone_vx
+                                                    && allowed_ranges_item.is_none()
+                                                    && deleted_rows_item.is_none())
                                                     || static_plan.row_count() == 0
                                                 {
                                                     static_plan
+                                                } else if dyn_cols.is_empty()
+                                                    && !want_one_zone_vx
+                                                {
+                                                    let (plan, _) = drive_with_pump(
+                                                        build_vortex_from_cached(
+                                                            &footer,
+                                                            &FxHashMap::default(),
+                                                            None,
+                                                            None,
+                                                            obj_id,
+                                                            obj_ident,
+                                                            &sess,
+                                                            init_conj,
+                                                            init_conj,
+                                                            false,
+                                                            &[],
+                                                            sq,
+                                                            target_rows,
+                                                            cfg_morsel.is_none(),
+                                                            false,
+                                                            self.output_partitions,
+                                                            allowed_ranges_item.as_deref(),
+                                                            deleted_rows_item.as_ref(),
+                                                            &mut io_cx,
+                                                        ),
+                                                        &pmp,
+                                                    )
+                                                    .await
+                                                    .map_err(vortex_to_df_err)?;
+                                                    plan
                                                 } else {
                                                     let wrap_conj: &[scandal::compile::CompiledConjunct] =
                                                         if with_row_addr {
@@ -1526,6 +1614,8 @@ impl ScandalExec {
                                                             cfg_morsel.is_none()
                                                                 && !want_one_zone_vx,
                                                             want_one_zone_vx,
+                                                            allowed_ranges_item.as_deref(),
+                                                            deleted_rows_item.as_ref(),
                                                             &mut io_cx,
                                                         ),
                                                         &pmp,
@@ -2328,7 +2418,7 @@ impl ExecutionPlan for ScandalExec {
             return Ok(Arc::new(Statistics::new_unknown(&self.projected_schema)));
         }
 
-        let has_del = self.storage.has_deletes();
+        let has_del = self.has_deletes() || self.has_file_row_ranges();
         let is_inexact =
             !self.pushed_predicates.is_empty() || !self.dynamic_filters.is_empty() || has_del;
         let mut stats = build_schema_statistics(

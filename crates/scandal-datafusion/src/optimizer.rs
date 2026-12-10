@@ -414,6 +414,7 @@ impl PhysicalOptimizerRule for SortedProbeJoinRule {
                 scandal_exec.format(),
                 ScandalFormat::Vortex | ScandalFormat::Parquet
             ) || scandal_exec.has_deletes()
+                || scandal_exec.has_file_row_ranges()
                 || scandal_exec.is_lazy_files()
                 || !scandal_exec.pushed_predicates().is_empty()
                 || scandal_exec.limit().is_some()
@@ -629,7 +630,10 @@ fn try_attach_zone_sort(
 ) -> DFResult<Option<Arc<dyn ExecutionPlan>>> {
     let cur = peel_coop(&plan);
     if let Some(scandal) = downcast_plan::<ScandalExec>(&cur) {
-        if scandal.zone_sort_order().is_some() || scandal.has_deletes() || scandal.limit().is_some()
+        if scandal.zone_sort_order().is_some()
+            || scandal.has_deletes()
+            || scandal.has_file_row_ranges()
+            || scandal.limit().is_some()
         {
             return Ok(None);
         }

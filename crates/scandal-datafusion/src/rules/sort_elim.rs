@@ -243,6 +243,7 @@ fn try_eliminate_sort(
     if scandal.order_mode() != OrderMode::Unordered
         || scandal.is_lazy_files()
         || scandal.has_deletes()
+        || scandal.has_file_row_ranges()
         || scandal.limit().is_some()
         || !matches!(
             scandal.format(),

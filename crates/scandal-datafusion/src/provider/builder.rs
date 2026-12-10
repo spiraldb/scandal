@@ -743,6 +743,50 @@ pub(super) async fn prefetch_vortex_zone_segments(
     Ok(out)
 }
 
+/// Pre-fetches `FileStats` and `Zoned` / `ZonedV2` zone-map segments for pre-parsed Vortex
+/// [`Footer`]s corresponding 1-to-1 with the files in `storage`, returning ready-to-use
+/// [`CachedFileMetadata::Vortex`] entries for [`crate::ScandalExec::with_cached_metadata`].
+pub async fn prefetch_vortex_cached_metadata(
+    storage: &ScandalStorage,
+    footers: Vec<Footer>,
+    config: &ScandalTableConfig,
+) -> DFResult<Vec<CachedFileMetadata>> {
+    if footers.len() != storage.num_files() {
+        return Err(DataFusionError::Plan(format!(
+            "prefetch_vortex_cached_metadata expected {} footers for storage, got {}",
+            storage.num_files(),
+            footers.len()
+        )));
+    }
+    let coalesce = config.effective_coalesce(storage);
+    let scheduler = Arc::new(IoScheduler::new(config.io_limits, config.build_budget()));
+    let (io_driver, specs) =
+        register_storage_objects(storage, &scheduler, coalesce).map_err(vortex_to_df_err)?;
+    let pump = SharedIoPump::new(Arc::clone(&scheduler), io_driver);
+
+    let futs = footers.into_iter().zip(specs).map(|(footer, (obj_id, _, _))| {
+        let sched = Arc::clone(&scheduler);
+        let pmp = Arc::clone(&pump);
+        async move {
+            let io_scope = sched.scope();
+            let mut io_session = sched.session(&io_scope);
+            let zone_segs = drive_with_pump(
+                prefetch_vortex_zone_segments(&footer, obj_id, &sched, &mut io_session, &io_scope),
+                &pmp,
+            )
+            .await
+            .map_err(vortex_to_df_err)?;
+            Ok::<CachedFileMetadata, DataFusionError>(CachedFileMetadata::Vortex {
+                footer,
+                zone_segments: Arc::new(zone_segs),
+                decoded_zone_bounds: Arc::new(RwLock::new(FxHashMap::default())),
+                decoded_zone_stats: Arc::new(scandal_vortex::DecodedZoneStatsCache::new()),
+            })
+        }
+    });
+    try_join_all(futs).await
+}
+
 pub(super) fn normalize_exposed_schema(schema: &SchemaRef) -> SchemaRef {
     let mut changed = false;
     let fields: Vec<Arc<Field>> = schema

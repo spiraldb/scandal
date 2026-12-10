@@ -63,6 +63,7 @@ pub use probe_exec::{ScandalSortedProbeExec, ScandalSortedProbeTelemetry};
 pub use provider::{
     CachedFileMetadata, ScandalFormat, ScandalObjectEntry, ScandalPartition, ScandalStorage,
     ScandalTableConfig, ScandalTableProvider, VortexZoneStatEntry, default_scandal_session,
+    prefetch_vortex_cached_metadata,
 };
 pub use rules::{
     ReverseScanRule, RuntimeBloomAttachment, RuntimeBloomFilterPushdown, RuntimeBloomTelemetry,

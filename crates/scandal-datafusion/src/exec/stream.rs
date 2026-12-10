@@ -19,12 +19,15 @@ use datafusion::physical_plan::PlanProperties;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::metrics::BaselineMetrics;
 use futures::Stream;
+use futures::future::BoxFuture;
 use parking_lot::RwLock;
 use rustc_hash::{FxHashMap, FxHashSet};
+use scandal::cache::CanonicalFingerprint;
 use scandal::compile::{CompiledConjunct, DictPushdownEligibility};
 use scandal::host::PartitionStream;
 use scandal::io::{ObjectId, ObjectIdentity};
-use scandal::plan::{ColMask, FieldId, FieldMaskOps, IoCx, Plan, ScanQuery};
+use scandal::kernel::RowSet;
+use scandal::plan::{ColMask, DeleteSource, FieldId, FieldMaskOps, IoCx, Plan, ScanQuery};
 use scandal_parquet::{
     ParquetBloomStore, ParquetPlanBuilder, ParquetSchemaMap, ParquetStatsExtractor,
 };
@@ -271,6 +274,82 @@ pub(super) fn split_along_natural_chunks(
     out
 }
 
+#[derive(Debug)]
+struct StaticDeleteSource(RowSet);
+
+impl DeleteSource for StaticDeleteSource {
+    fn initial_mask(&self) -> Option<&RowSet> {
+        Some(&self.0)
+    }
+
+    fn fetch_deleted(
+        &self,
+        _surviving: &RowSet,
+        _io: &mut IoCx<'_>,
+    ) -> BoxFuture<'static, VortexResult<RowSet>> {
+        let deleted = self.0.clone();
+        Box::pin(async move { Ok(deleted) })
+    }
+
+    fn cache_digest(&self) -> Option<[u8; 32]> {
+        Some(CanonicalFingerprint::delete_rowset_digest(&self.0, false))
+    }
+}
+
+pub(super) fn intersect_sorted_windows(
+    windows: &[Range<u64>],
+    allowed: &[Range<u64>],
+) -> Vec<Range<u64>> {
+    let mut out = Vec::new();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < windows.len() && j < allowed.len() {
+        let a = &windows[i];
+        let b = &allowed[j];
+        let s = a.start.max(b.start);
+        let e = a.end.min(b.end);
+        if s < e {
+            out.push(s..e);
+        }
+        if a.end <= b.end {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    out
+}
+
+pub(super) fn attach_window_deletes(
+    plan: Arc<Plan>,
+    win: Range<u64>,
+    deleted_global: Option<&RowSet>,
+) -> Arc<Plan> {
+    let Some(deleted_global) = deleted_global else {
+        return plan;
+    };
+    if deleted_global.is_empty() || win.is_empty() {
+        return plan;
+    }
+    let intersected = deleted_global.intersect(&RowSet::from_range(win.clone()));
+    if intersected.is_empty() {
+        return plan;
+    }
+    let local = if win.start == 0 {
+        intersected
+    } else {
+        let shifted: Vec<Range<u64>> = intersected
+            .to_runs_vec()
+            .into_iter()
+            .map(|r| r.start.saturating_sub(win.start)..r.end.saturating_sub(win.start))
+            .collect();
+        RowSet::from_sorted_disjoint_runs(shifted)
+    };
+    Arc::new(Plan::Deleted {
+        data: plan,
+        deletes: Arc::new(StaticDeleteSource(local)),
+    })
+}
+
 #[expect(clippy::too_many_arguments)]
 pub(super) async fn build_vortex_from_cached(
     footer: &Footer,
@@ -289,6 +368,8 @@ pub(super) async fn build_vortex_from_cached(
     prefer_natural_chunks: bool,
     one_zone_per_morsel: bool,
     expected_workers: usize,
+    allowed_ranges: Option<&[Range<u64>]>,
+    deleted_rows: Option<&RowSet>,
     io: &mut IoCx<'_>,
 ) -> VortexResult<(Arc<Plan>, u64)> {
     if !dyn_cols.is_empty() {
@@ -308,6 +389,8 @@ pub(super) async fn build_vortex_from_cached(
             target_morsel_rows,
             prefer_natural_chunks,
             one_zone_per_morsel,
+            allowed_ranges,
+            deleted_rows,
             io,
         )
         .await;
@@ -336,7 +419,7 @@ pub(super) async fn build_vortex_from_cached(
     };
 
     #[expect(clippy::single_range_in_vec_init)]
-    let (surviving_windows, mut satisfiable_cols) = if open_conjuncts.is_empty() {
+    let (mut surviving_windows, mut satisfiable_cols) = if open_conjuncts.is_empty() {
         (vec![0..full_rows], FxHashSet::default())
     } else {
         VortexZonePruner::prune_windows_with_satisfiable_cols(
@@ -350,6 +433,10 @@ pub(super) async fn build_vortex_from_cached(
         )
         .await?
     };
+
+    if let Some(allowed) = allowed_ranges {
+        surviving_windows = intersect_sorted_windows(&surviving_windows, allowed);
+    }
 
     if has_open_dyn {
         let mut static_filter_cols = FxHashSet::default();
@@ -418,6 +505,7 @@ pub(super) async fn build_vortex_from_cached(
 
     if surviving_windows.len() == 1 && surviving_windows[0] == (0..full_rows) {
         let data_plan = registry.lower(root, &base_cx)?;
+        let data_plan = attach_window_deletes(data_plan, 0..full_rows, deleted_rows);
         if one_zone_per_morsel && static_conjuncts.is_empty() {
             if matches!(*data_plan, Plan::Indexed { .. }) {
                 return Ok((data_plan, dyn_pruned));
@@ -468,7 +556,8 @@ pub(super) async fn build_vortex_from_cached(
     let mut total_surv_rows = 0_u64;
     for win in morsel_windows {
         total_surv_rows = total_surv_rows.saturating_add(win.end.saturating_sub(win.start));
-        children.push(base_cx.with_row_window(Some(win)).lower(root)?);
+        let child = base_cx.with_row_window(Some(win.clone())).lower(root)?;
+        children.push(attach_window_deletes(child, win, deleted_rows));
     }
     if children.len() == 1
         && let Some(only) = children.pop()

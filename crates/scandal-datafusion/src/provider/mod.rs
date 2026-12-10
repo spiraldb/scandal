@@ -43,6 +43,7 @@ use crate::expr::{TranslatedFilter, translate_logical_expr};
 mod builder;
 use builder::*;
 
+pub use builder::prefetch_vortex_cached_metadata;
 pub(crate) use builder::{
     RegisteredMixedPartition, build_schema_statistics, drive_with_pump,
     predicate_touches_struct_col, register_mixed_partitions,
