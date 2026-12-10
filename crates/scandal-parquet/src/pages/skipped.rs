@@ -310,8 +310,8 @@ impl SkippedPageDecoder {
                 return Ok(builder_with_capacity(&codes_dtype, 0).finish());
             }
             let win_end = window_range.start.saturating_add(effective_win_len);
-            let mut work: Vec<IndexedPageWork> = Vec::new();
-            let mut page_spans: Vec<Range<u64>> = Vec::new();
+            let mut work: Vec<PlannedPageWork> = Vec::new();
+            let mut page_spans: Vec<(Range<u64>, usize, usize)> = Vec::new();
             for (page_idx, loc) in locs.iter().enumerate() {
                 let page_start = u64::try_from(loc.first_row_index).unwrap_or(0);
                 if page_start >= win_end {
@@ -328,15 +328,20 @@ impl SkippedPageDecoder {
                 }
                 let local_span = (abs_lo - window_range.start)..(abs_hi - window_range.start);
                 if row_set_overlaps_range(rows, local_span.clone()) {
-                    let page_rows = page_end.saturating_sub(page_start);
-                    work.push(IndexedPageWork {
-                        page_idx,
-                        offset: u64::try_from(loc.offset).unwrap_or(0),
-                        compressed_page_size: u64::try_from(loc.compressed_page_size).unwrap_or(0),
+                    let page_rows = usize::try_from(page_end.saturating_sub(page_start))
+                        .map_err(|e| vortex_err!("Page row count overflow: {e}"))?;
+                    let page_offset = usize::try_from(abs_lo - page_start)
+                        .map_err(|e| vortex_err!("Page offset overflow: {e}"))?;
+                    let span_len = usize::try_from(abs_hi - abs_lo)
+                        .map_err(|e| vortex_err!("Page span length overflow: {e}"))?;
+                    work.push(PlannedPageWork {
+                        loc: loc.clone(),
+                        page_start,
+                        page_end,
                         page_rows,
                         local_runs: Vec::new(),
                     });
-                    page_spans.push(local_span);
+                    page_spans.push((local_span, page_offset, span_len));
                 }
             }
             if work.is_empty() {
@@ -352,9 +357,11 @@ impl SkippedPageDecoder {
             )?;
             let mut fused_codes = BufferMut::<u32>::with_capacity(total_sel_rows);
             let mut validity_buf: Option<vortex_buffer::BitBufferMut> = None;
-            for ((item, page), local_span) in
+            for ((item, page), (local_span, page_offset, span_len)) in
                 work.iter().zip(pages.iter()).zip(page_spans.iter())
             {
+                let page_offset = *page_offset;
+                let span_len = *span_len;
                 let Some(mask) = rows.slice_to_mask(local_span.clone()) else {
                     continue;
                 };
@@ -363,7 +370,7 @@ impl SkippedPageDecoder {
                     vortex_mask::Mask::AllTrue(_) => {
                         let (enc_codes, pv) =
                             DefLevelSplitter::split_flat_page(page, descr.max_def_level())?;
-                        if pv.is_all_present() {
+                        if pv.is_all_present() && page_offset == 0 && span_len == item.page_rows {
                             let present = pv.present_count();
                             if present > 0 {
                                 let prior_len = fused_codes.len();
@@ -393,12 +400,16 @@ impl SkippedPageDecoder {
                         let prim = decoded.as_opt::<Primitive>().ok_or_else(|| {
                             vortex_err!("Expected PrimitiveArray from decode_codes_only")
                         })?;
-                        fused_codes.extend_from_slice(prim.as_slice::<u32>());
+                        let codes_slice = prim.as_slice::<u32>();
+                        let end = (page_offset + span_len).min(codes_slice.len());
+                        let slice_range = page_offset.min(end)..end;
+                        let slice_len = slice_range.len();
+                        fused_codes.extend_from_slice(&codes_slice[slice_range.clone()]);
                         let prim_val = prim.validity()?;
                         match &prim_val {
                             Validity::NonNullable | Validity::AllValid => {
                                 if let Some(b) = validity_buf.as_mut() {
-                                    b.append_n(true, prim.len());
+                                    b.append_n(true, slice_len);
                                 }
                             }
                             Validity::AllInvalid => {
@@ -408,7 +419,7 @@ impl SkippedPageDecoder {
                                     nb.append_n(true, prior_len);
                                     nb
                                 });
-                                b.append_n(false, prim.len());
+                                b.append_n(false, slice_len);
                             }
                             Validity::Array(arr) => {
                                 let b = validity_buf.get_or_insert_with(|| {
@@ -420,7 +431,10 @@ impl SkippedPageDecoder {
                                 let bool_arr = arr
                                     .as_opt::<Bool>()
                                     .ok_or_else(|| vortex_err!("Expected Bool validity array"))?;
-                                b.append_buffer(&bool_arr.to_bit_buffer());
+                                let v_bits = bool_arr.to_bit_buffer();
+                                for i in slice_range {
+                                    b.append(v_bits.value(i));
+                                }
                             }
                         }
                     }
@@ -438,7 +452,7 @@ impl SkippedPageDecoder {
                         let codes_slice = prim.as_slice::<u32>();
                         let bit_buf = vals.bit_buffer();
                         for idx in bit_buf.set_indices() {
-                            if let Some(&code) = codes_slice.get(idx) {
+                            if let Some(&code) = codes_slice.get(page_offset + idx) {
                                 fused_codes.push(code);
                             }
                         }
@@ -471,29 +485,21 @@ impl SkippedPageDecoder {
                                     .ok_or_else(|| vortex_err!("Expected Bool validity array"))?;
                                 let v_bits = bool_arr.to_bit_buffer();
                                 for idx in bit_buf.set_indices() {
-                                    if idx < codes_slice.len() {
-                                        b.append(v_bits.value(idx));
+                                    let page_idx = page_offset + idx;
+                                    if page_idx < codes_slice.len() {
+                                        b.append(v_bits.value(page_idx));
                                     }
                                 }
                             }
                         }
                     }
                 }
-                let _ = item.page_rows;
             }
-            let codes_len = fused_codes.len();
             let final_val = match validity_buf {
-                Some(mut b) => Validity::Array(
-                    vortex_array::arrays::BoolArray::from_bit_buffer(
-                        b.freeze(),
-                        Validity::NonNullable,
-                    )
-                    .into_array(),
-                ),
+                Some(b) => Validity::from(b.freeze()),
                 None if nullable_codes => Validity::AllValid,
                 None => Validity::NonNullable,
             };
-            let _ = codes_len;
             return Ok(PrimitiveArray::new(fused_codes.freeze(), final_val).into_array());
         }
 

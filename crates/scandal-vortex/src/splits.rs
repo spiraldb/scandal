@@ -420,8 +420,7 @@ pub(crate) fn compute_struct_morsel_windows(
             if boundaries.last().copied() != Some(full_rows) {
                 boundaries.push(full_rows);
             }
-            let soft: std::collections::BTreeSet<u64> = chunk_ends.iter().copied().collect();
-            let merged = merge_small_spans(boundaries, &soft, DEFAULT_MIN_MORSEL_ROWS, None);
+            let merged = merge_small_spans(boundaries, &chunk_ends, DEFAULT_MIN_MORSEL_ROWS, None);
             let natural_windows: Vec<Range<u64>> = merged
                 .windows(2)
                 .filter_map(|w| (w[0] < w[1]).then_some(w[0]..w[1]))
