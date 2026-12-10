@@ -281,17 +281,25 @@ impl PhysicalOptimizerRule for TopKZoneOrderRule {
                         let primary_sort = sort_exec.expr().first();
                         if let Some(col) =
                             (primary_sort.expr.as_ref() as &dyn Any).downcast_ref::<Column>()
-                            && let Some(single_p_input) = try_attach_zone_sort_single_partition(
+                            && let Some(updated_input) = try_attach_zone_sort(
                                 Arc::clone(sort_exec.input()),
                                 col.index(),
                                 primary_sort.options,
                             )?
                         {
-                            let collapsed_sort =
-                                SortExec::new(sort_exec.expr().clone(), single_p_input)
-                                    .with_fetch(Some(eff_fetch))
-                                    .with_preserve_partitioning(false);
-                            return Ok(Transformed::yes(Arc::new(collapsed_sort)));
+                            let updated_sort = sort_exec.input().eq(&updated_input);
+                            if !updated_sort {
+                                let new_sort = Arc::new(
+                                    SortExec::new(sort_exec.expr().clone(), updated_input)
+                                        .with_fetch(Some(sort_fetch))
+                                        .with_preserve_partitioning(sort_exec.preserve_partitioning()),
+                                );
+                                let updated_spm = node.replace_children(
+                                    vec![new_sort],
+                                    ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+                                )?;
+                                return Ok(Transformed::yes(updated_spm));
+                            }
                         }
                     }
                 }
@@ -312,7 +320,7 @@ impl PhysicalOptimizerRule for TopKZoneOrderRule {
                 return Ok(Transformed::no(node));
             };
 
-            let Some(rewritten_input) = try_attach_zone_sort_single_partition(
+            let Some(rewritten_input) = try_attach_zone_sort(
                 Arc::clone(sort_exec.input()),
                 col.index(),
                 primary_sort.options,
@@ -612,7 +620,7 @@ fn remap_lex_ordering_through_proj(
     LexOrdering::new(exprs)
 }
 
-fn try_attach_zone_sort_single_partition(
+fn try_attach_zone_sort(
     plan: Arc<dyn ExecutionPlan>,
     projected_col_idx: usize,
     options: arrow_schema::SortOptions,
@@ -638,7 +646,11 @@ fn try_attach_zone_sort_single_partition(
         ) {
             return Ok(None);
         }
-        let updated = scandal.clone_with_zone_sort_and_partitions(target_col, options, 1);
+        let updated = scandal.clone_with_zone_sort_and_partitions(
+            target_col,
+            options,
+            scandal.output_partitions(),
+        );
         return Ok(Some(Arc::new(updated)));
     }
 
@@ -649,7 +661,7 @@ fn try_attach_zone_sort_single_partition(
         let Some(inner_col) = (proj_expr.expr.as_ref() as &dyn Any).downcast_ref::<Column>() else {
             return Ok(None);
         };
-        let Some(new_child) = try_attach_zone_sort_single_partition(
+        let Some(new_child) = try_attach_zone_sort(
             Arc::clone(proj.input()),
             inner_col.index(),
             options,

@@ -6,7 +6,7 @@
 use std::cmp::Ordering as CmpOrdering;
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use arrow_array::{ArrayRef as ArrowArrayRef, Int64Array, RecordBatch, UInt64Array};
 use arrow_schema::{DataType, SchemaRef, TimeUnit};
@@ -25,7 +25,9 @@ use datafusion::physical_plan::metrics::{
 use datafusion::physical_plan::statistics::StatisticsArgs;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
+use parking_lot::Mutex;
 use scandal::compile::{Blueprint, EvidenceEvaluator};
+use tokio::sync::OnceCell;
 use scandal::host::SharedIoPump;
 use scandal::io::IoScheduler;
 use scandal::plan::{
@@ -473,6 +475,65 @@ impl DTypeAggGroup {
     }
 }
 
+struct SharedFallbackScan {
+    group_idx: usize,
+    missing_slots: Option<Vec<usize>>,
+    scan: Arc<Scan>,
+}
+
+struct SharedAggScanState {
+    pump: Arc<SharedIoPump>,
+    folded_groups: Mutex<Option<Vec<DTypeAggGroup>>>,
+    fallback_scans: Vec<SharedFallbackScan>,
+    folded_zones: u64,
+    fallback_zones: u64,
+    active_streams: Arc<AtomicUsize>,
+}
+
+struct AggStreamTicket {
+    shared_state_slot: Arc<Mutex<Arc<OnceCell<SharedAggScanState>>>>,
+    shared_state: Arc<OnceCell<SharedAggScanState>>,
+    registered: bool,
+}
+
+impl AggStreamTicket {
+    fn acquire(shared_state_slot: &Arc<Mutex<Arc<OnceCell<SharedAggScanState>>>>) -> Self {
+        let shared_state = { Arc::clone(&shared_state_slot.lock()) };
+        if let Some(state) = shared_state.get() {
+            state.active_streams.fetch_add(1, Ordering::AcqRel);
+            Self {
+                shared_state_slot: Arc::clone(shared_state_slot),
+                shared_state,
+                registered: true,
+            }
+        } else {
+            Self {
+                shared_state_slot: Arc::clone(shared_state_slot),
+                shared_state,
+                registered: false,
+            }
+        }
+    }
+
+    fn register_if_needed(&mut self, state: &SharedAggScanState) {
+        if !self.registered {
+            state.active_streams.fetch_add(1, Ordering::AcqRel);
+            self.registered = true;
+        }
+    }
+}
+
+impl Drop for AggStreamTicket {
+    fn drop(&mut self) {
+        if self.registered
+            && let Some(state) = self.shared_state.get()
+            && state.active_streams.fetch_sub(1, Ordering::AcqRel) == 1
+        {
+            *self.shared_state_slot.lock() = Arc::new(OnceCell::new());
+        }
+    }
+}
+
 /// DataFusion 56 [`ExecutionPlan`] executing ungrouped aggregates directly over [`ScandalExec`]
 /// via [`ScanAggState`] (`AggregateFnRef` + `AccumulatorRef`).
 #[derive(Debug)]
@@ -485,6 +546,7 @@ pub struct ScandalAggExec {
     cache: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
     counters: Arc<SharedAggCounters>,
+    shared_state: Arc<Mutex<Arc<OnceCell<SharedAggScanState>>>>,
 }
 
 impl ScandalAggExec {
@@ -515,6 +577,7 @@ impl ScandalAggExec {
             cache,
             metrics,
             counters,
+            shared_state: Arc::new(Mutex::new(Arc::new(OnceCell::new()))),
         }
     }
 
@@ -536,29 +599,36 @@ impl ScandalAggExec {
         self.counters.snapshot()
     }
 
-    async fn evaluate_single_row(&self) -> DFResult<RecordBatch> {
+    async fn init_shared_agg_state(&self) -> DFResult<SharedAggScanState> {
         let pushed_preds = self.source.pushed_predicates();
-        let mut zone_cols = Vec::new();
-        for pred in pushed_preds {
-            zone_cols.extend_from_slice(pred.referenced_cols());
-        }
-        for agg in &self.aggs {
-            agg.collect_referenced_cols(&mut zone_cols);
-        }
-        zone_cols.sort_unstable();
-        zone_cols.dedup();
-
-        let (root_plan, _bp, _open_cols, scheduler, pump, _cloud) = self
-            .source
-            .open_plan_with_zone_cols(&zone_cols, true)
-            .await?;
-
         let fallback_schema_dtype = self
             .source
             .vortex_session()
             .arrow()
             .from_arrow_schema(self.source.table_schema().as_ref())
             .unwrap_or(DType::Null);
+
+        let can_zone_fold = pushed_preds.is_empty()
+            || pushed_preds
+                .iter()
+                .all(|p| EvidenceEvaluator::compile_falsify_proof(p.expr(), &fallback_schema_dtype).is_some());
+
+        let mut zone_cols = Vec::new();
+        if can_zone_fold {
+            for pred in pushed_preds {
+                zone_cols.extend_from_slice(pred.referenced_cols());
+            }
+            for agg in &self.aggs {
+                agg.collect_referenced_cols(&mut zone_cols);
+            }
+            zone_cols.sort_unstable();
+            zone_cols.dedup();
+        }
+
+        let (root_plan, _bp, _open_cols, scheduler, pump, _cloud) = self
+            .source
+            .open_plan_with_zone_cols(&zone_cols, false)
+            .await?;
 
         let mut units = Vec::new();
         flatten_concat_units(&root_plan, &mut units);
@@ -731,68 +801,170 @@ impl ScandalAggExec {
             }
         }
 
-        let mut group_outputs: Vec<Vec<Scalar>> = Vec::with_capacity(groups.len());
-        for mut group in groups {
+        let mut fallback_scans = Vec::new();
+        for (group_idx, group) in groups.iter_mut().enumerate() {
             // 1. Scan satisfied zones that had partial `None` fallback slots (0 filter columns read!).
-            for (missing_slots, plans) in group.satisfied_fallback_by_slots {
+            for (missing_slots, plans) in std::mem::take(&mut group.satisfied_fallback_by_slots) {
                 let sub_requests: Vec<AggRequest> = missing_slots
                     .iter()
                     .map(|&s| group.requests[s].clone())
                     .collect();
-                if let Some(mut sub_state) = run_aggregate_scan(
+                if let Some(scan) = open_aggregate_scan(
                     plans,
                     &group.dtype,
                     None,
                     sub_requests,
                     &scheduler,
-                    &pump,
                     self.source.vortex_session(),
                     self.source.kv_cache(),
+                    self.output_partitions,
+                ) {
+                    fallback_scans.push(SharedFallbackScan {
+                        group_idx,
+                        missing_slots: Some(missing_slots),
+                        scan,
+                    });
+                }
+            }
+
+            // 2. Scan uncertain boundary zones with full pushed predicates active!
+            let uncertain = std::mem::take(&mut group.uncertain_plans);
+            if !uncertain.is_empty()
+                && let Some(scan) = open_aggregate_scan(
+                    uncertain,
+                    &group.dtype,
+                    group.combined_filter.clone(),
+                    group.requests.clone(),
+                    &scheduler,
+                    self.source.vortex_session(),
+                    self.source.kv_cache(),
+                    self.output_partitions,
                 )
-                .await?
-                {
-                    for (src_idx, &dst_idx) in missing_slots.iter().enumerate() {
+            {
+                fallback_scans.push(SharedFallbackScan {
+                    group_idx,
+                    missing_slots: None,
+                    scan,
+                });
+            }
+        }
+
+        Ok(SharedAggScanState {
+            pump,
+            folded_groups: Mutex::new(Some(groups)),
+            fallback_scans,
+            folded_zones,
+            fallback_zones,
+            active_streams: Arc::new(AtomicUsize::new(0)),
+        })
+    }
+
+    async fn execute_partition(
+        &self,
+        partition: usize,
+        mut ticket: AggStreamTicket,
+    ) -> DFResult<Option<RecordBatch>> {
+        let shared = ticket
+            .shared_state
+            .get_or_try_init(|| self.init_shared_agg_state())
+            .await?;
+        ticket.register_if_needed(shared);
+
+        let mut local_results: Vec<(usize, Option<&Vec<usize>>, ScanAggState)> =
+            Vec::with_capacity(shared.fallback_scans.len());
+        for fb in &shared.fallback_scans {
+            let state = shared
+                .pump
+                .drive_aggregate(Arc::clone(&fb.scan))
+                .await
+                .map_err(map_agg_vortex_err)?;
+            local_results.push((fb.group_idx, fb.missing_slots.as_ref(), state));
+        }
+
+        if partition == 0 {
+            let mut groups = shared
+                .folded_groups
+                .lock()
+                .take()
+                .unwrap_or_default();
+            for (group_idx, missing_slots_opt, mut state) in local_results {
+                if let Some(group) = groups.get_mut(group_idx) {
+                    if let Some(missing_slots) = missing_slots_opt {
+                        for (src_idx, &dst_idx) in missing_slots.iter().enumerate() {
+                            group
+                                .agg_state
+                                .merge_slot_from(dst_idx, &mut state, src_idx)
+                                .map_err(map_agg_vortex_err)?;
+                        }
+                    } else {
                         group
                             .agg_state
-                            .merge_slot_from(dst_idx, &mut sub_state, src_idx)
+                            .merge_from(&mut state)
                             .map_err(map_agg_vortex_err)?;
                     }
                 }
             }
 
-            // 2. Scan uncertain boundary zones with full pushed predicates active!
-            if !group.uncertain_plans.is_empty()
-                && let Some(mut unc_state) = run_aggregate_scan(
-                    group.uncertain_plans,
-                    &group.dtype,
-                    group.combined_filter.clone(),
-                    group.requests.clone(),
-                    &scheduler,
-                    &pump,
-                    self.source.vortex_session(),
-                    self.source.kv_cache(),
-                )
-                .await?
-            {
-                group
-                    .agg_state
-                    .merge_from(&mut unc_state)
-                    .map_err(map_agg_vortex_err)?;
+            let mut group_outputs: Vec<Vec<Scalar>> = Vec::with_capacity(groups.len());
+            for mut group in groups {
+                let scalars = group.agg_state.finish().map_err(map_agg_vortex_err)?;
+                group_outputs.push(scalars);
             }
 
-            let scalars = group.agg_state.finish().map_err(map_agg_vortex_err)?;
-            group_outputs.push(scalars);
+            let pm = shared.pump.metrics();
+            self.counters.record(ScandalAggTelemetry {
+                zones_folded_zero_io: shared.folded_zones,
+                zones_scanned_fallback: shared.fallback_zones,
+                physical_gets: pm.physical_gets,
+                bytes_transferred: pm.bytes_read,
+            });
+
+            let batch = finalize_agg_batch(&self.aggs, &group_outputs, &self.output_schema)?;
+            Ok(Some(batch))
+        } else {
+            if local_results.is_empty() {
+                return Ok(None);
+            }
+            let pushed_preds = self.source.pushed_predicates();
+            let mut groups: Vec<(usize, DTypeAggGroup)> = Vec::new();
+            for (group_idx, missing_slots_opt, mut state) in local_results {
+                let pos = if let Some(p) = groups.iter().position(|(idx, _)| *idx == group_idx) {
+                    p
+                } else {
+                    let dtype = self
+                        .source
+                        .vortex_session()
+                        .arrow()
+                        .from_arrow_schema(self.source.table_schema().as_ref())
+                        .unwrap_or(DType::Null);
+                    let g = DTypeAggGroup::try_new(dtype, &self.aggs, pushed_preds)?;
+                    groups.push((group_idx, g));
+                    groups.len() - 1
+                };
+                if let Some(missing_slots) = missing_slots_opt {
+                    for (src_idx, &dst_idx) in missing_slots.iter().enumerate() {
+                        groups[pos]
+                            .1
+                            .agg_state
+                            .merge_slot_from(dst_idx, &mut state, src_idx)
+                            .map_err(map_agg_vortex_err)?;
+                    }
+                } else {
+                    groups[pos]
+                        .1
+                        .agg_state
+                        .merge_from(&mut state)
+                        .map_err(map_agg_vortex_err)?;
+                }
+            }
+            let mut group_outputs: Vec<Vec<Scalar>> = Vec::with_capacity(groups.len());
+            for (_, mut group) in groups {
+                let scalars = group.agg_state.finish().map_err(map_agg_vortex_err)?;
+                group_outputs.push(scalars);
+            }
+            let batch = finalize_agg_batch(&self.aggs, &group_outputs, &self.output_schema)?;
+            Ok(Some(batch))
         }
-
-        let pm = pump.metrics();
-        self.counters.record(ScandalAggTelemetry {
-            zones_folded_zero_io: folded_zones,
-            zones_scanned_fallback: fallback_zones,
-            physical_gets: pm.physical_gets,
-            bytes_transferred: pm.bytes_read,
-        });
-
-        finalize_agg_batch(&self.aggs, &group_outputs, &self.output_schema)
     }
 }
 
@@ -924,12 +1096,7 @@ impl ExecutionPlan for ScandalAggExec {
             )));
         }
         let out_schema = Arc::clone(&self.output_schema);
-        if partition > 0 {
-            return Ok(Box::pin(RecordBatchStreamAdapter::new(
-                out_schema,
-                futures::stream::empty(),
-            )));
-        }
+        let ticket = AggStreamTicket::acquire(&self.shared_state);
 
         let exec_clone = Self {
             source: Arc::clone(&self.source),
@@ -940,18 +1107,28 @@ impl ExecutionPlan for ScandalAggExec {
             cache: Arc::clone(&self.cache),
             metrics: self.metrics.clone(),
             counters: Arc::clone(&self.counters),
+            shared_state: Arc::clone(&self.shared_state),
         };
         let baseline = BaselineMetrics::new(&self.metrics, partition);
         let single_fut = async move {
-            let batch = exec_clone.evaluate_single_row().await?;
-            baseline.record_output(batch.num_rows());
+            let batch_opt = exec_clone.execute_partition(partition, ticket).await?;
+            if let Some(ref batch) = batch_opt {
+                baseline.record_output(batch.num_rows());
+            }
             baseline.done();
-            Ok::<RecordBatch, DataFusionError>(batch)
+            Ok::<Option<RecordBatch>, DataFusionError>(batch_opt)
         };
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
-            out_schema,
+        let stream = futures::stream::StreamExt::filter_map(
             futures::stream::once(single_fut),
-        )))
+            |res| async move {
+                match res {
+                    Ok(Some(batch)) => Some(Ok(batch)),
+                    Ok(None) => None,
+                    Err(e) => Some(Err(e)),
+                }
+            },
+        );
+        Ok(Box::pin(RecordBatchStreamAdapter::new(out_schema, stream)))
     }
 }
 
@@ -979,19 +1156,19 @@ fn map_agg_vortex_err(err: VortexError) -> DataFusionError {
 }
 
 #[expect(clippy::too_many_arguments)]
-async fn run_aggregate_scan(
+fn open_aggregate_scan(
     plans: Vec<Arc<Plan>>,
     dtype: &DType,
     filter: Option<BoundExpression>,
     requests: Vec<AggRequest>,
     scheduler: &Arc<IoScheduler>,
-    pump: &Arc<SharedIoPump>,
     session: &vortex_session::VortexSession,
     kv_cache: Option<&Arc<scandal::ScanKvCache>>,
-) -> DFResult<Option<ScanAggState>> {
+    expected_workers: usize,
+) -> Option<Arc<Scan>> {
     let total_rows: u64 = plans.iter().map(|p| p.row_count()).sum();
     if total_rows == 0 || requests.is_empty() {
-        return Ok(None);
+        return None;
     }
     let root = if plans.len() == 1 {
         Arc::clone(&plans[0])
@@ -1003,19 +1180,15 @@ async fn run_aggregate_scan(
         })
     };
     let bp = Arc::new(Blueprint::compile_aggregates(filter, requests));
-    let mut scan_options = ScanOptions::new();
+    let mut scan_options = ScanOptions::new().with_expected_workers(expected_workers.max(1));
     if let Some(kv) = kv_cache {
         scan_options = scan_options.with_kv_cache(Arc::clone(kv));
     }
-    let scan = Arc::new(
+    Some(Arc::new(
         Scan::open_with_scheduler(root, bp, Arc::clone(scheduler), OrderMode::Unordered)
             .with_options(scan_options)
             .with_session(session.clone()),
-    );
-    pump.drive_aggregate(scan)
-        .await
-        .map(Some)
-        .map_err(map_agg_vortex_err)
+    ))
 }
 
 fn flatten_concat_units(plan: &Arc<Plan>, out: &mut Vec<Arc<Plan>>) {

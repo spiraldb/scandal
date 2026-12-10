@@ -78,8 +78,11 @@ impl PhysicalOptimizerRule for AggregatePushdownRule {
                     };
                     let inner = peel_coop(child0);
                     // Case A: `AggregateExec(Partial)` was already rewritten to `ScandalAggExec(Partial)`
-                    // by the bottom-up walk — collapse the outer `Final -> CoalescePartitionsExec`!
-                    if let Some(scandal_agg) = downcast_plan::<ScandalAggExec>(&inner) {
+                    // by the bottom-up walk — collapse the outer `Final -> CoalescePartitionsExec` only
+                    // when single-partition; multi-partition plans keep `Final -> Coalesce -> ScandalAggExec(Partial)`.
+                    if let Some(scandal_agg) = downcast_plan::<ScandalAggExec>(&inner)
+                        && scandal_agg.output_partitions() <= 1
+                    {
                         let single_aggs: Vec<ScandalAggExpr> = scandal_agg
                             .aggs()
                             .iter()
@@ -113,6 +116,7 @@ impl PhysicalOptimizerRule for AggregatePushdownRule {
                         && physical_exprs_equal_aggs(agg_exec.aggr_expr(), partial_agg.aggr_expr())
                         && let Some((scandal_exec, proj_exprs)) =
                             extract_scandal_with_proj_exprs(partial_agg.input())
+                        && scandal_exec.output_partitions() <= 1
                         && let Some(lowered) = try_lower_aggs_full(
                             partial_agg.aggr_expr(),
                             false,

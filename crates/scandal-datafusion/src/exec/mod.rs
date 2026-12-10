@@ -798,8 +798,7 @@ impl ScandalExec {
         let runtime_bloom_opt = self.runtime_bloom.clone();
         let vx_bloom_idx_opt = self.config.vortex_bloom_index.clone();
         let has_runtime_bloom = runtime_bloom_opt.is_some() || vx_bloom_idx_opt.is_some();
-        let one_zone =
-            one_zone_per_morsel || is_topk_zone_order || is_ordered_scan || has_runtime_bloom;
+        let one_zone = one_zone_per_morsel || is_ordered_scan || has_runtime_bloom;
 
         let base_table_dtype = self
             .vortex_session
