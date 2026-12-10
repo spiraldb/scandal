@@ -327,8 +327,7 @@ impl Worker {
                         if val_plan.is_none()
                             && resolved.len() == 1
                             && let Plan::Nested(nested_node) = resolved[0].1.as_ref()
-                            && let Some((target_path, path_expr)) = &conjunct.single_path_expr
-                            && target_path.parts().len() == 1
+                            && let Some((_, col_expr)) = &conjunct.single_col_expr
                         {
                             let eval_rows = state
                                 .satisfaction
@@ -341,7 +340,7 @@ impl Worker {
                             if let Some(task) = self.spawn_nested_filter_task(
                                 Arc::clone(nested_node),
                                 eval_rows.clone(),
-                                path_expr.clone(),
+                                col_expr.clone(),
                             ) {
                                 let est_bytes = bufs.total_bytes();
                                 let pending = PendingNode::NestedFilter {

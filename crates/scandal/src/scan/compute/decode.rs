@@ -231,6 +231,9 @@ pub(crate) fn decode_plan_at_plan_path(
                             .and_then(|sf| sf.field_name(idx).cloned())
                             .unwrap_or_else(|| format!("c_{idx}").into());
                         let child_masks = FieldMaskOps::step(masks, &Field::Name(name.clone()));
+                        if child_masks.is_empty() {
+                            continue;
+                        }
                         let is_full_child = child_masks.iter().any(FieldMask::matches_all);
                         if is_root && is_full_child {
                             let top_slot = runtime.blueprint.slot_for_field_id(FieldId(idx));
@@ -241,6 +244,11 @@ pub(crate) fn decode_plan_at_plan_path(
                         assembled.push((idx, name, col_arr));
                     }
                 }
+                let all_grouped = !grouped_indices.is_empty()
+                    && FieldMaskOps::resolve_struct_indices(fields.dtype(), masks)
+                        .into_iter()
+                        .all(|idx| grouped_indices.contains(&idx));
+                if !all_grouped {
                 for (idx, child) in fields.fields(masks)? {
                     if grouped_indices.contains(&idx) {
                         continue;
@@ -284,6 +292,7 @@ pub(crate) fn decode_plan_at_plan_path(
                         }
                         assembled.push((idx, name, arr));
                     }
+                }
                 }
                 assembled.sort_by_key(|(idx, _, _)| *idx);
                 let mut names = Vec::with_capacity(assembled.len());

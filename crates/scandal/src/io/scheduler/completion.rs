@@ -182,7 +182,11 @@ impl IoScheduler {
                 // Retain in `EntryState::Held` if an active `Announce`/`Prefetch` or `shared_scopes`
                 // scope still wants it AND `SegmentBudget` allows caching (reclaiming older cached
                 // entries on Host if needed, with Detach-on-Retain already applied!).
-                if retain_in_held && let Ok(detached_buf) = member_result {
+                // Skip when `retain_as_slab` will retain the Host buffer in `gap_slabs` below,
+                // avoiding double-reserving `SegmentBudget` for the same bytes.
+                let skip_held_for_slab =
+                    group.placement == MemoryPlacement::Host && !slab_scopes.is_empty() && retain_as_slab;
+                if retain_in_held && !skip_held_for_slab && let Ok(detached_buf) = member_result {
                     let buf_len = detached_buf.len();
                     let permit = match &self.budget {
                         Some(budget) => {

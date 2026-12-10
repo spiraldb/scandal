@@ -65,9 +65,10 @@ impl EqSet {
             let list_scalar = list_expr.as_opt::<Literal>()?;
             let list_val = list_scalar.as_list_opt()?;
             let elems = list_val.elements()?;
+            let mut seen = rustc_hash::FxHashSet::with_capacity_and_hasher(elems.len(), Default::default());
             let mut values = Vec::with_capacity(elems.len());
             for elem in elems {
-                if !elem.is_null() && !values.contains(&elem) {
+                if !elem.is_null() && seen.insert(elem.clone()) {
                     values.push(elem);
                 }
             }
@@ -97,8 +98,9 @@ impl EqSet {
             if left.path != right.path || left.is_list_contains != right.is_list_contains {
                 return None;
             }
+            let mut seen: rustc_hash::FxHashSet<Scalar> = left.values.iter().cloned().collect();
             for v in right.values {
-                if !left.values.contains(&v) {
+                if seen.insert(v.clone()) {
                     left.values.push(v);
                 }
             }
@@ -353,7 +355,7 @@ mod tests {
         }
         fn expand(
             &self,
-            _masks: &[crate::plan::FieldMask],
+            _query: &ScanQuery,
             _io: &mut IoCx<'_>,
         ) -> BoxFuture<'_, VortexResult<Arc<Plan>>> {
             panic!("expand must not be called when prune() returns Prune");

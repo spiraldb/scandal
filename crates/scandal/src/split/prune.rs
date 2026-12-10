@@ -19,9 +19,9 @@ use crate::plan::{
 struct TaskStorage<T: ?Sized + 'static, Arg> {
     owner: Arc<T>,
     arg: Arg,
-    scheduler: Arc<IoScheduler>,
-    scope: Arc<IoScope>,
     session: IoSession,
+    scope: Arc<IoScope>,
+    scheduler: Arc<IoScheduler>,
 }
 
 struct InitAbortGuard<T: ?Sized + 'static, Arg> {

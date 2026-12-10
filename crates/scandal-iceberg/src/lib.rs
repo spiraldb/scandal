@@ -111,7 +111,7 @@ mod tests {
             }],
             Some(999),
         );
-        let expanded = rt.block_on(snap.expand(&[FieldMask::All], &mut io))?;
+        let expanded = rt.block_on(snap.expand(&ScanQuery::default(), &mut io))?;
         assert_eq!(expanded.row_count(), 0);
         assert_eq!(pruned_calls.load(Ordering::Relaxed), 0);
 
@@ -123,7 +123,7 @@ mod tests {
             None,
         );
         assert!(
-            rt.block_on(eq_snap.expand(&[FieldMask::All], &mut io))
+            rt.block_on(eq_snap.expand(&ScanQuery::default(), &mut io))
                 .is_err()
         );
         Ok(())
@@ -315,7 +315,7 @@ mod tests {
             None,
         );
 
-        let expanded = rt.block_on(snap.expand_query(&query, &mut io))?;
+        let expanded = rt.block_on(snap.expand(&query, &mut io))?;
         assert_eq!(expanded.row_count(), 200);
         assert_eq!(pruned_del_calls.load(Ordering::Relaxed), 0);
         assert_eq!(f0_filters.load(Ordering::Relaxed), 99); // never expanded!
@@ -344,7 +344,7 @@ mod tests {
             None,
         );
         assert!(
-            rt.block_on(bad_oob_snap.expand_query(&query, &mut io))
+            rt.block_on(bad_oob_snap.expand(&query, &mut io))
                 .is_err()
         );
 
@@ -368,7 +368,7 @@ mod tests {
             None,
         );
         assert!(
-            rt.block_on(bad_compacted_snap.expand_query(&query, &mut io))
+            rt.block_on(bad_compacted_snap.expand(&query, &mut io))
                 .is_err()
         );
         Ok(())
@@ -505,7 +505,7 @@ mod tests {
             }],
             None,
         );
-        let exp_ok = rt.block_on(snap_identified.expand(&[FieldMask::All], &mut io))?;
+        let exp_ok = rt.block_on(snap_identified.expand(&ScanQuery::default(), &mut io))?;
         let Plan::Concat { children: c_ok, .. } = exp_ok.as_ref() else {
             vortex_bail!("expected Plan::Concat");
         };
@@ -523,7 +523,7 @@ mod tests {
             }],
             None,
         );
-        let exp_unident = rt.block_on(snap_unident.expand(&[FieldMask::All], &mut io))?;
+        let exp_unident = rt.block_on(snap_unident.expand(&ScanQuery::default(), &mut io))?;
         let Plan::Concat {
             children: c_unident,
             ..

@@ -609,6 +609,14 @@ impl Worker {
         loop {
             let cur_plan = Arc::clone(&state.lease.plan);
             match cur_plan.as_ref() {
+                Plan::Empty { .. } => {
+                    if let Some(guard) = state.span_guard.take() {
+                        drop(guard);
+                    } else {
+                        self.output.mark_pruned(state.lease.row_range);
+                    }
+                    return Ok(());
+                }
                 Plan::Deleted { data, deletes } => {
                     let delete_digest = deletes.cache_digest();
                     state.lease.has_opaque_deletes |= delete_digest.is_none();
@@ -780,7 +788,7 @@ impl Worker {
         let has_unsatisfied_static = self.has_unsatisfied_conjuncts(&state.satisfaction);
         let can_column_filter = matches!(
             state.lease.plan.as_ref(),
-            Plan::Struct { .. } | Plan::Leaf(_)
+            Plan::Struct { .. } | Plan::Leaf(_) | Plan::Nested(_)
         ) || peel_dict_plan(&state.lease.plan).is_some();
         if has_unsatisfied_static && can_column_filter {
             return self.start_filter_then_project(state, is_lookahead);

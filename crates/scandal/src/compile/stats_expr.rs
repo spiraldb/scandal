@@ -237,7 +237,14 @@ impl ZoneStats {
     /// which indicates an unincremented truncated prefix that is NOT a valid upper bound).
     #[must_use]
     pub fn upper_bound(&self) -> Option<UpperBound> {
-        if !self.is_exact && self.min.is_some() && self.min == self.max {
+        if !self.is_exact
+            && self.min.is_some()
+            && self.min == self.max
+            && matches!(
+                self.max.as_ref().map(Scalar::dtype),
+                Some(DType::Utf8(_) | DType::Binary(_))
+            )
+        {
             return None;
         }
         self.max.clone().map(|s| {

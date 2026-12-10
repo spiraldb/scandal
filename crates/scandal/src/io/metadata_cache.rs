@@ -44,7 +44,7 @@ impl MetadataCache {
     /// Looks up a typed metadata slot for `key`.
     #[must_use]
     pub fn get<T: Send + Sync + 'static>(&self, key: &ObjectIdentity) -> Option<Arc<T>> {
-        let slot_key = (key.clone(), TypeId::of::<T>());
+        let slot_key = (key.without_latency_hint(), TypeId::of::<T>());
         let guard = self.slots.read();
         let entry = guard.get(&slot_key)?;
         Arc::clone(entry).downcast::<T>().ok()
@@ -56,7 +56,7 @@ impl MetadataCache {
         key: ObjectIdentity,
         value: Arc<T>,
     ) -> Option<Arc<T>> {
-        let slot_key = (key, TypeId::of::<T>());
+        let slot_key = (key.without_latency_hint(), TypeId::of::<T>());
         let erased: Arc<dyn Any + Send + Sync> = value;
         let prev = self.slots.write().insert(slot_key, erased)?;
         prev.downcast::<T>().ok()
@@ -75,7 +75,7 @@ impl MetadataCache {
             return existing;
         }
         let value = init();
-        let slot_key = (key.clone(), TypeId::of::<T>());
+        let slot_key = (key.without_latency_hint(), TypeId::of::<T>());
         let mut guard = self.slots.write();
         if let Some(existing) = guard.get(&slot_key)
             && let Ok(typed) = Arc::clone(existing).downcast::<T>()
@@ -97,7 +97,7 @@ impl MetadataCache {
             return Ok(existing);
         }
         let value = init()?;
-        let slot_key = (key.clone(), TypeId::of::<T>());
+        let slot_key = (key.without_latency_hint(), TypeId::of::<T>());
         let mut guard = self.slots.write();
         if let Some(existing) = guard.get(&slot_key)
             && let Ok(typed) = Arc::clone(existing).downcast::<T>()
@@ -111,7 +111,7 @@ impl MetadataCache {
 
     /// Removes and returns the typed metadata slot for `key`, if present.
     pub fn remove<T: Send + Sync + 'static>(&self, key: &ObjectIdentity) -> Option<Arc<T>> {
-        let slot_key = (key.clone(), TypeId::of::<T>());
+        let slot_key = (key.without_latency_hint(), TypeId::of::<T>());
         let prev = self.slots.write().remove(&slot_key)?;
         prev.downcast::<T>().ok()
     }

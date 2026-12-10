@@ -726,6 +726,11 @@ impl Scan {
         self.row_idx_offset = options.row_idx_offset;
         self.late_mat_gate = options.late_mat_gate;
         self.kv_cache = options.kv_cache;
+        if let Some(cache) = options.metadata_cache
+            && let Some(sched) = Arc::get_mut(&mut self.scheduler)
+        {
+            sched.set_metadata_cache(cache);
+        }
         self.max_concurrent_lazy_scouts = options.max_concurrent_lazy_scouts.max(1);
         self
     }

@@ -66,7 +66,8 @@ fn expand_projected(
     let scope = scheduler.scope();
     let mut session = scheduler.session(&scope);
     let mut io = IoCx::new(scheduler, &mut session, Some(&scope));
-    let mut fut = node.expand(masks, &mut io);
+    let query = scandal::plan::ScanQuery::default().with_field_masks(masks.to_vec());
+    let mut fut = node.expand(&query, &mut io);
     let mut cx = Context::from_waker(Waker::noop());
     let mut reads = 0;
     for _ in 0..1_024 {

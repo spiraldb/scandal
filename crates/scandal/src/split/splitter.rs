@@ -536,8 +536,13 @@ impl Splitter {
                             continue;
                         }
                         if let Some(bp) = blueprint {
-                            let lazy_query =
+                            let mut lazy_query =
                                 crate::plan::ScanQuery::from_blueprint(bp, lazy.dtype());
+                            if seg.pending_deletes.is_some() {
+                                lazy_query = lazy_query
+                                    .with_compaction_allowed(false)
+                                    .with_has_opaque_filters(true);
+                            }
                             if lazy.prune(&lazy_query) == crate::plan::PruneDecision::Prune {
                                 changed = true;
                                 stats.segments_pruned += 1;
@@ -552,7 +557,7 @@ impl Splitter {
                             changed = true;
                             stats.lazy_expansions += 1;
                             let lazy_arc = Arc::clone(lazy);
-                            let query = match blueprint {
+                            let mut query = match blueprint {
                                 Some(bp) => {
                                     crate::plan::ScanQuery::from_blueprint(bp, lazy.dtype())
                                 }
@@ -560,6 +565,11 @@ impl Splitter {
                                     expand_cols.to_field_masks(lazy.dtype()),
                                 ),
                             };
+                            if seg.pending_deletes.is_some() {
+                                query = query
+                                    .with_compaction_allowed(false)
+                                    .with_has_opaque_filters(true);
+                            }
                             let task = PinnedNodeFuture::new(
                                 lazy_arc,
                                 query,

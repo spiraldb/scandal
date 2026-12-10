@@ -600,7 +600,7 @@ impl LazyNode for AsyncLazyFile {
 
     fn expand(
         &self,
-        _masks: &[FieldMask],
+        _query: &ScanQuery,
         io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<Arc<Plan>>> {
         let target = ReadTarget::new(
@@ -626,14 +626,6 @@ impl LazyNode for AsyncLazyFile {
                 decoded_rows: Arc::new(AtomicUsize::new(0)),
             }))))
         })
-    }
-
-    fn expand_query(
-        &self,
-        query: &ScanQuery,
-        io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Arc<Plan>>> {
-        self.expand(&query.field_masks, io)
     }
 }
 

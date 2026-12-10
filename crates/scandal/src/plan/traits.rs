@@ -606,7 +606,22 @@ impl<'a> IoCx<'a> {
             }
         })
         .await?;
-        let entries = targets.into_iter().zip(handles).collect();
+        let entries = targets
+            .into_iter()
+            .zip(handles)
+            .map(|(mut target, handle)| {
+                if let crate::io::ByteRead::Suffix { len } = target.read
+                    && let Some(total_len) = self.scheduler.object_len(target.object)
+                {
+                    let actual_len = u64::from(len).min(total_len);
+                    let offset = total_len - actual_len;
+                    if let Ok(actual_len_u32) = u32::try_from(actual_len) {
+                        target.read = crate::io::ByteRead::range(offset, actual_len_u32);
+                    }
+                }
+                (target, handle)
+            })
+            .collect();
         Ok(ReadBuffers::from_entries(entries))
     }
 }
@@ -1724,11 +1739,11 @@ pub trait PlanSequence: Send + Sync + fmt::Debug + 'static {
 /// once instead of re-parsing the expression and re-hashing on every row group or morsel.
 pub trait PreparedIndex: Send + Sync + fmt::Debug + 'static {
     /// Evaluates the prepared index over `row_range`.
-    fn eval(
-        &self,
+    fn eval<'a>(
+        &'a self,
         row_range: Range<u64>,
-        io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<IndexEvidence>>;
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<IndexEvidence>>;
 }
 
 /// Batched zone-stat request passed to [`EvidenceSource::bind_zone_stats`].

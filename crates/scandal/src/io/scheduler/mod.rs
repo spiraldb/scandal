@@ -133,6 +133,10 @@ impl IoScheduler {
         self
     }
 
+    pub(crate) fn set_metadata_cache(&mut self, cache: Arc<crate::io::MetadataCache>) {
+        self.metadata_cache = cache;
+    }
+
     /// Returns the format-agnostic scan-global [`crate::io::MetadataCache`].
     #[inline]
     #[must_use]

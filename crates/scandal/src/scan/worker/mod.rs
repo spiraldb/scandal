@@ -476,9 +476,9 @@ pub struct Worker {
     kv_cache: Option<Arc<ScanKvCache>>,
     max_concurrent_lazy_scouts: usize,
     cached_lazy_query: Option<(DType, Vec<Option<u64>>, Arc<ScanQuery>)>,
-    /// Per-worker cache of prepared secondary indexes keyed by `(EvidenceSource, conjunct_idx)`.
+    /// Per-worker cache of prepared secondary indexes keyed by `(EvidenceSource, conjunct_idx, dyn_gen)`.
     prepared_indexes: FxHashMap<
-        (crate::plan::PinnedArcKey<dyn EvidenceSource>, usize),
+        (crate::plan::PinnedArcKey<dyn EvidenceSource>, usize, Option<u64>),
         Option<(EvidenceCost, Arc<dyn crate::plan::PreparedIndex>)>,
     >,
 }
@@ -742,7 +742,12 @@ impl Worker {
         evidence: &Arc<dyn EvidenceSource>,
         c_idx: usize,
     ) -> Option<(EvidenceCost, Arc<dyn crate::plan::PreparedIndex>)> {
-        let key = (crate::plan::PinnedArcKey::new(Arc::clone(evidence)), c_idx);
+        let dyn_gen = self.current_dyn_gens_vec().get(c_idx).copied().flatten();
+        let key = (
+            crate::plan::PinnedArcKey::new(Arc::clone(evidence)),
+            c_idx,
+            dyn_gen,
+        );
         if let Some(cached) = self.prepared_indexes.get(&key) {
             return cached.clone();
         }
@@ -777,7 +782,7 @@ impl Worker {
             built
         };
         let any_satisfied = satisfaction.iter().any(ConjunctSatisfaction::is_all);
-        if !any_satisfied && (!has_row_restriction || base.has_opaque_filters) {
+        if !any_satisfied && (!has_row_restriction || (base.has_opaque_filters && !base.compaction_allowed())) {
             return base;
         }
         // Drop conjuncts already proved `AllTrue` by enclosing `Plan::Indexed` / manifest pruning

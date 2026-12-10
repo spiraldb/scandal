@@ -356,6 +356,11 @@ impl LeaseState {
                         )?;
                     }
                 }
+                let all_grouped = !grouped_indices.is_empty()
+                    && FieldMaskOps::resolve_struct_indices(fields.dtype(), masks)
+                        .into_iter()
+                        .all(|idx| grouped_indices.contains(&idx));
+                if !all_grouped {
                 for (idx, child) in fields.fields(masks)? {
                     if grouped_indices.contains(&idx) {
                         continue;
@@ -392,6 +397,7 @@ impl LeaseState {
                             out,
                         )?;
                     }
+                }
                 }
                 if let Some(val_plan) = fields.validity()? {
                     let val_plan_path = plan_path.push(PlanStep::StructValidity);

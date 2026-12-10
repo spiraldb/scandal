@@ -257,6 +257,25 @@ impl FieldTable for WindowedFieldTable {
         let opt = self.inner.validity()?;
         Ok(opt.map(|p| WindowedPlan::slice(&p, self.window.clone())))
     }
+
+    fn field_groups(&self, masks: &[FieldMask]) -> VortexResult<Vec<crate::plan::FieldGroup>> {
+        let groups = self.inner.field_groups(masks)?;
+        Ok(groups
+            .into_iter()
+            .map(|g| crate::plan::FieldGroup {
+                field_indices: g.field_indices,
+                plan: WindowedPlan::slice(&g.plan, self.window.clone()),
+            })
+            .collect())
+    }
+
+    fn object_ids(&self) -> Option<Vec<crate::io::ObjectId>> {
+        self.inner.object_ids()
+    }
+
+    fn seek_granularity(&self) -> Option<crate::plan::SeekGranularity> {
+        self.inner.seek_granularity()
+    }
 }
 
 /// Structural `Plan` slicing, `DType` extraction, `SeekGranularity` inspection, and `ObjectId` discovery.

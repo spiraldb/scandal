@@ -1228,6 +1228,9 @@ impl Worker {
                 let prepared_opt = self.get_or_prepare_index(evidence, c_idx);
                 if let Some((cost, prepared)) = prepared_opt {
                     if self.passes_index_cost_roi_gate(cost, data, None, live_rows, &roi_cols) {
+                        if cost != EvidenceCost::InMemory {
+                            return None;
+                        }
                         let mut io_cx =
                             IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
                         let mut fut = prepared.eval(row_range.clone(), &mut io_cx);
@@ -1251,6 +1254,9 @@ impl Worker {
                     live_rows,
                     &roi_cols,
                 ) {
+                    if evidence.index_cost(&eval_expr) != Some(EvidenceCost::InMemory) {
+                        return None;
+                    }
                     let mut io_cx =
                         IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
                     let mut fut = evidence.eval_index(&eval_expr, row_range.clone(), &mut io_cx);
