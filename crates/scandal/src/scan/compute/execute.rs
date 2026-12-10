@@ -4,6 +4,7 @@ use std::sync::Arc;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::{BoolArray, ChunkedArray, StructArray};
 use vortex_array::builtins::ArrayBuiltins;
+use vortex_array::dtype::{DType, Field};
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
@@ -11,16 +12,19 @@ use vortex_error::{VortexResult, vortex_bail};
 use vortex_mask::Mask;
 
 use crate::compile::Blueprint;
-use crate::plan::{ConjunctSatisfaction, FieldId, FieldMask, RowSet};
+use crate::plan::{
+    ConjunctSatisfaction, FieldId, FieldMask, FieldMaskOps, Plan, ReadBuffers, RowSet,
+};
 use crate::scan::group_by::group_by_field_names;
 use crate::scan::unnest::{eval_unnest_elem_filter, execute_unnest_decode, resolve_unnest_offsets};
 
 use super::{
     CachedDictFilter, ComputeKind, ComputeOutcome, ComputeResult, ComputeWork, ComputeWorkInner,
-    DecodedOutput, DictValuesKey, LeaseState, PlanPath, apply_dict_codes_filter,
+    DecodedOutput, DictValuesKey, LeaseRuntime, LeaseState, PlanPath, apply_dict_codes_filter,
     cache_remaining_filter_cols, compute_live_slots, decode_column_plan, decode_plan_at_plan_path,
     eval_conjunct_mask, eval_dict_values_mask, execute_decode_lease, narrow_active_rows,
-    plan_dtype, resolve_ready_lists, resolve_ready_lists_at_plan_path, subset_positional_mask,
+    plan_dtype, resolve_ready_lists, resolve_ready_lists_at_plan_path, should_use_full_span,
+    subset_positional_mask,
 };
 
 impl ComputeWork {
@@ -52,6 +56,7 @@ impl ComputeWork {
                 root_validity_plan,
                 filter_fields,
                 col_needs_full,
+                use_full_span,
                 kv_store_meta,
             } => {
                 let bp = Arc::clone(&runtime.blueprint);
@@ -87,218 +92,27 @@ impl ComputeWork {
                     }
                 }
                 let decode_cols = bp.masks.decode_cols(bp.is_aggregate());
-
-                let eval_pos_mask = if is_partial {
-                    Some(subset_positional_mask(&active_rows, &eval_rows))
-                } else {
-                    None
-                };
-
-                let mut eval_cols: Vec<(FieldId, ArrayRef)> =
-                    Vec::with_capacity(filter_fields.len());
-                let mut full_decoded_cols: Vec<(FieldId, ArrayRef)> = Vec::new();
-
-                for ((id, child, child_masks), read_full) in
-                    filter_fields.into_iter().zip(col_needs_full)
-                {
-                    let is_full_child = child_masks.iter().any(FieldMask::matches_all);
-                    let slot = bp.slot_for_field_id(id);
-                    let field_plan_path = PlanPath::root_field(id.0);
-                    if let Some(cached_full) = state.col_cache.get(slot, &active_rows) {
-                        let full_arr = cached_full.clone();
-                        let sub_arr = match &eval_pos_mask {
-                            Some(pm) => full_arr.filter(pm.clone())?,
-                            None => full_arr.clone(),
-                        };
-                        full_decoded_cols.push((id, full_arr));
-                        eval_cols.push((id, sub_arr));
-                    } else if read_full {
-                        let full_arr = decode_plan_at_plan_path(
-                            &mut state,
-                            &runtime,
-                            &child,
-                            &active_rows,
-                            &bufs,
-                            &child_masks,
-                            &field_plan_path,
-                            None,
-                            false,
-                            exec_ctx,
-                        )?;
-                        let sub_arr = match &eval_pos_mask {
-                            Some(pm) => full_arr.filter(pm.clone())?,
-                            None => full_arr.clone(),
-                        };
-                        if is_full_child {
-                            full_decoded_cols.push((id, full_arr));
-                        }
-                        eval_cols.push((id, sub_arr));
-                    } else {
-                        let sub_arr =
-                            if let Some(cached_sub) = state.col_cache.get(slot, &eval_rows) {
-                                cached_sub.clone()
-                            } else {
-                                decode_plan_at_plan_path(
-                                    &mut state,
-                                    &runtime,
-                                    &child,
-                                    &eval_rows,
-                                    &bufs,
-                                    &child_masks,
-                                    &field_plan_path,
-                                    None,
-                                    false,
-                                    exec_ctx,
-                                )?
-                            };
-                        eval_cols.push((id, sub_arr));
-                    }
-                }
-
-                let root_validity = match root_validity_plan {
-                    Some(vp) => {
-                        let val_arr = decode_plan_at_plan_path(
-                            &mut state,
-                            &runtime,
-                            &vp,
-                            &eval_rows,
-                            &bufs,
-                            &[FieldMask::All],
-                            &PlanPath::root_validity(),
-                            None,
-                            false,
-                            exec_ctx,
-                        )?;
-                        let bool_arr = val_arr.execute::<BoolArray>(exec_ctx)?;
-                        Some(Validity::from(bool_arr.to_bit_buffer()))
-                    }
-                    None => None,
-                };
-
-                let eval_len = usize::try_from(eval_rows.len()).unwrap_or(0);
-                let eval_mask = eval_conjunct_mask(
-                    conjunct,
-                    &eval_cols,
-                    eval_len,
-                    root_dtype.as_ref(),
-                    root_validity,
+                let mut survived = execute_single_filter_step(
+                    &mut state,
+                    &runtime,
+                    &bp,
+                    decode_cols,
+                    &order,
+                    step,
+                    &mut active_rows,
+                    &eval_rows,
+                    is_partial,
                     is_struct_root,
+                    root_dtype.as_ref(),
+                    root_validity_plan.as_deref(),
+                    filter_fields,
+                    col_needs_full,
+                    use_full_span,
+                    &bufs,
                     exec_ctx,
                 )?;
-                let surv_eval_count = eval_mask.true_count();
-                let num_filter_cols = u64::try_from(eval_cols.len().max(1)).unwrap_or(1);
-                let sel_ppm = (surv_eval_count * 1_000_000)
-                    .checked_div(eval_len)
-                    .map_or(0, |v| u64::try_from(v).unwrap_or(1_000_000));
-                runtime.record_conjunct_ewma(c_idx, num_filter_cols.saturating_mul(1_000), sel_ppm);
 
-                let survived = if !is_partial {
-                    if surv_eval_count == 0 {
-                        false
-                    } else {
-                        if surv_eval_count < eval_len {
-                            let prev_rows = active_rows;
-                            active_rows =
-                                narrow_active_rows(&prev_rows, &eval_mask, surv_eval_count);
-                            let live_slots = compute_live_slots(
-                                &bp,
-                                decode_cols,
-                                &order[step + 1..],
-                                &state.satisfaction,
-                                root_dtype.as_ref(),
-                            );
-                            state.col_cache.narrow_rows_live(
-                                &prev_rows,
-                                &active_rows,
-                                &eval_mask,
-                                |slot| live_slots.get(slot.0).copied().unwrap_or(false),
-                            );
-                            cache_remaining_filter_cols(
-                                &mut state,
-                                &runtime,
-                                &bp,
-                                decode_cols,
-                                root_dtype.as_ref(),
-                                &order,
-                                step,
-                                &active_rows,
-                                full_decoded_cols,
-                                Some(&eval_mask),
-                            );
-                        } else {
-                            cache_remaining_filter_cols(
-                                &mut state,
-                                &runtime,
-                                &bp,
-                                decode_cols,
-                                root_dtype.as_ref(),
-                                &order,
-                                step,
-                                &active_rows,
-                                full_decoded_cols,
-                                None,
-                            );
-                        }
-                        true
-                    }
-                } else if surv_eval_count < eval_len {
-                    let surv_eval_rows = if surv_eval_count == 0 {
-                        RowSet::empty()
-                    } else {
-                        narrow_active_rows(&eval_rows, &eval_mask, surv_eval_count)
-                    };
-                    let failed_rows = eval_rows.difference(&surv_eval_rows);
-                    let new_active = active_rows.difference(&failed_rows);
-                    if new_active.is_empty() {
-                        false
-                    } else {
-                        let keep_mask = subset_positional_mask(&active_rows, &new_active);
-                        let live_slots = compute_live_slots(
-                            &bp,
-                            decode_cols,
-                            &order[step + 1..],
-                            &state.satisfaction,
-                            root_dtype.as_ref(),
-                        );
-                        state.col_cache.narrow_rows_live(
-                            &active_rows,
-                            &new_active,
-                            &keep_mask,
-                            |slot| live_slots.get(slot.0).copied().unwrap_or(false),
-                        );
-                        if !full_decoded_cols.is_empty() {
-                            cache_remaining_filter_cols(
-                                &mut state,
-                                &runtime,
-                                &bp,
-                                decode_cols,
-                                root_dtype.as_ref(),
-                                &order,
-                                step,
-                                &new_active,
-                                full_decoded_cols,
-                                Some(&keep_mask),
-                            );
-                        }
-                        active_rows = new_active;
-                        true
-                    }
-                } else {
-                    cache_remaining_filter_cols(
-                        &mut state,
-                        &runtime,
-                        &bp,
-                        decode_cols,
-                        root_dtype.as_ref(),
-                        &order,
-                        step,
-                        &active_rows,
-                        full_decoded_cols,
-                        None,
-                    );
-                    true
-                };
-
+                let mut cur_step = step;
                 if survived {
                     if let Some(slot) = state.satisfaction.get_mut(c_idx) {
                         *slot = ConjunctSatisfaction::All;
@@ -308,11 +122,193 @@ impl ComputeWork {
                     {
                         state.note_satisfied_dyn_gen(c_idx, *dg);
                     }
+
+                    // Synchronous multi-conjunct loop: evaluate subsequent steps whose buffers
+                    // are already present in `bufs` (e.g. from Wave-1 coalescing) without
+                    // bouncing back through `advance_filter_step`.
+                    let struct_plan = if is_struct_root
+                        && root_validity_plan.is_none()
+                        && kv_store_meta.is_none()
+                    {
+                        Some(Arc::clone(&state.lease.plan))
+                    } else {
+                        None
+                    };
+                    if let Some(plan_arc) = struct_plan
+                        && let Plan::Struct { fields, .. } = plan_arc.as_ref()
+                    {
+                        let morsel_rows = plan_arc.row_count();
+                        while cur_step + 1 < order.len() {
+                            let next_step = cur_step + 1;
+                            let next_c = order[next_step];
+                            if state
+                                .satisfaction
+                                .get(next_c)
+                                .is_some_and(ConjunctSatisfaction::is_all)
+                            {
+                                cur_step = next_step;
+                                continue;
+                            }
+                            if runtime
+                                .conjunct_dyn_gens
+                                .as_ref()
+                                .and_then(|g| g.get(next_c))
+                                .and_then(Option::as_ref)
+                                .is_some()
+                            {
+                                break;
+                            }
+                            let next_conjunct = &bp.conjuncts[next_c];
+                            let f_masks = next_conjunct.filter_cols.to_field_masks(fields.dtype());
+                            let sf_opt = fields.dtype().as_struct_fields_opt();
+                            let Ok(resolved_raw) = fields.fields(&f_masks) else {
+                                break;
+                            };
+                            let next_filter_fields: Vec<(FieldId, Arc<Plan>, Vec<FieldMask>)> =
+                                resolved_raw
+                                    .into_iter()
+                                    .map(|(idx, p)| {
+                                        let child_masks =
+                                            match sf_opt.and_then(|sf| sf.field_name(idx)) {
+                                                Some(name) => FieldMaskOps::step(
+                                                    &f_masks,
+                                                    &Field::Name(name.clone()),
+                                                ),
+                                                None => vec![FieldMask::All],
+                                            };
+                                        (FieldId(idx), p, child_masks)
+                                    })
+                                    .collect();
+                            if !next_filter_fields.iter().all(|(_, p, _)| match p.as_ref() {
+                                Plan::Leaf(_) => true,
+                                Plan::Dict { codes, values, .. } => {
+                                    matches!(codes.as_ref(), Plan::Leaf(_))
+                                        && matches!(values.as_ref(), Plan::Leaf(_))
+                                }
+                                _ => false,
+                            }) {
+                                break;
+                            }
+                            let next_eval_rows = state.satisfaction.get(next_c).map_or_else(
+                                || active_rows.clone(),
+                                |s| s.unsatisfied_rows(&active_rows),
+                            );
+                            if next_eval_rows.is_empty() {
+                                if let Some(slot) = state.satisfaction.get_mut(next_c) {
+                                    *slot = ConjunctSatisfaction::All;
+                                }
+                                cur_step = next_step;
+                                continue;
+                            }
+                            let next_is_partial = next_eval_rows.len() < active_rows.len();
+                            let next_use_full_span = should_use_full_span(
+                                &state,
+                                &bp,
+                                next_conjunct,
+                                true,
+                                None,
+                                &next_filter_fields,
+                                &active_rows,
+                                morsel_rows,
+                            );
+                            let full_rows =
+                                next_use_full_span.then(|| RowSet::from_range(0..morsel_rows));
+                            let mut next_col_needs_full =
+                                Vec::with_capacity(next_filter_fields.len());
+                            let mut reqs = Vec::new();
+                            let mut collect_ok = true;
+                            for (id, child, child_masks) in &next_filter_fields {
+                                let slot = bp.slot_for_field_id(*id);
+                                if let Some(full_rs) = &full_rows {
+                                    next_col_needs_full.push(true);
+                                    if state.col_cache.get_full(slot, morsel_rows).is_none()
+                                        && state
+                                            .collect_reads_at_plan_path(
+                                                &bp,
+                                                child,
+                                                full_rs,
+                                                child_masks,
+                                                &PlanPath::root_field(id.0),
+                                                None,
+                                                &mut reqs,
+                                            )
+                                            .is_err()
+                                    {
+                                        collect_ok = false;
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                let is_full_child = child_masks.iter().any(FieldMask::matches_all);
+                                let in_decode = match root_dtype.as_ref() {
+                                    Some(dt) => decode_cols.contains_in_dtype(*id, dt),
+                                    None => decode_cols.contains(*id),
+                                };
+                                let read_full = !next_is_partial || (is_full_child && in_decode);
+                                next_col_needs_full.push(read_full);
+                                let target_rows = if read_full {
+                                    &active_rows
+                                } else {
+                                    &next_eval_rows
+                                };
+                                if !state.col_cache.has(slot, target_rows)
+                                    && (!next_is_partial
+                                        || !state.col_cache.has(slot, &active_rows))
+                                    && state
+                                        .collect_reads_at_plan_path(
+                                            &bp,
+                                            child,
+                                            target_rows,
+                                            child_masks,
+                                            &PlanPath::root_field(id.0),
+                                            None,
+                                            &mut reqs,
+                                        )
+                                        .is_err()
+                                {
+                                    collect_ok = false;
+                                    break;
+                                }
+                            }
+                            if !collect_ok || reqs.iter().any(|r| bufs.get_request(r).is_none()) {
+                                break;
+                            }
+                            survived = execute_single_filter_step(
+                                &mut state,
+                                &runtime,
+                                &bp,
+                                decode_cols,
+                                &order,
+                                next_step,
+                                &mut active_rows,
+                                &next_eval_rows,
+                                next_is_partial,
+                                true,
+                                root_dtype.as_ref(),
+                                None,
+                                next_filter_fields,
+                                next_col_needs_full,
+                                next_use_full_span,
+                                &bufs,
+                                exec_ctx,
+                            )?;
+                            cur_step = next_step;
+                            if !survived {
+                                break;
+                            }
+                            if let Some(slot) = state.satisfaction.get_mut(next_c) {
+                                *slot = ConjunctSatisfaction::All;
+                            }
+                        }
+                    }
+                }
+
+                if survived {
                     let kv_filter_bitmap = kv_store_meta.map(|meta| (meta, active_rows.clone()));
                     ComputeOutcome::FilterStep {
                         state,
                         order,
-                        next_step: step + 1,
+                        next_step: cur_step + 1,
                         active_rows,
                         bufs,
                         kv_filter_bitmap,
@@ -471,8 +467,8 @@ impl ComputeWork {
                 {
                     let target_rows = if read_full { &active_rows } else { &eval_rows };
                     let slot = bp.slot_for_field_id(*id);
-                    if state.col_cache.get(slot, target_rows).is_none()
-                        && (!is_partial || state.col_cache.get(slot, &active_rows).is_none())
+                    if !state.col_cache.has(slot, target_rows)
+                        && (!is_partial || !state.col_cache.has(slot, &active_rows))
                     {
                         let _ = resolve_ready_lists_at_plan_path(
                             &mut state,
@@ -786,4 +782,361 @@ fn flush_terminal_unnest_output(
     Ok(DecodedOutput::Project(
         ChunkedArray::try_new(chunks, dtype)?.into_array(),
     ))
+}
+
+#[expect(clippy::too_many_arguments)]
+fn execute_single_filter_step(
+    state: &mut LeaseState,
+    runtime: &LeaseRuntime,
+    bp: &Blueprint,
+    decode_cols: &crate::plan::ColMask,
+    order: &[usize],
+    step: usize,
+    active_rows: &mut RowSet,
+    eval_rows: &RowSet,
+    is_partial: bool,
+    is_struct_root: bool,
+    root_dtype: Option<&DType>,
+    root_validity_plan: Option<&Plan>,
+    filter_fields: Vec<(FieldId, Arc<Plan>, Vec<FieldMask>)>,
+    col_needs_full: Vec<bool>,
+    use_full_span: bool,
+    bufs: &ReadBuffers,
+    exec_ctx: &mut ExecutionCtx,
+) -> VortexResult<bool> {
+    let c_idx = order[step];
+    let conjunct = &bp.conjuncts[c_idx];
+
+    if use_full_span {
+        let morsel_rows = state.lease.plan.row_count();
+        let morsel_len = usize::try_from(morsel_rows).unwrap_or(0);
+        let full_rows = RowSet::from_range(0..morsel_rows);
+        let mut eval_cols: Vec<(FieldId, ArrayRef)> = Vec::with_capacity(filter_fields.len());
+
+        for (id, child, child_masks) in filter_fields {
+            let slot = bp.slot_for_field_id(id);
+            if let Some(full_arr) = state.col_cache.get_full(slot, morsel_rows) {
+                eval_cols.push((id, full_arr));
+                continue;
+            }
+            let is_full_child = child_masks.iter().any(FieldMask::matches_all);
+            let full_arr = decode_plan_at_plan_path(
+                state,
+                runtime,
+                &child,
+                &full_rows,
+                bufs,
+                &child_masks,
+                &PlanPath::root_field(id.0),
+                None,
+                false,
+                exec_ctx,
+            )?;
+            if is_full_child {
+                let in_decode = match root_dtype {
+                    Some(dt) => decode_cols.contains_in_dtype(id, dt),
+                    None => decode_cols.contains(id),
+                };
+                let in_later = order[step + 1..].iter().any(|&next_c| {
+                    let referenced = match root_dtype {
+                        Some(dt) => bp.conjuncts[next_c].filter_cols.contains_in_dtype(id, dt),
+                        None => bp.conjuncts[next_c].filter_cols.contains(id),
+                    };
+                    referenced && state.satisfaction.get(next_c).is_none_or(|s| !s.is_all())
+                });
+                if in_decode || in_later {
+                    state
+                        .col_cache
+                        .insert_full(slot, morsel_rows, full_arr.clone());
+                }
+            }
+            eval_cols.push((id, full_arr));
+        }
+
+        let full_eval_mask = eval_conjunct_mask(
+            conjunct,
+            &eval_cols,
+            morsel_len,
+            root_dtype,
+            None,
+            is_struct_root,
+            exec_ctx,
+        )?;
+        let num_filter_cols = u64::try_from(eval_cols.len().max(1)).unwrap_or(1);
+        if matches!(full_eval_mask, Mask::AllTrue(_)) {
+            runtime.record_conjunct_ewma(c_idx, num_filter_cols.saturating_mul(1_000), 1_000_000);
+            return Ok(true);
+        }
+        if matches!(full_eval_mask, Mask::AllFalse(_))
+            && !matches!(
+                state.satisfaction.get(c_idx),
+                Some(ConjunctSatisfaction::Partial(_))
+            )
+        {
+            runtime.record_conjunct_ewma(c_idx, num_filter_cols.saturating_mul(1_000), 0);
+            return Ok(false);
+        }
+        let active_mask = active_rows
+            .slice_to_mask(0..morsel_rows)
+            .unwrap_or_else(|| Mask::new_false(morsel_len));
+        let combined =
+            if let Some(ConjunctSatisfaction::Partial(sat_rs)) = state.satisfaction.get(c_idx) {
+                let sat_mask = sat_rs
+                    .slice_to_mask(0..morsel_rows)
+                    .unwrap_or_else(|| Mask::new_false(morsel_len));
+                (&full_eval_mask.to_bit_buffer() | &sat_mask.to_bit_buffer())
+                    & &active_mask.to_bit_buffer()
+            } else {
+                &full_eval_mask.to_bit_buffer() & &active_mask.to_bit_buffer()
+            };
+        let surv = combined.true_count();
+        let active_len = usize::try_from(active_rows.len()).unwrap_or(1).max(1);
+        let sel_ppm = (surv * 1_000_000)
+            .checked_div(active_len)
+            .map_or(0, |v| u64::try_from(v).unwrap_or(1_000_000));
+        runtime.record_conjunct_ewma(c_idx, num_filter_cols.saturating_mul(1_000), sel_ppm);
+
+        if surv == 0 {
+            return Ok(false);
+        }
+        if surv < active_len {
+            let prev_rows = active_rows.clone();
+            *active_rows = RowSet::from_mask(0, Mask::from_buffer(combined));
+            if !state.col_cache.is_empty() {
+                let live_slots = compute_live_slots(
+                    bp,
+                    decode_cols,
+                    &order[step + 1..],
+                    &state.satisfaction,
+                    root_dtype,
+                );
+                if state
+                    .col_cache
+                    .has_live_narrowed(|slot| live_slots.get(slot.0).copied().unwrap_or(false))
+                {
+                    let rel_mask = subset_positional_mask(&prev_rows, active_rows);
+                    state
+                        .col_cache
+                        .narrow_rows_live(&prev_rows, active_rows, &rel_mask, |slot| {
+                            live_slots.get(slot.0).copied().unwrap_or(false)
+                        });
+                } else {
+                    state
+                        .col_cache
+                        .retain_live(|slot| live_slots.get(slot.0).copied().unwrap_or(false));
+                }
+            }
+        }
+        return Ok(true);
+    }
+
+    let eval_pos_mask = if is_partial {
+        Some(subset_positional_mask(active_rows, eval_rows))
+    } else {
+        None
+    };
+
+    let mut eval_cols: Vec<(FieldId, ArrayRef)> = Vec::with_capacity(filter_fields.len());
+    let mut full_decoded_cols: Vec<(FieldId, ArrayRef)> = Vec::new();
+
+    for ((id, child, child_masks), read_full) in filter_fields.into_iter().zip(col_needs_full) {
+        let is_full_child = child_masks.iter().any(FieldMask::matches_all);
+        let slot = bp.slot_for_field_id(id);
+        let field_plan_path = PlanPath::root_field(id.0);
+        if let Some(full_arr) = state.col_cache.get_or_materialize(slot, active_rows)? {
+            let sub_arr = match &eval_pos_mask {
+                Some(pm) => full_arr.filter(pm.clone())?,
+                None => full_arr.clone(),
+            };
+            full_decoded_cols.push((id, full_arr));
+            eval_cols.push((id, sub_arr));
+        } else if read_full {
+            let full_arr = decode_plan_at_plan_path(
+                state,
+                runtime,
+                &child,
+                active_rows,
+                bufs,
+                &child_masks,
+                &field_plan_path,
+                None,
+                false,
+                exec_ctx,
+            )?;
+            let sub_arr = match &eval_pos_mask {
+                Some(pm) => full_arr.filter(pm.clone())?,
+                None => full_arr.clone(),
+            };
+            if is_full_child {
+                full_decoded_cols.push((id, full_arr));
+            }
+            eval_cols.push((id, sub_arr));
+        } else {
+            let sub_arr =
+                if let Some(cached_sub) = state.col_cache.get_or_materialize(slot, eval_rows)? {
+                    cached_sub
+                } else {
+                    decode_plan_at_plan_path(
+                        state,
+                        runtime,
+                        &child,
+                        eval_rows,
+                        bufs,
+                        &child_masks,
+                        &field_plan_path,
+                        None,
+                        false,
+                        exec_ctx,
+                    )?
+                };
+            eval_cols.push((id, sub_arr));
+        }
+    }
+
+    let root_validity = match root_validity_plan {
+        Some(vp) => {
+            let val_arr = decode_plan_at_plan_path(
+                state,
+                runtime,
+                vp,
+                eval_rows,
+                bufs,
+                &[FieldMask::All],
+                &PlanPath::root_validity(),
+                None,
+                false,
+                exec_ctx,
+            )?;
+            let bool_arr = val_arr.execute::<BoolArray>(exec_ctx)?;
+            Some(Validity::from(bool_arr.to_bit_buffer()))
+        }
+        None => None,
+    };
+
+    let eval_len = usize::try_from(eval_rows.len()).unwrap_or(0);
+    let eval_mask = eval_conjunct_mask(
+        conjunct,
+        &eval_cols,
+        eval_len,
+        root_dtype,
+        root_validity,
+        is_struct_root,
+        exec_ctx,
+    )?;
+    let surv_eval_count = eval_mask.true_count();
+    let num_filter_cols = u64::try_from(eval_cols.len().max(1)).unwrap_or(1);
+    let sel_ppm = (surv_eval_count * 1_000_000)
+        .checked_div(eval_len)
+        .map_or(0, |v| u64::try_from(v).unwrap_or(1_000_000));
+    runtime.record_conjunct_ewma(c_idx, num_filter_cols.saturating_mul(1_000), sel_ppm);
+
+    if !is_partial {
+        if surv_eval_count == 0 {
+            return Ok(false);
+        }
+        if surv_eval_count < eval_len {
+            let prev_rows = active_rows.clone();
+            *active_rows = narrow_active_rows(&prev_rows, &eval_mask, surv_eval_count);
+            if !state.col_cache.is_empty() {
+                let live_slots = compute_live_slots(
+                    bp,
+                    decode_cols,
+                    &order[step + 1..],
+                    &state.satisfaction,
+                    root_dtype,
+                );
+                state
+                    .col_cache
+                    .narrow_rows_live(&prev_rows, active_rows, &eval_mask, |slot| {
+                        live_slots.get(slot.0).copied().unwrap_or(false)
+                    });
+            }
+            cache_remaining_filter_cols(
+                state,
+                runtime,
+                bp,
+                decode_cols,
+                root_dtype,
+                order,
+                step,
+                &prev_rows,
+                active_rows,
+                full_decoded_cols,
+                Some(&eval_mask),
+            );
+        } else {
+            cache_remaining_filter_cols(
+                state,
+                runtime,
+                bp,
+                decode_cols,
+                root_dtype,
+                order,
+                step,
+                active_rows,
+                active_rows,
+                full_decoded_cols,
+                None,
+            );
+        }
+        Ok(true)
+    } else if surv_eval_count < eval_len {
+        let surv_eval_rows = if surv_eval_count == 0 {
+            RowSet::empty()
+        } else {
+            narrow_active_rows(eval_rows, &eval_mask, surv_eval_count)
+        };
+        let failed_rows = eval_rows.difference(&surv_eval_rows);
+        let new_active = active_rows.difference(&failed_rows);
+        if new_active.is_empty() {
+            return Ok(false);
+        }
+        let keep_mask = subset_positional_mask(active_rows, &new_active);
+        if !state.col_cache.is_empty() {
+            let live_slots = compute_live_slots(
+                bp,
+                decode_cols,
+                &order[step + 1..],
+                &state.satisfaction,
+                root_dtype,
+            );
+            state
+                .col_cache
+                .narrow_rows_live(active_rows, &new_active, &keep_mask, |slot| {
+                    live_slots.get(slot.0).copied().unwrap_or(false)
+                });
+        }
+        if !full_decoded_cols.is_empty() {
+            cache_remaining_filter_cols(
+                state,
+                runtime,
+                bp,
+                decode_cols,
+                root_dtype,
+                order,
+                step,
+                active_rows,
+                &new_active,
+                full_decoded_cols,
+                Some(&keep_mask),
+            );
+        }
+        *active_rows = new_active;
+        Ok(true)
+    } else {
+        cache_remaining_filter_cols(
+            state,
+            runtime,
+            bp,
+            decode_cols,
+            root_dtype,
+            order,
+            step,
+            active_rows,
+            active_rows,
+            full_decoded_cols,
+            None,
+        );
+        Ok(true)
+    }
 }

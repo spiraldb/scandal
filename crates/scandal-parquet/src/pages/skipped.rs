@@ -30,6 +30,7 @@ use scandal::plan::RowSet;
 
 use super::decompress::{
     DecompressedPageCache, FastPageDecompressor, PageRangePlanner, PageStream, SparseChunkReader,
+    row_set_overlaps_range,
 };
 use super::dict::{DecodedDictValues, ParquetDictDecoder};
 use super::hybrid_codes::{DefLevelSplitter, HybridRleDecoder, PageValidity};
@@ -289,6 +290,219 @@ impl SkippedPageDecoder {
             },
         );
         let chunk_range = PageRangePlanner::validate_chunk_bounds(col_meta, file_len)?;
+        let sound_locs =
+            locations.filter(|l| PageRangePlanner::offset_index_is_sound(l, &chunk_range, rg_rows));
+        let reader = Arc::new(SparseChunkReader::from_slices(file_len, slices)?);
+
+        if matches!(rows, RowSet::Bitmap { .. })
+            && let Some(locs) = sound_locs
+        {
+            let win_len = window_range.end.saturating_sub(window_range.start);
+            if rows.is_empty() || win_len == 0 || window_range.start >= rg_rows {
+                return Ok(builder_with_capacity(&codes_dtype, 0).finish());
+            }
+            let effective_win_len = win_len.min(rg_rows - window_range.start);
+            let Some(local_mask) = rows.slice_to_mask(0..effective_win_len) else {
+                return Ok(builder_with_capacity(&codes_dtype, 0).finish());
+            };
+            let total_sel_rows = local_mask.true_count();
+            if total_sel_rows == 0 {
+                return Ok(builder_with_capacity(&codes_dtype, 0).finish());
+            }
+            let win_end = window_range.start.saturating_add(effective_win_len);
+            let mut work: Vec<PlannedPageWork> = Vec::new();
+            let mut page_spans: Vec<(Range<u64>, usize, usize)> = Vec::new();
+            for (page_idx, loc) in locs.iter().enumerate() {
+                let page_start = u64::try_from(loc.first_row_index).unwrap_or(0);
+                if page_start >= win_end {
+                    break;
+                }
+                let page_end = locs
+                    .get(page_idx + 1)
+                    .and_then(|n| u64::try_from(n.first_row_index).ok())
+                    .unwrap_or(rg_rows);
+                let abs_lo = page_start.max(window_range.start);
+                let abs_hi = page_end.min(win_end);
+                if abs_lo >= abs_hi {
+                    continue;
+                }
+                let local_span = (abs_lo - window_range.start)..(abs_hi - window_range.start);
+                if row_set_overlaps_range(rows, local_span.clone()) {
+                    let page_rows = usize::try_from(page_end.saturating_sub(page_start))
+                        .map_err(|e| vortex_err!("Page row count overflow: {e}"))?;
+                    let page_offset = usize::try_from(abs_lo - page_start)
+                        .map_err(|e| vortex_err!("Page offset overflow: {e}"))?;
+                    let span_len = usize::try_from(abs_hi - abs_lo)
+                        .map_err(|e| vortex_err!("Page span length overflow: {e}"))?;
+                    work.push(PlannedPageWork {
+                        loc: loc.clone(),
+                        page_start,
+                        page_end,
+                        page_rows,
+                        local_runs: Vec::new(),
+                    });
+                    page_spans.push((local_span, page_offset, span_len));
+                }
+            }
+            if work.is_empty() {
+                return Ok(builder_with_capacity(&codes_dtype, 0).finish());
+            }
+            let pages = Self::load_indexed_pages(
+                &reader,
+                col_meta,
+                file_len,
+                rg_rows,
+                window_range,
+                &work,
+            )?;
+            let mut fused_codes = BufferMut::<u32>::with_capacity(total_sel_rows);
+            let mut validity_buf: Option<vortex_buffer::BitBufferMut> = None;
+            for ((item, page), (local_span, page_offset, span_len)) in
+                work.iter().zip(pages.iter()).zip(page_spans.iter())
+            {
+                let page_offset = *page_offset;
+                let span_len = *span_len;
+                let Some(mask) = rows.slice_to_mask(local_span.clone()) else {
+                    continue;
+                };
+                match &mask {
+                    vortex_mask::Mask::AllFalse(_) => continue,
+                    vortex_mask::Mask::AllTrue(_) => {
+                        let (enc_codes, pv) =
+                            DefLevelSplitter::split_flat_page(page, descr.max_def_level())?;
+                        if pv.is_all_present() && page_offset == 0 && span_len == item.page_rows {
+                            let present = pv.present_count();
+                            if present > 0 {
+                                let prior_len = fused_codes.len();
+                                let (&bw, stream) = enc_codes
+                                    .split_first()
+                                    .ok_or_else(|| vortex_err!("Empty Parquet dict code stream"))?;
+                                HybridRleDecoder::decode_u32_append(
+                                    stream,
+                                    bw,
+                                    present,
+                                    dict_len,
+                                    &mut fused_codes,
+                                )?;
+                                if let Some(b) = validity_buf.as_mut() {
+                                    b.append_n(true, fused_codes.len() - prior_len);
+                                }
+                            }
+                            continue;
+                        }
+                        let prior_len = fused_codes.len();
+                        let decoded = ParquetDictDecoder::decode_codes_only(
+                            page,
+                            descr,
+                            dict_len,
+                            nullable_codes,
+                        )?;
+                        let prim = decoded.as_opt::<Primitive>().ok_or_else(|| {
+                            vortex_err!("Expected PrimitiveArray from decode_codes_only")
+                        })?;
+                        let codes_slice = prim.as_slice::<u32>();
+                        let end = (page_offset + span_len).min(codes_slice.len());
+                        let slice_range = page_offset.min(end)..end;
+                        let slice_len = slice_range.len();
+                        fused_codes.extend_from_slice(&codes_slice[slice_range.clone()]);
+                        let prim_val = prim.validity()?;
+                        match &prim_val {
+                            Validity::NonNullable | Validity::AllValid => {
+                                if let Some(b) = validity_buf.as_mut() {
+                                    b.append_n(true, slice_len);
+                                }
+                            }
+                            Validity::AllInvalid => {
+                                let b = validity_buf.get_or_insert_with(|| {
+                                    let mut nb =
+                                        vortex_buffer::BitBufferMut::with_capacity(total_sel_rows);
+                                    nb.append_n(true, prior_len);
+                                    nb
+                                });
+                                b.append_n(false, slice_len);
+                            }
+                            Validity::Array(arr) => {
+                                let b = validity_buf.get_or_insert_with(|| {
+                                    let mut nb =
+                                        vortex_buffer::BitBufferMut::with_capacity(total_sel_rows);
+                                    nb.append_n(true, prior_len);
+                                    nb
+                                });
+                                let bool_arr = arr
+                                    .as_opt::<Bool>()
+                                    .ok_or_else(|| vortex_err!("Expected Bool validity array"))?;
+                                let v_bits = bool_arr.to_bit_buffer();
+                                for i in slice_range {
+                                    b.append(v_bits.value(i));
+                                }
+                            }
+                        }
+                    }
+                    vortex_mask::Mask::Values(vals) => {
+                        let prior_len = fused_codes.len();
+                        let decoded = ParquetDictDecoder::decode_codes_only(
+                            page,
+                            descr,
+                            dict_len,
+                            nullable_codes,
+                        )?;
+                        let prim = decoded.as_opt::<Primitive>().ok_or_else(|| {
+                            vortex_err!("Expected PrimitiveArray from decode_codes_only")
+                        })?;
+                        let codes_slice = prim.as_slice::<u32>();
+                        let bit_buf = vals.bit_buffer();
+                        for idx in bit_buf.set_indices() {
+                            if let Some(&code) = codes_slice.get(page_offset + idx) {
+                                fused_codes.push(code);
+                            }
+                        }
+                        let sel_len = fused_codes.len() - prior_len;
+                        let prim_val = prim.validity()?;
+                        match &prim_val {
+                            Validity::NonNullable | Validity::AllValid => {
+                                if let Some(b) = validity_buf.as_mut() {
+                                    b.append_n(true, sel_len);
+                                }
+                            }
+                            Validity::AllInvalid => {
+                                let b = validity_buf.get_or_insert_with(|| {
+                                    let mut nb =
+                                        vortex_buffer::BitBufferMut::with_capacity(total_sel_rows);
+                                    nb.append_n(true, prior_len);
+                                    nb
+                                });
+                                b.append_n(false, sel_len);
+                            }
+                            Validity::Array(arr) => {
+                                let b = validity_buf.get_or_insert_with(|| {
+                                    let mut nb =
+                                        vortex_buffer::BitBufferMut::with_capacity(total_sel_rows);
+                                    nb.append_n(true, prior_len);
+                                    nb
+                                });
+                                let bool_arr = arr
+                                    .as_opt::<Bool>()
+                                    .ok_or_else(|| vortex_err!("Expected Bool validity array"))?;
+                                let v_bits = bool_arr.to_bit_buffer();
+                                for idx in bit_buf.set_indices() {
+                                    let page_idx = page_offset + idx;
+                                    if page_idx < codes_slice.len() {
+                                        b.append(v_bits.value(page_idx));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let final_val = match validity_buf {
+                Some(b) => Validity::from(b.freeze()),
+                None if nullable_codes => Validity::AllValid,
+                None => Validity::NonNullable,
+            };
+            return Ok(PrimitiveArray::new(fused_codes.freeze(), final_val).into_array());
+        }
+
         let rg_runs = PageRangePlanner::to_rg_row_runs(rows, window_range, rg_rows);
         if rg_runs.is_empty() {
             return Ok(builder_with_capacity(&codes_dtype, 0).finish());

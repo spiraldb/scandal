@@ -146,9 +146,9 @@ fn eval_unsigned_codes<T: Copy>(
             let mut w = 0u64;
             for (bit_idx, code) in chunk.iter().enumerate() {
                 let idx = to_idx(code);
-                if idx < val_len {
-                    w |= ((lut >> idx) & 1) << bit_idx;
-                }
+                let in_bounds = u64::from(idx < val_len);
+                let bit = ((lut >> (idx & 63)) & 1) & in_bounds;
+                w |= bit << bit_idx;
             }
             words[word_idx] = w;
         }
@@ -303,5 +303,19 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn branchless_lut_handles_oob_codes() {
+        use super::eval_unsigned_codes;
+        let val_bits = BitBuffer::from_iter([true, false, true, false]);
+        let got_u8 = eval_unsigned_codes(
+            &[0_u8, 1, 2, 3, 4, 64, 255],
+            |&c| usize::from(c),
+            &val_bits,
+            4,
+        );
+        let got: Vec<bool> = (0..7).map(|i| got_u8.value(i)).collect();
+        assert_eq!(got, vec![true, false, true, false, false, false, false]);
     }
 }

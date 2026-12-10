@@ -1308,8 +1308,8 @@ fn collect_parent_reads_with_orig_cache(
             let is_full_child = child_masks.iter().any(FieldMask::matches_all);
             let slot = blueprint.slot_for_field_id(FieldId(idx));
             let in_cache = is_full_child
-                && (state.col_cache.get(slot, surviving_parent_rows).is_some()
-                    || state.col_cache.get(slot, orig_parent_rows).is_some());
+                && (state.col_cache.has(slot, surviving_parent_rows)
+                    || state.col_cache.has(slot, orig_parent_rows));
             if !in_cache {
                 let field_plan_path = PlanPath::root_field(idx);
                 state.collect_reads_at_plan_path(
@@ -1611,12 +1611,15 @@ fn decode_parent_plan_with_orig_cache(
             let child_path = FieldPath::from_name(name.clone());
             names.push(name);
             if is_full_child
-                && let Some(cached_surv) = state.col_cache.get(slot, surviving_parent_rows)
+                && let Some(cached_surv) = state
+                    .col_cache
+                    .get_or_materialize(slot, surviving_parent_rows)?
             {
-                cols.push(cached_surv.clone());
+                cols.push(cached_surv);
             } else if is_full_child
                 && surviving_parent_rows != orig_parent_rows
-                && let Some(cached_orig) = state.col_cache.get(slot, orig_parent_rows)
+                && let Some(cached_orig) =
+                    state.col_cache.get_or_materialize(slot, orig_parent_rows)?
             {
                 let sub_mask = subset_positional_mask(orig_parent_rows, surviving_parent_rows);
                 let sub_arr = materialize_filter_preserving_encodings(

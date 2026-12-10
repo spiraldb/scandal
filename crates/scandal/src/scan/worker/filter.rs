@@ -1,6 +1,7 @@
 //! Static & dynamic filter stepping, dictionary pushdown cache, and pre-filter evidence waves.
 
 use super::*;
+use crate::scan::compute::should_use_full_span;
 
 impl Worker {
     pub(super) fn lookup_dict_filter_cache(
@@ -507,7 +508,7 @@ impl Worker {
                         .is_some();
                     let path_cached = bp
                         .slot_for_path(cand_path)
-                        .is_some_and(|s| state.col_cache.get(s, &active_rows).is_some());
+                        .is_some_and(|s| state.col_cache.has(s, &active_rows));
                     if let DictPathPushdownEligibility::Eligible(target_path) = elig
                         && &target_path == cand_path
                         && filter_fields[0].0 == top_col
@@ -595,9 +596,38 @@ impl Worker {
                 }
 
                 // 3. Projected-filter coalescing & read collection.
+                let morsel_rows = state.lease.plan.row_count();
+                let use_full_span = should_use_full_span(
+                    &state,
+                    &bp,
+                    conjunct,
+                    is_struct_root,
+                    root_validity_plan.as_ref(),
+                    &filter_fields,
+                    &active_rows,
+                    morsel_rows,
+                );
+                let full_rows = use_full_span.then(|| RowSet::from_range(0..morsel_rows));
                 let mut col_needs_full: Vec<bool> = Vec::with_capacity(filter_fields.len());
                 let mut reqs = Vec::new();
                 for (id, child, child_masks) in &filter_fields {
+                    if let Some(full_rs) = &full_rows {
+                        col_needs_full.push(true);
+                        let slot = bp.slot_for_field_id(*id);
+                        if state.col_cache.get_full(slot, morsel_rows).is_none() {
+                            let field_plan_path = PlanPath::root_field(id.0);
+                            state.collect_reads_at_plan_path(
+                                &self.blueprint,
+                                child,
+                                full_rs,
+                                child_masks,
+                                &field_plan_path,
+                                None,
+                                &mut reqs,
+                            )?;
+                        }
+                        continue;
+                    }
                     let is_full_child = child_masks.iter().any(FieldMask::matches_all);
                     let in_decode = match root_dtype.as_ref() {
                         Some(dt) => decode_cols.contains_in_dtype(*id, dt),
@@ -623,8 +653,8 @@ impl Worker {
                     col_needs_full.push(read_full);
                     let target_rows = if read_full { &active_rows } else { &eval_rows };
                     let slot = bp.slot_for_field_id(*id);
-                    if state.col_cache.get(slot, target_rows).is_none()
-                        && (!is_partial || state.col_cache.get(slot, &active_rows).is_none())
+                    if !state.col_cache.has(slot, target_rows)
+                        && (!is_partial || !state.col_cache.has(slot, &active_rows))
                     {
                         let field_plan_path = PlanPath::root_field(id.0);
                         state.collect_reads_at_plan_path(
@@ -692,8 +722,8 @@ impl Worker {
                 {
                     let target_rows = if read_full { &active_rows } else { &eval_rows };
                     let slot = bp.slot_for_field_id(*id);
-                    if state.col_cache.get(slot, target_rows).is_none()
-                        && (!is_partial || state.col_cache.get(slot, &active_rows).is_none())
+                    if !state.col_cache.has(slot, target_rows)
+                        && (!is_partial || !state.col_cache.has(slot, &active_rows))
                         && state.has_ready_unresolved_lists_at_plan_path(
                             &self.blueprint,
                             child,
@@ -769,6 +799,7 @@ impl Worker {
                         root_validity_plan,
                         filter_fields,
                         col_needs_full,
+                        use_full_span,
                         kv_store_meta,
                     },
                 );
@@ -1163,8 +1194,10 @@ impl Worker {
             .len()
             .saturating_mul(8)
             .saturating_mul(remaining_cols);
+        let step_sel_ppm = observed_ppms.first().copied().flatten().unwrap_or(500_000);
         if self.late_mat_gate.mode == crate::kernel::LateMaterializationMode::Adaptive
             && profile.rtt_ns < self.late_mat_gate.min_rtt_ns_for_fusion
+            && remaining_conjuncts == 0
             && self
                 .late_mat_gate
                 .should_short_circuit_nvme(&profile, remaining_bytes, row_sel_ppm)
@@ -1405,7 +1438,7 @@ impl Worker {
             // instead of `K + 1` sequential RTTs!
             if !extra_filter_dedup.is_empty()
                 && self.late_mat_gate.mode == crate::kernel::LateMaterializationMode::Adaptive
-                && self
+                && (self
                     .late_mat_gate
                     .evaluate_pipelined(
                         profile,
@@ -1416,6 +1449,13 @@ impl Worker {
                         pipelined_morsels,
                     )
                     .should_fuse()
+                    || self.late_mat_gate.should_fuse_filter_reads(
+                        step_sel_ppm,
+                        true,
+                        filter_extra_bytes,
+                        usize::try_from(pipelined_morsels).unwrap_or(usize::MAX),
+                        headroom_bytes,
+                    ))
             {
                 filter_reqs.extend(extra_filter_dedup);
             }

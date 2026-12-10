@@ -69,7 +69,7 @@ pub(crate) fn resolve_ready_lists_at_plan_path(
                 let is_full_child = child_masks.iter().any(FieldMask::matches_all);
                 if is_root && is_full_child {
                     let slot = runtime.blueprint.slot_for_field_id(FieldId(idx));
-                    if state.col_cache.get(slot, rows).is_some() {
+                    if state.col_cache.has(slot, rows) {
                         continue;
                     }
                 }

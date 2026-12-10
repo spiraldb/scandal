@@ -278,6 +278,10 @@ impl LeafNode for VortexFlatLeaf {
         SeekGranularity::Row
     }
 
+    fn prefers_full_span_eval(&self) -> bool {
+        true
+    }
+
     fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
         if rows.is_empty() || self.row_count == 0 || self.preloaded.is_some() {
             return;

@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
 use vortex_array::arrays::bool::BoolArrayExt;
-use vortex_array::arrays::{BoolArray, ConstantArray, DictArray, StructArray};
+use vortex_array::arrays::dict::{Dict, DictArraySlotsExt};
+use vortex_array::arrays::extension::{Extension, ExtensionArrayExt};
+use vortex_array::arrays::{BoolArray, ConstantArray, DictArray, ExtensionArray, StructArray};
 use vortex_array::dtype::{DType, FieldNames, FieldPath};
 use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
@@ -10,16 +12,67 @@ use vortex_error::VortexResult;
 use vortex_expr::ArrayExprExt;
 use vortex_mask::Mask;
 
-use crate::compile::{Blueprint, CompiledConjunct, apply_bound_rebound};
+use crate::compile::{Blueprint, CompiledConjunct, DictPushdownEligibility, apply_bound_rebound};
 use crate::morsel::CanonicalSlots;
 use crate::plan::{
-    ColMask, ConjunctSatisfaction, FieldId, FieldMaskOps, Plan, ReadBuffers, RowSet, ShareId,
+    ColMask, ConjunctSatisfaction, FieldId, FieldMask, FieldMaskOps, Plan, ReadBuffers, RowSet,
+    ShareId,
 };
 
 use super::{
     CachedDictFilter, LeaseRuntime, LeaseState, col_mask_contains_path, decode_column_plan,
-    narrow_active_rows, subset_positional_mask,
+    narrow_active_rows, plan_dtype, subset_positional_mask,
 };
+
+pub(crate) fn plan_is_rowgroup_granular(plan: &Plan) -> bool {
+    match plan {
+        Plan::Leaf(l) => l.prefers_full_span_eval(),
+        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => plan_is_rowgroup_granular(data),
+        Plan::Dict { codes, .. } => plan_is_rowgroup_granular(codes),
+        _ => false,
+    }
+}
+
+pub(crate) fn dtype_is_fixed_width(dt: &DType) -> bool {
+    match dt {
+        DType::Primitive(..) | DType::Decimal(..) | DType::Bool(..) => true,
+        DType::Extension(ext) => dtype_is_fixed_width(ext.storage_dtype()),
+        _ => false,
+    }
+}
+
+#[expect(clippy::too_many_arguments)]
+pub(crate) fn should_use_full_span(
+    state: &LeaseState,
+    bp: &Blueprint,
+    conjunct: &CompiledConjunct,
+    is_struct_root: bool,
+    root_validity_plan: Option<&Arc<Plan>>,
+    filter_fields: &[(FieldId, Arc<Plan>, Vec<FieldMask>)],
+    active_rows: &RowSet,
+    morsel_rows: u64,
+) -> bool {
+    if !(is_struct_root
+        && root_validity_plan.is_none()
+        && conjunct.is_infallible
+        && active_rows.len() < morsel_rows
+        && morsel_rows > 0)
+    {
+        return false;
+    }
+    let all_cols_ok = filter_fields.iter().all(|(id, child, _)| {
+        let slot = bp.slot_for_field_id(*id);
+        state.col_cache.get_full(slot, morsel_rows).is_some()
+            || (!state.col_cache.has(slot, active_rows) && plan_is_rowgroup_granular(child))
+    });
+    if !all_cols_ok {
+        return false;
+    }
+    active_rows.len().saturating_mul(8) >= morsel_rows
+        || filter_fields
+            .iter()
+            .all(|(_, child, _)| plan_dtype(child).is_some_and(dtype_is_fixed_width))
+}
 
 pub(crate) fn compute_live_slots(
     bp: &Blueprint,
@@ -81,13 +134,14 @@ pub(crate) fn cache_remaining_filter_cols(
     root_dtype: Option<&DType>,
     order: &[usize],
     step: usize,
+    prev_rows: &RowSet,
     target_rows: &RowSet,
     full_decoded_cols: Vec<(FieldId, ArrayRef)>,
     filter_mask: Option<&Mask>,
 ) {
     for (id, full_arr) in full_decoded_cols {
         let slot = bp.slot_for_field_id(id);
-        if state.col_cache.get(slot, target_rows).is_some() {
+        if state.col_cache.has(slot, target_rows) {
             continue;
         }
         let in_decode = match root_dtype {
@@ -104,8 +158,17 @@ pub(crate) fn cache_remaining_filter_cols(
         }
         match filter_mask {
             Some(mask) => {
-                if let Ok(filtered) = full_arr.filter(mask.clone()) {
-                    state.col_cache.insert(slot, target_rows.clone(), filtered);
+                let arr_len = full_arr.len() as u64;
+                if prev_rows.len() == arr_len && prev_rows.bounds() == Some(0..arr_len) {
+                    state.col_cache.insert_full(slot, arr_len, full_arr);
+                } else {
+                    state.col_cache.insert_narrowed(
+                        slot,
+                        prev_rows.clone(),
+                        full_arr,
+                        smallvec::smallvec![mask.clone()],
+                        target_rows.clone(),
+                    );
                 }
             }
             None => {
@@ -147,7 +210,75 @@ pub(crate) fn eval_conjunct_mask(
         && let Some((col_id, col_expr)) = &conjunct.single_col_expr
         && let Some((_, col_arr)) = cols.iter().find(|(id, _)| id == col_id)
     {
+        if matches!(conjunct.dict_pushdown, DictPushdownEligibility::Eligible(_)) {
+            let dict_info = if let Some(d) = col_arr.as_opt::<Dict>() {
+                Some((d.codes().clone(), d.values().clone(), None))
+            } else if let Some(ext) = col_arr.as_opt::<Extension>()
+                && let Some(d) = ext.storage_array().as_opt::<Dict>()
+            {
+                Some((
+                    d.codes().clone(),
+                    d.values().clone(),
+                    Some(ext.ext_dtype().clone()),
+                ))
+            } else {
+                None
+            };
+            if let Some((codes, values, ext_dtype)) = dict_info {
+                let eval_values = match ext_dtype {
+                    Some(edt) => ExtensionArray::try_new(
+                        edt.with_nullability(values.dtype().nullability()),
+                        values,
+                    )?
+                    .into_array(),
+                    None => values,
+                };
+                let val_mask = apply_bound_rebound(eval_values, col_expr)?
+                    .execute::<BoolArray>(exec_ctx)?
+                    .to_mask_fill_null_false(exec_ctx)?;
+                if val_mask.all_false() {
+                    return Ok(Mask::new_false(len));
+                }
+                if val_mask.all_true()
+                    && (!codes.dtype().is_nullable() || codes.all_valid(exec_ctx)?)
+                {
+                    return Ok(Mask::new_true(len));
+                }
+                return crate::kernel::eval_codes_mask(&codes, &val_mask, exec_ctx);
+            }
+        }
         return apply_bound_rebound(col_arr.clone(), col_expr)?
+            .execute::<BoolArray>(exec_ctx)?
+            .to_mask_fill_null_false(exec_ctx);
+    }
+    if !has_non_trivial_root_validity
+        && let Some(sub) = &conjunct.sub_struct_expr
+        && sub
+            .col_ids
+            .iter()
+            .all(|cid| cols.iter().any(|(id, _)| id == cid))
+    {
+        let mut arrays = Vec::with_capacity(sub.col_ids.len());
+        for cid in sub.col_ids.iter() {
+            if let Some((_, arr)) = cols.iter().find(|(id, _)| id == cid) {
+                arrays.push(arr.clone());
+            }
+        }
+        let struct_validity = root_validity.unwrap_or_else(|| {
+            if root_dtype.is_some_and(DType::is_nullable) {
+                Validity::AllValid
+            } else {
+                Validity::NonNullable
+            }
+        });
+        let scope = StructArray::try_new(sub.field_names.clone(), arrays, len, struct_validity)?
+            .into_array();
+        let evaluated = if scope.dtype() == &sub.sub_dtype {
+            scope.apply_bound(&sub.eval)?
+        } else {
+            apply_bound_rebound(scope, &sub.eval)?
+        };
+        return evaluated
             .execute::<BoolArray>(exec_ctx)?
             .to_mask_fill_null_false(exec_ctx);
     }
@@ -267,25 +398,26 @@ pub(crate) fn apply_dict_codes_filter(
     if surv < len {
         let prev_rows = active_rows.clone();
         *active_rows = narrow_active_rows(&prev_rows, &mask, surv);
-        let live_slots = compute_live_slots(
-            bp,
-            decode_cols,
-            &order[step + 1..],
-            &state.satisfaction,
-            root_dtype,
-        );
-        state
-            .col_cache
-            .narrow_rows_live(&prev_rows, active_rows, &mask, |slot| {
-                live_slots.get(slot.0).copied().unwrap_or(false)
-            });
+        if !state.col_cache.is_empty() {
+            let live_slots = compute_live_slots(
+                bp,
+                decode_cols,
+                &order[step + 1..],
+                &state.satisfaction,
+                root_dtype,
+            );
+            state
+                .col_cache
+                .narrow_rows_live(&prev_rows, active_rows, &mask, |slot| {
+                    live_slots.get(slot.0).copied().unwrap_or(false)
+                });
+        }
         if still_needed && let Some(target_slot) = target_slot_opt {
-            let filtered_codes = codes_arr.filter(mask)?;
             let mut values_arr = cached.values_arr;
             if in_decode
                 && canon_col
                 && !values_arr.is_canonical()
-                && !CanonicalSlots::should_sparse_take(filtered_codes.len(), values_arr.len())
+                && !CanonicalSlots::should_sparse_take(surv, values_arr.len())
             {
                 values_arr =
                     runtime
@@ -296,10 +428,21 @@ pub(crate) fn apply_dict_codes_filter(
                                 .map(IntoArray::into_array)
                         })?;
             }
-            let filtered_dict = DictArray::try_new(filtered_codes, values_arr)?.into_array();
-            state
-                .col_cache
-                .insert(target_slot, active_rows.clone(), filtered_dict);
+            let full_dict = DictArray::try_new(codes_arr, values_arr)?.into_array();
+            let dict_len = full_dict.len() as u64;
+            if prev_rows.len() == dict_len && prev_rows.bounds() == Some(0..dict_len) {
+                state
+                    .col_cache
+                    .insert_full(target_slot, dict_len, full_dict);
+            } else {
+                state.col_cache.insert_narrowed(
+                    target_slot,
+                    prev_rows,
+                    full_dict,
+                    smallvec::smallvec![mask],
+                    active_rows.clone(),
+                );
+            }
         }
     } else if still_needed && let Some(target_slot) = target_slot_opt {
         let mut values_arr = cached.values_arr;

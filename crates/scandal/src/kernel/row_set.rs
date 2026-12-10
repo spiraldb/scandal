@@ -303,6 +303,48 @@ impl RowSet {
         }
     }
 
+    /// Returns `true` iff `self` contains at least one row `r` with `span.start <= r < span.end`.
+    ///
+    /// Executes with zero heap allocations across all `RowSet` variants.
+    #[must_use]
+    pub fn overlaps_range(&self, span: Range<u64>) -> bool {
+        if span.start >= span.end {
+            return false;
+        }
+        match self {
+            Self::Empty => false,
+            Self::Range(r) => r.start < span.end && span.start < r.end,
+            Self::Runs(runs) => {
+                let pos = runs.partition_point(|r| r.end <= span.start);
+                runs.get(pos).is_some_and(|r| r.start < span.end)
+            }
+            Self::Bitmap { base, mask } => {
+                let end = base.saturating_add(mask.len() as u64);
+                let lo = span.start.max(*base);
+                let hi = span.end.min(end);
+                if lo >= hi {
+                    return false;
+                }
+                let Ok(rel_lo) = usize::try_from(lo - base) else {
+                    return false;
+                };
+                let Ok(rel_hi) = usize::try_from(hi - base) else {
+                    return false;
+                };
+                match mask.bit_buffer() {
+                    AllOr::All => true,
+                    AllOr::None => false,
+                    AllOr::Some(bits) => bits.slice(rel_lo..rel_hi).set_indices().next().is_some(),
+                }
+            }
+            Self::Indices(idx) => {
+                let pos = idx.partition_point(|&v| v < span.start);
+                idx.get(pos).is_some_and(|&v| v < span.end)
+            }
+            Self::Roaring(rb) => rb.range_cardinality(span) > 0,
+        }
+    }
+
     /// Returns `true` if `row` is present in this `RowSet`.
     #[must_use]
     pub fn contains(&self, row: u64) -> bool {
@@ -1587,5 +1629,138 @@ mod tests {
         let r3 = RowSet::from_roaring(rb1);
         assert_eq!(r1, r2);
         assert_eq!(r1, r3);
+    }
+
+    #[test]
+    fn overlaps_range_differential_all_variants_and_boundaries() {
+        let oracle = |rows: &[u64], span: Range<u64>| -> bool {
+            span.start < span.end && rows.iter().any(|&r| span.start <= r && r < span.end)
+        };
+
+        let empty = RowSet::empty();
+        assert!(!empty.overlaps_range(0..100));
+        assert!(!empty.overlaps_range(10..10));
+        #[expect(clippy::reversed_empty_ranges)]
+        let rev_span = 20..10;
+        assert!(!empty.overlaps_range(rev_span));
+
+        let range_rs = RowSet::from_range(50..120);
+        for (s, e) in [
+            (0, 0),
+            (60, 50),
+            (0, 50),
+            (49, 51),
+            (50, 51),
+            (119, 120),
+            (120, 200),
+            (0, 200),
+        ] {
+            assert_eq!(
+                range_rs.overlaps_range(s..e),
+                s < e && s < 120 && 50 < e,
+                "range mismatch for {s}..{e}"
+            );
+        }
+
+        let runs_rs = RowSet::Runs(Arc::from(vec![10..20, 40..45, 100..200]));
+        let runs_rows: Vec<u64> = (10..20).chain(40..45).chain(100..200).collect();
+        for s in [0, 9, 10, 19, 20, 39, 40, 44, 45, 99, 100, 199, 200] {
+            for len in [0, 1, 2, 15, 100] {
+                let span = s..(s + len);
+                assert_eq!(
+                    runs_rs.overlaps_range(span.clone()),
+                    oracle(&runs_rows, span.clone()),
+                    "runs mismatch for {span:?}"
+                );
+            }
+        }
+
+        let idx_rows = vec![3, 17, 63, 64, 65, 127, 128, 500];
+        let idx_rs = RowSet::from_indices(idx_rows.clone());
+        for s in [
+            0, 3, 4, 17, 62, 63, 64, 65, 66, 127, 128, 129, 499, 500, 501,
+        ] {
+            for len in [0, 1, 2, 64, 200] {
+                let span = s..(s + len);
+                assert_eq!(
+                    idx_rs.overlaps_range(span.clone()),
+                    oracle(&idx_rows, span.clone()),
+                    "indices mismatch for {span:?}"
+                );
+            }
+        }
+
+        let mut rb = RoaringTreemap::new();
+        for &r in &[
+            0_u64,
+            1,
+            63,
+            64,
+            65,
+            127,
+            128,
+            70_000,
+            u64::from(u32::MAX) + 5,
+        ] {
+            rb.insert(r);
+        }
+        let rb_rows: Vec<u64> = rb.iter().collect();
+        let rb_rs = RowSet::from_roaring(rb);
+        for span in [
+            0..0,
+            0..1,
+            1..2,
+            2..63,
+            63..64,
+            64..65,
+            65..66,
+            126..128,
+            128..129,
+            69_999..70_000,
+            70_000..70_001,
+            u64::from(u32::MAX)..(u64::from(u32::MAX) + 5),
+            (u64::from(u32::MAX) + 5)..(u64::from(u32::MAX) + 6),
+        ] {
+            assert_eq!(
+                rb_rs.overlaps_range(span.clone()),
+                oracle(&rb_rows, span.clone()),
+                "roaring mismatch for {span:?}"
+            );
+        }
+
+        let n = 2048usize;
+        let base = 1_000_u64;
+        for selectivity_permille in [0usize, 1, 150, 500, 999, 1000] {
+            let mut bits = vec![false; n];
+            let mut rows = Vec::new();
+            for (i, b) in bits.iter_mut().enumerate() {
+                let set = match selectivity_permille {
+                    0 => false,
+                    1000 => true,
+                    p => ((i * 131 + 17) % 1000) < p,
+                };
+                if set {
+                    *b = true;
+                    rows.push(base + i as u64);
+                }
+            }
+            let bm_rs = RowSet::Bitmap {
+                base,
+                mask: Mask::from_iter(bits),
+            };
+            let boundaries = [0_u64, 1, 7, 63, 64, 65, 127, 128, 512, 1024, 2047, 2048];
+            for &b_lo in &boundaries {
+                for &b_hi in &boundaries {
+                    let span = (base + b_lo)..(base + b_hi);
+                    assert_eq!(
+                        bm_rs.overlaps_range(span.clone()),
+                        oracle(&rows, span.clone()),
+                        "bitmap mismatch sel={selectivity_permille} span={span:?}"
+                    );
+                }
+            }
+            assert!(!bm_rs.overlaps_range(0..base));
+            assert!(!bm_rs.overlaps_range((base + n as u64)..(base + n as u64 + 100)));
+        }
     }
 }

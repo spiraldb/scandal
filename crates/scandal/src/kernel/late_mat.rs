@@ -399,6 +399,37 @@ impl LateMatCostGate {
         profile.rtt_ns >= self.min_rtt_ns_for_fusion || profile.rtt_ns > 0
     }
 
+    /// Returns `true` when Wave 1 should eagerly coalesce remaining filter-column reads
+    /// (`extra_filter_dedup`) alongside Step 0, even when payload columns defer (`DeferTwoRtt`)
+    /// or on low-RTT NVMe storage.
+    #[must_use]
+    pub const fn should_fuse_filter_reads(
+        &self,
+        step_sel_ppm: u64,
+        next_is_rowgroup_granular: bool,
+        filter_extra_bytes: u64,
+        pipelined_morsels: usize,
+        prefetch_headroom_bytes: u64,
+    ) -> bool {
+        if filter_extra_bytes == 0 {
+            return false;
+        }
+        let ways = if pipelined_morsels == 0 {
+            1
+        } else {
+            pipelined_morsels as u64
+        };
+        if filter_extra_bytes.saturating_mul(ways) > prefetch_headroom_bytes / 2 {
+            return false;
+        }
+        let min_sel_ppm = if next_is_rowgroup_granular {
+            1_000
+        } else {
+            20_000
+        };
+        step_sel_ppm >= min_sel_ppm
+    }
+
     /// Evaluates the sans-IO cost gate for a single morsel (`pipelined_morsels = 1`).
     #[inline]
     #[must_use]
@@ -921,5 +952,20 @@ mod tests {
                 .evaluate_list_elements_prefetch(s3, 512 * 1024, 1_000, 1_000, true, 128 * 1024, 1)
                 .should_fuse()
         );
+    }
+
+    #[test]
+    fn should_fuse_filter_reads_respects_granularity_and_headroom() {
+        let gate = LateMatCostGate::new();
+        // Zero bytes -> false
+        assert!(!gate.should_fuse_filter_reads(500_000, true, 0, 2, 1024 * 1024));
+        // Exceeds half headroom -> false
+        assert!(!gate.should_fuse_filter_reads(500_000, true, 300_000, 2, 1024 * 1024));
+        // Rowgroup-granular: 1_000 ppm threshold
+        assert!(gate.should_fuse_filter_reads(1_000, true, 64 * 1024, 2, 1024 * 1024));
+        assert!(!gate.should_fuse_filter_reads(999, true, 64 * 1024, 2, 1024 * 1024));
+        // Non-rowgroup-granular: 20_000 ppm threshold
+        assert!(gate.should_fuse_filter_reads(20_000, false, 64 * 1024, 2, 1024 * 1024));
+        assert!(!gate.should_fuse_filter_reads(19_999, false, 64 * 1024, 2, 1024 * 1024));
     }
 }
