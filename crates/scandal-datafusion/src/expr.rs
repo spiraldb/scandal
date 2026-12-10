@@ -230,9 +230,22 @@ pub fn translate_logical_expr(
     let Ok(df_schema) = DFSchema::try_from(table_schema.clone()) else {
         return TranslatedFilter::Unsupported;
     };
+    // Logical filters passed to `TableProvider::supports_filters_pushdown` / `scan` carry
+    // table-qualified `Column`s (e.g. `logs.body`), whereas `DFSchema::try_from(Schema)` is
+    // unqualified; strip table qualifiers before physical expression binding.
+    let Ok(unqualified) = expr.clone().transform(|node| match node {
+        Expr::Column(mut col) if col.relation.is_some() => {
+            col.relation = None;
+            Ok(Transformed::yes(Expr::Column(col)))
+        }
+        other => Ok(Transformed::no(other)),
+    }) else {
+        return TranslatedFilter::Unsupported;
+    };
     let props = ExecutionProps::new();
     let planning_ctx = PhysicalPlanningContext::default();
-    let Ok(phys) = create_physical_expr(expr, &df_schema, &props, &planning_ctx) else {
+    let Ok(phys) = create_physical_expr(&unqualified.data, &df_schema, &props, &planning_ctx)
+    else {
         return TranslatedFilter::Unsupported;
     };
     translate_remapped_physical_expr(&phys, table_schema, session)
