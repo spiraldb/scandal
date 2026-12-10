@@ -495,7 +495,7 @@ pub(crate) fn apply_residual_filters_to_decoded(
             _ => eval_mask,
         };
         let surv = final_mask.true_count();
-        let cost_ns = (decoded.nbytes() as u64 / 64).max(250);
+        let cost_ns = (decoded.nbytes() / 64).max(250);
         let sel_ppm = (surv * 1_000_000)
             .checked_div(len)
             .map_or(0, |v| u64::try_from(v).unwrap_or(1_000_000));

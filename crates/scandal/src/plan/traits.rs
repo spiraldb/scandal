@@ -2196,7 +2196,10 @@ mod tests {
 
         let aligned_inner = IoRequest::new(
             IoRequestId(3),
-            ReadTarget::new(obj, ByteRead::range_aligned(110, 16, Alignment::of::<u64>())),
+            ReadTarget::new(
+                obj,
+                ByteRead::range_aligned(110, 16, Alignment::of::<u64>()),
+            ),
             IoIntent::Fetch(Priority::Demand),
         );
         assert!(!bufs.satisfies_request(&aligned_inner));

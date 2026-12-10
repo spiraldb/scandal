@@ -511,9 +511,10 @@ impl SkippedPageDecoder {
                         let present = page_valid.present_count();
                         page_codes_scratch.clear();
                         if present > 0 {
-                            let (&bit_width, code_stream) = encoded_codes.split_first().ok_or_else(|| {
-                                vortex_err!("Empty Parquet dictionary code stream")
-                            })?;
+                            let (&bit_width, code_stream) =
+                                encoded_codes.split_first().ok_or_else(|| {
+                                    vortex_err!("Empty Parquet dictionary code stream")
+                                })?;
                             HybridRleDecoder::decode_u32_append(
                                 code_stream,
                                 bit_width,
@@ -919,7 +920,6 @@ impl SkippedPageDecoder {
         Ok(work)
     }
 
-    #[expect(clippy::too_many_arguments)]
     fn load_indexed_pages(
         reader: &Arc<SparseChunkReader>,
         col_meta: &ColumnChunkMetaData,

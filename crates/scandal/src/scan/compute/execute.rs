@@ -894,7 +894,7 @@ fn execute_single_filter_step(
             is_struct_root,
             exec_ctx,
         )?;
-        let decoded_bytes: u64 = eval_cols.iter().map(|(_, a)| a.nbytes() as u64).sum();
+        let decoded_bytes: u64 = eval_cols.iter().map(|(_, a)| a.nbytes()).sum();
         let cost_ns = (decoded_bytes / 64).max(250);
         if matches!(full_eval_mask, Mask::AllTrue(_)) {
             runtime.record_conjunct_ewma(c_idx, cost_ns, 1_000_000);
@@ -1057,7 +1057,7 @@ fn execute_single_filter_step(
         exec_ctx,
     )?;
     let surv_eval_count = eval_mask.true_count();
-    let decoded_bytes: u64 = eval_cols.iter().map(|(_, a)| a.nbytes() as u64).sum();
+    let decoded_bytes: u64 = eval_cols.iter().map(|(_, a)| a.nbytes()).sum();
     let cost_ns = (decoded_bytes / 64).max(250);
     let sel_ppm = (surv_eval_count * 1_000_000)
         .checked_div(eval_len)
@@ -1308,10 +1308,10 @@ fn run_sync_filter_loop(
                 continue;
             }
         }
-        let next_eval_rows = state.satisfaction.get(next_c).map_or_else(
-            || active_rows.clone(),
-            |s| s.unsatisfied_rows(active_rows),
-        );
+        let next_eval_rows = state
+            .satisfaction
+            .get(next_c)
+            .map_or_else(|| active_rows.clone(), |s| s.unsatisfied_rows(active_rows));
         if next_eval_rows.is_empty() {
             if let Some(slot) = state.satisfaction.get_mut(next_c) {
                 *slot = ConjunctSatisfaction::All;

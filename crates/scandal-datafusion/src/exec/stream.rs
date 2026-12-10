@@ -404,7 +404,7 @@ pub(super) async fn build_vortex_from_cached(
         ColMask::from_indices(ids.into_iter().map(FieldId).collect())
     });
     let base_cx = VortexLowerCx::new(
-        &registry,
+        registry,
         segments,
         Arc::clone(footer.segment_map()),
         session,
