@@ -332,12 +332,23 @@ pub enum ScandalPartition {
 }
 
 /// Backing storage specification for [`ScandalTableProvider`] and [`ScandalExec`].
+/// Pre-opened local file handle and byte length for zero-syscall `LocalFileDriver` registration.
+#[derive(Clone, Debug)]
+pub struct LocalFileEntry {
+    /// Filesystem path.
+    pub path: PathBuf,
+    /// File length in bytes.
+    pub len: u64,
+    /// Pre-opened read-only file handle.
+    pub file: Arc<std::fs::File>,
+}
+
 #[derive(Clone, Debug)]
 pub enum ScandalStorage {
-    /// Local filesystem files `(path, file_len)` served via zero-Tokio-hop `pread` (`LocalFileDriver`).
+    /// Local filesystem files served via zero-Tokio-hop `pread` (`LocalFileDriver`).
     LocalFiles {
-        /// Ordered `(path, byte_len)` entries comprising the table.
-        files: Arc<[(PathBuf, u64)]>,
+        /// Ordered pre-opened file entries comprising the table.
+        files: Arc<[LocalFileEntry]>,
     },
     /// Generic `object_store::ObjectStore` objects served via `ObjectStoreDriver`.
     ObjectStore {
@@ -693,14 +704,23 @@ impl ScandalTableProvider {
                 "ScandalTableProvider::try_from_lazy_local_paths supports Vortex and Parquet, got {format:?}"
             )));
         }
-        let files: Vec<(PathBuf, u64)> = paths.into_iter().collect();
+        let mut files = Vec::new();
+        let mut total_bytes = 0_u64;
+        for (path, len) in paths {
+            let file = std::fs::File::open(&path).map_err(DataFusionError::IoError)?;
+            total_bytes = total_bytes.saturating_add(len);
+            files.push(LocalFileEntry {
+                path,
+                len,
+                file: Arc::new(file),
+            });
+        }
         if files.is_empty() {
             return Err(DataFusionError::Plan(
                 "ScandalTableProvider::try_from_lazy_local_paths requires at least one file"
                     .to_string(),
             ));
         }
-        let total_bytes: u64 = files.iter().map(|(_, len)| *len).sum();
         let final_schema = config
             .arrow_schema
             .as_ref()
@@ -751,10 +771,15 @@ impl ScandalTableProvider {
         let mut files = Vec::new();
         let mut total_bytes = 0_u64;
         for p in paths {
-            let meta = std::fs::metadata(&p).map_err(DataFusionError::IoError)?;
+            let file = std::fs::File::open(&p).map_err(DataFusionError::IoError)?;
+            let meta = file.metadata().map_err(DataFusionError::IoError)?;
             let len = meta.len();
             total_bytes = total_bytes.saturating_add(len);
-            files.push((p, len));
+            files.push(LocalFileEntry {
+                path: p,
+                len,
+                file: Arc::new(file),
+            });
         }
         if files.is_empty() {
             return Err(DataFusionError::Plan(

@@ -272,6 +272,7 @@ pub struct ParquetColumnChunk {
     shared_dict_page: Arc<OnceLock<Page>>,
     fast_dict_ok: Arc<AtomicBool>,
     single_col_meta: Arc<OnceLock<Arc<ParquetMetaData>>>,
+    page_cache_id: u64,
     eager_dict: bool,
 }
 
@@ -306,8 +307,15 @@ impl ParquetColumnChunk {
             shared_dict_page: Arc::new(OnceLock::new()),
             fast_dict_ok: Arc::new(AtomicBool::new(false)),
             single_col_meta: Arc::new(OnceLock::new()),
+            page_cache_id: NEXT_RG_CACHE_ID.fetch_add(1, Ordering::Relaxed),
             eager_dict: false,
         }
+    }
+
+    #[must_use]
+    pub(crate) fn with_page_cache_id(mut self, page_cache_id: u64) -> Self {
+        self.page_cache_id = page_cache_id;
+        self
     }
 
     /// Attaches a RowGroup-shared `fast_dict_ok` flag so once the dictionary page has been decoded
@@ -427,10 +435,11 @@ impl LeafNode for ParquetColumnChunk {
             Some(Arc::clone(&self.shared_dict_page)),
             Some(Arc::clone(&self.fast_dict_ok)),
             Some(&self.single_col_meta),
+            self.page_cache_id,
         )? {
             return Ok(arr);
         }
-        ParquetPageDecoder::decode_column_with_options(
+        crate::pages::SkippedPageDecoder::decode_column_with_cache_id(
             &self.col_meta,
             &self.col_descr,
             &self.dtype,
@@ -442,6 +451,7 @@ impl LeafNode for ParquetColumnChunk {
             &slices,
             Some(&self.shared_dict),
             self.eager_dict,
+            self.page_cache_id,
         )
     }
 
@@ -592,15 +602,24 @@ impl ParquetColumnChunk {
         let phys = self.col_meta.column_type();
         let raw = reader.slice_range(off, len)?;
 
+        let cache_id = self.page_cache_id;
         if let Some(cached) =
-            DecompressedPageCache::get(self.file_len, off, compression, phys, &raw)
+            DecompressedPageCache::get(cache_id, self.file_len, off, compression, phys, len)
         {
             return Ok(cached);
         }
         if let Some(page) = FastPageDecompressor::try_decode_page(&raw, &self.col_meta)? {
             // Cache the decompressed page in thread-local LRU so if this key page matched AND is
             // projected in Stage 2, `SkippedPageDecoder` reuses `page` with 0 re-decompression!
-            DecompressedPageCache::insert(self.file_len, off, compression, phys, raw, &page);
+            DecompressedPageCache::insert(
+                cache_id,
+                self.file_len,
+                off,
+                compression,
+                phys,
+                len,
+                &page,
+            );
             return Ok(page);
         }
 
@@ -618,7 +637,7 @@ impl ParquetColumnChunk {
         let page = stream.next_page()?.ok_or_else(|| {
             vortex_err!("Unexpected EOF reading indexed Parquet page at offset {off}")
         })?;
-        DecompressedPageCache::insert(self.file_len, off, compression, phys, raw, &page);
+        DecompressedPageCache::insert(cache_id, self.file_len, off, compression, phys, len, &page);
         Ok(page)
     }
 
@@ -865,6 +884,7 @@ pub struct ParquetDictCodesLeaf {
     page_locations: Option<Arc<[PageLocation]>>,
     nullable_codes: bool,
     codes_dtype: DType,
+    page_cache_id: u64,
 }
 
 impl ParquetDictCodesLeaf {
@@ -899,7 +919,13 @@ impl ParquetDictCodesLeaf {
             page_locations,
             nullable_codes,
             codes_dtype,
+            page_cache_id: NEXT_RG_CACHE_ID.fetch_add(1, Ordering::Relaxed),
         }
+    }
+
+    pub(crate) fn with_page_cache_id(mut self, page_cache_id: u64) -> Self {
+        self.page_cache_id = page_cache_id;
+        self
     }
 
     fn planned_ranges(&self, rows: &RowSet) -> VortexResult<Vec<Range<u64>>> {
@@ -959,7 +985,7 @@ impl LeafNode for ParquetDictCodesLeaf {
     ) -> VortexResult<ArrayRef> {
         let needed = self.planned_ranges(rows)?;
         let slices = slice_range_pairs_from_read_buffers(self.object_id, &needed, bufs)?;
-        ParquetPageDecoder::decode_dict_codes(
+        crate::pages::SkippedPageDecoder::decode_dict_codes_column_with_cache_id(
             &self.col_meta,
             &self.col_descr,
             None,
@@ -970,6 +996,7 @@ impl LeafNode for ParquetDictCodesLeaf {
             &self.window_range,
             rows,
             &slices,
+            self.page_cache_id,
         )
     }
 }
@@ -980,10 +1007,13 @@ struct CachedRootDict {
     values_plan: Arc<Plan>,
 }
 
+static NEXT_RG_CACHE_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Sparse $O(K)$ per-RowGroup cache sharing `(ShareId, ParquetDictValuesLeaf)` and fallback
 /// `DecodedDictValues` across intra-RowGroup morsel windows without allocating $O(N_{\text{cols}})$ arrays!
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SharedRowGroupDictCache {
+    cache_id: u64,
     dict_plans: RwLock<FxHashMap<usize, Option<CachedRootDict>>>,
     fallback_dicts: RwLock<FxHashMap<usize, Arc<OnceLock<Arc<DecodedDictValues>>>>>,
     dict_pages: RwLock<FxHashMap<usize, Arc<OnceLock<Page>>>>,
@@ -991,11 +1021,30 @@ pub struct SharedRowGroupDictCache {
     single_col_metas: RwLock<FxHashMap<usize, Arc<OnceLock<Arc<ParquetMetaData>>>>>,
 }
 
+impl Default for SharedRowGroupDictCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SharedRowGroupDictCache {
-    /// Creates an empty sparse `SharedRowGroupDictCache`.
+    /// Creates an empty sparse `SharedRowGroupDictCache` with a process-unique `cache_id`.
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            cache_id: NEXT_RG_CACHE_ID.fetch_add(1, Ordering::Relaxed),
+            dict_plans: RwLock::new(FxHashMap::default()),
+            fallback_dicts: RwLock::new(FxHashMap::default()),
+            dict_pages: RwLock::new(FxHashMap::default()),
+            fast_dict_flags: RwLock::new(FxHashMap::default()),
+            single_col_metas: RwLock::new(FxHashMap::default()),
+        }
+    }
+
+    /// Returns the process-unique monotonic cache identifier for this RowGroup.
+    #[must_use]
+    pub(crate) fn cache_id(&self) -> u64 {
+        self.cache_id
     }
 
     pub(crate) fn fallback_slot(
@@ -1243,7 +1292,8 @@ impl ParquetRowGroupFieldTable {
                         col_descr,
                         page_locations,
                         field_dtype.is_nullable(),
-                    );
+                    )
+                    .with_page_cache_id(self.shared.shared_dicts.cache_id());
                     return Ok(Arc::new(Plan::dict(
                         Arc::new(Plan::Leaf(Arc::new(codes_leaf))),
                         cached.values_plan,
@@ -1265,6 +1315,7 @@ impl ParquetRowGroupFieldTable {
                 )
                 .with_shared_dict_page(self.shared.shared_dicts.dict_page_slot(leaf_idx))
                 .with_single_col_meta(self.shared.shared_dicts.single_col_meta_slot(leaf_idx))
+                .with_page_cache_id(self.shared.shared_dicts.cache_id())
                 .with_fast_dict_flag(self.shared.shared_dicts.fast_dict_flag(leaf_idx))
                 .with_eager_dict(true);
                 return Ok(Arc::new(Plan::Leaf(Arc::new(chunk))));

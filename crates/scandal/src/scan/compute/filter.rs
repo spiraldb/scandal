@@ -21,7 +21,7 @@ use crate::plan::{
 
 use super::{
     CachedDictFilter, LeaseRuntime, LeaseState, col_mask_contains_path, decode_column_plan,
-    narrow_active_rows, plan_dtype, subset_positional_mask,
+    narrow_active_rows, subset_positional_mask,
 };
 
 pub(crate) fn plan_is_rowgroup_granular(plan: &Plan) -> bool {
@@ -29,14 +29,6 @@ pub(crate) fn plan_is_rowgroup_granular(plan: &Plan) -> bool {
         Plan::Leaf(l) => l.prefers_full_span_eval(),
         Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => plan_is_rowgroup_granular(data),
         Plan::Dict { codes, .. } => plan_is_rowgroup_granular(codes),
-        _ => false,
-    }
-}
-
-pub(crate) fn dtype_is_fixed_width(dt: &DType) -> bool {
-    match dt {
-        DType::Primitive(..) | DType::Decimal(..) | DType::Bool(..) => true,
-        DType::Extension(ext) => dtype_is_fixed_width(ext.storage_dtype()),
         _ => false,
     }
 }
@@ -69,9 +61,6 @@ pub(crate) fn should_use_full_span(
         return false;
     }
     active_rows.len().saturating_mul(8) >= morsel_rows
-        || filter_fields
-            .iter()
-            .all(|(_, child, _)| plan_dtype(child).is_some_and(dtype_is_fixed_width))
 }
 
 pub(crate) fn compute_live_slots(
@@ -371,10 +360,11 @@ pub(crate) fn apply_dict_codes_filter(
         mask = Mask::from_buffer(&mask.to_bit_buffer() & &anc_mask.to_bit_buffer());
     }
     let surv = mask.true_count();
+    let cost_ns = (codes_arr.nbytes() as u64 / 64).max(250);
     let sel_ppm = (surv * 1_000_000)
         .checked_div(len)
         .map_or(0, |v| u64::try_from(v).unwrap_or(1_000_000));
-    runtime.record_conjunct_ewma(c_idx, 1_000, sel_ppm);
+    runtime.record_conjunct_ewma(c_idx, cost_ns, sel_ppm);
     if surv == 0 {
         return Ok(false);
     }
@@ -505,10 +495,11 @@ pub(crate) fn apply_residual_filters_to_decoded(
             _ => eval_mask,
         };
         let surv = final_mask.true_count();
+        let cost_ns = (decoded.nbytes() / 64).max(250);
         let sel_ppm = (surv * 1_000_000)
             .checked_div(len)
             .map_or(0, |v| u64::try_from(v).unwrap_or(1_000_000));
-        runtime.record_conjunct_ewma(c_idx, 1_000, sel_ppm);
+        runtime.record_conjunct_ewma(c_idx, cost_ns, sel_ppm);
         if surv == 0 {
             return Ok(false);
         }

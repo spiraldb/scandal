@@ -2395,19 +2395,18 @@ impl Worker {
                 if !self.runahead_initialized {
                     let ewma_cold = (0..self.blueprint.conjuncts.len())
                         .all(|c_idx| self.ewma.selectivity_ppm(c_idx, 0).is_none());
-                    let cold_high_rtt_probe = ewma_cold
-                        && self.last_object_rtt_ns >= self.late_mat_gate.min_rtt_ns_for_fusion
+                    let cold_ewma_probe = ewma_cold
                         && self.stats.late_mat_morsels > 0
                         && self.stats.fused_single_rtt_morsels == 0
                         && self.late_mat_gate.mode
                             == crate::kernel::LateMaterializationMode::Adaptive
                         && !self.blueprint.conjuncts.is_empty();
-                    if cold_high_rtt_probe {
-                        // Cold EWMA probe wave on high-RTT adaptive late materialization: cap
-                        // Wave 1 at 2 morsels (`last_slot_est_bytes * 2`) without marking
+                    if cold_ewma_probe {
+                        // Cold EWMA probe wave on adaptive late materialization: cap Wave 1 at
+                        // 2 morsels (`last_slot_est_bytes * 2`) without marking
                         // `runahead_initialized = true` yet so Wave 1 warms EWMA, and as soon as
                         // EWMA records its first filter selectivity (`!ewma_cold`), Wave 2
-                        // immediately expands to the full `fair_share.min(coalesce_cap)` window!
+                        // immediately expands to the full `fair_share.min(coalesce_cap)` window.
                         self.runahead_bytes = self
                             .last_slot_est_bytes
                             .max(MIN_RUNAHEAD_FLOOR_BYTES)
@@ -2599,9 +2598,16 @@ impl Worker {
                         self.local_runs.len() >= 2 && self.local_runs[0].cursor.remaining() > 0;
                     if !outer_has_files {
                         let peers_u64 = peer_floor as u64;
-                        let max_wave_claims = u64::from(top_run.initial_len)
+                        let mut max_wave_claims = u64::from(top_run.initial_len)
                             .div_ceil(peers_u64)
                             .saturating_sub(1);
+                        if self.last_object_rtt_ns > 0
+                            && self.last_object_rtt_ns < self.late_mat_gate.min_rtt_ns_for_fusion
+                        {
+                            // Local NVMe: cap at 1 lookahead morsel (2 total) to avoid L2 thrash
+                            // and tail stragglers when synchronous `pread` gets no DMA overlap.
+                            max_wave_claims = max_wave_claims.min(1);
+                        }
                         if wave_lookahead_claims >= max_wave_claims {
                             break;
                         }

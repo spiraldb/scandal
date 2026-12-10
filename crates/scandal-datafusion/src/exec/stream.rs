@@ -387,7 +387,9 @@ pub(super) async fn build_vortex_from_cached(
     let _zone_evidence_cols =
         (!one_zone_per_morsel && !static_conjuncts.is_empty() && !satisfiable_cols.is_empty())
             .then_some(satisfiable_cols);
-    let registry = VortexLowererRegistry::with_builtins();
+    static BUILTIN_LOWERER_REGISTRY: std::sync::LazyLock<VortexLowererRegistry> =
+        std::sync::LazyLock::new(VortexLowererRegistry::with_builtins);
+    let registry = &*BUILTIN_LOWERER_REGISTRY;
     let shared_state = Arc::new(
         VortexSharedState::with_preloaded_segments(zone_segments.clone())
             .with_zone_stats_cache(zone_stats_cache)
@@ -402,7 +404,7 @@ pub(super) async fn build_vortex_from_cached(
         ColMask::from_indices(ids.into_iter().map(FieldId).collect())
     });
     let base_cx = VortexLowerCx::new(
-        &registry,
+        registry,
         segments,
         Arc::clone(footer.segment_map()),
         session,
