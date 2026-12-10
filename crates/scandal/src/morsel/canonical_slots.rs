@@ -181,14 +181,16 @@ struct CanonicalShard {
 /// Scan-scoped singleflight cache of canonicalized and pushdown-evaluated `Plan::Dict` `values` arrays.
 #[derive(Debug)]
 pub struct CanonicalSlots {
-    shards: [CanonicalShard; NUM_SHARDS],
+    shards: Box<[CanonicalShard]>,
 }
 
 impl Default for CanonicalSlots {
     fn default() -> Self {
-        Self {
-            shards: std::array::from_fn(|_| CanonicalShard::default()),
-        }
+        let shards = (0..NUM_SHARDS)
+            .map(|_| CanonicalShard::default())
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self { shards }
     }
 }
 
