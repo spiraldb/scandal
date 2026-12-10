@@ -120,6 +120,8 @@ impl QueryKind {
 struct CliArgs {
     threads: Vec<usize>,
     data_dir: Option<PathBuf>,
+    parquet: Option<PathBuf>,
+    vortex: Option<PathBuf>,
     rows: usize,
     iters: usize,
     queries: Vec<QueryKind>,
@@ -143,6 +145,8 @@ fn default_threads() -> Vec<usize> {
 fn parse_args() -> VortexResult<Option<CliArgs>> {
     let mut threads = None;
     let mut data_dir = None;
+    let mut parquet = None;
+    let mut vortex = None;
     let mut rows = 600_000usize;
     let mut iters = 3usize;
     let mut queries = QueryKind::ALL.to_vec();
@@ -173,6 +177,18 @@ fn parse_args() -> VortexResult<Option<CliArgs>> {
                     .next()
                     .ok_or_else(|| vortex_err!("--data-dir requires a value"))?;
                 data_dir = Some(PathBuf::from(val));
+            }
+            "--parquet" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| vortex_err!("--parquet requires a value"))?;
+                parquet = Some(PathBuf::from(val));
+            }
+            "--vortex" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| vortex_err!("--vortex requires a value"))?;
+                vortex = Some(PathBuf::from(val));
             }
             "--rows" => {
                 let val = args
@@ -217,8 +233,8 @@ fn parse_args() -> VortexResult<Option<CliArgs>> {
             "--help" | "-h" => {
                 println!(
                     "Usage: duckdb_scaling_bench [--threads 1,2,4,...] [--data-dir <path>] \
-                     [--rows <n>] [--iters <n>] [--queries all|q1_scan|q6_filter|q12_str|count] \
-                     [--json <path>]"
+                     [--parquet <path>] [--vortex <path>] [--rows <n>] [--iters <n>] \
+                     [--queries all|q1_scan|q6_filter|q12_str|count] [--json <path>]"
                 );
                 return Ok(None);
             }
@@ -229,6 +245,8 @@ fn parse_args() -> VortexResult<Option<CliArgs>> {
     Ok(Some(CliArgs {
         threads: threads.unwrap_or_else(default_threads),
         data_dir,
+        parquet,
+        vortex,
         rows,
         iters,
         queries,
@@ -452,16 +470,103 @@ struct BenchResult {
     vs_native: f64,
 }
 
+fn find_lineitem_in_dir(dir: &Path, ext: &str) -> Option<PathBuf> {
+    let file_name = format!("lineitem.{ext}");
+    let direct = dir.join(&file_name);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let sub = dir.join(ext).join(&file_name);
+    if sub.is_file() {
+        return Some(sub);
+    }
+    let sharded_direct = dir.join("lineitem");
+    if sharded_direct.is_dir() {
+        return Some(sharded_direct.join(format!("*.{ext}")));
+    }
+    let sharded_sub = dir.join(ext).join("lineitem");
+    if sharded_sub.is_dir() {
+        return Some(sharded_sub.join(format!("*.{ext}")));
+    }
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        let mut candidates: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_dir()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("tpchgen_sf"))
+            })
+            .collect();
+        candidates.sort();
+        for sf_dir in candidates {
+            let f = sf_dir.join(ext).join(&file_name);
+            if f.is_file() {
+                return Some(f);
+            }
+            let sharded = sf_dir.join(ext).join("lineitem");
+            if sharded.is_dir() {
+                return Some(sharded.join(format!("*.{ext}")));
+            }
+        }
+    }
+    None
+}
+
+fn resolve_data_paths(
+    data_dir: Option<&Path>,
+    parquet: Option<&Path>,
+    vortex: Option<&Path>,
+) -> VortexResult<Option<(PathBuf, PathBuf)>> {
+    if data_dir.is_none() && parquet.is_none() && vortex.is_none() {
+        return Ok(None);
+    }
+    let pq = match parquet {
+        Some(p) => p.to_path_buf(),
+        None => {
+            let dir = data_dir.ok_or_else(|| {
+                vortex_err!("--vortex was provided without --parquet or --data-dir")
+            })?;
+            find_lineitem_in_dir(dir, "parquet").ok_or_else(|| {
+                vortex_err!(
+                    "could not find lineitem.parquet (or sharded lineitem/*.parquet) under {}",
+                    dir.display()
+                )
+            })?
+        }
+    };
+    let vx = match vortex {
+        Some(v) => v.to_path_buf(),
+        None => {
+            let dir = data_dir.ok_or_else(|| {
+                vortex_err!("--parquet was provided without --vortex or --data-dir")
+            })?;
+            find_lineitem_in_dir(dir, "vortex").ok_or_else(|| {
+                vortex_err!(
+                    "could not find lineitem.vortex (or sharded lineitem/*.vortex) under {}",
+                    dir.display()
+                )
+            })?
+        }
+    };
+    Ok(Some((pq, vx)))
+}
+
 fn bench_single<F: FnMut() -> VortexResult<QueryRows>>(
     iters: usize,
+    query: QueryKind,
+    engine: Engine,
+    threads: usize,
     mut f: F,
 ) -> VortexResult<(f64, QueryRows)> {
     let warmup = f()?;
     let mut samples = Vec::with_capacity(iters);
     for _ in 0..iters {
         let t0 = Instant::now();
-        let _rows = f()?;
+        let rows = f()?;
         samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+        assert_rows_eq(&warmup, &rows, query, engine, threads)?;
     }
     samples.sort_by(f64::total_cmp);
     Ok((samples[samples.len() / 2], warmup))
@@ -476,17 +581,13 @@ fn main() -> VortexResult<()> {
     let conn = db.connect()?;
     scandal_duckdb::initialize(&db)?;
 
-    let (pq_path, vx_path, _temp_dir) = match &cli.data_dir {
-        Some(dir)
-            if dir.join("lineitem.parquet").exists() && dir.join("lineitem.vortex").exists() =>
-        {
-            (
-                dir.join("lineitem.parquet"),
-                dir.join("lineitem.vortex"),
-                None,
-            )
-        }
-        _ => {
+    let (pq_path, vx_path, _temp_dir) = match resolve_data_paths(
+        cli.data_dir.as_deref(),
+        cli.parquet.as_deref(),
+        cli.vortex.as_deref(),
+    )? {
+        Some((pq, vx)) => (pq, vx, None),
+        None => {
             let td =
                 tempfile::tempdir().map_err(|e| vortex_err!("failed to create temp dir: {e}"))?;
             let (pq, vx) = generate_dataset(&conn, td.path(), cli.rows)?;
@@ -513,7 +614,8 @@ fn main() -> VortexResult<()> {
             for &engine in &Engine::ALL {
                 let src = engine.scan_expr(&pq_path, &vx_path);
                 let sql = query.sql(&src);
-                let (med_ms, rows) = bench_single(cli.iters, || run_query_rows(&conn, &sql))?;
+                let (med_ms, rows) =
+                    bench_single(cli.iters, query, engine, t, || run_query_rows(&conn, &sql))?;
                 match &expected_rows {
                     None => expected_rows = Some(rows),
                     Some(exp) => assert_rows_eq(exp, &rows, query, engine, t)?,
@@ -529,7 +631,7 @@ fn main() -> VortexResult<()> {
                 let med_ms = raw_timings[&(q_idx, engine, t)];
                 let t1_ms = raw_timings[&(q_idx, engine, t1)];
                 let speedup = t1_ms / med_ms;
-                let efficiency = speedup / (t as f64);
+                let efficiency = speedup / (t as f64 / t1 as f64);
                 let vs_native = med_ms / native_ms;
                 let rows_per_sec = (total_rows as f64) / (med_ms / 1000.0);
                 results.push(BenchResult {

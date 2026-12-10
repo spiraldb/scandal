@@ -1252,6 +1252,9 @@ impl Worker {
                         let _ = self.flush_io_if_dirty();
                         continue;
                     }
+                    StealableSlot::BenchDummy { .. } => {
+                        unreachable!("BenchDummy is only used in BenchStealPool");
+                    }
                 }
             }
 
@@ -2833,6 +2836,7 @@ impl Drop for Worker {
                             returned_any = true;
                         }
                     }
+                    StealableSlot::BenchDummy { .. } => {}
                 }
             }
             if returned_any {

@@ -40,7 +40,7 @@ use object_store::local::LocalFileSystem;
 use parquet::file::reader::FileReader;
 use scandal::budget::{CacheKey, CacheTier, PinnedKind, S3FifoCache, SegmentBudget, SegmentCache};
 use scandal::compile::Blueprint;
-use scandal::host::{HostIoDriver, ObjectStoreDriver, SharedIoPump, SyncPullScanner};
+use scandal::host::{HostIoDriver, SharedIoPump, SyncPullScanner};
 use scandal::io::{
     ByteRead, IoIntent, IoLimits, IoScheduler, MemoryPlacement, ObjectIdentity, ObjectSpec,
     PhysicalRead, Priority, ReadResult, ReadTarget,
@@ -424,41 +424,43 @@ fn run_sync_pull_scan(
     iters: usize,
     file_path: &Path,
 ) -> (f64, usize, i64) {
-    let rt = RuntimeBuilder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .build()
-        .expect("tokio rt");
-    let store: Arc<dyn object_store::ObjectStore> = Arc::new(LocalFileSystem::new());
-    let driver: Arc<dyn HostIoDriver> = Arc::new(ObjectStoreDriver::new(
-        Arc::clone(&store),
-        Some(rt.handle().clone()),
-    ));
-    let obj_path = object_store::path::Path::from(file_path.to_string_lossy().as_ref());
+    let local_driver = Arc::new(scandal::host::LocalFileDriver::new());
+    let driver: Arc<dyn HostIoDriver> = Arc::clone(&local_driver) as Arc<dyn HostIoDriver>;
+    let file_name = file_path.to_string_lossy().into_owned();
 
     let mut samples = Vec::with_capacity(iters);
     let mut last_rows = 0_usize;
     let rss_before = current_rss_bytes();
 
-    for _ in 0..iters {
+    for iter_idx in 0..=iters {
         let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
-        let scan: Arc<Scan> = rt.block_on(async {
-            if is_vortex {
+        let scan: Arc<Scan> = if is_vortex {
+            let rt = RuntimeBuilder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .expect("tokio rt");
+            let store: Arc<dyn object_store::ObjectStore> = Arc::new(LocalFileSystem::new());
+            let obj_path = object_store::path::Path::from(file_name.as_str());
+            rt.block_on(async {
                 let vx_session = VortexSession::default().with_tokio();
                 let open = vx_session
                     .open_options()
-                    .open_object_store(&store, obj_path.clone())
+                    .open_object_store(&store, obj_path)
                     .await
                     .expect("open vortex");
                 let file_len = fs::metadata(file_path)
                     .map(|m| m.len() as usize)
                     .unwrap_or(0);
                 let obj = sched.register(ObjectSpec::new(
-                    ObjectIdentity::named(obj_path.as_ref()),
+                    ObjectIdentity::named(file_name.as_str()),
                     file_len,
                     None,
                     None,
                 ));
+                local_driver
+                    .register_file(obj, file_path)
+                    .expect("register_file");
                 let layout = Arc::clone(open.footer().layout());
                 let segments = Arc::clone(open.footer().segment_map());
                 let plan = VortexPlanBuilder::new(vx_session, obj)
@@ -472,34 +474,36 @@ fn run_sync_pull_scan(
                     sched,
                     OrderMode::Unordered,
                 ))
-            } else {
-                let file = fs::File::open(file_path).expect("open parquet");
-                let meta = parquet::file::reader::SerializedFileReader::new(file)
-                    .expect("parquet reader")
-                    .metadata()
-                    .clone();
-                let file_len = fs::metadata(file_path)
-                    .map(|m| m.len() as usize)
-                    .unwrap_or(0);
-                let obj = sched.register(ObjectSpec::new(
-                    ObjectIdentity::named(obj_path.as_ref()),
-                    file_len,
-                    None,
-                    None,
-                ));
-                let plan = ParquetPlanBuilder::new(VortexSession::default(), obj)
-                    .build(Arc::new(meta))
-                    .expect("parquet plan");
-                let bp =
-                    Arc::new(Blueprint::compile(plan.dtype(), None, ColMask::all()).expect("bp"));
-                Arc::new(Scan::open_with_scheduler(
-                    plan,
-                    bp,
-                    sched,
-                    OrderMode::Unordered,
-                ))
-            }
-        });
+            })
+        } else {
+            let file = fs::File::open(file_path).expect("open parquet");
+            let meta = parquet::file::reader::SerializedFileReader::new(file)
+                .expect("parquet reader")
+                .metadata()
+                .clone();
+            let file_len = fs::metadata(file_path)
+                .map(|m| m.len() as usize)
+                .unwrap_or(0);
+            let obj = sched.register(ObjectSpec::new(
+                ObjectIdentity::named(file_name.as_str()),
+                file_len,
+                None,
+                None,
+            ));
+            local_driver
+                .register_file(obj, file_path)
+                .expect("register_file");
+            let plan = ParquetPlanBuilder::new(VortexSession::default(), obj)
+                .build(Arc::new(meta))
+                .expect("parquet plan");
+            let bp = Arc::new(Blueprint::compile(plan.dtype(), None, ColMask::all()).expect("bp"));
+            Arc::new(Scan::open_with_scheduler(
+                plan,
+                bp,
+                sched,
+                OrderMode::Unordered,
+            ))
+        };
 
         let t0 = Instant::now();
         let total_rows = AtomicU64::new(0);
@@ -520,7 +524,9 @@ fn run_sync_pull_scan(
         });
         let dt = t0.elapsed().as_secs_f64() * 1000.0;
         last_rows = total_rows.load(Ordering::Relaxed) as usize;
-        samples.push(dt);
+        if iter_idx > 0 {
+            samples.push(dt);
+        }
     }
 
     let rss_after = current_rss_bytes();
@@ -557,6 +563,8 @@ fn run_scan_suite(args: &CliArgs, records: &mut Vec<JsonRecord>) {
         .expect("lineitem table");
     let pq_path = &lineitem.parquet_path;
     let vx_path = &lineitem.vortex_path;
+    println!("  parquet: {}", pq_path.display());
+    println!("  vortex : {}", vx_path.display());
 
     let workloads = [
         ScanWorkload::FullScan,
@@ -564,6 +572,7 @@ fn run_scan_suite(args: &CliArgs, records: &mut Vec<JsonRecord>) {
         ScanWorkload::MultiFilterStr,
     ];
     let engines = ["df-parquet", "scandal-pq", "scandal-vx", "vortex-v1"];
+    let base_t = args.threads[0];
 
     for workload in workloads {
         println!("\n--- Workload: {} ---", workload.name());
@@ -571,13 +580,23 @@ fn run_scan_suite(args: &CliArgs, records: &mut Vec<JsonRecord>) {
             "{:<14} {:>4} {:>10} {:>12} {:>8} {:>10}",
             "engine", "T", "med_ms", "Mrows/s", "eff", "rss_d_mb"
         );
+        let mut expected_rows: Option<usize> = None;
         for engine in engines {
             let mut t1_ms = None;
             for &t in &args.threads {
                 let (ms, rows, rss_d) =
                     run_df_scan(engine, workload, t, args.iters, pq_path, vx_path);
+                match expected_rows {
+                    None => expected_rows = Some(rows),
+                    Some(exp) => assert_eq!(
+                        rows,
+                        exp,
+                        "row count mismatch for {} on {engine} at T={t}: got {rows}, expected {exp}",
+                        workload.name()
+                    ),
+                }
                 let base = *t1_ms.get_or_insert(ms);
-                let eff = (base / ms) / (t as f64);
+                let eff = (base / ms) / (t as f64 / base_t as f64);
                 let mrows_s = (rows as f64 / 1e6) / (ms / 1000.0);
                 let rss_mb = rss_d as f64 / (1024.0 * 1024.0);
                 println!(
@@ -600,7 +619,7 @@ fn run_scan_suite(args: &CliArgs, records: &mut Vec<JsonRecord>) {
         }
     }
 
-    println!("\n--- Direct Core SyncPullScanner (zero Tokio) ---");
+    println!("\n--- Direct Core SyncPullScanner (zero Tokio, all_cols_unfiltered) ---");
     println!(
         "{:<14} {:>4} {:>10} {:>12} {:>8} {:>10}",
         "engine", "T", "med_ms", "Mrows/s", "eff", "rss_d_mb"
@@ -610,7 +629,7 @@ fn run_scan_suite(args: &CliArgs, records: &mut Vec<JsonRecord>) {
         for &t in &args.threads {
             let (ms, rows, rss_d) = run_sync_pull_scan(is_vx, t, args.iters, path);
             let base = *t1_ms.get_or_insert(ms);
-            let eff = (base / ms) / (t as f64);
+            let eff = (base / ms) / (t as f64 / base_t as f64);
             let mrows_s = (rows as f64 / 1e6) / (ms / 1000.0);
             let rss_mb = rss_d as f64 / (1024.0 * 1024.0);
             println!(
@@ -685,9 +704,10 @@ fn run_contention_suite(args: &CliArgs, records: &mut Vec<JsonRecord>) {
         ("io_scheduler_roundtrip", |t| {
             let budget = SegmentBudget::new(256 * 1024 * 1024);
             let sched = Arc::new(IoScheduler::new(IoLimits::default(), Some(budget)));
+            let stride = 64_usize * 1024 * 1024;
             let obj = sched.register(ObjectSpec::new(
                 ObjectIdentity::named("bench_obj"),
-                1024 * 1024 * 1024,
+                t.max(1) * stride,
                 None,
                 None,
             ));
@@ -695,7 +715,8 @@ fn run_contention_suite(args: &CliArgs, records: &mut Vec<JsonRecord>) {
             bench_threads(t, |tid, stop| {
                 let mut sess = sched.session(&scope);
                 let mut ops = 0_u64;
-                let mut off = (tid as u64) * 1024 * 1024;
+                let base = (tid as u64) * (stride as u64);
+                let mut off = 0_u64;
                 let mut out = Vec::new();
                 let mut reads = Vec::new();
                 while !stop.load(Ordering::Relaxed) {
@@ -703,7 +724,7 @@ fn run_contention_suite(args: &CliArgs, records: &mut Vec<JsonRecord>) {
                         ReadTarget::new(
                             obj,
                             ByteRead::Range {
-                                offset: off,
+                                offset: base + off,
                                 len: 4096,
                                 alignment: Alignment::new(1),
                             },
@@ -723,7 +744,7 @@ fn run_contention_suite(args: &CliArgs, records: &mut Vec<JsonRecord>) {
                     }
                     sess.poll_completions(&mut out);
                     out.clear();
-                    off = off.wrapping_add(4096) & ((64 * 1024 * 1024) - 1);
+                    off = off.wrapping_add(4096) & ((stride as u64) - 1);
                     ops += 1;
                 }
                 ops
@@ -751,7 +772,13 @@ fn run_contention_suite(args: &CliArgs, records: &mut Vec<JsonRecord>) {
                 let my_deque = &deques[tid];
                 while !stop.load(Ordering::Relaxed) {
                     if tid == 0 {
-                        let _ = my_deque.pop_ready();
+                        my_deque.push_dummy_ready();
+                        my_deque.push_dummy_ready();
+                        if t == 1 {
+                            let _ = my_deque.try_steal(&mut hint);
+                        } else {
+                            let _ = my_deque.pop_ready();
+                        }
                     } else {
                         let _ = my_deque.try_steal(&mut hint);
                     }
@@ -881,12 +908,8 @@ impl HostIoDriver for MemBurnDriver {
         Box::pin(async move {
             let len = pr.read.len().min(self.payload.len());
             let slice = self.payload.slice(0..len);
-            // Lightweight XOR checksum simulating TLS AES-GCM + HTTP framing CPU cost.
-            let mut acc = 0_u64;
-            for chunk in slice.as_chunks::<8>().0 {
-                acc ^= u64::from_le_bytes(*chunk);
-            }
-            black_box(acc);
+            // Realistic TLS AES-GCM decryption + HTTP framing CPU cost (~1-3 GB/s/core).
+            black_box(blake3::hash(&slice));
             Ok(ReadResult {
                 bytes: BufferHandle::new_host(ByteBuffer::from(slice.to_vec())),
                 object_len: None,
@@ -912,18 +935,18 @@ fn run_cloud_suite(args: &CliArgs, records: &mut Vec<JsonRecord>) {
 
         let gb_per_sec = rt.block_on(async {
             let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
+            let ops_per_task = 256_usize;
             let obj = sched.register(ObjectSpec::new(
                 ObjectIdentity::named("cloud_obj"),
-                1024 * 1024 * 1024,
+                (t.max(1) * ops_per_task * chunk_size).max(1024 * 1024 * 1024),
                 None,
                 None,
             ));
             let scope = Arc::new(sched.scope());
             let pump = SharedIoPump::new(Arc::clone(&sched), Arc::clone(&driver));
-            let ops_per_task = 256_usize;
             let t0 = Instant::now();
             let mut handles = Vec::with_capacity(t);
-            for _tid in 0..t {
+            for tid in 0..t {
                 let s = Arc::clone(&sched);
                 let sc = Arc::clone(&scope);
                 let p = Arc::clone(&pump);
@@ -931,7 +954,7 @@ fn run_cloud_suite(args: &CliArgs, records: &mut Vec<JsonRecord>) {
                     let mut sess = s.session(&sc);
                     let mut out = Vec::new();
                     for i in 0..ops_per_task {
-                        let off = (i * chunk_size) as u64;
+                        let off = ((tid * ops_per_task + i) * chunk_size) as u64;
                         let _ = sess.submit(
                             ReadTarget::new(
                                 obj,
@@ -988,10 +1011,20 @@ fn run_tls_suite(args: &CliArgs, records: &mut Vec<JsonRecord>) {
     );
     println!("{:<20} {:>4} {:>12}", "case", "T", "rss_delta_mb");
 
-    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let tmp_dir;
+    let data_dir = match &args.data_dir {
+        Some(p) => {
+            fs::create_dir_all(p).expect("create data-dir");
+            p.clone()
+        }
+        None => {
+            tmp_dir = tempfile::tempdir().expect("tempdir");
+            tmp_dir.path().to_path_buf()
+        }
+    };
     let vx_session = VortexSession::default().with_tokio();
     let tables =
-        SqlDatasetGen::ensure_tpch_only(tmp_dir.path(), args.sf, &vx_session).expect("gen tpch");
+        SqlDatasetGen::ensure_tpch_only(&data_dir, args.sf, &vx_session).expect("gen tpch");
     let lineitem = tables
         .iter()
         .find(|t| t.name == "lineitem")
@@ -1000,38 +1033,41 @@ fn run_tls_suite(args: &CliArgs, records: &mut Vec<JsonRecord>) {
 
     for &t in &args.threads {
         let rss_before = current_rss_bytes();
-        {
-            let rt = RuntimeBuilder::new_multi_thread()
-                .worker_threads(t)
-                .enable_all()
-                .build()
-                .expect("tokio runtime");
-            rt.block_on(async {
-                let cfg = SessionConfig::new().with_target_partitions(t);
-                let ctx = SessionContext::new_with_config(cfg);
-                register_df_table(&ctx, "df-parquet", &pq_path, &pq_path)
-                    .await
-                    .expect("register");
-                let batches = ctx
-                    .sql(ScanWorkload::FullScan.sql())
-                    .await
-                    .expect("sql")
-                    .collect()
-                    .await
-                    .expect("collect");
-                black_box(batches.len());
-            });
-        }
-        let rss_after = current_rss_bytes();
+        let rt = RuntimeBuilder::new_multi_thread()
+            .worker_threads(t)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let rss_after = rt.block_on(async {
+            let cfg = SessionConfig::new().with_target_partitions(t);
+            let ctx = SessionContext::new_with_config(cfg);
+            register_df_table(&ctx, "scandal-pq", &pq_path, &pq_path)
+                .await
+                .expect("register");
+            let batches = ctx
+                .sql(ScanWorkload::FullScan.sql())
+                .await
+                .expect("sql")
+                .collect()
+                .await
+                .expect("collect");
+            black_box(batches.len());
+            drop(batches);
+            drop(ctx);
+            // Sample RSS while Tokio worker threads are still alive so thread-local
+            // pools/buffers retained on workers are captured.
+            current_rss_bytes()
+        });
+        drop(rt);
         let delta_bytes = rss_after as i64 - rss_before as i64;
         let delta_mb = delta_bytes as f64 / (1024.0 * 1024.0);
-        println!("{:<20} {:>4} {:>12.2}", "df_parquet_tls", t, delta_mb);
+        println!("{:<20} {:>4} {:>12.2}", "scandal_pq_tls", t, delta_mb);
         let mut metrics = BTreeMap::new();
         metrics.insert("rss_delta_bytes".into(), delta_bytes as f64);
         metrics.insert("rss_delta_mb".into(), delta_mb);
         records.push(JsonRecord {
             suite: "tls".into(),
-            case: "df_parquet_tls".into(),
+            case: "scandal_pq_tls".into(),
             threads: t,
             metrics,
         });

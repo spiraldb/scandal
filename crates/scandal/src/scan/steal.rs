@@ -34,13 +34,19 @@ pub(crate) enum StealableSlot {
         work: ComputeWork,
         est_bytes: usize,
     },
+    #[doc(hidden)]
+    BenchDummy {
+        est_bytes: usize,
+    },
 }
 
 impl StealableSlot {
     #[inline]
     pub(crate) fn est_bytes(&self) -> usize {
         match self {
-            Self::PendingIo { est_bytes, .. } | Self::ReadyCompute { est_bytes, .. } => *est_bytes,
+            Self::PendingIo { est_bytes, .. }
+            | Self::ReadyCompute { est_bytes, .. }
+            | Self::BenchDummy { est_bytes } => *est_bytes,
         }
     }
 }
@@ -99,7 +105,7 @@ impl WorkerDeque {
         let bytes = slot.est_bytes();
         let batch_clone = match &slot {
             StealableSlot::PendingIo { pending, .. } => Some(pending.batch.clone()),
-            StealableSlot::ReadyCompute { .. } => None,
+            StealableSlot::ReadyCompute { .. } | StealableSlot::BenchDummy { .. } => None,
         };
         {
             let mut guard = self.slots.lock();
@@ -137,6 +143,11 @@ impl WorkerDeque {
                     } else {
                         s.has_ready_emit = true;
                     }
+                }
+                StealableSlot::BenchDummy { est_bytes } => {
+                    s.ready_count += 1;
+                    s.ready_bytes = s.ready_bytes.saturating_add(*est_bytes);
+                    s.has_ready_emit = true;
                 }
                 StealableSlot::PendingIo { est_bytes, .. } => {
                     s.pending_count += 1;
@@ -250,7 +261,7 @@ impl WorkerDeque {
         for (idx, slot) in guard.iter().enumerate() {
             let prio = match slot {
                 StealableSlot::ReadyCompute { work, .. } if work.unlocks_io() => 0,
-                StealableSlot::ReadyCompute { .. } => 1,
+                StealableSlot::ReadyCompute { .. } | StealableSlot::BenchDummy { .. } => 1,
                 StealableSlot::PendingIo { pending, .. } if pending.batch.is_ready() => 2,
                 StealableSlot::PendingIo { .. } => continue,
             };
@@ -281,7 +292,7 @@ impl WorkerDeque {
         }
         let guard = self.slots.lock();
         guard.iter().any(|slot| match slot {
-            StealableSlot::ReadyCompute { .. } => true,
+            StealableSlot::ReadyCompute { .. } | StealableSlot::BenchDummy { .. } => true,
             StealableSlot::PendingIo { pending, .. } => pending.batch.is_ready(),
         })
     }
@@ -485,6 +496,11 @@ impl Default for BenchStealPool {
 }
 
 impl BenchWorkerDeque {
+    pub fn push_dummy_ready(&self) {
+        self.deque
+            .push_back(StealableSlot::BenchDummy { est_bytes: 64 });
+    }
+
     pub fn pop_ready(&self) -> bool {
         self.deque.pop_best_ready_compute(None).is_some()
     }
