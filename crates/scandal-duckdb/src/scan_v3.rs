@@ -122,6 +122,7 @@ fn plan_unit_hint(plan: &Plan) -> usize {
         Plan::Sequence(seq) => seq.len(),
         Plan::Concat { children, .. } => children.len(),
         Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => plan_unit_hint(data),
+        Plan::Empty { .. } => 0,
         Plan::Lazy(_) => 1,
         Plan::Struct { .. }
         | Plan::List { .. }
@@ -143,7 +144,8 @@ fn contains_lazy(plan: &Plan) -> bool {
         | Plan::List { .. }
         | Plan::Dict { .. }
         | Plan::Nested(_)
-        | Plan::Leaf(_) => false,
+        | Plan::Leaf(_)
+        | Plan::Empty { .. } => false,
     }
 }
 

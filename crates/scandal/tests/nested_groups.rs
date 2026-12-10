@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+#![allow(
+    clippy::tests_outside_test_module,
+    clippy::unwrap_used,
+    clippy::cast_possible_truncation
+)]
+
 //! Focused tests for:
 //! 1. Nested early payload filtering (`NestedNode::eval_filter`).
 //! 2. Parallel `LeaseNested` execution across multiple uncached nested fields.
@@ -236,10 +242,7 @@ fn nested_early_filter_avoids_decoding_sibling_columns_for_rejected_rows() -> Vo
     })));
 
     let struct_dt = DType::Struct(
-        StructFields::new(
-            FieldNames::from(["a", "b"]),
-            vec![i32_dt.clone(), i32_dt],
-        ),
+        StructFields::new(FieldNames::from(["a", "b"]), vec![i32_dt.clone(), i32_dt]),
         Nullability::NonNullable,
     );
     let plan = Arc::new(Plan::Struct {
@@ -315,7 +318,10 @@ impl NestedNode for AsyncIoNestedNode {
         let fill = self.fill_value;
         Box::pin(async move {
             await_batch(batch).await?;
-            Ok(PrimitiveArray::new(Buffer::from(vec![fill; len]), Validity::NonNullable).into_array())
+            Ok(
+                PrimitiveArray::new(Buffer::from(vec![fill; len]), Validity::NonNullable)
+                    .into_array(),
+            )
         })
     }
 }
@@ -467,7 +473,10 @@ impl FieldTable for GroupedFieldTable {
 fn colocated_field_group_decodes_once_for_multiple_columns() -> VortexResult<()> {
     let i32_dt = DType::Primitive(PType::I32, Nullability::NonNullable);
     let group_dt = DType::Struct(
-        StructFields::new(FieldNames::from(["a", "b"]), vec![i32_dt.clone(), i32_dt.clone()]),
+        StructFields::new(
+            FieldNames::from(["a", "b"]),
+            vec![i32_dt.clone(), i32_dt.clone()],
+        ),
         Nullability::NonNullable,
     );
     let table_dt = DType::Struct(
