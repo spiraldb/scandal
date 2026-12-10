@@ -298,3 +298,80 @@ fn fuses_same_column_conjunctive_ranges_q6_and_3vl_float_date_parity() -> Vortex
 
     Ok(())
 }
+
+#[test]
+fn conjunct_priors_rank_q6_and_q12_tight_before_open_and_multicolumn() -> VortexResult<()> {
+    use vortex_array::expr::{and, eq, gt_eq, lt, or};
+
+    let st_dt = DType::Struct(
+        StructFields::new(
+            ["l_shipdate", "l_discount", "l_quantity", "l_commitdate", "l_receiptdate", "l_shipmode"].into(),
+            vec![
+                DType::Primitive(PType::I32, Nullability::NonNullable),
+                DType::Primitive(PType::F64, Nullability::NonNullable),
+                DType::Primitive(PType::F64, Nullability::NonNullable),
+                DType::Primitive(PType::I32, Nullability::NonNullable),
+                DType::Primitive(PType::I32, Nullability::NonNullable),
+                DType::Utf8(Nullability::NonNullable),
+            ],
+        ),
+        Nullability::NonNullable,
+    );
+
+    // Q6: l_shipdate BETWEEN 8766 AND 9131, l_discount BETWEEN 0.05 AND 0.07, l_quantity < 24.0
+    let q6_filter = and(
+        and(
+            and(
+                gt_eq(col("l_shipdate"), lit(8766_i32)),
+                lt(col("l_shipdate"), lit(9131_i32)),
+            ),
+            and(
+                gt_eq(col("l_discount"), lit(0.05_f64)),
+                lt(col("l_discount"), lit(0.07_f64)),
+            ),
+        ),
+        lt(col("l_quantity"), lit(24.0_f64)),
+    )
+    .bind(&st_dt)?;
+    let bp_q6 = Blueprint::compile(&st_dt, Some(q6_filter), ColMask::all())?;
+    assert_eq!(bp_q6.conjuncts.len(), 3);
+    assert!(bp_q6.conjunct_priors[0] < bp_q6.conjunct_priors[2]);
+    assert!(bp_q6.conjunct_priors[1] < bp_q6.conjunct_priors[2]);
+
+    // Q12: (l_shipmode = 'MAIL' OR l_shipmode = 'SHIP') AND l_receiptdate >= 8766 AND l_receiptdate < 9131
+    //      AND l_commitdate < l_receiptdate AND l_shipdate < l_commitdate
+    let q12_filter = and(
+        and(
+            or(
+                eq(col("l_shipmode"), lit("MAIL")),
+                eq(col("l_shipmode"), lit("SHIP")),
+            ),
+            and(
+                gt_eq(col("l_receiptdate"), lit(8766_i32)),
+                lt(col("l_receiptdate"), lit(9131_i32)),
+            ),
+        ),
+        and(
+            lt(col("l_commitdate"), col("l_receiptdate")),
+            lt(col("l_shipdate"), col("l_commitdate")),
+        ),
+    )
+    .bind(&st_dt)?;
+    let bp_q12 = Blueprint::compile(&st_dt, Some(q12_filter), ColMask::all())?;
+    // Single-col tight (l_shipmode = 'MAIL' OR l_shipmode = 'SHIP') must rank ahead of multi-col predicates.
+    let shipmode_idx = bp_q12
+        .conjuncts
+        .iter()
+        .position(|c| c.single_col_expr.is_some() && !c.eval.is::<Between>());
+    let multi_idx = bp_q12
+        .conjuncts
+        .iter()
+        .position(|c| c.single_col_expr.is_none());
+    assert!(shipmode_idx.is_some());
+    assert!(multi_idx.is_some());
+    if let (Some(s), Some(m)) = (shipmode_idx, multi_idx) {
+        assert!(bp_q12.conjunct_priors[s] < bp_q12.conjunct_priors[m]);
+    }
+
+    Ok(())
+}

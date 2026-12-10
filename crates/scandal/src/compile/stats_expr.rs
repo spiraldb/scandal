@@ -392,6 +392,17 @@ impl ZoneStats {
     }
 }
 
+/// Precompiled minimal `k`-column `DType::Struct` expression for multi-column top-level conjuncts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompiledSubStructExpr {
+    /// Sorted top-level `FieldId`s included in the compact struct.
+    pub col_ids: Arc<[FieldId]>,
+    /// Field names matching `col_ids` in sorted order.
+    pub field_names: vortex_array::dtype::FieldNames,
+    /// Predicate bound against the compact `k`-column `DType::Struct`.
+    pub eval: BoundExpression,
+}
+
 /// Precompiled filter conjunct bundling open `BoundExpression` residual evaluation,
 /// `falsify`/`satisfy` proofs, referenced `ColMask`, and single-column `Plan::Dict` / per-column
 /// `Plan::Indexed` pushdown forms.
@@ -430,6 +441,11 @@ pub struct CompiledConjunct {
     /// `DynamicExpression` / `DynamicComparison`) whose producer re-applies the predicate upstream,
     /// allowing adaptive unselective backoff with periodic and `dyn_gen` re-probing.
     pub advisory_dynamic: bool,
+    /// `true` iff every scalar operator inside `eval` is infallible (safe to evaluate on dead rows
+    /// without risking division-by-zero, cast, or overflow errors).
+    pub is_infallible: bool,
+    /// Pre-bound minimal `k`-column `DType::Struct` expression for multi-column top-level conjuncts.
+    pub sub_struct_expr: Option<CompiledSubStructExpr>,
 }
 
 impl CompiledConjunct {
