@@ -2,9 +2,12 @@
 
 mod dict_projection;
 mod dynamic;
+pub mod eq_set;
 mod intervals;
 #[cfg(test)]
 mod tests;
+
+pub use eq_set::EqSet;
 
 use std::fmt;
 use std::sync::Arc;
@@ -394,6 +397,8 @@ impl Blueprint {
                 None => (None, None, true),
             };
 
+        let eq_set = EqSet::extract(&eval);
+
         CompiledConjunct {
             eval,
             falsify_proof,
@@ -409,6 +414,7 @@ impl Blueprint {
             single_path_satisfy,
             single_path_null_can_satisfy,
             advisory_dynamic: false,
+            eq_set,
         }
     }
 

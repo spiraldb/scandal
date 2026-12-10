@@ -75,6 +75,7 @@ pub struct IoScheduler {
     next_scope_id: AtomicU32,
     active_sessions: Arc<AtomicUsize>,
     driver_queue: WaitQueue,
+    metadata_cache: Arc<crate::io::MetadataCache>,
 }
 
 impl fmt::Debug for IoScheduler {
@@ -121,7 +122,22 @@ impl IoScheduler {
             next_scope_id: AtomicU32::new(1),
             active_sessions: Arc::new(AtomicUsize::new(0)),
             driver_queue: WaitQueue::new(),
+            metadata_cache: Arc::new(crate::io::MetadataCache::new()),
         }
+    }
+
+    /// Replaces the scheduler's scan-global [`crate::io::MetadataCache`].
+    #[must_use]
+    pub fn with_metadata_cache(mut self, cache: Arc<crate::io::MetadataCache>) -> Self {
+        self.metadata_cache = cache;
+        self
+    }
+
+    /// Returns the format-agnostic scan-global [`crate::io::MetadataCache`].
+    #[inline]
+    #[must_use]
+    pub const fn metadata_cache(&self) -> &Arc<crate::io::MetadataCache> {
+        &self.metadata_cache
     }
 
     /// Configured [`IoLimits`] on this scheduler.

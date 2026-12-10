@@ -529,6 +529,12 @@ impl<'a> IoCx<'a> {
         self.scheduler
     }
 
+    /// Returns the format-agnostic scan-global [`crate::io::MetadataCache`].
+    #[must_use]
+    pub fn metadata_cache(&self) -> &Arc<crate::io::MetadataCache> {
+        self.scheduler.metadata_cache()
+    }
+
     /// Returns a mutable reference to the worker's `IoSession`.
     pub fn session_mut(&mut self) -> &mut IoSession {
         self.session
@@ -1621,12 +1627,29 @@ pub trait LeafNode: Send + Sync + fmt::Debug + 'static {
     }
 }
 
+/// Pre-expansion pruning decision returned by [`LazyNode::prune`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum PruneDecision {
+    /// Fragment may contain matching rows and must be expanded.
+    #[default]
+    Keep,
+    /// Fragment is provably falsified by the query and can be skipped without calling `expand`.
+    Prune,
+}
+
 pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
     fn row_count(&self) -> u64;
     fn dtype(&self) -> &DType;
     fn summarize(&self, _req: &AggRequest) -> Option<Scalar> {
         None
     }
+    /// Lightweight synchronous pre-expansion prune hook checked before calling [`Self::expand`].
+    /// Returning [`PruneDecision::Prune`] skips the entire fragment without performing I/O or
+    /// constructing field tables/schema maps.
+    fn prune(&self, _query: &super::ScanQuery) -> PruneDecision {
+        PruneDecision::Keep
+    }
+
     /// Expands this lazy node with the full runtime [`super::ScanQuery`] (unsatisfied filters,
     /// output/emit, field masks, and `has_opaque_filters`), enabling late query pushdown into
     /// I/O-bearing table manifests, lazy files, and external sub-layouts.
@@ -1694,6 +1717,28 @@ pub trait PlanSequence: Send + Sync + fmt::Debug + 'static {
     }
 }
 
+/// Stateful, pre-prepared secondary-index probe bound to a single [`crate::compile::CompiledConjunct`].
+///
+/// Created once per `(EvidenceSource, CompiledConjunct)` via [`EvidenceSource::prepare_index`],
+/// allowing bloom filters, roaring bitmaps, or inverted indexes to hash `EqSet` / `IN`-list keys
+/// once instead of re-parsing the expression and re-hashing on every row group or morsel.
+pub trait PreparedIndex: Send + Sync + fmt::Debug + 'static {
+    /// Evaluates the prepared index over `row_range`.
+    fn eval(
+        &self,
+        row_range: Range<u64>,
+        io: &mut IoCx<'_>,
+    ) -> BoxFuture<'_, VortexResult<IndexEvidence>>;
+}
+
+/// Batched zone-stat request passed to [`EvidenceSource::bind_zone_stats`].
+#[derive(Copy, Clone, Debug)]
+pub struct ZoneStatRequest<'a> {
+    pub input: &'a BoundExpression,
+    pub agg: &'a AggregateFnRef,
+    pub stat_dtype: &'a DType,
+}
+
 pub trait EvidenceSource: Send + Sync + fmt::Debug + 'static {
     /// Supports both fixed Vortex `zone_len` and ragged Parquet `ColumnIndex` page spans.
     fn zone_bounds(&self) -> ZoneBounds;
@@ -1708,6 +1753,27 @@ pub trait EvidenceSource: Send + Sync + fmt::Debug + 'static {
         _io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Option<ArrayRef>>> {
         Box::pin(async { Ok(None) })
+    }
+
+    /// Batched variant of [`Self::bind_zone_stat`] that resolves all stat requests for a proof
+    /// wave in one call, enabling formats to coalesce metadata/column-index reads.
+    ///
+    /// Defaults to delegating sequentially to [`Self::bind_zone_stat`].
+    fn bind_zone_stats<'a>(
+        &'a self,
+        requests: &'a [ZoneStatRequest<'a>],
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Vec<Option<ArrayRef>>>> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(requests.len());
+            for req in requests {
+                out.push(
+                    self.bind_zone_stat(req.input, req.agg, req.stat_dtype, io)
+                        .await?,
+                );
+            }
+            Ok(out)
+        })
     }
 
     /// Synchronous cache probe for a static zone proof (`falsify_proof` / `satisfy_proof`)
@@ -1744,6 +1810,25 @@ pub trait EvidenceSource: Send + Sync + fmt::Debug + 'static {
         Box::pin(async move { Ok(vec![None; n]) })
     }
 
+    /// Batched variant of [`Self::eval_aggregate`] that evaluates multiple aggregate requests over
+    /// `live_zones` in one call.
+    ///
+    /// Defaults to delegating sequentially to [`Self::eval_aggregate`].
+    fn eval_aggregates<'a>(
+        &'a self,
+        reqs: &'a [AggRequest],
+        live_zones: &'a ZoneMask,
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Vec<Vec<Option<Scalar>>>>> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(reqs.len());
+            for req in reqs {
+                out.push(self.eval_aggregate(req, live_zones, io).await?);
+            }
+            Ok(out)
+        })
+    }
+
     /// Cost model for [`Self::eval_index`] (defaults to [`EvidenceCost::InMemory`]).
     fn evidence_cost(&self) -> EvidenceCost {
         EvidenceCost::InMemory
@@ -1776,6 +1861,17 @@ pub trait EvidenceSource: Send + Sync + fmt::Debug + 'static {
         _io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
         Box::pin(async { Ok(IndexEvidence::Unknown) })
+    }
+
+    /// Prepares a stateful [`PreparedIndex`] once for `conjunct` (including its pre-normalized
+    /// [`crate::compile::EqSet`]), returning `Some((cost, prepared))` when an index applies.
+    ///
+    /// Returning `None` (the default) falls back to [`Self::index_cost`] + [`Self::eval_index`].
+    fn prepare_index(
+        &self,
+        _conjunct: &crate::compile::CompiledConjunct,
+    ) -> Option<(EvidenceCost, Box<dyn PreparedIndex>)> {
+        None
     }
 }
 

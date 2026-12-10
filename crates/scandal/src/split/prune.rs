@@ -12,7 +12,9 @@ use vortex_mask::Mask;
 
 use crate::compile::{Blueprint, EvidenceEvaluator};
 use crate::io::{IoScheduler, IoScope, IoSession};
-use crate::plan::{EvidenceCost, EvidenceSource, IndexEvidence, IoCx, RowSet, ZoneBounds};
+use crate::plan::{
+    EvidenceCost, EvidenceSource, IndexEvidence, IoCx, PreparedIndex, RowSet, ZoneBounds,
+};
 
 struct TaskStorage<T: ?Sized + 'static, Arg> {
     owner: Arc<T>,
@@ -209,7 +211,7 @@ enum PrunePhase {
         c_idx: usize,
         task: PinnedNodeFuture<
             dyn EvidenceSource,
-            (BoundExpression, Range<u64>),
+            (Option<Arc<dyn PreparedIndex>>, BoundExpression, Range<u64>),
             VortexResult<IndexEvidence>,
         >,
     },
@@ -349,13 +351,24 @@ impl IndexedPruneDriver {
         let Some(conj) = self.blueprint.conjuncts.get(c_idx) else {
             return false;
         };
-        if self.evidence.index_cost(&conj.eval) != Some(EvidenceCost::InMemory) {
-            return false;
-        }
+        let prepared: Option<Arc<dyn PreparedIndex>> = match self.evidence.prepare_index(conj) {
+            Some((EvidenceCost::InMemory, idx)) => Some(Arc::from(idx)),
+            Some(_) => return false,
+            None => {
+                if self.evidence.index_cost(&conj.eval) != Some(EvidenceCost::InMemory) {
+                    return false;
+                }
+                None
+            }
+        };
         let ev = Arc::clone(&self.evidence);
-        let arg = (conj.eval.clone(), 0..self.total_rows);
-        let task = PinnedNodeFuture::new(ev, arg, scheduler, |src, (ce, rr), io_cx| {
-            src.eval_index(ce, rr.clone(), io_cx)
+        let arg = (prepared, conj.eval.clone(), 0..self.total_rows);
+        let task = PinnedNodeFuture::new(ev, arg, scheduler, |src, (prep, ce, rr), io_cx| {
+            if let Some(idx) = prep {
+                idx.eval(rr.clone(), io_cx)
+            } else {
+                src.eval_index(ce, rr.clone(), io_cx)
+            }
         });
         self.phase = Some(PrunePhase::EvalIndex { c_idx, task });
         true

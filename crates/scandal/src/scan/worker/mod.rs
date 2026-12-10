@@ -141,6 +141,7 @@ pub(super) struct EvidenceConjunctSpec {
     pub(super) satisfy_opt: Option<BoundExpression>,
     pub(super) skip: bool,
     pub(super) run_idx: bool,
+    pub(super) prepared_idx: Option<Arc<dyn crate::plan::PreparedIndex>>,
     pub(super) downgrade_exact_index: bool,
     pub(super) is_dynamic: bool,
 }
@@ -462,6 +463,11 @@ pub struct Worker {
     late_mat_gate: LateMatCostGate,
     kv_cache: Option<Arc<ScanKvCache>>,
     cached_lazy_query: Option<(DType, Vec<Option<u64>>, Arc<ScanQuery>)>,
+    /// Per-worker cache of prepared secondary indexes keyed by `(EvidenceSource, conjunct_idx)`.
+    prepared_indexes: FxHashMap<
+        (crate::plan::PinnedArcKey<dyn EvidenceSource>, usize),
+        Option<(EvidenceCost, Arc<dyn crate::plan::PreparedIndex>)>,
+    >,
 }
 
 impl fmt::Debug for Worker {
@@ -639,6 +645,7 @@ impl Worker {
             late_mat_gate,
             kv_cache,
             cached_lazy_query: None,
+            prepared_indexes: FxHashMap::default(),
         }
     }
 
@@ -714,6 +721,25 @@ impl Worker {
         }
     }
 
+    pub(super) fn get_or_prepare_index(
+        &mut self,
+        evidence: &Arc<dyn EvidenceSource>,
+        c_idx: usize,
+    ) -> Option<(EvidenceCost, Arc<dyn crate::plan::PreparedIndex>)> {
+        let key = (crate::plan::PinnedArcKey::new(Arc::clone(evidence)), c_idx);
+        if let Some(cached) = self.prepared_indexes.get(&key) {
+            return cached.clone();
+        }
+        let prepared = self
+            .blueprint
+            .conjuncts
+            .get(c_idx)
+            .and_then(|conj| evidence.prepare_index(conj))
+            .map(|(cost, idx)| (cost, Arc::from(idx)));
+        self.prepared_indexes.insert(key, prepared.clone());
+        prepared
+    }
+
     pub(super) fn lazy_scan_query(
         &mut self,
         lazy_dtype: &DType,
@@ -755,7 +781,9 @@ impl Worker {
             q = q.with_filters(remaining_filters);
         }
         if has_row_restriction {
-            q = q.with_has_opaque_filters(true);
+            q = q
+                .with_has_opaque_filters(true)
+                .with_compaction_allowed(false);
         }
         Arc::new(q)
     }

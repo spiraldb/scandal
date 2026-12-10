@@ -7,7 +7,7 @@ pub mod mask;
 pub mod stats_expr;
 
 pub use blueprint::{
-    AggFloatOrder, Blueprint, CompiledUnnest, SumEmpty, SumNanPolicy, SumOverflow,
+    AggFloatOrder, Blueprint, CompiledUnnest, EqSet, SumEmpty, SumNanPolicy, SumOverflow,
 };
 pub use dict_pushdown::{DictPushdownCompiler, DictPushdownEligibility, IneligibleReason};
 pub use evidence::EvidenceEvaluator;

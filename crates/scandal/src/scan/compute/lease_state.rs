@@ -755,7 +755,7 @@ impl LeaseState {
         out: &mut Vec<PendingNestedNode>,
     ) -> VortexResult<()> {
         match plan {
-            Plan::Leaf(_) => Ok(()),
+            Plan::Leaf(_) | Plan::Empty { .. } => Ok(()),
             Plan::Struct { fields, .. } => {
                 let sf_opt = fields.dtype().as_struct_fields_opt();
                 for (idx, child) in fields.fields(masks)? {
@@ -974,7 +974,7 @@ impl LeaseState {
             return Ok(false);
         }
         match plan {
-            Plan::Leaf(_) | Plan::Nested(_) | Plan::Lazy(_) => Ok(false),
+            Plan::Leaf(_) | Plan::Nested(_) | Plan::Lazy(_) | Plan::Empty { .. } => Ok(false),
             Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => self
                 .has_ready_unresolved_lists_at_plan_path(
                     blueprint, data, rows, masks, plan_path, is_root, bufs,
@@ -1187,6 +1187,7 @@ fn collect_all_nested_leaf_reads(
         return Ok(());
     }
     match plan {
+        Plan::Empty { .. } => Ok(()),
         Plan::Leaf(leaf) => {
             leaf.reads(rows, out);
             Ok(())
@@ -1293,6 +1294,7 @@ fn collect_all_nested_leaf_reads(
 /// meaning any non-empty parent selection must read the entire element segment (`0` wasted bytes).
 fn is_single_segment_plan(plan: &Plan, rows: &RowSet, masks: &[FieldMask]) -> bool {
     match plan {
+        Plan::Empty { .. } => true,
         Plan::Leaf(leaf) => {
             let mut probe = Vec::new();
             leaf.reads(rows, &mut probe);
