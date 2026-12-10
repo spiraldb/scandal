@@ -18,7 +18,7 @@ struct TaskStorage<T: ?Sized + 'static, Arg> {
     owner: Arc<T>,
     arg: Arg,
     scheduler: Arc<IoScheduler>,
-    scope: IoScope,
+    scope: Arc<IoScope>,
     session: IoSession,
 }
 
@@ -89,8 +89,21 @@ impl<T: Send + Sync + ?Sized + 'static, Arg: Send + Sync + 'static, Out: Send + 
     where
         F: FnOnce(&'static T, &'static Arg, &'static mut IoCx<'static>) -> BoxFuture<'static, Out>,
     {
-        let scope = scheduler.scope();
-        let session = scheduler.session(&scope);
+        let scope = Arc::new(scheduler.scope());
+        Self::new_in_scope(owner, arg, scheduler, scope, make_fut)
+    }
+
+    pub(crate) fn new_in_scope<F>(
+        owner: Arc<T>,
+        arg: Arg,
+        scheduler: &Arc<IoScheduler>,
+        scope: Arc<IoScope>,
+        make_fut: F,
+    ) -> Self
+    where
+        F: FnOnce(&'static T, &'static Arg, &'static mut IoCx<'static>) -> BoxFuture<'static, Out>,
+    {
+        let session = scheduler.session(scope.as_ref());
         let flushed_fetches = session.flushed_fetches_counter();
         let storage_ptr = Box::into_raw(Box::new(TaskStorage {
             owner,
@@ -113,7 +126,7 @@ impl<T: Send + Sync + ?Sized + 'static, Arg: Send + Sync + 'static, Out: Send + 
                 &(*storage_ptr).arg,
                 &(*storage_ptr).scheduler,
                 &mut (*storage_ptr).session,
-                &(*storage_ptr).scope,
+                (*storage_ptr).scope.as_ref(),
             )
         };
 

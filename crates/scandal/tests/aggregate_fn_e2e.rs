@@ -386,11 +386,11 @@ impl LazyNode for SummarizableLazyNode {
         None
     }
 
-    fn expand(
-        &self,
-        _masks: &[FieldMask],
-        _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Arc<Plan>>> {
+    fn expand<'a>(
+        &'a self,
+        _query: &'a scandal::plan::ScanQuery,
+        _io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         self.expand_calls.fetch_add(1, Ordering::Relaxed);
         let plan = Arc::clone(&self.fallback_plan);
         Box::pin(async move { Ok(plan) })

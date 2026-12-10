@@ -443,11 +443,11 @@ impl LazyNode for EphemeralDictLazyNode {
         &self.dtype
     }
 
-    fn expand(
-        &self,
-        _masks: &[FieldMask],
-        _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Arc<Plan>>> {
+    fn expand<'a>(
+        &'a self,
+        _query: &'a ScanQuery,
+        _io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         // Even morsels: code 0 == "AIR", code 1 == "RAIL".
         // Odd morsels:  code 0 == "RAIL", code 1 == "AIR".
         // Every morsel reuses `ShareId(1)` and drops its ephemeral `values` `Arc<Plan>` right after execution!
@@ -572,11 +572,11 @@ fn idle_worker_blocks_on_frontier_waiter_until_lazy_scout_expands_or_cancels() -
             &self.dtype
         }
 
-        fn expand(
-            &self,
-            _projection: &[FieldMask],
-            io: &mut IoCx<'_>,
-        ) -> BoxFuture<'_, VortexResult<Arc<Plan>>> {
+        fn expand<'a>(
+            &'a self,
+            _query: &'a ScanQuery,
+            io: &'a mut IoCx<'_>,
+        ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
             let target = ReadTarget::new(self.object, ByteRead::range(0, 16));
             let dtype = self.dtype.clone();
             let mut b = ReadBatchBuilder::with_capacity(1);
@@ -1061,11 +1061,11 @@ fn decoupled_poll_overlaps_next_lazy_file_footer_before_current_file_cpu_decode(
             &self.dtype
         }
 
-        fn expand(
-            &self,
-            _masks: &[FieldMask],
-            io: &mut IoCx<'_>,
-        ) -> BoxFuture<'_, VortexResult<Arc<Plan>>> {
+        fn expand<'a>(
+            &'a self,
+            _query: &'a ScanQuery,
+            io: &'a mut IoCx<'_>,
+        ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
             let target = ReadTarget::new(self.object, ByteRead::range(self.footer_offset, 16));
             let mut b = ReadBatchBuilder::with_capacity(1);
             let _ = b.add_fetch(target);
@@ -2278,15 +2278,7 @@ impl LazyNode for QueryRecordingLazyFile {
         &self.dtype
     }
 
-    fn expand(
-        &self,
-        _masks: &[FieldMask],
-        _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Arc<Plan>>> {
-        ready(Ok(Arc::clone(&self.inner))).boxed()
-    }
-
-    fn expand_query<'a>(
+    fn expand<'a>(
         &'a self,
         query: &'a ScanQuery,
         _io: &'a mut IoCx<'_>,

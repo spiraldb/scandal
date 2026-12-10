@@ -35,9 +35,13 @@ impl Worker {
         lazy: Arc<dyn LazyNode>,
         query: Arc<ScanQuery>,
     ) -> PinnedNodeFuture<dyn LazyNode, Arc<ScanQuery>, VortexResult<Arc<Plan>>> {
-        PinnedNodeFuture::new(lazy, query, &self.scheduler, |node, q, io_cx| {
-            node.expand_query(q, io_cx)
-        })
+        PinnedNodeFuture::new_in_scope(
+            lazy,
+            query,
+            &self.scheduler,
+            Arc::clone(&self.io_scope),
+            |node, q, io_cx| node.expand(q, io_cx),
+        )
     }
 
     pub(super) fn spawn_nested_task(

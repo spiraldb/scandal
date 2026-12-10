@@ -685,6 +685,48 @@ impl VortexFileZoneSource {
 
         req.try_satisfy_from_zone_stats(z_stats.as_ref(), self.row_count, Some(col_dtype))
     }
+    /// Synchronously evaluates a file-level aggregate from cached `FileStatistics` (0 I/O).
+    #[must_use]
+    pub fn eval_aggregate_sync(&self, req: &AggRequest) -> Option<Scalar> {
+        self.satisfy_from_file_stats(req)
+    }
+
+    /// Synchronously binds a 1-zone file-level stat array from cached `FileStatistics` (0 I/O).
+    pub fn bind_zone_stat_sync(
+        &self,
+        input: &BoundExpression,
+        agg: &AggregateFnRef,
+        stat_dtype: &DType,
+    ) -> VortexResult<Option<ArrayRef>> {
+        if self.row_count == 0 {
+            return Ok(None);
+        }
+        let Some(path) = FieldMaskOps::pure_field_path(input) else {
+            return Ok(None);
+        };
+        let Some((agg_stats, col_dtype)) = self.lookup_path_stats(&path) else {
+            return Ok(None);
+        };
+        let bounds = self.zone_bounds();
+        let zs = zone_stats_from_aggregate_stats(agg_stats, col_dtype);
+        if let Some(arr) = ZoneStats::bind_stat_array(&[zs], &bounds, col_dtype, agg, stat_dtype)? {
+            return Ok(Some(arr));
+        }
+
+        if let Precision::Exact(val) = agg_stats.get(agg)
+            && !val.is_null()
+        {
+            let target_dt = stat_dtype.as_nullable();
+            let nullable = val.into_nullable();
+            let aligned = if nullable.dtype() == &target_dt {
+                nullable
+            } else {
+                nullable.cast(&target_dt)?
+            };
+            return Ok(Some(ConstantArray::new(aligned, 1).into_array()));
+        }
+        Ok(None)
+    }
 }
 
 impl EvidenceSource for VortexFileZoneSource {
@@ -695,55 +737,23 @@ impl EvidenceSource for VortexFileZoneSource {
         }
     }
 
-    fn bind_zone_stat(
-        &self,
-        input: &BoundExpression,
-        agg: &AggregateFnRef,
-        stat_dtype: &DType,
-        _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
-        if self.row_count == 0 {
-            return Box::pin(async { Ok(None) });
-        }
-        let Some(path) = FieldMaskOps::pure_field_path(input) else {
-            return Box::pin(async { Ok(None) });
-        };
-        let Some((agg_stats, col_dtype)) = self.lookup_path_stats(&path) else {
-            return Box::pin(async { Ok(None) });
-        };
-        let bounds = self.zone_bounds();
-        let zs = zone_stats_from_aggregate_stats(agg_stats, col_dtype);
-        let built_res = ZoneStats::bind_stat_array(&[zs], &bounds, col_dtype, agg, stat_dtype);
-        match built_res {
-            Ok(Some(arr)) => return Box::pin(async move { Ok(Some(arr)) }),
-            Err(e) => return Box::pin(async move { Err(e) }),
-            Ok(None) => {}
-        }
-
-        if let Precision::Exact(val) = agg_stats.get(agg)
-            && !val.is_null()
-        {
-            let target_dt = stat_dtype.as_nullable();
-            let nullable = val.into_nullable();
-            let aligned = if nullable.dtype() == &target_dt {
-                Ok(nullable)
-            } else {
-                nullable.cast(&target_dt)
-            };
-            return Box::pin(async move {
-                let sc = aligned?;
-                Ok(Some(ConstantArray::new(sc, 1).into_array()))
-            });
-        }
-        Box::pin(async { Ok(None) })
+    fn bind_zone_stat<'a>(
+        &'a self,
+        input: &'a BoundExpression,
+        agg: &'a AggregateFnRef,
+        stat_dtype: &'a DType,
+        _io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Option<ArrayRef>>> {
+        let res = self.bind_zone_stat_sync(input, agg, stat_dtype);
+        Box::pin(async move { res })
     }
 
-    fn eval_aggregate(
-        &self,
-        req: &AggRequest,
-        live_zones: &ZoneMask,
-        _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
+    fn eval_aggregate<'a>(
+        &'a self,
+        req: &'a AggRequest,
+        live_zones: &'a ZoneMask,
+        _io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         let live = live_zones.live.clone();
         let n = self.zone_bounds().len();
         let single = self.satisfy_from_file_stats(req);

@@ -93,6 +93,7 @@ impl IoScheduler {
 
             let member_count_hint = group.members.len();
             let mut member_useful_bytes = 0usize;
+            let mut retain_as_slab = false;
             let mut slab_scopes: SmallVec<[ScopeId; 2]> = SmallVec::new();
             let mut slab_sessions: SmallVec<[SessionId; 2]> = SmallVec::new();
             for member_key in group.members {
@@ -101,6 +102,9 @@ impl IoScheduler {
                 let Some(mut entry) = demand.entries.remove(&member_key) else {
                     continue;
                 };
+                if !entry.shared_scopes.is_empty() {
+                    retain_as_slab = true;
+                }
                 for fw in &entry.fetches {
                     if !slab_scopes.contains(&fw.scope_id) {
                         slab_scopes.push(fw.scope_id);
@@ -219,15 +223,25 @@ impl IoScheduler {
                 }
             }
 
-            // Retain recently completed coalesced Host reads that actually bridged inter-member
-            // gaps so follow-up waves (e.g. `Dict` codes or projected columns lying inside the
-            // gap) hit RAM in 0 syscalls instead of re-reading the same byte range!
+            // Retain recently completed coalesced Host reads that bridged inter-member gaps,
+            // as well as completed `ByteRead::Suffix` / scope-retained tail prefetches, so
+            // follow-up waves (e.g. `Dict` codes, projected columns, or footer-adjacent
+            // layouts/indexes) hit RAM in 0 syscalls instead of re-reading the same byte range!
             if let Ok(read_ok) = &result
                 && group.placement == MemoryPlacement::Host
                 && !slab_scopes.is_empty()
-                && read_ok.bytes.len() > member_useful_bytes
-                && let ByteRead::Range { offset, .. } = group.physical_read
-                && let Some(end) = offset.checked_add(read_ok.bytes.len() as u64)
+                && (read_ok.bytes.len() > member_useful_bytes
+                    || retain_as_slab
+                    || matches!(group.physical_read, ByteRead::Suffix { .. }))
+                && let Some((offset, end)) = match group.physical_read {
+                    ByteRead::Range { offset, .. } => offset
+                        .checked_add(read_ok.bytes.len() as u64)
+                        .map(|end| (offset, end)),
+                    ByteRead::Suffix { .. } => demand.object_len.map(|obj_len| {
+                        let offset = obj_len.saturating_sub(read_ok.bytes.len() as u64);
+                        (offset, obj_len)
+                    }),
+                }
             {
                 // Reclaim superseded earlier slabs owned ONLY by the same `SessionId`(s) behind
                 // this sequential frontier (keeping the most recent prior slab per session so

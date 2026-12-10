@@ -959,9 +959,6 @@ pub type FooterCacheHook = Arc<dyn Fn(&Footer) + Send + Sync>;
 /// filter (e.g. Top-K or hash-join pushdown) proves this file can contribute zero rows.
 pub type FilePruneHook = Arc<dyn Fn() -> VortexResult<bool> + Send + Sync>;
 
-static DUMMY_SUMMARY_SCHEDULER: LazyLock<Arc<IoScheduler>> =
-    LazyLock::new(|| Arc::new(IoScheduler::new(IoLimits::default(), None)));
-
 fn compare_priority_scalars(
     a: Option<&Scalar>,
     b: Option<&Scalar>,
@@ -1096,26 +1093,7 @@ impl LazyNode for OrderedTableFileSlot {
         None
     }
 
-    fn expand(
-        &self,
-        masks: &[FieldMask],
-        io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Arc<Plan>>> {
-        let idx = self.queue.next_idx.fetch_add(1, Ordering::AcqRel);
-        let Some(file) = self.queue.files.get(idx) else {
-            let dtype = self.dtype.clone();
-            return Box::pin(async move {
-                Ok(Arc::new(Plan::Concat {
-                    children: Vec::new(),
-                    row_count: 0,
-                    dtype,
-                }))
-            });
-        };
-        file.expand(masks, io)
-    }
-
-    fn expand_query<'a>(
+    fn expand<'a>(
         &'a self,
         query: &'a ScanQuery,
         io: &'a mut IoCx<'_>,
@@ -1131,7 +1109,7 @@ impl LazyNode for OrderedTableFileSlot {
                 }))
             });
         };
-        file.expand_query(query, io)
+        file.expand(query, io)
     }
 }
 
@@ -1290,18 +1268,7 @@ impl VortexLazyTableFile {
             footer.statistics().cloned().map(Arc::new),
             self.dtype.clone(),
         );
-        let sched = &*DUMMY_SUMMARY_SCHEDULER;
-        let scope = sched.scope();
-        let mut sess = sched.session(&scope);
-        let mut io_cx = IoCx::new(sched, &mut sess, Some(&scope));
-        let mask = ZoneMask { live: vec![true] };
-        source
-            .eval_aggregate(req, &mask, &mut io_cx)
-            .now_or_never()?
-            .ok()?
-            .into_iter()
-            .next()
-            .flatten()
+        source.eval_aggregate_sync(req)
     }
 
     fn lower_opened_footer(
@@ -1362,10 +1329,6 @@ impl VortexLazyTableFile {
                 self.dtype.clone(),
             ));
             let file_bounds = file_source.zone_bounds();
-            let sched = &*DUMMY_SUMMARY_SCHEDULER;
-            let scope = sched.scope();
-            let mut sess = sched.session(&scope);
-            let mut io_cx = IoCx::new(sched, &mut sess, Some(&scope));
             let mut exec_ctx = self.session.create_execution_ctx();
             let mut any_satisfied = false;
 
@@ -1392,11 +1355,10 @@ impl VortexLazyTableFile {
                     c.falsify_proof.clone()
                 };
                 if let Some(proof) = &falsify_opt
-                    && let Some(Ok(mask)) = EvidenceEvaluator::eval_proof_now(
+                    && let Ok(mask) = EvidenceEvaluator::eval_proof_in_memory(
                         proof,
-                        file_source.as_ref(),
                         &file_bounds,
-                        &mut io_cx,
+                        |input, agg, stat_dt| file_source.bind_zone_stat_sync(input, agg, stat_dt),
                         &mut exec_ctx,
                     )
                     && !mask.is_empty()
@@ -1410,11 +1372,10 @@ impl VortexLazyTableFile {
                 }
                 if !any_satisfied
                     && let Some(sat_proof) = &c.satisfy_proof
-                    && let Some(Ok(mask)) = EvidenceEvaluator::eval_proof_now(
+                    && let Ok(mask) = EvidenceEvaluator::eval_proof_in_memory(
                         sat_proof,
-                        file_source.as_ref(),
                         &file_bounds,
-                        &mut io_cx,
+                        |input, agg, stat_dt| file_source.bind_zone_stat_sync(input, agg, stat_dt),
                         &mut exec_ctx,
                     )
                     && !mask.is_empty()
@@ -1523,15 +1484,7 @@ impl LazyNode for VortexLazyTableFile {
         Some(id)
     }
 
-    fn expand(
-        &self,
-        _masks: &[FieldMask],
-        io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Arc<Plan>>> {
-        self.expand_with_runtime_query(None, io)
-    }
-
-    fn expand_query<'a>(
+    fn expand<'a>(
         &'a self,
         query: &'a ScanQuery,
         io: &'a mut IoCx<'_>,

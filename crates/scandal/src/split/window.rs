@@ -105,11 +105,11 @@ impl WindowedDeleteSource {
 }
 
 impl DeleteSource for WindowedDeleteSource {
-    fn fetch_deleted(
-        &self,
-        surviving: &RowSet,
-        io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<RowSet>> {
+    fn fetch_deleted<'a>(
+        &'a self,
+        surviving: &'a RowSet,
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<RowSet>> {
         let win_len = self.window.end.saturating_sub(self.window.start);
         let bounded = surviving.intersect(&RowSet::from_range(0..win_len));
         if bounded.is_empty() {
@@ -127,9 +127,8 @@ impl DeleteSource for WindowedDeleteSource {
             RowSet::from_ranges(runs)
         };
         let window = self.window.clone();
-        let fut = self.inner.fetch_deleted(&shifted, io);
         Box::pin(async move {
-            let del_in_parent = fut.await?;
+            let del_in_parent = self.inner.fetch_deleted(&shifted, io).await?;
             Ok(WindowedPlan::slice_row_set(&del_in_parent, &window))
         })
     }

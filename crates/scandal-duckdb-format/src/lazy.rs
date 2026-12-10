@@ -214,12 +214,13 @@ impl LazyNode for DuckDbLazyRowGroup {
         None
     }
 
-    fn expand(
-        &self,
-        masks: &[FieldMask],
-        io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Arc<Plan>>> {
-        let col_indices = FieldMaskOps::resolve_struct_indices(&self.table.struct_dtype, masks);
+    fn expand<'a>(
+        &'a self,
+        query: &'a scandal::plan::ScanQuery,
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
+        let col_indices =
+            FieldMaskOps::resolve_struct_indices(&self.table.struct_dtype, &query.field_masks);
         let header = match self.table.header_copy(&self.meta_store) {
             Ok(h) => h,
             Err(err) => return Box::pin(async move { Err(err) }),
@@ -343,11 +344,11 @@ impl LazyNode for DuckDbLazyTable {
         None
     }
 
-    fn expand(
-        &self,
-        _masks: &[FieldMask],
-        io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Arc<Plan>>> {
+    fn expand<'a>(
+        &'a self,
+        _query: &'a scandal::plan::ScanQuery,
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         if let Some(existing) = self.cached_plan.read().as_ref() {
             let plan = Arc::clone(existing);
             return Box::pin(async move { Ok(plan) });

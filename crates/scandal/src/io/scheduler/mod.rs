@@ -237,6 +237,49 @@ impl IoScheduler {
             .unwrap_or(0)
     }
 
+    /// Recommends an initial footer / tail prefetch size in bytes for `object_id`, derived from
+    /// its live [`ObjectLatencyProfile`] (`rtt_ns`, `bandwidth_bytes_per_sec`) and [`CoalesceConfig`],
+    /// clamped to `file_len` (or the object's known length) when available.
+    #[must_use]
+    pub fn recommended_footer_tail_bytes(
+        &self,
+        object_id: ObjectId,
+        file_len: Option<u64>,
+    ) -> u32 {
+        const MIN_TAIL_BYTES: u64 = 64 * 1024;
+        const DEFAULT_MAX_TAIL_BYTES: u64 = 2 * 1024 * 1024;
+        const HARD_MAX_TAIL_BYTES: u64 = 4 * 1024 * 1024;
+
+        let (rtt_ns, bw_bps, coalesce, known_len) = {
+            let reg = self.registry.read();
+            match reg.by_id.get(&object_id) {
+                Some(shard) => {
+                    let len = file_len
+                        .or_else(|| shard.demand.lock().object_len)
+                        .or(shard.spec.len);
+                    (
+                        shard.latency_rtt_ns.load(Ordering::Relaxed),
+                        shard.latency_bw_bps.load(Ordering::Relaxed),
+                        shard.spec.coalesce,
+                        len,
+                    )
+                }
+                None => (0, 0, None, file_len),
+            }
+        };
+
+        let bdp_bytes = u64::try_from((u128::from(rtt_ns) * u128::from(bw_bps)) / 1_000_000_000)
+            .unwrap_or(HARD_MAX_TAIL_BYTES);
+        let max_tail = coalesce.map_or(DEFAULT_MAX_TAIL_BYTES, |c| {
+            c.distance.clamp(MIN_TAIL_BYTES, HARD_MAX_TAIL_BYTES)
+        });
+        let mut target = bdp_bytes.clamp(MIN_TAIL_BYTES, max_tail);
+        if let Some(len) = known_len {
+            target = target.min(len);
+        }
+        u32::try_from(target).unwrap_or(u32::MAX)
+    }
+
     /// Updates the sans-IO [`ObjectLatencyProfile`] for `id` using explicit `now_ns: u64`
     /// host timestamps (`dispatch_ns` -> `first_byte_ns` -> `complete_ns` over `bytes_transferred`),
     /// smoothing into the shard's EWMA `(3/4 prev + 1/4 sample)` with zero syscalls inside core.

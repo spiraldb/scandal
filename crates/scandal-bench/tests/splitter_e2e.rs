@@ -1060,11 +1060,11 @@ impl LazyNode for CountingManifestNode {
         &self.dtype
     }
 
-    fn expand(
-        &self,
-        _masks: &[scandal::plan::FieldMask],
-        _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Arc<Plan>>> {
+    fn expand<'a>(
+        &'a self,
+        _query: &'a scandal::plan::ScanQuery,
+        _io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         self.expansions.fetch_add(1, Ordering::SeqCst);
         let plan = Arc::new(Plan::Concat {
             row_count: self.row_count,
@@ -1357,11 +1357,12 @@ impl LazyNode for TwoRttLazyNode {
         plan_dtype_ref(&self.resolved_plan)
     }
 
-    fn expand(
-        &self,
-        masks: &[scandal::plan::FieldMask],
-        io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Arc<Plan>>> {
+    fn expand<'a>(
+        &'a self,
+        query: &'a scandal::plan::ScanQuery,
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
+        let masks = &query.field_masks;
         let mut b1 = scandal::io::ReadBatchBuilder::with_capacity(1);
         b1.add_fetch(scandal::io::ReadTarget::new(
             self.object_id,

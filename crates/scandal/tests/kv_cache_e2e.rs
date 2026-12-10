@@ -787,17 +787,7 @@ mod kv_cache_e2e_suite {
             Some(self.cache_id.clone())
         }
 
-        fn expand(
-            &self,
-            _masks: &[FieldMask],
-            _io: &mut IoCx<'_>,
-        ) -> BoxFuture<'_, VortexResult<Arc<Plan>>> {
-            self.expand_calls.fetch_add(1, Ordering::AcqRel);
-            let plan = Arc::clone(&self.inner);
-            Box::pin(async move { Ok(plan) })
-        }
-
-        fn expand_query<'a>(
+        fn expand<'a>(
             &'a self,
             _query: &'a ScanQuery,
             _io: &'a mut IoCx<'_>,

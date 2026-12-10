@@ -560,6 +560,90 @@ impl EvidenceEvaluator {
         })
     }
 
+    /// Synchronously evaluates a `falsify` or `satisfy` `proof` using an in-memory stat binder
+    /// closure (`(input, agg, stat_dtype) -> VortexResult<Option<ArrayRef>>`), requiring no
+    /// `IoScheduler` or `IoCx`.
+    pub fn eval_proof_in_memory<F>(
+        proof: &BoundExpression,
+        bounds: &ZoneBounds,
+        mut bind_stat: F,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Mask>
+    where
+        F: FnMut(&BoundExpression, &AggregateFnRef, &DType) -> VortexResult<Option<ArrayRef>>,
+    {
+        let nzones = bounds.len();
+        if nzones == 0 {
+            return Ok(Mask::new_false(0));
+        }
+
+        let mut requests: Vec<(ExactBoundExpr, AggregateFnRef, DType)> = Vec::new();
+        let _ = pre_order_visit_down(proof, |node: &BoundExpression| {
+            if let Some(opts) = node.as_opt::<StatFn>() {
+                let key = ExactBoundExpr(node.child(0).clone());
+                let agg = opts.aggregate_fn().clone();
+                if !requests.iter().any(|(k, a, _)| k == &key && a == &agg) {
+                    requests.push((key, agg, node.dtype().clone()));
+                }
+                return Ok(TraversalOrder::Skip);
+            }
+            Ok(TraversalOrder::Continue)
+        });
+
+        let mut field_names: Vec<FieldName> = Vec::with_capacity(requests.len());
+        let mut field_arrays: Vec<ArrayRef> = Vec::with_capacity(requests.len());
+        #[allow(clippy::mutable_key_type)]
+        let mut bound_map: FxHashMap<(ExactBoundExpr, AggregateFnRef), FieldName> =
+            FxHashMap::default();
+
+        for (idx, (key, agg, stat_dt)) in requests.into_iter().enumerate() {
+            let Some(mut col_arr) = bind_stat(&key.0, &agg, &stat_dt)? else {
+                continue;
+            };
+            if col_arr.len() != nzones {
+                continue;
+            }
+            let target_dt = stat_dt.as_nullable();
+            if col_arr.dtype() != &target_dt {
+                let Ok(casted) = col_arr.cast(target_dt) else {
+                    continue;
+                };
+                col_arr = casted;
+            }
+            let fname = FieldName::from(format!("__s_{idx}"));
+            field_names.push(fname.clone());
+            field_arrays.push(col_arr);
+            bound_map.insert((key, agg), fname);
+        }
+
+        let stats_struct = StructArray::try_new(
+            FieldNames::from(field_names),
+            field_arrays,
+            nzones,
+            Validity::NonNullable,
+        )?
+        .into_array();
+        let stats_scope = stats_struct.dtype().clone();
+        let binder = TableStatBinder {
+            stats_scope: &stats_scope,
+            map: &bound_map,
+        };
+        let lowered = bind_stats(proof.clone(), &binder)?;
+        let mut applied = stats_struct.apply_bound(&lowered)?;
+
+        if contains_row_count(&applied) {
+            let row_counts = Self::build_row_counts(bounds);
+            applied = substitute_row_count(applied, &row_counts)?;
+        }
+
+        if !matches!(applied.dtype(), DType::Bool(_)) {
+            return Ok(Mask::new_false(nzones));
+        }
+        applied
+            .execute::<BoolArray>(ctx)?
+            .to_mask_fill_null_false(ctx)
+    }
+
     /// Polls [`Self::eval_proof`] synchronously once (`0` I/O wait), returning `Some(res)` when
     /// `evidence` resolves immediately from in-memory / preloaded metadata or `None` if `Pending`.
     pub fn eval_proof_now(

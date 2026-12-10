@@ -967,7 +967,9 @@ impl Worker {
                 let mut cx = Context::from_waker(waker);
                 let req = po.agg_request();
                 let mut fut = evidence.eval_aggregate(&req, &live_mask, &mut io_cx);
-                if let Poll::Ready(Ok(vals)) = fut.as_mut().poll(&mut cx)
+                let poll_res = fut.as_mut().poll(&mut cx);
+                drop(fut);
+                if let Poll::Ready(Ok(vals)) = poll_res
                     && vals.len() == nzones
                     && surviving_zones
                         .iter()

@@ -217,23 +217,7 @@ mod tests {
                 &self.dtype
             }
 
-            fn expand(
-                &self,
-                _masks: &[FieldMask],
-                _io: &mut IoCx<'_>,
-            ) -> BoxFuture<'_, VortexResult<Arc<Plan>>> {
-                let rows = self.rows;
-                let dtype = self.dtype.clone();
-                Box::pin(async move {
-                    Ok(Arc::new(Plan::Concat {
-                        row_count: rows,
-                        dtype,
-                        children: Vec::new(),
-                    }))
-                })
-            }
-
-            fn expand_query<'a>(
+            fn expand<'a>(
                 &'a self,
                 query: &'a ScanQuery,
                 _io: &'a mut IoCx<'_>,
