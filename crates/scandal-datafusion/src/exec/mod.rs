@@ -2307,6 +2307,16 @@ impl ExecutionPlan for ScandalExec {
             has_del,
             is_inexact,
         );
+        if !self.pushed_predicates.is_empty() {
+            let selectivity = 0.2_f64.powi(self.pushed_predicates.len() as i32);
+            stats = stats.to_inexact();
+            stats.num_rows = stats
+                .num_rows
+                .map(|n| ((n as f64 * selectivity).ceil() as usize).max(1));
+            stats.total_byte_size = stats
+                .total_byte_size
+                .map(|b| ((b as f64 * selectivity).ceil() as usize).max(1));
+        }
         if self.limit.is_some() {
             stats = stats.with_fetch(self.limit, 0, 1)?;
         }

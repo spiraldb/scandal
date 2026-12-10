@@ -278,11 +278,12 @@ impl Worker {
                 .is_some()
             {
                 let live_eval = Blueprint::snapshot_dynamic_expr(&conjunct.eval);
-                if live_eval
-                    .as_opt::<Literal>()
-                    .and_then(|s| s.as_bool_opt())
-                    .is_some_and(|b| b.value() != Some(true))
-                {
+                if let Some(b) = live_eval.as_opt::<Literal>().and_then(|s| s.as_bool_opt()) {
+                    if b.value() == Some(true) {
+                        state.satisfaction[c_idx] = ConjunctSatisfaction::All;
+                        step += 1;
+                        continue;
+                    }
                     let cur_gen = self.conjunct_dyn_gen(c_idx);
                     self.ewma.record(c_idx, 0, 100, 0);
                     self.ewma.record_dynamic_selectivity(c_idx, cur_gen, 0);

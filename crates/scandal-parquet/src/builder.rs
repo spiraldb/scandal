@@ -749,8 +749,23 @@ impl ParquetPlanBuilder {
             None => vec![0..rg_rows],
         };
 
-        let Some(target) = self.target_morsel_rows else {
+        let Some(configured_target) = self.target_morsel_rows else {
             return base_runs;
+        };
+        let target = if self.custom_morsel_rows {
+            configured_target
+        } else {
+            let total_uncompressed_bytes: u64 = (0..num_cols)
+                .map(|c| u64::try_from(rg.column(c).uncompressed_size().max(0)).unwrap_or(0))
+                .sum();
+            if total_uncompressed_bytes > 0 && rg_rows > 0 {
+                const TARGET_MORSEL_BYTES: u64 = 8 * 1024 * 1024;
+                let bytes_per_row = (total_uncompressed_bytes / rg_rows).max(1);
+                (TARGET_MORSEL_BYTES / bytes_per_row)
+                    .clamp(Self::DEFAULT_MORSEL_ROWS, rg_rows.max(Self::DEFAULT_MORSEL_ROWS))
+            } else {
+                configured_target
+            }
         };
         if target == 0 || pages.len() <= 1 {
             return base_runs;
