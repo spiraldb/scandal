@@ -1256,8 +1256,15 @@ impl ParquetRowGroupFieldTable {
                 let col_meta = self
                     .shared
                     .metadata
-                    .column_chunk(self.shared.row_group_idx, leaf_idx)
-                    .map_err(pq_err)?;
+                    .row_groups()
+                    .get(self.shared.row_group_idx)
+                    .and_then(|rg| rg.columns().get(leaf_idx))
+                    .ok_or_else(|| {
+                        pq_err(parquet::errors::ParquetError::IndexOutOfBound(
+                            leaf_idx,
+                            self.shared.metadata.num_row_groups(),
+                        ))
+                    })?;
                 let chunk_bounds =
                     PageRangePlanner::validate_chunk_bounds(col_meta, self.shared.file_len)?;
                 let page_locations = self.sound_page_locations(leaf_idx, &chunk_bounds);

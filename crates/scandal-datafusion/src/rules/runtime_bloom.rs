@@ -41,10 +41,9 @@ use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, Pla
 use futures::Stream;
 use futures::future::BoxFuture;
 use parking_lot::{Mutex, RwLock};
-use parquet::DecodeResult;
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::basic::{LogicalType, Type as PhysicalType};
-use parquet::bloom_filter::{Sbbf, SbbfPushDecoder};
+use parquet::bloom_filter::Sbbf;
 use parquet::file::metadata::ParquetMetaData;
 use parquet::schema::types::ColumnDescriptor;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -291,8 +290,10 @@ fn has_bloom_index_for_col(scandal: &ScandalExec, col: FieldId) -> bool {
                 let leaf_idx = leaf_r.start;
                 (0..metadata.num_row_groups()).any(|rg_idx| {
                     metadata
-                        .column_chunk(rg_idx, leaf_idx)
-                        .is_ok_and(|col_meta| col_meta.bloom_filter_offset().is_some())
+                        .row_groups()
+                        .get(rg_idx)
+                        .and_then(|rg| rg.columns().get(leaf_idx))
+                        .is_some_and(|col_meta| col_meta.bloom_filter_offset().is_some())
                 })
             })
         }
@@ -1425,37 +1426,83 @@ impl LazyParquetMetaCache {
             return Ok(cached);
         }
         let col_meta = metadata
-            .column_chunk(rg_idx, leaf_idx)
-            .map_err(|e| vortex_err!("{e}"))?;
-        let Some(mut decoder) =
-            SbbfPushDecoder::try_new(col_meta).map_err(|e| vortex_err!("{e}"))?
-        else {
+            .row_groups()
+            .get(rg_idx)
+            .and_then(|rg| rg.columns().get(leaf_idx))
+            .ok_or_else(|| vortex_err!("column chunk ({rg_idx}, {leaf_idx}) out of bounds"))?;
+        let Some(offset_i64) = col_meta.bloom_filter_offset() else {
             self.sbbf_cache.write().insert(key, None);
             return Ok(None);
         };
+        let offset = u64::try_from(offset_i64)
+            .map_err(|_| vortex_err!("negative bloom_filter_offset"))?;
         let scope = scheduler.scope();
         let mut io_sess = scheduler.session(&scope);
-        let sbbf = loop {
-            match decoder.try_decode().map_err(|e| vortex_err!("{e}"))? {
-                DecodeResult::Data(filter) => break Arc::new(filter),
-                DecodeResult::NeedsData(ranges) => {
-                    let bufs = ParquetRangeSlicer::fetch_ranges(
-                        self.object_id,
-                        &ranges,
-                        Priority::Demand,
-                        scheduler,
-                        &mut io_sess,
-                        Some(&scope),
-                    )
-                    .await?;
-                    decoder
-                        .push_ranges(ranges, bufs)
-                        .map_err(|e| vortex_err!("{e}"))?;
-                }
-                DecodeResult::Finished => {
+        let sbbf = if let Some(len_i32) = col_meta.bloom_filter_length() {
+            let len = u64::try_from(len_i32)
+                .map_err(|_| vortex_err!("negative bloom_filter_length"))?;
+            let bufs = ParquetRangeSlicer::fetch_ranges(
+                self.object_id,
+                &[offset..offset.saturating_add(len)],
+                Priority::Demand,
+                scheduler,
+                &mut io_sess,
+                Some(&scope),
+            )
+            .await?;
+            let Some(buf) = bufs.first() else {
+                self.sbbf_cache.write().insert(key, None);
+                return Ok(None);
+            };
+            Arc::new(Sbbf::from_bytes(buf.as_ref()).map_err(|e| vortex_err!("{e}"))?)
+        } else {
+            const HEADER_ESTIMATE: u64 = 20;
+            let header_bufs = ParquetRangeSlicer::fetch_ranges(
+                self.object_id,
+                &[offset..offset.saturating_add(HEADER_ESTIMATE)],
+                Priority::Demand,
+                scheduler,
+                &mut io_sess,
+                Some(&scope),
+            )
+            .await?;
+            let Some(header_buf) = header_bufs.first() else {
+                self.sbbf_cache.write().insert(key, None);
+                return Ok(None);
+            };
+            let Some((header_len, num_bytes)) =
+                scandal_parquet::bloom::parse_bloom_header_bounds(header_buf.as_ref())
+            else {
+                self.sbbf_cache.write().insert(key, None);
+                return Ok(None);
+            };
+            let total_len = header_len.saturating_add(num_bytes);
+            if total_len <= header_buf.len() as u64 {
+                let slice = &header_buf.as_ref()[..usize::try_from(total_len).unwrap_or(0)];
+                Arc::new(Sbbf::from_bytes(slice).map_err(|e| vortex_err!("{e}"))?)
+            } else {
+                let bitset_start = offset.saturating_add(header_len);
+                let bitset_end = bitset_start.saturating_add(num_bytes);
+                let bitset_bufs = ParquetRangeSlicer::fetch_ranges(
+                    self.object_id,
+                    &[bitset_start..bitset_end],
+                    Priority::Demand,
+                    scheduler,
+                    &mut io_sess,
+                    Some(&scope),
+                )
+                .await?;
+                let Some(bitset_buf) = bitset_bufs.first() else {
                     self.sbbf_cache.write().insert(key, None);
                     return Ok(None);
-                }
+                };
+                let mut combined =
+                    Vec::with_capacity(usize::try_from(total_len).unwrap_or(bitset_buf.len()));
+                combined.extend_from_slice(
+                    &header_buf.as_ref()[..usize::try_from(header_len).unwrap_or(0)],
+                );
+                combined.extend_from_slice(bitset_buf.as_ref());
+                Arc::new(Sbbf::from_bytes(&combined).map_err(|e| vortex_err!("{e}"))?)
             }
         };
         let mut guard = self.sbbf_cache.write();
@@ -1653,7 +1700,10 @@ impl EvidenceSource for ParquetSbbfEvidenceSource {
                 if leaf_r.len() != 1 {
                     continue;
                 }
-                if let Ok(col_meta) = meta.column_chunk(rg_idx, leaf_r.start)
+                if let Some(col_meta) = meta
+                    .row_groups()
+                    .get(rg_idx)
+                    .and_then(|rg| rg.columns().get(leaf_r.start))
                     && col_meta.bloom_filter_offset().is_some()
                 {
                     any_bloom = true;

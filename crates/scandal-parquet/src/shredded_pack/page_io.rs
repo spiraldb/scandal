@@ -36,8 +36,15 @@ pub(crate) fn plan_multi_leaf_ranges(
 
     for &leaf_idx in leaves {
         let col_meta = metadata
-            .column_chunk(row_group_idx, leaf_idx)
-            .map_err(pq_err)?;
+            .row_groups()
+            .get(row_group_idx)
+            .and_then(|rg| rg.columns().get(leaf_idx))
+            .ok_or_else(|| {
+                pq_err(ParquetError::IndexOutOfBound(
+                    leaf_idx,
+                    metadata.num_row_groups(),
+                ))
+            })?;
         let locs = page_index
             .and_then(|pi| pi.offset_index(row_group_idx, leaf_idx))
             .map(|oi| oi.page_locations().as_slice());
@@ -89,7 +96,12 @@ impl RowGroups for SparseRowGroup<'_> {
     }
 
     fn column_chunks(&self, col_idx: usize) -> ParquetResult<Box<dyn PageIterator>> {
-        let col_meta = self.metadata.column_chunk(self.row_group_idx, col_idx)?;
+        let col_meta = self
+            .metadata
+            .row_groups()
+            .get(self.row_group_idx)
+            .and_then(|rg| rg.columns().get(col_idx))
+            .ok_or_else(|| ParquetError::IndexOutOfBound(col_idx, self.metadata.num_row_groups()))?;
         let chunk_range = PageRangePlanner::validate_chunk_bounds(col_meta, self.file_len)
             .map_err(|e| ParquetError::General(e.to_string()))?;
 

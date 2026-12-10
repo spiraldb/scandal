@@ -9,9 +9,9 @@
 use std::sync::Arc;
 
 use parking_lot::RwLock;
-use parquet::DecodeResult;
 use parquet::basic::{LogicalType, Type as PhysicalType};
-use parquet::bloom_filter::{Sbbf, SbbfPushDecoder};
+use parquet::bloom_filter::Sbbf;
+use parquet::errors::ParquetError;
 use parquet::file::metadata::ParquetMetaData;
 use parquet::schema::types::ColumnDescriptor;
 use rustc_hash::FxHashMap;
@@ -93,34 +93,90 @@ impl ParquetBloomStore {
 
         let col_meta = self
             .metadata
-            .column_chunk(row_group_idx, leaf_idx)
-            .map_err(pq_err)?;
+            .row_groups()
+            .get(row_group_idx)
+            .and_then(|rg| rg.columns().get(leaf_idx))
+            .ok_or_else(|| {
+                pq_err(ParquetError::IndexOutOfBound(
+                    leaf_idx,
+                    self.metadata.num_row_groups(),
+                ))
+            })?;
 
-        let Some(mut decoder) = SbbfPushDecoder::try_new(col_meta).map_err(pq_err)? else {
+        let Some(offset_i64) = col_meta.bloom_filter_offset() else {
             self.cache.write().insert(key, None);
             return Ok(None);
         };
+        let offset = u64::try_from(offset_i64)
+            .map_err(|_| pq_err(ParquetError::General("negative bloom_filter_offset".into())))?;
 
-        let sbbf = loop {
-            match decoder.try_decode().map_err(pq_err)? {
-                DecodeResult::Data(filter) => break Arc::new(filter),
-                DecodeResult::NeedsData(ranges) => {
-                    let scheduler = Arc::clone(io.scheduler());
-                    let bufs = ParquetRangeSlicer::fetch_ranges(
-                        self.object_id,
-                        &ranges,
-                        Priority::Demand,
-                        &scheduler,
-                        io.session_mut(),
-                        None,
-                    )
-                    .await?;
-                    decoder.push_ranges(ranges, bufs).map_err(pq_err)?;
-                }
-                DecodeResult::Finished => {
+        let scheduler = Arc::clone(io.scheduler());
+        let sbbf = if let Some(len_i32) = col_meta.bloom_filter_length() {
+            let len = u64::try_from(len_i32).map_err(|_| {
+                pq_err(ParquetError::General("negative bloom_filter_length".into()))
+            })?;
+            let bufs = ParquetRangeSlicer::fetch_ranges(
+                self.object_id,
+                &[offset..offset.saturating_add(len)],
+                Priority::Demand,
+                &scheduler,
+                io.session_mut(),
+                None,
+            )
+            .await?;
+            let Some(buf) = bufs.first() else {
+                self.cache.write().insert(key, None);
+                return Ok(None);
+            };
+            Arc::new(Sbbf::from_bytes(buf.as_ref()).map_err(pq_err)?)
+        } else {
+            // 2-RTT fallback when `bloom_filter_length` is omitted: fetch the <=20-byte Thrift
+            // Compact `BloomFilterHeader` (`field 1 = numBytes: i32`), then fetch the bitset.
+            const HEADER_ESTIMATE: u64 = 20;
+            let header_bufs = ParquetRangeSlicer::fetch_ranges(
+                self.object_id,
+                &[offset..offset.saturating_add(HEADER_ESTIMATE)],
+                Priority::Demand,
+                &scheduler,
+                io.session_mut(),
+                None,
+            )
+            .await?;
+            let Some(header_buf) = header_bufs.first() else {
+                self.cache.write().insert(key, None);
+                return Ok(None);
+            };
+            let Some((header_len, num_bytes)) = parse_bloom_header_bounds(header_buf.as_ref())
+            else {
+                self.cache.write().insert(key, None);
+                return Ok(None);
+            };
+            let total_len = header_len.saturating_add(num_bytes);
+            if total_len <= header_buf.len() as u64 {
+                let slice = &header_buf.as_ref()[..usize::try_from(total_len).unwrap_or(0)];
+                Arc::new(Sbbf::from_bytes(slice).map_err(pq_err)?)
+            } else {
+                let bitset_start = offset.saturating_add(header_len);
+                let bitset_end = bitset_start.saturating_add(num_bytes);
+                let bitset_bufs = ParquetRangeSlicer::fetch_ranges(
+                    self.object_id,
+                    &[bitset_start..bitset_end],
+                    Priority::Demand,
+                    &scheduler,
+                    io.session_mut(),
+                    None,
+                )
+                .await?;
+                let Some(bitset_buf) = bitset_bufs.first() else {
                     self.cache.write().insert(key, None);
                     return Ok(None);
-                }
+                };
+                let mut combined =
+                    Vec::with_capacity(usize::try_from(total_len).unwrap_or(bitset_buf.len()));
+                combined
+                    .extend_from_slice(&header_buf.as_ref()[..usize::try_from(header_len).unwrap_or(0)]);
+                combined.extend_from_slice(bitset_buf.as_ref());
+                Arc::new(Sbbf::from_bytes(&combined).map_err(pq_err)?)
             }
         };
 
@@ -525,6 +581,100 @@ struct EqClause {
     col: FieldId,
     float_order: FloatOrder,
     literals: Vec<Scalar>,
+}
+
+/// Parses a Thrift Compact `BloomFilterHeader` (`field 1 = numBytes: i32`, fields 2/3/4 = empty
+/// nested structs) returning `(header_byte_len, bitset_num_bytes)`.
+pub fn parse_bloom_header_bounds(buf: &[u8]) -> Option<(u64, u64)> {
+    fn read_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
+        let mut val = 0_u64;
+        let mut shift = 0_u32;
+        loop {
+            let b = *buf.get(*pos)?;
+            *pos += 1;
+            val |= u64::from(b & 0x7f) << shift;
+            if b & 0x80 == 0 {
+                return Some(val);
+            }
+            shift += 7;
+            if shift >= 64 {
+                return None;
+            }
+        }
+    }
+
+    fn skip_struct(buf: &[u8], pos: &mut usize) -> Option<()> {
+        loop {
+            let header = *buf.get(*pos)?;
+            *pos += 1;
+            if header == 0 {
+                return Some(());
+            }
+            let delta = header >> 4;
+            let ty = header & 0x0f;
+            if delta == 0 {
+                let _ = read_varint(buf, pos)?;
+            }
+            match ty {
+                1 | 2 => {}
+                3 => {
+                    *pos = pos.checked_add(1)?;
+                    if *pos > buf.len() {
+                        return None;
+                    }
+                }
+                4..=6 => {
+                    let _ = read_varint(buf, pos)?;
+                }
+                7 => {
+                    *pos = pos.checked_add(8)?;
+                    if *pos > buf.len() {
+                        return None;
+                    }
+                }
+                8 => {
+                    let len = usize::try_from(read_varint(buf, pos)?).ok()?;
+                    *pos = pos.checked_add(len)?;
+                    if *pos > buf.len() {
+                        return None;
+                    }
+                }
+                12 => skip_struct(buf, pos)?,
+                _ => return None,
+            }
+        }
+    }
+
+    let mut pos = 0usize;
+    let mut last_field_id = 0_i16;
+    let mut num_bytes: Option<u64> = None;
+
+    loop {
+        let header = *buf.get(pos)?;
+        pos += 1;
+        if header == 0 {
+            break;
+        }
+        let delta = i16::from(header >> 4);
+        let ty = header & 0x0f;
+        let field_id = if delta == 0 {
+            let zz = read_varint(buf, &mut pos)?;
+            i16::try_from(((zz >> 1) as i64) ^ -((zz & 1) as i64)).ok()?
+        } else {
+            last_field_id.checked_add(delta)?
+        };
+        last_field_id = field_id;
+        if field_id == 1 && ty == 5 {
+            let zz = read_varint(buf, &mut pos)?;
+            let signed = ((zz >> 1) as i64) ^ -((zz & 1) as i64);
+            num_bytes = u64::try_from(signed).ok();
+        } else if ty == 12 {
+            skip_struct(buf, &mut pos)?;
+        } else {
+            return None;
+        }
+    }
+    Some((pos as u64, num_bytes?))
 }
 
 #[cfg(test)]

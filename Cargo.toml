@@ -40,16 +40,16 @@ vortex-temporal = { git = "https://github.com/vortex-data/vortex.git", rev = "f7
 vortex-utils = { git = "https://github.com/vortex-data/vortex.git", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
 vortex-uuid = { git = "https://github.com/vortex-data/vortex.git", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
 
-# Arrow & Parquet 60.2
-arrow-array = "60.2"
-arrow-buffer = "60.2"
-arrow-cast = "60.2"
-arrow-data = "60.2"
-arrow-ord = "60.2"
-arrow-row = "60.2"
-arrow-schema = "60.2"
-arrow-select = "60.2"
-parquet = { version = "60.2", default-features = false, features = ["arrow", "snap", "brotli", "flate2-zlib-rs", "lz4", "zstd", "base64", "simdutf8"] }
+# Arrow & Parquet 60.1+ (compatible with 60.1 and 60.2 workspaces)
+arrow-array = "60.1"
+arrow-buffer = "60.1"
+arrow-cast = "60.1"
+arrow-data = "60.1"
+arrow-ord = "60.1"
+arrow-row = "60.1"
+arrow-schema = "60.1"
+arrow-select = "60.1"
+parquet = { version = "60.1", default-features = false, features = ["arrow", "snap", "brotli", "flate2-zlib-rs", "lz4", "zstd", "base64", "simdutf8"] }
 datafusion = { version = "56.0.0", default-features = false, features = ["parquet", "nested_expressions", "unicode_expressions", "regex_expressions", "datetime_expressions", "compression", "crypto_expressions"] }
 datafusion-common = "56.0.0"
 datafusion-datasource = { version = "56.0.0", default-features = false }
