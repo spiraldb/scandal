@@ -42,6 +42,15 @@ pub fn try_from_table_filter(
     col: &Expression,
     scope_dtype: &DType,
 ) -> VortexResult<Option<Expression>> {
+    try_from_table_filter_inner(value, col, scope_dtype, false)
+}
+
+fn try_from_table_filter_inner(
+    value: &TableFilterRef,
+    col: &Expression,
+    scope_dtype: &DType,
+    is_optional: bool,
+) -> VortexResult<Option<Expression>> {
     Ok(Some(match value.as_class() {
         TableFilterClass::ConstantComparison(const_) => {
             let scalar: Scalar = const_.value.try_into()?;
@@ -55,21 +64,36 @@ pub fn try_from_table_filter(
             )
         }
         TableFilterClass::ConjunctionAnd(conj_and) => {
-            let Some(children) = conj_and
-                .children()
-                .map(|child| try_from_table_filter(child, col, scope_dtype))
-                .try_collect::<_, Option<Vec<_>>, _>()?
-            else {
-                return Ok(None);
-            };
+            if is_optional {
+                let children: Vec<_> = conj_and
+                    .children()
+                    .filter_map(|child| {
+                        try_from_table_filter_inner(child, col, scope_dtype, true)
+                            .ok()
+                            .flatten()
+                    })
+                    .collect();
+                if children.is_empty() {
+                    return Ok(None);
+                }
+                and_collect(children).unwrap_or_else(|| lit(true))
+            } else {
+                let Some(children) = conj_and
+                    .children()
+                    .map(|child| try_from_table_filter_inner(child, col, scope_dtype, false))
+                    .try_collect::<_, Option<Vec<_>>, _>()?
+                else {
+                    return Ok(None);
+                };
 
-            and_collect(children).unwrap_or_else(|| lit(true))
+                and_collect(children).unwrap_or_else(|| lit(true))
+            }
         }
         // This is a disjunction.
         TableFilterClass::ConjunctionOr(disjuction_or) => {
             let Some(children) = disjuction_or
                 .children()
-                .map(|child| try_from_table_filter(child, col, scope_dtype))
+                .map(|child| try_from_table_filter_inner(child, col, scope_dtype, is_optional))
                 .try_collect::<_, Option<Vec<_>>, _>()?
             else {
                 return Ok(None);
@@ -80,11 +104,16 @@ pub fn try_from_table_filter(
         TableFilterClass::IsNull => is_null(col.clone()),
         TableFilterClass::IsNotNull => is_not_null(col.clone()),
         TableFilterClass::StructExtract(name, child_filter) => {
-            return try_from_table_filter(child_filter, &get_item(name, col.clone()), scope_dtype);
+            return try_from_table_filter_inner(
+                child_filter,
+                &get_item(name, col.clone()),
+                scope_dtype,
+                is_optional,
+            );
         }
         TableFilterClass::Optional(child) => {
             // Optional expressions are optional not yet supported.
-            return try_from_table_filter(child, col, scope_dtype).or_else(|_err| {
+            return try_from_table_filter_inner(child, col, scope_dtype, true).or_else(|_err| {
                 // Failed to convert the optional expression, but it's optional, so who cares?
                 Ok(None)
             });
@@ -109,6 +138,9 @@ pub fn try_from_table_filter(
             }
         }
         TableFilterClass::Bloom => {
+            if is_optional {
+                return Ok(None);
+            }
             vortex_bail!("bloom filter table filter is not supported")
         }
     }))

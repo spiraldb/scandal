@@ -310,6 +310,25 @@ duckdb_state register_table_scan(DatabaseInstance &db,
 
 } // namespace
 
+bool is_table_scan(const BoundTableFunction &function) {
+    return function.function == TableScanFunction;
+}
+
+bool table_scan_aggregate_pushdown(ClientContext &, const TableFunctionUngroupedAggregateInput &input) {
+    if (input.get.table_filters.HasMultiColumnFilters()) {
+        return false;
+    }
+    void *const ffi_bind = GetFfiBind(input.get.bind_data.get());
+    duckdb_vx_error error_out = nullptr;
+    const auto ffi_input =
+        reinterpret_cast<duckdb_vx_agg_input>(const_cast<TableFunctionUngroupedAggregateInput *>(&input));
+    const bool res = duckdb_table_function_pushdown_projection_aggregates(ffi_bind, ffi_input, &error_out);
+    if (error_out) {
+        throw BinderException(IntoErrString(error_out));
+    }
+    return res;
+}
+
 extern "C" duckdb_state duckdb_vx_register_table_scan(duckdb_database ffi_db,
                                                       const char *name,
                                                       const char *extension,

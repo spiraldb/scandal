@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::file::metadata::ParquetMetaData;
 use scandal::io::ObjectId;
 use scandal::plan::IoCx;
@@ -9,8 +10,10 @@ use scandal::plan::Plan;
 use scandal_parquet::ParquetLazyFileNode;
 use scandal_parquet::ParquetMetadataLoader;
 use scandal_parquet::ParquetPlanBuilder;
+use scandal_parquet::ParquetSchemaMap;
 use vortex::dtype::DType;
 use vortex::error::VortexResult;
+use vortex::utils::dashmap::DashMap;
 
 use super::format::BoundTable;
 use super::format::TableFormat;
@@ -45,25 +48,39 @@ impl TableFormat for ParquetFormat {
             Ok((loader, metadata))
         })?;
         let file_len = loader.file_len();
-        let plan = ParquetPlanBuilder::new(SESSION.clone(), object.id())
-            .with_file_len(file_len)
-            .build(Arc::clone(&metadata))?;
+        let schema_map = ParquetSchemaMap::try_new(&metadata, ArrowReaderOptions::new(), &SESSION)?;
+        let dtype = schema_map.vortex_dtype().clone();
+        let row_count = u64::try_from(metadata.file_metadata().num_rows()).unwrap_or(0);
+        let footers = DashMap::default();
+        footers.insert(
+            Arc::from(first_path),
+            CachedParquetFooter {
+                file_len,
+                row_count,
+                metadata,
+                schema_map,
+            },
+        );
         Ok(Arc::new(ParquetTable {
-            first_path: Arc::from(first_path),
-            first_file_len: file_len,
-            first_metadata: metadata,
-            dtype: plan.dtype().clone(),
-            first_file_row_count: plan.row_count(),
+            dtype,
+            first_file_row_count: row_count,
+            footers: Arc::new(footers),
         }))
     }
 }
 
+struct CachedParquetFooter {
+    file_len: u64,
+    row_count: u64,
+    metadata: Arc<ParquetMetaData>,
+    schema_map: ParquetSchemaMap,
+}
+
 struct ParquetTable {
-    first_path: Arc<str>,
-    first_file_len: u64,
-    first_metadata: Arc<ParquetMetaData>,
     dtype: DType,
     first_file_row_count: u64,
+    /// Footers read by this table's binds, by path.
+    footers: Arc<DashMap<Arc<str>, CachedParquetFooter>>,
 }
 
 impl BoundTable for ParquetTable {
@@ -83,26 +100,38 @@ impl BoundTable for ParquetTable {
     ) -> VortexResult<Arc<Plan>> {
         query.ensure_whole_files("Parquet")?;
         let conjuncts = query.plan.blueprint().conjuncts.clone();
-        let file = if path.as_ref() == self.first_path.as_ref() {
-            ParquetLazyFileNode::with_preloaded_footer(
+        if let Some(cached) = self.footers.get(path.as_ref()) {
+            if conjuncts.is_empty() {
+                let dynamic_zone_cols = query.plan.blueprint().referenced_field_ids(&self.dtype);
+                return ParquetPlanBuilder::new(SESSION.clone(), object_id)
+                    .with_file_len(cached.file_len)
+                    .with_expected_workers(query.expected_workers)
+                    .with_dynamic_zone_cols(dynamic_zone_cols)
+                    .build_with_schema_map(
+                        Arc::clone(&cached.metadata),
+                        cached.schema_map.clone(),
+                    );
+            }
+            let file = ParquetLazyFileNode::with_preloaded_footer(
                 object_id,
-                self.first_file_len,
-                Arc::clone(&self.first_metadata),
-                self.first_file_row_count,
+                cached.file_len,
+                Arc::clone(&cached.metadata),
+                cached.row_count,
                 self.dtype.clone(),
                 conjuncts.into(),
                 SESSION.clone(),
             )
-            .with_expected_workers(query.expected_workers)
-        } else {
-            ParquetLazyFileNode::with_unknown_len(
-                object_id,
-                self.dtype.clone(),
-                conjuncts.into(),
-                SESSION.clone(),
-            )
-            .with_expected_workers(query.expected_workers)
-        };
+            .with_expected_workers(query.expected_workers);
+            return Ok(Arc::new(Plan::Lazy(Arc::new(file))));
+        }
+
+        let file = ParquetLazyFileNode::with_unknown_len(
+            object_id,
+            self.dtype.clone(),
+            conjuncts.into(),
+            SESSION.clone(),
+        )
+        .with_expected_workers(query.expected_workers);
         Ok(Arc::new(Plan::Lazy(Arc::new(file))))
     }
 }

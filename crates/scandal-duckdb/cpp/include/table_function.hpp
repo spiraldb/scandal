@@ -17,6 +17,7 @@ using namespace duckdb;
 static_assert(sizeof(idx_t) == 8);
 
 bool is_vortex_scan(const BoundTableFunction &function);
+bool is_table_scan(const BoundTableFunction &function);
 
 constexpr inline idx_t COUNT_STAR_PROJ_IDX = std::numeric_limits<idx_t>::max();
 
@@ -27,6 +28,7 @@ struct TableFunctionUngroupedAggregateInput {
 };
 
 bool aggregate_pushdown(ClientContext &context, const TableFunctionUngroupedAggregateInput &input);
+bool table_scan_aggregate_pushdown(ClientContext &context, const TableFunctionUngroupedAggregateInput &input);
 bool unnest_pushdown(LogicalGet &get,
                      idx_t col_ids_idx,
                      idx_t storage_idx,

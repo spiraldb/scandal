@@ -81,7 +81,10 @@ LogicalOperatorPtr TryReplaceAggregate(ClientContext &context,
         input.emplace_back(binding->column_index, *expr);
     }
 
-    if (!aggregate_pushdown(context, {*get, input})) {
+    const bool pushed = is_table_scan(get->function)
+                            ? table_scan_aggregate_pushdown(context, {*get, input})
+                            : aggregate_pushdown(context, {*get, input});
+    if (!pushed) {
         return op;
     }
     // Vortex now evaluates the table filters
@@ -137,5 +140,5 @@ LogicalGet *GetChildGet(const LogicalAggregate &agg) {
         return nullptr;
     }
     LogicalGet &get = op->Cast<LogicalGet>();
-    return is_vortex_scan(get.function) ? &get : nullptr;
+    return (is_vortex_scan(get.function) || is_table_scan(get.function)) ? &get : nullptr;
 }
