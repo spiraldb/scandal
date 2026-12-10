@@ -59,10 +59,11 @@ impl CoalesceConfig {
         Self::new(32 * 1024, 2 << 20)
     }
 
-    /// Preset for local NVMe SSD (`distance = 128 KiB`, `max_size = 2 MiB`).
+    /// Preset for local NVMe SSD (`distance = 16 KiB`, `max_size = 2 MiB`,
+    /// `unconditional_gap = 4 KiB` with per-gap read-amplification guard).
     #[must_use]
     pub const fn nvme() -> Self {
-        Self::new(128 * 1024, 2 << 20)
+        Self::new(16 * 1024, 2 << 20).with_unconditional_gap(4 * 1024)
     }
 
     /// Preset for high-TTFB cloud object stores (`distance = 1 MiB`, `max_size = 16 MiB`,
@@ -272,7 +273,8 @@ impl Coalescer {
                         idx,
                         new_start..new_end,
                         cand_align,
-                        config.max_size,
+                        gap,
+                        config,
                     ) {
                         start = comb_start;
                         end = new_end;
@@ -309,7 +311,8 @@ impl Coalescer {
                         idx,
                         new_start..new_end,
                         cand_align,
-                        config.max_size,
+                        gap,
+                        config,
                     ) {
                         start = comb_start;
                         end = new_end;
@@ -375,14 +378,25 @@ impl Coalescer {
         cand_idx: usize,
         range: Range<u64>,
         mut comb_align: Alignment,
-        max_size: u64,
+        gap: u64,
+        config: CoalesceConfig,
     ) -> Option<(u64, Alignment)> {
+        let cand = wanted[cand_idx];
+        // NVMe/local-disk bounded gap guard: never bridge a gap larger than `unconditional_gap`
+        // if doing so copies more dead gap bytes than the next range itself.
+        if gap > config.unconditional_gap
+            && config.unconditional_gap < config.distance
+            && config.distance < 256 * 1024
+            && gap > cand.len
+        {
+            return None;
+        }
+        let max_size = config.max_size;
         let mut intervals = Vec::with_capacity(members.len() + skipped.len() + 1);
         for &m in members.iter() {
             let c = wanted[m];
             intervals.push((c.offset, c.end()));
         }
-        let cand = wanted[cand_idx];
         intervals.push((cand.offset, cand.end()));
         for &s in skipped.iter() {
             let sc = wanted[s];
@@ -601,5 +615,30 @@ mod tests {
         ];
         let rp = Coalescer::coalesce(&wanted_phantom, 0, cfg_phantom).expect("seed 0 phantom");
         assert_eq!(rp.members, vec![0]);
+    }
+
+    #[test]
+    fn nvme_per_gap_guard_rejects_dead_gap_larger_than_next_range() {
+        let a1 = Alignment::new(1);
+        let cfg = CoalesceConfig::nvme();
+        assert_eq!(cfg.distance, 16 * 1024);
+        assert_eq!(cfg.unconditional_gap, 4 * 1024);
+
+        // Large accumulated useful bytes (100 KiB), followed by a 10 KiB gap (> 4 KiB)
+        // to a small 4 KiB range: gap (10 KiB) > next.len (4 KiB), so must NOT bridge!
+        let wanted = [
+            CoalesceCandidate::new(0, 100 * 1024, a1),
+            CoalesceCandidate::new(110 * 1024, 4 * 1024, a1),
+        ];
+        let r = Coalescer::coalesce(&wanted, 0, cfg).expect("seed 0");
+        assert_eq!(r.members, vec![0]);
+
+        // Same 10 KiB gap to a 16 KiB range: gap (10 KiB) <= next.len (16 KiB), so bridges!
+        let wanted_bridge = [
+            CoalesceCandidate::new(0, 100 * 1024, a1),
+            CoalesceCandidate::new(110 * 1024, 16 * 1024, a1),
+        ];
+        let rb = Coalescer::coalesce(&wanted_bridge, 0, cfg).expect("seed 0 bridge");
+        assert_eq!(rb.members, vec![0, 1]);
     }
 }
