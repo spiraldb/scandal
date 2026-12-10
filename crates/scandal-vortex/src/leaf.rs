@@ -275,7 +275,7 @@ impl LeafNode for VortexFlatLeaf {
     }
 
     fn seekable_granularity(&self) -> SeekGranularity {
-        SeekGranularity::Row
+        SeekGranularity::RowGroup
     }
 
     fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {

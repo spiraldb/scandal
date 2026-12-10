@@ -14,7 +14,7 @@ use std::sync::{Arc, OnceLock};
 
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, BooleanArray};
-use arrow_buffer::BooleanBufferBuilder;
+use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder, Buffer as ArrowBuffer};
 use arrow_schema::{DataType as ArrowDataType, TimeUnit as ArrowTimeUnit};
 use bytes::Bytes;
 use parquet::arrow::array_reader::{
@@ -44,6 +44,7 @@ use scandal::plan::RowSet;
 
 use super::decompress::{
     DecompressedPageCache, FastPageDecompressor, PageRangePlanner, PageStream, SparseChunkReader,
+    row_set_overlaps_range,
 };
 
 /// Single-column `PageReader` backed by [`SparseChunkReader`], [`FastPageDecompressor`]
@@ -872,6 +873,83 @@ pub(crate) fn try_decode_flat_column_via_array_reader(
     };
 
     let chunk_range = PageRangePlanner::validate_chunk_bounds(col_meta, file_len)?;
+    let is_bitmap = matches!(rows, RowSet::Bitmap { .. });
+    if is_bitmap {
+        let win_len = window_range.end.saturating_sub(window_range.start);
+        if rows.is_empty() || win_len == 0 || window_range.start >= rg_rows {
+            return Ok(None);
+        }
+        let effective_win_len = win_len.min(rg_rows - window_range.start);
+        let Some(local_mask) = rows.slice_to_mask(0..effective_win_len) else {
+            return Ok(None);
+        };
+        let total_selected = local_mask.true_count();
+        if total_selected == 0 {
+            return Ok(None);
+        }
+        let first_rel = u64::try_from(local_mask.first().unwrap_or(0)).unwrap_or(0);
+        let last_rel = u64::try_from(local_mask.last().unwrap_or(0))
+            .unwrap_or(0)
+            .saturating_add(1);
+        let first_needed_row = window_range.start.saturating_add(first_rel);
+        let last_needed_row = window_range.start.saturating_add(last_rel).min(rg_rows);
+        let sound_locs =
+            locations.filter(|l| PageRangePlanner::offset_index_is_sound(l, &chunk_range, rg_rows));
+
+        let (start_page_idx, base_row_offset) = if let Some(locs) = sound_locs {
+            let idx = locs
+                .partition_point(|l| {
+                    u64::try_from(l.first_row_index).unwrap_or(0) <= first_needed_row
+                })
+                .saturating_sub(1);
+            let base = locs
+                .get(idx)
+                .and_then(|l| u64::try_from(l.first_row_index).ok())
+                .unwrap_or(0);
+            (idx, base)
+        } else {
+            (0, 0)
+        };
+
+        let reader = Arc::new(SparseChunkReader::from_slices(file_len, slices)?);
+        let single_rg = SingleColumnRowGroup::try_new(
+            reader,
+            col_meta,
+            descr,
+            file_len,
+            rg_rows,
+            sound_locs,
+            start_page_idx,
+            last_needed_row,
+            shared_dict_page,
+            fast_dict_ok,
+            cached_meta,
+        )?;
+
+        let arrow_arr = drive_array_reader_over_bitmap(
+            &single_rg,
+            descr,
+            arrow_target,
+            sound_locs,
+            start_page_idx,
+            base_row_offset,
+            rg_rows,
+            window_range,
+            rows,
+            first_needed_row,
+            last_needed_row,
+        )?;
+
+        vortex_ensure!(
+            arrow_arr.len() == total_selected,
+            "ArrayReader returned {} rows, expected {total_selected}",
+            arrow_arr.len()
+        );
+
+        let vortex_arr = convert_arrow_to_vortex(arrow_arr, descr, dtype)?;
+        return Ok(Some(vortex_arr));
+    }
+
     let rg_runs = PageRangePlanner::to_rg_row_runs(rows, window_range, rg_rows);
     if rg_runs.is_empty() {
         return Ok(None);
@@ -940,6 +1018,114 @@ pub(crate) fn try_decode_flat_column_via_array_reader(
 
     let vortex_arr = convert_arrow_to_vortex(arrow_arr, descr, dtype)?;
     Ok(Some(vortex_arr))
+}
+
+/// Fast-path `ArrayReader` driver for `RowSet::Bitmap`: avoids `to_runs_vec()` and
+/// `BooleanBufferBuilder::append_n` loops by slicing `RowSet::Bitmap` directly into
+/// `BitBuffer`s and building an Arrow `BooleanBuffer` for vectorized `arrow_select::filter::filter`.
+#[expect(clippy::too_many_arguments)]
+fn drive_array_reader_over_bitmap(
+    single_rg: &SingleColumnRowGroup<'_>,
+    descr: &ColumnDescPtr,
+    arrow_target: ArrowDataType,
+    sound_locs: Option<&[PageLocation]>,
+    start_page_idx: usize,
+    base_row_offset: u64,
+    rg_rows: u64,
+    window_range: &Range<u64>,
+    rows: &RowSet,
+    first_needed_row: u64,
+    last_needed_row: u64,
+) -> VortexResult<arrow_array::ArrayRef> {
+    let clusters: Vec<Range<u64>> = if let Some(locs) = sound_locs {
+        let mut out: Vec<Range<u64>> = Vec::new();
+        for (offset, loc) in locs[start_page_idx..].iter().enumerate() {
+            let p_start = u64::try_from(loc.first_row_index).unwrap_or(0);
+            if p_start >= last_needed_row {
+                break;
+            }
+            let p_end = locs
+                .get(start_page_idx + offset + 1)
+                .and_then(|next| u64::try_from(next.first_row_index).ok())
+                .unwrap_or(rg_rows);
+            let c_start = p_start.max(first_needed_row);
+            let c_end = p_end.min(last_needed_row);
+            if c_start >= c_end {
+                continue;
+            }
+            let local_span = (c_start - window_range.start)..(c_end - window_range.start);
+            if row_set_overlaps_range(rows, local_span) {
+                if let Some(last) = out.last_mut()
+                    && last.end == c_start
+                {
+                    last.end = c_end;
+                } else {
+                    out.push(c_start..c_end);
+                }
+            }
+        }
+        out
+    } else {
+        vec![first_needed_row..last_needed_row]
+    };
+
+    let total_cluster_rows: usize = clusters
+        .iter()
+        .map(|c| usize::try_from(c.end - c.start).unwrap_or(0))
+        .sum();
+    let mut array_reader =
+        build_leaf_array_reader(single_rg, descr, arrow_target, total_cluster_rows.max(1))?;
+    let mut row_cursor = base_row_offset;
+
+    for cluster in &clusters {
+        if cluster.start > row_cursor {
+            let gap = usize::try_from(cluster.start - row_cursor)
+                .map_err(|e| vortex_err!("Cluster skip overflow: {e}"))?;
+            let skipped = array_reader
+                .skip_records(gap)
+                .map_err(|e| vortex_err!("ArrayReader::skip_records failed: {e}"))?;
+            vortex_ensure!(skipped == gap, "Skipped {skipped} of {gap} cluster rows");
+        }
+        let to_read = usize::try_from(cluster.end - cluster.start)
+            .map_err(|e| vortex_err!("Cluster read overflow: {e}"))?;
+        let read = array_reader
+            .read_records(to_read)
+            .map_err(|e| vortex_err!("ArrayReader::read_records failed: {e}"))?;
+        vortex_ensure!(read == to_read, "Read {read} of {to_read} cluster rows");
+        row_cursor = cluster.end;
+    }
+
+    let unfiltered = array_reader
+        .consume_batch()
+        .map_err(|e| vortex_err!("ArrayReader::consume_batch failed: {e}"))?;
+
+    let bool_buf = if clusters.len() == 1 {
+        let c = &clusters[0];
+        let c_len = usize::try_from(c.end - c.start).unwrap_or(0);
+        let c_local = (c.start - window_range.start)..(c.end - window_range.start);
+        let bit_buf = rows
+            .slice_to_mask(c_local)
+            .map_or_else(|| vortex_buffer::BitBuffer::new_unset(c_len), |m| m.to_bit_buffer());
+        let arrow_buf = ArrowBuffer::from_slice_ref(bit_buf.inner().as_slice());
+        BooleanBuffer::new(arrow_buf, bit_buf.offset(), bit_buf.len())
+    } else {
+        let mut bit_builder = vortex_buffer::BitBufferMut::with_capacity(total_cluster_rows);
+        for c in &clusters {
+            let c_len = usize::try_from(c.end - c.start).unwrap_or(0);
+            let c_local = (c.start - window_range.start)..(c.end - window_range.start);
+            match rows.slice_to_mask(c_local) {
+                Some(m) => bit_builder.append_buffer(&m.to_bit_buffer()),
+                None => bit_builder.append_n(false, c_len),
+            }
+        }
+        let bit_buf = bit_builder.freeze();
+        let arrow_buf = ArrowBuffer::from_slice_ref(bit_buf.inner().as_slice());
+        BooleanBuffer::new(arrow_buf, bit_buf.offset(), bit_buf.len())
+    };
+
+    let filter_arr = BooleanArray::from(bool_buf);
+    arrow_select::filter::filter(unfiltered.as_ref(), &filter_arr)
+        .map_err(|e| vortex_err!("arrow_select::filter failed: {e}"))
 }
 
 /// Drives `ArrayReader` across `rg_runs` starting at `base_row_offset`:

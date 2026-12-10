@@ -25,6 +25,11 @@ use super::buffer_pool::PageBufferPool;
 #[derive(Debug, Default)]
 pub struct PageRangePlanner;
 
+// TODO: switch to RowSet::overlaps_range at merge
+pub(crate) fn row_set_overlaps_range(rows: &RowSet, span: Range<u64>) -> bool {
+    rows.slice_to_mask(span).is_some()
+}
+
 impl PageRangePlanner {
     /// Validates a `ColumnChunkMetaData` against hostile/corrupt footer fields (`vortex-parquet` guards):
     /// - Rejects external `file_path` chunks explicitly instead of silently reading local offsets.
@@ -165,8 +170,17 @@ impl PageRangePlanner {
         include_dictionary: bool,
     ) -> VortexResult<Vec<Range<u64>>> {
         let chunk_range = Self::validate_chunk_bounds(col_meta, file_len)?;
-        let rg_runs = Self::to_rg_row_runs(rows, window_range, rg_rows);
-        if rg_runs.is_empty() {
+        let win_len = window_range.end.saturating_sub(window_range.start);
+        if rows.is_empty() || win_len == 0 || window_range.start >= rg_rows {
+            return Ok(Vec::new());
+        }
+        let effective_win_len = win_len.min(rg_rows - window_range.start);
+        let Some(bounds) = rows.bounds() else {
+            return Ok(Vec::new());
+        };
+        let local_lo = bounds.start.min(effective_win_len);
+        let local_hi = bounds.end.min(effective_win_len);
+        if local_lo >= local_hi || !row_set_overlaps_range(rows, local_lo..local_hi) {
             return Ok(Vec::new());
         }
 
@@ -182,22 +196,32 @@ impl PageRangePlanner {
             raw_ranges.push(chunk_range.start..first_data_off);
         }
 
+        let win_end = window_range.start.saturating_add(effective_win_len);
         let mut added_data_page = false;
-        let mut run_cursor = 0usize;
         for (p_idx, loc) in locs.iter().enumerate() {
             let p_row_start = u64::try_from(loc.first_row_index).unwrap_or(0);
+            if p_row_start >= win_end {
+                break;
+            }
             let p_row_end = locs
                 .get(p_idx + 1)
                 .and_then(|next| u64::try_from(next.first_row_index).ok())
                 .unwrap_or(rg_rows);
 
-            while run_cursor < rg_runs.len() && rg_runs[run_cursor].end <= p_row_start {
-                run_cursor += 1;
+            let abs_lo = p_row_start.max(window_range.start);
+            let abs_hi = p_row_end.min(win_end);
+            if abs_lo >= abs_hi {
+                continue;
             }
-            if run_cursor >= rg_runs.len() {
+            let page_local_span =
+                (abs_lo - window_range.start)..(abs_hi - window_range.start);
+            if page_local_span.end <= local_lo {
+                continue;
+            }
+            if page_local_span.start >= local_hi {
                 break;
             }
-            if rg_runs[run_cursor].start < p_row_end {
+            if row_set_overlaps_range(rows, page_local_span) {
                 let b_start = u64::try_from(loc.offset).unwrap_or(0);
                 let b_len = u64::try_from(loc.compressed_page_size).unwrap_or(0);
                 let b_end = b_start.saturating_add(b_len);

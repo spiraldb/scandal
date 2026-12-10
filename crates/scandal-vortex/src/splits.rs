@@ -410,17 +410,22 @@ pub(crate) fn compute_struct_morsel_windows(
         chunk_ends.sort_unstable();
         chunk_ends.dedup();
         if max_fanout == 1 {
-            let mut natural_windows = Vec::with_capacity(chunk_ends.len() + 1);
-            let mut cur = 0u64;
+            let mut boundaries = Vec::with_capacity(chunk_ends.len() + 2);
+            boundaries.push(0);
             for &end in &chunk_ends {
-                if end > cur && end <= full_rows {
-                    natural_windows.push(cur..end);
-                    cur = end;
+                if end > *boundaries.last().unwrap_or(&0) && end <= full_rows {
+                    boundaries.push(end);
                 }
             }
-            if cur < full_rows {
-                natural_windows.push(cur..full_rows);
+            if boundaries.last().copied() != Some(full_rows) {
+                boundaries.push(full_rows);
             }
+            let soft: std::collections::BTreeSet<u64> = chunk_ends.iter().copied().collect();
+            let merged = merge_small_spans(boundaries, &soft, DEFAULT_MIN_MORSEL_ROWS, None);
+            let natural_windows: Vec<Range<u64>> = merged
+                .windows(2)
+                .filter_map(|w| (w[0] < w[1]).then_some(w[0]..w[1]))
+                .collect();
             if natural_windows.len()
                 >= expected_workers_min_windows(shared_state.expected_workers())
                 || (natural_windows.len() >= 2 && full_rows <= MAX_NATURAL_CHUNK_ROWS)
