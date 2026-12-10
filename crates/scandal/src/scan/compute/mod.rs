@@ -26,9 +26,7 @@ use vortex_session::VortexSession;
 
 use crate::compile::Blueprint;
 use crate::morsel::{CanonicalSlots, ConjunctEwmaTable};
-use crate::plan::{
-    ConjunctSatisfaction, FieldId, FieldMask, Plan, ReadBuffers, RowSet, ShareId,
-};
+use crate::plan::{ConjunctSatisfaction, FieldId, FieldMask, Plan, ReadBuffers, RowSet, ShareId};
 use crate::sync::{SpanGuard, Waiter};
 
 use super::frontier::{Lease, SatisfactionVec};

@@ -305,7 +305,15 @@ fn conjunct_priors_rank_q6_and_q12_tight_before_open_and_multicolumn() -> Vortex
 
     let st_dt = DType::Struct(
         StructFields::new(
-            ["l_shipdate", "l_discount", "l_quantity", "l_commitdate", "l_receiptdate", "l_shipmode"].into(),
+            [
+                "l_shipdate",
+                "l_discount",
+                "l_quantity",
+                "l_commitdate",
+                "l_receiptdate",
+                "l_shipmode",
+            ]
+            .into(),
             vec![
                 DType::Primitive(PType::I32, Nullability::NonNullable),
                 DType::Primitive(PType::F64, Nullability::NonNullable),

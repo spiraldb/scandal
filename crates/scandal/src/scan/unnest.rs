@@ -1611,18 +1611,15 @@ fn decode_parent_plan_with_orig_cache(
             let child_path = FieldPath::from_name(name.clone());
             names.push(name);
             if is_full_child
-                && let Some(cached_surv) =
-                    state
-                        .col_cache
-                        .get_or_materialize(slot, surviving_parent_rows)?
+                && let Some(cached_surv) = state
+                    .col_cache
+                    .get_or_materialize(slot, surviving_parent_rows)?
             {
                 cols.push(cached_surv);
             } else if is_full_child
                 && surviving_parent_rows != orig_parent_rows
                 && let Some(cached_orig) =
-                    state
-                        .col_cache
-                        .get_or_materialize(slot, orig_parent_rows)?
+                    state.col_cache.get_or_materialize(slot, orig_parent_rows)?
             {
                 let sub_mask = subset_positional_mask(orig_parent_rows, surviving_parent_rows);
                 let sub_arr = materialize_filter_preserving_encodings(

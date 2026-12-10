@@ -12,7 +12,9 @@ use vortex_error::{VortexResult, vortex_bail};
 use vortex_mask::Mask;
 
 use crate::compile::Blueprint;
-use crate::plan::{ConjunctSatisfaction, FieldId, FieldMask, FieldMaskOps, Plan, ReadBuffers, RowSet};
+use crate::plan::{
+    ConjunctSatisfaction, FieldId, FieldMask, FieldMaskOps, Plan, ReadBuffers, RowSet,
+};
 use crate::scan::group_by::group_by_field_names;
 use crate::scan::unnest::{eval_unnest_elem_filter, execute_unnest_decode, resolve_unnest_offsets};
 
@@ -166,14 +168,14 @@ impl ComputeWork {
                                 resolved_raw
                                     .into_iter()
                                     .map(|(idx, p)| {
-                                        let child_masks = match sf_opt
-                                            .and_then(|sf| sf.field_name(idx))
-                                        {
-                                            Some(name) => {
-                                                FieldMaskOps::step(&f_masks, &Field::Name(name.clone()))
-                                            }
-                                            None => vec![FieldMask::All],
-                                        };
+                                        let child_masks =
+                                            match sf_opt.and_then(|sf| sf.field_name(idx)) {
+                                                Some(name) => FieldMaskOps::step(
+                                                    &f_masks,
+                                                    &Field::Name(name.clone()),
+                                                ),
+                                                None => vec![FieldMask::All],
+                                            };
                                         (FieldId(idx), p, child_masks)
                                     })
                                     .collect();
@@ -187,10 +189,10 @@ impl ComputeWork {
                             }) {
                                 break;
                             }
-                            let next_eval_rows = state
-                                .satisfaction
-                                .get(next_c)
-                                .map_or_else(|| active_rows.clone(), |s| s.unsatisfied_rows(&active_rows));
+                            let next_eval_rows = state.satisfaction.get(next_c).map_or_else(
+                                || active_rows.clone(),
+                                |s| s.unsatisfied_rows(&active_rows),
+                            );
                             if next_eval_rows.is_empty() {
                                 if let Some(slot) = state.satisfaction.get_mut(next_c) {
                                     *slot = ConjunctSatisfaction::All;
@@ -237,8 +239,7 @@ impl ComputeWork {
                                     }
                                     continue;
                                 }
-                                let is_full_child =
-                                    child_masks.iter().any(FieldMask::matches_all);
+                                let is_full_child = child_masks.iter().any(FieldMask::matches_all);
                                 let in_decode = match root_dtype.as_ref() {
                                     Some(dt) => decode_cols.contains_in_dtype(*id, dt),
                                     None => decode_cols.contains(*id),
@@ -251,7 +252,8 @@ impl ComputeWork {
                                     &next_eval_rows
                                 };
                                 if !state.col_cache.has(slot, target_rows)
-                                    && (!next_is_partial || !state.col_cache.has(slot, &active_rows))
+                                    && (!next_is_partial
+                                        || !state.col_cache.has(slot, &active_rows))
                                     && state
                                         .collect_reads_at_plan_path(
                                             &bp,
@@ -840,14 +842,12 @@ fn execute_single_filter_step(
                         Some(dt) => bp.conjuncts[next_c].filter_cols.contains_in_dtype(id, dt),
                         None => bp.conjuncts[next_c].filter_cols.contains(id),
                     };
-                    referenced
-                        && state
-                            .satisfaction
-                            .get(next_c)
-                            .is_none_or(|s| !s.is_all())
+                    referenced && state.satisfaction.get(next_c).is_none_or(|s| !s.is_all())
                 });
                 if in_decode || in_later {
-                    state.col_cache.insert_full(slot, morsel_rows, full_arr.clone());
+                    state
+                        .col_cache
+                        .insert_full(slot, morsel_rows, full_arr.clone());
                 }
             }
             eval_cols.push((id, full_arr));
@@ -879,17 +879,16 @@ fn execute_single_filter_step(
         let active_mask = active_rows
             .slice_to_mask(0..morsel_rows)
             .unwrap_or_else(|| Mask::new_false(morsel_len));
-        let combined = if let Some(ConjunctSatisfaction::Partial(sat_rs)) =
-            state.satisfaction.get(c_idx)
-        {
-            let sat_mask = sat_rs
-                .slice_to_mask(0..morsel_rows)
-                .unwrap_or_else(|| Mask::new_false(morsel_len));
-            (&full_eval_mask.to_bit_buffer() | &sat_mask.to_bit_buffer())
-                & &active_mask.to_bit_buffer()
-        } else {
-            &full_eval_mask.to_bit_buffer() & &active_mask.to_bit_buffer()
-        };
+        let combined =
+            if let Some(ConjunctSatisfaction::Partial(sat_rs)) = state.satisfaction.get(c_idx) {
+                let sat_mask = sat_rs
+                    .slice_to_mask(0..morsel_rows)
+                    .unwrap_or_else(|| Mask::new_false(morsel_len));
+                (&full_eval_mask.to_bit_buffer() | &sat_mask.to_bit_buffer())
+                    & &active_mask.to_bit_buffer()
+            } else {
+                &full_eval_mask.to_bit_buffer() & &active_mask.to_bit_buffer()
+            };
         let surv = combined.true_count();
         let active_len = usize::try_from(active_rows.len()).unwrap_or(1).max(1);
         let sel_ppm = (surv * 1_000_000)
@@ -916,12 +915,11 @@ fn execute_single_filter_step(
                     .has_live_narrowed(|slot| live_slots.get(slot.0).copied().unwrap_or(false))
                 {
                     let rel_mask = subset_positional_mask(&prev_rows, active_rows);
-                    state.col_cache.narrow_rows_live(
-                        &prev_rows,
-                        active_rows,
-                        &rel_mask,
-                        |slot| live_slots.get(slot.0).copied().unwrap_or(false),
-                    );
+                    state
+                        .col_cache
+                        .narrow_rows_live(&prev_rows, active_rows, &rel_mask, |slot| {
+                            live_slots.get(slot.0).copied().unwrap_or(false)
+                        });
                 } else {
                     state
                         .col_cache
@@ -1047,12 +1045,11 @@ fn execute_single_filter_step(
                     &state.satisfaction,
                     root_dtype,
                 );
-                state.col_cache.narrow_rows_live(
-                    &prev_rows,
-                    active_rows,
-                    &eval_mask,
-                    |slot| live_slots.get(slot.0).copied().unwrap_or(false),
-                );
+                state
+                    .col_cache
+                    .narrow_rows_live(&prev_rows, active_rows, &eval_mask, |slot| {
+                        live_slots.get(slot.0).copied().unwrap_or(false)
+                    });
             }
             cache_remaining_filter_cols(
                 state,
@@ -1103,12 +1100,11 @@ fn execute_single_filter_step(
                 &state.satisfaction,
                 root_dtype,
             );
-            state.col_cache.narrow_rows_live(
-                active_rows,
-                &new_active,
-                &keep_mask,
-                |slot| live_slots.get(slot.0).copied().unwrap_or(false),
-            );
+            state
+                .col_cache
+                .narrow_rows_live(active_rows, &new_active, &keep_mask, |slot| {
+                    live_slots.get(slot.0).copied().unwrap_or(false)
+                });
         }
         if !full_decoded_cols.is_empty() {
             cache_remaining_filter_cols(

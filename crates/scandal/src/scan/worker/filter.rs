@@ -1194,11 +1194,7 @@ impl Worker {
             .len()
             .saturating_mul(8)
             .saturating_mul(remaining_cols);
-        let step_sel_ppm = observed_ppms
-            .first()
-            .copied()
-            .flatten()
-            .unwrap_or(500_000);
+        let step_sel_ppm = observed_ppms.first().copied().flatten().unwrap_or(500_000);
         if self.late_mat_gate.mode == crate::kernel::LateMaterializationMode::Adaptive
             && profile.rtt_ns < self.late_mat_gate.min_rtt_ns_for_fusion
             && remaining_conjuncts == 0

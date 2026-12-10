@@ -213,8 +213,7 @@ impl PageRangePlanner {
             if abs_lo >= abs_hi {
                 continue;
             }
-            let page_local_span =
-                (abs_lo - window_range.start)..(abs_hi - window_range.start);
+            let page_local_span = (abs_lo - window_range.start)..(abs_hi - window_range.start);
             if page_local_span.end <= local_lo {
                 continue;
             }

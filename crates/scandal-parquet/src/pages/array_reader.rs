@@ -1066,7 +1066,7 @@ fn drive_array_reader_over_bitmap(
         }
         out
     } else {
-        vec![first_needed_row..last_needed_row]
+        std::iter::once(first_needed_row..last_needed_row).collect()
     };
 
     let total_cluster_rows: usize = clusters
@@ -1103,9 +1103,10 @@ fn drive_array_reader_over_bitmap(
         let c = &clusters[0];
         let c_len = usize::try_from(c.end - c.start).unwrap_or(0);
         let c_local = (c.start - window_range.start)..(c.end - window_range.start);
-        let bit_buf = rows
-            .slice_to_mask(c_local)
-            .map_or_else(|| vortex_buffer::BitBuffer::new_unset(c_len), |m| m.to_bit_buffer());
+        let bit_buf = rows.slice_to_mask(c_local).map_or_else(
+            || vortex_buffer::BitBuffer::new_unset(c_len),
+            |m| m.to_bit_buffer(),
+        );
         let arrow_buf = ArrowBuffer::from_slice_ref(bit_buf.inner().as_slice());
         BooleanBuffer::new(arrow_buf, bit_buf.offset(), bit_buf.len())
     } else {

@@ -2,8 +2,8 @@
 
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
-use vortex_array::arrays::dict::{Dict, DictArraySlotsExt};
 use vortex_array::arrays::DictArray;
+use vortex_array::arrays::dict::{Dict, DictArraySlotsExt};
 use vortex_array::{ArrayRef, IntoArray};
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
@@ -83,13 +83,16 @@ impl ColumnCache {
     /// Retrieves a raw `FullMorsel` array for `(slot, 0..morsel_rows)` in O(1) without filtering.
     #[must_use]
     pub fn get_full(&self, slot: SlotId, morsel_rows: u64) -> Option<ArrayRef> {
-        self.entries.get(&slot)?.iter().find_map(|entry| match entry {
-            CacheEntry::FullMorsel {
-                morsel_rows: mr,
-                array,
-            } if *mr == morsel_rows => Some(array.clone()),
-            _ => None,
-        })
+        self.entries
+            .get(&slot)?
+            .iter()
+            .find_map(|entry| match entry {
+                CacheEntry::FullMorsel {
+                    morsel_rows: mr,
+                    array,
+                } if *mr == morsel_rows => Some(array.clone()),
+                _ => None,
+            })
     }
 
     /// Retrieves a cached array for `(slot, rows)` without mutating pending state.
@@ -99,20 +102,23 @@ impl ColumnCache {
     /// `FullMorsel`), use [`Self::get_or_materialize`].
     #[must_use]
     pub fn get(&self, slot: SlotId, rows: &RowSet) -> Option<ArrayRef> {
-        self.entries.get(&slot)?.iter().find_map(|entry| match entry {
-            CacheEntry::FullMorsel { morsel_rows, array }
-                if rows.len() == *morsel_rows && rows.bounds() == Some(0..*morsel_rows) =>
-            {
-                Some(array.clone())
-            }
-            CacheEntry::Narrowed {
-                base_array,
-                pending,
-                cur_rows,
-                ..
-            } if cur_rows == rows && pending.is_empty() => Some(base_array.clone()),
-            _ => None,
-        })
+        self.entries
+            .get(&slot)?
+            .iter()
+            .find_map(|entry| match entry {
+                CacheEntry::FullMorsel { morsel_rows, array }
+                    if rows.len() == *morsel_rows && rows.bounds() == Some(0..*morsel_rows) =>
+                {
+                    Some(array.clone())
+                }
+                CacheEntry::Narrowed {
+                    base_array,
+                    pending,
+                    cur_rows,
+                    ..
+                } if cur_rows == rows && pending.is_empty() => Some(base_array.clone()),
+                _ => None,
+            })
     }
 
     /// Retrieves and lazily materializes a cached array for `(slot, target_rows)`.
@@ -139,9 +145,14 @@ impl ColumnCache {
                         return Ok(Some(array.clone()));
                     }
                     if target_rows.bounds().is_none_or(|b| b.end <= *morsel_rows) {
-                        let mask = target_rows.slice_to_mask(0..*morsel_rows).unwrap_or_else(|| {
-                            Mask::new_false(usize::try_from(*morsel_rows).unwrap_or(usize::MAX))
-                        });
+                        let mask =
+                            target_rows
+                                .slice_to_mask(0..*morsel_rows)
+                                .unwrap_or_else(|| {
+                                    Mask::new_false(
+                                        usize::try_from(*morsel_rows).unwrap_or(usize::MAX),
+                                    )
+                                });
                         let filtered = filter_preserving_dict(array, mask)?;
                         return Ok(Some(filtered));
                     }
@@ -174,9 +185,9 @@ impl ColumnCache {
     /// Inserts a decoded `FullMorsel` array for `(slot, 0..morsel_rows)`.
     pub fn insert_full(&mut self, slot: SlotId, morsel_rows: u64, array: ArrayRef) {
         let bucket = self.entries.entry(slot).or_default();
-        if let Some(existing) = bucket.iter_mut().find(|e| {
-            matches!(e, CacheEntry::FullMorsel { morsel_rows: mr, .. } if *mr == morsel_rows)
-        }) {
+        if let Some(existing) = bucket.iter_mut().find(
+            |e| matches!(e, CacheEntry::FullMorsel { morsel_rows: mr, .. } if *mr == morsel_rows),
+        ) {
             *existing = CacheEntry::FullMorsel { morsel_rows, array };
         } else {
             bucket.push(CacheEntry::FullMorsel { morsel_rows, array });
@@ -194,7 +205,8 @@ impl ColumnCache {
         cur_rows: RowSet,
     ) {
         let bucket = self.entries.entry(slot).or_default();
-        bucket.retain(|e| !matches!(e, CacheEntry::Narrowed { cur_rows: cr, .. } if cr == &cur_rows));
+        bucket
+            .retain(|e| !matches!(e, CacheEntry::Narrowed { cur_rows: cr, .. } if cr == &cur_rows));
         bucket.push(CacheEntry::Narrowed {
             base_rows,
             base_array,

@@ -1640,7 +1640,9 @@ mod tests {
         let empty = RowSet::empty();
         assert!(!empty.overlaps_range(0..100));
         assert!(!empty.overlaps_range(10..10));
-        assert!(!empty.overlaps_range(20..10));
+        #[expect(clippy::reversed_empty_ranges)]
+        let rev_span = 20..10;
+        assert!(!empty.overlaps_range(rev_span));
 
         let range_rs = RowSet::from_range(50..120);
         for (s, e) in [
@@ -1675,7 +1677,9 @@ mod tests {
 
         let idx_rows = vec![3, 17, 63, 64, 65, 127, 128, 500];
         let idx_rs = RowSet::from_indices(idx_rows.clone());
-        for s in [0, 3, 4, 17, 62, 63, 64, 65, 66, 127, 128, 129, 499, 500, 501] {
+        for s in [
+            0, 3, 4, 17, 62, 63, 64, 65, 66, 127, 128, 129, 499, 500, 501,
+        ] {
             for len in [0, 1, 2, 64, 200] {
                 let span = s..(s + len);
                 assert_eq!(
@@ -1687,7 +1691,17 @@ mod tests {
         }
 
         let mut rb = RoaringTreemap::new();
-        for &r in &[0_u64, 1, 63, 64, 65, 127, 128, 70_000, u64::from(u32::MAX) + 5] {
+        for &r in &[
+            0_u64,
+            1,
+            63,
+            64,
+            65,
+            127,
+            128,
+            70_000,
+            u64::from(u32::MAX) + 5,
+        ] {
             rb.insert(r);
         }
         let rb_rows: Vec<u64> = rb.iter().collect();

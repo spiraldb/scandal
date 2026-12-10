@@ -375,8 +375,7 @@ pub(crate) fn compute_struct_morsel_windows(
     let mut max_fanout = 1u64;
     let mut has_list_col = false;
     let mut chunk_ends: Vec<u64> = Vec::new();
-    let mut field_end_counts: rustc_hash::FxHashMap<u64, usize> =
-        rustc_hash::FxHashMap::default();
+    let mut field_end_counts: rustc_hash::FxHashMap<u64, usize> = rustc_hash::FxHashMap::default();
     let mut chunked_fields = 0usize;
 
     let top_fields = resolve_top_split_fields(layout.dtype(), num_fields, split_cols, field_masks);

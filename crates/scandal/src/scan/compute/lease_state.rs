@@ -413,8 +413,7 @@ impl LeaseState {
                             .as_ref()
                             .and_then(|cp| blueprint.slot_for_path(cp))
                     };
-                    if !(is_full_child
-                        && cached_slot.is_some_and(|s| self.col_cache.has(s, rows)))
+                    if !(is_full_child && cached_slot.is_some_and(|s| self.col_cache.has(s, rows)))
                     {
                         let next_plan_path =
                             plan_path.push(PlanStep::Field(u32::try_from(idx).unwrap_or(u32::MAX)));

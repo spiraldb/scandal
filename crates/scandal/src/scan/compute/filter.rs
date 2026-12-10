@@ -27,9 +27,7 @@ use super::{
 pub(crate) fn plan_is_rowgroup_granular(plan: &Plan) -> bool {
     match plan {
         Plan::Leaf(l) => l.seekable_granularity() == SeekGranularity::RowGroup,
-        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
-            plan_is_rowgroup_granular(data)
-        }
+        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => plan_is_rowgroup_granular(data),
         Plan::Dict { codes, .. } => plan_is_rowgroup_granular(codes),
         _ => false,
     }
@@ -43,6 +41,7 @@ pub(crate) fn dtype_is_fixed_width(dt: &DType) -> bool {
     }
 }
 
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn should_use_full_span(
     state: &LeaseState,
     bp: &Blueprint,
@@ -432,7 +431,9 @@ pub(crate) fn apply_dict_codes_filter(
             let full_dict = DictArray::try_new(codes_arr, values_arr)?.into_array();
             let dict_len = full_dict.len() as u64;
             if prev_rows.len() == dict_len && prev_rows.bounds() == Some(0..dict_len) {
-                state.col_cache.insert_full(target_slot, dict_len, full_dict);
+                state
+                    .col_cache
+                    .insert_full(target_slot, dict_len, full_dict);
             } else {
                 state.col_cache.insert_narrowed(
                     target_slot,
