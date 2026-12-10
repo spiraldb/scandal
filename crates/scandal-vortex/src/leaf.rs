@@ -326,7 +326,24 @@ impl LeafNode for VortexFlatLeaf {
         // - When filtered `codes.len() < values.len()` (e.g. 4,915 codes vs 10,000 FSST URLs),
         //   take compressed `values` BEFORE canonicalizing so FSST only decompresses active rows!
         // - Otherwise preserve `DictArray(canon_codes, canon_vals)` for `O(|values|)` pushdown.
-        if let Some(dict) = array.as_opt::<Dict>() {
+        let (ext_dtype, dict_opt) = if let Some(ext) =
+            array.as_opt::<vortex_array::arrays::Extension>()
+            && let Some(dict) = ext.storage_array().as_opt::<Dict>()
+        {
+            (Some(ext.ext_dtype().clone()), Some(dict.clone()))
+        } else {
+            (None, array.as_opt::<Dict>().cloned())
+        };
+        if let Some(dict) = dict_opt {
+            let wrap_ext = |inner: ArrayRef| -> ArrayRef {
+                match &ext_dtype {
+                    Some(ext_dt) => {
+                        vortex_array::arrays::ExtensionArray::new(ext_dt.clone(), inner)
+                            .into_array()
+                    }
+                    None => inner,
+                }
+            };
             let mut codes = dict.codes().clone();
             if self.row_window.start > 0 || self.row_window.end < self.full_row_count {
                 let lo = usize::try_from(self.row_window.start)
@@ -343,7 +360,9 @@ impl LeafNode for VortexFlatLeaf {
             // keep compressed `BitPacked` codes inside `DictArray` so Vortex's `Dict` kernel evaluates
             // predicates in O(|values|) + compressed `BitPacked` SIMD without unpacking codes!
             if self.defer_canonical && codes.len() >= dict.values().len() {
-                return DictArray::try_new(codes, dict.values().clone()).map(IntoArray::into_array);
+                return DictArray::try_new(codes, dict.values().clone())
+                    .map(IntoArray::into_array)
+                    .map(wrap_ext);
             }
             let mut exec_ctx = self.session.create_execution_ctx();
             let canon_codes = codes.execute::<Canonical>(&mut exec_ctx)?.into_array();
@@ -351,14 +370,17 @@ impl LeafNode for VortexFlatLeaf {
                 let taken = dict.values().take(canon_codes)?;
                 return taken
                     .execute::<Canonical>(&mut exec_ctx)
-                    .map(IntoArray::into_array);
+                    .map(IntoArray::into_array)
+                    .map(wrap_ext);
             }
             let canon_vals = dict
                 .values()
                 .clone()
                 .execute::<Canonical>(&mut exec_ctx)?
                 .into_array();
-            return DictArray::try_new(canon_codes, canon_vals).map(IntoArray::into_array);
+            return DictArray::try_new(canon_codes, canon_vals)
+                .map(IntoArray::into_array)
+                .map(wrap_ext);
         }
 
         if self.row_window.start > 0 || self.row_window.end < self.full_row_count {

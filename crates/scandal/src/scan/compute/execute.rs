@@ -200,9 +200,18 @@ impl ComputeWork {
                             let prev_rows = active_rows;
                             active_rows =
                                 narrow_active_rows(&prev_rows, &eval_mask, surv_eval_count);
-                            state
-                                .col_cache
-                                .narrow_rows(&prev_rows, &active_rows, &eval_mask);
+                            let mut live_cols = decode_cols.clone();
+                            for &next_c in &order[step + 1..] {
+                                if state.satisfaction.get(next_c).is_none_or(|s| !s.is_all()) {
+                                    live_cols = live_cols.union(&bp.conjuncts[next_c].filter_cols);
+                                }
+                            }
+                            state.col_cache.narrow_rows_live(
+                                &prev_rows,
+                                &active_rows,
+                                &eval_mask,
+                                |slot| live_cols.contains(FieldId(slot.0)),
+                            );
                             cache_remaining_filter_cols(
                                 &mut state,
                                 &runtime,
@@ -243,9 +252,18 @@ impl ComputeWork {
                         false
                     } else {
                         let keep_mask = subset_positional_mask(&active_rows, &new_active);
-                        state
-                            .col_cache
-                            .narrow_rows(&active_rows, &new_active, &keep_mask);
+                        let mut live_cols = decode_cols.clone();
+                        for &next_c in &order[step + 1..] {
+                            if state.satisfaction.get(next_c).is_none_or(|s| !s.is_all()) {
+                                live_cols = live_cols.union(&bp.conjuncts[next_c].filter_cols);
+                            }
+                        }
+                        state.col_cache.narrow_rows_live(
+                            &active_rows,
+                            &new_active,
+                            &keep_mask,
+                            |slot| live_cols.contains(FieldId(slot.0)),
+                        );
                         if !full_decoded_cols.is_empty() {
                             cache_remaining_filter_cols(
                                 &mut state,

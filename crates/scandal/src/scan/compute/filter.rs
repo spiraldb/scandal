@@ -165,24 +165,23 @@ pub(crate) fn apply_dict_codes_filter(
 ) -> VortexResult<bool> {
     let codes_arr = decode_column_plan(state, runtime, codes_plan, active_rows, bufs, exec_ctx)?;
     let len = codes_arr.len();
-    let val_bools = if let Some(gens) = &runtime.conjunct_dyn_gens
+    let val_mask = if let Some(gens) = &runtime.conjunct_dyn_gens
         && let Some(Some(cur_gen)) = gens.get(c_idx)
         && *cur_gen != cached.dyn_gen
     {
-        let fresh_mask = eval_dict_values_mask(
+        eval_dict_values_mask(
             &bp.conjuncts[c_idx],
             target_path,
             &cached.values_arr,
             exec_ctx,
-        )?;
-        BoolArray::new(fresh_mask.to_bit_buffer(), Validity::NonNullable).into_array()
+        )?
     } else {
-        cached.val_bools
+        cached
+            .val_bools
+            .execute::<BoolArray>(exec_ctx)?
+            .to_mask_fill_null_false(exec_ctx)?
     };
-    let row_bools = DictArray::try_new(codes_arr.clone(), val_bools)?.into_array();
-    let mut mask = row_bools
-        .execute::<BoolArray>(exec_ctx)?
-        .to_mask_fill_null_false(exec_ctx)?;
+    let mut mask = crate::kernel::eval_codes_mask(&codes_arr, &val_mask, exec_ctx)?;
     for val_plan in ancestor_validities {
         let anc_arr = decode_column_plan(state, runtime, val_plan, active_rows, bufs, exec_ctx)?;
         let anc_mask = anc_arr
@@ -218,7 +217,19 @@ pub(crate) fn apply_dict_codes_filter(
     if surv < len {
         let prev_rows = active_rows.clone();
         *active_rows = narrow_active_rows(&prev_rows, &mask, surv);
-        state.col_cache.narrow_rows(&prev_rows, active_rows, &mask);
+        let decode_cols_mask = bp.masks.decode_cols(bp.is_aggregate());
+        let mut live_cols = decode_cols_mask.clone();
+        for &next_c in &order[step + 1..] {
+            if state.satisfaction.get(next_c).is_none_or(|s| !s.is_all()) {
+                live_cols = live_cols.union(&bp.conjuncts[next_c].filter_cols);
+            }
+        }
+        state.col_cache.narrow_rows_live(
+            &prev_rows,
+            active_rows,
+            &mask,
+            |slot| live_cols.contains(FieldId(slot.0)),
+        );
         if still_needed && let Some(target_slot) = target_slot_opt {
             let filtered_codes = codes_arr.filter(mask)?;
             let mut values_arr = cached.values_arr;

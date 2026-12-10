@@ -82,10 +82,25 @@ impl ColumnCache {
     /// projected columns decoded by earlier filter steps remain warm across subsequent static and
     /// dynamic filter steps without re-decoding.
     pub fn narrow_rows(&mut self, prev_rows: &RowSet, next_rows: &RowSet, mask: &Mask) {
-        for bucket in self.entries.values_mut() {
+        self.narrow_rows_live(prev_rows, next_rows, mask, |_| true);
+    }
+
+    /// Narrows cached arrays keyed by `prev_rows` in-place to `next_rows` via `mask`, dropping
+    /// any slot where `is_live(slot)` returns `false` before filtering.
+    pub fn narrow_rows_live(
+        &mut self,
+        prev_rows: &RowSet,
+        next_rows: &RowSet,
+        mask: &Mask,
+        mut is_live: impl FnMut(SlotId) -> bool,
+    ) {
+        self.entries.retain(|&slot, bucket| {
+            if !is_live(slot) {
+                return false;
+            }
             if bucket.iter().any(|(r, _)| r == next_rows) {
                 bucket.retain(|(r, _)| r != prev_rows);
-                continue;
+                return true;
             }
             let mut narrowed = None;
             if let Some(pos) = bucket.iter().position(|(r, _)| r == prev_rows) {
@@ -99,7 +114,8 @@ impl ColumnCache {
             if let Some(filtered) = narrowed {
                 bucket.push((next_rows.clone(), filtered));
             }
-        }
+            !bucket.is_empty()
+        });
     }
 
     /// Clears all cached entries at the end of a morsel.

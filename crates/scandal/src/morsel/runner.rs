@@ -295,11 +295,24 @@ impl ConjunctEwmaTable {
     /// while proven no-ops (`100%` pass, `score = 1_000_000_000`) sink behind unseen conjuncts.
     #[must_use]
     pub fn ordered_conjuncts(&self, num_conjuncts: usize, shape_hash: u64) -> Vec<usize> {
+        self.ordered_conjuncts_with_priors(num_conjuncts, shape_hash, &[])
+    }
+
+    /// Like [`Self::ordered_conjuncts`], but uses per-conjunct structural cold-start priors
+    /// (`priors[id]`, falling back to `2_000`) when a conjunct has no EWMA observations yet.
+    #[must_use]
+    pub fn ordered_conjuncts_with_priors(
+        &self,
+        num_conjuncts: usize,
+        shape_hash: u64,
+        priors: &[u64],
+    ) -> Vec<usize> {
         const UNSEEN_PRIOR_SCORE: u64 = 2_000;
         let mut indices: Vec<usize> = (0..num_conjuncts).collect();
         indices.sort_by_key(|&id| {
+            let prior = priors.get(id).copied().unwrap_or(UNSEEN_PRIOR_SCORE);
             self.find_slot(id, shape_hash)
-                .map_or(UNSEEN_PRIOR_SCORE, |s| s.score.load(Ordering::Relaxed))
+                .map_or(prior, |s| s.score.load(Ordering::Relaxed))
         });
         indices
     }

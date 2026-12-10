@@ -9,6 +9,7 @@
 
 pub mod coalesce;
 pub mod cursor;
+pub mod dict_filter;
 pub mod evidence;
 pub mod gallop;
 pub mod key_runs;
@@ -21,6 +22,7 @@ pub mod row_set;
 
 pub use coalesce::{CoalesceCandidate, CoalesceConfig, CoalescedRead, Coalescer};
 pub use cursor::Cursor;
+pub use dict_filter::eval_codes_mask;
 pub use evidence::{ConjunctEvidence, DynamicFilter, Evidence, FilterSnapshot};
 pub use gallop::{ZoneGallop, ZoneKeySpan};
 pub use key_runs::{KeyRun, KeyRunEncoder};
