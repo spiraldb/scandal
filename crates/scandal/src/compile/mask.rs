@@ -705,6 +705,15 @@ pub fn apply_bound_rebound(array: ArrayRef, expr: &BoundExpression) -> VortexRes
     array.apply_bound(&bound)
 }
 
+/// Unconditionally rebinds `expr`'s root `DType` (and any nested `ListTransform` lambdas)
+/// onto `target_dtype` once at compile time.
+pub(crate) fn rebind_bound_expr_to_dtype(
+    expr: &BoundExpression,
+    target_dtype: &DType,
+) -> VortexResult<BoundExpression> {
+    rebind_bound_expr_inner(expr, target_dtype)
+}
+
 fn rebind_bound_expr_inner(
     expr: &BoundExpression,
     target_dtype: &DType,

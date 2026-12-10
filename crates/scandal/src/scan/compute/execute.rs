@@ -4,6 +4,7 @@ use std::sync::Arc;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::{BoolArray, ChunkedArray, StructArray};
 use vortex_array::builtins::ArrayBuiltins;
+use vortex_array::dtype::{DType, Field};
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
@@ -11,16 +12,17 @@ use vortex_error::{VortexResult, vortex_bail};
 use vortex_mask::Mask;
 
 use crate::compile::Blueprint;
-use crate::plan::{ConjunctSatisfaction, FieldId, FieldMask, RowSet};
+use crate::plan::{ConjunctSatisfaction, FieldId, FieldMask, FieldMaskOps, Plan, ReadBuffers, RowSet};
 use crate::scan::group_by::group_by_field_names;
 use crate::scan::unnest::{eval_unnest_elem_filter, execute_unnest_decode, resolve_unnest_offsets};
 
 use super::{
     CachedDictFilter, ComputeKind, ComputeOutcome, ComputeResult, ComputeWork, ComputeWorkInner,
-    DecodedOutput, DictValuesKey, LeaseState, PlanPath, apply_dict_codes_filter,
+    DecodedOutput, DictValuesKey, LeaseRuntime, LeaseState, PlanPath, apply_dict_codes_filter,
     cache_remaining_filter_cols, compute_live_slots, decode_column_plan, decode_plan_at_plan_path,
     eval_conjunct_mask, eval_dict_values_mask, execute_decode_lease, narrow_active_rows,
-    plan_dtype, resolve_ready_lists, resolve_ready_lists_at_plan_path, subset_positional_mask,
+    plan_dtype, resolve_ready_lists, resolve_ready_lists_at_plan_path, should_use_full_span,
+    subset_positional_mask,
 };
 
 impl ComputeWork {

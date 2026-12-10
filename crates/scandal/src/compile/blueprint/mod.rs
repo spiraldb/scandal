@@ -490,7 +490,7 @@ impl Blueprint {
         let mut names = Vec::with_capacity(col_ids.len());
         let mut fields = Vec::with_capacity(col_ids.len());
         for &col_id in col_ids {
-            let idx = usize::from(col_id);
+            let idx = col_id.0;
             let name = sf.names().get(idx)?.clone();
             let field_dt = sf.field_by_index(idx)?;
             names.push(name);
@@ -501,7 +501,7 @@ impl Blueprint {
             vortex_array::dtype::StructFields::new(field_names.clone(), fields),
             *nullability,
         );
-        let bound = eval.unbind().bind(&sub_dt).ok()?;
+        let bound = crate::compile::mask::rebind_bound_expr_to_dtype(eval, &sub_dt).ok()?;
         Some(CompiledSubStructExpr {
             col_ids: Arc::from(col_ids),
             field_names,

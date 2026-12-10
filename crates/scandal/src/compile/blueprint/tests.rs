@@ -301,7 +301,7 @@ fn fuses_same_column_conjunctive_ranges_q6_and_3vl_float_date_parity() -> Vortex
 
 #[test]
 fn conjunct_priors_rank_q6_and_q12_tight_before_open_and_multicolumn() -> VortexResult<()> {
-    use vortex_array::expr::{and, eq, gt_eq, lt, or};
+    use crate::plan::{eq, lt};
 
     let st_dt = DType::Struct(
         StructFields::new(

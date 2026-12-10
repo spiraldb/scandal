@@ -1,6 +1,7 @@
 //! Static & dynamic filter stepping, dictionary pushdown cache, and pre-filter evidence waves.
 
 use super::*;
+use crate::scan::compute::should_use_full_span;
 
 impl Worker {
     pub(super) fn lookup_dict_filter_cache(
@@ -1193,8 +1194,14 @@ impl Worker {
             .len()
             .saturating_mul(8)
             .saturating_mul(remaining_cols);
+        let step_sel_ppm = observed_ppms
+            .first()
+            .copied()
+            .flatten()
+            .unwrap_or(500_000);
         if self.late_mat_gate.mode == crate::kernel::LateMaterializationMode::Adaptive
             && profile.rtt_ns < self.late_mat_gate.min_rtt_ns_for_fusion
+            && remaining_conjuncts == 0
             && self
                 .late_mat_gate
                 .should_short_circuit_nvme(&profile, remaining_bytes, row_sel_ppm)
@@ -1447,10 +1454,10 @@ impl Worker {
                     )
                     .should_fuse()
                     || self.late_mat_gate.should_fuse_filter_reads(
-                        row_sel_ppm,
+                        step_sel_ppm,
                         true,
                         filter_extra_bytes,
-                        pipelined_morsels,
+                        usize::try_from(pipelined_morsels).unwrap_or(usize::MAX),
                         headroom_bytes,
                     ))
             {

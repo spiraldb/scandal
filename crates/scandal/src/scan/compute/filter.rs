@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use vortex_array::arrays::bool::BoolArrayExt;
-use vortex_array::arrays::dict::Dict;
-use vortex_array::arrays::extension::Extension;
+use vortex_array::arrays::dict::{Dict, DictArraySlotsExt};
+use vortex_array::arrays::extension::{Extension, ExtensionArrayExt};
 use vortex_array::arrays::{BoolArray, ConstantArray, DictArray, ExtensionArray, StructArray};
 use vortex_array::dtype::{DType, FieldNames, FieldPath};
 use vortex_array::scalar::Scalar;
@@ -12,7 +12,7 @@ use vortex_error::VortexResult;
 use vortex_expr::ArrayExprExt;
 use vortex_mask::Mask;
 
-use crate::compile::{Blueprint, CompiledConjunct, DictPushdown, apply_bound_rebound};
+use crate::compile::{Blueprint, CompiledConjunct, DictPushdownEligibility, apply_bound_rebound};
 use crate::morsel::CanonicalSlots;
 use crate::plan::{
     ColMask, ConjunctSatisfaction, FieldId, FieldMask, FieldMaskOps, Plan, ReadBuffers, RowSet,
@@ -211,7 +211,7 @@ pub(crate) fn eval_conjunct_mask(
         && let Some((col_id, col_expr)) = &conjunct.single_col_expr
         && let Some((_, col_arr)) = cols.iter().find(|(id, _)| id == col_id)
     {
-        if matches!(conjunct.dict_pushdown, DictPushdown::Eligible(_)) {
+        if matches!(conjunct.dict_pushdown, DictPushdownEligibility::Eligible(_)) {
             let dict_info = if let Some(d) = col_arr.as_opt::<Dict>() {
                 Some((d.codes().clone(), d.values().clone(), None))
             } else if let Some(ext) = col_arr.as_opt::<Extension>()

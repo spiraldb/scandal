@@ -1,5 +1,7 @@
 //! `ZoneStats` helper and `CompiledConjunct` descriptor for Stage-1 compilation.
 
+use std::sync::Arc;
+
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::fns::all_nan::AllNan;
 use vortex_array::aggregate_fn::fns::all_non_nan::AllNonNan;

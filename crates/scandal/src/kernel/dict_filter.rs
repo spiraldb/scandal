@@ -308,7 +308,7 @@ mod tests {
     #[test]
     fn branchless_lut_handles_oob_codes() {
         let val_bits = BitBuffer::from_iter([true, false, true, false]);
-        let got_u8 = eval_u8_codes(&[0, 1, 2, 3, 4, 64, 255], &val_bits, 4);
+        let got_u8 = eval_unsigned_codes(&[0_u8, 1, 2, 3, 4, 64, 255], &val_bits, 4);
         let got: Vec<bool> = (0..7).map(|i| got_u8.value(i)).collect();
         assert_eq!(got, vec![true, false, true, false, false, false, false]);
     }

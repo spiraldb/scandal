@@ -334,7 +334,7 @@ impl RowSet {
                 match mask.bit_buffer() {
                     AllOr::All => true,
                     AllOr::None => false,
-                    AllOr::Some(bits) => bits.slice(rel_lo..rel_hi).true_count() > 0,
+                    AllOr::Some(bits) => bits.slice(rel_lo..rel_hi).set_indices().next().is_some(),
                 }
             }
             Self::Indices(idx) => {
@@ -480,48 +480,6 @@ impl RowSet {
         }
     }
 
-    /// Returns `true` iff `self` contains at least one row `r` with `span.start <= r < span.end`.
-    ///
-    /// Executes with zero heap allocations across all `RowSet` variants.
-    #[must_use]
-    pub fn overlaps_range(&self, span: Range<u64>) -> bool {
-        if span.start >= span.end {
-            return false;
-        }
-        match self {
-            Self::Empty => false,
-            Self::Range(r) => r.start < span.end && span.start < r.end,
-            Self::Runs(runs) => {
-                let pos = runs.partition_point(|r| r.end <= span.start);
-                runs.get(pos).is_some_and(|r| r.start < span.end)
-            }
-            Self::Bitmap { base, mask } => {
-                let end = base.saturating_add(mask.len() as u64);
-                let lo = span.start.max(*base);
-                let hi = span.end.min(end);
-                if lo >= hi {
-                    return false;
-                }
-                let Ok(rel_lo) = usize::try_from(lo - base) else {
-                    return false;
-                };
-                let Ok(rel_hi) = usize::try_from(hi - base) else {
-                    return false;
-                };
-                match mask.bit_buffer() {
-                    AllOr::All => true,
-                    AllOr::None => false,
-                    AllOr::Some(bits) => bits.slice(rel_lo..rel_hi).true_count() > 0,
-                }
-            }
-            Self::Indices(idx) => {
-                let pos = idx.partition_point(|&v| v < span.start);
-                idx.get(pos).is_some_and(|&v| v < span.end)
-            }
-            Self::Roaring(rb) => rb.range_cardinality(span) > 0,
-        }
-    }
-
     /// Computes the set intersection `self ∩ other`.
     #[must_use]
     pub fn intersect(&self, other: &Self) -> Self {
@@ -626,48 +584,6 @@ impl RowSet {
                 }
                 Self::from_roaring(&self.to_roaring() | &other.to_roaring())
             }
-        }
-    }
-
-    /// Returns `true` iff `self` contains at least one row `r` with `span.start <= r < span.end`.
-    ///
-    /// Executes with zero heap allocations across all `RowSet` variants.
-    #[must_use]
-    pub fn overlaps_range(&self, span: Range<u64>) -> bool {
-        if span.start >= span.end {
-            return false;
-        }
-        match self {
-            Self::Empty => false,
-            Self::Range(r) => r.start < span.end && span.start < r.end,
-            Self::Runs(runs) => {
-                let pos = runs.partition_point(|r| r.end <= span.start);
-                runs.get(pos).is_some_and(|r| r.start < span.end)
-            }
-            Self::Bitmap { base, mask } => {
-                let end = base.saturating_add(mask.len() as u64);
-                let lo = span.start.max(*base);
-                let hi = span.end.min(end);
-                if lo >= hi {
-                    return false;
-                }
-                let Ok(rel_lo) = usize::try_from(lo - base) else {
-                    return false;
-                };
-                let Ok(rel_hi) = usize::try_from(hi - base) else {
-                    return false;
-                };
-                match mask.bit_buffer() {
-                    AllOr::All => true,
-                    AllOr::None => false,
-                    AllOr::Some(bits) => bits.slice(rel_lo..rel_hi).true_count() > 0,
-                }
-            }
-            Self::Indices(idx) => {
-                let pos = idx.partition_point(|&v| v < span.start);
-                idx.get(pos).is_some_and(|&v| v < span.end)
-            }
-            Self::Roaring(rb) => rb.range_cardinality(span) > 0,
         }
     }
 
@@ -816,48 +732,6 @@ impl RowSet {
         }
     }
 
-    /// Returns `true` iff `self` contains at least one row `r` with `span.start <= r < span.end`.
-    ///
-    /// Executes with zero heap allocations across all `RowSet` variants.
-    #[must_use]
-    pub fn overlaps_range(&self, span: Range<u64>) -> bool {
-        if span.start >= span.end {
-            return false;
-        }
-        match self {
-            Self::Empty => false,
-            Self::Range(r) => r.start < span.end && span.start < r.end,
-            Self::Runs(runs) => {
-                let pos = runs.partition_point(|r| r.end <= span.start);
-                runs.get(pos).is_some_and(|r| r.start < span.end)
-            }
-            Self::Bitmap { base, mask } => {
-                let end = base.saturating_add(mask.len() as u64);
-                let lo = span.start.max(*base);
-                let hi = span.end.min(end);
-                if lo >= hi {
-                    return false;
-                }
-                let Ok(rel_lo) = usize::try_from(lo - base) else {
-                    return false;
-                };
-                let Ok(rel_hi) = usize::try_from(hi - base) else {
-                    return false;
-                };
-                match mask.bit_buffer() {
-                    AllOr::All => true,
-                    AllOr::None => false,
-                    AllOr::Some(bits) => bits.slice(rel_lo..rel_hi).true_count() > 0,
-                }
-            }
-            Self::Indices(idx) => {
-                let pos = idx.partition_point(|&v| v < span.start);
-                idx.get(pos).is_some_and(|&v| v < span.end)
-            }
-            Self::Roaring(rb) => rb.range_cardinality(span) > 0,
-        }
-    }
-
     fn is_run_like(&self) -> bool {
         matches!(self, Self::Empty | Self::Range(_) | Self::Runs(_))
     }
@@ -942,48 +816,6 @@ impl RowSet {
                     Self::from_sorted_unique_indices(idx[s..e].to_vec())
                 }
             }
-        }
-    }
-
-    /// Returns `true` iff `self` contains at least one row `r` with `span.start <= r < span.end`.
-    ///
-    /// Executes with zero heap allocations across all `RowSet` variants.
-    #[must_use]
-    pub fn overlaps_range(&self, span: Range<u64>) -> bool {
-        if span.start >= span.end {
-            return false;
-        }
-        match self {
-            Self::Empty => false,
-            Self::Range(r) => r.start < span.end && span.start < r.end,
-            Self::Runs(runs) => {
-                let pos = runs.partition_point(|r| r.end <= span.start);
-                runs.get(pos).is_some_and(|r| r.start < span.end)
-            }
-            Self::Bitmap { base, mask } => {
-                let end = base.saturating_add(mask.len() as u64);
-                let lo = span.start.max(*base);
-                let hi = span.end.min(end);
-                if lo >= hi {
-                    return false;
-                }
-                let Ok(rel_lo) = usize::try_from(lo - base) else {
-                    return false;
-                };
-                let Ok(rel_hi) = usize::try_from(hi - base) else {
-                    return false;
-                };
-                match mask.bit_buffer() {
-                    AllOr::All => true,
-                    AllOr::None => false,
-                    AllOr::Some(bits) => bits.slice(rel_lo..rel_hi).true_count() > 0,
-                }
-            }
-            Self::Indices(idx) => {
-                let pos = idx.partition_point(|&v| v < span.start);
-                idx.get(pos).is_some_and(|&v| v < span.end)
-            }
-            Self::Roaring(rb) => rb.range_cardinality(span) > 0,
         }
     }
 
@@ -1599,48 +1431,6 @@ impl RowSet {
             }
         }
     }
-
-    /// Returns `true` iff `self` contains at least one row `r` with `span.start <= r < span.end`.
-    ///
-    /// Executes with zero heap allocations across all `RowSet` variants.
-    #[must_use]
-    pub fn overlaps_range(&self, span: Range<u64>) -> bool {
-        if span.start >= span.end {
-            return false;
-        }
-        match self {
-            Self::Empty => false,
-            Self::Range(r) => r.start < span.end && span.start < r.end,
-            Self::Runs(runs) => {
-                let pos = runs.partition_point(|r| r.end <= span.start);
-                runs.get(pos).is_some_and(|r| r.start < span.end)
-            }
-            Self::Bitmap { base, mask } => {
-                let end = base.saturating_add(mask.len() as u64);
-                let lo = span.start.max(*base);
-                let hi = span.end.min(end);
-                if lo >= hi {
-                    return false;
-                }
-                let Ok(rel_lo) = usize::try_from(lo - base) else {
-                    return false;
-                };
-                let Ok(rel_hi) = usize::try_from(hi - base) else {
-                    return false;
-                };
-                match mask.bit_buffer() {
-                    AllOr::All => true,
-                    AllOr::None => false,
-                    AllOr::Some(bits) => bits.slice(rel_lo..rel_hi).true_count() > 0,
-                }
-            }
-            Self::Indices(idx) => {
-                let pos = idx.partition_point(|&v| v < span.start);
-                idx.get(pos).is_some_and(|&v| v < span.end)
-            }
-            Self::Roaring(rb) => rb.range_cardinality(span) > 0,
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1716,48 +1506,6 @@ mod tests {
         }
     }
 
-    /// Returns `true` iff `self` contains at least one row `r` with `span.start <= r < span.end`.
-    ///
-    /// Executes with zero heap allocations across all `RowSet` variants.
-    #[must_use]
-    pub fn overlaps_range(&self, span: Range<u64>) -> bool {
-        if span.start >= span.end {
-            return false;
-        }
-        match self {
-            Self::Empty => false,
-            Self::Range(r) => r.start < span.end && span.start < r.end,
-            Self::Runs(runs) => {
-                let pos = runs.partition_point(|r| r.end <= span.start);
-                runs.get(pos).is_some_and(|r| r.start < span.end)
-            }
-            Self::Bitmap { base, mask } => {
-                let end = base.saturating_add(mask.len() as u64);
-                let lo = span.start.max(*base);
-                let hi = span.end.min(end);
-                if lo >= hi {
-                    return false;
-                }
-                let Ok(rel_lo) = usize::try_from(lo - base) else {
-                    return false;
-                };
-                let Ok(rel_hi) = usize::try_from(hi - base) else {
-                    return false;
-                };
-                match mask.bit_buffer() {
-                    AllOr::All => true,
-                    AllOr::None => false,
-                    AllOr::Some(bits) => bits.slice(rel_lo..rel_hi).true_count() > 0,
-                }
-            }
-            Self::Indices(idx) => {
-                let pos = idx.partition_point(|&v| v < span.start);
-                idx.get(pos).is_some_and(|&v| v < span.end)
-            }
-            Self::Roaring(rb) => rb.range_cardinality(span) > 0,
-        }
-    }
-
     #[test]
     fn differential_selectivities_and_variants() {
         // Selectivities: 0%, 0.1% (10/10_000), 50% (5_000/10_000), 99.9% (9_990/10_000), 100%
@@ -1781,48 +1529,6 @@ mod tests {
                     assert_matches_oracle(&rsa.difference(&rsb), &expected_diff, universe);
                 }
             }
-        }
-    }
-
-    /// Returns `true` iff `self` contains at least one row `r` with `span.start <= r < span.end`.
-    ///
-    /// Executes with zero heap allocations across all `RowSet` variants.
-    #[must_use]
-    pub fn overlaps_range(&self, span: Range<u64>) -> bool {
-        if span.start >= span.end {
-            return false;
-        }
-        match self {
-            Self::Empty => false,
-            Self::Range(r) => r.start < span.end && span.start < r.end,
-            Self::Runs(runs) => {
-                let pos = runs.partition_point(|r| r.end <= span.start);
-                runs.get(pos).is_some_and(|r| r.start < span.end)
-            }
-            Self::Bitmap { base, mask } => {
-                let end = base.saturating_add(mask.len() as u64);
-                let lo = span.start.max(*base);
-                let hi = span.end.min(end);
-                if lo >= hi {
-                    return false;
-                }
-                let Ok(rel_lo) = usize::try_from(lo - base) else {
-                    return false;
-                };
-                let Ok(rel_hi) = usize::try_from(hi - base) else {
-                    return false;
-                };
-                match mask.bit_buffer() {
-                    AllOr::All => true,
-                    AllOr::None => false,
-                    AllOr::Some(bits) => bits.slice(rel_lo..rel_hi).true_count() > 0,
-                }
-            }
-            Self::Indices(idx) => {
-                let pos = idx.partition_point(|&v| v < span.start);
-                idx.get(pos).is_some_and(|&v| v < span.end)
-            }
-            Self::Roaring(rb) => rb.range_cardinality(span) > 0,
         }
     }
 
@@ -1866,48 +1572,6 @@ mod tests {
             for i in 0..8_192usize {
                 assert_eq!(m.value(i), i % 2 == 0 || i == 8_191);
             }
-        }
-    }
-
-    /// Returns `true` iff `self` contains at least one row `r` with `span.start <= r < span.end`.
-    ///
-    /// Executes with zero heap allocations across all `RowSet` variants.
-    #[must_use]
-    pub fn overlaps_range(&self, span: Range<u64>) -> bool {
-        if span.start >= span.end {
-            return false;
-        }
-        match self {
-            Self::Empty => false,
-            Self::Range(r) => r.start < span.end && span.start < r.end,
-            Self::Runs(runs) => {
-                let pos = runs.partition_point(|r| r.end <= span.start);
-                runs.get(pos).is_some_and(|r| r.start < span.end)
-            }
-            Self::Bitmap { base, mask } => {
-                let end = base.saturating_add(mask.len() as u64);
-                let lo = span.start.max(*base);
-                let hi = span.end.min(end);
-                if lo >= hi {
-                    return false;
-                }
-                let Ok(rel_lo) = usize::try_from(lo - base) else {
-                    return false;
-                };
-                let Ok(rel_hi) = usize::try_from(hi - base) else {
-                    return false;
-                };
-                match mask.bit_buffer() {
-                    AllOr::All => true,
-                    AllOr::None => false,
-                    AllOr::Some(bits) => bits.slice(rel_lo..rel_hi).true_count() > 0,
-                }
-            }
-            Self::Indices(idx) => {
-                let pos = idx.partition_point(|&v| v < span.start);
-                idx.get(pos).is_some_and(|&v| v < span.end)
-            }
-            Self::Roaring(rb) => rb.range_cardinality(span) > 0,
         }
     }
 
@@ -1973,13 +1637,11 @@ mod tests {
             span.start < span.end && rows.iter().any(|&r| span.start <= r && r < span.end)
         };
 
-        // Empty
         let empty = RowSet::empty();
         assert!(!empty.overlaps_range(0..100));
         assert!(!empty.overlaps_range(10..10));
         assert!(!empty.overlaps_range(20..10));
 
-        // Range
         let range_rs = RowSet::from_range(50..120);
         for (s, e) in [
             (0, 0),
@@ -1998,8 +1660,7 @@ mod tests {
             );
         }
 
-        // Runs
-        let runs_rs = RowSet::from_runs(vec![10..20, 40..45, 100..200]);
+        let runs_rs = RowSet::Runs(Arc::from(vec![10..20, 40..45, 100..200]));
         let runs_rows: Vec<u64> = (10..20).chain(40..45).chain(100..200).collect();
         for s in [0, 9, 10, 19, 20, 39, 40, 44, 45, 99, 100, 199, 200] {
             for len in [0, 1, 2, 15, 100] {
@@ -2012,9 +1673,8 @@ mod tests {
             }
         }
 
-        // Indices
         let idx_rows = vec![3, 17, 63, 64, 65, 127, 128, 500];
-        let idx_rs = RowSet::from_sorted_indices(idx_rows.clone());
+        let idx_rs = RowSet::from_indices(idx_rows.clone());
         for s in [0, 3, 4, 17, 62, 63, 64, 65, 66, 127, 128, 129, 499, 500, 501] {
             for len in [0, 1, 2, 64, 200] {
                 let span = s..(s + len);
@@ -2026,7 +1686,6 @@ mod tests {
             }
         }
 
-        // Roaring
         let mut rb = RoaringTreemap::new();
         for &r in &[0_u64, 1, 63, 64, 65, 127, 128, 70_000, u64::from(u32::MAX) + 5] {
             rb.insert(r);
@@ -2055,8 +1714,6 @@ mod tests {
             );
         }
 
-        // Bitmap across selectivities (0%, 0.1%, 15%, 50%, 99.9%, 100%), non-zero offset,
-        // and unaligned bit boundaries (0, 1, 7, 63, 64, 65, 127, 128).
         let n = 2048usize;
         let base = 1_000_u64;
         for selectivity_permille in [0usize, 1, 150, 500, 999, 1000] {
@@ -2088,7 +1745,6 @@ mod tests {
                     );
                 }
             }
-            // Out-of-bounds spans before base and after base + n
             assert!(!bm_rs.overlaps_range(0..base));
             assert!(!bm_rs.overlaps_range((base + n as u64)..(base + n as u64 + 100)));
         }

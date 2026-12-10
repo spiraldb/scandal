@@ -305,7 +305,7 @@ mod tests {
     #[test]
     fn lazy_compaction_defers_filter_until_materialize() {
         let mut cache = ColumnCache::new();
-        let slot = SlotId::new(1);
+        let slot = SlotId(1);
         let arr = PrimitiveArray::from_iter([10i32, 20, 30, 40, 50, 60]).into_array();
         cache.insert_full(slot, 6, arr);
 
@@ -328,7 +328,7 @@ mod tests {
         assert_eq!(mat.len(), 2);
 
         // Narrowed entry with pending masks composes on materialize and caches compacted result.
-        let slot2 = SlotId::new(2);
+        let slot2 = SlotId(2);
         let arr2 = PrimitiveArray::from_iter([100i32, 200, 300, 400]).into_array();
         cache.insert_narrowed(slot2, r1.clone(), arr2, smallvec![m2], r2.clone());
         let mat2 = cache
