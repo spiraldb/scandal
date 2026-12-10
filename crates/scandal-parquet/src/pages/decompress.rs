@@ -25,9 +25,9 @@ use super::buffer_pool::PageBufferPool;
 #[derive(Debug, Default)]
 pub struct PageRangePlanner;
 
-// TODO: switch to RowSet::overlaps_range at merge
+#[inline]
 pub(crate) fn row_set_overlaps_range(rows: &RowSet, span: Range<u64>) -> bool {
-    rows.slice_to_mask(span).is_some()
+    rows.overlaps_range(span)
 }
 
 impl PageRangePlanner {
