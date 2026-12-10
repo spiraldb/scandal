@@ -253,6 +253,14 @@ impl IoScheduler {
                                         requeue = true;
                                         break;
                                     }
+                                    Err(_)
+                                        if self.in_flight_reads.0.load(Ordering::Acquire) > 0
+                                            || budget.in_use_bytes() > 0 =>
+                                    {
+                                        demand.seeds[prio as usize].push_front((seq, seed_key));
+                                        requeue = true;
+                                        break;
+                                    }
                                     Err(err) => {
                                         let shared_err: SharedVortexResult<BufferHandle> =
                                             Err(Arc::new(err));
@@ -288,6 +296,14 @@ impl IoScheduler {
                                 continue;
                             }
                             Ok(false) => {
+                                demand.seeds[prio as usize].push_front((seq, seed_key));
+                                requeue = true;
+                                break;
+                            }
+                            Err(_)
+                                if self.in_flight_reads.0.load(Ordering::Acquire) > 0
+                                    || budget.in_use_bytes() > 0 =>
+                            {
                                 demand.seeds[prio as usize].push_front((seq, seed_key));
                                 requeue = true;
                                 break;

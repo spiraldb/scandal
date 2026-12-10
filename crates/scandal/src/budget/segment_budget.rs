@@ -130,10 +130,11 @@ impl DevicePool {
 type AuxCacheEvictor = Arc<dyn Fn(usize) -> usize + Send + Sync>;
 
 const ACCOUNTANT_QUANTUM: usize = 4 * 1024 * 1024;
+const MIN_QUANTUM_CAPACITY: usize = 32 * 1024 * 1024;
 
 #[inline]
 const fn accountant_quantum_for(capacity_bytes: usize) -> usize {
-    if capacity_bytes >= ACCOUNTANT_QUANTUM {
+    if capacity_bytes >= MIN_QUANTUM_CAPACITY && capacity_bytes < usize::MAX {
         ACCOUNTANT_QUANTUM
     } else {
         1
@@ -578,15 +579,7 @@ impl SegmentBudget {
 
         let mut last_acc_err = None;
         match self.try_reserve_within_cap_checked(bytes, self.inner.capacity_bytes) {
-            Ok(Some(accounted)) => {
-                if accounted {
-                    self.inner
-                        .accounted_raw_bytes
-                        .0
-                        .fetch_add(bytes, Ordering::AcqRel);
-                }
-                return Ok(true);
-            }
+            Ok(Some(_)) => return Ok(true),
             Ok(None) => {}
             Err(e) => last_acc_err = Some(e),
         }
@@ -600,15 +593,7 @@ impl SegmentBudget {
                 .max(bytes);
             let _ = self.evict_lru_cache(needed.min(cache_held));
             match self.try_reserve_within_cap_checked(bytes, self.inner.capacity_bytes) {
-                Ok(Some(accounted)) => {
-                    if accounted {
-                        self.inner
-                            .accounted_raw_bytes
-                            .0
-                            .fetch_add(bytes, Ordering::AcqRel);
-                    }
-                    return Ok(true);
-                }
+                Ok(Some(_)) => return Ok(true),
                 Ok(None) => {}
                 Err(e) => last_acc_err = Some(e),
             }
@@ -617,15 +602,7 @@ impl SegmentBudget {
         if last_acc_err.is_some() && self.evict_aux_cache(bytes) > 0 {
             last_acc_err = None;
             match self.try_reserve_within_cap_checked(bytes, self.inner.capacity_bytes) {
-                Ok(Some(accounted)) => {
-                    if accounted {
-                        self.inner
-                            .accounted_raw_bytes
-                            .0
-                            .fetch_add(bytes, Ordering::AcqRel);
-                    }
-                    return Ok(true);
-                }
+                Ok(Some(_)) => return Ok(true),
                 Ok(None) => {}
                 Err(e) => last_acc_err = Some(e),
             }
