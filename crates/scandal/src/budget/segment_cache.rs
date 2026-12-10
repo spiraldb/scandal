@@ -4,10 +4,10 @@ use std::fmt;
 use std::hash::BuildHasher;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use hashbrown::HashMap;
-use parking_lot::Mutex;
+use parking_lot::RwLock;
 use rustc_hash::FxBuildHasher;
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::{Alignment, ByteBuffer};
@@ -137,6 +137,7 @@ struct CacheNode {
     key: CacheKey,
     buffer: BufferHandle,
     byte_len: usize,
+    accessed: AtomicBool,
     prev: u32,
     next: u32,
 }
@@ -215,13 +216,13 @@ impl LruArena {
         Some(node)
     }
 
-    fn get(&mut self, key: &CacheKey) -> Option<BufferHandle> {
+    fn get(&self, key: &CacheKey) -> Option<BufferHandle> {
         let idx = *self.index.get(key)?;
-        if idx != self.head {
-            self.detach_node(idx);
-            self.attach_front(idx);
+        let node = self.nodes[idx as usize].as_ref()?;
+        if !node.accessed.load(Ordering::Relaxed) {
+            node.accessed.store(true, Ordering::Relaxed);
         }
-        self.nodes[idx as usize].as_ref().map(|n| n.buffer.clone())
+        Some(node.buffer.clone())
     }
 
     /// Inserts `buffer` (already detached) and returns `(added_bytes, replaced_bytes)`.
@@ -238,6 +239,7 @@ impl LruArena {
             if let Some(node) = self.nodes[existing_idx as usize].as_mut() {
                 node.buffer = buffer;
                 node.byte_len = byte_len;
+                *node.accessed.get_mut() = true;
             }
             self.cached_bytes = self
                 .cached_bytes
@@ -255,6 +257,7 @@ impl LruArena {
                 key,
                 buffer,
                 byte_len,
+                accessed: AtomicBool::new(false),
                 prev: NONE_IDX,
                 next: NONE_IDX,
             });
@@ -267,6 +270,7 @@ impl LruArena {
                 key,
                 buffer,
                 byte_len,
+                accessed: AtomicBool::new(false),
                 prev: NONE_IDX,
                 next: NONE_IDX,
             }));
@@ -286,6 +290,16 @@ impl LruArena {
         let mut reclaimed = 0usize;
         while reclaimed < target_reclaim && self.tail != NONE_IDX {
             let victim = self.tail;
+            if let Some(node) = self.nodes[victim as usize].as_mut()
+                && *node.accessed.get_mut()
+            {
+                *node.accessed.get_mut() = false;
+                if victim != self.head {
+                    self.detach_node(victim);
+                    self.attach_front(victim);
+                }
+                continue;
+            }
             if let Some(node) = self.remove_idx(victim) {
                 reclaimed = reclaimed.saturating_add(node.byte_len);
                 dropped_out.push(node.buffer);
@@ -301,7 +315,7 @@ const DEFAULT_SHARDS: usize = 64;
 
 #[repr(align(64))]
 struct CacheShard {
-    arena: Mutex<LruArena>,
+    arena: RwLock<LruArena>,
 }
 
 /// Intrusive-arena $O(1)$ sharded LRU cache of detached raw segments (`R3`, `R4`, `S9`).
@@ -349,7 +363,7 @@ impl SegmentCache {
         let num_shards = num_shards.clamp(1, DEFAULT_SHARDS).next_power_of_two();
         let shards = (0..num_shards)
             .map(|_| CacheShard {
-                arena: Mutex::new(LruArena::new(max_single_segment_bytes)),
+                arena: RwLock::new(LruArena::new(max_single_segment_bytes)),
             })
             .collect::<Vec<_>>()
             .into_boxed_slice();
@@ -376,7 +390,7 @@ impl SegmentCache {
         self.inner
             .shards
             .iter()
-            .map(|s| s.arena.lock().index.len())
+            .map(|s| s.arena.read().index.len())
             .sum()
     }
 
@@ -390,7 +404,7 @@ impl SegmentCache {
     #[must_use]
     pub fn get(&self, key: &CacheKey) -> Option<BufferHandle> {
         let idx = self.inner.shard_idx(key);
-        self.inner.shards[idx].arena.lock().get(key)
+        self.inner.shards[idx].arena.read().get(key)
     }
 
     /// Inserts a slice or buffer originating from `parent_len` bytes, detaching first if
@@ -404,7 +418,7 @@ impl SegmentCache {
         let detached = DetachPolicy::ensure_detached(buffer, parent_len);
         let idx = self.inner.shard_idx(&key);
         let (added, replaced) = {
-            let mut guard = self.inner.shards[idx].arena.lock();
+            let mut guard = self.inner.shards[idx].arena.write();
             let (added, replaced) = guard.insert(key, detached);
             if added > replaced {
                 self.inner
@@ -437,7 +451,7 @@ impl SegmentCache {
             let remaining = target_reclaim - reclaimed;
             let idx = (start + offset) & self.inner.shard_mask;
             let r = {
-                let mut guard = self.inner.shards[idx].arena.lock();
+                let mut guard = self.inner.shards[idx].arena.write();
                 let r = guard.evict_bytes(remaining, &mut dropped);
                 if r > 0 {
                     self.inner
@@ -456,7 +470,7 @@ impl SegmentCache {
     /// Removes a specific cached key, returning its byte length if present.
     pub fn remove(&self, key: &CacheKey) -> usize {
         let idx = self.inner.shard_idx(key);
-        let mut guard = self.inner.shards[idx].arena.lock();
+        let mut guard = self.inner.shards[idx].arena.write();
         let removed_buf = guard
             .index
             .get(key)
