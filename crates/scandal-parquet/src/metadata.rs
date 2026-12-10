@@ -1044,18 +1044,26 @@ impl ParquetMetadataLoader {
             return Ok((base_meta, schema_map, surviving_rgs));
         }
 
-        if conjuncts.is_empty() && extra_indexed_cols.is_empty() && surviving_rgs.len() >= 16 {
-            const TARGET_MORSEL_UNCOMPRESSED_BYTES: i64 = 8 * 1024 * 1024;
-            let needs_byte_split = surviving_rgs.iter().any(|&rg_idx| {
-                let rg = base_meta.row_group(rg_idx);
-                let proj_bytes: i64 = offset_leaves
-                    .iter()
-                    .filter(|&&c| c < rg.num_columns())
-                    .map(|&c| rg.column(c).uncompressed_size())
-                    .sum();
-                proj_bytes > TARGET_MORSEL_UNCOMPRESSED_BYTES
-            });
-            if !needs_byte_split {
+        if conjuncts.is_empty() && extra_indexed_cols.is_empty() {
+            let col_ids;
+            let referenced_cols = match cols.indices() {
+                Some(ids) => ids,
+                None => {
+                    col_ids = (0..parquet_schema.num_columns())
+                        .map(FieldId)
+                        .collect::<Vec<_>>();
+                    &col_ids
+                }
+            };
+            if surviving_rgs.len() >= ParquetPlanBuilder::DEFAULT_EXPECTED_WORKERS.clamp(16, 64)
+                && ParquetPlanBuilder::can_skip_offset_index(
+                    &base_meta,
+                    &schema_map,
+                    referenced_cols,
+                    ParquetPlanBuilder::DEFAULT_EXPECTED_WORKERS,
+                    false,
+                )
+            {
                 return Ok((base_meta, schema_map, surviving_rgs));
             }
         }

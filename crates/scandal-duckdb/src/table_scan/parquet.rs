@@ -28,9 +28,6 @@ use crate::native_io::DuckDbIo;
 /// Maximum number of Parquet footers cached across repeated binds of the same file.
 const MAX_CACHED_PARQUET_FOOTERS: usize = 256;
 
-/// Target uncompressed morsel byte ceiling matching `scandal-parquet`'s RG windowing threshold.
-const TARGET_MORSEL_UNCOMPRESSED_BYTES: i64 = 8 * 1024 * 1024;
-
 /// Cross-bind cache of parsed Parquet footers and [`ParquetSchemaMap`]s keyed by path and
 /// validated against the file's byte length on every bind.
 static PARQUET_FOOTER_CACHE: LazyLock<DashMap<Arc<str>, CachedParquetFooter>> =
@@ -145,24 +142,13 @@ impl BoundTable for ParquetTable {
             if conjuncts.is_empty() {
                 let referenced_cols = query.plan.blueprint().referenced_field_ids(&self.dtype);
                 let is_aggregate = query.plan.blueprint().is_aggregate();
-                let target_rgs = query.expected_workers.saturating_mul(2).clamp(16, 64);
-                let can_skip_offset_index = is_aggregate
-                    || (cached.metadata.num_row_groups() >= target_rgs && {
-                        let col_mask = ColMask::from_indices(referenced_cols.clone());
-                        let parquet_schema = cached.metadata.file_metadata().schema_descr();
-                        let leaves = cached
-                            .schema_map
-                            .expand_leaf_columns(&col_mask, parquet_schema);
-                        !(0..cached.metadata.num_row_groups()).any(|rg_idx| {
-                            let rg = cached.metadata.row_group(rg_idx);
-                            let proj_bytes: i64 = leaves
-                                .iter()
-                                .filter(|&&c| c < rg.num_columns())
-                                .map(|&c| rg.column(c).uncompressed_size())
-                                .sum();
-                            proj_bytes > TARGET_MORSEL_UNCOMPRESSED_BYTES
-                        })
-                    });
+                let can_skip_offset_index = ParquetPlanBuilder::can_skip_offset_index(
+                    &cached.metadata,
+                    &cached.schema_map,
+                    &referenced_cols,
+                    query.expected_workers,
+                    is_aggregate,
+                );
                 if can_skip_offset_index {
                     return ParquetPlanBuilder::new(SESSION.clone(), object_id)
                         .with_file_len(cached.file_len)

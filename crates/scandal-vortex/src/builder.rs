@@ -179,10 +179,27 @@ impl VortexPlanBuilder {
         if windows.len() >= min_windows
             || (windows.len() >= 2 && full_rows <= MAX_NATURAL_CHUNK_ROWS)
         {
-            Ok(Some(windows))
-        } else {
-            Ok(None)
+            return Ok(Some(windows));
         }
+
+        let target_rows = (full_rows / min_windows as u64).max(65_536);
+        let mut subdivided = Vec::with_capacity(windows.len().max(min_windows));
+        for w in windows {
+            let len = w.end - w.start;
+            if len <= target_rows {
+                subdivided.push(w);
+            } else {
+                let parts = len.div_ceil(target_rows);
+                let step = len.div_ceil(parts);
+                let mut pos = w.start;
+                while pos < w.end {
+                    let next = (pos + step).min(w.end);
+                    subdivided.push(pos..next);
+                    pos = next;
+                }
+            }
+        }
+        Ok(Some(subdivided))
     }
 
     /// Creates a new `VortexPlanBuilder` with built-in Vortex layout lowerers.
