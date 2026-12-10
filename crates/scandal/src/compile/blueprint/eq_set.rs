@@ -65,6 +65,7 @@ impl EqSet {
             let list_scalar = list_expr.as_opt::<Literal>()?;
             let list_val = list_scalar.as_list_opt()?;
             let elems = list_val.elements()?;
+            #[allow(clippy::mutable_key_type)]
             let mut seen =
                 rustc_hash::FxHashSet::with_capacity_and_hasher(elems.len(), Default::default());
             let mut values = Vec::with_capacity(elems.len());
@@ -99,6 +100,7 @@ impl EqSet {
             if left.path != right.path || left.is_list_contains != right.is_list_contains {
                 return None;
             }
+            #[allow(clippy::mutable_key_type)]
             let mut seen: rustc_hash::FxHashSet<Scalar> = left.values.iter().cloned().collect();
             for v in right.values {
                 if seen.insert(v.clone()) {

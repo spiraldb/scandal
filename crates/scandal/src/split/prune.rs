@@ -248,6 +248,7 @@ enum PrunePhase {
     },
     EvalIndex {
         c_idx: usize,
+        #[allow(clippy::type_complexity)]
         task: PinnedNodeFuture<
             dyn EvidenceSource,
             (Option<Arc<dyn PreparedIndex>>, BoundExpression, Range<u64>),
