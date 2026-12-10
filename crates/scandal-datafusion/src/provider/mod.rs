@@ -408,8 +408,9 @@ pub struct ScandalTableConfig {
     /// Optional explicit coalescing window (`None` selects `CoalesceConfig::nvme()` on local NVMe
     /// `pread` and `256 KiB / 16 MiB / 64 KiB` BDP-calibrated coalescing on `ObjectStore`).
     pub coalesce: Option<CoalesceConfig>,
-    /// `IoScheduler` bandwidth-delay-product and concurrency limits.
-    pub io_limits: IoLimits,
+    /// Optional explicit `IoScheduler` bandwidth-delay-product and concurrency limits (`None`
+    /// auto-selects based on local vs remote storage).
+    pub io_limits: Option<IoLimits>,
     /// Optional intra-file morsel row target (`None` uses format/storage-appropriate defaults).
     pub target_morsel_rows: Option<u64>,
     /// Optional explicit Arrow table schema override (e.g. preserving `Utf8` vs `Utf8View`).
@@ -443,7 +444,7 @@ impl Default for ScandalTableConfig {
         Self {
             segment_budget_bytes: None,
             coalesce: None,
-            io_limits: IoLimits::default(),
+            io_limits: None,
             target_morsel_rows: None,
             arrow_schema: None,
             vortex_session: None,
@@ -484,7 +485,7 @@ impl ScandalTableConfig {
     /// Overrides `IoScheduler` in-flight byte and concurrency limits.
     #[must_use]
     pub const fn with_io_limits(mut self, limits: IoLimits) -> Self {
-        self.io_limits = limits;
+        self.io_limits = Some(limits);
         self
     }
 
@@ -535,7 +536,7 @@ impl ScandalTableConfig {
     /// `IoScheduler`, and `S3FifoCache`).
     #[must_use]
     pub fn with_runtime(mut self, runtime: Arc<ScanRuntime>) -> Self {
-        self.io_limits = runtime.io_limits();
+        self.io_limits = Some(runtime.io_limits());
         self.runtime = Some(runtime);
         self
     }
@@ -973,7 +974,10 @@ impl ScandalTableProvider {
                 Some(guard),
             )
         } else {
-            let scheduler = Arc::new(IoScheduler::new(config.io_limits, config.build_budget()));
+            let scheduler = Arc::new(IoScheduler::new(
+                config.io_limits.unwrap_or_default(),
+                config.build_budget(),
+            ));
             let (io_driver, reg_parts) =
                 register_mixed_partitions(&store, &resolved_parts, &scheduler, coalesce);
             let pump = SharedIoPump::new(Arc::clone(&scheduler), io_driver);
@@ -1124,7 +1128,10 @@ impl ScandalTableProvider {
                 Some(guard),
             )
         } else {
-            let scheduler = Arc::new(IoScheduler::new(config.io_limits, config.build_budget()));
+            let scheduler = Arc::new(IoScheduler::new(
+                config.io_limits.unwrap_or_default(),
+                config.build_budget(),
+            ));
             let (io_driver, obj_specs) = register_storage_objects(&storage, &scheduler, coalesce)
                 .map_err(vortex_to_df_err)?;
             let pump = SharedIoPump::new(Arc::clone(&scheduler), io_driver);
