@@ -156,6 +156,7 @@ pub struct ParquetPlanBuilder {
     sorted_key_col: Option<FieldId>,
     page_granular_key_zones: bool,
     dict_pushdown_cols: Option<ColMask>,
+    projected_cols: Option<ColMask>,
     dynamic_zone_cols: Vec<FieldId>,
     skip_runtime_zone_index: bool,
 }
@@ -187,6 +188,7 @@ impl ParquetPlanBuilder {
             sorted_key_col: None,
             page_granular_key_zones: false,
             dict_pushdown_cols: None,
+            projected_cols: None,
             dynamic_zone_cols: Vec::new(),
             skip_runtime_zone_index: false,
         }
@@ -301,6 +303,37 @@ impl ParquetPlanBuilder {
             &self.conjuncts,
             &extra,
         ))
+    }
+
+    /// Hints which root columns are projected by the scan so byte-volume RowGroup windowing
+    /// accounts for the true projected column footprint rather than only filter/zone columns.
+    #[must_use]
+    pub fn with_projected_cols(mut self, cols: ColMask) -> Self {
+        self.projected_cols = Some(cols);
+        self
+    }
+
+    /// Computes the set of Parquet leaf column indices whose uncompressed byte sizes should drive
+    /// byte-volume RowGroup windowing (`projected_cols ∪ relevant_leaves`), returning `None` when
+    /// all columns are projected.
+    fn compute_projected_leaves(
+        &self,
+        metadata: &ParquetMetaData,
+        schema_map: &ParquetSchemaMap,
+        relevant_leaves: Option<&[usize]>,
+    ) -> Option<Arc<[usize]>> {
+        let proj = self.projected_cols.as_ref()?;
+        if proj.is_all() {
+            return None;
+        }
+        let parquet_schema = metadata.file_metadata().schema_descr();
+        let mut leaves = schema_map.expand_leaf_columns(proj, parquet_schema);
+        if let Some(rel) = relevant_leaves {
+            leaves.extend_from_slice(rel);
+        }
+        leaves.sort_unstable();
+        leaves.dedup();
+        Some(Arc::from(leaves))
     }
 
     /// Skips fetching `OffsetIndex` during `open_pruned` (used by pure 0-I/O footer-only aggregate
@@ -459,6 +492,7 @@ impl ParquetPlanBuilder {
             .with_object_identity_opt(resolved_identity)
             .with_surviving_row_groups(surviving_rgs)
             .with_conjuncts(conjuncts.to_vec())
+            .with_projected_cols(cols.clone())
             .build_pruned_with_schema_map(meta, schema_map, io)
             .await
     }
@@ -558,6 +592,8 @@ impl ParquetPlanBuilder {
                 .collect(),
         };
         let relevant_leaves = self.compute_relevant_zone_leaves(&metadata, &schema_map);
+        let projected_leaves =
+            self.compute_projected_leaves(&metadata, &schema_map, relevant_leaves.as_deref());
         if rg_indices.len() > 1 {
             let mut rg_row_offsets = Vec::with_capacity(rg_indices.len());
             let mut total_rows = 0u64;
@@ -576,6 +612,7 @@ impl ParquetPlanBuilder {
                     rg_row_offsets: rg_row_offsets.into(),
                     total_rows,
                     relevant_leaves,
+                    projected_leaves,
                     next_share_id: Arc::new(AtomicU64::new(1)),
                 },
             ))));
@@ -628,6 +665,8 @@ impl ParquetPlanBuilder {
                 u64::try_from(metadata.row_group(*rg_idx).num_rows()).unwrap_or(0)
             })
             .sum();
+        let projected_leaves =
+            self.compute_projected_leaves(&metadata, &schema_map, relevant_leaves.as_deref());
         let shared_schema_map = Arc::new(schema_map);
         let mut rg_plans = Vec::with_capacity(num_surviving_rgs);
         let mut total_rows = 0u64;
@@ -661,6 +700,7 @@ impl ParquetPlanBuilder {
                 live_opt.as_ref(),
                 num_surviving_rgs,
                 total_surviving_rows,
+                projected_leaves.as_deref(),
             );
             if windows.is_empty() {
                 continue;
@@ -753,6 +793,7 @@ impl ParquetPlanBuilder {
         live_rows: Option<&RowSet>,
         num_surviving_rgs: usize,
         total_surviving_rows: u64,
+        relevant_leaves: Option<&[usize]>,
     ) -> Vec<Range<u64>> {
         let Some(pi) = metadata.page_index() else {
             return vec![0..rg_rows];
@@ -836,22 +877,50 @@ impl ParquetPlanBuilder {
         if target == 0 || pages.len() <= 1 {
             return base_runs;
         }
+        const TARGET_MORSEL_UNCOMPRESSED_BYTES: u64 = 8 * 1024 * 1024;
+        let projected_uncompressed_bytes: u64 = match relevant_leaves {
+            Some(leaves) => leaves
+                .iter()
+                .filter(|&&c| c < num_cols)
+                .map(|&c| u64::try_from(rg.column(c).uncompressed_size()).unwrap_or(0))
+                .sum(),
+            None => (0..num_cols)
+                .map(|c| u64::try_from(rg.column(c).uncompressed_size()).unwrap_or(0))
+                .sum(),
+        };
         let fanout = (max_col_values / rg_rows.max(1)).max(1);
         let target_rgs = self.expected_workers.saturating_mul(2).max(16);
-        // When a Parquet file already has >= `target_rgs` surviving RowGroups and no nested list fanout,
-        // preserve whole RowGroup runs without sub-splitting!
-        if !self.custom_morsel_rows && num_surviving_rgs >= target_rgs && fanout == 1 {
+        // When a Parquet file already has >= `target_rgs` surviving RowGroups, no nested list
+        // fanout, and projected uncompressed bytes fit within 2 MiB, preserve whole RowGroup runs.
+        if !self.custom_morsel_rows
+            && num_surviving_rgs >= target_rgs
+            && fanout == 1
+            && projected_uncompressed_bytes <= TARGET_MORSEL_UNCOMPRESSED_BYTES
+        {
             return base_runs;
         }
-        let effective_morsel_target = if self.custom_morsel_rows {
-            target
+        let min_parent_rows = (65_536 / fanout).clamp(1, 256);
+        let effective_target = if self.custom_morsel_rows {
+            (target / fanout).max(min_parent_rows)
         } else {
             let workers_4x =
                 u64::try_from(self.expected_workers.saturating_mul(4).max(1)).unwrap_or(u64::MAX);
-            (total_surviving_rows / workers_4x).clamp(16_384, 131_072)
+            let row_target = ((total_surviving_rows / workers_4x).clamp(16_384, 131_072) / fanout)
+                .max(min_parent_rows);
+            if projected_uncompressed_bytes > TARGET_MORSEL_UNCOMPRESSED_BYTES {
+                let num_byte_chunks = projected_uncompressed_bytes
+                    .div_ceil(TARGET_MORSEL_UNCOMPRESSED_BYTES)
+                    .max(1);
+                let byte_target = (rg_rows / num_byte_chunks).max(min_parent_rows);
+                if num_surviving_rgs >= target_rgs && fanout == 1 {
+                    byte_target
+                } else {
+                    row_target.min(byte_target)
+                }
+            } else {
+                row_target
+            }
         };
-        let min_parent_rows = (65_536 / fanout).clamp(1, 256);
-        let effective_target = (effective_morsel_target / fanout).max(min_parent_rows);
 
         let mut windows = Vec::new();
         for run in base_runs {
@@ -892,6 +961,7 @@ struct ParquetRowGroupSequence {
     rg_row_offsets: Arc<[u64]>,
     total_rows: u64,
     relevant_leaves: Option<Arc<[usize]>>,
+    projected_leaves: Option<Arc<[usize]>>,
     next_share_id: Arc<AtomicU64>,
 }
 
@@ -1017,6 +1087,7 @@ impl PlanSequence for ParquetRowGroupSequence {
             None,
             self.rg_indices.len(),
             self.total_rows,
+            self.projected_leaves.as_deref(),
         );
         if windows.is_empty() {
             return Ok(Arc::new(Plan::Sequence(Arc::new(EmptyPlanSequence {

@@ -137,5 +137,5 @@ LogicalGet *GetChildGet(const LogicalAggregate &agg) {
         return nullptr;
     }
     LogicalGet &get = op->Cast<LogicalGet>();
-    return is_vortex_scan(get.function) ? &get : nullptr;
+    return is_scandal_scan(get.function) ? &get : nullptr;
 }

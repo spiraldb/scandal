@@ -20,6 +20,10 @@ pub struct HostScanTelemetry {
     pub late_mat_morsels: u64,
     /// `true` iff the scan terminated early (`RowLimit` reached or stream/scanner dropped before exhaustion).
     pub cancelled_early: bool,
+    /// Zones folded or pruned in 0 leaf I/O during `Emit::Aggregate`.
+    pub zones_folded_zero_io: u64,
+    /// Zones that fell back to leaf scanning during `Emit::Aggregate`.
+    pub zones_scanned_fallback: u64,
 }
 
 /// Shared lock-free telemetry accumulator across all workers of a `Scan`.
@@ -35,6 +39,8 @@ pub(crate) struct SharedScanTelemetry {
     fused_single_rtt_morsels: AtomicU64,
     late_mat_morsels: AtomicU64,
     cancelled_early: AtomicBool,
+    zones_folded_zero_io: AtomicU64,
+    zones_scanned_fallback: AtomicU64,
 }
 
 impl SharedScanTelemetry {
@@ -47,6 +53,8 @@ impl SharedScanTelemetry {
             fused_single_rtt_morsels: AtomicU64::new(0),
             late_mat_morsels: AtomicU64::new(0),
             cancelled_early: AtomicBool::new(false),
+            zones_folded_zero_io: AtomicU64::new(0),
+            zones_scanned_fallback: AtomicU64::new(0),
         }
     }
 
@@ -79,6 +87,19 @@ impl SharedScanTelemetry {
         if d_late > 0 {
             self.late_mat_morsels.fetch_add(d_late, Ordering::Relaxed);
         }
+        let d_zf = cur
+            .zones_folded_zero_io
+            .saturating_sub(prev.zones_folded_zero_io);
+        if d_zf > 0 {
+            self.zones_folded_zero_io.fetch_add(d_zf, Ordering::Relaxed);
+        }
+        let d_zfb = cur
+            .zones_scanned_fallback
+            .saturating_sub(prev.zones_scanned_fallback);
+        if d_zfb > 0 {
+            self.zones_scanned_fallback
+                .fetch_add(d_zfb, Ordering::Relaxed);
+        }
     }
 
     #[inline]
@@ -103,6 +124,8 @@ impl SharedScanTelemetry {
             fused_single_rtt_morsels: self.fused_single_rtt_morsels.load(Ordering::Acquire),
             late_mat_morsels: self.late_mat_morsels.load(Ordering::Acquire),
             cancelled_early: self.cancelled_early.load(Ordering::Acquire),
+            zones_folded_zero_io: self.zones_folded_zero_io.load(Ordering::Acquire),
+            zones_scanned_fallback: self.zones_scanned_fallback.load(Ordering::Acquire),
         }
     }
 }

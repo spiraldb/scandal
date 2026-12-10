@@ -500,6 +500,8 @@ impl Worker {
                                 self.agg_state.fold_partial(idx, partial)?;
                             }
                         }
+                        self.stats.zones_folded_zero_io += 1;
+                        self.flush_telemetry();
                         self.output.mark_pruned(scout.row_range);
                         self.frontier.finish_scout();
                         return Ok(());
@@ -584,6 +586,9 @@ impl Worker {
         for (z, &falsified) in resolved.falsified_zones.iter().enumerate().take(nzones) {
             if falsified {
                 zone_live[z] = false;
+                if self.blueprint.is_aggregate() {
+                    self.stats.zones_folded_zero_io += 1;
+                }
                 if resolved.falsified_dynamic.get(z).copied().unwrap_or(false) {
                     self.stats.zones_pruned_dynamic += 1;
                 } else {
@@ -633,6 +638,9 @@ impl Worker {
                     && idx_rows.intersect(&RowSet::from_range(r)).is_empty()
                 {
                     *is_live = false;
+                    if self.blueprint.is_aggregate() {
+                        self.stats.zones_folded_zero_io += 1;
+                    }
                     if any_dyn_index {
                         self.stats.zones_pruned_dynamic += 1;
                     } else {
@@ -755,6 +763,7 @@ impl Worker {
                                 .is_some()
                         });
                     if all_ok {
+                        self.stats.zones_folded_zero_io += 1;
                         for (idx, opt) in per_agg_partials.iter().enumerate() {
                             if let Some(partial) =
                                 opt.as_ref().and_then(|v| v.get(z)).and_then(Option::as_ref)
@@ -763,9 +772,11 @@ impl Worker {
                             }
                         }
                     } else if let Some(r) = bounds.range(z) {
+                        self.stats.zones_scanned_fallback += 1;
                         fallback_rows = fallback_rows.union(&RowSet::from_range(r));
                     }
                 }
+                self.flush_telemetry();
 
                 if fallback_rows.is_empty() {
                     self.output.mark_pruned(row_range);
@@ -779,6 +790,12 @@ impl Worker {
                     &retained_evidence,
                 )?;
                 return Ok(());
+            } else {
+                let live_cnt = zone_live.iter().filter(|&&b| b).count() as u64;
+                if live_cnt > 0 {
+                    self.stats.zones_scanned_fallback += live_cnt;
+                    self.flush_telemetry();
+                }
             }
         }
 

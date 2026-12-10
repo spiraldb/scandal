@@ -78,6 +78,8 @@ struct CliArgs {
     suite: Suite,
     iters: usize,
     json_path: Option<PathBuf>,
+    engines: Option<Vec<String>>,
+    workloads: Option<Vec<String>>,
 }
 
 fn default_threads() -> Vec<usize> {
@@ -103,6 +105,8 @@ fn parse_args() -> CliArgs {
     let mut suite = Suite::All;
     let mut iters = 3_usize;
     let mut json_path = None;
+    let mut engines: Option<Vec<String>> = None;
+    let mut workloads: Option<Vec<String>> = None;
 
     let args: Vec<String> = std::env::args().collect();
     let mut i = 1;
@@ -165,6 +169,32 @@ fn parse_args() -> CliArgs {
                     json_path = Some(PathBuf::from(v));
                 }
             }
+            "--engine" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    let parsed: Vec<String> = v
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if !parsed.is_empty() {
+                        engines = Some(parsed);
+                    }
+                }
+            }
+            "--workload" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    let parsed: Vec<String> = v
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if !parsed.is_empty() {
+                        workloads = Some(parsed);
+                    }
+                }
+            }
             "--bench" => {}
             other => {
                 eprintln!("Ignoring unrecognized argument: {other}");
@@ -180,6 +210,8 @@ fn parse_args() -> CliArgs {
         suite,
         iters,
         json_path,
+        engines,
+        workloads,
     }
 }
 
@@ -575,6 +607,11 @@ fn run_scan_suite(args: &CliArgs, records: &mut Vec<JsonRecord>) {
     let base_t = args.threads[0];
 
     for workload in workloads {
+        if let Some(ref filter) = args.workloads
+            && !filter.iter().any(|w| w == workload.name())
+        {
+            continue;
+        }
         println!("\n--- Workload: {} ---", workload.name());
         println!(
             "{:<14} {:>4} {:>10} {:>12} {:>8} {:>10}",
@@ -582,6 +619,11 @@ fn run_scan_suite(args: &CliArgs, records: &mut Vec<JsonRecord>) {
         );
         let mut expected_rows: Option<usize> = None;
         for engine in engines {
+            if let Some(ref filter) = args.engines
+                && !filter.iter().any(|e| e == engine)
+            {
+                continue;
+            }
             let mut t1_ms = None;
             for &t in &args.threads {
                 let (ms, rows, rss_d) =
@@ -619,35 +661,47 @@ fn run_scan_suite(args: &CliArgs, records: &mut Vec<JsonRecord>) {
         }
     }
 
-    println!("\n--- Direct Core SyncPullScanner (zero Tokio, all_cols_unfiltered) ---");
-    println!(
-        "{:<14} {:>4} {:>10} {:>12} {:>8} {:>10}",
-        "engine", "T", "med_ms", "Mrows/s", "eff", "rss_d_mb"
-    );
-    for (name, is_vx, path) in [("sync-pq", false, pq_path), ("sync-vx", true, vx_path)] {
-        let mut t1_ms = None;
-        for &t in &args.threads {
-            let (ms, rows, rss_d) = run_sync_pull_scan(is_vx, t, args.iters, path);
-            let base = *t1_ms.get_or_insert(ms);
-            let eff = (base / ms) / (t as f64 / base_t as f64);
-            let mrows_s = (rows as f64 / 1e6) / (ms / 1000.0);
-            let rss_mb = rss_d as f64 / (1024.0 * 1024.0);
-            println!(
-                "{:<14} {:>4} {:>10.2} {:>12.2} {:>8.2} {:>10.2}",
-                name, t, ms, mrows_s, eff, rss_mb
-            );
-            let mut metrics = BTreeMap::new();
-            metrics.insert("median_ms".into(), ms);
-            metrics.insert("rows".into(), rows as f64);
-            metrics.insert("mrows_per_sec".into(), mrows_s);
-            metrics.insert("efficiency".into(), eff);
-            metrics.insert("rss_delta_bytes".into(), rss_d as f64);
-            records.push(JsonRecord {
-                suite: "scan".into(),
-                case: format!("sync_pull/{name}"),
-                threads: t,
-                metrics,
-            });
+    if args.workloads.is_none()
+        && args
+            .engines
+            .as_ref()
+            .is_none_or(|f| f.iter().any(|e| e == "sync-pq" || e == "sync-vx"))
+    {
+        println!("\n--- Direct Core SyncPullScanner (zero Tokio, all_cols_unfiltered) ---");
+        println!(
+            "{:<14} {:>4} {:>10} {:>12} {:>8} {:>10}",
+            "engine", "T", "med_ms", "Mrows/s", "eff", "rss_d_mb"
+        );
+        for (name, is_vx, path) in [("sync-pq", false, pq_path), ("sync-vx", true, vx_path)] {
+            if let Some(ref filter) = args.engines
+                && !filter.iter().any(|e| e == name)
+            {
+                continue;
+            }
+            let mut t1_ms = None;
+            for &t in &args.threads {
+                let (ms, rows, rss_d) = run_sync_pull_scan(is_vx, t, args.iters, path);
+                let base = *t1_ms.get_or_insert(ms);
+                let eff = (base / ms) / (t as f64 / base_t as f64);
+                let mrows_s = (rows as f64 / 1e6) / (ms / 1000.0);
+                let rss_mb = rss_d as f64 / (1024.0 * 1024.0);
+                println!(
+                    "{:<14} {:>4} {:>10.2} {:>12.2} {:>8.2} {:>10.2}",
+                    name, t, ms, mrows_s, eff, rss_mb
+                );
+                let mut metrics = BTreeMap::new();
+                metrics.insert("median_ms".into(), ms);
+                metrics.insert("rows".into(), rows as f64);
+                metrics.insert("mrows_per_sec".into(), mrows_s);
+                metrics.insert("efficiency".into(), eff);
+                metrics.insert("rss_delta_bytes".into(), rss_d as f64);
+                records.push(JsonRecord {
+                    suite: "scan".into(),
+                    case: format!("sync_pull/{name}"),
+                    threads: t,
+                    metrics,
+                });
+            }
         }
     }
 }

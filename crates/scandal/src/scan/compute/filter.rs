@@ -33,6 +33,16 @@ pub(crate) fn plan_is_rowgroup_granular(plan: &Plan) -> bool {
     }
 }
 
+fn expr_has_like(expr: &vortex_array::expr::BoundExpression) -> bool {
+    if expr
+        .as_scalar()
+        .is_some_and(|sf| matches!(sf.id().as_ref(), "vortex.like" | "vortex.ilike"))
+    {
+        return true;
+    }
+    expr.children().iter().any(expr_has_like)
+}
+
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn should_use_full_span(
     state: &LeaseState,
@@ -52,15 +62,24 @@ pub(crate) fn should_use_full_span(
     {
         return false;
     }
+    let mut has_full_cached = false;
     let all_cols_ok = filter_fields.iter().all(|(id, child, _)| {
         let slot = bp.slot_for_field_id(*id);
-        state.col_cache.get_full(slot, morsel_rows).is_some()
-            || (!state.col_cache.has(slot, active_rows) && plan_is_rowgroup_granular(child))
+        if state.col_cache.get_full(slot, morsel_rows).is_some() {
+            has_full_cached = true;
+            true
+        } else {
+            !state.col_cache.has(slot, active_rows) && plan_is_rowgroup_granular(child)
+        }
     });
     if !all_cols_ok {
         return false;
     }
-    active_rows.len().saturating_mul(8) >= morsel_rows
+    if expr_has_like(&conjunct.eval) {
+        return active_rows.len().saturating_mul(8) >= morsel_rows;
+    }
+    let scale = if has_full_cached { 128 } else { 64 };
+    active_rows.len().saturating_mul(scale) >= morsel_rows
 }
 
 pub(crate) fn compute_live_slots(

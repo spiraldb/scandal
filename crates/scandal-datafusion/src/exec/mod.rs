@@ -798,8 +798,7 @@ impl ScandalExec {
         let runtime_bloom_opt = self.runtime_bloom.clone();
         let vx_bloom_idx_opt = self.config.vortex_bloom_index.clone();
         let has_runtime_bloom = runtime_bloom_opt.is_some() || vx_bloom_idx_opt.is_some();
-        let one_zone =
-            one_zone_per_morsel || is_topk_zone_order || is_ordered_scan || has_runtime_bloom;
+        let one_zone = one_zone_per_morsel || is_ordered_scan || has_runtime_bloom;
 
         let base_table_dtype = self
             .vortex_session
@@ -1085,6 +1084,7 @@ impl ScandalExec {
                                     let builder = ParquetPlanBuilder::new(sess, object_id)
                                         .with_object_identity(object_identity)
                                         .with_dict_pushdown_cols(f_mask)
+                                        .with_projected_cols(cols_for_open.clone())
                                         .with_expected_workers(self.output_partitions)
                                         .with_target_morsel_rows(if one_zone {
                                             Some(1)
@@ -1265,6 +1265,7 @@ impl ScandalExec {
                                             let mut builder =
                                                 ParquetPlanBuilder::new(sess.clone(), obj_id)
                                                     .with_object_identity(obj_ident)
+                                                    .with_projected_cols(cols_for_open.clone())
                                                     .with_expected_workers(self.output_partitions)
                                                     .with_dict_pushdown_cols(
                                                         eligible_dict_pushdown_cols_with_extra(

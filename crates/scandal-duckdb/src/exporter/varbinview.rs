@@ -61,20 +61,35 @@ impl ColumnExporter for VarBinViewExporter {
         vector: &mut VectorRef,
         _ctx: &mut ExecutionCtx,
     ) -> VortexResult<()> {
-        // Copy the views into place.
-        for (mut_view, view) in unsafe { vector.as_slice_mut::<PtrBinaryView>(len) }
-            .iter_mut()
-            .zip(to_ptr_binary_view(
-                self.views[offset..offset + len].iter(),
-                &self.buffers,
-            ))
-        {
-            *mut_view = view;
-        }
+        let views = &self.views[offset..offset + len];
+        let out = unsafe { vector.as_slice_mut::<PtrBinaryView>(len) };
 
-        // We register our buffers zero-copy with DuckDB and re-use them in each vector.
-        for buffer in &self.vector_buffers {
-            vector.add_string_vector_buffer(buffer);
+        if self.vector_buffers.len() <= 64 {
+            let mut used_mask: u64 = 0;
+            for (mut_view, view) in out.iter_mut().zip(views.iter()) {
+                if !view.is_inlined() {
+                    used_mask |= 1u64 << view.as_view().buffer_index;
+                }
+                *mut_view = to_ptr_binary_view_one(view, &self.buffers);
+            }
+            while used_mask != 0 {
+                let idx = used_mask.trailing_zeros() as usize;
+                used_mask &= used_mask - 1;
+                vector.add_string_vector_buffer(&self.vector_buffers[idx]);
+            }
+        } else {
+            let mut used = vec![false; self.vector_buffers.len()];
+            for (mut_view, view) in out.iter_mut().zip(views.iter()) {
+                if !view.is_inlined() {
+                    used[view.as_view().buffer_index as usize] = true;
+                }
+                *mut_view = to_ptr_binary_view_one(view, &self.buffers);
+            }
+            for (idx, is_used) in used.into_iter().enumerate() {
+                if is_used {
+                    vector.add_string_vector_buffer(&self.vector_buffers[idx]);
+                }
+            }
         }
 
         Ok(())
@@ -104,32 +119,27 @@ struct PtrRef {
     ptr: *const c_char,
 }
 
-fn to_ptr_binary_view<'a>(
-    view: impl Iterator<Item = &'a BinaryView>,
-    buffers: &[ByteBuffer],
-) -> impl Iterator<Item = PtrBinaryView> {
-    view.map(|v| {
-        if v.is_inlined() {
-            PtrBinaryView {
-                inlined: *v.as_inlined(),
-            }
-        } else {
-            let view = v.as_view();
-            PtrBinaryView {
-                _ref: PtrRef {
-                    size: v.len(),
-                    prefix: view.prefix,
-                    // TODO(joe) verify this.
-                    ptr: unsafe {
-                        buffers[view.buffer_index as usize]
-                            .as_ptr()
-                            .add(view.offset as usize)
-                            .cast()
-                    },
-                },
-            }
+fn to_ptr_binary_view_one(v: &BinaryView, buffers: &[ByteBuffer]) -> PtrBinaryView {
+    if v.is_inlined() {
+        PtrBinaryView {
+            inlined: *v.as_inlined(),
         }
-    })
+    } else {
+        let view = v.as_view();
+        PtrBinaryView {
+            _ref: PtrRef {
+                size: v.len(),
+                prefix: view.prefix,
+                // TODO(joe) verify this.
+                ptr: unsafe {
+                    buffers[view.buffer_index as usize]
+                        .as_ptr()
+                        .add(view.offset as usize)
+                        .cast()
+                },
+            },
+        }
+    }
 }
 
 #[cfg(test)]
