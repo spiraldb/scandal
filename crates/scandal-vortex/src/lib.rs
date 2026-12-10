@@ -80,6 +80,18 @@ pub(crate) mod layout_ids {
         static ID: CachedId = CachedId::new("vortex.zoned");
         *ID
     }
+    pub(crate) fn zoned_v2() -> LayoutId {
+        static ID: CachedId = CachedId::new("vortex.zoned.v2");
+        *ID
+    }
+    pub(crate) fn file_stats() -> LayoutId {
+        static ID: CachedId = CachedId::new("vortex.file_stats");
+        *ID
+    }
+    pub(crate) fn variant() -> LayoutId {
+        static ID: CachedId = CachedId::new("vortex.variant");
+        *ID
+    }
     pub(crate) fn stats() -> LayoutId {
         static ID: CachedId = CachedId::new("vortex.stats");
         *ID
@@ -129,11 +141,12 @@ pub use sorted_probe::{
 };
 pub use splits::{natural_chunk_boundaries, natural_chunk_boundaries_with_masks};
 pub use stats::{
-    LegacyStatsLowerer, VortexFileZoneSource, VortexZonePruner, VortexZoneSource, ZonedLowerer,
+    FileStatsLowerer, LegacyStatsLowerer, VortexFileStatsSource, VortexFileZoneSource,
+    VortexZonePruner, VortexZoneSource, ZonedLowerer, ZonedV2Lowerer,
 };
 #[cfg(test)]
 pub(crate) use tests::ObjectStoreIoPump;
-pub use variant::VortexVariantProjector;
+pub use variant::{VariantLowerer, VortexVariantNestedNode, VortexVariantProjector};
 
 /// Default target rows per morsel when partitioning multi-block Vortex `StructLayout`s (`16,384` rows = 2 zones).
 pub const DEFAULT_VORTEX_MORSEL_ROWS: u64 = 16_384;

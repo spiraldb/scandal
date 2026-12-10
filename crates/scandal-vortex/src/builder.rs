@@ -82,6 +82,8 @@ impl VortexPlanBuilder {
     ) -> VortexResult<Option<Vec<Range<u64>>>> {
         const MAX_NATURAL_CHUNK_ROWS: u64 = 131_072;
 
+        let unwrapped = crate::stats::unwrap_file_stats_layout(root)?;
+        let root = &unwrapped;
         let full_rows = root.row_count();
         if full_rows == 0 || !root.dtype().is_struct() {
             return Ok(None);
@@ -505,7 +507,10 @@ impl VortexPlanBuilder {
 
         if surviving_windows.len() == 1 && surviving_windows[0] == (0..full_rows) {
             let data_plan = self.registry.lower(footer.layout(), &base_cx)?;
-            let plan = if conjuncts.is_empty() {
+            let plan = if conjuncts.is_empty()
+                && (footer.statistics().is_some()
+                    || footer.layout().encoding_id() != crate::layout_ids::file_stats())
+            {
                 Arc::new(Plan::Indexed {
                     data: data_plan,
                     evidence: Arc::new(VortexFileZoneSource::new(

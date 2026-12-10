@@ -9,13 +9,16 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::arrays::StructArray;
 use vortex_array::buffer::BufferHandle;
-use vortex_array::dtype::DType;
+use vortex_array::dtype::{DType, Nullability};
 use vortex_array::expr::BoundExpression;
 use vortex_array::{ArrayRef, VortexSessionExecute};
 use vortex_error::VortexResult;
 use vortex_file::{Footer, SegmentSpec};
 use vortex_layout::LayoutRef;
 use vortex_layout::layouts::chunked::Chunked;
+use vortex_layout::layouts::file_stats::{
+    FileStats, extract_field_or_variant_path,
+};
 use vortex_layout::layouts::flat::Flat;
 use vortex_layout::layouts::zoned::Zoned;
 use vortex_session::VortexSession;
@@ -30,8 +33,11 @@ use super::extract::{
     align_stat_dtype, build_prebuilt_from_struct, build_prebuilt_stat_columns,
     extract_zone_stats_from_struct, lookup_prebuilt_stat, resolve_zone_stat_column,
 };
-use super::source::VortexFileZoneSource;
-use super::{decode_flat_stats_handle, resolve_preloaded_or_fetch_segment};
+use super::source::{VortexFileZoneSource, bind_single_zone_stat_from_aggregates};
+use super::{
+    decode_flat_stats_handle, finest_readable_zone_map, resolve_layout_field_stats_sans_io,
+    resolve_preloaded_or_fetch_segment, unwrap_file_stats_layout,
+};
 
 type UniformPrebuiltEntry = (
     StructArray,
@@ -190,8 +196,8 @@ impl VortexZonePruner {
         session: &VortexSession,
         io: &mut IoCx<'_>,
     ) -> VortexResult<(Vec<Range<u64>>, FxHashSet<FieldId>)> {
-        let root_layout = footer.layout();
-        let full_rows = root_layout.row_count();
+        let raw_root_layout = footer.layout();
+        let full_rows = raw_root_layout.row_count();
         if full_rows == 0 {
             return Ok((Vec::new(), FxHashSet::default()));
         }
@@ -202,6 +208,8 @@ impl VortexZonePruner {
         {
             return Ok((iter::once(0..full_rows).collect(), FxHashSet::default()));
         }
+
+        let root_layout = unwrap_file_stats_layout(raw_root_layout)?;
 
         // Collect referenced filter columns from conjuncts with a falsify or satisfy proof.
         let num_fields = root_layout.nslots().saturating_sub(1);
@@ -256,11 +264,47 @@ impl VortexZonePruner {
             }
         }
 
+        // Tier 1b: Segment-backed `FileStatsLayout` (`vortex.file_stats`) falsification, covering
+        // both root `FileStatsLayout` and shredded `VariantGet` stats nested inside complete
+        // `VariantLayout`s!
+        if raw_root_layout.is::<FileStats>()
+            || layout_has_shredded_file_stats(&root_layout, &filter_cols)?
+        {
+            let temp_state = Arc::new(
+                crate::registry::VortexSharedState::with_preloaded_segments(preloaded.clone()),
+            );
+            let layout_stats_ev = PrunerLayoutFileStatsEvidence {
+                layout: Arc::clone(raw_root_layout),
+                row_count: full_rows,
+                segment_map: Arc::clone(footer.segment_map()),
+                shared_state: temp_state,
+                object_id,
+                session: session.clone(),
+            };
+            let file_bounds = layout_stats_ev.zone_bounds();
+            for c in conjuncts {
+                if let Some(proof) = &c.falsify_proof
+                    && let Ok(mask) = EvidenceEvaluator::eval_proof(
+                        proof,
+                        &layout_stats_ev,
+                        &file_bounds,
+                        io,
+                        &mut exec_ctx,
+                    )
+                    .await
+                    && !mask.is_empty()
+                    && mask.value(0)
+                {
+                    return Ok((Vec::new(), FxHashSet::default()));
+                }
+            }
+        }
+
         // Fast uniform-zone path: when every referenced column is a top-level `Zoned` layout sharing
         // the same `(zone_len, nzones)`, evaluate proofs directly over cached `PrebuiltZoneStatColumns`
         // in O(1) (`0` Vec clones, `0` boundary sorts, `0` binary searches, `0` scalar builder loops)!
         if let Some((zone_len, nzones, uniform_cols)) = try_collect_uniform_prebuilt_cols(
-            root_layout,
+            &root_layout,
             &filter_cols,
             footer.segment_map(),
             preloaded,
@@ -465,15 +509,27 @@ async fn collect_field_zone_windows(
     if row_count == 0 {
         return Ok(Some(Vec::new()));
     }
+    if layout.is::<FileStats>() {
+        if let Some(child) = layout.slot(0)? {
+            return Box::pin(collect_field_zone_windows(
+                &child,
+                base_row,
+                segment_map,
+                preloaded,
+                zone_cache,
+                object_id,
+                session,
+                io,
+            ))
+            .await;
+        }
+        return Ok(None);
+    }
     if let Some(zoned) = layout.as_opt::<Zoned>() {
-        let Some(zone_map_spec) = zoned.zone_maps().first() else {
+        let Some((slot_idx, zone_len, zone_map_spec)) = finest_readable_zone_map(zoned) else {
             return Ok(None);
         };
-        let zone_len = u64::try_from(zone_map_spec.zone_len()).unwrap_or(0);
-        if zone_len == 0 {
-            return Ok(None);
-        }
-        let Some(zones_layout) = layout.slot(1)? else {
+        let Some(zones_layout) = layout.slot(slot_idx)? else {
             return Ok(None);
         };
         let Some(stats_vec) = decode_zone_stats_layout(
@@ -651,21 +707,18 @@ async fn try_collect_uniform_prebuilt_cols(
     let mut cols: FxHashMap<FieldId, UniformPrebuiltEntry> = FxHashMap::default();
 
     for &col in filter_cols {
-        let Some(field_layout) = root_layout.slot(col.0 + 1)? else {
+        let Some(raw_field_layout) = root_layout.slot(col.0 + 1)? else {
             continue;
         };
+        let field_layout = unwrap_file_stats_layout(&raw_field_layout)?;
         let Some(zoned) = field_layout.as_opt::<Zoned>() else {
             return Ok(None);
         };
-        let Some(zone_map_spec) = zoned.zone_maps().first() else {
+        let Some((slot_idx, zl, zone_map_spec)) = finest_readable_zone_map(zoned) else {
             return Ok(None);
         };
-        let zl = u64::try_from(zone_map_spec.zone_len()).unwrap_or(0);
-        if zl == 0 {
-            return Ok(None);
-        }
         let agg_fns = Arc::clone(zone_map_spec.aggregate_fns());
-        let Some(zones_layout) = field_layout.slot(1)? else {
+        let Some(zones_layout) = field_layout.slot(slot_idx)? else {
             return Ok(None);
         };
         let Some(flat) = zones_layout.as_opt::<Flat>() else {
@@ -748,4 +801,119 @@ async fn try_collect_uniform_prebuilt_cols(
         (Some(zl), Some(nz)) => Ok(Some((zl, nz, cols))),
         _ => Ok(None),
     }
+}
+
+#[derive(Debug)]
+struct PrunerLayoutFileStatsEvidence {
+    layout: LayoutRef,
+    row_count: u64,
+    segment_map: Arc<[SegmentSpec]>,
+    shared_state: Arc<crate::registry::VortexSharedState>,
+    object_id: ObjectId,
+    session: VortexSession,
+}
+
+impl EvidenceSource for PrunerLayoutFileStatsEvidence {
+    fn zone_bounds(&self) -> ZoneBounds {
+        ZoneBounds::Fixed {
+            zone_len: self.row_count.max(1),
+            row_count: self.row_count,
+        }
+    }
+
+    fn bind_zone_stat(
+        &self,
+        input: &BoundExpression,
+        agg: &AggregateFnRef,
+        stat_dtype: &DType,
+        io: &mut IoCx<'_>,
+    ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
+        if self.row_count == 0 {
+            return Box::pin(async { Ok(None) });
+        }
+        let Some((path, via_variant_get)) = extract_field_or_variant_path(input) else {
+            return Box::pin(async { Ok(None) });
+        };
+        let input_dtype = input.dtype().clone();
+        let agg = agg.clone();
+        let stat_dtype = stat_dtype.clone();
+        let bounds = self.zone_bounds();
+        let scheduler = Arc::clone(io.scheduler());
+        Box::pin(async move {
+            let scope = scheduler.scope();
+            let mut owned_sess = scheduler.session(&scope);
+            let mut sub_io = IoCx::new(&scheduler, &mut owned_sess, Some(&scope));
+            let Some((agg_stats, field_dtype)) = resolve_layout_field_stats_sans_io(
+                &self.layout,
+                &path,
+                &self.segment_map,
+                None,
+                Some(&self.shared_state),
+                self.object_id,
+                &self.session,
+                &mut sub_io,
+            )
+            .await?
+            else {
+                return Ok(None);
+            };
+            if via_variant_get
+                && input_dtype.with_nullability(Nullability::Nullable)
+                    != field_dtype.with_nullability(Nullability::Nullable)
+            {
+                return Ok(None);
+            }
+            bind_single_zone_stat_from_aggregates(
+                &agg_stats,
+                &field_dtype,
+                &bounds,
+                &agg,
+                &stat_dtype,
+                None,
+            )
+        })
+    }
+}
+
+fn layout_has_shredded_file_stats(
+    root_layout: &LayoutRef,
+    filter_cols: &[FieldId],
+) -> VortexResult<bool> {
+    if !root_layout.dtype().is_struct() {
+        return Ok(false);
+    }
+    for &col in filter_cols {
+        if let Some(field_layout) = root_layout.slot(col.0 + 1)?
+            && field_contains_file_stats(&field_layout, 0)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn field_contains_file_stats(layout: &LayoutRef, depth: usize) -> VortexResult<bool> {
+    if depth > 4 {
+        return Ok(false);
+    }
+    let id = layout.encoding_id();
+    if id == crate::layout_ids::file_stats() {
+        return Ok(true);
+    }
+    if id == crate::layout_ids::variant() {
+        if let Some(shredded) = layout.slot(2)? {
+            return field_contains_file_stats(&shredded, depth + 1);
+        }
+        return Ok(false);
+    }
+    if let Some(chunked) = layout.as_opt::<Chunked>() {
+        for idx in 0..chunked.nchildren().min(4) {
+            if let Some(child) = layout.slot(idx)?
+                && field_contains_file_stats(&child, depth + 1)?
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }

@@ -849,6 +849,8 @@ fn collect_layout_segment_announces(
         return Ok(());
     }
     if id == crate::layout_ids::zoned()
+        || id == crate::layout_ids::zoned_v2()
+        || id == crate::layout_ids::file_stats()
         || id == crate::layout_ids::stats()
         || id == crate::layout_ids::indexed()
     {
@@ -863,6 +865,11 @@ fn collect_layout_segment_announces(
                 out,
             )?;
         }
+        return Ok(());
+    }
+    if id == crate::layout_ids::variant() {
+        // Avoid announcing unreferenced shredded fields or `core` storage; `VortexVariantNestedNode`
+        // batches only the active shredded / core leaf reads in one coalesced `ReadBatch`.
         return Ok(());
     }
     if id == crate::layout_ids::dict() {

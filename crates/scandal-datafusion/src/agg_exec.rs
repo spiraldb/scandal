@@ -30,7 +30,7 @@ use scandal::compile::{Blueprint, EvidenceEvaluator};
 use scandal::host::SharedIoPump;
 use scandal::io::IoScheduler;
 use scandal::plan::{
-    AggRequest, AggregateFnRef, AggregateFnVTableExt, FieldId, NumericalAggregateOpts, Plan,
+    AggRequest, AggregateFnRef, AggregateFnVTableExt, Emit, FieldId, NumericalAggregateOpts, Plan,
     TotalOrderFloatExtremum, TotalOrderFloatOpts,
 };
 use scandal::scan::{OrderMode, Scan, ScanAggState, ScanOptions};
@@ -44,7 +44,7 @@ use vortex_error::VortexError;
 use vortex_expr::Expression;
 
 use crate::exec::ScandalExec;
-use crate::expr::{DynamicValue, PushedPredicate};
+use crate::expr::{DynamicValue, OpenTimeDynamicPruning, PushedPredicate};
 use crate::provider::vortex_to_df_err;
 
 /// Supported pushdown aggregate descriptor lowered onto [`ScandalAggExec`] and [`ScandalGroupByExec`](crate::ScandalGroupByExec).
@@ -641,9 +641,27 @@ impl ScandalAggExec {
             zone_cols.dedup();
         }
 
-        let (root_plan, _bp, _open_cols, scheduler, pump, _cloud) = self
+        let (root_plan, _bp, _open_cols, scheduler, pump, _cloud, _) = self
             .source
-            .open_plan_with_zone_cols(&zone_cols, false)
+            .open_plan_for_custom_blueprint(
+                &zone_cols,
+                &[],
+                false,
+                &OpenTimeDynamicPruning::default(),
+                |dt, preds| {
+                    let bound_filter =
+                        PushedPredicate::bind_conjunction(preds, dt).map_err(vortex_to_df_err)?;
+                    let mut requests = Vec::with_capacity(self.aggs.len() * 2);
+                    for a in &self.aggs {
+                        a.push_agg_requests(dt, &mut requests)?;
+                    }
+                    Ok(Arc::new(Blueprint::compile_emit_with_session(
+                        bound_filter,
+                        Emit::Aggregate(requests),
+                        self.source.vortex_session(),
+                    )))
+                },
+            )
             .await?;
 
         // Partition top-level file/plan children by schema `DType` without eagerly flattening

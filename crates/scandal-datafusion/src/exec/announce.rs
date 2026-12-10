@@ -465,10 +465,14 @@ pub(super) async fn wrap_vortex_dynamic_zones(
             continue;
         }
 
-        let Some(field_layout) = (if root.dtype().is_struct() {
-            root.slot(col.0 + 1)?
+        let mut struct_root = Arc::clone(root);
+        while let Some(fs) = struct_root.as_opt::<vortex_layout::layouts::file_stats::FileStats>() {
+            struct_root = fs.child()?;
+        }
+        let Some(mut field_layout) = (if struct_root.dtype().is_struct() {
+            struct_root.slot(col.0 + 1)?
         } else if col.0 == 0 {
-            Some(Arc::clone(root))
+            Some(Arc::clone(&struct_root))
         } else {
             None
         }) else {
@@ -477,22 +481,27 @@ pub(super) async fn wrap_vortex_dynamic_zones(
             }
             continue;
         };
-        let Some(zl) = field_layout
-            .as_opt::<Zoned>()
-            .map(|z| {
-                z.zone_maps()
-                    .first()
-                    .and_then(|zm| u64::try_from(zm.zone_len()).ok())
-                    .unwrap_or(0)
-            })
-            .filter(|&zl| zl > 0)
-        else {
+        while let Some(fs) = field_layout.as_opt::<vortex_layout::layouts::file_stats::FileStats>()
+        {
+            field_layout = fs.child()?;
+        }
+        let Some((slot_idx, zl)) = field_layout.as_opt::<Zoned>().and_then(|z| {
+            z.zone_maps()
+                .iter()
+                .enumerate()
+                .filter(|(_, zm)| !zm.aggregate_fns().is_empty())
+                .filter_map(|(idx, zm)| {
+                    let zl = u64::try_from(zm.zone_len()).ok()?;
+                    (zl > 0).then_some((idx + 1, zl))
+                })
+                .min_by_key(|&(_, zl)| zl)
+        }) else {
             if let Some(cache) = decoded_cache {
                 cache.write().insert(col, None);
             }
             continue;
         };
-        let Some(stats_layout) = field_layout.slot(1)? else {
+        let Some(stats_layout) = field_layout.slot(slot_idx)? else {
             if let Some(cache) = decoded_cache {
                 cache.write().insert(col, None);
             }

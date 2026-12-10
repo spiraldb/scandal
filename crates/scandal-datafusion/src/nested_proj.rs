@@ -252,11 +252,13 @@ fn narrow_scandal_exec(
         return None;
     }
     let proj_schema = scandal.schema();
-    if !proj_schema
-        .fields()
-        .iter()
-        .any(|f| matches!(f.data_type(), DataType::Struct(_)))
-    {
+    if !proj_schema.fields().iter().any(|f| {
+        matches!(f.data_type(), DataType::Struct(_))
+            && !matches!(
+                f.extension_type_name(),
+                Some("arrow.parquet.variant" | "parquet.variant")
+            )
+    }) {
         return None;
     }
 
@@ -286,7 +288,9 @@ fn narrow_scandal_exec(
         let col_name = field.name().as_str();
         match (field.data_type(), table_usage.get(&tbl_idx)) {
             (DataType::Struct(_), Some(NestedSlotUsage::Narrowed(paths)))
-                if !paths.is_empty() && can_pad_unreferenced_siblings(field.data_type(), paths) =>
+                if field.extension_type_name() != Some("parquet.variant")
+                    && !paths.is_empty()
+                    && can_pad_unreferenced_siblings(field.data_type(), paths) =>
             {
                 any_narrowed = true;
                 for sub_path in paths {

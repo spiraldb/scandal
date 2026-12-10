@@ -127,67 +127,86 @@ impl Worker {
             let Some(resolved_path) = resolve_path_in_plan(&plan, target_path)? else {
                 continue;
             };
-            let Plan::Indexed {
-                data: col_data,
-                evidence: col_ev,
-            } = resolved_path.leaf_plan.as_ref()
-            else {
-                continue;
-            };
             if !self.can_use_path_evidence(c_idx, resolved_path.any_ancestor_nullable) {
                 continue;
             }
-            let bounds = col_ev.zone_bounds();
             let cur_gen = self.conjunct_dyn_gen(c_idx);
-            if bounds.is_empty()
-                || !state
-                    .evaluated_col_evidence
-                    .insert((c_idx, target_path.clone(), cur_gen))
+            let mut layer_plan = &resolved_path.leaf_plan;
+            let mut layer_idx = 0usize;
+            while let Plan::Indexed {
+                data: col_data,
+                evidence: col_ev,
+            } = layer_plan.as_ref()
             {
-                continue;
-            }
-            let col_span = 0..col_data.row_count();
-            if col_ev.zone_stat_cost() == EvidenceCost::InMemory
-                && let Some(sync_res) = self.try_eval_evidence_sync(
-                    col_ev.as_ref(),
-                    col_data,
-                    &bounds,
-                    col_span,
-                    &active_rows,
-                    &state.satisfaction,
-                    Some((c_idx, resolved_path.any_ancestor_nullable)),
-                )
-            {
-                let resolved = sync_res?;
-                if !self.apply_column_evidence(
-                    c_idx,
-                    &bounds,
-                    resolved,
-                    &mut active_rows,
-                    &mut state.satisfaction,
-                ) {
-                    return Ok(());
+                let cur_layer = layer_idx;
+                layer_idx += 1;
+                layer_plan = col_data;
+
+                let bounds = col_ev.zone_bounds();
+                if bounds.is_empty()
+                    || !state.evaluated_col_evidence.insert((
+                        c_idx,
+                        target_path.clone(),
+                        cur_layer,
+                        cur_gen,
+                    ))
+                {
+                    continue;
                 }
-                continue;
-            }
-            if col_ev.zone_stat_cost() == EvidenceCost::InMemory
-                || self.passes_eval_index_roi_gate_with_fallback(
-                    col_ev.as_ref(),
-                    path_expr,
-                    col_data,
-                    Some(&plan),
-                    &active_rows,
-                    &ColMask::all(),
-                )
-            {
-                io_candidates.push((
-                    c_idx,
-                    resolved_path.any_ancestor_nullable,
-                    path_expr.clone(),
-                    Arc::clone(col_ev),
-                    Arc::clone(col_data),
-                    bounds,
-                ));
+                let col_span = 0..col_data.row_count();
+                if col_ev.zone_stat_cost() == EvidenceCost::InMemory
+                    && let Some(sync_res) = self.try_eval_evidence_sync(
+                        col_ev.as_ref(),
+                        col_data,
+                        &bounds,
+                        col_span,
+                        &active_rows,
+                        &state.satisfaction,
+                        Some((c_idx, resolved_path.any_ancestor_nullable)),
+                    )
+                {
+                    let resolved = sync_res?;
+                    if !self.apply_column_evidence(
+                        c_idx,
+                        &bounds,
+                        resolved,
+                        &mut active_rows,
+                        &mut state.satisfaction,
+                    ) {
+                        return Ok(());
+                    }
+                    if state
+                        .satisfaction
+                        .get(c_idx)
+                        .is_some_and(ConjunctSatisfaction::is_all)
+                    {
+                        break;
+                    }
+                    continue;
+                }
+                if col_ev.zone_stat_cost() == EvidenceCost::InMemory
+                    || self.passes_eval_index_roi_gate_with_fallback(
+                        col_ev.as_ref(),
+                        path_expr,
+                        col_data,
+                        Some(&plan),
+                        &active_rows,
+                        &ColMask::all(),
+                    )
+                {
+                    io_candidates.push((
+                        c_idx,
+                        resolved_path.any_ancestor_nullable,
+                        path_expr.clone(),
+                        Arc::clone(col_ev),
+                        Arc::clone(col_data),
+                        bounds,
+                    ));
+                    // Wait for this outer evidence layer to settle before considering inner layers
+                    // (e.g. a whole-column `vortex.zoned.v2` or `vortex.file_stats` layer may prune
+                    // the whole column without reading inner fine-grained zone maps).
+                    break;
+                }
             }
         }
 
@@ -348,23 +367,39 @@ impl Worker {
             };
 
             if let Some(filter_fields) = filter_fields_opt {
-                // 1. Per-column / nested-path `Plan::Indexed` inspection.
+                // 1. Per-column / nested-path `Plan::Indexed` inspection (walking nested layers
+                //    outer-to-inner, e.g. whole-column `vortex.zoned.v2` / `vortex.file_stats`
+                //    outside fine-grained zone maps).
                 let cur_gen = self.conjunct_dyn_gen(c_idx);
                 if filter_fields.len() == 1
                     && let Some((target_path, path_expr)) = &conjunct.single_path_expr
                     && let Some(resolved_path) =
                         resolve_path_in_plan(&state.lease.plan, target_path)?
-                    && let Plan::Indexed {
+                    && self.can_use_path_evidence(c_idx, resolved_path.any_ancestor_nullable)
+                {
+                    let mut layer_plan = &resolved_path.leaf_plan;
+                    let mut layer_idx = 0usize;
+                    let mut satisfied_all = false;
+                    while let Plan::Indexed {
                         data: col_data,
                         evidence: col_ev,
-                    } = resolved_path.leaf_plan.as_ref()
-                    && self.can_use_path_evidence(c_idx, resolved_path.any_ancestor_nullable)
-                    && state
-                        .evaluated_col_evidence
-                        .insert((c_idx, target_path.clone(), cur_gen))
-                {
-                    let bounds = col_ev.zone_bounds();
-                    if !bounds.is_empty() {
+                    } = layer_plan.as_ref()
+                    {
+                        let cur_layer = layer_idx;
+                        layer_idx += 1;
+                        layer_plan = col_data;
+
+                        let bounds = col_ev.zone_bounds();
+                        if bounds.is_empty()
+                            || !state.evaluated_col_evidence.insert((
+                                c_idx,
+                                target_path.clone(),
+                                cur_layer,
+                                cur_gen,
+                            ))
+                        {
+                            continue;
+                        }
                         let col_span = 0..col_data.row_count();
                         if col_ev.zone_stat_cost() == EvidenceCost::InMemory
                             && let Some(sync_res) = self.try_eval_evidence_sync(
@@ -392,8 +427,8 @@ impl Worker {
                                 .get(c_idx)
                                 .is_some_and(ConjunctSatisfaction::is_all)
                             {
-                                step += 1;
-                                continue;
+                                satisfied_all = true;
+                                break;
                             }
                         } else if col_ev.zone_stat_cost() == EvidenceCost::InMemory
                             || self.passes_eval_index_roi_gate_with_fallback(
@@ -437,6 +472,10 @@ impl Worker {
                             )?;
                             return Ok(());
                         }
+                    }
+                    if satisfied_all {
+                        step += 1;
+                        continue;
                     }
                 }
 

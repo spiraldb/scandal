@@ -419,6 +419,9 @@ pub(super) async fn build_vortex_from_cached(
     if surviving_windows.len() == 1 && surviving_windows[0] == (0..full_rows) {
         let data_plan = registry.lower(root, &base_cx)?;
         if one_zone_per_morsel && static_conjuncts.is_empty() {
+            if matches!(*data_plan, Plan::Indexed { .. }) {
+                return Ok((data_plan, dyn_pruned));
+            }
             return Ok((
                 Arc::new(Plan::Indexed {
                     data: data_plan,

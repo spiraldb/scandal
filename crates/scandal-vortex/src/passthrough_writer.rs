@@ -1440,6 +1440,8 @@ fn assemble_column_data_layout(
 fn unwrap_aux_wrappers(layout: &LayoutRef) -> VortexResult<LayoutRef> {
     let id = layout.encoding_id();
     if (id == crate::layout_ids::zoned()
+        || id == crate::layout_ids::zoned_v2()
+        || id == crate::layout_ids::file_stats()
         || id == crate::layout_ids::stats()
         || id == crate::layout_ids::indexed())
         && let Some(data) = layout.slot(0)?

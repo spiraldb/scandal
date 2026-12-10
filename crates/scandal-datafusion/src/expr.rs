@@ -1513,15 +1513,20 @@ pub(crate) fn convert_dynamic_filter_to_vortex(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::common::config::ConfigOptions;
+    use datafusion::logical_expr::{ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
+    use datafusion::physical_expr::ScalarFunctionExpr;
     use vortex::VortexSessionDefault;
     use vortex_array::arrays::bool::BoolArrayExt;
     use vortex_array::arrays::{BoolArray, StructArray};
     use vortex_array::builders::DecimalBuilder;
-    use vortex_array::dtype::{DecimalDType, FieldNames, Nullability};
+    use vortex_array::dtype::{DecimalDType, FieldNames, Nullability, PType};
     use vortex_array::validity::Validity;
     use vortex_array::{IntoArray, VortexSessionExecute};
     use vortex_buffer::BufferAllocatorRef;
     use vortex_expr::ArrayExprExt;
+    use vortex_functions::expr::variant_get;
+    use vortex_functions::variant_get::{VariantPath, VariantPathElement};
 
     fn eval_decimal4_2_filter(
         pred: &PushedPredicate,
@@ -1706,6 +1711,147 @@ mod tests {
             translate_physical_expr(&expr_38, &proj, &schema_38, &session),
             TranslatedFilter::Inexact(_)
         ));
+        Ok(())
+    }
+
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct TestVariantGetUdf {
+        name: &'static str,
+        signature: Signature,
+        return_type: DataType,
+    }
+
+    impl ScalarUDFImpl for TestVariantGetUdf {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn signature(&self) -> &Signature {
+            &self.signature
+        }
+
+        fn return_type(&self, _arg_types: &[DataType]) -> datafusion::common::Result<DataType> {
+            Ok(self.return_type.clone())
+        }
+
+        fn invoke_with_args(
+            &self,
+            _args: ScalarFunctionArgs,
+        ) -> datafusion::common::Result<ColumnarValue> {
+            Err(datafusion::common::DataFusionError::Internal(format!(
+                "test UDF {} should not be invoked during translation",
+                self.name
+            )))
+        }
+    }
+
+    #[test]
+    fn try_variant_get_translates_to_native_and_strict_variant_get_stays_unsupported()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let session = crate::default_scandal_session();
+        let variant_field = session
+            .arrow()
+            .to_arrow_field("data", &DType::Variant(Nullability::NonNullable))?;
+        let schema = Schema::new(vec![variant_field]);
+        let col_expr: Arc<dyn PhysicalExpr> = Arc::new(PhysicalColumn::new("data", 0));
+        let proj = [0_usize];
+
+        let mk_udf = |name: &'static str,
+                      path: &str,
+                      hint: Option<&str>,
+                      ret_dt: DataType|
+         -> Result<Arc<dyn PhysicalExpr>, Box<dyn std::error::Error>> {
+            let mut args: Vec<Arc<dyn PhysicalExpr>> = vec![
+                Arc::clone(&col_expr),
+                Arc::new(PhysicalLiteral::new(ScalarValue::Utf8(Some(
+                    path.to_string(),
+                )))),
+            ];
+            if let Some(h) = hint {
+                args.push(Arc::new(PhysicalLiteral::new(ScalarValue::Utf8(Some(
+                    h.to_string(),
+                )))));
+            }
+            let udf = TestVariantGetUdf {
+                name,
+                signature: Signature::any(args.len(), Volatility::Immutable),
+                return_type: ret_dt,
+            };
+            Ok(Arc::new(ScalarFunctionExpr::try_new(
+                Arc::new(ScalarUDF::from(udf)),
+                args,
+                &schema,
+                Arc::new(ConfigOptions::new()),
+            )?))
+        };
+
+        // 1. 3-arg `try_variant_get(data, '$.commit.collection', 'VARCHAR') = 'posts'` -> Exact native `variant_get`.
+        let vg3 = mk_udf(
+            "try_variant_get",
+            "$.commit.collection",
+            Some("VARCHAR"),
+            DataType::Utf8View,
+        )?;
+        let eq_expr: Arc<dyn PhysicalExpr> = Arc::new(PhysicalBinaryExpr::new(
+            vg3,
+            Operator::Eq,
+            Arc::new(PhysicalLiteral::new(ScalarValue::Utf8View(Some(
+                "posts".to_string(),
+            )))),
+        ));
+        let TranslatedFilter::Exact(pred3) =
+            translate_physical_expr(&eq_expr, &proj, &schema, &session)
+        else {
+            return Err("expected Exact translation for 3-arg try_variant_get".into());
+        };
+        assert_eq!(pred3.referenced_cols(), &[FieldId(0)]);
+        let expected_vg3 = vortex_expr::eq(
+            variant_get(
+                get_item("data", root()),
+                VariantPath::new([
+                    VariantPathElement::field("commit"),
+                    VariantPathElement::field("collection"),
+                ]),
+                Some(DType::Utf8(Nullability::Nullable)),
+            ),
+            lit("posts"),
+        );
+        assert_eq!(pred3.expr(), &expected_vg3);
+
+        // 2. 2-arg rewritten `try_variant_get(data, '$.lat') >= 100` -> Exact native `variant_get`.
+        let vg2 = mk_udf("try_variant_get", "$.lat", None, DataType::Int64)?;
+        let ge_expr: Arc<dyn PhysicalExpr> = Arc::new(PhysicalBinaryExpr::new(
+            vg2,
+            Operator::GtEq,
+            Arc::new(PhysicalLiteral::new(ScalarValue::Int64(Some(100)))),
+        ));
+        let TranslatedFilter::Exact(pred2) =
+            translate_physical_expr(&ge_expr, &proj, &schema, &session)
+        else {
+            return Err("expected Exact translation for 2-arg try_variant_get".into());
+        };
+        assert_eq!(pred2.referenced_cols(), &[FieldId(0)]);
+        let expected_vg2 = vortex_expr::gt_eq(
+            variant_get(
+                get_item("data", root()),
+                VariantPath::field("lat"),
+                Some(DType::Primitive(PType::I64, Nullability::Nullable)),
+            ),
+            lit(100_i64),
+        );
+        assert_eq!(pred2.expr(), &expected_vg2);
+
+        // 3. Strict `variant_get(data, '$.lat', 'BIGINT') >= 100` stays in DataFusion (Unsupported).
+        let strict_vg = mk_udf("variant_get", "$.lat", Some("BIGINT"), DataType::Int64)?;
+        let strict_ge: Arc<dyn PhysicalExpr> = Arc::new(PhysicalBinaryExpr::new(
+            strict_vg,
+            Operator::GtEq,
+            Arc::new(PhysicalLiteral::new(ScalarValue::Int64(Some(100)))),
+        ));
+        assert_eq!(
+            translate_physical_expr(&strict_ge, &proj, &schema, &session),
+            TranslatedFilter::Unsupported
+        );
 
         Ok(())
     }

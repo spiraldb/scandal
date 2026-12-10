@@ -113,6 +113,8 @@ pub(crate) fn compute_natural_chunk_windows(
     field_masks: Option<&[FieldMask]>,
     shared_state: &VortexSharedState,
 ) -> VortexResult<Vec<Range<u64>>> {
+    let layout = crate::stats::unwrap_file_stats_layout(layout)?;
+    let layout = &layout;
     let full_rows = layout.row_count();
     if full_rows == 0 {
         return Ok(iter::once(0..0).collect());
@@ -377,6 +379,8 @@ pub(crate) fn compute_struct_morsel_windows(
     field_masks: Option<&[FieldMask]>,
     shared_state: &VortexSharedState,
 ) -> VortexResult<Vec<Range<u64>>> {
+    let layout = crate::stats::unwrap_file_stats_layout(layout)?;
+    let layout = &layout;
     let full_rows = layout.row_count();
     if full_rows == 0 || base_target_rows == 0 {
         return Ok(iter::once(0..full_rows).collect());
@@ -526,6 +530,7 @@ fn layout_may_have_interior_splits(layout: &LayoutRef) -> VortexResult<bool> {
     }
     if id == crate::layout_ids::chunked()
         || id == crate::layout_ids::struct_()
+        || id == crate::layout_ids::variant()
         || layout.is::<List>()
     {
         return Ok(true);
@@ -537,6 +542,8 @@ fn layout_may_have_interior_splits(layout: &LayoutRef) -> VortexResult<bool> {
         };
     }
     if id == crate::layout_ids::zoned()
+        || id == crate::layout_ids::zoned_v2()
+        || id == crate::layout_ids::file_stats()
         || id == crate::layout_ids::stats()
         || id == crate::layout_ids::indexed()
     {
@@ -582,6 +589,8 @@ fn collect_layout_splits_at(
     }
     let id = layout.encoding_id();
     if id == crate::layout_ids::zoned()
+        || id == crate::layout_ids::zoned_v2()
+        || id == crate::layout_ids::file_stats()
         || id == crate::layout_ids::stats()
         || id == crate::layout_ids::indexed()
     {
@@ -599,6 +608,36 @@ fn collect_layout_splits_at(
                 soft: Vec::new(),
             }),
         };
+    }
+    if id == crate::layout_ids::variant() {
+        let mut children = Vec::with_capacity(2);
+        if let Some(core) = layout.slot(1)? {
+            children.push(collect_layout_splits_at(
+                &core,
+                base_offset,
+                outer_rows,
+                &[FieldMask::All],
+                max_fanout,
+                has_list_col,
+            )?);
+        }
+        if let Some(shredded) = layout.slot(2)? {
+            children.push(collect_layout_splits_at(
+                &shredded,
+                base_offset,
+                outer_rows,
+                &[FieldMask::All],
+                max_fanout,
+                has_list_col,
+            )?);
+        }
+        if children.is_empty() {
+            return Ok(FieldSplits {
+                boundaries: vec![span_end],
+                soft: Vec::new(),
+            });
+        }
+        return Ok(combine_child_splits(children, base_offset, span_end));
     }
     if id == crate::layout_ids::dict() {
         return match layout.slot(1)? {

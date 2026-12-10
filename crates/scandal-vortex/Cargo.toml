@@ -25,6 +25,7 @@ vortex-buffer = { workspace = true }
 vortex-error = { workspace = true }
 vortex-expr = { workspace = true }
 vortex-file = { workspace = true }
+vortex-functions = { workspace = true }
 vortex-io = { workspace = true }
 vortex-layout = { workspace = true }
 vortex-mask = { workspace = true }
@@ -38,7 +39,6 @@ arrow-array = { workspace = true }
 scandal = { workspace = true, features = ["arrow", "vortex-io"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
-vortex-functions = { workspace = true }
 
 [[test]]
 name = "semi_join_e2e"

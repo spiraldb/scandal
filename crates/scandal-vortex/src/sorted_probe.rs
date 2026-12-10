@@ -64,7 +64,8 @@ impl VortexSemiJoinZones {
         object_id: ObjectId,
         session: &VortexSession,
     ) -> VortexResult<Option<Vec<VortexZoneMetaSpec>>> {
-        let root = footer.layout();
+        let unwrapped_root = crate::stats::unwrap_file_stats_layout(footer.layout())?;
+        let root = &unwrapped_root;
         let row_count = root.row_count();
         if row_count == 0 {
             return Ok(None);
@@ -431,16 +432,13 @@ fn collect_zoned_specs_recursive(
     if row_count == 0 {
         return Ok(true);
     }
+    let unwrapped = crate::stats::unwrap_file_stats_layout(layout)?;
+    let layout = &unwrapped;
     if let Some(zoned) = layout.as_opt::<Zoned>() {
-        let zone_len = zoned
-            .zone_maps()
-            .first()
-            .and_then(|zm| u64::try_from(zm.zone_len()).ok())
-            .unwrap_or(0);
-        if zone_len == 0 {
+        let Some((slot_idx, zone_len, _)) = crate::stats::finest_readable_zone_map(zoned) else {
             return Ok(false);
-        }
-        let Some(stats_layout) = layout.slot(1)? else {
+        };
+        let Some(stats_layout) = layout.slot(slot_idx)? else {
             return Ok(false);
         };
         if stats_layout.as_opt::<Flat>().is_none() {

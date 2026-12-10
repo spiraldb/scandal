@@ -1512,14 +1512,23 @@ pub(crate) type RegisteredObjectSpec = (ObjectId, Option<u64>, ObjectIdentity);
 
 #[cfg(test)]
 mod tests {
+    use std::any::Any;
     use std::io::Write as _;
+    use std::num::NonZeroU32;
     use std::sync::Arc;
 
-    use arrow_array::{Int64Array, RecordBatch};
+    use arrow_array::{Array, Int64Array, RecordBatch, StringArray};
     use arrow_schema::{DataType, Field, Schema};
     use bytes::Bytes;
     use datafusion::catalog::TableProvider as _;
     use datafusion::common::arrow::temporal_conversions::timestamp_ns_to_datetime;
+    use datafusion::common::{DataFusionError, ScalarValue};
+    use datafusion::execution::SessionStateBuilder;
+    use datafusion::logical_expr::{
+        ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+        Volatility,
+    };
+    use datafusion::physical_plan::{ExecutionPlan, collect};
     use datafusion::prelude::SessionContext;
     use object_store::memory::InMemory;
     use object_store::path::Path as ObjectPath;
@@ -1528,12 +1537,25 @@ mod tests {
     use scandal::cache::{MemoryKvCache, PlanCacheIdentity, ScanKvCache};
     use scandal::plan::Plan;
     use tempfile::NamedTempFile;
+    use vortex_array::arrays::{PrimitiveArray, StructArray, VarBinViewArray, VariantArray};
+    use vortex_array::dtype::{DType, FieldNames};
+    use vortex_array::validity::Validity;
+    use vortex_array::IntoArray;
+    use vortex_buffer::ByteBufferMut;
+    use vortex_file::{WriteOptionsSessionExt, WriteStrategyBuilder};
+    use vortex_layout::layouts::zoned::writer::{ZonedLayoutOptions, default_zone_maps};
+    use vortex_parquet_variant::ParquetVariant;
 
     use super::{
         ScandalFormat, ScandalObjectEntry, ScandalTableConfig, ScandalTableProvider,
-        local_file_object_identity, object_identity_from_local_metadata, object_identity_from_meta,
+        default_scandal_session, local_file_object_identity, object_identity_from_local_metadata,
+        object_identity_from_meta,
     };
+    use crate::agg_exec::ScandalAggExec;
     use crate::exec::ScandalExec;
+    use crate::group_by_exec::ScandalGroupByExec;
+    use crate::optimizer::SessionStateBuilderExt;
+    use crate::rules::{ScandalProbeHydrateExec, register_scandal_new_rules};
 
     fn collect_cache_identities(plan: &Arc<Plan>, out: &mut Vec<PlanCacheIdentity>) {
         if let Some(id) = plan.cache_identity() {
@@ -1677,6 +1699,296 @@ mod tests {
                 "ObjectMeta-backed plan identity must carry a non-empty version token"
             );
         }
+        Ok(())
+    }
+
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct SqlTryVariantGetUdf {
+        signature: Signature,
+    }
+
+    impl ScalarUDFImpl for SqlTryVariantGetUdf {
+        fn name(&self) -> &str {
+            "try_variant_get"
+        }
+
+        fn signature(&self) -> &Signature {
+            &self.signature
+        }
+
+        fn return_type(&self, _arg_types: &[DataType]) -> datafusion::common::Result<DataType> {
+            Ok(DataType::Utf8)
+        }
+
+        fn return_field_from_args(
+            &self,
+            args: ReturnFieldArgs<'_>,
+        ) -> datafusion::common::Result<Arc<Field>> {
+            let dt = match args.scalar_arguments.get(2).and_then(|s| *s) {
+                Some(ScalarValue::Utf8(Some(s))) if s.eq_ignore_ascii_case("BIGINT") => {
+                    DataType::Int64
+                }
+                _ => DataType::Utf8,
+            };
+            Ok(Arc::new(Field::new("try_variant_get", dt, true)))
+        }
+
+        fn invoke_with_args(
+            &self,
+            _args: ScalarFunctionArgs,
+        ) -> datafusion::common::Result<ColumnarValue> {
+            Err(DataFusionError::Internal(
+                "try_variant_get should have been pushed down into Scandal/Vortex".to_string(),
+            ))
+        }
+    }
+
+    fn plan_contains<T: 'static>(plan: &Arc<dyn ExecutionPlan>) -> bool {
+        if (plan.as_ref() as &dyn Any).is::<T>() {
+            return true;
+        }
+        plan.children().iter().any(|c| plan_contains::<T>(c))
+    }
+
+    fn find_plan<'a, T: 'static>(plan: &'a Arc<dyn ExecutionPlan>) -> Option<&'a T> {
+        if let Some(found) = (plan.as_ref() as &dyn Any).downcast_ref::<T>() {
+            return Some(found);
+        }
+        for child in plan.children() {
+            if let Some(found) = find_plan::<T>(child) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn vortex_file_stats_zoned_v2_and_variant_e2e_queries()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let session = default_scandal_session();
+        let n = 16usize;
+
+        // Parquet Variant metadata dictionary containing `["lat", "svc"]` + empty object `value`
+        // (all field values are shredded in `typed_value`).
+        let meta_bytes: &[u8] = &[
+            0x11_u8, 0x02, 0x00, 0x03, 0x06, b'l', b'a', b't', b's', b'v', b'c',
+        ];
+        let metadata = VarBinViewArray::from_iter_bin(vec![meta_bytes; n]).into_array();
+        let value = VarBinViewArray::from_iter_bin(vec![&[0x02_u8, 0x00, 0x00][..]; n]).into_array();
+        let core = ParquetVariant::try_new(Validity::NonNullable, metadata, Some(value), None)?
+            .into_array();
+        let svc_vals: Vec<&str> = (0..n)
+            .map(|i| if i < 6 { "auth" } else { "billing" })
+            .collect();
+        let lat_vals: Vec<Option<i64>> = (0..n)
+            .map(|i| Some(i64::try_from(i).unwrap_or(0) * 10))
+            .collect();
+        let shredded = StructArray::try_new(
+            FieldNames::from(["svc", "lat"]),
+            vec![
+                VarBinViewArray::from_iter_str(svc_vals).into_array(),
+                PrimitiveArray::from_option_iter(lat_vals).into_array(),
+            ],
+            n,
+            Validity::AllValid,
+        )?
+        .into_array();
+        let variant_col = VariantArray::try_new(core, Some(shredded))?.into_array();
+
+        let mk_i64 = |base: i64| {
+            PrimitiveArray::from_iter((0..n).map(|i| base + i64::try_from(i).unwrap_or(0)))
+                .into_array()
+        };
+        let table = StructArray::from_fields(&[
+            ("ts", mk_i64(1000)),
+            ("data", variant_col),
+            ("p0", mk_i64(10)),
+            ("p1", mk_i64(20)),
+            ("p2", mk_i64(30)),
+            ("p3", mk_i64(40)),
+            ("p4", mk_i64(50)),
+        ])?
+        .into_array();
+
+        // Write a Vortex file with root `FileStatsLayout`, multi-zone-map `ZonedV2` (zone_len=4 + 16),
+        // and complete shredded `VariantLayout`.
+        let two_zone_maps = |dtype: &DType| {
+            let fine = NonZeroU32::new(4).map_or(NonZeroU32::MIN, |z| z);
+            let whole = NonZeroU32::new(16).map_or(NonZeroU32::MIN, |z| z);
+            let mut zms = default_zone_maps(dtype, fine);
+            zms.extend(default_zone_maps(dtype, whole));
+            zms
+        };
+        let strategy = WriteStrategyBuilder::from_session(&session)
+            .with_zoned(ZonedLayoutOptions::default().override_type_zone_maps_with(two_zone_maps))
+            .build();
+        let mut buf = ByteBufferMut::empty();
+        session
+            .write_options()
+            .disable_editions()
+            .exclude_legacy_statistics()
+            .with_file_stats_layout()
+            .with_strategy(strategy)
+            .write(&mut buf, table.to_array_stream())
+            .await?;
+        let vx_bytes = buf.freeze();
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let obj_path = ObjectPath::from("agent_logs_v2.vortex");
+        let file_len = u64::try_from(vx_bytes.len())?;
+        store
+            .put(&obj_path, PutPayload::from_bytes(Bytes::from(vx_bytes.to_vec())))
+            .await?;
+
+        let provider = ScandalTableProvider::try_from_object_store(
+            ScandalFormat::Vortex,
+            Arc::clone(&store),
+            [ScandalObjectEntry::with_size(obj_path, file_len)],
+            ScandalTableConfig::new(),
+        )
+        .await?;
+
+        let state = register_scandal_new_rules(
+            SessionStateBuilder::new()
+                .with_default_features()
+                .with_scandal_optimizer_rules(),
+        )
+        .build();
+        let ctx = SessionContext::new_with_state(state);
+        ctx.register_udf(ScalarUDF::from(SqlTryVariantGetUdf {
+            signature: Signature::any(3, Volatility::Immutable),
+        }));
+        ctx.register_table("t", Arc::new(provider))?;
+
+        // 1. Filtered scan with `try_variant_get` pushed down cleanly into Scandal/Vortex (UDF never invoked!).
+        let df1 = ctx
+            .sql(
+                "SELECT ts FROM t \
+                 WHERE try_variant_get(data, '$.svc', 'VARCHAR') = 'billing' \
+                   AND try_variant_get(data, '$.lat', 'BIGINT') >= 120 \
+                 ORDER BY ts",
+            )
+            .await?;
+        let batches1 = df1.collect().await?;
+        let mut got_ts = Vec::new();
+        for b in &batches1 {
+            let arr = b
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .ok_or("expected Int64Array")?;
+            for i in 0..arr.len() {
+                got_ts.push(arr.value(i));
+            }
+        }
+        assert_eq!(got_ts, vec![1012, 1013, 1014, 1015]);
+
+        // 2. Ungrouped aggregates over shredded `try_variant_get`: `ScandalAggExec` folds in 0 leaf I/O via `VortexFileStatsSource`!
+        let plan2 = ctx
+            .sql(
+                "SELECT COUNT(*), \
+                        MIN(try_variant_get(data, '$.lat', 'BIGINT')), \
+                        MAX(try_variant_get(data, '$.lat', 'BIGINT')), \
+                        COUNT(try_variant_get(data, '$.lat', 'BIGINT')) \
+                 FROM t",
+            )
+            .await?
+            .create_physical_plan()
+            .await?;
+        assert!(
+            plan_contains::<ScandalAggExec>(&plan2),
+            "Expected AggregatePushdownRule to rewrite ungrouped VariantGet aggregates into ScandalAggExec: {plan2:?}"
+        );
+        let batches2 = collect(Arc::clone(&plan2), ctx.task_ctx()).await?;
+        assert_eq!(batches2.len(), 1);
+        let b2 = &batches2[0];
+        let v = |col: usize| -> Result<i64, Box<dyn std::error::Error>> {
+            Ok(b2
+                .column(col)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .ok_or("expected Int64Array")?
+                .value(0))
+        };
+        assert_eq!(v(0)?, 16);
+        assert_eq!(v(1)?, 0);
+        assert_eq!(v(2)?, 150);
+        assert_eq!(v(3)?, 16);
+        let agg_exec =
+            find_plan::<ScandalAggExec>(&plan2).ok_or("expected ScandalAggExec in plan")?;
+        let agg_tel = agg_exec.telemetry();
+        assert!(
+            agg_tel.zones_folded_zero_io > 0 && agg_tel.zones_scanned_fallback == 0,
+            "Expected 0-leaf-I/O FileStats folding in ScandalAggExec, got {agg_tel:?}"
+        );
+
+        // 3. Grouped aggregate over shredded `try_variant_get`: `ScandalGroupByExec`!
+        let plan3 = ctx
+            .sql(
+                "SELECT try_variant_get(data, '$.svc', 'VARCHAR') AS svc, COUNT(*) AS cnt \
+                 FROM t GROUP BY 1 ORDER BY 1",
+            )
+            .await?
+            .create_physical_plan()
+            .await?;
+        assert!(
+            plan_contains::<ScandalGroupByExec>(&plan3),
+            "Expected AggregatePushdownRule to rewrite VariantGet GROUP BY into ScandalGroupByExec: {plan3:?}"
+        );
+        let batches3 = collect(plan3, ctx.task_ctx()).await?;
+        let mut groups = Vec::new();
+        for b in &batches3 {
+            let s_arr = b
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .ok_or("expected StringArray")?;
+            let c_arr = b
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .ok_or("expected Int64Array")?;
+            for i in 0..b.num_rows() {
+                groups.push((s_arr.value(i).to_string(), c_arr.value(i)));
+            }
+        }
+        assert_eq!(
+            groups,
+            vec![("auth".to_string(), 6), ("billing".to_string(), 10)]
+        );
+
+        // 4. Wide Top-K with `Variant` payload column over `FileStatsLayout` + `ZonedV2`:
+        //    `TopKLateMaterializeProbeRule` (`ScandalProbeHydrateExec`) hydrates top-3 rows cleanly!
+        let plan4 = ctx
+            .sql("SELECT ts, data, p0, p1, p2, p3, p4 FROM t ORDER BY ts DESC LIMIT 3")
+            .await?
+            .create_physical_plan()
+            .await?;
+        assert!(
+            plan_contains::<ScandalProbeHydrateExec>(&plan4)
+                || plan_contains::<ScandalExec>(&plan4),
+            "Expected ScandalProbeHydrateExec or ScandalExec in Top-K plan: {plan4:?}"
+        );
+        let batches4 = collect(plan4, ctx.task_ctx()).await?;
+        let mut top_ts = Vec::new();
+        for b in &batches4 {
+            assert_eq!(b.num_columns(), 7);
+            let ts_arr = b
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .ok_or("expected Int64Array")?;
+            let p4_arr = b
+                .column(6)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .ok_or("expected Int64Array")?;
+            for i in 0..b.num_rows() {
+                top_ts.push((ts_arr.value(i), p4_arr.value(i)));
+            }
+        }
+        assert_eq!(top_ts, vec![(1015, 65), (1014, 64), (1013, 63)]);
+
         Ok(())
     }
 }

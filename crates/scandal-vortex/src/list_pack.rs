@@ -646,7 +646,10 @@ fn shift_row_set(rows: &RowSet, start: u64, end: u64) -> RowSet {
     RowSet::from_ranges(shifted)
 }
 
-async fn fetch_leaf_buffers(reqs: &[IoRequest], io: &mut IoCx<'_>) -> VortexResult<ReadBuffers> {
+pub(crate) async fn fetch_leaf_buffers(
+    reqs: &[IoRequest],
+    io: &mut IoCx<'_>,
+) -> VortexResult<ReadBuffers> {
     if reqs.is_empty() {
         return Ok(ReadBuffers::empty());
     }
@@ -756,7 +759,7 @@ fn concat_chunk_arrays(
         .map(IntoArray::into_array)
 }
 
-fn collect_subplan_leaf_reads(
+pub(crate) fn collect_subplan_leaf_reads(
     plan: &Plan,
     rows: &RowSet,
     masks: &[FieldMask],
@@ -966,7 +969,7 @@ fn is_single_segment_subplan(plan: &Plan, rows: &RowSet, masks: &[FieldMask]) ->
     }
 }
 
-fn execute_subplan_with_bufs<'a>(
+pub(crate) fn execute_subplan_with_bufs<'a>(
     plan: &'a Plan,
     rows: &'a RowSet,
     masks: &'a [FieldMask],

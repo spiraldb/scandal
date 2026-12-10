@@ -56,6 +56,11 @@ pub struct ScanQuery {
     /// [`Self::narrow_list_elements_for_layout`] still attaches element zone evidence on
     /// `ListLayout::elements`.
     unnest_element_filter: Option<(FieldPath, BoundExpression)>,
+    /// Sub-expressions referencing this column extracted from multi-column ancestor filter
+    /// conjuncts that could not narrow solely into `self.filters` (e.g.
+    /// `variant_get(body, '$.a', ...) = other_col`), so layout lowerers such as `VariantLowerer`
+    /// never drop shredded fields required by cross-column filters.
+    cross_filter_refs: Vec<BoundExpression>,
 }
 
 fn extract_unnest_element_filter(
@@ -89,6 +94,7 @@ impl ScanQuery {
             field_masks,
             has_opaque_filters: false,
             unnest_element_filter,
+            cross_filter_refs: Vec::new(),
         }
     }
 
@@ -101,6 +107,7 @@ impl ScanQuery {
             field_masks,
             has_opaque_filters: false,
             unnest_element_filter: None,
+            cross_filter_refs: Vec::new(),
         }
     }
 
@@ -123,6 +130,7 @@ impl ScanQuery {
             field_masks,
             has_opaque_filters: false,
             unnest_element_filter,
+            cross_filter_refs: Vec::new(),
         }
     }
 
@@ -155,14 +163,23 @@ impl ScanQuery {
         self
     }
 
-    /// Returns `true` when `filters` is empty, `output` is `None`, `field_masks` is empty, and
-    /// `has_opaque_filters` is `false`.
+    /// Returns `true` when `filters` is empty, `output` is `None`, `field_masks` is empty,
+    /// `cross_filter_refs` is empty, and `has_opaque_filters` is `false`.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.filters.is_empty()
             && self.output.is_none()
             && self.field_masks.is_empty()
+            && self.cross_filter_refs.is_empty()
             && !self.has_opaque_filters
+    }
+
+    /// Sub-expressions referencing this column extracted from multi-column ancestor filter
+    /// conjuncts that could not narrow solely into `self.filters`.
+    #[inline]
+    #[must_use]
+    pub fn cross_filter_refs(&self) -> &[BoundExpression] {
+        &self.cross_filter_refs
     }
 
     /// Returns the narrowed projection [`BoundExpression`] when `self.output` is `Some(Emit::Project(_))`.
@@ -221,6 +238,7 @@ impl ScanQuery {
         let field_masks = FieldMaskOps::step(&self.field_masks, &Field::Name(name.clone()));
 
         let mut filters = Vec::new();
+        let mut cross_filter_refs = Vec::new();
         let mut has_opaque_filters = self.has_opaque_filters;
         if let Some(Emit::Unnest(spec)) = &self.output
             && spec.list_path.parts().first() != Some(&Field::Name(name.clone()))
@@ -237,8 +255,12 @@ impl ScanQuery {
                     push_unique(&mut filters, narrowed);
                 } else {
                     has_opaque_filters = true;
+                    collect_struct_field_projections(c, &name, field_dtype, &mut cross_filter_refs);
                 }
             }
+        }
+        for cr in &self.cross_filter_refs {
+            collect_struct_field_projections(cr, &name, field_dtype, &mut cross_filter_refs);
         }
 
         let unnest_element_filter = self.unnest_element_filter.as_ref().and_then(|(path, ef)| {
@@ -260,6 +282,7 @@ impl ScanQuery {
             field_masks,
             has_opaque_filters,
             unnest_element_filter,
+            cross_filter_refs,
         }
     }
 
@@ -349,6 +372,7 @@ impl ScanQuery {
             field_masks,
             has_opaque_filters,
             unnest_element_filter: None,
+            cross_filter_refs: Vec::new(),
         }
     }
 }

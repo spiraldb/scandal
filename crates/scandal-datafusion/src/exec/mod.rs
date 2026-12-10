@@ -683,6 +683,7 @@ impl ScandalExec {
 
     /// Lowers all backing files/partitions into a root [`Plan`] + [`IoScheduler`] + [`SharedIoPump`],
     /// attaching per-zone statistics for `extra_zone_cols` and optionally using 1-zone morsels.
+    #[cfg(test)]
     pub(crate) async fn open_plan_with_zone_cols(
         &self,
         extra_zone_cols: &[FieldId],

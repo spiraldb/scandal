@@ -1867,61 +1867,76 @@ impl Worker {
             if resolved.any_ancestor_nullable {
                 return Ok(false);
             }
-            let Plan::Indexed { data, evidence } = resolved.leaf_plan.as_ref() else {
-                return Ok(false);
-            };
-            if !matches!(evidence.zone_stat_cost(), EvidenceCost::InMemory) {
-                return Ok(false);
-            }
-            let bounds = evidence.zone_bounds();
-            let nzones = bounds.len();
-            if nzones == 0 {
-                return Ok(false);
-            }
-            let mut live_mask = vec![false; nzones];
-            let mut covered_rows = 0u64;
-            for (z, live_slot) in live_mask.iter_mut().enumerate() {
-                let Some(zr) = bounds.range(z) else {
-                    return Ok(false);
-                };
-                let zlen = zr.end.saturating_sub(zr.start);
-                let inter = lease.live_rows.intersect(&RowSet::from_range(zr));
-                if inter.is_empty() {
+            let mut matched_scalars: Option<Vec<Scalar>> = None;
+            let mut layer_plan = &resolved.leaf_plan;
+            while let Plan::Indexed { data, evidence } = layer_plan.as_ref() {
+                layer_plan = data;
+                if !matches!(evidence.zone_stat_cost(), EvidenceCost::InMemory) {
                     continue;
                 }
-                if inter.len() != zlen {
-                    return Ok(false);
-                }
-                *live_slot = true;
-                covered_rows = covered_rows.saturating_add(zlen);
-            }
-            if covered_rows != lease.live_rows.len() {
-                return Ok(false);
-            }
-            let col_req = AggRequest::root(data.dtype().clone(), req.func.clone());
-            let zm = ZoneMask {
-                live: live_mask.clone(),
-            };
-            let mut io_cx = IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
-            let mut fut = evidence.eval_aggregate(&col_req, &zm, &mut io_cx);
-            let partials = match fut.as_mut().poll(&mut cx) {
-                Poll::Ready(Ok(p)) => p,
-                Poll::Ready(Err(e)) => return Err(e),
-                Poll::Pending => return Ok(false),
-            };
-            if partials.len() != nzones {
-                return Ok(false);
-            }
-            let mut zone_scalars = Vec::new();
-            for (z, &is_live) in live_mask.iter().enumerate() {
-                if !is_live {
+                let bounds = evidence.zone_bounds();
+                let nzones = bounds.len();
+                if nzones == 0 {
                     continue;
                 }
-                let Some(Some(sc)) = partials.get(z) else {
-                    return Ok(false);
+                let mut live_mask = vec![false; nzones];
+                let mut covered_rows = 0u64;
+                let mut exact_cover = true;
+                for (z, live_slot) in live_mask.iter_mut().enumerate() {
+                    let Some(zr) = bounds.range(z) else {
+                        exact_cover = false;
+                        break;
+                    };
+                    let zlen = zr.end.saturating_sub(zr.start);
+                    let inter = lease.live_rows.intersect(&RowSet::from_range(zr));
+                    if inter.is_empty() {
+                        continue;
+                    }
+                    if inter.len() != zlen {
+                        exact_cover = false;
+                        break;
+                    }
+                    *live_slot = true;
+                    covered_rows = covered_rows.saturating_add(zlen);
+                }
+                if !exact_cover || covered_rows != lease.live_rows.len() {
+                    continue;
+                }
+                let col_req = AggRequest::root(data.dtype().clone(), req.func.clone());
+                let zm = ZoneMask {
+                    live: live_mask.clone(),
                 };
-                zone_scalars.push(sc.clone());
+                let mut io_cx =
+                    IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
+                let mut fut = evidence.eval_aggregate(&col_req, &zm, &mut io_cx);
+                let partials = match fut.as_mut().poll(&mut cx) {
+                    Poll::Ready(Ok(p)) => p,
+                    Poll::Ready(Err(e)) => return Err(e),
+                    Poll::Pending => continue,
+                };
+                if partials.len() != nzones {
+                    continue;
+                }
+                let mut zone_scalars = Vec::new();
+                let mut all_present = true;
+                for (z, &is_live) in live_mask.iter().enumerate() {
+                    if !is_live {
+                        continue;
+                    }
+                    let Some(Some(sc)) = partials.get(z) else {
+                        all_present = false;
+                        break;
+                    };
+                    zone_scalars.push(sc.clone());
+                }
+                if all_present {
+                    matched_scalars = Some(zone_scalars);
+                    break;
+                }
             }
+            let Some(zone_scalars) = matched_scalars else {
+                return Ok(false);
+            };
             staged_partials.push(zone_scalars);
         }
 
@@ -1975,16 +1990,21 @@ impl Worker {
         if key_resolved.any_ancestor_nullable {
             return Ok(false);
         }
-        let Plan::Indexed {
-            data: key_data,
-            evidence: key_ev,
-        } = key_resolved.leaf_plan.as_ref()
-        else {
+        let mut chosen_key_layer: Option<(Arc<Plan>, Arc<dyn EvidenceSource>)> = None;
+        let mut key_layer_plan = &key_resolved.leaf_plan;
+        while let Plan::Indexed { data, evidence } = key_layer_plan.as_ref() {
+            key_layer_plan = data;
+            if matches!(evidence.zone_stat_cost(), EvidenceCost::InMemory)
+                && !evidence.zone_bounds().is_empty()
+            {
+                // Prefer the finest in-memory zone layer (innermost, e.g. 8192-row zones under a
+                // whole-column `vortex.zoned.v2` wrapper).
+                chosen_key_layer = Some((Arc::clone(data), Arc::clone(evidence)));
+            }
+        }
+        let Some((key_data, key_ev)) = chosen_key_layer else {
             return Ok(false);
         };
-        if !matches!(key_ev.zone_stat_cost(), EvidenceCost::InMemory) {
-            return Ok(false);
-        }
         let bounds = key_ev.zone_bounds();
         let nzones = bounds.len();
         if nzones == 0 {
@@ -2096,14 +2116,20 @@ impl Worker {
             if resolved.any_ancestor_nullable {
                 return Ok(false);
             }
-            let Plan::Indexed { data, evidence } = resolved.leaf_plan.as_ref() else {
+            let mut matched_layer: Option<(Arc<Plan>, Arc<dyn EvidenceSource>)> = None;
+            let mut agg_layer_plan = &resolved.leaf_plan;
+            while let Plan::Indexed { data, evidence } = agg_layer_plan.as_ref() {
+                agg_layer_plan = data;
+                if matches!(evidence.zone_stat_cost(), EvidenceCost::InMemory)
+                    && evidence.zone_bounds() == bounds
+                {
+                    matched_layer = Some((Arc::clone(data), Arc::clone(evidence)));
+                    break;
+                }
+            }
+            let Some((data, evidence)) = matched_layer else {
                 return Ok(false);
             };
-            if !matches!(evidence.zone_stat_cost(), EvidenceCost::InMemory)
-                || evidence.zone_bounds() != bounds
-            {
-                return Ok(false);
-            }
             let col_req = AggRequest::root(data.dtype().clone(), req.func.clone());
             let mut io_cx = IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
             let partials = match evidence

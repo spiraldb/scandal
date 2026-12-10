@@ -9,17 +9,20 @@ use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
 use vortex_array::aggregate_fn::{AggregateFnRef, AggregateFnSatisfaction};
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{ConstantArray, StructArray};
-use vortex_array::dtype::{DType, FieldPath};
+use vortex_array::dtype::{DType, FieldPath, Nullability};
 use vortex_array::expr::{BoundExpression, ExactBoundExpr};
 use vortex_array::scalar::Scalar;
-use vortex_array::stats::Precision;
+use vortex_array::stats::{Precision, Stat};
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray, VortexSessionExecute};
 use vortex_error::{VortexResult, vortex_err};
 use vortex_file::{FileStatistics, SegmentSpec};
 use vortex_layout::LayoutRef;
-use vortex_layout::layouts::file_stats::AggregateStats;
+use vortex_layout::layouts::file_stats::{
+    AggregateStats, extract_field_or_variant_path,
+};
 use vortex_layout::layouts::flat::Flat;
 use vortex_layout::layouts::zoned::zone_map::ZoneMap;
+use vortex_layout::segments::SegmentId;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
@@ -36,7 +39,10 @@ use super::extract::{
     align_stat_dtype, build_prebuilt_from_struct, canon_opt, extract_zone_stats_from_struct,
     lookup_prebuilt_stat, resolve_zone_stat_column, zone_stats_from_aggregate_stats,
 };
-use super::{await_zone_read_batch, decode_flat_stats_handle, stage_zone_read_batch};
+use super::{
+    await_zone_read_batch, decode_flat_stats_handle, resolve_layout_field_stats_sans_io,
+    stage_zone_read_batch,
+};
 
 /// Column-level [`EvidenceSource`] backed by a Vortex `ZonedLayout` stats table.
 pub struct VortexZoneSource {
@@ -46,6 +52,11 @@ pub struct VortexZoneSource {
     col_dtype: DType,
     aggregate_fns: Arc<[AggregateFnRef]>,
     zone_base_idx: Option<usize>,
+    /// `true` when this source backs a strict sub-window of a single whole-column zone
+    /// (`zone_len >= full_row_count && row_count < full_row_count`). Zone 0's `min`/`max`
+    /// and extreme (`0` or `full_row_count`) null/NaN counts remain sound outer bounds for
+    /// pruning/satisfaction, while column-level `eval_aggregate` must decline.
+    is_whole_col_subwindow: bool,
     stats_layout: Option<LayoutRef>,
     segment_map: Arc<[SegmentSpec]>,
     object_id: ObjectId,
@@ -67,13 +78,14 @@ impl fmt::Debug for VortexZoneSource {
 
 impl VortexZoneSource {
     #[expect(clippy::too_many_arguments)]
-    pub(super) const fn new(
+    pub(crate) const fn new(
         zone_len: u64,
         row_count: u64,
         full_row_count: u64,
         col_dtype: DType,
         aggregate_fns: Arc<[AggregateFnRef]>,
         zone_base_idx: Option<usize>,
+        is_whole_col_subwindow: bool,
         stats_layout: Option<LayoutRef>,
         segment_map: Arc<[SegmentSpec]>,
         object_id: ObjectId,
@@ -87,6 +99,7 @@ impl VortexZoneSource {
             col_dtype,
             aggregate_fns,
             zone_base_idx,
+            is_whole_col_subwindow,
             stats_layout,
             segment_map,
             object_id,
@@ -111,6 +124,7 @@ impl VortexZoneSource {
             col_dtype: self.col_dtype.clone(),
             aggregate_fns: Arc::clone(&self.aggregate_fns),
             zone_base_idx: Some(0),
+            is_whole_col_subwindow: false,
             stats_layout: self.stats_layout.clone(),
             segment_map: Arc::clone(&self.segment_map),
             object_id: self.object_id,
@@ -266,8 +280,13 @@ impl VortexZoneSource {
 
 impl EvidenceSource for VortexZoneSource {
     fn zone_bounds(&self) -> ZoneBounds {
+        let eff_zone_len = if self.is_whole_col_subwindow {
+            self.row_count.max(1)
+        } else {
+            self.zone_len
+        };
         ZoneBounds::Fixed {
-            zone_len: self.zone_len,
+            zone_len: eff_zone_len,
             row_count: self.row_count,
         }
     }
@@ -313,7 +332,35 @@ impl EvidenceSource for VortexZoneSource {
         let nzones = bounds.len();
         let is_col_root = FieldMaskOps::pure_field_path(input)
             .is_some_and(|fp| fp.parts().is_empty() && nzones > 0);
-        let Some(base_z) = self.zone_base_idx.filter(|_| is_col_root) else {
+        if !is_col_root {
+            return Box::pin(async { Ok(None) });
+        }
+        if self.is_whole_col_subwindow {
+            let agg = agg.clone();
+            let stat_dtype = stat_dtype.clone();
+            let (pre_decoded, staged_batch) = match self.prepare_stats_table(io) {
+                Ok(pair) => pair,
+                Err(e) => return Box::pin(async move { Err(e) }),
+            };
+            return Box::pin(async move {
+                let Some(st) = self.resolve_stats_table(pre_decoded, staged_batch).await? else {
+                    return Ok(None);
+                };
+                let z_stats = self.get_or_extract_zone_stats(&st)?;
+                let Some(z0) = z_stats.first() else {
+                    return Ok(None);
+                };
+                let projected = z0.project_to_subrange(self.row_count, self.full_row_count);
+                ZoneStats::bind_stat_array(
+                    &[Some(projected)],
+                    &bounds,
+                    &self.col_dtype,
+                    &agg,
+                    &stat_dtype,
+                )
+            });
+        }
+        let Some(base_z) = self.zone_base_idx else {
             return Box::pin(async { Ok(None) });
         };
 
@@ -391,7 +438,11 @@ impl EvidenceSource for VortexZoneSource {
         if DynamicExprUpdates::new(proof).is_some() {
             return None;
         }
-        let base_z = self.zone_base_idx?;
+        let base_z = if self.is_whole_col_subwindow {
+            0
+        } else {
+            self.zone_base_idx?
+        };
         let seg_id = self.stats_segment_id()?;
         let nzones = bounds.len();
         let full = self.shared_state.get_zone_proof_for_object(
@@ -409,7 +460,7 @@ impl EvidenceSource for VortexZoneSource {
         io: &'a mut IoCx<'_>,
         ctx: &'a mut ExecutionCtx,
     ) -> Option<BoxFuture<'a, VortexResult<Option<Mask>>>> {
-        if DynamicExprUpdates::new(proof).is_some() {
+        if DynamicExprUpdates::new(proof).is_some() || self.is_whole_col_subwindow {
             return None;
         }
         let base_z = self.zone_base_idx?;
@@ -644,47 +695,100 @@ impl VortexFileZoneSource {
         }
         let path = req.pure_field_path()?;
         let (agg_stats, col_dtype) = self.lookup_path_stats(&path)?;
-
-        // 1. Direct `can_satisfy` over recorded `AggregateStat` entries (built-ins + custom `AggregateFnVTable`s!).
-        for stat in agg_stats.iter() {
-            if stat.aggregate_fn().can_satisfy(&req.func) == AggregateFnSatisfaction::Exact {
-                if let Some(partial) = stat.partial() {
-                    if !(req.func.is::<Sum>() && partial.is_null()) {
-                        return Some(partial.clone());
-                    }
-                } else if let Precision::Exact(val) = stat.value()
-                    && req.func.state_dtype(col_dtype) == req.func.return_dtype(col_dtype)
-                    && !(req.func.is::<Sum>() && val.is_null())
-                {
-                    return Some(val.clone());
-                }
-            }
-        }
-
-        let z_stats = zone_stats_from_aggregate_stats(agg_stats, col_dtype);
-
-        // 2. Bridge recorded `vortex.sum` + `vortex.null_count` into `SumV2` partial scalar!
-        if let Some(sum_v2_opts) = req.func.as_opt::<SumV2>()
-            && let Some(zs) = &z_stats
-            && let Some(nc) = zs.null_count
-        {
-            if nc == self.row_count {
-                let ret_dt = req.func.return_dtype(col_dtype)?;
-                let zero = Scalar::zero_value(&ret_dt.as_nonnullable());
-                return SumV2::partial_from_sum(zero, true).ok();
-            }
-            for stat in agg_stats.iter() {
-                if stat.aggregate_fn().as_opt::<Sum>() == Some(sum_v2_opts)
-                    && let Precision::Exact(val) = stat.value()
-                    && !val.is_null()
-                {
-                    return SumV2::partial_from_sum(val.clone(), false).ok();
-                }
-            }
-        }
-
-        req.try_satisfy_from_zone_stats(z_stats.as_ref(), self.row_count, Some(col_dtype))
+        satisfy_from_aggregate_stats(req, agg_stats, col_dtype, self.row_count)
     }
+}
+
+pub(crate) fn satisfy_from_aggregate_stats(
+    req: &AggRequest,
+    agg_stats: &AggregateStats,
+    col_dtype: &DType,
+    row_count: u64,
+) -> Option<Scalar> {
+    // 1. Direct `can_satisfy` over recorded `AggregateStat` entries (built-ins + custom `AggregateFnVTable`s!).
+    for stat in agg_stats.iter() {
+        if stat.aggregate_fn().can_satisfy(&req.func) == AggregateFnSatisfaction::Exact {
+            if let Some(partial) = stat.partial() {
+                if !(req.func.is::<Sum>() && partial.is_null()) {
+                    return Some(partial.clone());
+                }
+            } else if let Precision::Exact(val) = stat.value()
+                && req.func.state_dtype(col_dtype) == req.func.return_dtype(col_dtype)
+                && !(req.func.is::<Sum>() && val.is_null())
+            {
+                return Some(val.clone());
+            }
+        }
+    }
+
+    let z_stats = zone_stats_from_aggregate_stats(agg_stats, col_dtype);
+
+    // 2. Bridge recorded `vortex.sum` + `vortex.null_count` into `SumV2` partial scalar!
+    if let Some(sum_v2_opts) = req.func.as_opt::<SumV2>()
+        && let Some(zs) = &z_stats
+        && let Some(nc) = zs.null_count
+    {
+        if nc == row_count {
+            let ret_dt = req.func.return_dtype(col_dtype)?;
+            let zero = Scalar::zero_value(&ret_dt.as_nonnullable());
+            return SumV2::partial_from_sum(zero, true).ok();
+        }
+        for stat in agg_stats.iter() {
+            if stat.aggregate_fn().as_opt::<Sum>() == Some(sum_v2_opts)
+                && let Precision::Exact(val) = stat.value()
+                && !val.is_null()
+            {
+                return SumV2::partial_from_sum(val.clone(), false).ok();
+            }
+        }
+    }
+
+    let col_req = AggRequest::root(col_dtype.clone(), req.func.clone());
+    col_req.try_satisfy_from_zone_stats(z_stats.as_ref(), row_count, Some(col_dtype))
+}
+
+pub(crate) fn bind_single_zone_stat_from_aggregates(
+    agg_stats: &AggregateStats,
+    col_dtype: &DType,
+    bounds: &ZoneBounds,
+    agg: &AggregateFnRef,
+    stat_dtype: &DType,
+    subrange_rows: Option<(u64, u64)>,
+) -> VortexResult<Option<ArrayRef>> {
+    let zs = zone_stats_from_aggregate_stats(agg_stats, col_dtype).map(|z| match subrange_rows {
+        Some((sub_rows, full_rows)) if sub_rows < full_rows => {
+            z.project_to_subrange(sub_rows, full_rows)
+        }
+        _ => z,
+    });
+    if let Some(arr) = ZoneStats::bind_stat_array(&[zs], bounds, col_dtype, agg, stat_dtype)? {
+        return Ok(Some(arr));
+    }
+
+    if subrange_rows.is_some_and(|(sub_rows, full_rows)| sub_rows < full_rows) {
+        // On a strict sub-window, only outer min/max bounds and extreme null/NaN counts
+        // (handled above via `project_to_subrange`) are sound.
+        if !matches!(
+            Stat::from_aggregate_fn(agg),
+            Some(Stat::Min | Stat::Max)
+        ) {
+            return Ok(None);
+        }
+    }
+
+    if let Precision::Exact(val) = agg_stats.get(agg)
+        && !val.is_null()
+    {
+        let target_dt = stat_dtype.as_nullable();
+        let nullable = val.into_nullable();
+        let aligned = if nullable.dtype() == &target_dt {
+            nullable
+        } else {
+            nullable.cast(&target_dt)?
+        };
+        return Ok(Some(ConstantArray::new(aligned, 1).into_array()));
+    }
+    Ok(None)
 }
 
 impl EvidenceSource for VortexFileZoneSource {
@@ -712,30 +816,10 @@ impl EvidenceSource for VortexFileZoneSource {
             return Box::pin(async { Ok(None) });
         };
         let bounds = self.zone_bounds();
-        let zs = zone_stats_from_aggregate_stats(agg_stats, col_dtype);
-        let built_res = ZoneStats::bind_stat_array(&[zs], &bounds, col_dtype, agg, stat_dtype);
-        match built_res {
-            Ok(Some(arr)) => return Box::pin(async move { Ok(Some(arr)) }),
-            Err(e) => return Box::pin(async move { Err(e) }),
-            Ok(None) => {}
-        }
-
-        if let Precision::Exact(val) = agg_stats.get(agg)
-            && !val.is_null()
-        {
-            let target_dt = stat_dtype.as_nullable();
-            let nullable = val.into_nullable();
-            let aligned = if nullable.dtype() == &target_dt {
-                Ok(nullable)
-            } else {
-                nullable.cast(&target_dt)
-            };
-            return Box::pin(async move {
-                let sc = aligned?;
-                Ok(Some(ConstantArray::new(sc, 1).into_array()))
-            });
-        }
-        Box::pin(async { Ok(None) })
+        let res = bind_single_zone_stat_from_aggregates(
+            agg_stats, col_dtype, &bounds, agg, stat_dtype, None,
+        );
+        Box::pin(async move { res })
     }
 
     fn eval_aggregate(
@@ -757,6 +841,222 @@ impl EvidenceSource for VortexFileZoneSource {
                 }
             }
             Ok(out)
+        })
+    }
+}
+
+/// Segment-backed [`EvidenceSource`] for Vortex `FileStatsLayout` (`vortex.file_stats`).
+///
+/// Decodes the segment-stored [`vortex_layout::layouts::file_stats::FileStatsTable`] from
+/// preloaded tail buffers (0 extra GETs) or sans-IO via [`IoCx`], caches it in
+/// [`VortexSharedState`], and resolves both top-level / nested struct field stats AND shredded
+/// `VariantGet` stats beneath complete `VariantLayout`s for file-level pruning and 0-I/O
+/// whole-file `COUNT`/`MIN`/`MAX`/`SUM` pushdown.
+pub struct VortexFileStatsSource {
+    layout: LayoutRef,
+    stats_segment: SegmentId,
+    row_count: u64,
+    full_row_count: u64,
+    is_full_range: bool,
+    segment_map: Arc<[SegmentSpec]>,
+    object_id: ObjectId,
+    shared_state: Arc<VortexSharedState>,
+    session: VortexSession,
+}
+
+impl fmt::Debug for VortexFileStatsSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VortexFileStatsSource")
+            .field("stats_segment", &self.stats_segment)
+            .field("row_count", &self.row_count)
+            .field("is_full_range", &self.is_full_range)
+            .finish_non_exhaustive()
+    }
+}
+
+impl VortexFileStatsSource {
+    /// Creates a new `VortexFileStatsSource` backed by a `FileStatsLayout` (or any layout tree
+    /// containing `FileStatsLayout` nodes beneath `layout`).
+    #[expect(clippy::too_many_arguments)]
+    #[must_use]
+    pub const fn new(
+        layout: LayoutRef,
+        stats_segment: SegmentId,
+        row_count: u64,
+        full_row_count: u64,
+        is_full_range: bool,
+        segment_map: Arc<[SegmentSpec]>,
+        object_id: ObjectId,
+        shared_state: Arc<VortexSharedState>,
+        session: VortexSession,
+    ) -> Self {
+        Self {
+            layout,
+            stats_segment,
+            row_count,
+            full_row_count,
+            is_full_range,
+            segment_map,
+            object_id,
+            shared_state,
+            session,
+        }
+    }
+}
+
+impl EvidenceSource for VortexFileStatsSource {
+    fn zone_bounds(&self) -> ZoneBounds {
+        ZoneBounds::Fixed {
+            zone_len: self.row_count.max(1),
+            row_count: self.row_count,
+        }
+    }
+
+    fn evidence_cost(&self) -> EvidenceCost {
+        let raw_id = *self.stats_segment;
+        if self
+            .shared_state
+            .get_decoded_file_stats_for_object(self.object_id, raw_id)
+            .is_some()
+            || self
+                .shared_state
+                .get_preloaded_for_object(self.object_id, raw_id)
+                .is_some()
+        {
+            return EvidenceCost::InMemory;
+        }
+        let idx = usize::try_from(raw_id).unwrap_or(usize::MAX);
+        match self.segment_map.get(idx) {
+            Some(spec) => EvidenceCost::IoIndex {
+                estimated_bytes: usize::try_from(spec.length).unwrap_or(usize::MAX),
+            },
+            None => EvidenceCost::InMemory,
+        }
+    }
+
+    fn bind_zone_stat(
+        &self,
+        input: &BoundExpression,
+        agg: &AggregateFnRef,
+        stat_dtype: &DType,
+        io: &mut IoCx<'_>,
+    ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
+        if self.row_count == 0 {
+            return Box::pin(async { Ok(None) });
+        }
+        let Some((path, via_variant_get)) = extract_field_or_variant_path(input) else {
+            return Box::pin(async { Ok(None) });
+        };
+        let input_dtype = input.dtype().clone();
+        let agg = agg.clone();
+        let stat_dtype = stat_dtype.clone();
+        let bounds = self.zone_bounds();
+        let subrange = (!self.is_full_range).then_some((self.row_count, self.full_row_count));
+        let scheduler = Arc::clone(io.scheduler());
+        Box::pin(async move {
+            let scope = scheduler.scope();
+            let mut owned_sess = scheduler.session(&scope);
+            let mut sub_io = IoCx::new(&scheduler, &mut owned_sess, Some(&scope));
+            let Some((agg_stats, field_dtype)) = resolve_layout_field_stats_sans_io(
+                &self.layout,
+                &path,
+                &self.segment_map,
+                None,
+                Some(&self.shared_state),
+                self.object_id,
+                &self.session,
+                &mut sub_io,
+            )
+            .await?
+            else {
+                return Ok(None);
+            };
+            if via_variant_get
+                && input_dtype.with_nullability(Nullability::Nullable)
+                    != field_dtype.with_nullability(Nullability::Nullable)
+            {
+                return Ok(None);
+            }
+            bind_single_zone_stat_from_aggregates(
+                &agg_stats,
+                &field_dtype,
+                &bounds,
+                &agg,
+                &stat_dtype,
+                subrange,
+            )
+        })
+    }
+
+    fn eval_aggregate(
+        &self,
+        req: &AggRequest,
+        live_zones: &ZoneMask,
+        io: &mut IoCx<'_>,
+    ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
+        let live = live_zones.live.clone();
+        let n = self.zone_bounds().len();
+        if req.is_row_count() {
+            let single = req.try_satisfy_from_zone_stats(None, self.row_count, None);
+            return Box::pin(async move {
+                Ok((0..n)
+                    .map(|idx| {
+                        live.get(idx)
+                            .copied()
+                            .unwrap_or(false)
+                            .then(|| single.clone())
+                            .flatten()
+                    })
+                    .collect())
+            });
+        }
+        if !self.is_full_range || self.row_count == 0 {
+            return Box::pin(async move { Ok(vec![None; n]) });
+        }
+        let Some(input_expr) = req.input.as_ref() else {
+            return Box::pin(async move { Ok(vec![None; n]) });
+        };
+        let Some((path, via_variant_get)) = extract_field_or_variant_path(input_expr) else {
+            return Box::pin(async move { Ok(vec![None; n]) });
+        };
+        let input_dtype = input_expr.dtype().clone();
+        let req = req.clone();
+        let scheduler = Arc::clone(io.scheduler());
+        Box::pin(async move {
+            let scope = scheduler.scope();
+            let mut owned_sess = scheduler.session(&scope);
+            let mut sub_io = IoCx::new(&scheduler, &mut owned_sess, Some(&scope));
+            let Some((agg_stats, field_dtype)) = resolve_layout_field_stats_sans_io(
+                &self.layout,
+                &path,
+                &self.segment_map,
+                None,
+                Some(&self.shared_state),
+                self.object_id,
+                &self.session,
+                &mut sub_io,
+            )
+            .await?
+            else {
+                return Ok(vec![None; n]);
+            };
+            if via_variant_get
+                && input_dtype.with_nullability(Nullability::Nullable)
+                    != field_dtype.with_nullability(Nullability::Nullable)
+            {
+                return Ok(vec![None; n]);
+            }
+            let single =
+                satisfy_from_aggregate_stats(&req, &agg_stats, &field_dtype, self.row_count);
+            Ok((0..n)
+                .map(|idx| {
+                    live.get(idx)
+                        .copied()
+                        .unwrap_or(false)
+                        .then(|| single.clone())
+                        .flatten()
+                })
+                .collect())
         })
     }
 }

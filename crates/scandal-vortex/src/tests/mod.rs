@@ -1,6 +1,7 @@
 mod decoded_cache;
 mod nested;
 mod splits;
+mod vortex_layouts;
 
 use std::future::poll_fn;
 use std::sync::Arc;
@@ -178,6 +179,9 @@ fn registry_has_builtins_and_accepts_custom_lowerer() {
     assert!(reg.get(&crate::layout_ids::list()).is_some());
     assert!(reg.get(&crate::layout_ids::listview()).is_some());
     assert!(reg.get(&crate::layout_ids::zoned()).is_some());
+    assert!(reg.get(&crate::layout_ids::zoned_v2()).is_some());
+    assert!(reg.get(&crate::layout_ids::file_stats()).is_some());
+    assert!(reg.get(&crate::layout_ids::variant()).is_some());
     assert!(reg.get(&crate::layout_ids::stats()).is_some());
     assert!(reg.get(&crate::layout_ids::indexed()).is_some());
 

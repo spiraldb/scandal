@@ -17,6 +17,7 @@ use vortex_array::expr::{BoundExpression, ExactBoundExpr};
 use vortex_error::{VortexResult, vortex_bail};
 use vortex_file::SegmentSpec;
 use vortex_layout::layouts::chunked::ChunkedLayout;
+use vortex_layout::layouts::file_stats::FileStatsTable;
 use vortex_layout::segments::SegmentSource;
 use vortex_layout::{DynLayout, LayoutId, LayoutRef};
 use vortex_mask::Mask;
@@ -32,7 +33,8 @@ use scandal::plan::{
 
 use super::leaf::FlatLowerer;
 use super::list_pack::{ListLowerer, ListViewLowerer};
-use super::stats::{LegacyStatsLowerer, ZonedLowerer};
+use super::stats::{FileStatsLowerer, LegacyStatsLowerer, ZonedLowerer, ZonedV2Lowerer};
+use super::variant::VariantLowerer;
 use super::{ChunkedLowerer, DictLowerer, IndexedLowerer, StructLowerer};
 
 const DECODED_CACHE_SHARDS: usize = 64;
@@ -651,6 +653,7 @@ pub struct VortexSharedState {
     zone_prunable_filters: RwLock<FxHashMap<ExactBoundExpr, bool>>,
     decoded_segments: Arc<DecodedSegmentCache>,
     decoded_zone_stats: Arc<DecodedZoneStatsCache>,
+    decoded_file_stats: RwLock<FxHashMap<(ObjectId, u32), Arc<FileStatsTable>>>,
     canonical_slots: Arc<CanonicalSlots>,
     preloaded_segments: FxHashMap<u32, BufferHandle>,
     preloaded_by_object: RwLock<FxHashMap<(ObjectId, u32), BufferHandle>>,
@@ -700,6 +703,7 @@ impl VortexSharedState {
             zone_prunable_filters: RwLock::new(FxHashMap::default()),
             decoded_segments: Arc::new(DecodedSegmentCache::new()),
             decoded_zone_stats: Arc::new(DecodedZoneStatsCache::new()),
+            decoded_file_stats: RwLock::new(FxHashMap::default()),
             canonical_slots: Arc::new(CanonicalSlots::new()),
             preloaded_segments,
             preloaded_by_object: RwLock::new(FxHashMap::default()),
@@ -1070,6 +1074,32 @@ impl VortexSharedState {
     #[must_use]
     pub fn decoded_zone_stats(&self) -> &Arc<DecodedZoneStatsCache> {
         &self.decoded_zone_stats
+    }
+
+    /// Looks up a previously decoded [`FileStatsTable`] segment for `(object_id, segment_id)`.
+    #[must_use]
+    pub fn get_decoded_file_stats_for_object(
+        &self,
+        object_id: ObjectId,
+        segment_id: u32,
+    ) -> Option<Arc<FileStatsTable>> {
+        self.decoded_file_stats
+            .read()
+            .get(&(object_id, segment_id))
+            .cloned()
+    }
+
+    /// Inserts a decoded [`FileStatsTable`] segment for `(object_id, segment_id)`.
+    pub fn insert_decoded_file_stats_for_object(
+        &self,
+        object_id: ObjectId,
+        segment_id: u32,
+        table: Arc<FileStatsTable>,
+    ) {
+        self.decoded_file_stats
+            .write()
+            .entry((object_id, segment_id))
+            .or_insert(table);
     }
 
     /// Returns the file-shared singleflight [`CanonicalSlots`] cache for dictionary values.
@@ -1476,6 +1506,9 @@ impl VortexLowererRegistry {
             .register(Arc::new(ListLowerer))
             .register(Arc::new(ListViewLowerer))
             .register(Arc::new(ZonedLowerer))
+            .register(Arc::new(ZonedV2Lowerer))
+            .register(Arc::new(FileStatsLowerer))
+            .register(Arc::new(VariantLowerer))
             .register(Arc::new(LegacyStatsLowerer))
             .register(Arc::new(IndexedLowerer));
         reg

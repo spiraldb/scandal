@@ -43,6 +43,7 @@ use vortex_array::serde::SerializedArray;
 use vortex_array::stats::{Precision as VxPrecision, Stat};
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray, VortexSessionExecute};
 use vortex_file::Footer;
+use vortex_layout::layouts::file_stats::{AggregateStats, FileStats, FileStatsTable};
 use vortex_layout::layouts::flat::Flat;
 use vortex_layout::layouts::zoned::{MAX_IS_TRUNCATED, MIN_IS_TRUNCATED, Zoned};
 use vortex_session::VortexSession;
@@ -801,24 +802,28 @@ fn extract_vortex_file_zones(
     declared_dir_opt: Option<bool>,
     session: &VortexSession,
 ) -> Option<Vec<ZoneBoundSummary>> {
-    let root = footer.layout();
+    let mut root_layout = Arc::clone(footer.layout());
+    while let Some(fs) = root_layout.as_opt::<FileStats>() {
+        root_layout = fs.child().ok()?;
+    }
+    let root = &root_layout;
     let full_rows = root.row_count();
     if full_rows == 0 {
         return Some(Vec::new());
     }
-    let field_layout = if root.dtype().is_struct() {
+    let mut field_layout = if root.dtype().is_struct() {
         root.slot(col.0 + 1).ok()??
     } else if col.0 == 0 {
         Arc::clone(root)
     } else {
         return None;
     };
+    while let Some(fs) = field_layout.as_opt::<FileStats>() {
+        field_layout = fs.child().ok()?;
+    }
 
-    let file_is_sorted = footer.statistics().and_then(|fs| {
-        let sf = root.dtype().as_struct_fields_opt()?;
-        let fname = sf.field_name(col.0)?;
-        let fp = FieldPath::from_name(fname.clone());
-        let (agg_stats, _) = fs.get_by_path(&fp)?;
+    let file_col_stats = lookup_vortex_file_col_stats(footer, root, col, zone_segments, session);
+    let file_is_sorted = file_col_stats.as_ref().and_then(|agg_stats| {
         let fn_sorted = Stat::IsSorted
             .aggregate_fn()
             .and_then(|f| match agg_stats.get(&f) {
@@ -837,12 +842,17 @@ fn extract_vortex_file_zones(
     });
 
     if let Some(zoned) = field_layout.as_opt::<Zoned>() {
-        let zl = zoned
+        let (slot_idx, zl) = zoned
             .zone_maps()
-            .first()
-            .and_then(|zm| u64::try_from(zm.zone_len()).ok())
-            .filter(|&z| z > 0)?;
-        let stats_layout = field_layout.slot(1).ok()??;
+            .iter()
+            .enumerate()
+            .filter(|(_, zm)| !zm.aggregate_fns().is_empty())
+            .filter_map(|(idx, zm)| {
+                let z = u64::try_from(zm.zone_len()).ok()?;
+                (z > 0).then_some((idx + 1, z))
+            })
+            .min_by_key(|&(_, z)| z)?;
+        let stats_layout = field_layout.slot(slot_idx).ok()??;
         let flat = stats_layout.as_opt::<Flat>()?;
         let &seg_id = stats_layout.segment_ids().first()?;
         let handle = zone_segments.get(&(*seg_id))?.clone();
@@ -935,12 +945,8 @@ fn extract_vortex_file_zones(
         return Some(out);
     }
 
-    // Fallback for small single-zone Vortex files with `Footer::statistics()`.
-    let fs = footer.statistics()?;
-    let sf = root.dtype().as_struct_fields_opt()?;
-    let fname = sf.field_name(col.0)?;
-    let fp = vortex_array::dtype::FieldPath::from_name(fname.clone());
-    let (agg_stats, _) = fs.get_by_path(&fp)?;
+    // Fallback for small single-zone Vortex files with `Footer::statistics()` or `FileStatsLayout`.
+    let agg_stats = file_col_stats?;
     let min_fn = Stat::Min.aggregate_fn()?;
     let max_fn = Stat::Max.aggregate_fn()?;
     let lo = match agg_stats.get(&min_fn) {
@@ -981,6 +987,29 @@ fn extract_vortex_file_zones(
     let intra_dir = declared_dir_opt.or(file_is_sorted);
     let single = zone_stats_to_summary(&zs, full_rows, is_nullable, is_float, intra_dir)?;
     Some(vec![single])
+}
+
+fn lookup_vortex_file_col_stats(
+    footer: &Footer,
+    root: &vortex_layout::LayoutRef,
+    col: FieldId,
+    zone_segments: &FxHashMap<u32, BufferHandle>,
+    session: &VortexSession,
+) -> Option<AggregateStats> {
+    let sf = root.dtype().as_struct_fields_opt()?;
+    let fname = sf.field_name(col.0)?;
+    let fp = FieldPath::from_name(fname.clone());
+    if let Some(fs) = footer.statistics()
+        && let Some((agg_stats, _)) = fs.get_by_path(&fp)
+    {
+        return Some(agg_stats.clone());
+    }
+    let fs_layout = footer.layout().as_opt::<FileStats>()?;
+    let raw_id = *fs_layout.stats_segment();
+    let handle = zone_segments.get(&raw_id)?;
+    let host = handle.as_host_opt()?;
+    let table = FileStatsTable::decode_segment(host.as_ref(), fs_layout.dtype(), session).ok()?;
+    table.get_by_path(&fp).map(|(agg_stats, _)| agg_stats.clone())
 }
 
 fn zone_stats_to_summary(

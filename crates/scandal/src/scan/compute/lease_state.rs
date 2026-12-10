@@ -246,7 +246,7 @@ pub(crate) struct LeaseState {
     pub(crate) col_cache: ColumnCache,
     pub(crate) nested_cache: Vec<(NestedCacheKey, ArrayRef)>,
     pub(crate) list_resolved: FxHashMap<PlanPath, Vec<(RowSet, ResolvedListOffsets)>>,
-    pub(crate) evaluated_col_evidence: FxHashSet<(usize, FieldPath, u64)>,
+    pub(crate) evaluated_col_evidence: FxHashSet<(usize, FieldPath, usize, u64)>,
     pub(crate) pending_unnest_subpages: Vec<ArrayRef>,
     /// Tracks whether this lease has already been credited in `fused_single_rtt_morsels` or
     /// `late_mat_morsels` once it reached row-level filter I/O scheduling.

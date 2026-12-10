@@ -634,10 +634,13 @@ pub(crate) fn predicate_touches_struct_col(
     schema: &Schema,
 ) -> bool {
     pred.referenced_cols().iter().any(|fid| {
-        schema
-            .fields()
-            .get(fid.0)
-            .is_some_and(|f| matches!(f.data_type(), DataType::Struct(_)))
+        schema.fields().get(fid.0).is_some_and(|f| {
+            matches!(f.data_type(), DataType::Struct(_))
+                && !matches!(
+                    f.extension_type_name(),
+                    Some("arrow.parquet.variant" | "parquet.variant")
+                )
+        })
     })
 }
 
@@ -648,38 +651,64 @@ pub(super) async fn prefetch_vortex_zone_segments(
     session: &mut IoSession,
     scope: &IoScope,
 ) -> VortexResult<FxHashMap<u32, BufferHandle>> {
-    let root = footer.layout();
-    let num_fields = root.nslots().saturating_sub(1);
     let mut wanted_segs: Vec<(u32, ReadTarget)> = Vec::new();
+    let push_seg = |raw_id: u32, wanted_segs: &mut Vec<(u32, ReadTarget)>| {
+        if wanted_segs.iter().any(|&(existing, _)| existing == raw_id) {
+            return;
+        }
+        let seg_idx = usize::try_from(raw_id).unwrap_or(usize::MAX);
+        if let Some(spec) = footer.segment_map().get(seg_idx) {
+            wanted_segs.push((
+                raw_id,
+                ReadTarget {
+                    object: object_id,
+                    read: ByteRead::Range {
+                        offset: spec.offset,
+                        len: spec.length,
+                        alignment: spec.alignment,
+                    },
+                },
+            ));
+        }
+    };
 
+    let mut root = Arc::clone(footer.layout());
+    while let Some(fs) = root.as_opt::<vortex_layout::layouts::file_stats::FileStats>() {
+        push_seg(*fs.stats_segment(), &mut wanted_segs);
+        root = fs.child()?;
+    }
+
+    let num_fields = root.nslots().saturating_sub(1);
     for idx in 0..num_fields {
-        let Some(field_layout) = root.slot(idx + 1)? else {
+        let Some(mut field_layout) = root.slot(idx + 1)? else {
             continue;
         };
-        if field_layout.as_opt::<Zoned>().is_none() {
+        while let Some(fs) = field_layout.as_opt::<vortex_layout::layouts::file_stats::FileStats>()
+        {
+            push_seg(*fs.stats_segment(), &mut wanted_segs);
+            field_layout = fs.child()?;
+        }
+        if let Some(variant) = field_layout.as_opt::<vortex_layout::layouts::variant::Variant>() {
+            if let Some(shredded) = variant.slot(2)?
+                && let Some(fs) =
+                    shredded.as_opt::<vortex_layout::layouts::file_stats::FileStats>()
+            {
+                push_seg(*fs.stats_segment(), &mut wanted_segs);
+            }
             continue;
         }
-        let Some(stats_layout) = field_layout.slot(1)? else {
+        let Some(zoned) = field_layout.as_opt::<Zoned>() else {
             continue;
         };
-        for seg_id in stats_layout.segment_ids() {
-            let raw_id = *seg_id;
-            if wanted_segs.iter().any(|&(existing, _)| existing == raw_id) {
+        for (zm_idx, zm) in zoned.zone_maps().iter().enumerate() {
+            if zm.aggregate_fns().is_empty() {
                 continue;
             }
-            let seg_idx = usize::try_from(raw_id).unwrap_or(usize::MAX);
-            if let Some(spec) = footer.segment_map().get(seg_idx) {
-                wanted_segs.push((
-                    raw_id,
-                    ReadTarget {
-                        object: object_id,
-                        read: ByteRead::Range {
-                            offset: spec.offset,
-                            len: spec.length,
-                            alignment: spec.alignment,
-                        },
-                    },
-                ));
+            let Some(stats_layout) = field_layout.slot(zm_idx + 1)? else {
+                continue;
+            };
+            for seg_id in stats_layout.segment_ids() {
+                push_seg(*seg_id, &mut wanted_segs);
             }
         }
     }
