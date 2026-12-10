@@ -889,9 +889,10 @@ impl ParquetPlanBuilder {
                 .sum(),
         };
         let fanout = (max_col_values / rg_rows.max(1)).max(1);
-        let target_rgs = self.expected_workers.saturating_mul(2).max(16);
+        let target_rgs = self.expected_workers.clamp(16, 64);
         // When a Parquet file already has >= `target_rgs` surviving RowGroups, no nested list
-        // fanout, and projected uncompressed bytes fit within 2 MiB, preserve whole RowGroup runs.
+        // fanout, and projected uncompressed bytes fit within 2 MiB, preserve whole RowGroup runs
+        // instead of splitting small RowGroups into sub-RG windows (which re-decompress dict pages).
         if !self.custom_morsel_rows
             && num_surviving_rgs >= target_rgs
             && fanout == 1
