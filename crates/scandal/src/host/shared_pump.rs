@@ -37,7 +37,7 @@ const MAX_PUMP_DRAIN_BATCH: usize = 64;
 const INLINE_SYNC_TAKE_BATCH: usize = 16;
 /// Most reads one `kick` executes inline before handing the rest to the background pump, so a
 /// single worker thread is never hijacked to serve every peer partition's demand.
-const INLINE_SYNC_KICK_BUDGET: usize = 16;
+const INLINE_SYNC_KICK_BUDGET: usize = 32;
 
 /// Snapshot of [`SharedIoPump`] execution and host CPU-contention wake-lag telemetry.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]

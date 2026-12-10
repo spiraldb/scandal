@@ -29,10 +29,10 @@ use super::telemetry::HostScanTelemetry;
 
 /// Default [`PartitionStream::with_yield_interval`]: the longest a poll keeps running batches
 /// before yielding to the executor.
-const DEFAULT_YIELD_INTERVAL: Duration = Duration::from_millis(4);
+const DEFAULT_YIELD_INTERVAL: Duration = Duration::from_millis(1);
 /// Number of consecutive ready batches produced before checking [`Instant::now`] against
 /// `yield_interval`, amortizing `clock_gettime` syscalls on hot scans.
-const YIELD_CHECK_BATCH_STRIDE: u8 = 8;
+const YIELD_CHECK_BATCH_STRIDE: u8 = 2;
 /// Default [`PartitionStream::with_target_batch_rows`]: coalesce small surviving morsel batches
 /// up to 8,192 rows before converting to Arrow `RecordBatch`.
 const DEFAULT_TARGET_BATCH_ROWS: usize = 8_192;
@@ -94,6 +94,7 @@ impl PartitionStream {
         } else {
             DEFAULT_TARGET_BATCH_ROWS
         };
+        let yield_next = scan.expected_workers() > 1;
         Self {
             scan,
             pump,
@@ -105,8 +106,8 @@ impl PartitionStream {
             exec_ctx,
             cached_schema: None,
             target_struct_field: None,
-            yield_next: false,
-            last_yield: None,
+            yield_next,
+            last_yield: Some(Instant::now()),
             yield_interval: DEFAULT_YIELD_INTERVAL,
             batches_since_yield_check: 0,
             target_batch_rows,
@@ -129,7 +130,7 @@ impl PartitionStream {
     #[must_use]
     pub const fn with_yield_interval(mut self, interval: Duration) -> Self {
         self.yield_interval = interval;
-        self.yield_next = interval.is_zero();
+        self.yield_next = self.yield_next || interval.is_zero();
         if interval.is_zero() {
             self.target_batch_rows = 1;
         }
