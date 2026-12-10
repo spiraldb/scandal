@@ -500,8 +500,9 @@ fn find_lineitem_in_dir(dir: &Path, ext: &str) -> Option<PathBuf> {
             })
             .collect();
         candidates.sort();
-        if candidates.len() > 1 {
-            let chosen = candidates.last().expect("non-empty");
+        if candidates.len() > 1
+            && let Some(chosen) = candidates.last()
+        {
             eprintln!(
                 "duckdb_scaling_bench: multiple tpchgen_sf* dirs in {}; picking {}",
                 dir.display(),
