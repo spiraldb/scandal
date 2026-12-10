@@ -33,9 +33,11 @@ pub(crate) fn plan_is_rowgroup_granular(plan: &Plan) -> bool {
     }
 }
 
-fn expr_has_like(expr: &vortex_array::expr::Expression) -> bool {
-    let id = expr.id().as_ref();
-    if id == "vortex.like" || id == "vortex.ilike" {
+fn expr_has_like(expr: &vortex_array::expr::BoundExpression) -> bool {
+    if expr
+        .as_scalar()
+        .is_some_and(|sf| matches!(sf.id().as_ref(), "vortex.like" | "vortex.ilike"))
+    {
         return true;
     }
     expr.children().iter().any(expr_has_like)

@@ -1044,7 +1044,7 @@ impl ParquetMetadataLoader {
             return Ok((base_meta, schema_map, surviving_rgs));
         }
 
-        if conjuncts.is_empty() && extra_indexed_cols.is_empty() {
+        if conjuncts.is_empty() && extra_indexed_cols.is_empty() && surviving_rgs.len() >= 16 {
             const TARGET_MORSEL_UNCOMPRESSED_BYTES: i64 = 2 * 1024 * 1024;
             let needs_byte_split = surviving_rgs.iter().any(|&rg_idx| {
                 let rg = base_meta.row_group(rg_idx);
@@ -1287,6 +1287,7 @@ impl LazyNode for ParquetLazyFileNode {
                 .with_file_len(loader.file_len)
                 .with_surviving_row_groups(surviving_rgs)
                 .with_conjuncts(self.conjuncts.to_vec())
+                .with_projected_cols(cols)
                 .with_dynamic_zone_cols(dynamic_zone_cols)
                 .with_expected_workers(self.expected_workers)
                 .build_pruned_with_schema_map(meta, schema_map, &mut sub_io)

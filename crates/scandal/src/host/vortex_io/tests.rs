@@ -80,7 +80,10 @@ fn register_on_profiles_local_file_reader_as_nvme_not_object_store() {
 
     assert_profile(&scheduler, id, ObjectLatencyProfile::nvme());
     let coalesce = scheduler.registration(id).and_then(|s| s.coalesce);
-    assert_eq!(coalesce.map(|c| c.distance), Some(1 << 20));
+    assert_eq!(
+        coalesce.map(|c| c.distance),
+        Some(crate::io::CoalesceConfig::nvme().distance)
+    );
 }
 
 /// Reader that reports a fixed upstream coalesce preset and is never read.

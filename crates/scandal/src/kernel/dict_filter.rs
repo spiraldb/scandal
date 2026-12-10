@@ -6,7 +6,7 @@
 use vortex_array::arrays::{Primitive, PrimitiveArray};
 use vortex_array::dtype::PType;
 use vortex_array::{ArrayRef, ExecutionCtx};
-use vortex_buffer::{BitBuffer, BufferMut};
+use vortex_buffer::{BitBuffer, Buffer, BufferMut};
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
@@ -123,10 +123,21 @@ pub fn eval_u64_codes(codes: &[u64], val_bits: &BitBuffer, val_len: usize) -> Bi
     )
 }
 
+#[inline]
+fn pack_lut_u64(val_bits: &BitBuffer, val_len: usize) -> u64 {
+    let mut lut = 0u64;
+    for i in 0..val_len.min(64) {
+        if val_bits.value(i) {
+            lut |= 1u64 << i;
+        }
+    }
+    lut
+}
+
 #[inline(always)]
 fn eval_unsigned_codes<T: Copy>(
     codes: &[T],
-    #[inline(always)] to_idx: impl Fn(&T) -> usize,
+    to_idx: impl Fn(&T) -> usize,
     val_bits: &BitBuffer,
     val_len: usize,
 ) -> BitBuffer {
@@ -263,7 +274,7 @@ mod tests {
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::validity::Validity;
     use vortex_array::{ExecutionCtx, IntoArray};
-    use vortex_buffer::{BitBuffer, BufferMut};
+    use vortex_buffer::{BitBuffer, Buffer};
     use vortex_error::VortexResult;
     use vortex_mask::Mask;
     use vortex_session::VortexSession;

@@ -50,6 +50,7 @@ use crate::scan_v3::is_remote_path;
 use crate::table_function::BindState;
 use crate::table_function::GlobalState;
 use crate::table_function::convert_result;
+use crate::table_function::finalize_scan;
 use crate::table_function::init_global_with_scan_v3;
 
 /// Base rows per thread for narrow scans; scaled down by projected column count for wide scans.
@@ -203,15 +204,20 @@ pub(crate) struct TableLocalState {
     exporter: Option<ArrayExporter>,
     ctx: Option<ExecutionCtx>,
     cache: ConversionCache,
+    agg_finished: bool,
 }
 
 /// Creates a per-thread worker attached to the table-wide scan. Performs no I/O.
 pub(crate) fn table_scan_init_local(global: &TableGlobalState) -> TableLocalState {
+    if !global.global.aggregates.is_empty() {
+        global.global.aggregate_state.lock().active_threads += 1;
+    }
     TableLocalState {
         worker: global.scan.worker(),
         exporter: None,
         ctx: Some(SESSION.create_execution_ctx()),
         cache: ConversionCache::default(),
+        agg_finished: false,
     }
 }
 
@@ -222,6 +228,35 @@ pub(crate) fn table_scan_scan(
     chunk: &mut DataChunkRef,
     waiting: Waiting<'_>,
 ) -> VortexResult<ReaderScan> {
+    if !global.global.aggregates.is_empty() {
+        if local.agg_finished {
+            return Ok(ReaderScan::Finished);
+        }
+        return match global.scan.next_array(&mut local.worker, waiting) {
+            Polled::Ready(Some(res)) => {
+                drop(res?);
+                Ok(ReaderScan::HaveMoreOutput)
+            }
+            Polled::Blocked(wait) => Ok(ReaderScan::Blocked(wait)),
+            Polled::Ready(None) => {
+                local.agg_finished = true;
+                let mut worker_agg = local.worker.take_agg_state();
+                {
+                    let mut agg_guard = global.global.aggregate_state.lock();
+                    if let Some(combined) = agg_guard.v3_agg_state.as_mut() {
+                        combined.merge_from(&mut worker_agg)?;
+                    }
+                    agg_guard.active_threads = agg_guard.active_threads.saturating_sub(1);
+                }
+                if finalize_scan(&global.global, chunk)? {
+                    Ok(ReaderScan::HaveMoreOutput)
+                } else {
+                    Ok(ReaderScan::Finished)
+                }
+            }
+        };
+    }
+
     if local.exporter.is_none() {
         if local.cache.len() > MAX_CACHED_CONVERSIONS {
             local.cache.clear();

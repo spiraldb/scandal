@@ -8,9 +8,10 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use arrow_array::{
-    ArrayRef as ArrowArrayRef, Int64Array, RecordBatch, RecordBatchOptions, UInt64Array,
+    Array, ArrayRef as ArrowArrayRef, Int64Array, RecordBatch, RecordBatchOptions, UInt64Array,
 };
 use arrow_schema::SchemaRef;
+use datafusion::arrow::buffer::ScalarBuffer;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{DataFusionError, Result as DFResult, Statistics};
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
@@ -28,6 +29,7 @@ use scandal::plan::{Emit, FieldId};
 use scandal::scan::{OrderMode, Scan, ScanOptions};
 use tokio::sync::OnceCell;
 use vortex_array::dtype::DType;
+use vortex_arrow::ArrowSessionExt;
 use vortex_expr::Expression;
 
 use crate::agg_exec::ScandalAggExpr;
@@ -187,11 +189,11 @@ impl ScandalGroupByExec {
             )
         });
         let all_preds_zone_provable = self.source.pushed_predicates().iter().all(|p| {
-            scandal::compile::EvidenceEvaluator::compile_falsify_proof(
-                p.expr(),
-                &fallback_schema_dtype,
-            )
-            .is_some()
+            p.expr()
+                .bind(&fallback_schema_dtype)
+                .ok()
+                .and_then(|b| scandal::compile::EvidenceEvaluator::compile_falsify(&b))
+                .is_some()
         });
         let mut zone_cols = Vec::new();
         if self.key_col.is_some() && all_aggs_zone_foldable && all_preds_zone_provable {
@@ -511,7 +513,7 @@ fn convert_raw_group_by_record_batch(
                             ));
                         }
                         Arc::new(Int64Array::new(
-                            arrow_buffer::ScalarBuffer::from(u64_arr.values().inner().clone()),
+                            ScalarBuffer::from(u64_arr.values().inner().clone()),
                             u64_arr.nulls().cloned(),
                         ))
                     } else {

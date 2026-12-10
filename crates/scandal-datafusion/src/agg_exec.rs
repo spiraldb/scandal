@@ -484,59 +484,72 @@ struct SharedFallbackScan {
 struct SharedAggScanState {
     pump: Arc<SharedIoPump>,
     folded_groups: Mutex<Option<Vec<DTypeAggGroup>>>,
+    group_dtypes: Vec<DType>,
     fallback_scans: Vec<SharedFallbackScan>,
     folded_zones: u64,
     fallback_zones: u64,
-    active_streams: Arc<AtomicUsize>,
+    remaining_partitions: AtomicUsize,
+}
+
+struct SharedAggScanSlot {
+    cell: OnceCell<SharedAggScanState>,
+    created_streams: AtomicUsize,
+    live_streams: AtomicUsize,
+}
+
+impl SharedAggScanSlot {
+    fn new() -> Self {
+        Self {
+            cell: OnceCell::new(),
+            created_streams: AtomicUsize::new(0),
+            live_streams: AtomicUsize::new(0),
+        }
+    }
 }
 
 struct AggStreamTicket {
-    shared_state_slot: Arc<Mutex<Arc<OnceCell<SharedAggScanState>>>>,
-    shared_state: Arc<OnceCell<SharedAggScanState>>,
-    registered: bool,
+    shared_state_slot: Arc<Mutex<Arc<SharedAggScanSlot>>>,
+    slot: Arc<SharedAggScanSlot>,
+    expected_streams: usize,
 }
 
 impl AggStreamTicket {
-    fn acquire(shared_state_slot: &Arc<Mutex<Arc<OnceCell<SharedAggScanState>>>>) -> Self {
-        let shared_state = { Arc::clone(&shared_state_slot.lock()) };
-        if let Some(state) = shared_state.get() {
-            state.active_streams.fetch_add(1, Ordering::AcqRel);
-            Self {
-                shared_state_slot: Arc::clone(shared_state_slot),
-                shared_state,
-                registered: true,
-            }
-        } else {
-            Self {
-                shared_state_slot: Arc::clone(shared_state_slot),
-                shared_state,
-                registered: false,
-            }
-        }
-    }
-
-    fn register_if_needed(&mut self, state: &SharedAggScanState) {
-        if !self.registered {
-            state.active_streams.fetch_add(1, Ordering::AcqRel);
-            self.registered = true;
+    fn acquire(
+        shared_state_slot: &Arc<Mutex<Arc<SharedAggScanSlot>>>,
+        expected_streams: usize,
+    ) -> Self {
+        let slot = {
+            let guard = shared_state_slot.lock();
+            guard.created_streams.fetch_add(1, Ordering::AcqRel);
+            guard.live_streams.fetch_add(1, Ordering::AcqRel);
+            Arc::clone(&guard)
+        };
+        Self {
+            shared_state_slot: Arc::clone(shared_state_slot),
+            slot,
+            expected_streams: expected_streams.max(1),
         }
     }
 }
 
 impl Drop for AggStreamTicket {
     fn drop(&mut self) {
-        if self.registered
-            && let Some(state) = self.shared_state.get()
-            && state.active_streams.fetch_sub(1, Ordering::AcqRel) == 1
+        let prev_live = self.slot.live_streams.fetch_sub(1, Ordering::AcqRel);
+        if prev_live == 1
+            && self.slot.created_streams.load(Ordering::Acquire) >= self.expected_streams
         {
-            *self.shared_state_slot.lock() = Arc::new(OnceCell::new());
+            let mut guard = self.shared_state_slot.lock();
+            if Arc::ptr_eq(&guard, &self.slot)
+                && self.slot.live_streams.load(Ordering::Acquire) == 0
+            {
+                *guard = Arc::new(SharedAggScanSlot::new());
+            }
         }
     }
 }
 
 /// DataFusion 56 [`ExecutionPlan`] executing ungrouped aggregates directly over [`ScandalExec`]
 /// via [`ScanAggState`] (`AggregateFnRef` + `AccumulatorRef`).
-#[derive(Debug)]
 pub struct ScandalAggExec {
     source: Arc<ScandalExec>,
     mode: AggregateMode,
@@ -546,7 +559,17 @@ pub struct ScandalAggExec {
     cache: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
     counters: Arc<SharedAggCounters>,
-    shared_state: Arc<Mutex<Arc<OnceCell<SharedAggScanState>>>>,
+    shared_state: Arc<Mutex<Arc<SharedAggScanSlot>>>,
+}
+
+impl fmt::Debug for ScandalAggExec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScandalAggExec")
+            .field("mode", &self.mode)
+            .field("output_partitions", &self.output_partitions)
+            .field("aggs", &self.aggs.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl ScandalAggExec {
@@ -577,8 +600,14 @@ impl ScandalAggExec {
             cache,
             metrics,
             counters,
-            shared_state: Arc::new(Mutex::new(Arc::new(OnceCell::new()))),
+            shared_state: Arc::new(Mutex::new(Arc::new(SharedAggScanSlot::new()))),
         }
+    }
+
+    /// Configured output partition count (`>= 1`).
+    #[must_use]
+    pub const fn output_partitions(&self) -> usize {
+        self.output_partitions
     }
 
     /// Underlying [`ScandalExec`] source descriptor.
@@ -609,9 +638,13 @@ impl ScandalAggExec {
             .unwrap_or(DType::Null);
 
         let can_zone_fold = pushed_preds.is_empty()
-            || pushed_preds
-                .iter()
-                .all(|p| EvidenceEvaluator::compile_falsify_proof(p.expr(), &fallback_schema_dtype).is_some());
+            || pushed_preds.iter().all(|p| {
+                p.expr()
+                    .bind(&fallback_schema_dtype)
+                    .ok()
+                    .and_then(|b| EvidenceEvaluator::compile_falsify(&b))
+                    .is_some()
+            });
 
         let mut zone_cols = Vec::new();
         if can_zone_fold {
@@ -849,26 +882,28 @@ impl ScandalAggExec {
             }
         }
 
+        let group_dtypes = groups.iter().map(|g| g.dtype.clone()).collect();
         Ok(SharedAggScanState {
             pump,
             folded_groups: Mutex::new(Some(groups)),
+            group_dtypes,
             fallback_scans,
             folded_zones,
             fallback_zones,
-            active_streams: Arc::new(AtomicUsize::new(0)),
+            remaining_partitions: AtomicUsize::new(self.output_partitions.max(1)),
         })
     }
 
     async fn execute_partition(
         &self,
         partition: usize,
-        mut ticket: AggStreamTicket,
+        ticket: AggStreamTicket,
     ) -> DFResult<Option<RecordBatch>> {
         let shared = ticket
-            .shared_state
+            .slot
+            .cell
             .get_or_try_init(|| self.init_shared_agg_state())
             .await?;
-        ticket.register_if_needed(shared);
 
         let mut local_results: Vec<(usize, Option<&Vec<usize>>, ScanAggState)> =
             Vec::with_capacity(shared.fallback_scans.len());
@@ -879,6 +914,16 @@ impl ScandalAggExec {
                 .await
                 .map_err(map_agg_vortex_err)?;
             local_results.push((fb.group_idx, fb.missing_slots.as_ref(), state));
+        }
+
+        if shared.remaining_partitions.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let pm = shared.pump.metrics();
+            self.counters.record(ScandalAggTelemetry {
+                zones_folded_zero_io: shared.folded_zones,
+                zones_scanned_fallback: shared.fallback_zones,
+                physical_gets: pm.physical_gets,
+                bytes_transferred: pm.bytes_read,
+            });
         }
 
         if partition == 0 {
@@ -911,14 +956,6 @@ impl ScandalAggExec {
                 group_outputs.push(scalars);
             }
 
-            let pm = shared.pump.metrics();
-            self.counters.record(ScandalAggTelemetry {
-                zones_folded_zero_io: shared.folded_zones,
-                zones_scanned_fallback: shared.fallback_zones,
-                physical_gets: pm.physical_gets,
-                bytes_transferred: pm.bytes_read,
-            });
-
             let batch = finalize_agg_batch(&self.aggs, &group_outputs, &self.output_schema)?;
             Ok(Some(batch))
         } else {
@@ -931,11 +968,10 @@ impl ScandalAggExec {
                 let pos = if let Some(p) = groups.iter().position(|(idx, _)| *idx == group_idx) {
                     p
                 } else {
-                    let dtype = self
-                        .source
-                        .vortex_session()
-                        .arrow()
-                        .from_arrow_schema(self.source.table_schema().as_ref())
+                    let dtype = shared
+                        .group_dtypes
+                        .get(group_idx)
+                        .cloned()
                         .unwrap_or(DType::Null);
                     let g = DTypeAggGroup::try_new(dtype, &self.aggs, pushed_preds)?;
                     groups.push((group_idx, g));
@@ -1096,7 +1132,7 @@ impl ExecutionPlan for ScandalAggExec {
             )));
         }
         let out_schema = Arc::clone(&self.output_schema);
-        let ticket = AggStreamTicket::acquire(&self.shared_state);
+        let ticket = AggStreamTicket::acquire(&self.shared_state, self.output_partitions);
 
         let exec_clone = Self {
             source: Arc::clone(&self.source),

@@ -58,6 +58,13 @@ pub(crate) struct V3TableWorker {
     wait_state: WorkerWaitState,
 }
 
+impl V3TableWorker {
+    /// Takes this worker's accumulated `Emit::Aggregate` state when the scan finishes.
+    pub(crate) fn take_agg_state(&mut self) -> ScanAggState {
+        self.worker.take_agg_state()
+    }
+}
+
 impl V3WorkerHandle {
     fn mark_claimed(&mut self) {
         if let Some(pending) = self.pending_claim.take() {

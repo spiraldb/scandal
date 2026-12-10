@@ -18,6 +18,9 @@ static_assert(sizeof(idx_t) == 8);
 
 bool is_vortex_scan(const BoundTableFunction &function);
 bool is_table_scan(const BoundTableFunction &function);
+bool is_scandal_scan(const BoundTableFunction &function);
+void *table_scan_ffi_bind(const FunctionData *bind_data);
+bool is_multi_file_metadata_col(const LogicalGet &get, idx_t storage_idx);
 
 constexpr inline idx_t COUNT_STAR_PROJ_IDX = std::numeric_limits<idx_t>::max();
 
@@ -28,7 +31,6 @@ struct TableFunctionUngroupedAggregateInput {
 };
 
 bool aggregate_pushdown(ClientContext &context, const TableFunctionUngroupedAggregateInput &input);
-bool table_scan_aggregate_pushdown(ClientContext &context, const TableFunctionUngroupedAggregateInput &input);
 bool unnest_pushdown(LogicalGet &get,
                      idx_t col_ids_idx,
                      idx_t storage_idx,

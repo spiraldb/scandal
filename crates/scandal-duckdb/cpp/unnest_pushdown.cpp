@@ -124,8 +124,7 @@ void RemapOperatorProjectionMap(LogicalOperator &op,
 
 class FilterAliasNormalizer final : public LogicalOperatorVisitor {
 public:
-    explicit FilterAliasNormalizer(const LogicalGet &get)
-        : get_(get), mf_bind_(get.bind_data->Cast<MultiFileBindData>()) {
+    explicit FilterAliasNormalizer(const LogicalGet &get) : get_(get) {
     }
 
     bool Normalize(unique_ptr<Expression> &expr) {
@@ -151,9 +150,7 @@ protected:
         }
         const idx_t storage_idx = col_ids[col_ids_idx].GetPrimaryIndex();
         if (IsVirtualColumn(storage_idx) || storage_idx >= get_.names.size() ||
-            SkipMultiFileReaderColumn(storage_idx,
-                                      mf_bind_.reader_bind.filename_idx,
-                                      mf_bind_.reader_bind.hive_partitioning_indexes)) {
+            is_multi_file_metadata_col(get_, storage_idx)) {
             valid_ = false;
             return nullptr;
         }
@@ -164,7 +161,6 @@ protected:
 
 private:
     const LogicalGet &get_;
-    const MultiFileBindData &mf_bind_;
     bool valid_ = true;
     bool seen_col_ref_ = false;
 };
@@ -341,7 +337,7 @@ LogicalOperatorPtr RewriteUnnest(ClientContext &context,
         }
 
         auto &get = unnest.children[0]->Cast<LogicalGet>();
-        if (!is_vortex_scan(get.function) || get.bind_data == nullptr || get.ordinality_idx.IsValid() ||
+        if (!is_scandal_scan(get.function) || get.bind_data == nullptr || get.ordinality_idx.IsValid() ||
             get.source_ordinality != OrdinalityType::WITHOUT_ORDINALITY ||
             get.table_filters.HasMultiColumnFilters()) {
             return op;
