@@ -447,6 +447,59 @@ impl StealPool {
     }
 }
 
+/// Minimal `#[doc(hidden)]` benchmark harness wrapper for `StealPool` + `WorkerDeque` contention
+/// micro-benchmarks in `scandal-bench`.
+#[doc(hidden)]
+pub struct BenchStealPool {
+    pool: Arc<StealPool>,
+}
+
+/// Minimal `#[doc(hidden)]` per-worker deque handle for `BenchStealPool`.
+#[doc(hidden)]
+pub struct BenchWorkerDeque {
+    pool: Arc<StealPool>,
+    deque: Arc<WorkerDeque>,
+}
+
+impl BenchStealPool {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            pool: StealPool::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn register(&self) -> BenchWorkerDeque {
+        BenchWorkerDeque {
+            pool: Arc::clone(&self.pool),
+            deque: self.pool.register(),
+        }
+    }
+}
+
+impl Default for BenchStealPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BenchWorkerDeque {
+    pub fn pop_ready(&self) -> bool {
+        self.deque.pop_best_ready_compute(None).is_some()
+    }
+
+    pub fn try_steal(&self, victim_hint: &mut usize) -> bool {
+        self.pool.try_steal(&self.deque, victim_hint).is_some()
+    }
+}
+
+impl Drop for BenchWorkerDeque {
+    fn drop(&mut self) {
+        self.pool.unregister(&self.deque);
+    }
+}
+
 #[cfg(all(test, loom, feature = "loom"))]
 mod loom_tests {
     use loom::sync::Arc;

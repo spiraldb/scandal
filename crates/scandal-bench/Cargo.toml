@@ -101,6 +101,10 @@ name = "runtime_bench"
 harness = false
 
 [[bench]]
+name = "scaling_bench"
+harness = false
+
+[[bench]]
 name = "optimizer_rules_bench"
 harness = false
 
