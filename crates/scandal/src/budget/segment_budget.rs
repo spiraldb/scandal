@@ -4,7 +4,7 @@ use std::cmp::Ordering as CmpOrdering;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
@@ -131,6 +131,22 @@ type AuxCacheEvictor = Arc<dyn Fn(usize) -> usize + Send + Sync>;
 
 const ACCOUNTANT_QUANTUM: usize = 4 * 1024 * 1024;
 const MIN_QUANTUM_CAPACITY: usize = 32 * 1024 * 1024;
+const TLS_MIN_CAPACITY: usize = 64 * 1024 * 1024;
+const TLS_LOCAL_CAP: usize = 1024 * 1024;
+
+#[cfg(not(all(loom, feature = "loom")))]
+#[inline]
+fn tls_local_cap(capacity_bytes: usize) -> usize {
+    (capacity_bytes / 128).min(TLS_LOCAL_CAP)
+}
+
+#[cfg(not(all(loom, feature = "loom")))]
+#[inline]
+fn tls_local_refill(local_cap: usize) -> usize {
+    (local_cap / 2).max(64 * 1024)
+}
+
+static NEXT_BUDGET_ID: AtomicU64 = AtomicU64::new(1);
 
 #[inline]
 const fn accountant_quantum_for(capacity_bytes: usize) -> usize {
@@ -142,6 +158,7 @@ const fn accountant_quantum_for(capacity_bytes: usize) -> usize {
 }
 
 struct SegmentBudgetInner {
+    budget_id: u64,
     capacity_bytes: usize,
     prefetch_ceiling_bytes: usize,
     in_use_bytes: PaddedAtomicUsize,
@@ -160,6 +177,15 @@ struct SegmentBudgetInner {
 }
 
 impl SegmentBudgetInner {
+    fn release_host_global(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        SegmentBudget::saturating_sub_atomic(&self.in_use_bytes.0, bytes);
+        self.accountant_shrink(bytes);
+        let _ = self.queue.notify_all();
+    }
+
     fn accountant_grow(&self, bytes: usize) -> VortexResult<()> {
         let Some(acc) = &self.accountant else {
             return Ok(());
@@ -311,6 +337,7 @@ impl SegmentBudget {
         let max_single_cached = (capacity_bytes / 4).max(4096);
         Self {
             inner: Arc::new(SegmentBudgetInner {
+                budget_id: NEXT_BUDGET_ID.fetch_add(1, Ordering::Relaxed),
                 capacity_bytes,
                 prefetch_ceiling_bytes,
                 in_use_bytes: PaddedAtomicUsize::new(0),
@@ -346,6 +373,7 @@ impl SegmentBudget {
         let device_pools = self.inner.device_pools.read().clone();
         Self {
             inner: Arc::new(SegmentBudgetInner {
+                budget_id: NEXT_BUDGET_ID.fetch_add(1, Ordering::Relaxed),
                 capacity_bytes: self.inner.capacity_bytes,
                 prefetch_ceiling_bytes: self.inner.prefetch_ceiling_bytes,
                 in_use_bytes: PaddedAtomicUsize::new(0),
@@ -400,6 +428,7 @@ impl SegmentBudget {
         let device_pools = self.inner.device_pools.read().clone();
         Self {
             inner: Arc::new(SegmentBudgetInner {
+                budget_id: NEXT_BUDGET_ID.fetch_add(1, Ordering::Relaxed),
                 capacity_bytes: self.inner.capacity_bytes,
                 prefetch_ceiling_bytes: self.inner.prefetch_ceiling_bytes,
                 in_use_bytes: PaddedAtomicUsize::new(0),
@@ -554,6 +583,28 @@ impl SegmentBudget {
         }
         match placement {
             MemoryPlacement::Host => {
+                #[cfg(not(all(loom, feature = "loom")))]
+                if self.inner.capacity_bytes >= TLS_MIN_CAPACITY
+                    && self.inner.capacity_bytes < usize::MAX
+                {
+                    let local_cap = tls_local_cap(self.inner.capacity_bytes);
+                    if bytes <= local_cap {
+                        if tls_cache::try_reserve(self.inner.budget_id, bytes) {
+                            return true;
+                        }
+                        let local_refill = tls_local_refill(local_cap);
+                        let refill = bytes.max(local_refill);
+                        if matches!(self.try_reserve_host_checked(refill, false), Ok(true)) {
+                            tls_cache::stash_extra(
+                                &self.inner,
+                                refill - bytes,
+                                local_cap,
+                                local_refill,
+                            );
+                            return true;
+                        }
+                    }
+                }
                 matches!(self.try_reserve_host_checked(bytes, false), Ok(true))
             }
             MemoryPlacement::Device(dev) => {
@@ -574,6 +625,16 @@ impl SegmentBudget {
         allow_soft_overshoot: bool,
     ) -> VortexResult<bool> {
         if bytes == 0 {
+            return Ok(true);
+        }
+
+        #[cfg(not(all(loom, feature = "loom")))]
+        if !allow_soft_overshoot
+            && self.inner.capacity_bytes >= TLS_MIN_CAPACITY
+            && self.inner.capacity_bytes < usize::MAX
+            && bytes <= tls_local_cap(self.inner.capacity_bytes)
+            && tls_cache::try_reserve(self.inner.budget_id, bytes)
+        {
             return Ok(true);
         }
 
@@ -629,6 +690,14 @@ impl SegmentBudget {
             return Ok(true);
         }
 
+        #[cfg(not(all(loom, feature = "loom")))]
+        {
+            let flushed = tls_cache::take_all(self.inner.budget_id);
+            if flushed > 0 {
+                self.inner.release_host_global(flushed);
+            }
+        }
+
         if let Some(err) = last_acc_err
             && self.in_use_bytes() == 0
             && self.cached_bytes() == 0
@@ -647,9 +716,30 @@ impl SegmentBudget {
         }
         match placement {
             MemoryPlacement::Host => {
-                Self::saturating_sub_atomic(&self.inner.in_use_bytes.0, bytes);
-                self.inner.accountant_shrink(bytes);
-                let _ = self.inner.queue.notify_all();
+                #[cfg(not(all(loom, feature = "loom")))]
+                if self.inner.capacity_bytes >= TLS_MIN_CAPACITY
+                    && self.inner.capacity_bytes < usize::MAX
+                {
+                    let local_cap = tls_local_cap(self.inner.capacity_bytes);
+                    if bytes <= local_cap
+                        && self.inner.queue.waiter_count() == 0
+                        && self.inner.in_use_bytes.0.load(Ordering::Relaxed)
+                            < self.inner.capacity_bytes / 2
+                    {
+                        tls_cache::release(
+                            &self.inner,
+                            bytes,
+                            local_cap,
+                            tls_local_refill(local_cap),
+                        );
+                        return;
+                    }
+                    let flushed = tls_cache::take_all(self.inner.budget_id);
+                    self.inner
+                        .release_host_global(bytes.saturating_add(flushed));
+                    return;
+                }
+                self.inner.release_host_global(bytes);
             }
             MemoryPlacement::Device(dev) => {
                 if let Some(pool) = self.inner.device_pools.read().get(&dev).cloned() {
@@ -996,6 +1086,14 @@ impl SegmentBudget {
             }));
         }
 
+        #[cfg(not(all(loom, feature = "loom")))]
+        {
+            let flushed = tls_cache::take_all(self.inner.budget_id);
+            if flushed > 0 {
+                self.inner.release_host_global(flushed);
+            }
+        }
+
         if let Some(err) = last_acc_err
             && self.in_use_bytes() == 0
             && self.cached_bytes() == 0
@@ -1339,6 +1437,177 @@ impl SegmentBudget {
                 }
                 Err(actual) => cur_in_use = actual,
             }
+        }
+    }
+}
+
+#[cfg(not(all(loom, feature = "loom")))]
+mod tls_cache {
+    use std::cell::RefCell;
+    use std::sync::{Arc, Weak};
+
+    use super::SegmentBudgetInner;
+
+    const MAX_SLOTS: usize = 8;
+
+    struct TlsEntry {
+        budget_id: u64,
+        inner: Weak<SegmentBudgetInner>,
+        cached_bytes: usize,
+    }
+
+    struct TlsBudgetCache {
+        entries: Vec<TlsEntry>,
+    }
+
+    impl TlsBudgetCache {
+        const fn new() -> Self {
+            Self {
+                entries: Vec::new(),
+            }
+        }
+
+        fn find_mut(&mut self, budget_id: u64) -> Option<&mut TlsEntry> {
+            self.entries.iter_mut().find(|e| e.budget_id == budget_id)
+        }
+
+        fn get_or_insert_slot(&mut self, inner: &Arc<SegmentBudgetInner>) -> &mut TlsEntry {
+            let budget_id = inner.budget_id;
+            if let Some(pos) = self.entries.iter().position(|e| e.budget_id == budget_id) {
+                return &mut self.entries[pos];
+            }
+            if self.entries.len() < MAX_SLOTS {
+                self.entries.push(TlsEntry {
+                    budget_id,
+                    inner: Arc::downgrade(inner),
+                    cached_bytes: 0,
+                });
+                let last = self.entries.len() - 1;
+                return &mut self.entries[last];
+            }
+            // Evict an empty or dead slot first, otherwise evict slot 0.
+            let evict_idx = self
+                .entries
+                .iter()
+                .position(|e| e.cached_bytes == 0 || e.inner.strong_count() == 0)
+                .unwrap_or(0);
+            let old = self.entries.swap_remove(evict_idx);
+            if old.cached_bytes > 0
+                && let Some(old_inner) = old.inner.upgrade()
+            {
+                old_inner.release_host_global(old.cached_bytes);
+            }
+            self.entries.push(TlsEntry {
+                budget_id,
+                inner: Arc::downgrade(inner),
+                cached_bytes: 0,
+            });
+            let last = self.entries.len() - 1;
+            &mut self.entries[last]
+        }
+    }
+
+    impl Drop for TlsBudgetCache {
+        fn drop(&mut self) {
+            for entry in self.entries.drain(..) {
+                if entry.cached_bytes > 0
+                    && let Some(inner) = entry.inner.upgrade()
+                {
+                    inner.release_host_global(entry.cached_bytes);
+                }
+            }
+        }
+    }
+
+    thread_local! {
+        static TLS_CACHE: RefCell<TlsBudgetCache> = const { RefCell::new(TlsBudgetCache::new()) };
+    }
+
+    pub(super) fn try_reserve(budget_id: u64, bytes: usize) -> bool {
+        TLS_CACHE.with(|cell| {
+            let Ok(mut cache) = cell.try_borrow_mut() else {
+                return false;
+            };
+            if let Some(entry) = cache.find_mut(budget_id)
+                && entry.cached_bytes >= bytes
+            {
+                entry.cached_bytes -= bytes;
+                return true;
+            }
+            false
+        })
+    }
+
+    pub(super) fn take_all(budget_id: u64) -> usize {
+        TLS_CACHE.with(|cell| {
+            let Ok(mut cache) = cell.try_borrow_mut() else {
+                return 0;
+            };
+            if let Some(entry) = cache.find_mut(budget_id) {
+                let bytes = entry.cached_bytes;
+                entry.cached_bytes = 0;
+                return bytes;
+            }
+            0
+        })
+    }
+
+    pub(super) fn stash_extra(
+        inner: &Arc<SegmentBudgetInner>,
+        extra: usize,
+        local_cap: usize,
+        local_refill: usize,
+    ) {
+        if extra == 0 {
+            return;
+        }
+        let mut flush_to_global = 0usize;
+        let stashed = TLS_CACHE.with(|cell| {
+            let Ok(mut cache) = cell.try_borrow_mut() else {
+                return false;
+            };
+            let entry = cache.get_or_insert_slot(inner);
+            let new_cached = entry.cached_bytes.saturating_add(extra);
+            if new_cached <= local_cap {
+                entry.cached_bytes = new_cached;
+            } else {
+                entry.cached_bytes = local_refill;
+                flush_to_global = new_cached - local_refill;
+            }
+            true
+        });
+        if !stashed {
+            inner.release_host_global(extra);
+        } else if flush_to_global > 0 {
+            inner.release_host_global(flush_to_global);
+        }
+    }
+
+    pub(super) fn release(
+        inner: &Arc<SegmentBudgetInner>,
+        bytes: usize,
+        local_cap: usize,
+        local_refill: usize,
+    ) {
+        let mut flush_to_global = 0usize;
+        let handled = TLS_CACHE.with(|cell| {
+            let Ok(mut cache) = cell.try_borrow_mut() else {
+                return false;
+            };
+            let entry = cache.get_or_insert_slot(inner);
+            let new_cached = entry.cached_bytes.saturating_add(bytes);
+            if new_cached <= local_cap {
+                entry.cached_bytes = new_cached;
+            } else {
+                entry.cached_bytes = local_refill;
+                flush_to_global = new_cached - local_refill;
+            }
+            true
+        });
+        if !handled {
+            inner.release_host_global(bytes);
+        } else if flush_to_global > 0 {
+            inner.release_host_global(flush_to_global);
         }
     }
 }

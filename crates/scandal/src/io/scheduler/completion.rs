@@ -12,7 +12,9 @@ use crate::budget::DetachPolicy;
 use crate::io::object::ObjectId;
 use crate::io::scope::ScopeId;
 use crate::io::session::{CompletionSink, SessionId};
-use crate::io::types::{ByteRead, Completion, MemoryPlacement, PhysicalReadId, ReadResult};
+use crate::io::types::{
+    ByteRead, Completion, MemoryPlacement, PhysicalReadId, Priority, ReadResult,
+};
 
 use super::IoScheduler;
 use super::demand::{
@@ -26,6 +28,7 @@ impl IoScheduler {
     pub fn complete(&self, id: PhysicalReadId, result: SharedVortexResult<ReadResult>) {
         let object_id = id.object();
         let read_seq = id.read_seq();
+        let sub_idx = (read_seq as usize) & (super::NUM_SUB_SHARDS - 1);
 
         let Some(shard) = self.shard(object_id) else {
             return;
@@ -45,14 +48,17 @@ impl IoScheduler {
         let mut per_session_deliveries: SessionDeliveries = SmallVec::new();
         let mut per_batch_deliveries: BatchDeliveries = SmallVec::new();
         let mut become_formable = false;
+        let new_in_flight;
 
         {
-            let mut demand = shard.demand.lock();
+            let mut demand = shard.sub_shards[sub_idx].demand.lock();
             let Some(group) = demand.in_flight.remove(&read_seq) else {
                 return;
             };
 
             demand.in_flight_count = demand.in_flight_count.saturating_sub(1);
+            let prev_in_flight = shard.in_flight_count.fetch_sub(1, Ordering::AcqRel);
+            new_in_flight = prev_in_flight.saturating_sub(1);
             self.in_flight_reads.0.fetch_sub(1, Ordering::AcqRel);
             self.in_flight_bytes
                 .0
@@ -67,6 +73,7 @@ impl IoScheduler {
                 && let Some(discovered_len) = read_ok.object_len
             {
                 demand.object_len = Some(discovered_len);
+                shard.set_object_len(discovered_len);
             }
 
             let parent_len = match &result {
@@ -294,15 +301,39 @@ impl IoScheduler {
                 }
             }
 
-            if demand.has_seeds() && demand.in_flight_count < shard.spec.concurrency {
+            shard.update_seed_masks(
+                sub_idx,
+                demand.has_seeds(),
+                !demand.seeds[Priority::Pioneer as usize].is_empty(),
+            );
+            if demand.has_seeds() && new_in_flight < shard.spec.concurrency {
                 become_formable = true;
             }
         }
 
+        let mut any_enqueued = false;
         if become_formable {
-            self.enqueue_formable(&shard);
-            let _ = self.driver_queue.notify_all();
-        } else if self.formable_len.0.load(Ordering::Acquire) > 0 {
+            self.enqueue_formable(&shard, sub_idx);
+            any_enqueued = true;
+        }
+        if new_in_flight < shard.spec.concurrency {
+            let seeded = shard.seeded_mask.load(Ordering::Acquire);
+            if seeded != 0 {
+                let pioneer = shard.pioneer_mask.load(Ordering::Acquire) & seeded;
+                for mask in [pioneer, seeded & !pioneer] {
+                    let mut m = mask;
+                    while m != 0 {
+                        let s = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        if !(become_formable && s == sub_idx) {
+                            self.enqueue_formable(&shard, s);
+                            any_enqueued = true;
+                        }
+                    }
+                }
+            }
+        }
+        if any_enqueued || self.formable_len.0.load(Ordering::Acquire) > 0 {
             let _ = self.driver_queue.notify_all();
         }
 
@@ -318,22 +349,25 @@ impl IoScheduler {
     pub(super) fn evict_held_host_across_shards(
         &self,
         current_id: ObjectId,
+        current_sub_idx: usize,
         current_demand: &mut Demand,
         target_bytes: usize,
     ) -> usize {
         let (mut freed, mut freed_slabs) = current_demand.evict_held_host_bytes(target_bytes);
         if freed < target_bytes {
             let shards = self.shards.load();
-            for shard in shards.iter().flatten() {
-                if shard.id == current_id {
-                    continue;
-                }
-                if let Some(mut sibling) = shard.demand.try_lock() {
-                    let (f, fs) = sibling.evict_held_host_bytes(target_bytes - freed);
-                    freed = freed.saturating_add(f);
-                    freed_slabs = freed_slabs.saturating_add(fs);
-                    if freed >= target_bytes {
-                        break;
+            'outer: for shard in shards.iter().flatten() {
+                for (s_idx, sub) in shard.sub_shards.iter().enumerate() {
+                    if shard.id == current_id && s_idx == current_sub_idx {
+                        continue;
+                    }
+                    if let Some(mut sibling) = sub.demand.try_lock() {
+                        let (f, fs) = sibling.evict_held_host_bytes(target_bytes - freed);
+                        freed = freed.saturating_add(f);
+                        freed_slabs = freed_slabs.saturating_add(fs);
+                        if freed >= target_bytes {
+                            break 'outer;
+                        }
                     }
                 }
             }
@@ -359,36 +393,39 @@ impl IoScheduler {
                 let Some(shard) = self.shard(obj_id) else {
                     continue;
                 };
-                let mut demand = shard.demand.lock();
-                let keys: Vec<DemandKey> = demand.entries.keys().copied().collect();
-                let mut dropped_held_bytes = 0usize;
-                for key in keys {
-                    let (removed_held, freed_host) =
-                        Self::release_scope_on_entry(&mut demand, key, scope_id);
-                    released_held |= removed_held;
-                    if freed_host > 0 {
-                        dropped_held_bytes = dropped_held_bytes.saturating_add(freed_host);
+                for sub in &shard.sub_shards {
+                    let mut demand = sub.demand.lock();
+                    let keys: Vec<DemandKey> = demand.entries.keys().copied().collect();
+                    let mut dropped_held_bytes = 0usize;
+                    for key in keys {
+                        let (removed_held, freed_host) =
+                            Self::release_scope_on_entry(&mut demand, key, scope_id);
+                        released_held |= removed_held;
+                        if freed_host > 0 {
+                            dropped_held_bytes = dropped_held_bytes.saturating_add(freed_host);
+                        }
                     }
-                }
-                if dropped_held_bytes > 0 {
-                    self.held_host_bytes
-                        .0
-                        .fetch_sub(dropped_held_bytes, Ordering::Relaxed);
-                }
-                let mut dropped_slab_bytes = 0usize;
-                demand.gap_slabs.retain_mut(|slab| {
-                    slab.scopes.retain(|s| *s != scope_id);
-                    let keep = !slab.scopes.is_empty();
-                    if !keep {
-                        dropped_slab_bytes = dropped_slab_bytes.saturating_add(slab.buffer.len());
+                    if dropped_held_bytes > 0 {
+                        self.held_host_bytes
+                            .0
+                            .fetch_sub(dropped_held_bytes, Ordering::Relaxed);
                     }
-                    keep
-                });
-                if dropped_slab_bytes > 0 {
-                    self.gap_slab_bytes
-                        .0
-                        .fetch_sub(dropped_slab_bytes, Ordering::Relaxed);
-                    released_held = true;
+                    let mut dropped_slab_bytes = 0usize;
+                    demand.gap_slabs.retain_mut(|slab| {
+                        slab.scopes.retain(|s| *s != scope_id);
+                        let keep = !slab.scopes.is_empty();
+                        if !keep {
+                            dropped_slab_bytes =
+                                dropped_slab_bytes.saturating_add(slab.buffer.len());
+                        }
+                        keep
+                    });
+                    if dropped_slab_bytes > 0 {
+                        self.gap_slab_bytes
+                            .0
+                            .fetch_sub(dropped_slab_bytes, Ordering::Relaxed);
+                        released_held = true;
+                    }
                 }
             }
         }

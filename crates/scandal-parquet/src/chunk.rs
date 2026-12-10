@@ -1199,7 +1199,6 @@ impl ParquetRowGroupFieldTable {
                     .is_none_or(|mask| mask.contains(field_id));
                 if allow_plan_dict
                     && self.sorted_key_col != Some(field_id)
-                    && !matches!(field_dtype, DType::Extension(_))
                     && !is_plain_fixed_binary
                     && is_all_dictionary_encoded(col_meta)
                     && self.shared.rg_rows > 0

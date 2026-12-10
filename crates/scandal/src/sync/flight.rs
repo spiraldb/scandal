@@ -6,9 +6,9 @@ use loom::sync::Arc;
 use loom::sync::Mutex;
 
 #[cfg(not(all(loom, feature = "loom")))]
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 #[cfg(not(all(loom, feature = "loom")))]
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use std::fmt;
 use std::hash::{BuildHasher, Hash};
@@ -36,6 +36,8 @@ pub enum FlightState<V> {
 
 struct FlightSlot<K, V> {
     key: K,
+    #[cfg(not(all(loom, feature = "loom")))]
+    ready: OnceLock<V>,
     state: Mutex<FlightState<V>>,
 }
 
@@ -50,7 +52,10 @@ const FLIGHT_SHARDS: usize = 64;
 
 #[repr(align(64))]
 struct FlightShard<K, V> {
+    #[cfg(all(loom, feature = "loom"))]
     map: Mutex<TableMap<K, V>>,
+    #[cfg(not(all(loom, feature = "loom")))]
+    map: RwLock<TableMap<K, V>>,
 }
 
 /// Waiter-refcounted deduplication table for shared work (dictionary `values`, metadata, footers).
@@ -120,7 +125,12 @@ where
         let shards: Vec<Arc<FlightShard<K, V>>> = (0..FLIGHT_SHARDS)
             .map(|_| {
                 Arc::new(FlightShard {
+                    #[cfg(all(loom, feature = "loom"))]
                     map: Mutex::new(TableMap {
+                        entries: HashMap::with_hasher(FxBuildHasher),
+                    }),
+                    #[cfg(not(all(loom, feature = "loom")))]
+                    map: RwLock::new(TableMap {
                         entries: HashMap::with_hasher(FxBuildHasher),
                     }),
                 })
@@ -142,7 +152,7 @@ where
     pub fn len(&self) -> usize {
         self.shards
             .iter()
-            .map(|s| Self::lock_map(&s.map).entries.len())
+            .map(|s| Self::read_map(&s.map).entries.len())
             .sum()
     }
 
@@ -155,6 +165,17 @@ where
     /// Acquires `key`: returns cached `Hit`, elects caller as `Leader`, or joins as a refcounted `FlightTicket`.
     pub fn acquire(&self, key: K) -> FlightAcquire<K, V> {
         let shard = self.shard_for(&key);
+
+        #[cfg(not(all(loom, feature = "loom")))]
+        {
+            let map_guard = Self::read_map(&shard.map);
+            if let Some(existing) = map_guard.entries.get(&key)
+                && let Some(val) = existing.ready.get()
+            {
+                return FlightAcquire::Hit(val.clone());
+            }
+        }
+
         let mut map_guard = Self::lock_map(&shard.map);
 
         if let Some(existing) = map_guard.entries.get(&key).cloned() {
@@ -199,6 +220,8 @@ where
 
         let slot = Arc::new(FlightSlot {
             key: key.clone(),
+            #[cfg(not(all(loom, feature = "loom")))]
+            ready: OnceLock::new(),
             state: Mutex::new(FlightState::InFlight {
                 waiters: 0,
                 queue: WaitQueue::new(),
@@ -232,13 +255,23 @@ where
     }
 
     #[cfg(all(loom, feature = "loom"))]
+    fn read_map(map: &Mutex<TableMap<K, V>>) -> loom::sync::MutexGuard<'_, TableMap<K, V>> {
+        map.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[cfg(not(all(loom, feature = "loom")))]
+    fn read_map(map: &RwLock<TableMap<K, V>>) -> RwLockReadGuard<'_, TableMap<K, V>> {
+        map.read()
+    }
+
+    #[cfg(all(loom, feature = "loom"))]
     fn lock_map(map: &Mutex<TableMap<K, V>>) -> loom::sync::MutexGuard<'_, TableMap<K, V>> {
         map.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     #[cfg(not(all(loom, feature = "loom")))]
-    fn lock_map(map: &Mutex<TableMap<K, V>>) -> parking_lot::MutexGuard<'_, TableMap<K, V>> {
-        map.lock()
+    fn lock_map(map: &RwLock<TableMap<K, V>>) -> RwLockWriteGuard<'_, TableMap<K, V>> {
+        map.write()
     }
 
     #[cfg(all(loom, feature = "loom"))]
@@ -308,6 +341,10 @@ impl<K: Eq + Hash + Clone, V: Clone> FlightLeader<K, V> {
 
             match result {
                 Ok(val) => {
+                    #[cfg(not(all(loom, feature = "loom")))]
+                    {
+                        let _ = self.slot.ready.set(val.clone());
+                    }
                     *state = FlightState::Ready(val);
                 }
                 Err(err) => {

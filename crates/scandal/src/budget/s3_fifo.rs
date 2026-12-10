@@ -19,10 +19,11 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::hash::Hash;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
+use arc_swap::ArcSwap;
 use hashbrown::HashMap;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use rustc_hash::{FxBuildHasher, FxHashSet};
 
 use super::segment_budget::HostMemoryAccountant;
@@ -225,7 +226,16 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoInner<K, V> {
         Some(entry.value.clone())
     }
 
-    fn insert(&mut self, key: K, value: V, weight_bytes: usize, tier: CacheTier) -> bool {
+    /// Inserts `(key, value)` and returns `(inserted, pinned_touched)`, where `pinned_touched` is
+    /// `true` whenever a `Pinned` entry was inserted, overwritten (even via `CacheTier::Data`),
+    /// or evicted.
+    fn insert_with_pinned_touched(
+        &mut self,
+        key: K,
+        value: V,
+        weight_bytes: usize,
+        tier: CacheTier,
+    ) -> (bool, bool) {
         let weight = weight_bytes.max(1);
 
         // Update in place if already resident.
@@ -237,7 +247,7 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoInner<K, V> {
                 if let Some(acc) = &self.accountant
                     && acc.try_grow(delta).is_err()
                 {
-                    return false;
+                    return (false, false);
                 }
             }
             existing.value = value;
@@ -246,8 +256,10 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoInner<K, V> {
             if weight < old_w {
                 self.shrink_accountant(old_w - weight);
             }
+            let mut pinned_touched = false;
             match loc {
                 ResidentLoc::Pinned => {
+                    pinned_touched = true;
                     self.pinned_bytes = self
                         .pinned_bytes
                         .saturating_sub(old_w)
@@ -266,7 +278,7 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoInner<K, V> {
                     self.evict_data_if_needed();
                 }
             }
-            return true;
+            return (true, pinned_touched);
         }
 
         match tier {
@@ -278,7 +290,7 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoInner<K, V> {
                         }
                     }
                     if !self.try_grow_accountant(weight) {
-                        return false;
+                        return (false, false);
                     }
                     self.pinned_bytes = self.pinned_bytes.saturating_add(weight);
                     self.pinned_fifo.push_back(key.clone());
@@ -291,28 +303,28 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoInner<K, V> {
                             freq: AtomicU8::new(1),
                         },
                     );
-                    return true;
+                    return (true, true);
                 }
                 // Fall through to Main if pinned_cap_bytes == 0 or oversized for pinned reserve.
                 if weight > self.data_cap_bytes || self.data_cap_bytes == 0 {
-                    return false;
+                    return (false, false);
                 }
-                self.admit_to_main(key, value, weight)
+                (self.admit_to_main(key, value, weight), false)
             }
             CacheTier::Data => {
                 if weight > self.data_cap_bytes || self.data_cap_bytes == 0 {
-                    return false;
+                    return (false, false);
                 }
                 if self.ghost_set.contains(&key) {
                     if self.admit_to_main(key.clone(), value, weight) {
                         self.ghost_set.remove(&key);
                         self.ghost_hits += 1;
-                        true
+                        (true, false)
                     } else {
-                        false
+                        (false, false)
                     }
                 } else {
-                    self.admit_to_small(key, value, weight)
+                    (self.admit_to_small(key, value, weight), false)
                 }
             }
         }
@@ -527,11 +539,26 @@ struct S3FifoShard<K, V> {
 ///
 /// Designed for Driver 4 (`Probe`) and point-lookup workloads where hot index/dictionary pages and
 /// Zipfian working-set data segments must survive interleaved cold scan/point-probe bursts.
+const PINNED_HIT_SLOTS: usize = 64;
+
+static NEXT_PINNED_HIT_SLOT: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static PINNED_HIT_SLOT: usize =
+        NEXT_PINNED_HIT_SLOT.fetch_add(1, Ordering::Relaxed) & (PINNED_HIT_SLOTS - 1);
+}
+
+#[repr(align(128))]
+struct PaddedHitCounter(AtomicU64);
+
 pub struct S3FifoCache<K, V> {
     shards: Box<[S3FifoShard<K, V>]>,
     shard_mask: usize,
     data_cap_bytes: usize,
     pinned_cap_bytes: usize,
+    pinned_snap: ArcSwap<HashMap<K, V, FxBuildHasher>>,
+    pinned_write: Mutex<()>,
+    pinned_hits: Box<[PaddedHitCounter]>,
 }
 
 impl<K: fmt::Debug, V> fmt::Debug for S3FifoCache<K, V> {
@@ -584,6 +611,11 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
             let _ = guard.clear();
             guard.accountant = Some(Arc::clone(&accountant));
         }
+        {
+            let _pw = self.pinned_write.lock();
+            self.pinned_snap
+                .store(Arc::new(HashMap::with_hasher(FxBuildHasher)));
+        }
         self
     }
 
@@ -625,11 +657,18 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
             })
             .collect::<Vec<_>>()
             .into_boxed_slice();
+        let pinned_hits = (0..PINNED_HIT_SLOTS)
+            .map(|_| PaddedHitCounter(AtomicU64::new(0)))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         Self {
             shards,
             shard_mask: shards_pow2 - 1,
             data_cap_bytes,
             pinned_cap_bytes,
+            pinned_snap: ArcSwap::from_pointee(HashMap::with_hasher(FxBuildHasher)),
+            pinned_write: Mutex::new(()),
+            pinned_hits,
         }
     }
 
@@ -643,21 +682,59 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
         usize::try_from(h).unwrap_or(0) & self.shard_mask
     }
 
+    fn sync_pinned_snap(&self) {
+        let _pw = self.pinned_write.lock();
+        let mut map = HashMap::with_hasher(FxBuildHasher);
+        for s in &self.shards {
+            let guard = s.inner.read();
+            for k in &guard.pinned_fifo {
+                if let Some(entry) = guard.entries.get(k)
+                    && entry.loc == ResidentLoc::Pinned
+                {
+                    map.insert(k.clone(), entry.value.clone());
+                }
+            }
+        }
+        self.pinned_snap.store(Arc::new(map));
+    }
+
     /// Looks up `key`, incrementing its 2-bit access frequency on hit.
+    ///
+    /// Lock-free `Pinned` hits are served from `pinned_snap` and counted in cache-line-padded
+    /// per-thread slots so `stats().hits` remains exact with zero cross-core contention.
     #[must_use]
     pub fn get(&self, key: &K) -> Option<V> {
+        {
+            let snap = self.pinned_snap.load();
+            if let Some(val) = snap.get(key) {
+                let slot = PINNED_HIT_SLOT.with(|&s| s);
+                self.pinned_hits[slot].0.fetch_add(1, Ordering::Relaxed);
+                return Some(val.clone());
+            }
+        }
         self.shards[self.shard_idx(key)].inner.read().get(key)
     }
 
     /// Non-mutating membership check that does not alter `hits`, `misses`, or frequency counters.
     #[must_use]
     pub fn contains(&self, key: &K) -> bool {
+        if self.pinned_snap.load().contains_key(key) {
+            return true;
+        }
         self.shards[self.shard_idx(key)].inner.read().contains(key)
     }
 
     /// Looks up `key`, incrementing `hits` and `freq` on hit without incrementing `misses` on miss.
     #[must_use]
     pub fn get_if_present(&self, key: &K) -> Option<V> {
+        {
+            let snap = self.pinned_snap.load();
+            if let Some(val) = snap.get(key) {
+                let slot = PINNED_HIT_SLOT.with(|&s| s);
+                self.pinned_hits[slot].0.fetch_add(1, Ordering::Relaxed);
+                return Some(val.clone());
+            }
+        }
         self.shards[self.shard_idx(key)]
             .inner
             .read()
@@ -669,10 +746,14 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
         if self.is_disabled() {
             return false;
         }
-        self.shards[self.shard_idx(&key)]
+        let (inserted, pinned_touched) = self.shards[self.shard_idx(&key)]
             .inner
             .write()
-            .insert(key, value, weight_bytes, tier)
+            .insert_with_pinned_touched(key, value, weight_bytes, tier);
+        if pinned_touched {
+            self.sync_pinned_snap();
+        }
+        inserted
     }
 
     /// Batch-probes `items` by grouping keys per shard so each touched shard mutex is locked
@@ -725,16 +806,26 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
             return;
         }
         if self.shard_mask == 0 {
+            let mut has_pinned = false;
             let mut guard = self.shards[0].inner.write();
             for (k, v, w, t) in items {
-                guard.insert(k, v, w, t);
+                let (_, pinned_touched) = guard.insert_with_pinned_touched(k, v, w, t);
+                has_pinned |= pinned_touched;
+            }
+            drop(guard);
+            if has_pinned {
+                self.sync_pinned_snap();
             }
             return;
         }
         let nshards = self.shards.len();
         let mut buckets: Vec<Vec<(K, V, usize, CacheTier)>> =
             (0..nshards).map(|_| Vec::new()).collect();
+        let mut has_pinned = false;
         for item in items {
+            if matches!(item.3, CacheTier::Pinned(_)) {
+                has_pinned = true;
+            }
             let s = self.shard_idx(&item.0);
             buckets[s].push(item);
         }
@@ -744,8 +835,12 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
             }
             let mut guard = self.shards[s].inner.write();
             for (k, v, w, t) in bucket {
-                guard.insert(k, v, w, t);
+                let (_, pinned_touched) = guard.insert_with_pinned_touched(k, v, w, t);
+                has_pinned |= pinned_touched;
             }
+        }
+        if has_pinned {
+            self.sync_pinned_snap();
         }
     }
 
@@ -760,6 +855,7 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
         for s in &self.shards {
             total = total.saturating_add(s.inner.write().clear());
         }
+        self.sync_pinned_snap();
         total
     }
 
@@ -777,6 +873,9 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
             let freed = s.inner.write().evict_up_to(remaining);
             reclaimed = reclaimed.saturating_add(freed);
             remaining = remaining.saturating_sub(freed);
+        }
+        if reclaimed > 0 {
+            self.sync_pinned_snap();
         }
         reclaimed
     }
@@ -807,6 +906,9 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
             out.small_bytes += st.small_bytes;
             out.main_bytes += st.main_bytes;
             out.ghost_len += st.ghost_len;
+        }
+        for slot in &self.pinned_hits {
+            out.hits += slot.0.load(Ordering::Relaxed);
         }
         out
     }
