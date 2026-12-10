@@ -5,7 +5,9 @@ use std::sync::Arc;
 use scandal::io::ObjectId;
 use scandal::plan::IoCx;
 use scandal::plan::Plan;
+use scandal_vortex::DecodedSegmentCache;
 use scandal_vortex::VortexLazyTableFile;
+use scandal_vortex::VortexSharedState;
 use scandal_vortex::open_footer_sans_io;
 use vortex::dtype::DType;
 use vortex::error::VortexResult;
@@ -52,6 +54,7 @@ impl TableFormat for VortexFormat {
             dtype: footer.dtype().clone(),
             first_file_row_count: footer.row_count(),
             footers: Arc::new(footers),
+            decoded_cache: Arc::new(DecodedSegmentCache::new()),
         };
         table.footers.insert(Arc::from(first_path), footer);
         Ok(Arc::new(table))
@@ -63,6 +66,8 @@ struct VortexTable {
     first_file_row_count: u64,
     /// Footers read by this table's binds and scans, by path.
     footers: Arc<DashMap<Arc<str>, Footer>>,
+    /// Shared decoded segment cache across all files in this table.
+    decoded_cache: Arc<DecodedSegmentCache>,
 }
 
 impl BoundTable for VortexTable {
@@ -89,12 +94,17 @@ impl BoundTable for VortexTable {
                     .get_opt::<MultiFileSession>()
                     .and_then(|multi_file| multi_file.get_footer(path.as_ref()))
             });
+        let shared_state = Arc::new(
+            VortexSharedState::new().with_expected_workers(query.expected_workers.max(1)),
+        );
         let mut file = VortexLazyTableFile::new(
             object_id,
             self.dtype.clone(),
             SESSION.clone(),
             Arc::clone(query.plan),
         )
+        .with_shared_state(shared_state)
+        .with_decoded_cache(Arc::clone(&self.decoded_cache))
         .with_row_filter(query.row_range.clone(), query.selection.clone());
         file = match cached {
             Some(footer) => file.with_cached_footer(footer),

@@ -31,26 +31,31 @@ use crate::sync::{WaitQueue, Waiter};
 use self::demand::{BatchDeliveries, Demand, EntryState, SessionDeliveries};
 
 pub(super) const NUM_SUB_SHARDS: usize = 16;
-const STRIPE_SHIFT: u32 = 24; // 16 MiB stripes (larger than any max_coalesce_bytes)
 
 #[inline]
-pub(super) fn sub_shard_for_read(read: ByteRead) -> usize {
-    match read {
-        ByteRead::Range { offset, .. } => {
-            ((offset >> STRIPE_SHIFT) as usize) & (NUM_SUB_SHARDS - 1)
-        }
-        ByteRead::Suffix { .. } => 0,
-    }
+pub(super) fn stripe_shift_for_coalesce(max_size: u64) -> u32 {
+    max_size
+        .max(1 << 22)
+        .next_power_of_two()
+        .trailing_zeros()
+        .clamp(22, 24)
 }
 
 #[inline]
-pub(super) fn sub_shard_for_read_with_len(read: ByteRead, object_len: Option<u64>) -> usize {
+pub(super) fn sub_shard_for_read_with_shift(
+    read: ByteRead,
+    object_len: Option<u64>,
+    stripe_shift: u32,
+) -> usize {
     match (read, object_len) {
+        (ByteRead::Range { offset, .. }, _) => {
+            ((offset >> stripe_shift) as usize) & (NUM_SUB_SHARDS - 1)
+        }
         (ByteRead::Suffix { len }, Some(file_len)) => {
             let offset = file_len.saturating_sub(u64::from(len));
-            ((offset >> STRIPE_SHIFT) as usize) & (NUM_SUB_SHARDS - 1)
+            ((offset >> stripe_shift) as usize) & (NUM_SUB_SHARDS - 1)
         }
-        _ => sub_shard_for_read(read),
+        (ByteRead::Suffix { .. }, None) => 0,
     }
 }
 
@@ -69,19 +74,36 @@ impl SubShard {
     }
 }
 
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
+impl<T> std::ops::Deref for CachePadded<T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
 struct ObjectShard {
     id: ObjectId,
     spec: ObjectSpec,
-    latency_rtt_ns: AtomicU64,
-    latency_bw_bps: AtomicU64,
-    in_flight_count: AtomicUsize,
-    seeded_mask: AtomicU16,
-    pioneer_mask: AtomicU16,
-    object_len: AtomicU64,
+    stripe_shift: u32,
+    latency_rtt_ns: CachePadded<AtomicU64>,
+    latency_bw_bps: CachePadded<AtomicU64>,
+    in_flight_count: CachePadded<AtomicUsize>,
+    seeded_mask: CachePadded<AtomicU16>,
+    pioneer_mask: CachePadded<AtomicU16>,
+    object_len: CachePadded<AtomicU64>,
     sub_shards: [SubShard; NUM_SUB_SHARDS],
 }
 
 impl ObjectShard {
+    #[inline]
+    fn sub_shard_for_read(&self, read: ByteRead) -> usize {
+        sub_shard_for_read_with_shift(read, self.object_len(), self.stripe_shift)
+    }
+
     #[inline]
     fn object_len(&self) -> Option<u64> {
         let len = self.object_len.load(Ordering::Acquire);
@@ -254,12 +276,13 @@ impl IoScheduler {
             id,
             sub_shards: std::array::from_fn(|_| SubShard::new(spec.len)),
             spec: spec.clone(),
-            latency_rtt_ns: AtomicU64::new(profile.rtt_ns),
-            latency_bw_bps: AtomicU64::new(profile.bandwidth_bytes_per_sec),
-            in_flight_count: AtomicUsize::new(0),
-            seeded_mask: AtomicU16::new(0),
-            pioneer_mask: AtomicU16::new(0),
-            object_len: AtomicU64::new(spec.len.unwrap_or(u64::MAX)),
+            latency_rtt_ns: CachePadded(AtomicU64::new(profile.rtt_ns)),
+            latency_bw_bps: CachePadded(AtomicU64::new(profile.bandwidth_bytes_per_sec)),
+            in_flight_count: CachePadded(AtomicUsize::new(0)),
+            seeded_mask: CachePadded(AtomicU16::new(0)),
+            pioneer_mask: CachePadded(AtomicU16::new(0)),
+            object_len: CachePadded(AtomicU64::new(spec.len.unwrap_or(u64::MAX))),
+            stripe_shift: stripe_shift_for_coalesce(spec.coalesce.map_or(1 << 20, |c| c.max_size)),
         });
         reg.by_identity.insert(spec.identity, id);
         reg.by_id.insert(id, Arc::clone(&shard));

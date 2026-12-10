@@ -9,7 +9,7 @@
 
 use std::collections::VecDeque;
 use std::mem;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
@@ -52,7 +52,8 @@ struct SlotCell {
     /// Pinned source `values` array: keeps `source.addr()` allocated on the heap for as long as
     /// this cell remains in `CanonicalSlots`, making allocator ABA reuse impossible while cached.
     source: ArrayRef,
-    value: Mutex<Option<ArrayRef>>,
+    value: OnceLock<ArrayRef>,
+    init: Mutex<()>,
 }
 
 impl SlotCell {
@@ -68,7 +69,8 @@ impl SlotCell {
 struct RawSlotCell {
     /// Pinned `values` `Arc<Plan>` so `Arc::as_ptr(&self.plan)` cannot suffer ABA reuse while cached.
     plan: Arc<Plan>,
-    value: Mutex<Option<ArrayRef>>,
+    value: OnceLock<ArrayRef>,
+    init: Mutex<()>,
 }
 
 impl RawSlotCell {
@@ -255,8 +257,7 @@ impl CanonicalSlots {
             .get(&key)
             .filter(|c| c.matches(values))
             .cloned()?;
-        let guard = cell.value.lock();
-        guard.clone()
+        cell.value.get().cloned()
     }
 
     /// Inserts or returns the cached canonical `values` array with singleflight deduplication so
@@ -298,7 +299,8 @@ impl CanonicalSlots {
                         }
                         let fresh = Arc::new(SlotCell {
                             source: values.clone(),
-                            value: Mutex::new(None),
+                            value: OnceLock::new(),
+                            init: Mutex::new(()),
                         });
                         if let Some(replaced) = guard.map.insert(key, Arc::clone(&fresh)) {
                             evicted.push(replaced);
@@ -315,13 +317,16 @@ impl CanonicalSlots {
                 inserted
             }
         };
+        if let Some(existing) = cell.value.get() {
+            return Ok(existing.clone());
+        }
         let mut cleanup = UninitSlotGuard {
             slots: self,
             shard_idx,
             pending: None,
         };
-        let mut slot = cell.value.lock();
-        if let Some(existing) = slot.as_ref() {
+        let _guard = cell.init.lock();
+        if let Some(existing) = cell.value.get() {
             return Ok(existing.clone());
         }
         cleanup.pending = Some(PendingSlot::Canonical {
@@ -329,7 +334,7 @@ impl CanonicalSlots {
             cell: Arc::clone(&cell),
         });
         let canonical = canonicalize(values)?;
-        *slot = Some(canonical.clone());
+        let _ = cell.value.set(canonical.clone());
         cleanup.disarm();
         Ok(canonical)
     }
@@ -376,7 +381,8 @@ impl CanonicalSlots {
                         }
                         let fresh = Arc::new(RawSlotCell {
                             plan: Arc::clone(values_plan),
-                            value: Mutex::new(None),
+                            value: OnceLock::new(),
+                            init: Mutex::new(()),
                         });
                         if let Some(replaced) = guard.raw_map.insert(key, Arc::clone(&fresh)) {
                             evicted.push(replaced);
@@ -390,13 +396,16 @@ impl CanonicalSlots {
                 inserted
             }
         };
+        if let Some(existing) = cell.value.get() {
+            return Ok(existing.clone());
+        }
         let mut cleanup = UninitSlotGuard {
             slots: self,
             shard_idx,
             pending: None,
         };
-        let mut slot = cell.value.lock();
-        if let Some(existing) = slot.as_ref() {
+        let _guard = cell.init.lock();
+        if let Some(existing) = cell.value.get() {
             return Ok(existing.clone());
         }
         cleanup.pending = Some(PendingSlot::Raw {
@@ -404,7 +413,7 @@ impl CanonicalSlots {
             cell: Arc::clone(&cell),
         });
         let decoded = decode()?;
-        *slot = Some(decoded.clone());
+        let _ = cell.value.set(decoded.clone());
         cleanup.disarm();
         Ok(decoded)
     }
@@ -449,7 +458,8 @@ impl CanonicalSlots {
                         }
                         let fresh = Arc::new(SlotCell {
                             source: values.clone(),
-                            value: Mutex::new(None),
+                            value: OnceLock::new(),
+                            init: Mutex::new(()),
                         });
                         if let Some(replaced) =
                             guard.eval_map.insert(key.clone(), Arc::clone(&fresh))
@@ -465,13 +475,16 @@ impl CanonicalSlots {
                 inserted
             }
         };
+        if let Some(existing) = cell.value.get() {
+            return Ok(existing.clone());
+        }
         let mut cleanup = UninitSlotGuard {
             slots: self,
             shard_idx,
             pending: None,
         };
-        let mut slot = cell.value.lock();
-        if let Some(existing) = slot.as_ref() {
+        let _guard = cell.init.lock();
+        if let Some(existing) = cell.value.get() {
             return Ok(existing.clone());
         }
         cleanup.pending = Some(PendingSlot::Eval {
@@ -479,7 +492,7 @@ impl CanonicalSlots {
             cell: Arc::clone(&cell),
         });
         let evaluated = evaluate(values)?;
-        *slot = Some(evaluated.clone());
+        let _ = cell.value.set(evaluated.clone());
         cleanup.disarm();
         Ok(evaluated)
     }

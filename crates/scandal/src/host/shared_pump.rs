@@ -390,8 +390,7 @@ impl SharedIoPump {
             if let Some(sid) = session_id {
                 self.scheduler
                     .take_reads_for_session(sid, batch_limit, &mut reads);
-            }
-            if reads.is_empty() {
+            } else {
                 self.scheduler.take_reads(batch_limit, &mut reads);
             }
             if reads.is_empty() {

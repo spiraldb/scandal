@@ -295,6 +295,17 @@ impl DecodedSegmentCache {
         let key = (object_id, segment_id);
         let shard_idx = Self::shard_idx(key);
 
+        // Phase 0 (shared read lock): fast-path hit without blocking concurrent readers.
+        {
+            let guard = self.shards[shard_idx].inner.read();
+            if let Some((existing, _)) = guard.pinned.get(&key) {
+                return Ok(existing.clone());
+            }
+            if !pin && let Some((existing, _)) = guard.transient.get(&key) {
+                return Ok(existing.clone());
+            }
+        }
+
         // Phase 1 (shard lock, O(1)): serve a hit, or join/start the per-key decode flight.
         let cell = {
             let mut guard = self.shards[shard_idx].inner.write();

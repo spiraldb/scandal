@@ -132,7 +132,7 @@ type AuxCacheEvictor = Arc<dyn Fn(usize) -> usize + Send + Sync>;
 const ACCOUNTANT_QUANTUM: usize = 4 * 1024 * 1024;
 const MIN_QUANTUM_CAPACITY: usize = 32 * 1024 * 1024;
 const TLS_MIN_CAPACITY: usize = 64 * 1024 * 1024;
-const TLS_LOCAL_CAP: usize = 1024 * 1024;
+const TLS_LOCAL_CAP: usize = 16 * 1024 * 1024;
 
 #[cfg(not(all(loom, feature = "loom")))]
 #[inline]

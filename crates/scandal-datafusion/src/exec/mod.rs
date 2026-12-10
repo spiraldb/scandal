@@ -978,8 +978,8 @@ impl ScandalExec {
         let scheduler = if let Some(ref rt) = rt_opt {
             Arc::clone(rt.scheduler())
         } else {
-            let effective_limits = if self.config.io_limits != IoLimits::default() {
-                self.config.io_limits
+            let effective_limits = if let Some(limits) = self.config.io_limits {
+                limits
             } else if self.storage.is_local() {
                 IoLimits::unlimited()
             } else {
@@ -988,7 +988,7 @@ impl ScandalExec {
                     let bdp_bytes = (nfiles.min(32) * 32 * 1024 * 1024).max(128 * 1024 * 1024);
                     IoLimits::new(bdp_bytes, 192)
                 } else {
-                    self.config.io_limits
+                    IoLimits::default()
                 }
             };
             Arc::new(IoScheduler::new(

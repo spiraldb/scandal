@@ -167,7 +167,40 @@ impl ParquetPlanBuilder {
     pub const DEFAULT_MORSEL_ROWS: u64 = 20_000;
 
     /// Default expected worker concurrency (`P`) used when scaling RowGroup sub-splitting.
-    pub const DEFAULT_EXPECTED_WORKERS: usize = 8;
+    pub const DEFAULT_EXPECTED_WORKERS: usize = 16;
+
+    /// Returns `true` when `OffsetIndex` loading can be skipped because either the query is an
+    /// aggregate or there are at least `expected_workers.clamp(16, 64)` row groups and every row
+    /// group's projected uncompressed size fits within `TARGET_MORSEL_UNCOMPRESSED_BYTES` (8 MiB).
+    #[must_use]
+    pub fn can_skip_offset_index(
+        metadata: &ParquetMetaData,
+        schema_map: &ParquetSchemaMap,
+        referenced_cols: &[FieldId],
+        expected_workers: usize,
+        is_aggregate: bool,
+    ) -> bool {
+        const TARGET_MORSEL_UNCOMPRESSED_BYTES: i64 = 8 * 1024 * 1024;
+        if is_aggregate {
+            return true;
+        }
+        let target_rgs = expected_workers.clamp(16, 64);
+        if metadata.num_row_groups() < target_rgs {
+            return false;
+        }
+        let col_mask = ColMask::from_indices(referenced_cols.to_vec());
+        let parquet_schema = metadata.file_metadata().schema_descr();
+        let leaves = schema_map.expand_leaf_columns(&col_mask, parquet_schema);
+        !(0..metadata.num_row_groups()).any(|rg_idx| {
+            let rg = metadata.row_group(rg_idx);
+            let proj_bytes: i64 = leaves
+                .iter()
+                .filter(|&&c| c < rg.num_columns())
+                .map(|&c| rg.column(c).uncompressed_size())
+                .sum();
+            proj_bytes > TARGET_MORSEL_UNCOMPRESSED_BYTES
+        })
+    }
 
     /// Creates a new `ParquetPlanBuilder` for `object_id`.
     #[must_use]
@@ -889,9 +922,10 @@ impl ParquetPlanBuilder {
                 .sum(),
         };
         let fanout = (max_col_values / rg_rows.max(1)).max(1);
-        let target_rgs = self.expected_workers.saturating_mul(2).max(16);
+        let target_rgs = self.expected_workers.clamp(16, 64);
         // When a Parquet file already has >= `target_rgs` surviving RowGroups, no nested list
-        // fanout, and projected uncompressed bytes fit within 2 MiB, preserve whole RowGroup runs.
+        // fanout, and projected uncompressed bytes fit within 2 MiB, preserve whole RowGroup runs
+        // instead of splitting small RowGroups into sub-RG windows (which re-decompress dict pages).
         if !self.custom_morsel_rows
             && num_surviving_rgs >= target_rgs
             && fanout == 1

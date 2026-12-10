@@ -48,8 +48,7 @@ impl IoScheduler {
                     let mut released_held_bytes = 0usize;
                     let mut any_removed_held = false;
                     for &(target, placement) in &session.releasing[run_start..r_idx] {
-                        let sub_idx =
-                            super::sub_shard_for_read_with_len(target.read, shard.object_len());
+                        let sub_idx = shard.sub_shard_for_read(target.read);
                         let mut demand = shard.sub_shards[sub_idx].demand.lock();
                         if demand.object_len.is_none()
                             && let Some(len) = shard.object_len()
@@ -94,27 +93,23 @@ impl IoScheduler {
 
             while idx < session.flushing.len() {
                 let obj_id = session.flushing[idx].0.target.object;
-                let obj_len = shards
-                    .get(obj_id.0 as usize)
-                    .and_then(|s| s.as_ref())
-                    .and_then(|s| s.object_len());
-                let sub_idx = super::sub_shard_for_read_with_len(
-                    session.flushing[idx].0.target.read,
-                    obj_len,
-                );
+                let shard_opt = shards.get(obj_id.0 as usize).and_then(|s| s.as_ref());
+                let sub_idx = shard_opt
+                    .map(|s| s.sub_shard_for_read(session.flushing[idx].0.target.read))
+                    .unwrap_or(0);
                 let run_start = idx;
                 while idx < session.flushing.len()
                     && session.flushing[idx].0.target.object == obj_id
-                    && super::sub_shard_for_read_with_len(
-                        session.flushing[idx].0.target.read,
-                        obj_len,
-                    ) == sub_idx
+                    && shard_opt
+                        .map(|s| s.sub_shard_for_read(session.flushing[idx].0.target.read))
+                        .unwrap_or(0)
+                        == sub_idx
                 {
                     idx += 1;
                 }
                 let run_end = idx;
 
-                let Some(shard) = shards.get(obj_id.0 as usize).and_then(|s| s.as_ref()) else {
+                let Some(shard) = shard_opt else {
                     for (req, batch_opt) in session.flushing[run_start..run_end].iter_mut() {
                         if req.intent.delivers_completion() {
                             immediate_hits.push((
@@ -138,7 +133,7 @@ impl IoScheduler {
                 {
                     let mut demand = shard.sub_shards[sub_idx].demand.lock();
                     if demand.object_len.is_none()
-                        && let Some(len) = obj_len
+                        && let Some(len) = shard.object_len()
                     {
                         demand.object_len = Some(len);
                     }
@@ -372,6 +367,10 @@ impl IoScheduler {
                 if shard_has_seeds {
                     self.enqueue_formable(shard, sub_idx);
                     newly_formable = true;
+                    let key = (obj_id, sub_idx as u8);
+                    if !session.dirty_shards.contains(&key) {
+                        session.dirty_shards.push(key);
+                    }
                 }
             }
 

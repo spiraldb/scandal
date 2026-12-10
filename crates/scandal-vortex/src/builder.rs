@@ -70,6 +70,16 @@ impl VortexPlanBuilder {
         root: &LayoutRef,
         cols: Option<&ColMask>,
     ) -> VortexResult<Option<Vec<Range<u64>>>> {
+        Self::natural_chunk_windows_for_cols_with_workers(root, cols, 16)
+    }
+
+    /// Like [`Self::natural_chunk_windows_for_cols`], scaling the minimum window count
+    /// threshold by `expected_workers`.
+    pub fn natural_chunk_windows_for_cols_with_workers(
+        root: &LayoutRef,
+        cols: Option<&ColMask>,
+        expected_workers: usize,
+    ) -> VortexResult<Option<Vec<Range<u64>>>> {
         const MAX_NATURAL_CHUNK_ROWS: u64 = 131_072;
 
         let full_rows = root.row_count();
@@ -162,14 +172,34 @@ impl VortexPlanBuilder {
         if cur < full_rows {
             windows.push(cur..full_rows);
         }
-        let min_windows = 16usize.saturating_mul(2).max(16);
+        let effective_workers = expected_workers
+            .min(usize::try_from((full_rows / 65_536).max(1)).unwrap_or(usize::MAX))
+            .max(1);
+        let min_windows = effective_workers.saturating_mul(2).clamp(16, 64);
         if windows.len() >= min_windows
             || (windows.len() >= 2 && full_rows <= MAX_NATURAL_CHUNK_ROWS)
         {
-            Ok(Some(windows))
-        } else {
-            Ok(None)
+            return Ok(Some(windows));
         }
+
+        let target_rows = (full_rows / min_windows as u64).max(65_536);
+        let mut subdivided = Vec::with_capacity(windows.len().max(min_windows));
+        for w in windows {
+            let len = w.end - w.start;
+            if len <= target_rows {
+                subdivided.push(w);
+            } else {
+                let parts = len.div_ceil(target_rows);
+                let step = len.div_ceil(parts);
+                let mut pos = w.start;
+                while pos < w.end {
+                    let next = (pos + step).min(w.end);
+                    subdivided.push(pos..next);
+                    pos = next;
+                }
+            }
+        }
+        Ok(Some(subdivided))
     }
 
     /// Creates a new `VortexPlanBuilder` with built-in Vortex layout lowerers.
@@ -297,6 +327,10 @@ impl VortexPlanBuilder {
                     .with_decoded_segment_cache(Arc::clone(cache))
                     .with_expected_workers(self.expected_workers),
             );
+            cx = cx.with_window_and_state(None, state);
+        } else {
+            let state =
+                Arc::new(VortexSharedState::new().with_expected_workers(self.expected_workers));
             cx = cx.with_window_and_state(None, state);
         }
         self.registry.lower(layout, &cx)
