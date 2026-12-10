@@ -232,7 +232,7 @@ impl Stream for PartitionStream {
                     return Poll::Ready(Some(res));
                 }
                 Ok(DriveStep::Blocked(waiter)) => {
-                    this.pump.kick();
+                    this.pump.kick_for_session(worker.session_id());
                     match waiter.register_scoped(cx.waker().clone()) {
                         None => continue,
                         Some(reg) => {

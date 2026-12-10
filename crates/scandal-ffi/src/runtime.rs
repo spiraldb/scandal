@@ -78,11 +78,17 @@ impl ScandalRuntime {
     pub(crate) fn register_path(&self, path: &str) -> FfiResult<(ObjectLease, u64)> {
         if let Some(cb) = &self.callback_driver {
             let is_local = !path.contains("://") || path.starts_with("file://");
-            let spec = if is_local {
-                ObjectSpec::nvme(path, None)
+            let coalesce = if is_local {
+                scandal::io::CoalesceConfig::nvme()
             } else {
-                ObjectSpec::object_storage(path, None)
+                scandal::io::CoalesceConfig::object_store()
             };
+            let spec = ObjectSpec::new(
+                scandal::io::ObjectIdentity::named(path),
+                self.max_concurrent_ops,
+                Some(coalesce),
+                None,
+            );
             let lease = self
                 .inner
                 .register_custom_object_leased(spec, Arc::clone(cb) as Arc<dyn HostIoDriver>);

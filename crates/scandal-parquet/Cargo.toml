@@ -37,6 +37,7 @@ futures.workspace = true
 bytes.workspace = true
 parking_lot.workspace = true
 rustc-hash.workspace = true
+blake3.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

@@ -2,7 +2,6 @@
 //! on-demand `SerializedPageReader` stream with deferred dictionary & zero-decompress page skipping.
 
 use std::cell::RefCell;
-use std::hash::Hasher;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -15,7 +14,6 @@ use parquet::file::metadata::ColumnChunkMetaData;
 use parquet::file::page_index::offset_index::PageLocation;
 use parquet::file::reader::{ChunkReader, Length};
 use parquet::file::serialized_reader::SerializedPageReader;
-use rustc_hash::FxHasher;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
 use scandal::plan::RowSet;
@@ -989,16 +987,14 @@ const PAGE_CACHE_SLOTS: usize = 2;
 const MAX_TLS_PAGE_BYTES: usize = 512 * 1024;
 
 #[inline]
-fn fast_compressed_hash(raw: &[u8]) -> u64 {
-    let mut hasher = FxHasher::default();
-    hasher.write(raw);
-    hasher.finish()
+fn fast_compressed_hash(raw: &[u8]) -> blake3::Hash {
+    blake3::hash(raw)
 }
 
 #[derive(Clone)]
 struct CachedPage {
     compressed_len: usize,
-    compressed_hash: u64,
+    compressed_hash: blake3::Hash,
     file_len: u64,
     page_offset: u64,
     compression: Compression,
@@ -1029,7 +1025,7 @@ thread_local! {
 /// decompressed ONCE instead of 2–6× across consecutive morsels!
 ///
 /// Keyed by `(file_len, page_offset, compression, physical_type, compressed_len)` and verified
-/// with a fast 64-bit `FxHasher` digest of the compressed bytes, avoiding both multi-MiB `memcmp`
+/// with a 256-bit `blake3::Hash` digest of the compressed bytes, avoiding both multi-MiB `memcmp`
 /// and pinning raw compressed `Bytes` buffers in TLS. Total cached decompressed bytes per thread
 /// are capped at `MAX_TLS_PAGE_BYTES` (512 KiB).
 pub(crate) struct DecompressedPageCache;
@@ -1051,7 +1047,7 @@ impl DecompressedPageCache {
                 let Ok(cache) = cell.try_borrow() else {
                     return None;
                 };
-                let mut computed_hash: Option<u64> = None;
+                let mut computed_hash: Option<blake3::Hash> = None;
                 for entry in cache.entries.iter().flatten() {
                     if entry.page_offset == page_offset
                         && entry.file_len == file_len

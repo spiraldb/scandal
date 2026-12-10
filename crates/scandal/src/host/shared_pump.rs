@@ -11,8 +11,8 @@ use std::fmt;
 use std::future::{Future, poll_fn};
 use std::mem;
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::task::Poll;
 use std::thread::{self, Builder as ThreadBuilder, JoinHandle};
 use std::time::Instant;
@@ -341,8 +341,18 @@ impl SharedIoPump {
     /// driver (`HostIoDriver::is_synchronous()`) it first executes a bounded batch inline, then
     /// overflows any remaining reads to the background pump.
     pub fn kick(self: &Arc<Self>) {
+        self.kick_inner(None);
+    }
+
+    /// Like [`Self::kick`], but prefers draining reads for `session_id` first when running
+    /// inline on a synchronous driver before falling back to global `take_reads`.
+    pub fn kick_for_session(self: &Arc<Self>, session_id: crate::io::SessionId) {
+        self.kick_inner(Some(session_id));
+    }
+
+    fn kick_inner(self: &Arc<Self>, session_id: Option<crate::io::SessionId>) {
         if self.io_driver.is_synchronous() {
-            self.drive_inline_sync(INLINE_SYNC_KICK_BUDGET);
+            self.drive_inline_sync(INLINE_SYNC_KICK_BUDGET, session_id);
             if !self.scheduler.has_formable_io() {
                 return;
             }
@@ -361,7 +371,11 @@ impl SharedIoPump {
     /// Executes up to `max_reads` formable reads inline on the calling thread, dequeuing
     /// [`INLINE_SYNC_TAKE_BATCH`] per `take_reads` so the per-object scheduler lock is taken once
     /// per batch rather than once per read. Returns the number of reads executed.
-    fn drive_inline_sync(self: &Arc<Self>, max_reads: usize) -> usize {
+    fn drive_inline_sync(
+        self: &Arc<Self>,
+        max_reads: usize,
+        session_id: Option<crate::io::SessionId>,
+    ) -> usize {
         if max_reads == 0 {
             return 0;
         }
@@ -372,7 +386,13 @@ impl SharedIoPump {
         while executed < max_reads {
             reads.clear();
             let batch_limit = (max_reads - executed).min(INLINE_SYNC_TAKE_BATCH);
-            self.scheduler.take_reads(batch_limit, &mut reads);
+            if let Some(sid) = session_id {
+                self.scheduler
+                    .take_reads_for_session(sid, batch_limit, &mut reads);
+            }
+            if reads.is_empty() {
+                self.scheduler.take_reads(batch_limit, &mut reads);
+            }
             if reads.is_empty() {
                 break;
             }
@@ -653,6 +673,7 @@ async fn run_pump_loop(
     let mut spawned = AbortOnDrop(Vec::new());
     let mut in_flight = FuturesUnordered::new();
     let mut scratch: Vec<PhysicalRead> = Vec::with_capacity(MAX_PUMP_DRAIN_BATCH);
+    let mut next_prune = MAX_PUMP_DRAIN_BATCH;
 
     loop {
         if stop.load(Ordering::Acquire) {
@@ -680,8 +701,9 @@ async fn run_pump_loop(
                 break;
             }
             telem.on_dispatch_batch(popped);
-            if spawned.0.len() >= MAX_PUMP_DRAIN_BATCH {
+            if spawned.0.len() >= next_prune {
                 spawned.0.retain(|h| !h.is_finished());
+                next_prune = (spawned.0.len() * 2).max(MAX_PUMP_DRAIN_BATCH);
             }
             for pr in scratch.drain(..) {
                 let id = pr.id;
@@ -796,7 +818,7 @@ impl Drop for PartitionLease {
 #[cfg(test)]
 mod tests {
     use std::future::poll_fn;
-    use std::sync::{Arc, OnceLock};
+    use std::sync::Arc;
     use std::task::Poll;
 
     use bytes::Bytes;

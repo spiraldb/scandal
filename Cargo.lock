@@ -3557,6 +3557,7 @@ dependencies = [
  "arrow-row",
  "arrow-schema",
  "arrow-select",
+ "blake3",
  "bytes",
  "futures",
  "object_store",
