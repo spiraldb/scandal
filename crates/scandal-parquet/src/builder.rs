@@ -661,6 +661,7 @@ impl ParquetPlanBuilder {
                 live_opt.as_ref(),
                 num_surviving_rgs,
                 total_surviving_rows,
+                relevant_leaves.as_deref(),
             );
             if windows.is_empty() {
                 continue;
@@ -753,6 +754,7 @@ impl ParquetPlanBuilder {
         live_rows: Option<&RowSet>,
         num_surviving_rgs: usize,
         total_surviving_rows: u64,
+        relevant_leaves: Option<&[usize]>,
     ) -> Vec<Range<u64>> {
         let Some(pi) = metadata.page_index() else {
             return vec![0..rg_rows];
@@ -836,22 +838,50 @@ impl ParquetPlanBuilder {
         if target == 0 || pages.len() <= 1 {
             return base_runs;
         }
+        const TARGET_MORSEL_UNCOMPRESSED_BYTES: u64 = 2 * 1024 * 1024;
+        let projected_uncompressed_bytes: u64 = match relevant_leaves {
+            Some(leaves) => leaves
+                .iter()
+                .filter(|&&c| c < num_cols)
+                .map(|&c| u64::try_from(rg.column(c).uncompressed_size()).unwrap_or(0))
+                .sum(),
+            None => (0..num_cols)
+                .map(|c| u64::try_from(rg.column(c).uncompressed_size()).unwrap_or(0))
+                .sum(),
+        };
         let fanout = (max_col_values / rg_rows.max(1)).max(1);
         let target_rgs = self.expected_workers.saturating_mul(2).max(16);
-        // When a Parquet file already has >= `target_rgs` surviving RowGroups and no nested list fanout,
-        // preserve whole RowGroup runs without sub-splitting!
-        if !self.custom_morsel_rows && num_surviving_rgs >= target_rgs && fanout == 1 {
+        // When a Parquet file already has >= `target_rgs` surviving RowGroups, no nested list
+        // fanout, and projected uncompressed bytes fit within 2 MiB, preserve whole RowGroup runs.
+        if !self.custom_morsel_rows
+            && num_surviving_rgs >= target_rgs
+            && fanout == 1
+            && projected_uncompressed_bytes <= TARGET_MORSEL_UNCOMPRESSED_BYTES
+        {
             return base_runs;
         }
-        let effective_morsel_target = if self.custom_morsel_rows {
-            target
+        let min_parent_rows = (65_536 / fanout).clamp(1, 256);
+        let effective_target = if self.custom_morsel_rows {
+            (target / fanout).max(min_parent_rows)
         } else {
             let workers_4x =
                 u64::try_from(self.expected_workers.saturating_mul(4).max(1)).unwrap_or(u64::MAX);
-            (total_surviving_rows / workers_4x).clamp(16_384, 131_072)
+            let row_target = ((total_surviving_rows / workers_4x).clamp(16_384, 131_072) / fanout)
+                .max(min_parent_rows);
+            if projected_uncompressed_bytes > TARGET_MORSEL_UNCOMPRESSED_BYTES {
+                let num_byte_chunks = projected_uncompressed_bytes
+                    .div_ceil(TARGET_MORSEL_UNCOMPRESSED_BYTES)
+                    .max(1);
+                let byte_target = (rg_rows / num_byte_chunks).max(min_parent_rows);
+                if num_surviving_rgs >= target_rgs && fanout == 1 {
+                    byte_target
+                } else {
+                    row_target.min(byte_target)
+                }
+            } else {
+                row_target
+            }
         };
-        let min_parent_rows = (65_536 / fanout).clamp(1, 256);
-        let effective_target = (effective_morsel_target / fanout).max(min_parent_rows);
 
         let mut windows = Vec::new();
         for run in base_runs {
@@ -1017,6 +1047,7 @@ impl PlanSequence for ParquetRowGroupSequence {
             None,
             self.rg_indices.len(),
             self.total_rows,
+            self.relevant_leaves.as_deref(),
         );
         if windows.is_empty() {
             return Ok(Arc::new(Plan::Sequence(Arc::new(EmptyPlanSequence {

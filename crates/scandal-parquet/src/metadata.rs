@@ -1040,6 +1040,26 @@ impl ParquetMetadataLoader {
         offset_leaves.sort_unstable();
         offset_leaves.dedup();
 
+        if filter_leaves.is_empty() && offset_leaves.is_empty() {
+            return Ok((base_meta, schema_map, surviving_rgs));
+        }
+
+        if conjuncts.is_empty() && extra_indexed_cols.is_empty() {
+            const TARGET_MORSEL_UNCOMPRESSED_BYTES: i64 = 2 * 1024 * 1024;
+            let needs_byte_split = surviving_rgs.iter().any(|&rg_idx| {
+                let rg = base_meta.row_group(rg_idx);
+                let proj_bytes: i64 = offset_leaves
+                    .iter()
+                    .filter(|&&c| c < rg.num_columns())
+                    .map(|&c| rg.column(c).uncompressed_size())
+                    .sum();
+                proj_bytes > TARGET_MORSEL_UNCOMPRESSED_BYTES
+            });
+            if !needs_byte_split {
+                return Ok((base_meta, schema_map, surviving_rgs));
+            }
+        }
+
         let enriched = self
             .load_page_indexes_with_tail(
                 Arc::clone(&base_meta),
@@ -1194,16 +1214,21 @@ impl LazyNode for ParquetLazyFileNode {
         masks: &[scandal::plan::FieldMask],
         io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<Arc<Plan>>> {
-        let cols = if masks.iter().any(scandal::plan::FieldMask::matches_all) {
-            ColMask::all()
+        let (cols, dynamic_zone_cols) = if masks.iter().any(scandal::plan::FieldMask::matches_all) {
+            (ColMask::all(), Vec::new())
         } else {
             let root_ids: Vec<FieldId> =
                 scandal::plan::FieldMaskOps::resolve_struct_indices(&self.dtype, masks)
                     .into_iter()
                     .map(FieldId)
                     .collect();
+            let dynamic_zone_cols = if self.conjuncts.is_empty() {
+                root_ids.clone()
+            } else {
+                Vec::new()
+            };
             // Preserve nested `FieldMask`s on `ColMask` while keeping `indices()` populated for `selective_roots`!
-            if masks.iter().all(|m| match m {
+            let col_mask = if masks.iter().all(|m| match m {
                 scandal::plan::FieldMask::All => true,
                 scandal::plan::FieldMask::Prefix(fp) | scandal::plan::FieldMask::Exact(fp) => {
                     fp.parts().len() <= 1
@@ -1212,7 +1237,8 @@ impl LazyNode for ParquetLazyFileNode {
                 ColMask::from_indices(root_ids)
             } else {
                 ColMask::from_masks(masks.to_vec())
-            }
+            };
+            (col_mask, dynamic_zone_cols)
         };
         let scheduler = Arc::clone(io.scheduler());
         Box::pin(async move {
@@ -1261,6 +1287,7 @@ impl LazyNode for ParquetLazyFileNode {
                 .with_file_len(loader.file_len)
                 .with_surviving_row_groups(surviving_rgs)
                 .with_conjuncts(self.conjuncts.to_vec())
+                .with_dynamic_zone_cols(dynamic_zone_cols)
                 .with_expected_workers(self.expected_workers)
                 .build_pruned_with_schema_map(meta, schema_map, &mut sub_io)
                 .await

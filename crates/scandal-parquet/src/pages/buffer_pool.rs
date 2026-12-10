@@ -2,9 +2,9 @@
 //! decompression and multi-segment stitching.
 //!
 //! Eliminates macOS/Linux kernel `mmap` / `munmap` (`mach_vm_map` `vm_map` lock + 16-core TLB
-//! shootdown IPIs) on `[16 KiB ..= 512 KiB]` page buffers by keeping up to 2 pre-faulted buffers
-//! in each worker thread's zero-lock TLS cache (`<= 1 MiB` per thread) and spilling cross-thread
-//! `Bytes::from_owner` drops into a `try_lock` global ring (`64` slots).
+//! shootdown IPIs) on `[16 KiB ..= 2 MiB]` page buffers by keeping up to 16 pre-faulted buffers
+//! (`<= 8 MiB` per thread) in each worker thread's zero-lock TLS cache and spilling cross-thread
+//! `Bytes::from_owner` drops into a `try_lock` global ring (`128` slots).
 
 use std::cell::RefCell;
 
@@ -13,9 +13,10 @@ use parking_lot::Mutex;
 use vortex_buffer::ByteBuffer;
 
 const MIN_POOLED_BYTES: usize = 16 * 1024;
-const MAX_POOLED_BUF_CAP: usize = 512 * 1024;
-const MAX_LOCAL_BUFFERS: usize = 2;
-const MAX_POOLED_BUFFERS: usize = 64;
+const MAX_POOLED_BUF_CAP: usize = 2 * 1024 * 1024;
+const MAX_LOCAL_POOL_BYTES: usize = 8 * 1024 * 1024;
+const MAX_LOCAL_BUFFERS: usize = 16;
+const MAX_POOLED_BUFFERS: usize = 128;
 
 static RELEASED_BUFFERS: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
@@ -112,7 +113,7 @@ impl PageBuffer {
     }
 
     /// Converts this `PageBuffer` into `Bytes`, retaining pool ownership when its capacity falls
-    /// within `[16 KiB ..= 512 KiB]` so dropping the last slice recycles the allocation.
+    /// within `[16 KiB ..= 2 MiB]` so dropping the last slice recycles the allocation.
     #[must_use]
     pub fn into_bytes(mut self) -> Bytes {
         if (MIN_POOLED_BYTES..=MAX_POOLED_BUF_CAP).contains(&self.buf.capacity()) {
@@ -147,7 +148,10 @@ impl Drop for PageBuffer {
             let Ok(mut local) = cell.try_borrow_mut() else {
                 return Some(recycled);
             };
-            if local.len() < MAX_LOCAL_BUFFERS {
+            let local_bytes: usize = local.iter().map(Vec::capacity).sum();
+            if local.len() < MAX_LOCAL_BUFFERS
+                && local_bytes + recycled.capacity() <= MAX_LOCAL_POOL_BYTES
+            {
                 local.push(recycled);
                 None
             } else {
