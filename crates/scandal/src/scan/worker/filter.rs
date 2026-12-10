@@ -595,9 +595,38 @@ impl Worker {
                 }
 
                 // 3. Projected-filter coalescing & read collection.
+                let morsel_rows = state.lease.plan.row_count();
+                let use_full_span = should_use_full_span(
+                    &state,
+                    &bp,
+                    conjunct,
+                    is_struct_root,
+                    root_validity_plan.as_ref(),
+                    &filter_fields,
+                    &active_rows,
+                    morsel_rows,
+                );
+                let full_rows = use_full_span.then(|| RowSet::from_range(0..morsel_rows));
                 let mut col_needs_full: Vec<bool> = Vec::with_capacity(filter_fields.len());
                 let mut reqs = Vec::new();
                 for (id, child, child_masks) in &filter_fields {
+                    if let Some(full_rs) = &full_rows {
+                        col_needs_full.push(true);
+                        let slot = bp.slot_for_field_id(*id);
+                        if state.col_cache.get_full(slot, morsel_rows).is_none() {
+                            let field_plan_path = PlanPath::root_field(id.0);
+                            state.collect_reads_at_plan_path(
+                                &self.blueprint,
+                                child,
+                                full_rs,
+                                child_masks,
+                                &field_plan_path,
+                                None,
+                                &mut reqs,
+                            )?;
+                        }
+                        continue;
+                    }
                     let is_full_child = child_masks.iter().any(FieldMask::matches_all);
                     let in_decode = match root_dtype.as_ref() {
                         Some(dt) => decode_cols.contains_in_dtype(*id, dt),
@@ -769,6 +798,7 @@ impl Worker {
                         root_validity_plan,
                         filter_fields,
                         col_needs_full,
+                        use_full_span,
                         kv_store_meta,
                     },
                 );

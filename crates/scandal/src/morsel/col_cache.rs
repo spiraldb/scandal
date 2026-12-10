@@ -278,6 +278,12 @@ impl ColumnCache {
         });
     }
 
+    /// Evicts any cached slot where `is_live(slot)` returns `false` without computing a
+    /// relative narrowing mask.
+    pub fn retain_live(&mut self, mut is_live: impl FnMut(SlotId) -> bool) {
+        self.entries.retain(|&slot, _| is_live(slot));
+    }
+
     /// Clears all cached entries at the end of a morsel.
     pub fn clear(&mut self) {
         self.entries.clear();
