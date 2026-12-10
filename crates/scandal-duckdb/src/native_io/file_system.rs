@@ -96,11 +96,7 @@ impl DuckDbFileSystem {
             } else {
                 let shared = Arc::new(shared);
                 let mut next = (**current).clone();
-                let old = if next.len() >= MAX_LOCAL_FILES_PER_SHARD {
-                    Some(next.remove(0))
-                } else {
-                    None
-                };
+                let old = (next.len() >= MAX_LOCAL_FILES_PER_SHARD).then(|| next.remove(0));
                 next.push((object_id, Arc::clone(&shared)));
                 shard.slots.store(Arc::new(next));
                 (shared, old)
