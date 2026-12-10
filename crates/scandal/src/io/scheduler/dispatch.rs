@@ -216,6 +216,7 @@ impl IoScheduler {
                         if !matches!(phys_res, Ok(true)) && budget.external_cached_bytes() > 0 {
                             let _ = self.evict_held_host_across_shards(
                                 shard.id,
+                                sub_idx,
                                 &mut demand,
                                 phys_bytes,
                             );
@@ -429,6 +430,11 @@ impl IoScheduler {
                     });
                 }
 
+                shard.update_seed_masks(
+                    sub_idx,
+                    demand.has_seeds(),
+                    !demand.seeds[Priority::Pioneer as usize].is_empty(),
+                );
                 if session_filter.is_some() {
                     if !demand.has_seeds() {
                         self.remove_formable_if_present(&shard, sub_idx);

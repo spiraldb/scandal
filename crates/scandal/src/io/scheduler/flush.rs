@@ -11,7 +11,7 @@ use crate::budget::DetachPolicy;
 use crate::io::object::ObjectId;
 use crate::io::scope::IoScope;
 use crate::io::session::{CompletionSink, IoSession};
-use crate::io::types::{ByteRead, IoIntent, MemoryPlacement};
+use crate::io::types::{ByteRead, IoIntent, MemoryPlacement, Priority};
 
 use super::IoScheduler;
 use super::demand::{Demand, DemandEntry, DemandKey, EntryState, FetchWaiter, ImmediateHit};
@@ -48,8 +48,14 @@ impl IoScheduler {
                     let mut released_held_bytes = 0usize;
                     let mut any_removed_held = false;
                     for &(target, placement) in &session.releasing[run_start..r_idx] {
-                        let sub_idx = super::sub_shard_for_read(target.read);
+                        let sub_idx =
+                            super::sub_shard_for_read_with_len(target.read, shard.object_len());
                         let mut demand = shard.sub_shards[sub_idx].demand.lock();
+                        if demand.object_len.is_none()
+                            && let Some(len) = shard.object_len()
+                        {
+                            demand.object_len = Some(len);
+                        }
                         let norm = demand.normalize_read(target.read);
                         let (removed_held, freed_host) =
                             Self::release_scope_on_entry(&mut demand, (norm, placement), scope_id);
@@ -88,11 +94,21 @@ impl IoScheduler {
 
             while idx < session.flushing.len() {
                 let obj_id = session.flushing[idx].0.target.object;
-                let sub_idx = super::sub_shard_for_read(session.flushing[idx].0.target.read);
+                let obj_len = shards
+                    .get(obj_id.0 as usize)
+                    .and_then(|s| s.as_ref())
+                    .and_then(|s| s.object_len());
+                let sub_idx = super::sub_shard_for_read_with_len(
+                    session.flushing[idx].0.target.read,
+                    obj_len,
+                );
                 let run_start = idx;
                 while idx < session.flushing.len()
                     && session.flushing[idx].0.target.object == obj_id
-                    && super::sub_shard_for_read(session.flushing[idx].0.target.read) == sub_idx
+                    && super::sub_shard_for_read_with_len(
+                        session.flushing[idx].0.target.read,
+                        obj_len,
+                    ) == sub_idx
                 {
                     idx += 1;
                 }
@@ -121,6 +137,11 @@ impl IoScheduler {
                 let mut shard_has_seeds = false;
                 {
                     let mut demand = shard.sub_shards[sub_idx].demand.lock();
+                    if demand.object_len.is_none()
+                        && let Some(len) = obj_len
+                    {
+                        demand.object_len = Some(len);
+                    }
                     let run_len = run_end - run_start;
                     let has_coalesce = shard.spec.coalesce.is_some();
                     demand.entries.reserve(run_len);
@@ -341,6 +362,11 @@ impl IoScheduler {
                             );
                         }
                     }
+                    shard.update_seed_masks(
+                        sub_idx,
+                        demand.has_seeds(),
+                        !demand.seeds[Priority::Pioneer as usize].is_empty(),
+                    );
                 }
 
                 if shard_has_seeds {
