@@ -1057,7 +1057,7 @@ impl DecompressedPageCache {
         physical_type: PhysicalType,
         compressed_len: usize,
     ) -> Option<Page> {
-        if matches!(compression, Compression::UNCOMPRESSED) {
+        if cache_id == 0 || matches!(compression, Compression::UNCOMPRESSED) {
             return None;
         }
         DECOMPRESSED_PAGE_CACHE
@@ -1093,7 +1093,10 @@ impl DecompressedPageCache {
         page: &Page,
     ) {
         let page_bytes = page.buffer().len();
-        if matches!(compression, Compression::UNCOMPRESSED) || page_bytes > MAX_TLS_PAGE_BYTES {
+        if cache_id == 0
+            || matches!(compression, Compression::UNCOMPRESSED)
+            || page_bytes > MAX_TLS_PAGE_BYTES
+        {
             return;
         }
         let _ = DECOMPRESSED_PAGE_CACHE.try_with(|cell| {

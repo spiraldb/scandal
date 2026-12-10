@@ -63,12 +63,12 @@ pub(crate) enum PooledColumnPageReader {
         dict_deferred: bool,
         shared_dict_page: Option<Arc<OnceLock<Page>>>,
         fast_dict_ok: Option<Arc<AtomicBool>>,
-        start_page_idx: usize,
         next_page_idx: usize,
         last_needed_row: u64,
         window_range: Range<u64>,
         is_flat: bool,
         cache_all_pages: bool,
+        page_cache_id: u64,
     },
     Sequential {
         reader: SerializedPageReader<SparseChunkReader>,
@@ -89,6 +89,7 @@ impl PooledColumnPageReader {
         fast_dict_ok: Option<Arc<AtomicBool>>,
         is_flat: bool,
         cache_all_pages: bool,
+        page_cache_id: u64,
     ) -> ParquetResult<Self> {
         Self::try_new_with_window(
             reader,
@@ -103,6 +104,7 @@ impl PooledColumnPageReader {
             fast_dict_ok,
             is_flat,
             cache_all_pages,
+            page_cache_id,
         )
     }
 
@@ -120,6 +122,7 @@ impl PooledColumnPageReader {
         fast_dict_ok: Option<Arc<AtomicBool>>,
         is_flat: bool,
         cache_all_pages: bool,
+        page_cache_id: u64,
     ) -> ParquetResult<Self> {
         if let Some(locs) = sound_locs {
             let first_data_off = u64::try_from(locs[0].offset)
@@ -149,12 +152,12 @@ impl PooledColumnPageReader {
                 dict_deferred: false,
                 shared_dict_page,
                 fast_dict_ok,
-                start_page_idx,
                 next_page_idx: start_page_idx,
                 last_needed_row,
                 window_range,
                 is_flat,
                 cache_all_pages,
+                page_cache_id,
             })
         } else {
             let total_rows = usize::try_from(rg_rows)
@@ -216,6 +219,7 @@ impl PooledColumnPageReader {
         rg_rows: u64,
         loc: &PageLocation,
         cache_page: bool,
+        page_cache_id: u64,
     ) -> ParquetResult<Page> {
         let off = u64::try_from(loc.offset)
             .map_err(|e| ParquetError::General(format!("Invalid page offset: {e}")))?;
@@ -229,7 +233,7 @@ impl PooledColumnPageReader {
 
         if cache_page
             && let Some(cached) =
-                DecompressedPageCache::get(0, file_len, off, compression, phys, len)
+                DecompressedPageCache::get(page_cache_id, file_len, off, compression, phys, len)
         {
             return Ok(cached);
         }
@@ -237,7 +241,15 @@ impl PooledColumnPageReader {
             .map_err(|e| ParquetError::General(e.to_string()))?
         {
             if cache_page {
-                DecompressedPageCache::insert(0, file_len, off, compression, phys, len, &page);
+                DecompressedPageCache::insert(
+                    page_cache_id,
+                    file_len,
+                    off,
+                    compression,
+                    phys,
+                    len,
+                    &page,
+                );
             }
             return Ok(page);
         }
@@ -263,7 +275,15 @@ impl PooledColumnPageReader {
             .map_err(|e| ParquetError::General(e.to_string()))?
             .ok_or_else(|| ParquetError::EOF(format!("Unexpected EOF at page offset {off}")))?;
         if cache_page {
-            DecompressedPageCache::insert(0, file_len, off, compression, phys, len, &page);
+            DecompressedPageCache::insert(
+                page_cache_id,
+                file_len,
+                off,
+                compression,
+                phys,
+                len,
+                &page,
+            );
         }
         Ok(page)
     }
@@ -290,11 +310,11 @@ impl PageReader for PooledColumnPageReader {
                 dict_pending,
                 shared_dict_page,
                 fast_dict_ok,
-                start_page_idx,
                 next_page_idx,
                 last_needed_row,
                 window_range,
                 cache_all_pages,
+                page_cache_id,
                 ..
             } => {
                 if *dict_pending {
@@ -351,6 +371,7 @@ impl PageReader for PooledColumnPageReader {
                     *rg_rows,
                     loc,
                     should_cache,
+                    *page_cache_id,
                 )?;
                 Ok(Some(page))
             }
@@ -496,6 +517,7 @@ pub(crate) struct SingleColumnRowGroup<'a> {
     shared_dict_page: Option<Arc<OnceLock<Page>>>,
     fast_dict_ok: Option<Arc<AtomicBool>>,
     synthetic_meta: Arc<ParquetMetaData>,
+    page_cache_id: u64,
 }
 
 impl<'a> SingleColumnRowGroup<'a> {
@@ -513,6 +535,7 @@ impl<'a> SingleColumnRowGroup<'a> {
         shared_dict_page: Option<Arc<OnceLock<Page>>>,
         fast_dict_ok: Option<Arc<AtomicBool>>,
         cached_meta: Option<&OnceLock<Arc<ParquetMetaData>>>,
+        page_cache_id: u64,
     ) -> VortexResult<Self> {
         let synthetic_meta = if let Some(slot) = cached_meta {
             if let Some(meta) = slot.get() {
@@ -537,6 +560,7 @@ impl<'a> SingleColumnRowGroup<'a> {
             shared_dict_page,
             fast_dict_ok,
             synthetic_meta,
+            page_cache_id,
         })
     }
 
@@ -582,6 +606,7 @@ impl RowGroups for SingleColumnRowGroup<'_> {
             self.fast_dict_ok.clone(),
             true,
             false,
+            self.page_cache_id,
         )?;
         Ok(Box::new(SingleChunkPageIterator {
             reader: Some(Box::new(page_reader)),
@@ -906,6 +931,7 @@ pub(crate) fn try_decode_flat_column_via_array_reader(
     shared_dict_page: Option<Arc<OnceLock<Page>>>,
     fast_dict_ok: Option<Arc<AtomicBool>>,
     cached_meta: Option<&OnceLock<Arc<ParquetMetaData>>>,
+    page_cache_id: u64,
 ) -> VortexResult<Option<ArrayRef>> {
     if descr.max_rep_level() != 0 || descr.max_def_level() > 1 {
         return Ok(None);
@@ -969,6 +995,7 @@ pub(crate) fn try_decode_flat_column_via_array_reader(
             shared_dict_page,
             fast_dict_ok,
             cached_meta,
+            page_cache_id,
         )?;
 
         let arrow_arr = drive_array_reader_over_bitmap(
@@ -1042,6 +1069,7 @@ pub(crate) fn try_decode_flat_column_via_array_reader(
         shared_dict_page,
         fast_dict_ok,
         cached_meta,
+        page_cache_id,
     )?;
 
     let arrow_arr = drive_array_reader_over_runs(

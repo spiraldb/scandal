@@ -706,7 +706,13 @@ impl ReadBuffers {
     /// the same `(object, placement)`.
     #[must_use]
     pub fn satisfies_request(&self, req: &crate::io::IoRequest) -> bool {
-        if self.get_request(req).is_some() {
+        if let Some(buf) = self.get_request(req) {
+            if let crate::io::ByteRead::Range { alignment, .. } = req.target.read
+                && alignment > vortex_buffer::Alignment::of::<u8>()
+                && let Some(host) = buf.as_host_opt()
+            {
+                return (host.as_ptr() as usize).is_multiple_of(usize::from(alignment));
+            }
             return true;
         }
         let crate::io::ByteRead::Range {
@@ -751,7 +757,13 @@ impl ReadBuffers {
     ///
     /// Returns `true` if `req` is present or was materialized, `false` otherwise.
     pub fn ensure_subrange_entry(&mut self, req: &crate::io::IoRequest) -> bool {
-        if self.get_request(req).is_some() {
+        if let Some(buf) = self.get_request(req) {
+            if let crate::io::ByteRead::Range { alignment, .. } = req.target.read
+                && alignment > vortex_buffer::Alignment::of::<u8>()
+                && let Some(host) = buf.as_host_opt()
+            {
+                return (host.as_ptr() as usize).is_multiple_of(usize::from(alignment));
+            }
             return true;
         }
         let crate::io::ByteRead::Range {
@@ -2161,8 +2173,8 @@ mod tests {
             ReadTarget::new(obj, ByteRead::range(100, 64)),
             IoIntent::Fetch(Priority::Demand),
         );
-        let mut bufs = ReadBuffers::from_requests(vec![(
-            parent_req,
+        let mut bufs = ReadBuffers::from_entries(vec![(
+            parent_req.target,
             BufferHandle::new_host(ByteBuffer::zeroed(64)),
         )]);
 

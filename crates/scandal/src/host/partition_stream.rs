@@ -94,7 +94,7 @@ impl PartitionStream {
         } else {
             DEFAULT_TARGET_BATCH_ROWS
         };
-        let yield_next = scan.expected_workers() > 1;
+        let yield_next = scan.expected_workers() > 1 && scan.requested_limit().is_none();
         Self {
             scan,
             pump,

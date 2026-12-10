@@ -1399,7 +1399,11 @@ async fn default_rules_residual_filters_limit_offset_and_sorted_probe_parity() -
         ),
         // Inner LIMIT / OFFSET under outer aggregates and outer TopK
         (
-            "SELECT COUNT(*), SUM(id) FROM (SELECT id FROM __TBL__ WHERE active = true LIMIT 7)",
+            "SELECT COUNT(*), MIN(active), MAX(active) FROM (SELECT active FROM __TBL__ WHERE active = true LIMIT 7)",
+            true,
+        ),
+        (
+            "SELECT COUNT(*), SUM(id) FROM (SELECT id FROM __TBL__ WHERE active = true ORDER BY id LIMIT 7)",
             true,
         ),
         (

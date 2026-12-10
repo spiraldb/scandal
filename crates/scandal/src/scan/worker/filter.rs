@@ -546,7 +546,7 @@ impl Worker {
                         )?;
                         let mut missing_vals: Vec<_> = val_reqs
                             .into_iter()
-                            .filter(|r| !bufs.ensure_subrange_entry(r))
+                            .filter(|r| !bufs.satisfies_request(r))
                             .collect();
                         if !missing_vals.is_empty() {
                             let fused = self.maybe_fuse_late_mat_reads(
@@ -687,7 +687,7 @@ impl Worker {
                     .fold(0_u64, u64::saturating_add);
                 let mut missing: Vec<_> = reqs
                     .into_iter()
-                    .filter(|r| !bufs.ensure_subrange_entry(r))
+                    .filter(|r| !bufs.satisfies_request(r))
                     .collect();
                 if !missing.is_empty() {
                     let fused = self.maybe_fuse_late_mat_reads(
@@ -953,7 +953,7 @@ impl Worker {
         );
         let mut missing_codes: Vec<_> = codes_reqs
             .into_iter()
-            .filter(|r| !bufs.ensure_subrange_entry(r))
+            .filter(|r| !bufs.satisfies_request(r))
             .collect();
         if !missing_codes.is_empty() {
             let fused = self.maybe_fuse_late_mat_reads(
@@ -1425,9 +1425,13 @@ impl Worker {
         );
 
         if decision.should_fuse() {
+            if !extra_filter_dedup.is_empty() {
+                state.wave1_fused_filters = true;
+            }
             filter_reqs.extend(extra_filter_dedup);
             filter_reqs.extend(extra_payload_dedup);
             state.late_mat_recorded = true;
+            state.wave1_fused_payload = true;
             self.stats.fused_single_rtt_morsels += 1;
             Ok(true)
         } else {
@@ -1458,6 +1462,7 @@ impl Worker {
                     ))
             {
                 filter_reqs.extend(extra_filter_dedup);
+                state.wave1_fused_filters = true;
             }
             if step == 0 {
                 state.late_mat_recorded = true;

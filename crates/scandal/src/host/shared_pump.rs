@@ -853,21 +853,22 @@ mod tests {
             .build()
             .map_err(|e| vortex_err!("tokio runtime: {e}"))?;
 
+        let total_reads = INLINE_SYNC_KICK_BUDGET * 4;
+        let file_bytes = total_reads * 4096 + 64;
         let sched = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
         let obj = sched.register(ObjectSpec::new(
             ObjectIdentity::named("mem://overflow_pump_test.bin"),
             128,
             None,
-            Some(256 * 1024),
+            Some(u64::try_from(file_bytes).unwrap_or(u64::MAX)),
         ));
         let driver = Arc::new(MemoryObjectDriver::new());
-        driver.insert(obj, Bytes::from(vec![0x5A_u8; 256 * 1024]));
+        driver.insert(obj, Bytes::from(vec![0x5A_u8; file_bytes]));
         let pump = SharedIoPump::new(Arc::clone(&sched), driver);
 
         rt.block_on(async {
             let scope = sched.scope();
             let mut sess = sched.session(&scope);
-            let total_reads = INLINE_SYNC_KICK_BUDGET * 4;
             let mut builder = ReadBatchBuilder::with_capacity(total_reads);
             for i in 0..total_reads {
                 let off = u64::try_from(i * 4096).unwrap_or(0);

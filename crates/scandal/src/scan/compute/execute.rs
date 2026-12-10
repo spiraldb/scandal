@@ -40,7 +40,7 @@ impl ComputeWork {
         let ComputeWorkInner {
             runtime,
             mut state,
-            bufs,
+            mut bufs,
             kind,
         } = *self.inner;
 
@@ -126,7 +126,6 @@ impl ComputeWork {
                     // Synchronous multi-conjunct loop: evaluate subsequent steps whose buffers
                     // are already present in `bufs` (e.g. from Wave-1 coalescing) without
                     // bouncing back through `advance_filter_step`.
-                    let mut cur_step = step;
                     if kv_store_meta.is_none() {
                         survived = run_sync_filter_loop(
                             &mut state,
@@ -135,7 +134,7 @@ impl ComputeWork {
                             &order,
                             &mut cur_step,
                             &mut active_rows,
-                            &bufs,
+                            &mut bufs,
                             exec_ctx,
                         )?;
                     }
@@ -149,7 +148,7 @@ impl ComputeWork {
                                 &runtime,
                                 &bp,
                                 &active_rows,
-                                &bufs,
+                                &mut bufs,
                                 exec_ctx,
                             )?
                         {
@@ -213,7 +212,7 @@ impl ComputeWork {
                 let values_key = DictValuesKey::from_values_plan(&values_plan);
                 let cached_hit = runtime
                     .dict_filter_cache
-                    .get(&(share_id, values_key, c_idx), gen_before);
+                    .get(&(share_id, values_key.clone(), c_idx), gen_before);
                 let cached = if let Some(hit) = cached_hit {
                     hit
                 } else {
@@ -245,8 +244,12 @@ impl ComputeWork {
                     );
                     cached
                 };
-                if matches!(cached.val_mask, Mask::Values(_)) {
-                    let mut active_rows = active_rows;
+                if matches!(cached.val_mask, Mask::Values(_))
+                    && state.wave1_fused_filters
+                    && state.kv_probed_conjuncts.is_empty()
+                    && state.pending_result_cache.is_none()
+                {
+                    let mut active_rows = active_rows.clone();
                     let mut codes_reqs = Vec::new();
                     let mut codes_ok = state
                         .collect_reads(&bp, &codes_plan, &active_rows, &mut codes_reqs)
@@ -263,6 +266,9 @@ impl ComputeWork {
                         }
                     }
                     if codes_ok && codes_reqs.iter().all(|r| bufs.satisfies_request(r)) {
+                        for r in &codes_reqs {
+                            let _ = bufs.ensure_subrange_entry(r);
+                        }
                         let root_dtype = plan_dtype(&state.lease.plan).cloned();
                         let mut survived = apply_dict_codes_filter(
                             &mut state,
@@ -299,19 +305,19 @@ impl ComputeWork {
                                 &order,
                                 &mut cur_step,
                                 &mut active_rows,
-                                &bufs,
+                                &mut bufs,
                                 exec_ctx,
                             )?;
                             if survived {
                                 if cur_step + 1 >= order.len()
                                     && !bp.is_aggregate()
-                                    && !bp.has_unnest()
+                                    && !bp.is_unnest()
                                     && let Some(outcome) = try_chain_decode_lease(
                                         &mut state,
                                         &runtime,
                                         &bp,
                                         &active_rows,
-                                        &bufs,
+                                        &mut bufs,
                                         exec_ctx,
                                     )?
                                 {
@@ -416,7 +422,7 @@ impl ComputeWork {
                             &order,
                             &mut cur_step,
                             &mut active_rows,
-                            &bufs,
+                            &mut bufs,
                             exec_ctx,
                         )?;
                     }
@@ -430,7 +436,7 @@ impl ComputeWork {
                                 &runtime,
                                 &bp,
                                 &active_rows,
-                                &bufs,
+                                &mut bufs,
                                 exec_ctx,
                             )?
                         {
@@ -1185,13 +1191,19 @@ fn run_sync_filter_loop(
     order: &[usize],
     cur_step: &mut usize,
     active_rows: &mut RowSet,
-    bufs: &ReadBuffers,
+    bufs: &mut ReadBuffers,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<bool> {
     let plan_arc = Arc::clone(&state.lease.plan);
     let Plan::Struct { fields, .. } = plan_arc.as_ref() else {
         return Ok(true);
     };
+    if (!state.wave1_fused_filters && state.col_cache.is_empty())
+        || !state.kv_probed_conjuncts.is_empty()
+        || state.pending_result_cache.is_some()
+    {
+        return Ok(true);
+    }
     let root_dtype = plan_dtype(&state.lease.plan).cloned();
     let decode_cols = bp.masks.decode_cols(bp.is_aggregate());
     let morsel_rows = plan_arc.row_count();
@@ -1250,10 +1262,11 @@ fn run_sync_filter_loop(
             } = next_filter_fields[0].1.as_ref()
             && matches!(
                 next_conjunct.dict_pushdown,
-                crate::compile::blueprint::DictPushdownEligibility::Eligible(_)
+                crate::compile::DictPushdownEligibility::Eligible(_)
             )
+            && let Some((target_path, _)) = &next_conjunct.single_path_expr
             && let Some(cached) = runtime.dict_filter_cache.get(
-                &(*share_id, DictValuesKey::from_plan(values), next_c),
+                &(*share_id, DictValuesKey::from_values_plan(values), next_c),
                 0,
             )
             && matches!(cached.val_mask, Mask::Values(_))
@@ -1264,7 +1277,9 @@ fn run_sync_filter_loop(
                 .is_ok()
                 && codes_reqs.iter().all(|r| bufs.satisfies_request(r))
             {
-                let target_path = PlanPath::root_field(next_filter_fields[0].0 .0);
+                for r in &codes_reqs {
+                    let _ = bufs.ensure_subrange_entry(r);
+                }
                 let survived = apply_dict_codes_filter(
                     state,
                     runtime,
@@ -1273,12 +1288,14 @@ fn run_sync_filter_loop(
                     order,
                     next_step,
                     active_rows,
-                    &target_path,
-                    &cached,
-                    codes,
+                    target_path,
+                    next_filter_fields[0].0,
                     &[],
-                    root_dtype.as_ref(),
+                    codes,
+                    *share_id,
+                    cached,
                     bufs,
+                    root_dtype.as_ref(),
                     exec_ctx,
                 )?;
                 *cur_step = next_step;
@@ -1346,8 +1363,8 @@ fn run_sync_filter_loop(
             };
             let read_full = !next_is_partial || (is_full_child && in_decode);
             next_col_needs_full.push(read_full);
-            let target_rows = if read_full {
-                active_rows
+            let target_rows: &RowSet = if read_full {
+                &*active_rows
             } else {
                 &next_eval_rows
             };
@@ -1371,6 +1388,9 @@ fn run_sync_filter_loop(
         }
         if !collect_ok || reqs.iter().any(|r| !bufs.satisfies_request(r)) {
             break;
+        }
+        for r in &reqs {
+            let _ = bufs.ensure_subrange_entry(r);
         }
         let survived = execute_single_filter_step(
             state,
@@ -1407,7 +1427,7 @@ fn try_chain_decode_lease(
     runtime: &LeaseRuntime,
     bp: &Blueprint,
     active_rows: &RowSet,
-    bufs: &ReadBuffers,
+    bufs: &mut ReadBuffers,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ComputeOutcome>> {
     if bp.is_aggregate()
@@ -1418,6 +1438,15 @@ fn try_chain_decode_lease(
         return Ok(None);
     }
     let decode_cols = bp.masks.decode_cols(bp.is_aggregate());
+    if !state.wave1_fused_payload {
+        let all_cached = decode_cols.indices().is_some_and(|ids| {
+            ids.iter()
+                .all(|&id| state.col_cache.has(bp.slot_for_field_id(id), active_rows))
+        });
+        if !all_cached {
+            return Ok(None);
+        }
+    }
     if let Plan::Struct { fields, .. } = state.lease.plan.as_ref()
         && let Some(dt) = plan_dtype(&state.lease.plan)
         && let Ok(resolved) = fields.fields(&decode_cols.to_field_masks(dt))
@@ -1443,6 +1472,9 @@ fn try_chain_decode_lease(
         && decode_reqs.iter().all(|r| bufs.satisfies_request(r));
     if !decode_ready {
         return Ok(None);
+    }
+    for r in &decode_reqs {
+        let _ = bufs.ensure_subrange_entry(r);
     }
     state.lease.live_rows = active_rows.clone();
     let decoded = execute_decode_lease(state, runtime, bufs, exec_ctx)?;

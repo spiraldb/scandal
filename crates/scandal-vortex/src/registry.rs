@@ -695,7 +695,7 @@ impl VortexSharedState {
             max_morsel_rows: None,
             skip_zone_evidence: false,
             defer_canonical: false,
-            expected_workers: 16,
+            expected_workers: 1,
         }
     }
 
