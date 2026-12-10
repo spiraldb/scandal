@@ -50,6 +50,10 @@ impl AtomicDynamicBailout {
     }
 }
 
+const EMPTY_TAG: u64 = 0;
+const CLAIMING_TAG: u64 = u64::MAX;
+const TOMBSTONE_TAG: u64 = u64::MAX - 1;
+
 /// Lock-free cache-line-padded EWMA cost-per-elimination and selectivity tracker keyed by
 /// `(conjunct_id, plan_shape_hash)`, plus adaptive exponential backoff with periodic and
 /// `dyn_gen`-triggered re-probing for advisory dynamic conjuncts.
@@ -77,7 +81,7 @@ impl ConjunctEwmaTable {
 
     #[inline]
     fn make_tag(conjunct_id: usize, shape_hash: u64) -> u64 {
-        let cid = ((conjunct_id as u64).saturating_add(1)).min(0xFFFF);
+        let cid = ((conjunct_id as u64).saturating_add(1)).min(0xFFFE);
         (cid << 48) | (shape_hash & 0x0000_FFFF_FFFF_FFFF)
     }
 
@@ -99,7 +103,7 @@ impl ConjunctEwmaTable {
             if cur == tag {
                 return Some(slot);
             }
-            if cur == 0 {
+            if cur == EMPTY_TAG {
                 return None;
             }
         }
@@ -126,14 +130,15 @@ impl ConjunctEwmaTable {
                     .store((prev_sel * 3 + sel_clamped) / 4, Ordering::Relaxed);
                 return;
             }
-            if cur == 0
+            if (cur == EMPTY_TAG || cur == TOMBSTONE_TAG)
                 && slot
                     .tag
-                    .compare_exchange(0, tag, Ordering::AcqRel, Ordering::Acquire)
+                    .compare_exchange(cur, CLAIMING_TAG, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok()
             {
                 slot.score.store(sample, Ordering::Relaxed);
                 slot.selectivity_ppm.store(sel_clamped, Ordering::Relaxed);
+                slot.tag.store(tag, Ordering::Release);
                 return;
             }
         }
@@ -142,11 +147,15 @@ impl ConjunctEwmaTable {
     /// Clears EWMA cost/selectivity entries for `conjunct_id` (used when `dyn_gen` advances so
     /// newly tightened dynamic predicates immediately recover ordering priority).
     pub fn reset_conjunct(&self, conjunct_id: usize) {
-        let cid_prefix = ((conjunct_id as u64).saturating_add(1)).min(0xFFFF);
+        let cid_prefix = ((conjunct_id as u64).saturating_add(1)).min(0xFFFE);
         for slot in self.entries.iter() {
             let cur = slot.tag.load(Ordering::Relaxed);
-            if cur != 0 && (cur >> 48) == cid_prefix {
-                slot.tag.store(0, Ordering::Release);
+            if cur != EMPTY_TAG
+                && cur != TOMBSTONE_TAG
+                && cur != CLAIMING_TAG
+                && (cur >> 48) == cid_prefix
+            {
+                slot.tag.store(TOMBSTONE_TAG, Ordering::Release);
             }
         }
     }
@@ -158,13 +167,25 @@ impl ConjunctEwmaTable {
             return false;
         };
         let target_gen = cur_dyn_gen.saturating_add(1);
-        let prev_gen = st.dyn_gen_plus_one.load(Ordering::Acquire);
-        if prev_gen != target_gen {
-            st.counters.store(0, Ordering::Relaxed);
-            st.dyn_gen_plus_one.store(target_gen, Ordering::Release);
-            if prev_gen != 0 {
-                self.reset_conjunct(conjunct_id);
+        let mut prev_gen = st.dyn_gen_plus_one.load(Ordering::Acquire);
+        while target_gen > prev_gen {
+            match st.dyn_gen_plus_one.compare_exchange_weak(
+                prev_gen,
+                target_gen,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    st.counters.store(0, Ordering::Relaxed);
+                    if prev_gen != 0 {
+                        self.reset_conjunct(conjunct_id);
+                    }
+                    return false;
+                }
+                Err(actual) => prev_gen = actual,
             }
+        }
+        if target_gen < prev_gen {
             return false;
         }
 

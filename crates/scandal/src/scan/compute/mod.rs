@@ -42,9 +42,9 @@ pub(crate) use self::filter::{
 #[cfg(test)]
 pub(crate) use self::lease_state::MAX_DICT_FILTER_CACHE_TOTAL_ENTRIES;
 pub(crate) use self::lease_state::{
-    CachedDictFilter, CachedDictFilterEntry, DictValuesKey, LeaseState, NestedCacheKey,
-    PendingNestedNode, PendingResultCacheMeta, PlanPath, PlanStep, ResolvedListOffsets,
-    SharedDictFilterCache, ShardedDictFilterCache,
+    CachedDictFilter, DictValuesKey, LeaseState, NestedCacheKey, PendingNestedNode,
+    PendingResultCacheMeta, PlanPath, PlanStep, ResolvedListOffsets, ShardedDictFilterCache,
+    SharedDictFilterCache,
 };
 pub(crate) use self::lists::{resolve_ready_lists, resolve_ready_lists_at_plan_path};
 pub(crate) use self::project::{
@@ -56,8 +56,6 @@ pub(crate) use self::rows::{
     peel_dict_plan, plan_dtype, resolve_path_in_plan, resolve_path_in_struct_ref, shift_rows_left,
     slice_and_shift_rows, step_list_element_masks, subset_positional_mask,
 };
-
-pub(crate) const MAX_DICT_FILTER_CACHE_ENTRIES: usize = 64;
 
 /// Result of one non-blocking planning step (`Worker::poll()`).
 ///

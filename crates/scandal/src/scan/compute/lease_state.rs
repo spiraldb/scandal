@@ -134,6 +134,7 @@ pub(crate) struct CachedDictFilterEntry {
 
 pub(crate) const DICT_FILTER_CACHE_SHARDS: usize = 64;
 pub(crate) const MAX_DICT_FILTER_CACHE_ENTRIES_PER_SHARD: usize = 64;
+#[cfg(test)]
 pub(crate) const MAX_DICT_FILTER_CACHE_TOTAL_ENTRIES: usize =
     DICT_FILTER_CACHE_SHARDS * MAX_DICT_FILTER_CACHE_ENTRIES_PER_SHARD;
 

@@ -20,7 +20,7 @@ use crate::compile::Blueprint;
 use crate::host::HostScanTelemetry;
 use crate::host::telemetry::SharedScanTelemetry;
 use crate::io::{IoIntent, IoLimits, IoRequest, IoScheduler, IoScope};
-use crate::kernel::{DynamicFilter, LateMatCostGate, LateMaterializationMode};
+use crate::kernel::{LateMatCostGate, LateMaterializationMode};
 use crate::morsel::{CanonicalSlots, ConjunctEwmaTable};
 use crate::plan::{
     AggRequest, BoundExpression, Chunking, DynamicExprUpdates, Emit, NumericalAggregateOpts, Plan,
@@ -426,7 +426,6 @@ pub struct Scan {
     dict_filter_cache: SharedDictFilterCache,
     conjunct_dyn_updates: Arc<[Option<DynamicExprUpdates>]>,
     ewma: Arc<ConjunctEwmaTable>,
-    dynamic_filter: Arc<DynamicFilter>,
     telemetry: Arc<SharedScanTelemetry>,
     cancelled: Arc<AtomicBool>,
     active_workers: Arc<AtomicUsize>,
@@ -538,7 +537,6 @@ impl Scan {
             dict_filter_cache: Arc::new(super::compute::ShardedDictFilterCache::new()),
             conjunct_dyn_updates,
             ewma: Arc::new(ConjunctEwmaTable::new()),
-            dynamic_filter: Arc::new(DynamicFilter::new()),
             telemetry: Arc::new(SharedScanTelemetry::new()),
             cancelled: Arc::new(AtomicBool::new(false)),
             active_workers: Arc::new(AtomicUsize::new(0)),

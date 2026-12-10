@@ -49,8 +49,6 @@ use crate::plan::{
 };
 use crate::scan::{OrderMode, Progress, Scan, Step};
 
-use super::MAX_DICT_FILTER_CACHE_ENTRIES;
-
 #[derive(Debug)]
 struct CountingLeaf {
     arr: ArrayRef,

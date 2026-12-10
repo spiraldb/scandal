@@ -166,40 +166,61 @@ impl SegmentBudgetInner {
         if bytes == 0 {
             return Ok(());
         }
-        let new_raw = self
-            .accounted_raw_bytes
-            .0
-            .fetch_add(bytes, Ordering::AcqRel)
-            + bytes;
-        if new_raw <= self.accountant_reported_bytes.0.load(Ordering::Acquire) {
-            return Ok(());
+        let mut raw = self.accounted_raw_bytes.0.load(Ordering::Acquire);
+        loop {
+            let reported = self.accountant_reported_bytes.0.load(Ordering::Acquire);
+            let Some(new_raw) = raw.checked_add(bytes) else {
+                break;
+            };
+            if new_raw > reported {
+                break;
+            }
+            match self.accounted_raw_bytes.0.compare_exchange_weak(
+                raw,
+                new_raw,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(()),
+                Err(actual) => raw = actual,
+            }
         }
         let _guard = self.accountant_lock.lock();
         let raw = self.accounted_raw_bytes.0.load(Ordering::Acquire);
         let reported = self.accountant_reported_bytes.0.load(Ordering::Acquire);
-        if raw <= reported {
+        let new_raw = raw.saturating_add(bytes);
+        if new_raw <= reported {
+            self.accounted_raw_bytes
+                .0
+                .fetch_add(bytes, Ordering::AcqRel);
             return Ok(());
         }
-        let target = raw.next_multiple_of(self.accountant_quantum);
+        let quantum = self.accountant_quantum.max(1);
+        let target = new_raw
+            .checked_add(quantum - 1)
+            .map_or(new_raw, |v| (v / quantum) * quantum);
         let delta = target - reported;
         match acc.try_grow(delta) {
             Ok(()) => {
                 self.accountant_reported_bytes
                     .0
                     .store(target, Ordering::Release);
+                self.accounted_raw_bytes
+                    .0
+                    .fetch_add(bytes, Ordering::AcqRel);
                 Ok(())
             }
             Err(err) => {
-                let exact_delta = raw - reported;
+                let exact_delta = new_raw - reported;
                 if exact_delta < delta && acc.try_grow(exact_delta).is_ok() {
                     self.accountant_reported_bytes
                         .0
-                        .store(raw, Ordering::Release);
+                        .store(new_raw, Ordering::Release);
+                    self.accounted_raw_bytes
+                        .0
+                        .fetch_add(bytes, Ordering::AcqRel);
                     return Ok(());
                 }
-                self.accounted_raw_bytes
-                    .0
-                    .fetch_sub(bytes, Ordering::AcqRel);
                 Err(err)
             }
         }
@@ -227,7 +248,9 @@ impl SegmentBudgetInner {
         let target = if raw == 0 {
             0
         } else {
-            raw.next_multiple_of(self.accountant_quantum)
+            let quantum = self.accountant_quantum.max(1);
+            raw.checked_add(quantum - 1)
+                .map_or(raw, |v| (v / quantum) * quantum)
         };
         if reported > target {
             let delta = reported - target;
@@ -244,6 +267,12 @@ impl Drop for SegmentBudgetInner {
         let reclaimed = self.cache.clear();
         if reclaimed > 0 {
             self.accountant_shrink(reclaimed);
+        }
+        if let Some(acc) = &self.accountant {
+            let rem = self.accountant_reported_bytes.0.swap(0, Ordering::AcqRel);
+            if rem > 0 {
+                acc.shrink(rem);
+            }
         }
     }
 }

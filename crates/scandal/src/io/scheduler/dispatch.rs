@@ -230,6 +230,24 @@ impl IoScheduler {
                                 phys_bytes = seed_len_bytes;
                                 match budget.try_reserve_host_checked(phys_bytes, allow_overshoot) {
                                     Ok(true) => budget_reserved = true,
+                                    Ok(false)
+                                        if prio == Priority::Prefetch && !seed_has_fetchers =>
+                                    {
+                                        if let Some(ent) = demand.entries.get_mut(&seed_key) {
+                                            if ent.fetches.is_empty()
+                                                && ent.retainers.is_empty()
+                                                && ent.shared_scopes.is_empty()
+                                            {
+                                                demand.entries.remove(&seed_key);
+                                                demand.wanted_ranges.retain(|&(p, o, l, _)| {
+                                                    (ByteRead::range(o, l), p) != seed_key
+                                                });
+                                            } else {
+                                                ent.state = EntryState::Wanted { seed_key: None };
+                                            }
+                                        }
+                                        continue;
+                                    }
                                     Ok(false) => {
                                         demand.seeds[prio as usize].push_front((seq, seed_key));
                                         requeue = true;
@@ -252,6 +270,22 @@ impl IoScheduler {
                                         continue;
                                     }
                                 }
+                            }
+                            Ok(false) if prio == Priority::Prefetch && !seed_has_fetchers => {
+                                if let Some(ent) = demand.entries.get_mut(&seed_key) {
+                                    if ent.fetches.is_empty()
+                                        && ent.retainers.is_empty()
+                                        && ent.shared_scopes.is_empty()
+                                    {
+                                        demand.entries.remove(&seed_key);
+                                        demand.wanted_ranges.retain(|&(p, o, l, _)| {
+                                            (ByteRead::range(o, l), p) != seed_key
+                                        });
+                                    } else {
+                                        ent.state = EntryState::Wanted { seed_key: None };
+                                    }
+                                }
+                                continue;
                             }
                             Ok(false) => {
                                 demand.seeds[prio as usize].push_front((seq, seed_key));

@@ -403,16 +403,20 @@ impl SegmentCache {
     ) -> (usize, usize) {
         let detached = DetachPolicy::ensure_detached(buffer, parent_len);
         let idx = self.inner.shard_idx(&key);
-        let (added, replaced) = self.inner.shards[idx].arena.lock().insert(key, detached);
-        if added > replaced {
-            self.inner
-                .cached_bytes_atomic
-                .fetch_add(added - replaced, Ordering::Release);
-        } else if replaced > added {
-            self.inner
-                .cached_bytes_atomic
-                .fetch_sub(replaced - added, Ordering::Release);
-        }
+        let (added, replaced) = {
+            let mut guard = self.inner.shards[idx].arena.lock();
+            let (added, replaced) = guard.insert(key, detached);
+            if added > replaced {
+                self.inner
+                    .cached_bytes_atomic
+                    .fetch_add(added - replaced, Ordering::Release);
+            } else if replaced > added {
+                self.inner
+                    .cached_bytes_atomic
+                    .fetch_sub(replaced - added, Ordering::Release);
+            }
+            (added, replaced)
+        };
         (added, replaced)
     }
 
@@ -432,16 +436,17 @@ impl SegmentCache {
             }
             let remaining = target_reclaim - reclaimed;
             let idx = (start + offset) & self.inner.shard_mask;
-            let r = self.inner.shards[idx]
-                .arena
-                .lock()
-                .evict_bytes(remaining, &mut dropped);
-            if r > 0 {
-                self.inner
-                    .cached_bytes_atomic
-                    .fetch_sub(r, Ordering::Release);
-                reclaimed = reclaimed.saturating_add(r);
-            }
+            let r = {
+                let mut guard = self.inner.shards[idx].arena.lock();
+                let r = guard.evict_bytes(remaining, &mut dropped);
+                if r > 0 {
+                    self.inner
+                        .cached_bytes_atomic
+                        .fetch_sub(r, Ordering::Release);
+                }
+                r
+            };
+            reclaimed = reclaimed.saturating_add(r);
         }
 
         drop(dropped);
@@ -451,14 +456,12 @@ impl SegmentCache {
     /// Removes a specific cached key, returning its byte length if present.
     pub fn remove(&self, key: &CacheKey) -> usize {
         let idx = self.inner.shard_idx(key);
-        let removed_buf = {
-            let mut guard = self.inner.shards[idx].arena.lock();
-            guard
-                .index
-                .get(key)
-                .copied()
-                .and_then(|node_idx| guard.remove_idx(node_idx))
-        };
+        let mut guard = self.inner.shards[idx].arena.lock();
+        let removed_buf = guard
+            .index
+            .get(key)
+            .copied()
+            .and_then(|node_idx| guard.remove_idx(node_idx));
         if let Some(node) = removed_buf {
             self.inner
                 .cached_bytes_atomic

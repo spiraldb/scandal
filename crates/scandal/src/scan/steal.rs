@@ -454,8 +454,6 @@ impl StealPool {
         my_deque: &Arc<WorkerDeque>,
         victim_hint: &mut usize,
     ) -> Option<StealableSlot> {
-        const MAX_STEAL_PROBES: usize = 16;
-
         if self.total_len.load(Ordering::Acquire) == 0 {
             return None;
         }
@@ -465,19 +463,33 @@ impl StealPool {
             return None;
         }
         let start = *victim_hint % n;
-        let probes = n.min(MAX_STEAL_PROBES);
-        for offset in 0..probes {
+        let mut saw_non_empty = false;
+        for offset in 0..n {
             let idx = (start + offset) % n;
             let peer = &guard[idx];
-            if Arc::ptr_eq(peer, my_deque) {
+            if Arc::ptr_eq(peer, my_deque) || peer.len.load(Ordering::Relaxed) == 0 {
                 continue;
             }
+            saw_non_empty = true;
             if let Some(stolen) = peer.try_steal_ready() {
                 *victim_hint = (idx + 1) % n;
                 return Some(stolen);
             }
         }
-        *victim_hint = (start + probes) % n;
+        if saw_non_empty && self.total_len.load(Ordering::Acquire) > 0 {
+            for offset in 0..n {
+                let idx = (start + offset) % n;
+                let peer = &guard[idx];
+                if Arc::ptr_eq(peer, my_deque) || peer.len.load(Ordering::Relaxed) == 0 {
+                    continue;
+                }
+                if let Some(stolen) = peer.try_steal_ready() {
+                    *victim_hint = (idx + 1) % n;
+                    return Some(stolen);
+                }
+            }
+        }
+        *victim_hint = (start + 1) % n;
         None
     }
 }

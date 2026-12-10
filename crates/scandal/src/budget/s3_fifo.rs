@@ -548,15 +548,15 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
     /// Creates an `S3FifoCache` with `data_cap_bytes` for Small+Main data segments and
     /// `pinned_cap_bytes` reserved exclusively for [`CacheTier::Pinned`] metadata/dictionaries.
     ///
-    /// Automatically uses 64 lock shards when total capacity is at least `256 KiB` (`1` shard for
-    /// tiny unit-test capacities or disabled `0`-byte caches) to minimize contention.
+    /// Automatically scales the power-of-two shard count (`1..=64`) with total capacity
+    /// (`total / 256 KiB`, clamped to `1..=64`) to minimize contention without starving shards.
     #[must_use]
     pub fn new(data_cap_bytes: usize, pinned_cap_bytes: usize) -> Self {
-        let default_shards = if data_cap_bytes.saturating_add(pinned_cap_bytes) >= 256 * 1024 {
-            64
-        } else {
-            1
-        };
+        let total = data_cap_bytes.saturating_add(pinned_cap_bytes);
+        let default_shards = (total / (256 * 1024))
+            .clamp(1, 64)
+            .next_power_of_two()
+            .min(64);
         Self::with_shards(data_cap_bytes, pinned_cap_bytes, default_shards, 4_096)
     }
 

@@ -793,11 +793,11 @@ fn decoded_segment_cache_evicts_transient_entries_and_retains_pinned() -> Vortex
     //    subtracts exact bytes on `transient -> pinned` promotion, and bypasses oversized entries.
     let cache = DecodedSegmentCache::with_transient_budget_bytes(64);
     let shard0_ids: Vec<u32> = (0_u32..)
-        .filter(|id| ((id.wrapping_mul(0x9E37_79B9)) >> 27) == 0)
+        .filter(|id| ((id.wrapping_mul(0x9E37_79B9)) >> 26) == 0)
         .take(6)
         .collect();
     let shard1_id = (0_u32..)
-        .find(|id| ((id.wrapping_mul(0x9E37_79B9)) >> 27) == 1)
+        .find(|id| ((id.wrapping_mul(0x9E37_79B9)) >> 26) == 1)
         .expect("shard 1 id");
 
     let pinned_id = shard0_ids[0];

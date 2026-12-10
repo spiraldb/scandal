@@ -27,7 +27,7 @@ use scandal::compile::{EvidenceEvaluator, ZoneStats};
 use scandal::io::ObjectId;
 use scandal::morsel::CanonicalSlots;
 use scandal::plan::{
-    DynamicExprUpdates, Emit, FieldId, FieldMask, FieldPath, PinnedArcKey, Plan, ScanQuery, ShareId,
+    DynamicExprUpdates, Emit, FieldId, FieldMask, PinnedArcKey, Plan, ScanQuery, ShareId,
 };
 
 use super::leaf::FlatLowerer;
@@ -358,7 +358,7 @@ impl DecodedSegmentCache {
 
     /// Removes `cell` from the shard's in-flight map if it is still the registered flight for `key`.
     fn finish_flight(&self, shard_idx: usize, key: DecodedSegmentKey, cell: &DecodeCell) {
-        let mut guard = self.shards[shard_idx].lock();
+        let mut guard = self.shards[shard_idx].inner.write();
         if guard
             .in_flight
             .get(&key)
@@ -381,7 +381,7 @@ impl DecodedSegmentCache {
         let entry_bytes = usize::try_from(decoded.nbytes())
             .unwrap_or(usize::MAX)
             .max(1);
-        let mut guard = self.shards[shard_idx].lock();
+        let mut guard = self.shards[shard_idx].inner.write();
         if guard
             .in_flight
             .get(&key)
@@ -456,7 +456,12 @@ pub struct PrebuiltZoneStatColumns {
 type CachedZoneStatsEntry = (StructArray, Arc<[ZoneStats]>, Arc<PrebuiltZoneStatColumns>);
 type CachedSlotEntry = (LayoutRef, Option<LayoutRef>);
 type CachedChunkOffsetsEntry = (LayoutRef, Arc<[u64]>);
-type CachedNaturalWindowsEntry = (LayoutRef, Arc<[Range<u64>]>);
+type CachedNaturalWindowsEntry = (
+    LayoutRef,
+    Option<Box<[FieldId]>>,
+    Option<Box<[FieldMask]>>,
+    Arc<[Range<u64>]>,
+);
 type CachedListElementsEntry = (LayoutRef, Option<Arc<ScanQuery>>, Arc<Plan>);
 type CachedZonedAggFnsEntry = (LayoutRef, Arc<[AggregateFnRef]>);
 
@@ -762,19 +767,32 @@ impl VortexSharedState {
         let cols_key = hash_split_cols_key(split_cols);
         let masks_key = hash_field_masks_key(field_masks);
         let key = (layout_ptr, self.max_morsel_rows, cols_key, masks_key);
-        if let Some((cached_layout, windows)) = self.natural_windows.read().get(&key)
+        if let Some((cached_layout, cached_cols, cached_masks, windows)) =
+            self.natural_windows.read().get(&key)
             && Arc::ptr_eq(cached_layout, layout)
+            && cached_cols.as_deref() == split_cols
+            && cached_masks.as_deref() == field_masks
         {
             return Ok(Arc::clone(windows));
         }
         let mut guard = self.natural_windows.write();
-        if let Some((cached_layout, windows)) = guard.get(&key)
+        if let Some((cached_layout, cached_cols, cached_masks, windows)) = guard.get(&key)
             && Arc::ptr_eq(cached_layout, layout)
+            && cached_cols.as_deref() == split_cols
+            && cached_masks.as_deref() == field_masks
         {
             return Ok(Arc::clone(windows));
         }
         let computed: Arc<[Range<u64>]> = Arc::from(compute()?);
-        guard.insert(key, (Arc::clone(layout), Arc::clone(&computed)));
+        guard.insert(
+            key,
+            (
+                Arc::clone(layout),
+                split_cols.map(|c| c.to_vec().into_boxed_slice()),
+                field_masks.map(|m| m.to_vec().into_boxed_slice()),
+                Arc::clone(&computed),
+            ),
+        );
         Ok(computed)
     }
 
