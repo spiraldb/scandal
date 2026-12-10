@@ -8,9 +8,10 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use arrow_array::{
-    ArrayRef as ArrowArrayRef, Int64Array, RecordBatch, RecordBatchOptions, UInt64Array,
+    Array, ArrayRef as ArrowArrayRef, Int64Array, RecordBatch, RecordBatchOptions, UInt64Array,
 };
 use arrow_schema::SchemaRef;
+use datafusion::arrow::buffer::ScalarBuffer;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{DataFusionError, Result as DFResult, Statistics};
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
@@ -28,6 +29,7 @@ use scandal::plan::{Emit, FieldId};
 use scandal::scan::{OrderMode, Scan, ScanOptions};
 use tokio::sync::OnceCell;
 use vortex_array::dtype::DType;
+use vortex_arrow::ArrowSessionExt;
 use vortex_expr::Expression;
 
 use crate::agg_exec::ScandalAggExpr;
@@ -170,16 +172,42 @@ impl ScandalGroupByExec {
     }
 
     async fn init_shared_state(&self) -> DFResult<SharedScanState> {
+        let fallback_schema_dtype = self
+            .source
+            .vortex_session()
+            .arrow()
+            .from_arrow_schema(self.source.table_schema().as_ref())
+            .unwrap_or(DType::Null);
+        let all_aggs_zone_foldable = self.aggs.iter().all(|a| {
+            matches!(
+                a,
+                ScandalAggExpr::CountStar
+                    | ScandalAggExpr::CountCol { .. }
+                    | ScandalAggExpr::Min { .. }
+                    | ScandalAggExpr::Max { .. }
+                    | ScandalAggExpr::Sum { .. }
+            )
+        });
+        let key_is_fixed_width = self
+            .key_col
+            .and_then(|col| {
+                fallback_schema_dtype
+                    .as_struct_fields_opt()
+                    .and_then(|sf| sf.field_by_index(col.0))
+            })
+            .is_some_and(|dt| !matches!(dt, DType::Utf8(_) | DType::Binary(_)));
         let mut zone_cols = Vec::new();
-        for pred in self.source.pushed_predicates() {
-            zone_cols.extend_from_slice(pred.referenced_cols());
+        if key_is_fixed_width
+            && all_aggs_zone_foldable
+            && self.source.pushed_predicates().is_empty()
+        {
+            zone_cols.extend_from_slice(&self.key_referenced_cols);
+            for agg in &self.aggs {
+                agg.collect_referenced_cols(&mut zone_cols);
+            }
+            zone_cols.sort_unstable();
+            zone_cols.dedup();
         }
-        zone_cols.extend_from_slice(&self.key_referenced_cols);
-        for agg in &self.aggs {
-            agg.collect_referenced_cols(&mut zone_cols);
-        }
-        zone_cols.sort_unstable();
-        zone_cols.dedup();
 
         let extra_dict_cols: Vec<FieldId> = self.key_col.into_iter().collect();
 
@@ -480,16 +508,15 @@ fn convert_raw_group_by_record_batch(
                 let target_field = output_schema.field(out_idx);
                 let arr: ArrowArrayRef =
                     if let Some(u64_arr) = cnt_col.as_any().downcast_ref::<UInt64Array>() {
-                        let vals: Vec<i64> = u64_arr
-                            .values()
-                            .iter()
-                            .map(|&v| {
-                                i64::try_from(v).map_err(|_| {
-                                    DataFusionError::Execution(format!("COUNT overflowed i64: {v}"))
-                                })
-                            })
-                            .collect::<DFResult<_>>()?;
-                        Arc::new(Int64Array::from(vals))
+                        if (u64_arr.values().iter().fold(0u64, |a, &v| a | v) >> 63) != 0 {
+                            return Err(DataFusionError::Execution(
+                                "COUNT overflowed i64".to_string(),
+                            ));
+                        }
+                        Arc::new(Int64Array::new(
+                            ScalarBuffer::from(u64_arr.values().inner().clone()),
+                            u64_arr.nulls().cloned(),
+                        ))
                     } else {
                         reconcile_column_array(cnt_col, target_field)?
                     };

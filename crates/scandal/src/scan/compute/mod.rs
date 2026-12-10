@@ -37,11 +37,13 @@ pub(crate) use self::decode::{
 };
 pub(crate) use self::filter::{
     apply_dict_codes_filter, apply_residual_filters_to_decoded, cache_remaining_filter_cols,
-    eval_conjunct_mask, eval_dict_values_mask,
+    compute_live_slots, eval_conjunct_mask, eval_dict_values_mask, should_use_full_span,
 };
+#[cfg(test)]
+pub(crate) use self::lease_state::MAX_DICT_FILTER_CACHE_TOTAL_ENTRIES;
 pub(crate) use self::lease_state::{
-    CachedDictFilter, CachedDictFilterEntry, DictValuesKey, LeaseState, NestedCacheKey,
-    PendingNestedNode, PendingResultCacheMeta, PlanPath, PlanStep, ResolvedListOffsets,
+    CachedDictFilter, DictValuesKey, LeaseState, NestedCacheKey, PendingNestedNode,
+    PendingResultCacheMeta, PlanPath, PlanStep, ResolvedListOffsets, ShardedDictFilterCache,
     SharedDictFilterCache,
 };
 pub(crate) use self::lists::{resolve_ready_lists, resolve_ready_lists_at_plan_path};
@@ -54,8 +56,6 @@ pub(crate) use self::rows::{
     peel_dict_plan, plan_dtype, resolve_path_in_plan, resolve_path_in_struct_ref, shift_rows_left,
     slice_and_shift_rows, step_list_element_masks, subset_positional_mask,
 };
-
-pub(crate) const MAX_DICT_FILTER_CACHE_ENTRIES: usize = 64;
 
 /// Result of one non-blocking planning step (`Worker::poll()`).
 ///
@@ -249,6 +249,7 @@ pub(crate) enum ComputeKind {
         root_validity_plan: Option<Arc<Plan>>,
         filter_fields: Vec<(FieldId, Arc<Plan>, Vec<FieldMask>)>,
         col_needs_full: Vec<bool>,
+        use_full_span: bool,
         kv_store_meta: Option<PendingResultCacheMeta>,
     },
     DictValues {

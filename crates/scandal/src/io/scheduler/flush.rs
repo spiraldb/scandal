@@ -11,7 +11,7 @@ use crate::budget::DetachPolicy;
 use crate::io::object::ObjectId;
 use crate::io::scope::IoScope;
 use crate::io::session::{CompletionSink, IoSession};
-use crate::io::types::{ByteRead, IoIntent, MemoryPlacement};
+use crate::io::types::{ByteRead, IoIntent, MemoryPlacement, Priority};
 
 use super::IoScheduler;
 use super::demand::{Demand, DemandEntry, DemandKey, EntryState, FetchWaiter, ImmediateHit};
@@ -36,7 +36,7 @@ impl IoScheduler {
 
         // 1. Process staged releases grouped by consecutive `ObjectId`.
         if !session.releasing.is_empty() {
-            let reg = self.registry.read();
+            let shards = self.shards.load();
             let mut r_idx = 0;
             while r_idx < session.releasing.len() {
                 let obj = session.releasing[r_idx].0.object;
@@ -44,18 +44,23 @@ impl IoScheduler {
                 while r_idx < session.releasing.len() && session.releasing[r_idx].0.object == obj {
                     r_idx += 1;
                 }
-                if let Some(shard) = reg.by_id.get(&obj) {
-                    let mut demand = shard.demand.lock();
+                if let Some(shard) = shards.get(obj.0 as usize).and_then(|s| s.as_ref()) {
                     let mut released_held_bytes = 0usize;
                     let mut any_removed_held = false;
                     for &(target, placement) in &session.releasing[run_start..r_idx] {
+                        let sub_idx = shard.sub_shard_for_read(target.read);
+                        let mut demand = shard.sub_shards[sub_idx].demand.lock();
+                        if demand.object_len.is_none()
+                            && let Some(len) = shard.object_len()
+                        {
+                            demand.object_len = Some(len);
+                        }
                         let norm = demand.normalize_read(target.read);
                         let (removed_held, freed_host) =
                             Self::release_scope_on_entry(&mut demand, (norm, placement), scope_id);
                         any_removed_held |= removed_held;
                         released_held_bytes = released_held_bytes.saturating_add(freed_host);
                     }
-                    drop(demand);
                     if released_held_bytes > 0 {
                         self.held_host_bytes
                             .0
@@ -81,22 +86,30 @@ impl IoScheduler {
                     .flushed_fetches
                     .fetch_add(fetch_cnt, Ordering::Release);
             }
-            let reg = self.registry.read();
+            let shards = self.shards.load();
             let mut immediate_hits: SmallVec<[ImmediateHit; 4]> = SmallVec::new();
             let mut touched_this_flush: SmallVec<[ObjectId; 4]> = SmallVec::new();
             let mut idx = 0;
 
             while idx < session.flushing.len() {
                 let obj_id = session.flushing[idx].0.target.object;
+                let shard_opt = shards.get(obj_id.0 as usize).and_then(|s| s.as_ref());
+                let sub_idx = shard_opt
+                    .map(|s| s.sub_shard_for_read(session.flushing[idx].0.target.read))
+                    .unwrap_or(0);
                 let run_start = idx;
                 while idx < session.flushing.len()
                     && session.flushing[idx].0.target.object == obj_id
+                    && shard_opt
+                        .map(|s| s.sub_shard_for_read(session.flushing[idx].0.target.read))
+                        .unwrap_or(0)
+                        == sub_idx
                 {
                     idx += 1;
                 }
                 let run_end = idx;
 
-                let Some(shard) = reg.by_id.get(&obj_id) else {
+                let Some(shard) = shard_opt else {
                     for (req, batch_opt) in session.flushing[run_start..run_end].iter_mut() {
                         if req.intent.delivers_completion() {
                             immediate_hits.push((
@@ -118,7 +131,12 @@ impl IoScheduler {
 
                 let mut shard_has_seeds = false;
                 {
-                    let mut demand = shard.demand.lock();
+                    let mut demand = shard.sub_shards[sub_idx].demand.lock();
+                    if demand.object_len.is_none()
+                        && let Some(len) = shard.object_len()
+                    {
+                        demand.object_len = Some(len);
+                    }
                     let run_len = run_end - run_start;
                     let has_coalesce = shard.spec.coalesce.is_some();
                     demand.entries.reserve(run_len);
@@ -339,11 +357,20 @@ impl IoScheduler {
                             );
                         }
                     }
+                    shard.update_seed_masks(
+                        sub_idx,
+                        demand.has_seeds(),
+                        !demand.seeds[Priority::Pioneer as usize].is_empty(),
+                    );
                 }
 
                 if shard_has_seeds {
-                    self.enqueue_formable(shard);
+                    self.enqueue_formable(shard, sub_idx);
                     newly_formable = true;
+                    let key = (obj_id, sub_idx as u8);
+                    if !session.dirty_shards.contains(&key) {
+                        session.dirty_shards.push(key);
+                    }
                 }
             }
 

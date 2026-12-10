@@ -28,6 +28,7 @@ use scandal_vortex::VortexQueryPlan;
 use scandal_vortex::VortexSharedState;
 use scandal_vortex::selection_to_deletes;
 use vortex::array::ArrayRef;
+use vortex::array::ExecutionCtx;
 use vortex::dtype::DType;
 use vortex::error::VortexResult;
 use vortex::file::VortexFile;
@@ -45,6 +46,7 @@ use crate::native_io::WorkerWaitState;
 /// drop so extra DuckDB threads stop joining as soon as all frontier units are covered.
 pub struct V3WorkerHandle {
     worker: Worker,
+    exec_ctx: ExecutionCtx,
     wait_state: WorkerWaitState,
     pending_claim: Option<Arc<AtomicUsize>>,
 }
@@ -52,7 +54,15 @@ pub struct V3WorkerHandle {
 /// A per-thread worker handle for [`V3TableScan`] with reusable waker state.
 pub(crate) struct V3TableWorker {
     worker: Worker,
+    exec_ctx: ExecutionCtx,
     wait_state: WorkerWaitState,
+}
+
+impl V3TableWorker {
+    /// Takes this worker's accumulated `Emit::Aggregate` state when the scan finishes.
+    pub(crate) fn take_agg_state(&mut self) -> ScanAggState {
+        self.worker.take_agg_state()
+    }
 }
 
 impl V3WorkerHandle {
@@ -231,7 +241,12 @@ impl V3FileScan {
         let registered_object = io.register_object(spec);
         let object_id = registered_object.id();
 
-        let shared_state = Arc::new(VortexSharedState::new().with_defer_canonical(true));
+        let max_workers = max_threads.max(1);
+        let shared_state = Arc::new(
+            VortexSharedState::new()
+                .with_defer_canonical(true)
+                .with_expected_workers(max_workers),
+        );
         let canonical_slots = Arc::clone(shared_state.canonical_slots());
         let row_idx_offset = active_range.start;
         let is_full_file = active_range.start == 0
@@ -261,7 +276,6 @@ impl V3FileScan {
         }
 
         let has_lazy = contains_lazy(&plan);
-        let max_workers = max_threads.max(1);
         let initial_unit_hint = if total_rows == 0 {
             0
         } else {
@@ -374,6 +388,7 @@ impl V3FileScan {
 
         Some(V3WorkerHandle {
             worker: self.scan.worker(),
+            exec_ctx: ExecutionCtx::new(SESSION.clone()),
             wait_state: WorkerWaitState::default(),
             pending_claim: Some(Arc::clone(&self.pending_claimers)),
         })
@@ -398,9 +413,12 @@ impl V3FileScan {
         handle: &mut V3WorkerHandle,
         waiting: Waiting<'_>,
     ) -> Polled<VortexResult<ArrayRef>> {
-        let polled = self
-            .io
-            .step_worker(&mut handle.worker, &mut handle.wait_state, waiting);
+        let polled = self.io.step_worker(
+            &mut handle.worker,
+            &mut handle.exec_ctx,
+            &mut handle.wait_state,
+            waiting,
+        );
         handle.mark_claimed();
         match &polled {
             Polled::Ready(Some(Ok(array))) => {
@@ -410,6 +428,7 @@ impl V3FileScan {
             }
             Polled::Ready(None) => {
                 self.exhausted.store(true, Ordering::Release);
+                scandal_parquet::pages::trim_thread_local_page_caches();
             }
             Polled::Ready(Some(Err(_))) | Polled::Blocked(_) => {}
         }
@@ -427,6 +446,7 @@ pub(crate) struct V3TableScan {
     peak_units: AtomicUsize,
     completed_batches: AtomicUsize,
     max_progress_bps: AtomicUsize,
+    exhausted: AtomicBool,
 }
 
 impl Drop for V3TableScan {
@@ -474,6 +494,7 @@ impl V3TableScan {
             peak_units: AtomicUsize::new(initial_units),
             completed_batches: AtomicUsize::new(0),
             max_progress_bps: AtomicUsize::new(0),
+            exhausted: AtomicBool::new(false),
         }
     }
 
@@ -481,6 +502,7 @@ impl V3TableScan {
     pub(crate) fn worker(&self) -> V3TableWorker {
         V3TableWorker {
             worker: self.scan.worker(),
+            exec_ctx: ExecutionCtx::new(SESSION.clone()),
             wait_state: WorkerWaitState::default(),
         }
     }
@@ -492,32 +514,37 @@ impl V3TableScan {
         worker: &mut V3TableWorker,
         waiting: Waiting<'_>,
     ) -> Polled<VortexResult<ArrayRef>> {
-        let polled = self
-            .io
-            .step_worker(&mut worker.worker, &mut worker.wait_state, waiting);
-        if matches!(polled, Polled::Ready(Some(Ok(_)))) {
-            self.completed_batches.fetch_add(1, Ordering::Relaxed);
+        let polled = self.io.step_worker(
+            &mut worker.worker,
+            &mut worker.exec_ctx,
+            &mut worker.wait_state,
+            waiting,
+        );
+        match &polled {
+            Polled::Ready(Some(Ok(_))) => {
+                self.completed_batches.fetch_add(1, Ordering::Relaxed);
+            }
+            Polled::Ready(None) => {
+                self.exhausted.store(true, Ordering::Relaxed);
+            }
+            _ => {}
         }
         polled
     }
 
-    /// Monotonic approximate progress percentage (`0.0..=100.0`) accounting for lazy file
-    /// expansion into multi-chunk `Plan::Sequence` runs.
+    /// Lock-free monotonic approximate progress percentage (`0.0..=100.0`).
     pub(crate) fn progress(&self) -> f64 {
-        if self.scan.is_exhausted() {
-            self.max_progress_bps.store(10_000, Ordering::Relaxed);
+        if self.exhausted.load(Ordering::Relaxed) {
             return 100.0;
         }
-        let remaining = self.scan.unclaimed_work();
         let completed = self.completed_batches.load(Ordering::Relaxed);
-        let discovered = completed.saturating_add(remaining).max(self.initial_units);
         let total = self
             .peak_units
-            .fetch_max(discovered, Ordering::Relaxed)
-            .max(discovered)
+            .fetch_max(completed.saturating_add(1), Ordering::Relaxed)
+            .max(self.initial_units)
+            .max(completed.saturating_add(1))
             .max(1);
-        let claimed = total.saturating_sub(remaining);
-        let bps_u128 = ((claimed as u128).saturating_mul(10_000) / (total as u128)).min(9_999);
+        let bps_u128 = ((completed as u128).saturating_mul(10_000) / (total as u128)).min(9_999);
         let bps = usize::try_from(bps_u128).unwrap_or(9_999);
         let high_water = self
             .max_progress_bps
@@ -587,7 +614,12 @@ mod tests {
     struct LocalFileReader;
 
     impl ObjectReader for LocalFileReader {
-        fn read(&self, location: &str, read: ByteRead) -> VortexResult<ReadResult> {
+        fn read(
+            &self,
+            _object_id: scandal::io::ObjectId,
+            location: &str,
+            read: ByteRead,
+        ) -> VortexResult<ReadResult> {
             read_with(
                 read,
                 || Ok(fs::metadata(location)?.len()),

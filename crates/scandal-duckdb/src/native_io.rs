@@ -26,6 +26,7 @@ use std::pin::pin;
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::LazyLock;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::task::Context;
@@ -46,6 +47,7 @@ use scandal::io::ReadResult;
 use scandal::scan::DriveStep;
 use scandal::scan::InlineExecutor;
 use scandal::scan::Worker;
+use scandal::sync::WaitQueue;
 use vortex::array::ArrayRef;
 use vortex::array::ExecutionCtx;
 use vortex::array::buffer::BufferHandle;
@@ -60,13 +62,28 @@ use vortex_utils::aliases::hash_map::HashMap;
 pub(crate) use self::file_system::DuckDbFileSystem;
 use crate::cpp;
 
+/// Outcome of [`DuckDbIo::try_drain_or_defer`].
+enum DrainOutcome<T> {
+    PerformedInline,
+    Blocked(Polled<T>),
+    Empty,
+}
+
 /// How many reads one blocked scan hands DuckDB at most.
 const MAX_READ_TASKS: usize = 64;
 
-/// Reads byte ranges of objects by location.
+/// Maximum number of additional formable reads a remote `DuckDbReadTask` drains after its own.
+const MAX_CHAINED_READS: usize = 4;
+
+fn is_local_location(location: &str) -> bool {
+    !location.contains("://") || location.starts_with("file://")
+}
+
+/// Reads byte ranges of objects by id and location.
 pub(crate) trait ObjectReader: Send + Sync {
-    /// Performs `read` of the object at `location`. A `Suffix` result carries the object's length.
-    fn read(&self, location: &str, read: ByteRead) -> VortexResult<ReadResult>;
+    /// Performs `read` of `object_id` at `location`. A `Suffix` result carries the object's length.
+    fn read(&self, object_id: ObjectId, location: &str, read: ByteRead)
+    -> VortexResult<ReadResult>;
 }
 
 /// Reads an object through positional reads of a handle that knows the object's length.
@@ -111,6 +128,8 @@ pub(crate) fn read_with(
 pub(crate) struct NativeIoStats {
     /// Reads performed.
     pub reads: AtomicU64,
+    /// Local reads executed synchronously inline on the calling DuckDB worker thread.
+    pub inline_reads: AtomicU64,
     /// Reads performed on a thread other than the one that stepped the worker.
     pub reads_elsewhere: AtomicU64,
     /// Scans that returned `BLOCKED` with read tasks.
@@ -250,11 +269,19 @@ pub(crate) struct WorkerWaitState {
 
 impl WorkerWaitState {
     fn park_waker(&mut self) -> (&Arc<ParkWaker>, &Waker) {
-        let (waker_inner, waker) = self.park_waker.get_or_insert_with(|| {
+        let needs_fresh = self
+            .park_waker
+            .as_ref()
+            .is_none_or(|(inner, _)| Arc::strong_count(inner) > 2);
+        if needs_fresh {
             let inner = Arc::new(ParkWaker::default());
             let waker = Waker::from(Arc::clone(&inner));
-            (inner, waker)
-        });
+            self.park_waker = Some((inner, waker));
+        }
+        let (waker_inner, waker) = self
+            .park_waker
+            .as_ref()
+            .vortex_expect("park_waker just initialized");
         waker_inner.reset();
         (waker_inner, waker)
     }
@@ -289,6 +316,8 @@ struct Inner {
     scheduler: Arc<IoScheduler>,
     reader: Arc<dyn ObjectReader>,
     registered_refs: Mutex<HashMap<ObjectId, usize>>,
+    has_remote_objects: AtomicBool,
+    io_progress: WaitQueue,
 }
 
 /// RAII lease on an [`ObjectId`] registered with [`DuckDbIo`]'s [`IoScheduler`].
@@ -352,6 +381,8 @@ impl DuckDbIo {
             scheduler,
             reader,
             registered_refs: Mutex::default(),
+            has_remote_objects: AtomicBool::new(false),
+            io_progress: WaitQueue::new(),
         }))
     }
 
@@ -363,6 +394,9 @@ impl DuckDbIo {
     /// Registers `spec` with the query's [`IoScheduler`], returning an RAII [`RegisteredObject`]
     /// that unregisters the object once all scans referencing it have dropped.
     pub(crate) fn register_object(&self, spec: ObjectSpec) -> RegisteredObject {
+        if !is_local_location(&spec.identity.location) {
+            self.0.has_remote_objects.store(true, Ordering::Relaxed);
+        }
         let object_id = self.0.scheduler.register(spec);
         let mut refs = self.0.registered_refs.lock();
         *refs.entry(object_id).or_insert(0) += 1;
@@ -379,26 +413,46 @@ impl DuckDbIo {
     pub(crate) fn step_worker(
         &self,
         worker: &mut Worker,
+        exec_ctx: &mut ExecutionCtx,
         wait_state: &mut WorkerWaitState,
         waiting: Waiting<'_>,
     ) -> Polled<VortexResult<ArrayRef>> {
-        let mut exec_ctx = ExecutionCtx::new(crate::SESSION.clone());
         loop {
-            match worker.drive(&mut exec_ctx, &mut InlineExecutor) {
+            match worker.drive(exec_ctx, &mut InlineExecutor) {
                 Ok(DriveStep::Batch(array)) => return Polled::Ready(Some(Ok(array))),
                 Ok(DriveStep::Done) => return Polled::Ready(None),
                 Err(err) => return Polled::Ready(Some(Err(err))),
                 Ok(DriveStep::Blocked(waiter)) => {
-                    if let Some(reads) = self.blocked_on_reads() {
+                    match self.try_drain_or_defer(worker.session_id()) {
+                        DrainOutcome::PerformedInline => continue,
+                        DrainOutcome::Blocked(polled) => return polled,
+                        DrainOutcome::Empty => {}
+                    }
+                    if !self.0.has_remote_objects.load(Ordering::Relaxed) {
+                        if self.perform_next() {
+                            continue;
+                        }
+                    } else if let Some(reads) = self.blocked_on_reads() {
                         return reads;
                     }
+                    let progress_waiter = self.0.io_progress.waiter();
+                    let budget_waiter = self.0.scheduler.budget().map(|b| b.waiter());
                     match waiting {
                         Waiting::Park(task) => {
                             let (park_waker, waker) = wait_state.park_waker();
-                            if waiter.register(waker.clone()) {
+                            let woken = waiter.register(waker.clone())
+                                || progress_waiter.register(waker.clone())
+                                || budget_waiter
+                                    .as_ref()
+                                    .is_some_and(|bw| bw.register(waker.clone()));
+                            if woken {
                                 continue;
                             }
-                            if let Some(reads) = self.blocked_on_reads() {
+                            if !self.0.has_remote_objects.load(Ordering::Relaxed) {
+                                if self.perform_next() {
+                                    continue;
+                                }
+                            } else if let Some(reads) = self.blocked_on_reads() {
                                 return reads;
                             }
                             if park_waker.park(task) {
@@ -408,10 +462,19 @@ impl DuckDbIo {
                         }
                         Waiting::Block => {
                             let (latch, waker) = wait_state.latch();
-                            if waiter.register(waker.clone()) {
+                            let woken = waiter.register(waker.clone())
+                                || progress_waiter.register(waker.clone())
+                                || budget_waiter
+                                    .as_ref()
+                                    .is_some_and(|bw| bw.register(waker.clone()));
+                            if woken {
                                 continue;
                             }
-                            if let Some(reads) = self.blocked_on_reads() {
+                            if !self.0.has_remote_objects.load(Ordering::Relaxed) {
+                                if self.perform_next() {
+                                    continue;
+                                }
+                            } else if let Some(reads) = self.blocked_on_reads() {
                                 return reads;
                             }
                             NATIVE_IO_STATS
@@ -429,8 +492,53 @@ impl DuckDbIo {
         }
     }
 
+    /// Drains formable reads belonging to `session_id`.
+    ///
+    /// Local-filesystem reads are executed synchronously inline on the calling DuckDB worker
+    /// thread (`DrainOutcome::PerformedInline`). Remote VFS reads are wrapped in [`DuckDbReadTask`]
+    /// so DuckDB executes them on its async task pool (`DrainOutcome::Blocked`).
+    fn try_drain_or_defer<T>(&self, session_id: scandal::io::SessionId) -> DrainOutcome<T> {
+        let mut reads = Vec::with_capacity(8);
+        self.0
+            .scheduler
+            .take_reads_for_session(session_id, MAX_READ_TASKS, &mut reads);
+        if reads.is_empty() {
+            return DrainOutcome::Empty;
+        }
+        if reads
+            .iter()
+            .all(|r| is_local_location(&r.identity.location))
+        {
+            if cfg!(test) {
+                NATIVE_IO_STATS
+                    .inline_reads
+                    .fetch_add(reads.len() as u64, Ordering::Relaxed);
+            }
+            for read in reads {
+                self.perform(read);
+            }
+            return DrainOutcome::PerformedInline;
+        }
+        let origin = thread::current().id();
+        let tasks: Vec<DuckDbReadTask> = reads
+            .into_iter()
+            .map(|read| DuckDbReadTask {
+                read: Some(read),
+                io: self.clone(),
+                origin,
+            })
+            .collect();
+        NATIVE_IO_STATS
+            .blocked_on_reads
+            .fetch_add(1, Ordering::Relaxed);
+        DrainOutcome::Blocked(Polled::Blocked(IoWait::Reads(tasks)))
+    }
+
     /// The read tasks of a blocked worker, if the scheduler can form any.
     fn blocked_on_reads<T>(&self) -> Option<Polled<T>> {
+        if !self.0.has_remote_objects.load(Ordering::Relaxed) {
+            return None;
+        }
         let reads = self.take_tasks(MAX_READ_TASKS);
         if reads.is_empty() {
             return None;
@@ -489,16 +597,23 @@ impl DuckDbIo {
 
     /// Performs `read` and completes it. A reader that panics fails the read.
     fn perform(&self, read: PhysicalRead) {
-        NATIVE_IO_STATS.reads.fetch_add(1, Ordering::Relaxed);
+        if cfg!(test) {
+            NATIVE_IO_STATS.reads.fetch_add(1, Ordering::Relaxed);
+        }
         let location = &read.identity.location;
-        let result = catch_unwind(AssertUnwindSafe(|| self.0.reader.read(location, read.read)))
-            .unwrap_or_else(|panic| {
-                Err(vortex_err!(
-                    "reading {location} panicked: {}",
-                    panic_message(&*panic)
-                ))
-            });
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            self.0.reader.read(read.object, location, read.read)
+        }))
+        .unwrap_or_else(|panic| {
+            Err(vortex_err!(
+                "reading {location} panicked: {}",
+                panic_message(&*panic)
+            ))
+        });
         self.0.scheduler.complete(read.id, result.map_err(Arc::new));
+        if self.0.io_progress.waiter_count() > 0 {
+            let _ = self.0.io_progress.notify_all();
+        }
     }
 }
 
@@ -530,7 +645,11 @@ impl DuckDbReadTask {
                 .fetch_add(1, Ordering::Relaxed);
         }
         self.io.perform(read);
-        while self.io.perform_next() {}
+        for _ in 0..MAX_CHAINED_READS {
+            if !self.io.perform_next() {
+                break;
+            }
+        }
     }
 }
 
@@ -543,6 +662,7 @@ impl Drop for DuckDbReadTask {
                     "DuckDB dropped the read's task before running it"
                 ))),
             );
+            let _ = self.io.0.io_progress.notify_all();
         }
     }
 }

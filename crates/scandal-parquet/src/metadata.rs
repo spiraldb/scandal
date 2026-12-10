@@ -899,6 +899,33 @@ impl ParquetMetadataLoader {
         io: &mut IoCx<'_>,
     ) -> VortexResult<(Arc<ParquetMetaData>, ParquetSchemaMap, Vec<usize>)> {
         let (base_meta, cached_tail) = self.load_footer_with_tail(io).await?;
+        self.load_pruned_from_footer(
+            base_meta,
+            cached_tail,
+            cols,
+            conjuncts,
+            extra_indexed_cols,
+            load_offset_index,
+            session,
+            io,
+        )
+        .await
+    }
+
+    /// Runs selective `ColumnIndex`/`OffsetIndex` loading and row-group pruning using an already
+    /// parsed `base_meta` footer, avoiding a duplicate footer read/Thrift parse.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn load_pruned_from_footer(
+        &self,
+        base_meta: Arc<ParquetMetaData>,
+        cached_tail: Option<(Range<u64>, Bytes)>,
+        cols: &ColMask,
+        conjuncts: &[CompiledConjunct],
+        extra_indexed_cols: &[FieldId],
+        load_offset_index: bool,
+        session: &VortexSession,
+        io: &mut IoCx<'_>,
+    ) -> VortexResult<(Arc<ParquetMetaData>, ParquetSchemaMap, Vec<usize>)> {
         let resolved_proj_roots: Option<Vec<FieldId>> = if cols.is_all() {
             None
         } else if let Some(proj_ids) = cols.indices() {
@@ -1003,6 +1030,34 @@ impl ParquetMetadataLoader {
         offset_leaves.sort_unstable();
         offset_leaves.dedup();
 
+        if filter_leaves.is_empty() && offset_leaves.is_empty() {
+            return Ok((base_meta, schema_map, surviving_rgs));
+        }
+
+        if conjuncts.is_empty() && extra_indexed_cols.is_empty() {
+            let col_ids;
+            let referenced_cols = match cols.indices() {
+                Some(ids) => ids,
+                None => {
+                    col_ids = (0..parquet_schema.num_columns())
+                        .map(FieldId)
+                        .collect::<Vec<_>>();
+                    &col_ids
+                }
+            };
+            if surviving_rgs.len() >= ParquetPlanBuilder::DEFAULT_EXPECTED_WORKERS.clamp(16, 64)
+                && ParquetPlanBuilder::can_skip_offset_index(
+                    &base_meta,
+                    &schema_map,
+                    referenced_cols,
+                    ParquetPlanBuilder::DEFAULT_EXPECTED_WORKERS,
+                    false,
+                )
+            {
+                return Ok((base_meta, schema_map, surviving_rgs));
+            }
+        }
+
         let enriched = self
             .load_page_indexes_with_tail(
                 Arc::clone(&base_meta),
@@ -1025,11 +1080,13 @@ pub struct ParquetLazyFileNode {
     object_id: ObjectId,
     /// `None` until the object's length is known; resolved on expansion.
     loader: Option<ParquetMetadataLoader>,
+    preloaded_footer: Option<Arc<ParquetMetaData>>,
     object_identity: Option<ObjectIdentity>,
     row_count: u64,
     dtype: DType,
     conjuncts: Arc<[CompiledConjunct]>,
     session: VortexSession,
+    expected_workers: usize,
 }
 
 impl ParquetLazyFileNode {
@@ -1045,11 +1102,39 @@ impl ParquetLazyFileNode {
         Self {
             object_id: loader.object_id,
             loader: Some(loader),
+            preloaded_footer: None,
             object_identity: None,
             row_count,
             dtype,
             conjuncts,
             session,
+            expected_workers: ParquetPlanBuilder::DEFAULT_EXPECTED_WORKERS,
+        }
+    }
+
+    /// Creates a `ParquetLazyFileNode` with an already-parsed footer, skipping the footer I/O
+    /// and Thrift parse during expansion while still loading `ColumnIndex`/`OffsetIndex` and
+    /// pruning row groups.
+    #[must_use]
+    pub fn with_preloaded_footer(
+        object_id: ObjectId,
+        file_len: u64,
+        metadata: Arc<ParquetMetaData>,
+        row_count: u64,
+        dtype: DType,
+        conjuncts: Arc<[CompiledConjunct]>,
+        session: VortexSession,
+    ) -> Self {
+        Self {
+            object_id,
+            loader: Some(ParquetMetadataLoader::new(object_id, file_len)),
+            preloaded_footer: Some(metadata),
+            object_identity: None,
+            row_count,
+            dtype,
+            conjuncts,
+            session,
+            expected_workers: ParquetPlanBuilder::DEFAULT_EXPECTED_WORKERS,
         }
     }
 
@@ -1066,11 +1151,13 @@ impl ParquetLazyFileNode {
         Self {
             object_id,
             loader: None,
+            preloaded_footer: None,
             object_identity: None,
             row_count: 0,
             dtype,
             conjuncts,
             session,
+            expected_workers: ParquetPlanBuilder::DEFAULT_EXPECTED_WORKERS,
         }
     }
 
@@ -1085,6 +1172,17 @@ impl ParquetLazyFileNode {
     #[must_use]
     pub fn with_object_identity_opt(mut self, identity: Option<ObjectIdentity>) -> Self {
         self.object_identity = identity;
+        self
+    }
+
+    /// Sets the expected worker count used for row-group splitting during expansion.
+    #[must_use]
+    pub const fn with_expected_workers(mut self, expected_workers: usize) -> Self {
+        self.expected_workers = if expected_workers == 0 {
+            1
+        } else {
+            expected_workers
+        };
         self
     }
 }
@@ -1115,16 +1213,21 @@ impl LazyNode for ParquetLazyFileNode {
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         let masks = &query.field_masks;
-        let cols = if masks.iter().any(scandal::plan::FieldMask::matches_all) {
-            ColMask::all()
+        let (cols, dynamic_zone_cols) = if masks.iter().any(scandal::plan::FieldMask::matches_all) {
+            (ColMask::all(), Vec::new())
         } else {
             let root_ids: Vec<FieldId> =
                 scandal::plan::FieldMaskOps::resolve_struct_indices(&self.dtype, masks)
                     .into_iter()
                     .map(FieldId)
                     .collect();
+            let dynamic_zone_cols = if self.conjuncts.is_empty() {
+                root_ids.clone()
+            } else {
+                Vec::new()
+            };
             // Preserve nested `FieldMask`s on `ColMask` while keeping `indices()` populated for `selective_roots`!
-            if masks.iter().all(|m| match m {
+            let col_mask = if masks.iter().all(|m| match m {
                 scandal::plan::FieldMask::All => true,
                 scandal::plan::FieldMask::Prefix(fp) | scandal::plan::FieldMask::Exact(fp) => {
                     fp.parts().len() <= 1
@@ -1133,7 +1236,8 @@ impl LazyNode for ParquetLazyFileNode {
                 ColMask::from_indices(root_ids)
             } else {
                 ColMask::from_masks(masks.to_vec())
-            }
+            };
+            (col_mask, dynamic_zone_cols)
         };
         let scheduler = Arc::clone(io.scheduler());
         Box::pin(async move {
@@ -1144,9 +1248,25 @@ impl LazyNode for ParquetLazyFileNode {
                 Some(loader) => loader.clone(),
                 None => ParquetMetadataLoader::resolve(self.object_id, &mut sub_io).await?,
             };
-            let (meta, schema_map, surviving_rgs) = loader
-                .load_pruned(&cols, &self.conjuncts, &self.session, &mut sub_io)
-                .await?;
+            let (meta, schema_map, surviving_rgs) = if let Some(preloaded) = &self.preloaded_footer
+            {
+                loader
+                    .load_pruned_from_footer(
+                        Arc::clone(preloaded),
+                        None,
+                        &cols,
+                        &self.conjuncts,
+                        &[],
+                        true,
+                        &self.session,
+                        &mut sub_io,
+                    )
+                    .await?
+            } else {
+                loader
+                    .load_pruned(&cols, &self.conjuncts, &self.session, &mut sub_io)
+                    .await?
+            };
             // A listed file's schema was taken from another file: hold it to that schema.
             if self.loader.is_none() {
                 vortex_ensure!(
@@ -1166,6 +1286,9 @@ impl LazyNode for ParquetLazyFileNode {
                 .with_file_len(loader.file_len)
                 .with_surviving_row_groups(surviving_rgs)
                 .with_conjuncts(self.conjuncts.to_vec())
+                .with_projected_cols(cols)
+                .with_dynamic_zone_cols(dynamic_zone_cols)
+                .with_expected_workers(self.expected_workers)
                 .build_pruned_with_schema_map(meta, schema_map, &mut sub_io)
                 .await
         })

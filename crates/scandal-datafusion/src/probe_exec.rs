@@ -344,8 +344,8 @@ impl ScandalSortedProbeExec {
 
         let src_cfg = self.probe_source.config();
         let storage = self.probe_source.storage();
-        let effective_limits = if src_cfg.io_limits != IoLimits::default() {
-            src_cfg.io_limits
+        let effective_limits = if let Some(limits) = src_cfg.io_limits {
+            limits
         } else if storage.is_local() {
             IoLimits::unlimited()
         } else {
@@ -354,7 +354,7 @@ impl ScandalSortedProbeExec {
                 let bdp_bytes = (nfiles.min(32) * 32 * 1024 * 1024).max(128 * 1024 * 1024);
                 IoLimits::new(bdp_bytes, 192)
             } else {
-                src_cfg.io_limits
+                IoLimits::default()
             }
         };
         let scheduler = Arc::new(IoScheduler::new(effective_limits, src_cfg.build_budget()));

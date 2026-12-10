@@ -4,7 +4,6 @@ pub mod agg;
 pub mod canonical_slots;
 pub mod chunking;
 pub mod col_cache;
-pub mod list_pack;
 pub mod runner;
 pub mod state;
 
@@ -15,9 +14,8 @@ pub use agg::{
 pub use canonical_slots::{CanonicalSlots, DictShortCircuit};
 pub use chunking::ChunkPlanner;
 pub use col_cache::ColumnCache;
-pub use list_pack::ListPack;
-pub use runner::{ConjunctEwmaTable, MorselRunner};
-pub use state::{ListReadState, ListRegime, MorselState};
+pub use runner::ConjunctEwmaTable;
+pub use state::{ListReadState, ListRegime};
 
 #[cfg(test)]
 mod tests {

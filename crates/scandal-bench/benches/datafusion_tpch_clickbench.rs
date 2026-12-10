@@ -59,6 +59,7 @@ use scandal_bench::tpch_gen::{SqlBenchDatasets, SqlDatasetGen, TableFiles, tpch_
 use scandal_bench::{ThrottledMetrics, ThrottledObjectStore};
 use scandal_datafusion::{
     ScandalExec, ScandalFormat, ScandalObjectEntry, ScandalTableConfig, ScandalTableProvider,
+    SessionStateBuilderExt,
 };
 use vortex::VortexSessionDefault;
 use vortex_datafusion::{VortexFormat, VortexFormatFactory};
@@ -229,7 +230,9 @@ enum EngineVariant {
     DfParquet,
     VortexDf,
     ScandalParquet,
+    ScandalParquetOpt,
     ScandalVortex,
+    ScandalVortexOpt,
 }
 
 impl EngineVariant {
@@ -238,8 +241,14 @@ impl EngineVariant {
             Self::DfParquet => "df-parquet",
             Self::VortexDf => "vortex-datafusion",
             Self::ScandalParquet => "scandal-df-pq",
+            Self::ScandalParquetOpt => "scandal-df-pq+opt",
             Self::ScandalVortex => "scandal-df-vx",
+            Self::ScandalVortexOpt => "scandal-df-vx+opt",
         }
+    }
+
+    const fn uses_opt_rules(self) -> bool {
+        matches!(self, Self::ScandalParquetOpt | Self::ScandalVortexOpt)
     }
 }
 
@@ -336,6 +345,14 @@ const CLICKBENCH_QUERIES: &[SqlQuerySpec] = &[
         sql: "SELECT COUNT(*) AS c FROM hits WHERE adv_engine_id <> 0",
     },
     SqlQuerySpec {
+        id: "CB-Q2",
+        sql: "SELECT SUM(adv_engine_id) AS s, COUNT(*) AS c, AVG(region_id) AS a FROM hits",
+    },
+    SqlQuerySpec {
+        id: "CB-Q6",
+        sql: "SELECT MIN(event_date) AS lo, MAX(event_date) AS hi FROM hits",
+    },
+    SqlQuerySpec {
         id: "CB-Q20",
         sql: "SELECT COUNT(*) AS c FROM hits WHERE url LIKE '%google%'",
     },
@@ -355,6 +372,16 @@ const CLICKBENCH_QUERIES: &[SqlQuerySpec] = &[
         ",
     },
     SqlQuerySpec {
+        id: "CB-Q24",
+        sql: "
+            SELECT watch_id, event_time, url
+            FROM hits
+            WHERE search_phrase <> ''
+            ORDER BY event_time ASC, watch_id ASC
+            LIMIT 10
+        ",
+    },
+    SqlQuerySpec {
         id: "CB-Q29",
         sql: "
             SELECT
@@ -363,6 +390,18 @@ const CLICKBENCH_QUERIES: &[SqlQuerySpec] = &[
             FROM hits
             GROUP BY user_id
             ORDER BY c DESC, user_id ASC
+            LIMIT 10
+        ",
+    },
+    SqlQuerySpec {
+        id: "CB-Q33",
+        sql: "
+            SELECT
+                url,
+                COUNT(*) AS c
+            FROM hits
+            GROUP BY url
+            ORDER BY c DESC, url ASC
             LIMIT 10
         ",
     },
@@ -605,13 +644,16 @@ fn main() -> BenchResult {
             EngineVariant::DfParquet,
             EngineVariant::VortexDf,
             EngineVariant::ScandalVortex,
+            EngineVariant::ScandalVortexOpt,
         ]
     } else {
         vec![
             EngineVariant::DfParquet,
             EngineVariant::VortexDf,
             EngineVariant::ScandalParquet,
+            EngineVariant::ScandalParquetOpt,
             EngineVariant::ScandalVortex,
+            EngineVariant::ScandalVortexOpt,
         ]
     };
     let variants: Vec<EngineVariant> = match &args.engine_filter {
@@ -918,6 +960,9 @@ async fn build_engine_context(
     if let Some(file_formats) = state_builder.file_formats() {
         file_formats.push(Arc::clone(&factory) as _);
     }
+    if variant.uses_opt_rules() {
+        state_builder = state_builder.with_scandal_optimizer_rules();
+    }
 
     let ctx = SessionContext::new_with_state(state_builder.build());
 
@@ -939,10 +984,12 @@ async fn build_engine_context(
 
     for t in tables {
         let (sample_path, sample_ext) = match variant {
-            EngineVariant::DfParquet | EngineVariant::ScandalParquet => {
-                (&t.parquet_path, "parquet")
-            }
-            EngineVariant::VortexDf | EngineVariant::ScandalVortex => (&t.vortex_path, "vortex"),
+            EngineVariant::DfParquet
+            | EngineVariant::ScandalParquet
+            | EngineVariant::ScandalParquetOpt => (&t.parquet_path, "parquet"),
+            EngineVariant::VortexDf
+            | EngineVariant::ScandalVortex
+            | EngineVariant::ScandalVortexOpt => (&t.vortex_path, "vortex"),
         };
         if backend == StorageBackend::S350ms {
             for (fpath, flen) in collect_data_files(sample_path, sample_ext)? {
@@ -982,7 +1029,10 @@ async fn build_engine_context(
                 let provider = Arc::new(ListingTable::try_new(lcfg)?);
                 ctx.register_table(t.name, provider)?;
             }
-            EngineVariant::ScandalParquet | EngineVariant::ScandalVortex => {
+            EngineVariant::ScandalParquet
+            | EngineVariant::ScandalParquetOpt
+            | EngineVariant::ScandalVortex
+            | EngineVariant::ScandalVortexOpt => {
                 register_scandal_table(
                     &ctx,
                     variant,
@@ -1016,8 +1066,12 @@ async fn register_scandal_table(
     _vx_session: &VortexSession,
 ) -> BenchResult {
     let (format, ext, file_path) = match variant {
-        EngineVariant::ScandalParquet => (ScandalFormat::Parquet, "parquet", &t.parquet_path),
-        EngineVariant::ScandalVortex => (ScandalFormat::Vortex, "vortex", &t.vortex_path),
+        EngineVariant::ScandalParquet | EngineVariant::ScandalParquetOpt => {
+            (ScandalFormat::Parquet, "parquet", &t.parquet_path)
+        }
+        EngineVariant::ScandalVortex | EngineVariant::ScandalVortexOpt => {
+            (ScandalFormat::Vortex, "vortex", &t.vortex_path)
+        }
         EngineVariant::DfParquet | EngineVariant::VortexDf => {
             return Err("unexpected non-scandal variant in register_scandal_table".into());
         }

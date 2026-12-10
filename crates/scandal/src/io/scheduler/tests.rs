@@ -81,13 +81,11 @@ fn pioneer_priority_beats_prefetch_and_announce_coalesces_with_detach_on_retain(
         ReadTarget::new(obj_a, ByteRead::range(0, 4096)),
         IoIntent::Fetch(Priority::Pioneer),
     );
-    // Bridge intermediate ranges within 2 MiB gap up to 16 MiB so coalesced read is 16 MiB!
-    for step_mb in 1..8u64 {
+    // Bridge intermediate ranges within a 1 MiB stripe so the coalesced read is 512 KiB
+    // (`slice_len * 4 < parent_len` -> 128x ratio triggers `S9` detach-on-retain).
+    for step in 1..=8u64 {
         let _ = session.submit(
-            ReadTarget::new(
-                obj_a,
-                ByteRead::range(step_mb * 2 * 1024 * 1024 - 4096, 4096),
-            ),
+            ReadTarget::new(obj_a, ByteRead::range(step * 64 * 1024 - 4096, 4096)),
             IoIntent::Announce,
         );
     }
@@ -98,7 +96,7 @@ fn pioneer_priority_beats_prefetch_and_announce_coalesces_with_detach_on_retain(
     assert_eq!(sched.take_reads(1, &mut phys), 1);
     // Pioneer MUST win over earlier FIFO Prefetch!
     assert_eq!(phys[0].priority, Priority::Pioneer);
-    assert_eq!(phys[0].read.len(), 14 * 1024 * 1024);
+    assert_eq!(phys[0].read.len(), 512 * 1024);
 
     // Complete with a giant 14 MiB backing buffer (`slice_len * 4 < parent_len` -> 3,584x ratio!).
     let giant_buf = ByteBuffer::full(0x5A, phys[0].read.len());
@@ -395,4 +393,83 @@ fn device_coalescing_falls_back_to_uncoalesced_seed_under_tight_vram_without_ove
     let mut done = Vec::new();
     assert_eq!(session.poll_completions(&mut done), 2);
     let _ = (r0, r1);
+}
+
+#[test]
+fn take_reads_for_session_isolates_workers_and_coalesces_adjacent_ranges() {
+    let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
+    let obj_a = sched.register(ObjectSpec::new(
+        ObjectIdentity::unique("file_a.vortex"),
+        8,
+        Some(CoalesceConfig::nvme()),
+        Some(1024 * 1024),
+    ));
+    let obj_b = sched.register(ObjectSpec::new(
+        ObjectIdentity::unique("file_b.vortex"),
+        8,
+        Some(CoalesceConfig::nvme()),
+        Some(1024 * 1024),
+    ));
+
+    let scope = sched.scope();
+    let mut session_a = sched.session(&scope);
+    let mut session_b = sched.session(&scope);
+    let sid_a = session_a.id();
+    let sid_b = session_b.id();
+
+    let intent = IoIntent::Fetch(Priority::Demand);
+
+    // Worker B submits first on obj_b, then Worker A submits two adjacent ranges on obj_a.
+    let _ = session_b.submit(ReadTarget::new(obj_b, ByteRead::range(0, 4096)), intent);
+    sched.flush(&mut session_b, Some(&scope));
+
+    let _ = session_a.submit(ReadTarget::new(obj_a, ByteRead::range(0, 4096)), intent);
+    let _ = session_a.submit(ReadTarget::new(obj_a, ByteRead::range(4096, 4096)), intent);
+    sched.flush(&mut session_a, Some(&scope));
+
+    // Worker A only pulls its own reads on obj_a, coalesced into a single 8 KiB read.
+    let mut phys_a = Vec::new();
+    assert_eq!(sched.take_reads_for_session(sid_a, 16, &mut phys_a), 1);
+    assert_eq!(phys_a[0].object, obj_a);
+    assert_eq!(phys_a[0].read, ByteRead::range(0, 8192));
+
+    // Worker B's read on obj_b is still untouched and can be pulled by Worker B.
+    let mut phys_b = Vec::new();
+    assert_eq!(sched.take_reads_for_session(sid_b, 16, &mut phys_b), 1);
+    assert_eq!(phys_b[0].object, obj_b);
+    assert_eq!(phys_b[0].read, ByteRead::range(0, 4096));
+}
+
+#[test]
+fn take_reads_for_session_does_not_coalesce_across_sessions_on_same_object() {
+    let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
+    let obj = sched.register(ObjectSpec::new(
+        ObjectIdentity::unique("shared.vortex"),
+        8,
+        Some(CoalesceConfig::nvme()),
+        Some(1024 * 1024),
+    ));
+
+    let scope = sched.scope();
+    let mut session_a = sched.session(&scope);
+    let mut session_b = sched.session(&scope);
+    let sid_a = session_a.id();
+    let sid_b = session_b.id();
+
+    let intent = IoIntent::Fetch(Priority::Demand);
+    let _ = session_a.submit(ReadTarget::new(obj, ByteRead::range(0, 4096)), intent);
+    sched.flush(&mut session_a, Some(&scope));
+
+    let _ = session_b.submit(ReadTarget::new(obj, ByteRead::range(4096, 4096)), intent);
+    sched.flush(&mut session_b, Some(&scope));
+
+    // Session A must NOT swallow Session B's adjacent range on the same object.
+    let mut phys_a = Vec::new();
+    assert_eq!(sched.take_reads_for_session(sid_a, 16, &mut phys_a), 1);
+    assert_eq!(phys_a[0].read, ByteRead::range(0, 4096));
+
+    // Session B's range remains intact for Session B.
+    let mut phys_b = Vec::new();
+    assert_eq!(sched.take_reads_for_session(sid_b, 16, &mut phys_b), 1);
+    assert_eq!(phys_b[0].read, ByteRead::range(4096, 4096));
 }

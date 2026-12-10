@@ -95,8 +95,8 @@ pub use kernel::{CompositeKeySpec, RowKey, RowKeyTable, RowKeyView, SortKeyColum
 pub use merge::{Merge, MergeProgress, MergeState};
 pub use morsel::{
     CanonicalSlots, ChunkPlanner, ColumnCache, ConjunctEwmaTable, DictHistogram, DictShortCircuit,
-    FirstLastAccumulator, GroupByKeyNormalizer, ListPack, ListReadState, ListRegime,
-    MinMaxAccumulator, MorselRunner, MorselState, SumAccumulator, SumResult,
+    FirstLastAccumulator, GroupByKeyNormalizer, ListReadState, ListRegime, MinMaxAccumulator,
+    SumAccumulator, SumResult,
 };
 pub use plan::dict::DictPushdown;
 pub use plan::indexed::IndexedSplit;

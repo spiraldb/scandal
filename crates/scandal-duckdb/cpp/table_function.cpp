@@ -49,6 +49,24 @@ static void *get_ffi_bind(const FunctionData *bind_data) {
     return bind_data->Cast<MultiFileBindData>().bind_data->Cast<VortexBindData>().ffi_bind_data->DataPtr();
 }
 
+static void *get_scandal_ffi_bind(const LogicalGet &get) {
+    return is_table_scan(get.function) ? table_scan_ffi_bind(get.bind_data.get())
+                                       : get_ffi_bind(get.bind_data.get());
+}
+
+bool is_scandal_scan(const BoundTableFunction &function) {
+    return is_vortex_scan(function) || is_table_scan(function);
+}
+
+bool is_multi_file_metadata_col(const LogicalGet &get, idx_t storage_idx) {
+    if (is_table_scan(get.function)) {
+        return false;
+    }
+    const auto &bind_data = get.bind_data->Cast<MultiFileBindData>();
+    return SkipMultiFileReaderColumn(
+        storage_idx, bind_data.reader_bind.filename_idx, bind_data.reader_bind.hive_partitioning_indexes);
+}
+
 extern "C" constinit const idx_t DUCKDB_VX_FILE_ROW_NUMBER_COLUMN_ID = COLUMN_IDENTIFIER_FILE_ROW_NUMBER;
 extern "C" constinit const idx_t *const DUCKDB_VX_VIRTUAL_COLUMN_START_REF = &duckdb::VIRTUAL_COLUMN_START;
 
@@ -82,22 +100,22 @@ bool unnest_pushdown(LogicalGet &get,
                      idx_t storage_idx,
                      const char *list_col_name,
                      const LogicalType &elem_type) {
-    auto &bind_data = get.bind_data->Cast<MultiFileBindData>();
-    if (IsVirtualColumn(storage_idx) ||
-        SkipMultiFileReaderColumn(
-            storage_idx, bind_data.reader_bind.filename_idx, bind_data.reader_bind.hive_partitioning_indexes)) {
+    if (IsVirtualColumn(storage_idx) || is_multi_file_metadata_col(get, storage_idx)) {
         return false;
     }
     const auto ffi_elem_type = reinterpret_cast<duckdb_logical_type>(const_cast<LogicalType *>(&elem_type));
-    if (!duckdb_vx_unnest_pushdown(get_ffi_bind(get.bind_data.get()), storage_idx, list_col_name, ffi_elem_type)) {
+    if (!duckdb_vx_unnest_pushdown(get_scandal_ffi_bind(get), storage_idx, list_col_name, ffi_elem_type)) {
         return false;
     }
-    if (storage_idx < bind_data.types.size()) {
-        bind_data.types[storage_idx] = elem_type;
-    }
-    if (storage_idx < bind_data.columns.size()) {
-        bind_data.columns[storage_idx] =
-            MultiFileColumnDefinition::CreateFromNameAndType(bind_data.columns[storage_idx].name, elem_type);
+    if (!is_table_scan(get.function)) {
+        auto &bind_data = get.bind_data->Cast<MultiFileBindData>();
+        if (storage_idx < bind_data.types.size()) {
+            bind_data.types[storage_idx] = elem_type;
+        }
+        if (storage_idx < bind_data.columns.size()) {
+            bind_data.columns[storage_idx] = MultiFileColumnDefinition::CreateFromNameAndType(
+                bind_data.columns[storage_idx].name, elem_type);
+        }
     }
     if (storage_idx < get.returned_types.size()) {
         get.returned_types[storage_idx] = elem_type;
@@ -116,7 +134,7 @@ bool unnest_pushdown(LogicalGet &get,
 }
 
 bool unnest_pushdown_filter(const LogicalGet &get, const Expression &expr) {
-    void *const ffi_bind = get_ffi_bind(get.bind_data.get());
+    void *const ffi_bind = get_scandal_ffi_bind(get);
     duckdb_vx_error error_out = nullptr;
     const bool pushed = duckdb_vx_unnest_pushdown_filter(ffi_bind, get_ffi_expr(expr), &error_out);
     if (error_out) {
@@ -126,7 +144,7 @@ bool unnest_pushdown_filter(const LogicalGet &get, const Expression &expr) {
 }
 
 void unnest_set_projected_subfields(const LogicalGet &get, const vector<string> &subfields) {
-    void *const ffi_bind = get_ffi_bind(get.bind_data.get());
+    void *const ffi_bind = get_scandal_ffi_bind(get);
     vector<const char *> ptrs(subfields.size());
     vector<size_t> lens(subfields.size());
     for (size_t i = 0; i < subfields.size(); ++i) {
@@ -137,16 +155,13 @@ void unnest_set_projected_subfields(const LogicalGet &get, const vector<string> 
 }
 
 bool aggregate_pushdown(ClientContext &, const TableFunctionUngroupedAggregateInput &input) {
-    const MultiFileBindData &bind_data = input.get.bind_data->Cast<MultiFileBindData>();
-    const optional_idx filename_idx = bind_data.reader_bind.filename_idx;
-    const auto &hive_indices = bind_data.reader_bind.hive_partitioning_indexes;
     for (const auto &projection : input.projections) {
         const idx_t scan_index = projection.first;
         if (scan_index == COUNT_STAR_PROJ_IDX) {
             continue;
         }
         const idx_t primary_index = input.get.GetColumnIds()[scan_index].GetPrimaryIndex();
-        if (SkipMultiFileReaderColumn(primary_index, filename_idx, hive_indices)) {
+        if (is_multi_file_metadata_col(input.get, primary_index)) {
             return false;
         }
     }
@@ -158,12 +173,12 @@ bool aggregate_pushdown(ClientContext &, const TableFunctionUngroupedAggregateIn
     // the rewrite replaces. Hive columns may override file columns
     for (const auto &entry : input.get.table_filters) {
         const idx_t primary_index = input.get.GetColumnIds()[entry.GetIndex()].GetPrimaryIndex();
-        if (SkipMultiFileReaderColumn(primary_index, filename_idx, hive_indices)) {
+        if (is_multi_file_metadata_col(input.get, primary_index)) {
             return false;
         }
     }
 
-    void *const ffi_bind = get_ffi_bind(input.get.bind_data.get());
+    void *const ffi_bind = get_scandal_ffi_bind(input.get);
     duckdb_vx_error error_out = nullptr;
     const auto ffi_input =
         reinterpret_cast<duckdb_vx_agg_input>(const_cast<TableFunctionUngroupedAggregateInput *>(&input));

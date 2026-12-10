@@ -25,6 +25,11 @@ use super::buffer_pool::PageBufferPool;
 #[derive(Debug, Default)]
 pub struct PageRangePlanner;
 
+#[inline]
+pub(crate) fn row_set_overlaps_range(rows: &RowSet, span: Range<u64>) -> bool {
+    rows.overlaps_range(span)
+}
+
 impl PageRangePlanner {
     /// Validates a `ColumnChunkMetaData` against hostile/corrupt footer fields (`vortex-parquet` guards):
     /// - Rejects external `file_path` chunks explicitly instead of silently reading local offsets.
@@ -165,8 +170,17 @@ impl PageRangePlanner {
         include_dictionary: bool,
     ) -> VortexResult<Vec<Range<u64>>> {
         let chunk_range = Self::validate_chunk_bounds(col_meta, file_len)?;
-        let rg_runs = Self::to_rg_row_runs(rows, window_range, rg_rows);
-        if rg_runs.is_empty() {
+        let win_len = window_range.end.saturating_sub(window_range.start);
+        if rows.is_empty() || win_len == 0 || window_range.start >= rg_rows {
+            return Ok(Vec::new());
+        }
+        let effective_win_len = win_len.min(rg_rows - window_range.start);
+        let Some(bounds) = rows.bounds() else {
+            return Ok(Vec::new());
+        };
+        let local_lo = bounds.start.min(effective_win_len);
+        let local_hi = bounds.end.min(effective_win_len);
+        if local_lo >= local_hi || !row_set_overlaps_range(rows, local_lo..local_hi) {
             return Ok(Vec::new());
         }
 
@@ -182,22 +196,31 @@ impl PageRangePlanner {
             raw_ranges.push(chunk_range.start..first_data_off);
         }
 
+        let win_end = window_range.start.saturating_add(effective_win_len);
         let mut added_data_page = false;
-        let mut run_cursor = 0usize;
         for (p_idx, loc) in locs.iter().enumerate() {
             let p_row_start = u64::try_from(loc.first_row_index).unwrap_or(0);
+            if p_row_start >= win_end {
+                break;
+            }
             let p_row_end = locs
                 .get(p_idx + 1)
                 .and_then(|next| u64::try_from(next.first_row_index).ok())
                 .unwrap_or(rg_rows);
 
-            while run_cursor < rg_runs.len() && rg_runs[run_cursor].end <= p_row_start {
-                run_cursor += 1;
+            let abs_lo = p_row_start.max(window_range.start);
+            let abs_hi = p_row_end.min(win_end);
+            if abs_lo >= abs_hi {
+                continue;
             }
-            if run_cursor >= rg_runs.len() {
+            let page_local_span = (abs_lo - window_range.start)..(abs_hi - window_range.start);
+            if page_local_span.end <= local_lo {
+                continue;
+            }
+            if page_local_span.start >= local_hi {
                 break;
             }
-            if rg_runs[run_cursor].start < p_row_end {
+            if row_set_overlaps_range(rows, page_local_span) {
                 let b_start = u64::try_from(loc.offset).unwrap_or(0);
                 let b_len = u64::try_from(loc.compressed_page_size).unwrap_or(0);
                 let b_end = b_start.saturating_add(b_len);
@@ -984,11 +1007,12 @@ impl FastPageDecompressor {
 }
 
 const PAGE_CACHE_SLOTS: usize = 2;
-const MAX_CACHED_PAGE_BYTES: usize = 8 << 20;
+const MAX_TLS_PAGE_BYTES: usize = 512 * 1024;
 
 #[derive(Clone)]
 struct CachedPage {
-    compressed: Bytes,
+    cache_id: u64,
+    compressed_len: usize,
     file_len: u64,
     page_offset: u64,
     compression: Compression,
@@ -1018,22 +1042,22 @@ thread_local! {
 /// adjacent morsel windows (`OffsetIndex` cuts on another column's page boundaries) are
 /// decompressed ONCE instead of 2–6× across consecutive morsels!
 ///
-/// Keyed by `(file_len, page_offset, compression, physical_type)` AND verified bit-for-bit against
-/// `compressed: Bytes` (`ptr_eq` fast path in 1 instruction when `SegmentCache` shares buffers, or
-/// SIMD slice equality in ~150 ns when separate `pread` buffers are used), eliminating any risk of
-/// stale cross-file or address-reuse aliasing.
+/// Keyed by `(file_len, page_offset, compression, physical_type, compressed_len)` in O(1)
+/// without hashing or pinning raw compressed `Bytes` buffers in TLS. Total cached decompressed
+/// bytes per thread are capped at `MAX_TLS_PAGE_BYTES` (512 KiB).
 pub(crate) struct DecompressedPageCache;
 
 impl DecompressedPageCache {
     #[inline]
     pub(crate) fn get(
+        cache_id: u64,
         file_len: u64,
         page_offset: u64,
         compression: Compression,
         physical_type: PhysicalType,
-        raw_compressed: &Bytes,
+        compressed_len: usize,
     ) -> Option<Page> {
-        if matches!(compression, Compression::UNCOMPRESSED) {
+        if cache_id == 0 || matches!(compression, Compression::UNCOMPRESSED) {
             return None;
         }
         DECOMPRESSED_PAGE_CACHE
@@ -1042,13 +1066,12 @@ impl DecompressedPageCache {
                     return None;
                 };
                 for entry in cache.entries.iter().flatten() {
-                    if entry.page_offset == page_offset
+                    if entry.cache_id == cache_id
+                        && entry.page_offset == page_offset
                         && entry.file_len == file_len
                         && entry.compression == compression
                         && entry.physical_type == physical_type
-                        && entry.compressed.len() == raw_compressed.len()
-                        && (std::ptr::eq(entry.compressed.as_ptr(), raw_compressed.as_ptr())
-                            || entry.compressed.as_ref() == raw_compressed.as_ref())
+                        && entry.compressed_len == compressed_len
                     {
                         return Some(entry.page.clone());
                     }
@@ -1061,15 +1084,18 @@ impl DecompressedPageCache {
 
     #[inline]
     pub(crate) fn insert(
+        cache_id: u64,
         file_len: u64,
         page_offset: u64,
         compression: Compression,
         physical_type: PhysicalType,
-        raw_compressed: Bytes,
+        compressed_len: usize,
         page: &Page,
     ) {
-        if matches!(compression, Compression::UNCOMPRESSED)
-            || page.buffer().len() > MAX_CACHED_PAGE_BYTES
+        let page_bytes = page.buffer().len();
+        if cache_id == 0
+            || matches!(compression, Compression::UNCOMPRESSED)
+            || page_bytes > MAX_TLS_PAGE_BYTES
         {
             return;
         }
@@ -1078,9 +1104,16 @@ impl DecompressedPageCache {
                 return;
             };
             let slot = cache.next_slot % PAGE_CACHE_SLOTS;
+            let other_slot = (slot + 1) % PAGE_CACHE_SLOTS;
+            if let Some(other) = &cache.entries[other_slot]
+                && other.page.buffer().len() + page_bytes > MAX_TLS_PAGE_BYTES
+            {
+                cache.entries[other_slot] = None;
+            }
             cache.next_slot = cache.next_slot.wrapping_add(1);
             cache.entries[slot] = Some(CachedPage {
-                compressed: raw_compressed,
+                cache_id,
+                compressed_len,
                 file_len,
                 page_offset,
                 compression,
@@ -1089,4 +1122,16 @@ impl DecompressedPageCache {
             });
         });
     }
+}
+
+/// Clears all thread-local Parquet page caches (`DECOMPRESSED_PAGE_CACHE` and `PageBufferPool`)
+/// on the calling thread so long-lived hosts can explicitly reclaim 100% of TLS memory.
+pub fn trim_thread_local_page_caches() {
+    let _ = DECOMPRESSED_PAGE_CACHE.try_with(|cell| {
+        if let Ok(mut cache) = cell.try_borrow_mut() {
+            cache.entries = [const { None }; PAGE_CACHE_SLOTS];
+            cache.next_slot = 0;
+        }
+    });
+    PageBufferPool::trim_thread_local();
 }

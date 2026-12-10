@@ -26,7 +26,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll, Wake, Waker};
 
-use parking_lot::RwLock;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use vortex_array::arrays::chunked::ChunkedArrayExt;
@@ -66,11 +65,10 @@ use crate::sync::{OrderBuffer, OrderedStep, RowLimit, WaitQueue, Waiter};
 
 pub(crate) use super::compute::SharedDictFilterCache;
 use super::compute::{
-    CachedDictFilter, CachedDictFilterEntry, ComputeKind, ComputeOutcome, ComputeResult,
-    ComputeWork, DecodedOutput, DictValuesKey, DriveStep, LeaseRuntime, LeaseState,
-    MAX_DICT_FILTER_CACHE_ENTRIES, NestedCacheKey, PendingNestedNode, PlanPath, Step,
-    WorkerExecutor, col_mask_contains_path, masks_for_plan, peel_dict_plan, plan_dtype,
-    resolve_path_in_plan, shift_rows_left, step_list_element_masks,
+    CachedDictFilter, ComputeKind, ComputeOutcome, ComputeResult, ComputeWork, DecodedOutput,
+    DictValuesKey, DriveStep, LeaseRuntime, LeaseState, NestedCacheKey, PendingNestedNode,
+    PlanPath, Step, WorkerExecutor, col_mask_contains_path, masks_for_plan, peel_dict_plan,
+    plan_dtype, resolve_path_in_plan, shift_rows_left, step_list_element_masks,
 };
 use super::driver::{OutputControl, PriorityOrder, Progress};
 use super::frontier::{
@@ -99,6 +97,8 @@ pub struct WorkerStats {
     pub zones_pruned_dynamic: u64,
     pub fused_single_rtt_morsels: u64,
     pub late_mat_morsels: u64,
+    pub zones_folded_zero_io: u64,
+    pub zones_scanned_fallback: u64,
 }
 
 #[derive(Debug)]
@@ -478,7 +478,11 @@ pub struct Worker {
     cached_lazy_query: Option<(DType, Vec<Option<u64>>, Arc<ScanQuery>)>,
     /// Per-worker cache of prepared secondary indexes keyed by `(EvidenceSource, conjunct_idx, dyn_gen)`.
     prepared_indexes: FxHashMap<
-        (crate::plan::PinnedArcKey<dyn EvidenceSource>, usize, Option<u64>),
+        (
+            crate::plan::PinnedArcKey<dyn EvidenceSource>,
+            usize,
+            Option<u64>,
+        ),
         Option<(EvidenceCost, Arc<dyn crate::plan::PreparedIndex>)>,
     >,
 }
@@ -538,7 +542,7 @@ impl Worker {
             1,
             Arc::new(SharedScanTelemetry::new()),
             Arc::new(AtomicBool::new(false)),
-            Arc::new(RwLock::new(FxHashMap::default())),
+            Arc::new(super::compute::ShardedDictFilterCache::new()),
             conjunct_dyn_updates,
             None,
             0,
@@ -782,7 +786,9 @@ impl Worker {
             built
         };
         let any_satisfied = satisfaction.iter().any(ConjunctSatisfaction::is_all);
-        if !any_satisfied && (!has_row_restriction || (base.has_opaque_filters && !base.compaction_allowed())) {
+        if !any_satisfied
+            && (!has_row_restriction || (base.has_opaque_filters && !base.compaction_allowed()))
+        {
             return base;
         }
         // Drop conjuncts already proved `AllTrue` by enclosing `Plan::Indexed` / manifest pruning
@@ -849,6 +855,8 @@ impl Worker {
             fused_single_rtt_morsels: self.stats.fused_single_rtt_morsels,
             late_mat_morsels: self.stats.late_mat_morsels,
             cancelled_early: false,
+            zones_folded_zero_io: self.stats.zones_folded_zero_io,
+            zones_scanned_fallback: self.stats.zones_scanned_fallback,
         };
         self.telemetry.record_delta(&self.flushed_telemetry, &cur);
         self.flushed_telemetry = cur;
@@ -942,6 +950,12 @@ impl Worker {
         } else {
             false
         }
+    }
+
+    /// Returns this worker's [`IoSession`] identifier.
+    #[must_use]
+    pub fn session_id(&self) -> crate::io::SessionId {
+        self.io_session.id()
     }
 
     /// Returns the `ConjunctEwmaTable`.
@@ -1300,6 +1314,9 @@ impl Worker {
                         self.complete_pending_io(*pending)?;
                         let _ = self.flush_io_if_dirty();
                         continue;
+                    }
+                    StealableSlot::BenchDummy { .. } => {
+                        unreachable!("BenchDummy is only used in BenchStealPool");
                     }
                 }
             }
@@ -2257,9 +2274,11 @@ impl Worker {
             }
             return Ok(());
         }
-        let order = self
-            .ewma
-            .ordered_conjuncts(self.blueprint.conjuncts.len(), 0);
+        let order = self.ewma.ordered_conjuncts_with_priors(
+            self.blueprint.conjuncts.len(),
+            0,
+            &self.blueprint.conjunct_priors,
+        );
         let active_rows = state.lease.live_rows.clone();
         self.advance_filter_step(state, order, 0, active_rows, bufs, false)
     }
@@ -2441,19 +2460,18 @@ impl Worker {
                 if !self.runahead_initialized {
                     let ewma_cold = (0..self.blueprint.conjuncts.len())
                         .all(|c_idx| self.ewma.selectivity_ppm(c_idx, 0).is_none());
-                    let cold_high_rtt_probe = ewma_cold
-                        && self.last_object_rtt_ns >= self.late_mat_gate.min_rtt_ns_for_fusion
+                    let cold_ewma_probe = ewma_cold
                         && self.stats.late_mat_morsels > 0
                         && self.stats.fused_single_rtt_morsels == 0
                         && self.late_mat_gate.mode
                             == crate::kernel::LateMaterializationMode::Adaptive
                         && !self.blueprint.conjuncts.is_empty();
-                    if cold_high_rtt_probe {
-                        // Cold EWMA probe wave on high-RTT adaptive late materialization: cap
-                        // Wave 1 at 2 morsels (`last_slot_est_bytes * 2`) without marking
+                    if cold_ewma_probe {
+                        // Cold EWMA probe wave on adaptive late materialization: cap Wave 1 at
+                        // 2 morsels (`last_slot_est_bytes * 2`) without marking
                         // `runahead_initialized = true` yet so Wave 1 warms EWMA, and as soon as
                         // EWMA records its first filter selectivity (`!ewma_cold`), Wave 2
-                        // immediately expands to the full `fair_share.min(coalesce_cap)` window!
+                        // immediately expands to the full `fair_share.min(coalesce_cap)` window.
                         self.runahead_bytes = self
                             .last_slot_est_bytes
                             .max(MIN_RUNAHEAD_FLOOR_BYTES)
@@ -2585,9 +2603,8 @@ impl Worker {
                     && !self.has_any_dynamic_conjunct()
                     && let Some((work, satisfaction, retained_evidence)) =
                         self.frontier.pop_front_if(|front_rs, is_lazy_scout| {
-                            let lazy_ok =
-                                active_lazy_scouts < self.max_concurrent_lazy_scouts
-                                    || !is_lazy_scout;
+                            let lazy_ok = active_lazy_scouts < self.max_concurrent_lazy_scouts
+                                || !is_lazy_scout;
                             let ob_ok = self
                                 .output
                                 .order_buffer()
@@ -2647,9 +2664,16 @@ impl Worker {
                         self.local_runs.len() >= 2 && self.local_runs[0].cursor.remaining() > 0;
                     if !outer_has_files {
                         let peers_u64 = peer_floor as u64;
-                        let max_wave_claims = u64::from(top_run.initial_len)
+                        let mut max_wave_claims = u64::from(top_run.initial_len)
                             .div_ceil(peers_u64)
                             .saturating_sub(1);
+                        if self.last_object_rtt_ns > 0
+                            && self.last_object_rtt_ns < self.late_mat_gate.min_rtt_ns_for_fusion
+                        {
+                            // Local NVMe: cap at 1 lookahead morsel (2 total) to avoid L2 thrash
+                            // and tail stragglers when synchronous `pread` gets no DMA overlap.
+                            max_wave_claims = max_wave_claims.min(1);
+                        }
                         if wave_lookahead_claims >= max_wave_claims {
                             break;
                         }
@@ -2892,6 +2916,7 @@ impl Drop for Worker {
                             returned_any = true;
                         }
                     }
+                    StealableSlot::BenchDummy { .. } => {}
                 }
             }
             if returned_any {

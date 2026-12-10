@@ -20,6 +20,8 @@ use vortex_array::arrays::{BoolArray, ConstantArray};
 use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
+use vortex_array::scalar_fn::builtin::compare::Compare;
+use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::{ExecutionCtx, IntoArray};
 use vortex_error::VortexResult;
 use vortex_expr::ScalarFnExprExt;
@@ -32,10 +34,12 @@ use crate::plan::{
     FieldPath, SlotId, UnnestSpec,
 };
 
-use super::dict_pushdown::DictPushdownCompiler;
+use super::dict_pushdown::{
+    DictPathPushdownEligibility, DictPushdownCompiler, DictPushdownEligibility,
+};
 use super::evidence::EvidenceEvaluator;
 use super::mask::{QueryMasks, UnnestMaskSplit, apply_bound_rebound};
-use super::stats_expr::CompiledConjunct;
+use super::stats_expr::{CompiledConjunct, CompiledSubStructExpr};
 
 /// Overflow handling for `SumAccumulator` (`R13`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -102,6 +106,8 @@ pub struct CompiledUnnest {
 pub struct Blueprint {
     raw_filter: Option<BoundExpression>,
     pub conjuncts: Vec<CompiledConjunct>,
+    /// Static prior cost (nanoseconds/row proxy) aligned 1-to-1 with `self.conjuncts`.
+    pub conjunct_priors: Vec<u64>,
     pub masks: QueryMasks,
     pub emit: Emit,
     /// Precompiled element conjuncts and mask split when `self.emit` is [`Emit::Unnest`].
@@ -267,6 +273,28 @@ impl Blueprint {
                 u8::from(QueryMasks::referenced_field_masks(&c.eval).len() > 1),
             )
         });
+        let conjunct_priors: Vec<u64> = conjuncts
+            .iter()
+            .map(|c| {
+                let is_dict = matches!(c.dict_pushdown, DictPushdownEligibility::Eligible(_))
+                    || matches!(
+                        c.dict_pushdown_path,
+                        DictPathPushdownEligibility::Eligible(_)
+                    );
+                let is_single = c.single_col_expr.is_some() || c.single_path_expr.is_some();
+                let is_tight = Self::is_tight_predicate(&c.eval);
+                if is_single {
+                    match (is_dict, is_tight) {
+                        (true, true) => 400,
+                        (false, true) => 500,
+                        (true, false) => 900,
+                        (false, false) => 1_000,
+                    }
+                } else {
+                    2_500
+                }
+            })
+            .collect();
         masks.filter_cols = conjuncts.iter().map(|c| c.filter_cols.clone()).collect();
         let (dict_pushdown_only_paths, dict_pushdown_only_cols) =
             Self::compute_dict_pushdown_only_paths(&emit, &conjuncts);
@@ -316,6 +344,7 @@ impl Blueprint {
         Self {
             raw_filter: filter,
             conjuncts,
+            conjunct_priors,
             masks,
             emit,
             unnest,
@@ -398,6 +427,12 @@ impl Blueprint {
             };
 
         let eq_set = EqSet::extract(&eval);
+        let is_infallible = DictPushdownCompiler::is_infallible_expr(&eval);
+        let sub_struct_expr = if single_col_expr.is_none() {
+            Self::compile_sub_struct_expr(&eval, &filter_cols, root_dt)
+        } else {
+            None
+        };
 
         CompiledConjunct {
             eval,
@@ -415,7 +450,69 @@ impl Blueprint {
             single_path_null_can_satisfy,
             advisory_dynamic: false,
             eq_set,
+            is_infallible,
+            sub_struct_expr,
         }
+    }
+
+    /// Returns `true` when `expr` is a tight/selective predicate (`Eq`, `Between`, `InList`,
+    /// `ListContains`, or a disjunctive/conjunctive chain of tight predicates).
+    fn is_tight_predicate(expr: &BoundExpression) -> bool {
+        let Some(sf) = expr.as_scalar() else {
+            return false;
+        };
+        let id = sf.id();
+        let fn_id = id.as_ref();
+        if fn_id == "vortex.between"
+            || fn_id == "vortex.in_list"
+            || fn_id == "vortex.list_contains"
+            || sf
+                .as_opt::<Compare>()
+                .is_some_and(|opts| opts.operator() == CompareOperator::Eq)
+        {
+            return true;
+        }
+        if fn_id == "vortex.or" || fn_id == "vortex.and" {
+            return !expr.children().is_empty()
+                && expr.children().iter().all(Self::is_tight_predicate);
+        }
+        false
+    }
+
+    fn compile_sub_struct_expr(
+        eval: &BoundExpression,
+        filter_cols: &ColMask,
+        root_dt: Option<&DType>,
+    ) -> Option<CompiledSubStructExpr> {
+        let dt = root_dt?;
+        let DType::Struct(sf, nullability) = dt else {
+            return None;
+        };
+        let col_ids = filter_cols.indices()?;
+        if col_ids.len() < 2 {
+            return None;
+        }
+        let mut names = Vec::with_capacity(col_ids.len());
+        let mut fields = Vec::with_capacity(col_ids.len());
+        for &col_id in col_ids {
+            let idx = col_id.0;
+            let name = sf.names().get(idx)?.clone();
+            let field_dt = sf.field_by_index(idx)?;
+            names.push(name);
+            fields.push(field_dt);
+        }
+        let field_names = vortex_array::dtype::FieldNames::from(names);
+        let sub_dt = DType::Struct(
+            vortex_array::dtype::StructFields::new(field_names.clone(), fields),
+            *nullability,
+        );
+        let bound = crate::compile::mask::rebind_bound_expr_to_dtype(eval, &sub_dt).ok()?;
+        Some(CompiledSubStructExpr {
+            col_ids: Arc::from(col_ids),
+            field_names,
+            sub_dtype: sub_dt,
+            eval: bound,
+        })
     }
 
     /// Returns `true` when any enclosing struct along `path` in `root_dtype` (excluding the leaf

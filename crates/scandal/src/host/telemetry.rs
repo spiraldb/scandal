@@ -20,7 +20,15 @@ pub struct HostScanTelemetry {
     pub late_mat_morsels: u64,
     /// `true` iff the scan terminated early (`RowLimit` reached or stream/scanner dropped before exhaustion).
     pub cancelled_early: bool,
+    /// Zones folded or pruned in 0 leaf I/O during `Emit::Aggregate`.
+    pub zones_folded_zero_io: u64,
+    /// Zones that fell back to leaf scanning during `Emit::Aggregate`.
+    pub zones_scanned_fallback: u64,
 }
+
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct Padded<T>(T);
 
 /// Shared lock-free telemetry accumulator across all workers of a `Scan`.
 ///
@@ -29,24 +37,28 @@ pub struct HostScanTelemetry {
 /// mid-scan and after workers have dropped.
 #[derive(Debug, Default)]
 pub(crate) struct SharedScanTelemetry {
-    zones_pruned_static: AtomicU64,
-    zones_pruned_dynamic: AtomicU64,
-    rows_emitted: AtomicU64,
-    fused_single_rtt_morsels: AtomicU64,
-    late_mat_morsels: AtomicU64,
-    cancelled_early: AtomicBool,
+    zones_pruned_static: Padded<AtomicU64>,
+    zones_pruned_dynamic: Padded<AtomicU64>,
+    rows_emitted: Padded<AtomicU64>,
+    fused_single_rtt_morsels: Padded<AtomicU64>,
+    late_mat_morsels: Padded<AtomicU64>,
+    cancelled_early: Padded<AtomicBool>,
+    zones_folded_zero_io: Padded<AtomicU64>,
+    zones_scanned_fallback: Padded<AtomicU64>,
 }
 
 impl SharedScanTelemetry {
     #[must_use]
     pub(crate) const fn new() -> Self {
         Self {
-            zones_pruned_static: AtomicU64::new(0),
-            zones_pruned_dynamic: AtomicU64::new(0),
-            rows_emitted: AtomicU64::new(0),
-            fused_single_rtt_morsels: AtomicU64::new(0),
-            late_mat_morsels: AtomicU64::new(0),
-            cancelled_early: AtomicBool::new(false),
+            zones_pruned_static: Padded(AtomicU64::new(0)),
+            zones_pruned_dynamic: Padded(AtomicU64::new(0)),
+            rows_emitted: Padded(AtomicU64::new(0)),
+            fused_single_rtt_morsels: Padded(AtomicU64::new(0)),
+            late_mat_morsels: Padded(AtomicU64::new(0)),
+            cancelled_early: Padded(AtomicBool::new(false)),
+            zones_folded_zero_io: Padded(AtomicU64::new(0)),
+            zones_scanned_fallback: Padded(AtomicU64::new(0)),
         }
     }
 
@@ -56,28 +68,49 @@ impl SharedScanTelemetry {
             .zones_pruned_static
             .saturating_sub(prev.zones_pruned_static);
         if d_zs > 0 {
-            self.zones_pruned_static.fetch_add(d_zs, Ordering::Relaxed);
+            self.zones_pruned_static
+                .0
+                .fetch_add(d_zs, Ordering::Relaxed);
         }
         let d_zd = cur
             .zones_pruned_dynamic
             .saturating_sub(prev.zones_pruned_dynamic);
         if d_zd > 0 {
-            self.zones_pruned_dynamic.fetch_add(d_zd, Ordering::Relaxed);
+            self.zones_pruned_dynamic
+                .0
+                .fetch_add(d_zd, Ordering::Relaxed);
         }
         let d_rows = cur.rows_emitted.saturating_sub(prev.rows_emitted);
         if d_rows > 0 {
-            self.rows_emitted.fetch_add(d_rows, Ordering::Relaxed);
+            self.rows_emitted.0.fetch_add(d_rows, Ordering::Relaxed);
         }
         let d_fused = cur
             .fused_single_rtt_morsels
             .saturating_sub(prev.fused_single_rtt_morsels);
         if d_fused > 0 {
             self.fused_single_rtt_morsels
+                .0
                 .fetch_add(d_fused, Ordering::Relaxed);
         }
         let d_late = cur.late_mat_morsels.saturating_sub(prev.late_mat_morsels);
         if d_late > 0 {
-            self.late_mat_morsels.fetch_add(d_late, Ordering::Relaxed);
+            self.late_mat_morsels.0.fetch_add(d_late, Ordering::Relaxed);
+        }
+        let d_zf = cur
+            .zones_folded_zero_io
+            .saturating_sub(prev.zones_folded_zero_io);
+        if d_zf > 0 {
+            self.zones_folded_zero_io
+                .0
+                .fetch_add(d_zf, Ordering::Relaxed);
+        }
+        let d_zfb = cur
+            .zones_scanned_fallback
+            .saturating_sub(prev.zones_scanned_fallback);
+        if d_zfb > 0 {
+            self.zones_scanned_fallback
+                .0
+                .fetch_add(d_zfb, Ordering::Relaxed);
         }
     }
 
@@ -85,24 +118,27 @@ impl SharedScanTelemetry {
     pub(crate) fn add_zones_pruned_dynamic(&self, delta: u64) {
         if delta > 0 {
             self.zones_pruned_dynamic
+                .0
                 .fetch_add(delta, Ordering::Relaxed);
         }
     }
 
     #[inline]
     pub(crate) fn mark_cancelled_early(&self) {
-        self.cancelled_early.store(true, Ordering::Release);
+        self.cancelled_early.0.store(true, Ordering::Release);
     }
 
     #[must_use]
     pub(crate) fn snapshot(&self) -> HostScanTelemetry {
         HostScanTelemetry {
-            zones_pruned_static: self.zones_pruned_static.load(Ordering::Acquire),
-            zones_pruned_dynamic: self.zones_pruned_dynamic.load(Ordering::Acquire),
-            rows_emitted: self.rows_emitted.load(Ordering::Acquire),
-            fused_single_rtt_morsels: self.fused_single_rtt_morsels.load(Ordering::Acquire),
-            late_mat_morsels: self.late_mat_morsels.load(Ordering::Acquire),
-            cancelled_early: self.cancelled_early.load(Ordering::Acquire),
+            zones_pruned_static: self.zones_pruned_static.0.load(Ordering::Acquire),
+            zones_pruned_dynamic: self.zones_pruned_dynamic.0.load(Ordering::Acquire),
+            rows_emitted: self.rows_emitted.0.load(Ordering::Acquire),
+            fused_single_rtt_morsels: self.fused_single_rtt_morsels.0.load(Ordering::Acquire),
+            late_mat_morsels: self.late_mat_morsels.0.load(Ordering::Acquire),
+            cancelled_early: self.cancelled_early.0.load(Ordering::Acquire),
+            zones_folded_zero_io: self.zones_folded_zero_io.0.load(Ordering::Acquire),
+            zones_scanned_fallback: self.zones_scanned_fallback.0.load(Ordering::Acquire),
         }
     }
 }

@@ -136,7 +136,7 @@ pub(crate) fn narrow_active_rows(active_rows: &RowSet, mask: &Mask, surv: usize)
             return RowSet::from_mask(range.start, mask.clone());
         }
         RowSet::Bitmap { base, mask: prev } if prev.true_count() == mask.len() => {
-            return RowSet::from_mask(*base, prev.intersect_by_rank(mask));
+            return RowSet::from_mask(*base, intersect_by_rank_fast(prev, mask));
         }
         _ => {}
     }
@@ -156,6 +156,71 @@ pub(crate) fn narrow_active_rows(active_rows: &RowSet, mask: &Mask, surv: usize)
         }
     }
     RowSet::from_indices(narrowed)
+}
+
+/// Fast word-level `prev.intersect_by_rank(mask)` that skips zero words in `O(1)`
+/// and only visits set bits of `prev`.
+///
+/// Precondition: `prev.true_count() == mask.len()`.
+pub(crate) fn intersect_by_rank_fast(prev: &Mask, mask: &Mask) -> Mask {
+    let prev_len = prev.len();
+    if mask.all_false() || prev.all_false() {
+        return Mask::new_false(prev_len);
+    }
+    if mask.all_true() {
+        return prev.clone();
+    }
+    if prev.all_true() {
+        return mask.clone();
+    }
+    let prev_bits = prev.to_bit_buffer();
+    let mask_bits = mask.to_bit_buffer();
+    let num_words = prev_len.div_ceil(64);
+    let mut out_words = vortex_buffer::BufferMut::<u64>::with_capacity(num_words);
+    let prev_offset = prev_bits.offset();
+    let prev_bytes = prev_bits.inner().as_slice();
+    let mut rank = 0usize;
+
+    for word_idx in 0..num_words {
+        let base = word_idx * 64;
+        let pw = if prev_offset == 0 && base + 64 <= prev_len {
+            let byte_off = word_idx * 8;
+            let mut buf = [0u8; 8];
+            buf.copy_from_slice(&prev_bytes[byte_off..byte_off + 8]);
+            u64::from_le_bytes(buf)
+        } else {
+            let end = (base + 64).min(prev_len);
+            let mut w = 0u64;
+            for i in base..end {
+                if prev_bits.value(i) {
+                    w |= 1u64 << (i - base);
+                }
+            }
+            w
+        };
+
+        if pw == 0 {
+            out_words.push(0);
+            continue;
+        }
+
+        let mut out_w = 0u64;
+        let mut rem = pw;
+        while rem != 0 {
+            let bit = rem.trailing_zeros() as usize;
+            if mask_bits.value(rank) {
+                out_w |= 1u64 << bit;
+            }
+            rank += 1;
+            rem &= rem - 1;
+        }
+        out_words.push(out_w);
+    }
+
+    Mask::from_buffer(vortex_buffer::BitBuffer::new(
+        out_words.freeze().into_byte_buffer(),
+        prev_len,
+    ))
 }
 
 pub(crate) fn subset_positional_mask(superset: &RowSet, subset: &RowSet) -> Mask {
@@ -350,4 +415,47 @@ pub(crate) fn col_mask_contains_path(
         _ => return true,
     };
     col_mask.contains(top_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use vortex_buffer::BitBuffer;
+    use vortex_mask::Mask;
+
+    use super::intersect_by_rank_fast;
+
+    fn make_mask(len: usize, ppm: u32, offset: usize) -> Mask {
+        let bits: Vec<bool> = (0..len + offset)
+            .map(|i| ((i as u64 * 2654435761) % 1_000_000) < u64::from(ppm))
+            .collect();
+        let buf = BitBuffer::from_iter(bits).slice(offset..offset + len);
+        Mask::from_buffer(buf)
+    }
+
+    #[test]
+    fn intersect_by_rank_fast_matches_oracle_across_selectivities() {
+        let selectivities = [0u32, 1_000, 50_000, 500_000, 999_000, 1_000_000];
+        for &prev_offset in &[0usize, 3, 17] {
+            for &mask_offset in &[0usize, 5, 13] {
+                for &prev_ppm in &selectivities {
+                    let prev = make_mask(517, prev_ppm, prev_offset);
+                    let rank_len = prev.true_count();
+                    for &mask_ppm in &selectivities {
+                        let mask = make_mask(rank_len, mask_ppm, mask_offset);
+                        let expected = prev.intersect_by_rank(&mask);
+                        let got = intersect_by_rank_fast(&prev, &mask);
+                        assert_eq!(got.len(), expected.len());
+                        assert_eq!(got.true_count(), expected.true_count());
+                        for i in 0..expected.len() {
+                            assert_eq!(
+                                got.value(i),
+                                expected.value(i),
+                                "mismatch at {i} (prev_ppm={prev_ppm}, mask_ppm={mask_ppm}, prev_off={prev_offset}, mask_off={mask_offset})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

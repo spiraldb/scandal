@@ -826,7 +826,7 @@ impl Worker {
         for cand in candidates {
             let mut deduped: Vec<IoRequest> = Vec::new();
             for req in cand.reqs {
-                if bufs.get_request(&req).is_some() {
+                if bufs.satisfies_request(&req) {
                     continue;
                 }
                 let placement = req.placement();
@@ -959,7 +959,7 @@ impl Worker {
         )?;
         let mut missing: Vec<_> = reqs
             .into_iter()
-            .filter(|r| bufs.get_request(r).is_none())
+            .filter(|r| !bufs.satisfies_request(r))
             .collect();
         if !missing.is_empty() {
             self.maybe_append_speculative_list_reads(&state, &needed_cols, bufs, &mut missing)?;
@@ -1021,7 +1021,7 @@ impl Worker {
             )?;
             let mut missing: Vec<_> = reqs
                 .into_iter()
-                .filter(|r| bufs.get_request(r).is_none())
+                .filter(|r| !bufs.satisfies_request(r))
                 .collect();
             if !missing.is_empty() {
                 self.maybe_append_speculative_list_reads(&state, &needed_cols, bufs, &mut missing)?;
@@ -1118,7 +1118,7 @@ impl Worker {
         state.collect_reads(&self.blueprint, &values_plan, &val_rows, &mut reqs)?;
         let missing: Vec<_> = reqs
             .into_iter()
-            .filter(|r| bufs.get_request(r).is_none())
+            .filter(|r| !bufs.satisfies_request(r))
             .collect();
         if !missing.is_empty() {
             return self.submit_io(
@@ -1212,7 +1212,7 @@ impl Worker {
         )?;
         let missing: Vec<_> = reqs
             .into_iter()
-            .filter(|r| bufs.get_request(r).is_none())
+            .filter(|r| !bufs.satisfies_request(r))
             .collect();
         if !missing.is_empty() {
             return self.submit_io(
@@ -1490,7 +1490,7 @@ impl Worker {
         )?;
         let missing: Vec<_> = reqs
             .into_iter()
-            .filter(|r| bufs.get_request(r).is_none())
+            .filter(|r| !bufs.satisfies_request(r))
             .collect();
         if !missing.is_empty() {
             return self.submit_io(
@@ -1567,7 +1567,7 @@ impl Worker {
         )?;
         let missing: Vec<_> = reqs
             .into_iter()
-            .filter(|r| bufs.get_request(r).is_none())
+            .filter(|r| !bufs.satisfies_request(r))
             .collect();
         if !missing.is_empty() {
             return self.submit_io(
@@ -1671,7 +1671,7 @@ impl Worker {
             )?;
             let missing: Vec<_> = reqs
                 .into_iter()
-                .filter(|r| bufs.get_request(r).is_none())
+                .filter(|r| !bufs.satisfies_request(r))
                 .collect();
             if !missing.is_empty() {
                 return self.submit_io(
@@ -1811,7 +1811,7 @@ impl Worker {
                     }
                     for ar in announce_reqs.drain(..) {
                         let placement = ar.placement();
-                        if carried_bufs.get_request(&ar).is_none()
+                        if !carried_bufs.satisfies_request(&ar)
                             && !targets.contains(&(ar.target, placement))
                         {
                             let _ = self.io_session.submit_placed(
@@ -1839,7 +1839,7 @@ impl Worker {
                     {
                         for ar in announce_reqs {
                             let placement = ar.placement();
-                            if carried_bufs.get_request(&ar).is_none()
+                            if !carried_bufs.satisfies_request(&ar)
                                 && !targets.contains(&(ar.target, placement))
                             {
                                 let _ = self.io_session.submit_placed(
@@ -1878,7 +1878,7 @@ impl Worker {
                 {
                     for ar in announce_reqs {
                         let placement = ar.placement();
-                        if carried_bufs.get_request(&ar).is_none()
+                        if !carried_bufs.satisfies_request(&ar)
                             && !targets.contains(&(ar.target, placement))
                         {
                             let _ = self.io_session.submit_placed(

@@ -83,6 +83,11 @@ impl ArrayExporter {
         })
     }
 
+    /// Consumes this exporter and returns its reusable [`ExecutionCtx`].
+    pub(crate) fn into_ctx(self) -> ExecutionCtx {
+        self.ctx
+    }
+
     /// Export data into current chunk.
     /// Returns true if there is data to be written into next chunk or false if
     /// this exporter is exhausted.

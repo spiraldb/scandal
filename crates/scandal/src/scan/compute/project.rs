@@ -60,9 +60,9 @@ pub(crate) fn execute_decode_lease(
         let slot0 = runtime.blueprint.slot_for_field_id(FieldId(0));
         let mut agg_arr = if !residual
             && (peel_dict_plan(&plan).is_some() || matches!(plan.as_ref(), Plan::Leaf(_)))
-            && let Some(cached) = state.col_cache.get(slot0, &live_rows_orig)
+            && let Some(cached) = state.col_cache.get_or_materialize(slot0, &live_rows_orig)?
         {
-            cached.clone()
+            cached
         } else {
             decode_plan_with_cols(
                 state,
@@ -109,9 +109,9 @@ pub(crate) fn execute_decode_lease(
         .into_array()
     } else if !residual
         && (peel_dict_plan(&plan).is_some() || matches!(plan.as_ref(), Plan::Leaf(_)))
-        && let Some(cached) = state.col_cache.get(slot0, &live_rows_orig)
+        && let Some(cached) = state.col_cache.get_or_materialize(slot0, &live_rows_orig)?
     {
-        cached.clone()
+        cached
     } else if residual {
         let needed = runtime.blueprint.masks.total_cols.clone();
         decode_plan_with_cols(

@@ -10,8 +10,9 @@ mod tests;
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
+use arc_swap::ArcSwap;
 use hashbrown::HashMap;
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxBuildHasher;
@@ -23,19 +24,111 @@ use crate::budget::SegmentBudget;
 use crate::io::object::{ObjectId, ObjectIdentity, ObjectSpec};
 use crate::io::scope::{IoScope, ScopeId};
 use crate::io::session::{IoSession, SessionId};
-use crate::io::types::{IoLimits, MemoryPlacement};
+use crate::io::types::{ByteRead, IoLimits, MemoryPlacement};
 use crate::kernel::ObjectLatencyProfile;
 use crate::sync::{WaitQueue, Waiter};
 
 use self::demand::{BatchDeliveries, Demand, EntryState, SessionDeliveries};
 
+pub(super) const NUM_SUB_SHARDS: usize = 16;
+
+#[inline]
+pub(super) fn stripe_shift_for_coalesce(max_size: u64) -> u32 {
+    max_size
+        .max(1 << 22)
+        .next_power_of_two()
+        .trailing_zeros()
+        .clamp(22, 24)
+}
+
+#[inline]
+pub(super) fn sub_shard_for_read_with_shift(
+    read: ByteRead,
+    object_len: Option<u64>,
+    stripe_shift: u32,
+) -> usize {
+    match (read, object_len) {
+        (ByteRead::Range { offset, .. }, _) => {
+            ((offset >> stripe_shift) as usize) & (NUM_SUB_SHARDS - 1)
+        }
+        (ByteRead::Suffix { len }, Some(file_len)) => {
+            let offset = file_len.saturating_sub(u64::from(len));
+            ((offset >> stripe_shift) as usize) & (NUM_SUB_SHARDS - 1)
+        }
+        (ByteRead::Suffix { .. }, None) => 0,
+    }
+}
+
+#[repr(align(128))]
+struct SubShard {
+    queued_in_formable: AtomicBool,
+    demand: Mutex<Demand>,
+}
+
+impl SubShard {
+    fn new(spec_len: Option<u64>) -> Self {
+        Self {
+            queued_in_formable: AtomicBool::new(false),
+            demand: Mutex::new(Demand::new(spec_len)),
+        }
+    }
+}
+
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
+impl<T> std::ops::Deref for CachePadded<T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
 struct ObjectShard {
     id: ObjectId,
     spec: ObjectSpec,
-    latency_rtt_ns: AtomicU64,
-    latency_bw_bps: AtomicU64,
-    queued_in_formable: AtomicBool,
-    demand: Mutex<Demand>,
+    stripe_shift: u32,
+    latency_rtt_ns: CachePadded<AtomicU64>,
+    latency_bw_bps: CachePadded<AtomicU64>,
+    in_flight_count: CachePadded<AtomicUsize>,
+    seeded_mask: CachePadded<AtomicU16>,
+    pioneer_mask: CachePadded<AtomicU16>,
+    object_len: CachePadded<AtomicU64>,
+    sub_shards: [SubShard; NUM_SUB_SHARDS],
+}
+
+impl ObjectShard {
+    #[inline]
+    fn sub_shard_for_read(&self, read: ByteRead) -> usize {
+        sub_shard_for_read_with_shift(read, self.object_len(), self.stripe_shift)
+    }
+
+    #[inline]
+    fn object_len(&self) -> Option<u64> {
+        let len = self.object_len.load(Ordering::Acquire);
+        if len == u64::MAX { None } else { Some(len) }
+    }
+
+    #[inline]
+    fn set_object_len(&self, len: u64) {
+        self.object_len.store(len, Ordering::Release);
+    }
+
+    #[inline]
+    fn update_seed_masks(&self, sub_idx: usize, has_seeds: bool, has_pioneer: bool) {
+        let bit = 1u16 << sub_idx;
+        if has_seeds {
+            self.seeded_mask.fetch_or(bit, Ordering::Release);
+        } else {
+            self.seeded_mask.fetch_and(!bit, Ordering::Release);
+        }
+        if has_pioneer {
+            self.pioneer_mask.fetch_or(bit, Ordering::Release);
+        } else {
+            self.pioneer_mask.fetch_and(!bit, Ordering::Release);
+        }
+    }
 }
 
 struct Registry {
@@ -46,6 +139,9 @@ struct Registry {
 
 #[repr(align(128))]
 struct PaddedUsize(AtomicUsize);
+
+#[repr(align(128))]
+struct PaddedFormable(Mutex<VecDeque<(Arc<ObjectShard>, usize)>>);
 
 #[repr(align(128))]
 struct PaddedU64(AtomicU64);
@@ -63,7 +159,11 @@ pub struct IoScheduler {
     limits: IoLimits,
     budget: Option<SegmentBudget>,
     registry: RwLock<Registry>,
-    formable: Mutex<VecDeque<Arc<ObjectShard>>>,
+    shards: ArcSwap<Vec<Option<Arc<ObjectShard>>>>,
+    formable: [PaddedFormable; NUM_SUB_SHARDS],
+    pioneer_formable: PaddedFormable,
+    pioneer_formable_len: PaddedUsize,
+    formable_cursor: PaddedUsize,
     formable_len: PaddedUsize,
     forming_reads: PaddedUsize,
     in_flight_reads: PaddedUsize,
@@ -110,7 +210,11 @@ impl IoScheduler {
                 by_identity: HashMap::with_hasher(FxBuildHasher),
                 next_id: 1,
             }),
-            formable: Mutex::new(VecDeque::new()),
+            shards: ArcSwap::from_pointee(Vec::new()),
+            formable: std::array::from_fn(|_| PaddedFormable(Mutex::new(VecDeque::new()))),
+            pioneer_formable: PaddedFormable(Mutex::new(VecDeque::new())),
+            pioneer_formable_len: PaddedUsize(AtomicUsize::new(0)),
+            formable_cursor: PaddedUsize(AtomicUsize::new(0)),
             formable_len: PaddedUsize(AtomicUsize::new(0)),
             forming_reads: PaddedUsize(AtomicUsize::new(0)),
             in_flight_reads: PaddedUsize(AtomicUsize::new(0)),
@@ -190,22 +294,41 @@ impl IoScheduler {
         reg.next_id = reg.next_id.wrapping_add(1);
         let shard = Arc::new(ObjectShard {
             id,
-            demand: Mutex::new(Demand::new(spec.len)),
+            sub_shards: std::array::from_fn(|_| SubShard::new(spec.len)),
             spec: spec.clone(),
-            latency_rtt_ns: AtomicU64::new(profile.rtt_ns),
-            latency_bw_bps: AtomicU64::new(profile.bandwidth_bytes_per_sec),
-            queued_in_formable: AtomicBool::new(false),
+            latency_rtt_ns: CachePadded(AtomicU64::new(profile.rtt_ns)),
+            latency_bw_bps: CachePadded(AtomicU64::new(profile.bandwidth_bytes_per_sec)),
+            in_flight_count: CachePadded(AtomicUsize::new(0)),
+            seeded_mask: CachePadded(AtomicU16::new(0)),
+            pioneer_mask: CachePadded(AtomicU16::new(0)),
+            object_len: CachePadded(AtomicU64::new(spec.len.unwrap_or(u64::MAX))),
+            stripe_shift: stripe_shift_for_coalesce(spec.coalesce.map_or(1 << 20, |c| c.max_size)),
         });
         reg.by_identity.insert(spec.identity, id);
-        reg.by_id.insert(id, shard);
+        reg.by_id.insert(id, Arc::clone(&shard));
+        let idx = id.0 as usize;
+        let current = self.shards.load();
+        let mut next = (**current).clone();
+        if next.len() <= idx {
+            next.resize(idx + 1, None);
+        }
+        next[idx] = Some(shard);
+        self.shards.store(Arc::new(next));
         id
+    }
+
+    #[inline]
+    fn shard(&self, id: ObjectId) -> Option<Arc<ObjectShard>> {
+        self.shards
+            .load()
+            .get(id.0 as usize)
+            .and_then(|s| s.as_ref().map(Arc::clone))
     }
 
     /// Looks up the `ObjectSpec` for a registered `ObjectId`.
     #[must_use]
     pub fn registration(&self, id: ObjectId) -> Option<ObjectSpec> {
-        let reg = self.registry.read();
-        let shard = reg.by_id.get(&id)?;
+        let shard = self.shard(id)?;
         let mut spec = shard.spec.clone();
         let rtt = shard.latency_rtt_ns.load(Ordering::Relaxed);
         let bw = shard.latency_bw_bps.load(Ordering::Relaxed);
@@ -220,8 +343,7 @@ impl IoScheduler {
     /// for `id` in $O(1)$ without cloning `ObjectSpec`.
     #[must_use]
     pub fn latency_profile(&self, id: ObjectId) -> Option<ObjectLatencyProfile> {
-        let reg = self.registry.read();
-        let shard = reg.by_id.get(&id)?;
+        let shard = self.shard(id)?;
         Some(ObjectLatencyProfile::new(
             shard.latency_rtt_ns.load(Ordering::Relaxed),
             shard.latency_bw_bps.load(Ordering::Relaxed),
@@ -261,11 +383,7 @@ impl IoScheduler {
     /// its live [`ObjectLatencyProfile`] (`rtt_ns`, `bandwidth_bytes_per_sec`) and [`CoalesceConfig`],
     /// clamped to `file_len` (or the object's known length) when available.
     #[must_use]
-    pub fn recommended_footer_tail_bytes(
-        &self,
-        object_id: ObjectId,
-        file_len: Option<u64>,
-    ) -> u32 {
+    pub fn recommended_footer_tail_bytes(&self, object_id: ObjectId, file_len: Option<u64>) -> u32 {
         const MIN_TAIL_BYTES: u64 = 64 * 1024;
         const DEFAULT_MAX_TAIL_BYTES: u64 = 2 * 1024 * 1024;
         const HARD_MAX_TAIL_BYTES: u64 = 4 * 1024 * 1024;
@@ -274,9 +392,7 @@ impl IoScheduler {
             let reg = self.registry.read();
             match reg.by_id.get(&object_id) {
                 Some(shard) => {
-                    let len = file_len
-                        .or_else(|| shard.demand.lock().object_len)
-                        .or(shard.spec.len);
+                    let len = file_len.or_else(|| shard.object_len()).or(shard.spec.len);
                     (
                         shard.latency_rtt_ns.load(Ordering::Relaxed),
                         shard.latency_bw_bps.load(Ordering::Relaxed),
@@ -311,8 +427,7 @@ impl IoScheduler {
         complete_ns: u64,
         bytes_transferred: u64,
     ) {
-        let reg = self.registry.read();
-        let Some(shard) = reg.by_id.get(&id) else {
+        let Some(shard) = self.shard(id) else {
             return;
         };
         let prev = ObjectLatencyProfile::new(
@@ -354,6 +469,13 @@ impl IoScheduler {
             let mut reg = self.registry.write();
             if let Some(shard) = reg.by_id.remove(&id) {
                 let _ = reg.by_identity.remove(&shard.spec.identity);
+                let idx = id.0 as usize;
+                let current = self.shards.load();
+                if idx < current.len() {
+                    let mut next = (**current).clone();
+                    next[idx] = None;
+                    self.shards.store(Arc::new(next));
+                }
                 Some(shard)
             } else {
                 None
@@ -368,8 +490,14 @@ impl IoScheduler {
         let unreg_err: SharedVortexResult<BufferHandle> =
             Err(Arc::new(vortex_err!("ObjectId {:?} unregistered", id)));
 
-        let (drained_slab_bytes, drained_held_bytes, drained_if_reads, drained_if_bytes) = {
-            let mut demand = shard.demand.lock();
+        let (
+            mut drained_slab_bytes,
+            mut drained_held_bytes,
+            mut drained_if_reads,
+            mut drained_if_bytes,
+        ) = (0usize, 0usize, 0usize, 0usize);
+        for (sub_idx, sub) in shard.sub_shards.iter().enumerate() {
+            let mut demand = sub.demand.lock();
             let slabs: usize = demand.gap_slabs.drain(..).map(|s| s.buffer.len()).sum();
             let mut held = 0usize;
             for (k, mut entry) in demand.entries.drain() {
@@ -404,8 +532,14 @@ impl IoScheduler {
                 }
             }
             demand.in_flight_count = 0;
-            (slabs, held, if_reads, if_bytes)
-        };
+            drained_slab_bytes = drained_slab_bytes.saturating_add(slabs);
+            drained_held_bytes = drained_held_bytes.saturating_add(held);
+            drained_if_reads = drained_if_reads.saturating_add(if_reads);
+            drained_if_bytes = drained_if_bytes.saturating_add(if_bytes);
+            drop(demand);
+            self.remove_formable_if_present(&shard, sub_idx);
+        }
+        shard.in_flight_count.store(0, Ordering::Release);
 
         if drained_slab_bytes > 0 {
             self.gap_slab_bytes
@@ -537,22 +671,106 @@ impl IoScheduler {
     /// Returns the known byte length of `object_id` if provided at registration or resolved via a `Suffix` read.
     #[must_use]
     pub fn object_len(&self, object_id: ObjectId) -> Option<u64> {
-        let shard = self.registry.read().by_id.get(&object_id).cloned()?;
-        let demand = shard.demand.lock();
-        demand.object_len
+        self.shard(object_id)?.object_len()
     }
 
-    fn enqueue_formable(&self, shard: &Arc<ObjectShard>) {
-        if !shard.queued_in_formable.swap(true, Ordering::AcqRel) {
-            self.formable.lock().push_back(Arc::clone(shard));
-            self.formable_len.0.fetch_add(1, Ordering::Release);
+    fn enqueue_formable(&self, shard: &Arc<ObjectShard>, sub_idx: usize) {
+        let sub = &shard.sub_shards[sub_idx];
+        if !sub.queued_in_formable.load(Ordering::Acquire) {
+            let is_pioneer = (shard.pioneer_mask.load(Ordering::Acquire) & (1u16 << sub_idx)) != 0;
+            if is_pioneer {
+                let mut q = self.pioneer_formable.0.lock();
+                if !sub.queued_in_formable.swap(true, Ordering::AcqRel) {
+                    q.push_back((Arc::clone(shard), sub_idx));
+                    self.pioneer_formable_len.0.fetch_add(1, Ordering::Release);
+                    self.formable_len.0.fetch_add(1, Ordering::Release);
+                }
+            } else {
+                let mut q = self.formable[sub_idx].0.lock();
+                if !sub.queued_in_formable.swap(true, Ordering::AcqRel) {
+                    q.push_back((Arc::clone(shard), sub_idx));
+                    self.formable_len.0.fetch_add(1, Ordering::Release);
+                }
+            }
         }
     }
 
-    fn pop_formable(&self) -> Option<Arc<ObjectShard>> {
-        let shard = self.formable.lock().pop_front()?;
-        self.formable_len.0.fetch_sub(1, Ordering::AcqRel);
-        shard.queued_in_formable.store(false, Ordering::Release);
-        Some(shard)
+    fn pop_formable(&self) -> Option<(Arc<ObjectShard>, usize)> {
+        if self.pioneer_formable_len.0.load(Ordering::Acquire) > 0 {
+            let mut q = self.pioneer_formable.0.lock();
+            if let Some((shard, sub_idx)) = q.pop_front() {
+                self.pioneer_formable_len.0.fetch_sub(1, Ordering::AcqRel);
+                self.formable_len.0.fetch_sub(1, Ordering::AcqRel);
+                shard.sub_shards[sub_idx]
+                    .queued_in_formable
+                    .store(false, Ordering::Release);
+                return Some((shard, sub_idx));
+            }
+        }
+        let start = self.formable_cursor.0.fetch_add(1, Ordering::Relaxed);
+        for offset in 0..NUM_SUB_SHARDS {
+            let idx = (start.wrapping_add(offset)) & (NUM_SUB_SHARDS - 1);
+            if let Some(mut q) = self.formable[idx].0.try_lock()
+                && let Some((shard, sub_idx)) = q.pop_front()
+            {
+                self.formable_len.0.fetch_sub(1, Ordering::AcqRel);
+                shard.sub_shards[sub_idx]
+                    .queued_in_formable
+                    .store(false, Ordering::Release);
+                return Some((shard, sub_idx));
+            }
+        }
+        for offset in 0..NUM_SUB_SHARDS {
+            let idx = (start.wrapping_add(offset)) & (NUM_SUB_SHARDS - 1);
+            let mut q = self.formable[idx].0.lock();
+            if let Some((shard, sub_idx)) = q.pop_front() {
+                self.formable_len.0.fetch_sub(1, Ordering::AcqRel);
+                shard.sub_shards[sub_idx]
+                    .queued_in_formable
+                    .store(false, Ordering::Release);
+                return Some((shard, sub_idx));
+            }
+        }
+        None
+    }
+
+    fn snapshot_formable(&self) -> smallvec::SmallVec<[(Arc<ObjectShard>, usize); 8]> {
+        let mut out = smallvec::SmallVec::new();
+        {
+            let q = self.pioneer_formable.0.lock();
+            out.extend(q.iter().cloned());
+        }
+        for f in &self.formable {
+            let q = f.0.lock();
+            out.extend(q.iter().cloned());
+        }
+        out
+    }
+
+    fn remove_formable_if_present(&self, shard: &Arc<ObjectShard>, sub_idx: usize) {
+        let sub = &shard.sub_shards[sub_idx];
+        if sub.queued_in_formable.load(Ordering::Acquire) {
+            let mut q = self.formable[sub_idx].0.lock();
+            if sub.queued_in_formable.swap(false, Ordering::AcqRel) {
+                if let Some(pos) = q
+                    .iter()
+                    .position(|(s, si)| Arc::ptr_eq(s, shard) && *si == sub_idx)
+                {
+                    q.remove(pos);
+                    self.formable_len.0.fetch_sub(1, Ordering::AcqRel);
+                } else {
+                    drop(q);
+                    let mut pq = self.pioneer_formable.0.lock();
+                    if let Some(pos) = pq
+                        .iter()
+                        .position(|(s, si)| Arc::ptr_eq(s, shard) && *si == sub_idx)
+                    {
+                        pq.remove(pos);
+                        self.pioneer_formable_len.0.fetch_sub(1, Ordering::AcqRel);
+                        self.formable_len.0.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+            }
+        }
     }
 }

@@ -49,8 +49,6 @@ use crate::plan::{
 };
 use crate::scan::{OrderMode, Progress, Scan, Step};
 
-use super::MAX_DICT_FILTER_CACHE_ENTRIES;
-
 #[derive(Debug)]
 struct CountingLeaf {
     arr: ArrayRef,
@@ -547,10 +545,11 @@ fn ephemeral_lazy_dicts_with_colliding_share_id_never_aba_and_bound_cache_size()
         .collect();
     assert_eq!(got, expected);
     assert!(
-        worker.dict_filter_cache.read().len() <= MAX_DICT_FILTER_CACHE_ENTRIES,
-        "dict_filter_cache len ({}) exceeded MAX_DICT_FILTER_CACHE_ENTRIES ({})",
-        worker.dict_filter_cache.read().len(),
-        MAX_DICT_FILTER_CACHE_ENTRIES,
+        worker.dict_filter_cache.len()
+            <= super::super::compute::MAX_DICT_FILTER_CACHE_TOTAL_ENTRIES,
+        "dict_filter_cache len ({}) exceeded MAX_DICT_FILTER_CACHE_TOTAL_ENTRIES ({})",
+        worker.dict_filter_cache.len(),
+        super::super::compute::MAX_DICT_FILTER_CACHE_TOTAL_ENTRIES,
     );
     Ok(())
 }

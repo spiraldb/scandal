@@ -310,6 +310,14 @@ duckdb_state register_table_scan(DatabaseInstance &db,
 
 } // namespace
 
+bool is_table_scan(const BoundTableFunction &function) {
+    return function.function == TableScanFunction;
+}
+
+void *table_scan_ffi_bind(const FunctionData *bind_data) {
+    return GetFfiBind(bind_data);
+}
+
 extern "C" duckdb_state duckdb_vx_register_table_scan(duckdb_database ffi_db,
                                                       const char *name,
                                                       const char *extension,

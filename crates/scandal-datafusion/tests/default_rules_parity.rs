@@ -1319,16 +1319,27 @@ async fn default_rules_residual_filters_limit_offset_and_sorted_probe_parity() -
         ),
     )?;
 
-    // 1. Verify inexact pushed Decimal->Float64 filter NEVER gets bypassed by ScandalAggExec or ScandalGroupByExec!
+    // 1. Verify inexact pushed Decimal->Float32 filter NEVER gets bypassed by ScandalAggExec,
+    //    while provably exact Decimal(p<=15)->Float64 filter DOES push cleanly!
     for tbl in ["vx_f", "pq_f"] {
         let inexact_agg_plan = physical_plan_string(
             &scandal_ctx,
-            &format!("SELECT COUNT(*), SUM(qty) FROM {tbl} WHERE CAST(price AS DOUBLE) >= 0.06"),
+            &format!("SELECT COUNT(*), SUM(qty) FROM {tbl} WHERE CAST(price AS FLOAT) >= 0.06"),
         )
         .await?;
         assert!(
             !inexact_agg_plan.contains("ScandalAggExec"),
             "ScandalAggExec must NOT bypass residual FilterExec on inexact Decimal cast ({tbl}):\n{inexact_agg_plan}"
+        );
+
+        let exact_agg_plan = physical_plan_string(
+            &scandal_ctx,
+            &format!("SELECT COUNT(*), SUM(qty) FROM {tbl} WHERE CAST(price AS DOUBLE) >= 0.06"),
+        )
+        .await?;
+        assert!(
+            exact_agg_plan.contains("ScandalAggExec"),
+            "ScandalAggExec should push provably exact Decimal(p<=15)->Float64 cast ({tbl}):\n{exact_agg_plan}"
         );
 
         let residual_udf_plan = physical_plan_string(
@@ -1388,7 +1399,11 @@ async fn default_rules_residual_filters_limit_offset_and_sorted_probe_parity() -
         ),
         // Inner LIMIT / OFFSET under outer aggregates and outer TopK
         (
-            "SELECT COUNT(*), SUM(id) FROM (SELECT id FROM __TBL__ WHERE active = true LIMIT 7)",
+            "SELECT COUNT(*), MIN(active), MAX(active) FROM (SELECT active FROM __TBL__ WHERE active = true LIMIT 7)",
+            true,
+        ),
+        (
+            "SELECT COUNT(*), SUM(id) FROM (SELECT id FROM __TBL__ WHERE active = true ORDER BY id LIMIT 7)",
             true,
         ),
         (

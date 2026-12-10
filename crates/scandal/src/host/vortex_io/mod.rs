@@ -105,9 +105,16 @@ impl VortexReadAtDriver {
         known_len: Option<u64>,
         profile: ObjectLatencyProfile,
     ) -> ObjectId {
-        let coalesce = reader
-            .coalesce_config()
-            .map(|c| CoalesceConfig::new(c.distance, c.max_size));
+        let local_file = vortex_io::CoalesceConfig::file();
+        let coalesce = reader.coalesce_config().map(|c| {
+            if c.distance < 256 * 1024
+                || (c.distance == local_file.distance && c.max_size == local_file.max_size)
+            {
+                CoalesceConfig::nvme()
+            } else {
+                CoalesceConfig::new(c.distance, c.max_size)
+            }
+        });
         let concurrency = reader.concurrency().max(1);
         let spec = ObjectSpec::new(
             ObjectIdentity::unique(name),

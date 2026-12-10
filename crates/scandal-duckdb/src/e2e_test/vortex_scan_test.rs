@@ -685,6 +685,7 @@ fn test_vortex_scan_v3_uses_duckdb_filesystem_and_async_tasks() -> Result<()> {
     crate::set_scan_v3(true);
 
     let reads_before = NATIVE_IO_STATS.reads.load(Ordering::Relaxed);
+    let inline_before = NATIVE_IO_STATS.inline_reads.load(Ordering::Relaxed);
     let blocked_before = NATIVE_IO_STATS.blocked_on_reads.load(Ordering::Relaxed);
 
     let res = query_i64_column(&path, "SELECT count(*) FROM ? WHERE b < 50");
@@ -697,8 +698,13 @@ fn test_vortex_scan_v3_uses_duckdb_filesystem_and_async_tasks() -> Result<()> {
         "V3 scan must read segments through DuckDB's FileSystem"
     );
     assert!(
-        NATIVE_IO_STATS.blocked_on_reads.load(Ordering::Relaxed) > blocked_before,
-        "V3 scan must yield DuckDB async I/O tasks instead of blocking on Vortex runtime"
+        NATIVE_IO_STATS.inline_reads.load(Ordering::Relaxed) > inline_before,
+        "local V3 scan must execute preads inline on the calling DuckDB worker thread"
+    );
+    assert_eq!(
+        NATIVE_IO_STATS.blocked_on_reads.load(Ordering::Relaxed),
+        blocked_before,
+        "local V3 scan must not bounce local reads onto DuckDB TASK_EXECUTOR"
     );
     assert_eq!(
         NATIVE_IO_STATS.open_files.load(Ordering::Relaxed),
@@ -768,6 +774,7 @@ fn test_vortex_table_scan_multi_file_v3_native_io() -> Result<()> {
     };
 
     let reads_before = NATIVE_IO_STATS.reads.load(Ordering::Relaxed);
+    let inline_before = NATIVE_IO_STATS.inline_reads.load(Ordering::Relaxed);
     let blocked_before = NATIVE_IO_STATS.blocked_on_reads.load(Ordering::Relaxed);
 
     // 1. Glob multi-file table scan + aggregation
@@ -791,14 +798,19 @@ fn test_vortex_table_scan_multi_file_v3_native_io() -> Result<()> {
     ))?;
     assert_eq!(empty_count, 0);
 
-    // 4. Verify DuckDB's native FileSystem + async task pool served the table scan
+    // 4. Verify DuckDB's native FileSystem served local reads inline without TASK_EXECUTOR bounce
     assert!(
         NATIVE_IO_STATS.reads.load(Ordering::Relaxed) > reads_before,
         "vortex_table_scan must read through DuckDB's FileSystem"
     );
     assert!(
-        NATIVE_IO_STATS.blocked_on_reads.load(Ordering::Relaxed) > blocked_before,
-        "vortex_table_scan must schedule DuckDB async I/O tasks"
+        NATIVE_IO_STATS.inline_reads.load(Ordering::Relaxed) > inline_before,
+        "local vortex_table_scan must execute preads inline on the calling DuckDB worker thread"
+    );
+    assert_eq!(
+        NATIVE_IO_STATS.blocked_on_reads.load(Ordering::Relaxed),
+        blocked_before,
+        "local vortex_table_scan must not bounce local reads onto DuckDB TASK_EXECUTOR"
     );
     assert_eq!(
         NATIVE_IO_STATS.open_files.load(Ordering::Relaxed),

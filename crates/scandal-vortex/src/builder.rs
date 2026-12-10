@@ -49,6 +49,7 @@ pub struct VortexPlanBuilder {
     object_identity: Option<ObjectIdentity>,
     shared_state: Option<Arc<VortexSharedState>>,
     decoded_cache: Option<Arc<DecodedSegmentCache>>,
+    expected_workers: usize,
 }
 
 impl VortexPlanBuilder {
@@ -67,6 +68,16 @@ impl VortexPlanBuilder {
     pub fn natural_chunk_windows_for_cols(
         root: &LayoutRef,
         cols: Option<&ColMask>,
+    ) -> VortexResult<Option<Vec<Range<u64>>>> {
+        Self::natural_chunk_windows_for_cols_with_workers(root, cols, 16)
+    }
+
+    /// Like [`Self::natural_chunk_windows_for_cols`], scaling the minimum window count
+    /// threshold by `expected_workers`.
+    pub fn natural_chunk_windows_for_cols_with_workers(
+        root: &LayoutRef,
+        cols: Option<&ColMask>,
+        expected_workers: usize,
     ) -> VortexResult<Option<Vec<Range<u64>>>> {
         const MAX_NATURAL_CHUNK_ROWS: u64 = 131_072;
 
@@ -160,11 +171,34 @@ impl VortexPlanBuilder {
         if cur < full_rows {
             windows.push(cur..full_rows);
         }
-        if windows.len() >= 32 || (windows.len() >= 2 && full_rows <= MAX_NATURAL_CHUNK_ROWS) {
-            Ok(Some(windows))
-        } else {
-            Ok(None)
+        let effective_workers = expected_workers
+            .min(usize::try_from((full_rows / 65_536).max(1)).unwrap_or(usize::MAX))
+            .max(1);
+        let min_windows = effective_workers.saturating_mul(2).clamp(16, 64);
+        if windows.len() >= min_windows
+            || (windows.len() >= 2 && full_rows <= MAX_NATURAL_CHUNK_ROWS)
+        {
+            return Ok(Some(windows));
         }
+
+        let target_rows = (full_rows / min_windows as u64).max(65_536);
+        let mut subdivided = Vec::with_capacity(windows.len().max(min_windows));
+        for w in windows {
+            let len = w.end - w.start;
+            if len <= target_rows {
+                subdivided.push(w);
+            } else {
+                let parts = len.div_ceil(target_rows);
+                let step = len.div_ceil(parts);
+                let mut pos = w.start;
+                while pos < w.end {
+                    let next = (pos + step).min(w.end);
+                    subdivided.push(pos..next);
+                    pos = next;
+                }
+            }
+        }
+        Ok(Some(subdivided))
     }
 
     /// Creates a new `VortexPlanBuilder` with built-in Vortex layout lowerers.
@@ -180,6 +214,7 @@ impl VortexPlanBuilder {
             object_identity: None,
             shared_state: None,
             decoded_cache: None,
+            expected_workers: 16,
         }
     }
 
@@ -203,6 +238,13 @@ impl VortexPlanBuilder {
     #[must_use]
     pub fn with_shared_state(mut self, shared_state: Arc<VortexSharedState>) -> Self {
         self.shared_state = Some(shared_state);
+        self
+    }
+
+    /// Sets the expected worker count used for natural chunk window splitting.
+    #[must_use]
+    pub fn with_expected_workers(mut self, expected_workers: usize) -> Self {
+        self.expected_workers = expected_workers.max(1);
         self
     }
 
@@ -279,8 +321,15 @@ impl VortexPlanBuilder {
         if let Some(shared) = &self.shared_state {
             cx = cx.with_window_and_state(None, Arc::clone(shared));
         } else if let Some(cache) = &self.decoded_cache {
+            let state = Arc::new(
+                VortexSharedState::new()
+                    .with_decoded_segment_cache(Arc::clone(cache))
+                    .with_expected_workers(self.expected_workers),
+            );
+            cx = cx.with_window_and_state(None, state);
+        } else {
             let state =
-                Arc::new(VortexSharedState::new().with_decoded_segment_cache(Arc::clone(cache)));
+                Arc::new(VortexSharedState::new().with_expected_workers(self.expected_workers));
             cx = cx.with_window_and_state(None, state);
         }
         self.registry.lower(layout, &cx)
@@ -426,6 +475,7 @@ impl VortexPlanBuilder {
             Arc::clone(shared)
         } else {
             let mut st = VortexSharedState::with_preloaded_segments(preloaded)
+                .with_expected_workers(self.expected_workers)
                 .with_zone_stats_cache(zone_stats_cache);
             if let Some(cache) = &self.decoded_cache {
                 st = st.with_decoded_segment_cache(Arc::clone(cache));

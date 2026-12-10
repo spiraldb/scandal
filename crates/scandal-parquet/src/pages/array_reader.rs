@@ -14,7 +14,7 @@ use std::sync::{Arc, OnceLock};
 
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, BooleanArray};
-use arrow_buffer::BooleanBufferBuilder;
+use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder, Buffer as ArrowBuffer};
 use arrow_schema::{DataType as ArrowDataType, TimeUnit as ArrowTimeUnit};
 use bytes::Bytes;
 use parquet::arrow::array_reader::{
@@ -44,6 +44,7 @@ use scandal::plan::RowSet;
 
 use super::decompress::{
     DecompressedPageCache, FastPageDecompressor, PageRangePlanner, PageStream, SparseChunkReader,
+    row_set_overlaps_range,
 };
 
 /// Single-column `PageReader` backed by [`SparseChunkReader`], [`FastPageDecompressor`]
@@ -62,11 +63,12 @@ pub(crate) enum PooledColumnPageReader {
         dict_deferred: bool,
         shared_dict_page: Option<Arc<OnceLock<Page>>>,
         fast_dict_ok: Option<Arc<AtomicBool>>,
-        start_page_idx: usize,
         next_page_idx: usize,
         last_needed_row: u64,
+        window_range: Range<u64>,
         is_flat: bool,
         cache_all_pages: bool,
+        page_cache_id: u64,
     },
     Sequential {
         reader: SerializedPageReader<SparseChunkReader>,
@@ -87,6 +89,40 @@ impl PooledColumnPageReader {
         fast_dict_ok: Option<Arc<AtomicBool>>,
         is_flat: bool,
         cache_all_pages: bool,
+        page_cache_id: u64,
+    ) -> ParquetResult<Self> {
+        Self::try_new_with_window(
+            reader,
+            col_meta,
+            file_len,
+            rg_rows,
+            sound_locs,
+            start_page_idx,
+            last_needed_row,
+            0..rg_rows,
+            shared_dict_page,
+            fast_dict_ok,
+            is_flat,
+            cache_all_pages,
+            page_cache_id,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn try_new_with_window(
+        reader: Arc<SparseChunkReader>,
+        col_meta: &ColumnChunkMetaData,
+        file_len: u64,
+        rg_rows: u64,
+        sound_locs: Option<&[PageLocation]>,
+        start_page_idx: usize,
+        last_needed_row: u64,
+        window_range: Range<u64>,
+        shared_dict_page: Option<Arc<OnceLock<Page>>>,
+        fast_dict_ok: Option<Arc<AtomicBool>>,
+        is_flat: bool,
+        cache_all_pages: bool,
+        page_cache_id: u64,
     ) -> ParquetResult<Self> {
         if let Some(locs) = sound_locs {
             let first_data_off = u64::try_from(locs[0].offset)
@@ -116,11 +152,12 @@ impl PooledColumnPageReader {
                 dict_deferred: false,
                 shared_dict_page,
                 fast_dict_ok,
-                start_page_idx,
                 next_page_idx: start_page_idx,
                 last_needed_row,
+                window_range,
                 is_flat,
                 cache_all_pages,
+                page_cache_id,
             })
         } else {
             let total_rows = usize::try_from(rg_rows)
@@ -182,6 +219,7 @@ impl PooledColumnPageReader {
         rg_rows: u64,
         loc: &PageLocation,
         cache_page: bool,
+        page_cache_id: u64,
     ) -> ParquetResult<Page> {
         let off = u64::try_from(loc.offset)
             .map_err(|e| ParquetError::General(format!("Invalid page offset: {e}")))?;
@@ -193,14 +231,25 @@ impl PooledColumnPageReader {
             .slice_range(off, len)
             .map_err(|e| ParquetError::General(e.to_string()))?;
 
-        if let Some(cached) = DecompressedPageCache::get(file_len, off, compression, phys, &raw) {
+        if cache_page
+            && let Some(cached) =
+                DecompressedPageCache::get(page_cache_id, file_len, off, compression, phys, len)
+        {
             return Ok(cached);
         }
         if let Some(page) = FastPageDecompressor::try_decode_page(&raw, col_meta)
             .map_err(|e| ParquetError::General(e.to_string()))?
         {
             if cache_page {
-                DecompressedPageCache::insert(file_len, off, compression, phys, raw, &page);
+                DecompressedPageCache::insert(
+                    page_cache_id,
+                    file_len,
+                    off,
+                    compression,
+                    phys,
+                    len,
+                    &page,
+                );
             }
             return Ok(page);
         }
@@ -226,7 +275,15 @@ impl PooledColumnPageReader {
             .map_err(|e| ParquetError::General(e.to_string()))?
             .ok_or_else(|| ParquetError::EOF(format!("Unexpected EOF at page offset {off}")))?;
         if cache_page {
-            DecompressedPageCache::insert(file_len, off, compression, phys, raw, &page);
+            DecompressedPageCache::insert(
+                page_cache_id,
+                file_len,
+                off,
+                compression,
+                phys,
+                len,
+                &page,
+            );
         }
         Ok(page)
     }
@@ -253,10 +310,11 @@ impl PageReader for PooledColumnPageReader {
                 dict_pending,
                 shared_dict_page,
                 fast_dict_ok,
-                start_page_idx,
                 next_page_idx,
                 last_needed_row,
+                window_range,
                 cache_all_pages,
+                page_cache_id,
                 ..
             } => {
                 if *dict_pending {
@@ -301,8 +359,11 @@ impl PageReader for PooledColumnPageReader {
                     .and_then(|n| u64::try_from(n.first_row_index).ok())
                     .unwrap_or(*rg_rows);
                 *next_page_idx += 1;
-                let should_cache =
-                    *cache_all_pages || idx == *start_page_idx || page_end >= *last_needed_row;
+                let is_sub_rg_window = window_range.start > 0 || window_range.end < *rg_rows;
+                let should_cache = *cache_all_pages
+                    || (is_sub_rg_window
+                        && ((page_start < window_range.start && page_end > window_range.start)
+                            || (page_start < window_range.end && page_end > window_range.end)));
                 let page = Self::decode_indexed_data_page(
                     reader,
                     col_meta,
@@ -310,6 +371,7 @@ impl PageReader for PooledColumnPageReader {
                     *rg_rows,
                     loc,
                     should_cache,
+                    *page_cache_id,
                 )?;
                 Ok(Some(page))
             }
@@ -451,16 +513,58 @@ pub(crate) struct SingleColumnRowGroup<'a> {
     sound_locs: Option<&'a [PageLocation]>,
     start_page_idx: usize,
     last_needed_row: u64,
+    window_range: Range<u64>,
     shared_dict_page: Option<Arc<OnceLock<Page>>>,
     fast_dict_ok: Option<Arc<AtomicBool>>,
-    synthetic_meta: &'a ParquetMetaData,
+    synthetic_meta: Arc<ParquetMetaData>,
+    page_cache_id: u64,
 }
 
 impl<'a> SingleColumnRowGroup<'a> {
-    pub(crate) fn build_synthetic_meta(
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn try_new(
+        reader: Arc<SparseChunkReader>,
+        col_meta: &'a ColumnChunkMetaData,
         descr: &ColumnDescPtr,
+        file_len: u64,
         rg_rows: u64,
-    ) -> VortexResult<ParquetMetaData> {
+        sound_locs: Option<&'a [PageLocation]>,
+        start_page_idx: usize,
+        last_needed_row: u64,
+        window_range: Range<u64>,
+        shared_dict_page: Option<Arc<OnceLock<Page>>>,
+        fast_dict_ok: Option<Arc<AtomicBool>>,
+        cached_meta: Option<&OnceLock<Arc<ParquetMetaData>>>,
+        page_cache_id: u64,
+    ) -> VortexResult<Self> {
+        let synthetic_meta = if let Some(slot) = cached_meta {
+            if let Some(meta) = slot.get() {
+                Arc::clone(meta)
+            } else {
+                let meta = Arc::new(Self::build_synthetic_meta(descr, rg_rows)?);
+                let _ = slot.set(Arc::clone(&meta));
+                meta
+            }
+        } else {
+            Arc::new(Self::build_synthetic_meta(descr, rg_rows)?)
+        };
+        Ok(Self {
+            reader,
+            col_meta,
+            file_len,
+            rg_rows,
+            sound_locs,
+            start_page_idx,
+            last_needed_row,
+            window_range,
+            shared_dict_page,
+            fast_dict_ok,
+            synthetic_meta,
+            page_cache_id,
+        })
+    }
+
+    fn build_synthetic_meta(descr: &ColumnDescPtr, rg_rows: u64) -> VortexResult<ParquetMetaData> {
         let root = SchemaType::group_type_builder("schema")
             .with_fields(vec![descr.self_type_ptr()])
             .build()
@@ -476,33 +580,6 @@ impl<'a> SingleColumnRowGroup<'a> {
         );
         Ok(ParquetMetaData::new(file_meta, Vec::new()))
     }
-
-    #[expect(clippy::too_many_arguments)]
-    pub(crate) fn new(
-        reader: Arc<SparseChunkReader>,
-        col_meta: &'a ColumnChunkMetaData,
-        file_len: u64,
-        rg_rows: u64,
-        sound_locs: Option<&'a [PageLocation]>,
-        start_page_idx: usize,
-        last_needed_row: u64,
-        shared_dict_page: Option<Arc<OnceLock<Page>>>,
-        fast_dict_ok: Option<Arc<AtomicBool>>,
-        synthetic_meta: &'a ParquetMetaData,
-    ) -> Self {
-        Self {
-            reader,
-            col_meta,
-            file_len,
-            rg_rows,
-            sound_locs,
-            start_page_idx,
-            last_needed_row,
-            shared_dict_page,
-            fast_dict_ok,
-            synthetic_meta,
-        }
-    }
 }
 
 impl RowGroups for SingleColumnRowGroup<'_> {
@@ -516,7 +593,7 @@ impl RowGroups for SingleColumnRowGroup<'_> {
                 "SingleColumnRowGroup only holds column 0, requested {i}"
             )));
         }
-        let page_reader = PooledColumnPageReader::try_new(
+        let page_reader = PooledColumnPageReader::try_new_with_window(
             Arc::clone(&self.reader),
             self.col_meta,
             self.file_len,
@@ -524,10 +601,12 @@ impl RowGroups for SingleColumnRowGroup<'_> {
             self.sound_locs,
             self.start_page_idx,
             self.last_needed_row,
+            self.window_range.clone(),
             self.shared_dict_page.clone(),
             self.fast_dict_ok.clone(),
             true,
             false,
+            self.page_cache_id,
         )?;
         Ok(Box::new(SingleChunkPageIterator {
             reader: Some(Box::new(page_reader)),
@@ -851,7 +930,8 @@ pub(crate) fn try_decode_flat_column_via_array_reader(
     eager_dict: bool,
     shared_dict_page: Option<Arc<OnceLock<Page>>>,
     fast_dict_ok: Option<Arc<AtomicBool>>,
-    synthetic_meta: Option<&ParquetMetaData>,
+    cached_meta: Option<&OnceLock<Arc<ParquetMetaData>>>,
+    page_cache_id: u64,
 ) -> VortexResult<Option<ArrayRef>> {
     if descr.max_rep_level() != 0 || descr.max_def_level() > 1 {
         return Ok(None);
@@ -863,6 +943,85 @@ pub(crate) fn try_decode_flat_column_via_array_reader(
     };
 
     let chunk_range = PageRangePlanner::validate_chunk_bounds(col_meta, file_len)?;
+    let is_bitmap = matches!(rows, RowSet::Bitmap { .. });
+    if is_bitmap {
+        let win_len = window_range.end.saturating_sub(window_range.start);
+        if rows.is_empty() || win_len == 0 || window_range.start >= rg_rows {
+            return Ok(None);
+        }
+        let effective_win_len = win_len.min(rg_rows - window_range.start);
+        let Some(local_mask) = rows.slice_to_mask(0..effective_win_len) else {
+            return Ok(None);
+        };
+        let total_selected = local_mask.true_count();
+        if total_selected == 0 {
+            return Ok(None);
+        }
+        let first_rel = u64::try_from(local_mask.first().unwrap_or(0)).unwrap_or(0);
+        let last_rel = u64::try_from(local_mask.last().unwrap_or(0))
+            .unwrap_or(0)
+            .saturating_add(1);
+        let first_needed_row = window_range.start.saturating_add(first_rel);
+        let last_needed_row = window_range.start.saturating_add(last_rel).min(rg_rows);
+        let sound_locs =
+            locations.filter(|l| PageRangePlanner::offset_index_is_sound(l, &chunk_range, rg_rows));
+
+        let (start_page_idx, base_row_offset) = if let Some(locs) = sound_locs {
+            let idx = locs
+                .partition_point(|l| {
+                    u64::try_from(l.first_row_index).unwrap_or(0) <= first_needed_row
+                })
+                .saturating_sub(1);
+            let base = locs
+                .get(idx)
+                .and_then(|l| u64::try_from(l.first_row_index).ok())
+                .unwrap_or(0);
+            (idx, base)
+        } else {
+            (0, 0)
+        };
+
+        let reader = Arc::new(SparseChunkReader::from_slices(file_len, slices)?);
+        let single_rg = SingleColumnRowGroup::try_new(
+            reader,
+            col_meta,
+            descr,
+            file_len,
+            rg_rows,
+            sound_locs,
+            start_page_idx,
+            last_needed_row,
+            window_range.clone(),
+            shared_dict_page,
+            fast_dict_ok,
+            cached_meta,
+            page_cache_id,
+        )?;
+
+        let arrow_arr = drive_array_reader_over_bitmap(
+            &single_rg,
+            descr,
+            arrow_target,
+            sound_locs,
+            start_page_idx,
+            base_row_offset,
+            rg_rows,
+            window_range,
+            rows,
+            first_needed_row,
+            last_needed_row,
+        )?;
+
+        vortex_ensure!(
+            arrow_arr.len() == total_selected,
+            "ArrayReader returned {} rows, expected {total_selected}",
+            arrow_arr.len()
+        );
+
+        let vortex_arr = convert_arrow_to_vortex(arrow_arr, descr, dtype)?;
+        return Ok(Some(vortex_arr));
+    }
+
     let rg_runs = PageRangePlanner::to_rg_row_runs(rows, window_range, rg_rows);
     if rg_runs.is_empty() {
         return Ok(None);
@@ -897,26 +1056,21 @@ pub(crate) fn try_decode_flat_column_via_array_reader(
 
     let reader = Arc::new(SparseChunkReader::from_slices(file_len, slices)?);
 
-    let owned_meta;
-    let meta = match synthetic_meta {
-        Some(m) => m,
-        None => {
-            owned_meta = SingleColumnRowGroup::build_synthetic_meta(descr, rg_rows)?;
-            &owned_meta
-        }
-    };
-    let single_rg = SingleColumnRowGroup::new(
+    let single_rg = SingleColumnRowGroup::try_new(
         reader,
         col_meta,
+        descr,
         file_len,
         rg_rows,
         sound_locs,
         start_page_idx,
         last_needed_row,
+        window_range.clone(),
         shared_dict_page,
         fast_dict_ok,
-        meta,
-    );
+        cached_meta,
+        page_cache_id,
+    )?;
 
     let arrow_arr = drive_array_reader_over_runs(
         &single_rg,
@@ -938,6 +1092,115 @@ pub(crate) fn try_decode_flat_column_via_array_reader(
 
     let vortex_arr = convert_arrow_to_vortex(arrow_arr, descr, dtype)?;
     Ok(Some(vortex_arr))
+}
+
+/// Fast-path `ArrayReader` driver for `RowSet::Bitmap`: avoids `to_runs_vec()` and
+/// `BooleanBufferBuilder::append_n` loops by slicing `RowSet::Bitmap` directly into
+/// `BitBuffer`s and building an Arrow `BooleanBuffer` for vectorized `arrow_select::filter::filter`.
+#[expect(clippy::too_many_arguments)]
+fn drive_array_reader_over_bitmap(
+    single_rg: &SingleColumnRowGroup<'_>,
+    descr: &ColumnDescPtr,
+    arrow_target: ArrowDataType,
+    sound_locs: Option<&[PageLocation]>,
+    start_page_idx: usize,
+    base_row_offset: u64,
+    rg_rows: u64,
+    window_range: &Range<u64>,
+    rows: &RowSet,
+    first_needed_row: u64,
+    last_needed_row: u64,
+) -> VortexResult<arrow_array::ArrayRef> {
+    let clusters: Vec<Range<u64>> = if let Some(locs) = sound_locs {
+        let mut out: Vec<Range<u64>> = Vec::new();
+        for (offset, loc) in locs[start_page_idx..].iter().enumerate() {
+            let p_start = u64::try_from(loc.first_row_index).unwrap_or(0);
+            if p_start >= last_needed_row {
+                break;
+            }
+            let p_end = locs
+                .get(start_page_idx + offset + 1)
+                .and_then(|next| u64::try_from(next.first_row_index).ok())
+                .unwrap_or(rg_rows);
+            let c_start = p_start.max(first_needed_row);
+            let c_end = p_end.min(last_needed_row);
+            if c_start >= c_end {
+                continue;
+            }
+            let local_span = (c_start - window_range.start)..(c_end - window_range.start);
+            if row_set_overlaps_range(rows, local_span) {
+                if let Some(last) = out.last_mut()
+                    && last.end == c_start
+                {
+                    last.end = c_end;
+                } else {
+                    out.push(c_start..c_end);
+                }
+            }
+        }
+        out
+    } else {
+        std::iter::once(first_needed_row..last_needed_row).collect()
+    };
+
+    let total_cluster_rows: usize = clusters
+        .iter()
+        .map(|c| usize::try_from(c.end - c.start).unwrap_or(0))
+        .sum();
+    let mut array_reader =
+        build_leaf_array_reader(single_rg, descr, arrow_target, total_cluster_rows.max(1))?;
+    let mut row_cursor = base_row_offset;
+
+    for cluster in &clusters {
+        if cluster.start > row_cursor {
+            let gap = usize::try_from(cluster.start - row_cursor)
+                .map_err(|e| vortex_err!("Cluster skip overflow: {e}"))?;
+            let skipped = array_reader
+                .skip_records(gap)
+                .map_err(|e| vortex_err!("ArrayReader::skip_records failed: {e}"))?;
+            vortex_ensure!(skipped == gap, "Skipped {skipped} of {gap} cluster rows");
+        }
+        let to_read = usize::try_from(cluster.end - cluster.start)
+            .map_err(|e| vortex_err!("Cluster read overflow: {e}"))?;
+        let read = array_reader
+            .read_records(to_read)
+            .map_err(|e| vortex_err!("ArrayReader::read_records failed: {e}"))?;
+        vortex_ensure!(read == to_read, "Read {read} of {to_read} cluster rows");
+        row_cursor = cluster.end;
+    }
+
+    let unfiltered = array_reader
+        .consume_batch()
+        .map_err(|e| vortex_err!("ArrayReader::consume_batch failed: {e}"))?;
+
+    let bool_buf = if clusters.len() == 1 {
+        let c = &clusters[0];
+        let c_len = usize::try_from(c.end - c.start).unwrap_or(0);
+        let c_local = (c.start - window_range.start)..(c.end - window_range.start);
+        let bit_buf = rows.slice_to_mask(c_local).map_or_else(
+            || vortex_buffer::BitBuffer::new_unset(c_len),
+            |m| m.to_bit_buffer(),
+        );
+        let arrow_buf = ArrowBuffer::from_slice_ref(bit_buf.inner().as_slice());
+        BooleanBuffer::new(arrow_buf, bit_buf.offset(), bit_buf.len())
+    } else {
+        let mut bit_builder = vortex_buffer::BitBufferMut::with_capacity(total_cluster_rows);
+        for c in &clusters {
+            let c_len = usize::try_from(c.end - c.start).unwrap_or(0);
+            let c_local = (c.start - window_range.start)..(c.end - window_range.start);
+            match rows.slice_to_mask(c_local) {
+                Some(m) => bit_builder.append_buffer(&m.to_bit_buffer()),
+                None => bit_builder.append_n(false, c_len),
+            }
+        }
+        let bit_buf = bit_builder.freeze();
+        let arrow_buf = ArrowBuffer::from_slice_ref(bit_buf.inner().as_slice());
+        BooleanBuffer::new(arrow_buf, bit_buf.offset(), bit_buf.len())
+    };
+
+    let filter_arr = BooleanArray::from(bool_buf);
+    arrow_select::filter::filter(unfiltered.as_ref(), &filter_arr)
+        .map_err(|e| vortex_err!("arrow_select::filter failed: {e}"))
 }
 
 /// Drives `ArrayReader` across `rg_runs` starting at `base_row_offset`:

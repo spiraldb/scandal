@@ -170,6 +170,35 @@ impl Demand {
         let _ = self.seeds[prio as usize].pop_front();
     }
 
+    #[inline]
+    pub(super) fn peek_seed_for_session(
+        &self,
+        session_id: SessionId,
+    ) -> Option<(Priority, usize, u64, DemandKey)> {
+        let prios = [Priority::Pioneer, Priority::Demand, Priority::Prefetch];
+        for prio in prios {
+            for (idx, &(seq, k)) in self.seeds[prio as usize].iter().enumerate() {
+                if let Some(e) = self.entries.get(&k)
+                    && matches!(
+                        e.state,
+                        EntryState::Wanted {
+                            seed_key: Some((p, s))
+                        } if p == prio && s == seq
+                    )
+                    && e.fetches.iter().any(|w| w.session_id == session_id)
+                {
+                    return Some((prio, idx, seq, k));
+                }
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub(super) fn pop_seed_at(&mut self, prio: Priority, idx: usize) {
+        let _ = self.seeds[prio as usize].remove(idx);
+    }
+
     pub(super) fn ensure_wanted_sorted(&mut self) {
         if !self.wanted_sorted {
             self.wanted_ranges
@@ -215,6 +244,7 @@ impl Demand {
         seed_len: u32,
         seed_align: Alignment,
         cfg: Option<CoalesceConfig>,
+        session_filter: Option<SessionId>,
     ) -> (ByteRead, Vec<DemandKey>) {
         self.ensure_wanted_sorted();
 
@@ -245,10 +275,25 @@ impl Demand {
             let mut skipped_right: Vec<(u64, u32, Alignment)> = Vec::new();
             let mut skipped_left: Vec<(u64, u32, Alignment)> = Vec::new();
 
+            let seed_start = start;
+            let mut useful_bytes = end.saturating_sub(start);
+            let mut right_cov_end = end;
+            let mut left_cov_start = seed_start;
+
             // Grow right across offsets >= seed_offset within `seed_placement`.
             for &(_, off, len, align) in &plc_slice[seed_pos..] {
                 if off == seed_offset && len == seed_len {
                     continue;
+                }
+                if let Some(sid) = session_filter {
+                    let key = (ByteRead::range_aligned(off, len, align), seed_placement);
+                    if !self
+                        .entries
+                        .get(&key)
+                        .is_some_and(|e| e.fetches.iter().any(|f| f.session_id == sid))
+                    {
+                        continue;
+                    }
                 }
                 let gap = off.saturating_sub(end);
                 if gap > config.distance {
@@ -266,13 +311,20 @@ impl Demand {
                 let aligned_start = start & !(step - 1);
                 let span = cand_end.saturating_sub(aligned_start);
                 if span <= config.max_size && span <= u64::from(u32::MAX) {
-                    let allows = gap <= config.unconditional_gap
-                        || Self::within_member_waste_budget(
-                            &members,
-                            &skipped_right,
-                            (off, cand_right),
-                            span,
-                        );
+                    let mut total_useful = useful_bytes;
+                    let mut cov_e = right_cov_end;
+                    for &(so, sl, _) in &skipped_right {
+                        let se = so.saturating_add(u64::from(sl));
+                        total_useful =
+                            total_useful.saturating_add(se.saturating_sub(so.max(cov_e)));
+                        cov_e = cov_e.max(se);
+                    }
+                    total_useful =
+                        total_useful.saturating_add(cand_right.saturating_sub(off.max(cov_e)));
+                    cov_e = cov_e.max(cand_right);
+
+                    let allows =
+                        gap <= config.unconditional_gap || span <= total_useful.saturating_mul(2);
                     if allows {
                         for (so, sl, sa) in skipped_right.drain(..) {
                             members.push((ByteRead::range_aligned(so, sl, sa), seed_placement));
@@ -280,6 +332,8 @@ impl Demand {
                         start = aligned_start;
                         end = cand_end;
                         max_align = cand_align;
+                        useful_bytes = total_useful;
+                        right_cov_end = cov_e;
                         members.push((ByteRead::range_aligned(off, len, align), seed_placement));
                     } else {
                         skipped_right.push((off, len, align));
@@ -289,6 +343,16 @@ impl Demand {
 
             // Grow left across offsets < seed_offset in reverse order within `seed_placement`.
             for &(_, off, len, align) in plc_slice[..seed_pos].iter().rev() {
+                if let Some(sid) = session_filter {
+                    let key = (ByteRead::range_aligned(off, len, align), seed_placement);
+                    if !self
+                        .entries
+                        .get(&key)
+                        .is_some_and(|e| e.fetches.iter().any(|f| f.session_id == sid))
+                    {
+                        continue;
+                    }
+                }
                 let cand_right = off.saturating_add(u64::from(len));
                 let gap = start.saturating_sub(cand_right);
                 if gap > config.distance {
@@ -306,13 +370,20 @@ impl Demand {
                 let aligned_start = raw_start & !(step - 1);
                 let span = cand_end.saturating_sub(aligned_start);
                 if span <= config.max_size && span <= u64::from(u32::MAX) {
-                    let allows = gap <= config.unconditional_gap
-                        || Self::within_member_waste_budget(
-                            &members,
-                            &skipped_left,
-                            (off, cand_right),
-                            span,
-                        );
+                    let mut total_useful = useful_bytes;
+                    let mut cov_s = left_cov_start;
+                    for &(so, sl, _) in &skipped_left {
+                        let se = so.saturating_add(u64::from(sl));
+                        total_useful =
+                            total_useful.saturating_add(se.min(cov_s).saturating_sub(so));
+                        cov_s = cov_s.min(so);
+                    }
+                    total_useful =
+                        total_useful.saturating_add(cand_right.min(cov_s).saturating_sub(off));
+                    cov_s = cov_s.min(off);
+
+                    let allows =
+                        gap <= config.unconditional_gap || span <= total_useful.saturating_mul(2);
                     if allows {
                         for (so, sl, sa) in skipped_left.drain(..) {
                             members.push((ByteRead::range_aligned(so, sl, sa), seed_placement));
@@ -320,6 +391,8 @@ impl Demand {
                         start = aligned_start;
                         end = cand_end;
                         max_align = cand_align;
+                        useful_bytes = total_useful;
+                        left_cov_start = cov_s;
                         members.push((ByteRead::range_aligned(off, len, align), seed_placement));
                     } else {
                         skipped_left.push((off, len, align));
@@ -330,39 +403,6 @@ impl Demand {
 
         let phys_len = u32::try_from(end - start).unwrap_or(u32::MAX);
         (ByteRead::range_aligned(start, phys_len, max_align), members)
-    }
-
-    fn within_member_waste_budget(
-        members: &[DemandKey],
-        skipped: &[(u64, u32, Alignment)],
-        cand: (u64, u64),
-        span: u64,
-    ) -> bool {
-        let mut intervals = Vec::with_capacity(members.len() + skipped.len() + 1);
-        for &(read, _) in members {
-            if let ByteRead::Range { offset, len, .. } = read {
-                intervals.push((offset, offset.saturating_add(u64::from(len))));
-            }
-        }
-        for &(so, sl, _) in skipped {
-            intervals.push((so, so.saturating_add(u64::from(sl))));
-        }
-        intervals.push(cand);
-        intervals.sort_unstable_by_key(|&(s, _)| s);
-
-        let mut useful = 0u64;
-        let (mut cur_s, mut cur_e) = intervals[0];
-        for &(s, e) in &intervals[1..] {
-            if s <= cur_e {
-                cur_e = cur_e.max(e);
-            } else {
-                useful = useful.saturating_add(cur_e.saturating_sub(cur_s));
-                cur_s = s;
-                cur_e = e;
-            }
-        }
-        useful = useful.saturating_add(cur_e.saturating_sub(cur_s));
-        span <= useful.saturating_mul(2)
     }
 
     /// Commits `members` to `EntryState::InFlight` and strips them from `wanted_ranges`.
@@ -377,25 +417,12 @@ impl Demand {
             }
         }
         if !self.wanted_ranges.is_empty() {
-            if members.len() * 8 >= self.wanted_ranges.len() {
-                let entries_ref = &self.entries;
-                self.wanted_ranges.retain(|&(plc, off, len, _)| {
-                    entries_ref
-                        .get(&(ByteRead::range(off, len), plc))
-                        .is_some_and(|e| matches!(e.state, EntryState::Wanted { .. }))
-                });
-            } else {
-                self.ensure_wanted_sorted();
-                for &(m_read, m_plc) in members {
-                    if let ByteRead::Range { offset, len, .. } = m_read
-                        && let Ok(pos) = self
-                            .wanted_ranges
-                            .binary_search_by_key(&(m_plc, offset, len), |&(p, o, l, _)| (p, o, l))
-                    {
-                        self.wanted_ranges.remove(pos);
-                    }
-                }
-            }
+            let entries_ref = &self.entries;
+            self.wanted_ranges.retain(|&(plc, off, len, _)| {
+                entries_ref
+                    .get(&(ByteRead::range(off, len), plc))
+                    .is_some_and(|e| matches!(e.state, EntryState::Wanted { .. }))
+            });
         }
     }
 

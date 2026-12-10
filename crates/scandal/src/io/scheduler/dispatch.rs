@@ -8,7 +8,8 @@ use vortex_array::buffer::BufferHandle;
 use vortex_error::SharedVortexResult;
 
 use crate::budget::SegmentBudget;
-use crate::io::session::CompletionSink;
+use crate::io::object::ObjectId;
+use crate::io::session::{CompletionSink, SessionId};
 use crate::io::types::{
     ByteRead, CoalesceConfig, Completion, MemoryPlacement, PhysicalRead, PhysicalReadId, Priority,
 };
@@ -21,6 +22,45 @@ impl IoScheduler {
     /// concurrency, global `IoLimits::concurrency`, and `IoLimits::in_flight_bytes` (with Pioneer
     /// priority ordering `(Priority::{Pioneer, Demand, Prefetch}, seq)`).
     pub fn take_reads(&self, max: usize, out: &mut Vec<PhysicalRead>) -> usize {
+        self.take_reads_inner(None, None, max, out)
+    }
+
+    /// Pulls up to `max` coalesced [`PhysicalRead`]s whose seed belongs to `session_id`.
+    ///
+    /// Preserves intra-morsel coalescing on the same object while never stealing another
+    /// worker's queued seeds.
+    pub fn take_reads_for_session(
+        &self,
+        session_id: SessionId,
+        max: usize,
+        out: &mut Vec<PhysicalRead>,
+    ) -> usize {
+        self.take_reads_inner(Some(session_id), None, max, out)
+    }
+
+    /// Pulls up to `max` coalesced [`PhysicalRead`]s whose seed belongs to `session_id`,
+    /// probing only the `(ObjectId, sub_idx)` pairs in `dirty_shards` instead of
+    /// snapshotting all global `formable` queues.
+    pub fn take_reads_for_session_shards(
+        &self,
+        session_id: SessionId,
+        dirty_shards: &[(ObjectId, u8)],
+        max: usize,
+        out: &mut Vec<PhysicalRead>,
+    ) -> usize {
+        if dirty_shards.is_empty() {
+            return 0;
+        }
+        self.take_reads_inner(Some(session_id), Some(dirty_shards), max, out)
+    }
+
+    fn take_reads_inner(
+        &self,
+        session_filter: Option<SessionId>,
+        explicit_shards: Option<&[(ObjectId, u8)]>,
+        max: usize,
+        out: &mut Vec<PhysicalRead>,
+    ) -> usize {
         if max == 0 || self.formable_len.0.load(Ordering::Acquire) == 0 {
             return 0;
         }
@@ -34,9 +74,32 @@ impl IoScheduler {
         let _forming = FormingGuard(&self.forming_reads.0);
 
         let start_len = out.len();
-        let mut spins_remaining = self.formable_len.0.load(Ordering::Acquire);
         let mut rejected_inboxes: SessionDeliveries = SmallVec::new();
         let mut rejected_batches: BatchDeliveries = SmallVec::new();
+
+        // For session-scoped drains (`take_reads_for_session`), snapshot the formable shards
+        // instead of popping them so a sibling worker's concurrent drain never observes a
+        // transient `formable_len == 0` while its own seeds remain queued on the same shard.
+        let mut scoped_shards: SmallVec<[(Arc<super::ObjectShard>, usize); 8]> =
+            if let Some(dirty) = explicit_shards {
+                let mut v = SmallVec::with_capacity(dirty.len());
+                for &(obj_id, sub_idx) in dirty {
+                    if let Some(shard) = self.shard(obj_id) {
+                        v.push((shard, sub_idx as usize));
+                    }
+                }
+                v
+            } else if session_filter.is_some() {
+                self.snapshot_formable()
+            } else {
+                SmallVec::new()
+            };
+        let mut scoped_idx = 0usize;
+        let mut spins_remaining = if session_filter.is_some() {
+            scoped_shards.len()
+        } else {
+            self.formable_len.0.load(Ordering::Acquire)
+        };
 
         while out.len() - start_len < max && spins_remaining > 0 {
             spins_remaining -= 1;
@@ -45,18 +108,38 @@ impl IoScheduler {
                 break;
             }
 
-            let Some(shard) = self.pop_formable() else {
-                break;
+            let (shard, sub_idx) = if session_filter.is_some() {
+                if scoped_idx >= scoped_shards.len() {
+                    break;
+                }
+                let s = (
+                    Arc::clone(&scoped_shards[scoped_idx].0),
+                    scoped_shards[scoped_idx].1,
+                );
+                scoped_idx += 1;
+                s
+            } else {
+                let Some(s) = self.pop_formable() else {
+                    break;
+                };
+                s
             };
+            let _ = &mut scoped_shards;
 
             let mut requeue = false;
             {
-                let mut demand = shard.demand.lock();
+                let mut demand = shard.sub_shards[sub_idx].demand.lock();
                 while out.len() - start_len < max
-                    && demand.in_flight_count < shard.spec.concurrency
+                    && shard.in_flight_count.load(Ordering::Acquire) < shard.spec.concurrency
                     && self.in_flight_reads.0.load(Ordering::Acquire) < self.limits.concurrency
                 {
-                    let Some((prio, seq, seed_key)) = demand.peek_seed() else {
+                    let Some((prio, seed_idx, seq, seed_key)) = (match session_filter {
+                        Some(sid) => demand.peek_seed_for_session(sid),
+                        None => demand.peek_seed().map(|(p, s, k)| (p, 0, s, k)),
+                    }) else {
+                        if session_filter.is_some() && demand.has_seeds() {
+                            requeue = true;
+                        }
                         break;
                     };
                     let (seed_read, seed_placement) = seed_key;
@@ -76,7 +159,11 @@ impl IoScheduler {
                         break;
                     }
 
-                    demand.pop_seed_front(prio);
+                    if seed_idx == 0 {
+                        demand.pop_seed_front(prio);
+                    } else {
+                        demand.pop_seed_at(prio, seed_idx);
+                    }
 
                     let Some(seed_entry) = demand.entries.get(&seed_key) else {
                         continue;
@@ -90,7 +177,6 @@ impl IoScheduler {
                     // `SegmentBudget::reserves_host_io()` is enabled, e.g. `ScanRuntime` / `HostMemoryAccountant`)!
                     let seed_has_fetchers = !seed_entry.fetches.is_empty();
                     let mut budget_reserved = false;
-                    let mut was_overshoot = false;
                     let seed_len_bytes = seed_read.len();
                     let enforce_host_budget = matches!(seed_placement, MemoryPlacement::Host)
                         && self
@@ -98,139 +184,38 @@ impl IoScheduler {
                             .as_ref()
                             .is_some_and(SegmentBudget::reserves_host_io);
 
-                    if enforce_host_budget && let Some(budget) = &self.budget {
-                        let allow_overshoot = (prio != Priority::Prefetch || seed_has_fetchers)
-                            && self.in_flight_reads.0.load(Ordering::Acquire) == 0
-                            && budget.in_use_bytes() == 0;
-                        let mut reserve_res =
-                            budget.try_reserve_host_checked(seed_len_bytes, allow_overshoot);
-                        if !matches!(reserve_res, Ok(true)) && budget.external_cached_bytes() > 0 {
-                            let _ = self.evict_held_host_across_shards(
-                                shard.id,
-                                &mut demand,
-                                seed_len_bytes,
-                            );
-                            reserve_res =
-                                budget.try_reserve_host_checked(seed_len_bytes, allow_overshoot);
-                        }
-                        match reserve_res {
-                            Ok(true) => {
-                                budget_reserved = true;
-                                was_overshoot = seed_len_bytes > budget.capacity_bytes();
-                            }
-                            Ok(false) => {
-                                if prio == Priority::Prefetch && !seed_has_fetchers {
-                                    if let Some(ent) = demand.entries.get_mut(&seed_key) {
-                                        if ent.fetches.is_empty()
-                                            && ent.retainers.is_empty()
-                                            && ent.shared_scopes.is_empty()
-                                        {
-                                            demand.entries.remove(&seed_key);
-                                            demand.wanted_ranges.retain(|&(p, o, l, _)| {
-                                                (ByteRead::range(o, l), p) != seed_key
-                                            });
-                                        } else {
-                                            ent.state = EntryState::Wanted { seed_key: None };
-                                        }
-                                    }
-                                    continue;
-                                }
-                                demand.seeds[prio as usize].push_front((seq, seed_key));
-                                requeue = true;
-                                break;
-                            }
-                            Err(err) => {
-                                let shared_err: SharedVortexResult<BufferHandle> =
-                                    Err(Arc::new(err));
-                                if let Some(mut ent) = demand.entries.remove(&seed_key) {
-                                    demand.wanted_ranges.retain(|&(p, o, l, _)| {
-                                        (ByteRead::range(o, l), p) != seed_key
-                                    });
-                                    Self::queue_rejected_fetches(
-                                        &mut ent,
-                                        &shared_err,
-                                        &mut rejected_inboxes,
-                                        &mut rejected_batches,
-                                    );
-                                }
-                                continue;
-                            }
-                        }
-                    } else if let MemoryPlacement::Device(dev) = seed_placement
-                        && let Some(budget) = &self.budget
-                        && budget.device_capacity_bytes(dev).is_some()
-                    {
-                        let allow_overshoot = (prio != Priority::Prefetch || seed_has_fetchers)
-                            && budget.device_in_use_bytes(dev) == 0;
-                        if budget.try_reserve_for(seed_len_bytes, seed_placement) {
-                            budget_reserved = true;
-                        } else if allow_overshoot {
-                            budget.force_reserve_for(seed_len_bytes, seed_placement);
-                            budget_reserved = true;
-                            was_overshoot = true;
-                        } else if prio == Priority::Prefetch && !seed_has_fetchers {
-                            // Fire-and-forget speculative `Prefetch` never blocks or overshoots: demote or drop.
-                            if let Some(ent) = demand.entries.get_mut(&seed_key) {
-                                if ent.fetches.is_empty()
-                                    && ent.retainers.is_empty()
-                                    && ent.shared_scopes.is_empty()
-                                {
-                                    demand.entries.remove(&seed_key);
-                                    demand.wanted_ranges.retain(|&(p, o, l, _)| {
-                                        (ByteRead::range(o, l), p) != seed_key
-                                    });
-                                } else {
-                                    ent.state = EntryState::Wanted { seed_key: None };
-                                }
-                            }
-                            continue;
-                        } else {
-                            // Re-push seed at front of its priority ring and defer until active Device reads complete!
-                            demand.seeds[prio as usize].push_front((seq, seed_key));
-                            requeue = true;
-                            break;
-                        }
-                    }
-
-                    let coalesce_for_read = if budget_reserved {
-                        if was_overshoot {
-                            budget_release_if(
-                                &self.budget,
-                                seed_len_bytes,
-                                seed_placement,
-                                &mut budget_reserved,
-                            );
-                            None
-                        } else if enforce_host_budget && let Some(budget) = &self.budget {
-                            budget.release_for(seed_len_bytes, seed_placement);
-                            budget_reserved = false;
+                    let coalesce_for_read =
+                        if enforce_host_budget && let Some(budget) = &self.budget {
                             let cap = budget.capacity_bytes();
-                            let used = budget.total_bytes();
-                            let free = cap.saturating_sub(used).max(seed_len_bytes);
-                            shard.spec.coalesce.map(|c| CoalesceConfig {
-                                max_size: c.max_size.min(free as u64),
-                                ..c
-                            })
+                            if seed_len_bytes > cap {
+                                None
+                            } else {
+                                let used = budget.total_bytes();
+                                let free = cap.saturating_sub(used).max(seed_len_bytes);
+                                shard.spec.coalesce.map(|c| CoalesceConfig {
+                                    max_size: c.max_size.min(free as u64),
+                                    ..c
+                                })
+                            }
                         } else if let MemoryPlacement::Device(dev) = seed_placement
                             && let Some(budget) = &self.budget
                             && let Some(cap) = budget.device_capacity_bytes(dev)
                         {
-                            budget.release_for(seed_len_bytes, seed_placement);
-                            budget_reserved = false;
-                            let used = budget
-                                .device_in_use_bytes(dev)
-                                .saturating_add(budget.device_cached_bytes(dev));
-                            let free = cap.saturating_sub(used).max(seed_len_bytes);
-                            shard.spec.coalesce.map(|c| CoalesceConfig {
-                                max_size: c.max_size.min(free as u64),
-                                ..c
-                            })
+                            if seed_len_bytes > cap {
+                                None
+                            } else {
+                                let used = budget
+                                    .device_in_use_bytes(dev)
+                                    .saturating_add(budget.device_cached_bytes(dev));
+                                let free = cap.saturating_sub(used).max(seed_len_bytes);
+                                shard.spec.coalesce.map(|c| CoalesceConfig {
+                                    max_size: c.max_size.min(free as u64),
+                                    ..c
+                                })
+                            }
                         } else {
                             shard.spec.coalesce
-                        }
-                    } else {
-                        shard.spec.coalesce
-                    };
+                        };
 
                     let (mut phys_byte_read, mut members) = match seed_read {
                         ByteRead::Range { offset, len, .. } => demand.plan_coalesced_range(
@@ -239,6 +224,7 @@ impl IoScheduler {
                             len,
                             seed_align,
                             coalesce_for_read,
+                            session_filter,
                         ),
                         ByteRead::Suffix { len } => (ByteRead::Suffix { len }, vec![seed_key]),
                     };
@@ -256,6 +242,7 @@ impl IoScheduler {
                         if !matches!(phys_res, Ok(true)) && budget.external_cached_bytes() > 0 {
                             let _ = self.evict_held_host_across_shards(
                                 shard.id,
+                                sub_idx,
                                 &mut demand,
                                 phys_bytes,
                             );
@@ -273,7 +260,33 @@ impl IoScheduler {
                                 phys_bytes = seed_len_bytes;
                                 match budget.try_reserve_host_checked(phys_bytes, allow_overshoot) {
                                     Ok(true) => budget_reserved = true,
+                                    Ok(false)
+                                        if prio == Priority::Prefetch && !seed_has_fetchers =>
+                                    {
+                                        if let Some(ent) = demand.entries.get_mut(&seed_key) {
+                                            if ent.fetches.is_empty()
+                                                && ent.retainers.is_empty()
+                                                && ent.shared_scopes.is_empty()
+                                            {
+                                                demand.entries.remove(&seed_key);
+                                                demand.wanted_ranges.retain(|&(p, o, l, _)| {
+                                                    (ByteRead::range(o, l), p) != seed_key
+                                                });
+                                            } else {
+                                                ent.state = EntryState::Wanted { seed_key: None };
+                                            }
+                                        }
+                                        continue;
+                                    }
                                     Ok(false) => {
+                                        demand.seeds[prio as usize].push_front((seq, seed_key));
+                                        requeue = true;
+                                        break;
+                                    }
+                                    Err(_)
+                                        if self.in_flight_reads.0.load(Ordering::Acquire) > 0
+                                            || budget.in_use_bytes() > 0 =>
+                                    {
                                         demand.seeds[prio as usize].push_front((seq, seed_key));
                                         requeue = true;
                                         break;
@@ -296,7 +309,31 @@ impl IoScheduler {
                                     }
                                 }
                             }
+                            Ok(false) if prio == Priority::Prefetch && !seed_has_fetchers => {
+                                if let Some(ent) = demand.entries.get_mut(&seed_key) {
+                                    if ent.fetches.is_empty()
+                                        && ent.retainers.is_empty()
+                                        && ent.shared_scopes.is_empty()
+                                    {
+                                        demand.entries.remove(&seed_key);
+                                        demand.wanted_ranges.retain(|&(p, o, l, _)| {
+                                            (ByteRead::range(o, l), p) != seed_key
+                                        });
+                                    } else {
+                                        ent.state = EntryState::Wanted { seed_key: None };
+                                    }
+                                }
+                                continue;
+                            }
                             Ok(false) => {
+                                demand.seeds[prio as usize].push_front((seq, seed_key));
+                                requeue = true;
+                                break;
+                            }
+                            Err(_)
+                                if self.in_flight_reads.0.load(Ordering::Acquire) > 0
+                                    || budget.in_use_bytes() > 0 =>
+                            {
                                 demand.seeds[prio as usize].push_front((seq, seed_key));
                                 requeue = true;
                                 break;
@@ -359,9 +396,7 @@ impl IoScheduler {
                                 requeue = true;
                                 break;
                             }
-                        } else if allow_overshoot
-                            || (was_overshoot && budget.device_in_use_bytes(dev) == 0)
-                        {
+                        } else if allow_overshoot {
                             budget.force_reserve_for(phys_bytes, seed_placement);
                             budget_reserved = true;
                         } else if prio == Priority::Prefetch && !seed_has_fetchers {
@@ -386,13 +421,15 @@ impl IoScheduler {
                         }
                     }
 
-                    let read_seq = demand.next_read_seq;
+                    let sub_seq = demand.next_read_seq;
                     demand.next_read_seq = demand.next_read_seq.wrapping_add(1);
+                    let read_seq = (sub_seq << 4) | (sub_idx as u32 & 0xF);
                     let phys_id = PhysicalReadId::pack(shard.id, read_seq);
 
                     demand.commit_coalesced_members(&members, phys_id);
 
                     demand.in_flight_count += 1;
+                    shard.in_flight_count.fetch_add(1, Ordering::AcqRel);
                     demand.in_flight.insert(
                         read_seq,
                         InFlightGroup {
@@ -419,13 +456,24 @@ impl IoScheduler {
                     });
                 }
 
-                if demand.has_seeds() && demand.in_flight_count < shard.spec.concurrency {
+                shard.update_seed_masks(
+                    sub_idx,
+                    demand.has_seeds(),
+                    !demand.seeds[Priority::Pioneer as usize].is_empty(),
+                );
+                if session_filter.is_some() {
+                    if !demand.has_seeds() {
+                        self.remove_formable_if_present(&shard, sub_idx);
+                    }
+                } else if demand.has_seeds()
+                    && shard.in_flight_count.load(Ordering::Acquire) < shard.spec.concurrency
+                {
                     requeue = true;
                 }
             }
 
-            if requeue {
-                self.enqueue_formable(&shard);
+            if session_filter.is_none() && requeue {
+                self.enqueue_formable(&shard, sub_idx);
             }
         }
 
@@ -484,20 +532,5 @@ impl IoScheduler {
                 }
             }
         }
-    }
-}
-
-#[inline]
-fn budget_release_if(
-    budget: &Option<SegmentBudget>,
-    bytes: usize,
-    placement: MemoryPlacement,
-    reserved: &mut bool,
-) {
-    if *reserved {
-        if let Some(b) = budget {
-            b.release_for(bytes, placement);
-        }
-        *reserved = false;
     }
 }

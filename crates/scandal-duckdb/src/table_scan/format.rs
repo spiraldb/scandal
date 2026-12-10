@@ -70,6 +70,8 @@ pub(crate) struct TableQuery<'a> {
     pub row_range: Option<Range<u64>>,
     /// Rows of each file to keep, from a `file_row_number` filter.
     pub selection: &'a Selection,
+    /// Expected number of concurrent worker threads scanning this table.
+    pub expected_workers: usize,
 }
 
 impl TableQuery<'_> {

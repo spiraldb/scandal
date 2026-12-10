@@ -1134,6 +1134,7 @@ pub struct VortexLazyTableFile {
     selection: Selection,
     shared_state: Option<Arc<VortexSharedState>>,
     decoded_cache: Option<Arc<DecodedSegmentCache>>,
+    expected_workers: usize,
 }
 
 impl fmt::Debug for VortexLazyTableFile {
@@ -1172,6 +1173,7 @@ impl VortexLazyTableFile {
             selection: Selection::All,
             shared_state: None,
             decoded_cache: None,
+            expected_workers: 1,
         }
     }
 
@@ -1201,6 +1203,13 @@ impl VortexLazyTableFile {
     #[must_use]
     pub fn with_decoded_cache(mut self, decoded_cache: Arc<DecodedSegmentCache>) -> Self {
         self.decoded_cache = Some(decoded_cache);
+        self
+    }
+
+    /// Sets the expected worker count used for intra-chunk splitting.
+    #[must_use]
+    pub fn with_expected_workers(mut self, expected_workers: usize) -> Self {
+        self.expected_workers = expected_workers.max(1);
         self
     }
 
@@ -1397,8 +1406,9 @@ impl VortexLazyTableFile {
             shared.insert_preloaded_for_object(self.object_id, preloaded);
             Arc::clone(shared)
         } else {
-            let mut st =
-                VortexSharedState::with_preloaded_segments(preloaded).with_defer_canonical(true);
+            let mut st = VortexSharedState::with_preloaded_segments(preloaded)
+                .with_defer_canonical(true)
+                .with_expected_workers(self.expected_workers);
             if let Some(cache) = &self.decoded_cache {
                 st = st.with_decoded_segment_cache(Arc::clone(cache));
             }

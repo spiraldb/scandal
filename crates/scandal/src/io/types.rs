@@ -93,10 +93,11 @@ impl IoLimits {
         }
     }
 
-    /// Preset for local NVMe SSD (`64 MiB` BDP, `128` concurrent reads).
+    /// Preset for local NVMe SSD (unbounded concurrency and in-flight bytes so multi-core
+    /// `pread`s are not artificially throttled).
     #[must_use]
     pub const fn nvme() -> Self {
-        Self::new(64 * 1024 * 1024, 128)
+        Self::unlimited()
     }
 
     /// Preset for cloud object storage (`64 MiB` BDP, `128` concurrent reads).

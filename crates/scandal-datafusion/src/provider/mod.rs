@@ -332,12 +332,23 @@ pub enum ScandalPartition {
 }
 
 /// Backing storage specification for [`ScandalTableProvider`] and [`ScandalExec`].
+/// Pre-opened local file handle and byte length for zero-syscall `LocalFileDriver` registration.
+#[derive(Clone, Debug)]
+pub struct LocalFileEntry {
+    /// Filesystem path.
+    pub path: PathBuf,
+    /// File length in bytes.
+    pub len: u64,
+    /// Pre-opened read-only file handle.
+    pub file: Arc<std::fs::File>,
+}
+
 #[derive(Clone, Debug)]
 pub enum ScandalStorage {
-    /// Local filesystem files `(path, file_len)` served via zero-Tokio-hop `pread` (`LocalFileDriver`).
+    /// Local filesystem files served via zero-Tokio-hop `pread` (`LocalFileDriver`).
     LocalFiles {
-        /// Ordered `(path, byte_len)` entries comprising the table.
-        files: Arc<[(PathBuf, u64)]>,
+        /// Ordered pre-opened file entries comprising the table.
+        files: Arc<[LocalFileEntry]>,
     },
     /// Generic `object_store::ObjectStore` objects served via `ObjectStoreDriver`.
     ObjectStore {
@@ -397,8 +408,9 @@ pub struct ScandalTableConfig {
     /// Optional explicit coalescing window (`None` selects `CoalesceConfig::nvme()` on local NVMe
     /// `pread` and `256 KiB / 16 MiB / 64 KiB` BDP-calibrated coalescing on `ObjectStore`).
     pub coalesce: Option<CoalesceConfig>,
-    /// `IoScheduler` bandwidth-delay-product and concurrency limits.
-    pub io_limits: IoLimits,
+    /// Optional explicit `IoScheduler` bandwidth-delay-product and concurrency limits (`None`
+    /// auto-selects based on local vs remote storage).
+    pub io_limits: Option<IoLimits>,
     /// Optional intra-file morsel row target (`None` uses format/storage-appropriate defaults).
     pub target_morsel_rows: Option<u64>,
     /// Optional explicit Arrow table schema override (e.g. preserving `Utf8` vs `Utf8View`).
@@ -432,7 +444,7 @@ impl Default for ScandalTableConfig {
         Self {
             segment_budget_bytes: None,
             coalesce: None,
-            io_limits: IoLimits::default(),
+            io_limits: None,
             target_morsel_rows: None,
             arrow_schema: None,
             vortex_session: None,
@@ -473,7 +485,7 @@ impl ScandalTableConfig {
     /// Overrides `IoScheduler` in-flight byte and concurrency limits.
     #[must_use]
     pub const fn with_io_limits(mut self, limits: IoLimits) -> Self {
-        self.io_limits = limits;
+        self.io_limits = Some(limits);
         self
     }
 
@@ -524,7 +536,7 @@ impl ScandalTableConfig {
     /// `IoScheduler`, and `S3FifoCache`).
     #[must_use]
     pub fn with_runtime(mut self, runtime: Arc<ScanRuntime>) -> Self {
-        self.io_limits = runtime.io_limits();
+        self.io_limits = Some(runtime.io_limits());
         self.runtime = Some(runtime);
         self
     }
@@ -693,14 +705,23 @@ impl ScandalTableProvider {
                 "ScandalTableProvider::try_from_lazy_local_paths supports Vortex and Parquet, got {format:?}"
             )));
         }
-        let files: Vec<(PathBuf, u64)> = paths.into_iter().collect();
+        let mut files = Vec::new();
+        let mut total_bytes = 0_u64;
+        for (path, len) in paths {
+            let file = std::fs::File::open(&path).map_err(DataFusionError::IoError)?;
+            total_bytes = total_bytes.saturating_add(len);
+            files.push(LocalFileEntry {
+                path,
+                len,
+                file: Arc::new(file),
+            });
+        }
         if files.is_empty() {
             return Err(DataFusionError::Plan(
                 "ScandalTableProvider::try_from_lazy_local_paths requires at least one file"
                     .to_string(),
             ));
         }
-        let total_bytes: u64 = files.iter().map(|(_, len)| *len).sum();
         let final_schema = config
             .arrow_schema
             .as_ref()
@@ -751,10 +772,15 @@ impl ScandalTableProvider {
         let mut files = Vec::new();
         let mut total_bytes = 0_u64;
         for p in paths {
-            let meta = std::fs::metadata(&p).map_err(DataFusionError::IoError)?;
+            let file = std::fs::File::open(&p).map_err(DataFusionError::IoError)?;
+            let meta = file.metadata().map_err(DataFusionError::IoError)?;
             let len = meta.len();
             total_bytes = total_bytes.saturating_add(len);
-            files.push((p, len));
+            files.push(LocalFileEntry {
+                path: p,
+                len,
+                file: Arc::new(file),
+            });
         }
         if files.is_empty() {
             return Err(DataFusionError::Plan(
@@ -948,7 +974,10 @@ impl ScandalTableProvider {
                 Some(guard),
             )
         } else {
-            let scheduler = Arc::new(IoScheduler::new(config.io_limits, config.build_budget()));
+            let scheduler = Arc::new(IoScheduler::new(
+                config.io_limits.unwrap_or_default(),
+                config.build_budget(),
+            ));
             let (io_driver, reg_parts) =
                 register_mixed_partitions(&store, &resolved_parts, &scheduler, coalesce);
             let pump = SharedIoPump::new(Arc::clone(&scheduler), io_driver);
@@ -1099,7 +1128,10 @@ impl ScandalTableProvider {
                 Some(guard),
             )
         } else {
-            let scheduler = Arc::new(IoScheduler::new(config.io_limits, config.build_budget()));
+            let scheduler = Arc::new(IoScheduler::new(
+                config.io_limits.unwrap_or_default(),
+                config.build_budget(),
+            ));
             let (io_driver, obj_specs) = register_storage_objects(&storage, &scheduler, coalesce)
                 .map_err(vortex_to_df_err)?;
             let pump = SharedIoPump::new(Arc::clone(&scheduler), io_driver);
@@ -1436,9 +1468,14 @@ impl TableProvider for ScandalTableProvider {
         let effective_limit = if all_filters_exact { limit } else { None };
         let target_partitions = state.config().target_partitions().max(1);
         let effective_partitions = if self.storage.is_local() && self.total_bytes > 0 {
-            usize::try_from(self.total_bytes.div_ceil(512 * 1024))
-                .unwrap_or(target_partitions)
-                .clamp(1, target_partitions)
+            let by_bytes =
+                usize::try_from(self.total_bytes.div_ceil(512 * 1024)).unwrap_or(target_partitions);
+            let by_rows = if self.total_rows > 0 {
+                usize::try_from(self.total_rows.div_ceil(65_536)).unwrap_or(target_partitions)
+            } else {
+                0
+            };
+            by_rows.max(by_bytes).clamp(1, target_partitions)
         } else {
             target_partitions
         };

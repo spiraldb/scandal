@@ -365,10 +365,11 @@ fn sub_2m_tables_preserve_natural_chunks_and_narrow_active_columns() -> VortexRe
         Some(&(0..65_536))
     );
 
-    // 3. Medium table with < 32 chunks (`orders`-like 23 x 65,536 = 1.5M rows) returns `None` so
-    //    16-partition scans sub-split to avoid 2-wave tail-straggler starvation.
+    // 3. Medium table with < 32 chunks (`orders`-like 23 x 65,536 = 1.5M rows) smoothly preserves
+    //    its 23 natural chunk boundaries instead of falling off a cliff to synthetic slicing.
     let orders_like = make_synthetic_struct_layout(&[&[65_536_u64; 23], &[65_536_u64; 23]]);
-    assert!(VortexPlanBuilder::natural_chunk_windows(&orders_like)?.is_none());
+    let orders_windows = VortexPlanBuilder::natural_chunk_windows(&orders_like)?;
+    assert_eq!(orders_windows.as_ref().map(Vec::len), Some(23));
 
     Ok(())
 }

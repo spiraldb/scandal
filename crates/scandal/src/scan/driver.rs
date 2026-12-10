@@ -6,8 +6,6 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use parking_lot::RwLock;
-use rustc_hash::FxHashMap;
 use vortex_array::ArrayRef;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::fns::max::Max;
@@ -22,7 +20,7 @@ use crate::compile::Blueprint;
 use crate::host::HostScanTelemetry;
 use crate::host::telemetry::SharedScanTelemetry;
 use crate::io::{IoIntent, IoLimits, IoRequest, IoScheduler, IoScope};
-use crate::kernel::{DynamicFilter, LateMatCostGate, LateMaterializationMode};
+use crate::kernel::{LateMatCostGate, LateMaterializationMode};
 use crate::morsel::{CanonicalSlots, ConjunctEwmaTable};
 use crate::plan::{
     AggRequest, BoundExpression, Chunking, DynamicExprUpdates, Emit, NumericalAggregateOpts, Plan,
@@ -457,7 +455,6 @@ pub struct Scan {
     dict_filter_cache: SharedDictFilterCache,
     conjunct_dyn_updates: Arc<[Option<DynamicExprUpdates>]>,
     ewma: Arc<ConjunctEwmaTable>,
-    dynamic_filter: Arc<DynamicFilter>,
     telemetry: Arc<SharedScanTelemetry>,
     cancelled: Arc<AtomicBool>,
     active_workers: Arc<AtomicUsize>,
@@ -567,10 +564,9 @@ impl Scan {
             io_scope,
             session: super::worker::WORKER_SESSION.clone(),
             canonical_slots: Arc::new(CanonicalSlots::new()),
-            dict_filter_cache: Arc::new(RwLock::new(FxHashMap::default())),
+            dict_filter_cache: Arc::new(super::compute::ShardedDictFilterCache::new()),
             conjunct_dyn_updates,
             ewma: Arc::new(ConjunctEwmaTable::new()),
-            dynamic_filter: Arc::new(DynamicFilter::new()),
             telemetry: Arc::new(SharedScanTelemetry::new()),
             cancelled: Arc::new(AtomicBool::new(false)),
             active_workers: Arc::new(AtomicUsize::new(0)),
@@ -798,9 +794,34 @@ impl Scan {
     /// Hints the expected number of concurrent workers joining this [`Scan`] so the first worker
     /// partitions budget headroom and unclaimed chunks fairly before sibling workers arrive.
     #[must_use]
+    /// Overrides the expected concurrent worker count for this scan.
     pub fn with_expected_workers(mut self, expected_workers: usize) -> Self {
         self.expected_workers = expected_workers.max(1);
         self
+    }
+
+    /// Returns the expected concurrent worker count for this scan.
+    #[must_use]
+    pub const fn expected_workers(&self) -> usize {
+        self.expected_workers
+    }
+
+    /// Returns the scan's requested row limit, if any.
+    #[must_use]
+    pub const fn requested_limit(&self) -> Option<u64> {
+        self.requested_limit
+    }
+
+    /// Returns `true` when any pushed conjunct carries a dynamic filter subscription.
+    #[must_use]
+    pub fn has_dynamic_filters(&self) -> bool {
+        self.conjunct_dyn_updates.iter().any(Option::is_some)
+    }
+
+    /// Returns `true` when this scan runs with a TopK / priority ordering.
+    #[must_use]
+    pub const fn has_priority_order(&self) -> bool {
+        self.priority_order.is_some()
     }
 
     /// Shares an existing [`ConjunctEwmaTable`] across scans (e.g. across partitioned file scans
@@ -889,7 +910,7 @@ impl Scan {
             ob.cancel();
         }
         self.canonical_slots.clear();
-        self.dict_filter_cache.write().clear();
+        self.dict_filter_cache.clear();
         self.frontier.notify_waiters();
         self.steal_pool.notify_all();
     }
@@ -943,12 +964,6 @@ impl Scan {
     #[must_use]
     pub fn scheduler(&self) -> &Arc<IoScheduler> {
         &self.scheduler
-    }
-
-    /// Returns the low-level row-set `Evidence` `DynamicFilter`.
-    #[must_use]
-    pub fn dynamic_filter(&self) -> &Arc<DynamicFilter> {
-        &self.dynamic_filter
     }
 
     /// Returns the `OrderMode`.

@@ -1,6 +1,7 @@
 //! Static & dynamic filter stepping, dictionary pushdown cache, and pre-filter evidence waves.
 
 use super::*;
+use crate::scan::compute::should_use_full_span;
 
 impl Worker {
     pub(super) fn lookup_dict_filter_cache(
@@ -11,9 +12,8 @@ impl Worker {
     ) -> Option<CachedDictFilter> {
         let values_key = DictValuesKey::from_values_plan(values_plan);
         let cur_gen = self.conjunct_dyn_gen(c_idx);
-        let guard = self.dict_filter_cache.read();
-        let entry = guard.get(&(share_id, values_key, c_idx))?;
-        (entry.dyn_gen == cur_gen).then(|| entry.cached.clone())
+        self.dict_filter_cache
+            .get(&(share_id, values_key, c_idx), cur_gen)
     }
 
     pub(super) fn insert_dict_filter_cache(
@@ -25,15 +25,8 @@ impl Worker {
         cached: CachedDictFilter,
     ) {
         let values_key = DictValuesKey::from_values_plan(values_plan);
-        let key = (share_id, values_key, c_idx);
-        let mut guard = self.dict_filter_cache.write();
-        if !guard.contains_key(&key)
-            && guard.len() >= MAX_DICT_FILTER_CACHE_ENTRIES
-            && let Some(evict_key) = guard.keys().next().cloned()
-        {
-            guard.remove(&evict_key);
-        }
-        guard.insert(key, CachedDictFilterEntry { dyn_gen, cached });
+        self.dict_filter_cache
+            .insert((share_id, values_key, c_idx), dyn_gen, cached);
     }
 
     #[inline]
@@ -53,9 +46,11 @@ impl Worker {
         state: LeaseState,
         is_lookahead: bool,
     ) -> VortexResult<()> {
-        let order = self
-            .ewma
-            .ordered_conjuncts(self.blueprint.conjuncts.len(), 0);
+        let order = self.ewma.ordered_conjuncts_with_priors(
+            self.blueprint.conjuncts.len(),
+            0,
+            &self.blueprint.conjunct_priors,
+        );
         let active_rows = state.lease.live_rows.clone();
         if order.len() > 1 && matches!(state.lease.plan.as_ref(), Plan::Struct { .. }) {
             return self.start_prefilter_evidence_wave(state, order, active_rows, is_lookahead);
@@ -580,7 +575,7 @@ impl Worker {
                         .is_some();
                     let path_cached = bp
                         .slot_for_path(cand_path)
-                        .is_some_and(|s| state.col_cache.get(s, &active_rows).is_some());
+                        .is_some_and(|s| state.col_cache.has(s, &active_rows));
                     if let DictPathPushdownEligibility::Eligible(target_path) = elig
                         && &target_path == cand_path
                         && filter_fields[0].0 == top_col
@@ -618,7 +613,7 @@ impl Worker {
                         )?;
                         let mut missing_vals: Vec<_> = val_reqs
                             .into_iter()
-                            .filter(|r| bufs.get_request(r).is_none())
+                            .filter(|r| !bufs.satisfies_request(r))
                             .collect();
                         if !missing_vals.is_empty() {
                             let fused = self.maybe_fuse_late_mat_reads(
@@ -668,9 +663,38 @@ impl Worker {
                 }
 
                 // 3. Projected-filter coalescing & read collection.
+                let morsel_rows = state.lease.plan.row_count();
+                let use_full_span = should_use_full_span(
+                    &state,
+                    &bp,
+                    conjunct,
+                    is_struct_root,
+                    root_validity_plan.as_ref(),
+                    &filter_fields,
+                    &active_rows,
+                    morsel_rows,
+                );
+                let full_rows = use_full_span.then(|| RowSet::from_range(0..morsel_rows));
                 let mut col_needs_full: Vec<bool> = Vec::with_capacity(filter_fields.len());
                 let mut reqs = Vec::new();
                 for (id, child, child_masks) in &filter_fields {
+                    if let Some(full_rs) = &full_rows {
+                        col_needs_full.push(true);
+                        let slot = bp.slot_for_field_id(*id);
+                        if state.col_cache.get_full(slot, morsel_rows).is_none() {
+                            let field_plan_path = PlanPath::root_field(id.0);
+                            state.collect_reads_at_plan_path(
+                                &self.blueprint,
+                                child,
+                                full_rs,
+                                child_masks,
+                                &field_plan_path,
+                                None,
+                                &mut reqs,
+                            )?;
+                        }
+                        continue;
+                    }
                     let is_full_child = child_masks.iter().any(FieldMask::matches_all);
                     let in_decode = match root_dtype.as_ref() {
                         Some(dt) => decode_cols.contains_in_dtype(*id, dt),
@@ -696,8 +720,8 @@ impl Worker {
                     col_needs_full.push(read_full);
                     let target_rows = if read_full { &active_rows } else { &eval_rows };
                     let slot = bp.slot_for_field_id(*id);
-                    if state.col_cache.get(slot, target_rows).is_none()
-                        && (!is_partial || state.col_cache.get(slot, &active_rows).is_none())
+                    if !state.col_cache.has(slot, target_rows)
+                        && (!is_partial || !state.col_cache.has(slot, &active_rows))
                     {
                         let field_plan_path = PlanPath::root_field(id.0);
                         state.collect_reads_at_plan_path(
@@ -730,7 +754,7 @@ impl Worker {
                     .fold(0_u64, u64::saturating_add);
                 let mut missing: Vec<_> = reqs
                     .into_iter()
-                    .filter(|r| bufs.get_request(r).is_none())
+                    .filter(|r| !bufs.satisfies_request(r))
                     .collect();
                 if !missing.is_empty() {
                     let fused = self.maybe_fuse_late_mat_reads(
@@ -765,8 +789,8 @@ impl Worker {
                 {
                     let target_rows = if read_full { &active_rows } else { &eval_rows };
                     let slot = bp.slot_for_field_id(*id);
-                    if state.col_cache.get(slot, target_rows).is_none()
-                        && (!is_partial || state.col_cache.get(slot, &active_rows).is_none())
+                    if !state.col_cache.has(slot, target_rows)
+                        && (!is_partial || !state.col_cache.has(slot, &active_rows))
                         && state.has_ready_unresolved_lists_at_plan_path(
                             &self.blueprint,
                             child,
@@ -842,6 +866,7 @@ impl Worker {
                         root_validity_plan,
                         filter_fields,
                         col_needs_full,
+                        use_full_span,
                         kv_store_meta,
                     },
                 );
@@ -995,7 +1020,7 @@ impl Worker {
         );
         let mut missing_codes: Vec<_> = codes_reqs
             .into_iter()
-            .filter(|r| bufs.get_request(r).is_none())
+            .filter(|r| !bufs.satisfies_request(r))
             .collect();
         if !missing_codes.is_empty() {
             let fused = self.maybe_fuse_late_mat_reads(
@@ -1218,19 +1243,36 @@ impl Worker {
             }
             observed_ppms.push(self.ewma.selectivity_ppm(c_idx, 0));
         }
+        let decode_cols = self
+            .blueprint
+            .masks
+            .decode_cols(self.blueprint.is_aggregate());
         let row_sel_ppm = self.late_mat_gate.combined_selectivity_ppm(&observed_ppms);
+        let remaining_conjuncts = order.get((step + 1)..).map_or(0, |s| s.len() as u64);
+        let decode_col_count = decode_cols
+            .indices()
+            .map(<[_]>::len)
+            .or_else(|| decode_cols.field_masks().map(<[_]>::len))
+            .unwrap_or(1) as u64;
+        let remaining_cols = remaining_conjuncts.saturating_add(decode_col_count).max(1);
+        let remaining_bytes = state
+            .lease
+            .live_rows
+            .len()
+            .saturating_mul(8)
+            .saturating_mul(remaining_cols);
+        let step_sel_ppm = observed_ppms.first().copied().flatten().unwrap_or(500_000);
         if self.late_mat_gate.mode == crate::kernel::LateMaterializationMode::Adaptive
             && profile.rtt_ns < self.late_mat_gate.min_rtt_ns_for_fusion
-            && row_sel_ppm < crate::kernel::LateMatCostGate::HIGH_SELECTIVITY_NVME_FUSION_PPM
+            && remaining_conjuncts == 0
+            && self
+                .late_mat_gate
+                .should_short_circuit_nvme(&profile, remaining_bytes, row_sel_ppm)
         {
             state.late_mat_recorded = true;
             self.stats.late_mat_morsels += 1;
             return Ok(false);
         }
-        let decode_cols = self
-            .blueprint
-            .masks
-            .decode_cols(self.blueprint.is_aggregate());
 
         // Skip fusion when all projected/aggregated outputs can fold without payload leaf reads
         // (e.g. `COUNT(*)` with empty `decode_cols`).
@@ -1281,14 +1323,14 @@ impl Worker {
                 &self.blueprint,
                 codes_plan,
                 active_rows,
-                &mut extra_payload_raw,
+                &mut extra_filter_raw,
             )?;
             for val_plan in ancestor_validities {
                 state.collect_reads(
                     &self.blueprint,
                     val_plan,
                     active_rows,
-                    &mut extra_payload_raw,
+                    &mut extra_filter_raw,
                 )?;
             }
         }
@@ -1335,7 +1377,7 @@ impl Worker {
                 let elem_bytes: u64 = cand
                     .reqs
                     .iter()
-                    .filter(|r| bufs.get_request(r).is_none())
+                    .filter(|r| !bufs.satisfies_request(r))
                     .map(|r| r.target.read.len() as u64)
                     .fold(0_u64, u64::saturating_add);
                 if elem_bytes == 0 {
@@ -1375,7 +1417,7 @@ impl Worker {
                           other: &mut Vec<IoRequest>,
                           dest: &mut Vec<IoRequest>| {
             for cand in cands {
-                if bufs.get_request(&cand).is_some() {
+                if bufs.satisfies_request(&cand) {
                     continue;
                 }
                 let cand_placement = cand.placement();
@@ -1450,9 +1492,13 @@ impl Worker {
         );
 
         if decision.should_fuse() {
+            if !extra_filter_dedup.is_empty() {
+                state.wave1_fused_filters = true;
+            }
             filter_reqs.extend(extra_filter_dedup);
             filter_reqs.extend(extra_payload_dedup);
             state.late_mat_recorded = true;
+            state.wave1_fused_payload = true;
             self.stats.fused_single_rtt_morsels += 1;
             Ok(true)
         } else {
@@ -1463,7 +1509,7 @@ impl Worker {
             // instead of `K + 1` sequential RTTs!
             if !extra_filter_dedup.is_empty()
                 && self.late_mat_gate.mode == crate::kernel::LateMaterializationMode::Adaptive
-                && self
+                && (self
                     .late_mat_gate
                     .evaluate_pipelined(
                         profile,
@@ -1474,8 +1520,16 @@ impl Worker {
                         pipelined_morsels,
                     )
                     .should_fuse()
+                    || self.late_mat_gate.should_fuse_filter_reads(
+                        step_sel_ppm,
+                        true,
+                        filter_extra_bytes,
+                        usize::try_from(pipelined_morsels).unwrap_or(usize::MAX),
+                        headroom_bytes,
+                    ))
             {
                 filter_reqs.extend(extra_filter_dedup);
+                state.wave1_fused_filters = true;
             }
             if step == 0 {
                 state.late_mat_recorded = true;

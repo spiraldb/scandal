@@ -115,6 +115,7 @@ impl RowGroups for SparseRowGroup<'_> {
             None,
             false,
             true,
+            0,
         )?;
 
         Ok(Box::new(SingleChunkPageIterator {

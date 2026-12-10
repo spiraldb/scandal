@@ -140,9 +140,9 @@ pub(crate) fn decode_plan_at_plan_path(
                     names.push(name);
                     if is_full_child
                         && let Some(slot) = cached_slot
-                        && let Some(cached) = state.col_cache.get(slot, rows)
+                        && let Some(cached) = state.col_cache.get_or_materialize(slot, rows)?
                     {
-                        cols.push(cached.clone());
+                        cols.push(cached);
                     } else {
                         let next_plan_path =
                             plan_path.push(PlanStep::Field(u32::try_from(idx).unwrap_or(u32::MAX)));
@@ -190,9 +190,9 @@ pub(crate) fn decode_plan_at_plan_path(
                         };
                         if is_full_child
                             && let Some(slot) = cached_slot
-                            && let Some(cached) = state.col_cache.get(slot, rows)
+                            && let Some(cached) = state.col_cache.get_or_materialize(slot, rows)?
                         {
-                            group_cached.push((idx, name, cached.clone()));
+                            group_cached.push((idx, name, cached));
                         } else {
                             cached_all = false;
                             break;
@@ -202,8 +202,9 @@ pub(crate) fn decode_plan_at_plan_path(
                         assembled.extend(group_cached);
                         continue;
                     }
-                    let group_plan_path = plan_path
-                        .push(PlanStep::Field(u32::MAX - u32::try_from(g_idx).unwrap_or(0)));
+                    let group_plan_path = plan_path.push(PlanStep::Field(
+                        u32::MAX - u32::try_from(g_idx).unwrap_or(0),
+                    ));
                     let group_arr = decode_plan_at_plan_path(
                         state,
                         runtime,
@@ -249,50 +250,51 @@ pub(crate) fn decode_plan_at_plan_path(
                         .into_iter()
                         .all(|idx| grouped_indices.contains(&idx));
                 if !all_grouped {
-                for (idx, child) in fields.fields(masks)? {
-                    if grouped_indices.contains(&idx) {
-                        continue;
-                    }
-                    let name = sf_opt
-                        .and_then(|sf| sf.field_name(idx).cloned())
-                        .unwrap_or_else(|| format!("c_{idx}").into());
-                    let child_masks = FieldMaskOps::step(masks, &Field::Name(name.clone()));
-                    let child_path = cur_path.map(|p| p.clone().push(Field::Name(name.clone())));
-                    let is_full_child = child_masks.iter().any(FieldMask::matches_all);
-                    let top_slot = runtime.blueprint.slot_for_field_id(FieldId(idx));
-                    let cached_slot = if is_root {
-                        Some(top_slot)
-                    } else {
-                        child_path
-                            .as_ref()
-                            .and_then(|cp| runtime.blueprint.slot_for_path(cp))
-                    };
-                    if is_full_child
-                        && let Some(slot) = cached_slot
-                        && let Some(cached) = state.col_cache.get(slot, rows)
-                    {
-                        assembled.push((idx, name, cached.clone()));
-                    } else {
-                        let next_plan_path =
-                            plan_path.push(PlanStep::Field(u32::try_from(idx).unwrap_or(u32::MAX)));
-                        let arr = decode_plan_at_plan_path(
-                            state,
-                            runtime,
-                            &child,
-                            rows,
-                            bufs,
-                            &child_masks,
-                            &next_plan_path,
-                            child_path.as_ref(),
-                            allow_canonicalize,
-                            exec_ctx,
-                        )?;
-                        if is_root && is_full_child {
-                            state.col_cache.insert(top_slot, rows.clone(), arr.clone());
+                    for (idx, child) in fields.fields(masks)? {
+                        if grouped_indices.contains(&idx) {
+                            continue;
                         }
-                        assembled.push((idx, name, arr));
+                        let name = sf_opt
+                            .and_then(|sf| sf.field_name(idx).cloned())
+                            .unwrap_or_else(|| format!("c_{idx}").into());
+                        let child_masks = FieldMaskOps::step(masks, &Field::Name(name.clone()));
+                        let child_path =
+                            cur_path.map(|p| p.clone().push(Field::Name(name.clone())));
+                        let is_full_child = child_masks.iter().any(FieldMask::matches_all);
+                        let top_slot = runtime.blueprint.slot_for_field_id(FieldId(idx));
+                        let cached_slot = if is_root {
+                            Some(top_slot)
+                        } else {
+                            child_path
+                                .as_ref()
+                                .and_then(|cp| runtime.blueprint.slot_for_path(cp))
+                        };
+                        if is_full_child
+                            && let Some(slot) = cached_slot
+                            && let Some(cached) = state.col_cache.get(slot, rows)
+                        {
+                            assembled.push((idx, name, cached.clone()));
+                        } else {
+                            let next_plan_path = plan_path
+                                .push(PlanStep::Field(u32::try_from(idx).unwrap_or(u32::MAX)));
+                            let arr = decode_plan_at_plan_path(
+                                state,
+                                runtime,
+                                &child,
+                                rows,
+                                bufs,
+                                &child_masks,
+                                &next_plan_path,
+                                child_path.as_ref(),
+                                allow_canonicalize,
+                                exec_ctx,
+                            )?;
+                            if is_root && is_full_child {
+                                state.col_cache.insert(top_slot, rows.clone(), arr.clone());
+                            }
+                            assembled.push((idx, name, arr));
+                        }
                     }
-                }
                 }
                 assembled.sort_by_key(|(idx, _, _)| *idx);
                 let mut names = Vec::with_capacity(assembled.len());

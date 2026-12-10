@@ -215,6 +215,11 @@ impl Default for LateMatCostGate {
 impl LateMatCostGate {
     /// Default minimum object RTT (`1 ms` = `1_000_000 ns`) required for adaptive 1-RTT fusion.
     pub const DEFAULT_MIN_RTT_NS_FOR_FUSION: u64 = 1_000_000;
+    /// Per-wave scheduling, `RowSet` clipping, and decode round-trip overhead (~75 µs) on local NVMe.
+    pub const NVME_WAVE_OVERHEAD_NS: u64 = 75_000;
+    /// Ultra-selective threshold (`1.0%` = `10,000` ppm) below which sequential short-circuiting
+    /// is always preserved even on low-RTT NVMe.
+    pub const ULTRA_SELECTIVE_PPM: u64 = 10_000;
     /// High-selectivity threshold (`85.0%` = `850,000` ppm) at or above which `Adaptive` fuses
     /// filter + payload reads into Wave 1 even on sub-millisecond local NVMe (`0 < rtt_ns < min_rtt_ns_for_fusion`),
     /// avoiding 0%-byte-saving Wave-2 round-trips and cross-column coalescing splits on >=85% scans.
@@ -244,6 +249,30 @@ impl LateMatCostGate {
     pub const fn with_mode(mut self, mode: LateMaterializationMode) -> Self {
         self.mode = mode;
         self
+    }
+
+    /// Returns `true` when sequential short-circuiting on low-RTT NVMe is cost-effective:
+    /// either the filter is ultra-selective (`< 1%`) or the estimated bytes saved divided by
+    /// NVMe bandwidth exceeds the per-wave scheduling/clipping overhead (`NVME_WAVE_OVERHEAD_NS`).
+    #[must_use]
+    pub const fn should_short_circuit_nvme(
+        &self,
+        profile: &ObjectLatencyProfile,
+        remaining_bytes: u64,
+        row_selectivity_ppm: u64,
+    ) -> bool {
+        if row_selectivity_ppm < Self::ULTRA_SELECTIVE_PPM {
+            return true;
+        }
+        let bw = if profile.bandwidth_bytes_per_sec == 0 {
+            1
+        } else {
+            profile.bandwidth_bytes_per_sec
+        };
+        let skip_ppm = 1_000_000u64.saturating_sub(row_selectivity_ppm);
+        let saved_bytes = remaining_bytes.saturating_mul(skip_ppm) / 1_000_000;
+        let saved_ns = saved_bytes.saturating_mul(1_000_000_000) / bw;
+        saved_ns >= Self::NVME_WAVE_OVERHEAD_NS
     }
 
     /// Overrides [`Self::min_rtt_ns_for_fusion`].
@@ -368,6 +397,37 @@ impl LateMatCostGate {
     #[must_use]
     pub const fn can_consider_adaptive_fusion(&self, profile: ObjectLatencyProfile) -> bool {
         profile.rtt_ns >= self.min_rtt_ns_for_fusion || profile.rtt_ns > 0
+    }
+
+    /// Returns `true` when Wave 1 should eagerly coalesce remaining filter-column reads
+    /// (`extra_filter_dedup`) alongside Step 0, even when payload columns defer (`DeferTwoRtt`)
+    /// or on low-RTT NVMe storage.
+    #[must_use]
+    pub const fn should_fuse_filter_reads(
+        &self,
+        step_sel_ppm: u64,
+        next_is_rowgroup_granular: bool,
+        filter_extra_bytes: u64,
+        pipelined_morsels: usize,
+        prefetch_headroom_bytes: u64,
+    ) -> bool {
+        if filter_extra_bytes == 0 {
+            return false;
+        }
+        let ways = if pipelined_morsels == 0 {
+            1
+        } else {
+            pipelined_morsels as u64
+        };
+        if filter_extra_bytes.saturating_mul(ways) > prefetch_headroom_bytes / 2 {
+            return false;
+        }
+        let min_sel_ppm = if next_is_rowgroup_granular {
+            1_000
+        } else {
+            20_000
+        };
+        step_sel_ppm >= min_sel_ppm
     }
 
     /// Evaluates the sans-IO cost gate for a single morsel (`pipelined_morsels = 1`).
@@ -892,5 +952,20 @@ mod tests {
                 .evaluate_list_elements_prefetch(s3, 512 * 1024, 1_000, 1_000, true, 128 * 1024, 1)
                 .should_fuse()
         );
+    }
+
+    #[test]
+    fn should_fuse_filter_reads_respects_granularity_and_headroom() {
+        let gate = LateMatCostGate::new();
+        // Zero bytes -> false
+        assert!(!gate.should_fuse_filter_reads(500_000, true, 0, 2, 1024 * 1024));
+        // Exceeds half headroom -> false
+        assert!(!gate.should_fuse_filter_reads(500_000, true, 300_000, 2, 1024 * 1024));
+        // Rowgroup-granular: 1_000 ppm threshold
+        assert!(gate.should_fuse_filter_reads(1_000, true, 64 * 1024, 2, 1024 * 1024));
+        assert!(!gate.should_fuse_filter_reads(999, true, 64 * 1024, 2, 1024 * 1024));
+        // Non-rowgroup-granular: 20_000 ppm threshold
+        assert!(gate.should_fuse_filter_reads(20_000, false, 64 * 1024, 2, 1024 * 1024));
+        assert!(!gate.should_fuse_filter_reads(19_999, false, 64 * 1024, 2, 1024 * 1024));
     }
 }

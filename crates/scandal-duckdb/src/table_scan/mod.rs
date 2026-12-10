@@ -17,6 +17,7 @@ mod vortex;
 
 use std::sync::Arc;
 
+use ::vortex::array::ExecutionCtx;
 use ::vortex::array::VortexSessionExecute as _;
 use ::vortex::error::VortexExpect;
 use ::vortex::error::VortexResult;
@@ -49,10 +50,13 @@ use crate::scan_v3::is_remote_path;
 use crate::table_function::BindState;
 use crate::table_function::GlobalState;
 use crate::table_function::convert_result;
+use crate::table_function::finalize_scan;
 use crate::table_function::init_global_with_scan_v3;
 
-/// Rows DuckDB gives one thread, for the thread count of a scan of lazily-opened files.
-const ROWS_PER_THREAD: u64 = 122_880;
+/// Base rows per thread for narrow scans; scaled down by projected column count for wide scans.
+const BASE_ROWS_PER_THREAD: u64 = 131_072;
+/// Floor on rows per thread so small dimension tables (SF=1, SF=10, TPC-DS) are never over-split.
+const MIN_ROWS_PER_THREAD: u64 = 32_768;
 
 /// Maximum conversions a long-lived cross-file worker keeps cached between batches.
 const MAX_CACHED_CONVERSIONS: usize = 256;
@@ -142,10 +146,33 @@ pub(crate) fn table_scan_init_global(
         .v3_query_plan
         .as_ref()
         .vortex_expect("table scan missing v3_query_plan");
+    let rows = table
+        .bind
+        .first_file_row_count
+        .saturating_mul(table.file_count());
+    let projected_dtype = query_plan
+        .blueprint()
+        .projection()
+        .map_or(&table.bind.dtype, |expr| expr.dtype());
+    let projected_cols = projected_dtype
+        .as_struct_fields_opt()
+        .map_or(1, |s| s.nfields().max(1)) as u64;
+    let rows_per_thread = (BASE_ROWS_PER_THREAD / projected_cols).max(MIN_ROWS_PER_THREAD);
+    let max_threads = rows
+        .div_ceil(rows_per_thread)
+        .max(table.file_count())
+        .min(global.max_threads.max(1) as u64)
+        .max(1);
+    let expected_workers = usize::try_from(max_threads)
+        .unwrap_or(usize::MAX)
+        .min(global.max_threads)
+        .max(1);
+
     let query = TableQuery {
         plan: query_plan,
         row_range: global.filter.row_range.clone(),
         selection: &global.filter.row_selection,
+        expected_workers,
     };
     let mut registered = Vec::with_capacity(table.paths.len());
     let mut files: Vec<Arc<Plan>> = Vec::with_capacity(table.paths.len());
@@ -155,18 +182,6 @@ pub(crate) fn table_scan_init_global(
         registered.push(object);
     }
 
-    let rows = table
-        .bind
-        .first_file_row_count
-        .saturating_mul(table.file_count());
-    let max_threads = rows
-        .div_ceil(ROWS_PER_THREAD)
-        .max(table.file_count())
-        .max(1);
-    let expected_workers = usize::try_from(max_threads)
-        .unwrap_or(usize::MAX)
-        .min(global.max_threads)
-        .max(1);
     let blueprint = Arc::clone(query_plan.blueprint());
     let scan = V3TableScan::open(
         files,
@@ -187,15 +202,22 @@ pub(crate) fn table_scan_init_global(
 pub(crate) struct TableLocalState {
     worker: V3TableWorker,
     exporter: Option<ArrayExporter>,
+    ctx: Option<ExecutionCtx>,
     cache: ConversionCache,
+    agg_finished: bool,
 }
 
 /// Creates a per-thread worker attached to the table-wide scan. Performs no I/O.
 pub(crate) fn table_scan_init_local(global: &TableGlobalState) -> TableLocalState {
+    if !global.global.aggregates.is_empty() {
+        global.global.aggregate_state.lock().active_threads += 1;
+    }
     TableLocalState {
         worker: global.scan.worker(),
         exporter: None,
+        ctx: Some(SESSION.create_execution_ctx()),
         cache: ConversionCache::default(),
+        agg_finished: false,
     }
 }
 
@@ -206,6 +228,35 @@ pub(crate) fn table_scan_scan(
     chunk: &mut DataChunkRef,
     waiting: Waiting<'_>,
 ) -> VortexResult<ReaderScan> {
+    if !global.global.aggregates.is_empty() {
+        if local.agg_finished {
+            return Ok(ReaderScan::Finished);
+        }
+        return match global.scan.next_array(&mut local.worker, waiting) {
+            Polled::Ready(Some(res)) => {
+                drop(res?);
+                Ok(ReaderScan::HaveMoreOutput)
+            }
+            Polled::Blocked(wait) => Ok(ReaderScan::Blocked(wait)),
+            Polled::Ready(None) => {
+                local.agg_finished = true;
+                let mut worker_agg = local.worker.take_agg_state();
+                {
+                    let mut agg_guard = global.global.aggregate_state.lock();
+                    if let Some(combined) = agg_guard.v3_agg_state.as_mut() {
+                        combined.merge_from(&mut worker_agg)?;
+                    }
+                    agg_guard.active_threads = agg_guard.active_threads.saturating_sub(1);
+                }
+                if finalize_scan(&global.global, chunk)? {
+                    Ok(ReaderScan::HaveMoreOutput)
+                } else {
+                    Ok(ReaderScan::Finished)
+                }
+            }
+        };
+    }
+
     if local.exporter.is_none() {
         if local.cache.len() > MAX_CACHED_CONVERSIONS {
             local.cache.clear();
@@ -221,15 +272,18 @@ pub(crate) fn table_scan_scan(
             }
             Polled::Blocked(wait) => return Ok(ReaderScan::Blocked(wait)),
         };
-        let mut ctx = SESSION.create_execution_ctx();
+        let mut ctx = local
+            .ctx
+            .take()
+            .unwrap_or_else(|| SESSION.create_execution_ctx());
         let array = convert_result(array, &mut ctx)?;
         local.exporter = Some(ArrayExporter::try_new(&array, &local.cache, ctx)?);
     }
 
     let exporter = local.exporter.as_mut().vortex_expect("no exporter");
     let has_more_data = exporter.export(chunk, global.global.file_row_number_column_pos)?;
-    if !has_more_data {
-        local.exporter = None;
+    if !has_more_data && let Some(exporter) = local.exporter.take() {
+        local.ctx = Some(exporter.into_ctx());
     }
     Ok(ReaderScan::HaveMoreOutput)
 }

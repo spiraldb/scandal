@@ -147,6 +147,7 @@ pub(crate) unsafe fn parse_projection(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn open_scan_stream(
     rt: &ScandalRuntime,
     tbl: &ScandalTable,
@@ -154,6 +155,7 @@ fn open_scan_stream(
     projected_cols: *const *const c_char,
     num_cols: usize,
     limit: i64,
+    num_workers: usize,
     out_stream: *mut FFI_ArrowArrayStream,
 ) -> FfiResult<()> {
     if out_stream.is_null() {
@@ -185,8 +187,8 @@ fn open_scan_stream(
         scan = scan.with_row_limit(lim);
     }
     let scan = Arc::new(scan);
-    let scanner =
-        SyncPullScanner::new(scan, 1, rt.io_driver()).with_schema(parsed.canonical_schema);
+    let scanner = SyncPullScanner::new(scan, num_workers.max(1), rt.io_driver())
+        .with_schema(parsed.canonical_schema);
     let reader = ScandalStreamReader {
         scanner,
         schema: parsed.projected_schema,
@@ -231,6 +233,10 @@ pub extern "C" fn scandal_scan_open(
         let rt = unsafe { &*runtime };
         // SAFETY: `table` is non-null and valid.
         let tbl = unsafe { &*table };
+        // FFI host boundary (not sans-IO core): query host CPU count for sync pull worker pool sizing.
+        #[allow(clippy::disallowed_methods)]
+        let num_workers =
+            std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
         open_scan_stream(
             rt,
             tbl,
@@ -238,6 +244,7 @@ pub extern "C" fn scandal_scan_open(
             projected_cols,
             num_cols,
             limit,
+            num_workers,
             out_stream,
         )
     })
@@ -298,6 +305,7 @@ pub extern "C" fn scandal_scan_open_split(
             projected_cols,
             num_cols,
             limit,
+            1,
             out_stream,
         )
     })

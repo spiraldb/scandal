@@ -1,5 +1,7 @@
 //! `ZoneStats` helper and `CompiledConjunct` descriptor for Stage-1 compilation.
 
+use std::sync::Arc;
+
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::fns::all_nan::AllNan;
 use vortex_array::aggregate_fn::fns::all_non_nan::AllNonNan;
@@ -56,70 +58,77 @@ impl ZoneStats {
         dtype: &DType,
     ) -> Self {
         let is_float = dtype.is_float();
-        let sanitize_bound = |bound: Option<Scalar>, is_min: bool, exact: &mut bool| -> Option<Scalar> {
-            let s = bound?;
-            if s.is_null() {
-                *exact = false;
-                return None;
-            }
-            if is_float
-                && let Some(prim) = s.as_primitive_opt()
-                && let Some(pv) = prim.pvalue()
-            {
-                match pv {
-                    PValue::F16(v) => {
-                        if v.is_nan() {
-                            *exact = false;
-                            return None;
-                        }
-                        if is_min && v == vortex_array::dtype::half::f16::from_f32(0.0) && v.is_sign_positive() {
-                            *exact = false;
-                            return Some(Scalar::primitive(
-                                vortex_array::dtype::half::f16::from_f32(-0.0),
-                                s.dtype().nullability(),
-                            ));
-                        }
-                        if !is_min && v == vortex_array::dtype::half::f16::from_f32(0.0) && v.is_sign_negative() {
-                            *exact = false;
-                            return Some(Scalar::primitive(
-                                vortex_array::dtype::half::f16::from_f32(0.0),
-                                s.dtype().nullability(),
-                            ));
-                        }
-                    }
-                    PValue::F32(v) => {
-                        if v.is_nan() {
-                            *exact = false;
-                            return None;
-                        }
-                        if is_min && v == 0.0 && v.is_sign_positive() {
-                            *exact = false;
-                            return Some(Scalar::primitive(-0.0f32, s.dtype().nullability()));
-                        }
-                        if !is_min && v == 0.0 && v.is_sign_negative() {
-                            *exact = false;
-                            return Some(Scalar::primitive(0.0f32, s.dtype().nullability()));
-                        }
-                    }
-                    PValue::F64(v) => {
-                        if v.is_nan() {
-                            *exact = false;
-                            return None;
-                        }
-                        if is_min && v == 0.0 && v.is_sign_positive() {
-                            *exact = false;
-                            return Some(Scalar::primitive(-0.0f64, s.dtype().nullability()));
-                        }
-                        if !is_min && v == 0.0 && v.is_sign_negative() {
-                            *exact = false;
-                            return Some(Scalar::primitive(0.0f64, s.dtype().nullability()));
-                        }
-                    }
-                    _ => {}
+        let sanitize_bound =
+            |bound: Option<Scalar>, is_min: bool, exact: &mut bool| -> Option<Scalar> {
+                let s = bound?;
+                if s.is_null() {
+                    *exact = false;
+                    return None;
                 }
-            }
-            Some(s)
-        };
+                if is_float
+                    && let Some(prim) = s.as_primitive_opt()
+                    && let Some(pv) = prim.pvalue()
+                {
+                    match pv {
+                        PValue::F16(v) => {
+                            if v.is_nan() {
+                                *exact = false;
+                                return None;
+                            }
+                            if is_min
+                                && v == vortex_array::dtype::half::f16::from_f32(0.0)
+                                && v.is_sign_positive()
+                            {
+                                *exact = false;
+                                return Some(Scalar::primitive(
+                                    vortex_array::dtype::half::f16::from_f32(-0.0),
+                                    s.dtype().nullability(),
+                                ));
+                            }
+                            if !is_min
+                                && v == vortex_array::dtype::half::f16::from_f32(0.0)
+                                && v.is_sign_negative()
+                            {
+                                *exact = false;
+                                return Some(Scalar::primitive(
+                                    vortex_array::dtype::half::f16::from_f32(0.0),
+                                    s.dtype().nullability(),
+                                ));
+                            }
+                        }
+                        PValue::F32(v) => {
+                            if v.is_nan() {
+                                *exact = false;
+                                return None;
+                            }
+                            if is_min && v == 0.0 && v.is_sign_positive() {
+                                *exact = false;
+                                return Some(Scalar::primitive(-0.0f32, s.dtype().nullability()));
+                            }
+                            if !is_min && v == 0.0 && v.is_sign_negative() {
+                                *exact = false;
+                                return Some(Scalar::primitive(0.0f32, s.dtype().nullability()));
+                            }
+                        }
+                        PValue::F64(v) => {
+                            if v.is_nan() {
+                                *exact = false;
+                                return None;
+                            }
+                            if is_min && v == 0.0 && v.is_sign_positive() {
+                                *exact = false;
+                                return Some(Scalar::primitive(-0.0f64, s.dtype().nullability()));
+                            }
+                            if !is_min && v == 0.0 && v.is_sign_negative() {
+                                *exact = false;
+                                return Some(Scalar::primitive(0.0f64, s.dtype().nullability()));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Some(s)
+            };
 
         let min = sanitize_bound(min, true, &mut is_exact);
         let max = sanitize_bound(max, false, &mut is_exact);
@@ -505,6 +514,19 @@ impl ZoneStats {
     }
 }
 
+/// Precompiled minimal `k`-column `DType::Struct` expression for multi-column top-level conjuncts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompiledSubStructExpr {
+    /// Sorted top-level `FieldId`s included in the compact struct.
+    pub col_ids: Arc<[FieldId]>,
+    /// Field names matching `col_ids` in sorted order.
+    pub field_names: vortex_array::dtype::FieldNames,
+    /// Expected `DType` of the compact `k`-column `DType::Struct`.
+    pub sub_dtype: DType,
+    /// Predicate bound against the compact `k`-column `DType::Struct`.
+    pub eval: BoundExpression,
+}
+
 /// Precompiled filter conjunct bundling open `BoundExpression` residual evaluation,
 /// `falsify`/`satisfy` proofs, referenced `ColMask`, and single-column `Plan::Dict` / per-column
 /// `Plan::Indexed` pushdown forms.
@@ -546,6 +568,11 @@ pub struct CompiledConjunct {
     /// Normalized single-column equality / `IN` / `OR`-of-`Eq` / `ListContains` membership set,
     /// consumed by [`crate::plan::EvidenceSource::prepare_index`].
     pub eq_set: Option<super::blueprint::EqSet>,
+    /// `true` iff every scalar operator inside `eval` is infallible (safe to evaluate on dead rows
+    /// without risking division-by-zero, cast, or overflow errors).
+    pub is_infallible: bool,
+    /// Pre-bound minimal `k`-column `DType::Struct` expression for multi-column top-level conjuncts.
+    pub sub_struct_expr: Option<CompiledSubStructExpr>,
 }
 
 impl CompiledConjunct {

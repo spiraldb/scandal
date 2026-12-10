@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
 use vortex_array::arrays::bool::BoolArrayExt;
-use vortex_array::arrays::{BoolArray, ConstantArray, DictArray, StructArray};
+use vortex_array::arrays::dict::{Dict, DictArraySlotsExt};
+use vortex_array::arrays::extension::{Extension, ExtensionArrayExt};
+use vortex_array::arrays::{BoolArray, ConstantArray, DictArray, ExtensionArray, StructArray};
 use vortex_array::dtype::{DType, FieldNames, FieldPath};
 use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
@@ -10,14 +12,126 @@ use vortex_error::VortexResult;
 use vortex_expr::ArrayExprExt;
 use vortex_mask::Mask;
 
-use crate::compile::{Blueprint, CompiledConjunct, apply_bound_rebound};
+use crate::compile::{Blueprint, CompiledConjunct, DictPushdownEligibility, apply_bound_rebound};
 use crate::morsel::CanonicalSlots;
-use crate::plan::{ColMask, ConjunctSatisfaction, FieldId, Plan, ReadBuffers, RowSet, ShareId};
+use crate::plan::{
+    ColMask, ConjunctSatisfaction, FieldId, FieldMask, FieldMaskOps, Plan, ReadBuffers, RowSet,
+    ShareId,
+};
 
 use super::{
     CachedDictFilter, LeaseRuntime, LeaseState, col_mask_contains_path, decode_column_plan,
     narrow_active_rows, subset_positional_mask,
 };
+
+pub(crate) fn plan_is_rowgroup_granular(plan: &Plan) -> bool {
+    match plan {
+        Plan::Leaf(l) => l.prefers_full_span_eval(),
+        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => plan_is_rowgroup_granular(data),
+        Plan::Dict { codes, .. } => plan_is_rowgroup_granular(codes),
+        _ => false,
+    }
+}
+
+fn expr_has_like(expr: &vortex_array::expr::BoundExpression) -> bool {
+    if expr
+        .as_scalar()
+        .is_some_and(|sf| matches!(sf.id().as_ref(), "vortex.like" | "vortex.ilike"))
+    {
+        return true;
+    }
+    expr.children().iter().any(expr_has_like)
+}
+
+#[expect(clippy::too_many_arguments)]
+pub(crate) fn should_use_full_span(
+    state: &LeaseState,
+    bp: &Blueprint,
+    conjunct: &CompiledConjunct,
+    is_struct_root: bool,
+    root_validity_plan: Option<&Arc<Plan>>,
+    filter_fields: &[(FieldId, Arc<Plan>, Vec<FieldMask>)],
+    active_rows: &RowSet,
+    morsel_rows: u64,
+) -> bool {
+    if !(is_struct_root
+        && root_validity_plan.is_none()
+        && conjunct.is_infallible
+        && active_rows.len() < morsel_rows
+        && morsel_rows > 0)
+    {
+        return false;
+    }
+    let mut has_full_cached = false;
+    let all_cols_ok = filter_fields.iter().all(|(id, child, _)| {
+        let slot = bp.slot_for_field_id(*id);
+        if state.col_cache.get_full(slot, morsel_rows).is_some() {
+            has_full_cached = true;
+            true
+        } else {
+            !state.col_cache.has(slot, active_rows) && plan_is_rowgroup_granular(child)
+        }
+    });
+    if !all_cols_ok {
+        return false;
+    }
+    if expr_has_like(&conjunct.eval) {
+        return active_rows.len().saturating_mul(8) >= morsel_rows;
+    }
+    let scale = if has_full_cached { 128 } else { 64 };
+    active_rows.len().saturating_mul(scale) >= morsel_rows
+}
+
+pub(crate) fn compute_live_slots(
+    bp: &Blueprint,
+    decode_cols: &ColMask,
+    remaining_order: &[usize],
+    satisfaction: &[ConjunctSatisfaction],
+    root_dtype: Option<&DType>,
+) -> Vec<bool> {
+    let num_root = root_dtype
+        .and_then(DType::as_struct_fields_opt)
+        .map_or(0, |sf| sf.nfields());
+    let max_slot = bp.slots.len() + num_root + 16;
+    let mut live = vec![false; max_slot];
+
+    let mark_mask = |mask: &ColMask, live: &mut Vec<bool>| {
+        for (slot_idx, path) in bp.slots.iter().enumerate() {
+            if col_mask_contains_path(mask, path, root_dtype) {
+                if slot_idx >= live.len() {
+                    live.resize(slot_idx + 1, false);
+                }
+                live[slot_idx] = true;
+            }
+        }
+        if let Some(dt) = root_dtype {
+            let fmasks = mask.to_field_masks(dt);
+            for fid in FieldMaskOps::resolve_struct_indices(dt, &fmasks) {
+                let slot = bp.slot_for_field_id(FieldId(fid)).0;
+                if slot >= live.len() {
+                    live.resize(slot + 1, false);
+                }
+                live[slot] = true;
+            }
+        } else if let Some(indices) = mask.indices() {
+            for &fid in indices {
+                let slot = bp.slot_for_field_id(fid).0;
+                if slot >= live.len() {
+                    live.resize(slot + 1, false);
+                }
+                live[slot] = true;
+            }
+        }
+    };
+
+    mark_mask(decode_cols, &mut live);
+    for &next_c in remaining_order {
+        if satisfaction.get(next_c).is_none_or(|s| !s.is_all()) {
+            mark_mask(&bp.conjuncts[next_c].filter_cols, &mut live);
+        }
+    }
+    live
+}
 
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn cache_remaining_filter_cols(
@@ -28,13 +142,14 @@ pub(crate) fn cache_remaining_filter_cols(
     root_dtype: Option<&DType>,
     order: &[usize],
     step: usize,
+    prev_rows: &RowSet,
     target_rows: &RowSet,
     full_decoded_cols: Vec<(FieldId, ArrayRef)>,
     filter_mask: Option<&Mask>,
 ) {
     for (id, full_arr) in full_decoded_cols {
         let slot = bp.slot_for_field_id(id);
-        if state.col_cache.get(slot, target_rows).is_some() {
+        if state.col_cache.has(slot, target_rows) {
             continue;
         }
         let in_decode = match root_dtype {
@@ -51,8 +166,17 @@ pub(crate) fn cache_remaining_filter_cols(
         }
         match filter_mask {
             Some(mask) => {
-                if let Ok(filtered) = full_arr.filter(mask.clone()) {
-                    state.col_cache.insert(slot, target_rows.clone(), filtered);
+                let arr_len = full_arr.len() as u64;
+                if prev_rows.len() == arr_len && prev_rows.bounds() == Some(0..arr_len) {
+                    state.col_cache.insert_full(slot, arr_len, full_arr);
+                } else {
+                    state.col_cache.insert_narrowed(
+                        slot,
+                        prev_rows.clone(),
+                        full_arr,
+                        smallvec::smallvec![mask.clone()],
+                        target_rows.clone(),
+                    );
                 }
             }
             None => {
@@ -94,7 +218,75 @@ pub(crate) fn eval_conjunct_mask(
         && let Some((col_id, col_expr)) = &conjunct.single_col_expr
         && let Some((_, col_arr)) = cols.iter().find(|(id, _)| id == col_id)
     {
+        if matches!(conjunct.dict_pushdown, DictPushdownEligibility::Eligible(_)) {
+            let dict_info = if let Some(d) = col_arr.as_opt::<Dict>() {
+                Some((d.codes().clone(), d.values().clone(), None))
+            } else if let Some(ext) = col_arr.as_opt::<Extension>()
+                && let Some(d) = ext.storage_array().as_opt::<Dict>()
+            {
+                Some((
+                    d.codes().clone(),
+                    d.values().clone(),
+                    Some(ext.ext_dtype().clone()),
+                ))
+            } else {
+                None
+            };
+            if let Some((codes, values, ext_dtype)) = dict_info {
+                let eval_values = match ext_dtype {
+                    Some(edt) => ExtensionArray::try_new(
+                        edt.with_nullability(values.dtype().nullability()),
+                        values,
+                    )?
+                    .into_array(),
+                    None => values,
+                };
+                let val_mask = apply_bound_rebound(eval_values, col_expr)?
+                    .execute::<BoolArray>(exec_ctx)?
+                    .to_mask_fill_null_false(exec_ctx)?;
+                if val_mask.all_false() {
+                    return Ok(Mask::new_false(len));
+                }
+                if val_mask.all_true()
+                    && (!codes.dtype().is_nullable() || codes.all_valid(exec_ctx)?)
+                {
+                    return Ok(Mask::new_true(len));
+                }
+                return crate::kernel::eval_codes_mask(&codes, &val_mask, exec_ctx);
+            }
+        }
         return apply_bound_rebound(col_arr.clone(), col_expr)?
+            .execute::<BoolArray>(exec_ctx)?
+            .to_mask_fill_null_false(exec_ctx);
+    }
+    if !has_non_trivial_root_validity
+        && let Some(sub) = &conjunct.sub_struct_expr
+        && sub
+            .col_ids
+            .iter()
+            .all(|cid| cols.iter().any(|(id, _)| id == cid))
+    {
+        let mut arrays = Vec::with_capacity(sub.col_ids.len());
+        for cid in sub.col_ids.iter() {
+            if let Some((_, arr)) = cols.iter().find(|(id, _)| id == cid) {
+                arrays.push(arr.clone());
+            }
+        }
+        let struct_validity = root_validity.unwrap_or_else(|| {
+            if root_dtype.is_some_and(DType::is_nullable) {
+                Validity::AllValid
+            } else {
+                Validity::NonNullable
+            }
+        });
+        let scope = StructArray::try_new(sub.field_names.clone(), arrays, len, struct_validity)?
+            .into_array();
+        let evaluated = if scope.dtype() == &sub.sub_dtype {
+            scope.apply_bound(&sub.eval)?
+        } else {
+            apply_bound_rebound(scope, &sub.eval)?
+        };
+        return evaluated
             .execute::<BoolArray>(exec_ctx)?
             .to_mask_fill_null_false(exec_ctx);
     }
@@ -165,24 +357,20 @@ pub(crate) fn apply_dict_codes_filter(
 ) -> VortexResult<bool> {
     let codes_arr = decode_column_plan(state, runtime, codes_plan, active_rows, bufs, exec_ctx)?;
     let len = codes_arr.len();
-    let val_bools = if let Some(gens) = &runtime.conjunct_dyn_gens
+    let val_mask = if let Some(gens) = &runtime.conjunct_dyn_gens
         && let Some(Some(cur_gen)) = gens.get(c_idx)
         && *cur_gen != cached.dyn_gen
     {
-        let fresh_mask = eval_dict_values_mask(
+        eval_dict_values_mask(
             &bp.conjuncts[c_idx],
             target_path,
             &cached.values_arr,
             exec_ctx,
-        )?;
-        BoolArray::new(fresh_mask.to_bit_buffer(), Validity::NonNullable).into_array()
+        )?
     } else {
-        cached.val_bools
+        cached.val_mask
     };
-    let row_bools = DictArray::try_new(codes_arr.clone(), val_bools)?.into_array();
-    let mut mask = row_bools
-        .execute::<BoolArray>(exec_ctx)?
-        .to_mask_fill_null_false(exec_ctx)?;
+    let mut mask = crate::kernel::eval_codes_mask(&codes_arr, &val_mask, exec_ctx)?;
     for val_plan in ancestor_validities {
         let anc_arr = decode_column_plan(state, runtime, val_plan, active_rows, bufs, exec_ctx)?;
         let anc_mask = anc_arr
@@ -191,10 +379,11 @@ pub(crate) fn apply_dict_codes_filter(
         mask = Mask::from_buffer(&mask.to_bit_buffer() & &anc_mask.to_bit_buffer());
     }
     let surv = mask.true_count();
+    let cost_ns = (codes_arr.nbytes() as u64 / 64).max(250);
     let sel_ppm = (surv * 1_000_000)
         .checked_div(len)
         .map_or(0, |v| u64::try_from(v).unwrap_or(1_000_000));
-    runtime.record_conjunct_ewma(c_idx, 1_000, sel_ppm);
+    runtime.record_conjunct_ewma(c_idx, cost_ns, sel_ppm);
     if surv == 0 {
         return Ok(false);
     }
@@ -218,14 +407,26 @@ pub(crate) fn apply_dict_codes_filter(
     if surv < len {
         let prev_rows = active_rows.clone();
         *active_rows = narrow_active_rows(&prev_rows, &mask, surv);
-        state.col_cache.narrow_rows(&prev_rows, active_rows, &mask);
+        if !state.col_cache.is_empty() {
+            let live_slots = compute_live_slots(
+                bp,
+                decode_cols,
+                &order[step + 1..],
+                &state.satisfaction,
+                root_dtype,
+            );
+            state
+                .col_cache
+                .narrow_rows_live(&prev_rows, active_rows, &mask, |slot| {
+                    live_slots.get(slot.0).copied().unwrap_or(false)
+                });
+        }
         if still_needed && let Some(target_slot) = target_slot_opt {
-            let filtered_codes = codes_arr.filter(mask)?;
             let mut values_arr = cached.values_arr;
             if in_decode
                 && canon_col
                 && !values_arr.is_canonical()
-                && !CanonicalSlots::should_sparse_take(filtered_codes.len(), values_arr.len())
+                && !CanonicalSlots::should_sparse_take(surv, values_arr.len())
             {
                 values_arr =
                     runtime
@@ -236,10 +437,21 @@ pub(crate) fn apply_dict_codes_filter(
                                 .map(IntoArray::into_array)
                         })?;
             }
-            let filtered_dict = DictArray::try_new(filtered_codes, values_arr)?.into_array();
-            state
-                .col_cache
-                .insert(target_slot, active_rows.clone(), filtered_dict);
+            let full_dict = DictArray::try_new(codes_arr, values_arr)?.into_array();
+            let dict_len = full_dict.len() as u64;
+            if prev_rows.len() == dict_len && prev_rows.bounds() == Some(0..dict_len) {
+                state
+                    .col_cache
+                    .insert_full(target_slot, dict_len, full_dict);
+            } else {
+                state.col_cache.insert_narrowed(
+                    target_slot,
+                    prev_rows,
+                    full_dict,
+                    smallvec::smallvec![mask],
+                    active_rows.clone(),
+                );
+            }
         }
     } else if still_needed && let Some(target_slot) = target_slot_opt {
         let mut values_arr = cached.values_arr;
@@ -302,10 +514,11 @@ pub(crate) fn apply_residual_filters_to_decoded(
             _ => eval_mask,
         };
         let surv = final_mask.true_count();
+        let cost_ns = (decoded.nbytes() / 64).max(250);
         let sel_ppm = (surv * 1_000_000)
             .checked_div(len)
             .map_or(0, |v| u64::try_from(v).unwrap_or(1_000_000));
-        runtime.record_conjunct_ewma(c_idx, 1_000, sel_ppm);
+        runtime.record_conjunct_ewma(c_idx, cost_ns, sel_ppm);
         if surv == 0 {
             return Ok(false);
         }

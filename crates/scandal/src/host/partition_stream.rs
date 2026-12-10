@@ -14,11 +14,12 @@ use std::time::{Duration, Instant};
 use arrow_array::RecordBatch;
 use arrow_schema::{Field as ArrowField, SchemaRef};
 use futures::Stream;
-use vortex_array::ExecutionCtx;
+use vortex_array::arrays::ChunkedArray;
+use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_arrow::{ArrowExportOptions, CompactBuffers};
 use vortex_error::VortexResult;
 
-use crate::scan::{DriveStep, Scan, Worker, WorkerExecutor};
+use crate::scan::{DriveStep, OrderMode, Scan, Worker, WorkerExecutor};
 use crate::sync::WaitRegistration;
 
 use super::lease::StreamLease;
@@ -29,6 +30,14 @@ use super::telemetry::HostScanTelemetry;
 /// Default [`PartitionStream::with_yield_interval`]: the longest a poll keeps running batches
 /// before yielding to the executor.
 const DEFAULT_YIELD_INTERVAL: Duration = Duration::from_millis(1);
+/// Number of consecutive ready batches produced before checking [`Instant::now`] against
+/// `yield_interval`, amortizing `clock_gettime` syscalls on hot scans.
+const YIELD_CHECK_BATCH_STRIDE: u8 = 2;
+/// Default [`PartitionStream::with_target_batch_rows`]: coalesce small surviving morsel batches
+/// up to 8,192 rows before converting to Arrow `RecordBatch`.
+const DEFAULT_TARGET_BATCH_ROWS: usize = 8_192;
+/// Minimum buffered rows to flush when a worker blocks on I/O so downstream can pipeline.
+const PENDING_FLUSH_MIN_ROWS: usize = 1_024;
 
 #[derive(Debug)]
 enum PartitionState {
@@ -51,9 +60,13 @@ pub struct PartitionStream {
     /// Yield to the executor (wake ourselves, return `Pending`) on the next poll before doing
     /// more work. See [`PartitionStream::poll_next`] for why.
     yield_next: bool,
-    /// When this stream last yielded; `None` until the first yield.
+    /// When this stream last yielded; `None` until the first stride check or yield.
     last_yield: Option<Instant>,
     yield_interval: Duration,
+    batches_since_yield_check: u8,
+    target_batch_rows: usize,
+    pending_batches: Vec<ArrayRef>,
+    pending_rows: usize,
 }
 
 impl fmt::Debug for PartitionStream {
@@ -72,6 +85,16 @@ impl PartitionStream {
         let lease = pump.acquire_lease(Arc::clone(&scan));
         let export_opts = ArrowExportOptions::default().with(CompactBuffers(false));
         let exec_ctx = ExecutionCtx::new(scan.session().clone());
+        let target_batch_rows = if scan.order_mode() != OrderMode::Unordered
+            || scan.requested_limit().is_some()
+            || scan.has_dynamic_filters()
+            || scan.has_priority_order()
+        {
+            1
+        } else {
+            DEFAULT_TARGET_BATCH_ROWS
+        };
+        let yield_next = scan.expected_workers() > 1 && scan.requested_limit().is_none();
         Self {
             scan,
             pump,
@@ -83,10 +106,22 @@ impl PartitionStream {
             exec_ctx,
             cached_schema: None,
             target_struct_field: None,
-            yield_next: true,
-            last_yield: None,
+            yield_next,
+            last_yield: Some(Instant::now()),
             yield_interval: DEFAULT_YIELD_INTERVAL,
+            batches_since_yield_check: 0,
+            target_batch_rows,
+            pending_batches: Vec::new(),
+            pending_rows: 0,
         }
+    }
+
+    /// Sets the target output batch size in rows for coalescing small surviving morsel batches
+    /// (default `8_192`; `0` or `1` disables coalescing).
+    #[must_use]
+    pub const fn with_target_batch_rows(mut self, target_batch_rows: usize) -> Self {
+        self.target_batch_rows = target_batch_rows;
+        self
     }
 
     /// Sets how long this stream may keep producing batches before yielding to the executor
@@ -95,6 +130,10 @@ impl PartitionStream {
     #[must_use]
     pub const fn with_yield_interval(mut self, interval: Duration) -> Self {
         self.yield_interval = interval;
+        self.yield_next = self.yield_next || interval.is_zero();
+        if interval.is_zero() {
+            self.target_batch_rows = 1;
+        }
         self
     }
 
@@ -143,14 +182,71 @@ impl PartitionStream {
     pub fn pump_metrics(&self) -> IoPumpMetrics {
         self.pump.metrics()
     }
+
+    fn finish_batch(&mut self, arr: ArrayRef) -> VortexResult<RecordBatch> {
+        let res = array_to_record_batch_with_target(
+            arr,
+            self.target_struct_field.as_deref(),
+            self.cached_schema.as_ref(),
+            &self.export_opts,
+            &mut self.exec_ctx,
+        );
+        if let Ok(rb) = &res
+            && self.cached_schema.is_none()
+        {
+            self.cached_schema = Some(rb.schema());
+        }
+        if res.is_ok() {
+            if self.yield_interval.is_zero() {
+                self.yield_next = true;
+            } else {
+                self.batches_since_yield_check += 1;
+                if self.batches_since_yield_check >= YIELD_CHECK_BATCH_STRIDE {
+                    self.batches_since_yield_check = 0;
+                    let now = Instant::now();
+                    match self.last_yield {
+                        Some(t) if now.duration_since(t) >= self.yield_interval => {
+                            self.yield_next = true;
+                        }
+                        None => {
+                            self.last_yield = Some(now);
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+        }
+        res
+    }
+
+    fn flush_pending(&mut self) -> Option<VortexResult<RecordBatch>> {
+        if self.pending_batches.is_empty() {
+            return None;
+        }
+        self.pending_rows = 0;
+        let arr = if self.pending_batches.len() == 1 {
+            self.pending_batches.pop()?
+        } else {
+            let batches = std::mem::take(&mut self.pending_batches);
+            let dtype = batches[0].dtype().clone();
+            match ChunkedArray::try_new(batches, dtype) {
+                Ok(chunked) => chunked.into_array(),
+                Err(e) => return Some(Err(e)),
+            }
+        };
+        Some(self.finish_batch(arr))
+    }
 }
 
-struct PumpExecutor<'a>(&'a Arc<SharedIoPump>);
+struct PumpExecutor<'a> {
+    pump: &'a Arc<SharedIoPump>,
+    session_id: crate::io::SessionId,
+}
 
 impl WorkerExecutor for PumpExecutor<'_> {
     #[inline]
     fn kick_io(&mut self) {
-        self.0.kick();
+        self.pump.kick_for_session(self.session_id);
     }
 }
 
@@ -175,6 +271,7 @@ impl Stream for PartitionStream {
         }
         if this.yield_next {
             this.yield_next = false;
+            this.batches_since_yield_check = 0;
             this.last_yield = Some(Instant::now());
             cx.waker().wake_by_ref();
             return Poll::Pending;
@@ -185,36 +282,58 @@ impl Stream for PartitionStream {
                 return Poll::Ready(None);
             };
 
-            let mut exec = PumpExecutor(&this.pump);
+            let mut exec = PumpExecutor {
+                pump: &this.pump,
+                session_id: worker.session_id(),
+            };
             match worker.drive(&mut this.exec_ctx, &mut exec) {
                 Ok(DriveStep::Batch(arr)) => {
                     if arr.is_empty() {
                         continue;
                     }
-                    let res = array_to_record_batch_with_target(
-                        arr,
-                        this.target_struct_field.as_deref(),
-                        this.cached_schema.as_ref(),
-                        &this.export_opts,
-                        &mut this.exec_ctx,
-                    );
-                    if let Ok(rb) = &res
-                        && this.cached_schema.is_none()
+                    if this.pending_batches.is_empty()
+                        && (this.target_batch_rows <= 1 || arr.len() >= this.target_batch_rows)
                     {
-                        this.cached_schema = Some(rb.schema());
+                        return Poll::Ready(Some(this.finish_batch(arr)));
                     }
-                    this.yield_next = res.is_ok()
-                        && this
-                            .last_yield
-                            .is_none_or(|t| t.elapsed() >= this.yield_interval);
-                    return Poll::Ready(Some(res));
+                    this.pending_rows += arr.len();
+                    this.pending_batches.push(arr);
+                    if (this.pending_rows >= this.target_batch_rows
+                        || this.yield_interval.is_zero())
+                        && let Some(res) = this.flush_pending()
+                    {
+                        return Poll::Ready(Some(res));
+                    }
+                    if !this.yield_interval.is_zero() {
+                        this.batches_since_yield_check =
+                            this.batches_since_yield_check.wrapping_add(1);
+                        if this.batches_since_yield_check >= YIELD_CHECK_BATCH_STRIDE {
+                            this.batches_since_yield_check = 0;
+                            if let Some(last) = this.last_yield
+                                && last.elapsed() >= this.yield_interval
+                            {
+                                if let Some(res) = this.flush_pending() {
+                                    this.yield_next = true;
+                                    return Poll::Ready(Some(res));
+                                }
+                                this.last_yield = Some(Instant::now());
+                                cx.waker().wake_by_ref();
+                                return Poll::Pending;
+                            }
+                        }
+                    }
                 }
                 Ok(DriveStep::Blocked(waiter)) => {
-                    this.pump.kick();
+                    this.pump.kick_for_session(worker.session_id());
                     match waiter.register_scoped(cx.waker().clone()) {
                         None => continue,
                         Some(reg) => {
                             this.parked_registration = Some(reg);
+                            if this.pending_rows >= PENDING_FLUSH_MIN_ROWS
+                                && let Some(res) = this.flush_pending()
+                            {
+                                return Poll::Ready(Some(res));
+                            }
                             return Poll::Pending;
                         }
                     }
@@ -227,9 +346,14 @@ impl Stream for PartitionStream {
                         sl.mark_completed_cleanly();
                         sl.release();
                     }
+                    if let Some(res) = this.flush_pending() {
+                        return Poll::Ready(Some(res));
+                    }
                     return Poll::Ready(None);
                 }
                 Err(e) => {
+                    this.pending_batches.clear();
+                    this.pending_rows = 0;
                     this.state = PartitionState::Finished;
                     this.scan.cancel();
                     this.lease.release();

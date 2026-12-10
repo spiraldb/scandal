@@ -2,9 +2,9 @@
 //! decompression and multi-segment stitching.
 //!
 //! Eliminates macOS/Linux kernel `mmap` / `munmap` (`mach_vm_map` `vm_map` lock + 16-core TLB
-//! shootdown IPIs) on `[16 KiB ..= 4 MiB]` page buffers by keeping up to 8 pre-faulted buffers in
-//! each worker thread's zero-lock TLS cache and spilling cross-thread `Bytes::from_owner` drops
-//! into a `try_lock` global ring (`64` slots).
+//! shootdown IPIs) on `[16 KiB ..= 2 MiB]` page buffers by keeping up to 16 pre-faulted buffers
+//! (`<= 8 MiB` per thread) in each worker thread's zero-lock TLS cache and spilling cross-thread
+//! `Bytes::from_owner` drops into a `try_lock` global ring (`128` slots).
 
 use std::cell::RefCell;
 
@@ -13,9 +13,10 @@ use parking_lot::Mutex;
 use vortex_buffer::ByteBuffer;
 
 const MIN_POOLED_BYTES: usize = 16 * 1024;
-const MAX_POOLED_BYTES: usize = 4 * 1024 * 1024;
-const MAX_LOCAL_BUFFERS: usize = 8;
-const MAX_POOLED_BUFFERS: usize = 64;
+const MAX_POOLED_BUF_CAP: usize = 2 * 1024 * 1024;
+const MAX_LOCAL_POOL_BYTES: usize = 8 * 1024 * 1024;
+const MAX_LOCAL_BUFFERS: usize = 16;
+const MAX_POOLED_BUFFERS: usize = 128;
 
 static RELEASED_BUFFERS: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
@@ -40,7 +41,7 @@ impl PageBufferPool {
     /// then the non-blocking global `RELEASED_BUFFERS` overflow pool, before allocating.
     #[must_use]
     pub fn acquire(capacity: usize) -> PageBuffer {
-        if (MIN_POOLED_BYTES..=MAX_POOLED_BYTES).contains(&capacity) {
+        if (MIN_POOLED_BYTES..=MAX_POOLED_BUF_CAP).contains(&capacity) {
             if let Some(buf) = LOCAL_BUFFERS
                 .try_with(|cell| {
                     let Ok(mut local) = cell.try_borrow_mut() else {
@@ -92,6 +93,16 @@ impl PageBufferPool {
         }
         None
     }
+
+    /// Drops all thread-local pooled buffers on the calling thread.
+    pub fn trim_thread_local() {
+        let _ = LOCAL_BUFFERS.try_with(|cell| {
+            if let Ok(mut local) = cell.try_borrow_mut() {
+                local.clear();
+                local.shrink_to_fit();
+            }
+        });
+    }
 }
 
 impl PageBuffer {
@@ -102,10 +113,10 @@ impl PageBuffer {
     }
 
     /// Converts this `PageBuffer` into `Bytes`, retaining pool ownership when its capacity falls
-    /// within `[16 KiB ..= 4 MiB]` so dropping the last slice recycles the allocation.
+    /// within `[16 KiB ..= 2 MiB]` so dropping the last slice recycles the allocation.
     #[must_use]
     pub fn into_bytes(mut self) -> Bytes {
-        if (MIN_POOLED_BYTES..=MAX_POOLED_BYTES).contains(&self.buf.capacity()) {
+        if (MIN_POOLED_BYTES..=MAX_POOLED_BUF_CAP).contains(&self.buf.capacity()) {
             Bytes::from_owner(self)
         } else {
             Bytes::from(std::mem::take(&mut self.buf))
@@ -128,7 +139,7 @@ impl AsRef<[u8]> for PageBuffer {
 
 impl Drop for PageBuffer {
     fn drop(&mut self) {
-        if !(MIN_POOLED_BYTES..=MAX_POOLED_BYTES).contains(&self.buf.capacity()) {
+        if !(MIN_POOLED_BYTES..=MAX_POOLED_BUF_CAP).contains(&self.buf.capacity()) {
             return;
         }
         self.buf.clear();
@@ -137,7 +148,10 @@ impl Drop for PageBuffer {
             let Ok(mut local) = cell.try_borrow_mut() else {
                 return Some(recycled);
             };
-            if local.len() < MAX_LOCAL_BUFFERS {
+            let local_bytes: usize = local.iter().map(Vec::capacity).sum();
+            if local.len() < MAX_LOCAL_BUFFERS
+                && local_bytes + recycled.capacity() <= MAX_LOCAL_POOL_BYTES
+            {
                 local.push(recycled);
                 None
             } else {

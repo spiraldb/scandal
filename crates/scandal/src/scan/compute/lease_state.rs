@@ -122,7 +122,6 @@ impl DictValuesKey {
 pub(crate) struct CachedDictFilter {
     pub(crate) values_arr: ArrayRef,
     pub(crate) val_mask: Mask,
-    pub(crate) val_bools: ArrayRef,
     pub(crate) dyn_gen: u64,
 }
 
@@ -132,11 +131,90 @@ pub(crate) struct CachedDictFilterEntry {
     pub(crate) cached: CachedDictFilter,
 }
 
-/// Scan-shared cache of dictionary-values filter evaluations (`(ShareId, DictValuesKey, c_idx)` ->
-/// `(values_arr, val_mask, val_bools)`), avoiding duplicate `Like(OnPair)` / `Like(FSST)` work
+pub(crate) const DICT_FILTER_CACHE_SHARDS: usize = 64;
+pub(crate) const MAX_DICT_FILTER_CACHE_ENTRIES_PER_SHARD: usize = 64;
+#[cfg(test)]
+pub(crate) const MAX_DICT_FILTER_CACHE_TOTAL_ENTRIES: usize =
+    DICT_FILTER_CACHE_SHARDS * MAX_DICT_FILTER_CACHE_ENTRIES_PER_SHARD;
+
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct DictFilterShard {
+    map: RwLock<FxHashMap<(ShareId, DictValuesKey, usize), CachedDictFilterEntry>>,
+}
+
+/// 64-way cache-line-padded sharded cache of dictionary-values filter evaluations
+/// (`(ShareId, DictValuesKey, c_idx)` -> `(values_arr, val_mask, val_bools)`), avoiding
+/// duplicate `Like(OnPair)` / `Like(FSST)` work and cross-core `.write()` eviction thrashing
 /// across concurrent worker threads scanning the same file.
-pub(crate) type SharedDictFilterCache =
-    Arc<RwLock<FxHashMap<(ShareId, DictValuesKey, usize), CachedDictFilterEntry>>>;
+#[derive(Debug)]
+pub(crate) struct ShardedDictFilterCache {
+    shards: Box<[DictFilterShard; DICT_FILTER_CACHE_SHARDS]>,
+}
+
+impl Default for ShardedDictFilterCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ShardedDictFilterCache {
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self {
+            shards: Box::new(std::array::from_fn(|_| DictFilterShard::default())),
+        }
+    }
+
+    #[inline]
+    fn shard_for(key: &(ShareId, DictValuesKey, usize)) -> usize {
+        use std::hash::{Hash, Hasher};
+        let mut h = rustc_hash::FxHasher::default();
+        key.hash(&mut h);
+        (h.finish() as usize) & (DICT_FILTER_CACHE_SHARDS - 1)
+    }
+
+    pub(crate) fn get(
+        &self,
+        key: &(ShareId, DictValuesKey, usize),
+        cur_gen: u64,
+    ) -> Option<CachedDictFilter> {
+        let shard = &self.shards[Self::shard_for(key)];
+        let guard = shard.map.read();
+        let entry = guard.get(key)?;
+        (entry.dyn_gen == cur_gen).then(|| entry.cached.clone())
+    }
+
+    pub(crate) fn insert(
+        &self,
+        key: (ShareId, DictValuesKey, usize),
+        dyn_gen: u64,
+        cached: CachedDictFilter,
+    ) {
+        let shard = &self.shards[Self::shard_for(&key)];
+        let mut guard = shard.map.write();
+        if !guard.contains_key(&key)
+            && guard.len() >= MAX_DICT_FILTER_CACHE_ENTRIES_PER_SHARD
+            && let Some(evict_key) = guard.keys().next().cloned()
+        {
+            guard.remove(&evict_key);
+        }
+        guard.insert(key, CachedDictFilterEntry { dyn_gen, cached });
+    }
+
+    pub(crate) fn clear(&self) {
+        for shard in self.shards.iter() {
+            shard.map.write().clear();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.shards.iter().map(|s| s.map.read().len()).sum()
+    }
+}
+
+pub(crate) type SharedDictFilterCache = Arc<ShardedDictFilterCache>;
 
 pub(crate) type NestedCacheKey = (PlanPath, RowSet, Vec<FieldMask>);
 pub(crate) type PendingNestedNode = (
@@ -173,6 +251,8 @@ pub(crate) struct LeaseState {
     /// Tracks whether this lease has already been credited in `fused_single_rtt_morsels` or
     /// `late_mat_morsels` once it reached row-level filter I/O scheduling.
     pub(crate) late_mat_recorded: bool,
+    pub(crate) wave1_fused_filters: bool,
+    pub(crate) wave1_fused_payload: bool,
     /// Optional Tier-2 result cache write metadata established at `start_lease` on a cache miss.
     pub(crate) pending_result_cache: Option<PendingResultCacheMeta>,
     /// Static conjunct ordinals already probed against Tier-1 (`PredicateBitmap`) on this lease.
@@ -195,6 +275,8 @@ impl LeaseState {
             evaluated_col_evidence: FxHashSet::default(),
             pending_unnest_subpages: Vec::new(),
             late_mat_recorded: false,
+            wave1_fused_filters: false,
+            wave1_fused_payload: false,
             pending_result_cache: None,
             kv_probed_conjuncts: SmallVec::new(),
             storage_bytes_read: 0,
@@ -382,8 +464,7 @@ impl LeaseState {
                             .as_ref()
                             .and_then(|cp| blueprint.slot_for_path(cp))
                     };
-                    if !(is_full_child
-                        && cached_slot.is_some_and(|s| self.col_cache.get(s, rows).is_some()))
+                    if !(is_full_child && cached_slot.is_some_and(|s| self.col_cache.has(s, rows)))
                     {
                         let next_plan_path =
                             plan_path.push(PlanStep::Field(u32::try_from(idx).unwrap_or(u32::MAX)));
@@ -632,7 +713,7 @@ impl LeaseState {
                     };
                     if is_root && child_masks.iter().any(FieldMask::matches_all) {
                         let slot = blueprint.slot_for_field_id(FieldId(idx));
-                        if self.col_cache.get(slot, rows).is_some() {
+                        if self.col_cache.has(slot, rows) {
                             continue;
                         }
                     }
@@ -813,7 +894,7 @@ impl LeaseState {
                     };
                     let is_full_child = child_masks.iter().any(FieldMask::matches_all);
                     let slot = blueprint.slot_for_field_id(FieldId(idx));
-                    if !(is_root && is_full_child && self.col_cache.get(slot, rows).is_some()) {
+                    if !(is_root && is_full_child && self.col_cache.has(slot, rows)) {
                         let next_plan_path =
                             plan_path.push(PlanStep::Field(u32::try_from(idx).unwrap_or(u32::MAX)));
                         self.collect_uncached_nested_at_plan_path(
@@ -1037,7 +1118,7 @@ impl LeaseState {
                     let is_full_child = child_masks.iter().any(FieldMask::matches_all);
                     if is_root && is_full_child {
                         let slot = blueprint.slot_for_field_id(FieldId(idx));
-                        if self.col_cache.get(slot, rows).is_some() {
+                        if self.col_cache.has(slot, rows) {
                             continue;
                         }
                     }
