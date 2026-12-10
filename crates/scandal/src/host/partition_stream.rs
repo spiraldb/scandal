@@ -100,6 +100,7 @@ impl PartitionStream {
     #[must_use]
     pub const fn with_yield_interval(mut self, interval: Duration) -> Self {
         self.yield_interval = interval;
+        self.yield_next = interval.is_zero();
         self
     }
 
