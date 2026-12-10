@@ -836,8 +836,26 @@ impl ScandalExec {
             proj_ids.push(FieldId(n_tbl + 1));
         }
         let proj_mask = ColMask::from_indices(proj_ids);
+        let is_static_unmasked = custom_compile_bp.is_none()
+            && all_preds.len() == self.pushed_predicates.len()
+            && self.nested_field_masks.is_none();
         let mut blueprint = if let Some(compile_fn) = custom_compile_bp {
             compile_fn(&schema_fallback_dtype, &all_preds)?
+        } else if is_static_unmasked {
+            if let Some(cached) = self.cached_static_blueprint.get() {
+                Arc::clone(cached)
+            } else {
+                let initial_filter =
+                    PushedPredicate::bind_conjunction(&all_preds, &schema_fallback_dtype)
+                        .map_err(vortex_to_df_err)?;
+                let compiled = Arc::new(
+                    Blueprint::compile(&schema_fallback_dtype, initial_filter, proj_mask.clone())
+                        .map_err(vortex_to_df_err)?
+                        .with_skip_unselective_dynamic(true),
+                );
+                let _ = self.cached_static_blueprint.set(Arc::clone(&compiled));
+                compiled
+            }
         } else {
             let initial_filter =
                 PushedPredicate::bind_conjunction(&all_preds, &schema_fallback_dtype)
@@ -857,7 +875,9 @@ impl ScandalExec {
             }
         };
 
-        let static_bp = if let Some(compile_fn) = custom_compile_bp {
+        let static_bp = if is_static_unmasked {
+            Arc::clone(&blueprint)
+        } else if let Some(compile_fn) = custom_compile_bp {
             if all_preds.len() == self.pushed_predicates.len() && self.nested_field_masks.is_none()
             {
                 Arc::clone(&blueprint)

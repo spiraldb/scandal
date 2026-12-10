@@ -228,7 +228,8 @@ impl PooledColumnPageReader {
             .map_err(|e| ParquetError::General(e.to_string()))?;
 
         if cache_page
-            && let Some(cached) = DecompressedPageCache::get(file_len, off, compression, phys, len)
+            && let Some(cached) =
+                DecompressedPageCache::get(0, file_len, off, compression, phys, len)
         {
             return Ok(cached);
         }
@@ -236,7 +237,7 @@ impl PooledColumnPageReader {
             .map_err(|e| ParquetError::General(e.to_string()))?
         {
             if cache_page {
-                DecompressedPageCache::insert(file_len, off, compression, phys, len, &page);
+                DecompressedPageCache::insert(0, file_len, off, compression, phys, len, &page);
             }
             return Ok(page);
         }
@@ -262,7 +263,7 @@ impl PooledColumnPageReader {
             .map_err(|e| ParquetError::General(e.to_string()))?
             .ok_or_else(|| ParquetError::EOF(format!("Unexpected EOF at page offset {off}")))?;
         if cache_page {
-            DecompressedPageCache::insert(file_len, off, compression, phys, len, &page);
+            DecompressedPageCache::insert(0, file_len, off, compression, phys, len, &page);
         }
         Ok(page)
     }

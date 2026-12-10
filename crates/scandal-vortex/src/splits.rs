@@ -187,7 +187,17 @@ pub(crate) fn compute_natural_chunk_windows(
     );
     let final_bounds = match effective_max_rows {
         Some(max_rows) if max_rows > 0 => subdivide_large_spans(merged, max_rows),
-        _ => merged,
+        _ => {
+            let min_windows = expected_workers_min_windows(shared_state.expected_workers());
+            let natural_windows = merged.len().saturating_sub(1);
+            if natural_windows < min_windows && full_rows > DEFAULT_MIN_MORSEL_ROWS * 2 {
+                let max_rows =
+                    (full_rows / (min_windows as u64).max(1)).max(DEFAULT_MIN_MORSEL_ROWS);
+                subdivide_large_spans(merged, max_rows)
+            } else {
+                merged
+            }
+        }
     };
 
     let windows: Vec<Range<u64>> = final_bounds

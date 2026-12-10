@@ -592,15 +592,24 @@ impl ParquetColumnChunk {
         let phys = self.col_meta.column_type();
         let raw = reader.slice_range(off, len)?;
 
+        let cache_id = self.shared_dicts.cache_id();
         if let Some(cached) =
-            DecompressedPageCache::get(self.file_len, off, compression, phys, len)
+            DecompressedPageCache::get(cache_id, self.file_len, off, compression, phys, len)
         {
             return Ok(cached);
         }
         if let Some(page) = FastPageDecompressor::try_decode_page(&raw, &self.col_meta)? {
             // Cache the decompressed page in thread-local LRU so if this key page matched AND is
             // projected in Stage 2, `SkippedPageDecoder` reuses `page` with 0 re-decompression!
-            DecompressedPageCache::insert(self.file_len, off, compression, phys, len, &page);
+            DecompressedPageCache::insert(
+                cache_id,
+                self.file_len,
+                off,
+                compression,
+                phys,
+                len,
+                &page,
+            );
             return Ok(page);
         }
 
@@ -618,7 +627,7 @@ impl ParquetColumnChunk {
         let page = stream.next_page()?.ok_or_else(|| {
             vortex_err!("Unexpected EOF reading indexed Parquet page at offset {off}")
         })?;
-        DecompressedPageCache::insert(self.file_len, off, compression, phys, len, &page);
+        DecompressedPageCache::insert(cache_id, self.file_len, off, compression, phys, len, &page);
         Ok(page)
     }
 
@@ -980,10 +989,13 @@ struct CachedRootDict {
     values_plan: Arc<Plan>,
 }
 
+static NEXT_RG_CACHE_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Sparse $O(K)$ per-RowGroup cache sharing `(ShareId, ParquetDictValuesLeaf)` and fallback
 /// `DecodedDictValues` across intra-RowGroup morsel windows without allocating $O(N_{\text{cols}})$ arrays!
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SharedRowGroupDictCache {
+    cache_id: u64,
     dict_plans: RwLock<FxHashMap<usize, Option<CachedRootDict>>>,
     fallback_dicts: RwLock<FxHashMap<usize, Arc<OnceLock<Arc<DecodedDictValues>>>>>,
     dict_pages: RwLock<FxHashMap<usize, Arc<OnceLock<Page>>>>,
@@ -991,11 +1003,30 @@ pub struct SharedRowGroupDictCache {
     single_col_metas: RwLock<FxHashMap<usize, Arc<OnceLock<Arc<ParquetMetaData>>>>>,
 }
 
+impl Default for SharedRowGroupDictCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SharedRowGroupDictCache {
-    /// Creates an empty sparse `SharedRowGroupDictCache`.
+    /// Creates an empty sparse `SharedRowGroupDictCache` with a process-unique `cache_id`.
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            cache_id: NEXT_RG_CACHE_ID.fetch_add(1, Ordering::Relaxed),
+            dict_plans: RwLock::new(FxHashMap::default()),
+            fallback_dicts: RwLock::new(FxHashMap::default()),
+            dict_pages: RwLock::new(FxHashMap::default()),
+            fast_dict_flags: RwLock::new(FxHashMap::default()),
+            single_col_metas: RwLock::new(FxHashMap::default()),
+        }
+    }
+
+    /// Returns the process-unique monotonic cache identifier for this RowGroup.
+    #[must_use]
+    pub(crate) fn cache_id(&self) -> u64 {
+        self.cache_id
     }
 
     pub(crate) fn fallback_slot(

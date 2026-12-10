@@ -1011,6 +1011,7 @@ const MAX_TLS_PAGE_BYTES: usize = 512 * 1024;
 
 #[derive(Clone)]
 struct CachedPage {
+    cache_id: u64,
     compressed_len: usize,
     file_len: u64,
     page_offset: u64,
@@ -1049,6 +1050,7 @@ pub(crate) struct DecompressedPageCache;
 impl DecompressedPageCache {
     #[inline]
     pub(crate) fn get(
+        cache_id: u64,
         file_len: u64,
         page_offset: u64,
         compression: Compression,
@@ -1064,7 +1066,8 @@ impl DecompressedPageCache {
                     return None;
                 };
                 for entry in cache.entries.iter().flatten() {
-                    if entry.page_offset == page_offset
+                    if entry.cache_id == cache_id
+                        && entry.page_offset == page_offset
                         && entry.file_len == file_len
                         && entry.compression == compression
                         && entry.physical_type == physical_type
@@ -1081,6 +1084,7 @@ impl DecompressedPageCache {
 
     #[inline]
     pub(crate) fn insert(
+        cache_id: u64,
         file_len: u64,
         page_offset: u64,
         compression: Compression,
@@ -1105,6 +1109,7 @@ impl DecompressedPageCache {
             }
             cache.next_slot = cache.next_slot.wrapping_add(1);
             cache.entries[slot] = Some(CachedPage {
+                cache_id,
                 compressed_len,
                 file_len,
                 page_offset,

@@ -877,12 +877,12 @@ impl SkippedPageDecoder {
             let raw = reader.slice_range(off, len)?;
             if straddles_window
                 && let Some(cached) =
-                    DecompressedPageCache::get(file_len, off, compression, phys, len)
+                    DecompressedPageCache::get(0, file_len, off, compression, phys, len)
             {
                 resolved.push(Some(cached));
             } else if let Some(page) = FastPageDecompressor::try_decode_page(&raw, col_meta)? {
                 if straddles_window {
-                    DecompressedPageCache::insert(file_len, off, compression, phys, len, &page);
+                    DecompressedPageCache::insert(0, file_len, off, compression, phys, len, &page);
                 }
                 resolved.push(Some(page));
             } else {
@@ -905,7 +905,7 @@ impl SkippedPageDecoder {
                     vortex_err!("Unexpected EOF reading indexed Parquet page at offset {off}")
                 })?;
                 if is_partial {
-                    DecompressedPageCache::insert(file_len, off, compression, phys, len, &page);
+                    DecompressedPageCache::insert(0, file_len, off, compression, phys, len, &page);
                 }
                 resolved[slot_idx] = Some(page);
             }
