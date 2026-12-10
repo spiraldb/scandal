@@ -317,7 +317,49 @@ impl LeaseState {
             }
             Plan::Struct { fields, .. } => {
                 let sf_opt = fields.dtype().as_struct_fields_opt();
+                let groups = fields.field_groups(masks)?;
+                let mut grouped_indices = Vec::new();
+                for (g_idx, group) in groups.iter().enumerate() {
+                    grouped_indices.extend_from_slice(&group.field_indices);
+                    let all_cached = !group.field_indices.is_empty()
+                        && group.field_indices.iter().all(|&idx| {
+                            let name_opt = sf_opt.and_then(|sf| sf.field_name(idx));
+                            let child_masks = match name_opt {
+                                Some(name) => FieldMaskOps::step(masks, &Field::Name(name.clone())),
+                                None => vec![FieldMask::All],
+                            };
+                            let is_full_child = child_masks.iter().any(FieldMask::matches_all);
+                            let cached_slot = if is_root {
+                                Some(blueprint.slot_for_field_id(FieldId(idx)))
+                            } else {
+                                match (cur_path, name_opt) {
+                                    (Some(p), Some(name)) => blueprint
+                                        .slot_for_path(&p.clone().push(Field::Name(name.clone()))),
+                                    _ => None,
+                                }
+                            };
+                            is_full_child
+                                && cached_slot
+                                    .is_some_and(|s| self.col_cache.get(s, rows).is_some())
+                        });
+                    if !all_cached {
+                        let group_plan_path = plan_path
+                            .push(PlanStep::Field(u32::MAX - u32::try_from(g_idx).unwrap_or(0)));
+                        self.collect_reads_at_plan_path(
+                            blueprint,
+                            &group.plan,
+                            rows,
+                            &[FieldMask::All],
+                            &group_plan_path,
+                            None,
+                            out,
+                        )?;
+                    }
+                }
                 for (idx, child) in fields.fields(masks)? {
+                    if grouped_indices.contains(&idx) {
+                        continue;
+                    }
                     let name_opt = sf_opt.and_then(|sf| sf.field_name(idx));
                     let child_masks = match name_opt {
                         Some(name) => FieldMaskOps::step(masks, &Field::Name(name.clone())),

@@ -320,10 +320,77 @@ impl Worker {
                             .iter()
                             .any(|(_, p, m)| Self::contains_nested_plan_masked(p, m))
                     {
+                        // If this conjunct targets a single `Plan::Nested` column (with no
+                        // struct-level validity) and the `NestedNode` implements `eval_filter`,
+                        // evaluate it early during Wave-1 filtering so rejected rows never
+                        // trigger decoding of projected sibling columns.
+                        if val_plan.is_none()
+                            && resolved.len() == 1
+                            && let Plan::Nested(nested_node) = resolved[0].1.as_ref()
+                            && let Some((target_path, path_expr)) = &conjunct.single_path_expr
+                            && target_path.parts().len() == 1
+                        {
+                            let eval_rows = state
+                                .satisfaction
+                                .get(c_idx)
+                                .map_or_else(
+                                    || active_rows.clone(),
+                                    |s| s.unsatisfied_rows(&active_rows),
+                                );
+                            let is_partial = eval_rows.len() < active_rows.len();
+                            if let Some(task) = self.spawn_nested_filter_task(
+                                Arc::clone(nested_node),
+                                eval_rows.clone(),
+                                path_expr.clone(),
+                            ) {
+                                let est_bytes = bufs.total_bytes();
+                                let pending = PendingNode::NestedFilter {
+                                    state,
+                                    order,
+                                    step,
+                                    active_rows,
+                                    eval_rows,
+                                    is_partial,
+                                    carried_bufs: bufs.clone(),
+                                    is_lookahead,
+                                    task,
+                                };
+                                self.poll_pending_node_slot(pending, est_bytes)?;
+                                return Ok(());
+                            }
+                        }
                         (None, None)
                     } else {
                         (Some(resolved), val_plan)
                     }
+                }
+                Plan::Nested(nested_node) => {
+                    let eval_rows = state.satisfaction.get(c_idx).map_or_else(
+                        || active_rows.clone(),
+                        |s| s.unsatisfied_rows(&active_rows),
+                    );
+                    let is_partial = eval_rows.len() < active_rows.len();
+                    if let Some(task) = self.spawn_nested_filter_task(
+                        Arc::clone(nested_node),
+                        eval_rows.clone(),
+                        conjunct.eval.clone(),
+                    ) {
+                        let est_bytes = bufs.total_bytes();
+                        let pending = PendingNode::NestedFilter {
+                            state,
+                            order,
+                            step,
+                            active_rows,
+                            eval_rows,
+                            is_partial,
+                            carried_bufs: bufs.clone(),
+                            is_lookahead,
+                            task,
+                        };
+                        self.poll_pending_node_slot(pending, est_bytes)?;
+                        return Ok(());
+                    }
+                    (None, None)
                 }
                 Plan::Leaf(_) => {
                     let cols = if conjunct.filter_cols.is_empty() {

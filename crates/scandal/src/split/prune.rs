@@ -105,6 +105,45 @@ impl<T: Send + Sync + ?Sized + 'static, Arg: Send + Sync + 'static, Out: Send + 
     where
         F: FnOnce(&'static T, &'static Arg, &'static mut IoCx<'static>) -> BoxFuture<'static, Out>,
     {
+        match Self::try_new_in_scope(owner, arg, scheduler, scope, |o, a, io| {
+            Some(make_fut(o, a, io))
+        }) {
+            Some(this) => this,
+            None => unreachable!("infallible make_fut always returns Some"),
+        }
+    }
+
+    pub(crate) fn try_new<F>(
+        owner: Arc<T>,
+        arg: Arg,
+        scheduler: &Arc<IoScheduler>,
+        make_fut: F,
+    ) -> Option<Self>
+    where
+        F: FnOnce(
+            &'static T,
+            &'static Arg,
+            &'static mut IoCx<'static>,
+        ) -> Option<BoxFuture<'static, Out>>,
+    {
+        let scope = Arc::new(scheduler.scope());
+        Self::try_new_in_scope(owner, arg, scheduler, scope, make_fut)
+    }
+
+    pub(crate) fn try_new_in_scope<F>(
+        owner: Arc<T>,
+        arg: Arg,
+        scheduler: &Arc<IoScheduler>,
+        scope: Arc<IoScope>,
+        make_fut: F,
+    ) -> Option<Self>
+    where
+        F: FnOnce(
+            &'static T,
+            &'static Arg,
+            &'static mut IoCx<'static>,
+        ) -> Option<BoxFuture<'static, Out>>,
+    {
         let session = scheduler.session(scope.as_ref());
         let flushed_fetches = session.flushed_fetches_counter();
         let storage_ptr = Box::into_raw(Box::new(TaskStorage {
@@ -137,18 +176,18 @@ impl<T: Send + Sync + ?Sized + 'static, Arg: Send + Sync + 'static, Out: Send + 
 
         // SAFETY: `io_cx_ptr` is uniquely owned on the heap and outlives `fut`.
         let io_cx_mut: &'static mut IoCx<'static> = unsafe { &mut *io_cx_ptr };
-        let fut = make_fut(owner_ref, arg_ref, io_cx_mut);
+        let fut = make_fut(owner_ref, arg_ref, io_cx_mut)?;
 
         // Disarm panic guard now that `Self` takes ownership of all three allocations.
         guard.io_cx = std::ptr::null_mut();
         guard.storage = std::ptr::null_mut();
 
-        Self {
+        Some(Self {
             fut: Some(fut),
             io_cx: io_cx_ptr,
             storage: storage_ptr,
             flushed_fetches,
-        }
+        })
     }
 
     #[inline]
