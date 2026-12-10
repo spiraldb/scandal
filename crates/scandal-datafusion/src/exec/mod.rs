@@ -854,7 +854,9 @@ impl ScandalExec {
             }
         };
 
-        let static_bp = if open_dyn.predicates.is_empty() && self.nested_field_masks.is_none() {
+        let static_bp = if all_preds.len() == self.pushed_predicates.len()
+            && self.nested_field_masks.is_none()
+        {
             Arc::clone(&blueprint)
         } else if let Some(compile_fn) = custom_compile_bp {
             compile_fn(&schema_fallback_dtype, &self.pushed_predicates)?

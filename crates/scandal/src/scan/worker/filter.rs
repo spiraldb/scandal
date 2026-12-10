@@ -47,7 +47,7 @@ impl Worker {
     ) -> VortexResult<()> {
         let order = self
             .ewma
-            .ordered_conjuncts(self.blueprint.conjuncts.len(), 0);
+            .ordered_conjuncts_with_priors(&self.blueprint.conjunct_priors, 0);
         let active_rows = state.lease.live_rows.clone();
         if order.len() > 1 && matches!(state.lease.plan.as_ref(), Plan::Struct { .. }) {
             return self.start_prefilter_evidence_wave(state, order, active_rows, is_lookahead);

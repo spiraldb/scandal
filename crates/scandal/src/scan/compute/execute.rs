@@ -18,9 +18,10 @@ use crate::scan::unnest::{eval_unnest_elem_filter, execute_unnest_decode, resolv
 use super::{
     CachedDictFilter, ComputeKind, ComputeOutcome, ComputeResult, ComputeWork, ComputeWorkInner,
     DecodedOutput, DictValuesKey, LeaseState, PlanPath, apply_dict_codes_filter,
-    cache_remaining_filter_cols, decode_column_plan, decode_plan_at_plan_path, eval_conjunct_mask,
-    eval_dict_values_mask, execute_decode_lease, narrow_active_rows, plan_dtype,
-    resolve_ready_lists, resolve_ready_lists_at_plan_path, subset_positional_mask,
+    cache_remaining_filter_cols, compute_live_slots, decode_column_plan,
+    decode_plan_at_plan_path, eval_conjunct_mask, eval_dict_values_mask, execute_decode_lease,
+    narrow_active_rows, plan_dtype, resolve_ready_lists, resolve_ready_lists_at_plan_path,
+    subset_positional_mask,
 };
 
 impl ComputeWork {
@@ -206,11 +207,13 @@ impl ComputeWork {
                                     live_cols = live_cols.union(&bp.conjuncts[next_c].filter_cols);
                                 }
                             }
+                            let live_slots =
+                                compute_live_slots(&bp, &live_cols, root_dtype.as_ref());
                             state.col_cache.narrow_rows_live(
                                 &prev_rows,
                                 &active_rows,
                                 &eval_mask,
-                                |slot| live_cols.contains(FieldId(slot.0)),
+                                |slot| live_slots.get(slot.0).copied().unwrap_or(false),
                             );
                             cache_remaining_filter_cols(
                                 &mut state,
@@ -258,11 +261,13 @@ impl ComputeWork {
                                 live_cols = live_cols.union(&bp.conjuncts[next_c].filter_cols);
                             }
                         }
+                        let live_slots =
+                            compute_live_slots(&bp, &live_cols, root_dtype.as_ref());
                         state.col_cache.narrow_rows_live(
                             &active_rows,
                             &new_active,
                             &keep_mask,
-                            |slot| live_cols.contains(FieldId(slot.0)),
+                            |slot| live_slots.get(slot.0).copied().unwrap_or(false),
                         );
                         if !full_decoded_cols.is_empty() {
                             cache_remaining_filter_cols(

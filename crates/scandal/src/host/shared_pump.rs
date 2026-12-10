@@ -407,6 +407,15 @@ impl SharedIoPump {
                 } else {
                     saw_async = true;
                     async_dispatched += 1;
+                    let cur = self
+                        .telemetry
+                        .cur_in_flight
+                        .fetch_add(1, Ordering::AcqRel)
+                        + 1;
+                    let _ = self
+                        .telemetry
+                        .max_in_flight_reads
+                        .fetch_max(cur, Ordering::Relaxed);
                     self.dispatch_async_fallback(pr);
                 }
             }
@@ -426,17 +435,7 @@ impl SharedIoPump {
                     .bytes_read
                     .fetch_add(u64::try_from(sync_bytes).unwrap_or(0), Ordering::Relaxed);
             }
-            if async_dispatched > 0 {
-                let cur = self
-                    .telemetry
-                    .cur_in_flight
-                    .fetch_add(async_dispatched, Ordering::AcqRel)
-                    + async_dispatched;
-                let _ = self
-                    .telemetry
-                    .max_in_flight_reads
-                    .fetch_max(cur, Ordering::Relaxed);
-            }
+            let _ = async_dispatched;
         }
         executed
     }

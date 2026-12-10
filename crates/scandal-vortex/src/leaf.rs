@@ -8,7 +8,10 @@ use std::sync::Arc;
 
 use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_array::arrays::runend::{RunEndArrayExt, RunEndArraySlotsExt};
-use vortex_array::arrays::{Dict, DictArray, PrimitiveArray, RunEnd, VarBinViewArray};
+use vortex_array::arrays::{
+    Dict, DictArray, Extension, ExtensionArray, PrimitiveArray, RunEnd, VarBinViewArray,
+};
+use vortex_array::arrays::extension::ExtensionArrayExt;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, PType};
 use vortex_array::scalar::PValue;
@@ -326,21 +329,20 @@ impl LeafNode for VortexFlatLeaf {
         // - When filtered `codes.len() < values.len()` (e.g. 4,915 codes vs 10,000 FSST URLs),
         //   take compressed `values` BEFORE canonicalizing so FSST only decompresses active rows!
         // - Otherwise preserve `DictArray(canon_codes, canon_vals)` for `O(|values|)` pushdown.
-        let (ext_dtype, dict_opt) = if let Some(ext) =
-            array.as_opt::<vortex_array::arrays::Extension>()
-            && let Some(dict) = ext.storage_array().as_opt::<Dict>()
-        {
-            (Some(ext.ext_dtype().clone()), Some(dict.clone()))
+        let (ext_dtype, dict_opt) = if let Some(ext) = array.as_opt::<Extension>() {
+            let storage_arr: ArrayRef = ext.storage_array().clone();
+            if let Some(dict) = storage_arr.as_opt::<Dict>() {
+                (Some(ext.ext_dtype().clone()), Some(dict.clone()))
+            } else {
+                (None, None)
+            }
         } else {
             (None, array.as_opt::<Dict>().cloned())
         };
         if let Some(dict) = dict_opt {
             let wrap_ext = |inner: ArrayRef| -> ArrayRef {
                 match &ext_dtype {
-                    Some(ext_dt) => {
-                        vortex_array::arrays::ExtensionArray::new(ext_dt.clone(), inner)
-                            .into_array()
-                    }
+                    Some(ext_dt) => ExtensionArray::new(ext_dt.clone(), inner).into_array(),
                     None => inner,
                 }
             };

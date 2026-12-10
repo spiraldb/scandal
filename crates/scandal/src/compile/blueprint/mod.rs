@@ -99,6 +99,8 @@ pub struct CompiledUnnest {
 pub struct Blueprint {
     raw_filter: Option<BoundExpression>,
     pub conjuncts: Vec<CompiledConjunct>,
+    /// Static prior cost (nanoseconds/row proxy) aligned 1-to-1 with `self.conjuncts`.
+    pub conjunct_priors: Vec<u64>,
     pub masks: QueryMasks,
     pub emit: Emit,
     /// Precompiled element conjuncts and mask split when `self.emit` is [`Emit::Unnest`].
@@ -264,6 +266,25 @@ impl Blueprint {
                 u8::from(QueryMasks::referenced_field_masks(&c.eval).len() > 1),
             )
         });
+        let conjunct_priors: Vec<u64> = conjuncts
+            .iter()
+            .map(|c| {
+                let is_dict = c.dict_pushdown.is_some() || c.dict_path_pushdown.is_some();
+                let is_single = c.single_col_expr.is_some() || c.single_path_expr.is_some();
+                let is_tight = c.eq_literal.is_some()
+                    || c.in_list.is_some()
+                    || c.interval
+                        .as_ref()
+                        .is_some_and(|iv| iv.lo.is_some() && iv.hi.is_some());
+                if is_dict {
+                    if is_tight { 500 } else { 700 }
+                } else if is_single {
+                    if is_tight { 1_200 } else { 1_500 }
+                } else {
+                    2_500
+                }
+            })
+            .collect();
         masks.filter_cols = conjuncts.iter().map(|c| c.filter_cols.clone()).collect();
         let (dict_pushdown_only_paths, dict_pushdown_only_cols) =
             Self::compute_dict_pushdown_only_paths(&emit, &conjuncts);
@@ -313,6 +334,7 @@ impl Blueprint {
         Self {
             raw_filter: filter,
             conjuncts,
+            conjunct_priors,
             masks,
             emit,
             unnest,

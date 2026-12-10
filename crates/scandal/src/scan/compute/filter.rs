@@ -123,6 +123,29 @@ pub(crate) fn eval_conjunct_mask(
         .to_mask_fill_null_false(exec_ctx)
 }
 
+pub(crate) fn compute_live_slots(
+    bp: &Blueprint,
+    live_cols: &ColMask,
+    root_dtype: Option<&DType>,
+) -> Vec<bool> {
+    let mut live_slots = vec![false; bp.slots.len()];
+    for (slot_idx, path) in bp.slots.iter().enumerate() {
+        if col_mask_contains_path(live_cols, path, root_dtype) {
+            live_slots[slot_idx] = true;
+        }
+    }
+    if let Some(dt) = root_dtype {
+        let masks = live_cols.to_field_masks(dt);
+        for idx in crate::plan::FieldMaskOps::resolve_struct_indices(dt, &masks) {
+            let slot = bp.slot_for_field_id(FieldId(idx));
+            if let Some(entry) = live_slots.get_mut(slot.0) {
+                *entry = true;
+            }
+        }
+    }
+    live_slots
+}
+
 pub(crate) fn eval_dict_values_mask(
     conjunct: &CompiledConjunct,
     target_path: &FieldPath,
@@ -176,10 +199,7 @@ pub(crate) fn apply_dict_codes_filter(
             exec_ctx,
         )?
     } else {
-        cached
-            .val_bools
-            .execute::<BoolArray>(exec_ctx)?
-            .to_mask_fill_null_false(exec_ctx)?
+        cached.val_mask
     };
     let mut mask = crate::kernel::eval_codes_mask(&codes_arr, &val_mask, exec_ctx)?;
     for val_plan in ancestor_validities {
@@ -224,11 +244,12 @@ pub(crate) fn apply_dict_codes_filter(
                 live_cols = live_cols.union(&bp.conjuncts[next_c].filter_cols);
             }
         }
+        let live_slots = compute_live_slots(bp, &live_cols, root_dtype);
         state.col_cache.narrow_rows_live(
             &prev_rows,
             active_rows,
             &mask,
-            |slot| live_cols.contains(FieldId(slot.0)),
+            |slot| live_slots.get(slot.0).copied().unwrap_or(false),
         );
         if still_needed && let Some(target_slot) = target_slot_opt {
             let filtered_codes = codes_arr.filter(mask)?;

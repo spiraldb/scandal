@@ -121,6 +121,9 @@ impl PartitionStream {
     pub const fn with_yield_interval(mut self, interval: Duration) -> Self {
         self.yield_interval = interval;
         self.yield_next = interval.is_zero();
+        if interval.is_zero() {
+            self.target_batch_rows = 1;
+        }
         self
     }
 
@@ -285,10 +288,28 @@ impl Stream for PartitionStream {
                     }
                     this.pending_rows += arr.len();
                     this.pending_batches.push(arr);
-                    if this.pending_rows >= this.target_batch_rows
+                    if (this.pending_rows >= this.target_batch_rows || this.yield_interval.is_zero())
                         && let Some(res) = this.flush_pending()
                     {
                         return Poll::Ready(Some(res));
+                    }
+                    if !this.yield_interval.is_zero() {
+                        this.batches_since_yield_check =
+                            this.batches_since_yield_check.wrapping_add(1);
+                        if this.batches_since_yield_check >= YIELD_CHECK_BATCH_STRIDE {
+                            this.batches_since_yield_check = 0;
+                            if let Some(last) = this.last_yield
+                                && last.elapsed() >= this.yield_interval
+                            {
+                                if let Some(res) = this.flush_pending() {
+                                    this.yield_next = true;
+                                    return Poll::Ready(Some(res));
+                                }
+                                this.last_yield = Some(Instant::now());
+                                cx.waker().wake_by_ref();
+                                return Poll::Pending;
+                            }
+                        }
                     }
                 }
                 Ok(DriveStep::Blocked(waiter)) => {

@@ -22,6 +22,9 @@ pub fn eval_codes_mask(
         return Ok(Mask::new_false(0));
     }
 
+    if val_mask.is_empty() {
+        return Ok(Mask::new_false(len));
+    }
     let val_buf = match val_mask {
         Mask::AllFalse(_) => return Ok(Mask::new_false(len)),
         Mask::AllTrue(_) => return codes.validity_mask(exec_ctx),
@@ -230,10 +233,10 @@ mod tests {
                             if nullable && i % 7 == 0 {
                                 None
                             } else {
-                                Some(((i * 31 + 5) % dict_len) as u32)
+                                Some(u32::try_from((i * 31 + 5) % dict_len)?)
                             }
                         })
-                        .collect();
+                        .collect::<VortexResult<Vec<_>>>()?;
                     let expected = oracle_eval(&logical_codes, &val_mask);
                     let validity = if nullable {
                         Validity::from_iter(logical_codes.iter().map(Option::is_some))
@@ -244,30 +247,31 @@ mod tests {
                     if dict_len <= u8::MAX as usize {
                         let raw: Vec<u8> = logical_codes
                             .iter()
-                            .map(|c| c.unwrap_or(0) as u8)
-                            .collect();
+                            .map(|c| u8::try_from(c.unwrap_or(0)))
+                            .collect::<Result<Vec<_>, _>>()?;
                         let arr = PrimitiveArray::new(raw.into(), validity.clone()).into_array();
-                        let got = eval_codes_mask(&arr, &val_mask, &mut ctx).unwrap();
+                        let got = eval_codes_mask(&arr, &val_mask, &mut ctx)?;
                         let got_vec: Vec<bool> = (0..n_rows).map(|i| got.value(i)).collect();
                         assert_eq!(got_vec, expected, "u8 dict_len={dict_len} sel={sel}");
                     }
                     if dict_len <= u16::MAX as usize {
                         let raw: Vec<u16> = logical_codes
                             .iter()
-                            .map(|c| c.unwrap_or(0) as u16)
-                            .collect();
+                            .map(|c| u16::try_from(c.unwrap_or(0)))
+                            .collect::<Result<Vec<_>, _>>()?;
                         let arr = PrimitiveArray::new(raw.into(), validity.clone()).into_array();
-                        let got = eval_codes_mask(&arr, &val_mask, &mut ctx).unwrap();
+                        let got = eval_codes_mask(&arr, &val_mask, &mut ctx)?;
                         let got_vec: Vec<bool> = (0..n_rows).map(|i| got.value(i)).collect();
                         assert_eq!(got_vec, expected, "u16 dict_len={dict_len} sel={sel}");
                     }
                     let raw: Vec<u32> = logical_codes.iter().map(|c| c.unwrap_or(0)).collect();
                     let arr = PrimitiveArray::new(raw.into(), validity).into_array();
-                    let got = eval_codes_mask(&arr, &val_mask, &mut ctx).unwrap();
+                    let got = eval_codes_mask(&arr, &val_mask, &mut ctx)?;
                     let got_vec: Vec<bool> = (0..n_rows).map(|i| got.value(i)).collect();
                     assert_eq!(got_vec, expected, "u32 dict_len={dict_len} sel={sel}");
                 }
             }
         }
+        Ok(())
     }
 }

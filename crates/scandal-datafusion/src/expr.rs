@@ -577,8 +577,11 @@ fn try_translate_decimal_cast_comparison(
 
     let mut is_exact = false;
     let rewritten_phys: Arc<dyn PhysicalExpr> = match (cast_dt, lit_val) {
-        (DataType::Float64, ScalarValue::Float64(Some(v))) if v.is_finite() && col_p <= 15 => {
+        (DataType::Float64, ScalarValue::Float64(Some(v)))
+            if v.is_finite() && col_p <= 15 && col_s <= 22 =>
+        {
             let pow10 = 10_f64.powi(i32::from(col_s));
+            #[expect(clippy::cast_precision_loss)]
             let cast_f64 = |k: i128| -> f64 { (k as f64) / pow10 };
             let satisfies = |k: i128| -> bool {
                 let lhs = cast_f64(k);
@@ -1609,10 +1612,10 @@ mod tests {
             Operator::LtEq,
             ScalarValue::Float64(Some(-0.06)),
         );
-        let TranslatedFilter::Inexact(neg_pred) =
+        let TranslatedFilter::Exact(neg_pred) =
             translate_physical_expr(&neg_le, &proj, &schema, &session)
         else {
-            vortex_bail!("Expected Inexact pushdown for negative Float64 cast");
+            vortex_bail!("Expected Exact pushdown for negative Float64 cast");
         };
         assert_eq!(
             eval_decimal4_2_filter(&neg_pred, &schema, &session, &[-7, -6, -5, 0, 6])?,

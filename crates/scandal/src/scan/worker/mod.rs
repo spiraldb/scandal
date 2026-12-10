@@ -2217,7 +2217,7 @@ impl Worker {
         }
         let order = self
             .ewma
-            .ordered_conjuncts(self.blueprint.conjuncts.len(), 0);
+            .ordered_conjuncts_with_priors(&self.blueprint.conjunct_priors, 0);
         let active_rows = state.lease.live_rows.clone();
         self.advance_filter_step(state, order, 0, active_rows, bufs, false)
     }
