@@ -8,11 +8,14 @@ use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 use scandal::io::ByteRead;
+use scandal::io::ObjectId;
 use scandal::io::ReadResult;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
+use vortex_utils::aliases::hash_map::HashMap;
 
 use super::NATIVE_IO_STATS;
 use super::ObjectReader;
@@ -20,8 +23,9 @@ use super::read_with;
 use crate::cpp;
 use crate::duckdb::check_vx_error;
 
-/// The most handles a query keeps open between reads.
-const MAX_IDLE_FILES: usize = 256;
+/// The most exclusive non-local handles a query keeps open between reads.
+const MAX_IDLE_FILES: usize = 2048;
+const MAX_LOCAL_SHARED_FILES: usize = 1024;
 
 /// Reads objects through the file system of one query's client context, which outlives every
 /// read of the query.
@@ -34,12 +38,23 @@ const MAX_IDLE_FILES: usize = 256;
 /// - **All other handles** (remote URLs, custom virtual filesystems, compressed streams, pipes):
 ///   checked out exclusively per read from `idle` (up to [`MAX_IDLE_FILES`] LRU entries) so
 ///   stateful handles are never shared concurrently across threads.
+type LocalSharedSlots = Vec<Option<(ObjectId, Arc<SharedLocalFsFile>)>>;
+
 pub(crate) struct DuckDbFileSystem {
     client_context: ClientContextPtr,
-    /// Shared stateless positional-read handles proven parallel-safe by C++, LRU first.
-    local_shared: Mutex<VecDeque<(Arc<str>, Arc<SharedLocalFsFile>)>>,
-    /// Idle exclusive handles for non-parallel-safe filesystems, LRU first.
-    idle: Mutex<VecDeque<(Arc<str>, FsFile)>>,
+    /// Lock-free `ObjectId`-indexed dense slab of parallel-safe local handles (`pread` / `OVERLAPPED`).
+    local_shared: ArcSwap<LocalSharedSlots>,
+    /// Serializes rare first-open / error-eviction updates to `local_shared`.
+    local_shared_write: Mutex<()>,
+    /// Idle exclusive handles for non-parallel-safe filesystems, keyed by `ObjectId`.
+    idle: Mutex<IdleExclusivePool>,
+}
+
+#[derive(Default)]
+struct IdleExclusivePool {
+    by_id: HashMap<ObjectId, Vec<FsFile>>,
+    lru: VecDeque<ObjectId>,
+    total: usize,
 }
 
 impl DuckDbFileSystem {
@@ -51,82 +66,125 @@ impl DuckDbFileSystem {
     pub(crate) unsafe fn new(client_context: cpp::duckdb_client_context) -> Self {
         Self {
             client_context: ClientContextPtr(client_context),
-            local_shared: Mutex::default(),
+            local_shared: ArcSwap::from_pointee(Vec::new()),
+            local_shared_write: Mutex::default(),
             idle: Mutex::default(),
         }
     }
 
-    fn lookup_local_shared(&self, location: &str) -> Option<Arc<SharedLocalFsFile>> {
-        let mut local = self.local_shared.lock();
-        let at = local.iter().rposition(|(path, _)| &**path == location)?;
-        let handle = Arc::clone(&local[at].1);
-        if at + 1 < local.len()
-            && let Some(entry) = local.remove(at)
-        {
-            local.push_back(entry);
-        }
-        Some(handle)
+    #[inline]
+    fn lookup_local_shared(&self, object_id: ObjectId) -> Option<Arc<SharedLocalFsFile>> {
+        let idx = usize::try_from(object_id.0).ok()? % MAX_LOCAL_SHARED_FILES;
+        let slab = self.local_shared.load();
+        slab.get(idx).and_then(|slot| {
+            slot.as_ref()
+                .filter(|(id, _)| *id == object_id)
+                .map(|(_, f)| Arc::clone(f))
+        })
     }
 
     fn insert_local_shared(
         &self,
-        location: &str,
+        object_id: ObjectId,
         shared: SharedLocalFsFile,
     ) -> Arc<SharedLocalFsFile> {
-        let (handle, duplicate, evicted) = {
-            let mut local = self.local_shared.lock();
-            if let Some(at) = local.iter().rposition(|(path, _)| &**path == location) {
-                let winner = Arc::clone(&local[at].1);
-                if at + 1 < local.len()
-                    && let Some(entry) = local.remove(at)
-                {
-                    local.push_back(entry);
-                }
-                (winner, Some(shared), None)
+        let Ok(raw_idx) = usize::try_from(object_id.0) else {
+            return Arc::new(shared);
+        };
+        let idx = raw_idx % MAX_LOCAL_SHARED_FILES;
+        let (handle, replaced) = {
+            let _guard = self.local_shared_write.lock();
+            let current = self.local_shared.load();
+            if let Some(Some((id, existing))) = current.get(idx)
+                && *id == object_id
+            {
+                (Arc::clone(existing), None)
             } else {
                 let shared = Arc::new(shared);
-                local.push_back((Arc::from(location), Arc::clone(&shared)));
-                let evicted = (local.len() > MAX_IDLE_FILES).then(|| local.pop_front());
-                (shared, None, evicted)
+                let mut next = (**current).clone();
+                if next.len() <= idx {
+                    next.resize(idx + 1, None);
+                }
+                let old = next[idx].replace((object_id, Arc::clone(&shared)));
+                self.local_shared.store(Arc::new(next));
+                (shared, old)
             }
         };
-        drop(duplicate);
-        drop(evicted);
+        drop(replaced);
         handle
     }
 
-    fn evict_local_on_err(&self, location: &str, broken: &Arc<SharedLocalFsFile>) {
+    fn evict_local_on_err(&self, object_id: ObjectId, broken: &Arc<SharedLocalFsFile>) {
+        let Ok(raw_idx) = usize::try_from(object_id.0) else {
+            return;
+        };
+        let idx = raw_idx % MAX_LOCAL_SHARED_FILES;
         let removed = {
-            let mut local = self.local_shared.lock();
-            local
-                .iter()
-                .rposition(|(path, entry)| &**path == location && Arc::ptr_eq(entry, broken))
-                .and_then(|at| local.remove(at))
+            let _guard = self.local_shared_write.lock();
+            let current = self.local_shared.load();
+            if let Some(Some((id, existing))) = current.get(idx)
+                && *id == object_id
+                && Arc::ptr_eq(existing, broken)
+            {
+                let mut next = (**current).clone();
+                let old = next[idx].take();
+                self.local_shared.store(Arc::new(next));
+                old
+            } else {
+                None
+            }
         };
         drop(removed);
     }
 
-    fn take_idle_exclusive(&self, location: &str) -> Option<FsFile> {
+    fn take_idle_exclusive(&self, object_id: ObjectId) -> Option<FsFile> {
         let mut idle = self.idle.lock();
-        idle.iter()
-            .rposition(|(path, _)| &**path == location)
-            .and_then(|at| idle.remove(at))
-            .map(|(_, file)| file)
+        let file = idle.by_id.get_mut(&object_id).and_then(Vec::pop)?;
+        if idle.by_id.get(&object_id).is_some_and(Vec::is_empty) {
+            idle.by_id.remove(&object_id);
+        }
+        idle.total = idle.total.saturating_sub(1);
+        Some(file)
     }
 
-    fn give_back_exclusive(&self, location: &str, file: FsFile) {
-        let closed = {
+    fn give_back_exclusive(&self, object_id: ObjectId, file: FsFile) {
+        let evicted = {
             let mut idle = self.idle.lock();
-            idle.push_back((Arc::from(location), file));
-            (idle.len() > MAX_IDLE_FILES).then(|| idle.pop_front())
+            idle.by_id.entry(object_id).or_default().push(file);
+            idle.lru.push_back(object_id);
+            idle.total += 1;
+            if idle.lru.len() > MAX_IDLE_FILES * 2 {
+                let by_id = &idle.by_id;
+                let mut compacted = VecDeque::with_capacity(idle.total);
+                for id in idle.lru.iter().copied() {
+                    if by_id.contains_key(&id) {
+                        compacted.push_back(id);
+                    }
+                }
+                idle.lru = compacted;
+            }
+            let mut evicted = None;
+            while idle.total > MAX_IDLE_FILES {
+                let Some(evict_id) = idle.lru.pop_front() else {
+                    break;
+                };
+                if let Some(files) = idle.by_id.get_mut(&evict_id)
+                    && let Some(old) = files.pop()
+                {
+                    idle.total = idle.total.saturating_sub(1);
+                    evicted = Some(old);
+                    break;
+                }
+            }
+            evicted
         };
         // Closing a file can take I/O, so it happens outside the lock.
-        drop(closed);
+        drop(evicted);
     }
 
     fn read_shared(
         &self,
-        location: &str,
+        object_id: ObjectId,
         shared: &Arc<SharedLocalFsFile>,
         read: ByteRead,
     ) -> VortexResult<ReadResult> {
@@ -136,14 +194,14 @@ impl DuckDbFileSystem {
             |buffer, offset| shared.0.read(buffer, offset),
         );
         if result.is_err() {
-            self.evict_local_on_err(location, shared);
+            self.evict_local_on_err(object_id, shared);
         }
         result
     }
 
     fn read_exclusive(
         &self,
-        location: &str,
+        object_id: ObjectId,
         file: FsFile,
         read: ByteRead,
     ) -> VortexResult<ReadResult> {
@@ -153,28 +211,33 @@ impl DuckDbFileSystem {
             |buffer, offset| file.read(buffer, offset),
         );
         if result.is_ok() {
-            self.give_back_exclusive(location, file);
+            self.give_back_exclusive(object_id, file);
         }
         result
     }
 }
 
 impl ObjectReader for DuckDbFileSystem {
-    fn read(&self, location: &str, read: ByteRead) -> VortexResult<ReadResult> {
-        if let Some(shared) = self.lookup_local_shared(location) {
-            return self.read_shared(location, &shared, read);
+    fn read(
+        &self,
+        object_id: ObjectId,
+        location: &str,
+        read: ByteRead,
+    ) -> VortexResult<ReadResult> {
+        if let Some(shared) = self.lookup_local_shared(object_id) {
+            return self.read_shared(object_id, &shared, read);
         }
-        if let Some(file) = self.take_idle_exclusive(location) {
-            return self.read_exclusive(location, file, read);
+        if let Some(file) = self.take_idle_exclusive(object_id) {
+            return self.read_exclusive(object_id, file, read);
         }
 
         let opened = FsFile::open(self.client_context.0, location)?;
         match SharedLocalFsFile::try_from_fs_file(opened) {
             Ok(shared) => {
-                let shared = self.insert_local_shared(location, shared);
-                self.read_shared(location, &shared, read)
+                let shared = self.insert_local_shared(object_id, shared);
+                self.read_shared(object_id, &shared, read)
             }
-            Err(exclusive) => self.read_exclusive(location, exclusive, read),
+            Err(exclusive) => self.read_exclusive(object_id, exclusive, read),
         }
     }
 }

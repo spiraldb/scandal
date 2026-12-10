@@ -34,6 +34,7 @@ custom-labels = "0.4.4"
 
 [dependencies]
 allocator-api2 = "0.2.21"
+arc-swap = "1.9"
 async-fs = "2.2.0"
 async-lock = "3.4"
 bitvec = "1.0.1"

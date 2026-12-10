@@ -895,6 +895,12 @@ impl Worker {
         }
     }
 
+    /// Returns this worker's [`IoSession`] identifier.
+    #[must_use]
+    pub fn session_id(&self) -> crate::io::SessionId {
+        self.io_session.id()
+    }
+
     /// Returns the `ConjunctEwmaTable`.
     #[must_use]
     pub fn ewma(&self) -> &Arc<ConjunctEwmaTable> {

@@ -91,12 +91,12 @@ impl BoundTable for DuckDbTable {
         query: &TableQuery<'_>,
     ) -> VortexResult<Arc<Plan>> {
         query.ensure_whole_files("DuckDB")?;
-        // The row count is unknown until the file is opened; the lazy table reports zero.
+        // Use the first file's row count as the estimate for lazy tables.
         Ok(DuckDbLazyTable::new(
             object_id,
             self.table_name.clone(),
             self.dtype.clone(),
-            0,
+            self.first_file_row_count,
             open_options(path),
         )
         .into_plan())

@@ -909,6 +909,33 @@ impl ParquetMetadataLoader {
         io: &mut IoCx<'_>,
     ) -> VortexResult<(Arc<ParquetMetaData>, ParquetSchemaMap, Vec<usize>)> {
         let (base_meta, cached_tail) = self.load_footer_with_tail(io).await?;
+        self.load_pruned_from_footer(
+            base_meta,
+            cached_tail,
+            cols,
+            conjuncts,
+            extra_indexed_cols,
+            load_offset_index,
+            session,
+            io,
+        )
+        .await
+    }
+
+    /// Runs selective `ColumnIndex`/`OffsetIndex` loading and row-group pruning using an already
+    /// parsed `base_meta` footer, avoiding a duplicate footer read/Thrift parse.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn load_pruned_from_footer(
+        &self,
+        base_meta: Arc<ParquetMetaData>,
+        cached_tail: Option<(Range<u64>, Bytes)>,
+        cols: &ColMask,
+        conjuncts: &[CompiledConjunct],
+        extra_indexed_cols: &[FieldId],
+        load_offset_index: bool,
+        session: &VortexSession,
+        io: &mut IoCx<'_>,
+    ) -> VortexResult<(Arc<ParquetMetaData>, ParquetSchemaMap, Vec<usize>)> {
         let resolved_proj_roots: Option<Vec<FieldId>> = if cols.is_all() {
             None
         } else if let Some(proj_ids) = cols.indices() {
@@ -1035,6 +1062,7 @@ pub struct ParquetLazyFileNode {
     object_id: ObjectId,
     /// `None` until the object's length is known; resolved on expansion.
     loader: Option<ParquetMetadataLoader>,
+    preloaded_footer: Option<Arc<ParquetMetaData>>,
     object_identity: Option<ObjectIdentity>,
     row_count: u64,
     dtype: DType,
@@ -1055,6 +1083,32 @@ impl ParquetLazyFileNode {
         Self {
             object_id: loader.object_id,
             loader: Some(loader),
+            preloaded_footer: None,
+            object_identity: None,
+            row_count,
+            dtype,
+            conjuncts,
+            session,
+        }
+    }
+
+    /// Creates a `ParquetLazyFileNode` with an already-parsed footer, skipping the footer I/O
+    /// and Thrift parse during expansion while still loading `ColumnIndex`/`OffsetIndex` and
+    /// pruning row groups.
+    #[must_use]
+    pub fn with_preloaded_footer(
+        object_id: ObjectId,
+        file_len: u64,
+        metadata: Arc<ParquetMetaData>,
+        row_count: u64,
+        dtype: DType,
+        conjuncts: Arc<[CompiledConjunct]>,
+        session: VortexSession,
+    ) -> Self {
+        Self {
+            object_id,
+            loader: Some(ParquetMetadataLoader::new(object_id, file_len)),
+            preloaded_footer: Some(metadata),
             object_identity: None,
             row_count,
             dtype,
@@ -1076,6 +1130,7 @@ impl ParquetLazyFileNode {
         Self {
             object_id,
             loader: None,
+            preloaded_footer: None,
             object_identity: None,
             row_count: 0,
             dtype,
@@ -1153,9 +1208,25 @@ impl LazyNode for ParquetLazyFileNode {
                 Some(loader) => loader.clone(),
                 None => ParquetMetadataLoader::resolve(self.object_id, &mut sub_io).await?,
             };
-            let (meta, schema_map, surviving_rgs) = loader
-                .load_pruned(&cols, &self.conjuncts, &self.session, &mut sub_io)
-                .await?;
+            let (meta, schema_map, surviving_rgs) = if let Some(preloaded) = &self.preloaded_footer
+            {
+                loader
+                    .load_pruned_from_footer(
+                        Arc::clone(preloaded),
+                        None,
+                        &cols,
+                        &self.conjuncts,
+                        &[],
+                        true,
+                        &self.session,
+                        &mut sub_io,
+                    )
+                    .await?
+            } else {
+                loader
+                    .load_pruned(&cols, &self.conjuncts, &self.session, &mut sub_io)
+                    .await?
+            };
             // A listed file's schema was taken from another file: hold it to that schema.
             if self.loader.is_none() {
                 vortex_ensure!(
