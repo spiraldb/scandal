@@ -767,6 +767,24 @@ impl Scan {
         self.expected_workers
     }
 
+    /// Returns the scan's requested row limit, if any.
+    #[must_use]
+    pub const fn requested_limit(&self) -> Option<u64> {
+        self.requested_limit
+    }
+
+    /// Returns `true` when any pushed conjunct carries a dynamic filter subscription.
+    #[must_use]
+    pub fn has_dynamic_filters(&self) -> bool {
+        self.conjunct_dyn_updates.iter().any(Option::is_some)
+    }
+
+    /// Returns `true` when this scan runs with a TopK / priority ordering.
+    #[must_use]
+    pub const fn has_priority_order(&self) -> bool {
+        self.priority_order.is_some()
+    }
+
     /// Shares an existing [`ConjunctEwmaTable`] across scans (e.g. across partitioned file scans
     /// or repeated query executions).
     #[must_use]

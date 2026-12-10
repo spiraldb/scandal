@@ -19,7 +19,7 @@ use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_arrow::{ArrowExportOptions, CompactBuffers};
 use vortex_error::VortexResult;
 
-use crate::scan::{DriveStep, Scan, Worker, WorkerExecutor};
+use crate::scan::{DriveStep, OrderMode, Scan, Worker, WorkerExecutor};
 use crate::sync::WaitRegistration;
 
 use super::lease::StreamLease;
@@ -85,6 +85,15 @@ impl PartitionStream {
         let lease = pump.acquire_lease(Arc::clone(&scan));
         let export_opts = ArrowExportOptions::default().with(CompactBuffers(false));
         let exec_ctx = ExecutionCtx::new(scan.session().clone());
+        let target_batch_rows = if scan.order_mode() != OrderMode::Unordered
+            || scan.requested_limit().is_some()
+            || scan.has_dynamic_filters()
+            || scan.has_priority_order()
+        {
+            1
+        } else {
+            DEFAULT_TARGET_BATCH_ROWS
+        };
         Self {
             scan,
             pump,
@@ -100,7 +109,7 @@ impl PartitionStream {
             last_yield: None,
             yield_interval: DEFAULT_YIELD_INTERVAL,
             batches_since_yield_check: 0,
-            target_batch_rows: DEFAULT_TARGET_BATCH_ROWS,
+            target_batch_rows,
             pending_batches: Vec::new(),
             pending_rows: 0,
         }
