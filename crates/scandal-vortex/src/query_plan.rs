@@ -24,8 +24,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use scandal::cache::{CanonicalFingerprint, PlanCacheIdentity};
 use scandal::compile::{Blueprint, EvidenceEvaluator};
 use scandal::io::{
-    ByteRead, IoIntent, IoRequest, IoRequestId, ObjectId, ObjectIdentity,
-    ReadTarget,
+    ByteRead, IoIntent, IoRequest, IoRequestId, ObjectId, ObjectIdentity, ReadTarget,
 };
 use scandal::kernel::RowSet;
 use scandal::plan::{

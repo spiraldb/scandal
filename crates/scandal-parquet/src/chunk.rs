@@ -33,8 +33,7 @@ use vortex_session::VortexSession;
 
 use scandal::cache::PlanCacheIdentity;
 use scandal::io::{
-    IoIntent, IoRequest, IoRequestId, ObjectId, ObjectIdentity, Priority,
-    ReadBatchBuilder,
+    IoIntent, IoRequest, IoRequestId, ObjectId, ObjectIdentity, Priority, ReadBatchBuilder,
 };
 use scandal::kernel::{CompressedProbe, NullsOrder, SortOrder, SortedNullSpan, ZoneGallop};
 use scandal::plan::{
