@@ -8,7 +8,7 @@ use vortex_array::buffer::BufferHandle;
 use vortex_error::SharedVortexResult;
 
 use crate::budget::SegmentBudget;
-use crate::io::session::CompletionSink;
+use crate::io::session::{CompletionSink, SessionId};
 use crate::io::types::{
     ByteRead, CoalesceConfig, Completion, MemoryPlacement, PhysicalRead, PhysicalReadId, Priority,
 };
@@ -21,6 +21,28 @@ impl IoScheduler {
     /// concurrency, global `IoLimits::concurrency`, and `IoLimits::in_flight_bytes` (with Pioneer
     /// priority ordering `(Priority::{Pioneer, Demand, Prefetch}, seq)`).
     pub fn take_reads(&self, max: usize, out: &mut Vec<PhysicalRead>) -> usize {
+        self.take_reads_inner(None, max, out)
+    }
+
+    /// Pulls up to `max` coalesced [`PhysicalRead`]s whose seed belongs to `session_id`.
+    ///
+    /// Preserves intra-morsel coalescing on the same object while never stealing another
+    /// worker's queued seeds.
+    pub fn take_reads_for_session(
+        &self,
+        session_id: SessionId,
+        max: usize,
+        out: &mut Vec<PhysicalRead>,
+    ) -> usize {
+        self.take_reads_inner(Some(session_id), max, out)
+    }
+
+    fn take_reads_inner(
+        &self,
+        session_filter: Option<SessionId>,
+        max: usize,
+        out: &mut Vec<PhysicalRead>,
+    ) -> usize {
         if max == 0 || self.formable_len.0.load(Ordering::Acquire) == 0 {
             return 0;
         }
@@ -56,7 +78,13 @@ impl IoScheduler {
                     && demand.in_flight_count < shard.spec.concurrency
                     && self.in_flight_reads.0.load(Ordering::Acquire) < self.limits.concurrency
                 {
-                    let Some((prio, seq, seed_key)) = demand.peek_seed() else {
+                    let Some((prio, seed_idx, seq, seed_key)) = (match session_filter {
+                        Some(sid) => demand.peek_seed_for_session(sid),
+                        None => demand.peek_seed().map(|(p, s, k)| (p, 0, s, k)),
+                    }) else {
+                        if session_filter.is_some() && demand.has_seeds() {
+                            requeue = true;
+                        }
                         break;
                     };
                     let (seed_read, seed_placement) = seed_key;
@@ -76,7 +104,11 @@ impl IoScheduler {
                         break;
                     }
 
-                    demand.pop_seed_front(prio);
+                    if seed_idx == 0 {
+                        demand.pop_seed_front(prio);
+                    } else {
+                        demand.pop_seed_at(prio, seed_idx);
+                    }
 
                     let Some(seed_entry) = demand.entries.get(&seed_key) else {
                         continue;

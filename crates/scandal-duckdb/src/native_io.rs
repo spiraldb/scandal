@@ -60,13 +60,28 @@ use vortex_utils::aliases::hash_map::HashMap;
 pub(crate) use self::file_system::DuckDbFileSystem;
 use crate::cpp;
 
+/// Outcome of [`DuckDbIo::try_drain_or_defer`].
+enum DrainOutcome<T> {
+    PerformedInline,
+    Blocked(Polled<T>),
+    Empty,
+}
+
 /// How many reads one blocked scan hands DuckDB at most.
 const MAX_READ_TASKS: usize = 64;
 
-/// Reads byte ranges of objects by location.
+/// Maximum number of additional formable reads a remote `DuckDbReadTask` drains after its own.
+const MAX_CHAINED_READS: usize = 4;
+
+fn is_local_location(location: &str) -> bool {
+    !location.contains("://") || location.starts_with("file://")
+}
+
+/// Reads byte ranges of objects by id and location.
 pub(crate) trait ObjectReader: Send + Sync {
-    /// Performs `read` of the object at `location`. A `Suffix` result carries the object's length.
-    fn read(&self, location: &str, read: ByteRead) -> VortexResult<ReadResult>;
+    /// Performs `read` of `object_id` at `location`. A `Suffix` result carries the object's length.
+    fn read(&self, object_id: ObjectId, location: &str, read: ByteRead)
+    -> VortexResult<ReadResult>;
 }
 
 /// Reads an object through positional reads of a handle that knows the object's length.
@@ -389,6 +404,11 @@ impl DuckDbIo {
                 Ok(DriveStep::Done) => return Polled::Ready(None),
                 Err(err) => return Polled::Ready(Some(Err(err))),
                 Ok(DriveStep::Blocked(waiter)) => {
+                    match self.try_drain_or_defer(worker.session_id()) {
+                        DrainOutcome::PerformedInline => continue,
+                        DrainOutcome::Blocked(polled) => return polled,
+                        DrainOutcome::Empty => {}
+                    }
                     if let Some(reads) = self.blocked_on_reads() {
                         return reads;
                     }
@@ -427,6 +447,43 @@ impl DuckDbIo {
                 }
             }
         }
+    }
+
+    /// Drains formable reads belonging to `session_id`.
+    ///
+    /// Local-filesystem reads are executed synchronously inline on the calling DuckDB worker
+    /// thread (`DrainOutcome::PerformedInline`). Remote VFS reads are wrapped in [`DuckDbReadTask`]
+    /// so DuckDB executes them on its async task pool (`DrainOutcome::Blocked`).
+    fn try_drain_or_defer<T>(&self, session_id: scandal::io::SessionId) -> DrainOutcome<T> {
+        let mut reads = Vec::with_capacity(8);
+        self.0
+            .scheduler
+            .take_reads_for_session(session_id, MAX_READ_TASKS, &mut reads);
+        if reads.is_empty() {
+            return DrainOutcome::Empty;
+        }
+        if reads
+            .iter()
+            .all(|r| is_local_location(&r.identity.location))
+        {
+            for read in reads {
+                self.perform(read);
+            }
+            return DrainOutcome::PerformedInline;
+        }
+        let origin = thread::current().id();
+        let tasks: Vec<DuckDbReadTask> = reads
+            .into_iter()
+            .map(|read| DuckDbReadTask {
+                read: Some(read),
+                io: self.clone(),
+                origin,
+            })
+            .collect();
+        NATIVE_IO_STATS
+            .blocked_on_reads
+            .fetch_add(1, Ordering::Relaxed);
+        DrainOutcome::Blocked(Polled::Blocked(IoWait::Reads(tasks)))
     }
 
     /// The read tasks of a blocked worker, if the scheduler can form any.
@@ -491,13 +548,15 @@ impl DuckDbIo {
     fn perform(&self, read: PhysicalRead) {
         NATIVE_IO_STATS.reads.fetch_add(1, Ordering::Relaxed);
         let location = &read.identity.location;
-        let result = catch_unwind(AssertUnwindSafe(|| self.0.reader.read(location, read.read)))
-            .unwrap_or_else(|panic| {
-                Err(vortex_err!(
-                    "reading {location} panicked: {}",
-                    panic_message(&*panic)
-                ))
-            });
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            self.0.reader.read(read.object, location, read.read)
+        }))
+        .unwrap_or_else(|panic| {
+            Err(vortex_err!(
+                "reading {location} panicked: {}",
+                panic_message(&*panic)
+            ))
+        });
         self.0.scheduler.complete(read.id, result.map_err(Arc::new));
     }
 }
@@ -530,7 +589,11 @@ impl DuckDbReadTask {
                 .fetch_add(1, Ordering::Relaxed);
         }
         self.io.perform(read);
-        while self.io.perform_next() {}
+        for _ in 0..MAX_CHAINED_READS {
+            if !self.io.perform_next() {
+                break;
+            }
+        }
     }
 }
 

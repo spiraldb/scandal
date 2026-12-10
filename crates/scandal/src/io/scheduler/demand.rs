@@ -170,6 +170,35 @@ impl Demand {
         let _ = self.seeds[prio as usize].pop_front();
     }
 
+    #[inline]
+    pub(super) fn peek_seed_for_session(
+        &self,
+        session_id: SessionId,
+    ) -> Option<(Priority, usize, u64, DemandKey)> {
+        let prios = [Priority::Pioneer, Priority::Demand, Priority::Prefetch];
+        for prio in prios {
+            for (idx, &(seq, k)) in self.seeds[prio as usize].iter().enumerate() {
+                if let Some(e) = self.entries.get(&k)
+                    && matches!(
+                        e.state,
+                        EntryState::Wanted {
+                            seed_key: Some((p, s))
+                        } if p == prio && s == seq
+                    )
+                    && e.fetches.iter().any(|w| w.session_id == session_id)
+                {
+                    return Some((prio, idx, seq, k));
+                }
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub(super) fn pop_seed_at(&mut self, prio: Priority, idx: usize) {
+        let _ = self.seeds[prio as usize].remove(idx);
+    }
+
     pub(super) fn ensure_wanted_sorted(&mut self) {
         if !self.wanted_sorted {
             self.wanted_ranges

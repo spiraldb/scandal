@@ -396,3 +396,48 @@ fn device_coalescing_falls_back_to_uncoalesced_seed_under_tight_vram_without_ove
     assert_eq!(session.poll_completions(&mut done), 2);
     let _ = (r0, r1);
 }
+
+#[test]
+fn take_reads_for_session_isolates_workers_and_coalesces_adjacent_ranges() {
+    let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
+    let obj_a = sched.register(ObjectSpec::new(
+        ObjectIdentity::unique("file_a.vortex"),
+        8,
+        Some(CoalesceConfig::nvme()),
+        Some(1024 * 1024),
+    ));
+    let obj_b = sched.register(ObjectSpec::new(
+        ObjectIdentity::unique("file_b.vortex"),
+        8,
+        Some(CoalesceConfig::nvme()),
+        Some(1024 * 1024),
+    ));
+
+    let scope = sched.scope();
+    let mut session_a = sched.session(&scope);
+    let mut session_b = sched.session(&scope);
+    let sid_a = session_a.id();
+    let sid_b = session_b.id();
+
+    let intent = IoIntent::Fetch(Priority::Demand);
+
+    // Worker B submits first on obj_b, then Worker A submits two adjacent ranges on obj_a.
+    let _ = session_b.submit(ReadTarget::new(obj_b, ByteRead::range(0, 4096)), intent);
+    sched.flush(&mut session_b, Some(&scope));
+
+    let _ = session_a.submit(ReadTarget::new(obj_a, ByteRead::range(0, 4096)), intent);
+    let _ = session_a.submit(ReadTarget::new(obj_a, ByteRead::range(4096, 4096)), intent);
+    sched.flush(&mut session_a, Some(&scope));
+
+    // Worker A only pulls its own reads on obj_a, coalesced into a single 8 KiB read.
+    let mut phys_a = Vec::new();
+    assert_eq!(sched.take_reads_for_session(sid_a, 16, &mut phys_a), 1);
+    assert_eq!(phys_a[0].object, obj_a);
+    assert_eq!(phys_a[0].read, ByteRead::range(0, 8192));
+
+    // Worker B's read on obj_b is still untouched and can be pulled by Worker B.
+    let mut phys_b = Vec::new();
+    assert_eq!(sched.take_reads_for_session(sid_b, 16, &mut phys_b), 1);
+    assert_eq!(phys_b[0].object, obj_b);
+    assert_eq!(phys_b[0].read, ByteRead::range(0, 4096));
+}

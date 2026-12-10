@@ -501,23 +501,16 @@ impl V3TableScan {
         polled
     }
 
-    /// Monotonic approximate progress percentage (`0.0..=100.0`) accounting for lazy file
-    /// expansion into multi-chunk `Plan::Sequence` runs.
+    /// Lock-free monotonic approximate progress percentage (`0.0..=100.0`).
     pub(crate) fn progress(&self) -> f64 {
-        if self.scan.is_exhausted() {
-            self.max_progress_bps.store(10_000, Ordering::Relaxed);
-            return 100.0;
-        }
-        let remaining = self.scan.unclaimed_work();
         let completed = self.completed_batches.load(Ordering::Relaxed);
-        let discovered = completed.saturating_add(remaining).max(self.initial_units);
         let total = self
             .peak_units
-            .fetch_max(discovered, Ordering::Relaxed)
-            .max(discovered)
+            .fetch_max(completed.saturating_add(1), Ordering::Relaxed)
+            .max(self.initial_units)
+            .max(completed.saturating_add(1))
             .max(1);
-        let claimed = total.saturating_sub(remaining);
-        let bps_u128 = ((claimed as u128).saturating_mul(10_000) / (total as u128)).min(9_999);
+        let bps_u128 = ((completed as u128).saturating_mul(10_000) / (total as u128)).min(9_999);
         let bps = usize::try_from(bps_u128).unwrap_or(9_999);
         let high_water = self
             .max_progress_bps
@@ -587,7 +580,12 @@ mod tests {
     struct LocalFileReader;
 
     impl ObjectReader for LocalFileReader {
-        fn read(&self, location: &str, read: ByteRead) -> VortexResult<ReadResult> {
+        fn read(
+            &self,
+            _object_id: scandal::io::ObjectId,
+            location: &str,
+            read: ByteRead,
+        ) -> VortexResult<ReadResult> {
             read_with(
                 read,
                 || Ok(fs::metadata(location)?.len()),
