@@ -35,8 +35,11 @@ impl DuckDbAllocator {
 
 // SAFETY: `duckdb_malloc` and `duckdb_free` are thread-safe global allocation entry points in
 // DuckDB; allocations of `size == 0` return a well-aligned dangling pointer and are ignored on
-// deallocate; alignments above `DIRECT_ALIGN_MAX` over-allocate and stash the original pointer
-// immediately before the aligned start address, recovering it on `deallocate`.
+// deallocate. Alignments `<= DIRECT_ALIGN_MAX` use `duckdb_malloc`/`duckdb_free` directly.
+// Alignments `> DIRECT_ALIGN_MAX` route through `std::alloc::alloc`/`std::alloc::dealloc` with the
+// exact `Layout` so power-of-two SIMD/Arrow buffers (e.g. 64 KiB, 256 KiB, 2 MiB at 16/32/64B
+// alignment) never over-allocate into the next slab size class. `deallocate` receives the same
+// `Layout` as `allocate`, so `duckdb_free` and `std::alloc::dealloc` always pair 1:1.
 unsafe impl Allocator for DuckDbAllocator {
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
         let size = layout.size();
@@ -47,41 +50,17 @@ unsafe impl Allocator for DuckDbAllocator {
             return Ok(NonNull::slice_from_raw_parts(ptr, 0));
         }
 
-        let align = layout.align();
-        if align <= DIRECT_ALIGN_MAX {
+        if layout.align() <= DIRECT_ALIGN_MAX {
             // SAFETY: `size > 0`; `duckdb_malloc` returns null on OOM.
             let raw = unsafe { cpp::duckdb_malloc(size) }.cast::<u8>();
             let ptr = NonNull::new(raw).ok_or(AllocError)?;
             return Ok(NonNull::slice_from_raw_parts(ptr, size));
         }
 
-        let ptr_size = size_of::<*mut c_void>();
-        let total = size
-            .checked_add(align)
-            .and_then(|v| v.checked_add(ptr_size))
-            .ok_or(AllocError)?;
-
-        // SAFETY: `total > 0`; `duckdb_malloc` returns null on OOM.
-        let raw = unsafe { cpp::duckdb_malloc(total) };
-        if raw.is_null() {
-            return Err(AllocError);
-        }
-
-        let raw_addr = raw as usize;
-        let min_aligned = raw_addr + ptr_size;
-        let aligned_addr = (min_aligned + align - 1) & !(align - 1);
-        let offset = aligned_addr - raw_addr;
-        debug_assert!(offset + size <= total);
-
-        // SAFETY: `offset >= ptr_size`, `aligned_ptr` keeps `raw`'s provenance and is aligned to
-        // `align >= ptr_size`.
-        unsafe {
-            let aligned_ptr = raw.cast::<u8>().add(offset);
-            let header = aligned_ptr.sub(ptr_size).cast::<*mut c_void>();
-            header.write(raw);
-            let ptr = NonNull::new_unchecked(aligned_ptr);
-            Ok(NonNull::slice_from_raw_parts(ptr, size))
-        }
+        // SAFETY: `size > 0` and `layout` is a valid non-zero-sized `Layout`.
+        let raw = unsafe { std::alloc::alloc(layout) };
+        let ptr = NonNull::new(raw).ok_or(AllocError)?;
+        Ok(NonNull::slice_from_raw_parts(ptr, size))
     }
 
     unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
@@ -93,13 +72,9 @@ unsafe impl Allocator for DuckDbAllocator {
             unsafe { cpp::duckdb_free(ptr.as_ptr().cast::<c_void>()) };
             return;
         }
-        let ptr_size = size_of::<*mut c_void>();
-        // SAFETY: `allocate` wrote the original `raw` pointer immediately before `ptr`.
-        unsafe {
-            let header = ptr.as_ptr().sub(ptr_size).cast::<*mut c_void>();
-            let raw = header.read();
-            cpp::duckdb_free(raw);
-        }
+        // SAFETY: `ptr` was returned by `std::alloc::alloc(layout)` in `allocate` with the same
+        // `layout`.
+        unsafe { std::alloc::dealloc(ptr.as_ptr(), layout) };
     }
 }
 
@@ -114,7 +89,7 @@ mod tests {
     fn duckdb_allocator_roundtrips_all_alignments() {
         let alloc = DuckDbAllocator::buffer_allocator();
         for align in [1usize, 8, 16, 32, 64, 4096] {
-            for len in [0usize, 1, 17, 1024, 65537] {
+            for len in [0usize, 1, 17, 1024, 65_536, 65_537, 262_144, 2_097_152] {
                 let mut buf = alloc.with_capacity_aligned::<u8>(len, Alignment::new(align));
                 for i in 0..len {
                     buf.push((i & 0xff) as u8);

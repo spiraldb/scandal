@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use parquet::file::metadata::ParquetMetaData;
 use scandal::compile::CompiledConjunct;
 use scandal::io::ObjectId;
 use scandal::plan::IoCx;
@@ -44,10 +45,14 @@ impl TableFormat for ParquetFormat {
             let metadata = loader.load_footer(&mut cx).await?;
             Ok((loader, metadata))
         })?;
+        let file_len = loader.file_len();
         let plan = ParquetPlanBuilder::new(SESSION.clone(), object.id())
-            .with_file_len(loader.file_len())
-            .build(metadata)?;
+            .with_file_len(file_len)
+            .build(Arc::clone(&metadata))?;
         Ok(Arc::new(ParquetTable {
+            first_path: Arc::from(first_path),
+            first_file_len: file_len,
+            first_metadata: metadata,
             dtype: plan.dtype().clone(),
             first_file_row_count: plan.row_count(),
         }))
@@ -55,6 +60,9 @@ impl TableFormat for ParquetFormat {
 }
 
 struct ParquetTable {
+    first_path: Arc<str>,
+    first_file_len: u64,
+    first_metadata: Arc<ParquetMetaData>,
     dtype: DType,
     first_file_row_count: u64,
 }
@@ -70,16 +78,22 @@ impl BoundTable for ParquetTable {
 
     fn lazy_file(
         &self,
-        _path: &Arc<str>,
+        path: &Arc<str>,
         object_id: ObjectId,
         query: &TableQuery<'_>,
     ) -> VortexResult<Arc<Plan>> {
         query.ensure_whole_files("Parquet")?;
-        let conjuncts: Arc<[CompiledConjunct]> = query.plan.blueprint().conjuncts.clone().into();
+        let conjuncts = query.plan.blueprint().conjuncts.clone();
+        if path.as_ref() == self.first_path.as_ref() {
+            return ParquetPlanBuilder::new(SESSION.clone(), object_id)
+                .with_file_len(self.first_file_len)
+                .with_conjuncts(conjuncts)
+                .build(Arc::clone(&self.first_metadata));
+        }
         let file = ParquetLazyFileNode::with_unknown_len(
             object_id,
             self.dtype.clone(),
-            conjuncts,
+            conjuncts.into(),
             SESSION.clone(),
         );
         Ok(Arc::new(Plan::Lazy(Arc::new(file))))
