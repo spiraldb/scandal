@@ -60,7 +60,7 @@ struct FlightShard<K, V> {
 /// leadership (when followers remain) or evict the dead slot (when zero followers remain) —
 /// never hanging any worker (`R1`, `S0`).
 pub struct FlightTable<K, V> {
-    shards: Arc<[Arc<FlightShard<K, V>>]>,
+    shards: Arc<Vec<Arc<FlightShard<K, V>>>>,
 }
 
 impl<K: fmt::Debug, V> fmt::Debug for FlightTable<K, V> {
@@ -127,7 +127,7 @@ where
             })
             .collect();
         Self {
-            shards: shards.into(),
+            shards: Arc::new(shards),
         }
     }
 
