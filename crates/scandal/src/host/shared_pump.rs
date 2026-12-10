@@ -11,7 +11,7 @@ use std::fmt;
 use std::future::{Future, poll_fn};
 use std::mem;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::task::Poll;
 use std::thread::{self, Builder as ThreadBuilder, JoinHandle};
@@ -20,7 +20,7 @@ use std::time::Instant;
 use arc_swap::ArcSwap;
 use futures::stream::{FuturesUnordered, Stream};
 use parking_lot::Mutex;
-use tokio::runtime::{Builder as TokioBuilder, Handle as TokioHandle};
+use tokio::runtime::{Builder as TokioBuilder, Handle as TokioHandle, RuntimeFlavor};
 use tokio::sync::Notify;
 use tokio::task::AbortHandle;
 use vortex_error::{SharedVortexResult, VortexResult, vortex_err};
@@ -417,17 +417,20 @@ impl SharedIoPump {
             });
             return;
         }
-        thread::spawn(move || {
-            let res = match TokioBuilder::new_current_thread().enable_all().build() {
-                Ok(rt) => rt.block_on(drv.execute_read(pr)),
-                Err(e) => Err(Arc::new(vortex_err!(
-                    "Failed to build fallback runtime for async read: {e}"
-                ))),
-            };
-            let nbytes = res.as_ref().map_or(0, |r| r.bytes.len());
-            telem.on_complete_one(nbytes);
-            sched.complete(id, res);
-        });
+        match fallback_runtime() {
+            Ok(rt) => {
+                rt.spawn(async move {
+                    let res = drv.execute_read(pr).await;
+                    let nbytes = res.as_ref().map_or(0, |r| r.bytes.len());
+                    telem.on_complete_one(nbytes);
+                    sched.complete(id, res);
+                });
+            }
+            Err(e) => {
+                telem.on_complete_one(0);
+                sched.complete(id, Err(Arc::new(e)));
+            }
+        }
     }
 
     fn ensure_background_started(self: &Arc<Self>) -> Arc<Notify> {
@@ -556,6 +559,23 @@ impl Drop for SharedIoPump {
     }
 }
 
+fn fallback_runtime() -> VortexResult<&'static tokio::runtime::Runtime> {
+    static FALLBACK_RT: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
+    match FALLBACK_RT.get_or_init(|| {
+        TokioBuilder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("scandal-io-fallback")
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())
+    }) {
+        Ok(rt) => Ok(rt),
+        Err(e) => Err(vortex_err!(
+            "Failed to build fallback runtime for async read: {e}"
+        )),
+    }
+}
+
 fn spawn_fallback_pump_thread(
     sched: Arc<IoScheduler>,
     driver: Arc<dyn HostIoDriver>,
@@ -610,6 +630,16 @@ impl Drop for InFlightReadGuard {
     }
 }
 
+struct AbortOnDrop(Vec<AbortHandle>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        for h in &self.0 {
+            h.abort();
+        }
+    }
+}
+
 async fn run_pump_loop(
     sched: Arc<IoScheduler>,
     driver: Arc<dyn HostIoDriver>,
@@ -617,6 +647,10 @@ async fn run_pump_loop(
     stop: Arc<AtomicBool>,
     notify: Arc<Notify>,
 ) {
+    let multi_thread_rt = TokioHandle::try_current()
+        .ok()
+        .filter(|h| h.runtime_flavor() == RuntimeFlavor::MultiThread);
+    let mut spawned = AbortOnDrop(Vec::new());
     let mut in_flight = FuturesUnordered::new();
     let mut scratch: Vec<PhysicalRead> = Vec::with_capacity(MAX_PUMP_DRAIN_BATCH);
 
@@ -646,12 +680,26 @@ async fn run_pump_loop(
                 break;
             }
             telem.on_dispatch_batch(popped);
+            if spawned.0.len() >= MAX_PUMP_DRAIN_BATCH {
+                spawned.0.retain(|h| !h.is_finished());
+            }
             for pr in scratch.drain(..) {
                 let id = pr.id;
                 if sync_driver && let Some(res) = driver.execute_read_sync(pr.clone()) {
                     let nbytes = res.as_ref().map_or(0, |r| r.bytes.len());
                     telem.on_complete_one(nbytes);
                     sched.complete(id, res);
+                } else if let Some(rt_handle) = &multi_thread_rt {
+                    let drv = Arc::clone(&driver);
+                    let telem = Arc::clone(&telem);
+                    let guard = InFlightReadGuard::new(Arc::clone(&sched), id);
+                    let join = rt_handle.spawn(async move {
+                        let res = drv.execute_read(pr).await;
+                        let nbytes = res.as_ref().map_or(0, |r| r.bytes.len());
+                        telem.on_complete_one(nbytes);
+                        guard.complete(res);
+                    });
+                    spawned.0.push(join.abort_handle());
                 } else {
                     let drv = Arc::clone(&driver);
                     let guard = InFlightReadGuard::new(Arc::clone(&sched), id);
@@ -670,7 +718,8 @@ async fn run_pump_loop(
             continue;
         }
 
-        let mut notified = Box::pin(notify.notified());
+        let notified = notify.notified();
+        tokio::pin!(notified);
         let step_outcome = poll_fn(|cx| {
             if stop.load(Ordering::Acquire) {
                 return Poll::Ready(None);
@@ -747,7 +796,7 @@ impl Drop for PartitionLease {
 #[cfg(test)]
 mod tests {
     use std::future::poll_fn;
-    use std::sync::Arc;
+    use std::sync::{Arc, OnceLock};
     use std::task::Poll;
 
     use bytes::Bytes;
