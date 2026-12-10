@@ -104,8 +104,7 @@ impl ComputeWork {
                     let is_full_child = child_masks.iter().any(FieldMask::matches_all);
                     let slot = bp.slot_for_field_id(id);
                     let field_plan_path = PlanPath::root_field(id.0);
-                    if let Some(cached_full) = state.col_cache.get(slot, &active_rows) {
-                        let full_arr = cached_full.clone();
+                    if let Some(full_arr) = state.col_cache.get_or_materialize(slot, &active_rows)? {
                         let sub_arr = match &eval_pos_mask {
                             Some(pm) => full_arr.filter(pm.clone())?,
                             None => full_arr.clone(),
@@ -135,8 +134,8 @@ impl ComputeWork {
                         eval_cols.push((id, sub_arr));
                     } else {
                         let sub_arr =
-                            if let Some(cached_sub) = state.col_cache.get(slot, &eval_rows) {
-                                cached_sub.clone()
+                            if let Some(cached_sub) = state.col_cache.get_or_materialize(slot, &eval_rows)? {
+                                cached_sub
                             } else {
                                 decode_plan_at_plan_path(
                                     &mut state,
@@ -200,19 +199,21 @@ impl ComputeWork {
                             let prev_rows = active_rows;
                             active_rows =
                                 narrow_active_rows(&prev_rows, &eval_mask, surv_eval_count);
-                            let live_slots = compute_live_slots(
-                                &bp,
-                                decode_cols,
-                                &order[step + 1..],
-                                &state.satisfaction,
-                                root_dtype.as_ref(),
-                            );
-                            state.col_cache.narrow_rows_live(
-                                &prev_rows,
-                                &active_rows,
-                                &eval_mask,
-                                |slot| live_slots.get(slot.0).copied().unwrap_or(false),
-                            );
+                            if !state.col_cache.is_empty() {
+                                let live_slots = compute_live_slots(
+                                    &bp,
+                                    decode_cols,
+                                    &order[step + 1..],
+                                    &state.satisfaction,
+                                    root_dtype.as_ref(),
+                                );
+                                state.col_cache.narrow_rows_live(
+                                    &prev_rows,
+                                    &active_rows,
+                                    &eval_mask,
+                                    |slot| live_slots.get(slot.0).copied().unwrap_or(false),
+                                );
+                            }
                             cache_remaining_filter_cols(
                                 &mut state,
                                 &runtime,
@@ -221,6 +222,7 @@ impl ComputeWork {
                                 root_dtype.as_ref(),
                                 &order,
                                 step,
+                                &prev_rows,
                                 &active_rows,
                                 full_decoded_cols,
                                 Some(&eval_mask),
@@ -234,6 +236,7 @@ impl ComputeWork {
                                 root_dtype.as_ref(),
                                 &order,
                                 step,
+                                &active_rows,
                                 &active_rows,
                                 full_decoded_cols,
                                 None,
@@ -253,19 +256,21 @@ impl ComputeWork {
                         false
                     } else {
                         let keep_mask = subset_positional_mask(&active_rows, &new_active);
-                        let live_slots = compute_live_slots(
-                            &bp,
-                            decode_cols,
-                            &order[step + 1..],
-                            &state.satisfaction,
-                            root_dtype.as_ref(),
-                        );
-                        state.col_cache.narrow_rows_live(
-                            &active_rows,
-                            &new_active,
-                            &keep_mask,
-                            |slot| live_slots.get(slot.0).copied().unwrap_or(false),
-                        );
+                        if !state.col_cache.is_empty() {
+                            let live_slots = compute_live_slots(
+                                &bp,
+                                decode_cols,
+                                &order[step + 1..],
+                                &state.satisfaction,
+                                root_dtype.as_ref(),
+                            );
+                            state.col_cache.narrow_rows_live(
+                                &active_rows,
+                                &new_active,
+                                &keep_mask,
+                                |slot| live_slots.get(slot.0).copied().unwrap_or(false),
+                            );
+                        }
                         if !full_decoded_cols.is_empty() {
                             cache_remaining_filter_cols(
                                 &mut state,
@@ -275,6 +280,7 @@ impl ComputeWork {
                                 root_dtype.as_ref(),
                                 &order,
                                 step,
+                                &active_rows,
                                 &new_active,
                                 full_decoded_cols,
                                 Some(&keep_mask),
@@ -292,6 +298,7 @@ impl ComputeWork {
                         root_dtype.as_ref(),
                         &order,
                         step,
+                        &active_rows,
                         &active_rows,
                         full_decoded_cols,
                         None,

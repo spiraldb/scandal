@@ -136,9 +136,9 @@ pub(crate) fn decode_plan_at_plan_path(
                 names.push(name);
                 if is_full_child
                     && let Some(slot) = cached_slot
-                    && let Some(cached) = state.col_cache.get(slot, rows)
+                    && let Some(cached) = state.col_cache.get_or_materialize(slot, rows)?
                 {
-                    cols.push(cached.clone());
+                    cols.push(cached);
                 } else {
                     let next_plan_path =
                         plan_path.push(PlanStep::Field(u32::try_from(idx).unwrap_or(u32::MAX)));

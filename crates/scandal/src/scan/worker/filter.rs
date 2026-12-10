@@ -507,7 +507,7 @@ impl Worker {
                         .is_some();
                     let path_cached = bp
                         .slot_for_path(cand_path)
-                        .is_some_and(|s| state.col_cache.get(s, &active_rows).is_some());
+                        .is_some_and(|s| state.col_cache.has(s, &active_rows));
                     if let DictPathPushdownEligibility::Eligible(target_path) = elig
                         && &target_path == cand_path
                         && filter_fields[0].0 == top_col
@@ -623,8 +623,8 @@ impl Worker {
                     col_needs_full.push(read_full);
                     let target_rows = if read_full { &active_rows } else { &eval_rows };
                     let slot = bp.slot_for_field_id(*id);
-                    if state.col_cache.get(slot, target_rows).is_none()
-                        && (!is_partial || state.col_cache.get(slot, &active_rows).is_none())
+                    if !state.col_cache.has(slot, target_rows)
+                        && (!is_partial || !state.col_cache.has(slot, &active_rows))
                     {
                         let field_plan_path = PlanPath::root_field(id.0);
                         state.collect_reads_at_plan_path(
@@ -692,8 +692,8 @@ impl Worker {
                 {
                     let target_rows = if read_full { &active_rows } else { &eval_rows };
                     let slot = bp.slot_for_field_id(*id);
-                    if state.col_cache.get(slot, target_rows).is_none()
-                        && (!is_partial || state.col_cache.get(slot, &active_rows).is_none())
+                    if !state.col_cache.has(slot, target_rows)
+                        && (!is_partial || !state.col_cache.has(slot, &active_rows))
                         && state.has_ready_unresolved_lists_at_plan_path(
                             &self.blueprint,
                             child,
@@ -1405,7 +1405,7 @@ impl Worker {
             // instead of `K + 1` sequential RTTs!
             if !extra_filter_dedup.is_empty()
                 && self.late_mat_gate.mode == crate::kernel::LateMaterializationMode::Adaptive
-                && self
+                && (self
                     .late_mat_gate
                     .evaluate_pipelined(
                         profile,
@@ -1416,6 +1416,13 @@ impl Worker {
                         pipelined_morsels,
                     )
                     .should_fuse()
+                    || self.late_mat_gate.should_fuse_filter_reads(
+                        row_sel_ppm,
+                        true,
+                        filter_extra_bytes,
+                        pipelined_morsels,
+                        headroom_bytes,
+                    ))
             {
                 filter_reqs.extend(extra_filter_dedup);
             }
