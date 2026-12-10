@@ -1599,13 +1599,13 @@ impl EvidenceSource for ParquetSbbfEvidenceSource {
         self.inner.zone_bounds()
     }
 
-    fn bind_zone_stat(
-        &self,
-        input: &BoundExpression,
-        agg: &AggregateFnRef,
-        stat_dtype: &DType,
-        io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
+    fn bind_zone_stat<'a>(
+        &'a self,
+        input: &'a BoundExpression,
+        agg: &'a AggregateFnRef,
+        stat_dtype: &'a DType,
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Option<ArrayRef>>> {
         self.inner.bind_zone_stat(input, agg, stat_dtype, io)
     }
 
@@ -1623,12 +1623,12 @@ impl EvidenceSource for ParquetSbbfEvidenceSource {
         self.inner.eval_proof_cached(proof, bounds, io, ctx)
     }
 
-    fn eval_aggregate(
-        &self,
-        req: &AggRequest,
-        live_zones: &ZoneMask,
-        io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
+    fn eval_aggregate<'a>(
+        &'a self,
+        req: &'a AggRequest,
+        live_zones: &'a ZoneMask,
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         self.inner.eval_aggregate(req, live_zones, io)
     }
 
@@ -2273,13 +2273,13 @@ impl EvidenceSource for VortexBloomEvidenceSource {
         }
     }
 
-    fn bind_zone_stat(
-        &self,
-        input: &BoundExpression,
-        agg: &AggregateFnRef,
-        stat_dtype: &DType,
-        io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
+    fn bind_zone_stat<'a>(
+        &'a self,
+        input: &'a BoundExpression,
+        agg: &'a AggregateFnRef,
+        stat_dtype: &'a DType,
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Option<ArrayRef>>> {
         match &self.inner {
             Some(src) => src.bind_zone_stat(input, agg, stat_dtype, io),
             None => Box::pin(async { Ok(None) }),
@@ -2304,12 +2304,12 @@ impl EvidenceSource for VortexBloomEvidenceSource {
             .and_then(|src| src.eval_proof_cached(proof, bounds, io, ctx))
     }
 
-    fn eval_aggregate(
-        &self,
-        req: &AggRequest,
-        live_zones: &ZoneMask,
-        io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
+    fn eval_aggregate<'a>(
+        &'a self,
+        req: &'a AggRequest,
+        live_zones: &'a ZoneMask,
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         match &self.inner {
             Some(src) => src.eval_aggregate(req, live_zones, io),
             None => {

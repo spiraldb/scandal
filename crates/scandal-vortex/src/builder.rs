@@ -1,6 +1,5 @@
 //! Sans-IO Vortex footer opener and [`VortexPlanBuilder`] entry point.
 
-use std::future::poll_fn;
 use std::ops::Range;
 use std::sync::Arc;
 use std::task::Poll;
@@ -11,7 +10,7 @@ use vortex_array::dtype::DType;
 use vortex_array::{ArrayRef, Canonical, IntoArray};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
-use vortex_file::{DeserializeStep, EOF_SIZE, Footer, MAX_POSTSCRIPT_SIZE, SegmentSpec};
+use vortex_file::{DeserializeStep, EOF_SIZE, Footer, SegmentSpec};
 use vortex_layout::LayoutRef;
 use vortex_layout::segments::{SegmentFuture, SegmentId, SegmentSource};
 use vortex_session::VortexSession;
@@ -21,7 +20,7 @@ use scandal::budget::DetachPolicy;
 use scandal::compile::{Blueprint, CompiledConjunct};
 use scandal::io::{
     ByteRead, IoIntent, IoRequest, IoScheduler, IoScope, IoSession, ObjectId, ObjectIdentity,
-    Priority, ReadBatchBuilder, ReadBatchStep, ReadTarget,
+    Priority, ReadTarget,
 };
 use scandal::kernel::RowSet;
 use scandal::plan::{
@@ -36,7 +35,7 @@ use crate::registry::{
 };
 use crate::splits::inspect_field_splits;
 use crate::stats::{VortexFileZoneSource, VortexZonePruner};
-use crate::{DEFAULT_VORTEX_MORSEL_ROWS, OBJECT_STORE_INITIAL_READ_SIZE};
+use crate::DEFAULT_VORTEX_MORSEL_ROWS;
 
 /// Ergonomic public entry point for lowering a Vortex `LayoutRef` into a `scandal::Plan`.
 #[derive(Debug, Clone)]
@@ -523,20 +522,11 @@ pub async fn open_footer_sans_io(
     session: &VortexSession,
     io: &mut IoCx<'_>,
 ) -> VortexResult<(Footer, FxHashMap<u32, BufferHandle>)> {
-    let local_default_tail =
-        u32::try_from(usize::from(MAX_POSTSCRIPT_SIZE) + EOF_SIZE).unwrap_or(65_536);
     let default_tail = if let Some(explicit) = initial_read_size {
         explicit.max(u32::try_from(EOF_SIZE).unwrap_or(8))
-    } else if known_file_size.is_none()
-        && io
-            .scheduler()
-            .registration(object_id)
-            .and_then(|spec| spec.coalesce)
-            .is_some_and(|c| c.distance >= 512 * 1024)
-    {
-        OBJECT_STORE_INITIAL_READ_SIZE
     } else {
-        local_default_tail
+        io.scheduler()
+            .recommended_footer_tail_bytes(object_id, known_file_size)
     };
     let initial_target = match known_file_size {
         Some(sz) => {
@@ -638,33 +628,14 @@ impl LeafNode for EmptyVortexLeaf {
 }
 
 async fn fetch_single_target(io: &mut IoCx<'_>, target: ReadTarget) -> VortexResult<BufferHandle> {
-    let mut b = ReadBatchBuilder::with_capacity(1);
-    b.add_fetch(target);
-    let batch = io.session_mut().submit_batch(b, Priority::Pioneer);
-    let scheduler = Arc::clone(io.scheduler());
-    scheduler.flush(io.session_mut(), None);
-    poll_fn(|cx| {
-        loop {
-            match batch.poll() {
-                ReadBatchStep::Ready(Ok(mut bufs)) => {
-                    if let Some(h) = bufs.pop() {
-                        return Poll::Ready(Ok(h));
-                    }
-                    return Poll::Ready(Err(vortex_err!("empty ReadBatch result")));
-                }
-                ReadBatchStep::Ready(Err(err)) => {
-                    return Poll::Ready(Err(vortex_err!("{err}")));
-                }
-                ReadBatchStep::Blocked(waiter) => {
-                    if waiter.register(cx.waker().clone()) {
-                        continue;
-                    }
-                    return Poll::Pending;
-                }
-            }
-        }
-    })
-    .await
+    let bufs = io
+        .fetch_with_options([target], Priority::Pioneer, false)
+        .await?;
+    bufs.into_entries()
+        .into_iter()
+        .next()
+        .map(|(_, h)| h)
+        .ok_or_else(|| vortex_err!("empty ReadBatch result"))
 }
 
 fn extract_covered_segments(

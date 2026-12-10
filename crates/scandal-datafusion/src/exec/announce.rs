@@ -68,6 +68,7 @@ pub(crate) fn infer_plan_dtype(plan: &Plan) -> VortexResult<DType> {
         Plan::Sequence(seq) => Ok(seq.dtype().clone()),
         Plan::List { dtype, .. } => Ok(dtype.clone()),
         Plan::Lazy(_) => Err(vortex_err!("Plan::Lazy has no synchronous DType")),
+        Plan::Empty { dtype } => Ok(dtype.clone()),
     }
 }
 
@@ -215,7 +216,7 @@ pub(super) fn collect_generic_plan_targets_masks(
         Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
             collect_generic_plan_targets_masks(data, masks, out)
         }
-        Plan::Nested(_) | Plan::Lazy(_) => Ok(()),
+        Plan::Nested(_) | Plan::Lazy(_) | Plan::Empty { .. } => Ok(()),
     }
 }
 
@@ -913,7 +914,8 @@ pub(super) async fn expand_single_lazy_file(
                     return Err(DataFusionError::Internal("expected Plan::Lazy".to_string()));
                 };
                 let open_masks = open_cols.to_field_masks(fallback_dtype);
-                drive_with_pump(node.expand(&open_masks, &mut io_cx), pump)
+                let open_query = ScanQuery::from_field_masks(open_masks);
+                drive_with_pump(node.expand(&open_query, &mut io_cx), pump)
                     .await
                     .map_err(vortex_to_df_err)
             } else {
@@ -972,7 +974,8 @@ pub(super) async fn expand_single_lazy_file(
                     return Err(DataFusionError::Internal("expected Plan::Lazy".to_string()));
                 };
                 let open_masks = open_cols.to_field_masks(fallback_dtype);
-                drive_with_pump(node.expand(&open_masks, &mut io_cx), pump)
+                let open_query = ScanQuery::from_field_masks(open_masks);
+                drive_with_pump(node.expand(&open_query, &mut io_cx), pump)
                     .await
                     .map_err(vortex_to_df_err)
             } else {

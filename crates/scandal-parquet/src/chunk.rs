@@ -120,139 +120,16 @@ pub(crate) fn slice_range_pairs_from_read_buffers(
     needed_ranges: &[Range<u64>],
     bufs: &ReadBuffers,
 ) -> VortexResult<Vec<(Range<u64>, Bytes)>> {
-    const MAX_SINGLE_READ_BYTES: u64 = 1 << 30;
-    if needed_ranges.is_empty() {
-        return Ok(Vec::new());
-    }
-
     let mut out = Vec::with_capacity(needed_ranges.len());
-    let mut cached_enclosing: Option<Vec<(u64, u64, Bytes)>> = None;
-
     for r in needed_ranges {
         vortex_ensure!(
             r.start <= r.end,
             "Invalid inverted Parquet byte range {r:?}"
         );
-        let len = r.end - r.start;
-        if len == 0 {
-            out.push((r.clone(), Bytes::new()));
-            continue;
-        }
-        let needed_len =
-            usize::try_from(len).map_err(|e| vortex_err!("Range too large for usize: {e}"))?;
-
-        // Fast path 1: 1:1 `ReadTarget` lookup (`len <= 1 GiB`).
-        if len <= MAX_SINGLE_READ_BYTES
-            && let Ok(len_u32) = u32::try_from(len)
-        {
-            let target = ReadTarget::new(object_id, ByteRead::range(r.start, len_u32));
-            if let Some(handle) = bufs.get(&target) {
-                let host = handle
-                    .as_host_opt()
-                    .ok_or_else(|| vortex_err!("Expected host BufferHandle for Parquet decode"))?;
-                vortex_ensure!(
-                    host.len() >= needed_len,
-                    "Fetched buffer shorter ({}) than required {needed_len} bytes for {r:?}",
-                    host.len()
-                );
-                let bytes = if host.len() == needed_len {
-                    host.clone().into_bytes()
-                } else {
-                    host.slice(0..needed_len).into_bytes()
-                };
-                out.push((r.clone(), bytes));
-                continue;
-            }
-        }
-
-        // Fast path 2: multi-GB chunk split at `MAX_SINGLE_READ_BYTES` with exact sub-targets.
-        if len > MAX_SINGLE_READ_BYTES {
-            let sub_targets =
-                ParquetRangeSlicer::build_targets(object_id, std::slice::from_ref(r))?;
-            if sub_targets.iter().all(|t| bufs.get(t).is_some()) {
-                let mut assembled = Vec::with_capacity(needed_len);
-                for t in &sub_targets {
-                    let handle = bufs
-                        .get(t)
-                        .ok_or_else(|| vortex_err!("Missing sub-target {t:?}"))?;
-                    let host = handle.as_host_opt().ok_or_else(|| {
-                        vortex_err!("Expected host BufferHandle for Parquet decode")
-                    })?;
-                    let sub_len = t.read.len();
-                    vortex_ensure!(
-                        host.len() >= sub_len,
-                        "Fetched sub-buffer shorter ({}) than {sub_len}",
-                        host.len()
-                    );
-                    assembled.extend_from_slice(&host.as_slice()[..sub_len]);
-                }
-                out.push((r.clone(), Bytes::from(assembled)));
-                continue;
-            }
-        }
-
-        // Fallback ($O(\log B)$ binary search over sorted enclosing buffers built at most once per call):
-        // handles narrowed `RowSet` sub-ranges satisfied from a previously fetched wider contiguous buffer!
-        let enclosing = match &cached_enclosing {
-            Some(v) => v,
-            None => {
-                let mut spans = Vec::with_capacity(bufs.len());
-                for (target, handle) in bufs.clone().into_entries() {
-                    if target.object == object_id
-                        && let ByteRead::Range { offset, len, .. } = target.read
-                        && let Some(host) = handle.as_host_opt()
-                    {
-                        let actual_end =
-                            offset.saturating_add((u64::from(len)).min(host.len() as u64));
-                        if offset < actual_end {
-                            spans.push((offset, actual_end, host.clone().into_bytes()));
-                        }
-                    }
-                }
-                spans.sort_unstable_by_key(|&(s, e, _)| (s, std::cmp::Reverse(e)));
-                cached_enclosing.insert(spans)
-            }
-        };
-
-        // Binary-search the last span with `span_start <= r.start`.
-        let pos = enclosing.partition_point(|&(s, _, _)| s <= r.start);
-        let mut found_single: Option<Bytes> = None;
-        for &(s, e, ref b) in enclosing[..pos].iter().rev() {
-            if e >= r.end {
-                let rel_start = usize::try_from(r.start - s)
-                    .map_err(|err| vortex_err!("Slice offset overflow: {err}"))?;
-                found_single = Some(b.slice(rel_start..(rel_start + needed_len)));
-                break;
-            }
-        }
-        if let Some(bytes) = found_single {
-            out.push((r.clone(), bytes));
-            continue;
-        }
-
-        // Multi-span stitch across contiguous buffers covering `[r.start .. r.end)`.
-        let mut assembled = Vec::with_capacity(needed_len);
-        let mut cursor = r.start;
-        while cursor < r.end {
-            let c_pos = enclosing.partition_point(|&(s, _, _)| s <= cursor);
-            let Some(&(s, e, ref b)) = enclosing[..c_pos]
-                .iter()
-                .rev()
-                .find(|&&(_, e, _)| e > cursor)
-            else {
-                vortex_bail!(
-                    "Missing ReadBuffer covering Parquet range {r:?} at offset {cursor} for {object_id:?}"
-                );
-            };
-            let rel_start = usize::try_from(cursor - s)
-                .map_err(|err| vortex_err!("Slice offset overflow: {err}"))?;
-            let take_end = e.min(r.end);
-            let take_len = usize::try_from(take_end - cursor)
-                .map_err(|err| vortex_err!("Take len overflow: {err}"))?;
-            assembled.extend_from_slice(&b[rel_start..(rel_start + take_len)]);
-            cursor = take_end;
-        }
-        out.push((r.clone(), Bytes::from(assembled)));
+        let bytes = bufs.slice_range(object_id, r.clone()).ok_or_else(|| {
+            vortex_err!("Missing ReadBuffer covering Parquet range {r:?} for {object_id:?}")
+        })?;
+        out.push((r.clone(), bytes));
     }
     Ok(out)
 }
