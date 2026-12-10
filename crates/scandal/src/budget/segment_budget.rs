@@ -129,12 +129,26 @@ impl DevicePool {
 
 type AuxCacheEvictor = Arc<dyn Fn(usize) -> usize + Send + Sync>;
 
+const ACCOUNTANT_QUANTUM: usize = 4 * 1024 * 1024;
+
+#[inline]
+const fn accountant_quantum_for(capacity_bytes: usize) -> usize {
+    if capacity_bytes >= ACCOUNTANT_QUANTUM {
+        ACCOUNTANT_QUANTUM
+    } else {
+        1
+    }
+}
+
 struct SegmentBudgetInner {
     capacity_bytes: usize,
     prefetch_ceiling_bytes: usize,
     in_use_bytes: PaddedAtomicUsize,
     external_cached_bytes: PaddedAtomicUsize,
     accounted_raw_bytes: PaddedAtomicUsize,
+    accountant_reported_bytes: PaddedAtomicUsize,
+    accountant_quantum: usize,
+    accountant_lock: Mutex<()>,
     accountant: Option<Arc<dyn HostMemoryAccountant>>,
     aux_evictor: RwLock<Option<AuxCacheEvictor>>,
     reserve_host_io: bool,
@@ -144,13 +158,92 @@ struct SegmentBudgetInner {
     queue: WaitQueue,
 }
 
+impl SegmentBudgetInner {
+    fn accountant_grow(&self, bytes: usize) -> VortexResult<()> {
+        let Some(acc) = &self.accountant else {
+            return Ok(());
+        };
+        if bytes == 0 {
+            return Ok(());
+        }
+        let new_raw = self
+            .accounted_raw_bytes
+            .0
+            .fetch_add(bytes, Ordering::AcqRel)
+            + bytes;
+        if new_raw <= self.accountant_reported_bytes.0.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let _guard = self.accountant_lock.lock();
+        let raw = self.accounted_raw_bytes.0.load(Ordering::Acquire);
+        let reported = self.accountant_reported_bytes.0.load(Ordering::Acquire);
+        if raw <= reported {
+            return Ok(());
+        }
+        let target = raw.next_multiple_of(self.accountant_quantum);
+        let delta = target - reported;
+        match acc.try_grow(delta) {
+            Ok(()) => {
+                self.accountant_reported_bytes
+                    .0
+                    .store(target, Ordering::Release);
+                Ok(())
+            }
+            Err(err) => {
+                let exact_delta = raw - reported;
+                if exact_delta < delta && acc.try_grow(exact_delta).is_ok() {
+                    self.accountant_reported_bytes
+                        .0
+                        .store(raw, Ordering::Release);
+                    return Ok(());
+                }
+                self.accounted_raw_bytes
+                    .0
+                    .fetch_sub(bytes, Ordering::AcqRel);
+                Err(err)
+            }
+        }
+    }
+
+    fn accountant_shrink(&self, bytes: usize) {
+        let Some(acc) = &self.accountant else {
+            return;
+        };
+        if bytes == 0 {
+            return;
+        }
+        let taken = SegmentBudget::take_up_to_atomic(&self.accounted_raw_bytes.0, bytes);
+        if taken == 0 {
+            return;
+        }
+        let new_raw = self.accounted_raw_bytes.0.load(Ordering::Acquire);
+        let reported = self.accountant_reported_bytes.0.load(Ordering::Acquire);
+        if new_raw > 0 && reported.saturating_sub(new_raw) < self.accountant_quantum {
+            return;
+        }
+        let _guard = self.accountant_lock.lock();
+        let raw = self.accounted_raw_bytes.0.load(Ordering::Acquire);
+        let reported = self.accountant_reported_bytes.0.load(Ordering::Acquire);
+        let target = if raw == 0 {
+            0
+        } else {
+            raw.next_multiple_of(self.accountant_quantum)
+        };
+        if reported > target {
+            let delta = reported - target;
+            acc.shrink(delta);
+            self.accountant_reported_bytes
+                .0
+                .store(target, Ordering::Release);
+        }
+    }
+}
+
 impl Drop for SegmentBudgetInner {
     fn drop(&mut self) {
         let reclaimed = self.cache.clear();
-        if reclaimed > 0
-            && let Some(acc) = &self.accountant
-        {
-            acc.shrink(reclaimed);
+        if reclaimed > 0 {
+            self.accountant_shrink(reclaimed);
         }
     }
 }
@@ -193,6 +286,9 @@ impl SegmentBudget {
                 in_use_bytes: PaddedAtomicUsize::new(0),
                 external_cached_bytes: PaddedAtomicUsize::new(0),
                 accounted_raw_bytes: PaddedAtomicUsize::new(0),
+                accountant_reported_bytes: PaddedAtomicUsize::new(0),
+                accountant_quantum: accountant_quantum_for(capacity_bytes),
+                accountant_lock: Mutex::new(()),
                 accountant: None,
                 aux_evictor: RwLock::new(None),
                 reserve_host_io: capacity_bytes < usize::MAX,
@@ -225,6 +321,9 @@ impl SegmentBudget {
                 in_use_bytes: PaddedAtomicUsize::new(0),
                 external_cached_bytes: PaddedAtomicUsize::new(0),
                 accounted_raw_bytes: PaddedAtomicUsize::new(0),
+                accountant_reported_bytes: PaddedAtomicUsize::new(0),
+                accountant_quantum: self.inner.accountant_quantum,
+                accountant_lock: Mutex::new(()),
                 accountant: Some(accountant),
                 aux_evictor: RwLock::new(self.inner.aux_evictor.read().clone()),
                 reserve_host_io: true,
@@ -276,6 +375,9 @@ impl SegmentBudget {
                 in_use_bytes: PaddedAtomicUsize::new(0),
                 external_cached_bytes: PaddedAtomicUsize::new(0),
                 accounted_raw_bytes: PaddedAtomicUsize::new(0),
+                accountant_reported_bytes: PaddedAtomicUsize::new(0),
+                accountant_quantum: self.inner.accountant_quantum,
+                accountant_lock: Mutex::new(()),
                 accountant: self.inner.accountant.clone(),
                 aux_evictor: RwLock::new(self.inner.aux_evictor.read().clone()),
                 reserve_host_io: enabled || self.inner.accountant.is_some(),
@@ -503,14 +605,10 @@ impl SegmentBudget {
         if allow_soft_overshoot {
             let _ = self.clear_cache();
             let _ = self.evict_aux_cache(bytes);
-            if let Some(acc) = &self.inner.accountant {
-                match acc.try_grow(bytes) {
+            if self.inner.accountant.is_some() {
+                match self.inner.accountant_grow(bytes) {
                     Ok(()) => {
                         self.inner.in_use_bytes.0.fetch_add(bytes, Ordering::AcqRel);
-                        self.inner
-                            .accounted_raw_bytes
-                            .0
-                            .fetch_add(bytes, Ordering::AcqRel);
                         return Ok(true);
                     }
                     Err(err) => {
@@ -544,13 +642,7 @@ impl SegmentBudget {
         match placement {
             MemoryPlacement::Host => {
                 Self::saturating_sub_atomic(&self.inner.in_use_bytes.0, bytes);
-                if let Some(acc) = &self.inner.accountant {
-                    let accounted_delta =
-                        Self::take_up_to_atomic(&self.inner.accounted_raw_bytes.0, bytes);
-                    if accounted_delta > 0 {
-                        acc.shrink(accounted_delta);
-                    }
-                }
+                self.inner.accountant_shrink(bytes);
                 let _ = self.inner.queue.notify_all();
             }
             MemoryPlacement::Device(dev) => {
@@ -575,23 +667,12 @@ impl SegmentBudget {
         }
         match placement {
             MemoryPlacement::Host => {
-                let accounted = if let Some(acc) = &self.inner.accountant {
-                    if acc.try_grow(bytes).is_err() {
-                        let _ = self.clear_cache();
-                        let _ = self.evict_aux_cache(bytes);
-                        acc.try_grow(bytes)?;
-                    }
-                    true
-                } else {
-                    false
-                };
-                self.inner.in_use_bytes.0.fetch_add(bytes, Ordering::AcqRel);
-                if accounted {
-                    self.inner
-                        .accounted_raw_bytes
-                        .0
-                        .fetch_add(bytes, Ordering::AcqRel);
+                if self.inner.accountant_grow(bytes).is_err() {
+                    let _ = self.clear_cache();
+                    let _ = self.evict_aux_cache(bytes);
+                    self.inner.accountant_grow(bytes)?;
                 }
+                self.inner.in_use_bytes.0.fetch_add(bytes, Ordering::AcqRel);
                 Ok(())
             }
             MemoryPlacement::Device(dev) => {
@@ -613,25 +694,12 @@ impl SegmentBudget {
         }
         match placement {
             MemoryPlacement::Host => {
-                let accounted = match &self.inner.accountant {
-                    Some(acc) => {
-                        if acc.try_grow(bytes).is_ok() {
-                            true
-                        } else {
-                            let _ = self.clear_cache();
-                            let _ = self.evict_aux_cache(bytes);
-                            acc.try_grow(bytes).is_ok()
-                        }
-                    }
-                    None => false,
-                };
-                self.inner.in_use_bytes.0.fetch_add(bytes, Ordering::AcqRel);
-                if accounted {
-                    self.inner
-                        .accounted_raw_bytes
-                        .0
-                        .fetch_add(bytes, Ordering::AcqRel);
+                if self.inner.accountant_grow(bytes).is_err() {
+                    let _ = self.clear_cache();
+                    let _ = self.evict_aux_cache(bytes);
+                    let _ = self.inner.accountant_grow(bytes);
                 }
+                self.inner.in_use_bytes.0.fetch_add(bytes, Ordering::AcqRel);
             }
             MemoryPlacement::Device(dev) => {
                 if let Some(pool) = self.inner.device_pools.read().get(&dev).cloned() {
@@ -894,8 +962,8 @@ impl SegmentBudget {
         {
             let _ = self.clear_cache();
             let _ = self.evict_aux_cache(bytes);
-            if let Some(acc) = &self.inner.accountant {
-                match acc.try_grow(bytes) {
+            if self.inner.accountant.is_some() {
+                match self.inner.accountant_grow(bytes) {
                     Ok(()) => {
                         self.inner.in_use_bytes.0.fetch_add(bytes, Ordering::AcqRel);
                         return Ok(BudgetAcquire::Granted(SegmentPermit {
@@ -949,11 +1017,11 @@ impl SegmentBudget {
         if bytes > 0 {
             match placement {
                 MemoryPlacement::Host => {
-                    if let Some(acc) = &self.inner.accountant {
-                        if acc.try_grow(bytes).is_err() {
+                    if self.inner.accountant.is_some() {
+                        if self.inner.accountant_grow(bytes).is_err() {
                             let _ = self.clear_cache();
                             let _ = self.evict_aux_cache(bytes);
-                            acc.try_grow(bytes)?;
+                            self.inner.accountant_grow(bytes)?;
                         }
                         accounted = true;
                     }
@@ -989,13 +1057,13 @@ impl SegmentBudget {
         if bytes > 0 {
             match placement {
                 MemoryPlacement::Host => {
-                    if let Some(acc) = &self.inner.accountant {
-                        accounted = if acc.try_grow(bytes).is_ok() {
+                    if self.inner.accountant.is_some() {
+                        accounted = if self.inner.accountant_grow(bytes).is_ok() {
                             true
                         } else {
                             let _ = self.clear_cache();
                             let _ = self.evict_aux_cache(bytes);
-                            acc.try_grow(bytes).is_ok()
+                            self.inner.accountant_grow(bytes).is_ok()
                         };
                     }
                     self.inner.in_use_bytes.0.fetch_add(bytes, Ordering::AcqRel);
@@ -1024,9 +1092,7 @@ impl SegmentBudget {
     fn evict_lru_cache(&self, target_reclaim: usize) -> usize {
         let reclaimed = self.inner.cache.evict_at_least(target_reclaim);
         if reclaimed > 0 {
-            if let Some(acc) = &self.inner.accountant {
-                acc.shrink(reclaimed);
-            }
+            self.inner.accountant_shrink(reclaimed);
             let _ = self.inner.queue.notify_all();
         }
         reclaimed
@@ -1050,17 +1116,17 @@ impl SegmentBudget {
             return;
         }
 
-        if let Some(acc) = &self.inner.accountant {
-            if acc.try_grow(seg_len).is_err() {
+        if self.inner.accountant.is_some() {
+            if self.inner.accountant_grow(seg_len).is_err() {
                 let _ = self.evict_lru_cache(seg_len);
-                if acc.try_grow(seg_len).is_err() {
+                if self.inner.accountant_grow(seg_len).is_err() {
                     return;
                 }
             }
             let (added, replaced) = self.inner.cache.insert_from_parent(key, buffer, parent_len);
             let refund = seg_len.saturating_add(replaced).saturating_sub(added);
             if refund > 0 {
-                acc.shrink(refund);
+                self.inner.accountant_shrink(refund);
             }
         } else {
             let _ = self.inner.cache.insert_from_parent(key, buffer, parent_len);
@@ -1161,10 +1227,10 @@ impl SegmentBudget {
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
-                    let accounted = if let Some(acc) = &self.inner.accountant {
-                        if acc.try_grow(bytes).is_err() {
+                    let accounted = if self.inner.accountant.is_some() {
+                        if self.inner.accountant_grow(bytes).is_err() {
                             let _ = self.evict_lru_cache(bytes);
-                            if acc.try_grow(bytes).is_err() {
+                            if self.inner.accountant_grow(bytes).is_err() {
                                 Self::saturating_sub_atomic(
                                     &self.inner.external_cached_bytes.0,
                                     bytes,
@@ -1255,8 +1321,8 @@ impl SegmentBudget {
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
-                    if let Some(acc) = &self.inner.accountant {
-                        if let Err(err) = acc.try_grow(bytes) {
+                    if self.inner.accountant.is_some() {
+                        if let Err(err) = self.inner.accountant_grow(bytes) {
                             Self::saturating_sub_atomic(&self.inner.in_use_bytes.0, bytes);
                             let _ = self.inner.queue.notify_all();
                             return Err(err);
@@ -1407,10 +1473,8 @@ impl Drop for SegmentPermit {
             match self.placement {
                 MemoryPlacement::Host => {
                     SegmentBudget::saturating_sub_atomic(&self.inner.in_use_bytes.0, self.bytes);
-                    if self.accounted
-                        && let Some(acc) = &self.inner.accountant
-                    {
-                        acc.shrink(self.bytes);
+                    if self.accounted {
+                        self.inner.accountant_shrink(self.bytes);
                     }
                 }
                 MemoryPlacement::Device(dev) => {
@@ -1465,10 +1529,8 @@ impl Drop for CachedPermit {
                         &self.inner.external_cached_bytes.0,
                         self.bytes,
                     );
-                    if self.accounted
-                        && let Some(acc) = &self.inner.accountant
-                    {
-                        acc.shrink(self.bytes);
+                    if self.accounted {
+                        self.inner.accountant_shrink(self.bytes);
                     }
                 }
                 MemoryPlacement::Device(dev) => {

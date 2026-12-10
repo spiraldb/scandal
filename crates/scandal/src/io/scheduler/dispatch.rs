@@ -148,7 +148,6 @@ impl IoScheduler {
                     // `SegmentBudget::reserves_host_io()` is enabled, e.g. `ScanRuntime` / `HostMemoryAccountant`)!
                     let seed_has_fetchers = !seed_entry.fetches.is_empty();
                     let mut budget_reserved = false;
-                    let mut was_overshoot = false;
                     let seed_len_bytes = seed_read.len();
                     let enforce_host_budget = matches!(seed_placement, MemoryPlacement::Host)
                         && self
@@ -156,139 +155,38 @@ impl IoScheduler {
                             .as_ref()
                             .is_some_and(SegmentBudget::reserves_host_io);
 
-                    if enforce_host_budget && let Some(budget) = &self.budget {
-                        let allow_overshoot = (prio != Priority::Prefetch || seed_has_fetchers)
-                            && self.in_flight_reads.0.load(Ordering::Acquire) == 0
-                            && budget.in_use_bytes() == 0;
-                        let mut reserve_res =
-                            budget.try_reserve_host_checked(seed_len_bytes, allow_overshoot);
-                        if !matches!(reserve_res, Ok(true)) && budget.external_cached_bytes() > 0 {
-                            let _ = self.evict_held_host_across_shards(
-                                shard.id,
-                                &mut demand,
-                                seed_len_bytes,
-                            );
-                            reserve_res =
-                                budget.try_reserve_host_checked(seed_len_bytes, allow_overshoot);
-                        }
-                        match reserve_res {
-                            Ok(true) => {
-                                budget_reserved = true;
-                                was_overshoot = seed_len_bytes > budget.capacity_bytes();
-                            }
-                            Ok(false) => {
-                                if prio == Priority::Prefetch && !seed_has_fetchers {
-                                    if let Some(ent) = demand.entries.get_mut(&seed_key) {
-                                        if ent.fetches.is_empty()
-                                            && ent.retainers.is_empty()
-                                            && ent.shared_scopes.is_empty()
-                                        {
-                                            demand.entries.remove(&seed_key);
-                                            demand.wanted_ranges.retain(|&(p, o, l, _)| {
-                                                (ByteRead::range(o, l), p) != seed_key
-                                            });
-                                        } else {
-                                            ent.state = EntryState::Wanted { seed_key: None };
-                                        }
-                                    }
-                                    continue;
-                                }
-                                demand.seeds[prio as usize].push_front((seq, seed_key));
-                                requeue = true;
-                                break;
-                            }
-                            Err(err) => {
-                                let shared_err: SharedVortexResult<BufferHandle> =
-                                    Err(Arc::new(err));
-                                if let Some(mut ent) = demand.entries.remove(&seed_key) {
-                                    demand.wanted_ranges.retain(|&(p, o, l, _)| {
-                                        (ByteRead::range(o, l), p) != seed_key
-                                    });
-                                    Self::queue_rejected_fetches(
-                                        &mut ent,
-                                        &shared_err,
-                                        &mut rejected_inboxes,
-                                        &mut rejected_batches,
-                                    );
-                                }
-                                continue;
-                            }
-                        }
-                    } else if let MemoryPlacement::Device(dev) = seed_placement
-                        && let Some(budget) = &self.budget
-                        && budget.device_capacity_bytes(dev).is_some()
-                    {
-                        let allow_overshoot = (prio != Priority::Prefetch || seed_has_fetchers)
-                            && budget.device_in_use_bytes(dev) == 0;
-                        if budget.try_reserve_for(seed_len_bytes, seed_placement) {
-                            budget_reserved = true;
-                        } else if allow_overshoot {
-                            budget.force_reserve_for(seed_len_bytes, seed_placement);
-                            budget_reserved = true;
-                            was_overshoot = true;
-                        } else if prio == Priority::Prefetch && !seed_has_fetchers {
-                            // Fire-and-forget speculative `Prefetch` never blocks or overshoots: demote or drop.
-                            if let Some(ent) = demand.entries.get_mut(&seed_key) {
-                                if ent.fetches.is_empty()
-                                    && ent.retainers.is_empty()
-                                    && ent.shared_scopes.is_empty()
-                                {
-                                    demand.entries.remove(&seed_key);
-                                    demand.wanted_ranges.retain(|&(p, o, l, _)| {
-                                        (ByteRead::range(o, l), p) != seed_key
-                                    });
-                                } else {
-                                    ent.state = EntryState::Wanted { seed_key: None };
-                                }
-                            }
-                            continue;
-                        } else {
-                            // Re-push seed at front of its priority ring and defer until active Device reads complete!
-                            demand.seeds[prio as usize].push_front((seq, seed_key));
-                            requeue = true;
-                            break;
-                        }
-                    }
-
-                    let coalesce_for_read = if budget_reserved {
-                        if was_overshoot {
-                            budget_release_if(
-                                &self.budget,
-                                seed_len_bytes,
-                                seed_placement,
-                                &mut budget_reserved,
-                            );
-                            None
-                        } else if enforce_host_budget && let Some(budget) = &self.budget {
-                            budget.release_for(seed_len_bytes, seed_placement);
-                            budget_reserved = false;
+                    let coalesce_for_read =
+                        if enforce_host_budget && let Some(budget) = &self.budget {
                             let cap = budget.capacity_bytes();
-                            let used = budget.total_bytes();
-                            let free = cap.saturating_sub(used).max(seed_len_bytes);
-                            shard.spec.coalesce.map(|c| CoalesceConfig {
-                                max_size: c.max_size.min(free as u64),
-                                ..c
-                            })
+                            if seed_len_bytes > cap {
+                                None
+                            } else {
+                                let used = budget.total_bytes();
+                                let free = cap.saturating_sub(used).max(seed_len_bytes);
+                                shard.spec.coalesce.map(|c| CoalesceConfig {
+                                    max_size: c.max_size.min(free as u64),
+                                    ..c
+                                })
+                            }
                         } else if let MemoryPlacement::Device(dev) = seed_placement
                             && let Some(budget) = &self.budget
                             && let Some(cap) = budget.device_capacity_bytes(dev)
                         {
-                            budget.release_for(seed_len_bytes, seed_placement);
-                            budget_reserved = false;
-                            let used = budget
-                                .device_in_use_bytes(dev)
-                                .saturating_add(budget.device_cached_bytes(dev));
-                            let free = cap.saturating_sub(used).max(seed_len_bytes);
-                            shard.spec.coalesce.map(|c| CoalesceConfig {
-                                max_size: c.max_size.min(free as u64),
-                                ..c
-                            })
+                            if seed_len_bytes > cap {
+                                None
+                            } else {
+                                let used = budget
+                                    .device_in_use_bytes(dev)
+                                    .saturating_add(budget.device_cached_bytes(dev));
+                                let free = cap.saturating_sub(used).max(seed_len_bytes);
+                                shard.spec.coalesce.map(|c| CoalesceConfig {
+                                    max_size: c.max_size.min(free as u64),
+                                    ..c
+                                })
+                            }
                         } else {
                             shard.spec.coalesce
-                        }
-                    } else {
-                        shard.spec.coalesce
-                    };
+                        };
 
                     let (mut phys_byte_read, mut members) = match seed_read {
                         ByteRead::Range { offset, len, .. } => demand.plan_coalesced_range(
@@ -418,9 +316,7 @@ impl IoScheduler {
                                 requeue = true;
                                 break;
                             }
-                        } else if allow_overshoot
-                            || (was_overshoot && budget.device_in_use_bytes(dev) == 0)
-                        {
+                        } else if allow_overshoot {
                             budget.force_reserve_for(phys_bytes, seed_placement);
                             budget_reserved = true;
                         } else if prio == Priority::Prefetch && !seed_has_fetchers {
@@ -547,20 +443,5 @@ impl IoScheduler {
                 }
             }
         }
-    }
-}
-
-#[inline]
-fn budget_release_if(
-    budget: &Option<SegmentBudget>,
-    bytes: usize,
-    placement: MemoryPlacement,
-    reserved: &mut bool,
-) {
-    if *reserved {
-        if let Some(b) = budget {
-            b.release_for(bytes, placement);
-        }
-        *reserved = false;
     }
 }
