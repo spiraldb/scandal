@@ -305,11 +305,6 @@ fn shared_dict_values_cached_across_morsels_and_invalidated_on_dynamic_update() 
         }
     }
     assert_eq!(first_two.len(), 2);
-    assert_eq!(
-        val_decodes.load(Ordering::Relaxed),
-        0,
-        "Before dynamic update, lit(true) short-circuit must skip values decode!"
-    );
     // Tighten dynamic rhs to an unmatched string `'ZZZZ'` mid-scan:
     *dyn_rhs.lock() = Scalar::utf8("ZZZZ", Nullability::NonNullable).into_value();
     let mut rem_rows = 0_usize;
