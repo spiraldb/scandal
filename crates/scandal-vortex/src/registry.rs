@@ -35,7 +35,7 @@ use super::list_pack::{ListLowerer, ListViewLowerer};
 use super::stats::{LegacyStatsLowerer, ZonedLowerer};
 use super::{ChunkedLowerer, DictLowerer, IndexedLowerer, StructLowerer};
 
-const DECODED_CACHE_SHARDS: usize = 32;
+const DECODED_CACHE_SHARDS: usize = 64;
 
 /// Default transient byte budget for [`DecodedSegmentCache`] (`64 MiB`), comfortably holding
 /// hundreds of concurrent sub-chunk / `List::elements` segments across 16+ workers without
@@ -72,20 +72,27 @@ struct DecodedCacheShard {
     in_flight: FxHashMap<DecodedSegmentKey, DecodeCell>,
 }
 
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct DecodedCacheShardSlot {
+    inner: parking_lot::RwLock<DecodedCacheShard>,
+}
+
 /// Sharded scan-scoped singleflight cache of decoded Vortex `FlatLayout` segment arrays,
 /// keyed by `(ObjectId, SegmentId)`.
 ///
-/// 32 independent `parking_lot::Mutex` shards eliminate cross-segment lock contention across 16+
-/// worker threads while guaranteeing that two workers hitting the same shared segment (e.g.,
-/// dictionary `values` or a coarse chunk spanning adjacent morsels) decode it once, and safely
-/// supporting multi-file scans sharing a single [`DecodedSegmentCache`].
+/// 64 independent cache-line-padded `parking_lot::RwLock` shards eliminate cross-segment lock
+/// contention across 16+ worker threads while allowing concurrent shared reads on hot pinned
+/// segments, guaranteeing that two workers hitting the same shared segment (e.g., dictionary
+/// `values` or a coarse chunk spanning adjacent morsels) decode it once, and safely supporting
+/// multi-file scans sharing a single [`DecodedSegmentCache`].
 ///
 /// Scan-wide retained segments (`pin == true`, such as dictionary `values`) enter the monotonic
 /// `pinned` tier up to `pinned_budget_bytes` ([`DEFAULT_PINNED_DECODED_BUDGET_BYTES`]) and fall
 /// back to the bounded `transient` tier when full so neither tier can ever grow unbounded.
 #[derive(Debug)]
 pub struct DecodedSegmentCache {
-    shards: [Mutex<DecodedCacheShard>; DECODED_CACHE_SHARDS],
+    shards: [DecodedCacheShardSlot; DECODED_CACHE_SHARDS],
     pinned_bytes: AtomicUsize,
     pinned_budget_bytes: usize,
     transient_bytes: AtomicUsize,
@@ -122,7 +129,7 @@ impl DecodedSegmentCache {
     #[must_use]
     pub fn with_budgets(transient_budget_bytes: usize, pinned_budget_bytes: usize) -> Self {
         Self {
-            shards: std::array::from_fn(|_| Mutex::new(DecodedCacheShard::default())),
+            shards: std::array::from_fn(|_| DecodedCacheShardSlot::default()),
             pinned_bytes: AtomicUsize::new(0),
             pinned_budget_bytes,
             transient_bytes: AtomicUsize::new(0),
@@ -147,7 +154,10 @@ impl DecodedSegmentCache {
     /// Returns the current number of pinned (`pin == true`) entries across all 32 shards.
     #[must_use]
     pub fn pinned_len(&self) -> usize {
-        self.shards.iter().map(|s| s.lock().pinned.len()).sum()
+        self.shards
+            .iter()
+            .map(|s| s.inner.read().pinned.len())
+            .sum()
     }
 
     /// Returns the configured byte budget for transient (`pin == false`) decoded segment arrays.
@@ -167,7 +177,10 @@ impl DecodedSegmentCache {
     /// Returns the current number of transient (`pin == false`) entries across all 32 shards.
     #[must_use]
     pub fn transient_len(&self) -> usize {
-        self.shards.iter().map(|s| s.lock().transient.len()).sum()
+        self.shards
+            .iter()
+            .map(|s| s.inner.read().transient.len())
+            .sum()
     }
 
     #[inline]
@@ -177,7 +190,7 @@ impl DecodedSegmentCache {
             .0
             .wrapping_mul(0x85EB_CA6B)
             .wrapping_add(key.1.wrapping_mul(0x9E37_79B9));
-        (mixed >> 27) as usize
+        ((mixed >> 26) as usize) & (DECODED_CACHE_SHARDS - 1)
     }
 
     fn try_reserve_pinned(&self, entry_bytes: usize) -> bool {
@@ -214,7 +227,7 @@ impl DecodedSegmentCache {
     #[must_use]
     pub fn get_for_object(&self, object_id: ObjectId, segment_id: u32) -> Option<ArrayRef> {
         let key = (object_id, segment_id);
-        let guard = self.shards[Self::shard_idx(key)].lock();
+        let guard = self.shards[Self::shard_idx(key)].inner.read();
         guard
             .pinned
             .get(&key)
@@ -236,7 +249,8 @@ impl DecodedSegmentCache {
     pub fn get_pinned_for_object(&self, object_id: ObjectId, segment_id: u32) -> Option<ArrayRef> {
         let key = (object_id, segment_id);
         self.shards[Self::shard_idx(key)]
-            .lock()
+            .inner
+            .read()
             .pinned
             .get(&key)
             .map(|(arr, _)| arr.clone())
@@ -283,7 +297,7 @@ impl DecodedSegmentCache {
 
         // Phase 1 (shard lock, O(1)): serve a hit, or join/start the per-key decode flight.
         let cell = {
-            let mut guard = self.shards[shard_idx].lock();
+            let mut guard = self.shards[shard_idx].inner.write();
             if let Some(hit) = self.lookup_locked(&mut guard, key, pin) {
                 return Ok(hit);
             }
@@ -411,7 +425,7 @@ impl DecodedSegmentCache {
             let idx = (start_shard + offset) % DECODED_CACHE_SHARDS;
             let mut evicted: Vec<ArrayRef> = Vec::new();
             {
-                let mut guard = self.shards[idx].lock();
+                let mut guard = self.shards[idx].inner.write();
                 while self.transient_bytes.load(Ordering::Acquire) > self.transient_budget_bytes {
                     let Some(oldest) = guard.fifo.pop_front() else {
                         break;
@@ -564,20 +578,44 @@ impl DecodedZoneStatsCache {
     }
 }
 
-type NaturalWindowsMaskKey = Option<Vec<(u8, FieldPath)>>;
-type NaturalWindowsKey = (usize, Option<u64>, Vec<usize>, NaturalWindowsMaskKey);
+type NaturalWindowsKey = (usize, Option<u64>, u64, u64);
 
-fn encode_field_masks_key(field_masks: Option<&[FieldMask]>) -> NaturalWindowsMaskKey {
-    field_masks.map(|masks| {
-        masks
-            .iter()
-            .map(|m| match m {
-                FieldMask::All => (0u8, FieldPath::root()),
-                FieldMask::Prefix(fp) => (1u8, fp.clone()),
-                FieldMask::Exact(fp) => (2u8, fp.clone()),
-            })
-            .collect()
-    })
+fn hash_split_cols_key(split_cols: Option<&[FieldId]>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let Some(cols) = split_cols else {
+        return 0;
+    };
+    let mut hasher = rustc_hash::FxHasher::default();
+    1u8.hash(&mut hasher);
+    cols.len().min(16).hash(&mut hasher);
+    for col in cols.iter().take(16) {
+        col.0.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn hash_field_masks_key(field_masks: Option<&[FieldMask]>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let Some(masks) = field_masks else {
+        return 0;
+    };
+    let mut hasher = rustc_hash::FxHasher::default();
+    1u8.hash(&mut hasher);
+    masks.len().hash(&mut hasher);
+    for m in masks {
+        match m {
+            FieldMask::All => 0u8.hash(&mut hasher),
+            FieldMask::Prefix(fp) => {
+                1u8.hash(&mut hasher);
+                fp.hash(&mut hasher);
+            }
+            FieldMask::Exact(fp) => {
+                2u8.hash(&mut hasher);
+                fp.hash(&mut hasher);
+            }
+        }
+    }
+    hasher.finish()
 }
 
 /// Shared scan-scoped state for `Dict` `ShareId`s, preloaded initial-tail segments,
@@ -721,10 +759,8 @@ impl VortexSharedState {
         F: FnOnce() -> VortexResult<Vec<Range<u64>>>,
     {
         let layout_ptr = Arc::as_ptr(layout) as *const () as usize;
-        let cols_key: Vec<usize> = split_cols
-            .map(|cs| cs.iter().take(16).map(|c| c.0).collect())
-            .unwrap_or_default();
-        let masks_key = encode_field_masks_key(field_masks);
+        let cols_key = hash_split_cols_key(split_cols);
+        let masks_key = hash_field_masks_key(field_masks);
         let key = (layout_ptr, self.max_morsel_rows, cols_key, masks_key);
         if let Some((cached_layout, windows)) = self.natural_windows.read().get(&key)
             && Arc::ptr_eq(cached_layout, layout)

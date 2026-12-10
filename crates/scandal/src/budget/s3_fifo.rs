@@ -19,9 +19,10 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::hash::Hash;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use hashbrown::HashMap;
-use parking_lot::Mutex;
+use parking_lot::RwLock;
 use rustc_hash::{FxBuildHasher, FxHashSet};
 
 use super::segment_budget::HostMemoryAccountant;
@@ -86,7 +87,20 @@ struct ResidentEntry<V> {
     weight_bytes: usize,
     loc: ResidentLoc,
     /// 2-bit saturating frequency counter (`0..=3`), incremented on `get` and decremented on Main clock sweep.
-    freq: u8,
+    freq: AtomicU8,
+}
+
+impl<V> ResidentEntry<V> {
+    #[inline]
+    fn bump_freq(&self) {
+        if self.freq.load(Ordering::Relaxed) < 3 {
+            let _ = self
+                .freq
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |f| {
+                    (f < 3).then_some(f + 1)
+                });
+        }
+    }
 }
 
 struct S3FifoInner<K, V> {
@@ -107,8 +121,8 @@ struct S3FifoInner<K, V> {
     small_bytes: usize,
     main_bytes: usize,
 
-    hits: u64,
-    misses: u64,
+    hits: AtomicU64,
+    misses: AtomicU64,
     ghost_hits: u64,
     promotions_to_main: u64,
     small_evictions: u64,
@@ -153,8 +167,8 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoInner<K, V> {
             pinned_bytes: 0,
             small_bytes: 0,
             main_bytes: 0,
-            hits: 0,
-            misses: 0,
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
             ghost_hits: 0,
             promotions_to_main: 0,
             small_evictions: 0,
@@ -189,13 +203,13 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoInner<K, V> {
             .saturating_add(self.main_bytes)
     }
 
-    fn get(&mut self, key: &K) -> Option<V> {
-        if let Some(entry) = self.entries.get_mut(key) {
-            entry.freq = (entry.freq + 1).min(3);
-            self.hits += 1;
+    fn get(&self, key: &K) -> Option<V> {
+        if let Some(entry) = self.entries.get(key) {
+            entry.bump_freq();
+            self.hits.fetch_add(1, Ordering::Relaxed);
             Some(entry.value.clone())
         } else {
-            self.misses += 1;
+            self.misses.fetch_add(1, Ordering::Relaxed);
             None
         }
     }
@@ -204,10 +218,10 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoInner<K, V> {
         self.entries.contains_key(key)
     }
 
-    fn get_if_present(&mut self, key: &K) -> Option<V> {
-        let entry = self.entries.get_mut(key)?;
-        entry.freq = (entry.freq + 1).min(3);
-        self.hits += 1;
+    fn get_if_present(&self, key: &K) -> Option<V> {
+        let entry = self.entries.get(key)?;
+        entry.bump_freq();
+        self.hits.fetch_add(1, Ordering::Relaxed);
         Some(entry.value.clone())
     }
 
@@ -228,7 +242,7 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoInner<K, V> {
             }
             existing.value = value;
             existing.weight_bytes = weight;
-            existing.freq = (existing.freq + 1).min(3);
+            existing.bump_freq();
             if weight < old_w {
                 self.shrink_accountant(old_w - weight);
             }
@@ -274,7 +288,7 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoInner<K, V> {
                             value,
                             weight_bytes: weight,
                             loc: ResidentLoc::Pinned,
-                            freq: 1,
+                            freq: AtomicU8::new(1),
                         },
                     );
                     return true;
@@ -317,7 +331,7 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoInner<K, V> {
                 value,
                 weight_bytes: weight,
                 loc: ResidentLoc::Small,
-                freq: 0,
+                freq: AtomicU8::new(0),
             },
         );
         self.evict_data_if_needed();
@@ -337,7 +351,7 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoInner<K, V> {
                 value,
                 weight_bytes: weight,
                 loc: ResidentLoc::Main,
-                freq: 0,
+                freq: AtomicU8::new(0),
             },
         );
         self.evict_data_if_needed();
@@ -380,10 +394,10 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoInner<K, V> {
                 continue;
             };
             self.small_bytes = self.small_bytes.saturating_sub(entry.weight_bytes);
-            if entry.freq > 0 {
+            if *entry.freq.get_mut() > 0 {
                 // Accessed at least once while in Small -> promote to Main with freq reset to 0!
                 entry.loc = ResidentLoc::Main;
-                entry.freq = 0;
+                *entry.freq.get_mut() = 0;
                 self.main_bytes = self.main_bytes.saturating_add(entry.weight_bytes);
                 self.promotions_to_main += 1;
                 self.main_fifo.push_back(k.clone());
@@ -408,9 +422,9 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoInner<K, V> {
             let Some(mut entry) = self.entries.remove(&k) else {
                 continue;
             };
-            if entry.freq > 0 {
+            if *entry.freq.get_mut() > 0 {
                 // Second-chance reinsertion at tail of Main with decremented frequency!
-                entry.freq -= 1;
+                *entry.freq.get_mut() -= 1;
                 self.main_fifo.push_back(k.clone());
                 self.entries.insert(k, entry);
                 continue;
@@ -447,8 +461,8 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoInner<K, V> {
             let Some(mut entry) = self.entries.remove(&k) else {
                 continue;
             };
-            if entry.freq > 1 {
-                entry.freq -= 1;
+            if *entry.freq.get_mut() > 1 {
+                *entry.freq.get_mut() -= 1;
                 self.pinned_fifo.push_back(k.clone());
                 self.entries.insert(k, entry);
                 continue;
@@ -490,8 +504,8 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoInner<K, V> {
 
     fn stats(&self) -> S3FifoStats {
         S3FifoStats {
-            hits: self.hits,
-            misses: self.misses,
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
             ghost_hits: self.ghost_hits,
             promotions_to_main: self.promotions_to_main,
             small_evictions: self.small_evictions,
@@ -504,12 +518,17 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoInner<K, V> {
     }
 }
 
+#[repr(align(64))]
+struct S3FifoShard<K, V> {
+    inner: RwLock<S3FifoInner<K, V>>,
+}
+
 /// Thread-safe sharded `S3-FIFO` cache with a protected pinned metadata/dictionary tier.
 ///
 /// Designed for Driver 4 (`Probe`) and point-lookup workloads where hot index/dictionary pages and
 /// Zipfian working-set data segments must survive interleaved cold scan/point-probe bursts.
 pub struct S3FifoCache<K, V> {
-    shards: Box<[Mutex<S3FifoInner<K, V>>]>,
+    shards: Box<[S3FifoShard<K, V>]>,
     shard_mask: usize,
     data_cap_bytes: usize,
     pinned_cap_bytes: usize,
@@ -529,12 +548,12 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
     /// Creates an `S3FifoCache` with `data_cap_bytes` for Small+Main data segments and
     /// `pinned_cap_bytes` reserved exclusively for [`CacheTier::Pinned`] metadata/dictionaries.
     ///
-    /// Automatically uses 8 lock shards when total capacity is at least `256 KiB` (`1` shard for
-    /// tiny unit-test capacities or disabled `0`-byte caches) to minimize mutex contention.
+    /// Automatically uses 64 lock shards when total capacity is at least `256 KiB` (`1` shard for
+    /// tiny unit-test capacities or disabled `0`-byte caches) to minimize contention.
     #[must_use]
     pub fn new(data_cap_bytes: usize, pinned_cap_bytes: usize) -> Self {
         let default_shards = if data_cap_bytes.saturating_add(pinned_cap_bytes) >= 256 * 1024 {
-            8
+            64
         } else {
             1
         };
@@ -542,7 +561,7 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
     }
 
     /// Creates an `S3FifoCache` sized for fixed-size blocks (`block_size_bytes`, e.g. `256 KiB`),
-    /// choosing a power-of-two shard count (`1..=8`) so each shard holds at least `8` blocks.
+    /// choosing a power-of-two shard count (`1..=64`) so each shard holds at least `8` blocks.
     #[must_use]
     pub fn new_for_block_size(
         data_cap_bytes: usize,
@@ -552,16 +571,7 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
         let blk = block_size_bytes.max(1);
         let total = data_cap_bytes.saturating_add(pinned_cap_bytes);
         let min_per_shard = blk.saturating_mul(8).max(256 * 1024);
-        let raw_shards = (total / min_per_shard).clamp(1, 8);
-        let shards_pow2 = if raw_shards >= 8 {
-            8
-        } else if raw_shards >= 4 {
-            4
-        } else if raw_shards >= 2 {
-            2
-        } else {
-            1
-        };
+        let shards_pow2 = (total / min_per_shard).clamp(1, 64).next_power_of_two();
         Self::with_shards(data_cap_bytes, pinned_cap_bytes, shards_pow2, 4_096)
     }
 
@@ -570,7 +580,7 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
     #[must_use]
     pub fn with_accountant(self, accountant: Arc<dyn HostMemoryAccountant>) -> Self {
         for s in &self.shards {
-            let mut guard = s.lock();
+            let mut guard = s.inner.write();
             let _ = guard.clear();
             guard.accountant = Some(Arc::clone(&accountant));
         }
@@ -592,7 +602,7 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
         num_shards: usize,
         max_ghost_entries: usize,
     ) -> Self {
-        let shards_pow2 = num_shards.max(1).next_power_of_two();
+        let shards_pow2 = num_shards.clamp(1, 64).next_power_of_two();
         let per_shard_data = if data_cap_bytes == 0 {
             0
         } else {
@@ -605,13 +615,13 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
         };
         let per_shard_ghost = (max_ghost_entries / shards_pow2).max(64);
         let shards = (0..shards_pow2)
-            .map(|_| {
-                Mutex::new(S3FifoInner::new(
+            .map(|_| S3FifoShard {
+                inner: RwLock::new(S3FifoInner::new(
                     per_shard_data,
                     per_shard_pinned,
                     per_shard_ghost,
                     None,
-                ))
+                )),
             })
             .collect::<Vec<_>>()
             .into_boxed_slice();
@@ -636,19 +646,22 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
     /// Looks up `key`, incrementing its 2-bit access frequency on hit.
     #[must_use]
     pub fn get(&self, key: &K) -> Option<V> {
-        self.shards[self.shard_idx(key)].lock().get(key)
+        self.shards[self.shard_idx(key)].inner.read().get(key)
     }
 
     /// Non-mutating membership check that does not alter `hits`, `misses`, or frequency counters.
     #[must_use]
     pub fn contains(&self, key: &K) -> bool {
-        self.shards[self.shard_idx(key)].lock().contains(key)
+        self.shards[self.shard_idx(key)].inner.read().contains(key)
     }
 
     /// Looks up `key`, incrementing `hits` and `freq` on hit without incrementing `misses` on miss.
     #[must_use]
     pub fn get_if_present(&self, key: &K) -> Option<V> {
-        self.shards[self.shard_idx(key)].lock().get_if_present(key)
+        self.shards[self.shard_idx(key)]
+            .inner
+            .read()
+            .get_if_present(key)
     }
 
     /// Inserts `(key, value)` with `weight_bytes` into `tier` (`CacheTier::Data` or `CacheTier::Pinned`).
@@ -657,7 +670,8 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
             return false;
         }
         self.shards[self.shard_idx(&key)]
-            .lock()
+            .inner
+            .write()
             .insert(key, value, weight_bytes, tier)
     }
 
@@ -673,7 +687,7 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
             return;
         }
         if self.shard_mask == 0 {
-            let mut guard = self.shards[0].lock();
+            let guard = self.shards[0].inner.read();
             for (k, meta) in items {
                 if let Some(v) = guard.get(&k) {
                     hits_out.push((k, v));
@@ -693,7 +707,7 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
             if bucket.is_empty() {
                 continue;
             }
-            let mut guard = self.shards[s].lock();
+            let guard = self.shards[s].inner.read();
             for (k, meta) in bucket {
                 if let Some(v) = guard.get(&k) {
                     hits_out.push((k, v));
@@ -711,7 +725,7 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
             return;
         }
         if self.shard_mask == 0 {
-            let mut guard = self.shards[0].lock();
+            let mut guard = self.shards[0].inner.write();
             for (k, v, w, t) in items {
                 guard.insert(k, v, w, t);
             }
@@ -728,7 +742,7 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
             if bucket.is_empty() {
                 continue;
             }
-            let mut guard = self.shards[s].lock();
+            let mut guard = self.shards[s].inner.write();
             for (k, v, w, t) in bucket {
                 guard.insert(k, v, w, t);
             }
@@ -744,7 +758,7 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
     pub fn clear_reclaimed(&self) -> usize {
         let mut total = 0usize;
         for s in &self.shards {
-            total = total.saturating_add(s.lock().clear());
+            total = total.saturating_add(s.inner.write().clear());
         }
         total
     }
@@ -760,7 +774,7 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
             if remaining == 0 {
                 break;
             }
-            let freed = s.lock().evict_up_to(remaining);
+            let freed = s.inner.write().evict_up_to(remaining);
             reclaimed = reclaimed.saturating_add(freed);
             remaining = remaining.saturating_sub(freed);
         }
@@ -772,7 +786,7 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
     pub fn resident_bytes(&self) -> usize {
         let mut total = 0usize;
         for s in &self.shards {
-            total = total.saturating_add(s.lock().resident_bytes());
+            total = total.saturating_add(s.inner.read().resident_bytes());
         }
         total
     }
@@ -782,7 +796,7 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
     pub fn stats(&self) -> S3FifoStats {
         let mut out = S3FifoStats::default();
         for s in &self.shards {
-            let st = s.lock().stats();
+            let st = s.inner.read().stats();
             out.hits += st.hits;
             out.misses += st.misses;
             out.ghost_hits += st.ghost_hits;

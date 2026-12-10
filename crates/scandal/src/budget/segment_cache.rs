@@ -1,6 +1,7 @@
 //! LRU `SegmentCache` storing detached raw segments (`R4`, `S9`).
 
 use std::fmt;
+use std::hash::BuildHasher;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -296,7 +297,14 @@ impl LruArena {
     }
 }
 
-/// Intrusive-arena $O(1)$ LRU cache of detached raw segments (`R3`, `R4`, `S9`).
+const DEFAULT_SHARDS: usize = 64;
+
+#[repr(align(64))]
+struct CacheShard {
+    arena: Mutex<LruArena>,
+}
+
+/// Intrusive-arena $O(1)$ sharded LRU cache of detached raw segments (`R3`, `R4`, `S9`).
 ///
 /// Enforces Detach-on-Retain (`slice_len * 4 < parent_len`) on every insertion so cached slices
 /// never pin oversized coalesced buffers, and drops evicted buffers outside the internal mutex.
@@ -307,7 +315,16 @@ pub struct SegmentCache {
 
 struct SegmentCacheInner {
     cached_bytes_atomic: AtomicUsize,
-    arena: Mutex<LruArena>,
+    shards: Box<[CacheShard]>,
+    shard_mask: usize,
+    evict_cursor: AtomicUsize,
+}
+
+impl SegmentCacheInner {
+    #[inline]
+    fn shard_idx(&self, key: &CacheKey) -> usize {
+        (FxBuildHasher.hash_one(key) as usize) & self.shard_mask
+    }
 }
 
 impl fmt::Debug for SegmentCache {
@@ -323,10 +340,25 @@ impl SegmentCache {
     /// Creates a `SegmentCache` rejecting individual segments larger than `max_single_segment_bytes`.
     #[must_use]
     pub fn new(max_single_segment_bytes: usize) -> Self {
+        Self::with_shards(max_single_segment_bytes, DEFAULT_SHARDS)
+    }
+
+    /// Creates a `SegmentCache` with `num_shards` (rounded up to a power of two, clamped to `1..=64`).
+    #[must_use]
+    pub fn with_shards(max_single_segment_bytes: usize, num_shards: usize) -> Self {
+        let num_shards = num_shards.clamp(1, DEFAULT_SHARDS).next_power_of_two();
+        let shards = (0..num_shards)
+            .map(|_| CacheShard {
+                arena: Mutex::new(LruArena::new(max_single_segment_bytes)),
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         Self {
             inner: Arc::new(SegmentCacheInner {
                 cached_bytes_atomic: AtomicUsize::new(0),
-                arena: Mutex::new(LruArena::new(max_single_segment_bytes)),
+                shards,
+                shard_mask: num_shards - 1,
+                evict_cursor: AtomicUsize::new(0),
             }),
         }
     }
@@ -341,7 +373,11 @@ impl SegmentCache {
     /// Returns the number of cached segments.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.inner.arena.lock().index.len()
+        self.inner
+            .shards
+            .iter()
+            .map(|s| s.arena.lock().index.len())
+            .sum()
     }
 
     /// Returns `true` if no segments are cached.
@@ -353,7 +389,8 @@ impl SegmentCache {
     /// Looks up `key` and promotes it to MRU on hit ($O(1)$, zero allocations).
     #[must_use]
     pub fn get(&self, key: &CacheKey) -> Option<BufferHandle> {
-        self.inner.arena.lock().get(key)
+        let idx = self.inner.shard_idx(key);
+        self.inner.shards[idx].arena.lock().get(key)
     }
 
     /// Inserts a slice or buffer originating from `parent_len` bytes, detaching first if
@@ -365,12 +402,18 @@ impl SegmentCache {
         parent_len: usize,
     ) -> (usize, usize) {
         let detached = DetachPolicy::ensure_detached(buffer, parent_len);
-        let mut guard = self.inner.arena.lock();
-        let delta = guard.insert(key, detached);
-        self.inner
-            .cached_bytes_atomic
-            .store(guard.cached_bytes, Ordering::Release);
-        delta
+        let idx = self.inner.shard_idx(&key);
+        let (added, replaced) = self.inner.shards[idx].arena.lock().insert(key, detached);
+        if added > replaced {
+            self.inner
+                .cached_bytes_atomic
+                .fetch_add(added - replaced, Ordering::Release);
+        } else if replaced > added {
+            self.inner
+                .cached_bytes_atomic
+                .fetch_sub(replaced - added, Ordering::Release);
+        }
+        (added, replaced)
     }
 
     /// Evicts at least `target_reclaim` bytes in LRU order, freeing allocations outside the lock.
@@ -379,33 +422,51 @@ impl SegmentCache {
             return 0;
         }
         let mut dropped = Vec::new();
-        let reclaimed = {
-            let mut guard = self.inner.arena.lock();
-            let r = guard.evict_bytes(target_reclaim, &mut dropped);
-            self.inner
-                .cached_bytes_atomic
-                .store(guard.cached_bytes, Ordering::Release);
-            r
-        };
+        let num_shards = self.inner.shards.len();
+        let start = self.inner.evict_cursor.fetch_add(1, Ordering::Relaxed) & self.inner.shard_mask;
+        let mut reclaimed = 0usize;
+
+        for offset in 0..num_shards {
+            if reclaimed >= target_reclaim {
+                break;
+            }
+            let remaining = target_reclaim - reclaimed;
+            let idx = (start + offset) & self.inner.shard_mask;
+            let r = self.inner.shards[idx]
+                .arena
+                .lock()
+                .evict_bytes(remaining, &mut dropped);
+            if r > 0 {
+                self.inner
+                    .cached_bytes_atomic
+                    .fetch_sub(r, Ordering::Release);
+                reclaimed = reclaimed.saturating_add(r);
+            }
+        }
+
         drop(dropped);
         reclaimed
     }
 
     /// Removes a specific cached key, returning its byte length if present.
     pub fn remove(&self, key: &CacheKey) -> usize {
+        let idx = self.inner.shard_idx(key);
         let removed_buf = {
-            let mut guard = self.inner.arena.lock();
-            let node = guard
+            let mut guard = self.inner.shards[idx].arena.lock();
+            guard
                 .index
                 .get(key)
                 .copied()
-                .and_then(|idx| guard.remove_idx(idx));
+                .and_then(|node_idx| guard.remove_idx(node_idx))
+        };
+        if let Some(node) = removed_buf {
             self.inner
                 .cached_bytes_atomic
-                .store(guard.cached_bytes, Ordering::Release);
-            node
-        };
-        removed_buf.map_or(0, |n| n.byte_len)
+                .fetch_sub(node.byte_len, Ordering::Release);
+            node.byte_len
+        } else {
+            0
+        }
     }
 
     /// Clears the entire cache, returning total reclaimed bytes.
